@@ -636,6 +636,14 @@ export function boundable(createdAt: unknown, archivedAt: Date | null): boolean 
 }
 
 /**
+ * M2.5-b5e decision 21 item 10 (Codex PR245-r4): a cycle raise whose app clock is behind the row's current archive would
+ * date its new card before `archived_at`, so the card could not be bound; such a raise is refused before any write.
+ */
+export function cycleClockBehind(guard: RaiseGuard, archivedAt: Date | null, now: Date): boolean {
+  return guard.bindCycle !== undefined && archivedAt instanceof Date && now.getTime() < archivedAt.getTime();
+}
+
+/**
  * Decision 21 (Codex PR245-r1, medium): for a cycle raise, decision 34's reuse window never reaches before the row's
  * current archive. A card from before it that this cycle did not bind is not this cycle's card (a bound one was already
  * returned), and reusing it would hand back a card the probe's staleness check refuses on every retry, so the new
@@ -746,6 +754,15 @@ export class MemoryApprovalStore implements ApprovalStore {
       }
       const code = guardRefusal(this.guardRow ? this.guardRow(guard.projectId) : null, guard, now);
       if (code) return { refused: code };
+      // Item 10 (Codex PR245-r4): a cycle raise never stores a card it cannot bind.
+      const archivedAt = this.guardRow?.(guard.projectId)?.archivedAt ?? null;
+      if (cycleClockBehind(guard, archivedAt, now)) return { refused: "clock-behind-archive" };
+      if (guard.bindCycle !== undefined && archivedAt instanceof Date) {
+        const twin = [...this.cards.values()].find(
+          (c) => c.status === "pending" && c.projectId === (input.projectId ?? null) && c.gate === input.gate && c.action === input.action && c.target === input.target,
+        );
+        if (twin && !boundable(twin.createdAt, archivedAt)) throw new ApprovalError("cycle-card-unbound", 409);
+      }
       // Decision 34: the oldest card of this project, action and target since `reuseSince`, any status.
       const from = reuseFrom(guard, this.guardRow?.(guard.projectId)?.archivedAt ?? null);
       if (from) {
@@ -1028,6 +1045,10 @@ export class PrismaApprovalStore implements ApprovalStore {
       // Codex PR242-r4: the due check runs at the app clock that dates the card (decision 9), not clock_timestamp().
       const code = guardRefusal(row, guard, now);
       if (code) return { refused: code };
+      // M2.5-b5e decision 21 item 10 (Codex PR245-r4): a cycle raise never commits a card it cannot bind. An app clock
+      // behind the current archive would date a new card before `archived_at` (decision 10 sets no floor), so it is
+      // refused here, before any write; the probe's tick fails and retries.
+      if (cycleClockBehind(guard, row.archivedAt, now)) return { refused: "clock-behind-archive" };
       // DEVOS-254 decision 34 (Codex PR239-r36): under the lock, the oldest card of this project, action and target
       // since `reuseSince` (any status) is returned, not doubled. Every purge-card raise takes this lock (M2.5-b5a), so
       // none can commit between this read and the insert below.
@@ -1046,7 +1067,12 @@ export class PrismaApprovalStore implements ApprovalStore {
       // Codex PR242-r5 (decision 10): dated by the app clock with no floor, as `raise` dates every card on main.
       const r = await this.raiseIn(tx, input, [], a, now);
       // Decision 21: the raised (or pending-twin) card is bound to the cycle in the transaction that commits it.
-      if (guard.bindCycle !== undefined && boundable(r.card.createdAt, row.archivedAt)) await bindCycleCardIn(tx, guard.projectId, guard.bindCycle, r.card.id);
+      if (guard.bindCycle !== undefined) {
+        // Item 10 (Codex PR245-r4): a card that cannot be bound (a pending twin from an earlier archive) rolls the whole
+        // transaction back, so a cycle raise never commits a card without its binding.
+        if (!boundable(r.card.createdAt, row.archivedAt)) throw new ApprovalError("cycle-card-unbound", 409);
+        await bindCycleCardIn(tx, guard.projectId, guard.bindCycle, r.card.id);
+      }
       return r;
     });
   }

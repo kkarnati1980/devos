@@ -1219,3 +1219,30 @@ test("b5e decision 21 item 9 (Codex PR245-r3): a cycle that ended card-bind-upgr
   assert.equal(done.exit, 1);
   assert.equal(d.calls.outcome, outcomes, "no proof read");
 });
+
+test("b5e decision 21 item 10 (Codex PR245-r4): the memory store's cycle raise never stores a card it cannot bind", async () => {
+  const { Approvals, MemoryApprovalStore, cycleClockBehind } = await import("../dist/approvals.js");
+  const { purgeCard } = await import("../dist/teardown-sweep.js");
+  const P = "11111111-2222-4333-8444-555555555555";
+  const archivedAt = new Date("2026-11-28T10:00:01Z");
+  let now = Date.parse("2026-11-28T10:00:00Z");
+  const store = new MemoryApprovalStore();
+  store.guardRow = () => ({ stage: "archived", archivedAt, purgeAfter: new Date(archivedAt.getTime() + 30 * DAY) });
+  const ap = new Approvals({ store, grants: null, notifier: null, verifyKkSession: () => false, now: () => now });
+  const card = () => purgeCard({ id: P, slug: PROBE_SLUG }, { github: 1 });
+  // The app clock is behind the archive: refused, nothing stored.
+  assert.deepEqual(await ap.raiseGuardedCard(card(), { projectId: P, archivedAt, due: false, bindCycle: 2 }), { refused: "clock-behind-archive" });
+  assert.equal(store.cards.size, 0);
+  // Without a cycle the raise is unchanged (decision 10: no floor), so it leaves a pending card from before the archive.
+  const early = await ap.raiseGuardedCard(card(), { projectId: P, archivedAt, due: false });
+  now = archivedAt.getTime() + 5000;
+  await assert.rejects(ap.raiseGuardedCard(card(), { projectId: P, archivedAt, due: false, bindCycle: 2 }), /cycle-card-unbound/);
+  assert.equal(store.cards.size, 1);
+  assert.equal(store.cycleCards.has(`${P}:2`), false);
+  // Expired (the probe's expireStale), the cycle raise raises a card in this archive and binds it.
+  Object.assign(store.cards.get(early.id), { status: "expired", decidedAt: new Date(now), decidedBy: "system" });
+  const c = await ap.raiseGuardedCard(card(), { projectId: P, archivedAt, due: false, bindCycle: 2 });
+  assert.notEqual(c.id, early.id);
+  assert.equal(store.cycleCards.get(`${P}:2`), c.id);
+  assert.equal(cycleClockBehind({ projectId: P, archivedAt, due: false }, archivedAt, new Date(0)), false, "no cycle: never refused");
+});

@@ -224,3 +224,24 @@ test("M2.5-b5e decision 21: a reuse is bound in the raise's transaction, only fo
   await assert.rejects(bindProbeCycleCard(db, p.id, 6, cyc.id, 5000), /probe-card-stale/);
   assert.equal(await probeCycleCard(db, p.id, 6, 5000), null);
 });
+
+test("M2.5-b5e decision 21 item 10 (Codex PR245-r4): a cycle raise never commits a card without its binding", async () => {
+  const { probeCycleCard } = await import("../dist/provision-probe-purge.js");
+  const archivedAt = new Date(Date.now() - 2 * DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
+  // The app clock (2001) is behind the current archive: a cycle raise is refused before any write.
+  assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, bindCycle: 11 }), { refused: "clock-behind-archive" });
+  assert.equal((await cardsOf(p.id)).length, 0, "no card");
+  assert.equal(await probeCycleCard(db, p.id, 11, 5000), null);
+  // A pending card from before the archive (an early ask under the behind clock, no cycle): the cycle raise would
+  // dedupe onto it and could not bind it, so the whole transaction rolls back.
+  const old = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+  await assert.rejects(liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, bindCycle: 11 }), /cycle-card-unbound/);
+  const cards = await cardsOf(p.id);
+  assert.deepEqual(cards.map((c) => [c.id, c.status]), [[old.id, "pending"]], "nothing new committed");
+  assert.equal(await probeCycleCard(db, p.id, 11, 5000), null);
+  // Once it is expired (the probe's expireStale), the cycle raise raises a new card in this archive and binds it.
+  await db.approval.update({ where: { id: old.id }, data: { status: "expired", decidedAt: new Date(), decidedBy: "system" } });
+  const c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, bindCycle: 11 });
+  assert.equal(await probeCycleCard(db, p.id, 11, 5000), c.id);
+});
