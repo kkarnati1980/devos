@@ -266,9 +266,10 @@ export class TeardownSweepJob {
     const pending = await this.d.cards({ status: "pending", action: PURGE_ACTION, limit: CARD_PAGE });
     const restored: string[] = [];
     const unanswered: string[] = [];
-    // M2.5-b5b-2 decision 6 (Codex PR248-r2): a guarded card is dated by the store's clock, so its 7 days are counted
-    // on that clock too; an app clock ahead of Postgres can never expire a card early.
-    const cutoff = (this.d.storeNow ? (await this.d.storeNow()).getTime() : this.now()) - PURGE_CARD_WINDOW_MS;
+    // M2.5-b5b-2 decision 6 (Codex PR248-r2, r3): a card's `created_at` may be on either clock (a guarded card on the
+    // store's, a card from before the upgrade on the app's), so a card expires only once it is 7 days old on both:
+    // the cutoff is the earlier of the two clocks' now. Skew can only delay an expiry, never bring it forward.
+    const cutoff = Math.min(this.now(), this.d.storeNow ? (await this.d.storeNow()).getTime() : this.now()) - PURGE_CARD_WINDOW_MS;
     if (!Number.isFinite(cutoff)) throw new Error("store-clock-unreadable");
     for (const c of pending) {
       if (!c.projectId || c.target !== target(c.projectId)) continue;

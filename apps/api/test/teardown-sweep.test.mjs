@@ -267,6 +267,20 @@ test("M2.5-b5b-2 decision 6 (Codex PR248-r2): the 7-day expiry runs on the store
   assert.equal((await s.purgeCards("expired")).length, 1, "expired once 7 days have passed on the store's clock");
 });
 
+test("M2.5-b5b-2 decision 6 (Codex PR248-r3): a card dated by the app clock is never expired early by a store clock ahead", async () => {
+  // A card from before the upgrade carries an app-clock created_at; Postgres is 8 days ahead of the app clock.
+  const s = setup();
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 1);
+  s.storeSkew.ms = 8 * DAY;
+  s.advance(DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("expired")).length, 0, "not 7 days old on the clock that dated it");
+  s.advance(6 * DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("expired")).length, 1, "expired once 7 days old on both clocks");
+});
+
 test("decision (d): Restore closes the pending card; a card approved before Restore never purges", async () => {
   const s = setup();
   await s.job.tick();
