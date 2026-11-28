@@ -112,7 +112,7 @@ export interface TeardownSweepDeps {
    * only (Codex PR249-r4: the daily run and the early ask). Spent, revoked or retired cards
    * never take a page slot. Absent (the memory wiring): the sweep reads its own card page.
    */
-  approvedCandidates?(now: Date, skip: readonly string[], limit: number, projectId?: string): Promise<PurgeCardLike[]>;
+  approvedCandidates?(now: Date, skip: readonly string[], limit: number, projectId?: string, onlyIds?: readonly string[]): Promise<PurgeCardLike[]>;
   /**
    * Codex PR249-r3 (design note 2): pending purge cards the sweep must close, chosen in the store, oldest first, at
    * most `limit`: on their own project's target and either the project is no longer archived or the card was raised
@@ -535,13 +535,13 @@ export class TeardownSweepJob {
    * the store wiring, one row of `approvedCandidates` for the project, as the store chose it; in the memory wiring,
    * from the given card page, each confirmed with `unspentGrant`.
    */
-  private async queuedApprovals(p: TeardownProject, page: readonly PurgeCardLike[], skip: readonly string[]): Promise<string[]> {
+  private async queuedApprovals(p: TeardownProject, page: readonly PurgeCardLike[], skip: readonly string[], only?: readonly string[]): Promise<string[]> {
     const now = new Date(this.now());
     // Codex PR250-r2 (design note 2): in the store wiring the answer is the store's own existence read, with every
     // condition (this project, this archive, not retired, not skipped, an unspent grant) in its query. No row it
     // returns is re-checked and dropped here, so a later read can never hide an older eligible approval.
-    if (this.d.approvedCandidates) return (await this.d.approvedCandidates(now, skip, 1, p.id)).map((c) => c.id);
-    const approved = page.filter((x) => x.status === "approved" && !skip.includes(x.id));
+    if (this.d.approvedCandidates) return (await this.d.approvedCandidates(now, skip, 1, p.id, only)).map((c) => c.id);
+    const approved = page.filter((x) => x.status === "approved" && !skip.includes(x.id) && (!only || only.includes(x.id)));
     const out: string[] = [];
     for (const c of approved) {
       if (c.projectId !== p.id || !raisedThisArchive(c, p)) continue;
@@ -584,7 +584,10 @@ export class TeardownSweepJob {
     // page: an approval the next tick would run (neither waiting for the daily run nor stopped) means the purge is
     // already approved; otherwise one waiting for the daily run means it waits.
     if ((await this.queuedApprovals(p, cards, [...this.stopped, ...this.waitForDaily])).length) return { ok: false, code: "purge-already-approved" };
-    if ((await this.queuedApprovals(p, cards, [...this.stopped])).length) return { ok: false, code: "purge-waits-for-daily-run" };
+    // Codex PR250-r3: the second question is asked only of the approvals waiting for the daily run, so a ready one that
+    // commits between the two reads can never be answered as waiting.
+    const waiting = [...this.waitForDaily].filter((id) => !this.stopped.has(id));
+    if (waiting.length && (await this.queuedApprovals(p, cards, [...this.stopped], waiting)).length) return { ok: false, code: "purge-waits-for-daily-run" };
     if (pending.length) await this.d.expire(pending.map((c) => c.id), "purge-card-older-archive");
     // M2.5-b5a: the card is written only if, under the lifecycle lock, the row is still the archive read above (a purge,
     // a Restore or a new Archive since then refuses it, and nothing is written).

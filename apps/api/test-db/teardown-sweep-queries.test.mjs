@@ -325,6 +325,18 @@ test("approvedCandidates and pendingToClose (Codex PR249-r3, design note 2): onl
   assert.deepEqual((await q.approvedCandidates(now, [], 50, p.id)).map((c) => c.id), [current.id, skipped.id]);
   const other = await mk({ stage: "archived", archivedAt, purgeAfter });
   assert.deepEqual(await q.approvedCandidates(now, [], 50, other.id), [], "another project's approvals are never returned");
+  // Codex PR250-r3: onlyIds restricts the read to those approvals, in the query.
+  assert.deepEqual((await q.approvedCandidates(now, [], 50, p.id, [skipped.id])).map((c) => c.id), [skipped.id]);
+  assert.deepEqual(await q.approvedCandidates(now, [skipped.id], 50, p.id, [skipped.id]), [], "skip still applies");
+  // Codex PR250-r3: a created_at tie breaks by id descending, as Approvals.list does.
+  const tieProject = await mk({ stage: "archived", archivedAt, purgeAfter });
+  const tieAt = new Date(Date.now() - 1500);
+  const t1 = await mkCard(tieProject.id, "approved", tieAt);
+  const t2 = await mkCard(tieProject.id, "approved", tieAt);
+  await grant(t1.id, tieProject.id, {});
+  await grant(t2.id, tieProject.id, {});
+  const listed = (await db.approval.findMany({ where: { id: { in: [t1.id, t2.id] } }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] })).map((c) => c.id);
+  assert.deepEqual((await q.approvedCandidates(now, [], 50, tieProject.id)).map((c) => c.id), listed);
   const mine = got.filter((c) => c.projectId === p.id);
   assert.deepEqual(mine.map((c) => c.id), [current.id], "only the actionable approved card; retired, spent, earlier-archive and skipped ones are left out");
   assert.equal(mine[0].status, "approved");

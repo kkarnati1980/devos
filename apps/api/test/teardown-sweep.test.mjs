@@ -1072,3 +1072,30 @@ test("Codex PR250-r2 (design note 2): the store's answer that an approval is que
   assert.deepEqual(await job.askPurge(P), { ok: false, code: "purge-already-approved" });
   assert.ok(asks.length >= 2 && asks.every((l) => l === 1), "an existence read: one row");
 });
+
+test("Codex PR250-r3: the early ask's waiting question reads only waiting approvals, so a ready one landing between its reads is never 'waits'", async () => {
+  const proj = { id: P, slug: "acme", stage: "archived", archivedAt: new Date(T0 - 31 * DAY), purgeAfter: new Date(T0 + 5 * DAY) };
+  const ready = { id: "ready", status: "approved", action: PURGE_ACTION, target: `project:${P}`, projectId: P, createdAt: new Date(T0 - DAY), decidedAt: new Date(T0) };
+  let reads = 0;
+  const seen = [];
+  const job = new TeardownSweepJob({
+    listDue: async () => [], project: async () => ({ ...proj }), activeCounts: async () => ({}),
+    cards: async () => [], raise: async () => ({}), raiseLocked: async () => ({ id: "new" }),
+    expire: async () => [], unspentGrant: async () => "g",
+    purge: async () => { throw new Error("not in this test"); },
+    keepArchived: async () => null, keepCandidates: async () => [], pendingToClose: async () => [],
+    // The ready approval commits after the first read; the store applies onlyIds in its query.
+    approvedCandidates: async (now, skip, limit, projectId, onlyIds) => {
+      if (!projectId) return [];
+      seen.push(onlyIds ?? null);
+      const rows = reads++ === 0 ? [] : [ready];
+      return rows.filter((c) => !skip.includes(c.id) && (!onlyIds || onlyIds.includes(c.id))).slice(0, limit);
+    },
+    periodSummary: async () => ({ expired: 0, rejected: false }), storeNow: async () => new Date(T0),
+    log: () => {}, now: () => T0,
+  });
+  job.waitForDaily.add("waiting-elsewhere");
+  const r = await job.askPurge(P);
+  assert.notDeepEqual(r, { ok: false, code: "purge-waits-for-daily-run" }, "a ready approval is never answered as waiting");
+  assert.deepEqual(seen[1], ["waiting-elsewhere"], "the second read is restricted to waiting approvals");
+});
