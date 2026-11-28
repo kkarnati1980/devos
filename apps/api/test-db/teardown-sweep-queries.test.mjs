@@ -254,6 +254,12 @@ test("keepCandidates (Codex PR249-r2, design note 2): 60 used-up rejections date
   for (let i = 0; i < 60; i++) ahead.push(await rejected(p.id, new Date(Date.now() + 365 * DAY + i)));
   await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.keep_archived", summary: "test", details: { approvalId: ahead[0].id, purgeAfter: from.toISOString(), usedUp: ahead.map((r) => r.id) } } });
   await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.archive_retired_cards", summary: "test", details: { retired: [ahead[1].id] } } });
+  // Pre-review low 1: a rejection only retired, and one only named by a keep row's approvalId, both dated before the
+  // current one, so only the exclusions (not the ordering) keep them from being chosen.
+  const retiredOnly = await rejected(p.id, new Date(from.getTime() + 100));
+  await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.archive_retired_cards", summary: "test", details: { retired: [retiredOnly.id] } } });
+  const namedOnly = await rejected(p.id, new Date(from.getTime() + 200));
+  await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.keep_archived", summary: "test", details: { approvalId: namedOnly.id } } });
   // The current rejection, dated by the database clock, so older than every used-up one.
   const current = await rejected(p.id, new Date(from.getTime() + 1000));
   // A project whose only rejections are used up or retired has no candidate.
