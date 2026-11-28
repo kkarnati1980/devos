@@ -34,7 +34,10 @@ function fake(over = {}) {
     grantUntil: Infinity,
     expirePurgeCards: async () => { calls.expire = (calls.expire ?? 0) + 1; },
     cardGrantOutlasts: async (until) => { calls.grantCheck = (calls.grantCheck ?? 0) + 1; return until.getTime() < d.grantUntil; },
-    cardOutcome: async (id) => { calls.outcome++; assert.equal(id, "card-1"); return { stage: state.stage, card: state.card, decidedAt: state.decidedAt, byCard: state.byCard, raisedAt: state.raisedAt }; },
+    cardOutcome: async (id) => { calls.outcome++; assert.equal(id, "card-1"); // M2.5-b5b decision 18: the card's age as Postgres measures it; by default the app and database clocks agree.
+      const raised = Date.parse(state.raisedAt);
+      const raisedAgoMs = state.raisedAgoMs !== undefined ? state.raisedAgoMs : Number.isFinite(raised) ? t - raised : null;
+      return { stage: state.stage, card: state.card, decidedAt: state.decidedAt, byCard: state.byCard, raisedAt: state.raisedAt, raisedAgoMs }; },
     ...over,
   };
   return d;
@@ -280,6 +283,44 @@ test("Codex PR239-r12: the card wait runs from the card's raise when an earlier 
   assert.equal((await probeStep(f)).phase, "purge");
 });
 
+test("M2.5-b5b decision 18 (Codex PR244-r4): the card wait is measured on one clock, so a database clock behind the app never ends it early", async () => {
+  // Postgres is 8 days behind the app: the new card's `created_at` reads 8 days before the record, but its age is 0.
+  const withDb = () => fake();
+  const d = withDb();
+  await until(d, "cardwait");
+  const recorded = Date.parse(d.log.at(-1).at);
+  d.state.raisedAt = new Date(recorded - 8 * DAY).toISOString();
+  d.state.raisedAgoMs = 0;
+  assert.equal((await probeStep(d)).detail, "awaiting-card", "a just-raised card is not 8 days old");
+  d.tick(PROBE_CARD_MAX_MS - 1);
+  d.state.raisedAgoMs = PROBE_CARD_MAX_MS - 1;
+  assert.equal((await probeStep(d)).detail, "awaiting-card");
+  d.tick(1);
+  d.state.raisedAgoMs = PROBE_CARD_MAX_MS;
+  assert.equal((await probeStep(d)).phase, "purge", "the deadline is the card's age on the database clock");
+  // An age a retried tick's reuse gives (2 days before the record) still sets the earlier deadline, as r12 requires.
+  const e = withDb();
+  await until(e, "cardwait");
+  e.state.raisedAt = "2000-01-01T00:00:00Z"; // any database-clock reading; not used for the deadline
+  e.state.raisedAgoMs = 2 * DAY;
+  e.tick(PROBE_CARD_MAX_MS - 2 * DAY - 1);
+  e.state.raisedAgoMs += PROBE_CARD_MAX_MS - 2 * DAY - 1;
+  assert.equal((await probeStep(e)).detail, "awaiting-card");
+  e.tick(1);
+  e.state.raisedAgoMs += 1;
+  assert.equal((await probeStep(e)).phase, "purge");
+  // A negative or unreadable age falls back to the record's deadline.
+  for (const raisedAgoMs of [-1, null, NaN]) {
+    const f = withDb();
+    await until(f, "cardwait");
+    f.state.raisedAgoMs = raisedAgoMs;
+    f.tick(PROBE_CARD_MAX_MS - 1);
+    assert.equal((await probeStep(f)).detail, "awaiting-card", String(raisedAgoMs));
+    f.tick(1);
+    assert.equal((await probeStep(f)).phase, "purge");
+  }
+});
+
 test("Codex PR239-r13: a waiting tick ends with the probe's own purge once the grant would not outlast the next tick and the purge", async () => {
   const seen = [];
   const d = fake();
@@ -421,6 +462,8 @@ function db({ project = { stage: "archived", archivedAt: ARCHIVED }, approval = 
   const tx = {
     project: { findUnique: async (q) => { seen.project = q; return project; } },
     approval: { findUnique: async (q) => { seen.approval = q; return approval; }, findMany: async () => [] },
+    // M2.5-b5b decision 15: the retired check and the approved-twin read; none here.
+    $queryRawUnsafe: async (sql) => (sql.includes("clock_timestamp()") ? [{ ms: 3_600_000 }] : []),
     auditEvent: { count: async (q) => { seen.count = q; return count; } },
   };
   return { seen, $transaction: async (fn, o) => { seen.opts = o; return fn(tx); } };
@@ -429,7 +472,7 @@ function db({ project = { stage: "archived", archivedAt: ARCHIVED }, approval = 
 test("probeCardOutcome reads only this project's own purge card; probeCardCycle reads the probe's phase log", async () => {
   const at = new Date("2026-11-25T10:00:00Z");
   let x = db({ approval: { status: "approved", decidedAt: at, createdAt: at, projectId: "p-1", action: "teardown.purge" } });
-  assert.deepEqual(await probeCardOutcome(x, "p-1", "c-1", 5000), { stage: "archived", card: "approved", decidedAt: at.toISOString(), raisedAt: at.toISOString(), byCard: false });
+  assert.deepEqual(await probeCardOutcome(x, "p-1", "c-1", 5000), { stage: "archived", card: "approved", decidedAt: at.toISOString(), raisedAt: at.toISOString(), raisedAgoMs: 3_600_000, byCard: false });
   assert.deepEqual(x.seen.approval.where, { id: "c-1" });
   assert.deepEqual(x.seen.opts, { timeout: 5000, maxWait: 5000 });
   for (const approval of [null, { status: "approved", projectId: "other", action: "teardown.purge" }, { status: "approved", projectId: "p-1", action: "teardown.probe-grant" }, { status: "weird", projectId: "p-1", action: "teardown.purge" }]) {
@@ -492,11 +535,19 @@ test("Codex PR239-r1: a retried card tick uses the card this archive already has
 test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's grant, and probeExistingCard is bounded", async () => {
   const created = new Date("2026-11-25T10:00:00Z");
   const card = { status: "approved", decidedAt: created, createdAt: created, projectId: "p-1", action: "teardown.purge" };
+  let retired = false;
   const run = async (decisions, approved = [{ id: "c-1", decidedAt: created }], archivedAt = new Date("2026-11-25T09:00:00Z")) => {
     const seen = {};
     const tx = {
       project: { findUnique: async () => ({ stage: "purged", archivedAt }) },
-      approval: { findUnique: async () => card, findMany: async (q) => { seen.a = q; return approved; } },
+      approval: { findUnique: async () => card },
+      // M2.5-b5b decision 15: the approved-twin read is SQL with the retired exclusion; the tracked card is not retired.
+      $queryRawUnsafe: async (sql, ...args) => {
+        if (sql.includes("status = 'approved'")) { seen.a = { sql, args }; return approved; }
+        // M2.5-b5b decision 18: the card's age, measured in Postgres on its own clock.
+        if (sql.includes("clock_timestamp()")) { seen.age = { sql, args }; return [{ ms: "42.5" }]; }
+        return retired ? [{ id: "c-1" }] : [];
+      },
       policyDecision: { findMany: async (q) => { seen.q = q; return decisions; } },
     };
     const out = await probeCardOutcome({ $transaction: async (fn) => fn(tx) }, "p-1", "c-1", 5000);
@@ -511,12 +562,18 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
     assert.equal((await run(ds)).out.byCard, false, JSON.stringify(ds).slice(0, 80));
   }
   // Codex PR239-r3: the sweep purges under the newest approved card of the archive, which may be a later twin.
-  assert.deepEqual(r.seen.a.where, { projectId: "p-1", action: "teardown.purge", target: "project:p-1", status: "approved", createdAt: { gte: created } });
-  assert.deepEqual(r.seen.a.orderBy, [{ createdAt: "desc" }, { id: "desc" }]);
+  assert.deepEqual(r.seen.a.args, ["p-1", "project:p-1", created]);
+  assert.match(r.seen.a.sql, /a\.action = 'teardown\.purge'.*a\.target = \$2 AND a\.status = 'approved' AND a\.created_at >= \$3::timestamptz AND NOT EXISTS .*teardown\.archive_retired_cards.*ORDER BY a\.created_at DESC, a\.id DESC LIMIT 20/s);
+  // M2.5-b5b decision 15 (Codex PR244-r3): a tracked card an Archive retired reads as missing.
+  retired = true;
+  assert.equal((await run([mine])).out.card, "missing");
+  retired = false;
   const later = new Date("2026-11-25T11:00:00Z");
   const twin = { approvalGrant: { approvalId: "c-2" } };
   r = await run([twin], [{ id: "c-2", decidedAt: later }, { id: "c-1", decidedAt: created }]);
-  assert.deepEqual(r.out, { stage: "purged", card: "approved", decidedAt: later.toISOString(), raisedAt: created.toISOString(), byCard: true });
+  assert.deepEqual(r.out, { stage: "purged", card: "approved", decidedAt: later.toISOString(), raisedAt: created.toISOString(), raisedAgoMs: 42.5, byCard: true });
+  assert.deepEqual(r.seen.age.args, ["c-1"]);
+  assert.match(r.seen.age.sql, /EXTRACT\(EPOCH FROM \(clock_timestamp\(\) - a\.created_at\)\) \* 1000/);
   // A grant for a card that is not an approved purge card of this archive never counts, and no approved card at all is
   // the tracked card's own status.
   assert.equal((await run([twin])).out.byCard, false);
@@ -526,16 +583,17 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
   // Codex PR239-r6: after a Restore and a new Archive, the tracked card is older than the row's archived_at: it reads
   // as missing and nothing from the later archive counts, so the cycle can never end pass-card.
   r = await run([twin], [{ id: "c-2", decidedAt: later }], new Date("2026-11-25T10:30:00Z"));
-  assert.deepEqual(r.out, { stage: "purged", card: "missing", decidedAt: null, raisedAt: null, byCard: false });
+  assert.deepEqual(r.out, { stage: "purged", card: "missing", decidedAt: null, raisedAt: null, raisedAgoMs: null, byCard: false });
   r = await run([mine], undefined, null);
   assert.equal(r.out.card, "missing");
   const seen = {};
-  const x = { $transaction: async (fn, o) => { seen.o = o; return fn({ approval: { findFirst: async (q) => { seen.q = q; return { id: "c-9" }; } } }); } };
+  const x = { $transaction: async (fn, o) => { seen.o = o; return fn({ $queryRawUnsafe: async (sql, ...args) => { seen.q = { sql, args }; return [{ id: "c-9" }]; } }); } };
   assert.equal(await probeExistingCard(x, "p-1", created, 5000), "c-9");
-  assert.deepEqual(seen.q.where, { projectId: "p-1", action: "teardown.purge", target: "project:p-1", createdAt: { gte: created } });
-  assert.deepEqual(seen.q.orderBy, [{ createdAt: "asc" }, { id: "asc" }]);
+  // M2.5-b5b decision 15 (Codex PR244-r3): a card an Archive retired is excluded, in SQL; the oldest is tracked.
+  assert.deepEqual(seen.q.args, ["p-1", "project:p-1", created]);
+  assert.match(seen.q.sql, /a\.action = 'teardown\.purge' AND a\.target = \$2\s+AND a\.created_at >= \$3::timestamptz AND NOT EXISTS .*teardown\.archive_retired_cards.*ORDER BY a\.created_at ASC, a\.id ASC LIMIT 1/s);
   assert.deepEqual(seen.o, { timeout: 5000, maxWait: 5000 });
-  const none = { $transaction: async (fn) => fn({ approval: { findFirst: async () => null } }) };
+  const none = { $transaction: async (fn) => fn({ $queryRawUnsafe: async () => [] }) };
   assert.equal(await probeExistingCard(none, "p-1", created, 5000), null);
 });
 
@@ -1131,7 +1189,7 @@ test("Decision 34: raiseProbePurgeCard passes the cycle start (or, without one, 
   const CYCLE = new Date("2026-11-28T10:00:00Z");
   const seen = [];
   const d = {
-    stage: async () => "archived", archivedAt: async () => AT, existing: async () => null, archive: async () => {},
+    stage: async () => "archived", archivedAt: async () => AT, existing: async () => null, cycleCard: async () => null, archive: async () => {},
     counts: async () => ({}), outlasts: async () => true, expireStale: async () => {},
     raise: async (c, archivedAt, reuseSince) => { seen.push([archivedAt, reuseSince]); return { id: "card-1", createdAt: new Date(AT.getTime() + 1) }; },
     cycleCard: async () => null, bind: async (id) => id,
