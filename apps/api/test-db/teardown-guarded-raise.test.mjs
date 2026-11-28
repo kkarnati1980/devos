@@ -178,7 +178,7 @@ test("M2.5-b5b decision 15 (Codex PR244-r3): a card an Archive retired is never 
   assert.equal((await probeCardOutcome(db, p.id, old.id, 5000)).card, "missing", "a retired card tracked by id reads as missing");
 });
 
-test("M2.5-b5b decision 18 (Codex PR244-r4): a tracked card's age is measured in Postgres on its own clock", async () => {
+test("M2.5-b5b decision 18, as amended by b5b-1 decision 24: a tracked card's age is measured in Postgres on its own clock, from its raise record", async () => {
   const { probeCardOutcome } = await import("../dist/provision-probe-purge.js");
   const archivedAt = new Date(Date.now() - 60_000);
   const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 30 * DAY) });
