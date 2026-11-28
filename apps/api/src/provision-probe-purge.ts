@@ -1,7 +1,7 @@
 // DEVOS-234 (M2.4-d3c-2a, docs/modules/M2.4.md "M2.4-d3c-2 decisions"): the AT13 probe's purge through M2.5, as any
 // project would be purged: Archive, then Purge, on the production ops, scanners and preflight list, under the M1.7
 // policy with a KK grant (never `allowAll`, never a delete by name). Output is fixed codes only.
-import { PROJECT_LOCK_SQL, bindCycleCardIn, readCycleCardIn, validCycle } from "./approvals.js";
+import { PROJECT_LOCK_SQL, PURGE_CARD_RAISE_ACTION, bindCycleCardIn, readCycleCardIn, validCycle } from "./approvals.js";
 import { PROBE_SLUG, type CardOutcome, type PurgeOutcome } from "./provision-probe.js";
 import { purgeCard } from "./teardown-sweep.js";
 import { PROVISIONER_IDENTITY } from "./provision-runtime.js";
@@ -441,6 +441,19 @@ export async function expireProbePurgeCards(db: any, projectId: string, timeoutM
   if ((await pending()).length) throw new Error("probe-card-still-pending");
 }
 
+/**
+ * Codex PR247-r1: a UTC ISO time exactly as `recordPurgeRaiseIn` and the outcome read write it, as epoch ms, or NaN.
+ * A value that only looks like one (2026-02-30T12:00:00Z) is NaN too: the parsed time must print back to the same day
+ * and time.
+ */
+export function isoMs(v: string): number {
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?Z$/.exec(v);
+  if (!m) return NaN;
+  const ms = Date.parse(`${m[1]}Z`);
+  if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== m[1]) return NaN;
+  return ms + (m[2] ? Number(`0.${m[2]}`) * 1000 : 0);
+}
+
 /** DEVOS-254 decision 4: the probe row's stage and its purge card's status, in one bounded read. */
 export async function probeCardOutcome(db: any, projectId: string, cardId: string, timeoutMs: number): Promise<CardOutcome> {
   return db.$transaction(async (tx: any) => {
@@ -469,12 +482,40 @@ export async function probeCardOutcome(db: any, projectId: string, cardId: strin
     // Codex PR239-r1 (high): AT10 needs the purge to have run under an approved card's grant. Every allowed
     // `teardown.purge` decision for this project since the tracked card was raised must carry a grant issued for one of
     // those cards, and there must be one: a purge under the probe's grant or any other card's never counts.
+    // M2.5-b5b-1 decision 27 (DEVOS-255; replaces the time window, and b5b decisions 23 and 26): "since the card" is
+    // the card's own raise record, `seqAtRaise`, the `main` ledger head written in the guarded raise's transaction.
+    // Every allowed purge decision after it counts, by `seq`, however its app-clock `ts` sorts and whenever the cycle
+    // bound the card, so a purge under any other grant after the raise fails the proof. A card with no raise record
+    // (raised outside the guarded raise, or before this version) has no proof. The same record gives the card's age on
+    // the database clock alone (decision 24 as amended), for the app-clock wait deadline.
+    // Codex PR247-r1: no value of the record is cast in SQL (a cast of a malformed value would abort the whole read).
+    // The values come back as text with the database clock's own `now`, and are parsed here; anything unparseable is
+    // no record, so no proof and no age.
+    const raise: { s: unknown; t: unknown; st: unknown; tt: unknown; now: unknown }[] = ok
+      ? await tx.$queryRawUnsafe(
+        `SELECT e.details ->> 'seqAtRaise' AS s, e.details ->> 'raisedAtDb' AS t,
+            jsonb_typeof(e.details -> 'seqAtRaise') AS st, jsonb_typeof(e.details -> 'raisedAtDb') AS tt,
+            to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS now
+           FROM audit_event e WHERE e.project_id = $1::uuid AND e.action = '${PURGE_CARD_RAISE_ACTION}' AND e.actor = 'system'
+             AND e.details ->> 'cardId' = $2
+           ORDER BY e.occurred_at ASC, e.id ASC LIMIT 1`, projectId, cardId)
+      : [];
+    const rec = raise[0];
+    // `seq` is a Postgres int (Codex PR247-r1 low: every int the writer can store is read, and nothing above it).
+    // Codex PR247-r3 (medium): `->>` erases the JSON type, so the type is read too: `recordPurgeRaiseIn` writes a JSON
+    // number and a JSON string, and a record of any other shape (such as the string "8") is no record.
+    const seqRead = rec?.st === "number" && typeof rec?.s === "string" && /^[0-9]{1,10}$/.test(rec.s) && Number(rec.s) <= 2147483647 ? Number(rec.s) : NaN;
+    const ageRead = rec?.tt === "string" && typeof rec?.t === "string" && typeof rec?.now === "string" ? isoMs(rec.now) - isoMs(rec.t) : NaN;
+    // Codex PR247-r2 (medium): the record is one unit. Unless both values parse, it is no record: no window and no age.
+    const whole = Number.isSafeInteger(seqRead) && Number.isFinite(ageRead);
+    const seqAtRaise = whole ? seqRead : NaN;
+    const ageMs = whole ? ageRead : NaN;
     let byCard = false;
-    if (ok && ids.size > 0 && String(p.stage) === "purged") {
+    if (ok && ids.size > 0 && String(p.stage) === "purged" && Number.isSafeInteger(seqAtRaise) && seqAtRaise >= 0) {
       const ds: { approvalGrant: { approvalId: string | null } | null }[] = await tx.policyDecision.findMany({
-        where: { projectId, ts: { gte: c.createdAt }, enforcedOutcome: "allow", action: { path: ["request", "type"], equals: "teardown.purge" } },
+        where: { projectId, chain: "main", seq: { gt: seqAtRaise }, enforcedOutcome: "allow", action: { path: ["request", "type"], equals: "teardown.purge" } },
         select: { approvalGrant: { select: { approvalId: true } } },
-        orderBy: { ts: "asc" },
+        orderBy: { seq: "asc" },
         take: 50,
       });
       byCard = ds.length > 0 && ds.length < 50 && ds.every((x) => typeof x.approvalGrant?.approvalId === "string" && ids.has(x.approvalGrant.approvalId));
@@ -488,6 +529,7 @@ export async function probeCardOutcome(db: any, projectId: string, cardId: strin
       // Codex PR239-r12: when the tracked card was raised, so the wait is measured from the card, not from the tick
       // that recorded it.
       raisedAt: ok && c.createdAt instanceof Date ? c.createdAt.toISOString() : null,
+      raisedAgoMs: ok && Number.isFinite(ageMs) ? ageMs : null,
       byCard,
     };
   }, { timeout: timeoutMs, maxWait: timeoutMs });

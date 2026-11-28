@@ -248,3 +248,51 @@ test("M2.5-b5e decision 21 item 10 (Codex PR245-r4): a cycle raise never commits
   const c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, bindCycle: 11 });
   assert.equal(await probeCycleCard(db, p.id, 11, 5000), c.id);
 });
+
+test("M2.5-b5b-1 decision 27: a new purge card records the main ledger head and the database clock in its raise's transaction, once", async () => {
+  const { probeCardOutcome } = await import("../dist/provision-probe-purge.js");
+  const head = async () => Number((await db.$queryRaw`SELECT coalesce(max(seq), 0)::int AS s FROM policy_decision WHERE chain = 'main'`)[0].s);
+  const records = (projectId) => db.auditEvent.findMany({ where: { projectId, action: "teardown.purge_card_raise" } });
+  const archivedAt = new Date(Date.now() - 2 * DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
+  const before = await head();
+  const dbBefore = Date.now();
+  const c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+  let rows = await records(p.id);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].details.cardId, c.id);
+  assert.ok(Number.isSafeInteger(rows[0].details.seqAtRaise) && rows[0].details.seqAtRaise >= before && rows[0].details.seqAtRaise <= await head(), "the main ledger head at the raise");
+  // The database clock (here close to the live app clock; never read from it).
+  assert.ok(Math.abs(Date.parse(rows[0].details.raisedAtDb) - dbBefore) < 10 * 60_000, rows[0].details.raisedAtDb);
+  // A guarded raise that dedupes onto the pending card writes no second record.
+  assert.equal((await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false })).id, c.id);
+  assert.equal((await records(p.id)).length, 1);
+  // A plain raise (KK's early ask) of a purge card on another project records its own; a non-purge card never does.
+  const q = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
+  const plain = await approvals.raiseCard(purgeCard(q, {}));
+  rows = await records(q.id);
+  assert.deepEqual(rows.map((r) => r.details.cardId), [plain.id]);
+  await approvals.raiseCard({ gate: "decision", action: "deploy.app", target: `project:${q.id}`, reason: "a decision", projectId: q.id });
+  assert.equal((await records(q.id)).length, 1);
+  // The probe's read of that record, on Postgres: the age is measured on the database clock, and a purged row with an
+  // approved card but no purge decision after `seqAtRaise` is no proof.
+  await db.approval.update({ where: { id: c.id }, data: { status: "approved", decidedAt: new Date(), decidedBy: "kk", confirmationHash: "h" } });
+  await db.project.update({ where: { id: p.id }, data: { stage: "purged" } });
+  const o = await probeCardOutcome(db, p.id, c.id, 5000);
+  assert.equal(o.card, "approved");
+  assert.equal(o.byCard, false);
+  assert.ok(typeof o.raisedAgoMs === "number" && o.raisedAgoMs >= 0 && o.raisedAgoMs < 10 * 60_000, String(o.raisedAgoMs));
+  // A card with no raise record (raised before this version) has no age and no proof.
+  await db.auditEvent.deleteMany({ where: { projectId: p.id, action: "teardown.purge_card_raise" } });
+  assert.equal((await records(p.id)).length, 0);
+  let none = await probeCardOutcome(db, p.id, c.id, 5000);
+  assert.deepEqual([none.raisedAgoMs, none.byCard], [null, false]);
+  // A malformed record (not written by this version) is no record: the read never fails on its cast.
+  // Codex PR247-r1: including a time that only looks like one (30 Feb), which a timestamptz cast would reject.
+  for (const details of [{ seqAtRaise: 1.5, raisedAtDb: "not-a-time" }, { seqAtRaise: 1e10, raisedAtDb: "2026-02-30T12:00:00Z" }, { seqAtRaise: "0", raisedAtDb: new Date().toISOString() }]) {
+    await db.auditEvent.deleteMany({ where: { projectId: p.id, action: "teardown.purge_card_raise" } });
+    await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.purge_card_raise", summary: "malformed", details: { cardId: c.id, ...details } } });
+    none = await probeCardOutcome(db, p.id, c.id, 5000);
+    assert.deepEqual([none.raisedAgoMs, none.byCard], [null, false], JSON.stringify(details));
+  }
+});
