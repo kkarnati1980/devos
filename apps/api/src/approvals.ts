@@ -621,13 +621,17 @@ export async function bindCycleCardIn(tx: any, projectId: string, cycle: number,
   if (had) return had;
   // M2.5-b5b decision 23 (Codex PR246-r1): the policy ledger's position when the card is bound. The AT10 proof counts
   // only purge decisions after it, by `seq` (the ledger appends under its own lock), never by comparing times.
-  const head: { s: unknown }[] = await tx.$queryRaw`SELECT coalesce(max(seq), 0)::int AS s FROM policy_decision WHERE chain = 'main'`;
+  // Decision 24 (Codex PR246-r2): and the database clock when the cycle took the card (`boundAtDb`), so the card wait
+  // is measured as the binding's age inside Postgres, never from a card `created_at` an older version stamped.
+  const head: { s: unknown; t: unknown }[] = await tx.$queryRaw`SELECT coalesce(max(seq), 0)::int AS s,
+    to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS t FROM policy_decision WHERE chain = 'main'`;
   const seqFrom = Number(head?.[0]?.s);
-  if (!Number.isSafeInteger(seqFrom) || seqFrom < 0) throw new ApprovalError("ledger-unreadable", 503);
+  const boundAtDb = head?.[0]?.t;
+  if (!Number.isSafeInteger(seqFrom) || seqFrom < 0 || typeof boundAtDb !== "string" || !Number.isFinite(Date.parse(boundAtDb))) throw new ApprovalError("ledger-unreadable", 503);
   await tx.auditEvent.create({ data: {
     actor: "system", projectId, action: CYCLE_CARD_ACTION,
     summary: `AT10 probe cycle ${cycle} tracks purge card ${cardId}`,
-    details: { cycle: String(cycle), cardId, seqFrom },
+    details: { cycle: String(cycle), cardId, seqFrom, boundAtDb },
   } });
   return cardId;
 }

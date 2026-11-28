@@ -501,8 +501,13 @@ export async function probeCardOutcome(db: any, projectId: string, cardId: strin
       byCard = ds.length > 0 && ds.length < 50 && ds.every((x) => typeof x.approvalGrant?.approvalId === "string" && ids.has(x.approvalGrant.approvalId));
     }
     // Decision 18 (Codex PR244-r4): the tracked card's age on the database clock alone, for the app-clock wait deadline.
+    // Decision 24 (Codex PR246-r2, medium): the age of the card's earliest cycle binding (`boundAtDb`, database clock),
+    // not of its `created_at`: a card raised before this version has an app-clock `created_at`, and its age on the
+    // database clock could end KK's 8-day window at once. A card with no such binding has no age (the record time is used).
     const age: { ms: unknown }[] = ok ? await tx.$queryRawUnsafe(
-      `SELECT (EXTRACT(EPOCH FROM (clock_timestamp() - a.created_at)) * 1000)::float8 AS ms FROM approval a WHERE a.id = $1::uuid`, cardId) : [];
+      `SELECT (EXTRACT(EPOCH FROM (clock_timestamp() - min((e.details ->> 'boundAtDb')::timestamptz))) * 1000)::float8 AS ms FROM audit_event e
+         WHERE e.project_id = $1::uuid AND e.action = '${CYCLE_CARD_ACTION}' AND e.details ->> 'cardId' = $2 AND jsonb_typeof(e.details -> 'boundAtDb') = 'string'`,
+      projectId, cardId) : [];
     const ageMs = Number(age?.[0]?.ms);
     const newest = approved[0];
     const decided = newest ? newest.decidedAt : ok ? c.decidedAt : null;

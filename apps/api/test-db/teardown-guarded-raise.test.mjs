@@ -178,11 +178,17 @@ test("M2.5-b5b decision 15 (Codex PR244-r3): a card an Archive retired is never 
   assert.equal((await probeCardOutcome(db, p.id, old.id, 5000)).card, "missing", "a retired card tracked by id reads as missing");
 });
 
-test("M2.5-b5b decision 18 (Codex PR244-r4): a tracked card's age is measured in Postgres on its own clock", async () => {
+test("M2.5-b5b decisions 18 and 24 (Codex PR244-r4, PR246-r2): a tracked card's age is its binding's, measured in Postgres", async () => {
   const { probeCardOutcome } = await import("../dist/provision-probe-purge.js");
   const archivedAt = new Date(Date.now() - 60_000);
   const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 30 * DAY) });
-  const c = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+  // Decision 24 (Codex PR246-r2): an unbound card has no age; a card bound to a cycle is aged from its binding.
+  const unbound = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+  assert.equal((await probeCardOutcome(db, p.id, unbound.id, 5000)).raisedAgoMs, null, "no binding, no age");
+  await db.approval.update({ where: { id: unbound.id }, data: { status: "expired", decidedAt: new Date(), decidedBy: "system" } });
+  const c = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, bindCycle: 31 });
+  // A created_at far in the past (an app clock behind, before this version) does not age the card.
+  await db.approval.update({ where: { id: c.id }, data: { createdAt: new Date(archivedAt.getTime() + 1) } });
   const out = await probeCardOutcome(db, p.id, c.id, 5000);
   assert.equal(typeof out.raisedAgoMs, "number");
   assert.ok(out.raisedAgoMs >= 0 && out.raisedAgoMs < 60_000, String(out.raisedAgoMs));

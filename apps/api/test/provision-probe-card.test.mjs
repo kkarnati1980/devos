@@ -546,7 +546,7 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
       $queryRawUnsafe: async (sql, ...args) => {
         if (sql.includes("status = 'approved'")) { seen.a = { sql, args }; return approved; }
         // M2.5-b5b decision 18: the card's age, measured in Postgres on its own clock.
-        if (sql.includes("clock_timestamp()")) { seen.age = { sql, args }; return [{ ms: "42.5" }]; }
+        if (sql.includes("boundAtDb")) { seen.age = { sql, args }; return [{ ms: "42.5" }]; }
         // M2.5-b5b decision 23: the ledger position recorded with the card's cycle binding.
         if (sql.includes("seqFrom")) { seen.from = { sql, args }; return [{ s: bindSeq }]; }
         return retired ? [{ id: "c-1" }] : [];
@@ -589,8 +589,9 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
   const twin = { approvalGrant: { approvalId: "c-2" } };
   r = await run([twin], [{ id: "c-2", decidedAt: later }, { id: "c-1", decidedAt: created }]);
   assert.deepEqual(r.out, { stage: "purged", card: "approved", decidedAt: later.toISOString(), raisedAt: created.toISOString(), raisedAgoMs: 42.5, byCard: true });
-  assert.deepEqual(r.seen.age.args, ["c-1"]);
-  assert.match(r.seen.age.sql, /EXTRACT\(EPOCH FROM \(clock_timestamp\(\) - a\.created_at\)\) \* 1000/);
+  // M2.5-b5b decision 24 (Codex PR246-r2): the age of the card's earliest binding on the database clock, never created_at.
+  assert.deepEqual(r.seen.age.args, ["p-1", "c-1"]);
+  assert.match(r.seen.age.sql, /clock_timestamp\(\) - min\(\(e\.details ->> 'boundAtDb'\)::timestamptz\).*e\.action = 'provision\.probe_cycle_card'.*e\.details ->> 'cardId' = \$2/s);
   // A grant for a card that is not an approved purge card of this archive never counts, and no approved card at all is
   // the tracked card's own status.
   assert.equal((await run([twin])).out.byCard, false);
