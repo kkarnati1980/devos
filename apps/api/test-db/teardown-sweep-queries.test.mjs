@@ -321,6 +321,10 @@ test("approvedCandidates and pendingToClose (Codex PR249-r3, design note 2): onl
   const now = new Date();
   const got = await q.approvedCandidates(now, [skipped.id], 50);
   assert.ok(!got.some((c) => c.id === goneCard.id), "a card of a project no longer archived is left out");
+  // Codex PR249-r4: with a project id, only that project's queued approvals (the daily run and the early ask).
+  assert.deepEqual((await q.approvedCandidates(now, [], 50, p.id)).map((c) => c.id), [current.id, skipped.id]);
+  const other = await mk({ stage: "archived", archivedAt, purgeAfter });
+  assert.deepEqual(await q.approvedCandidates(now, [], 50, other.id), [], "another project's approvals are never returned");
   const mine = got.filter((c) => c.projectId === p.id);
   assert.deepEqual(mine.map((c) => c.id), [current.id], "only the actionable approved card; retired, spent, earlier-archive and skipped ones are left out");
   assert.equal(mine[0].status, "approved");

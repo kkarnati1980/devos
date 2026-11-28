@@ -1001,3 +1001,28 @@ test("Codex PR249-r3 (design note 2): with the store wiring, the sweep acts on s
   assert.deepEqual(calls.approved, [[T0, [], CARD_PAGE]], "nothing waiting or stopped yet");
   assert.deepEqual(calls.purge, [[P, "g1"]], "the store-chosen approval is purged");
 });
+
+test("Codex PR249-r4 (design note 2): the daily run and the early ask see a queued approval the store chose, however many retired cards fill the project's page", async () => {
+  const proj = { id: P, slug: "acme", stage: "archived", archivedAt: new Date(T0 - 31 * DAY), purgeAfter: new Date(T0 - DAY) };
+  // 50 retired cards dated a year ahead fill any newest-first page of every status.
+  const page = Array.from({ length: 50 }, (_, i) => ({ id: `r${i}`, status: "approved", action: PURGE_ACTION, target: `project:${P}`, projectId: P, createdAt: new Date(T0 + 365 * DAY + i), decidedAt: new Date(T0) }));
+  const queued = { id: "a1", status: "approved", action: PURGE_ACTION, target: `project:${P}`, projectId: P, createdAt: new Date(T0 - 2 * DAY), decidedAt: new Date(T0 - DAY) };
+  const raised = [];
+  const asked = [];
+  const job = new TeardownSweepJob({
+    listDue: async () => [{ ...proj }], project: async () => ({ ...proj }), activeCounts: async () => ({}),
+    cards: async (f) => (f.status === "pending" || f.status ? [] : page.slice(0, f.limit)),
+    raise: async () => ({}), raiseLocked: async (c) => { raised.push(c); return { id: "new" }; },
+    expire: async () => [], unspentGrant: async (id) => (id === "a1" ? "g1" : null),
+    purge: async () => { throw new Error("not in this test"); },
+    keepArchived: async () => null, keepCandidates: async () => [], pendingToClose: async () => [],
+    approvedCandidates: async (now, skip, limit, projectId) => { asked.push(projectId ?? null); return projectId === P ? [queued] : []; },
+    periodSummary: async () => ({ expired: 0, rejected: false }), storeNow: async () => new Date(T0),
+    log: () => {}, now: () => T0,
+  });
+  await job.tick();
+  assert.equal(raised.length, 0, "the daily run raises no second card while the approval is queued");
+  assert.ok(asked.includes(P), "the daily run asked the store for this project's approvals");
+  assert.deepEqual(await job.askPurge(P), { ok: false, code: "purge-already-approved" });
+  assert.equal(raised.length, 0);
+});

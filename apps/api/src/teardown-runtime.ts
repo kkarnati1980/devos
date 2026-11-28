@@ -226,7 +226,7 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
       });
     },
     // Codex PR249-r3 (design note 2): the purge executor's approved cards, chosen here by the conditions it acts on.
-    approvedCandidates: async (now: Date, skip: readonly string[], limit: number) =>
+    approvedCandidates: async (now: Date, skip: readonly string[], limit: number, projectId?: string) =>
       cardRows(await tx((t: any) => t.$queryRawUnsafe(
         `SELECT ${CARD_COLS} FROM approval a JOIN project p ON p.id = a.project_id
           WHERE a.status = 'approved' AND a.action = 'teardown.purge' AND a.target = 'project:' || p.id::text
@@ -236,8 +236,9 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
             AND EXISTS (SELECT 1 FROM approval_grant g WHERE g.approval_id = a.id AND g.revoked_at IS NULL
               AND g.expires_at > $1::timestamptz AND g.uses = 0 AND g.max_uses >= 1)
             AND NOT (a.id::text = ANY($2::text[]))
+            AND ($4::uuid IS NULL OR a.project_id = $4::uuid)
           ORDER BY a.created_at DESC, a.id LIMIT $3::int`,
-        now, [...skip], limit))),
+        now, [...skip], limit, projectId ?? null))),
     // Codex PR249-r3 (design note 2): pending purge cards to close (project restored, or unanswered past the cutoff).
     pendingToClose: async (cutoff: Date, limit: number) =>
       cardRows(await tx((t: any) => t.$queryRawUnsafe(
