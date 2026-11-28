@@ -574,6 +574,7 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
   }
   bindSeq = 7;
   r = await run([mine, mine]);
+  assert.equal(r.out.byCard, true, "a recorded position reads the decisions again");
   for (const ds of [[], [mine, { approvalGrant: { approvalId: "other" } }], [{ approvalGrant: null }], Array(50).fill(mine)]) {
     assert.equal((await run(ds)).out.byCard, false, JSON.stringify(ds).slice(0, 80));
   }
