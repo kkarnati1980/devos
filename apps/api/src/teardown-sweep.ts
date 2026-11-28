@@ -485,6 +485,8 @@ export class TeardownSweepJob {
         if (this.purging.has(p.id)) continue; // a purge started during the awaits above (Codex PR242-r3 (2))
         // M2.5-b5b-2a-2 design note 3: shouldRaise is only a first filter; the raise's own transaction decides every blocker.
         const r = await this.d.raiseLocked(purgeCard(p, counts), { archivedAt: p.archivedAt, due: true, blockers: { skipApprovals: [], period: { maxUnanswered: MAX_UNANSWERED }, stopAction: PURGE_STOPPED_ACTION } });
+        // Design note 3: an unreadable blocker read is a failure of this tick (as `period-unreadable`), never a skip.
+        if ("refused" in r && r.refused === "blockers-unreadable") throw new Error("blockers-unreadable");
         if ("refused" in r) {
           // Purged, restored, archived again or kept archived since listDue: the locked re-read is the newer word.
           this.d.log({ level: "info", msg: "teardown-purge-card-skipped", projectId: p.id, code: r.refused });
@@ -593,6 +595,8 @@ export class TeardownSweepJob {
       this.d.log({ level: "info", msg: "teardown-purge-ask-refused", projectId: p.id, code: r.refused });
       // Design note 3: an approval committed after the checks above answers as it would have before them.
       if (r.refused === "purge-already-approved") return { ok: false, code: "purge-already-approved" };
+      // Pre-review low 3: a broken blocker read is an error for KK's ask, never "not archived".
+      if (r.refused === "blockers-unreadable") throw new Error("blockers-unreadable");
       return { ok: false, code: r.refused === "project-not-found" ? "project-not-found" : "not_archived" };
     }
     const card = r as { id?: unknown };

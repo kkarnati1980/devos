@@ -509,14 +509,14 @@ test("M2.5-b5b-2a-2 design note 3: a spent, skipped or earlier-archive approval 
   assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: true, blockers: DAILY }), { refused: "purge-already-approved" }, "the skipped one blocks the daily run");
   const ask = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, blockers: { skipApprovals: [skipped.id] } });
   assert.equal(typeof ask.id, "string", "spent, skipped and earlier-archive approvals block nothing");
-  await db.approval.update({ where: { id: ask.id }, data: { status: "expired" } });
+  await db.approval.update({ where: { id: ask.id }, data: { status: "expired", decidedAt: new Date(), decidedBy: "system:test" } });
   // An open stop card refuses the daily raise.
   const stop = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.stop-report", target: `project:${p.id}`, reason: "stopped" } });
   assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: true, blockers: { ...DAILY, skipApprovals: [skipped.id] } }), { refused: "purge-stopped" });
-  await db.approval.update({ where: { id: stop.id }, data: { status: "expired" } });
+  await db.approval.update({ where: { id: stop.id }, data: { status: "expired", decidedAt: new Date(), decidedBy: "system:test" } });
   // One expiry in the period (the ask above, dated after purge_after) is under the allowance of 2; a second uses it up.
   const one = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: true, blockers: { ...DAILY, skipApprovals: [skipped.id] } });
   assert.equal(typeof one.id, "string");
-  await db.approval.update({ where: { id: one.id }, data: { status: "expired" } });
+  await db.approval.update({ where: { id: one.id }, data: { status: "expired", decidedAt: new Date(), decidedBy: "system:test" } });
   assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: true, blockers: { ...DAILY, skipApprovals: [skipped.id] } }), { refused: "period-unanswered" });
 });

@@ -920,7 +920,7 @@ export class MemoryApprovalStore implements ApprovalStore {
       // M2.5-b5b-2a-2 design note 3: with no pending twin, the blockers are read in this same serialised step.
       if (guard.blockers) {
         const pid = input.projectId ?? null;
-        const same = (c: Card) => c.projectId === pid && c.action === input.action && c.target === input.target;
+        const same = (c: Card) => c.projectId === pid && c.gate === input.gate && c.action === input.action && c.target === input.target;
         const twin = [...this.cards.values()].some((c) => same(c) && c.status === "pending");
         if (!twin) {
           const row = this.guardRow?.(guard.projectId) ?? null;
