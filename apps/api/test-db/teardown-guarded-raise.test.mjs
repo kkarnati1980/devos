@@ -218,6 +218,10 @@ test("M2.5-b5e decision 21 (Codex PR244-r6): a probe cycle's card is bound by id
   assert.equal(typeof a.id, "string");
   assert.equal(await probeCycleCard(db, p.id, 7, 5000), a.id, "bound in the raise's own transaction");
   assert.equal(await probeCycleCard(db, p.id, 8, 5000), null, "another cycle has no card");
+  // M2.5-b5b decision 23 (Codex PR246-r1): the binding records the policy ledger's position, by seq.
+  const head = (await db.$queryRaw`SELECT coalesce(max(seq), 0)::int AS s FROM policy_decision WHERE chain = 'main'`)[0].s;
+  const bindRow = await db.auditEvent.findFirst({ where: { projectId: p.id, action: "provision.probe_cycle_card" } });
+  assert.ok(Number.isSafeInteger(bindRow.details.seqFrom) && bindRow.details.seqFrom >= 0 && bindRow.details.seqFrom <= head, "seqFrom is the ledger head at bind time (other files may append after)");
   // KK restores and archives again; his raw re-archive moves archived_at, so a plain guarded raise is refused.
   const later = new Date(archivedAt.getTime() + 60_000);
   await db.project.update({ where: { id: p.id }, data: { archivedAt: later } });

@@ -536,6 +536,7 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
   const created = new Date("2026-11-25T10:00:00Z");
   const card = { status: "approved", decidedAt: created, createdAt: created, projectId: "p-1", action: "teardown.purge" };
   let retired = false;
+  let bindSeq = 7;
   const run = async (decisions, approved = [{ id: "c-1", decidedAt: created }], archivedAt = new Date("2026-11-25T09:00:00Z")) => {
     const seen = {};
     const tx = {
@@ -546,6 +547,8 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
         if (sql.includes("status = 'approved'")) { seen.a = { sql, args }; return approved; }
         // M2.5-b5b decision 18: the card's age, measured in Postgres on its own clock.
         if (sql.includes("clock_timestamp()")) { seen.age = { sql, args }; return [{ ms: "42.5" }]; }
+        // M2.5-b5b decision 23: the ledger position recorded with the card's cycle binding.
+        if (sql.includes("seqFrom")) { seen.from = { sql, args }; return [{ s: bindSeq }]; }
         return retired ? [{ id: "c-1" }] : [];
       },
       policyDecision: { findMany: async (q) => { seen.q = q; return decisions; } },
@@ -556,8 +559,21 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
   const mine = { approvalGrant: { approvalId: "c-1" } };
   let r = await run([mine, mine]);
   assert.equal(r.out.byCard, true);
-  assert.deepEqual(r.seen.q.where, { projectId: "p-1", ts: { gte: created }, enforcedOutcome: "allow", action: { path: ["request", "type"], equals: "teardown.purge" } });
+  // M2.5-b5b decision 23 (Codex PR246-r1): decisions after the binding's ledger position, by seq, never by time.
+  assert.deepEqual(r.seen.q.where, { projectId: "p-1", chain: "main", seq: { gt: 7 }, enforcedOutcome: "allow", action: { path: ["request", "type"], equals: "teardown.purge" } });
+  assert.deepEqual(r.seen.q.orderBy, { seq: "asc" });
   assert.equal(r.seen.q.take, 50);
+  assert.deepEqual(r.seen.from.args, ["p-1", "c-1"]);
+  assert.match(r.seen.from.sql, /min\(\(e\.details ->> 'seqFrom'\)::int\).*e\.action = 'provision\.probe_cycle_card'.*e\.details ->> 'cardId' = \$2/s);
+  // A card with no binding position (unbound, or bound before this version) has no proof, whatever the decisions say.
+  for (const none of [null, "x", -1]) {
+    bindSeq = none;
+    r = await run([mine, mine]);
+    assert.equal(r.out.byCard, false, String(none));
+    assert.equal(r.seen.q, undefined, "no decision read");
+  }
+  bindSeq = 7;
+  r = await run([mine, mine]);
   for (const ds of [[], [mine, { approvalGrant: { approvalId: "other" } }], [{ approvalGrant: null }], Array(50).fill(mine)]) {
     assert.equal((await run(ds)).out.byCard, false, JSON.stringify(ds).slice(0, 80));
   }

@@ -619,10 +619,15 @@ export async function readCycleCardIn(tx: any, projectId: string, cycle: number)
 export async function bindCycleCardIn(tx: any, projectId: string, cycle: number, cardId: string): Promise<string> {
   const had = await readCycleCardIn(tx, projectId, cycle);
   if (had) return had;
+  // M2.5-b5b decision 23 (Codex PR246-r1): the policy ledger's position when the card is bound. The AT10 proof counts
+  // only purge decisions after it, by `seq` (the ledger appends under its own lock), never by comparing times.
+  const head: { s: unknown }[] = await tx.$queryRaw`SELECT coalesce(max(seq), 0)::int AS s FROM policy_decision WHERE chain = 'main'`;
+  const seqFrom = Number(head?.[0]?.s);
+  if (!Number.isSafeInteger(seqFrom) || seqFrom < 0) throw new ApprovalError("ledger-unreadable", 503);
   await tx.auditEvent.create({ data: {
     actor: "system", projectId, action: CYCLE_CARD_ACTION,
     summary: `AT10 probe cycle ${cycle} tracks purge card ${cardId}`,
-    details: { cycle: String(cycle), cardId },
+    details: { cycle: String(cycle), cardId, seqFrom },
   } });
   return cardId;
 }

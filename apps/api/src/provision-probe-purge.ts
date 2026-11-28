@@ -1,7 +1,7 @@
 // DEVOS-234 (M2.4-d3c-2a, docs/modules/M2.4.md "M2.4-d3c-2 decisions"): the AT13 probe's purge through M2.5, as any
 // project would be purged: Archive, then Purge, on the production ops, scanners and preflight list, under the M1.7
 // policy with a KK grant (never `allowAll`, never a delete by name). Output is fixed codes only.
-import { PROJECT_LOCK_SQL, bindCycleCardIn, readCycleCardIn, validCycle } from "./approvals.js";
+import { CYCLE_CARD_ACTION, PROJECT_LOCK_SQL, bindCycleCardIn, readCycleCardIn, validCycle } from "./approvals.js";
 import { PROBE_SLUG, type CardOutcome, type PurgeOutcome } from "./provision-probe.js";
 import { purgeCard } from "./teardown-sweep.js";
 import { PROVISIONER_IDENTITY } from "./provision-runtime.js";
@@ -480,12 +480,22 @@ export async function probeCardOutcome(db: any, projectId: string, cardId: strin
     // Codex PR239-r1 (high): AT10 needs the purge to have run under an approved card's grant. Every allowed
     // `teardown.purge` decision for this project since the tracked card was raised must carry a grant issued for one of
     // those cards, and there must be one: a purge under the probe's grant or any other card's never counts.
+    // M2.5-b5b decision 23 (Codex PR246-r1, medium): "since the card" is the policy ledger position recorded when the
+    // card was bound to its cycle (`seqFrom`, the lowest across its bindings), not `ts >= created_at`: `ts` is an app
+    // clock and `created_at` the database clock, so a lagging fallback purge could sort before the card and be left out.
+    // A card with no binding (or one written before this version) has no position, so there is no proof.
     let byCard = false;
-    if (ok && ids.size > 0 && String(p.stage) === "purged") {
+    const from: { s: unknown }[] = ok && ids.size > 0 && String(p.stage) === "purged"
+      ? await tx.$queryRawUnsafe(
+        `SELECT min((e.details ->> 'seqFrom')::int) AS s FROM audit_event e WHERE e.project_id = $1::uuid AND e.action = '${CYCLE_CARD_ACTION}'
+           AND e.details ->> 'cardId' = $2 AND jsonb_typeof(e.details -> 'seqFrom') = 'number'`, projectId, cardId)
+      : [];
+    const seqFrom = from.length > 0 && from[0]?.s !== null ? Number(from[0]?.s) : NaN;
+    if (Number.isSafeInteger(seqFrom) && seqFrom >= 0) {
       const ds: { approvalGrant: { approvalId: string | null } | null }[] = await tx.policyDecision.findMany({
-        where: { projectId, ts: { gte: c.createdAt }, enforcedOutcome: "allow", action: { path: ["request", "type"], equals: "teardown.purge" } },
+        where: { projectId, chain: "main", seq: { gt: seqFrom }, enforcedOutcome: "allow", action: { path: ["request", "type"], equals: "teardown.purge" } },
         select: { approvalGrant: { select: { approvalId: true } } },
-        orderBy: { ts: "asc" },
+        orderBy: { seq: "asc" },
         take: 50,
       });
       byCard = ds.length > 0 && ds.length < 50 && ds.every((x) => typeof x.approvalGrant?.approvalId === "string" && ids.has(x.approvalGrant.approvalId));
