@@ -757,12 +757,6 @@ export class MemoryApprovalStore implements ApprovalStore {
       // Item 10 (Codex PR245-r4): a cycle raise never stores a card it cannot bind.
       const archivedAt = this.guardRow?.(guard.projectId)?.archivedAt ?? null;
       if (cycleClockBehind(guard, archivedAt, now)) return { refused: "clock-behind-archive" };
-      if (guard.bindCycle !== undefined && archivedAt instanceof Date) {
-        const twin = [...this.cards.values()].find(
-          (c) => c.status === "pending" && c.projectId === (input.projectId ?? null) && c.gate === input.gate && c.action === input.action && c.target === input.target,
-        );
-        if (twin && !boundable(twin.createdAt, archivedAt)) throw new ApprovalError("cycle-card-unbound", 409);
-      }
       // Decision 34: the oldest card of this project, action and target since `reuseSince`, any status.
       const from = reuseFrom(guard, this.guardRow?.(guard.projectId)?.archivedAt ?? null);
       if (from) {
@@ -771,6 +765,13 @@ export class MemoryApprovalStore implements ApprovalStore {
           .filter((c) => c.projectId === (input.projectId ?? null) && c.gate === input.gate && c.action === input.action && c.target === input.target && c.createdAt.getTime() >= since)
           .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))[0];
         if (had) return { card: { ...had }, created: false };
+      }
+      // Item 10, after the reuse as in Postgres: a pending twin that cannot be bound is refused before anything is stored.
+      if (guard.bindCycle !== undefined && archivedAt instanceof Date) {
+        const twin = [...this.cards.values()].find(
+          (c) => c.status === "pending" && c.projectId === (input.projectId ?? null) && c.gate === input.gate && c.action === input.action && c.target === input.target,
+        );
+        if (twin && !boundable(twin.createdAt, archivedAt)) throw new ApprovalError("cycle-card-unbound", 409);
       }
       return this.raiseNow(input, [], audit, now);
     }

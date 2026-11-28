@@ -236,7 +236,10 @@ test("M2.5-b5e decision 21 item 10 (Codex PR245-r4): a cycle raise never commits
   // A pending card from before the archive (an early ask under the behind clock, no cycle): the cycle raise would
   // dedupe onto it and could not bind it, so the whole transaction rolls back.
   const old = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+  const audits = () => db.auditEvent.count({ where: { projectId: p.id } });
+  const before = await audits();
   await assert.rejects(liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, bindCycle: 11 }), /cycle-card-unbound/);
+  assert.equal(await audits(), before, "the raise's audit rows are rolled back too");
   const cards = await cardsOf(p.id);
   assert.deepEqual(cards.map((c) => [c.id, c.status]), [[old.id, "pending"]], "nothing new committed");
   assert.equal(await probeCycleCard(db, p.id, 11, 5000), null);
