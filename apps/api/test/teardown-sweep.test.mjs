@@ -1049,3 +1049,26 @@ test("Codex PR250-r1 (design note 2): the early ask asks the store for a ready a
   all = [...waiting];
   assert.deepEqual(await job.askPurge(P), { ok: false, code: "purge-waits-for-daily-run" }, "only waiting approvals: it waits");
 });
+
+test("Codex PR250-r2 (design note 2): the store's answer that an approval is queued is not re-checked away, and is asked for one row", async () => {
+  const proj = { id: P, slug: "acme", stage: "archived", archivedAt: new Date(T0 - 31 * DAY), purgeAfter: new Date(T0 - DAY) };
+  const older = { id: "older", status: "approved", action: PURGE_ACTION, target: `project:${P}`, projectId: P, createdAt: new Date(T0 - 2 * DAY), decidedAt: new Date(T0) };
+  const raised = [];
+  const asks = [];
+  const job = new TeardownSweepJob({
+    listDue: async () => [{ ...proj }], project: async () => ({ ...proj }), activeCounts: async () => ({}),
+    cards: async () => [], raise: async () => ({}), raiseLocked: async (c) => { raised.push(c); return { id: "new" }; },
+    expire: async () => [],
+    // A per-row grant read after the store's answer (here: the newer rows' grants were spent meanwhile) must not decide.
+    unspentGrant: async () => null,
+    purge: async () => { throw new Error("not in this test"); },
+    keepArchived: async () => null, keepCandidates: async () => [], pendingToClose: async () => [],
+    approvedCandidates: async (now, skip, limit, projectId) => { if (projectId) asks.push(limit); return projectId === P ? [older].slice(0, limit) : []; },
+    periodSummary: async () => ({ expired: 0, rejected: false }), storeNow: async () => new Date(T0),
+    log: () => {}, now: () => T0,
+  });
+  await job.tick();
+  assert.equal(raised.length, 0, "no second card while the store says an approval is queued");
+  assert.deepEqual(await job.askPurge(P), { ok: false, code: "purge-already-approved" });
+  assert.ok(asks.length >= 2 && asks.every((l) => l === 1), "an existence read: one row");
+});
