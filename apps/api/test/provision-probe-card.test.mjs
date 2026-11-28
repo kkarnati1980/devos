@@ -1221,7 +1221,7 @@ test("Decision 34: raiseProbePurgeCard passes the cycle start (or, without one, 
     stage: async () => "archived", archivedAt: async () => AT, existing: async () => null, cycleCard: async () => null, archive: async () => {},
     counts: async () => ({}), outlasts: async () => true, expireStale: async () => {},
     raise: async (c, archivedAt, reuseSince) => { seen.push([archivedAt, reuseSince]); return { id: "card-1", createdAt: new Date(AT.getTime() + 1) }; },
-    cycleCard: async () => null, bind: async (id) => id,
+    bind: async (id) => id,
   };
   assert.equal(await raiseProbePurgeCard("p-1", d, CYCLE), "card-1");
   assert.equal(await raiseProbePurgeCard("p-1", d), "card-1");

@@ -366,9 +366,12 @@ test("M2.5-b5b decision 25 (Codex PR246-r3): a card an Archive retired is never 
   assert.equal(await bindProbeCycleCard(db, p.id, 21, live.id, 5000), live.id);
 });
 
-// M2.5-b5b-2 (carried from b5b-1): AT10's proof against real `main`-chain receipts. Each receipt is appended the way
-// the ledger's own trigger requires (the next `seq`, `prev_hash` the previous receipt's hash), inside one statement so
-// the trigger's chain lock orders it; the proof reads only `seq`, the outcome, the request type and the grant's card.
+// M2.5-b5b-2 (carried from b5b-1): AT10's proof against real `main`-chain receipts. Each receipt passes the ledger's
+// own chain trigger (the next `seq`, `prev_hash` the previous receipt's hash); the head is read in the statement's
+// snapshot, so this relies on this job's files running one at a time (`--test-concurrency=1`) with nothing else
+// appending. The receipts carry a test HMAC, so this job's database (a throwaway CI service, never a real ledger) no
+// longer verifies as a chain afterwards; no api test-db file verifies it. The proof reads only `seq`, the outcome, the
+// request type and the grant's card.
 test("M2.5-b5b-2: the AT10 proof on real main-chain receipts: the card's own grant after the raise passes; another grant after the raise fails; one before the raise is not counted", async () => {
   const { probeCardOutcome } = await import("../dist/provision-probe-purge.js");
   const hex = () => randomBytes(32).toString("hex");
@@ -420,7 +423,7 @@ test("M2.5-b5b-2: the AT10 proof on real main-chain receipts: the card's own gra
   assert.equal(rec.actor, "system");
   assert.equal((await probeCardOutcome(db, p.id, c.id, 5000)).byCard, true);
   await db.auditEvent.deleteMany({ where: { projectId: p.id, action: "teardown.purge_card_raise" } });
-  await db.auditEvent.create({ data: { actor: "kk:test", projectId: p.id, action: "teardown.purge_card_raise", summary: "not the system", details: rec.details } });
+  await db.auditEvent.create({ data: { actor: "agent", projectId: p.id, action: "teardown.purge_card_raise", summary: "not the system", details: rec.details } });
   o = await probeCardOutcome(db, p.id, c.id, 5000);
   assert.deepEqual([o.byCard, o.raisedAgoMs], [false, null], "a non-system raise record is no record");
 });
