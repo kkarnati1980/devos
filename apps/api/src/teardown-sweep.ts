@@ -522,8 +522,9 @@ export class TeardownSweepJob {
       ? await this.d.periodSummary(p.id, p.purgeAfter)
       : { expired: own.filter((c) => c.status === "expired").length, rejected: own.some((c) => c.status === "rejected") };
     if (period.rejected) return false;
-    // Pre-review (r5) 5: an approval stopped for good never runs again here, so (as for the early ask) it blocks nothing.
-    if ((await this.queuedApprovals(p, cards, [...this.stopped])).length) return false;
+    // b5b-2a-1 pre-review low 1: as on main, every approval of this archive with an unspent grant blocks the daily card,
+    // a stopped one included (a restart empties `stopped`, and that approval would then run again beside a new card).
+    if ((await this.queuedApprovals(p, cards, [])).length) return false;
     const stops = await this.d.cards({ status: "pending", action: PURGE_STOPPED_ACTION, target: target(p.id), limit: 1 });
     if (stops.length) return false;
     return period.expired < MAX_UNANSWERED;
