@@ -491,17 +491,21 @@ export async function probeCardOutcome(db: any, projectId: string, cardId: strin
     // Codex PR247-r1: no value of the record is cast in SQL (a cast of a malformed value would abort the whole read).
     // The values come back as text with the database clock's own `now`, and are parsed here; anything unparseable is
     // no record, so no proof and no age.
-    const raise: { s: unknown; t: unknown; now: unknown }[] = ok
+    const raise: { s: unknown; t: unknown; st: unknown; tt: unknown; now: unknown }[] = ok
       ? await tx.$queryRawUnsafe(
         `SELECT e.details ->> 'seqAtRaise' AS s, e.details ->> 'raisedAtDb' AS t,
+            jsonb_typeof(e.details -> 'seqAtRaise') AS st, jsonb_typeof(e.details -> 'raisedAtDb') AS tt,
             to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS now
-           FROM audit_event e WHERE e.project_id = $1::uuid AND e.action = '${PURGE_CARD_RAISE_ACTION}' AND e.details ->> 'cardId' = $2
+           FROM audit_event e WHERE e.project_id = $1::uuid AND e.action = '${PURGE_CARD_RAISE_ACTION}' AND e.actor = 'system'
+             AND e.details ->> 'cardId' = $2
            ORDER BY e.occurred_at ASC, e.id ASC LIMIT 1`, projectId, cardId)
       : [];
     const rec = raise[0];
     // `seq` is a Postgres int (Codex PR247-r1 low: every int the writer can store is read, and nothing above it).
-    const seqRead = typeof rec?.s === "string" && /^[0-9]{1,10}$/.test(rec.s) && Number(rec.s) <= 2147483647 ? Number(rec.s) : NaN;
-    const ageRead = typeof rec?.t === "string" && typeof rec?.now === "string" ? isoMs(rec.now) - isoMs(rec.t) : NaN;
+    // Codex PR247-r3 (medium): `->>` erases the JSON type, so the type is read too: `recordPurgeRaiseIn` writes a JSON
+    // number and a JSON string, and a record of any other shape (such as the string "8") is no record.
+    const seqRead = rec?.st === "number" && typeof rec?.s === "string" && /^[0-9]{1,10}$/.test(rec.s) && Number(rec.s) <= 2147483647 ? Number(rec.s) : NaN;
+    const ageRead = rec?.tt === "string" && typeof rec?.t === "string" && typeof rec?.now === "string" ? isoMs(rec.now) - isoMs(rec.t) : NaN;
     // Codex PR247-r2 (medium): the record is one unit. Unless both values parse, it is no record: no window and no age.
     const whole = Number.isSafeInteger(seqRead) && Number.isFinite(ageRead);
     const seqAtRaise = whole ? seqRead : NaN;
