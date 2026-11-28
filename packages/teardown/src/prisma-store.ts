@@ -55,16 +55,63 @@ export class PrismaTeardownStore extends PrismaStore implements TeardownStore {
     };
   }
 
-  async markArchived(projectId: string, at: Date, purgeAfter: Date): Promise<void> {
-    await this.tdb.$transaction(async (tx: any) => {
+  async markArchived(projectId: string, at: Date, purgeAfter: Date): Promise<{ archivedAt: Date; purgeAfter: Date }> {
+    const windowMs = purgeAfter.getTime() - at.getTime();
+    if (!Number.isSafeInteger(windowMs) || windowMs <= 0) throw new Error("archive window must be positive");
+    return this.tdb.$transaction(async (tx: any) => {
       const p = await tx.project.findUnique({ where: { id: projectId }, select: { stage: true } });
       if (!p) throw new Error("project_not_found");
-      await tx.project.update({ where: { id: projectId }, data: { stage: "archived", archivedAt: at, purgeAfter } });
+      // M2.5-b5b decision 1: one database clock, cut to whole milliseconds, so the guarded raise's exact archive
+      // equality (b5a decision 7) holds for the millisecond Date every reader gets, and `purge_after` is the window
+      // after that same instant. `at` (the app clock) only carries the window.
+      const rows: { archivedAt: Date; purgeAfter: Date }[] = await tx.$queryRaw`
+        WITH n AS (SELECT date_trunc('milliseconds', clock_timestamp()) AS t)
+        UPDATE project SET stage = 'archived', archived_at = n.t, purge_after = n.t + (${windowMs}::bigint * interval '1 millisecond'), updated_at = n.t
+        FROM n WHERE project.id = ${projectId}::uuid
+        RETURNING project.archived_at AS "archivedAt", project.purge_after AS "purgeAfter"`;
+      const row = rows[0];
+      if (!row || !(row.archivedAt instanceof Date) || !(row.purgeAfter instanceof Date)) throw new Error("project_not_found");
+      // M2.5-b5b decision 11 (Codex PR244-r1, high): a new Archive retires every earlier purge card of the project in
+      // the same transaction, so no card is bound to an archive by comparing times from two clocks. An earlier card's
+      // unspent grants are revoked and a pending one expires; only a card raised in this archive can then purge it.
+      const target = `project:${projectId}`;
+      // Pre-review (r1 fix): expire first, then revoke. `approve` issues its grant before it decides the card, so a
+      // card it approved before the expiry has a committed grant the later revoke sees; one it decides after waits on
+      // this row lock, finds the card expired, and revokes its own grant.
+      const expired: number = await tx.$executeRaw`
+        UPDATE approval SET status = 'expired', decided_at = ${row.archivedAt}::timestamptz, decided_by = 'system:teardown.archive', updated_at = ${row.archivedAt}::timestamptz
+        WHERE project_id = ${projectId}::uuid AND action = 'teardown.purge' AND target = ${target} AND status = 'pending'`;
+      const revoked: number = await tx.$executeRaw`
+        UPDATE approval_grant SET revoked_at = ${row.archivedAt}::timestamptz
+        WHERE revoked_at IS NULL AND approval_id IN (
+          SELECT id FROM approval WHERE project_id = ${projectId}::uuid AND action = 'teardown.purge' AND target = ${target})`;
+      // M2.5-b5b decisions 14-15 (Codex PR244-r2/r3): every earlier purge card is also retired by id, not by time:
+      // its id goes in this Archive's `retired` list (any status, each id listed once across archives). Keep
+      // archived, the probe's lookups and the guarded raise's reuse exclude listed cards, so a card stamped by the old
+      // app clock can never extend, stand for or be reused by this archive, however its timestamp sorts.
+      const listed: { id: string }[] = await tx.$queryRaw`
+        SELECT a.id::text AS id FROM approval a
+        WHERE a.project_id = ${projectId}::uuid AND a.action = 'teardown.purge' AND a.target = ${target}
+          AND NOT EXISTS (SELECT 1 FROM audit_event e WHERE e.project_id = a.project_id
+            AND e.action = 'teardown.archive_retired_cards' AND e.details -> 'retired' @> jsonb_build_array(a.id::text))
+        ORDER BY a.id`;
+      const retired = listed.map((r) => r.id);
+      if (revoked > 0 || expired > 0 || retired.length > 0) {
+        await tx.auditEvent.create({ data: {
+          actor: "system", projectId, action: "teardown.archive_retired_cards",
+          // b5b decision 20 (pre-review r6): stamped with this Archive's database-clock time. The column's default is
+          // filled by the Prisma client (the app clock), so the row stays on the one clock its archive uses.
+          occurredAt: row.archivedAt,
+          summary: "Earlier purge cards retired by a new Archive",
+          details: { grantsRevoked: revoked, cardsExpired: expired, retired },
+        } });
+      }
       await tx.auditEvent.create({ data: {
         actor: "system", projectId, action: "teardown.archived",
-        summary: `Project archived; purge only after KK confirms (not before ${purgeAfter.toISOString()})`,
-        details: { previousStage: p.stage, purgeAfter: purgeAfter.toISOString() },
+        summary: `Project archived; purge only after KK confirms (not before ${row.purgeAfter.toISOString()})`,
+        details: { previousStage: p.stage, purgeAfter: row.purgeAfter.toISOString() },
       } });
+      return { archivedAt: row.archivedAt, purgeAfter: row.purgeAfter };
     }, { timeout: this.ms, maxWait: this.ms });
   }
 

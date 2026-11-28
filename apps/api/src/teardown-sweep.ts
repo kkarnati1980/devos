@@ -87,8 +87,27 @@ export interface TeardownSweepDeps {
    * re-read under the project lock, the card is not older than the project's `archived_at`.
    */
   purge(projectId: string, grantId: string, cardCreatedAt: Date): Promise<PurgeResultLike>;
-  /** `purge_after` from `from` to `to`, only while the project is archived and `purge_after` is still `from`. */
-  keepArchived(projectId: string, from: Date, to: Date, approvalId: string): Promise<boolean>;
+  /**
+   * M2.5-b5b decision 3: under the lifecycle lock, `purge_after` from `from` to the later of `from` and the store's
+   * now, plus 30 days, only while the project is archived at `from` and the rejected card `approvalId` was raised in
+   * this archive at or after `purge_after`. The new `purge_after`, or null when nothing moved.
+   */
+  keepArchived(projectId: string, from: Date, approvalId: string): Promise<Date | null>;
+  /**
+   * M2.5-b5b-2 decision 5 (Codex PR248-r1, r2, r4): the current `purge_after` period of this project's purge cards,
+   * decided in the store over the whole period (no page): how many expired unanswered and whether any was rejected,
+   * counting only cards raised at or after `since` and never a card an Archive retired (by id, however its
+   * `created_at` sorts), and never a rejection that Keep archived already used (its `teardown.keep_archived` row,
+   * design note 2, Codex PR248-r5). Aggregating in the store means no number of other cards (retired, or spent approved ones)
+   * can hide an expiry or a rejection. Absent (the memory wiring keeps no retirement list): the sweep reads its own
+   * page by `created_at`, as before.
+   */
+  periodSummary?(projectId: string, since: Date): Promise<{ expired: number; rejected: boolean }>;
+  /**
+   * M2.5-b5b-2 decision 6 (Codex PR248-r2): the store's own clock (Postgres `clock_timestamp()`), the clock that dates
+   * guarded cards, for the 7-day unanswered cutoff. Absent (memory wiring): the job's clock.
+   */
+  storeNow?(): Promise<Date>;
   log(e: { level: "info" | "warn"; msg: string; projectId?: string; code?: string; approvalId?: string }): void;
   now?: () => number;
   intervalMs?: number;
@@ -250,7 +269,11 @@ export class TeardownSweepJob {
     const pending = await this.d.cards({ status: "pending", action: PURGE_ACTION, limit: CARD_PAGE });
     const restored: string[] = [];
     const unanswered: string[] = [];
-    const cutoff = this.now() - PURGE_CARD_WINDOW_MS;
+    // M2.5-b5b-2 decision 6 (Codex PR248-r2, r3): a card's `created_at` may be on either clock (a guarded card on the
+    // store's, a card from before the upgrade on the app's), so a card expires only once it is 7 days old on both:
+    // the cutoff is the earlier of the two clocks' now. Skew can only delay an expiry, never bring it forward.
+    const cutoff = Math.min(this.now(), this.d.storeNow ? (await this.d.storeNow()).getTime() : this.now()) - PURGE_CARD_WINDOW_MS;
+    if (!Number.isFinite(cutoff)) throw new Error("store-clock-unreadable");
     for (const c of pending) {
       if (!c.projectId || c.target !== target(c.projectId)) continue;
       const p = await this.d.project(c.projectId);
@@ -270,9 +293,19 @@ export class TeardownSweepJob {
       // A card raised before purge_after (an early ask) leaves purge_after as it is; a moved purge_after is later than
       // the card, so each rejection moves it once.
       if (!p || p.stage !== "archived" || !p.purgeAfter || c.createdAt.getTime() < p.purgeAfter.getTime()) continue;
-      const from = p.purgeAfter;
-      const base = Math.max(from.getTime(), (c.decidedAt ?? c.createdAt).getTime());
-      if (await this.d.keepArchived(p.id, from, new Date(base + KEEP_ARCHIVED_MS), c.id)) {
+      // M2.5-b5b decision 3: the read above only picks candidates; the store re-checks the card, the archive and
+      // `from` under the lifecycle lock on the database clock, and computes the new date there.
+      // Pre-review low 1: Keep archived now waits on the lifecycle lock, so a project this job is purging is skipped
+      // and one project's lock-wait timeout fails only its own card (retried next tick), never the rest of the pass.
+      if (this.purging.has(p.id)) continue;
+      let moved: Date | null = null;
+      try {
+        moved = await this.d.keepArchived(p.id, p.purgeAfter, c.id);
+      } catch {
+        this.d.log({ level: "warn", msg: "teardown-keep-archived-failed", projectId: p.id, approvalId: c.id });
+        continue;
+      }
+      if (moved) {
         this.d.log({ level: "info", msg: "teardown-keep-archived", projectId: p.id, approvalId: c.id });
       }
     }
@@ -414,14 +447,21 @@ export class TeardownSweepJob {
     const since = p.purgeAfter.getTime();
     const cards = (await this.d.cards({ action: PURGE_ACTION, target: target(p.id), limit: CARD_PAGE })).filter((c) => c.projectId === p.id);
     if (cards.some((c) => c.status === "pending")) return false;
-    const period = cards.filter((c) => c.createdAt.getTime() >= since);
-    if (period.some((c) => c.status === "rejected")) return false;
+    // M2.5-b5b-2 decision 5 (Codex PR248-r1, r2): a card an Archive retired is an earlier archive's, by id, so neither
+    // its rejection nor its expiry counts in this archive's period, even when an app clock stamped it after
+    // `purge_after`; the store decides the period itself, so no other cards can crowd the period's cards off a page.
+    // Codex PR248-r4: decided over the whole period in the store (counts, never a page of cards).
+    const own = this.d.periodSummary ? [] : cards.filter((c) => c.createdAt.getTime() >= since);
+    const period = this.d.periodSummary
+      ? await this.d.periodSummary(p.id, p.purgeAfter)
+      : { expired: own.filter((c) => c.status === "expired").length, rejected: own.some((c) => c.status === "rejected") };
+    if (period.rejected) return false;
     for (const c of cards.filter((x) => x.status === "approved" && raisedThisArchive(x, p))) {
       if (await this.d.unspentGrant(c.id, new Date(this.now()))) return false;
     }
     const stops = await this.d.cards({ status: "pending", action: PURGE_STOPPED_ACTION, target: target(p.id), limit: 1 });
     if (stops.length) return false;
-    return period.filter((c) => c.status === "expired").length < MAX_UNANSWERED;
+    return period.expired < MAX_UNANSWERED;
   }
 
   /**

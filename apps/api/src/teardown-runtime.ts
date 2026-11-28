@@ -8,7 +8,8 @@ import { provisionConfig, vaultToken, type ProvisionModule } from "./provision-r
 import { teardownWiring, type ProvisionTeardownModule, type TeardownModule, type TeardownStoreLike } from "./teardown-wiring.js";
 import { PROVISIONER_IDENTITY } from "./provision-runtime.js";
 import { teardownResource } from "./teardown-wiring.js";
-import { TeardownSweepJob, type PurgeCardLike, type TeardownSweepDeps } from "./teardown-sweep.js";
+import { KEEP_ARCHIVED_MS, TeardownSweepJob, type PurgeCardLike, type TeardownSweepDeps } from "./teardown-sweep.js";
+import { PROJECT_LOCK_SQL } from "./approvals.js";
 import type { ScanReportLike, TeardownActions, TeardownProjectRow, TeardownReader, TeardownServices } from "./teardown-routes.js";
 
 type Authorize = (action: string, resource: string) => Promise<"allow" | "deny" | "require_approval">;
@@ -150,7 +151,7 @@ export interface TeardownSweepCards {
  * The teardown sweep's three production queries (M2.5-b2), split out of `buildTeardownSweep` so the Postgres test
  * (`test-db/teardown-sweep-queries.test.mjs`, DEVOS-112 follow-up) runs the exact query code against a real database.
  */
-export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived"> {
+export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived" | "periodSummary" | "storeNow"> {
   const tx = <T>(fn: (tx: any) => Promise<T>): Promise<T> => db.$transaction(fn, { timeout: timeoutMs, maxWait: timeoutMs });
   return {
     listDue: (now: Date, limit: number) =>
@@ -169,12 +170,67 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
       }));
       return rows.find((g) => g.uses === 0 && g.maxUses >= 1)?.id ?? null;
     },
-    keepArchived: (projectId: string, from: Date, to: Date, approvalId: string) =>
+    // M2.5-b5b-2 decision 5 (Codex PR248-r1, r2, r4, r5): the period decided in Postgres over all its cards, no page:
+    // raised at or after `since` and not in any `retired` list of this project's Archives (decision 15's exclusion).
+    // Design note 2 (Codex PR248-r5): a card's time only admits it; a used-up record excludes it by id, so a rejection
+    // that already moved purge_after (its `teardown.keep_archived` row) never blocks a later period.
+    periodSummary: async (projectId: string, since: Date) => {
+      const rows: { expired: unknown; rejected: unknown }[] = await tx((t: any) => t.$queryRawUnsafe(
+        `SELECT count(*) FILTER (WHERE a.status = 'expired')::int AS expired,
+                coalesce(bool_or(a.status = 'rejected' AND NOT EXISTS (SELECT 1 FROM audit_event k WHERE k.project_id = a.project_id
+                  AND k.action = 'teardown.keep_archived' AND k.details ->> 'approvalId' = a.id::text)), false) AS rejected
+           FROM approval a
+          WHERE a.project_id = $1::uuid AND a.action = 'teardown.purge' AND a.target = $2 AND a.created_at >= $3::timestamptz
+            AND NOT EXISTS (SELECT 1 FROM audit_event e WHERE e.project_id = a.project_id
+              AND e.action = 'teardown.archive_retired_cards' AND e.details -> 'retired' @> jsonb_build_array(a.id::text))
+            AND NOT EXISTS (SELECT 1 FROM audit_event u WHERE u.project_id = a.project_id
+              AND u.action = 'teardown.keep_archived' AND u.details -> 'usedUp' @> jsonb_build_array(a.id::text))`,
+        projectId, `project:${projectId}`, since));
+      const expired = Number(rows[0]?.expired), rejected = rows[0]?.rejected;
+      // A malformed answer is never read as an empty period (which would allow a raise).
+      if (!Number.isSafeInteger(expired) || expired < 0 || typeof rejected !== "boolean") throw new Error("period-unreadable");
+      return { expired, rejected };
+    },
+    // M2.5-b5b-2 decision 6 (Codex PR248-r2): the database clock, which dates guarded purge cards.
+    storeNow: async () => {
+      const rows: { t: unknown }[] = await tx((t: any) => t.$queryRaw`SELECT clock_timestamp() AS t`);
+      const at = rows[0]?.t;
+      if (!(at instanceof Date) || !Number.isFinite(at.getTime())) throw new Error("store-clock-unreadable");
+      return at;
+    },
+    // M2.5-b5b decision 3: one statement under the project's lifecycle lock, every comparison on the database clock.
+    // It moves purge_after only while the row is archived at `from` and the rejected card belongs to this archive and
+    // was raised at or after purge_after (an early ask moves nothing), to the later of purge_after and the database
+    // now, plus 30 days. Returns the new purge_after, or null when nothing moved.
+    // Decision 14 (Codex PR244-r2): archive membership and single use are also bound by id, with no time compare
+    // across the clock change: a card an Archive retired (its `retired` list) never moves anything, and a card
+    // that already moved purge_after once (its `teardown.keep_archived` audit row) never moves it again.
+    keepArchived: (projectId: string, from: Date, approvalId: string) =>
       tx(async (t: any) => {
-        const r = await t.project.updateMany({ where: { id: projectId, stage: "archived", purgeAfter: from }, data: { purgeAfter: to } });
-        if (r.count !== 1) return false;
-        await t.auditEvent.create({ data: { actor: "system", action: "teardown.keep_archived", summary: "Kept archived another 30 days (purge card rejected)", projectId, details: { approvalId, purgeAfter: to.toISOString() } } });
-        return true;
+        await t.$queryRaw`SELECT set_config('statement_timeout', ${String(timeoutMs)}, true) AS statement_timeout`;
+        await t.$queryRawUnsafe(PROJECT_LOCK_SQL, projectId);
+        const rows: { purgeAfter: Date }[] = await t.$queryRaw`
+          WITH n AS (SELECT date_trunc('milliseconds', clock_timestamp()) AS t)
+          UPDATE project SET purge_after = greatest(project.purge_after, n.t) + (${KEEP_ARCHIVED_MS}::bigint * interval '1 millisecond'), updated_at = n.t
+          FROM n
+          WHERE project.id = ${projectId}::uuid AND project.stage = 'archived' AND project.purge_after = ${from}::timestamptz
+            AND EXISTS (SELECT 1 FROM approval a WHERE a.id = ${approvalId}::uuid AND a.project_id = project.id
+              AND a.status = 'rejected' AND a.action = 'teardown.purge' AND a.target = 'project:' || project.id::text
+              AND a.created_at >= project.purge_after AND a.created_at >= project.archived_at
+              AND NOT EXISTS (SELECT 1 FROM audit_event r WHERE r.project_id = project.id
+                AND r.action = 'teardown.archive_retired_cards' AND r.details -> 'retired' @> jsonb_build_array(a.id::text))
+              AND NOT EXISTS (SELECT 1 FROM audit_event k WHERE k.project_id = project.id
+                AND k.action = 'teardown.keep_archived' AND k.details ->> 'approvalId' = a.id::text))
+          RETURNING project.purge_after AS "purgeAfter"`;
+        const to = rows[0]?.purgeAfter;
+        if (!(to instanceof Date)) return null;
+        // Design note 2 (pre-review medium): every purge card the closed period admitted (raised at or after its
+        // `purge_after`) is used up with it, by id, so none is admitted again to the new period however it sorts.
+        const used: { id: string }[] = await t.$queryRawUnsafe(
+          `SELECT a.id::text AS id FROM approval a WHERE a.project_id = $1::uuid AND a.action = 'teardown.purge'
+             AND a.target = $2 AND a.created_at >= $3::timestamptz ORDER BY a.id`, projectId, `project:${projectId}`, from);
+        await t.auditEvent.create({ data: { actor: "system", action: "teardown.keep_archived", summary: "Kept archived another 30 days (purge card rejected)", projectId, details: { approvalId, purgeAfter: to.toISOString(), usedUp: used.map((r) => r.id) } } });
+        return to;
       }),
   };
 }
@@ -206,7 +262,9 @@ export function buildTeardownSweep(w: {
   const cards = w.cards;
   const q = teardownSweepQueries(w.db, w.timeoutMs);
   return new TeardownSweepJob({
-    // Codex PR242-r4 (decision 9): the due cutoff is the app clock, the one the guarded raise checks and dates by.
+    // M2.5-b5b decision 1: the app-clock cutoff only picks candidates. The guarded raise re-checks the due date on the
+    // database clock under the lock, so a clock ahead of Postgres gets `not-due` and one behind waits a day; neither
+    // can raise a card that is not due.
     listDue: q.listDue,
     project: async (id) => {
       const p = await store.project(id);
@@ -228,6 +286,8 @@ export function buildTeardownSweep(w: {
       return td.purgeProject(projectId, { store, authorize, ops: wiring.ops, scanners: wiring.scanners, preflight: wiring.preflight });
     },
     keepArchived: q.keepArchived,
+    periodSummary: q.periodSummary,
+    storeNow: q.storeNow,
     log: w.log,
   });
 }

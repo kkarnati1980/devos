@@ -1,9 +1,10 @@
 // DEVOS-112 follow-up (M2.5-b2, docs/modules/M2.5.md "M2.5-b2 follow-up: the sweep's queries on Postgres"):
-// the teardown sweep's production queries (listDue, unspentGrant, Keep archived's conditional update) against real
+// the teardown sweep's production queries (listDue, unspentGrant, Keep archived's locked conditional update (M2.5-b5b decision 3)) against real
 // Postgres, through the exact code `buildTeardownSweep` uses (`teardownSweepQueries`).
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import pg from "pg";
 import { createDb } from "@devos/db";
 import { teardownSweepQueries } from "../dist/teardown-runtime.js";
 
@@ -76,43 +77,156 @@ test("unspentGrant: an unrevoked, unexpired, unused grant of that card only; a u
   assert.equal(await q.unspentGrant(other.id, now), null, "another card's grant is never returned");
 });
 
-test("keepArchived: moves purge_after only from the expected value, once, with one audit row; a stale value or a restored project changes nothing", async () => {
-  const from = new Date(Date.UTC(2030, 5, 1));
-  const to = new Date(from.getTime() + 30 * DAY);
-  const p = await mk({ stage: "archived", archivedAt: new Date(from.getTime() - 30 * DAY), purgeAfter: from });
-  const c = await card(p.id);
-  const audit = () => db.auditEvent.findMany({ where: { projectId: p.id, action: "teardown.keep_archived" } });
-  const purgeAfter = async (id) => (await db.project.findUnique({ where: { id }, select: { purgeAfter: true } })).purgeAfter;
+// M2.5-b5b decision 3: Keep archived is one statement under the lifecycle lock on the database clock. It moves
+// purge_after once, to the later of purge_after and the database now plus 30 days, only for a rejected card raised in
+// this archive at or after purge_after.
+const KEEP = 30 * DAY;
+const rejected = (projectId, createdAt) =>
+  db.approval.create({ data: { projectId, gate: "purge", action: "teardown.purge", target: `project:${projectId}`, reason: "test purge card", status: "rejected", decidedAt: createdAt, createdAt } });
+const purgeAfterOf = async (id) => (await db.project.findUnique({ where: { id }, select: { purgeAfter: true } })).purgeAfter;
+const dbNow = async () => (await db.$queryRaw`SELECT clock_timestamp() AS t`)[0].t.getTime();
 
-  assert.equal(await q.keepArchived(p.id, from, to, c.id), true);
-  assert.deepEqual(await purgeAfter(p.id), to);
+test("keepArchived: a past purge_after moves once from the database now, with one audit row; a repeat, a stale value or a restored project changes nothing", async () => {
+  const from = new Date(Date.now() - 2 * DAY);
+  const p = await mk({ stage: "archived", archivedAt: new Date(from.getTime() - 30 * DAY), purgeAfter: from });
+  const c = await rejected(p.id, new Date(from.getTime() + 1000));
+  const audit = () => db.auditEvent.findMany({ where: { projectId: p.id, action: "teardown.keep_archived" } });
+
+  const before = await dbNow();
+  const to = await q.keepArchived(p.id, from, c.id);
+  const afterT = await dbNow();
+  assert.ok(to instanceof Date);
+  assert.ok(to.getTime() >= before - 1 + KEEP && to.getTime() <= afterT + KEEP, "the database now plus 30 days");
+  assert.deepEqual(await purgeAfterOf(p.id), to);
   const ev = await audit();
   assert.equal(ev.length, 1);
   assert.equal(String(ev[0].actor), "system");
   assert.equal(ev[0].summary, "Kept archived another 30 days (purge card rejected)");
-  assert.deepEqual(ev[0].details, { approvalId: c.id, purgeAfter: to.toISOString() });
+  // Design note 2: the closed period's cards (here only the rejection) are used up with it, by id.
+  assert.deepEqual(ev[0].details, { approvalId: c.id, purgeAfter: to.toISOString(), usedUp: [c.id] });
 
-  assert.equal(await q.keepArchived(p.id, from, new Date(to.getTime() + 30 * DAY), c.id), false, "a repeat from the old value is a no-op");
-  assert.deepEqual(await purgeAfter(p.id), to);
+  assert.equal(await q.keepArchived(p.id, from, c.id), null, "a repeat from the old value is a no-op");
+  assert.equal(await q.keepArchived(p.id, to, c.id), null, "the same card again moves nothing: it is now before purge_after");
+  assert.deepEqual(await purgeAfterOf(p.id), to);
   assert.equal((await audit()).length, 1, "a no-op writes no audit row");
 
   const restored = await mk({ stage: "building", purgeAfter: from });
-  assert.equal(await q.keepArchived(restored.id, from, to, c.id), false, "a project no longer archived is not moved");
-  assert.deepEqual(await purgeAfter(restored.id), from);
+  const rc = await rejected(restored.id, new Date(from.getTime() + 1000));
+  assert.equal(await q.keepArchived(restored.id, from, rc.id), null, "a project no longer archived is not moved");
+  assert.deepEqual(await purgeAfterOf(restored.id), from);
+});
+
+test("keepArchived: a future purge_after moves from itself; an early-ask card, another archive's card or a pending card moves nothing", async () => {
+  const from = new Date(Date.UTC(2030, 5, 1));
+  const archivedAt = new Date(from.getTime() - 30 * DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: from });
+  const early = await rejected(p.id, new Date(from.getTime() - DAY));
+  assert.equal(await q.keepArchived(p.id, from, early.id), null, "an early ask (before purge_after) moves nothing");
+  const old = await mk({ stage: "archived", archivedAt: new Date(from.getTime() + DAY), purgeAfter: from });
+  const oldCard = await rejected(old.id, new Date(from.getTime() + 1000));
+  assert.equal(await q.keepArchived(old.id, from, oldCard.id), null, "a card raised before this archive moves nothing");
+  const pending = await card(p.id);
+  await db.$executeRaw`UPDATE approval SET created_at = ${new Date(from.getTime() + 1000)}::timestamptz WHERE id = ${pending.id}::uuid`;
+  assert.equal(await q.keepArchived(p.id, from, pending.id), null, "a card that is not rejected moves nothing");
+  const other = await mk({ stage: "archived", archivedAt, purgeAfter: from });
+  const otherCard = await rejected(other.id, new Date(from.getTime() + 1000));
+  assert.equal(await q.keepArchived(p.id, from, otherCard.id), null, "another project's card moves nothing");
+  assert.deepEqual(await purgeAfterOf(p.id), from);
+  const ok = await rejected(p.id, new Date(from.getTime() + 1000));
+  assert.deepEqual(await q.keepArchived(p.id, from, ok.id), new Date(from.getTime() + KEEP), "from purge_after itself while it is in the future");
+});
+
+test("keepArchived (b5b decision 14): a rejection an Archive retired, or one that already moved purge_after, never moves it, however its time sorts", async () => {
+  const from = new Date(Date.now() - 2 * DAY);
+  const p = await mk({ stage: "archived", archivedAt: new Date(from.getTime() - 30 * DAY), purgeAfter: from });
+  // An earlier archive's rejection stamped by an app clock far ahead: it sorts after both of this archive's times.
+  const ahead = await rejected(p.id, new Date(Date.now() + 365 * DAY));
+  await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.archive_retired_cards", summary: "test", details: { grantsRevoked: 0, cardsExpired: 0, retired: [ahead.id] } } });
+  assert.equal(await q.keepArchived(p.id, from, ahead.id), null, "a retired rejection moves nothing");
+  assert.deepEqual(await purgeAfterOf(p.id), from);
+  // A rejection that already moved purge_after once, then still sorts after the new value: no second move.
+  const twice = await rejected(p.id, new Date(Date.now() + 365 * DAY));
+  const to = await q.keepArchived(p.id, from, twice.id);
+  assert.ok(to instanceof Date, "the first move happens");
+  assert.equal(await q.keepArchived(p.id, to, twice.id), null, "the same rejection never moves it again");
+  assert.deepEqual(await purgeAfterOf(p.id), to);
+});
+
+test("keepArchived: waits for a held lifecycle lock and then reads the row its holder left", async () => {
+  const from = new Date(Date.now() - DAY);
+  const p = await mk({ stage: "archived", archivedAt: new Date(from.getTime() - 30 * DAY), purgeAfter: from });
+  const c = await rejected(p.id, new Date(from.getTime() + 1000));
+  const holder = new pg.Client({ connectionString: url });
+  await holder.connect();
+  try {
+    await holder.query("SELECT pg_advisory_lock(hashtext('devos:provision'), hashtext($1))", [p.id]);
+    let settled = false;
+    const keeping = q.keepArchived(p.id, from, c.id).finally(() => { settled = true; });
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(settled, false, "Keep archived waits on the lifecycle lock");
+    // The holder (a Restore) moves the row out of the archive before it lets go.
+    await holder.query("UPDATE project SET stage = 'building', archived_at = NULL, purge_after = NULL WHERE id = $1::uuid", [p.id]);
+    await holder.query("SELECT pg_advisory_unlock(hashtext('devos:provision'), hashtext($1))", [p.id]);
+    assert.equal(await keeping, null);
+    assert.equal(await purgeAfterOf(p.id), null);
+  } finally {
+    await holder.end();
+  }
 });
 
 test("keepArchived: a failed audit insert rolls the purge_after move back", async () => {
   const from = new Date(Date.UTC(2031, 0, 1));
-  const p = await mk({ stage: "archived", archivedAt: from, purgeAfter: from });
+  const p = await mk({ stage: "archived", archivedAt: new Date(from.getTime() - 30 * DAY), purgeAfter: from });
+  const c = await rejected(p.id, new Date(from.getTime() + 1000));
   // The audit insert is made to fail inside the same real transaction: the transaction client is wrapped so that
   // only auditEvent.create throws, after the real project update has run.
   const failing = {
     $transaction: (fn, opts) =>
-      db.$transaction((t) => fn(new Proxy(t, { get: (o, k) => (k === "auditEvent" ? { create: async () => { throw new Error("audit down"); } } : o[k]) })), opts),
+      db.$transaction((t) => fn(new Proxy(t, { get: (o, k) => (k === "auditEvent" ? { create: async () => { throw new Error("audit down"); } } : typeof o[k] === "function" ? o[k].bind(o) : o[k]) })), opts),
   };
   const qf = teardownSweepQueries(failing, 5000);
-  await assert.rejects(qf.keepArchived(p.id, from, new Date(from.getTime() + 30 * DAY), "x"), /audit down/);
-  const row = await db.project.findUnique({ where: { id: p.id }, select: { purgeAfter: true } });
-  assert.deepEqual(row.purgeAfter, from, "the update is rolled back with the failed audit insert");
+  await assert.rejects(qf.keepArchived(p.id, from, c.id), /audit down/);
+  assert.deepEqual(await purgeAfterOf(p.id), from, "the update is rolled back with the failed audit insert");
   assert.equal((await db.auditEvent.findMany({ where: { projectId: p.id, action: "teardown.keep_archived" } })).length, 0);
+});
+
+test("periodSummary and storeNow (b5b-2 decisions 5 and 6): the period decided in Postgres over all its cards, retired ids left out; the database clock", async () => {
+  const archivedAt = new Date(Date.now() - 31 * DAY), purgeAfter = new Date(Date.now() - DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter });
+  const other = await mk({ stage: "archived", archivedAt, purgeAfter });
+  const at = (ms, status = "expired") => db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "t", status, decidedAt: new Date(), decidedBy: "system:test", ...(status === "approved" ? { confirmationHash: "h" } : {}), createdAt: new Date(ms) } });
+  assert.deepEqual(await q.periodSummary(p.id, purgeAfter), { expired: 0, rejected: false }, "an empty period");
+  await at(purgeAfter.getTime() - 1_000, "rejected"); // before the period: never counted
+  // Codex PR248-r4: 60 approved (spent) cards of the period, all older than its expiries, never hide them.
+  for (let i = 0; i < 60; i++) await at(purgeAfter.getTime() + 10 + i, "approved");
+  const a = await at(purgeAfter.getTime() + 1_000);
+  const b = await at(purgeAfter.getTime() + 2_000);
+  assert.deepEqual(await q.periodSummary(p.id, purgeAfter), { expired: 2, rejected: false }, "every expiry of the period counts, however many cards precede it");
+  // An earlier archive's cards stamped a year ahead, retired by the current Archive (one row) and an older one.
+  const old = [];
+  for (let i = 0; i < 3; i++) old.push(await at(Date.now() + 365 * DAY + i, i === 0 ? "rejected" : "expired"));
+  const row = (details) => db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.archive_retired_cards", summary: "test", details } });
+  await row({ grantsRevoked: 0, cardsExpired: 0, retired: [old[0].id, old[1].id] });
+  await row({ grantsRevoked: 0, cardsExpired: 0, retired: [old[2].id] });
+  // Another project's Archive listing one of this project's ids retires nothing here.
+  await db.auditEvent.create({ data: { actor: "system", projectId: other.id, action: "teardown.archive_retired_cards", summary: "test", details: { retired: [a.id] } } });
+  assert.deepEqual(await q.periodSummary(p.id, purgeAfter), { expired: 2, rejected: false }, "retired cards count for nothing");
+  const r = await at(purgeAfter.getTime() + 3_000, "rejected");
+  assert.deepEqual(await q.periodSummary(p.id, purgeAfter), { expired: 2, rejected: true }, "a rejection after 60 other cards is seen");
+  assert.ok(b.id && r.id);
+  // Design note 2 (Codex PR248-r5): a rejection dated 40 days ahead that Keep archived already used (its
+  // teardown.keep_archived row) is used up by id: it never blocks a later period, however its created_at sorts.
+  const q2 = await mk({ stage: "archived", archivedAt, purgeAfter });
+  const ahead = await db.approval.create({ data: { projectId: q2.id, gate: "purge", action: "teardown.purge", target: `project:${q2.id}`, reason: "t", status: "rejected", decidedAt: new Date(), decidedBy: "kk", createdAt: new Date(Date.now() + 40 * DAY) } });
+  assert.deepEqual(await q.periodSummary(q2.id, purgeAfter), { expired: 0, rejected: true }, "not yet used");
+  await db.auditEvent.create({ data: { actor: "system", projectId: q2.id, action: "teardown.keep_archived", summary: "test", details: { approvalId: ahead.id, purgeAfter: new Date().toISOString() } } });
+  assert.deepEqual(await q.periodSummary(q2.id, purgeAfter), { expired: 0, rejected: false }, "a used-up rejection is excluded by id");
+  // Pre-review medium: an expiry listed in a keep row's usedUp is excluded by id too.
+  const e2 = await db.approval.create({ data: { projectId: q2.id, gate: "purge", action: "teardown.purge", target: `project:${q2.id}`, reason: "t", status: "expired", decidedAt: new Date(), decidedBy: "system:test", createdAt: new Date(Date.now() + 40 * DAY) } });
+  assert.equal((await q.periodSummary(q2.id, purgeAfter)).expired, 1);
+  await db.auditEvent.create({ data: { actor: "system", projectId: q2.id, action: "teardown.keep_archived", summary: "test", details: { approvalId: ahead.id, usedUp: [e2.id] } } });
+  assert.equal((await q.periodSummary(q2.id, purgeAfter)).expired, 0, "a used-up expiry is excluded by id");
+  const t = await q.storeNow();
+  const dbT = (await db.$queryRaw`SELECT clock_timestamp() AS t`)[0].t;
+  assert.ok(t instanceof Date && Math.abs(dbT.getTime() - t.getTime()) < 60_000);
 });
