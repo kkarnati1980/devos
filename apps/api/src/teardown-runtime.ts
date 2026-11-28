@@ -151,7 +151,7 @@ export interface TeardownSweepCards {
  * The teardown sweep's three production queries (M2.5-b2), split out of `buildTeardownSweep` so the Postgres test
  * (`test-db/teardown-sweep-queries.test.mjs`, DEVOS-112 follow-up) runs the exact query code against a real database.
  */
-export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived" | "periodSummary" | "storeNow"> {
+export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived" | "keepCandidates" | "periodSummary" | "storeNow"> {
   const tx = <T>(fn: (tx: any) => Promise<T>): Promise<T> => db.$transaction(fn, { timeout: timeoutMs, maxWait: timeoutMs });
   return {
     listDue: (now: Date, limit: number) =>
@@ -190,6 +190,30 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
       // A malformed answer is never read as an empty period (which would allow a raise).
       if (!Number.isSafeInteger(expired) || expired < 0 || typeof rejected !== "boolean") throw new Error("period-unreadable");
       return { expired, rejected };
+    },
+    // Codex PR249-r2 (design note 2): Keep archived's candidates are chosen here, by the same eligibility keepArchived
+    // re-checks under the lock, so used-up or retired rejections never take a page slot. One row per archived project
+    // (its oldest eligible rejection), project ids after the cursor, id order, bounded by `limit`.
+    keepCandidates: async (afterProjectId: string, limit: number) => {
+      const rows: { projectId: unknown; purgeAfter: unknown; approvalId: unknown }[] = await tx((t: any) => t.$queryRawUnsafe(
+        `SELECT p.id::text AS "projectId", p.purge_after AS "purgeAfter", c.id::text AS "approvalId"
+           FROM project p
+           CROSS JOIN LATERAL (SELECT a.id FROM approval a WHERE a.project_id = p.id
+              AND a.status = 'rejected' AND a.action = 'teardown.purge' AND a.target = 'project:' || p.id::text
+              AND a.created_at >= p.purge_after AND a.created_at >= p.archived_at
+              AND NOT EXISTS (SELECT 1 FROM audit_event r WHERE r.project_id = p.id
+                AND r.action = 'teardown.archive_retired_cards' AND r.details -> 'retired' @> jsonb_build_array(a.id::text))
+              AND NOT EXISTS (SELECT 1 FROM audit_event k WHERE k.project_id = p.id
+                AND k.action = 'teardown.keep_archived' AND (k.details ->> 'approvalId' = a.id::text
+                  OR k.details -> 'usedUp' @> jsonb_build_array(a.id::text)))
+              ORDER BY a.created_at, a.id LIMIT 1) c
+          WHERE p.stage = 'archived' AND p.purge_after IS NOT NULL AND p.id > $1::uuid
+          ORDER BY p.id LIMIT $2::int`,
+        afterProjectId, limit));
+      return rows.map((r) => {
+        if (typeof r.projectId !== "string" || typeof r.approvalId !== "string" || !(r.purgeAfter instanceof Date)) throw new Error("keep-candidates-unreadable");
+        return { projectId: r.projectId, purgeAfter: r.purgeAfter, approvalId: r.approvalId };
+      });
     },
     // M2.5-b5b-2 decision 6 (Codex PR248-r2): the database clock, which dates guarded purge cards.
     storeNow: async () => {
@@ -288,6 +312,7 @@ export function buildTeardownSweep(w: {
       return td.purgeProject(projectId, { store, authorize, ops: wiring.ops, scanners: wiring.scanners, preflight: wiring.preflight });
     },
     keepArchived: q.keepArchived,
+    keepCandidates: q.keepCandidates,
     periodSummary: q.periodSummary,
     storeNow: q.storeNow,
     log: w.log,

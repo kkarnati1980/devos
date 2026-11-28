@@ -8,6 +8,7 @@ import { TeardownError } from "@devos/teardown";
 import { KkSessionRegistry } from "../dist/auth.js";
 import { Approvals, MemoryApprovalStore, parseCard } from "../dist/approvals.js";
 import {
+  KEEP_PAGES, CARD_PAGE,
   TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, istClock, withLimit, PurgeTimeout,
   PURGE_ACTION, PURGE_STOPPED_ACTION, KEEP_ARCHIVED_MS, PURGE_TIME_LIMIT_MS,
 } from "../dist/teardown-sweep.js";
@@ -917,4 +918,60 @@ test("Keep archived: one failing project does not stop the pass; a project being
   s.job["purging"].delete(P);
   await s.job.tick();
   assert.equal(s.calls.keep.length, 1, "retried on the next tick");
+});
+
+test("Codex PR249-r2 (design note 2): Keep archived reads store-chosen candidates in project-id pages and reaches every project", async () => {
+  // 120 archived projects with one eligible rejection each; the store hands out pages of 50 after the cursor.
+  const ids = Array.from({ length: 120 }, (_, i) => `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`);
+  const reads = [];
+  const kept = [];
+  const from = new Date(T0 - DAY);
+  const job = new TeardownSweepJob({
+    listDue: async () => [], project: async () => null, activeCounts: async () => ({}),
+    cards: async () => { throw new Error("the card page is not read when the store chooses candidates"); },
+    raise: async () => ({}), raiseLocked: async () => ({ refused: "x" }), expire: async () => [], unspentGrant: async () => null,
+    purge: async () => { throw new Error("no purge"); },
+    keepCandidates: async (after, limit) => {
+      reads.push(after);
+      return ids.filter((id) => id > after).slice(0, limit).map((projectId) => ({ projectId, purgeAfter: from, approvalId: `a-${projectId}` }));
+    },
+    keepArchived: async (projectId, f, approvalId) => {
+      if (projectId === ids[3]) throw new Error("lock_timeout");
+      kept.push([projectId, f, approvalId]);
+      return new Date(f.getTime() + KEEP_ARCHIVED_MS);
+    },
+    log: () => {},
+    now: () => T0,
+  });
+  await job.tick();
+  assert.deepEqual(reads, ["00000000-0000-0000-0000-000000000000", ids[49], ids[99]], "three pages, each after the last project id");
+  assert.equal(kept.length, 119, "every project's rejection reaches keepArchived; one project's failure skips only it");
+  assert.deepEqual(kept[0], [ids[0], from, `a-${ids[0]}`]);
+  assert.ok(!kept.some(([p]) => p === ids[3]));
+  // A short page means every project was seen: the next pass starts over.
+  reads.length = 0;
+  await job.tick();
+  assert.equal(reads[0], "00000000-0000-0000-0000-000000000000");
+});
+
+test("Codex PR249-r2 (pre-review low 2): one pass reads at most KEEP_PAGES pages; the next tick continues from its cursor", async () => {
+  const n = KEEP_PAGES * CARD_PAGE + 30;
+  const ids = Array.from({ length: n }, (_, i) => `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`);
+  const reads = [];
+  const kept = new Set();
+  const job = new TeardownSweepJob({
+    listDue: async () => [], project: async () => null, activeCounts: async () => ({}), cards: async () => [],
+    raise: async () => ({}), raiseLocked: async () => ({ refused: "x" }), expire: async () => [], unspentGrant: async () => null,
+    purge: async () => { throw new Error("no purge"); },
+    keepCandidates: async (after, limit) => { reads.push(after); return ids.filter((id) => id > after).slice(0, limit).map((projectId) => ({ projectId, purgeAfter: new Date(T0), approvalId: `a-${projectId}` })); },
+    keepArchived: async (projectId) => { kept.add(projectId); return null; },
+    log: () => {}, now: () => T0,
+  });
+  await job.tick();
+  assert.equal(reads.length, KEEP_PAGES, "bounded");
+  assert.equal(kept.size, KEEP_PAGES * CARD_PAGE);
+  reads.length = 0;
+  await job.tick();
+  assert.equal(reads[0], ids[KEEP_PAGES * CARD_PAGE - 1], "continues after the last project id");
+  assert.equal(kept.size, n, "every project reached across two ticks");
 });

@@ -244,3 +244,41 @@ test("periodSummary and storeNow (b5b-2 decisions 5 and 6): the period decided i
   const dbT = (await db.$queryRaw`SELECT clock_timestamp() AS t`)[0].t;
   assert.ok(t instanceof Date && Math.abs(dbT.getTime() - t.getTime()) < 60_000);
 });
+
+test("keepCandidates (Codex PR249-r2, design note 2): 60 used-up rejections dated ahead never hide the current one; Keep archived moves purge_after and the next period is clear", async () => {
+  const from = new Date(Date.now() - 2 * DAY);
+  const p = await mk({ stage: "archived", archivedAt: new Date(from.getTime() - 30 * DAY), purgeAfter: from });
+  const only = await mk({ stage: "archived", archivedAt: new Date(from.getTime() - 30 * DAY), purgeAfter: from });
+  // 60 legacy rejections dated a year ahead, all used up by an earlier keep row (and one also retired by an Archive).
+  const ahead = [];
+  for (let i = 0; i < 60; i++) ahead.push(await rejected(p.id, new Date(Date.now() + 365 * DAY + i)));
+  await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.keep_archived", summary: "test", details: { approvalId: ahead[0].id, purgeAfter: from.toISOString(), usedUp: ahead.map((r) => r.id) } } });
+  await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.archive_retired_cards", summary: "test", details: { retired: [ahead[1].id] } } });
+  // The current rejection, dated by the database clock, so older than every used-up one.
+  const current = await rejected(p.id, new Date(from.getTime() + 1000));
+  // A project whose only rejections are used up or retired has no candidate.
+  const u = await rejected(only.id, new Date(from.getTime() + 1000));
+  await db.auditEvent.create({ data: { actor: "system", projectId: only.id, action: "teardown.keep_archived", summary: "test", details: { approvalId: "x", usedUp: [u.id] } } });
+
+  // Read every candidate page after the cursor, as the sweep does.
+  const all = [];
+  for (let after = "00000000-0000-0000-0000-000000000000"; ;) {
+    const page = await q.keepCandidates(after, 50);
+    assert.ok(page.length <= 50, "the page is bounded");
+    for (let i = 1; i < page.length; i++) assert.ok(page[i - 1].projectId < page[i].projectId, "one row per project, in id order");
+    all.push(...page);
+    if (page.length < 50) break;
+    after = page[page.length - 1].projectId;
+  }
+  const mine = all.filter((r) => r.projectId === p.id);
+  assert.deepEqual(mine, [{ projectId: p.id, purgeAfter: from, approvalId: current.id }], "the eligible rejection is chosen, never a used-up one");
+  assert.ok(!all.some((r) => r.projectId === only.id), "no candidate when every rejection is used up");
+
+  const to = await q.keepArchived(p.id, mine[0].purgeAfter, mine[0].approvalId);
+  assert.ok(to instanceof Date && to.getTime() > from.getTime(), "Keep archived moves purge_after");
+  assert.deepEqual(await purgeAfterOf(p.id), to);
+  // The next period: no rejection left in it, so the daily run raises its card; and no candidate for this project now.
+  assert.deepEqual(await q.periodSummary(p.id, to), { expired: 0, rejected: false });
+  const again = await q.keepCandidates("00000000-0000-0000-0000-000000000000", 100000);
+  assert.ok(!again.some((r) => r.projectId === p.id), "the used rejection is no candidate again");
+});

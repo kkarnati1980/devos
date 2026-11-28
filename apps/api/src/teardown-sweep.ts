@@ -21,6 +21,9 @@ export const KEEP_ARCHIVED_MS = 30 * 86_400_000;
 export const PURGE_DUE_MINUTE_IST = 3 * 60 + 10;
 /** Cards read per pass and projects per daily run (bounded reads, ADR-0011 §9). */
 export const CARD_PAGE = 50;
+/** Codex PR249-r2: the most candidate pages one Keep archived pass reads; the next tick continues from its cursor. */
+export const KEEP_PAGES = 20;
+const NO_PROJECT = "00000000-0000-0000-0000-000000000000";
 export const DUE_PAGE = 100;
 /** Decision 1: the card is raised once, then re-raised once after an unanswered one; then nothing happens. */
 export const MAX_UNANSWERED = 2;
@@ -93,6 +96,14 @@ export interface TeardownSweepDeps {
    * this archive at or after `purge_after`. The new `purge_after`, or null when nothing moved.
    */
   keepArchived(projectId: string, from: Date, approvalId: string): Promise<Date | null>;
+  /**
+   * M2.5-b5b-2a design note 2 (Codex PR249-r2): Keep archived's candidates, chosen in the store. One row per archived
+   * project with id after `afterProjectId`, in id order, at most `limit`: the project's `purge_after` and its oldest
+   * rejected purge card that `keepArchived` would still accept (raised in this archive at or after `purge_after`, not
+   * retired by an Archive, not named by any keep row's `approvalId` or `usedUp`). No number of used-up or retired
+   * rejections can keep an eligible one off the page. Absent (the memory wiring): the sweep reads its own card page.
+   */
+  keepCandidates?(afterProjectId: string, limit: number): Promise<{ projectId: string; purgeAfter: Date; approvalId: string }[]>;
   /**
    * M2.5-b5b-2 decision 5 (Codex PR248-r1, r2, r4): the current `purge_after` period of this project's purge cards,
    * decided in the store over the whole period (no page): how many expired unanswered and whether any was rejected,
@@ -206,6 +217,8 @@ export class TeardownSweepJob {
   private timer: ReturnType<typeof setInterval> | null = null;
   private running = false;
   private lastDailyDay: string | null = null;
+  /** Codex PR249-r2: where the next Keep archived pass continues, by project id (bounded pages per tick). */
+  private keepCursor = NO_PROJECT;
   /**
    * Approved cards whose purge failed before its policy check (the grant is still unspent, so nothing was written at a
    * provider): tried again by the next daily run, not every tick. In memory only; after a restart one more early try
@@ -286,6 +299,7 @@ export class TeardownSweepJob {
 
   /** 2. Decision (d): "Keep archived" on a card raised after `purge_after` moves `purge_after` by 30 days, once. */
   private async keepArchivedPass(): Promise<void> {
+    if (this.d.keepCandidates) return this.keepCandidatesPass(this.d.keepCandidates);
     const rejected = await this.d.cards({ status: "rejected", action: PURGE_ACTION, limit: CARD_PAGE });
     for (const c of rejected) {
       if (!c.projectId || c.target !== target(c.projectId)) continue;
@@ -307,6 +321,32 @@ export class TeardownSweepJob {
       }
       if (moved) {
         this.d.log({ level: "info", msg: "teardown-keep-archived", projectId: p.id, approvalId: c.id });
+      }
+    }
+  }
+
+  /**
+   * Codex PR249-r2 (design note 2): every Keep archived decision reads only eligible cards, chosen in the store, one per
+   * project, in project-id pages. A short page means every project was seen, so the cursor starts over; otherwise the
+   * next tick continues after the last project id, so the pass stays bounded and still reaches every project.
+   */
+  private async keepCandidatesPass(read: NonNullable<TeardownSweepDeps["keepCandidates"]>): Promise<void> {
+    for (let page = 0; page < KEEP_PAGES; page++) {
+      const rows = await read(this.keepCursor, CARD_PAGE);
+      for (const r of rows) {
+        this.keepCursor = r.projectId;
+        if (this.purging.has(r.projectId)) continue;
+        try {
+          if (await this.d.keepArchived(r.projectId, r.purgeAfter, r.approvalId)) {
+            this.d.log({ level: "info", msg: "teardown-keep-archived", projectId: r.projectId, approvalId: r.approvalId });
+          }
+        } catch {
+          this.d.log({ level: "warn", msg: "teardown-keep-archived-failed", projectId: r.projectId, approvalId: r.approvalId });
+        }
+      }
+      if (rows.length < CARD_PAGE) {
+        this.keepCursor = NO_PROJECT;
+        return;
       }
     }
   }
