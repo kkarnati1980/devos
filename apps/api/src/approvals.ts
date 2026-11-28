@@ -625,9 +625,22 @@ export async function bindCycleCardIn(tx: any, projectId: string, cycle: number,
   // is measured as the binding's age inside Postgres, never from a card `created_at` an older version stamped.
   const head: { s: unknown; t: unknown }[] = await tx.$queryRaw`SELECT coalesce(max(seq), 0)::int AS s,
     to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS t FROM policy_decision WHERE chain = 'main'`;
-  const seqFrom = Number(head?.[0]?.s);
+  const headSeq = Number(head?.[0]?.s);
   const boundAtDb = head?.[0]?.t;
-  if (!Number.isSafeInteger(seqFrom) || seqFrom < 0 || typeof boundAtDb !== "string" || !Number.isFinite(Date.parse(boundAtDb))) throw new ApprovalError("ledger-unreadable", 503);
+  if (!Number.isSafeInteger(headSeq) || headSeq < 0 || typeof boundAtDb !== "string" || !Number.isFinite(Date.parse(boundAtDb))) throw new ApprovalError("ledger-unreadable", 503);
+  // M2.5-b5b decision 26 (Codex PR246-r4, medium): an adopted early-ask card may already have been used: KK approved it
+  // and the sweep purged under its grant before the probe bound it. The position then starts just before the first
+  // allowed purge decision made under the grant of an approved, unretired purge card of this archive (the set the
+  // AT10 proof accepts: this card or a later twin, decision 15), so that receipt is counted. Every decision after it
+  // is still counted too, so a purge under any other grant in that span fails the proof, never passes it.
+  const used: { m: unknown }[] = await tx.$queryRawUnsafe(
+    `SELECT min(d.seq)::int AS m FROM policy_decision d JOIN approval_grant g ON g.id = d.approval_grant_id
+       JOIN approval a ON a.id = g.approval_id JOIN approval c ON c.id = $2::uuid
+       WHERE d.chain = 'main' AND d.project_id = $1::uuid AND d.enforced_outcome = 'allow' AND d.action -> 'request' ->> 'type' = 'teardown.purge'
+         AND a.project_id = $1::uuid AND a.action = 'teardown.purge' AND a.target = c.target AND a.status = 'approved'
+         AND a.created_at >= c.created_at AND ${NOT_RETIRED_SQL}`, projectId, cardId);
+  const first = used?.[0]?.m === null || used?.[0]?.m === undefined ? NaN : Number(used[0].m);
+  const seqFrom = Number.isSafeInteger(first) && first >= 1 && first - 1 < headSeq ? first - 1 : headSeq;
   await tx.auditEvent.create({ data: {
     actor: "system", projectId, action: CYCLE_CARD_ACTION,
     summary: `AT10 probe cycle ${cycle} tracks purge card ${cardId}`,

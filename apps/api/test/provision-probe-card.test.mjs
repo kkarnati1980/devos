@@ -1327,3 +1327,31 @@ test("b5e decision 21 item 10 (Codex PR245-r4): the memory store's cycle raise n
   assert.equal(store.cycleCards.get(`${P}:2`), c.id);
   assert.equal(cycleClockBehind({ projectId: P, archivedAt, due: false }, archivedAt, new Date(0)), false, "no cycle: never refused");
 });
+
+test("M2.5-b5b decision 26 (Codex PR246-r4): a binding's ledger position starts before the card's first purge receipt", async () => {
+  const { bindCycleCardIn } = await import("../dist/approvals.js");
+  const run = async (head, first) => {
+    const seen = { audit: null, used: null };
+    const tx = {
+      // readCycleCardIn: no binding yet; the ledger head and database clock.
+      $queryRaw: async (strings) => (strings.join("?").includes("max(seq)") ? [{ s: head, t: "2026-11-28T18:00:00.000000Z" }] : []),
+      $queryRawUnsafe: async (sql, ...args) => {
+        if (sql.includes("min(d.seq)")) { seen.used = { sql, args }; return [{ m: first }]; }
+        return [];
+      },
+      auditEvent: { create: async ({ data }) => { seen.audit = data; return data; }, findFirst: async () => null, findMany: async () => [] },
+    };
+    await bindCycleCardIn(tx, "p1", 3, "c1");
+    return seen;
+  };
+  // The sweep purged under the adopted card (receipt 41) before the bind (head 45): the position is 40, so 41 counts.
+  const used = await run(45, 41);
+  assert.equal(used.audit.details.seqFrom, 40);
+  assert.match(used.used.sql, /d\.chain = 'main'.*d\.enforced_outcome = 'allow'.*'teardown\.purge'.*a\.status = 'approved'.*a\.created_at >= c\.created_at.*NOT EXISTS/s);
+  assert.deepEqual(used.used.args, ["p1", "c1"]);
+  // No receipt yet: the position is the head, as before.
+  assert.equal((await run(45, null)).audit.details.seqFrom, 45);
+  // A bogus value never moves the position later than the head, nor below 0.
+  assert.equal((await run(45, 99)).audit.details.seqFrom, 45);
+  assert.equal((await run(45, 0)).audit.details.seqFrom, 45);
+});
