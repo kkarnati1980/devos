@@ -637,7 +637,7 @@ export async function bindCycleCardIn(tx: any, projectId: string, cycle: number,
     `SELECT min(d.seq)::int AS m FROM policy_decision d JOIN approval_grant g ON g.id = d.approval_grant_id
        JOIN approval a ON a.id = g.approval_id JOIN approval c ON c.id = $2::uuid
        WHERE d.chain = 'main' AND d.project_id = $1::uuid AND d.enforced_outcome = 'allow' AND d.action -> 'request' ->> 'type' = 'teardown.purge'
-         AND a.project_id = $1::uuid AND a.action = 'teardown.purge' AND a.target = c.target AND a.status = 'approved'
+         AND a.project_id = $1::uuid AND a.action = 'teardown.purge' AND a.target = 'project:' || $1::text AND a.status = 'approved'
          AND a.created_at >= c.created_at AND ${NOT_RETIRED_SQL}`, projectId, cardId);
   const first = used?.[0]?.m === null || used?.[0]?.m === undefined ? NaN : Number(used[0].m);
   const seqFrom = Number.isSafeInteger(first) && first >= 1 && first - 1 < headSeq ? first - 1 : headSeq;
