@@ -276,16 +276,19 @@ test("M2.5-b5b-1 decision 27: a new purge card records the main ledger head and 
   assert.equal((await records(q.id)).length, 1);
   // The probe's read of that record, on Postgres: the age is measured on the database clock, and a purged row with an
   // approved card but no purge decision after `seqAtRaise` is no proof.
-  await db.approval.update({ where: { id: c.id }, data: { status: "approved", decidedAt: new Date() } });
+  await db.approval.update({ where: { id: c.id }, data: { status: "approved", decidedAt: new Date(), decidedBy: "kk", confirmationHash: "h" } });
   await db.project.update({ where: { id: p.id }, data: { stage: "purged" } });
   const o = await probeCardOutcome(db, p.id, c.id, 5000);
   assert.equal(o.card, "approved");
   assert.equal(o.byCard, false);
   assert.ok(typeof o.raisedAgoMs === "number" && o.raisedAgoMs >= 0 && o.raisedAgoMs < 10 * 60_000, String(o.raisedAgoMs));
   // A card with no raise record (raised before this version) has no age and no proof.
-  await db.auditEvent.deleteMany({ where: { projectId: p.id, action: "teardown.purge_card_raise" } }).catch(() => undefined);
-  if ((await records(p.id)).length === 0) {
-    const none = await probeCardOutcome(db, p.id, c.id, 5000);
-    assert.deepEqual([none.raisedAgoMs, none.byCard], [null, false]);
-  }
+  await db.auditEvent.deleteMany({ where: { projectId: p.id, action: "teardown.purge_card_raise" } });
+  assert.equal((await records(p.id)).length, 0);
+  let none = await probeCardOutcome(db, p.id, c.id, 5000);
+  assert.deepEqual([none.raisedAgoMs, none.byCard], [null, false]);
+  // A malformed record (not written by this version) is no record: the read never fails on its cast.
+  await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.purge_card_raise", summary: "malformed", details: { cardId: c.id, seqAtRaise: 1.5, raisedAtDb: "not-a-time" } } });
+  none = await probeCardOutcome(db, p.id, c.id, 5000);
+  assert.deepEqual([none.raisedAgoMs, none.byCard], [null, false]);
 });

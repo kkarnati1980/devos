@@ -474,13 +474,15 @@ export async function probeCardOutcome(db: any, projectId: string, cardId: strin
     // Every allowed purge decision after it counts, by `seq`, however its app-clock `ts` sorts and whenever the cycle
     // bound the card, so a purge under any other grant after the raise fails the proof. A card with no raise record
     // (raised outside the guarded raise, or before this version) has no proof. The same record gives the card's age on
-    // the database clock alone (decision 24 as amended), for the app-clock wait deadline.
+    // the database clock alone (decision 24 as amended), for the app-clock wait deadline. Pre-review low: a record whose
+    // values do not match what `recordPurgeRaiseIn` writes is skipped in SQL before any cast, so it reads as no record.
     const raise: { s: unknown; ms: unknown }[] = ok
       ? await tx.$queryRawUnsafe(
         `SELECT (e.details ->> 'seqAtRaise')::int AS s,
             (EXTRACT(EPOCH FROM (clock_timestamp() - (e.details ->> 'raisedAtDb')::timestamptz)) * 1000)::float8 AS ms
            FROM audit_event e WHERE e.project_id = $1::uuid AND e.action = '${PURGE_CARD_RAISE_ACTION}' AND e.details ->> 'cardId' = $2
-             AND jsonb_typeof(e.details -> 'seqAtRaise') = 'number' AND jsonb_typeof(e.details -> 'raisedAtDb') = 'string'
+             AND (e.details ->> 'seqAtRaise') ~ '^[0-9]{1,9}$'
+             AND (e.details ->> 'raisedAtDb') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z$'
            ORDER BY e.occurred_at ASC, e.id ASC LIMIT 1`, projectId, cardId)
       : [];
     const seqAtRaise = raise.length > 0 && raise[0]?.s !== null && raise[0]?.s !== undefined ? Number(raise[0].s) : NaN;
