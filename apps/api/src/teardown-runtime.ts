@@ -151,7 +151,7 @@ export interface TeardownSweepCards {
  * The teardown sweep's three production queries (M2.5-b2), split out of `buildTeardownSweep` so the Postgres test
  * (`test-db/teardown-sweep-queries.test.mjs`, DEVOS-112 follow-up) runs the exact query code against a real database.
  */
-export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived" | "retiredCards"> {
+export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived" | "periodCards" | "storeNow"> {
   const tx = <T>(fn: (tx: any) => Promise<T>): Promise<T> => db.$transaction(fn, { timeout: timeoutMs, maxWait: timeoutMs });
   return {
     listDue: (now: Date, limit: number) =>
@@ -170,14 +170,23 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
       }));
       return rows.find((g) => g.uses === 0 && g.maxUses >= 1)?.id ?? null;
     },
-    // M2.5-b5b-2 decision 5 (Codex PR248-r1): every purge card id an Archive of this project retired. Only array
-    // lists are read (a malformed row adds nothing), and only string ids are kept.
-    retiredCards: async (projectId: string) => {
-      const rows: { id: unknown }[] = await tx((t: any) => t.$queryRaw`
-        SELECT DISTINCT x.v #>> '{}' AS id FROM audit_event e
-          CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(e.details -> 'retired') = 'array' THEN e.details -> 'retired' ELSE '[]'::jsonb END) AS x(v)
-         WHERE e.project_id = ${projectId}::uuid AND e.action = 'teardown.archive_retired_cards' AND jsonb_typeof(x.v) = 'string'`);
-      return new Set(rows.map((r) => r.id).filter((id): id is string => typeof id === "string" && id !== ""));
+    // M2.5-b5b-2 decision 5 (Codex PR248-r1, r2): the period's purge cards, filtered here: raised at or after `since`
+    // and not in any `retired` list of this project's Archives (decision 15's exclusion), oldest first.
+    periodCards: async (projectId: string, since: Date, limit: number) => {
+      const rows: { id: unknown; status: unknown }[] = await tx((t: any) => t.$queryRawUnsafe(
+        `SELECT a.id::text AS id, a.status::text AS status FROM approval a
+          WHERE a.project_id = $1::uuid AND a.action = 'teardown.purge' AND a.target = $2 AND a.created_at >= $3::timestamptz
+            AND NOT EXISTS (SELECT 1 FROM audit_event e WHERE e.project_id = a.project_id
+              AND e.action = 'teardown.archive_retired_cards' AND e.details -> 'retired' @> jsonb_build_array(a.id::text))
+          ORDER BY a.created_at ASC, a.id ASC LIMIT $4::int`, projectId, `project:${projectId}`, since, limit));
+      return rows.filter((r) => typeof r.id === "string" && typeof r.status === "string").map((r) => ({ id: r.id as string, status: r.status as string }));
+    },
+    // M2.5-b5b-2 decision 6 (Codex PR248-r2): the database clock, which dates guarded purge cards.
+    storeNow: async () => {
+      const rows: { t: unknown }[] = await tx((t: any) => t.$queryRaw`SELECT clock_timestamp() AS t`);
+      const at = rows[0]?.t;
+      if (!(at instanceof Date) || !Number.isFinite(at.getTime())) throw new Error("store-clock-unreadable");
+      return at;
     },
     // M2.5-b5b decision 3: one statement under the project's lifecycle lock, every comparison on the database clock.
     // It moves purge_after only while the row is archived at `from` and the rejected card belongs to this archive and
@@ -262,7 +271,8 @@ export function buildTeardownSweep(w: {
       return td.purgeProject(projectId, { store, authorize, ops: wiring.ops, scanners: wiring.scanners, preflight: wiring.preflight });
     },
     keepArchived: q.keepArchived,
-    retiredCards: q.retiredCards,
+    periodCards: q.periodCards,
+    storeNow: q.storeNow,
     log: w.log,
   });
 }

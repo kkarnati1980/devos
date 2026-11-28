@@ -94,12 +94,17 @@ export interface TeardownSweepDeps {
    */
   keepArchived(projectId: string, from: Date, approvalId: string): Promise<Date | null>;
   /**
-   * M2.5-b5b-2 decision 5 (Codex PR248-r1): the ids of every purge card an Archive retired for this project (the
-   * `retired` lists of its `teardown.archive_retired_cards` rows). A retired card belongs to an earlier archive by id,
-   * however its `created_at` sorts, so it never counts toward the current due period. Absent (the memory wiring keeps
-   * no retirement list): none.
+   * M2.5-b5b-2 decision 5 (Codex PR248-r1, r2): this project's purge cards of the current `purge_after` period, read
+   * in the store: raised at or after `since`, never a card an Archive retired (by id, however its `created_at` sorts),
+   * oldest first, at most `limit`. Filtering in the store means retired cards can never fill the page. Absent (the
+   * memory wiring keeps no retirement list): the sweep filters its own page by `created_at`, as before.
    */
-  retiredCards?(projectId: string): Promise<ReadonlySet<string>>;
+  periodCards?(projectId: string, since: Date, limit: number): Promise<{ id: string; status: string }[]>;
+  /**
+   * M2.5-b5b-2 decision 6 (Codex PR248-r2): the store's own clock (Postgres `clock_timestamp()`), the clock that dates
+   * guarded cards, for the 7-day unanswered cutoff. Absent (memory wiring): the job's clock.
+   */
+  storeNow?(): Promise<Date>;
   log(e: { level: "info" | "warn"; msg: string; projectId?: string; code?: string; approvalId?: string }): void;
   now?: () => number;
   intervalMs?: number;
@@ -261,7 +266,10 @@ export class TeardownSweepJob {
     const pending = await this.d.cards({ status: "pending", action: PURGE_ACTION, limit: CARD_PAGE });
     const restored: string[] = [];
     const unanswered: string[] = [];
-    const cutoff = this.now() - PURGE_CARD_WINDOW_MS;
+    // M2.5-b5b-2 decision 6 (Codex PR248-r2): a guarded card is dated by the store's clock, so its 7 days are counted
+    // on that clock too; an app clock ahead of Postgres can never expire a card early.
+    const cutoff = (this.d.storeNow ? (await this.d.storeNow()).getTime() : this.now()) - PURGE_CARD_WINDOW_MS;
+    if (!Number.isFinite(cutoff)) throw new Error("store-clock-unreadable");
     for (const c of pending) {
       if (!c.projectId || c.target !== target(c.projectId)) continue;
       const p = await this.d.project(c.projectId);
@@ -435,10 +443,12 @@ export class TeardownSweepJob {
     const since = p.purgeAfter.getTime();
     const cards = (await this.d.cards({ action: PURGE_ACTION, target: target(p.id), limit: CARD_PAGE })).filter((c) => c.projectId === p.id);
     if (cards.some((c) => c.status === "pending")) return false;
-    // M2.5-b5b-2 decision 5 (Codex PR248-r1): a card an Archive retired is an earlier archive's, by id, so neither its
-    // rejection nor its expiry counts in this archive's period, even when an app clock stamped it after `purge_after`.
-    const retired = this.d.retiredCards ? await this.d.retiredCards(p.id) : new Set<string>();
-    const period = cards.filter((c) => c.createdAt.getTime() >= since && !retired.has(c.id));
+    // M2.5-b5b-2 decision 5 (Codex PR248-r1, r2): a card an Archive retired is an earlier archive's, by id, so neither
+    // its rejection nor its expiry counts in this archive's period, even when an app clock stamped it after
+    // `purge_after`; the store reads the period itself, so retired cards never crowd the period's cards off a page.
+    const period: { id: string; status: string }[] = this.d.periodCards
+      ? await this.d.periodCards(p.id, p.purgeAfter, CARD_PAGE)
+      : cards.filter((c) => c.createdAt.getTime() >= since);
     if (period.some((c) => c.status === "rejected")) return false;
     for (const c of cards.filter((x) => x.status === "approved" && raisedThisArchive(x, p))) {
       if (await this.d.unspentGrant(c.id, new Date(this.now()))) return false;

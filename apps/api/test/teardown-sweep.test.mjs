@@ -40,6 +40,8 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
   const calls = { purge: [], providerCalls: 0, keep: [] };
   // M2.5-b5b-2 decision 5: the ids an Archive retired (Postgres: the `teardown.archive_retired_cards` lists).
   const retired = new Set();
+  // M2.5-b5b-2 decision 6: how far the store's clock is from the job's (0: they agree).
+  const storeSkew = { ms: 0 };
   // M2.5-b5a: the guarded raise re-reads these rows (in Postgres: under the project lock, in the raise's transaction).
   store.guardRow = (id) => (projects.has(id) ? { ...projects.get(id) } : null);
   const hooks = { beforeLockedRaise: null };
@@ -87,14 +89,18 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
       calls.keep.push({ id, to, approvalId });
       return to;
     },
-    retiredCards: async () => new Set(retired),
+    // M2.5-b5b-2 decisions 5 and 6: the store's own period read (retired ids left out) and the store's clock.
+    periodCards: async (id, since, limit) => (await approvals.store.list({ action: PURGE_ACTION, target: `project:${id}`, limit: 500 }))
+      .filter((c) => c.projectId === id && c.createdAt.getTime() >= since.getTime() && !retired.has(c.id))
+      .sort((x, y) => x.createdAt - y.createdAt).slice(0, limit).map((c) => ({ id: c.id, status: c.status })),
+    storeNow: async () => new Date(now + storeSkew.ms),
     log: (e) => logs.push(e),
     now: () => now,
     purgeTimeoutMs,
   });
   const session = kk.mint("kk@example.com");
   const purgeCards = (status) => approvals.store.list({ action: PURGE_ACTION, limit: 50, ...(status ? { status } : {}) });
-  return { retired, hooks, failDue, failRaise, job, approvals, store, engine, policyStore, projects, counts, calls, logs, session, purgeCards, advance: (ms) => (now += ms), now: () => now };
+  return { retired, storeSkew, hooks, failDue, failRaise, job, approvals, store, engine, policyStore, projects, counts, calls, logs, session, purgeCards, advance: (ms) => (now += ms), now: () => now };
 }
 
 const approve = (s, id) => s.approvals.approve(s.session, id, { confirmation: `PURGE project:${P}` });
@@ -223,6 +229,42 @@ test("M2.5-b5b-2 decision 5 (Codex PR248-r1): retired cards never use up the per
   await s.job.tick();
   assert.equal(s.calls.keep.length, 0, "a retired rejection never keeps the archive");
   assert.equal((await s.purgeCards("pending")).length, 1, "a retired rejection never blocks the current archive's card");
+});
+
+test("M2.5-b5b-2 decision 5 (Codex PR248-r2): retired cards never crowd the period's cards off the page", async () => {
+  // Two unanswered cards of this period, then 60 retired cards of an earlier archive stamped far in the future: the
+  // newest-first page holds only retired cards, but the period is read in the store, so no third card is raised.
+  const s = setup();
+  await s.job.tick();
+  s.advance(8 * DAY);
+  await s.job.tick();
+  s.advance(8 * DAY);
+  await s.job.tick();
+  const [tmpl] = await s.purgeCards("expired");
+  for (let i = 0; i < 60; i++) {
+    const id = `00000000-0000-4000-9000-${String(i).padStart(12, "0")}`;
+    s.store.cards.set(id, { ...s.store.cards.get(tmpl.id), id, createdAt: new Date(s.now() + 365 * DAY + i) });
+    s.retired.add(id);
+  }
+  const page = await s.approvals.store.list({ action: PURGE_ACTION, target: `project:${P}`, limit: 50 });
+  assert.ok(page.every((c) => s.retired.has(c.id)), "the sweep's own page holds only retired cards");
+  s.advance(DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 0, "the one-reminder limit still holds");
+});
+
+test("M2.5-b5b-2 decision 6 (Codex PR248-r2): the 7-day expiry runs on the store's clock", async () => {
+  const s = setup();
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 1);
+  // The job's clock jumps 8 days ahead while the store's clock (which dated the card) moves only 1 day.
+  s.advance(8 * DAY);
+  s.storeSkew.ms = -7 * DAY;
+  await s.job.tick();
+  assert.equal((await s.purgeCards("expired")).length, 0, "an app clock ahead never expires a card early");
+  s.storeSkew.ms = 0;
+  await s.job.tick();
+  assert.equal((await s.purgeCards("expired")).length, 1, "expired once 7 days have passed on the store's clock");
 });
 
 test("decision (d): Restore closes the pending card; a card approved before Restore never purges", async () => {

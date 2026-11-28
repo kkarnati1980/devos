@@ -189,18 +189,26 @@ test("keepArchived: a failed audit insert rolls the purge_after move back", asyn
   assert.equal((await db.auditEvent.findMany({ where: { projectId: p.id, action: "teardown.keep_archived" } })).length, 0);
 });
 
-test("retiredCards (b5b-2 decision 5): every id an Archive of this project retired, from array lists only", async () => {
-  const p = await mk({ stage: "archived", archivedAt: new Date(Date.now() - DAY), purgeAfter: new Date(Date.now() - 1_000) });
-  const other = await mk({ stage: "archived", archivedAt: new Date(Date.now() - DAY), purgeAfter: new Date(Date.now() - 1_000) });
-  const row = (projectId, details) => db.auditEvent.create({ data: { actor: "system", projectId, action: "teardown.archive_retired_cards", summary: "test", details } });
-  const a = "00000000-0000-4000-8000-00000000000a", b = "00000000-0000-4000-8000-00000000000b";
-  await row(p.id, { grantsRevoked: 0, cardsExpired: 1, retired: [a] });
-  await row(p.id, { grantsRevoked: 0, cardsExpired: 1, retired: [a, b] });
-  await row(p.id, { retired: "not-a-list" });
-  await row(p.id, { retired: [7, null] });
-  await row(other.id, { retired: ["00000000-0000-4000-8000-00000000000c"] });
-  assert.deepEqual([...(await q.retiredCards(p.id))].sort(), [a, b]);
-  assert.deepEqual([...(await q.retiredCards(other.id))], ["00000000-0000-4000-8000-00000000000c"]);
-  const none = await mk({ stage: "archived", archivedAt: new Date(), purgeAfter: new Date() });
-  assert.equal((await q.retiredCards(none.id)).size, 0);
+test("periodCards and storeNow (b5b-2 decisions 5 and 6): the period's cards read in Postgres, retired ids left out; the database clock", async () => {
+  const archivedAt = new Date(Date.now() - 31 * DAY), purgeAfter = new Date(Date.now() - DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter });
+  const other = await mk({ stage: "archived", archivedAt, purgeAfter });
+  const at = (ms, status = "expired") => db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "t", status, decidedAt: new Date(), decidedBy: "system:test", createdAt: new Date(ms) } });
+  const before = await at(purgeAfter.getTime() - 1_000);
+  const a = await at(purgeAfter.getTime() + 1_000);
+  const b = await at(purgeAfter.getTime() + 2_000, "rejected");
+  // An earlier archive's cards stamped a year ahead, retired by the current Archive (one row) and an older one.
+  const old = [];
+  for (let i = 0; i < 3; i++) old.push(await at(Date.now() + 365 * DAY + i));
+  const row = (details) => db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.archive_retired_cards", summary: "test", details } });
+  await row({ grantsRevoked: 0, cardsExpired: 0, retired: [old[0].id, old[1].id] });
+  await row({ grantsRevoked: 0, cardsExpired: 0, retired: [old[2].id] });
+  // Another project's Archive listing one of this project's ids retires nothing here.
+  await db.auditEvent.create({ data: { actor: "system", projectId: other.id, action: "teardown.archive_retired_cards", summary: "test", details: { retired: [a.id] } } });
+  const got = await q.periodCards(p.id, purgeAfter, 2);
+  assert.deepEqual(got, [{ id: a.id, status: "expired" }, { id: b.id, status: "rejected" }], "oldest first; retired cards never fill the page");
+  assert.ok(!(await q.periodCards(p.id, purgeAfter, 50)).some((c) => c.id === before.id || old.some((o) => o.id === c.id)));
+  const t = await q.storeNow();
+  const dbT = (await db.$queryRaw`SELECT clock_timestamp() AS t`)[0].t;
+  assert.ok(t instanceof Date && Math.abs(dbT.getTime() - t.getTime()) < 60_000);
 });
