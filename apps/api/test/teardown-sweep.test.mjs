@@ -83,7 +83,7 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
       const p = projects.get(id);
       if (!p || p.stage !== "archived" || p.purgeAfter?.getTime() !== from.getTime() || retired.has(approvalId)) return null;
       // Decision 14: a rejection moves purge_after once (Postgres: its teardown.keep_archived row).
-      if (calls.keep.some((k) => k.approvalId === approvalId)) return null;
+      if (calls.keep.some((k) => k.approvalId === approvalId || (k.usedUp ?? []).includes(approvalId))) return null;
       const c = (await approvals.store.list({ status: "rejected", action: PURGE_ACTION, limit: 50 })).find((x) => x.id === approvalId);
       if (!c || c.projectId !== id || c.createdAt.getTime() < from.getTime() || (p.archivedAt && c.createdAt.getTime() < p.archivedAt.getTime())) return null;
       const to = new Date(Math.max(from.getTime(), now) + KEEP_ARCHIVED_MS);

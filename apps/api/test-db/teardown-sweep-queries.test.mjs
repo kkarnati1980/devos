@@ -152,6 +152,20 @@ test("keepArchived (b5b decision 14): a rejection an Archive retired, or one tha
   assert.deepEqual(await purgeAfterOf(p.id), to);
 });
 
+test("keepArchived (Codex PR249-r1): a second rejection the kept period used up never moves purge_after again", async () => {
+  const from = new Date(Date.now() - 2 * DAY);
+  const p = await mk({ stage: "archived", archivedAt: new Date(from.getTime() - 30 * DAY), purgeAfter: from });
+  // Two legacy rejections dated 90 days ahead: both sort inside every period until then.
+  const r1 = await rejected(p.id, new Date(Date.now() + 90 * DAY));
+  const r2 = await rejected(p.id, new Date(Date.now() + 90 * DAY + 1));
+  const to = await q.keepArchived(p.id, from, r1.id);
+  assert.ok(to instanceof Date);
+  const ev = await db.auditEvent.findMany({ where: { projectId: p.id, action: "teardown.keep_archived" } });
+  assert.deepEqual([...ev[0].details.usedUp].sort(), [r1.id, r2.id].sort(), "both used up with the closed period");
+  assert.equal(await q.keepArchived(p.id, to, r2.id), null, "the used-up second rejection moves nothing");
+  assert.deepEqual(await purgeAfterOf(p.id), to);
+});
+
 test("keepArchived: waits for a held lifecycle lock and then reads the row its holder left", async () => {
   const from = new Date(Date.now() - DAY);
   const p = await mk({ stage: "archived", archivedAt: new Date(from.getTime() - 30 * DAY), purgeAfter: from });

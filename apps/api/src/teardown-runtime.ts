@@ -202,7 +202,8 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
     // It moves purge_after only while the row is archived at `from` and the rejected card belongs to this archive and
     // was raised at or after purge_after (an early ask moves nothing), to the later of purge_after and the database
     // now, plus 30 days. Returns the new purge_after, or null when nothing moved.
-    // Decision 14 (Codex PR244-r2): archive membership and single use are also bound by id, with no time compare
+    // Decision 14 (Codex PR244-r2): archive membership and single use are also bound by id (Codex PR249-r1: a card
+    // a kept period used up, its keep row's `usedUp`, never moves purge_after either), with no time compare
     // across the clock change: a card an Archive retired (its `retired` list) never moves anything, and a card
     // that already moved purge_after once (its `teardown.keep_archived` audit row) never moves it again.
     keepArchived: (projectId: string, from: Date, approvalId: string) =>
@@ -220,7 +221,8 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
               AND NOT EXISTS (SELECT 1 FROM audit_event r WHERE r.project_id = project.id
                 AND r.action = 'teardown.archive_retired_cards' AND r.details -> 'retired' @> jsonb_build_array(a.id::text))
               AND NOT EXISTS (SELECT 1 FROM audit_event k WHERE k.project_id = project.id
-                AND k.action = 'teardown.keep_archived' AND k.details ->> 'approvalId' = a.id::text))
+                AND k.action = 'teardown.keep_archived' AND (k.details ->> 'approvalId' = a.id::text
+                  OR k.details -> 'usedUp' @> jsonb_build_array(a.id::text))))
           RETURNING project.purge_after AS "purgeAfter"`;
         const to = rows[0]?.purgeAfter;
         if (!(to instanceof Date)) return null;
