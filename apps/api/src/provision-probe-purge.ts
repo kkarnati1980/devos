@@ -441,6 +441,19 @@ export async function expireProbePurgeCards(db: any, projectId: string, timeoutM
   if ((await pending()).length) throw new Error("probe-card-still-pending");
 }
 
+/**
+ * Codex PR247-r1: a UTC ISO time exactly as `recordPurgeRaiseIn` and the outcome read write it, as epoch ms, or NaN.
+ * A value that only looks like one (2026-02-30T12:00:00Z) is NaN too: the parsed time must print back to the same day
+ * and time.
+ */
+export function isoMs(v: string): number {
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?Z$/.exec(v);
+  if (!m) return NaN;
+  const ms = Date.parse(`${m[1]}Z`);
+  if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== m[1]) return NaN;
+  return ms + (m[2] ? Number(`0.${m[2]}`) * 1000 : 0);
+}
+
 /** DEVOS-254 decision 4: the probe row's stage and its purge card's status, in one bounded read. */
 export async function probeCardOutcome(db: any, projectId: string, cardId: string, timeoutMs: number): Promise<CardOutcome> {
   return db.$transaction(async (tx: any) => {
@@ -474,19 +487,21 @@ export async function probeCardOutcome(db: any, projectId: string, cardId: strin
     // Every allowed purge decision after it counts, by `seq`, however its app-clock `ts` sorts and whenever the cycle
     // bound the card, so a purge under any other grant after the raise fails the proof. A card with no raise record
     // (raised outside the guarded raise, or before this version) has no proof. The same record gives the card's age on
-    // the database clock alone (decision 24 as amended), for the app-clock wait deadline. Pre-review low: a record whose
-    // values do not match what `recordPurgeRaiseIn` writes is skipped in SQL before any cast, so it reads as no record.
-    const raise: { s: unknown; ms: unknown }[] = ok
+    // the database clock alone (decision 24 as amended), for the app-clock wait deadline.
+    // Codex PR247-r1: no value of the record is cast in SQL (a cast of a malformed value would abort the whole read).
+    // The values come back as text with the database clock's own `now`, and are parsed here; anything unparseable is
+    // no record, so no proof and no age.
+    const raise: { s: unknown; t: unknown; now: unknown }[] = ok
       ? await tx.$queryRawUnsafe(
-        `SELECT (e.details ->> 'seqAtRaise')::int AS s,
-            (EXTRACT(EPOCH FROM (clock_timestamp() - (e.details ->> 'raisedAtDb')::timestamptz)) * 1000)::float8 AS ms
+        `SELECT e.details ->> 'seqAtRaise' AS s, e.details ->> 'raisedAtDb' AS t,
+            to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS now
            FROM audit_event e WHERE e.project_id = $1::uuid AND e.action = '${PURGE_CARD_RAISE_ACTION}' AND e.details ->> 'cardId' = $2
-             AND (e.details ->> 'seqAtRaise') ~ '^[0-9]{1,9}$'
-             AND (e.details ->> 'raisedAtDb') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z$'
            ORDER BY e.occurred_at ASC, e.id ASC LIMIT 1`, projectId, cardId)
       : [];
-    const seqAtRaise = raise.length > 0 && raise[0]?.s !== null && raise[0]?.s !== undefined ? Number(raise[0].s) : NaN;
-    const ageMs = raise.length > 0 && raise[0]?.ms !== null && raise[0]?.ms !== undefined ? Number(raise[0].ms) : NaN;
+    const rec = raise[0];
+    // `seq` is a Postgres int (Codex PR247-r1 low: every int the writer can store is read, and nothing above it).
+    const seqAtRaise = typeof rec?.s === "string" && /^[0-9]{1,10}$/.test(rec.s) && Number(rec.s) <= 2147483647 ? Number(rec.s) : NaN;
+    const ageMs = typeof rec?.t === "string" && typeof rec?.now === "string" ? isoMs(rec.now) - isoMs(rec.t) : NaN;
     let byCard = false;
     if (ok && ids.size > 0 && String(p.stage) === "purged" && Number.isSafeInteger(seqAtRaise) && seqAtRaise >= 0) {
       const ds: { approvalGrant: { approvalId: string | null } | null }[] = await tx.policyDecision.findMany({

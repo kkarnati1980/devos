@@ -288,7 +288,11 @@ test("M2.5-b5b-1 decision 27: a new purge card records the main ledger head and 
   let none = await probeCardOutcome(db, p.id, c.id, 5000);
   assert.deepEqual([none.raisedAgoMs, none.byCard], [null, false]);
   // A malformed record (not written by this version) is no record: the read never fails on its cast.
-  await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.purge_card_raise", summary: "malformed", details: { cardId: c.id, seqAtRaise: 1.5, raisedAtDb: "not-a-time" } } });
-  none = await probeCardOutcome(db, p.id, c.id, 5000);
-  assert.deepEqual([none.raisedAgoMs, none.byCard], [null, false]);
+  // Codex PR247-r1: including a time that only looks like one (30 Feb), which a timestamptz cast would reject.
+  for (const details of [{ seqAtRaise: 1.5, raisedAtDb: "not-a-time" }, { seqAtRaise: 1e10, raisedAtDb: "2026-02-30T12:00:00Z" }]) {
+    await db.auditEvent.deleteMany({ where: { projectId: p.id, action: "teardown.purge_card_raise" } });
+    await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.purge_card_raise", summary: "malformed", details: { cardId: c.id, ...details } } });
+    none = await probeCardOutcome(db, p.id, c.id, 5000);
+    assert.deepEqual([none.raisedAgoMs, none.byCard], [null, false], JSON.stringify(details));
+  }
 });

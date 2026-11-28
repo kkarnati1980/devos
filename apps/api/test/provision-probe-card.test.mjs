@@ -499,7 +499,7 @@ test("Codex PR239-r1: a retried card tick uses the card this archive already has
 test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's grant, and probeExistingCard is bounded", async () => {
   const created = new Date("2026-11-25T10:00:00Z");
   const card = { status: "approved", decidedAt: created, createdAt: created, projectId: "p-1", action: "teardown.purge" };
-  const run = async (decisions, approved = [{ id: "c-1", decidedAt: created }], archivedAt = new Date("2026-11-25T09:00:00Z"), raise = [{ s: 7, ms: 3600000 }]) => {
+  const run = async (decisions, approved = [{ id: "c-1", decidedAt: created }], archivedAt = new Date("2026-11-25T09:00:00Z"), raise = [{ s: "7", t: "2026-11-25T10:00:00.000000Z", now: "2026-11-25T11:00:00.000000Z" }]) => {
     const seen = {};
     const tx = {
       $queryRawUnsafe: async (sql, ...args) => { seen.raw = { sql, args }; return raise; },
@@ -520,10 +520,18 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
   assert.equal(r.out.raisedAgoMs, 3600000);
   assert.match(r.seen.raw.sql, /teardown\.purge_card_raise/);
   // A card with no raise record (or an unreadable one) has no proof window, so no proof and no age.
-  for (const raise of [[], [{ s: null, ms: null }], [{ s: -1, ms: 5 }], [{ s: 1.5, ms: 5 }]]) {
-    const q = await run([mine], undefined, undefined, raise);
-    assert.equal(q.out.byCard, false, JSON.stringify(raise));
+  const T = "2026-11-25T10:00:00.000000Z", NOW = "2026-11-25T11:00:00.000000Z";
+  for (const s of [null, "-1", "1.5", "1e3", "2147483648", "", 7]) {
+    const q = await run([mine], undefined, undefined, [{ s, t: T, now: NOW }]);
+    assert.equal(q.out.byCard, false, JSON.stringify(s));
     assert.equal(q.seen.q, undefined, "no ledger read without a window");
+  }
+  assert.equal((await run([mine], undefined, undefined, [{ s: "2147483647", t: T, now: NOW }])).seen.q.where.seq.gt, 2147483647, "every Postgres int is read");
+  // Codex PR247-r1: a time that only looks like one (30 Feb) or is not one is no age, and never aborts the read.
+  for (const t of ["2026-02-30T12:00:00Z", "not-a-time", "2026-11-25T10:00:00+05:30", null]) {
+    const q = await run([mine], undefined, undefined, [{ s: "7", t, now: NOW }]);
+    assert.equal(q.out.raisedAgoMs, null, String(t));
+    assert.equal(q.out.byCard, true, "the window is still the seq");
   }
   assert.equal((await run([mine], undefined, undefined, [])).out.raisedAgoMs, null);
   for (const ds of [[], [mine, { approvalGrant: { approvalId: "other" } }], [{ approvalGrant: null }], Array(50).fill(mine)]) {
