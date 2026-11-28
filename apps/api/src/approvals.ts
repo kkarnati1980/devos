@@ -1096,6 +1096,11 @@ export class PrismaApprovalStore implements ApprovalStore {
         // Item 10 (Codex PR245-r4): a card that cannot be bound (a pending twin from an earlier archive) rolls the whole
         // transaction back, so a cycle raise never commits a card without its binding.
         if (!boundable(r.card.createdAt, row.archivedAt)) throw new ApprovalError("cycle-card-unbound", 409);
+        // M2.5-b5b decision 25 (Codex PR246-r3): nor a pending twin an Archive retired (decision 15), by id.
+        if (!r.created) {
+          const live: { id: string }[] = await tx.$queryRawUnsafe(`SELECT a.id::text AS id FROM approval a WHERE a.id = $1::uuid AND ${NOT_RETIRED_SQL}`, r.card.id);
+          if (live.length !== 1) throw new ApprovalError("cycle-card-unbound", 409);
+        }
         await bindCycleCardIn(tx, guard.projectId, guard.bindCycle, r.card.id);
       }
       return r;

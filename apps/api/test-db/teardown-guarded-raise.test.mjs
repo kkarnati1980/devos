@@ -307,3 +307,23 @@ test("M2.5-b5e decision 21 item 10 (Codex PR245-r4): a cycle raise never commits
   assert.ok(c.createdAt.getTime() >= archivedAt.getTime(), "dated in the current archive");
   assert.equal(await probeCycleCard(db, p.id, 11, 5000), c.id);
 });
+
+test("M2.5-b5b decision 25 (Codex PR246-r3): a card an Archive retired is never bound to a cycle, however its created_at sorts", async () => {
+  const { bindProbeCycleCard, probeCycleCard } = await import("../dist/provision-probe-purge.js");
+  const archivedAt = new Date(Date.now() - 2 * DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
+  // An earlier archive's pending card stamped by an app clock 10 minutes ahead (so after the current archived_at),
+  // retired by the later Archive (decision 14): found before the lock, it must not pass the re-check under it.
+  const old = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "old", createdAt: new Date(Date.now() + 10 * 60_000) } });
+  await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.archive_retired_cards", summary: "test", details: { grantsRevoked: 0, cardsExpired: 0, retired: [old.id] } } });
+  await assert.rejects(bindProbeCycleCard(db, p.id, 21, old.id, 5000), /probe-card-stale/);
+  assert.equal(await probeCycleCard(db, p.id, 21, 5000), null, "nothing bound");
+  // The guarded cycle raise would dedupe onto it as a pending twin: the whole transaction rolls back.
+  const before = await db.auditEvent.count({ where: { projectId: p.id } });
+  await assert.rejects(approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, bindCycle: 22 }), /cycle-card-unbound/);
+  assert.equal(await db.auditEvent.count({ where: { projectId: p.id } }), before, "nothing committed");
+  assert.equal(await probeCycleCard(db, p.id, 22, 5000), null);
+  // A live card of the current archive still binds.
+  const live = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "new", status: "rejected", decidedAt: new Date(), decidedBy: "kk", createdAt: new Date(archivedAt.getTime() + 1_000) } });
+  assert.equal(await bindProbeCycleCard(db, p.id, 21, live.id, 5000), live.id);
+});
