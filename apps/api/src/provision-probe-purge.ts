@@ -518,7 +518,7 @@ export async function probeCardOutcome(db: any, projectId: string, cardId: strin
       // Codex PR239-r12: when the tracked card was raised, so the wait is measured from the card, not from the tick
       // that recorded it.
       raisedAt: ok && c.createdAt instanceof Date ? c.createdAt.toISOString() : null,
-      raisedAgoMs: ok && age.length > 0 && Number.isFinite(ageMs) ? ageMs : null,
+      raisedAgoMs: ok && age.length > 0 && age[0]?.ms !== null && age[0]?.ms !== undefined && Number.isFinite(ageMs) ? ageMs : null,
       byCard,
     };
   }, { timeout: timeoutMs, maxWait: timeoutMs });

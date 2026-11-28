@@ -537,6 +537,7 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
   const card = { status: "approved", decidedAt: created, createdAt: created, projectId: "p-1", action: "teardown.purge" };
   let retired = false;
   let bindSeq = 7;
+  let ageRow = "42.5";
   const run = async (decisions, approved = [{ id: "c-1", decidedAt: created }], archivedAt = new Date("2026-11-25T09:00:00Z")) => {
     const seen = {};
     const tx = {
@@ -546,7 +547,7 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
       $queryRawUnsafe: async (sql, ...args) => {
         if (sql.includes("status = 'approved'")) { seen.a = { sql, args }; return approved; }
         // M2.5-b5b decision 18: the card's age, measured in Postgres on its own clock.
-        if (sql.includes("boundAtDb")) { seen.age = { sql, args }; return [{ ms: "42.5" }]; }
+        if (sql.includes("boundAtDb")) { seen.age = { sql, args }; return [{ ms: ageRow }]; }
         // M2.5-b5b decision 23: the ledger position recorded with the card's cycle binding.
         if (sql.includes("seqFrom")) { seen.from = { sql, args }; return [{ s: bindSeq }]; }
         return retired ? [{ id: "c-1" }] : [];
@@ -591,6 +592,10 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
   assert.deepEqual(r.out, { stage: "purged", card: "approved", decidedAt: later.toISOString(), raisedAt: created.toISOString(), raisedAgoMs: 42.5, byCard: true });
   // M2.5-b5b decision 24 (Codex PR246-r2): the age of the card's earliest binding on the database clock, never created_at.
   assert.deepEqual(r.seen.age.args, ["p-1", "c-1"]);
+  // No binding with `boundAtDb`: the aggregate's one row is NULL, which is no age, never 0.
+  ageRow = null;
+  assert.equal((await run([twin], [{ id: "c-2", decidedAt: later }, { id: "c-1", decidedAt: created }])).out.raisedAgoMs, null);
+  ageRow = "42.5";
   assert.match(r.seen.age.sql, /clock_timestamp\(\) - min\(\(e\.details ->> 'boundAtDb'\)::timestamptz\).*e\.action = 'provision\.probe_cycle_card'.*e\.details ->> 'cardId' = \$2/s);
   // A grant for a card that is not an approved purge card of this archive never counts, and no approved card at all is
   // the tracked card's own status.
