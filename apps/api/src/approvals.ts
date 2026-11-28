@@ -1,7 +1,7 @@
 // M2.3 decision cards (docs/modules/M2.3.md): ACTION / TARGET / REASON cards, KK-only decisions that issue one
 // scoped, expiring, limited-use M1.7 grant, and blocked tasks that wait only on the cards they depend on.
 import { createHash } from "node:crypto";
-import { probeGrantCard } from "./provision-probe-purge.js";
+import { NOT_RETIRED_SQL, probeGrantCard } from "./provision-probe-purge.js";
 import { looksSecret, type NoticeInput } from "./notify.js";
 import type { KkSession } from "./auth.js";
 
@@ -168,7 +168,8 @@ export interface ApprovalStore {
   /**
    * M2.5-b5a (DEVOS-255, docs/modules/M2.5.md "M2.5-b5a"): one transaction that takes the project's lifecycle lock,
    * re-reads the project row, and raises the card (as `raise`, no blockers) only if `guardRefusal` passes (the due
-   * check at the app clock `now`, the clock that dates the card). The card is dated by `now`, exactly as `raise` dates it. A dropped
+   * check and the card's date at one clock: the Postgres store reads the database clock under the lock, M2.5-b5b decision 1;
+   * the memory store uses `now`. A dropped
    * connection rolls the card back.
    */
   raiseGuarded(input: CardInput, audit: AuditEntry, guard: RaiseGuard, now: Date): Promise<{ card: Card; created: boolean } | { refused: string }>;
@@ -689,9 +690,10 @@ export function validCycle(n: unknown): n is number {
 export type GuardRow = { stage: string; archivedAt: Date | null; purgeAfter: Date | null } | null;
 
 /**
- * Why a guarded raise is refused, read under the lock; null when it may raise. `now` is the app clock that also dates
- * the card (Codex PR242-r4: one clock for the due check and `createdAt`, so a daily card is due exactly when its
- * `createdAt` is at or after `purge_after`, with no floor).
+ * Why a guarded raise is refused, read under the lock; null when it may raise. `now` is the clock that also dates the
+ * card (Codex PR242-r4: one clock for the due check and `createdAt`, so a daily card is due exactly when its
+ * `createdAt` is at or after `purge_after`, with no floor). Since M2.5-b5b the Postgres store passes the database
+ * clock, the one Archive stamps `archived_at` and `purge_after` with; the memory store passes its injected clock.
  */
 export function guardRefusal(row: GuardRow, g: RaiseGuard, now: Date): string | null {
   if (!row) return "project-not-found";
@@ -1054,9 +1056,12 @@ export class PrismaApprovalStore implements ApprovalStore {
       // lifecycle lock (Keep archived moving purge_after) either commits first and is read here, or waits for this
       // transaction. It does not block FOR KEY SHARE, so a decision or expiry holding a twin card while its audit_event
       // insert checks the project foreign key never deadlocks against this raise.
-      const rows: { stage: string; archivedAt: Date | null; purgeAfter: Date | null; sameArchive: boolean | null }[] = await tx.$queryRaw`
+      // M2.5-b5b decision 1: the database clock, cut to whole milliseconds as Archive cuts `archived_at`, read once
+      // under the lock; it runs the due check and dates the card, so both compare with database-clock row times.
+      const rows: { stage: string; archivedAt: Date | null; purgeAfter: Date | null; sameArchive: boolean | null; dbNow: Date }[] = await tx.$queryRaw`
         SELECT stage::text AS stage, archived_at AS "archivedAt", purge_after AS "purgeAfter",
-          (archived_at = ${guard.archivedAt}::timestamptz) AS "sameArchive"
+          (archived_at = ${guard.archivedAt}::timestamptz) AS "sameArchive",
+          date_trunc('milliseconds', clock_timestamp()) AS "dbNow"
         FROM project WHERE id = ${guard.projectId}::uuid FOR NO KEY UPDATE`;
       // M2.5-b5e decision 21: a cycle that already has its card gets that card back, under this lock, whatever the
       // archive now is (a Restore and re-archive in between never yields a second card for one cycle).
@@ -1070,30 +1075,40 @@ export class PrismaApprovalStore implements ApprovalStore {
       const row = rows[0];
       if (!row) return { refused: "project-not-found" };
       if (row.stage === "archived" && row.archivedAt && row.sameArchive !== true) return { refused: "archive-changed" };
-      // Codex PR242-r4: the due check runs at the app clock that dates the card (decision 9), not clock_timestamp().
-      const code = guardRefusal(row, guard, now);
+      // M2.5-b5b decision 1 (supersedes b5a decisions 9 and 10 here): the due check and the card's date use the one
+      // database clock that also stamped `archived_at` and `purge_after`; the caller's app-clock `now` is unused.
+      const db = row.dbNow instanceof Date && Number.isFinite(row.dbNow.getTime()) ? row.dbNow : null;
+      if (!db) throw new ApprovalError("clock-unreadable", 503);
+      // Decision 12 (Codex PR244-r1, medium): an archive stamped by the app clock before b5b may sit ahead of the
+      // database clock; the card is then dated at its archive, never before it, so the sweep honours it. On a database
+      // archive `dbNow` (read after the lock) is already at or after `archived_at`, so this changes nothing there.
+      const at = row.archivedAt && row.archivedAt.getTime() > db.getTime() ? new Date(row.archivedAt.getTime()) : db;
+      const code = guardRefusal(row, guard, at);
       if (code) return { refused: code };
       // M2.5-b5e decision 21 item 10 (Codex PR245-r4): a cycle raise never commits a card it cannot bind. An app clock
       // behind the current archive would date a new card before `archived_at` (decision 10 sets no floor), so it is
       // refused here, before any write; the probe's tick fails and retries.
-      if (cycleClockBehind(guard, row.archivedAt, now)) return { refused: "clock-behind-archive" };
+      // M2.5-b5b: the check runs at `at`, the database clock that dates the card (never behind `archived_at`, decision 12).
+      if (cycleClockBehind(guard, row.archivedAt, at)) return { refused: "clock-behind-archive" };
       // DEVOS-254 decision 34 (Codex PR239-r36): under the lock, the oldest card of this project, action and target
       // since `reuseSince` (any status) is returned, not doubled. Every purge-card raise takes this lock (M2.5-b5a), so
       // none can commit between this read and the insert below.
       const from = reuseFrom(guard, row.archivedAt);
       if (from) {
-        const had = await tx.approval.findFirst({
-          where: { projectId: input.projectId ?? null, gate: input.gate, action: input.action, target: input.target, createdAt: { gte: from } },
-          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-        });
+        // M2.5-b5b decision 15 (Codex PR244-r3): never a card an Archive retired, however its time sorts.
+        const ids: { id: string }[] = await tx.$queryRawUnsafe(
+          `SELECT a.id::text AS id FROM approval a WHERE a.project_id IS NOT DISTINCT FROM $1::uuid AND a.gate::text = $2 AND a.action = $3 AND a.target = $4
+             AND a.created_at >= $5::timestamptz AND ${NOT_RETIRED_SQL} ORDER BY a.created_at ASC, a.id ASC LIMIT 1`,
+          input.projectId ?? null, input.gate, input.action, input.target, from);
+        const had = ids[0] ? await tx.approval.findUnique({ where: { id: ids[0].id } }) : null;
         if (had) {
           // Decision 21: the reused card is bound to the cycle in this same transaction.
           if (guard.bindCycle !== undefined && boundable(had.createdAt, row.archivedAt)) await bindCycleCardIn(tx, guard.projectId, guard.bindCycle, had.id);
           return { card: toCard(had), created: false };
         }
       }
-      // Codex PR242-r5 (decision 10): dated by the app clock with no floor, as `raise` dates every card on main.
-      const r = await this.raiseIn(tx, input, [], a, now);
+      // M2.5-b5b decision 1: dated by the database clock read under the lock (`at`), the clock of `archived_at`.
+      const r = await this.raiseIn(tx, input, [], a, at);
       // Decision 21: the raised (or pending-twin) card is bound to the cycle in the transaction that commits it.
       if (guard.bindCycle !== undefined) {
         // Item 10 (Codex PR245-r4): a card that cannot be bound (a pending twin from an earlier archive) rolls the whole
