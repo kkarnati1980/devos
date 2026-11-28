@@ -241,9 +241,10 @@ test("M2.5-b5e decision 21: a reuse is bound in the raise's transaction, only fo
   const { bindProbeCycleCard, probeCycleCard } = await import("../dist/provision-probe-purge.js");
   const archivedAt = new Date(Date.now() - 2 * DAY);
   const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
-  // An early ask in this archive (dated by the 2001 app clock, so before archived_at): a reuse of it is not bound.
+  // A pending card dated before archived_at (an earlier archive's; since b5b decision 1 the guarded raise dates cards by
+  // the database clock, so the fixture writes it directly): a reuse of it is not bound.
   const now = liveApprovals;
-  const old = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+  const old = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "old", createdAt: new Date(archivedAt.getTime() - 1_000) } });
   // Without a cycle, decision 34's window is unchanged and reaches the earlier card.
   assert.equal((await now.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, reuseSince: new Date(0) })).id, old.id, "decision 34 reuse");
   // Codex PR245-r1: a cycle raise never reuses an unbound card from before the current archive (here expired, as the
