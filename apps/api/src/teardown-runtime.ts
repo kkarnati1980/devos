@@ -151,7 +151,7 @@ export interface TeardownSweepCards {
  * The teardown sweep's three production queries (M2.5-b2), split out of `buildTeardownSweep` so the Postgres test
  * (`test-db/teardown-sweep-queries.test.mjs`, DEVOS-112 follow-up) runs the exact query code against a real database.
  */
-export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived" | "periodCards" | "storeNow"> {
+export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived" | "periodSummary" | "storeNow"> {
   const tx = <T>(fn: (tx: any) => Promise<T>): Promise<T> => db.$transaction(fn, { timeout: timeoutMs, maxWait: timeoutMs });
   return {
     listDue: (now: Date, limit: number) =>
@@ -170,16 +170,21 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
       }));
       return rows.find((g) => g.uses === 0 && g.maxUses >= 1)?.id ?? null;
     },
-    // M2.5-b5b-2 decision 5 (Codex PR248-r1, r2): the period's purge cards, filtered here: raised at or after `since`
-    // and not in any `retired` list of this project's Archives (decision 15's exclusion), oldest first.
-    periodCards: async (projectId: string, since: Date, limit: number) => {
-      const rows: { id: unknown; status: unknown }[] = await tx((t: any) => t.$queryRawUnsafe(
-        `SELECT a.id::text AS id, a.status::text AS status FROM approval a
+    // M2.5-b5b-2 decision 5 (Codex PR248-r1, r2, r4): the period decided in Postgres over all its cards, no page:
+    // raised at or after `since` and not in any `retired` list of this project's Archives (decision 15's exclusion).
+    periodSummary: async (projectId: string, since: Date) => {
+      const rows: { expired: unknown; rejected: unknown }[] = await tx((t: any) => t.$queryRawUnsafe(
+        `SELECT count(*) FILTER (WHERE a.status = 'expired')::int AS expired,
+                coalesce(bool_or(a.status = 'rejected'), false) AS rejected
+           FROM approval a
           WHERE a.project_id = $1::uuid AND a.action = 'teardown.purge' AND a.target = $2 AND a.created_at >= $3::timestamptz
             AND NOT EXISTS (SELECT 1 FROM audit_event e WHERE e.project_id = a.project_id
-              AND e.action = 'teardown.archive_retired_cards' AND e.details -> 'retired' @> jsonb_build_array(a.id::text))
-          ORDER BY a.created_at ASC, a.id ASC LIMIT $4::int`, projectId, `project:${projectId}`, since, limit));
-      return rows.filter((r) => typeof r.id === "string" && typeof r.status === "string").map((r) => ({ id: r.id as string, status: r.status as string }));
+              AND e.action = 'teardown.archive_retired_cards' AND e.details -> 'retired' @> jsonb_build_array(a.id::text))`,
+        projectId, `project:${projectId}`, since));
+      const expired = Number(rows[0]?.expired), rejected = rows[0]?.rejected;
+      // A malformed answer is never read as an empty period (which would allow a raise).
+      if (!Number.isSafeInteger(expired) || expired < 0 || typeof rejected !== "boolean") throw new Error("period-unreadable");
+      return { expired, rejected };
     },
     // M2.5-b5b-2 decision 6 (Codex PR248-r2): the database clock, which dates guarded purge cards.
     storeNow: async () => {
@@ -271,7 +276,7 @@ export function buildTeardownSweep(w: {
       return td.purgeProject(projectId, { store, authorize, ops: wiring.ops, scanners: wiring.scanners, preflight: wiring.preflight });
     },
     keepArchived: q.keepArchived,
-    periodCards: q.periodCards,
+    periodSummary: q.periodSummary,
     storeNow: q.storeNow,
     log: w.log,
   });

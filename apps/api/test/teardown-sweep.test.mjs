@@ -89,10 +89,12 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
       calls.keep.push({ id, to, approvalId });
       return to;
     },
-    // M2.5-b5b-2 decisions 5 and 6: the store's own period read (retired ids left out) and the store's clock.
-    periodCards: async (id, since, limit) => (await approvals.store.list({ action: PURGE_ACTION, target: `project:${id}`, limit: 500 }))
-      .filter((c) => c.projectId === id && c.createdAt.getTime() >= since.getTime() && !retired.has(c.id))
-      .sort((x, y) => x.createdAt - y.createdAt).slice(0, limit).map((c) => ({ id: c.id, status: c.status })),
+    // M2.5-b5b-2 decisions 5 and 6: the store's own period summary (retired ids left out, no page) and the store's clock.
+    periodSummary: async (id, since) => {
+      const period = (await approvals.store.list({ action: PURGE_ACTION, target: `project:${id}`, limit: 1000 }))
+        .filter((c) => c.projectId === id && c.createdAt.getTime() >= since.getTime() && !retired.has(c.id));
+      return { expired: period.filter((c) => c.status === "expired").length, rejected: period.some((c) => c.status === "rejected") };
+    },
     storeNow: async () => new Date(now + storeSkew.ms),
     log: (e) => logs.push(e),
     now: () => now,
@@ -248,6 +250,27 @@ test("M2.5-b5b-2 decision 5 (Codex PR248-r2): retired cards never crowd the peri
   }
   const page = await s.approvals.store.list({ action: PURGE_ACTION, target: `project:${P}`, limit: 50 });
   assert.ok(page.every((c) => s.retired.has(c.id)), "the sweep's own page holds only retired cards");
+  s.advance(DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 0, "the one-reminder limit still holds");
+});
+
+test("M2.5-b5b-2 decision 5 (Codex PR248-r4): spent approved cards of the period never hide its expiries", async () => {
+  // Two unanswered cards use up the period; 60 approved cards of the same period whose grants are spent are dated
+  // before them, so the oldest-50 page of r4 held none of the expiries. The period is decided over all its cards.
+  const s = setup();
+  await s.job.tick();
+  s.advance(8 * DAY);
+  await s.job.tick();
+  s.advance(8 * DAY);
+  await s.job.tick();
+  const expired = await s.purgeCards("expired");
+  assert.equal(expired.length, 2);
+  const first = Math.min(...expired.map((c) => c.createdAt.getTime()));
+  for (let i = 0; i < 60; i++) {
+    const id = `00000000-0000-4000-a000-${String(i).padStart(12, "0")}`;
+    s.store.cards.set(id, { ...s.store.cards.get(expired[0].id), id, status: "approved", createdAt: new Date(first - 1_000 + i) });
+  }
   s.advance(DAY);
   await s.job.tick();
   assert.equal((await s.purgeCards("pending")).length, 0, "the one-reminder limit still holds");

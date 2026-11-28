@@ -627,6 +627,32 @@ export async function bindCycleCardIn(tx: any, projectId: string, cycle: number,
   return cardId;
 }
 
+/** A new project purge card's test, shared by the lock and the date below. */
+function isProjectPurgeCard(input: CardInput): boolean {
+  return input.action === "teardown.purge" && !!input.projectId && input.target === `project:${input.projectId}`;
+}
+
+/**
+ * M2.5-b5b-2 decision 7 (pre-review low 1): a plain raise of a project purge card takes the project's lifecycle lock
+ * first, the order the guarded raise uses (lifecycle lock, then the raise's advisory key), so an Archive either commits
+ * before the card is dated (the card is then dated at or after the new `archived_at`) or waits and retires it.
+ */
+async function lockForPurgeCardIn(tx: any, input: CardInput): Promise<void> {
+  if (isProjectPurgeCard(input)) await tx.$queryRawUnsafe(PROJECT_LOCK_SQL, input.projectId);
+}
+
+/**
+ * M2.5-b5b-2 decision 7 (Codex PR248-r4): the date of a purge card raised by the plain raise, read in `tx`:
+ * the database clock cut to whole milliseconds (as Archive cuts `archived_at`), floored at the project's `archived_at`.
+ */
+async function purgeCardDateIn(tx: any, projectId: string): Promise<Date> {
+  const rows: { t: unknown }[] = await tx.$queryRaw`SELECT greatest(date_trunc('milliseconds', clock_timestamp()),
+    (SELECT archived_at FROM project WHERE id = ${projectId}::uuid)) AS t`;
+  const t = rows?.[0]?.t;
+  if (!(t instanceof Date) || !Number.isFinite(t.getTime())) throw new ApprovalError("clock-unreadable", 503);
+  return t;
+}
+
 /**
  * M2.5-b5b-1 decision 27 (DEVOS-255, replaces b5b decisions 23 and 26): the audit action that records, in the guarded
  * raise's own transaction, where the AT10 proof window of a newly raised purge card starts: `seqAtRaise`, the `main`
@@ -1032,13 +1058,18 @@ export class PrismaApprovalStore implements ApprovalStore {
   }
 
   raise(input: CardInput, blocks: readonly string[], a: AuditEntry, now: Date) {
-    return this.tx((tx) => this.raiseIn(tx, input, blocks, a, now));
+    return this.tx(async (tx) => {
+      await lockForPurgeCardIn(tx, input);
+      return this.raiseIn(tx, input, blocks, a, now);
+    });
   }
 
   supersede(oldId: string, input: CardInput, a: AuditEntry, now: Date, reason: string) {
     return this.tx(async (tx) => {
       // Decision 51: the raise's advisory lock is taken first (it is re-entrant within the transaction), so this keeps
       // the order a plain raise uses (advisory lock, then the twin row) and cannot deadlock against one.
+      // M2.5-b5b-2 decision 7: a project purge card takes the lifecycle lock before that, as every raise of one does.
+      await lockForPurgeCardIn(tx, input);
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${raiseKey(input)}))) AS l`;
       await this.expireIn(tx, [oldId], now, reason);
       return this.raiseIn(tx, input, [], a, now);
@@ -1108,7 +1139,7 @@ export class PrismaApprovalStore implements ApprovalStore {
         }
       }
       // M2.5-b5b decision 1: dated by the database clock read under the lock (`at`), the clock of `archived_at`.
-      const r = await this.raiseIn(tx, input, [], a, at);
+      const r = await this.raiseIn(tx, input, [], a, at, true);
       // Decision 21: the raised (or pending-twin) card is bound to the cycle in the transaction that commits it.
       if (guard.bindCycle !== undefined) {
         // Item 10 (Codex PR245-r4): a card that cannot be bound (a pending twin from an earlier archive) rolls the whole
@@ -1125,7 +1156,11 @@ export class PrismaApprovalStore implements ApprovalStore {
     });
   }
 
-  private async raiseIn(tx: any, input: CardInput, blocks: readonly string[], a: AuditEntry, now: Date) {
+  /**
+   * `dbDated`: `now` is already the database clock (the guarded raise's `at`, read under the lifecycle lock). Otherwise
+   * a new project purge card is dated here by the database clock (M2.5-b5b-2 decision 7, Codex PR248-r4).
+   */
+  private async raiseIn(tx: any, input: CardInput, blocks: readonly string[], a: AuditEntry, now: Date, dbDated = false) {
     {
       const projectId = input.projectId ?? null;
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${raiseKey(input)}))) AS l`;
@@ -1148,7 +1183,12 @@ export class PrismaApprovalStore implements ApprovalStore {
         ORDER BY created_at, id LIMIT 1 FOR UPDATE`;
       let row = twins.length ? await tx.approval.findFirst({ where: { id: twins[0]!.id, status: "pending" } }) : null;
       const created = !row;
+      const purgeCard = isProjectPurgeCard(input);
       if (!row) {
+        // M2.5-b5b-2 decision 7 (Codex PR248-r4): every purge-card date is made in Postgres. A plain raise (KK's early
+        // ask) dates its card by the database clock that stamps `archived_at`, never before the archive (the floor
+        // covers an archive stamped by the app clock before b5b), so the card never sorts before its own archive.
+        const createdAt = purgeCard && projectId && !dbDated ? await purgeCardDateIn(tx, projectId) : now;
         row = await tx.approval.create({
           data: {
             gate: input.gate,
@@ -1158,7 +1198,7 @@ export class PrismaApprovalStore implements ApprovalStore {
             costUsd: input.costUsd ?? null,
             consequence: input.consequence ?? null,
             projectId,
-            createdAt: now,
+            createdAt,
           },
         });
       }
@@ -1173,7 +1213,7 @@ export class PrismaApprovalStore implements ApprovalStore {
       // M2.5-b5b-1 decision 27: every new project purge card, whichever path raises it (the guarded raise, or a plain
       // raise such as KK's early ask), records its proof window's start in the transaction that inserts it. A pending
       // twin returned instead keeps the record of its own raise, or has none (raised before this version: no proof).
-      if (created && input.action === "teardown.purge" && projectId && input.target === `project:${projectId}`) {
+      if (created && purgeCard && projectId) {
         await recordPurgeRaiseIn(tx, projectId, row.id);
       }
       return { card: toCard(row), created };

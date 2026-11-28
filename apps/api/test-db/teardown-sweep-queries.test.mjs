@@ -189,25 +189,30 @@ test("keepArchived: a failed audit insert rolls the purge_after move back", asyn
   assert.equal((await db.auditEvent.findMany({ where: { projectId: p.id, action: "teardown.keep_archived" } })).length, 0);
 });
 
-test("periodCards and storeNow (b5b-2 decisions 5 and 6): the period's cards read in Postgres, retired ids left out; the database clock", async () => {
+test("periodSummary and storeNow (b5b-2 decisions 5 and 6): the period decided in Postgres over all its cards, retired ids left out; the database clock", async () => {
   const archivedAt = new Date(Date.now() - 31 * DAY), purgeAfter = new Date(Date.now() - DAY);
   const p = await mk({ stage: "archived", archivedAt, purgeAfter });
   const other = await mk({ stage: "archived", archivedAt, purgeAfter });
-  const at = (ms, status = "expired") => db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "t", status, decidedAt: new Date(), decidedBy: "system:test", createdAt: new Date(ms) } });
-  const before = await at(purgeAfter.getTime() - 1_000);
+  const at = (ms, status = "expired") => db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "t", status, decidedAt: new Date(), decidedBy: "system:test", ...(status === "approved" ? { confirmationHash: "h" } : {}), createdAt: new Date(ms) } });
+  assert.deepEqual(await q.periodSummary(p.id, purgeAfter), { expired: 0, rejected: false }, "an empty period");
+  await at(purgeAfter.getTime() - 1_000, "rejected"); // before the period: never counted
+  // Codex PR248-r4: 60 approved (spent) cards of the period, all older than its expiries, never hide them.
+  for (let i = 0; i < 60; i++) await at(purgeAfter.getTime() + 10 + i, "approved");
   const a = await at(purgeAfter.getTime() + 1_000);
-  const b = await at(purgeAfter.getTime() + 2_000, "rejected");
+  const b = await at(purgeAfter.getTime() + 2_000);
+  assert.deepEqual(await q.periodSummary(p.id, purgeAfter), { expired: 2, rejected: false }, "every expiry of the period counts, however many cards precede it");
   // An earlier archive's cards stamped a year ahead, retired by the current Archive (one row) and an older one.
   const old = [];
-  for (let i = 0; i < 3; i++) old.push(await at(Date.now() + 365 * DAY + i));
+  for (let i = 0; i < 3; i++) old.push(await at(Date.now() + 365 * DAY + i, i === 0 ? "rejected" : "expired"));
   const row = (details) => db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.archive_retired_cards", summary: "test", details } });
   await row({ grantsRevoked: 0, cardsExpired: 0, retired: [old[0].id, old[1].id] });
   await row({ grantsRevoked: 0, cardsExpired: 0, retired: [old[2].id] });
   // Another project's Archive listing one of this project's ids retires nothing here.
   await db.auditEvent.create({ data: { actor: "system", projectId: other.id, action: "teardown.archive_retired_cards", summary: "test", details: { retired: [a.id] } } });
-  const got = await q.periodCards(p.id, purgeAfter, 2);
-  assert.deepEqual(got, [{ id: a.id, status: "expired" }, { id: b.id, status: "rejected" }], "oldest first; retired cards never fill the page");
-  assert.ok(!(await q.periodCards(p.id, purgeAfter, 50)).some((c) => c.id === before.id || old.some((o) => o.id === c.id)));
+  assert.deepEqual(await q.periodSummary(p.id, purgeAfter), { expired: 2, rejected: false }, "retired cards count for nothing");
+  const r = await at(purgeAfter.getTime() + 3_000, "rejected");
+  assert.deepEqual(await q.periodSummary(p.id, purgeAfter), { expired: 2, rejected: true }, "a rejection after 60 other cards is seen");
+  assert.ok(b.id && r.id);
   const t = await q.storeNow();
   const dbT = (await db.$queryRaw`SELECT clock_timestamp() AS t`)[0].t;
   assert.ok(t instanceof Date && Math.abs(dbT.getTime() - t.getTime()) < 60_000);

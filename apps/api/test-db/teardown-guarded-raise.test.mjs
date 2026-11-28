@@ -427,3 +427,25 @@ test("M2.5-b5b-2: the AT10 proof on real main-chain receipts: the card's own gra
   o = await probeCardOutcome(db, p.id, c.id, 5000);
   assert.deepEqual([o.byCard, o.raisedAgoMs], [false, null], "a non-system raise record is no record");
 });
+
+test("M2.5-b5b-2 decision 7 (Codex PR248-r4): a plain purge-card raise (KK's early ask) is dated by the database clock, never before its archive", async () => {
+  // `approvals` runs on an app clock pinned to 2001: a plain raise of a purge card ignores it.
+  const archivedAt = new Date(Math.floor(await dbNow()) - 5);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
+  const before = await dbNow();
+  const c = await approvals.raiseCard(purgeCard(p, {}));
+  const afterT = await dbNow();
+  assert.ok(c.createdAt.getTime() >= Math.floor(before) - 1 && c.createdAt.getTime() <= afterT, "the database clock, not the app clock (2001)");
+  assert.ok(c.createdAt.getTime() >= archivedAt.getTime(), "never before its archive");
+  const stored = (await db.$queryRaw`SELECT (a.created_at = date_trunc('milliseconds', a.created_at)) AS ms, (a.created_at >= p.archived_at) AS after
+    FROM approval a JOIN project p ON p.id = a.project_id WHERE a.id = ${c.id}::uuid`)[0];
+  assert.deepEqual([stored.ms, stored.after], [true, true], "whole milliseconds, compared with archived_at in Postgres");
+  // An archive stamped ahead of the database clock (an app clock before b5b): the card is dated at the archive.
+  const ahead = new Date(Date.now() + 3 * DAY);
+  const q = await mk({ stage: "archived", archivedAt: ahead, purgeAfter: new Date(ahead.getTime() + 30 * DAY) });
+  const e = await approvals.raiseCard(purgeCard(q, {}));
+  assert.equal(e.createdAt.getTime(), ahead.getTime(), "floored at archived_at");
+  // Any other card keeps the store's existing dating (the app clock).
+  const d = await approvals.raiseCard({ gate: "decision", action: "deploy.app", target: `project:${q.id}`, reason: "a decision", projectId: q.id });
+  assert.equal(d.createdAt.getTime(), APP_NOW);
+});

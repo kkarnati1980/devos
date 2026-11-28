@@ -94,12 +94,14 @@ export interface TeardownSweepDeps {
    */
   keepArchived(projectId: string, from: Date, approvalId: string): Promise<Date | null>;
   /**
-   * M2.5-b5b-2 decision 5 (Codex PR248-r1, r2): this project's purge cards of the current `purge_after` period, read
-   * in the store: raised at or after `since`, never a card an Archive retired (by id, however its `created_at` sorts),
-   * oldest first, at most `limit`. Filtering in the store means retired cards can never fill the page. Absent (the
-   * memory wiring keeps no retirement list): the sweep filters its own page by `created_at`, as before.
+   * M2.5-b5b-2 decision 5 (Codex PR248-r1, r2, r4): the current `purge_after` period of this project's purge cards,
+   * decided in the store over the whole period (no page): how many expired unanswered and whether any was rejected,
+   * counting only cards raised at or after `since` and never a card an Archive retired (by id, however its
+   * `created_at` sorts). Aggregating in the store means no number of other cards (retired, or spent approved ones)
+   * can hide an expiry or a rejection. Absent (the memory wiring keeps no retirement list): the sweep reads its own
+   * page by `created_at`, as before.
    */
-  periodCards?(projectId: string, since: Date, limit: number): Promise<{ id: string; status: string }[]>;
+  periodSummary?(projectId: string, since: Date): Promise<{ expired: number; rejected: boolean }>;
   /**
    * M2.5-b5b-2 decision 6 (Codex PR248-r2): the store's own clock (Postgres `clock_timestamp()`), the clock that dates
    * guarded cards, for the 7-day unanswered cutoff. Absent (memory wiring): the job's clock.
@@ -446,17 +448,19 @@ export class TeardownSweepJob {
     if (cards.some((c) => c.status === "pending")) return false;
     // M2.5-b5b-2 decision 5 (Codex PR248-r1, r2): a card an Archive retired is an earlier archive's, by id, so neither
     // its rejection nor its expiry counts in this archive's period, even when an app clock stamped it after
-    // `purge_after`; the store reads the period itself, so retired cards never crowd the period's cards off a page.
-    const period: { id: string; status: string }[] = this.d.periodCards
-      ? await this.d.periodCards(p.id, p.purgeAfter, CARD_PAGE)
-      : cards.filter((c) => c.createdAt.getTime() >= since);
-    if (period.some((c) => c.status === "rejected")) return false;
+    // `purge_after`; the store decides the period itself, so no other cards can crowd the period's cards off a page.
+    // Codex PR248-r4: decided over the whole period in the store (counts, never a page of cards).
+    const own = this.d.periodSummary ? [] : cards.filter((c) => c.createdAt.getTime() >= since);
+    const period = this.d.periodSummary
+      ? await this.d.periodSummary(p.id, p.purgeAfter)
+      : { expired: own.filter((c) => c.status === "expired").length, rejected: own.some((c) => c.status === "rejected") };
+    if (period.rejected) return false;
     for (const c of cards.filter((x) => x.status === "approved" && raisedThisArchive(x, p))) {
       if (await this.d.unspentGrant(c.id, new Date(this.now()))) return false;
     }
     const stops = await this.d.cards({ status: "pending", action: PURGE_STOPPED_ACTION, target: target(p.id), limit: 1 });
     if (stops.length) return false;
-    return period.filter((c) => c.status === "expired").length < MAX_UNANSWERED;
+    return period.expired < MAX_UNANSWERED;
   }
 
   /**
