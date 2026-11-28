@@ -34,7 +34,11 @@ function fake(over = {}) {
     grantUntil: Infinity,
     expirePurgeCards: async () => { calls.expire = (calls.expire ?? 0) + 1; },
     cardGrantOutlasts: async (until) => { calls.grantCheck = (calls.grantCheck ?? 0) + 1; return until.getTime() < d.grantUntil; },
-    cardOutcome: async (id) => { calls.outcome++; assert.equal(id, "card-1"); return { stage: state.stage, card: state.card, decidedAt: state.decidedAt, byCard: state.byCard, raisedAt: state.raisedAt }; },
+    cardOutcome: async (id) => { calls.outcome++; assert.equal(id, "card-1");
+      // M2.5-b5b-1 decision 24 as amended: the store reports the raise as an age measured on the database clock; the
+      // fake turns the test's raise time into that age at the time of the read.
+      const raisedMs = typeof state.raisedAt === "string" ? Date.parse(state.raisedAt) : NaN;
+      return { stage: state.stage, card: state.card, decidedAt: state.decidedAt, byCard: state.byCard, raisedAt: state.raisedAt, raisedAgoMs: Number.isFinite(raisedMs) ? d.now().getTime() - raisedMs : null }; },
     ...over,
   };
   return d;
@@ -422,6 +426,8 @@ function db({ project = { stage: "archived", archivedAt: ARCHIVED }, approval = 
     project: { findUnique: async (q) => { seen.project = q; return project; } },
     approval: { findUnique: async (q) => { seen.approval = q; return approval; }, findMany: async () => [] },
     auditEvent: { count: async (q) => { seen.count = q; return count; } },
+    // M2.5-b5b-1 decision 27: no raise record by default.
+    $queryRawUnsafe: async (sql, ...args) => { seen.raw = { sql, args }; return []; },
   };
   return { seen, $transaction: async (fn, o) => { seen.opts = o; return fn(tx); } };
 }
@@ -429,8 +435,9 @@ function db({ project = { stage: "archived", archivedAt: ARCHIVED }, approval = 
 test("probeCardOutcome reads only this project's own purge card; probeCardCycle reads the probe's phase log", async () => {
   const at = new Date("2026-11-25T10:00:00Z");
   let x = db({ approval: { status: "approved", decidedAt: at, createdAt: at, projectId: "p-1", action: "teardown.purge" } });
-  assert.deepEqual(await probeCardOutcome(x, "p-1", "c-1", 5000), { stage: "archived", card: "approved", decidedAt: at.toISOString(), raisedAt: at.toISOString(), byCard: false });
+  assert.deepEqual(await probeCardOutcome(x, "p-1", "c-1", 5000), { stage: "archived", card: "approved", decidedAt: at.toISOString(), raisedAt: at.toISOString(), raisedAgoMs: null, byCard: false });
   assert.deepEqual(x.seen.approval.where, { id: "c-1" });
+  assert.deepEqual(x.seen.raw.args, ["p-1", "c-1"], "decision 27: the tracked card's own raise record");
   assert.deepEqual(x.seen.opts, { timeout: 5000, maxWait: 5000 });
   for (const approval of [null, { status: "approved", projectId: "other", action: "teardown.purge" }, { status: "approved", projectId: "p-1", action: "teardown.probe-grant" }, { status: "weird", projectId: "p-1", action: "teardown.purge" }]) {
     x = db({ approval });
@@ -492,9 +499,10 @@ test("Codex PR239-r1: a retried card tick uses the card this archive already has
 test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's grant, and probeExistingCard is bounded", async () => {
   const created = new Date("2026-11-25T10:00:00Z");
   const card = { status: "approved", decidedAt: created, createdAt: created, projectId: "p-1", action: "teardown.purge" };
-  const run = async (decisions, approved = [{ id: "c-1", decidedAt: created }], archivedAt = new Date("2026-11-25T09:00:00Z")) => {
+  const run = async (decisions, approved = [{ id: "c-1", decidedAt: created }], archivedAt = new Date("2026-11-25T09:00:00Z"), raise = [{ s: 7, ms: 3600000 }]) => {
     const seen = {};
     const tx = {
+      $queryRawUnsafe: async (sql, ...args) => { seen.raw = { sql, args }; return raise; },
       project: { findUnique: async () => ({ stage: "purged", archivedAt }) },
       approval: { findUnique: async () => card, findMany: async (q) => { seen.a = q; return approved; } },
       policyDecision: { findMany: async (q) => { seen.q = q; return decisions; } },
@@ -505,8 +513,19 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
   const mine = { approvalGrant: { approvalId: "c-1" } };
   let r = await run([mine, mine]);
   assert.equal(r.out.byCard, true);
-  assert.deepEqual(r.seen.q.where, { projectId: "p-1", ts: { gte: created }, enforcedOutcome: "allow", action: { path: ["request", "type"], equals: "teardown.purge" } });
+  // M2.5-b5b-1 decision 27: the window starts at the card's `seqAtRaise` on the `main` ledger, by `seq`, never by time.
+  assert.deepEqual(r.seen.q.where, { projectId: "p-1", chain: "main", seq: { gt: 7 }, enforcedOutcome: "allow", action: { path: ["request", "type"], equals: "teardown.purge" } });
+  assert.deepEqual(r.seen.q.orderBy, { seq: "asc" });
   assert.equal(r.seen.q.take, 50);
+  assert.equal(r.out.raisedAgoMs, 3600000);
+  assert.match(r.seen.raw.sql, /teardown\.purge_card_raise/);
+  // A card with no raise record (or an unreadable one) has no proof window, so no proof and no age.
+  for (const raise of [[], [{ s: null, ms: null }], [{ s: -1, ms: 5 }], [{ s: 1.5, ms: 5 }]]) {
+    const q = await run([mine], undefined, undefined, raise);
+    assert.equal(q.out.byCard, false, JSON.stringify(raise));
+    assert.equal(q.seen.q, undefined, "no ledger read without a window");
+  }
+  assert.equal((await run([mine], undefined, undefined, [])).out.raisedAgoMs, null);
   for (const ds of [[], [mine, { approvalGrant: { approvalId: "other" } }], [{ approvalGrant: null }], Array(50).fill(mine)]) {
     assert.equal((await run(ds)).out.byCard, false, JSON.stringify(ds).slice(0, 80));
   }
@@ -516,7 +535,7 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
   const later = new Date("2026-11-25T11:00:00Z");
   const twin = { approvalGrant: { approvalId: "c-2" } };
   r = await run([twin], [{ id: "c-2", decidedAt: later }, { id: "c-1", decidedAt: created }]);
-  assert.deepEqual(r.out, { stage: "purged", card: "approved", decidedAt: later.toISOString(), raisedAt: created.toISOString(), byCard: true });
+  assert.deepEqual(r.out, { stage: "purged", card: "approved", decidedAt: later.toISOString(), raisedAt: created.toISOString(), raisedAgoMs: 3600000, byCard: true });
   // A grant for a card that is not an approved purge card of this archive never counts, and no approved card at all is
   // the tracked card's own status.
   assert.equal((await run([twin])).out.byCard, false);
@@ -526,7 +545,7 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
   // Codex PR239-r6: after a Restore and a new Archive, the tracked card is older than the row's archived_at: it reads
   // as missing and nothing from the later archive counts, so the cycle can never end pass-card.
   r = await run([twin], [{ id: "c-2", decidedAt: later }], new Date("2026-11-25T10:30:00Z"));
-  assert.deepEqual(r.out, { stage: "purged", card: "missing", decidedAt: null, raisedAt: null, byCard: false });
+  assert.deepEqual(r.out, { stage: "purged", card: "missing", decidedAt: null, raisedAt: null, raisedAgoMs: null, byCard: false });
   r = await run([mine], undefined, null);
   assert.equal(r.out.card, "missing");
   const seen = {};

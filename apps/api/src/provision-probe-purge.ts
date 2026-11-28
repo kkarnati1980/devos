@@ -1,7 +1,7 @@
 // DEVOS-234 (M2.4-d3c-2a, docs/modules/M2.4.md "M2.4-d3c-2 decisions"): the AT13 probe's purge through M2.5, as any
 // project would be purged: Archive, then Purge, on the production ops, scanners and preflight list, under the M1.7
 // policy with a KK grant (never `allowAll`, never a delete by name). Output is fixed codes only.
-import { PROJECT_LOCK_SQL, bindCycleCardIn, readCycleCardIn, validCycle } from "./approvals.js";
+import { PROJECT_LOCK_SQL, PURGE_CARD_RAISE_ACTION, bindCycleCardIn, readCycleCardIn, validCycle } from "./approvals.js";
 import { PROBE_SLUG, type CardOutcome, type PurgeOutcome } from "./provision-probe.js";
 import { purgeCard } from "./teardown-sweep.js";
 import { PROVISIONER_IDENTITY } from "./provision-runtime.js";
@@ -469,12 +469,28 @@ export async function probeCardOutcome(db: any, projectId: string, cardId: strin
     // Codex PR239-r1 (high): AT10 needs the purge to have run under an approved card's grant. Every allowed
     // `teardown.purge` decision for this project since the tracked card was raised must carry a grant issued for one of
     // those cards, and there must be one: a purge under the probe's grant or any other card's never counts.
+    // M2.5-b5b-1 decision 27 (DEVOS-255; replaces the time window, and b5b decisions 23 and 26): "since the card" is
+    // the card's own raise record, `seqAtRaise`, the `main` ledger head written in the guarded raise's transaction.
+    // Every allowed purge decision after it counts, by `seq`, however its app-clock `ts` sorts and whenever the cycle
+    // bound the card, so a purge under any other grant after the raise fails the proof. A card with no raise record
+    // (raised outside the guarded raise, or before this version) has no proof. The same record gives the card's age on
+    // the database clock alone (decision 24 as amended), for the app-clock wait deadline.
+    const raise: { s: unknown; ms: unknown }[] = ok
+      ? await tx.$queryRawUnsafe(
+        `SELECT (e.details ->> 'seqAtRaise')::int AS s,
+            (EXTRACT(EPOCH FROM (clock_timestamp() - (e.details ->> 'raisedAtDb')::timestamptz)) * 1000)::float8 AS ms
+           FROM audit_event e WHERE e.project_id = $1::uuid AND e.action = '${PURGE_CARD_RAISE_ACTION}' AND e.details ->> 'cardId' = $2
+             AND jsonb_typeof(e.details -> 'seqAtRaise') = 'number' AND jsonb_typeof(e.details -> 'raisedAtDb') = 'string'
+           ORDER BY e.occurred_at ASC, e.id ASC LIMIT 1`, projectId, cardId)
+      : [];
+    const seqAtRaise = raise.length > 0 && raise[0]?.s !== null && raise[0]?.s !== undefined ? Number(raise[0].s) : NaN;
+    const ageMs = raise.length > 0 && raise[0]?.ms !== null && raise[0]?.ms !== undefined ? Number(raise[0].ms) : NaN;
     let byCard = false;
-    if (ok && ids.size > 0 && String(p.stage) === "purged") {
+    if (ok && ids.size > 0 && String(p.stage) === "purged" && Number.isSafeInteger(seqAtRaise) && seqAtRaise >= 0) {
       const ds: { approvalGrant: { approvalId: string | null } | null }[] = await tx.policyDecision.findMany({
-        where: { projectId, ts: { gte: c.createdAt }, enforcedOutcome: "allow", action: { path: ["request", "type"], equals: "teardown.purge" } },
+        where: { projectId, chain: "main", seq: { gt: seqAtRaise }, enforcedOutcome: "allow", action: { path: ["request", "type"], equals: "teardown.purge" } },
         select: { approvalGrant: { select: { approvalId: true } } },
-        orderBy: { ts: "asc" },
+        orderBy: { seq: "asc" },
         take: 50,
       });
       byCard = ds.length > 0 && ds.length < 50 && ds.every((x) => typeof x.approvalGrant?.approvalId === "string" && ids.has(x.approvalGrant.approvalId));
@@ -488,6 +504,7 @@ export async function probeCardOutcome(db: any, projectId: string, cardId: strin
       // Codex PR239-r12: when the tracked card was raised, so the wait is measured from the card, not from the tick
       // that recorded it.
       raisedAt: ok && c.createdAt instanceof Date ? c.createdAt.toISOString() : null,
+      raisedAgoMs: ok && Number.isFinite(ageMs) ? ageMs : null,
       byCard,
     };
   }, { timeout: timeoutMs, maxWait: timeoutMs });

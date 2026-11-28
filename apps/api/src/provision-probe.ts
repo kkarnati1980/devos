@@ -82,6 +82,13 @@ export interface CardOutcome {
   decidedAt?: string | null;
   /** Codex PR239-r12: the tracked card's `created_at` (ISO), or null when it reads as missing. */
   raisedAt?: string | null;
+  /**
+   * M2.5-b5b-1 decision 24 as amended (Codex PR244-r4, PR246-r2): how long ago the tracked card was raised, in ms,
+   * measured inside Postgres from its raise record's `raisedAtDb` (both ends on the database clock), or null when the
+   * card reads as missing or has no raise record. The wait deadline uses this, never `raisedAt`, so no database-clock
+   * time is compared with the app clock.
+   */
+  raisedAgoMs?: number | null;
   /** Codex PR239-r1: every allowed purge decision since the card was raised ran under this card's grant (and one did). */
   byCard?: boolean;
 }
@@ -384,10 +391,15 @@ export async function probeStep(d: ProbeDeps): Promise<ProbeTick> {
       // Codex PR239-r12 (medium): the 8-day wait runs from the earlier of the card's raise and the tick that recorded
       // it. A card raised by a tick that failed to record `cardwait` and reused later keeps its own deadline, so the
       // wait never outruns the grant checked when it was raised (decision 11).
-      const raised = r.ok && typeof r.value.raisedAt === "string" ? Date.parse(r.value.raisedAt) : NaN;
+      // M2.5-b5b-1 decision 24 as amended: the card's raise is placed on the app clock as now minus its age, measured
+      // inside Postgres on one clock, never by parsing a card `created_at` that an app clock may have stamped. A
+      // negative or unreadable age (no raise record) falls back to the record time.
+      const nowMs = d.now().getTime();
+      const ago = r.ok && typeof r.value.raisedAgoMs === "number" && Number.isFinite(r.value.raisedAgoMs) && r.value.raisedAgoMs >= 0 ? r.value.raisedAgoMs : NaN;
+      const raised = Number.isFinite(ago) ? nowMs - ago : NaN;
       const recorded = Date.parse(last.at);
       const start = Number.isFinite(raised) && raised < recorded ? raised : recorded;
-      const late = d.now().getTime() - start >= PROBE_CARD_MAX_MS;
+      const late = nowMs - start >= PROBE_CARD_MAX_MS;
       if (!r.ok) return late ? leaveCard(failed("card-timeout", "error")) : wait("card-unreadable");
       const o = r.value;
       // AT10: purged by the sweep under KK's approved card. A purge with no approved card is not that proof.

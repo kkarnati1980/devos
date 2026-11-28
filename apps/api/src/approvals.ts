@@ -627,6 +627,33 @@ export async function bindCycleCardIn(tx: any, projectId: string, cycle: number,
 }
 
 /**
+ * M2.5-b5b-1 decision 27 (DEVOS-255, replaces b5b decisions 23 and 26): the audit action that records, in the guarded
+ * raise's own transaction, where the AT10 proof window of a newly raised purge card starts: `seqAtRaise`, the `main`
+ * policy ledger head when the card was written, and `raisedAtDb`, the database clock at that moment.
+ */
+export const PURGE_CARD_RAISE_ACTION = "teardown.purge_card_raise";
+
+/**
+ * Decision 27: record the ledger head and database clock for `cardId` in `tx`, the transaction that inserts the card.
+ * No purge can run under the card's grant before that transaction commits, so every purge decision that could use the
+ * card (or any other grant after the card exists) has a `seq` above `seqAtRaise`, whatever its app-clock `ts` says.
+ */
+export async function recordPurgeRaiseIn(tx: any, projectId: string, cardId: string): Promise<void> {
+  const head: { s: unknown; t: unknown }[] = await tx.$queryRaw`SELECT coalesce(max(seq), 0)::int AS s,
+    to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS t FROM policy_decision WHERE chain = 'main'`;
+  const seqAtRaise = Number(head?.[0]?.s);
+  const raisedAtDb = head?.[0]?.t;
+  if (!Number.isSafeInteger(seqAtRaise) || seqAtRaise < 0 || typeof raisedAtDb !== "string" || !Number.isFinite(Date.parse(raisedAtDb))) {
+    throw new ApprovalError("ledger-unreadable", 503);
+  }
+  await tx.auditEvent.create({ data: {
+    actor: "system", projectId, action: PURGE_CARD_RAISE_ACTION,
+    summary: `purge card ${cardId} raised at policy ledger position ${seqAtRaise}`,
+    details: { cardId, seqAtRaise, raisedAtDb },
+  } });
+}
+
+/**
  * Decision 21 (pre-review low 1): only a card raised in the row's current archive is bound, the same test the probe's
  * staleness check applies after the raise, so a card that check rejects (reused from an earlier archive) is never
  * tracked by a retry.
@@ -1123,6 +1150,12 @@ export class PrismaApprovalStore implements ApprovalStore {
         await tx.task.updateMany({ where: { id: { in: ids }, status: { in: ["ready", "blocked", "running"] } }, data: { status: "blocked" } });
       }
       await audit(tx, { ...a, details: { ...a.details, approvalId: row.id } }, projectId);
+      // M2.5-b5b-1 decision 27: every new project purge card, whichever path raises it (the guarded raise, or a plain
+      // raise such as KK's early ask), records its proof window's start in the transaction that inserts it. A pending
+      // twin returned instead keeps the record of its own raise, or has none (raised before this version: no proof).
+      if (created && input.action === "teardown.purge" && projectId && input.target === `project:${projectId}`) {
+        await recordPurgeRaiseIn(tx, projectId, row.id);
+      }
       return { card: toCard(row), created };
     }
   }
