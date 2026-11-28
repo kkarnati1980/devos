@@ -531,8 +531,12 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
   for (const t of ["2026-02-30T12:00:00Z", "not-a-time", "2026-11-25T10:00:00+05:30", null]) {
     const q = await run([mine], undefined, undefined, [{ s: "7", t, now: NOW }]);
     assert.equal(q.out.raisedAgoMs, null, String(t));
-    assert.equal(q.out.byCard, true, "the window is still the seq");
+    // Codex PR247-r2: the record is one unit, so a bad time is no window either.
+    assert.equal(q.out.byCard, false, String(t));
+    assert.equal(q.seen.q, undefined);
   }
+  // And a bad seqAtRaise is no age either.
+  assert.equal((await run([mine], undefined, undefined, [{ s: "1.5", t: T, now: NOW }])).out.raisedAgoMs, null);
   assert.equal((await run([mine], undefined, undefined, [])).out.raisedAgoMs, null);
   for (const ds of [[], [mine, { approvalGrant: { approvalId: "other" } }], [{ approvalGrant: null }], Array(50).fill(mine)]) {
     assert.equal((await run(ds)).out.byCard, false, JSON.stringify(ds).slice(0, 80));

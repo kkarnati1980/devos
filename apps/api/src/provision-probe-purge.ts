@@ -500,8 +500,12 @@ export async function probeCardOutcome(db: any, projectId: string, cardId: strin
       : [];
     const rec = raise[0];
     // `seq` is a Postgres int (Codex PR247-r1 low: every int the writer can store is read, and nothing above it).
-    const seqAtRaise = typeof rec?.s === "string" && /^[0-9]{1,10}$/.test(rec.s) && Number(rec.s) <= 2147483647 ? Number(rec.s) : NaN;
-    const ageMs = typeof rec?.t === "string" && typeof rec?.now === "string" ? isoMs(rec.now) - isoMs(rec.t) : NaN;
+    const seqRead = typeof rec?.s === "string" && /^[0-9]{1,10}$/.test(rec.s) && Number(rec.s) <= 2147483647 ? Number(rec.s) : NaN;
+    const ageRead = typeof rec?.t === "string" && typeof rec?.now === "string" ? isoMs(rec.now) - isoMs(rec.t) : NaN;
+    // Codex PR247-r2 (medium): the record is one unit. Unless both values parse, it is no record: no window and no age.
+    const whole = Number.isSafeInteger(seqRead) && Number.isFinite(ageRead);
+    const seqAtRaise = whole ? seqRead : NaN;
+    const ageMs = whole ? ageRead : NaN;
     let byCard = false;
     if (ok && ids.size > 0 && String(p.stage) === "purged" && Number.isSafeInteger(seqAtRaise) && seqAtRaise >= 0) {
       const ds: { approvalGrant: { approvalId: string | null } | null }[] = await tx.policyDecision.findMany({
