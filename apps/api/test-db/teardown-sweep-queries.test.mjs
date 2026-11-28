@@ -188,3 +188,19 @@ test("keepArchived: a failed audit insert rolls the purge_after move back", asyn
   assert.deepEqual(await purgeAfterOf(p.id), from, "the update is rolled back with the failed audit insert");
   assert.equal((await db.auditEvent.findMany({ where: { projectId: p.id, action: "teardown.keep_archived" } })).length, 0);
 });
+
+test("retiredCards (b5b-2 decision 5): every id an Archive of this project retired, from array lists only", async () => {
+  const p = await mk({ stage: "archived", archivedAt: new Date(Date.now() - DAY), purgeAfter: new Date(Date.now() - 1_000) });
+  const other = await mk({ stage: "archived", archivedAt: new Date(Date.now() - DAY), purgeAfter: new Date(Date.now() - 1_000) });
+  const row = (projectId, details) => db.auditEvent.create({ data: { actor: "system", projectId, action: "teardown.archive_retired_cards", summary: "test", details } });
+  const a = "00000000-0000-4000-8000-00000000000a", b = "00000000-0000-4000-8000-00000000000b";
+  await row(p.id, { grantsRevoked: 0, cardsExpired: 1, retired: [a] });
+  await row(p.id, { grantsRevoked: 0, cardsExpired: 1, retired: [a, b] });
+  await row(p.id, { retired: "not-a-list" });
+  await row(p.id, { retired: [7, null] });
+  await row(other.id, { retired: ["00000000-0000-4000-8000-00000000000c"] });
+  assert.deepEqual([...(await q.retiredCards(p.id))].sort(), [a, b]);
+  assert.deepEqual([...(await q.retiredCards(other.id))], ["00000000-0000-4000-8000-00000000000c"]);
+  const none = await mk({ stage: "archived", archivedAt: new Date(), purgeAfter: new Date() });
+  assert.equal((await q.retiredCards(none.id)).size, 0);
+});

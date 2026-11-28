@@ -93,6 +93,13 @@ export interface TeardownSweepDeps {
    * this archive at or after `purge_after`. The new `purge_after`, or null when nothing moved.
    */
   keepArchived(projectId: string, from: Date, approvalId: string): Promise<Date | null>;
+  /**
+   * M2.5-b5b-2 decision 5 (Codex PR248-r1): the ids of every purge card an Archive retired for this project (the
+   * `retired` lists of its `teardown.archive_retired_cards` rows). A retired card belongs to an earlier archive by id,
+   * however its `created_at` sorts, so it never counts toward the current due period. Absent (the memory wiring keeps
+   * no retirement list): none.
+   */
+  retiredCards?(projectId: string): Promise<ReadonlySet<string>>;
   log(e: { level: "info" | "warn"; msg: string; projectId?: string; code?: string; approvalId?: string }): void;
   now?: () => number;
   intervalMs?: number;
@@ -428,7 +435,10 @@ export class TeardownSweepJob {
     const since = p.purgeAfter.getTime();
     const cards = (await this.d.cards({ action: PURGE_ACTION, target: target(p.id), limit: CARD_PAGE })).filter((c) => c.projectId === p.id);
     if (cards.some((c) => c.status === "pending")) return false;
-    const period = cards.filter((c) => c.createdAt.getTime() >= since);
+    // M2.5-b5b-2 decision 5 (Codex PR248-r1): a card an Archive retired is an earlier archive's, by id, so neither its
+    // rejection nor its expiry counts in this archive's period, even when an app clock stamped it after `purge_after`.
+    const retired = this.d.retiredCards ? await this.d.retiredCards(p.id) : new Set<string>();
+    const period = cards.filter((c) => c.createdAt.getTime() >= since && !retired.has(c.id));
     if (period.some((c) => c.status === "rejected")) return false;
     for (const c of cards.filter((x) => x.status === "approved" && raisedThisArchive(x, p))) {
       if (await this.d.unspentGrant(c.id, new Date(this.now()))) return false;

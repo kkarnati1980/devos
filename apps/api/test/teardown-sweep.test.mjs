@@ -38,6 +38,8 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
   const projects = new Map([[P, { id: P, slug: "acme", stage: "archived", archivedAt: new Date(T0 - 31 * DAY), purgeAfter: new Date(T0 - DAY) }]]);
   const counts = { [P]: { github: 2, coolify: 5 } };
   const calls = { purge: [], providerCalls: 0, keep: [] };
+  // M2.5-b5b-2 decision 5: the ids an Archive retired (Postgres: the `teardown.archive_retired_cards` lists).
+  const retired = new Set();
   // M2.5-b5a: the guarded raise re-reads these rows (in Postgres: under the project lock, in the raise's transaction).
   store.guardRow = (id) => (projects.has(id) ? { ...projects.get(id) } : null);
   const hooks = { beforeLockedRaise: null };
@@ -77,7 +79,7 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
     // M2.5-b5b decision 3: the store's rule, on the job's clock (Postgres uses its own under the lifecycle lock).
     keepArchived: async (id, from, approvalId) => {
       const p = projects.get(id);
-      if (!p || p.stage !== "archived" || p.purgeAfter?.getTime() !== from.getTime()) return null;
+      if (!p || p.stage !== "archived" || p.purgeAfter?.getTime() !== from.getTime() || retired.has(approvalId)) return null;
       const c = (await approvals.store.list({ status: "rejected", action: PURGE_ACTION, limit: 50 })).find((x) => x.id === approvalId);
       if (!c || c.projectId !== id || c.createdAt.getTime() < from.getTime() || (p.archivedAt && c.createdAt.getTime() < p.archivedAt.getTime())) return null;
       const to = new Date(Math.max(from.getTime(), now) + KEEP_ARCHIVED_MS);
@@ -85,13 +87,14 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
       calls.keep.push({ id, to, approvalId });
       return to;
     },
+    retiredCards: async () => new Set(retired),
     log: (e) => logs.push(e),
     now: () => now,
     purgeTimeoutMs,
   });
   const session = kk.mint("kk@example.com");
   const purgeCards = (status) => approvals.store.list({ action: PURGE_ACTION, limit: 50, ...(status ? { status } : {}) });
-  return { hooks, failDue, failRaise, job, approvals, store, engine, policyStore, projects, counts, calls, logs, session, purgeCards, advance: (ms) => (now += ms), now: () => now };
+  return { retired, hooks, failDue, failRaise, job, approvals, store, engine, policyStore, projects, counts, calls, logs, session, purgeCards, advance: (ms) => (now += ms), now: () => now };
 }
 
 const approve = (s, id) => s.approvals.approve(s.session, id, { confirmation: `PURGE project:${P}` });
@@ -191,6 +194,35 @@ test("decision 1: the job itself expires an unanswered card after 7 days and re-
   assert.equal(expired.length, 2);
   assert.ok(s.store.audit.some((a) => a.details?.reason === "purge-card-unanswered-7-days" || JSON.stringify(a).includes("purge-card-unanswered-7-days")));
   assert.equal(s.calls.purge.length, 0);
+});
+
+test("M2.5-b5b-2 decision 5 (Codex PR248-r1): retired cards never use up the period's unanswered allowance or block it as a rejection", async () => {
+  // Two unanswered cards use up the period (decision 1); once an Archive has retired both, they are an earlier
+  // archive's, by id, however their created_at sorts, and the daily run asks KK again.
+  let s = setup();
+  await s.job.tick();
+  s.advance(8 * DAY);
+  await s.job.tick();
+  s.advance(8 * DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 0, "the allowance is used up");
+  s.advance(DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 0, "still none the next day");
+  for (const c of await s.purgeCards("expired")) s.retired.add(c.id);
+  s.advance(DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 1, "retired expired cards do not count");
+  // A retired rejection moves nothing (Keep archived refuses it) and no longer blocks the period's card.
+  s = setup();
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await s.approvals.reject(s.session, c.id);
+  s.retired.add(c.id);
+  s.advance(DAY);
+  await s.job.tick();
+  assert.equal(s.calls.keep.length, 0, "a retired rejection never keeps the archive");
+  assert.equal((await s.purgeCards("pending")).length, 1, "a retired rejection never blocks the current archive's card");
 });
 
 test("decision (d): Restore closes the pending card; a card approved before Restore never purges", async () => {
