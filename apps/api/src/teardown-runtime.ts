@@ -143,7 +143,7 @@ export interface TeardownSweepCards {
   list(f: { status?: string; action: string; target?: string; limit: number }): Promise<PurgeCardLike[]>;
   raise(card: unknown): Promise<unknown>;
   /** M2.5-b5a: `Approvals.raiseGuardedCard` (the raise under the project's lifecycle lock). */
-  raiseLocked(card: unknown, guard: { projectId: string; archivedAt: Date; due: boolean }): Promise<{ id: string } | { refused: string }>;
+  raiseLocked(card: unknown, guard: { projectId: string; archivedAt: Date; due: boolean; blockers?: { skipApprovals?: readonly string[]; period?: { maxUnanswered: number }; stopAction?: string } }): Promise<{ id: string } | { refused: string }>;
   expire(ids: readonly string[], reason: string): Promise<string[]>;
 }
 
@@ -336,7 +336,7 @@ export function buildTeardownSweep(w: {
     },
     cards: (f) => cards.list(f),
     raise: (card) => cards.raise(card),
-    raiseLocked: (card, g) => cards.raiseLocked(card, { projectId: card.projectId, archivedAt: g.archivedAt, due: g.due }),
+    raiseLocked: (card, g) => cards.raiseLocked(card, { projectId: card.projectId, archivedAt: g.archivedAt, due: g.due, ...(g.blockers ? { blockers: g.blockers } : {}) }),
     expire: (ids, reason) => cards.expire(ids, reason),
     unspentGrant: q.unspentGrant,
     purge: async (projectId, grantId, cardCreatedAt) => {

@@ -76,7 +76,7 @@ export interface TeardownSweepDeps {
    * project's lifecycle lock and re-reads the row: only while it is still the archive `archivedAt` names and (with
    * `due`) its purge date has passed at the app clock that dates the card. A refusal writes nothing and comes back as its code.
    */
-  raiseLocked(card: ReturnType<typeof purgeCard>, guard: { archivedAt: Date; due: boolean }): Promise<{ id: string } | { refused: string }>;
+  raiseLocked(card: ReturnType<typeof purgeCard>, guard: { archivedAt: Date; due: boolean; blockers?: { skipApprovals?: readonly string[]; period?: { maxUnanswered: number }; stopAction?: string } }): Promise<{ id: string } | { refused: string }>;
   /** `Approvals.expireCardsById`. */
   expire(ids: readonly string[], reason: string): Promise<string[]>;
   /**
@@ -483,7 +483,8 @@ export class TeardownSweepJob {
         if (!(await this.shouldRaise(p))) continue;
         const counts = await this.d.activeCounts(p.id);
         if (this.purging.has(p.id)) continue; // a purge started during the awaits above (Codex PR242-r3 (2))
-        const r = await this.d.raiseLocked(purgeCard(p, counts), { archivedAt: p.archivedAt, due: true });
+        // M2.5-b5b-2a-2 design note 3: shouldRaise is only a first filter; the raise's own transaction decides every blocker.
+        const r = await this.d.raiseLocked(purgeCard(p, counts), { archivedAt: p.archivedAt, due: true, blockers: { skipApprovals: [], period: { maxUnanswered: MAX_UNANSWERED }, stopAction: PURGE_STOPPED_ACTION } });
         if ("refused" in r) {
           // Purged, restored, archived again or kept archived since listDue: the locked re-read is the newer word.
           this.d.log({ level: "info", msg: "teardown-purge-card-skipped", projectId: p.id, code: r.refused });
@@ -586,9 +587,12 @@ export class TeardownSweepJob {
     const counts = await this.d.activeCounts(p.id);
     // Codex PR242-r3 (2): a tick may have started this process's purge during the awaits above; never queue on it.
     if (this.purging.has(p.id)) return { ok: false, code: "purge-already-approved" };
-    const r = await this.d.raiseLocked(purgeCard(p, counts), { archivedAt: p.archivedAt, due: false });
+    // Design note 3: an approval that lands after the checks above is seen in the raise's transaction (stopped ones skipped).
+    const r = await this.d.raiseLocked(purgeCard(p, counts), { archivedAt: p.archivedAt, due: false, blockers: { skipApprovals: [...this.stopped] } });
     if ("refused" in r) {
       this.d.log({ level: "info", msg: "teardown-purge-ask-refused", projectId: p.id, code: r.refused });
+      // Design note 3: an approval committed after the checks above answers as it would have before them.
+      if (r.refused === "purge-already-approved") return { ok: false, code: "purge-already-approved" };
       return { ok: false, code: r.refused === "project-not-found" ? "project-not-found" : "not_archived" };
     }
     const card = r as { id?: unknown };

@@ -45,6 +45,10 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
   const storeSkew = { ms: 0 };
   // M2.5-b5a: the guarded raise re-reads these rows (in Postgres: under the project lock, in the raise's transaction).
   store.guardRow = (id) => (projects.has(id) ? { ...projects.get(id) } : null);
+  // M2.5-b5b-2a-2 design note 3: the raise's own blocker checks read the same grants, retired ids and Keep rows the
+  // harness's store fakes below use (Postgres reads them in the raise's transaction).
+  store.grantLive = (approvalId, at) => [...policyStore.grants].some((g) => g.approvalId === approvalId && !g.revokedAt && g.expiresAt > at && g.uses === 0);
+  store.periodExcluded = (id) => ({ retired: retired.has(id), usedUp: calls.keep.some((k) => (k.usedUp ?? []).includes(id)), kept: calls.keep.some((k) => k.approvalId === id) });
   const hooks = { beforeLockedRaise: null };
   const logs = [];
   const purge = async (projectId, grantId, cardCreatedAt) => {
@@ -1025,4 +1029,50 @@ test("Codex PR249-r4 (design note 2): the daily run and the early ask see a queu
   assert.ok(asked.includes(P), "the daily run asked the store for this project's approvals");
   assert.deepEqual(await job.askPurge(P), { ok: false, code: "purge-already-approved" });
   assert.equal(raised.length, 0);
+});
+
+// M2.5-b5b-2a-2 design note 3 (Codex PR249-r5): the daily run's checks are only a first filter; a decision that lands
+// between them and the guarded raise is seen in the raise's own step, so no second card is raised.
+async function raceHarness(decide) {
+  const s = setup();
+  let fired = false;
+  s.hooks.beforeLockedRaise = async () => {
+    if (fired) return;
+    fired = true;
+    s.hooks.beforeLockedRaise = null;
+    // Another path (KK's early ask) raises the card after the daily run's checks, and KK decides it at once.
+    const c = await s.approvals.raiseGuardedCard({ gate: "purge", action: PURGE_ACTION, target: `project:${P}`, projectId: P, reason: "Delete project acme for good?" }, { projectId: P, archivedAt: s.projects.get(P).archivedAt, due: false });
+    await decide(s, c.id);
+  };
+  return s;
+}
+
+test("M2.5-b5b-2a-2 design note 3 (Codex PR249-r5): an approval committed after the daily run's checks gets no second card", async () => {
+  const s = await raceHarness((s, id) => approve(s, id));
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 0, "no second card beside the approval");
+  assert.equal((await s.purgeCards()).length, 1);
+  assert.ok(s.logs.some((l) => l.msg === "teardown-purge-card-skipped" && l.code === "purge-already-approved"));
+});
+
+test("M2.5-b5b-2a-2 design note 3: a rejection committed after the daily run's checks gets no second card this period", async () => {
+  const s = await raceHarness((s, id) => s.approvals.reject(s.session, id));
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 0, "the period's rejection holds");
+  assert.ok(s.logs.some((l) => l.msg === "teardown-purge-card-skipped" && l.code === "period-rejected"));
+});
+
+test("M2.5-b5b-2a-2 design note 3: the early ask answers purge-already-approved for an approval that lands after its checks", async () => {
+  const s = setup();
+  s.projects.get(P).purgeAfter = new Date(T0 + 10 * DAY);
+  let fired = false;
+  s.hooks.beforeLockedRaise = async () => {
+    if (fired) return;
+    fired = true;
+    s.hooks.beforeLockedRaise = null;
+    const c = await s.approvals.raiseGuardedCard({ gate: "purge", action: PURGE_ACTION, target: `project:${P}`, projectId: P, reason: "Delete project acme for good?" }, { projectId: P, archivedAt: s.projects.get(P).archivedAt, due: false });
+    await approve(s, c.id);
+  };
+  assert.deepEqual(await s.job.askPurge(P), { ok: false, code: "purge-already-approved" });
+  assert.equal((await s.purgeCards("pending")).length, 0);
 });
