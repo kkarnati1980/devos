@@ -105,6 +105,21 @@ export interface TeardownSweepDeps {
    */
   keepCandidates?(afterProjectId: string, limit: number): Promise<{ projectId: string; purgeAfter: Date; approvalId: string }[]>;
   /**
+   * Codex PR249-r3 (design note 2): the approved purge cards the purge executor may act on, chosen in the store and
+   * newest first, at most `limit`: on their own project's target, raised in its current archive (`created_at >=
+   * archived_at`, project archived), not retired by an Archive, with an unrevoked, unexpired, unspent (`uses = 0`)
+   * grant at `now`, and not in `skip` (this process's waiting or stopped approvals). Spent, revoked or retired cards
+   * never take a page slot. Absent (the memory wiring): the sweep reads its own card page.
+   */
+  approvedCandidates?(now: Date, skip: readonly string[], limit: number): Promise<PurgeCardLike[]>;
+  /**
+   * Codex PR249-r3 (design note 2): pending purge cards the sweep must close, chosen in the store, oldest first, at
+   * most `limit`: on their own project's target and either the project is no longer archived or the card was raised
+   * at or before `cutoff`. Each one is expired, so the set drains and no number of open cards hides one. Absent
+   * (the memory wiring): the sweep reads its own card page.
+   */
+  pendingToClose?(cutoff: Date, limit: number): Promise<PurgeCardLike[]>;
+  /**
    * M2.5-b5b-2 decision 5 (Codex PR248-r1, r2, r4): the current `purge_after` period of this project's purge cards,
    * decided in the store over the whole period (no page): how many expired unanswered and whether any was rejected,
    * counting only cards raised at or after `since` and never a card an Archive retired (by id, however its
@@ -279,7 +294,6 @@ export class TeardownSweepJob {
    * daily run can re-raise it once. Only this job's own purge cards are expired here.
    */
   private async closeRestored(): Promise<void> {
-    const pending = await this.d.cards({ status: "pending", action: PURGE_ACTION, limit: CARD_PAGE });
     const restored: string[] = [];
     const unanswered: string[] = [];
     // M2.5-b5b-2 decision 6 (Codex PR248-r2, r3): a card's `created_at` may be on either clock (a guarded card on the
@@ -287,6 +301,10 @@ export class TeardownSweepJob {
     // the cutoff is the earlier of the two clocks' now. Skew can only delay an expiry, never bring it forward.
     const cutoff = Math.min(this.now(), this.d.storeNow ? (await this.d.storeNow()).getTime() : this.now()) - PURGE_CARD_WINDOW_MS;
     if (!Number.isFinite(cutoff)) throw new Error("store-clock-unreadable");
+    // Codex PR249-r3 (design note 2): with the store wiring only cards to close are read, so none is crowded out.
+    const pending = this.d.pendingToClose
+      ? await this.d.pendingToClose(new Date(cutoff), CARD_PAGE)
+      : await this.d.cards({ status: "pending", action: PURGE_ACTION, limit: CARD_PAGE });
     for (const c of pending) {
       if (!c.projectId || c.target !== target(c.projectId)) continue;
       const p = await this.d.project(c.projectId);
@@ -357,7 +375,11 @@ export class TeardownSweepJob {
    * archive period the card was raised in (pre-review 1: a Restore, then a new Archive, never purges on an old card).
    */
   private async approvedPass(): Promise<void> {
-    const approved = await this.d.cards({ status: "approved", action: PURGE_ACTION, limit: CARD_PAGE });
+    // Codex PR249-r3 (design note 2): with the store wiring only actionable approved cards are read (unspent grant,
+    // this archive, not retired, not waiting or stopped here), so retired or spent cards never fill the page.
+    const approved = this.d.approvedCandidates
+      ? await this.d.approvedCandidates(new Date(this.now()), [...this.waitForDaily, ...this.stopped], CARD_PAGE)
+      : await this.d.cards({ status: "approved", action: PURGE_ACTION, limit: CARD_PAGE });
     const seen = new Set<string>();
     for (const c of approved) {
       const pid = c.projectId;

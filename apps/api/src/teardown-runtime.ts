@@ -151,7 +151,16 @@ export interface TeardownSweepCards {
  * The teardown sweep's three production queries (M2.5-b2), split out of `buildTeardownSweep` so the Postgres test
  * (`test-db/teardown-sweep-queries.test.mjs`, DEVOS-112 follow-up) runs the exact query code against a real database.
  */
-export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived" | "keepCandidates" | "periodSummary" | "storeNow"> {
+const CARD_COLS = `a.id::text AS id, a.status::text AS status, a.action, a.target, a.project_id::text AS "projectId",
+  a.created_at AS "createdAt", a.decided_at AS "decidedAt"`;
+/** Codex PR249-r3: a store-chosen card row, read strictly (a malformed row is an error, never a skipped card). */
+const cardRows = (rows: any[]): PurgeCardLike[] => rows.map((r) => {
+  if (typeof r.id !== "string" || typeof r.status !== "string" || typeof r.action !== "string" || typeof r.target !== "string"
+    || typeof r.projectId !== "string" || !(r.createdAt instanceof Date) || !(r.decidedAt === null || r.decidedAt instanceof Date)) throw new Error("cards-unreadable");
+  return { id: r.id, status: r.status, action: r.action, target: r.target, projectId: r.projectId, createdAt: r.createdAt, decidedAt: r.decidedAt };
+});
+
+export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived" | "keepCandidates" | "approvedCandidates" | "pendingToClose" | "periodSummary" | "storeNow"> {
   const tx = <T>(fn: (tx: any) => Promise<T>): Promise<T> => db.$transaction(fn, { timeout: timeoutMs, maxWait: timeoutMs });
   return {
     listDue: (now: Date, limit: number) =>
@@ -179,8 +188,9 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
         `SELECT count(*) FILTER (WHERE a.status = 'expired')::int AS expired,
                 coalesce(bool_or(a.status = 'rejected' AND NOT EXISTS (SELECT 1 FROM audit_event k WHERE k.project_id = a.project_id
                   AND k.action = 'teardown.keep_archived' AND k.details ->> 'approvalId' = a.id::text)), false) AS rejected
-           FROM approval a
+           FROM approval a JOIN project p ON p.id = a.project_id
           WHERE a.project_id = $1::uuid AND a.action = 'teardown.purge' AND a.target = $2 AND a.created_at >= $3::timestamptz
+            AND a.created_at >= p.archived_at
             AND NOT EXISTS (SELECT 1 FROM audit_event e WHERE e.project_id = a.project_id
               AND e.action = 'teardown.archive_retired_cards' AND e.details -> 'retired' @> jsonb_build_array(a.id::text))
             AND NOT EXISTS (SELECT 1 FROM audit_event u WHERE u.project_id = a.project_id
@@ -215,6 +225,28 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
         return { projectId: r.projectId, purgeAfter: r.purgeAfter, approvalId: r.approvalId };
       });
     },
+    // Codex PR249-r3 (design note 2): the purge executor's approved cards, chosen here by the conditions it acts on.
+    approvedCandidates: async (now: Date, skip: readonly string[], limit: number) =>
+      cardRows(await tx((t: any) => t.$queryRawUnsafe(
+        `SELECT ${CARD_COLS} FROM approval a JOIN project p ON p.id = a.project_id
+          WHERE a.status = 'approved' AND a.action = 'teardown.purge' AND a.target = 'project:' || p.id::text
+            AND p.stage = 'archived' AND a.created_at >= p.archived_at
+            AND NOT EXISTS (SELECT 1 FROM audit_event r WHERE r.project_id = p.id
+              AND r.action = 'teardown.archive_retired_cards' AND r.details -> 'retired' @> jsonb_build_array(a.id::text))
+            AND EXISTS (SELECT 1 FROM approval_grant g WHERE g.approval_id = a.id AND g.revoked_at IS NULL
+              AND g.expires_at > $1::timestamptz AND g.uses = 0 AND g.max_uses >= 1)
+            AND NOT (a.id::text = ANY($2::text[]))
+          ORDER BY a.created_at DESC, a.id LIMIT $3::int`,
+        now, [...skip], limit))),
+    // Codex PR249-r3 (design note 2): pending purge cards to close (project restored, or unanswered past the cutoff).
+    pendingToClose: async (cutoff: Date, limit: number) =>
+      cardRows(await tx((t: any) => t.$queryRawUnsafe(
+        `SELECT ${CARD_COLS} FROM approval a LEFT JOIN project p ON p.id = a.project_id
+          WHERE a.status = 'pending' AND a.action = 'teardown.purge' AND a.project_id IS NOT NULL
+            AND a.target = 'project:' || a.project_id::text
+            AND ((p.id IS NOT NULL AND p.stage <> 'archived') OR a.created_at <= $1::timestamptz)
+          ORDER BY a.created_at, a.id LIMIT $2::int`,
+        cutoff, limit))),
     // M2.5-b5b-2 decision 6 (Codex PR248-r2): the database clock, which dates guarded purge cards.
     storeNow: async () => {
       const rows: { t: unknown }[] = await tx((t: any) => t.$queryRaw`SELECT clock_timestamp() AS t`);
@@ -313,6 +345,8 @@ export function buildTeardownSweep(w: {
     },
     keepArchived: q.keepArchived,
     keepCandidates: q.keepCandidates,
+    approvedCandidates: q.approvedCandidates,
+    pendingToClose: q.pendingToClose,
     periodSummary: q.periodSummary,
     storeNow: q.storeNow,
     log: w.log,

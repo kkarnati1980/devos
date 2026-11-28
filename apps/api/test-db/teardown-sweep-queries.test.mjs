@@ -288,3 +288,69 @@ test("keepCandidates (Codex PR249-r2, design note 2): 60 used-up rejections date
   const again = await q.keepCandidates("00000000-0000-0000-0000-000000000000", 100000);
   assert.ok(!again.some((r) => r.projectId === p.id), "the used rejection is no candidate again");
 });
+
+test("approvedCandidates and pendingToClose (Codex PR249-r3, design note 2): only actionable cards are read, so no number of retired, spent or open cards hides one", async () => {
+  const archivedAt = new Date(Date.now() - 31 * DAY), purgeAfter = new Date(Date.now() - DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter });
+  const mkCard = (projectId, status, createdAt) => db.approval.create({ data: { projectId, gate: "purge", action: "teardown.purge", target: `project:${projectId}`, reason: "t", status,
+    ...(status === "pending" ? {} : { decidedAt: new Date(), decidedBy: "kk" }), ...(status === "approved" ? { confirmationHash: "h" } : {}), createdAt } });
+  // 60 approved cards of an earlier archive dated a year ahead, retired by the current Archive, grants still unspent.
+  const retired = [];
+  for (let i = 0; i < 60; i++) {
+    const c = await mkCard(p.id, "approved", new Date(Date.now() + 365 * DAY + i));
+    await grant(c.id, p.id, {});
+    retired.push(c.id);
+  }
+  await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.archive_retired_cards", summary: "test", details: { retired } } });
+  const spent = await mkCard(p.id, "approved", new Date(Date.now() - 1000));
+  await grant(spent.id, p.id, { uses: 1 });
+  const before = await mkCard(p.id, "approved", new Date(archivedAt.getTime() - 1000)); // an earlier archive's card
+  await grant(before.id, p.id, {});
+  const skipped = await mkCard(p.id, "approved", new Date(Date.now() - 3000));
+  await grant(skipped.id, p.id, {});
+  const current = await mkCard(p.id, "approved", new Date(Date.now() - 2000));
+  await grant(current.id, p.id, {});
+  // Pre-review low 1: a revoked grant, an expired grant, and a card whose project is no longer archived.
+  const revoked = await mkCard(p.id, "approved", new Date(Date.now() - 500));
+  await grant(revoked.id, p.id, { revokedAt: new Date() });
+  const expiredG = await mkCard(p.id, "approved", new Date(Date.now() - 400));
+  await grant(expiredG.id, p.id, { issuedAt: new Date(Date.now() - 2 * DAY), expiresAt: new Date(Date.now() - 1000) });
+  const gone = await mk({ stage: "building", archivedAt, purgeAfter });
+  const goneCard = await mkCard(gone.id, "approved", new Date(Date.now() - 300));
+  await grant(goneCard.id, gone.id, {});
+  const now = new Date();
+  const got = await q.approvedCandidates(now, [skipped.id], 50);
+  assert.ok(!got.some((c) => c.id === goneCard.id), "a card of a project no longer archived is left out");
+  const mine = got.filter((c) => c.projectId === p.id);
+  assert.deepEqual(mine.map((c) => c.id), [current.id], "only the actionable approved card; retired, spent, earlier-archive and skipped ones are left out");
+  assert.equal(mine[0].status, "approved");
+  assert.equal(mine[0].target, `project:${p.id}`);
+  assert.ok(mine[0].createdAt instanceof Date);
+  assert.deepEqual((await q.approvedCandidates(now, [], 50)).filter((c) => c.projectId === p.id).map((c) => c.id), [current.id, skipped.id], "newest first");
+
+  // pendingToClose: 60 newer open cards on other archived projects never hide a restored project's card or an old one.
+  const cutoff = new Date(Date.now() - 7 * DAY);
+  for (let i = 0; i < 60; i++) {
+    const o = await mk({ stage: "archived", archivedAt, purgeAfter });
+    await mkCard(o.id, "pending", new Date(Date.now() - i));
+  }
+  const restoredP = await mk({ stage: "building" });
+  const r = await mkCard(restoredP.id, "pending", new Date(Date.now()));
+  const old = await mk({ stage: "archived", archivedAt, purgeAfter });
+  const o1 = await mkCard(old.id, "pending", new Date(cutoff.getTime() - 1000));
+  const fresh = await mk({ stage: "archived", archivedAt, purgeAfter });
+  const f1 = await mkCard(fresh.id, "pending", new Date(cutoff.getTime() + 1000));
+  const close = (await q.pendingToClose(cutoff, 100000)).map((c) => c.id);
+  assert.ok(close.includes(r.id), "a restored project's card is closed");
+  assert.ok(close.includes(o1.id), "an unanswered card past the cutoff is closed");
+  assert.ok(!close.includes(f1.id), "a fresh card of an archived project stays open");
+  assert.equal((await q.pendingToClose(cutoff, 1)).length, 1, "the page is bounded");
+});
+
+test("periodSummary (Codex PR249-r3): a card raised before the current archive (purge_after before archived_at) never counts", async () => {
+  const purgeAfter = new Date(Date.now() - 10 * DAY), archivedAt = new Date(Date.now() - 5 * DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter });
+  const between = await rejected(p.id, new Date(Date.now() - 7 * DAY));
+  assert.deepEqual(await q.periodSummary(p.id, purgeAfter), { expired: 0, rejected: false }, "the earlier archive's rejection does not block the period");
+  assert.equal(await q.keepArchived(p.id, purgeAfter, between.id), null, "and Keep archived refuses it too, so the two agree");
+});
