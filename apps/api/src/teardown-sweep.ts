@@ -578,8 +578,11 @@ export class TeardownSweepJob {
     if (current) return { ok: true, approvalId: current.id, raised: false };
     if (this.purging.has(p.id)) return { ok: false, code: "purge-already-approved" };
     // Pre-review 1: an approval whose purge stopped for good never runs again, so it does not block a new card.
-    const queued = await this.queuedApprovals(p, cards, [...this.stopped]);
-    if (queued.length) return { ok: false, code: queued.every((id) => this.waitForDaily.has(id)) ? "purge-waits-for-daily-run" : "purge-already-approved" };
+    // Codex PR250-r1 (design note 2): each answer is an existence question the store decides, never a rule applied to a
+    // page: an approval the next tick would run (neither waiting for the daily run nor stopped) means the purge is
+    // already approved; otherwise one waiting for the daily run means it waits.
+    if ((await this.queuedApprovals(p, cards, [...this.stopped, ...this.waitForDaily])).length) return { ok: false, code: "purge-already-approved" };
+    if ((await this.queuedApprovals(p, cards, [...this.stopped])).length) return { ok: false, code: "purge-waits-for-daily-run" };
     if (pending.length) await this.d.expire(pending.map((c) => c.id), "purge-card-older-archive");
     // M2.5-b5a: the card is written only if, under the lifecycle lock, the row is still the archive read above (a purge,
     // a Restore or a new Archive since then refuses it, and nothing is written).

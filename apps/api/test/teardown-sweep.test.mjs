@@ -1026,3 +1026,26 @@ test("Codex PR249-r4 (design note 2): the daily run and the early ask see a queu
   assert.deepEqual(await job.askPurge(P), { ok: false, code: "purge-already-approved" });
   assert.equal(raised.length, 0);
 });
+
+test("Codex PR250-r1 (design note 2): the early ask asks the store for a ready approval, so 50 newer waiting ones never hide it", async () => {
+  const proj = { id: P, slug: "acme", stage: "archived", archivedAt: new Date(T0 - 31 * DAY), purgeAfter: new Date(T0 + 5 * DAY) };
+  const mk = (id, at) => ({ id, status: "approved", action: PURGE_ACTION, target: `project:${P}`, projectId: P, createdAt: new Date(at), decidedAt: new Date(T0) });
+  const waiting = Array.from({ length: 50 }, (_, i) => mk(`w${i}`, T0 - DAY + i));
+  const ready = mk("ready", T0 - 2 * DAY);
+  let all = [...waiting, ready];
+  const job = new TeardownSweepJob({
+    listDue: async () => [], project: async () => ({ ...proj }), activeCounts: async () => ({}),
+    cards: async () => [], raise: async () => ({}), raiseLocked: async () => ({ id: "new" }),
+    expire: async () => [], unspentGrant: async () => "g",
+    purge: async () => { throw new Error("not in this test"); },
+    keepArchived: async () => null, keepCandidates: async () => [], pendingToClose: async () => [],
+    // The store's newest-first page, with its skips applied in the query.
+    approvedCandidates: async (now, skip, limit, projectId) => all.filter((c) => c.projectId === projectId && !skip.includes(c.id)).slice(0, limit),
+    periodSummary: async () => ({ expired: 0, rejected: false }), storeNow: async () => new Date(T0),
+    log: () => {}, now: () => T0,
+  });
+  for (const w of waiting) job.waitForDaily.add(w.id);
+  assert.deepEqual(await job.askPurge(P), { ok: false, code: "purge-already-approved" }, "the older ready approval runs on the next tick");
+  all = [...waiting];
+  assert.deepEqual(await job.askPurge(P), { ok: false, code: "purge-waits-for-daily-run" }, "only waiting approvals: it waits");
+});
