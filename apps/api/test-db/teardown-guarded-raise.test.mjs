@@ -477,7 +477,7 @@ test("β3, b5b-2 decision 7: a plain raise of a project purge card is dated by t
 // after it (checked against the `main` head at the end). The proof reads only `seq`, the outcome, the request type and
 // the grant's card.
 const ROLLBACK = Symbol("rollback");
-const onTx = (tx) => new Proxy(tx, { get: (t, k) => (k === "$transaction" ? (fn) => fn(tx) : typeof t[k] === "function" ? t[k].bind(t) : t[k]) });
+const onTx = (tx) => new Proxy(tx, { get: (t, k) => (k === "$transaction" ? (fn) => fn(tx) : typeof k === "string" && k.startsWith("$") && typeof t[k] === "function" ? t[k].bind(t) : t[k]) });
 test("M2.5-b5b-2: the AT10 proof on real main-chain receipts: the card's own grant after the raise passes; another grant after the raise fails; one before the raise is not counted; the receipts are rolled back", async () => {
   const { probeCardOutcome } = await import("../dist/provision-probe-purge.js");
   const head = async () => Number((await db.$queryRaw`SELECT coalesce(max(seq), 0)::int AS s FROM policy_decision WHERE chain = 'main'`)[0].s);
@@ -491,12 +491,13 @@ test("M2.5-b5b-2: the AT10 proof on real main-chain receipts: the card's own gra
       return db.project.create({ data: { slug, name: `Project ${slug}`, ...data } });
     };
     const hex = () => randomBytes(32).toString("hex");
-    // `ts` (optional): the receipt's app-clock time; by default the column's own `now()`.
+    // `ts` (optional): the receipt's app-clock time; by default the database clock at the insert (`clock_timestamp()`, not
+    // the transaction's start `now()`), so cases 1–5 keep receipts dated after their raise.
     const receipt = async (projectId, grantId, ts) => db.$executeRawUnsafe(
       `INSERT INTO policy_decision (chain, seq, project_id, identity, action, outcome, enforced_outcome, matched_rule_ids, approval_grant_id, bundle_hash, hash, prev_hash, hmac, ts)
          SELECT 'main', coalesce(max(seq), 0) + 1, $1::uuid, '{"kind":"system"}'::jsonb, '{"request":{"type":"teardown.purge"}}'::jsonb,
                 'allow', 'allow', '{}', $2::uuid, 'test', $3,
-                (SELECT hash FROM policy_decision WHERE chain = 'main' ORDER BY seq DESC LIMIT 1), 'test', coalesce($4::timestamptz, now())
+                (SELECT hash FROM policy_decision WHERE chain = 'main' ORDER BY seq DESC LIMIT 1), 'test', coalesce($4::timestamptz, clock_timestamp())
            FROM policy_decision WHERE chain = 'main'`, projectId, grantId, hex(), ts ?? null);
     const grant = (projectId, approvalId) => db.approvalGrant.create({ data: { approvalId, projectId, scopeAction: "teardown.purge", issuedBy: "kk:test", expiresAt: new Date(Date.now() + DAY) } });
     const archivedAt = new Date(Date.now() - 2 * DAY);
