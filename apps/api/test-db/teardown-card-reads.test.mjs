@@ -122,14 +122,14 @@ test("approvedCandidates and pendingToClose (Codex PR249-r3, design note 2): onl
   const goneCard = await mkCard(gone.id, "approved", new Date(Date.now() - 300));
   await grant(goneCard.id, gone.id, {});
   const now = new Date();
-  const got = await q.approvedCandidates(now, [skipped.id], 50);
+  const got = await q.approvedCandidates(now, [skipped.id], 100000);
   assert.ok(!got.some((c) => c.id === goneCard.id), "a card of a project no longer archived is left out");
   const mine = got.filter((c) => c.projectId === p.id);
   assert.deepEqual(mine.map((c) => c.id), [current.id], "only the actionable approved card; retired, spent, earlier-archive and skipped ones are left out");
   assert.equal(mine[0].status, "approved");
   assert.equal(mine[0].target, `project:${p.id}`);
   assert.ok(mine[0].createdAt instanceof Date);
-  assert.deepEqual((await q.approvedCandidates(now, [], 50)).filter((c) => c.projectId === p.id).map((c) => c.id), [current.id, skipped.id], "newest first");
+  assert.deepEqual((await q.approvedCandidates(now, [], 100000)).filter((c) => c.projectId === p.id).map((c) => c.id), [current.id, skipped.id], "newest first");
 
   // pendingToClose: 60 newer open cards on other archived projects never hide a restored project's card or an old one.
   const cutoff = new Date(Date.now() - 7 * DAY);

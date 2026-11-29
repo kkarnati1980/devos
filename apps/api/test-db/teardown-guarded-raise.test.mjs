@@ -337,8 +337,8 @@ test("M2.5-b5b decision 25 (Codex PR246-r3): a card an Archive retired is never 
   assert.equal(await db.auditEvent.count({ where: { projectId: p.id } }), before, "nothing committed");
   assert.equal(await probeCycleCard(db, p.id, 22, 5000), null);
   // A live card of the current archive still binds.
-  const live = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "new", status: "rejected", decidedAt: new Date(), decidedBy: "kk", createdAt: new Date(archivedAt.getTime() + 1_000) } });
-  assert.equal(await bindProbeCycleCard(db, p.id, 21, live.id, 5000), live.id);
+  const liveCard = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "new", status: "rejected", decidedAt: new Date(), decidedBy: "kk", createdAt: new Date(archivedAt.getTime() + 1_000) } });
+  assert.equal(await bindProbeCycleCard(db, p.id, 21, liveCard.id, 5000), liveCard.id);
 });
 
 test("Codex PR252-r4: an early ask never gets back a pending twin from an earlier archive; the twin is expired and a fresh card is raised", async () => {
