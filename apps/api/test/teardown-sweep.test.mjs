@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { MemoryPolicyStore, PolicyEngine } from "@devos/policy";
 import { TeardownError } from "@devos/teardown";
 import { KkSessionRegistry } from "../dist/auth.js";
-import { Approvals, MemoryApprovalStore, MEMORY_ARCHIVE_RETIRED_BY, parseCard, replacedReason, REASON_MAX } from "../dist/approvals.js";
+import { Approvals, MemoryApprovalStore, MEMORY_ARCHIVE_RETIRED_BY, parseCard, replacedReason, sameReport, REASON_MAX } from "../dist/approvals.js";
 import {
   TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, istClock, withLimit, PurgeTimeout,
   PURGE_ACTION, PURGE_STOPPED_ACTION, KEEP_ARCHIVED_MS, PURGE_TIME_LIMIT_MS, ARCHIVE_RETIRED_BY, STOP_REPLACED_REASON,
@@ -1347,6 +1347,11 @@ test("M2.5-b5c decision 4: replacePending is for report cards only, with a valid
   assert.equal(long.length, REASON_MAX);
   assert.ok(long.endsWith(`reports ${ids.slice(0, 3).join(", ")}, and more, now closed.`));
   assert.equal(replacedReason("Stopped.", [ids[0]]), `Stopped. It replaces the earlier report ${ids[0]}, now closed.`);
+  // Codex PR261-r1: a replacement whose reason was cut to fit is still the same report when retried with the same input.
+  const twin = { reason: long, consequence: null, createdAt: new Date(T0) };
+  assert.equal(sameReport(twin, { reason: "x".repeat(REASON_MAX), consequence: null }, new Date(T0 - 1)), true);
+  assert.equal(sameReport(twin, { reason: "y" + "x".repeat(REASON_MAX - 1), consequence: null }, new Date(T0 - 1)), false);
+  assert.equal(sameReport(twin, { reason: "x".repeat(REASON_MAX), consequence: null }, new Date(T0 + 1)), false, "an earlier archive's twin");
 });
 
 test("M2.5-b5c decision 5: a refusal that is not about the archive keeps the report owed for the next tick", async () => {

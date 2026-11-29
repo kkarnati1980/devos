@@ -641,7 +641,13 @@ export function sameReport(twin: { reason: string; consequence: string | null; c
   // Pre-review low 1: a twin raised before the current archive is an earlier archive's report, never this one.
   if (!(archivedAt instanceof Date) || twin.createdAt.getTime() < archivedAt.getTime()) return false;
   if ((twin.consequence ?? null) !== (input.consequence ?? null)) return false;
-  return twin.reason === input.reason || twin.reason.startsWith(input.reason + REPLACES_NOTE);
+  if (twin.reason === input.reason) return true;
+  // Codex PR261-r1: the replacement note is always whole at the end, while `replacedReason` may have cut the reason in
+  // front of it, so the twin is rebuilt from the new reason with the twin's own note and compared exactly.
+  const at = twin.reason.lastIndexOf(REPLACES_NOTE);
+  if (at < 0 || !twin.reason.endsWith(", now closed.")) return false;
+  const note = twin.reason.slice(at);
+  return input.reason.slice(0, Math.max(0, REASON_MAX - note.length)) + note === twin.reason;
 }
 
 /** Design note 3: what the guarded raise checks before it inserts a purge card (`RaiseGuard.blockers`). */
