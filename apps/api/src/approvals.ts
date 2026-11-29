@@ -347,8 +347,20 @@ export class Approvals {
     if (guard.reuseSince !== undefined && (!(guard.reuseSince instanceof Date) || Number.isNaN(guard.reuseSince.getTime()))) throw new ApprovalError("invalid-input");
     if (guard.bindCycle !== undefined && !validCycle(guard.bindCycle)) throw new ApprovalError("invalid-input");
     if (guard.blockers !== undefined && !validBlockers(guard.blockers)) throw new ApprovalError("invalid-input");
-    const audit = { action: "approval.raised", summary: `Decision card: ${card.action}`, details: { gate: card.gate, blocks: 0 } };
-    const r = await this.deps.store.raiseGuarded(card, audit, { projectId: guard.projectId, archivedAt: guard.archivedAt, due: guard.due === true, ...(guard.reuseSince ? { reuseSince: guard.reuseSince } : {}), ...(guard.bindCycle !== undefined ? { bindCycle: guard.bindCycle } : {}), ...(guard.blockers ? { blockers: guard.blockers } : {}) }, new Date(this.now()));
+    // M2.5-b5c: replacing a pending twin is for report cards only, checked as `expireCardsById` checks a reason; a purge
+    // card keeps its own twin rules (dedupe, the stale-twin expiry and the blockers).
+    let replace: string | undefined;
+    let key: string | undefined;
+    if (guard.replacePending !== undefined || guard.deliveryKey !== undefined) {
+      const why = text(guard.replacePending, EXPIRE_REASON_MAX, false);
+      // Design note 4 (Codex PR261-r3): a replacing raise always carries its delivery key, a uuid made when the stop happened.
+      if (!why || typeof guard.deliveryKey !== "string" || !UUID.test(guard.deliveryKey) || card.reason.length > REPLACEABLE_REASON_MAX || isPurgeAction(card.action) || card.gate === "purge" || guard.bindCycle !== undefined || guard.reuseSince !== undefined || guard.blockers !== undefined) throw new ApprovalError("invalid-input");
+      if (looksSecret(why)) throw new ApprovalError("card-contains-secret");
+      replace = why;
+      key = guard.deliveryKey.toLowerCase();
+    }
+    const audit = { action: "approval.raised", summary: `Decision card: ${card.action}`, details: { gate: card.gate, blocks: 0, ...(key ? { deliveryKey: key } : {}) } };
+    const r = await this.deps.store.raiseGuarded(card, audit, { projectId: guard.projectId, archivedAt: guard.archivedAt, due: guard.due === true, ...(guard.reuseSince ? { reuseSince: guard.reuseSince } : {}), ...(guard.bindCycle !== undefined ? { bindCycle: guard.bindCycle } : {}), ...(guard.blockers ? { blockers: guard.blockers } : {}), ...(replace && key ? { replacePending: replace, deliveryKey: key } : {}) }, new Date(this.now()));
     if ("refused" in r) return { refused: r.refused };
     if (r.created && this.deps.notifier) {
       await this.deps.notifier
@@ -605,6 +617,32 @@ export interface RaiseGuard {
    * and is seen. Absent: no blocker is checked (the probe's own raise). See `purgeBlockerIn`.
    */
   blockers?: PurgeBlockers;
+  /**
+   * M2.5-b5c (DEVOS-255): for a report card only (never a purge card), the expiry reason for a pending twin it replaces.
+   * In the raise's own transaction, under the lifecycle lock and the raise's key, the card already raised with
+   * `deliveryKey` (a retried delivery) is returned as is; otherwise every pending twin is expired with this reason and the
+   * new card is raised naming it (`replacedReason`), so KK sees one open report that names both stops.
+   */
+  replacePending?: string;
+  /**
+   * M2.5-b5c design note 4 (Codex PR261-r3): required with `replacePending`. A uuid made once when the stop happened and
+   * kept for every delivery attempt of that one report; the raise records it in its `approval.raised` audit details.
+   * A delivery is "the same report" only by this key, never by its text or its date.
+   */
+  deliveryKey?: string;
+}
+
+/** M2.5-b5c: the fixed words a replacement report adds; only card ids go in. */
+export const REPLACES_NOTE = " It replaces the earlier report";
+/** The longest note `replacedReason` adds (3 ids and "and more"), with room to spare. */
+export const REPLACE_NOTE_MAX = 200;
+/** A report raised with `replacePending` may have a reason of at most this length, so the note always fits whole. */
+export const REPLACEABLE_REASON_MAX = REASON_MAX - REPLACE_NOTE_MAX;
+
+/** M2.5-b5c: the replacement's reason is the new reason, whole, followed by a note naming the replaced cards (at most 3 ids). */
+export function replacedReason(reason: string, ids: readonly string[]): string {
+  const shown = ids.slice(0, 3).join(", ") + (ids.length > 3 ? ", and more" : "");
+  return `${reason}${REPLACES_NOTE}${ids.length > 1 ? "s" : ""} ${shown}, now closed.`;
 }
 
 /** Design note 3: what the guarded raise checks before it inserts a purge card (`RaiseGuard.blockers`). */
@@ -958,6 +996,22 @@ export class MemoryApprovalStore implements ApprovalStore {
           if (code) return { refused: code };
         }
       }
+      // M2.5-b5c: a report card replaces its pending twin in this same serialised step, as in Postgres.
+      if (guard.replacePending) {
+        const twins = [...this.cards.values()]
+          .filter((c) => c.status === "pending" && c.projectId === (input.projectId ?? null) && c.gate === input.gate && c.action === input.action && c.target === input.target)
+          .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        // Design note 4: a retried delivery is found by its key alone, in any status (KK may have answered it since).
+        const done = guard.deliveryKey ? this.deliveries.get(guard.deliveryKey) : undefined;
+        const prior = done ? this.cards.get(done) : undefined;
+        if (prior) return { card: { ...prior }, created: false };
+        if (twins.length) {
+          const ids = twins.map((c) => c.id);
+          this.expireNow(ids, now, guard.replacePending);
+          return this.delivered(guard.deliveryKey, this.raiseNow({ ...input, reason: replacedReason(input.reason, ids) }, [], { ...audit, details: { ...audit.details, supersedes: ids } }, now));
+        }
+        return this.delivered(guard.deliveryKey, this.raiseNow(input, [], audit, now));
+      }
       return this.raiseNow(input, [], audit, now);
     }
   }
@@ -978,6 +1032,13 @@ export class MemoryApprovalStore implements ApprovalStore {
         throw e;
       }
     });
+  }
+
+  /** Design note 4: the memory twin of the `deliveryKey` recorded in the raise's audit details in Postgres. */
+  private readonly deliveries = new Map<string, string>();
+  private delivered<T extends { card: Card }>(key: string | undefined, r: T): T {
+    if (key) this.deliveries.set(key, r.card.id);
+    return r;
   }
 
   private raiseNow(input: CardInput, blocks: readonly string[], audit: AuditEntry, now: Date) {
@@ -1288,6 +1349,37 @@ export class PrismaApprovalStore implements ApprovalStore {
       // M2.5-b5b decision 1 (β3): dated by the database clock read under the lock (`at`), with no floor (decision 10).
       // M2.5-b5b-2a-2 design note 3: with `blockers`, `raiseIn` reads them after its pending-twin lock (see there).
       const blockers = guard.blockers;
+      // M2.5-b5c (DEVOS-255): a report card (the stop report) replaces its pending twin here, under the lifecycle lock and
+      // the raise's key (taken first, the order `supersede` and `raiseIn` use), in id order, so the expiry and the new
+      // card commit together or not at all. The same report (a retried delivery) is returned, never doubled.
+      if (guard.replacePending) {
+        await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${raiseKey(input)}))) AS l`;
+        // Design note 4 (Codex PR261-r3): a retried delivery is found only by its key, in the audit row of the raise
+        // that committed it, and returned in whatever status it now has. Text and dates never decide it.
+        const done: { id: string }[] = await tx.$queryRaw`
+          SELECT details->>'approvalId' AS id FROM audit_event
+          WHERE project_id = ${guard.projectId}::uuid AND action = 'approval.raised' AND details->>'deliveryKey' = ${guard.deliveryKey ?? ""}
+            AND details->>'approvalId' IS NOT NULL
+          ORDER BY occurred_at, id LIMIT 1`;
+        if (done.length) {
+          const c = await tx.approval.findUnique({ where: { id: done[0]!.id } });
+          // The key's card is gone (cards are never deleted): a fault, never a second report under the same key.
+          if (!c) throw new ApprovalError("replace-failed", 409);
+          return { card: toCard(c), created: false };
+        }
+        const twins: { id: string }[] = await tx.$queryRaw`
+          SELECT id::text AS id FROM approval
+          WHERE status = 'pending' AND project_id IS NOT DISTINCT FROM ${input.projectId ?? null}::uuid AND gate = ${input.gate}::gate
+            AND action = ${input.action} AND target = ${input.target}
+          ORDER BY id FOR UPDATE`;
+        if (twins.length) {
+          const ids = twins.map((t) => t.id);
+          const gone = await this.expireIn(tx, ids, at, guard.replacePending);
+          // Every twin was locked above, so each is still pending and is expired; anything else is a fault, rolled back.
+          if (gone.length !== ids.length) throw new ApprovalError("replace-failed", 409);
+          return this.raiseIn(tx, { ...input, reason: replacedReason(input.reason, ids) }, [], { ...a, details: { ...a.details, supersedes: ids } }, at, true);
+        }
+      }
       const r = await this.raiseIn(tx, input, [], a, at, true, blockers ? (t: any) => purgeBlockerIn(t, input, guard.projectId, at, blockers) : undefined);
       if ("refused" in r) return r;
       // Decision 21: the raised (or pending-twin) card is bound to the cycle in the transaction that commits it.
