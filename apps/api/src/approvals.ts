@@ -346,8 +346,9 @@ export class Approvals {
     if (!(guard.archivedAt instanceof Date) || Number.isNaN(guard.archivedAt.getTime())) throw new ApprovalError("invalid-input");
     if (guard.reuseSince !== undefined && (!(guard.reuseSince instanceof Date) || Number.isNaN(guard.reuseSince.getTime()))) throw new ApprovalError("invalid-input");
     if (guard.bindCycle !== undefined && !validCycle(guard.bindCycle)) throw new ApprovalError("invalid-input");
+    if (guard.blockers !== undefined && !validBlockers(guard.blockers)) throw new ApprovalError("invalid-input");
     const audit = { action: "approval.raised", summary: `Decision card: ${card.action}`, details: { gate: card.gate, blocks: 0 } };
-    const r = await this.deps.store.raiseGuarded(card, audit, { projectId: guard.projectId, archivedAt: guard.archivedAt, due: guard.due === true, ...(guard.reuseSince ? { reuseSince: guard.reuseSince } : {}), ...(guard.bindCycle !== undefined ? { bindCycle: guard.bindCycle } : {}) }, new Date(this.now()));
+    const r = await this.deps.store.raiseGuarded(card, audit, { projectId: guard.projectId, archivedAt: guard.archivedAt, due: guard.due === true, ...(guard.reuseSince ? { reuseSince: guard.reuseSince } : {}), ...(guard.bindCycle !== undefined ? { bindCycle: guard.bindCycle } : {}), ...(guard.blockers ? { blockers: guard.blockers } : {}) }, new Date(this.now()));
     if ("refused" in r) return { refused: r.refused };
     if (r.created && this.deps.notifier) {
       await this.deps.notifier
@@ -598,6 +599,96 @@ export interface RaiseGuard {
    * id, in a `provision.probe_cycle_card` audit row. A card is never bound to a cycle by comparing times.
    */
   bindCycle?: number;
+  /**
+   * M2.5-b5b-2a-2 design note 3 (Codex PR249-r5): the purge-card blockers, decided in the raise's own transaction under
+   * the lifecycle lock and after the pending-twin lock, so a decision that raced the caller's own checks has committed
+   * and is seen. Absent: no blocker is checked (the probe's own raise). See `purgeBlockerIn`.
+   */
+  blockers?: PurgeBlockers;
+}
+
+/** Design note 3: what the guarded raise checks before it inserts a purge card (`RaiseGuard.blockers`). */
+export interface PurgeBlockers {
+  /** Approvals that do not count as queued (KK's early ask: this process's approvals whose purge stopped for good). */
+  skipApprovals?: readonly string[];
+  /** The daily run's one-card-per-period rule: a rejection of this period, or `maxUnanswered` expiries in it, refuse. */
+  period?: { maxUnanswered: number };
+  /** An open card of this action on the target refuses (the daily run's stop card). */
+  stopAction?: string;
+}
+
+/**
+ * M2.5-b5b-2a-2 design note 3: the purge-card blockers, read in one statement inside the guarded raise's transaction,
+ * at `at` (the database clock read under the lifecycle lock). Each condition is the store read's own (design notes 2
+ * and 5): a queued approval is `queuedApprovals`'s (approved, the current archive's card, an unrevoked, unexpired,
+ * unspent grant), minus `skipApprovals`; the period is `periodSummary`'s from the locked row's `purge_after`; an open
+ * stop card is `stopOpen`'s. A malformed answer refuses (`blockers-unreadable`), never raises.
+ */
+export async function purgeBlockerIn(tx: any, input: CardInput, projectId: string, at: Date, b: PurgeBlockers): Promise<string | null> {
+  const mine = `a.project_id = p.id AND a.action = $2 AND a.target = $3 AND ${CURRENT_ARCHIVE_CARD_SQL}`;
+  const notUsedUp = `NOT EXISTS (SELECT 1 FROM audit_event u WHERE u.project_id = a.project_id AND u.action = 'teardown.keep_archived'
+    AND u.details -> 'usedUp' @> jsonb_build_array(a.id::text))`;
+  const rows: { queued: unknown; expired: unknown; rejected: unknown; stopped: unknown }[] = await tx.$queryRawUnsafe(
+    `SELECT
+       EXISTS (SELECT 1 FROM approval a WHERE ${mine} AND a.status = 'approved' AND NOT (a.id::text = ANY($5::text[]))
+         AND EXISTS (SELECT 1 FROM approval_grant g WHERE g.approval_id = a.id AND g.revoked_at IS NULL
+           AND g.expires_at > $4::timestamptz AND g.uses = 0 AND g.max_uses >= 1)) AS queued,
+       (SELECT count(*)::int FROM approval a WHERE ${mine} AND a.status = 'expired' AND a.created_at >= p.purge_after AND ${notUsedUp}) AS expired,
+       EXISTS (SELECT 1 FROM approval a WHERE ${mine} AND a.status = 'rejected' AND a.created_at >= p.purge_after AND ${notUsedUp}
+         AND NOT EXISTS (SELECT 1 FROM audit_event k WHERE k.project_id = a.project_id AND k.action = 'teardown.keep_archived'
+           AND k.details ->> 'approvalId' = a.id::text)) AS rejected,
+       ($6::text IS NOT NULL AND EXISTS (SELECT 1 FROM approval s WHERE s.project_id = p.id AND s.status = 'pending'
+         AND s.action = $6::text AND s.target = $3)) AS stopped
+     FROM project p WHERE p.id = $1::uuid`,
+    projectId, input.action, input.target, at, [...(b.skipApprovals ?? [])], b.stopAction ?? null);
+  const r = rows?.[0];
+  if (!r || typeof r.queued !== "boolean" || typeof r.rejected !== "boolean" || typeof r.stopped !== "boolean") return "blockers-unreadable";
+  const expired = Number(r.expired);
+  if (!Number.isSafeInteger(expired) || expired < 0) return "blockers-unreadable";
+  if (r.queued) return "purge-already-approved";
+  if (b.stopAction && r.stopped) return "purge-stopped";
+  if (b.period && r.rejected) return "period-rejected";
+  if (b.period && expired >= b.period.maxUnanswered) return "period-unanswered";
+  return null;
+}
+
+/** The memory store's mark of a card an Archive retired (teardown-sweep.ts `ARCHIVE_RETIRED_BY`, kept equal by a test). */
+export const MEMORY_ARCHIVE_RETIRED_BY = "system:teardown.archive";
+
+function validBlockers(b: unknown): b is PurgeBlockers {
+  if (!b || typeof b !== "object" || Array.isArray(b)) return false;
+  const x = b as Record<string, unknown>;
+  if (x.skipApprovals !== undefined && !(Array.isArray(x.skipApprovals) && x.skipApprovals.every((id) => typeof id === "string" && UUID.test(id)))) return false;
+  if (x.stopAction !== undefined && (typeof x.stopAction !== "string" || !x.stopAction)) return false;
+  if (x.period !== undefined) {
+    const p = x.period as Record<string, unknown> | null;
+    if (!p || typeof p !== "object" || !Number.isSafeInteger(p.maxUnanswered) || (p.maxUnanswered as number) < 1) return false;
+  }
+  return true;
+}
+
+/**
+ * Design note 3, the memory store (one clock, no grants, retirement lists or Keep rows): the same rules on its cards.
+ * `grantLive` and `periodExcluded` let a wiring supply what Postgres reads from its tables; unset, every approved card
+ * of the archive counts as queued, so a missing wiring never doubles a card.
+ */
+function memoryPurgeBlocker(cards: readonly Card[], row: GuardRow, b: PurgeBlockers, at: Date, grantLive: ((id: string, at: Date) => boolean) | null,
+  excluded: ((id: string) => { retired: boolean; usedUp: boolean; kept: boolean }) | null, stopped: boolean): string | null {
+  const archived = row?.archivedAt?.getTime();
+  if (archived === undefined) return null;
+  const ex = (id: string) => excluded?.(id) ?? { retired: false, usedUp: false, kept: false };
+  // A card an Archive retired is marked by its decider in the memory store (`ARCHIVE_RETIRED_BY` in teardown-sweep.ts).
+  const mine = cards.filter((c) => c.createdAt.getTime() >= archived && !ex(c.id).retired && c.decidedBy !== MEMORY_ARCHIVE_RETIRED_BY);
+  const skip = new Set(b.skipApprovals ?? []);
+  if (mine.some((c) => c.status === "approved" && !skip.has(c.id) && (grantLive ? grantLive(c.id, at) : true))) return "purge-already-approved";
+  if (b.stopAction && stopped) return "purge-stopped";
+  if (b.period && row?.purgeAfter) {
+    const since = row.purgeAfter.getTime();
+    const period = mine.filter((c) => c.createdAt.getTime() >= since && !ex(c.id).usedUp);
+    if (period.some((c) => c.status === "rejected" && !ex(c.id).kept)) return "period-rejected";
+    if (period.filter((c) => c.status === "expired").length >= b.period.maxUnanswered) return "period-unanswered";
+  }
+  return null;
 }
 
 /** M2.5-b5e decision 21: the audit action that binds one AT10 probe cycle to its one purge card, by id. */
@@ -778,6 +869,18 @@ export class MemoryApprovalStore implements ApprovalStore {
    */
   guardRow: ((projectId: string) => GuardRow) | null = null;
 
+  /**
+   * M2.5-b5b-2a-2 design note 3: whether an approval's grant is still unspent at `at` (the memory wiring's policy
+   * store). Unset, every approved card of the archive counts as queued, so a missing wiring never doubles a card.
+   */
+  grantLive: ((approvalId: string, at: Date) => boolean) | null = null;
+
+  /**
+   * Design note 3: ids the memory wiring's checks leave out (what Postgres reads from the retired lists and the
+   * `teardown.keep_archived` rows): `retired` for every check, `usedUp` and `kept` (a rejection) for the period.
+   */
+  periodExcluded: ((id: string) => { retired: boolean; usedUp: boolean; kept: boolean }) | null = null;
+
   /** M2.5-b5e decision 21: `<projectId>:<cycle>` → the card bound to that probe cycle (first binding wins). */
   cycleCards = new Map<string, string>();
 
@@ -842,6 +945,18 @@ export class MemoryApprovalStore implements ApprovalStore {
             && c.createdAt.getTime() < archivedAt.getTime(),
         );
         if (stale.length) this.expireNow(stale.map((c) => c.id), now, "purge-card-older-archive");
+      }
+      // M2.5-b5b-2a-2 design note 3: with no pending twin left, the blockers are read in this same serialised step.
+      if (guard.blockers) {
+        const pid = input.projectId ?? null;
+        const same = (c: Card) => c.projectId === pid && c.gate === input.gate && c.action === input.action && c.target === input.target;
+        const all = [...this.cards.values()];
+        if (!all.some((c) => same(c) && c.status === "pending")) {
+          const stop = guard.blockers.stopAction;
+          const stopped = !!stop && all.some((c) => c.projectId === pid && c.status === "pending" && c.action === stop && c.target === input.target);
+          const code = memoryPurgeBlocker(all.filter(same), this.guardRow?.(guard.projectId) ?? null, guard.blockers, now, this.grantLive, this.periodExcluded, stopped);
+          if (code) return { refused: code };
+        }
       }
       return this.raiseNow(input, [], audit, now);
     }
@@ -1171,7 +1286,10 @@ export class PrismaApprovalStore implements ApprovalStore {
         if (stale.length) await this.expireIn(tx, stale.map((s) => s.id), at, "purge-card-older-archive");
       }
       // M2.5-b5b decision 1 (β3): dated by the database clock read under the lock (`at`), with no floor (decision 10).
-      const r = await this.raiseIn(tx, input, [], a, at, true);
+      // M2.5-b5b-2a-2 design note 3: with `blockers`, `raiseIn` reads them after its pending-twin lock (see there).
+      const blockers = guard.blockers;
+      const r = await this.raiseIn(tx, input, [], a, at, true, blockers ? (t: any) => purgeBlockerIn(t, input, guard.projectId, at, blockers) : undefined);
+      if ("refused" in r) return r;
       // Decision 21: the raised (or pending-twin) card is bound to the cycle in the transaction that commits it.
       if (guard.bindCycle !== undefined) {
         // Item 10 (Codex PR245-r4): a card that cannot be bound (a pending twin from an earlier archive) rolls the whole
@@ -1192,7 +1310,9 @@ export class PrismaApprovalStore implements ApprovalStore {
    * `dbDated`: `now` is already the database clock (the guarded raise's `at`, read under the lifecycle lock). Otherwise
    * a new project purge card is dated here by the database clock (M2.5-b5b-2 decision 7, Codex PR248-r4; β3).
    */
-  private async raiseIn(tx: any, input: CardInput, blocks: readonly string[], a: AuditEntry, now: Date, dbDated = false) {
+  private async raiseIn(tx: any, input: CardInput, blocks: readonly string[], a: AuditEntry, now: Date, dbDated?: boolean): Promise<{ card: Card; created: boolean }>;
+  private async raiseIn(tx: any, input: CardInput, blocks: readonly string[], a: AuditEntry, now: Date, dbDated: boolean, precheck: ((tx: any) => Promise<string | null>) | undefined): Promise<{ card: Card; created: boolean } | { refused: string }>;
+  private async raiseIn(tx: any, input: CardInput, blocks: readonly string[], a: AuditEntry, now: Date, dbDated = false, precheck?: (tx: any) => Promise<string | null>): Promise<{ card: Card; created: boolean } | { refused: string }> {
     {
       const projectId = input.projectId ?? null;
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${raiseKey(input)}))) AS l`;
@@ -1215,6 +1335,13 @@ export class PrismaApprovalStore implements ApprovalStore {
         ORDER BY created_at, id LIMIT 1 FOR UPDATE`;
       let row = twins.length ? await tx.approval.findFirst({ where: { id: twins[0]!.id, status: "pending" } }) : null;
       const created = !row;
+      // M2.5-b5b-2a-2 design note 3: with no pending twin after its `FOR UPDATE` read (a `decide` holding it has
+      // committed, and this next statement sees its result), every blocker is read now, in this transaction. Every new
+      // purge card takes the same locks, so none can commit between this read and the insert. A refusal writes nothing.
+      if (!row && precheck) {
+        const code = await precheck(tx);
+        if (code) return { refused: code };
+      }
       const purgeCard = isProjectPurgeCard(input);
       if (!row) {
         // M2.5-b5b-2 decision 7 (β3): every purge-card date is made in Postgres, on the clock that stamps `archived_at`.

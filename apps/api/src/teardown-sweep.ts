@@ -10,6 +10,8 @@
 // Purge is reachable only through an approved card: this job never deletes without a grant from one.
 // Pure: every dependency is injected; runtime.ts wires Prisma, the approvals core and @devos/teardown.
 
+import type { PurgeBlockers } from "./approvals.js";
+
 export const PURGE_ACTION = "teardown.purge";
 /** Not a purge action (isPurgeAction would make it gate 5): a report card only. */
 export const PURGE_STOPPED_ACTION = "teardown.stop-report";
@@ -27,6 +29,9 @@ export const KEEP_PAGES = 20;
 const NO_PROJECT = "00000000-0000-0000-0000-000000000000";
 /** Decision 1: the card is raised once, then re-raised once after an unanswered one; then nothing happens. */
 export const MAX_UNANSWERED = 2;
+
+/** M2.5-b5b-2a-2 design note 3: the daily run's blockers, decided in the guarded raise's transaction. */
+const DAILY_BLOCKERS: PurgeBlockers = { skipApprovals: [], period: { maxUnanswered: MAX_UNANSWERED }, stopAction: PURGE_STOPPED_ACTION };
 /** Decision 1: a purge card unanswered for 7 days expires (then it is re-raised once). */
 export const PURGE_CARD_WINDOW_MS = 7 * 86_400_000;
 
@@ -87,7 +92,7 @@ export interface TeardownSweepDeps {
    * project's lifecycle lock and re-reads the row: only while it is still the archive `archivedAt` names and (with
    * `due`) its purge date has passed at the app clock that dates the card. A refusal writes nothing and comes back as its code.
    */
-  raiseLocked(card: ReturnType<typeof purgeCard>, guard: { archivedAt: Date; due: boolean }): Promise<{ id: string } | { refused: string }>;
+  raiseLocked(card: ReturnType<typeof purgeCard>, guard: { archivedAt: Date; due: boolean; blockers?: PurgeBlockers }): Promise<{ id: string } | { refused: string }>;
   /** `Approvals.expireCardsById`. */
   expire(ids: readonly string[], reason: string): Promise<string[]>;
   /**
@@ -483,7 +488,12 @@ export class TeardownSweepJob {
         if (!(await this.shouldRaise(p))) continue;
         const counts = await this.d.activeCounts(p.id);
         if (this.purging.has(p.id)) continue; // a purge started during the awaits above (Codex PR242-r3 (2))
-        const r = await this.d.raiseLocked(purgeCard(p, counts), { archivedAt: p.archivedAt, due: true });
+        // M2.5-b5b-2a-2 design note 3: shouldRaise is only a first filter; the raise's own transaction decides every
+        // blocker (an approval or a rejection committed since shouldRaise is seen there). No approval is skipped, as in
+        // shouldRaise (b5b-2a-1 pre-review low 1).
+        const r = await this.d.raiseLocked(purgeCard(p, counts), { archivedAt: p.archivedAt, due: true, blockers: DAILY_BLOCKERS });
+        // An unreadable blocker read fails this tick (as `period-unreadable` does), never a skip.
+        if ("refused" in r && r.refused === "blockers-unreadable") throw new Error("blockers-unreadable");
         if ("refused" in r) {
           // Purged, restored, archived again or kept archived since listDue: the locked re-read is the newer word.
           this.d.log({ level: "info", msg: "teardown-purge-card-skipped", projectId: p.id, code: r.refused });
@@ -610,9 +620,14 @@ export class TeardownSweepJob {
     const counts = await this.d.activeCounts(p.id);
     // Codex PR242-r3 (2): a tick may have started this process's purge during the awaits above; never queue on it.
     if (this.purging.has(p.id)) return { ok: false, code: "purge-already-approved" };
-    const r = await this.d.raiseLocked(purgeCard(p, counts), { archivedAt: p.archivedAt, due: false });
+    // Design note 3: an approval that commits after the checks above is seen in the raise's transaction (this process's
+    // stopped approvals skipped, the M2.5-b3 rule), so the ask never raises a second card beside it.
+    const r = await this.d.raiseLocked(purgeCard(p, counts), { archivedAt: p.archivedAt, due: false, blockers: { skipApprovals: [...this.stopped] } });
     if ("refused" in r) {
       this.d.log({ level: "info", msg: "teardown-purge-ask-refused", projectId: p.id, code: r.refused });
+      if (r.refused === "purge-already-approved") return { ok: false, code: "purge-already-approved" };
+      // A broken blocker read is an error for KK's ask (503), never "not archived".
+      if (r.refused === "blockers-unreadable") throw new Error("blockers-unreadable");
       // Design note 6(a): `clock-behind-archive` is passed on as is; it is not one of PURGE_ASK_STATUS's codes, so the
       // route answers 503 (a temporary problem, ask again later), never 409 not_archived.
       const code = r.refused === "project-not-found" || r.refused === "clock-behind-archive" ? r.refused : "not_archived";
