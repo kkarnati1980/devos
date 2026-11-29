@@ -375,7 +375,9 @@ export function buildTeardownSweep(w: {
     },
     cards: (f) => cards.list(f),
     raise: (card) => cards.raise(card),
-    raiseLocked: (card, g) => cards.raiseLocked(card, { projectId: card.projectId, archivedAt: g.archivedAt, due: g.due, ...(g.blockers ? { blockers: g.blockers } : {}) }),
+    // M2.5-b5c-1: the stop report comes through here too (`due` false, no blockers).
+    raiseLocked: (card: { projectId: string }, g: { archivedAt: Date; due: boolean; blockers?: PurgeBlockers }) =>
+      cards.raiseLocked(card, { projectId: card.projectId, archivedAt: g.archivedAt, due: g.due, ...(g.blockers ? { blockers: g.blockers } : {}) }),
     expire: (ids, reason) => cards.expire(ids, reason),
     unspentGrant: q.unspentGrant,
     // β1 (design note 6(b)): every archive decision the sweep makes about a set of cards reads the store's own choice.
