@@ -746,6 +746,7 @@ test("M2.5-b5d-3 (b5e pre-review r3 low): a cycle raise and bindProbeCycleCard r
     const adopted = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "adopted", status: "rejected", decidedAt: new Date(), decidedBy: "kk" } });
     const holder = new pg.Client({ connectionString: url });
     await holder.connect();
+    const started = [];
     try {
       // Both binds queue behind the project's lifecycle lock, so they reach it one after the other in a known order.
       await holder.query("SELECT pg_advisory_lock(hashtext('devos:provision'), hashtext($1))", [p.id]);
@@ -764,8 +765,10 @@ test("M2.5-b5d-3 (b5e pre-review r3 low): a cycle raise and bindProbeCycleCard r
       const raise = () => settle(liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, bindCycle: cycle }));
       const bind = () => settle(bindProbeCycleCard(db, p.id, cycle, adopted.id, 5000));
       const a = first === "raise" ? raise() : bind();
+      started.push(a);
       assert.equal(await waiters(1), true, `${first} waits on the lifecycle lock`);
       const b = first === "raise" ? bind() : raise();
+      started.push(b);
       assert.equal(await waiters(2), true, "both wait on the lifecycle lock");
       await holder.query("SELECT pg_advisory_unlock(hashtext('devos:provision'), hashtext($1))", [p.id]);
       const [ra, rb] = await Promise.all([a, b]);
@@ -779,10 +782,13 @@ test("M2.5-b5d-3 (b5e pre-review r3 low): a cycle raise and bindProbeCycleCard r
       assert.deepEqual([raised.id, bound], [card, card], `${first} first: both callers get the cycle's one card`);
       // The first to take the lock wins: the raise binds the card it raises; a bind first binds the adopted card, and the
       // raise then returns it without raising another.
-      if (first === "raise") assert.notEqual(card, adopted.id);
-      else assert.deepEqual([card, (await cardsOf(p.id)).length], [adopted.id, 1]);
+      const n = (await cardsOf(p.id)).length;
+      if (first === "raise") assert.deepEqual([card !== adopted.id, n], [true, 2], "the raise binds one new card");
+      else assert.deepEqual([card, n], [adopted.id, 1], "the raise returns the adopted card and raises none");
     } finally {
       await holder.end();
+      // On a failed wait check, let both callers finish before the next iteration (and the file's disconnect).
+      await Promise.allSettled(started);
     }
   }
 });
