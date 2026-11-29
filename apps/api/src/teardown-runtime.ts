@@ -10,7 +10,7 @@ import { PROVISIONER_IDENTITY } from "./provision-runtime.js";
 import { teardownResource } from "./teardown-wiring.js";
 import { KEEP_ARCHIVED_MS, TeardownSweepJob, type PurgeCardLike, type TeardownSweepDeps } from "./teardown-sweep.js";
 import { CURRENT_ARCHIVE_CARD_SQL } from "./provision-probe-purge.js";
-import { PROJECT_LOCK_SQL } from "./approvals.js";
+import { PROJECT_LOCK_SQL, type PurgeBlockers } from "./approvals.js";
 import type { ScanReportLike, TeardownActions, TeardownProjectRow, TeardownReader, TeardownServices } from "./teardown-routes.js";
 
 type Authorize = (action: string, resource: string) => Promise<"allow" | "deny" | "require_approval">;
@@ -144,7 +144,7 @@ export interface TeardownSweepCards {
   list(f: { status?: string; action: string; target?: string; limit: number }): Promise<PurgeCardLike[]>;
   raise(card: unknown): Promise<unknown>;
   /** M2.5-b5a: `Approvals.raiseGuardedCard` (the raise under the project's lifecycle lock). */
-  raiseLocked(card: unknown, guard: { projectId: string; archivedAt: Date; due: boolean }): Promise<{ id: string } | { refused: string }>;
+  raiseLocked(card: unknown, guard: { projectId: string; archivedAt: Date; due: boolean; blockers?: PurgeBlockers }): Promise<{ id: string } | { refused: string }>;
   expire(ids: readonly string[], reason: string): Promise<string[]>;
 }
 
@@ -375,7 +375,7 @@ export function buildTeardownSweep(w: {
     },
     cards: (f) => cards.list(f),
     raise: (card) => cards.raise(card),
-    raiseLocked: (card, g) => cards.raiseLocked(card, { projectId: card.projectId, archivedAt: g.archivedAt, due: g.due }),
+    raiseLocked: (card, g) => cards.raiseLocked(card, { projectId: card.projectId, archivedAt: g.archivedAt, due: g.due, ...(g.blockers ? { blockers: g.blockers } : {}) }),
     expire: (ids, reason) => cards.expire(ids, reason),
     unspentGrant: q.unspentGrant,
     // β1 (design note 6(b)): every archive decision the sweep makes about a set of cards reads the store's own choice.
