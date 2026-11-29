@@ -708,7 +708,7 @@ test("M2.5-b5c: a stop report waits on the lifecycle lock and is refused after a
     const raising = approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", { github: 1 }), stopGuard(p, archivedAt)).finally(() => { settled = true; });
     await new Promise((r) => setTimeout(r, 500));
     assert.equal(settled, false, "the stop report waits on the lock");
-    await holder.query("UPDATE project SET stage = 'active', archived_at = NULL, purge_after = NULL WHERE id = $1::uuid", [p.id]);
+    await holder.query("UPDATE project SET stage = 'live', archived_at = NULL, purge_after = NULL WHERE id = $1::uuid", [p.id]);
     await holder.query("SELECT pg_advisory_unlock(hashtext('devos:provision'), hashtext($1))", [p.id]);
     assert.deepEqual(await raising, { refused: "not_archived" });
     assert.equal((await stopsOf(p.id)).length, 0);
