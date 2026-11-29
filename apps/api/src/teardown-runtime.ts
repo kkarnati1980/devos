@@ -162,7 +162,7 @@ const KEEP_ELIGIBLE_SQL = `a.created_at >= p.purge_after AND NOT EXISTS (SELECT 
  * The teardown sweep's three production queries (M2.5-b2), split out of `buildTeardownSweep` so the Postgres test
  * (`test-db/teardown-sweep-queries.test.mjs`, DEVOS-112 follow-up) runs the exact query code against a real database.
  */
-export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived" | "keepCandidates"> {
+export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "grantUsed" | "keepArchived" | "keepCandidates"> {
   const tx = <T>(fn: (tx: any) => Promise<T>): Promise<T> => db.$transaction(fn, { timeout: timeoutMs, maxWait: timeoutMs });
   return {
     listDue: (now: Date, limit: number) =>
@@ -180,6 +180,11 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
         select: { id: true, uses: true, maxUses: true },
       }));
       return rows.find((g) => g.uses === 0 && g.maxUses >= 1)?.id ?? null;
+    },
+    // Design note 8: used at all, whatever its expiry or revocation; an unknown id is unused.
+    grantUsed: async (grantId: string) => {
+      const row: { uses: number } | null = await tx((t: any) => t.approvalGrant.findUnique({ where: { id: grantId }, select: { uses: true } }));
+      return Number(row?.uses ?? 0) >= 1;
     },
     keepArchived: (projectId: string, from: Date, to: Date, approvalId: string) =>
       tx(async (t: any) => {
@@ -380,6 +385,7 @@ export function buildTeardownSweep(w: {
       cards.raiseLocked(card, { projectId: card.projectId, archivedAt: g.archivedAt, due: g.due, ...(g.blockers ? { blockers: g.blockers } : {}), ...(g.replacePending ? { replacePending: g.replacePending } : {}), ...(g.deliveryKey ? { deliveryKey: g.deliveryKey } : {}), ...(g.stopSource ? { stopSource: g.stopSource } : {}) }),
     expire: (ids, reason) => cards.expire(ids, reason),
     unspentGrant: q.unspentGrant,
+    grantUsed: q.grantUsed,
     // β1 (design note 6(b)): every archive decision the sweep makes about a set of cards reads the store's own choice.
     periodSummary: reads.periodSummary,
     currentPending: reads.currentPending,
