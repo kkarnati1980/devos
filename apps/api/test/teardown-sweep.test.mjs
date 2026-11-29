@@ -506,12 +506,14 @@ test("decision (c): one attempt per approval: a retryable stop never re-runs on 
   await s.job.tick();
   const [c] = await s.purgeCards("pending");
   await s.approvals.approve(s.session, c.id, { confirmation: `PURGE project:${P}`, maxUses: 3, expiresInHours: 72 });
+  // Design note 11 (Codex PR265-r1): a purge approval's grant has one use, whatever the approve options say.
+  assert.ok([...s.policyStore.grants].filter((g) => g.approvalId === c.id).every((g) => g.maxUses === 1));
   await s.job.tick();
   assert.equal(s.calls.purge.length, 1);
   assert.ok(s.logs.some((l) => l.msg === "teardown-purge-unfinished" && l.code === "delete_unconfirmed"));
   s.advance(DAY);
   await s.job.tick();
-  assert.equal(s.calls.purge.length, 1, "the spent card is never run again, even with uses left");
+  assert.equal(s.calls.purge.length, 1, "the spent card is never run again");
   const fresh = await s.purgeCards("pending");
   assert.equal(fresh.length, 1, "the daily run raises a fresh card");
   mode = "leftover";
@@ -523,7 +525,7 @@ test("decision (c): one attempt per approval: a retryable stop never re-runs on 
   assert.match(stops[0].reason, /the leftover check still found resources of this project/);
 });
 
-test("pre-review 2: a non-retryable stop on a multi-use grant is never re-run", async () => {
+test("pre-review 2: a non-retryable stop is never re-run (maxUses 3 asked; design note 11 issues one use)", async () => {
   const s = setup({ purgeImpl: async () => { throw new TeardownError("provider_forbidden", false, "403"); } });
   await s.job.tick();
   const [c] = await s.purgeCards("pending");
@@ -1820,4 +1822,19 @@ test("design note 8 relies on this (b5c-2 pre-review low): the purge's policy ch
   assert.equal(grant().uses, 1);
   assert.equal(await auth("teardown.purge", `project:${P}`), "require_approval", "the losing run is refused");
   assert.equal(grant().uses, 1, "the refusal spends nothing");
+});
+
+test("design note 11 (Codex PR265-r1): a purge approval's grant has one use whatever maxUses asks, so a duplicate run in another process is refused at the policy check and spends nothing", async () => {
+  const s = setup();
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await s.approvals.approve(s.session, c.id, { confirmation: `PURGE project:${P}`, maxUses: 100, expiresInHours: 72 });
+  const grantId = await s.job.d.unspentGrant(c.id, new Date(s.now()));
+  const grant = () => [...s.policyStore.grants].find((g) => g.id === grantId);
+  assert.equal(grant().maxUses, 1);
+  // Two processes selected the grant before either used it; the project lock runs them one after the other.
+  const auth = purgeCardAuthorizer(s.engine, P, grantId, c.createdAt, async () => s.projects.get(P).archivedAt);
+  assert.equal(await auth("teardown.purge", `project:${P}`), "allow");
+  assert.equal(await auth("teardown.purge", `project:${P}`), "require_approval", "the second run deletes nothing");
+  assert.equal(grant().uses, 1);
 });

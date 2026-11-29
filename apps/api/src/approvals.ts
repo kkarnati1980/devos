@@ -489,7 +489,10 @@ export class Approvals {
       projectId: card.projectId,
       sha: options.sha ?? null,
       expiresAt: new Date(at.getTime() + hours * 3600 * 1000),
-      maxUses: options.maxUses ?? 1,
+      // M2.5-b5c-2b design note 11 (Codex PR265-r1): a purge approval is one purge run, whatever the approve options
+      // say. Its grant has exactly one use, so the policy check (which spends uses one at a time, serialised) allows at
+      // most one run of the approval across every process; a duplicate run is refused `approval_required` (design note 8).
+      maxUses: isPurgeAction(card.action) ? 1 : options.maxUses ?? 1,
     };
   }
 
