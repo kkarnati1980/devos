@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { MemoryPolicyStore, PolicyEngine } from "@devos/policy";
 import { TeardownError } from "@devos/teardown";
 import { KkSessionRegistry } from "../dist/auth.js";
-import { Approvals, MemoryApprovalStore, parseCard } from "../dist/approvals.js";
+import { Approvals, MemoryApprovalStore, MEMORY_ARCHIVE_RETIRED_BY, parseCard } from "../dist/approvals.js";
 import {
   TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, istClock, withLimit, PurgeTimeout,
   PURGE_ACTION, PURGE_STOPPED_ACTION, KEEP_ARCHIVED_MS, PURGE_TIME_LIMIT_MS, ARCHIVE_RETIRED_BY,
@@ -45,6 +45,10 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
   // β1: the ids an Archive retired (Postgres: its `teardown.archive_retired_cards` rows); only the store reads use them.
   const retired = new Set();
   const storeCalls = [];
+  // M2.5-b5b-2a-2 design note 3: the raise's own blocker checks read the same grants, retired ids and Keep rows the
+  // harness's store fakes use (Postgres reads them in the raise's transaction).
+  store.grantLive = (approvalId, at) => [...policyStore.grants].some((g) => g.approvalId === approvalId && !g.revokedAt && g.expiresAt > at && g.uses === 0);
+  store.periodExcluded = (id) => ({ retired: retired.has(id), usedUp: calls.keep.some((k) => (k.usedUp ?? []).includes(id)), kept: calls.keep.some((k) => k.approvalId === id) });
   // β3 (b5b-2 decision 6): how far the store's clock is from the job's (0: they agree); `fail` makes the read throw.
   const storeSkew = { ms: 0, fail: false };
   const purge = async (projectId, grantId, cardCreatedAt) => {
@@ -1159,4 +1163,62 @@ test("β3, design note 6(a): the early ask's first clock filter reads the store'
   const r = await s.job.askPurge(P);
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.equal((await s.purgeCards("pending")).length, 1);
+});
+
+// M2.5-b5b-2a-2 design note 3 (Codex PR249-r5): the daily run's checks are only a first filter; a decision that lands
+// between them and the guarded raise is seen in the raise's own step, so no second card is raised.
+function raceHarness(decide) {
+  const s = setup();
+  let fired = false;
+  s.hooks.beforeLockedRaise = async () => {
+    if (fired) return;
+    fired = true;
+    s.hooks.beforeLockedRaise = null;
+    // Another path (KK's early ask) raises the card after the daily run's checks, and KK decides it at once.
+    const c = await s.approvals.raiseGuardedCard({ gate: "purge", action: PURGE_ACTION, target: `project:${P}`, projectId: P, reason: "Delete project acme for good?" }, { projectId: P, archivedAt: s.projects.get(P).archivedAt, due: false });
+    await decide(s, c.id);
+  };
+  return s;
+}
+
+test("M2.5-b5b-2a-2 design note 3 (Codex PR249-r5): an approval committed after the daily run's checks gets no second card", async () => {
+  const s = raceHarness((s, id) => approve(s, id));
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 0, "no second card beside the approval");
+  assert.ok(s.logs.some((l) => l.msg === "teardown-purge-card-skipped" && l.code === "purge-already-approved"));
+});
+
+test("M2.5-b5b-2a-2 design note 3: a rejection committed after the daily run's checks gets no second card this period", async () => {
+  const s = raceHarness((s, id) => s.approvals.reject(s.session, id));
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 0, "the period's rejection holds");
+  assert.ok(s.logs.some((l) => l.msg === "teardown-purge-card-skipped" && l.code === "period-rejected"));
+});
+
+test("M2.5-b5b-2a-2 design note 3: the early ask answers purge-already-approved for an approval that lands after its checks", async () => {
+  const s = setup();
+  s.projects.get(P).purgeAfter = new Date(T0 + 10 * DAY);
+  let fired = false;
+  s.hooks.beforeLockedRaise = async () => {
+    if (fired) return;
+    fired = true;
+    s.hooks.beforeLockedRaise = null;
+    const c = await s.approvals.raiseGuardedCard({ gate: "purge", action: PURGE_ACTION, target: `project:${P}`, projectId: P, reason: "Delete project acme for good?" }, { projectId: P, archivedAt: s.projects.get(P).archivedAt, due: false });
+    await approve(s, c.id);
+  };
+  assert.deepEqual(await s.job.askPurge(P), { ok: false, code: "purge-already-approved" });
+  assert.equal((await s.purgeCards("pending")).length, 0);
+});
+
+test("M2.5-b5b-2a-2 design note 3: an unreadable blocker read fails the daily run (no skip) and KK's ask (no not_archived)", async () => {
+  const s = setup();
+  s.store.raiseGuarded = async () => ({ refused: "blockers-unreadable" });
+  await s.job.tick();
+  assert.ok(s.logs.some((l) => l.msg === "teardown-card-failed" && l.code === "purge-due"));
+  assert.ok(!s.logs.some((l) => l.msg === "teardown-purge-card-skipped"));
+  await assert.rejects(() => s.job.askPurge(P), /blockers-unreadable/);
+});
+
+test("M2.5-b5b-2a-2 design note 3: the memory store's retired mark is the sweep's", () => {
+  assert.equal(MEMORY_ARCHIVE_RETIRED_BY, ARCHIVE_RETIRED_BY);
 });

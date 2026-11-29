@@ -561,3 +561,95 @@ test("M2.5-b5b-2: the AT10 proof on real main-chain receipts: the card's own gra
     assert.equal(o.byCard, false, `a purge under a grant of an ${kind} card is never a pass`);
   }
 });
+
+// M2.5-b5b-2a-2 design note 3 (Codex PR249-r5): the blockers are decided in the raise's own transaction, after the
+// pending-twin lock, so a decision committed while the raise waits is seen and no second card is raised.
+const DAILY = { skipApprovals: [], period: { maxUnanswered: 2 }, stopAction: "teardown.stop-report" };
+async function raceDecision(decideSql) {
+  const archivedAt = new Date(Date.now() - 31 * DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() - DAY) });
+  const open = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "open", createdAt: new Date() } });
+  const holder = new pg.Client({ connectionString: url });
+  await holder.connect();
+  try {
+    // KK's decision is in flight: its transaction holds the card's row lock, as `decide` does.
+    await holder.query("BEGIN");
+    await holder.query("SELECT id FROM approval WHERE id = $1::uuid FOR UPDATE", [open.id]);
+    await decideSql(holder, open.id, p.id);
+    let settled = false;
+    const raising = approvals.raiseGuardedCard(purgeCard(p, { github: 1 }), { projectId: p.id, archivedAt, due: true, blockers: DAILY })
+      .then((v) => ({ v }), (e) => ({ e })).finally(() => { settled = true; });
+    // Pre-review low 2: the raise is shown waiting on a row lock (another backend in a Lock wait), not merely slow.
+    let waiting = false;
+    for (let i = 0; i < 50 && !waiting && !settled; i++) {
+      const w = await holder.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'");
+      waiting = w.rows[0].n > 0;
+      if (!waiting) await new Promise((r) => setTimeout(r, 100));
+    }
+    await holder.query("COMMIT");
+    const out = await raising;
+    assert.equal(waiting, true, "the raise waited on the pending twin's lock");
+    if (out.e) throw out.e;
+    return { r: out.v, p, open };
+  } finally {
+    await holder.end();
+  }
+}
+
+test("M2.5-b5b-2a-2 design note 3: an approval committed while the guarded raise waits refuses it (purge-already-approved), no second card", async () => {
+  const { r, p } = await raceDecision(async (h, id, projectId) => {
+    await h.query("INSERT INTO approval_grant (approval_id, project_id, scope_action, issued_by, expires_at) VALUES ($1::uuid, $2::uuid, 'teardown.purge', 'kk:test', now() + interval '1 day')", [id, projectId]);
+    await h.query("UPDATE approval SET status = 'approved', decided_at = now(), decided_by = 'kk', confirmation_hash = 'h' WHERE id = $1::uuid", [id]);
+  });
+  assert.deepEqual(r, { refused: "purge-already-approved" });
+  assert.equal((await cardsOf(p.id)).length, 1, "only the approved card");
+});
+
+test("M2.5-b5b-2a-2 design note 3: a rejection committed while the guarded raise waits refuses it (period-rejected); a kept one does not", async () => {
+  const { r, p, open } = await raceDecision(async (h, id) => {
+    await h.query("UPDATE approval SET status = 'rejected', decided_at = now(), decided_by = 'kk' WHERE id = $1::uuid", [id]);
+  });
+  assert.deepEqual(r, { refused: "period-rejected" });
+  assert.equal((await cardsOf(p.id)).length, 1);
+  // Once Keep archived has used that rejection (its teardown.keep_archived row names it), it blocks nothing.
+  await db.auditEvent.create({ data: { projectId: p.id, actor: "system", action: "teardown.keep_archived", summary: "kept", details: { approvalId: open.id, usedUp: [open.id] } } });
+  const c = await approvals.raiseGuardedCard(purgeCard(p, { github: 1 }), { projectId: p.id, archivedAt: p.archivedAt, due: true, blockers: DAILY });
+  assert.equal(typeof c.id, "string");
+});
+
+test("M2.5-b5b-2a-2 design note 3: spent, skipped, retired and earlier-archive approvals block nothing; an open stop card and two expiries do", async () => {
+  const archivedAt = new Date(Date.now() - 31 * DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() - DAY) });
+  const card = (data) => db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "x", decidedAt: new Date(), decidedBy: "kk", ...data } });
+  const grant = (approvalId, extra = {}) => db.approvalGrant.create({ data: { approvalId, projectId: p.id, scopeAction: "teardown.purge", issuedBy: "kk:test", expiresAt: new Date(Date.now() + DAY), ...extra } });
+  const spent = await card({ status: "approved", confirmationHash: "h", createdAt: new Date(Date.now() - 2 * DAY) });
+  await grant(spent.id, { uses: 1 });
+  const older = await card({ status: "approved", confirmationHash: "h", createdAt: new Date(archivedAt.getTime() - DAY) });
+  await grant(older.id);
+  const retiredOne = await card({ status: "approved", confirmationHash: "h", createdAt: new Date(Date.now() - 2 * DAY) });
+  await grant(retiredOne.id);
+  await db.auditEvent.create({ data: { projectId: p.id, actor: "system", action: "teardown.archive_retired_cards", summary: "retired", details: { retired: [retiredOne.id] } } });
+  const skipped = await card({ status: "approved", confirmationHash: "h", createdAt: new Date(Date.now() - 2 * DAY) });
+  await grant(skipped.id);
+  assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: true, blockers: DAILY }), { refused: "purge-already-approved" }, "the skipped one blocks the daily run");
+  assert.equal((await cardsOf(p.id)).length, 4, "a refusal writes nothing");
+  const ask = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, blockers: { skipApprovals: [skipped.id] } });
+  assert.equal(typeof ask.id, "string", "spent, skipped, retired and earlier-archive approvals block nothing");
+  await db.approval.update({ where: { id: ask.id }, data: { status: "expired", decidedAt: new Date(), decidedBy: "system:test" } });
+  const daily = { ...DAILY, skipApprovals: [skipped.id] };
+  // An open stop card refuses the daily raise.
+  const stop = await db.approval.create({ data: { projectId: p.id, gate: "decision", action: "teardown.stop-report", target: `project:${p.id}`, reason: "stopped" } });
+  assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: true, blockers: daily }), { refused: "purge-stopped" });
+  await db.approval.update({ where: { id: stop.id }, data: { status: "expired", decidedAt: new Date(), decidedBy: "system:test" } });
+  // One expiry in the period (the ask above, dated after purge_after) is under the allowance of 2; a second uses it up.
+  const one = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: true, blockers: daily });
+  assert.equal(typeof one.id, "string");
+  await db.approval.update({ where: { id: one.id }, data: { status: "expired", decidedAt: new Date(), decidedBy: "system:test" } });
+  assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: true, blockers: daily }), { refused: "period-unanswered" });
+  // A pending twin is returned as is, blockers or not (design note 3 (1)).
+  const twin = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+  const again = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: true, blockers: daily });
+  assert.equal(again.id, twin.id);
+  // Malformed blockers are refused as input.
+  await assert.rejects(() => approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: true, blockers: { period: { maxUnanswered: 0 } } }), /invalid-input/);
+});
