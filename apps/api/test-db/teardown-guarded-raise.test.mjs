@@ -717,17 +717,20 @@ test("M2.5-b5d-3: a plain purge-card raise held behind an Archive is dated at or
       if (!waiting) await new Promise((r) => setTimeout(r, 100));
     }
     assert.equal(waiting, true, "the plain raise waits on the lifecycle lock");
-    // The holder is a new Archive: it stamps archived_at by the database clock while it holds the lock.
-    // Whole ms, as a real Archive writes it (b5b decision 1). The 20 ms wait is load-bearing: it keeps the raise's
-    // whole-ms date from landing in the same millisecond, so the test cannot pass or fail on truncation alone.
+    // Codex PR268-r1: 20 ms between the moment the raise queued on the lock and the new archived_at, and 20 ms between
+    // archived_at and the unlock, so a date read before the lock is strictly earlier than archived_at and a date read
+    // after it strictly later, even in whole ms; the compare below is strict, so equality never passes.
+    await new Promise((r) => setTimeout(r, 20));
+    // The holder is a new Archive: it stamps archived_at by the database clock while it holds the lock, in whole ms
+    // as a real Archive writes it (b5b decision 1).
     await holder.query("UPDATE project SET archived_at = date_trunc('milliseconds', clock_timestamp()), purge_after = date_trunc('milliseconds', clock_timestamp()) + interval '30 days' WHERE id = $1::uuid", [p.id]);
     await new Promise((r) => setTimeout(r, 20));
     await holder.query("SELECT pg_advisory_unlock(hashtext('devos:provision'), hashtext($1))", [p.id]);
     const out = await raising;
     if (out.e) throw out.e;
-    const cmp = (await db.$queryRaw`SELECT (a.created_at >= p.archived_at) AS inside FROM approval a JOIN project p ON p.id = a.project_id
+    const cmp = (await db.$queryRaw`SELECT (a.created_at > p.archived_at) AS after FROM approval a JOIN project p ON p.id = a.project_id
       WHERE a.id = ${out.v.id}::uuid`)[0];
-    assert.equal(cmp.inside, true, "the card is dated after the lock, so it belongs to the new archive");
+    assert.equal(cmp.after, true, "the card is dated strictly after the new archived_at, so its date was read after the lock");
   } finally {
     await holder.end();
   }
