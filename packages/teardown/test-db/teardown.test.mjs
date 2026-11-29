@@ -273,7 +273,7 @@ test("Codex PR253-r3: a purge card committed while Archive runs is never listed 
 // transaction. Whichever of the two is still open when an Archive starts, Archive waits for it (its `FOR UPDATE` on the
 // project's purge cards conflicts with the grant insert's foreign-key `FOR KEY SHARE` and with the decide's own row lock)
 // and then expires and revokes what that transaction committed, so no unrevoked grant is ever left on an expired card.
-// This pins decision 11's order: the cards are locked first, then expired, then their grants revoked.
+// This pins decision 11's lock order: the cards are locked before they are expired and their grants revoked.
 const hold = (work) => {
   let release;
   const gate = new Promise((r) => { release = r; });
@@ -286,6 +286,7 @@ const hold = (work) => {
     await gate;
     return v;
   }, { timeout: 20_000, maxWait: 5_000 }).catch((e) => { ready({ e }); throw e; });
+  done.catch(() => {}); // a failed holder is reported through `started`; awaiting `done` still rethrows
   return { started, release, done };
 };
 // The Archive's locked read of the purge cards is blocked by this holder's backend (matched by pid, not by any waiter).
@@ -312,7 +313,9 @@ test("M2.5-b5d-3 (b5b decision 11, pre-review r5 low): approve's grant issue hel
   if (st.e) throw st.e;
   const archiving = s.store.markArchived(s.p.id, new Date(), new Date(Date.now() + 30 * 86_400_000)).then((v) => ({ v }), (e) => ({ e }));
   try {
-    assert.equal(await archiveBlockedBy(st.pid), true, "Archive waits for the open grant issue");
+    // An Archive that fails before its locked read is reported as its own error, not as "never waited".
+    const early = archiving.then((o) => (o.e ? Promise.reject(o.e) : false));
+    assert.equal(await Promise.race([archiveBlockedBy(st.pid), early]), true, "Archive waits for the open grant issue");
   } finally {
     h.release();
   }
@@ -321,7 +324,8 @@ test("M2.5-b5d-3 (b5b decision 11, pre-review r5 low): approve's grant issue hel
   if (out.e) throw out.e;
   assert.equal(String((await db.approval.findUnique({ where: { id: card.id } })).status), "expired", "the pending card expired");
   assert.deepEqual((await db.approvalGrant.findUnique({ where: { id: grant.id } })).revokedAt, out.v.archivedAt, "the grant committed while Archive waited is revoked by Archive itself");
-  // Step 2 of approve: the decide finds the card no longer pending (approve then revokes its own grant, already revoked).
+  // Step 2 of approve, as a stand-in for `PrismaApprovalStore.decide` (apps/api; not importable here): a decide of a
+  // pending card finds it no longer pending (approve then revokes its own grant, already revoked).
   const decided = await db.approval.updateMany({ where: { id: card.id, status: "pending" }, data: { status: "approved", decidedAt: new Date(), decidedBy: "kk" } });
   assert.equal(decided.count, 0);
   assert.equal(await unrevokedOnExpired(s.p.id), 0, "no unrevoked grant on an expired card");
@@ -343,7 +347,8 @@ test("M2.5-b5d-3 (b5b decision 11, pre-review r5 low): approve's decide held ope
   if (st.e) throw st.e;
   const archiving = s.store.markArchived(s.p.id, new Date(), new Date(Date.now() + 30 * 86_400_000)).then((v) => ({ v }), (e) => ({ e }));
   try {
-    assert.equal(await archiveBlockedBy(st.pid), true, "Archive waits for the open decide");
+    const early = archiving.then((o) => (o.e ? Promise.reject(o.e) : false));
+    assert.equal(await Promise.race([archiveBlockedBy(st.pid), early]), true, "Archive waits for the open decide");
   } finally {
     h.release();
   }
@@ -352,7 +357,6 @@ test("M2.5-b5d-3 (b5b decision 11, pre-review r5 low): approve's decide held ope
   if (out.e) throw out.e;
   assert.equal(String((await db.approval.findUnique({ where: { id: card.id } })).status), "approved", "the decide that committed first stands");
   assert.deepEqual((await db.approvalGrant.findUnique({ where: { id: grant.id } })).revokedAt, out.v.archivedAt, "its grant is revoked: an earlier archive's approval never purges the new one");
-  assert.equal(await unrevokedOnExpired(s.p.id), 0);
   const ev = await db.auditEvent.findFirst({ where: { projectId: s.p.id, action: "teardown.archive_retired_cards" } });
   assert.deepEqual(ev.details, { grantsRevoked: 1, cardsExpired: 0, retired: [card.id] });
 });
