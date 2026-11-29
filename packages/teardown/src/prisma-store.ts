@@ -67,31 +67,40 @@ export class PrismaTeardownStore extends PrismaStore implements TeardownStore {
       // Expire first, then revoke. `approve` issues its grant before it decides the card, so a card it approved before
       // the expiry has a committed grant the later revoke sees; one it decides after waits on this row lock, finds the
       // card expired, and revokes its own grant.
-      // Codex PR253-r1 (medium): the pending cards are locked first, in id order, the order every other expiry takes
+      // Codex PR253-r1 (medium): the cards are locked first, in id order, the order every other expiry takes
       // (`PrismaApprovalStore.expireIn`, the expiry pass), so Archive can never hold one card while it waits for another
-      // that an expiry already holds. The UPDATE below then only touches rows this transaction already holds.
-      await tx.$queryRaw`
+      // that an expiry already holds.
+      // Codex PR253-r3 (medium): that one locked read is also the snapshot every later statement acts on, by id. Under
+      // READ COMMITTED each statement sees new commits, so a card a plain raise inserts between two statements could be
+      // listed as retired while left pending. A card committed after this read is in none of the statements below: it
+      // keeps its status and is not listed, so "retired" always means expired (if it was pending) and revoked.
+      const held: { id: string }[] = await tx.$queryRaw`
         SELECT id::text AS id FROM approval
-        WHERE project_id = ${projectId}::uuid AND action = 'teardown.purge' AND target = ${target} AND status = 'pending'
+        WHERE project_id = ${projectId}::uuid AND action = 'teardown.purge' AND target = ${target}
         ORDER BY id FOR UPDATE`;
-      const expired: number = await tx.$executeRaw`
-        UPDATE approval SET status = 'expired', decided_at = ${at}::timestamptz, decided_by = 'system:teardown.archive', updated_at = ${at}::timestamptz
-        WHERE project_id = ${projectId}::uuid AND action = 'teardown.purge' AND target = ${target} AND status = 'pending'`;
-      const revoked: number = await tx.$executeRaw`
-        UPDATE approval_grant SET revoked_at = ${at}::timestamptz
-        WHERE revoked_at IS NULL AND approval_id IN (
-          SELECT id FROM approval WHERE project_id = ${projectId}::uuid AND action = 'teardown.purge' AND target = ${target})`;
-      // M2.5-b5b decisions 14-15 (Codex PR244-r2/r3): every earlier purge card is also retired by id, not by time: its id
-      // goes in this Archive's `retired` list (any status, each id listed once across archives). The store reads that
-      // apply design note 5 (`CURRENT_ARCHIVE_CARD_SQL`), the probe's lookups and the guarded raise's reuse exclude
-      // listed cards, so a card stamped by a clock ahead can never stand for or be reused by this archive.
-      const listed: { id: string }[] = await tx.$queryRaw`
-        SELECT a.id::text AS id FROM approval a
-        WHERE a.project_id = ${projectId}::uuid AND a.action = 'teardown.purge' AND a.target = ${target}
-          AND NOT EXISTS (SELECT 1 FROM audit_event e WHERE e.project_id = a.project_id
-            AND e.action = 'teardown.archive_retired_cards' AND e.details -> 'retired' @> jsonb_build_array(a.id::text))
-        ORDER BY a.id`;
-      const retired = listed.map((r) => r.id);
+      const ids = held.map((r) => r.id);
+      let expired = 0;
+      let revoked = 0;
+      let retired: string[] = [];
+      if (ids.length > 0) {
+        expired = await tx.$executeRaw`
+          UPDATE approval SET status = 'expired', decided_at = ${at}::timestamptz, decided_by = 'system:teardown.archive', updated_at = ${at}::timestamptz
+          WHERE id = ANY(${ids}::uuid[]) AND status = 'pending'`;
+        revoked = await tx.$executeRaw`
+          UPDATE approval_grant SET revoked_at = ${at}::timestamptz
+          WHERE revoked_at IS NULL AND approval_id = ANY(${ids}::uuid[])`;
+        // M2.5-b5b decisions 14-15 (Codex PR244-r2/r3): every earlier purge card is also retired by id, not by time: its
+        // id goes in this Archive's `retired` list (any status, each id listed once across archives). The store reads
+        // that apply design note 5 (`CURRENT_ARCHIVE_CARD_SQL`), the probe's lookups and the guarded raise's reuse
+        // exclude listed cards, so a card stamped by a clock ahead can never stand for or be reused by this archive.
+        const listed: { id: string }[] = await tx.$queryRaw`
+          SELECT a.id::text AS id FROM approval a
+          WHERE a.id = ANY(${ids}::uuid[])
+            AND NOT EXISTS (SELECT 1 FROM audit_event e WHERE e.project_id = a.project_id
+              AND e.action = 'teardown.archive_retired_cards' AND e.details -> 'retired' @> jsonb_build_array(a.id::text))
+          ORDER BY a.id`;
+        retired = listed.map((r) => r.id);
+      }
       if (revoked > 0 || expired > 0 || retired.length > 0) {
         await tx.auditEvent.create({ data: {
           actor: "system", projectId, action: "teardown.archive_retired_cards", occurredAt: at,

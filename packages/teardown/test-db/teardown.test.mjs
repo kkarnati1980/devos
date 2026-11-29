@@ -216,3 +216,35 @@ test("M2.5-b5b decision 11 (Codex PR244-r1): a new Archive retires every earlier
   assert.equal(lists.length, 2);
   assert.deepEqual(lists[1].details.retired, [fresh.id], "each id is listed once across archives");
 });
+
+test("Codex PR253-r3: a purge card committed while Archive runs is never listed as retired and left pending", async () => {
+  const s = await setup();
+  await s.provision();
+  const target = `project:${s.p.id}`;
+  const old = await db.approval.create({ data: { projectId: s.p.id, gate: "purge", action: "teardown.purge", target, reason: "old pending" } });
+  let late = null;
+  // A plain raise (no lifecycle lock) commits on its own connection right after Archive's expiry UPDATE, before the
+  // retired-id read: the window the finding names.
+  const bound = (t, k) => { const v = Reflect.get(t, k); return typeof v === "function" ? v.bind(t) : v; };
+  const tx$ = (fn, o) => db.$transaction((tx) => {
+    let first = true;
+    const wrapped = new Proxy(tx, { get(t, k) {
+      if (k !== "$executeRaw") return bound(t, k);
+      return async (...a) => {
+        const r = await t.$executeRaw(...a);
+        if (first) { first = false; late = await db.approval.create({ data: { projectId: s.p.id, gate: "purge", action: "teardown.purge", target, reason: "raised during Archive" } }); }
+        return r;
+      };
+    } });
+    return fn(wrapped);
+  }, o);
+  const tdb = new Proxy(db, { get: (t, k) => (k === "$transaction" ? tx$ : bound(t, k)) });
+  const store = new PrismaTeardownStore(tdb, { databaseUrl: url });
+  await store.markArchived(s.p.id, new Date(), new Date(Date.now() + 30 * 86_400_000));
+  assert.ok(late, "the late card was committed inside the window");
+  assert.equal(String((await db.approval.findUnique({ where: { id: old.id } })).status), "expired");
+  const ev = await db.auditEvent.findFirst({ where: { projectId: s.p.id, action: "teardown.archive_retired_cards" } });
+  assert.deepEqual(ev.details.retired, [old.id], "only the cards Archive held are listed");
+  assert.equal(ev.details.cardsExpired, 1, "nor counted in the expiry");
+  assert.equal(String((await db.approval.findUnique({ where: { id: late.id } })).status), "pending", "the late card is untouched, not half-retired");
+});
