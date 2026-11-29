@@ -94,7 +94,8 @@ test("keepArchived: moves purge_after only from the expected value, once, with o
   assert.equal(ev.length, 1);
   assert.equal(String(ev[0].actor), "system");
   assert.equal(ev[0].summary, "Kept archived another 30 days (purge card rejected)");
-  assert.deepEqual(ev[0].details, { approvalId: c.id, purgeAfter: to.toISOString() });
+  // β2 (design note 2): the keep row also lists the closed period's cards by id (here only `c`).
+  assert.deepEqual(ev[0].details, { approvalId: c.id, purgeAfter: to.toISOString(), usedUp: [c.id] });
 
   assert.equal(await q.keepArchived(p.id, from, new Date(to.getTime() + 30 * DAY), c.id), false, "a repeat from the old value is a no-op");
   assert.deepEqual(await purgeAfter(p.id), to);
