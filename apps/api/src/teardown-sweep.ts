@@ -11,6 +11,7 @@
 // Pure: every dependency is injected; runtime.ts wires Prisma, the approvals core and @devos/teardown.
 
 import type { PurgeBlockers } from "./approvals.js";
+import { randomUUID } from "node:crypto";
 import { REPLACEABLE_REASON_MAX } from "./approvals.js";
 
 export const PURGE_ACTION = "teardown.purge";
@@ -102,9 +103,10 @@ export interface TeardownSweepDeps {
   /**
    * M2.5-b5c (DEVOS-255): the stop report goes through the same guarded raise (`replacePending` set, `due` false): it is
    * written only while the row is still the archive the purge ran on, and it replaces a pending stop report in the same
-   * transaction, naming it. The wiring is the same `Approvals.raiseGuardedCard` as `raiseLocked`.
+   * transaction, naming it, unless the card raised with `deliveryKey` (this stop's key) already exists: then that card
+   * is returned (design note 4). The wiring is the same `Approvals.raiseGuardedCard` as `raiseLocked`.
    */
-  raiseLocked(card: ReturnType<typeof purgeStoppedCard>, guard: { archivedAt: Date; due: false; replacePending: string }): Promise<{ id: string } | { refused: string }>;
+  raiseLocked(card: ReturnType<typeof purgeStoppedCard>, guard: { archivedAt: Date; due: false; replacePending: string; deliveryKey: string }): Promise<{ id: string } | { refused: string }>;
   /** `Approvals.expireCardsById`. */
   expire(ids: readonly string[], reason: string): Promise<string[]>;
   /**
@@ -218,11 +220,18 @@ export function purgeStoppedCard(p: { id: string; slug: string }, code: string, 
   const why = STOP_WORDS[code] ?? "it stopped with an error it cannot retry";
   const head = `Deleting project ${slug} stopped: ${why}. The project stays archived. `;
   let reason = `${head}Still recorded (by provider): ${countsText(counts)}.`;
-  // M2.5-b5c (Codex PR261-r2): the report is raised with `replacePending`, which takes a reason short enough for the
-  // replacement note to fit whole; with very many providers the counts are summed instead (fixed words, numbers only).
+  // M2.5-b5c design note 4 (Codex PR261-r3): the report is raised with `replacePending`, which takes a reason short
+  // enough for the replacement note to fit whole. With very many providers the list is cut at a whole entry and ends
+  // "and N more providers". The cut is display only: a report's identity is its delivery key, never its text.
   if (reason.length > REPLACEABLE_REASON_MAX) {
-    const vals = Object.keys(counts).filter((p) => PROVIDER.test(p) && Number.isInteger(counts[p]) && (counts[p] ?? 0) > 0).map((p) => counts[p] as number);
-    reason = `${head}Still recorded: ${vals.reduce((a, b) => a + b, 0)} resources at ${vals.length} providers (the teardown report lists them).`;
+    const parts = countsText(counts).split(", ");
+    for (let n = parts.length - 1; n >= 0; n--) {
+      const r = `${head}Still recorded (by provider): ${parts.slice(0, n).join(", ")}${n ? ", " : ""}and ${parts.length - n} more provider${parts.length - n === 1 ? "" : "s"} (the teardown report lists them).`;
+      if (r.length <= REPLACEABLE_REASON_MAX || n === 0) {
+        reason = r;
+        break;
+      }
+    }
   }
   return {
     gate: "decision" as const,
@@ -280,7 +289,7 @@ export class TeardownSweepJob {
    * dedupes a pending twin). In memory: after a restart the daily run raises a fresh purge card instead, which still
    * needs KK's approval before anything more is deleted.
    */
-  private readonly stopsOwed = new Map<string, { p: TeardownProject; code: string }>();
+  private readonly stopsOwed = new Map<string, { p: TeardownProject; code: string; key: string }>();
   /** M2.5-b5c: the guarded refusals after which an owed stop report is dropped: the archive it is about is gone. */
   private static readonly STOP_GONE = new Set(["not_archived", "archive-changed", "project-not-found"]);
   private readonly now: () => number;
@@ -478,7 +487,8 @@ export class TeardownSweepJob {
   }
 
   private async raiseStopped(p: TeardownProject, code: string): Promise<void> {
-    this.stopsOwed.set(p.id, { p, code });
+    // Design note 4 (Codex PR261-r3): one delivery key per stop, kept for every attempt to deliver its report.
+    this.stopsOwed.set(p.id, { p, code, key: randomUUID() });
     await this.deliverStops();
   }
 
@@ -496,7 +506,7 @@ export class TeardownSweepJob {
           this.d.log({ level: "info", msg: "teardown-stop-card-skipped", projectId: o.p.id, code: "not-archived" });
           continue;
         }
-        const r = await this.d.raiseLocked(purgeStoppedCard(o.p, o.code, await this.d.activeCounts(o.p.id)), { archivedAt: o.p.archivedAt, due: false, replacePending: STOP_REPLACED_REASON });
+        const r = await this.d.raiseLocked(purgeStoppedCard(o.p, o.code, await this.d.activeCounts(o.p.id)), { archivedAt: o.p.archivedAt, due: false, replacePending: STOP_REPLACED_REASON, deliveryKey: o.key });
         if ("refused" in r) {
           if (TeardownSweepJob.STOP_GONE.has(r.refused)) {
             this.stopsOwed.delete(id);

@@ -4,7 +4,7 @@
 // only if the row is still the archive the caller read.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import pg from "pg";
 import { createDb } from "@devos/db";
 import { Approvals, PrismaApprovalStore } from "../dist/approvals.js";
@@ -695,7 +695,8 @@ test("β3, b5b-2 decision 7 (Codex PR257-r1 low): a supersede of a project purge
 // M2.5-b5c (DEVOS-255): the stop report goes through the guarded raise. It is written only while the row is still the
 // archive the purge ran on, waits on the lifecycle lock, and replaces a pending stop report in its own transaction.
 const stopsOf = (projectId, status) => db.approval.findMany({ where: { projectId, action: "teardown.stop-report", ...(status ? { status } : {}) }, orderBy: { createdAt: "asc" } });
-const stopGuard = (p, archivedAt) => ({ projectId: p.id, archivedAt, due: false, replacePending: STOP_REPLACED_REASON });
+// Design note 4 (Codex PR261-r3): each stop has its own delivery key; a retry reuses it.
+const stopGuard = (p, archivedAt, deliveryKey = randomUUID()) => ({ projectId: p.id, archivedAt, due: false, replacePending: STOP_REPLACED_REASON, deliveryKey });
 
 test("M2.5-b5c: a stop report waits on the lifecycle lock and is refused after a Restore; nothing is written", async () => {
   const archivedAt = new Date(Date.now() - 31 * DAY);
@@ -724,14 +725,16 @@ test("M2.5-b5c: a stop report waits on the lifecycle lock and is refused after a
 test("M2.5-b5c: a second stop of the same archive replaces the pending report in one transaction and names it; a retried delivery is not doubled", async () => {
   const archivedAt = new Date(Date.now() - 31 * DAY);
   const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() - DAY) });
-  const first = await approvals.raiseGuardedCard(purgeStoppedCard(p, "ownership_mismatch", { github: 1 }), stopGuard(p, archivedAt));
+  const k1 = randomUUID();
+  const k2 = randomUUID();
+  const first = await approvals.raiseGuardedCard(purgeStoppedCard(p, "ownership_mismatch", { github: 1 }), stopGuard(p, archivedAt, k1));
   assert.equal(typeof first.id, "string");
-  // The same report again (a delivery retried after an error that had committed): the pending card, not a second one.
-  const again = await approvals.raiseGuardedCard(purgeStoppedCard(p, "ownership_mismatch", { github: 1 }), stopGuard(p, archivedAt));
+  // The same delivery again (retried after an error that had committed), even with changed counts: the card it raised.
+  const again = await approvals.raiseGuardedCard(purgeStoppedCard(p, "ownership_mismatch", { github: 3 }), stopGuard(p, archivedAt, k1));
   assert.equal(again.id, first.id);
   assert.equal((await stopsOf(p.id)).length, 1);
-  // A second, different stop: the first is expired with the fixed reason, the new one names it, both in one commit.
-  const second = await approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", { github: 1 }), stopGuard(p, archivedAt));
+  // A second stop (its own key): the first is expired with the fixed reason, the new one names it, both in one commit.
+  const second = await approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", { github: 1 }), stopGuard(p, archivedAt, k2));
   assert.notEqual(second.id, first.id);
   const [old] = await db.approval.findMany({ where: { id: first.id } });
   assert.equal(old.status, "expired");
@@ -742,10 +745,28 @@ test("M2.5-b5c: a second stop of the same archive replaces the pending report in
   const raised = await db.auditEvent.findMany({ where: { projectId: p.id, action: "approval.raised" } });
   assert.deepEqual(raised.find((e) => e.details.approvalId === second.id).details.supersedes, [first.id]);
   assert.deepEqual((await stopsOf(p.id, "pending")).map((c) => c.id), [second.id], "one open report");
+  assert.equal(raised.find((e) => e.details.approvalId === second.id).details.deliveryKey, k2);
   // The replacement itself retried: still one open report.
-  const retried = await approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", { github: 1 }), stopGuard(p, archivedAt));
+  const retried = await approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", { github: 1 }), stopGuard(p, archivedAt, k2));
   assert.equal(retried.id, second.id);
+  // A late retry of the first delivery returns its closed card and leaves the newer report open.
+  const late = await approvals.raiseGuardedCard(purgeStoppedCard(p, "ownership_mismatch", { github: 1 }), stopGuard(p, archivedAt, k1));
+  assert.equal(late.id, first.id);
+  assert.equal(late.status, "expired");
   assert.equal((await stopsOf(p.id)).length, 2);
+  assert.deepEqual((await stopsOf(p.id, "pending")).map((c) => c.id), [second.id]);
+});
+
+test("M2.5-b5c design note 4 (Codex PR261-r3): a pending report with the same text but dated ahead of the archive is replaced, never returned", async () => {
+  const archivedAt = new Date(Date.now() - 31 * DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() - DAY) });
+  // A pre-β3 report raised on an app clock ahead of the database: same words, dated after this archive, no key.
+  const legacy = await db.approval.create({ data: { ...purgeStoppedCard(p, "leftover", { github: 1 }), projectId: p.id, createdAt: new Date(Date.now() + DAY) } });
+  const r = await approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", { github: 1 }), stopGuard(p, archivedAt));
+  assert.notEqual(r.id, legacy.id);
+  assert.ok(r.reason.endsWith(` It replaces the earlier report ${legacy.id}, now closed.`));
+  assert.equal((await db.approval.findUnique({ where: { id: legacy.id } })).status, "expired");
+  assert.deepEqual((await stopsOf(p.id, "pending")).map((c) => c.id), [r.id]);
 });
 
 test("M2.5-b5c: a replacement that fails rolls the expiry back: the earlier report stays pending", async () => {
@@ -758,7 +779,8 @@ test("M2.5-b5c: a replacement that fails rolls the expiry back: the earlier repo
     IF NEW.project_id = '${p.id}'::uuid THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$`);
   await db.$executeRawUnsafe(`CREATE TRIGGER ${fn} BEFORE INSERT ON approval FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
   try {
-    await assert.rejects(approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), stopGuard(p, archivedAt)));
+    // The trigger's own message: it fires only on the insert, after the expiry ran (pre-review finding 2).
+    await assert.rejects(approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), stopGuard(p, archivedAt)), /refused/);
   } finally {
     await db.$executeRawUnsafe(`DROP TRIGGER ${fn} ON approval`);
     await db.$executeRawUnsafe(`DROP FUNCTION ${fn}()`);

@@ -144,7 +144,7 @@ export interface TeardownSweepCards {
   list(f: { status?: string; action: string; target?: string; limit: number }): Promise<PurgeCardLike[]>;
   raise(card: unknown): Promise<unknown>;
   /** M2.5-b5a: `Approvals.raiseGuardedCard` (the raise under the project's lifecycle lock). */
-  raiseLocked(card: unknown, guard: { projectId: string; archivedAt: Date; due: boolean; blockers?: PurgeBlockers; replacePending?: string }): Promise<{ id: string } | { refused: string }>;
+  raiseLocked(card: unknown, guard: { projectId: string; archivedAt: Date; due: boolean; blockers?: PurgeBlockers; replacePending?: string; deliveryKey?: string }): Promise<{ id: string } | { refused: string }>;
   expire(ids: readonly string[], reason: string): Promise<string[]>;
 }
 
@@ -375,8 +375,8 @@ export function buildTeardownSweep(w: {
     },
     cards: (f) => cards.list(f),
     raise: (card) => cards.raise(card),
-    raiseLocked: (card: { projectId: string }, g: { archivedAt: Date; due: boolean; blockers?: PurgeBlockers; replacePending?: string }) =>
-      cards.raiseLocked(card, { projectId: card.projectId, archivedAt: g.archivedAt, due: g.due, ...(g.blockers ? { blockers: g.blockers } : {}), ...(g.replacePending ? { replacePending: g.replacePending } : {}) }),
+    raiseLocked: (card: { projectId: string }, g: { archivedAt: Date; due: boolean; blockers?: PurgeBlockers; replacePending?: string; deliveryKey?: string }) =>
+      cards.raiseLocked(card, { projectId: card.projectId, archivedAt: g.archivedAt, due: g.due, ...(g.blockers ? { blockers: g.blockers } : {}), ...(g.replacePending ? { replacePending: g.replacePending } : {}), ...(g.deliveryKey ? { deliveryKey: g.deliveryKey } : {}) }),
     expire: (ids, reason) => cards.expire(ids, reason),
     unspentGrant: q.unspentGrant,
     // β1 (design note 6(b)): every archive decision the sweep makes about a set of cards reads the store's own choice.

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { MemoryPolicyStore, PolicyEngine } from "@devos/policy";
 import { TeardownError } from "@devos/teardown";
 import { KkSessionRegistry } from "../dist/auth.js";
-import { Approvals, MemoryApprovalStore, MEMORY_ARCHIVE_RETIRED_BY, parseCard, replacedReason, sameReport, REASON_MAX, REPLACEABLE_REASON_MAX } from "../dist/approvals.js";
+import { Approvals, MemoryApprovalStore, MEMORY_ARCHIVE_RETIRED_BY, parseCard, replacedReason, REASON_MAX, REPLACEABLE_REASON_MAX } from "../dist/approvals.js";
 import {
   TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, istClock, withLimit, PurgeTimeout,
   PURGE_ACTION, PURGE_STOPPED_ACTION, KEEP_ARCHIVED_MS, PURGE_TIME_LIMIT_MS, ARCHIVE_RETIRED_BY, STOP_REPLACED_REASON,
@@ -74,11 +74,14 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
       return approvals.raiseCard(c);
     },
     raiseLocked: async (c, g) => {
-      if (hooks.beforeLockedRaise) await hooks.beforeLockedRaise(c);
+      if (hooks.beforeLockedRaise) await hooks.beforeLockedRaise(c, g);
       const refused = hooks.refuseLocked?.(c);
       if (refused) return { refused };
       if (failRaise.n > 0) { failRaise.n--; throw new Error("db blip"); }
-      return approvals.raiseGuardedCard(c, { projectId: c.projectId, ...g });
+      const r = await approvals.raiseGuardedCard(c, { projectId: c.projectId, ...g });
+      // A raise that committed, then failed on the way back (the reply was lost).
+      if (hooks.afterLockedRaise) hooks.afterLockedRaise(c, r);
+      return r;
     },
     expire: (ids, reason) => approvals.expireCardsById(ids, reason),
     ...(periodSummary ? { periodSummary: (id, since) => periodSummary(store, id, since) } : {}),
@@ -627,8 +630,9 @@ test("M2.5-b5c pre-review low 3: the runtime wiring passes replacePending (and t
   });
   assert.ok(!("off" in job), JSON.stringify(job.off));
   const archivedAt = new Date(T0);
-  await job.d.raiseLocked(purgeStoppedCard({ id: P, slug: "acme" }, "leftover", {}), { archivedAt, due: false, replacePending: STOP_REPLACED_REASON });
-  assert.deepEqual(seen.pop(), { projectId: P, archivedAt, due: false, replacePending: STOP_REPLACED_REASON });
+  const deliveryKey = "11111111-2222-4333-8444-555555555555";
+  await job.d.raiseLocked(purgeStoppedCard({ id: P, slug: "acme" }, "leftover", {}), { archivedAt, due: false, replacePending: STOP_REPLACED_REASON, deliveryKey });
+  assert.deepEqual(seen.pop(), { projectId: P, archivedAt, due: false, replacePending: STOP_REPLACED_REASON, deliveryKey });
   await job.d.raiseLocked(purgeCard({ id: P, slug: "acme" }, {}), { archivedAt, due: true });
   assert.deepEqual(seen.pop(), { projectId: P, archivedAt, due: true }, "a purge card never carries it");
 });
@@ -1309,76 +1313,119 @@ test("M2.5-b5c decision 2: a second stop of the same archive replaces the open r
   assert.ok(s.store.audit.some((a) => a.action === "approval.raised" && a.details.supersedes?.length === 1 && a.details.supersedes[0] === first.id));
 });
 
-test("M2.5-b5c decision 3: a report delivered again with the same text is the open card, never a second one", async () => {
+test("M2.5-b5c design note 4 (Codex PR261-r3): a delivery retried with its key is the card it raised, in any status; text never decides", async () => {
   const s = setup();
   const p = s.projects.get(P);
-  const guard = { projectId: P, archivedAt: p.archivedAt, due: false, replacePending: STOP_REPLACED_REASON };
-  const a = await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", { github: 1 }), guard);
-  const b = await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", { github: 1 }), guard);
-  assert.equal(b.id, a.id);
-  // A replacement retried: its own text carries the note, and it is still the same report.
-  const c = await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "scan-error", { github: 1 }), guard);
-  const d = await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "scan-error", { github: 1 }), guard);
-  assert.equal(d.id, c.id);
-  assert.equal((await stopCards(s)).length, 2);
+  const k1 = "11111111-2222-4333-8444-555555555555";
+  const k2 = "21111111-2222-4333-8444-555555555555";
+  const k3 = "31111111-2222-4333-8444-555555555555";
+  const guard = (deliveryKey) => ({ projectId: P, archivedAt: p.archivedAt, due: false, replacePending: STOP_REPLACED_REASON, deliveryKey });
+  const a = await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", { github: 1 }), guard(k1));
+  const a2 = await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", { github: 1 }), guard(k1));
+  assert.equal(a2.id, a.id, "the same delivery retried");
+  // A retry whose counts changed in between is still the same delivery: one card, never a replacement.
+  const a3 = await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", { github: 2 }), guard(k1));
+  assert.equal(a3.id, a.id);
+  // r3 finding 2: a new stop with exactly the same text is a new report (a new key) and replaces the open one.
+  const b = await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", { github: 1 }), guard(k2));
+  assert.notEqual(b.id, a.id);
+  assert.ok(b.reason.endsWith(` It replaces the earlier report ${a.id}, now closed.`));
+  assert.equal(s.store.cards.get(a.id).status, "expired");
+  // A late retry of the first delivery returns its own (now closed) card; it never replaces the newer report.
+  const late = await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", { github: 1 }), guard(k1));
+  assert.equal(late.id, a.id);
+  assert.equal(late.status, "expired");
+  assert.equal(s.store.cards.get(b.id).status, "pending");
   assert.equal((await stopCards(s, "pending")).length, 1);
-  // Pre-review low 1: the same text from an earlier archive is replaced, never handed back as this archive's report.
+  // r3 finding 1: a pending report with matching text but no matching key (an earlier archive's, or a legacy one dated
+  // ahead of the archive) is replaced and named, never handed back.
   s.advance(DAY);
   p.archivedAt = new Date(s.now() - 60_000);
   p.purgeAfter = new Date(s.now() + 29 * DAY);
-  const e = await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "scan-error", { github: 1 }), { ...guard, archivedAt: p.archivedAt });
-  assert.notEqual(e.id, c.id);
-  assert.ok(e.reason.endsWith(` It replaces the earlier report ${c.id}, now closed.`));
-  assert.equal(s.store.cards.get(c.id).status, "expired");
+  s.store.cards.get(b.id).createdAt = new Date(s.now() + DAY);
+  const c = await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", { github: 1 }), { ...guard(k3), archivedAt: p.archivedAt });
+  assert.notEqual(c.id, b.id);
+  assert.ok(c.reason.includes(` It replaces the earlier report ${b.id}, now closed.`));
+  assert.equal(s.store.cards.get(b.id).status, "expired");
+  assert.ok(s.store.audit.some((x) => x.action === "approval.raised" && x.details.deliveryKey === k3));
 });
 
-test("Codex PR261-r1/r2: a replacement's reason is never cut; a retry matches exactly, and a change anywhere is a new report", async () => {
+test("M2.5-b5c: the job keeps one delivery key per stop across retries (a committed raise whose reply was lost is not doubled), and a new stop gets a new key", async () => {
+  const keys = [];
+  let code = "ownership_mismatch";
+  const s = setup({ purgeImpl: async () => { throw new TeardownError(code, false, "x"); } });
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await approve(s, c.id);
+  s.hooks.beforeLockedRaise = (card, g) => { if (card.action === PURGE_STOPPED_ACTION) keys.push(g.deliveryKey); };
+  // Attempt 1 is refused before anything is written; attempt 2 commits but its reply is lost; attempt 3 succeeds.
+  let refuse = 1;
+  s.hooks.refuseLocked = (card) => (card.action === PURGE_STOPPED_ACTION && refuse-- > 0 ? "clock-behind-archive" : null);
+  let lose = 1;
+  s.hooks.afterLockedRaise = (card) => { if (card.action === PURGE_STOPPED_ACTION && lose-- > 0) throw new Error("reply lost"); };
+  await s.job.tick();
+  for (let i = 0; i < 2; i++) { s.advance(5 * 60_000); await s.job.tick(); }
+  assert.equal(keys.length, 3, "three attempts");
+  assert.match(keys[0], /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.equal(new Set(keys).size, 1, "one key for every attempt of one stop");
+  assert.equal((await stopCards(s)).length, 1, "the lost reply's card is the report; none doubled");
+  const [first] = await stopCards(s, "pending");
+  // A second stop gets a new key and replaces the open report.
+  const ask = await s.job.askPurge(P);
+  assert.equal(ask.ok, true);
+  code = "provider_forbidden";
+  await approve(s, ask.approvalId);
+  await s.job.tick();
+  assert.equal(keys.length, 4);
+  assert.notEqual(keys[3], keys[0], "a new stop, a new key");
+  const open = await stopCards(s, "pending");
+  assert.equal(open.length, 1);
+  assert.notEqual(open[0].id, first.id);
+});
+
+test("Codex PR261-r1/r2: a replacement's reason is never cut; the stop card always fits, its list cut at a whole entry", async () => {
   const s = setup();
   const p = s.projects.get(P);
-  const guard = { projectId: P, archivedAt: p.archivedAt, due: false, replacePending: STOP_REPLACED_REASON };
+  let n = 0;
+  const guard = () => ({ projectId: P, archivedAt: p.archivedAt, due: false, replacePending: STOP_REPLACED_REASON, deliveryKey: `${String(++n).padStart(8, "0")}-2222-4333-8444-555555555555` });
   const card = (r) => ({ ...purgeStoppedCard(p, "leftover", {}), reason: r });
   const max = REPLACEABLE_REASON_MAX;
-  const a = await s.approvals.raiseGuardedCard(card("a".repeat(max)), guard);
-  const b = await s.approvals.raiseGuardedCard(card("b".repeat(max)), guard);
+  const a = await s.approvals.raiseGuardedCard(card("a".repeat(max)), guard());
+  const b = await s.approvals.raiseGuardedCard(card("b".repeat(max)), guard());
   assert.notEqual(b.id, a.id);
   assert.ok(b.reason.startsWith("b".repeat(max)) && b.reason.length <= REASON_MAX, "whole, never cut");
-  assert.equal((await s.approvals.raiseGuardedCard(card("b".repeat(max)), guard)).id, b.id, "the same report retried");
-  // r2: a change only at the end is a different report and replaces it.
-  const c = await s.approvals.raiseGuardedCard(card("b".repeat(max - 1) + "c"), guard);
-  assert.notEqual(c.id, b.id);
-  assert.equal((await stopCards(s, "pending")).length, 1);
   // A reason too long for the note to fit whole is refused, never cut.
-  await assert.rejects(s.approvals.raiseGuardedCard(card("d".repeat(max + 1)), guard), /invalid-input/);
-  // The stop card itself always fits: with very many providers the counts are summed.
+  await assert.rejects(s.approvals.raiseGuardedCard(card("d".repeat(max + 1)), guard()), /invalid-input/);
   const many = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`provider_${String(i).padStart(30, "0")}`, 2]));
   const big = purgeStoppedCard(p, "leftover", many);
   assert.ok(big.reason.length <= max);
-  assert.match(big.reason, /Still recorded: 120 resources at 60 providers \(the teardown report lists them\)\.$/);
+  assert.match(big.reason, /Still recorded \(by provider\): provider_0+: 2, .*, and \d+ more providers \(the teardown report lists them\)\.$/);
+  const shown = (big.reason.match(/provider_\d+: 2/g) ?? []).length;
+  const more = Number(big.reason.match(/and (\d+) more providers/)[1]);
+  assert.equal(shown + more, 60);
+  assert.ok(purgeStoppedCard(p, "leftover", { github: 1 }).reason.endsWith("Still recorded (by provider): GitHub: 1."), "short lists are whole");
 });
 
-test("M2.5-b5c decision 4: replacePending is for report cards only, with a valid reason; the note stays within REASON_MAX", async () => {
+test("M2.5-b5c decision 4: replacePending is for report cards only, with a valid reason and delivery key; the note stays within REASON_MAX", async () => {
   const s = setup();
   const p = s.projects.get(P);
-  const base = { projectId: P, archivedAt: p.archivedAt, due: false };
+  const key = "11111111-2222-4333-8444-555555555555";
+  const base = { projectId: P, archivedAt: p.archivedAt, due: false, deliveryKey: key };
   await assert.rejects(s.approvals.raiseGuardedCard(purgeCard(p, {}), { ...base, replacePending: STOP_REPLACED_REASON }), /invalid-input/);
   // Pre-review low 2: no gate-5 purge action either (any `isPurgeAction`, e.g. a probe purge).
   await assert.rejects(s.approvals.raiseGuardedCard({ ...purgeStoppedCard(p, "leftover", {}), action: "provision.probe.purge" }, { ...base, replacePending: STOP_REPLACED_REASON }), /invalid-input/);
   await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), { ...base, replacePending: "" }), /invalid-input/);
   await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), { ...base, replacePending: "a\nb" }), /invalid-input/);
   await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), { ...base, replacePending: STOP_REPLACED_REASON, blockers: {} }), /invalid-input/);
+  // Design note 4: the key is required with replacePending, must be a uuid, and never comes alone.
+  await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), { ...base, deliveryKey: undefined, replacePending: STOP_REPLACED_REASON }), /invalid-input/);
+  await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), { ...base, deliveryKey: "retry-1", replacePending: STOP_REPLACED_REASON }), /invalid-input/);
+  await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), base), /invalid-input/);
   const ids = ["a", "b", "c", "d"].map((x) => `${x.repeat(8)}-2222-4333-8444-555555555555`);
   const long = replacedReason("x".repeat(REPLACEABLE_REASON_MAX), ids);
   assert.ok(long.length <= REASON_MAX && long.startsWith("x".repeat(REPLACEABLE_REASON_MAX)));
   assert.ok(long.endsWith(`reports ${ids.slice(0, 3).join(", ")}, and more, now closed.`));
   assert.equal(replacedReason("Stopped.", [ids[0]]), `Stopped. It replaces the earlier report ${ids[0]}, now closed.`);
-  // Codex PR261-r1: a replacement whose reason was cut to fit is still the same report when retried with the same input.
-  const twin = { reason: long, consequence: null, createdAt: new Date(T0) };
-  const x = "x".repeat(REPLACEABLE_REASON_MAX);
-  assert.equal(sameReport(twin, { reason: x, consequence: null }, new Date(T0 - 1)), true);
-  assert.equal(sameReport(twin, { reason: "y" + x.slice(1), consequence: null }, new Date(T0 - 1)), false);
-  assert.equal(sameReport(twin, { reason: x.slice(1) + "y", consequence: null }, new Date(T0 - 1)), false, "a change at the end (Codex PR261-r2)");
-  assert.equal(sameReport(twin, { reason: x.slice(0, -1), consequence: null }, new Date(T0 - 1)), false, "a prefix is not the report");
-  assert.equal(sameReport(twin, { reason: x, consequence: null }, new Date(T0 + 1)), false, "an earlier archive's twin");
 });
 
 test("M2.5-b5c decision 5: a refusal that is not about the archive keeps the report owed for the next tick", async () => {
