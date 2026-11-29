@@ -20,6 +20,9 @@ const mk = async (data) => {
 };
 const card = (projectId) =>
   db.approval.create({ data: { projectId, gate: "purge", action: "teardown.purge", target: `project:${projectId}`, reason: "test purge card" } });
+/** β1: a purge card KK rejected, raised at `createdAt`. */
+const rejected = (projectId, createdAt) =>
+  db.approval.create({ data: { projectId, gate: "purge", action: "teardown.purge", target: `project:${projectId}`, reason: "test purge card", status: "rejected", decidedAt: createdAt, createdAt } });
 const grant = (approvalId, projectId, data) =>
   db.approvalGrant.create({ data: { approvalId, projectId, scopeAction: "teardown.purge", issuedBy: "kk:test", expiresAt: new Date(Date.now() + DAY), ...data } });
 
@@ -80,7 +83,8 @@ test("keepArchived: moves purge_after only from the expected value, once, with o
   const from = new Date(Date.UTC(2030, 5, 1));
   const to = new Date(from.getTime() + 30 * DAY);
   const p = await mk({ stage: "archived", archivedAt: new Date(from.getTime() - 30 * DAY), purgeAfter: from });
-  const c = await card(p.id);
+  // β1: the card is a rejection of this archive (raised at purge_after, after archived_at).
+  const c = await rejected(p.id, from);
   const audit = () => db.auditEvent.findMany({ where: { projectId: p.id, action: "teardown.keep_archived" } });
   const purgeAfter = async (id) => (await db.project.findUnique({ where: { id }, select: { purgeAfter: true } })).purgeAfter;
 
@@ -101,9 +105,31 @@ test("keepArchived: moves purge_after only from the expected value, once, with o
   assert.deepEqual(await purgeAfter(restored.id), from);
 });
 
+test("β1 (pre-review low 1 of #254): keepArchived moves nothing on a retired rejection, one from before the archive, or a card that is not rejected", async () => {
+  const from = new Date(Date.UTC(2030, 7, 1));
+  const to = new Date(from.getTime() + 30 * DAY);
+  const archivedAt = new Date(from.getTime() - 30 * DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: from });
+  const purgeAfter = async () => (await db.project.findUnique({ where: { id: p.id }, select: { purgeAfter: true } })).purgeAfter;
+  // Retired by an Archive (its `teardown.archive_retired_cards` row), though dated inside the period.
+  const old = await rejected(p.id, new Date(from.getTime() + 1000));
+  await db.auditEvent.create({ data: { actor: "system", action: "teardown.archive_retired_cards", summary: "test", projectId: p.id, details: { retired: [old.id] } } });
+  assert.equal(await q.keepArchived(p.id, from, to, old.id), false, "a retired rejection never moves purge_after");
+  const before = await rejected(p.id, new Date(archivedAt.getTime() - 1));
+  assert.equal(await q.keepArchived(p.id, from, to, before.id), false, "a rejection raised before this archive never moves it");
+  const open = await card(p.id);
+  assert.equal(await q.keepArchived(p.id, from, to, open.id), false, "a card that is not rejected never moves it");
+  assert.deepEqual(await purgeAfter(), from);
+  assert.equal((await db.auditEvent.findMany({ where: { projectId: p.id, action: "teardown.keep_archived" } })).length, 0, "and writes no audit row");
+  const good = await rejected(p.id, new Date(from.getTime() + 2000));
+  assert.equal(await q.keepArchived(p.id, from, to, good.id), true, "this archive's rejection still moves it");
+  assert.deepEqual(await purgeAfter(), to);
+});
+
 test("keepArchived: a failed audit insert rolls the purge_after move back", async () => {
   const from = new Date(Date.UTC(2031, 0, 1));
   const p = await mk({ stage: "archived", archivedAt: from, purgeAfter: from });
+  const c = await rejected(p.id, from);
   // The audit insert is made to fail inside the same real transaction: the transaction client is wrapped so that
   // only auditEvent.create throws, after the real project update has run.
   const failing = {
@@ -111,7 +137,7 @@ test("keepArchived: a failed audit insert rolls the purge_after move back", asyn
       db.$transaction((t) => fn(new Proxy(t, { get: (o, k) => (k === "auditEvent" ? { create: async () => { throw new Error("audit down"); } } : o[k]) })), opts),
   };
   const qf = teardownSweepQueries(failing, 5000);
-  await assert.rejects(qf.keepArchived(p.id, from, new Date(from.getTime() + 30 * DAY), "x"), /audit down/);
+  await assert.rejects(qf.keepArchived(p.id, from, new Date(from.getTime() + 30 * DAY), c.id), /audit down/);
   const row = await db.project.findUnique({ where: { id: p.id }, select: { purgeAfter: true } });
   assert.deepEqual(row.purgeAfter, from, "the update is rolled back with the failed audit insert");
   assert.equal((await db.auditEvent.findMany({ where: { projectId: p.id, action: "teardown.keep_archived" } })).length, 0);

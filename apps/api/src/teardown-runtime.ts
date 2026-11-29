@@ -147,6 +147,8 @@ export interface TeardownSweepCards {
   expire(ids: readonly string[], reason: string): Promise<string[]>;
 }
 
+/** A purge card of its own project, on that project's target, joined as `approval a` / `project p`. */
+const PURGE_CARD_OF_P = `a.action = 'teardown.purge' AND a.target = 'project:' || p.id::text`;
 /**
  * The teardown sweep's three production queries (M2.5-b2), split out of `buildTeardownSweep` so the Postgres test
  * (`test-db/teardown-sweep-queries.test.mjs`, DEVOS-112 follow-up) runs the exact query code against a real database.
@@ -172,8 +174,17 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
     },
     keepArchived: (projectId: string, from: Date, to: Date, approvalId: string) =>
       tx(async (t: any) => {
-        const r = await t.project.updateMany({ where: { id: projectId, stage: "archived", purgeAfter: from }, data: { purgeAfter: to } });
-        if (r.count !== 1) return false;
+        // β1 (pre-review low 1 of #254, design note 5): the rejected card must be this project's purge card of its
+        // current archive, decided in this statement (`CURRENT_ARCHIVE_CARD_SQL`): a rejection an Archive retired, or
+        // one raised before this archive, never moves `purge_after`, however its `created_at` sorts. Moving the
+        // candidate choice into the store (`keepCandidates`, `usedUp`) is β2.
+        const n: number = await t.$executeRawUnsafe(
+          `UPDATE project p SET purge_after = $3::timestamptz, updated_at = $5::timestamptz
+            WHERE p.id = $1::uuid AND p.stage = 'archived' AND p.purge_after = $2::timestamptz
+              AND EXISTS (SELECT 1 FROM approval a WHERE a.id = $4::uuid AND a.project_id = p.id AND a.status = 'rejected'
+                AND ${PURGE_CARD_OF_P} AND ${CURRENT_ARCHIVE_CARD_SQL})`,
+          projectId, from, to, approvalId, new Date());
+        if (n !== 1) return false;
         await t.auditEvent.create({ data: { actor: "system", action: "teardown.keep_archived", summary: "Kept archived another 30 days (purge card rejected)", projectId, details: { approvalId, purgeAfter: to.toISOString() } } });
         return true;
       }),
@@ -188,8 +199,6 @@ const cardRows = (rows: any[]): PurgeCardLike[] => rows.map((r) => {
     || typeof r.projectId !== "string" || !(r.createdAt instanceof Date) || !(r.decidedAt === null || r.decidedAt instanceof Date)) throw new Error("cards-unreadable");
   return { id: r.id, status: r.status, action: r.action, target: r.target, projectId: r.projectId, createdAt: r.createdAt, decidedAt: r.decidedAt };
 });
-/** A purge card of its own project, on that project's target, joined as `approval a` / `project p`. */
-const PURGE_CARD_OF_P = `a.action = 'teardown.purge' AND a.target = 'project:' || p.id::text`;
 /** An unspent grant of card `a` at `$n` (the same test as `unspentGrant`). */
 const unspentGrantSql = (n: number) => `EXISTS (SELECT 1 FROM approval_grant g WHERE g.approval_id = a.id AND g.revoked_at IS NULL
   AND g.expires_at > $${n}::timestamptz AND g.uses = 0 AND g.max_uses >= 1)`;
@@ -211,9 +220,9 @@ export interface TeardownCardReads {
 }
 
 /**
- * The reads above, on Postgres. Part β wires them into the sweep (docs/modules/M2.5.md, design note 5 and the split).
- * Codex PR253-r4: `periodSummary` is wired already, for the daily run's unanswered count only (same app clock; it only
- * leaves out retired ids and drops the page); the others are called only by `test-db/teardown-card-reads.test.mjs`.
+ * The reads above, on Postgres. β1 wires all of them but `storeNow` into the sweep (`buildTeardownSweep`, docs/modules/M2.5.md
+ * "β1"); dates stay on the app clock until β3, so each read chooses the same cards the page would, minus retired ids
+ * and without the page. `storeNow` is wired with the clock cut-over (β3).
  */
 export function teardownCardReads(db: any, timeoutMs: number): TeardownCardReads {
   const tx = <T>(fn: (tx: any) => Promise<T>): Promise<T> => db.$transaction(fn, { timeout: timeoutMs, maxWait: timeoutMs });
@@ -322,7 +331,12 @@ export function buildTeardownSweep(w: {
     raiseLocked: (card, g) => cards.raiseLocked(card, { projectId: card.projectId, archivedAt: g.archivedAt, due: g.due }),
     expire: (ids, reason) => cards.expire(ids, reason),
     unspentGrant: q.unspentGrant,
+    // β1 (design note 6(b)): every archive decision the sweep makes about a set of cards reads the store's own choice.
     periodSummary: reads.periodSummary,
+    currentPending: reads.currentPending,
+    queuedApprovals: reads.queuedApprovals,
+    approvedCandidates: reads.approvedCandidates,
+    pendingToClose: reads.pendingToClose,
     purge: async (projectId, grantId, cardCreatedAt) => {
       const wiring = await teardownWiring(pm, td, { gh, cf, store, db: w.db, projectId, owner: cfg.owner, timeoutMs: w.timeoutMs, linear: w.linear ?? null });
       const authorize = purgeCardAuthorizer(w.policy, projectId, grantId, cardCreatedAt, async () => (await store.project(projectId))?.archivedAt ?? null);

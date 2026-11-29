@@ -26,7 +26,7 @@ const purgeRule = {
   roles: [], environments: [], effect: "require_approval", constraints: {}, enabled: true,
 };
 
-function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule], periodSummary } = {}) {
+function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule], periodSummary, storeReads = false } = {}) {
     const failDue = { n: 0 };
   const failRaise = { n: 0 };
   let now = T0;
@@ -42,6 +42,9 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
   store.guardRow = (id) => (projects.has(id) ? { ...projects.get(id) } : null);
   const hooks = { beforeLockedRaise: null };
   const logs = [];
+  // β1: the ids an Archive retired (Postgres: its `teardown.archive_retired_cards` rows); only the store reads use them.
+  const retired = new Set();
+  const storeCalls = [];
   const purge = async (projectId, grantId, cardCreatedAt) => {
     calls.purge.push({ projectId, grantId });
     // The real purge checks `teardown.purge` once before any provider call (M2.5-a1), with the production authorizer.
@@ -71,6 +74,7 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
     },
     expire: (ids, reason) => approvals.expireCardsById(ids, reason),
     ...(periodSummary ? { periodSummary: (id, since) => periodSummary(store, id, since) } : {}),
+    ...(storeReads ? memoryStoreReads(store, projects, policyStore, retired, (id) => storeCalls.push(id)) : {}),
     unspentGrant: async (approvalId, at) => {
       return [...policyStore.grants].find((g) => g.approvalId === approvalId && !g.revokedAt && g.expiresAt > at && g.uses === 0)?.id ?? null;
     },
@@ -78,6 +82,9 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
     keepArchived: async (id, from, to, approvalId) => {
       const p = projects.get(id);
       if (!p || p.stage !== "archived" || p.purgeAfter?.getTime() !== from.getTime()) return false;
+      // β1: as in Postgres, only a rejection of the current archive (not retired, raised at or after archived_at).
+      const c = store.cards.get(approvalId);
+      if (!c || c.status !== "rejected" || retired.has(approvalId) || c.createdAt.getTime() < p.archivedAt.getTime()) return false;
       p.purgeAfter = to;
       calls.keep.push({ id, to, approvalId });
       return true;
@@ -88,7 +95,42 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
   });
   const session = kk.mint("kk@example.com");
   const purgeCards = (status) => approvals.store.list({ action: PURGE_ACTION, limit: 50, ...(status ? { status } : {}) });
-  return { hooks, failDue, failRaise, job, approvals, store, engine, policyStore, projects, counts, calls, logs, session, purgeCards, advance: (ms) => (now += ms), now: () => now };
+  return { retired, storeCalls, hooks, failDue, failRaise, job, approvals, store, engine, policyStore, projects, counts, calls, logs, session, purgeCards, advance: (ms) => (now += ms), now: () => now };
+}
+
+/**
+ * β1: the Postgres wiring's four store reads (`teardownCardReads`), on the memory store, by the same conditions: a purge
+ * card on its own project's target, of the current archive (raised at or after `archived_at`, project archived, not in
+ * an Archive's `retired` list), no page. `periodSummary` comes with them (current archive, retired ids left out).
+ */
+function memoryStoreReads(store, projects, policyStore, retired, note) {
+  const own = (c) => c.action === PURGE_ACTION && c.projectId && c.target === `project:${c.projectId}`;
+  const current = (c) => {
+    const p = projects.get(c.projectId);
+    return own(c) && p?.stage === "archived" && p.archivedAt && c.createdAt.getTime() >= p.archivedAt.getTime() && !retired.has(c.id);
+  };
+  const unspent = (id, at) => [...policyStore.grants].some((g) => g.approvalId === id && !g.revokedAt && g.expiresAt > at && g.uses === 0);
+  const all = () => [...store.cards.values()];
+  return {
+    currentPending: async (id) => { note("currentPending"); return all().filter((c) => c.projectId === id && c.status === "pending" && current(c)); },
+    queuedApprovals: async (id, at) => { note("queuedApprovals"); return all().filter((c) => c.projectId === id && c.status === "approved" && current(c) && unspent(c.id, at)).map((c) => c.id); },
+    approvedCandidates: async (at, skip, limit) => {
+      note("approvedCandidates");
+      return all().filter((c) => c.status === "approved" && current(c) && unspent(c.id, at) && !skip.includes(c.id))
+        .sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
+    },
+    pendingToClose: async (cutoff, limit) => {
+      note("pendingToClose");
+      return all().filter((c) => c.status === "pending" && own(c)
+        && ((projects.has(c.projectId) && projects.get(c.projectId).stage !== "archived") || c.createdAt <= cutoff))
+        .sort((a, b) => a.createdAt - b.createdAt).slice(0, limit);
+    },
+    periodSummary: async (id, since) => {
+      note("periodSummary");
+      const period = all().filter((c) => c.projectId === id && current(c) && c.createdAt.getTime() >= since.getTime());
+      return { expired: period.filter((c) => c.status === "expired").length, rejected: period.some((c) => c.status === "rejected") };
+    },
+  };
 }
 
 const approve = (s, id) => s.approvals.approve(s.session, id, { confirmation: `PURGE project:${P}` });
@@ -240,6 +282,74 @@ test("Codex PR253-r4 (pre-review low): an unreadable period count raises no card
   fail = false;
   await s.job.tick();
   assert.equal((await s.purgeCards("pending")).length, 1, "the next tick raises the card");
+});
+
+test("β1 (Codex PR252-r5): an earlier archive's pending card does not block the daily card; the guarded raise expires it", async () => {
+  for (const storeReads of [false, true]) {
+    const s = setup({ storeReads });
+    // A recent archive, so the earlier archive's card is under 7 days old and the close pass leaves it alone.
+    Object.assign(s.projects.get(P), { archivedAt: new Date(T0 - 2 * DAY), purgeAfter: new Date(T0 - 3_600_000) });
+    const legacy = await s.approvals.raiseCard(purgeCard({ id: P, slug: "acme" }, {}));
+    // Raised before this archive (an upgrade left it pending): not this archive's card.
+    s.store.cards.get(legacy.id).createdAt = new Date(T0 - 3 * DAY);
+    const expiries = [];
+    const expire = s.job.d.expire;
+    s.job.d.expire = (ids, reason) => { expiries.push(reason); return expire(ids, reason); };
+    await s.job.tick();
+    const closed = await s.store.get(legacy.id);
+    assert.equal(closed.status, "expired", `the earlier archive's card is closed (storeReads=${storeReads})`);
+    assert.deepEqual(expiries, [], "not by the close pass or the sweep: by the guarded raise, under the lock");
+    const pending = await s.purgeCards("pending");
+    assert.equal(pending.length, 1, `this archive's daily card is raised (storeReads=${storeReads})`);
+    assert.ok(pending[0].createdAt.getTime() >= s.projects.get(P).archivedAt.getTime());
+    if (storeReads) assert.ok(s.storeCalls.includes("currentPending"));
+  }
+});
+
+test("β1 (pre-review low 1 of #254): a retired rejection dated inside the period never blocks the daily card", async () => {
+  const s = setup({ storeReads: true });
+  const old = await s.approvals.raiseCard(purgeCard({ id: P, slug: "acme" }, {}));
+  // An earlier archive's card KK rejected; Archive listed it as retired. Its `created_at` (an app clock that ran ahead)
+  // puts it inside the new period, and a retired rejection keeps `decided_by = kk`.
+  Object.assign(s.store.cards.get(old.id), { status: "rejected", decidedBy: "kk@example.com", decidedAt: new Date(T0 - 32 * DAY), createdAt: new Date(T0 - DAY / 2) });
+  s.retired.add(old.id);
+  await s.job.tick();
+  assert.equal(s.calls.keep.length, 0, "the retired rejection does not move purge_after");
+  assert.equal((await s.purgeCards("pending")).length, 1, "the daily card is raised");
+  assert.ok(s.storeCalls.includes("periodSummary"));
+});
+
+test("β1 (pre-review low 2 of #254): 60 retired approved cards dated ahead never hide a queued approval from the early ask or the daily run", async () => {
+  const s = setup({ storeReads: true });
+  s.projects.get(P).purgeAfter = new Date(T0 + 10 * DAY);
+  const ask = await s.job.askPurge(P);
+  assert.equal(ask.ok, true);
+  await approve(s, ask.approvalId);
+  for (let i = 0; i < 60; i++) {
+    const c = await s.approvals.raiseCard({ ...purgeCard({ id: P, slug: "acme" }, {}), reason: `older ${i}` });
+    Object.assign(s.store.cards.get(c.id), { status: "approved", decidedBy: "kk@example.com", decidedAt: new Date(T0 - 40 * DAY), createdAt: new Date(T0 + 400 * DAY + i) });
+    s.retired.add(c.id);
+  }
+  const again = await s.job.askPurge(P);
+  assert.deepEqual(again, { ok: false, code: "purge-already-approved" }, "the queued approval is found though 60 retired cards sort ahead of it");
+  assert.equal((await s.purgeCards("pending")).length, 0, "no second card");
+  // The daily run, once the period is due, does not raise one either while the approval is queued.
+  s.projects.get(P).purgeAfter = new Date(T0 - DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 0, "the daily run raises no second card");
+  assert.ok(s.storeCalls.includes("queuedApprovals"));
+});
+
+test("β1: the executor and the close pass read only the store's chosen cards", async () => {
+  const s = setup({ storeReads: true });
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await approve(s, c.id);
+  s.advance(5 * 60_000);
+  await s.job.tick();
+  assert.equal(s.calls.purge.length, 1, "the approved card purges once");
+  assert.ok(s.storeCalls.includes("approvedCandidates"));
+  assert.ok(s.storeCalls.includes("pendingToClose"));
 });
 
 test("decision (d): Restore closes the pending card; a card approved before Restore never purges", async () => {
@@ -423,7 +533,7 @@ test("pre-review 6: the production queries: an unspent grant only, and Keep arch
   const seen = [];
   const tx = {
     approvalGrant: { findMany: async (q) => { seen.push(["grant", q]); return [{ id: "g1", uses: 0, maxUses: 1 }]; } },
-    project: { updateMany: async (q) => { seen.push(["update", q]); return { count: 1 }; } },
+    $executeRawUnsafe: async (sql, ...params) => { seen.push(["update", { sql, params }]); return 1; },
     auditEvent: { create: async (q) => { seen.push(["audit", q]); return {}; } },
   };
   const db = { $transaction: async (fn, o) => { seen.push(["tx", o]); return fn(tx); } };
@@ -441,7 +551,14 @@ test("pre-review 6: the production queries: an unspent grant only, and Keep arch
   assert.deepEqual(g.where, { approvalId: "a1", revokedAt: null, expiresAt: { gt: now }, uses: 0 });
   const from = new Date(T0), to = new Date(T0 + KEEP_ARCHIVED_MS);
   assert.equal(await job.d.keepArchived(P, from, to, "a1"), true);
-  assert.deepEqual(seen.find((x) => x[0] === "update")[1], { where: { id: P, stage: "archived", purgeAfter: from }, data: { purgeAfter: to } });
+  const u = seen.find((x) => x[0] === "update")[1];
+  assert.deepEqual(u.params.slice(0, 4), [P, from, to, "a1"]);
+  // Still conditional on the row (archived, purge_after still `from`); β1 adds the card's own archive (not retired).
+  assert.match(u.sql, /p\.id = \$1::uuid AND p\.stage = 'archived' AND p\.purge_after = \$2::timestamptz/);
+  assert.match(u.sql, /SET purge_after = \$3::timestamptz/);
+  assert.match(u.sql, /a\.id = \$4::uuid AND a\.project_id = p\.id AND a\.status = 'rejected'/);
+  assert.match(u.sql, /a\.created_at >= p\.archived_at/);
+  assert.match(u.sql, /teardown\.archive_retired_cards/);
   const audit = seen.find((x) => x[0] === "audit")[1].data;
   assert.equal(audit.action, "teardown.keep_archived");
   assert.equal(audit.details.approvalId, "a1");
@@ -521,8 +638,8 @@ test("Codex PR181-r1: a due project whose card could not be raised is retried on
 
 
 // DEVOS-246 (M2.5-b3, decision 2): KK's early ask raises the same gate-5 card; nothing is deleted until it is approved.
-const early = () => {
-  const s = setup();
+const early = (opts = {}) => {
+  const s = setup(opts);
   const p = s.projects.get(P);
   p.archivedAt = new Date(T0 - 2 * DAY);
   p.purgeAfter = new Date(T0 + 28 * DAY);
@@ -571,29 +688,32 @@ test("M2.5-b3: a rejected early card leaves purge_after as is and does not use u
 });
 
 test("M2.5-b3: unknown and not-archived projects are refused; a pending card from an earlier archive is closed, never linked", async () => {
-  const s = early();
-  assert.deepEqual(await s.job.askPurge(Q), { ok: false, code: "project-not-found" });
-  s.projects.get(P).stage = "building";
-  assert.deepEqual(await s.job.askPurge(P), { ok: false, code: "not_archived" });
-  assert.equal(await s.job.pendingCard(s.projects.get(P)), null);
-  assert.equal((await s.purgeCards()).length, 0);
-  // A card raised in an earlier archive, then Restore and Archive again before the job's next tick.
-  s.projects.get(P).stage = "archived";
-  const old = await s.job.askPurge(P);
-  s.advance(60_000);
-  s.projects.get(P).archivedAt = new Date(s.now());
-  assert.equal(await s.job.pendingCard(s.projects.get(P)), null, "an old archive's card is not linked");
-  const r = await s.job.askPurge(P);
-  assert.equal(r.raised, true);
-  assert.notEqual(r.approvalId, old.approvalId);
-  assert.equal((await s.store.get(old.approvalId)).status, "expired");
-  assert.equal(await s.job.pendingCard(s.projects.get(P)), r.approvalId);
+  // β1 (re-review nit): `pendingCard` and the ask on both wirings.
+  for (const storeReads of [false, true]) {
+    const s = early({ storeReads });
+    assert.deepEqual(await s.job.askPurge(Q), { ok: false, code: "project-not-found" });
+    s.projects.get(P).stage = "building";
+    assert.deepEqual(await s.job.askPurge(P), { ok: false, code: "not_archived" });
+    assert.equal(await s.job.pendingCard(s.projects.get(P)), null);
+    assert.equal((await s.purgeCards()).length, 0);
+    // A card raised in an earlier archive, then Restore and Archive again before the job's next tick.
+    s.projects.get(P).stage = "archived";
+    const old = await s.job.askPurge(P);
+    s.advance(60_000);
+    s.projects.get(P).archivedAt = new Date(s.now());
+    assert.equal(await s.job.pendingCard(s.projects.get(P)), null, "an old archive's card is not linked");
+    const r = await s.job.askPurge(P);
+    assert.equal(r.raised, true);
+    assert.notEqual(r.approvalId, old.approvalId);
+    assert.equal((await s.store.get(old.approvalId)).status, "expired");
+    assert.equal(await s.job.pendingCard(s.projects.get(P)), r.approvalId);
+  }
 });
 
 // Pre-review (M2.5-b3) 1 and 2: the ask after a stopped, waiting or still-running approved purge. The grant stays
 // unspent here (a stop before the policy check spent it), which is the case that could dead-end KK's ask.
-function askHarness(purgeImpl) {
-  const now = T0;
+function askHarness(purgeImpl, { store = false, holdQueued = null } = {}) {
+  let now = T0;
   const p = { id: P, slug: "acme", stage: "archived", archivedAt: new Date(T0 - 2 * DAY), purgeAfter: new Date(T0 + 28 * DAY) };
   const approved = { id: "33333333-2222-4333-8444-555555555555", status: "approved", action: PURGE_ACTION, target: `project:${P}`, projectId: P, createdAt: new Date(T0 - DAY), decidedAt: new Date(T0 - DAY) };
   const cards = [approved];
@@ -618,39 +738,78 @@ function askHarness(purgeImpl) {
     },
     expire: async () => [],
     unspentGrant: async () => "g1",
+    // β1: the store wiring's reads over the same cards (every grant here is unspent; no card is retired).
+    ...(store ? {
+      currentPending: async (id) => cards.filter((c) => c.projectId === id && c.status === "pending" && c.createdAt >= p.archivedAt),
+      queuedApprovals: async (id) => {
+        const ids = cards.filter((c) => c.projectId === id && c.status === "approved" && c.createdAt >= p.archivedAt).map((c) => c.id);
+        if (holdQueued) await holdQueued();
+        return ids;
+      },
+      approvedCandidates: async (_at, skip, limit) => cards.filter((c) => c.status === "approved" && c.createdAt >= p.archivedAt && !skip.includes(c.id)).slice(0, limit),
+      pendingToClose: async () => [],
+      periodSummary: async () => ({ expired: 0, rejected: false }),
+    } : {}),
     purge: purgeImpl,
     keepArchived: async () => false,
     log: () => {},
     now: () => now,
     purgeTimeoutMs: 5,
   });
-  return { job, raised };
+  return { job, raised, advance: (ms) => (now += ms) };
 }
 
 test("pre-review 1 (M2.5-b3): after an approved purge stopped for good, the early ask raises a new card", async () => {
-  const h = askHarness(async () => { throw new TeardownError("policy_denied", false, "denied"); });
-  assert.deepEqual(await h.job.askPurge(P), { ok: false, code: "purge-already-approved" }, "before the job ran it, the approval is queued");
-  await h.job.tick();
-  const r = await h.job.askPurge(P);
-  assert.equal(r.ok, true);
-  assert.equal(r.raised, true);
-  assert.equal(h.raised.length, 1);
+  // β1: on the page wiring and on the store wiring (`currentPending`, `queuedApprovals`).
+  for (const store of [false, true]) {
+    const h = askHarness(async () => { throw new TeardownError("policy_denied", false, "denied"); }, { store });
+    assert.deepEqual(await h.job.askPurge(P), { ok: false, code: "purge-already-approved" }, "before the job ran it, the approval is queued");
+    await h.job.tick();
+    const r = await h.job.askPurge(P);
+    assert.equal(r.ok, true);
+    assert.equal(r.raised, true);
+    assert.equal(h.raised.length, 1);
+  }
 });
 
 test("pre-review 1 (M2.5-b3): a retryable stop with the grant unspent answers purge-waits-for-daily-run", async () => {
-  const h = askHarness(async () => { throw new TeardownError("provider_error", true, "blip"); });
-  await h.job.tick();
-  assert.deepEqual(await h.job.askPurge(P), { ok: false, code: "purge-waits-for-daily-run" });
-  assert.equal(h.raised.length, 0);
+  // β1: on the page wiring and on the store wiring (`currentPending`, `queuedApprovals`).
+  for (const store of [false, true]) {
+    const h = askHarness(async () => { throw new TeardownError("provider_error", true, "blip"); }, { store });
+    await h.job.tick();
+    assert.deepEqual(await h.job.askPurge(P), { ok: false, code: "purge-waits-for-daily-run" });
+    assert.equal(h.raised.length, 0);
+  }
 });
 
 test("pre-review 2 (M2.5-b3): while a purge runs past its 10-minute limit, the ask raises no second card", async () => {
-  let finish;
-  const h = askHarness(() => new Promise((resolve) => { finish = resolve; }));
+  // β1: on the page wiring and on the store wiring (`currentPending`, `queuedApprovals`).
+  for (const store of [false, true]) {
+    let finish;
+    const h = askHarness(() => new Promise((resolve) => { finish = resolve; }), { store });
+    await h.job.tick();
+    assert.deepEqual(await h.job.askPurge(P), { ok: false, code: "purge-already-approved" });
+    finish({ purged: true, report: { hits: [], errors: [] } });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.raised.length, 0);
+  }
+});
+
+test("β1 (design note 4, Codex PR252-r2): the store's queued ids are classified only after the read; a daily run that clears the wait in between answers purge-already-approved", async () => {
+  let calls = 0;
+  let release;
+  const held = new Promise((r) => { release = r; });
+  // First purge: a retryable failure before any write (the approval waits for the daily run); the retry then runs on.
+  const h = askHarness(async () => { if (calls++ === 0) throw new TeardownError("provider_error", true, "blip"); return new Promise(() => {}); },
+    { store: true, holdQueued: () => (calls === 1 ? held : undefined) });
   await h.job.tick();
-  assert.deepEqual(await h.job.askPurge(P), { ok: false, code: "purge-already-approved" });
-  finish({ purged: true, report: { hits: [], errors: [] } });
+  const asking = h.job.askPurge(P);
   await new Promise((r) => setImmediate(r));
+  h.advance(DAY);
+  await h.job.tick();
+  assert.equal(calls, 2, "the daily run cleared the wait and ran the approval again");
+  release();
+  assert.deepEqual(await asking, { ok: false, code: "purge-already-approved" }, "not purge-waits-for-daily-run: the wait was read after the store answered");
   assert.equal(h.raised.length, 0);
 });
 
