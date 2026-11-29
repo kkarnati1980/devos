@@ -1019,7 +1019,7 @@ export class MemoryApprovalStore implements ApprovalStore {
         const mine = guard.stopSource ? this.cards.get(guard.stopSource) : undefined;
         if (!mine || mine.projectId !== guard.projectId) throw new ApprovalError("replace-failed", 409);
         const same = (c: Card | undefined) => !!c && c.projectId === (input.projectId ?? null) && c.gate === input.gate && c.action === input.action && c.target === input.target;
-        if ([...this.sources].some(([cid, sid]) => same(this.cards.get(cid)) && this.newerSource(sid, mine))) return { refused: "stop-superseded" };
+        if ([...this.sources].some(([cid, sid]) => same(this.cards.get(cid)) && this.newerSource(sid, mine, this.cards.get(cid)?.status === "pending"))) return { refused: "stop-superseded" };
         if (twins.length) {
           const ids = twins.map((c) => c.id);
           this.expireNow(ids, now, guard.replacePending);
@@ -1062,11 +1062,14 @@ export class MemoryApprovalStore implements ApprovalStore {
    * Design notes 6–7: is the source `sid` newer than `mine`, by insert order (the memory twin of Postgres's `seq`; a Map
    * keeps insertion order), never by a clock? No recorded source, or one of another project, is older.
    */
-  private newerSource(sid: string | undefined, mine: Card): boolean {
+  private newerSource(sid: string | undefined, mine: Card, pending: boolean): boolean {
     const s = sid ? this.cards.get(sid) : undefined;
     if (!s || s.projectId !== mine.projectId) return false;
     const order = [...this.cards.keys()];
-    return order.indexOf(s.id) >= order.indexOf(mine.id); // Codex PR263-r2: the same source is not newer, but it wins
+    const a = order.indexOf(s.id);
+    const b = order.indexOf(mine.id);
+    // Codex PR263-r2: the same source is not newer, but its report wins while pending (Codex PR264-r1).
+    return a > b || (a === b && pending);
   }
 
   private raiseNow(input: CardInput, blocks: readonly string[], audit: AuditEntry, now: Date) {
@@ -1412,6 +1415,8 @@ export class PrismaApprovalStore implements ApprovalStore {
         // step back. Purge cards of a project are inserted under its lifecycle lock, so their seq order is their order.
         // Codex PR263-r2: a report already raised for the same source wins too (`>=`). One approval stops once per
         // process; a second process's run of the same approval (it lost the race for the grant) is not a newer cause.
+        // Codex PR264-r1: a same-source report wins only while it is pending (as main dedupes); once KK has closed it,
+        // a later delivery of that source is raised, so a closed duplicate never hides the real cause for good.
         const newer: { n: number }[] = await tx.$queryRaw`
           SELECT count(*)::int AS n FROM audit_event e
           JOIN approval c ON c.id = (e.details->>'approvalId')::uuid
@@ -1420,7 +1425,7 @@ export class PrismaApprovalStore implements ApprovalStore {
           WHERE e.project_id = ${guard.projectId}::uuid AND e.action = 'approval.raised' AND e.details ? 'stopSource'
             AND c.project_id IS NOT DISTINCT FROM ${input.projectId ?? null}::uuid AND c.gate = ${input.gate}::gate
             AND c.action = ${input.action} AND c.target = ${input.target}
-            AND s.seq >= m.seq`;
+            AND (s.seq > m.seq OR (s.seq = m.seq AND c.status = 'pending'))`;
         if ((newer[0]?.n ?? 0) > 0) return { refused: "stop-superseded" };
         if (twins.length) {
           const ids = twins.map((t) => t.id);

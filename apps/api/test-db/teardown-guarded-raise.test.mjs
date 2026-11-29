@@ -818,6 +818,11 @@ test("M2.5-b5c design notes 6–7 (Codex PR261-r5, PR263-r1): stops are ordered 
   assert.deepEqual(await approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), await stopGuard(p, archivedAt, randomUUID(), newer)), { refused: "stop-superseded" });
   assert.equal(await db.auditEvent.count({ where: { projectId: p.id } }), audits2, "nothing written");
   assert.equal((await stopsOf(p.id, "pending")).length, 0);
+  // Codex PR264-r1: a same-source report wins only while pending; after KK closed it, the same source's later delivery
+  // (the real cause, delayed behind a duplicate run's report) is raised.
+  const again = await approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), await stopGuard(p, archivedAt, randomUUID(), newest));
+  assert.ok(again.id && again.id !== m.id);
+  assert.deepEqual((await stopsOf(p.id, "pending")).map((c) => c.id), [again.id]);
 });
 
 test("M2.5-b5c: a replacement that fails rolls the expiry back: the earlier report stays pending", async () => {

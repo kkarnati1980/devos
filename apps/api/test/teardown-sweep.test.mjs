@@ -1495,6 +1495,12 @@ test("M2.5-b5c design note 6 (Codex PR261-r5): stops are ordered by their source
   assert.deepEqual(await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), g("61111111-2222-4333-8444-555555555555", newer)), { refused: "stop-superseded" });
   assert.equal(s.store.audit.length, before, "nothing written");
   assert.equal((await stopCards(s, "pending")).length, 0);
+  // Codex PR264-r1: a same-source report wins only while pending. Once KK closed it, a later delivery of the same source
+  // (the real cause, delayed behind a duplicate run's report) is raised.
+  const again = await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "scan-error", {}), g("91111111-2222-4333-8444-555555555555", newest));
+  assert.ok(again.id && again.id !== m.id, "raised after the same-source report was closed");
+  assert.deepEqual((await stopCards(s, "pending")).map((c) => c.id), [again.id]);
+  await s.approvals.reject(s.session, again.id);
   // An unknown source, or another project's card, is a fault, never a report.
   await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), g("41111111-2222-4333-8444-555555555555", "99999999-0000-4000-8000-000000000000")), /replace-failed/);
   const other = stopSource(s, s.now() + DAY);
