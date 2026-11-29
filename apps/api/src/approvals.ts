@@ -1066,7 +1066,7 @@ export class MemoryApprovalStore implements ApprovalStore {
     const s = sid ? this.cards.get(sid) : undefined;
     if (!s || s.projectId !== mine.projectId) return false;
     const order = [...this.cards.keys()];
-    return order.indexOf(s.id) > order.indexOf(mine.id);
+    return order.indexOf(s.id) >= order.indexOf(mine.id); // Codex PR263-r2: the same source is not newer, but it wins
   }
 
   private raiseNow(input: CardInput, blocks: readonly string[], audit: AuditEntry, now: Date) {
@@ -1410,6 +1410,8 @@ export class PrismaApprovalStore implements ApprovalStore {
         // Every recorded source is a uuid validated at the raise, so the cast is safe and uses the primary key.
         // Design note 7 (Codex PR263-r1): "newer" is the source's insert order (`seq`, a sequence), never a clock, which can
         // step back. Purge cards of a project are inserted under its lifecycle lock, so their seq order is their order.
+        // Codex PR263-r2: a report already raised for the same source wins too (`>=`). One approval stops once per
+        // process; a second process's run of the same approval (it lost the race for the grant) is not a newer cause.
         const newer: { n: number }[] = await tx.$queryRaw`
           SELECT count(*)::int AS n FROM audit_event e
           JOIN approval c ON c.id = (e.details->>'approvalId')::uuid
@@ -1418,7 +1420,7 @@ export class PrismaApprovalStore implements ApprovalStore {
           WHERE e.project_id = ${guard.projectId}::uuid AND e.action = 'approval.raised' AND e.details ? 'stopSource'
             AND c.project_id IS NOT DISTINCT FROM ${input.projectId ?? null}::uuid AND c.gate = ${input.gate}::gate
             AND c.action = ${input.action} AND c.target = ${input.target}
-            AND s.seq > m.seq`;
+            AND s.seq >= m.seq`;
         if ((newer[0]?.n ?? 0) > 0) return { refused: "stop-superseded" };
         if (twins.length) {
           const ids = twins.map((t) => t.id);

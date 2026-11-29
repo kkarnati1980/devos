@@ -799,7 +799,12 @@ test("M2.5-b5c design notes 6–7 (Codex PR261-r5, PR263-r1): stops are ordered 
   assert.equal(await db.approval.count({ where: { projectId: p.id } }), cards);
   assert.deepEqual((await stopsOf(p.id, "pending")).map((c) => c.id), [n.id], "the newer report stays open");
   // (b) A stop whose source is newer than the open report's replaces it.
-  const m = await approvals.raiseGuardedCard(purgeStoppedCard(p, "scan-error", {}), await stopGuard(p, archivedAt));
+  const newest = await mkSource(p);
+  const m = await approvals.raiseGuardedCard(purgeStoppedCard(p, "scan-error", {}), await stopGuard(p, archivedAt, randomUUID(), newest));
+  // Codex PR263-r2: a second process's stop of the same approval (another key, the same source) is refused.
+  const dupAudits = await db.auditEvent.count({ where: { projectId: p.id } });
+  assert.deepEqual(await approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), await stopGuard(p, archivedAt, randomUUID(), newest)), { refused: "stop-superseded" });
+  assert.equal(await db.auditEvent.count({ where: { projectId: p.id } }), dupAudits, "nothing written");
   assert.ok(m.reason.endsWith(` It replaces the earlier report ${n.id}, now closed.`));
   assert.deepEqual((await stopsOf(p.id, "pending")).map((c) => c.id), [m.id]);
   // An unknown source, or another project's card, is a fault, never a report.

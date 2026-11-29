@@ -1477,6 +1477,12 @@ test("M2.5-b5c design note 6 (Codex PR261-r5): stops are ordered by their source
   assert.ok(m.reason.endsWith(` It replaces the earlier report ${n.id}, now closed.`));
   assert.deepEqual((await stopCards(s, "pending")).map((c) => c.id), [m.id]);
   assert.ok(s.store.audit.some((x) => x.action === "approval.raised" && x.details.deliveryKey === "31111111-2222-4333-8444-555555555555" && x.details.stopSource === newest));
+  // Codex PR263-r2: a second process's stop of the same approval (another key, the same source) never replaces the
+  // first report of that source: refused, nothing written.
+  const dup = s.store.audit.length;
+  assert.deepEqual(await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), g("71111111-2222-4333-8444-555555555555", newest)), { refused: "stop-superseded" });
+  assert.equal(s.store.audit.length, dup);
+  assert.deepEqual((await stopCards(s, "pending")).map((c) => c.id), [m.id]);
   // A report already raised for a newer stop wins in any status: KK rejected it, then an older delivery arrives.
   await s.approvals.reject(s.session, m.id);
   assert.equal(s.store.cards.get(m.id).status, "rejected");
