@@ -496,6 +496,8 @@ export class TeardownSweepJob {
    */
   async pendingCard(p: TeardownProject): Promise<string | null> {
     if (p.stage !== "archived") return null;
+    // β1 (pre-review nit): the store wiring names the current archive's card from its own read, no page.
+    if (this.d.currentPending) return (await this.d.currentPending(p.id)).find((c) => c.projectId === p.id && c.status === "pending")?.id ?? null;
     const pending = await this.d.cards({ status: "pending", action: PURGE_ACTION, target: target(p.id), limit: CARD_PAGE });
     return pending.find((c) => c.projectId === p.id && raisedThisArchive(c, p))?.id ?? null;
   }
