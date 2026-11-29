@@ -666,7 +666,12 @@ test("β3, b5b-2 decision 7 (Codex PR257-r1 low): a supersede of a project purge
     const swapping = approvals.supersedeCard(old.id, purgeCard(p, { github: 1 }), "purge-card-superseded").then((v) => ({ v }), (e) => ({ e }));
     let waiting = false;
     for (let i = 0; i < 50 && !waiting; i++) {
-      const w = await holder.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' AND wait_event = 'advisory'");
+      // b5d (Codex PR260-r1 low): the waiter is matched to this project's lifecycle-lock key (an ungranted advisory
+      // request on (hashtext('devos:provision'), hashtext(project id))), not to any advisory waiter.
+      const w = await holder.query(`SELECT count(*)::int AS n FROM pg_locks l
+        WHERE l.locktype = 'advisory' AND NOT l.granted AND l.pid <> pg_backend_pid()
+          AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND l.classid = hashtext('devos:provision')::oid AND l.objid = hashtext($1)::oid AND l.objsubid = 2`, [p.id]);
       waiting = w.rows[0].n > 0;
       if (!waiting) await new Promise((r) => setTimeout(r, 100));
     }
