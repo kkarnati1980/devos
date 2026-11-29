@@ -142,3 +142,39 @@ test("keepArchived: a failed audit insert rolls the purge_after move back", asyn
   assert.deepEqual(row.purgeAfter, from, "the update is rolled back with the failed audit insert");
   assert.equal((await db.auditEvent.findMany({ where: { projectId: p.id, action: "teardown.keep_archived" } })).length, 0);
 });
+
+test("β2 (design note 2, #255 pre-review low 5): keepCandidates picks this period's oldest unused rejection however many retired or used ones sort ahead; keepArchived uses the period up by id", async () => {
+  const from = new Date(Date.UTC(2031, 3, 1));
+  const archivedAt = new Date(from.getTime() - 30 * DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: from });
+  const retiredIds = [];
+  for (let i = 0; i < 60; i++) retiredIds.push((await rejected(p.id, new Date(from.getTime() + 400 * DAY + i))).id);
+  await db.auditEvent.create({ data: { actor: "system", action: "teardown.archive_retired_cards", summary: "test", projectId: p.id, details: { retired: retiredIds } } });
+  await rejected(p.id, new Date(archivedAt.getTime() - 1)); // before this archive
+  await rejected(p.id, new Date(from.getTime() - 1)); // an early ask's rejection, before purge_after
+  const real = await rejected(p.id, new Date(from.getTime() + 1000));
+  const later = await rejected(p.id, new Date(from.getTime() + 2000));
+  const mine = async () => (await q.keepCandidates("00000000-0000-0000-0000-000000000000", 10_000)).filter((r) => r.projectId === p.id);
+  const [row] = await mine();
+  assert.equal(row.approvalId, real.id, "the period's oldest eligible rejection, not a retired one dated ahead");
+  assert.deepEqual(row.purgeAfter, from);
+  assert.deepEqual(row.createdAt, new Date(from.getTime() + 1000));
+  // The cursor: a project id at or after this one is left out.
+  assert.equal((await q.keepCandidates(p.id, 10_000)).filter((r) => r.projectId === p.id).length, 0);
+
+  const to = new Date(from.getTime() + 30 * DAY);
+  assert.equal(await q.keepArchived(p.id, from, to, real.id), true);
+  const [ev] = await db.auditEvent.findMany({ where: { projectId: p.id, action: "teardown.keep_archived" } });
+  assert.ok(ev.details.usedUp.includes(real.id) && ev.details.usedUp.includes(later.id), "every card of the closed period is used up by id");
+  assert.ok(ev.details.usedUp.includes(retiredIds[0]), "including retired ones dated ahead (the list is by period, not eligibility)");
+  // A card dated inside the new period that the closed period already used up (an app clock that ran ahead, design
+  // note 2): listed in `usedUp`, so it is excluded by id, not by time.
+  const ahead = await rejected(p.id, new Date(to.getTime() + 1000));
+  // (audit_event is append-only, so the listing is a keep row of its own, as an earlier period would have written it.)
+  await db.auditEvent.create({ data: { actor: "system", action: "teardown.keep_archived", summary: "test", projectId: p.id, details: { approvalId: real.id, usedUp: [ahead.id] } } });
+  assert.equal((await mine()).length, 0, "a used-up rejection is never a candidate, however its created_at sorts");
+  assert.equal(await q.keepArchived(p.id, to, new Date(to.getTime() + 30 * DAY), ahead.id), false, "and never moves purge_after");
+  assert.equal(await q.keepArchived(p.id, to, new Date(to.getTime() + 30 * DAY), real.id), false, "a used rejection never moves it twice");
+  const fresh = await rejected(p.id, new Date(to.getTime() + 2000));
+  assert.equal((await mine())[0]?.approvalId, fresh.id, "a new rejection of the new period is the next candidate");
+});
