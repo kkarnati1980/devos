@@ -614,7 +614,8 @@ export class TeardownSweepJob {
     // Codex PR254-r1: an earlier archive's pending card is no longer expired by the ask itself, in a
     // write of its own before the awaits below: the clock could move behind the archive in between, and the guarded
     // raise would then refuse after the card was already gone. The guarded raise expires it in its own transaction,
-    // under the lifecycle lock and after its clock check (Codex PR252-r4, design note 5), so a refusal leaves it as it was.
+    // under the lifecycle lock and after its clock check (Codex PR252-r4, design note 5), so a clock refusal leaves it as
+    // it was. A blocker refusal (design note 3) comes after that expiry and keeps it: that card could never purge.
     // M2.5-b5a: the card is written only if, under the lifecycle lock, the row is still the archive read above (a purge,
     // a Restore or a new Archive since then refuses it, and nothing is written).
     const counts = await this.d.activeCounts(p.id);

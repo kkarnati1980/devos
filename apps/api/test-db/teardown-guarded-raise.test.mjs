@@ -577,11 +577,20 @@ async function raceDecision(decideSql) {
     await holder.query("SELECT id FROM approval WHERE id = $1::uuid FOR UPDATE", [open.id]);
     await decideSql(holder, open.id, p.id);
     let settled = false;
-    const raising = approvals.raiseGuardedCard(purgeCard(p, { github: 1 }), { projectId: p.id, archivedAt, due: true, blockers: DAILY }).finally(() => { settled = true; });
-    await new Promise((r) => setTimeout(r, 500));
-    assert.equal(settled, false, "the raise waits on the pending twin's lock");
+    const raising = approvals.raiseGuardedCard(purgeCard(p, { github: 1 }), { projectId: p.id, archivedAt, due: true, blockers: DAILY })
+      .then((v) => ({ v }), (e) => ({ e })).finally(() => { settled = true; });
+    // Pre-review low 2: the raise is shown waiting on a row lock (another backend in a Lock wait), not merely slow.
+    let waiting = false;
+    for (let i = 0; i < 50 && !waiting && !settled; i++) {
+      const w = await holder.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'");
+      waiting = w.rows[0].n > 0;
+      if (!waiting) await new Promise((r) => setTimeout(r, 100));
+    }
     await holder.query("COMMIT");
-    return { r: await raising, p, open };
+    const out = await raising;
+    assert.equal(waiting, true, "the raise waited on the pending twin's lock");
+    if (out.e) throw out.e;
+    return { r: out.v, p, open };
   } finally {
     await holder.end();
   }
