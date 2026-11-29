@@ -975,3 +975,29 @@ test("Codex PR249-r2 (pre-review low 2): one pass reads at most KEEP_PAGES pages
   assert.equal(reads[0], ids[KEEP_PAGES * CARD_PAGE - 1], "continues after the last project id");
   assert.equal(kept.size, n, "every project reached across two ticks");
 });
+
+test("Codex PR249-r3 (design note 2): with the store wiring, the sweep acts on store-chosen approved and pending cards, never its card page", async () => {
+  const calls = { approved: [], pending: [], expired: [], purge: [] };
+  const proj = { id: P, slug: "acme", stage: "archived", archivedAt: new Date(T0 - 31 * DAY), purgeAfter: new Date(T0 + 5 * DAY) };
+  const restored = { id: Q, slug: "beta", stage: "building", archivedAt: null, purgeAfter: null };
+  const appr = { id: "a1", status: "approved", action: PURGE_ACTION, target: `project:${P}`, projectId: P, createdAt: new Date(T0 - DAY), decidedAt: new Date(T0) };
+  const pend = { id: "p1", status: "pending", action: PURGE_ACTION, target: `project:${Q}`, projectId: Q, createdAt: new Date(T0), decidedAt: null };
+  const job = new TeardownSweepJob({
+    listDue: async () => [], project: async (id) => (id === P ? { ...proj } : id === Q ? { ...restored } : null), activeCounts: async () => ({}),
+    cards: async (f) => { if (f.status === "approved" || (f.status === "pending" && !f.target)) throw new Error("the global page is not read"); return []; },
+    raise: async () => ({}), raiseLocked: async () => ({ refused: "x" }),
+    expire: async (ids, reason) => { calls.expired.push([ids, reason]); return [...ids]; },
+    unspentGrant: async (id) => (id === "a1" ? "g1" : null),
+    purge: async (pid, g) => { calls.purge.push([pid, g]); return { purged: true, report: { hits: [], errors: [] } }; },
+    keepArchived: async () => null, keepCandidates: async () => [],
+    approvedCandidates: async (now, skip, limit) => { calls.approved.push([now.getTime(), [...skip], limit]); return [appr]; },
+    pendingToClose: async (cutoff, limit) => { calls.pending.push([cutoff.getTime(), limit]); return [pend]; },
+    storeNow: async () => new Date(T0),
+    log: () => {}, now: () => T0,
+  });
+  await job.tick();
+  assert.deepEqual(calls.pending, [[T0 - 7 * DAY, CARD_PAGE]], "pending cards to close are read with the 7-day cutoff");
+  assert.deepEqual(calls.expired, [[["p1"], "project-not-archived"]]);
+  assert.deepEqual(calls.approved, [[T0, [], CARD_PAGE]], "nothing waiting or stopped yet");
+  assert.deepEqual(calls.purge, [[P, "g1"]], "the store-chosen approval is purged");
+});
