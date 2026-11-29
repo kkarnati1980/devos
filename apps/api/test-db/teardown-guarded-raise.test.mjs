@@ -697,6 +697,45 @@ test("β3, b5b-2 decision 7 (Codex PR257-r1 low): a supersede of a project purge
   }
 });
 
+// M2.5-b5d-3 (b5b-2a pre-review low 3, test gap): a plain purge-card raise that waits on the lifecycle lock while an
+// Archive holds it is dated after it gets the lock, so the card is at or after the archived_at that Archive wrote, and
+// counts as that archive's card (`created_at >= archived_at`, compared in SQL).
+test("M2.5-b5d-3: a plain purge-card raise held behind an Archive is dated at or after the new archived_at", async () => {
+  const p = await mk({ stage: "archived", archivedAt: new Date(Date.now() - 40 * DAY), purgeAfter: new Date(Date.now() - 10 * DAY) });
+  const holder = new pg.Client({ connectionString: url });
+  await holder.connect();
+  try {
+    await holder.query("SELECT pg_advisory_lock(hashtext('devos:provision'), hashtext($1))", [p.id]);
+    const raising = approvals.raiseCard(purgeCard(p, {})).then((v) => ({ v }), (e) => ({ e }));
+    let waiting = false;
+    for (let i = 0; i < 50 && !waiting; i++) {
+      const w = await holder.query(`SELECT count(*)::int AS n FROM pg_locks l
+        WHERE l.locktype = 'advisory' AND NOT l.granted AND l.pid <> pg_backend_pid()
+          AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND l.classid = hashtext('devos:provision')::oid AND l.objid = hashtext($1)::oid AND l.objsubid = 2`, [p.id]);
+      waiting = w.rows[0].n > 0;
+      if (!waiting) await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(waiting, true, "the plain raise waits on the lifecycle lock");
+    // Codex PR268-r1: 20 ms between the moment the raise queued on the lock and the new archived_at, and 20 ms between
+    // archived_at and the unlock, so a date read before the lock is strictly earlier than archived_at and a date read
+    // after it strictly later, even in whole ms; the compare below is strict, so equality never passes.
+    await new Promise((r) => setTimeout(r, 20));
+    // The holder is a new Archive: it stamps archived_at by the database clock while it holds the lock, in whole ms
+    // as a real Archive writes it (b5b decision 1).
+    await holder.query("UPDATE project SET archived_at = date_trunc('milliseconds', clock_timestamp()), purge_after = date_trunc('milliseconds', clock_timestamp()) + interval '30 days' WHERE id = $1::uuid", [p.id]);
+    await new Promise((r) => setTimeout(r, 20));
+    await holder.query("SELECT pg_advisory_unlock(hashtext('devos:provision'), hashtext($1))", [p.id]);
+    const out = await raising;
+    if (out.e) throw out.e;
+    const cmp = (await db.$queryRaw`SELECT (a.created_at > p.archived_at) AS after FROM approval a JOIN project p ON p.id = a.project_id
+      WHERE a.id = ${out.v.id}::uuid`)[0];
+    assert.equal(cmp.after, true, "the card is dated strictly after the new archived_at, so its date was read after the lock");
+  } finally {
+    await holder.end();
+  }
+});
+
 // M2.5-b5c (DEVOS-255): the stop report goes through the guarded raise. It is written only while the row is still the
 // archive the purge ran on, waits on the lifecycle lock, and replaces a pending stop report in its own transaction.
 const stopsOf = (projectId, status) => db.approval.findMany({ where: { projectId, action: "teardown.stop-report", ...(status ? { status } : {}) }, orderBy: { createdAt: "asc" } });
