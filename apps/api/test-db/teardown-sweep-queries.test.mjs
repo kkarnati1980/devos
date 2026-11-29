@@ -354,3 +354,30 @@ test("periodSummary (Codex PR249-r3): a card raised before the current archive (
   assert.deepEqual(await q.periodSummary(p.id, purgeAfter), { expired: 0, rejected: false }, "the earlier archive's rejection does not block the period");
   assert.equal(await q.keepArchived(p.id, purgeAfter, between.id), null, "and Keep archived refuses it too, so the two agree");
 });
+
+test("queuedApprovals (Codex PR252-r2, design note 4): every queued approval of the current archive, no page, retired, spent and earlier-archive cards left out", async () => {
+  const archivedAt = new Date(Date.now() - 31 * DAY), purgeAfter = new Date(Date.now() - DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter });
+  const mkCard = (projectId, status, createdAt) => db.approval.create({ data: { projectId, gate: "purge", action: "teardown.purge", target: `project:${projectId}`, reason: "t", status,
+    decidedAt: new Date(), decidedBy: "kk", ...(status === "approved" ? { confirmationHash: "h" } : {}), createdAt } });
+  const retired = [];
+  for (let i = 0; i < 60; i++) {
+    const c = await mkCard(p.id, "approved", new Date(Date.now() + 365 * DAY + i));
+    await grant(c.id, p.id, {});
+    retired.push(c.id);
+  }
+  await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.archive_retired_cards", summary: "test", details: { retired } } });
+  const spent = await mkCard(p.id, "approved", new Date(Date.now() - 1000));
+  await grant(spent.id, p.id, { uses: 1 });
+  const before = await mkCard(p.id, "approved", new Date(archivedAt.getTime() - 1000));
+  await grant(before.id, p.id, {});
+  const older = await mkCard(p.id, "approved", new Date(Date.now() - 3000));
+  await grant(older.id, p.id, {});
+  const current = await mkCard(p.id, "approved", new Date(Date.now() - 2000));
+  await grant(current.id, p.id, {});
+  const other = await mk({ stage: "archived", archivedAt, purgeAfter });
+  const otherCard = await mkCard(other.id, "approved", new Date(Date.now() - 2500));
+  await grant(otherCard.id, other.id, {});
+  assert.deepEqual(await q.queuedApprovals(p.id, new Date()), [current.id, older.id], "both queued approvals, newest first; nothing retired, spent, from an earlier archive or another project");
+  assert.deepEqual(await q.queuedApprovals(p.id, new Date(Date.now() + 365 * DAY)), [], "an expired grant is not queued");
+});

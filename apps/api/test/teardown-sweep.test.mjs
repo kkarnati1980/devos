@@ -1001,3 +1001,43 @@ test("Codex PR249-r3 (design note 2): with the store wiring, the sweep acts on s
   assert.deepEqual(calls.approved, [[T0, [], CARD_PAGE]], "nothing waiting or stopped yet");
   assert.deepEqual(calls.purge, [[P, "g1"]], "the store-chosen approval is purged");
 });
+
+test("Codex PR252-r2 (design note 4): the daily run and the early ask ask the store for queued approvals, so retired cards dated ahead never hide one; the early ask classifies the ids only after the read returns", async () => {
+  const proj = { id: P, slug: "acme", stage: "archived", archivedAt: new Date(T0 - 31 * DAY), purgeAfter: new Date(T0 - DAY) };
+  // 50 retired approved cards dated a year ahead fill the mixed page; their grants were revoked by Archive.
+  const retired = Array.from({ length: 50 }, (_, i) => ({ id: `r${i}`, status: "approved", action: PURGE_ACTION, target: `project:${P}`, projectId: P,
+    createdAt: new Date(T0 + 365 * DAY + i), decidedAt: new Date(T0) }));
+  const raised = [];
+  let queued = ["a9"];
+  let onRead = () => {};
+  const job = new TeardownSweepJob({
+    listDue: async () => [], project: async (id) => (id === P ? { ...proj } : null), activeCounts: async () => ({}),
+    cards: async (f) => (f.status === "pending" ? [] : f.status ? [] : retired),
+    raise: async () => ({}), raiseLocked: async (c) => { raised.push(c); return { id: "new" }; },
+    expire: async (ids) => [...ids], unspentGrant: async () => null,
+    purge: async () => ({ purged: false }), keepArchived: async () => null, keepCandidates: async () => [],
+    approvedCandidates: async () => [], pendingToClose: async () => [],
+    queuedApprovals: async (pid, now) => { assert.equal(pid, P); assert.ok(now instanceof Date); onRead(); return [...queued]; },
+    periodSummary: async () => ({ expired: 0, rejected: false }), storeNow: async () => new Date(T0),
+    log: () => {}, now: () => T0,
+  });
+  assert.equal(await job.shouldRaise(proj), false, "the daily run sees the queued approval behind 50 retired cards");
+  assert.deepEqual(await job.askPurge(P), { ok: false, code: "purge-already-approved" });
+  // Design note 4: the approval waits for the daily run when the ask starts, but the daily tick clears that while the
+  // read is in flight; the answer follows the set as it is after the read.
+  job.waitForDaily.add("a9");
+  onRead = () => job.waitForDaily.delete("a9");
+  assert.deepEqual(await job.askPurge(P), { ok: false, code: "purge-already-approved" }, "classified after the read returns");
+  job.waitForDaily.add("a9");
+  onRead = () => {};
+  assert.deepEqual(await job.askPurge(P), { ok: false, code: "purge-waits-for-daily-run" }, "every queued approval waits");
+  job.stopped.add("a9");
+  queued = ["a9"];
+  const r = await job.askPurge(P);
+  assert.equal(r.ok, true, "an approval stopped for good does not block KK's own ask");
+  job.stopped.clear();
+  job.waitForDaily.clear();
+  queued = [];
+  assert.equal(await job.shouldRaise(proj), true, "with nothing queued the daily card is due");
+  assert.equal(raised.length, 1);
+});

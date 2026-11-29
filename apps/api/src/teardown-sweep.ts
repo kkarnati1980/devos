@@ -120,6 +120,13 @@ export interface TeardownSweepDeps {
    */
   pendingToClose?(cutoff: Date, limit: number): Promise<PurgeCardLike[]>;
   /**
+   * Codex PR252-r2 (design note 4): the ids of this project's queued approvals, chosen in the store with no `LIMIT`:
+   * approved purge cards on its own target, raised in its current archive, not retired by an Archive, with an
+   * unrevoked, unexpired, unspent grant at `now`. Bounded by one archive's own cards. The caller classifies the ids
+   * against its in-memory sets only after this returns. Absent (the memory wiring): the sweep reads its card page.
+   */
+  queuedApprovals?(projectId: string, now: Date): Promise<string[]>;
+  /**
    * M2.5-b5b-2 decision 5 (Codex PR248-r1, r2, r4): the current `purge_after` period of this project's purge cards,
    * decided in the store over the whole period (no page): how many expired unanswered and whether any was rejected,
    * counting only cards raised at or after `since` and never a card an Archive retired (by id, however its
@@ -507,8 +514,12 @@ export class TeardownSweepJob {
   private async shouldRaise(p: TeardownProject): Promise<boolean> {
     if (p.stage !== "archived" || !p.purgeAfter || this.stopsOwed.has(p.id)) return false;
     const since = p.purgeAfter.getTime();
-    const cards = (await this.d.cards({ action: PURGE_ACTION, target: target(p.id), limit: CARD_PAGE })).filter((c) => c.projectId === p.id);
-    if (cards.some((c) => c.status === "pending")) return false;
+    // Codex PR252-r2 (design note 4): in the store wiring each decision reads only what it decides on (pending cards by
+    // status, queued approvals by the store's own query), never one mixed page that retired cards dated ahead could fill.
+    const store = !!(this.d.queuedApprovals && this.d.periodSummary);
+    const cards = store ? [] : (await this.d.cards({ action: PURGE_ACTION, target: target(p.id), limit: CARD_PAGE })).filter((c) => c.projectId === p.id);
+    const open = store ? await this.d.cards({ status: "pending", action: PURGE_ACTION, target: target(p.id), limit: CARD_PAGE }) : cards;
+    if (open.some((c) => c.projectId === p.id && c.status === "pending")) return false;
     // M2.5-b5b-2 decision 5 (Codex PR248-r1, r2): a card an Archive retired is an earlier archive's, by id, so neither
     // its rejection nor its expiry counts in this archive's period, even when an app clock stamped it after
     // `purge_after`; the store decides the period itself, so no other cards can crowd the period's cards off a page.
@@ -518,8 +529,14 @@ export class TeardownSweepJob {
       ? await this.d.periodSummary(p.id, p.purgeAfter)
       : { expired: own.filter((c) => c.status === "expired").length, rejected: own.some((c) => c.status === "rejected") };
     if (period.rejected) return false;
-    for (const c of cards.filter((x) => x.status === "approved" && raisedThisArchive(x, p))) {
-      if (await this.d.unspentGrant(c.id, new Date(this.now()))) return false;
+    // As on main, every approval of this archive with an unspent grant blocks the daily card, a stopped one included
+    // (a restart empties `stopped`, and that approval would then run again beside a new card).
+    if (this.d.queuedApprovals) {
+      if ((await this.d.queuedApprovals(p.id, new Date(this.now()))).length) return false;
+    } else {
+      for (const c of cards.filter((x) => x.status === "approved" && raisedThisArchive(x, p))) {
+        if (await this.d.unspentGrant(c.id, new Date(this.now()))) return false;
+      }
     }
     const stops = await this.d.cards({ status: "pending", action: PURGE_STOPPED_ACTION, target: target(p.id), limit: 1 });
     if (stops.length) return false;
@@ -548,16 +565,31 @@ export class TeardownSweepJob {
     const p = await this.d.project(projectId);
     if (!p) return { ok: false, code: "project-not-found" };
     if (p.stage !== "archived" || !p.archivedAt) return { ok: false, code: "not_archived" };
-    const cards = (await this.d.cards({ action: PURGE_ACTION, target: target(p.id), limit: CARD_PAGE })).filter((c) => c.projectId === p.id);
-    const pending = cards.filter((c) => c.status === "pending");
+    // Codex PR252-r2 (design note 4): in the store wiring pending cards are read by status and queued approvals by the
+    // store's own query, never from one mixed page that retired cards dated ahead could fill.
+    const store = !!this.d.queuedApprovals;
+    const cards = store ? [] : (await this.d.cards({ action: PURGE_ACTION, target: target(p.id), limit: CARD_PAGE })).filter((c) => c.projectId === p.id);
+    const pending = (store ? await this.d.cards({ status: "pending", action: PURGE_ACTION, target: target(p.id), limit: CARD_PAGE }) : cards)
+      .filter((c) => c.projectId === p.id && c.status === "pending");
     const current = pending.find((c) => raisedThisArchive(c, p));
     if (current) return { ok: true, approvalId: current.id, raised: false };
     if (this.purging.has(p.id)) return { ok: false, code: "purge-already-approved" };
-    for (const c of cards.filter((x) => x.status === "approved" && raisedThisArchive(x, p))) {
-      // Pre-review 1: an approval whose purge stopped for good never runs again, so it does not block a new card.
-      if (this.stopped.has(c.id)) continue;
-      if (await this.d.unspentGrant(c.id, new Date(this.now()))) {
-        return { ok: false, code: this.waitForDaily.has(c.id) ? "purge-waits-for-daily-run" : "purge-already-approved" };
+    if (this.d.queuedApprovals) {
+      const ids = await this.d.queuedApprovals(p.id, new Date(this.now()));
+      // Design note 4: the store's ids are classified against this process's sets only now, after the read returned,
+      // with no await in between. Pre-review 1: an approval whose purge stopped for good never runs again, so it does
+      // not block a new card. Any other queued approval the next tick would run means the purge is already approved;
+      // if every one waits for the daily run, the purge waits.
+      const live = ids.filter((id) => !this.stopped.has(id));
+      if (live.some((id) => !this.waitForDaily.has(id))) return { ok: false, code: "purge-already-approved" };
+      if (live.length) return { ok: false, code: "purge-waits-for-daily-run" };
+    } else {
+      for (const c of cards.filter((x) => x.status === "approved" && raisedThisArchive(x, p))) {
+        // Pre-review 1: an approval whose purge stopped for good never runs again, so it does not block a new card.
+        if (this.stopped.has(c.id)) continue;
+        if (await this.d.unspentGrant(c.id, new Date(this.now()))) {
+          return { ok: false, code: this.waitForDaily.has(c.id) ? "purge-waits-for-daily-run" : "purge-already-approved" };
+        }
       }
     }
     if (pending.length) await this.d.expire(pending.map((c) => c.id), "purge-card-older-archive");

@@ -160,7 +160,7 @@ const cardRows = (rows: any[]): PurgeCardLike[] => rows.map((r) => {
   return { id: r.id, status: r.status, action: r.action, target: r.target, projectId: r.projectId, createdAt: r.createdAt, decidedAt: r.decidedAt };
 });
 
-export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived" | "keepCandidates" | "approvedCandidates" | "pendingToClose" | "periodSummary" | "storeNow"> {
+export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived" | "keepCandidates" | "approvedCandidates" | "pendingToClose" | "queuedApprovals" | "periodSummary" | "storeNow"> {
   const tx = <T>(fn: (tx: any) => Promise<T>): Promise<T> => db.$transaction(fn, { timeout: timeoutMs, maxWait: timeoutMs });
   return {
     listDue: (now: Date, limit: number) =>
@@ -238,6 +238,24 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
             AND NOT (a.id::text = ANY($2::text[]))
           ORDER BY a.created_at DESC, a.id DESC LIMIT $3::int`,
         now, [...skip], limit))),
+    // Codex PR252-r2 (design note 4): every queued approval of this project's current archive, ids only, no LIMIT (one
+    // archive's own cards); the same conditions as the executor's read, so a retired card never stands in for one.
+    queuedApprovals: async (projectId: string, now: Date) => {
+      const rows: { id: unknown }[] = await tx((t: any) => t.$queryRawUnsafe(
+        `SELECT a.id::text AS id FROM approval a JOIN project p ON p.id = a.project_id
+          WHERE a.project_id = $1::uuid AND a.status = 'approved' AND a.action = 'teardown.purge' AND a.target = 'project:' || p.id::text
+            AND p.stage = 'archived' AND a.created_at >= p.archived_at
+            AND NOT EXISTS (SELECT 1 FROM audit_event r WHERE r.project_id = p.id
+              AND r.action = 'teardown.archive_retired_cards' AND r.details -> 'retired' @> jsonb_build_array(a.id::text))
+            AND EXISTS (SELECT 1 FROM approval_grant g WHERE g.approval_id = a.id AND g.revoked_at IS NULL
+              AND g.expires_at > $2::timestamptz AND g.uses = 0 AND g.max_uses >= 1)
+          ORDER BY a.created_at DESC, a.id DESC`,
+        projectId, now));
+      return rows.map((r) => {
+        if (typeof r.id !== "string" || r.id === "") throw new Error("queued-approvals-unreadable");
+        return r.id;
+      });
+    },
     // Codex PR249-r3 (design note 2): pending purge cards to close (project restored, or unanswered past the cutoff).
     pendingToClose: async (cutoff: Date, limit: number) =>
       cardRows(await tx((t: any) => t.$queryRawUnsafe(
@@ -347,6 +365,7 @@ export function buildTeardownSweep(w: {
     keepCandidates: q.keepCandidates,
     approvedCandidates: q.approvedCandidates,
     pendingToClose: q.pendingToClose,
+    queuedApprovals: q.queuedApprovals,
     periodSummary: q.periodSummary,
     storeNow: q.storeNow,
     log: w.log,
