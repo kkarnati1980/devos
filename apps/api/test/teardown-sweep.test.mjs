@@ -1634,7 +1634,8 @@ test("design note 8: approval_required on a grant nobody used (it expired or was
     if (fail) {
       // Codex PR263-r4: a failed read never raises unchecked; the stop stays owed and is checked again next tick.
       assert.equal((await stopCards(s)).length, 0, "nothing raised while the grant read fails");
-      assert.equal(s.job.stopsOwed.size, 1);
+      assert.equal(s.job.grantChecks.size, 1, "kept as a candidate, not owed");
+      assert.equal(s.job.stopsOwed.size, 0);
       s.hooks.failGrantUsed = false;
       s.advance(5 * 60_000);
       await s.job.tick();
@@ -1659,15 +1660,17 @@ test("design note 8 (Codex PR263-r4): the losing run's grant read fails first; i
   s.hooks.failGrantUsed = true;
   await loser.afterError(p, c.id, grantId, new TeardownError("approval_required", false, "approval needed"));
   assert.equal((await stopCards(s)).length, 0, "the loser raises nothing unchecked");
-  assert.equal(loser.stopsOwed.size, 1);
+  assert.equal(loser.grantChecks.size, 1);
+  assert.equal(loser.stopsOwed.size, 0);
   s.hooks.failGrantUsed = false;
   // The winner's real stop is then delivered, and the loser's owed stop is dropped when it is checked again.
   await s.job.afterError(p, c.id, grantId, new TeardownError("ownership_mismatch", false, "x"));
-  await loser.deliverStops();
+  await loser.checkGrants();
   const open = await stopCards(s, "pending");
   assert.equal(open.length, 1);
   assert.match(open[0].reason, /could not prove that it owns/);
   assert.equal(loser.stopsOwed.size, 0);
+  assert.equal(loser.grantChecks.size, 0);
   assert.ok(s.logs.some((l) => l.msg === "teardown-purge-skipped" && l.code === "grant-spent-elsewhere"));
 });
 
@@ -1720,4 +1723,26 @@ test("design note 9 (2) (Codex PR263-r5): a second stop of the same approval nev
   const now = await stopCards(s, "pending");
   assert.equal(now.length, 1);
   assert.match(now[0].reason, /refused the delete/);
+});
+
+test("design note 8 as amended (b5c-2b pre-review medium): a losing run of a newer approval never displaces an older approval's real stop that is still owed", async () => {
+  const s = setup();
+  const p = s.projects.get(P);
+  // S0's real stop is owed: its first delivery fails.
+  const s0 = stopSource(s);
+  s.failRaise.n = 1;
+  await s.job.raiseStopped(p, "ownership_mismatch", s0);
+  assert.equal(s.job.stopsOwed.size, 1);
+  assert.equal((await stopCards(s)).length, 0);
+  // A newer approval S1: another process spent its grant; this process's run of it is refused approval_required.
+  const s1 = stopSource(s);
+  s.policyStore.grants.push({ id: "g-s1", approvalId: s1, uses: 1, maxUses: 1, expiresAt: new Date(s.now() + DAY), revokedAt: null });
+  await s.job.afterError(p, s1, "g-s1", new TeardownError("approval_required", false, "approval needed"));
+  assert.ok(s.logs.some((l) => l.code === "grant-spent-elsewhere"));
+  assert.equal(s.job.stopsOwed.get(P)?.source, s0, "S0 is still the owed stop");
+  s.advance(5 * 60_000);
+  await s.job.tick();
+  const open = await stopCards(s, "pending");
+  assert.equal(open.length, 1, "S0's real stop is still reported");
+  assert.match(open[0].reason, /could not prove that it owns/);
 });

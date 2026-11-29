@@ -295,7 +295,13 @@ export class TeardownSweepJob {
    * dedupes a pending twin). In memory: after a restart the daily run raises a fresh purge card instead, which still
    * needs KK's approval before anything more is deleted.
    */
-  private readonly stopsOwed = new Map<string, { p: TeardownProject; code: string; key: string; source: string; grantId?: string }>();
+  private readonly stopsOwed = new Map<string, { p: TeardownProject; code: string; key: string; source: string }>();
+  /**
+   * Design note 8 as amended (b5c-2b pre-review medium): an `approval_required` refusal is only a candidate stop until
+   * its grant is read. It waits here, by approval id, and never enters `stopsOwed` (so it can never replace a real owed
+   * stop) until the read shows the grant unused.
+   */
+  private readonly grantChecks = new Map<string, { p: TeardownProject; code: string; grantId: string }>();
   /** Design note 5: the tail of the one-at-a-time stop-delivery chain. */
   private delivering: Promise<void> = Promise.resolve();
   /** M2.5-b5c: the guarded refusals after which an owed stop report is dropped: the archive it is about is gone. */
@@ -314,6 +320,7 @@ export class TeardownSweepJob {
       const { day, minute } = istClock(this.now());
       const daily = minute >= PURGE_DUE_MINUTE_IST && this.lastDailyDay !== day;
       if (daily) this.waitForDaily.clear();
+      await this.checkGrants();
       await this.deliverStops();
       await this.step("teardown-restored-pass-failed", () => this.closeRestored());
       await this.step("teardown-keep-pass-failed", () => this.keepArchivedPass());
@@ -481,9 +488,14 @@ export class TeardownSweepJob {
     if (stop && !stop.retryable) {
       this.stopped.add(approvalId);
       this.d.log({ level: "warn", msg: "teardown-purge-stopped", projectId: p.id, approvalId, code });
-      // Design note 8 (Codex PR263-r3/r4): an `approval_required` stop carries its grant, so its delivery first checks
-      // whether another run of this approval spent that grant (and so owns the stop).
-      await this.raiseStopped(p, code, approvalId, code === "approval_required" ? grantId : undefined);
+      if (code === "approval_required") {
+        // Design note 8 (Codex PR263-r3/r4): first check whether another run of this approval spent the grant (and so
+        // owns the stop); only an unused grant makes this a stop of its own.
+        this.grantChecks.set(approvalId, { p, code, grantId });
+        await this.checkGrants();
+        return;
+      }
+      await this.raiseStopped(p, code, approvalId);
       return;
     }
     // Retryable or unknown. With the grant spent, more deleting needs a new card (the daily run raises it); with the
@@ -504,7 +516,31 @@ export class TeardownSweepJob {
     await this.raiseStopped(p, code, approvalId);
   }
 
-  private async raiseStopped(p: TeardownProject, code: string, source: string, grantId?: string): Promise<void> {
+  /**
+   * Design note 8 as amended: each candidate `approval_required` stop is decided by its grant. Used: another run of the
+   * same approval spent it and owns the stop, so this one is dropped. Unused (expired or revoked first): a real stop, owed
+   * like any other. A failed read keeps the candidate for the next tick: never raised unchecked, never dropped.
+   */
+  private async checkGrants(): Promise<void> {
+    for (const [approvalId, g] of [...this.grantChecks]) {
+      let used: boolean;
+      try {
+        used = await this.d.grantUsed(g.grantId);
+      } catch {
+        this.d.log({ level: "warn", msg: "teardown-card-failed", projectId: g.p.id, approvalId, code: "grant-unreadable" });
+        continue;
+      }
+      if (this.grantChecks.get(approvalId) !== g) continue;
+      this.grantChecks.delete(approvalId);
+      if (used) {
+        this.d.log({ level: "info", msg: "teardown-purge-skipped", projectId: g.p.id, approvalId, code: "grant-spent-elsewhere" });
+        continue;
+      }
+      await this.raiseStopped(g.p, g.code, approvalId);
+    }
+  }
+
+  private async raiseStopped(p: TeardownProject, code: string, source: string): Promise<void> {
     // Design note 4 (Codex PR261-r3): one delivery key per stop, kept for every attempt to deliver its report.
     // Design note 6 (Codex PR261-r5): with it, the stop's cause (the approved purge card whose run stopped), which the
     // raise uses to order this stop against a pending report's.
@@ -517,7 +553,7 @@ export class TeardownSweepJob {
       await this.deliverStops();
       return;
     }
-    this.stopsOwed.set(p.id, { p, code, key: randomUUID(), source, ...(grantId ? { grantId } : {}) });
+    this.stopsOwed.set(p.id, { p, code, key: randomUUID(), source });
     await this.deliverStops();
   }
 
@@ -550,16 +586,6 @@ export class TeardownSweepJob {
           this.d.log({ level: "info", msg: "teardown-stop-card-skipped", projectId: o.p.id, code: "not_archived" });
           continue;
         }
-        if (o.grantId && (await this.d.grantUsed(o.grantId))) {
-          // Design note 8 (Codex PR263-r3): this run was refused because another run of the same approval (a second
-          // sweep process that read the same unspent grant) spent the grant first. That run's outcome is the stop and it
-          // reports it; this refusal is no stop of its own, so a source only ever has one stop. A failed read throws
-          // (below): the stop stays owed and is checked again next tick, never raised unchecked (Codex PR263-r4).
-          done(id, o);
-          this.d.log({ level: "info", msg: "teardown-purge-skipped", projectId: o.p.id, approvalId: o.source, code: "grant-spent-elsewhere" });
-          continue;
-        }
-        if (!current(id, o)) continue;
         const card = purgeStoppedCard(o.p, o.code, await this.d.activeCounts(o.p.id));
         if (!current(id, o)) continue;
         const r = await this.d.raiseLocked(card, { archivedAt: o.p.archivedAt, due: false, replacePending: STOP_REPLACED_REASON, deliveryKey: o.key, stopSource: o.source });
@@ -623,6 +649,7 @@ export class TeardownSweepJob {
    */
   private async shouldRaise(p: TeardownProject): Promise<boolean> {
     if (p.stage !== "archived" || !p.purgeAfter || this.stopsOwed.has(p.id)) return false;
+    if ([...this.grantChecks.values()].some((g) => g.p.id === p.id)) return false; // a stop may still be owed
     // β1 (design note 6(b)): with the store wiring every decision below is a store read that chooses exactly its own
     // cards (no page), so retired cards dated ahead or spent approvals can never hide a pending card, a rejection or a
     // queued approval. The memory wiring (one clock, no retirement lists) keeps its own page, read once.
