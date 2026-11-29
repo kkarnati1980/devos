@@ -148,6 +148,24 @@ test("approvedCandidates and pendingToClose (Codex PR249-r3, design note 2): onl
   assert.ok(close.includes(o1.id), "an unanswered card past the cutoff is closed");
   assert.ok(!close.includes(f1.id), "a fresh card of an archived project stays open");
   assert.equal((await q.pendingToClose(cutoff, 1)).length, 1, "the page is bounded");
+  // M2.5-b5d-2: id keyset pages cover every card to close exactly once, in id order. Pre-review low 1: 15 more
+  // restored projects' cards, so there are more cards to close than a page of 7 and the keyset is used on Postgres.
+  for (let i = 0; i < 15; i++) {
+    const rp = await mk({ stage: "building" });
+    await mkCard(rp.id, "pending", new Date(Date.now() - i));
+  }
+  const all = (await q.pendingToClose(cutoff, 100000)).map((c) => c.id);
+  assert.ok(all.length > 14, `more than two pages of 7 to close (${all.length})`);
+  const paged = [];
+  let afterId;
+  for (let i = 0; i < 10000; i++) {
+    const page = await q.pendingToClose(cutoff, 7, afterId);
+    paged.push(...page.map((c) => c.id));
+    if (page.length < 7) break;
+    afterId = page[page.length - 1].id;
+  }
+  assert.deepEqual(paged, all.slice().sort(), "pages of 7, each after the last id, read the same cards as one big page");
+  assert.deepEqual(all, all.slice().sort(), "the read is in id order");
 });
 
 
