@@ -110,7 +110,7 @@ export interface TeardownSweepDeps {
   /** `Approvals.expireCardsById`. */
   expire(ids: readonly string[], reason: string): Promise<string[]>;
   /**
-   * The card's own grant when it is unrevoked, unexpired and still unspent (`uses = 0`); read-only. One purge attempt
+   * The card's own grant when it is unrevoked, unexpired and still unspent (`uses = 0`) and a one-run grant (`max_uses = 1`): design note 12's usable purge grant; read-only. One purge attempt
    * per approval: the purge's single policy check, before any provider call, spends a use.
    */
   unspentGrant(approvalId: string, now: Date): Promise<string | null>;
@@ -658,8 +658,8 @@ export class TeardownSweepJob {
   }
 
   /**
-   * One card per `purge_after` period: none while one is pending, an approved one of this archive still has an unspent
-   * grant, KK has rejected one (Keep archived), or a stop card is open; re-raised once after an unanswered (expired)
+   * One card per `purge_after` period: none while one is pending, an approved one of this archive still has a usable
+   * purge grant (design note 12), KK has rejected one (Keep archived), or a stop card is open; re-raised once after an unanswered (expired)
    * one, then nothing.
    */
   private async shouldRaise(p: TeardownProject): Promise<boolean> {

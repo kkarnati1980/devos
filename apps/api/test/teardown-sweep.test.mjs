@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { MemoryPolicyStore, PolicyEngine } from "@devos/policy";
 import { TeardownError } from "@devos/teardown";
 import { KkSessionRegistry } from "../dist/auth.js";
-import { Approvals, MemoryApprovalStore, MEMORY_ARCHIVE_RETIRED_BY, parseCard, replacedReason, REASON_MAX, REPLACEABLE_REASON_MAX } from "../dist/approvals.js";
+import { Approvals, isUsablePurgeGrant, MemoryApprovalStore, MEMORY_ARCHIVE_RETIRED_BY, parseCard, replacedReason, REASON_MAX, REPLACEABLE_REASON_MAX } from "../dist/approvals.js";
 import {
   TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, istClock, withLimit, PurgeTimeout,
   PURGE_ACTION, PURGE_STOPPED_ACTION, KEEP_ARCHIVED_MS, PURGE_TIME_LIMIT_MS, ARCHIVE_RETIRED_BY, STOP_REPLACED_REASON,
@@ -47,7 +47,8 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
   const storeCalls = [];
   // M2.5-b5b-2a-2 design note 3: the raise's own blocker checks read the same grants, retired ids and Keep rows the
   // harness's store fakes use (Postgres reads them in the raise's transaction).
-  store.grantLive = (approvalId, at) => [...policyStore.grants].some((g) => g.approvalId === approvalId && !g.revokedAt && g.expiresAt > at && g.uses === 0);
+  // Design note 12: the one usable-purge-grant rule, shared with the Postgres reads.
+  store.grantLive = (approvalId, at) => [...policyStore.grants].some((g) => g.approvalId === approvalId && isUsablePurgeGrant(g, at));
   store.periodExcluded = (id) => ({ retired: retired.has(id), usedUp: calls.keep.some((k) => (k.usedUp ?? []).includes(id)), kept: calls.keep.some((k) => k.approvalId === id) });
   // β3 (b5b-2 decision 6): how far the store's clock is from the job's (0: they agree); `fail` makes the read throw.
   const storeSkew = { ms: 0, fail: false };
@@ -91,7 +92,7 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
     ...(storeClock ? { storeNow: async () => { if (storeSkew.fail) throw new Error("store-clock-unreadable"); return new Date(now + storeSkew.ms); } } : {}),
     ...(storeReads ? memoryStoreReads(store, projects, policyStore, retired, (id) => storeCalls.push(id), calls.keep) : {}),
     unspentGrant: async (approvalId, at) => {
-      return [...policyStore.grants].find((g) => g.approvalId === approvalId && !g.revokedAt && g.expiresAt > at && g.uses === 0)?.id ?? null;
+      return [...policyStore.grants].find((g) => g.approvalId === approvalId && isUsablePurgeGrant(g, at))?.id ?? null;
     },
     grantUsed: async (grantId) => {
       if (hooks.failGrantUsed) throw new Error("db blip");
@@ -128,7 +129,7 @@ function memoryStoreReads(store, projects, policyStore, retired, note, keepRows 
     const p = projects.get(c.projectId);
     return own(c) && p?.stage === "archived" && p.archivedAt && c.createdAt.getTime() >= p.archivedAt.getTime() && !retired.has(c.id);
   };
-  const unspent = (id, at) => [...policyStore.grants].some((g) => g.approvalId === id && !g.revokedAt && g.expiresAt > at && g.uses === 0);
+  const unspent = (id, at) => [...policyStore.grants].some((g) => g.approvalId === id && isUsablePurgeGrant(g, at));
   const all = () => [...store.cards.values()];
   return {
     currentPending: async (id) => { note("currentPending"); return all().filter((c) => c.projectId === id && c.status === "pending" && current(c)); },
@@ -672,7 +673,7 @@ test("pre-review 6: the production queries: an unspent grant only, and Keep arch
   const now = new Date(T0);
   assert.equal(await job.d.unspentGrant("a1", now), "g1");
   const g = seen.find((x) => x[0] === "grant")[1];
-  assert.deepEqual(g.where, { approvalId: "a1", revokedAt: null, expiresAt: { gt: now }, uses: 0 });
+  assert.deepEqual(g.where, { approvalId: "a1", revokedAt: null, expiresAt: { gt: now }, uses: 0, maxUses: 1 });
   const from = new Date(T0), to = new Date(T0 + KEEP_ARCHIVED_MS);
   assert.equal(await job.d.keepArchived(P, from, to, "a1"), true);
   const u = seen.find((x) => x[0] === "update")[1];
@@ -1839,7 +1840,7 @@ test("design note 11 (Codex PR265-r1): a purge approval's grant has one use what
   assert.equal(grant().uses, 1);
 });
 
-test("design note 11 (Codex PR265-r2): a multi-use purge grant issued before the cap is never used for a purge; the run is refused before any provider call and spends nothing", async () => {
+test("design note 11 (Codex PR265-r2): the authorizer refuses a multi-use purge grant before the policy check; nothing is spent", async () => {
   const s = setup();
   await s.job.tick();
   const [c] = await s.purgeCards("pending");
@@ -1847,14 +1848,45 @@ test("design note 11 (Codex PR265-r2): a multi-use purge grant issued before the
   const grantId = await s.job.d.unspentGrant(c.id, new Date(s.now()));
   const grant = () => [...s.policyStore.grants].find((g) => g.id === grantId);
   grant().maxUses = 3; // as issued before design note 11
-  s.advance(5 * 60_000);
-  await s.job.tick();
-  assert.equal(s.calls.purge.length, 1, "the run starts");
-  assert.equal(s.calls.providerCalls, 0, "refused at the check: nothing deleted");
+  const auth = purgeCardAuthorizer(s.engine, P, grantId, c.createdAt, async () => s.projects.get(P).archivedAt, async () => grant().maxUses);
+  assert.equal(await auth("teardown.purge", `project:${P}`), "require_approval");
   assert.equal(grant().uses, 0, "the refusal spends nothing");
-  assert.equal(s.projects.get(P).stage, "archived");
-  // Its owner reads an unused grant, so KK gets the "approval no longer valid" report and can ask again.
-  const open = await stopCards(s, "pending");
-  assert.equal(open.length, 1);
-  assert.match(open[0].reason, /no longer valid/);
 });
+
+// Design note 12 (Codex PR265-r3): one usable-purge-grant rule for every reader, so a legacy multi-use grant neither
+// runs nor counts as queued, on the page wiring and on the store wiring.
+for (const storeReads of [false, true]) {
+  test(`design note 12 (Codex PR265-r3, storeReads=${storeReads}): a legacy multi-use grant never runs and never blocks the daily run's replacement card`, async () => {
+    const s = setup({ storeReads });
+    await s.job.tick();
+    const [c] = await s.purgeCards("pending");
+    await approve(s, c.id);
+    const grant = [...s.policyStore.grants].find((g) => g.approvalId === c.id);
+    grant.maxUses = 3; // as issued before design note 11
+    assert.equal(await s.job.d.unspentGrant(c.id, new Date(s.now())), null, "not a usable purge grant");
+    assert.equal(isUsablePurgeGrant(grant, new Date(s.now())), false);
+    s.advance(DAY); // the next daily run (the grant lasts 90 days)
+    await s.job.tick();
+    assert.equal(s.calls.purge.length, 0, "never run");
+    assert.equal(s.calls.providerCalls, 0);
+    assert.equal(grant.uses, 0);
+    assert.equal(s.projects.get(P).stage, "archived");
+    const pending = await s.purgeCards("pending");
+    assert.equal(pending.length, 1, "the daily run raises a replacement card: the legacy approval is not queued");
+    assert.notEqual(pending[0].id, c.id);
+  });
+
+  test(`design note 12 (Codex PR265-r3, storeReads=${storeReads}): the early ask is not refused purge-already-approved by a legacy multi-use grant`, async () => {
+    const s = early({ storeReads });
+    const r = await s.job.askPurge(P);
+    assert.equal(r.ok, true);
+    await approve(s, r.approvalId);
+    assert.deepEqual(await s.job.askPurge(P), { ok: false, code: "purge-already-approved" }, "a usable grant is queued");
+    [...s.policyStore.grants].find((g) => g.approvalId === r.approvalId).maxUses = 3; // as issued before design note 11
+    const again = await s.job.askPurge(P);
+    assert.equal(again.ok, true, JSON.stringify(again));
+    assert.equal(again.raised, true);
+    assert.notEqual(again.approvalId, r.approvalId);
+    assert.equal(s.calls.purge.length, 0);
+  });
+}

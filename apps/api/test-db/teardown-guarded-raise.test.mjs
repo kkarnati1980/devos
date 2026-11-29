@@ -851,3 +851,18 @@ test("M2.5-b5c: a replacement that fails rolls the expiry back: the earlier repo
   }
   assert.deepEqual((await stopsOf(p.id, "pending")).map((c) => c.id), [first.id]);
 });
+
+test("design note 12 (Codex PR265-r3): a legacy multi-use purge grant is not queued, so it never blocks the guarded raise; a one-use grant still does", async () => {
+  const archivedAt = new Date(Date.now() - 31 * DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() - DAY) });
+  const approved = () => db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "x", status: "approved", confirmationHash: "h", decidedAt: new Date(), decidedBy: "kk", createdAt: new Date(Date.now() - 2 * DAY) } });
+  const grant = (approvalId, maxUses) => db.approvalGrant.create({ data: { approvalId, projectId: p.id, scopeAction: "teardown.purge", issuedBy: "kk:test", expiresAt: new Date(Date.now() + DAY), maxUses } });
+  const legacy = await approved();
+  await grant(legacy.id, 3);
+  const c = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: true, blockers: DAILY });
+  assert.equal(typeof c.id, "string", JSON.stringify(c));
+  await db.approval.update({ where: { id: c.id }, data: { status: "expired", decidedAt: new Date() } });
+  const usable = await approved();
+  await grant(usable.id, 1);
+  assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: true, blockers: DAILY }), { refused: "purge-already-approved" });
+});

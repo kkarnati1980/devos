@@ -104,6 +104,15 @@ test("design note 11 (Codex PR265-r2): grantMaxUses reads the grant's issued use
   assert.equal(await q.grantMaxUses("99999999-0000-4000-8000-000000000000"), null);
 });
 
+test("design note 12 (Codex PR265-r3): unspentGrant never returns a legacy multi-use purge grant", async () => {
+  const p = await mk({ stage: "archived", archivedAt: new Date(), purgeAfter: new Date() });
+  const c = await card(p.id);
+  await grant(c.id, p.id, { maxUses: 3 });
+  assert.equal(await q.unspentGrant(c.id, new Date()), null, "only a legacy grant: not usable");
+  const one = await grant(c.id, p.id, { maxUses: 1 });
+  assert.equal(await q.unspentGrant(c.id, new Date()), one.id);
+});
+
 test("keepArchived: moves purge_after only from the expected value, once, with one audit row; a stale value or a restored project changes nothing", async () => {
   const from = new Date(Date.UTC(2030, 5, 1));
   const to = new Date(from.getTime() + 30 * DAY);

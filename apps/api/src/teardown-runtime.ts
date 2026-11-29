@@ -10,7 +10,7 @@ import { PROVISIONER_IDENTITY } from "./provision-runtime.js";
 import { teardownResource } from "./teardown-wiring.js";
 import { KEEP_ARCHIVED_MS, TeardownSweepJob, type PurgeCardLike, type TeardownSweepDeps } from "./teardown-sweep.js";
 import { CURRENT_ARCHIVE_CARD_SQL } from "./provision-probe-purge.js";
-import { PROJECT_LOCK_SQL, type PurgeBlockers } from "./approvals.js";
+import { PROJECT_LOCK_SQL, usablePurgeGrantSql, usablePurgeGrantWhere, type PurgeBlockers } from "./approvals.js";
 import type { ScanReportLike, TeardownActions, TeardownProjectRow, TeardownReader, TeardownServices } from "./teardown-routes.js";
 
 type Authorize = (action: string, resource: string) => Promise<"allow" | "deny" | "require_approval">;
@@ -179,12 +179,13 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
       })).then((rows: any[]) => rows.map((p) => ({ id: p.id, slug: p.slug, stage: String(p.stage), purgeAfter: p.purgeAfter ?? null, archivedAt: p.archivedAt ?? null }))),
     unspentGrant: async (approvalId: string, now: Date) => {
       const rows: { id: string; uses: number; maxUses: number }[] = await tx((t: any) => t.approvalGrant.findMany({
-        where: { approvalId, revokedAt: null, expiresAt: { gt: now }, uses: 0 },
+        // Design note 12: the one usable-purge-grant rule (a legacy multi-use grant is never returned).
+        where: { approvalId, ...usablePurgeGrantWhere(now) },
         orderBy: [{ expiresAt: "desc" }, { id: "asc" }],
         take: 5,
         select: { id: true, uses: true, maxUses: true },
       }));
-      return rows.find((g) => g.uses === 0 && g.maxUses >= 1)?.id ?? null;
+      return rows.find((g) => g.uses === 0 && g.maxUses === 1)?.id ?? null;
     },
     // Design note 8: used at all, whatever its expiry or revocation; an unknown id is unused.
     grantUsed: async (grantId: string) => {
@@ -260,9 +261,8 @@ const cardRows = (rows: any[]): PurgeCardLike[] => rows.map((r) => {
     || typeof r.projectId !== "string" || !(r.createdAt instanceof Date) || !(r.decidedAt === null || r.decidedAt instanceof Date)) throw new Error("cards-unreadable");
   return { id: r.id, status: r.status, action: r.action, target: r.target, projectId: r.projectId, createdAt: r.createdAt, decidedAt: r.decidedAt };
 });
-/** An unspent grant of card `a` at `$n` (the same test as `unspentGrant`). */
-const unspentGrantSql = (n: number) => `EXISTS (SELECT 1 FROM approval_grant g WHERE g.approval_id = a.id AND g.revoked_at IS NULL
-  AND g.expires_at > $${n}::timestamptz AND g.uses = 0 AND g.max_uses >= 1)`;
+/** A usable purge grant of card `a` at `$n` (design note 12: the same rule as `unspentGrant` and `purgeBlockerIn`). */
+const unspentGrantSql = (n: number) => `EXISTS (SELECT 1 FROM approval_grant g WHERE g.approval_id = a.id AND ${usablePurgeGrantSql("g", `$${n}`)})`;
 
 /** M2.5-b5b-2a-1a-α (design note 5): the sweep's purge-card reads, each one chosen in Postgres. */
 export interface TeardownCardReads {
