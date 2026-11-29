@@ -178,6 +178,16 @@ test("AT9 purge needs the typed confirmation; a mismatch changes nothing", async
   assert.equal(ok.card.confirmationHash, purgeConfirmationHash("project:demo"));
 });
 
+test("M2.5 design note 11 (Codex PR265-r4): only a teardown.purge approval is capped at one use; another purge-class action keeps the maxUses KK approved", async () => {
+  const { approvals, policyStore, session } = setup();
+  const other = await approvals.raiseCard(card({ gate: "purge", action: "project.purge", target: "project:demo" }), [T1]);
+  await approvals.approve(session, other.id, { confirmation: "PURGE project:demo", maxUses: 3 });
+  assert.equal([...policyStore.grants].find((g) => g.approvalId === other.id).maxUses, 3, "not M2.5's action: the asked uses stand");
+  const td = await approvals.raiseCard(card({ gate: "purge", action: "teardown.purge", target: `project:${PROJECT}` }), [T2]);
+  await approvals.approve(session, td.id, { confirmation: `PURGE project:${PROJECT}`, maxUses: 3 });
+  assert.equal([...policyStore.grants].find((g) => g.approvalId === td.id).maxUses, 1, "teardown.purge: one run");
+});
+
 test("AT11 input validation and secret-shaped text are refused with fixed codes", () => {
   assert.equal(parseCard(null), "invalid-input");
   assert.equal(parseCard({ ...card(), extra: 1 }), "invalid-input");

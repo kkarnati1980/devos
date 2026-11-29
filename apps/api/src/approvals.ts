@@ -281,6 +281,8 @@ export function gateFromRules(matchedRuleIds: readonly string[], rules: readonly
 
 /** M2.5-b5c-2b: a stop report's source is an approved card of this action (the purge whose run stopped). */
 export const STOP_SOURCE_ACTION = "teardown.purge";
+/** Design note 11 (Codex PR265-r4): the one action whose approval grant is always issued with exactly one use. */
+export const ONE_RUN_PURGE_ACTION = "teardown.purge";
 
 /** Actions that destroy data always go through gate 5 (typed confirmation), whatever the rule says. */
 export function isPurgeAction(action: string): boolean {
@@ -489,10 +491,12 @@ export class Approvals {
       projectId: card.projectId,
       sha: options.sha ?? null,
       expiresAt: new Date(at.getTime() + hours * 3600 * 1000),
-      // M2.5-b5c-2b design note 11 (Codex PR265-r1): a purge approval is one purge run, whatever the approve options
-      // say. Its grant has exactly one use, so the policy check (which spends uses one at a time, serialised) allows at
-      // most one run of the approval across every process; a duplicate run is refused `approval_required` (design note 8).
-      maxUses: isPurgeAction(card.action) ? 1 : options.maxUses ?? 1,
+      // M2.5-b5c-2b design note 11 (Codex PR265-r1): a teardown purge approval is one purge run, whatever the approve
+      // options say. Its grant has exactly one use, so the policy check (which spends uses one at a time, serialised)
+      // allows at most one run of the approval across every process; a duplicate run is refused `approval_required`
+      // (design note 8). Codex PR265-r4: only `teardown.purge` (M2.5's action); every other card, other purge-class
+      // actions included, keeps the `maxUses` KK approved.
+      maxUses: card.action === ONE_RUN_PURGE_ACTION ? 1 : options.maxUses ?? 1,
     };
   }
 
