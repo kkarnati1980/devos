@@ -154,27 +154,35 @@ test("β2 (design note 2, #255 pre-review low 5): keepCandidates picks this peri
   await rejected(p.id, new Date(from.getTime() - 1)); // an early ask's rejection, before purge_after
   const real = await rejected(p.id, new Date(from.getTime() + 1000));
   const later = await rejected(p.id, new Date(from.getTime() + 2000));
-  const mine = async () => (await q.keepCandidates("00000000-0000-0000-0000-000000000000", 10_000)).filter((r) => r.projectId === p.id);
+  const to = new Date(from.getTime() + 30 * DAY);
+  // Present at keep time and dated inside the next period (an app clock that ran ahead): used up by `keepArchived`.
+  const ahead = await rejected(p.id, new Date(to.getTime() + 1000));
+  // Codex PR199-r1: the page is sized from a count, so other tests' rows on the shared database never push this one off.
+  const mine = async () => {
+    const n = await db.project.count({ where: { stage: "archived", purgeAfter: { not: null } } });
+    return (await q.keepCandidates("00000000-0000-0000-0000-000000000000", n + 1)).filter((r) => r.projectId === p.id);
+  };
   const [row] = await mine();
   assert.equal(row.approvalId, real.id, "the period's oldest eligible rejection, not a retired one dated ahead");
   assert.deepEqual(row.purgeAfter, from);
   assert.deepEqual(row.createdAt, new Date(from.getTime() + 1000));
   // The cursor: a project id at or after this one is left out.
-  assert.equal((await q.keepCandidates(p.id, 10_000)).filter((r) => r.projectId === p.id).length, 0);
+  const n = await db.project.count({ where: { stage: "archived", purgeAfter: { not: null } } });
+  assert.equal((await q.keepCandidates(p.id, n + 1)).filter((r) => r.projectId === p.id).length, 0);
 
-  const to = new Date(from.getTime() + 30 * DAY);
   assert.equal(await q.keepArchived(p.id, from, to, real.id), true);
   const [ev] = await db.auditEvent.findMany({ where: { projectId: p.id, action: "teardown.keep_archived" } });
   assert.ok(ev.details.usedUp.includes(real.id) && ev.details.usedUp.includes(later.id), "every card of the closed period is used up by id");
   assert.ok(ev.details.usedUp.includes(retiredIds[0]), "including retired ones dated ahead (the list is by period, not eligibility)");
-  // A card dated inside the new period that the closed period already used up (an app clock that ran ahead, design
-  // note 2): listed in `usedUp`, so it is excluded by id, not by time.
-  const ahead = await rejected(p.id, new Date(to.getTime() + 1000));
-  // (audit_event is append-only, so the listing is a keep row of its own, as an earlier period would have written it.)
-  await db.auditEvent.create({ data: { actor: "system", action: "teardown.keep_archived", summary: "test", projectId: p.id, details: { approvalId: real.id, usedUp: [ahead.id] } } });
+  // The card dated inside the new period was present at keep time, so `keepArchived` used it up by id (design note 2).
+  assert.ok(ev.details.usedUp.includes(ahead.id), "a card dated after the new purge_after is used up too");
   assert.equal((await mine()).length, 0, "a used-up rejection is never a candidate, however its created_at sorts");
   assert.equal(await q.keepArchived(p.id, to, new Date(to.getTime() + 30 * DAY), ahead.id), false, "and never moves purge_after");
   assert.equal(await q.keepArchived(p.id, to, new Date(to.getTime() + 30 * DAY), real.id), false, "a used rejection never moves it twice");
   const fresh = await rejected(p.id, new Date(to.getTime() + 2000));
   assert.equal((await mine())[0]?.approvalId, fresh.id, "a new rejection of the new period is the next candidate");
+  // A keep row from before β2 (no `usedUp`) names a rejection only by `approvalId`: that id rule alone excludes it.
+  await db.auditEvent.create({ data: { actor: "system", action: "teardown.keep_archived", summary: "test", projectId: p.id, details: { approvalId: fresh.id, purgeAfter: to.toISOString() } } });
+  assert.equal((await mine()).length, 0, "a rejection named by a keep row's approvalId is never a candidate");
+  assert.equal(await q.keepArchived(p.id, to, new Date(to.getTime() + 30 * DAY), fresh.id), false, "and never moves purge_after");
 });

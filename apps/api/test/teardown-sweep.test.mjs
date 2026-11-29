@@ -377,6 +377,47 @@ test("β2 (#255 pre-review low 5): 60 retired rejections dated ahead never keep 
   }
 });
 
+test("β2 (Codex PR249-r2, design note 2): the Keep archived pass pages by project id, continues from its cursor, starts over after a short page, and one project's failure skips only it", async () => {
+  const ids = Array.from({ length: 1100 }, (_, i) => `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`);
+  const reads = [];
+  const kept = [];
+  const failing = ids[5];
+  const logs = [];
+  const open = new Set(ids);
+  const job = new TeardownSweepJob({
+    listDue: async () => [], project: async () => null, activeCounts: async () => ({}), cards: async () => [],
+    raise: async () => ({}), raiseLocked: async () => ({ refused: "test" }), expire: async () => [], unspentGrant: async () => null,
+    purge: async () => { throw new Error("no purge here"); },
+    keepCandidates: async (after, limit) => {
+      reads.push(after);
+      return ids.filter((id) => id > after && open.has(id)).slice(0, limit)
+        .map((id) => ({ projectId: id, purgeAfter: new Date(T0 - DAY), approvalId: `c-${id}`, decidedAt: new Date(T0 - DAY / 2), createdAt: new Date(T0 - DAY / 2) }));
+    },
+    keepArchived: async (id, from, to) => {
+      if (id === failing) throw new Error("lock timeout");
+      assert.equal(to.getTime(), T0 - DAY / 2 + KEEP_ARCHIVED_MS, "30 days after the later of purge_after and the decision");
+      kept.push(id);
+      open.delete(id);
+      return true;
+    },
+    log: (e) => logs.push(e), now: () => T0,
+  });
+  await job.tick();
+  assert.equal(reads.length, 20, "at most KEEP_PAGES pages per tick");
+  assert.equal(reads[0], "00000000-0000-0000-0000-000000000000");
+  for (let i = 1; i < reads.length; i++) assert.equal(reads[i], ids[i * 50 - 1], "each page continues after the last project id");
+  assert.equal(kept.length, 999, "every project but the failing one, in the first 1,000");
+  assert.deepEqual(logs.filter((e) => e.msg === "teardown-keep-archived-failed").map((e) => e.projectId), [failing]);
+  reads.length = 0;
+  await job.tick();
+  assert.equal(reads[0], ids[999], "the next tick continues from the cursor");
+  assert.equal(kept.length, 1099, "and reaches the rest");
+  reads.length = 0;
+  await job.tick();
+  assert.equal(reads[0], "00000000-0000-0000-0000-000000000000", "a short page started the cursor over");
+  assert.equal(logs.filter((e) => e.msg === "teardown-keep-archived-failed").length, 2, "only the failing project is retried");
+});
+
 test("β1: the executor and the close pass read only the store's chosen cards", async () => {
   const s = setup({ storeReads: true });
   await s.job.tick();
@@ -571,7 +612,11 @@ test("pre-review 6: the production queries: an unspent grant only, and Keep arch
   const tx = {
     approvalGrant: { findMany: async (q) => { seen.push(["grant", q]); return [{ id: "g1", uses: 0, maxUses: 1 }]; } },
     $executeRawUnsafe: async (sql, ...params) => { seen.push(["update", { sql, params }]); return 1; },
-    $queryRawUnsafe: async (sql, ...params) => { seen.push(["used", { sql, params }]); return [{ id: "a1" }]; },
+    $queryRawUnsafe: async (sql, ...params) => {
+      if (sql.includes("pg_advisory_xact_lock")) { seen.push(["lock", params]); return [{ locked: 1 }]; }
+      seen.push(["used", { sql, params }]);
+      return [{ id: "a1" }];
+    },
     auditEvent: { create: async (q) => { seen.push(["audit", q]); return {}; } },
   };
   const db = { $transaction: async (fn, o) => { seen.push(["tx", o]); return fn(tx); } };
@@ -602,6 +647,9 @@ test("pre-review 6: the production queries: an unspent grant only, and Keep arch
   assert.equal(audit.details.approvalId, "a1");
   // β2 (design note 2): the closed period's cards are used up by id, read after the move, from `from` on.
   assert.deepEqual(audit.details.usedUp, ["a1"]);
+  const order = seen.map((x) => x[0]).filter((k) => k === "lock" || k === "update" || k === "used");
+  assert.deepEqual(order, ["lock", "update", "used"], "the lifecycle lock comes first (β2 pre-review low 2)");
+  assert.deepEqual(seen.find((x) => x[0] === "lock")[1], [P]);
   assert.deepEqual(seen.find((x) => x[0] === "used")[1].params, [P, `project:${P}`, from]);
   assert.match(u.sql, /a\.created_at >= p\.purge_after/);
   assert.match(u.sql, /k\.details -> 'usedUp' @> jsonb_build_array\(a\.id::text\)/);

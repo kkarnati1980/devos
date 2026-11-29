@@ -10,6 +10,7 @@ import { PROVISIONER_IDENTITY } from "./provision-runtime.js";
 import { teardownResource } from "./teardown-wiring.js";
 import { TeardownSweepJob, type PurgeCardLike, type TeardownSweepDeps } from "./teardown-sweep.js";
 import { CURRENT_ARCHIVE_CARD_SQL } from "./provision-probe-purge.js";
+import { PROJECT_LOCK_SQL } from "./approvals.js";
 import type { ScanReportLike, TeardownActions, TeardownProjectRow, TeardownReader, TeardownServices } from "./teardown-routes.js";
 
 type Authorize = (action: string, resource: string) => Promise<"allow" | "deny" | "require_approval">;
@@ -182,6 +183,10 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
     },
     keepArchived: (projectId: string, from: Date, to: Date, approvalId: string) =>
       tx(async (t: any) => {
+        // β2 (pre-review low 2): the project's lifecycle lock first, the order every purge-card raise uses, so no card
+        // of this project commits between the move and the `usedUp` read below (an INSERT only takes FOR KEY SHARE on
+        // the project row, which the UPDATE's row lock does not block).
+        await t.$queryRawUnsafe(PROJECT_LOCK_SQL, projectId);
         // β1 (pre-review low 1 of #254, design note 5): the rejected card must be this project's purge card of its
         // current archive, decided in this statement (`CURRENT_ARCHIVE_CARD_SQL`): a rejection an Archive retired, or
         // one raised before this archive, never moves `purge_after`, however its `created_at` sorts. Moving the
@@ -195,7 +200,7 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
         if (n !== 1) return false;
         // β2 (design note 2): every purge card the closed period admitted (raised at or after its `purge_after`) is used
         // up with it, by id, so none is admitted again to a later period however it sorts. Read in this transaction,
-        // after the row update above (which holds the project row), bounded by one project's purge cards.
+        // under the lifecycle lock taken above, bounded by one project's purge cards.
         const used: { id: string }[] = await t.$queryRawUnsafe(
           `SELECT a.id::text AS id FROM approval a WHERE a.project_id = $1::uuid AND a.action = 'teardown.purge'
              AND a.target = $2 AND a.created_at >= $3::timestamptz ORDER BY a.id`, projectId, `project:${projectId}`, from);
