@@ -93,6 +93,12 @@ export interface TeardownSweepDeps {
    * `due`) its purge date has passed at the app clock that dates the card. A refusal writes nothing and comes back as its code.
    */
   raiseLocked(card: ReturnType<typeof purgeCard>, guard: { archivedAt: Date; due: boolean; blockers?: PurgeBlockers }): Promise<{ id: string } | { refused: string }>;
+  /**
+   * M2.5-b5c-1 (DEVOS-255): the stop report goes through the same guarded raise (`due` false): it is written only while
+   * the row is still the archive the purge ran on, under the lifecycle lock. A pending stop report is returned as on main
+   * (dedupe); replacing it is b5c-2. The wiring is the same `Approvals.raiseGuardedCard`.
+   */
+  raiseLocked(card: ReturnType<typeof purgeStoppedCard>, guard: { archivedAt: Date; due: false }): Promise<{ id: string } | { refused: string }>;
   /** `Approvals.expireCardsById`. */
   expire(ids: readonly string[], reason: string): Promise<string[]>;
   /**
@@ -263,6 +269,8 @@ export class TeardownSweepJob {
    * needs KK's approval before anything more is deleted.
    */
   private readonly stopsOwed = new Map<string, { p: TeardownProject; code: string }>();
+  /** M2.5-b5c-1: the guarded refusals after which an owed stop report is dropped: the archive it is about is gone. */
+  private static readonly STOP_GONE = new Set(["not_archived", "archive-changed", "project-not-found"]);
   private readonly now: () => number;
 
   constructor(private readonly d: TeardownSweepDeps) {
@@ -462,11 +470,39 @@ export class TeardownSweepJob {
     await this.deliverStops();
   }
 
+  /**
+   * M2.5-b5c-1 (DEVOS-255): every owed stop report goes through the guarded raise, bound to the archive the purge ran on.
+   * A Restore, a new Archive or a deleted row since then is KK's newer word: the report is dropped (logged), never written
+   * for another archive. Any other refusal, or an error, keeps it owed for the next tick.
+   */
   private async deliverStops(): Promise<void> {
-    for (const [id, o] of this.stopsOwed) {
+    // Design note 5: an entry is acted on only while it is still the project's owed stop (the same object). A newer stop
+    // replaces the entry; the older one is then skipped, and only its own entry is ever deleted.
+    const current = (id: string, o: object) => this.stopsOwed.get(id) === o;
+    const done = (id: string, o: object) => {
+      if (current(id, o)) this.stopsOwed.delete(id);
+    };
+    for (const [id, o] of [...this.stopsOwed]) {
+      if (!current(id, o)) continue;
       try {
-        await this.d.raise(purgeStoppedCard(o.p, o.code, await this.d.activeCounts(o.p.id)));
-        this.stopsOwed.delete(id);
+        if (!o.p.archivedAt) {
+          done(id, o);
+          this.d.log({ level: "info", msg: "teardown-stop-card-skipped", projectId: o.p.id, code: "not_archived" });
+          continue;
+        }
+        const card = purgeStoppedCard(o.p, o.code, await this.d.activeCounts(o.p.id));
+        if (!current(id, o)) continue;
+        const r = await this.d.raiseLocked(card, { archivedAt: o.p.archivedAt, due: false });
+        if ("refused" in r) {
+          if (TeardownSweepJob.STOP_GONE.has(r.refused)) {
+            done(id, o);
+            this.d.log({ level: "info", msg: "teardown-stop-card-skipped", projectId: o.p.id, code: r.refused });
+          } else {
+            this.d.log({ level: "warn", msg: "teardown-card-failed", projectId: o.p.id, code: r.refused });
+          }
+          continue;
+        }
+        done(id, o);
       } catch {
         this.d.log({ level: "warn", msg: "teardown-card-failed", projectId: o.p.id, code: o.code });
       }

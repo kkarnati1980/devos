@@ -8,7 +8,7 @@ import { randomBytes } from "node:crypto";
 import pg from "pg";
 import { createDb } from "@devos/db";
 import { Approvals, PrismaApprovalStore } from "../dist/approvals.js";
-import { purgeCard } from "../dist/teardown-sweep.js";
+import { purgeCard, purgeStoppedCard } from "../dist/teardown-sweep.js";
 
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("DATABASE_URL is required for test:db");
@@ -690,4 +690,33 @@ test("β3, b5b-2 decision 7 (Codex PR257-r1 low): a supersede of a project purge
   } finally {
     await holder.end();
   }
+});
+
+// M2.5-b5c (DEVOS-255): the stop report goes through the guarded raise. It is written only while the row is still the
+// archive the purge ran on and waits on the lifecycle lock (b5c-1; replacing a pending report is b5c-2).
+const stopsOf = (projectId, status) => db.approval.findMany({ where: { projectId, action: "teardown.stop-report", ...(status ? { status } : {}) }, orderBy: { createdAt: "asc" } });
+const stopGuard = (p, archivedAt) => ({ projectId: p.id, archivedAt, due: false });
+
+test("M2.5-b5c: a stop report waits on the lifecycle lock and is refused after a Restore; nothing is written", async () => {
+  const archivedAt = new Date(Date.now() - 31 * DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() - DAY) });
+  const holder = new pg.Client({ connectionString: url });
+  await holder.connect();
+  try {
+    await holder.query("SELECT pg_advisory_lock(hashtext('devos:provision'), hashtext($1))", [p.id]);
+    let settled = false;
+    const raising = approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", { github: 1 }), stopGuard(p, archivedAt)).finally(() => { settled = true; });
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(settled, false, "the stop report waits on the lock");
+    await holder.query("UPDATE project SET stage = 'live', archived_at = NULL, purge_after = NULL WHERE id = $1::uuid", [p.id]);
+    await holder.query("SELECT pg_advisory_unlock(hashtext('devos:provision'), hashtext($1))", [p.id]);
+    assert.deepEqual(await raising, { refused: "not_archived" });
+    assert.equal((await stopsOf(p.id)).length, 0);
+  } finally {
+    await holder.end();
+  }
+  // A new archive since the purge read the row: refused, nothing written.
+  const q = await mk({ stage: "archived", archivedAt: new Date(Date.now() - DAY), purgeAfter: new Date(Date.now() + 29 * DAY) });
+  assert.deepEqual(await approvals.raiseGuardedCard(purgeStoppedCard(q, "leftover", {}), stopGuard(q, archivedAt)), { refused: "archive-changed" });
+  assert.equal((await stopsOf(q.id)).length, 0);
 });
