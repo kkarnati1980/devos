@@ -1,6 +1,7 @@
 // M2.5-b5a (DEVOS-255, docs/modules/M2.5.md "M2.5-b5a"): the guarded purge-card raise against real Postgres. One
 // transaction takes the project's lifecycle lock (the same key Archive, Restore and Purge hold as a session lock),
-// re-reads the row (the due check at the app clock, decision 9) and writes the card only if the row is still the archive the caller read.
+// re-reads the row (since β3 the due check and the card's date on the database clock, b5b decision 1) and writes the card
+// only if the row is still the archive the caller read.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -15,8 +16,9 @@ const db = createDb(url);
 after(() => db.$disconnect());
 
 const DAY = 86_400_000;
-// The app clock is pinned far in the past (a clock moved back): a card is never floored at the archive; design note 6(a)
-// (Codex PR253-r5): a guarded raise under it is refused `clock-behind-archive` before it writes anything.
+// The app clock is pinned far in the past (a clock moved back). Since β3 (b5b decision 1) the guarded raise ignores it:
+// the database clock runs the due check and dates the card. A clock behind the archive is now the database clock behind an
+// archive the app clock stamped ahead before β3 (`aheadArchive` below); design note 6(a) refuses that, never floors.
 const APP_NOW = Date.parse("2001-01-01T00:00:00Z");
 const approvals = new Approvals({ store: new PrismaApprovalStore(db, 5000), grants: null, notifier: null, verifyKkSession: () => false, now: () => APP_NOW });
 
@@ -26,23 +28,34 @@ const mk = async (data) => {
 };
 const cardsOf = (projectId) => db.approval.findMany({ where: { projectId, action: "teardown.purge" } });
 
-test("an archived, due row gets one card, dated by the app clock alone", async () => {
+const dbNow = async () => (await db.$queryRaw`SELECT clock_timestamp() AS t`)[0].t.getTime();
+// An archive the app clock stamped a day ahead of Postgres before β3: the database clock is behind it.
+const aheadArchive = () => new Date(Date.now() + DAY);
+
+test("β3 (b5b decision 1): an archived, due row gets one card, dated by the database clock alone, in whole ms", async () => {
   const archivedAt = new Date(Date.now() - 31 * DAY);
   const purgeAfter = new Date(Date.now() - DAY);
-  // Codex PR242-r4: the due check and the card's date use one clock, the app clock. With it ahead of purge_after the
-  // daily card is dated by the app clock itself (no purge_after floor).
+  // The app clock is 5 minutes ahead; the card is dated by Postgres, not by it (was Codex PR242-r4's app clock).
   const appNow = Date.now() + 5 * 60_000;
   const ahead = new Approvals({ store: new PrismaApprovalStore(db, 5000), grants: null, notifier: null, verifyKkSession: () => false, now: () => appNow });
   const p = await mk({ stage: "archived", archivedAt, purgeAfter });
+  const t0 = await dbNow();
   const c = await ahead.raiseGuardedCard(purgeCard(p, { github: 1 }), { projectId: p.id, archivedAt, due: true });
+  const t1 = await dbNow();
   assert.equal(typeof c.id, "string");
-  assert.equal(c.createdAt.getTime(), appNow, "a daily card: the app clock");
-  // Codex PR242-r5: the app clock pinned to 2001, behind the archive, never dates an early ask's card at an archived_at
-  // floor. Design note 6(a) (Codex PR253-r5): it raises no card at all, since one dated by that clock could never purge.
+  assert.ok(c.createdAt.getTime() >= t0 - 1 && c.createdAt.getTime() <= t1, "a daily card: the database clock");
+  assert.notEqual(c.createdAt.getTime(), appNow);
+  const ms = (await db.$queryRaw`SELECT (created_at = date_trunc('milliseconds', created_at)) AS w FROM approval WHERE id = ${c.id}::uuid`)[0];
+  assert.equal(ms.w, true, "whole milliseconds, as archived_at");
+  // Under the app clock pinned to 2001 an early ask is still dated by Postgres, in this archive (no floor is needed).
   const early = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + DAY) });
   const e = await approvals.raiseGuardedCard(purgeCard(early, {}), { projectId: early.id, archivedAt, due: false });
-  assert.deepEqual(e, { refused: "clock-behind-archive" }, "an early ask under a behind clock: no card, floored or not");
-  assert.equal((await cardsOf(early.id)).length, 0);
+  assert.ok(e.createdAt.getTime() >= t0 - 1, "the 2001 app clock dates nothing");
+  // Design note 6(a): with the database clock behind the archive (stamped ahead before β3), no card at all, floored or not.
+  const behind = aheadArchive();
+  const b = await mk({ stage: "archived", archivedAt: behind, purgeAfter: new Date(behind.getTime() + 30 * DAY) });
+  assert.deepEqual(await ahead.raiseGuardedCard(purgeCard(b, {}), { projectId: b.id, archivedAt: behind, due: false }), { refused: "clock-behind-archive" });
+  assert.equal((await cardsOf(b.id)).length, 0);
   assert.equal((await cardsOf(p.id)).length, 1);
   // A second guarded raise dedupes onto the pending card, as raiseCard does.
   const again = await ahead.raiseGuardedCard(purgeCard(p, { github: 1 }), { projectId: p.id, archivedAt, due: true });
@@ -50,12 +63,18 @@ test("an archived, due row gets one card, dated by the app clock alone", async (
   assert.equal((await cardsOf(p.id)).length, 1);
 });
 
-test("Codex PR242-r4: the app clock pinned before purge_after gives not-due, even though Postgres sees the row as due", async () => {
+test("β3 (b5b decision 1, replaces Codex PR242-r4's app clock): the due check runs on the database clock that dates the card", async () => {
   const archivedAt = new Date(Date.now() - 31 * DAY);
+  // `approvals` runs at 2001, but purge_after (yesterday at the database clock) has passed in Postgres: due.
   const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() - DAY) });
-  // `approvals` runs at 2001: purge_after (yesterday at the database clock) has not passed on the app clock.
-  assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: true }), { refused: "not-due" });
-  assert.equal((await cardsOf(p.id)).length, 0);
+  const c = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: true });
+  assert.equal(typeof c.id, "string");
+  assert.ok(c.createdAt.getTime() >= p.purgeAfter.getTime(), "a daily card is dated at or after purge_after on one clock");
+  // An app clock a day ahead never makes a row due that Postgres sees as not yet due (purge_after an hour from now).
+  const ahead = new Approvals({ store: new PrismaApprovalStore(db, 5000), grants: null, notifier: null, verifyKkSession: () => false, now: () => Date.now() + DAY });
+  const q = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 3_600_000) });
+  assert.deepEqual(await ahead.raiseGuardedCard(purgeCard(q, {}), { projectId: q.id, archivedAt, due: true }), { refused: "not-due" });
+  assert.equal((await cardsOf(q.id)).length, 0);
 });
 
 test("refusals write nothing: not archived, another archive, not yet due, missing project", async () => {
@@ -66,7 +85,7 @@ test("refusals write nothing: not archived, another archive, not yet due, missin
   assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(rearchived, {}), { projectId: rearchived.id, archivedAt, due: true }), { refused: "archive-changed" });
   const kept = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 30 * DAY) });
   assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(kept, {}), { projectId: kept.id, archivedAt, due: true }), { refused: "not-due" });
-  // The early ask (due: false) on the same row raises (on the live clock: design note 6(a) refuses the 2001 one).
+  // The early ask (due: false) on the same row raises.
   assert.equal(typeof (await liveApprovals.raiseGuardedCard(purgeCard(kept, {}), { projectId: kept.id, archivedAt, due: false })).id, "string");
   for (const p of [building, rearchived]) assert.equal((await cardsOf(p.id)).length, 0, p.slug);
   const ghost = { id: "99999999-2222-4333-8444-555555555555", slug: "ghost" };
@@ -236,10 +255,17 @@ test("M2.5-b5e decision 21 item 10 (Codex PR245-r4): a cycle raise never commits
   const { probeCycleCard } = await import("../dist/provision-probe-purge.js");
   const archivedAt = new Date(Date.now() - 2 * DAY);
   const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
-  // The app clock (2001) is behind the current archive: a cycle raise is refused before any write.
-  assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, bindCycle: 11 }), { refused: "clock-behind-archive" });
-  assert.equal((await cardsOf(p.id)).length, 0, "no card");
-  assert.equal(await probeCycleCard(db, p.id, 11, 5000), null);
+  // β3: the database clock is behind an archive stamped ahead before β3: a cycle raise is refused before any write.
+  const behind = aheadArchive();
+  const b = await mk({ stage: "archived", archivedAt: behind, purgeAfter: new Date(behind.getTime() + 30 * DAY) });
+  assert.deepEqual(await liveApprovals.raiseGuardedCard(purgeCard(b, {}), { projectId: b.id, archivedAt: behind, due: false, bindCycle: 11 }), { refused: "clock-behind-archive" });
+  assert.equal((await cardsOf(b.id)).length, 0, "no card");
+  assert.equal(await probeCycleCard(db, b.id, 11, 5000), null);
+  // Under the app clock pinned to 2001 the cycle raise is no longer refused: the database clock dates it in this archive.
+  const p2 = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
+  const c2 = await approvals.raiseGuardedCard(purgeCard(p2, {}), { projectId: p2.id, archivedAt, due: false, bindCycle: 12 });
+  assert.ok(c2.createdAt.getTime() >= archivedAt.getTime());
+  assert.equal(await probeCycleCard(db, p2.id, 12, 5000), c2.id, "bound in its own transaction");
   // A pending card from before the archive (an earlier archive's card; design note 6(a) refuses a behind-clock raise, so
   // it is written directly): the cycle raise would dedupe onto it and could not bind it, so the whole transaction rolls back.
   const old = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "earlier archive", createdAt: new Date(archivedAt.getTime() - DAY) } });
@@ -382,22 +408,62 @@ test("Codex PR252-r4: an early ask never gets back a pending twin from an earlie
   assert.equal((await db.approval.findUnique({ where: { id: legacy3.id } })).status, "expired");
 });
 
-test("Codex PR253-r5 (design note 6(a)): a non-cycle guarded raise under an app clock behind the archive expires nothing and writes nothing", async () => {
-  const archivedAt = new Date(Date.now() - 2 * DAY);
-  const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
+test("Codex PR253-r5 (design note 6(a), on the database clock since β3): a non-cycle guarded raise under a clock behind the archive expires nothing and writes nothing", async () => {
+  // β3: the clock behind the archive is the database clock, behind an archive the app clock stamped ahead before β3.
+  const archivedAt = aheadArchive();
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(archivedAt.getTime() + 30 * DAY) });
   // An earlier archive's pending card: the stale-twin expiry (Codex PR252-r4) would expire it, then date the replacement
-  // by the 2001 app clock, before this archive, a card the executor would never use.
-  const legacy = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "legacy", createdAt: new Date(archivedAt.getTime() - DAY) } });
+  // by the database clock, before this archive, a card the executor would never use.
+  const legacy = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "legacy", createdAt: new Date(Date.now() - 2 * DAY) } });
   const audits = () => db.auditEvent.count({ where: { projectId: p.id } });
   const before = await audits();
   for (const due of [false, true]) {
-    assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due }), due ? { refused: "not-due" } : { refused: "clock-behind-archive" });
+    assert.deepEqual(await live.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due }), due ? { refused: "not-due" } : { refused: "clock-behind-archive" });
   }
   const cards = await cardsOf(p.id);
   assert.deepEqual(cards.map((c) => [c.id, c.status]), [[legacy.id, "pending"]], "nothing expired, nothing raised");
   assert.equal(await audits(), before, "no audit row");
-  // On the live clock the same ask expires the earlier card and raises one dated in this archive.
-  const got = await live.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
-  assert.ok(got.createdAt.getTime() >= archivedAt.getTime());
+  // Once the archive is at or before the database clock (a later Archive stamps it on that clock), the same ask expires
+  // the earlier card and raises one dated in this archive.
+  const now = new Date(Date.now() - 60_000);
+  await db.project.update({ where: { id: p.id }, data: { archivedAt: now, purgeAfter: new Date(now.getTime() + 30 * DAY) } });
+  const got = await live.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt: now, due: false });
+  assert.ok(got.createdAt.getTime() >= now.getTime());
   assert.equal((await db.approval.findUnique({ where: { id: legacy.id } })).status, "expired");
+});
+
+test("β3, b5b-2 decision 7: a plain raise of a project purge card is dated by the database clock, in whole ms, never floored; other cards keep the app clock", async () => {
+  const archivedAt = new Date(Date.now() - 2 * DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
+  // `approvals` runs at 2001.
+  const t0 = await dbNow();
+  const plain = await approvals.raiseCard(purgeCard(p, {}));
+  const t1 = await dbNow();
+  assert.ok(plain.createdAt.getTime() >= t0 - 1 && plain.createdAt.getTime() <= t1, "the database clock, not 2001");
+  const cmp = (await db.$queryRaw`SELECT (a.created_at = date_trunc('milliseconds', a.created_at)) AS w, (a.created_at >= p.archived_at) AS inside
+    FROM approval a JOIN project p ON p.id = a.project_id WHERE a.id = ${plain.id}::uuid`)[0];
+  assert.deepEqual([cmp.w, cmp.inside], [true, true], "whole ms, in this archive, compared in SQL");
+  const other = await approvals.raiseCard({ gate: "decision", action: "deploy.app", target: `project:${p.id}`, reason: "a decision", projectId: p.id });
+  assert.equal(other.createdAt.getTime(), APP_NOW, "a non-purge card keeps the app clock");
+  // Design note 6(a): never floored. Under an archive stamped ahead before β3 the card keeps the database time, so it sorts
+  // before the archive: no store read counts it, and the guarded raise expires it (Codex PR252-r4).
+  const behind = aheadArchive();
+  const q = await mk({ stage: "archived", archivedAt: behind, purgeAfter: new Date(behind.getTime() + 30 * DAY) });
+  const early = await approvals.raiseCard(purgeCard(q, {}));
+  assert.ok(early.createdAt.getTime() < behind.getTime(), "not floored at archived_at");
+  // The plain raise takes the project's lifecycle lock first, so it waits for an Archive (session lock) to finish.
+  const holder = new pg.Client({ connectionString: url });
+  await holder.connect();
+  try {
+    const r = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
+    await holder.query("SELECT pg_advisory_lock(hashtext('devos:provision'), hashtext($1))", [r.id]);
+    let settled = false;
+    const raising = approvals.raiseCard(purgeCard(r, {})).finally(() => { settled = true; });
+    await new Promise((res) => setTimeout(res, 500));
+    assert.equal(settled, false, "the plain purge-card raise waits on the lifecycle lock");
+    await holder.query("SELECT pg_advisory_unlock(hashtext('devos:provision'), hashtext($1))", [r.id]);
+    assert.equal(typeof (await raising).id, "string");
+  } finally {
+    await holder.end();
+  }
 });

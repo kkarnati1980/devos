@@ -187,3 +187,27 @@ test("β2 (design note 2, #255 pre-review low 5): keepCandidates picks this peri
   assert.equal((await mine()).length, 0, "a rejection named by a keep row's approvalId is never a candidate");
   assert.equal(await q.keepArchived(p.id, to, new Date(to.getTime() + 30 * DAY), fresh.id), false, "and never moves purge_after");
 });
+
+test("β3 (b5b decision 3): keepArchived computes the new date in Postgres, under the lock: greatest(purge_after, db now) + 30 days, never before the caller's `to`", async () => {
+  // purge_after passed a week ago; KK's rejection is today. The caller's `to` is purge_after + 30 days (an app clock a
+  // week behind would compute that); the stored date is the database clock's now + 30 days, later.
+  const from = new Date(Date.now() - 7 * DAY);
+  const p = await mk({ stage: "archived", archivedAt: new Date(from.getTime() - 30 * DAY), purgeAfter: from });
+  const c = await rejected(p.id, new Date(from.getTime() + 1000));
+  const to = new Date(from.getTime() + 30 * DAY);
+  const t0 = (await db.$queryRaw`SELECT clock_timestamp() AS t`)[0].t.getTime();
+  assert.equal(await q.keepArchived(p.id, from, to, c.id), true);
+  const t1 = (await db.$queryRaw`SELECT clock_timestamp() AS t`)[0].t.getTime();
+  const row = await db.project.findUnique({ where: { id: p.id }, select: { purgeAfter: true } });
+  assert.ok(row.purgeAfter.getTime() >= t0 - 1 + 30 * DAY && row.purgeAfter.getTime() <= t1 + 30 * DAY, "the database clock's now + 30 days");
+  const ms = (await db.$queryRaw`SELECT (purge_after = date_trunc('milliseconds', purge_after)) AS w FROM project WHERE id = ${p.id}::uuid`)[0];
+  assert.equal(ms.w, true, "whole milliseconds");
+  const [ev] = await db.auditEvent.findMany({ where: { projectId: p.id, action: "teardown.keep_archived" } });
+  assert.equal(ev.details.purgeAfter, row.purgeAfter.toISOString(), "the audit row names the date the row holds");
+  // A caller's `to` later than that is kept (the move only ever keeps the project archived longer).
+  const p2 = await mk({ stage: "archived", archivedAt: new Date(from.getTime() - 30 * DAY), purgeAfter: from });
+  const c2 = await rejected(p2.id, new Date(from.getTime() + 1000));
+  const far = new Date(Date.now() + 90 * DAY);
+  assert.equal(await q.keepArchived(p2.id, from, far, c2.id), true);
+  assert.deepEqual((await db.project.findUnique({ where: { id: p2.id }, select: { purgeAfter: true } })).purgeAfter, far);
+});

@@ -8,7 +8,7 @@ import { provisionConfig, vaultToken, type ProvisionModule } from "./provision-r
 import { teardownWiring, type ProvisionTeardownModule, type TeardownModule, type TeardownStoreLike } from "./teardown-wiring.js";
 import { PROVISIONER_IDENTITY } from "./provision-runtime.js";
 import { teardownResource } from "./teardown-wiring.js";
-import { TeardownSweepJob, type PurgeCardLike, type TeardownSweepDeps } from "./teardown-sweep.js";
+import { KEEP_ARCHIVED_MS, TeardownSweepJob, type PurgeCardLike, type TeardownSweepDeps } from "./teardown-sweep.js";
 import { CURRENT_ARCHIVE_CARD_SQL } from "./provision-probe-purge.js";
 import { PROJECT_LOCK_SQL } from "./approvals.js";
 import type { ScanReportLike, TeardownActions, TeardownProjectRow, TeardownReader, TeardownServices } from "./teardown-routes.js";
@@ -191,20 +191,28 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
         // current archive, decided in this statement (`CURRENT_ARCHIVE_CARD_SQL`): a rejection an Archive retired, or
         // one raised before this archive, never moves `purge_after`, however its `created_at` sorts. Moving the
         // candidate choice into the store (`keepCandidates`, `usedUp`) is β2.
-        const n: number = await t.$executeRawUnsafe(
-          `UPDATE project p SET purge_after = $3::timestamptz, updated_at = $5::timestamptz
+        // b5b decision 3 (β3): the new date is computed here, under the lock, on the database clock that stamps
+        // `purge_after`: `greatest(purge_after, db now) + 30 days`, never earlier than the caller's `to` (so the move
+        // can only keep the project archived longer than before), cut to whole milliseconds like every row time.
+        const moved: { purgeAfter: unknown }[] = await t.$queryRawUnsafe(
+          `UPDATE project p SET purge_after = greatest($3::timestamptz,
+                greatest(p.purge_after, date_trunc('milliseconds', clock_timestamp())) + ($5::bigint * interval '1 millisecond')),
+              updated_at = date_trunc('milliseconds', clock_timestamp())
             WHERE p.id = $1::uuid AND p.stage = 'archived' AND p.purge_after = $2::timestamptz
               AND EXISTS (SELECT 1 FROM approval a WHERE a.id = $4::uuid AND a.project_id = p.id AND a.status = 'rejected'
-                AND ${PURGE_CARD_OF_P} AND ${CURRENT_ARCHIVE_CARD_SQL} AND ${KEEP_ELIGIBLE_SQL})`,
-          projectId, from, to, approvalId, new Date());
-        if (n !== 1) return false;
+                AND ${PURGE_CARD_OF_P} AND ${CURRENT_ARCHIVE_CARD_SQL} AND ${KEEP_ELIGIBLE_SQL})
+            RETURNING p.purge_after AS "purgeAfter"`,
+          projectId, from, to, approvalId, KEEP_ARCHIVED_MS);
+        if (moved.length !== 1) return false;
+        const stored = moved[0]!.purgeAfter;
+        if (!(stored instanceof Date) || !Number.isFinite(stored.getTime())) throw new Error("keep-archived-unreadable");
         // β2 (design note 2): every purge card the closed period admitted (raised at or after its `purge_after`) is used
         // up with it, by id, so none is admitted again to a later period however it sorts. Read in this transaction,
         // under the lifecycle lock taken above, bounded by one project's purge cards.
         const used: { id: string }[] = await t.$queryRawUnsafe(
           `SELECT a.id::text AS id FROM approval a WHERE a.project_id = $1::uuid AND a.action = 'teardown.purge'
              AND a.target = $2 AND a.created_at >= $3::timestamptz ORDER BY a.id`, projectId, `project:${projectId}`, from);
-        await t.auditEvent.create({ data: { actor: "system", action: "teardown.keep_archived", summary: "Kept archived another 30 days (purge card rejected)", projectId, details: { approvalId, purgeAfter: to.toISOString(), usedUp: used.map((r) => r.id) } } });
+        await t.auditEvent.create({ data: { actor: "system", action: "teardown.keep_archived", summary: "Kept archived another 30 days (purge card rejected)", projectId, details: { approvalId, purgeAfter: stored.toISOString(), usedUp: used.map((r) => r.id) } } });
         return true;
       }),
     // β2 (design note 2, Codex PR249-r2): Keep archived's candidates, chosen here by the same eligibility keepArchived
@@ -258,9 +266,9 @@ export interface TeardownCardReads {
 }
 
 /**
- * The reads above, on Postgres. β1 wires all of them but `storeNow` into the sweep (`buildTeardownSweep`, docs/modules/M2.5.md
+ * The reads above, on Postgres. β1 wired all of them but `storeNow` into the sweep (`buildTeardownSweep`, docs/modules/M2.5.md
  * "β1"); dates stay on the app clock until β3, so each read chooses the same cards the page would, minus retired ids
- * and without the page. `storeNow` is wired with the clock cut-over (β3).
+ * and without the page. β3 wires `storeNow` with the clock cut-over.
  */
 export function teardownCardReads(db: any, timeoutMs: number): TeardownCardReads {
   const tx = <T>(fn: (tx: any) => Promise<T>): Promise<T> => db.$transaction(fn, { timeout: timeoutMs, maxWait: timeoutMs });
@@ -353,7 +361,8 @@ export function buildTeardownSweep(w: {
   const q = teardownSweepQueries(w.db, w.timeoutMs);
   const reads = teardownCardReads(w.db, w.timeoutMs);
   return new TeardownSweepJob({
-    // Codex PR242-r4 (decision 9): the due cutoff is the app clock, the one the guarded raise checks and dates by.
+    // b5b decision 8 (β3): `listDue` only picks candidates on the app clock; the guarded raise's due check, on the
+    // database clock under the lock, is the authority, so skew can delay a daily card by a run, never raise an undue one.
     listDue: q.listDue,
     project: async (id) => {
       const p = await store.project(id);
@@ -375,6 +384,8 @@ export function buildTeardownSweep(w: {
     queuedApprovals: reads.queuedApprovals,
     approvedCandidates: reads.approvedCandidates,
     pendingToClose: reads.pendingToClose,
+    // β3 (b5b-2 decision 6): the database clock, for the 7-day cutoff and the early ask's first clock filter.
+    storeNow: reads.storeNow,
     purge: async (projectId, grantId, cardCreatedAt) => {
       const wiring = await teardownWiring(pm, td, { gh, cf, store, db: w.db, projectId, owner: cfg.owner, timeoutMs: w.timeoutMs, linear: w.linear ?? null });
       const authorize = purgeCardAuthorizer(w.policy, projectId, grantId, cardCreatedAt, async () => (await store.project(projectId))?.archivedAt ?? null);
