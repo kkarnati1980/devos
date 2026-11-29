@@ -10,6 +10,7 @@ import { PROVISIONER_IDENTITY } from "./provision-runtime.js";
 import { teardownResource } from "./teardown-wiring.js";
 import { TeardownSweepJob, type PurgeCardLike, type TeardownSweepDeps } from "./teardown-sweep.js";
 import { CURRENT_ARCHIVE_CARD_SQL } from "./provision-probe-purge.js";
+import { PROJECT_LOCK_SQL } from "./approvals.js";
 import type { ScanReportLike, TeardownActions, TeardownProjectRow, TeardownReader, TeardownServices } from "./teardown-routes.js";
 
 type Authorize = (action: string, resource: string) => Promise<"allow" | "deny" | "require_approval">;
@@ -150,10 +151,18 @@ export interface TeardownSweepCards {
 /** A purge card of its own project, on that project's target, joined as `approval a` / `project p`. */
 const PURGE_CARD_OF_P = `a.action = 'teardown.purge' AND a.target = 'project:' || p.id::text`;
 /**
+ * β2 (design note 2): a rejection Keep archived may still act on (card `a` of project `p`): raised in the current
+ * `purge_after` period, and never used before, by id (its own keep row's `approvalId`, or listed in a keep row's
+ * `usedUp`), so a used rejection never moves `purge_after` twice however its `created_at` sorts.
+ */
+const KEEP_ELIGIBLE_SQL = `a.created_at >= p.purge_after AND NOT EXISTS (SELECT 1 FROM audit_event k WHERE k.project_id = p.id
+  AND k.action = 'teardown.keep_archived' AND (k.details ->> 'approvalId' = a.id::text OR k.details -> 'usedUp' @> jsonb_build_array(a.id::text)))`;
+
+/**
  * The teardown sweep's three production queries (M2.5-b2), split out of `buildTeardownSweep` so the Postgres test
  * (`test-db/teardown-sweep-queries.test.mjs`, DEVOS-112 follow-up) runs the exact query code against a real database.
  */
-export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived"> {
+export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived" | "keepCandidates"> {
   const tx = <T>(fn: (tx: any) => Promise<T>): Promise<T> => db.$transaction(fn, { timeout: timeoutMs, maxWait: timeoutMs });
   return {
     listDue: (now: Date, limit: number) =>
@@ -174,6 +183,10 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
     },
     keepArchived: (projectId: string, from: Date, to: Date, approvalId: string) =>
       tx(async (t: any) => {
+        // β2 (pre-review low 2): the project's lifecycle lock first, the order every purge-card raise uses, so no card
+        // of this project commits between the move and the `usedUp` read below (an INSERT only takes FOR KEY SHARE on
+        // the project row, which the UPDATE's row lock does not block).
+        await t.$queryRawUnsafe(PROJECT_LOCK_SQL, projectId);
         // β1 (pre-review low 1 of #254, design note 5): the rejected card must be this project's purge card of its
         // current archive, decided in this statement (`CURRENT_ARCHIVE_CARD_SQL`): a rejection an Archive retired, or
         // one raised before this archive, never moves `purge_after`, however its `created_at` sorts. Moving the
@@ -182,12 +195,37 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
           `UPDATE project p SET purge_after = $3::timestamptz, updated_at = $5::timestamptz
             WHERE p.id = $1::uuid AND p.stage = 'archived' AND p.purge_after = $2::timestamptz
               AND EXISTS (SELECT 1 FROM approval a WHERE a.id = $4::uuid AND a.project_id = p.id AND a.status = 'rejected'
-                AND ${PURGE_CARD_OF_P} AND ${CURRENT_ARCHIVE_CARD_SQL})`,
+                AND ${PURGE_CARD_OF_P} AND ${CURRENT_ARCHIVE_CARD_SQL} AND ${KEEP_ELIGIBLE_SQL})`,
           projectId, from, to, approvalId, new Date());
         if (n !== 1) return false;
-        await t.auditEvent.create({ data: { actor: "system", action: "teardown.keep_archived", summary: "Kept archived another 30 days (purge card rejected)", projectId, details: { approvalId, purgeAfter: to.toISOString() } } });
+        // β2 (design note 2): every purge card the closed period admitted (raised at or after its `purge_after`) is used
+        // up with it, by id, so none is admitted again to a later period however it sorts. Read in this transaction,
+        // under the lifecycle lock taken above, bounded by one project's purge cards.
+        const used: { id: string }[] = await t.$queryRawUnsafe(
+          `SELECT a.id::text AS id FROM approval a WHERE a.project_id = $1::uuid AND a.action = 'teardown.purge'
+             AND a.target = $2 AND a.created_at >= $3::timestamptz ORDER BY a.id`, projectId, `project:${projectId}`, from);
+        await t.auditEvent.create({ data: { actor: "system", action: "teardown.keep_archived", summary: "Kept archived another 30 days (purge card rejected)", projectId, details: { approvalId, purgeAfter: to.toISOString(), usedUp: used.map((r) => r.id) } } });
         return true;
       }),
+    // β2 (design note 2, Codex PR249-r2): Keep archived's candidates, chosen here by the same eligibility keepArchived
+    // re-checks, so used-up or retired rejections never take a page slot. One row per archived project (its oldest
+    // eligible rejection), project ids after the cursor, id order, bounded by `limit`.
+    keepCandidates: async (afterProjectId: string, limit: number) => {
+      const rows: any[] = await tx((t: any) => t.$queryRawUnsafe(
+        `SELECT p.id::text AS "projectId", p.purge_after AS "purgeAfter", c.id AS "approvalId", c.decided_at AS "decidedAt", c.created_at AS "createdAt"
+           FROM project p
+           CROSS JOIN LATERAL (SELECT a.id::text AS id, a.decided_at, a.created_at FROM approval a WHERE a.project_id = p.id
+              AND a.status = 'rejected' AND ${PURGE_CARD_OF_P} AND ${CURRENT_ARCHIVE_CARD_SQL} AND ${KEEP_ELIGIBLE_SQL}
+              ORDER BY a.created_at, a.id LIMIT 1) c
+          WHERE p.stage = 'archived' AND p.purge_after IS NOT NULL AND p.id > $1::uuid
+          ORDER BY p.id LIMIT $2::int`,
+        afterProjectId, limit));
+      return rows.map((r) => {
+        if (typeof r.projectId !== "string" || typeof r.approvalId !== "string" || !(r.purgeAfter instanceof Date)
+          || !(r.createdAt instanceof Date) || !(r.decidedAt === null || r.decidedAt instanceof Date)) throw new Error("keep-candidates-unreadable");
+        return { projectId: r.projectId, purgeAfter: r.purgeAfter, approvalId: r.approvalId, decidedAt: r.decidedAt, createdAt: r.createdAt };
+      });
+    },
   };
 }
 
@@ -343,6 +381,7 @@ export function buildTeardownSweep(w: {
       return td.purgeProject(projectId, { store, authorize, ops: wiring.ops, scanners: wiring.scanners, preflight: wiring.preflight });
     },
     keepArchived: q.keepArchived,
+    keepCandidates: q.keepCandidates,
     log: w.log,
   });
 }
