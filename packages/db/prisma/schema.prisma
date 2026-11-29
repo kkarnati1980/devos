@@ -870,6 +870,8 @@ model Approval {
   confirmationHash String?        @map("confirmation_hash")
   createdAt        DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt        DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
+  /// M2.5-b5c design note 7 (DEVOS-255): insert order, never a clock. Stop reports are ordered by their sources' seq.
+  seq              BigInt         @unique @default(autoincrement())
 
   project          Project?          @relation(fields: [projectId], references: [id], onDelete: Restrict)
   comments         ApprovalComment[]
