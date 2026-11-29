@@ -638,8 +638,8 @@ test("Codex PR181-r1: a due project whose card could not be raised is retried on
 
 
 // DEVOS-246 (M2.5-b3, decision 2): KK's early ask raises the same gate-5 card; nothing is deleted until it is approved.
-const early = () => {
-  const s = setup();
+const early = (opts = {}) => {
+  const s = setup(opts);
   const p = s.projects.get(P);
   p.archivedAt = new Date(T0 - 2 * DAY);
   p.purgeAfter = new Date(T0 + 28 * DAY);
@@ -688,23 +688,26 @@ test("M2.5-b3: a rejected early card leaves purge_after as is and does not use u
 });
 
 test("M2.5-b3: unknown and not-archived projects are refused; a pending card from an earlier archive is closed, never linked", async () => {
-  const s = early();
-  assert.deepEqual(await s.job.askPurge(Q), { ok: false, code: "project-not-found" });
-  s.projects.get(P).stage = "building";
-  assert.deepEqual(await s.job.askPurge(P), { ok: false, code: "not_archived" });
-  assert.equal(await s.job.pendingCard(s.projects.get(P)), null);
-  assert.equal((await s.purgeCards()).length, 0);
-  // A card raised in an earlier archive, then Restore and Archive again before the job's next tick.
-  s.projects.get(P).stage = "archived";
-  const old = await s.job.askPurge(P);
-  s.advance(60_000);
-  s.projects.get(P).archivedAt = new Date(s.now());
-  assert.equal(await s.job.pendingCard(s.projects.get(P)), null, "an old archive's card is not linked");
-  const r = await s.job.askPurge(P);
-  assert.equal(r.raised, true);
-  assert.notEqual(r.approvalId, old.approvalId);
-  assert.equal((await s.store.get(old.approvalId)).status, "expired");
-  assert.equal(await s.job.pendingCard(s.projects.get(P)), r.approvalId);
+  // β1 (re-review nit): `pendingCard` and the ask on both wirings.
+  for (const storeReads of [false, true]) {
+    const s = early({ storeReads });
+    assert.deepEqual(await s.job.askPurge(Q), { ok: false, code: "project-not-found" });
+    s.projects.get(P).stage = "building";
+    assert.deepEqual(await s.job.askPurge(P), { ok: false, code: "not_archived" });
+    assert.equal(await s.job.pendingCard(s.projects.get(P)), null);
+    assert.equal((await s.purgeCards()).length, 0);
+    // A card raised in an earlier archive, then Restore and Archive again before the job's next tick.
+    s.projects.get(P).stage = "archived";
+    const old = await s.job.askPurge(P);
+    s.advance(60_000);
+    s.projects.get(P).archivedAt = new Date(s.now());
+    assert.equal(await s.job.pendingCard(s.projects.get(P)), null, "an old archive's card is not linked");
+    const r = await s.job.askPurge(P);
+    assert.equal(r.raised, true);
+    assert.notEqual(r.approvalId, old.approvalId);
+    assert.equal((await s.store.get(old.approvalId)).status, "expired");
+    assert.equal(await s.job.pendingCard(s.projects.get(P)), r.approvalId);
+  }
 });
 
 // Pre-review (M2.5-b3) 1 and 2: the ask after a stopped, waiting or still-running approved purge. The grant stays
