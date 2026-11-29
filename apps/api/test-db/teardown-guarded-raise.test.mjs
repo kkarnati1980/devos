@@ -584,12 +584,15 @@ test("M2.5-b5b-2: the AT10 proof on real main-chain receipts: the card's own gra
       c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
       g = await approve(p, c);
       const lag = new Date(new Date(c.createdAt).getTime() - DAY);
+      // Codex PR271-r1 low: in the other-grant branch the card's own receipt comes first, so the window is never empty
+      // and `false` can only come from the lagging receipt being counted and its grant rejected.
+      if (!own) await receipt(p.id, g.id);
       await receipt(p.id, own ? g.id : (await grant(p.id, null)).id, lag);
       const [r] = await db.$queryRawUnsafe(`SELECT ts FROM policy_decision WHERE chain = 'main' ORDER BY seq DESC LIMIT 1`);
       assert.equal(r.ts.getTime(), lag.getTime(), "the receipt is dated before the card was raised");
       await purged(p);
       o = await probeCardOutcome(db, p.id, c.id, 5000);
-      assert.equal(o.byCard, own, own ? "a lagging-clock purge under the card's grant after the raise is a proof" : "a lagging-clock purge under another grant after the raise is never a pass");
+      assert.equal(o.byCard, own, own ? "a lagging-clock purge under the card's grant after the raise is a proof" : "a lagging-clock purge under another grant after the raise fails the proof, even beside the card's own purge");
     }
     ran = true;
     throw ROLLBACK;
