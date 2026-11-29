@@ -635,8 +635,8 @@ export interface RaiseGuard {
   /**
    * M2.5-b5c design note 6 (Codex PR261-r5): required with `replacePending`. The id of the approved purge card whose run
    * stopped (the stop's cause), recorded in the raise's audit details beside `deliveryKey`. The raise orders stops by
-   * their sources' database-stamped `created_at` (then id): a delivery whose source is older than a pending twin's is
-   * refused `stop-superseded`, with nothing written, whatever order the deliveries arrive in.
+   * their sources' insert order (`approval.seq`, design note 7): a delivery whose source is older than that of a report
+   * already raised is refused `stop-superseded`, with nothing written, whatever order the deliveries arrive in.
    */
   stopSource?: string;
 }
@@ -1058,12 +1058,15 @@ export class MemoryApprovalStore implements ApprovalStore {
     if (guard.stopSource) this.sources.set(r.card.id, guard.stopSource);
     return r;
   }
-  /** Design note 6: is the source `sid` newer than `mine` (by `createdAt`, then id)? No recorded or known source is older. */
+  /**
+   * Design notes 6–7: is the source `sid` newer than `mine`, by insert order (the memory twin of Postgres's `seq`; a Map
+   * keeps insertion order), never by a clock? No recorded source, or one of another project, is older.
+   */
   private newerSource(sid: string | undefined, mine: Card): boolean {
     const s = sid ? this.cards.get(sid) : undefined;
     if (!s || s.projectId !== mine.projectId) return false;
-    const d = s.createdAt.getTime() - mine.createdAt.getTime();
-    return d > 0 || (d === 0 && s.id > mine.id);
+    const order = [...this.cards.keys()];
+    return order.indexOf(s.id) > order.indexOf(mine.id);
   }
 
   private raiseNow(input: CardInput, blocks: readonly string[], audit: AuditEntry, now: Date) {
@@ -1405,6 +1408,8 @@ export class PrismaApprovalStore implements ApprovalStore {
         // A report already raised for a newer stop, in any status (KK may have answered it, or it expired), wins: this
         // older delivery writes nothing. A report with no recorded source (legacy, or raised before b5c-2) is older.
         // Every recorded source is a uuid validated at the raise, so the cast is safe and uses the primary key.
+        // Design note 7 (Codex PR263-r1): "newer" is the source's insert order (`seq`, a sequence), never a clock, which can
+        // step back. Purge cards of a project are inserted under its lifecycle lock, so their seq order is their order.
         const newer: { n: number }[] = await tx.$queryRaw`
           SELECT count(*)::int AS n FROM audit_event e
           JOIN approval c ON c.id = (e.details->>'approvalId')::uuid
@@ -1413,7 +1418,7 @@ export class PrismaApprovalStore implements ApprovalStore {
           WHERE e.project_id = ${guard.projectId}::uuid AND e.action = 'approval.raised' AND e.details ? 'stopSource'
             AND c.project_id IS NOT DISTINCT FROM ${input.projectId ?? null}::uuid AND c.gate = ${input.gate}::gate
             AND c.action = ${input.action} AND c.target = ${input.target}
-            AND (s.created_at, s.id) > (m.created_at, m.id)`;
+            AND s.seq > m.seq`;
         if ((newer[0]?.n ?? 0) > 0) return { refused: "stop-superseded" };
         if (twins.length) {
           const ids = twins.map((t) => t.id);

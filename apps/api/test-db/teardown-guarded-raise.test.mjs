@@ -778,13 +778,15 @@ test("M2.5-b5c design note 4 (Codex PR261-r3): a pending report with the same te
   assert.deepEqual((await stopsOf(p.id, "pending")).map((c) => c.id), [r.id]);
 });
 
-test("M2.5-b5c design note 6 (Codex PR261-r5): stops are ordered by their sources' database dates: an older stop's delivery after a newer report is refused and writes nothing", async () => {
+test("M2.5-b5c design notes 6–7 (Codex PR261-r5, PR263-r1): stops are ordered by their sources' insert order, never a clock: an older stop's delivery after a newer report is refused and writes nothing", async () => {
   const archivedAt = new Date(Date.now() - 31 * DAY);
   const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() - DAY) });
   // (c) A legacy pending report with no recorded source (raised before b5c-2) is older than any stop: replaced.
   const legacy = await db.approval.create({ data: { ...purgeStoppedCard(p, "leftover", {}), projectId: p.id } });
   const older = await mkSource(p);
-  const newer = await mkSource(p);
+  // Design note 7 (Codex PR263-r1): the database clock stepped back, so the newer source is dated a day before the older
+  // one; it is still newer (its seq is larger).
+  const newer = await mkSource(p, new Date(Date.now() - DAY));
   const n = await approvals.raiseGuardedCard(purgeStoppedCard(p, "provider_forbidden", {}), await stopGuard(p, archivedAt, randomUUID(), newer));
   assert.ok(n.reason.endsWith(` It replaces the earlier report ${legacy.id}, now closed.`));
   const raisedN = await db.auditEvent.findMany({ where: { projectId: p.id, action: "approval.raised" } });

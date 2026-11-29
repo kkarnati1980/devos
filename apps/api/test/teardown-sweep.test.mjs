@@ -1254,7 +1254,8 @@ test("M2.5-b5b-2a-2 design note 3: the memory store's retired mark is the sweep'
 
 // M2.5-b5c (DEVOS-255, docs/modules/M2.5.md "M2.5-b5c decisions"): the stop report through the guarded raise.
 const stopCards = (s, status) => s.approvals.store.list({ action: PURGE_STOPPED_ACTION, limit: 10, ...(status ? { status } : {}) });
-// M2.5-b5c design note 6: a stop's source, the approved purge card whose run stopped; it orders stops by its `createdAt`.
+// M2.5-b5c design notes 6–7: a stop's source, the approved purge card whose run stopped; stops are ordered by the order
+// their sources were inserted (never by `at`, which only dates the card).
 let sourceN = 0;
 const stopSource = (s, at = s.now()) => {
   const id = `${String(++sourceN).padStart(8, "0")}-0000-4000-8000-000000000000`;
@@ -1456,7 +1457,8 @@ test("M2.5-b5c design note 6 (Codex PR261-r5): stops are ordered by their source
   const p = s.projects.get(P);
   const g = (deliveryKey, src) => ({ projectId: P, archivedAt: p.archivedAt, due: false, replacePending: STOP_REPLACED_REASON, deliveryKey, stopSource: src });
   const older = stopSource(s, s.now() - 2000);
-  const newer = stopSource(s, s.now() - 1000);
+  // Design note 7 (Codex PR263-r1): the clock stepped back, so the newer source has the earlier date; order is insert order.
+  const newer = stopSource(s, s.now() - 5000);
   // (c) A legacy pending report (raised before b5c-2, no recorded source) is older than any stop: replaced.
   const legacy = await s.approvals.raiseCard(purgeStoppedCard(p, "leftover", { github: 1 }));
   const n = await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "provider_forbidden", {}), g("11111111-2222-4333-8444-555555555555", newer));
