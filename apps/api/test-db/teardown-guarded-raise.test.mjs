@@ -426,6 +426,20 @@ test("M2.5-b5b-2: the AT10 proof on real main-chain receipts: the card's own gra
   await db.auditEvent.create({ data: { actor: "agent", projectId: p.id, action: "teardown.purge_card_raise", summary: "not the system", details: rec.details } });
   o = await probeCardOutcome(db, p.id, c.id, 5000);
   assert.deepEqual([o.byCard, o.raisedAgoMs], [false, null], "a non-system raise record is no record");
+
+  // 4. (Codex PR250-r4) 25 newer approved cards whose grants are spent or revoked never hide the tracked card: the
+  // purge ran under its own older grant, and the proof is one aggregate, with no page of cards.
+  p = await setUp();
+  c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+  g = await approve(p, c);
+  for (let i = 0; i < 25; i++) {
+    const n = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "newer", status: "approved", decidedAt: new Date(), decidedBy: "kk", confirmationHash: "h", createdAt: new Date(Date.now() + 60_000 + i) } });
+    await db.approvalGrant.create({ data: { approvalId: n.id, projectId: p.id, scopeAction: "teardown.purge", issuedBy: "kk:test", expiresAt: new Date(Date.now() + DAY), ...(i % 2 ? { uses: 1 } : { revokedAt: new Date() }) } });
+  }
+  await receipt(p.id, g.id);
+  await purged(p);
+  o = await probeCardOutcome(db, p.id, c.id, 5000);
+  assert.deepEqual([o.card, o.byCard], ["approved", true], "the receipt names the tracked card's grant, so the proof holds");
 });
 
 test("M2.5-b5b-2 decision 7 (Codex PR248-r4): a plain purge-card raise (KK's early ask) is dated by the database clock, never before its archive", async () => {
