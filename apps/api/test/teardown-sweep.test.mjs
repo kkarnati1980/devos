@@ -816,3 +816,20 @@ test("Codex PR253-r5 (design note 6(a)): with the app clock behind the archive, 
   assert.equal(s.store.cards.get(legacy.id).status, "expired");
   assert.ok(s.store.cards.get(ok.approvalId).createdAt.getTime() >= archivedAt.getTime());
 });
+
+test("Codex PR254-r1 (design note 6(a)): a clock that moves behind the archive during the ask's awaits leaves the earlier card pending", async () => {
+  const s = setup();
+  const legacy = await s.approvals.raiseCard(purgeCard({ id: P, slug: "acme" }, {})); // dated T0, an earlier archive's card
+  const archivedAt = new Date(T0 + DAY);
+  Object.assign(s.projects.get(P), { archivedAt, purgeAfter: new Date(archivedAt.getTime() + 30 * DAY) });
+  s.advance(DAY + 1000); // the ask's own clock check passes
+  const counts = s.job["d"].activeCounts;
+  s.job["d"].activeCounts = async (id) => { s.advance(-2000); return counts(id); }; // then the clock moves back
+  assert.deepEqual(await s.job.askPurge(P), { ok: false, code: "clock-behind-archive" });
+  assert.deepEqual((await s.purgeCards()).map((c) => [c.id, c.status]), [[legacy.id, "pending"]], "the refusal expired nothing");
+  // With the clock past the archive again, the guarded raise expires it and raises this archive's card in one step.
+  s.advance(5000);
+  const ok = await s.job.askPurge(P);
+  assert.equal(ok.raised, true);
+  assert.equal(s.store.cards.get(legacy.id).status, "expired");
+});

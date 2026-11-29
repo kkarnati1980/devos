@@ -460,7 +460,7 @@ export class TeardownSweepJob {
   /**
    * M2.5-b3 decision 2 (DEVOS-246): KK's early ask ("Ask to delete now"). It only raises the same purge card as the
    * daily run; nothing is deleted until KK approves that card with its typed confirmation. A pending card of this
-   * archive is returned as is; one from an earlier archive is closed first; an approved card whose grant is still
+   * archive is returned as is; one from an earlier archive is closed first, by the guarded raise in its own transaction (Codex PR254-r1); an approved card whose grant is still
    * unspent (and whose purge has not stopped for good), or a purge still running, means a purge is already queued. Raised before `purge_after`, a rejected card leaves `purge_after` alone
    * (keepArchivedPass), and the daily run counts only cards raised in its own period, so an early ask never uses up
    * the daily run's raises.
@@ -481,10 +481,13 @@ export class TeardownSweepJob {
         return { ok: false, code: this.waitForDaily.has(c.id) ? "purge-waits-for-daily-run" : "purge-already-approved" };
       }
     }
-    // Design note 6(a) (Codex PR253-r5): with the app clock behind this archive no usable card can be raised, so nothing
-    // is expired to make room for one; the guarded raise refuses the same case under the lock.
+    // Design note 6(a) (Codex PR253-r5): with the app clock behind this archive no usable card can be raised. This is a
+    // cheap first filter only; the guarded raise decides it under the lock.
     if (this.now() < p.archivedAt.getTime()) return { ok: false, code: "clock-behind-archive" };
-    if (pending.length) await this.d.expire(pending.map((c) => c.id), "purge-card-older-archive");
+    // Codex PR254-r1: an earlier archive's pending card (`pending` here) is no longer expired by the ask itself, in a
+    // write of its own before the awaits below: the clock could move behind the archive in between, and the guarded
+    // raise would then refuse after the card was already gone. The guarded raise expires it in its own transaction,
+    // under the lifecycle lock and after its clock check (Codex PR252-r4, design note 5), so a refusal leaves it as it was.
     // M2.5-b5a: the card is written only if, under the lifecycle lock, the row is still the archive read above (a purge,
     // a Restore or a new Archive since then refuses it, and nothing is written).
     const counts = await this.d.activeCounts(p.id);
