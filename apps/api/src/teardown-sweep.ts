@@ -301,7 +301,7 @@ export class TeardownSweepJob {
    * its grant is read. It waits here, by approval id, and never enters `stopsOwed` (so it can never replace a real owed
    * stop) until the read shows the grant unused.
    */
-  private readonly grantChecks = new Map<string, { p: TeardownProject; code: string; grantId: string }>();
+  private readonly grantChecks = new Map<string, { p: TeardownProject; code: string; grantId: string; unused?: true }>();
   /** Design note 5: the tail of the one-at-a-time stop-delivery chain. */
   private delivering: Promise<void> = Promise.resolve();
   /** M2.5-b5c: the guarded refusals after which an owed stop report is dropped: the archive it is about is gone. */
@@ -320,8 +320,9 @@ export class TeardownSweepJob {
       const { day, minute } = istClock(this.now());
       const daily = minute >= PURGE_DUE_MINUTE_IST && this.lastDailyDay !== day;
       if (daily) this.waitForDaily.clear();
-      await this.checkGrants();
+      // Owed stops first, so a decided candidate held behind one (design note 10) is raised in the same tick.
       await this.deliverStops();
+      await this.checkGrants();
       await this.step("teardown-restored-pass-failed", () => this.closeRestored());
       await this.step("teardown-keep-pass-failed", () => this.keepArchivedPass());
       await this.step("teardown-approved-pass-failed", () => this.approvedPass());
@@ -523,19 +524,33 @@ export class TeardownSweepJob {
    */
   private async checkGrants(): Promise<void> {
     for (const [approvalId, g] of [...this.grantChecks]) {
-      let used: boolean;
-      try {
-        used = await this.d.grantUsed(g.grantId);
-      } catch {
-        this.d.log({ level: "warn", msg: "teardown-card-failed", projectId: g.p.id, approvalId, code: "grant-unreadable" });
-        continue;
+      let used = false;
+      if (!g.unused) {
+        try {
+          used = await this.d.grantUsed(g.grantId);
+        } catch {
+          this.d.log({ level: "warn", msg: "teardown-card-failed", projectId: g.p.id, approvalId, code: "grant-unreadable" });
+          continue;
+        }
       }
       if (this.grantChecks.get(approvalId) !== g) continue;
-      this.grantChecks.delete(approvalId);
       if (used) {
+        this.grantChecks.delete(approvalId);
         this.d.log({ level: "info", msg: "teardown-purge-skipped", projectId: g.p.id, approvalId, code: "grant-spent-elsewhere" });
         continue;
       }
+      // Design note 10 (b5c-2b pre-review r2, medium): a candidate can wait several ticks for its read, so by the time it
+      // is decided another approval's stop (possibly a newer one) may be owed. Replacing that entry here would let the
+      // order of reads, not the order of approvals, choose the report. So a decided candidate never touches an owed stop
+      // of another source: it waits (a grant use is never undone, so it is not read again) until that stop is delivered or
+      // dropped, then goes through the raise, which orders it by its source (design notes 6–7, `stop-superseded`).
+      const owed = this.stopsOwed.get(g.p.id);
+      if (owed && owed.source !== approvalId) {
+        if (!g.unused) this.d.log({ level: "info", msg: "teardown-stop-card-held", projectId: g.p.id, approvalId, code: "stop-owed" });
+        g.unused = true;
+        continue;
+      }
+      this.grantChecks.delete(approvalId);
       await this.raiseStopped(g.p, g.code, approvalId);
     }
   }

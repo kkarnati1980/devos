@@ -1632,11 +1632,12 @@ test("design note 8 (Codex PR263-r3): a duplicate run of one approval that loses
     assert.match(open[0].reason, /could not prove that it owns/, "the report names the real cause");
     assert.ok(!(await stopCards(s)).some((x) => /no longer valid/.test(x.reason)), "the loser raises nothing");
     assert.equal(other.stopsOwed.size, 0);
+    assert.equal(other.grantChecks.size, 0);
     assert.ok(s.logs.some((l) => l.msg === "teardown-purge-skipped" && l.code === "grant-spent-elsewhere"));
   }
 });
 
-test("design note 8: approval_required on a grant nobody used (it expired or was revoked first) is still a stop with its report; a failed grant read raises it too", async () => {
+test("design note 8: approval_required on a grant nobody used (it expired or was revoked first) is still a stop with its report; after a failed grant read it is raised only once a read works", async () => {
   for (const fail of [false, true]) {
     const s = setup();
     await s.job.tick();
@@ -1760,4 +1761,63 @@ test("design note 8 as amended (b5c-2b pre-review medium): a losing run of a new
   const open = await stopCards(s, "pending");
   assert.equal(open.length, 1, "S0's real stop is still reported");
   assert.match(open[0].reason, /could not prove that it owns/);
+});
+
+test("design note 10 (b5c-2b pre-review r2, medium): a candidate decided late never replaces a newer approval's owed stop; the raise orders them by source", async () => {
+  for (const s0Newer of [false, true]) {
+    const s = setup();
+    const p = s.projects.get(P);
+    // S0's run is refused approval_required; its grant was revoked unused, but the read fails, so S0 waits as a candidate.
+    const older = stopSource(s);
+    const newer = stopSource(s);
+    const [s0, s1] = s0Newer ? [newer, older] : [older, newer];
+    s.policyStore.grants.push({ id: "g-s0", approvalId: s0, uses: 0, maxUses: 1, expiresAt: new Date(s.now() + DAY), revokedAt: new Date(s.now()) });
+    s.hooks.failGrantUsed = true;
+    await s.job.afterError(p, s0, "g-s0", new TeardownError("approval_required", false, "approval needed"));
+    assert.equal(s.job.grantChecks.size, 1);
+    s.hooks.failGrantUsed = false;
+    // S1's run here stops (leftover) and its first delivery fails, so S1 is owed when S0's read finally works.
+    s.failRaise.n = 1;
+    await s.job.raiseStopped(p, "ownership_mismatch", s1);
+    assert.equal(s.job.stopsOwed.get(P)?.source, s1);
+    await s.job.checkGrants();
+    assert.equal(s.job.stopsOwed.get(P)?.source, s1, "the decided candidate leaves S1 owed");
+    assert.ok(s.logs.some((l) => l.msg === "teardown-stop-card-held" && l.code === "stop-owed"));
+    // The next tick delivers S1, then S0 through the raise, which keeps the newer approval's report.
+    s.advance(5 * 60_000);
+    await s.job.tick();
+    const open = await stopCards(s, "pending");
+    assert.equal(open.length, 1, `one open report (s0Newer=${s0Newer})`);
+    if (s0Newer) assert.match(open[0].reason, /no longer valid/, "S0 is newer, so its report replaces S1's");
+    else assert.match(open[0].reason, /could not prove that it owns/, "S1 is newer, so its report stays and S0 is superseded");
+    assert.equal(s.job.grantChecks.size, 0);
+    assert.equal(s.job.stopsOwed.size, 0);
+  }
+});
+
+test("design note 8 as amended: while a candidate waits for its grant read, the project's daily purge card is held back", async () => {
+  const s = setup();
+  const p = s.projects.get(P);
+  const src = stopSource(s);
+  s.policyStore.grants.push({ id: "g-w", approvalId: src, uses: 0, maxUses: 1, expiresAt: new Date(s.now() + DAY), revokedAt: new Date(s.now()) });
+  s.hooks.failGrantUsed = true;
+  await s.job.afterError(p, src, "g-w", new TeardownError("approval_required", false, "approval needed"));
+  await s.job.tick();
+  assert.equal(s.job.grantChecks.size, 1);
+  assert.equal((await s.purgeCards("pending")).length, 0, "no daily card while a stop may still be owed");
+});
+
+test("design note 8 relies on this (b5c-2 pre-review low): the purge's policy check on a spent grant answers require_approval and spends nothing", async () => {
+  const s = setup();
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await approve(s, c.id);
+  const grantId = await s.job.d.unspentGrant(c.id, new Date(s.now()));
+  const grant = () => [...s.policyStore.grants].find((g) => g.id === grantId);
+  assert.equal(grant().maxUses, 1, "a purge approval grants one use");
+  const auth = purgeCardAuthorizer(s.engine, P, grantId, c.createdAt, async () => s.projects.get(P).archivedAt);
+  assert.equal(await auth("teardown.purge", `project:${P}`), "allow", "the winning run spends the grant");
+  assert.equal(grant().uses, 1);
+  assert.equal(await auth("teardown.purge", `project:${P}`), "require_approval", "the losing run is refused");
+  assert.equal(grant().uses, 1, "the refusal spends nothing");
 });
