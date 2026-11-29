@@ -39,7 +39,16 @@ export interface PurgeCardLike {
   projectId: string | null;
   createdAt: Date;
   decidedAt: Date | null;
+  /** Who decided the card (`Approvals.list` returns it); `ARCHIVE_RETIRED_BY` marks a card Archive retired. */
+  decidedBy?: string | null;
 }
+
+/**
+ * Codex PR253-r2: Archive retires an earlier archive's pending purge cards as `expired` with this `decided_by`
+ * (`packages/teardown/src/prisma-store.ts`, b5b decision 11). Such a card belongs to an earlier archive, so it never
+ * counts towards the new period's unanswered allowance, whatever its `created_at`.
+ */
+export const ARCHIVE_RETIRED_BY = "system:teardown.archive";
 
 export interface TeardownProject {
   id: string;
@@ -81,6 +90,13 @@ export interface TeardownSweepDeps {
    * per approval: the purge's single policy check, before any provider call, spends a use.
    */
   unspentGrant(approvalId: string, now: Date): Promise<string | null>;
+  /**
+   * Codex PR253-r4 (design note 5, b5b-2 decision 5): the period's unanswered count, aggregated in the store over every
+   * purge card of the current archive with `created_at >= since`, retired ids left out, no page. The Postgres wiring
+   * passes `teardownCardReads(...).periodSummary`; the memory wiring (one clock, no retirement lists) leaves it out and
+   * counts its own page. A failed or malformed read throws, so the project gets no card this tick.
+   */
+  periodSummary?(projectId: string, since: Date): Promise<{ expired: number; rejected: boolean }>;
   /**
    * Purge under the card's grant (teardownWiring + purgeProject); throws `TeardownError` on a stop. Its authorizer
    * allows only when M1.7 actually used this grant (so the attempt spends it, whatever the policy mode or rules) and,
@@ -414,14 +430,19 @@ export class TeardownSweepJob {
     const since = p.purgeAfter.getTime();
     const cards = (await this.d.cards({ action: PURGE_ACTION, target: target(p.id), limit: CARD_PAGE })).filter((c) => c.projectId === p.id);
     if (cards.some((c) => c.status === "pending")) return false;
-    const period = cards.filter((c) => c.createdAt.getTime() >= since);
+    const period = cards.filter((c) => c.createdAt.getTime() >= since && c.decidedBy !== ARCHIVE_RETIRED_BY);
     if (period.some((c) => c.status === "rejected")) return false;
     for (const c of cards.filter((x) => x.status === "approved" && raisedThisArchive(x, p))) {
       if (await this.d.unspentGrant(c.id, new Date(this.now()))) return false;
     }
     const stops = await this.d.cards({ status: "pending", action: PURGE_STOPPED_ACTION, target: target(p.id), limit: 1 });
     if (stops.length) return false;
-    return period.filter((c) => c.status === "expired").length < MAX_UNANSWERED;
+    // Codex PR253-r4: filtering retired cards after a page lets 50 of them fill it and hide the period's own expiries,
+    // so the one-reminder limit is decided by the store's aggregate whenever the wiring has one.
+    const expired = this.d.periodSummary
+      ? (await this.d.periodSummary(p.id, p.purgeAfter)).expired
+      : period.filter((c) => c.status === "expired").length;
+    return expired < MAX_UNANSWERED;
   }
 
   /**
@@ -458,6 +479,9 @@ export class TeardownSweepJob {
         return { ok: false, code: this.waitForDaily.has(c.id) ? "purge-waits-for-daily-run" : "purge-already-approved" };
       }
     }
+    // Design note 6(a) (Codex PR253-r5): with the app clock behind this archive no usable card can be raised, so nothing
+    // is expired to make room for one; the guarded raise refuses the same case under the lock.
+    if (this.now() < p.archivedAt.getTime()) return { ok: false, code: "clock-behind-archive" };
     if (pending.length) await this.d.expire(pending.map((c) => c.id), "purge-card-older-archive");
     // M2.5-b5a: the card is written only if, under the lifecycle lock, the row is still the archive read above (a purge,
     // a Restore or a new Archive since then refuses it, and nothing is written).
@@ -467,7 +491,10 @@ export class TeardownSweepJob {
     const r = await this.d.raiseLocked(purgeCard(p, counts), { archivedAt: p.archivedAt, due: false });
     if ("refused" in r) {
       this.d.log({ level: "info", msg: "teardown-purge-ask-refused", projectId: p.id, code: r.refused });
-      return { ok: false, code: r.refused === "project-not-found" ? "project-not-found" : "not_archived" };
+      // Design note 6(a): `clock-behind-archive` is passed on as is; it is not one of PURGE_ASK_STATUS's codes, so the
+      // route answers 503 (a temporary problem, ask again later), never 409 not_archived.
+      const code = r.refused === "project-not-found" || r.refused === "clock-behind-archive" ? r.refused : "not_archived";
+      return { ok: false, code };
     }
     const card = r as { id?: unknown };
     if (typeof card.id !== "string") throw new Error("purge-card-not-raised");
