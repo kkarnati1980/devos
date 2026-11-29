@@ -15,6 +15,8 @@ import type { PurgeBlockers } from "./approvals.js";
 export const PURGE_ACTION = "teardown.purge";
 /** Not a purge action (isPurgeAction would make it gate 5): a report card only. */
 export const PURGE_STOPPED_ACTION = "teardown.stop-report";
+/** M2.5-b5c: the expiry reason of a pending stop report a newer one replaces. */
+export const STOP_REPLACED_REASON = "stop-report-replaced";
 export const TEARDOWN_TICK_MS = 5 * 60_000;
 /** Decision 1 (M2.5-a3b pre-review 1: about 5 minutes for two applications, doubled). */
 export const PURGE_TIME_LIMIT_MS = 10 * 60_000;
@@ -85,7 +87,10 @@ export interface TeardownSweepDeps {
   activeCounts(projectId: string): Promise<Record<string, number>>;
   /** The M2.3 store's list, newest first; every given field matches exactly. */
   cards(f: { status?: string; action: string; target?: string; limit: number }): Promise<PurgeCardLike[]>;
-  /** `Approvals.raiseCard` (dedupes against a pending twin with the same gate, action and target). */
+  /**
+   * `Approvals.raiseCard` (dedupes against a pending twin with the same gate, action and target). Since M2.5-b5c the job
+   * raises every card through `raiseLocked`; this stays in the wiring for callers outside the job.
+   */
   raise(card: ReturnType<typeof purgeCard> | ReturnType<typeof purgeStoppedCard>): Promise<unknown>;
   /**
    * M2.5-b5a (DEVOS-255): `Approvals.raiseGuardedCard`. The purge card is raised in one transaction that holds the
@@ -93,6 +98,12 @@ export interface TeardownSweepDeps {
    * `due`) its purge date has passed at the app clock that dates the card. A refusal writes nothing and comes back as its code.
    */
   raiseLocked(card: ReturnType<typeof purgeCard>, guard: { archivedAt: Date; due: boolean; blockers?: PurgeBlockers }): Promise<{ id: string } | { refused: string }>;
+  /**
+   * M2.5-b5c (DEVOS-255): the stop report goes through the same guarded raise (`replacePending` set, `due` false): it is
+   * written only while the row is still the archive the purge ran on, and it replaces a pending stop report in the same
+   * transaction, naming it. The wiring is the same `Approvals.raiseGuardedCard` as `raiseLocked`.
+   */
+  raiseLocked(card: ReturnType<typeof purgeStoppedCard>, guard: { archivedAt: Date; due: false; replacePending: string }): Promise<{ id: string } | { refused: string }>;
   /** `Approvals.expireCardsById`. */
   expire(ids: readonly string[], reason: string): Promise<string[]>;
   /**
@@ -263,6 +274,8 @@ export class TeardownSweepJob {
    * needs KK's approval before anything more is deleted.
    */
   private readonly stopsOwed = new Map<string, { p: TeardownProject; code: string }>();
+  /** M2.5-b5c: the guarded refusals after which an owed stop report is dropped: the archive it is about is gone. */
+  private static readonly STOP_GONE = new Set(["not_archived", "archive-changed", "project-not-found"]);
   private readonly now: () => number;
 
   constructor(private readonly d: TeardownSweepDeps) {
@@ -462,10 +475,30 @@ export class TeardownSweepJob {
     await this.deliverStops();
   }
 
+  /**
+   * M2.5-b5c (DEVOS-255): every owed stop report goes through the guarded raise, bound to the archive the purge ran on.
+   * A Restore, a new Archive or a deleted row since then is KK's newer word: the report is dropped (logged), never written
+   * for another archive. Any other refusal, or an error, keeps it owed for the next tick. A pending stop report of the
+   * project is replaced in the raise's own transaction and named by the new one (`replacePending`).
+   */
   private async deliverStops(): Promise<void> {
     for (const [id, o] of this.stopsOwed) {
       try {
-        await this.d.raise(purgeStoppedCard(o.p, o.code, await this.d.activeCounts(o.p.id)));
+        if (!o.p.archivedAt) {
+          this.stopsOwed.delete(id);
+          this.d.log({ level: "info", msg: "teardown-stop-card-skipped", projectId: o.p.id, code: "not-archived" });
+          continue;
+        }
+        const r = await this.d.raiseLocked(purgeStoppedCard(o.p, o.code, await this.d.activeCounts(o.p.id)), { archivedAt: o.p.archivedAt, due: false, replacePending: STOP_REPLACED_REASON });
+        if ("refused" in r) {
+          if (TeardownSweepJob.STOP_GONE.has(r.refused)) {
+            this.stopsOwed.delete(id);
+            this.d.log({ level: "info", msg: "teardown-stop-card-skipped", projectId: o.p.id, code: r.refused });
+          } else {
+            this.d.log({ level: "warn", msg: "teardown-card-failed", projectId: o.p.id, code: r.refused });
+          }
+          continue;
+        }
         this.stopsOwed.delete(id);
       } catch {
         this.d.log({ level: "warn", msg: "teardown-card-failed", projectId: o.p.id, code: o.code });
