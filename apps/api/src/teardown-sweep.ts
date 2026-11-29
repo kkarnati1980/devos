@@ -46,7 +46,9 @@ export interface PurgeCardLike {
 /**
  * Codex PR253-r2: Archive retires an earlier archive's pending purge cards as `expired` with this `decided_by`
  * (`packages/teardown/src/prisma-store.ts`, b5b decision 11). Such a card belongs to an earlier archive, so it never
- * counts towards the new period's unanswered allowance, whatever its `created_at`.
+ * counts towards the new period's unanswered allowance, whatever its `created_at`. Only expiries carry this marker: a
+ * retired *rejection* keeps `decided_by = kk`, so on the page path it still counts until β moves the rejection check to
+ * the store (`periodSummary.rejected`, design note 6(b)); the same as main.
  */
 export const ARCHIVE_RETIRED_BY = "system:teardown.archive";
 

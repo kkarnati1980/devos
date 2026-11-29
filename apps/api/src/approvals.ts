@@ -611,15 +611,15 @@ export async function readCycleCardIn(tx: any, projectId: string, cycle: number)
   return typeof id === "string" && id !== "" ? id : null;
 }
 
-/**
- * Decision 21: bind `cardId` to `cycle` unless the cycle already has a card; returns the bound id. The caller holds the
- * project's lifecycle lock in `tx` (every binding path takes it), so two bindings of one cycle cannot both insert.
- */
 /** A project purge card on its own project's target. */
 function isProjectPurgeCard(input: CardInput): boolean {
   return input.action === "teardown.purge" && !!input.projectId && input.target === `project:${input.projectId}`;
 }
 
+/**
+ * Decision 21: bind `cardId` to `cycle` unless the cycle already has a card; returns the bound id. The caller holds the
+ * project's lifecycle lock in `tx` (every binding path takes it), so two bindings of one cycle cannot both insert.
+ */
 export async function bindCycleCardIn(tx: any, projectId: string, cycle: number, cardId: string): Promise<string> {
   const had = await readCycleCardIn(tx, projectId, cycle);
   if (had) return had;
