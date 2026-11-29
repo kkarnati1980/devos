@@ -1014,16 +1014,17 @@ export class MemoryApprovalStore implements ApprovalStore {
         const done = guard.deliveryKey ? this.deliveries.get(guard.deliveryKey) : undefined;
         const prior = done ? this.cards.get(done) : undefined;
         if (prior) return { card: { ...prior }, created: false };
+        // Design note 6: a report already raised for a newer stop (in any status: KK may have answered it) wins; this
+        // older delivery writes nothing. The source must be a card of this project.
+        const mine = guard.stopSource ? this.cards.get(guard.stopSource) : undefined;
+        if (!mine || mine.projectId !== guard.projectId) throw new ApprovalError("replace-failed", 409);
+        const same = (c: Card | undefined) => !!c && c.projectId === (input.projectId ?? null) && c.gate === input.gate && c.action === input.action && c.target === input.target;
+        if ([...this.sources].some(([cid, sid]) => same(this.cards.get(cid)) && this.newerSource(sid, mine))) return { refused: "stop-superseded" };
         if (twins.length) {
           const ids = twins.map((c) => c.id);
-          // Design note 6: a pending twin caused by a newer stop wins; this older delivery writes nothing.
-          const mine = guard.stopSource ? this.cards.get(guard.stopSource) : undefined;
-          if (!mine) throw new ApprovalError("replace-failed", 409);
-          if (twins.some((t) => this.newerSource(this.sources.get(t.id), mine))) return { refused: "stop-superseded" };
           this.expireNow(ids, now, guard.replacePending);
           return this.delivered(guard, this.raiseNow({ ...input, reason: replacedReason(input.reason, ids) }, [], { ...audit, details: { ...audit.details, supersedes: ids } }, now));
         }
-        if (!(guard.stopSource && this.cards.has(guard.stopSource))) throw new ApprovalError("replace-failed", 409);
         return this.delivered(guard, this.raiseNow(input, [], audit, now));
       }
       return this.raiseNow(input, [], audit, now);
@@ -1060,7 +1061,7 @@ export class MemoryApprovalStore implements ApprovalStore {
   /** Design note 6: is the source `sid` newer than `mine` (by `createdAt`, then id)? No recorded or known source is older. */
   private newerSource(sid: string | undefined, mine: Card): boolean {
     const s = sid ? this.cards.get(sid) : undefined;
-    if (!s) return false;
+    if (!s || s.projectId !== mine.projectId) return false;
     const d = s.createdAt.getTime() - mine.createdAt.getTime();
     return d > 0 || (d === 0 && s.id > mine.id);
   }
@@ -1398,19 +1399,24 @@ export class PrismaApprovalStore implements ApprovalStore {
           ORDER BY id FOR UPDATE`;
         // Design note 6 (Codex PR261-r5): the order of two stops is the order of their sources, read here under the lock,
         // never the order their deliveries arrive in. The source is an approved purge card; it is never deleted.
-        const mine: { id: string }[] = await tx.$queryRaw`SELECT id::text AS id FROM approval WHERE id = ${guard.stopSource ?? ""}::uuid`;
+        // The source must be a card of this project.
+        const mine: { id: string }[] = await tx.$queryRaw`SELECT id::text AS id FROM approval WHERE id = ${guard.stopSource ?? ""}::uuid AND project_id = ${guard.projectId}::uuid`;
         if (!mine.length) throw new ApprovalError("replace-failed", 409);
+        // A report already raised for a newer stop, in any status (KK may have answered it, or it expired), wins: this
+        // older delivery writes nothing. A report with no recorded source (legacy, or raised before b5c-2) is older.
+        // Every recorded source is a uuid validated at the raise, so the cast is safe and uses the primary key.
+        const newer: { n: number }[] = await tx.$queryRaw`
+          SELECT count(*)::int AS n FROM audit_event e
+          JOIN approval c ON c.id = (e.details->>'approvalId')::uuid
+          JOIN approval s ON s.id = (e.details->>'stopSource')::uuid AND s.project_id = ${guard.projectId}::uuid
+          JOIN approval m ON m.id = ${guard.stopSource ?? ""}::uuid
+          WHERE e.project_id = ${guard.projectId}::uuid AND e.action = 'approval.raised' AND e.details ? 'stopSource'
+            AND c.project_id IS NOT DISTINCT FROM ${input.projectId ?? null}::uuid AND c.gate = ${input.gate}::gate
+            AND c.action = ${input.action} AND c.target = ${input.target}
+            AND (s.created_at, s.id) > (m.created_at, m.id)`;
+        if ((newer[0]?.n ?? 0) > 0) return { refused: "stop-superseded" };
         if (twins.length) {
           const ids = twins.map((t) => t.id);
-          // A twin with no recorded source (a legacy report, or one raised before b5c-2) or an unknown source is older.
-          const newer: { n: number }[] = await tx.$queryRaw`
-            SELECT count(*)::int AS n FROM audit_event e
-            JOIN approval s ON s.id::text = e.details->>'stopSource'
-            JOIN approval m ON m.id = ${guard.stopSource ?? ""}::uuid
-            WHERE e.project_id = ${guard.projectId}::uuid AND e.action = 'approval.raised'
-              AND e.details->>'approvalId' = ANY(${ids}::text[])
-              AND (s.created_at, s.id) > (m.created_at, m.id)`;
-          if ((newer[0]?.n ?? 0) > 0) return { refused: "stop-superseded" };
           const gone = await this.expireIn(tx, ids, at, guard.replacePending);
           // Every twin was locked above, so each is still pending and is expired; anything else is a fault, rolled back.
           if (gone.length !== ids.length) throw new ApprovalError("replace-failed", 409);

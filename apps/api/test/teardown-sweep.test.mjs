@@ -1441,6 +1441,14 @@ test("M2.5-b5c design note 5: deliveries are ordered: an older delivery held ins
   assert.equal(open.length, 1);
   assert.match(open[0].reason, /a provider refused the delete/, "the newest stop is the open report");
   assert.equal(s.job.stopsOwed.size, 0);
+  // Only the chain gives this: the older report is written first and then replaced, never refused (design note 6 keeps
+  // the chain to avoid needless refusals). Without it the newer one commits first and the older is refused.
+  const all = await stopCards(s);
+  assert.equal(all.length, 2, "the older report was written, then replaced");
+  const old = all.find((c) => c.id !== open[0].id);
+  assert.match(old.reason, /could not prove/);
+  assert.ok(open[0].reason.endsWith(` It replaces the earlier report ${old.id}, now closed.`));
+  assert.ok(!s.logs.some((l) => l.code === "stop-superseded"), "no needless refusal");
 });
 
 test("M2.5-b5c design note 6 (Codex PR261-r5): stops are ordered by their sources, never by arrival: an older stop's delivery after a newer report is refused, writing nothing", async () => {
@@ -1467,8 +1475,18 @@ test("M2.5-b5c design note 6 (Codex PR261-r5): stops are ordered by their source
   assert.ok(m.reason.endsWith(` It replaces the earlier report ${n.id}, now closed.`));
   assert.deepEqual((await stopCards(s, "pending")).map((c) => c.id), [m.id]);
   assert.ok(s.store.audit.some((x) => x.action === "approval.raised" && x.details.deliveryKey === "31111111-2222-4333-8444-555555555555" && x.details.stopSource === newest));
-  // An unknown source is a fault, never a report.
+  // A report already raised for a newer stop wins in any status: KK rejected it, then an older delivery arrives.
+  await s.approvals.reject(s.session, m.id);
+  assert.equal(s.store.cards.get(m.id).status, "rejected");
+  const before = s.store.audit.length;
+  assert.deepEqual(await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), g("61111111-2222-4333-8444-555555555555", newer)), { refused: "stop-superseded" });
+  assert.equal(s.store.audit.length, before, "nothing written");
+  assert.equal((await stopCards(s, "pending")).length, 0);
+  // An unknown source, or another project's card, is a fault, never a report.
   await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), g("41111111-2222-4333-8444-555555555555", "99999999-0000-4000-8000-000000000000")), /replace-failed/);
+  const other = stopSource(s, s.now() + DAY);
+  s.store.cards.get(other).projectId = "77777777-0000-4000-8000-000000000000";
+  await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), g("81111111-2222-4333-8444-555555555555", other)), /replace-failed/);
 });
 
 test("M2.5-b5c design note 6 (Codex PR262-r1): an older delivery held inside its raise while another process delivers a newer stop leaves the newer report open; the older stop is dropped", async () => {

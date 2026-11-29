@@ -800,9 +800,17 @@ test("M2.5-b5c design note 6 (Codex PR261-r5): stops are ordered by their source
   const m = await approvals.raiseGuardedCard(purgeStoppedCard(p, "scan-error", {}), await stopGuard(p, archivedAt));
   assert.ok(m.reason.endsWith(` It replaces the earlier report ${n.id}, now closed.`));
   assert.deepEqual((await stopsOf(p.id, "pending")).map((c) => c.id), [m.id]);
-  // An unknown source is a fault, never a report.
+  // An unknown source, or another project's card, is a fault, never a report.
   await assert.rejects(approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), await stopGuard(p, archivedAt, randomUUID(), randomUUID())), /replace-failed/);
+  const elsewhere = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() - DAY) });
+  await assert.rejects(approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), await stopGuard(p, archivedAt, randomUUID(), await mkSource(elsewhere))), /replace-failed/);
   assert.deepEqual((await stopsOf(p.id, "pending")).map((c) => c.id), [m.id]);
+  // A report already raised for a newer stop wins in any status: KK rejected it, then an older delivery arrives.
+  await db.approval.update({ where: { id: m.id }, data: { status: "rejected", decidedAt: new Date(), decidedBy: "kk" } });
+  const audits2 = await db.auditEvent.count({ where: { projectId: p.id } });
+  assert.deepEqual(await approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), await stopGuard(p, archivedAt, randomUUID(), newer)), { refused: "stop-superseded" });
+  assert.equal(await db.auditEvent.count({ where: { projectId: p.id } }), audits2, "nothing written");
+  assert.equal((await stopsOf(p.id, "pending")).length, 0);
 });
 
 test("M2.5-b5c: a replacement that fails rolls the expiry back: the earlier report stays pending", async () => {
