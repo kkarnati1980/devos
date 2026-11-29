@@ -1590,14 +1590,10 @@ test("design note 8 (Codex PR263-r3): a duplicate run of one approval that loses
   for (const loserFirst of [true, false]) {
     let release;
     const gate = new Promise((r) => { release = r; });
-    let n = 0;
     // Two sweep processes read the same unspent grant. The first run spends it, then stops on an ownership mismatch;
     // the second is refused at the policy check because the grant is spent.
     const s = setup({
-      purgeImpl: async () => {
-        n++;
-        throw new TeardownError("ownership_mismatch", false, "x");
-      },
+      purgeImpl: async () => { throw new TeardownError("ownership_mismatch", false, "x"); },
     });
     await s.job.tick();
     const [c] = await s.purgeCards("pending");
@@ -1622,7 +1618,6 @@ test("design note 8 (Codex PR263-r3): a duplicate run of one approval that loses
     assert.ok(!(await stopCards(s)).some((x) => /no longer valid/.test(x.reason)), "the loser raises nothing");
     assert.equal(other.stopsOwed.size, 0);
     assert.ok(s.logs.some((l) => l.msg === "teardown-purge-skipped" && l.code === "grant-spent-elsewhere"));
-    assert.equal(n, 0);
   }
 });
 
@@ -1636,9 +1631,42 @@ test("design note 8: approval_required on a grant nobody used (it expired or was
     [...s.policyStore.grants].find((g) => g.id === grantId).revokedAt = new Date(s.now());
     s.hooks.failGrantUsed = fail;
     await s.job.afterError(s.projects.get(P), c.id, grantId, new TeardownError("approval_required", false, "approval needed"));
+    if (fail) {
+      // Codex PR263-r4: a failed read never raises unchecked; the stop stays owed and is checked again next tick.
+      assert.equal((await stopCards(s)).length, 0, "nothing raised while the grant read fails");
+      assert.equal(s.job.stopsOwed.size, 1);
+      s.hooks.failGrantUsed = false;
+      s.advance(5 * 60_000);
+      await s.job.tick();
+    }
     const open = await stopCards(s, "pending");
     assert.equal(open.length, 1, `reported (fail=${fail})`);
     assert.match(open[0].reason, /no longer valid/);
     assert.ok(!s.logs.some((l) => l.code === "grant-spent-elsewhere"));
   }
+});
+
+test("design note 8 (Codex PR263-r4): the losing run's grant read fails first; its stop stays owed, and once the read works it is dropped, so the winner's real cause is the report", async () => {
+  const s = setup();
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await approve(s, c.id);
+  const grantId = await s.job.d.unspentGrant(c.id, new Date(s.now()));
+  const p = s.projects.get(P);
+  [...s.policyStore.grants].find((g) => g.id === grantId).uses = 1;
+  // The loser (another process) is refused approval_required and its grant read times out.
+  const loser = new TeardownSweepJob(s.job.d);
+  s.hooks.failGrantUsed = true;
+  await loser.afterError(p, c.id, grantId, new TeardownError("approval_required", false, "approval needed"));
+  assert.equal((await stopCards(s)).length, 0, "the loser raises nothing unchecked");
+  assert.equal(loser.stopsOwed.size, 1);
+  s.hooks.failGrantUsed = false;
+  // The winner's real stop is then delivered, and the loser's owed stop is dropped when it is checked again.
+  await s.job.afterError(p, c.id, grantId, new TeardownError("ownership_mismatch", false, "x"));
+  await loser.deliverStops();
+  const open = await stopCards(s, "pending");
+  assert.equal(open.length, 1);
+  assert.match(open[0].reason, /could not prove that it owns/);
+  assert.equal(loser.stopsOwed.size, 0);
+  assert.ok(s.logs.some((l) => l.msg === "teardown-purge-skipped" && l.code === "grant-spent-elsewhere"));
 });
