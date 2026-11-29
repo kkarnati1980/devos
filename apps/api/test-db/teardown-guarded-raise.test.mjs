@@ -700,7 +700,7 @@ const stopsOf = (projectId, status) => db.approval.findMany({ where: { projectId
 let lastSource = 0;
 // Strictly increasing by default, so two sources made in a row never tie (a tie is broken by the random id).
 const mkSource = async (p, at = new Date((lastSource = Math.max(Date.now(), lastSource + 1)))) =>
-  (await db.approval.create({ data: { projectId: p.id, gate: "decision", action: "test.stop-source", target: `source:${randomUUID()}`, reason: "test stop source", status: "expired", decidedAt: at, decidedBy: "test", createdAt: at } })).id;
+  (await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `source:${randomUUID()}`, reason: "test stop source", status: "approved", confirmationHash: "test-confirmation", decidedAt: at, decidedBy: "test", createdAt: at } })).id;
 const sourceOfKey = new Map();
 const stopGuard = async (p, archivedAt, deliveryKey = randomUUID(), stopSource) => {
   if (!sourceOfKey.has(deliveryKey)) sourceOfKey.set(deliveryKey, stopSource ?? (await mkSource(p)));
@@ -811,6 +811,13 @@ test("M2.5-b5c design notes 6–7 (Codex PR261-r5, PR263-r1): stops are ordered 
   await assert.rejects(approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), await stopGuard(p, archivedAt, randomUUID(), randomUUID())), /replace-failed/);
   const elsewhere = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() - DAY) });
   await assert.rejects(approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), await stopGuard(p, archivedAt, randomUUID(), await mkSource(elsewhere))), /replace-failed/);
+  // b5c-2b (the b5c-2a pre-review low): so is a card of this project that is not an approved purge card.
+  const unapproved = await mkSource(p);
+  await db.approval.update({ where: { id: unapproved }, data: { status: "expired" } });
+  await assert.rejects(approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), await stopGuard(p, archivedAt, randomUUID(), unapproved)), /replace-failed/);
+  const notPurge = await mkSource(p);
+  await db.approval.update({ where: { id: notPurge }, data: { action: "teardown.archive", gate: "decision" } });
+  await assert.rejects(approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), await stopGuard(p, archivedAt, randomUUID(), notPurge)), /replace-failed/);
   assert.deepEqual((await stopsOf(p.id, "pending")).map((c) => c.id), [m.id]);
   // A report already raised for a newer stop wins in any status: KK rejected it, then an older delivery arrives.
   await db.approval.update({ where: { id: m.id }, data: { status: "rejected", decidedAt: new Date(), decidedBy: "kk" } });

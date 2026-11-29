@@ -1264,7 +1264,7 @@ const stopCards = (s, status) => s.approvals.store.list({ action: PURGE_STOPPED_
 let sourceN = 0;
 const stopSource = (s, at = s.now()) => {
   const id = `${String(++sourceN).padStart(8, "0")}-0000-4000-8000-000000000000`;
-  s.store.cards.set(id, { gate: "purge", action: "test.stop-source", target: `source:${id}`, reason: "source", costUsd: null, consequence: null, projectId: P, id, status: "expired", decidedAt: new Date(at), decidedBy: "test", confirmationHash: null, createdAt: new Date(at) });
+  s.store.cards.set(id, { gate: "purge", action: "teardown.purge", target: `source:${id}`, reason: "source", costUsd: null, consequence: null, projectId: P, id, status: "approved", decidedAt: new Date(at), decidedBy: "test", confirmationHash: null, createdAt: new Date(at) });
   return id;
 };
 
@@ -1506,6 +1506,15 @@ test("M2.5-b5c design note 6 (Codex PR261-r5): stops are ordered by their source
   const other = stopSource(s, s.now() + DAY);
   s.store.cards.get(other).projectId = "77777777-0000-4000-8000-000000000000";
   await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), g("81111111-2222-4333-8444-555555555555", other)), /replace-failed/);
+  // b5c-2b (the b5c-2a pre-review low): so is a card of this project that is not an approved purge card (only an approved
+  // purge card's insert order is stop order): a purge card not approved, or an approved card of another action.
+  const unapproved = stopSource(s, s.now() + DAY);
+  s.store.cards.get(unapproved).status = "expired";
+  await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), g("a1111111-2222-4333-8444-555555555555", unapproved)), /replace-failed/);
+  const notPurge = stopSource(s, s.now() + DAY);
+  s.store.cards.get(notPurge).action = "teardown.archive";
+  await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), g("b1111111-2222-4333-8444-555555555555", notPurge)), /replace-failed/);
+  assert.equal((await stopCards(s, "pending")).length, 0, "no report raised for a wrong source");
 });
 
 test("M2.5-b5c design note 6 (Codex PR262-r1): an older delivery held inside its raise while another process delivers a newer stop leaves the newer report open; the older stop is dropped", async () => {

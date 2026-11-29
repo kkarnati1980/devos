@@ -279,6 +279,9 @@ export function gateFromRules(matchedRuleIds: readonly string[], rules: readonly
   return best < 0 ? null : GATES[best]!;
 }
 
+/** M2.5-b5c-2b: a stop report's source is an approved card of this action (the purge whose run stopped). */
+export const STOP_SOURCE_ACTION = "teardown.purge";
+
 /** Actions that destroy data always go through gate 5 (typed confirmation), whatever the rule says. */
 export function isPurgeAction(action: string): boolean {
   return /(^|[.:/_-])purge($|[.:/_-])/i.test(action);
@@ -1015,9 +1018,10 @@ export class MemoryApprovalStore implements ApprovalStore {
         const prior = done ? this.cards.get(done) : undefined;
         if (prior) return { card: { ...prior }, created: false };
         // Design note 6: a report already raised for a newer stop (in any status: KK may have answered it) wins; this
-        // older delivery writes nothing. The source must be a card of this project.
+        // older delivery writes nothing. The source must be an approved purge card of this project, the only kind whose
+        // insert order is stop order (b5c-2b, the b5c-2a pre-review low).
         const mine = guard.stopSource ? this.cards.get(guard.stopSource) : undefined;
-        if (!mine || mine.projectId !== guard.projectId) throw new ApprovalError("replace-failed", 409);
+        if (!mine || mine.projectId !== guard.projectId || mine.action !== STOP_SOURCE_ACTION || mine.status !== "approved") throw new ApprovalError("replace-failed", 409);
         const same = (c: Card | undefined) => !!c && c.projectId === (input.projectId ?? null) && c.gate === input.gate && c.action === input.action && c.target === input.target;
         if ([...this.sources].some(([cid, sid]) => same(this.cards.get(cid)) && this.newerSource(sid, mine, this.cards.get(cid)?.status === "pending"))) return { refused: "stop-superseded" };
         if (twins.length) {
@@ -1405,8 +1409,10 @@ export class PrismaApprovalStore implements ApprovalStore {
           ORDER BY id FOR UPDATE`;
         // Design note 6 (Codex PR261-r5): the order of two stops is the order of their sources, read here under the lock,
         // never the order their deliveries arrive in. The source is an approved purge card; it is never deleted.
-        // The source must be a card of this project.
-        const mine: { id: string }[] = await tx.$queryRaw`SELECT id::text AS id FROM approval WHERE id = ${guard.stopSource ?? ""}::uuid AND project_id = ${guard.projectId}::uuid`;
+        // The source must be an approved purge card of this project, the only kind whose insert order is stop order
+        // (b5c-2b, the b5c-2a pre-review low).
+        const mine: { id: string }[] = await tx.$queryRaw`SELECT id::text AS id FROM approval WHERE id = ${guard.stopSource ?? ""}::uuid AND project_id = ${guard.projectId}::uuid
+          AND action = ${STOP_SOURCE_ACTION} AND status = 'approved'`;
         if (!mine.length) throw new ApprovalError("replace-failed", 409);
         // A report already raised for a newer stop, in any status (KK may have answered it, or it expired), wins: this
         // older delivery writes nothing. A report with no recorded source (legacy, or raised before b5c-2) is older.
