@@ -5,9 +5,9 @@
 // Restore are not touched by them (the `teardown-kk-rules` server check keeps the same answer).
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { createDb } from "@devos/db";
-import { PrismaPolicyStore, evaluateRules } from "@devos/policy";
+import { PolicyEngine, PrismaPolicyStore, evaluateRules } from "@devos/policy";
 import { policyUsesProbeGrant } from "../dist/provision-probe-purge.js";
 
 const url = process.env.DATABASE_URL;
@@ -53,4 +53,24 @@ test("DEVOS-112 defaults: a provisioner purge needs approval; KK's Archive and R
   // Another system identity is not covered either (no wider default than the two callers that present a grant).
   const other = evaluateRules({ identity: { id: "system:other", type: "system" }, action: { type: "teardown.purge", resource } }, rules, mode, Date.now());
   assert.ok(!other.matchedRuleIds.some((id) => ids.has(id)));
+});
+
+test("DEVOS-112 defaults (pre-review low 2): the real engine on Postgres lets a provisioner purge only by using KK's grant", async () => {
+  // The condition purgeCardAuthorizer and grantAuthorizer rely on: enforcedOutcome allow AND approvalGrantId = the grant.
+  const slug = `m25pd-${randomBytes(6).toString("hex")}`;
+  const project = await db.project.create({ data: { slug, name: slug } });
+  const resource = `project:${project.id}`;
+  const grant = await db.approvalGrant.create({ data: { scopeAction: "teardown.purge", scopeResource: resource, projectId: project.id, issuedBy: "kk:kk@kiot.io", expiresAt: new Date(Date.now() + 86_400_000), maxUses: 1 } });
+  const engine = new PolicyEngine({ store: new PrismaPolicyStore(db), hmacKey: randomBytes(32), verifyKkSession: () => false });
+  const chain = `m25pd-${randomUUID()}`;
+  const ask = (approvalGrantId) => engine.decide({ chain, identity: PROVISIONER, action: { type: "teardown.purge", resource, projectId: project.id }, approvalGrantId });
+  const used = await ask(grant.id);
+  assert.equal(used.enforcedOutcome, "allow");
+  assert.equal(used.approvalGrantId, grant.id);
+  assert.equal((await db.approvalGrant.findUnique({ where: { id: grant.id } })).uses, 1);
+  // Without a grant the purge is never "allowed by using a grant", in either mode.
+  const bare = await ask(undefined);
+  assert.notEqual(bare.approvalGrantId, grant.id);
+  assert.ok(!bare.approvalGrantId);
+  assert.equal(bare.outcome, "require_approval");
 });
