@@ -11,10 +11,14 @@
 // Pure: every dependency is injected; runtime.ts wires Prisma, the approvals core and @devos/teardown.
 
 import type { PurgeBlockers } from "./approvals.js";
+import { randomUUID } from "node:crypto";
+import { REPLACEABLE_REASON_MAX } from "./approvals.js";
 
 export const PURGE_ACTION = "teardown.purge";
 /** Not a purge action (isPurgeAction would make it gate 5): a report card only. */
 export const PURGE_STOPPED_ACTION = "teardown.stop-report";
+/** M2.5-b5c: the expiry reason of a pending stop report a newer one replaces. */
+export const STOP_REPLACED_REASON = "stop-report-replaced";
 export const TEARDOWN_TICK_MS = 5 * 60_000;
 /** Decision 1 (M2.5-a3b pre-review 1: about 5 minutes for two applications, doubled). */
 export const PURGE_TIME_LIMIT_MS = 10 * 60_000;
@@ -85,7 +89,10 @@ export interface TeardownSweepDeps {
   activeCounts(projectId: string): Promise<Record<string, number>>;
   /** The M2.3 store's list, newest first; every given field matches exactly. */
   cards(f: { status?: string; action: string; target?: string; limit: number }): Promise<PurgeCardLike[]>;
-  /** `Approvals.raiseCard` (dedupes against a pending twin with the same gate, action and target). */
+  /**
+   * `Approvals.raiseCard` (dedupes against a pending twin with the same gate, action and target). Since M2.5-b5c the job
+   * raises every card through `raiseLocked`; this stays in the wiring for callers outside the job.
+   */
   raise(card: ReturnType<typeof purgeCard> | ReturnType<typeof purgeStoppedCard>): Promise<unknown>;
   /**
    * M2.5-b5a (DEVOS-255): `Approvals.raiseGuardedCard`. The purge card is raised in one transaction that holds the
@@ -94,11 +101,12 @@ export interface TeardownSweepDeps {
    */
   raiseLocked(card: ReturnType<typeof purgeCard>, guard: { archivedAt: Date; due: boolean; blockers?: PurgeBlockers }): Promise<{ id: string } | { refused: string }>;
   /**
-   * M2.5-b5c-1 (DEVOS-255): the stop report goes through the same guarded raise (`due` false): it is written only while
-   * the row is still the archive the purge ran on, under the lifecycle lock. A pending stop report is returned as on main
-   * (dedupe); replacing it is b5c-2. The wiring is the same `Approvals.raiseGuardedCard`.
+   * M2.5-b5c (DEVOS-255): the stop report goes through the same guarded raise (`replacePending` set, `due` false): it is
+   * written only while the row is still the archive the purge ran on, and it replaces a pending stop report in the same
+   * transaction, naming it, unless the card raised with `deliveryKey` (this stop's key) already exists: then that card
+   * is returned (design note 4). The wiring is the same `Approvals.raiseGuardedCard` as `raiseLocked`.
    */
-  raiseLocked(card: ReturnType<typeof purgeStoppedCard>, guard: { archivedAt: Date; due: false }): Promise<{ id: string } | { refused: string }>;
+  raiseLocked(card: ReturnType<typeof purgeStoppedCard>, guard: { archivedAt: Date; due: false; replacePending: string; deliveryKey: string; stopSource: string }): Promise<{ id: string } | { refused: string }>;
   /** `Approvals.expireCardsById`. */
   expire(ids: readonly string[], reason: string): Promise<string[]>;
   /**
@@ -210,13 +218,26 @@ const STOP_WORDS: Record<string, string> = {
 export function purgeStoppedCard(p: { id: string; slug: string }, code: string, counts: Record<string, number>) {
   const slug = safeSlug(p.slug);
   const why = STOP_WORDS[code] ?? "it stopped with an error it cannot retry";
+  const head = `Deleting project ${slug} stopped: ${why}. The project stays archived. `;
+  let reason = `${head}Still recorded (by provider): ${countsText(counts)}.`;
+  // M2.5-b5c design note 4 (Codex PR261-r3): the report is raised with `replacePending`, which takes a reason short
+  // enough for the replacement note to fit whole. With very many providers the list is cut at a whole entry and ends
+  // "and N more providers". The cut is display only: a report's identity is its delivery key, never its text.
+  if (reason.length > REPLACEABLE_REASON_MAX) {
+    const parts = countsText(counts).split(", ");
+    for (let n = parts.length - 1; n >= 0; n--) {
+      const r = `${head}Still recorded (by provider): ${parts.slice(0, n).join(", ")}${n ? ", " : ""}and ${parts.length - n} more provider${parts.length - n === 1 ? "" : "s"} (the teardown report lists them).`;
+      if (r.length <= REPLACEABLE_REASON_MAX || n === 0) {
+        reason = r;
+        break;
+      }
+    }
+  }
   return {
     gate: "decision" as const,
     action: PURGE_STOPPED_ACTION,
     target: target(p.id),
-    reason:
-      `Deleting project ${slug} stopped: ${why}. The project stays archived. ` +
-      `Still recorded (by provider): ${countsText(counts)}.`,
+    reason,
     consequence:
       `Nothing more is deleted until you approve a new purge card for ${slug}. ` +
       `Ask Claude to look at the project's teardown report and fix the cause first. Approving or rejecting this card changes nothing.`,
@@ -268,9 +289,12 @@ export class TeardownSweepJob {
    * dedupes a pending twin). In memory: after a restart the daily run raises a fresh purge card instead, which still
    * needs KK's approval before anything more is deleted.
    */
-  private readonly stopsOwed = new Map<string, { p: TeardownProject; code: string }>();
-  /** M2.5-b5c-1: the guarded refusals after which an owed stop report is dropped: the archive it is about is gone. */
-  private static readonly STOP_GONE = new Set(["not_archived", "archive-changed", "project-not-found"]);
+  private readonly stopsOwed = new Map<string, { p: TeardownProject; code: string; key: string; source: string }>();
+  /** Design note 5: the tail of the one-at-a-time stop-delivery chain. */
+  private delivering: Promise<void> = Promise.resolve();
+  /** M2.5-b5c: the guarded refusals after which an owed stop report is dropped: the archive it is about is gone. */
+  // Design note 6: `stop-superseded` means a newer stop's report is already open; this older report is never written.
+  private static readonly STOP_GONE = new Set(["not_archived", "archive-changed", "project-not-found", "stop-superseded"]);
   private readonly now: () => number;
 
   constructor(private readonly d: TeardownSweepDeps) {
@@ -444,7 +468,7 @@ export class TeardownSweepJob {
     if (stop && !stop.retryable) {
       this.stopped.add(approvalId);
       this.d.log({ level: "warn", msg: "teardown-purge-stopped", projectId: p.id, approvalId, code });
-      await this.raiseStopped(p, code);
+      await this.raiseStopped(p, code, approvalId);
       return;
     }
     // Retryable or unknown. With the grant spent, more deleting needs a new card (the daily run raises it); with the
@@ -462,22 +486,34 @@ export class TeardownSweepJob {
     this.stopped.add(approvalId);
     const code = r.report.errors.length ? "scan-error" : r.report.hits.length ? "leftover" : "incomplete";
     this.d.log({ level: "warn", msg: "teardown-purge-stopped", projectId: p.id, approvalId, code });
-    await this.raiseStopped(p, code);
+    await this.raiseStopped(p, code, approvalId);
   }
 
-  private async raiseStopped(p: TeardownProject, code: string): Promise<void> {
-    this.stopsOwed.set(p.id, { p, code });
+  private async raiseStopped(p: TeardownProject, code: string, source: string): Promise<void> {
+    // Design note 4 (Codex PR261-r3): one delivery key per stop, kept for every attempt to deliver its report.
+    // Design note 6 (Codex PR261-r5): with it, the stop's cause (the approved purge card whose run stopped), which the
+    // raise uses to order this stop against a pending report's.
+    this.stopsOwed.set(p.id, { p, code, key: randomUUID(), source });
     await this.deliverStops();
   }
 
   /**
-   * M2.5-b5c-1 (DEVOS-255): every owed stop report goes through the guarded raise, bound to the archive the purge ran on.
+   * M2.5-b5c (DEVOS-255): every owed stop report goes through the guarded raise, bound to the archive the purge ran on.
    * A Restore, a new Archive or a deleted row since then is KK's newer word: the report is dropped (logged), never written
-   * for another archive. Any other refusal, or an error, keeps it owed for the next tick.
+   * for another archive. Any other refusal, or an error, keeps it owed for the next tick. A pending stop report of the
+   * project is replaced in the raise's own transaction and named by the new one (`replacePending`).
    */
   private async deliverStops(): Promise<void> {
-    // Design note 5: an entry is acted on only while it is still the project's owed stop (the same object). A newer stop
-    // replaces the entry; the older one is then skipped, and only its own entry is ever deleted.
+    // Design note 5 (Codex PR261-r4): deliveries run one at a time, in order, so an older stop's delivery can never
+    // finish after a newer stop's and replace its report.
+    const run = this.delivering.then(() => this.deliverStopsNow());
+    this.delivering = run.catch(() => undefined);
+    return run;
+  }
+
+  private async deliverStopsNow(): Promise<void> {
+    // Design note 5: an entry is acted on only while it is still the project's owed stop (the same object, so the same
+    // key). A newer stop replaces the entry; the older one is then skipped, and only its own entry is ever deleted.
     const current = (id: string, o: object) => this.stopsOwed.get(id) === o;
     const done = (id: string, o: object) => {
       if (current(id, o)) this.stopsOwed.delete(id);
@@ -492,7 +528,7 @@ export class TeardownSweepJob {
         }
         const card = purgeStoppedCard(o.p, o.code, await this.d.activeCounts(o.p.id));
         if (!current(id, o)) continue;
-        const r = await this.d.raiseLocked(card, { archivedAt: o.p.archivedAt, due: false });
+        const r = await this.d.raiseLocked(card, { archivedAt: o.p.archivedAt, due: false, replacePending: STOP_REPLACED_REASON, deliveryKey: o.key, stopSource: o.source });
         if ("refused" in r) {
           if (TeardownSweepJob.STOP_GONE.has(r.refused)) {
             done(id, o);
