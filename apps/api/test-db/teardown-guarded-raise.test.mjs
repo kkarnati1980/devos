@@ -574,11 +574,13 @@ test("β3, b5b-2 decision 7 (Codex PR257-r1 low): a supersede of a project purge
     const swapping = approvals.supersedeCard(old.id, purgeCard(p, { github: 1 }), "purge-card-superseded").then((v) => ({ v }), (e) => ({ e }));
     let waiting = false;
     for (let i = 0; i < 50 && !waiting; i++) {
-      const w = await holder.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'");
+      const w = await holder.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' AND wait_event = 'advisory'");
       waiting = w.rows[0].n > 0;
       if (!waiting) await new Promise((r) => setTimeout(r, 100));
     }
-    assert.equal((await db.approval.findUnique({ where: { id: old.id } })).status, "pending", "nothing is written while the lock is held");
+    // Pre-review low 1: the lifecycle lock comes before any write, so the old card's row is not locked by the waiting
+    // supersede (NOWAIT fails if its expiry had already run).
+    await holder.query("SELECT id FROM approval WHERE id = $1::uuid FOR UPDATE NOWAIT", [old.id]);
     const t0 = await dbNow();
     await holder.query("SELECT pg_advisory_unlock(hashtext('devos:provision'), hashtext($1))", [p.id]);
     const out = await swapping;
