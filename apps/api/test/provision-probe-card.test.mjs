@@ -284,7 +284,7 @@ test("Codex PR239-r12: the card wait runs from the card's raise when an earlier 
   assert.equal((await probeStep(f)).phase, "purge");
 });
 
-test("M2.5-b5b decision 18 (Codex PR244-r4): the card wait is measured on one clock, so a database clock behind the app never ends it early", async () => {
+test("M2.5-b5b decision 24 as amended (Codex PR244-r4; the age is taken from the raise record): the card wait is measured on one clock, so a database clock behind the app never ends it early", async () => {
   // Postgres is 8 days behind the app: the new card's `created_at` reads 8 days before the record, but its age is 0.
   const withDb = () => fake();
   const d = withDb();
