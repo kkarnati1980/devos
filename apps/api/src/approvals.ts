@@ -828,6 +828,15 @@ export class MemoryApprovalStore implements ApprovalStore {
         );
         if (twin && !boundable(twin.createdAt, archivedAt)) throw new ApprovalError("cycle-card-unbound", 409);
       }
+      // Codex PR252-r4, as in Postgres: outside a cycle raise, a pending twin raised before the current archive is
+      // expired before the raise, so a fresh card is raised for this archive (the memory store has no retirement).
+      if (guard.bindCycle === undefined && isProjectPurgeCard(input) && archivedAt instanceof Date) {
+        const stale = [...this.cards.values()].filter(
+          (c) => c.status === "pending" && c.projectId === (input.projectId ?? null) && c.gate === input.gate && c.action === input.action && c.target === input.target
+            && c.createdAt.getTime() < archivedAt.getTime(),
+        );
+        if (stale.length) this.expireNow(stale.map((c) => c.id), now, "purge-card-older-archive");
+      }
       return this.raiseNow(input, [], audit, now);
     }
   }
@@ -1137,6 +1146,21 @@ export class PrismaApprovalStore implements ApprovalStore {
           if (guard.bindCycle !== undefined && boundable(had.createdAt, row.archivedAt)) await bindCycleCardIn(tx, guard.projectId, guard.bindCycle, had.id);
           return { card: toCard(had), created: false };
         }
+      }
+      // Codex PR252-r4 (medium): a pending twin from an earlier archive (raised before the `archived_at` read under this
+      // lock, or one an Archive retired) is never handed back as this archive's card: the executor would never act on
+      // its approval. It is expired here, in this transaction and under the lifecycle lock, so `raiseIn` below raises a
+      // fresh card. A cycle raise keeps item 10 (it refuses such a twin and retries) and is left unchanged.
+      // The scan has no LIMIT: it is bounded by one project's pending purge cards (design note 4), and `expireIn` locks
+      // the ids in id order. Those approval-row locks now come before `raiseIn`'s advisory key; that is safe because
+      // every raiser of this key takes the lifecycle lock first (held here), as `supersede` does.
+      if (guard.bindCycle === undefined && isProjectPurgeCard(input) && row.archivedAt) {
+        const stale: { id: string }[] = await tx.$queryRawUnsafe(
+          `SELECT a.id::text AS id FROM approval a WHERE a.status = 'pending' AND a.project_id IS NOT DISTINCT FROM $1::uuid
+             AND a.gate::text = $2 AND a.action = $3 AND a.target = $4
+             AND (a.created_at < (SELECT p.archived_at FROM project p WHERE p.id = $1::uuid) OR NOT (${NOT_RETIRED_SQL}))`,
+          input.projectId ?? null, input.gate, input.action, input.target);
+        if (stale.length) await this.expireIn(tx, stale.map((s) => s.id), at, "purge-card-older-archive");
       }
       // M2.5-b5b decision 1: dated by the database clock read under the lock (`at`), the clock of `archived_at`.
       const r = await this.raiseIn(tx, input, [], a, at, true);

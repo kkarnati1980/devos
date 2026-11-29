@@ -366,6 +366,40 @@ test("M2.5-b5b decision 25 (Codex PR246-r3): a card an Archive retired is never 
   assert.equal(await bindProbeCycleCard(db, p.id, 21, live.id, 5000), live.id);
 });
 
+test("Codex PR252-r4: an early ask never gets back a pending twin from an earlier archive; the twin is expired and a fresh card is raised", async () => {
+  const archivedAt = new Date(Date.now() - 2 * DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
+  // A pending card from the first archive, before a Restore and this re-archive the sweep never saw (pre-upgrade).
+  const legacy = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "legacy", createdAt: new Date(archivedAt.getTime() - DAY) } });
+  const got = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+  assert.equal(typeof got.id, "string");
+  assert.notEqual(got.id, legacy.id, "a fresh card for this archive");
+  assert.ok(got.createdAt.getTime() >= archivedAt.getTime(), "dated in the current archive");
+  const old = await db.approval.findUnique({ where: { id: legacy.id } });
+  assert.equal(old.status, "expired", "the earlier archive's pending card is expired in the same transaction");
+  assert.equal(old.decidedBy, "system:expiry");
+  const ev = await db.auditEvent.findFirst({ where: { projectId: p.id, action: "approval.expired" } });
+  assert.equal(ev?.details?.approvalId, legacy.id);
+  assert.equal(ev?.details?.reason, "purge-card-older-archive");
+  // A second ask returns the fresh card (a current-archive pending twin is still deduped), with no new expiry.
+  const again = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+  assert.equal(again.id, got.id);
+  assert.equal(await db.auditEvent.count({ where: { projectId: p.id, action: "approval.expired" } }), 1);
+  // A pending card an Archive retired, dated ahead of this archive by an app clock, is expired the same way.
+  const p2 = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
+  const ahead = await db.approval.create({ data: { projectId: p2.id, gate: "purge", action: "teardown.purge", target: `project:${p2.id}`, reason: "retired", createdAt: new Date(Date.now() + 10 * 60_000) } });
+  await db.auditEvent.create({ data: { actor: "system", projectId: p2.id, action: "teardown.archive_retired_cards", summary: "test", details: { grantsRevoked: 0, cardsExpired: 0, retired: [ahead.id] } } });
+  const got2 = await approvals.raiseGuardedCard(purgeCard(p2, {}), { projectId: p2.id, archivedAt, due: false });
+  assert.notEqual(got2.id, ahead.id);
+  assert.equal((await db.approval.findUnique({ where: { id: ahead.id } })).status, "expired");
+  // The daily (due) raise too: past purge_after, an earlier archive's pending twin is expired, never handed back.
+  const p3 = await mk({ stage: "archived", archivedAt: new Date(Date.now() - 31 * DAY), purgeAfter: new Date(Date.now() - DAY) });
+  const legacy3 = await db.approval.create({ data: { projectId: p3.id, gate: "purge", action: "teardown.purge", target: `project:${p3.id}`, reason: "legacy", createdAt: new Date(p3.archivedAt.getTime() - DAY) } });
+  const daily = await approvals.raiseGuardedCard(purgeCard(p3, {}), { projectId: p3.id, archivedAt: p3.archivedAt, due: true });
+  assert.notEqual(daily.id, legacy3.id, "the daily run gets a fresh card");
+  assert.equal((await db.approval.findUnique({ where: { id: legacy3.id } })).status, "expired");
+});
+
 // M2.5-b5b-2 (carried from b5b-1): AT10's proof against real `main`-chain receipts. Each receipt passes the ledger's
 // own chain trigger (the next `seq`, `prev_hash` the previous receipt's hash); the head is read in the statement's
 // snapshot, so this relies on this job's files running one at a time (`--test-concurrency=1`) with nothing else
