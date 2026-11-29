@@ -26,7 +26,7 @@ const purgeRule = {
   roles: [], environments: [], effect: "require_approval", constraints: {}, enabled: true,
 };
 
-function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule], periodSummary, storeReads = false } = {}) {
+function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule], periodSummary, storeReads = false, storeClock = false } = {}) {
     const failDue = { n: 0 };
   const failRaise = { n: 0 };
   let now = T0;
@@ -45,6 +45,8 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
   // β1: the ids an Archive retired (Postgres: its `teardown.archive_retired_cards` rows); only the store reads use them.
   const retired = new Set();
   const storeCalls = [];
+  // β3 (b5b-2 decision 6): how far the store's clock is from the job's (0: they agree); `fail` makes the read throw.
+  const storeSkew = { ms: 0, fail: false };
   const purge = async (projectId, grantId, cardCreatedAt) => {
     calls.purge.push({ projectId, grantId });
     // The real purge checks `teardown.purge` once before any provider call (M2.5-a1), with the production authorizer.
@@ -74,6 +76,7 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
     },
     expire: (ids, reason) => approvals.expireCardsById(ids, reason),
     ...(periodSummary ? { periodSummary: (id, since) => periodSummary(store, id, since) } : {}),
+    ...(storeClock ? { storeNow: async () => { if (storeSkew.fail) throw new Error("store-clock-unreadable"); return new Date(now + storeSkew.ms); } } : {}),
     ...(storeReads ? memoryStoreReads(store, projects, policyStore, retired, (id) => storeCalls.push(id), calls.keep) : {}),
     unspentGrant: async (approvalId, at) => {
       return [...policyStore.grants].find((g) => g.approvalId === approvalId && !g.revokedAt && g.expiresAt > at && g.uses === 0)?.id ?? null;
@@ -95,7 +98,7 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
   });
   const session = kk.mint("kk@example.com");
   const purgeCards = (status) => approvals.store.list({ action: PURGE_ACTION, limit: 50, ...(status ? { status } : {}) });
-  return { retired, storeCalls, hooks, failDue, failRaise, job, approvals, store, engine, policyStore, projects, counts, calls, logs, session, purgeCards, advance: (ms) => (now += ms), now: () => now };
+  return { storeSkew, retired, storeCalls, hooks, failDue, failRaise, job, approvals, store, engine, policyStore, projects, counts, calls, logs, session, purgeCards, advance: (ms) => (now += ms), now: () => now };
 }
 
 /**
@@ -611,9 +614,10 @@ test("pre-review 6: the production queries: an unspent grant only, and Keep arch
   const seen = [];
   const tx = {
     approvalGrant: { findMany: async (q) => { seen.push(["grant", q]); return [{ id: "g1", uses: 0, maxUses: 1 }]; } },
-    $executeRawUnsafe: async (sql, ...params) => { seen.push(["update", { sql, params }]); return 1; },
     $queryRawUnsafe: async (sql, ...params) => {
       if (sql.includes("pg_advisory_xact_lock")) { seen.push(["lock", params]); return [{ locked: 1 }]; }
+      // β3 (b5b decision 3): the move is one UPDATE … RETURNING the date Postgres computed under the lock.
+      if (sql.includes("UPDATE project")) { seen.push(["update", { sql, params }]); return [{ purgeAfter: new Date(T0 + KEEP_ARCHIVED_MS + 5_000) }]; }
       seen.push(["used", { sql, params }]);
       return [{ id: "a1" }];
     },
@@ -635,16 +639,19 @@ test("pre-review 6: the production queries: an unspent grant only, and Keep arch
   const from = new Date(T0), to = new Date(T0 + KEEP_ARCHIVED_MS);
   assert.equal(await job.d.keepArchived(P, from, to, "a1"), true);
   const u = seen.find((x) => x[0] === "update")[1];
-  assert.deepEqual(u.params.slice(0, 4), [P, from, to, "a1"]);
+  assert.deepEqual(u.params, [P, from, to, "a1", KEEP_ARCHIVED_MS]);
   // Still conditional on the row (archived, purge_after still `from`); β1 adds the card's own archive (not retired).
   assert.match(u.sql, /p\.id = \$1::uuid AND p\.stage = 'archived' AND p\.purge_after = \$2::timestamptz/);
-  assert.match(u.sql, /SET purge_after = \$3::timestamptz/);
+  // b5b decision 3 (β3): the new date is the database clock's, under the lock, never earlier than the caller's `to`.
+  assert.match(u.sql, /SET purge_after = greatest\(\$3::timestamptz,\s+greatest\(p\.purge_after, date_trunc\('milliseconds', clock_timestamp\(\)\)\) \+ \(\$5::bigint \* interval '1 millisecond'\)\)/);
+  assert.match(u.sql, /RETURNING p\.purge_after/);
   assert.match(u.sql, /a\.id = \$4::uuid AND a\.project_id = p\.id AND a\.status = 'rejected'/);
   assert.match(u.sql, /a\.created_at >= p\.archived_at/);
   assert.match(u.sql, /teardown\.archive_retired_cards/);
   const audit = seen.find((x) => x[0] === "audit")[1].data;
   assert.equal(audit.action, "teardown.keep_archived");
   assert.equal(audit.details.approvalId, "a1");
+  assert.equal(audit.details.purgeAfter, new Date(T0 + KEEP_ARCHIVED_MS + 5_000).toISOString(), "the date the row now holds");
   // β2 (design note 2): the closed period's cards are used up by id, read after the move, from `from` on.
   assert.deepEqual(audit.details.usedUp, ["a1"]);
   const order = seen.map((x) => x[0]).filter((k) => k === "lock" || k === "update" || k === "used");
@@ -1082,4 +1089,74 @@ test("Codex PR254-r1 (design note 6(a)): a clock that moves behind the archive d
   const ok = await s.job.askPurge(P);
   assert.equal(ok.raised, true);
   assert.equal(s.store.cards.get(legacy.id).status, "expired");
+});
+
+test("β3, b5b-2 decision 6 (Codex PR248-r2): the 7-day expiry runs on the store's clock too", async () => {
+  const s = setup({ storeClock: true });
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 1);
+  // The job's clock jumps 8 days ahead while the store's clock (which dates the card since β3) moves only 1 day.
+  s.advance(8 * DAY);
+  s.storeSkew.ms = -7 * DAY;
+  await s.job.tick();
+  assert.equal((await s.purgeCards("expired")).length, 0, "an app clock ahead never expires a card early");
+  s.storeSkew.ms = 0;
+  await s.job.tick();
+  assert.equal((await s.purgeCards("expired")).length, 1, "expired once 7 days have passed on the store's clock");
+});
+
+test("β3, b5b-2 decision 6 (Codex PR248-r3): a card dated by the app clock is never expired early by a store clock ahead", async () => {
+  // A card from before β3 carries an app-clock created_at; Postgres is 8 days ahead of the app clock.
+  const s = setup({ storeClock: true });
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 1);
+  s.storeSkew.ms = 8 * DAY;
+  s.advance(DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("expired")).length, 0, "not 7 days old on the clock that dated it");
+  s.advance(6 * DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("expired")).length, 1, "expired once 7 days old on both clocks");
+});
+
+test("β3, b5b-2 decision 6: an unreadable store clock expires nothing that tick, and the next tick does", async () => {
+  const s = setup({ storeClock: true });
+  await s.job.tick();
+  s.advance(8 * DAY);
+  s.storeSkew.fail = true;
+  await s.job.tick();
+  assert.equal((await s.purgeCards("expired")).length, 0, "no cutoff from one clock alone");
+  assert.ok(s.logs.some((e) => e.msg === "teardown-sweep-failed" && e.code === "teardown-restored-pass-failed"), "the pass is logged as failed");
+  s.storeSkew.fail = false;
+  await s.job.tick();
+  assert.equal((await s.purgeCards("expired")).length, 1);
+});
+
+test("β3 (pre-review low 1): an unreadable store clock still closes a restored project's card that tick", async () => {
+  const s = setup({ storeClock: true });
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 1);
+  s.projects.get(P).stage = "building";
+  s.storeSkew.fail = true;
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 0, "closed as project-not-archived without a clock");
+  assert.equal((await s.purgeCards("expired")).length, 1);
+  assert.ok(s.logs.some((e) => e.msg === "teardown-sweep-failed" && e.code === "teardown-restored-pass-failed"), "the cutoff half is still reported failed");
+});
+
+test("β3, design note 6(a): the early ask's first clock filter reads the store's clock when wired", async () => {
+  const s = setup({ storeClock: true });
+  // Not yet due, so the daily run raises nothing; KK asks early.
+  s.projects.get(P).purgeAfter = new Date(T0 + 10 * DAY);
+  // The store's clock (which stamps archived_at) is behind this archive although the app clock is past it.
+  s.storeSkew.ms = -32 * DAY;
+  assert.deepEqual(await s.job.askPurge(P), { ok: false, code: "clock-behind-archive" });
+  assert.equal((await s.purgeCards()).length, 0, "nothing written");
+  s.storeSkew.fail = true;
+  assert.deepEqual(await s.job.askPurge(P), { ok: false, code: "clock-unreadable" }, "an unreadable store clock is a temporary refusal");
+  assert.equal((await s.purgeCards()).length, 0, "nothing written");
+  s.storeSkew = Object.assign(s.storeSkew, { ms: 0, fail: false });
+  const r = await s.job.askPurge(P);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal((await s.purgeCards("pending")).length, 1);
 });

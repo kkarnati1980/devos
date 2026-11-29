@@ -164,12 +164,14 @@ export interface ApprovalStore {
    * `reason` in the audit details) and raise `input` (as `raise`, with no blockers). Both commit or neither does, so a
    * pending card is never replaced by nothing when the process stops between the two writes.
    */
+  // β3 (b5b-2 decision 7): for `raise` and `supersede`, the Postgres store takes a project purge card's lifecycle lock first
+  // and dates the new card by the database clock (ignoring `now`); every other card is dated by `now`.
   supersede(oldId: string, input: CardInput, audit: AuditEntry, now: Date, reason: string): Promise<{ card: Card; created: boolean }>;
   /**
    * M2.5-b5a (DEVOS-255, docs/modules/M2.5.md "M2.5-b5a"): one transaction that takes the project's lifecycle lock,
-   * re-reads the project row, and raises the card (as `raise`, no blockers) only if `guardRefusal` passes (the due
-   * check at the app clock `now`, the clock that dates the card). The card is dated by `now`, exactly as `raise` dates it. A dropped
-   * connection rolls the card back.
+   * re-reads the project row, and raises the card (as `raise`, no blockers) only if `guardRefusal` passes. The due check
+   * and the card's date use one clock: the Postgres store reads the database clock under the lock (M2.5-b5b decision 1,
+   * β3) and ignores `now`; the memory store uses `now`. A dropped connection rolls the card back.
    */
   raiseGuarded(input: CardInput, audit: AuditEntry, guard: RaiseGuard, now: Date): Promise<{ card: Card; created: boolean } | { refused: string }>;
   /** One audit_event outside any decision (e.g. a grant that could not be revoked). */
@@ -617,6 +619,29 @@ function isProjectPurgeCard(input: CardInput): boolean {
 }
 
 /**
+ * M2.5-b5b-2 decision 7 (pre-review low 1; β3): a plain raise of a project purge card takes the project's lifecycle lock
+ * first, the order the guarded raise uses (lifecycle lock, then the raise's advisory key), so an Archive either commits
+ * before the card is dated (the card is then dated at or after the new `archived_at`) or waits and retires it.
+ */
+async function lockForPurgeCardIn(tx: any, input: CardInput): Promise<void> {
+  if (isProjectPurgeCard(input)) await tx.$queryRawUnsafe(PROJECT_LOCK_SQL, input.projectId);
+}
+
+/**
+ * M2.5-b5b-2 decision 7 (Codex PR248-r4; β3): the date of a purge card raised by the plain raise, read in `tx`: the
+ * database clock cut to whole milliseconds, as Archive cuts `archived_at`. Unlike #248's design it is not floored at
+ * `archived_at` (design note 6(a): a card is never floored at its archive). Under an archive stamped ahead by the app
+ * clock before β3 such a card sorts before the archive, so no store read counts it and the guarded raise expires it
+ * (Codex PR252-r4); it can never purge that archive.
+ */
+async function purgeCardDateIn(tx: any): Promise<Date> {
+  const rows: { t: unknown }[] = await tx.$queryRaw`SELECT date_trunc('milliseconds', clock_timestamp()) AS t`;
+  const t = rows?.[0]?.t;
+  if (!(t instanceof Date) || !Number.isFinite(t.getTime())) throw new ApprovalError("clock-unreadable", 503);
+  return t;
+}
+
+/**
  * Decision 21: bind `cardId` to `cycle` unless the cycle already has a card; returns the bound id. The caller holds the
  * project's lifecycle lock in `tx` (every binding path takes it), so two bindings of one cycle cannot both insert.
  */
@@ -696,9 +721,10 @@ export function validCycle(n: unknown): n is number {
 export type GuardRow = { stage: string; archivedAt: Date | null; purgeAfter: Date | null } | null;
 
 /**
- * Why a guarded raise is refused, read under the lock; null when it may raise. `now` is the app clock that also dates
- * the card (Codex PR242-r4: one clock for the due check and `createdAt`, so a daily card is due exactly when its
- * `createdAt` is at or after `purge_after`, with no floor).
+ * Why a guarded raise is refused, read under the lock; null when it may raise. `now` is the clock that also dates the
+ * card (Codex PR242-r4: one clock for the due check and `createdAt`, so a daily card is due exactly when its
+ * `createdAt` is at or after `purge_after`, with no floor). Since β3 the Postgres store passes the database clock, the
+ * one Archive stamps `archived_at` and `purge_after` with; the memory store passes its injected clock.
  */
 export function guardRefusal(row: GuardRow, g: RaiseGuard, now: Date): string | null {
   if (!row) return "project-not-found";
@@ -1047,13 +1073,18 @@ export class PrismaApprovalStore implements ApprovalStore {
   }
 
   raise(input: CardInput, blocks: readonly string[], a: AuditEntry, now: Date) {
-    return this.tx((tx) => this.raiseIn(tx, input, blocks, a, now));
+    return this.tx(async (tx) => {
+      await lockForPurgeCardIn(tx, input);
+      return this.raiseIn(tx, input, blocks, a, now);
+    });
   }
 
   supersede(oldId: string, input: CardInput, a: AuditEntry, now: Date, reason: string) {
     return this.tx(async (tx) => {
       // Decision 51: the raise's advisory lock is taken first (it is re-entrant within the transaction), so this keeps
       // the order a plain raise uses (advisory lock, then the twin row) and cannot deadlock against one.
+      // M2.5-b5b-2 decision 7 (β3): a project purge card takes the lifecycle lock before that, as every raise of one does.
+      await lockForPurgeCardIn(tx, input);
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${raiseKey(input)}))) AS l`;
       await this.expireIn(tx, [oldId], now, reason);
       return this.raiseIn(tx, input, [], a, now);
@@ -1071,9 +1102,13 @@ export class PrismaApprovalStore implements ApprovalStore {
       // lifecycle lock (Keep archived moving purge_after) either commits first and is read here, or waits for this
       // transaction. It does not block FOR KEY SHARE, so a decision or expiry holding a twin card while its audit_event
       // insert checks the project foreign key never deadlocks against this raise.
-      const rows: { stage: string; archivedAt: Date | null; purgeAfter: Date | null; sameArchive: boolean | null }[] = await tx.$queryRaw`
+      // M2.5-b5b decision 1 (β3): the database clock, cut to whole milliseconds as Archive cuts `archived_at`, read once
+      // under the lock; it runs the due check, the clock check and dates the card, so all compare with database-clock
+      // row times. The caller's app-clock `now` is unused here.
+      const rows: { stage: string; archivedAt: Date | null; purgeAfter: Date | null; sameArchive: boolean | null; dbNow: unknown }[] = await tx.$queryRaw`
         SELECT stage::text AS stage, archived_at AS "archivedAt", purge_after AS "purgeAfter",
-          (archived_at = ${guard.archivedAt}::timestamptz) AS "sameArchive"
+          (archived_at = ${guard.archivedAt}::timestamptz) AS "sameArchive",
+          date_trunc('milliseconds', clock_timestamp()) AS "dbNow"
         FROM project WHERE id = ${guard.projectId}::uuid FOR NO KEY UPDATE`;
       // M2.5-b5e decision 21: a cycle that already has its card gets that card back, under this lock, whatever the
       // archive now is (a Restore and re-archive in between never yields a second card for one cycle).
@@ -1087,14 +1122,18 @@ export class PrismaApprovalStore implements ApprovalStore {
       const row = rows[0];
       if (!row) return { refused: "project-not-found" };
       if (row.stage === "archived" && row.archivedAt && row.sameArchive !== true) return { refused: "archive-changed" };
-      // Codex PR242-r4: the due check runs at the app clock that dates the card (decision 9), not clock_timestamp().
-      const code = guardRefusal(row, guard, now);
+      // M2.5-b5b decision 1 (β3, supersedes b5a decisions 9 and 10 here): the due check and the card's date use `at`, the
+      // one database clock that also stamps `archived_at` and `purge_after` (Codex PR242-r4's one-clock rule, kept).
+      const at = row.dbNow instanceof Date && Number.isFinite(row.dbNow.getTime()) ? row.dbNow : null;
+      if (!at) throw new ApprovalError("clock-unreadable", 503);
+      const code = guardRefusal(row, guard, at);
       if (code) return { refused: code };
-      // M2.5-b5e decision 21 item 10 (Codex PR245-r4), widened by design note 6(a) (Codex PR253-r5): an app clock behind
-      // the current archive would date a new card before `archived_at` (decision 10 sets no floor), a card no purge of
-      // this archive can use. So every guarded raise, cycle or not, is refused here, before the reuse read, the stale-twin
-      // expiry below or any write; the probe's tick, the daily run and the early ask each retry later.
-      if (clockBehindArchive(row.archivedAt, now)) return { refused: "clock-behind-archive" };
+      // M2.5-b5e decision 21 item 10 (Codex PR245-r4), widened by design note 6(a) (Codex PR253-r5), now on the database
+      // clock: a clock behind the current archive would date a new card before `archived_at`, a card no purge of this
+      // archive can use. Every guarded raise, cycle or not, is refused here, before the reuse read, the stale-twin expiry
+      // below or any write. After β3 this happens only for an archive stamped ahead by the app clock before β3; the card
+      // is never floored at the archive (b5b decision 12's floor is replaced by this refusal, design note 6(a)).
+      if (clockBehindArchive(row.archivedAt, at)) return { refused: "clock-behind-archive" };
       // DEVOS-254 decision 34 (Codex PR239-r36): under the lock, the oldest card of this project, action and target
       // since `reuseSince` (any status) is returned, not doubled. Every purge-card raise takes this lock (M2.5-b5a), so
       // none can commit between this read and the insert below.
@@ -1129,10 +1168,10 @@ export class PrismaApprovalStore implements ApprovalStore {
               AND a.gate::text = $2 AND a.action = $3 AND a.target = $4 AND NOT ${CURRENT_ARCHIVE_CARD_SQL}
             ORDER BY a.id`,
           input.projectId ?? null, input.gate, input.action, input.target);
-        if (stale.length) await this.expireIn(tx, stale.map((s) => s.id), now, "purge-card-older-archive");
+        if (stale.length) await this.expireIn(tx, stale.map((s) => s.id), at, "purge-card-older-archive");
       }
-      // Codex PR242-r5 (decision 10): dated by the app clock with no floor, as `raise` dates every card on main.
-      const r = await this.raiseIn(tx, input, [], a, now);
+      // M2.5-b5b decision 1 (β3): dated by the database clock read under the lock (`at`), with no floor (decision 10).
+      const r = await this.raiseIn(tx, input, [], a, at, true);
       // Decision 21: the raised (or pending-twin) card is bound to the cycle in the transaction that commits it.
       if (guard.bindCycle !== undefined) {
         // Item 10 (Codex PR245-r4): a card that cannot be bound (a pending twin from an earlier archive) rolls the whole
@@ -1149,7 +1188,11 @@ export class PrismaApprovalStore implements ApprovalStore {
     });
   }
 
-  private async raiseIn(tx: any, input: CardInput, blocks: readonly string[], a: AuditEntry, now: Date) {
+  /**
+   * `dbDated`: `now` is already the database clock (the guarded raise's `at`, read under the lifecycle lock). Otherwise
+   * a new project purge card is dated here by the database clock (M2.5-b5b-2 decision 7, Codex PR248-r4; β3).
+   */
+  private async raiseIn(tx: any, input: CardInput, blocks: readonly string[], a: AuditEntry, now: Date, dbDated = false) {
     {
       const projectId = input.projectId ?? null;
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${raiseKey(input)}))) AS l`;
@@ -1172,7 +1215,10 @@ export class PrismaApprovalStore implements ApprovalStore {
         ORDER BY created_at, id LIMIT 1 FOR UPDATE`;
       let row = twins.length ? await tx.approval.findFirst({ where: { id: twins[0]!.id, status: "pending" } }) : null;
       const created = !row;
+      const purgeCard = isProjectPurgeCard(input);
       if (!row) {
+        // M2.5-b5b-2 decision 7 (β3): every purge-card date is made in Postgres, on the clock that stamps `archived_at`.
+        const createdAt = purgeCard && projectId && !dbDated ? await purgeCardDateIn(tx) : now;
         row = await tx.approval.create({
           data: {
             gate: input.gate,
@@ -1182,7 +1228,7 @@ export class PrismaApprovalStore implements ApprovalStore {
             costUsd: input.costUsd ?? null,
             consequence: input.consequence ?? null,
             projectId,
-            createdAt: now,
+            createdAt,
           },
         });
       }
@@ -1197,7 +1243,7 @@ export class PrismaApprovalStore implements ApprovalStore {
       // M2.5-b5b-1 decision 27: every new project purge card, whichever path raises it (the guarded raise, or a plain
       // raise such as KK's early ask), records its proof window's start in the transaction that inserts it. A pending
       // twin returned instead keeps the record of its own raise, or has none (raised before this version: no proof).
-      if (created && input.action === "teardown.purge" && projectId && input.target === `project:${projectId}`) {
+      if (created && purgeCard && projectId) {
         await recordPurgeRaiseIn(tx, projectId, row.id);
       }
       return { card: toCard(row), created };

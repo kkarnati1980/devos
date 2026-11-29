@@ -117,6 +117,12 @@ export interface TeardownSweepDeps {
   /** Pending purge cards to close: the project is no longer archived, or the card was raised at or before `cutoff`. */
   pendingToClose?(cutoff: Date, limit: number): Promise<PurgeCardLike[]>;
   /**
+   * β3 (b5b-2 decision 6): the store's clock (Postgres `clock_timestamp()`), the clock that dates purge cards and stamps
+   * `archived_at`. The Postgres wiring passes `teardownCardReads(...).storeNow`; the memory wiring (one injected clock)
+   * leaves it out. A failed read throws, so the pass that needs it is skipped this tick.
+   */
+  storeNow?(): Promise<Date>;
+  /**
    * Purge under the card's grant (teardownWiring + purgeProject); throws `TeardownError` on a stop. Its authorizer
    * allows only when M1.7 actually used this grant (so the attempt spends it, whatever the policy mode or rules) and,
    * re-read under the project lock, the card is not older than the project's `archived_at`.
@@ -294,11 +300,17 @@ export class TeardownSweepJob {
   private async closeRestored(): Promise<void> {
     const restored: string[] = [];
     const unanswered: string[] = [];
-    const cutoff = this.now() - PURGE_CARD_WINDOW_MS;
+    // b5b-2 decision 6 (β3): a card's `created_at` may be on either clock (the database clock since β3, the app clock
+    // before it), so a card expires only once it is 7 days old on both: skew can delay an expiry, never bring it forward.
+    // Pre-review low 1: an unreadable store clock skips only the 7-day cutoff (NaN matches no card); restored projects'
+    // cards are still closed, since closing them needs no clock. The pass is then logged as failed and retried next tick.
+    const storeMs = this.d.storeNow ? await this.d.storeNow().then((t) => t.getTime(), () => Number.NaN) : this.now();
+    const cutoff = Number.isFinite(storeMs) ? Math.min(this.now(), storeMs) - PURGE_CARD_WINDOW_MS : Number.NaN;
     // β1 (design note 6(b)): with the store wiring only cards to close are read, so open cards of other projects never
     // fill the page and hide one that must close. Closing is not an archive decision: any archive's card is closed.
+    // With no cutoff the store read asks only for restored projects' cards (a cutoff before any card).
     const pending = this.d.pendingToClose
-      ? await this.d.pendingToClose(new Date(cutoff), CARD_PAGE)
+      ? await this.d.pendingToClose(new Date(Number.isFinite(cutoff) ? cutoff : 0), CARD_PAGE)
       : await this.d.cards({ status: "pending", action: PURGE_ACTION, limit: CARD_PAGE });
     for (const c of pending) {
       if (!c.projectId || c.target !== target(c.projectId)) continue;
@@ -308,6 +320,7 @@ export class TeardownSweepJob {
     }
     if (restored.length) await this.d.expire(restored, "project-not-archived");
     if (unanswered.length) await this.d.expire(unanswered, "purge-card-unanswered-7-days");
+    if (!Number.isFinite(cutoff)) throw new Error("store-clock-unreadable");
   }
 
   /** 2. Decision (d): "Keep archived" on a card raised after `purge_after` moves `purge_after` by 30 days, once. */
@@ -581,9 +594,13 @@ export class TeardownSweepJob {
         }
       }
     }
-    // Design note 6(a) (Codex PR253-r5): with the app clock behind this archive no usable card can be raised. This is a
-    // cheap first filter only; the guarded raise decides it under the lock.
-    if (this.now() < p.archivedAt.getTime()) return { ok: false, code: "clock-behind-archive" };
+    // Design note 6(a) (Codex PR253-r5): with the clock behind this archive no usable card can be raised. This is a
+    // cheap first filter only; the guarded raise decides it under the lock. β3: on the store's clock when wired (the
+    // clock that stamps `archived_at` and dates the card), so app-clock skew never refuses an ask the store would take.
+    // An unreadable store clock answers `clock-unreadable` (503, ask again later) and writes nothing.
+    const clockMs = this.d.storeNow ? await this.d.storeNow().then((t) => t.getTime(), () => Number.NaN) : this.now();
+    if (!Number.isFinite(clockMs)) return { ok: false, code: "clock-unreadable" };
+    if (clockMs < p.archivedAt.getTime()) return { ok: false, code: "clock-behind-archive" };
     // Codex PR254-r1: an earlier archive's pending card is no longer expired by the ask itself, in a
     // write of its own before the awaits below: the clock could move behind the archive in between, and the guarded
     // raise would then refuse after the card was already gone. The guarded raise expires it in its own transaction,

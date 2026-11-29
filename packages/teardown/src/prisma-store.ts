@@ -55,11 +55,23 @@ export class PrismaTeardownStore extends PrismaStore implements TeardownStore {
     };
   }
 
-  async markArchived(projectId: string, at: Date, purgeAfter: Date): Promise<void> {
-    await this.tdb.$transaction(async (tx: any) => {
+  async markArchived(projectId: string, at: Date, purgeAfter: Date): Promise<{ archivedAt: Date; purgeAfter: Date }> {
+    const windowMs = purgeAfter.getTime() - at.getTime();
+    if (!Number.isSafeInteger(windowMs) || windowMs <= 0) throw new Error("archive window must be positive");
+    return this.tdb.$transaction(async (tx: any) => {
       const p = await tx.project.findUnique({ where: { id: projectId }, select: { stage: true } });
       if (!p) throw new Error("project_not_found");
-      await tx.project.update({ where: { id: projectId }, data: { stage: "archived", archivedAt: at, purgeAfter } });
+      // M2.5-b5b decision 1 (β3): one database clock, cut to whole milliseconds, so the guarded raise's exact archive
+      // equality (b5a decision 7) holds for the millisecond Date every reader gets, and `purge_after` is the window
+      // after that same instant. `at` (the app clock) only carries the window.
+      const rows: { archivedAt: Date; purgeAfter: Date }[] = await tx.$queryRaw`
+        WITH n AS (SELECT date_trunc('milliseconds', clock_timestamp()) AS t)
+        UPDATE project SET stage = 'archived', archived_at = n.t, purge_after = n.t + (${windowMs}::bigint * interval '1 millisecond'), updated_at = n.t
+        FROM n WHERE project.id = ${projectId}::uuid
+        RETURNING project.archived_at AS "archivedAt", project.purge_after AS "purgeAfter"`;
+      const row = rows[0];
+      if (!row || !(row.archivedAt instanceof Date) || !(row.purgeAfter instanceof Date)) throw new Error("project_not_found");
+      const stamp = row.archivedAt;
       // M2.5-b5b decision 11 (Codex PR244-r1, high): a new Archive retires every earlier purge card of the project in
       // the same transaction, so no card is bound to an archive by comparing times alone. An earlier card's unspent
       // grants are revoked and a pending one expires; only a card raised in this archive can then purge it.
@@ -84,10 +96,10 @@ export class PrismaTeardownStore extends PrismaStore implements TeardownStore {
       let retired: string[] = [];
       if (ids.length > 0) {
         expired = await tx.$executeRaw`
-          UPDATE approval SET status = 'expired', decided_at = ${at}::timestamptz, decided_by = 'system:teardown.archive', updated_at = ${at}::timestamptz
+          UPDATE approval SET status = 'expired', decided_at = ${stamp}::timestamptz, decided_by = 'system:teardown.archive', updated_at = ${stamp}::timestamptz
           WHERE id = ANY(${ids}::uuid[]) AND status = 'pending'`;
         revoked = await tx.$executeRaw`
-          UPDATE approval_grant SET revoked_at = ${at}::timestamptz
+          UPDATE approval_grant SET revoked_at = ${stamp}::timestamptz
           WHERE revoked_at IS NULL AND approval_id = ANY(${ids}::uuid[])`;
         // M2.5-b5b decisions 14-15 (Codex PR244-r2/r3): every earlier purge card is also retired by id, not by time: its
         // id goes in this Archive's `retired` list (any status, each id listed once across archives). The store reads
@@ -103,16 +115,19 @@ export class PrismaTeardownStore extends PrismaStore implements TeardownStore {
       }
       if (revoked > 0 || expired > 0 || retired.length > 0) {
         await tx.auditEvent.create({ data: {
-          actor: "system", projectId, action: "teardown.archive_retired_cards", occurredAt: at,
+          actor: "system", projectId, action: "teardown.archive_retired_cards",
+          // b5b decision 20: dated at this Archive's database-clock `archived_at`, the clock its archive uses.
+          occurredAt: stamp,
           summary: "Earlier purge cards retired by a new Archive",
           details: { grantsRevoked: revoked, cardsExpired: expired, retired },
         } });
       }
       await tx.auditEvent.create({ data: {
         actor: "system", projectId, action: "teardown.archived",
-        summary: `Project archived; purge only after KK confirms (not before ${purgeAfter.toISOString()})`,
-        details: { previousStage: p.stage, purgeAfter: purgeAfter.toISOString() },
+        summary: `Project archived; purge only after KK confirms (not before ${row.purgeAfter.toISOString()})`,
+        details: { previousStage: p.stage, purgeAfter: row.purgeAfter.toISOString() },
       } });
+      return { archivedAt: row.archivedAt, purgeAfter: row.purgeAfter };
     }, { timeout: this.ms, maxWait: this.ms });
   }
 
