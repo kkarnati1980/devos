@@ -184,3 +184,16 @@ test("queuedApprovals (Codex PR252-r2, design note 4): every queued approval of 
   assert.deepEqual(await q.queuedApprovals(p.id, new Date()), [current.id, older.id], "both queued approvals, newest first; nothing retired, spent, from an earlier archive or another project");
   assert.deepEqual(await q.queuedApprovals(p.id, new Date(Date.now() + 365 * DAY)), [], "an expired grant is not queued");
 });
+
+test("design note 12 (Codex PR265-r3): queuedApprovals and approvedCandidates leave out an approval whose only grant is a legacy multi-use one", async () => {
+  const archivedAt = new Date(Date.now() - 31 * DAY), purgeAfter = new Date(Date.now() - DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter });
+  const approved = (createdAt) => db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "t", status: "approved",
+    decidedAt: new Date(), decidedBy: "kk", confirmationHash: "h", createdAt } });
+  const legacy = await approved(new Date(Date.now() - 2000));
+  await grant(legacy.id, p.id, { maxUses: 3 });
+  const usable = await approved(new Date(Date.now() - 3000));
+  await grant(usable.id, p.id, { maxUses: 1 });
+  assert.deepEqual(await q.queuedApprovals(p.id, new Date()), [usable.id]);
+  assert.deepEqual((await q.approvedCandidates(new Date(), [], 100000)).filter((c) => c.projectId === p.id).map((c) => c.id), [usable.id]);
+});

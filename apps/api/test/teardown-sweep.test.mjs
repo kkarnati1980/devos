@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { MemoryPolicyStore, PolicyEngine } from "@devos/policy";
 import { TeardownError } from "@devos/teardown";
 import { KkSessionRegistry } from "../dist/auth.js";
-import { Approvals, MemoryApprovalStore, MEMORY_ARCHIVE_RETIRED_BY, parseCard, replacedReason, REASON_MAX, REPLACEABLE_REASON_MAX } from "../dist/approvals.js";
+import { Approvals, isUsablePurgeGrant, MemoryApprovalStore, MEMORY_ARCHIVE_RETIRED_BY, parseCard, replacedReason, REASON_MAX, REPLACEABLE_REASON_MAX } from "../dist/approvals.js";
 import {
   TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, istClock, withLimit, PurgeTimeout,
   PURGE_ACTION, PURGE_STOPPED_ACTION, KEEP_ARCHIVED_MS, PURGE_TIME_LIMIT_MS, ARCHIVE_RETIRED_BY, STOP_REPLACED_REASON,
@@ -40,21 +40,22 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
   const calls = { purge: [], providerCalls: 0, keep: [] };
   // M2.5-b5a: the guarded raise re-reads these rows (in Postgres: under the project lock, in the raise's transaction).
   store.guardRow = (id) => (projects.has(id) ? { ...projects.get(id) } : null);
-  const hooks = { beforeLockedRaise: null, refuseLocked: null, beforeCounts: null, afterLockedRaise: null };
+  const hooks = { beforeLockedRaise: null, refuseLocked: null, beforeCounts: null, afterLockedRaise: null, failGrantUsed: false };
   const logs = [];
   // β1: the ids an Archive retired (Postgres: its `teardown.archive_retired_cards` rows); only the store reads use them.
   const retired = new Set();
   const storeCalls = [];
   // M2.5-b5b-2a-2 design note 3: the raise's own blocker checks read the same grants, retired ids and Keep rows the
   // harness's store fakes use (Postgres reads them in the raise's transaction).
-  store.grantLive = (approvalId, at) => [...policyStore.grants].some((g) => g.approvalId === approvalId && !g.revokedAt && g.expiresAt > at && g.uses === 0);
+  // Design note 12: the one usable-purge-grant rule, shared with the Postgres reads.
+  store.grantLive = (approvalId, at) => [...policyStore.grants].some((g) => g.approvalId === approvalId && isUsablePurgeGrant(g, at));
   store.periodExcluded = (id) => ({ retired: retired.has(id), usedUp: calls.keep.some((k) => (k.usedUp ?? []).includes(id)), kept: calls.keep.some((k) => k.approvalId === id) });
   // β3 (b5b-2 decision 6): how far the store's clock is from the job's (0: they agree); `fail` makes the read throw.
   const storeSkew = { ms: 0, fail: false };
   const purge = async (projectId, grantId, cardCreatedAt) => {
     calls.purge.push({ projectId, grantId });
     // The real purge checks `teardown.purge` once before any provider call (M2.5-a1), with the production authorizer.
-    const d = await purgeCardAuthorizer(engine, projectId, grantId, cardCreatedAt, async () => projects.get(projectId)?.archivedAt ?? null)("teardown.purge", `project:${projectId}`);
+    const d = await purgeCardAuthorizer(engine, projectId, grantId, cardCreatedAt, async () => projects.get(projectId)?.archivedAt ?? null, async () => [...policyStore.grants].find((g) => g.id === grantId)?.maxUses ?? null)("teardown.purge", `project:${projectId}`);
     if (d !== "allow") throw new TeardownError("approval_required", false, "approval needed");
     calls.providerCalls++;
     if (purgeImpl) return purgeImpl(projectId);
@@ -91,7 +92,11 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
     ...(storeClock ? { storeNow: async () => { if (storeSkew.fail) throw new Error("store-clock-unreadable"); return new Date(now + storeSkew.ms); } } : {}),
     ...(storeReads ? memoryStoreReads(store, projects, policyStore, retired, (id) => storeCalls.push(id), calls.keep) : {}),
     unspentGrant: async (approvalId, at) => {
-      return [...policyStore.grants].find((g) => g.approvalId === approvalId && !g.revokedAt && g.expiresAt > at && g.uses === 0)?.id ?? null;
+      return [...policyStore.grants].find((g) => g.approvalId === approvalId && isUsablePurgeGrant(g, at))?.id ?? null;
+    },
+    grantUsed: async (grantId) => {
+      if (hooks.failGrantUsed) throw new Error("db blip");
+      return [...policyStore.grants].some((g) => g.id === grantId && g.uses >= 1);
     },
     purge,
     keepArchived: async (id, from, to, approvalId) => {
@@ -124,7 +129,7 @@ function memoryStoreReads(store, projects, policyStore, retired, note, keepRows 
     const p = projects.get(c.projectId);
     return own(c) && p?.stage === "archived" && p.archivedAt && c.createdAt.getTime() >= p.archivedAt.getTime() && !retired.has(c.id);
   };
-  const unspent = (id, at) => [...policyStore.grants].some((g) => g.approvalId === id && !g.revokedAt && g.expiresAt > at && g.uses === 0);
+  const unspent = (id, at) => [...policyStore.grants].some((g) => g.approvalId === id && isUsablePurgeGrant(g, at));
   const all = () => [...store.cards.values()];
   return {
     currentPending: async (id) => { note("currentPending"); return all().filter((c) => c.projectId === id && c.status === "pending" && current(c)); },
@@ -401,7 +406,7 @@ test("β2 (Codex PR249-r2, design note 2): the Keep archived pass pages by proje
   const open = new Set(ids);
   const job = new TeardownSweepJob({
     listDue: async () => [], project: async () => null, activeCounts: async () => ({}), cards: async () => [],
-    raise: async () => ({}), raiseLocked: async () => ({ refused: "test" }), expire: async () => [], unspentGrant: async () => null,
+    raise: async () => ({}), raiseLocked: async () => ({ refused: "test" }), expire: async () => [], unspentGrant: async () => null, grantUsed: async () => false,
     purge: async () => { throw new Error("no purge here"); },
     keepCandidates: async (after, limit) => {
       reads.push(after);
@@ -502,12 +507,14 @@ test("decision (c): one attempt per approval: a retryable stop never re-runs on 
   await s.job.tick();
   const [c] = await s.purgeCards("pending");
   await s.approvals.approve(s.session, c.id, { confirmation: `PURGE project:${P}`, maxUses: 3, expiresInHours: 72 });
+  // Design note 11 (Codex PR265-r1): a purge approval's grant has one use, whatever the approve options say.
+  assert.ok([...s.policyStore.grants].filter((g) => g.approvalId === c.id).every((g) => g.maxUses === 1));
   await s.job.tick();
   assert.equal(s.calls.purge.length, 1);
   assert.ok(s.logs.some((l) => l.msg === "teardown-purge-unfinished" && l.code === "delete_unconfirmed"));
   s.advance(DAY);
   await s.job.tick();
-  assert.equal(s.calls.purge.length, 1, "the spent card is never run again, even with uses left");
+  assert.equal(s.calls.purge.length, 1, "the spent card is never run again");
   const fresh = await s.purgeCards("pending");
   assert.equal(fresh.length, 1, "the daily run raises a fresh card");
   mode = "leftover";
@@ -519,7 +526,7 @@ test("decision (c): one attempt per approval: a retryable stop never re-runs on 
   assert.match(stops[0].reason, /the leftover check still found resources of this project/);
 });
 
-test("pre-review 2: a non-retryable stop on a multi-use grant is never re-run", async () => {
+test("pre-review 2: a non-retryable stop is never re-run (maxUses 3 asked; design note 11 issues one use)", async () => {
   const s = setup({ purgeImpl: async () => { throw new TeardownError("provider_forbidden", false, "403"); } });
   await s.job.tick();
   const [c] = await s.purgeCards("pending");
@@ -666,7 +673,7 @@ test("pre-review 6: the production queries: an unspent grant only, and Keep arch
   const now = new Date(T0);
   assert.equal(await job.d.unspentGrant("a1", now), "g1");
   const g = seen.find((x) => x[0] === "grant")[1];
-  assert.deepEqual(g.where, { approvalId: "a1", revokedAt: null, expiresAt: { gt: now }, uses: 0 });
+  assert.deepEqual(g.where, { approvalId: "a1", revokedAt: null, expiresAt: { gt: now }, uses: 0, maxUses: 1 });
   const from = new Date(T0), to = new Date(T0 + KEEP_ARCHIVED_MS);
   assert.equal(await job.d.keepArchived(P, from, to, "a1"), true);
   const u = seen.find((x) => x[0] === "update")[1];
@@ -715,7 +722,7 @@ test("pre-review r2 1: observe mode or an allow rule never purges un-gated; one 
 test("pre-review r2 2: the authorizer refuses a card older than archived_at, re-read when the purge asks", async () => {
   const s = setup();
   let archivedAt = new Date(T0);
-  const auth = purgeCardAuthorizer(s.engine, P, "00000000-0000-4000-8000-0000000000ff", new Date(T0 - 1), async () => archivedAt);
+  const auth = purgeCardAuthorizer(s.engine, P, "00000000-0000-4000-8000-0000000000ff", new Date(T0 - 1), async () => archivedAt, async () => 1);
   assert.equal(await auth("teardown.purge", `project:${P}`), "deny");
   assert.equal(await auth("teardown.archive", `project:${P}`), "deny");
   archivedAt = null;
@@ -869,6 +876,7 @@ function askHarness(purgeImpl, { store = false, holdQueued = null } = {}) {
     },
     expire: async () => [],
     unspentGrant: async () => "g1",
+    grantUsed: async () => false,
     // β1: the store wiring's reads over the same cards (every grant here is unspent; no card is retired).
     ...(store ? {
       currentPending: async (id) => cards.filter((c) => c.projectId === id && c.status === "pending" && c.createdAt >= p.archivedAt),
@@ -1259,7 +1267,7 @@ const stopCards = (s, status) => s.approvals.store.list({ action: PURGE_STOPPED_
 let sourceN = 0;
 const stopSource = (s, at = s.now()) => {
   const id = `${String(++sourceN).padStart(8, "0")}-0000-4000-8000-000000000000`;
-  s.store.cards.set(id, { gate: "purge", action: "test.stop-source", target: `source:${id}`, reason: "source", costUsd: null, consequence: null, projectId: P, id, status: "expired", decidedAt: new Date(at), decidedBy: "test", confirmationHash: null, createdAt: new Date(at) });
+  s.store.cards.set(id, { gate: "purge", action: "teardown.purge", target: `source:${id}`, reason: "source", costUsd: null, consequence: null, projectId: P, id, status: "approved", decidedAt: new Date(at), decidedBy: "test", confirmationHash: null, createdAt: new Date(at) });
   return id;
 };
 
@@ -1501,6 +1509,15 @@ test("M2.5-b5c design note 6 (Codex PR261-r5): stops are ordered by their source
   const other = stopSource(s, s.now() + DAY);
   s.store.cards.get(other).projectId = "77777777-0000-4000-8000-000000000000";
   await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), g("81111111-2222-4333-8444-555555555555", other)), /replace-failed/);
+  // b5c-2b (the b5c-2a pre-review low): so is a card of this project that is not an approved purge card (only an approved
+  // purge card's insert order is stop order): a purge card not approved, or an approved card of another action.
+  const unapproved = stopSource(s, s.now() + DAY);
+  s.store.cards.get(unapproved).status = "expired";
+  await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), g("a1111111-2222-4333-8444-555555555555", unapproved)), /replace-failed/);
+  const notPurge = stopSource(s, s.now() + DAY);
+  s.store.cards.get(notPurge).action = "teardown.archive";
+  await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), g("b1111111-2222-4333-8444-555555555555", notPurge)), /replace-failed/);
+  assert.equal((await stopCards(s, "pending")).length, 0, "no report raised for a wrong source");
 });
 
 test("M2.5-b5c design note 6 (Codex PR262-r1): an older delivery held inside its raise while another process delivers a newer stop leaves the newer report open; the older stop is dropped", async () => {
@@ -1586,3 +1603,290 @@ test("M2.5-b5c decision 5: a refusal that is not about the archive keeps the rep
   await s.job.tick();
   assert.equal((await stopCards(s, "pending")).length, 1, "delivered on the next tick");
 });
+
+test("design note 8 (Codex PR263-r3): a duplicate run of one approval that loses the grant race is no stop; the real cause is reported whichever delivery would have come first", async () => {
+  for (const loserFirst of [true, false]) {
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    // Two sweep processes read the same unspent grant. The first run spends it, then stops on an ownership mismatch;
+    // the second is refused at the policy check because the grant is spent.
+    const s = setup({
+      purgeImpl: async () => { throw new TeardownError("ownership_mismatch", false, "x"); },
+    });
+    await s.job.tick();
+    const [c] = await s.purgeCards("pending");
+    await approve(s, c.id);
+    const grantId = await s.job.d.unspentGrant(c.id, new Date(s.now()));
+    assert.ok(grantId);
+    const p = s.projects.get(P);
+    // The winner's run: spends the grant (as its policy check would), then its stop report's delivery is held in the
+    // inventory read when the loser delivers first.
+    [...s.policyStore.grants].find((g) => g.id === grantId).uses = 1;
+    if (loserFirst) s.hooks.beforeCounts = async () => { s.hooks.beforeCounts = null; await gate; };
+    const winner = s.job.afterError(p, c.id, grantId, new TeardownError("ownership_mismatch", false, "x"));
+    await new Promise((r) => setImmediate(r));
+    // The loser's run, in another process: the same approval and grant, refused approval_required.
+    const other = new TeardownSweepJob(s.job.d);
+    await other.afterError(p, c.id, grantId, new TeardownError("approval_required", false, "approval needed"));
+    release();
+    await winner;
+    const open = await stopCards(s, "pending");
+    assert.equal(open.length, 1, `one report (loserFirst=${loserFirst})`);
+    assert.match(open[0].reason, /could not prove that it owns/, "the report names the real cause");
+    assert.ok(!(await stopCards(s)).some((x) => /no longer valid/.test(x.reason)), "the loser raises nothing");
+    assert.equal(other.stopsOwed.size, 0);
+    assert.equal(other.grantChecks.size, 0);
+    assert.ok(s.logs.some((l) => l.msg === "teardown-purge-skipped" && l.code === "grant-spent-elsewhere"));
+  }
+});
+
+test("design note 8: approval_required on a grant nobody used (it expired or was revoked first) is still a stop with its report; after a failed grant read it is raised only once a read works", async () => {
+  for (const fail of [false, true]) {
+    const s = setup();
+    await s.job.tick();
+    const [c] = await s.purgeCards("pending");
+    await approve(s, c.id);
+    const grantId = await s.job.d.unspentGrant(c.id, new Date(s.now()));
+    [...s.policyStore.grants].find((g) => g.id === grantId).revokedAt = new Date(s.now());
+    s.hooks.failGrantUsed = fail;
+    await s.job.afterError(s.projects.get(P), c.id, grantId, new TeardownError("approval_required", false, "approval needed"));
+    if (fail) {
+      // Codex PR263-r4: a failed read never raises unchecked; the stop stays owed and is checked again next tick.
+      assert.equal((await stopCards(s)).length, 0, "nothing raised while the grant read fails");
+      assert.equal(s.job.grantChecks.size, 1, "kept as a candidate, not owed");
+      assert.equal(s.job.stopsOwed.size, 0);
+      s.hooks.failGrantUsed = false;
+      s.advance(5 * 60_000);
+      await s.job.tick();
+    }
+    const open = await stopCards(s, "pending");
+    assert.equal(open.length, 1, `reported (fail=${fail})`);
+    assert.match(open[0].reason, /no longer valid/);
+    assert.ok(!s.logs.some((l) => l.code === "grant-spent-elsewhere"));
+  }
+});
+
+test("design note 8 (Codex PR263-r4): the losing run's grant read fails first; its stop stays owed, and once the read works it is dropped, so the winner's real cause is the report", async () => {
+  const s = setup();
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await approve(s, c.id);
+  const grantId = await s.job.d.unspentGrant(c.id, new Date(s.now()));
+  const p = s.projects.get(P);
+  [...s.policyStore.grants].find((g) => g.id === grantId).uses = 1;
+  // The loser (another process) is refused approval_required and its grant read times out.
+  const loser = new TeardownSweepJob(s.job.d);
+  s.hooks.failGrantUsed = true;
+  await loser.afterError(p, c.id, grantId, new TeardownError("approval_required", false, "approval needed"));
+  assert.equal((await stopCards(s)).length, 0, "the loser raises nothing unchecked");
+  assert.equal(loser.grantChecks.size, 1);
+  assert.equal(loser.stopsOwed.size, 0);
+  s.hooks.failGrantUsed = false;
+  // The winner's real stop is then delivered, and the loser's owed stop is dropped when it is checked again.
+  await s.job.afterError(p, c.id, grantId, new TeardownError("ownership_mismatch", false, "x"));
+  await loser.checkGrants();
+  const open = await stopCards(s, "pending");
+  assert.equal(open.length, 1);
+  assert.match(open[0].reason, /could not prove that it owns/);
+  assert.equal(loser.stopsOwed.size, 0);
+  assert.equal(loser.grantChecks.size, 0);
+  assert.ok(s.logs.some((l) => l.msg === "teardown-purge-skipped" && l.code === "grant-spent-elsewhere"));
+});
+
+test("design note 9 (1) (Codex PR263-r5): a second run of an approval never starts while this process's timed-out run of it is still going", async () => {
+  const s = setup({ purgeTimeoutMs: 5 });
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await approve(s, c.id);
+  // The first run waits (e.g. for the project lock) before its policy check, so the grant is still unspent.
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const runs = [];
+  s.job.d.purge = async (projectId, grantId) => { runs.push(grantId); await gate; throw new TeardownError("ownership_mismatch", false, "x"); };
+  s.advance(5 * 60_000);
+  await s.job.tick(); // times out at 5 ms and keeps running
+  assert.equal(runs.length, 1);
+  assert.ok(await s.job.d.unspentGrant(c.id, new Date(s.now())), "the grant is still unspent");
+  s.advance(5 * 60_000);
+  await s.job.tick();
+  assert.equal(runs.length, 1, "no second run of the approval");
+  assert.ok(s.logs.some((l) => l.msg === "teardown-purge-skipped" && l.code === "purge-running"));
+  release();
+  await new Promise((r) => setTimeout(r, 20));
+  const open = await stopCards(s, "pending");
+  assert.equal(open.length, 1);
+  assert.match(open[0].reason, /could not prove that it owns/);
+});
+
+test("design note 9 (2) (Codex PR263-r5): a second stop of the same approval never replaces the owed entry, so the first stop's report is delivered; another approval's stop still replaces it", async () => {
+  const s = setup();
+  const p = s.projects.get(P);
+  const src = stopSource(s);
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  // The first stop's delivery is held in its inventory read when a second stop of the same source arrives.
+  s.hooks.beforeCounts = async () => { s.hooks.beforeCounts = null; await gate; };
+  const first = s.job.raiseStopped(p, "ownership_mismatch", src);
+  await new Promise((r) => setImmediate(r));
+  const second = s.job.raiseStopped(p, "approval_required", src);
+  release();
+  await Promise.all([first, second]);
+  const open = await stopCards(s, "pending");
+  assert.equal(open.length, 1);
+  assert.match(open[0].reason, /could not prove that it owns/, "the first stop of the source is the report");
+  assert.equal((await stopCards(s)).length, 1, "the second stop writes nothing");
+  assert.equal(s.job.stopsOwed.size, 0);
+  assert.ok(s.logs.some((l) => l.code === "same-source-owed"));
+  // A stop of a newer approval still replaces the report.
+  await s.job.raiseStopped(p, "provider_forbidden", stopSource(s));
+  const now = await stopCards(s, "pending");
+  assert.equal(now.length, 1);
+  assert.match(now[0].reason, /refused the delete/);
+});
+
+test("design note 8 as amended (b5c-2b pre-review medium): a losing run of a newer approval never displaces an older approval's real stop that is still owed", async () => {
+  const s = setup();
+  const p = s.projects.get(P);
+  // S0's real stop is owed: its first delivery fails.
+  const s0 = stopSource(s);
+  s.failRaise.n = 1;
+  await s.job.raiseStopped(p, "ownership_mismatch", s0);
+  assert.equal(s.job.stopsOwed.size, 1);
+  assert.equal((await stopCards(s)).length, 0);
+  // A newer approval S1: another process spent its grant; this process's run of it is refused approval_required.
+  const s1 = stopSource(s);
+  s.policyStore.grants.push({ id: "g-s1", approvalId: s1, uses: 1, maxUses: 1, expiresAt: new Date(s.now() + DAY), revokedAt: null });
+  await s.job.afterError(p, s1, "g-s1", new TeardownError("approval_required", false, "approval needed"));
+  assert.ok(s.logs.some((l) => l.code === "grant-spent-elsewhere"));
+  assert.equal(s.job.stopsOwed.get(P)?.source, s0, "S0 is still the owed stop");
+  s.advance(5 * 60_000);
+  await s.job.tick();
+  const open = await stopCards(s, "pending");
+  assert.equal(open.length, 1, "S0's real stop is still reported");
+  assert.match(open[0].reason, /could not prove that it owns/);
+});
+
+test("design note 10 (b5c-2b pre-review r2, medium): a candidate decided late never replaces a newer approval's owed stop; the raise orders them by source", async () => {
+  for (const s0Newer of [false, true]) {
+    const s = setup();
+    const p = s.projects.get(P);
+    // S0's run is refused approval_required; its grant was revoked unused, but the read fails, so S0 waits as a candidate.
+    const older = stopSource(s);
+    const newer = stopSource(s);
+    const [s0, s1] = s0Newer ? [newer, older] : [older, newer];
+    s.policyStore.grants.push({ id: "g-s0", approvalId: s0, uses: 0, maxUses: 1, expiresAt: new Date(s.now() + DAY), revokedAt: new Date(s.now()) });
+    s.hooks.failGrantUsed = true;
+    await s.job.afterError(p, s0, "g-s0", new TeardownError("approval_required", false, "approval needed"));
+    assert.equal(s.job.grantChecks.size, 1);
+    s.hooks.failGrantUsed = false;
+    // S1's run here stops (leftover) and its first delivery fails, so S1 is owed when S0's read finally works.
+    s.failRaise.n = 1;
+    await s.job.raiseStopped(p, "ownership_mismatch", s1);
+    assert.equal(s.job.stopsOwed.get(P)?.source, s1);
+    await s.job.checkGrants();
+    assert.equal(s.job.stopsOwed.get(P)?.source, s1, "the decided candidate leaves S1 owed");
+    assert.ok(s.logs.some((l) => l.msg === "teardown-stop-card-held" && l.code === "stop-owed"));
+    // The next tick delivers S1, then S0 through the raise, which keeps the newer approval's report.
+    s.advance(5 * 60_000);
+    await s.job.tick();
+    const open = await stopCards(s, "pending");
+    assert.equal(open.length, 1, `one open report (s0Newer=${s0Newer})`);
+    if (s0Newer) assert.match(open[0].reason, /no longer valid/, "S0 is newer, so its report replaces S1's");
+    else assert.match(open[0].reason, /could not prove that it owns/, "S1 is newer, so its report stays and S0 is superseded");
+    assert.equal(s.job.grantChecks.size, 0);
+    assert.equal(s.job.stopsOwed.size, 0);
+  }
+});
+
+test("design note 8 as amended: while a candidate waits for its grant read, the project's daily purge card is held back", async () => {
+  const s = setup();
+  const p = s.projects.get(P);
+  const src = stopSource(s);
+  s.policyStore.grants.push({ id: "g-w", approvalId: src, uses: 0, maxUses: 1, expiresAt: new Date(s.now() + DAY), revokedAt: new Date(s.now()) });
+  s.hooks.failGrantUsed = true;
+  await s.job.afterError(p, src, "g-w", new TeardownError("approval_required", false, "approval needed"));
+  await s.job.tick();
+  assert.equal(s.job.grantChecks.size, 1);
+  assert.equal((await s.purgeCards("pending")).length, 0, "no daily card while a stop may still be owed");
+});
+
+test("design note 8 relies on this (b5c-2 pre-review low): the purge's policy check on a spent grant answers require_approval and spends nothing", async () => {
+  const s = setup();
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await approve(s, c.id);
+  const grantId = await s.job.d.unspentGrant(c.id, new Date(s.now()));
+  const grant = () => [...s.policyStore.grants].find((g) => g.id === grantId);
+  assert.equal(grant().maxUses, 1, "a purge approval grants one use");
+  const auth = purgeCardAuthorizer(s.engine, P, grantId, c.createdAt, async () => s.projects.get(P).archivedAt, async () => grant().maxUses);
+  assert.equal(await auth("teardown.purge", `project:${P}`), "allow", "the winning run spends the grant");
+  assert.equal(grant().uses, 1);
+  assert.equal(await auth("teardown.purge", `project:${P}`), "require_approval", "the losing run is refused");
+  assert.equal(grant().uses, 1, "the refusal spends nothing");
+});
+
+test("design note 11 (Codex PR265-r1): a purge approval's grant has one use whatever maxUses asks, so a duplicate run in another process is refused at the policy check and spends nothing", async () => {
+  const s = setup();
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await s.approvals.approve(s.session, c.id, { confirmation: `PURGE project:${P}`, maxUses: 100, expiresInHours: 72 });
+  const grantId = await s.job.d.unspentGrant(c.id, new Date(s.now()));
+  const grant = () => [...s.policyStore.grants].find((g) => g.id === grantId);
+  assert.equal(grant().maxUses, 1);
+  // Two processes selected the grant before either used it; the project lock runs them one after the other.
+  const auth = purgeCardAuthorizer(s.engine, P, grantId, c.createdAt, async () => s.projects.get(P).archivedAt, async () => grant().maxUses);
+  assert.equal(await auth("teardown.purge", `project:${P}`), "allow");
+  assert.equal(await auth("teardown.purge", `project:${P}`), "require_approval", "the second run deletes nothing");
+  assert.equal(grant().uses, 1);
+});
+
+test("design note 11 (Codex PR265-r2): the authorizer refuses a multi-use purge grant before the policy check; nothing is spent", async () => {
+  const s = setup();
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await approve(s, c.id);
+  const grantId = await s.job.d.unspentGrant(c.id, new Date(s.now()));
+  const grant = () => [...s.policyStore.grants].find((g) => g.id === grantId);
+  grant().maxUses = 3; // as issued before design note 11
+  const auth = purgeCardAuthorizer(s.engine, P, grantId, c.createdAt, async () => s.projects.get(P).archivedAt, async () => grant().maxUses);
+  assert.equal(await auth("teardown.purge", `project:${P}`), "require_approval");
+  assert.equal(grant().uses, 0, "the refusal spends nothing");
+});
+
+// Design note 12 (Codex PR265-r3): one usable-purge-grant rule for every reader, so a legacy multi-use grant neither
+// runs nor counts as queued, on the page wiring and on the store wiring.
+for (const storeReads of [false, true]) {
+  test(`design note 12 (Codex PR265-r3, storeReads=${storeReads}): a legacy multi-use grant never runs and never blocks the daily run's replacement card`, async () => {
+    const s = setup({ storeReads });
+    await s.job.tick();
+    const [c] = await s.purgeCards("pending");
+    await approve(s, c.id);
+    const grant = [...s.policyStore.grants].find((g) => g.approvalId === c.id);
+    grant.maxUses = 3; // as issued before design note 11
+    assert.equal(await s.job.d.unspentGrant(c.id, new Date(s.now())), null, "not a usable purge grant");
+    assert.equal(isUsablePurgeGrant(grant, new Date(s.now())), false);
+    s.advance(DAY); // the next daily run (the grant lasts 90 days)
+    await s.job.tick();
+    assert.equal(s.calls.purge.length, 0, "never run");
+    assert.equal(s.calls.providerCalls, 0);
+    assert.equal(grant.uses, 0);
+    assert.equal(s.projects.get(P).stage, "archived");
+    const pending = await s.purgeCards("pending");
+    assert.equal(pending.length, 1, "the daily run raises a replacement card: the legacy approval is not queued");
+    assert.notEqual(pending[0].id, c.id);
+  });
+
+  test(`design note 12 (Codex PR265-r3, storeReads=${storeReads}): the early ask is not refused purge-already-approved by a legacy multi-use grant`, async () => {
+    const s = early({ storeReads });
+    const r = await s.job.askPurge(P);
+    assert.equal(r.ok, true);
+    await approve(s, r.approvalId);
+    assert.deepEqual(await s.job.askPurge(P), { ok: false, code: "purge-already-approved" }, "a usable grant is queued");
+    [...s.policyStore.grants].find((g) => g.approvalId === r.approvalId).maxUses = 3; // as issued before design note 11
+    const again = await s.job.askPurge(P);
+    assert.equal(again.ok, true, JSON.stringify(again));
+    assert.equal(again.raised, true);
+    assert.notEqual(again.approvalId, r.approvalId);
+    assert.equal(s.calls.purge.length, 0);
+  });
+}

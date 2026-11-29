@@ -279,6 +279,11 @@ export function gateFromRules(matchedRuleIds: readonly string[], rules: readonly
   return best < 0 ? null : GATES[best]!;
 }
 
+/** M2.5-b5c-2b: a stop report's source is an approved card of this action (the purge whose run stopped). */
+export const STOP_SOURCE_ACTION = "teardown.purge";
+/** Design note 11 (Codex PR265-r4): the one action whose approval grant is always issued with exactly one use. */
+export const ONE_RUN_PURGE_ACTION = "teardown.purge";
+
 /** Actions that destroy data always go through gate 5 (typed confirmation), whatever the rule says. */
 export function isPurgeAction(action: string): boolean {
   return /(^|[.:/_-])purge($|[.:/_-])/i.test(action);
@@ -486,7 +491,12 @@ export class Approvals {
       projectId: card.projectId,
       sha: options.sha ?? null,
       expiresAt: new Date(at.getTime() + hours * 3600 * 1000),
-      maxUses: options.maxUses ?? 1,
+      // M2.5-b5c-2b design note 11 (Codex PR265-r1): a teardown purge approval is one purge run, whatever the approve
+      // options say. Its grant has exactly one use, so the policy check (which spends uses one at a time, serialised)
+      // allows at most one run of the approval across every process; a duplicate run is refused `approval_required`
+      // (design note 8). Codex PR265-r4: only `teardown.purge` (M2.5's action); every other card, other purge-class
+      // actions included, keeps the `maxUses` KK approved.
+      maxUses: card.action === ONE_RUN_PURGE_ACTION ? 1 : options.maxUses ?? 1,
     };
   }
 
@@ -667,8 +677,8 @@ export interface PurgeBlockers {
 /**
  * M2.5-b5b-2a-2 design note 3: the purge-card blockers, read in one statement inside the guarded raise's transaction,
  * at `at` (the database clock read under the lifecycle lock). Each condition is the store read's own (design notes 2
- * and 5): a queued approval is `queuedApprovals`'s (approved, the current archive's card, an unrevoked, unexpired,
- * unspent grant), minus `skipApprovals`; the period is `periodSummary`'s from the locked row's `purge_after`; an open
+ * and 5): a queued approval is `queuedApprovals`'s (approved, the current archive's card, a usable purge grant:
+ * `usablePurgeGrantSql`, design note 12), minus `skipApprovals`; the period is `periodSummary`'s from the locked row's `purge_after`; an open
  * stop card is `stopOpen`'s. A malformed answer refuses (`blockers-unreadable`), never raises.
  */
 export async function purgeBlockerIn(tx: any, input: CardInput, projectId: string, at: Date, b: PurgeBlockers): Promise<string | null> {
@@ -678,8 +688,7 @@ export async function purgeBlockerIn(tx: any, input: CardInput, projectId: strin
   const rows: { queued: unknown; expired: unknown; rejected: unknown; stopped: unknown }[] = await tx.$queryRawUnsafe(
     `SELECT
        EXISTS (SELECT 1 FROM approval a WHERE ${mine} AND a.status = 'approved' AND NOT (a.id::text = ANY($5::text[]))
-         AND EXISTS (SELECT 1 FROM approval_grant g WHERE g.approval_id = a.id AND g.revoked_at IS NULL
-           AND g.expires_at > $4::timestamptz AND g.uses = 0 AND g.max_uses >= 1)) AS queued,
+         AND EXISTS (SELECT 1 FROM approval_grant g WHERE g.approval_id = a.id AND ${usablePurgeGrantSql("g", "$4")})) AS queued,
        (SELECT count(*)::int FROM approval a WHERE ${mine} AND a.status = 'expired' AND a.created_at >= p.purge_after AND ${notUsedUp}) AS expired,
        EXISTS (SELECT 1 FROM approval a WHERE ${mine} AND a.status = 'rejected' AND a.created_at >= p.purge_after AND ${notUsedUp}
          AND NOT EXISTS (SELECT 1 FROM audit_event k WHERE k.project_id = a.project_id AND k.action = 'teardown.keep_archived'
@@ -872,6 +881,22 @@ export function guardRefusal(row: GuardRow, g: RaiseGuard, now: Date): string | 
   return null;
 }
 
+/**
+ * M2.5-b5c-2b design note 12 (Codex PR265-r3): the one definition of a **usable purge grant**: unrevoked, unexpired at
+ * `at`, unspent (`uses = 0`) and a one-run grant (`max_uses = 1`, design note 11). Every reader that asks "is this purge
+ * approval still queued or runnable?" uses it (the sweep's `unspentGrant`, `approvedCandidates`, `queuedApprovals`, the
+ * guarded raise's `purgeBlockerIn`, the memory wirings' `grantLive`), so a grant `purgeCardAuthorizer` would refuse
+ * (a legacy multi-use grant) never counts as queued and never blocks the replacement card its stop report asks for.
+ * `g` is the grant table alias, `at` the timestamptz parameter (e.g. `$4`).
+ */
+export const usablePurgeGrantSql = (g: string, at: string): string =>
+  `${g}.revoked_at IS NULL AND ${g}.expires_at > ${at}::timestamptz AND ${g}.uses = 0 AND ${g}.max_uses = 1`;
+/** The same rule as `usablePurgeGrantSql`, as a Prisma `where` (the caller adds `approvalId` or `id`). */
+export const usablePurgeGrantWhere = (at: Date) => ({ revokedAt: null, expiresAt: { gt: at }, uses: 0, maxUses: 1 });
+/** The same rule as `usablePurgeGrantSql`, on a grant row in memory. */
+export const isUsablePurgeGrant = (g: { revokedAt?: Date | null; expiresAt: Date; uses: number; maxUses: number }, at: Date): boolean =>
+  !g.revokedAt && g.expiresAt.getTime() > at.getTime() && g.uses === 0 && g.maxUses === 1;
+
 /** The provisioning lock's key (packages/provision, packages/teardown hold it as a session lock); same key space. */
 export const PROJECT_LOCK_SQL = "SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext('devos:provision'), hashtext($1::text))) AS l";
 
@@ -1015,9 +1040,10 @@ export class MemoryApprovalStore implements ApprovalStore {
         const prior = done ? this.cards.get(done) : undefined;
         if (prior) return { card: { ...prior }, created: false };
         // Design note 6: a report already raised for a newer stop (in any status: KK may have answered it) wins; this
-        // older delivery writes nothing. The source must be a card of this project.
+        // older delivery writes nothing. The source must be an approved purge card of this project, the only kind whose
+        // insert order is stop order (b5c-2b, the b5c-2a pre-review low).
         const mine = guard.stopSource ? this.cards.get(guard.stopSource) : undefined;
-        if (!mine || mine.projectId !== guard.projectId) throw new ApprovalError("replace-failed", 409);
+        if (!mine || mine.projectId !== guard.projectId || mine.action !== STOP_SOURCE_ACTION || mine.status !== "approved") throw new ApprovalError("replace-failed", 409);
         const same = (c: Card | undefined) => !!c && c.projectId === (input.projectId ?? null) && c.gate === input.gate && c.action === input.action && c.target === input.target;
         if ([...this.sources].some(([cid, sid]) => same(this.cards.get(cid)) && this.newerSource(sid, mine, this.cards.get(cid)?.status === "pending"))) return { refused: "stop-superseded" };
         if (twins.length) {
@@ -1405,8 +1431,10 @@ export class PrismaApprovalStore implements ApprovalStore {
           ORDER BY id FOR UPDATE`;
         // Design note 6 (Codex PR261-r5): the order of two stops is the order of their sources, read here under the lock,
         // never the order their deliveries arrive in. The source is an approved purge card; it is never deleted.
-        // The source must be a card of this project.
-        const mine: { id: string }[] = await tx.$queryRaw`SELECT id::text AS id FROM approval WHERE id = ${guard.stopSource ?? ""}::uuid AND project_id = ${guard.projectId}::uuid`;
+        // The source must be an approved purge card of this project, the only kind whose insert order is stop order
+        // (b5c-2b, the b5c-2a pre-review low).
+        const mine: { id: string }[] = await tx.$queryRaw`SELECT id::text AS id FROM approval WHERE id = ${guard.stopSource ?? ""}::uuid AND project_id = ${guard.projectId}::uuid
+          AND action = ${STOP_SOURCE_ACTION} AND status = 'approved'`;
         if (!mine.length) throw new ApprovalError("replace-failed", 409);
         // A report already raised for a newer stop, in any status (KK may have answered it, or it expired), wins: this
         // older delivery writes nothing. A report with no recorded source (legacy, or raised before b5c-2) is older.

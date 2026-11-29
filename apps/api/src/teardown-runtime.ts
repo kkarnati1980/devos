@@ -10,7 +10,7 @@ import { PROVISIONER_IDENTITY } from "./provision-runtime.js";
 import { teardownResource } from "./teardown-wiring.js";
 import { KEEP_ARCHIVED_MS, TeardownSweepJob, type PurgeCardLike, type TeardownSweepDeps } from "./teardown-sweep.js";
 import { CURRENT_ARCHIVE_CARD_SQL } from "./provision-probe-purge.js";
-import { PROJECT_LOCK_SQL, type PurgeBlockers } from "./approvals.js";
+import { PROJECT_LOCK_SQL, usablePurgeGrantSql, usablePurgeGrantWhere, type PurgeBlockers } from "./approvals.js";
 import type { ScanReportLike, TeardownActions, TeardownProjectRow, TeardownReader, TeardownServices } from "./teardown-routes.js";
 
 type Authorize = (action: string, resource: string) => Promise<"allow" | "deny" | "require_approval">;
@@ -126,11 +126,16 @@ export function purgeCardAuthorizer(
   grantId: string,
   cardCreatedAt: Date,
   archivedAt: () => Promise<Date | null>,
+  grantMaxUses: () => Promise<number | null>,
 ): Authorize {
   return async (action, resource) => {
     if (action !== "teardown.purge" || resource !== teardownResource(projectId)) return "deny";
     const since = await archivedAt();
     if (!since || cardCreatedAt.getTime() < since.getTime()) return "deny";
+    // M2.5-b5c-2b design note 11 (Codex PR265-r2): a purge approval is one run. A grant issued before the one-use cap
+    // with more uses is never used for a purge: refused before the policy check, so it spends nothing and deletes
+    // nothing. `max_uses` never changes after issue, so this read cannot race.
+    if ((await grantMaxUses()) !== 1) return "require_approval";
     const d = await policy.decide({ identity: PROVISIONER_IDENTITY, action: { type: action, resource, projectId }, approvalGrantId: grantId });
     if (d.enforcedOutcome === "allow") return d.approvalGrantId === grantId ? "allow" : "require_approval";
     return d.enforcedOutcome === "require_approval" ? "require_approval" : "deny";
@@ -162,7 +167,7 @@ const KEEP_ELIGIBLE_SQL = `a.created_at >= p.purge_after AND NOT EXISTS (SELECT 
  * The teardown sweep's three production queries (M2.5-b2), split out of `buildTeardownSweep` so the Postgres test
  * (`test-db/teardown-sweep-queries.test.mjs`, DEVOS-112 follow-up) runs the exact query code against a real database.
  */
-export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "keepArchived" | "keepCandidates"> {
+export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownSweepDeps, "listDue" | "unspentGrant" | "grantUsed" | "keepArchived" | "keepCandidates"> & { grantMaxUses(grantId: string): Promise<number | null> } {
   const tx = <T>(fn: (tx: any) => Promise<T>): Promise<T> => db.$transaction(fn, { timeout: timeoutMs, maxWait: timeoutMs });
   return {
     listDue: (now: Date, limit: number) =>
@@ -174,12 +179,23 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
       })).then((rows: any[]) => rows.map((p) => ({ id: p.id, slug: p.slug, stage: String(p.stage), purgeAfter: p.purgeAfter ?? null, archivedAt: p.archivedAt ?? null }))),
     unspentGrant: async (approvalId: string, now: Date) => {
       const rows: { id: string; uses: number; maxUses: number }[] = await tx((t: any) => t.approvalGrant.findMany({
-        where: { approvalId, revokedAt: null, expiresAt: { gt: now }, uses: 0 },
+        // Design note 12: the one usable-purge-grant rule (a legacy multi-use grant is never returned).
+        where: { approvalId, ...usablePurgeGrantWhere(now) },
         orderBy: [{ expiresAt: "desc" }, { id: "asc" }],
         take: 5,
         select: { id: true, uses: true, maxUses: true },
       }));
-      return rows.find((g) => g.uses === 0 && g.maxUses >= 1)?.id ?? null;
+      return rows.find((g) => g.uses === 0 && g.maxUses === 1)?.id ?? null;
+    },
+    // Design note 8: used at all, whatever its expiry or revocation; an unknown id is unused.
+    grantUsed: async (grantId: string) => {
+      const row: { uses: number } | null = await tx((t: any) => t.approvalGrant.findUnique({ where: { id: grantId }, select: { uses: true } }));
+      return Number(row?.uses ?? 0) >= 1;
+    },
+    // Design note 11 (Codex PR265-r2): the grant's issued use count (fixed at issue); null for an unknown id.
+    grantMaxUses: async (grantId: string) => {
+      const row: { maxUses: number } | null = await tx((t: any) => t.approvalGrant.findUnique({ where: { id: grantId }, select: { maxUses: true } }));
+      return row ? Number(row.maxUses) : null;
     },
     keepArchived: (projectId: string, from: Date, to: Date, approvalId: string) =>
       tx(async (t: any) => {
@@ -245,9 +261,8 @@ const cardRows = (rows: any[]): PurgeCardLike[] => rows.map((r) => {
     || typeof r.projectId !== "string" || !(r.createdAt instanceof Date) || !(r.decidedAt === null || r.decidedAt instanceof Date)) throw new Error("cards-unreadable");
   return { id: r.id, status: r.status, action: r.action, target: r.target, projectId: r.projectId, createdAt: r.createdAt, decidedAt: r.decidedAt };
 });
-/** An unspent grant of card `a` at `$n` (the same test as `unspentGrant`). */
-const unspentGrantSql = (n: number) => `EXISTS (SELECT 1 FROM approval_grant g WHERE g.approval_id = a.id AND g.revoked_at IS NULL
-  AND g.expires_at > $${n}::timestamptz AND g.uses = 0 AND g.max_uses >= 1)`;
+/** A usable purge grant of card `a` at `$n` (design note 12: the same rule as `unspentGrant` and `purgeBlockerIn`). */
+const unspentGrantSql = (n: number) => `EXISTS (SELECT 1 FROM approval_grant g WHERE g.approval_id = a.id AND ${usablePurgeGrantSql("g", `$${n}`)})`;
 
 /** M2.5-b5b-2a-1a-α (design note 5): the sweep's purge-card reads, each one chosen in Postgres. */
 export interface TeardownCardReads {
@@ -380,6 +395,7 @@ export function buildTeardownSweep(w: {
       cards.raiseLocked(card, { projectId: card.projectId, archivedAt: g.archivedAt, due: g.due, ...(g.blockers ? { blockers: g.blockers } : {}), ...(g.replacePending ? { replacePending: g.replacePending } : {}), ...(g.deliveryKey ? { deliveryKey: g.deliveryKey } : {}), ...(g.stopSource ? { stopSource: g.stopSource } : {}) }),
     expire: (ids, reason) => cards.expire(ids, reason),
     unspentGrant: q.unspentGrant,
+    grantUsed: q.grantUsed,
     // β1 (design note 6(b)): every archive decision the sweep makes about a set of cards reads the store's own choice.
     periodSummary: reads.periodSummary,
     currentPending: reads.currentPending,
@@ -390,7 +406,7 @@ export function buildTeardownSweep(w: {
     storeNow: reads.storeNow,
     purge: async (projectId, grantId, cardCreatedAt) => {
       const wiring = await teardownWiring(pm, td, { gh, cf, store, db: w.db, projectId, owner: cfg.owner, timeoutMs: w.timeoutMs, linear: w.linear ?? null });
-      const authorize = purgeCardAuthorizer(w.policy, projectId, grantId, cardCreatedAt, async () => (await store.project(projectId))?.archivedAt ?? null);
+      const authorize = purgeCardAuthorizer(w.policy, projectId, grantId, cardCreatedAt, async () => (await store.project(projectId))?.archivedAt ?? null, () => q.grantMaxUses(grantId));
       return td.purgeProject(projectId, { store, authorize, ops: wiring.ops, scanners: wiring.scanners, preflight: wiring.preflight });
     },
     keepArchived: q.keepArchived,
