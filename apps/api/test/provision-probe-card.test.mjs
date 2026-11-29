@@ -38,7 +38,7 @@ function fake(over = {}) {
       // M2.5-b5b-1 decision 24 as amended: the store reports the raise as an age measured on the database clock; the
       // fake turns the test's raise time into that age at the time of the read.
       const raisedMs = typeof state.raisedAt === "string" ? Date.parse(state.raisedAt) : NaN;
-      return { stage: state.stage, card: state.card, decidedAt: state.decidedAt, byCard: state.byCard, raisedAt: state.raisedAt, raisedAgoMs: Number.isFinite(raisedMs) ? d.now().getTime() - raisedMs : null }; },
+      return { stage: state.stage, card: state.card, decidedAt: state.decidedAt, byCard: state.byCard, raisedAt: state.raisedAt, raisedAgoMs: state.raisedAgoMs !== undefined ? state.raisedAgoMs : Number.isFinite(raisedMs) ? d.now().getTime() - raisedMs : null }; },
     ...over,
   };
   return d;
@@ -284,6 +284,44 @@ test("Codex PR239-r12: the card wait runs from the card's raise when an earlier 
   assert.equal((await probeStep(f)).phase, "purge");
 });
 
+test("M2.5-b5b decision 24 as amended (Codex PR244-r4; the age is taken from the raise record): the card wait is measured on one clock, so a database clock behind the app never ends it early", async () => {
+  // Postgres is 8 days behind the app: the new card's `created_at` reads 8 days before the record, but its age is 0.
+  const withDb = () => fake();
+  const d = withDb();
+  await until(d, "cardwait");
+  const recorded = Date.parse(d.log.at(-1).at);
+  d.state.raisedAt = new Date(recorded - 8 * DAY).toISOString();
+  d.state.raisedAgoMs = 0;
+  assert.equal((await probeStep(d)).detail, "awaiting-card", "a just-raised card is not 8 days old");
+  d.tick(PROBE_CARD_MAX_MS - 1);
+  d.state.raisedAgoMs = PROBE_CARD_MAX_MS - 1;
+  assert.equal((await probeStep(d)).detail, "awaiting-card");
+  d.tick(1);
+  d.state.raisedAgoMs = PROBE_CARD_MAX_MS;
+  assert.equal((await probeStep(d)).phase, "purge", "the deadline is the card's age on the database clock");
+  // An age a retried tick's reuse gives (2 days before the record) still sets the earlier deadline, as r12 requires.
+  const e = withDb();
+  await until(e, "cardwait");
+  e.state.raisedAt = "2000-01-01T00:00:00Z"; // any database-clock reading; not used for the deadline
+  e.state.raisedAgoMs = 2 * DAY;
+  e.tick(PROBE_CARD_MAX_MS - 2 * DAY - 1);
+  e.state.raisedAgoMs += PROBE_CARD_MAX_MS - 2 * DAY - 1;
+  assert.equal((await probeStep(e)).detail, "awaiting-card");
+  e.tick(1);
+  e.state.raisedAgoMs += 1;
+  assert.equal((await probeStep(e)).phase, "purge");
+  // A negative or unreadable age falls back to the record's deadline.
+  for (const raisedAgoMs of [-1, null, NaN]) {
+    const f = withDb();
+    await until(f, "cardwait");
+    f.state.raisedAgoMs = raisedAgoMs;
+    f.tick(PROBE_CARD_MAX_MS - 1);
+    assert.equal((await probeStep(f)).detail, "awaiting-card", String(raisedAgoMs));
+    f.tick(1);
+    assert.equal((await probeStep(f)).phase, "purge");
+  }
+});
+
 test("Codex PR239-r13: a waiting tick ends with the probe's own purge once the grant would not outlast the next tick and the purge", async () => {
   const seen = [];
   const d = fake();
@@ -426,8 +464,9 @@ function db({ project = { stage: "archived", archivedAt: ARCHIVED }, approval = 
     project: { findUnique: async (q) => { seen.project = q; return project; } },
     approval: { findUnique: async (q) => { seen.approval = q; return approval; }, findMany: async () => [] },
     auditEvent: { count: async (q) => { seen.count = q; return count; } },
+    // M2.5-b5b decision 15: the retired check and the approved-twin read; none here.
     // M2.5-b5b-1 decision 27: no raise record by default.
-    $queryRawUnsafe: async (sql, ...args) => { seen.raw = { sql, args }; return []; },
+    $queryRawUnsafe: async (sql, ...args) => { if (sql.includes("purge_card_raise")) seen.raw = { sql, args }; return []; },
   };
   return { seen, $transaction: async (fn, o) => { seen.opts = o; return fn(tx); } };
 }
@@ -499,12 +538,19 @@ test("Codex PR239-r1: a retried card tick uses the card this archive already has
 test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's grant, and probeExistingCard is bounded", async () => {
   const created = new Date("2026-11-25T10:00:00Z");
   const card = { status: "approved", decidedAt: created, createdAt: created, projectId: "p-1", action: "teardown.purge" };
+  let retired = false;
   const run = async (decisions, approved = [{ id: "c-1", decidedAt: created }], archivedAt = new Date("2026-11-25T09:00:00Z"), raise = [{ s: "7", st: "number", t: "2026-11-25T10:00:00.000000Z", tt: "string", now: "2026-11-25T11:00:00.000000Z" }]) => {
     const seen = {};
     const tx = {
-      $queryRawUnsafe: async (sql, ...args) => { seen.raw = { sql, args }; return raise; },
       project: { findUnique: async () => ({ stage: "purged", archivedAt }) },
-      approval: { findUnique: async () => card, findMany: async (q) => { seen.a = q; return approved; } },
+      approval: { findUnique: async () => card },
+      // M2.5-b5b decision 15: the approved-twin read is SQL with the retired exclusion; the tracked card is not retired.
+      // M2.5-b5b-1 decision 27: the raise record read gives the window and the age.
+      $queryRawUnsafe: async (sql, ...args) => {
+        if (sql.includes("status = 'approved'")) { seen.a = { sql, args }; return approved; }
+        if (sql.includes("purge_card_raise")) { seen.raw = { sql, args }; return raise; }
+        return retired ? [{ id: "c-1" }] : [];
+      },
       policyDecision: { findMany: async (q) => { seen.q = q; return decisions; } },
     };
     const out = await probeCardOutcome({ $transaction: async (fn) => fn(tx) }, "p-1", "c-1", 5000);
@@ -547,8 +593,12 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
     assert.equal((await run(ds)).out.byCard, false, JSON.stringify(ds).slice(0, 80));
   }
   // Codex PR239-r3: the sweep purges under the newest approved card of the archive, which may be a later twin.
-  assert.deepEqual(r.seen.a.where, { projectId: "p-1", action: "teardown.purge", target: "project:p-1", status: "approved", createdAt: { gte: created } });
-  assert.deepEqual(r.seen.a.orderBy, [{ createdAt: "desc" }, { id: "desc" }]);
+  assert.deepEqual(r.seen.a.args, ["p-1", "project:p-1", created]);
+  assert.match(r.seen.a.sql, /a\.action = 'teardown\.purge'.*a\.target = \$2 AND a\.status = 'approved' AND a\.created_at >= \$3::timestamptz AND NOT EXISTS .*teardown\.archive_retired_cards.*ORDER BY a\.created_at DESC, a\.id DESC LIMIT 20/s);
+  // M2.5-b5b decision 15 (Codex PR244-r3): a tracked card an Archive retired reads as missing.
+  retired = true;
+  assert.equal((await run([mine])).out.card, "missing");
+  retired = false;
   const later = new Date("2026-11-25T11:00:00Z");
   const twin = { approvalGrant: { approvalId: "c-2" } };
   r = await run([twin], [{ id: "c-2", decidedAt: later }, { id: "c-1", decidedAt: created }]);
@@ -566,12 +616,13 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
   r = await run([mine], undefined, null);
   assert.equal(r.out.card, "missing");
   const seen = {};
-  const x = { $transaction: async (fn, o) => { seen.o = o; return fn({ approval: { findFirst: async (q) => { seen.q = q; return { id: "c-9" }; } } }); } };
+  const x = { $transaction: async (fn, o) => { seen.o = o; return fn({ $queryRawUnsafe: async (sql, ...args) => { seen.q = { sql, args }; return [{ id: "c-9" }]; } }); } };
   assert.equal(await probeExistingCard(x, "p-1", created, 5000), "c-9");
-  assert.deepEqual(seen.q.where, { projectId: "p-1", action: "teardown.purge", target: "project:p-1", createdAt: { gte: created } });
-  assert.deepEqual(seen.q.orderBy, [{ createdAt: "asc" }, { id: "asc" }]);
+  // M2.5-b5b decision 15 (Codex PR244-r3): a card an Archive retired is excluded, in SQL; the oldest is tracked.
+  assert.deepEqual(seen.q.args, ["p-1", "project:p-1", created]);
+  assert.match(seen.q.sql, /a\.action = 'teardown\.purge' AND a\.target = \$2\s+AND a\.created_at >= \$3::timestamptz AND NOT EXISTS .*teardown\.archive_retired_cards.*ORDER BY a\.created_at ASC, a\.id ASC LIMIT 1/s);
   assert.deepEqual(seen.o, { timeout: 5000, maxWait: 5000 });
-  const none = { $transaction: async (fn) => fn({ approval: { findFirst: async () => null } }) };
+  const none = { $transaction: async (fn) => fn({ $queryRawUnsafe: async () => [] }) };
   assert.equal(await probeExistingCard(none, "p-1", created, 5000), null);
 });
 
@@ -1167,10 +1218,10 @@ test("Decision 34: raiseProbePurgeCard passes the cycle start (or, without one, 
   const CYCLE = new Date("2026-11-28T10:00:00Z");
   const seen = [];
   const d = {
-    stage: async () => "archived", archivedAt: async () => AT, existing: async () => null, archive: async () => {},
+    stage: async () => "archived", archivedAt: async () => AT, existing: async () => null, cycleCard: async () => null, archive: async () => {},
     counts: async () => ({}), outlasts: async () => true, expireStale: async () => {},
     raise: async (c, archivedAt, reuseSince) => { seen.push([archivedAt, reuseSince]); return { id: "card-1", createdAt: new Date(AT.getTime() + 1) }; },
-    cycleCard: async () => null, bind: async (id) => id,
+    bind: async (id) => id,
   };
   assert.equal(await raiseProbePurgeCard("p-1", d, CYCLE), "card-1");
   assert.equal(await raiseProbePurgeCard("p-1", d), "card-1");

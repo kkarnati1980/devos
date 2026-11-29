@@ -716,3 +716,21 @@ test("Codex PR242-r3 (2): an early ask whose project starts purging during its a
   assert.equal((await s.purgeCards()).length, 0);
   void finish;
 });
+
+test("Codex PR252-r4 (memory store mirror): a guarded early ask expires a pending twin from before the current archive and raises a fresh card", async () => {
+  const P = "22222222-3333-4444-8555-666666666666";
+  const archivedAt = new Date("2026-11-28T10:00:00Z");
+  let now = Date.parse("2026-11-20T10:00:00Z"); // the first archive's time
+  const store = new MemoryApprovalStore();
+  store.guardRow = () => ({ stage: "archived", archivedAt, purgeAfter: new Date(archivedAt.getTime() + 30 * 86_400_000) });
+  const ap = new Approvals({ store, grants: null, notifier: null, verifyKkSession: () => false, now: () => now });
+  const legacy = await ap.raiseCard(purgeCard({ id: P, slug: "p" }, {}));
+  now = archivedAt.getTime() + 5000;
+  const got = await ap.raiseGuardedCard(purgeCard({ id: P, slug: "p" }, {}), { projectId: P, archivedAt, due: false });
+  assert.notEqual(got.id, legacy.id, "a fresh card for this archive");
+  assert.equal(store.cards.get(legacy.id).status, "expired");
+  assert.ok(store.audit.some((e) => e.action === "approval.expired" && e.details.approvalId === legacy.id && e.details.reason === "purge-card-older-archive"));
+  const again = await ap.raiseGuardedCard(purgeCard({ id: P, slug: "p" }, {}), { projectId: P, archivedAt, due: false });
+  assert.equal(again.id, got.id, "a pending card of this archive is still deduped");
+  assert.equal(store.cards.get(got.id).status, "pending");
+});

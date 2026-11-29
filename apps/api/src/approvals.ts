@@ -1,7 +1,7 @@
 // M2.3 decision cards (docs/modules/M2.3.md): ACTION / TARGET / REASON cards, KK-only decisions that issue one
 // scoped, expiring, limited-use M1.7 grant, and blocked tasks that wait only on the cards they depend on.
 import { createHash } from "node:crypto";
-import { probeGrantCard } from "./provision-probe-purge.js";
+import { CURRENT_ARCHIVE_CARD_SQL, NOT_RETIRED_SQL, probeGrantCard } from "./provision-probe-purge.js";
 import { looksSecret, type NoticeInput } from "./notify.js";
 import type { KkSession } from "./auth.js";
 
@@ -615,6 +615,11 @@ export async function readCycleCardIn(tx: any, projectId: string, cycle: number)
  * Decision 21: bind `cardId` to `cycle` unless the cycle already has a card; returns the bound id. The caller holds the
  * project's lifecycle lock in `tx` (every binding path takes it), so two bindings of one cycle cannot both insert.
  */
+/** A project purge card on its own project's target. */
+function isProjectPurgeCard(input: CardInput): boolean {
+  return input.action === "teardown.purge" && !!input.projectId && input.target === `project:${input.projectId}`;
+}
+
 export async function bindCycleCardIn(tx: any, projectId: string, cycle: number, cardId: string): Promise<string> {
   const had = await readCycleCardIn(tx, projectId, cycle);
   if (had) return had;
@@ -799,6 +804,15 @@ export class MemoryApprovalStore implements ApprovalStore {
           (c) => c.status === "pending" && c.projectId === (input.projectId ?? null) && c.gate === input.gate && c.action === input.action && c.target === input.target,
         );
         if (twin && !boundable(twin.createdAt, archivedAt)) throw new ApprovalError("cycle-card-unbound", 409);
+      }
+      // Codex PR252-r4, as in Postgres (design note 5 by date: the memory store has no retirement): outside a cycle
+      // raise, a pending twin raised before the current archive is expired before the raise, so a fresh card is raised.
+      if (guard.bindCycle === undefined && isProjectPurgeCard(input) && archivedAt instanceof Date) {
+        const stale = [...this.cards.values()].filter(
+          (c) => c.status === "pending" && c.projectId === (input.projectId ?? null) && c.gate === input.gate && c.action === input.action && c.target === input.target
+            && c.createdAt.getTime() < archivedAt.getTime(),
+        );
+        if (stale.length) this.expireNow(stale.map((c) => c.id), now, "purge-card-older-archive");
       }
       return this.raiseNow(input, [], audit, now);
     }
@@ -1082,15 +1096,36 @@ export class PrismaApprovalStore implements ApprovalStore {
       // none can commit between this read and the insert below.
       const from = reuseFrom(guard, row.archivedAt);
       if (from) {
-        const had = await tx.approval.findFirst({
-          where: { projectId: input.projectId ?? null, gate: input.gate, action: input.action, target: input.target, createdAt: { gte: from } },
-          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-        });
+        // M2.5-b5b decision 15 (Codex PR244-r3): never a card an Archive retired, however its time sorts.
+        const ids: { id: string }[] = await tx.$queryRawUnsafe(
+          `SELECT a.id::text AS id FROM approval a WHERE a.project_id IS NOT DISTINCT FROM $1::uuid AND a.gate::text = $2 AND a.action = $3 AND a.target = $4
+             AND a.created_at >= $5::timestamptz AND ${NOT_RETIRED_SQL} ORDER BY a.created_at ASC, a.id ASC LIMIT 1`,
+          input.projectId ?? null, input.gate, input.action, input.target, from);
+        const had = ids[0] ? await tx.approval.findUnique({ where: { id: ids[0].id } }) : null;
         if (had) {
           // Decision 21: the reused card is bound to the cycle in this same transaction.
           if (guard.bindCycle !== undefined && boundable(had.createdAt, row.archivedAt)) await bindCycleCardIn(tx, guard.projectId, guard.bindCycle, had.id);
           return { card: toCard(had), created: false };
         }
+      }
+      // Codex PR252-r4 (medium), design note 5: a pending twin that is not the current archive's card (raised before the
+      // `archived_at` read under this lock, or one an Archive retired: `CURRENT_ARCHIVE_CARD_SQL` is false) is never
+      // handed back as this archive's card, since the executor would never act on its approval. It is expired here, in
+      // this transaction and under the lifecycle lock, so `raiseIn` below raises a fresh card. A cycle raise keeps item
+      // 10 (it refuses such a twin and retries) and is left unchanged. The scan has no LIMIT: it is bounded by one
+      // project's pending purge cards (design note 4), and `expireIn` locks the ids in id order. The raise's advisory key is
+      // taken first (re-entrant, `raiseIn` takes it again), so the order is the one `supersede` and a plain raise use
+      // (advisory key, then the twin rows) and a plain raise that holds the key while it locks its twin cannot deadlock
+      // against this expiry.
+      if (guard.bindCycle === undefined && isProjectPurgeCard(input) && row.archivedAt) {
+        await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${raiseKey(input)}))) AS l`;
+        const stale: { id: string }[] = await tx.$queryRawUnsafe(
+          `SELECT a.id::text AS id FROM approval a JOIN project p ON p.id = a.project_id
+            WHERE a.status = 'pending' AND a.project_id = $1::uuid
+              AND a.gate::text = $2 AND a.action = $3 AND a.target = $4 AND NOT ${CURRENT_ARCHIVE_CARD_SQL}
+            ORDER BY a.id`,
+          input.projectId ?? null, input.gate, input.action, input.target);
+        if (stale.length) await this.expireIn(tx, stale.map((s) => s.id), now, "purge-card-older-archive");
       }
       // Codex PR242-r5 (decision 10): dated by the app clock with no floor, as `raise` dates every card on main.
       const r = await this.raiseIn(tx, input, [], a, now);
@@ -1099,6 +1134,11 @@ export class PrismaApprovalStore implements ApprovalStore {
         // Item 10 (Codex PR245-r4): a card that cannot be bound (a pending twin from an earlier archive) rolls the whole
         // transaction back, so a cycle raise never commits a card without its binding.
         if (!boundable(r.card.createdAt, row.archivedAt)) throw new ApprovalError("cycle-card-unbound", 409);
+        // M2.5-b5b decision 25 (Codex PR246-r3): nor a pending twin an Archive retired (decision 15), by id.
+        if (!r.created) {
+          const live: { id: string }[] = await tx.$queryRawUnsafe(`SELECT a.id::text AS id FROM approval a WHERE a.id = $1::uuid AND ${NOT_RETIRED_SQL}`, r.card.id);
+          if (live.length !== 1) throw new ApprovalError("cycle-card-unbound", 409);
+        }
         await bindCycleCardIn(tx, guard.projectId, guard.bindCycle, r.card.id);
       }
       return r;

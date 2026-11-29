@@ -183,3 +183,36 @@ test("AT6 on Postgres: a vault secret left for the project is a leftover (listed
   assert.deepEqual(out.report.hits.map((h) => `${h.provider}:${h.name}`), ["vault:APP_SESSION_SECRET"]);
   assert.equal((await db.project.findUnique({ where: { id: s.p.id } })).stage, "archived");
 });
+
+test("M2.5-b5b decision 11 (Codex PR244-r1): a new Archive retires every earlier purge card: grants revoked, pending expired", async () => {
+  const s = await setup();
+  await s.provision();
+  const target = `project:${s.p.id}`;
+  // From an earlier archive: an approved card with an unspent grant, and a pending one (app-clock times far ahead).
+  const ahead = new Date(Date.now() + 10 * 60_000);
+  const approved = await db.approval.create({ data: { projectId: s.p.id, gate: "purge", action: "teardown.purge", target, reason: "old", status: "approved", decidedAt: ahead, decidedBy: "kk", confirmationHash: "h", createdAt: ahead } });
+  const grant = await db.approvalGrant.create({ data: { approvalId: approved.id, projectId: s.p.id, scopeAction: "teardown.purge", issuedBy: "kk:test", expiresAt: new Date(Date.now() + 86_400_000) } });
+  const pending = await db.approval.create({ data: { projectId: s.p.id, gate: "purge", action: "teardown.purge", target, reason: "old pending", createdAt: ahead } });
+  const otherAction = await db.approval.create({ data: { projectId: s.p.id, gate: "decision", action: "teardown.purge_stopped", target, reason: "not a purge card" } });
+  // Decision 14 (Codex PR244-r2): an earlier rejection is retired by id, whatever its time.
+  const rejectedOld = await db.approval.create({ data: { projectId: s.p.id, gate: "purge", action: "teardown.purge", target, reason: "old rejected", status: "rejected", decidedAt: ahead, decidedBy: "kk", createdAt: ahead } });
+  const out = await archiveProject(s.p.id, { store: s.store, ops: s.ops, authorize: allowAll });
+  const g = await db.approvalGrant.findUnique({ where: { id: grant.id } });
+  assert.deepEqual(g.revokedAt, out.archivedAt, "the old card's unspent grant is revoked, though its time sorts after the archive");
+  const p = await db.approval.findUnique({ where: { id: pending.id } });
+  assert.equal(String(p.status), "expired");
+  assert.equal(String((await db.approval.findUnique({ where: { id: approved.id } })).status), "approved", "a decided card keeps its status");
+  assert.equal(String((await db.approval.findUnique({ where: { id: otherAction.id } })).status), "pending", "other actions are untouched");
+  const ev = await db.auditEvent.findFirst({ where: { projectId: s.p.id, action: "teardown.archive_retired_cards" } });
+  assert.deepEqual(ev.details, { grantsRevoked: 1, cardsExpired: 1, retired: [approved.id, pending.id, rejectedOld.id].sort() }, "every earlier purge card, any status, by id (decisions 14-15)");
+  assert.equal(String((await db.approval.findUnique({ where: { id: rejectedOld.id } })).status), "rejected", "a retired rejection keeps its status");
+  // b5b decision 20: the listing row is dated at this Archive's archived_at.
+  const archivedRow = await db.project.findUnique({ where: { id: s.p.id }, select: { archivedAt: true } });
+  assert.equal(ev.occurredAt.getTime(), archivedRow.archivedAt.getTime(), "occurred_at is the Archive's own time");
+  // Decision 15: a later Archive lists only cards no earlier list holds.
+  const fresh = await db.approval.create({ data: { projectId: s.p.id, gate: "purge", action: "teardown.purge", target, reason: "this archive's", status: "rejected", decidedAt: new Date(), decidedBy: "kk" } });
+  await s.store.markArchived(s.p.id, new Date(), new Date(Date.now() + 30 * 86_400_000));
+  const lists = await db.auditEvent.findMany({ where: { projectId: s.p.id, action: "teardown.archive_retired_cards" }, orderBy: { occurredAt: "asc" } });
+  assert.equal(lists.length, 2);
+  assert.deepEqual(lists[1].details.retired, [fresh.id], "each id is listed once across archives");
+});

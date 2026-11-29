@@ -60,6 +60,38 @@ export class PrismaTeardownStore extends PrismaStore implements TeardownStore {
       const p = await tx.project.findUnique({ where: { id: projectId }, select: { stage: true } });
       if (!p) throw new Error("project_not_found");
       await tx.project.update({ where: { id: projectId }, data: { stage: "archived", archivedAt: at, purgeAfter } });
+      // M2.5-b5b decision 11 (Codex PR244-r1, high): a new Archive retires every earlier purge card of the project in
+      // the same transaction, so no card is bound to an archive by comparing times alone. An earlier card's unspent
+      // grants are revoked and a pending one expires; only a card raised in this archive can then purge it.
+      const target = `project:${projectId}`;
+      // Expire first, then revoke. `approve` issues its grant before it decides the card, so a card it approved before
+      // the expiry has a committed grant the later revoke sees; one it decides after waits on this row lock, finds the
+      // card expired, and revokes its own grant.
+      const expired: number = await tx.$executeRaw`
+        UPDATE approval SET status = 'expired', decided_at = ${at}::timestamptz, decided_by = 'system:teardown.archive', updated_at = ${at}::timestamptz
+        WHERE project_id = ${projectId}::uuid AND action = 'teardown.purge' AND target = ${target} AND status = 'pending'`;
+      const revoked: number = await tx.$executeRaw`
+        UPDATE approval_grant SET revoked_at = ${at}::timestamptz
+        WHERE revoked_at IS NULL AND approval_id IN (
+          SELECT id FROM approval WHERE project_id = ${projectId}::uuid AND action = 'teardown.purge' AND target = ${target})`;
+      // M2.5-b5b decisions 14-15 (Codex PR244-r2/r3): every earlier purge card is also retired by id, not by time: its id
+      // goes in this Archive's `retired` list (any status, each id listed once across archives). The store reads that
+      // apply design note 5 (`CURRENT_ARCHIVE_CARD_SQL`), the probe's lookups and the guarded raise's reuse exclude
+      // listed cards, so a card stamped by a clock ahead can never stand for or be reused by this archive.
+      const listed: { id: string }[] = await tx.$queryRaw`
+        SELECT a.id::text AS id FROM approval a
+        WHERE a.project_id = ${projectId}::uuid AND a.action = 'teardown.purge' AND a.target = ${target}
+          AND NOT EXISTS (SELECT 1 FROM audit_event e WHERE e.project_id = a.project_id
+            AND e.action = 'teardown.archive_retired_cards' AND e.details -> 'retired' @> jsonb_build_array(a.id::text))
+        ORDER BY a.id`;
+      const retired = listed.map((r) => r.id);
+      if (revoked > 0 || expired > 0 || retired.length > 0) {
+        await tx.auditEvent.create({ data: {
+          actor: "system", projectId, action: "teardown.archive_retired_cards", occurredAt: at,
+          summary: "Earlier purge cards retired by a new Archive",
+          details: { grantsRevoked: revoked, cardsExpired: expired, retired },
+        } });
+      }
       await tx.auditEvent.create({ data: {
         actor: "system", projectId, action: "teardown.archived",
         summary: `Project archived; purge only after KK confirms (not before ${purgeAfter.toISOString()})`,
