@@ -592,7 +592,11 @@ export class TeardownSweepJob {
         }
       }
     }
-    if (pending.length) await this.d.expire(pending.map((c) => c.id), "purge-card-older-archive");
+    // Codex PR252-r3: in the store wiring an Archive already expires every earlier archive's pending card in its own
+    // transaction (decision 11), so a pending card here belongs to the current archive, whatever its time says against
+    // this request's (possibly stale, app-clock) `archivedAt`. Closing it from here could expire KK's valid card after
+    // a concurrent Restore and re-Archive, so only the memory wiring, which has no retirement, closes it.
+    if (pending.length && !store) await this.d.expire(pending.map((c) => c.id), "purge-card-older-archive");
     // M2.5-b5a: the card is written only if, under the lifecycle lock, the row is still the archive read above (a purge,
     // a Restore or a new Archive since then refuses it, and nothing is written).
     const counts = await this.d.activeCounts(p.id);

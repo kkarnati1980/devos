@@ -1041,3 +1041,22 @@ test("Codex PR252-r2 (design note 4): the daily run and the early ask ask the st
   assert.equal(await job.shouldRaise(proj), true, "with nothing queued the daily card is due");
   assert.equal(raised.length, 1);
 });
+
+test("Codex PR252-r3: in the store wiring the early ask never expires a pending card, since an Archive already closed every earlier archive's card", async () => {
+  // The ask read a legacy archive dated ahead; the card was raised for a newer archive with an earlier database time.
+  const proj = { id: P, slug: "acme", stage: "archived", archivedAt: new Date(T0 + DAY), purgeAfter: new Date(T0 + 31 * DAY) };
+  const card = { id: "c1", status: "pending", action: PURGE_ACTION, target: `project:${P}`, projectId: P, createdAt: new Date(T0), decidedAt: null };
+  const expired = [];
+  const job = new TeardownSweepJob({
+    listDue: async () => [], project: async () => ({ ...proj }), activeCounts: async () => ({}),
+    cards: async (f) => (f.status === "pending" && f.action === PURGE_ACTION ? [card] : []),
+    raise: async () => ({}), raiseLocked: async () => ({ refused: "archive-changed" }),
+    expire: async (ids) => { expired.push(...ids); return [...ids]; }, unspentGrant: async () => null,
+    purge: async () => ({ purged: false }), keepArchived: async () => null, keepCandidates: async () => [],
+    approvedCandidates: async () => [], pendingToClose: async () => [], queuedApprovals: async () => [],
+    periodSummary: async () => ({ expired: 0, rejected: false }), storeNow: async () => new Date(T0),
+    log: () => {}, now: () => T0,
+  });
+  assert.deepEqual(await job.askPurge(P), { ok: false, code: "not_archived" }, "the stale request is refused by the guarded raise");
+  assert.deepEqual(expired, [], "and KK's current card is left open");
+});
