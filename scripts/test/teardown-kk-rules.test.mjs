@@ -285,3 +285,12 @@ test("Codex PR238-r13: with no more than 10 rules loaded a list of 10 is never c
   // With 11 rules the list may be cut, and the r8 rule still reads it.
   assert.match(run({ cli: rows(11), cliRc: 1 }).out, /KK teardown.restore: deny/);
 });
+
+test("Codex PR238-r15: a timeout is reported as a timeout, before or after the helper printed", () => {
+  for (const cli of ["", PASS, "partial {"]) {
+    const r = run({ cli, cliRc: 124 });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /^fail: the rules check timed out$/m, JSON.stringify(cli));
+    assert.doesNotMatch(r.out, /unreadable/);
+  }
+});

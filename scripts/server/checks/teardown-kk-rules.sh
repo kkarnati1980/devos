@@ -31,6 +31,9 @@ while IFS= read -r l; do
 done <<<"$ps"
 [[ -n "$ID" ]] || { echo "skipped: no running DevOS API container (DevOS not deployed yet)"; exit 3; }
 timeout "$EXEC_S" docker exec "$ID" "${CLI[@]}" >"$tmpd/cli.out" 2>/dev/null; rc=$?
+# Codex PR238-r15 low: a timeout is reported as a timeout before any output is read, so one that fires before the
+# helper prints is not reported as unreadable output (it failed either way).
+[[ $rc -eq 124 ]] && { echo "fail: the rules check timed out"; exit 1; }
 nonul "$tmpd/cli.out" || { echo "fail: unreadable rules check output"; exit 1; }
 # The helper prints exactly one non-blank line holding exactly one JSON object; anything else is unreadable.
 [[ "$(grep -c '[^[:space:]]' "$tmpd/cli.out")" == 1 ]] || { echo "fail: unreadable rules check output (exit $rc)"; exit 1; }
@@ -43,7 +46,6 @@ line="$(grep '[^[:space:]]' "$tmpd/cli.out")" || { echo "fail: unreadable rules 
 case "$rc" in
   0|1) ;;
   3) echo "fail: the API container has no database, so the rules cannot be read"; exit 1 ;;
-  124) echo "fail: the rules check timed out"; exit 1 ;;
   *) rc=99 ;;
 esac
 # Only the helper's own fixed codes are printed; any other text is never copied out.
