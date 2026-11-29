@@ -537,7 +537,8 @@ export async function probeCardOutcome(db: any, projectId: string, cardId: strin
     // never a page of cards (the newest 20 approved, which spent or revoked newer cards could fill) or a page of decisions
     // tested in the app. It counts every allowed `teardown.purge` decision after the raise record, and how many of them
     // ran under a grant of an eligible card: this project's approved purge card on its own target, raised at or after
-    // the tracked card, not retired. The proof holds when there is at least one and all of them are.
+    // the tracked card, not retired. The proof holds when there is at least one and all of them are. One row out; the scan
+    // is the project's decisions after `seqAtRaise` (the `(chain, seq)` index), bounded by this transaction's timeout.
     if (ok && c.createdAt instanceof Date && String(p.stage) === "purged" && Number.isSafeInteger(seqAtRaise) && seqAtRaise >= 0) {
       const agg: { n: unknown; good: unknown }[] = await tx.$queryRawUnsafe(
         `SELECT count(*)::int AS n,

@@ -543,4 +543,21 @@ test("M2.5-b5b-2: the AT10 proof on real main-chain receipts: the card's own gra
   await purged(p);
   o = await probeCardOutcome(db, p.id, c.id, 5000);
   assert.deepEqual([o.card, o.byCard], ["approved", true], "the receipt names the tracked card's grant, so the proof holds");
+
+  // 5. (1b pre-review low 1) a receipt after the raise under the grant of an ineligible card fails the proof: an approved
+  // purge card raised before the tracked one, a retired one, or another project's.
+  for (const kind of ["earlier", "retired", "other-project"]) {
+    p = await setUp();
+    const q = kind === "other-project" ? await setUp() : p;
+    const bad = await db.approval.create({ data: { projectId: q.id, gate: "purge", action: "teardown.purge", target: `project:${q.id}`, reason: kind, status: "approved", decidedAt: new Date(), decidedBy: "kk", confirmationHash: "h", createdAt: new Date(kind === "earlier" ? Date.now() - 60_000 : Date.now() + 60_000) } });
+    if (kind === "retired") await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.archive_retired_cards", summary: "test", details: { grantsRevoked: 0, cardsExpired: 0, retired: [bad.id] } } });
+    c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+    g = await approve(p, c);
+    const badGrant = await grant(q.id, bad.id);
+    await receipt(p.id, g.id);
+    await receipt(p.id, badGrant.id);
+    await purged(p);
+    o = await probeCardOutcome(db, p.id, c.id, 5000);
+    assert.equal(o.byCard, false, `a purge under a grant of an ${kind} card is never a pass`);
+  }
 });

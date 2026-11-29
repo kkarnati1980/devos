@@ -570,6 +570,9 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
   assert.match(r.seen.q.sql, /d\.chain = 'main' AND d\.seq > \$2::int AND d\.enforced_outcome = 'allow'\s+AND d\.action -> 'request' ->> 'type' = 'teardown\.purge'/);
   assert.match(r.seen.q.sql, /a\.status = 'approved' AND a\.created_at >= \$4::timestamptz AND NOT EXISTS .*teardown\.archive_retired_cards/s);
   assert.doesNotMatch(r.seen.q.sql, /LIMIT/, "no page: every decision after the raise is counted");
+  // Pre-review low 1: the card must be this project's purge card on its own target, and a decision with no card fails.
+  assert.match(r.seen.q.sql, /a\.id IS NOT NULL AND a\.project_id = \$1::uuid AND a\.action = 'teardown\.purge' AND a\.target = \$3/);
+  assert.match(r.seen.q.sql, /d\.project_id = \$1::uuid/);
   assert.equal(r.out.raisedAgoMs, 3600000);
   assert.match(r.seen.raw.sql, /teardown\.purge_card_raise/);
   // A card with no raise record (or an unreadable one) has no proof window, so no proof and no age.
