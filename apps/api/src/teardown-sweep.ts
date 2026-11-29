@@ -302,12 +302,15 @@ export class TeardownSweepJob {
     const unanswered: string[] = [];
     // b5b-2 decision 6 (β3): a card's `created_at` may be on either clock (the database clock since β3, the app clock
     // before it), so a card expires only once it is 7 days old on both: skew can delay an expiry, never bring it forward.
-    const nowMs = this.d.storeNow ? Math.min(this.now(), (await this.d.storeNow()).getTime()) : this.now();
-    const cutoff = nowMs - PURGE_CARD_WINDOW_MS;
+    // Pre-review low 1: an unreadable store clock skips only the 7-day cutoff (NaN matches no card); restored projects'
+    // cards are still closed, since closing them needs no clock. The pass is then logged as failed and retried next tick.
+    const storeMs = this.d.storeNow ? await this.d.storeNow().then((t) => t.getTime(), () => Number.NaN) : this.now();
+    const cutoff = Number.isFinite(storeMs) ? Math.min(this.now(), storeMs) - PURGE_CARD_WINDOW_MS : Number.NaN;
     // β1 (design note 6(b)): with the store wiring only cards to close are read, so open cards of other projects never
     // fill the page and hide one that must close. Closing is not an archive decision: any archive's card is closed.
+    // With no cutoff the store read asks only for restored projects' cards (a cutoff before any card).
     const pending = this.d.pendingToClose
-      ? await this.d.pendingToClose(new Date(cutoff), CARD_PAGE)
+      ? await this.d.pendingToClose(new Date(Number.isFinite(cutoff) ? cutoff : 0), CARD_PAGE)
       : await this.d.cards({ status: "pending", action: PURGE_ACTION, limit: CARD_PAGE });
     for (const c of pending) {
       if (!c.projectId || c.target !== target(c.projectId)) continue;
@@ -317,6 +320,7 @@ export class TeardownSweepJob {
     }
     if (restored.length) await this.d.expire(restored, "project-not-archived");
     if (unanswered.length) await this.d.expire(unanswered, "purge-card-unanswered-7-days");
+    if (!Number.isFinite(cutoff)) throw new Error("store-clock-unreadable");
   }
 
   /** 2. Decision (d): "Keep archived" on a card raised after `purge_after` moves `purge_after` by 30 days, once. */

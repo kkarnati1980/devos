@@ -51,6 +51,7 @@ test("β3 (b5b decision 1): an archived, due row gets one card, dated by the dat
   const early = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + DAY) });
   const e = await approvals.raiseGuardedCard(purgeCard(early, {}), { projectId: early.id, archivedAt, due: false });
   assert.ok(e.createdAt.getTime() >= t0 - 1, "the 2001 app clock dates nothing");
+  assert.ok(e.createdAt.getTime() >= archivedAt.getTime(), "inside this archive");
   // Design note 6(a): with the database clock behind the archive (stamped ahead before β3), no card at all, floored or not.
   const behind = aheadArchive();
   const b = await mk({ stage: "archived", archivedAt: behind, purgeAfter: new Date(behind.getTime() + 30 * DAY) });

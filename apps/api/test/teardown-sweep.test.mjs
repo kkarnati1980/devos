@@ -1132,6 +1132,18 @@ test("β3, b5b-2 decision 6: an unreadable store clock expires nothing that tick
   assert.equal((await s.purgeCards("expired")).length, 1);
 });
 
+test("β3 (pre-review low 1): an unreadable store clock still closes a restored project's card that tick", async () => {
+  const s = setup({ storeClock: true });
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 1);
+  s.projects.get(P).stage = "building";
+  s.storeSkew.fail = true;
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 0, "closed as project-not-archived without a clock");
+  assert.equal((await s.purgeCards("expired")).length, 1);
+  assert.ok(s.logs.some((e) => e.msg === "teardown-sweep-failed" && e.code === "teardown-restored-pass-failed"), "the cutoff half is still reported failed");
+});
+
 test("β3, design note 6(a): the early ask's first clock filter reads the store's clock when wired", async () => {
   const s = setup({ storeClock: true });
   // Not yet due, so the daily run raises nothing; KK asks early.

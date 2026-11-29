@@ -164,6 +164,8 @@ export interface ApprovalStore {
    * `reason` in the audit details) and raise `input` (as `raise`, with no blockers). Both commit or neither does, so a
    * pending card is never replaced by nothing when the process stops between the two writes.
    */
+  // β3 (b5b-2 decision 7): for `raise` and `supersede`, the Postgres store takes a project purge card's lifecycle lock first
+  // and dates the new card by the database clock (ignoring `now`); every other card is dated by `now`.
   supersede(oldId: string, input: CardInput, audit: AuditEntry, now: Date, reason: string): Promise<{ card: Card; created: boolean }>;
   /**
    * M2.5-b5a (DEVOS-255, docs/modules/M2.5.md "M2.5-b5a"): one transaction that takes the project's lifecycle lock,
