@@ -39,7 +39,16 @@ export interface PurgeCardLike {
   projectId: string | null;
   createdAt: Date;
   decidedAt: Date | null;
+  /** Who decided the card (`Approvals.list` returns it); `ARCHIVE_RETIRED_BY` marks a card Archive retired. */
+  decidedBy?: string | null;
 }
+
+/**
+ * Codex PR253-r2: Archive retires an earlier archive's pending purge cards as `expired` with this `decided_by`
+ * (`packages/teardown/src/prisma-store.ts`, b5b decision 11). Such a card belongs to an earlier archive, so it never
+ * counts towards the new period's unanswered allowance, whatever its `created_at`.
+ */
+export const ARCHIVE_RETIRED_BY = "system:teardown.archive";
 
 export interface TeardownProject {
   id: string;
@@ -414,7 +423,7 @@ export class TeardownSweepJob {
     const since = p.purgeAfter.getTime();
     const cards = (await this.d.cards({ action: PURGE_ACTION, target: target(p.id), limit: CARD_PAGE })).filter((c) => c.projectId === p.id);
     if (cards.some((c) => c.status === "pending")) return false;
-    const period = cards.filter((c) => c.createdAt.getTime() >= since);
+    const period = cards.filter((c) => c.createdAt.getTime() >= since && c.decidedBy !== ARCHIVE_RETIRED_BY);
     if (period.some((c) => c.status === "rejected")) return false;
     for (const c of cards.filter((x) => x.status === "approved" && raisedThisArchive(x, p))) {
       if (await this.d.unspentGrant(c.id, new Date(this.now()))) return false;

@@ -9,7 +9,7 @@ import { KkSessionRegistry } from "../dist/auth.js";
 import { Approvals, MemoryApprovalStore, parseCard } from "../dist/approvals.js";
 import {
   TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, istClock, withLimit, PurgeTimeout,
-  PURGE_ACTION, PURGE_STOPPED_ACTION, KEEP_ARCHIVED_MS, PURGE_TIME_LIMIT_MS,
+  PURGE_ACTION, PURGE_STOPPED_ACTION, KEEP_ARCHIVED_MS, PURGE_TIME_LIMIT_MS, ARCHIVE_RETIRED_BY,
 } from "../dist/teardown-sweep.js";
 import { buildTeardownSweep, purgeCardAuthorizer } from "../dist/teardown-runtime.js";
 
@@ -186,6 +186,25 @@ test("decision 1: the job itself expires an unanswered card after 7 days and re-
   const expired = await s.purgeCards("expired");
   assert.equal(expired.length, 2);
   assert.ok(s.store.audit.some((a) => a.details?.reason === "purge-card-unanswered-7-days" || JSON.stringify(a).includes("purge-card-unanswered-7-days")));
+  assert.equal(s.calls.purge.length, 0);
+});
+
+test("Codex PR253-r2: a card Archive retired, dated inside the new period, never uses up the period's 7-day reminder", async () => {
+  const s = setup();
+  // An earlier archive's pending card dated ahead (the app clock had moved backward), retired by Archive (b5b decision 11).
+  const old = await s.approvals.raiseCard(purgeCard({ id: P, slug: "acme" }, {}));
+  const row = s.store.cards.get(old.id);
+  Object.assign(row, { status: "expired", decidedBy: ARCHIVE_RETIRED_BY, decidedAt: new Date(T0 - 31 * DAY), createdAt: new Date(T0 + DAY) });
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 1, "the new period's first card");
+  s.advance(8 * DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 1, "the unanswered card is re-raised once (decision 1)");
+  s.advance(8 * DAY);
+  await s.job.tick();
+  s.advance(DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 0, "then nothing");
   assert.equal(s.calls.purge.length, 0);
 });
 
