@@ -115,6 +115,12 @@ export interface TeardownSweepDeps {
    */
   unspentGrant(approvalId: string, now: Date): Promise<string | null>;
   /**
+   * Design note 8 (Codex PR263-r3): whether grant `grantId` has been used (`uses >= 1`), whatever its expiry or
+   * revocation; read-only. A run refused `approval_required` never spends its grant (the policy check spends a use only
+   * when it allows), so a used grant there means another run of the same approval spent it, and that run owns the stop.
+   */
+  grantUsed(grantId: string): Promise<boolean>;
+  /**
    * Codex PR253-r4 (design note 5, b5b-2 decision 5): the period's unanswered count, aggregated in the store over every
    * purge card of the current archive with `created_at >= since`, retired ids left out, no page. The Postgres wiring
    * passes `teardownCardReads(...).periodSummary`; the memory wiring (one clock, no retirement lists) leaves it out and
@@ -463,6 +469,14 @@ export class TeardownSweepJob {
       // Restored while the purge waited for the project lock: KK's newer word, not a stop (pre-review r2 3).
       this.stopped.add(approvalId);
       this.d.log({ level: "info", msg: "teardown-purge-skipped", projectId: p.id, approvalId, code: "not-archived" });
+      return;
+    }
+    if (stop && stop.code === "approval_required" && (await this.d.grantUsed(grantId).catch(() => false))) {
+      // Design note 8 (Codex PR263-r3): another run of this approval (a second sweep process that read the same
+      // unspent grant) spent the grant first. That run's outcome is the stop and it reports it; this refusal is no stop
+      // of its own, so a source only ever has one stop. A failed read raises the stop as before (never a silent drop).
+      this.stopped.add(approvalId);
+      this.d.log({ level: "info", msg: "teardown-purge-skipped", projectId: p.id, approvalId, code: "grant-spent-elsewhere" });
       return;
     }
     if (stop && !stop.retryable) {

@@ -79,6 +79,21 @@ test("unspentGrant: an unrevoked, unexpired, unused grant of that card only; a u
   assert.equal(await q.unspentGrant(other.id, now), null, "another card's grant is never returned");
 });
 
+test("design note 8: grantUsed is true for a used grant whatever its expiry or revocation, false for an unused or unknown one", async () => {
+  const p = await mk({ stage: "archived", archivedAt: new Date(), purgeAfter: new Date() });
+  const now = new Date();
+  const c = await card(p.id);
+  const used = await grant(c.id, p.id, { uses: 1, maxUses: 1 });
+  const usedRevoked = await grant(c.id, p.id, { uses: 1, maxUses: 1, revokedAt: now });
+  const unused = await grant(c.id, p.id, {});
+  const revoked = await grant(c.id, p.id, { revokedAt: now });
+  assert.equal(await q.grantUsed(used.id), true);
+  assert.equal(await q.grantUsed(usedRevoked.id), true);
+  assert.equal(await q.grantUsed(unused.id), false);
+  assert.equal(await q.grantUsed(revoked.id), false, "revoked before any use: not used");
+  assert.equal(await q.grantUsed("99999999-0000-4000-8000-000000000000"), false, "unknown id");
+});
+
 test("keepArchived: moves purge_after only from the expected value, once, with one audit row; a stale value or a restored project changes nothing", async () => {
   const from = new Date(Date.UTC(2030, 5, 1));
   const to = new Date(from.getTime() + 30 * DAY);

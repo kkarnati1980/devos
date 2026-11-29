@@ -40,7 +40,7 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
   const calls = { purge: [], providerCalls: 0, keep: [] };
   // M2.5-b5a: the guarded raise re-reads these rows (in Postgres: under the project lock, in the raise's transaction).
   store.guardRow = (id) => (projects.has(id) ? { ...projects.get(id) } : null);
-  const hooks = { beforeLockedRaise: null, refuseLocked: null, beforeCounts: null, afterLockedRaise: null };
+  const hooks = { beforeLockedRaise: null, refuseLocked: null, beforeCounts: null, afterLockedRaise: null, failGrantUsed: false };
   const logs = [];
   // β1: the ids an Archive retired (Postgres: its `teardown.archive_retired_cards` rows); only the store reads use them.
   const retired = new Set();
@@ -92,6 +92,10 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
     ...(storeReads ? memoryStoreReads(store, projects, policyStore, retired, (id) => storeCalls.push(id), calls.keep) : {}),
     unspentGrant: async (approvalId, at) => {
       return [...policyStore.grants].find((g) => g.approvalId === approvalId && !g.revokedAt && g.expiresAt > at && g.uses === 0)?.id ?? null;
+    },
+    grantUsed: async (grantId) => {
+      if (hooks.failGrantUsed) throw new Error("db blip");
+      return [...policyStore.grants].some((g) => g.id === grantId && g.uses >= 1);
     },
     purge,
     keepArchived: async (id, from, to, approvalId) => {
@@ -401,7 +405,7 @@ test("β2 (Codex PR249-r2, design note 2): the Keep archived pass pages by proje
   const open = new Set(ids);
   const job = new TeardownSweepJob({
     listDue: async () => [], project: async () => null, activeCounts: async () => ({}), cards: async () => [],
-    raise: async () => ({}), raiseLocked: async () => ({ refused: "test" }), expire: async () => [], unspentGrant: async () => null,
+    raise: async () => ({}), raiseLocked: async () => ({ refused: "test" }), expire: async () => [], unspentGrant: async () => null, grantUsed: async () => false,
     purge: async () => { throw new Error("no purge here"); },
     keepCandidates: async (after, limit) => {
       reads.push(after);
@@ -869,6 +873,7 @@ function askHarness(purgeImpl, { store = false, holdQueued = null } = {}) {
     },
     expire: async () => [],
     unspentGrant: async () => "g1",
+    grantUsed: async () => false,
     // β1: the store wiring's reads over the same cards (every grant here is unspent; no card is retired).
     ...(store ? {
       currentPending: async (id) => cards.filter((c) => c.projectId === id && c.status === "pending" && c.createdAt >= p.archivedAt),
@@ -1579,4 +1584,61 @@ test("M2.5-b5c decision 5: a refusal that is not about the archive keeps the rep
   s.advance(5 * 60_000);
   await s.job.tick();
   assert.equal((await stopCards(s, "pending")).length, 1, "delivered on the next tick");
+});
+
+test("design note 8 (Codex PR263-r3): a duplicate run of one approval that loses the grant race is no stop; the real cause is reported whichever delivery would have come first", async () => {
+  for (const loserFirst of [true, false]) {
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    let n = 0;
+    // Two sweep processes read the same unspent grant. The first run spends it, then stops on an ownership mismatch;
+    // the second is refused at the policy check because the grant is spent.
+    const s = setup({
+      purgeImpl: async () => {
+        n++;
+        throw new TeardownError("ownership_mismatch", false, "x");
+      },
+    });
+    await s.job.tick();
+    const [c] = await s.purgeCards("pending");
+    await approve(s, c.id);
+    const grantId = await s.job.d.unspentGrant(c.id, new Date(s.now()));
+    assert.ok(grantId);
+    const p = s.projects.get(P);
+    // The winner's run: spends the grant (as its policy check would), then its stop report's delivery is held in the
+    // inventory read when the loser delivers first.
+    [...s.policyStore.grants].find((g) => g.id === grantId).uses = 1;
+    if (loserFirst) s.hooks.beforeCounts = async () => { s.hooks.beforeCounts = null; await gate; };
+    const winner = s.job.afterError(p, c.id, grantId, new TeardownError("ownership_mismatch", false, "x"));
+    await new Promise((r) => setImmediate(r));
+    // The loser's run, in another process: the same approval and grant, refused approval_required.
+    const other = new TeardownSweepJob(s.job.d);
+    await other.afterError(p, c.id, grantId, new TeardownError("approval_required", false, "approval needed"));
+    release();
+    await winner;
+    const open = await stopCards(s, "pending");
+    assert.equal(open.length, 1, `one report (loserFirst=${loserFirst})`);
+    assert.match(open[0].reason, /could not prove that it owns/, "the report names the real cause");
+    assert.ok(!(await stopCards(s)).some((x) => /no longer valid/.test(x.reason)), "the loser raises nothing");
+    assert.equal(other.stopsOwed.size, 0);
+    assert.ok(s.logs.some((l) => l.msg === "teardown-purge-skipped" && l.code === "grant-spent-elsewhere"));
+    assert.equal(n, 0);
+  }
+});
+
+test("design note 8: approval_required on a grant nobody used (it expired or was revoked first) is still a stop with its report; a failed grant read raises it too", async () => {
+  for (const fail of [false, true]) {
+    const s = setup();
+    await s.job.tick();
+    const [c] = await s.purgeCards("pending");
+    await approve(s, c.id);
+    const grantId = await s.job.d.unspentGrant(c.id, new Date(s.now()));
+    [...s.policyStore.grants].find((g) => g.id === grantId).revokedAt = new Date(s.now());
+    s.hooks.failGrantUsed = fail;
+    await s.job.afterError(s.projects.get(P), c.id, grantId, new TeardownError("approval_required", false, "approval needed"));
+    const open = await stopCards(s, "pending");
+    assert.equal(open.length, 1, `reported (fail=${fail})`);
+    assert.match(open[0].reason, /no longer valid/);
+    assert.ok(!s.logs.some((l) => l.code === "grant-spent-elsewhere"));
+  }
 });
