@@ -40,7 +40,7 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
   const calls = { purge: [], providerCalls: 0, keep: [] };
   // M2.5-b5a: the guarded raise re-reads these rows (in Postgres: under the project lock, in the raise's transaction).
   store.guardRow = (id) => (projects.has(id) ? { ...projects.get(id) } : null);
-  const hooks = { beforeLockedRaise: null, refuseLocked: null };
+  const hooks = { beforeLockedRaise: null, refuseLocked: null, beforeCounts: null, afterLockedRaise: null };
   const logs = [];
   // β1: the ids an Archive retired (Postgres: its `teardown.archive_retired_cards` rows); only the store reads use them.
   const retired = new Set();
@@ -67,7 +67,10 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
       return [...projects.values()].filter((p) => p.stage === "archived" && p.purgeAfter && p.purgeAfter <= at).slice(0, limit).map((p) => ({ ...p }));
     },
     project: async (id) => (projects.has(id) ? { ...projects.get(id) } : null),
-    activeCounts: async (id) => ({ ...(counts[id] ?? {}) }),
+    activeCounts: async (id) => {
+      if (hooks.beforeCounts) await hooks.beforeCounts(id);
+      return { ...(counts[id] ?? {}) };
+    },
     cards: (f) => approvals.store.list(f),
     raise: (c) => {
       if (failRaise.n > 0) { failRaise.n--; return Promise.reject(new Error("db blip")); }
@@ -1381,6 +1384,50 @@ test("M2.5-b5c: the job keeps one delivery key per stop across retries (a commit
   const open = await stopCards(s, "pending");
   assert.equal(open.length, 1);
   assert.notEqual(open[0].id, first.id);
+});
+
+test("M2.5-b5c design note 5 (Codex PR261-r4): an older stop's delivery that resumes late never replaces a newer stop's report, and never drops it", async () => {
+  const s = setup();
+  const p = s.projects.get(P);
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  // The older stop's delivery is held in its inventory read while a newer stop of the same archive happens.
+  s.hooks.beforeCounts = async () => { s.hooks.beforeCounts = null; await gate; };
+  const older = s.job.raiseStopped(p, "ownership_mismatch");
+  await new Promise((r) => setImmediate(r));
+  // The newer stop's first delivery fails (it must stay owed, not be dropped by the older delivery's completion).
+  let refuse = 1;
+  s.hooks.refuseLocked = (card) => (card.action === PURGE_STOPPED_ACTION && /provider refused/.test(card.reason) && refuse-- > 0 ? "clock-behind-archive" : null);
+  const newer = s.job.raiseStopped(p, "provider_forbidden");
+  release();
+  await Promise.all([older, newer]);
+  assert.equal((await stopCards(s)).length, 0, "the older report is never written once a newer stop is owed");
+  assert.equal(s.job.stopsOwed.get(P)?.code, "provider_forbidden", "the newer stop is still owed");
+  s.advance(5 * 60_000);
+  await s.job.tick();
+  const open = await stopCards(s, "pending");
+  assert.equal(open.length, 1);
+  assert.match(open[0].reason, /a provider refused the delete/);
+  assert.equal(s.job.stopsOwed.size, 0);
+});
+
+test("M2.5-b5c design note 5: deliveries are ordered: an older delivery held inside its raise finishes before a newer stop's, which then replaces it", async () => {
+  const s = setup();
+  const p = s.projects.get(P);
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  // The older delivery has passed its re-check and is waiting inside the guarded raise (e.g. on the lifecycle lock).
+  s.hooks.beforeLockedRaise = async (card) => { if (/could not prove/.test(card.reason)) { s.hooks.beforeLockedRaise = null; await gate; } };
+  const older = s.job.raiseStopped(p, "ownership_mismatch");
+  await new Promise((r) => setImmediate(r));
+  const newer = s.job.raiseStopped(p, "provider_forbidden");
+  await new Promise((r) => setImmediate(r));
+  release();
+  await Promise.all([older, newer]);
+  const open = await stopCards(s, "pending");
+  assert.equal(open.length, 1);
+  assert.match(open[0].reason, /a provider refused the delete/, "the newest stop is the open report");
+  assert.equal(s.job.stopsOwed.size, 0);
 });
 
 test("Codex PR261-r1/r2: a replacement's reason is never cut; the stop card always fits, its list cut at a whole entry", async () => {

@@ -290,6 +290,8 @@ export class TeardownSweepJob {
    * needs KK's approval before anything more is deleted.
    */
   private readonly stopsOwed = new Map<string, { p: TeardownProject; code: string; key: string }>();
+  /** Design note 5: the tail of the one-at-a-time stop-delivery chain. */
+  private delivering: Promise<void> = Promise.resolve();
   /** M2.5-b5c: the guarded refusals after which an owed stop report is dropped: the archive it is about is gone. */
   private static readonly STOP_GONE = new Set(["not_archived", "archive-changed", "project-not-found"]);
   private readonly now: () => number;
@@ -499,24 +501,41 @@ export class TeardownSweepJob {
    * project is replaced in the raise's own transaction and named by the new one (`replacePending`).
    */
   private async deliverStops(): Promise<void> {
-    for (const [id, o] of this.stopsOwed) {
+    // Design note 5 (Codex PR261-r4): deliveries run one at a time, in order, so an older stop's delivery can never
+    // finish after a newer stop's and replace its report.
+    const run = this.delivering.then(() => this.deliverStopsNow());
+    this.delivering = run.catch(() => undefined);
+    return run;
+  }
+
+  private async deliverStopsNow(): Promise<void> {
+    // Design note 5: an entry is acted on only while it is still the project's owed stop (the same object, so the same
+    // key). A newer stop replaces the entry; the older one is then skipped, and only its own entry is ever deleted.
+    const current = (id: string, o: object) => this.stopsOwed.get(id) === o;
+    const done = (id: string, o: object) => {
+      if (current(id, o)) this.stopsOwed.delete(id);
+    };
+    for (const [id, o] of [...this.stopsOwed]) {
+      if (!current(id, o)) continue;
       try {
         if (!o.p.archivedAt) {
-          this.stopsOwed.delete(id);
+          done(id, o);
           this.d.log({ level: "info", msg: "teardown-stop-card-skipped", projectId: o.p.id, code: "not-archived" });
           continue;
         }
-        const r = await this.d.raiseLocked(purgeStoppedCard(o.p, o.code, await this.d.activeCounts(o.p.id)), { archivedAt: o.p.archivedAt, due: false, replacePending: STOP_REPLACED_REASON, deliveryKey: o.key });
+        const card = purgeStoppedCard(o.p, o.code, await this.d.activeCounts(o.p.id));
+        if (!current(id, o)) continue;
+        const r = await this.d.raiseLocked(card, { archivedAt: o.p.archivedAt, due: false, replacePending: STOP_REPLACED_REASON, deliveryKey: o.key });
         if ("refused" in r) {
           if (TeardownSweepJob.STOP_GONE.has(r.refused)) {
-            this.stopsOwed.delete(id);
+            done(id, o);
             this.d.log({ level: "info", msg: "teardown-stop-card-skipped", projectId: o.p.id, code: r.refused });
           } else {
             this.d.log({ level: "warn", msg: "teardown-card-failed", projectId: o.p.id, code: r.refused });
           }
           continue;
         }
-        this.stopsOwed.delete(id);
+        done(id, o);
       } catch {
         this.d.log({ level: "warn", msg: "teardown-card-failed", projectId: o.p.id, code: o.code });
       }
