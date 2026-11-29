@@ -699,8 +699,10 @@ export async function purgeBlockerIn(tx: any, input: CardInput, projectId: strin
     projectId, input.action, input.target, at, [...(b.skipApprovals ?? [])], b.stopAction ?? null);
   const r = rows?.[0];
   if (!r || typeof r.queued !== "boolean" || typeof r.rejected !== "boolean" || typeof r.stopped !== "boolean") return "blockers-unreadable";
-  const expired = Number(r.expired);
-  if (!Number.isSafeInteger(expired) || expired < 0) return "blockers-unreadable";
+  // b5d (Codex PR259-r1 low): the count is trusted only as a number by type (`count(*)::int`), so a null, a boolean or
+  // a string never passes as 0 through `Number()`.
+  const expired = r.expired;
+  if (typeof expired !== "number" || !Number.isSafeInteger(expired) || expired < 0) return "blockers-unreadable";
   if (r.queued) return "purge-already-approved";
   if (b.stopAction && r.stopped) return "purge-stopped";
   if (b.period && r.rejected) return "period-rejected";

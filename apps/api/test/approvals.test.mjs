@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { MemoryPolicyStore, PolicyEngine } from "@devos/policy";
 import { KkSessionRegistry } from "../dist/auth.js";
-import { Approvals, ApprovalError, MemoryApprovalStore, gateFromRules, parseApproveOptions, parseCard, purgeConfirmationHash } from "../dist/approvals.js";
+import { Approvals, ApprovalError, MemoryApprovalStore, gateFromRules, parseApproveOptions, parseCard, purgeBlockerIn, purgeConfirmationHash } from "../dist/approvals.js";
 import { gateForRulesFromDb } from "../dist/runtime.js";
 import { GateEngine, MemoryGateStore } from "../dist/gates.js";
 
@@ -186,6 +186,16 @@ test("M2.5 design note 11 (Codex PR265-r4): only a teardown.purge approval is ca
   const td = await approvals.raiseCard(card({ gate: "purge", action: "teardown.purge", target: `project:${PROJECT}` }), [T2]);
   await approvals.approve(session, td.id, { confirmation: `PURGE project:${PROJECT}`, maxUses: 3 });
   assert.equal([...policyStore.grants].find((g) => g.approvalId === td.id).maxUses, 1, "teardown.purge: one run");
+});
+
+test("M2.5-b5d (Codex PR259-r1 low): purgeBlockerIn trusts the expiry count only as a safe integer by type", async () => {
+  const input = { gate: "purge", action: "teardown.purge", target: `project:${PROJECT}`, reason: "x", projectId: PROJECT };
+  const b = { period: { maxUnanswered: 2 } };
+  const run = (expired) => purgeBlockerIn({ $queryRawUnsafe: async () => [{ queued: false, rejected: false, stopped: false, expired }] }, input, PROJECT, new Date(), b);
+  for (const bad of [null, undefined, false, true, "0", "1", 1.5, -1, Number.NaN]) assert.equal(await run(bad), "blockers-unreadable", String(bad));
+  assert.equal(await run(0), null);
+  assert.equal(await run(1), null);
+  assert.equal(await run(2), "period-unanswered");
 });
 
 test("AT11 input validation and secret-shaped text are refused with fixed codes", () => {
