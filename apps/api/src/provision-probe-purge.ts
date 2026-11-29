@@ -501,7 +501,6 @@ export async function probeCardOutcome(db: any, projectId: string, cardId: strin
            ORDER BY a.created_at DESC, a.id DESC LIMIT 20`,
         projectId, `project:${projectId}`, c.createdAt)
       : [];
-    const ids = new Set(approved.map((a) => a.id).filter((id) => typeof id === "string" && id !== ""));
     // Codex PR239-r1 (high): AT10 needs the purge to have run under an approved card's grant. Every allowed
     // `teardown.purge` decision for this project since the tracked card was raised must carry a grant issued for one of
     // those cards, and there must be one: a purge under the probe's grant or any other card's never counts.
@@ -534,14 +533,24 @@ export async function probeCardOutcome(db: any, projectId: string, cardId: strin
     const seqAtRaise = whole ? seqRead : NaN;
     const ageMs = whole ? ageRead : NaN;
     let byCard = false;
-    if (ok && ids.size > 0 && String(p.stage) === "purged" && Number.isSafeInteger(seqAtRaise) && seqAtRaise >= 0) {
-      const ds: { approvalGrant: { approvalId: string | null } | null }[] = await tx.policyDecision.findMany({
-        where: { projectId, chain: "main", seq: { gt: seqAtRaise }, enforcedOutcome: "allow", action: { path: ["request", "type"], equals: "teardown.purge" } },
-        select: { approvalGrant: { select: { approvalId: true } } },
-        orderBy: { seq: "asc" },
-        take: 50,
-      });
-      byCard = ds.length > 0 && ds.length < 50 && ds.every((x) => typeof x.approvalGrant?.approvalId === "string" && ids.has(x.approvalGrant.approvalId));
+    // Codex PR250-r4 (design note 2; b5b-2a-1b): the proof is one aggregate in Postgres with every condition in the query,
+    // never a page of cards (the newest 20 approved, which spent or revoked newer cards could fill) or a page of decisions
+    // tested in the app. It counts every allowed `teardown.purge` decision after the raise record, and how many of them
+    // ran under a grant of an eligible card: this project's approved purge card on its own target, raised at or after
+    // the tracked card, not retired. The proof holds when there is at least one and all of them are.
+    if (ok && c.createdAt instanceof Date && String(p.stage) === "purged" && Number.isSafeInteger(seqAtRaise) && seqAtRaise >= 0) {
+      const agg: { n: unknown; good: unknown }[] = await tx.$queryRawUnsafe(
+        `SELECT count(*)::int AS n,
+                count(*) FILTER (WHERE a.id IS NOT NULL AND a.project_id = $1::uuid AND a.action = 'teardown.purge' AND a.target = $3
+                  AND a.status = 'approved' AND a.created_at >= $4::timestamptz AND ${NOT_RETIRED_SQL})::int AS good
+           FROM policy_decision d
+           LEFT JOIN approval_grant g ON g.id = d.approval_grant_id
+           LEFT JOIN approval a ON a.id = g.approval_id
+          WHERE d.project_id = $1::uuid AND d.chain = 'main' AND d.seq > $2::int AND d.enforced_outcome = 'allow'
+            AND d.action -> 'request' ->> 'type' = 'teardown.purge'`,
+        projectId, seqAtRaise, `project:${projectId}`, c.createdAt);
+      const n = Number(agg[0]?.n), good = Number(agg[0]?.good);
+      byCard = Number.isSafeInteger(n) && n > 0 && good === n;
     }
     const newest = approved[0];
     const decided = newest ? newest.decidedAt : ok ? c.decidedAt : null;

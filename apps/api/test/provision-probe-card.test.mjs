@@ -547,11 +547,17 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
       // M2.5-b5b decision 15: the approved-twin read is SQL with the retired exclusion; the tracked card is not retired.
       // M2.5-b5b-1 decision 27: the raise record read gives the window and the age.
       $queryRawUnsafe: async (sql, ...args) => {
+        // Codex PR250-r4 (b5b-2a-1b): the proof is one aggregate over every allowed purge decision after the raise
+        // record; the fake counts the decisions whose grant's card is an eligible one (the approved cards this run models).
+        if (sql.includes("FROM policy_decision")) {
+          seen.q = { sql, args };
+          const ok = new Set(approved.map((a) => a.id));
+          return [{ n: decisions.length, good: decisions.filter((x) => typeof x.approvalGrant?.approvalId === "string" && ok.has(x.approvalGrant.approvalId)).length }];
+        }
         if (sql.includes("status = 'approved'")) { seen.a = { sql, args }; return approved; }
         if (sql.includes("purge_card_raise")) { seen.raw = { sql, args }; return raise; }
         return retired ? [{ id: "c-1" }] : [];
       },
-      policyDecision: { findMany: async (q) => { seen.q = q; return decisions; } },
     };
     const out = await probeCardOutcome({ $transaction: async (fn) => fn(tx) }, "p-1", "c-1", 5000);
     return { out, seen };
@@ -560,9 +566,10 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
   let r = await run([mine, mine]);
   assert.equal(r.out.byCard, true);
   // M2.5-b5b-1 decision 27: the window starts at the card's `seqAtRaise` on the `main` ledger, by `seq`, never by time.
-  assert.deepEqual(r.seen.q.where, { projectId: "p-1", chain: "main", seq: { gt: 7 }, enforcedOutcome: "allow", action: { path: ["request", "type"], equals: "teardown.purge" } });
-  assert.deepEqual(r.seen.q.orderBy, { seq: "asc" });
-  assert.equal(r.seen.q.take, 50);
+  assert.deepEqual(r.seen.q.args, ["p-1", 7, "project:p-1", created]);
+  assert.match(r.seen.q.sql, /d\.chain = 'main' AND d\.seq > \$2::int AND d\.enforced_outcome = 'allow'\s+AND d\.action -> 'request' ->> 'type' = 'teardown\.purge'/);
+  assert.match(r.seen.q.sql, /a\.status = 'approved' AND a\.created_at >= \$4::timestamptz AND NOT EXISTS .*teardown\.archive_retired_cards/s);
+  assert.doesNotMatch(r.seen.q.sql, /LIMIT/, "no page: every decision after the raise is counted");
   assert.equal(r.out.raisedAgoMs, 3600000);
   assert.match(r.seen.raw.sql, /teardown\.purge_card_raise/);
   // A card with no raise record (or an unreadable one) has no proof window, so no proof and no age.
@@ -572,7 +579,7 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
     assert.equal(q.out.byCard, false, JSON.stringify(s));
     assert.equal(q.seen.q, undefined, "no ledger read without a window");
   }
-  assert.equal((await run([mine], undefined, undefined, [{ s: "2147483647", st: "number", t: T, tt: "string", now: NOW }])).seen.q.where.seq.gt, 2147483647, "every Postgres int is read");
+  assert.equal((await run([mine], undefined, undefined, [{ s: "2147483647", st: "number", t: T, tt: "string", now: NOW }])).seen.q.args[1], 2147483647, "every Postgres int is read");
   // Codex PR247-r1: a time that only looks like one (30 Feb) or is not one is no age, and never aborts the read.
   for (const t of ["2026-02-30T12:00:00Z", "not-a-time", "2026-11-25T10:00:00+05:30", null]) {
     const q = await run([mine], undefined, undefined, [{ s: "7", st: "number", t, tt: "string", now: NOW }]);
@@ -589,9 +596,13 @@ test("Codex PR239-r1: probeCardOutcome proves the purge ran under this card's gr
     assert.deepEqual([q.out.byCard, q.out.raisedAgoMs, q.seen.q], [false, null, undefined], `${st}/${tt}`);
   }
   assert.equal((await run([mine], undefined, undefined, [])).out.raisedAgoMs, null);
-  for (const ds of [[], [mine, { approvalGrant: { approvalId: "other" } }], [{ approvalGrant: null }], Array(50).fill(mine)]) {
+  for (const ds of [[], [mine, { approvalGrant: { approvalId: "other" } }], [{ approvalGrant: null }]]) {
     assert.equal((await run(ds)).out.byCard, false, JSON.stringify(ds).slice(0, 80));
   }
+  // Codex PR250-r4: the count has no page, so 60 decisions under this card's grant are still a proof (the old 50-cap
+  // read them as no proof), and one other grant among them still fails it.
+  assert.equal((await run(Array(60).fill(mine))).out.byCard, true);
+  assert.equal((await run([...Array(60).fill(mine), { approvalGrant: { approvalId: "other" } }])).out.byCard, false);
   // Codex PR239-r3: the sweep purges under the newest approved card of the archive, which may be a later twin.
   assert.deepEqual(r.seen.a.args, ["p-1", "project:p-1", created]);
   assert.match(r.seen.a.sql, /a\.action = 'teardown\.purge'.*a\.target = \$2 AND a\.status = 'approved' AND a\.created_at >= \$3::timestamptz AND NOT EXISTS .*teardown\.archive_retired_cards.*ORDER BY a\.created_at DESC, a\.id DESC LIMIT 20/s);
