@@ -211,8 +211,9 @@ export interface TeardownCardReads {
 }
 
 /**
- * The reads above, on Postgres. Part β wires them into the sweep (docs/modules/M2.5.md, design note 5 and the split);
- * until then nothing calls them outside `test-db/teardown-card-reads.test.mjs`.
+ * The reads above, on Postgres. Part β wires them into the sweep (docs/modules/M2.5.md, design note 5 and the split).
+ * Codex PR253-r4: `periodSummary` is wired already, for the daily run's unanswered count only (same app clock; it only
+ * leaves out retired ids and drops the page); the others are called only by `test-db/teardown-card-reads.test.mjs`.
  */
 export function teardownCardReads(db: any, timeoutMs: number): TeardownCardReads {
   const tx = <T>(fn: (tx: any) => Promise<T>): Promise<T> => db.$transaction(fn, { timeout: timeoutMs, maxWait: timeoutMs });
@@ -303,6 +304,7 @@ export function buildTeardownSweep(w: {
   const cf = new w.mod.CoolifyClient({ origin: cfg.coolifyOrigin, token: vaultToken(w.vault as never, "coolify_api_token") });
   const cards = w.cards;
   const q = teardownSweepQueries(w.db, w.timeoutMs);
+  const reads = teardownCardReads(w.db, w.timeoutMs);
   return new TeardownSweepJob({
     // Codex PR242-r4 (decision 9): the due cutoff is the app clock, the one the guarded raise checks and dates by.
     listDue: q.listDue,
@@ -320,6 +322,7 @@ export function buildTeardownSweep(w: {
     raiseLocked: (card, g) => cards.raiseLocked(card, { projectId: card.projectId, archivedAt: g.archivedAt, due: g.due }),
     expire: (ids, reason) => cards.expire(ids, reason),
     unspentGrant: q.unspentGrant,
+    periodSummary: reads.periodSummary,
     purge: async (projectId, grantId, cardCreatedAt) => {
       const wiring = await teardownWiring(pm, td, { gh, cf, store, db: w.db, projectId, owner: cfg.owner, timeoutMs: w.timeoutMs, linear: w.linear ?? null });
       const authorize = purgeCardAuthorizer(w.policy, projectId, grantId, cardCreatedAt, async () => (await store.project(projectId))?.archivedAt ?? null);

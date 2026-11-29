@@ -26,7 +26,7 @@ const purgeRule = {
   roles: [], environments: [], effect: "require_approval", constraints: {}, enabled: true,
 };
 
-function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule] } = {}) {
+function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule], periodSummary } = {}) {
     const failDue = { n: 0 };
   const failRaise = { n: 0 };
   let now = T0;
@@ -70,6 +70,7 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
       return approvals.raiseGuardedCard(c, { projectId: c.projectId, ...g });
     },
     expire: (ids, reason) => approvals.expireCardsById(ids, reason),
+    ...(periodSummary ? { periodSummary: (id, since) => periodSummary(store, id, since) } : {}),
     unspentGrant: async (approvalId, at) => {
       return [...policyStore.grants].find((g) => g.approvalId === approvalId && !g.revokedAt && g.expiresAt > at && g.uses === 0)?.id ?? null;
     },
@@ -206,6 +207,39 @@ test("Codex PR253-r2: a card Archive retired, dated inside the new period, never
   await s.job.tick();
   assert.equal((await s.purgeCards("pending")).length, 0, "then nothing");
   assert.equal(s.calls.purge.length, 0);
+});
+
+test("Codex PR253-r4: 60 retired cards dated ahead fill the page; the store's period count still holds the one-reminder limit", async () => {
+  // The Postgres wiring's periodSummary, on the memory store: every purge card of the period, retired ids left out, no page.
+  const periodSummary = async (store, id, since) => {
+    const all = [...store.cards.values()].filter((c) => c.action === PURGE_ACTION && c.projectId === id
+      && c.createdAt.getTime() >= since.getTime() && c.decidedBy !== ARCHIVE_RETIRED_BY);
+    return { expired: all.filter((c) => c.status === "expired").length, rejected: all.some((c) => c.status === "rejected") };
+  };
+  const s = setup({ periodSummary });
+  for (let i = 0; i < 60; i++) {
+    const old = await s.approvals.raiseCard(purgeCard({ id: P, slug: "acme" }, {}));
+    Object.assign(s.store.cards.get(old.id), { status: "expired", decidedBy: ARCHIVE_RETIRED_BY, decidedAt: new Date(T0 - 31 * DAY), createdAt: new Date(T0 + 400 * DAY + i) });
+  }
+  await s.job.tick();
+  s.advance(8 * DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 1, "the unanswered card is re-raised once (decision 1)");
+  for (let d = 0; d < 4; d++) { s.advance(8 * DAY); await s.job.tick(); }
+  assert.equal((await s.purgeCards("pending")).length, 0, "then nothing: the two expiries are counted though the page holds none of them");
+  assert.equal([...s.store.cards.values()].filter((c) => c.action === PURGE_ACTION && c.status === "expired").length, 62, "the 60 retired cards plus the period's two; no third card");
+  assert.equal(s.calls.purge.length, 0);
+});
+
+test("Codex PR253-r4 (pre-review low): an unreadable period count raises no card that tick, and the run is retried", async () => {
+  let fail = true;
+  const s = setup({ periodSummary: async () => { if (fail) throw new Error("period-unreadable"); return { expired: 0, rejected: false }; } });
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 0, "no fallback to the page count");
+  assert.ok(s.logs.some((e) => e.msg === "teardown-card-failed" && e.projectId === P));
+  fail = false;
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 1, "the next tick raises the card");
 });
 
 test("decision (d): Restore closes the pending card; a card approved before Restore never purges", async () => {

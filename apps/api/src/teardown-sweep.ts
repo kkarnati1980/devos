@@ -91,6 +91,13 @@ export interface TeardownSweepDeps {
    */
   unspentGrant(approvalId: string, now: Date): Promise<string | null>;
   /**
+   * Codex PR253-r4 (design note 5, b5b-2 decision 5): the period's unanswered count, aggregated in the store over every
+   * purge card of the current archive with `created_at >= since`, retired ids left out, no page. The Postgres wiring
+   * passes `teardownCardReads(...).periodSummary`; the memory wiring (one clock, no retirement lists) leaves it out and
+   * counts its own page. A failed or malformed read throws, so the project gets no card this tick.
+   */
+  periodSummary?(projectId: string, since: Date): Promise<{ expired: number; rejected: boolean }>;
+  /**
    * Purge under the card's grant (teardownWiring + purgeProject); throws `TeardownError` on a stop. Its authorizer
    * allows only when M1.7 actually used this grant (so the attempt spends it, whatever the policy mode or rules) and,
    * re-read under the project lock, the card is not older than the project's `archived_at`.
@@ -430,7 +437,12 @@ export class TeardownSweepJob {
     }
     const stops = await this.d.cards({ status: "pending", action: PURGE_STOPPED_ACTION, target: target(p.id), limit: 1 });
     if (stops.length) return false;
-    return period.filter((c) => c.status === "expired").length < MAX_UNANSWERED;
+    // Codex PR253-r4: filtering retired cards after a page lets 50 of them fill it and hide the period's own expiries,
+    // so the one-reminder limit is decided by the store's aggregate whenever the wiring has one.
+    const expired = this.d.periodSummary
+      ? (await this.d.periodSummary(p.id, p.purgeAfter)).expired
+      : period.filter((c) => c.status === "expired").length;
+    return expired < MAX_UNANSWERED;
   }
 
   /**
