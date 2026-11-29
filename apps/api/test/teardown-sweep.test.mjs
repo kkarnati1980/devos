@@ -139,11 +139,13 @@ function memoryStoreReads(store, projects, policyStore, retired, note, keepRows 
       return all().filter((c) => c.status === "approved" && current(c) && unspent(c.id, at) && !skip.includes(c.id))
         .sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
     },
-    pendingToClose: async (cutoff, limit) => {
+    // M2.5-b5d-2: id order, ids after `afterId` (the Postgres keyset).
+    pendingToClose: async (cutoff, limit, afterId) => {
       note("pendingToClose");
       return all().filter((c) => c.status === "pending" && own(c)
-        && ((projects.has(c.projectId) && projects.get(c.projectId).stage !== "archived") || c.createdAt <= cutoff))
-        .sort((a, b) => a.createdAt - b.createdAt).slice(0, limit);
+        && ((projects.has(c.projectId) && projects.get(c.projectId).stage !== "archived") || c.createdAt <= cutoff)
+        && (afterId === undefined || c.id > afterId))
+        .sort((a, b) => (a.id < b.id ? -1 : 1)).slice(0, limit);
     },
     keepCandidates: async (after, limit) => {
       note("keepCandidates");

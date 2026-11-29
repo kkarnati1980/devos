@@ -30,6 +30,8 @@ export const CARD_PAGE = 50;
 export const DUE_PAGE = 100;
 /** β2 (Codex PR249-r2): the most candidate pages one Keep archived pass reads; the next tick continues from its cursor. */
 export const KEEP_PAGES = 20;
+/** M2.5-b5d-2: the most pages of cards to close one close pass reads (CLOSE_PAGES × CARD_PAGE cards a tick). */
+export const CLOSE_PAGES = 20;
 const NO_PROJECT = "00000000-0000-0000-0000-000000000000";
 /** Decision 1: the card is raised once, then re-raised once after an unanswered one; then nothing happens. */
 export const MAX_UNANSWERED = 2;
@@ -139,8 +141,11 @@ export interface TeardownSweepDeps {
   queuedApprovals?(projectId: string, now: Date): Promise<string[]>;
   /** Approved purge cards the executor may act on (current archive, unspent grant at `now`, not in `skip`), newest first. */
   approvedCandidates?(now: Date, skip: readonly string[], limit: number): Promise<PurgeCardLike[]>;
-  /** Pending purge cards to close: the project is no longer archived, or the card was raised at or before `cutoff`. */
-  pendingToClose?(cutoff: Date, limit: number): Promise<PurgeCardLike[]>;
+  /**
+   * Pending purge cards to close: the project is no longer archived, or the card was raised at or before `cutoff`. In
+   * id order, ids after `afterId` only (M2.5-b5d-2: a keyset page, so the close pass pages through every such card).
+   */
+  pendingToClose?(cutoff: Date, limit: number, afterId?: string): Promise<PurgeCardLike[]>;
   /**
    * β3 (b5b-2 decision 6): the store's clock (Postgres `clock_timestamp()`), the clock that dates purge cards and stamps
    * `archived_at`. The Postgres wiring passes `teardownCardReads(...).storeNow`; the memory wiring (one injected clock)
@@ -349,8 +354,6 @@ export class TeardownSweepJob {
    * daily run can re-raise it once. Only this job's own purge cards are expired here.
    */
   private async closeRestored(): Promise<void> {
-    const restored: string[] = [];
-    const unanswered: string[] = [];
     // b5b-2 decision 6 (β3): a card's `created_at` may be on either clock (the database clock since β3, the app clock
     // before it), so a card expires only once it is 7 days old on both: skew can delay an expiry, never bring it forward.
     // Pre-review low 1: an unreadable store clock skips only the 7-day cutoff (NaN matches no card); restored projects'
@@ -360,9 +363,30 @@ export class TeardownSweepJob {
     // β1 (design note 6(b)): with the store wiring only cards to close are read, so open cards of other projects never
     // fill the page and hide one that must close. Closing is not an archive decision: any archive's card is closed.
     // With no cutoff the store read asks only for restored projects' cards (a cutoff before any card).
-    const pending = this.d.pendingToClose
-      ? await this.d.pendingToClose(new Date(Number.isFinite(cutoff) ? cutoff : 0), CARD_PAGE)
-      : await this.d.cards({ status: "pending", action: PURGE_ACTION, limit: CARD_PAGE });
+    // M2.5-b5d-2: the store wiring pages through every card to close (id keyset, at most CLOSE_PAGES pages a tick, the
+    // rest next tick), and each page is expired before the next is read, so one expiry call never exceeds a page.
+    if (this.d.pendingToClose) {
+      const since = new Date(Number.isFinite(cutoff) ? cutoff : 0);
+      let afterId: string | undefined;
+      for (let page = 0; page < CLOSE_PAGES; page++) {
+        const rows = await this.d.pendingToClose(since, CARD_PAGE, afterId);
+        await this.closePage(rows, cutoff);
+        if (rows.length < CARD_PAGE) break;
+        const last = rows[rows.length - 1]!.id;
+        // A keyset that does not move would read the same page again; stop and let the next tick start over.
+        if (afterId !== undefined && last <= afterId) break;
+        afterId = last;
+      }
+    } else {
+      await this.closePage(await this.d.cards({ status: "pending", action: PURGE_ACTION, limit: CARD_PAGE }), cutoff);
+    }
+    if (!Number.isFinite(cutoff)) throw new Error("store-clock-unreadable");
+  }
+
+  /** One page of the close pass: a restored project's card, or one raised at or before `cutoff`, is expired. */
+  private async closePage(pending: readonly PurgeCardLike[], cutoff: number): Promise<void> {
+    const restored: string[] = [];
+    const unanswered: string[] = [];
     for (const c of pending) {
       if (!c.projectId || c.target !== target(c.projectId)) continue;
       const p = await this.d.project(c.projectId);
@@ -371,7 +395,6 @@ export class TeardownSweepJob {
     }
     if (restored.length) await this.d.expire(restored, "project-not-archived");
     if (unanswered.length) await this.d.expire(unanswered, "purge-card-unanswered-7-days");
-    if (!Number.isFinite(cutoff)) throw new Error("store-clock-unreadable");
   }
 
   /** 2. Decision (d): "Keep archived" on a card raised after `purge_after` moves `purge_after` by 30 days, once. */

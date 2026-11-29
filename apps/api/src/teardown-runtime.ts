@@ -10,7 +10,7 @@ import { PROVISIONER_IDENTITY } from "./provision-runtime.js";
 import { teardownResource } from "./teardown-wiring.js";
 import { KEEP_ARCHIVED_MS, TeardownSweepJob, type PurgeCardLike, type TeardownSweepDeps } from "./teardown-sweep.js";
 import { CURRENT_ARCHIVE_CARD_SQL } from "./provision-probe-purge.js";
-import { PROJECT_LOCK_SQL, usablePurgeGrantSql, usablePurgeGrantWhere, type PurgeBlockers } from "./approvals.js";
+import { PROJECT_LOCK_SQL, dbCount, usablePurgeGrantSql, usablePurgeGrantWhere, type PurgeBlockers } from "./approvals.js";
 import type { ScanReportLike, TeardownActions, TeardownProjectRow, TeardownReader, TeardownServices } from "./teardown-routes.js";
 
 type Authorize = (action: string, resource: string) => Promise<"allow" | "deny" | "require_approval">;
@@ -272,8 +272,8 @@ export interface TeardownCardReads {
   approvedCandidates(now: Date, skip: readonly string[], limit: number): Promise<PurgeCardLike[]>;
   /** Design note 4: every queued approval id of one project's current archive, newest first, no LIMIT. */
   queuedApprovals(projectId: string, now: Date): Promise<string[]>;
-  /** Pending purge cards to close: the project is no longer archived, or the card is at or before `cutoff`. */
-  pendingToClose(cutoff: Date, limit: number): Promise<PurgeCardLike[]>;
+  /** Pending purge cards to close: the project is no longer archived, or the card is at or before `cutoff`; id order, after `afterId`. */
+  pendingToClose(cutoff: Date, limit: number, afterId?: string): Promise<PurgeCardLike[]>;
   /** The period since `since` over all the current archive's cards, used-up ids left out (design note 2). */
   periodSummary(projectId: string, since: Date): Promise<{ expired: number; rejected: boolean }>;
   /** The database clock (M2.5-b5b-2 decision 6). */
@@ -316,14 +316,18 @@ export function teardownCardReads(db: any, timeoutMs: number): TeardownCardReads
     },
     // Closing is not an archive decision: a restored project's cards and unanswered ones are closed whatever archive
     // they belong to (a pending card of an earlier archive in a still-archived project is expired by the guarded raise).
-    pendingToClose: async (cutoff, limit) =>
+    // M2.5-b5d-2: an id keyset (`$3`, null for the first page), so the close pass pages through every card to close.
+    // Ids, not `created_at`: a JavaScript Date drops the microseconds of a database-clock `created_at`, so a time
+    // keyset could read the same row again.
+    pendingToClose: async (cutoff, limit, afterId) =>
       cardRows(await tx((t: any) => t.$queryRawUnsafe(
         `SELECT ${CARD_COLS} FROM approval a LEFT JOIN project p ON p.id = a.project_id
           WHERE a.status = 'pending' AND a.action = 'teardown.purge' AND a.project_id IS NOT NULL
             AND a.target = 'project:' || a.project_id::text
             AND ((p.id IS NOT NULL AND p.stage <> 'archived') OR a.created_at <= $1::timestamptz)
-          ORDER BY a.created_at, a.id LIMIT $2::int`,
-        cutoff, limit))),
+            AND ($3::uuid IS NULL OR a.id > $3::uuid)
+          ORDER BY a.id LIMIT $2::int`,
+        cutoff, limit, afterId ?? null))),
     periodSummary: async (projectId, since) => {
       const rows: { expired: unknown; rejected: unknown }[] = await tx((t: any) => t.$queryRawUnsafe(
         `SELECT count(*) FILTER (WHERE a.status = 'expired')::int AS expired,
@@ -334,9 +338,9 @@ export function teardownCardReads(db: any, timeoutMs: number): TeardownCardReads
             AND NOT EXISTS (SELECT 1 FROM audit_event u WHERE u.project_id = a.project_id
               AND u.action = 'teardown.keep_archived' AND u.details -> 'usedUp' @> jsonb_build_array(a.id::text))`,
         projectId, since));
-      const expired = Number(rows[0]?.expired), rejected = rows[0]?.rejected;
-      // A malformed answer is never read as an empty period (which would allow a raise).
-      if (!Number.isSafeInteger(expired) || expired < 0 || typeof rejected !== "boolean") throw new Error("period-unreadable");
+      const expired = dbCount(rows[0]?.expired), rejected = rows[0]?.rejected;
+      // A malformed answer is never read as an empty period (which would allow a raise); M2.5-b5d-2: the count by type.
+      if (expired === null || typeof rejected !== "boolean") throw new Error("period-unreadable");
       return { expired, rejected };
     },
     storeNow: async () => {

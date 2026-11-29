@@ -23,6 +23,14 @@ export const REASON_MAX = 2000;
 export const COMMENT_MAX = 2000;
 /** DEVOS-164: most cards one expireCardsById call may name, and the longest expiry reason. */
 export const EXPIRE_IDS_MAX = 500;
+/**
+ * M2.5-b5d-2 (one rule for a kind: Codex PR259-r1 low, #266 pre-review nit): a count or ledger position read from
+ * Postgres (`count(*)::int`, `coalesce(max(seq), 0)::int`) is trusted only as a number by type, a safe integer, `>= 0`.
+ * `Number()` would turn a null, a boolean or `""` into 0 and pass it. Anything else is null, read as unreadable.
+ */
+export function dbCount(v: unknown): number | null {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
+}
 export const EXPIRE_REASON_MAX = 500;
 export const DEFAULT_GRANT_HOURS = 24;
 export const MAX_GRANT_HOURS = 90 * 24;
@@ -701,8 +709,8 @@ export async function purgeBlockerIn(tx: any, input: CardInput, projectId: strin
   if (!r || typeof r.queued !== "boolean" || typeof r.rejected !== "boolean" || typeof r.stopped !== "boolean") return "blockers-unreadable";
   // b5d (Codex PR259-r1 low): the count is trusted only as a number by type (`count(*)::int`), so a null, a boolean or
   // a string never passes as 0 through `Number()`.
-  const expired = r.expired;
-  if (typeof expired !== "number" || !Number.isSafeInteger(expired) || expired < 0) return "blockers-unreadable";
+  const expired = dbCount(r.expired);
+  if (expired === null) return "blockers-unreadable";
   if (r.queued) return "purge-already-approved";
   if (b.stopAction && r.stopped) return "purge-stopped";
   if (b.period && r.rejected) return "period-rejected";
@@ -820,9 +828,10 @@ export const PURGE_CARD_RAISE_ACTION = "teardown.purge_card_raise";
 export async function recordPurgeRaiseIn(tx: any, projectId: string, cardId: string): Promise<void> {
   const head: { s: unknown; t: unknown }[] = await tx.$queryRaw`SELECT coalesce(max(seq), 0)::int AS s,
     to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS t FROM policy_decision WHERE chain = 'main'`;
-  const seqAtRaise = Number(head?.[0]?.s);
+  // M2.5-b5d-2: the ledger head by type (`dbCount`), so a null head never records position 0.
+  const seqAtRaise = dbCount(head?.[0]?.s);
   const raisedAtDb = head?.[0]?.t;
-  if (!Number.isSafeInteger(seqAtRaise) || seqAtRaise < 0 || typeof raisedAtDb !== "string" || !Number.isFinite(Date.parse(raisedAtDb))) {
+  if (seqAtRaise === null || typeof raisedAtDb !== "string" || !Number.isFinite(Date.parse(raisedAtDb))) {
     throw new ApprovalError("ledger-unreadable", 503);
   }
   await tx.auditEvent.create({ data: {
