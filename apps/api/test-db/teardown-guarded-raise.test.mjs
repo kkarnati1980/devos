@@ -736,6 +736,57 @@ test("M2.5-b5d-3: a plain purge-card raise held behind an Archive is dated at or
   }
 });
 
+test("M2.5-b5d-3 (b5e pre-review r3 low): a cycle raise and bindProbeCycleCard racing for one cycle write one binding row, and both return its card", async () => {
+  const { bindProbeCycleCard, probeCycleCard } = await import("../dist/provision-probe-purge.js");
+  const archivedAt = new Date(Date.now() - 2 * DAY);
+  const cycle = 31;
+  for (const first of ["raise", "bind"]) {
+    const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
+    // A card of the current archive the probe adopted (decided, so the raise's pending-twin dedupe cannot return it).
+    const adopted = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "adopted", status: "rejected", decidedAt: new Date(), decidedBy: "kk" } });
+    const holder = new pg.Client({ connectionString: url });
+    await holder.connect();
+    try {
+      // Both binds queue behind the project's lifecycle lock, so they reach it one after the other in a known order.
+      await holder.query("SELECT pg_advisory_lock(hashtext('devos:provision'), hashtext($1))", [p.id]);
+      const waiters = async (n) => {
+        for (let i = 0; i < 50; i++) {
+          const w = await holder.query(`SELECT count(*)::int AS n FROM pg_locks l
+            WHERE l.locktype = 'advisory' AND NOT l.granted AND l.pid <> pg_backend_pid()
+              AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+              AND l.classid = hashtext('devos:provision')::oid AND l.objid = hashtext($1)::oid AND l.objsubid = 2`, [p.id]);
+          if (w.rows[0].n >= n) return true;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        return false;
+      };
+      const settle = (pr) => pr.then((v) => ({ v }), (e) => ({ e }));
+      const raise = () => settle(liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, bindCycle: cycle }));
+      const bind = () => settle(bindProbeCycleCard(db, p.id, cycle, adopted.id, 5000));
+      const a = first === "raise" ? raise() : bind();
+      assert.equal(await waiters(1), true, `${first} waits on the lifecycle lock`);
+      const b = first === "raise" ? bind() : raise();
+      assert.equal(await waiters(2), true, "both wait on the lifecycle lock");
+      await holder.query("SELECT pg_advisory_unlock(hashtext('devos:provision'), hashtext($1))", [p.id]);
+      const [ra, rb] = await Promise.all([a, b]);
+      if (ra.e) throw ra.e;
+      if (rb.e) throw rb.e;
+      const raised = first === "raise" ? ra.v : rb.v;
+      const bound = first === "raise" ? rb.v : ra.v;
+      const rows = await db.auditEvent.findMany({ where: { projectId: p.id, action: "provision.probe_cycle_card" } });
+      assert.equal(rows.length, 1, `${first} first: one binding row for the cycle`);
+      const card = await probeCycleCard(db, p.id, cycle, 5000);
+      assert.deepEqual([raised.id, bound], [card, card], `${first} first: both callers get the cycle's one card`);
+      // The first to take the lock wins: the raise binds the card it raises; a bind first binds the adopted card, and the
+      // raise then returns it without raising another.
+      if (first === "raise") assert.notEqual(card, adopted.id);
+      else assert.deepEqual([card, (await cardsOf(p.id)).length], [adopted.id, 1]);
+    } finally {
+      await holder.end();
+    }
+  }
+});
+
 // M2.5-b5c (DEVOS-255): the stop report goes through the guarded raise. It is written only while the row is still the
 // archive the purge ran on, waits on the lifecycle lock, and replaces a pending stop report in its own transaction.
 const stopsOf = (projectId, status) => db.approval.findMany({ where: { projectId, action: "teardown.stop-report", ...(status ? { status } : {}) }, orderBy: { createdAt: "asc" } });
