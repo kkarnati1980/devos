@@ -23,6 +23,7 @@ export const REASON_MAX = 2000;
 export const COMMENT_MAX = 2000;
 /** DEVOS-164: most cards one expireCardsById call may name, and the longest expiry reason. */
 export const EXPIRE_IDS_MAX = 500;
+export const EXPIRE_REASON_MAX = 500;
 /**
  * M2.5-b5d-2 (one rule for a kind: Codex PR259-r1 low, #266 pre-review nit): a count or ledger position read from
  * Postgres (`count(*)::int`, `coalesce(max(seq), 0)::int`) is trusted only as a number by type, a safe integer, `>= 0`.
@@ -31,7 +32,6 @@ export const EXPIRE_IDS_MAX = 500;
 export function dbCount(v: unknown): number | null {
   return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
 }
-export const EXPIRE_REASON_MAX = 500;
 export const DEFAULT_GRANT_HOURS = 24;
 export const MAX_GRANT_HOURS = 90 * 24;
 export const DEFAULT_CARD_WINDOW_MS = 7 * 24 * 3600 * 1000;

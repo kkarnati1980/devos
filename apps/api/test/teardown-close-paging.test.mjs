@@ -11,7 +11,7 @@ const T0 = Date.parse("2026-11-16T10:00:00Z"); // not the daily run's minute (03
 const uuid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 
 /** A sweep over `cards` whose store read is the Postgres `pendingToClose` contract (id order, after `afterId`). */
-function harness(cards, projects, { stuck = false } = {}) {
+function harness(cards, projects, { stuck = false, expire = null } = {}) {
   const reads = [];
   const expired = [];
   const job = new TeardownSweepJob({
@@ -21,11 +21,11 @@ function harness(cards, projects, { stuck = false } = {}) {
     cards: async () => [],
     raise: async () => ({ id: "x" }),
     raiseLocked: async () => ({ refused: "unused" }),
-    expire: async (ids, reason) => {
+    expire: expire ?? (async (ids, reason) => {
       expired.push({ ids: [...ids], reason });
       for (const id of ids) cards.get(id).status = "expired";
       return [...ids];
-    },
+    }),
     unspentGrant: async () => null,
     grantUsed: async () => false,
     currentPending: async () => [],
@@ -102,9 +102,8 @@ test("M2.5-b5d-2: the pass reads at most CLOSE_PAGES pages a tick and never re-r
     const c = card(i + 1, uuid(900001), new Date(T0 - 8 * DAY));
     stuckCards.set(c.id, c);
   }
-  const s = harness(stuckCards, new Map([[uuid(900001), { id: uuid(900001), slug: "s", stage: "archived", archivedAt: new Date(T0 - 40 * DAY), purgeAfter: new Date(T0 - DAY) }]]), { stuck: true });
   // Expiry leaves these cards pending (a store that refuses them), so every read returns the same rows.
-  s.job["d"].expire = async (ids) => { s.expired.push({ ids: [...ids] }); return []; };
+  const s = harness(stuckCards, new Map([[uuid(900001), { id: uuid(900001), slug: "s", stage: "archived", archivedAt: new Date(T0 - 40 * DAY), purgeAfter: new Date(T0 - DAY) }]]), { stuck: true, expire: async () => [] });
   await s.job.tick();
   assert.ok(s.reads.length <= 3, `a keyset that does not move stops the pass (${s.reads.length} reads)`);
 });
