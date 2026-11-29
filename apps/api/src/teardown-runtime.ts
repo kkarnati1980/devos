@@ -9,6 +9,7 @@ import { teardownWiring, type ProvisionTeardownModule, type TeardownModule, type
 import { PROVISIONER_IDENTITY } from "./provision-runtime.js";
 import { teardownResource } from "./teardown-wiring.js";
 import { TeardownSweepJob, type PurgeCardLike, type TeardownSweepDeps } from "./teardown-sweep.js";
+import { CURRENT_ARCHIVE_CARD_SQL } from "./provision-probe-purge.js";
 import type { ScanReportLike, TeardownActions, TeardownProjectRow, TeardownReader, TeardownServices } from "./teardown-routes.js";
 
 type Authorize = (action: string, resource: string) => Promise<"allow" | "deny" | "require_approval">;
@@ -179,6 +180,104 @@ export function teardownSweepQueries(db: any, timeoutMs: number): Pick<TeardownS
   };
 }
 
+const CARD_COLS = `a.id::text AS id, a.status::text AS status, a.action, a.target, a.project_id::text AS "projectId",
+  a.created_at AS "createdAt", a.decided_at AS "decidedAt"`;
+/** Codex PR249-r3: a store-chosen card row, read strictly (a malformed row is an error, never a skipped card). */
+const cardRows = (rows: any[]): PurgeCardLike[] => rows.map((r) => {
+  if (typeof r.id !== "string" || typeof r.status !== "string" || typeof r.action !== "string" || typeof r.target !== "string"
+    || typeof r.projectId !== "string" || !(r.createdAt instanceof Date) || !(r.decidedAt === null || r.decidedAt instanceof Date)) throw new Error("cards-unreadable");
+  return { id: r.id, status: r.status, action: r.action, target: r.target, projectId: r.projectId, createdAt: r.createdAt, decidedAt: r.decidedAt };
+});
+/** A purge card of its own project, on that project's target, joined as `approval a` / `project p`. */
+const PURGE_CARD_OF_P = `a.action = 'teardown.purge' AND a.target = 'project:' || p.id::text`;
+/** An unspent grant of card `a` at `$n` (the same test as `unspentGrant`). */
+const unspentGrantSql = (n: number) => `EXISTS (SELECT 1 FROM approval_grant g WHERE g.approval_id = a.id AND g.revoked_at IS NULL
+  AND g.expires_at > $${n}::timestamptz AND g.uses = 0 AND g.max_uses >= 1)`;
+
+/** M2.5-b5b-2a-1a-α (design note 5): the sweep's purge-card reads, each one chosen in Postgres. */
+export interface TeardownCardReads {
+  /** The current archive's pending purge cards of one archived project (design note 5), oldest first, no page. */
+  currentPending(projectId: string): Promise<PurgeCardLike[]>;
+  /** Approved purge cards of archived projects' current archives with an unspent grant at `now`, newest first. */
+  approvedCandidates(now: Date, skip: readonly string[], limit: number): Promise<PurgeCardLike[]>;
+  /** Design note 4: every queued approval id of one project's current archive, newest first, no LIMIT. */
+  queuedApprovals(projectId: string, now: Date): Promise<string[]>;
+  /** Pending purge cards to close: the project is no longer archived, or the card is at or before `cutoff`. */
+  pendingToClose(cutoff: Date, limit: number): Promise<PurgeCardLike[]>;
+  /** The period since `since` over all the current archive's cards, used-up ids left out (design note 2). */
+  periodSummary(projectId: string, since: Date): Promise<{ expired: number; rejected: boolean }>;
+  /** The database clock (M2.5-b5b-2 decision 6). */
+  storeNow(): Promise<Date>;
+}
+
+/**
+ * The reads above, on Postgres. Part β wires them into the sweep (docs/modules/M2.5.md, design note 5 and the split).
+ * Codex PR253-r4: `periodSummary` is wired already, for the daily run's unanswered count only (same app clock; it only
+ * leaves out retired ids and drops the page); the others are called only by `test-db/teardown-card-reads.test.mjs`.
+ */
+export function teardownCardReads(db: any, timeoutMs: number): TeardownCardReads {
+  const tx = <T>(fn: (tx: any) => Promise<T>): Promise<T> => db.$transaction(fn, { timeout: timeoutMs, maxWait: timeoutMs });
+  return {
+    currentPending: async (projectId) =>
+      cardRows(await tx((t: any) => t.$queryRawUnsafe(
+        `SELECT ${CARD_COLS} FROM approval a JOIN project p ON p.id = a.project_id
+          WHERE a.project_id = $1::uuid AND a.status = 'pending' AND ${PURGE_CARD_OF_P}
+            AND p.stage = 'archived' AND ${CURRENT_ARCHIVE_CARD_SQL}
+          ORDER BY a.created_at, a.id`,
+        projectId))),
+    approvedCandidates: async (now, skip, limit) =>
+      cardRows(await tx((t: any) => t.$queryRawUnsafe(
+        `SELECT ${CARD_COLS} FROM approval a JOIN project p ON p.id = a.project_id
+          WHERE a.status = 'approved' AND ${PURGE_CARD_OF_P} AND p.stage = 'archived' AND ${CURRENT_ARCHIVE_CARD_SQL}
+            AND ${unspentGrantSql(1)} AND NOT (a.id::text = ANY($2::text[]))
+          ORDER BY a.created_at DESC, a.id DESC LIMIT $3::int`,
+        now, [...skip], limit))),
+    queuedApprovals: async (projectId, now) => {
+      const rows: { id: unknown }[] = await tx((t: any) => t.$queryRawUnsafe(
+        `SELECT a.id::text AS id FROM approval a JOIN project p ON p.id = a.project_id
+          WHERE a.project_id = $1::uuid AND a.status = 'approved' AND ${PURGE_CARD_OF_P} AND p.stage = 'archived'
+            AND ${CURRENT_ARCHIVE_CARD_SQL} AND ${unspentGrantSql(2)}
+          ORDER BY a.created_at DESC, a.id DESC`,
+        projectId, now));
+      return rows.map((r) => {
+        if (typeof r.id !== "string" || r.id === "") throw new Error("queued-approvals-unreadable");
+        return r.id;
+      });
+    },
+    // Closing is not an archive decision: a restored project's cards and unanswered ones are closed whatever archive
+    // they belong to (a pending card of an earlier archive in a still-archived project is expired by the guarded raise).
+    pendingToClose: async (cutoff, limit) =>
+      cardRows(await tx((t: any) => t.$queryRawUnsafe(
+        `SELECT ${CARD_COLS} FROM approval a LEFT JOIN project p ON p.id = a.project_id
+          WHERE a.status = 'pending' AND a.action = 'teardown.purge' AND a.project_id IS NOT NULL
+            AND a.target = 'project:' || a.project_id::text
+            AND ((p.id IS NOT NULL AND p.stage <> 'archived') OR a.created_at <= $1::timestamptz)
+          ORDER BY a.created_at, a.id LIMIT $2::int`,
+        cutoff, limit))),
+    periodSummary: async (projectId, since) => {
+      const rows: { expired: unknown; rejected: unknown }[] = await tx((t: any) => t.$queryRawUnsafe(
+        `SELECT count(*) FILTER (WHERE a.status = 'expired')::int AS expired,
+                coalesce(bool_or(a.status = 'rejected' AND NOT EXISTS (SELECT 1 FROM audit_event k WHERE k.project_id = a.project_id
+                  AND k.action = 'teardown.keep_archived' AND k.details ->> 'approvalId' = a.id::text)), false) AS rejected
+           FROM approval a JOIN project p ON p.id = a.project_id
+          WHERE a.project_id = $1::uuid AND ${PURGE_CARD_OF_P} AND a.created_at >= $2::timestamptz AND ${CURRENT_ARCHIVE_CARD_SQL}
+            AND NOT EXISTS (SELECT 1 FROM audit_event u WHERE u.project_id = a.project_id
+              AND u.action = 'teardown.keep_archived' AND u.details -> 'usedUp' @> jsonb_build_array(a.id::text))`,
+        projectId, since));
+      const expired = Number(rows[0]?.expired), rejected = rows[0]?.rejected;
+      // A malformed answer is never read as an empty period (which would allow a raise).
+      if (!Number.isSafeInteger(expired) || expired < 0 || typeof rejected !== "boolean") throw new Error("period-unreadable");
+      return { expired, rejected };
+    },
+    storeNow: async () => {
+      const rows: { t: unknown }[] = await tx((t: any) => t.$queryRaw`SELECT clock_timestamp() AS t`);
+      const at = rows[0]?.t;
+      if (!(at instanceof Date) || !Number.isFinite(at.getTime())) throw new Error("store-clock-unreadable");
+      return at;
+    },
+  };
+}
+
 export function buildTeardownSweep(w: {
   mod: ProvisionModule | null;
   td: TeardownRuntimeModule | null;
@@ -205,6 +304,7 @@ export function buildTeardownSweep(w: {
   const cf = new w.mod.CoolifyClient({ origin: cfg.coolifyOrigin, token: vaultToken(w.vault as never, "coolify_api_token") });
   const cards = w.cards;
   const q = teardownSweepQueries(w.db, w.timeoutMs);
+  const reads = teardownCardReads(w.db, w.timeoutMs);
   return new TeardownSweepJob({
     // Codex PR242-r4 (decision 9): the due cutoff is the app clock, the one the guarded raise checks and dates by.
     listDue: q.listDue,
@@ -222,6 +322,7 @@ export function buildTeardownSweep(w: {
     raiseLocked: (card, g) => cards.raiseLocked(card, { projectId: card.projectId, archivedAt: g.archivedAt, due: g.due }),
     expire: (ids, reason) => cards.expire(ids, reason),
     unspentGrant: q.unspentGrant,
+    periodSummary: reads.periodSummary,
     purge: async (projectId, grantId, cardCreatedAt) => {
       const wiring = await teardownWiring(pm, td, { gh, cf, store, db: w.db, projectId, owner: cfg.owner, timeoutMs: w.timeoutMs, linear: w.linear ?? null });
       const authorize = purgeCardAuthorizer(w.policy, projectId, grantId, cardCreatedAt, async () => (await store.project(projectId))?.archivedAt ?? null);

@@ -9,7 +9,7 @@ import { KkSessionRegistry } from "../dist/auth.js";
 import { Approvals, MemoryApprovalStore, parseCard } from "../dist/approvals.js";
 import {
   TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, istClock, withLimit, PurgeTimeout,
-  PURGE_ACTION, PURGE_STOPPED_ACTION, KEEP_ARCHIVED_MS, PURGE_TIME_LIMIT_MS,
+  PURGE_ACTION, PURGE_STOPPED_ACTION, KEEP_ARCHIVED_MS, PURGE_TIME_LIMIT_MS, ARCHIVE_RETIRED_BY,
 } from "../dist/teardown-sweep.js";
 import { buildTeardownSweep, purgeCardAuthorizer } from "../dist/teardown-runtime.js";
 
@@ -26,7 +26,7 @@ const purgeRule = {
   roles: [], environments: [], effect: "require_approval", constraints: {}, enabled: true,
 };
 
-function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule] } = {}) {
+function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule], periodSummary } = {}) {
     const failDue = { n: 0 };
   const failRaise = { n: 0 };
   let now = T0;
@@ -70,6 +70,7 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
       return approvals.raiseGuardedCard(c, { projectId: c.projectId, ...g });
     },
     expire: (ids, reason) => approvals.expireCardsById(ids, reason),
+    ...(periodSummary ? { periodSummary: (id, since) => periodSummary(store, id, since) } : {}),
     unspentGrant: async (approvalId, at) => {
       return [...policyStore.grants].find((g) => g.approvalId === approvalId && !g.revokedAt && g.expiresAt > at && g.uses === 0)?.id ?? null;
     },
@@ -187,6 +188,58 @@ test("decision 1: the job itself expires an unanswered card after 7 days and re-
   assert.equal(expired.length, 2);
   assert.ok(s.store.audit.some((a) => a.details?.reason === "purge-card-unanswered-7-days" || JSON.stringify(a).includes("purge-card-unanswered-7-days")));
   assert.equal(s.calls.purge.length, 0);
+});
+
+test("Codex PR253-r2: a card Archive retired, dated inside the new period, never uses up the period's 7-day reminder", async () => {
+  const s = setup();
+  // An earlier archive's pending card dated ahead (the app clock had moved backward), retired by Archive (b5b decision 11).
+  const old = await s.approvals.raiseCard(purgeCard({ id: P, slug: "acme" }, {}));
+  const row = s.store.cards.get(old.id);
+  Object.assign(row, { status: "expired", decidedBy: ARCHIVE_RETIRED_BY, decidedAt: new Date(T0 - 31 * DAY), createdAt: new Date(T0 + DAY) });
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 1, "the new period's first card");
+  s.advance(8 * DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 1, "the unanswered card is re-raised once (decision 1)");
+  s.advance(8 * DAY);
+  await s.job.tick();
+  s.advance(DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 0, "then nothing");
+  assert.equal(s.calls.purge.length, 0);
+});
+
+test("Codex PR253-r4: 60 retired cards dated ahead fill the page; the store's period count still holds the one-reminder limit", async () => {
+  // The Postgres wiring's periodSummary, on the memory store: every purge card of the period, retired ids left out, no page.
+  const periodSummary = async (store, id, since) => {
+    const all = [...store.cards.values()].filter((c) => c.action === PURGE_ACTION && c.projectId === id
+      && c.createdAt.getTime() >= since.getTime() && c.decidedBy !== ARCHIVE_RETIRED_BY);
+    return { expired: all.filter((c) => c.status === "expired").length, rejected: all.some((c) => c.status === "rejected") };
+  };
+  const s = setup({ periodSummary });
+  for (let i = 0; i < 60; i++) {
+    const old = await s.approvals.raiseCard(purgeCard({ id: P, slug: "acme" }, {}));
+    Object.assign(s.store.cards.get(old.id), { status: "expired", decidedBy: ARCHIVE_RETIRED_BY, decidedAt: new Date(T0 - 31 * DAY), createdAt: new Date(T0 + 400 * DAY + i) });
+  }
+  await s.job.tick();
+  s.advance(8 * DAY);
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 1, "the unanswered card is re-raised once (decision 1)");
+  for (let d = 0; d < 4; d++) { s.advance(8 * DAY); await s.job.tick(); }
+  assert.equal((await s.purgeCards("pending")).length, 0, "then nothing: the two expiries are counted though the page holds none of them");
+  assert.equal([...s.store.cards.values()].filter((c) => c.action === PURGE_ACTION && c.status === "expired").length, 62, "the 60 retired cards plus the period's two; no third card");
+  assert.equal(s.calls.purge.length, 0);
+});
+
+test("Codex PR253-r4 (pre-review low): an unreadable period count raises no card that tick, and the run is retried", async () => {
+  let fail = true;
+  const s = setup({ periodSummary: async () => { if (fail) throw new Error("period-unreadable"); return { expired: 0, rejected: false }; } });
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 0, "no fallback to the page count");
+  assert.ok(s.logs.some((e) => e.msg === "teardown-card-failed" && e.projectId === P));
+  fail = false;
+  await s.job.tick();
+  assert.equal((await s.purgeCards("pending")).length, 1, "the next tick raises the card");
 });
 
 test("decision (d): Restore closes the pending card; a card approved before Restore never purges", async () => {
@@ -694,13 +747,14 @@ test("Codex PR242-r4/r5: a guarded card is dated by the app clock alone, and the
   const daily = await ap.raiseGuardedCard(purgeCard({ id: P, slug: "acme" }, {}), g);
   assert.equal(daily.createdAt.getTime(), appNow);
   assert.ok(daily.createdAt.getTime() > purgeAfter.getTime());
-  // r5: an app clock moved back behind archived_at dates the card by that clock, never floored at archived_at, so the
-  // card cannot pass "raised this archive" for this archive or for a later one archived after that clock time.
+  // r5: an app clock moved back behind archived_at never yields a card floored at archived_at (one that could pass
+  // "raised this archive" for this archive or a later one). Design note 6(a) (Codex PR253-r5): it yields no card at all,
+  // since a card dated by that clock could never purge this archive.
   appNow = archivedAt.getTime() - DAY;
   row = { stage: "archived", archivedAt, purgeAfter: new Date(T0 + 10 * DAY) };
   const early = await ap.raiseGuardedCard(purgeCard({ id: P2, slug: "beta" }, {}), { projectId: P2, archivedAt, due: false });
-  assert.equal(early.createdAt.getTime(), appNow, "no archived_at floor");
-  assert.ok(early.createdAt.getTime() < archivedAt.getTime());
+  assert.deepEqual(early, { refused: "clock-behind-archive" }, "no card, floored or not");
+  assert.equal([...store.cards.values()].filter((c) => c.projectId === P2).length, 0);
 });
 
 test("Codex PR242-r3 (2): an early ask whose project starts purging during its awaits never calls the locked raise", async () => {
@@ -715,4 +769,67 @@ test("Codex PR242-r3 (2): an early ask whose project starts purging during its a
   assert.equal(locked, 0);
   assert.equal((await s.purgeCards()).length, 0);
   void finish;
+});
+
+test("Codex PR252-r4 (memory store mirror): a guarded early ask expires a pending twin from before the current archive and raises a fresh card", async () => {
+  const P = "22222222-3333-4444-8555-666666666666";
+  const archivedAt = new Date("2026-11-28T10:00:00Z");
+  let now = Date.parse("2026-11-20T10:00:00Z"); // the first archive's time
+  const store = new MemoryApprovalStore();
+  store.guardRow = () => ({ stage: "archived", archivedAt, purgeAfter: new Date(archivedAt.getTime() + 30 * 86_400_000) });
+  const ap = new Approvals({ store, grants: null, notifier: null, verifyKkSession: () => false, now: () => now });
+  const legacy = await ap.raiseCard(purgeCard({ id: P, slug: "p" }, {}));
+  now = archivedAt.getTime() + 5000;
+  const got = await ap.raiseGuardedCard(purgeCard({ id: P, slug: "p" }, {}), { projectId: P, archivedAt, due: false });
+  assert.notEqual(got.id, legacy.id, "a fresh card for this archive");
+  assert.equal(store.cards.get(legacy.id).status, "expired");
+  assert.ok(store.audit.some((e) => e.action === "approval.expired" && e.details.approvalId === legacy.id && e.details.reason === "purge-card-older-archive"));
+  const again = await ap.raiseGuardedCard(purgeCard({ id: P, slug: "p" }, {}), { projectId: P, archivedAt, due: false });
+  assert.equal(again.id, got.id, "a pending card of this archive is still deduped");
+  assert.equal(store.cards.get(got.id).status, "pending");
+});
+
+test("Codex PR253-r5 (design note 6(a)): with the app clock behind the archive, an early ask expires nothing and raises no card", async () => {
+  const s = setup();
+  // A pending card dated by the app clock at T0, from an earlier archive; then a Restore and an Archive dated after the
+  // app clock (the clock has since moved back): the ask could only raise a card dated before this archive.
+  const legacy = await s.approvals.raiseCard(purgeCard({ id: P, slug: "acme" }, {}));
+  const archivedAt = new Date(T0 + DAY);
+  Object.assign(s.projects.get(P), { archivedAt, purgeAfter: new Date(archivedAt.getTime() + 30 * DAY) });
+  let locked = 0;
+  s.hooks.beforeLockedRaise = async () => { locked++; };
+  assert.deepEqual(await s.job.askPurge(P), { ok: false, code: "clock-behind-archive" });
+  assert.equal(locked, 0, "refused before the locked raise");
+  assert.deepEqual((await s.purgeCards()).map((c) => [c.id, c.status]), [[legacy.id, "pending"]], "nothing expired, nothing raised");
+  // The guarded raise refuses the same case under the lock, before its stale-twin expiry: nothing is written.
+  const audits = s.store.audit.length;
+  const r = await s.approvals.raiseGuardedCard(purgeCard({ id: P, slug: "acme" }, {}), { projectId: P, archivedAt, due: false });
+  assert.deepEqual(r, { refused: "clock-behind-archive" });
+  assert.equal(s.store.cards.get(legacy.id).status, "pending");
+  assert.equal(s.store.cards.size, 1);
+  assert.equal(s.store.audit.length, audits, "no audit row");
+  // Once the app clock reaches the archive, the ask expires the earlier card and raises one dated in this archive.
+  s.advance(DAY + 1000);
+  const ok = await s.job.askPurge(P);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.raised, true);
+  assert.equal(s.store.cards.get(legacy.id).status, "expired");
+  assert.ok(s.store.cards.get(ok.approvalId).createdAt.getTime() >= archivedAt.getTime());
+});
+
+test("Codex PR254-r1 (design note 6(a)): a clock that moves behind the archive during the ask's awaits leaves the earlier card pending", async () => {
+  const s = setup();
+  const legacy = await s.approvals.raiseCard(purgeCard({ id: P, slug: "acme" }, {})); // dated T0, an earlier archive's card
+  const archivedAt = new Date(T0 + DAY);
+  Object.assign(s.projects.get(P), { archivedAt, purgeAfter: new Date(archivedAt.getTime() + 30 * DAY) });
+  s.advance(DAY + 1000); // the ask's own clock check passes
+  const counts = s.job["d"].activeCounts;
+  s.job["d"].activeCounts = async (id) => { s.advance(-2000); return counts(id); }; // then the clock moves back
+  assert.deepEqual(await s.job.askPurge(P), { ok: false, code: "clock-behind-archive" });
+  assert.deepEqual((await s.purgeCards()).map((c) => [c.id, c.status]), [[legacy.id, "pending"]], "the refusal expired nothing");
+  // With the clock past the archive again, the guarded raise expires it and raises this archive's card in one step.
+  s.advance(5000);
+  const ok = await s.job.askPurge(P);
+  assert.equal(ok.raised, true);
+  assert.equal(s.store.cards.get(legacy.id).status, "expired");
 });
