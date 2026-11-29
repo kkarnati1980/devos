@@ -11,6 +11,7 @@
 // Pure: every dependency is injected; runtime.ts wires Prisma, the approvals core and @devos/teardown.
 
 import type { PurgeBlockers } from "./approvals.js";
+import { REPLACEABLE_REASON_MAX } from "./approvals.js";
 
 export const PURGE_ACTION = "teardown.purge";
 /** Not a purge action (isPurgeAction would make it gate 5): a report card only. */
@@ -215,13 +216,19 @@ const STOP_WORDS: Record<string, string> = {
 export function purgeStoppedCard(p: { id: string; slug: string }, code: string, counts: Record<string, number>) {
   const slug = safeSlug(p.slug);
   const why = STOP_WORDS[code] ?? "it stopped with an error it cannot retry";
+  const head = `Deleting project ${slug} stopped: ${why}. The project stays archived. `;
+  let reason = `${head}Still recorded (by provider): ${countsText(counts)}.`;
+  // M2.5-b5c (Codex PR261-r2): the report is raised with `replacePending`, which takes a reason short enough for the
+  // replacement note to fit whole; with very many providers the counts are summed instead (fixed words, numbers only).
+  if (reason.length > REPLACEABLE_REASON_MAX) {
+    const vals = Object.keys(counts).filter((p) => PROVIDER.test(p) && Number.isInteger(counts[p]) && (counts[p] ?? 0) > 0).map((p) => counts[p] as number);
+    reason = `${head}Still recorded: ${vals.reduce((a, b) => a + b, 0)} resources at ${vals.length} providers (the teardown report lists them).`;
+  }
   return {
     gate: "decision" as const,
     action: PURGE_STOPPED_ACTION,
     target: target(p.id),
-    reason:
-      `Deleting project ${slug} stopped: ${why}. The project stays archived. ` +
-      `Still recorded (by provider): ${countsText(counts)}.`,
+    reason,
     consequence:
       `Nothing more is deleted until you approve a new purge card for ${slug}. ` +
       `Ask Claude to look at the project's teardown report and fix the cause first. Approving or rejecting this card changes nothing.`,

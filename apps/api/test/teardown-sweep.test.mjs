@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { MemoryPolicyStore, PolicyEngine } from "@devos/policy";
 import { TeardownError } from "@devos/teardown";
 import { KkSessionRegistry } from "../dist/auth.js";
-import { Approvals, MemoryApprovalStore, MEMORY_ARCHIVE_RETIRED_BY, parseCard, replacedReason, sameReport, REASON_MAX } from "../dist/approvals.js";
+import { Approvals, MemoryApprovalStore, MEMORY_ARCHIVE_RETIRED_BY, parseCard, replacedReason, sameReport, REASON_MAX, REPLACEABLE_REASON_MAX } from "../dist/approvals.js";
 import {
   TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, istClock, withLimit, PurgeTimeout,
   PURGE_ACTION, PURGE_STOPPED_ACTION, KEEP_ARCHIVED_MS, PURGE_TIME_LIMIT_MS, ARCHIVE_RETIRED_BY, STOP_REPLACED_REASON,
@@ -1332,6 +1332,30 @@ test("M2.5-b5c decision 3: a report delivered again with the same text is the op
   assert.equal(s.store.cards.get(c.id).status, "expired");
 });
 
+test("Codex PR261-r1/r2: a replacement's reason is never cut; a retry matches exactly, and a change anywhere is a new report", async () => {
+  const s = setup();
+  const p = s.projects.get(P);
+  const guard = { projectId: P, archivedAt: p.archivedAt, due: false, replacePending: STOP_REPLACED_REASON };
+  const card = (r) => ({ ...purgeStoppedCard(p, "leftover", {}), reason: r });
+  const max = REPLACEABLE_REASON_MAX;
+  const a = await s.approvals.raiseGuardedCard(card("a".repeat(max)), guard);
+  const b = await s.approvals.raiseGuardedCard(card("b".repeat(max)), guard);
+  assert.notEqual(b.id, a.id);
+  assert.ok(b.reason.startsWith("b".repeat(max)) && b.reason.length <= REASON_MAX, "whole, never cut");
+  assert.equal((await s.approvals.raiseGuardedCard(card("b".repeat(max)), guard)).id, b.id, "the same report retried");
+  // r2: a change only at the end is a different report and replaces it.
+  const c = await s.approvals.raiseGuardedCard(card("b".repeat(max - 1) + "c"), guard);
+  assert.notEqual(c.id, b.id);
+  assert.equal((await stopCards(s, "pending")).length, 1);
+  // A reason too long for the note to fit whole is refused, never cut.
+  await assert.rejects(s.approvals.raiseGuardedCard(card("d".repeat(max + 1)), guard), /invalid-input/);
+  // The stop card itself always fits: with very many providers the counts are summed.
+  const many = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`provider_${String(i).padStart(30, "0")}`, 2]));
+  const big = purgeStoppedCard(p, "leftover", many);
+  assert.ok(big.reason.length <= max);
+  assert.match(big.reason, /Still recorded: 120 resources at 60 providers \(the teardown report lists them\)\.$/);
+});
+
 test("M2.5-b5c decision 4: replacePending is for report cards only, with a valid reason; the note stays within REASON_MAX", async () => {
   const s = setup();
   const p = s.projects.get(P);
@@ -1343,15 +1367,18 @@ test("M2.5-b5c decision 4: replacePending is for report cards only, with a valid
   await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), { ...base, replacePending: "a\nb" }), /invalid-input/);
   await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), { ...base, replacePending: STOP_REPLACED_REASON, blockers: {} }), /invalid-input/);
   const ids = ["a", "b", "c", "d"].map((x) => `${x.repeat(8)}-2222-4333-8444-555555555555`);
-  const long = replacedReason("x".repeat(REASON_MAX), ids);
-  assert.equal(long.length, REASON_MAX);
+  const long = replacedReason("x".repeat(REPLACEABLE_REASON_MAX), ids);
+  assert.ok(long.length <= REASON_MAX && long.startsWith("x".repeat(REPLACEABLE_REASON_MAX)));
   assert.ok(long.endsWith(`reports ${ids.slice(0, 3).join(", ")}, and more, now closed.`));
   assert.equal(replacedReason("Stopped.", [ids[0]]), `Stopped. It replaces the earlier report ${ids[0]}, now closed.`);
   // Codex PR261-r1: a replacement whose reason was cut to fit is still the same report when retried with the same input.
   const twin = { reason: long, consequence: null, createdAt: new Date(T0) };
-  assert.equal(sameReport(twin, { reason: "x".repeat(REASON_MAX), consequence: null }, new Date(T0 - 1)), true);
-  assert.equal(sameReport(twin, { reason: "y" + "x".repeat(REASON_MAX - 1), consequence: null }, new Date(T0 - 1)), false);
-  assert.equal(sameReport(twin, { reason: "x".repeat(REASON_MAX), consequence: null }, new Date(T0 + 1)), false, "an earlier archive's twin");
+  const x = "x".repeat(REPLACEABLE_REASON_MAX);
+  assert.equal(sameReport(twin, { reason: x, consequence: null }, new Date(T0 - 1)), true);
+  assert.equal(sameReport(twin, { reason: "y" + x.slice(1), consequence: null }, new Date(T0 - 1)), false);
+  assert.equal(sameReport(twin, { reason: x.slice(1) + "y", consequence: null }, new Date(T0 - 1)), false, "a change at the end (Codex PR261-r2)");
+  assert.equal(sameReport(twin, { reason: x.slice(0, -1), consequence: null }, new Date(T0 - 1)), false, "a prefix is not the report");
+  assert.equal(sameReport(twin, { reason: x, consequence: null }, new Date(T0 + 1)), false, "an earlier archive's twin");
 });
 
 test("M2.5-b5c decision 5: a refusal that is not about the archive keeps the report owed for the next tick", async () => {

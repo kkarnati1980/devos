@@ -352,7 +352,7 @@ export class Approvals {
     let replace: string | undefined;
     if (guard.replacePending !== undefined) {
       const why = text(guard.replacePending, EXPIRE_REASON_MAX, false);
-      if (!why || isPurgeAction(card.action) || card.gate === "purge" || guard.bindCycle !== undefined || guard.reuseSince !== undefined || guard.blockers !== undefined) throw new ApprovalError("invalid-input");
+      if (!why || card.reason.length > REPLACEABLE_REASON_MAX || isPurgeAction(card.action) || card.gate === "purge" || guard.bindCycle !== undefined || guard.reuseSince !== undefined || guard.blockers !== undefined) throw new ApprovalError("invalid-input");
       if (looksSecret(why)) throw new ApprovalError("card-contains-secret");
       replace = why;
     }
@@ -625,29 +625,34 @@ export interface RaiseGuard {
 
 /** M2.5-b5c: the fixed words a replacement report adds; only card ids go in. */
 export const REPLACES_NOTE = " It replaces the earlier report";
+/** The longest note `replacedReason` adds (3 ids and "and more"), with room to spare. */
+export const REPLACE_NOTE_MAX = 200;
+/**
+ * Codex PR261-r2 (design note: identity is never decided on cut text): a report raised with `replacePending` may have a
+ * reason of at most this length, so the note always fits whole and the reason is never cut.
+ */
+export const REPLACEABLE_REASON_MAX = REASON_MAX - REPLACE_NOTE_MAX;
+const UUID_TEXT = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const NOTE_RE = new RegExp(`^${REPLACES_NOTE}s? ${UUID_TEXT}(, ${UUID_TEXT}){0,2}(, and more)?, now closed\\.$`);
 
-/** M2.5-b5c: the replacement's reason names the cards it replaces (at most 3 ids), cut to stay within `REASON_MAX`. */
+/** M2.5-b5c: the replacement's reason is the new reason, whole, followed by a note naming the replaced cards (at most 3 ids). */
 export function replacedReason(reason: string, ids: readonly string[]): string {
   const shown = ids.slice(0, 3).join(", ") + (ids.length > 3 ? ", and more" : "");
-  const note = `${REPLACES_NOTE}${ids.length > 1 ? "s" : ""} ${shown}, now closed.`;
-  return reason.slice(0, Math.max(0, REASON_MAX - note.length)) + note;
+  return `${reason}${REPLACES_NOTE}${ids.length > 1 ? "s" : ""} ${shown}, now closed.`;
 }
 
 /**
- * M2.5-b5c: a pending twin is the same report when its consequence matches and its reason is the new reason, or the new
- * reason followed by a replacement note (a delivery retried after an error that had in fact committed).
+ * M2.5-b5c: a pending twin is the same report when it was raised in the current archive, its consequence matches, and its
+ * reason is exactly the new reason, or exactly the new reason followed by one whole replacement note (a delivery retried
+ * after an error that had in fact committed). The reason is never cut (`REPLACEABLE_REASON_MAX`), so any change in it,
+ * anywhere, makes a different report.
  */
 export function sameReport(twin: { reason: string; consequence: string | null; createdAt: Date }, input: CardInput, archivedAt: Date | null): boolean {
   // Pre-review low 1: a twin raised before the current archive is an earlier archive's report, never this one.
   if (!(archivedAt instanceof Date) || twin.createdAt.getTime() < archivedAt.getTime()) return false;
   if ((twin.consequence ?? null) !== (input.consequence ?? null)) return false;
   if (twin.reason === input.reason) return true;
-  // Codex PR261-r1: the replacement note is always whole at the end, while `replacedReason` may have cut the reason in
-  // front of it, so the twin is rebuilt from the new reason with the twin's own note and compared exactly.
-  const at = twin.reason.lastIndexOf(REPLACES_NOTE);
-  if (at < 0 || !twin.reason.endsWith(", now closed.")) return false;
-  const note = twin.reason.slice(at);
-  return input.reason.slice(0, Math.max(0, REASON_MAX - note.length)) + note === twin.reason;
+  return twin.reason.startsWith(input.reason) && NOTE_RE.test(twin.reason.slice(input.reason.length));
 }
 
 /** Design note 3: what the guarded raise checks before it inserts a purge card (`RaiseGuard.blockers`). */
