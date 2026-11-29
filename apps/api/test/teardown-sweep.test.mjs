@@ -616,6 +616,23 @@ test("wiring: buildTeardownSweep is off, with a code, without its modules, the v
   assert.ok("off" in off && typeof off.off === "string");
 });
 
+test("M2.5-b5c pre-review low 3: the runtime wiring passes replacePending (and the archive) through to the guarded raise", async () => {
+  const seen = [];
+  class Store { project() { return null; } activeResources() { return []; } }
+  const job = buildTeardownSweep({
+    mod: { GitHubClient: class {}, CoolifyClient: class {} }, td: { PrismaTeardownStore: Store }, db: { $transaction: async (fn) => fn({}) }, databaseUrl: "postgresql://x",
+    vault: { reveal: async () => null }, policy: { decide: async () => ({ enforcedOutcome: "deny" }) },
+    cards: { list: async () => [], raise: async () => ({}), raiseLocked: async (card, g) => { seen.push(g); return { refused: "test" }; }, expire: async () => [] },
+    env: { DEVOS_GITHUB_OWNER: "acme", DEVOS_COOLIFY_URL: "https://coolify.example.com", DEVOS_COOLIFY_SERVER_UUID: "srv-1", DEVOS_TAILNET_IP: "100.64.0.7", GIT_SHA: "a".repeat(40) }, timeoutMs: 1000, log: () => {},
+  });
+  assert.ok(!("off" in job), JSON.stringify(job.off));
+  const archivedAt = new Date(T0);
+  await job.d.raiseLocked(purgeStoppedCard({ id: P, slug: "acme" }, "leftover", {}), { archivedAt, due: false, replacePending: STOP_REPLACED_REASON });
+  assert.deepEqual(seen.pop(), { projectId: P, archivedAt, due: false, replacePending: STOP_REPLACED_REASON });
+  await job.d.raiseLocked(purgeCard({ id: P, slug: "acme" }, {}), { archivedAt, due: true });
+  assert.deepEqual(seen.pop(), { projectId: P, archivedAt, due: true }, "a purge card never carries it");
+});
+
 test("pre-review 6: the production queries: an unspent grant only, and Keep archived is conditional and audited", async () => {
   const seen = [];
   const tx = {
@@ -1305,6 +1322,14 @@ test("M2.5-b5c decision 3: a report delivered again with the same text is the op
   assert.equal(d.id, c.id);
   assert.equal((await stopCards(s)).length, 2);
   assert.equal((await stopCards(s, "pending")).length, 1);
+  // Pre-review low 1: the same text from an earlier archive is replaced, never handed back as this archive's report.
+  s.advance(DAY);
+  p.archivedAt = new Date(s.now() - 60_000);
+  p.purgeAfter = new Date(s.now() + 29 * DAY);
+  const e = await s.approvals.raiseGuardedCard(purgeStoppedCard(p, "scan-error", { github: 1 }), { ...guard, archivedAt: p.archivedAt });
+  assert.notEqual(e.id, c.id);
+  assert.ok(e.reason.endsWith(` It replaces the earlier report ${c.id}, now closed.`));
+  assert.equal(s.store.cards.get(c.id).status, "expired");
 });
 
 test("M2.5-b5c decision 4: replacePending is for report cards only, with a valid reason; the note stays within REASON_MAX", async () => {
@@ -1312,6 +1337,8 @@ test("M2.5-b5c decision 4: replacePending is for report cards only, with a valid
   const p = s.projects.get(P);
   const base = { projectId: P, archivedAt: p.archivedAt, due: false };
   await assert.rejects(s.approvals.raiseGuardedCard(purgeCard(p, {}), { ...base, replacePending: STOP_REPLACED_REASON }), /invalid-input/);
+  // Pre-review low 2: no gate-5 purge action either (any `isPurgeAction`, e.g. a probe purge).
+  await assert.rejects(s.approvals.raiseGuardedCard({ ...purgeStoppedCard(p, "leftover", {}), action: "provision.probe.purge" }, { ...base, replacePending: STOP_REPLACED_REASON }), /invalid-input/);
   await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), { ...base, replacePending: "" }), /invalid-input/);
   await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), { ...base, replacePending: "a\nb" }), /invalid-input/);
   await assert.rejects(s.approvals.raiseGuardedCard(purgeStoppedCard(p, "leftover", {}), { ...base, replacePending: STOP_REPLACED_REASON, blockers: {} }), /invalid-input/);

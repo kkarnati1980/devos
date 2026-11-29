@@ -352,7 +352,7 @@ export class Approvals {
     let replace: string | undefined;
     if (guard.replacePending !== undefined) {
       const why = text(guard.replacePending, EXPIRE_REASON_MAX, false);
-      if (!why || card.action === "teardown.purge" || guard.bindCycle !== undefined || guard.reuseSince !== undefined || guard.blockers !== undefined) throw new ApprovalError("invalid-input");
+      if (!why || isPurgeAction(card.action) || card.gate === "purge" || guard.bindCycle !== undefined || guard.reuseSince !== undefined || guard.blockers !== undefined) throw new ApprovalError("invalid-input");
       if (looksSecret(why)) throw new ApprovalError("card-contains-secret");
       replace = why;
     }
@@ -637,7 +637,9 @@ export function replacedReason(reason: string, ids: readonly string[]): string {
  * M2.5-b5c: a pending twin is the same report when its consequence matches and its reason is the new reason, or the new
  * reason followed by a replacement note (a delivery retried after an error that had in fact committed).
  */
-export function sameReport(twin: { reason: string; consequence: string | null }, input: CardInput): boolean {
+export function sameReport(twin: { reason: string; consequence: string | null; createdAt: Date }, input: CardInput, archivedAt: Date | null): boolean {
+  // Pre-review low 1: a twin raised before the current archive is an earlier archive's report, never this one.
+  if (!(archivedAt instanceof Date) || twin.createdAt.getTime() < archivedAt.getTime()) return false;
   if ((twin.consequence ?? null) !== (input.consequence ?? null)) return false;
   return twin.reason === input.reason || twin.reason.startsWith(input.reason + REPLACES_NOTE);
 }
@@ -998,7 +1000,7 @@ export class MemoryApprovalStore implements ApprovalStore {
         const twins = [...this.cards.values()]
           .filter((c) => c.status === "pending" && c.projectId === (input.projectId ?? null) && c.gate === input.gate && c.action === input.action && c.target === input.target)
           .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-        const same = twins.find((c) => sameReport(c, input));
+        const same = twins.find((c) => sameReport(c, input, archivedAt));
         if (same) return { card: { ...same }, created: false };
         if (twins.length) {
           const ids = twins.map((c) => c.id);
@@ -1341,12 +1343,12 @@ export class PrismaApprovalStore implements ApprovalStore {
       // card commit together or not at all. The same report (a retried delivery) is returned, never doubled.
       if (guard.replacePending) {
         await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${raiseKey(input)}))) AS l`;
-        const twins: { id: string; reason: string; consequence: string | null }[] = await tx.$queryRaw`
-          SELECT id::text AS id, reason, consequence FROM approval
+        const twins: { id: string; reason: string; consequence: string | null; createdAt: Date }[] = await tx.$queryRaw`
+          SELECT id::text AS id, reason, consequence, created_at AS "createdAt" FROM approval
           WHERE status = 'pending' AND project_id IS NOT DISTINCT FROM ${input.projectId ?? null}::uuid AND gate = ${input.gate}::gate
             AND action = ${input.action} AND target = ${input.target}
           ORDER BY id FOR UPDATE`;
-        const same = twins.find((t) => sameReport(t, input));
+        const same = twins.find((t) => sameReport(t, input, row.archivedAt));
         if (same) {
           const c = await tx.approval.findUnique({ where: { id: same.id } });
           if (c) return { card: toCard(c), created: false };
