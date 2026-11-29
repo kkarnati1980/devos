@@ -66,8 +66,8 @@ test("refusals write nothing: not archived, another archive, not yet due, missin
   assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(rearchived, {}), { projectId: rearchived.id, archivedAt, due: true }), { refused: "archive-changed" });
   const kept = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 30 * DAY) });
   assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(kept, {}), { projectId: kept.id, archivedAt, due: true }), { refused: "not-due" });
-  // The early ask (due: false) on the same row raises.
-  assert.equal(typeof (await approvals.raiseGuardedCard(purgeCard(kept, {}), { projectId: kept.id, archivedAt, due: false })).id, "string");
+  // The early ask (due: false) on the same row raises (on the live clock: design note 6(a) refuses the 2001 one).
+  assert.equal(typeof (await liveApprovals.raiseGuardedCard(purgeCard(kept, {}), { projectId: kept.id, archivedAt, due: false })).id, "string");
   for (const p of [building, rearchived]) assert.equal((await cardsOf(p.id)).length, 0, p.slug);
   const ghost = { id: "99999999-2222-4333-8444-555555555555", slug: "ghost" };
   assert.deepEqual(await approvals.raiseGuardedCard(purgeCard(ghost, {}), { projectId: ghost.id, archivedAt, due: false }), { refused: "project-not-found" });
@@ -148,14 +148,17 @@ test("Codex PR242-r7: the raise's row lock does not block a foreign-key check (F
 test("DEVOS-254 decision 34: with reuseSince, an approved card raised in the window is returned under the lock, never doubled", async () => {
   const archivedAt = new Date(Date.now() - 2 * DAY);
   const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
-  const since = new Date(APP_NOW - 60_000);
+  // A pinned app clock in this archive (design note 6(a): a clock behind the archive raises and reuses nothing).
+  const T = Date.now();
+  const pinned = new Approvals({ store: new PrismaApprovalStore(db, 5000), grants: null, notifier: null, verifyKkSession: () => false, now: () => T });
+  const since = new Date(T - 60_000);
   // KK's earlier ask, already approved (a purge card needs its confirmation hash), inside the window.
-  const asked = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "asked", status: "approved", decidedAt: new Date(), decidedBy: "kk", confirmationHash: "h", createdAt: new Date(APP_NOW) } });
-  const got = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, reuseSince: since });
+  const asked = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "asked", status: "approved", decidedAt: new Date(), decidedBy: "kk", confirmationHash: "h", createdAt: new Date(T) } });
+  const got = await pinned.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, reuseSince: since });
   assert.equal(got.id, asked.id);
   assert.equal((await cardsOf(p.id)).length, 1, "no second card");
   // Outside the window the approved card is not reused: a new pending card is raised, as every other caller gets.
-  const fresh = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, reuseSince: new Date(APP_NOW + 1) });
+  const fresh = await pinned.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, reuseSince: new Date(T + 1) });
   assert.notEqual(fresh.id, asked.id);
   assert.equal((await cardsOf(p.id)).length, 2);
 });
@@ -195,9 +198,10 @@ test("M2.5-b5e decision 21: a reuse is bound in the raise's transaction, only fo
   const { bindProbeCycleCard, probeCycleCard } = await import("../dist/provision-probe-purge.js");
   const archivedAt = new Date(Date.now() - 2 * DAY);
   const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
-  // An early ask in this archive (dated by the 2001 app clock, so before archived_at): a reuse of it is not bound.
+  // A card dated before archived_at (once an early ask under the 2001 app clock; design note 6(a) now refuses that raise,
+  // so it is written directly): a reuse of it is not bound.
   const now = liveApprovals;
-  const old = await approvals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+  const old = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "before the archive", createdAt: new Date(APP_NOW) } });
   // Without a cycle, decision 34's window is unchanged and reaches the earlier card.
   assert.equal((await now.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false, reuseSince: new Date(0) })).id, old.id, "decision 34 reuse");
   // Codex PR245-r1: a cycle raise never reuses an unbound card from before the current archive (here expired, as the
