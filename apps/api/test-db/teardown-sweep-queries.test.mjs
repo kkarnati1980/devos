@@ -94,6 +94,16 @@ test("design note 8: grantUsed is true for a used grant whatever its expiry or r
   assert.equal(await q.grantUsed("99999999-0000-4000-8000-000000000000"), false, "unknown id");
 });
 
+test("design note 11 (Codex PR265-r2): grantMaxUses reads the grant's issued use count; null for an unknown id", async () => {
+  const p = await mk({ stage: "archived", archivedAt: new Date(), purgeAfter: new Date() });
+  const c = await card(p.id);
+  const one = await grant(c.id, p.id, { maxUses: 1 });
+  const legacy = await grant(c.id, p.id, { maxUses: 3 });
+  assert.equal(await q.grantMaxUses(one.id), 1);
+  assert.equal(await q.grantMaxUses(legacy.id), 3);
+  assert.equal(await q.grantMaxUses("99999999-0000-4000-8000-000000000000"), null);
+});
+
 test("keepArchived: moves purge_after only from the expected value, once, with one audit row; a stale value or a restored project changes nothing", async () => {
   const from = new Date(Date.UTC(2030, 5, 1));
   const to = new Date(from.getTime() + 30 * DAY);

@@ -54,7 +54,7 @@ function setup({ purgeImpl, purgeTimeoutMs, mode = "enforce", rules = [purgeRule
   const purge = async (projectId, grantId, cardCreatedAt) => {
     calls.purge.push({ projectId, grantId });
     // The real purge checks `teardown.purge` once before any provider call (M2.5-a1), with the production authorizer.
-    const d = await purgeCardAuthorizer(engine, projectId, grantId, cardCreatedAt, async () => projects.get(projectId)?.archivedAt ?? null)("teardown.purge", `project:${projectId}`);
+    const d = await purgeCardAuthorizer(engine, projectId, grantId, cardCreatedAt, async () => projects.get(projectId)?.archivedAt ?? null, async () => [...policyStore.grants].find((g) => g.id === grantId)?.maxUses ?? null)("teardown.purge", `project:${projectId}`);
     if (d !== "allow") throw new TeardownError("approval_required", false, "approval needed");
     calls.providerCalls++;
     if (purgeImpl) return purgeImpl(projectId);
@@ -721,7 +721,7 @@ test("pre-review r2 1: observe mode or an allow rule never purges un-gated; one 
 test("pre-review r2 2: the authorizer refuses a card older than archived_at, re-read when the purge asks", async () => {
   const s = setup();
   let archivedAt = new Date(T0);
-  const auth = purgeCardAuthorizer(s.engine, P, "00000000-0000-4000-8000-0000000000ff", new Date(T0 - 1), async () => archivedAt);
+  const auth = purgeCardAuthorizer(s.engine, P, "00000000-0000-4000-8000-0000000000ff", new Date(T0 - 1), async () => archivedAt, async () => 1);
   assert.equal(await auth("teardown.purge", `project:${P}`), "deny");
   assert.equal(await auth("teardown.archive", `project:${P}`), "deny");
   archivedAt = null;
@@ -1817,7 +1817,7 @@ test("design note 8 relies on this (b5c-2 pre-review low): the purge's policy ch
   const grantId = await s.job.d.unspentGrant(c.id, new Date(s.now()));
   const grant = () => [...s.policyStore.grants].find((g) => g.id === grantId);
   assert.equal(grant().maxUses, 1, "a purge approval grants one use");
-  const auth = purgeCardAuthorizer(s.engine, P, grantId, c.createdAt, async () => s.projects.get(P).archivedAt);
+  const auth = purgeCardAuthorizer(s.engine, P, grantId, c.createdAt, async () => s.projects.get(P).archivedAt, async () => grant().maxUses);
   assert.equal(await auth("teardown.purge", `project:${P}`), "allow", "the winning run spends the grant");
   assert.equal(grant().uses, 1);
   assert.equal(await auth("teardown.purge", `project:${P}`), "require_approval", "the losing run is refused");
@@ -1833,8 +1833,28 @@ test("design note 11 (Codex PR265-r1): a purge approval's grant has one use what
   const grant = () => [...s.policyStore.grants].find((g) => g.id === grantId);
   assert.equal(grant().maxUses, 1);
   // Two processes selected the grant before either used it; the project lock runs them one after the other.
-  const auth = purgeCardAuthorizer(s.engine, P, grantId, c.createdAt, async () => s.projects.get(P).archivedAt);
+  const auth = purgeCardAuthorizer(s.engine, P, grantId, c.createdAt, async () => s.projects.get(P).archivedAt, async () => grant().maxUses);
   assert.equal(await auth("teardown.purge", `project:${P}`), "allow");
   assert.equal(await auth("teardown.purge", `project:${P}`), "require_approval", "the second run deletes nothing");
   assert.equal(grant().uses, 1);
+});
+
+test("design note 11 (Codex PR265-r2): a multi-use purge grant issued before the cap is never used for a purge; the run is refused before any provider call and spends nothing", async () => {
+  const s = setup();
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await approve(s, c.id);
+  const grantId = await s.job.d.unspentGrant(c.id, new Date(s.now()));
+  const grant = () => [...s.policyStore.grants].find((g) => g.id === grantId);
+  grant().maxUses = 3; // as issued before design note 11
+  s.advance(5 * 60_000);
+  await s.job.tick();
+  assert.equal(s.calls.purge.length, 1, "the run starts");
+  assert.equal(s.calls.providerCalls, 0, "refused at the check: nothing deleted");
+  assert.equal(grant().uses, 0, "the refusal spends nothing");
+  assert.equal(s.projects.get(P).stage, "archived");
+  // Its owner reads an unused grant, so KK gets the "approval no longer valid" report and can ask again.
+  const open = await stopCards(s, "pending");
+  assert.equal(open.length, 1);
+  assert.match(open[0].reason, /no longer valid/);
 });
