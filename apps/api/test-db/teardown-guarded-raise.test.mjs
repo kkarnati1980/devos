@@ -470,96 +470,132 @@ test("β3, b5b-2 decision 7: a plain raise of a project purge card is dated by t
 });
 
 // M2.5-b5b-2 (carried from b5b-1): AT10's proof against real `main`-chain receipts. Each receipt passes the ledger's
-// own chain trigger (the next `seq`, `prev_hash` the previous receipt's hash); the head is read in the statement's
-// snapshot, so this relies on this job's files running one at a time (`--test-concurrency=1`) with nothing else
-// appending. The receipts carry a test HMAC, so this job's database (a throwaway CI service, never a real ledger) no
-// longer verifies as a chain afterwards; no api test-db file verifies it. The proof reads only `seq`, the outcome, the
-// request type and the grant's card.
-test("M2.5-b5b-2: the AT10 proof on real main-chain receipts: the card's own grant after the raise passes; another grant after the raise fails; one before the raise is not counted", async () => {
+// own chain trigger (the next `seq`, `prev_hash` the previous receipt's hash, under the trigger's `main` chain lock).
+// M2.5-b5d-3 part 4 (b5b-2a-1a pre-review low 1): the ledger is append-only, so the whole test runs in one interactive
+// transaction that it rolls back. The store and `probeCardOutcome` get a client whose `$transaction` runs on that
+// transaction, so every write and read here is inside it, and the test leaves no receipt for any file run before or
+// after it (checked against the `main` head at the end). The proof reads only `seq`, the outcome, the request type and
+// the grant's card.
+const ROLLBACK = Symbol("rollback");
+const onTx = (tx) => new Proxy(tx, { get: (t, k) => (k === "$transaction" ? (fn) => fn(tx) : typeof k === "string" && k.startsWith("$") && typeof t[k] === "function" ? t[k].bind(t) : t[k]) });
+test("M2.5-b5b-2: the AT10 proof on real main-chain receipts: the card's own grant after the raise passes; another grant after the raise fails; one before the raise is not counted; the receipts are rolled back", async () => {
   const { probeCardOutcome } = await import("../dist/provision-probe-purge.js");
-  const hex = () => randomBytes(32).toString("hex");
-  const receipt = async (projectId, grantId) => db.$executeRawUnsafe(
-    `INSERT INTO policy_decision (chain, seq, project_id, identity, action, outcome, enforced_outcome, matched_rule_ids, approval_grant_id, bundle_hash, hash, prev_hash, hmac)
-       SELECT 'main', coalesce(max(seq), 0) + 1, $1::uuid, '{"kind":"system"}'::jsonb, '{"request":{"type":"teardown.purge"}}'::jsonb,
-              'allow', 'allow', '{}', $2::uuid, 'test', $3,
-              (SELECT hash FROM policy_decision WHERE chain = 'main' ORDER BY seq DESC LIMIT 1), 'test'
-         FROM policy_decision WHERE chain = 'main'`, projectId, grantId, hex());
-  const grant = (projectId, approvalId) => db.approvalGrant.create({ data: { approvalId, projectId, scopeAction: "teardown.purge", issuedBy: "kk:test", expiresAt: new Date(Date.now() + DAY) } });
-  const archivedAt = new Date(Date.now() - 2 * DAY);
-  const setUp = () => mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
-  // KK approves the card; its grant is the one the sweep's purge runs under.
-  const approve = async (p, c) => {
-    await db.approval.update({ where: { id: c.id }, data: { status: "approved", decidedAt: new Date(), decidedBy: "kk", confirmationHash: "h" } });
-    return grant(p.id, c.id);
-  };
-  const purged = (p) => db.project.update({ where: { id: p.id }, data: { stage: "purged" } });
+  const head = async () => Number((await db.$queryRaw`SELECT coalesce(max(seq), 0)::int AS s FROM policy_decision WHERE chain = 'main'`)[0].s);
+  const headBefore = await head();
+  let ran = false;
+  const out = await db.$transaction(async (tx) => {
+    const db = onTx(tx);
+    const liveApprovals = new Approvals({ store: new PrismaApprovalStore(db, 5000), grants: null, notifier: null, verifyKkSession: () => false, now: () => Date.now() });
+    const mk = async (data) => {
+      const slug = `m25b5a-${randomBytes(4).toString("hex")}`;
+      return db.project.create({ data: { slug, name: `Project ${slug}`, ...data } });
+    };
+    const hex = () => randomBytes(32).toString("hex");
+    // `ts` (optional): the receipt's app-clock time; by default the database clock at the insert (`clock_timestamp()`, not
+    // the transaction's start `now()`), so cases 1–5 keep receipts dated after their raise.
+    const receipt = async (projectId, grantId, ts) => db.$executeRawUnsafe(
+      `INSERT INTO policy_decision (chain, seq, project_id, identity, action, outcome, enforced_outcome, matched_rule_ids, approval_grant_id, bundle_hash, hash, prev_hash, hmac, ts)
+         SELECT 'main', coalesce(max(seq), 0) + 1, $1::uuid, '{"kind":"system"}'::jsonb, '{"request":{"type":"teardown.purge"}}'::jsonb,
+                'allow', 'allow', '{}', $2::uuid, 'test', $3,
+                (SELECT hash FROM policy_decision WHERE chain = 'main' ORDER BY seq DESC LIMIT 1), 'test', coalesce($4::timestamptz, clock_timestamp())
+           FROM policy_decision WHERE chain = 'main'`, projectId, grantId, hex(), ts ?? null);
+    const grant = (projectId, approvalId) => db.approvalGrant.create({ data: { approvalId, projectId, scopeAction: "teardown.purge", issuedBy: "kk:test", expiresAt: new Date(Date.now() + DAY) } });
+    const archivedAt = new Date(Date.now() - 2 * DAY);
+    const setUp = () => mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
+    // KK approves the card; its grant is the one the sweep's purge runs under.
+    const approve = async (p, c) => {
+      await db.approval.update({ where: { id: c.id }, data: { status: "approved", decidedAt: new Date(), decidedBy: "kk", confirmationHash: "h" } });
+      return grant(p.id, c.id);
+    };
+    const purged = (p) => db.project.update({ where: { id: p.id }, data: { stage: "purged" } });
 
-  // 1. The card's own grant after the raise: proven.
-  let p = await setUp();
-  const other = await grant(p.id, null);
-  await receipt(p.id, other.id); // before the raise: not in the window
-  let c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
-  let g = await approve(p, c);
-  await receipt(p.id, g.id);
-  await purged(p);
-  let o = await probeCardOutcome(db, p.id, c.id, 5000);
-  assert.deepEqual([o.card, o.byCard], ["approved", true], "only the receipt after seqAtRaise counts, and it ran under the card's grant");
-
-  // 2. (Codex PR246-r5) another grant's purge between the raise and the sweep's receipt fails the proof.
-  p = await setUp();
-  c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
-  const probeGrant = await grant(p.id, null);
-  await receipt(p.id, probeGrant.id);
-  g = await approve(p, c);
-  await receipt(p.id, g.id);
-  await purged(p);
-  o = await probeCardOutcome(db, p.id, c.id, 5000);
-  assert.equal(o.byCard, false, "a purge under any other grant after the raise is never a pass");
-
-  // 3. Only `actor = 'system'` raise records count: a record written by anyone else gives no window, so no proof.
-  p = await setUp();
-  c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
-  g = await approve(p, c);
-  await receipt(p.id, g.id);
-  await purged(p);
-  const rec = await db.auditEvent.findFirst({ where: { projectId: p.id, action: "teardown.purge_card_raise" } });
-  assert.equal(rec.actor, "system");
-  assert.equal((await probeCardOutcome(db, p.id, c.id, 5000)).byCard, true);
-  await db.auditEvent.deleteMany({ where: { projectId: p.id, action: "teardown.purge_card_raise" } });
-  await db.auditEvent.create({ data: { actor: "agent", projectId: p.id, action: "teardown.purge_card_raise", summary: "not the system", details: rec.details } });
-  o = await probeCardOutcome(db, p.id, c.id, 5000);
-  assert.deepEqual([o.byCard, o.raisedAgoMs], [false, null], "a non-system raise record is no record");
-
-  // 4. (Codex PR250-r4) 25 newer approved cards whose grants are spent or revoked never hide the tracked card: the
-  // purge ran under its own older grant, and the proof is one aggregate, with no page of cards.
-  p = await setUp();
-  c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
-  g = await approve(p, c);
-  for (let i = 0; i < 25; i++) {
-    const n = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "newer", status: "approved", decidedAt: new Date(), decidedBy: "kk", confirmationHash: "h", createdAt: new Date(Date.now() + 60_000 + i) } });
-    await db.approvalGrant.create({ data: { approvalId: n.id, projectId: p.id, scopeAction: "teardown.purge", issuedBy: "kk:test", expiresAt: new Date(Date.now() + DAY), ...(i % 2 ? { uses: 1 } : { revokedAt: new Date() }) } });
-  }
-  await receipt(p.id, g.id);
-  await purged(p);
-  o = await probeCardOutcome(db, p.id, c.id, 5000);
-  assert.deepEqual([o.card, o.byCard], ["approved", true], "the receipt names the tracked card's grant, so the proof holds");
-
-  // 5. (1b pre-review low 1) a receipt after the raise under the grant of an ineligible card fails the proof: an approved
-  // purge card raised before the tracked one, a retired one, or another project's.
-  for (const kind of ["earlier", "retired", "other-project"]) {
-    p = await setUp();
-    const q = kind === "other-project" ? await setUp() : p;
-    const bad = await db.approval.create({ data: { projectId: q.id, gate: "purge", action: "teardown.purge", target: `project:${q.id}`, reason: kind, status: "approved", decidedAt: new Date(), decidedBy: "kk", confirmationHash: "h", createdAt: new Date(kind === "earlier" ? Date.now() - 60_000 : Date.now() + 60_000) } });
-    if (kind === "retired") await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.archive_retired_cards", summary: "test", details: { grantsRevoked: 0, cardsExpired: 0, retired: [bad.id] } } });
-    c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
-    g = await approve(p, c);
-    const badGrant = await grant(q.id, bad.id);
+    // 1. The card's own grant after the raise: proven.
+    let p = await setUp();
+    const other = await grant(p.id, null);
+    await receipt(p.id, other.id); // before the raise: not in the window
+    let c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+    let g = await approve(p, c);
     await receipt(p.id, g.id);
-    await receipt(p.id, badGrant.id);
+    await purged(p);
+    let o = await probeCardOutcome(db, p.id, c.id, 5000);
+    assert.deepEqual([o.card, o.byCard], ["approved", true], "only the receipt after seqAtRaise counts, and it ran under the card's grant");
+
+    // 2. (Codex PR246-r5) another grant's purge between the raise and the sweep's receipt fails the proof.
+    p = await setUp();
+    c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+    const probeGrant = await grant(p.id, null);
+    await receipt(p.id, probeGrant.id);
+    g = await approve(p, c);
+    await receipt(p.id, g.id);
     await purged(p);
     o = await probeCardOutcome(db, p.id, c.id, 5000);
-    assert.equal(o.byCard, false, `a purge under a grant of an ${kind} card is never a pass`);
-  }
+    assert.equal(o.byCard, false, "a purge under any other grant after the raise is never a pass");
+
+    // 3. Only `actor = 'system'` raise records count: a record written by anyone else gives no window, so no proof.
+    p = await setUp();
+    c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+    g = await approve(p, c);
+    await receipt(p.id, g.id);
+    await purged(p);
+    const rec = await db.auditEvent.findFirst({ where: { projectId: p.id, action: "teardown.purge_card_raise" } });
+    assert.equal(rec.actor, "system");
+    assert.equal((await probeCardOutcome(db, p.id, c.id, 5000)).byCard, true);
+    await db.auditEvent.deleteMany({ where: { projectId: p.id, action: "teardown.purge_card_raise" } });
+    await db.auditEvent.create({ data: { actor: "agent", projectId: p.id, action: "teardown.purge_card_raise", summary: "not the system", details: rec.details } });
+    o = await probeCardOutcome(db, p.id, c.id, 5000);
+    assert.deepEqual([o.byCard, o.raisedAgoMs], [false, null], "a non-system raise record is no record");
+
+    // 4. (Codex PR250-r4) 25 newer approved cards whose grants are spent or revoked never hide the tracked card: the
+    // purge ran under its own older grant, and the proof is one aggregate, with no page of cards.
+    p = await setUp();
+    c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+    g = await approve(p, c);
+    for (let i = 0; i < 25; i++) {
+      const n = await db.approval.create({ data: { projectId: p.id, gate: "purge", action: "teardown.purge", target: `project:${p.id}`, reason: "newer", status: "approved", decidedAt: new Date(), decidedBy: "kk", confirmationHash: "h", createdAt: new Date(Date.now() + 60_000 + i) } });
+      await db.approvalGrant.create({ data: { approvalId: n.id, projectId: p.id, scopeAction: "teardown.purge", issuedBy: "kk:test", expiresAt: new Date(Date.now() + DAY), ...(i % 2 ? { uses: 1 } : { revokedAt: new Date() }) } });
+    }
+    await receipt(p.id, g.id);
+    await purged(p);
+    o = await probeCardOutcome(db, p.id, c.id, 5000);
+    assert.deepEqual([o.card, o.byCard], ["approved", true], "the receipt names the tracked card's grant, so the proof holds");
+
+    // 5. (1b pre-review low 1) a receipt after the raise under the grant of an ineligible card fails the proof: an approved
+    // purge card raised before the tracked one, a retired one, or another project's.
+    for (const kind of ["earlier", "retired", "other-project"]) {
+      p = await setUp();
+      const q = kind === "other-project" ? await setUp() : p;
+      const bad = await db.approval.create({ data: { projectId: q.id, gate: "purge", action: "teardown.purge", target: `project:${q.id}`, reason: kind, status: "approved", decidedAt: new Date(), decidedBy: "kk", confirmationHash: "h", createdAt: new Date(kind === "earlier" ? Date.now() - 60_000 : Date.now() + 60_000) } });
+      if (kind === "retired") await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.archive_retired_cards", summary: "test", details: { grantsRevoked: 0, cardsExpired: 0, retired: [bad.id] } } });
+      c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+      g = await approve(p, c);
+      const badGrant = await grant(q.id, bad.id);
+      await receipt(p.id, g.id);
+      await receipt(p.id, badGrant.id);
+      await purged(p);
+      o = await probeCardOutcome(db, p.id, c.id, 5000);
+      assert.equal(o.byCard, false, `a purge under a grant of an ${kind} card is never a pass`);
+    }
+
+    // 6. (M2.5-b5d-3 part 4; b5b decision 23 nit, answered by decision 27) a receipt after the raise whose app-clock `ts`
+    // lags a day behind the card's raise: the window is `seq`, so `ts` decides nothing. Under the card's own grant it is
+    // a proof; under another grant it fails the proof.
+    for (const own of [true, false]) {
+      p = await setUp();
+      c = await liveApprovals.raiseGuardedCard(purgeCard(p, {}), { projectId: p.id, archivedAt, due: false });
+      g = await approve(p, c);
+      const lag = new Date(new Date(c.createdAt).getTime() - DAY);
+      await receipt(p.id, own ? g.id : (await grant(p.id, null)).id, lag);
+      const [r] = await db.$queryRawUnsafe(`SELECT ts FROM policy_decision WHERE chain = 'main' ORDER BY seq DESC LIMIT 1`);
+      assert.equal(r.ts.getTime(), lag.getTime(), "the receipt is dated before the card was raised");
+      await purged(p);
+      o = await probeCardOutcome(db, p.id, c.id, 5000);
+      assert.equal(o.byCard, own, own ? "a lagging-clock purge under the card's grant after the raise is a proof" : "a lagging-clock purge under another grant after the raise is never a pass");
+    }
+    ran = true;
+    throw ROLLBACK;
+  }, { timeout: 60_000, maxWait: 10_000 }).catch((e) => (e === ROLLBACK ? "rolled-back" : Promise.reject(e)));
+  assert.deepEqual([ran, out], [true, "rolled-back"]);
+  assert.equal(await head(), headBefore, "every receipt was rolled back: the main chain is as the test found it");
 });
 
 // M2.5-b5b-2a-2 design note 3 (Codex PR249-r5): the blockers are decided in the raise's own transaction, after the
