@@ -561,3 +561,39 @@ test("M2.5-b5b-2: the AT10 proof on real main-chain receipts: the card's own gra
     assert.equal(o.byCard, false, `a purge under a grant of an ${kind} card is never a pass`);
   }
 });
+
+test("β3, b5b-2 decision 7 (Codex PR257-r1 low): a supersede of a project purge card waits on the lifecycle lock and dates its card by the database clock", async () => {
+  const archivedAt = new Date(Date.now() - 2 * DAY);
+  const p = await mk({ stage: "archived", archivedAt, purgeAfter: new Date(Date.now() + 28 * DAY) });
+  const old = await approvals.raiseCard(purgeCard(p, {}));
+  const holder = new pg.Client({ connectionString: url });
+  await holder.connect();
+  try {
+    // An Archive (or Restore, or Purge) holds the session form of the lifecycle lock.
+    await holder.query("SELECT pg_advisory_lock(hashtext('devos:provision'), hashtext($1))", [p.id]);
+    const swapping = approvals.supersedeCard(old.id, purgeCard(p, { github: 1 }), "purge-card-superseded").then((v) => ({ v }), (e) => ({ e }));
+    let waiting = false;
+    for (let i = 0; i < 50 && !waiting; i++) {
+      const w = await holder.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'");
+      waiting = w.rows[0].n > 0;
+      if (!waiting) await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal((await db.approval.findUnique({ where: { id: old.id } })).status, "pending", "nothing is written while the lock is held");
+    const t0 = await dbNow();
+    await holder.query("SELECT pg_advisory_unlock(hashtext('devos:provision'), hashtext($1))", [p.id]);
+    const out = await swapping;
+    const t1 = await dbNow();
+    assert.equal(waiting, true, "the supersede waited on the lifecycle lock");
+    if (out.e) throw out.e;
+    const next = out.v;
+    // `approvals` runs at 2001: the new card is dated by the database clock, after the lock was released.
+    assert.ok(next.createdAt.getTime() >= t0 - 1 && next.createdAt.getTime() <= t1, "the database clock, not 2001");
+    const cmp = (await db.$queryRaw`SELECT (a.created_at = date_trunc('milliseconds', a.created_at)) AS w, (a.created_at >= p.archived_at) AS inside
+      FROM approval a JOIN project p ON p.id = a.project_id WHERE a.id = ${next.id}::uuid`)[0];
+    assert.deepEqual([cmp.w, cmp.inside], [true, true], "whole ms, in this archive, compared in SQL");
+    assert.equal((await db.approval.findUnique({ where: { id: old.id } })).status, "expired");
+    assert.deepEqual((await cardsOf(p.id)).filter((c) => c.status === "pending").map((c) => c.id), [next.id]);
+  } finally {
+    await holder.end();
+  }
+});
