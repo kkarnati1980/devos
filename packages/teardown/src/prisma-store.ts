@@ -67,6 +67,13 @@ export class PrismaTeardownStore extends PrismaStore implements TeardownStore {
       // Expire first, then revoke. `approve` issues its grant before it decides the card, so a card it approved before
       // the expiry has a committed grant the later revoke sees; one it decides after waits on this row lock, finds the
       // card expired, and revokes its own grant.
+      // Codex PR253-r1 (medium): the pending cards are locked first, in id order, the order every other expiry takes
+      // (`PrismaApprovalStore.expireIn`, the expiry pass), so Archive can never hold one card while it waits for another
+      // that an expiry already holds. The UPDATE below then only touches rows this transaction already holds.
+      await tx.$queryRaw`
+        SELECT id::text AS id FROM approval
+        WHERE project_id = ${projectId}::uuid AND action = 'teardown.purge' AND target = ${target} AND status = 'pending'
+        ORDER BY id FOR UPDATE`;
       const expired: number = await tx.$executeRaw`
         UPDATE approval SET status = 'expired', decided_at = ${at}::timestamptz, decided_by = 'system:teardown.archive', updated_at = ${at}::timestamptz
         WHERE project_id = ${projectId}::uuid AND action = 'teardown.purge' AND target = ${target} AND status = 'pending'`;
