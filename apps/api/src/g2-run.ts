@@ -167,7 +167,7 @@ export function g2SeedAllowed(env: NodeJS.ProcessEnv): boolean {
  * to an archived project). An existing project, in any stage, is only reported.
  */
 export function g2Step(store: G2Store, env: NodeJS.ProcessEnv): Promise<G2Report> {
-  return store.exclusive(async (): Promise<G2Report | null> => {
+  return store.exclusive(async () => {
     const rows = await store.rows();
     if (rows.project) return g2Report(rows);
     if (!g2SeedAllowed(env)) return { phase: "not-seeded", code: "g2-run-off", exit: 3 };
@@ -185,8 +185,11 @@ export function g2Step(store: G2Store, env: NodeJS.ProcessEnv): Promise<G2Report
     if (seeded.created) {
       for (const a of ACTIONS) await store.raiseCard(seeded.projectId, a, seeded.tasks[a]);
     }
-    return null;
-  }).then((early) => early ?? g2ReadReport(store));
+    // Codex PR283-r4: the report is read in the same lock transaction (one budget, `room(5)` above), not in a second
+    // one after the commit. The rows it reads are the ones about to commit; nobody else can see, let alone answer, them
+    // before the commit, and if the commit fails the step throws, so no line reports rows that were rolled back.
+    return g2Report(await store.rows());
+  });
 }
 
 /** The read-only report, under the same lock, so it never reads a step's seed before its cards are raised. */
@@ -225,6 +228,9 @@ export class PrismaG2Store implements G2Store {
     return { $transaction: <T>(fn: (tx: any) => Promise<T>) => fn(t) };
   }
 
+  /** True once this step's seed wrote in the lock transaction (reset when the lock is released). */
+  private wrote = false;
+
   /** Set while `exclusive` holds the lock: no store call may start unless it can finish before the lock is released. */
   private deadline: number | null = null;
   /** The lock transaction, while `exclusive` holds it (holdLifecycle takes the lifecycle lock in it). */
@@ -255,6 +261,7 @@ export class PrismaG2Store implements G2Store {
       } finally {
         this.deadline = null;
         this.lockTx = null;
+        this.wrote = false;
       }
     }, { timeout: life, maxWait: this.timeoutMs });
   }
@@ -284,7 +291,10 @@ export class PrismaG2Store implements G2Store {
   /** Codex PR278-r2: one snapshot (repeatable read), so a card and its task are never read across KK's answer. */
   rows(): Promise<G2Rows> {
     this.guard();
-    return this.tx(async (tx) => {
+    // Codex PR283-r4: after this step's own seed, read in the lock transaction, which alone sees the uncommitted rows.
+    // Otherwise (no write yet, or `report`): a repeatable-read snapshot of committed rows (Codex PR278-r2).
+    const read = <T>(fn: (tx: any) => Promise<T>): Promise<T> => (this.wrote ? this.inLock().$transaction(fn) : this.tx(fn));
+    return read(async (tx) => {
       const project = await tx.project.findUnique({ where: { slug: G2_SLUG }, select: { id: true, stage: true } });
       if (!project) return { project: null, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
       const owned = (await tx.auditEvent.count({ where: { projectId: project.id, action: "g2-run.seeded", actor: "system" } })) > 0;
@@ -319,6 +329,7 @@ export class PrismaG2Store implements G2Store {
       const tasks = {} as Record<G2Action, string>;
       for (const t of G2_PLAN.tasks) tasks[t.action] = (await tx.task.create({ data: { projectId: p.id, moduleId: mod.id, kind: "build", title: t.title, status: "ready" }, select: { id: true } })).id;
       await tx.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "g2-run.seeded", summary: "G2 run: throwaway project seeded", details: { slug: G2_SLUG } } });
+      this.wrote = true;
       return { projectId: p.id, created: true, tasks };
     });
   }
