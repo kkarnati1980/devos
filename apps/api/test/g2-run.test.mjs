@@ -186,6 +186,8 @@ test("AT4: the CLI prints fixed codes, ids and counts only; errors are reduced t
   assert.deepEqual(boom, { code: 1, out: { command: "report", error: "g2-run-error" } });
   const fixed = await g2Cli(["step"], async () => ({ rows: async () => { throw new Error("g2-run-seed-failed"); } }), env);
   assert.deepEqual(fixed.out, { command: "step", error: "g2-run-seed-failed" });
+  const near = await g2Cli(["step"], async () => ({ rows: async () => { throw new Error("g2-run-connect-refused-hunter2"); } }), env);
+  assert.deepEqual(near.out, { command: "step", error: "g2-run-error" }, "only the fixed list, not the prefix");
   assert.deepEqual(await g2Cli(["seed"], async () => st, env), { code: 2, out: { error: "usage", usage: "g2-run-cli.js report|step" } });
   assert.equal(parseG2Command(["report", "x"]), null);
   assert.equal(parseG2Command([]), null);

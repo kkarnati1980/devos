@@ -15,10 +15,12 @@ export function parseG2Command(argv: string[]): "report" | "step" | null {
   return argv.length === 1 && (argv[0] === "report" || argv[0] === "step") ? argv[0] : null;
 }
 
-/** A thrown error's message only when it is one of our fixed codes; anything else (a DB text) is hidden. */
+/** The only error codes this CLI prints (Codex PR278-r2: a fixed list, not a pattern). */
+export const G2_ERRORS = ["g2-run-seed-failed", "g2-run-not-wired", "g2-run-error"] as const;
+/** A thrown error's message only when it is one of the fixed codes; anything else (a DB text) is hidden. */
 export function g2ErrorCode(e: unknown): string {
   const m = e instanceof Error ? e.message : "";
-  return /^g2-run-[a-z0-9-]{1,60}$/.test(m) ? m : "g2-run-error";
+  return (G2_ERRORS as readonly string[]).includes(m) ? m : "g2-run-error";
 }
 
 const line = (cmd: string, r: G2Report): G2CliResult => ({ code: r.exit, out: { command: cmd, ...r } });

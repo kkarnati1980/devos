@@ -35,10 +35,11 @@ nonul "$tmpd/cli.out" || { echo "fail: unreadable G2 run output"; exit 1; }
 obj="$(jq -c -s 'if length == 1 and (.[0] | type) == "object" then .[0] else error("bad") end' "$tmpd/cli.out" 2>/dev/null)" || { echo "fail: unreadable G2 run output (exit $rc)"; exit 1; }
 line="$(grep '[^[:space:]]' "$tmpd/cli.out")" || { echo "fail: unreadable G2 run output (exit $rc)"; exit 1; }
 [[ "$line" == "$obj" ]] || { echo "fail: unreadable G2 run output (exit $rc)"; exit 1; }
-# An error line: only the CLI's own fixed codes are printed.
-err="$(printf '%s' "$obj" | jq -r 'if has("error") then (.error | if type == "string" then . else "bad" end) else "" end' 2>/dev/null)" || err="bad"
-if [[ -n "$err" ]]; then
-  [[ "$err" =~ ^g2-run-[a-z0-9-]{1,60}$ || "$err" == usage ]] || err="unrecognised error"
+# An error line (Codex PR278-r2): exactly {command, error}, exit 1, and one of the CLI's fixed codes; nothing else is printed.
+if printf '%s' "$obj" | jq -e 'has("error")' >/dev/null 2>&1; then
+  err="$(printf '%s' "$obj" | jq -r 'if keys == ["command", "error"] and .command == "step" and (.error | type) == "string" then .error else "bad" end' 2>/dev/null)" || err="bad"
+  case "$err" in g2-run-seed-failed|g2-run-not-wired|g2-run-error) ;; *) err="unrecognised error" ;; esac
+  [[ $rc -eq 1 ]] || err="unrecognised error"
   echo "fail: the G2 run step failed: $err"; exit 1
 fi
 # The report: every field re-checked; the exit code must agree with the phase.
@@ -57,8 +58,19 @@ summary="$(printf '%s' "$obj" | jq -r '
      and (if .phase == "done" then .exit == 0 and .code == "pass" and has("projectId") and .linearActive == 0 and .scanHits == 0 and .scanErrors == 0 and .linearProjectRows >= 1
                                   and .cards["g2-run.approve-me"] == "approved" and .cards["g2-run.reject-me"] == "rejected"
                                   and .tasks["g2-run.approve-me"] == "ready" and .tasks["g2-run.reject-me"] == "blocked"
-          elif .phase == "fail" then .exit == 1 and (.code | startswith("fail-"))
-          else .exit == 3 and (.code | startswith("fail-") | not) end)
+          elif .phase == "fail" then .exit == 1 and (.code | IN("fail-slug-taken", "fail-card-expired", "fail-task-not-blocked", "fail-wrong-answer", "fail-task-not-ready", "fail-scan-leftovers", "fail-cards-missing", "fail-purged-before-cards", "fail-linear-never-created", "fail-linear-still-active", "fail-scan-missing"))
+          # Codex PR278-r2: each waiting phase has its own codes, and its evidence must fit it (no contradiction is a wait).
+          elif .phase == "not-seeded" then .exit == 3 and (.code | IN("not-seeded", "g2-run-off", "database-not-configured")) and (has("projectId") | not)
+          elif (.phase | IN("waiting-cards", "waiting-linear", "waiting-purge")) then
+            .exit == 3 and has("projectId") and (.cards | type) == "object" and (.tasks | type) == "object"
+            and (.cards | has("g2-run.approve-me") and has("g2-run.reject-me"))
+            and ((.scanHits // 0) == 0) and ((.scanErrors // 0) == 0)
+            and (.cards as $c | ($c["g2-run.approve-me"] == "approved" and $c["g2-run.reject-me"] == "rejected") as $decided
+                 | if .phase == "waiting-cards" then .code == "waiting-cards" and ($decided | not)
+                     and all($c[]; . == "pending" or . == "approved" or . == "rejected")
+                   elif .phase == "waiting-linear" then (.code | IN("waiting-linear", "archived-before-linear")) and $decided and .linearProjectRows == 0
+                   else .code == "waiting-purge" and $decided and .linearProjectRows >= 1 end)
+          else false end)
   then "\(.exit)"
   else error("bad") end' 2>/dev/null)" || { echo "fail: unreadable G2 run output"; exit 1; }
 ex="$summary"

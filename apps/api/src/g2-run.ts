@@ -123,7 +123,7 @@ export async function g2Step(store: G2Store, env: NodeJS.ProcessEnv): Promise<G2
   return g2Report(await store.rows());
 }
 
-type Db = { $transaction<T>(fn: (tx: any) => Promise<T>, o?: { timeout?: number; maxWait?: number }): Promise<T> };
+type Db = { $transaction<T>(fn: (tx: any) => Promise<T>, o?: { timeout?: number; maxWait?: number; isolationLevel?: "RepeatableRead" }): Promise<T> };
 
 /** The Prisma store. Every read and write is bounded and filtered on the `devos-g2-run` project (decision 7). */
 export class PrismaG2Store implements G2Store {
@@ -138,9 +138,10 @@ export class PrismaG2Store implements G2Store {
     return this.db.$transaction(async (t: any) => {
       await t.$queryRaw`SELECT set_config('statement_timeout', ${String(this.timeoutMs)}, true) AS statement_timeout`;
       return fn(t);
-    }, { timeout: this.timeoutMs, maxWait: this.timeoutMs });
+    }, { timeout: this.timeoutMs, maxWait: this.timeoutMs, isolationLevel: "RepeatableRead" });
   }
 
+  /** Codex PR278-r2: one snapshot (repeatable read), so a card and its task are never read across KK's answer. */
   rows(): Promise<G2Rows> {
     return this.tx(async (tx) => {
       const project = await tx.project.findUnique({ where: { slug: G2_SLUG }, select: { id: true, stage: true } });

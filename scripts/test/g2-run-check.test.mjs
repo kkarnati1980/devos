@@ -89,6 +89,14 @@ test("AT6: a done that disagrees with its counts, its exit or the protocol is a 
     [{ ...DONE, tasks: cards("ready", "ready") }, 0],
     [(({ tasks, ...o }) => o)(DONE), 0],
     [{ ...DONE, tasks: { ...DONE.tasks, "g2-run.reject-me": "Linear said x" } }, 0],
+    // Codex PR278-r2: a wait must fit its evidence, and every phase and code is from the fixed lists.
+    [{ ...DONE, phase: "waiting-cards", code: "waiting-cards", exit: 3 }, 3],
+    [{ ...DONE, phase: "waiting-purge", code: "waiting-purge", exit: 3, scanHits: 1 }, 3],
+    [{ ...DONE, phase: "waiting-linear", code: "waiting-linear", exit: 3 }, 3],
+    [{ ...DONE, phase: "waiting-purge", code: "waiting-purge", exit: 3, cards: cards("pending", "rejected") }, 3],
+    [{ ...DONE, phase: "something-else", code: "anything", exit: 3 }, 3],
+    [{ ...DONE, phase: "not-seeded", code: "made-up", exit: 3 }, 3],
+    [{ ...DONE, phase: "fail", code: "fail-made-up", exit: 1 }, 1],
   ];
   for (const [o, rc] of bad) {
     const r = run({ cli: line(o), cliRc: rc });
@@ -105,6 +113,12 @@ test("AT6: an error line prints only a fixed code", () => {
   const r = run({ cli: line({ command: "step", error: "g2-run-seed-failed" }), cliRc: 1 });
   assert.equal(r.code, 1);
   assert.match(r.out, /fail: the G2 run step failed: g2-run-seed-failed/);
+  for (const [o, rc] of [[{ command: "step", error: "g2-run-connect-refused-hunter2" }, 1], [{ command: "step", error: "g2-run-error", extra: 1 }, 1], [{ command: "step", error: "g2-run-error" }, 0]]) {
+    const e = run({ cli: line(o), cliRc: rc });
+    assert.equal(e.code, 1);
+    assert.match(e.out, /unrecognised error/, JSON.stringify(o));
+    assert.doesNotMatch(e.out, /hunter2/);
+  }
   const x = run({ cli: line({ command: "step", error: "connect ECONNREFUSED password=hunter2" }), cliRc: 1 });
   assert.equal(x.code, 1);
   assert.match(x.out, /unrecognised error/);
