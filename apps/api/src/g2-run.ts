@@ -63,15 +63,24 @@ export interface G2Phase { phase: string; code: string; exit: G2Exit }
 export type G2Report = G2Phase & Partial<G2Evidence> & { projectId?: string };
 
 const INACTIVE = new Set(["archived", "purged"]);
+/**
+ * Codex PR287-r1: the only values a stored status may carry into the line (the Prisma enums ProjectStage, ApprovalStatus,
+ * TaskStatus). Anything else becomes `unknown` (and the phase `fail-unknown-status`), so no free text read from a row can
+ * reach the output through a status field.
+ */
+const STAGES = new Set(["intake", "provisioning", "building", "preview", "live", "archived", "purged"]);
+const CARD_STATUSES = new Set(["pending", "approved", "rejected", "expired"]);
+const TASK_STATUSES = new Set(["blocked", "ready", "running", "done", "failed", "deadlocked", "missing"]);
+const known = (set: Set<string>, v: string): string => (set.has(v) ? v : "unknown");
 
 /** The evidence of a seeded project, from stored rows (only this run's two actions). */
 export function g2Evidence(r: G2Rows): G2Evidence {
   const mine = r.cards.filter((c) => (G2_ACTIONS as readonly string[]).includes(c.action));
   return {
-    stage: r.project?.stage ?? "",
+    stage: known(STAGES, r.project?.stage ?? ""),
     owned: r.owned,
-    cards: Object.fromEntries(mine.map((c) => [c.action, c.status])),
-    tasks: Object.fromEntries(mine.map((c) => [c.action, c.taskStatus ?? "missing"])),
+    cards: Object.fromEntries(mine.map((c) => [c.action, known(CARD_STATUSES, c.status)])),
+    tasks: Object.fromEntries(mine.map((c) => [c.action, known(TASK_STATUSES, c.taskStatus ?? "missing")])),
     linearProjectRows: r.linear.projectRows,
     linearActive: r.linear.active,
     ...(r.lastScan ? { scanHits: r.lastScan.hits, scanErrors: r.lastScan.errors } : {}),
@@ -84,6 +93,8 @@ export function g2Phase(e: G2Evidence): G2Phase {
   const wait = (phase: string, code = phase): G2Phase => ({ phase, code, exit: 3 });
   // Codex PR278-r1 (high): a project with the slug that this run did not seed is never read as the run's evidence.
   if (!e.owned) return fail("slug-taken");
+  // Codex PR287-r1: a status outside the enums is never evidence of anything.
+  if (e.stage === "unknown" || [...Object.values(e.cards), ...Object.values(e.tasks)].includes("unknown")) return fail("unknown-status");
   const ok = e.cards[G2_APPROVE];
   const no = e.cards[G2_REJECT];
   const okTask = e.tasks[G2_APPROVE];

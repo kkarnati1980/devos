@@ -182,6 +182,38 @@ test("AT4: the CLI prints fixed codes, ids and counts only; errors are reduced t
   }
 });
 
+test("AT4 (Codex PR287-r1): a fake key seeded into every text field of the rows never reaches a successful report line", async () => {
+  const KEY = "lin_api_TESTONLY_not_a_real_key_0123456789";
+  const st = memStore();
+  st.seed();
+  decide(st, G2_APPROVE, "approved"); decide(st, G2_REJECT, "rejected");
+  st.s.linear = { projectRows: 1, active: 2 };
+  const clean = await st.rows();
+  // Every text the rows could carry, as card text, names, reasons and stray keys, plus a card for another action.
+  const dirty = {
+    ...clean,
+    project: { ...clean.project, name: KEY, slug: KEY },
+    cards: [...clean.cards.map((c) => ({ ...c, reason: KEY, target: `x ${KEY}`, title: KEY })), { action: KEY, id: KEY, status: KEY, taskStatus: KEY }],
+    lastScan: null,
+    note: KEY,
+  };
+  const ok = await g2Cli(["report"], async () => g2Report(dirty));
+  assert.deepEqual([ok.code, ok.out.phase], [3, "waiting-purge"]);
+  assert.ok(!JSON.stringify(ok.out).includes(KEY), "no text of the rows reaches the line");
+  // A status field itself is free text in the rows: an unknown value is written as `unknown` and fails the run.
+  for (const where of ["stage", "card", "task"]) {
+    const bad = structuredClone(clean);
+    if (where === "stage") bad.project.stage = KEY;
+    if (where === "card") bad.cards[0].status = KEY;
+    if (where === "task") bad.cards[1].taskStatus = KEY;
+    const r = await g2Cli(["report"], async () => g2Report(bad));
+    assert.deepEqual([r.code, r.out.code], [1, "fail-unknown-status"], where);
+    assert.ok(!JSON.stringify(r.out).includes(KEY), where);
+    const { command, phase, code, exit, projectId, ...ev } = r.out;
+    assert.deepEqual(g2Phase(ev), { phase, code, exit }, "recomputed from the line's own evidence");
+  }
+});
+
 test("AT4: a foreign project with the slug yields the fixed four-key line, with no id and no evidence", async () => {
   const st = memStore();
   st.seed();
