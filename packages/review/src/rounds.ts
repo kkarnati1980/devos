@@ -1,0 +1,165 @@
+// M3.4-a2 (docs/modules/M3.4.md, decisions 5 and 6, design note "Per-finding tie-break outcome"): the review-round
+// state machine, pure. Every input value is read once into our own copy (M3.3 design note "One read per input value"):
+// arrays by index from own data descriptors, objects by their own data properties; an accessor, a hole or an inherited
+// field is refused, and a caller's iterator or prototype is never used.
+import { ReviewError } from "./errors.js";
+import { SHA } from "./verdict.js";
+
+/** The Builder's answer to one finding: fixed it (`accepted`) or replied with a reason (`disputed`). */
+export type Response = "accepted" | "disputed";
+export interface RoundFinding { id: string; response: Response }
+/** One review of one head. A CHANGES_REQUESTED round is disputed when the Builder disputes at least one finding. */
+export interface Round { sha: string; verdict: "PASS" | "CHANGES_REQUESTED" | "error"; findings: RoundFinding[] }
+/** Opus's ruling on one disputed finding. An upheld finding has the Builder's side; a dismissed one has none. */
+export interface Ruling { finding: string; outcome: "upheld" | "dismissed"; builder?: "fixing" | "disputing" }
+/** The tie-break: `round` is the index (in `rounds`) of the round it ruled on; one ruling per disputed finding of it. */
+export interface TieBreak { round: number; rulings: Ruling[] }
+/** `ci`: the newest CI result and the SHA it ran on. `tieBreak`: the newest tie-break held, if any. */
+export interface ReviewHistory { head: string; ci: { sha: string; green: boolean } | null; rounds: Round[]; tieBreak?: TieBreak | null }
+export type NextStep = "review" | "fix" | "wait-ci" | "merge-ready" | "tie-break" | "kk-card" | "split";
+/** What `nextStep` derives from a tie-break. `settled`: dismissed finding ids, passed to the reviewer as settled. */
+export interface TieBreakOutcome { upheld: number; dismissed: number; stillDisputed: number; accepted: number; settled: string[] }
+
+/** D1: at most 2 disputed rounds, then an Opus tie-break. */
+export const DISPUTED_LIMIT = 2;
+/** REVIEW-ROUND LIMIT (28 Nov 2026): 5 rounds without a PASS stop new reviews; accepted rounds count here. */
+export const ROUNDS_WITHOUT_PASS_LIMIT = 5;
+const MAX_ROUNDS = 200;
+const MAX_FINDINGS = 100;
+const FINDING_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
+const bad = (msg: string): never => { throw new ReviewError("bad_input", msg); };
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** One read of an object's own data properties, exactly `keys` allowed (`optional` may be absent). */
+function fields(v: unknown, keys: readonly string[], optional: readonly string[], what: string): Record<string, unknown> {
+  if (!isObj(v)) return bad(`${what} is not an object`);
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  const ds = Object.getOwnPropertyDescriptors(v);
+  for (const k of Reflect.ownKeys(ds)) {
+    if (typeof k !== "string" || !keys.includes(k)) return bad(`${what} has an unknown key`);
+    const d = ds[k] as PropertyDescriptor;
+    if (!("value" in d)) return bad(`${what} has an accessor property`);
+    out[k] = d.value as unknown;
+  }
+  for (const k of keys) if (!(k in out) && !optional.includes(k)) bad(`${what} is missing a key`);
+  return out;
+}
+
+/** One read of an array: length once and capped, then indices from own data descriptors into a fresh array. */
+function list(v: unknown, max: number, what: string): unknown[] {
+  if (!Array.isArray(v)) return bad(`${what} is not a list`);
+  const len = v.length;
+  if (!Number.isInteger(len) || len < 0 || len > max) return bad(`${what} is too long`);
+  const out: unknown[] = new Array<unknown>(len);
+  for (let i = 0; i < len; i++) {
+    const d = Object.getOwnPropertyDescriptor(v, i);
+    if (d === undefined || !("value" in d)) return bad(`${what} has a hole or an accessor`);
+    out[i] = d.value as unknown;
+  }
+  return out;
+}
+
+function parseRound(v: unknown, i: number): Round {
+  const r = fields(v, ["sha", "verdict", "findings"], [], `round ${i + 1}`);
+  if (typeof r.sha !== "string" || !SHA.test(r.sha)) bad(`round ${i + 1} has a bad sha`);
+  if (r.verdict !== "PASS" && r.verdict !== "CHANGES_REQUESTED" && r.verdict !== "error") bad(`round ${i + 1} has a bad verdict`);
+  const seen = new Set<string>();
+  const findings = list(r.findings, MAX_FINDINGS, `round ${i + 1} findings`).map((f, j): RoundFinding => {
+    const x = fields(f, ["id", "response"], [], `round ${i + 1} finding ${j + 1}`);
+    if (typeof x.id !== "string" || !FINDING_ID.test(x.id) || seen.has(x.id)) bad(`round ${i + 1} finding ${j + 1} has a bad or repeated id`);
+    if (x.response !== "accepted" && x.response !== "disputed") bad(`round ${i + 1} finding ${j + 1} has a bad response`);
+    seen.add(x.id as string);
+    return { id: x.id as string, response: x.response as Response };
+  });
+  // An error round never ran (decision 8), so it has no findings; CHANGES_REQUESTED has at least one (DEVOS-53 item 2).
+  if (r.verdict === "error" && findings.length > 0) bad(`round ${i + 1} is an error round with findings`);
+  if (r.verdict === "CHANGES_REQUESTED" && findings.length === 0) bad(`round ${i + 1} requests changes with no finding`);
+  return { sha: r.sha as string, verdict: r.verdict as Round["verdict"], findings };
+}
+
+function parseTieBreak(v: unknown, rounds: Round[]): TieBreak {
+  const t = fields(v, ["round", "rulings"], [], "tie-break");
+  if (typeof t.round !== "number" || !Number.isInteger(t.round) || t.round < 0 || t.round >= rounds.length) bad("tie-break names no round");
+  const ruled = rounds[t.round as number] as Round;
+  const disputed = ruled.findings.filter((f) => f.response === "disputed").map((f) => f.id);
+  if (ruled.verdict !== "CHANGES_REQUESTED" || disputed.length === 0) bad("tie-break rules on a round with no disputed finding");
+  const seen = new Set<string>();
+  const rulings = list(t.rulings, MAX_FINDINGS, "tie-break rulings").map((x, j): Ruling => {
+    const r = fields(x, ["finding", "outcome", "builder"], ["builder"], `ruling ${j + 1}`);
+    if (typeof r.finding !== "string" || !disputed.includes(r.finding) || seen.has(r.finding)) bad(`ruling ${j + 1} is not for a disputed finding of that round, or repeats one`);
+    seen.add(r.finding as string);
+    if (r.outcome === "dismissed") {
+      if ("builder" in r) bad(`ruling ${j + 1}: a dismissed finding has no Builder side`);
+      return { finding: r.finding as string, outcome: "dismissed" };
+    }
+    if (r.outcome !== "upheld") bad(`ruling ${j + 1} has a bad outcome`);
+    if (r.builder !== "fixing" && r.builder !== "disputing") bad(`ruling ${j + 1}: an upheld finding needs the Builder's side`);
+    return { finding: r.finding as string, outcome: "upheld", builder: r.builder as "fixing" | "disputing" };
+  });
+  // Every disputed finding of the round has exactly one ruling.
+  if (seen.size !== disputed.length) bad("tie-break leaves a disputed finding without a ruling");
+  return { round: t.round as number, rulings };
+}
+
+/** The validated, copied history. Throws `bad_input` on any shape error. */
+export function parseHistory(v: unknown): ReviewHistory {
+  const h = fields(v, ["head", "ci", "rounds", "tieBreak"], ["tieBreak"], "history");
+  if (typeof h.head !== "string" || !SHA.test(h.head)) bad("history needs a 40-hex head");
+  let ci: ReviewHistory["ci"] = null;
+  if (h.ci !== null) {
+    const c = fields(h.ci, ["sha", "green"], [], "ci");
+    if (typeof c.sha !== "string" || !SHA.test(c.sha) || typeof c.green !== "boolean") bad("ci is not {sha, green} or null");
+    ci = { sha: c.sha as string, green: c.green as boolean };
+  }
+  const rounds = list(h.rounds, MAX_ROUNDS, "rounds").map(parseRound);
+  const tieBreak = h.tieBreak === undefined || h.tieBreak === null ? null : parseTieBreak(h.tieBreak, rounds);
+  return { head: h.head as string, ci, rounds, tieBreak };
+}
+
+/** The per-finding outcome of a tie-break on its round (design note): counts, and the dismissed ids as settled. */
+export function tieBreakOutcome(round: Round, tb: TieBreak): TieBreakOutcome {
+  const upheld = tb.rulings.filter((r) => r.outcome === "upheld");
+  const dismissed = tb.rulings.filter((r) => r.outcome === "dismissed");
+  return {
+    upheld: upheld.length,
+    dismissed: dismissed.length,
+    stillDisputed: upheld.filter((r) => r.builder === "disputing").length,
+    accepted: round.findings.filter((f) => f.response === "accepted").length,
+    settled: dismissed.map((r) => r.finding),
+  };
+}
+
+/**
+ * Decisions 5 and 6 with the per-finding tie-break outcome, in this order:
+ * 1. a PASS on the current head: `merge-ready` with green CI on that same head, else `wait-ci`;
+ * 2. a tie-break on the head's newest round (the newest round overall, on the current head) with an upheld finding the
+ *    Builder still disputes: `kk-card` (an M2.3 decision card; the lane moves on);
+ * 3. 5 CHANGES_REQUESTED rounds since the last PASS: `split`, whatever the dispute count or the tie-break says;
+ * 4. that same tie-break: an upheld finding, or a finding of that round the Builder accepted, is `fix` (a new head);
+ *    every finding dismissed and none accepted is `review` of the same head (with `settled`, see `tieBreakOutcome`);
+ * 5. 2 disputed rounds since the last PASS and no tie-break in that window: `tie-break` (never a 3rd disputed review);
+ * 6. the current head not reviewed yet: `review`; its newest round CHANGES_REQUESTED or an error: `fix`.
+ * A tie-break older than the head's newest round never decides a step; one from before the last PASS is not in the
+ * window. The window counts only CHANGES_REQUESTED rounds; an `error` round (the review never ran) counts towards
+ * neither limit. A dismissal never stands in for a PASS: only step 1 leads to `merge-ready` (D1).
+ */
+export function nextStep(input: unknown): NextStep {
+  const h = parseHistory(input);
+  const { rounds } = h;
+  const onHead = rounds.filter((r) => r.sha === h.head);
+  const last = onHead.at(-1);
+  if (last?.verdict === "PASS") return h.ci !== null && h.ci.sha === h.head && h.ci.green ? "merge-ready" : "wait-ci";
+  const lastPass = rounds.map((r) => r.verdict).lastIndexOf("PASS");
+  const tb = h.tieBreak && h.tieBreak.round > lastPass ? h.tieBreak : null;
+  const newest = rounds.length - 1;
+  const deciding = tb !== null && tb.round === newest && (rounds[newest] as Round).sha === h.head ? tb : null;
+  const outcome = deciding ? tieBreakOutcome(rounds[newest] as Round, deciding) : null;
+  if (outcome && outcome.stillDisputed > 0) return "kk-card";
+  const window = rounds.slice(lastPass + 1).filter((r) => r.verdict === "CHANGES_REQUESTED");
+  if (window.length >= ROUNDS_WITHOUT_PASS_LIMIT) return "split";
+  if (outcome) return outcome.upheld > 0 || outcome.accepted > 0 ? "fix" : "review";
+  const disputed = window.filter((r) => r.findings.some((f) => f.response === "disputed")).length;
+  if (disputed >= DISPUTED_LIMIT && tb === null) return "tie-break";
+  return last ? "fix" : "review";
+}
