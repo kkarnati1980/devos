@@ -8,8 +8,12 @@ export const MODULE_ID = /^(?:SM-(?:0[1-9]|1[0-8])|SM-C[1-3])$/;
 const FLOOR_ID = /^F[1-3]$/;
 /** Test ids as contracts write them (`AT1`, `AT12`, `AT3b`), at most 40 characters. */
 export const TEST_ID = /^[A-Za-z][A-Za-z0-9._-]{0,39}$/;
-/** Requirement ids as M2.2 writes them (`FR-12`, `NFR-3`). */
-export const REQUIREMENT_ID = /^[A-Z][A-Z0-9]*-[0-9]{1,6}$/;
+/**
+ * Requirement ids (decision 2a, Codex PR286-r2): a token shape, not a scheme. An upper-case letter, then upper-case
+ * letters/digits in segments joined by `-` or `.`, at most 64 characters: `FR-12`, `FR12`, `NFR-3.1`, `FR-A001`,
+ * `FR-1234567`, `DV-FR-006`, `DV-NFR-07`. Which ids exist is the requirements list's business, never this pattern's.
+ */
+export const REQUIREMENT_ID = /^(?=.{1,64}$)[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
 export const TIMEOUT = { defaultSec: 600, minSec: 1, maxSec: 1800 } as const;
 const MAX_ARGS = 64;
 const MAX_ARG = 1000;
