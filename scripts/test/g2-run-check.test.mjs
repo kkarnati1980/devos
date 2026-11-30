@@ -39,27 +39,28 @@ exit 99
 }
 const line = (o) => JSON.stringify(o) + "\n";
 const cards = (a, b) => ({ "g2-run.approve-me": a, "g2-run.reject-me": b });
-const DONE = { command: "step", phase: "done", code: "pass", exit: 0, projectId: P, cards: cards("approved", "rejected"), linearProjectRows: 1, linearActive: 0, scanHits: 0, scanErrors: 0 };
+const DONE = { command: "step", phase: "done", code: "pass", exit: 0, projectId: P, cards: cards("approved", "rejected"), tasks: cards("ready", "blocked"), linearProjectRows: 1, linearActive: 0, scanHits: 0, scanErrors: 0 };
 
-test("AT6: done is exit 0 with the evidence line; the step command runs in the API container", () => {
+test("AT6: done is exit 0 and the output is exactly the report line; the step command runs in the API container", () => {
   const r = run({ cli: line(DONE), cliRc: 0 });
   assert.equal(r.code, 0, r.out);
-  assert.match(r.out, /G2 run: phase done \(pass\)/);
-  assert.match(r.out, new RegExp(`project ${P}; approve-me card approved, reject-me card rejected; Linear project rows 1, active Linear rows 0; last leftover scan: 0 hit\\(s\\), 0 scanner error\\(s\\)`));
+  assert.equal(r.out, line(DONE), "only the validated report line");
   assert.match(r.args, /exec abcdef123456 node deploy\/with-db-url\.mjs node apps\/api\/dist\/g2-run-cli\.js step/);
 });
 
-test("AT6: fail-* is exit 1; waiting phases and not-seeded are exit 3", () => {
-  const f = run({ cli: line({ ...DONE, phase: "fail", code: "fail-wrong-answer", exit: 1, cards: cards("rejected", "rejected") }), cliRc: 1 });
-  assert.equal(f.code, 1, f.out);
-  assert.match(f.out, /fail: G2 run fail-wrong-answer/);
-  const w = run({ cli: line({ command: "step", phase: "waiting-cards", code: "waiting-cards", exit: 3, projectId: P, cards: cards("pending", "pending"), linearProjectRows: 0, linearActive: 0 }), cliRc: 3 });
-  assert.equal(w.code, 3, w.out);
-  assert.match(w.out, /skipped: G2 run waiting-cards/);
-  const off = run({ cli: line({ command: "step", phase: "not-seeded", code: "g2-run-off", exit: 3 }), cliRc: 3 });
-  assert.equal(off.code, 3, off.out);
-  assert.match(off.out, /G2 run: phase not-seeded \(g2-run-off\)/);
-  assert.doesNotMatch(off.out, /project /);
+test("AT6: fail-* is exit 1; waiting phases and not-seeded are exit 3; each prints only its report line", () => {
+  const fo = { ...DONE, phase: "fail", code: "fail-wrong-answer", exit: 1, cards: cards("rejected", "rejected") };
+  const f = run({ cli: line(fo), cliRc: 1 });
+  assert.deepEqual([f.code, f.out], [1, line(fo)]);
+  const wo = { command: "step", phase: "waiting-cards", code: "waiting-cards", exit: 3, projectId: P, cards: cards("pending", "pending"), tasks: cards("blocked", "blocked"), linearProjectRows: 0, linearActive: 0 };
+  const w = run({ cli: line(wo), cliRc: 3 });
+  assert.deepEqual([w.code, w.out], [3, line(wo)]);
+  const oo = { command: "step", phase: "not-seeded", code: "g2-run-off", exit: 3 };
+  const off = run({ cli: line(oo), cliRc: 3 });
+  assert.deepEqual([off.code, off.out], [3, line(oo)]);
+  const so = { command: "step", phase: "fail", code: "fail-slug-taken", exit: 1 };
+  const st = run({ cli: line(so), cliRc: 1 });
+  assert.deepEqual([st.code, st.out], [1, line(so)]);
 });
 
 // "docker not installed" is not tested here: CI and dev hosts may have a real docker in /usr/bin.
@@ -84,6 +85,10 @@ test("AT6: a done that disagrees with its counts, its exit or the protocol is a 
     [{ ...DONE, cards: cards("approved", "approved") }, 0],
     [{ ...DONE, cards: {} }, 0],
     [(({ projectId, ...o }) => o)(DONE), 0],
+    [{ ...DONE, tasks: cards("running", "blocked") }, 0],
+    [{ ...DONE, tasks: cards("ready", "ready") }, 0],
+    [(({ tasks, ...o }) => o)(DONE), 0],
+    [{ ...DONE, tasks: { ...DONE.tasks, "g2-run.reject-me": "Linear said x" } }, 0],
   ];
   for (const [o, rc] of bad) {
     const r = run({ cli: line(o), cliRc: rc });

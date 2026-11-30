@@ -46,6 +46,7 @@ test("AT5 on Postgres: step seeds devos-g2-run once with two blocking cards and 
   const p = await db.project.findUnique({ where: { slug: G2_SLUG } });
   assert.equal(r.projectId, p.id);
   assert.ok(p.pausedAt, "paused from the start (decision 9)");
+  assert.equal(await db.auditEvent.count({ where: { projectId: p.id, action: "g2-run.seeded", actor: "system" } }), 1, "the run's own marker");
   assert.equal(await db.milestone.count({ where: { projectId: p.id } }), 1);
   assert.equal(await db.module.count({ where: { projectId: p.id } }), 1);
   const tasks = await db.task.findMany({ where: { projectId: p.id } });
@@ -84,6 +85,7 @@ test("AT5 on Postgres: the report reads the cards' tasks, the Linear rows and th
   await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.scan", summary: "Leftover scan: 0 hits", details: { hits: [], errors: [] } } });
   const done = g2Report(await store.rows());
   assert.deepEqual([done.phase, done.code, done.exit, done.linearProjectRows, done.linearActive, done.scanHits, done.scanErrors], ["done", "pass", 0, 1, 0, 0, 0]);
+  assert.deepEqual(done.tasks, { [G2_APPROVE]: "ready", [G2_REJECT]: "blocked" }, "the stored task states are in the evidence");
 
   const r = await g2Step(store, ON);
   assert.equal(r.phase, "done", "a purged run is never seeded or raised again");

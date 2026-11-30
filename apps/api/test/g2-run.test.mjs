@@ -9,27 +9,26 @@ const P = "11111111-2222-4333-8444-555555555555";
 
 /** An in-memory store with the same shape as PrismaG2Store; `raiseCard` blocks the task, as M2.3's raise does. */
 function memStore() {
-  const s = { project: null, tasks: [], cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null, seeds: 0, raises: 0 };
+  const s = { project: null, owned: false, tasks: [], cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null, seeds: 0, raises: 0 };
   const store = {
     s,
     async rows() {
-      if (!s.project) return { project: null, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
+      if (!s.project) return { project: null, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
       return {
         project: { ...s.project },
+        owned: s.owned,
         cards: s.cards.map((c) => ({ action: c.action, id: c.id, status: c.status, taskStatus: s.tasks.find((t) => t.id === c.taskId)?.status ?? null })),
         linear: { ...s.linear },
         lastScan: s.lastScan,
       };
     },
     async seedProject() {
-      if (s.project) return { projectId: s.project.id, created: false };
+      if (s.project) return { projectId: s.project.id, created: false, tasks: {} };
       s.seeds++;
       s.project = { id: P, stage: "building" };
+      s.owned = true;
       s.tasks = G2_PLAN.tasks.map((t, i) => ({ id: `task-${i}`, action: t.action, status: "ready" }));
-      return { projectId: P, created: true };
-    },
-    async taskIds() {
-      return Object.fromEntries(s.tasks.map((t) => [t.action, t.id]));
+      return { projectId: P, created: true, tasks: Object.fromEntries(s.tasks.map((t) => [t.action, t.id])) };
     },
     async raiseCard(_p, action, taskId) {
       s.raises++;
@@ -71,21 +70,27 @@ test("AT1: with the mirror off or the slug not listed, step creates nothing and 
   }
 });
 
-test("AT1: a missing card is raised again while the project is active; a purged run is never seeded or raised again", async () => {
+test("AT1 (Codex PR278-r1): cards are raised only right after the run's own seed; an existing project is only reported", async () => {
+  // A crash between the seed and the raises: the step never raises later (no read-then-raise race); it is a failure.
   const st = memStore();
   await st.seedProject();
   await st.raiseCard(P, G2_APPROVE, "task-0");
-  await g2Step(st, ON);
-  assert.deepEqual(st.s.cards.map((c) => c.action), [G2_APPROVE, G2_REJECT]);
-  decide(st, G2_APPROVE, "approved"); decide(st, G2_REJECT, "rejected");
-  st.s.linear = { projectRows: 1, active: 0 };
-  st.s.lastScan = { hits: 0, errors: 0 };
-  st.s.project.stage = "purged";
-  st.s.cards = st.s.cards.filter((c) => c.action === G2_APPROVE);
   const r = await g2Step(st, ON);
-  assert.equal(st.s.seeds, 1);
-  assert.equal(st.s.raises, 2, "nothing raised on a purged project");
-  assert.equal(r.code, "fail-purged-before-cards");
+  assert.equal(st.s.raises, 1, "the missing card is not raised again");
+  assert.deepEqual([r.code, r.exit], ["fail-cards-missing", 1]);
+  // A project with the slug that this run did not seed (no `g2-run.seeded` marker) is never touched or used as evidence.
+  const other = memStore();
+  other.s.project = { id: P, stage: "building" };
+  other.s.tasks = [{ id: "theirs", action: G2_APPROVE, status: "ready" }];
+  const o = await g2Step(other, ON);
+  assert.deepEqual(o, { phase: "fail", code: "fail-slug-taken", exit: 1 });
+  assert.deepEqual([other.s.seeds, other.s.raises, other.s.tasks[0].status], [0, 0, "ready"]);
+  // A purged run is reported, never seeded or raised again.
+  const done = memStore();
+  await g2Step(done, ON);
+  done.s.project.stage = "purged";
+  await g2Step(done, ON);
+  assert.deepEqual([done.s.seeds, done.s.raises], [1, 2]);
 });
 
 test("AT2: the phase follows the stored rows through to done", async () => {
@@ -97,7 +102,7 @@ test("AT2: the phase follows the stored rows through to done", async () => {
   assert.equal(g2Report(await st.rows()).phase, "waiting-cards", "one card still pending");
   decide(st, G2_REJECT, "rejected");
   let r = g2Report(await st.rows());
-  assert.deepEqual([r.phase, r.cards], ["waiting-linear", { [G2_APPROVE]: "approved", [G2_REJECT]: "rejected" }]);
+  assert.deepEqual([r.phase, r.cards, r.tasks], ["waiting-linear", { [G2_APPROVE]: "approved", [G2_REJECT]: "rejected" }, { [G2_APPROVE]: "ready", [G2_REJECT]: "blocked" }]);
   st.s.linear = { projectRows: 1, active: 3 };
   assert.equal(g2Report(await st.rows()).phase, "waiting-purge");
   st.s.project.stage = "archived";
@@ -141,6 +146,10 @@ test("AT3: contradictions are fail-*, never done", async () => {
     ["scan-missing", (st) => { st.s.lastScan = null; }],
     ["linear-still-active", (st) => { st.s.linear.active = 1; }],
     ["linear-never-created", (st) => { st.s.linear = { projectRows: 0, active: 0 }; }],
+    ["task-not-ready", (st) => { st.s.tasks[0].status = "running"; }],
+    ["task-not-ready", (st) => { st.s.tasks[0].status = "done"; }],
+    ["cards-missing", (st) => { st.s.cards = st.s.cards.slice(0, 1); }],
+    ["slug-taken", (st) => { st.s.owned = false; }],
   ];
   for (const [code, mutate] of cases) {
     const st = await done();
@@ -148,6 +157,11 @@ test("AT3: contradictions are fail-*, never done", async () => {
     const r = g2Report(await st.rows());
     assert.deepEqual([r.code, r.exit, r.phase], [`fail-${code}`, 1, "fail"], code);
   }
+  // A failed purge saves its scan and leaves the project archived: that is a failure too, not a wait.
+  const arch = await done();
+  arch.s.project.stage = "archived";
+  arch.s.lastScan = { hits: 1, errors: 0 };
+  assert.deepEqual([g2Report(await arch.rows()).code, g2Report(await arch.rows()).exit], ["fail-scan-leftovers", 1]);
   const pend = memStore();
   await g2Step(pend, ON);
   pend.s.tasks[0].status = "ready";
@@ -167,7 +181,7 @@ test("AT4: the CLI prints fixed codes, ids and counts only; errors are reduced t
     assert.ok(!text.includes(t.reason), "no card text");
   }
   assert.ok(!text.includes(KEY));
-  assert.deepEqual(Object.keys(r.out).sort(), ["cards", "code", "command", "exit", "linearActive", "linearProjectRows", "phase", "projectId"]);
+  assert.deepEqual(Object.keys(r.out).sort(), ["cards", "code", "command", "exit", "linearActive", "linearProjectRows", "phase", "projectId", "tasks"]);
   const boom = await g2Cli(["report"], async () => ({ rows: async () => { throw new Error(`connect failed password=${KEY}`); } }), env);
   assert.deepEqual(boom, { code: 1, out: { command: "report", error: "g2-run-error" } });
   const fixed = await g2Cli(["step"], async () => ({ rows: async () => { throw new Error("g2-run-seed-failed"); } }), env);

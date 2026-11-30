@@ -26,6 +26,8 @@ export const G2_PLAN = {
 export interface G2Card { action: string; id: string; status: string; taskStatus: string | null }
 export interface G2Rows {
   project: { id: string; stage: string } | null;
+  /** Codex PR278-r1: the project carries this run's own `g2-run.seeded` marker (a project that merely has the slug does not). */
+  owned: boolean;
   /** The newest card per action, with the status of the task it blocks. */
   cards: G2Card[];
   /** The project's Linear `resource` rows: the project row(s) ever created, and how many rows are still active. */
@@ -36,26 +38,31 @@ export interface G2Rows {
 
 export interface G2Store {
   rows(): Promise<G2Rows>;
-  /** Creates the project, milestone, module and two tasks once (keyed on the slug); returns the project id. */
-  seedProject(): Promise<{ projectId: string; created: boolean }>;
-  /** The two tasks' ids, by action. */
-  taskIds(projectId: string): Promise<Record<G2Action, string | null>>;
+  /**
+   * Creates the project (with its `g2-run.seeded` marker), milestone, module and two tasks in one transaction, once
+   * (keyed on the slug); returns the project id and the two task ids, by action.
+   */
+  seedProject(): Promise<{ projectId: string; created: boolean; tasks: Record<G2Action, string> }>;
   /** Raises one card blocking `taskId` (M2.3 `raiseCard`: validated, audited, KK notified). */
   raiseCard(projectId: string, action: G2Action, taskId: string): Promise<string>;
 }
 
 export type G2Exit = 0 | 1 | 3;
-export interface G2Report { phase: string; code: string; exit: G2Exit; projectId?: string; cards?: Record<string, string>; linearProjectRows?: number; linearActive?: number; scanHits?: number; scanErrors?: number }
+export interface G2Report { phase: string; code: string; exit: G2Exit; projectId?: string; cards?: Record<string, string>; tasks?: Record<string, string>; linearProjectRows?: number; linearActive?: number; scanHits?: number; scanErrors?: number }
 
 const INACTIVE = new Set(["archived", "purged"]);
-const DONE_TASK = new Set(["ready", "running", "done"]);
 
 /** Decision 4: the phase from stored rows. Every contradiction is a `fail-*`; only the full sequence is `done`. */
 export function g2Report(r: G2Rows): G2Report {
   if (!r.project) return { phase: "not-seeded", code: "not-seeded", exit: 3 };
+  // Codex PR278-r1 (high): a project with the slug that this run did not seed is never read as the run's evidence.
+  if (!r.owned) return { phase: "fail", code: "fail-slug-taken", exit: 1 };
+  const mine = r.cards.filter((c) => (ACTIONS as readonly string[]).includes(c.action));
   const base = {
     projectId: r.project.id,
-    cards: Object.fromEntries(r.cards.filter((c) => (ACTIONS as readonly string[]).includes(c.action)).map((c) => [c.action, c.status])),
+    cards: Object.fromEntries(mine.map((c) => [c.action, c.status])),
+    // Codex PR278-r1: the stored task states are part of the evidence (M2.3: `ready` after approve, `blocked` after reject).
+    tasks: Object.fromEntries(mine.map((c) => [c.action, c.taskStatus ?? "missing"])),
     linearProjectRows: r.linear.projectRows,
     linearActive: r.linear.active,
     ...(r.lastScan ? { scanHits: r.lastScan.hits, scanErrors: r.lastScan.errors } : {}),
@@ -74,19 +81,22 @@ export function g2Report(r: G2Rows): G2Report {
     if (c.status === "pending" && c.taskStatus !== "blocked") return fail("task-not-blocked");
   }
   if (ok?.status === "rejected" || no?.status === "approved") return fail("wrong-answer");
-  if (ok?.status === "approved" && !DONE_TASK.has(ok.taskStatus ?? "")) return fail("task-not-ready");
+  // The project is paused (decision 9), so nothing moves the approved task on: it must be exactly `ready`.
+  if (ok?.status === "approved" && ok.taskStatus !== "ready") return fail("task-not-ready");
   if (no?.status === "rejected" && no.taskStatus !== "blocked") return fail("task-not-blocked");
   const decided = ok?.status === "approved" && no?.status === "rejected";
+  // Codex PR278-r1: a stored scan with hits or scanner errors fails at any stage (a failed purge leaves it archived).
+  if (r.lastScan && (r.lastScan.hits > 0 || r.lastScan.errors > 0)) return fail("scan-leftovers");
+  // Cards are raised only right after the seed (decision 3), so a missing one is never raised again: it is a failure.
+  if (!ok || !no) return fail("cards-missing");
 
   if (purged) {
     if (!decided) return fail("purged-before-cards");
     if (r.linear.projectRows < 1) return fail("linear-never-created");
     if (r.linear.active > 0) return fail("linear-still-active");
     if (!r.lastScan) return fail("scan-missing");
-    if (r.lastScan.hits > 0 || r.lastScan.errors > 0) return fail("scan-leftovers");
     return { phase: "done", code: "pass", exit: 0, ...base };
   }
-  if (!ok || !no) return wait("waiting-cards", "cards-missing");
   if (!decided) return wait("waiting-cards");
   if (r.linear.projectRows < 1) return wait("waiting-linear", INACTIVE.has(stage) ? "archived-before-linear" : "waiting-linear");
   return wait("waiting-purge");
@@ -100,31 +110,17 @@ export function g2SeedAllowed(env: NodeJS.ProcessEnv): boolean {
 }
 
 /**
- * `step` (decisions 5–6): seeds when allowed and not yet seeded, raises a missing card while the project is active,
- * then reports. A project that exists in any stage is never seeded again (a purged run stays done).
+ * `step` (decisions 3, 5, 6): seeds when allowed and not yet seeded, and raises the two cards only right after its own
+ * seed created the project (Codex PR278-r1: never later, so no read-then-raise race can re-block a task or add a card
+ * to an archived project). An existing project, in any stage, is only reported.
  */
 export async function g2Step(store: G2Store, env: NodeJS.ProcessEnv): Promise<G2Report> {
-  let rows = await store.rows();
-  const allowed = g2SeedAllowed(env);
-  if (!rows.project) {
-    if (!allowed) return { phase: "not-seeded", code: "g2-run-off", exit: 3 };
-    await store.seedProject();
-    rows = await store.rows();
-    if (!rows.project) throw new Error("g2-run-seed-failed");
-  }
-  if (allowed && !INACTIVE.has(rows.project.stage)) {
-    const ids = await store.taskIds(rows.project.id);
-    let raised = false;
-    for (const a of ACTIONS) {
-      if (rows.cards.some((c) => c.action === a)) continue;
-      const t = ids[a];
-      if (!t) throw new Error("g2-run-task-missing");
-      await store.raiseCard(rows.project.id, a, t);
-      raised = true;
-    }
-    if (raised) rows = await store.rows();
-  }
-  return g2Report(rows);
+  const rows = await store.rows();
+  if (rows.project) return g2Report(rows);
+  if (!g2SeedAllowed(env)) return { phase: "not-seeded", code: "g2-run-off", exit: 3 };
+  const seeded = await store.seedProject();
+  if (seeded.created) for (const a of ACTIONS) await store.raiseCard(seeded.projectId, a, seeded.tasks[a]);
+  return g2Report(await store.rows());
 }
 
 type Db = { $transaction<T>(fn: (tx: any) => Promise<T>, o?: { timeout?: number; maxWait?: number }): Promise<T> };
@@ -148,7 +144,8 @@ export class PrismaG2Store implements G2Store {
   rows(): Promise<G2Rows> {
     return this.tx(async (tx) => {
       const project = await tx.project.findUnique({ where: { slug: G2_SLUG }, select: { id: true, stage: true } });
-      if (!project) return { project: null, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
+      if (!project) return { project: null, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
+      const owned = (await tx.auditEvent.count({ where: { projectId: project.id, action: "g2-run.seeded", actor: "system" } })) > 0;
       const cards: G2Card[] = [];
       for (const action of ACTIONS) {
         const c = await tx.approval.findFirst({ where: { projectId: project.id, action }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, status: true } });
@@ -161,32 +158,22 @@ export class PrismaG2Store implements G2Store {
       const ev = await tx.auditEvent.findFirst({ where: { projectId: project.id, action: "teardown.scan", actor: "system" }, orderBy: [{ occurredAt: "desc" }, { id: "desc" }], select: { details: true } });
       const d = ev?.details as { hits?: unknown; errors?: unknown } | null | undefined;
       const lastScan = d ? { hits: Array.isArray(d.hits) ? d.hits.length : 1, errors: Array.isArray(d.errors) ? d.errors.length : 1 } : null;
-      return { project: { id: project.id, stage: String(project.stage) }, cards, linear: { projectRows, active }, lastScan };
+      return { project: { id: project.id, stage: String(project.stage) }, owned, cards, linear: { projectRows, active }, lastScan };
     });
   }
 
-  seedProject(): Promise<{ projectId: string; created: boolean }> {
+  seedProject(): Promise<{ projectId: string; created: boolean; tasks: Record<G2Action, string> }> {
     return this.tx(async (tx) => {
       const found = await tx.project.findUnique({ where: { slug: G2_SLUG }, select: { id: true } });
-      if (found) return { projectId: found.id, created: false };
+      if (found) return { projectId: found.id, created: false, tasks: { [G2_APPROVE]: "", [G2_REJECT]: "" } as Record<G2Action, string> };
       // Decision 9: paused from the start, so no builder ever picks up its tasks (an approved task becomes `ready`).
       const p = await tx.project.create({ data: { ...G2_PLAN.project, stage: "building", pausedAt: new Date() }, select: { id: true } });
       const m = await tx.milestone.create({ data: { projectId: p.id, ...G2_PLAN.milestone }, select: { id: true } });
       const mod = await tx.module.create({ data: { projectId: p.id, milestoneId: m.id, ...G2_PLAN.module }, select: { id: true } });
-      for (const t of G2_PLAN.tasks) await tx.task.create({ data: { projectId: p.id, moduleId: mod.id, kind: "build", title: t.title, status: "ready" } });
+      const tasks = {} as Record<G2Action, string>;
+      for (const t of G2_PLAN.tasks) tasks[t.action] = (await tx.task.create({ data: { projectId: p.id, moduleId: mod.id, kind: "build", title: t.title, status: "ready" }, select: { id: true } })).id;
       await tx.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "g2-run.seeded", summary: "G2 run: throwaway project seeded", details: { slug: G2_SLUG } } });
-      return { projectId: p.id, created: true };
-    });
-  }
-
-  taskIds(projectId: string): Promise<Record<G2Action, string | null>> {
-    return this.tx(async (tx) => {
-      const out = { [G2_APPROVE]: null, [G2_REJECT]: null } as Record<G2Action, string | null>;
-      for (const t of G2_PLAN.tasks) {
-        const row = await tx.task.findFirst({ where: { projectId, title: t.title }, orderBy: [{ createdAt: "asc" }, { id: "asc" }], select: { id: true } });
-        out[t.action] = row?.id ?? null;
-      }
-      return out;
+      return { projectId: p.id, created: true, tasks };
     });
   }
 

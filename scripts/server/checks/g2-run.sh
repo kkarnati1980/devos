@@ -4,8 +4,9 @@
 # is on with that slug allow-listed (set only after KK's answer on DEVOS-46), then reports the run's phase from stored
 # rows. The rest of the run is KK's: approve one card, reject the other, then Remove project (archive, purge).
 # Exit 0 pass (phase done), 1 fail (a contradiction, an error or unreadable output), 3 skipped (not seeded, waiting for
-# KK or the sync, or DevOS not deployed). Prints only fields re-checked here (fixed codes, a uuid, card states, counts);
-# never a secret, a card text or a database message.
+# KK or the sync, or DevOS not deployed). On a readable report it prints that one JSON line, after every key and value
+# in it has been re-checked here (fixed codes, a uuid, card and task states, counts); never a secret, a card text or a
+# database message.
 set -uo pipefail
 EXEC_S="${G2_RUN_EXEC_SECONDS:-60}"
 CLI=(node deploy/with-db-url.mjs node apps/api/dist/g2-run-cli.js step)
@@ -45,25 +46,23 @@ summary="$(printf '%s' "$obj" | jq -r '
   def code: test("\\A[a-z0-9-]{1,60}\\z");
   def n: type == "number" and . >= 0 and . == floor and . < 1000000;
   def st: . == "pending" or . == "approved" or . == "rejected" or . == "expired";
+  def ts: . == "blocked" or . == "ready" or . == "running" or . == "done" or . == "failed" or . == "deadlocked" or . == "missing";
   if .command == "step" and (.phase | type) == "string" and (.phase | code) and (.code | type) == "string" and (.code | code)
      and (.exit == 0 or .exit == 1 or .exit == 3)
      and ((has("projectId") | not) or (.projectId | type == "string" and test("\\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\z")))
      and ((has("cards") | not) or (.cards | type == "object" and (keys - ["g2-run.approve-me", "g2-run.reject-me"]) == [] and all(.[]; type == "string" and st)))
+     and ((has("tasks") | not) or (.tasks | type == "object" and (keys - ["g2-run.approve-me", "g2-run.reject-me"]) == [] and all(.[]; type == "string" and ts)))
      and (. as $o | all(["linearProjectRows", "linearActive", "scanHits", "scanErrors"][]; . as $k | ($o | has($k) | not) or ($o[$k] | n)))
-     and ((keys - ["command", "phase", "code", "exit", "projectId", "cards", "linearProjectRows", "linearActive", "scanHits", "scanErrors"]) == [])
+     and ((keys - ["command", "phase", "code", "exit", "projectId", "cards", "tasks", "linearProjectRows", "linearActive", "scanHits", "scanErrors"]) == [])
      and (if .phase == "done" then .exit == 0 and .code == "pass" and has("projectId") and .linearActive == 0 and .scanHits == 0 and .scanErrors == 0 and .linearProjectRows >= 1
                                   and .cards["g2-run.approve-me"] == "approved" and .cards["g2-run.reject-me"] == "rejected"
+                                  and .tasks["g2-run.approve-me"] == "ready" and .tasks["g2-run.reject-me"] == "blocked"
           elif .phase == "fail" then .exit == 1 and (.code | startswith("fail-"))
           else .exit == 3 and (.code | startswith("fail-") | not) end)
-  then
-    "\(.exit)|\(.phase)|\(.code)|\(.projectId // "-")|\(.cards["g2-run.approve-me"] // "-")|\(.cards["g2-run.reject-me"] // "-")|\(.linearProjectRows // "-")|\(.linearActive // "-")|\(.scanHits // "-")|\(.scanErrors // "-")"
+  then "\(.exit)"
   else error("bad") end' 2>/dev/null)" || { echo "fail: unreadable G2 run output"; exit 1; }
-IFS='|' read -r ex phase code pid ok no lrows lact shits serrs <<<"$summary"
+ex="$summary"
 [[ "$ex" == "$rc" ]] || { echo "fail: G2 run exit $rc disagrees with its phase"; exit 1; }
-echo "G2 run: phase $phase ($code)"
-[[ "$pid" != - ]] && echo "  project $pid; approve-me card $ok, reject-me card $no; Linear project rows $lrows, active Linear rows $lact; last leftover scan: $shits hit(s), $serrs scanner error(s)"
-case "$rc" in
-  0) echo "ok: G2 run done (KK approved one card and rejected the other; the project appeared in Linear and closed on purge; the leftover scan found 0)"; exit 0 ;;
-  1) echo "fail: G2 run $code"; exit 1 ;;
-  *) echo "skipped: G2 run $phase"; exit 3 ;;
-esac
+# AT6 (Codex PR278-r1): the output is the validated report line itself, so each re-check comment stores the record.
+printf '%s\n' "$obj"
+exit "$rc"
