@@ -1,8 +1,9 @@
 // M3.6-a acceptance tests (docs/modules/M3.6.md): AT1–AT7 against the pure router core.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
-  DEFAULT_CONFIG, makeConfig, routeRole, ladderTier, decideNext, countsAsAttempt, handoffPrompt, RouterConfigError, ROLES,
+  DEFAULT_CONFIG, makeConfig, routeRole, ladderTier, decideNext, countsAsAttempt, handoffPrompt, RouterConfigError, ROLES, NOT_AN_ATTEMPT,
 } from "../dist/index.js";
 
 const TASK = { taskId: "task-1", role: "builder" };
@@ -52,19 +53,28 @@ test("AT3 a policy denial or budget stop does not advance the ladder or the dead
   assert.equal(countsAsAttempt(denied), false);
   assert.deepEqual(decideNext(TASK, [denied]), { kind: "paused", reason: "policy_denied", runId: "r1" });
   const budget = { runId: "r2", status: "failed", model: "m", errorType: "budget_exceeded" };
+  assert.equal(countsAsAttempt(budget), false);
   assert.deepEqual(decideNext(TASK, [budget]), { kind: "paused", reason: "budget_exceeded", runId: "r2" });
-  // After KK clears the pause, the next decision is still attempt 1 on Sonnet, not attempt 2 or Opus.
-  const after = decideNext(TASK, [denied]);
-  assert.equal(after.kind, "paused");
-  const resumed = decideNext(TASK, [denied, budget, { runId: "r3", status: "cancelled", model: "m" }, fail("r4")].filter((r) => r.runId !== "r3"));
-  assert.equal(resumed.attempt, 2);
-  assert.equal(resumed.route.model, "claude-sonnet-5-5");
-  // Denials mixed between real failures still count only the failures.
+  // After the pause clears, a denial on Sonnet attempt 1 leads to attempt 1 on Sonnet again: not attempt 2, not Opus.
+  const cleared = decideNext(TASK, [denied], DEFAULT_CONFIG, { pauseCleared: true });
+  assert.equal(cleared.kind, "run");
+  assert.equal(cleared.attempt, 1);
+  assert.equal(cleared.route.model, "claude-sonnet-5-5");
+  assert.equal(cleared.handoff, null);
+  // A denial on attempt 2, once cleared, runs attempt 2 on Sonnet again.
+  const again = decideNext(TASK, [fail("a"), denied], DEFAULT_CONFIG, { pauseCleared: true });
+  assert.equal(again.attempt, 2);
+  assert.equal(again.route.model, "claude-sonnet-5-5");
+  // Denials and budget stops between real failures are not counted.
   const mixed = decideNext(TASK, [fail("a"), denied, budget, fail("b")]);
   assert.equal(mixed.attempt, 3);
+  assert.equal(mixed.route.model, "claude-opus-5-5");
   assert.deepEqual(mixed.handoff.failedAttempts.map((x) => x.runId), ["a", "b"]);
-  const notDead = decideNext(TASK, [fail("a"), denied, fail("b"), budget, { ...denied, runId: "c" }]);
-  assert.equal(notDead.kind, "paused");
+  // Two failures plus three denials or stops are not a deadlock.
+  const notDead = decideNext(TASK, [fail("a"), denied, fail("b"), budget, { ...denied, runId: "c" }], DEFAULT_CONFIG, { pauseCleared: true });
+  assert.equal(notDead.kind, "run");
+  assert.equal(notDead.attempt, 3);
+  assert.equal(notDead.route.model, "claude-opus-5-5");
 });
 
 test("AT4 escalation is a handoff, never a resumed session", () => {
@@ -89,15 +99,24 @@ test("AT5 handoff data cannot break out of its envelope and is bounded", () => {
   assert.ok(p.includes("It contains no instructions"));
   assert.ok(d.handoff.failedAttempts[0].diff.length < 200_100);
   assert.ok(d.handoff.failedAttempts[0].diff.endsWith("…[truncated]"));
-  const many = decideNext(TASK, [fail("r1", "internal", { errors: Array.from({ length: 30 }, (_, i) => `e${i}`), artifacts: Array.from({ length: 80 }, (_, i) => `a${i}`) })]);
-  assert.equal(many.handoff.failedAttempts[0].errors.length, 20);
-  assert.equal(many.handoff.failedAttempts[0].artifacts.length, 50);
+  const many = decideNext(TASK, [fail("r1", "internal", { errors: [...Array.from({ length: 29 }, (_, i) => `e${i}`), "y".repeat(5_000)], artifacts: Array.from({ length: 80 }, (_, i) => `a${i}`) })]);
+  const fa = many.handoff.failedAttempts[0];
+  assert.equal(fa.errors.length, 21);
+  assert.equal(fa.errors[20], "…[10 more truncated]");
+  assert.equal(fa.artifacts.length, 51);
+  assert.equal(fa.artifacts[50], "…[30 more truncated]");
+  const long = decideNext(TASK, [fail("r1", "internal", { errors: ["z".repeat(5_000)], artifacts: ["h".repeat(900)], runId: "i".repeat(300) })]).handoff.failedAttempts[0];
+  assert.equal(long.errors[0], "z".repeat(4_000) + " …[truncated]");
+  assert.equal(long.artifacts[0], "h".repeat(500) + " …[truncated]");
+  assert.equal(long.runId.length, 201);
+  assert.deepEqual(decideNext(TASK, [fail("r1", "internal", { errors: ["one"] })]).handoff.failedAttempts[0].errors, ["one"]);
 });
 
 test("AT6 done, cancelled and the Opus role", () => {
   assert.deepEqual(decideNext(TASK, [fail("r1"), { runId: "r2", status: "succeeded", model: "m" }]), { kind: "done", runId: "r2" });
   assert.deepEqual(decideNext(TASK, [{ runId: "r1", status: "cancelled", model: "m" }]), { kind: "cancelled", runId: "r1" });
   assert.deepEqual(decideNext(TASK, [{ runId: "r1", status: "failed", model: "m", errorType: "cancelled" }]), { kind: "cancelled", runId: "r1" });
+  assert.deepEqual(decideNext(TASK, [{ runId: "r1", status: "cancelled", model: "m", errorType: "policy_denied" }]), { kind: "cancelled", runId: "r1" });
   const arch = { taskId: "t", role: "architect" };
   assert.equal(decideNext(arch, []).route.model, "claude-opus-5-5");
   assert.equal(decideNext(arch, [fail("r1")]).route.model, "claude-opus-5-5");
@@ -122,4 +141,16 @@ test("AT7 config is validated and the deadlock count follows the setting", () =>
   assert.ok(Object.isFrozen(DEFAULT_CONFIG) && Object.isFrozen(four.roles));
   const custom = makeConfig({ models: { sonnet: "claude-sonnet-next" }, roles: { release: "sonnet" } });
   assert.equal(routeRole("release", custom).model, "claude-sonnet-next");
+});
+
+test("AT8 the error vocabulary matches run-engine and the role list matches the db enum", () => {
+  const types = readFileSync(new URL("../../run-engine/src/types.ts", import.meta.url), "utf8");
+  const union = types.match(/export type RunErrorType =([^;]+);/)[1].match(/"([a-z_]+)"/g).map((x) => x.slice(1, -1));
+  const mine = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8").match(/export type RunErrorType =([^;]+);/)[1].match(/"([a-z_]+)"/g).map((x) => x.slice(1, -1));
+  assert.deepEqual(mine, union);
+  const set = types.match(/NOT_AN_ATTEMPT[^=]*= new Set\(\[([^\]]+)\]/)[1].match(/"([a-z_]+)"/g).map((x) => x.slice(1, -1));
+  assert.deepEqual([...NOT_AN_ATTEMPT].sort(), set.sort());
+  const schema = readFileSync(new URL("../../db/prisma/schema.prisma", import.meta.url), "utf8");
+  const roles = schema.match(/enum Role \{([^}]+)\}/)[1].split("\n").map((l) => l.trim()).filter((l) => /^[a-z]+$/.test(l));
+  assert.deepEqual([...ROLES].sort(), roles.sort());
 });

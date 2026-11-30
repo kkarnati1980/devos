@@ -147,33 +147,53 @@ const MAX_DIFF_CHARS = 200_000;
 const MAX_ERRORS = 20;
 const MAX_ERROR_CHARS = 4_000;
 const MAX_ARTIFACTS = 50;
+const MAX_HANDLE_CHARS = 500;
+const MAX_ID_CHARS = 200;
+
+const cut = (s: string, max: number, mark: string): string => (s.length > max ? s.slice(0, max) + mark : s);
+
+/** Keeps the first `max` items and, when some are dropped, adds one marker item saying how many. */
+function capList(items: readonly string[], max: number, each: number): string[] {
+  const kept = items.slice(0, max).map((e) => cut(e, each, " …[truncated]"));
+  if (items.length > max) kept.push(`…[${items.length - max} more truncated]`);
+  return kept;
+}
 
 function handoffOf(taskId: string, failed: AttemptRecord[]): Handoff {
   return {
     taskId,
     failedAttempts: failed.map((r) => ({
-      runId: r.runId,
-      model: r.model,
+      runId: cut(r.runId, MAX_ID_CHARS, "…"),
+      model: cut(r.model, MAX_ID_CHARS, "…"),
       errorType: r.errorType ?? null,
-      errors: (r.errors ?? []).slice(0, MAX_ERRORS).map((e) => (e.length > MAX_ERROR_CHARS ? e.slice(0, MAX_ERROR_CHARS) + " …[truncated]" : e)),
-      diff: r.diff === undefined ? null : r.diff.length > MAX_DIFF_CHARS ? r.diff.slice(0, MAX_DIFF_CHARS) + "\n…[truncated]" : r.diff,
-      artifacts: (r.artifacts ?? []).slice(0, MAX_ARTIFACTS),
+      errors: capList(r.errors ?? [], MAX_ERRORS, MAX_ERROR_CHARS),
+      diff: r.diff === undefined ? null : cut(r.diff, MAX_DIFF_CHARS, "\n…[truncated]"),
+      artifacts: capList(r.artifacts ?? [], MAX_ARTIFACTS, MAX_HANDLE_CHARS),
     })),
   };
 }
 
 /**
  * What to do next for one task, from its finished runs (oldest first). Pure and deterministic.
- * - The last run decides done / paused / cancelled; a pause never advances the ladder.
+ * - The last run decides done / cancelled / paused; a pause never advances the ladder.
+ * - `pauseCleared`: the wiring sets it once the pause's cause is resolved (the M1.7 card approved, or the
+ *   budget raised); the paused run is then skipped and the same attempt number runs again on the same tier.
  * - Otherwise the next attempt is counted failures + 1 on `ladderTier`; at `deadlockAttempts` counted failures the task is deadlocked.
  */
-export function decideNext(task: { taskId: string; role: Role }, history: readonly AttemptRecord[], config: RouterConfig = DEFAULT_CONFIG): Decision {
+export function decideNext(
+  task: { taskId: string; role: Role },
+  history: readonly AttemptRecord[],
+  config: RouterConfig = DEFAULT_CONFIG,
+  opts: { pauseCleared?: boolean } = {},
+): Decision {
   const base = routeRole(task.role, config).tier;
   const last = history[history.length - 1];
   if (last) {
     if (last.status === "succeeded") return { kind: "done", runId: last.runId };
-    if (last.errorType === "policy_denied" || last.errorType === "budget_exceeded") return { kind: "paused", reason: last.errorType, runId: last.runId };
     if (last.status === "cancelled" || last.errorType === "cancelled") return { kind: "cancelled", runId: last.runId };
+    if ((last.errorType === "policy_denied" || last.errorType === "budget_exceeded") && !opts.pauseCleared) {
+      return { kind: "paused", reason: last.errorType, runId: last.runId };
+    }
   }
   const failed = history.filter(countsAsAttempt);
   if (failed.length >= config.deadlockAttempts) return { kind: "deadlocked", attempts: failed.length, handoff: handoffOf(task.taskId, failed) };
