@@ -1,7 +1,8 @@
 // DEVOS-258 (docs/modules/G2-run.md): the G2 run CLI's output shape. Part 1a (DEVOS-260) holds the pure core: the
 // command grammar, the fixed error codes and the one JSON line per answer. The entry point that runs it inside the
-// deployed API container on the lock connection (`step`, `report`) is part 1b (DEVOS-266).
+// deployed API container on the lock connection (`step`, `report`) is at the end (part 1b, DEVOS-266).
 // Exit codes: 0 done, 1 fail, 3 waiting / off, 2 usage.
+import { fileURLToPath } from "node:url";
 import type { G2Report } from "./g2-run.js";
 
 export type G2Command = "report" | "step";
@@ -34,4 +35,40 @@ export async function g2Cli(argv: string[], run: (cmd: G2Command) => Promise<G2R
   } catch (e) {
     return { code: 1, out: { command: cmd, error: g2ErrorCode(e) } };
   }
+}
+
+// Part 1b (DEVOS-266): the entry point, run inside the deployed API container by `scripts/server/checks/g2-run.sh`
+// (`docker exec … node deploy/with-db-url.mjs node apps/api/dist/g2-run-cli.js <command>`).
+async function main(env: NodeJS.ProcessEnv): Promise<G2CliResult> {
+  // 8 s per statement: the run lock lives 12× that (96 s) plus an 8 s connection wait, under the check's 115 s exec timeout.
+  const timeoutMs = 8_000;
+  const argv = process.argv.slice(2);
+  const cmd = parseG2Command(argv);
+  if (!cmd) return { code: 2, out: { error: "usage", usage: G2_USAGE } };
+  // No database here: the same report shape as every other answer (the check validates the shape).
+  if (!env.DATABASE_URL) return { code: 3, out: { command: cmd, phase: "not-seeded", code: "database-not-configured", exit: 3 } };
+  const dbModuleName = "@devos/db";
+  const { createDb } = (await import(dbModuleName)) as { createDb: (u: string) => any };
+  const db = createDb(env.DATABASE_URL);
+  try {
+    const { g2ReadReport, g2Step, PrismaG2Store } = await import("./g2-run.js");
+    // M2.3 as the probe CLI wires it: it never approves (no KK session verifies, no grant issuer). No notifier: KK is
+    // sent step-by-step instructions for this run, and the cards show in the dashboard (decision 8).
+    const { Approvals, PrismaApprovalStore } = await import("./approvals.js");
+    const notWired = async (): Promise<never> => { throw new Error("g2-run-not-wired"); };
+    const raise = (h: any, input: unknown, blocks: string[]) =>
+      new Approvals({ store: new PrismaApprovalStore(h, timeoutMs), grants: { issueGrant: notWired, revokeGrant: notWired }, notifier: null, verifyKkSession: () => false }).raiseCard(input, blocks);
+    const store = new PrismaG2Store(db, raise, timeoutMs);
+    return await g2Cli(argv, (c) => (c === "step" ? g2Step(store, env) : g2ReadReport(store)));
+  } finally {
+    await db.$disconnect?.().catch(() => {});
+  }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  main(process.env).then(
+    (r) => { process.stdout.write(`${JSON.stringify(r.out)}\n`, () => process.exit(r.code)); },
+    // Codex PR278-r3: a failure outside g2Cli (e.g. the database module fails to load) keeps the command key too.
+    (e) => { process.stdout.write(`${JSON.stringify({ command: parseG2Command(process.argv.slice(2)) ?? "usage", error: g2ErrorCode(e) })}\n`, () => process.exit(1)); },
+  );
 }
