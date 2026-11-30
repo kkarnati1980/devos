@@ -102,6 +102,15 @@ test("AT6: a line that disagrees with its exit, its evidence, or its shape fails
     ['{"command":"step","error":"g2-run-error"}', 3],
     ["not json", 1],
     ["", 1],
+    // Codex PR291-r1: the whole stdout is exactly one line; a second line, a blank line or leading output is refused.
+    [`${JSON.stringify(d)}\n${JSON.stringify({ ...d, phase: "fail", code: "fail-wrong-answer", exit: 1 })}`, 0],
+    [`${JSON.stringify(d)}\nnoise`, 0],
+    [`${JSON.stringify(d)}\n`, 0],
+    [`noise\n${JSON.stringify(d)}`, 0],
+    [`\n${JSON.stringify(d)}`, 0],
+    // Codex PR291-r1: an escaped trailing newline in projectId does not pass the UUID shape (\z, not $).
+    [JSON.stringify({ ...d, projectId: `${P}\n` }), 0],
+    [JSON.stringify({ ...d, projectId: `${P}x` }), 0],
   ];
   for (const [l, rc] of bad) {
     const r = run(l, rc);
@@ -145,4 +154,14 @@ test("AT6 cross-check: the check's jq port of g2Phase equals the built g2Phase o
 test("AT6: the check accepts exactly the CLI's fixed error codes (no drift from G2_ERRORS)", async () => {
   const { G2_ERRORS } = await import("../../apps/api/dist/g2-run-cli.js");
   assert.ok(readFileSync(CHECK, "utf8").includes(`(${JSON.stringify([...G2_ERRORS]).replaceAll(",", ", ")} | index([$v.error])`));
+});
+
+test("AT6: the check's own bounds are fixed and stay under the server agent's 120 s (Codex PR291-r1)", () => {
+  const src = readFileSync(CHECK, "utf8");
+  assert.ok(!/\$\{?G2_[A-Z_]*SECONDS/.test(src), "no environment override of a bound");
+  const bounds = [...src.matchAll(/timeout -k (\d+) (\d+) docker/g)].map((m) => Number(m[1]) + Number(m[2]));
+  assert.equal(bounds.length, 2, "docker ps and docker exec are both bounded");
+  assert.ok(bounds.reduce((a, b) => a + b, 0) <= 117, String(bounds));
+  // The exec bound stays above the CLI's own 109 s bound (G2-run.md decision 3 and "The deadline reports, it does not decide").
+  assert.ok(Number(src.match(/timeout -k \d+ (\d+) docker exec/)[1]) > 109);
 });
