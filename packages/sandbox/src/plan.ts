@@ -39,6 +39,7 @@ export const IMAGE_CONFIG_FORMAT = "{{json .Config}}";
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const MAX_ENV = 256;
+const MAX_CONFIG = 1024 * 1024;
 
 /**
  * Design note "One map, then the rules" (split of #279): the image config first becomes a well-formed map, and only the
@@ -48,7 +49,8 @@ const MAX_ENV = 256;
  */
 export function imageEnvMap(output: string): Map<string, string> {
   const badImg = (m: string): never => { throw new SandboxError("bad_image", m); };
-  if (typeof output !== "string") return badImg("image config is not text");
+  // Pre-review: the inspect output is bounded too (part c's driver also caps the stdout it reads).
+  if (typeof output !== "string" || output.length > MAX_CONFIG) return badImg("image config is not text of a bounded size");
   let cfg: unknown;
   try { cfg = JSON.parse(output); } catch { return badImg("image config is not JSON"); }
   if (typeof cfg !== "object" || cfg === null || Array.isArray(cfg)) return badImg("image config is not an object");

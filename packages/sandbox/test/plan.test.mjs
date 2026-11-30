@@ -139,7 +139,6 @@ test("AT4: no secret from the caller's environment or the key file reaches any a
     const text = JSON.stringify(p);
     assert.ok(!text.includes(FAKE), "neither the planted env value nor the key file's bytes are in any argv");
     assert.ok(!/ANTHROPIC_API_KEY|GITHUB_TOKEN|HMAC/.test(text), "no secret name is passed");
-    // The key file is mounted into the proxy only, read-only; the sandbox never sees its path.
     // The proxy mounts the launcher's per-run copy, never the vault file itself; the sandbox sees neither path.
     assert.ok(p.steps[1].includes(`type=bind,source=/run/devos-sandbox/keys/${RUN}/model-key,target=/run/devos/model-key,readonly`));
     assert.ok(!text.includes(keyFile), "the vault path is in no argv");
@@ -158,6 +157,7 @@ test("AT2 (design note \"One map, then the rules\", Codex PR279-r5): a repeated 
     for (const k of ["proxy", "sandbox"]) assert.equal(code(() => checkImageConfig(JSON.stringify({ Env: env }), k)), "bad_image", `${k} ${env}`);
   }
   assert.deepEqual([...imageEnvMap(JSON.stringify({ Env: ["A=1", "B=x=y"] }))], [["A", "1"], ["B", "x=y"]]);
+  assert.equal(code(() => imageEnvMap(`{"Env":[],"Labels":{"x":"${"y".repeat(1024 * 1024)}"}}`)), "bad_image", "the output size is bounded");
   assert.equal(code(() => imageEnvMap(JSON.stringify({ Env: new Array(257).fill(0).map((_, i) => `N${i}=1`) }))), "bad_image");
   // An own "__proto__" key in the JSON is a key, not a prototype supplying Env.
   assert.equal(code(() => checkImageConfig('{"__proto__": {"Env": ["GITHUB_TOKEN=x"]}}', "sandbox")), "ok");
