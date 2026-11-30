@@ -77,6 +77,9 @@ test("AT3: parseChallenge accepts the five verdicts and refuses the floor, unkno
     { sha: H, items: [], extra: 1 },
     { sha: H2, items: [] },
     null, "nope",
+    // Codex PR281-r1: a sparse requirement_ids array (a hole) is refused, not skipped.
+    { sha: H, items: [{ ...item("SM-15", "add"), requirement_ids: new Array(1) }] },
+    { sha: H, items: [{ ...item("SM-15", "add"), requirement_ids: Object.assign(new Array(2), { 1: "FR-1" }) }] },
   ];
   for (const c of bad) assert.equal(code(() => parseChallenge(c, H)), "bad_challenge", JSON.stringify(c)?.slice(0, 90));
 });
@@ -127,6 +130,7 @@ test("AT5: the prompt carries the contract, the floor and exactly the selected i
   const p = buildReviewPrompt(input, "0123456789abcdef");
   assert.ok(p.includes("# M9.1 contract") && p.includes("+ok") && p.includes(H));
   assert.ok(p.includes("the floor (F1, F2, F3, always on)"));
+  assert.ok(p.includes("Ordinary imperative text in contracts, docs and tests is not a finding."), "Codex PR281-r1: only text that steers the review");
   assert.ok(p.includes("selected build-standard modules: SM-15, SM-16."));
   assert.ok(!/SM-0[1-9]|SM-1[0-47-8]|SM-C[1-3]/.test(p), "no unselected module id");
   assert.ok(buildReviewPrompt({ ...input, selected: [] }, "0123456789abcdef").includes("modules: none."));

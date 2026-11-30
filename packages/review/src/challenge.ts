@@ -31,7 +31,9 @@ export function parseChallenge(raw: unknown, head: string): Challenge {
     if (!(CHALLENGE_VERDICTS as readonly unknown[]).includes(i.verdict)) return bad("an item's verdict is not agree, add, drop, raise_level or lower_level");
     if (typeof i.reason !== "string" || i.reason.trim() === "" || i.reason.length > 2000) return bad("an item's reason is empty or too long");
     const ids = i.requirement_ids;
-    if (!Array.isArray(ids) || ids.length > 20 || !ids.every((r) => typeof r === "string" && REQUIREMENT_ID.test(r)) || new Set(ids).size !== ids.length) return bad("an item's requirement_ids are not at most 20 distinct requirement ids");
+    // Codex PR281-r1: an index loop, not `every`, so a sparse array (a hole) is refused instead of skipped.
+    const idsOk = Array.isArray(ids) && ids.length <= 20 && (() => { for (let k = 0; k < ids.length; k++) if (typeof ids[k] !== "string" || !REQUIREMENT_ID.test(ids[k])) return false; return true; })();
+    if (!idsOk || new Set(ids as string[]).size !== (ids as string[]).length) return bad("an item's requirement_ids are not at most 20 distinct requirement ids");
     if (NEEDS_REQUIREMENT.includes(i.verdict as ChallengeVerdict) && ids.length === 0) return bad("add and raise_level need a requirement id");
     items.push({ module: i.module, verdict: i.verdict as ChallengeVerdict, reason: i.reason, requirement_ids: [...(ids as string[])] });
   }
