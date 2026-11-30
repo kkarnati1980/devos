@@ -450,7 +450,23 @@ test("AT1 (Codex PR280-r5): the statement's row of a project without the marker 
   assert.deepEqual(scanOf({ details: { hits: [], errors: [] } }), { hits: 0, errors: 0 });
   assert.match(G2_ROWS_SQL, /jsonb_build_object\('details', a\.details\)/);
   // Ownership is in the statement too: every evidence column is under CASE WHEN owned.
-  for (const col of ["stage", "cards", "project_rows", "active", "scan"]) assert.match(G2_ROWS_SQL, new RegExp(`CASE WHEN o\\.owned THEN [\\s\\S]*? END AS ${col}`), col);
+  // Codex PR290-r9: checked per column, not by one regex that could span columns. The select list is split into its
+  // top-level columns (each starts a line at two spaces); each evidence column must be exactly one expression that
+  // starts with the owned guard and holds no other CASE, and the list must hold no other column.
+  const list = G2_ROWS_SQL.slice(G2_ROWS_SQL.indexOf("\nSELECT ") + 1, G2_ROWS_SQL.lastIndexOf("\nFROM o"));
+  const cols = list.split(/\n(?=  \S)/).slice(1).map((c) => c.replace(/,$/, ""));
+  assert.deepEqual(cols.map((c) => /END AS (\w+)$/.exec(c)?.[1]), ["stage", "cards", "project_rows", "active", "scan"]);
+  assert.ok(list.startsWith("SELECT o.id::text AS id, o.owned,\n"), "only the id and the marker are outside the guard");
+  for (const c of cols) {
+    assert.ok(c.startsWith("  CASE WHEN o.owned THEN (SELECT ") && c.endsWith(") END AS " + /END AS (\w+)$/.exec(c)[1]), c.slice(0, 60));
+    assert.equal(c.match(/\bCASE\b/g).length, 1, c.slice(0, 60));
+    assert.equal(c.match(/\bEND\b/g).length, 1, c.slice(0, 60));
+  }
+  // The weakening r9 describes is caught: a column whose guard is CASE WHEN TRUE fails the check above.
+  const weak = G2_ROWS_SQL.replace("CASE WHEN o.owned THEN (SELECT coalesce(json_agg", "CASE WHEN TRUE THEN (SELECT coalesce(json_agg");
+  assert.notEqual(weak, G2_ROWS_SQL);
+  const wcols = weak.slice(weak.indexOf("\nSELECT ") + 1, weak.lastIndexOf("\nFROM o")).split(/\n(?=  \S)/).slice(1);
+  assert.ok(wcols.some((c) => !c.startsWith("  CASE WHEN o.owned THEN (SELECT ")));
 });
 
 
