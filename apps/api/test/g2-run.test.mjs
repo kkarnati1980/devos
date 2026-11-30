@@ -240,10 +240,9 @@ test("AT3: contradictions are fail-*, never done", async () => {
     ["task-not-ready", (st) => { st.s.tasks[0].status = "done"; }],
     ["cards-missing", (st) => { st.s.cards = st.s.cards.slice(0, 1); }],
     ["slug-taken", (st) => { st.s.owned = false; }],
-    // Codex PR280-r1: the order is both answers, then the removal. A card answered or raised at or after the archive fails.
-    ["after-archive", (st) => { st.s.project.archivedAt = new Date(2000); st.s.cards[1].decidedAt = new Date(3000); }],
-    ["after-archive", (st) => { st.s.project.archivedAt = new Date(2000); st.s.cards[0].decidedAt = new Date(2000); }],
-    ["after-archive", (st) => { st.s.project.archivedAt = new Date(2000); st.s.cards[0].createdAt = new Date(2500); st.s.cards[0].decidedAt = new Date(1500); }],
+    // Codex PR280-r1: a card raised at or after the archive fails (the lifecycle lock keeps the step from doing that).
+    ["after-archive", (st) => { st.s.project.archivedAt = new Date(2000); st.s.cards[1].createdAt = new Date(3000); }],
+    ["after-archive", (st) => { st.s.project.archivedAt = new Date(2000); st.s.cards[0].createdAt = new Date(2000); }],
   ];
   for (const [code, mutate] of cases) {
     const st = await done();
@@ -254,12 +253,15 @@ test("AT3: contradictions are fail-*, never done", async () => {
     const { phase, code: c, exit, projectId, ...evidence } = r;
     assert.deepEqual(g2Phase(evidence), { phase, code: c, exit }, `recomputed ${code}`);
   }
-  // Answers before the archive pass.
-  const inOrder = await done();
-  inOrder.s.project.archivedAt = new Date(2000);
-  for (const c of inOrder.s.cards) { c.createdAt = new Date(500); c.decidedAt = new Date(1999); }
-  const io = g2Report(await inOrder.rows());
-  assert.deepEqual([io.code, io.afterArchive], ["pass", 0]);
+  // Cards raised before the archive pass. Codex PR280-r2: when they were answered is not evidence (decision 4), so an
+  // answer stamped after the archive (M2.3 answers a card of an archived project the same way) does not change the phase.
+  for (const decidedAt of [new Date(1999), new Date(5000)]) {
+    const inOrder = await done();
+    inOrder.s.project.archivedAt = new Date(2000);
+    for (const c of inOrder.s.cards) { c.createdAt = new Date(500); c.decidedAt = decidedAt; }
+    const io = g2Report(await inOrder.rows());
+    assert.deepEqual([io.code, io.afterArchive], ["pass", 0]);
+  }
   // Pre-review r5: active Linear child rows without the project row contradict (decided or still waiting on cards).
   for (const undecided of [false, true]) {
     const st = await done();

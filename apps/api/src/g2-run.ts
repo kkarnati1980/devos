@@ -26,8 +26,8 @@ export const G2_PLAN = {
 
 export interface G2Card {
   action: string; id: string; status: string; taskStatus: string | null;
-  /** Codex PR280-r1: when the card was raised and answered, to compare with the project's archive (absent: unknown). */
-  createdAt?: Date | null; decidedAt?: Date | null;
+  /** Codex PR280-r1: when the card was raised (database clock), to compare with the project's archive (absent: unknown). */
+  createdAt?: Date | null;
 }
 export interface G2Rows {
   /** `archivedAt`: the current archive's time (kept by purge), null or absent when never archived. */
@@ -83,8 +83,9 @@ export interface G2Evidence {
   linearProjectRows: number;
   linearActive: number;
   /**
-   * Codex PR280-r1: how many of this run's cards were raised or answered at or after the project's current archive.
-   * The run's order is: both answers, then the removal; anything else is a failure, however the final rows look.
+   * Codex PR280-r1: how many of this run's cards were raised at or after the project's current archive (any count above
+   * 0 fails). Codex PR280-r2: when the answers landed relative to the archive is not evidence (contract decision 4): no
+   * stored clock gives commit order, and M2.3 answers a card of an archived project the same way.
    */
   afterArchive: number;
   /** The newest stored leftover scan; both present or both absent. */
@@ -108,7 +109,7 @@ export function g2Evidence(r: G2Rows): G2Evidence {
     tasks: Object.fromEntries(mine.map((c) => [c.action, c.taskStatus ?? "missing"])),
     linearProjectRows: r.linear.projectRows,
     linearActive: r.linear.active,
-    afterArchive: at === undefined ? 0 : mine.filter((c) => late(c.createdAt) || late(c.decidedAt)).length,
+    afterArchive: at === undefined ? 0 : mine.filter((c) => late(c.createdAt)).length,
     ...(r.lastScan ? { scanHits: r.lastScan.hits, scanErrors: r.lastScan.errors } : {}),
   };
 }
@@ -277,10 +278,10 @@ export class PrismaG2Store implements G2Store {
       const owned = (await tx.auditEvent.count({ where: { projectId: project.id, action: "g2-run.seeded", actor: "system" } })) > 0;
       const cards: G2Card[] = [];
       for (const action of ACTIONS) {
-        const c = await tx.approval.findFirst({ where: { projectId: project.id, action }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, status: true, createdAt: true, decidedAt: true } });
+        const c = await tx.approval.findFirst({ where: { projectId: project.id, action }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, status: true, createdAt: true } });
         if (!c) continue;
         const b = await tx.taskBlocker.findFirst({ where: { approvalId: c.id, task: { projectId: project.id } }, select: { task: { select: { status: true } } } });
-        cards.push({ action, id: c.id, status: String(c.status), taskStatus: b ? String(b.task.status) : null, createdAt: c.createdAt ?? null, decidedAt: c.decidedAt ?? null });
+        cards.push({ action, id: c.id, status: String(c.status), taskStatus: b ? String(b.task.status) : null, createdAt: c.createdAt ?? null });
       }
       const projectRows = await tx.resource.count({ where: { projectId: project.id, provider: "linear", kind: "project" } });
       const active = await tx.resource.count({ where: { projectId: project.id, provider: "linear", status: "active" } });

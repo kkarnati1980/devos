@@ -94,11 +94,11 @@ test("AT5 on Postgres: the report reads the cards' tasks, the Linear rows and th
   assert.deepEqual(done.tasks, { [G2_APPROVE]: "ready", [G2_REJECT]: "blocked" }, "the stored task states are in the evidence");
   assert.equal(done.afterArchive, 0);
 
-  // Codex PR280-r1: an answer stored at or after the archive breaks the run's order, whatever the final rows say.
+  // Codex PR280-r1: a card raised at or after the archive (database clock on both sides) breaks the run's order.
   const arch = (await db.project.findUnique({ where: { id: p.id } })).archivedAt;
-  await db.approval.update({ where: { id: no.id }, data: { decidedAt: new Date(arch.getTime() + 1) } });
+  await db.approval.update({ where: { id: no.id }, data: { createdAt: new Date(arch.getTime() + 1) } });
   assert.deepEqual([g2Report(await store.rows()).code, g2Report(await store.rows()).afterArchive], ["fail-after-archive", 1]);
-  await db.approval.update({ where: { id: no.id }, data: { decidedAt: new Date(arch.getTime() - 1) } });
+  await db.approval.update({ where: { id: no.id }, data: { createdAt: no.createdAt } });
   assert.equal(g2Report(await store.rows()).code, "pass");
 
   const r = await g2Step(store, ON);
