@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { g2Report, g2Phase, g2Evidence, g2SeedAllowed, g2Step, g2ReadReport, g2RowsFromSql, PrismaG2Store, G2_ROWS_SQL, G2_SLUG, G2_APPROVE, G2_REJECT, G2_PLAN } from "../dist/g2-run.js";
-import { g2Cli, g2ErrorCode, parseG2Command, G2_ERRORS } from "../dist/g2-run-cli.js";
+import { g2Cli, g2ErrorCode, parseG2Command, G2_ERRORS, G2_DEADLINE_MS, G2_CLOSE_MS } from "../dist/g2-run-cli.js";
 
 const ON = { DEVOS_LINEAR_SYNC: "on", DEVOS_LINEAR_SYNC_PROJECTS: `other-app,${G2_SLUG}` };
 const P = "11111111-2222-4333-8444-555555555555";
@@ -449,3 +449,14 @@ test("AT1 (Codex PR280-r5): the statement's row of a project without the marker 
   for (const col of ["stage", "cards", "project_rows", "active", "scan"]) assert.match(G2_ROWS_SQL, new RegExp(`CASE WHEN o\\.owned THEN [\\s\\S]*? END AS ${col}`), col);
 });
 
+
+test("Codex PR290-r6: a stalled run is cut at the CLI's own deadline with the fixed error, and a prompt one clears it", async () => {
+  const t0 = Date.now();
+  assert.deepEqual(await g2Cli(["step"], () => new Promise(() => {}), 50), { code: 1, out: { command: "step", error: "g2-run-error" } });
+  assert.ok(Date.now() - t0 < 2_000);
+  const r = await g2Cli(["report"], async () => ({ phase: "waiting", code: "waiting-seed", exit: 3 }), 60_000);
+  assert.equal(r.code, 3, "a prompt answer is returned, and its timer does not keep the process alive");
+  // The bound in the contract: the answer within 104 s and the close within 1 s, under the check's 115 s exec timeout.
+  assert.equal(G2_DEADLINE_MS, 104_000);
+  assert.ok(G2_DEADLINE_MS + G2_CLOSE_MS < 115_000);
+});
