@@ -98,7 +98,7 @@ test("AT2: the sandbox carries every hardening flag and the requested limits, an
   assert.equal(flagValue(sb, "--tmpfs"), "/tmp:rw,noexec,nosuid,size=512m");
   assert.deepEqual(all(sb, "--mount"), ["type=bind,source=/srv/devos/worktrees/demo-app-t42,target=/work"], "one bind mount: the worktree");
   assert.equal(sb.at(-1), CAT.images.builder);
-  assert.deepEqual(all(proxy, "--mount"), ["type=bind,source=/root/.devos/sandbox/model-key,target=/run/devos/model-key,readonly"]);
+  assert.deepEqual(all(proxy, "--mount"), [`type=bind,source=/run/devos-sandbox/keys/${RUN}/model-key,target=/run/devos/model-key,readonly`]);
   assert.equal(flagValue(proxy, "--network-alias"), "egress");
   assert.equal(proxy.at(-1), CAT.proxyImage);
   assert.deepEqual(connect, ["network", "connect", "devos-sb-egress", `devos-sb-${RUN}-egress`], "only the proxy joins the egress bridge");
@@ -179,8 +179,10 @@ test("AT4: no secret from the caller's environment or the key file reaches any a
     assert.ok(!text.includes(FAKE), "neither the planted env value nor the key file's bytes are in any argv");
     assert.ok(!/ANTHROPIC_API_KEY|GITHUB_TOKEN|HMAC/.test(text), "no secret name is passed");
     // The key file is mounted into the proxy only, read-only; the sandbox never sees its path.
-    assert.ok(p.steps[1].includes(`type=bind,source=${keyFile},target=/run/devos/model-key,readonly`));
-    assert.ok(!p.steps[4].some((a) => a.includes(keyFile) || a.includes("model-key")));
+    // The proxy mounts the launcher's per-run copy, never the vault file itself; the sandbox sees neither path.
+    assert.ok(p.steps[1].includes(`type=bind,source=/run/devos-sandbox/keys/${RUN}/model-key,target=/run/devos/model-key,readonly`));
+    assert.ok(!text.includes(keyFile), "the vault path is in no argv");
+    assert.ok(!p.steps[4].some((a) => a.includes("model-key") || a.includes("/run/devos-sandbox")));
     // The only credential-like value is the proxy token, which the caller passed in.
     const values = p.steps[4].filter((_, i, a) => a[i - 1] === "-e").map((e) => e.slice(e.indexOf("=") + 1));
     for (const v of values) assert.ok(!/key|secret|password/i.test(v.replace(TOKEN, "")), v);

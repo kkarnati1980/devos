@@ -8,6 +8,8 @@ export const EGRESS_BRIDGE = "devos-sb-egress";
 export const PROXY_ALIAS = "egress";
 export const PROXY_PORT = 3128;
 export const MODEL_PORT = 8080;
+/** Decision 5: the launcher copies the vault key per run to `<KEY_RUN_ROOT>/<runId>/model-key` (1000:1000, 0400). */
+export const KEY_RUN_ROOT = "/run/devos-sandbox/keys";
 /** The proxy token: 32 random bytes, base64url (the launcher makes it; part c). */
 export const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 /** Decision 6: the only env names a sandbox may carry. */
@@ -62,7 +64,7 @@ export function sandboxPlan(req: StartRequest, cat: Catalogue, token: string): S
       "create", "--name", names.proxy, ...labels(id), "--network", names.network, "--network-alias", PROXY_ALIAS,
       ...hardening(PROXY_LIMITS.memoryMb, PROXY_LIMITS.cpus, PROXY_LIMITS.pids),
       "-e", `DEVOS_RUN_ID=${id}`, "-e", `DEVOS_PROXY_TOKEN=${token}`, "-e", `DEVOS_EGRESS_HOSTS=${cat.hosts[req.role].join(",")}`,
-      "--mount", `type=bind,source=${cat.modelKeyFile},target=/run/devos/model-key,readonly`,
+      "--mount", `type=bind,source=${KEY_RUN_ROOT}/${id}/model-key,target=/run/devos/model-key,readonly`,
       cat.proxyImage,
     ],
     ["network", "connect", EGRESS_BRIDGE, names.proxy],
