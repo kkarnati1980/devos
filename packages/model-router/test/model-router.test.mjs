@@ -1,4 +1,4 @@
-// M3.6-a acceptance tests (docs/modules/M3.6.md): AT1–AT7 against the pure router core.
+// M3.6-a acceptance tests (docs/modules/M3.6.md): AT1–AT9 against the pure router core.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -42,7 +42,10 @@ test("AT2 two failed Sonnet runs escalate to Opus with context", () => {
   assert.deepEqual(d3.handoff.failedAttempts[0].errors, ["r1 exact error"]);
   assert.equal(d3.handoff.failedAttempts[0].diff, "diff --git a/r1");
   assert.deepEqual(d3.handoff.failedAttempts[0].artifacts, ["art/r1.log"]);
-  const d4 = decideNext(TASK, [fail("r1"), fail("r2"), fail("r3", "provider_error", { status: "limit_hit" })]);
+  assert.deepEqual(d3.handoff.failedAttempts[1].errors, ["r2 exact error"]);
+  assert.equal(d3.handoff.failedAttempts[1].diff, "diff --git a/r2");
+  assert.deepEqual(d3.handoff.failedAttempts[1].artifacts, ["art/r2.log"]);
+  const d4 = decideNext(TASK, [fail("r1"), fail("r2"), fail("r3", "provider_error")]);
   assert.equal(d4.kind, "deadlocked");
   assert.equal(d4.attempts, 3);
   assert.equal(d4.handoff.failedAttempts.length, 3);
@@ -108,7 +111,7 @@ test("AT5 handoff data cannot break out of its envelope and is bounded", () => {
   const long = decideNext(TASK, [fail("r1", "internal", { errors: ["z".repeat(5_000)], artifacts: ["h".repeat(900)], runId: "i".repeat(300) })]).handoff.failedAttempts[0];
   assert.equal(long.errors[0], "z".repeat(4_000) + " …[truncated]");
   assert.equal(long.artifacts[0], "h".repeat(500) + " …[truncated]");
-  assert.equal(long.runId.length, 201);
+  assert.equal(long.runId, "i".repeat(200) + " …[truncated]");
   assert.deepEqual(decideNext(TASK, [fail("r1", "internal", { errors: ["one"] })]).handoff.failedAttempts[0].errors, ["one"]);
 });
 
@@ -120,7 +123,11 @@ test("AT6 done, cancelled and the Opus role", () => {
   const arch = { taskId: "t", role: "architect" };
   assert.equal(decideNext(arch, []).route.model, "claude-opus-5-5");
   assert.equal(decideNext(arch, [fail("r1")]).route.model, "claude-opus-5-5");
-  assert.throws(() => decideNext({ taskId: "t", role: "reviewer" }, [], makeConfig({ models: { codex: "c" } })), (e) => e.code === "bad_tier");
+  const rcfg = makeConfig({ models: { codex: "c" } });
+  for (const h of [[], [fail("a"), fail("b"), fail("c")], [{ runId: "s", status: "succeeded", model: "m" }]]) {
+    assert.throws(() => decideNext({ taskId: "t", role: "reviewer" }, h, rcfg), (e) => e.code === "bad_tier");
+    assert.throws(() => decideNext({ taskId: "t", role: "reviewer" }, h), (e) => e.code === "bad_tier");
+  }
   assert.equal(ladderTier("haiku", 1, 3), "haiku");
   assert.equal(ladderTier("haiku", 3, 3), "opus");
 });
@@ -128,6 +135,7 @@ test("AT6 done, cancelled and the Opus role", () => {
 test("AT7 config is validated and the deadlock count follows the setting", () => {
   assert.throws(() => makeConfig({ models: { sonnet: " " } }), (e) => e.code === "bad_model");
   assert.throws(() => makeConfig({ models: { codex: "" } }), (e) => e.code === "bad_model");
+  assert.throws(() => makeConfig({ models: { gpt: "x" } }), (e) => e.code === "bad_tier");
   assert.throws(() => makeConfig({ roles: { wizard: "opus" } }), (e) => e.code === "bad_role");
   assert.throws(() => makeConfig({ roles: { builder: "gpt" } }), (e) => e.code === "bad_tier");
   assert.throws(() => makeConfig({ roles: { builder: "codex" } }), (e) => e.code === "bad_tier");
@@ -153,4 +161,24 @@ test("AT8 the error vocabulary matches run-engine and the role list matches the 
   const schema = readFileSync(new URL("../../db/prisma/schema.prisma", import.meta.url), "utf8");
   const roles = schema.match(/enum Role \{([^}]+)\}/)[1].split("\n").map((l) => l.trim()).filter((l) => /^[a-z]+$/.test(l));
   assert.deepEqual([...ROLES].sort(), roles.sort());
+  const roleType = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8").match(/export type Role =([^;]+);/)[1].match(/"([a-z]+)"/g).map((x) => x.slice(1, -1));
+  assert.deepEqual(roleType.sort(), roles.sort());
+});
+
+test("AT9 a run limit never counts as an attempt, matching run-engine's counts_as_attempt", () => {
+  const maxTurns = { runId: "l1", status: "limit_hit", model: "m", errorType: "internal" };
+  const maxSecs = { runId: "l2", status: "limit_hit", model: "m", errorType: "timeout" };
+  const cap = { runId: "l3", status: "limit_hit", model: "m", errorType: "budget_exceeded" };
+  for (const r of [maxTurns, maxSecs, cap]) assert.equal(countsAsAttempt(r), false);
+  assert.equal(countsAsAttempt({ runId: "x", status: "failed", model: "m" }), false, "no error type: run-engine stores false");
+  assert.deepEqual(decideNext(TASK, [maxTurns]), { kind: "limit_hit", runId: "l1", errorType: "internal" });
+  assert.deepEqual(decideNext(TASK, [maxSecs]), { kind: "limit_hit", runId: "l2", errorType: "timeout" });
+  assert.deepEqual(decideNext(TASK, [cap]), { kind: "paused", reason: "budget_exceeded", runId: "l3" });
+  // Two limit stops between real failures neither escalate to Opus nor deadlock.
+  const h = [fail("a"), maxTurns, maxSecs, maxTurns];
+  const d = decideNext(TASK, h, DEFAULT_CONFIG, { pauseCleared: true });
+  assert.equal(d.kind, "run");
+  assert.equal(d.attempt, 2);
+  assert.equal(d.route.model, "claude-sonnet-5-5");
+  assert.deepEqual(d.handoff.failedAttempts.map((x) => x.runId), ["a"]);
 });

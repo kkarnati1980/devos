@@ -61,6 +61,9 @@ export class RouterConfigError extends Error {
 
 /** Validates a config and returns a frozen copy. Unknown roles or tiers, empty model ids and a bad count are refused. */
 export function makeConfig(over: { models?: Partial<RouterConfig["models"]>; roles?: Partial<Record<Role, Tier>>; deadlockAttempts?: number } = {}): RouterConfig {
+  for (const k of Object.keys(over.models ?? {})) {
+    if (!TIERS.includes(k as Tier)) throw new RouterConfigError("bad_tier", `unknown model tier ${k}`);
+  }
   const models = { ...DEFAULT_CONFIG.models, ...(over.models ?? {}) };
   for (const t of ["haiku", "sonnet", "opus"] as const) {
     if (typeof models[t] !== "string" || models[t].trim() === "") throw new RouterConfigError("bad_model", `model for tier ${t} must be a non-empty string`);
@@ -135,12 +138,15 @@ export type Decision =
   | { kind: "done"; runId: string }
   | { kind: "paused"; reason: "policy_denied" | "budget_exceeded"; runId: string }
   | { kind: "cancelled"; runId: string }
+  | { kind: "limit_hit"; runId: string; errorType: RunErrorType | null }
   | { kind: "deadlocked"; attempts: number; handoff: Handoff };
 
-/** A finished run counts as a failed attempt unless it succeeded, was cancelled, or ended with a NOT_AN_ATTEMPT error. */
+/**
+ * The same rule run-engine stores as `run_error.counts_as_attempt` (M1.5 rule 13): only a `failed` run with an
+ * error type outside NOT_AN_ATTEMPT counts. Every `limit_hit` (max turns, max seconds, max cost) never counts.
+ */
 export function countsAsAttempt(r: AttemptRecord): boolean {
-  if (r.status === "succeeded" || r.status === "cancelled") return false;
-  return !(r.errorType && NOT_AN_ATTEMPT.has(r.errorType));
+  return r.status === "failed" && r.errorType !== undefined && !NOT_AN_ATTEMPT.has(r.errorType);
 }
 
 const MAX_DIFF_CHARS = 200_000;
@@ -163,8 +169,8 @@ function handoffOf(taskId: string, failed: AttemptRecord[]): Handoff {
   return {
     taskId,
     failedAttempts: failed.map((r) => ({
-      runId: cut(r.runId, MAX_ID_CHARS, "…"),
-      model: cut(r.model, MAX_ID_CHARS, "…"),
+      runId: cut(r.runId, MAX_ID_CHARS, " …[truncated]"),
+      model: cut(r.model, MAX_ID_CHARS, " …[truncated]"),
       errorType: r.errorType ?? null,
       errors: capList(r.errors ?? [], MAX_ERRORS, MAX_ERROR_CHARS),
       diff: r.diff === undefined ? null : cut(r.diff, MAX_DIFF_CHARS, "\n…[truncated]"),
@@ -176,8 +182,10 @@ function handoffOf(taskId: string, failed: AttemptRecord[]): Handoff {
 /**
  * What to do next for one task, from its finished runs (oldest first). Pure and deterministic.
  * - The last run decides done / cancelled / paused; a pause never advances the ladder.
- * - `pauseCleared`: the wiring sets it once the pause's cause is resolved (the M1.7 card approved, or the
- *   budget raised); the paused run is then skipped and the same attempt number runs again on the same tier.
+ * - A `limit_hit` run (max turns, seconds or cost) is a stop, not an attempt: `limit_hit` is returned, and the
+ *   wiring reports it (M1.5). A `limit_hit` with `budget_exceeded` is a budget pause.
+ * - `pauseCleared`: the wiring sets it once the stop's cause is resolved (the M1.7 card approved, the budget or
+ *   the run limit raised); the stopped run is then skipped and the same attempt number runs again on the same tier.
  * - Otherwise the next attempt is counted failures + 1 on `ladderTier`; at `deadlockAttempts` counted failures the task is deadlocked.
  */
 export function decideNext(
@@ -186,7 +194,9 @@ export function decideNext(
   config: RouterConfig = DEFAULT_CONFIG,
   opts: { pauseCleared?: boolean } = {},
 ): Decision {
-  const base = routeRole(task.role, config).tier;
+  if (!ROLES.includes(task.role)) throw new RouterConfigError("bad_role", `unknown role ${String(task.role)}`);
+  const base = config.roles[task.role];
+  if (base === "codex") throw new RouterConfigError("bad_tier", "the reviewer has no escalation ladder (M3.4 owns review rounds and the tie-break)");
   const last = history[history.length - 1];
   if (last) {
     if (last.status === "succeeded") return { kind: "done", runId: last.runId };
@@ -194,6 +204,7 @@ export function decideNext(
     if ((last.errorType === "policy_denied" || last.errorType === "budget_exceeded") && !opts.pauseCleared) {
       return { kind: "paused", reason: last.errorType, runId: last.runId };
     }
+    if (last.status === "limit_hit" && !opts.pauseCleared) return { kind: "limit_hit", runId: last.runId, errorType: last.errorType ?? null };
   }
   const failed = history.filter(countsAsAttempt);
   if (failed.length >= config.deadlockAttempts) return { kind: "deadlocked", attempts: failed.length, handoff: handoffOf(task.taskId, failed) };
@@ -208,7 +219,7 @@ export function decideNext(
 }
 
 /**
- * The handoff as prompt text. Diffs and errors are data from earlier runs, so they sit inside one
+ * The handoff as prompt text. It applies no bounds itself: pass only a Handoff built by `decideNext`. Diffs and errors are data from earlier runs, so they sit inside one
  * delimited JSON envelope that says it holds no instructions (untrusted-content boundary).
  */
 export function handoffPrompt(taskPrompt: string, handoff: Handoff | null): string {
