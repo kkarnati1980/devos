@@ -1,6 +1,7 @@
 // M3.1-a2 (DEVOS-263, docs/modules/M3.1.md, decisions 2, 5, 6 and 7): the Docker argv for one run. Argv arrays only (no shell),
 // built from the validated request and the catalogue. The launcher (part c) runs them in order and always runs
 // `cleanup`, whatever happened.
+import { types } from "node:util";
 import { SandboxError } from "./errors.js";
 import { effectiveLimits, parseRequest, readCatalogue, type Catalogue, type StartRequest } from "./schema.js";
 
@@ -13,9 +14,9 @@ export const KEY_RUN_ROOT = "/run/devos-sandbox/keys";
 /** The proxy token: 32 random bytes, base64url (the launcher makes it; part c). */
 export const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 /** Decision 6: the only env names a sandbox may carry. */
-export const SANDBOX_ENV = ["HOME", "PATH", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ANTHROPIC_BASE_URL", "DEVOS_RUN_ID"] as const;
+export const SANDBOX_ENV = Object.freeze(["HOME", "PATH", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ANTHROPIC_BASE_URL", "DEVOS_RUN_ID"] as const);
 /** Codex PR279-r3: the only env names the proxy carries, all set by the plan's `-e`. */
-export const PROXY_ENV = ["DEVOS_RUN_ID", "DEVOS_PROXY_TOKEN", "DEVOS_EGRESS_HOSTS"] as const;
+export const PROXY_ENV = Object.freeze(["DEVOS_RUN_ID", "DEVOS_PROXY_TOKEN", "DEVOS_EGRESS_HOSTS"] as const);
 /** The proxy's resource limits (small and fixed: it only relays). */
 const PROXY_LIMITS = { memoryMb: 256, cpus: "0.5", pids: 128 };
 
@@ -28,12 +29,12 @@ const PROXY_LIMITS = { memoryMb: 256, cpus: "0.5", pids: 128 };
  * any value, and the few base-image names allowed besides must hold a plain version or locale value, which cannot
  * carry a credential or a route.
  */
-export const IMAGE_ENV_VALUE: Record<string, RegExp> = {
+export const IMAGE_ENV_VALUE: Readonly<Record<string, RegExp>> = Object.freeze({
   NODE_VERSION: /^[0-9]{1,3}(\.[0-9]{1,3}){0,3}$/,
   YARN_VERSION: /^[0-9]{1,3}(\.[0-9]{1,3}){0,3}$/,
   LANG: /^(C|POSIX|[a-z]{2}_[A-Z]{2})(\.UTF-8)?$/,
   LC_ALL: /^(C|POSIX|[a-z]{2}_[A-Z]{2})(\.UTF-8)?$/,
-};
+});
 /** The inspect each preflight step runs: the image's own config, as one JSON line. */
 export const IMAGE_CONFIG_FORMAT = "{{json .Config}}";
 
@@ -104,9 +105,12 @@ export function plainCopy(v: unknown, code: "bad_request" | "bad_catalogue", dep
   if (v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") return v;
   if (typeof v !== "object" || depth > 4) return fail();
   try {
+    // The PR289-r3 class: a Proxy can answer anything to any read (a shorter length, say), so it is refused outright.
+    if (types.isProxy(v)) return fail();
     if (Array.isArray(v)) {
-      const len = v.length;
-      if (!Number.isInteger(len) || len > 64) return fail();
+      const ld = Object.getOwnPropertyDescriptor(v, "length");
+      const len = ld !== undefined && "value" in ld ? (ld.value as unknown) : undefined;
+      if (typeof len !== "number" || !Number.isInteger(len) || len > 64) return fail();
       const out: unknown[] = new Array<unknown>(len);
       for (let i = 0; i < len; i++) {
         const d = Object.getOwnPropertyDescriptor(v, i);

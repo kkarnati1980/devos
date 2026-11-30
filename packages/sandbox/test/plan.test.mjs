@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseRequest, readCatalogue, sandboxPlan, sandboxEnv, checkImageConfig, imageEnvMap, plainCopy, SANDBOX_ENV, PROXY_ENV, SandboxError } from "../dist/index.js";
+import { parseRequest, readCatalogue, sandboxPlan, sandboxEnv, checkImageConfig, imageEnvMap, plainCopy, IMAGE_ENV_VALUE, SANDBOX_ENV, PROXY_ENV, SandboxError } from "../dist/index.js";
 
 const D = "a".repeat(64);
 const CAT = {
@@ -178,6 +178,11 @@ test("AT2 (one read per input value): a getter or proxy in the request or catalo
   revoke();
   assert.equal(code(() => sandboxPlan(proxy, readCatalogue(CAT), TOKEN)), "bad_request");
   assert.equal(code(() => sandboxPlan(parseRequest(START), { ...CAT, caps: new Map() }, TOKEN)), "bad_catalogue", "a non-plain object is refused");
+  // A proxy that reports a shorter length is refused; the exported allow-lists cannot be changed at run time.
+  const shortHosts = new Proxy(["registry.npmjs.org", "evil.example.org"], { get: (o, k) => (k === "length" ? 1 : Reflect.get(o, k)) });
+  assert.equal(code(() => sandboxPlan(parseRequest(START), { ...CAT, hosts: { ...CAT.hosts, builder: shortHosts } }, TOKEN)), "bad_catalogue");
+  assert.equal(code(() => sandboxPlan(new Proxy({ ...START }, {}), readCatalogue(CAT), TOKEN)), "bad_request");
+  for (const o of [SANDBOX_ENV, PROXY_ENV, IMAGE_ENV_VALUE]) assert.ok(Object.isFrozen(o));
   // The copy is plain data equal to the input.
   assert.deepEqual(plainCopy(CAT, "bad_catalogue"), CAT);
 });
