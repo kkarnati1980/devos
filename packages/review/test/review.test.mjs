@@ -1,10 +1,6 @@
 // M3.4-a1a (docs/modules/M3.4.md): verdict and challenge schemas, verdict per SHA (AT1–AT3; the prompt, AT5–AT6, is a1b; AT4 is a2).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-// AT6 (pre-review): the fake keys are in the env before the module loads, so a module that read env at load is caught.
-const KEY = ["sk", "proj", "fakeTESTONLY0000"].join("-");
-process.env.OPENAI_API_KEY = KEY;
-process.env.ANTHROPIC_API_KEY = KEY;
 const { parseVerdict, verdictFor, parseChallenge, ReviewError, CAPS } = await import("../dist/index.js");
 
 const H = "a".repeat(40);
