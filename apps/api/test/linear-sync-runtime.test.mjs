@@ -167,7 +167,7 @@ test("M2.6-c AT10: DEVOS_LINEAR_SYNC_PROJECTS narrows the sweep to the listed sl
     const env = raw === undefined ? ON : { ...ON, DEVOS_LINEAR_SYNC_PROJECTS: raw };
     const job = buildLinearSync({ mod, db: { tag: "db" }, vault: vault(), env, log: () => {}, intervalMs: 20 });
     job.start();
-    await sleep(35);
+    for (let i = 0; i < 100 && seen.lists < 1; i++) await sleep(10); // wait for the first tick, not a fixed time
     await job.stop();
     assert.ok(seen.lists >= 1, `ticked for ${JSON.stringify(raw)}`);
     assert.deepEqual(seen.listOpts.slice(0, 1), want, `list options for ${JSON.stringify(raw)}`);

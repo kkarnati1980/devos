@@ -46,7 +46,7 @@ export function syncProjectSlugs(raw: string | undefined): readonly string[] | u
   return items;
 }
 
-/** The team key: `DEVOS_LINEAR_TEAM_KEY`, or `DEVOS` when unset or blank (compose passes an empty value through). */
+/** The team key: `DEVOS_LINEAR_TEAM_KEY`, or `DEVOS` when unset or blank (in the image, with-db-url.mjs already drops empty values). */
 function teamKeyOf(env: NodeJS.ProcessEnv): string {
   const k = env.DEVOS_LINEAR_TEAM_KEY;
   return k === undefined || k.trim() === "" ? "DEVOS" : k;
