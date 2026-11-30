@@ -1,4 +1,5 @@
 // M3.3-a2 (docs/modules/M3.3.md, decisions 4–6 and the design note "Evidence rows are parsed, never trusted"): evidence from the raw exit code only, per SHA, and the block rule.
+import { types } from "node:util";
 import { TesterError } from "./errors.js";
 import type { PlanEntry, TestPlan } from "./plan.js";
 
@@ -27,8 +28,51 @@ export function entryKey(entry: PlanEntry): string {
 }
 /** The exact key set `evidenceFor` writes; `parseEvidence` accepts no other. */
 export const EVIDENCE_KEYS = Object.freeze(["command", "commitSha", "cwd", "exitCode", "module", "outputRef", "passed", "provenance", "requirementIds", "testId", "timeoutSec"]);
-const strings = (v: unknown): v is string[] =>
-  Array.isArray(v) && Object.keys(v).length === v.length && v.every((x, i) => Object.prototype.hasOwnProperty.call(v, i) && typeof x === "string");
+const MAX_LIST = 64;
+const MAX_ROWS = 10_000;
+
+/**
+ * Design note "One read per input value" (M3.3-a1, Codex PR289-r1–r3), here too: a caller's array is copied once by
+ * index from own data descriptors into a fresh array, its length read from its own descriptor and capped first; a
+ * Proxy, a hole or an accessor element gives null. Nothing later reads the caller's array again.
+ */
+function copyList(v: unknown, max: number): unknown[] | null {
+  try {
+    if (!Array.isArray(v) || types.isProxy(v)) return null;
+    const ld = Object.getOwnPropertyDescriptor(v, "length");
+    const len = ld !== undefined && "value" in ld ? (ld.value as unknown) : undefined;
+    if (typeof len !== "number" || !Number.isInteger(len) || len < 0 || len > max) return null;
+    const out: unknown[] = new Array<unknown>(len);
+    for (let i = 0; i < len; i++) {
+      const d = Object.getOwnPropertyDescriptor(v, i);
+      if (d === undefined || !("value" in d)) return null;
+      out[i] = d.value as unknown;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+const copyStrings = (v: unknown): string[] | null => {
+  const c = copyList(v, MAX_LIST);
+  return c !== null && c.every((x) => typeof x === "string") ? (c as string[]) : null;
+};
+/** An object's own enumerable data properties, read once; null for a Proxy, an array, an accessor or a throwing read. */
+function ownData(o: unknown): Record<string, unknown> | null {
+  try {
+    if (typeof o !== "object" || o === null || Array.isArray(o) || types.isProxy(o)) return null;
+    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    const ds = Object.getOwnPropertyDescriptors(o);
+    for (const k of Reflect.ownKeys(ds)) {
+      const p = ds[k as string] as PropertyDescriptor;
+      if (typeof k !== "string" || !("value" in p) || !p.enumerable) return null;
+      out[k] = p.value as unknown;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Design note "Evidence rows are parsed, never trusted" (Codex PR286-r1/r4/r5): a stored row is evidence only with
@@ -36,21 +80,17 @@ const strings = (v: unknown): v is string[] =>
  * null). Returns a copy, or null for anything else; no field of a row that does not parse is ever compared.
  */
 export function parseEvidence(row: unknown): Evidence | null {
-  if (typeof row !== "object" || row === null || Array.isArray(row)) return null;
-  const d = Object.getOwnPropertyDescriptors(row);
-  const keys = Object.keys(d).sort();
+  const v = ownData(row);
+  if (v === null) return null;
+  const keys = Object.keys(v).sort();
   if (keys.length !== EVIDENCE_KEYS.length || keys.some((k, i) => k !== EVIDENCE_KEYS[i])) return null;
-  const v: Record<string, unknown> = {};
-  for (const k of keys) {
-    const p = d[k] as PropertyDescriptor;
-    if (!("value" in p) || !p.enumerable) return null;
-    v[k] = p.value;
-  }
+  const requirementIds = copyStrings(v.requirementIds);
+  const command = copyStrings(v.command);
   const ok =
     typeof v.commitSha === "string" && SHA.test(v.commitSha) &&
     typeof v.testId === "string" && v.testId.length > 0 &&
     (v.module === null || typeof v.module === "string") &&
-    strings(v.requirementIds) && strings(v.command) &&
+    requirementIds !== null && command !== null &&
     typeof v.cwd === "string" &&
     typeof v.timeoutSec === "number" && Number.isSafeInteger(v.timeoutSec) &&
     (v.exitCode === null || (typeof v.exitCode === "number" && Number.isSafeInteger(v.exitCode))) &&
@@ -58,21 +98,39 @@ export function parseEvidence(row: unknown): Evidence | null {
     (v.outputRef === null || typeof v.outputRef === "string") &&
     v.provenance === "tool_result";
   if (!ok) return null;
-  return { ...(v as unknown as Evidence), requirementIds: [...(v.requirementIds as string[])], command: [...(v.command as string[])] };
+  return {
+    commitSha: v.commitSha as string, testId: v.testId as string, module: v.module as string | null, requirementIds: requirementIds!, command: command!,
+    cwd: v.cwd as string, timeoutSec: v.timeoutSec as number, exitCode: v.exitCode as number | null, passed: v.passed as boolean,
+    outputRef: v.outputRef as string | null, provenance: "tool_result",
+  };
+}
+
+/** A plan entry read once into our own copy (the shape `testPlan` returns); null for anything else. */
+function readEntry(e: unknown): PlanEntry | null {
+  const v = ownData(e);
+  if (v === null) return null;
+  const requirementIds = copyStrings(v.requirementIds);
+  const command = copyStrings(v.command);
+  if (typeof v.id !== "string" || !(v.module === null || v.module === undefined || typeof v.module === "string") || requirementIds === null || command === null || typeof v.cwd !== "string" || typeof v.timeoutSec !== "number" || !Number.isSafeInteger(v.timeoutSec)) return null;
+  return { id: v.id, module: (v.module as string | null | undefined) ?? null, requirementIds, command, cwd: v.cwd, timeoutSec: v.timeoutSec };
 }
 
 const keyOf = (e: Evidence): string => JSON.stringify(["m3.3-entry-v1", e.testId, e.module, e.requirementIds, e.command, e.cwd, e.timeoutSec]);
 
 export function evidenceFor(commitSha: string, entry: PlanEntry, result: RunResult): Evidence {
   if (typeof commitSha !== "string" || !SHA.test(commitSha)) throw new TesterError("bad_input", "commit sha is not 40 lower-case hex");
-  if (!entry || typeof entry.id !== "string" || !Array.isArray(entry.requirementIds) || !Array.isArray(entry.command) || typeof entry.cwd !== "string" || typeof entry.timeoutSec !== "number") throw new TesterError("bad_input", "plan entry is not a plan entry");
-  if (typeof result !== "object" || result === null) throw new TesterError("bad_result", "run result is not an object");
-  const code = result.exitCode;
+  const en = readEntry(entry);
+  if (en === null) throw new TesterError("bad_input", "plan entry is not a plan entry");
+  // The run result's fields are read once each, as own data properties; any other key (a receipt) is never read.
+  const res = ownData(result);
+  if (res === null) throw new TesterError("bad_result", "run result is not a plain object");
+  const code = res.exitCode;
   const exitCode = typeof code === "number" && Number.isInteger(code) ? code : null;
-  const clean = result.timedOut === false && (result.signal === undefined || result.signal === null) && (result.error === undefined || result.error === null);
-  const ref = typeof result.outputRef === "string" && result.outputRef.length > 0 && result.outputRef.length <= 500 ? result.outputRef : null;
+  const clean = res.timedOut === false && (res.signal === undefined || res.signal === null) && (res.error === undefined || res.error === null);
+  const out = res.outputRef;
+  const ref = typeof out === "string" && out.length > 0 && out.length <= 500 ? out : null;
   return {
-    commitSha, testId: entry.id, module: entry.module ?? null, requirementIds: [...entry.requirementIds], command: [...entry.command], cwd: entry.cwd, timeoutSec: entry.timeoutSec,
+    commitSha, testId: en.id, module: en.module, requirementIds: en.requirementIds, command: en.command, cwd: en.cwd, timeoutSec: en.timeoutSec,
     exitCode, passed: exitCode === 0 && clean, outputRef: ref, provenance: "tool_result",
   };
 }
@@ -90,16 +148,29 @@ export type ModuleStatus =
  */
 export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Evidence[]): ModuleStatus {
   if (typeof head !== "string" || !SHA.test(head)) throw new TesterError("bad_input", "head is not 40 lower-case hex");
-  if (!plan || !Array.isArray(plan.entries) || !Array.isArray(evidence)) throw new TesterError("bad_input", "plan or evidence is not a list");
-  if (plan.entries.length === 0) return { status: "blocked", reason: "no-tests", failing: [], missing: [] };
+  const pl = ownData(plan);
+  const rawEntries = pl === null ? null : copyList(pl.entries, 500);
+  const entries = rawEntries === null ? null : rawEntries.map(readEntry);
+  const rawRows = copyList(evidence, MAX_ROWS);
+  if (entries === null || entries.some((e) => e === null) || rawRows === null) throw new TesterError("bad_input", "plan or evidence is not a list");
+  if (entries.length === 0) return { status: "blocked", reason: "no-tests", failing: [], missing: [] };
   const failing: string[] = [];
   const missing: string[] = [];
   // Parse first (design note): only rows that parse are compared. A row on the head that names this test but does not
   // parse blocks it (failing), so a malformed row can never be silently dropped to let a passing row stand alone.
-  const parsed = evidence.map((e) => ({ raw: e, row: parseEvidence(e) }));
-  for (const p of plan.entries) {
+  // Each row is read once: a row that parses is used only through its copy; one that does not parse is read once more,
+  // as own data, only for the two fields that name a test on a head.
+  const parsed = rawRows.map((e) => {
+    const row = parseEvidence(e);
+    const own = row === null ? ownData(e) : null;
+    // An object row that cannot even be read as plain data (a Proxy, an accessor) is refused: what it names is unknown,
+    // so it can neither be dropped (it might name a failing test) nor be compared.
+    if (row === null && own === null && typeof e === "object" && e !== null) throw new TesterError("bad_input", "an evidence row is not plain data");
+    return { row, names: own === null ? null : { commitSha: own.commitSha, testId: own.testId } };
+  });
+  for (const p of entries as PlanEntry[]) {
     const key = entryKey(p);
-    const broken = parsed.some(({ raw, row }) => row === null && typeof raw === "object" && raw !== null && (raw as { commitSha?: unknown }).commitSha === head && (raw as { testId?: unknown }).testId === p.id);
+    const broken = parsed.some(({ row, names }) => row === null && names !== null && names.commitSha === head && names.testId === p.id);
     const rows = parsed.flatMap(({ row }) => (row && row.commitSha === head && keyOf(row) === key ? [row] : []));
     if (broken) failing.push(p.id);
     else if (rows.length === 0) missing.push(p.id);

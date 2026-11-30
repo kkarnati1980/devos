@@ -1,8 +1,9 @@
 // M3.3-a (docs/modules/M3.3.md, decisions 2 and 3): the test plan follows the selection, and every entry is a declared
 // argv command with a bounded timeout and a working directory inside the worktree.
+import { types } from "node:util";
 import { TesterError } from "./errors.js";
 
-export const FLOOR = ["F1", "F2", "F3"] as const;
+export const FLOOR = Object.freeze(["F1", "F2", "F3"] as const);
 /** Build-standard module ids (S1): `SM-01`…`SM-18` and `SM-C1`…`SM-C3`. */
 export const MODULE_ID = /^(?:SM-(?:0[1-9]|1[0-8])|SM-C[1-3])$/;
 const FLOOR_ID = /^F[1-3]$/;
@@ -14,7 +15,8 @@ export const TEST_ID = /^[A-Za-z][A-Za-z0-9._-]{0,39}$/;
  * `FR-1234567`, `DV-FR-006`, `DV-NFR-07`. Which ids exist is the requirements list's business, never this pattern's.
  */
 export const REQUIREMENT_ID = /^[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
-export const TIMEOUT = { defaultSec: 600, minSec: 1, maxSec: 1800 } as const;
+/** Codex PR289-r3: frozen, so no caller can move the bounds or the default at run time. */
+export const TIMEOUT = Object.freeze({ defaultSec: 600, minSec: 1, maxSec: 1800 } as const);
 const MAX_ARGS = 64;
 const MAX_ARG = 1000;
 const MAX_TESTS = 500;
@@ -36,8 +38,28 @@ export interface Dropped { id: string; reason: string }
 export interface TestPlan { entries: PlanEntry[]; dropped: Dropped[] }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-/** A dense array (holes are refused, never skipped). */
-const dense = (v: unknown): v is unknown[] => Array.isArray(v) && Array.from(v.keys()).every((i) => Object.prototype.hasOwnProperty.call(v, i));
+/**
+ * Design note "One read per input value" (M3.3, Codex PR289-r2): a caller's array is read exactly once, by index, into a
+ * fresh array; its iterator, getters and prototype are never used. The length is read once and capped before any
+ * element is read; a hole or an accessor element is refused. Every later check and use reads only the copy, so no input
+ * can answer one value to a check and another to the plan. Returns null when the value is not such an array.
+ */
+function copyArray(v: unknown, max: number): unknown[] | null {
+  // Codex PR289-r3: a Proxy is refused outright (its traps can answer anything, e.g. a shorter length), and the length
+  // is read from its own data descriptor, never through a getter.
+  if (!Array.isArray(v) || types.isProxy(v)) return null;
+  const ld = Object.getOwnPropertyDescriptor(v, "length");
+  if (ld === undefined || !("value" in ld)) return null;
+  const len = ld.value as unknown;
+  if (typeof len !== "number" || !Number.isInteger(len) || len < 0 || len > max) return null;
+  const out: unknown[] = new Array<unknown>(len);
+  for (let i = 0; i < len; i++) {
+    const d = Object.getOwnPropertyDescriptor(v, i);
+    if (d === undefined || !("value" in d)) return null;
+    out[i] = d.value as unknown;
+  }
+  return out;
+}
 const KEYS = new Set(["id", "module", "requirementIds", "command", "cwd", "timeoutSec"]);
 
 /**
@@ -61,10 +83,11 @@ const PROGRAM_SET = new Set(PROGRAMS);
 
 /** Decision 3: an argv array whose program is on the allowlist; later arguments may be empty (the argv is kept exactly). */
 export function validCommand(cmd: unknown): cmd is string[] {
-  if (!Array.isArray(cmd) || cmd.length === 0 || cmd.length > MAX_ARGS || !dense(cmd)) return false;
-  if (!cmd.every((a) => typeof a === "string" && a.length <= MAX_ARG && !/[\u0000]/.test(a))) return false;
+  const c = copyArray(cmd, MAX_ARGS);
+  if (c === null || c.length === 0) return false;
+  if (!c.every((a) => typeof a === "string" && a.length <= MAX_ARG && !/[\u0000]/.test(a))) return false;
   // Not a sandbox: what the command may do is bounded by M3.1. This keeps the declared command honest.
-  return PROGRAM_SET.has(cmd[0] as string);
+  return PROGRAM_SET.has(c[0] as string);
 }
 
 /**
@@ -73,13 +96,18 @@ export function validCommand(cmd: unknown): cmd is string[] {
  * prototype. An accessor or inherited key is refused.
  */
 function snapshot(t: Record<string, unknown>, where: string): Record<string, unknown> {
+  if (types.isProxy(t)) throw new TesterError("bad_plan", `${where} is a proxy`);
   // Codex PR289-r1: no prototype, so an own `__proto__` key is just a key (and refused as unknown), never a prototype.
   const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(t))) {
     if (!("value" in d)) throw new TesterError("bad_plan", `${where} has an accessor property`);
     const v = d.value as unknown;
-    // Codex PR289-r1: the length cap before the array is walked.
-    out[k] = Array.isArray(v) && v.length <= MAX_ARGS && dense(v) ? [...v] : v;
+    // Codex PR289-r1/r2: an array is copied once by index (copyArray); one that cannot be copied is refused here.
+    if (Array.isArray(v)) {
+      const c = copyArray(v, MAX_ARGS);
+      if (c === null) throw new TesterError("bad_plan", `${where} has an array that is too long, sparse or has an accessor`);
+      out[k] = c;
+    } else out[k] = v;
   }
   return out;
 }
@@ -92,7 +120,7 @@ function parseTest(raw: unknown, i: number): ContractTest {
   if (typeof t.id !== "string" || !TEST_ID.test(t.id)) throw new TesterError("bad_plan", `${where} has a bad id`);
   if (t.module !== undefined && (typeof t.module !== "string" || !(FLOOR_ID.test(t.module) || MODULE_ID.test(t.module)))) throw new TesterError("bad_plan", `${where} has a bad module id`);
   const reqs = t.requirementIds;
-  if (!Array.isArray(reqs) || reqs.length > MAX_REQS || !dense(reqs) || !reqs.every((r) => typeof r === "string" && REQUIREMENT_ID.test(r)) || new Set(reqs).size !== reqs.length) throw new TesterError("bad_plan", `${where} has bad requirement ids`);
+  if (!Array.isArray(reqs) || reqs.length > MAX_REQS || !reqs.every((r) => typeof r === "string" && REQUIREMENT_ID.test(r)) || new Set(reqs).size !== reqs.length) throw new TesterError("bad_plan", `${where} has bad requirement ids`);
   // Decision 2: a functional test (no standard tag) is tied to at least one requirement.
   if (t.module === undefined && reqs.length === 0) throw new TesterError("bad_plan", `${where} has no module and no requirement id`);
   if (!validCommand(t.command)) throw new TesterError("bad_plan", `${where} has a bad command (an argv array is required)`);
@@ -105,16 +133,30 @@ function parseTest(raw: unknown, i: number): ContractTest {
  * Decision 2: keep floor tests, the selected modules' tests and untagged functional tests; drop an unselected module's
  * test with `unselected:<id>`. Duplicate test ids are refused. The input is copied, never mutated.
  */
+/** The plan input's two own data properties, read once; an accessor is refused. */
+function snapshotInput(input: Record<string, unknown>): { contractTests: unknown; selected: unknown } {
+  if (types.isProxy(input)) throw new TesterError("bad_input", "plan input is a proxy");
+  const read = (k: string): unknown => {
+    const d = Object.getOwnPropertyDescriptor(input, k);
+    if (d !== undefined && !("value" in d)) throw new TesterError("bad_input", "plan input has an accessor property");
+    return d?.value as unknown;
+  };
+  return { contractTests: read("contractTests"), selected: read("selected") };
+}
+
 export function testPlan(input: { contractTests: unknown; selected: unknown }): TestPlan {
   if (!isObj(input)) throw new TesterError("bad_input", "plan input is not an object");
-  const { contractTests, selected } = input;
-  if (!Array.isArray(selected) || selected.length > MAX_SELECTED || !dense(selected) || !selected.every((s) => typeof s === "string" && MODULE_ID.test(s))) throw new TesterError("bad_input", "selection is not a list of module ids");
-  if (!Array.isArray(contractTests) || contractTests.length > MAX_TESTS || !dense(contractTests)) throw new TesterError("bad_plan", "contract tests are not a list");
+  const inp = snapshotInput(input);
+  const selected = copyArray(inp.selected, MAX_SELECTED);
+  if (selected === null || !selected.every((s) => typeof s === "string" && MODULE_ID.test(s))) throw new TesterError("bad_input", "selection is not a list of module ids");
+  const contractTests = copyArray(inp.contractTests, MAX_TESTS);
+  if (contractTests === null) throw new TesterError("bad_plan", "contract tests are not a list");
   const sel = new Set(selected as string[]);
   const seen = new Set<string>();
   const entries: PlanEntry[] = [];
   const dropped: Dropped[] = [];
   contractTests.forEach((raw, i) => {
+    // `contractTests` is our own copy (copyArray), so this never touches the caller's iterator.
     const t = parseTest(raw, i);
     if (seen.has(t.id)) throw new TesterError("bad_plan", `test ${i + 1} repeats an earlier test id`);
     seen.add(t.id);

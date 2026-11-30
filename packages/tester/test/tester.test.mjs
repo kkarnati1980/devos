@@ -34,6 +34,34 @@ test("AT1: the plan keeps the floor, the selected modules and functional tests, 
   const proto = JSON.parse(`{"__proto__": ${JSON.stringify(t("AT9"))}}`);
   assert.equal(code(() => testPlan({ contractTests: [proto], selected: [] })), "bad_plan");
   assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), command: new Array(1e9) }], selected: [] })), "bad_plan", "the cap is checked before the array is walked");
+  // Codex PR289-r2 (design note "One read per input value"): a selection element getter is refused, never read twice.
+  let k = 0;
+  const sel = ["SM-03"];
+  Object.defineProperty(sel, 0, { get: () => (k++ === 0 ? "SM-02" : "SM-17"), enumerable: true });
+  assert.equal(code(() => testPlan({ contractTests: [t("AT2", "SM-02"), t("AT3", "SM-17")], selected: sel })), "bad_input");
+  // A custom iterator is never used: the plan carries the indexed argv, whatever the iterator yields.
+  const argv = ["pnpm", "test"];
+  argv[Symbol.iterator] = function* () { yield "node"; yield "other.js"; };
+  const viaIndex = testPlan({ contractTests: [{ ...t("AT1", "F1"), command: argv }], selected: [] });
+  assert.deepEqual(viaIndex.entries[0].command, ["pnpm", "test"]);
+  const tests = [t("AT1", "F1")];
+  tests[Symbol.iterator] = function* () { yield t("AT9", "F2"); };
+  assert.deepEqual(testPlan({ contractTests: tests, selected: [] }).entries.map((e) => e.id), ["AT1"]);
+  const sel2 = ["SM-02"];
+  sel2[Symbol.iterator] = function* () { yield "SM-17"; };
+  assert.deepEqual(testPlan({ contractTests: [t("AT2", "SM-02"), t("AT3", "SM-17")], selected: sel2 }).entries.map((e) => e.id), ["AT2"]);
+  // Codex PR289-r3: a proxy that reports a shorter length is refused (no declared test is silently left out), and the
+  // timeout bounds cannot be moved at run time.
+  const two = [t("AT1", "F1"), t("AT2", "F2")];
+  const short = new Proxy(two, { get: (o, k) => (k === "length" ? 1 : Reflect.get(o, k)) });
+  assert.equal(code(() => testPlan({ contractTests: short, selected: [] })), "bad_plan");
+  assert.equal(code(() => testPlan({ contractTests: [], selected: new Proxy([], {}) })), "bad_input");
+  assert.equal(code(() => testPlan({ contractTests: [new Proxy(t("AT1", "F1"), {})], selected: [] })), "bad_plan");
+  assert.equal(code(() => testPlan(new Proxy({ contractTests: [], selected: [] }, {}))), "bad_input");
+  assert.throws(() => { "use strict"; TIMEOUT.maxSec = 99999; }, TypeError);
+  assert.ok(Object.isFrozen(TIMEOUT));
+  // An accessor on the plan input itself is refused.
+  assert.equal(code(() => testPlan({ contractTests: [], get selected() { return []; } })), "bad_input");
   // A bad or sparse selection is refused, not skipped.
   assert.equal(code(() => testPlan({ contractTests: [], selected: ["F1"] })), "bad_input");
   assert.equal(code(() => testPlan({ contractTests: [], selected: new Array(1) })), "bad_input");
@@ -113,6 +141,20 @@ test("AT3 (design note, Codex PR286-r5): only rows that parse are evidence; a ma
     { ...ok, commitSha: "A".repeat(40) }, { ...ok, provenance: "agent_output" }, { ...ok, outputRef: 7 }, null, [], "row",
     Object.create(ok), Object.defineProperty({ ...ok }, "passed", { get: () => true, enumerable: true }),
   ]) assert.equal(parseEvidence(bad), null, JSON.stringify(bad)?.slice(0, 60));
+  // One read per input value (the M3.3-a1 design note, PR289-r1–r3 class): a Proxy or accessor row, a proxy evidence
+  // list that hides a row behind a shorter length, and a getter in a plan entry or run result are refused, never read twice.
+  assert.equal(code(() => moduleStatus(H, plan, [ok, new Proxy({ ...ok }, {})])), "bad_input");
+  assert.equal(code(() => moduleStatus(H, plan, [Object.defineProperty({ ...ok }, "passed", { get: () => true, enumerable: true })])), "bad_input");
+  const failing = evidenceFor(H, a, { exitCode: 1, timedOut: false });
+  const hidden = new Proxy([ok, failing], { get: (o, k) => (k === "length" ? 1 : Reflect.get(o, k)) });
+  assert.equal(code(() => moduleStatus(H, plan, hidden)), "bad_input");
+  assert.equal(code(() => moduleStatus(H, { entries: new Proxy([a], {}) }, [ok])), "bad_input");
+  let n = 0;
+  const flipEntry = { ...a, get cwd() { return n++ === 0 ? "." : "other"; } };
+  assert.equal(code(() => evidenceFor(H, flipEntry, { exitCode: 0, timedOut: false })), "bad_input");
+  let m = 0;
+  assert.equal(code(() => evidenceFor(H, a, { timedOut: false, get exitCode() { return m++ === 0 ? 0 : 1; } })), "bad_result");
+  assert.equal(code(() => evidenceFor(H, a, new Proxy({ exitCode: 0, timedOut: false }, {}))), "bad_result");
   // A malformed row for another head or another test does not block this one.
   assert.deepEqual(moduleStatus(H, plan, [ok, { ...noModule, commitSha: OLD }, { ...noModule, testId: "AT9" }]), { status: "green" });
 });
