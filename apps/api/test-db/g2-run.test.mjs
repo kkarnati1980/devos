@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createDb, PrismaClient } from "@devos/db";
 import { Approvals, PrismaApprovalStore } from "../dist/approvals.js";
-import { g2Step, g2ReadReport, PrismaG2Store, G2_SLUG, G2_APPROVE, G2_REJECT } from "../dist/g2-run.js";
+import { g2Step, g2ReadReport, PrismaG2Store, G2_SLUG, G2_APPROVE, G2_REJECT, G2_PLAN } from "../dist/g2-run.js";
 import { PROJECT_LOCK_SQL } from "../dist/approvals.js";
 
 const url = process.env.DATABASE_URL;
@@ -31,16 +31,26 @@ after(() => one.$disconnect());
 const oneStore = new PrismaG2Store(one, (h, input, blocks) => approvalsOn(h).raiseCard(input, blocks), 4_000);
 
 /** Every row of one project that the run could touch, as a comparable snapshot. */
+/** Another project with rows in every table the seed writes: a milestone, a module and a task under it (Codex PR290-r2). */
+async function otherFixture(projectId) {
+  const m = await db.milestone.create({ data: { projectId, ...G2_PLAN.milestone } });
+  const mod = await db.module.create({ data: { projectId, milestoneId: m.id, ...G2_PLAN.module } });
+  await db.task.create({ data: { projectId, moduleId: mod.id, kind: "build", title: "G2 run: approve me" } });
+}
+
 async function snapshot(projectId) {
-  const [project, tasks, cards, blockers, resources, audit] = await Promise.all([
+  // Codex PR290-r2: every table the seed writes is in the snapshot, milestones and modules included.
+  const [project, milestones, modules, tasks, cards, blockers, resources, audit] = await Promise.all([
     db.project.findUnique({ where: { id: projectId } }),
+    db.milestone.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
+    db.module.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
     db.task.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
     db.approval.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
     db.taskBlocker.findMany({ where: { task: { projectId } }, orderBy: [{ taskId: "asc" }, { approvalId: "asc" }] }),
     db.resource.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
     db.auditEvent.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
   ]);
-  return JSON.stringify({ project, tasks, cards, blockers, resources, audit });
+  return JSON.stringify({ project, milestones, modules, tasks, cards, blockers, resources, audit });
 }
 
 test("AT5 fixture (Codex PR290-r1): the one-connection client really has a pool of one", async () => {
@@ -73,7 +83,7 @@ test("AT5 on Postgres: step seeds devos-g2-run once with two blocking cards and 
   assert.equal(await db.project.findUnique({ where: { slug: G2_SLUG } }), null, "fresh database");
   const slug = `g2n-${randomBytes(6).toString("hex")}`;
   const other = await db.project.create({ data: { slug, name: slug } });
-  await db.task.create({ data: { projectId: other.id, kind: "build", title: "G2 run: approve me" } });
+  await otherFixture(other.id);
   const before = await snapshot(other.id);
 
   assert.deepEqual(await g2Step(store, {}), { phase: "not-seeded", code: "g2-run-off", exit: 3 }, "off: nothing is created");
@@ -112,7 +122,7 @@ test("AT5 on Postgres: the report reads the cards' tasks, the Linear rows and th
   // every report call of this test.
   const slug = `g2r-${randomBytes(6).toString("hex")}`;
   const other = await db.project.create({ data: { slug, name: slug } });
-  await db.task.create({ data: { projectId: other.id, kind: "build", title: "G2 run: approve me" } });
+  await otherFixture(other.id);
   const before = await snapshot(other.id);
   const cards = await db.approval.findMany({ where: { projectId: p.id } });
   const ok = cards.find((c) => c.action === G2_APPROVE);
