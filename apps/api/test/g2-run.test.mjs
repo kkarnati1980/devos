@@ -15,13 +15,16 @@ function memStore() {
     s,
     // Serialises like the advisory lock: each holder runs after the previous one has finished.
     room: () => true,
+    holds: 0,
+    // Like the Prisma store: true only while the project is still unarchived (Codex PR280-r1).
+    async holdLifecycle(id) { store.holds++; return s.project?.id === id && s.project.stage === "building" && !s.project.archivedAt; },
     exclusive(fn) { const run = lock.then(fn); lock = run.catch(() => {}); return run; },
     async rows() {
       if (!s.project) return { project: null, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
       return {
         project: { ...s.project },
         owned: s.owned,
-        cards: s.cards.map((c) => ({ action: c.action, id: c.id, status: c.status, taskStatus: s.tasks.find((t) => t.id === c.taskId)?.status ?? null })),
+        cards: s.cards.map((c) => ({ action: c.action, id: c.id, status: c.status, taskStatus: s.tasks.find((t) => t.id === c.taskId)?.status ?? null, createdAt: c.createdAt ?? null, decidedAt: c.decidedAt ?? null })),
         linear: { ...s.linear },
         lastScan: s.lastScan,
       };
@@ -96,11 +99,45 @@ test("AT1 (Codex PR278-r4): no store call starts unless it can finish before the
 
 test("AT1 (pre-review): a step that cannot fit the seed, both raises and the final read writes nothing", async () => {
   const st = memStore();
-  st.room = (n) => n < 4;
+  st.room = (n) => n < 5;
   assert.deepEqual(await g2Step(st, ON), { phase: "not-seeded", code: "g2-run-busy", exit: 3 });
   assert.deepEqual([st.s.seeds, st.s.raises], [0, 0]);
   st.room = () => true;
   assert.equal((await g2Step(st, ON)).phase, "waiting-cards", "a later step seeds");
+});
+
+test("AT1 (Codex PR280-r1): an Archive that commits between the seed and the lifecycle lock gets no card", async () => {
+  const st = memStore();
+  const seed = st.seedProject;
+  st.seedProject = async () => { const r = await seed(); st.s.project.stage = "archived"; st.s.project.archivedAt = new Date(); return r; };
+  const r = await g2Step(st, ON);
+  assert.deepEqual([st.s.seeds, st.holds, st.s.raises], [1, 1, 0], "the lock is taken once, and nothing is raised");
+  assert.deepEqual([r.code, r.exit], ["fail-cards-missing", 1]);
+  // On the normal path both raises run after the lock (the raises happen while it is held).
+  const ok = memStore();
+  const raise = ok.raiseCard;
+  ok.raiseCard = async (...a) => { assert.equal(ok.holds, 1, "raised under the lifecycle lock"); return raise(...a); };
+  await g2Step(ok, ON);
+  assert.equal(ok.s.raises, 2);
+});
+
+test("AT1 (Codex PR280-r1): the Prisma store takes the lifecycle lock in the run's lock transaction and re-reads the stage", async () => {
+  const seen = [];
+  let stage = { stage: "building", archivedAt: null };
+  const lockTx = {
+    $queryRaw: async () => [{}],
+    $queryRawUnsafe: async (sql, id) => { seen.push([sql, id]); return [{}]; },
+    project: { findUnique: async ({ where }) => { seen.push(["read", where.id]); return stage; } },
+  };
+  const db = { $transaction: async (fn) => fn(lockTx) };
+  const store = new PrismaG2Store(db, async () => ({ id: "x" }), 40);
+  await assert.rejects(store.holdLifecycle(P), /g2-run-error/, "only inside exclusive");
+  assert.equal(await store.exclusive(() => store.holdLifecycle(P)), true);
+  assert.deepEqual(seen, [["SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext('devos:provision'), hashtext($1::text))) AS l", P], ["read", P]]);
+  for (const s of [{ stage: "archived", archivedAt: new Date() }, { stage: "building", archivedAt: new Date() }, null]) {
+    stage = s;
+    assert.equal(await store.exclusive(() => store.holdLifecycle(P)), false, JSON.stringify(s));
+  }
 });
 
 test("AT1: with the mirror off or the slug not listed, step creates nothing and reports g2-run-off", async () => {
@@ -203,6 +240,10 @@ test("AT3: contradictions are fail-*, never done", async () => {
     ["task-not-ready", (st) => { st.s.tasks[0].status = "done"; }],
     ["cards-missing", (st) => { st.s.cards = st.s.cards.slice(0, 1); }],
     ["slug-taken", (st) => { st.s.owned = false; }],
+    // Codex PR280-r1: the order is both answers, then the removal. A card answered or raised at or after the archive fails.
+    ["after-archive", (st) => { st.s.project.archivedAt = new Date(2000); st.s.cards[1].decidedAt = new Date(3000); }],
+    ["after-archive", (st) => { st.s.project.archivedAt = new Date(2000); st.s.cards[0].decidedAt = new Date(2000); }],
+    ["after-archive", (st) => { st.s.project.archivedAt = new Date(2000); st.s.cards[0].createdAt = new Date(2500); st.s.cards[0].decidedAt = new Date(1500); }],
   ];
   for (const [code, mutate] of cases) {
     const st = await done();
@@ -213,6 +254,12 @@ test("AT3: contradictions are fail-*, never done", async () => {
     const { phase, code: c, exit, projectId, ...evidence } = r;
     assert.deepEqual(g2Phase(evidence), { phase, code: c, exit }, `recomputed ${code}`);
   }
+  // Answers before the archive pass.
+  const inOrder = await done();
+  inOrder.s.project.archivedAt = new Date(2000);
+  for (const c of inOrder.s.cards) { c.createdAt = new Date(500); c.decidedAt = new Date(1999); }
+  const io = g2Report(await inOrder.rows());
+  assert.deepEqual([io.code, io.afterArchive], ["pass", 0]);
   // Pre-review r5: active Linear child rows without the project row contradict (decided or still waiting on cards).
   for (const undecided of [false, true]) {
     const st = await done();
@@ -247,7 +294,7 @@ test("AT4: the CLI prints fixed codes, ids and counts only; errors are reduced t
     assert.ok(!text.includes(t.reason), "no card text");
   }
   assert.ok(!text.includes(KEY));
-  assert.deepEqual(Object.keys(r.out).sort(), ["cards", "code", "command", "exit", "linearActive", "linearProjectRows", "owned", "phase", "projectId", "stage", "tasks"]);
+  assert.deepEqual(Object.keys(r.out).sort(), ["afterArchive", "cards", "code", "command", "exit", "linearActive", "linearProjectRows", "owned", "phase", "projectId", "stage", "tasks"]);
   const boom = await g2Cli(["report"], async () => ({ room: () => true, exclusive: (fn) => fn(), rows: async () => { throw new Error(`connect failed password=${KEY}`); } }), env);
   assert.deepEqual(boom, { code: 1, out: { command: "report", error: "g2-run-error" } });
   const fixed = await g2Cli(["step"], async () => ({ room: () => true, exclusive: (fn) => fn(), rows: async () => { throw new Error("g2-run-seed-failed"); } }), env);

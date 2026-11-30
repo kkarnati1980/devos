@@ -7,6 +7,7 @@ import { randomBytes } from "node:crypto";
 import { createDb } from "@devos/db";
 import { Approvals, PrismaApprovalStore } from "../dist/approvals.js";
 import { g2Step, g2Report, PrismaG2Store, G2_SLUG, G2_APPROVE, G2_REJECT } from "../dist/g2-run.js";
+import { PROJECT_LOCK_SQL } from "../dist/approvals.js";
 
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("DATABASE_URL is required for test:db");
@@ -82,15 +83,50 @@ test("AT5 on Postgres: the report reads the cards' tasks, the Linear rows and th
 
   await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.scan", summary: "Leftover scan: 1 hit(s), 0 scanner error(s)", details: { hits: [{ provider: "linear" }], errors: [] } } });
   await db.resource.update({ where: { id: lin.id }, data: { status: "deleted", deletedAt: new Date() } });
-  await db.project.update({ where: { id: p.id }, data: { stage: "purged" } });
+  // KK answered both cards before he removed the project: the archive time is later than both answers.
+  await new Promise((r) => setTimeout(r, 5));
+  await db.project.update({ where: { id: p.id }, data: { stage: "purged", archivedAt: new Date() } });
   assert.equal(g2Report(await store.rows()).code, "fail-scan-leftovers");
   await new Promise((r) => setTimeout(r, 5));
   await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.scan", summary: "Leftover scan: 0 hits", details: { hits: [], errors: [] } } });
   const done = g2Report(await store.rows());
   assert.deepEqual([done.phase, done.code, done.exit, done.linearProjectRows, done.linearActive, done.scanHits, done.scanErrors], ["done", "pass", 0, 1, 0, 0, 0]);
   assert.deepEqual(done.tasks, { [G2_APPROVE]: "ready", [G2_REJECT]: "blocked" }, "the stored task states are in the evidence");
+  assert.equal(done.afterArchive, 0);
+
+  // Codex PR280-r1: an answer stored at or after the archive breaks the run's order, whatever the final rows say.
+  const arch = (await db.project.findUnique({ where: { id: p.id } })).archivedAt;
+  await db.approval.update({ where: { id: no.id }, data: { decidedAt: new Date(arch.getTime() + 1) } });
+  assert.deepEqual([g2Report(await store.rows()).code, g2Report(await store.rows()).afterArchive], ["fail-after-archive", 1]);
+  await db.approval.update({ where: { id: no.id }, data: { decidedAt: new Date(arch.getTime() - 1) } });
+  assert.equal(g2Report(await store.rows()).code, "pass");
 
   const r = await g2Step(store, ON);
   assert.equal(r.phase, "done", "a purged run is never seeded or raised again");
   assert.equal(await db.approval.count({ where: { projectId: p.id } }), 2);
+});
+
+test("AT5 on Postgres (Codex PR280-r1): holdLifecycle waits for an Archive holding the project's lifecycle lock, then re-reads", async () => {
+  const slug = `g2l-${randomBytes(6).toString("hex")}`;
+  const q = await db.project.create({ data: { slug, name: slug, stage: "building" } });
+  let release;
+  const held = new Promise((r) => { release = r; });
+  let locked;
+  const gotLock = new Promise((r) => { locked = r; });
+  // Stand-in for an Archive: it holds the lifecycle lock, archives the project, then commits.
+  const archive = db.$transaction(async (tx) => {
+    await tx.$queryRawUnsafe(PROJECT_LOCK_SQL, q.id);
+    locked();
+    await held;
+    await tx.project.update({ where: { id: q.id }, data: { stage: "archived", archivedAt: new Date() } });
+  }, { timeout: 10_000 });
+  await gotLock;
+  const t0 = Date.now();
+  const waiting = store.exclusive(() => store.holdLifecycle(q.id));
+  setTimeout(() => release(), 300);
+  assert.equal(await waiting, false, "it waited for the Archive and saw it");
+  await archive;
+  assert.ok(Date.now() - t0 >= 250, "blocked while the Archive held the lock");
+  const fresh = await db.project.create({ data: { slug: `${slug}-b`, name: slug, stage: "building" } });
+  assert.equal(await store.exclusive(() => store.holdLifecycle(fresh.id)), true);
 });

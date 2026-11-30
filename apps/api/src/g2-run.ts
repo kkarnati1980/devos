@@ -4,6 +4,7 @@
 // the M2.6-c allow-list), and KK removes it from the dashboard (M2.5 archive → purge → leftover scan).
 // The report reads stored rows only and prints fixed codes, ids and counts: no card text, no error text, no secret.
 // Pure core over an injected store (`G2Store`); the Prisma store below touches only rows of `devos-g2-run`.
+import { PROJECT_LOCK_SQL } from "./approvals.js";
 import { syncProjectSlugs } from "./linear-sync-runtime.js";
 
 export const G2_SLUG = "devos-g2-run";
@@ -23,9 +24,14 @@ export const G2_PLAN = {
   ],
 } as const;
 
-export interface G2Card { action: string; id: string; status: string; taskStatus: string | null }
+export interface G2Card {
+  action: string; id: string; status: string; taskStatus: string | null;
+  /** Codex PR280-r1: when the card was raised and answered, to compare with the project's archive (absent: unknown). */
+  createdAt?: Date | null; decidedAt?: Date | null;
+}
 export interface G2Rows {
-  project: { id: string; stage: string } | null;
+  /** `archivedAt`: the current archive's time (kept by purge), null or absent when never archived. */
+  project: { id: string; stage: string; archivedAt?: Date | null } | null;
   /** Codex PR278-r1: the project carries this run's own `g2-run.seeded` marker (a project that merely has the slug does not). */
   owned: boolean;
   /** The newest card per action, with the status of the task it blocks. */
@@ -53,6 +59,12 @@ export interface G2Store {
   raiseCard(projectId: string, action: G2Action, taskId: string): Promise<string>;
   /** Pre-review: true while `calls` more bounded store calls can still finish before the run's lock is released. */
   room(calls: number): boolean;
+  /**
+   * Codex PR280-r1: takes the project's lifecycle lock (the lock Archive, Restore and purge hold) inside the run's lock
+   * transaction, held until the step ends, and returns true only when the project is still unarchived. An Archive then
+   * either committed before this (no card is raised) or waits until both cards are raised.
+   */
+  holdLifecycle(projectId: string): Promise<boolean>;
 }
 
 export type G2Exit = 0 | 1 | 3;
@@ -70,6 +82,11 @@ export interface G2Evidence {
   tasks: Record<string, string>;
   linearProjectRows: number;
   linearActive: number;
+  /**
+   * Codex PR280-r1: how many of this run's cards were raised or answered at or after the project's current archive.
+   * The run's order is: both answers, then the removal; anything else is a failure, however the final rows look.
+   */
+  afterArchive: number;
   /** The newest stored leftover scan; both present or both absent. */
   scanHits?: number;
   scanErrors?: number;
@@ -82,6 +99,8 @@ const INACTIVE = new Set(["archived", "purged"]);
 /** The evidence of a seeded project, from stored rows (only this run's two actions). */
 export function g2Evidence(r: G2Rows): G2Evidence {
   const mine = r.cards.filter((c) => (ACTIONS as readonly string[]).includes(c.action));
+  const at = r.project?.archivedAt?.getTime();
+  const late = (d: Date | null | undefined) => at !== undefined && d instanceof Date && d.getTime() >= at;
   return {
     stage: r.project?.stage ?? "",
     owned: r.owned,
@@ -89,6 +108,7 @@ export function g2Evidence(r: G2Rows): G2Evidence {
     tasks: Object.fromEntries(mine.map((c) => [c.action, c.taskStatus ?? "missing"])),
     linearProjectRows: r.linear.projectRows,
     linearActive: r.linear.active,
+    afterArchive: at === undefined ? 0 : mine.filter((c) => late(c.createdAt) || late(c.decidedAt)).length,
     ...(r.lastScan ? { scanHits: r.lastScan.hits, scanErrors: r.lastScan.errors } : {}),
   };
 }
@@ -99,6 +119,7 @@ export function g2Phase(e: G2Evidence): G2Phase {
   const wait = (phase: string, code = phase): G2Phase => ({ phase, code, exit: 3 });
   // Codex PR278-r1 (high): a project with the slug that this run did not seed is never read as the run's evidence.
   if (!e.owned) return fail("slug-taken");
+  if (e.afterArchive !== 0) return fail("after-archive");
   const ok = e.cards[G2_APPROVE];
   const no = e.cards[G2_REJECT];
   const okTask = e.tasks[G2_APPROVE];
@@ -156,11 +177,15 @@ export function g2Step(store: G2Store, env: NodeJS.ProcessEnv): Promise<G2Report
     const rows = await store.rows();
     if (rows.project) return g2Report(rows);
     if (!g2SeedAllowed(env)) return { phase: "not-seeded", code: "g2-run-off", exit: 3 };
-    // Pre-review: the seed, both raises and the final read must all fit, or nothing is written and a later step seeds
+    // Pre-review: the seed, the lifecycle lock, both raises and the final read must all fit, or nothing is written and a later step seeds
     // (a seed whose second card could not be raised would leave the run at fail-cards-missing for good).
-    if (!store.room(4)) return { phase: "not-seeded", code: "g2-run-busy", exit: 3 };
+    if (!store.room(5)) return { phase: "not-seeded", code: "g2-run-busy", exit: 3 };
     const seeded = await store.seedProject();
-    if (seeded.created) for (const a of ACTIONS) await store.raiseCard(seeded.projectId, a, seeded.tasks[a]);
+    // Codex PR280-r1: both raises run under the project's lifecycle lock, after re-reading that it is not archived, so
+    // no card is ever raised on an archived project (an Archive that won the race leaves fail-cards-missing).
+    if (seeded.created && (await store.holdLifecycle(seeded.projectId))) {
+      for (const a of ACTIONS) await store.raiseCard(seeded.projectId, a, seeded.tasks[a]);
+    }
     return g2Report(await store.rows());
   });
 }
@@ -190,6 +215,8 @@ export class PrismaG2Store implements G2Store {
 
   /** Set while `exclusive` holds the lock: no store call may start unless it can finish before the lock is released. */
   private deadline: number | null = null;
+  /** The lock transaction, while `exclusive` holds it (holdLifecycle takes the lifecycle lock in it). */
+  private lockTx: any = null;
 
   /**
    * Codex PR278-r3/r4: the lock lives in its own transaction, held while `fn` runs its reads and writes on other
@@ -209,10 +236,12 @@ export class PrismaG2Store implements G2Store {
       await t.$queryRaw`SELECT set_config('statement_timeout', ${String(this.timeoutMs)}, true) AS statement_timeout`;
       await t.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${G2_SLUG}))::text AS locked`;
       this.deadline = end;
+      this.lockTx = t;
       try {
         return await fn();
       } finally {
         this.deadline = null;
+        this.lockTx = null;
       }
     }, { timeout: life, maxWait: this.timeoutMs });
   }
@@ -226,26 +255,39 @@ export class PrismaG2Store implements G2Store {
     return this.deadline === null || Date.now() + calls * (2 * this.timeoutMs + Math.min(1000, this.timeoutMs)) <= this.deadline;
   }
 
+  /**
+   * Codex PR280-r1: two statements in the lock transaction (each cut by its statement_timeout, one per-call timeout),
+   * so it fits the same per-call budget `guard` checks. Decision cards do not take the lifecycle lock (only purge cards
+   * do), so the raises that follow on other connections never wait on it.
+   */
+  async holdLifecycle(projectId: string): Promise<boolean> {
+    this.guard();
+    if (!this.lockTx) throw new Error("g2-run-error");
+    await this.lockTx.$queryRawUnsafe(PROJECT_LOCK_SQL, projectId);
+    const p = await this.lockTx.project.findUnique({ where: { id: projectId }, select: { stage: true, archivedAt: true } });
+    return !!p && String(p.stage) === "building" && p.archivedAt === null;
+  }
+
   /** Codex PR278-r2: one snapshot (repeatable read), so a card and its task are never read across KK's answer. */
   rows(): Promise<G2Rows> {
     this.guard();
     return this.tx(async (tx) => {
-      const project = await tx.project.findUnique({ where: { slug: G2_SLUG }, select: { id: true, stage: true } });
+      const project = await tx.project.findUnique({ where: { slug: G2_SLUG }, select: { id: true, stage: true, archivedAt: true } });
       if (!project) return { project: null, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
       const owned = (await tx.auditEvent.count({ where: { projectId: project.id, action: "g2-run.seeded", actor: "system" } })) > 0;
       const cards: G2Card[] = [];
       for (const action of ACTIONS) {
-        const c = await tx.approval.findFirst({ where: { projectId: project.id, action }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, status: true } });
+        const c = await tx.approval.findFirst({ where: { projectId: project.id, action }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, status: true, createdAt: true, decidedAt: true } });
         if (!c) continue;
         const b = await tx.taskBlocker.findFirst({ where: { approvalId: c.id, task: { projectId: project.id } }, select: { task: { select: { status: true } } } });
-        cards.push({ action, id: c.id, status: String(c.status), taskStatus: b ? String(b.task.status) : null });
+        cards.push({ action, id: c.id, status: String(c.status), taskStatus: b ? String(b.task.status) : null, createdAt: c.createdAt ?? null, decidedAt: c.decidedAt ?? null });
       }
       const projectRows = await tx.resource.count({ where: { projectId: project.id, provider: "linear", kind: "project" } });
       const active = await tx.resource.count({ where: { projectId: project.id, provider: "linear", status: "active" } });
       const ev = await tx.auditEvent.findFirst({ where: { projectId: project.id, action: "teardown.scan", actor: "system" }, orderBy: [{ occurredAt: "desc" }, { id: "desc" }], select: { details: true } });
       const d = ev?.details as { hits?: unknown; errors?: unknown } | null | undefined;
       const lastScan = d ? { hits: Array.isArray(d.hits) ? d.hits.length : 1, errors: Array.isArray(d.errors) ? d.errors.length : 1 } : null;
-      return { project: { id: project.id, stage: String(project.stage) }, owned, cards, linear: { projectRows, active }, lastScan };
+      return { project: { id: project.id, stage: String(project.stage), archivedAt: project.archivedAt ?? null }, owned, cards, linear: { projectRows, active }, lastScan };
     });
   }
 
