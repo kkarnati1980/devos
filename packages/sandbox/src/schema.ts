@@ -38,12 +38,14 @@ export const IMAGE = new RegExp(`^${COMPONENT}(?:/${COMPONENT})+(?::[A-Za-z0-9_]
  * host (`docker.io`; `index.docker.io` is refused, Docker rewrites it) has at least two path components, and the
  * whole name is at most 255 characters (so the repository path, which is shorter, is too).
  */
+const REGISTRY = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
 export function isPinnedImage(v: unknown): v is string {
   if (typeof v !== "string" || !IMAGE.test(v)) return false;
   const name = v.slice(0, v.indexOf("@")).replace(/:[^/]*$/, "");
   if (name.length > 255) return false;
   const [domain = "", ...path] = name.split("/");
-  if (!domain.includes(".") || path.length === 0 || domain === "index.docker.io") return false;
+  // Codex PR282-r3: the registry is a DNS name in Docker's domain grammar (labels of [a-z0-9-], no `_`), never a path.
+  if (!REGISTRY.test(domain) || path.length === 0 || domain === "index.docker.io") return false;
   return domain !== "docker.io" || path.length >= 2;
 }
 /** An exact DNS name: lower case, at least one dot, no wildcard, not an IP literal (checked separately). */

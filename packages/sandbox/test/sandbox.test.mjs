@@ -63,7 +63,9 @@ test("AT1 (Codex PR282-r1): image references follow Docker's grammar; an unknown
     `ghcr.io/de...vos/b@sha256:${D}`, `${"a".repeat(256)}@sha256:${D}`,
     // Codex PR282-r2: only names Docker does not normalise, so the length checked is the length Docker checks.
     `${"a".repeat(248)}@sha256:${D}`, `node@sha256:${D}`, `node:22@sha256:${D}`, `devos/builder@sha256:${D}`, `docker.io/node@sha256:${D}`,
-    `index.docker.io/library/node@sha256:${D}`, `localhost/devos/b@sha256:${D}`, `ghcr.io/${"a".repeat(248)}@sha256:${D}`, `ghcr.io/${"a".repeat(248)}:v1@sha256:${D}`]) {
+    `index.docker.io/library/node@sha256:${D}`, `localhost/devos/b@sha256:${D}`, `ghcr.io/${"a".repeat(248)}@sha256:${D}`, `ghcr.io/${"a".repeat(248)}:v1@sha256:${D}`,
+    // Codex PR282-r3: the registry follows Docker's domain grammar.
+    `registry_name.example/devos/builder@sha256:${D}`, `gh__cr.io/devos/b@sha256:${D}`, `-ghcr.io/devos/b@sha256:${D}`, `ghcr-.io/devos/b@sha256:${D}`]) {
     assert.equal(img(no), "bad_catalogue", no);
   }
   assert.equal(code(() => readCatalogue({ ...CAT, proxyImage: `ghcr.io//devos/egress@sha256:${D}` })), "bad_catalogue");
