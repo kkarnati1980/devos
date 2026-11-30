@@ -41,7 +41,12 @@ export async function g2Cli(argv: string[], run: (cmd: G2Command) => Promise<G2R
     const r = await (deadline === null ? run(cmd) : Promise.race([run(cmd), deadline]));
     return { code: r.exit, out: { command: cmd, ...r } };
   } catch (e) {
-    return { code: 1, out: { command: cmd, error: g2ErrorCode(e) } };
+    // Codex PR290-r8 (same design note): a `step` writes, and an unrecognised error can come after the server committed
+    // (a connection dropped before the COMMIT acknowledgement), so for `step` it is `g2-run-outcome-unknown`, never a
+    // known failure. Only `g2-run-not-wired` is a known failure: it is thrown only by the grant stubs inside a raise, on
+    // the lock transaction before COMMIT, so that transaction is rolled back. `report` only reads; its errors stay as they are.
+    const c = g2ErrorCode(e);
+    return { code: 1, out: { command: cmd, error: cmd === "step" && c !== "g2-run-not-wired" ? "g2-run-outcome-unknown" : c } };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
