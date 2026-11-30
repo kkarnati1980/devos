@@ -26,16 +26,28 @@ export function g2ErrorCode(e: unknown): string {
  * shape is tested without a database: one line, the report's exit as the process exit, and a thrown error reduced to
  * a fixed code.
  */
-export async function g2Cli(argv: string[], run: (cmd: G2Command) => Promise<G2Report>): Promise<G2CliResult> {
+export async function g2Cli(argv: string[], run: (cmd: G2Command) => Promise<G2Report>, deadlineMs?: number): Promise<G2CliResult> {
   const cmd = parseG2Command(argv);
   if (!cmd) return { code: 2, out: { error: "usage", usage: G2_USAGE } };
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const r = await run(cmd);
+    // Codex PR290-r6: Prisma's transaction timeout and the server-side statement_timeout do not interrupt a driver
+    // query on a stalled connection, so the answer has its own client-side deadline: past it, the CLI answers
+    // `g2-run-error` (exit 1) and the process exits, whatever the connection is doing.
+    const deadline = deadlineMs === undefined ? null : new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("g2-run-error")), deadlineMs); });
+    const r = await (deadline === null ? run(cmd) : Promise.race([run(cmd), deadline]));
     return { code: r.exit, out: { command: cmd, ...r } };
   } catch (e) {
     return { code: 1, out: { command: cmd, error: g2ErrorCode(e) } };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
+
+/** The CLI's own bound (contract part 2): an 8 s connection wait plus the 96 s lock transaction. */
+export const G2_DEADLINE_MS = 104_000;
+/** Closing the connection after an answer gets at most this long; then the process exits regardless. */
+export const G2_CLOSE_MS = 1_000;
 
 // Part 1b (DEVOS-266): the entry point, run inside the deployed API container by `scripts/server/checks/g2-run.sh`
 // (`docker exec … node deploy/with-db-url.mjs node apps/api/dist/g2-run-cli.js <command>`).
@@ -59,9 +71,12 @@ async function main(env: NodeJS.ProcessEnv): Promise<G2CliResult> {
     const raise = (h: any, input: unknown, blocks: string[]) =>
       new Approvals({ store: new PrismaApprovalStore(h, timeoutMs), grants: { issueGrant: notWired, revokeGrant: notWired }, notifier: null, verifyKkSession: () => false }).raiseCard(input, blocks);
     const store = new PrismaG2Store(db, raise, timeoutMs);
-    return await g2Cli(argv, (c) => (c === "step" ? g2Step(store, env) : g2ReadReport(store)));
+    return await g2Cli(argv, (c) => (c === "step" ? g2Step(store, env) : g2ReadReport(store)), G2_DEADLINE_MS);
   } finally {
-    await db.$disconnect?.().catch(() => {});
+    // A stalled connection must not hold the answer back either: closing is bounded, then main returns and exits.
+    let t: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.resolve(db.$disconnect?.()).catch(() => {}), new Promise<void>((r) => { t = setTimeout(r, G2_CLOSE_MS); })]);
+    clearTimeout(t);
   }
 }
 
