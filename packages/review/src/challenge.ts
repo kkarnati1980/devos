@@ -10,10 +10,12 @@ export interface Challenge { sha: string; items: ChallengeItem[] }
 /** Selectable modules only: SM-01…SM-18 and the opt-in SM-C1…SM-C3. The floor (F1–F3) always runs and is never challenged. */
 export const MODULE_ID = /^SM-(0[1-9]|1[0-8]|C[1-3])$/;
 /**
- * Codex PR284-r2: the ids M2.1/M2.2 produce: a spec id (prefix, optional hyphen, dotted number: `FR-12`, `FR12`,
- * `NFR-3.1`) or an id M2.2 assigned (`FR-A001`, `FR-M001`; packages/intake reqids.ts, packages/analyst analyze.ts).
+ * Requirement ids are a token shape, not a scheme (decision 4; Codex PR284-r2, PR284-r3): an upper-case letter, then
+ * upper-case letters/digits in segments joined by `-` or `.`, at most 64 characters. That covers every id M2.1/M2.2
+ * produce (`FR-12`, `FR12`, `NFR-3.1`, `FR-1234567`, `FR-1.2.3.4.5.6.7`, `FR-A001`) and the repository's own
+ * (`DV-FR-006`). Which ids exist is decided by the project's list, never by this pattern. M3.3 uses the same shape.
  */
-export const REQUIREMENT_ID = /^[A-Z][A-Z0-9]{0,9}-?(?:[0-9]{1,6}(?:\.[0-9]{1,6}){0,5}|[AM][0-9]{3,6})$/;
+export const REQUIREMENT_ID = /^(?=.{1,64}$)[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
 const NEEDS_REQUIREMENT: readonly ChallengeVerdict[] = ["add", "raise_level"];
 
 /** At most this many project requirements are passed in (a bound on input, ADR-0011). */
