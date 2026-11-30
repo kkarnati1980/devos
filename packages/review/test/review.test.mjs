@@ -160,7 +160,7 @@ test("AT5: the prompt carries the contract, the floor and exactly the selected i
   assert.ok(buildReviewPrompt({ ...input, diff: swap }, fixed(C1)).includes(swap));
   // The code is matched case-insensitively against the data, and drawing gives up after a fixed number of tries.
   assert.equal(code(() => buildReviewPrompt({ ...input, diff: C1.toUpperCase() }, fixed(C1))), "bad_input");
-  for (const bad of [{ ...input, head: "x" }, { ...input, contractPath: "../x.md" }, { ...input, contractPath: "docs/modules/a/b.md" }, { ...input, contract: "" }, { ...input, selected: ["F1"] }, { ...input, selected: ["SM-99"] }, { ...input, diff: "x".repeat(2_000_001) }, { ...input, diff: " " }]) {
+  for (const bad of [{ ...input, head: "x" }, { ...input, contractPath: "../x.md" }, { ...input, contractPath: "docs/modules/a/b.md" }, { ...input, contract: "" }, { ...input, selected: ["F1"] }, { ...input, selected: ["SM-99"] }, { ...input, selected: new Array(1) }, { ...input, selected: ["SM-01", , "SM-02"] }, { ...input, diff: "x".repeat(2_000_001) }, { ...input, diff: " " }]) {
     assert.equal(code(() => buildReviewPrompt(bad)), "bad_input");
   }
   assert.equal(code(() => buildReviewPrompt(input, fixed("short"))), "bad_input");

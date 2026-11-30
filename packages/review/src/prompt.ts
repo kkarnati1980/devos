@@ -40,7 +40,7 @@ export function buildReviewPrompt(input: ReviewInput, nextCode: () => string = r
   if (typeof input.contractPath !== "string" || !CONTRACT_PATH.test(input.contractPath)) return bad("contract path is not docs/modules/<id>.md");
   if (typeof input.contract !== "string" || input.contract.trim() === "" || input.contract.length > MAX_INPUT.contract) return bad("contract is empty or too long");
   if (typeof input.diff !== "string" || input.diff.trim() === "" || input.diff.length > MAX_INPUT.diff) return bad("diff is empty, not text or too long");
-  if (!Array.isArray(input.selected) || !input.selected.every((m) => typeof m === "string" && MODULE_ID.test(m))) return bad("selected holds an id that is not a selectable module");
+  if (!Array.isArray(input.selected) || ![...input.selected].every((m) => typeof m === "string" && MODULE_ID.test(m))) return bad("selected holds an id that is not a selectable module");
   let code = "";
   for (let i = 0; i < CODE_TRIES && code === ""; i += 1) {
     const c = nextCode();
