@@ -59,8 +59,15 @@ test("AT2: a verdict counts only for its own head", () => {
 test("AT3: parseChallenge accepts the five verdicts and refuses the floor, unknown or duplicate modules and bad ids", () => {
   const item = (module, verdict, ids = ["FR-1"]) => ({ module, verdict, reason: "A pasted link needs SSRF handling.", requirement_ids: ids });
   const ok = { sha: H, items: [item("SM-15", "add"), item("SM-16", "agree", []), item("SM-17", "drop", []), item("SM-03", "raise_level"), item("SM-C1", "lower_level", [])] };
-  assert.deepEqual(parseChallenge(ok, H), ok);
-  assert.deepEqual(parseChallenge(JSON.stringify({ sha: H, items: [] }), H), { sha: H, items: [] });
+  const REQS = ["FR-1", "FR-2"];
+  assert.deepEqual(parseChallenge(ok, H, REQS), ok);
+  assert.deepEqual(parseChallenge(JSON.stringify({ sha: H, items: [] }), H, REQS), { sha: H, items: [] });
+  // Codex PR284-r1: a well-formed id the project does not have is refused.
+  assert.equal(code(() => parseChallenge({ sha: H, items: [item("SM-15", "add", ["FR-9"])] }, H, REQS)), "bad_challenge");
+  assert.equal(code(() => parseChallenge({ sha: H, items: [item("SM-15", "add", ["FR-1", "FR-9"])] }, H, REQS)), "bad_challenge");
+  assert.equal(code(() => parseChallenge(ok, H, [])), "bad_challenge");
+  // The project's requirement list itself must be well-formed.
+  for (const r of [null, "FR-1", ["fr-1"], new Array(1), [1]]) assert.equal(code(() => parseChallenge(ok, H, r)), "bad_input", JSON.stringify(r));
   const bad = [
     { sha: H, items: [item("F2", "drop", [])] },
     { sha: H, items: [item("SM-19", "add")] },
@@ -81,7 +88,7 @@ test("AT3: parseChallenge accepts the five verdicts and refuses the floor, unkno
     { sha: H, items: [{ ...item("SM-15", "add"), requirement_ids: new Array(1) }] },
     { sha: H, items: [{ ...item("SM-15", "add"), requirement_ids: Object.assign(new Array(2), { 1: "FR-1" }) }] },
   ];
-  for (const c of bad) assert.equal(code(() => parseChallenge(c, H)), "bad_challenge", JSON.stringify(c)?.slice(0, 90));
+  for (const c of bad) assert.equal(code(() => parseChallenge(c, H, REQS)), "bad_challenge", JSON.stringify(c)?.slice(0, 90));
 });
 
 test("AT5: the prompt carries the contract, the floor and exactly the selected ids, and the data envelope holds", () => {

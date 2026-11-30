@@ -12,9 +12,20 @@ export const MODULE_ID = /^SM-(0[1-9]|1[0-8]|C[1-3])$/;
 export const REQUIREMENT_ID = /^[A-Z][A-Z0-9]*-[0-9]{1,6}$/;
 const NEEDS_REQUIREMENT: readonly ChallengeVerdict[] = ["add", "raise_level"];
 
-export function parseChallenge(raw: unknown, head: string): Challenge {
+/** At most this many project requirements are passed in (a bound on input, ADR-0011). */
+export const MAX_REQUIREMENTS = 10_000;
+
+/**
+ * Decision 4. `requirements` are the project's requirement ids (M2.2's `requirements.md`): every `requirement_ids`
+ * entry must be one of them (Codex PR284-r1), so a challenge cannot add or raise a module for a requirement the
+ * project does not have.
+ */
+export function parseChallenge(raw: unknown, head: string, requirements: readonly string[]): Challenge {
   const bad = (m: string): never => { throw new ReviewError("bad_challenge", m); };
   if (typeof head !== "string" || !SHA.test(head)) return bad("the reviewed head is not a 40-hex sha");
+  if (!Array.isArray(requirements) || requirements.length > MAX_REQUIREMENTS) throw new ReviewError("bad_input", "requirements is not a list of the project's requirement ids");
+  for (let k = 0; k < requirements.length; k++) if (typeof requirements[k] !== "string" || !REQUIREMENT_ID.test(requirements[k] as string)) throw new ReviewError("bad_input", "requirements is not a list of the project's requirement ids");
+  const known = new Set(requirements);
   const v = typeof raw === "string" ? (() => { try { return JSON.parse(raw) as unknown; } catch { return bad("challenge is not JSON"); } })() : raw;
   if (typeof v !== "object" || v === null || Array.isArray(v) || !exactKeys(v as Record<string, unknown>, ["sha", "items"])) return bad("challenge keys are not exactly sha, items");
   const c = v as Record<string, unknown>;
@@ -35,6 +46,7 @@ export function parseChallenge(raw: unknown, head: string): Challenge {
     const idsOk = Array.isArray(ids) && ids.length <= 20 && (() => { for (let k = 0; k < ids.length; k++) if (typeof ids[k] !== "string" || !REQUIREMENT_ID.test(ids[k])) return false; return true; })();
     if (!idsOk || new Set(ids as string[]).size !== (ids as string[]).length) return bad("an item's requirement_ids are not at most 20 distinct requirement ids");
     if (NEEDS_REQUIREMENT.includes(i.verdict as ChallengeVerdict) && ids.length === 0) return bad("add and raise_level need a requirement id");
+    if (!(ids as string[]).every((r) => known.has(r))) return bad("an item names a requirement id the project does not have");
     items.push({ module: i.module, verdict: i.verdict as ChallengeVerdict, reason: i.reason, requirement_ids: [...(ids as string[])] });
   }
   return { sha: head, items };
