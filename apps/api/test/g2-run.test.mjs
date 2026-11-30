@@ -163,7 +163,8 @@ test("AT1 (Codex PR278-r1): cards are raised only right after the run's own seed
   other.s.project = { id: P, stage: "building" };
   other.s.tasks = [{ id: "theirs", action: G2_APPROVE, status: "ready" }];
   const o = await g2Step(other, ON);
-  assert.deepEqual([o.phase, o.code, o.exit, o.owned], ["fail", "fail-slug-taken", 1, false]);
+  // Codex PR280-r5: the line is fixed and carries none of that project's data (no id, no cards, tasks or counts).
+  assert.deepEqual(o, { phase: "fail", code: "fail-slug-taken", exit: 1 });
   assert.deepEqual([other.s.seeds, other.s.raises, other.s.tasks[0].status], [0, 0, "ready"]);
   // A purged run is reported, never seeded or raised again.
   const done = memStore();
@@ -294,4 +295,22 @@ test("AT4: the CLI prints fixed codes, ids and counts only; errors are reduced t
   assert.deepEqual(await g2Cli(["seed"], async () => st, env), { code: 2, out: { error: "usage", usage: "g2-run-cli.js report|step" } });
   assert.equal(parseG2Command(["report", "x"]), null);
   assert.equal(parseG2Command([]), null);
+});
+
+test("AT1 (Codex PR280-r5): the Prisma store reads a foreign project's ownership only, and nothing else of it", async () => {
+  const touched = [];
+  const model = (name, impl) => new Proxy({}, { get: (_t, op) => (...a) => { touched.push(`${name}.${String(op)}`); return impl(String(op), ...a); } });
+  const tx = {
+    $queryRaw: async () => [{ statement_timeout: "10000" }],
+    project: model("project", (op) => (op === "findUnique" ? { id: P, stage: "building" } : null)),
+    auditEvent: model("auditEvent", (op, q) => (op === "count" && q.where.action === "g2-run.seeded" ? 0 : (() => { throw new Error(`unexpected auditEvent.${op}`); })())),
+    approval: model("approval", () => { throw new Error("approval read"); }),
+    taskBlocker: model("taskBlocker", () => { throw new Error("taskBlocker read"); }),
+    resource: model("resource", () => { throw new Error("resource read"); }),
+  };
+  const db = { $transaction: async (fn) => fn(tx) };
+  const store = new PrismaG2Store(db, async () => { throw new Error("no raise"); });
+  const rows = await store.rows();
+  assert.deepEqual(touched, ["project.findUnique", "auditEvent.count"]);
+  assert.deepEqual(g2Report(rows), { phase: "fail", code: "fail-slug-taken", exit: 1 });
 });

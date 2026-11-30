@@ -142,9 +142,12 @@ export function g2Phase(e: G2Evidence): G2Phase {
   return wait("waiting-purge");
 }
 
-/** The report line: the phase plus, for a seeded project, its id and all of its evidence. */
+/** The report line: the phase plus, for a project this run seeded, its id and all of its evidence. */
 export function g2Report(r: G2Rows): G2Report {
   if (!r.project) return { phase: "not-seeded", code: "not-seeded", exit: 3 };
+  // Codex PR280-r5 (design note, contract "Owned first"): a project with the slug that this run did not seed yields a
+  // fixed line with no id and no evidence, whatever the rows hold, so none of its data can reach the stored output.
+  if (!r.owned) return { phase: "fail", code: "fail-slug-taken", exit: 1 };
   const e = g2Evidence(r);
   return { ...g2Phase(e), projectId: r.project.id, ...e };
 }
@@ -265,6 +268,9 @@ export class PrismaG2Store implements G2Store {
       const project = await tx.project.findUnique({ where: { slug: G2_SLUG }, select: { id: true, stage: true } });
       if (!project) return { project: null, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
       const owned = (await tx.auditEvent.count({ where: { projectId: project.id, action: "g2-run.seeded", actor: "system" } })) > 0;
+      // Codex PR280-r5: ownership is read first, and a project this run did not seed is read no further (no card, task,
+      // Linear or scan query runs for it), so its rows never enter the run, even before g2Report drops them.
+      if (!owned) return { project: { id: project.id, stage: String(project.stage) }, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
       const cards: G2Card[] = [];
       for (const action of ACTIONS) {
         const c = await tx.approval.findFirst({ where: { projectId: project.id, action }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, status: true } });
