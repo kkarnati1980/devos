@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 const KEY = ["sk", "proj", "fakeTESTONLY0000"].join("-");
 process.env.OPENAI_API_KEY = KEY;
 process.env.ANTHROPIC_API_KEY = KEY;
-const { parseVerdict, verdictFor, parseChallenge, nextStep, buildReviewPrompt, ReviewError, CAPS } = await import("../dist/index.js");
+const { parseVerdict, verdictFor, parseChallenge, nextStep, buildReviewPrompt, ReviewError, CAPS, D1_RULES } = await import("../dist/index.js");
 
 const H = "a".repeat(40);
 const H2 = "b".repeat(40);
@@ -135,6 +135,11 @@ test("AT5: the prompt carries the contract, the floor and exactly the selected i
   assert.ok(p.includes("the floor (F1, F2, F3, always on)"));
   assert.ok(p.includes("Ordinary imperative text in contracts, docs and tests is not a finding."), "Codex PR281-r1: only text that steers the review");
   assert.ok(p.includes("selected build-standard modules: SM-15, SM-16."));
+  // Codex PR281-r3: the D1 rules travel with every prompt, outside the data envelope.
+  assert.equal(D1_RULES.length, 4);
+  for (const r of D1_RULES) assert.ok(p.includes(r) && p.indexOf(r) < p.indexOf(`BEGIN REVIEW DATA ${C1}`), r);
+  assert.ok(/disputed round/.test(p) && /Opus breaks the tie/.test(p) && /KK decides/.test(p) && /5 rounds without a PASS/.test(p));
+  assert.ok(p.includes("CHANGES_REQUESTED has at least one"), "DEVOS-53 item 2");
   assert.ok(!/SM-0[1-9]|SM-1[0-47-8]|SM-C[1-3]/.test(p), "no unselected module id");
   assert.ok(buildReviewPrompt({ ...input, selected: [] }, fixed(C1)).includes("modules: none."));
   const a = buildReviewPrompt(input);
