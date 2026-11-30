@@ -55,12 +55,15 @@ test("AT1 (Codex PR279-r2): parseRequest itself refuses a limit above decision 4
 
 test("AT1 (Codex PR282-r1): image references follow Docker's grammar; an unknown-key error never echoes the key", () => {
   const img = (builder) => code(() => readCatalogue({ ...CAT, images: { ...CAT.images, builder } }));
-  for (const ok of [`node@sha256:${D}`, `ghcr.io/devos/sandbox-builder@sha256:${D}`, `ghcr.io/a__b/c-d/e.f:v1.2_x@sha256:${D}`, `registry-1.docker.io/library/node:22-alpine@sha256:${D}`]) {
+  for (const ok of [`ghcr.io/devos/sandbox-builder@sha256:${D}`, `docker.io/library/node@sha256:${D}`, `ghcr.io/${"a".repeat(247)}@sha256:${D}`, `ghcr.io/a__b/c-d/e.f:v1.2_x@sha256:${D}`, `registry-1.docker.io/library/node:22-alpine@sha256:${D}`]) {
     assert.equal(img(ok), "ok", ok);
   }
   for (const no of [`ghcr.io//devos/builder@sha256:${D}`, `ghcr.io/devos/@sha256:${D}`, `/devos/builder@sha256:${D}`, `ghcr.io/devos/builder/@sha256:${D}`,
     `ghcr.io/-devos/builder@sha256:${D}`, `ghcr.io/devos./builder@sha256:${D}`, `ghcr.io/devos/builder:.x@sha256:${D}`, `ghcr.io/devos/builder:@sha256:${D}`,
-    `ghcr.io/de...vos/b@sha256:${D}`, `${"a".repeat(256)}@sha256:${D}`]) {
+    `ghcr.io/de...vos/b@sha256:${D}`, `${"a".repeat(256)}@sha256:${D}`,
+    // Codex PR282-r2: only names Docker does not normalise, so the length checked is the length Docker checks.
+    `${"a".repeat(248)}@sha256:${D}`, `node@sha256:${D}`, `node:22@sha256:${D}`, `devos/builder@sha256:${D}`, `docker.io/node@sha256:${D}`,
+    `index.docker.io/library/node@sha256:${D}`, `localhost/devos/b@sha256:${D}`, `ghcr.io/${"a".repeat(248)}@sha256:${D}`, `ghcr.io/${"a".repeat(248)}:v1@sha256:${D}`]) {
     assert.equal(img(no), "bad_catalogue", no);
   }
   assert.equal(code(() => readCatalogue({ ...CAT, proxyImage: `ghcr.io//devos/egress@sha256:${D}` })), "bad_catalogue");

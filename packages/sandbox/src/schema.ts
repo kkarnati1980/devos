@@ -25,13 +25,27 @@ export const SLUG = /^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/;
 /** A worktree id is one path segment: no `/`, no `..`, no leading `.`. */
 export const WORKTREE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 /**
- * An image pinned by digest, in Docker's reference grammar (Codex PR282-r1): one or more `/`-separated path components,
- * each `[a-z0-9]+` joined by `.`, `_`, `__` or runs of `-` (so no empty component and no leading or trailing separator),
- * name at most 255 characters; an optional tag `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`; then `@sha256:` and 64 hex digits.
- * Lower case only and no registry port, which this catalogue never needs.
+ * An image pinned by digest, in Docker's reference grammar (Codex PR282-r1): `/`-separated path components, each
+ * `[a-z0-9]+` joined by `.`, `_`, `__` or runs of `-` (no empty component, no leading or trailing separator); an
+ * optional tag `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`; then `@sha256:` and 64 hex digits. Lower case, no registry port.
  */
 const COMPONENT = "[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*";
-export const IMAGE = new RegExp(`^(?=[^:@]{1,255}[:@])${COMPONENT}(?:/${COMPONENT})*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?@sha256:[0-9a-f]{64}$`);
+export const IMAGE = new RegExp(`^${COMPONENT}(?:/${COMPONENT})+(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?@sha256:[0-9a-f]{64}$`);
+/**
+ * Codex PR282-r2 design note: a catalogue image must already be in Docker's normalised form, so Docker never rewrites
+ * it (no `docker.io/` or `library/` prefix is added) and the length checked here is the length Docker checks. That
+ * means: the first component is a registry host (it holds a `.`), at least one path component follows, a Docker Hub
+ * host (`docker.io`; `index.docker.io` is refused, Docker rewrites it) has at least two path components, and the
+ * whole name is at most 255 characters (so the repository path, which is shorter, is too).
+ */
+export function isPinnedImage(v: unknown): v is string {
+  if (typeof v !== "string" || !IMAGE.test(v)) return false;
+  const name = v.slice(0, v.indexOf("@")).replace(/:[^/]*$/, "");
+  if (name.length > 255) return false;
+  const [domain = "", ...path] = name.split("/");
+  if (!domain.includes(".") || path.length === 0 || domain === "index.docker.io") return false;
+  return domain !== "docker.io" || path.length >= 2;
+}
 /** An exact DNS name: lower case, at least one dot, no wildcard, not an IP literal (checked separately). */
 export const HOST = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;
 /** An absolute path whose segments are plain names (no `.`, `..` or empty segment). */
@@ -117,11 +131,11 @@ export function readCatalogue(v: unknown): Catalogue {
   const hs = {} as Record<SandboxRole, string[]>;
   for (const r of ROLES) {
     const i = images[r];
-    if (typeof i !== "string" || !IMAGE.test(i)) badCat(`images.${r} must be pinned by an @sha256 digest`);
+    if (!isPinnedImage(i)) badCat(`images.${r} must be a fully qualified image pinned by an @sha256 digest`);
     img[r] = i as string;
     hs[r] = hostList(hosts[r], r);
   }
-  if (typeof v.proxyImage !== "string" || !IMAGE.test(v.proxyImage)) badCat("proxyImage must be pinned by an @sha256 digest");
+  if (!isPinnedImage(v.proxyImage)) badCat("proxyImage must be a fully qualified image pinned by an @sha256 digest");
   const c = {} as Limits & { concurrent: number };
   for (const k of [...LIMIT_KEYS, "concurrent"] as const) {
     if (!posInt(caps[k]) || (caps[k] as number) > CEILING[k] || (caps[k] as number) < FLOOR[k]) badCat(`caps.${k} must be an integer from ${FLOOR[k]} to ${CEILING[k]}`);
