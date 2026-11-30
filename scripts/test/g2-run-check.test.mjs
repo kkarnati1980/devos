@@ -110,10 +110,10 @@ test("AT6: a line that disagrees with its exit, its evidence, or its shape fails
 const PORT = readFileSync(CHECK, "utf8").match(/read -r -d '' G2PHASE <<'JQ'\n([\s\S]*?)\nJQ\n/)[1];
 
 test("AT6 cross-check: the check's jq port of g2Phase equals the built g2Phase on every row of the evidence table", () => {
-  const CARD = [undefined, "pending", "approved", "rejected", "expired", "unknown"];
+  const CARD = [undefined, "pending", "approved", "rejected", "expired", "unknown", "APPROVED"];
   const TASK = ["blocked", "ready", "running", "missing", "unknown"];
   const rows = [];
-  for (const stage of ["building", "archived", "purged", "unknown"])
+  for (const stage of ["building", "archived", "purged", "unknown", "gone"])
     for (const owned of [true, false])
       for (const ok of CARD) for (const okT of TASK)
         for (const no of CARD) for (const noT of TASK)

@@ -25,7 +25,9 @@ def g2phase:
   | ([[$ok, $okT], [$no, $noT]] | map(select(.[0] != null) | if .[0] == "expired" then "card-expired" elif .[0] == "pending" and .[1] != "blocked" then "task-not-blocked" else empty end) | first) as $pair
   | (($ok == "approved") and ($no == "rejected")) as $decided
   | if $e.owned != true then fail("slug-taken")
-    elif $e.stage == "unknown" or ([($e.cards[]?), ($e.tasks[]?)] | any(. == "unknown")) then fail("unknown-status")
+    elif (["intake", "provisioning", "building", "preview", "live", "archived", "purged"] | index([$e.stage]) == null)
+      or ([$e.cards[]?] | any(. as $v | ["pending", "approved", "rejected", "expired"] | index([$v]) == null))
+      or ([$e.tasks[]?] | any(. as $v | ["blocked", "ready", "running", "done", "failed", "deadlocked", "missing"] | index([$v]) == null)) then fail("unknown-status")
     elif ([$e.linearProjectRows, $e.linearActive] + (if $scan then [$e.scanHits, $e.scanErrors] else [] end) | all(type == "number" and . >= 0 and . == floor and . <= 9007199254740991) | not) then fail("bad-count")
     elif $pair != null then fail($pair)
     elif $ok == "rejected" or $no == "approved" then fail("wrong-answer")
