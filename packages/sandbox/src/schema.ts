@@ -24,8 +24,14 @@ export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 export const SLUG = /^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/;
 /** A worktree id is one path segment: no `/`, no `..`, no leading `.`. */
 export const WORKTREE = /^[a-z0-9][a-z0-9-]{0,62}$/;
-/** An image pinned by digest. */
-export const IMAGE = /^[a-z0-9][a-z0-9._/-]{0,199}(:[A-Za-z0-9._-]{1,128})?@sha256:[0-9a-f]{64}$/;
+/**
+ * An image pinned by digest, in Docker's reference grammar (Codex PR282-r1): one or more `/`-separated path components,
+ * each `[a-z0-9]+` joined by `.`, `_`, `__` or runs of `-` (so no empty component and no leading or trailing separator),
+ * name at most 255 characters; an optional tag `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`; then `@sha256:` and 64 hex digits.
+ * Lower case only and no registry port, which this catalogue never needs.
+ */
+const COMPONENT = "[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*";
+export const IMAGE = new RegExp(`^(?=[^:@]{1,255}[:@])${COMPONENT}(?:/${COMPONENT})*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?@sha256:[0-9a-f]{64}$`);
 /** An exact DNS name: lower case, at least one dot, no wildcard, not an IP literal (checked separately). */
 export const HOST = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;
 /** An absolute path whose segments are plain names (no `.`, `..` or empty segment). */
@@ -41,8 +47,9 @@ const bad = (m: string): never => { throw new SandboxError("bad_request", m); };
 const badCat = (m: string): never => { throw new SandboxError("bad_catalogue", m); };
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const posInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v > 0;
+/** Codex PR282-r1: the message names only the allowed keys, never the input's key, which could hold a credential (F1). */
 function onlyKeys(o: Record<string, unknown>, keys: readonly string[], fail: (m: string) => never): void {
-  for (const k of Object.keys(o)) if (!keys.includes(k)) fail(`unknown key ${JSON.stringify(k).slice(0, 40)}`);
+  if (Object.keys(o).some((k) => !keys.includes(k))) fail(`unknown key (allowed: ${keys.join(", ")})`);
 }
 
 /** Validates one request against the shape only; `effectiveLimits` compares a start's limits with the catalogue's caps. */
