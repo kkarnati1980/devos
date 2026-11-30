@@ -68,6 +68,9 @@ test("AT6: fail-* is exit 1; waiting phases and not-seeded are exit 3; each prin
   const oo = { command: "step", phase: "not-seeded", code: "g2-run-off", exit: 3 };
   const off = run({ cli: line(oo), cliRc: 3 });
   assert.deepEqual([off.code, off.out], [3, line(oo)]);
+  const orphan = { ...DONE, phase: "fail", code: "fail-linear-orphan-rows", exit: 1, linearProjectRows: 0, linearActive: 2 };
+  const or = run({ cli: line(orphan), cliRc: 1 });
+  assert.deepEqual([or.code, or.out], [1, line(orphan)], "the orphan-rows failure is printed as its record");
   const so = { command: "step", phase: "fail", code: "fail-slug-taken", exit: 1 };
   const st = run({ cli: line(so), cliRc: 1 });
   assert.deepEqual([st.code, st.out], [1, line(so)]);
@@ -107,6 +110,19 @@ test("AT6: a done that disagrees with its counts, its exit or the protocol is a 
     [{ ...DONE, phase: "something-else", code: "anything", exit: 3 }, 3],
     [{ ...DONE, phase: "not-seeded", code: "made-up", exit: 3 }, 3],
     [{ ...DONE, phase: "fail", code: "fail-made-up", exit: 1 }, 1],
+    // Pre-review r5: only number forms JSON.stringify emits.
+    ['{"command":"step","phase":"done","code":"pass","exit":0,"projectId":"' + P + '","cards":{"g2-run.approve-me":"approved","g2-run.reject-me":"rejected"},"tasks":{"g2-run.approve-me":"ready","g2-run.reject-me":"blocked"},"linearProjectRows":1.0,"linearActive":0,"scanHits":0,"scanErrors":0}', 0],
+    ['{"command":"step","phase":"done","code":"pass","exit":0,"projectId":"' + P + '","cards":{"g2-run.approve-me":"approved","g2-run.reject-me":"rejected"},"tasks":{"g2-run.approve-me":"ready","g2-run.reject-me":"blocked"},"linearProjectRows":1,"linearActive":-0,"scanHits":-0,"scanErrors":0}', 0],
+    // Codex PR278-r4: each phase has one exact key set, and Linear child rows never come before the project row.
+    [{ command: "step", phase: "not-seeded", code: "g2-run-off", exit: 3, cards: cards("approved", "rejected"), tasks: cards("ready", "blocked"), linearProjectRows: 1, linearActive: 1 }, 3],
+    [{ command: "step", phase: "not-seeded", code: "not-seeded", exit: 3, scanHits: 0, scanErrors: 0 }, 3],
+    [{ command: "step", phase: "fail", code: "fail-slug-taken", exit: 1, projectId: P }, 1],
+    [(({ linearProjectRows, linearActive, ...o }) => o)({ ...DONE, phase: "waiting-cards", code: "waiting-cards", exit: 3, cards: cards("pending", "pending"), tasks: cards("blocked", "blocked") }), 3],
+    [(({ linearActive, ...o }) => o)({ ...DONE, phase: "waiting-purge", code: "waiting-purge", exit: 3 }), 3],
+    [{ ...DONE, phase: "waiting-linear", code: "waiting-linear", exit: 3, linearProjectRows: 0, linearActive: 1 }, 3],
+    [{ ...DONE, phase: "waiting-cards", code: "waiting-cards", exit: 3, cards: cards("pending", "pending"), tasks: cards("blocked", "blocked"), linearProjectRows: 0, linearActive: 2 }, 3],
+    [(({ scanErrors, ...o }) => o)(DONE), 0],
+    [(({ scanHits, ...o }) => o)({ ...DONE, phase: "waiting-purge", code: "waiting-purge", exit: 3 }), 3],
     // Codex PR278-r3: a waiting report's cards and tasks must be one of the allowed pairs, compared as a whole.
     [{ ...DONE, phase: "waiting-cards", code: "waiting-cards", exit: 3, cards: cards("approved", "approved"), linearProjectRows: 0 }, 3],
     [{ ...DONE, phase: "waiting-cards", code: "waiting-cards", exit: 3, cards: cards("rejected", "pending"), linearProjectRows: 0 }, 3],
@@ -117,7 +133,7 @@ test("AT6: a done that disagrees with its counts, its exit or the protocol is a 
     [(({ tasks, ...o }) => o)({ ...DONE, phase: "waiting-linear", code: "waiting-linear", exit: 3, linearProjectRows: 0 }), 3],
   ];
   for (const [o, rc] of bad) {
-    const r = run({ cli: line(o), cliRc: rc });
+    const r = run({ cli: typeof o === "string" ? `${o}\n` : line(o), cliRc: rc });
     assert.equal(r.code, 1, `${JSON.stringify(o)} rc ${rc}: ${r.out}`);
     assert.doesNotMatch(r.out, /lin_api/);
   }

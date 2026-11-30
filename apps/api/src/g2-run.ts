@@ -103,6 +103,8 @@ export function g2Report(r: G2Rows): G2Report {
     if (!r.lastScan) return fail("scan-missing");
     return { phase: "done", code: "pass", exit: 0, ...base };
   }
+  // Pre-review r5: the mirror creates the Linear project row first, so active child rows without it contradict.
+  if (r.linear.projectRows < 1 && r.linear.active > 0) return fail("linear-orphan-rows");
   if (!decided) return wait("waiting-cards");
   if (r.linear.projectRows < 1) return wait("waiting-linear", INACTIVE.has(stage) ? "archived-before-linear" : "waiting-linear");
   return wait("waiting-purge");
@@ -154,22 +156,43 @@ export class PrismaG2Store implements G2Store {
     }, { timeout: this.timeoutMs, maxWait: this.timeoutMs, isolationLevel: "RepeatableRead" });
   }
 
+  /** Set while `exclusive` holds the lock: no store call may start unless it can finish before the lock is released. */
+  private deadline: number | null = null;
+
   /**
-   * Codex PR278-r3: the lock lives in its own transaction, held while `fn` runs its reads and writes on other
-   * connections (the transaction holds no row locks, so it blocks nothing but another holder of this lock). The wait
-   * and the whole step are bounded: statement timeout and transaction timeout at 4× the per-call timeout (ADR-0011).
+   * Codex PR278-r3/r4: the lock lives in its own transaction, held while `fn` runs its reads and writes on other
+   * connections (the transaction holds no row locks, so it blocks nothing but another holder of this lock).
+   * Bounds (ADR-0011): the lock wait is cut at one per-call timeout (`statement_timeout` on the lock statement), and the
+   * transaction lives 10× the per-call timeout. Every store call is itself bounded by two per-call timeouts (the wait for
+   * a connection, `maxWait`, plus its transaction `timeout`), and starts only while at least that much, plus a slack for
+   * BEGIN and COMMIT (up to 1 s), is left before
+   * the transaction's end (`guard`), so no call of `fn` can
+   * still be running when the lock is released, however long the lock wait was.
    */
   exclusive<T>(fn: () => Promise<T>): Promise<T> {
-    const ms = this.timeoutMs * 4;
+    const life = this.timeoutMs * 10;
+    // Taken before the transaction starts, so it is never later than Prisma's own expiry (pre-review r5).
+    const end = Date.now() + life;
     return this.db.$transaction(async (t: any) => {
-      await t.$queryRaw`SELECT set_config('statement_timeout', ${String(ms)}, true) AS statement_timeout`;
+      await t.$queryRaw`SELECT set_config('statement_timeout', ${String(this.timeoutMs)}, true) AS statement_timeout`;
       await t.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${G2_SLUG}))::text AS locked`;
-      return fn();
-    }, { timeout: ms, maxWait: this.timeoutMs });
+      this.deadline = end;
+      try {
+        return await fn();
+      } finally {
+        this.deadline = null;
+      }
+    }, { timeout: life, maxWait: this.timeoutMs });
+  }
+
+  /** Refuses to start a call that could outlive the lock (Codex PR278-r4); the step then fails with g2-run-error. */
+  private guard(): void {
+    if (this.deadline !== null && Date.now() + 2 * this.timeoutMs + Math.min(1000, this.timeoutMs) > this.deadline) throw new Error("g2-run-error");
   }
 
   /** Codex PR278-r2: one snapshot (repeatable read), so a card and its task are never read across KK's answer. */
   rows(): Promise<G2Rows> {
+    this.guard();
     return this.tx(async (tx) => {
       const project = await tx.project.findUnique({ where: { slug: G2_SLUG }, select: { id: true, stage: true } });
       if (!project) return { project: null, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
@@ -191,6 +214,7 @@ export class PrismaG2Store implements G2Store {
   }
 
   seedProject(): Promise<{ projectId: string; created: boolean; tasks: Record<G2Action, string> }> {
+    this.guard();
     return this.tx(async (tx) => {
       const found = await tx.project.findUnique({ where: { slug: G2_SLUG }, select: { id: true } });
       if (found) return { projectId: found.id, created: false, tasks: { [G2_APPROVE]: "", [G2_REJECT]: "" } as Record<G2Action, string> };
@@ -206,6 +230,7 @@ export class PrismaG2Store implements G2Store {
   }
 
   async raiseCard(projectId: string, action: G2Action, taskId: string): Promise<string> {
+    this.guard();
     const t = G2_PLAN.tasks.find((x) => x.action === action)!;
     const c = await this.raise({ gate: "decision", action, target: `${G2_SLUG}: ${t.title}`, reason: t.reason, projectId }, [taskId]);
     return c.id;

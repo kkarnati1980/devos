@@ -1,7 +1,7 @@
 // DEVOS-258 (docs/modules/G2-run.md): the G2 run's seed, report and CLI over an in-memory store (AT1–AT4).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { g2Report, g2Step, g2SeedAllowed, G2_SLUG, G2_APPROVE, G2_REJECT, G2_PLAN } from "../dist/g2-run.js";
+import { g2Report, g2Step, g2SeedAllowed, PrismaG2Store, G2_SLUG, G2_APPROVE, G2_REJECT, G2_PLAN } from "../dist/g2-run.js";
 import { g2Cli, parseG2Command } from "../dist/g2-run-cli.js";
 
 const ON = { DEVOS_LINEAR_SYNC: "on", DEVOS_LINEAR_SYNC_PROJECTS: `other-app,${G2_SLUG}` };
@@ -74,6 +74,23 @@ test("AT1 (Codex PR278-r3): overlapping steps are serialised by the run's lock: 
   raw.exclusive = (fn) => fn();
   const unlocked = await Promise.all([g2Step(raw, ON), g2Step(raw, ON)]);
   assert.ok(unlocked.some((r) => r.code === "fail-cards-missing"), "the fake reproduces the race when unlocked");
+});
+
+test("AT1 (Codex PR278-r4): no store call starts unless it can finish before the run's lock is released", async () => {
+  const t = 40; // per-call timeout (ms); the lock transaction lives 10x that
+  const calls = [];
+  const db = {
+    async $transaction(fn, o) {
+      calls.push(o);
+      return fn({ $queryRaw: async (strings) => { if (strings.join("").includes("pg_advisory_xact_lock")) await new Promise((r) => setTimeout(r, 9 * t)); return [{}]; } });
+    },
+  };
+  const store = new PrismaG2Store(db, async () => ({ id: "x" }), t);
+  // The lock wait used 9 of the 10 per-call timeouts, so a call bounded by 2 of them would outlive the lock: refused.
+  await assert.rejects(store.exclusive(() => store.rows()), /g2-run-error/);
+  assert.deepEqual(calls, [{ timeout: 10 * t, maxWait: t }], "only the lock transaction started; rows() never opened one");
+  // After the lock is released, the store is unguarded again (a later exclusive gets its own deadline).
+  assert.equal(store.deadline, null);
 });
 
 test("AT1: with the mirror off or the slug not listed, step creates nothing and reports g2-run-off", async () => {
@@ -172,6 +189,16 @@ test("AT3: contradictions are fail-*, never done", async () => {
     mutate(st);
     const r = g2Report(await st.rows());
     assert.deepEqual([r.code, r.exit, r.phase], [`fail-${code}`, 1, "fail"], code);
+  }
+  // Pre-review r5: active Linear child rows without the project row contradict (decided or still waiting on cards).
+  for (const undecided of [false, true]) {
+    const st = await done();
+    st.s.project.stage = "building";
+    st.s.lastScan = null;
+    st.s.linear = { projectRows: 0, active: 2 };
+    if (undecided) { st.s.cards[1].status = "pending"; }
+    const r = g2Report(await st.rows());
+    assert.deepEqual([r.code, r.exit], ["fail-linear-orphan-rows", 1], `undecided=${undecided}`);
   }
   // A failed purge saves its scan and leaves the project archived: that is a failure too, not a wait.
   const arch = await done();
