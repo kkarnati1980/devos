@@ -17,7 +17,7 @@ export interface Evidence {
  */
 export function evidenceFor(commitSha: string, entry: PlanEntry, result: RunResult): Evidence {
   if (typeof commitSha !== "string" || !SHA.test(commitSha)) throw new TesterError("bad_input", "commit sha is not 40 lower-case hex");
-  if (!entry || typeof entry.id !== "string") throw new TesterError("bad_input", "plan entry is missing");
+  if (!entry || typeof entry.id !== "string" || !Array.isArray(entry.requirementIds) || !Array.isArray(entry.command)) throw new TesterError("bad_input", "plan entry is not a plan entry");
   if (typeof result !== "object" || result === null) throw new TesterError("bad_result", "run result is not an object");
   const code = result.exitCode;
   const exitCode = typeof code === "number" && Number.isInteger(code) ? code : null;
@@ -34,23 +34,23 @@ export type ModuleStatus =
   | { status: "blocked"; reason: "no-tests" | "tests-failing"; failing: string[]; missing: string[] };
 
 /**
- * Decisions 5 and 6: only evidence on `head` counts; the module is green only when every plan entry has passing
- * evidence there. When one test has several rows on the head (a re-run), the newest (last in the list) decides. A row
- * counts as passing only when it is `tool_result` evidence with exit code 0, so a row whose `passed` flag disagrees
- * with its raw exit code never turns a module green (decision 4).
+ * Decisions 5 and 6: only evidence on `head` for the entry's own declared command counts (decision 3: a row for any
+ * other command is not evidence for that test); the module is green only when every plan entry has passing evidence
+ * there. Any failing row on the head blocks, also when another row for the same test passed: a re-run never clears a
+ * failure on the same SHA (decision 4; AT9 runs each test once). A row counts as passing only when it is `tool_result`
+ * evidence with exit code 0, so a row whose `passed` flag disagrees with its raw exit code never turns a module green.
  */
 export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Evidence[]): ModuleStatus {
   if (typeof head !== "string" || !SHA.test(head)) throw new TesterError("bad_input", "head is not 40 lower-case hex");
   if (!plan || !Array.isArray(plan.entries) || !Array.isArray(evidence)) throw new TesterError("bad_input", "plan or evidence is not a list");
   if (plan.entries.length === 0) return { status: "blocked", reason: "no-tests", failing: [], missing: [] };
-  const latest = new Map<string, boolean>();
-  for (const e of evidence) if (e && e.commitSha === head && typeof e.testId === "string") latest.set(e.testId, e.passed === true && e.exitCode === 0 && e.provenance === "tool_result");
+  const sameCommand = (a: unknown, b: readonly string[]): boolean => Array.isArray(a) && a.length === b.length && a.every((x, i) => x === b[i]);
   const failing: string[] = [];
   const missing: string[] = [];
   for (const p of plan.entries) {
-    const v = latest.get(p.id);
-    if (v === undefined) missing.push(p.id);
-    else if (!v) failing.push(p.id);
+    const rows = evidence.filter((e) => e && e.commitSha === head && e.testId === p.id && sameCommand(e.command, p.command));
+    if (rows.length === 0) missing.push(p.id);
+    else if (!rows.every((e) => e.passed === true && e.exitCode === 0 && e.provenance === "tool_result")) failing.push(p.id);
   }
   if (failing.length === 0 && missing.length === 0) return { status: "green" };
   return { status: "blocked", reason: "tests-failing", failing, missing };

@@ -15,6 +15,8 @@ const MAX_ARGS = 64;
 const MAX_ARG = 1000;
 const MAX_TESTS = 500;
 const MAX_REQS = 20;
+/** The number of selectable build-standard module ids (SM-01…SM-18, SM-C1…SM-C3). */
+const MAX_SELECTED = 21;
 
 /** One acceptance test as the contract declares it. `module`: a floor or build-standard id, or absent (functional). */
 export interface ContractTest {
@@ -47,12 +49,14 @@ export function validCwd(cwd: unknown): cwd is string {
 
 /** Decision 3: an argv array of non-empty strings, never a single shell string. */
 export function validCommand(cmd: unknown): cmd is string[] {
-  if (!dense(cmd) || cmd.length === 0 || cmd.length > MAX_ARGS) return false;
+  if (!Array.isArray(cmd) || cmd.length === 0 || cmd.length > MAX_ARGS || !dense(cmd)) return false;
   if (!cmd.every((a) => typeof a === "string" && a.length > 0 && a.length <= MAX_ARG && !/[\u0000]/.test(a))) return false;
-  // A shell string passed as the program (`"pnpm test && rm -rf x"`) or a shell invoked to run one is refused.
+  // A shell string passed as the program (`"pnpm test && rm -rf x"`) is refused, and so is a program that only exists
+  // to start another command from a string or argv (a shell, `env`, `busybox`, `xargs`, `nohup`, `timeout`). This keeps
+  // the declared command honest; it is not a sandbox: what the command may do is bounded by M3.1, not by this check.
   const prog = cmd[0] as string;
   if (/\s/.test(prog)) return false;
-  if (/^(?:.*\/)?(?:sh|bash|zsh|dash|ash|ksh|fish)$/.test(prog)) return false;
+  if (/^(?:.*\/)?(?:sh|bash|zsh|dash|ash|ksh|fish|env|busybox|xargs|nohup|timeout|nice|sudo|doas)$/.test(prog)) return false;
   return true;
 }
 
@@ -63,7 +67,7 @@ function parseTest(t: unknown, i: number): ContractTest {
   if (typeof t.id !== "string" || !TEST_ID.test(t.id)) throw new TesterError("bad_plan", `${where} has a bad id`);
   if (t.module !== undefined && (typeof t.module !== "string" || !(FLOOR_ID.test(t.module) || MODULE_ID.test(t.module)))) throw new TesterError("bad_plan", `${where} has a bad module id`);
   const reqs = t.requirementIds;
-  if (!dense(reqs) || reqs.length > MAX_REQS || !reqs.every((r) => typeof r === "string" && REQUIREMENT_ID.test(r)) || new Set(reqs).size !== reqs.length) throw new TesterError("bad_plan", `${where} has bad requirement ids`);
+  if (!Array.isArray(reqs) || reqs.length > MAX_REQS || !dense(reqs) || !reqs.every((r) => typeof r === "string" && REQUIREMENT_ID.test(r)) || new Set(reqs).size !== reqs.length) throw new TesterError("bad_plan", `${where} has bad requirement ids`);
   // Decision 2: a functional test (no standard tag) is tied to at least one requirement.
   if (t.module === undefined && reqs.length === 0) throw new TesterError("bad_plan", `${where} has no module and no requirement id`);
   if (!validCommand(t.command)) throw new TesterError("bad_plan", `${where} has a bad command (an argv array is required)`);
@@ -79,8 +83,8 @@ function parseTest(t: unknown, i: number): ContractTest {
 export function testPlan(input: { contractTests: unknown; selected: unknown }): TestPlan {
   if (!isObj(input)) throw new TesterError("bad_input", "plan input is not an object");
   const { contractTests, selected } = input;
-  if (!dense(selected) || !selected.every((s) => typeof s === "string" && MODULE_ID.test(s))) throw new TesterError("bad_input", "selection is not a list of module ids");
-  if (!dense(contractTests) || contractTests.length > MAX_TESTS) throw new TesterError("bad_plan", "contract tests are not a list");
+  if (!Array.isArray(selected) || selected.length > MAX_SELECTED || !dense(selected) || !selected.every((s) => typeof s === "string" && MODULE_ID.test(s))) throw new TesterError("bad_input", "selection is not a list of module ids");
+  if (!Array.isArray(contractTests) || contractTests.length > MAX_TESTS || !dense(contractTests)) throw new TesterError("bad_plan", "contract tests are not a list");
   const sel = new Set(selected as string[]);
   const seen = new Set<string>();
   const entries: PlanEntry[] = [];

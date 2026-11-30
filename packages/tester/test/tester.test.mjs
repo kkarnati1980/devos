@@ -25,6 +25,7 @@ test("AT1: the plan keeps the floor, the selected modules and functional tests, 
   // A bad or sparse selection is refused, not skipped.
   assert.equal(code(() => testPlan({ contractTests: [], selected: ["F1"] })), "bad_input");
   assert.equal(code(() => testPlan({ contractTests: [], selected: new Array(1) })), "bad_input");
+  assert.equal(code(() => testPlan({ contractTests: [], selected: new Array(1e9) })), "bad_input", "the length cap is checked before the array is walked");
   assert.equal(code(() => testPlan({ contractTests: new Array(1), selected: [] })), "bad_plan");
   // The input is not mutated by the plan.
   const src = [t("AT1", "F1")];
@@ -50,6 +51,7 @@ test("AT2: evidence is passed only for a raw exit code 0; a receipt or summary i
   assert.equal(lying.passed, false, "a receipt never turns a failing exit code green");
   assert.deepEqual(Object.keys(lying).sort(), ["command", "commitSha", "exitCode", "outputRef", "passed", "provenance", "requirementIds", "testId"]);
   assert.equal(code(() => evidenceFor("HEAD", e, { exitCode: 0, timedOut: false })), "bad_input");
+  assert.equal(code(() => evidenceFor(H, { id: "AT1" }, { exitCode: 0, timedOut: false })), "bad_input", "a malformed entry is a TesterError");
 });
 
 test("AT3: a module is green only with passing evidence for every entry on its head", () => {
@@ -60,7 +62,9 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(H, b)]), { status: "green" });
   assert.deepEqual(moduleStatus(H, plan, [ok(H, a), bad(H, b)]), { status: "blocked", reason: "tests-failing", failing: ["AT2"], missing: [] });
   assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(OLD, b)]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] }, "an older head's evidence is missing");
-  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), bad(H, b), ok(H, b)]), { status: "green" }, "the newest row on the head decides");
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), bad(H, b), ok(H, b)]), { status: "blocked", reason: "tests-failing", failing: ["AT2"], missing: [] }, "a re-run never clears a failure on the same SHA");
+  // Evidence for another command is not evidence for the declared test (decision 3).
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), command: ["true"] }]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] });
   assert.deepEqual(moduleStatus(H, { entries: [], dropped: [] }, []), { status: "blocked", reason: "no-tests", failing: [], missing: [] });
   // A stored row whose flag disagrees with its raw exit code is not passing.
   assert.equal(moduleStatus(H, plan, [ok(H, a), { ...bad(H, b), passed: true }]).status, "blocked");
@@ -69,7 +73,7 @@ test("AT3: a module is green only with passing evidence for every entry on its h
 
 test("AT4: a command is an argv array with a bounded timeout and a working directory inside the worktree", () => {
   assert.equal(validCommand(["pnpm", "test"]), true);
-  for (const c of ["pnpm test", [], ["pnpm test && rm -rf x"], ["sh", "-c", "pnpm test"], ["/bin/bash", "-c", "x"], [""], ["pnpm", 1], new Array(1)]) assert.equal(validCommand(c), false, JSON.stringify(c));
+  for (const c of ["pnpm test", [], ["pnpm test && rm -rf x"], ["sh", "-c", "pnpm test"], ["/bin/bash", "-c", "x"], ["env", "sh", "-c", "x"], ["/usr/bin/busybox", "sh"], ["xargs", "rm"], [""], ["pnpm", 1], new Array(1)]) assert.equal(validCommand(c), false, JSON.stringify(c));
   for (const d of [".", "apps/web", "packages/a.b"]) assert.equal(validCwd(d), true, d);
   for (const d of ["/", "/etc", "..", "../x", "a/../../b", "a//b", "./a", "a\\b", "", "a/."]) assert.equal(validCwd(d), false, d);
   for (const timeoutSec of [0, 1801, 1.5, "60"]) assert.equal(code(() => testPlan({ contractTests: [t("AT1", "F1", { timeoutSec })], selected: [] })), "bad_plan", String(timeoutSec));
