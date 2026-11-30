@@ -67,6 +67,10 @@ PR #280 (part 1) reached 5 Codex rounds without a PASS. r1 was a lifecycle race 
 - **Only the run's own rows and the database's own order.** Every remaining read is of rows the run created, and no ordering is inferred from timestamps on different clocks (decision 4); ordering comes from locks only (decision 3).
 - **Replacement PR.** #280 is closed. The same scope (part 1, about 800 lines of source with its tests) continues on branch `kishore/devos-260-g2-run-part-1-owned-first` with this fix, under DEVOS-260. Part 2 (DEVOS-261) is unchanged except that its check accepts `fail-slug-taken` only in its fixed four-key form.
 
+## Part 1a scope (DEVOS-260, runner A, 30 Nov 2026)
+- **In:** `apps/api/src/g2-run.ts` (the plan constants, `G2Rows`, `g2Evidence`, `g2Phase`, `g2Report`, `g2SeedAllowed`), `apps/api/src/g2-run-cli.ts` (`parseG2Command`, the fixed error codes, `g2Cli` over an injected runner: one JSON line, the report's exit as the process exit) and `apps/api/test/g2-run.test.mjs` (AT2–AT4).
+- **Out, to 1b (DEVOS-266):** the store on the lock connection with the one-statement read, `g2Step`, `g2ReadReport`, the CLI entry point (`main`) and `apps/api/test-db/g2-run.test.mjs` (AT1, AT5). No code in 1a touches a database, so 1a changes no runtime behaviour: nothing calls it until 1b.
+
 ## Acceptance tests
 | ID | Kind | Test |
 |---|---|---|
@@ -78,7 +82,8 @@ PR #280 (part 1) reached 5 Codex rounds without a PASS. r1 was a lifecycle race 
 | AT6 | check | `g2-run.sh` against a fake `docker`: exit 0 on `done`, 1 on `fail-*`, 3 on waiting phases and when no API container runs. The output is exactly the report line, and a line that disagrees with its exit, its counts, the cards or the tasks, or carries an unknown key or value, fails |
 
 ## Pass rule
-- `pnpm --filter @devos/api test` exits 0 on the merged SHA and runs `test/g2-run.test.mjs` (AT1–AT4).
+- Part 1a: `pnpm --filter @devos/api test` exits 0 on the merged SHA and runs `test/g2-run.test.mjs` (AT2–AT4).
+- Part 1b: the same command runs AT1 as well.
 - CI job `api-db` exits 0 on the merged SHA and runs `test-db/g2-run.test.mjs` (AT5).
 - `node --test scripts/test/g2-run-check.test.mjs` exits 0 in CI `build` on the merged SHA (AT6).
 
