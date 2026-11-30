@@ -31,8 +31,10 @@ export const HOST = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](
 /** An absolute path whose segments are plain names (no `.`, `..` or empty segment). */
 const ABS = /^(\/[A-Za-z0-9._-]+)+$/;
 const absPath = (p: unknown): boolean => typeof p === "string" && ABS.test(p) && !p.split("/").some((seg) => seg === "." || seg === "..");
-/** Hard ceilings a catalogue cannot exceed (KVM 4 server, decision 4). */
-export const CEILING: Limits & { concurrent: number } = { wallMinutes: 180, memoryMb: 8192, cpus: 4, pids: 4096, concurrent: 4 };
+/** Codex PR279-r1: the ceilings are decision 4's caps for the KVM 4 server; a catalogue may only lower them. */
+export const CEILING: Limits & { concurrent: number } = { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 };
+/** Codex PR279-r1: floors Docker and a useful run need (Docker refuses memory under 6 MB). */
+export const FLOOR: Limits & { concurrent: number } = { wallMinutes: 1, memoryMb: 256, cpus: 1, pids: 64, concurrent: 1 };
 const LIMIT_KEYS = ["wallMinutes", "memoryMb", "cpus", "pids"] as const;
 
 const bad = (m: string): never => { throw new SandboxError("bad_request", m); };
@@ -67,7 +69,7 @@ export function parseRequest(v: unknown): SandboxRequest {
     const limits: Partial<Limits> = {};
     for (const k of LIMIT_KEYS) {
       if (l[k] === undefined) continue;
-      if (!posInt(l[k])) bad(`limits.${k} must be a positive integer`);
+      if (!posInt(l[k]) || (l[k] as number) < FLOOR[k]) bad(`limits.${k} must be an integer of at least ${FLOOR[k]}`);
       limits[k] = l[k] as number;
     }
     out.limits = limits;
@@ -113,7 +115,7 @@ export function readCatalogue(v: unknown): Catalogue {
   if (typeof v.proxyImage !== "string" || !IMAGE.test(v.proxyImage)) badCat("proxyImage must be pinned by an @sha256 digest");
   const c = {} as Limits & { concurrent: number };
   for (const k of [...LIMIT_KEYS, "concurrent"] as const) {
-    if (!posInt(caps[k]) || (caps[k] as number) > CEILING[k]) badCat(`caps.${k} must be a positive integer at most ${CEILING[k]}`);
+    if (!posInt(caps[k]) || (caps[k] as number) > CEILING[k] || (caps[k] as number) < FLOOR[k]) badCat(`caps.${k} must be an integer from ${FLOOR[k]} to ${CEILING[k]}`);
     c[k] = caps[k] as number;
   }
   for (const k of ["worktreeRoot", "modelKeyFile"] as const) {

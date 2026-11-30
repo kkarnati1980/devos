@@ -33,7 +33,7 @@ test("AT1: parseRequest accepts the four requests and refuses anything else", ()
     { ...START, projectSlug: "Demo" }, { ...START, projectSlug: "-x" }, { ...START, projectSlug: "a".repeat(41) },
     { ...START, worktree: "a/b" }, { ...START, worktree: ".." }, { ...START, worktree: ".hidden" }, { ...START, worktree: "../etc" }, { ...START, worktree: "" },
     { ...START, role: "root" }, { ...START, role: undefined },
-    { ...START, limits: [] }, { ...START, limits: { wallMinutes: 0 } }, { ...START, limits: { memoryMb: 1.5 } }, { ...START, limits: { cpus: -1 } }, { ...START, limits: { pids: "100" } }, { ...START, limits: { gpus: 1 } },
+    { ...START, limits: [] }, { ...START, limits: { wallMinutes: 0 } }, { ...START, limits: { memoryMb: 1.5 } }, { ...START, limits: { cpus: -1 } }, { ...START, limits: { pids: "100" } }, { ...START, limits: { memoryMb: 1 } }, { ...START, limits: { memoryMb: 255 } }, { ...START, limits: { pids: 63 } }, { ...START, limits: { gpus: 1 } },
   ];
   for (const b of bad) assert.equal(code(() => parseRequest(b)), "bad_request", JSON.stringify(b));
 });
@@ -62,8 +62,13 @@ test("AT1: readCatalogue refuses unpinned images, bad hosts, caps above the ceil
     { ...CAT, hosts: { ...CAT.hosts, builder: ["localhost"] } },
     { ...CAT, hosts: { ...CAT.hosts, builder: ["registry.npmjs.org", "registry.npmjs.org"] } },
     { ...CAT, hosts: { ...CAT.hosts, builder: "registry.npmjs.org" } },
-    { ...CAT, caps: { ...CAT.caps, concurrent: 5 } },
-    { ...CAT, caps: { ...CAT.caps, memoryMb: 9000 } },
+    // Codex PR279-r1: decision 4's caps are the ceiling, and the floors keep Docker-valid limits.
+    { ...CAT, caps: { ...CAT.caps, concurrent: 3 } },
+    { ...CAT, caps: { ...CAT.caps, memoryMb: 2049 } },
+    { ...CAT, caps: { ...CAT.caps, wallMinutes: 46 } },
+    { ...CAT, caps: { ...CAT.caps, cpus: 3 } },
+    { ...CAT, caps: { ...CAT.caps, pids: 513 } },
+    { ...CAT, caps: { ...CAT.caps, memoryMb: 6 } },
     { ...CAT, caps: { ...CAT.caps, cpus: 0 } },
     { ...CAT, caps: { ...CAT.caps, gpus: 1 } },
     { ...CAT, worktreeRoot: "srv/worktrees" },
