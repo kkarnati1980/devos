@@ -273,6 +273,14 @@ test("AT3/AT4 (Codex PR287-r3): a malformed stored count fails and never reaches
   }
 });
 
+test("AT3 (Codex PR287-r4): g2Phase itself fails any stage or status outside the enums, not only `unknown`", () => {
+  const e = { stage: "archived", owned: true, cards: { [G2_APPROVE]: "approved", [G2_REJECT]: "rejected" }, tasks: { [G2_APPROVE]: "ready", [G2_REJECT]: "blocked" }, linearProjectRows: 1, linearActive: 0 };
+  assert.equal(g2Phase(e).code, "waiting-purge");
+  for (const bad of [{ ...e, stage: "gone" }, { ...e, stage: "" }, { ...e, cards: { ...e.cards, [G2_APPROVE]: "APPROVED" } }, { ...e, tasks: { ...e.tasks, [G2_REJECT]: "x" } }, { ...e, tasks: { ...e.tasks, [G2_REJECT]: 1 } }]) {
+    assert.deepEqual(g2Phase(bad), { phase: "fail", code: "fail-unknown-status", exit: 1 }, JSON.stringify(bad));
+  }
+});
+
 test("AT3 (Codex PR287-r2): one scan count without the other is a bad count", () => {
   const e = { stage: "purged", owned: true, cards: { [G2_APPROVE]: "approved", [G2_REJECT]: "rejected" }, tasks: { [G2_APPROVE]: "ready", [G2_REJECT]: "blocked" }, linearProjectRows: 1, linearActive: 0 };
   assert.equal(g2Phase({ ...e, scanHits: 0, scanErrors: 0 }).code, "pass");

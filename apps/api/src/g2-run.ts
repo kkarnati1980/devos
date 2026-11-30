@@ -99,7 +99,9 @@ export function g2Phase(e: G2Evidence): G2Phase {
   // Codex PR278-r1 (high): a project with the slug that this run did not seed is never read as the run's evidence.
   if (!e.owned) return fail("slug-taken");
   // Codex PR287-r1: a status outside the enums is never evidence of anything.
-  if (e.stage === "unknown" || [...Object.values(e.cards), ...Object.values(e.tasks)].includes("unknown")) return fail("unknown-status");
+  // Codex PR287-r4: checked against the enums themselves, not only the `unknown` sentinel, so a direct caller of g2Phase
+  // with any other stage or status text gets the same failure as the report does.
+  if (!STAGES.has(e.stage) || !Object.values(e.cards).every((v) => CARD_STATUSES.has(v)) || !Object.values(e.tasks).every((v) => TASK_STATUSES.has(v))) return fail("unknown-status");
   // Codex PR287-r2: every count is a non-negative whole number, or the line proves nothing (a -1 is not "zero left").
   const counts = [e.linearProjectRows, e.linearActive, ...(e.scanHits !== undefined || e.scanErrors !== undefined ? [e.scanHits, e.scanErrors] : [])];
   if (!counts.every((n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0)) return fail("bad-count");
