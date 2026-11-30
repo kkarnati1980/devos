@@ -24,7 +24,6 @@ Collect G2's three live items, which no existing probe produces, as stored resul
 4. **Read-only `report`.** `g2-run-cli.js report` prints one JSON line with fixed codes only, built from stored rows:
    - each card's status and its task's status;
    - the project's Linear `resource` rows: whether they were created and whether they are now deleted;
-   - the project's stage;
    - the last `teardown.scan` report's hit and scanner-error counts.
 
    `phase` is one of `not-seeded`, `waiting-cards`, `waiting-linear`, `waiting-purge`, `done`, or a `fail-<code>` when a result contradicts the expectation. Examples: the rejected card's task became `ready`, or the scan found leftovers. A wrong answer cannot be undone, so it is reported as `fail-wrong-answer`. No reset command is built; if that happens, a new run is a follow-up task.
@@ -36,7 +35,7 @@ Collect G2's three live items, which no existing probe produces, as stored resul
 6. **Seeding is gated on KK's answer through configuration.** `step` seeds only when both `DEVOS_LINEAR_SYNC=on` and `DEVOS_LINEAR_SYNC_PROJECTS` list `devos-g2-run`. Those settings are set only after KK answers `G2 Linear test: yes`. Otherwise `step` only reports, as `not-seeded` with the code `g2-run-off`. A project with the slug that exists in any stage is never seeded again, and no card is raised once it is archived or purged. No server-agent change is needed: the agent installs every `scripts/server/checks/*.sh`.
 7. **No production data.** The CLI touches only rows of the project whose slug is `devos-g2-run`. Every query filters on that project id.
 8. **No email notice for the two test cards.** The CLI wires M2.3 with `notifier: null`. KK gets step-by-step instructions for this run instead, and the cards show in the dashboard inbox and bell as usual.
-9. **Paused from the start.** The project is created with `paused_at` set. When KK approves the approve-me card, its task becomes `ready`, and a paused project keeps any builder from picking it up. The mirror, archive and purge do not depend on the pause.
+9. **Paused from the start.** The project is created with `paused_at` set. When KK approves the approve-me card, its task becomes `ready`, and a paused project keeps any builder from picking it up. The mirror, archive and purge do not depend on the pause. No builder exists yet in P2 (M3.2 is P3), and KK archives the project right after the test, so the pause is enough. Human tasks were considered and not used: they are assigned to KK in Linear, and completing one there would change the run (M2.6 AT6).
 
 ## Acceptance tests
 | ID | Kind | Test |

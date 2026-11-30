@@ -80,6 +80,10 @@ test("AT6: a done that disagrees with its counts, its exit or the protocol is a 
     [{ ...DONE, cards: { ...DONE.cards, other: "approved" } }, 0],
     [{ ...DONE, projectId: "not-a-uuid" }, 0],
     [{ ...DONE, phase: "waiting-purge", exit: 3, code: "fail-x" }, 3],
+    [{ ...DONE, cards: cards("pending", "rejected") }, 0],
+    [{ ...DONE, cards: cards("approved", "approved") }, 0],
+    [{ ...DONE, cards: {} }, 0],
+    [(({ projectId, ...o }) => o)(DONE), 0],
   ];
   for (const [o, rc] of bad) {
     const r = run({ cli: line(o), cliRc: rc });

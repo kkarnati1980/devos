@@ -137,8 +137,12 @@ export class PrismaG2Store implements G2Store {
     private readonly timeoutMs = 10_000,
   ) {}
 
+  /** ADR-0011: a statement timeout inside the transaction as well, as PrismaApprovalStore does (pre-review 3). */
   private tx<T>(fn: (tx: any) => Promise<T>): Promise<T> {
-    return this.db.$transaction(fn, { timeout: this.timeoutMs, maxWait: this.timeoutMs });
+    return this.db.$transaction(async (t: any) => {
+      await t.$queryRaw`SELECT set_config('statement_timeout', ${String(this.timeoutMs)}, true) AS statement_timeout`;
+      return fn(t);
+    }, { timeout: this.timeoutMs, maxWait: this.timeoutMs });
   }
 
   rows(): Promise<G2Rows> {

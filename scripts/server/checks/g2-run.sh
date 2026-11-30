@@ -51,7 +51,8 @@ summary="$(printf '%s' "$obj" | jq -r '
      and ((has("cards") | not) or (.cards | type == "object" and (keys - ["g2-run.approve-me", "g2-run.reject-me"]) == [] and all(.[]; type == "string" and st)))
      and (. as $o | all(["linearProjectRows", "linearActive", "scanHits", "scanErrors"][]; . as $k | ($o | has($k) | not) or ($o[$k] | n)))
      and ((keys - ["command", "phase", "code", "exit", "projectId", "cards", "linearProjectRows", "linearActive", "scanHits", "scanErrors"]) == [])
-     and (if .phase == "done" then .exit == 0 and .code == "pass" and .linearActive == 0 and .scanHits == 0 and .scanErrors == 0 and .linearProjectRows >= 1
+     and (if .phase == "done" then .exit == 0 and .code == "pass" and has("projectId") and .linearActive == 0 and .scanHits == 0 and .scanErrors == 0 and .linearProjectRows >= 1
+                                  and .cards["g2-run.approve-me"] == "approved" and .cards["g2-run.reject-me"] == "rejected"
           elif .phase == "fail" then .exit == 1 and (.code | startswith("fail-"))
           else .exit == 3 and (.code | startswith("fail-") | not) end)
   then
