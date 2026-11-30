@@ -1,8 +1,9 @@
 // M3.3-a (docs/modules/M3.3.md, decisions 2 and 3): the test plan follows the selection, and every entry is a declared
 // argv command with a bounded timeout and a working directory inside the worktree.
+import { types } from "node:util";
 import { TesterError } from "./errors.js";
 
-export const FLOOR = ["F1", "F2", "F3"] as const;
+export const FLOOR = Object.freeze(["F1", "F2", "F3"] as const);
 /** Build-standard module ids (S1): `SM-01`…`SM-18` and `SM-C1`…`SM-C3`. */
 export const MODULE_ID = /^(?:SM-(?:0[1-9]|1[0-8])|SM-C[1-3])$/;
 const FLOOR_ID = /^F[1-3]$/;
@@ -14,7 +15,8 @@ export const TEST_ID = /^[A-Za-z][A-Za-z0-9._-]{0,39}$/;
  * `FR-1234567`, `DV-FR-006`, `DV-NFR-07`. Which ids exist is the requirements list's business, never this pattern's.
  */
 export const REQUIREMENT_ID = /^[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
-export const TIMEOUT = { defaultSec: 600, minSec: 1, maxSec: 1800 } as const;
+/** Codex PR289-r3: frozen, so no caller can move the bounds or the default at run time. */
+export const TIMEOUT = Object.freeze({ defaultSec: 600, minSec: 1, maxSec: 1800 } as const);
 const MAX_ARGS = 64;
 const MAX_ARG = 1000;
 const MAX_TESTS = 500;
@@ -43,9 +45,13 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
  * can answer one value to a check and another to the plan. Returns null when the value is not such an array.
  */
 function copyArray(v: unknown, max: number): unknown[] | null {
-  if (!Array.isArray(v)) return null;
-  const len = v.length;
-  if (!Number.isInteger(len) || len < 0 || len > max) return null;
+  // Codex PR289-r3: a Proxy is refused outright (its traps can answer anything, e.g. a shorter length), and the length
+  // is read from its own data descriptor, never through a getter.
+  if (!Array.isArray(v) || types.isProxy(v)) return null;
+  const ld = Object.getOwnPropertyDescriptor(v, "length");
+  if (ld === undefined || !("value" in ld)) return null;
+  const len = ld.value as unknown;
+  if (typeof len !== "number" || !Number.isInteger(len) || len < 0 || len > max) return null;
   const out: unknown[] = new Array<unknown>(len);
   for (let i = 0; i < len; i++) {
     const d = Object.getOwnPropertyDescriptor(v, i);
@@ -90,6 +96,7 @@ export function validCommand(cmd: unknown): cmd is string[] {
  * prototype. An accessor or inherited key is refused.
  */
 function snapshot(t: Record<string, unknown>, where: string): Record<string, unknown> {
+  if (types.isProxy(t)) throw new TesterError("bad_plan", `${where} is a proxy`);
   // Codex PR289-r1: no prototype, so an own `__proto__` key is just a key (and refused as unknown), never a prototype.
   const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(t))) {
@@ -128,6 +135,7 @@ function parseTest(raw: unknown, i: number): ContractTest {
  */
 /** The plan input's two own data properties, read once; an accessor is refused. */
 function snapshotInput(input: Record<string, unknown>): { contractTests: unknown; selected: unknown } {
+  if (types.isProxy(input)) throw new TesterError("bad_input", "plan input is a proxy");
   const read = (k: string): unknown => {
     const d = Object.getOwnPropertyDescriptor(input, k);
     if (d !== undefined && !("value" in d)) throw new TesterError("bad_input", "plan input has an accessor property");

@@ -48,6 +48,16 @@ test("AT1: the plan keeps the floor, the selected modules and functional tests, 
   const sel2 = ["SM-02"];
   sel2[Symbol.iterator] = function* () { yield "SM-17"; };
   assert.deepEqual(testPlan({ contractTests: [t("AT2", "SM-02"), t("AT3", "SM-17")], selected: sel2 }).entries.map((e) => e.id), ["AT2"]);
+  // Codex PR289-r3: a proxy that reports a shorter length is refused (no declared test is silently left out), and the
+  // timeout bounds cannot be moved at run time.
+  const two = [t("AT1", "F1"), t("AT2", "F2")];
+  const short = new Proxy(two, { get: (o, k) => (k === "length" ? 1 : Reflect.get(o, k)) });
+  assert.equal(code(() => testPlan({ contractTests: short, selected: [] })), "bad_plan");
+  assert.equal(code(() => testPlan({ contractTests: [], selected: new Proxy([], {}) })), "bad_input");
+  assert.equal(code(() => testPlan({ contractTests: [new Proxy(t("AT1", "F1"), {})], selected: [] })), "bad_plan");
+  assert.equal(code(() => testPlan(new Proxy({ contractTests: [], selected: [] }, {}))), "bad_input");
+  assert.throws(() => { "use strict"; TIMEOUT.maxSec = 99999; }, TypeError);
+  assert.ok(Object.isFrozen(TIMEOUT));
   // An accessor on the plan input itself is refused.
   assert.equal(code(() => testPlan({ contractTests: [], get selected() { return []; } })), "bad_input");
   // A bad or sparse selection is refused, not skipped.
