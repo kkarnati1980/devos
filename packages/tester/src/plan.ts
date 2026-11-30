@@ -10,10 +10,10 @@ const FLOOR_ID = /^F[1-3]$/;
 export const TEST_ID = /^[A-Za-z][A-Za-z0-9._-]{0,39}$/;
 /**
  * Requirement ids (decision 2a, Codex PR286-r2): a token shape, not a scheme. An upper-case letter, then upper-case
- * letters/digits in segments joined by `-` or `.`, at most 64 characters: `FR-12`, `FR12`, `NFR-3.1`, `FR-A001`,
+ * letters/digits in segments joined by `-` or `.`, of any length (Codex PR284-r4; at most 20 per test): `FR-12`, `FR12`, `NFR-3.1`, `FR-A001`,
  * `FR-1234567`, `DV-FR-006`, `DV-NFR-07`. Which ids exist is the requirements list's business, never this pattern's.
  */
-export const REQUIREMENT_ID = /^(?=.{1,64}$)[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
+export const REQUIREMENT_ID = /^[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
 export const TIMEOUT = { defaultSec: 600, minSec: 1, maxSec: 1800 } as const;
 const MAX_ARGS = 64;
 const MAX_ARG = 1000;
@@ -51,17 +51,20 @@ export function validCwd(cwd: unknown): cwd is string {
   return cwd.split("/").every((s) => s.length > 0 && s !== "." && s !== "..");
 }
 
-/** Decision 3: an argv array of non-empty strings, never a single shell string. */
+/**
+ * Decision 3a (Codex PR286-r3, after three rounds of denylist gaps): the program is a bare name from a fixed allowlist of
+ * test runners and package managers, never a path and never anything else. Every shell, launcher and wrapper (`sh`,
+ * `env`, `flock`, `xargs`, …) is refused because it is not on the list, not because a list of them is complete.
+ */
+export const PROGRAMS: readonly string[] = Object.freeze(["node", "pnpm", "npm", "yarn", "bun", "deno", "python3", "python", "pytest", "go", "cargo", "dotnet", "mvn", "gradle"]);
+const PROGRAM_SET = new Set(PROGRAMS);
+
+/** Decision 3: an argv array whose program is on the allowlist; later arguments may be empty (the argv is kept exactly). */
 export function validCommand(cmd: unknown): cmd is string[] {
   if (!Array.isArray(cmd) || cmd.length === 0 || cmd.length > MAX_ARGS || !dense(cmd)) return false;
-  if (!cmd.every((a) => typeof a === "string" && a.length > 0 && a.length <= MAX_ARG && !/[\u0000]/.test(a))) return false;
-  // A shell string passed as the program (`"pnpm test && rm -rf x"`) is refused, and so is a program that only exists
-  // to start another command from a string or argv (a shell, `env`, `busybox`, `xargs`, `nohup`, `timeout`). This keeps
-  // the declared command honest (Codex PR286-r1 extended the list to every common shell and launcher); it is not a sandbox: what the command may do is bounded by M3.1, not by this check.
-  const prog = cmd[0] as string;
-  if (/\s/.test(prog)) return false;
-  if (/^(?:.*\/)?(?:sh|bash|zsh|dash|ash|ksh|mksh|pdksh|fish|csh|tcsh|rc|es|yash|elvish|nu|pwsh|powershell|cmd|env|busybox|toybox|xargs|nohup|timeout|nice|ionice|setsid|stdbuf|chroot|unshare|nsenter|sudo|doas|su|runuser|script|expect|watch|time|exec|eval|command|builtin|parallel|find)$/.test(prog)) return false;
-  return true;
+  if (!cmd.every((a) => typeof a === "string" && a.length <= MAX_ARG && !/[\u0000]/.test(a))) return false;
+  // Not a sandbox: what the command may do is bounded by M3.1. This keeps the declared command honest.
+  return PROGRAM_SET.has(cmd[0] as string);
 }
 
 function parseTest(t: unknown, i: number): ContractTest {
