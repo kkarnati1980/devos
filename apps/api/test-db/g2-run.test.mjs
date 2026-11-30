@@ -16,8 +16,8 @@ after(() => db.$disconnect());
 
 const ON = { DEVOS_LINEAR_SYNC: "on", DEVOS_LINEAR_SYNC_PROJECTS: G2_SLUG };
 const notWired = async () => { throw new Error("g2-run-not-wired"); };
-const approvals = new Approvals({ store: new PrismaApprovalStore(db), grants: { issueGrant: notWired, revokeGrant: notWired }, notifier: null, verifyKkSession: () => false });
-const store = new PrismaG2Store(db, (input, blocks) => approvals.raiseCard(input, blocks));
+const approvalsOn = (h) => new Approvals({ store: new PrismaApprovalStore(h), grants: { issueGrant: notWired, revokeGrant: notWired }, notifier: null, verifyKkSession: () => false });
+const store = new PrismaG2Store(db, (h, input, blocks) => approvalsOn(h).raiseCard(input, blocks));
 
 /** Every row of one project that the run could touch, as a comparable snapshot. */
 async function snapshot(projectId) {
@@ -31,6 +31,19 @@ async function snapshot(projectId) {
   ]);
   return JSON.stringify({ project, tasks, cards, blockers, resources, audit });
 }
+
+test("AT5 on Postgres (Codex PR283-r3): the seed and both cards commit together or not at all", async () => {
+  // The second raise fails: the seed and the first card, written in the same lock transaction, are rolled back.
+  let n = 0;
+  const failing = new PrismaG2Store(db, async (h, input, blocks) => {
+    if (++n === 2) throw new Error("raise failed");
+    return approvalsOn(h).raiseCard(input, blocks);
+  });
+  await assert.rejects(g2Step(failing, ON));
+  assert.equal(n, 2);
+  assert.equal(await db.project.count({ where: { slug: G2_SLUG } }), 0, "no project left behind");
+  assert.equal(await db.approval.count({ where: { action: { in: [G2_APPROVE, G2_REJECT] } } }), 0, "no card left behind");
+});
 
 test("AT5 on Postgres: step seeds devos-g2-run once with two blocking cards and touches no other project", async () => {
   assert.equal(await db.project.findUnique({ where: { slug: G2_SLUG } }), null, "fresh database");

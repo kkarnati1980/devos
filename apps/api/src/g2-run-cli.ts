@@ -54,8 +54,10 @@ async function main(env: NodeJS.ProcessEnv): Promise<G2CliResult> {
       // notifier: KK is sent step-by-step instructions for this run, and the cards show in the dashboard (decision 8).
       const { Approvals, PrismaApprovalStore } = await import("./approvals.js");
       const notWired = async (): Promise<never> => { throw new Error("g2-run-not-wired"); };
-      const approvals = new Approvals({ store: new PrismaApprovalStore(db, timeoutMs), grants: { issueGrant: notWired, revokeGrant: notWired }, notifier: null, verifyKkSession: () => false });
-      return new PrismaG2Store(db, (input, blocks) => approvals.raiseCard(input, blocks), timeoutMs);
+      // Codex PR283-r3: the M2.3 store is built on the handle the G2 store passes (its lock transaction).
+      const raise = (h: any, input: unknown, blocks: string[]) =>
+        new Approvals({ store: new PrismaApprovalStore(h, timeoutMs), grants: { issueGrant: notWired, revokeGrant: notWired }, notifier: null, verifyKkSession: () => false }).raiseCard(input, blocks);
+      return new PrismaG2Store(db, raise, timeoutMs);
     }, env);
   } finally {
     await db.$disconnect?.().catch(() => {});

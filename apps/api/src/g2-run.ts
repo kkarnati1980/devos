@@ -167,7 +167,7 @@ export function g2SeedAllowed(env: NodeJS.ProcessEnv): boolean {
  * to an archived project). An existing project, in any stage, is only reported.
  */
 export function g2Step(store: G2Store, env: NodeJS.ProcessEnv): Promise<G2Report> {
-  return store.exclusive(async () => {
+  return store.exclusive(async (): Promise<G2Report | null> => {
     const rows = await store.rows();
     if (rows.project) return g2Report(rows);
     if (!g2SeedAllowed(env)) return { phase: "not-seeded", code: "g2-run-off", exit: 3 };
@@ -179,12 +179,14 @@ export function g2Step(store: G2Store, env: NodeJS.ProcessEnv): Promise<G2Report
     // Archive can commit.
     const projectId = randomUUID();
     if (!(await store.holdLifecycle(projectId))) return { phase: "not-seeded", code: "g2-run-busy", exit: 3 };
+    // Design note "One transaction" (Codex PR283-r3): the seed and both raises are written in the lock transaction
+    // itself, so they commit together with the lifecycle lock's release, or not at all.
     const seeded = await store.seedProject(projectId);
     if (seeded.created) {
       for (const a of ACTIONS) await store.raiseCard(seeded.projectId, a, seeded.tasks[a]);
     }
-    return g2Report(await store.rows());
-  });
+    return null;
+  }).then((early) => early ?? g2ReadReport(store));
 }
 
 /** The read-only report, under the same lock, so it never reads a step's seed before its cards are raised. */
@@ -198,7 +200,8 @@ type Db = { $transaction<T>(fn: (tx: any) => Promise<T>, o?: { timeout?: number;
 export class PrismaG2Store implements G2Store {
   constructor(
     private readonly db: Db,
-    private readonly raise: (input: { gate: "decision"; action: string; target: string; reason: string; projectId: string }, blocks: string[]) => Promise<{ id: string }>,
+    /** Raises one card through M2.3 on the given handle (Codex PR283-r3: the lock transaction, see `inLock`). */
+    private readonly raise: (db: Db, input: { gate: "decision"; action: string; target: string; reason: string; projectId: string }, blocks: string[]) => Promise<{ id: string }>,
     private readonly timeoutMs = 10_000,
   ) {}
 
@@ -208,6 +211,18 @@ export class PrismaG2Store implements G2Store {
       await t.$queryRaw`SELECT set_config('statement_timeout', ${String(this.timeoutMs)}, true) AS statement_timeout`;
       return fn(t);
     }, { timeout: this.timeoutMs, maxWait: this.timeoutMs, isolationLevel: "RepeatableRead" });
+  }
+
+  /**
+   * Design note "One transaction" (Codex PR283-r3): the step's writes run in the lock transaction itself. A handle whose
+   * `$transaction` runs its function on that transaction, so M2.3's store writes there too. If the lock transaction
+   * ends early (its timeout), Postgres rolls the seed and the cards back with it: no write can outlive the lifecycle
+   * lock, whatever the commit takes, so no time budget is part of the ordering guarantee.
+   */
+  private inLock(): Db {
+    const t = this.lockTx;
+    if (!t) throw new Error("g2-run-error");
+    return { $transaction: <T>(fn: (tx: any) => Promise<T>) => fn(t) };
   }
 
   /** Set while `exclusive` holds the lock: no store call may start unless it can finish before the lock is released. */
@@ -294,7 +309,7 @@ export class PrismaG2Store implements G2Store {
 
   seedProject(projectId: string): Promise<{ projectId: string; created: boolean; tasks: Record<G2Action, string> }> {
     this.guard();
-    return this.tx(async (tx) => {
+    return this.inLock().$transaction(async (tx: any) => {
       const found = await tx.project.findUnique({ where: { slug: G2_SLUG }, select: { id: true } });
       if (found) return { projectId: found.id, created: false, tasks: { [G2_APPROVE]: "", [G2_REJECT]: "" } as Record<G2Action, string> };
       // Decision 9: paused from the start, so no builder ever picks up its tasks (an approved task becomes `ready`).
@@ -311,7 +326,7 @@ export class PrismaG2Store implements G2Store {
   async raiseCard(projectId: string, action: G2Action, taskId: string): Promise<string> {
     this.guard();
     const t = G2_PLAN.tasks.find((x) => x.action === action)!;
-    const c = await this.raise({ gate: "decision", action, target: `${G2_SLUG}: ${t.title}`, reason: t.reason, projectId }, [taskId]);
+    const c = await this.raise(this.inLock(), { gate: "decision", action, target: `${G2_SLUG}: ${t.title}`, reason: t.reason, projectId }, [taskId]);
     return c.id;
   }
 }
