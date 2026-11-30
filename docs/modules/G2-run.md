@@ -69,6 +69,7 @@ PR #280 (part 1) reached 5 Codex rounds without a PASS. r1 was a lifecycle race 
 
 ## Part 1a scope (DEVOS-260, runner A, 30 Nov 2026)
 - **In:** `apps/api/src/g2-run.ts` (the plan constants, `G2Rows`, `g2Evidence`, `g2Phase`, `g2Report`, `g2SeedAllowed`), `apps/api/src/g2-run-cli.ts` (`parseG2Command`, the fixed error codes, `g2Cli` over an injected runner: one JSON line, the report's exit as the process exit) and `apps/api/test/g2-run.test.mjs` (AT2–AT4).
+- **The fixed codes (pre-review on 1a; part 2's jq port reproduces exactly these):** phase `not-seeded` with code `not-seeded`, `g2-run-off`, `g2-run-busy` or `database-not-configured`; `waiting-cards`; `waiting-linear` with code `waiting-linear` or `archived-before-linear`; `waiting-purge`; `done` with code `pass`; and phase `fail` with one of `fail-slug-taken`, `fail-card-expired`, `fail-task-not-blocked`, `fail-wrong-answer`, `fail-task-not-ready`, `fail-scan-leftovers`, `fail-cards-missing`, `fail-purged-before-cards`, `fail-linear-never-created`, `fail-linear-still-active`, `fail-scan-missing`, `fail-linear-orphan-rows`. Error lines carry one of `G2_ERRORS` (`g2-run-seed-failed`, `g2-run-not-wired`, `g2-run-error`).
 - **Out, to 1b (DEVOS-266):** the store on the lock connection with the one-statement read, `g2Step`, `g2ReadReport`, the CLI entry point (`main`) and `apps/api/test-db/g2-run.test.mjs` (AT1, AT5). No code in 1a touches a database, so 1a changes no runtime behaviour: nothing calls it until 1b.
 
 ## Acceptance tests

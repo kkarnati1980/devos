@@ -206,3 +206,16 @@ test("AT2: g2Evidence keeps only this run's two actions, and a card with no link
   assert.deepEqual([e.cards, e.tasks], [{ [G2_APPROVE]: "pending" }, { [G2_APPROVE]: "missing" }]);
   assert.equal(g2Phase(e).code, "fail-task-not-blocked");
 });
+
+test("AT3 (decision 4): answering the cards after the archive gives the same phase as answering before it", async () => {
+  const before = memStore(); before.seed();
+  decide(before, G2_APPROVE, "approved"); decide(before, G2_REJECT, "rejected");
+  before.s.linear = { projectRows: 1, active: 0 };
+  before.s.project.stage = "archived";
+  const after = memStore(); after.seed();
+  after.s.linear = { projectRows: 1, active: 0 };
+  after.s.project.stage = "archived";
+  decide(after, G2_APPROVE, "approved"); decide(after, G2_REJECT, "rejected");
+  assert.deepEqual(g2Report(await after.rows()), g2Report(await before.rows()));
+  assert.equal(g2Report(await after.rows()).phase, "waiting-purge");
+});
