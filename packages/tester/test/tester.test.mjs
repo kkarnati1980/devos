@@ -52,7 +52,7 @@ test("AT2: evidence is passed only for a raw exit code 0; a receipt or summary i
   ]) assert.equal(evidenceFor(H, e, r).passed, false, JSON.stringify(r));
   const lying = evidenceFor(H, e, { exitCode: 1, timedOut: false, receipt: { verdict: "pass", exitCode: 0 }, summary: "all tests passed", passed: true });
   assert.equal(lying.passed, false, "a receipt never turns a failing exit code green");
-  assert.deepEqual(Object.keys(lying).sort(), ["command", "commitSha", "exitCode", "outputRef", "passed", "provenance", "requirementIds", "testId"]);
+  assert.deepEqual(Object.keys(lying).sort(), ["command", "commitSha", "cwd", "exitCode", "module", "outputRef", "passed", "provenance", "requirementIds", "testId", "timeoutSec"]);
   assert.equal(code(() => evidenceFor("HEAD", e, { exitCode: 0, timedOut: false })), "bad_input");
   assert.equal(code(() => evidenceFor(H, { id: "AT1" }, { exitCode: 0, timedOut: false })), "bad_input", "a malformed entry is a TesterError");
 });
@@ -72,6 +72,15 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   // A stored row whose flag disagrees with its raw exit code is not passing.
   assert.equal(moduleStatus(H, plan, [ok(H, a), { ...bad(H, b), passed: true }]).status, "blocked");
   assert.equal(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), provenance: "agent_output" }]).status, "blocked");
+  // Codex PR286-r4 (decision 5a): a passing run of the same test and argv from another directory, or with another
+  // timeout, is not evidence for the declared entry; nor is a run of the same command declared under another module.
+  const elsewhere = testPlan({ contractTests: [t("AT2", undefined, { cwd: "apps/api" })], selected: [] }).entries[0];
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(H, elsewhere)]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] });
+  assert.equal(moduleStatus(H, plan, [ok(H, a), ok(H, { ...b, timeoutSec: b.timeoutSec + 1 })]).status, "blocked");
+  assert.equal(moduleStatus(H, plan, [ok(H, a), ok(H, { ...b, requirementIds: ["FR-2"] })]).status, "blocked");
+  assert.equal(moduleStatus(H, plan, [ok(H, { ...a, module: "F2" }), ok(H, b)]).status, "blocked");
+  assert.equal(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), cwd: "apps/api" }]).status, "blocked", "an edited row never matches");
+  assert.equal(moduleStatus(H, plan, [ok(H, a), ok(H, { ...b, command: ["true"] })]).status, "blocked", "a run of another command");
   // Codex PR286-r1: a sparse command of the same length never matches the declared command.
   assert.equal(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), command: new Array(b.command.length) }]).status, "blocked");
 });
