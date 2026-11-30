@@ -1,4 +1,4 @@
-// M3.6-a acceptance tests (docs/modules/M3.6.md): AT1–AT9 against the pure router core.
+// M3.6-a acceptance tests (docs/modules/M3.6.md): AT1–AT10 against the pure router core.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -190,4 +190,22 @@ test("AT9 a run limit never counts as an attempt, matching run-engine's counts_a
   assert.equal(d.attempt, 2);
   assert.equal(d.route.model, "claude-sonnet-5-5");
   assert.deepEqual(d.handoff.failedAttempts.map((x) => x.runId), ["a"]);
+});
+
+test("AT10 no exported value is shared mutable state, and every entry point re-validates its config", () => {
+  assert.ok(Object.isFrozen(ROLES));
+  assert.throws(() => ROLES.pop(), TypeError);
+  assert.throws(() => ROLES.sort(), TypeError);
+  assert.throws(() => { DEFAULT_CONFIG.roles.builder = "opus"; }, TypeError);
+  assert.equal(routeRole("builder").model, "claude-sonnet-5-5");
+  // A hand-built config that skipped makeConfig is validated on use.
+  const bad = { models: { haiku: "h", sonnet: "s", opus: "o", codex: null }, roles: { ...DEFAULT_CONFIG.roles, wizard: "opus" }, deadlockAttempts: 3 };
+  assert.throws(() => decideNext({ taskId: "t", role: "wizard" }, [], bad), (e) => e.code === "bad_role");
+  assert.throws(() => decideNext(TASK, [], bad), (e) => e.code === "bad_role");
+  assert.throws(() => routeRole("builder", { ...bad, roles: DEFAULT_CONFIG.roles, deadlockAttempts: 1 }), (e) => e.code === "bad_deadlock_attempts");
+  // Changing a caller's own config object after a decision does not change that decision.
+  const mine = { models: { ...DEFAULT_CONFIG.models }, roles: { ...DEFAULT_CONFIG.roles }, deadlockAttempts: 3 };
+  const before = decideNext(TASK, [fail("a"), fail("b")], mine);
+  mine.models.opus = "changed";
+  assert.equal(before.route.model, "claude-opus-5-5");
 });

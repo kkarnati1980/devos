@@ -21,8 +21,14 @@ export type Role = "chief" | "analyst" | "architect" | "builder" | "tester" | "r
 export type Tier = "haiku" | "sonnet" | "opus" | "codex";
 export type Provider = "anthropic" | "openai";
 
-export const ROLES: readonly Role[] = ["chief", "analyst", "architect", "builder", "tester", "reviewer", "release", "maintainer"];
-const TIERS: readonly Tier[] = ["haiku", "sonnet", "opus", "codex"];
+// Design note (Codex PR276-r1 and r2, one kind of bug): no exported value is shared mutable state the router
+// reads. Validation uses private lists; exported lists are frozen copies; every entry point re-validates its config.
+const ROLE_LIST = ["chief", "analyst", "architect", "builder", "tester", "reviewer", "release", "maintainer"] as const;
+const TIER_LIST = ["haiku", "sonnet", "opus", "codex"] as const;
+/** A frozen copy of the role list for callers; the router validates against its own private list. */
+export const ROLES: readonly Role[] = Object.freeze([...ROLE_LIST]);
+const isRole = (r: unknown): r is Role => typeof r === "string" && (ROLE_LIST as readonly string[]).includes(r);
+const isTier = (t: unknown): t is Tier => typeof t === "string" && (TIER_LIST as readonly string[]).includes(t);
 
 const NOT_AN_ATTEMPT_LIST = ["policy_denied", "budget_exceeded", "cancelled"] as const;
 /** Error types that are not a failed attempt (ADR-0006; matches run-engine NOT_AN_ATTEMPT). A frozen copy for callers. */
@@ -65,7 +71,7 @@ export class RouterConfigError extends Error {
 /** Validates a config and returns a frozen copy. Unknown roles or tiers, empty model ids and a bad count are refused. */
 export function makeConfig(over: { models?: Partial<RouterConfig["models"]>; roles?: Partial<Record<Role, Tier>>; deadlockAttempts?: number } = {}): RouterConfig {
   for (const k of Object.keys(over.models ?? {})) {
-    if (!TIERS.includes(k as Tier)) throw new RouterConfigError("bad_tier", `unknown model tier ${k}`);
+    if (!isTier(k)) throw new RouterConfigError("bad_tier", `unknown model tier ${k}`);
   }
   const models = { ...DEFAULT_CONFIG.models, ...(over.models ?? {}) };
   for (const t of ["haiku", "sonnet", "opus"] as const) {
@@ -76,8 +82,8 @@ export function makeConfig(over: { models?: Partial<RouterConfig["models"]>; rol
   }
   const roles = { ...DEFAULT_CONFIG.roles } as Record<Role, Tier>;
   for (const [role, tier] of Object.entries(over.roles ?? {})) {
-    if (!ROLES.includes(role as Role)) throw new RouterConfigError("bad_role", `unknown role ${role}`);
-    if (!TIERS.includes(tier as Tier)) throw new RouterConfigError("bad_tier", `unknown tier ${String(tier)}`);
+    if (!isRole(role)) throw new RouterConfigError("bad_role", `unknown role ${role}`);
+    if (!isTier(tier)) throw new RouterConfigError("bad_tier", `unknown tier ${String(tier)}`);
     if ((role === "reviewer") !== (tier === "codex")) throw new RouterConfigError("bad_tier", "only the reviewer uses codex, and the reviewer uses only codex (D1)");
     roles[role as Role] = tier as Tier;
   }
@@ -103,8 +109,9 @@ function route(config: RouterConfig, role: Role, tier: Tier): Route {
 
 /** The role's base model (attempt 1). */
 export function routeRole(role: Role, config: RouterConfig = DEFAULT_CONFIG): Route {
-  if (!ROLES.includes(role)) throw new RouterConfigError("bad_role", `unknown role ${String(role)}`);
-  return route(config, role, config.roles[role]);
+  if (!isRole(role)) throw new RouterConfigError("bad_role", `unknown role ${String(role)}`);
+  const cfg = makeConfig(config);
+  return route(cfg, role, cfg.roles[role]);
 }
 
 /**
@@ -197,8 +204,9 @@ export function decideNext(
   config: RouterConfig = DEFAULT_CONFIG,
   opts: { pauseCleared?: boolean } = {},
 ): Decision {
-  if (!ROLES.includes(task.role)) throw new RouterConfigError("bad_role", `unknown role ${String(task.role)}`);
-  const base = config.roles[task.role];
+  if (!isRole(task.role)) throw new RouterConfigError("bad_role", `unknown role ${String(task.role)}`);
+  const cfg = makeConfig(config);
+  const base = cfg.roles[task.role];
   if (base === "codex") throw new RouterConfigError("bad_tier", "the reviewer has no escalation ladder (M3.4 owns review rounds and the tie-break)");
   const last = history[history.length - 1];
   if (last) {
@@ -211,14 +219,14 @@ export function decideNext(
   }
   const failed = history.filter(countsAsAttempt);
   // The handoff keeps the newest `deadlockAttempts` failures, so a lowered setting still bounds it.
-  if (failed.length >= config.deadlockAttempts) {
-    return { kind: "deadlocked", attempts: failed.length, handoff: handoffOf(task.taskId, failed.slice(-config.deadlockAttempts)) };
+  if (failed.length >= cfg.deadlockAttempts) {
+    return { kind: "deadlocked", attempts: failed.length, handoff: handoffOf(task.taskId, failed.slice(-cfg.deadlockAttempts)) };
   }
   const attempt = failed.length + 1;
   return {
     kind: "run",
     attempt,
-    route: route(config, task.role, ladderTier(base, attempt, config.deadlockAttempts)),
+    route: route(cfg, task.role, ladderTier(base, attempt, cfg.deadlockAttempts)),
     handoff: failed.length === 0 ? null : handoffOf(task.taskId, failed),
     resume: null,
   };
