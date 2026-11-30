@@ -141,11 +141,16 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   // timeout, is not evidence for the declared entry; nor is a run of the same command declared under another module.
   const elsewhere = testPlan({ contractTests: [t("AT2", undefined, { cwd: "apps/api" })], selected: [] }).entries[0];
   assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(H, elsewhere)]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] });
-  assert.equal(moduleStatus(H, plan, [ok(H, a), ok(H, { ...b, timeoutSec: b.timeoutSec + 1 })]).status, "blocked");
-  assert.equal(moduleStatus(H, plan, [ok(H, a), ok(H, { ...b, requirementIds: ["FR-2"] })]).status, "blocked");
-  assert.equal(moduleStatus(H, plan, [ok(H, { ...a, module: "F2" }), ok(H, b)]).status, "blocked");
-  assert.equal(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), cwd: "apps/api" }]).status, "blocked", "an edited row never matches");
-  assert.equal(moduleStatus(H, plan, [ok(H, a), ok(H, { ...b, command: ["true"] })]).status, "blocked", "a run of another command");
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(H, { ...b, timeoutSec: b.timeoutSec + 1 })]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] });
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(H, { ...b, requirementIds: ["FR-2"] })]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] });
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, { ...a, module: "F2" }), ok(H, b)]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT1"] });
+  // Pre-review (decision 6 over 5a): a failing row on the head for the test blocks it, whatever entry it declares.
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(H, b), { ...bad(H, b), cwd: "x" }]), { status: "blocked", reason: "tests-failing", failing: ["AT2"], missing: [] });
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(H, b), { ...bad(H, b), testId: "at2" }]), { status: "blocked", reason: "tests-failing", failing: ["AT2"], missing: [] });
+  // evidenceFor's own output always parses: an exit code beyond the safe-integer range is not an exit code.
+  assert.notEqual(parseEvidence(evidenceFor(H, a, { exitCode: 2 ** 60, timedOut: false })), null);
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), cwd: "apps/api" }]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] }, "an edited row never matches");
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(H, { ...b, command: ["true"] })]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] }, "a run of another command");
   // Codex PR286-r1: a sparse command of the same length never matches the declared command.
   assert.equal(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), command: new Array(b.command.length) }]).status, "blocked");
 });
@@ -157,6 +162,7 @@ test("AT3 (design note, Codex PR286-r5): only rows that parse are evidence; a ma
   const ok = evidenceFor(H, a, { exitCode: 0, timedOut: false });
   assert.deepEqual(Object.keys(ok).sort(), [...EVIDENCE_KEYS]);
   assert.deepEqual(parseEvidence(ok), ok);
+  const failing0 = evidenceFor(H, a, { exitCode: 1, timedOut: false });
   const { module, ...noModule } = ok;
   assert.equal(module, null);
   // r5: a row with `module` left out is not a row with `module: null`.
@@ -172,6 +178,13 @@ test("AT3 (design note, Codex PR286-r5): only rows that parse are evidence; a ma
   // One read per input value (the M3.3-a1 design note, PR289-r1–r3 class): a Proxy or accessor row, a proxy evidence
   // list that hides a row behind a shorter length, and a getter in a plan entry or run result are refused, never read twice.
   assert.equal(code(() => moduleStatus(H, plan, [ok, new Proxy({ ...ok }, {})])), "bad_input");
+  // Pre-review: a function row is refused like an object row; a malformed row naming the test or head in another case blocks.
+  assert.equal(code(() => moduleStatus(H, plan, [ok, Object.assign(() => {}, failing0)])), "bad_input");
+  const { proxy: deadFn, revoke: revokeFn } = Proxy.revocable(function () {}, {});
+  revokeFn();
+  assert.equal(code(() => moduleStatus(H, plan, [ok, deadFn])), "bad_input");
+  assert.equal(moduleStatus(H, plan, [ok, { ...failing0, testId: "at1", extra: 1 }]).status, "blocked");
+  assert.equal(moduleStatus(H, plan, [ok, { ...failing0, commitSha: H.toUpperCase() }]).status, "blocked");
   assert.equal(code(() => moduleStatus(H, plan, [Object.defineProperty({ ...ok }, "passed", { get: () => true, enumerable: true })])), "bad_input");
   const failing = evidenceFor(H, a, { exitCode: 1, timedOut: false });
   const hidden = new Proxy([ok, failing], { get: (o, k) => (k === "length" ? 1 : Reflect.get(o, k)) });

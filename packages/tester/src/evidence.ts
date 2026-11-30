@@ -127,7 +127,7 @@ export function evidenceFor(commitSha: string, entry: PlanEntry, result: RunResu
   const res = ownData(result);
   if (res === null) throw new TesterError("bad_result", "run result is not a plain object");
   const code = res.exitCode;
-  const exitCode = typeof code === "number" && Number.isInteger(code) ? code : null;
+  const exitCode = typeof code === "number" && Number.isSafeInteger(code) ? code : null; // what parseEvidence accepts (pre-review)
   const clean = res.timedOut === false && (res.signal === undefined || res.signal === null) && (res.error === undefined || res.error === null);
   const out = res.outputRef;
   const ref = typeof out === "string" && out.length > 0 && out.length <= 500 ? out : null;
@@ -167,16 +167,22 @@ export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Ev
     const own = row === null ? ownData(e) : null;
     // An object row that cannot even be read as plain data (a Proxy, an accessor) is refused: what it names is unknown,
     // so it can neither be dropped (it might name a failing test) nor be compared.
-    if (row === null && own === null && typeof e === "object" && e !== null) throw new TesterError("bad_input", "an evidence row is not plain data");
-    return { row, names: own === null ? null : { commitSha: own.commitSha, testId: own.testId } };
+    if (row === null && own === null && ((typeof e === "object" && e !== null) || typeof e === "function")) throw new TesterError("bad_input", "an evidence row is not plain data");
+    // Names are compared case-insensitively (pre-review): plan test ids are unique that way, and a row naming the head
+    // in upper case still names it.
+    const low = (v: unknown) => (typeof v === "string" ? v.toLowerCase() : null);
+    return { row, names: own === null ? null : { commitSha: low(own.commitSha), testId: low(own.testId) } };
   });
   for (const p of entries as PlanEntry[]) {
     const key = entryKey(p);
-    const broken = parsed.some(({ row, names }) => row === null && names !== null && names.commitSha === head && names.testId === p.id);
+    const id = p.id.toLowerCase();
+    const broken = parsed.some(({ row, names }) => row === null && names !== null && names.commitSha === head && names.testId === id);
+    // Decision 6 wins over 5a for failures: any failing row on the head for this test id blocks, whatever entry it
+    // declares; only passing rows must match the whole declared entry (5a) to count.
+    const failed = parsed.some(({ row }) => row !== null && row.commitSha === head && row.testId.toLowerCase() === id && !(row.passed === true && row.exitCode === 0));
     const rows = parsed.flatMap(({ row }) => (row && row.commitSha === head && keyOf(row) === key ? [row] : []));
-    if (broken) failing.push(p.id);
+    if (broken || failed) failing.push(p.id);
     else if (rows.length === 0) missing.push(p.id);
-    else if (!rows.every((e) => e.passed === true && e.exitCode === 0)) failing.push(p.id);
   }
   if (failing.length === 0 && missing.length === 0) return { status: "green" };
   return { status: "blocked", reason: "tests-failing", failing, missing };
