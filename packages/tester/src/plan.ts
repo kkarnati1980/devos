@@ -53,10 +53,10 @@ export function validCommand(cmd: unknown): cmd is string[] {
   if (!cmd.every((a) => typeof a === "string" && a.length > 0 && a.length <= MAX_ARG && !/[\u0000]/.test(a))) return false;
   // A shell string passed as the program (`"pnpm test && rm -rf x"`) is refused, and so is a program that only exists
   // to start another command from a string or argv (a shell, `env`, `busybox`, `xargs`, `nohup`, `timeout`). This keeps
-  // the declared command honest; it is not a sandbox: what the command may do is bounded by M3.1, not by this check.
+  // the declared command honest (Codex PR286-r1 extended the list to every common shell and launcher); it is not a sandbox: what the command may do is bounded by M3.1, not by this check.
   const prog = cmd[0] as string;
   if (/\s/.test(prog)) return false;
-  if (/^(?:.*\/)?(?:sh|bash|zsh|dash|ash|ksh|fish|env|busybox|xargs|nohup|timeout|nice|sudo|doas)$/.test(prog)) return false;
+  if (/^(?:.*\/)?(?:sh|bash|zsh|dash|ash|ksh|mksh|pdksh|fish|csh|tcsh|rc|es|yash|elvish|nu|pwsh|powershell|cmd|env|busybox|toybox|xargs|nohup|timeout|nice|ionice|setsid|stdbuf|chroot|unshare|nsenter|sudo|doas|su|runuser|script|expect|watch|time|exec|eval|command|builtin|parallel|find)$/.test(prog)) return false;
   return true;
 }
 

@@ -69,11 +69,13 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   // A stored row whose flag disagrees with its raw exit code is not passing.
   assert.equal(moduleStatus(H, plan, [ok(H, a), { ...bad(H, b), passed: true }]).status, "blocked");
   assert.equal(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), provenance: "agent_output" }]).status, "blocked");
+  // Codex PR286-r1: a sparse command of the same length never matches the declared command.
+  assert.equal(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), command: new Array(b.command.length) }]).status, "blocked");
 });
 
 test("AT4: a command is an argv array with a bounded timeout and a working directory inside the worktree", () => {
   assert.equal(validCommand(["pnpm", "test"]), true);
-  for (const c of ["pnpm test", [], ["pnpm test && rm -rf x"], ["sh", "-c", "pnpm test"], ["/bin/bash", "-c", "x"], ["env", "sh", "-c", "x"], ["/usr/bin/busybox", "sh"], ["xargs", "rm"], [""], ["pnpm", 1], new Array(1)]) assert.equal(validCommand(c), false, JSON.stringify(c));
+  for (const c of ["pnpm test", [], ["pnpm test && rm -rf x"], ["sh", "-c", "pnpm test"], ["/bin/bash", "-c", "x"], ["env", "sh", "-c", "x"], ["/usr/bin/busybox", "sh"], ["xargs", "rm"], ["csh", "-c", "x"], ["/usr/bin/setsid", "sh"], ["tcsh"], ["find", ".", "-exec", "sh", ";"], [""], ["pnpm", 1], new Array(1)]) assert.equal(validCommand(c), false, JSON.stringify(c));
   for (const d of [".", "apps/web", "packages/a.b"]) assert.equal(validCwd(d), true, d);
   for (const d of ["/", "/etc", "..", "../x", "a/../../b", "a//b", "./a", "a\\b", "", "a/."]) assert.equal(validCwd(d), false, d);
   for (const timeoutSec of [0, 1801, 1.5, "60"]) assert.equal(code(() => testPlan({ contractTests: [t("AT1", "F1", { timeoutSec })], selected: [] })), "bad_plan", String(timeoutSec));

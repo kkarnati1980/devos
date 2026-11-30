@@ -44,7 +44,12 @@ export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Ev
   if (typeof head !== "string" || !SHA.test(head)) throw new TesterError("bad_input", "head is not 40 lower-case hex");
   if (!plan || !Array.isArray(plan.entries) || !Array.isArray(evidence)) throw new TesterError("bad_input", "plan or evidence is not a list");
   if (plan.entries.length === 0) return { status: "blocked", reason: "no-tests", failing: [], missing: [] };
-  const sameCommand = (a: unknown, b: readonly string[]): boolean => Array.isArray(a) && a.length === b.length && a.every((x, i) => x === b[i]);
+  // Codex PR286-r1: an index loop, not `every` (which skips holes), so a sparse row never matches a declared command.
+  const sameCommand = (a: unknown, b: readonly string[]): boolean => {
+    if (!Array.isArray(a) || a.length !== b.length) return false;
+    for (let i = 0; i < b.length; i++) if (!Object.prototype.hasOwnProperty.call(a, i) || a[i] !== b[i]) return false;
+    return true;
+  };
   const failing: string[] = [];
   const missing: string[] = [];
   for (const p of plan.entries) {
