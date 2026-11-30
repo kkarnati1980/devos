@@ -55,21 +55,23 @@ summary="$(printf '%s' "$obj" | jq -r '
      and ((has("tasks") | not) or (.tasks | type == "object" and (keys - ["g2-run.approve-me", "g2-run.reject-me"]) == [] and all(.[]; type == "string" and ts)))
      and (. as $o | all(["linearProjectRows", "linearActive", "scanHits", "scanErrors"][]; . as $k | ($o | has($k) | not) or ($o[$k] | n)))
      and ((keys - ["command", "phase", "code", "exit", "projectId", "cards", "tasks", "linearProjectRows", "linearActive", "scanHits", "scanErrors"]) == [])
-     and (if .phase == "done" then .exit == 0 and .code == "pass" and has("projectId") and .linearActive == 0 and .scanHits == 0 and .scanErrors == 0 and .linearProjectRows >= 1
-                                  and .cards["g2-run.approve-me"] == "approved" and .cards["g2-run.reject-me"] == "rejected"
-                                  and .tasks["g2-run.approve-me"] == "ready" and .tasks["g2-run.reject-me"] == "blocked"
+     # Codex PR278-r3 (design note in the contract, decision 5): the card answers and task states of `done` and of each
+     # waiting phase are compared as a whole against a fixed table of allowed pairs, not checked key by key.
+     and ({ cards, tasks } as $e
+       | { cards: { "g2-run.approve-me": "approved", "g2-run.reject-me": "rejected" }, tasks: { "g2-run.approve-me": "ready", "g2-run.reject-me": "blocked" } } as $decided
+       | [ { cards: { "g2-run.approve-me": "pending", "g2-run.reject-me": "pending" }, tasks: { "g2-run.approve-me": "blocked", "g2-run.reject-me": "blocked" } },
+           { cards: { "g2-run.approve-me": "approved", "g2-run.reject-me": "pending" }, tasks: { "g2-run.approve-me": "ready", "g2-run.reject-me": "blocked" } },
+           { cards: { "g2-run.approve-me": "pending", "g2-run.reject-me": "rejected" }, tasks: { "g2-run.approve-me": "blocked", "g2-run.reject-me": "blocked" } } ] as $undecided
+       | if .phase == "done" then .exit == 0 and .code == "pass" and has("projectId") and .linearActive == 0 and .scanHits == 0 and .scanErrors == 0 and .linearProjectRows >= 1
+                                  and $e == $decided
           elif .phase == "fail" then .exit == 1 and (.code | IN("fail-slug-taken", "fail-card-expired", "fail-task-not-blocked", "fail-wrong-answer", "fail-task-not-ready", "fail-scan-leftovers", "fail-cards-missing", "fail-purged-before-cards", "fail-linear-never-created", "fail-linear-still-active", "fail-scan-missing"))
           # Codex PR278-r2: each waiting phase has its own codes, and its evidence must fit it (no contradiction is a wait).
           elif .phase == "not-seeded" then .exit == 3 and (.code | IN("not-seeded", "g2-run-off", "database-not-configured")) and (has("projectId") | not)
           elif (.phase | IN("waiting-cards", "waiting-linear", "waiting-purge")) then
-            .exit == 3 and has("projectId") and (.cards | type) == "object" and (.tasks | type) == "object"
-            and (.cards | has("g2-run.approve-me") and has("g2-run.reject-me"))
-            and ((.scanHits // 0) == 0) and ((.scanErrors // 0) == 0)
-            and (.cards as $c | ($c["g2-run.approve-me"] == "approved" and $c["g2-run.reject-me"] == "rejected") as $decided
-                 | if .phase == "waiting-cards" then .code == "waiting-cards" and ($decided | not)
-                     and all($c[]; . == "pending" or . == "approved" or . == "rejected")
-                   elif .phase == "waiting-linear" then (.code | IN("waiting-linear", "archived-before-linear")) and $decided and .linearProjectRows == 0
-                   else .code == "waiting-purge" and $decided and .linearProjectRows >= 1 end)
+            .exit == 3 and has("projectId") and ((.scanHits // 0) == 0) and ((.scanErrors // 0) == 0)
+            and (if .phase == "waiting-cards" then .code == "waiting-cards" and ($e | IN($undecided[]))
+                 elif .phase == "waiting-linear" then (.code | IN("waiting-linear", "archived-before-linear")) and $e == $decided and .linearProjectRows == 0
+                 else .code == "waiting-purge" and $e == $decided and .linearProjectRows >= 1 end)
           else false end)
   then "\(.exit)"
   else error("bad") end' 2>/dev/null)" || { echo "fail: unreadable G2 run output"; exit 1; }

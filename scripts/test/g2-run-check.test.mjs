@@ -55,6 +55,16 @@ test("AT6: fail-* is exit 1; waiting phases and not-seeded are exit 3; each prin
   const wo = { command: "step", phase: "waiting-cards", code: "waiting-cards", exit: 3, projectId: P, cards: cards("pending", "pending"), tasks: cards("blocked", "blocked"), linearProjectRows: 0, linearActive: 0 };
   const w = run({ cli: line(wo), cliRc: 3 });
   assert.deepEqual([w.code, w.out], [3, line(wo)]);
+  // Codex PR278-r3: every allowed waiting pair passes as a wait.
+  for (const [c, t] of [[cards("approved", "pending"), cards("ready", "blocked")], [cards("pending", "rejected"), cards("blocked", "blocked")]]) {
+    const o = { ...wo, cards: c, tasks: t };
+    const x = run({ cli: line(o), cliRc: 3 });
+    assert.deepEqual([x.code, x.out], [3, line(o)], JSON.stringify(o));
+  }
+  const wp = { ...DONE, phase: "waiting-purge", code: "waiting-purge", exit: 3, linearActive: 1 };
+  delete wp.scanHits; delete wp.scanErrors;
+  const p = run({ cli: line(wp), cliRc: 3 });
+  assert.deepEqual([p.code, p.out], [3, line(wp)]);
   const oo = { command: "step", phase: "not-seeded", code: "g2-run-off", exit: 3 };
   const off = run({ cli: line(oo), cliRc: 3 });
   assert.deepEqual([off.code, off.out], [3, line(oo)]);
@@ -97,6 +107,14 @@ test("AT6: a done that disagrees with its counts, its exit or the protocol is a 
     [{ ...DONE, phase: "something-else", code: "anything", exit: 3 }, 3],
     [{ ...DONE, phase: "not-seeded", code: "made-up", exit: 3 }, 3],
     [{ ...DONE, phase: "fail", code: "fail-made-up", exit: 1 }, 1],
+    // Codex PR278-r3: a waiting report's cards and tasks must be one of the allowed pairs, compared as a whole.
+    [{ ...DONE, phase: "waiting-cards", code: "waiting-cards", exit: 3, cards: cards("approved", "approved"), linearProjectRows: 0 }, 3],
+    [{ ...DONE, phase: "waiting-cards", code: "waiting-cards", exit: 3, cards: cards("rejected", "pending"), linearProjectRows: 0 }, 3],
+    [{ ...DONE, phase: "waiting-cards", code: "waiting-cards", exit: 3, cards: cards("pending", "pending"), tasks: cards("ready", "blocked"), linearProjectRows: 0 }, 3],
+    [{ ...DONE, phase: "waiting-cards", code: "waiting-cards", exit: 3, cards: cards("pending", "pending"), tasks: {}, linearProjectRows: 0 }, 3],
+    [{ ...DONE, phase: "waiting-purge", code: "waiting-purge", exit: 3, tasks: {} }, 3],
+    [{ ...DONE, phase: "waiting-purge", code: "waiting-purge", exit: 3, tasks: cards("ready", "ready") }, 3],
+    [(({ tasks, ...o }) => o)({ ...DONE, phase: "waiting-linear", code: "waiting-linear", exit: 3, linearProjectRows: 0 }), 3],
   ];
   for (const [o, rc] of bad) {
     const r = run({ cli: line(o), cliRc: rc });

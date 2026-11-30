@@ -6,7 +6,7 @@
 //   report   the run's phase from stored rows (read-only)
 //   step     seed the throwaway project and its two test cards when allowed (decision 6), then report
 import { fileURLToPath } from "node:url";
-import { g2Report, g2Step, PrismaG2Store, type G2Report, type G2Store } from "./g2-run.js";
+import { g2ReadReport, g2Step, PrismaG2Store, type G2Report, type G2Store } from "./g2-run.js";
 
 export interface G2CliResult { code: 0 | 1 | 2 | 3; out: Record<string, unknown> }
 export const G2_USAGE = "g2-run-cli.js report|step";
@@ -31,7 +31,7 @@ export async function g2Cli(argv: string[], store: () => Promise<G2Store>, env: 
   if (!cmd) return { code: 2, out: { error: "usage", usage: G2_USAGE } };
   try {
     const s = await store();
-    return line(cmd, cmd === "step" ? await g2Step(s, env) : g2Report(await s.rows()));
+    return line(cmd, cmd === "step" ? await g2Step(s, env) : await g2ReadReport(s));
   } catch (e) {
     return { code: 1, out: { command: cmd, error: g2ErrorCode(e) } };
   }
@@ -64,6 +64,7 @@ async function main(env: NodeJS.ProcessEnv): Promise<G2CliResult> {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   main(process.env).then(
     (r) => { process.stdout.write(`${JSON.stringify(r.out)}\n`, () => process.exit(r.code)); },
-    (e) => { process.stdout.write(`${JSON.stringify({ error: g2ErrorCode(e) })}\n`, () => process.exit(1)); },
+    // Codex PR278-r3: a failure outside g2Cli (e.g. the database module fails to load) keeps the command key too.
+    (e) => { process.stdout.write(`${JSON.stringify({ command: parseG2Command(process.argv.slice(2)) ?? "usage", error: g2ErrorCode(e) })}\n`, () => process.exit(1)); },
   );
 }

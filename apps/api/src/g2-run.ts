@@ -37,6 +37,12 @@ export interface G2Rows {
 }
 
 export interface G2Store {
+  /**
+   * Codex PR278-r3: runs `fn` while holding the run's one lock (a Postgres transaction-level advisory lock on the
+   * slug), so overlapping `step`s are serialised: a second step waits until the first has seeded AND raised both cards,
+   * and never sees the project half-initialised or races the unique slug insert.
+   */
+  exclusive<T>(fn: () => Promise<T>): Promise<T>;
   rows(): Promise<G2Rows>;
   /**
    * Creates the project (with its `g2-run.seeded` marker), milestone, module and two tasks in one transaction, once
@@ -114,13 +120,20 @@ export function g2SeedAllowed(env: NodeJS.ProcessEnv): boolean {
  * seed created the project (Codex PR278-r1: never later, so no read-then-raise race can re-block a task or add a card
  * to an archived project). An existing project, in any stage, is only reported.
  */
-export async function g2Step(store: G2Store, env: NodeJS.ProcessEnv): Promise<G2Report> {
-  const rows = await store.rows();
-  if (rows.project) return g2Report(rows);
-  if (!g2SeedAllowed(env)) return { phase: "not-seeded", code: "g2-run-off", exit: 3 };
-  const seeded = await store.seedProject();
-  if (seeded.created) for (const a of ACTIONS) await store.raiseCard(seeded.projectId, a, seeded.tasks[a]);
-  return g2Report(await store.rows());
+export function g2Step(store: G2Store, env: NodeJS.ProcessEnv): Promise<G2Report> {
+  return store.exclusive(async () => {
+    const rows = await store.rows();
+    if (rows.project) return g2Report(rows);
+    if (!g2SeedAllowed(env)) return { phase: "not-seeded", code: "g2-run-off", exit: 3 };
+    const seeded = await store.seedProject();
+    if (seeded.created) for (const a of ACTIONS) await store.raiseCard(seeded.projectId, a, seeded.tasks[a]);
+    return g2Report(await store.rows());
+  });
+}
+
+/** The read-only report, under the same lock, so it never reads a step's seed before its cards are raised. */
+export function g2ReadReport(store: G2Store): Promise<G2Report> {
+  return store.exclusive(async () => g2Report(await store.rows()));
 }
 
 type Db = { $transaction<T>(fn: (tx: any) => Promise<T>, o?: { timeout?: number; maxWait?: number; isolationLevel?: "RepeatableRead" }): Promise<T> };
@@ -139,6 +152,20 @@ export class PrismaG2Store implements G2Store {
       await t.$queryRaw`SELECT set_config('statement_timeout', ${String(this.timeoutMs)}, true) AS statement_timeout`;
       return fn(t);
     }, { timeout: this.timeoutMs, maxWait: this.timeoutMs, isolationLevel: "RepeatableRead" });
+  }
+
+  /**
+   * Codex PR278-r3: the lock lives in its own transaction, held while `fn` runs its reads and writes on other
+   * connections (the transaction holds no row locks, so it blocks nothing but another holder of this lock). The wait
+   * and the whole step are bounded: statement timeout and transaction timeout at 4× the per-call timeout (ADR-0011).
+   */
+  exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const ms = this.timeoutMs * 4;
+    return this.db.$transaction(async (t: any) => {
+      await t.$queryRaw`SELECT set_config('statement_timeout', ${String(ms)}, true) AS statement_timeout`;
+      await t.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${G2_SLUG}))::text AS locked`;
+      return fn();
+    }, { timeout: ms, maxWait: this.timeoutMs });
   }
 
   /** Codex PR278-r2: one snapshot (repeatable read), so a card and its task are never read across KK's answer. */

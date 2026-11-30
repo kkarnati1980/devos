@@ -41,8 +41,11 @@ test("AT5 on Postgres: step seeds devos-g2-run once with two blocking cards and 
   assert.deepEqual(await g2Step(store, {}), { phase: "not-seeded", code: "g2-run-off", exit: 3 }, "off: nothing is created");
   assert.equal(await db.project.count({ where: { slug: G2_SLUG } }), 0);
 
-  const r = await g2Step(store, ON);
+  // Codex PR278-r3: two overlapping first steps are serialised by the advisory lock: one seed, two cards, and neither
+  // reports the project before its cards are raised (no fail-cards-missing, no unique-slug failure).
+  const [r, r2] = await Promise.all([g2Step(store, ON), g2Step(store, ON)]);
   assert.deepEqual([r.phase, r.code, r.exit], ["waiting-cards", "waiting-cards", 3]);
+  assert.deepEqual([r2.phase, r2.code, r2.exit, r2.projectId], ["waiting-cards", "waiting-cards", 3, r.projectId]);
   const p = await db.project.findUnique({ where: { slug: G2_SLUG } });
   assert.equal(r.projectId, p.id);
   assert.ok(p.pausedAt, "paused from the start (decision 9)");

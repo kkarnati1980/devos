@@ -10,8 +10,11 @@ const P = "11111111-2222-4333-8444-555555555555";
 /** An in-memory store with the same shape as PrismaG2Store; `raiseCard` blocks the task, as M2.3's raise does. */
 function memStore() {
   const s = { project: null, owned: false, tasks: [], cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null, seeds: 0, raises: 0 };
+  let lock = Promise.resolve();
   const store = {
     s,
+    // Serialises like the advisory lock: each holder runs after the previous one has finished.
+    exclusive(fn) { const run = lock.then(fn); lock = run.catch(() => {}); return run; },
     async rows() {
       if (!s.project) return { project: null, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
       return {
@@ -31,6 +34,7 @@ function memStore() {
       return { projectId: P, created: true, tasks: Object.fromEntries(s.tasks.map((t) => [t.action, t.id])) };
     },
     async raiseCard(_p, action, taskId) {
+      await new Promise((r) => setImmediate(r)); // a real raise is a separate round trip: let an overlapping step run
       s.raises++;
       const id = `card-${s.raises}`;
       s.cards.push({ action, id, status: "pending", taskId });
@@ -58,6 +62,18 @@ test("AT1: step seeds once when the mirror is on and the slug is allow-listed: 1
   assert.equal(st.s.seeds, 1, "a second step creates nothing");
   assert.equal(st.s.raises, 2, "no card is raised twice");
   assert.equal(again.projectId, P);
+});
+
+test("AT1 (Codex PR278-r3): overlapping steps are serialised by the run's lock: one seed, two cards, no half-seeded report", async () => {
+  const st = memStore();
+  const rs = await Promise.all([g2Step(st, ON), g2Step(st, ON), g2Step(st, ON)]);
+  assert.deepEqual([st.s.seeds, st.s.raises], [1, 2]);
+  for (const r of rs) assert.deepEqual([r.phase, r.code, r.exit], ["waiting-cards", "waiting-cards", 3], "never fail-cards-missing while the first step raises");
+  // Without the lock the same overlap reads the seed before its cards (the r3 race), which the lock exists to prevent.
+  const raw = memStore();
+  raw.exclusive = (fn) => fn();
+  const unlocked = await Promise.all([g2Step(raw, ON), g2Step(raw, ON)]);
+  assert.ok(unlocked.some((r) => r.code === "fail-cards-missing"), "the fake reproduces the race when unlocked");
 });
 
 test("AT1: with the mirror off or the slug not listed, step creates nothing and reports g2-run-off", async () => {
@@ -182,11 +198,11 @@ test("AT4: the CLI prints fixed codes, ids and counts only; errors are reduced t
   }
   assert.ok(!text.includes(KEY));
   assert.deepEqual(Object.keys(r.out).sort(), ["cards", "code", "command", "exit", "linearActive", "linearProjectRows", "phase", "projectId", "tasks"]);
-  const boom = await g2Cli(["report"], async () => ({ rows: async () => { throw new Error(`connect failed password=${KEY}`); } }), env);
+  const boom = await g2Cli(["report"], async () => ({ exclusive: (fn) => fn(), rows: async () => { throw new Error(`connect failed password=${KEY}`); } }), env);
   assert.deepEqual(boom, { code: 1, out: { command: "report", error: "g2-run-error" } });
-  const fixed = await g2Cli(["step"], async () => ({ rows: async () => { throw new Error("g2-run-seed-failed"); } }), env);
+  const fixed = await g2Cli(["step"], async () => ({ exclusive: (fn) => fn(), rows: async () => { throw new Error("g2-run-seed-failed"); } }), env);
   assert.deepEqual(fixed.out, { command: "step", error: "g2-run-seed-failed" });
-  const near = await g2Cli(["step"], async () => ({ rows: async () => { throw new Error("g2-run-connect-refused-hunter2"); } }), env);
+  const near = await g2Cli(["step"], async () => ({ exclusive: (fn) => fn(), rows: async () => { throw new Error("g2-run-connect-refused-hunter2"); } }), env);
   assert.deepEqual(near.out, { command: "step", error: "g2-run-error" }, "only the fixed list, not the prefix");
   assert.deepEqual(await g2Cli(["seed"], async () => st, env), { code: 2, out: { error: "usage", usage: "g2-run-cli.js report|step" } });
   assert.equal(parseG2Command(["report", "x"]), null);
