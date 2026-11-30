@@ -258,6 +258,21 @@ test("AT3 (decision 4): answering the cards after the archive gives the same pha
   assert.equal(g2Report(await after.rows()).phase, "waiting-purge");
 });
 
+test("AT3/AT4 (Codex PR287-r3): a malformed stored count fails and never reaches the line as anything but -1", async () => {
+  const KEY = "lin_api_TESTONLY_not_a_real_key_0123456789";
+  for (const [where, set] of [["scan without counts", (st) => { st.s.lastScan = {}; }], ["text scan count", (st) => { st.s.lastScan = { hits: KEY, errors: 0 }; }], ["text linear count", (st) => { st.s.linear.active = KEY; }], ["null count", (st) => { st.s.linear.projectRows = null; }]]) {
+    const st = memStore(); st.seed();
+    decide(st, G2_APPROVE, "approved"); decide(st, G2_REJECT, "rejected");
+    st.s.linear = { projectRows: 1, active: 0 };
+    st.s.project.stage = "archived";
+    set(st);
+    const r = await g2Cli(["report"], async () => g2Report(await st.rows()));
+    assert.deepEqual([r.code, r.out.code], [1, "fail-bad-count"], where);
+    assert.ok(!JSON.stringify(r.out).includes(KEY), where);
+    for (const k of ["linearProjectRows", "linearActive", "scanHits", "scanErrors"]) if (k in r.out) assert.equal(typeof r.out[k], "number", `${where}: ${k}`);
+  }
+});
+
 test("AT3 (Codex PR287-r2): one scan count without the other is a bad count", () => {
   const e = { stage: "purged", owned: true, cards: { [G2_APPROVE]: "approved", [G2_REJECT]: "rejected" }, tasks: { [G2_APPROVE]: "ready", [G2_REJECT]: "blocked" }, linearProjectRows: 1, linearActive: 0 };
   assert.equal(g2Phase({ ...e, scanHits: 0, scanErrors: 0 }).code, "pass");

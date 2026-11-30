@@ -73,6 +73,9 @@ const CARD_STATUSES = new Set(["pending", "approved", "rejected", "expired"]);
 const TASK_STATUSES = new Set(["blocked", "ready", "running", "done", "failed", "deadlocked", "missing"]);
 const known = (set: Set<string>, v: string): string => (set.has(v) ? v : "unknown");
 
+/** A stored count as evidence: a non-negative whole number as is, anything else -1 (which g2Phase fails as fail-bad-count). */
+const count = (v: unknown): number => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : -1);
+
 /** The evidence of a seeded project, from stored rows (only this run's two actions). */
 export function g2Evidence(r: G2Rows): G2Evidence {
   const mine = r.cards.filter((c) => (G2_ACTIONS as readonly string[]).includes(c.action));
@@ -81,9 +84,11 @@ export function g2Evidence(r: G2Rows): G2Evidence {
     owned: r.owned,
     cards: Object.fromEntries(mine.map((c) => [c.action, known(CARD_STATUSES, c.status)])),
     tasks: Object.fromEntries(mine.map((c) => [c.action, known(TASK_STATUSES, c.taskStatus ?? "missing")])),
-    linearProjectRows: r.linear.projectRows,
-    linearActive: r.linear.active,
-    ...(r.lastScan ? { scanHits: r.lastScan.hits, scanErrors: r.lastScan.errors } : {}),
+    linearProjectRows: count(r.linear?.projectRows),
+    linearActive: count(r.linear?.active),
+    // Codex PR287-r3: a stored scan always yields both counts, each a whole number or -1, so neither a missing nor a
+    // non-numeric count can pass as "no scan" or reach the line as text.
+    ...(r.lastScan ? { scanHits: count(r.lastScan.hits), scanErrors: count(r.lastScan.errors) } : {}),
   };
 }
 
