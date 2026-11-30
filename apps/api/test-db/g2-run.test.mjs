@@ -18,6 +18,11 @@ const ON = { DEVOS_LINEAR_SYNC: "on", DEVOS_LINEAR_SYNC_PROJECTS: G2_SLUG };
 const notWired = async () => { throw new Error("g2-run-not-wired"); };
 const approvalsOn = (h) => new Approvals({ store: new PrismaApprovalStore(h), grants: { issueGrant: notWired, revokeGrant: notWired }, notifier: null, verifyKkSession: () => false });
 const store = new PrismaG2Store(db, (h, input, blocks) => approvalsOn(h).raiseCard(input, blocks));
+// Codex PR283-r5 (design note "One connection"): a client with a pool of exactly one connection. Every statement of a
+// step or report runs on its lock transaction, so overlapping holders never starve the one that holds the lock.
+const one = createDb(`${url}${url.includes("?") ? "&" : "?"}connection_limit=1`);
+after(() => one.$disconnect());
+const oneStore = new PrismaG2Store(one, (h, input, blocks) => approvalsOn(h).raiseCard(input, blocks), 4_000);
 
 /** Every row of one project that the run could touch, as a comparable snapshot. */
 async function snapshot(projectId) {
@@ -57,7 +62,10 @@ test("AT5 on Postgres: step seeds devos-g2-run once with two blocking cards and 
 
   // Codex PR278-r3: two overlapping first steps are serialised by the advisory lock: one seed, two cards, and neither
   // reports the project before its cards are raised (no fail-cards-missing, no unique-slug failure).
-  const [r, r2] = await Promise.all([g2Step(store, ON), g2Step(store, ON)]);
+  // Codex PR283-r5: on the pool of one connection, so the seed and both raises are proven to need no second one, and
+  // two reports wait behind them on the same pool.
+  const [r, q1, r2, q2] = await Promise.all([g2Step(oneStore, ON), g2ReadReport(oneStore), g2Step(oneStore, ON), g2ReadReport(oneStore)]);
+  for (const q of [q1, q2]) assert.ok(q.phase === "not-seeded" || (q.phase === "waiting-cards" && q.projectId === r.projectId), JSON.stringify(q));
   assert.deepEqual([r.phase, r.code, r.exit], ["waiting-cards", "waiting-cards", 3]);
   assert.deepEqual([r2.phase, r2.code, r2.exit, r2.projectId], ["waiting-cards", "waiting-cards", 3, r.projectId]);
   const p = await db.project.findUnique({ where: { slug: G2_SLUG } });
@@ -77,21 +85,6 @@ test("AT5 on Postgres: step seeds devos-g2-run once with two blocking cards and 
   assert.equal(await db.approval.count({ where: { projectId: p.id } }), 2);
   assert.equal(await db.task.count({ where: { projectId: p.id } }), 2);
   assert.equal(await snapshot(other.id), before, "the other project's rows are unchanged");
-});
-
-test("AT5 on Postgres (Codex PR283-r5, design note): with a pool of one connection, overlapping steps and reports all finish", async () => {
-  // Each step and report needs exactly one connection (every statement runs on the lock transaction), so a waiting
-  // holder never starves the one that holds the lock. Before part 1b a second transaction inside the lock deadlocked here.
-  const one = createDb(`${url}${url.includes("?") ? "&" : "?"}connection_limit=1`);
-  try {
-    const s1 = new PrismaG2Store(one, (h, input, blocks) => approvalsOn(h).raiseCard(input, blocks), 4_000);
-    const rs = await Promise.all([g2Step(s1, ON), g2ReadReport(s1), g2Step(s1, ON), g2ReadReport(s1)]);
-    const id = (await db.project.findUnique({ where: { slug: G2_SLUG } })).id;
-    for (const r of rs) assert.deepEqual([r.phase, r.projectId], ["waiting-cards", id]);
-    assert.equal(await db.approval.count({ where: { projectId: id } }), 2, "still two cards");
-  } finally {
-    await one.$disconnect();
-  }
 });
 
 test("AT5 on Postgres: the report reads the cards' tasks, the Linear rows and the newest stored scan, and touches no other project", async () => {
