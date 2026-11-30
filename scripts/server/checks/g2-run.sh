@@ -26,6 +26,7 @@ def g2phase:
   | (($ok == "approved") and ($no == "rejected")) as $decided
   | if $e.owned != true then fail("slug-taken")
     elif $e.stage == "unknown" or ([($e.cards[]?), ($e.tasks[]?)] | any(. == "unknown")) then fail("unknown-status")
+    elif ([$e.linearProjectRows, $e.linearActive] + (if $scan then [$e.scanHits, $e.scanErrors] else [] end) | all(type == "number" and . >= 0 and . == floor and . <= 9007199254740991) | not) then fail("bad-count")
     elif $pair != null then fail($pair)
     elif $ok == "rejected" or $no == "approved" then fail("wrong-answer")
     elif $ok == "approved" and $okT != "ready" then fail("task-not-ready")

@@ -115,13 +115,13 @@ test("AT6 cross-check: the check's jq port of g2Phase equals the built g2Phase o
     for (const owned of [true, false])
       for (const ok of CARD) for (const okT of TASK)
         for (const no of CARD) for (const noT of TASK)
-          for (const [linearProjectRows, linearActive] of [[0, 0], [0, 2], [1, 0], [1, 3]])
-            for (const scan of [null, [0, 0], [1, 0], [0, 1]]) {
+          for (const [linearProjectRows, linearActive] of [[0, 0], [0, 2], [1, 0], [1, 3], [1, -1], [-1, 0]])
+            for (const scan of [null, [0, 0], [1, 0], [0, 1], [-1, 0], [0, null]]) {
               if ((ok === undefined && okT !== "blocked") || (no === undefined && noT !== "blocked")) continue;
               const cards = {}; const tasks = {};
               if (ok !== undefined) { cards[G2_APPROVE] = ok; tasks[G2_APPROVE] = okT; }
               if (no !== undefined) { cards[G2_REJECT] = no; tasks[G2_REJECT] = noT; }
-              rows.push({ stage, owned, cards, tasks, linearProjectRows, linearActive, ...(scan ? { scanHits: scan[0], scanErrors: scan[1] } : {}) });
+              rows.push({ stage, owned, cards, tasks, linearProjectRows, linearActive, ...(scan ? (scan[1] === null ? { scanHits: scan[0] } : { scanHits: scan[0], scanErrors: scan[1] }) : {}) });
             }
   assert.ok(rows.length > 20_000, String(rows.length));
   const r = spawnSync("jq", ["-c", `${PORT}\ng2phase`], { input: rows.map((x) => JSON.stringify(x)).join("\n"), encoding: "utf8", maxBuffer: 1 << 28 });
@@ -133,5 +133,5 @@ test("AT6 cross-check: the check's jq port of g2Phase equals the built g2Phase o
   assert.equal(diff, 0);
   // Every code g2Phase can return is reached by the table (so the port is compared on all of them).
   const codes = new Set(got.map((x) => x.code));
-  for (const c of ["pass", "waiting-cards", "waiting-linear", "archived-before-linear", "waiting-purge", "fail-slug-taken", "fail-unknown-status", "fail-card-expired", "fail-task-not-blocked", "fail-wrong-answer", "fail-task-not-ready", "fail-scan-leftovers", "fail-cards-missing", "fail-purged-before-cards", "fail-linear-never-created", "fail-linear-still-active", "fail-scan-missing", "fail-linear-orphan-rows"]) assert.ok(codes.has(c), c);
+  for (const c of ["pass", "waiting-cards", "waiting-linear", "archived-before-linear", "waiting-purge", "fail-slug-taken", "fail-unknown-status", "fail-bad-count", "fail-card-expired", "fail-task-not-blocked", "fail-wrong-answer", "fail-task-not-ready", "fail-scan-leftovers", "fail-cards-missing", "fail-purged-before-cards", "fail-linear-never-created", "fail-linear-still-active", "fail-scan-missing", "fail-linear-orphan-rows"]) assert.ok(codes.has(c), c);
 });
