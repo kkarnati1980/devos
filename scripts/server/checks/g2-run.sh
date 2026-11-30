@@ -16,9 +16,12 @@ command -v tr >/dev/null 2>&1 || { echo "g2-run: tr is not installed on the serv
 # to \001 so it is refused rather than dropped, and the first id is used (design note "Judge the whole output").
 # A trailing marker keeps the listing's own trailing newlines, which $(...) would drop (pre-review of r5): docker prints
 # each id and a newline, so the listing is "" (no container) or one or more "id\n", and nothing else.
-ps_raw="$(timeout -k 1 3 docker ps --filter label=io.devos.service=api --filter status=running --format '{{.ID}}' 2>/dev/null | tr '\000' '\001'; printf '.%d' "$?")"
+# Bounded in bytes as well as time (design note "Bounded before it is held", Codex PR291-r5): head -c keeps at most one
+# byte more than the largest listing accepted (100 ids), so an oversized listing is held only that far and is refused.
+ps_raw="$(timeout -k 1 3 docker ps --filter label=io.devos.service=api --filter status=running --format '{{.ID}}' 2>/dev/null | head -c 6501 | tr '\000' '\001'; printf '.%d' "$?")"
 ps_rc="${ps_raw##*.}"; ps_out="${ps_raw%.*}"
 [[ "$ps_rc" == 0 ]] || { echo "g2-run: docker ps failed (exit $ps_rc)"; exit 1; }
+[[ ${#ps_out} -le 6500 ]] || { echo "g2-run: docker ps printed an unexpected container id"; exit 1; }
 [[ -n "$ps_out" ]] || { echo "skipped: no running DevOS API container (DevOS not deployed yet)"; exit 3; }
 PS_RE=$'^([0-9a-f]{12,64}\n)+$'
 [[ "$ps_out" =~ $PS_RE ]] || { echo "g2-run: docker ps printed an unexpected container id"; exit 1; }
@@ -102,7 +105,9 @@ JQ
 # The whole stdout must be exactly one line and its newline (the CLI writes nothing else there): the trailing marker keeps
 # command substitution from stripping extra blank lines, and anything before or after the line is refused. Command
 # substitution drops NUL bytes silently, so tr turns each into \001 first: a control byte no accepted line can hold.
-raw="$( { timeout -k 1 112 docker exec "$ID" node deploy/with-db-url.mjs node apps/api/dist/g2-run-cli.js step 2>/dev/null; printf 'rc=%d' "$?"; } | tr '\000' '\001')"
+# head -c keeps at most 4002 bytes (the longest accepted line, 4000, its newline and one more), so a noisy container's
+# output is never held whole: anything longer is refused below, and a CLI cut off by the closed pipe is refused too.
+raw="$( { timeout -k 1 112 docker exec "$ID" node deploy/with-db-url.mjs node apps/api/dist/g2-run-cli.js step 2>/dev/null | head -c 4002; printf 'rc=%d' "$?"; } | tr '\000' '\001')"
 rc="${raw##*rc=}"; out="${raw%rc=*}"
 [[ -n "$out" ]] || { echo "g2-run: the CLI printed no report line (exit $rc)"; exit 1; }
 line="${out%$'\n'}"

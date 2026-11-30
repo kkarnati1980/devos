@@ -17,7 +17,8 @@ const FAKE = `#!/usr/bin/env bash
 echo "$*" >> "$FAKE_DIR/docker.log"
 case "$1" in
   ps) if [[ -n "\${FAKE_PS_RAW+x}" ]]; then printf '%b' "$FAKE_PS_RAW"; elif [[ -n "\${FAKE_PS:-}" ]]; then printf '%b\\n' "$FAKE_PS"; fi; exit "\${FAKE_PS_RC:-0}" ;;
-  exec) case "\${FAKE_NUL:-}" in
+  exec) [[ -n "\${FAKE_BIG:-}" ]] && { printf '{%*s\\n' "$FAKE_BIG" ''; exit 0; }
+        case "\${FAKE_NUL:-}" in
           end) printf '%s\\0\\n' "$FAKE_OUT" ;;
           start) printf '\\0%s\\n' "$FAKE_OUT" ;;
           mid) printf '%s\\0%s\\n' "\${FAKE_OUT:0:20}" "\${FAKE_OUT:20}" ;;
@@ -112,6 +113,27 @@ test("AT6: a listing of only container ids is accepted, and the first id is the 
     assert.match(r.log, new RegExp(`^exec .*\\b${ID}\\b`, "m"), ps);
     assert.ok(!r.log.includes(`exec ${other}`) && !new RegExp(`exec .*\\b${other}\\b`).test(r.log), ps);
   }
+});
+
+test("AT6: tool output is bounded in bytes before it is held, and too much of it fails (Codex PR291-r5)", () => {
+  // 20 MB from the CLI: refused with the fixed message, never printed, without holding it all.
+  const big = run(line(DONE), 0, { FAKE_BIG: String(20_000_000) });
+  assert.equal(big.code, 1);
+  assert.match(big.out, /^g2-run: the report line was not accepted/);
+  assert.ok(big.out.length < 200);
+  // Just over the line limit (4001 characters and a newline) is refused too.
+  assert.equal(run(line(DONE), 0, { FAKE_BIG: "4000" }).code, 1);
+  // A listing longer than 100 full-length ids (6,500 bytes) is refused before any docker exec.
+  const many = Array.from({ length: 101 }, (_, i) => i.toString(16).padStart(64, "0")).join("\\n") + "\\n";
+  const r = run(line(DONE), 0, { FAKE_PS_RAW: many });
+  assert.equal(r.code, 1);
+  assert.ok(!r.log.includes("exec "));
+  const hundred = Array.from({ length: 100 }, (_, i) => i.toString(16).padStart(64, "0")).join("\\n") + "\\n";
+  assert.equal(run(line(DONE), 0, { FAKE_PS_RAW: hundred }).code, 0, "100 ids of 64 characters (6,500 bytes) fit");
+  // Both docker calls pipe into head -c before anything holds their output.
+  const src = readFileSync(CHECK, "utf8");
+  assert.match(src, /docker ps [^\n]*2>\/dev\/null \| head -c 6501 \| tr/);
+  assert.match(src, /g2-run-cli\.js step 2>\/dev\/null \| head -c 4002;/);
 });
 
 test("AT6: a line that disagrees with its exit, its evidence, or its shape fails, and is not printed", () => {
