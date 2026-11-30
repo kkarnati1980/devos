@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseRequest, readCatalogue, effectiveLimits, sandboxPlan, sandboxEnv, egressDecision, canonicalHost, isBlockedAddress, checkImageConfig, SANDBOX_ENV, SandboxError } from "../dist/index.js";
+import { parseRequest, readCatalogue, effectiveLimits, sandboxPlan, sandboxEnv, egressDecision, canonicalHost, isBlockedAddress, checkImageConfig, SANDBOX_ENV, PROXY_ENV, SandboxError } from "../dist/index.js";
 
 const D = "a".repeat(64);
 const CAT = {
@@ -100,11 +100,12 @@ test("AT2: the sandbox carries every hardening flag and the requested limits, an
     assert.equal(argv[0], "create");
     assert.equal(flagValue(argv, "--user"), "1000:1000");
     assert.ok(argv.includes("--read-only"));
+    assert.deepEqual(all(argv, "--ipc"), ["none"], "Codex PR279-r3: no /dev/shm mount");
     assert.equal(flagValue(argv, "--cap-drop"), "ALL");
     assert.equal(flagValue(argv, "--security-opt"), "no-new-privileges");
     assert.deepEqual(all(argv, "--label"), ["io.devos.sandbox=1", `io.devos.sandbox.run=${RUN}`]);
     assert.deepEqual(all(argv, "--network"), [`devos-sb-${RUN}`], "attached to the run's internal network only at create");
-    for (const x of ["--privileged", "--cap-add", "--device", "--pid", "--ipc", "--userns", "-i", "-t", "--interactive", "--tty", "-v", "--volume", "--volumes-from", "--net", "--add-host", "--env-file"]) {
+    for (const x of ["--privileged", "--cap-add", "--device", "--pid", "--userns", "-i", "-t", "--interactive", "--tty", "-v", "--volume", "--volumes-from", "--net", "--add-host", "--env-file"]) {
       assert.ok(!argv.some((a) => a === x || a.startsWith(`${x}=`)), `${x} is never used, also not as ${x}=…`);
     }
     assert.ok(!argv.some((a) => /docker\.sock|network=host|^host$/.test(a)));
@@ -136,16 +137,25 @@ test("AT2: the sandbox carries every hardening flag and the requested limits, an
 test("AT2 (Codex PR279-r2): both images are inspected first, and an image with extra env or a volume is refused", () => {
   const p = sandboxPlan(parseRequest(START), readCatalogue(CAT), TOKEN);
   assert.deepEqual(p.preflight, [
-    ["image", "inspect", "--format", "{{json .Config}}", CAT.proxyImage],
-    ["image", "inspect", "--format", "{{json .Config}}", CAT.images.builder],
+    { container: "proxy", argv: ["image", "inspect", "--format", "{{json .Config}}", CAT.proxyImage] },
+    { container: "sandbox", argv: ["image", "inspect", "--format", "{{json .Config}}", CAT.images.builder] },
   ]);
+  // Codex PR279-r3: the names an image may set freely are exactly the -e names the plan sets on that container.
+  assert.deepEqual(all(p.steps[1], "-e").map((e) => e.split("=")[0]), [...PROXY_ENV]);
   const ok = [
     { Env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "NODE_VERSION=22.11.0", "YARN_VERSION=1.22.22", "LANG=C.UTF-8"], Volumes: null },
     { Env: null, Volumes: {} },
     {},
     { Env: ["HOME=/root", "HTTPS_PROXY=http://elsewhere:1"] }, // set by the plan's -e, which wins
   ];
-  for (const c of ok) assert.equal(code(() => checkImageConfig(JSON.stringify(c))), "ok", JSON.stringify(c));
+  for (const c of ok) assert.equal(code(() => checkImageConfig(JSON.stringify(c), "sandbox")), "ok", JSON.stringify(c));
+  // The proxy may not inherit the sandbox's names (the plan does not set them there), e.g. a route out.
+  for (const e of ["HTTPS_PROXY=http://elsewhere:1", "HTTP_PROXY=http://x:1", "NO_PROXY=*", "ANTHROPIC_BASE_URL=http://x", "PATH=/bin"]) {
+    assert.equal(code(() => checkImageConfig(JSON.stringify({ Env: [e] }), "proxy")), "bad_image", e);
+  }
+  assert.equal(code(() => checkImageConfig(JSON.stringify({ Env: ["DEVOS_EGRESS_HOSTS=evil.example", "NODE_VERSION=22.1.0"] }), "proxy")), "ok", "a name the plan sets on the proxy");
+  assert.equal(code(() => checkImageConfig(JSON.stringify({ Env: ["DEVOS_PROXY_TOKEN=x"] }), "sandbox")), "bad_image", "a proxy name on the sandbox");
+  assert.equal(code(() => checkImageConfig("{}", "other")), "bad_image");
   const refused = [
     { Env: ["AWS_SECRET_ACCESS_KEY=abc"] },
     { Env: ["GITHUB_TOKEN=ghp_x"] },
@@ -160,10 +170,10 @@ test("AT2 (Codex PR279-r2): both images are inspected first, and an image with e
     [],
     null,
   ];
-  for (const c of refused) assert.equal(code(() => checkImageConfig(JSON.stringify(c))), "bad_image", JSON.stringify(c));
-  assert.equal(code(() => checkImageConfig("not json")), "bad_image");
+  for (const c of refused) for (const k of ["proxy", "sandbox"]) assert.equal(code(() => checkImageConfig(JSON.stringify(c), k)), "bad_image", `${k} ${JSON.stringify(c)}`);
+  assert.equal(code(() => checkImageConfig("not json", "sandbox")), "bad_image");
   // The reason names no value from the image.
-  try { checkImageConfig(JSON.stringify({ Env: ["NODE_VERSION=sk-ant-TESTONLY"] })); } catch (e) { assert.ok(!e.message.includes("sk-ant"), e.message); }
+  try { checkImageConfig(JSON.stringify({ Env: ["NODE_VERSION=sk-ant-TESTONLY"] }), "sandbox"); } catch (e) { assert.ok(!e.message.includes("sk-ant"), e.message); }
 });
 
 test("AT2: a plan is refused for a bad token or a limit above the cap", () => {

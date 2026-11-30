@@ -14,6 +14,8 @@ export const KEY_RUN_ROOT = "/run/devos-sandbox/keys";
 export const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 /** Decision 6: the only env names a sandbox may carry. */
 export const SANDBOX_ENV = ["HOME", "PATH", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ANTHROPIC_BASE_URL", "DEVOS_RUN_ID"] as const;
+/** Codex PR279-r3: the only env names the proxy carries, all set by the plan's `-e`. */
+export const PROXY_ENV = ["DEVOS_RUN_ID", "DEVOS_PROXY_TOKEN", "DEVOS_EGRESS_HOSTS"] as const;
 /** The proxy's resource limits (small and fixed: it only relays). */
 const PROXY_LIMITS = { memoryMb: 256, cpus: "0.5", pids: 128 };
 
@@ -21,9 +23,10 @@ const PROXY_LIMITS = { memoryMb: 256, cpus: "0.5", pids: 128 };
  * Codex PR279-r2 (decisions 6 and 7): image config a run accepts. Docker merges an image's `ENV` into the container
  * env and makes an anonymous writable volume for each image `VOLUME`, even with `--read-only`, and no `docker create`
  * flag turns either off. So before any step the launcher inspects both pinned images (`preflight`) and `checkImageConfig`
- * refuses an image that declares any volume, or an env name outside this list. Every SANDBOX_ENV name is set by the plan
- * (`-e` wins over the image), and the few base-image names allowed besides must hold a plain version or locale value,
- * which cannot carry a credential.
+ * refuses an image that declares any volume, or an env name outside this list. The names the plan itself sets on that
+ * container (`-e` wins over the image: SANDBOX_ENV on the sandbox, PROXY_ENV on the proxy, Codex PR279-r3) may hold
+ * any value, and the few base-image names allowed besides must hold a plain version or locale value, which cannot
+ * carry a credential or a route.
  */
 export const IMAGE_ENV_VALUE: Record<string, RegExp> = {
   NODE_VERSION: /^[0-9]{1,3}(\.[0-9]{1,3}){0,3}$/,
@@ -38,7 +41,9 @@ export const IMAGE_CONFIG_FORMAT = "{{json .Config}}";
  * Checks one `docker image inspect --format '{{json .Config}}'` output (decisions 6 and 7). Throws `bad_image` with a
  * fixed reason that names no value; an unreadable output is refused too.
  */
-export function checkImageConfig(output: string): void {
+export function checkImageConfig(output: string, container: "proxy" | "sandbox"): void {
+  const overridden: readonly string[] = container === "proxy" ? PROXY_ENV : container === "sandbox" ? SANDBOX_ENV : [];
+  if (overridden.length === 0) throw new SandboxError("bad_image", "unknown container");
   const badImg = (m: string): never => { throw new SandboxError("bad_image", m); };
   let cfg: unknown;
   try { cfg = JSON.parse(output); } catch { return badImg("image config is not JSON"); }
@@ -54,7 +59,7 @@ export function checkImageConfig(output: string): void {
     const i = e.indexOf("=");
     const name = i < 0 ? e : e.slice(0, i);
     const value = i < 0 ? "" : e.slice(i + 1);
-    if ((SANDBOX_ENV as readonly string[]).includes(name)) continue;
+    if (overridden.includes(name)) continue;
     const ok = Object.prototype.hasOwnProperty.call(IMAGE_ENV_VALUE, name) ? IMAGE_ENV_VALUE[name] : undefined;
     if (!ok) badImg(`image env name ${JSON.stringify(name.slice(0, 40))} is not allowed`);
     if (!ok!.test(value)) badImg(`image env ${name} has a value that is not a plain version or locale`);
@@ -64,10 +69,10 @@ export function checkImageConfig(output: string): void {
 export interface SandboxPlan {
   names: { network: string; proxy: string; sandbox: string };
   /**
-   * Codex PR279-r2: run first, in order, before any step; the launcher passes each output to `checkImageConfig` and
-   * starts nothing (no step, no cleanup needed) unless every image passes.
+   * Codex PR279-r2: run first, in order, before any step; the launcher passes each output to `checkImageConfig` with
+   * the entry's container and starts nothing (no step, no cleanup needed) unless every image passes.
    */
-  preflight: string[][];
+  preflight: { container: "proxy" | "sandbox"; argv: string[] }[];
   /** In order: the run's internal network, the proxy (create, attach to the egress bridge, start), the sandbox (create). */
   steps: string[][];
   /** Always run, in order, after the run ends for any reason. Each step tolerates a missing object (`rm -f`, `network rm -f`); part c also ignores a non-zero exit of a cleanup step. */
@@ -75,8 +80,10 @@ export interface SandboxPlan {
 }
 
 const labels = (runId: string): string[] => ["--label", "io.devos.sandbox=1", "--label", `io.devos.sandbox.run=${runId}`];
+// Codex PR279-r3: `--ipc none` gives the container its own IPC namespace with no /dev/shm mount, so Docker's default
+// writable /dev/shm is gone and the only writable paths are /work and /tmp (decision 7).
 const hardening = (memoryMb: number, cpus: string, pids: number): string[] => [
-  "--user", "1000:1000", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+  "--user", "1000:1000", "--read-only", "--ipc", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
   "--pids-limit", String(pids), "--memory", `${memoryMb}m`, "--memory-swap", `${memoryMb}m`, "--cpus", cpus,
 ];
 
@@ -128,6 +135,7 @@ export function sandboxPlan(req: StartRequest, cat: Catalogue, token: string): S
     ],
   ];
   const cleanup = [["rm", "-f", names.sandbox], ["rm", "-f", names.proxy], ["network", "rm", "-f", names.network]];
-  const preflight = [cat.proxyImage, cat.images[req.role]].map((img) => ["image", "inspect", "--format", IMAGE_CONFIG_FORMAT, img]);
+  const inspect = (img: string): string[] => ["image", "inspect", "--format", IMAGE_CONFIG_FORMAT, img];
+  const preflight = [{ container: "proxy" as const, argv: inspect(cat.proxyImage) }, { container: "sandbox" as const, argv: inspect(cat.images[req.role]) }];
   return { names, preflight, steps, cleanup };
 }
