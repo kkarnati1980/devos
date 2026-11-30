@@ -11,11 +11,12 @@ export interface Challenge { sha: string; items: ChallengeItem[] }
 export const MODULE_ID = /^SM-(0[1-9]|1[0-8]|C[1-3])$/;
 /**
  * Requirement ids are a token shape, not a scheme (decision 4; Codex PR284-r2, PR284-r3): an upper-case letter, then
- * upper-case letters/digits in segments joined by `-` or `.`, at most 64 characters. That covers every id M2.1/M2.2
+ * upper-case letters/digits in segments joined by `-` or `.`, of any length (Codex PR284-r4: M2.1 allows any number of
+ * digits; the input is bounded by `MAX_REQUIREMENTS` and 20 ids per item, and the pattern is linear). That covers every id M2.1/M2.2
  * produce (`FR-12`, `FR12`, `NFR-3.1`, `FR-1234567`, `FR-1.2.3.4.5.6.7`, `FR-A001`) and the repository's own
  * (`DV-FR-006`). Which ids exist is decided by the project's list, never by this pattern. M3.3 uses the same shape.
  */
-export const REQUIREMENT_ID = /^(?=.{1,64}$)[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
+export const REQUIREMENT_ID = /^[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
 const NEEDS_REQUIREMENT: readonly ChallengeVerdict[] = ["add", "raise_level"];
 
 /** At most this many project requirements are passed in (a bound on input, ADR-0011). */

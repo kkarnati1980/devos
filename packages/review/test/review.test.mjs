@@ -59,12 +59,15 @@ test("AT2: a verdict counts only for its own head", () => {
 test("AT3: parseChallenge accepts the five verdicts and refuses the floor, unknown or duplicate modules and bad ids", () => {
   const item = (module, verdict, ids = ["FR-1"]) => ({ module, verdict, reason: "A pasted link needs SSRF handling.", requirement_ids: ids });
   const ok = { sha: H, items: [item("SM-15", "add"), item("SM-16", "agree", []), item("SM-17", "drop", []), item("SM-03", "raise_level"), item("SM-C1", "lower_level", [])] };
-  const REQS = ["FR-1", "FR-2", "FR-A001", "NFR-3.1", "FR12", "FR-M002", "FR-1234567", "FR-1.2.3.4.5.6.7", "DV-FR-006"];
+  const REQS = ["FR-1", "FR-2", "FR-A001", "NFR-3.1", "FR12", "FR-M002", "FR-1234567", "FR-1.2.3.4.5.6.7", "DV-FR-006", `FR-${"1".repeat(62)}`, `FR-${"9".repeat(500)}`];
   // Codex PR284-r2: the ids M2.2 assigns and dotted spec ids are valid, both in the list and in an item.
   assert.equal(parseChallenge({ sha: H, items: [item("SM-15", "add", ["FR-A001", "NFR-3.1"])] }, H, REQS).items.length, 1);
   // Codex PR284-r3: an upstream id with long or many numeric parts neither breaks the list nor the challenge.
   assert.equal(parseChallenge({ sha: H, items: [item("SM-15", "add", ["FR-1234567", "FR-1.2.3.4.5.6.7", "DV-FR-006"])] }, H, REQS).items.length, 1);
-  for (const r of ["FR-", "FR--1", "FR 1", "FR-1.", "F".repeat(65)]) assert.equal(code(() => parseChallenge({ sha: H, items: [] }, H, [r])), "bad_input", r);
+  // Codex PR284-r4: a long upstream id in the list neither breaks a challenge that does not use it nor one that does.
+  assert.equal(parseChallenge({ sha: H, items: [] }, H, REQS).items.length, 0);
+  assert.equal(parseChallenge({ sha: H, items: [item("SM-15", "add", [`FR-${"1".repeat(62)}`])] }, H, REQS).items.length, 1);
+  for (const r of ["FR-", "FR--1", "FR 1", "FR-1.", "fr-1"]) assert.equal(code(() => parseChallenge({ sha: H, items: [] }, H, [r])), "bad_input", r);
   assert.deepEqual(parseChallenge(ok, H, REQS), ok);
   assert.deepEqual(parseChallenge(JSON.stringify({ sha: H, items: [] }), H, REQS), { sha: H, items: [] });
   // Codex PR284-r1: a well-formed id the project does not have is refused.
