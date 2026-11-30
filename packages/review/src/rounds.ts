@@ -131,11 +131,28 @@ function readHistory(v: unknown): ReviewHistory {
 
 /**
  * The per-finding outcome of the history's tie-break (design note): counts, and the dismissed ids as settled. It parses
- * the history itself, so a caller never hands it unchecked values; `null` when the history has no tie-break.
+ * the history itself, so a caller never hands it unchecked values; `null` unless that tie-break decides the step (the
+ * same rule as `nextStep`), so settled findings never reach the review of another head or window.
  */
 export function tieBreakOutcome(input: unknown): TieBreakOutcome | null {
   const h = parseHistory(input);
-  return h.tieBreak ? outcomeOf(h.rounds[h.tieBreak.round] as Round, h.tieBreak) : null;
+  const tb = deciding(h);
+  return tb ? outcomeOf(h.rounds[tb.round] as Round, tb) : null;
+}
+
+/** Index of the last PASS round, or -1. */
+const lastPassOf = (rounds: Round[]): number => rounds.map((r) => r.verdict).lastIndexOf("PASS");
+
+/**
+ * The tie-break that decides the step, or null: in the window (after the last PASS), on the newest round that is not an
+ * error (an error round never ran, decision 8, so a failed re-review keeps its say), and that round on the current head.
+ */
+function deciding(h: ReviewHistory): TieBreak | null {
+  const tb = h.tieBreak ?? null;
+  if (tb === null || tb.round <= lastPassOf(h.rounds)) return null;
+  let newest = h.rounds.length - 1;
+  while (newest >= 0 && (h.rounds[newest] as Round).verdict === "error") newest--;
+  return tb.round === newest && (h.rounds[newest] as Round).sha === h.head ? tb : null;
 }
 
 function outcomeOf(round: Round, tb: TieBreak): TieBreakOutcome {
@@ -170,14 +187,10 @@ export function nextStep(input: unknown): NextStep {
   const onHead = rounds.filter((r) => r.sha === h.head);
   const last = onHead.at(-1);
   if (last?.verdict === "PASS") return h.ci !== null && h.ci.sha === h.head && h.ci.green ? "merge-ready" : "wait-ci";
-  const lastPass = rounds.map((r) => r.verdict).lastIndexOf("PASS");
+  const lastPass = lastPassOf(rounds);
   const tb = h.tieBreak && h.tieBreak.round > lastPass ? h.tieBreak : null;
-  // Pre-review: an error round never ran (decision 8), so the newest round here is the newest one that is not an error;
-  // a review of the same head after an all-dismissed tie-break that errors leaves the tie-break deciding.
-  let newest = rounds.length - 1;
-  while (newest >= 0 && (rounds[newest] as Round).verdict === "error") newest--;
-  const deciding = tb !== null && tb.round === newest && (rounds[newest] as Round).sha === h.head ? tb : null;
-  const outcome = deciding ? outcomeOf(rounds[newest] as Round, deciding) : null;
+  const decider = deciding(h);
+  const outcome = decider ? outcomeOf(rounds[decider.round] as Round, decider) : null;
   if (outcome && outcome.stillDisputed > 0) return "kk-card";
   const window = rounds.slice(lastPass + 1).filter((r) => r.verdict === "CHANGES_REQUESTED");
   if (window.length >= ROUNDS_WITHOUT_PASS_LIMIT) return "split";

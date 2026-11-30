@@ -51,6 +51,8 @@ test("AT4: after a tie-break on the current head, the per-finding outcome decide
   assert.equal(nextStep(hist(H, [...rounds, err], { tieBreak: { round: 1, rulings: [{ finding: "f1", outcome: "dismissed" }, { finding: "f2", outcome: "dismissed" }] } })), "review");
   assert.deepEqual(tieBreakOutcome(hist(H, rounds, { tieBreak: { round: 1, rulings: [{ finding: "f1", outcome: "dismissed" }, { finding: "f2", outcome: "upheld", builder: "fixing" }] } })), { upheld: 1, dismissed: 1, stillDisputed: 0, accepted: 0, settled: ["f1"] });
   assert.equal(tieBreakOutcome(hist(H, rounds)), null);
+  // Pre-review r2: a tie-break that no longer decides (the head moved) gives no outcome, so nothing is settled.
+  assert.equal(tieBreakOutcome(hist(H3, rounds, { tieBreak: { round: 1, rulings: [{ finding: "f1", outcome: "dismissed" }, { finding: "f2", outcome: "dismissed" }] } })), null);
   // A KK card beats the 5-round split.
   const four = ["1", "2", "3", "4"].map((c) => cr(c.repeat(40), "accepted"));
   assert.equal(nextStep(hist(H, [...four, cr(H, "disputed")], { tieBreak: { round: 4, rulings: [{ finding: "f1", outcome: "upheld", builder: "disputing" }] } })), "kk-card");
