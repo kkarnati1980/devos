@@ -3,6 +3,7 @@
 // envelope whose markers carry a per-call random code. The data is never rewritten (Codex PR281-r2): the envelope cannot be
 // forged because the code is chosen so that it occurs in neither body, and only lines carrying the code are markers.
 import { randomBytes } from "node:crypto";
+import { types } from "node:util";
 import { MODULE_ID } from "./challenge.js";
 import { ReviewError } from "./errors.js";
 import { SHA } from "./verdict.js";
@@ -56,14 +57,52 @@ const envelope = (label: string, code: string, body: string): string => [
 const randomCode = (): string => randomBytes(8).toString("hex");
 
 /** `nextCode` is for tests only; production calls draw 16 random hex characters, again if the data happens to hold them. */
-export function buildReviewPrompt(input: ReviewInput, nextCode: () => string = randomCode): string {
+const INPUT_KEYS = ["head", "contractPath", "contract", "selected", "diff", "guidelines"] as const;
+const MAX_SELECTED = 21;
+
+/**
+ * One read per input value (M3.3 design note of the same name, the PR289 class): the input's own data properties are
+ * read once, and `selected` is copied by index from own data descriptors (a hole or an accessor is refused, never read as
+ * `undefined` and never skipped); a Proxy anywhere is refused. Every check and the prompt read only this copy.
+ */
+function readInput(v: unknown): ReviewInput {
   const bad = (m: string): never => { throw new ReviewError("bad_input", m); };
-  if (typeof input?.head !== "string" || !SHA.test(input.head)) return bad("head is not a 40-hex sha");
+  try {
+    if (typeof v !== "object" || v === null || Array.isArray(v) || types.isProxy(v)) return bad("input is not a plain object");
+    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    for (const k of INPUT_KEYS) {
+      const d = Object.getOwnPropertyDescriptor(v, k);
+      if (d !== undefined && !("value" in d)) return bad("input has an accessor property");
+      out[k] = d?.value as unknown;
+    }
+    const sel = out.selected;
+    if (!Array.isArray(sel) || types.isProxy(sel)) return bad("selected holds an id that is not a selectable module");
+    const ld = Object.getOwnPropertyDescriptor(sel, "length");
+    const len = ld !== undefined && "value" in ld ? (ld.value as unknown) : undefined;
+    if (typeof len !== "number" || !Number.isInteger(len) || len > MAX_SELECTED) return bad("selected holds an id that is not a selectable module");
+    const copy: unknown[] = [];
+    for (let i = 0; i < len; i++) {
+      const d = Object.getOwnPropertyDescriptor(sel, i);
+      if (d === undefined || !("value" in d)) return bad("selected holds an id that is not a selectable module");
+      copy.push(d.value);
+    }
+    out.selected = copy;
+    return out as unknown as ReviewInput;
+  } catch (e) {
+    if (e instanceof ReviewError) throw e;
+    return bad("input could not be read");
+  }
+}
+
+export function buildReviewPrompt(raw: ReviewInput, nextCode: () => string = randomCode): string {
+  const bad = (m: string): never => { throw new ReviewError("bad_input", m); };
+  const input = readInput(raw);
+  if (typeof input.head !== "string" || !SHA.test(input.head)) return bad("head is not a 40-hex sha");
   if (typeof input.contractPath !== "string" || !CONTRACT_PATH.test(input.contractPath)) return bad("contract path is not docs/modules/<id>.md");
   if (typeof input.contract !== "string" || input.contract.trim() === "" || input.contract.length > MAX_INPUT.contract) return bad("contract is empty or too long");
   if (typeof input.diff !== "string" || input.diff.trim() === "" || input.diff.length > MAX_INPUT.diff) return bad("diff is empty, not text or too long");
   if (typeof input.guidelines !== "string" || !input.guidelines.startsWith(`${HEADING}\n`) || input.guidelines.length > MAX_GUIDELINES) return bad("guidelines are not the Review guidelines section");
-  if (!Array.isArray(input.selected) || ![...input.selected].every((m) => typeof m === "string" && MODULE_ID.test(m))) return bad("selected holds an id that is not a selectable module");
+  if (!Array.isArray(input.selected) || !input.selected.every((m) => typeof m === "string" && MODULE_ID.test(m))) return bad("selected holds an id that is not a selectable module");
   let code = "";
   for (let i = 0; i < CODE_TRIES && code === ""; i += 1) {
     const c = nextCode();

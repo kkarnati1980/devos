@@ -150,6 +150,21 @@ test("AT5: the prompt carries the contract, the floor and exactly the selected i
   assert.equal(code(() => buildReviewPrompt(input, fixed("short"))), "bad_input");
 });
 
+test("AT5 (one read per input value, the PR289 class): getters and proxies in the prompt input are refused", () => {
+  const base = { head: H, contractPath: "docs/modules/M9.1.md", contract: "# M9.1 contract", selected: ["SM-15"], diff: "diff --git a/x b/x\n+ok", guidelines: GUIDE };
+  let n = 0;
+  const flip = { ...base, get diff() { return n++ === 0 ? "diff --git a/x b/x\n+ok" : ""; } };
+  assert.equal(code(() => buildReviewPrompt(flip)), "bad_input");
+  const sel = ["SM-15"];
+  Object.defineProperty(sel, 0, { get: () => "SM-15", enumerable: true });
+  assert.equal(code(() => buildReviewPrompt({ ...base, selected: sel })), "bad_input");
+  const iter = ["SM-15"];
+  iter[Symbol.iterator] = function* () { yield "SM-17"; };
+  assert.ok(buildReviewPrompt({ ...base, selected: iter }).includes("selected build-standard modules: SM-15."), "the iterator is never used");
+  assert.equal(code(() => buildReviewPrompt(new Proxy(base, {}))), "bad_input");
+  assert.equal(code(() => buildReviewPrompt({ ...base, selected: new Proxy(["SM-15", "SM-16"], { get: (o, k) => (k === "length" ? 1 : Reflect.get(o, k)) }) })), "bad_input");
+});
+
 test("AT6: no secret from the caller's environment reaches a prompt", () => {
   try {
     const p = buildReviewPrompt({ head: H, contractPath: "docs/modules/M9.1.md", contract: "c", selected: ["SM-01"], diff: "d", guidelines: GUIDE });
