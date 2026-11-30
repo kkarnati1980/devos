@@ -10,7 +10,8 @@ export interface ReviewInput { head: string; contractPath: string; contract: str
 const CONTRACT_PATH = /^docs\/modules\/[A-Za-z0-9._-]{1,80}\.md$/;
 /** Inputs larger than this are refused, not cut (a cut diff could hide the change). */
 export const MAX_INPUT = { contract: 200_000, diff: 2_000_000 } as const;
-const MARKER = /(BEGIN|END)\s+REVIEW\s+DATA/gi;
+// Pre-review: zero-width and separator variants too (only the coded lines are real; this is hardening).
+const MARKER = /(BEGIN|END)[\s_\-\u200b-\u200d\u2060\ufeff]*REVIEW[\s_\-\u200b-\u200d\u2060\ufeff]*DATA/gi;
 
 const envelope = (label: string, code: string, body: string): string => [
   `BEGIN REVIEW DATA ${code} ${label}`,
@@ -25,7 +26,7 @@ export function buildReviewPrompt(input: ReviewInput, code: string = randomBytes
   if (typeof input?.head !== "string" || !SHA.test(input.head)) return bad("head is not a 40-hex sha");
   if (typeof input.contractPath !== "string" || !CONTRACT_PATH.test(input.contractPath)) return bad("contract path is not docs/modules/<id>.md");
   if (typeof input.contract !== "string" || input.contract.trim() === "" || input.contract.length > MAX_INPUT.contract) return bad("contract is empty or too long");
-  if (typeof input.diff !== "string" || input.diff.length > MAX_INPUT.diff) return bad("diff is not text or too long");
+  if (typeof input.diff !== "string" || input.diff.trim() === "" || input.diff.length > MAX_INPUT.diff) return bad("diff is empty, not text or too long");
   if (!Array.isArray(input.selected) || !input.selected.every((m) => typeof m === "string" && MODULE_ID.test(m))) return bad("selected holds an id that is not a selectable module");
   const selected = [...new Set(input.selected)].sort();
   return [
