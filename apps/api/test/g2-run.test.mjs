@@ -14,6 +14,7 @@ function memStore() {
   const store = {
     s,
     // Serialises like the advisory lock: each holder runs after the previous one has finished.
+    room: () => true,
     exclusive(fn) { const run = lock.then(fn); lock = run.catch(() => {}); return run; },
     async rows() {
       if (!s.project) return { project: null, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
@@ -77,20 +78,29 @@ test("AT1 (Codex PR278-r3): overlapping steps are serialised by the run's lock: 
 });
 
 test("AT1 (Codex PR278-r4): no store call starts unless it can finish before the run's lock is released", async () => {
-  const t = 40; // per-call timeout (ms); the lock transaction lives 10x that
+  const t = 40; // per-call timeout (ms); the lock transaction lives 12x that
   const calls = [];
   const db = {
     async $transaction(fn, o) {
       calls.push(o);
-      return fn({ $queryRaw: async (strings) => { if (strings.join("").includes("pg_advisory_xact_lock")) await new Promise((r) => setTimeout(r, 9 * t)); return [{}]; } });
+      return fn({ $queryRaw: async (strings) => { if (strings.join("").includes("pg_advisory_xact_lock")) await new Promise((r) => setTimeout(r, 11 * t)); return [{}]; } });
     },
   };
   const store = new PrismaG2Store(db, async () => ({ id: "x" }), t);
-  // The lock wait used 9 of the 10 per-call timeouts, so a call bounded by 2 of them would outlive the lock: refused.
+  // The lock wait used 11 of the 12 per-call timeouts, so a call bounded by 2 of them would outlive the lock: refused.
   await assert.rejects(store.exclusive(() => store.rows()), /g2-run-error/);
-  assert.deepEqual(calls, [{ timeout: 10 * t, maxWait: t }], "only the lock transaction started; rows() never opened one");
+  assert.deepEqual(calls, [{ timeout: 12 * t, maxWait: t }], "only the lock transaction started; rows() never opened one");
   // After the lock is released, the store is unguarded again (a later exclusive gets its own deadline).
   assert.equal(store.deadline, null);
+});
+
+test("AT1 (pre-review): a step that cannot fit the seed, both raises and the final read writes nothing", async () => {
+  const st = memStore();
+  st.room = (n) => n < 4;
+  assert.deepEqual(await g2Step(st, ON), { phase: "not-seeded", code: "g2-run-busy", exit: 3 });
+  assert.deepEqual([st.s.seeds, st.s.raises], [0, 0]);
+  st.room = () => true;
+  assert.equal((await g2Step(st, ON)).phase, "waiting-cards", "a later step seeds");
 });
 
 test("AT1: with the mirror off or the slug not listed, step creates nothing and reports g2-run-off", async () => {
@@ -126,24 +136,34 @@ test("AT1 (Codex PR278-r1): cards are raised only right after the run's own seed
   assert.deepEqual([done.s.seeds, done.s.raises], [1, 2]);
 });
 
+/** AT2 (design note): every report's phase equals g2Phase of the line's own evidence. */
+async function rep(st) {
+  const r = g2Report(await st.rows());
+  if (r.stage !== undefined) {
+    const { phase, code, exit, projectId, ...evidence } = r;
+    assert.deepEqual(g2Phase(evidence), { phase, code, exit }, `recomputed ${code}`);
+  }
+  return r;
+}
+
 test("AT2: the phase follows the stored rows through to done", async () => {
   const st = memStore();
-  assert.deepEqual(g2Report(await st.rows()), { phase: "not-seeded", code: "not-seeded", exit: 3 });
+  assert.deepEqual((await rep(st)), { phase: "not-seeded", code: "not-seeded", exit: 3 });
   await g2Step(st, ON);
-  assert.equal(g2Report(await st.rows()).phase, "waiting-cards");
+  assert.equal((await rep(st)).phase, "waiting-cards");
   decide(st, G2_APPROVE, "approved");
-  assert.equal(g2Report(await st.rows()).phase, "waiting-cards", "one card still pending");
+  assert.equal((await rep(st)).phase, "waiting-cards", "one card still pending");
   decide(st, G2_REJECT, "rejected");
-  let r = g2Report(await st.rows());
+  let r = (await rep(st));
   assert.deepEqual([r.phase, r.cards, r.tasks], ["waiting-linear", { [G2_APPROVE]: "approved", [G2_REJECT]: "rejected" }, { [G2_APPROVE]: "ready", [G2_REJECT]: "blocked" }]);
   st.s.linear = { projectRows: 1, active: 3 };
-  assert.equal(g2Report(await st.rows()).phase, "waiting-purge");
+  assert.equal((await rep(st)).phase, "waiting-purge");
   st.s.project.stage = "archived";
   st.s.linear.active = 0;
-  assert.equal(g2Report(await st.rows()).phase, "waiting-purge");
+  assert.equal((await rep(st)).phase, "waiting-purge");
   st.s.project.stage = "purged";
   st.s.lastScan = { hits: 0, errors: 0 };
-  r = g2Report(await st.rows());
+  r = (await rep(st));
   assert.deepEqual([r.phase, r.code, r.exit, r.linearProjectRows, r.linearActive, r.scanHits, r.scanErrors], ["done", "pass", 0, 1, 0, 0, 0]);
 });
 
@@ -152,10 +172,10 @@ test("AT2: a project archived before Linear mirrored it waits, named, and fails 
   await g2Step(st, ON);
   decide(st, G2_APPROVE, "approved"); decide(st, G2_REJECT, "rejected");
   st.s.project.stage = "archived";
-  assert.deepEqual([g2Report(await st.rows()).phase, g2Report(await st.rows()).code], ["waiting-linear", "archived-before-linear"]);
+  assert.deepEqual([(await rep(st)).phase, (await rep(st)).code], ["waiting-linear", "archived-before-linear"]);
   st.s.project.stage = "purged";
   st.s.lastScan = { hits: 0, errors: 0 };
-  assert.equal(g2Report(await st.rows()).code, "fail-linear-never-created");
+  assert.equal((await rep(st)).code, "fail-linear-never-created");
 });
 
 test("AT3: contradictions are fail-*, never done", async () => {
@@ -228,11 +248,11 @@ test("AT4: the CLI prints fixed codes, ids and counts only; errors are reduced t
   }
   assert.ok(!text.includes(KEY));
   assert.deepEqual(Object.keys(r.out).sort(), ["cards", "code", "command", "exit", "linearActive", "linearProjectRows", "owned", "phase", "projectId", "stage", "tasks"]);
-  const boom = await g2Cli(["report"], async () => ({ exclusive: (fn) => fn(), rows: async () => { throw new Error(`connect failed password=${KEY}`); } }), env);
+  const boom = await g2Cli(["report"], async () => ({ room: () => true, exclusive: (fn) => fn(), rows: async () => { throw new Error(`connect failed password=${KEY}`); } }), env);
   assert.deepEqual(boom, { code: 1, out: { command: "report", error: "g2-run-error" } });
-  const fixed = await g2Cli(["step"], async () => ({ exclusive: (fn) => fn(), rows: async () => { throw new Error("g2-run-seed-failed"); } }), env);
+  const fixed = await g2Cli(["step"], async () => ({ room: () => true, exclusive: (fn) => fn(), rows: async () => { throw new Error("g2-run-seed-failed"); } }), env);
   assert.deepEqual(fixed.out, { command: "step", error: "g2-run-seed-failed" });
-  const near = await g2Cli(["step"], async () => ({ exclusive: (fn) => fn(), rows: async () => { throw new Error("g2-run-connect-refused-hunter2"); } }), env);
+  const near = await g2Cli(["step"], async () => ({ room: () => true, exclusive: (fn) => fn(), rows: async () => { throw new Error("g2-run-connect-refused-hunter2"); } }), env);
   assert.deepEqual(near.out, { command: "step", error: "g2-run-error" }, "only the fixed list, not the prefix");
   assert.deepEqual(await g2Cli(["seed"], async () => st, env), { code: 2, out: { error: "usage", usage: "g2-run-cli.js report|step" } });
   assert.equal(parseG2Command(["report", "x"]), null);

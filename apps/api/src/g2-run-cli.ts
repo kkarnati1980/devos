@@ -38,7 +38,8 @@ export async function g2Cli(argv: string[], store: () => Promise<G2Store>, env: 
 }
 
 async function main(env: NodeJS.ProcessEnv): Promise<G2CliResult> {
-  const timeoutMs = 10_000;
+  // 8 s per call: the run lock lives 12× that (96 s) plus an 8 s connection wait, under the check's 115 s exec timeout.
+  const timeoutMs = 8_000;
   const argv = process.argv.slice(2);
   const cmd = parseG2Command(argv);
   if (!cmd) return { code: 2, out: { error: "usage", usage: G2_USAGE } };

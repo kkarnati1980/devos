@@ -51,6 +51,8 @@ export interface G2Store {
   seedProject(): Promise<{ projectId: string; created: boolean; tasks: Record<G2Action, string> }>;
   /** Raises one card blocking `taskId` (M2.3 `raiseCard`: validated, audited, KK notified). */
   raiseCard(projectId: string, action: G2Action, taskId: string): Promise<string>;
+  /** Pre-review: true while `calls` more bounded store calls can still finish before the run's lock is released. */
+  room(calls: number): boolean;
 }
 
 export type G2Exit = 0 | 1 | 3;
@@ -154,6 +156,9 @@ export function g2Step(store: G2Store, env: NodeJS.ProcessEnv): Promise<G2Report
     const rows = await store.rows();
     if (rows.project) return g2Report(rows);
     if (!g2SeedAllowed(env)) return { phase: "not-seeded", code: "g2-run-off", exit: 3 };
+    // Pre-review: the seed, both raises and the final read must all fit, or nothing is written and a later step seeds
+    // (a seed whose second card could not be raised would leave the run at fail-cards-missing for good).
+    if (!store.room(4)) return { phase: "not-seeded", code: "g2-run-busy", exit: 3 };
     const seeded = await store.seedProject();
     if (seeded.created) for (const a of ACTIONS) await store.raiseCard(seeded.projectId, a, seeded.tasks[a]);
     return g2Report(await store.rows());
@@ -190,14 +195,14 @@ export class PrismaG2Store implements G2Store {
    * Codex PR278-r3/r4: the lock lives in its own transaction, held while `fn` runs its reads and writes on other
    * connections (the transaction holds no row locks, so it blocks nothing but another holder of this lock).
    * Bounds (ADR-0011): the lock wait is cut at one per-call timeout (`statement_timeout` on the lock statement), and the
-   * transaction lives 10× the per-call timeout. Every store call is itself bounded by two per-call timeouts (the wait for
+   * transaction lives 12× the per-call timeout, so after the lock wait the four calls of a seeding step still fit. Every store call is itself bounded by two per-call timeouts (the wait for
    * a connection, `maxWait`, plus its transaction `timeout`), and starts only while at least that much, plus a slack for
    * BEGIN and COMMIT (up to 1 s), is left before
    * the transaction's end (`guard`), so no call of `fn` can
    * still be running when the lock is released, however long the lock wait was.
    */
   exclusive<T>(fn: () => Promise<T>): Promise<T> {
-    const life = this.timeoutMs * 10;
+    const life = this.timeoutMs * 12;
     // Taken before the transaction starts, so it is never later than Prisma's own expiry (pre-review r5).
     const end = Date.now() + life;
     return this.db.$transaction(async (t: any) => {
@@ -214,7 +219,11 @@ export class PrismaG2Store implements G2Store {
 
   /** Refuses to start a call that could outlive the lock (Codex PR278-r4); the step then fails with g2-run-error. */
   private guard(): void {
-    if (this.deadline !== null && Date.now() + 2 * this.timeoutMs + Math.min(1000, this.timeoutMs) > this.deadline) throw new Error("g2-run-error");
+    if (!this.room(1)) throw new Error("g2-run-error");
+  }
+
+  room(calls: number): boolean {
+    return this.deadline === null || Date.now() + calls * (2 * this.timeoutMs + Math.min(1000, this.timeoutMs)) <= this.deadline;
   }
 
   /** Codex PR278-r2: one snapshot (repeatable read), so a card and its task are never read across KK's answer. */
