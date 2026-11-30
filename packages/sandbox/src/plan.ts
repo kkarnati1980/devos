@@ -2,7 +2,7 @@
 // built from the validated request and the catalogue. The launcher (part c) runs them in order and always runs
 // `cleanup`, whatever happened.
 import { SandboxError } from "./errors.js";
-import { effectiveLimits, type Catalogue, type StartRequest } from "./schema.js";
+import { effectiveLimits, parseRequest, readCatalogue, type Catalogue, type StartRequest } from "./schema.js";
 
 export const EGRESS_BRIDGE = "devos-sb-egress";
 export const PROXY_ALIAS = "egress";
@@ -19,7 +19,7 @@ export interface SandboxPlan {
   names: { network: string; proxy: string; sandbox: string };
   /** In order: the run's internal network, the proxy (create, attach to the egress bridge, start), the sandbox (create). */
   steps: string[][];
-  /** Always run, in order, after the run ends for any reason. Each step tolerates a missing object. */
+  /** Always run, in order, after the run ends for any reason. Each step tolerates a missing object (`rm -f`, `network rm -f`); part c also ignores a non-zero exit of a cleanup step. */
   cleanup: string[][];
 }
 
@@ -46,6 +46,12 @@ export function sandboxEnv(runId: string, token: string): Record<(typeof SANDBOX
 
 export function sandboxPlan(req: StartRequest, cat: Catalogue, token: string): SandboxPlan {
   if (typeof token !== "string" || !TOKEN.test(token)) throw new SandboxError("bad_plan", "the proxy token must be 32 bytes of base64url");
+  // Pre-review: the types are compile-time only, so the request and the catalogue are re-validated at the argv boundary
+  // (a raw or merged object from the caller never reaches a --mount string or a name).
+  const parsed = parseRequest(req);
+  if (parsed.op !== "start") throw new SandboxError("bad_plan", "only a start request has a plan");
+  req = parsed;
+  cat = readCatalogue(cat);
   const lim = effectiveLimits(req, cat);
   const id = req.runId;
   const names = { network: `devos-sb-${id}`, proxy: `devos-sb-${id}-egress`, sandbox: `devos-sb-${id}-run` };
@@ -70,6 +76,6 @@ export function sandboxPlan(req: StartRequest, cat: Catalogue, token: string): S
       cat.images[req.role],
     ],
   ];
-  const cleanup = [["rm", "-f", names.sandbox], ["rm", "-f", names.proxy], ["network", "rm", names.network]];
+  const cleanup = [["rm", "-f", names.sandbox], ["rm", "-f", names.proxy], ["network", "rm", "-f", names.network]];
   return { names, steps, cleanup };
 }

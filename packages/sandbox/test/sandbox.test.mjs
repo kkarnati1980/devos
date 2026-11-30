@@ -1,7 +1,10 @@
 // M3.1-a (docs/modules/M3.1.md): request schema, catalogue, Docker argv plan, env allow-list, egress decision (AT1–AT4).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseRequest, readCatalogue, effectiveLimits, sandboxPlan, sandboxEnv, egressDecision, isBlockedAddress, SANDBOX_ENV, SandboxError } from "../dist/index.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { parseRequest, readCatalogue, effectiveLimits, sandboxPlan, sandboxEnv, egressDecision, canonicalHost, isBlockedAddress, SANDBOX_ENV, SandboxError } from "../dist/index.js";
 
 const D = "a".repeat(64);
 const CAT = {
@@ -87,7 +90,7 @@ test("AT2: the sandbox carries every hardening flag and the requested limits, an
     assert.deepEqual(all(argv, "--label"), ["io.devos.sandbox=1", `io.devos.sandbox.run=${RUN}`]);
     assert.deepEqual(all(argv, "--network"), [`devos-sb-${RUN}`], "attached to the run's internal network only at create");
     for (const x of ["--privileged", "--cap-add", "--device", "--pid", "--ipc", "--userns", "-i", "-t", "--interactive", "--tty", "-v", "--volume", "--volumes-from", "--net", "--add-host", "--env-file"]) {
-      assert.ok(!argv.includes(x), `${x} is never used`);
+      assert.ok(!argv.some((a) => a === x || a.startsWith(`${x}=`)), `${x} is never used, also not as ${x}=…`);
     }
     assert.ok(!argv.some((a) => /docker\.sock|network=host|^host$/.test(a)));
   }
@@ -100,12 +103,13 @@ test("AT2: the sandbox carries every hardening flag and the requested limits, an
   assert.equal(proxy.at(-1), CAT.proxyImage);
   assert.deepEqual(connect, ["network", "connect", "devos-sb-egress", `devos-sb-${RUN}-egress`], "only the proxy joins the egress bridge");
   assert.deepEqual(start, ["start", `devos-sb-${RUN}-egress`]);
-  assert.deepEqual(p.cleanup, [["rm", "-f", `devos-sb-${RUN}-run`], ["rm", "-f", `devos-sb-${RUN}-egress`], ["network", "rm", `devos-sb-${RUN}`]]);
+  assert.deepEqual(p.cleanup, [["rm", "-f", `devos-sb-${RUN}-run`], ["rm", "-f", `devos-sb-${RUN}-egress`], ["network", "rm", "-f", `devos-sb-${RUN}`]]);
   // The env: exactly the decision-6 names; the token only inside the two proxy URLs and the model base URL.
   const env = all(sb, "-e");
   assert.deepEqual(env.map((e) => e.split("=")[0]), [...SANDBOX_ENV]);
   const withToken = env.filter((e) => e.includes(TOKEN)).map((e) => e.split("=")[0]);
   assert.deepEqual(withToken, ["HTTPS_PROXY", "HTTP_PROXY", "ANTHROPIC_BASE_URL"]);
+  assert.deepEqual(sb.filter((a) => a.includes(TOKEN)).map((e) => e.split("=")[0]), ["HTTPS_PROXY", "HTTP_PROXY", "ANTHROPIC_BASE_URL"], "no other sandbox argv element holds the token");
   assert.equal(sandboxEnv(RUN, TOKEN).ANTHROPIC_BASE_URL, `http://egress:8080/anthropic/${TOKEN}`);
   assert.equal(sandboxEnv(RUN, TOKEN).HTTPS_PROXY, `http://run:${TOKEN}@egress:3128`);
   // Each role gets its own image and host list.
@@ -118,6 +122,13 @@ test("AT2: a plan is refused for a bad token or a limit above the cap", () => {
   const cat = readCatalogue(CAT);
   for (const tk of ["", "short", `${"t".repeat(42)}=`, "t".repeat(44), null]) assert.equal(code(() => sandboxPlan(parseRequest(START), cat, tk)), "bad_plan");
   assert.equal(code(() => sandboxPlan(parseRequest({ ...START, limits: { cpus: 4 } }), cat, TOKEN)), "bad_request");
+  // Pre-review: the plan re-validates its inputs, so a raw object never reaches the --mount string or a name.
+  for (const raw of [{ ...START, worktree: "../../etc" }, { ...START, worktree: "x,readonly=false" }, { ...START, runId: "x --privileged" }, { op: "list" }]) {
+    assert.notEqual(code(() => sandboxPlan(raw, cat, TOKEN)), "ok", JSON.stringify(raw));
+  }
+  for (const rawCat of [{ ...CAT, worktreeRoot: "/srv/../root" }, { ...CAT, images: { ...CAT.images, builder: "--privileged" } }]) {
+    assert.equal(code(() => sandboxPlan(parseRequest(START), rawCat, TOKEN)), "bad_catalogue");
+  }
 });
 
 test("AT3: egressDecision allows only an exact listed host on 443 with public addresses", () => {
@@ -144,27 +155,37 @@ test("AT3: egressDecision allows only an exact listed host on 443 with public ad
     assert.deepEqual(egressDecision("registry.npmjs.org", 443, allow, [ip]), { allow: false, reason: "internal-address" }, ip);
     assert.deepEqual(egressDecision("registry.npmjs.org", 443, allow, ["104.16.1.34", ip]), { allow: false, reason: "internal-address" }, `mixed ${ip}`);
   }
+  // Pre-review: no non-ASCII letter folds into a listed name (U+212A KELVIN SIGN lower-cases to "k").
+  assert.deepEqual(egressDecision("\u212Aeys.example.org", 443, ["keys.example.org"], ["104.16.1.34"]), { allow: false, reason: "not-listed" });
+  assert.deepEqual(egressDecision("registry.npmjs.org\u0000", 443, allow, ["104.16.1.34"]), { allow: false, reason: "not-listed" });
+  assert.deepEqual(egressDecision("104.16.1.34.", 443, ["104.16.1.34"], ["104.16.1.34"]), { allow: false, reason: "ip-literal" });
+  assert.equal(canonicalHost("Registry.NPMJS.org."), "registry.npmjs.org");
+  assert.equal(canonicalHost("\u212Aeys.example.org"), null);
   for (const ip of ["::ffff:127.0.0.1", "fe80::1", "0.0.0.0", "not-an-ip"]) assert.ok(isBlockedAddress(ip), ip);
   assert.ok(!isBlockedAddress("8.8.8.8"));
 });
 
-test("AT4: no secret from the caller's environment reaches any argv or env value of the plan", () => {
+test("AT4: no secret from the caller's environment or the key file reaches any argv or env value of the plan", () => {
   const FAKE = "sk-ant-test-key-not-real-0000";
-  const saved = { ...process.env };
-  process.env.ANTHROPIC_API_KEY = FAKE;
-  process.env.GITHUB_TOKEN = FAKE;
-  process.env.DEVOS_POLICY_HMAC_KEY = FAKE;
+  const NAMES = ["ANTHROPIC_API_KEY", "GITHUB_TOKEN", "DEVOS_POLICY_HMAC_KEY"];
+  const saved = Object.fromEntries(NAMES.filter((k) => k in process.env).map((k) => [k, process.env[k]]));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "devos-sandbox-"));
+  const keyFile = path.join(dir, "model-key");
+  fs.writeFileSync(keyFile, FAKE, { mode: 0o400 });
+  for (const k of NAMES) process.env[k] = FAKE;
   try {
-    const p = sandboxPlan(parseRequest(START), readCatalogue(CAT), TOKEN);
+    const p = sandboxPlan(parseRequest(START), readCatalogue({ ...CAT, modelKeyFile: keyFile }), TOKEN);
     const text = JSON.stringify(p);
-    assert.ok(!text.includes(FAKE), "the fake key is in no argv");
+    assert.ok(!text.includes(FAKE), "neither the planted env value nor the key file's bytes are in any argv");
     assert.ok(!/ANTHROPIC_API_KEY|GITHUB_TOKEN|HMAC/.test(text), "no secret name is passed");
-    // The key file is mounted into the proxy only; the sandbox never sees its path.
-    assert.ok(!p.steps[4].some((a) => a.includes("model-key")));
+    // The key file is mounted into the proxy only, read-only; the sandbox never sees its path.
+    assert.ok(p.steps[1].includes(`type=bind,source=${keyFile},target=/run/devos/model-key,readonly`));
+    assert.ok(!p.steps[4].some((a) => a.includes(keyFile) || a.includes("model-key")));
     // The only credential-like value is the proxy token, which the caller passed in.
     const values = p.steps[4].filter((_, i, a) => a[i - 1] === "-e").map((e) => e.slice(e.indexOf("=") + 1));
     for (const v of values) assert.ok(!/key|secret|password/i.test(v.replace(TOKEN, "")), v);
   } finally {
-    for (const k of ["ANTHROPIC_API_KEY", "GITHUB_TOKEN", "DEVOS_POLICY_HMAC_KEY"]) if (!(k in saved)) delete process.env[k];
+    for (const k of NAMES) { if (k in saved) process.env[k] = saved[k]; else delete process.env[k]; }
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

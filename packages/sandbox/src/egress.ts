@@ -50,12 +50,23 @@ export function isBlockedAddress(ip: string): boolean {
 export type EgressRefusal = "not-listed" | "port" | "ip-literal" | "internal-address" | "no-address";
 export type EgressDecision = { allow: true } | { allow: false; reason: EgressRefusal };
 
+/** The name the proxy matches and dials: ASCII only, lower case, one trailing dot removed; null when not a plain name. */
+export function canonicalHost(host: unknown): string | null {
+  if (typeof host !== "string" || !/^[A-Za-z0-9.-]{1,254}$/.test(host)) return null;
+  const h = host.toLowerCase().replace(/\.$/, "");
+  return h === "" ? null : h;
+}
+
 /** One CONNECT target: `host` as the client sent it, `resolved` the addresses the proxy looked up for it. */
 export function egressDecision(host: string, port: number, allow: readonly string[], resolved: readonly string[]): EgressDecision {
-  const h = typeof host === "string" ? host.toLowerCase().replace(/\.$/, "") : "";
-  if (net.isIP(h) !== 0 || h.startsWith("[")) return { allow: false, reason: "ip-literal" };
+  // Pre-review: only ASCII letters, digits, dots and hyphens before lower-casing, so no non-ASCII letter can fold into
+  // a listed name (e.g. U+212A KELVIN SIGN → "k"). The proxy dials the canonical name `canonicalHost` returns.
+  if (typeof host === "string" && (host.startsWith("[") || net.isIP(host) !== 0)) return { allow: false, reason: "ip-literal" };
+  const h = canonicalHost(host);
+  if (h === null) return { allow: false, reason: "not-listed" };
+  if (net.isIP(h) !== 0) return { allow: false, reason: "ip-literal" };
   if (port !== 443) return { allow: false, reason: "port" };
-  if (h === "" || !allow.includes(h)) return { allow: false, reason: "not-listed" };
+  if (!allow.includes(h)) return { allow: false, reason: "not-listed" };
   if (!Array.isArray(resolved) || resolved.length === 0) return { allow: false, reason: "no-address" };
   // Every address must be public: one internal answer refuses the name (a mixed answer is a rebinding attempt).
   if (resolved.some((a) => isBlockedAddress(a))) return { allow: false, reason: "internal-address" };
