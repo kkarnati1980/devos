@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 // DEVOS-258 (docs/modules/G2-run.md): the G2 throwaway-project run. A seed step creates one throwaway project
 // (`devos-g2-run`) with two test decision cards. The rest goes through the product path: KK approves one card and
 // rejects the other in the dashboard (M2.3), the M2.6 scheduled sync mirrors the project into Linear (only it, through
@@ -52,15 +53,16 @@ export interface G2Store {
    * Creates the project (with its `g2-run.seeded` marker), milestone, module and two tasks in one transaction, once
    * (keyed on the slug); returns the project id and the two task ids, by action.
    */
-  seedProject(): Promise<{ projectId: string; created: boolean; tasks: Record<G2Action, string> }>;
+  seedProject(projectId: string): Promise<{ projectId: string; created: boolean; tasks: Record<G2Action, string> }>;
   /** Raises one card blocking `taskId` (M2.3 `raiseCard`: validated, audited, KK notified). */
   raiseCard(projectId: string, action: G2Action, taskId: string): Promise<string>;
   /** Pre-review: true while `calls` more bounded store calls can still finish before the run's lock is released. */
   room(calls: number): boolean;
   /**
    * Codex PR280-r1: takes the project's lifecycle lock (the lock Archive, Restore and purge hold) inside the run's lock
-   * transaction, held until the step ends, and returns true only when the project is still unarchived. An Archive then
-   * either committed before this (no card is raised) or waits until both cards are raised.
+   * transaction, held until the step ends. Codex PR283-r1: the step takes it on the new project's id BEFORE the seed
+   * creates the project, so no Archive or Restore can act on the project until both cards are raised. Returns true
+   * when the project does not exist yet or is still unarchived.
    */
   holdLifecycle(projectId: string): Promise<boolean>;
 }
@@ -172,10 +174,13 @@ export function g2Step(store: G2Store, env: NodeJS.ProcessEnv): Promise<G2Report
     // Pre-review: the seed, the lifecycle lock, both raises and the final read must all fit, or nothing is written and a later step seeds
     // (a seed whose second card could not be raised would leave the run at fail-cards-missing for good).
     if (!store.room(5)) return { phase: "not-seeded", code: "g2-run-busy", exit: 3 };
-    const seeded = await store.seedProject();
-    // Codex PR280-r1: both raises run under the project's lifecycle lock, after re-reading that it is not archived, so
-    // no card is ever raised on an archived project (an Archive that won the race leaves fail-cards-missing).
-    if (seeded.created && (await store.holdLifecycle(seeded.projectId))) {
+    // Codex PR283-r1: the lifecycle lock is taken on the new project's id before the project exists, so Archive and
+    // Restore (which take the same lock) cannot run between the seed and the raises: both cards exist before any
+    // Archive can commit.
+    const projectId = randomUUID();
+    if (!(await store.holdLifecycle(projectId))) return { phase: "not-seeded", code: "g2-run-busy", exit: 3 };
+    const seeded = await store.seedProject(projectId);
+    if (seeded.created) {
       for (const a of ACTIONS) await store.raiseCard(seeded.projectId, a, seeded.tasks[a]);
     }
     return g2Report(await store.rows());
@@ -258,7 +263,7 @@ export class PrismaG2Store implements G2Store {
     if (!this.lockTx) throw new Error("g2-run-error");
     await this.lockTx.$queryRawUnsafe(PROJECT_LOCK_SQL, projectId);
     const p = await this.lockTx.project.findUnique({ where: { id: projectId }, select: { stage: true, archivedAt: true } });
-    return !!p && String(p.stage) === "building" && p.archivedAt === null;
+    return !p || (String(p.stage) === "building" && p.archivedAt === null);
   }
 
   /** Codex PR278-r2: one snapshot (repeatable read), so a card and its task are never read across KK's answer. */
@@ -287,13 +292,13 @@ export class PrismaG2Store implements G2Store {
     });
   }
 
-  seedProject(): Promise<{ projectId: string; created: boolean; tasks: Record<G2Action, string> }> {
+  seedProject(projectId: string): Promise<{ projectId: string; created: boolean; tasks: Record<G2Action, string> }> {
     this.guard();
     return this.tx(async (tx) => {
       const found = await tx.project.findUnique({ where: { slug: G2_SLUG }, select: { id: true } });
       if (found) return { projectId: found.id, created: false, tasks: { [G2_APPROVE]: "", [G2_REJECT]: "" } as Record<G2Action, string> };
       // Decision 9: paused from the start, so no builder ever picks up its tasks (an approved task becomes `ready`).
-      const p = await tx.project.create({ data: { ...G2_PLAN.project, stage: "building", pausedAt: new Date() }, select: { id: true } });
+      const p = await tx.project.create({ data: { ...G2_PLAN.project, id: projectId, stage: "building", pausedAt: new Date() }, select: { id: true } });
       const m = await tx.milestone.create({ data: { projectId: p.id, ...G2_PLAN.milestone }, select: { id: true } });
       const mod = await tx.module.create({ data: { projectId: p.id, milestoneId: m.id, ...G2_PLAN.module }, select: { id: true } });
       const tasks = {} as Record<G2Action, string>;

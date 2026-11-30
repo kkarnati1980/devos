@@ -16,8 +16,8 @@ function memStore() {
     // Serialises like the advisory lock: each holder runs after the previous one has finished.
     room: () => true,
     holds: 0,
-    // Like the Prisma store: true only while the project is still unarchived (Codex PR280-r1).
-    async holdLifecycle(id) { store.holds++; return s.project?.id === id && s.project.stage === "building" && !s.project.archivedAt; },
+    // Like the Prisma store: true while the project does not exist yet or is still unarchived (Codex PR280-r1, PR283-r1).
+    async holdLifecycle(id) { store.holds++; store.lockedId = id; return !s.project || (s.project.stage === "building" && !s.project.archivedAt); },
     exclusive(fn) { const run = lock.then(fn); lock = run.catch(() => {}); return run; },
     async rows() {
       if (!s.project) return { project: null, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
@@ -106,19 +106,20 @@ test("AT1 (pre-review): a step that cannot fit the seed, both raises and the fin
   assert.equal((await g2Step(st, ON)).phase, "waiting-cards", "a later step seeds");
 });
 
-test("AT1 (Codex PR280-r1): an Archive that commits between the seed and the lifecycle lock gets no card", async () => {
+test("AT1 (Codex PR283-r1): the lifecycle lock is taken on the new project's id before the seed, and held for both raises", async () => {
   const st = memStore();
   const seed = st.seedProject;
-  st.seedProject = async () => { const r = await seed(); st.s.project.stage = "archived"; st.s.project.archivedAt = new Date(); return r; };
+  let seededId;
+  st.seedProject = async (id) => { assert.equal(st.holds, 1, "locked before the project exists"); assert.equal(st.s.project, null); seededId = id; return seed(id); };
+  const raise = st.raiseCard;
+  st.raiseCard = async (...a) => { assert.equal(st.holds, 1, "raised under the same lifecycle lock"); return raise(...a); };
   const r = await g2Step(st, ON);
-  assert.deepEqual([st.s.seeds, st.holds, st.s.raises], [1, 1, 0], "the lock is taken once, and nothing is raised");
-  assert.deepEqual([r.code, r.exit], ["fail-cards-missing", 1]);
-  // On the normal path both raises run after the lock (the raises happen while it is held).
-  const ok = memStore();
-  const raise = ok.raiseCard;
-  ok.raiseCard = async (...a) => { assert.equal(ok.holds, 1, "raised under the lifecycle lock"); return raise(...a); };
-  await g2Step(ok, ON);
-  assert.equal(ok.s.raises, 2);
+  assert.match(seededId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(st.lockedId, seededId, "the lock is on the id the seed then uses");
+  assert.deepEqual([st.s.seeds, st.s.raises, r.phase], [1, 2, "waiting-cards"]);
+  // An existing project is only reported: no lifecycle lock, no seed, no raise.
+  await g2Step(st, ON);
+  assert.deepEqual([st.holds, st.s.seeds, st.s.raises], [1, 1, 2]);
 });
 
 test("AT1 (Codex PR280-r1): the Prisma store takes the lifecycle lock in the run's lock transaction and re-reads the stage", async () => {
@@ -134,7 +135,9 @@ test("AT1 (Codex PR280-r1): the Prisma store takes the lifecycle lock in the run
   await assert.rejects(store.holdLifecycle(P), /g2-run-error/, "only inside exclusive");
   assert.equal(await store.exclusive(() => store.holdLifecycle(P)), true);
   assert.deepEqual(seen, [["SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext('devos:provision'), hashtext($1::text))) AS l", P], ["read", P]]);
-  for (const s of [{ stage: "archived", archivedAt: new Date() }, { stage: "building", archivedAt: new Date() }, null]) {
+  stage = null;
+  assert.equal(await store.exclusive(() => store.holdLifecycle(P)), true, "Codex PR283-r1: a project that does not exist yet");
+  for (const s of [{ stage: "archived", archivedAt: new Date() }, { stage: "building", archivedAt: new Date() }]) {
     stage = s;
     assert.equal(await store.exclusive(() => store.holdLifecycle(P)), false, JSON.stringify(s));
   }
