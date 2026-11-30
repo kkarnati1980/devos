@@ -24,8 +24,11 @@ export type Provider = "anthropic" | "openai";
 export const ROLES: readonly Role[] = ["chief", "analyst", "architect", "builder", "tester", "reviewer", "release", "maintainer"];
 const TIERS: readonly Tier[] = ["haiku", "sonnet", "opus", "codex"];
 
-/** Error types that are not a failed attempt (ADR-0006; matches run-engine NOT_AN_ATTEMPT). */
-export const NOT_AN_ATTEMPT: ReadonlySet<RunErrorType> = new Set(["policy_denied", "budget_exceeded", "cancelled"]);
+const NOT_AN_ATTEMPT_LIST = ["policy_denied", "budget_exceeded", "cancelled"] as const;
+/** Error types that are not a failed attempt (ADR-0006; matches run-engine NOT_AN_ATTEMPT). A frozen copy for callers. */
+export const NOT_AN_ATTEMPT: readonly RunErrorType[] = Object.freeze([...NOT_AN_ATTEMPT_LIST]);
+/** The router's own lookup, never exported, so no caller can change how attempts are counted. */
+const notAnAttempt = (t: RunErrorType): boolean => (NOT_AN_ATTEMPT_LIST as readonly string[]).includes(t);
 
 export interface RouterConfig {
   /** Model id per tier. `codex` may be null until the reviewer model is configured. */
@@ -146,7 +149,7 @@ export type Decision =
  * error type outside NOT_AN_ATTEMPT counts. Every `limit_hit` (max turns, max seconds, max cost) never counts.
  */
 export function countsAsAttempt(r: AttemptRecord): boolean {
-  return r.status === "failed" && r.errorType !== undefined && !NOT_AN_ATTEMPT.has(r.errorType);
+  return r.status === "failed" && r.errorType !== undefined && !notAnAttempt(r.errorType);
 }
 
 const MAX_DIFF_CHARS = 200_000;
@@ -207,7 +210,10 @@ export function decideNext(
     if (last.status === "limit_hit" && !opts.pauseCleared) return { kind: "limit_hit", runId: last.runId, errorType: last.errorType ?? null };
   }
   const failed = history.filter(countsAsAttempt);
-  if (failed.length >= config.deadlockAttempts) return { kind: "deadlocked", attempts: failed.length, handoff: handoffOf(task.taskId, failed) };
+  // The handoff keeps the newest `deadlockAttempts` failures, so a lowered setting still bounds it.
+  if (failed.length >= config.deadlockAttempts) {
+    return { kind: "deadlocked", attempts: failed.length, handoff: handoffOf(task.taskId, failed.slice(-config.deadlockAttempts)) };
+  }
   const attempt = failed.length + 1;
   return {
     kind: "run",

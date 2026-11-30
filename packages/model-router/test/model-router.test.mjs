@@ -49,10 +49,19 @@ test("AT2 two failed Sonnet runs escalate to Opus with context", () => {
   assert.equal(d4.kind, "deadlocked");
   assert.equal(d4.attempts, 3);
   assert.equal(d4.handoff.failedAttempts.length, 3);
+  // A setting lowered after earlier runs still bounds the handoff: the newest `deadlockAttempts` failures.
+  const d5 = decideNext(TASK, [fail("r1"), fail("r2"), fail("r3"), fail("r4")]);
+  assert.equal(d5.kind, "deadlocked");
+  assert.equal(d5.attempts, 4);
+  assert.deepEqual(d5.handoff.failedAttempts.map((a) => a.runId), ["r2", "r3", "r4"]);
 });
 
 test("AT3 a policy denial or budget stop does not advance the ladder or the deadlock count", () => {
   const denied = { runId: "r1", status: "failed", model: "m", errorType: "policy_denied" };
+  assert.equal(countsAsAttempt(denied), false);
+  // The exported list is a frozen copy: changing it is refused and cannot change counting.
+  assert.ok(Object.isFrozen(NOT_AN_ATTEMPT));
+  assert.throws(() => NOT_AN_ATTEMPT.pop(), TypeError);
   assert.equal(countsAsAttempt(denied), false);
   assert.deepEqual(decideNext(TASK, [denied]), { kind: "paused", reason: "policy_denied", runId: "r1" });
   const budget = { runId: "r2", status: "failed", model: "m", errorType: "budget_exceeded" };
