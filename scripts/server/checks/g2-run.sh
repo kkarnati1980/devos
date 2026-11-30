@@ -10,6 +10,7 @@
 set -uo pipefail
 command -v docker >/dev/null 2>&1 || { echo "skipped: docker not installed (DevOS not deployed yet)"; exit 3; }
 command -v jq >/dev/null 2>&1 || { echo "g2-run: jq is not installed on the server"; exit 1; }
+command -v tr >/dev/null 2>&1 || { echo "g2-run: tr is not installed on the server"; exit 1; }
 ID="$(timeout -k 1 3 docker ps --filter label=io.devos.service=api --filter status=running --format '{{.ID}}' 2>/dev/null | head -n1)"
 [[ "$ID" =~ ^[0-9a-f]{12,64}$ ]] || { echo "skipped: no running DevOS API container (DevOS not deployed yet)"; exit 3; }
 
@@ -79,8 +80,9 @@ JQ
 # timeout -k bounds the docker client here; the CLI inside the container bounds itself (104 s, decision 3),
 # because killing the client does not stop a process already running in the container.
 # The whole stdout must be exactly one line and its newline (the CLI writes nothing else there): the trailing marker keeps
-# command substitution from stripping extra blank lines, and anything before or after the line is refused.
-raw="$(timeout -k 1 112 docker exec "$ID" node deploy/with-db-url.mjs node apps/api/dist/g2-run-cli.js step 2>/dev/null; printf 'rc=%d' "$?")"
+# command substitution from stripping extra blank lines, and anything before or after the line is refused. Command
+# substitution drops NUL bytes silently, so tr turns each into \001 first: a control byte no accepted line can hold.
+raw="$( { timeout -k 1 112 docker exec "$ID" node deploy/with-db-url.mjs node apps/api/dist/g2-run-cli.js step 2>/dev/null; printf 'rc=%d' "$?"; } | tr '\000' '\001')"
 rc="${raw##*rc=}"; out="${raw%rc=*}"
 [[ -n "$out" ]] || { echo "g2-run: the CLI printed no report line (exit $rc)"; exit 1; }
 line="${out%$'\n'}"

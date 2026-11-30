@@ -17,14 +17,19 @@ const FAKE = `#!/usr/bin/env bash
 echo "$*" >> "$FAKE_DIR/docker.log"
 case "$1" in
   ps) [[ -n "\${FAKE_PS:-}" ]] && echo "$FAKE_PS"; exit 0 ;;
-  exec) printf '%s\\n' "$FAKE_OUT"; exit "\${FAKE_RC:-0}" ;;
+  exec) case "\${FAKE_NUL:-}" in
+          end) printf '%s\\0\\n' "$FAKE_OUT" ;;
+          start) printf '\\0%s\\n' "$FAKE_OUT" ;;
+          mid) printf '%s\\0%s\\n' "\${FAKE_OUT:0:20}" "\${FAKE_OUT:20}" ;;
+          *) printf '%s\\n' "$FAKE_OUT" ;;
+        esac; exit "\${FAKE_RC:-0}" ;;
 esac
 exit 0
 `;
 
 function bin({ docker = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "g2c-"));
-  for (const tool of ["bash", "grep", "head", "timeout", "jq"]) {
+  for (const tool of ["bash", "grep", "head", "timeout", "jq", "tr"]) {
     for (const d of ["/usr/bin", "/bin"]) if (existsSync(join(d, tool))) { try { symlinkSync(join(d, tool), join(dir, tool)); } catch {} break; }
   }
   if (docker) { writeFileSync(join(dir, "docker"), FAKE); chmodSync(join(dir, "docker"), 0o755); }
@@ -112,6 +117,12 @@ test("AT6: a line that disagrees with its exit, its evidence, or its shape fails
     [JSON.stringify({ ...d, projectId: `${P}\n` }), 0],
     [JSON.stringify({ ...d, projectId: `${P}x` }), 0],
   ];
+  // Codex PR291-r2: a NUL byte anywhere in stdout (bash would drop it silently) is refused, never stripped.
+  for (const at of ["end", "start", "mid"]) {
+    const r = run(JSON.stringify(d), 0, { FAKE_NUL: at });
+    assert.equal(r.code, 1, at);
+    assert.ok(!r.out.includes("{"), at);
+  }
   for (const [l, rc] of bad) {
     const r = run(l, rc);
     assert.equal(r.code, 1, l);
