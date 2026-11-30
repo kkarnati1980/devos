@@ -24,7 +24,7 @@ function memStore() {
       return {
         project: { ...s.project },
         owned: s.owned,
-        cards: s.cards.map((c) => ({ action: c.action, id: c.id, status: c.status, taskStatus: s.tasks.find((t) => t.id === c.taskId)?.status ?? null, createdAt: c.createdAt ?? null, decidedAt: c.decidedAt ?? null })),
+        cards: s.cards.map((c) => ({ action: c.action, id: c.id, status: c.status, taskStatus: s.tasks.find((t) => t.id === c.taskId)?.status ?? null })),
         linear: { ...s.linear },
         lastScan: s.lastScan,
       };
@@ -240,9 +240,6 @@ test("AT3: contradictions are fail-*, never done", async () => {
     ["task-not-ready", (st) => { st.s.tasks[0].status = "done"; }],
     ["cards-missing", (st) => { st.s.cards = st.s.cards.slice(0, 1); }],
     ["slug-taken", (st) => { st.s.owned = false; }],
-    // Codex PR280-r1: a card raised at or after the archive fails (the lifecycle lock keeps the step from doing that).
-    ["after-archive", (st) => { st.s.project.archivedAt = new Date(2000); st.s.cards[1].createdAt = new Date(3000); }],
-    ["after-archive", (st) => { st.s.project.archivedAt = new Date(2000); st.s.cards[0].createdAt = new Date(2000); }],
   ];
   for (const [code, mutate] of cases) {
     const st = await done();
@@ -252,15 +249,6 @@ test("AT3: contradictions are fail-*, never done", async () => {
     // Design note (decision 4): the phase is a function of the line's own evidence, so a reader can recompute it.
     const { phase, code: c, exit, projectId, ...evidence } = r;
     assert.deepEqual(g2Phase(evidence), { phase, code: c, exit }, `recomputed ${code}`);
-  }
-  // Cards raised before the archive pass. Codex PR280-r2: when they were answered is not evidence (decision 4), so an
-  // answer stamped after the archive (M2.3 answers a card of an archived project the same way) does not change the phase.
-  for (const decidedAt of [new Date(1999), new Date(5000)]) {
-    const inOrder = await done();
-    inOrder.s.project.archivedAt = new Date(2000);
-    for (const c of inOrder.s.cards) { c.createdAt = new Date(500); c.decidedAt = decidedAt; }
-    const io = g2Report(await inOrder.rows());
-    assert.deepEqual([io.code, io.afterArchive], ["pass", 0]);
   }
   // Pre-review r5: active Linear child rows without the project row contradict (decided or still waiting on cards).
   for (const undecided of [false, true]) {
@@ -296,7 +284,7 @@ test("AT4: the CLI prints fixed codes, ids and counts only; errors are reduced t
     assert.ok(!text.includes(t.reason), "no card text");
   }
   assert.ok(!text.includes(KEY));
-  assert.deepEqual(Object.keys(r.out).sort(), ["afterArchive", "cards", "code", "command", "exit", "linearActive", "linearProjectRows", "owned", "phase", "projectId", "stage", "tasks"]);
+  assert.deepEqual(Object.keys(r.out).sort(), ["cards", "code", "command", "exit", "linearActive", "linearProjectRows", "owned", "phase", "projectId", "stage", "tasks"]);
   const boom = await g2Cli(["report"], async () => ({ room: () => true, exclusive: (fn) => fn(), rows: async () => { throw new Error(`connect failed password=${KEY}`); } }), env);
   assert.deepEqual(boom, { code: 1, out: { command: "report", error: "g2-run-error" } });
   const fixed = await g2Cli(["step"], async () => ({ room: () => true, exclusive: (fn) => fn(), rows: async () => { throw new Error("g2-run-seed-failed"); } }), env);

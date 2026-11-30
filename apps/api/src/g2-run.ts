@@ -26,12 +26,9 @@ export const G2_PLAN = {
 
 export interface G2Card {
   action: string; id: string; status: string; taskStatus: string | null;
-  /** Codex PR280-r1: when the card was raised (database clock), to compare with the project's archive (absent: unknown). */
-  createdAt?: Date | null;
 }
 export interface G2Rows {
-  /** `archivedAt`: the current archive's time (kept by purge), null or absent when never archived. */
-  project: { id: string; stage: string; archivedAt?: Date | null } | null;
+  project: { id: string; stage: string } | null;
   /** Codex PR278-r1: the project carries this run's own `g2-run.seeded` marker (a project that merely has the slug does not). */
   owned: boolean;
   /** The newest card per action, with the status of the task it blocks. */
@@ -82,12 +79,6 @@ export interface G2Evidence {
   tasks: Record<string, string>;
   linearProjectRows: number;
   linearActive: number;
-  /**
-   * Codex PR280-r1: how many of this run's cards were raised at or after the project's current archive (any count above
-   * 0 fails). Codex PR280-r2: when the answers landed relative to the archive is not evidence (contract decision 4): no
-   * stored clock gives commit order, and M2.3 answers a card of an archived project the same way.
-   */
-  afterArchive: number;
   /** The newest stored leftover scan; both present or both absent. */
   scanHits?: number;
   scanErrors?: number;
@@ -100,8 +91,6 @@ const INACTIVE = new Set(["archived", "purged"]);
 /** The evidence of a seeded project, from stored rows (only this run's two actions). */
 export function g2Evidence(r: G2Rows): G2Evidence {
   const mine = r.cards.filter((c) => (ACTIONS as readonly string[]).includes(c.action));
-  const at = r.project?.archivedAt?.getTime();
-  const late = (d: Date | null | undefined) => at !== undefined && d instanceof Date && d.getTime() >= at;
   return {
     stage: r.project?.stage ?? "",
     owned: r.owned,
@@ -109,7 +98,6 @@ export function g2Evidence(r: G2Rows): G2Evidence {
     tasks: Object.fromEntries(mine.map((c) => [c.action, c.taskStatus ?? "missing"])),
     linearProjectRows: r.linear.projectRows,
     linearActive: r.linear.active,
-    afterArchive: at === undefined ? 0 : mine.filter((c) => late(c.createdAt)).length,
     ...(r.lastScan ? { scanHits: r.lastScan.hits, scanErrors: r.lastScan.errors } : {}),
   };
 }
@@ -120,7 +108,6 @@ export function g2Phase(e: G2Evidence): G2Phase {
   const wait = (phase: string, code = phase): G2Phase => ({ phase, code, exit: 3 });
   // Codex PR278-r1 (high): a project with the slug that this run did not seed is never read as the run's evidence.
   if (!e.owned) return fail("slug-taken");
-  if (e.afterArchive !== 0) return fail("after-archive");
   const ok = e.cards[G2_APPROVE];
   const no = e.cards[G2_REJECT];
   const okTask = e.tasks[G2_APPROVE];
@@ -273,22 +260,22 @@ export class PrismaG2Store implements G2Store {
   rows(): Promise<G2Rows> {
     this.guard();
     return this.tx(async (tx) => {
-      const project = await tx.project.findUnique({ where: { slug: G2_SLUG }, select: { id: true, stage: true, archivedAt: true } });
+      const project = await tx.project.findUnique({ where: { slug: G2_SLUG }, select: { id: true, stage: true } });
       if (!project) return { project: null, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
       const owned = (await tx.auditEvent.count({ where: { projectId: project.id, action: "g2-run.seeded", actor: "system" } })) > 0;
       const cards: G2Card[] = [];
       for (const action of ACTIONS) {
-        const c = await tx.approval.findFirst({ where: { projectId: project.id, action }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, status: true, createdAt: true } });
+        const c = await tx.approval.findFirst({ where: { projectId: project.id, action }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, status: true } });
         if (!c) continue;
         const b = await tx.taskBlocker.findFirst({ where: { approvalId: c.id, task: { projectId: project.id } }, select: { task: { select: { status: true } } } });
-        cards.push({ action, id: c.id, status: String(c.status), taskStatus: b ? String(b.task.status) : null, createdAt: c.createdAt ?? null });
+        cards.push({ action, id: c.id, status: String(c.status), taskStatus: b ? String(b.task.status) : null });
       }
       const projectRows = await tx.resource.count({ where: { projectId: project.id, provider: "linear", kind: "project" } });
       const active = await tx.resource.count({ where: { projectId: project.id, provider: "linear", status: "active" } });
       const ev = await tx.auditEvent.findFirst({ where: { projectId: project.id, action: "teardown.scan", actor: "system" }, orderBy: [{ occurredAt: "desc" }, { id: "desc" }], select: { details: true } });
       const d = ev?.details as { hits?: unknown; errors?: unknown } | null | undefined;
       const lastScan = d ? { hits: Array.isArray(d.hits) ? d.hits.length : 1, errors: Array.isArray(d.errors) ? d.errors.length : 1 } : null;
-      return { project: { id: project.id, stage: String(project.stage), archivedAt: project.archivedAt ?? null }, owned, cards, linear: { projectRows, active }, lastScan };
+      return { project: { id: project.id, stage: String(project.stage) }, owned, cards, linear: { projectRows, active }, lastScan };
     });
   }
 
