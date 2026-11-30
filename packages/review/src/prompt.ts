@@ -4,9 +4,9 @@
 // forged because the code is chosen so that it occurs in neither body, and only lines carrying the code are markers.
 import { randomBytes } from "node:crypto";
 import { types } from "node:util";
-import { MODULE_ID } from "./challenge.js";
+import { MODULE_PATTERN } from "./challenge.js";
 import { ReviewError } from "./errors.js";
-import { SHA } from "./verdict.js";
+import { SHA_PATTERN } from "./verdict.js";
 
 /**
  * Design note "No exported value is validation state" (M3.3, the PR289-r4 class; pre-review): every exported constant is
@@ -14,8 +14,8 @@ import { SHA } from "./verdict.js";
  */
 const FLOOR_LIST: readonly string[] = Object.freeze(["F1", "F2", "F3"]);
 export const FLOOR = FLOOR_LIST as readonly ["F1", "F2", "F3"];
-const SHA_RE = new RegExp(SHA.source, SHA.flags);
-const MODULE_RE = new RegExp(MODULE_ID.source, MODULE_ID.flags);
+const SHA_RE = new RegExp(SHA_PATTERN);
+const MODULE_RE = new RegExp(MODULE_PATTERN);
 /** `guidelines` is the "Review guidelines" section of rules.md at the reviewed base (`reviewGuidelinesSection`). */
 export interface ReviewInput { head: string; contractPath: string; contract: string; selected: string[]; diff: string; guidelines: string }
 
@@ -39,12 +39,17 @@ export function reviewGuidelinesSection(rulesMd: string): string {
   if (rulesMd.length > MAX_RULES) throw new ReviewError("bad_input", "rules.md is too long");
   const lines = rulesMd.split("\n");
   // Headings outside fenced code blocks only (pre-review): a `## ` line inside a fence is text, never a section end.
+  // A fence opens with 3+ backticks or tildes (indented up to 3 spaces) and closes only with the same character, at least
+  // as long, and nothing else on the line (CommonMark). A fence that never closes is refused: it would swallow later sections.
   const heading: boolean[] = [];
-  let fenced = false;
+  let fence: { ch: string; len: number } | null = null;
   for (const l of lines) {
-    if (/^(```|~~~)/.test(l)) fenced = !fenced;
-    heading.push(!fenced && l.startsWith("## "));
+    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(l);
+    if (fence === null && m) fence = { ch: (m[1] as string)[0] as string, len: (m[1] as string).length };
+    else if (fence !== null && m && (m[1] as string)[0] === fence.ch && (m[1] as string).length >= fence.len && (m[2] as string).trim() === "") fence = null;
+    heading.push(fence === null && !m && l.startsWith("## "));
   }
+  if (fence !== null) throw new ReviewError("bad_input", "rules.md has a code fence that never closes");
   // One heading rule for both functions (pre-review): the heading line is exactly `## Review guidelines`.
   const starts = lines.flatMap((l, i) => (heading[i] && l === HEADING ? [i] : []));
   if (starts.length !== 1) throw new ReviewError("bad_input", "rules.md has not exactly one Review guidelines section");
@@ -130,15 +135,16 @@ export function buildReviewPrompt(raw: ReviewInput, nextCode: () => string = ran
   const input = readInput(raw);
   if (typeof input.head !== "string" || !SHA_RE.test(input.head)) return bad("head is not a 40-hex sha");
   if (typeof input.contractPath !== "string" || !CONTRACT_PATH.test(input.contractPath)) return bad("contract path is not docs/modules/<id>.md");
-  if (typeof input.contract !== "string" || input.contract.trim() === "" || input.contract.length > LIMITS.contract) return bad("contract is empty or too long");
-  if (typeof input.diff !== "string" || input.diff.trim() === "" || input.diff.length > LIMITS.diff) return bad("diff is empty, not text or too long");
+  if (typeof input.contract !== "string" || input.contract.length > LIMITS.contract || input.contract.trim() === "") return bad("contract is empty or too long");
+  if (typeof input.diff !== "string" || input.diff.length > LIMITS.diff || input.diff.trim() === "") return bad("diff is empty, not text or too long");
   if (typeof input.guidelines !== "string" || input.guidelines.length > MAX_GUIDELINES || !isSection(input.guidelines)) return bad("guidelines are not the Review guidelines section");
   if (!Array.isArray(input.selected) || !input.selected.every((m) => typeof m === "string" && MODULE_RE.test(m))) return bad("selected holds an id that is not a selectable module");
+  const lowered = [input.contract, input.diff, input.guidelines].map((t) => t.toLowerCase());
   let code = "";
   for (let i = 0; i < CODE_TRIES && code === ""; i += 1) {
     const c = nextCode();
     if (typeof c !== "string" || !/^[0-9a-f]{16}$/.test(c)) return bad("the envelope code is not 16 hex");
-    if (![input.contract, input.diff, input.guidelines].some((t) => t.toLowerCase().includes(c))) code = c;
+    if (!lowered.some((t) => t.includes(c))) code = c;
   }
   if (code === "") return bad("no envelope code that is absent from the data");
   const selected = [...new Set(input.selected)].sort();

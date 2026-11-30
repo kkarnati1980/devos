@@ -5,7 +5,11 @@ export type Severity = "high" | "medium" | "low";
 export interface Finding { severity: Severity; file: string; line: number; evidence: string; consequence: string }
 export interface Verdict { verdict: "PASS" | "CHANGES_REQUESTED"; sha: string; summary: string; findings: Finding[] }
 
-export const SHA: RegExp = Object.freeze(/^[0-9a-f]{40}$/); // frozen: no caller can recompile it (pre-review)
+/** Validation reads only this private pattern (design note "No exported value is validation state"; `compile` on an export would change it in place). */
+export const SHA_PATTERN = "^[0-9a-f]{40}$";
+const SHA_RE = new RegExp(SHA_PATTERN);
+/** A copy for callers: changing or recompiling it changes no validation here. */
+export const SHA: RegExp = new RegExp(SHA_PATTERN);
 /** Decision 2: string caps (characters). */
 export const CAPS = { summary: 4000, file: 300, evidence: 2000, consequence: 2000 } as const;
 const MAX_FINDINGS = 100;
@@ -24,11 +28,11 @@ const text = (v: unknown, cap: number): v is string => typeof v === "string" && 
  */
 export function parseVerdict(raw: unknown, head: string): Verdict {
   const bad = (m: string): never => { throw new ReviewError("bad_verdict", m); };
-  if (typeof head !== "string" || !SHA.test(head)) return bad("the reviewed head is not a 40-hex sha");
+  if (typeof head !== "string" || !SHA_RE.test(head)) return bad("the reviewed head is not a 40-hex sha");
   const v = typeof raw === "string" ? (() => { try { return JSON.parse(raw) as unknown; } catch { return bad("verdict is not JSON"); } })() : raw;
   if (!isObj(v) || !exactKeys(v, ["verdict", "sha", "summary", "findings"])) return bad("verdict keys are not exactly verdict, sha, summary, findings");
   if (v.verdict !== "PASS" && v.verdict !== "CHANGES_REQUESTED") return bad("verdict is not PASS or CHANGES_REQUESTED");
-  if (typeof v.sha !== "string" || !SHA.test(v.sha)) return bad("sha is not 40 lower-case hex");
+  if (typeof v.sha !== "string" || !SHA_RE.test(v.sha)) return bad("sha is not 40 lower-case hex");
   if (v.sha !== head) return bad("verdict is for another sha");
   if (!text(v.summary, CAPS.summary)) return bad("summary is empty or too long");
   if (!Array.isArray(v.findings) || v.findings.length > MAX_FINDINGS) return bad("findings is not a list of at most 100");
@@ -52,6 +56,6 @@ export function parseVerdict(raw: unknown, head: string): Verdict {
  * commit, a merge of main, a force-push) has no verdict; nothing carries over.
  */
 export function verdictFor<T extends { sha: string }>(stored: T | null | undefined, head: string): T | null {
-  if (!stored || typeof head !== "string" || !SHA.test(head)) return null;
+  if (!stored || typeof head !== "string" || !SHA_RE.test(head)) return null;
   return stored.sha === head ? stored : null;
 }

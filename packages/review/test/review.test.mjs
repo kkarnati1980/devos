@@ -156,12 +156,25 @@ test("AT5: the prompt carries the contract, the floor and exactly the selected i
   }
   assert.equal(code(() => buildReviewPrompt(input, fixed("short"))), "bad_input");
   // Pre-review: exported constants are frozen copies; changing one changes nothing in a later prompt.
-  for (const c of [D1_RULES, MAX_INPUT, FLOOR, SHA, MODULE_ID]) assert.ok(Object.isFrozen(c));
+  for (const c of [D1_RULES, MAX_INPUT, FLOOR]) assert.ok(Object.isFrozen(c));
+  // Recompiling an exported pattern changes no validation (verdictFor, parseChallenge and the prompt read private ones).
+  try { SHA.compile("^.*$"); } catch {}
+  try { MODULE_ID.compile("^.*$"); } catch {}
+  assert.equal(verdictFor({ verdict: "PASS", sha: "zz", summary: "s", findings: [] }, "zz"), null);
+  assert.equal(code(() => buildReviewPrompt({ ...input, head: "x" })), "bad_input");
+  assert.equal(code(() => buildReviewPrompt({ ...input, selected: ["F1"] })), "bad_input");
+  // A dense selection with a non-string id is refused (Codex PR281-r4).
+  assert.equal(code(() => buildReviewPrompt({ ...input, selected: [7] })), "bad_input");
+  assert.equal(code(() => buildReviewPrompt({ ...input, selected: [new String("SM-01")] })), "bad_input");
   assert.throws(() => { D1_RULES[3] = "x"; }, TypeError);
   assert.throws(() => { MAX_INPUT.diff = Infinity; }, TypeError);
   // The heading rule is one rule; a `## ` line in a fence is not a heading; a long whitespace run is refused fast.
   assert.equal(code(() => reviewGuidelinesSection("## Review guidelines \n- a")), "bad_input");
   assert.equal(reviewGuidelinesSection("## Review guidelines\n- a\n```\n## not a heading\n```\n- b\n## Next"), "## Review guidelines\n- a\n```\n## not a heading\n```\n- b");
+  // Fences close only with their own character; an unclosed fence is refused; an indented fence is a fence.
+  assert.equal(reviewGuidelinesSection("## Review guidelines\n- a\n```\n~~~\n## In fence\n```\n## Next\nB"), "## Review guidelines\n- a\n```\n~~~\n## In fence\n```");
+  assert.equal(code(() => reviewGuidelinesSection("## Review guidelines\n- a\n```js\n## X\n## Next\nB")), "bad_input");
+  assert.equal(reviewGuidelinesSection("## Review guidelines\n  ```\n## In fence\n  ```\n## Next"), "## Review guidelines\n  ```\n## In fence\n  ```");
   const t0 = Date.now();
   assert.equal(code(() => reviewGuidelinesSection(`## Review guidelines\n${" ".repeat(60_000)}x`)), "bad_input");
   assert.ok(Date.now() - t0 < 1_000);

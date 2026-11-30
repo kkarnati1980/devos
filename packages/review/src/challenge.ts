@@ -1,6 +1,6 @@
 // M3.4-a (docs/modules/M3.4.md, decision 4; Phase PS v1.1.0 §4.2): the selection-challenge schema S5 uses.
 import { ReviewError } from "./errors.js";
-import { SHA, exactKeys } from "./verdict.js";
+import { SHA_PATTERN, exactKeys } from "./verdict.js";
 
 export const CHALLENGE_VERDICTS = ["agree", "add", "drop", "raise_level", "lower_level"] as const;
 export type ChallengeVerdict = (typeof CHALLENGE_VERDICTS)[number];
@@ -8,7 +8,11 @@ export interface ChallengeItem { module: string; verdict: ChallengeVerdict; reas
 export interface Challenge { sha: string; items: ChallengeItem[] }
 
 /** Selectable modules only: SM-01…SM-18 and the opt-in SM-C1…SM-C3. The floor (F1–F3) always runs and is never challenged. */
-export const MODULE_ID: RegExp = Object.freeze(/^SM-(0[1-9]|1[0-8]|C[1-3])$/); // frozen: no caller can recompile it (pre-review)
+export const MODULE_PATTERN = "^SM-(0[1-9]|1[0-8]|C[1-3])$";
+const SHA_RE = new RegExp(SHA_PATTERN);
+const MODULE_RE = new RegExp(MODULE_PATTERN);
+/** A copy for callers; validation reads only the private patterns above. */
+export const MODULE_ID: RegExp = new RegExp(MODULE_PATTERN);
 /**
  * Requirement ids are a token shape, not a scheme (decision 4; Codex PR284-r2, PR284-r3): an upper-case letter, then
  * upper-case letters/digits in segments joined by `-` or `.`, of any length (Codex PR284-r4: M2.1 allows any number of
@@ -29,7 +33,7 @@ export const MAX_REQUIREMENTS = 10_000;
  */
 export function parseChallenge(raw: unknown, head: string, requirements: readonly string[]): Challenge {
   const bad = (m: string): never => { throw new ReviewError("bad_challenge", m); };
-  if (typeof head !== "string" || !SHA.test(head)) return bad("the reviewed head is not a 40-hex sha");
+  if (typeof head !== "string" || !SHA_RE.test(head)) return bad("the reviewed head is not a 40-hex sha");
   if (!Array.isArray(requirements) || requirements.length > MAX_REQUIREMENTS) throw new ReviewError("bad_input", "requirements is not a list of the project's requirement ids");
   for (let k = 0; k < requirements.length; k++) if (typeof requirements[k] !== "string" || !REQUIREMENT_ID.test(requirements[k] as string)) throw new ReviewError("bad_input", "requirements is not a list of the project's requirement ids");
   const known = new Set(requirements);
@@ -43,7 +47,7 @@ export function parseChallenge(raw: unknown, head: string, requirements: readonl
   for (const it of c.items) {
     if (typeof it !== "object" || it === null || Array.isArray(it) || !exactKeys(it as Record<string, unknown>, ["module", "verdict", "reason", "requirement_ids"])) return bad("an item's keys are not exact");
     const i = it as Record<string, unknown>;
-    if (typeof i.module !== "string" || !MODULE_ID.test(i.module)) return bad("an item's module is not a selectable module id (the floor is never challenged)");
+    if (typeof i.module !== "string" || !MODULE_RE.test(i.module)) return bad("an item's module is not a selectable module id (the floor is never challenged)");
     if (seen.has(i.module)) return bad("a module has more than one item");
     seen.add(i.module);
     if (!(CHALLENGE_VERDICTS as readonly unknown[]).includes(i.verdict)) return bad("an item's verdict is not agree, add, drop, raise_level or lower_level");
