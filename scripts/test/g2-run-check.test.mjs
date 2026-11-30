@@ -40,6 +40,7 @@ function run(out, rc, env = {}, opts = {}) {
   const dir = bin(opts);
   const r = spawnSync(join(dir, "bash"), [CHECK], { env: { PATH: dir, FAKE_DIR: dir, FAKE_PS: ID, FAKE_OUT: out, FAKE_RC: String(rc), ...env }, encoding: "utf8", timeout: 30_000 });
   const log = existsSync(join(dir, "docker.log")) ? readFileSync(join(dir, "docker.log"), "utf8") : "";
+  rmSync(dir, { recursive: true, force: true }); // Codex PR293-r1: no fixture is left behind
   return { code: r.status, out: r.stdout, log };
 }
 
@@ -86,9 +87,22 @@ test("AT6: without jq or tr on the server the check fails (1), it does not skip"
     const dir = bin();
     rmSync(join(dir, missing));
     const r = spawnSync(join(dir, "bash"), [CHECK], { env: { PATH: dir, FAKE_DIR: dir, FAKE_PS: ID, FAKE_OUT: line(DONE), FAKE_RC: "0" }, encoding: "utf8" });
+    rmSync(dir, { recursive: true, force: true });
     assert.equal(r.status, 1, missing);
     assert.ok(!r.stdout.includes("{"), missing);
   }
+});
+
+test("AT6: a validator that prints a verdict but exits non-zero is a failure (Codex PR293-r1)", () => {
+  const dir = bin();
+  rmSync(join(dir, "jq"));
+  // A jq that runs the real one, then exits 5: its "ok 0" must not count.
+  const real = ["/usr/bin/jq", "/bin/jq"].find((p) => existsSync(p));
+  writeFileSync(join(dir, "jq"), `#!/usr/bin/env bash\n"${real}" "$@"; exit 5\n`); chmodSync(join(dir, "jq"), 0o755);
+  const r = spawnSync(join(dir, "bash"), [CHECK], { env: { PATH: dir, FAKE_DIR: dir, FAKE_PS: ID, FAKE_OUT: line(DONE), FAKE_RC: "0" }, encoding: "utf8" });
+  rmSync(dir, { recursive: true, force: true });
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /^g2-run: the report line was not accepted \(the validator failed\)\n$/);
 });
 
 test("AT6: a docker ps error or an odd listing is a failure, never a skip (Codex PR291-r3)", () => {

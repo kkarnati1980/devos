@@ -114,7 +114,10 @@ line="${out%$'\n'}"
 if [[ "$out" != "$line"$'\n' || "$line" == *$'\n'* || "$line" != "{"* || ${#line} -gt 4000 ]]; then
   echo "g2-run: the report line was not accepted (the CLI's output is not exactly one report line)"; exit 1
 fi
-verdict="$(printf '%s' "$line" | jq -R -r --arg rc "$rc" "$G2PHASE $ACCEPT" 2>/dev/null)"
+# The verdict counts only when jq itself exited 0 (Codex PR293-r1): with pipefail, a failing printf or jq is a failure,
+# whatever text it printed first.
+verdict="$(printf '%s' "$line" | jq -R -r --arg rc "$rc" "$G2PHASE $ACCEPT" 2>/dev/null)"; jq_rc=$?
+[[ "$jq_rc" == 0 ]] || { echo "g2-run: the report line was not accepted (the validator failed)"; exit 1; }
 case "$verdict" in
   "ok 0") printf '%s\n' "$line"; exit 0 ;;
   "ok 1") printf '%s\n' "$line"; exit 1 ;;
