@@ -8,7 +8,7 @@ export interface ChallengeItem { module: string; verdict: ChallengeVerdict; reas
 export interface Challenge { sha: string; items: ChallengeItem[] }
 
 /** Selectable modules only: SM-01…SM-18 and the opt-in SM-C1…SM-C3. The floor (F1–F3) always runs and is never challenged. */
-export const MODULE_ID = /^SM-(0[1-9]|1[0-8]|C[1-3])$/;
+export const MODULE_ID: RegExp = Object.freeze(/^SM-(0[1-9]|1[0-8]|C[1-3])$/); // frozen: no caller can recompile it (pre-review)
 /**
  * Requirement ids are a token shape, not a scheme (decision 4; Codex PR284-r2, PR284-r3): an upper-case letter, then
  * upper-case letters/digits in segments joined by `-` or `.`, of any length (Codex PR284-r4: M2.1 allows any number of

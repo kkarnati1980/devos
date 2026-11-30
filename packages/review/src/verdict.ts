@@ -5,7 +5,7 @@ export type Severity = "high" | "medium" | "low";
 export interface Finding { severity: Severity; file: string; line: number; evidence: string; consequence: string }
 export interface Verdict { verdict: "PASS" | "CHANGES_REQUESTED"; sha: string; summary: string; findings: Finding[] }
 
-export const SHA = /^[0-9a-f]{40}$/;
+export const SHA: RegExp = Object.freeze(/^[0-9a-f]{40}$/); // frozen: no caller can recompile it (pre-review)
 /** Decision 2: string caps (characters). */
 export const CAPS = { summary: 4000, file: 300, evidence: 2000, consequence: 2000 } as const;
 const MAX_FINDINGS = 100;
