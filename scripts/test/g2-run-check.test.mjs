@@ -66,6 +66,7 @@ test("AT6: exit 0 on done, 1 on fail-*, 3 while waiting; the output is exactly t
     ['{"command":"step","phase":"not-seeded","code":"g2-run-off","exit":3}', 3],
     ['{"command":"step","phase":"fail","code":"fail-slug-taken","exit":1}', 1],
     ['{"command":"step","error":"g2-run-error"}', 1],
+    ['{"command":"step","error":"g2-run-outcome-unknown"}', 1],
   ]) assert.deepEqual([run(l, want).code, run(l, want).out], [want, `${l}\n`], l);
 });
 
@@ -139,4 +140,9 @@ test("AT6 cross-check: the check's jq port of g2Phase equals the built g2Phase o
   // Every code g2Phase can return is reached by the table (so the port is compared on all of them).
   const codes = new Set(got.map((x) => x.code));
   for (const c of ["pass", "waiting-cards", "waiting-linear", "archived-before-linear", "waiting-purge", "fail-slug-taken", "fail-unknown-status", "fail-bad-count", "fail-card-expired", "fail-task-not-blocked", "fail-wrong-answer", "fail-task-not-ready", "fail-scan-leftovers", "fail-cards-missing", "fail-purged-before-cards", "fail-linear-never-created", "fail-linear-still-active", "fail-scan-missing", "fail-linear-orphan-rows"]) assert.ok(codes.has(c), c);
+});
+
+test("AT6: the check accepts exactly the CLI's fixed error codes (no drift from G2_ERRORS)", async () => {
+  const { G2_ERRORS } = await import("../../apps/api/dist/g2-run-cli.js");
+  assert.ok(readFileSync(CHECK, "utf8").includes(`(${JSON.stringify([...G2_ERRORS]).replaceAll(",", ", ")} | index([$v.error])`));
 });

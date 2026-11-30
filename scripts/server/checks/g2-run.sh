@@ -67,7 +67,7 @@ def full:
 . as $raw
 | (try fromjson catch null) as $v
 | if ($v | type) != "object" or ($v | tojson) != $raw or $v.command != "step" then "bad"
-  elif ($v | keys) == ["command", "error"] then (if (["g2-run-seed-failed", "g2-run-not-wired", "g2-run-error"] | index([$v.error]) != null) and $rc == "1" then "ok 1" else "bad" end)
+  elif ($v | keys) == ["command", "error"] then (if (["g2-run-seed-failed", "g2-run-not-wired", "g2-run-error", "g2-run-outcome-unknown"] | index([$v.error]) != null) and $rc == "1" then "ok 1" else "bad" end)
   elif ($v | keys) == ["code", "command", "exit", "phase"] then
     (if (($v.phase == "not-seeded" and (["not-seeded", "g2-run-off", "g2-run-busy", "database-not-configured"] | index([$v.code]) != null) and ($v.exit | tojson) == "3")
          or ($v.phase == "fail" and $v.code == "fail-slug-taken" and ($v.exit | tojson) == "1"))
