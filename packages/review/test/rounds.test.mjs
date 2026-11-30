@@ -1,7 +1,7 @@
 // M3.4-a2 (docs/modules/M3.4.md, design note "Per-finding tie-break outcome"): the review-round state machine (AT4).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-const { nextStep, parseHistory, ReviewError } = await import("../dist/index.js");
+const { nextStep, parseHistory, tieBreakOutcome, ReviewError } = await import("../dist/index.js");
 
 const H = "a".repeat(40);
 const H2 = "b".repeat(40);
@@ -46,6 +46,16 @@ test("AT4: after a tie-break on the current head, the per-finding outcome decide
   // All disputed findings dismissed, but the round also had an accepted finding: fix.
   const mixed = [cr(H2, "disputed"), cr(H, "disputed", "accepted")];
   assert.equal(nextStep(hist(H, mixed, { tieBreak: { round: 1, rulings: [{ finding: "f1", outcome: "dismissed" }] } })), "fix");
+  // Pre-review: a review of the same head after an all-dismissed tie-break that errors still reviews it (no new SHA).
+  const err = { sha: H, verdict: "error", findings: [] };
+  assert.equal(nextStep(hist(H, [...rounds, err], { tieBreak: { round: 1, rulings: [{ finding: "f1", outcome: "dismissed" }, { finding: "f2", outcome: "dismissed" }] } })), "review");
+  assert.deepEqual(tieBreakOutcome(hist(H, rounds, { tieBreak: { round: 1, rulings: [{ finding: "f1", outcome: "dismissed" }, { finding: "f2", outcome: "upheld", builder: "fixing" }] } })), { upheld: 1, dismissed: 1, stillDisputed: 0, accepted: 0, settled: ["f1"] });
+  assert.equal(tieBreakOutcome(hist(H, rounds)), null);
+  // A KK card beats the 5-round split.
+  const four = ["1", "2", "3", "4"].map((c) => cr(c.repeat(40), "accepted"));
+  assert.equal(nextStep(hist(H, [...four, cr(H, "disputed")], { tieBreak: { round: 4, rulings: [{ finding: "f1", outcome: "upheld", builder: "disputing" }] } })), "kk-card");
+  // Split beats a tie-break request: 5 disputed rounds and no tie-break is split.
+  assert.equal(nextStep(hist(H, ["1", "2", "3", "4", "5"].map((c) => cr(c.repeat(40), "disputed")))), "split");
   // A tie-break older than the head's newest round decides nothing (and no second tie-break is asked for).
   const later = [...rounds, cr(H, "accepted")];
   assert.equal(nextStep(hist(H, later, { tieBreak: { round: 1, rulings: [{ finding: "f1", outcome: "upheld", builder: "disputing" }, { finding: "f2", outcome: "dismissed" }] } })), "fix");
@@ -83,6 +93,10 @@ test("AT4: a malformed history is refused, and every input value is read once", 
   viaIndex[Symbol.iterator] = function* () { yield pass(H); };
   assert.equal(nextStep(hist(H, viaIndex, { ci: { sha: H, green: true } })), "fix");
   assert.equal(code(() => nextStep(Object.create(hist(H, [])))), "bad_input", "inherited fields are not read");
+  // Reading that throws (a revoked proxy) is bad_input, not another error.
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  assert.equal(code(() => nextStep(hist(H, proxy))), "bad_input");
   // parseHistory returns our own copy.
   const src = hist(H, [cr(H, "accepted")]);
   parseHistory(src).rounds[0].findings.push({ id: "x", response: "accepted" });

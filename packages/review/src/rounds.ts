@@ -102,8 +102,20 @@ function parseTieBreak(v: unknown, rounds: Round[]): TieBreak {
   return { round: t.round as number, rulings };
 }
 
-/** The validated, copied history. Throws `bad_input` on any shape error. */
+/**
+ * The validated, copied history. Throws `bad_input` on any shape error, also when reading the input throws (a proxy
+ * trap, a revoked proxy): that is a bad input, never a crash of another kind.
+ */
 export function parseHistory(v: unknown): ReviewHistory {
+  try {
+    return readHistory(v);
+  } catch (e) {
+    if (e instanceof ReviewError) throw e;
+    throw new ReviewError("bad_input", "history could not be read");
+  }
+}
+
+function readHistory(v: unknown): ReviewHistory {
   const h = fields(v, ["head", "ci", "rounds", "tieBreak"], ["tieBreak"], "history");
   if (typeof h.head !== "string" || !SHA.test(h.head)) bad("history needs a 40-hex head");
   let ci: ReviewHistory["ci"] = null;
@@ -117,8 +129,16 @@ export function parseHistory(v: unknown): ReviewHistory {
   return { head: h.head as string, ci, rounds, tieBreak };
 }
 
-/** The per-finding outcome of a tie-break on its round (design note): counts, and the dismissed ids as settled. */
-export function tieBreakOutcome(round: Round, tb: TieBreak): TieBreakOutcome {
+/**
+ * The per-finding outcome of the history's tie-break (design note): counts, and the dismissed ids as settled. It parses
+ * the history itself, so a caller never hands it unchecked values; `null` when the history has no tie-break.
+ */
+export function tieBreakOutcome(input: unknown): TieBreakOutcome | null {
+  const h = parseHistory(input);
+  return h.tieBreak ? outcomeOf(h.rounds[h.tieBreak.round] as Round, h.tieBreak) : null;
+}
+
+function outcomeOf(round: Round, tb: TieBreak): TieBreakOutcome {
   const upheld = tb.rulings.filter((r) => r.outcome === "upheld");
   const dismissed = tb.rulings.filter((r) => r.outcome === "dismissed");
   return {
@@ -133,7 +153,7 @@ export function tieBreakOutcome(round: Round, tb: TieBreak): TieBreakOutcome {
 /**
  * Decisions 5 and 6 with the per-finding tie-break outcome, in this order:
  * 1. a PASS on the current head: `merge-ready` with green CI on that same head, else `wait-ci`;
- * 2. a tie-break on the head's newest round (the newest round overall, on the current head) with an upheld finding the
+ * 2. a tie-break on the head's newest round (the newest round that is not an error, on the current head) with an upheld finding the
  *    Builder still disputes: `kk-card` (an M2.3 decision card; the lane moves on);
  * 3. 5 CHANGES_REQUESTED rounds since the last PASS: `split`, whatever the dispute count or the tie-break says;
  * 4. that same tie-break: an upheld finding, or a finding of that round the Builder accepted, is `fix` (a new head);
@@ -152,9 +172,12 @@ export function nextStep(input: unknown): NextStep {
   if (last?.verdict === "PASS") return h.ci !== null && h.ci.sha === h.head && h.ci.green ? "merge-ready" : "wait-ci";
   const lastPass = rounds.map((r) => r.verdict).lastIndexOf("PASS");
   const tb = h.tieBreak && h.tieBreak.round > lastPass ? h.tieBreak : null;
-  const newest = rounds.length - 1;
+  // Pre-review: an error round never ran (decision 8), so the newest round here is the newest one that is not an error;
+  // a review of the same head after an all-dismissed tie-break that errors leaves the tie-break deciding.
+  let newest = rounds.length - 1;
+  while (newest >= 0 && (rounds[newest] as Round).verdict === "error") newest--;
   const deciding = tb !== null && tb.round === newest && (rounds[newest] as Round).sha === h.head ? tb : null;
-  const outcome = deciding ? tieBreakOutcome(rounds[newest] as Round, deciding) : null;
+  const outcome = deciding ? outcomeOf(rounds[newest] as Round, deciding) : null;
   if (outcome && outcome.stillDisputed > 0) return "kk-card";
   const window = rounds.slice(lastPass + 1).filter((r) => r.verdict === "CHANGES_REQUESTED");
   if (window.length >= ROUNDS_WITHOUT_PASS_LIMIT) return "split";
