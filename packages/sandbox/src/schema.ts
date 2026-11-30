@@ -69,7 +69,9 @@ export function parseRequest(v: unknown): SandboxRequest {
     const limits: Partial<Limits> = {};
     for (const k of LIMIT_KEYS) {
       if (l[k] === undefined) continue;
-      if (!posInt(l[k]) || (l[k] as number) < FLOOR[k]) bad(`limits.${k} must be an integer of at least ${FLOOR[k]}`);
+      // Codex PR279-r2: refused at the socket schema both below the floor and above decision 4's ceiling (no valid
+      // catalogue can exceed it); effectiveLimits then compares with this catalogue's own, possibly lower, caps.
+      if (!posInt(l[k]) || (l[k] as number) < FLOOR[k] || (l[k] as number) > CEILING[k]) bad(`limits.${k} must be an integer from ${FLOOR[k]} to ${CEILING[k]}`);
       limits[k] = l[k] as number;
     }
     out.limits = limits;

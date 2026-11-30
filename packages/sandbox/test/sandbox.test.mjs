@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseRequest, readCatalogue, effectiveLimits, sandboxPlan, sandboxEnv, egressDecision, canonicalHost, isBlockedAddress, SANDBOX_ENV, SandboxError } from "../dist/index.js";
+import { parseRequest, readCatalogue, effectiveLimits, sandboxPlan, sandboxEnv, egressDecision, canonicalHost, isBlockedAddress, checkImageConfig, SANDBOX_ENV, SandboxError } from "../dist/index.js";
 
 const D = "a".repeat(64);
 const CAT = {
@@ -45,6 +45,16 @@ test("AT1: limits above a cap are refused, never clamped; omitted limits are the
   for (const l of [{ wallMinutes: 46 }, { memoryMb: 4096 }, { cpus: 3 }, { pids: 513 }]) {
     assert.equal(code(() => effectiveLimits(parseRequest({ ...START, limits: l }), cat)), "bad_request", JSON.stringify(l));
   }
+});
+
+test("AT1 (Codex PR279-r2): parseRequest itself refuses a limit above decision 4's ceiling; a lowered cap is checked per catalogue", () => {
+  for (const l of [{ wallMinutes: 46 }, { memoryMb: 2049 }, { cpus: 3 }, { pids: 513 }]) {
+    assert.equal(code(() => parseRequest({ ...START, limits: l })), "bad_request", JSON.stringify(l));
+  }
+  for (const l of [{ wallMinutes: 45 }, { memoryMb: 2048 }, { cpus: 2 }, { pids: 512 }]) assert.deepEqual(parseRequest({ ...START, limits: l }).limits, l);
+  const low = readCatalogue({ ...CAT, caps: { ...CAT.caps, cpus: 1, memoryMb: 1024 } });
+  assert.equal(code(() => effectiveLimits(parseRequest({ ...START, limits: { cpus: 2 } }), low)), "bad_request");
+  assert.equal(code(() => effectiveLimits(parseRequest({ ...START, limits: { memoryMb: 1025 } }), low)), "bad_request");
 });
 
 test("AT1: readCatalogue refuses unpinned images, bad hosts, caps above the ceiling and relative paths", () => {
@@ -121,6 +131,39 @@ test("AT2: the sandbox carries every hardening flag and the requested limits, an
   const t = sandboxPlan(parseRequest({ ...START, role: "architect" }), cat, TOKEN);
   assert.equal(t.steps[4].at(-1), CAT.images.architect);
   assert.ok(t.steps[1].includes("DEVOS_EGRESS_HOSTS="), "the architect has no extra host");
+});
+
+test("AT2 (Codex PR279-r2): both images are inspected first, and an image with extra env or a volume is refused", () => {
+  const p = sandboxPlan(parseRequest(START), readCatalogue(CAT), TOKEN);
+  assert.deepEqual(p.preflight, [
+    ["image", "inspect", "--format", "{{json .Config}}", CAT.proxyImage],
+    ["image", "inspect", "--format", "{{json .Config}}", CAT.images.builder],
+  ]);
+  const ok = [
+    { Env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "NODE_VERSION=22.11.0", "YARN_VERSION=1.22.22", "LANG=C.UTF-8"], Volumes: null },
+    { Env: null, Volumes: {} },
+    {},
+    { Env: ["HOME=/root", "HTTPS_PROXY=http://elsewhere:1"] }, // set by the plan's -e, which wins
+  ];
+  for (const c of ok) assert.equal(code(() => checkImageConfig(JSON.stringify(c))), "ok", JSON.stringify(c));
+  const refused = [
+    { Env: ["AWS_SECRET_ACCESS_KEY=abc"] },
+    { Env: ["GITHUB_TOKEN=ghp_x"] },
+    { Env: ["NODE_OPTIONS=--require /x.js"] },
+    { Env: ["NODE_VERSION=22 ghp_secret"] },
+    { Env: ["LANG=$(id)"] },
+    { Env: ["toString=1"] },
+    { Env: "PATH=/bin" },
+    { Env: [1] },
+    { Volumes: { "/data": {} } },
+    { Volumes: [] },
+    [],
+    null,
+  ];
+  for (const c of refused) assert.equal(code(() => checkImageConfig(JSON.stringify(c))), "bad_image", JSON.stringify(c));
+  assert.equal(code(() => checkImageConfig("not json")), "bad_image");
+  // The reason names no value from the image.
+  try { checkImageConfig(JSON.stringify({ Env: ["NODE_VERSION=sk-ant-TESTONLY"] })); } catch (e) { assert.ok(!e.message.includes("sk-ant"), e.message); }
 });
 
 test("AT2: a plan is refused for a bad token or a limit above the cap", () => {

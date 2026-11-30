@@ -17,8 +17,57 @@ export const SANDBOX_ENV = ["HOME", "PATH", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY
 /** The proxy's resource limits (small and fixed: it only relays). */
 const PROXY_LIMITS = { memoryMb: 256, cpus: "0.5", pids: 128 };
 
+/**
+ * Codex PR279-r2 (decisions 6 and 7): image config a run accepts. Docker merges an image's `ENV` into the container
+ * env and makes an anonymous writable volume for each image `VOLUME`, even with `--read-only`, and no `docker create`
+ * flag turns either off. So before any step the launcher inspects both pinned images (`preflight`) and `checkImageConfig`
+ * refuses an image that declares any volume, or an env name outside this list. Every SANDBOX_ENV name is set by the plan
+ * (`-e` wins over the image), and the few base-image names allowed besides must hold a plain version or locale value,
+ * which cannot carry a credential.
+ */
+export const IMAGE_ENV_VALUE: Record<string, RegExp> = {
+  NODE_VERSION: /^[0-9]{1,3}(\.[0-9]{1,3}){0,3}$/,
+  YARN_VERSION: /^[0-9]{1,3}(\.[0-9]{1,3}){0,3}$/,
+  LANG: /^(C|POSIX|[a-z]{2}_[A-Z]{2})(\.UTF-8)?$/,
+  LC_ALL: /^(C|POSIX|[a-z]{2}_[A-Z]{2})(\.UTF-8)?$/,
+};
+/** The inspect each preflight step runs: the image's own config, as one JSON line. */
+export const IMAGE_CONFIG_FORMAT = "{{json .Config}}";
+
+/**
+ * Checks one `docker image inspect --format '{{json .Config}}'` output (decisions 6 and 7). Throws `bad_image` with a
+ * fixed reason that names no value; an unreadable output is refused too.
+ */
+export function checkImageConfig(output: string): void {
+  const badImg = (m: string): never => { throw new SandboxError("bad_image", m); };
+  let cfg: unknown;
+  try { cfg = JSON.parse(output); } catch { return badImg("image config is not JSON"); }
+  if (typeof cfg !== "object" || cfg === null || Array.isArray(cfg)) return badImg("image config is not an object");
+  const c = cfg as { Env?: unknown; Volumes?: unknown };
+  if (c.Volumes !== undefined && c.Volumes !== null) {
+    if (typeof c.Volumes !== "object" || Array.isArray(c.Volumes) || Object.keys(c.Volumes).length > 0) badImg("image declares a volume");
+  }
+  if (c.Env === undefined || c.Env === null) return;
+  if (!Array.isArray(c.Env)) return badImg("image env is not a list");
+  for (const e of c.Env) {
+    if (typeof e !== "string") return badImg("image env is not a list of strings");
+    const i = e.indexOf("=");
+    const name = i < 0 ? e : e.slice(0, i);
+    const value = i < 0 ? "" : e.slice(i + 1);
+    if ((SANDBOX_ENV as readonly string[]).includes(name)) continue;
+    const ok = Object.prototype.hasOwnProperty.call(IMAGE_ENV_VALUE, name) ? IMAGE_ENV_VALUE[name] : undefined;
+    if (!ok) badImg(`image env name ${JSON.stringify(name.slice(0, 40))} is not allowed`);
+    if (!ok!.test(value)) badImg(`image env ${name} has a value that is not a plain version or locale`);
+  }
+}
+
 export interface SandboxPlan {
   names: { network: string; proxy: string; sandbox: string };
+  /**
+   * Codex PR279-r2: run first, in order, before any step; the launcher passes each output to `checkImageConfig` and
+   * starts nothing (no step, no cleanup needed) unless every image passes.
+   */
+  preflight: string[][];
   /** In order: the run's internal network, the proxy (create, attach to the egress bridge, start), the sandbox (create). */
   steps: string[][];
   /** Always run, in order, after the run ends for any reason. Each step tolerates a missing object (`rm -f`, `network rm -f`); part c also ignores a non-zero exit of a cleanup step. */
@@ -79,5 +128,6 @@ export function sandboxPlan(req: StartRequest, cat: Catalogue, token: string): S
     ],
   ];
   const cleanup = [["rm", "-f", names.sandbox], ["rm", "-f", names.proxy], ["network", "rm", "-f", names.network]];
-  return { names, steps, cleanup };
+  const preflight = [cat.proxyImage, cat.images[req.role]].map((img) => ["image", "inspect", "--format", IMAGE_CONFIG_FORMAT, img]);
+  return { names, preflight, steps, cleanup };
 }
