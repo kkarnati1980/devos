@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createDb } from "@devos/db";
 import { Approvals, PrismaApprovalStore } from "../dist/approvals.js";
-import { g2Step, g2Report, PrismaG2Store, G2_SLUG, G2_APPROVE, G2_REJECT } from "../dist/g2-run.js";
+import { g2Step, g2ReadReport, PrismaG2Store, G2_SLUG, G2_APPROVE, G2_REJECT } from "../dist/g2-run.js";
 import { PROJECT_LOCK_SQL } from "../dist/approvals.js";
 
 const url = process.env.DATABASE_URL;
@@ -66,8 +66,14 @@ test("AT5 on Postgres: step seeds devos-g2-run once with two blocking cards and 
   assert.equal(await snapshot(other.id), before, "the other project's rows are unchanged");
 });
 
-test("AT5 on Postgres: the report reads the cards' tasks, the Linear rows and the newest stored scan", async () => {
+test("AT5 on Postgres: the report reads the cards' tasks, the Linear rows and the newest stored scan, and touches no other project", async () => {
   const p = await db.project.findUnique({ where: { slug: G2_SLUG } });
+  // Codex PR283-r2: the report entry point itself (g2ReadReport, under the run lock) is what is compared, around
+  // every report call of this test.
+  const slug = `g2r-${randomBytes(6).toString("hex")}`;
+  const other = await db.project.create({ data: { slug, name: slug } });
+  await db.task.create({ data: { projectId: other.id, kind: "build", title: "G2 run: approve me" } });
+  const before = await snapshot(other.id);
   const cards = await db.approval.findMany({ where: { projectId: p.id } });
   const ok = cards.find((c) => c.action === G2_APPROVE);
   const no = cards.find((c) => c.action === G2_REJECT);
@@ -76,26 +82,47 @@ test("AT5 on Postgres: the report reads the cards' tasks, the Linear rows and th
   await db.approval.update({ where: { id: no.id }, data: { status: "rejected", decidedAt: new Date(), decidedBy: "kk:test" } });
   const okTask = await db.taskBlocker.findFirst({ where: { approvalId: ok.id } });
   await db.task.update({ where: { id: okTask.taskId }, data: { status: "ready" } });
-  assert.equal(g2Report(await store.rows()).phase, "waiting-linear");
+  assert.equal((await g2ReadReport(store)).phase, "waiting-linear");
 
   const lin = await db.resource.create({ data: { projectId: p.id, provider: "linear", kind: "project", externalId: `lin-${randomBytes(4).toString("hex")}`, name: G2_SLUG } });
-  assert.equal(g2Report(await store.rows()).phase, "waiting-purge");
+  assert.equal((await g2ReadReport(store)).phase, "waiting-purge");
 
   await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.scan", summary: "Leftover scan: 1 hit(s), 0 scanner error(s)", details: { hits: [{ provider: "linear" }], errors: [] } } });
   await db.resource.update({ where: { id: lin.id }, data: { status: "deleted", deletedAt: new Date() } });
   // KK answered both cards before he removed the project: the archive time is later than both answers.
   await new Promise((r) => setTimeout(r, 5));
   await db.project.update({ where: { id: p.id }, data: { stage: "purged", archivedAt: new Date() } });
-  assert.equal(g2Report(await store.rows()).code, "fail-scan-leftovers");
+  assert.equal((await g2ReadReport(store)).code, "fail-scan-leftovers");
   await new Promise((r) => setTimeout(r, 5));
   await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.scan", summary: "Leftover scan: 0 hits", details: { hits: [], errors: [] } } });
-  const done = g2Report(await store.rows());
+  const done = (await g2ReadReport(store));
   assert.deepEqual([done.phase, done.code, done.exit, done.linearProjectRows, done.linearActive, done.scanHits, done.scanErrors], ["done", "pass", 0, 1, 0, 0, 0]);
   assert.deepEqual(done.tasks, { [G2_APPROVE]: "ready", [G2_REJECT]: "blocked" }, "the stored task states are in the evidence");
 
   const r = await g2Step(store, ON);
   assert.equal(r.phase, "done", "a purged run is never seeded or raised again");
   assert.equal(await db.approval.count({ where: { projectId: p.id } }), 2);
+  assert.equal(await snapshot(other.id), before, "the other project's rows are unchanged by step and report");
+});
+
+test("AT5 on Postgres (Codex PR283-r2): the report waits for a step that holds the run lock", async () => {
+  let release;
+  const held = new Promise((r) => { release = r; });
+  let locked;
+  const gotLock = new Promise((r) => { locked = r; });
+  // Stand-in for a step between its seed and its raises: it holds the run lock until released.
+  const step = store.exclusive(async () => { locked(); await held; });
+  await gotLock;
+  const t0 = Date.now();
+  let done = false;
+  const report = g2ReadReport(store).then((x) => { done = true; return x; });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(done, false, "the report has not read while the lock is held");
+  release();
+  await step;
+  const out = await report;
+  assert.ok(Date.now() - t0 >= 250, "it waited for the lock");
+  assert.equal(out.phase, "done", "then it read the run's rows");
 });
 
 test("AT5 on Postgres (Codex PR280-r1): holdLifecycle waits for an Archive holding the project's lifecycle lock, then re-reads", async () => {
