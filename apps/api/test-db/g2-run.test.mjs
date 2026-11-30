@@ -4,9 +4,11 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { createDb } from "@devos/db";
+import { createRequire } from "node:module";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createDb, PrismaClient } from "@devos/db";
 import { Approvals, PrismaApprovalStore } from "../dist/approvals.js";
-import { g2Step, g2ReadReport, PrismaG2Store, G2_SLUG, G2_APPROVE, G2_REJECT } from "../dist/g2-run.js";
+import { g2Step, g2ReadReport, PrismaG2Store, G2_SLUG, G2_APPROVE, G2_REJECT, G2_PLAN } from "../dist/g2-run.js";
 import { PROJECT_LOCK_SQL } from "../dist/approvals.js";
 
 const url = process.env.DATABASE_URL;
@@ -20,22 +22,52 @@ const approvalsOn = (h) => new Approvals({ store: new PrismaApprovalStore(h), gr
 const store = new PrismaG2Store(db, (h, input, blocks) => approvalsOn(h).raiseCard(input, blocks));
 // Codex PR283-r5 (design note "One connection"): a client with a pool of exactly one connection. Every statement of a
 // step or report runs on its lock transaction, so overlapping holders never starve the one that holds the lock.
-const one = createDb(`${url}${url.includes("?") ? "&" : "?"}connection_limit=1`);
+// Codex PR290-r1: node-postgres sizes its pool by `max`, not by a URL parameter, so the pool is built with max 1 here
+// (the adapter is resolved from @devos/db, which owns it), and the first test below proves the capacity is one.
+const dbRequire = createRequire(fileURLToPath(import.meta.resolve("@devos/db")));
+const { PrismaPg } = await import(pathToFileURL(dbRequire.resolve("@prisma/adapter-pg")).href);
+const one = new PrismaClient({ adapter: new PrismaPg({ connectionString: url, max: 1 }) });
 after(() => one.$disconnect());
 const oneStore = new PrismaG2Store(one, (h, input, blocks) => approvalsOn(h).raiseCard(input, blocks), 4_000);
 
 /** Every row of one project that the run could touch, as a comparable snapshot. */
+/** Another project with rows in every table the seed writes: a milestone, a module and a task under it (Codex PR290-r2). */
+async function otherFixture(projectId) {
+  const m = await db.milestone.create({ data: { projectId, ...G2_PLAN.milestone } });
+  const mod = await db.module.create({ data: { projectId, milestoneId: m.id, ...G2_PLAN.module } });
+  await db.task.create({ data: { projectId, moduleId: mod.id, kind: "build", title: "G2 run: approve me" } });
+}
+
 async function snapshot(projectId) {
-  const [project, tasks, cards, blockers, resources, audit] = await Promise.all([
+  // Codex PR290-r2: every table the seed writes is in the snapshot, milestones and modules included.
+  const [project, milestones, modules, tasks, cards, blockers, resources, audit] = await Promise.all([
     db.project.findUnique({ where: { id: projectId } }),
+    db.milestone.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
+    db.module.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
     db.task.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
     db.approval.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
     db.taskBlocker.findMany({ where: { task: { projectId } }, orderBy: [{ taskId: "asc" }, { approvalId: "asc" }] }),
     db.resource.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
     db.auditEvent.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
   ]);
-  return JSON.stringify({ project, tasks, cards, blockers, resources, audit });
+  return JSON.stringify({ project, milestones, modules, tasks, cards, blockers, resources, audit });
 }
+
+test("AT5 fixture (Codex PR290-r1/r4): the one-connection client really has a pool of one", async () => {
+  let outside = false;
+  let q;
+  await one.$transaction(async (t) => {
+    await t.$queryRaw`SELECT 1`;
+    q = one.$queryRaw`SELECT 1`.then(() => { outside = true; });
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(outside, false, "a second statement waits while the only connection is held");
+  }, { timeout: 5_000, maxWait: 2_000 });
+  // Codex PR290-r4: the queued statement is awaited (bounded), never judged by a fixed sleep.
+  let timer;
+  await Promise.race([q, new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("the queued statement never ran")), 10_000); })]);
+  clearTimeout(timer);
+  assert.equal(outside, true, "it runs once the connection is free");
+});
 
 test("AT5 on Postgres (Codex PR283-r3): the seed and both cards commit together or not at all", async () => {
   // The second raise fails: the seed and the first card, written in the same lock transaction, are rolled back.
@@ -54,7 +86,7 @@ test("AT5 on Postgres: step seeds devos-g2-run once with two blocking cards and 
   assert.equal(await db.project.findUnique({ where: { slug: G2_SLUG } }), null, "fresh database");
   const slug = `g2n-${randomBytes(6).toString("hex")}`;
   const other = await db.project.create({ data: { slug, name: slug } });
-  await db.task.create({ data: { projectId: other.id, kind: "build", title: "G2 run: approve me" } });
+  await otherFixture(other.id);
   const before = await snapshot(other.id);
 
   assert.deepEqual(await g2Step(store, {}), { phase: "not-seeded", code: "g2-run-off", exit: 3 }, "off: nothing is created");
@@ -93,7 +125,7 @@ test("AT5 on Postgres: the report reads the cards' tasks, the Linear rows and th
   // every report call of this test.
   const slug = `g2r-${randomBytes(6).toString("hex")}`;
   const other = await db.project.create({ data: { slug, name: slug } });
-  await db.task.create({ data: { projectId: other.id, kind: "build", title: "G2 run: approve me" } });
+  await otherFixture(other.id);
   const before = await snapshot(other.id);
   const cards = await db.approval.findMany({ where: { projectId: p.id } });
   const ok = cards.find((c) => c.action === G2_APPROVE);

@@ -208,25 +208,27 @@ export function g2ReadReport(store: G2Store): Promise<G2Report> {
   return store.exclusive(async (s) => g2Report(await s.rows()));
 }
 
-type Db = { $transaction<T>(fn: (tx: any) => Promise<T>, o?: { timeout?: number; maxWait?: number }): Promise<T> };
+type Db = { $transaction<T>(fn: (tx: any) => Promise<T>, o?: { timeout?: number; maxWait?: number; isolationLevel?: "ReadCommitted" }): Promise<T> };
 export type G2Raise = (db: Db, input: { gate: "decision"; action: string; target: string; reason: string; projectId: string }, blocks: string[]) => Promise<{ id: string }>;
 
 /**
  * Design note "One connection, one statement per read": every piece of evidence in one statement, so a card and its
  * task are never read across KK's answer (Codex PR278-r2) without a second transaction. Ownership first (contract
- * "Owned first"): every evidence column is under `CASE WHEN owned`, so a project without the run's marker yields only its
- * id, stage and `owned = false`. $1 the slug, $2/$3 the two actions.
+ * "Owned first"): every evidence column, the stage included (Codex PR290-r3), is under `CASE WHEN owned`, so a project
+ * without the run's marker yields only its id and `owned = false`: only the slug and the marker are read. $1 the slug,
+ * $2/$3 the two actions.
  */
-export const G2_ROWS_SQL = `WITH p AS (SELECT id, stage::text AS stage FROM project WHERE slug = $1),
-o AS (SELECT p.id, p.stage, EXISTS (SELECT 1 FROM audit_event a WHERE a.project_id = p.id AND a.action = 'g2-run.seeded' AND a.actor = 'system') AS owned FROM p)
-SELECT o.id::text AS id, o.stage, o.owned,
+export const G2_ROWS_SQL = `WITH p AS (SELECT id FROM project WHERE slug = $1),
+o AS (SELECT p.id, EXISTS (SELECT 1 FROM audit_event a WHERE a.project_id = p.id AND a.action = 'g2-run.seeded' AND a.actor = 'system') AS owned FROM p)
+SELECT o.id::text AS id, o.owned,
+  CASE WHEN o.owned THEN (SELECT pr.stage::text FROM project pr WHERE pr.id = o.id) END AS stage,
   CASE WHEN o.owned THEN (SELECT coalesce(json_agg(json_build_object('action', c.action, 'id', c.id::text, 'status', c.status, 'taskStatus', c.task_status) ORDER BY c.action), '[]'::json)
     FROM (SELECT DISTINCT ON (ap.action) ap.action, ap.id, ap.status::text AS status,
             (SELECT t.status::text FROM task_blocker b JOIN task t ON t.id = b.task_id WHERE b.approval_id = ap.id AND t.project_id = o.id ORDER BY t.id LIMIT 1) AS task_status
           FROM approval ap WHERE ap.project_id = o.id AND ap.action IN ($2, $3) ORDER BY ap.action, ap.created_at DESC, ap.id DESC) c) END AS cards,
   CASE WHEN o.owned THEN (SELECT count(*)::int FROM resource r WHERE r.project_id = o.id AND r.provider = 'linear' AND r.kind = 'project') END AS project_rows,
   CASE WHEN o.owned THEN (SELECT count(*)::int FROM resource r WHERE r.project_id = o.id AND r.provider = 'linear' AND r.status = 'active') END AS active,
-  CASE WHEN o.owned THEN (SELECT a.details FROM audit_event a WHERE a.project_id = o.id AND a.action = 'teardown.scan' AND a.actor = 'system' ORDER BY a.occurred_at DESC, a.id DESC LIMIT 1) END AS scan
+  CASE WHEN o.owned THEN (SELECT jsonb_build_object('details', a.details) FROM audit_event a WHERE a.project_id = o.id AND a.action = 'teardown.scan' AND a.actor = 'system' ORDER BY a.occurred_at DESC, a.id DESC LIMIT 1) END AS scan
 FROM o`;
 
 interface G2RowSql { id: string; stage: string; owned: boolean; cards: unknown; project_rows: number | null; active: number | null; scan: unknown }
@@ -237,13 +239,22 @@ const EMPTY: G2Rows = { project: null, owned: false, cards: [], linear: { projec
 export function g2RowsFromSql(rows: unknown): G2Rows {
   if (!Array.isArray(rows) || rows.length === 0) return { ...EMPTY, linear: { ...EMPTY.linear }, cards: [] };
   const r = rows[0] as G2RowSql;
+  // Codex PR290-r3: a project without the marker has no stage here (the statement never reads it).
+  if (r.owned !== true) return { project: { id: String(r.id), stage: "" }, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
   const project = { id: String(r.id), stage: String(r.stage) };
-  if (r.owned !== true) return { project, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
   const list = Array.isArray(r.cards) ? (r.cards as Record<string, unknown>[]) : [];
   const cards: G2Card[] = list.map((c) => ({ action: String(c.action), id: String(c.id), status: String(c.status), taskStatus: c.taskStatus == null ? null : String(c.taskStatus) }));
-  const d = r.scan as { hits?: unknown; errors?: unknown } | null | undefined;
-  // A stored scan whose lists are unreadable counts as one hit / one error, so it can never pass as clean.
-  const lastScan = d && typeof d === "object" ? { hits: Array.isArray(d.hits) ? d.hits.length : 1, errors: Array.isArray(d.errors) ? d.errors.length : 1 } : null;
+  // Codex PR290-r1: the statement wraps the newest scan row as `{details}`, so "no scan row" (SQL NULL) and a stored scan
+  // whose details are null, a scalar or an array are told apart. Any stored scan row is a scan: details that are not an
+  // object, or lists that are unreadable, count as one hit / one error, so a malformed scan is never "no scan" and never
+  // passes as clean.
+  const row = r.scan as { details?: unknown } | null | undefined;
+  let lastScan: { hits: number; errors: number } | null = null;
+  if (row !== null && row !== undefined) {
+    const d = typeof row === "object" && !Array.isArray(row) ? row.details : undefined;
+    const o = d !== null && typeof d === "object" && !Array.isArray(d) ? (d as { hits?: unknown; errors?: unknown }) : {};
+    lastScan = { hits: Array.isArray(o.hits) ? o.hits.length : 1, errors: Array.isArray(o.errors) ? o.errors.length : 1 };
+  }
   return { project, owned: true, cards, linear: { projectRows: Number(r.project_rows ?? 0), active: Number(r.active ?? 0) }, lastScan };
 }
 
@@ -309,6 +320,6 @@ export class PrismaG2Store implements G2Store {
       } finally {
         open = false;
       }
-    }, { timeout: life, maxWait: this.timeoutMs });
+    }, { timeout: life, maxWait: this.timeoutMs, isolationLevel: "ReadCommitted" }); // Codex PR290-r1: never a session default
   }
 }

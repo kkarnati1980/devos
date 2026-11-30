@@ -412,7 +412,7 @@ test("AT1 (Codex PR283-r5, design note): a step opens exactly one transaction, a
   const raisedOn = [];
   const store = new PrismaG2Store(db, async (h, input, blocks) => { raisedOn.push(await h.$transaction(async (x) => x)); return { id: `card-${input.action}-${blocks[0]}` }; }, 40);
   await g2Step(store, ON);
-  assert.deepEqual(log.tx, [{ timeout: 12 * 40, maxWait: 40 }], "one transaction: the lock transaction");
+  assert.deepEqual(log.tx, [{ timeout: 12 * 40, maxWait: 40, isolationLevel: "ReadCommitted" }], "one transaction: the lock transaction, at read committed (Codex PR290-r1)");
   assert.equal(raisedOn.length, 2);
   assert.ok(raisedOn.every((x) => x === raisedOn[0] && typeof x.$queryRawUnsafe === "function"), "both raises got the lock transaction itself");
   const order = log.stmts.map((q) => (q.includes("statement_timeout") ? "timeout" : q.includes("pg_advisory_xact_lock(hashtext(?)") ? "run-lock" : q === G2_ROWS_SQL ? "rows" : q.includes("devos:provision") ? "lifecycle" : q));
@@ -434,11 +434,18 @@ test("AT1 (Codex PR278-r4): no statement starts unless it can finish before the 
 
 test("AT1 (Codex PR280-r5): the statement's row of a project without the marker yields no evidence", () => {
   const foreign = g2RowsFromSql([{ id: P, stage: "building", owned: false, cards: [{ action: G2_APPROVE, id: "c", status: "approved", taskStatus: "ready" }], project_rows: 3, active: 3, scan: { hits: [1], errors: [] } }]);
-  assert.deepEqual(foreign, { project: { id: P, stage: "building" }, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null });
+  assert.deepEqual(foreign, { project: { id: P, stage: "" }, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null }, "Codex PR290-r3: not even the stage");
   assert.deepEqual(g2RowsFromSql([]).project, null);
-  const mine = g2RowsFromSql([{ id: P, stage: "purged", owned: true, cards: [{ action: G2_APPROVE, id: "c1", status: "approved", taskStatus: "ready" }, { action: G2_REJECT, id: "c2", status: "rejected", taskStatus: null }], project_rows: 1, active: 0, scan: { hits: [], errors: "?" } }]);
+  const mine = g2RowsFromSql([{ id: P, stage: "purged", owned: true, cards: [{ action: G2_APPROVE, id: "c1", status: "approved", taskStatus: "ready" }, { action: G2_REJECT, id: "c2", status: "rejected", taskStatus: null }], project_rows: 1, active: 0, scan: { details: { hits: [], errors: "?" } } }]);
   assert.deepEqual([mine.cards[1].taskStatus, mine.linear, mine.lastScan], [null, { projectRows: 1, active: 0 }, { hits: 0, errors: 1 }], "an unreadable list never passes as clean");
+  // Codex PR290-r1: a stored scan row whose details are null, a scalar or an array is a malformed scan, never "no scan";
+  // only SQL NULL (no row) is no scan.
+  const scanOf = (scan) => g2RowsFromSql([{ id: P, stage: "purged", owned: true, cards: [], project_rows: 0, active: 0, scan }]).lastScan;
+  for (const details of [null, 5, "x", [], true]) assert.deepEqual(scanOf({ details }), { hits: 1, errors: 1 }, JSON.stringify(details));
+  assert.equal(scanOf(null), null);
+  assert.deepEqual(scanOf({ details: { hits: [], errors: [] } }), { hits: 0, errors: 0 });
+  assert.match(G2_ROWS_SQL, /jsonb_build_object\('details', a\.details\)/);
   // Ownership is in the statement too: every evidence column is under CASE WHEN owned.
-  for (const col of ["cards", "project_rows", "active", "scan"]) assert.match(G2_ROWS_SQL, new RegExp(`CASE WHEN o\\.owned THEN [\\s\\S]*? END AS ${col}`), col);
+  for (const col of ["stage", "cards", "project_rows", "active", "scan"]) assert.match(G2_ROWS_SQL, new RegExp(`CASE WHEN o\\.owned THEN [\\s\\S]*? END AS ${col}`), col);
 });
 
