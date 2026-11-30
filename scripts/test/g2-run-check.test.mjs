@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, symlinkSync, existsSync, chmodSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, symlinkSync, existsSync, chmodSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { g2Phase, G2_APPROVE, G2_REJECT } from "../../apps/api/dist/g2-run.js";
@@ -16,7 +16,7 @@ const P = "11111111-2222-4333-8444-555555555555";
 const FAKE = `#!/usr/bin/env bash
 echo "$*" >> "$FAKE_DIR/docker.log"
 case "$1" in
-  ps) [[ -n "\${FAKE_PS:-}" ]] && echo "$FAKE_PS"; exit 0 ;;
+  ps) [[ -n "\${FAKE_PS:-}" ]] && echo "$FAKE_PS"; exit "\${FAKE_PS_RC:-0}" ;;
   exec) case "\${FAKE_NUL:-}" in
           end) printf '%s\\0\\n' "$FAKE_OUT" ;;
           start) printf '\\0%s\\n' "$FAKE_OUT" ;;
@@ -78,7 +78,24 @@ test("AT6: exit 0 on done, 1 on fail-*, 3 while waiting; the output is exactly t
 test("AT6: skipped (3) without docker or without a running API container", () => {
   assert.equal(run("", 0, {}, { docker: false }).code, 3);
   assert.equal(run("", 0, { FAKE_PS: "" }).code, 3);
-  assert.equal(run("", 0, { FAKE_PS: "not-an-id" }).code, 3);
+});
+
+test("AT6: without jq or tr on the server the check fails (1), it does not skip", () => {
+  for (const missing of ["jq", "tr"]) {
+    const dir = bin();
+    rmSync(join(dir, missing));
+    const r = spawnSync(join(dir, "bash"), [CHECK], { env: { PATH: dir, FAKE_DIR: dir, FAKE_PS: ID, FAKE_OUT: line(DONE), FAKE_RC: "0" }, encoding: "utf8" });
+    assert.equal(r.status, 1, missing);
+    assert.ok(!r.stdout.includes("{"), missing);
+  }
+});
+
+test("AT6: a docker ps error or an odd listing is a failure, never a skip (Codex PR291-r3)", () => {
+  for (const env of [{ FAKE_PS_RC: "1", FAKE_PS: "" }, { FAKE_PS_RC: "124", FAKE_PS: "" }, { FAKE_PS_RC: "1" }, { FAKE_PS: "not-an-id" }]) {
+    const r = run(line(DONE), 0, env);
+    assert.equal(r.code, 1, JSON.stringify(env));
+    assert.ok(!r.log.includes("exec "), `no exec after a failed listing: ${JSON.stringify(env)}`);
+  }
 });
 
 test("AT6: a line that disagrees with its exit, its evidence, or its shape fails, and is not printed", () => {
@@ -116,6 +133,17 @@ test("AT6: a line that disagrees with its exit, its evidence, or its shape fails
     // Codex PR291-r1: an escaped trailing newline in projectId does not pass the UUID shape (\z, not $).
     [JSON.stringify({ ...d, projectId: `${P}\n` }), 0],
     [JSON.stringify({ ...d, projectId: `${P}x` }), 0],
+    // Pre-review (r4): a reordered line is not the CLI's output, at the top level, in cards or tasks, or in the short forms.
+    [JSON.stringify(Object.fromEntries(Object.entries(d).reverse())), 0],
+    [JSON.stringify({ ...d, cards: Object.fromEntries(Object.entries(d.cards).reverse()) }), 0],
+    [JSON.stringify({ ...d, tasks: Object.fromEntries(Object.entries(d.tasks).reverse()) }), 0],
+    [JSON.stringify((({ command, phase, ...rest }) => ({ phase, command, ...rest }))(d)), 0],
+    ['{"command":"step","exit":3,"code":"g2-run-off","phase":"not-seeded"}', 3],
+    ['{"error":"g2-run-error","command":"step"}', 1],
+    // Codex PR291-r3: a count the CLI cannot print (above Number.MAX_SAFE_INTEGER; g2Evidence writes -1) is refused,
+    // even with the matching fail-bad-count result.
+    [JSON.stringify({ ...d, scanHits: 9007199254740992, phase: "fail", code: "fail-bad-count", exit: 1 }), 1],
+    [JSON.stringify({ ...d, linearActive: 9999999999999999, phase: "fail", code: "fail-bad-count", exit: 1 }), 1],
   ];
   // Codex PR291-r2: a NUL byte anywhere in stdout (bash would drop it silently) is refused, never stripped.
   for (const at of ["end", "start", "mid"]) {
@@ -149,6 +177,11 @@ test("AT6 cross-check: the check's jq port of g2Phase equals the built g2Phase o
               if (no !== undefined) { cards[G2_REJECT] = no; tasks[G2_REJECT] = noT; }
               rows.push({ stage, owned, cards, tasks, linearProjectRows, linearActive, ...(scan ? (scan[1] === null ? { scanHits: scan[0] } : { scanHits: scan[0], scanErrors: scan[1] }) : {}) });
             }
+  // Pre-review (r4): every stage and every task status the TS lists hold, so the port's value lists are compared on all of them.
+  for (const stage of ["intake", "provisioning", "building", "preview", "live", "archived", "purged"])
+    for (const t of ["blocked", "ready", "running", "done", "failed", "deadlocked", "missing"])
+      for (const c of ["pending", "approved", "rejected", "expired"])
+        rows.push({ stage, owned: true, cards: { [G2_APPROVE]: c, [G2_REJECT]: "rejected" }, tasks: { [G2_APPROVE]: t, [G2_REJECT]: t }, linearProjectRows: 1, linearActive: 0, scanHits: 0, scanErrors: 0 });
   assert.ok(rows.length > 20_000, String(rows.length));
   const r = spawnSync("jq", ["-c", `${PORT}\ng2phase`], { input: rows.map((x) => JSON.stringify(x)).join("\n"), encoding: "utf8", maxBuffer: 1 << 28 });
   assert.equal(r.status, 0, r.stderr);

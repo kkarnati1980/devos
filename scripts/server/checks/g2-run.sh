@@ -11,8 +11,12 @@ set -uo pipefail
 command -v docker >/dev/null 2>&1 || { echo "skipped: docker not installed (DevOS not deployed yet)"; exit 3; }
 command -v jq >/dev/null 2>&1 || { echo "g2-run: jq is not installed on the server"; exit 1; }
 command -v tr >/dev/null 2>&1 || { echo "g2-run: tr is not installed on the server"; exit 1; }
-ID="$(timeout -k 1 3 docker ps --filter label=io.devos.service=api --filter status=running --format '{{.ID}}' 2>/dev/null | head -n1)"
-[[ "$ID" =~ ^[0-9a-f]{12,64}$ ]] || { echo "skipped: no running DevOS API container (DevOS not deployed yet)"; exit 3; }
+# Skip only on a listing that worked and found no API container; a docker error or timeout is a failure (Codex PR291-r3).
+ps_out="$(timeout -k 1 3 docker ps --filter label=io.devos.service=api --filter status=running --format '{{.ID}}' 2>/dev/null)"; ps_rc=$?
+[[ "$ps_rc" -eq 0 ]] || { echo "g2-run: docker ps failed (exit $ps_rc)"; exit 1; }
+[[ -n "$ps_out" ]] || { echo "skipped: no running DevOS API container (DevOS not deployed yet)"; exit 3; }
+ID="${ps_out%%$'\n'*}"
+[[ "$ID" =~ ^[0-9a-f]{12,64}$ ]] || { echo "g2-run: docker ps printed an unexpected container id"; exit 1; }
 
 # BEGIN g2phase (jq port of g2Phase in apps/api/src/g2-run.ts; the cross-check test runs both over one table)
 read -r -d '' G2PHASE <<'JQ'
@@ -51,7 +55,8 @@ JQ
 
 # The line's exact shape, then the recomputed phase. Prints "ok <exit>" or "bad".
 read -r -d '' ACCEPT <<'JQ'
-def count: type == "number" and (tojson | test("\\A(-1|0|[1-9][0-9]{0,15})\\z"));
+# A count the CLI can print: -1 (a malformed stored count) or a whole number up to Number.MAX_SAFE_INTEGER (g2Evidence).
+def count: type == "number" and (tojson | test("\\A(-1|0|[1-9][0-9]{0,15})\\z")) and . <= 9007199254740991;
 def statusmap($vals): type == "object" and (keys - ["g2-run.approve-me", "g2-run.reject-me"] == []) and ([.[]] | all(type == "string" and (. as $v | $vals | index([$v]) != null)));
 def full:
   ((keys - ["scanHits", "scanErrors"]) == ["cards", "code", "command", "exit", "linearActive", "linearProjectRows", "owned", "phase", "projectId", "stage", "tasks"])
@@ -65,9 +70,18 @@ def full:
   and ((.cards | keys) == (.tasks | keys))
   and (.linearProjectRows | count) and (.linearActive | count)
   and ({phase, code, exit} == (del(.command, .phase, .code, .exit, .projectId) | g2phase));
+# The object rebuilt in the CLI's own key order: {command, ...g2Report} (g2Report: phase, code, exit, projectId, then
+# g2Evidence's order), cards and tasks keyed in the SQL's ORDER BY action. jq keeps input key order, so comparing tojson
+# of this rebuild with the raw line refuses a reordered line as well as any other spelling (design note, PR291-r4 pre-review).
+def ordered: if type == "object" then to_entries | sort_by(.key) | from_entries else . end;
+def canon:
+  if (keys == ["command", "error"]) then {command, error}
+  elif (keys == ["code", "command", "exit", "phase"]) then {command, phase, code, exit}
+  else {command, phase, code, exit, projectId, stage, owned, cards: (.cards | ordered), tasks: (.tasks | ordered), linearProjectRows, linearActive}
+    + (if has("scanHits") or has("scanErrors") then {scanHits, scanErrors} else {} end) end;
 . as $raw
 | (try fromjson catch null) as $v
-| if ($v | type) != "object" or ($v | tojson) != $raw or $v.command != "step" then "bad"
+| if ($v | type) != "object" or ($v | canon | tojson) != $raw or $v.command != "step" then "bad"
   elif ($v | keys) == ["command", "error"] then (if (["g2-run-seed-failed", "g2-run-not-wired", "g2-run-error", "g2-run-outcome-unknown"] | index([$v.error]) != null) and $rc == "1" then "ok 1" else "bad" end)
   elif ($v | keys) == ["code", "command", "exit", "phase"] then
     (if (($v.phase == "not-seeded" and (["not-seeded", "g2-run-off", "g2-run-busy", "database-not-configured"] | index([$v.code]) != null) and ($v.exit | tojson) == "3")
@@ -77,7 +91,7 @@ def full:
   else "bad" end
 JQ
 
-# timeout -k bounds the docker client here; the CLI inside the container bounds itself (104 s, decision 3),
+# timeout -k bounds the docker client here; the CLI inside the container bounds itself (109 s: decision 3 and the design note "The deadline reports, it does not decide"),
 # because killing the client does not stop a process already running in the container.
 # The whole stdout must be exactly one line and its newline (the CLI writes nothing else there): the trailing marker keeps
 # command substitution from stripping extra blank lines, and anything before or after the line is refused. Command
