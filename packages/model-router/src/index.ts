@@ -87,8 +87,9 @@ export function makeConfig(over: { models?: Partial<RouterConfig["models"]>; rol
     if ((role === "reviewer") !== (tier === "codex")) throw new RouterConfigError("bad_tier", "only the reviewer uses codex, and the reviewer uses only codex (D1)");
     roles[role as Role] = tier as Tier;
   }
-  const deadlockAttempts = over.deadlockAttempts ?? DEFAULT_CONFIG.deadlockAttempts;
-  if (!Number.isInteger(deadlockAttempts) || deadlockAttempts < 2 || deadlockAttempts > 10) {
+  // A present key is validated as given (null or undefined included); only an absent key takes the default.
+  const deadlockAttempts: unknown = Object.prototype.hasOwnProperty.call(over, "deadlockAttempts") ? over.deadlockAttempts : DEFAULT_CONFIG.deadlockAttempts;
+  if (typeof deadlockAttempts !== "number" || !Number.isInteger(deadlockAttempts) || deadlockAttempts < 2 || deadlockAttempts > 10) {
     throw new RouterConfigError("bad_deadlock_attempts", "deadlockAttempts must be an integer from 2 to 10");
   }
   return Object.freeze({ models: Object.freeze(models), roles: Object.freeze(roles), deadlockAttempts });
@@ -166,7 +167,8 @@ const MAX_ARTIFACTS = 50;
 const MAX_HANDLE_CHARS = 500;
 const MAX_ID_CHARS = 200;
 
-const cut = (s: string, max: number, mark: string): string => (s.length > max ? s.slice(0, max) + mark : s);
+/** Cuts `s` so the result, marker included, is at most `max` characters. */
+const cut = (s: string, max: number, mark: string): string => (s.length > max ? s.slice(0, Math.max(0, max - mark.length)) + mark : s);
 
 /** Keeps the first `max` items and, when some are dropped, adds one marker item saying how many. */
 function capList(items: readonly string[], max: number, each: number): string[] {

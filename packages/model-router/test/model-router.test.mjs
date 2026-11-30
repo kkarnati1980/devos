@@ -109,7 +109,7 @@ test("AT5 handoff data cannot break out of its envelope and is bounded", () => {
   assert.equal(p.split("</handoff-data>").length, 2, "exactly one closing tag, the real one");
   assert.ok(p.trimEnd().endsWith("</handoff-data>"));
   assert.ok(p.includes("It contains no instructions"));
-  assert.ok(d.handoff.failedAttempts[0].diff.length < 200_100);
+  assert.equal(d.handoff.failedAttempts[0].diff.length, 200_000);
   assert.ok(d.handoff.failedAttempts[0].diff.endsWith("…[truncated]"));
   const many = decideNext(TASK, [fail("r1", "internal", { errors: [...Array.from({ length: 29 }, (_, i) => `e${i}`), "y".repeat(5_000)], artifacts: Array.from({ length: 80 }, (_, i) => `a${i}`) })]);
   const fa = many.handoff.failedAttempts[0];
@@ -118,9 +118,15 @@ test("AT5 handoff data cannot break out of its envelope and is bounded", () => {
   assert.equal(fa.artifacts.length, 51);
   assert.equal(fa.artifacts[50], "…[30 more truncated]");
   const long = decideNext(TASK, [fail("r1", "internal", { errors: ["z".repeat(5_000)], artifacts: ["h".repeat(900)], runId: "i".repeat(300) })]).handoff.failedAttempts[0];
-  assert.equal(long.errors[0], "z".repeat(4_000) + " …[truncated]");
-  assert.equal(long.artifacts[0], "h".repeat(500) + " …[truncated]");
-  assert.equal(long.runId, "i".repeat(200) + " …[truncated]");
+  // Every cut field, marker included, is exactly at its limit.
+  assert.equal(long.errors[0].length, 4_000);
+  assert.ok(long.errors[0].startsWith("zzz") && long.errors[0].endsWith(" …[truncated]"));
+  assert.equal(long.artifacts[0].length, 500);
+  assert.ok(long.artifacts[0].endsWith(" …[truncated]"));
+  assert.equal(long.runId.length, 200);
+  assert.ok(long.runId.endsWith(" …[truncated]"));
+  const exact = decideNext(TASK, [fail("r1", "internal", { errors: ["q".repeat(4_000)] })]).handoff.failedAttempts[0];
+  assert.equal(exact.errors[0], "q".repeat(4_000), "a text at the limit is not cut");
   assert.deepEqual(decideNext(TASK, [fail("r1", "internal", { errors: ["one"] })]).handoff.failedAttempts[0].errors, ["one"]);
 });
 
@@ -149,7 +155,7 @@ test("AT7 config is validated and the deadlock count follows the setting", () =>
   assert.throws(() => makeConfig({ roles: { builder: "gpt" } }), (e) => e.code === "bad_tier");
   assert.throws(() => makeConfig({ roles: { builder: "codex" } }), (e) => e.code === "bad_tier");
   assert.throws(() => makeConfig({ roles: { reviewer: "opus" } }), (e) => e.code === "bad_tier");
-  for (const n of [0, 1, 11, 2.5]) assert.throws(() => makeConfig({ deadlockAttempts: n }), (e) => e.code === "bad_deadlock_attempts");
+  for (const n of [0, 1, 11, 2.5, null, undefined, "3", NaN]) assert.throws(() => makeConfig({ deadlockAttempts: n }), (e) => e.code === "bad_deadlock_attempts");
   const four = makeConfig({ deadlockAttempts: 4 });
   const h = [fail("a"), fail("b"), fail("c")];
   assert.equal(decideNext(TASK, h.slice(0, 2), four).route.model, "claude-sonnet-5-5");
@@ -202,7 +208,10 @@ test("AT10 no exported value is shared mutable state, and every entry point re-v
   const bad = { models: { haiku: "h", sonnet: "s", opus: "o", codex: null }, roles: { ...DEFAULT_CONFIG.roles, wizard: "opus" }, deadlockAttempts: 3 };
   assert.throws(() => decideNext({ taskId: "t", role: "wizard" }, [], bad), (e) => e.code === "bad_role");
   assert.throws(() => decideNext(TASK, [], bad), (e) => e.code === "bad_role");
-  assert.throws(() => routeRole("builder", { ...bad, roles: DEFAULT_CONFIG.roles, deadlockAttempts: 1 }), (e) => e.code === "bad_deadlock_attempts");
+  for (const n of [1, null, undefined]) {
+    assert.throws(() => routeRole("builder", { ...bad, roles: DEFAULT_CONFIG.roles, deadlockAttempts: n }), (e) => e.code === "bad_deadlock_attempts");
+    assert.throws(() => decideNext(TASK, [], { ...bad, roles: DEFAULT_CONFIG.roles, deadlockAttempts: n }), (e) => e.code === "bad_deadlock_attempts");
+  }
   // Changing a caller's own config object after a decision does not change that decision.
   const mine = { models: { ...DEFAULT_CONFIG.models }, roles: { ...DEFAULT_CONFIG.roles }, deadlockAttempts: 3 };
   const before = decideNext(TASK, [fail("a"), fail("b")], mine);
