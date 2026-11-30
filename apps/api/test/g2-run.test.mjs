@@ -170,10 +170,14 @@ test("AT4: the CLI prints fixed codes, ids and counts only; errors are reduced t
     assert.ok(!("reason" in (await st.rows()).cards[0]));
     const boom = await g2Cli(["report"], async () => { throw new Error(`connect failed password=${KEY}`); });
     assert.deepEqual(boom, { code: 1, out: { command: "report", error: "g2-run-error" } });
-    const fixed = await g2Cli(["step"], async () => { throw new Error("g2-run-seed-failed"); });
-    assert.deepEqual(fixed.out, { command: "step", error: "g2-run-seed-failed" });
+    const fixed = await g2Cli(["report"], async () => { throw new Error("g2-run-seed-failed"); });
+    assert.deepEqual(fixed.out, { command: "report", error: "g2-run-seed-failed" });
+    // Codex PR290-r8: in a step, only the in-transaction not-wired code is a known failure; every other error is an unknown outcome.
+    assert.deepEqual((await g2Cli(["step"], async () => { throw new Error("g2-run-not-wired"); })).out, { command: "step", error: "g2-run-not-wired" });
+    assert.deepEqual((await g2Cli(["step"], async () => { throw new Error("g2-run-seed-failed"); })).out, { command: "step", error: "g2-run-outcome-unknown" });
     const near = await g2Cli(["step"], async () => { throw new Error("g2-run-connect-refused-hunter2"); });
-    assert.deepEqual(near.out, { command: "step", error: "g2-run-error" }, "only the fixed list, not the prefix");
+    assert.deepEqual(near.out, { command: "step", error: "g2-run-outcome-unknown" }, "only the fixed list, not the prefix; an unrecognised error in a step leaves its outcome unknown (Codex PR290-r8)");
+    assert.deepEqual((await g2Cli(["step"], async () => { throw new Error("Connection terminated unexpectedly"); })).out, { command: "step", error: "g2-run-outcome-unknown" }, "a dropped COMMIT acknowledgement is not a known failure");
     assert.equal(g2ErrorCode("g2-run-error"), "g2-run-error", "a thrown non-Error is the generic code");
     assert.equal(g2ErrorCode({ message: "g2-run-seed-failed" }), "g2-run-error");
     assert.deepEqual([...G2_ERRORS], ["g2-run-seed-failed", "g2-run-not-wired", "g2-run-error", "g2-run-outcome-unknown"]);
