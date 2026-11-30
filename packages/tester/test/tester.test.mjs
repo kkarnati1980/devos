@@ -28,6 +28,10 @@ test("AT1: the plan keeps the floor, the selected modules and functional tests, 
   const flip = { ...t("AT1"), get module() { return n++ === 0 ? "F1" : "SM-17"; } };
   assert.equal(code(() => testPlan({ contractTests: [flip], selected: [] })), "bad_plan");
   assert.equal(code(() => testPlan({ contractTests: [Object.create(t("AT9"))], selected: [] })), "bad_plan");
+  // Codex PR289-r1: an own __proto__ key from parsed JSON is an unknown key, never a prototype supplying the fields.
+  const proto = JSON.parse(`{"__proto__": ${JSON.stringify(t("AT9"))}}`);
+  assert.equal(code(() => testPlan({ contractTests: [proto], selected: [] })), "bad_plan");
+  assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), command: new Array(1e9) }], selected: [] })), "bad_plan", "the cap is checked before the array is walked");
   // A bad or sparse selection is refused, not skipped.
   assert.equal(code(() => testPlan({ contractTests: [], selected: ["F1"] })), "bad_input");
   assert.equal(code(() => testPlan({ contractTests: [], selected: new Array(1) })), "bad_input");

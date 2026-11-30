@@ -73,11 +73,13 @@ export function validCommand(cmd: unknown): cmd is string[] {
  * prototype. An accessor or inherited key is refused.
  */
 function snapshot(t: Record<string, unknown>, where: string): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
+  // Codex PR289-r1: no prototype, so an own `__proto__` key is just a key (and refused as unknown), never a prototype.
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(t))) {
     if (!("value" in d)) throw new TesterError("bad_plan", `${where} has an accessor property`);
     const v = d.value as unknown;
-    out[k] = Array.isArray(v) && dense(v) && v.length <= MAX_ARGS ? [...v] : v;
+    // Codex PR289-r1: the length cap before the array is walked.
+    out[k] = Array.isArray(v) && v.length <= MAX_ARGS && dense(v) ? [...v] : v;
   }
   return out;
 }
