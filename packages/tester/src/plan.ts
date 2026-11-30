@@ -67,9 +67,25 @@ export function validCommand(cmd: unknown): cmd is string[] {
   return PROGRAM_SET.has(cmd[0] as string);
 }
 
-function parseTest(t: unknown, i: number): ContractTest {
+/**
+ * Pre-review on a1: one snapshot of the test's own data properties, read once. Every check and the entry itself use the
+ * snapshot, so a getter cannot answer one value to the check and another to the entry, and nothing is taken from the
+ * prototype. An accessor or inherited key is refused.
+ */
+function snapshot(t: Record<string, unknown>, where: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(t))) {
+    if (!("value" in d)) throw new TesterError("bad_plan", `${where} has an accessor property`);
+    const v = d.value as unknown;
+    out[k] = Array.isArray(v) && dense(v) && v.length <= MAX_ARGS ? [...v] : v;
+  }
+  return out;
+}
+
+function parseTest(raw: unknown, i: number): ContractTest {
   const where = `test ${i + 1}`;
-  if (!isObj(t)) throw new TesterError("bad_plan", `${where} is not an object`);
+  if (!isObj(raw)) throw new TesterError("bad_plan", `${where} is not an object`);
+  const t = snapshot(raw, where);
   for (const k of Object.keys(t)) if (!KEYS.has(k)) throw new TesterError("bad_plan", `${where} has an unknown key`);
   if (typeof t.id !== "string" || !TEST_ID.test(t.id)) throw new TesterError("bad_plan", `${where} has a bad id`);
   if (t.module !== undefined && (typeof t.module !== "string" || !(FLOOR_ID.test(t.module) || MODULE_ID.test(t.module)))) throw new TesterError("bad_plan", `${where} has a bad module id`);

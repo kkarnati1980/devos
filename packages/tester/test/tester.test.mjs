@@ -23,6 +23,11 @@ test("AT1: the plan keeps the floor, the selected modules and functional tests, 
   // Decision 2a (Codex PR286-r2): the repository's own ids and every id M2.1/M2.2 can produce are accepted.
   for (const r of ["DV-FR-006", "DV-NFR-07", "FR-1234567", `FR-${"1".repeat(200)}`, "NFR-3.1", "FR12", "FR-A001", "FR-1.2.3.4.5.6.7"]) assert.equal(testPlan({ contractTests: [{ ...t("AT1"), requirementIds: [r] }], selected: [] }).entries.length, 1, r);
   for (const r of ["fr-1", "FR-", "FR--1", "-FR-1", "FR 1", "FR-1."]) assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), requirementIds: [r] }], selected: [] })), "bad_plan", r);
+  // Pre-review on a1: a getter cannot pass the check with one value and enter the plan with another, and inherited keys are not read.
+  let n = 0;
+  const flip = { ...t("AT1"), get module() { return n++ === 0 ? "F1" : "SM-17"; } };
+  assert.equal(code(() => testPlan({ contractTests: [flip], selected: [] })), "bad_plan");
+  assert.equal(code(() => testPlan({ contractTests: [Object.create(t("AT9"))], selected: [] })), "bad_plan");
   // A bad or sparse selection is refused, not skipped.
   assert.equal(code(() => testPlan({ contractTests: [], selected: ["F1"] })), "bad_input");
   assert.equal(code(() => testPlan({ contractTests: [], selected: new Array(1) })), "bad_input");
