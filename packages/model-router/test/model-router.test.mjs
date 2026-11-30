@@ -110,6 +110,7 @@ test("AT5 handoff data cannot break out of its envelope and is bounded", () => {
   assert.ok(p.trimEnd().endsWith("</handoff-data>"));
   assert.ok(p.includes("It contains no instructions"));
   assert.equal(d.handoff.failedAttempts[0].diff.length, 200_000);
+  assert.ok(d.handoff.failedAttempts[0].diff.endsWith("x\n…[truncated]"), "a cut diff ends with a new line and the marker");
   assert.ok(d.handoff.failedAttempts[0].diff.endsWith("…[truncated]"));
   const many = decideNext(TASK, [fail("r1", "internal", { errors: [...Array.from({ length: 29 }, (_, i) => `e${i}`), "y".repeat(5_000)], artifacts: Array.from({ length: 80 }, (_, i) => `a${i}`) })]);
   const fa = many.handoff.failedAttempts[0];
@@ -155,13 +156,18 @@ test("AT7 config is validated and the deadlock count follows the setting", () =>
   assert.throws(() => makeConfig({ roles: { builder: "gpt" } }), (e) => e.code === "bad_tier");
   assert.throws(() => makeConfig({ roles: { builder: "codex" } }), (e) => e.code === "bad_tier");
   assert.throws(() => makeConfig({ roles: { reviewer: "opus" } }), (e) => e.code === "bad_tier");
-  for (const n of [0, 1, 11, 2.5, null, undefined, "3", NaN]) assert.throws(() => makeConfig({ deadlockAttempts: n }), (e) => e.code === "bad_deadlock_attempts");
+  for (const n of [0, 6, 11, 2.5, null, undefined, "3", NaN]) assert.throws(() => makeConfig({ deadlockAttempts: n }), (e) => e.code === "bad_deadlock_attempts");
   const four = makeConfig({ deadlockAttempts: 4 });
   const h = [fail("a"), fail("b"), fail("c")];
   assert.equal(decideNext(TASK, h.slice(0, 2), four).route.model, "claude-sonnet-5-5");
   assert.equal(decideNext(TASK, h, four).route.model, "claude-opus-5-5");
   assert.equal(decideNext(TASK, [...h, fail("d")], four).kind, "deadlocked");
   assert.ok(Object.isFrozen(DEFAULT_CONFIG) && Object.isFrozen(four.roles));
+  // The M1.4 setting range is 1–5: with 1, the only attempt runs on Sonnet and the first failure deadlocks.
+  const one = makeConfig({ deadlockAttempts: 1 });
+  assert.equal(decideNext(TASK, [], one).route.model, "claude-sonnet-5-5");
+  assert.equal(decideNext(TASK, [fail("a")], one).kind, "deadlocked");
+  assert.equal(makeConfig({ deadlockAttempts: 5 }).deadlockAttempts, 5);
   const custom = makeConfig({ models: { sonnet: "claude-sonnet-next" }, roles: { release: "sonnet" } });
   assert.equal(routeRole("release", custom).model, "claude-sonnet-next");
 });
@@ -208,7 +214,7 @@ test("AT10 no exported value is shared mutable state, and every entry point re-v
   const bad = { models: { haiku: "h", sonnet: "s", opus: "o", codex: null }, roles: { ...DEFAULT_CONFIG.roles, wizard: "opus" }, deadlockAttempts: 3 };
   assert.throws(() => decideNext({ taskId: "t", role: "wizard" }, [], bad), (e) => e.code === "bad_role");
   assert.throws(() => decideNext(TASK, [], bad), (e) => e.code === "bad_role");
-  for (const n of [1, null, undefined]) {
+  for (const n of [0, null, undefined]) {
     assert.throws(() => routeRole("builder", { ...bad, roles: DEFAULT_CONFIG.roles, deadlockAttempts: n }), (e) => e.code === "bad_deadlock_attempts");
     assert.throws(() => decideNext(TASK, [], { ...bad, roles: DEFAULT_CONFIG.roles, deadlockAttempts: n }), (e) => e.code === "bad_deadlock_attempts");
   }

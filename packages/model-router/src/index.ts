@@ -89,8 +89,8 @@ export function makeConfig(over: { models?: Partial<RouterConfig["models"]>; rol
   }
   // A present key is validated as given (null or undefined included); only an absent key takes the default.
   const deadlockAttempts: unknown = Object.prototype.hasOwnProperty.call(over, "deadlockAttempts") ? over.deadlockAttempts : DEFAULT_CONFIG.deadlockAttempts;
-  if (typeof deadlockAttempts !== "number" || !Number.isInteger(deadlockAttempts) || deadlockAttempts < 2 || deadlockAttempts > 10) {
-    throw new RouterConfigError("bad_deadlock_attempts", "deadlockAttempts must be an integer from 2 to 10");
+  if (typeof deadlockAttempts !== "number" || !Number.isInteger(deadlockAttempts) || deadlockAttempts < 1 || deadlockAttempts > 5) {
+    throw new RouterConfigError("bad_deadlock_attempts", "deadlockAttempts must be an integer from 1 to 5 (the M1.4 app_settings range)");
   }
   return Object.freeze({ models: Object.freeze(models), roles: Object.freeze(roles), deadlockAttempts });
 }
@@ -121,7 +121,8 @@ export function routeRole(role: Role, config: RouterConfig = DEFAULT_CONFIG): Ro
  */
 export function ladderTier(base: Tier, n: number, deadlockAttempts: number): Tier {
   if (base === "codex") throw new RouterConfigError("bad_tier", "the reviewer has no escalation ladder (M3.4 owns review rounds and the tie-break)");
-  return n >= deadlockAttempts ? "opus" : base;
+  // Opus is the escalation, so it needs an earlier failure: with a count of 1 the only attempt runs on the base tier.
+  return n >= 2 && n >= deadlockAttempts ? "opus" : base;
 }
 
 /** One finished run of the task, oldest first. */
