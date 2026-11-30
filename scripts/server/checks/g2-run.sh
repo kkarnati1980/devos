@@ -107,7 +107,8 @@ JQ
 # substitution drops NUL bytes silently, so tr turns each into \001 first: a control byte no accepted line can hold.
 # head -c keeps at most 4002 bytes (the longest accepted line, 4000, its newline and one more), so a noisy container's
 # output is never held whole: anything longer is refused below, and a CLI cut off by the closed pipe is refused too.
-raw="$( { timeout -k 1 112 docker exec "$ID" node deploy/with-db-url.mjs node apps/api/dist/g2-run-cli.js step 2>/dev/null | head -c 4002; printf 'rc=%d' "$?"; } | tr '\000' '\001')"
+# tr runs inside the marked pipeline (Codex PR293-r2), so under pipefail the marker's status covers docker, head and tr.
+raw="$( { timeout -k 1 112 docker exec "$ID" node deploy/with-db-url.mjs node apps/api/dist/g2-run-cli.js step 2>/dev/null | head -c 4002 | tr '\000' '\001'; printf 'rc=%d' "$?"; } )"
 rc="${raw##*rc=}"; out="${raw%rc=*}"
 [[ -n "$out" ]] || { echo "g2-run: the CLI printed no report line (exit $rc)"; exit 1; }
 line="${out%$'\n'}"

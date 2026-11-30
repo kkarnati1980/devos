@@ -93,6 +93,17 @@ test("AT6: without jq or tr on the server the check fails (1), it does not skip"
   }
 });
 
+test("AT6: a tr that passes the line on but exits non-zero is a failure (Codex PR293-r2)", () => {
+  const dir = bin();
+  rmSync(join(dir, "tr"));
+  const real = ["/usr/bin/tr", "/bin/tr"].find((p) => existsSync(p));
+  writeFileSync(join(dir, "tr"), `#!/usr/bin/env bash\n"${real}" "$@"; exit 5\n`); chmodSync(join(dir, "tr"), 0o755);
+  const r = spawnSync(join(dir, "bash"), [CHECK], { env: { PATH: dir, FAKE_DIR: dir, FAKE_PS: ID, FAKE_OUT: line(DONE), FAKE_RC: "0" }, encoding: "utf8" });
+  rmSync(dir, { recursive: true, force: true });
+  assert.equal(r.status, 1);
+  assert.ok(!r.stdout.includes("{"));
+});
+
 test("AT6: a validator that prints a verdict but exits non-zero is a failure (Codex PR293-r1)", () => {
   const dir = bin();
   rmSync(join(dir, "jq"));
@@ -147,7 +158,7 @@ test("AT6: tool output is bounded in bytes before it is held, and too much of it
   // Both docker calls pipe into head -c before anything holds their output.
   const src = readFileSync(CHECK, "utf8");
   assert.match(src, /docker ps [^\n]*2>\/dev\/null \| head -c 6501 \| tr/);
-  assert.match(src, /g2-run-cli\.js step 2>\/dev\/null \| head -c 4002;/);
+  assert.match(src, /g2-run-cli\.js step 2>\/dev\/null \| head -c 4002 \| tr '\\000' '\\001'; printf 'rc=%d' "\$\?"; \} \)"/);
 });
 
 test("AT6: a line that disagrees with its exit, its evidence, or its shape fails, and is not printed", () => {
