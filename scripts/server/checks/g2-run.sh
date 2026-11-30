@@ -12,11 +12,17 @@ command -v docker >/dev/null 2>&1 || { echo "skipped: docker not installed (DevO
 command -v jq >/dev/null 2>&1 || { echo "g2-run: jq is not installed on the server"; exit 1; }
 command -v tr >/dev/null 2>&1 || { echo "g2-run: tr is not installed on the server"; exit 1; }
 # Skip only on a listing that worked and found no API container; a docker error or timeout is a failure (Codex PR291-r3).
-ps_out="$(timeout -k 1 3 docker ps --filter label=io.devos.service=api --filter status=running --format '{{.ID}}' 2>/dev/null)"; ps_rc=$?
-[[ "$ps_rc" -eq 0 ]] || { echo "g2-run: docker ps failed (exit $ps_rc)"; exit 1; }
+# The whole listing is judged, not its first line (Codex PR291-r4): every line must be a container id, a NUL is mapped
+# to \001 so it is refused rather than dropped, and the first id is used (design note "Judge the whole output").
+# A trailing marker keeps the listing's own trailing newlines, which $(...) would drop (pre-review of r5): docker prints
+# each id and a newline, so the listing is "" (no container) or one or more "id\n", and nothing else.
+ps_raw="$(timeout -k 1 3 docker ps --filter label=io.devos.service=api --filter status=running --format '{{.ID}}' 2>/dev/null | tr '\000' '\001'; printf '.%d' "$?")"
+ps_rc="${ps_raw##*.}"; ps_out="${ps_raw%.*}"
+[[ "$ps_rc" == 0 ]] || { echo "g2-run: docker ps failed (exit $ps_rc)"; exit 1; }
 [[ -n "$ps_out" ]] || { echo "skipped: no running DevOS API container (DevOS not deployed yet)"; exit 3; }
+PS_RE=$'^([0-9a-f]{12,64}\n)+$'
+[[ "$ps_out" =~ $PS_RE ]] || { echo "g2-run: docker ps printed an unexpected container id"; exit 1; }
 ID="${ps_out%%$'\n'*}"
-[[ "$ID" =~ ^[0-9a-f]{12,64}$ ]] || { echo "g2-run: docker ps printed an unexpected container id"; exit 1; }
 
 # BEGIN g2phase (jq port of g2Phase in apps/api/src/g2-run.ts; the cross-check test runs both over one table)
 read -r -d '' G2PHASE <<'JQ'

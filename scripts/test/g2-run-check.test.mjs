@@ -16,7 +16,7 @@ const P = "11111111-2222-4333-8444-555555555555";
 const FAKE = `#!/usr/bin/env bash
 echo "$*" >> "$FAKE_DIR/docker.log"
 case "$1" in
-  ps) [[ -n "\${FAKE_PS:-}" ]] && echo "$FAKE_PS"; exit "\${FAKE_PS_RC:-0}" ;;
+  ps) if [[ -n "\${FAKE_PS_RAW+x}" ]]; then printf '%b' "$FAKE_PS_RAW"; elif [[ -n "\${FAKE_PS:-}" ]]; then printf '%b\\n' "$FAKE_PS"; fi; exit "\${FAKE_PS_RC:-0}" ;;
   exec) case "\${FAKE_NUL:-}" in
           end) printf '%s\\0\\n' "$FAKE_OUT" ;;
           start) printf '\\0%s\\n' "$FAKE_OUT" ;;
@@ -91,10 +91,26 @@ test("AT6: without jq or tr on the server the check fails (1), it does not skip"
 });
 
 test("AT6: a docker ps error or an odd listing is a failure, never a skip (Codex PR291-r3)", () => {
-  for (const env of [{ FAKE_PS_RC: "1", FAKE_PS: "" }, { FAKE_PS_RC: "124", FAKE_PS: "" }, { FAKE_PS_RC: "1" }, { FAKE_PS: "not-an-id" }]) {
+  for (const env of [{ FAKE_PS_RC: "1", FAKE_PS: "" }, { FAKE_PS_RC: "124", FAKE_PS: "" }, { FAKE_PS_RC: "1" }, { FAKE_PS: "not-an-id" },
+    // Codex PR291-r4: the whole listing is judged, not its first line.
+    { FAKE_PS: `${ID}\\nnot-an-id` }, { FAKE_PS: `${ID}\\n\\n${ID}` }, { FAKE_PS: `${ID}\\n${ID} x` }, { FAKE_PS: `${ID}\\r` },
+    { FAKE_PS: `${ID}\\0` }, { FAKE_PS: `abc\\0def012345` }, { FAKE_PS: ` ${ID}` }, { FAKE_PS: ID.toUpperCase() },
+    // Pre-review of r5: trailing blank lines, blank-only output and a missing final newline, exactly as printed.
+    { FAKE_PS_RAW: `${ID}\\n\\n` }, { FAKE_PS_RAW: `${ID}\\n\\n\\n` }, { FAKE_PS_RAW: "\\n" }, { FAKE_PS_RAW: "\\n\\n\\n" }, { FAKE_PS_RAW: ID },
+    { FAKE_PS_RAW: `${ID}\\n${ID}` }, { FAKE_PS_RAW: `${ID}\\n.0` }]) {
     const r = run(line(DONE), 0, env);
     assert.equal(r.code, 1, JSON.stringify(env));
     assert.ok(!r.log.includes("exec "), `no exec after a failed listing: ${JSON.stringify(env)}`);
+  }
+});
+
+test("AT6: a listing of only container ids is accepted, and the first id is the one used (Codex PR291-r4)", () => {
+  const other = "0123456789ab";
+  for (const ps of [`${ID}\\n`, `${ID}\\n${other}\\n`, `${ID}\\n${other}\\n${"f".repeat(64)}\\n`]) {
+    const r = run(line(DONE), 0, { FAKE_PS_RAW: ps });
+    assert.equal(r.code, 0, ps);
+    assert.match(r.log, new RegExp(`^exec .*\\b${ID}\\b`, "m"), ps);
+    assert.ok(!r.log.includes(`exec ${other}`) && !new RegExp(`exec .*\\b${other}\\b`).test(r.log), ps);
   }
 });
 
