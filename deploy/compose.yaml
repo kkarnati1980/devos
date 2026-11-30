@@ -101,6 +101,13 @@ services:
       DEVOS_PROJECT_PORTS: ${DEVOS_PROJECT_PORTS:-}
       DEVOS_GITHUB_OWNER: ${DEVOS_GITHUB_OWNER:?DEVOS_GITHUB_OWNER is required}
       DEVOS_COOLIFY_SERVER_UUID: ${DEVOS_COOLIFY_SERVER_UUID:?DEVOS_COOLIFY_SERVER_UUID is required}
+      # M2.6-c (DEVOS-257): the Linear mirror's switch, team and optional project allow-list, by name. Off by default:
+      # switching it on spends Linear capacity on KK's plan (M2.6 decision 2), so only KK's answer turns it on. None is
+      # a secret (the key is the vault's `linear_api_key`). Empty defaults (PR20-r2): the api reads a blank switch as off,
+      # a blank team key as DEVOS and a blank list as every project.
+      DEVOS_LINEAR_SYNC: ${DEVOS_LINEAR_SYNC:-}
+      DEVOS_LINEAR_TEAM_KEY: ${DEVOS_LINEAR_TEAM_KEY:-}
+      DEVOS_LINEAR_SYNC_PROJECTS: ${DEVOS_LINEAR_SYNC_PROJECTS:-}
     ports:
       # M1.2 deploy requirement: published on the host directly (no proxy), so the tailnet peer
       # address reaches the whois identity check.

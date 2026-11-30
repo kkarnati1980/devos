@@ -29,7 +29,7 @@ function startSchedule(tick, { intervalMs, log }) {
   arm();
   return { stop: async () => { stopped = true; clearTimeout(timer); await running; } };
 }
-import { buildLinearSync } from "../dist/linear-sync-runtime.js";
+import { buildLinearSync, buildLinearTeardown, syncProjectSlugs, SYNC_PROJECTS_MAX } from "../dist/linear-sync-runtime.js";
 
 const P1 = "11111111-2222-4333-8444-555555555555";
 const P2 = "22222222-2222-4333-8444-555555555555";
@@ -41,7 +41,7 @@ function fakeModule({ projects = [P1, P2], failFor = null } = {}) {
   const mod = {
     LinearClient: class { constructor(o) { this.o = o; seen.clients.push(this); } },
     graphqlApi: (client) => ({ client }),
-    listActiveProjects: async (db) => { seen.lists++; assert.equal(db.tag, "db"); return projects; },
+    listActiveProjects: async (db, opts) => { seen.lists++; seen.listOpts = [...(seen.listOpts ?? []), opts]; assert.equal(db.tag, "db"); return projects; },
     lockedSyncOne: (db, api, opts) => {
       seen.teamKeys.push(opts.teamKey);
       return async (id) => {
@@ -158,4 +158,50 @@ test("buildRuntime: the Linear sync is null when switched off, and with no loade
   const on = await buildRuntime({ ...env, ...ON, DEVOS_VAULT_KEY: randomBytes(32).toString("base64") }, { ...opts, loadLinearSync: async () => fakeModule().mod });
   assert.equal(typeof on.linearSync?.start, "function");
   assert.equal(typeof on.linearSync?.stop, "function");
+});
+
+// M2.6-c (DEVOS-257, docs/modules/M2.6.md "M2.6-c decisions"): the optional project allow-list and the blank team key.
+test("M2.6-c AT10: DEVOS_LINEAR_SYNC_PROJECTS narrows the sweep to the listed slugs; unset or blank keeps every project", async () => {
+  for (const [raw, want] of [[undefined, [undefined]], ["", [undefined]], ["  ", [undefined]], [" devos-probe-g2 , other-1", [{ slugs: ["devos-probe-g2", "other-1"] }]]]) {
+    const { mod, seen } = fakeModule();
+    const env = raw === undefined ? ON : { ...ON, DEVOS_LINEAR_SYNC_PROJECTS: raw };
+    const job = buildLinearSync({ mod, db: { tag: "db" }, vault: vault(), env, log: () => {}, intervalMs: 20 });
+    job.start();
+    await sleep(35);
+    await job.stop();
+    assert.ok(seen.lists >= 1, `ticked for ${JSON.stringify(raw)}`);
+    assert.deepEqual(seen.listOpts.slice(0, 1), want, `list options for ${JSON.stringify(raw)}`);
+  }
+});
+
+test("M2.6-c AT10: a malformed allow-list turns the sync off with a fixed code, so a typo never mirrors every project", () => {
+  const { mod } = fakeModule();
+  const base = { mod, db: { tag: "db" }, vault: vault(), log: () => {} };
+  const tooMany = Array.from({ length: SYNC_PROJECTS_MAX + 1 }, (_, i) => `p${i}`).join(",");
+  for (const raw of ["a,,b", "a,", "Bad-Slug", "a b", "a;b", "a,a", "-a", "x".repeat(64), tooMany]) {
+    assert.deepEqual(buildLinearSync({ ...base, env: { ...ON, DEVOS_LINEAR_SYNC_PROJECTS: raw } }), { off: "linear-sync-projects-invalid" }, raw);
+    assert.equal(syncProjectSlugs(raw), null, raw);
+  }
+  assert.deepEqual(syncProjectSlugs(Array.from({ length: SYNC_PROJECTS_MAX }, (_, i) => `p${i}`).join(",")).length, SYNC_PROJECTS_MAX);
+  // Off stays off whatever the list says (the switch is checked first).
+  assert.deepEqual(buildLinearSync({ ...base, env: { DEVOS_LINEAR_SYNC_PROJECTS: "a,,b" } }), { off: "linear-sync-disabled" });
+});
+
+test("M2.6-c: a blank DEVOS_LINEAR_TEAM_KEY (as compose passes an unset value) means DEVOS for the sync and the teardown", async () => {
+  const { mod, seen } = fakeModule();
+  const job = buildLinearSync({ mod, db: { tag: "db" }, vault: vault(), env: { ...ON, DEVOS_LINEAR_TEAM_KEY: "" }, log: () => {}, intervalMs: 20 });
+  assert.equal(typeof job.start, "function");
+  assert.deepEqual(seen.teamKeys, ["DEVOS"]);
+  await job.stop();
+  const teams = [];
+  const tmod = {
+    LinearClient: class { constructor(o) { this.o = o; } },
+    graphqlApi: (client) => ({ client }),
+    linearTeardownOps: () => [],
+    linearScanner: (_api, teamKey) => { teams.push(teamKey); return { name: "linear" }; },
+  };
+  const parts = buildLinearTeardown({ mod: tmod, db: { tag: "db" }, vault: vault(), env: { ...ON, DEVOS_LINEAR_TEAM_KEY: " " }, providerError: (p, c, m) => new Error(`${p} ${c} ${m}`) });
+  assert.equal(typeof parts, "function", JSON.stringify(parts));
+  parts("11111111-2222-4333-8444-555555555555");
+  assert.deepEqual(teams, ["DEVOS"]);
 });

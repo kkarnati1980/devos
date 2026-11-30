@@ -30,6 +30,16 @@ test("AT8 on Postgres: archived and purged projects are not listed; active ones 
   for (const gone of [archivedStage, purged, archivedAt]) assert.ok(!ids.includes(gone), `${gone} must be skipped`);
 });
 
+test("M2.6-c AT10 on Postgres: a slug allow-list lists only those active projects; an empty list lists none", async () => {
+  const keep = await project({ stage: "building" }); const other = await project({ stage: "building" });
+  const keptArchived = await project({ stage: "archived" });
+  const slugOf = async (id) => (await db.project.findUnique({ where: { id }, select: { slug: true } })).slug;
+  const ids = await listActiveProjects(db, { slugs: [await slugOf(keep), await slugOf(keptArchived), "no-such-project"] });
+  assert.deepEqual(ids, [keep], "only the listed active project; an archived listed one stays out");
+  assert.ok((await listActiveProjects(db)).includes(other), "without the option every active project is listed");
+  assert.deepEqual(await listActiveProjects(db, { slugs: [] }), [], "an empty allow-list is no project, never all");
+});
+
 test("AT8 on Postgres: the sweep syncs every active project under its lock and skips a project whose lock is held", async () => {
   const a = await project({ stage: "building" }); const b = await project({ stage: "preview" });
   const skipped = await project({ stage: "archived" });
