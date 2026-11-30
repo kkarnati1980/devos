@@ -14,7 +14,7 @@ export function parseG2Command(argv: string[]): G2Command | null {
 }
 
 /** The only error codes this CLI prints (Codex PR278-r2: a fixed list, not a pattern). */
-export const G2_ERRORS = ["g2-run-seed-failed", "g2-run-not-wired", "g2-run-error"] as const;
+export const G2_ERRORS = ["g2-run-seed-failed", "g2-run-not-wired", "g2-run-error", "g2-run-outcome-unknown"] as const;
 /** A thrown error's message only when it is one of the fixed codes; anything else (a DB text) is hidden. */
 export function g2ErrorCode(e: unknown): string {
   const m = e instanceof Error ? e.message : "";
@@ -31,10 +31,13 @@ export async function g2Cli(argv: string[], run: (cmd: G2Command) => Promise<G2R
   if (!cmd) return { code: 2, out: { error: "usage", usage: G2_USAGE } };
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    // Codex PR290-r6: Prisma's transaction timeout and the server-side statement_timeout do not interrupt a driver
-    // query on a stalled connection, so the answer has its own client-side deadline: past it, the CLI answers
-    // `g2-run-error` (exit 1) and the process exits, whatever the connection is doing.
-    const deadline = deadlineMs === undefined ? null : new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("g2-run-error")), deadlineMs); });
+    // Design note "The deadline reports, it does not decide" (Codex PR290-r6/r7): Prisma's transaction timeout and the
+    // server-side statement_timeout do not interrupt a driver call on a stalled connection, so the answer has its own
+    // client-side deadline, set after the transaction's own limit. Past it, this run cannot know whether a COMMIT in
+    // flight landed, so it says exactly that (`g2-run-outcome-unknown`, exit 1) and the process exits, which closes the
+    // connection. The seed and both raises are one transaction: the server commits all of it or none of it, and the next
+    // step reads what is there (the seed is idempotent on the slug).
+    const deadline = deadlineMs === undefined ? null : new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("g2-run-outcome-unknown")), deadlineMs); });
     const r = await (deadline === null ? run(cmd) : Promise.race([run(cmd), deadline]));
     return { code: r.exit, out: { command: cmd, ...r } };
   } catch (e) {
@@ -44,8 +47,13 @@ export async function g2Cli(argv: string[], run: (cmd: G2Command) => Promise<G2R
   }
 }
 
-/** The CLI's own bound (contract part 2): an 8 s connection wait plus the 96 s lock transaction. */
-export const G2_DEADLINE_MS = 104_000;
+/** The lock transaction's own limit: an 8 s connection wait plus a 96 s life (12 per-call timeouts of 8 s). */
+export const G2_TX_LIMIT_MS = 8_000 + 12 * 8_000;
+/**
+ * The CLI's own bound (contract part 2): later than the transaction's own limit, so in every case but a stalled
+ * connection Prisma ends (and rolls back) the transaction first, and the deadline fires only when the driver is stuck.
+ */
+export const G2_DEADLINE_MS = G2_TX_LIMIT_MS + 4_000;
 /** Closing the connection after an answer gets at most this long; then the process exits regardless. */
 export const G2_CLOSE_MS = 1_000;
 
@@ -53,7 +61,7 @@ export const G2_CLOSE_MS = 1_000;
 // (`docker exec … node deploy/with-db-url.mjs node apps/api/dist/g2-run-cli.js <command>`).
 async function main(env: NodeJS.ProcessEnv): Promise<G2CliResult> {
   // 8 s per statement: the run lock lives 12× that (96 s) plus an 8 s connection wait, under the check's 115 s exec timeout.
-  const timeoutMs = 8_000;
+  const timeoutMs = G2_TX_LIMIT_MS / 13; // 8 s (G2_TX_LIMIT_MS is maxWait 1× plus life 12× this)
   const argv = process.argv.slice(2);
   const cmd = parseG2Command(argv);
   if (!cmd) return { code: 2, out: { error: "usage", usage: G2_USAGE } };
