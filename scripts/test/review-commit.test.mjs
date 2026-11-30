@@ -125,6 +125,12 @@ test("AT13: a label is 1-64 of [A-Za-z0-9._-] and never . or ..; the runner refu
     const r = (() => { try { execFileSync("bash", ["-c", 'source "$1"; valid_label "$2"', "x", SCRIPT, "é"], { stdio: "pipe", env: { ...process.env, LC_ALL: loc } }); return true; } catch { return false; } })();
     assert.equal(r, false, `é refused under ${loc}`);
   }
+  // Codex PR292-r1: the runner's own argument line defaults only an absent label; an explicit empty one is refused.
+  const argLabel = (...args) => { try { return execFileSync("bash", ["-c", 'src="$1"; shift; source "$src"; eval "$(grep -E "^base=" "$src")"; valid_label "$label" && printf %s "$label"', "x", SCRIPT, ...args], { encoding: "utf8", stdio: "pipe" }); } catch { return null; } };
+  assert.equal(argLabel("main", "pr", "c.md"), "review");
+  assert.equal(argLabel("main", "pr", "c.md", "PR1-r1"), "PR1-r1");
+  assert.equal(argLabel("main", "pr", "c.md", ""), null);
+  assert.equal(argLabel("main", "pr", "c.md", "../x"), null);
   // Pre-review L1: the label is checked before any work (schema check, directory, lock, clone, label paths).
   const src = fs.readFileSync(SCRIPT, "utf8");
   const at = src.indexOf('\nvalid_label "$label" || fail ');

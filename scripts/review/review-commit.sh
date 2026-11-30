@@ -130,7 +130,7 @@ PY
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 [[ "${EUID}" -eq 0 ]] || fail "run as root"
 [[ $# -ge 3 ]] || fail "usage: $0 <base-ref> <head-ref> <contract-path> [label]"
-base="$1"; head="$2"; contract="$3"; label="${4:-review}"
+base="$1"; head="$2"; contract="$3"; label="${4-review}"
 valid_label "$label" || fail "label must be 1-64 of [A-Za-z0-9._-] and not . or .."
 [[ -s "$SCHEMA" ]] || fail "missing $SCHEMA — run the M0.3 spike first"
 install -d -m 700 "$VDIR"
