@@ -2,6 +2,7 @@
 // state machine, pure. Every input value is read once into our own copy (M3.3 design note "One read per input value"):
 // arrays by index from own data descriptors, objects by their own data properties; an accessor, a hole or an inherited
 // field is refused, and a caller's iterator or prototype is never used.
+import { types } from "node:util";
 import { ReviewError } from "./errors.js";
 import { SHA } from "./verdict.js";
 
@@ -33,7 +34,8 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
 
 /** One read of an object's own data properties, exactly `keys` allowed (`optional` may be absent). */
 function fields(v: unknown, keys: readonly string[], optional: readonly string[], what: string): Record<string, unknown> {
-  if (!isObj(v)) return bad(`${what} is not an object`);
+  // Codex PR289-r3 (same class): a Proxy can answer anything to any read, so it is refused outright.
+  if (!isObj(v) || types.isProxy(v)) return bad(`${what} is not a plain object`);
   const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   const ds = Object.getOwnPropertyDescriptors(v);
   for (const k of Reflect.ownKeys(ds)) {
@@ -48,9 +50,10 @@ function fields(v: unknown, keys: readonly string[], optional: readonly string[]
 
 /** One read of an array: length once and capped, then indices from own data descriptors into a fresh array. */
 function list(v: unknown, max: number, what: string): unknown[] {
-  if (!Array.isArray(v)) return bad(`${what} is not a list`);
-  const len = v.length;
-  if (!Number.isInteger(len) || len < 0 || len > max) return bad(`${what} is too long`);
+  if (!Array.isArray(v) || types.isProxy(v)) return bad(`${what} is not a plain list`);
+  const ld = Object.getOwnPropertyDescriptor(v, "length");
+  const len = ld !== undefined && "value" in ld ? (ld.value as unknown) : undefined;
+  if (typeof len !== "number" || !Number.isInteger(len) || len < 0 || len > max) return bad(`${what} is too long`);
   const out: unknown[] = new Array<unknown>(len);
   for (let i = 0; i < len; i++) {
     const d = Object.getOwnPropertyDescriptor(v, i);

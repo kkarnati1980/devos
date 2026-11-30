@@ -99,6 +99,10 @@ test("AT4: a malformed history is refused, and every input value is read once", 
   const { proxy, revoke } = Proxy.revocable({}, {});
   revoke();
   assert.equal(code(() => nextStep(hist(H, proxy))), "bad_input");
+  // A proxy that reports a shorter length (hiding a round) is refused, as is any proxy object.
+  const shortRounds = new Proxy([cr(H, "accepted"), pass(H)], { get: (o, k) => (k === "length" ? 1 : Reflect.get(o, k)) });
+  assert.equal(code(() => nextStep(hist(H, shortRounds))), "bad_input");
+  assert.equal(code(() => nextStep(new Proxy(hist(H, []), {}))), "bad_input");
   // parseHistory returns our own copy.
   const src = hist(H, [cr(H, "accepted")]);
   parseHistory(src).rounds[0].findings.push({ id: "x", response: "accepted" });
