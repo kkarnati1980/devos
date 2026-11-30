@@ -10,7 +10,7 @@ set -uo pipefail
 EXEC_S="${G2_EXEC_SECONDS:-115}"
 command -v docker >/dev/null 2>&1 || { echo "skipped: docker not installed (DevOS not deployed yet)"; exit 3; }
 command -v jq >/dev/null 2>&1 || { echo "g2-run: jq is not installed on the server"; exit 1; }
-ID="$(timeout 5 docker ps --filter label=io.devos.service=api --filter status=running --format '{{.ID}}' 2>/dev/null | head -n1)"
+ID="$(timeout -k 2 5 docker ps --filter label=io.devos.service=api --filter status=running --format '{{.ID}}' 2>/dev/null | head -n1)"
 [[ "$ID" =~ ^[0-9a-f]{12,64}$ ]] || { echo "skipped: no running DevOS API container (DevOS not deployed yet)"; exit 3; }
 
 # BEGIN g2phase (jq port of g2Phase in apps/api/src/g2-run.ts; the cross-check test runs both over one table)
@@ -50,7 +50,7 @@ JQ
 
 # The line's exact shape, then the recomputed phase. Prints "ok <exit>" or "bad".
 read -r -d '' ACCEPT <<'JQ'
-def count: type == "number" and (tojson | test("^(-1|0|[1-9][0-9]{0,8})$"));
+def count: type == "number" and (tojson | test("^(-1|0|[1-9][0-9]{0,15})$"));
 def statusmap($vals): type == "object" and (keys - ["g2-run.approve-me", "g2-run.reject-me"] == []) and ([.[]] | all(type == "string" and (. as $v | $vals | index([$v]) != null)));
 def full:
   ((keys - ["scanHits", "scanErrors"]) == ["cards", "code", "command", "exit", "linearActive", "linearProjectRows", "owned", "phase", "projectId", "stage", "tasks"])
@@ -76,7 +76,9 @@ def full:
   else "bad" end
 JQ
 
-out="$(timeout "$EXEC_S" docker exec "$ID" node deploy/with-db-url.mjs node apps/api/dist/g2-run-cli.js step 2>/dev/null)"; rc=$?
+# timeout -k bounds the docker client here; the CLI inside the container bounds itself (104 s, decision 3),
+# because killing the client does not stop a process already running in the container.
+out="$(timeout -k 2 "$EXEC_S" docker exec "$ID" node deploy/with-db-url.mjs node apps/api/dist/g2-run-cli.js step 2>/dev/null)"; rc=$?
 line="$(printf '%s\n' "$out" | grep -m1 '^{' | head -c 4000)"
 [[ -n "$line" ]] || { echo "g2-run: the CLI printed no report line (exit $rc)"; exit 1; }
 verdict="$(printf '%s' "$line" | jq -R -r --arg rc "$rc" "$G2PHASE $ACCEPT" 2>/dev/null)"

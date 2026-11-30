@@ -51,6 +51,9 @@ test("AT6: exit 0 on done, 1 on fail-*, 3 while waiting; the output is exactly t
     [{ ...DONE, scanHits: 2 }, 1],
     // Codex PR287-r3: g2Evidence writes a malformed stored count as -1; that line is accepted as the failure it is.
     [{ ...DONE, scanHits: -1 }, 1],
+    // Pre-review: counts are not capped below the safe-integer range.
+    [{ ...DONE, stage: "archived", scanHits: undefined, scanErrors: undefined, linearProjectRows: 1_000_000_000 }, 3],
+    [{ ...DONE, scanHits: 9007199254740991 }, 1],
   ];
   for (const [e, want] of cases) {
     const clean = JSON.parse(JSON.stringify(e));
@@ -117,7 +120,7 @@ test("AT6 cross-check: the check's jq port of g2Phase equals the built g2Phase o
     for (const owned of [true, false])
       for (const ok of CARD) for (const okT of TASK)
         for (const no of CARD) for (const noT of TASK)
-          for (const [linearProjectRows, linearActive] of [[0, 0], [0, 2], [1, 0], [1, 3], [1, -1], [-1, 0]])
+          for (const [linearProjectRows, linearActive] of [[0, 0], [0, 2], [1, 0], [1, 3], [1, -1], [-1, 0], [1_000_000_000, 0], [1, 9007199254740991]])
             for (const scan of [null, [0, 0], [1, 0], [0, 1], [-1, 0], [0, null]]) {
               if ((ok === undefined && okT !== "blocked") || (no === undefined && noT !== "blocked")) continue;
               const cards = {}; const tasks = {};
