@@ -208,7 +208,7 @@ export function g2ReadReport(store: G2Store): Promise<G2Report> {
   return store.exclusive(async (s) => g2Report(await s.rows()));
 }
 
-type Db = { $transaction<T>(fn: (tx: any) => Promise<T>, o?: { timeout?: number; maxWait?: number }): Promise<T> };
+type Db = { $transaction<T>(fn: (tx: any) => Promise<T>, o?: { timeout?: number; maxWait?: number; isolationLevel?: "ReadCommitted" }): Promise<T> };
 export type G2Raise = (db: Db, input: { gate: "decision"; action: string; target: string; reason: string; projectId: string }, blocks: string[]) => Promise<{ id: string }>;
 
 /**
@@ -226,7 +226,7 @@ SELECT o.id::text AS id, o.stage, o.owned,
           FROM approval ap WHERE ap.project_id = o.id AND ap.action IN ($2, $3) ORDER BY ap.action, ap.created_at DESC, ap.id DESC) c) END AS cards,
   CASE WHEN o.owned THEN (SELECT count(*)::int FROM resource r WHERE r.project_id = o.id AND r.provider = 'linear' AND r.kind = 'project') END AS project_rows,
   CASE WHEN o.owned THEN (SELECT count(*)::int FROM resource r WHERE r.project_id = o.id AND r.provider = 'linear' AND r.status = 'active') END AS active,
-  CASE WHEN o.owned THEN (SELECT a.details FROM audit_event a WHERE a.project_id = o.id AND a.action = 'teardown.scan' AND a.actor = 'system' ORDER BY a.occurred_at DESC, a.id DESC LIMIT 1) END AS scan
+  CASE WHEN o.owned THEN (SELECT jsonb_build_object('details', a.details) FROM audit_event a WHERE a.project_id = o.id AND a.action = 'teardown.scan' AND a.actor = 'system' ORDER BY a.occurred_at DESC, a.id DESC LIMIT 1) END AS scan
 FROM o`;
 
 interface G2RowSql { id: string; stage: string; owned: boolean; cards: unknown; project_rows: number | null; active: number | null; scan: unknown }
@@ -241,9 +241,17 @@ export function g2RowsFromSql(rows: unknown): G2Rows {
   if (r.owned !== true) return { project, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
   const list = Array.isArray(r.cards) ? (r.cards as Record<string, unknown>[]) : [];
   const cards: G2Card[] = list.map((c) => ({ action: String(c.action), id: String(c.id), status: String(c.status), taskStatus: c.taskStatus == null ? null : String(c.taskStatus) }));
-  const d = r.scan as { hits?: unknown; errors?: unknown } | null | undefined;
-  // A stored scan whose lists are unreadable counts as one hit / one error, so it can never pass as clean.
-  const lastScan = d && typeof d === "object" ? { hits: Array.isArray(d.hits) ? d.hits.length : 1, errors: Array.isArray(d.errors) ? d.errors.length : 1 } : null;
+  // Codex PR290-r1: the statement wraps the newest scan row as `{details}`, so "no scan row" (SQL NULL) and a stored scan
+  // whose details are null, a scalar or an array are told apart. Any stored scan row is a scan: details that are not an
+  // object, or lists that are unreadable, count as one hit / one error, so a malformed scan is never "no scan" and never
+  // passes as clean.
+  const row = r.scan as { details?: unknown } | null | undefined;
+  let lastScan: { hits: number; errors: number } | null = null;
+  if (row !== null && row !== undefined) {
+    const d = typeof row === "object" && !Array.isArray(row) ? row.details : undefined;
+    const o = d !== null && typeof d === "object" && !Array.isArray(d) ? (d as { hits?: unknown; errors?: unknown }) : {};
+    lastScan = { hits: Array.isArray(o.hits) ? o.hits.length : 1, errors: Array.isArray(o.errors) ? o.errors.length : 1 };
+  }
   return { project, owned: true, cards, linear: { projectRows: Number(r.project_rows ?? 0), active: Number(r.active ?? 0) }, lastScan };
 }
 
@@ -309,6 +317,6 @@ export class PrismaG2Store implements G2Store {
       } finally {
         open = false;
       }
-    }, { timeout: life, maxWait: this.timeoutMs });
+    }, { timeout: life, maxWait: this.timeoutMs, isolationLevel: "ReadCommitted" }); // Codex PR290-r1: never a session default
   }
 }

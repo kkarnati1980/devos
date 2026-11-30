@@ -4,7 +4,9 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { createDb } from "@devos/db";
+import { createRequire } from "node:module";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createDb, PrismaClient } from "@devos/db";
 import { Approvals, PrismaApprovalStore } from "../dist/approvals.js";
 import { g2Step, g2ReadReport, PrismaG2Store, G2_SLUG, G2_APPROVE, G2_REJECT } from "../dist/g2-run.js";
 import { PROJECT_LOCK_SQL } from "../dist/approvals.js";
@@ -20,7 +22,11 @@ const approvalsOn = (h) => new Approvals({ store: new PrismaApprovalStore(h), gr
 const store = new PrismaG2Store(db, (h, input, blocks) => approvalsOn(h).raiseCard(input, blocks));
 // Codex PR283-r5 (design note "One connection"): a client with a pool of exactly one connection. Every statement of a
 // step or report runs on its lock transaction, so overlapping holders never starve the one that holds the lock.
-const one = createDb(`${url}${url.includes("?") ? "&" : "?"}connection_limit=1`);
+// Codex PR290-r1: node-postgres sizes its pool by `max`, not by a URL parameter, so the pool is built with max 1 here
+// (the adapter is resolved from @devos/db, which owns it), and the first test below proves the capacity is one.
+const dbRequire = createRequire(fileURLToPath(import.meta.resolve("@devos/db")));
+const { PrismaPg } = await import(pathToFileURL(dbRequire.resolve("@prisma/adapter-pg")).href);
+const one = new PrismaClient({ adapter: new PrismaPg({ connectionString: url, max: 1 }) });
 after(() => one.$disconnect());
 const oneStore = new PrismaG2Store(one, (h, input, blocks) => approvalsOn(h).raiseCard(input, blocks), 4_000);
 
@@ -36,6 +42,19 @@ async function snapshot(projectId) {
   ]);
   return JSON.stringify({ project, tasks, cards, blockers, resources, audit });
 }
+
+test("AT5 fixture (Codex PR290-r1): the one-connection client really has a pool of one", async () => {
+  let outside = false;
+  await one.$transaction(async (t) => {
+    await t.$queryRaw`SELECT 1`;
+    const q = one.$queryRaw`SELECT 1`.then(() => { outside = true; });
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(outside, false, "a second statement waits while the only connection is held");
+    q.catch(() => {});
+  }, { timeout: 5_000, maxWait: 2_000 });
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(outside, true, "it runs once the connection is free");
+});
 
 test("AT5 on Postgres (Codex PR283-r3): the seed and both cards commit together or not at all", async () => {
   // The second raise fails: the seed and the first card, written in the same lock transaction, are rolled back.
