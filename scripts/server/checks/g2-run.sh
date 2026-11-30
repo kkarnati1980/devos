@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# DevOS server check (DEVOS-261, docs/modules/G2-run.md part 2, AT6): advances the G2 throwaway-project run by running
+# `g2-run-cli.js step` in the API container, then accepts its one JSON line only when the line's exact shape is right and
+# its phase, code and exit equal the ones recomputed here from the line's own evidence (design note "evidence in, phase
+# out": a jq port of g2Phase, cross-checked against the built one by scripts/test/g2-run-check.test.mjs).
+# Exit 0 when the run is done, 1 on fail-* or any line that is not accepted, 3 (skipped) while it waits or when DevOS is
+# not deployed. Output: exactly the accepted report line (fixed codes, ids and counts only), or one fixed message.
+# Fits the server agent's 120 s limit: docker ps 5 s, docker exec 115 s (the CLI bounds itself at 104 s).
+set -uo pipefail
+EXEC_S="${G2_EXEC_SECONDS:-115}"
+command -v docker >/dev/null 2>&1 || { echo "skipped: docker not installed (DevOS not deployed yet)"; exit 3; }
+command -v jq >/dev/null 2>&1 || { echo "g2-run: jq is not installed on the server"; exit 1; }
+ID="$(timeout 5 docker ps --filter label=io.devos.service=api --filter status=running --format '{{.ID}}' 2>/dev/null | head -n1)"
+[[ "$ID" =~ ^[0-9a-f]{12,64}$ ]] || { echo "skipped: no running DevOS API container (DevOS not deployed yet)"; exit 3; }
+
+# BEGIN g2phase (jq port of g2Phase in apps/api/src/g2-run.ts; the cross-check test runs both over one table)
+read -r -d '' G2PHASE <<'JQ'
+def g2phase:
+  def fail(c): {phase: "fail", code: ("fail-" + c), exit: 1};
+  def wait(p; c): {phase: p, code: c, exit: 3};
+  . as $e
+  | ($e.cards["g2-run.approve-me"]) as $ok | ($e.cards["g2-run.reject-me"]) as $no
+  | ($e.tasks["g2-run.approve-me"]) as $okT | ($e.tasks["g2-run.reject-me"]) as $noT
+  | (($e | has("scanHits")) or ($e | has("scanErrors"))) as $scan
+  | ([[$ok, $okT], [$no, $noT]] | map(select(.[0] != null) | if .[0] == "expired" then "card-expired" elif .[0] == "pending" and .[1] != "blocked" then "task-not-blocked" else empty end) | first) as $pair
+  | (($ok == "approved") and ($no == "rejected")) as $decided
+  | if $e.owned != true then fail("slug-taken")
+    elif $e.stage == "unknown" or ([($e.cards[]?), ($e.tasks[]?)] | any(. == "unknown")) then fail("unknown-status")
+    elif $pair != null then fail($pair)
+    elif $ok == "rejected" or $no == "approved" then fail("wrong-answer")
+    elif $ok == "approved" and $okT != "ready" then fail("task-not-ready")
+    elif $no == "rejected" and $noT != "blocked" then fail("task-not-blocked")
+    elif $scan and ((($e.scanHits // 1) > 0) or (($e.scanErrors // 1) > 0)) then fail("scan-leftovers")
+    elif $ok == null or $no == null then fail("cards-missing")
+    elif $e.stage == "purged" then
+      if ($decided | not) then fail("purged-before-cards")
+      elif $e.linearProjectRows < 1 then fail("linear-never-created")
+      elif $e.linearActive > 0 then fail("linear-still-active")
+      elif ($scan | not) then fail("scan-missing")
+      else {phase: "done", code: "pass", exit: 0} end
+    elif $e.linearProjectRows < 1 and $e.linearActive > 0 then fail("linear-orphan-rows")
+    elif ($decided | not) then wait("waiting-cards"; "waiting-cards")
+    elif $e.linearProjectRows < 1 then wait("waiting-linear"; (if $e.stage == "archived" then "archived-before-linear" else "waiting-linear" end))
+    else wait("waiting-purge"; "waiting-purge") end;
+JQ
+# END g2phase
+
+# The line's exact shape, then the recomputed phase. Prints "ok <exit>" or "bad".
+read -r -d '' ACCEPT <<'JQ'
+def count: type == "number" and (tojson | test("^(0|[1-9][0-9]{0,8})$"));
+def statusmap($vals): type == "object" and (keys - ["g2-run.approve-me", "g2-run.reject-me"] == []) and ([.[]] | all(type == "string" and (. as $v | $vals | index([$v]) != null)));
+def full:
+  ((keys - ["scanHits", "scanErrors"]) == ["cards", "code", "command", "exit", "linearActive", "linearProjectRows", "owned", "phase", "projectId", "stage", "tasks"])
+  and ((has("scanHits")) == (has("scanErrors")))
+  and (if has("scanHits") then (.scanHits | count) and (.scanErrors | count) else true end)
+  and .owned == true
+  and (.projectId | type == "string" and test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"))
+  and (.stage | type == "string" and (. as $s | ["intake", "provisioning", "building", "preview", "live", "archived", "purged", "unknown"] | index([$s]) != null))
+  and (.cards | statusmap(["pending", "approved", "rejected", "expired", "unknown"]))
+  and (.tasks | statusmap(["blocked", "ready", "running", "done", "failed", "deadlocked", "missing", "unknown"]))
+  and ((.cards | keys) == (.tasks | keys))
+  and (.linearProjectRows | count) and (.linearActive | count)
+  and ({phase, code, exit} == (del(.command, .phase, .code, .exit, .projectId) | g2phase));
+. as $raw
+| (try fromjson catch null) as $v
+| if ($v | type) != "object" or ($v | tojson) != $raw or $v.command != "step" then "bad"
+  elif ($v | keys) == ["command", "error"] then (if (["g2-run-seed-failed", "g2-run-not-wired", "g2-run-error"] | index([$v.error]) != null) and $rc == "1" then "ok 1" else "bad" end)
+  elif ($v | keys) == ["code", "command", "exit", "phase"] then
+    (if (($v.phase == "not-seeded" and (["not-seeded", "g2-run-off", "g2-run-busy", "database-not-configured"] | index([$v.code]) != null) and ($v.exit | tojson) == "3")
+         or ($v.phase == "fail" and $v.code == "fail-slug-taken" and ($v.exit | tojson) == "1"))
+         and ($v.exit | tojson) == $rc then "ok \($v.exit)" else "bad" end)
+  elif ($v | full) and ($v.exit | tojson) == $rc then "ok \($v.exit)"
+  else "bad" end
+JQ
+
+out="$(timeout "$EXEC_S" docker exec "$ID" node deploy/with-db-url.mjs node apps/api/dist/g2-run-cli.js step 2>/dev/null)"; rc=$?
+line="$(printf '%s\n' "$out" | grep -m1 '^{' | head -c 4000)"
+[[ -n "$line" ]] || { echo "g2-run: the CLI printed no report line (exit $rc)"; exit 1; }
+verdict="$(printf '%s' "$line" | jq -R -r --arg rc "$rc" "$G2PHASE $ACCEPT" 2>/dev/null)"
+case "$verdict" in
+  "ok 0") printf '%s\n' "$line"; exit 0 ;;
+  "ok 1") printf '%s\n' "$line"; exit 1 ;;
+  "ok 3") printf '%s\n' "$line"; exit 3 ;;
+  *) echo "g2-run: the report line was not accepted (its shape or its phase does not fit its evidence)"; exit 1 ;;
+esac

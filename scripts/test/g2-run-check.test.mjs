@@ -1,0 +1,137 @@
+// DEVOS-261 (docs/modules/G2-run.md part 2, AT6): the g2-run server check against a fake `docker`, and the cross-check
+// of its jq port of g2Phase against the built one (apps/api/dist, built by `pnpm -r test` before this suite runs).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, readFileSync, symlinkSync, existsSync, chmodSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { g2Phase, G2_APPROVE, G2_REJECT } from "../../apps/api/dist/g2-run.js";
+
+const root = new URL("../../", import.meta.url).pathname;
+const CHECK = join(root, "scripts/server/checks/g2-run.sh");
+const ID = "abcdef012345";
+const P = "11111111-2222-4333-8444-555555555555";
+
+const FAKE = `#!/usr/bin/env bash
+echo "$*" >> "$FAKE_DIR/docker.log"
+case "$1" in
+  ps) [[ -n "\${FAKE_PS:-}" ]] && echo "$FAKE_PS"; exit 0 ;;
+  exec) printf '%s\\n' "$FAKE_OUT"; exit "\${FAKE_RC:-0}" ;;
+esac
+exit 0
+`;
+
+function bin({ docker = true } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "g2c-"));
+  for (const tool of ["bash", "grep", "head", "timeout", "jq"]) {
+    for (const d of ["/usr/bin", "/bin"]) if (existsSync(join(d, tool))) { try { symlinkSync(join(d, tool), join(dir, tool)); } catch {} break; }
+  }
+  if (docker) { writeFileSync(join(dir, "docker"), FAKE); chmodSync(join(dir, "docker"), 0o755); }
+  return dir;
+}
+function run(out, rc, env = {}, opts = {}) {
+  const dir = bin(opts);
+  const r = spawnSync(join(dir, "bash"), [CHECK], { env: { PATH: dir, FAKE_DIR: dir, FAKE_PS: ID, FAKE_OUT: out, FAKE_RC: String(rc), ...env }, encoding: "utf8", timeout: 30_000 });
+  const log = existsSync(join(dir, "docker.log")) ? readFileSync(join(dir, "docker.log"), "utf8") : "";
+  return { code: r.status, out: r.stdout, log };
+}
+
+const ev = (o = {}) => ({ stage: "building", owned: true, cards: { [G2_APPROVE]: "pending", [G2_REJECT]: "pending" }, tasks: { [G2_APPROVE]: "blocked", [G2_REJECT]: "blocked" }, linearProjectRows: 0, linearActive: 0, ...o });
+/** A line exactly as the CLI prints it: `{command, ...g2Report}`. */
+const line = (e) => JSON.stringify({ command: "step", ...g2Phase(e), projectId: P, ...e });
+const DONE = ev({ stage: "purged", cards: { [G2_APPROVE]: "approved", [G2_REJECT]: "rejected" }, tasks: { [G2_APPROVE]: "ready", [G2_REJECT]: "blocked" }, linearProjectRows: 1, linearActive: 0, scanHits: 0, scanErrors: 0 });
+
+test("AT6: exit 0 on done, 1 on fail-*, 3 while waiting; the output is exactly the report line", () => {
+  const cases = [
+    [DONE, 0],
+    [ev(), 3],
+    [{ ...DONE, stage: "archived", scanHits: undefined, scanErrors: undefined }, 3],
+    [{ ...DONE, cards: { [G2_APPROVE]: "rejected", [G2_REJECT]: "rejected" } }, 1],
+    [{ ...DONE, scanHits: 2 }, 1],
+  ];
+  for (const [e, want] of cases) {
+    const clean = JSON.parse(JSON.stringify(e));
+    const l = line(clean);
+    const r = run(l, want);
+    assert.deepEqual([r.code, r.out], [want, `${l}\n`], l);
+    assert.match(r.log, /exec abcdef012345 node deploy\/with-db-url\.mjs node apps\/api\/dist\/g2-run-cli\.js step/);
+  }
+  for (const [l, want] of [
+    ['{"command":"step","phase":"not-seeded","code":"g2-run-off","exit":3}', 3],
+    ['{"command":"step","phase":"fail","code":"fail-slug-taken","exit":1}', 1],
+    ['{"command":"step","error":"g2-run-error"}', 1],
+  ]) assert.deepEqual([run(l, want).code, run(l, want).out], [want, `${l}\n`], l);
+});
+
+test("AT6: skipped (3) without docker or without a running API container", () => {
+  assert.equal(run("", 0, {}, { docker: false }).code, 3);
+  assert.equal(run("", 0, { FAKE_PS: "" }).code, 3);
+  assert.equal(run("", 0, { FAKE_PS: "not-an-id" }).code, 3);
+});
+
+test("AT6: a line that disagrees with its exit, its evidence, or its shape fails, and is not printed", () => {
+  const d = JSON.parse(line(DONE));
+  const bad = [
+    [JSON.stringify(d), 3], // the CLI's exit differs from the line's
+    [JSON.stringify({ ...d, phase: "waiting-purge", code: "waiting-purge", exit: 3 }), 3], // phase contradicts the evidence
+    [JSON.stringify({ ...d, linearActive: 1 }), 0], // evidence changed, phase kept
+    [JSON.stringify({ ...d, tasks: { ...d.tasks, [G2_REJECT]: "ready" } }), 0],
+    [JSON.stringify({ ...d, cards: { [G2_APPROVE]: "approved" } }), 0], // tasks and cards disagree on keys
+    [JSON.stringify({ ...d, extra: 1 }), 0],
+    [JSON.stringify({ ...d, scanErrors: undefined }), 0], // one scan count without the other
+    [JSON.stringify({ ...d, owned: false }), 0],
+    [JSON.stringify({ ...d, projectId: "x" }), 0],
+    [JSON.stringify({ ...d, stage: "gone" }), 0],
+    [JSON.stringify({ ...d, cards: { ...d.cards, [G2_APPROVE]: "yes" } }), 0],
+    [JSON.stringify({ ...d, command: "report" }), 0],
+    [JSON.stringify(d).replace('"linearProjectRows":1', '"linearProjectRows":1.0'), 0],
+    [JSON.stringify(d).replace('"linearActive":0', '"linearActive":-0'), 0],
+    [JSON.stringify(d).replace('"scanHits":0', '"scanHits":"0"'), 0],
+    [JSON.stringify(d).replace('{', '{ '), 0], // not the CLI's exact form
+    ['{"command":"step","phase":"not-seeded","code":"g2-run-off","exit":3,"projectId":"' + P + '"}', 3],
+    ['{"command":"step","phase":"fail","code":"fail-slug-taken","exit":1,"stage":"building"}', 1],
+    ['{"command":"step","phase":"not-seeded","code":"anything","exit":3}', 3],
+    ['{"command":"step","error":"connect failed"}', 1],
+    ['{"command":"step","error":"g2-run-error"}', 3],
+    ["not json", 1],
+    ["", 1],
+  ];
+  for (const [l, rc] of bad) {
+    const r = run(l, rc);
+    assert.equal(r.code, 1, l);
+    assert.ok(!r.out.includes("{"), `nothing of the line is printed: ${l}`);
+  }
+});
+
+/** The jq port, exactly as the check defines it. */
+const PORT = readFileSync(CHECK, "utf8").match(/read -r -d '' G2PHASE <<'JQ'\n([\s\S]*?)\nJQ\n/)[1];
+
+test("AT6 cross-check: the check's jq port of g2Phase equals the built g2Phase on every row of the evidence table", () => {
+  const CARD = [undefined, "pending", "approved", "rejected", "expired", "unknown"];
+  const TASK = ["blocked", "ready", "running", "missing", "unknown"];
+  const rows = [];
+  for (const stage of ["building", "archived", "purged", "unknown"])
+    for (const owned of [true, false])
+      for (const ok of CARD) for (const okT of TASK)
+        for (const no of CARD) for (const noT of TASK)
+          for (const [linearProjectRows, linearActive] of [[0, 0], [0, 2], [1, 0], [1, 3]])
+            for (const scan of [null, [0, 0], [1, 0], [0, 1]]) {
+              if ((ok === undefined && okT !== "blocked") || (no === undefined && noT !== "blocked")) continue;
+              const cards = {}; const tasks = {};
+              if (ok !== undefined) { cards[G2_APPROVE] = ok; tasks[G2_APPROVE] = okT; }
+              if (no !== undefined) { cards[G2_REJECT] = no; tasks[G2_REJECT] = noT; }
+              rows.push({ stage, owned, cards, tasks, linearProjectRows, linearActive, ...(scan ? { scanHits: scan[0], scanErrors: scan[1] } : {}) });
+            }
+  assert.ok(rows.length > 20_000, String(rows.length));
+  const r = spawnSync("jq", ["-c", `${PORT}\ng2phase`], { input: rows.map((x) => JSON.stringify(x)).join("\n"), encoding: "utf8", maxBuffer: 1 << 28 });
+  assert.equal(r.status, 0, r.stderr);
+  const got = r.stdout.trim().split("\n").map((x) => JSON.parse(x));
+  assert.equal(got.length, rows.length);
+  let diff = 0;
+  for (let i = 0; i < rows.length; i++) if (JSON.stringify(got[i]) !== JSON.stringify(g2Phase(rows[i]))) { if (diff++ < 3) assert.fail(`row ${JSON.stringify(rows[i])}: jq ${JSON.stringify(got[i])} vs ${JSON.stringify(g2Phase(rows[i]))}`); }
+  assert.equal(diff, 0);
+  // Every code g2Phase can return is reached by the table (so the port is compared on all of them).
+  const codes = new Set(got.map((x) => x.code));
+  for (const c of ["pass", "waiting-cards", "waiting-linear", "archived-before-linear", "waiting-purge", "fail-slug-taken", "fail-unknown-status", "fail-card-expired", "fail-task-not-blocked", "fail-wrong-answer", "fail-task-not-ready", "fail-scan-leftovers", "fail-cards-missing", "fail-purged-before-cards", "fail-linear-never-created", "fail-linear-still-active", "fail-scan-missing", "fail-linear-orphan-rows"]) assert.ok(codes.has(c), c);
+});
