@@ -38,8 +38,8 @@ export const IMAGE_ENV_VALUE: Record<string, RegExp> = {
 export const IMAGE_CONFIG_FORMAT = "{{json .Config}}";
 
 /**
- * Checks one `docker image inspect --format '{{json .Config}}'` output (decisions 6 and 7). Throws `bad_image` with a
- * fixed reason that names no value; an unreadable output is refused too.
+ * Checks one `docker image inspect --format '{{json .Config}}'` output (decisions 6 and 7). Throws `bad_image` with one
+ * of a few fixed reasons that quote nothing from the image; an unreadable output is refused too.
  */
 export function checkImageConfig(output: string, container: "proxy" | "sandbox"): void {
   const overridden: readonly string[] = container === "proxy" ? PROXY_ENV : container === "sandbox" ? SANDBOX_ENV : [];
@@ -56,13 +56,17 @@ export function checkImageConfig(output: string, container: "proxy" | "sandbox")
   if (!Array.isArray(c.Env)) return badImg("image env is not a list");
   for (const e of c.Env) {
     if (typeof e !== "string") return badImg("image env is not a list of strings");
+    // Codex PR279-r4: an entry must be NAME=value with a plain name, and no refusal message carries any part of the
+    // image's text (a malformed entry could be a bare credential).
     const i = e.indexOf("=");
-    const name = i < 0 ? e : e.slice(0, i);
-    const value = i < 0 ? "" : e.slice(i + 1);
+    if (i <= 0) return badImg("image env has an entry that is not NAME=value");
+    const name = e.slice(0, i);
+    const value = e.slice(i + 1);
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name)) return badImg("image env has a name that is not a plain name");
     if (overridden.includes(name)) continue;
     const ok = Object.prototype.hasOwnProperty.call(IMAGE_ENV_VALUE, name) ? IMAGE_ENV_VALUE[name] : undefined;
-    if (!ok) badImg(`image env name ${JSON.stringify(name.slice(0, 40))} is not allowed`);
-    if (!ok!.test(value)) badImg(`image env ${name} has a value that is not a plain version or locale`);
+    if (!ok) badImg("image env has a name that is not allowed");
+    if (!ok!.test(value)) badImg("image env has a base-image name whose value is not a plain version or locale");
   }
 }
 

@@ -172,8 +172,15 @@ test("AT2 (Codex PR279-r2): both images are inspected first, and an image with e
   ];
   for (const c of refused) for (const k of ["proxy", "sandbox"]) assert.equal(code(() => checkImageConfig(JSON.stringify(c), k)), "bad_image", `${k} ${JSON.stringify(c)}`);
   assert.equal(code(() => checkImageConfig("not json", "sandbox")), "bad_image");
-  // The reason names no value from the image.
-  try { checkImageConfig(JSON.stringify({ Env: ["NODE_VERSION=sk-ant-TESTONLY"] }), "sandbox"); } catch (e) { assert.ok(!e.message.includes("sk-ant"), e.message); }
+  // Codex PR279-r4: no refusal quotes the image's text, whatever part of the entry holds it.
+  const fake = "fakeTESTONLYvalue";
+  for (const env of [[`NODE_VERSION=${fake}`], [fake], [`${fake}=x`], [`=${fake}`], [`${fake}-x=1`], [`X=1`, `${fake}`]]) {
+    for (const k of ["proxy", "sandbox"]) {
+      let msg = "";
+      try { checkImageConfig(JSON.stringify({ Env: env }), k); } catch (e) { assert.equal(e.code, "bad_image"); msg = e.message; }
+      assert.ok(msg !== "" && !msg.includes("fakeTESTONLY") && !msg.includes("TESTONLY"), `${k} ${msg}`);
+    }
+  }
 });
 
 test("AT2: a plan is refused for a bad token or a limit above the cap", () => {
