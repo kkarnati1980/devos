@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "DevOS Codex reviewer core (M3.4-a): verdict and selection-challenge schemas, verdict per SHA, round state machine, prompt builder.",
+  "description": "DevOS Codex reviewer core (M3.4-a): verdict and selection-challenge schemas, verdict per SHA, prompt builder.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {

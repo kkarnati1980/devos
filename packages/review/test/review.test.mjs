@@ -1,4 +1,4 @@
-// M3.4-a (docs/modules/M3.4.md): verdict and challenge schemas, verdict per SHA, round state machine, prompt (AT1–AT6).
+// M3.4-a1 (docs/modules/M3.4.md): verdict and challenge schemas, verdict per SHA, prompt (AT1–AT3, AT5, AT6; AT4 is in M3.4-a2).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 // AT6 (pre-review): the fake keys are in the env before the module loads, so a module that read env at load is caught.
