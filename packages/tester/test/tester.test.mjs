@@ -32,6 +32,24 @@ test("AT1: the plan keeps the floor, the selected modules and functional tests, 
   const proto = JSON.parse(`{"__proto__": ${JSON.stringify(t("AT9"))}}`);
   assert.equal(code(() => testPlan({ contractTests: [proto], selected: [] })), "bad_plan");
   assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), command: new Array(1e9) }], selected: [] })), "bad_plan", "the cap is checked before the array is walked");
+  // Codex PR289-r2 (design note "One read per input value"): a selection element getter is refused, never read twice.
+  let k = 0;
+  const sel = ["SM-03"];
+  Object.defineProperty(sel, 0, { get: () => (k++ === 0 ? "SM-02" : "SM-17"), enumerable: true });
+  assert.equal(code(() => testPlan({ contractTests: [t("AT2", "SM-02"), t("AT3", "SM-17")], selected: sel })), "bad_input");
+  // A custom iterator is never used: the plan carries the indexed argv, whatever the iterator yields.
+  const argv = ["pnpm", "test"];
+  argv[Symbol.iterator] = function* () { yield "node"; yield "other.js"; };
+  const viaIndex = testPlan({ contractTests: [{ ...t("AT1", "F1"), command: argv }], selected: [] });
+  assert.deepEqual(viaIndex.entries[0].command, ["pnpm", "test"]);
+  const tests = [t("AT1", "F1")];
+  tests[Symbol.iterator] = function* () { yield t("AT9", "F2"); };
+  assert.deepEqual(testPlan({ contractTests: tests, selected: [] }).entries.map((e) => e.id), ["AT1"]);
+  const sel2 = ["SM-02"];
+  sel2[Symbol.iterator] = function* () { yield "SM-17"; };
+  assert.deepEqual(testPlan({ contractTests: [t("AT2", "SM-02"), t("AT3", "SM-17")], selected: sel2 }).entries.map((e) => e.id), ["AT2"]);
+  // An accessor on the plan input itself is refused.
+  assert.equal(code(() => testPlan({ contractTests: [], get selected() { return []; } })), "bad_input");
   // A bad or sparse selection is refused, not skipped.
   assert.equal(code(() => testPlan({ contractTests: [], selected: ["F1"] })), "bad_input");
   assert.equal(code(() => testPlan({ contractTests: [], selected: new Array(1) })), "bad_input");
