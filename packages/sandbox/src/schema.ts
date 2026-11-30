@@ -45,7 +45,7 @@ function onlyKeys(o: Record<string, unknown>, keys: readonly string[], fail: (m:
   for (const k of Object.keys(o)) if (!keys.includes(k)) fail(`unknown key ${JSON.stringify(k).slice(0, 40)}`);
 }
 
-/** Validates one request against the shape only; `checkLimits` compares a start's limits with the catalogue's caps. */
+/** Validates one request against the shape only; `effectiveLimits` compares a start's limits with the catalogue's caps. */
 export function parseRequest(v: unknown): SandboxRequest {
   if (!isObj(v)) return bad("request must be an object");
   const op = v.op;
