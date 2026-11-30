@@ -1,0 +1,91 @@
+// DEVOS-258 (docs/modules/G2-run.md, AT5) on Postgres: the G2 run's Prisma store seeds `devos-g2-run` once, raises
+// its two cards through the real M2.3 store (each blocks its task), reads the Linear rows and the stored scan, and
+// touches no other project's rows. The api-db database is fresh per run, so the fixed slug is absent at the start.
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { createDb } from "@devos/db";
+import { Approvals, PrismaApprovalStore } from "../dist/approvals.js";
+import { g2Step, g2Report, PrismaG2Store, G2_SLUG, G2_APPROVE, G2_REJECT } from "../dist/g2-run.js";
+
+const url = process.env.DATABASE_URL;
+if (!url) throw new Error("DATABASE_URL is required for test:db");
+const db = createDb(url);
+after(() => db.$disconnect());
+
+const ON = { DEVOS_LINEAR_SYNC: "on", DEVOS_LINEAR_SYNC_PROJECTS: G2_SLUG };
+const notWired = async () => { throw new Error("g2-run-not-wired"); };
+const approvals = new Approvals({ store: new PrismaApprovalStore(db), grants: { issueGrant: notWired, revokeGrant: notWired }, notifier: null, verifyKkSession: () => false });
+const store = new PrismaG2Store(db, (input, blocks) => approvals.raiseCard(input, blocks));
+
+/** Every row of one project that the run could touch, as a comparable snapshot. */
+async function snapshot(projectId) {
+  const [project, tasks, cards, blockers, resources, audit] = await Promise.all([
+    db.project.findUnique({ where: { id: projectId } }),
+    db.task.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
+    db.approval.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
+    db.taskBlocker.findMany({ where: { task: { projectId } }, orderBy: [{ taskId: "asc" }, { approvalId: "asc" }] }),
+    db.resource.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
+    db.auditEvent.findMany({ where: { projectId }, orderBy: { id: "asc" } }),
+  ]);
+  return JSON.stringify({ project, tasks, cards, blockers, resources, audit });
+}
+
+test("AT5 on Postgres: step seeds devos-g2-run once with two blocking cards and touches no other project", async () => {
+  assert.equal(await db.project.findUnique({ where: { slug: G2_SLUG } }), null, "fresh database");
+  const slug = `g2n-${randomBytes(6).toString("hex")}`;
+  const other = await db.project.create({ data: { slug, name: slug } });
+  await db.task.create({ data: { projectId: other.id, kind: "build", title: "G2 run: approve me" } });
+  const before = await snapshot(other.id);
+
+  assert.deepEqual(await g2Step(store, {}), { phase: "not-seeded", code: "g2-run-off", exit: 3 }, "off: nothing is created");
+  assert.equal(await db.project.count({ where: { slug: G2_SLUG } }), 0);
+
+  const r = await g2Step(store, ON);
+  assert.deepEqual([r.phase, r.code, r.exit], ["waiting-cards", "waiting-cards", 3]);
+  const p = await db.project.findUnique({ where: { slug: G2_SLUG } });
+  assert.equal(r.projectId, p.id);
+  assert.ok(p.pausedAt, "paused from the start (decision 9)");
+  assert.equal(await db.milestone.count({ where: { projectId: p.id } }), 1);
+  assert.equal(await db.module.count({ where: { projectId: p.id } }), 1);
+  const tasks = await db.task.findMany({ where: { projectId: p.id } });
+  assert.equal(tasks.length, 2);
+  assert.ok(tasks.every((t) => t.status === "blocked"), "each card blocks its task");
+  const cards = await db.approval.findMany({ where: { projectId: p.id } });
+  assert.deepEqual(cards.map((c) => [c.action, c.gate, c.status]).sort(), [[G2_APPROVE, "decision", "pending"], [G2_REJECT, "decision", "pending"]]);
+
+  await g2Step(store, ON);
+  assert.equal(await db.project.count({ where: { slug: G2_SLUG } }), 1, "a second step creates nothing");
+  assert.equal(await db.approval.count({ where: { projectId: p.id } }), 2);
+  assert.equal(await db.task.count({ where: { projectId: p.id } }), 2);
+  assert.equal(await snapshot(other.id), before, "the other project's rows are unchanged");
+});
+
+test("AT5 on Postgres: the report reads the cards' tasks, the Linear rows and the newest stored scan", async () => {
+  const p = await db.project.findUnique({ where: { slug: G2_SLUG } });
+  const cards = await db.approval.findMany({ where: { projectId: p.id } });
+  const ok = cards.find((c) => c.action === G2_APPROVE);
+  const no = cards.find((c) => c.action === G2_REJECT);
+  // Stand-ins for KK's two dashboard answers (M2.3's own tests prove the approve and reject paths).
+  await db.approval.update({ where: { id: ok.id }, data: { status: "approved", decidedAt: new Date(), decidedBy: "kk:test" } });
+  await db.approval.update({ where: { id: no.id }, data: { status: "rejected", decidedAt: new Date(), decidedBy: "kk:test" } });
+  const okTask = await db.taskBlocker.findFirst({ where: { approvalId: ok.id } });
+  await db.task.update({ where: { id: okTask.taskId }, data: { status: "ready" } });
+  assert.equal(g2Report(await store.rows()).phase, "waiting-linear");
+
+  const lin = await db.resource.create({ data: { projectId: p.id, provider: "linear", kind: "project", externalId: `lin-${randomBytes(4).toString("hex")}`, name: G2_SLUG } });
+  assert.equal(g2Report(await store.rows()).phase, "waiting-purge");
+
+  await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.scan", summary: "Leftover scan: 1 hit(s), 0 scanner error(s)", details: { hits: [{ provider: "linear" }], errors: [] } } });
+  await db.resource.update({ where: { id: lin.id }, data: { status: "deleted", deletedAt: new Date() } });
+  await db.project.update({ where: { id: p.id }, data: { stage: "purged" } });
+  assert.equal(g2Report(await store.rows()).code, "fail-scan-leftovers");
+  await new Promise((r) => setTimeout(r, 5));
+  await db.auditEvent.create({ data: { actor: "system", projectId: p.id, action: "teardown.scan", summary: "Leftover scan: 0 hits", details: { hits: [], errors: [] } } });
+  const done = g2Report(await store.rows());
+  assert.deepEqual([done.phase, done.code, done.exit, done.linearProjectRows, done.linearActive, done.scanHits, done.scanErrors], ["done", "pass", 0, 1, 0, 0, 0]);
+
+  const r = await g2Step(store, ON);
+  assert.equal(r.phase, "done", "a purged run is never seeded or raised again");
+  assert.equal(await db.approval.count({ where: { projectId: p.id } }), 2);
+});

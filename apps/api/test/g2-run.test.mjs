@@ -1,0 +1,178 @@
+// DEVOS-258 (docs/modules/G2-run.md): the G2 run's seed, report and CLI over an in-memory store (AT1–AT4).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { g2Report, g2Step, g2SeedAllowed, G2_SLUG, G2_APPROVE, G2_REJECT, G2_PLAN } from "../dist/g2-run.js";
+import { g2Cli, parseG2Command } from "../dist/g2-run-cli.js";
+
+const ON = { DEVOS_LINEAR_SYNC: "on", DEVOS_LINEAR_SYNC_PROJECTS: `other-app,${G2_SLUG}` };
+const P = "11111111-2222-4333-8444-555555555555";
+
+/** An in-memory store with the same shape as PrismaG2Store; `raiseCard` blocks the task, as M2.3's raise does. */
+function memStore() {
+  const s = { project: null, tasks: [], cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null, seeds: 0, raises: 0 };
+  const store = {
+    s,
+    async rows() {
+      if (!s.project) return { project: null, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
+      return {
+        project: { ...s.project },
+        cards: s.cards.map((c) => ({ action: c.action, id: c.id, status: c.status, taskStatus: s.tasks.find((t) => t.id === c.taskId)?.status ?? null })),
+        linear: { ...s.linear },
+        lastScan: s.lastScan,
+      };
+    },
+    async seedProject() {
+      if (s.project) return { projectId: s.project.id, created: false };
+      s.seeds++;
+      s.project = { id: P, stage: "building" };
+      s.tasks = G2_PLAN.tasks.map((t, i) => ({ id: `task-${i}`, action: t.action, status: "ready" }));
+      return { projectId: P, created: true };
+    },
+    async taskIds() {
+      return Object.fromEntries(s.tasks.map((t) => [t.action, t.id]));
+    },
+    async raiseCard(_p, action, taskId) {
+      s.raises++;
+      const id = `card-${s.raises}`;
+      s.cards.push({ action, id, status: "pending", taskId });
+      s.tasks.find((t) => t.id === taskId).status = "blocked";
+      return id;
+    },
+  };
+  return store;
+}
+const decide = (st, action, status) => {
+  const c = st.s.cards.find((x) => x.action === action);
+  c.status = status;
+  if (status === "approved") st.s.tasks.find((t) => t.id === c.taskId).status = "ready";
+};
+
+test("AT1: step seeds once when the mirror is on and the slug is allow-listed: 1 project, 2 tasks, 2 pending cards", async () => {
+  const st = memStore();
+  const r = await g2Step(st, ON);
+  assert.equal(st.s.seeds, 1);
+  assert.equal(st.s.tasks.length, 2);
+  assert.deepEqual(st.s.cards.map((c) => [c.action, c.status]), [[G2_APPROVE, "pending"], [G2_REJECT, "pending"]]);
+  assert.ok(st.s.tasks.every((t) => t.status === "blocked"), "each card blocks its task");
+  assert.deepEqual([r.phase, r.code, r.exit, r.projectId], ["waiting-cards", "waiting-cards", 3, P]);
+  const again = await g2Step(st, ON);
+  assert.equal(st.s.seeds, 1, "a second step creates nothing");
+  assert.equal(st.s.raises, 2, "no card is raised twice");
+  assert.equal(again.projectId, P);
+});
+
+test("AT1: with the mirror off or the slug not listed, step creates nothing and reports g2-run-off", async () => {
+  for (const env of [{}, { DEVOS_LINEAR_SYNC: "on" }, { DEVOS_LINEAR_SYNC: "on", DEVOS_LINEAR_SYNC_PROJECTS: "other-app" }, { DEVOS_LINEAR_SYNC: "off", DEVOS_LINEAR_SYNC_PROJECTS: G2_SLUG }, { DEVOS_LINEAR_SYNC: "on", DEVOS_LINEAR_SYNC_PROJECTS: `${G2_SLUG},,x` }]) {
+    const st = memStore();
+    assert.equal(g2SeedAllowed(env), false, JSON.stringify(env));
+    assert.deepEqual(await g2Step(st, env), { phase: "not-seeded", code: "g2-run-off", exit: 3 });
+    assert.equal(st.s.seeds, 0);
+    assert.equal(st.s.raises, 0);
+  }
+});
+
+test("AT1: a missing card is raised again while the project is active; a purged run is never seeded or raised again", async () => {
+  const st = memStore();
+  await st.seedProject();
+  await st.raiseCard(P, G2_APPROVE, "task-0");
+  await g2Step(st, ON);
+  assert.deepEqual(st.s.cards.map((c) => c.action), [G2_APPROVE, G2_REJECT]);
+  decide(st, G2_APPROVE, "approved"); decide(st, G2_REJECT, "rejected");
+  st.s.linear = { projectRows: 1, active: 0 };
+  st.s.lastScan = { hits: 0, errors: 0 };
+  st.s.project.stage = "purged";
+  st.s.cards = st.s.cards.filter((c) => c.action === G2_APPROVE);
+  const r = await g2Step(st, ON);
+  assert.equal(st.s.seeds, 1);
+  assert.equal(st.s.raises, 2, "nothing raised on a purged project");
+  assert.equal(r.code, "fail-purged-before-cards");
+});
+
+test("AT2: the phase follows the stored rows through to done", async () => {
+  const st = memStore();
+  assert.deepEqual(g2Report(await st.rows()), { phase: "not-seeded", code: "not-seeded", exit: 3 });
+  await g2Step(st, ON);
+  assert.equal(g2Report(await st.rows()).phase, "waiting-cards");
+  decide(st, G2_APPROVE, "approved");
+  assert.equal(g2Report(await st.rows()).phase, "waiting-cards", "one card still pending");
+  decide(st, G2_REJECT, "rejected");
+  let r = g2Report(await st.rows());
+  assert.deepEqual([r.phase, r.cards], ["waiting-linear", { [G2_APPROVE]: "approved", [G2_REJECT]: "rejected" }]);
+  st.s.linear = { projectRows: 1, active: 3 };
+  assert.equal(g2Report(await st.rows()).phase, "waiting-purge");
+  st.s.project.stage = "archived";
+  st.s.linear.active = 0;
+  assert.equal(g2Report(await st.rows()).phase, "waiting-purge");
+  st.s.project.stage = "purged";
+  st.s.lastScan = { hits: 0, errors: 0 };
+  r = g2Report(await st.rows());
+  assert.deepEqual([r.phase, r.code, r.exit, r.linearProjectRows, r.linearActive, r.scanHits, r.scanErrors], ["done", "pass", 0, 1, 0, 0, 0]);
+});
+
+test("AT2: a project archived before Linear mirrored it waits, named, and fails if it is purged that way", async () => {
+  const st = memStore();
+  await g2Step(st, ON);
+  decide(st, G2_APPROVE, "approved"); decide(st, G2_REJECT, "rejected");
+  st.s.project.stage = "archived";
+  assert.deepEqual([g2Report(await st.rows()).phase, g2Report(await st.rows()).code], ["waiting-linear", "archived-before-linear"]);
+  st.s.project.stage = "purged";
+  st.s.lastScan = { hits: 0, errors: 0 };
+  assert.equal(g2Report(await st.rows()).code, "fail-linear-never-created");
+});
+
+test("AT3: contradictions are fail-*, never done", async () => {
+  const done = async () => {
+    const st = memStore();
+    await g2Step(st, ON);
+    decide(st, G2_APPROVE, "approved"); decide(st, G2_REJECT, "rejected");
+    st.s.linear = { projectRows: 1, active: 0 };
+    st.s.lastScan = { hits: 0, errors: 0 };
+    st.s.project.stage = "purged";
+    return st;
+  };
+  const cases = [
+    ["wrong-answer", (st) => { st.s.cards[0].status = "rejected"; }],
+    ["wrong-answer", (st) => { st.s.cards[1].status = "approved"; }],
+    ["task-not-blocked", (st) => { st.s.tasks[1].status = "ready"; }],
+    ["task-not-ready", (st) => { st.s.tasks[0].status = "blocked"; }],
+    ["card-expired", (st) => { st.s.cards[1].status = "expired"; }],
+    ["scan-leftovers", (st) => { st.s.lastScan = { hits: 2, errors: 0 }; }],
+    ["scan-leftovers", (st) => { st.s.lastScan = { hits: 0, errors: 1 }; }],
+    ["scan-missing", (st) => { st.s.lastScan = null; }],
+    ["linear-still-active", (st) => { st.s.linear.active = 1; }],
+    ["linear-never-created", (st) => { st.s.linear = { projectRows: 0, active: 0 }; }],
+  ];
+  for (const [code, mutate] of cases) {
+    const st = await done();
+    mutate(st);
+    const r = g2Report(await st.rows());
+    assert.deepEqual([r.code, r.exit, r.phase], [`fail-${code}`, 1, "fail"], code);
+  }
+  const pend = memStore();
+  await g2Step(pend, ON);
+  pend.s.tasks[0].status = "ready";
+  assert.equal(g2Report(await pend.rows()).code, "fail-task-not-blocked", "a pending card whose task is not blocked");
+});
+
+test("AT4: the CLI prints fixed codes, ids and counts only; errors are reduced to a fixed code", async () => {
+  const st = memStore();
+  const KEY = "lin_api_TESTONLY_not_a_real_key_0123456789";
+  const env = { ...ON, LINEAR_KEY_FOR_TEST: KEY };
+  const r = await g2Cli(["step"], async () => st, env);
+  const text = JSON.stringify(r.out);
+  assert.equal(r.code, 3);
+  assert.equal(r.out.command, "step");
+  for (const t of G2_PLAN.tasks) {
+    assert.ok(!text.includes(t.title), "no task title");
+    assert.ok(!text.includes(t.reason), "no card text");
+  }
+  assert.ok(!text.includes(KEY));
+  assert.deepEqual(Object.keys(r.out).sort(), ["cards", "code", "command", "exit", "linearActive", "linearProjectRows", "phase", "projectId"]);
+  const boom = await g2Cli(["report"], async () => ({ rows: async () => { throw new Error(`connect failed password=${KEY}`); } }), env);
+  assert.deepEqual(boom, { code: 1, out: { command: "report", error: "g2-run-error" } });
+  const fixed = await g2Cli(["step"], async () => ({ rows: async () => { throw new Error("g2-run-seed-failed"); } }), env);
+  assert.deepEqual(fixed.out, { command: "step", error: "g2-run-seed-failed" });
+  assert.deepEqual(await g2Cli(["seed"], async () => st, env), { code: 2, out: { error: "usage", usage: "g2-run-cli.js report|step" } });
+  assert.equal(parseG2Command(["report", "x"]), null);
+  assert.equal(parseG2Command([]), null);
+});

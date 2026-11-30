@@ -1,0 +1,103 @@
+// DEVOS-258 (docs/modules/G2-run.md, AT6): the G2 run server check on a fake `docker`.
+// Fake on PATH: `docker` (ps → one API id unless FAKE_API=0, exit FAKE_PS_RC; exec → prints FAKE_DIR/cli and exits
+// FAKE_CLI_RC; anything else exits 99 and is recorded).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const CHECK = path.join(ROOT, "scripts/server/checks/g2-run.sh");
+const P = "11111111-2222-4333-8444-555555555555";
+
+function run({ cli = "", cliRc = 0, api = true, psRc = 0 } = {}) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "devos-g2run-"));
+  fs.writeFileSync(path.join(bin, "cli"), cli);
+  {
+    fs.writeFileSync(path.join(bin, "docker"), `#!/usr/bin/env bash
+echo "$*" >> "$FAKE_DIR/docker.args"
+case "$1" in
+  ps) [[ "$FAKE_API" == 1 ]] && echo abcdef123456; exit "$FAKE_PS_RC";;
+  exec) cat "$FAKE_DIR/cli"; exit "$FAKE_CLI_RC";;
+esac
+exit 99
+`);
+    fs.chmodSync(path.join(bin, "docker"), 0o755);
+  }
+  const jq = ["/usr/bin/jq", "/usr/local/bin/jq", "/bin/jq"].find((p) => fs.existsSync(p));
+  if (jq) fs.symlinkSync(jq, path.join(bin, "jq"));
+  const r = spawnSync("bash", [CHECK], {
+    env: { PATH: `${bin}:/usr/bin:/bin`, FAKE_DIR: bin, FAKE_API: api ? "1" : "0", FAKE_CLI_RC: String(cliRc), FAKE_PS_RC: String(psRc) },
+    encoding: "utf8",
+  });
+  const args = fs.existsSync(path.join(bin, "docker.args")) ? fs.readFileSync(path.join(bin, "docker.args"), "utf8") : "";
+  fs.rmSync(bin, { recursive: true, force: true });
+  return { code: r.status, out: r.stdout + r.stderr, args };
+}
+const line = (o) => JSON.stringify(o) + "\n";
+const cards = (a, b) => ({ "g2-run.approve-me": a, "g2-run.reject-me": b });
+const DONE = { command: "step", phase: "done", code: "pass", exit: 0, projectId: P, cards: cards("approved", "rejected"), linearProjectRows: 1, linearActive: 0, scanHits: 0, scanErrors: 0 };
+
+test("AT6: done is exit 0 with the evidence line; the step command runs in the API container", () => {
+  const r = run({ cli: line(DONE), cliRc: 0 });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /G2 run: phase done \(pass\)/);
+  assert.match(r.out, new RegExp(`project ${P}; approve-me card approved, reject-me card rejected; Linear project rows 1, active Linear rows 0; last leftover scan: 0 hit\\(s\\), 0 scanner error\\(s\\)`));
+  assert.match(r.args, /exec abcdef123456 node deploy\/with-db-url\.mjs node apps\/api\/dist\/g2-run-cli\.js step/);
+});
+
+test("AT6: fail-* is exit 1; waiting phases and not-seeded are exit 3", () => {
+  const f = run({ cli: line({ ...DONE, phase: "fail", code: "fail-wrong-answer", exit: 1, cards: cards("rejected", "rejected") }), cliRc: 1 });
+  assert.equal(f.code, 1, f.out);
+  assert.match(f.out, /fail: G2 run fail-wrong-answer/);
+  const w = run({ cli: line({ command: "step", phase: "waiting-cards", code: "waiting-cards", exit: 3, projectId: P, cards: cards("pending", "pending"), linearProjectRows: 0, linearActive: 0 }), cliRc: 3 });
+  assert.equal(w.code, 3, w.out);
+  assert.match(w.out, /skipped: G2 run waiting-cards/);
+  const off = run({ cli: line({ command: "step", phase: "not-seeded", code: "g2-run-off", exit: 3 }), cliRc: 3 });
+  assert.equal(off.code, 3, off.out);
+  assert.match(off.out, /G2 run: phase not-seeded \(g2-run-off\)/);
+  assert.doesNotMatch(off.out, /project /);
+});
+
+// "docker not installed" is not tested here: CI and dev hosts may have a real docker in /usr/bin.
+test("AT6: no API container skips; a failed docker ps fails", () => {
+  assert.equal(run({ api: false }).code, 3);
+  assert.equal(run({ psRc: 1 }).code, 1);
+});
+
+test("AT6: a done that disagrees with its counts, its exit or the protocol is a fail, never a pass", () => {
+  const bad = [
+    [{ ...DONE, linearActive: 1 }, 0],
+    [{ ...DONE, scanHits: 2 }, 0],
+    [{ ...DONE, linearProjectRows: 0 }, 0],
+    [{ ...DONE, code: "fail-x" }, 0],
+    [{ ...DONE, exit: 3 }, 3],
+    [DONE, 3],
+    [{ ...DONE, extra: "Linear said token lin_api_x" }, 0],
+    [{ ...DONE, cards: { ...DONE.cards, other: "approved" } }, 0],
+    [{ ...DONE, projectId: "not-a-uuid" }, 0],
+    [{ ...DONE, phase: "waiting-purge", exit: 3, code: "fail-x" }, 3],
+  ];
+  for (const [o, rc] of bad) {
+    const r = run({ cli: line(o), cliRc: rc });
+    assert.equal(r.code, 1, `${JSON.stringify(o)} rc ${rc}: ${r.out}`);
+    assert.doesNotMatch(r.out, /lin_api/);
+  }
+  const two = run({ cli: line(DONE) + line(DONE), cliRc: 0 });
+  assert.equal(two.code, 1);
+  const dup = run({ cli: '{"command":"step","phase":"fail","phase":"done","code":"pass","exit":0}\n', cliRc: 0 });
+  assert.equal(dup.code, 1);
+});
+
+test("AT6: an error line prints only a fixed code", () => {
+  const r = run({ cli: line({ command: "step", error: "g2-run-seed-failed" }), cliRc: 1 });
+  assert.equal(r.code, 1);
+  assert.match(r.out, /fail: the G2 run step failed: g2-run-seed-failed/);
+  const x = run({ cli: line({ command: "step", error: "connect ECONNREFUSED password=hunter2" }), cliRc: 1 });
+  assert.equal(x.code, 1);
+  assert.match(x.out, /unrecognised error/);
+  assert.doesNotMatch(x.out, /hunter2/);
+});
