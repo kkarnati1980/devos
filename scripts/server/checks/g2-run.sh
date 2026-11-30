@@ -48,7 +48,7 @@ JQ
 
 # The line's exact shape, then the recomputed phase. Prints "ok <exit>" or "bad".
 read -r -d '' ACCEPT <<'JQ'
-def count: type == "number" and (tojson | test("^(0|[1-9][0-9]{0,8})$"));
+def count: type == "number" and (tojson | test("^(-1|0|[1-9][0-9]{0,8})$"));
 def statusmap($vals): type == "object" and (keys - ["g2-run.approve-me", "g2-run.reject-me"] == []) and ([.[]] | all(type == "string" and (. as $v | $vals | index([$v]) != null)));
 def full:
   ((keys - ["scanHits", "scanErrors"]) == ["cards", "code", "command", "exit", "linearActive", "linearProjectRows", "owned", "phase", "projectId", "stage", "tasks"])

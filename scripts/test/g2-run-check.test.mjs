@@ -49,6 +49,8 @@ test("AT6: exit 0 on done, 1 on fail-*, 3 while waiting; the output is exactly t
     [{ ...DONE, stage: "archived", scanHits: undefined, scanErrors: undefined }, 3],
     [{ ...DONE, cards: { [G2_APPROVE]: "rejected", [G2_REJECT]: "rejected" } }, 1],
     [{ ...DONE, scanHits: 2 }, 1],
+    // Codex PR287-r3: g2Evidence writes a malformed stored count as -1; that line is accepted as the failure it is.
+    [{ ...DONE, scanHits: -1 }, 1],
   ];
   for (const [e, want] of cases) {
     const clean = JSON.parse(JSON.stringify(e));
