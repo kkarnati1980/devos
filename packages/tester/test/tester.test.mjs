@@ -1,7 +1,7 @@
 // M3.3-a1/a2 (docs/modules/M3.3.md): the test plan (AT1, AT4), evidence and module status (AT2, AT3).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { testPlan, evidenceFor, parseEvidence, moduleStatus, validCommand, validCwd, TesterError, TIMEOUT, EVIDENCE_KEYS } from "../dist/index.js";
+import { testPlan, evidenceFor, parseEvidence, moduleStatus, validCommand, validCwd, TesterError, TIMEOUT, EVIDENCE_KEYS, SHA, MODULE_ID, TEST_ID, REQUIREMENT_ID } from "../dist/index.js";
 
 const code = (fn) => { try { fn(); } catch (e) { assert.ok(e instanceof TesterError); return e.code; } return "no-error"; };
 const H = "a".repeat(40);
@@ -60,6 +60,24 @@ test("AT1: the plan keeps the floor, the selected modules and functional tests, 
   assert.equal(code(() => testPlan(new Proxy({ contractTests: [], selected: [] }, {}))), "bad_input");
   assert.throws(() => { "use strict"; TIMEOUT.maxSec = 99999; }, TypeError);
   assert.ok(Object.isFrozen(TIMEOUT));
+  // Codex PR289-r4 (design note "No exported value is validation state"): the exported patterns are frozen copies, and
+  // validation never reads them; a revoked proxy anywhere is a TesterError (or `false`), never a native TypeError.
+  for (const re of [MODULE_ID, TEST_ID, REQUIREMENT_ID]) {
+    assert.ok(Object.isFrozen(re));
+    assert.throws(() => { re.test = () => true; }, TypeError);
+  }
+  assert.equal(code(() => testPlan({ contractTests: [t("AT1", "SM-99")], selected: [] })), "bad_plan", "validation unchanged");
+  const { proxy: dead, revoke } = Proxy.revocable([], {});
+  revoke();
+  assert.equal(validCommand(dead), false);
+  assert.equal(code(() => testPlan(dead)), "bad_input");
+  assert.equal(code(() => testPlan({ contractTests: dead, selected: [] })), "bad_plan");
+  assert.equal(code(() => testPlan({ contractTests: [], selected: dead })), "bad_input");
+  assert.equal(code(() => testPlan({ contractTests: [dead], selected: [] })), "bad_plan");
+  assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1", "F1"), command: dead }], selected: [] })), "bad_plan");
+  // Pre-review: a selection naming a module twice, and test ids that differ only in case, are refused.
+  assert.equal(code(() => testPlan({ contractTests: [], selected: ["SM-02", "SM-02"] })), "bad_input");
+  assert.equal(code(() => testPlan({ contractTests: [t("AT1", "F1"), t("at1", "F2")], selected: [] })), "bad_plan");
   // An accessor on the plan input itself is refused.
   assert.equal(code(() => testPlan({ contractTests: [], get selected() { return []; } })), "bad_input");
   // A bad or sparse selection is refused, not skipped.
@@ -92,6 +110,16 @@ test("AT2: evidence is passed only for a raw exit code 0; a receipt or summary i
   assert.deepEqual(Object.keys(lying).sort(), ["command", "commitSha", "cwd", "exitCode", "module", "outputRef", "passed", "provenance", "requirementIds", "testId", "timeoutSec"]);
   assert.equal(code(() => evidenceFor("HEAD", e, { exitCode: 0, timedOut: false })), "bad_input");
   assert.equal(code(() => evidenceFor(H, { id: "AT1" }, { exitCode: 0, timedOut: false })), "bad_input", "a malformed entry is a TesterError");
+  // Design note "No exported value is validation state": SHA is a frozen copy, and a revoked proxy is never a native TypeError.
+  assert.ok(Object.isFrozen(SHA));
+  assert.throws(() => { SHA.test = () => true; }, TypeError);
+  assert.equal(code(() => evidenceFor("HEAD", e, { exitCode: 0, timedOut: false })), "bad_input", "validation unchanged");
+  const { proxy: dead, revoke } = Proxy.revocable({}, {});
+  revoke();
+  assert.equal(parseEvidence(dead), null);
+  assert.equal(parseEvidence({ ...evidenceFor(H, e, { exitCode: 0, timedOut: false }), command: dead }), null);
+  assert.equal(code(() => evidenceFor(H, dead, { exitCode: 0, timedOut: false })), "bad_input");
+  assert.equal(code(() => evidenceFor(H, e, dead)), "bad_result");
 });
 
 test("AT3: a module is green only with passing evidence for every entry on its head", () => {

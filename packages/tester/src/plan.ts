@@ -5,16 +5,23 @@ import { TesterError } from "./errors.js";
 
 export const FLOOR = Object.freeze(["F1", "F2", "F3"] as const);
 /** Build-standard module ids (S1): `SM-01`…`SM-18` and `SM-C1`…`SM-C3`. */
-export const MODULE_ID = /^(?:SM-(?:0[1-9]|1[0-8])|SM-C[1-3])$/;
+const MODULE_RE = /^(?:SM-(?:0[1-9]|1[0-8])|SM-C[1-3])$/;
 const FLOOR_ID = /^F[1-3]$/;
 /** Test ids as contracts write them (`AT1`, `AT12`, `AT3b`), at most 40 characters. */
-export const TEST_ID = /^[A-Za-z][A-Za-z0-9._-]{0,39}$/;
+const TEST_RE = /^[A-Za-z][A-Za-z0-9._-]{0,39}$/;
 /**
  * Requirement ids (decision 2a, Codex PR286-r2): a token shape, not a scheme. An upper-case letter, then upper-case
  * letters/digits in segments joined by `-` or `.`, of any length (Codex PR284-r4; at most 20 per test): `FR-12`, `FR12`, `NFR-3.1`, `FR-A001`,
  * `FR-1234567`, `DV-FR-006`, `DV-NFR-07`. Which ids exist is the requirements list's business, never this pattern's.
  */
-export const REQUIREMENT_ID = /^[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
+const REQUIREMENT_RE = /^[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
+/**
+ * Codex PR289-r4 (design note "No exported value is validation state"): the patterns above are private, and validation
+ * reads only them. These exports are frozen copies for callers to read; changing or replacing one changes nothing here.
+ */
+export const MODULE_ID: RegExp = Object.freeze(new RegExp(MODULE_RE.source));
+export const TEST_ID: RegExp = Object.freeze(new RegExp(TEST_RE.source));
+export const REQUIREMENT_ID: RegExp = Object.freeze(new RegExp(REQUIREMENT_RE.source));
 /** Codex PR289-r3: frozen, so no caller can move the bounds or the default at run time. */
 export const TIMEOUT = Object.freeze({ defaultSec: 600, minSec: 1, maxSec: 1800 } as const);
 const MAX_ARGS = 64;
@@ -37,7 +44,8 @@ export interface PlanEntry { id: string; module: string | null; requirementIds: 
 export interface Dropped { id: string; reason: string }
 export interface TestPlan { entries: PlanEntry[]; dropped: Dropped[] }
 
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+// Codex PR289-r4: types.isProxy first; it never throws, while Array.isArray throws on a revoked proxy.
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !types.isProxy(v) && !Array.isArray(v);
 /**
  * Design note "One read per input value" (M3.3, Codex PR289-r2): a caller's array is read exactly once, by index, into a
  * fresh array; its iterator, getters and prototype are never used. The length is read once and capped before any
@@ -47,7 +55,7 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
 function copyArray(v: unknown, max: number): unknown[] | null {
   // Codex PR289-r3: a Proxy is refused outright (its traps can answer anything, e.g. a shorter length), and the length
   // is read from its own data descriptor, never through a getter.
-  if (!Array.isArray(v) || types.isProxy(v)) return null;
+  if (types.isProxy(v) || !Array.isArray(v)) return null;
   const ld = Object.getOwnPropertyDescriptor(v, "length");
   if (ld === undefined || !("value" in ld)) return null;
   const len = ld.value as unknown;
@@ -83,6 +91,14 @@ const PROGRAM_SET = new Set(PROGRAMS);
 
 /** Decision 3: an argv array whose program is on the allowlist; later arguments may be empty (the argv is kept exactly). */
 export function validCommand(cmd: unknown): cmd is string[] {
+  // Codex PR289-r4: total; any input that throws while being read is simply not a valid command.
+  try {
+    return commandOk(cmd);
+  } catch {
+    return false;
+  }
+}
+function commandOk(cmd: unknown): boolean {
   const c = copyArray(cmd, MAX_ARGS);
   if (c === null || c.length === 0) return false;
   if (!c.every((a) => typeof a === "string" && a.length <= MAX_ARG && !/[\u0000]/.test(a))) return false;
@@ -103,6 +119,7 @@ function snapshot(t: Record<string, unknown>, where: string): Record<string, unk
     if (!("value" in d)) throw new TesterError("bad_plan", `${where} has an accessor property`);
     const v = d.value as unknown;
     // Codex PR289-r1/r2: an array is copied once by index (copyArray); one that cannot be copied is refused here.
+    if (types.isProxy(v)) throw new TesterError("bad_plan", `${where} holds a proxy`);
     if (Array.isArray(v)) {
       const c = copyArray(v, MAX_ARGS);
       if (c === null) throw new TesterError("bad_plan", `${where} has an array that is too long, sparse or has an accessor`);
@@ -117,10 +134,10 @@ function parseTest(raw: unknown, i: number): ContractTest {
   if (!isObj(raw)) throw new TesterError("bad_plan", `${where} is not an object`);
   const t = snapshot(raw, where);
   for (const k of Object.keys(t)) if (!KEYS.has(k)) throw new TesterError("bad_plan", `${where} has an unknown key`);
-  if (typeof t.id !== "string" || !TEST_ID.test(t.id)) throw new TesterError("bad_plan", `${where} has a bad id`);
-  if (t.module !== undefined && (typeof t.module !== "string" || !(FLOOR_ID.test(t.module) || MODULE_ID.test(t.module)))) throw new TesterError("bad_plan", `${where} has a bad module id`);
+  if (typeof t.id !== "string" || !TEST_RE.test(t.id)) throw new TesterError("bad_plan", `${where} has a bad id`);
+  if (t.module !== undefined && (typeof t.module !== "string" || !(FLOOR_ID.test(t.module) || MODULE_RE.test(t.module)))) throw new TesterError("bad_plan", `${where} has a bad module id`);
   const reqs = t.requirementIds;
-  if (!Array.isArray(reqs) || reqs.length > MAX_REQS || !reqs.every((r) => typeof r === "string" && REQUIREMENT_ID.test(r)) || new Set(reqs).size !== reqs.length) throw new TesterError("bad_plan", `${where} has bad requirement ids`);
+  if (!Array.isArray(reqs) || reqs.length > MAX_REQS || !reqs.every((r) => typeof r === "string" && REQUIREMENT_RE.test(r)) || new Set(reqs).size !== reqs.length) throw new TesterError("bad_plan", `${where} has bad requirement ids`);
   // Decision 2: a functional test (no standard tag) is tied to at least one requirement.
   if (t.module === undefined && reqs.length === 0) throw new TesterError("bad_plan", `${where} has no module and no requirement id`);
   if (!validCommand(t.command)) throw new TesterError("bad_plan", `${where} has a bad command (an argv array is required)`);
@@ -129,10 +146,6 @@ function parseTest(raw: unknown, i: number): ContractTest {
   return t as unknown as ContractTest;
 }
 
-/**
- * Decision 2: keep floor tests, the selected modules' tests and untagged functional tests; drop an unselected module's
- * test with `unselected:<id>`. Duplicate test ids are refused. The input is copied, never mutated.
- */
 /** The plan input's two own data properties, read once; an accessor is refused. */
 function snapshotInput(input: Record<string, unknown>): { contractTests: unknown; selected: unknown } {
   if (types.isProxy(input)) throw new TesterError("bad_input", "plan input is a proxy");
@@ -144,22 +157,38 @@ function snapshotInput(input: Record<string, unknown>): { contractTests: unknown
   return { contractTests: read("contractTests"), selected: read("selected") };
 }
 
+/**
+ * Decision 2: keep floor tests, the selected modules' tests and untagged functional tests; drop an unselected module's
+ * test with `unselected:<id>`. Duplicate test ids (compared case-insensitively, pre-review) and a selection naming a module twice are refused. The input is copied, never mutated.
+ */
 export function testPlan(input: { contractTests: unknown; selected: unknown }): TestPlan {
+  // Codex PR289-r4: every failure is a TesterError with a fixed code; a native error from reading an input (a revoked
+  // proxy, say) is bad_input, never a different kind of exception.
+  try {
+    return planOf(input);
+  } catch (e) {
+    if (e instanceof TesterError) throw e;
+    throw new TesterError("bad_input", "plan input could not be read");
+  }
+}
+function planOf(input: { contractTests: unknown; selected: unknown }): TestPlan {
   if (!isObj(input)) throw new TesterError("bad_input", "plan input is not an object");
   const inp = snapshotInput(input);
   const selected = copyArray(inp.selected, MAX_SELECTED);
-  if (selected === null || !selected.every((s) => typeof s === "string" && MODULE_ID.test(s))) throw new TesterError("bad_input", "selection is not a list of module ids");
+  if (selected === null || !selected.every((s) => typeof s === "string" && MODULE_RE.test(s))) throw new TesterError("bad_input", "selection is not a list of module ids");
   const contractTests = copyArray(inp.contractTests, MAX_TESTS);
   if (contractTests === null) throw new TesterError("bad_plan", "contract tests are not a list");
   const sel = new Set(selected as string[]);
+  if (sel.size !== selected.length) throw new TesterError("bad_input", "selection names a module twice");
   const seen = new Set<string>();
   const entries: PlanEntry[] = [];
   const dropped: Dropped[] = [];
   contractTests.forEach((raw, i) => {
     // `contractTests` is our own copy (copyArray), so this never touches the caller's iterator.
     const t = parseTest(raw, i);
-    if (seen.has(t.id)) throw new TesterError("bad_plan", `test ${i + 1} repeats an earlier test id`);
-    seen.add(t.id);
+    const idKey = t.id.toLowerCase();
+    if (seen.has(idKey)) throw new TesterError("bad_plan", `test ${i + 1} repeats an earlier test id`);
+    seen.add(idKey);
     const mod = t.module ?? null;
     if (mod !== null && !FLOOR_ID.test(mod) && !sel.has(mod)) {
       dropped.push({ id: t.id, reason: `unselected:${mod}` });

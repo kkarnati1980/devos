@@ -3,7 +3,9 @@ import { types } from "node:util";
 import { TesterError } from "./errors.js";
 import type { PlanEntry, TestPlan } from "./plan.js";
 
-export const SHA = /^[0-9a-f]{40}$/;
+const SHA_RE = /^[0-9a-f]{40}$/;
+/** Design note "No exported value is validation state": validation reads only SHA_RE; this export is a frozen copy for callers. */
+export const SHA: RegExp = Object.freeze(new RegExp(SHA_RE.source));
 
 /** What the sandbox reports for one command. Any other key (a receipt, a summary) is ignored, never read. */
 export interface RunResult { exitCode: number | null; timedOut: boolean; signal?: string | null; error?: string | null; outputRef?: string | null }
@@ -38,7 +40,7 @@ const MAX_ROWS = 10_000;
  */
 function copyList(v: unknown, max: number): unknown[] | null {
   try {
-    if (!Array.isArray(v) || types.isProxy(v)) return null;
+    if (types.isProxy(v) || !Array.isArray(v)) return null; // proxy check first: Array.isArray throws on a revoked proxy
     const ld = Object.getOwnPropertyDescriptor(v, "length");
     const len = ld !== undefined && "value" in ld ? (ld.value as unknown) : undefined;
     if (typeof len !== "number" || !Number.isInteger(len) || len < 0 || len > max) return null;
@@ -60,7 +62,7 @@ const copyStrings = (v: unknown): string[] | null => {
 /** An object's own enumerable data properties, read once; null for a Proxy, an array, an accessor or a throwing read. */
 function ownData(o: unknown): Record<string, unknown> | null {
   try {
-    if (typeof o !== "object" || o === null || Array.isArray(o) || types.isProxy(o)) return null;
+    if (typeof o !== "object" || o === null || types.isProxy(o) || Array.isArray(o)) return null; // proxy check first (revoked proxy)
     const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     const ds = Object.getOwnPropertyDescriptors(o);
     for (const k of Reflect.ownKeys(ds)) {
@@ -87,7 +89,7 @@ export function parseEvidence(row: unknown): Evidence | null {
   const requirementIds = copyStrings(v.requirementIds);
   const command = copyStrings(v.command);
   const ok =
-    typeof v.commitSha === "string" && SHA.test(v.commitSha) &&
+    typeof v.commitSha === "string" && SHA_RE.test(v.commitSha) &&
     typeof v.testId === "string" && v.testId.length > 0 &&
     (v.module === null || typeof v.module === "string") &&
     requirementIds !== null && command !== null &&
@@ -118,7 +120,7 @@ function readEntry(e: unknown): PlanEntry | null {
 const keyOf = (e: Evidence): string => JSON.stringify(["m3.3-entry-v1", e.testId, e.module, e.requirementIds, e.command, e.cwd, e.timeoutSec]);
 
 export function evidenceFor(commitSha: string, entry: PlanEntry, result: RunResult): Evidence {
-  if (typeof commitSha !== "string" || !SHA.test(commitSha)) throw new TesterError("bad_input", "commit sha is not 40 lower-case hex");
+  if (typeof commitSha !== "string" || !SHA_RE.test(commitSha)) throw new TesterError("bad_input", "commit sha is not 40 lower-case hex");
   const en = readEntry(entry);
   if (en === null) throw new TesterError("bad_input", "plan entry is not a plan entry");
   // The run result's fields are read once each, as own data properties; any other key (a receipt) is never read.
@@ -147,7 +149,7 @@ export type ModuleStatus =
  * evidence with exit code 0, so a row whose `passed` flag disagrees with its raw exit code never turns a module green.
  */
 export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Evidence[]): ModuleStatus {
-  if (typeof head !== "string" || !SHA.test(head)) throw new TesterError("bad_input", "head is not 40 lower-case hex");
+  if (typeof head !== "string" || !SHA_RE.test(head)) throw new TesterError("bad_input", "head is not 40 lower-case hex");
   const pl = ownData(plan);
   const rawEntries = pl === null ? null : copyList(pl.entries, 500);
   const entries = rawEntries === null ? null : rawEntries.map(readEntry);
