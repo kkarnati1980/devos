@@ -93,15 +93,33 @@ test("AT6: without jq or tr on the server the check fails (1), it does not skip"
   }
 });
 
-test("AT6: a tr that passes the line on but exits non-zero is a failure (Codex PR293-r2)", () => {
-  const dir = bin();
-  rmSync(join(dir, "tr"));
-  const real = ["/usr/bin/tr", "/bin/tr"].find((p) => existsSync(p));
-  writeFileSync(join(dir, "tr"), `#!/usr/bin/env bash\n"${real}" "$@"; exit 5\n`); chmodSync(join(dir, "tr"), 0o755);
-  const r = spawnSync(join(dir, "bash"), [CHECK], { env: { PATH: dir, FAKE_DIR: dir, FAKE_PS: ID, FAKE_OUT: line(DONE), FAKE_RC: "0" }, encoding: "utf8" });
-  rmSync(dir, { recursive: true, force: true });
-  assert.equal(r.status, 1);
-  assert.ok(!r.stdout.includes("{"));
+test("AT6: a tr or head that passes the line on but exits non-zero is a failure, even with a valid exit code (Codex PR293-r2, r3)", () => {
+  // Codex PR293-r3: a tr exiting 3 after a valid waiting line must not pass as the CLI's own "waiting" exit 3.
+  const waiting = line(ev());
+  for (const [tool, code, out, rc] of [["tr", 3, waiting, "3"], ["tr", 5, line(DONE), "0"], ["tr", 1, line({ ...DONE, scanHits: 2 }), "1"], ["head", 3, waiting, "3"]]) {
+    const dir = bin();
+    rmSync(join(dir, tool));
+    const real = [`/usr/bin/${tool}`, `/bin/${tool}`].find((p) => existsSync(p));
+    // It fails only in the docker exec pipeline (once the fake docker has logged the exec), so the exec path is the one tested.
+    writeFileSync(join(dir, tool), `#!/usr/bin/env bash\n"${real}" "$@"; rc=$?\ngrep -q '^exec ' "$FAKE_DIR/docker.log" 2>/dev/null && exit ${code}\nexit $rc\n`); chmodSync(join(dir, tool), 0o755);
+    const r = spawnSync(join(dir, "bash"), [CHECK], { env: { PATH: dir, FAKE_DIR: dir, FAKE_PS: ID, FAKE_OUT: out, FAKE_RC: rc }, encoding: "utf8" });
+    rmSync(dir, { recursive: true, force: true });
+    assert.equal(r.status, 1, `${tool} exit ${code}`);
+    assert.match(r.stdout, /^g2-run: the CLI's output could not be read \(exit status docker\/head\/tr: \d+\/\d+\/\d+\)\n$/, `${tool} exit ${code}`);
+  }
+  // The same rule in the docker ps pipeline: a tr or head that fails there is a failure, not a listing.
+  for (const tool of ["tr", "head"]) {
+    const dir = bin();
+    rmSync(join(dir, tool));
+    const real = [`/usr/bin/${tool}`, `/bin/${tool}`].find((p) => existsSync(p));
+    writeFileSync(join(dir, tool), `#!/usr/bin/env bash\n"${real}" "$@"; exit 3\n`); chmodSync(join(dir, tool), 0o755);
+    const r = spawnSync(join(dir, "bash"), [CHECK], { env: { PATH: dir, FAKE_DIR: dir, FAKE_PS: ID, FAKE_OUT: line(DONE), FAKE_RC: "0" }, encoding: "utf8" });
+    const log = existsSync(join(dir, "docker.log")) ? readFileSync(join(dir, "docker.log"), "utf8") : "";
+    rmSync(dir, { recursive: true, force: true });
+    assert.equal(r.status, 1, tool);
+    assert.equal(r.stdout, `g2-run: docker ps failed (exit status docker/head/tr: ${tool === "head" ? "0/3/0" : "0/0/3"})\n`, tool);
+    assert.ok(!log.includes("exec "), tool);
+  }
 });
 
 test("AT6: a validator that prints a verdict but exits non-zero is a failure (Codex PR293-r1)", () => {
@@ -158,7 +176,7 @@ test("AT6: tool output is bounded in bytes before it is held, and too much of it
   // Both docker calls pipe into head -c before anything holds their output.
   const src = readFileSync(CHECK, "utf8");
   assert.match(src, /docker ps [^\n]*2>\/dev\/null \| head -c 6501 \| tr/);
-  assert.match(src, /g2-run-cli\.js step 2>\/dev\/null \| head -c 4002 \| tr '\\000' '\\001'; printf 'rc=%d' "\$\?"; \} \)"/);
+  assert.match(src, /g2-run-cli\.js step 2>\/dev\/null \| head -c 4002 \| tr '\\000' '\\001'; printf 'rc=%s' "\$\{PIPESTATUS\[\*\]\}"; \} \)"/);
 });
 
 test("AT6: a line that disagrees with its exit, its evidence, or its shape fails, and is not printed", () => {

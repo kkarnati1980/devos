@@ -18,9 +18,11 @@ command -v tr >/dev/null 2>&1 || { echo "g2-run: tr is not installed on the serv
 # each id and a newline, so the listing is "" (no container) or one or more "id\n", and nothing else.
 # Bounded in bytes as well as time (design note "Bounded before it is held", Codex PR291-r5): head -c keeps at most one
 # byte more than the largest listing accepted (100 ids), so an oversized listing is held only that far and is refused.
-ps_raw="$(timeout -k 1 3 docker ps --filter label=io.devos.service=api --filter status=running --format '{{.ID}}' 2>/dev/null | head -c 6501 | tr '\000' '\001'; printf '.%d' "$?")"
-ps_rc="${ps_raw##*.}"; ps_out="${ps_raw%.*}"
-[[ "$ps_rc" == 0 ]] || { echo "g2-run: docker ps failed (exit $ps_rc)"; exit 1; }
+# Each tool's own status is recorded, never the pipeline's aggregate (Codex PR293-r3): pipefail keeps only the rightmost
+# non-zero status, so a failing head or tr could pass as docker's. All three must exit 0.
+ps_raw="$(timeout -k 1 3 docker ps --filter label=io.devos.service=api --filter status=running --format '{{.ID}}' 2>/dev/null | head -c 6501 | tr '\000' '\001'; printf '.%s' "${PIPESTATUS[*]}")"
+ps_st="${ps_raw##*.}"; ps_out="${ps_raw%.*}"
+[[ "$ps_st" == "0 0 0" ]] || { echo "g2-run: docker ps failed (exit status docker/head/tr: ${ps_st// //})"; exit 1; }
 [[ ${#ps_out} -le 6500 ]] || { echo "g2-run: docker ps printed an unexpected container id"; exit 1; }
 [[ -n "$ps_out" ]] || { echo "skipped: no running DevOS API container (DevOS not deployed yet)"; exit 3; }
 PS_RE=$'^([0-9a-f]{12,64}\n)+$'
@@ -107,9 +109,13 @@ JQ
 # substitution drops NUL bytes silently, so tr turns each into \001 first: a control byte no accepted line can hold.
 # head -c keeps at most 4002 bytes (the longest accepted line, 4000, its newline and one more), so a noisy container's
 # output is never held whole: anything longer is refused below, and a CLI cut off by the closed pipe is refused too.
-# tr runs inside the marked pipeline (Codex PR293-r2), so under pipefail the marker's status covers docker, head and tr.
-raw="$( { timeout -k 1 112 docker exec "$ID" node deploy/with-db-url.mjs node apps/api/dist/g2-run-cli.js step 2>/dev/null | head -c 4002 | tr '\000' '\001'; printf 'rc=%d' "$?"; } )"
-rc="${raw##*rc=}"; out="${raw%rc=*}"
+# tr runs inside the marked pipeline (Codex PR293-r2), and the marker records each tool's own status (Codex PR293-r3):
+# head and tr must exit 0, and only docker's own status is the CLI's exit code that the line is checked against.
+raw="$( { timeout -k 1 112 docker exec "$ID" node deploy/with-db-url.mjs node apps/api/dist/g2-run-cli.js step 2>/dev/null | head -c 4002 | tr '\000' '\001'; printf 'rc=%s' "${PIPESTATUS[*]}"; } )"
+st="${raw##*rc=}"; out="${raw%rc=*}"
+ST_RE='^([0-9]{1,3}) 0 0$'
+[[ "$st" =~ $ST_RE ]] || { echo "g2-run: the CLI's output could not be read (exit status docker/head/tr: ${st// //})"; exit 1; }
+rc="${BASH_REMATCH[1]}"
 [[ -n "$out" ]] || { echo "g2-run: the CLI printed no report line (exit $rc)"; exit 1; }
 line="${out%$'\n'}"
 if [[ "$out" != "$line"$'\n' || "$line" == *$'\n'* || "$line" != "{"* || ${#line} -gt 4000 ]]; then
