@@ -4,6 +4,7 @@
 // the M2.6-c allow-list), and KK removes it from the dashboard (M2.5 archive → purge → leftover scan).
 // The report reads stored rows only and prints fixed codes, ids and counts: no card text, no error text, no secret.
 // Pure core over an injected store (`G2Store`); the Prisma store below touches only rows of `devos-g2-run`.
+import { performance } from "node:perf_hooks";
 import { PROJECT_LOCK_SQL } from "./approvals.js";
 import { syncProjectSlugs } from "./linear-sync-runtime.js";
 
@@ -219,7 +220,8 @@ export class PrismaG2Store implements G2Store {
   exclusive<T>(fn: () => Promise<T>): Promise<T> {
     const life = this.timeoutMs * 12;
     // Taken before the transaction starts, so it is never later than Prisma's own expiry (pre-review r5).
-    const end = Date.now() + life;
+    // Codex PR280-r4: a monotonic clock, so a wall-clock step back can never make room() see more time than is left.
+    const end = performance.now() + life;
     return this.db.$transaction(async (t: any) => {
       await t.$queryRaw`SELECT set_config('statement_timeout', ${String(this.timeoutMs)}, true) AS statement_timeout`;
       await t.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${G2_SLUG}))::text AS locked`;
@@ -240,7 +242,7 @@ export class PrismaG2Store implements G2Store {
   }
 
   room(calls: number): boolean {
-    return this.deadline === null || Date.now() + calls * (2 * this.timeoutMs + Math.min(1000, this.timeoutMs)) <= this.deadline;
+    return this.deadline === null || performance.now() + calls * (2 * this.timeoutMs + Math.min(1000, this.timeoutMs)) <= this.deadline;
   }
 
   /**
