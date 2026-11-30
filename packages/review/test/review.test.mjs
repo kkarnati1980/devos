@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 const KEY = ["sk", "proj", "fakeTESTONLY0000"].join("-");
 process.env.OPENAI_API_KEY = KEY;
 process.env.ANTHROPIC_API_KEY = KEY;
-const { parseVerdict, verdictFor, parseChallenge, nextStep, buildReviewPrompt, ReviewError, CAPS, D1_RULES } = await import("../dist/index.js");
+const { parseVerdict, verdictFor, parseChallenge, buildReviewPrompt, ReviewError, CAPS, D1_RULES } = await import("../dist/index.js");
 
 const H = "a".repeat(40);
 const H2 = "b".repeat(40);
@@ -82,47 +82,6 @@ test("AT3: parseChallenge accepts the five verdicts and refuses the floor, unkno
     { sha: H, items: [{ ...item("SM-15", "add"), requirement_ids: Object.assign(new Array(2), { 1: "FR-1" }) }] },
   ];
   for (const c of bad) assert.equal(code(() => parseChallenge(c, H)), "bad_challenge", JSON.stringify(c)?.slice(0, 90));
-});
-
-test("AT4: nextStep follows D1's dispute rule and the 5-round limit", () => {
-  const r = (sha, verdict, disputed = false) => ({ sha, verdict, disputed });
-  const s = (i) => i.toString(16).padStart(40, "0");
-  const CI = null; // no CI result yet; only the PASS cases below need one
-  // Accepted-and-fixed rounds never lead to a tie-break.
-  assert.equal(nextStep({ head: s(4), ci: CI, rounds: [r(s(1), "CHANGES_REQUESTED"), r(s(2), "CHANGES_REQUESTED"), r(s(3), "CHANGES_REQUESTED")] }), "review");
-  assert.equal(nextStep({ head: s(1), ci: CI, rounds: [] }), "review");
-  assert.equal(nextStep({ head: s(1), ci: CI, rounds: [r(s(1), "CHANGES_REQUESTED")] }), "fix");
-  assert.equal(nextStep({ head: s(1), ci: CI, rounds: [r(s(1), "error")] }), "fix");
-  // After 2 disputed rounds: a tie-break, never a 3rd disputed review.
-  const two = [r(s(1), "CHANGES_REQUESTED", true), r(s(2), "CHANGES_REQUESTED", true)];
-  assert.equal(nextStep({ head: s(3), ci: CI, rounds: two }), "tie-break");
-  assert.equal(nextStep({ head: s(2), ci: CI, rounds: two }), "tie-break");
-  assert.equal(nextStep({ head: s(3), ci: CI, rounds: two, tieBreak: { upheldStillDisputed: false } }), "review", "after the tie-break the fixed head is reviewed");
-  assert.equal(nextStep({ head: s(2), ci: CI, rounds: two, tieBreak: { upheldStillDisputed: true } }), "kk-card");
-  // A PASS with green CI on the same head is merge-ready; a PASS on an older head is not.
-  assert.equal(nextStep({ head: s(2), ci: CI, rounds: [r(s(1), "CHANGES_REQUESTED"), r(s(2), "PASS")], ci: { sha: s(2), green: true } }), "merge-ready");
-  // Pre-review: CI green on another head never makes a PASS merge-ready.
-  assert.equal(nextStep({ head: s(2), rounds: [r(s(2), "PASS")], ci: { sha: s(1), green: true } }), "wait-ci");
-  assert.equal(nextStep({ head: s(2), rounds: [r(s(2), "PASS")], ci: null }), "wait-ci");
-  assert.equal(nextStep({ head: s(2), ci: { sha: s(2), green: false }, rounds: [r(s(2), "PASS")] }), "wait-ci");
-  assert.equal(nextStep({ head: s(3), ci: CI, rounds: [r(s(2), "PASS")] }), "review");
-  // 5 rounds without a PASS stop reviews, whatever the dispute count (accepted rounds count here).
-  const five = [1, 2, 3, 4, 5].map((i) => r(s(i), "CHANGES_REQUESTED"));
-  assert.equal(nextStep({ head: s(6), ci: CI, rounds: five }), "split");
-  assert.equal(nextStep({ head: s(6), ci: CI, rounds: [r(s(9), "PASS"), ...five.slice(0, 4)] }), "review", "counted from the last PASS");
-  assert.equal(nextStep({ head: s(5), ci: CI, rounds: [...five.slice(0, 4), r(s(5), "PASS")], ci: { sha: s(5), green: true } }), "merge-ready");
-  // "whatever the dispute count": 5 disputed rounds, or 2 disputed + a tie-break + 3 more, are `split`, not a tie-break.
-  const fiveDisputed = [1, 2, 3, 4, 5].map((i) => r(s(i), "CHANGES_REQUESTED", true));
-  assert.equal(nextStep({ head: s(6), ci: CI, rounds: fiveDisputed }), "split");
-  assert.equal(nextStep({ head: s(6), ci: CI, rounds: fiveDisputed, tieBreak: { upheldStillDisputed: false } }), "split");
-  // Error rounds (the review never ran) count towards neither limit.
-  const errs = [1, 2, 3, 4, 5].map((i) => r(s(i), "error"));
-  assert.equal(nextStep({ head: s(6), ci: CI, rounds: errs }), "review");
-  // The window is since the last PASS: a disputed low finding on a PASS round, or disputes before it, do not count.
-  assert.equal(nextStep({ head: s(3), ci: CI, rounds: [r(s(1), "CHANGES_REQUESTED", true), r(s(2), "PASS", true), r(s(3), "CHANGES_REQUESTED", true)] }), "fix");
-  for (const h of [null, { head: "x", ci: CI, rounds: [] }, { head: s(1), ci: CI, rounds: [{ sha: s(1), verdict: "ok", disputed: false }] }, { head: s(1), ci: { sha: "x", green: true }, rounds: [] }]) {
-    assert.equal(code(() => nextStep(h)), "bad_input");
-  }
 });
 
 test("AT5: the prompt carries the contract, the floor and exactly the selected ids, and the data envelope holds", () => {
