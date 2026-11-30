@@ -214,12 +214,14 @@ export type G2Raise = (db: Db, input: { gate: "decision"; action: string; target
 /**
  * Design note "One connection, one statement per read": every piece of evidence in one statement, so a card and its
  * task are never read across KK's answer (Codex PR278-r2) without a second transaction. Ownership first (contract
- * "Owned first"): every evidence column is under `CASE WHEN owned`, so a project without the run's marker yields only its
- * id, stage and `owned = false`. $1 the slug, $2/$3 the two actions.
+ * "Owned first"): every evidence column, the stage included (Codex PR290-r3), is under `CASE WHEN owned`, so a project
+ * without the run's marker yields only its id and `owned = false`: only the slug and the marker are read. $1 the slug,
+ * $2/$3 the two actions.
  */
-export const G2_ROWS_SQL = `WITH p AS (SELECT id, stage::text AS stage FROM project WHERE slug = $1),
-o AS (SELECT p.id, p.stage, EXISTS (SELECT 1 FROM audit_event a WHERE a.project_id = p.id AND a.action = 'g2-run.seeded' AND a.actor = 'system') AS owned FROM p)
-SELECT o.id::text AS id, o.stage, o.owned,
+export const G2_ROWS_SQL = `WITH p AS (SELECT id FROM project WHERE slug = $1),
+o AS (SELECT p.id, EXISTS (SELECT 1 FROM audit_event a WHERE a.project_id = p.id AND a.action = 'g2-run.seeded' AND a.actor = 'system') AS owned FROM p)
+SELECT o.id::text AS id, o.owned,
+  CASE WHEN o.owned THEN (SELECT pr.stage::text FROM project pr WHERE pr.id = o.id) END AS stage,
   CASE WHEN o.owned THEN (SELECT coalesce(json_agg(json_build_object('action', c.action, 'id', c.id::text, 'status', c.status, 'taskStatus', c.task_status) ORDER BY c.action), '[]'::json)
     FROM (SELECT DISTINCT ON (ap.action) ap.action, ap.id, ap.status::text AS status,
             (SELECT t.status::text FROM task_blocker b JOIN task t ON t.id = b.task_id WHERE b.approval_id = ap.id AND t.project_id = o.id ORDER BY t.id LIMIT 1) AS task_status
@@ -237,8 +239,9 @@ const EMPTY: G2Rows = { project: null, owned: false, cards: [], linear: { projec
 export function g2RowsFromSql(rows: unknown): G2Rows {
   if (!Array.isArray(rows) || rows.length === 0) return { ...EMPTY, linear: { ...EMPTY.linear }, cards: [] };
   const r = rows[0] as G2RowSql;
+  // Codex PR290-r3: a project without the marker has no stage here (the statement never reads it).
+  if (r.owned !== true) return { project: { id: String(r.id), stage: "" }, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
   const project = { id: String(r.id), stage: String(r.stage) };
-  if (r.owned !== true) return { project, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null };
   const list = Array.isArray(r.cards) ? (r.cards as Record<string, unknown>[]) : [];
   const cards: G2Card[] = list.map((c) => ({ action: String(c.action), id: String(c.id), status: String(c.status), taskStatus: c.taskStatus == null ? null : String(c.taskStatus) }));
   // Codex PR290-r1: the statement wraps the newest scan row as `{details}`, so "no scan row" (SQL NULL) and a stored scan

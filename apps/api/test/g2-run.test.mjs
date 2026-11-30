@@ -434,7 +434,7 @@ test("AT1 (Codex PR278-r4): no statement starts unless it can finish before the 
 
 test("AT1 (Codex PR280-r5): the statement's row of a project without the marker yields no evidence", () => {
   const foreign = g2RowsFromSql([{ id: P, stage: "building", owned: false, cards: [{ action: G2_APPROVE, id: "c", status: "approved", taskStatus: "ready" }], project_rows: 3, active: 3, scan: { hits: [1], errors: [] } }]);
-  assert.deepEqual(foreign, { project: { id: P, stage: "building" }, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null });
+  assert.deepEqual(foreign, { project: { id: P, stage: "" }, owned: false, cards: [], linear: { projectRows: 0, active: 0 }, lastScan: null }, "Codex PR290-r3: not even the stage");
   assert.deepEqual(g2RowsFromSql([]).project, null);
   const mine = g2RowsFromSql([{ id: P, stage: "purged", owned: true, cards: [{ action: G2_APPROVE, id: "c1", status: "approved", taskStatus: "ready" }, { action: G2_REJECT, id: "c2", status: "rejected", taskStatus: null }], project_rows: 1, active: 0, scan: { details: { hits: [], errors: "?" } } }]);
   assert.deepEqual([mine.cards[1].taskStatus, mine.linear, mine.lastScan], [null, { projectRows: 1, active: 0 }, { hits: 0, errors: 1 }], "an unreadable list never passes as clean");
@@ -446,6 +446,6 @@ test("AT1 (Codex PR280-r5): the statement's row of a project without the marker 
   assert.deepEqual(scanOf({ details: { hits: [], errors: [] } }), { hits: 0, errors: 0 });
   assert.match(G2_ROWS_SQL, /jsonb_build_object\('details', a\.details\)/);
   // Ownership is in the statement too: every evidence column is under CASE WHEN owned.
-  for (const col of ["cards", "project_rows", "active", "scan"]) assert.match(G2_ROWS_SQL, new RegExp(`CASE WHEN o\\.owned THEN [\\s\\S]*? END AS ${col}`), col);
+  for (const col of ["stage", "cards", "project_rows", "active", "scan"]) assert.match(G2_ROWS_SQL, new RegExp(`CASE WHEN o\\.owned THEN [\\s\\S]*? END AS ${col}`), col);
 });
 
