@@ -185,6 +185,9 @@ test("AT3 (design note, Codex PR286-r5): only rows that parse are evidence; a ma
   assert.equal(code(() => moduleStatus(H, plan, [ok, deadFn])), "bad_input");
   assert.equal(moduleStatus(H, plan, [ok, { ...failing0, testId: "at1", extra: 1 }]).status, "blocked");
   assert.equal(moduleStatus(H, plan, [ok, { ...failing0, commitSha: H.toUpperCase() }]).status, "blocked");
+  assert.equal(moduleStatus(H, plan, [ok, { ...failing0, commitSha: `${H}\n` }]).status, "blocked");
+  assert.equal(code(() => moduleStatus(H, plan, [ok, { ...failing0, testId: new String("AT1"), extra: 1 }])), "bad_input");
+  assert.equal(code(() => moduleStatus(H, plan, [ok, { ...failing0, commitSha: 7 }])), "bad_input");
   assert.equal(code(() => moduleStatus(H, plan, [Object.defineProperty({ ...ok }, "passed", { get: () => true, enumerable: true })])), "bad_input");
   const failing = evidenceFor(H, a, { exitCode: 1, timedOut: false });
   const hidden = new Proxy([ok, failing], { get: (o, k) => (k === "length" ? 1 : Reflect.get(o, k)) });

@@ -117,7 +117,8 @@ function readEntry(e: unknown): PlanEntry | null {
   return { id: v.id, module: (v.module as string | null | undefined) ?? null, requirementIds, command, cwd: v.cwd, timeoutSec: v.timeoutSec };
 }
 
-const keyOf = (e: Evidence): string => JSON.stringify(["m3.3-entry-v1", e.testId, e.module, e.requirementIds, e.command, e.cwd, e.timeoutSec]);
+// One key function (pre-review): a row is keyed through entryKey itself, so decision 5a has one place to change.
+const keyOf = (e: Evidence): string => entryKey({ id: e.testId, module: e.module, requirementIds: e.requirementIds, command: e.command, cwd: e.cwd, timeoutSec: e.timeoutSec });
 
 export function evidenceFor(commitSha: string, entry: PlanEntry, result: RunResult): Evidence {
   if (typeof commitSha !== "string" || !SHA_RE.test(commitSha)) throw new TesterError("bad_input", "commit sha is not 40 lower-case hex");
@@ -170,7 +171,10 @@ export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Ev
     if (row === null && own === null && ((typeof e === "object" && e !== null) || typeof e === "function")) throw new TesterError("bad_input", "an evidence row is not plain data");
     // Names are compared case-insensitively (pre-review): plan test ids are unique that way, and a row naming the head
     // in upper case still names it.
-    const low = (v: unknown) => (typeof v === "string" ? v.toLowerCase() : null);
+    // A malformed row whose naming fields are present but not strings (a String object, a number) cannot be read for
+    // what it names, so it is refused rather than dropped (pre-review: it may serialise as naming the test).
+    if (own !== null && (("testId" in own && typeof own.testId !== "string") || ("commitSha" in own && typeof own.commitSha !== "string"))) throw new TesterError("bad_input", "an evidence row names a test or head that is not text");
+    const low = (v: unknown) => (typeof v === "string" ? v.trim().toLowerCase() : null);
     return { row, names: own === null ? null : { commitSha: low(own.commitSha), testId: low(own.testId) } };
   });
   for (const p of entries as PlanEntry[]) {
