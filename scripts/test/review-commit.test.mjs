@@ -79,3 +79,43 @@ test("AT10: hit text cannot close the envelope, and long lists and lines are cap
   assert.ok(hitLines.every((l) => l.length <= 300));
   assert.match(inner.at(-1), /more hit\(s\) not shown/);
 });
+
+// DEVOS-53 (docs/modules/M0.3.md, "Validator and label hardening", AT12–AT13).
+const H40 = "a".repeat(40);
+const verdict = (o = {}) => ({ verdict: "PASS", sha: H40, summary: "ok", findings: [], ...o });
+const finding = (severity) => ({ severity, file: "a.sh", line: 1, evidence: "e", consequence: "c" });
+function validate(v, env = {}) {
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rcv-")), "v.json");
+  fs.writeFileSync(f, typeof v === "string" ? v : JSON.stringify(v));
+  try {
+    execFileSync("bash", ["-c", 'source "$1"; validate_verdict "$2" "$3"', "x", SCRIPT, f, H40], { encoding: "utf8", stdio: "pipe", env: { ...process.env, ...env } });
+    return 0;
+  } catch (e) { return e.status; }
+}
+
+test("AT12: the validator accepts only a consistent verdict of the exact schema, also under PYTHONOPTIMIZE", () => {
+  const good = [verdict(), verdict({ findings: [finding("low")] }), verdict({ verdict: "CHANGES_REQUESTED", findings: [finding("medium"), finding("low")] })];
+  const bad = [
+    verdict({ verdict: "MAYBE" }), verdict({ sha: "b".repeat(40) }), verdict({ summary: " " }), verdict({ findings: {} }),
+    verdict({ extra: 1 }), verdict({ findings: [finding("high")] }), verdict({ verdict: "CHANGES_REQUESTED", findings: [finding("low")] }),
+    verdict({ verdict: "CHANGES_REQUESTED" }), verdict({ findings: [{ ...finding("low"), line: true }] }),
+    verdict({ findings: [{ ...finding("low"), line: -1 }] }), verdict({ findings: [{ ...finding("info") }] }), "not json", "[]",
+  ];
+  for (const env of [{}, { PYTHONOPTIMIZE: "2" }]) {
+    for (const v of good) assert.equal(validate(v, env), 0, JSON.stringify(v));
+    for (const v of bad) assert.equal(validate(v, env), 1, `${JSON.stringify(v)} ${JSON.stringify(env)}`);
+  }
+  // The validator holds no assert (which PYTHONOPTIMIZE drops) and runs isolated.
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  const py = src.split("validate_verdict() {")[1].split("\nPY\n")[0];
+  assert.ok(!/^\s*assert\b/m.test(py)); assert.match(py, /python3 -I - "\$1" "\$2" <<'PY'/);
+  assert.equal((src.match(/validate_verdict "\$out" "\$H" \|\| fail/g) ?? []).length, 1, "the runner uses the validator");
+  assert.match(src, /CHANGES_REQUESTED needs at least one high or medium finding/);
+});
+
+test("AT13: a label is 1-64 of [A-Za-z0-9._-] and never . or ..; the runner refuses any other", () => {
+  const ok = (l) => { try { execFileSync("bash", ["-c", 'source "$1"; valid_label "$2"', "x", SCRIPT, l], { stdio: "pipe" }); return true; } catch { return false; } };
+  for (const l of ["review", "M0.3", "PR291-r2", "a_b-c.d", "x".repeat(64)]) assert.ok(ok(l), l);
+  for (const l of ["", ".", "..", "../x", "a/b", "a b", "a\nb", "x".repeat(65), "é", "$(id)"]) assert.equal(ok(l), false, JSON.stringify(l));
+  assert.match(fs.readFileSync(SCRIPT, "utf8"), /\nvalid_label "\$label" \|\| fail /);
+});
