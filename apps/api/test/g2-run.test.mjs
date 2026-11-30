@@ -107,6 +107,12 @@ test("AT3: contradictions are fail-*, never done", async () => {
     ["task-not-ready", (st) => { st.s.tasks[0].status = "done"; }],
     ["cards-missing", (st) => { st.s.cards = st.s.cards.slice(0, 1); }],
     ["slug-taken", (st) => { st.s.owned = false; }],
+    // Codex PR287-r2: a negative or fractional count is never "zero left".
+    ["bad-count", (st) => { st.s.lastScan = { hits: -1, errors: 0 }; }],
+    ["bad-count", (st) => { st.s.lastScan = { hits: 0, errors: -1 }; }],
+    ["bad-count", (st) => { st.s.linear.active = -1; }],
+    ["bad-count", (st) => { st.s.linear.projectRows = 1.5; }],
+    ["bad-count", (st) => { st.s.lastScan = { hits: 0, errors: Number.NaN }; }],
   ];
   for (const [code, mutate] of cases) {
     const st = await done();
@@ -250,4 +256,11 @@ test("AT3 (decision 4): answering the cards after the archive gives the same pha
   decide(after, G2_APPROVE, "approved"); decide(after, G2_REJECT, "rejected");
   assert.deepEqual(g2Report(await after.rows()), g2Report(await before.rows()));
   assert.equal(g2Report(await after.rows()).phase, "waiting-purge");
+});
+
+test("AT3 (Codex PR287-r2): one scan count without the other is a bad count", () => {
+  const e = { stage: "purged", owned: true, cards: { [G2_APPROVE]: "approved", [G2_REJECT]: "rejected" }, tasks: { [G2_APPROVE]: "ready", [G2_REJECT]: "blocked" }, linearProjectRows: 1, linearActive: 0 };
+  assert.equal(g2Phase({ ...e, scanHits: 0, scanErrors: 0 }).code, "pass");
+  assert.equal(g2Phase({ ...e, scanHits: 0 }).code, "fail-bad-count");
+  assert.equal(g2Phase({ ...e, scanErrors: 0 }).code, "fail-bad-count");
 });

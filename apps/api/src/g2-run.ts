@@ -95,6 +95,9 @@ export function g2Phase(e: G2Evidence): G2Phase {
   if (!e.owned) return fail("slug-taken");
   // Codex PR287-r1: a status outside the enums is never evidence of anything.
   if (e.stage === "unknown" || [...Object.values(e.cards), ...Object.values(e.tasks)].includes("unknown")) return fail("unknown-status");
+  // Codex PR287-r2: every count is a non-negative whole number, or the line proves nothing (a -1 is not "zero left").
+  const counts = [e.linearProjectRows, e.linearActive, ...(e.scanHits !== undefined || e.scanErrors !== undefined ? [e.scanHits, e.scanErrors] : [])];
+  if (!counts.every((n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0)) return fail("bad-count");
   const ok = e.cards[G2_APPROVE];
   const no = e.cards[G2_REJECT];
   const okTask = e.tasks[G2_APPROVE];
