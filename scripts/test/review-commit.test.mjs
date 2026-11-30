@@ -100,6 +100,10 @@ test("AT12: the validator accepts only a consistent verdict of the exact schema,
     verdict({ extra: 1 }), verdict({ findings: [finding("high")] }), verdict({ verdict: "CHANGES_REQUESTED", findings: [finding("low")] }),
     verdict({ verdict: "CHANGES_REQUESTED" }), verdict({ findings: [{ ...finding("low"), line: true }] }),
     verdict({ findings: [{ ...finding("low"), line: -1 }] }), verdict({ findings: [{ ...finding("info") }] }), "not json", "[]",
+    // Pre-review L2: every branch of the exact schema.
+    (({ summary, ...v }) => v)(verdict()), verdict({ findings: ["x"] }), verdict({ findings: [(({ file, ...f }) => f)(finding("low"))] }),
+    verdict({ findings: [{ ...finding("low"), file: "" }] }), verdict({ findings: [{ ...finding("low"), evidence: " " }] }),
+    verdict({ findings: [{ ...finding("low"), consequence: 1 }] }), verdict({ findings: [{ ...finding("low"), line: 1.5 }] }), verdict({ sha: 1 }),
   ];
   for (const env of [{}, { PYTHONOPTIMIZE: "2" }]) {
     for (const v of good) assert.equal(validate(v, env), 0, JSON.stringify(v));
@@ -117,5 +121,13 @@ test("AT13: a label is 1-64 of [A-Za-z0-9._-] and never . or ..; the runner refu
   const ok = (l) => { try { execFileSync("bash", ["-c", 'source "$1"; valid_label "$2"', "x", SCRIPT, l], { stdio: "pipe" }); return true; } catch { return false; } };
   for (const l of ["review", "M0.3", "PR291-r2", "a_b-c.d", "x".repeat(64)]) assert.ok(ok(l), l);
   for (const l of ["", ".", "..", "../x", "a/b", "a b", "a\nb", "x".repeat(65), "é", "$(id)"]) assert.equal(ok(l), false, JSON.stringify(l));
-  assert.match(fs.readFileSync(SCRIPT, "utf8"), /\nvalid_label "\$label" \|\| fail /);
+  for (const loc of ["C.UTF-8", "en_US.UTF-8"]) {
+    const r = (() => { try { execFileSync("bash", ["-c", 'source "$1"; valid_label "$2"', "x", SCRIPT, "é"], { stdio: "pipe", env: { ...process.env, LC_ALL: loc } }); return true; } catch { return false; } })();
+    assert.equal(r, false, `é refused under ${loc}`);
+  }
+  // Pre-review L1: the label is checked before any work (schema check, directory, lock, clone, label paths).
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  const at = src.indexOf('\nvalid_label "$label" || fail ');
+  assert.ok(at > 0);
+  for (const later of ['[[ -s "$SCHEMA" ]]', 'install -d -m 700 "$VDIR"', 'exec 9>"$DIR/review.lock"', 'git clone -q', 'last-${label}.json']) assert.ok(src.indexOf(later) > at, later);
 });

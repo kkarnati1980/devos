@@ -94,7 +94,9 @@ that is a finding.
 RULES
 }
 # A label names files under $DIR: letters, digits, dot, underscore and hyphen only, 1–64 of them, never . or ..
-valid_label() { [[ "$1" =~ ^[A-Za-z0-9._-]{1,64}$ && "$1" != "." && "$1" != ".." ]]; }
+# Explicit characters, not ranges: a bash range follows the locale's collation and can match non-ASCII letters.
+LABEL_RE='^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]{1,64}$'
+valid_label() { [[ "$1" =~ $LABEL_RE && "$1" != "." && "$1" != ".." ]]; }
 # validate_verdict FILE SHA: exit 0 only for a verdict of the exact schema whose verdict agrees with its findings.
 # Explicit checks under `python3 -I` (isolated: no PYTHON* variables, so no PYTHONOPTIMIZE; no user site, no cwd on the path).
 validate_verdict() {
