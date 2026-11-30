@@ -1,7 +1,7 @@
 // M3.3-a1 (docs/modules/M3.3.md): the test plan (AT1, AT4). Evidence and module status (AT2, AT3) are M3.3-a2.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { testPlan, validCommand, validCwd, TesterError, TIMEOUT } from "../dist/index.js";
+import { testPlan, validCommand, validCwd, TesterError, TIMEOUT, MODULE_ID, TEST_ID, REQUIREMENT_ID } from "../dist/index.js";
 
 const code = (fn) => { try { fn(); } catch (e) { assert.ok(e instanceof TesterError); return e.code; } return "no-error"; };
 const t = (id, module, extra = {}) => ({ id, ...(module ? { module } : {}), requirementIds: module ? [] : ["FR-1"], command: ["pnpm", "--filter", "@app/web", "test"], cwd: ".", ...extra });
@@ -58,6 +58,24 @@ test("AT1: the plan keeps the floor, the selected modules and functional tests, 
   assert.equal(code(() => testPlan(new Proxy({ contractTests: [], selected: [] }, {}))), "bad_input");
   assert.throws(() => { "use strict"; TIMEOUT.maxSec = 99999; }, TypeError);
   assert.ok(Object.isFrozen(TIMEOUT));
+  // Codex PR289-r4 (design note "No exported value is validation state"): the exported patterns are frozen copies, and
+  // validation never reads them; a revoked proxy anywhere is a TesterError (or `false`), never a native TypeError.
+  for (const re of [MODULE_ID, TEST_ID, REQUIREMENT_ID]) {
+    assert.ok(Object.isFrozen(re));
+    assert.throws(() => { re.test = () => true; }, TypeError);
+  }
+  assert.equal(code(() => testPlan({ contractTests: [t("AT1", "SM-99")], selected: [] })), "bad_plan", "validation unchanged");
+  const { proxy: dead, revoke } = Proxy.revocable([], {});
+  revoke();
+  assert.equal(validCommand(dead), false);
+  assert.equal(code(() => testPlan(dead)), "bad_input");
+  assert.equal(code(() => testPlan({ contractTests: dead, selected: [] })), "bad_plan");
+  assert.equal(code(() => testPlan({ contractTests: [], selected: dead })), "bad_input");
+  assert.equal(code(() => testPlan({ contractTests: [dead], selected: [] })), "bad_plan");
+  assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1", "F1"), command: dead }], selected: [] })), "bad_plan");
+  // Pre-review: a selection naming a module twice, and test ids that differ only in case, are refused.
+  assert.equal(code(() => testPlan({ contractTests: [], selected: ["SM-02", "SM-02"] })), "bad_input");
+  assert.equal(code(() => testPlan({ contractTests: [t("AT1", "F1"), t("at1", "F2")], selected: [] })), "bad_plan");
   // An accessor on the plan input itself is refused.
   assert.equal(code(() => testPlan({ contractTests: [], get selected() { return []; } })), "bad_input");
   // A bad or sparse selection is refused, not skipped.
