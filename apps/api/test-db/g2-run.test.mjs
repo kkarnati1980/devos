@@ -53,16 +53,19 @@ async function snapshot(projectId) {
   return JSON.stringify({ project, milestones, modules, tasks, cards, blockers, resources, audit });
 }
 
-test("AT5 fixture (Codex PR290-r1): the one-connection client really has a pool of one", async () => {
+test("AT5 fixture (Codex PR290-r1/r4): the one-connection client really has a pool of one", async () => {
   let outside = false;
+  let q;
   await one.$transaction(async (t) => {
     await t.$queryRaw`SELECT 1`;
-    const q = one.$queryRaw`SELECT 1`.then(() => { outside = true; });
+    q = one.$queryRaw`SELECT 1`.then(() => { outside = true; });
     await new Promise((r) => setTimeout(r, 500));
     assert.equal(outside, false, "a second statement waits while the only connection is held");
-    q.catch(() => {});
   }, { timeout: 5_000, maxWait: 2_000 });
-  await new Promise((r) => setTimeout(r, 200));
+  // Codex PR290-r4: the queued statement is awaited (bounded), never judged by a fixed sleep.
+  let timer;
+  await Promise.race([q, new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("the queued statement never ran")), 10_000); })]);
+  clearTimeout(timer);
   assert.equal(outside, true, "it runs once the connection is free");
 });
 
