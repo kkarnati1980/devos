@@ -1,0 +1,24 @@
+{
+  "name": "@devos/tester",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DevOS Tester core (M3.3-a): test plan from the selection, evidence from the raw exit code, module block rule.",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json && node --test \"test/*.test.mjs\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.0",
+    "typescript": "^5.6.3"
+  }
+}

@@ -1,0 +1,4 @@
+// @devos/tester (M3.3, docs/modules/M3.3.md): part a, the pure core of the Tester role.
+export * from "./errors.js";
+export * from "./plan.js";
+export * from "./evidence.js";

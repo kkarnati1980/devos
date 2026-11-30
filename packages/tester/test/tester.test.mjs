@@ -1,0 +1,79 @@
+// M3.3-a (docs/modules/M3.3.md): test plan, evidence and module status (AT1–AT4).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { testPlan, evidenceFor, moduleStatus, validCommand, validCwd, TesterError, TIMEOUT } from "../dist/index.js";
+
+const code = (fn) => { try { fn(); } catch (e) { assert.ok(e instanceof TesterError); return e.code; } return "no-error"; };
+const t = (id, module, extra = {}) => ({ id, ...(module ? { module } : {}), requirementIds: module ? [] : ["FR-1"], command: ["pnpm", "--filter", "@app/web", "test"], cwd: ".", ...extra });
+const H = "a".repeat(40);
+const OLD = "b".repeat(40);
+
+test("AT1: the plan keeps the floor, the selected modules and functional tests, and drops unselected ones with the reason", () => {
+  const plan = testPlan({ contractTests: [t("AT1", "F1"), t("AT2", "SM-02"), t("AT3", "SM-17"), t("AT4"), t("AT5", "F3")], selected: ["SM-02", "SM-03"] });
+  assert.deepEqual(plan.entries.map((e) => e.id), ["AT1", "AT2", "AT4", "AT5"]);
+  assert.deepEqual(plan.dropped, [{ id: "AT3", reason: "unselected:SM-17" }], "a project without SM-17 gets no upload test");
+  assert.equal(plan.entries[0].timeoutSec, TIMEOUT.defaultSec);
+  assert.equal(plan.entries.find((e) => e.id === "AT4").module, null);
+  // The floor runs whatever the selection, also with nothing selected.
+  assert.deepEqual(testPlan({ contractTests: [t("AT1", "F2"), t("AT2", "SM-01")], selected: [] }).entries.map((e) => e.id), ["AT1"]);
+  // A duplicate test id, an unknown module id, a functional test with no requirement, an extra key: refused.
+  assert.equal(code(() => testPlan({ contractTests: [t("AT1", "F1"), t("AT1", "SM-02")], selected: ["SM-02"] })), "bad_plan");
+  assert.equal(code(() => testPlan({ contractTests: [t("AT1", "SM-99")], selected: [] })), "bad_plan");
+  assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), requirementIds: [] }], selected: [] })), "bad_plan");
+  assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), note: "x" }], selected: [] })), "bad_plan");
+  assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), requirementIds: ["FR-1", "FR-1"] }], selected: [] })), "bad_plan");
+  // A bad or sparse selection is refused, not skipped.
+  assert.equal(code(() => testPlan({ contractTests: [], selected: ["F1"] })), "bad_input");
+  assert.equal(code(() => testPlan({ contractTests: [], selected: new Array(1) })), "bad_input");
+  assert.equal(code(() => testPlan({ contractTests: new Array(1), selected: [] })), "bad_plan");
+  // The input is not mutated by the plan.
+  const src = [t("AT1", "F1")];
+  const p = testPlan({ contractTests: src, selected: [] });
+  p.entries[0].command.push("--x");
+  assert.deepEqual(src[0].command, ["pnpm", "--filter", "@app/web", "test"]);
+});
+
+test("AT2: evidence is passed only for a raw exit code 0; a receipt or summary is ignored", () => {
+  const [e] = testPlan({ contractTests: [t("AT1", "F1")], selected: [] }).entries;
+  assert.equal(evidenceFor(H, e, { exitCode: 0, timedOut: false }).passed, true);
+  assert.equal(evidenceFor(H, e, { exitCode: 0, timedOut: false }).provenance, "tool_result");
+  for (const r of [
+    { exitCode: 1, timedOut: false },
+    { exitCode: 0, timedOut: true },
+    { exitCode: 0, timedOut: false, signal: "SIGKILL" },
+    { exitCode: null, timedOut: false },
+    { exitCode: 0, timedOut: false, error: "sandbox-error" },
+    { exitCode: "0", timedOut: false },
+    { exitCode: 0 },
+  ]) assert.equal(evidenceFor(H, e, r).passed, false, JSON.stringify(r));
+  const lying = evidenceFor(H, e, { exitCode: 1, timedOut: false, receipt: { verdict: "pass", exitCode: 0 }, summary: "all tests passed", passed: true });
+  assert.equal(lying.passed, false, "a receipt never turns a failing exit code green");
+  assert.deepEqual(Object.keys(lying).sort(), ["command", "commitSha", "exitCode", "outputRef", "passed", "provenance", "requirementIds", "testId"]);
+  assert.equal(code(() => evidenceFor("HEAD", e, { exitCode: 0, timedOut: false })), "bad_input");
+});
+
+test("AT3: a module is green only with passing evidence for every entry on its head", () => {
+  const plan = testPlan({ contractTests: [t("AT1", "F1"), t("AT2")], selected: [] });
+  const [a, b] = plan.entries;
+  const ok = (sha, e) => evidenceFor(sha, e, { exitCode: 0, timedOut: false });
+  const bad = (sha, e) => evidenceFor(sha, e, { exitCode: 1, timedOut: false });
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(H, b)]), { status: "green" });
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), bad(H, b)]), { status: "blocked", reason: "tests-failing", failing: ["AT2"], missing: [] });
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(OLD, b)]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] }, "an older head's evidence is missing");
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), bad(H, b), ok(H, b)]), { status: "green" }, "the newest row on the head decides");
+  assert.deepEqual(moduleStatus(H, { entries: [], dropped: [] }, []), { status: "blocked", reason: "no-tests", failing: [], missing: [] });
+  // A stored row whose flag disagrees with its raw exit code is not passing.
+  assert.equal(moduleStatus(H, plan, [ok(H, a), { ...bad(H, b), passed: true }]).status, "blocked");
+  assert.equal(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), provenance: "agent_output" }]).status, "blocked");
+});
+
+test("AT4: a command is an argv array with a bounded timeout and a working directory inside the worktree", () => {
+  assert.equal(validCommand(["pnpm", "test"]), true);
+  for (const c of ["pnpm test", [], ["pnpm test && rm -rf x"], ["sh", "-c", "pnpm test"], ["/bin/bash", "-c", "x"], [""], ["pnpm", 1], new Array(1)]) assert.equal(validCommand(c), false, JSON.stringify(c));
+  for (const d of [".", "apps/web", "packages/a.b"]) assert.equal(validCwd(d), true, d);
+  for (const d of ["/", "/etc", "..", "../x", "a/../../b", "a//b", "./a", "a\\b", "", "a/."]) assert.equal(validCwd(d), false, d);
+  for (const timeoutSec of [0, 1801, 1.5, "60"]) assert.equal(code(() => testPlan({ contractTests: [t("AT1", "F1", { timeoutSec })], selected: [] })), "bad_plan", String(timeoutSec));
+  assert.equal(testPlan({ contractTests: [t("AT1", "F1", { timeoutSec: 1800 })], selected: [] }).entries[0].timeoutSec, 1800);
+  assert.equal(code(() => testPlan({ contractTests: [t("AT1", "F1", { command: "pnpm test" })], selected: [] })), "bad_plan");
+  assert.equal(code(() => testPlan({ contractTests: [t("AT1", "F1", { cwd: "../other" })], selected: [] })), "bad_plan");
+});
