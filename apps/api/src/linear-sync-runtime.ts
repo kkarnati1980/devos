@@ -1,5 +1,5 @@
 // DEVOS-163 (M2.6-b2b1, docs/modules/M2.6.md "M2.6-b2b split and M2.6-b2b1 decisions"): runtime wiring of the
-// M2.6-b2a scheduled Linear sync. Off unless DEVOS_LINEAR_SYNC=on (or `listed` with a non-empty list, M2.6-d) (decision 2: mirroring spends Linear capacity on
+// M2.6-b2a scheduled Linear sync. Off unless DEVOS_LINEAR_SYNC=on (or `listed` / `listed:<slugs>` with a non-empty list, M2.6-d/e) (decision 2: mirroring spends Linear capacity on
 // KK's plan). The key is read from the vault by name at call time; it never leaves the server and is never logged.
 // Pure: the @devos/linear-sync module, the database and the vault are injected; main.ts starts and stops it.
 
@@ -68,6 +68,9 @@ export function linearSyncScope(env: NodeJS.ProcessEnv): LinearSyncScope {
 
 /** Whether the Linear mirror is on (`linearSyncScope`): the one rule for the sync, teardown, links, shared client and the G2 seed gate. */
 export function linearSyncOn(env: NodeJS.ProcessEnv): boolean {
+  // `on` keeps its M2.6-c meaning for the teardown, links and shared client: on whatever the list holds (a malformed
+  // list turns only the scheduled sync off, in buildLinearSync), so earlier mirrored projects still close on archive.
+  if (env.DEVOS_LINEAR_SYNC === "on") return true;
   return linearSyncScope(env).on;
 }
 

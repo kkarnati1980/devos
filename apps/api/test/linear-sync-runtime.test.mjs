@@ -290,3 +290,13 @@ test("M2.6-e AT13: `listed:` with an empty or malformed list is off everywhere, 
     assert.deepEqual(linearSyncScope({ DEVOS_LINEAR_SYNC: v }), { on: false, off: "linear-sync-disabled" }, v);
   }
 });
+
+test("M2.6-e AT13: `on` with a malformed list is unchanged: the sync is off, but teardown and the shared client stay on (M2.6-c decision 4)", () => {
+  const env = { DEVOS_LINEAR_SYNC: "on", DEVOS_LINEAR_SYNC_PROJECTS: "a,,b" };
+  const { mod } = fakeModule();
+  assert.equal(linearSyncOn(env), true);
+  assert.deepEqual(buildLinearSync({ mod, db: { tag: "db" }, vault: vault(), env, log: () => {} }), { off: "linear-sync-projects-invalid" });
+  assert.ok(sharedLinearClient({ mod, vault: vault(), env }));
+  const tmod = { LinearClient: class {}, graphqlApi: () => ({}), linearTeardownOps: () => [], linearScanner: () => ({ name: "linear" }) };
+  assert.equal(typeof buildLinearTeardown({ mod: tmod, db: {}, vault: vault(), env, providerError: () => new Error("x") }), "function");
+});
