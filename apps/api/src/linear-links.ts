@@ -1,7 +1,7 @@
 // M2.6-b2b3 (DEVOS-248, docs/modules/M2.6.md "M2.6-b2b3 decisions"): the project page's "Open in Linear" links.
 // GET /projects/by-slug/:slug/linear-links reads the stored Linear ids (the project's active `resource` row of
 // provider linear/kind project, and each module's `linear_issue`) and asks Linear for their URLs, read-only. It is on
-// only with the sync (DEVOS_LINEAR_SYNC=on); off, it answers `enabled: false` and makes no Linear call. Only
+// only with the sync (DEVOS_LINEAR_SYNC=on, or `listed` with a list, M2.6-d); off, it answers `enabled: false` and makes no Linear call. Only
 // https://linear.app URLs leave the API; a Linear failure answers a fixed code, never Linear's text. Behind the global
 // session check like every other route (GET never writes).
 import { Controller, Get, Inject, Param } from "@nestjs/common";
