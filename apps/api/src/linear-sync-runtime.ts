@@ -47,16 +47,28 @@ export function syncProjectSlugs(raw: string | undefined): readonly string[] | u
 }
 
 /**
- * M2.6-d (DEVOS-271, docs/modules/M2.6.md "M2.6-d decisions"): whether the Linear mirror is on. `on` → on (every
- * active project, or the allow-list when one is given). `listed` → on only when `DEVOS_LINEAR_SYNC_PROJECTS` is a
- * valid, non-empty list, so a blank, missing or malformed list turns the sync, the teardown parts, the links route and
- * the shared client off: no hidden or stale setting can widen the mirror. Any other value → off.
+ * M2.6-d/e (DEVOS-271, DEVOS-272, docs/modules/M2.6.md "M2.6-d decisions", "M2.6-e decisions"): what the mirror covers.
+ * - `on` → every active project, or `DEVOS_LINEAR_SYNC_PROJECTS` when that is set (M2.6-c).
+ * - `listed` → only `DEVOS_LINEAR_SYNC_PROJECTS`; off when it is blank or missing (M2.6-d).
+ * - `listed:<slug>[,<slug>…]` → only the slugs in this one value; `DEVOS_LINEAR_SYNC_PROJECTS` is ignored, so a
+ *   stale second setting can never add a project (M2.6-e, Codex PR294-r3).
+ * - anything else → off.
+ * A malformed list is `linear-sync-projects-invalid`; a blank list where one is required is `linear-sync-projects-missing`.
  */
+export type LinearSyncScope = { on: true; slugs: readonly string[] | undefined } | { on: false; off: string };
+export function linearSyncScope(env: NodeJS.ProcessEnv): LinearSyncScope {
+  const v = env.DEVOS_LINEAR_SYNC;
+  const own = v !== undefined && v.startsWith("listed:");
+  if (v !== "on" && v !== "listed" && !own) return { on: false, off: "linear-sync-disabled" };
+  const slugs = syncProjectSlugs(own ? v.slice("listed:".length) : env.DEVOS_LINEAR_SYNC_PROJECTS);
+  if (slugs === null) return { on: false, off: "linear-sync-projects-invalid" };
+  if (v !== "on" && slugs === undefined) return { on: false, off: "linear-sync-projects-missing" };
+  return { on: true, slugs };
+}
+
+/** Whether the Linear mirror is on (`linearSyncScope`): the one rule for the sync, teardown, links, shared client and the G2 seed gate. */
 export function linearSyncOn(env: NodeJS.ProcessEnv): boolean {
-  if (env.DEVOS_LINEAR_SYNC === "on") return true;
-  if (env.DEVOS_LINEAR_SYNC !== "listed") return false;
-  const slugs = syncProjectSlugs(env.DEVOS_LINEAR_SYNC_PROJECTS);
-  return Array.isArray(slugs) && slugs.length > 0;
+  return linearSyncScope(env).on;
 }
 
 /** The team key: `DEVOS_LINEAR_TEAM_KEY`, or `DEVOS` when unset or blank (in the image, with-db-url.mjs already drops empty values). */
@@ -104,12 +116,10 @@ export function buildLinearSync(w: {
   /** The shared client (`sharedLinearClient`); absent → the job builds its own. */
   client?: unknown;
 }): LinearSyncJob | { off: string } {
-  const mode = w.env.DEVOS_LINEAR_SYNC;
-  if (mode !== "on" && mode !== "listed") return { off: "linear-sync-disabled" };
-  // M2.6-d: the list is checked before anything else, so `listed` with a blank list is off whatever else is set.
-  const slugs = syncProjectSlugs(w.env.DEVOS_LINEAR_SYNC_PROJECTS);
-  if (slugs === null) return { off: "linear-sync-projects-invalid" };
-  if (mode === "listed" && slugs === undefined) return { off: "linear-sync-projects-missing" };
+  // M2.6-d/e: the switch and the list are checked before anything else, so a missing list is off whatever else is set.
+  const scope = linearSyncScope(w.env);
+  if (!scope.on) return { off: scope.off };
+  const slugs = scope.slugs;
   if (!w.db) return { off: "linear-sync-no-database" };
   if (!w.vault) return { off: "linear-sync-vault-not-configured" };
   if (!w.mod) return { off: "linear-sync-not-loaded" };
