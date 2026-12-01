@@ -2,8 +2,8 @@
 # DevOS — server agent: self-update, deploy-on-PASS and server checks for each passing main SHA (DEVOS-74)
 # Version: 1.9.0
 # v1.9.0 (DEVOS-269, G2-run part 3): the same upsert also sets the M2.6 Linear mirror for the G2 throwaway-project run, on
-# KK's "G2 Linear test: yes" (DEVOS-46, 1 Dec 2026): DEVOS_LINEAR_SYNC=on and DEVOS_LINEAR_SYNC_PROJECTS=devos-g2-run
-# (M2.6-c allow-list: only that project is mirrored). The values are the fixed constants below, never read from
+# KK's "G2 Linear test: yes" (DEVOS-46, 1 Dec 2026): DEVOS_LINEAR_SYNC=listed and DEVOS_LINEAR_SYNC_PROJECTS=devos-g2-run
+# (M2.6-d: only the listed project is mirrored, and a blank or missing list turns the mirror off in the api). The values are the fixed constants below, never read from
 # GitHub or Coolify, and are read back with the provisioning variables. A later version turns the mirror off.
 # v1.8.0 (DEVOS-251, S4-d): the allow-list gains scripts/server/tailnet-snat.sh, run every tick (before the
 # isolation run, and again right before a new SHA's server checks). It turns tailscaled's subnet-route SNAT off when
@@ -279,8 +279,9 @@ self_update() {  # sha -> installs the allow-list at sha; 0 only if every step s
 # server uuid is the one server named "localhost" (Coolify's own host, M0.4's rule); when it cannot be found, a stored
 # non-preview value is kept (left out of the upsert) and otherwise this fails, so no deploy is submitted.
 # v1.9.0 (DEVOS-269): the Linear mirror settings, fixed in this reviewed script (decision 0039). Only KK's answer on
-# DEVOS-46 allows "on"; the allow-list keeps the mirror to the G2 run's one project.
-MIRROR_SYNC='on'
+# DEVOS-46 allows the mirror; `listed` (M2.6-d, fail closed) keeps it to the G2 run's one project even if the list
+# were lost, and `on` is refused here because with `on` a blank list means every project (Codex PR294-r2).
+MIRROR_SYNC='listed'
 MIRROR_PROJECTS='devos-g2-run'
 CF_MODERN=false   # set by set_git_sha_env from the first env read of each deploy (Codex PR214-r15)
 OWNER_RE='^[A-Za-z0-9][A-Za-z0-9-]{0,38}$'
@@ -354,7 +355,7 @@ provision_env() {
       log "Coolify server uuid not found (no single server named localhost) and no usable stored value"; return 1
     fi
   fi
-  [[ "$MIRROR_SYNC" =~ ^(on|off)$ && "$MIRROR_PROJECTS" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] \
+  [[ "$MIRROR_SYNC" =~ ^(listed|off)$ && "$MIRROR_PROJECTS" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] \
     || { log "Linear mirror settings in this script are malformed"; return 1; }
   jq -n --arg o "$owner" --arg u "$uuid" --arg ms "$MIRROR_SYNC" --arg mp "$MIRROR_PROJECTS" "[{key: \"DEVOS_GITHUB_OWNER\", value: \$o} + $flags]
     + (if \$u == \"\" then [] else [{key: \"DEVOS_COOLIFY_SERVER_UUID\", value: \$u} + $flags] end)

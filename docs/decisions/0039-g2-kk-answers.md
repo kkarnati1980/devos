@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (runner A, 1 Dec 2026, 15:49 IST). Records KK's two non-technical answers and the technical steps that follow from them (ADR-0013).
 - **Linear:** DEVOS-46 (G2) · DEVOS-258 (G2-run), DEVOS-269 (part 3) · DEVOS-7 (M3.5) · DEVOS-65 (S4)
-- **Contracts:** `docs/modules/server-agent.md` (v1.9.0); context in `docs/modules/G2-run.md` (decision 6) and `docs/modules/M2.6.md` (M2.6-c), which a later G2-run change updates.
+- **Contracts:** `docs/modules/server-agent.md` (v1.9.0); context in `docs/modules/G2-run.md` (decision 6) and `docs/modules/M2.6.md` (M2.6-c, M2.6-d), which a later G2-run change updates.
 
 ## KK's answers (DEVOS-46, 1 Dec 2026, 15:27 IST, given in chat and posted on his instruction)
 1. **`G2 isolation: carry`.** The live `project-isolation` test (S4 AT10/AT12, decision 0032) moves to the first step of phase 3 (M3.5, DEVOS-7). No real app stack goes on the server until it passes.
@@ -10,6 +10,6 @@
 
 ## Decision
 1. **The carried isolation check stays in the evidence.** `project-isolation` keeps reporting `skipped` until M3.5 runs S4 AT10/AT12. In the G2 evidence it is linked as `skipped (carried, KK's answer 1, decision 0039)` and never dropped or relabelled. No check, test or threshold changes. Whether G2 is then approved under delegation or by KK follows the gate rule in force at that time; this note does not change it. Where that rule needs every server check to pass, the carry is KK's decision, so G2 goes to KK with the evidence for his own approval.
-2. **The mirror is switched on by the server agent** (v1.9.0, effective from the first main SHA it deploys after its own): `DEVOS_LINEAR_SYNC=on` and `DEVOS_LINEAR_SYNC_PROJECTS=devos-g2-run`, fixed in the reviewed script. After it deploys, runner A checks in Linear that no project other than the G2 run's appears; if one does, the next version switches the mirror off first (server-agent v1.9.0, "Second guard"). The G2 run's capacity is 1 project, 1 milestone and 3 issues (G2-run decision 2), under the 10 KK allowed.
+2. **The mirror is switched on by the server agent** (v1.9.0, effective from the first main SHA it deploys after its own): `DEVOS_LINEAR_SYNC=listed` and `DEVOS_LINEAR_SYNC_PROJECTS=devos-g2-run`, fixed in the reviewed script. `listed` (M2.6-d, DEVOS-271) is fail closed: a blank or missing list turns the mirror off instead of mirroring every project (Codex PR294-r2). After it deploys, runner A checks in Linear that no project other than the G2 run's appears; if one does, the next version switches the mirror off first (server-agent v1.9.0, "Second guard"). The G2 run's capacity is 1 project, 1 milestone and 3 issues (G2-run decision 2), under the 10 KK allowed.
 3. **After the run** (the `g2-run` check `done`): a later agent version sets the sync off, and the run's Linear issues are archived (KK allowed this in answer 2; archiving keeps them readable). Both are checklist lines on DEVOS-258.
 4. **KK's three dashboard clicks** (approve one test card, reject the other, approve the purge card) are asked for with step-by-step instructions once the `g2-run` check reports `waiting-cards` on the deployed SHA.
