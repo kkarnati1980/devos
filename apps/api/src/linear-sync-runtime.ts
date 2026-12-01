@@ -1,5 +1,5 @@
 // DEVOS-163 (M2.6-b2b1, docs/modules/M2.6.md "M2.6-b2b split and M2.6-b2b1 decisions"): runtime wiring of the
-// M2.6-b2a scheduled Linear sync. Off unless DEVOS_LINEAR_SYNC=on (decision 2: mirroring spends Linear capacity on
+// M2.6-b2a scheduled Linear sync. Off unless DEVOS_LINEAR_SYNC=on (or `listed` with a non-empty list, M2.6-d) (decision 2: mirroring spends Linear capacity on
 // KK's plan). The key is read from the vault by name at call time; it never leaves the server and is never logged.
 // Pure: the @devos/linear-sync module, the database and the vault are injected; main.ts starts and stops it.
 
@@ -46,6 +46,19 @@ export function syncProjectSlugs(raw: string | undefined): readonly string[] | u
   return items;
 }
 
+/**
+ * M2.6-d (DEVOS-271, docs/modules/M2.6.md "M2.6-d decisions"): whether the Linear mirror is on. `on` → on (every
+ * active project, or the allow-list when one is given). `listed` → on only when `DEVOS_LINEAR_SYNC_PROJECTS` is a
+ * valid, non-empty list, so a blank, missing or malformed list turns the sync, the teardown parts, the links route and
+ * the shared client off: no hidden or stale setting can widen the mirror. Any other value → off.
+ */
+export function linearSyncOn(env: NodeJS.ProcessEnv): boolean {
+  if (env.DEVOS_LINEAR_SYNC === "on") return true;
+  if (env.DEVOS_LINEAR_SYNC !== "listed") return false;
+  const slugs = syncProjectSlugs(env.DEVOS_LINEAR_SYNC_PROJECTS);
+  return Array.isArray(slugs) && slugs.length > 0;
+}
+
 /** The team key: `DEVOS_LINEAR_TEAM_KEY`, or `DEVOS` when unset or blank (in the image, with-db-url.mjs already drops empty values). */
 function teamKeyOf(env: NodeJS.ProcessEnv): string {
   const k = env.DEVOS_LINEAR_TEAM_KEY;
@@ -72,7 +85,7 @@ export function sharedLinearClient(w: {
   vault: { reveal(name: string): Promise<string | null> } | null;
   env: NodeJS.ProcessEnv;
 }): unknown | null {
-  if (w.env.DEVOS_LINEAR_SYNC !== "on" || !w.vault || !w.mod || typeof w.mod.LinearClient !== "function") return null;
+  if (!linearSyncOn(w.env) || !w.vault || !w.mod || typeof w.mod.LinearClient !== "function") return null;
   try {
     return new (w.mod.LinearClient as new (o: { apiKey: () => Promise<string> }) => unknown)({ apiKey: linearKeyReader(w.vault) });
   } catch {
@@ -91,7 +104,12 @@ export function buildLinearSync(w: {
   /** The shared client (`sharedLinearClient`); absent → the job builds its own. */
   client?: unknown;
 }): LinearSyncJob | { off: string } {
-  if (w.env.DEVOS_LINEAR_SYNC !== "on") return { off: "linear-sync-disabled" };
+  const mode = w.env.DEVOS_LINEAR_SYNC;
+  if (mode !== "on" && mode !== "listed") return { off: "linear-sync-disabled" };
+  // M2.6-d: the list is checked before anything else, so `listed` with a blank list is off whatever else is set.
+  const slugs = syncProjectSlugs(w.env.DEVOS_LINEAR_SYNC_PROJECTS);
+  if (slugs === null) return { off: "linear-sync-projects-invalid" };
+  if (mode === "listed" && slugs === undefined) return { off: "linear-sync-projects-missing" };
   if (!w.db) return { off: "linear-sync-no-database" };
   if (!w.vault) return { off: "linear-sync-vault-not-configured" };
   if (!w.mod) return { off: "linear-sync-not-loaded" };
@@ -100,8 +118,6 @@ export function buildLinearSync(w: {
   if (EXPORTS.some((k) => typeof (w.mod as unknown as Record<string, unknown>)[k] !== "function")) return { off: "linear-sync-not-loaded" };
   const teamKey = teamKeyOf(w.env);
   if (!TEAM_KEY.test(teamKey)) return { off: "linear-team-key-invalid" };
-  const slugs = syncProjectSlugs(w.env.DEVOS_LINEAR_SYNC_PROJECTS);
-  if (slugs === null) return { off: "linear-sync-projects-invalid" };
   const mod = w.mod;
   const vault = w.vault;
   const db = w.db;
@@ -177,7 +193,7 @@ export function buildLinearTeardown(w: {
   /** The shared client (`sharedLinearClient`); absent → the parts build their own. */
   client?: unknown;
 }): LinearTeardownParts | { off: string } {
-  if (w.env.DEVOS_LINEAR_SYNC !== "on") return { off: "linear-sync-disabled" };
+  if (!linearSyncOn(w.env)) return { off: "linear-sync-disabled" };
   if (!w.db) return { off: "linear-sync-no-database" };
   if (!w.vault) return { off: "linear-sync-vault-not-configured" };
   const mod = w.mod;

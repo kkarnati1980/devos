@@ -29,7 +29,7 @@ function startSchedule(tick, { intervalMs, log }) {
   arm();
   return { stop: async () => { stopped = true; clearTimeout(timer); await running; } };
 }
-import { buildLinearSync, buildLinearTeardown, syncProjectSlugs, SYNC_PROJECTS_MAX } from "../dist/linear-sync-runtime.js";
+import { buildLinearSync, buildLinearTeardown, linearSyncOn, sharedLinearClient, syncProjectSlugs, SYNC_PROJECTS_MAX } from "../dist/linear-sync-runtime.js";
 
 const P1 = "11111111-2222-4333-8444-555555555555";
 const P2 = "22222222-2222-4333-8444-555555555555";
@@ -204,4 +204,55 @@ test("M2.6-c: a blank DEVOS_LINEAR_TEAM_KEY (as compose passes an unset value) m
   assert.equal(typeof parts, "function", JSON.stringify(parts));
   parts("11111111-2222-4333-8444-555555555555");
   assert.deepEqual(teams, ["DEVOS"]);
+});
+
+// M2.6-d (DEVOS-271, docs/modules/M2.6.md "M2.6-d decisions"): the fail-closed `listed` mode.
+const LISTED = { DEVOS_LINEAR_SYNC: "listed" };
+
+test("M2.6-d AT-d1: `listed` with a valid list sweeps only the listed slugs", async () => {
+  const { mod, seen } = fakeModule();
+  const job = buildLinearSync({ mod, db: { tag: "db" }, vault: vault(), env: { ...LISTED, DEVOS_LINEAR_SYNC_PROJECTS: "devos-g2-run" }, log: () => {}, intervalMs: 20 });
+  job.start();
+  for (let i = 0; i < 100 && seen.lists < 1; i++) await sleep(10);
+  await job.stop();
+  assert.ok(seen.lists >= 1);
+  assert.deepEqual(seen.listOpts.slice(0, 1), [{ slugs: ["devos-g2-run"] }]);
+  assert.equal(linearSyncOn({ ...LISTED, DEVOS_LINEAR_SYNC_PROJECTS: "devos-g2-run" }), true);
+});
+
+test("M2.6-d AT-d2: `listed` with the list unset, blank or whitespace is off everywhere, before any Linear client is built", () => {
+  for (const raw of [undefined, "", "   "]) {
+    const env = raw === undefined ? LISTED : { ...LISTED, DEVOS_LINEAR_SYNC_PROJECTS: raw };
+    let built = 0;
+    const { mod } = fakeModule();
+    const counted = { ...mod, LinearClient: class { constructor() { built++; } } };
+    // Even with every other piece missing, the list is what decides: the code names the missing list.
+    assert.deepEqual(buildLinearSync({ mod: counted, db: { tag: "db" }, vault: vault(), env, log: () => {} }), { off: "linear-sync-projects-missing" }, JSON.stringify(raw));
+    assert.deepEqual(buildLinearSync({ mod: null, db: null, vault: null, env, log: () => {} }), { off: "linear-sync-projects-missing" }, JSON.stringify(raw));
+    assert.equal(linearSyncOn(env), false, JSON.stringify(raw));
+    assert.equal(sharedLinearClient({ mod: counted, vault: vault(), env }), null, JSON.stringify(raw));
+    const tmod = { LinearClient: counted.LinearClient, graphqlApi: () => ({}), linearTeardownOps: () => [], linearScanner: () => ({ name: "linear" }) };
+    assert.deepEqual(buildLinearTeardown({ mod: tmod, db: {}, vault: vault(), env, providerError: () => new Error("x") }), { off: "linear-sync-disabled" }, JSON.stringify(raw));
+    assert.equal(built, 0, "no Linear client is built");
+  }
+});
+
+test("M2.6-d AT-d3: `listed` with a malformed list is off with the invalid-list code, as with `on`", () => {
+  const { mod } = fakeModule();
+  for (const raw of ["a,,b", "a,", "Bad-Slug", "a,a", ","]) {
+    const env = { ...LISTED, DEVOS_LINEAR_SYNC_PROJECTS: raw };
+    assert.deepEqual(buildLinearSync({ mod, db: { tag: "db" }, vault: vault(), env, log: () => {} }), { off: "linear-sync-projects-invalid" }, raw);
+    assert.equal(linearSyncOn(env), false, raw);
+  }
+});
+
+test("M2.6-d AT-d4: `on` keeps its meaning (a blank list is every project), and any other value is off", () => {
+  assert.equal(linearSyncOn({ DEVOS_LINEAR_SYNC: "on" }), true);
+  assert.equal(linearSyncOn({ DEVOS_LINEAR_SYNC: "on", DEVOS_LINEAR_SYNC_PROJECTS: "" }), true);
+  const { mod } = fakeModule();
+  for (const v of [undefined, "", "off", "true", "LISTED", "listed ", " on", "all"]) {
+    const env = v === undefined ? { DEVOS_LINEAR_SYNC_PROJECTS: "devos-g2-run" } : { DEVOS_LINEAR_SYNC: v, DEVOS_LINEAR_SYNC_PROJECTS: "devos-g2-run" };
+    assert.equal(linearSyncOn(env), false, JSON.stringify(v));
+    assert.deepEqual(buildLinearSync({ mod, db: { tag: "db" }, vault: vault(), env, log: () => {} }), { off: "linear-sync-disabled" }, JSON.stringify(v));
+  }
 });
