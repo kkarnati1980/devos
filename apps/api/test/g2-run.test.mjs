@@ -252,6 +252,13 @@ test("M2.6-d AT-d5: the fail-closed `listed` mode also allows seeding, and only 
   assert.equal(g2SeedAllowed({ DEVOS_LINEAR_SYNC: "Listed", DEVOS_LINEAR_SYNC_PROJECTS: G2_SLUG }), false);
 });
 
+test("M2.6-e AT13: `listed:<slugs>` allows seeding only with the slug in that one value", () => {
+  assert.equal(g2SeedAllowed({ DEVOS_LINEAR_SYNC: `listed:${G2_SLUG}` }), true);
+  assert.equal(g2SeedAllowed({ DEVOS_LINEAR_SYNC: `listed:${G2_SLUG}`, DEVOS_LINEAR_SYNC_PROJECTS: "other-app" }), true);
+  assert.equal(g2SeedAllowed({ DEVOS_LINEAR_SYNC: "listed:other-app", DEVOS_LINEAR_SYNC_PROJECTS: G2_SLUG }), false, "the second setting is ignored");
+  for (const v of ["listed:", `listed:${G2_SLUG},`, `Listed:${G2_SLUG}`]) assert.equal(g2SeedAllowed({ DEVOS_LINEAR_SYNC: v, DEVOS_LINEAR_SYNC_PROJECTS: G2_SLUG }), false, v);
+});
+
 test("AT2: g2Evidence keeps only this run's two actions, and a card with no linked task is `missing`", () => {
   const e = g2Evidence({ project: { id: P, stage: "building" }, owned: true, linear: { projectRows: 0, active: 0 }, lastScan: null,
     cards: [{ action: G2_APPROVE, id: "c1", status: "pending", taskStatus: null }, { action: "other.action", id: "c2", status: "approved", taskStatus: "ready" }] });

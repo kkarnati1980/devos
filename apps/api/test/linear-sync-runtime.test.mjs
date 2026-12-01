@@ -29,7 +29,7 @@ function startSchedule(tick, { intervalMs, log }) {
   arm();
   return { stop: async () => { stopped = true; clearTimeout(timer); await running; } };
 }
-import { buildLinearSync, buildLinearTeardown, linearSyncOn, sharedLinearClient, syncProjectSlugs, SYNC_PROJECTS_MAX } from "../dist/linear-sync-runtime.js";
+import { buildLinearSync, buildLinearTeardown, linearSyncOn, linearSyncScope, sharedLinearClient, syncProjectSlugs, SYNC_PROJECTS_MAX } from "../dist/linear-sync-runtime.js";
 
 const P1 = "11111111-2222-4333-8444-555555555555";
 const P2 = "22222222-2222-4333-8444-555555555555";
@@ -255,4 +255,48 @@ test("M2.6-d AT-d4: `on` keeps its meaning (a blank list is every project), and 
     assert.equal(linearSyncOn(env), false, JSON.stringify(v));
     assert.deepEqual(buildLinearSync({ mod, db: { tag: "db" }, vault: vault(), env, log: () => {} }), { off: "linear-sync-disabled" }, JSON.stringify(v));
   }
+});
+
+// M2.6-e (DEVOS-272, docs/modules/M2.6.md "M2.6-e decisions"): `listed:<slugs>` carries its own list in one value.
+test("M2.6-e AT13: `listed:<slugs>` sweeps only its own slugs and ignores DEVOS_LINEAR_SYNC_PROJECTS (a stale second setting adds nothing)", async () => {
+  for (const extra of [{}, { DEVOS_LINEAR_SYNC_PROJECTS: "stale-project" }, { DEVOS_LINEAR_SYNC_PROJECTS: "" }, { DEVOS_LINEAR_SYNC_PROJECTS: "a,,b" }]) {
+    const { mod, seen } = fakeModule();
+    const env = { DEVOS_LINEAR_SYNC: "listed:devos-g2-run", ...extra };
+    assert.deepEqual(linearSyncScope(env), { on: true, slugs: ["devos-g2-run"] }, JSON.stringify(extra));
+    const job = buildLinearSync({ mod, db: { tag: "db" }, vault: vault(), env, log: () => {}, intervalMs: 20 });
+    job.start();
+    for (let i = 0; i < 100 && seen.lists < 1; i++) await sleep(10);
+    await job.stop();
+    assert.deepEqual(seen.listOpts.slice(0, 1), [{ slugs: ["devos-g2-run"] }], JSON.stringify(extra));
+  }
+  assert.deepEqual(linearSyncScope({ DEVOS_LINEAR_SYNC: "listed:a-1, b-2" }), { on: true, slugs: ["a-1", "b-2"] });
+});
+
+test("M2.6-e AT13: `listed:` with an empty or malformed list is off everywhere, and no Linear client is built", () => {
+  for (const [v, code] of [["listed:", "linear-sync-projects-missing"], ["listed:  ", "linear-sync-projects-missing"], ["listed:a,,b", "linear-sync-projects-invalid"], ["listed:Bad", "linear-sync-projects-invalid"], ["listed:a,a", "linear-sync-projects-invalid"], ["listed:,", "linear-sync-projects-invalid"]]) {
+    const env = { DEVOS_LINEAR_SYNC: v, DEVOS_LINEAR_SYNC_PROJECTS: "devos-g2-run" };
+    let built = 0;
+    const { mod } = fakeModule();
+    const counted = { ...mod, LinearClient: class { constructor() { built++; } } };
+    assert.deepEqual(buildLinearSync({ mod: counted, db: { tag: "db" }, vault: vault(), env, log: () => {} }), { off: code }, v);
+    assert.equal(linearSyncOn(env), false, v);
+    assert.equal(sharedLinearClient({ mod: counted, vault: vault(), env }), null, v);
+    const tmod = { LinearClient: counted.LinearClient, graphqlApi: () => ({}), linearTeardownOps: () => [], linearScanner: () => ({ name: "linear" }) };
+    assert.deepEqual(buildLinearTeardown({ mod: tmod, db: {}, vault: vault(), env, providerError: () => new Error("x") }), { off: "linear-sync-disabled" }, v);
+    assert.equal(built, 0, v);
+  }
+  // Only the exact prefix counts.
+  for (const v of ["Listed:devos-g2-run", " listed:devos-g2-run", "listed :devos-g2-run", "listed;devos-g2-run", "on:devos-g2-run"]) {
+    assert.deepEqual(linearSyncScope({ DEVOS_LINEAR_SYNC: v }), { on: false, off: "linear-sync-disabled" }, v);
+  }
+});
+
+test("M2.6-e AT13: `on` with a malformed list is unchanged: the sync is off, but teardown and the shared client stay on (M2.6-c decision 4)", () => {
+  const env = { DEVOS_LINEAR_SYNC: "on", DEVOS_LINEAR_SYNC_PROJECTS: "a,,b" };
+  const { mod } = fakeModule();
+  assert.equal(linearSyncOn(env), true);
+  assert.deepEqual(buildLinearSync({ mod, db: { tag: "db" }, vault: vault(), env, log: () => {} }), { off: "linear-sync-projects-invalid" });
+  assert.ok(sharedLinearClient({ mod, vault: vault(), env }));
+  const tmod = { LinearClient: class {}, graphqlApi: () => ({}), linearTeardownOps: () => [], linearScanner: () => ({ name: "linear" }) };
+  assert.equal(typeof buildLinearTeardown({ mod: tmod, db: {}, vault: vault(), env, providerError: () => new Error("x") }), "function");
 });

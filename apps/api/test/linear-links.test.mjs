@@ -120,6 +120,9 @@ test("off (sync not switched on): enabled false, no Linear call, every off code"
     assert.equal(built, 0, "no Linear client is built");
   }
   assert.ok(!("off" in buildLinearLinks({ ...base, env: { DEVOS_LINEAR_SYNC: "listed", DEVOS_LINEAR_SYNC_PROJECTS: "acme" } })));
+  // M2.6-e AT13: `listed:<slugs>` is on with its own list and off with an empty or malformed one.
+  assert.ok(!("off" in buildLinearLinks({ ...base, env: { DEVOS_LINEAR_SYNC: "listed:acme" } })));
+  for (const v of ["listed:", "listed:a,,b"]) assert.deepEqual(buildLinearLinks({ ...base, env: { DEVOS_LINEAR_SYNC: v, DEVOS_LINEAR_SYNC_PROJECTS: "acme" } }), { off: "linear-sync-disabled" }, v);
 });
 
 test("on: the project and modules with a stored id get linear.app links; no link without a stored id or a safe URL", async () => {
