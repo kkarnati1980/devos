@@ -162,7 +162,7 @@ function handler(req, res) {
   });
 }
 
-function runAgent(extra = {}, args = []) {
+function runAgent(extra = {}, args = [], agent = AGENT) {
   return new Promise((resolve) => {
     const env = {
       ...process.env,
@@ -170,7 +170,7 @@ function runAgent(extra = {}, args = []) {
       DEVOS_DIR: path.join(tmp, ".devos"), AGENT_WORK: path.join(tmp, "work"), AGENT_REPO_URL: bare,
       GIT_SSH_COMMAND: "ssh", POLL_SEC: "0", ...extra,
     };
-    const ch = spawn("bash", [AGENT, ...args], { env });
+    const ch = spawn("bash", [agent, ...args], { env });
     let out = "";
     ch.stdout.on("data", (d) => (out += d));
     ch.stderr.on("data", (d) => (out += d));
@@ -554,6 +554,48 @@ for (const [name, mutate] of [
   });
 }
 
+// v1.9.0 (DEVOS-269, pre-review): on the server the agent's token has no read:sensitive, so Coolify returns no values.
+// Then the read-back can check presence, flags and one copy only; a second hidden copy of a mirror key fails.
+const hideValues = (out) => out.map((e) => { const { value, ...r } = e; return r; });
+for (const [name, mutate, ok] of [
+  ["hidden values, one copy of each mirror key, deploys", (out) => hideValues(out), true],
+  ["hidden values with a second DEVOS_LINEAR_SYNC_PROJECTS copy starts no deploy", (out) => { const h = hideValues(out); return [...h, { ...h.find((e) => e.key === "DEVOS_LINEAR_SYNC_PROJECTS") }]; }, false],
+  ["hidden values with DEVOS_LINEAR_SYNC missing starts no deploy", (out) => hideValues(out).filter((e) => e.key !== "DEVOS_LINEAR_SYNC"), false],
+]) {
+  test(`v1.9.0 (DEVOS-269): ${name}`, async () => {
+    resetMock(); freshState({ deploy: true });
+    M.envRawAfterBulk = (out) => JSON.stringify(mutate(out));
+    const sha = commit({ ...baseFiles(), [`x19h-${name.length}`]: "1" }, `mirror h ${name}`);
+    M.main = sha; green(sha); pass(sha);
+    const r = await runAgent();
+    assert.equal(r.code, 0, r.out);
+    assert.ok(M.bulkDone, "the upsert ran");
+    if (ok) assert.equal(M.deployPosts, 1, r.out);
+    else { assert.equal(M.deployPosts || 0, 0, "no deploy submitted"); assert.match(r.out, /provisioning variables did not read back/); }
+  });
+}
+
+// v1.9.0 (DEVOS-269, pre-review): a malformed constant in the running script sends nothing and submits no deploy.
+for (const [name, from, to] of [["a sync value other than on/off", "MIRROR_SYNC='on'", "MIRROR_SYNC='On'"],
+  ["a comma list of projects", "MIRROR_PROJECTS='devos-g2-run'", "MIRROR_PROJECTS='devos-g2-run,other'"],
+  ["an empty project list", "MIRROR_PROJECTS='devos-g2-run'", "MIRROR_PROJECTS=''"]]) {
+  test(`v1.9.0 (DEVOS-269): ${name} upserts nothing and starts no deploy`, async () => {
+    resetMock(); freshState({ deploy: true });
+    const src = fs.readFileSync(AGENT, "utf8");
+    assert.ok(src.includes(from), "constant present");
+    const bad = path.join(tmp, `agent-bad-${name.length}.sh`);
+    fs.writeFileSync(bad, src.replace(from, to));
+    const sha = commit({ ...baseFiles(), [`x19m-${name.length}`]: "1" }, `mirror m ${name}`);
+    M.main = sha; green(sha); pass(sha);
+    const r = await runAgent({}, [], bad);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(writes().filter((q) => q.path.endsWith("/envs/bulk")).length, 0, "nothing upserted");
+    assert.equal(M.deployPosts || 0, 0, "no deploy submitted");
+    assert.match(r.out, /Linear mirror settings in this script are malformed/);
+    assert.match(r.out, /could not set the provisioning variables/);
+  });
+}
+
 test("M2.4-d4b: an older Coolify (is_build_time) gets is_build_time false on the provisioning variables", async () => {
   resetMock(); freshState({ deploy: true });
   M.envs = [{ key: "DEVOS_BIND_IP", value: "100.64.0.1", is_preview: false, is_build_time: true }];
@@ -562,6 +604,9 @@ test("M2.4-d4b: an older Coolify (is_build_time) gets is_build_time false on the
   const r = await runAgent();
   assert.equal(r.code, 0, r.out);
   assert.deepEqual(provEnv("DEVOS_COOLIFY_SERVER_UUID"), [{ key: "DEVOS_COOLIFY_SERVER_UUID", value: "srv-uuid-1", is_preview: false, is_build_time: false }]);
+  // v1.9.0 (DEVOS-269, pre-review): the mirror entries use the same older-schema flags, and no newer flag.
+  assert.deepEqual(provEnv("DEVOS_LINEAR_SYNC"), [{ key: "DEVOS_LINEAR_SYNC", value: "on", is_preview: false, is_build_time: false }]);
+  assert.deepEqual(provEnv("DEVOS_LINEAR_SYNC_PROJECTS"), [{ key: "DEVOS_LINEAR_SYNC_PROJECTS", value: "devos-g2-run", is_preview: false, is_build_time: false }]);
   assert.equal(M.deployPosts, 1);
 });
 
