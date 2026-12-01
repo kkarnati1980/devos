@@ -6,7 +6,7 @@
 // session check like every other route (GET never writes).
 import { Controller, Get, Inject, Param } from "@nestjs/common";
 import { httpError } from "./auth.js";
-import { linearKeyReader } from "./linear-sync-runtime.js";
+import { linearKeyReader, linearSyncOn } from "./linear-sync-runtime.js";
 
 export const LINEAR_LINKS = Symbol("devos:linear-links");
 const SLUG = /^[a-z0-9-]{2,40}$/;
@@ -110,7 +110,7 @@ export function buildLinearLinks(w: {
   /** The shared client (`sharedLinearClient`); absent → the service builds its own. */
   client?: unknown;
 }): LinearLinksService | { off: string } {
-  if (w.env.DEVOS_LINEAR_SYNC !== "on") return { off: TEAM_OFF };
+  if (!linearSyncOn(w.env)) return { off: TEAM_OFF };
   if (!w.db) return { off: "linear-sync-no-database" };
   if (!w.vault) return { off: "linear-sync-vault-not-configured" };
   const mod = w.mod;

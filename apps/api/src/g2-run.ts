@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { PROJECT_LOCK_SQL } from "./approvals.js";
-import { syncProjectSlugs } from "./linear-sync-runtime.js";
+import { linearSyncOn, syncProjectSlugs } from "./linear-sync-runtime.js";
 
 export const G2_SLUG = "devos-g2-run";
 export const G2_APPROVE = "g2-run.approve-me";
@@ -151,9 +151,9 @@ export function g2Report(r: G2Rows): G2Report {
   return { ...g2Phase(e), projectId: r.project.id, ...e };
 }
 
-/** Decision 6: seeding is allowed only when the mirror is on and `devos-g2-run` is on its allow-list. */
+/** Decision 6: seeding is allowed only when the mirror is on (`on`, or `listed` per M2.6-d) and `devos-g2-run` is on its allow-list. */
 export function g2SeedAllowed(env: NodeJS.ProcessEnv): boolean {
-  if (env.DEVOS_LINEAR_SYNC !== "on") return false;
+  if (!linearSyncOn(env)) return false;
   const slugs = syncProjectSlugs(env.DEVOS_LINEAR_SYNC_PROJECTS);
   return Array.isArray(slugs) && slugs.includes(G2_SLUG);
 }
