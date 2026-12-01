@@ -117,5 +117,5 @@ PR #280 (part 1) reached 5 Codex rounds without a PASS. r1 was a lifecycle race 
 The server check `g2-run` passes on the deployed main SHA after KK's three clicks (approve one test card, reject the other, approve the purge card), with the Linear mirror on for `devos-g2-run` only.
 
 ## Not in scope
-Turning the mirror on (a server setting, after KK's answer). Changes to M2.3, M2.5 or M2.6 code.
+Turning the mirror on (a server setting, after KK's answer): done by the server agent v1.9.0 after KK's `G2 Linear test: yes` (decision 0039). Changes to M2.3, M2.5 or M2.6 code.
 - 30 Nov 2026, runner A: #283 closed at 5 rounds without a PASS (review-round limit). Design note "One connection, one statement per read"; part 1 split into 1a (DEVOS-260) and 1b.

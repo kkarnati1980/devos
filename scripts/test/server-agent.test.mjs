@@ -496,6 +496,9 @@ for (const [name, patch] of [
   });
 }
 
+// v1.9.0 (DEVOS-269): the Linear mirror settings for the G2 run, sent with the provisioning variables.
+const MIRROR_KEYS = ["DEVOS_LINEAR_SYNC", "DEVOS_LINEAR_SYNC_PROJECTS"];
+
 // M2.4-d4b (DEVOS-21): the GIT_SHA upsert also sets the provisioning sweep's owner and Coolify server uuid, runtime.
 const provEnv = (k) => M.envs.filter((e) => e.key === k);
 
@@ -513,6 +516,43 @@ test("M2.4-d4b: DEVOS_GITHUB_OWNER and DEVOS_COOLIFY_SERVER_UUID are upserted ru
   assert.equal(gitSha()[0].value, sha);
   assert.equal(M.deployPosts, 1);
 });
+
+test("v1.9.0 (DEVOS-269): the GIT_SHA upsert sets DEVOS_LINEAR_SYNC=on and DEVOS_LINEAR_SYNC_PROJECTS=devos-g2-run, runtime, replacing stored values", async () => {
+  resetMock(); freshState({ deploy: true });
+  M.envs.push({ key: "DEVOS_LINEAR_SYNC", value: "", is_preview: false, is_buildtime: false, is_runtime: true });
+  M.envs.push({ key: "DEVOS_LINEAR_SYNC_PROJECTS", value: "other-project", is_preview: false, is_buildtime: false, is_runtime: true });
+  const sha = commit({ ...baseFiles(), "x19a": "1" }, "mirror a");
+  M.main = sha; green(sha); pass(sha);
+  const r = await runAgent();
+  assert.equal(r.code, 0, r.out);
+  const sent = JSON.parse(writes().find((q) => q.path.endsWith("/envs/bulk")).body).data;
+  assert.deepEqual(sent.filter((e) => MIRROR_KEYS.includes(e.key)), [
+    { key: "DEVOS_LINEAR_SYNC", value: "on", is_preview: false, is_buildtime: false, is_runtime: true },
+    { key: "DEVOS_LINEAR_SYNC_PROJECTS", value: "devos-g2-run", is_preview: false, is_buildtime: false, is_runtime: true },
+  ]);
+  assert.deepEqual(provEnv("DEVOS_LINEAR_SYNC").map((e) => e.value), ["on"]);
+  assert.deepEqual(provEnv("DEVOS_LINEAR_SYNC_PROJECTS").map((e) => e.value), ["devos-g2-run"]);
+  assert.equal(M.deployPosts, 1);
+});
+
+for (const [name, mutate] of [
+  ["DEVOS_LINEAR_SYNC read back with another value", (out) => out.map((e) => (e.key === "DEVOS_LINEAR_SYNC" ? { ...e, value: "off" } : e))],
+  ["DEVOS_LINEAR_SYNC_PROJECTS missing on the read-back", (out) => out.filter((e) => e.key !== "DEVOS_LINEAR_SYNC_PROJECTS")],
+  ["DEVOS_LINEAR_SYNC_PROJECTS read back non-runtime", (out) => out.map((e) => (e.key === "DEVOS_LINEAR_SYNC_PROJECTS" ? { ...e, is_runtime: false } : e))],
+  ["a second DEVOS_LINEAR_SYNC_PROJECTS copy with another value", (out) => [...out, { ...out.find((e) => e.key === "DEVOS_LINEAR_SYNC_PROJECTS"), value: "devos-g2-run,other" }]],
+]) {
+  test(`v1.9.0 (DEVOS-269): ${name} starts no deploy`, async () => {
+    resetMock(); freshState({ deploy: true });
+    M.envRawAfterBulk = (out) => JSON.stringify(mutate(out));
+    const sha = commit({ ...baseFiles(), [`x19b-${name.length}`]: "1" }, `mirror b ${name}`);
+    M.main = sha; green(sha); pass(sha);
+    const r = await runAgent();
+    assert.equal(r.code, 0, r.out);
+    assert.ok(M.bulkDone, "the upsert ran");
+    assert.equal(M.deployPosts || 0, 0, "no deploy submitted");
+    assert.match(r.out, /provisioning variables did not read back/);
+  });
+}
 
 test("M2.4-d4b: an older Coolify (is_build_time) gets is_build_time false on the provisioning variables", async () => {
   resetMock(); freshState({ deploy: true });
@@ -566,7 +606,7 @@ test("M2.4-d4b: no server found but a stored uuid is kept (not upserted) and the
   const r = await runAgent();
   assert.equal(r.code, 0, r.out);
   const sent = JSON.parse(writes().find((q) => q.path.endsWith("/envs/bulk")).body).data.map((e) => e.key);
-  assert.deepEqual(sent, ["GIT_SHA", "DEVOS_GITHUB_OWNER"]);
+  assert.deepEqual(sent, ["GIT_SHA", "DEVOS_GITHUB_OWNER", ...MIRROR_KEYS]);
   assert.equal(provEnv("DEVOS_COOLIFY_SERVER_UUID")[0].value, "srv-stored");
   assert.match(r.out, /keeping the stored DEVOS_COOLIFY_SERVER_UUID/);
   assert.equal(M.deployPosts, 1);
@@ -840,7 +880,7 @@ for (const [name, rt, ok] of [["is_runtime false starts no deploy", false, false
     M.envs = legacyFirst.map((e) => ({ ...e }));
     // PR214-r19: a newer flag anywhere puts the whole response in the newer shape, so the positive case returns
     // GIT_SHA with the newer flags too; the negative case may now fail first on GIT_SHA (either way, no deploy).
-    M.envRawAfterBulk = (out) => withRuntime(["DEVOS_COOLIFY_SERVER_UUID", "DEVOS_GITHUB_OWNER"], rt)(rt ? modernGit(out) : out);
+    M.envRawAfterBulk = (out) => withRuntime(["DEVOS_COOLIFY_SERVER_UUID", "DEVOS_GITHUB_OWNER", ...MIRROR_KEYS], rt)(rt ? modernGit(out) : out);
     const sha = commit({ ...baseFiles(), [`x4bu-${rt}`]: "1" }, `d4b u ${rt}`);
     M.main = sha; green(sha); pass(sha);
     const r = await runAgent();

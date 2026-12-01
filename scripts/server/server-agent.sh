@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # DevOS — server agent: self-update, deploy-on-PASS and server checks for each passing main SHA (DEVOS-74)
-# Version: 1.8.0
+# Version: 1.9.0
+# v1.9.0 (DEVOS-269, G2-run part 3): the same upsert also sets the M2.6 Linear mirror for the G2 throwaway-project run, on
+# KK's "G2 Linear test: yes" (DEVOS-46, 1 Dec 2026): DEVOS_LINEAR_SYNC=on and DEVOS_LINEAR_SYNC_PROJECTS=devos-g2-run
+# (M2.6-c allow-list: only that project is mirrored). The values are the fixed constants below, never read from
+# GitHub or Coolify, and are read back with the provisioning variables. A later version turns the mirror off.
 # v1.8.0 (DEVOS-251, S4-d): the allow-list gains scripts/server/tailnet-snat.sh, run every tick (before the
 # isolation run, and again right before a new SHA's server checks). It turns tailscaled's subnet-route SNAT off when
 # its NoSNAT preference is false, so the DevOS API sees the tailnet client's own address, not the bridge gateway.
@@ -274,6 +278,10 @@ self_update() {  # sha -> installs the allow-list at sha; 0 only if every step s
 # upsert with GIT_SHA (runtime only; the build does not need them). The owner is the tracked repo's owner. The Coolify
 # server uuid is the one server named "localhost" (Coolify's own host, M0.4's rule); when it cannot be found, a stored
 # non-preview value is kept (left out of the upsert) and otherwise this fails, so no deploy is submitted.
+# v1.9.0 (DEVOS-269): the Linear mirror settings, fixed in this reviewed script (decision 0039). Only KK's answer on
+# DEVOS-46 allows "on"; the allow-list keeps the mirror to the G2 run's one project.
+MIRROR_SYNC='on'
+MIRROR_PROJECTS='devos-g2-run'
 CF_MODERN=false   # set by set_git_sha_env from the first env read of each deploy (Codex PR214-r15)
 OWNER_RE='^[A-Za-z0-9][A-Za-z0-9-]{0,38}$'
 SERVER_UUID_RE='^[A-Za-z0-9-]{1,64}$'
@@ -346,8 +354,11 @@ provision_env() {
       log "Coolify server uuid not found (no single server named localhost) and no usable stored value"; return 1
     fi
   fi
-  jq -n --arg o "$owner" --arg u "$uuid" "[{key: \"DEVOS_GITHUB_OWNER\", value: \$o} + $flags]
-    + (if \$u == \"\" then [] else [{key: \"DEVOS_COOLIFY_SERVER_UUID\", value: \$u} + $flags] end)" > "$TMP/prov.json"
+  [[ "$MIRROR_SYNC" =~ ^(on|off)$ && "$MIRROR_PROJECTS" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] \
+    || { log "Linear mirror settings in this script are malformed"; return 1; }
+  jq -n --arg o "$owner" --arg u "$uuid" --arg ms "$MIRROR_SYNC" --arg mp "$MIRROR_PROJECTS" "[{key: \"DEVOS_GITHUB_OWNER\", value: \$o} + $flags]
+    + (if \$u == \"\" then [] else [{key: \"DEVOS_COOLIFY_SERVER_UUID\", value: \$u} + $flags] end)
+    + [{key: \"DEVOS_LINEAR_SYNC\", value: \$ms} + $flags, {key: \"DEVOS_LINEAR_SYNC_PROJECTS\", value: \$mp} + $flags]" > "$TMP/prov.json"
 }
 
 # set_git_sha_env sha -> upserts the app env GIT_SHA=<sha> as build-time AND runtime, then reads it back.
@@ -430,7 +441,7 @@ deploy() {  # sha -> 0 when Coolify finished deploying exactly this sha
       || { log "${sha:0:7}: could not set git_commit_sha; deploy not started, next tick retries"; return 2; }
     PROV_FAILED=0
     set_git_sha_env "$sha" || {
-      if [[ $PROV_FAILED -eq 1 ]]; then log "${sha:0:7}: could not set the provisioning variables (DEVOS_GITHUB_OWNER, DEVOS_COOLIFY_SERVER_UUID) in the Coolify env; deploy not started, next tick retries"
+      if [[ $PROV_FAILED -eq 1 ]]; then log "${sha:0:7}: could not set the provisioning variables (DEVOS_GITHUB_OWNER, DEVOS_COOLIFY_SERVER_UUID, DEVOS_LINEAR_SYNC, DEVOS_LINEAR_SYNC_PROJECTS) in the Coolify env; deploy not started, next tick retries"
       else log "${sha:0:7}: could not set GIT_SHA in the Coolify env; deploy not started, next tick retries"; fi
       return 2; }
     touch "$ST/deploy-started.$sha" || return 1
