@@ -162,7 +162,7 @@ function handler(req, res) {
   });
 }
 
-function runAgent(extra = {}, args = []) {
+function runAgent(extra = {}, args = [], agent = AGENT) {
   return new Promise((resolve) => {
     const env = {
       ...process.env,
@@ -170,7 +170,7 @@ function runAgent(extra = {}, args = []) {
       DEVOS_DIR: path.join(tmp, ".devos"), AGENT_WORK: path.join(tmp, "work"), AGENT_REPO_URL: bare,
       GIT_SSH_COMMAND: "ssh", POLL_SEC: "0", ...extra,
     };
-    const ch = spawn("bash", [AGENT, ...args], { env });
+    const ch = spawn("bash", [agent, ...args], { env });
     let out = "";
     ch.stdout.on("data", (d) => (out += d));
     ch.stderr.on("data", (d) => (out += d));
@@ -496,6 +496,9 @@ for (const [name, patch] of [
   });
 }
 
+// v1.9.0 (DEVOS-269): the Linear mirror settings for the G2 run, sent with the provisioning variables.
+const MIRROR_KEYS = ["DEVOS_LINEAR_SYNC", "DEVOS_LINEAR_SYNC_PROJECTS"];
+
 // M2.4-d4b (DEVOS-21): the GIT_SHA upsert also sets the provisioning sweep's owner and Coolify server uuid, runtime.
 const provEnv = (k) => M.envs.filter((e) => e.key === k);
 
@@ -514,6 +517,86 @@ test("M2.4-d4b: DEVOS_GITHUB_OWNER and DEVOS_COOLIFY_SERVER_UUID are upserted ru
   assert.equal(M.deployPosts, 1);
 });
 
+test("v1.9.0 (DEVOS-269): the GIT_SHA upsert sets DEVOS_LINEAR_SYNC=listed:devos-g2-run and DEVOS_LINEAR_SYNC_PROJECTS=devos-g2-run, runtime, replacing stored values", async () => {
+  resetMock(); freshState({ deploy: true });
+  M.envs.push({ key: "DEVOS_LINEAR_SYNC", value: "", is_preview: false, is_buildtime: false, is_runtime: true });
+  M.envs.push({ key: "DEVOS_LINEAR_SYNC_PROJECTS", value: "other-project", is_preview: false, is_buildtime: false, is_runtime: true });
+  const sha = commit({ ...baseFiles(), "x19a": "1" }, "mirror a");
+  M.main = sha; green(sha); pass(sha);
+  const r = await runAgent();
+  assert.equal(r.code, 0, r.out);
+  const sent = JSON.parse(writes().find((q) => q.path.endsWith("/envs/bulk")).body).data;
+  assert.deepEqual(sent.filter((e) => MIRROR_KEYS.includes(e.key)), [
+    { key: "DEVOS_LINEAR_SYNC", value: "listed:devos-g2-run", is_preview: false, is_buildtime: false, is_runtime: true },
+    { key: "DEVOS_LINEAR_SYNC_PROJECTS", value: "devos-g2-run", is_preview: false, is_buildtime: false, is_runtime: true },
+  ]);
+  assert.deepEqual(provEnv("DEVOS_LINEAR_SYNC").map((e) => e.value), ["listed:devos-g2-run"]);
+  assert.deepEqual(provEnv("DEVOS_LINEAR_SYNC_PROJECTS").map((e) => e.value), ["devos-g2-run"]);
+  assert.equal(M.deployPosts, 1);
+});
+
+for (const [name, mutate] of [
+  ["DEVOS_LINEAR_SYNC read back with another value", (out) => out.map((e) => (e.key === "DEVOS_LINEAR_SYNC" ? { ...e, value: "off" } : e))],
+  ["DEVOS_LINEAR_SYNC_PROJECTS missing on the read-back", (out) => out.filter((e) => e.key !== "DEVOS_LINEAR_SYNC_PROJECTS")],
+  ["DEVOS_LINEAR_SYNC_PROJECTS read back non-runtime", (out) => out.map((e) => (e.key === "DEVOS_LINEAR_SYNC_PROJECTS" ? { ...e, is_runtime: false } : e))],
+  ["a second DEVOS_LINEAR_SYNC_PROJECTS copy with another value", (out) => [...out, { ...out.find((e) => e.key === "DEVOS_LINEAR_SYNC_PROJECTS"), value: "devos-g2-run,other" }]],
+]) {
+  test(`v1.9.0 (DEVOS-269): ${name} starts no deploy`, async () => {
+    resetMock(); freshState({ deploy: true });
+    M.envRawAfterBulk = (out) => JSON.stringify(mutate(out));
+    const sha = commit({ ...baseFiles(), [`x19b-${name.length}`]: "1" }, `mirror b ${name}`);
+    M.main = sha; green(sha); pass(sha);
+    const r = await runAgent();
+    assert.equal(r.code, 0, r.out);
+    assert.ok(M.bulkDone, "the upsert ran");
+    assert.equal(M.deployPosts || 0, 0, "no deploy submitted");
+    assert.match(r.out, /provisioning variables did not read back/);
+  });
+}
+
+// v1.9.0 (DEVOS-269, pre-review): on the server the agent's token has no read:sensitive, so Coolify returns no values.
+// Then the read-back can check presence, flags and one copy only; a second hidden copy of a mirror key fails.
+const hideValues = (out) => out.map((e) => { const { value, ...r } = e; return r; });
+for (const [name, mutate, ok] of [
+  ["hidden values, one copy of each mirror key, deploys", (out) => hideValues(out), true],
+  ["hidden values with a second DEVOS_LINEAR_SYNC_PROJECTS copy starts no deploy", (out) => { const h = hideValues(out); return [...h, { ...h.find((e) => e.key === "DEVOS_LINEAR_SYNC_PROJECTS") }]; }, false],
+  ["hidden values with DEVOS_LINEAR_SYNC missing starts no deploy", (out) => hideValues(out).filter((e) => e.key !== "DEVOS_LINEAR_SYNC"), false],
+]) {
+  test(`v1.9.0 (DEVOS-269): ${name}`, async () => {
+    resetMock(); freshState({ deploy: true });
+    M.envRawAfterBulk = (out) => JSON.stringify(mutate(out));
+    const sha = commit({ ...baseFiles(), [`x19h-${name.length}`]: "1" }, `mirror h ${name}`);
+    M.main = sha; green(sha); pass(sha);
+    const r = await runAgent();
+    assert.equal(r.code, 0, r.out);
+    assert.ok(M.bulkDone, "the upsert ran");
+    if (ok) assert.equal(M.deployPosts, 1, r.out);
+    else { assert.equal(M.deployPosts || 0, 0, "no deploy submitted"); assert.match(r.out, /provisioning variables did not read back/); }
+  });
+}
+
+// v1.9.0 (DEVOS-269, pre-review): a malformed constant in the running script sends nothing and submits no deploy.
+for (const [name, from, to] of [["a sync value other than listed/off", "MIRROR_SYNC='listed'", "MIRROR_SYNC='Listed'"],
+  ["the widening value on (a blank list would mean every project)", "MIRROR_SYNC='listed'", "MIRROR_SYNC='on'"],
+  ["a comma list of projects", "MIRROR_PROJECTS='devos-g2-run'", "MIRROR_PROJECTS='devos-g2-run,other'"],
+  ["an empty project list", "MIRROR_PROJECTS='devos-g2-run'", "MIRROR_PROJECTS=''"]]) {
+  test(`v1.9.0 (DEVOS-269): ${name} upserts nothing and starts no deploy`, async () => {
+    resetMock(); freshState({ deploy: true });
+    const src = fs.readFileSync(AGENT, "utf8");
+    assert.ok(src.includes(from), "constant present");
+    const bad = path.join(tmp, `agent-bad-${name.length}.sh`);
+    fs.writeFileSync(bad, src.replace(from, to));
+    const sha = commit({ ...baseFiles(), [`x19m-${name.length}`]: "1" }, `mirror m ${name}`);
+    M.main = sha; green(sha); pass(sha);
+    const r = await runAgent({}, [], bad);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(writes().filter((q) => q.path.endsWith("/envs/bulk")).length, 0, "nothing upserted");
+    assert.equal(M.deployPosts || 0, 0, "no deploy submitted");
+    assert.match(r.out, /Linear mirror settings in this script are malformed/);
+    assert.match(r.out, /could not set the provisioning variables/);
+  });
+}
+
 test("M2.4-d4b: an older Coolify (is_build_time) gets is_build_time false on the provisioning variables", async () => {
   resetMock(); freshState({ deploy: true });
   M.envs = [{ key: "DEVOS_BIND_IP", value: "100.64.0.1", is_preview: false, is_build_time: true }];
@@ -522,6 +605,9 @@ test("M2.4-d4b: an older Coolify (is_build_time) gets is_build_time false on the
   const r = await runAgent();
   assert.equal(r.code, 0, r.out);
   assert.deepEqual(provEnv("DEVOS_COOLIFY_SERVER_UUID"), [{ key: "DEVOS_COOLIFY_SERVER_UUID", value: "srv-uuid-1", is_preview: false, is_build_time: false }]);
+  // v1.9.0 (DEVOS-269, pre-review): the mirror entries use the same older-schema flags, and no newer flag.
+  assert.deepEqual(provEnv("DEVOS_LINEAR_SYNC"), [{ key: "DEVOS_LINEAR_SYNC", value: "listed:devos-g2-run", is_preview: false, is_build_time: false }]);
+  assert.deepEqual(provEnv("DEVOS_LINEAR_SYNC_PROJECTS"), [{ key: "DEVOS_LINEAR_SYNC_PROJECTS", value: "devos-g2-run", is_preview: false, is_build_time: false }]);
   assert.equal(M.deployPosts, 1);
 });
 
@@ -566,7 +652,7 @@ test("M2.4-d4b: no server found but a stored uuid is kept (not upserted) and the
   const r = await runAgent();
   assert.equal(r.code, 0, r.out);
   const sent = JSON.parse(writes().find((q) => q.path.endsWith("/envs/bulk")).body).data.map((e) => e.key);
-  assert.deepEqual(sent, ["GIT_SHA", "DEVOS_GITHUB_OWNER"]);
+  assert.deepEqual(sent, ["GIT_SHA", "DEVOS_GITHUB_OWNER", ...MIRROR_KEYS]);
   assert.equal(provEnv("DEVOS_COOLIFY_SERVER_UUID")[0].value, "srv-stored");
   assert.match(r.out, /keeping the stored DEVOS_COOLIFY_SERVER_UUID/);
   assert.equal(M.deployPosts, 1);
@@ -840,7 +926,7 @@ for (const [name, rt, ok] of [["is_runtime false starts no deploy", false, false
     M.envs = legacyFirst.map((e) => ({ ...e }));
     // PR214-r19: a newer flag anywhere puts the whole response in the newer shape, so the positive case returns
     // GIT_SHA with the newer flags too; the negative case may now fail first on GIT_SHA (either way, no deploy).
-    M.envRawAfterBulk = (out) => withRuntime(["DEVOS_COOLIFY_SERVER_UUID", "DEVOS_GITHUB_OWNER"], rt)(rt ? modernGit(out) : out);
+    M.envRawAfterBulk = (out) => withRuntime(["DEVOS_COOLIFY_SERVER_UUID", "DEVOS_GITHUB_OWNER", ...MIRROR_KEYS], rt)(rt ? modernGit(out) : out);
     const sha = commit({ ...baseFiles(), [`x4bu-${rt}`]: "1" }, `d4b u ${rt}`);
     M.main = sha; green(sha); pass(sha);
     const r = await runAgent();
@@ -943,12 +1029,16 @@ test("M2.4-d4b (PR214-r19): older first read; a kept stored uuid in a mixed read
   resetMock(); freshState({ deploy: true });
   M.envs = [...legacyFirst.map((e) => ({ ...e })), { key: "DEVOS_COOLIFY_SERVER_UUID", value: "srv-stored", is_preview: false, is_build_time: false }];
   M.servers = 500;
-  M.envRawAfterBulk = (out) => JSON.stringify(modernGit(out).map((e) => (e.key === "DEVOS_GITHUB_OWNER" ? { ...e, is_runtime: true } : e)));
+  // Codex PR294-r2: the mirror rows get the newer flags too, so the read-back reaches the kept-uuid check.
+  M.envRawAfterBulk = (out) => JSON.stringify(modernGit(out).map((e) => (["DEVOS_GITHUB_OWNER", ...MIRROR_KEYS].includes(e.key) ? { ...e, is_runtime: true } : e)));
   const sha = commit({ ...baseFiles(), "x4cb": "1" }, "d4b cb");
   M.main = sha; green(sha); pass(sha);
   const r = await runAgent();
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /keeping the stored DEVOS_COOLIFY_SERVER_UUID/);
+  // Codex PR294-r2: the read-back of the upserted rows passes, so it is the kept-uuid check that stops the deploy.
+  assert.doesNotMatch(r.out, /provisioning variables did not read back/);
+  assert.match(r.out, /stored DEVOS_COOLIFY_SERVER_UUID is no longer usable/);
   assert.equal(M.deployPosts || 0, 0, "no deploy submitted");
 });
 
