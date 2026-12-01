@@ -2,8 +2,9 @@
 # DevOS — server agent: self-update, deploy-on-PASS and server checks for each passing main SHA (DEVOS-74)
 # Version: 1.9.0
 # v1.9.0 (DEVOS-269, G2-run part 3): the same upsert also sets the M2.6 Linear mirror for the G2 throwaway-project run, on
-# KK's "G2 Linear test: yes" (DEVOS-46, 1 Dec 2026): DEVOS_LINEAR_SYNC=listed and DEVOS_LINEAR_SYNC_PROJECTS=devos-g2-run
-# (M2.6-d: only the listed project is mirrored, and a blank or missing list turns the mirror off in the api). The values are the fixed constants below, never read from
+# KK's "G2 Linear test: yes" (DEVOS-46, 1 Dec 2026): DEVOS_LINEAR_SYNC=listed:devos-g2-run (M2.6-e: the list is in the
+# same setting, so only that project is mirrored and a stale DEVOS_LINEAR_SYNC_PROJECTS is ignored; that key is still
+# sent with the same slug). The values are the fixed constants below, never read from
 # GitHub or Coolify, and are read back with the provisioning variables. A later version turns the mirror off.
 # v1.8.0 (DEVOS-251, S4-d): the allow-list gains scripts/server/tailnet-snat.sh, run every tick (before the
 # isolation run, and again right before a new SHA's server checks). It turns tailscaled's subnet-route SNAT off when
@@ -357,7 +358,10 @@ provision_env() {
   fi
   [[ "$MIRROR_SYNC" =~ ^(listed|off)$ && "$MIRROR_PROJECTS" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] \
     || { log "Linear mirror settings in this script are malformed"; return 1; }
-  jq -n --arg o "$owner" --arg u "$uuid" --arg ms "$MIRROR_SYNC" --arg mp "$MIRROR_PROJECTS" "[{key: \"DEVOS_GITHUB_OWNER\", value: \$o} + $flags]
+  # Codex PR294-r3 (M2.6-e): `listed` is sent as `listed:<projects>`, so the mode and its list are one setting and one
+  # write; the api ignores DEVOS_LINEAR_SYNC_PROJECTS with that form, so a stale copy of it can add no project.
+  local ms="$MIRROR_SYNC"; [[ "$ms" == listed ]] && ms="listed:$MIRROR_PROJECTS"
+  jq -n --arg o "$owner" --arg u "$uuid" --arg ms "$ms" --arg mp "$MIRROR_PROJECTS" "[{key: \"DEVOS_GITHUB_OWNER\", value: \$o} + $flags]
     + (if \$u == \"\" then [] else [{key: \"DEVOS_COOLIFY_SERVER_UUID\", value: \$u} + $flags] end)
     + [{key: \"DEVOS_LINEAR_SYNC\", value: \$ms} + $flags, {key: \"DEVOS_LINEAR_SYNC_PROJECTS\", value: \$mp} + $flags]" > "$TMP/prov.json"
 }

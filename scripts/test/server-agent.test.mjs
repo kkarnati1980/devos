@@ -517,7 +517,7 @@ test("M2.4-d4b: DEVOS_GITHUB_OWNER and DEVOS_COOLIFY_SERVER_UUID are upserted ru
   assert.equal(M.deployPosts, 1);
 });
 
-test("v1.9.0 (DEVOS-269): the GIT_SHA upsert sets DEVOS_LINEAR_SYNC=listed and DEVOS_LINEAR_SYNC_PROJECTS=devos-g2-run, runtime, replacing stored values", async () => {
+test("v1.9.0 (DEVOS-269): the GIT_SHA upsert sets DEVOS_LINEAR_SYNC=listed:devos-g2-run and DEVOS_LINEAR_SYNC_PROJECTS=devos-g2-run, runtime, replacing stored values", async () => {
   resetMock(); freshState({ deploy: true });
   M.envs.push({ key: "DEVOS_LINEAR_SYNC", value: "", is_preview: false, is_buildtime: false, is_runtime: true });
   M.envs.push({ key: "DEVOS_LINEAR_SYNC_PROJECTS", value: "other-project", is_preview: false, is_buildtime: false, is_runtime: true });
@@ -527,10 +527,10 @@ test("v1.9.0 (DEVOS-269): the GIT_SHA upsert sets DEVOS_LINEAR_SYNC=listed and D
   assert.equal(r.code, 0, r.out);
   const sent = JSON.parse(writes().find((q) => q.path.endsWith("/envs/bulk")).body).data;
   assert.deepEqual(sent.filter((e) => MIRROR_KEYS.includes(e.key)), [
-    { key: "DEVOS_LINEAR_SYNC", value: "listed", is_preview: false, is_buildtime: false, is_runtime: true },
+    { key: "DEVOS_LINEAR_SYNC", value: "listed:devos-g2-run", is_preview: false, is_buildtime: false, is_runtime: true },
     { key: "DEVOS_LINEAR_SYNC_PROJECTS", value: "devos-g2-run", is_preview: false, is_buildtime: false, is_runtime: true },
   ]);
-  assert.deepEqual(provEnv("DEVOS_LINEAR_SYNC").map((e) => e.value), ["listed"]);
+  assert.deepEqual(provEnv("DEVOS_LINEAR_SYNC").map((e) => e.value), ["listed:devos-g2-run"]);
   assert.deepEqual(provEnv("DEVOS_LINEAR_SYNC_PROJECTS").map((e) => e.value), ["devos-g2-run"]);
   assert.equal(M.deployPosts, 1);
 });
@@ -606,7 +606,7 @@ test("M2.4-d4b: an older Coolify (is_build_time) gets is_build_time false on the
   assert.equal(r.code, 0, r.out);
   assert.deepEqual(provEnv("DEVOS_COOLIFY_SERVER_UUID"), [{ key: "DEVOS_COOLIFY_SERVER_UUID", value: "srv-uuid-1", is_preview: false, is_build_time: false }]);
   // v1.9.0 (DEVOS-269, pre-review): the mirror entries use the same older-schema flags, and no newer flag.
-  assert.deepEqual(provEnv("DEVOS_LINEAR_SYNC"), [{ key: "DEVOS_LINEAR_SYNC", value: "listed", is_preview: false, is_build_time: false }]);
+  assert.deepEqual(provEnv("DEVOS_LINEAR_SYNC"), [{ key: "DEVOS_LINEAR_SYNC", value: "listed:devos-g2-run", is_preview: false, is_build_time: false }]);
   assert.deepEqual(provEnv("DEVOS_LINEAR_SYNC_PROJECTS"), [{ key: "DEVOS_LINEAR_SYNC_PROJECTS", value: "devos-g2-run", is_preview: false, is_build_time: false }]);
   assert.equal(M.deployPosts, 1);
 });
