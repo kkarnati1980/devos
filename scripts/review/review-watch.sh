@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # DevOS — review watcher: run the Codex review automatically on each new PR head (DEVOS-60)
-# Version: 1.6.0
+# Version: 1.7.0
+# v1.7.0 (DEVOS-276, GI-3c): App mode. When github-review.env has any GITHUB_APP_* line (complete: an App id and a mode-600
+#   PEM key path, or the tick fails closed), every `codex-review` status is posted with a short-lived installation token of that GitHub App (an RS256
+#   JWT signed with openssl, swapped for a token scoped to this repo and statuses: write), so the `main` ruleset can
+#   pin `codex-review` to the App and GitHub refuses one posted by anyone else. Reads, comments, the heartbeat and
+#   the ci-gate re-run keep the personal token. A configured but broken App fails closed: the status is not posted
+#   (publication is retried on later ticks) and is never posted with the personal token instead.
 # v1.6.0 (DEVOS-195): a head whose only red runs are the floor-guard and ci-gate workflows (matched by file path,
 #   conclusion failure, floor-guard among them) is reviewed, so Codex can write FLOOR-GUARD KEEP lines. After a
 #   PASS with a KEEP line on such a head, the failed ci-gate run is re-run once (token needs Actions: write;
@@ -57,6 +63,8 @@
 # Token:  /root/.devos/github-review.env (600), GITHUB_REVIEW_TOKEN=..., fine-grained, devos repo only:
 #         Pull requests RW, Commit statuses RW, Actions R, Contents R, Metadata R. Read with sed, never sourced,
 #         passed to curl via a 600 header file, never printed.
+#         App mode (v1.7.0): GITHUB_APP_ID=<digits>, GITHUB_APP_KEY=/root/.devos/github-app-<id>.pem (600) and optionally
+#         GITHUB_APP_INSTALLATION_ID=<digits> in the same file; `codex-review` is then posted by the App.
 set -euo pipefail
 
 REPO="kkarnati1980/devos"
@@ -85,12 +93,31 @@ install -d -m 700 "$STATE"
 exec 8>"$STATE/watch.lock"
 flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
 
+umask 077   # Codex PR301-r2: every file the watcher writes (responses, state) is mode 600
 TMP="$(mktemp -d)"; chmod 700 "$TMP"; trap 'rm -rf "$TMP"' EXIT
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
-( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVF" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
-gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error
+# Codex PR303-r1: the env file is read exactly once per tick, into a private snapshot, and every setting (the token
+# and the App lines) comes from that snapshot. A read error stops the tick before any credential is loaded, so the
+# token and the App-mode test can never come from two different reads of the file (fail closed).
+ENVS="$TMP/env"
+cat -- "$ENVF" > "$ENVS" 2>/dev/null || die "cannot read $ENVF; no status posted this tick"
+( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVS" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
+# v1.7.0 (DEVOS-276): App mode settings, read by name like the token; never sourced, never printed.
+envval() { sed -n "s/^$1=//p" "$ENVS" | head -n1 | tr -d '\r\n'; }
+APP_ID="$(envval GITHUB_APP_ID)"; APP_KEY="$(envval GITHUB_APP_KEY)"; APP_INST="$(envval GITHUB_APP_INSTALLATION_ID)"
+# Codex PR301-r4: App mode is on when the env file has ANY GITHUB_APP_* line, set or empty. An incomplete App config
+# then fails closed in app_mint (no status is posted); it never falls back to the personal token.
+# grep: 0 = a line was found, 1 = none; anything else is a read error and stops the tick (never "no App lines").
+APP_MODE=0; APP_RC=0; grep -q -E '^GITHUB_APP_' "$ENVS" || APP_RC=$?
+case "$APP_RC" in 0) APP_MODE=1 ;; 1) ;; *) die "cannot read the App settings in $ENVF; no status posted this tick" ;; esac
+# Codex PR303-r2: GH_AUTH selects the header file for one call only (a command prefix). An inherited value from the
+# service environment is dropped here, and gh_api accepts only the watcher's own header files, so no outside value
+# can ever pick the identity a request is sent under.
+unset GH_AUTH
+gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error. GH_AUTH: header file (default: token)
   local method="$1" path="$2" body="${3:-}" code
-  local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}' -X "$method" -H @"$TMP/auth"
+  case "${GH_AUTH:-}" in ""|"$TMP/jwtauth"|"$TMP/appauth") ;; *) log "refusing an unknown auth header file: $method $path"; return 1 ;; esac
+  local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}' -X "$method" -H @"${GH_AUTH:-$TMP/auth}"
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
   code="$(curl "${args[@]}" "$API$path")" || { log "curl failed: $method $path"; return 1; }
@@ -175,9 +202,66 @@ rerun_cigate() {  # sha
   fi
 }
 
+# v1.7.0 (DEVOS-276, GI-3c): the App's installation token, minted at most once per tick into $TMP/appauth (mode 600).
+# GitHub App auth: a JWT (RS256, iss = App id, iat 60 s back for clock drift, exp 9 min ahead; GitHub allows 10)
+# signed with the App's private key, then POST /app/installations/<id>/access_tokens, narrowed to this repo and
+# statuses: write. The JWT and the token only ever live in mode-600 files under the mode-700 $TMP.
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+# Codex PR303-r2: `app_mint` runs in an `||`/`&&` list, where Bash ignores errexit, so (1) every step in it checks its
+# own status, (2) the attempt marker is written BEFORE the mint, so a tick mints at most once whatever happens, and
+# (3) the header is written to a temp file and renamed into place, and it counts only when its bytes are exactly the
+# header that was minted: Codex PR303-r3, a shape check cannot tell a shortened token or trailing bytes from the
+# real one, so the mint keeps the SHA-256 of the exact header (in memory only, never the token) and every use
+# compares the file against it. Any difference, of any length or content, means no App token this tick.
+APP_HDR_SUM=""
+app_hdr_ok() { [[ -n "$APP_HDR_SUM" && -f "$TMP/appauth" ]] && [[ "$(sha256sum < "$TMP/appauth" | cut -d' ' -f1)" == "$APP_HDR_SUM" ]]; }
+app_token() {  # -> 0 with a valid $TMP/appauth; 1 (logged) when the App is misconfigured, GitHub refuses or a write fails
+  if [[ -e "$TMP/appmint-tried" ]]; then app_hdr_ok; return; fi   # one mint per tick, success or not
+  : > "$TMP/appmint-tried" || { log "App mode: cannot write the attempt marker"; return 1; }
+  app_mint || { APP_HDR_SUM=""; rm -f "$TMP/appauth" "$TMP/appauth.new" "$TMP/jwtauth"; return 1; }
+  app_hdr_ok || { rm -f "$TMP/appauth"; log "App mode: the installation token header is not well formed"; return 1; }
+}
+app_mint() {
+  [[ "$APP_ID" =~ ^[1-9][0-9]{0,11}$ ]] || { log "App mode: GITHUB_APP_ID is not a number"; return 1; }
+  [[ "$APP_KEY" =~ ^/[A-Za-z0-9._/-]+$ && "$APP_KEY" != *..* && -f "$APP_KEY" && -r "$APP_KEY" ]] || { log "App mode: GITHUB_APP_KEY is not a readable file path"; return 1; }
+  [[ "$(stat -c %a "$APP_KEY")" == 600 ]] || { log "App mode: the App key file must have mode 600"; return 1; }
+  [[ -z "$APP_INST" || "$APP_INST" =~ ^[1-9][0-9]{0,15}$ ]] || { log "App mode: GITHUB_APP_INSTALLATION_ID is not a number"; return 1; }
+  local now hdr pl sig inst repo_name="${REPO#*/}"
+  now="$(date +%s)"
+  hdr="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)"
+  pl="$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' "$((now - 60))" "$((now + 540))" "$APP_ID" | b64url)"
+  sig="$(printf '%s.%s' "$hdr" "$pl" | openssl dgst -sha256 -binary -sign "$APP_KEY" 2>/dev/null | b64url)"
+  [[ -n "$sig" ]] || { log "App mode: cannot sign the JWT with the App key"; return 1; }
+  ( umask 077; printf 'Authorization: Bearer %s.%s.%s\n' "$hdr" "$pl" "$sig" > "$TMP/jwtauth" ) || { log "App mode: cannot write the JWT header"; return 1; }
+  inst="$APP_INST"
+  if [[ -z "$inst" ]]; then
+    # Rule 7: the id is checked by jq on the decoded JSON value; only its digits ever reach the shell.
+    inst="$(set -o pipefail; GH_AUTH="$TMP/jwtauth" gh_api GET "/repos/$REPO/installation" | jq -er '.id | select(type == "number" and . >= 1 and . < 1e16 and . == floor) | tostring' 2>/dev/null)" || { rm -f "$TMP/jwtauth"; log "App mode: the App is not installed on $REPO (or the JWT was refused)"; return 1; }
+    [[ "$inst" =~ ^[1-9][0-9]{0,15}$ ]] || { rm -f "$TMP/jwtauth"; log "App mode: bad installation id"; return 1; }
+  fi
+  jq -n --arg r "$repo_name" '{repositories: [$r], permissions: {statuses: "write"}}' > "$TMP/tokreq.json" || { rm -f "$TMP/jwtauth"; log "App mode: cannot write the token request"; return 1; }
+  # Codex PR303-r5, rule 7: the token never passes through a shell variable. Command substitution drops NUL bytes
+  # and trailing newlines, so a value checked there is not the value GitHub sent. jq checks the decoded JSON string
+  # itself (a string of 20 to 4096 visible ASCII characters, no space or control character; rule 6 assumes no
+  # other format) and writes the header line; `tee` stores that exact byte stream and `sha256sum` fingerprints the
+  # same stream (rule 5). No regex anchors are used, because Oniguruma's `^`/`$` also match at a newline.
+  ( umask 077; GH_AUTH="$TMP/jwtauth" gh_api POST "/app/installations/$inst/access_tokens" "$TMP/tokreq.json" > "$TMP/tokresp" ) || { rm -f "$TMP/jwtauth" "$TMP/tokresp" "$TMP/resp"; log "App mode: no installation token (check the App's 'Commit statuses: Read and write' permission)"; return 1; }
+  rm -f "$TMP/jwtauth" "$TMP/resp"
+  APP_HDR_SUM="$(set -o pipefail; umask 077; jq -j '.token | if type == "string" and length >= 20 and length <= 4096 and (explode | all(. >= 33 and . <= 126)) then "Authorization: Bearer \(.)\n" else error("unsafe token") end' "$TMP/tokresp" 2>/dev/null | tee "$TMP/appauth.new" | sha256sum | cut -d' ' -f1)" || APP_HDR_SUM=""
+  rm -f "$TMP/tokresp"
+  [[ "$APP_HDR_SUM" =~ ^[0-9a-f]{64}$ ]] || { APP_HDR_SUM=""; rm -f "$TMP/appauth.new"; log "App mode: no installation token (check the App's 'Commit statuses: Read and write' permission)"; return 1; }
+  mv -f -- "$TMP/appauth.new" "$TMP/appauth" || { log "App mode: cannot store the installation token"; return 1; }
+}
+
 set_status() {  # sha state description
   jq -n --arg s "$2" --arg d "${3:0:140}" '{state: $s, context: "codex-review", description: $d}' > "$TMP/status.json"
-  gh_api POST "/repos/$REPO/statuses/$1" "$TMP/status.json" >/dev/null
+  if (( APP_MODE )); then
+    # GI-3c: in App mode `codex-review` is only ever posted by the App, never with the personal token as a fallback.
+    app_token || { log "codex-review status not posted: App mode is set but no App token"; return 1; }
+    GH_AUTH="$TMP/appauth" gh_api POST "/repos/$REPO/statuses/$1" "$TMP/status.json" >/dev/null
+  else
+    gh_api POST "/repos/$REPO/statuses/$1" "$TMP/status.json" >/dev/null
+  fi
 }
 
 comment() {  # pr markdown-file
@@ -296,6 +380,11 @@ for i in $(seq 0 $((count - 1))); do
     continue
   fi
 
+  # Codex PR301-r4: a pending retry status that could not be posted is replayed before the contract, CI and
+  # back-off checks, so an unreadable or re-running CI never holds it back for the whole back-off (AT23).
+  if [[ -s "$STATE/$sha.pending-unposted" && ! -e "$STATE/$sha.retry-closed" && $DRY -eq 0 ]]; then
+    if set_status "$sha" pending "$(cat "$STATE/$sha.pending-unposted")"; then rm -f "$STATE/$sha.pending-unposted"; log "PR #$pr ${sha:0:7}: pending retry status posted"; fi
+  fi
   if [[ -z "$contract" || "$contract" == *..* ]]; then
     log "PR #$pr ${sha:0:7}: no valid 'Review-Contract: docs/....md' line"
     if [[ ! -e "$STATE/$sha.nocontract" && $DRY -eq 0 ]]; then
@@ -366,7 +455,10 @@ review_one() {  # pr sha contract
       echo "$(( $(date +%s) + wait ))" > "$STATE/$sha.retry_at"
       # Codex PR94-r2: a new pending retry needs its own close if the SHA is superseded again later.
       rm -f "$STATE/$sha.retry-closed"
-      set_status "$sha" pending "Codex review $label could not run (attempt $fails of $REVIEW_RETRY_MAX); retry in $((wait / 60)) min" || true
+      # Codex PR301-r2: a pending post that fails (e.g. the App token is briefly unavailable) is kept and re-posted on
+      # later ticks during the back-off, instead of being lost for the whole window.
+      printf 'Codex review %s could not run (attempt %s of %s); retry in %s min\n' "$label" "$fails" "$REVIEW_RETRY_MAX" "$((wait / 60))" > "$STATE/$sha.pending-unposted"
+      if set_status "$sha" pending "$(cat "$STATE/$sha.pending-unposted")"; then rm -f "$STATE/$sha.pending-unposted"; fi
       log "PR #$pr ${sha:0:7}: runner failed (exit $rc) after ${elapsed}s, attempt $fails of $REVIEW_RETRY_MAX; retry in ${wait}s"
       return 0
     fi
@@ -427,7 +519,8 @@ for f in "$STATE"/*.retry_at; do
   [[ -n "${heads[$sha]:-}" || -s "$STATE/$sha.msg" || -e "$STATE/$sha.retry-closed" ]] && continue
   if [[ $DRY -eq 1 ]]; then log "${sha:0:7}: WOULD close the pending retry (no longer a PR head)"; continue; fi
   if set_status "$sha" error "Codex review could not run; not retried: no longer a PR head"; then
-    : > "$STATE/$sha.retry-closed"; log "${sha:0:7}: pending retry closed (no longer a PR head)"
+    : > "$STATE/$sha.retry-closed"; rm -f "$STATE/$sha.pending-unposted"   # Codex PR301-r3: never replayed after a close
+    log "${sha:0:7}: pending retry closed (no longer a PR head)"
   else log "${sha:0:7}: could not close the pending retry; will try again"; fi
 done
 
