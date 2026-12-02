@@ -367,6 +367,24 @@ test("AT14 (DEVOS-197): suites the head_sha index has not listed are attributed 
     const body = { check_suite_id: bad, event: "pull_request", head_sha: sha, path: ".github/workflows/security.yml" };
     await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, [cr(80, "secret-scan", 11, link(101))], new Map(), "t", async () => ({ ok: true, status: 200, json: async () => body }), async () => {}), /workflow-run read returned an unexpected body/);
   }
+  // Codex PR306-r1 (2): a body with only a (different) suite id is malformed (exit 2), not a wrong-suite answer.
+  await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, [cr(81, "secret-scan", 11, link(101))], new Map(), "t", async () => ({ ok: true, status: 200, json: async () => ({ check_suite_id: 99 }) }), async () => {}), /workflow-run read returned an unexpected body/);
+  // Codex PR306-r1 (1): a direct read cut off by the deadline (a 503, then the deadline before its retry) leaves only
+  // its suite unresolved; a verified failure read earlier in the same poll is still reported by name.
+  let dclk = 0;
+  const recs2 = { ...records, 302: { check_suite_id: 32, event: "pull_request", head_sha: sha, path: ".github/workflows/ci.yml" } };
+  const cutOff = deadlineFetch(async (url) => {
+    const id = new URL(url).pathname.split("/").pop();
+    if (id === "302") return { ok: true, status: 200, json: async () => recs2[id] };
+    dclk = 100; return { ok: false, status: 503 };
+  }, 100, () => dclk);
+  const mixedLate = [{ ...cr(90, "lint", 32, link(302)), conclusion: "failure" }, cr(91, "secret-scan", 11, link(101))];
+  const s8 = await resolveMissingSuites("https://api.example", "o/r", sha, mixedLate, new Map(), "t", cutOff, async () => {}, new Map(), undefined, { wanted: new Set(["lint", "secret-scan"]) });
+  assert.equal(s8.get("32"), "ci.yml");
+  assert.equal(s8.get("11"), UNRESOLVED);
+  const v8 = evaluate(["lint", "secret-scan"], attributeRuns(mixedLate, s8), new Map([["lint", "ci.yml"], ["secret-scan", "security.yml"]]));
+  assert.deepEqual(v8.failed, ["lint=failure"]);
+  assert.deepEqual(v8.pending, ["secret-scan"]);
   // listRuns carries details_url so the run id can be read.
   const page = async () => ({ ok: true, status: 200, json: async () => ({ total_count: 1, check_runs: [{ id: 1, name: "a", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 11 }, details_url: link(101) }] }) });
   assert.equal((await listRuns("https://api.example", "o/r", sha, "t", page, async () => {}))[0].details, link(101));

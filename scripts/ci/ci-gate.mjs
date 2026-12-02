@@ -269,11 +269,20 @@ export async function resolveMissingSuites(api, repo, sha, runs, prSuites, token
     if (expired || now() >= deadline) { expired = true; unresolved.add(suite); continue; }
     seen.add(suite); // one read per suite per poll
     unresolved.delete(suite);
-    const w = await readPage(`${api}/repos/${repo}/actions/runs/${runId}`, token, fetchImpl, pause, "workflow-run");
+    let w;
+    try {
+      w = await readPage(`${api}/repos/${repo}/actions/runs/${runId}`, token, fetchImpl, pause, "workflow-run");
+    } catch (e) {
+      // Codex PR306-r1 (1): a read cut off by the deadline leaves only its own suite unresolved; the rest of this
+      // poll (verified suites, and so any verified failure) is kept and judged.
+      if (e instanceof DeadlineReached) { expired = true; unresolved.add(suite); continue; }
+      throw e;
+    }
+    // Codex PR304-r1, PR306-r1 (2): the whole record is validated before any field is used: a record missing any
+    // field ownership is decided by is malformed (exit 2), never a wrong-suite or cached "not a PR run" answer.
     if (!w || typeof w !== "object" || !Number.isSafeInteger(w.check_suite_id) || w.check_suite_id < 1) throw new GateError("workflow-run read returned an unexpected body");
-    if (String(w.check_suite_id) !== suite) { unresolved.add(suite); continue; } // the link names another suite's run: not trusted, not cached
-    // Codex PR304-r1: a record missing any field ownership is decided by is malformed (exit 2), never a cached "not a PR run".
     if (typeof w.event !== "string" || typeof w.head_sha !== "string" || typeof w.path !== "string") throw new GateError("workflow-run read returned an unexpected body");
+    if (String(w.check_suite_id) !== suite) { unresolved.add(suite); continue; } // the link names another suite's run: not trusted, not cached
     const ok = w.event === "pull_request" && w.head_sha === sha && typeof w.path === "string";
     const file = ok ? w.path.split("@")[0].split("/").pop() : null;
     cache.set(suite, file);
