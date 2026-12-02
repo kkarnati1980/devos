@@ -58,4 +58,4 @@ Before adding it, `ci-gate` reported `success` on the head of every open PR (#27
 (`15368` is GitHub Actions' app id. The other rules are unchanged from the 30 Nov record above.)
 
 - `required-checks.json`: `rulesetRequiredChecks` = `["codex-review", "ci-gate"]`, and `ci-gate` is added to `requiredCheckRuns`, so the Release script refuses a head without a successful `ci-gate` check run (AT6) and AT10 holds.
-- Still open: `floor-guard` as a ruleset check of its own, then the `codex-review` source pin (needs the watcher on a GitHub App; residual above).
+- **Still open, as GI-3c (DEVOS-276):** GitHub does not yet refuse a direct merge whose `codex-review` success came from an account other than the watcher, or that names another PR (the residual above; Codex PR299-r1/r2). Its acceptance test GC4b and the options are in the GI-3 contract, section GI-3c. `floor-guard` as a ruleset check of its own goes there too.
