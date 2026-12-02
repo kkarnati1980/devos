@@ -171,7 +171,7 @@ export async function listRuns(api, repo, sha, token, fetchImpl, pause = (ms) =>
     const body = await readPage(`${api}/repos/${repo}/commits/${sha}/check-runs?filter=all&per_page=100&page=${page}`, token, fetchImpl, pause);
     if (!Array.isArray(body?.check_runs) || typeof body.total_count !== "number") throw new GateError("check-runs read returned an unexpected body");
     for (const c of body.check_runs) {
-      if (c.app?.slug === ACTIONS_APP_SLUG) runs.push({ id: c.id, name: c.name, status: c.status, conclusion: c.conclusion, suite: c.check_suite?.id ?? null });
+      if (c.app?.slug === ACTIONS_APP_SLUG) runs.push({ id: c.id, name: c.name, status: c.status, conclusion: c.conclusion, suite: c.check_suite?.id ?? null, details: c.details_url ?? null });
     }
     if (page * 100 >= body.total_count || body.check_runs.length < 100) return runs;
   }
@@ -196,6 +196,49 @@ export async function listPrWorkflowRuns(api, repo, sha, token, fetchImpl, pause
     if (page * 100 >= body.total_count || body.workflow_runs.length < 100) return suites;
   }
   throw new GateError("more than 1,000 workflow runs on one SHA");
+}
+
+/** The workflow-run id in an Actions check run's `details_url` (`<prefix><id>/job/<n>`), or null. */
+function runIdFrom(details, prefix) {
+  let path;
+  try { path = new URL(details).pathname; } catch { return null; }
+  if (!path.startsWith(prefix)) return null;
+  const parts = path.slice(prefix.length).split("/");
+  return parts.length === 3 && /^\d+$/.test(parts[0]) && parts[1] === "job" && /^\d+$/.test(parts[2]) ? parts[0] : null;
+}
+
+/**
+ * DEVOS-197 (AT14): GitHub fills the `head_sha` workflow-run index late (PR #303: 0 runs for 30+ minutes while every
+ * check had finished), so a check suite that index has not listed yet is resolved by a direct read of its workflow
+ * run: the run id comes from the check run's `details_url` (`…/<repo>/actions/runs/<id>/job/<n>`), and the run counts
+ * only when GitHub's own record of it is a `pull_request` run of this head SHA whose `check_suite_id` is the check
+ * run's suite. Anything else leaves the suite unattributed (its checks stay pending, so the deadline still fails
+ * closed); a failed read is exit 2, as for the index. `cache` (suite → file, or null for a run that is not a PR run of
+ * this SHA) holds only answers read from a run's immutable fields, so later polls do not re-read them.
+ * Adds the resolved suites to `prSuites` in place and returns it.
+ */
+export async function resolveMissingSuites(api, repo, sha, runs, prSuites, token, fetchImpl, pause = (ms) => new Promise((r) => setTimeout(r, ms)), cache = new Map()) {
+  const prefix = `/${repo}/actions/runs/`;
+  const seen = new Set();
+  for (const r of runs) {
+    const suite = r.suite == null ? null : String(r.suite);
+    if (suite === null || prSuites.has(suite) || seen.has(suite)) continue;
+    if (cache.has(suite)) {
+      if (cache.get(suite) !== null) prSuites.set(suite, cache.get(suite));
+      continue;
+    }
+    const runId = runIdFrom(r.details, prefix);
+    if (runId === null) continue; // no run id to read: unattributed unless another run of the suite has one
+    seen.add(suite); // one read per suite per poll
+    const w = await readPage(`${api}/repos/${repo}/actions/runs/${runId}`, token, fetchImpl, pause, "workflow-run");
+    if (!w || typeof w !== "object" || w.check_suite_id == null) throw new GateError("workflow-run read returned an unexpected body");
+    if (String(w.check_suite_id) !== suite) continue; // the link does not name this suite's run: not trusted, not cached
+    const ok = w.event === "pull_request" && w.head_sha === sha && typeof w.path === "string";
+    const file = ok ? w.path.split("@")[0].split("/").pop() : null;
+    cache.set(suite, file);
+    if (file !== null) prSuites.set(suite, file);
+  }
+  return prSuites;
 }
 
 /** Tag each check run with the workflow file of its PR workflow run, or null when its suite is not one. */
@@ -315,13 +358,17 @@ async function main() {
   const expected = expectedUnion(process.env.GATE_BASE_WORKFLOWS_DIR, headDir, GATE_BASE);
   const owners = checkOwners(headDir, GATE_BASE);
   console.log(`ci-gate: ${GATE_SHA} needs ${expected.length} checks: ${expected.join(", ")}`);
+  const suiteCache = new Map(); // DEVOS-197: direct workflow-run answers, kept across polls
   const v = await waitForChecks({
     expected,
     owners,
     // Check runs first, then the PR workflow runs: a suite created between the two reads is still found.
     read: async () => {
       const runs = await listRuns(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, GITHUB_TOKEN, fetch);
-      return attributeRuns(runs, await listPrWorkflowRuns(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, GITHUB_TOKEN, fetch));
+      const prSuites = await listPrWorkflowRuns(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, GITHUB_TOKEN, fetch);
+      // DEVOS-197: suites the late head_sha index has not listed yet are read directly (AT14).
+      await resolveMissingSuites(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, runs, prSuites, GITHUB_TOKEN, fetch, undefined, suiteCache);
+      return attributeRuns(runs, prSuites);
     },
     deadlineMs: Number(process.env.GATE_DEADLINE_MS ?? 27 * 60_000), // inside the job's 30-minute timeout
     intervalMs: 20_000,

@@ -1,11 +1,11 @@
-// CI-T-b (DEVOS-152): ci-gate acceptance tests AT1–AT5 (docs/modules/CI-T-b.md).
+// CI-T-b (DEVOS-152): ci-gate acceptance tests AT1–AT12, AT14 (docs/modules/CI-T-b.md).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync, cpSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { attributeRuns, checkOwners, evaluate, expectedChecks, expectedFromWorkflow, expectedUnion, GateError, listPrWorkflowRuns, listRuns, waitForChecks } from "../ci/ci-gate.mjs";
+import { attributeRuns, checkOwners, evaluate, expectedChecks, expectedFromWorkflow, expectedUnion, GateError, listPrWorkflowRuns, listRuns, resolveMissingSuites, waitForChecks } from "../ci/ci-gate.mjs";
 
 const run = (id, name, status, conclusion, suite = `s-${name}`, workflow = "w.yml") => ({ id, name, status, conclusion, suite, workflow });
 // Every expected name owned by w.yml, the workflow file `run()` attributes to by default.
@@ -209,4 +209,56 @@ test("AT12 (Codex PR73-r4): check runs are tied to the head SHA's pull_request w
   const owners = checkOwners(".github/workflows", "main");
   assert.equal(owners.size, 16);
   assert.ok([...owners.values()].every((f) => /\.ya?ml$/.test(f) && f !== "ci-gate.yml"));
+});
+
+test("AT14 (DEVOS-197): suites the head_sha index has not listed are attributed by a direct, verified workflow-run read", async () => {
+  const sha = "d".repeat(40);
+  const link = (runId, repo = "o/r") => `https://github.com/${repo}/actions/runs/${runId}/job/1`;
+  const cr = (id, name, suite, details) => ({ id, name, status: "completed", conclusion: "success", suite, details });
+  const records = {
+    101: { check_suite_id: 11, event: "pull_request", head_sha: sha, path: ".github/workflows/security.yml" },
+    102: { check_suite_id: 12, event: "push", head_sha: sha, path: ".github/workflows/deploy.yml" },
+    103: { check_suite_id: 13, event: "pull_request", head_sha: "e".repeat(40), path: ".github/workflows/ci.yml" },
+    104: { check_suite_id: 99, event: "pull_request", head_sha: sha, path: ".github/workflows/ci.yml" },
+  };
+  const urls = [];
+  const direct = async (url) => {
+    urls.push(url);
+    const id = new URL(url).pathname.split("/").pop();
+    return { ok: true, status: 200, json: async () => records[id] };
+  };
+  // The PR #303 case: the index is empty while every check has finished.
+  const runs = [
+    cr(1, "secret-scan", 11, link(101)), cr(2, "vuln-scan", 11, link(101)), // one read for the suite
+    cr(3, "deploy", 12, link(102)), // a push run: stays unattributed
+    cr(4, "build", 13, link(103)), // another SHA's run: stays unattributed
+    cr(5, "lint", 14, link(104)), // a link naming another suite's run: not trusted
+    cr(6, "test", 15, link(105, "evil/r")), cr(7, "x", 16, "not a url"), cr(8, "y", 17, null), // no usable run id
+  ];
+  const cache = new Map();
+  const suites = await resolveMissingSuites("https://api.example", "o/r", sha, runs, new Map(), "t", direct, async () => {}, cache);
+  assert.deepEqual([...suites.entries()], [["11", "security.yml"]]);
+  assert.deepEqual(urls.map((u) => new URL(u).pathname), ["/repos/o/r/actions/runs/101", "/repos/o/r/actions/runs/102", "/repos/o/r/actions/runs/103", "/repos/o/r/actions/runs/104"]);
+  const tagged = attributeRuns(runs, suites);
+  assert.deepEqual(tagged.map((r) => r.workflow), ["security.yml", "security.yml", null, null, null, null, null, null]);
+  const owners = new Map([["secret-scan", "security.yml"], ["vuln-scan", "security.yml"], ["build", "ci.yml"]]);
+  // The resolved checks pass; the unresolved one stays pending (so the deadline still fails closed), never passes.
+  assert.equal(evaluate(["secret-scan", "vuln-scan"], tagged, owners).state, "success");
+  assert.deepEqual(evaluate(["secret-scan", "build"], tagged, owners).pending, ["build"]);
+  // Later polls use the cache for read answers (positive and negative), but re-read the untrusted mismatch.
+  urls.length = 0;
+  const again = await resolveMissingSuites("https://api.example", "o/r", sha, runs, new Map(), "t", direct, async () => {}, cache);
+  assert.deepEqual([...again.entries()], [["11", "security.yml"]]);
+  assert.deepEqual(urls.map((u) => new URL(u).pathname), ["/repos/o/r/actions/runs/104"]);
+  // A suite the index already lists is not read again.
+  urls.length = 0;
+  await resolveMissingSuites("https://api.example", "o/r", sha, [cr(1, "secret-scan", 11, link(101))], new Map([["11", "security.yml"]]), "t", direct, async () => {});
+  assert.equal(urls.length, 0);
+  // A failed or malformed read fails closed (exit 2), as for the index.
+  const one = [cr(1, "secret-scan", 11, link(101))];
+  await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, one, new Map(), "t", async () => ({ ok: false, status: 404 }), async () => {}), /workflow-run read failed: HTTP 404/);
+  await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, one, new Map(), "t", async () => ({ ok: true, status: 200, json: async () => ({}) }), async () => {}), GateError);
+  // listRuns carries details_url so the run id can be read.
+  const page = async () => ({ ok: true, status: 200, json: async () => ({ total_count: 1, check_runs: [{ id: 1, name: "a", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 11 }, details_url: link(101) }] }) });
+  assert.equal((await listRuns("https://api.example", "o/r", sha, "t", page, async () => {}))[0].details, link(101));
 });
