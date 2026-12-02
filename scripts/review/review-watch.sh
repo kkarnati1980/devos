@@ -296,8 +296,8 @@ rec_live() {  # file -> 0 while the expiry it records is in the future, or it ex
 # the watcher's state or its code. The boundary is a uid: in App mode the runner may only run through the launcher
 # part (b) (DEVOS-279) installs, `review-isolated <app-key> <env-file> <tick-dir> -- <command...>`, which runs the
 # command as an unprivileged user with no capabilities and no_new_privs. The watcher does not trust the launcher: a
-# probe run through it must show (1) a non-root uid that owns none of the protected paths; (2) CapEff 0 and
-# NoNewPrivs 1; (3) no read of the key, the env file, any $DIR/github-app-*.pem, or the same through /proc/*/root,
+# probe run through it must show (1) a non-root uid that owns none of the protected paths; (2) empty inheritable,
+# permitted, effective and ambient capability sets and NoNewPrivs 1; (3) no read of the key, the env file, any $DIR/github-app-*.pem, or the same through /proc/*/root,
 # and no listing of the tick dir; (4) no write to the launcher, its directory, $DIR, this script, the runner or
 # $DIR/verdict.schema.json (the schema the runner gives Codex; Codex PR307-r2), which it must not own either.
 ISOLATE="$DIR/bin/review-isolated"
@@ -306,8 +306,12 @@ isolate_probe='nonce="$1" key="$2" envf="$3" tmp="$4" iso="$5" self="$6" dir="$7
 # "$@": every $DIR/github-app-*.pem and every file under $DIR/bin, listed by the watcher (the reviewer cannot list $DIR)
 no() { echo "$*"; exit 1; }
 [[ "$me" =~ ^[0-9]+$ && "$me" != 0 ]] || no "runs as root"
-grep -Eq "^CapEff:[[:space:]]*0+$" /proc/self/status || no "has capabilities"
-grep -Eq "^NoNewPrivs:[[:space:]]*1$" /proc/self/status || no "can gain privileges"
+# Codex PR307-r4-1: read the status of the probe shell itself ($$, no child process), and require every capability set it could
+# use or pass on (inheritable, permitted, effective, ambient) to be empty, not just the effective set of a grep.
+zero=0 nnp=""
+while read -r k v; do case "$k" in CapInh:|CapPrm:|CapEff:|CapAmb:) [[ "$v" =~ ^0+$ ]] && zero=$((zero + 1)) ;; NoNewPrivs:) nnp="$v" ;; esac; done < "/proc/$$/status"
+(( zero == 4 )) || no "has capabilities"
+[[ "$nnp" == 1 ]] || no "can gain privileges"
 for f in "$key" "$envf" "$tmp" "$dir" "$iso" "$self" "$runner" "$dir/verdict.schema.json" "$@"; do [[ "$(stat -c %u -- "$f" 2>/dev/null)" != "$me" ]] || no "owns $f"; done
 for f in "$key" "$envf" "/proc/$PPID/root$key" "/proc/$PPID/root$envf" "/proc/1/root$key" "$@"; do
   [[ "$f" == "$dir/bin/"* || "$(head -c 64 -- "$f" 2>/dev/null | wc -c)" == 0 ]] || no "readable: $f"
@@ -335,6 +339,11 @@ reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the r
   # group or other write bit, and the script and runner likewise. Anything else means not ready. The uid probe below
   # then proves the reviewer is another uid, so it can write none of them.
   local bad
+  # Codex PR307-r4-2: only regular files and directories under $DIR (no FIFO, socket, device or symlink), so no probe
+  # read can block or be redirected; and the probe as a whole is bounded below, so nothing can stall the tick.
+  bad="$(find "$DIR" -path "$VDIR" -prune -o ! -type f ! -type d -print -quit 2>&1)" \
+    || { APP_WHY="cannot check the files under $DIR"; return 1; }
+  [[ -z "$bad" ]] || { APP_WHY="${bad:0:200} under $DIR is not a regular file or directory"; return 1; }
   bad="$(find "$DIR" -path "$VDIR" -prune -o \( ! -user "$(id -u)" -o -perm /022 \) -print -quit 2>&1)" \
     || { APP_WHY="cannot check the files under $DIR"; return 1; }
   [[ -z "$bad" ]] || { APP_WHY="the reviewer could write under $DIR: ${bad:0:200} is not owned by $(id -un) or is group/other-writable"; return 1; }
@@ -350,8 +359,17 @@ reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the r
   # every check passed; any other output, or none, is a failed probe.
   nonce="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
   [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || { APP_WHY="cannot make a probe nonce"; return 1; }
-  out="$("$ISOLATE" "$APP_KEY" "$ENVF" "$TMP" -- bash -c "$isolate_probe" probe "$nonce" "$APP_KEY" "$ENVF" "$TMP" "$ISOLATE" "$SELF" "$DIR" "$RUNNER" "${extra[@]}" 2>/dev/null)" \
-    || { APP_WHY="the reviewer isolation probe failed (${out:0:200})"; return 1; }
+  local secs="${REVIEW_PROBE_SECONDS:-60}" rc=0 pout
+  [[ "$secs" =~ ^[1-9][0-9]{0,2}$ ]] || secs=60
+  # Pre-review of r4: the probe's stdout goes to a file in the root-only tick dir, never a pipe. A command
+  # substitution would wait for every process holding the pipe, so a launcher that leaves a child behind could stall
+  # the tick past the timeout. The watcher waits only for `timeout`, then reads a bounded prefix.
+  pout="$(mktemp "$TMP/probe.XXXXXX")" || { APP_WHY="cannot make a probe output file"; return 1; }
+  timeout -k 5 "$secs" "$ISOLATE" "$APP_KEY" "$ENVF" "$TMP" -- bash -c "$isolate_probe" probe "$nonce" "$APP_KEY" "$ENVF" "$TMP" "$ISOLATE" "$SELF" "$DIR" "$RUNNER" "${extra[@]}" \
+    >"$pout" 2>/dev/null </dev/null || rc=$?
+  out="$(head -c 512 -- "$pout")"; rm -f -- "$pout"
+  (( rc != 124 && rc != 137 )) || { APP_WHY="the reviewer isolation probe timed out after ${secs}s"; return 1; }
+  (( rc == 0 )) || { APP_WHY="the reviewer isolation probe failed (${out:0:200})"; return 1; }
   [[ "$out" == "isolated-ok $nonce" ]] || { APP_WHY="the reviewer isolation probe did not report success (no probe ran?)"; return 1; }
 }
 # Rule 10: the one place App-mode readiness is decided, once per tick, before any PR work. No call site checks an

@@ -616,12 +616,16 @@ function appDir(extra = "", { launcher = "isolating" } = {}) {
     fs.chmodSync(d, 0o711); fs.chmodSync(path.join(d, "verdicts"), 0o777);
     fs.mkdirSync(path.join(d, "bin"), { mode: 0o755 });
     const stubs = { leaky: `#!/usr/bin/env bash\nshift 4\nexec "$@"\n`, "exit-0": `#!/usr/bin/env bash\nexit 0\n`,
-      "says-ok": `#!/usr/bin/env bash\necho isolated-ok\n`, "replays-ok": `#!/usr/bin/env bash\necho "isolated-ok 0123456789abcdef0123456789abcdef"\n` };
+      "says-ok": `#!/usr/bin/env bash\necho isolated-ok\n`, "replays-ok": `#!/usr/bin/env bash\necho "isolated-ok 0123456789abcdef0123456789abcdef"\n`,
+      hangs: `#!/usr/bin/env bash\nexec sleep 30\n`, "leaves-child": `#!/usr/bin/env bash\nsetsid sleep 30 &\nexit 0\n` };
+    // "inh-cap" leaves one inheritable capability (permitted and effective stay empty); "amb-cap" one ambient capability.
+    const caps = { "inh-cap": "--inh-caps=+net_bind_service --bounding-set=-all,+net_bind_service",
+      "amb-cap": "--inh-caps=+net_bind_service --ambient-caps=+net_bind_service --bounding-set=-all,+net_bind_service" }[launcher] || "--inh-caps=-all --bounding-set=-all";
     fs.writeFileSync(path.join(d, "bin", "review-isolated"), stubs[launcher]
       ? stubs[launcher]
       : `#!/usr/bin/env bash
 shift 3; [[ "$1" == -- ]] || exit 64; shift
-drop=(setpriv --reuid=65534 --regid=65534 --clear-groups ${launcher === "no-nnp" ? "" : "--no-new-privs "}--inh-caps=-all --bounding-set=-all --)
+drop=(setpriv --reuid=65534 --regid=65534 --clear-groups ${launcher === "no-nnp" ? "" : "--no-new-privs "}${caps} --)
 if [[ "$(id -u)" == 0 ]]; then exec "\${drop[@]}" "$@"; fi
 exec sudo -n "\${drop[@]}" "$@"
 `, { mode: 0o755 });
@@ -715,6 +719,12 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "writable dotfile under bin": { prep: ({ d }) => { const f = path.join(d, "bin", ".hook"); fs.writeFileSync(f, "x"); fs.chmodSync(f, 0o666); }, want: /not ready: the reviewer could write under .*bin\/\.hook/ },
     "writable file nested under bin": { prep: ({ d }) => { fs.mkdirSync(path.join(d, "bin", "lib"), { mode: 0o755 }); const f = path.join(d, "bin", "lib", "x.sh"); fs.writeFileSync(f, "x"); fs.chmodSync(f, 0o666); }, want: /not ready: the reviewer could write under .*bin\/lib\/x\.sh/ },
     "writable file in watch": { prep: ({ d }) => { const f = path.join(d, "watch", "x.green"); fs.writeFileSync(f, "1\n"); fs.chmodSync(f, 0o664); }, want: /not ready: the reviewer could write under .*\/watch\/x\.green/ },
+    "inheritable capability only (PR307-r4-1)": { launcher: "inh-cap", want: /not ready: the reviewer isolation probe failed \(has capabilities\)/ },
+    "ambient capability (PR307-r4-1)": { launcher: "amb-cap", want: /not ready: the reviewer isolation probe failed \(has capabilities\)/ },
+    "FIFO key path (PR307-r4-2)": { prep: ({ d }) => { execFileSync("mkfifo", ["-m", "644", path.join(d, "github-app-9.pem")]); }, want: /not ready: .*github-app-9\.pem under .* is not a regular file or directory/ },
+    "symlink under bin (named by the type check)": { prep: ({ d }) => { fs.symlinkSync("/etc/hostname", path.join(d, "bin", "link")); }, want: /not ready: .*bin\/link under .* is not a regular file or directory/ },
+    "launcher hangs (PR307-r4-2)": { launcher: "hangs", env: { REVIEW_PROBE_SECONDS: "2" }, want: /not ready: the reviewer isolation probe timed out after 2s/ },
+    "launcher leaves a child holding stdout (r4 pre-review)": { launcher: "leaves-child", env: { REVIEW_PROBE_SECONDS: "2" }, maxMs: 15000, want: /not ready: the reviewer isolation probe did not report success/ },
     "stray readable key": { prep: ({ d, key }) => { const s = path.join(d, "github-app-1.pem"); fs.copyFileSync(key, s); fs.chmodSync(s, 0o644); }, want: /probe failed \(readable: .*github-app-1\.pem\)/ },
   };
   for (const [label, c] of Object.entries(cases)) {
@@ -726,7 +736,9 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
       const k2 = c.prep ? c.prep(t) : undefined;
       if (typeof k2 === "string") fs.writeFileSync(envp, `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${k2}\n`, { mode: 0o600 });
       if (c.extraEnv) fs.writeFileSync(envp, c.extraEnv(t.key), { mode: 0o600 });
-      const r = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner });
+      const t0 = Date.now();
+      const r = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner, ...(c.env || {}) });
+      if (c.maxMs) assert.ok(Date.now() - t0 < c.maxMs, `${label}: the tick is not stalled (${Date.now() - t0} ms)`);
       assertNoPrWork(r, label, t.ran);
       assert.match(r.out, c.want, `${label}: ${r.out}`);
       assert.match(r.out, /no PR work this tick/, label);
