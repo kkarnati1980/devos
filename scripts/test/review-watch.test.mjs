@@ -28,7 +28,7 @@ function jwtOk(auth) {  // RS256 signature, iss = App id, lifetime at most 10 mi
   const now = Date.now() / 1000;
   return sigOk && hdr.alg === "RS256" && pl.iss === APP.id && pl.iat <= now && pl.exp > now && pl.exp - pl.iat <= 600;
 }
-const reset = () => (M = { app: { installed: true, refuseToken: false, token: APP_TOKEN, tokenReqs: [], jwtCalls: 0, live: false, revoked: 0 }, events: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null });
+const reset = () => (M = { app: { installed: true, refuseToken: false, token: APP_TOKEN, tokenReqs: [], pendingSeen: [], jwtCalls: 0, live: false, revoked: 0 }, events: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null });
 
 before(async () => {
   reset();
@@ -47,9 +47,14 @@ before(async () => {
         const at = p.match(/^\/app\/installations\/(\d+)\/access_tokens$/);
         if (at && req.method === "POST" && Number(at[1]) === APP.inst) {
           M.app.tokenReqs.push(JSON.parse(body || "{}"));
+          // Rule 9: record whether the write-ahead pending record was on disk when the exchange arrived.
+          if (M.app.pendingAt) M.app.pendingSeen.push(fs.existsSync(M.app.pendingAt));
           if (M.app.rawBody) { res.writeHead(201, { "content-type": "application/json" }); return res.end(M.app.rawBody); }
           if (M.app.refuseToken) return send(422, {});
           M.app.live = true; M.events.push("mint");
+          // Codex PR305-r3: GitHub issued the token, but the answer never arrives (the watcher sees a transport error).
+          if (M.app.dropAfterIssue) return void req.socket.destroy();
+          if (M.app.issue5xx) return send(502, {});
           return send(201, { token: M.app.token });
         }
         return send(404, {});
@@ -661,6 +666,7 @@ exec sudo -n "\${drop[@]}" "$@"
   }
   return { d, key, runner };
 }
+const rec = (w, f) => Number(fs.readFileSync(path.join(w, f), "utf8"));  // a live-token record's expiry (epoch s)
 const prObj = (n, s) => ({ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/review-watch.md" });
 
 test("AT23: in App mode every codex-review status is posted by the App; comments and the heartbeat keep the token", async () => {
@@ -1075,7 +1081,7 @@ test("AT23 (Codex PR305-r1, r2, rule 8): a token that could not be revoked keeps
   try {
     const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
     assert.equal(r.code, 0, r.out);
-    assert.match(r.out, /could not revoke the installation token; no review this tick/);
+    assert.match(r.out, /could not revoke the installation token; no review until it expires/);
     assert.match(r.out, /an App token may still be live; review left for a later tick/);
     assert.ok(!fs.existsSync(ran), "the runner never ran beside a live token");
     assert.ok(!fs.existsSync(path.join(d, "watch", `${sha}.pr`)), "no round used");
@@ -1091,6 +1097,8 @@ test("AT23 (Codex PR305-r1, r2, rule 8): a token that could not be revoked keeps
     await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
     assert.ok(!fs.existsSync(ran), "an unreadable record counts as live");
     fs.writeFileSync(live, `${Math.floor(Date.now() / 1000) - 1}\n`);  // the token has expired
+    // Rule 9: its write-ahead record carries the same expiry, and has passed too.
+    fs.writeFileSync(path.join(d, "watch", "app-token-pending"), `${Math.floor(Date.now() / 1000) - 1}\n`);
     const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
     assert.ok(fs.existsSync(ran), r2.out);
     assert.equal(M.statuses.filter((x) => x.context === "codex-review").at(-1).description, "Codex PASS (PR383-r1)");
@@ -1109,12 +1117,115 @@ test("AT23 (Codex PR305-r2, rule 8): a stored verdict is not published by the Ap
     // A second head of the same PR has a stored verdict but its publication is retried while the launcher is gone.
     const sha2 = crypto.randomBytes(20).toString("hex");
     fs.writeFileSync(path.join(d, "verdicts", `${sha2}.json`), '{"verdict":"PASS","summary":"ok","findings":[]}');
-    fs.rmSync(path.join(d, "bin", "review-isolated"));
+    const launcherPath = path.join(d, "bin", "review-isolated");
+    const launcherSrc = fs.readFileSync(launcherPath);
+    fs.rmSync(launcherPath);
     reset(); M.green = true; M.prs = [prObj(384, sha2)];
     const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: "/bin/false" });
     assert.equal(r2.code, 0, r2.out);
     assert.equal(M.app.tokenReqs.length, 0, `no App token is minted while isolation is broken: ${r2.out}`);
     assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 0);
     assert.match(r2.out, /no reviewer isolation launcher at /);
+    // Codex PR305-r3, behaviour 12: no comment either, and the same holds for the drain of a head that is no longer
+    // the PR's head. Both are published once the launcher is back.
+    assert.equal(M.comments.length, 0, `no verdict comment while isolation is broken: ${r2.out}`);
+    assert.match(r2.out, /App mode without working reviewer isolation; publication left for a later tick/);
+    reset(); M.green = true; M.prs = [];
+    const r3 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: "/bin/false" });
+    assert.equal(r3.code, 0, r3.out);
+    assert.equal(M.comments.length + M.statuses.filter((x) => x.context === "codex-review").length, 0, `drain: ${r3.out}`);
+    assert.ok(!fs.existsSync(path.join(d, "watch", `${sha2}.published`)));
+    fs.writeFileSync(launcherPath, launcherSrc, { mode: 0o755 });
+    reset(); M.green = true; M.prs = [];
+    const r4 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: "/bin/false" });
+    assert.ok(fs.existsSync(path.join(d, "watch", `${sha2}.published`)), r4.out);
+    assert.equal(M.comments.length, 1);
+    assert.equal(M.statuses.filter((x) => x.context === "codex-review" && x.by === "app").length, 1);
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test("AT23 (Codex PR305-r3, rule 9): a token whose revoke was never confirmed blocks the reviewer, whatever the failure", async () => {
+  const cases = [
+    { why: "the exchange answer is lost after GitHub issued the token", set: () => { M.app.dropAfterIssue = true; } },
+    { why: "the exchange answers 5xx after GitHub issued the token", set: () => { M.app.issue5xx = true; } },
+    { why: "the watcher was killed between issue and revoke", pre: (w) => fs.writeFileSync(path.join(w, "app-token-pending"), `${Math.floor(Date.now() / 1000) + 3900}\n`) },
+    { why: "a corrupt pending record", pre: (w) => fs.writeFileSync(path.join(w, "app-token-pending"), "x\n") },
+  ];
+  for (const c of cases) {
+    reset(); M.green = true;
+    const sha = crypto.randomBytes(20).toString("hex");
+    M.prs = [prObj(385, sha)];
+    const { d } = appDir();
+    const w = path.join(d, "watch");
+    const ran = path.join(d, "verdicts", "ran");
+    const runner = path.join(d, "r.sh");
+    fs.writeFileSync(runner, `#!/usr/bin/env bash\numask 022\ntouch "${ran}"\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"\n`, { mode: 0o755 });
+    try {
+      fs.mkdirSync(w, { recursive: true, mode: 0o700 });
+      if (c.pre) c.pre(w);
+      if (c.set) c.set();
+      const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+      assert.equal(r.code, 0, `${c.why}: ${r.out}`);
+      assert.ok(!fs.existsSync(ran), `${c.why}: the runner never ran: ${r.out}`);
+      assert.match(r.out, /an App token may still be live; review left for a later tick/, c.why);
+      assert.ok(fs.existsSync(path.join(w, "app-token-pending")) || fs.existsSync(path.join(w, "app-token-live-until")), `${c.why}: a live record remains`);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  }
+  // An earlier pending record is folded into the live record before the next mint overwrites it, so a confirmed
+  // revoke of the new token never clears the old one: a stored verdict is published, and the reviewer still waits.
+  reset(); M.green = true;
+  const sha = crypto.randomBytes(20).toString("hex");
+  M.prs = [prObj(387, sha)];
+  const { d } = appDir();
+  const w = path.join(d, "watch");
+  try {
+    fs.mkdirSync(w, { recursive: true, mode: 0o700 });
+    const old = Math.floor(Date.now() / 1000) + 3000;
+    fs.writeFileSync(path.join(w, "app-token-pending"), `${old}\n`);
+    fs.writeFileSync(path.join(d, "verdicts", `${sha}.json`), '{"verdict":"PASS","summary":"ok","findings":[]}');
+    const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: "/bin/false" });
+    assert.ok(fs.existsSync(path.join(w, `${sha}.published`)), r.out);
+    assert.equal(M.app.revoked, 1, "the new token's revoke was confirmed");
+    assert.ok(!fs.existsSync(path.join(w, "app-token-pending")), "the new token's record is cleared");
+    assert.equal(rec(w, "app-token-live-until"), old, "the earlier token's record survives, folded");
+    // A corrupt live record stays live even when a stale (expired) pending record is folded over it.
+    fs.writeFileSync(path.join(w, "app-token-live-until"), "garbage\n");
+    fs.writeFileSync(path.join(w, "app-token-pending"), `${Math.floor(Date.now() / 1000) - 10}\n`);
+    const sha3 = crypto.randomBytes(20).toString("hex");
+    fs.writeFileSync(path.join(d, "verdicts", `${sha3}.json`), '{"verdict":"PASS","summary":"ok","findings":[]}');
+    reset(); M.green = true; M.prs = [prObj(387, sha3)];
+    const r5 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: "/bin/false" });
+    assert.ok(fs.existsSync(path.join(w, `${sha3}.published`)), r5.out);
+    assert.ok(rec(w, "app-token-live-until") > Date.now() / 1000 + 3600, "the corrupt record is kept live, never replaced by an expired one");
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test("AT23 (Codex PR305-r3, rule 9): no token is requested unless its pending record is written first; a 4xx clears it", async () => {
+  reset(); M.green = true;
+  const sha = crypto.randomBytes(20).toString("hex");
+  M.prs = [prObj(386, sha)];
+  const { d, runner } = appDir();
+  const w = path.join(d, "watch");
+  try {
+    fs.mkdirSync(path.join(w, "app-token-pending.new"), { recursive: true });   // the write-ahead record cannot be written
+    const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.equal(r.code, 0, r.out);
+    assert.equal(M.app.tokenReqs.length, 0, `no exchange without the write-ahead record: ${r.out}`);
+    assert.match(r.out, /cannot write the pending token record; not minting/);
+    assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 0);
+    fs.rmSync(path.join(w, "app-token-pending.new"), { recursive: true });
+    // A complete 4xx answer proves no token was issued: the record is cleared and nothing is held back.
+    const pendingAt = path.join(w, "app-token-pending");
+    reset(); M.green = true; M.prs = [prObj(386, sha)]; M.app.refuseToken = true; M.app.pendingAt = pendingAt; M.app.pendingSeen = [];
+    await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.ok(M.app.tokenReqs.length >= 1, "the exchange was attempted");
+    assert.ok(M.app.pendingSeen.length >= 1 && M.app.pendingSeen.every(Boolean), "the pending record was on disk when the exchange arrived");
+    assert.ok(!fs.existsSync(pendingAt), "a refused exchange leaves no pending record");
+    // A normal mint and confirmed revoke leave no record either; the record was written ahead of every exchange.
+    reset(); M.green = true; M.prs = [prObj(386, sha)]; M.app.pendingAt = pendingAt; M.app.pendingSeen = [];
+    const r3 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.ok(M.app.pendingSeen.length >= 1 && M.app.pendingSeen.every(Boolean), `written ahead: ${r3.out}`);
+    assert.ok(fs.existsSync(path.join(w, `${sha}.published`)), r3.out);
+    assert.ok(!fs.existsSync(path.join(w, "app-token-pending")) && !fs.existsSync(path.join(w, "app-token-live-until")), r3.out);
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
 });

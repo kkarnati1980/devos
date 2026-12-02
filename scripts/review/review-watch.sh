@@ -120,7 +120,9 @@ gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an erro
   local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}' -X "$method" -H @"${GH_AUTH:-$TMP/auth}"
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
+  GH_LAST_CODE=""   # rule 9: the HTTP status of the last request, empty when no complete response arrived
   code="$(curl "${args[@]}" "$API$path")" || { log "curl failed: $method $path"; return 1; }
+  [[ "$code" =~ ^[0-9]{3}$ ]] && GH_LAST_CODE="$code"
   [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; return 1; }
   cat "$TMP/resp"
 }
@@ -219,30 +221,55 @@ APP_HDR_SUM=""
 # minutes are kept). No review runs until that time has passed, on this tick or any later one.
 APP_LIVE_FILE="$STATE/app-token-live-until"
 app_unrevoked() { local t; t="$(( $(date +%s) + 3900 ))"; printf '%s\n' "$t" > "$APP_LIVE_FILE.new" && mv -f -- "$APP_LIVE_FILE.new" "$APP_LIVE_FILE" || { log "App mode: cannot record a live token; stopping the tick"; exit 1; }; }
-app_token_live() {  # -> 0 while a recorded token may still be valid (an unreadable record counts as live)
+# Rule 9 (Codex PR305-r3): the record is written AHEAD of the token exchange, not after a detected failure. Before
+# the POST that can issue a token, $STATE/app-token-pending gets that token's expiry (now + 65 minutes); it is
+# removed only after GitHub has confirmed the revoke (DELETE /installation/token returned 2xx) and the header file
+# is gone. So any token whose revoke was not confirmed (an exchange that timed out after GitHub issued it, a crash
+# or kill between issue and revoke, a failed revoke, a failed write of any record) leaves a live record behind. If
+# the pending record cannot be written, no exchange is attempted. A pending record from an earlier attempt is
+# folded into app-token-live-until (the later expiry wins) before it is overwritten, so it is never lost.
+APP_PEND_FILE="$STATE/app-token-pending"
+rec_live() {  # file -> 0 while the expiry it records is in the future; a file that exists but is unreadable or malformed counts as live
   local t
-  [[ -e "$APP_LIVE_FILE" ]] || return 1
-  t="$(head -c 20 -- "$APP_LIVE_FILE" 2>/dev/null | tr -d '\n')"
+  [[ -e "$1" || -L "$1" ]] || return 1
+  t="$(head -c 20 -- "$1" 2>/dev/null | tr -d '\n')"
   [[ "$t" =~ ^[0-9]{1,12}$ ]] || return 0
   (( $(date +%s) < t ))
 }
+app_token_live() { rec_live "$APP_LIVE_FILE" || rec_live "$APP_PEND_FILE"; }   # -> 0 while a token may still be valid
+app_pending_begin() {  # -> 0 once the write-ahead record for the token about to be issued is durable; 1: do not mint
+  local old cur
+  if [[ -e "$APP_PEND_FILE" || -L "$APP_PEND_FILE" ]]; then
+    old="$(head -c 20 -- "$APP_PEND_FILE" 2>/dev/null | tr -d '\n')"; [[ "$old" =~ ^[0-9]{1,12}$ ]] || old="$(( $(date +%s) + 3900 ))"
+    cur="$(head -c 20 -- "$APP_LIVE_FILE" 2>/dev/null | tr -d '\n')"; [[ "$cur" =~ ^[0-9]{1,12}$ ]] || { [[ -e "$APP_LIVE_FILE" || -L "$APP_LIVE_FILE" ]] && cur="$(( $(date +%s) + 3900 ))" || cur=0; }   # a corrupt record stays live
+    (( old > cur )) || old="$cur"
+    { printf '%s\n' "$old" > "$APP_LIVE_FILE.new" && mv -f -- "$APP_LIVE_FILE.new" "$APP_LIVE_FILE"; } 2>/dev/null || { log "App mode: cannot fold an earlier pending token record; not minting"; return 1; }
+  fi
+  { printf '%s\n' "$(( $(date +%s) + 3900 ))" > "$APP_PEND_FILE.new" && mv -f -- "$APP_PEND_FILE.new" "$APP_PEND_FILE"; } 2>/dev/null || { log "App mode: cannot write the pending token record; not minting"; return 1; }
+}
 app_hdr_ok() { [[ -n "$APP_HDR_SUM" && -f "$TMP/appauth" ]] && [[ "$(sha256sum < "$TMP/appauth" | cut -d' ' -f1)" == "$APP_HDR_SUM" ]]; }
+app_iso_ok() { if [[ -z "$ISO_OK" ]]; then if reviewer_isolated; then ISO_OK=1; else ISO_OK=0; fi; fi; [[ "$ISO_OK" == 1 ]]; }  # cached per tick
 ISO_OK=""   # Codex PR305-r2: the probe's result for this tick, so no App token is ever minted while isolation is broken
 app_token() {  # -> 0 with a fresh, valid $TMP/appauth; 1 (logged) when the App is misconfigured, GitHub refuses or a write fails
   # Codex PR305-r1: a token is minted for each status post and dropped (revoked, deleted) right after it, so no token
   # exists while the review runner runs. A failed mint marks the tick: no further mint is tried until the next tick.
   if [[ -e "$TMP/appmint-failed" ]]; then return 1; fi
-  if [[ -z "$ISO_OK" ]]; then if reviewer_isolated; then ISO_OK=1; else ISO_OK=0; fi; fi
-  [[ "$ISO_OK" == 1 ]] || { : > "$TMP/appmint-failed"; return 1; }
+  app_iso_ok || { : > "$TMP/appmint-failed"; return 1; }
   : > "$TMP/appmint-failed" || { log "App mode: cannot write the attempt marker"; return 1; }
   app_mint || { APP_HDR_SUM=""; rm -f "$TMP/appauth" "$TMP/appauth.new" "$TMP/jwtauth"; return 1; }
   app_hdr_ok || { app_unrevoked; APP_HDR_SUM=""; rm -f "$TMP/appauth"; log "App mode: the installation token header is not well formed"; return 1; }
   rm -f "$TMP/appmint-failed"
 }
 app_drop() {  # revoke the installation token (best effort; it would expire within the hour) and delete its header
-  if app_hdr_ok; then GH_AUTH="$TMP/appauth" gh_api DELETE "/installation/token" >/dev/null || { app_unrevoked; log "App mode: could not revoke the installation token; no review this tick"; }; fi
+  local revoked=0
+  if app_hdr_ok; then
+    if GH_AUTH="$TMP/appauth" gh_api DELETE "/installation/token" >/dev/null; then revoked=1
+    else app_unrevoked; log "App mode: could not revoke the installation token; no review until it expires"; fi
+  fi
   rm -f "$TMP/appauth" "$TMP/resp"; APP_HDR_SUM=""
-  [[ ! -e "$TMP/appauth" ]]
+  [[ ! -e "$TMP/appauth" ]] || return 1
+  # Rule 9: only a confirmed revoke, with the header gone, clears the write-ahead record.
+  if (( revoked )); then rm -f -- "$APP_PEND_FILE" || { log "App mode: cannot clear the pending token record; stopping the tick"; exit 1; }; fi
 }
 # Rule 8 (Codex PR305-r1): the review runner (Codex reads untrusted PR content) must not be able to read or reach the
 # App's credentials, the watcher's state or its code. A mount namespace alone is not enough: a root runner keeps
@@ -307,7 +334,17 @@ app_mint() {
   # itself (a string of 20 to 4096 visible ASCII characters, no space or control character; rule 6 assumes no
   # other format) and writes the header line; `tee` stores that exact byte stream and `sha256sum` fingerprints the
   # same stream (rule 5). No regex anchors are used, because Oniguruma's `^`/`$` also match at a newline.
-  ( umask 077; GH_AUTH="$TMP/jwtauth" gh_api POST "/app/installations/$inst/access_tokens" "$TMP/tokreq.json" > "$TMP/tokresp" ) || { rm -f "$TMP/jwtauth" "$TMP/tokresp" "$TMP/resp"; log "App mode: no installation token (check the App's 'Commit statuses: Read and write' permission)"; return 1; }
+  app_pending_begin || { rm -f "$TMP/jwtauth"; return 1; }   # rule 9: write-ahead, before any token can exist
+  # Not in a subshell, so GH_LAST_CODE survives: only a complete 4xx answer proves GitHub issued no token (rule 9).
+  local om rc=0; om="$(umask)"; umask 077
+  GH_AUTH="$TMP/jwtauth" gh_api POST "/app/installations/$inst/access_tokens" "$TMP/tokreq.json" > "$TMP/tokresp" || rc=$?
+  umask "$om"
+  if (( rc != 0 )); then
+    rm -f "$TMP/jwtauth" "$TMP/tokresp" "$TMP/resp"
+    if [[ "$GH_LAST_CODE" =~ ^4[0-9][0-9]$ ]]; then rm -f -- "$APP_PEND_FILE" || { log "App mode: cannot clear the pending token record; stopping the tick"; exit 1; }
+    else log "App mode: the token exchange ended without a clear answer; a token may have been issued, so no review until it expires"; fi
+    log "App mode: no installation token (check the App's 'Commit statuses: Read and write' permission)"; return 1
+  fi
   rm -f "$TMP/jwtauth" "$TMP/resp"
   APP_HDR_SUM="$(set -o pipefail; umask 077; jq -n -j '[inputs] | if length != 1 then error("not one JSON text") else .[0].token end | if type == "string" and length >= 20 and length <= 4096 and (explode | all(. >= 33 and . <= 126)) then "Authorization: Bearer \(.)\n" else error("unsafe token") end' "$TMP/tokresp" 2>/dev/null | tee "$TMP/appauth.new" | sha256sum | cut -d' ' -f1)" || APP_HDR_SUM=""
   rm -f "$TMP/tokresp"
@@ -359,6 +396,9 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
 publish() {  # pr sha -> 0 when comment and final status are both posted (retried on later ticks otherwise)
   local pr="$1" sha="$2" st desc
   [[ -s "$STATE/$sha.msg" && -s "$STATE/$sha.state" ]] || { log "PR #$pr ${sha:0:7}: nothing to publish"; return 1; }
+  # Codex PR305-r3, behaviour 12: in App mode nothing is published (no comment, no status) while reviewer isolation
+  # is not proven this tick. Every path that publishes (a stored verdict, a retry, the drain) comes through here.
+  if (( APP_MODE )) && ! app_iso_ok; then log "PR #$pr ${sha:0:7}: App mode without working reviewer isolation; publication left for a later tick"; return 1; fi
   local seen=1
   if [[ ! -e "$STATE/$sha.commented" && -e "$STATE/$sha.comment-tried" ]]; then
     set +e; already_commented "$pr" "$sha"; seen=$?; set -e
