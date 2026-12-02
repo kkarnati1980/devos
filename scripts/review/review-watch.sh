@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # DevOS — review watcher: run the Codex review automatically on each new PR head (DEVOS-60)
-# Version: 1.6.0
+# Version: 1.7.0
+# v1.7.0 (DEVOS-276, GI-3c): App mode. When github-review.env also holds GITHUB_APP_ID and GITHUB_APP_KEY (a mode-600
+#   PEM), every `codex-review` status is posted with a short-lived installation token of that GitHub App (an RS256
+#   JWT signed with openssl, swapped for a token scoped to this repo and statuses: write), so the `main` ruleset can
+#   pin `codex-review` to the App and GitHub refuses one posted by anyone else. Reads, comments, the heartbeat and
+#   the ci-gate re-run keep the personal token. A configured but broken App fails closed: the status is not posted
+#   (publication is retried on later ticks) and is never posted with the personal token instead.
 # v1.6.0 (DEVOS-195): a head whose only red runs are the floor-guard and ci-gate workflows (matched by file path,
 #   conclusion failure, floor-guard among them) is reviewed, so Codex can write FLOOR-GUARD KEEP lines. After a
 #   PASS with a KEEP line on such a head, the failed ci-gate run is re-run once (token needs Actions: write;
@@ -57,6 +63,8 @@
 # Token:  /root/.devos/github-review.env (600), GITHUB_REVIEW_TOKEN=..., fine-grained, devos repo only:
 #         Pull requests RW, Commit statuses RW, Actions R, Contents R, Metadata R. Read with sed, never sourced,
 #         passed to curl via a 600 header file, never printed.
+#         App mode (v1.7.0): GITHUB_APP_ID=<digits>, GITHUB_APP_KEY=/root/.devos/github-app.pem (600) and optionally
+#         GITHUB_APP_INSTALLATION_ID=<digits> in the same file; `codex-review` is then posted by the App.
 set -euo pipefail
 
 REPO="kkarnati1980/devos"
@@ -88,9 +96,12 @@ flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
 TMP="$(mktemp -d)"; chmod 700 "$TMP"; trap 'rm -rf "$TMP"' EXIT
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
 ( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVF" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
-gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error
+# v1.7.0 (DEVOS-276): App mode settings, read by name like the token; never sourced, never printed.
+envval() { sed -n "s/^$1=//p" "$ENVF" | head -n1 | tr -d '\r\n'; }
+APP_ID="$(envval GITHUB_APP_ID)"; APP_KEY="$(envval GITHUB_APP_KEY)"; APP_INST="$(envval GITHUB_APP_INSTALLATION_ID)"
+gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error. GH_AUTH: header file (default: token)
   local method="$1" path="$2" body="${3:-}" code
-  local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}' -X "$method" -H @"$TMP/auth"
+  local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}' -X "$method" -H @"${GH_AUTH:-$TMP/auth}"
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
   code="$(curl "${args[@]}" "$API$path")" || { log "curl failed: $method $path"; return 1; }
@@ -175,9 +186,45 @@ rerun_cigate() {  # sha
   fi
 }
 
+# v1.7.0 (DEVOS-276, GI-3c): the App's installation token, minted at most once per tick into $TMP/appauth (mode 600).
+# GitHub App auth: a JWT (RS256, iss = App id, iat 60 s back for clock drift, exp 9 min ahead; GitHub allows 10)
+# signed with the App's private key, then POST /app/installations/<id>/access_tokens, narrowed to this repo and
+# statuses: write. The JWT and the token only ever live in mode-600 files under the mode-700 $TMP.
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+app_token() {  # -> 0 with $TMP/appauth written; 1 (logged) when the App is misconfigured or GitHub refuses
+  [[ -s "$TMP/appauth" ]] && return 0
+  [[ "$APP_ID" =~ ^[1-9][0-9]{0,11}$ ]] || { log "App mode: GITHUB_APP_ID is not a number"; return 1; }
+  [[ "$APP_KEY" =~ ^/[A-Za-z0-9._/-]+$ && "$APP_KEY" != *..* && -f "$APP_KEY" && -r "$APP_KEY" ]] || { log "App mode: GITHUB_APP_KEY is not a readable file path"; return 1; }
+  [[ "$(stat -c %a "$APP_KEY")" == 600 ]] || { log "App mode: the App key file must have mode 600"; return 1; }
+  [[ -z "$APP_INST" || "$APP_INST" =~ ^[1-9][0-9]{0,15}$ ]] || { log "App mode: GITHUB_APP_INSTALLATION_ID is not a number"; return 1; }
+  local now hdr pl sig inst tok repo_name="${REPO#*/}"
+  now="$(date +%s)"
+  hdr="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)"
+  pl="$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' "$((now - 60))" "$((now + 540))" "$APP_ID" | b64url)"
+  sig="$(printf '%s.%s' "$hdr" "$pl" | openssl dgst -sha256 -binary -sign "$APP_KEY" 2>/dev/null | b64url)"
+  [[ -n "$sig" ]] || { log "App mode: cannot sign the JWT with the App key"; return 1; }
+  ( umask 077; printf 'Authorization: Bearer %s.%s.%s\n' "$hdr" "$pl" "$sig" > "$TMP/jwtauth" )
+  inst="$APP_INST"
+  if [[ -z "$inst" ]]; then
+    inst="$(GH_AUTH="$TMP/jwtauth" gh_api GET "/repos/$REPO/installation" | jq -r '.id // empty')" || { rm -f "$TMP/jwtauth"; log "App mode: the App is not installed on $REPO (or the JWT was refused)"; return 1; }
+    [[ "$inst" =~ ^[1-9][0-9]{0,15}$ ]] || { rm -f "$TMP/jwtauth"; log "App mode: bad installation id"; return 1; }
+  fi
+  jq -n --arg r "$repo_name" '{repositories: [$r], permissions: {statuses: "write"}}' > "$TMP/tokreq.json"
+  tok="$(GH_AUTH="$TMP/jwtauth" gh_api POST "/app/installations/$inst/access_tokens" "$TMP/tokreq.json" | jq -r '.token // empty')" || tok=""
+  rm -f "$TMP/jwtauth" "$TMP/resp"
+  [[ "$tok" =~ ^ghs_[A-Za-z0-9_]{20,}$ ]] || { log "App mode: no installation token (check the App's 'Commit statuses: Read and write' permission)"; return 1; }
+  ( umask 077; printf 'Authorization: Bearer %s\n' "$tok" > "$TMP/appauth" ); tok=""
+}
+
 set_status() {  # sha state description
   jq -n --arg s "$2" --arg d "${3:0:140}" '{state: $s, context: "codex-review", description: $d}' > "$TMP/status.json"
-  gh_api POST "/repos/$REPO/statuses/$1" "$TMP/status.json" >/dev/null
+  if [[ -n "$APP_ID$APP_KEY" ]]; then
+    # GI-3c: in App mode `codex-review` is only ever posted by the App, never with the personal token as a fallback.
+    app_token || { log "codex-review status not posted: App mode is set but no App token"; return 1; }
+    GH_AUTH="$TMP/appauth" gh_api POST "/repos/$REPO/statuses/$1" "$TMP/status.json" >/dev/null
+  else
+    gh_api POST "/repos/$REPO/statuses/$1" "$TMP/status.json" >/dev/null
+  fi
 }
 
 comment() {  # pr markdown-file

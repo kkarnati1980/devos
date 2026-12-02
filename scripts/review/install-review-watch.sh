@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # DevOS — install the review watcher on the DevOS server (DEVOS-60)
-# Version: 1.1.1
+# Version: 1.2.0
+# v1.2.0 (DEVOS-276, GI-3c): APP_ID=<digits> APP_KEY_FILE=<downloaded .pem> switches the watcher to App mode: the key
+#   is checked, moved to /root/.devos/github-app.pem (600; the download is shredded), GITHUB_APP_ID/GITHUB_APP_KEY
+#   go into github-review.env, and a JWT probe proves the App is installed on the repo and names its bot login.
 # v1.1.1 (DEVOS-172): RETRY_FAILED=1 also clears the watcher's retry counters (fails, retry_at).
 # v1.1.0: RETRY_FAILED=1 also clears the v1.1.0 per-SHA publication state (msg, state, commented, statused,
 # published, label) of SHAs whose review could not run.
@@ -12,7 +15,7 @@
 # missing permission; Checks: Read added to the required list.
 # Run as root from a checkout of this repo (interactive only for the first-time hidden token prompt):
 #   ssh -t root@devos 'cd /root/devos-review && bash scripts/review/install-review-watch.sh'
-# ROTATE_TOKEN=1 re-prompts. INTERVAL=3min sets the timer period.
+# ROTATE_TOKEN=1 re-prompts. INTERVAL=3min sets the timer period. APP_ID=... APP_KEY_FILE=... sets up App mode.
 # Installs: /root/.devos/bin/{review-commit.sh,review-watch.sh}, /root/.devos/github-review.env (600),
 #           systemd devos-review-watch.service + .timer. Prints evidence; changes nothing else.
 set -euo pipefail
@@ -40,7 +43,9 @@ if [[ ! -s "$ENVF" || "${ROTATE_TOKEN:-0}" == 1 ]]; then
   echo "  Pull requests: Read and write · Commit statuses: Read and write · Actions: Read · Contents: Read · Metadata: Read"
   read -rsp "  Paste the token (input hidden), then Enter: " T; echo
   [[ "$T" =~ ^(github_pat_|ghp_)[A-Za-z0-9_]{20,}$ ]] || { unset T; fail "that does not look like a GitHub token"; }
-  ( umask 077; printf 'GITHUB_REVIEW_TOKEN=%s\n' "$T" > "$ENVF" ); unset T
+  # v1.2.0: App lines already in the file are kept when the token is rotated.
+  ( umask 077; { printf 'GITHUB_REVIEW_TOKEN=%s\n' "$T"; grep -E '^GITHUB_APP_(ID|KEY|INSTALLATION_ID)=' "$ENVF" 2>/dev/null || true; } > "$ENVF.new" )
+  mv "$ENVF.new" "$ENVF"; unset T
 fi
 chmod 600 "$ENVF"
 TMP="$(mktemp -d)"; chmod 700 "$TMP"; trap 'rm -rf "$TMP"' EXIT
@@ -59,6 +64,36 @@ probe "/commits/$head/statuses" "Commit statuses: Read and write"
 pass "token can read PRs ($n open), commits, workflow runs and statuses; file mode $(stat -c %a "$ENVF")"
 echo "  (write access to comments and statuses is proven by the first real review, AT8)"
 
+echo "==> 2b/4 GitHub App for codex-review (DEVOS-276)"
+APPKEY="$DIR/github-app.pem"
+if [[ -n "${APP_ID:-}${APP_KEY_FILE:-}" ]]; then
+  [[ "${APP_ID:-}" =~ ^[1-9][0-9]{0,11}$ ]] || fail "APP_ID must be the App ID number from the App's settings page"
+  [[ -f "${APP_KEY_FILE:-}" ]] || fail "APP_KEY_FILE must be the path of the downloaded .pem file"
+  openssl pkey -in "$APP_KEY_FILE" -noout 2>/dev/null || fail "that file is not a private key (download it again from the App's settings page)"
+  install -m 600 "$APP_KEY_FILE" "$APPKEY"
+  if [[ "$(realpath "$APP_KEY_FILE")" != "$(realpath "$APPKEY")" ]]; then shred -u "$APP_KEY_FILE" 2>/dev/null || rm -f "$APP_KEY_FILE"; fi
+  ( umask 077; grep -v -E '^GITHUB_APP_(ID|KEY|INSTALLATION_ID)=' "$ENVF" > "$ENVF.new" || true
+    printf 'GITHUB_APP_ID=%s\nGITHUB_APP_KEY=%s\n' "$APP_ID" "$APPKEY" >> "$ENVF.new" ); mv "$ENVF.new" "$ENVF"; chmod 600 "$ENVF"
+  pass "App key stored as $APPKEY (mode $(stat -c %a "$APPKEY")); the downloaded copy is removed"
+fi
+AID="$(sed -n 's/^GITHUB_APP_ID=//p' "$ENVF" | head -n1 | tr -d '\r\n')"
+if [[ -n "$AID" ]]; then
+  b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+  now="$(date +%s)"
+  jwt="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url).$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' "$((now - 60))" "$((now + 540))" "$AID" | b64url)"
+  jwt="$jwt.$(printf '%s' "$jwt" | openssl dgst -sha256 -binary -sign "$APPKEY" | b64url)"
+  ( umask 077; printf 'Authorization: Bearer %s\n' "$jwt" > "$TMP/jwt" ); jwt=""
+  c="$(curl -sS --max-time 30 -o "$TMP/app" -w '%{http_code}' -H @"$TMP/jwt" -H 'Accept: application/vnd.github+json' https://api.github.com/app)"
+  [[ "$c" == 200 ]] || fail "GitHub refused the App key (HTTP $c): check the App ID and download a new private key"
+  slug="$(jq -r '.slug // empty' "$TMP/app")"
+  c="$(curl -sS --max-time 30 -o "$TMP/inst" -w '%{http_code}' -H @"$TMP/jwt" -H 'Accept: application/vnd.github+json' https://api.github.com/repos/kkarnati1980/devos/installation)"
+  rm -f "$TMP/jwt"
+  [[ "$c" == 200 ]] || fail "the App is not installed on kkarnati1980/devos (HTTP $c): open the App's page, Install App, choose devos"
+  [[ "$(jq -r '.permissions.statuses // empty' "$TMP/inst")" == write ]] || fail "the App needs 'Commit statuses: Read and write' (App settings, Permissions)"
+  pass "App mode on: codex-review is posted by ${slug}[bot] (send Claude this name)"
+else
+  echo "  App mode off: codex-review is posted with the personal token"
+fi
 if [[ "${RETRY_FAILED:-0}" == 1 ]]; then
   for f in "$DIR"/watch/*.done "$DIR"/watch/*.msg "$DIR"/watch/*.fails; do
     [[ -e "$f" ]] || continue

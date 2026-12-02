@@ -6,6 +6,7 @@ import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 
 const ROOT = path.resolve(import.meta.dirname, "../..");
 const WATCH = path.join(ROOT, "scripts/review/review-watch.sh");
@@ -15,7 +16,19 @@ const PR_SHA = "d".repeat(40);
 
 let srv, port, dir;
 let M;
-const reset = () => (M = { statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null });
+// DEVOS-276 (AT23): a GitHub App whose JWTs the mock verifies, and the installation token it issues.
+const APP = { id: "424242", inst: 9001, keys: crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }) };
+const APP_TOKEN = "ghs_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6";
+const b64u = (b) => Buffer.from(b).toString("base64url");
+function jwtOk(auth) {  // RS256 signature, iss = App id, lifetime at most 10 minutes (GitHub's limit)
+  const m = /^Bearer ([\w-]+)\.([\w-]+)\.([\w-]+)$/.exec(auth || "");
+  if (!m) return false;
+  const hdr = JSON.parse(Buffer.from(m[1], "base64url")), pl = JSON.parse(Buffer.from(m[2], "base64url"));
+  const sigOk = crypto.verify("RSA-SHA256", Buffer.from(`${m[1]}.${m[2]}`), APP.keys.publicKey, Buffer.from(m[3], "base64url"));
+  const now = Date.now() / 1000;
+  return sigOk && hdr.alg === "RS256" && pl.iss === APP.id && pl.iat <= now && pl.exp > now && pl.exp - pl.iat <= 600;
+}
+const reset = () => (M = { app: { installed: true, refuseToken: false, tokenReqs: [], jwtCalls: 0 }, statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null });
 
 before(async () => {
   reset();
@@ -25,8 +38,22 @@ before(async () => {
     req.on("end", () => {
       const url = new URL(req.url, "http://x");
       const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
-      if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { message: "bad credentials" });
       const p = url.pathname;
+      // DEVOS-276: App endpoints take only a valid JWT; the installation token is good only for posting statuses.
+      if (p === "/repos/kkarnati1980/devos/installation" || p.startsWith("/app/")) {
+        if (!jwtOk(req.headers.authorization)) return send(401, { message: "bad JWT" });
+        M.app.jwtCalls++;
+        if (p === "/repos/kkarnati1980/devos/installation") return M.app.installed ? send(200, { id: APP.inst }) : send(404, {});
+        const at = p.match(/^\/app\/installations\/(\d+)\/access_tokens$/);
+        if (at && req.method === "POST" && Number(at[1]) === APP.inst) {
+          M.app.tokenReqs.push(JSON.parse(body || "{}"));
+          return M.app.refuseToken ? send(422, {}) : send(201, { token: APP_TOKEN });
+        }
+        return send(404, {});
+      }
+      const byApp = req.headers.authorization === `Bearer ${APP_TOKEN}`;
+      if (byApp && !(req.method === "POST" && /^\/repos\/kkarnati1980\/devos\/statuses\//.test(p))) return send(403, { message: "installation token scoped to statuses" });
+      if (!byApp && req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { message: "bad credentials" });
       if (p === "/repos/kkarnati1980/devos/pulls") return send(200, M.prs);
       if (p === "/repos/kkarnati1980/devos/commits/main" && M.hangMain) return; // never answers
       if (p === "/repos/kkarnati1980/devos/commits/main") return M.failMain ? send(502, {}) : send(200, { sha: MAIN });
@@ -66,7 +93,7 @@ before(async () => {
       const st = p.match(/^\/repos\/kkarnati1980\/devos\/statuses\/([0-9a-f]{40})$/);
       if (st && req.method === "POST") {
         if (M.failStatus) return send(500, {});
-        M.statuses.push({ sha: st[1], ...JSON.parse(body) });
+        M.statuses.push({ sha: st[1], by: byApp ? "app" : "user", ...JSON.parse(body) });
         return send(201, {});
       }
       send(404, {});
@@ -592,4 +619,111 @@ test("AT22: a PASS with FLOOR-GUARD KEEP re-runs the failed ci-gate run once; a 
   await tick([], { REVIEW_RUNNER: keep });
   await tick([], { REVIEW_RUNNER: keep });
   assert.deepEqual(M.reruns, []);
+});
+
+// DEVOS-276 (GI-3c): App mode. `codex-review` is posted only by the App's installation token, so the `main`
+// ruleset can pin it to the App; nothing else changes identity, and a broken App never falls back to the token.
+function appDir(extra = "") {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "rwa-"));
+  const key = path.join(d, "github-app.pem");
+  fs.writeFileSync(key, APP.keys.privateKey.export({ type: "pkcs1", format: "pem" }), { mode: 0o600 });
+  fs.writeFileSync(path.join(d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=${APP.id}\nGITHUB_APP_KEY=${key}\n${extra}`, { mode: 0o600 });
+  fs.mkdirSync(path.join(d, "verdicts"), { recursive: true });
+  const runner = path.join(d, "runner.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"\n`, { mode: 0o755 });
+  return { d, key, runner };
+}
+const prObj = (n, s) => ({ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/review-watch.md" });
+
+test("AT23: in App mode every codex-review status is posted by the App; comments and the heartbeat keep the token", async () => {
+  reset(); M.green = true;
+  const sha = "7a".repeat(20);
+  M.prs = [prObj(301, sha)];
+  const { d, runner } = appDir();
+  try {
+    const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.equal(r.code, 0, r.out);
+    const cr = M.statuses.filter((x) => x.context === "codex-review");
+    assert.ok(cr.length >= 2, "pending, then the verdict");
+    assert.ok(cr.every((x) => x.by === "app"), "never posted with the personal token in App mode");
+    assert.equal(cr.at(-1).state, "success");
+    assert.equal(cr.at(-1).description, "Codex PASS (PR301-r1)");
+    assert.equal(M.comments.length, 1, "the verdict comment is still posted (by the token's account)");
+    assert.ok(beats().every((x) => x.by === "user"), "the heartbeat keeps the token");
+    assert.equal(M.app.tokenReqs.length, 1, "one installation token per tick, reused for every status");
+    assert.deepEqual(M.app.tokenReqs[0], { repositories: ["devos"], permissions: { statuses: "write" } }, "least privilege");
+    assert.ok(!r.out.includes(TOKEN) && !r.out.includes(APP_TOKEN), "no token in output");
+    const left = fs.readdirSync(d, { recursive: true }).map(String);
+    for (const f of left) {
+      const fp = path.join(d, f);
+      if (fs.statSync(fp).isFile()) assert.ok(!fs.readFileSync(fp, "utf8").includes(APP_TOKEN), `installation token written to ${f}`);
+    }
+    // A known installation id skips the lookup.
+    reset(); M.green = true; M.prs = [prObj(302, "7b".repeat(20))];
+    fs.appendFileSync(path.join(d, "github-review.env"), `GITHUB_APP_INSTALLATION_ID=${APP.inst}\n`);
+    const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.equal(r2.code, 0, r2.out);
+    assert.equal(M.app.jwtCalls, 1, "only the token exchange, no installation lookup");
+    assert.ok(M.statuses.filter((x) => x.context === "codex-review").every((x) => x.by === "app"));
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test("AT23: a broken App fails closed: no codex-review status by anyone, publication retried, then posted once fixed", async () => {
+  const cases = [
+    { why: "not installed", set: () => { M.app.installed = false; } },
+    { why: "token refused", set: () => { M.app.refuseToken = true; } },
+    { why: "key file mode 644", file: (k) => fs.chmodSync(k, 0o644) },
+    { why: "key file missing", file: (k) => fs.rmSync(k) },
+    { why: "wrong key", file: (k) => fs.writeFileSync(k, crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" }), { mode: 0o600 }) },
+    { why: "App id not a number", env: "GITHUB_APP_ID=abc\n" },
+  ];
+  for (const c of cases) {
+    reset(); M.green = true;
+    const sha = crypto.randomBytes(20).toString("hex");
+    M.prs = [prObj(310, sha)];
+    const { d, key, runner } = appDir();
+    try {
+      if (c.env) fs.writeFileSync(path.join(d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\n${c.env}GITHUB_APP_KEY=${key}\n`, { mode: 0o600 });
+      if (c.set) c.set();
+      if (c.file) c.file(key);
+      const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+      assert.equal(r.code, 0, `${c.why}: ${r.out}`);
+      assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 0, `${c.why}: no codex-review status at all`);
+      assert.match(r.out, /codex-review status not posted: App mode is set but no App token/, c.why);
+      assert.ok(fs.existsSync(path.join(d, "watch", `${sha}.msg`)) && !fs.existsSync(path.join(d, "watch", `${sha}.published`)), `${c.why}: left for a later tick`);
+      assert.ok(!r.out.includes(TOKEN), c.why);
+      if (c.set) {  // fixed on GitHub's side: the next tick posts the stored verdict, by the App, without a second review
+        reset(); M.green = true; M.prs = [prObj(310, sha)];
+        const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: "/bin/false" });
+        const cr = M.statuses.filter((x) => x.context === "codex-review");
+        assert.equal(cr.length, 1, `${c.why}: ${r2.out}`);
+        assert.equal(cr[0].by, "app");
+        assert.equal(cr[0].state, "success");
+        assert.ok(fs.existsSync(path.join(d, "watch", `${sha}.published`)));
+      }
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  }
+});
+
+test("AT23: without App settings the watcher is unchanged: codex-review is posted with the token and no App call is made", async () => {
+  reset(); M.green = true;
+  const sha = "7c".repeat(20);
+  M.prs = [prObj(320, sha)];
+  const runner = path.join(dir, "runner-at23.sh");
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const r = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r.code, 0, r.out);
+  const cr = M.statuses.filter((x) => x.context === "codex-review" && x.sha === sha);
+  assert.ok(cr.length >= 1 && cr.every((x) => x.by === "user"));
+  assert.equal(M.app.jwtCalls, 0);
+});
+
+test("AT23: the installer keeps App lines on a token rotation and never prints the key or a JWT", () => {
+  const src = fs.readFileSync(path.join(ROOT, "scripts/review/install-review-watch.sh"), "utf8");
+  assert.match(src, /grep -E '\^GITHUB_APP_\(ID\|KEY\|INSTALLATION_ID\)=' "\$ENVF" 2>\/dev\/null \|\| true; \} > "\$ENVF.new"/, "rotation keeps the App lines");
+  assert.match(src, /install -m 600 "\$APP_KEY_FILE" "\$APPKEY"/);
+  assert.match(src, /shred -u "\$APP_KEY_FILE"/);
+  assert.doesNotMatch(src, /echo "\$jwt"|printf '%s\\n' "\$jwt"|cat "\$APPKEY"|cat "\$TMP\/jwt"/, "the JWT and the key are never printed");
+  execFileSync("bash", ["-n", path.join(ROOT, "scripts/review/install-review-watch.sh")]);
 });
