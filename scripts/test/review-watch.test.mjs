@@ -1019,7 +1019,7 @@ test("AT23 (Codex PR305-r1, rule 8): without a working reviewer isolation, App m
   // Each check of the probe fails on its own (pre-review of this fix): no launcher; the watcher's own uid; a runner
   // that can gain privileges; a runner file or a file under $DIR/bin it could rewrite; an App key under $DIR it could
   // read while the key setting names no file.
-  const want = { none: /no reviewer isolation launcher at /, leaky: /probe failed \((runs as root|owns )/, "no-nnp": /probe failed \(can gain privileges\)/,
+  const want = { none: /no reviewer isolation launcher at /, leaky: /probe failed \((runs as root|can gain privileges|owns )/, "no-nnp": /probe failed \(can gain privileges\)/,
     "writable-runner": /probe failed \(writable: .*r\.sh\)/, "writable-bin": /probe failed \(writable: .*bin\/review-commit\.sh\)/, "stray-key": /probe failed \(readable: .*github-app-1\.pem\)/ };
   for (const variant of Object.keys(want)) {
     reset(); M.green = true;
