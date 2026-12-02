@@ -291,6 +291,14 @@ test("AT14 (DEVOS-197): suites the head_sha index has not listed are attributed 
   const v4 = evaluate(["secret-scan"], attributeRuns(failedRun, s4), owners);
   assert.equal(v4.state, "failure");
   assert.deepEqual(v4.failed, ["secret-scan=failure"]);
+  // Codex PR304-r2: a check run with no suite id is unresolved: it holds its name pending beside a green verified
+  // suite (with or without the index), and is never ignored.
+  for (const noSuite of [null, undefined]) {
+    const mixed = [cr(1, "secret-scan", 11, link(101)), cr(50, "secret-scan", noSuite, link(101))];
+    const s5 = await resolveMissingSuites("https://api.example", "o/r", sha, mixed, new Map(), "t", direct, async () => {});
+    assert.deepEqual(evaluate(["secret-scan"], attributeRuns(mixed, s5), owners).pending, ["secret-scan"]);
+    assert.deepEqual(evaluate(["secret-scan"], attributeRuns(mixed, new Map([["11", "security.yml"]])), owners).pending, ["secret-scan"]);
+  }
   // listRuns carries details_url so the run id can be read.
   const page = async () => ({ ok: true, status: 200, json: async () => ({ total_count: 1, check_runs: [{ id: 1, name: "a", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 11 }, details_url: link(101) }] }) });
   assert.equal((await listRuns("https://api.example", "o/r", sha, "t", page, async () => {}))[0].details, link(101));

@@ -260,7 +260,9 @@ export const UNRESOLVED = Symbol("unresolved-suite");
 
 /** Tag each check run with the workflow file of its PR workflow run, or null when its suite is not one. */
 export function attributeRuns(runs, prSuites) {
-  return runs.map((r) => ({ ...r, workflow: prSuites.get(String(r.suite)) ?? null }));
+  // Codex PR304-r2: a check run with no suite id has unknown ownership, so it is UNRESOLVED (its name stays pending),
+  // never ignored: it could be a second PR suite of an expected name (AT10).
+  return runs.map((r) => ({ ...r, workflow: r.suite == null ? UNRESOLVED : (prSuites.get(String(r.suite)) ?? null) }));
 }
 
 /** Poll until every expected check has finished, one fails, or the deadline passes. */
