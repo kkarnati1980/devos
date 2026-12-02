@@ -114,14 +114,14 @@ test("AT8: check runs are read page by page, only from GitHub Actions, with boun
   const mk = (id, name, slug = "github-actions") => ({ id, name, status: "completed", conclusion: "success", app: { slug } });
   const pages = { 1: Array.from({ length: 100 }, (_, i) => mk(i + 1, `j${i}`)), 2: [mk(101, "last"), mk(102, "secret-scan", "evil-app")] };
   const urls = [];
-  const ok = async (url) => { urls.push(url); const p = Number(new URL(url).searchParams.get("page")); return { ok: true, status: 200, json: async () => ({ total_count: 102, check_runs: pages[p] }) }; };
+  const ok = async (url) => { urls.push(url); const p = Number(new URL(url).searchParams.get("page")); return { ok: true, status: 200, text: async () => JSON.stringify(({ total_count: 102, check_runs: pages[p] })) }; };
   const runs = await listRuns("https://api.example", "o/r", "a".repeat(40), "t", ok, async () => {});
   assert.equal(runs.length, 101, "the other app's run is ignored");
   assert.ok(!runs.some((r) => r.name === "secret-scan"));
   assert.equal(urls.length, 2);
   assert.ok(urls.every((u) => new URL(u).searchParams.get("filter") === "all"), "every run is read, not only the latest per name (PR73-r1)");
   let calls = 0;
-  const flaky = async () => (++calls < 3 ? { ok: false, status: 502 } : { ok: true, status: 200, json: async () => ({ total_count: 1, check_runs: [mk(1, "a")] }) });
+  const flaky = async () => (++calls < 3 ? { ok: false, status: 502 } : { ok: true, status: 200, text: async () => JSON.stringify(({ total_count: 1, check_runs: [mk(1, "a")] })) });
   assert.equal((await listRuns("https://api.example", "o/r", "s", "t", flaky, async () => {})).length, 1);
   calls = 0;
   const down = async () => { calls++; throw new Error("reset"); };
@@ -182,7 +182,7 @@ test("AT12 (Codex PR73-r4): check runs are tied to the head SHA's pull_request w
   const urls = [];
   const fetchOk = async (url) => {
     urls.push(url);
-    return { ok: true, status: 200, json: async () => ({ total_count: 4, workflow_runs: [wr(11, ".github/workflows/security.yml"), wr(12, ".github/workflows/deploy.yml", "push"), wr(13, ".github/workflows/ci.yml", "pull_request", "c".repeat(40)), wr(14, ".github/workflows/ci.yml@refs/heads/main")] }) };
+    return { ok: true, status: 200, text: async () => JSON.stringify(({ total_count: 4, workflow_runs: [wr(11, ".github/workflows/security.yml"), wr(12, ".github/workflows/deploy.yml", "push"), wr(13, ".github/workflows/ci.yml", "pull_request", "c".repeat(40)), wr(14, ".github/workflows/ci.yml@refs/heads/main")] })) };
   };
   const suites = await listPrWorkflowRuns("https://api.example", "o/r", sha, "t", fetchOk, async () => {});
   assert.deepEqual([...suites.entries()], [["11", "security.yml"], ["14", "ci.yml"]], "push runs and other SHAs are dropped");
@@ -197,13 +197,13 @@ test("AT12 (Codex PR73-r4): check runs are tied to the head SHA's pull_request w
     if (++n === 1) return { ok: false, status: 502 };
     const p = Number(new URL(url).searchParams.get("page"));
     const list = p === 1 ? Array.from({ length: 100 }, (_, i) => wr(100 + i, `.github/workflows/w${i}.yml`)) : [wr(999, ".github/workflows/last.yml")];
-    return { ok: true, status: 200, json: async () => ({ total_count: 101, workflow_runs: list }) };
+    return { ok: true, status: 200, text: async () => JSON.stringify(({ total_count: 101, workflow_runs: list })) };
   };
   const many = await listPrWorkflowRuns("https://api.example", "o/r", sha, "t", paged, async () => {});
   assert.equal(many.size, 101);
   assert.equal(many.get("999"), "last.yml");
   // A bad body or a 4xx fails closed (exit 2).
-  await assert.rejects(listPrWorkflowRuns("https://api.example", "o/r", sha, "t", async () => ({ ok: true, status: 200, json: async () => ({}) }), async () => {}), GateError);
+  await assert.rejects(listPrWorkflowRuns("https://api.example", "o/r", sha, "t", async () => ({ ok: true, status: 200, text: async () => JSON.stringify(({})) }), async () => {}), GateError);
   await assert.rejects(listPrWorkflowRuns("https://api.example", "o/r", sha, "t", async () => ({ ok: false, status: 403 }), async () => {}), /workflow-runs read failed: HTTP 403/);
   // checkOwners maps each expected name to its file; the repo's real set is owned file by file.
   const owners = checkOwners(".github/workflows", "main");
@@ -225,7 +225,7 @@ test("AT14 (DEVOS-197): suites the head_sha index has not listed are attributed 
   const direct = async (url) => {
     urls.push(url);
     const id = new URL(url).pathname.split("/").pop();
-    return { ok: true, status: 200, json: async () => records[id] };
+    return { ok: true, status: 200, text: async () => JSON.stringify(records[id]) };
   };
   // The PR #303 case: the index is empty while every check has finished.
   const runs = [
@@ -274,14 +274,14 @@ test("AT14 (DEVOS-197): suites the head_sha index has not listed are attributed 
   // A failed or malformed read fails closed (exit 2), as for the index.
   const one = [cr(1, "secret-scan", 11, link(101))];
   await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, one, new Map(), "t", async () => ({ ok: false, status: 404 }), async () => {}), /workflow-run read failed: HTTP 404/);
-  await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, one, new Map(), "t", async () => ({ ok: true, status: 200, json: async () => ({}) }), async () => {}), GateError);
+  await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, one, new Map(), "t", async () => ({ ok: true, status: 200, text: async () => JSON.stringify(({})) }), async () => {}), GateError);
   // Codex PR304-r1 (1): a matching check_suite_id with event, head_sha or path missing is malformed (exit 2), never
   // cached as "not a PR run".
   for (const drop of ["event", "head_sha", "path"]) {
     const body = { ...records[101] };
     delete body[drop];
     const c = new Map();
-    await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, one, new Map(), "t", async () => ({ ok: true, status: 200, json: async () => body }), async () => {}, c), /workflow-run read returned an unexpected body/);
+    await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, one, new Map(), "t", async () => ({ ok: true, status: 200, text: async () => JSON.stringify(body) }), async () => {}, c), /workflow-run read returned an unexpected body/);
     assert.equal(c.has("11"), false);
   }
   // Codex PR304-r1 (2): a verified owning run that failed fails at once, even while an unresolved suite reports the
@@ -316,7 +316,7 @@ test("AT14 (DEVOS-197): suites the head_sha index has not listed are attributed 
   const reads = [];
   const late = [cr(70, "secret-scan", 11, link(101)), cr(71, "lint", 31, link(301))];
   const recs = { ...records, 301: { check_suite_id: 31, event: "pull_request", head_sha: sha, path: ".github/workflows/ci.yml" } };
-  const slowRecs = async (url) => { reads.push(url); clock += 10; const id = new URL(url).pathname.split("/").pop(); return { ok: true, status: 200, json: async () => recs[id] }; };
+  const slowRecs = async (url) => { reads.push(url); clock += 10; const id = new URL(url).pathname.split("/").pop(); return { ok: true, status: 200, text: async () => JSON.stringify(recs[id]) }; };
   const c7 = new Map();
   const s7 = await resolveMissingSuites("https://api.example", "o/r", sha, late, new Map(), "t", slowRecs, async () => {}, c7, undefined, { wanted: new Set(["secret-scan", "lint"]), deadline: 5, now: () => clock });
   assert.equal(reads.length, 1, "no read starts after the deadline");
@@ -365,17 +365,17 @@ test("AT14 (DEVOS-197): suites the head_sha index has not listed are attributed 
   // Pre-review L2: a suite id that is not a positive whole number is a malformed body (exit 2), not an unresolved suite.
   for (const bad of [{}, "11", 0, 1.5]) {
     const body = { check_suite_id: bad, event: "pull_request", head_sha: sha, path: ".github/workflows/security.yml" };
-    await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, [cr(80, "secret-scan", 11, link(101))], new Map(), "t", async () => ({ ok: true, status: 200, json: async () => body }), async () => {}), /workflow-run read returned an unexpected body/);
+    await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, [cr(80, "secret-scan", 11, link(101))], new Map(), "t", async () => ({ ok: true, status: 200, text: async () => JSON.stringify(body) }), async () => {}), /workflow-run read returned an unexpected body/);
   }
   // Codex PR306-r1 (2): a body with only a (different) suite id is malformed (exit 2), not a wrong-suite answer.
-  await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, [cr(81, "secret-scan", 11, link(101))], new Map(), "t", async () => ({ ok: true, status: 200, json: async () => ({ check_suite_id: 99 }) }), async () => {}), /workflow-run read returned an unexpected body/);
+  await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, [cr(81, "secret-scan", 11, link(101))], new Map(), "t", async () => ({ ok: true, status: 200, text: async () => JSON.stringify(({ check_suite_id: 99 })) }), async () => {}), /workflow-run read returned an unexpected body/);
   // Codex PR306-r1 (1): a direct read cut off by the deadline (a 503, then the deadline before its retry) leaves only
   // its suite unresolved; a verified failure read earlier in the same poll is still reported by name.
   let dclk = 0;
   const recs2 = { ...records, 302: { check_suite_id: 32, event: "pull_request", head_sha: sha, path: ".github/workflows/ci.yml" } };
   const cutOff = deadlineFetch(async (url) => {
     const id = new URL(url).pathname.split("/").pop();
-    if (id === "302") return { ok: true, status: 200, json: async () => recs2[id] };
+    if (id === "302") return { ok: true, status: 200, text: async () => JSON.stringify(recs2[id]) };
     dclk = 100; return { ok: false, status: 503 };
   }, 100, () => dclk);
   const mixedLate = [{ ...cr(90, "lint", 32, link(302)), conclusion: "failure" }, cr(91, "secret-scan", 11, link(101))];
@@ -385,7 +385,27 @@ test("AT14 (DEVOS-197): suites the head_sha index has not listed are attributed 
   const v8 = evaluate(["lint", "secret-scan"], attributeRuns(mixedLate, s8), new Map([["lint", "ci.yml"], ["secret-scan", "security.yml"]]));
   assert.deepEqual(v8.failed, ["lint=failure"]);
   assert.deepEqual(v8.pending, ["secret-scan"]);
+  // Codex PR306-r2: a 200 whose body is not valid JSON is an answer, not a network error. It exits 2 at once and is
+  // never retried into a later valid answer that could attribute the suite — for the direct read and the index reads.
+  let bad = 0;
+  const thenGood = async (url) => {
+    if (++bad === 1) return { ok: true, status: 200, text: async () => "{not json" };
+    return direct(url);
+  };
+  await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, [cr(82, "secret-scan", 11, link(101))], new Map(), "t", thenGood, async () => {}), /workflow-run read returned an unexpected body/);
+  assert.equal(bad, 1, "the malformed 200 was not retried");
+  bad = 0;
+  await assert.rejects(listRuns("https://api.example", "o/r", sha, "t", thenGood, async () => {}), /check-runs read returned an unexpected body/);
+  bad = 0;
+  await assert.rejects(listPrWorkflowRuns("https://api.example", "o/r", sha, "t", thenGood, async () => {}), /workflow-runs read returned an unexpected body/);
+  assert.equal(bad, 1);
+  // A body cut off mid-read (the transport fails while reading bytes) is still a retryable network error.
+  let bodyCut = 0;
+  const cutThenGood = async (url) => (++bodyCut === 1 ? { ok: true, status: 200, text: async () => { throw new TypeError("terminated"); } } : direct(url));
+  const s9 = await resolveMissingSuites("https://api.example", "o/r", sha, [cr(83, "secret-scan", 11, link(101))], new Map(), "t", cutThenGood, async () => {});
+  assert.equal(s9.get("11"), "security.yml");
+  assert.equal(bodyCut, 2);
   // listRuns carries details_url so the run id can be read.
-  const page = async () => ({ ok: true, status: 200, json: async () => ({ total_count: 1, check_runs: [{ id: 1, name: "a", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 11 }, details_url: link(101) }] }) });
+  const page = async () => ({ ok: true, status: 200, text: async () => JSON.stringify(({ total_count: 1, check_runs: [{ id: 1, name: "a", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 11 }, details_url: link(101) }] })) });
   assert.equal((await listRuns("https://api.example", "o/r", sha, "t", page, async () => {}))[0].details, link(101));
 });

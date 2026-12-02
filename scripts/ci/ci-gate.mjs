@@ -169,21 +169,34 @@ export function deadlineFetch(fetchImpl, deadline, now = Date.now) {
   };
 }
 
-/** One page read; a GET is safe to retry (ADR-0011), so a transient error gets 3 attempts before exit 2. */
+/**
+ * One page read; a GET is safe to retry (ADR-0011), so a transient error gets 3 attempts before exit 2.
+ * Only transport is retried: the body's bytes are read inside the retry `try`, but they are parsed outside it, so a
+ * 2xx whose body is not valid JSON is an answer, not a network error — it exits 2 at once and is never retried into a
+ * later "good" answer (Codex PR306-r2).
+ */
 async function readPage(url, token, fetchImpl, pause, what = "check-runs") {
   let last = "unknown";
   for (let attempt = 1; attempt <= 3; attempt++) {
+    let text;
     try {
       const res = await fetchImpl(url, {
         headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" },
         signal: AbortSignal.timeout(15_000), // ADR-0011: every outbound call has a timeout
       });
-      if (res.ok) return await res.json();
-      last = `HTTP ${res.status}`;
-      if (res.status < 500 && res.status !== 429) break;
+      if (res.ok) text = await res.text();
+      else last = `HTTP ${res.status}`;
+      if (text === undefined && res.status < 500 && res.status !== 429) break;
     } catch (e) {
       if (e instanceof DeadlineReached) throw e;
       last = "network error or timeout";
+    }
+    if (text !== undefined) {
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw new GateError(`${what} read returned an unexpected body`);
+      }
     }
     if (attempt < 3) await pause(attempt * 2_000);
   }
