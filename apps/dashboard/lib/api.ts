@@ -123,11 +123,11 @@ export interface BatchesView {
   truncated: boolean;
 }
 
-/** M1.6 notifications. */
 /** DEVOS-278 (M1.3-c): one row of the home page's project list (`GET /projects`). */
 export interface ProjectListItem { slug: string; name: string; stage: string; updatedAt: string; pausedAt: string | null; archivedAt: string | null }
 export interface ProjectListPage { projects: ProjectListItem[]; next: string | null }
 
+/** M1.6 notifications. */
 export type ChannelKind = "dashboard" | "mybrain" | "email";
 export interface Delivery {
   channel: ChannelKind;

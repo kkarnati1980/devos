@@ -80,6 +80,9 @@ export function ProjectList({ apiOrigin }: { apiOrigin: string }) {
       {next && pages < MAX_PAGES ? (
         <p><button type="button" disabled={busy} onClick={() => void load(next)} data-testid="project-list-more">Show more projects</button></p>
       ) : null}
+      {next && pages >= MAX_PAGES ? (
+        <p className="muted" data-testid="project-list-capped">This page shows the first {items?.length ?? 0} projects only. Open any other project from its link.</p>
+      ) : null}
     </section>
   );
 }
