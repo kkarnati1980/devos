@@ -299,6 +299,42 @@ test("AT14 (DEVOS-197): suites the head_sha index has not listed are attributed 
     assert.deepEqual(evaluate(["secret-scan"], attributeRuns(mixed, s5), owners).pending, ["secret-scan"]);
     assert.deepEqual(evaluate(["secret-scan"], attributeRuns(mixed, new Map([["11", "security.yml"]])), owners).pending, ["secret-scan"]);
   }
+  // Codex PR304-r3 (a): a suite that reports no expected name is never read, so its 404 cannot block a green PR.
+  const notFound = async (url) => { if (url.endsWith("/202")) return { ok: false, status: 404 }; return direct(url); };
+  const unrelated = [cr(60, "secret-scan", 11, link(101)), cr(61, "label-sync", 22, link(202))];
+  const s6 = await resolveMissingSuites("https://api.example", "o/r", sha, unrelated, new Map(), "t", notFound, async () => {}, new Map(), undefined, { wanted: new Set(["secret-scan"]) });
+  assert.deepEqual([...s6.entries()], [["11", "security.yml"]]);
+  assert.equal(evaluate(["secret-scan"], attributeRuns(unrelated, s6), owners).state, "success");
+  // Without `wanted` (every name relevant), the same 404 still fails closed (exit 2).
+  await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, unrelated, new Map(), "t", notFound, async () => {}), /HTTP 404/);
+  // A suite reporting an expected name and an unexpected one is still read.
+  const both = [cr(62, "label-sync", 11, link(101)), cr(63, "secret-scan", 11, link(101))];
+  assert.deepEqual([...(await resolveMissingSuites("https://api.example", "o/r", sha, both, new Map(), "t", direct, async () => {}, new Map(), undefined, { wanted: new Set(["secret-scan"]) })).entries()], [["11", "security.yml"]]);
+  // Codex PR304-r3 (b): the deadline is checked before each direct read. Past it no read is made, and every suite
+  // still unread is unresolved (not cached), so its names stay pending.
+  let clock = 0;
+  const reads = [];
+  const late = [cr(70, "secret-scan", 11, link(101)), cr(71, "lint", 31, link(301))];
+  const recs = { ...records, 301: { check_suite_id: 31, event: "pull_request", head_sha: sha, path: ".github/workflows/ci.yml" } };
+  const slowRecs = async (url) => { reads.push(url); clock += 10; const id = new URL(url).pathname.split("/").pop(); return { ok: true, status: 200, json: async () => recs[id] }; };
+  const c7 = new Map();
+  const s7 = await resolveMissingSuites("https://api.example", "o/r", sha, late, new Map(), "t", slowRecs, async () => {}, c7, undefined, { wanted: new Set(["secret-scan", "lint"]), deadline: 5, now: () => clock });
+  assert.equal(reads.length, 1, "no read starts after the deadline");
+  assert.equal(s7.get("11"), "security.yml");
+  assert.equal(s7.get("31"), UNRESOLVED);
+  assert.equal(c7.has("31"), false);
+  assert.deepEqual(evaluate(["secret-scan", "lint"], attributeRuns(late, s7), new Map([["secret-scan", "security.yml"], ["lint", "ci.yml"]])).pending, ["lint"]);
+  // waitForChecks passes its deadline to the read and never reports a success reached after it.
+  let t = 0;
+  let seenEnd = null;
+  const after = await waitForChecks({ expected: ["a"], owners: own(["a"]), read: async (end) => { seenEnd = end; t += 70_000; return [run(1, "a", "completed", "success")]; }, deadlineMs: 60_000, intervalMs: 1, now: () => t, sleep: async () => {} });
+  assert.equal(seenEnd, 60_000);
+  assert.equal(after.state, "failure");
+  assert.deepEqual(after.failed, ["verdict-reached-after-deadline"]);
+  // A failure found by a late read is still reported by name.
+  t = 0;
+  const lateFail = await waitForChecks({ expected: ["a"], owners: own(["a"]), read: async () => { t += 70_000; return [run(1, "a", "completed", "failure")]; }, deadlineMs: 60_000, intervalMs: 1, now: () => t, sleep: async () => {} });
+  assert.deepEqual(lateFail.failed, ["a=failure"]);
   // listRuns carries details_url so the run id can be read.
   const page = async () => ({ ok: true, status: 200, json: async () => ({ total_count: 1, check_runs: [{ id: 1, name: "a", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 11 }, details_url: link(101) }] }) });
   assert.equal((await listRuns("https://api.example", "o/r", sha, "t", page, async () => {}))[0].details, link(101));

@@ -226,19 +226,28 @@ function runIdFrom(details, prefix, origin) {
  * UNRESOLVED, so `evaluate` holds its names pending: it can never hide a second PR suite (AT10) (pre-review L1).
  * Adds the suites to `prSuites` in place and returns it.
  */
-export async function resolveMissingSuites(api, repo, sha, runs, prSuites, token, fetchImpl, pause = (ms) => new Promise((r) => setTimeout(r, ms)), cache = new Map(), origin = process.env.GITHUB_SERVER_URL ?? "https://github.com") {
+export async function resolveMissingSuites(api, repo, sha, runs, prSuites, token, fetchImpl, pause = (ms) => new Promise((r) => setTimeout(r, ms)), cache = new Map(), origin = process.env.GITHUB_SERVER_URL ?? "https://github.com", { wanted = null, deadline = Infinity, now = Date.now } = {}) {
   const prefix = `/${repo}/actions/runs/`;
   const unresolved = new Set();
   const seen = new Set();
+  // Codex PR304-r3 (design rule a): only a suite that reports at least one expected name can change the verdict, so
+  // only such a suite is looked up; any other suite is left unattributed, which `evaluate` ignores.
+  const relevant = new Set();
+  for (const r of runs) if (r.suite != null && (wanted === null || wanted.has(r.name))) relevant.add(String(r.suite));
+  let expired = false;
   for (const r of runs) {
     const suite = r.suite == null ? null : String(r.suite);
-    if (suite === null || prSuites.has(suite) || seen.has(suite)) continue;
+    if (suite === null || !relevant.has(suite) || prSuites.has(suite) || seen.has(suite)) continue;
     if (cache.has(suite)) {
       if (cache.get(suite) !== null) prSuites.set(suite, cache.get(suite));
       continue;
     }
     const runId = runIdFrom(r.details, prefix, origin);
     if (runId === null) { unresolved.add(suite); continue; } // unless another run of the suite has a usable link
+    // Codex PR304-r3 (design rule b): the deadline is checked before every direct read. Past it, no more reads are
+    // made; every suite still unread is UNRESOLVED (not cached), so its names stay pending and the gate fails
+    // `not-finished-in-time`. At most one bounded read (3 attempts of 15 s) runs past the deadline.
+    if (expired || now() >= deadline) { expired = true; unresolved.add(suite); continue; }
     seen.add(suite); // one read per suite per poll
     unresolved.delete(suite);
     const w = await readPage(`${api}/repos/${repo}/actions/runs/${runId}`, token, fetchImpl, pause, "workflow-run");
@@ -269,9 +278,12 @@ export function attributeRuns(runs, prSuites) {
 export async function waitForChecks({ expected, owners, read, deadlineMs, intervalMs, now = Date.now, sleep, log = () => {} }) {
   const end = now() + deadlineMs;
   for (;;) {
-    const v = evaluate(expected, await read(), owners);
+    const v = evaluate(expected, await read(end), owners);
+    if (v.state === "failure") return v;
+    // Codex PR304-r3: the deadline is checked after every read, whatever it found, so no success is reported after
+    // the cutoff; a read that ends past it fails closed.
+    if (now() >= end) return { ...v, state: "failure", failed: v.pending.length ? v.pending.map((n) => `${n}=not-finished-in-time`) : ["verdict-reached-after-deadline"] };
     if (v.state !== "pending") return v;
-    if (now() >= end) return { ...v, state: "failure", failed: v.pending.map((n) => `${n}=not-finished-in-time`) };
     log(`waiting for: ${v.pending.join(", ")}`);
     await sleep(intervalMs);
   }
@@ -382,11 +394,11 @@ async function main() {
     expected,
     owners,
     // Check runs first, then the PR workflow runs: a suite created between the two reads is still found.
-    read: async () => {
+    read: async (deadline) => {
       const runs = await listRuns(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, GITHUB_TOKEN, fetch);
       const prSuites = await listPrWorkflowRuns(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, GITHUB_TOKEN, fetch);
       // DEVOS-197: suites the late head_sha index has not listed yet are read directly (AT14).
-      await resolveMissingSuites(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, runs, prSuites, GITHUB_TOKEN, fetch, undefined, suiteCache);
+      await resolveMissingSuites(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, runs, prSuites, GITHUB_TOKEN, fetch, undefined, suiteCache, undefined, { wanted: new Set(expected), deadline });
       return attributeRuns(runs, prSuites);
     },
     deadlineMs: Number(process.env.GATE_DEADLINE_MS ?? 27 * 60_000), // inside the job's 30-minute timeout
