@@ -220,7 +220,7 @@ APP_HDR_SUM=""
 # store it, so it cannot be revoked) is recorded in $STATE/app-token-live-until with its expiry (GitHub: 1 hour; 65
 # minutes are kept). No review runs until that time has passed, on this tick or any later one.
 APP_LIVE_FILE="$STATE/app-token-live-until"
-app_unrevoked() { local t; t="$(( $(date +%s) + 3900 ))"; printf '%s\n' "$t" > "$APP_LIVE_FILE.new" && mv -f -- "$APP_LIVE_FILE.new" "$APP_LIVE_FILE" || { log "App mode: cannot record a live token; stopping the tick"; exit 1; }; }
+app_unrevoked() { rec_write "$APP_LIVE_FILE" "$(( $(date +%s) + 3900 ))" || { log "App mode: cannot record a live token; stopping the tick"; exit 1; }; }
 # Rule 9 (Codex PR305-r3): the record is written AHEAD of the token exchange, not after a detected failure. Before
 # the POST that can issue a token, $STATE/app-token-pending gets that token's expiry (now + 65 minutes); it is
 # removed only after GitHub has confirmed the revoke (DELETE /installation/token returned 2xx) and the header file
@@ -229,23 +229,54 @@ app_unrevoked() { local t; t="$(( $(date +%s) + 3900 ))"; printf '%s\n' "$t" > "
 # the pending record cannot be written, no exchange is attempted. A pending record from an earlier attempt is
 # folded into app-token-live-until (the later expiry wins) before it is overwritten, so it is never lost.
 APP_PEND_FILE="$STATE/app-token-pending"
-rec_live() {  # file -> 0 while the expiry it records is in the future; a file that exists but is unreadable or malformed counts as live
-  local t
+# Codex PR305-r4: one strict reader and one verified writer for both records, so no caller parses or writes one by
+# hand. A record counts only when it is a regular file (not a symlink, not a directory) whose whole content is one
+# line of 1 to 12 digits; anything else that exists is malformed and counts as live. A write goes to a fresh temp
+# file in $STATE, is renamed with `mv -T` (never into a directory standing at the record's path), and is read back
+# through the same reader; a write counts only when the read-back value is the value written.
+REC_RE=$'^[1-9][0-9]{0,11}\n$'   # no leading zero, so bash arithmetic never reads a record as octal
+rec_read() {  # file -> prints the expiry; 1 when absent; 2 when it exists but is malformed or unreadable
+  local c
   [[ -e "$1" || -L "$1" ]] || return 1
-  t="$(head -c 20 -- "$1" 2>/dev/null | tr -d '\n')"
-  [[ "$t" =~ ^[0-9]{1,12}$ ]] || return 0
-  (( $(date +%s) < t ))
+  [[ -f "$1" && ! -L "$1" ]] || return 2
+  c="$(head -c 32 -- "$1" 2>/dev/null && printf x)" || return 2
+  c="${c%x}"
+  [[ "$c" =~ $REC_RE ]] || return 2
+  # Command substitution drops NUL bytes: the file's own size must equal what was read, so a NUL never passes.
+  [[ "$(stat -c %s -- "$1" 2>/dev/null)" == "${#c}" ]] || return 2
+  printf '%s' "${c%$'\n'}"
+}
+rec_write() {  # file value -> 0 only when the record at file now reads back as value
+  local tmpf v rc=0
+  tmpf="$(mktemp -- "$STATE/.rec.XXXXXX" 2>/dev/null)" || return 1
+  # sync: the write-ahead record is on disk before the exchange, so a power loss cannot drop it.
+  if printf '%s\n' "$2" > "$tmpf" && sync -- "$tmpf" && mv -fT -- "$tmpf" "$1" 2>/dev/null && sync -- "$STATE"; then
+    v="$(rec_read "$1")" || rc=$?
+    (( rc == 0 )) && [[ "$v" == "$2" ]] && return 0
+  fi
+  rm -f -- "$tmpf"; return 1
+}
+rec_live() {  # file -> 0 while the expiry it records is in the future, or it exists but is malformed
+  local v rc=0
+  v="$(rec_read "$1")" || rc=$?
+  (( rc != 1 )) || return 1
+  (( rc != 2 )) || return 0
+  (( $(date +%s) < 10#$v ))
+}
+rec_or_live() {  # file -> the expiry it records; 0 when absent; now + 65 min when malformed
+  local v rc=0
+  v="$(rec_read "$1")" || rc=$?
+  case "$rc" in 0) printf '%s' "$v" ;; 1) printf 0 ;; *) printf '%s' "$(( $(date +%s) + 3900 ))" ;; esac
 }
 app_token_live() { rec_live "$APP_LIVE_FILE" || rec_live "$APP_PEND_FILE"; }   # -> 0 while a token may still be valid
 app_pending_begin() {  # -> 0 once the write-ahead record for the token about to be issued is durable; 1: do not mint
   local old cur
   if [[ -e "$APP_PEND_FILE" || -L "$APP_PEND_FILE" ]]; then
-    old="$(head -c 20 -- "$APP_PEND_FILE" 2>/dev/null | tr -d '\n')"; [[ "$old" =~ ^[0-9]{1,12}$ ]] || old="$(( $(date +%s) + 3900 ))"
-    cur="$(head -c 20 -- "$APP_LIVE_FILE" 2>/dev/null | tr -d '\n')"; [[ "$cur" =~ ^[0-9]{1,12}$ ]] || { [[ -e "$APP_LIVE_FILE" || -L "$APP_LIVE_FILE" ]] && cur="$(( $(date +%s) + 3900 ))" || cur=0; }   # a corrupt record stays live
-    (( old > cur )) || old="$cur"
-    { printf '%s\n' "$old" > "$APP_LIVE_FILE.new" && mv -f -- "$APP_LIVE_FILE.new" "$APP_LIVE_FILE"; } 2>/dev/null || { log "App mode: cannot fold an earlier pending token record; not minting"; return 1; }
+    old="$(rec_or_live "$APP_PEND_FILE")"; cur="$(rec_or_live "$APP_LIVE_FILE")"
+    (( 10#$old > 10#$cur )) || old="$cur"
+    rec_write "$APP_LIVE_FILE" "$old" || { log "App mode: cannot fold an earlier pending token record; not minting"; return 1; }
   fi
-  { printf '%s\n' "$(( $(date +%s) + 3900 ))" > "$APP_PEND_FILE.new" && mv -f -- "$APP_PEND_FILE.new" "$APP_PEND_FILE"; } 2>/dev/null || { log "App mode: cannot write the pending token record; not minting"; return 1; }
+  rec_write "$APP_PEND_FILE" "$(( $(date +%s) + 3900 ))" || { log "App mode: cannot write the pending token record; not minting"; return 1; }
 }
 app_hdr_ok() { [[ -n "$APP_HDR_SUM" && -f "$TMP/appauth" ]] && [[ "$(sha256sum < "$TMP/appauth" | cut -d' ' -f1)" == "$APP_HDR_SUM" ]]; }
 app_iso_ok() { if [[ -z "$ISO_OK" ]]; then if reviewer_isolated; then ISO_OK=1; else ISO_OK=0; fi; fi; [[ "$ISO_OK" == 1 ]]; }  # cached per tick
@@ -301,7 +332,16 @@ reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the r
   local out f extra=()
   [[ -f "$ISOLATE" && ! -L "$ISOLATE" && -x "$ISOLATE" ]] || { ISO_OK=0; log "App mode: no reviewer isolation launcher at $ISOLATE (DEVOS-279); not reviewing"; return 1; }
   # A key setting that names no file: the probe still proves every $DIR/github-app-*.pem unreadable.
-  ISO_KEY="$APP_KEY"; [[ "$APP_KEY" =~ ^/[A-Za-z0-9._/-]+$ && "$APP_KEY" != *..* && -f "$APP_KEY" && ! -L "$APP_KEY" ]] || ISO_KEY=/dev/null
+  # Codex PR305-r4: a key setting that names something which exists but is not a plain regular file at its own real
+  # path (a symlink, a path through a symlinked directory, a device, a directory, a path the checks reject) could
+  # hide a readable key from the probe, so it stops the review. Only a setting that names nothing at all (empty or
+  # missing: no key can be read through it) falls back to /dev/null; the $DIR keys are probed either way.
+  ISO_KEY=/dev/null
+  if [[ -n "$APP_KEY" && ( -e "$APP_KEY" || -L "$APP_KEY" ) ]]; then
+    [[ "$APP_KEY" =~ ^/[A-Za-z0-9._/-]+$ && "$APP_KEY" != *..* && -f "$APP_KEY" && ! -L "$APP_KEY" && "$(readlink -f -- "$APP_KEY")" == "$APP_KEY" ]] \
+      || { ISO_OK=0; log "App mode: GITHUB_APP_KEY is not a plain file at its real path; not reviewing"; return 1; }
+    ISO_KEY="$APP_KEY"
+  fi
   # Root lists what the reviewer cannot: every App key under $DIR (a key setting that names no file still leaves the
   # real key protected) and every file under $DIR/bin (code root runs; the runner itself is checked by its path).
   for f in "$DIR"/github-app-*.pem "$DIR"/bin/*; do [[ -e "$f" || -L "$f" ]] && extra+=("$f"); done

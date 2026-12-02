@@ -1200,6 +1200,69 @@ test("AT23 (Codex PR305-r3, rule 9): a token whose revoke was never confirmed bl
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
 });
 
+test("AT23 (Codex PR305-r4): records are read strictly and written with a read-back; a symlinked key setting stops the review", async () => {
+  const runnerFor = (d, ran) => {
+    const r = path.join(d, "r.sh");
+    fs.writeFileSync(r, `#!/usr/bin/env bash\numask 022\ntouch "${ran}"\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"\n`, { mode: 0o755 });
+    return r;
+  };
+  const past = Math.floor(Date.now() / 1000) - 10;
+  const cases = [
+    { why: "two numeric lines in the live record", pre: (w) => fs.writeFileSync(path.join(w, "app-token-live-until"), `1\n${past}\n`) },
+    { why: "two lines that join into an expired number", pre: (w) => fs.writeFileSync(path.join(w, "app-token-live-until"), "1\n2\n") },
+    { why: "a NUL byte inside the record", pre: (w) => fs.writeFileSync(path.join(w, "app-token-pending"), Buffer.from("17\u00000\n", "binary")) },
+    { why: "a zero-led future value", pre: (w) => fs.writeFileSync(path.join(w, "app-token-pending"), `0${Math.floor(Date.now() / 1000) + 3900}\n`) },
+    { why: "a zero-led value that is not octal", pre: (w) => fs.writeFileSync(path.join(w, "app-token-live-until"), "09999999999\n") },
+    { why: "two numeric lines in the pending record", pre: (w) => fs.writeFileSync(path.join(w, "app-token-pending"), `${past}\n${past}\n`) },
+    { why: "no final newline", pre: (w) => fs.writeFileSync(path.join(w, "app-token-pending"), `${past}`) },
+    { why: "a directory at the pending path", pre: (w) => fs.mkdirSync(path.join(w, "app-token-pending")), noMint: true },
+    { why: "a symlink at the live path", pre: (w) => { fs.writeFileSync(path.join(w, "elsewhere"), `${past}\n`); fs.symlinkSync(path.join(w, "elsewhere"), path.join(w, "app-token-live-until")); } },
+  ];
+  for (const c of cases) {
+    reset(); M.green = true;
+    const sha = crypto.randomBytes(20).toString("hex");
+    M.prs = [prObj(388, sha)];
+    const { d } = appDir();
+    const w = path.join(d, "watch");
+    const ran = path.join(d, "verdicts", "ran");
+    try {
+      fs.mkdirSync(w, { recursive: true, mode: 0o700 });
+      c.pre(w);
+      // A second, older head with a stored verdict makes the watcher try to mint (for its status) in the same tick.
+      if (c.noMint) { const s0 = crypto.randomBytes(20).toString("hex"); fs.writeFileSync(path.join(d, "verdicts", `${s0}.json`), '{"verdict":"PASS","summary":"ok","findings":[]}'); M.prs.unshift(prObj(390, s0)); }
+      const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runnerFor(d, ran) });
+      assert.equal(r.code, 0, `${c.why}: ${r.out}`);
+      assert.ok(!fs.existsSync(ran), `${c.why}: a malformed record counts as live: ${r.out}`);
+      if (c.noMint) {
+        assert.equal(M.app.tokenReqs.length, 0, `${c.why}: no exchange without a readable write-ahead record: ${r.out}`);
+        assert.match(r.out, /cannot write the pending token record; not minting/, c.why);
+      }
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  }
+  // A GITHUB_APP_KEY that is a symlink (here to the real key, outside the probed github-app-*.pem names) stops the
+  // review before the runner starts, though minting would also refuse it.
+  for (const via of ["file", "dir"]) {
+    reset(); M.green = true;
+    const sha = crypto.randomBytes(20).toString("hex");
+    M.prs = [prObj(389, sha)];
+    const { d, key } = appDir();
+    const ran = path.join(d, "verdicts", "ran");
+    try {
+      const hidden = path.join(d, "keys"); fs.mkdirSync(hidden, { mode: 0o700 });
+      fs.renameSync(key, path.join(hidden, "signing.key"));
+      const link = via === "file" ? path.join(d, "app.key") : path.join(d, "kdir", "signing.key");
+      if (via === "file") fs.symlinkSync(path.join(hidden, "signing.key"), link); else fs.symlinkSync(hidden, path.join(d, "kdir"));
+      fs.writeFileSync(path.join(d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=${APP.id}\nGITHUB_APP_KEY=${link}\n`, { mode: 0o600 });
+      const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runnerFor(d, ran) });
+      assert.equal(r.code, 0, r.out);
+      assert.ok(!fs.existsSync(ran), `${via}: the runner never starts: ${r.out}`);
+      assert.match(r.out, /GITHUB_APP_KEY is not a plain file at its real path; not reviewing/, via);
+      assert.ok(!fs.existsSync(path.join(d, "watch", `${sha}.pr`)), `${via}: no round used`);
+      assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 0, via);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  }
+});
+
 test("AT23 (Codex PR305-r3, rule 9): no token is requested unless its pending record is written first; a 4xx clears it", async () => {
   reset(); M.green = true;
   const sha = crypto.randomBytes(20).toString("hex");
@@ -1207,13 +1270,17 @@ test("AT23 (Codex PR305-r3, rule 9): no token is requested unless its pending re
   const { d, runner } = appDir();
   const w = path.join(d, "watch");
   try {
-    fs.mkdirSync(path.join(w, "app-token-pending.new"), { recursive: true });   // the write-ahead record cannot be written
+    // The write-ahead record cannot be written (a directory stands at its path; Codex PR305-r4: `mv -T` never moves
+    // the record into it). A stored verdict makes the watcher try to mint for its status post.
+    fs.mkdirSync(path.join(w, "app-token-pending"), { recursive: true });
+    fs.writeFileSync(path.join(d, "verdicts", `${sha}.json`), '{"verdict":"PASS","summary":"ok","findings":[]}');
     const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
     assert.equal(r.code, 0, r.out);
     assert.equal(M.app.tokenReqs.length, 0, `no exchange without the write-ahead record: ${r.out}`);
     assert.match(r.out, /cannot write the pending token record; not minting/);
     assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 0);
-    fs.rmSync(path.join(w, "app-token-pending.new"), { recursive: true });
+    fs.rmSync(path.join(w, "app-token-pending"), { recursive: true });
+    fs.rmSync(path.join(w, "app-token-live-until"), { force: true });   // the fold recorded the malformed record as live
     // A complete 4xx answer proves no token was issued: the record is cleared and nothing is held back.
     const pendingAt = path.join(w, "app-token-pending");
     reset(); M.green = true; M.prs = [prObj(386, sha)]; M.app.refuseToken = true; M.app.pendingAt = pendingAt; M.app.pendingSeen = [];
