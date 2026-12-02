@@ -213,19 +213,34 @@ b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 # header that was minted: Codex PR303-r3, a shape check cannot tell a shortened token or trailing bytes from the
 # real one, so the mint keeps the SHA-256 of the exact header (in memory only, never the token) and every use
 # compares the file against it. Any difference, of any length or content, means no App token this tick.
-APP_HDR_SUM=""; APP_UNREVOKED=0   # 1 once a token GitHub issued may still be live (revoke failed or token refused)
+APP_HDR_SUM=""
+# Codex PR305-r2: a token GitHub issued that may still be live (its revoke failed, or the watcher refused or could not
+# store it, so it cannot be revoked) is recorded in $STATE/app-token-live-until with its expiry (GitHub: 1 hour; 65
+# minutes are kept). No review runs until that time has passed, on this tick or any later one.
+APP_LIVE_FILE="$STATE/app-token-live-until"
+app_unrevoked() { local t; t="$(( $(date +%s) + 3900 ))"; printf '%s\n' "$t" > "$APP_LIVE_FILE.new" && mv -f -- "$APP_LIVE_FILE.new" "$APP_LIVE_FILE" || { log "App mode: cannot record a live token; stopping the tick"; exit 1; }; }
+app_token_live() {  # -> 0 while a recorded token may still be valid (an unreadable record counts as live)
+  local t
+  [[ -e "$APP_LIVE_FILE" ]] || return 1
+  t="$(head -c 20 -- "$APP_LIVE_FILE" 2>/dev/null | tr -d '\n')"
+  [[ "$t" =~ ^[0-9]{1,12}$ ]] || return 0
+  (( $(date +%s) < t ))
+}
 app_hdr_ok() { [[ -n "$APP_HDR_SUM" && -f "$TMP/appauth" ]] && [[ "$(sha256sum < "$TMP/appauth" | cut -d' ' -f1)" == "$APP_HDR_SUM" ]]; }
+ISO_OK=""   # Codex PR305-r2: the probe's result for this tick, so no App token is ever minted while isolation is broken
 app_token() {  # -> 0 with a fresh, valid $TMP/appauth; 1 (logged) when the App is misconfigured, GitHub refuses or a write fails
   # Codex PR305-r1: a token is minted for each status post and dropped (revoked, deleted) right after it, so no token
   # exists while the review runner runs. A failed mint marks the tick: no further mint is tried until the next tick.
   if [[ -e "$TMP/appmint-failed" ]]; then return 1; fi
+  if [[ -z "$ISO_OK" ]]; then if reviewer_isolated; then ISO_OK=1; else ISO_OK=0; fi; fi
+  [[ "$ISO_OK" == 1 ]] || { : > "$TMP/appmint-failed"; return 1; }
   : > "$TMP/appmint-failed" || { log "App mode: cannot write the attempt marker"; return 1; }
   app_mint || { APP_HDR_SUM=""; rm -f "$TMP/appauth" "$TMP/appauth.new" "$TMP/jwtauth"; return 1; }
-  app_hdr_ok || { APP_UNREVOKED=1; APP_HDR_SUM=""; rm -f "$TMP/appauth"; log "App mode: the installation token header is not well formed"; return 1; }
+  app_hdr_ok || { app_unrevoked; APP_HDR_SUM=""; rm -f "$TMP/appauth"; log "App mode: the installation token header is not well formed"; return 1; }
   rm -f "$TMP/appmint-failed"
 }
 app_drop() {  # revoke the installation token (best effort; it would expire within the hour) and delete its header
-  if app_hdr_ok; then GH_AUTH="$TMP/appauth" gh_api DELETE "/installation/token" >/dev/null || { APP_UNREVOKED=1; log "App mode: could not revoke the installation token; no review this tick"; }; fi
+  if app_hdr_ok; then GH_AUTH="$TMP/appauth" gh_api DELETE "/installation/token" >/dev/null || { app_unrevoked; log "App mode: could not revoke the installation token; no review this tick"; }; fi
   rm -f "$TMP/appauth" "$TMP/resp"; APP_HDR_SUM=""
   [[ ! -e "$TMP/appauth" ]]
 }
@@ -257,14 +272,16 @@ for f in "$iso" "${iso%/*}" "$dir" "$self" "$runner" "$dir/verdict.schema.json" 
 exit 0'
 reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the runner cannot reach the credentials
   local out f extra=()
-  [[ -f "$ISOLATE" && ! -L "$ISOLATE" && -x "$ISOLATE" ]] || { log "App mode: no reviewer isolation launcher at $ISOLATE (DEVOS-279); not reviewing"; return 1; }
+  [[ -f "$ISOLATE" && ! -L "$ISOLATE" && -x "$ISOLATE" ]] || { ISO_OK=0; log "App mode: no reviewer isolation launcher at $ISOLATE (DEVOS-279); not reviewing"; return 1; }
   # A key setting that names no file: the probe still proves every $DIR/github-app-*.pem unreadable.
   ISO_KEY="$APP_KEY"; [[ "$APP_KEY" =~ ^/[A-Za-z0-9._/-]+$ && "$APP_KEY" != *..* && -f "$APP_KEY" && ! -L "$APP_KEY" ]] || ISO_KEY=/dev/null
   # Root lists what the reviewer cannot: every App key under $DIR (a key setting that names no file still leaves the
   # real key protected) and every file under $DIR/bin (code root runs; the runner itself is checked by its path).
   for f in "$DIR"/github-app-*.pem "$DIR"/bin/*; do [[ -e "$f" || -L "$f" ]] && extra+=("$f"); done
   out="$("$ISOLATE" "$ISO_KEY" "$ENVF" "$TMP" -- bash -c "$isolate_probe" probe "$ISO_KEY" "$ENVF" "$TMP" "$ISOLATE" "$SELF" "$DIR" "$RUNNER" "${extra[@]}" 2>&1)" \
-    || { log "App mode: the reviewer isolation probe failed (${out:0:200}); not reviewing"; return 1; }
+    || { ISO_OK=0; log "App mode: the reviewer isolation probe failed (${out:0:200}); not reviewing"; return 1; }
+  [[ "$ISO_OK" != 0 ]] || return 1   # a failed probe earlier in the tick stands
+  ISO_OK=1
 }
 app_mint() {
   [[ "$APP_ID" =~ ^[1-9][0-9]{0,11}$ ]] || { log "App mode: GITHUB_APP_ID is not a number"; return 1; }
@@ -294,8 +311,8 @@ app_mint() {
   rm -f "$TMP/jwtauth" "$TMP/resp"
   APP_HDR_SUM="$(set -o pipefail; umask 077; jq -n -j '[inputs] | if length != 1 then error("not one JSON text") else .[0].token end | if type == "string" and length >= 20 and length <= 4096 and (explode | all(. >= 33 and . <= 126)) then "Authorization: Bearer \(.)\n" else error("unsafe token") end' "$TMP/tokresp" 2>/dev/null | tee "$TMP/appauth.new" | sha256sum | cut -d' ' -f1)" || APP_HDR_SUM=""
   rm -f "$TMP/tokresp"
-  [[ "$APP_HDR_SUM" =~ ^[0-9a-f]{64}$ ]] || { APP_UNREVOKED=1; APP_HDR_SUM=""; rm -f "$TMP/appauth.new"; log "App mode: no installation token (check the App's 'Commit statuses: Read and write' permission)"; return 1; }
-  mv -f -- "$TMP/appauth.new" "$TMP/appauth" || { APP_UNREVOKED=1; log "App mode: cannot store the installation token"; return 1; }
+  [[ "$APP_HDR_SUM" =~ ^[0-9a-f]{64}$ ]] || { app_unrevoked; APP_HDR_SUM=""; rm -f "$TMP/appauth.new"; log "App mode: no installation token (check the App's 'Commit statuses: Read and write' permission)"; return 1; }
+  mv -f -- "$TMP/appauth.new" "$TMP/appauth" || { app_unrevoked; log "App mode: cannot store the installation token"; return 1; }
 }
 
 set_status() {  # sha state description
@@ -478,11 +495,12 @@ review_one() {  # pr sha contract
   label="PR${pr}-r${round}"
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD review as $label against $contract"; return 0; fi
 
+  if (( APP_MODE )) && app_token_live; then log "PR #$pr ${sha:0:7}: an App token may still be live; review left for a later tick"; return 0; fi
   if (( APP_MODE )) && ! reviewer_isolated; then return 0; fi   # rule 8: retried on a later tick
   log "PR #$pr ${sha:0:7}: reviewing as $label against $contract"
   set_status "$sha" pending "Codex review $label running" || true
   # Rule 8: a token GitHub issued that could not be revoked may still be live; never run the reviewer beside it.
-  if (( APP_UNREVOKED )); then log "PR #$pr ${sha:0:7}: an App token may still be live; review left for the next tick"; return 0; fi
+  if app_token_live; then log "PR #$pr ${sha:0:7}: an App token may still be live; review left for a later tick"; return 0; fi
   local started=$SECONDS elapsed
   set +e
   local launch=()   # rule 8: in App mode the runner runs only inside the reviewer isolation

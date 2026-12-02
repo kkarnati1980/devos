@@ -1064,7 +1064,7 @@ test("AT23 (Codex PR305-r1, rule 8): without a working reviewer isolation, App m
   } finally { fs.rmSync(d2, { recursive: true, force: true }); }
 });
 
-test("AT23 (Codex PR305-r1, rule 8): a token that could not be revoked keeps the reviewer from running this tick", async () => {
+test("AT23 (Codex PR305-r1, r2, rule 8): a token that could not be revoked keeps the reviewer from running until it expires", async () => {
   reset(); M.green = true; M.app.failRevoke = true;
   const sha = crypto.randomBytes(20).toString("hex");
   M.prs = [prObj(383, sha)];
@@ -1076,12 +1076,45 @@ test("AT23 (Codex PR305-r1, rule 8): a token that could not be revoked keeps the
     const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /could not revoke the installation token; no review this tick/);
-    assert.match(r.out, /an App token may still be live; review left for the next tick/);
+    assert.match(r.out, /an App token may still be live; review left for a later tick/);
     assert.ok(!fs.existsSync(ran), "the runner never ran beside a live token");
     assert.ok(!fs.existsSync(path.join(d, "watch", `${sha}.pr`)), "no round used");
-    M.app.failRevoke = false;  // revoking works again: the next tick reviews
+    // Codex PR305-r2: revoking works again, but the unrevoked token is still valid at GitHub: the next tick still
+    // runs no review, and a corrupt record counts as live.
+    M.app.failRevoke = false;
+    const live = path.join(d, "watch", "app-token-live-until");
+    assert.ok(Number(fs.readFileSync(live, "utf8")) > Date.now() / 1000 + 3600, "recorded until after GitHub's 1-hour expiry");
+    const r1b = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.match(r1b.out, /an App token may still be live/);
+    assert.ok(!fs.existsSync(ran), r1b.out);
+    fs.writeFileSync(live, "garbage\n");
+    await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.ok(!fs.existsSync(ran), "an unreadable record counts as live");
+    fs.writeFileSync(live, `${Math.floor(Date.now() / 1000) - 1}\n`);  // the token has expired
     const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
     assert.ok(fs.existsSync(ran), r2.out);
     assert.equal(M.statuses.filter((x) => x.context === "codex-review").at(-1).description, "Codex PASS (PR383-r1)");
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test("AT23 (Codex PR305-r2, rule 8): a stored verdict is not published by the App while the reviewer isolation is broken", async () => {
+  reset(); M.green = true;
+  const sha = crypto.randomBytes(20).toString("hex");
+  M.prs = [prObj(384, sha)];
+  const { d } = appDir();
+  try {
+    const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: path.join(d, "runner.sh") });
+    assert.equal(r.code, 0, r.out);
+    assert.ok(fs.existsSync(path.join(d, "watch", `${sha}.published`)), r.out);
+    // A second head of the same PR has a stored verdict but its publication is retried while the launcher is gone.
+    const sha2 = crypto.randomBytes(20).toString("hex");
+    fs.writeFileSync(path.join(d, "verdicts", `${sha2}.json`), '{"verdict":"PASS","summary":"ok","findings":[]}');
+    fs.rmSync(path.join(d, "bin", "review-isolated"));
+    reset(); M.green = true; M.prs = [prObj(384, sha2)];
+    const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: "/bin/false" });
+    assert.equal(r2.code, 0, r2.out);
+    assert.equal(M.app.tokenReqs.length, 0, `no App token is minted while isolation is broken: ${r2.out}`);
+    assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 0);
+    assert.match(r2.out, /no reviewer isolation launcher at /);
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
 });
