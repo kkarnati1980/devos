@@ -209,14 +209,16 @@ rerun_cigate() {  # sha
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 # Codex PR303-r2: `app_mint` runs in an `||`/`&&` list, where Bash ignores errexit, so (1) every step in it checks its
 # own status, (2) the attempt marker is written BEFORE the mint, so a tick mints at most once whatever happens, and
-# (3) the cached header counts only when its whole content is a well-formed installation-token header, written to a
-# temp file and renamed into place, so a failed or partial write is never used.
-APP_HDR_RE='^Authorization: Bearer ghs_[A-Za-z0-9_]{20,}$'
-app_hdr_ok() { [[ -f "$TMP/appauth" && "$(wc -l < "$TMP/appauth")" -eq 1 ]] && grep -qE "$APP_HDR_RE" "$TMP/appauth"; }
+# (3) the header is written to a temp file and renamed into place, and it counts only when its bytes are exactly the
+# header that was minted: Codex PR303-r3, a shape check cannot tell a shortened token or trailing bytes from the
+# real one, so the mint keeps the SHA-256 of the exact header (in memory only, never the token) and every use
+# compares the file against it. Any difference, of any length or content, means no App token this tick.
+APP_HDR_SUM=""
+app_hdr_ok() { [[ -n "$APP_HDR_SUM" && -f "$TMP/appauth" ]] && [[ "$(sha256sum < "$TMP/appauth" | cut -d' ' -f1)" == "$APP_HDR_SUM" ]]; }
 app_token() {  # -> 0 with a valid $TMP/appauth; 1 (logged) when the App is misconfigured, GitHub refuses or a write fails
   if [[ -e "$TMP/appmint-tried" ]]; then app_hdr_ok; return; fi   # one mint per tick, success or not
   : > "$TMP/appmint-tried" || { log "App mode: cannot write the attempt marker"; return 1; }
-  app_mint || { rm -f "$TMP/appauth" "$TMP/appauth.new" "$TMP/jwtauth"; return 1; }
+  app_mint || { APP_HDR_SUM=""; rm -f "$TMP/appauth" "$TMP/appauth.new" "$TMP/jwtauth"; return 1; }
   app_hdr_ok || { rm -f "$TMP/appauth"; log "App mode: the installation token header is not well formed"; return 1; }
 }
 app_mint() {
@@ -241,7 +243,8 @@ app_mint() {
   rm -f "$TMP/jwtauth" "$TMP/resp"
   [[ "$tok" =~ ^ghs_[A-Za-z0-9_]{20,}$ ]] || { log "App mode: no installation token (check the App's 'Commit statuses: Read and write' permission)"; return 1; }
   ( umask 077; printf 'Authorization: Bearer %s\n' "$tok" > "$TMP/appauth.new" ) || { tok=""; log "App mode: cannot write the installation token"; return 1; }
-  tok=""
+  APP_HDR_SUM="$(printf 'Authorization: Bearer %s\n' "$tok" | sha256sum | cut -d' ' -f1)"; tok=""
+  [[ "$APP_HDR_SUM" =~ ^[0-9a-f]{64}$ ]] || { APP_HDR_SUM=""; log "App mode: cannot fingerprint the installation token header"; return 1; }
   mv -f -- "$TMP/appauth.new" "$TMP/appauth" || { log "App mode: cannot store the installation token"; return 1; }
 }
 

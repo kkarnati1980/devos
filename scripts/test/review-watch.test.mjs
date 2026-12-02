@@ -833,10 +833,12 @@ test("AT23 (Codex PR303-r1): an unreadable env file stops the tick before any cr
   assert.match(src, /\*\) die "cannot read the App settings/);
 });
 
-test("AT23 (Codex PR303-r2): a failed or partial App-token write mints once per tick and posts nothing", async () => {
-  // A PATH shim for `mv` breaks only the move of the installation-token header into place: "fail" makes it fail,
-  // "partial" leaves a truncated header and reports success. Every other mv is the real one.
-  for (const mode of ["fail", "partial"]) {
+test("AT23 (Codex PR303-r2, r3): a failed or partial App-token write mints once per tick and posts nothing", async () => {
+  // A PATH shim for `mv` breaks only the move of the installation-token header into place and reports success for
+  // every mode but "fail": "partial" leaves 20 bytes; "short" drops the token's last 3 characters but keeps the
+  // newline (still 20+ characters after ghs_); "trailing" appends bytes with no newline after a complete header.
+  // Every other mv is the real one.
+  for (const mode of ["fail", "partial", "short", "trailing"]) {
     reset(); M.green = true;
     const sha = crypto.randomBytes(20).toString("hex");
     M.prs = [prObj(370, sha)];
@@ -845,8 +847,14 @@ test("AT23 (Codex PR303-r2): a failed or partial App-token write mints once per 
     fs.writeFileSync(path.join(bin, "mv"), `#!/usr/bin/env bash
 dst="\${@: -1}"
 if [[ "$dst" == */appauth ]]; then
-  if [[ "${mode}" == fail ]]; then exit 1; fi
-  head -c 20 "\${@: -2:1}" > "$dst"; exit 0
+  src="\${@: -2:1}"
+  case "${mode}" in
+    fail) exit 1 ;;
+    partial) head -c 20 "$src" > "$dst" ;;
+    short) sed -E 's/...$//' "$src" > "$dst" ;;
+    trailing) { cat "$src"; printf 'x'; } > "$dst" ;;
+  esac
+  rm -f "$src"; exit 0
 fi
 exec /bin/mv "$@"
 `, { mode: 0o755 });
