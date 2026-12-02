@@ -127,11 +127,12 @@ test("AT12a: a bad query is 400 before the store; no reader → 503; a store fai
     const c = await session(s.port);
     for (const [q, code] of [
       ["limit=0", "invalid:limit"], ["limit=101", "invalid:limit"], ["limit=abc", "invalid:limit"], ["limit=1&limit=2", "invalid:limit"],
-      ["after=UPPER", "invalid:after"], ["after=%3Cscript%3E", "invalid:after"], ["sort=name", "unknown-field:sort"],
+      ["after=UPPER", "invalid:after"], ["after=%3Cscript%3E", "invalid:after"], ["sort=name", "unknown-field"], ["%3Cimg%3E=1", "unknown-field"],
     ]) {
       const r = await request(s.port, "GET", `/projects?${q}`, { cookie: c });
       assert.equal(r.status, 400, q);
       assert.equal(r.json.code, code, q);
+      assert.ok(!r.text.includes("sort") && !r.text.includes("<img"), "the caller's key is never echoed");
     }
     assert.equal(reader.calls.length, 0, "no store call for a bad query");
   } finally {

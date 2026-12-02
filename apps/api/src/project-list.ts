@@ -37,7 +37,8 @@ export interface ProjectListItem {
 /** BS-A01: the query is validated before anything reaches the store. Returns a code on failure. */
 export function parseListQuery(q: Record<string, unknown> | undefined): { after: string | null; limit: number } | string {
   const query = q ?? {};
-  for (const k of Object.keys(query)) if (k !== "after" && k !== "limit") return `unknown-field:${k}`;
+  // A fixed code: the caller's key is never echoed back (PR302-r1).
+  for (const k of Object.keys(query)) if (k !== "after" && k !== "limit") return "unknown-field";
   let limit = PROJECT_LIST_DEFAULT;
   if (query.limit !== undefined) {
     if (typeof query.limit !== "string" || !/^[1-9][0-9]{0,2}$/.test(query.limit)) return "invalid:limit";
