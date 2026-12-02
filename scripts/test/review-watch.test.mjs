@@ -730,6 +730,12 @@ test("AT23: the installer keeps App lines on a token rotation and never prints t
   assert.match(src, /install -m 600 "\$APP_KEY_FILE" "\$APPKEY"/);
   assert.ok(src.indexOf("repos/kkarnati1980/devos/installation") < src.indexOf('install -m 600 "$APP_KEY_FILE"'), "probes run before anything is written");
   assert.match(src, /shred -u "\$APP_KEY_FILE"/);
+  // Codex PR301-r1: a re-install probes the configured key under the watcher's rules; same file by inode; no links.
+  assert.match(src, /AID="\$\(envget GITHUB_APP_ID\)"; KEYSRC="\$\(envget GITHUB_APP_KEY\)"; AINST="\$\(envget GITHUB_APP_INSTALLATION_ID\)"/);
+  assert.match(src, /\[\[ "\$\(stat -c %a "\$KEYSRC"\)" == 600 \]\] \|\| fail/);
+  assert.match(src, /== "\$AINST" \]\] \|\| fail/);
+  assert.match(src, /\[\[ ! "\$APP_KEY_FILE" -ef "\$APPKEY" \]\]/);
+  assert.match(src, /! -L "\$\{APP_KEY_FILE:-\}"/);
   assert.doesNotMatch(src, /echo "\$jwt"|printf '%s\\n' "\$jwt"|cat "\$APPKEY"|cat "\$TMP\/jwt"/, "the JWT and the key are never printed");
   execFileSync("bash", ["-n", path.join(ROOT, "scripts/review/install-review-watch.sh")]);
 });

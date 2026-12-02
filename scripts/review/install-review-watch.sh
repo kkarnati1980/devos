@@ -67,13 +67,19 @@ echo "  (write access to comments and statuses is proven by the first real revie
 echo "==> 2b/4 GitHub App for codex-review (DEVOS-276)"
 APPKEY="$DIR/github-app.pem"
 # Pre-review: the candidate id and key are probed first; nothing is written unless every probe passes.
-AID="${APP_ID:-$(sed -n 's/^GITHUB_APP_ID=//p' "$ENVF" | head -n1 | tr -d '\r\n')}"
-KEYSRC="$APPKEY"
+envget() { sed -n "s/^$1=//p" "$ENVF" | head -n1 | tr -d '\r\n'; }
+AID="$(envget GITHUB_APP_ID)"; KEYSRC="$(envget GITHUB_APP_KEY)"; AINST="$(envget GITHUB_APP_INSTALLATION_ID)"
 if [[ -n "${APP_ID:-}${APP_KEY_FILE:-}" ]]; then
   [[ "${APP_ID:-}" =~ ^[1-9][0-9]{0,11}$ ]] || fail "APP_ID must be the App ID number from the App's settings page"
-  [[ -f "${APP_KEY_FILE:-}" ]] || fail "APP_KEY_FILE must be the path of the downloaded .pem file"
+  [[ -f "${APP_KEY_FILE:-}" && ! -L "${APP_KEY_FILE:-}" ]] || fail "APP_KEY_FILE must be the path of the downloaded .pem file itself (not a link)"
   openssl pkey -in "$APP_KEY_FILE" -noout 2>/dev/null || fail "that file is not a private key (download it again from the App's settings page)"
-  KEYSRC="$APP_KEY_FILE"
+  AID="$APP_ID"; KEYSRC="$APP_KEY_FILE"; AINST=""   # new App lines replace the old ones, installation id included
+elif [[ -n "$AID$KEYSRC$AINST" ]]; then
+  # Codex PR301-r1: a re-install checks the configuration the watcher will actually use, with the watcher's own rules.
+  [[ "$AID" =~ ^[1-9][0-9]{0,11}$ ]] || fail "GITHUB_APP_ID in $ENVF is not a number: re-run with APP_ID and APP_KEY_FILE"
+  [[ "$KEYSRC" =~ ^/[A-Za-z0-9._/-]+$ && "$KEYSRC" != *..* && -f "$KEYSRC" ]] || fail "GITHUB_APP_KEY in $ENVF is not a key file: re-run with APP_ID and APP_KEY_FILE"
+  [[ "$(stat -c %a "$KEYSRC")" == 600 ]] || fail "the App key $KEYSRC must have mode 600 (the watcher refuses it): chmod 600 $KEYSRC"
+  [[ -z "$AINST" || "$AINST" =~ ^[1-9][0-9]{0,15}$ ]] || fail "GITHUB_APP_INSTALLATION_ID in $ENVF is not a number"
 fi
 if [[ -n "$AID" ]]; then
   b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
@@ -88,8 +94,9 @@ if [[ -n "$AID" ]]; then
   rm -f "$TMP/jwt"
   [[ "$c" == 200 ]] || fail "the App is not installed on kkarnati1980/devos (HTTP $c): open the App's page, Install App, choose devos; nothing was changed"
   [[ "$(jq -r '.permissions.statuses // empty' "$TMP/inst")" == write ]] || fail "the App needs 'Commit statuses: Read and write' (App settings, Permissions); nothing was changed"
+  [[ -z "$AINST" || "$(jq -r '.id // empty' "$TMP/inst")" == "$AINST" ]] || fail "GITHUB_APP_INSTALLATION_ID in $ENVF is not this App's installation on devos: re-run with APP_ID and APP_KEY_FILE"
   if [[ -n "${APP_KEY_FILE:-}" ]]; then
-    if [[ "$(realpath "$APP_KEY_FILE")" != "$(realpath -m "$APPKEY")" ]]; then
+    if [[ ! "$APP_KEY_FILE" -ef "$APPKEY" ]]; then   # same inode (Codex PR301-r1: hard links), not path strings
       install -m 600 "$APP_KEY_FILE" "$APPKEY"
       shred -u "$APP_KEY_FILE" 2>/dev/null || rm -f "$APP_KEY_FILE"
     fi
