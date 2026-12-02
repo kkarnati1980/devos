@@ -727,7 +727,11 @@ test("AT23: without App settings the watcher is unchanged: codex-review is poste
 test("AT23: the installer keeps App lines on a token rotation and never prints the key or a JWT", () => {
   const src = fs.readFileSync(path.join(ROOT, "scripts/review/install-review-watch.sh"), "utf8");
   assert.match(src, /grep -E '\^GITHUB_APP_\(ID\|KEY\|INSTALLATION_ID\)=' "\$ENVF" 2>\/dev\/null \|\| true; \} > "\$ENVF.new"/, "rotation keeps the App lines");
-  assert.match(src, /install -m 600 "\$APP_KEY_FILE" "\$APPKEY"/);
+  assert.match(src, /install -m 600 "\$APP_KEY_FILE" "\$APPKEY.tmp" && mv -f "\$APPKEY.tmp" "\$APPKEY"/);
+  // Codex PR301-r3: key first (per-App path, by rename), then the env lines, then the old key is removed.
+  const iKey = src.indexOf('mv -f "$APPKEY.tmp" "$APPKEY"'), iEnv = src.indexOf('mv "$ENVF.new" "$ENVF"; chmod 600 "$ENVF"\n    if'), iOld = src.indexOf('shred -u "$OLDKEY"');
+  assert.ok(iKey > 0 && iEnv > iKey && iOld > iEnv, "key, then env, then the old key");
+  assert.match(src, /APPKEY="\$DIR\/github-app-\$APP_ID.pem"/);
   assert.ok(src.indexOf("repos/kkarnati1980/devos/installation") < src.indexOf('install -m 600 "$APP_KEY_FILE"'), "probes run before anything is written");
   assert.match(src, /shred -u "\$APP_KEY_FILE"/);
   // Codex PR301-r1: a re-install probes the configured key under the watcher's rules; same file by inode; no links.
@@ -736,7 +740,7 @@ test("AT23: the installer keeps App lines on a token rotation and never prints t
   assert.match(src, /== "\$AINST" \]\] \|\| fail/);
   assert.match(src, /\[\[ ! "\$APP_KEY_FILE" -ef "\$APPKEY" \]\]/);
   assert.match(src, /! -L "\$\{APP_KEY_FILE:-\}"/);
-  assert.match(src, /elif \[\[ "\$\(realpath "\$APP_KEY_FILE"\)" != "\$\(realpath "\$APPKEY"\)" \]\]; then\n\s+rm -f "\$APP_KEY_FILE"/, "a second hard link to the key is removed, never shredded");
+  assert.match(src, /if \[\[ "\$APP_KEY_FILE" -ef "\$APPKEY" \]\]; then rm -f "\$APP_KEY_FILE"/, "a second hard link to the key is removed, never shredded");
   assert.doesNotMatch(src, /echo "\$jwt"|printf '%s\\n' "\$jwt"|cat "\$APPKEY"|cat "\$TMP\/jwt"/, "the JWT and the key are never printed");
   execFileSync("bash", ["-n", path.join(ROOT, "scripts/review/install-review-watch.sh")]);
 });
@@ -766,5 +770,17 @@ test("AT23 (Codex PR301-r2): a pending retry status whose post failed is re-post
     assert.ok(!fs.existsSync(pend));
     await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: failing });
     assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 1, "posted once");
+    // Codex PR301-r3: an unposted pending status is dropped when its retry is closed, and never replayed after.
+    reset(); M.green = true; M.prs = [prObj(330, sha)]; M.app.refuseToken = true;
+    fs.rmSync(path.join(d, "watch", `${sha}.retry_at`), { force: true });
+    await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: failing });   // attempt 2 fails; its pending post is refused
+    assert.ok(fs.existsSync(pend));
+    M.app.refuseToken = false; M.prs = [];                     // the PR closes: the retry is closed
+    const rc = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: failing });
+    assert.match(rc.out, /pending retry closed/, rc.out);
+    assert.ok(!fs.existsSync(pend), "dropped with the close");
+    M.prs = [prObj(330, sha)];                                  // the same head returns during the back-off
+    await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: failing });
+    assert.ok(!M.statuses.some((x) => x.context === "codex-review" && x.state === "pending"), "the closed retry is not replayed");
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
 });

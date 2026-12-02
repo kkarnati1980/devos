@@ -2,7 +2,7 @@
 # DevOS — install the review watcher on the DevOS server (DEVOS-60)
 # Version: 1.2.0
 # v1.2.0 (DEVOS-276, GI-3c): APP_ID=<digits> APP_KEY_FILE=<downloaded .pem> switches the watcher to App mode: the key
-#   is checked, moved to /root/.devos/github-app.pem (600; the download is shredded), GITHUB_APP_ID/GITHUB_APP_KEY
+#   is checked, moved to /root/.devos/github-app-<id>.pem (600; the download is shredded), GITHUB_APP_ID/GITHUB_APP_KEY
 #   go into github-review.env, and a JWT probe proves the App is installed on the repo and names its bot login.
 # v1.1.1 (DEVOS-172): RETRY_FAILED=1 also clears the watcher's retry counters (fails, retry_at).
 # v1.1.0: RETRY_FAILED=1 also clears the v1.1.0 per-SHA publication state (msg, state, commented, statused,
@@ -65,7 +65,6 @@ pass "token can read PRs ($n open), commits, workflow runs and statuses; file mo
 echo "  (write access to comments and statuses is proven by the first real review, AT8)"
 
 echo "==> 2b/4 GitHub App for codex-review (DEVOS-276)"
-APPKEY="$DIR/github-app.pem"
 # Pre-review: the candidate id and key are probed first; nothing is written unless every probe passes.
 envget() { sed -n "s/^$1=//p" "$ENVF" | head -n1 | tr -d '\r\n'; }
 AID="$(envget GITHUB_APP_ID)"; KEYSRC="$(envget GITHUB_APP_KEY)"; AINST="$(envget GITHUB_APP_INSTALLATION_ID)"
@@ -96,15 +95,26 @@ if [[ -n "$AID" ]]; then
   [[ "$(jq -r '.permissions.statuses // empty' "$TMP/inst")" == write ]] || fail "the App needs 'Commit statuses: Read and write' (App settings, Permissions); nothing was changed"
   [[ -z "$AINST" || "$(jq -r '.id // empty' "$TMP/inst")" == "$AINST" ]] || fail "GITHUB_APP_INSTALLATION_ID in $ENVF is not this App's installation on devos: re-run with APP_ID and APP_KEY_FILE"
   if [[ -n "${APP_KEY_FILE:-}" ]]; then
+    # Codex PR301-r3: the key and the env lines switch together. The key goes to a per-App path through a rename, so
+    # the active key is never overwritten by another App's; the env file then switches by rename; only after that
+    # is the old App's key removed. An interruption at any point leaves a matching id and key in the env file. A tick
+    # that read the old lines just before the switch may fail to mint once: no status is posted, and the next tick
+    # publishes it (fail closed, behaviour 12).
+    OLDKEY="$(envget GITHUB_APP_KEY)"
+    APPKEY="$DIR/github-app-$APP_ID.pem"
     if [[ ! "$APP_KEY_FILE" -ef "$APPKEY" ]]; then   # same inode (Codex PR301-r1: hard links), not path strings
-      install -m 600 "$APP_KEY_FILE" "$APPKEY"
-      shred -u "$APP_KEY_FILE" 2>/dev/null || rm -f "$APP_KEY_FILE"
-    elif [[ "$(realpath "$APP_KEY_FILE")" != "$(realpath "$APPKEY")" ]]; then
-      rm -f "$APP_KEY_FILE"   # Codex PR301-r2: a second hard link to the installed key; drop the link (never shred: same data)
+      install -m 600 "$APP_KEY_FILE" "$APPKEY.tmp" && mv -f "$APPKEY.tmp" "$APPKEY"
     fi
     chmod 600 "$APPKEY"
     ( umask 077; grep -v -E '^GITHUB_APP_(ID|KEY|INSTALLATION_ID)=' "$ENVF" > "$ENVF.new" || true
       printf 'GITHUB_APP_ID=%s\nGITHUB_APP_KEY=%s\n' "$APP_ID" "$APPKEY" >> "$ENVF.new" ); mv "$ENVF.new" "$ENVF"; chmod 600 "$ENVF"
+    if [[ "$(realpath "$APP_KEY_FILE")" != "$(realpath "$APPKEY")" ]]; then
+      if [[ "$APP_KEY_FILE" -ef "$APPKEY" ]]; then rm -f "$APP_KEY_FILE"   # a second hard link to the installed key: never shred (PR301-r2)
+      else shred -u "$APP_KEY_FILE" 2>/dev/null || rm -f "$APP_KEY_FILE"; fi
+    fi
+    if [[ -n "$OLDKEY" && -f "$OLDKEY" && ! "$OLDKEY" -ef "$APPKEY" && "$OLDKEY" == "$DIR"/github-app*.pem ]]; then
+      shred -u "$OLDKEY" 2>/dev/null || rm -f "$OLDKEY"   # the previous App's key, no longer named in the env file
+    fi
     pass "App key stored as $APPKEY (mode $(stat -c %a "$APPKEY")); the downloaded copy is removed"
   fi
   pass "App mode on: codex-review is posted by ${slug}[bot] (send Claude this name)"

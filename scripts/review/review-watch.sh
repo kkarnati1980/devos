@@ -63,7 +63,7 @@
 # Token:  /root/.devos/github-review.env (600), GITHUB_REVIEW_TOKEN=..., fine-grained, devos repo only:
 #         Pull requests RW, Commit statuses RW, Actions R, Contents R, Metadata R. Read with sed, never sourced,
 #         passed to curl via a 600 header file, never printed.
-#         App mode (v1.7.0): GITHUB_APP_ID=<digits>, GITHUB_APP_KEY=/root/.devos/github-app.pem (600) and optionally
+#         App mode (v1.7.0): GITHUB_APP_ID=<digits>, GITHUB_APP_KEY=/root/.devos/github-app-<id>.pem (600) and optionally
 #         GITHUB_APP_INSTALLATION_ID=<digits> in the same file; `codex-review` is then posted by the App.
 set -euo pipefail
 
@@ -373,7 +373,7 @@ for i in $(seq 0 $((count - 1))); do
   retry_at="$(cat "$STATE/$sha.retry_at" 2>/dev/null || true)"
   if [[ "$retry_at" =~ ^[0-9]{1,12}$ ]] && (( retry_at > tick_now && retry_at <= tick_now + REVIEW_RETRY_CAP )); then
     log "PR #$pr ${sha:0:7}: review could not run earlier; retry after $(date -u -d "@$retry_at" +%FT%TZ)"
-    if [[ -s "$STATE/$sha.pending-unposted" && $DRY -eq 0 ]]; then
+    if [[ -s "$STATE/$sha.pending-unposted" && ! -e "$STATE/$sha.retry-closed" && $DRY -eq 0 ]]; then
       if set_status "$sha" pending "$(cat "$STATE/$sha.pending-unposted")"; then rm -f "$STATE/$sha.pending-unposted"; log "PR #$pr ${sha:0:7}: pending retry status posted"; fi
     fi
     continue
@@ -486,7 +486,8 @@ for f in "$STATE"/*.retry_at; do
   [[ -n "${heads[$sha]:-}" || -s "$STATE/$sha.msg" || -e "$STATE/$sha.retry-closed" ]] && continue
   if [[ $DRY -eq 1 ]]; then log "${sha:0:7}: WOULD close the pending retry (no longer a PR head)"; continue; fi
   if set_status "$sha" error "Codex review could not run; not retried: no longer a PR head"; then
-    : > "$STATE/$sha.retry-closed"; log "${sha:0:7}: pending retry closed (no longer a PR head)"
+    : > "$STATE/$sha.retry-closed"; rm -f "$STATE/$sha.pending-unposted"   # Codex PR301-r3: never replayed after a close
+    log "${sha:0:7}: pending retry closed (no longer a PR head)"
   else log "${sha:0:7}: could not close the pending retry; will try again"; fi
 done
 
