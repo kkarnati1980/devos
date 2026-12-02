@@ -314,7 +314,7 @@ done
 [[ -z "$(ls -A -- "$tmp" 2>/dev/null)" && -z "$(ls -A -- "/proc/$PPID/root$tmp" 2>/dev/null)" ]] || no "readable: $tmp"
 for f in "$iso" "${iso%/*}" "$dir" "$self" "$runner" "$@"; do [[ ! -w "$f" ]] || no "writable: $f"; done
 exit 0'
-APP_WHY=""
+APP_WHY=""; HB_NOTE=""   # tick variables; never inherited from the service environment
 app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says why not
   [[ "$APP_ID" =~ ^[1-9][0-9]{0,11}$ ]] || { APP_WHY="GITHUB_APP_ID is not a number"; return 1; }
   # Codex PR305-r4, r5-1: the key must be a plain regular file at its own real path (no symlink, no symlinked
