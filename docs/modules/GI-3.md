@@ -45,7 +45,8 @@ Every merge into `main` goes through one function that refuses unless the stored
 
 ## Green (DEVOS-143)
 - **GC5** is AT5 (script side).
-- **GC4** (direct merge refused, direct push rejected) is completed in two parts. **GI-3b** (DEVOS-145): direct and force pushes are rejected, and a direct merge without a `codex-review` success and a GitHub Actions `ci-gate` success is refused (ruleset 28391256). **GI-3c** (DEVOS-276): a direct merge whose `codex-review` success was not posted by the review watcher is refused (acceptance test GC4b). Evidence for both goes on DEVOS-140.
+- **GC4** (direct merge refused, direct push rejected) is completed by GI-3b's ruleset; evidence goes on DEVOS-140.
+  - *Added 2 Dec 2026 (runner-b):* the ruleset delivers it in two tasks. **GI-3b** (DEVOS-145): direct and force pushes are rejected, and a direct merge without a `codex-review` success and a GitHub Actions `ci-gate` success is refused (ruleset 28391256). **GI-3c** (DEVOS-276): a direct merge whose `codex-review` success was not posted by the review watcher is refused (acceptance test GC4b). Evidence for both goes on DEVOS-140.
 
 ## DEVOS-148: backoff between GET retries (runner-b, 13 Nov 2026, ADR-0013)
 - Codex PR67-r2 (low): `githubClient` retried a failed GET at once, so a short GitHub blip used up every retry together. Now each retry waits `backoffMs(i)`: base 500 ms doubling per attempt, capped at 4 s, with "equal jitter" (a random point in the upper half), so retries from two runners do not line up and the wait is never near zero. A random source outside [0, 1] or NaN is clamped. **Runner decision:** equal rather than full jitter, because a full-jitter wait of ~0 ms is the immediate retry this issue removes.
