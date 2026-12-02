@@ -58,6 +58,7 @@ before(async () => {
       if (p === "/repos/kkarnati1980/devos/commits/main" && M.hangMain) return; // never answers
       if (p === "/repos/kkarnati1980/devos/commits/main") return M.failMain ? send(502, {}) : send(200, { sha: MAIN });
       if (p === "/repos/kkarnati1980/devos/actions/runs") {
+        if (M.failRuns) return send(403, { message: "Resource not accessible" });
         if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { workflow_runs: [{ workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
         if (M.runs) return send(200, { workflow_runs: M.runs });
         return send(200, { workflow_runs: [M.green
@@ -726,13 +727,24 @@ test("AT23: without App settings the watcher is unchanged: codex-review is poste
 
 test("AT23: the installer keeps App lines on a token rotation and never prints the key or a JWT", () => {
   const src = fs.readFileSync(path.join(ROOT, "scripts/review/install-review-watch.sh"), "utf8");
-  assert.match(src, /grep -E '\^GITHUB_APP_\(ID\|KEY\|INSTALLATION_ID\)=' "\$ENVF" 2>\/dev\/null \|\| true; \} > "\$ENVF.new"/, "rotation keeps the App lines");
+  assert.match(src, /grep -E '\^GITHUB_APP_\[A-Z_\]\*=' "\$ENVF" 2>\/dev\/null \|\| true; \} > "\$CAND"/, "rotation keeps the App lines, in the candidate file");
   assert.match(src, /install -m 600 "\$APP_KEY_FILE" "\$APPKEY.tmp" && mv -f "\$APPKEY.tmp" "\$APPKEY"/);
   // Codex PR301-r3: key first (per-App path, by rename), then the env lines, then the old key is removed.
-  const iKey = src.indexOf('mv -f "$APPKEY.tmp" "$APPKEY"'), iEnv = src.indexOf('mv "$ENVF.new" "$ENVF"; chmod 600 "$ENVF"\n    if'), iOld = src.indexOf('shred -u "$OLDKEY"');
+  const iKey = src.indexOf('mv -f "$APPKEY.tmp" "$APPKEY"'), iEnv = src.indexOf('mv "$ENVF.new" "$ENVF"'), iOld = src.indexOf('shred -u "$OLDKEY"');
   assert.ok(iKey > 0 && iEnv > iKey && iOld > iEnv, "key, then env, then the old key");
   assert.match(src, /APPKEY="\$DIR\/github-app-\$APP_ID.pem"/);
   assert.ok(src.indexOf("repos/kkarnati1980/devos/installation") < src.indexOf('install -m 600 "$APP_KEY_FILE"'), "probes run before anything is written");
+  // Codex PR301-r4: every probe (token and App) runs before the scripts, the token or the key change under $DIR.
+  const iLastProbe = src.indexOf("repos/kkarnati1980/devos/installation");
+  for (const w of ['install -m 700 "$SRC/review-watch.sh"', 'install -m 700 "$SRC/review-commit.sh"', '> "$ENVF.new"', 'install -d -m 700 "$DIR"', 'install -m 600 "$APP_KEY_FILE"']) {
+    const i = src.indexOf(w);
+    assert.ok(i > iLastProbe, `${w} comes after the last probe`);
+    assert.equal(src.indexOf(w, i + 1), -1, `${w} appears once`);
+  }
+  assert.ok(src.indexOf('probe "/pulls?state=open"') < iLastProbe && src.indexOf('-H @"$TMP/auth"') > 0, "the token probes read the candidate token");
+  assert.doesNotMatch(src.slice(0, iLastProbe), /> "\$ENVF|mv [^\n]*"\$ENVF"/, "the live env file is not written before the probes");
+  assert.match(src, /OLDKEY=""; \[\[ -f "\$ENVF" \]\] && OLDKEY=/, "a first install (no env file yet) does not end the script under pipefail");
+  assert.match(src, /elif grep -q -E '\^GITHUB_APP_' "\$CAND"; then/, "any GITHUB_APP_ line is checked as App mode");
   assert.match(src, /shred -u "\$APP_KEY_FILE"/);
   // Codex PR301-r1: a re-install probes the configured key under the watcher's rules; same file by inode; no links.
   assert.match(src, /AID="\$\(envget GITHUB_APP_ID\)"; KEYSRC="\$\(envget GITHUB_APP_KEY\)"; AINST="\$\(envget GITHUB_APP_INSTALLATION_ID\)"/);
@@ -783,4 +795,48 @@ test("AT23 (Codex PR301-r2): a pending retry status whose post failed is re-post
     await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: failing });
     assert.ok(!M.statuses.some((x) => x.context === "codex-review" && x.state === "pending"), "the closed retry is not replayed");
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test("AT23 (Codex PR301-r4): any GITHUB_APP_* line means App mode; an incomplete App config fails closed, never the token", async () => {
+  for (const extra of [`GITHUB_APP_INSTALLATION_ID=${APP.inst}\n`, "GITHUB_APP_ID=\n", "GITHUB_APP_KEY=\n"]) {
+    reset(); M.green = true;
+    const sha = crypto.randomBytes(20).toString("hex");
+    M.prs = [prObj(340, sha)];
+    const { d, runner } = appDir();
+    try {
+      fs.writeFileSync(path.join(d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\n${extra}`, { mode: 0o600 });
+      const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+      assert.equal(r.code, 0, r.out);
+      assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 0, `${extra.trim()}: no codex-review status by anyone`);
+      assert.match(r.out, /codex-review status not posted: App mode is set but no App token/, extra);
+      assert.ok(!fs.existsSync(path.join(d, "watch", `${sha}.published`)), "left for a later tick");
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  }
+});
+
+test("AT23 (Codex PR301-r4): the pending replay runs even while CI is re-running or unreadable", async () => {
+  for (const ci of ["rerunning", "unreadable"]) {
+    reset(); M.green = true;
+    const sha = crypto.randomBytes(20).toString("hex");
+    M.prs = [prObj(350, sha)];
+    const { d } = appDir();
+    const failing = path.join(d, "fail.sh");
+    fs.writeFileSync(failing, "#!/usr/bin/env bash\necho 'ERROR: Quota exceeded.'\nexit 1\n", { mode: 0o755 });
+    try {
+      M.app.refuseToken = true;
+      await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: failing });
+      const pend = path.join(d, "watch", `${sha}.pending-unposted`);
+      assert.ok(fs.existsSync(pend), ci);
+      M.app.refuseToken = false;
+      if (ci === "rerunning") M.runs = [{ workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "in_progress", conclusion: null, path: ".github/workflows/ci.yml" }];
+      else M.failRuns = true;
+      const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: failing });
+      assert.match(r2.out, /pending retry status posted/, `${ci}: ${r2.out}`);
+      const cr = M.statuses.filter((x) => x.context === "codex-review");
+      assert.equal(cr.length, 1, ci);
+      assert.equal(cr[0].by, "app");
+      assert.equal(cr[0].state, "pending");
+      assert.ok(!fs.existsSync(pend), ci);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  }
 });

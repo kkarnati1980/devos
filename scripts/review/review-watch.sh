@@ -100,6 +100,9 @@ TMP="$(mktemp -d)"; chmod 700 "$TMP"; trap 'rm -rf "$TMP"' EXIT
 # v1.7.0 (DEVOS-276): App mode settings, read by name like the token; never sourced, never printed.
 envval() { sed -n "s/^$1=//p" "$ENVF" | head -n1 | tr -d '\r\n'; }
 APP_ID="$(envval GITHUB_APP_ID)"; APP_KEY="$(envval GITHUB_APP_KEY)"; APP_INST="$(envval GITHUB_APP_INSTALLATION_ID)"
+# Codex PR301-r4: App mode is on when the env file has ANY GITHUB_APP_* line, set or empty. An incomplete App config
+# then fails closed in app_mint (no status is posted); it never falls back to the personal token.
+APP_MODE=0; grep -q -E '^GITHUB_APP_' "$ENVF" && APP_MODE=1
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error. GH_AUTH: header file (default: token)
   local method="$1" path="$2" body="${3:-}" code
   local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}' -X "$method" -H @"${GH_AUTH:-$TMP/auth}"
@@ -224,7 +227,7 @@ app_mint() {
 
 set_status() {  # sha state description
   jq -n --arg s "$2" --arg d "${3:0:140}" '{state: $s, context: "codex-review", description: $d}' > "$TMP/status.json"
-  if [[ -n "$APP_ID$APP_KEY" ]]; then
+  if (( APP_MODE )); then
     # GI-3c: in App mode `codex-review` is only ever posted by the App, never with the personal token as a fallback.
     app_token || { log "codex-review status not posted: App mode is set but no App token"; return 1; }
     GH_AUTH="$TMP/appauth" gh_api POST "/repos/$REPO/statuses/$1" "$TMP/status.json" >/dev/null
@@ -349,6 +352,11 @@ for i in $(seq 0 $((count - 1))); do
     continue
   fi
 
+  # Codex PR301-r4: a pending retry status that could not be posted is replayed before the contract, CI and
+  # back-off checks, so an unreadable or re-running CI never holds it back for the whole back-off (AT23).
+  if [[ -s "$STATE/$sha.pending-unposted" && ! -e "$STATE/$sha.retry-closed" && $DRY -eq 0 ]]; then
+    if set_status "$sha" pending "$(cat "$STATE/$sha.pending-unposted")"; then rm -f "$STATE/$sha.pending-unposted"; log "PR #$pr ${sha:0:7}: pending retry status posted"; fi
+  fi
   if [[ -z "$contract" || "$contract" == *..* ]]; then
     log "PR #$pr ${sha:0:7}: no valid 'Review-Contract: docs/....md' line"
     if [[ ! -e "$STATE/$sha.nocontract" && $DRY -eq 0 ]]; then
@@ -373,9 +381,6 @@ for i in $(seq 0 $((count - 1))); do
   retry_at="$(cat "$STATE/$sha.retry_at" 2>/dev/null || true)"
   if [[ "$retry_at" =~ ^[0-9]{1,12}$ ]] && (( retry_at > tick_now && retry_at <= tick_now + REVIEW_RETRY_CAP )); then
     log "PR #$pr ${sha:0:7}: review could not run earlier; retry after $(date -u -d "@$retry_at" +%FT%TZ)"
-    if [[ -s "$STATE/$sha.pending-unposted" && ! -e "$STATE/$sha.retry-closed" && $DRY -eq 0 ]]; then
-      if set_status "$sha" pending "$(cat "$STATE/$sha.pending-unposted")"; then rm -f "$STATE/$sha.pending-unposted"; log "PR #$pr ${sha:0:7}: pending retry status posted"; fi
-    fi
     continue
   fi
   # DEVOS-116: green and unreviewed. Remember when this SHA was first seen green (kept across ticks), and
