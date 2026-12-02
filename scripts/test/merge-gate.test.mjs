@@ -182,6 +182,16 @@ test("AT5b a merge PUT that fails in flight is read back: merged → exit 0; not
   assert.match(out.join("\n"), /not merged/);
 });
 
+test("AT10 GI-3b: every check the main ruleset requires is also enforced by the Release script", () => {
+  const listed = DEFAULT_CONFIG.rulesetRequiredChecks;
+  assert.ok(Array.isArray(listed), "required-checks.json records the ruleset's required checks");
+  assert.ok(listed.includes("codex-review"), "codex-review is the ruleset's first required check (ruleset 28391256)");
+  assert.equal(new Set(listed).size, listed.length, "no duplicates");
+  for (const name of listed) {
+    assert.ok(name === DEFAULT_CONFIG.codexContext || DEFAULT_CONFIG.requiredCheckRuns.includes(name), `${name} is required by the ruleset but not enforced by merge.mjs`);
+  }
+});
+
 test("AT6 a required check run (e.g. the CI aggregator or floor guard once listed) must report success", async () => {
   const config = { ...DEFAULT_CONFIG, requiredCheckRuns: ["floor-guard"] };
   assert.deepEqual(DEFAULT_CONFIG.requiredCheckRuns, ["floor-guard"], "GI-1b: the floor guard is a required check");

@@ -3,6 +3,7 @@
   "codexContext": "codex-review",
   "codexCreator": "kkarnati1980",
   "requiredCheckRuns": ["floor-guard"],
+  "rulesetRequiredChecks": ["codex-review"],
   "floorGuard": {
     "check": "floor-guard",
     "workflowPath": ".github/workflows/floor-guard.yml",

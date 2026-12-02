@@ -38,9 +38,10 @@ Every merge into `main` goes through one function that refuses unless the stored
 | AT7 | A closed, draft, wrong-base or fork-headed PR, or another status that is failure, error or pending, refuses |
 | AT8 | `--dry-run` never merges; a failure among check runs on page 2 is seen |
 | AT9 | Bad arguments (including a `--repo` segment of dots), a network failure or persistent 5xx exit 2 with no merge; two 5xx on GET are retried; every call carries a timeout; the token never appears in output |
+| AT10 | (GI-3b) `rulesetRequiredChecks` in `required-checks.json` lists `codex-review`, has no duplicates, and every name in it is enforced by the script (it is `codexContext` or is in `requiredCheckRuns`) |
 
 ## Pass rule
-`node --test scripts/test/merge-gate.test.mjs` exits 0 with 12 tests passing, and the diff touches only the owned files above.
+`node --test scripts/test/merge-gate.test.mjs` exits 0 with every test passing (AT1–AT10), and the diff touches only the owned files above.
 
 ## Green (DEVOS-143)
 - **GC5** is AT5 (script side).
@@ -50,3 +51,9 @@ Every merge into `main` goes through one function that refuses unless the stored
 - Codex PR67-r2 (low): `githubClient` retried a failed GET at once, so a short GitHub blip used up every retry together. Now each retry waits `backoffMs(i)`: base 500 ms doubling per attempt, capped at 4 s, with "equal jitter" (a random point in the upper half), so retries from two runners do not line up and the wait is never near zero. A random source outside [0, 1] or NaN is clamped. **Runner decision:** equal rather than full jitter, because a full-jitter wait of ~0 ms is the immediate retry this issue removes.
 - The sleep and the random source are injectable (`githubClient({ sleep, random })`, `main(argv, { sleep })`); tests never wait for real.
 - **Tests** (`scripts/test/merge-gate.test.mjs`): two 502s then success → two waits, in [250, 500] and [500, 1000] ms; no failures → no wait; a GET network error → retried after one wait; the merge PUT failing in flight → no wait and no retry (read back); exact schedule at jitter 0 and 1, the cap, and clamping of bad random values. AT9 passes the fake sleep.
+
+## GI-3b: the `main` ruleset recorded (DEVOS-145, runner-b, 2 Dec 2026, ADR-0013)
+- **Applied by KK** in the GitHub UI on 30 Nov 2026, 18:09 IST: ruleset `main-protect` (id 28391256). He holds admin, so the H3 token was not needed. GC4 verified the same day (evidence on DEVOS-140 and in ADR-0015).
+- **`rulesetRequiredChecks`** (new field in `required-checks.json`) mirrors the ruleset's `required_status_checks` list. It starts as `["codex-review"]`. **Runner decision:** a separate field rather than adding `codex-review` to `requiredCheckRuns`, because `codex-review` is a commit status, not a check run; listing it in `requiredCheckRuns` would make step 2 look for a check run that never exists and refuse every merge. The script already enforces it through `codexContext` (step 3).
+- **AT10** keeps the two in step: a check the ruleset requires but the script does not enforce fails the test. When KK adds the next check (the `ci-gate` aggregator, then `floor-guard`) to the ruleset, the same PR that records it here adds it to `rulesetRequiredChecks` and, if not already there, to `requiredCheckRuns`.
+- Pass rule for this section: `node --test scripts/test/merge-gate.test.mjs` exits 0 with AT10 passing.

@@ -19,3 +19,29 @@ Until now, D1 ("green CI and a Codex PASS on the same SHA") was applied by instr
 - A commit after a PASS voids it: statuses are read per head SHA, and GitHub's 409 on a moved head is reported, never retried.
 - Until GI-3b is applied, a runner that ignores its instructions could still merge directly; the ruleset closes that.
 - The cloud runner sessions authenticate to GitHub through the MCP connector, not a local token. Until they hold a token the script can use, they run the same checks by hand in the script's order and merge pinned to the SHA; the coordinator's prompt update sets which.
+
+## Update — GI-3b applied (DEVOS-145, runner-b, 2 Dec 2026, 18:19 IST)
+KK created the ruleset in the GitHub UI on 30 Nov 2026 at 18:09 IST. He holds admin, so the H3 token in item 5 was not needed. The repo owner has no bypass on this ruleset (`bypass_actors` is empty).
+
+`gh api repos/kkarnati1980/devos/rulesets/28391256` → exit 0 (read 2026-12-02T12:49Z, 18:19 IST, 2 Dec 2026):
+```json
+{"id":28391256,"name":"main-protect","target":"branch","source_type":"Repository","source":"kkarnati1980/devos","enforcement":"active",
+ "conditions":{"ref_name":{"exclude":[],"include":["~DEFAULT_BRANCH"]}},
+ "rules":[{"type":"deletion"},{"type":"non_fast_forward"},
+  {"type":"pull_request","parameters":{"required_approving_review_count":0,"dismiss_stale_reviews_on_push":false,"required_reviewers":[],"require_code_owner_review":false,"require_last_push_approval":false,"required_review_thread_resolution":false,"require_extra_approval_for_unattributed_changes":false,"allowed_merge_methods":["merge","squash","rebase"]}},
+  {"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"do_not_enforce_on_create":false,"required_status_checks":[{"context":"codex-review","integration_id":null}]}}],
+ "created_at":"2026-11-30T12:39:24.300Z","updated_at":"2026-11-30T12:39:24.365Z","bypass_actors":[],"current_user_can_bypass":"never"}
+```
+
+**GC4 probe** (coordinator, 30 Nov 2026, 18:11 IST): an empty commit on origin/main pushed with `git push origin HEAD:refs/heads/main` → exit 1:
+```
+remote: error: GH013: Repository rule violations found for refs/heads/main.
+- Changes must be made through a pull request.
+- Required status check "codex-review" is expected.
+ ! [remote rejected] HEAD -> main (push declined due to repository rule violations)
+```
+origin/main stayed at `bae4fe35`.
+
+- Items 5 and 7 are now in force: direct and force pushes, deletion, and merging a head that does not contain `main` (strict) are refused by GitHub.
+- `scripts/release/required-checks.json` records the ruleset's required checks in `rulesetRequiredChecks` (`["codex-review"]`); AT10 in `merge-gate.test.mjs` fails if the ruleset list names a check the script does not enforce. Why a separate field: GI-3 contract, "GI-3b" section.
+- **Still to add, one at a time, each only after it reports on every PR:** the `ci-gate` aggregator (DEVOS-139), then `floor-guard` (DEVOS-141). KK adds each in the GitHub UI (Settings → Rules → main-protect); the PR that records it updates `rulesetRequiredChecks`.
