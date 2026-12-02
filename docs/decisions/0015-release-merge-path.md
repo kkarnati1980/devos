@@ -46,3 +46,16 @@ origin/main stayed at `bae4fe35`.
 - **Residual (pre-review, 2 Dec):** the ruleset requires a `codex-review` status by name only (`integration_id: null`), so GitHub accepts it from any account with `statuses: write`, including a workflow's `GITHUB_TOKEN` as `github-actions[bot]`. Item 6's "only the watcher's PASS counts" is enforced by `merge.mjs` (AT2), not by the ruleset. A merge that bypasses the script could therefore pass the backstop with a forged status. Closing it needs the watcher to post through a dedicated GitHub App, whose `integration_id` the ruleset can then pin. That is the same follow-up item 6 already names, tracked as a checklist line on DEVOS-143.
 - `scripts/release/required-checks.json` records the ruleset's required checks in `rulesetRequiredChecks` (`["codex-review"]`); AT10 in `merge-gate.test.mjs` fails if the ruleset list names a check the script does not enforce. Why a separate field: GI-3 contract, "GI-3b" section.
 - **Still to add, one at a time, each only after it reports on every PR:** the `ci-gate` aggregator (DEVOS-139), then `floor-guard` (DEVOS-141). KK adds each in the GitHub UI (Settings → Rules → main-protect); the PR that records it updates `rulesetRequiredChecks`.
+
+### `ci-gate` added (DEVOS-145, runner-b, 2 Dec 2026, 19:16 IST)
+Before adding it, `ci-gate` reported `success` on the head of every open PR (#276, #282, #288, #289, #292, #298 and #299). KK added it in the GitHub UI on 2 Dec 2026 at 19:15 IST, pinned to **GitHub Actions**, so a status or check named `ci-gate` from any other source does not satisfy it. That answers Codex PR299-r1's "no green CI on a direct merge": `ci-gate` is the aggregator, and it fails unless every other check on the SHA, floor-guard included, has passed or been disposed of.
+
+`gh api repos/kkarnati1980/devos/rulesets/28391256` → exit 0 (read 2026-12-02T13:46Z, 19:16 IST):
+```json
+"updated_at":"2026-12-02T13:45:45.721Z",
+{"type":"required_status_checks","parameters":{"do_not_enforce_on_create":false,"required_status_checks":[{"context":"codex-review","integration_id":null},{"context":"ci-gate","integration_id":15368}],"strict_required_status_checks_policy":true}}
+```
+(`15368` is GitHub Actions' app id. The other rules are unchanged from the 30 Nov record above.)
+
+- `required-checks.json`: `rulesetRequiredChecks` = `["codex-review", "ci-gate"]`, and `ci-gate` is added to `requiredCheckRuns`, so the Release script refuses a head without a successful `ci-gate` check run (AT6) and AT10 holds.
+- Still open: `floor-guard` as a ruleset check of its own, then the `codex-review` source pin (needs the watcher on a GitHub App; residual above).

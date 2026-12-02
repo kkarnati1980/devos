@@ -2,8 +2,8 @@
   "baseBranch": "main",
   "codexContext": "codex-review",
   "codexCreator": "kkarnati1980",
-  "requiredCheckRuns": ["floor-guard"],
-  "rulesetRequiredChecks": ["codex-review"],
+  "requiredCheckRuns": ["floor-guard", "ci-gate"],
+  "rulesetRequiredChecks": ["codex-review", "ci-gate"],
   "floorGuard": {
     "check": "floor-guard",
     "workflowPath": ".github/workflows/floor-guard.yml",
