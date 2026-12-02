@@ -328,9 +328,10 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
 reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the runner cannot reach the credentials
   local out f extra=()
   [[ -f "$ISOLATE" && ! -L "$ISOLATE" && -x "$ISOLATE" ]] || { APP_WHY="no reviewer isolation launcher at $ISOLATE (DEVOS-279)"; return 1; }
-  # Root lists what the reviewer cannot: every App key under $DIR and every file under $DIR/bin.
+  # Root lists what the reviewer cannot: every App key under $DIR and every file under $DIR/bin. Only the probe's
+  # stdout (its one-line reason) is kept; the launcher's or a shell's stderr noise never becomes the reason.
   for f in "$DIR"/github-app-*.pem "$DIR"/bin/*; do [[ -e "$f" || -L "$f" ]] && extra+=("$f"); done
-  out="$("$ISOLATE" "$APP_KEY" "$ENVF" "$TMP" -- bash -c "$isolate_probe" probe "$APP_KEY" "$ENVF" "$TMP" "$ISOLATE" "$SELF" "$DIR" "$RUNNER" "${extra[@]}" 2>&1)" \
+  out="$("$ISOLATE" "$APP_KEY" "$ENVF" "$TMP" -- bash -c "$isolate_probe" probe "$APP_KEY" "$ENVF" "$TMP" "$ISOLATE" "$SELF" "$DIR" "$RUNNER" "${extra[@]}" 2>/dev/null)" \
     || { APP_WHY="the reviewer isolation probe failed (${out:0:200})"; return 1; }
 }
 # Rule 10: the one place App-mode readiness is decided, once per tick, before any PR work. No call site checks an
