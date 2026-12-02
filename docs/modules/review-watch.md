@@ -187,7 +187,7 @@ Run the existing Codex review automatically on every new PR head, so a review no
 
 ## Pass rule
 - `node --test --test-concurrency=1 scripts/test/review-watch.test.mjs` exits 0 on the merged SHA (AT14–AT21, HB1–HB3).
-- The same command's two AT22 tests pass on the merged SHA (DEVOS-195).
+- The same command's two AT22 tests pass on the merged SHA (DEVOS-195), 18/18 tests in the file.
 - The same command's AT23 tests pass on the merged SHA (DEVOS-276).
 - All ten AT23 tests pass (the PR301-r4 and PR303-r1 to r5 cases included): 28/28 tests in the file (part (a)).
 - `bash -n scripts/review/review-watch.sh` and `bash -n scripts/review/install-review-watch.sh` exit 0.
