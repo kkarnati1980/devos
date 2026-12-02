@@ -2,7 +2,7 @@
 # DevOS — review watcher: run the Codex review automatically on each new PR head (DEVOS-60)
 # Version: 1.7.0
 # v1.7.0 (DEVOS-276, GI-3c): App mode. When github-review.env has any GITHUB_APP_* line (complete: an App id and a mode-600
-#   PEM key path, or the tick fails closed), every `codex-review` status is posted with a short-lived installation token of that GitHub App (an RS256
+#   PEM key path, or no `codex-review` status is posted), every `codex-review` status is posted with a short-lived installation token of that GitHub App (an RS256
 #   JWT signed with openssl, swapped for a token scoped to this repo and statuses: write), so the `main` ruleset can
 #   pin `codex-review` to the App and GitHub refuses one posted by anyone else. Reads, comments, the heartbeat and
 #   the ci-gate re-run keep the personal token. A configured but broken App fails closed: the status is not posted
@@ -247,7 +247,7 @@ app_mint() {
   # same stream (rule 5). No regex anchors are used, because Oniguruma's `^`/`$` also match at a newline.
   ( umask 077; GH_AUTH="$TMP/jwtauth" gh_api POST "/app/installations/$inst/access_tokens" "$TMP/tokreq.json" > "$TMP/tokresp" ) || { rm -f "$TMP/jwtauth" "$TMP/tokresp" "$TMP/resp"; log "App mode: no installation token (check the App's 'Commit statuses: Read and write' permission)"; return 1; }
   rm -f "$TMP/jwtauth" "$TMP/resp"
-  APP_HDR_SUM="$(set -o pipefail; umask 077; jq -j '.token | if type == "string" and length >= 20 and length <= 4096 and (explode | all(. >= 33 and . <= 126)) then "Authorization: Bearer \(.)\n" else error("unsafe token") end' "$TMP/tokresp" 2>/dev/null | tee "$TMP/appauth.new" | sha256sum | cut -d' ' -f1)" || APP_HDR_SUM=""
+  APP_HDR_SUM="$(set -o pipefail; umask 077; jq -n -j '[inputs] | if length != 1 then error("not one JSON text") else .[0].token end | if type == "string" and length >= 20 and length <= 4096 and (explode | all(. >= 33 and . <= 126)) then "Authorization: Bearer \(.)\n" else error("unsafe token") end' "$TMP/tokresp" 2>/dev/null | tee "$TMP/appauth.new" | sha256sum | cut -d' ' -f1)" || APP_HDR_SUM=""
   rm -f "$TMP/tokresp"
   [[ "$APP_HDR_SUM" =~ ^[0-9a-f]{64}$ ]] || { APP_HDR_SUM=""; rm -f "$TMP/appauth.new"; log "App mode: no installation token (check the App's 'Commit statuses: Read and write' permission)"; return 1; }
   mv -f -- "$TMP/appauth.new" "$TMP/appauth" || { log "App mode: cannot store the installation token"; return 1; }

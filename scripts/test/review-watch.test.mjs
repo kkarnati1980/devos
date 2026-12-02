@@ -47,6 +47,7 @@ before(async () => {
         const at = p.match(/^\/app\/installations\/(\d+)\/access_tokens$/);
         if (at && req.method === "POST" && Number(at[1]) === APP.inst) {
           M.app.tokenReqs.push(JSON.parse(body || "{}"));
+          if (M.app.rawBody) { res.writeHead(201, { "content-type": "application/json" }); return res.end(M.app.rawBody); }
           return M.app.refuseToken ? send(422, {}) : send(201, { token: M.app.token });
         }
         return send(404, {});
@@ -914,8 +915,10 @@ test("AT23 (Codex PR303-r4, r5): GitHub's token is opaque: a stateless token wit
     // Codex PR303-r5: values the shell would alter (command substitution drops NUL and trailing newlines) are refused
     // as GitHub sent them; so are a newline inside, a non-ASCII character and a non-string.
     { token: "ghs_" + "x".repeat(20) + "\n", ok: false }, { token: "ghs_" + "x".repeat(20) + "\u0000", ok: false },
-    { token: "ghs_" + "x".repeat(20) + "\nzz", ok: false }, { token: "ghs_" + "x".repeat(20) + "\u00e9", ok: false }, { token: 12345678901234567890, ok: false }]) {
-    reset(); M.green = true; M.app.token = c.token;
+    { token: "ghs_" + "x".repeat(20) + "\nzz", ok: false }, { token: "ghs_" + "x".repeat(20) + "\u00e9", ok: false }, { token: 12345678901234567890, ok: false },
+    // Pre-review L2: a body with two JSON texts would give two Authorization lines; it is refused.
+    { token: APP_TOKEN, raw: JSON.stringify({ token: APP_TOKEN }) + JSON.stringify({ token: "ghs_" + "q".repeat(30) }), ok: false }]) {
+    reset(); M.green = true; M.app.token = c.token; if (c.raw) M.app.rawBody = c.raw;
     M.prs = [prObj(380, crypto.randomBytes(20).toString("hex"))];
     const { d, runner } = appDir();
     try {
