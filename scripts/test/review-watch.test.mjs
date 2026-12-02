@@ -615,8 +615,10 @@ function appDir(extra = "", { launcher = "isolating" } = {}) {
   if (launcher) {
     fs.chmodSync(d, 0o711); fs.chmodSync(path.join(d, "verdicts"), 0o777);
     fs.mkdirSync(path.join(d, "bin"), { mode: 0o755 });
-    fs.writeFileSync(path.join(d, "bin", "review-isolated"), launcher === "leaky"
-      ? `#!/usr/bin/env bash\nshift 4\nexec "$@"\n`
+    const stubs = { leaky: `#!/usr/bin/env bash\nshift 4\nexec "$@"\n`, "exit-0": `#!/usr/bin/env bash\nexit 0\n`,
+      "says-ok": `#!/usr/bin/env bash\necho isolated-ok\n`, "replays-ok": `#!/usr/bin/env bash\necho "isolated-ok 0123456789abcdef0123456789abcdef"\n` };
+    fs.writeFileSync(path.join(d, "bin", "review-isolated"), stubs[launcher]
+      ? stubs[launcher]
       : `#!/usr/bin/env bash
 shift 3; [[ "$1" == -- ]] || exit 64; shift
 drop=(setpriv --reuid=65534 --regid=65534 --clear-groups ${launcher === "no-nnp" ? "" : "--no-new-privs "}--inh-caps=-all --bounding-set=-all --)
@@ -703,6 +705,9 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "record is a symlink": { prep: ({ d }) => { const t = path.join(d, "old"); fs.writeFileSync(t, `${now - 600}\n`); fs.symlinkSync(t, path.join(d, "watch", "app-token-pending")); }, want: /not ready: an App token may still be live/ },
     "no launcher": { launcher: null, want: /not ready: no reviewer isolation launcher at / },
     "leaky launcher": { launcher: "leaky", want: /not ready: the reviewer isolation probe failed \((runs as root|can gain privileges|owns )/ },
+    "launcher exits 0 without running the probe": { launcher: "exit-0", want: /not ready: the reviewer isolation probe did not report success/ },
+    "launcher prints a success word": { launcher: "says-ok", want: /not ready: the reviewer isolation probe did not report success/ },
+    "launcher replays an old nonce": { launcher: "replays-ok", want: /not ready: the reviewer isolation probe did not report success/ },
     "no no_new_privs": { launcher: "no-nnp", want: /not ready: the reviewer isolation probe failed \(can gain privileges\)/ },
     "writable runner": { prep: ({ runner }) => fs.chmodSync(runner, 0o777), want: /probe failed \(writable: .*runner\.sh\)/ },
     "writable file under bin": { prep: ({ d }) => { const f = path.join(d, "bin", "review-commit.sh"); fs.writeFileSync(f, "#!/bin/sh\n"); fs.chmodSync(f, 0o666); }, want: /probe failed \(writable: .*bin\/review-commit\.sh\)/ },

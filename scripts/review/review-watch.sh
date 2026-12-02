@@ -301,7 +301,7 @@ rec_live() {  # file -> 0 while the expiry it records is in the future, or it ex
 # and no listing of the tick dir; (4) no write to the launcher, its directory, $DIR, this script or the runner.
 ISOLATE="$DIR/bin/review-isolated"
 SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
-isolate_probe='key="$1" envf="$2" tmp="$3" iso="$4" self="$5" dir="$6" runner="$7"; shift 7; me="$(id -u)"
+isolate_probe='nonce="$1" key="$2" envf="$3" tmp="$4" iso="$5" self="$6" dir="$7" runner="$8"; shift 8; me="$(id -u)"
 # "$@": every $DIR/github-app-*.pem and every file under $DIR/bin, listed by the watcher (the reviewer cannot list $DIR)
 no() { echo "$*"; exit 1; }
 [[ "$me" =~ ^[0-9]+$ && "$me" != 0 ]] || no "runs as root"
@@ -313,7 +313,7 @@ for f in "$key" "$envf" "/proc/$PPID/root$key" "/proc/$PPID/root$envf" "/proc/1/
 done
 [[ -z "$(ls -A -- "$tmp" 2>/dev/null)" && -z "$(ls -A -- "/proc/$PPID/root$tmp" 2>/dev/null)" ]] || no "readable: $tmp"
 for f in "$iso" "${iso%/*}" "$dir" "$self" "$runner" "$@"; do [[ ! -w "$f" ]] || no "writable: $f"; done
-exit 0'
+printf "isolated-ok %s\n" "$nonce"'
 APP_WHY=""; HB_NOTE=""   # tick variables; never inherited from the service environment
 app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says why not
   [[ "$APP_ID" =~ ^[1-9][0-9]{0,11}$ ]] || { APP_WHY="GITHUB_APP_ID is not a number"; return 1; }
@@ -326,13 +326,19 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
   [[ -z "$APP_INST" || "$APP_INST" =~ ^[1-9][0-9]{0,15}$ ]] || { APP_WHY="GITHUB_APP_INSTALLATION_ID is not a number"; return 1; }
 }
 reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the runner cannot reach the credentials
-  local out f extra=()
+  local out f nonce extra=()
   [[ -f "$ISOLATE" && ! -L "$ISOLATE" && -x "$ISOLATE" ]] || { APP_WHY="no reviewer isolation launcher at $ISOLATE (DEVOS-279)"; return 1; }
   # Root lists what the reviewer cannot: every App key under $DIR and every file under $DIR/bin. Only the probe's
   # stdout (its one-line reason) is kept; the launcher's or a shell's stderr noise never becomes the reason.
   for f in "$DIR"/github-app-*.pem "$DIR"/bin/*; do [[ -e "$f" || -L "$f" ]] && extra+=("$f"); done
-  out="$("$ISOLATE" "$APP_KEY" "$ENVF" "$TMP" -- bash -c "$isolate_probe" probe "$APP_KEY" "$ENVF" "$TMP" "$ISOLATE" "$SELF" "$DIR" "$RUNNER" "${extra[@]}" 2>/dev/null)" \
+  # Codex PR307-r1: a launcher's exit status proves nothing (a stub can exit 0 without running anything). The probe
+  # must print exactly `isolated-ok <nonce>`, with a fresh random nonce per probe, as the last thing it does after
+  # every check passed; any other output, or none, is a failed probe.
+  nonce="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || { APP_WHY="cannot make a probe nonce"; return 1; }
+  out="$("$ISOLATE" "$APP_KEY" "$ENVF" "$TMP" -- bash -c "$isolate_probe" probe "$nonce" "$APP_KEY" "$ENVF" "$TMP" "$ISOLATE" "$SELF" "$DIR" "$RUNNER" "${extra[@]}" 2>/dev/null)" \
     || { APP_WHY="the reviewer isolation probe failed (${out:0:200})"; return 1; }
+  [[ "$out" == "isolated-ok $nonce" ]] || { APP_WHY="the reviewer isolation probe did not report success (no probe ran?)"; return 1; }
 }
 # Rule 10: the one place App-mode readiness is decided, once per tick, before any PR work. No call site checks an
 # App precondition on its own.
