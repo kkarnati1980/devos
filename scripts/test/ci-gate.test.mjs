@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync, cpSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { attributeRuns, checkOwners, evaluate, expectedChecks, expectedFromWorkflow, expectedUnion, GateError, listPrWorkflowRuns, listRuns, resolveMissingSuites, UNRESOLVED, waitForChecks } from "../ci/ci-gate.mjs";
+import { attributeRuns, checkOwners, deadlineFetch, DeadlineReached, floorGuardOnly, evaluate, expectedChecks, expectedFromWorkflow, expectedUnion, GateError, listPrWorkflowRuns, listRuns, resolveMissingSuites, UNRESOLVED, waitForChecks } from "../ci/ci-gate.mjs";
 
 const run = (id, name, status, conclusion, suite = `s-${name}`, workflow = "w.yml") => ({ id, name, status, conclusion, suite, workflow });
 // Every expected name owned by w.yml, the workflow file `run()` attributes to by default.
@@ -335,6 +335,40 @@ test("AT14 (DEVOS-197): suites the head_sha index has not listed are attributed 
   t = 0;
   const lateFail = await waitForChecks({ expected: ["a"], owners: own(["a"]), read: async () => { t += 70_000; return [run(1, "a", "completed", "failure")]; }, deadlineMs: 60_000, intervalMs: 1, now: () => t, sleep: async () => {} });
   assert.deepEqual(lateFail.failed, ["a=failure"]);
+  // Codex PR304-r4 (2): a late verdict is marked expired, so even a lone floor-guard failure is never disposed.
+  assert.equal(lateFail.expired, true);
+  t = 0;
+  const lateGuard = await waitForChecks({ expected: ["floor-guard"], owners: own(["floor-guard"]), read: async () => { t += 70_000; return [run(1, "floor-guard", "completed", "failure")]; }, deadlineMs: 60_000, intervalMs: 1, now: () => t, sleep: async () => {} });
+  assert.deepEqual(lateGuard.failed, ["floor-guard=failure"]);
+  assert.equal(floorGuardOnly(lateGuard), false);
+  assert.equal(floorGuardOnly(evaluate(["floor-guard"], [run(1, "floor-guard", "completed", "failure")], own(["floor-guard"]))), true, "an in-time lone floor-guard failure is still disposable");
+  // Codex PR304-r4 (1): an unresolved suite beside a known failure of the same name keeps the name pending, so the
+  // floor-guard disposition cannot apply.
+  const guardHeld = [run(1, "floor-guard", "completed", "failure"), { ...run(2, "floor-guard", "completed", "success", "s-x"), workflow: UNRESOLVED }];
+  const vh = evaluate(["floor-guard"], guardHeld, own(["floor-guard"]));
+  assert.equal(vh.state, "failure");
+  assert.deepEqual(vh.failed, ["floor-guard=failure"]);
+  assert.deepEqual(vh.pending, ["floor-guard"]);
+  assert.equal(floorGuardOnly(vh), false);
+  // Codex PR304-r4 (3): no poll starts at or after the deadline (the sleep is cut short), and a read that reaches
+  // the deadline ends the wait with the last verdict expired.
+  t = 0;
+  const starts = [];
+  const cut = await waitForChecks({ expected: ["a"], owners: own(["a"]), read: async () => { starts.push(t); return [run(1, "a", "in_progress", null)]; }, deadlineMs: 50_000, intervalMs: 20_000, now: () => t, sleep: async (ms) => { t += ms; } });
+  assert.ok(starts.every((x) => x < 50_000), `poll starts ${starts}`);
+  assert.deepEqual(starts, [0, 20_000, 40_000]);
+  assert.deepEqual(cut.failed, ["a=not-finished-in-time"]);
+  t = 0;
+  let n = 0;
+  const reached = await waitForChecks({ expected: ["a"], owners: own(["a"]), read: async () => { if (++n === 2) throw new DeadlineReached("x"); return [run(1, "a", "in_progress", null)]; }, deadlineMs: 50_000, intervalMs: 1, now: () => t, sleep: async () => {} });
+  assert.equal(reached.expired, true);
+  assert.deepEqual(reached.failed, ["a=not-finished-in-time"]);
+  // deadlineFetch refuses to start an attempt at or after the deadline, and readPage (via listRuns) does not retry it.
+  let clk = 0;
+  let calls = 0;
+  const base = async () => { calls++; clk = 100; return { ok: false, status: 503 }; };
+  await assert.rejects(listRuns("https://api.example", "o/r", sha, "t", deadlineFetch(base, 100, () => clk), async () => {}), DeadlineReached);
+  assert.equal(calls, 1, "only the attempt started before the deadline ran");
   // listRuns carries details_url so the run id can be read.
   const page = async () => ({ ok: true, status: 200, json: async () => ({ total_count: 1, check_runs: [{ id: 1, name: "a", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 11 }, details_url: link(101) }] }) });
   assert.equal((await listRuns("https://api.example", "o/r", sha, "t", page, async () => {}))[0].details, link(101));

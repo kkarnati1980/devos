@@ -139,8 +139,12 @@ export function evaluate(expected, runs, owners) {
     else if (!r || r.status !== "completed") pending.push(name);
     // Codex PR304-r1: a verified owning run that failed fails at once; an unresolved suite (`held`) only keeps a
     // success or a missing run pending, never a known failure.
-    else if (r.conclusion !== "success") failed.push(`${name}=${r.conclusion}`);
-    else if (held.has(name)) pending.push(name);
+    else if (r.conclusion !== "success") {
+      failed.push(`${name}=${r.conclusion}`);
+      // Codex PR304-r4: an unresolved suite of the same name stays pending beside the known failure, so nothing
+      // (the floor-guard disposition included) can turn this verdict green while that suite is unknown.
+      if (held.has(name)) pending.push(name);
+    } else if (held.has(name)) pending.push(name);
   }
   if (failed.length) return { state: "failure", failed, pending };
   if (pending.length) return { state: "pending", failed, pending };
@@ -149,6 +153,20 @@ export function evaluate(expected, runs, owners) {
 
 /** `filter=all`: GitHub's default (`latest`) would hide an older same-named run from another suite (PR73-r1). Only GitHub Actions' own check runs count; another app posting a same-named "success" is ignored. */
 export const ACTIONS_APP_SLUG = "github-actions";
+
+/**
+ * Codex PR304-r4: thrown by a deadline-bound fetch (`deadlineFetch`) instead of starting an HTTP attempt at or after
+ * the gate's deadline. `readPage` never retries it, and `waitForChecks` turns it into the timeout failure.
+ */
+export class DeadlineReached extends Error {}
+
+/** A fetch that refuses to start an attempt at or after `deadline`, so at most one attempt (15 s) runs past it. */
+export function deadlineFetch(fetchImpl, deadline, now = Date.now) {
+  return (url, opts) => {
+    if (now() >= deadline) throw new DeadlineReached("deadline reached before a read");
+    return fetchImpl(url, opts);
+  };
+}
 
 /** One page read; a GET is safe to retry (ADR-0011), so a transient error gets 3 attempts before exit 2. */
 async function readPage(url, token, fetchImpl, pause, what = "check-runs") {
@@ -162,7 +180,8 @@ async function readPage(url, token, fetchImpl, pause, what = "check-runs") {
       if (res.ok) return await res.json();
       last = `HTTP ${res.status}`;
       if (res.status < 500 && res.status !== 429) break;
-    } catch {
+    } catch (e) {
+      if (e instanceof DeadlineReached) throw e;
       last = "network error or timeout";
     }
     if (attempt < 3) await pause(attempt * 2_000);
@@ -274,18 +293,35 @@ export function attributeRuns(runs, prSuites) {
   return runs.map((r) => ({ ...r, workflow: r.suite == null ? UNRESOLVED : (prSuites.get(String(r.suite)) ?? null) }));
 }
 
-/** Poll until every expected check has finished, one fails, or the deadline passes. */
+/**
+ * Poll until every expected check has finished, one fails, or the deadline passes.
+ * Codex PR304-r3/r4 design rule: the deadline binds the final verdict. No poll starts at or after it, a read that
+ * reaches it (`DeadlineReached`) ends the wait, and any verdict reached after it is a failure marked `expired`
+ * (a failure keeps its names), which `floorGuardOnly` never disposes. The sleep is cut short at the deadline.
+ */
 export async function waitForChecks({ expected, owners, read, deadlineMs, intervalMs, now = Date.now, sleep, log = () => {} }) {
   const end = now() + deadlineMs;
+  const expire = (v) => {
+    const pending = v ? v.pending : [...expected];
+    const failed = [...(v ? v.failed : []), ...pending.map((n) => `${n}=not-finished-in-time`)];
+    return { state: "failure", expired: true, pending, failed: failed.length ? failed : ["verdict-reached-after-deadline"] };
+  };
+  let last = null;
   for (;;) {
-    const v = evaluate(expected, await read(end), owners);
-    if (v.state === "failure") return v;
-    // Codex PR304-r3: the deadline is checked after every read, whatever it found, so no success is reported after
-    // the cutoff; a read that ends past it fails closed.
-    if (now() >= end) return { ...v, state: "failure", failed: v.pending.length ? v.pending.map((n) => `${n}=not-finished-in-time`) : ["verdict-reached-after-deadline"] };
+    if (now() >= end) return expire(last);
+    let runs;
+    try {
+      runs = await read(end);
+    } catch (e) {
+      if (e instanceof DeadlineReached) return expire(last);
+      throw e;
+    }
+    const v = evaluate(expected, runs, owners);
+    last = v;
+    if (now() >= end) return expire(v);
     if (v.state !== "pending") return v;
     log(`waiting for: ${v.pending.join(", ")}`);
-    await sleep(intervalMs);
+    await sleep(Math.max(0, Math.min(intervalMs, end - now())));
   }
 }
 
@@ -359,7 +395,8 @@ async function loadRelease() {
  */
 /** GI-1d: true only when the one failed check is a `failure` of the floor guard and nothing is pending. */
 export function floorGuardOnly(v, check = "floor-guard") {
-  return v.state === "failure" && v.pending.length === 0 && v.failed.length === 1 && v.failed[0] === `${check}=failure`;
+  // Codex PR304-r4: a verdict reached after the deadline is never disposed.
+  return v.state === "failure" && v.expired !== true && v.pending.length === 0 && v.failed.length === 1 && v.failed[0] === `${check}=failure`;
 }
 
 export async function floorGuardDisposition(v, { gh, repo, pr, sha, baseSha, config, guardReport, release = loadRelease, kkAnswers = [] }) {
@@ -395,10 +432,12 @@ async function main() {
     owners,
     // Check runs first, then the PR workflow runs: a suite created between the two reads is still found.
     read: async (deadline) => {
-      const runs = await listRuns(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, GITHUB_TOKEN, fetch);
-      const prSuites = await listPrWorkflowRuns(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, GITHUB_TOKEN, fetch);
+      // Codex PR304-r4: every HTTP attempt of a poll checks the deadline before it starts (DeadlineReached).
+      const f = deadlineFetch(fetch, deadline);
+      const runs = await listRuns(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, GITHUB_TOKEN, f);
+      const prSuites = await listPrWorkflowRuns(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, GITHUB_TOKEN, f);
       // DEVOS-197: suites the late head_sha index has not listed yet are read directly (AT14).
-      await resolveMissingSuites(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, runs, prSuites, GITHUB_TOKEN, fetch, undefined, suiteCache, undefined, { wanted: new Set(expected), deadline });
+      await resolveMissingSuites(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, runs, prSuites, GITHUB_TOKEN, f, undefined, suiteCache, undefined, { wanted: new Set(expected), deadline });
       return attributeRuns(runs, prSuites);
     },
     deadlineMs: Number(process.env.GATE_DEADLINE_MS ?? 27 * 60_000), // inside the job's 30-minute timeout
