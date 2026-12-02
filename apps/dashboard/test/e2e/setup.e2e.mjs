@@ -21,6 +21,7 @@ before(async () => {
   const dashPort = await freePort();
   api = await startStubApi(`http://127.0.0.1:${dashPort}`);
   process.env.DEVOS_API_ORIGIN = api.origin; // read per request by middleware.ts and the pages
+  process.env.DEVOS_DASHBOARD_SOURCE = "mock"; // DEVOS-277: these tests run the panels on the M1.3 fixtures
   dash = await startDashboard({ PORT: String(dashPort) });
   browser = await chromium.launch();
 });
@@ -521,4 +522,46 @@ test("M2.6-b2b3 (DEVOS-248): Open in Linear links for the project and modules wi
   assert.deepEqual(await page.evaluate(() => window.__cspViolations), []);
   assert.deepEqual(problems.filter((p) => !/status of 404 \(Not Found\)$/.test(p)), []);
   await context.close();
+});
+
+test("DEVOS-277 (M1.3-b): with the API origin set and no mock override, pages never read the fixtures and a real project page renders its panels", async () => {
+  delete process.env.DEVOS_DASHBOARD_SOURCE; // read per request, so this test sees the server's default ("api")
+  try {
+    const home = await open("/");
+    assert.equal(home.res.status(), 200);
+    await home.page.getByTestId("project-list-pending").waitFor();
+    assert.equal(await home.page.getByTestId("project-card").count(), 0, "no fixture project is listed");
+    assert.equal(await home.page.getByTestId("mock-label").count(), 0, "no mock-data label");
+    assert.deepEqual(home.problems, []);
+    await home.context.close();
+
+    // A slug the fixtures do not have (the G2 throwaway project) is no longer a 404: the Remove panel asks the API.
+    const real = await open("/projects/devos-g2-run");
+    assert.equal(real.res.status(), 200);
+    assert.equal(await real.page.getByTestId("project-name").innerText(), "devos-g2-run");
+    const rp = real.page.getByTestId("remove-panel");
+    await rp.getByTestId("remove-error").filter({ hasText: "DevOS has no record of this project on the server yet." }).waitFor();
+    assert.equal(await real.page.getByTestId("module-board").count(), 0, "no mock module board");
+    assert.equal(await real.page.getByTestId("mock-label").count(), 0);
+    assert.deepEqual(await real.page.evaluate(() => window.__cspViolations), []);
+    assert.deepEqual(real.problems.filter((p) => !/status of 404 \(Not Found\)$/.test(p)), []);
+    await real.context.close();
+
+    // A project the API knows: its Remove panel shows the API's state, and no fixture text (the seeded name) is rendered.
+    const known = await open("/projects/xss-probe");
+    assert.equal(known.res.status(), 200);
+    const kp = known.page.getByTestId("remove-panel");
+    await kp.getByTestId("remove-state").waitFor();
+    assert.equal(await known.page.getByTestId("project-name").innerText(), "xss-probe");
+    assert.equal(await known.page.getByTestId("spec-text").count(), 0, "no fixture spec");
+    assert.deepEqual(await known.page.evaluate(() => window.__cspViolations), []);
+    await known.context.close();
+
+    // Malformed slugs stay 404 before any lookup.
+    const bad = await open("/projects/" + encodeURIComponent("<script>"));
+    assert.equal(bad.res.status(), 404);
+    await bad.context.close();
+  } finally {
+    process.env.DEVOS_DASHBOARD_SOURCE = "mock";
+  }
 });
