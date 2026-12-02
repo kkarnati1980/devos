@@ -225,7 +225,7 @@ test("AT18: the main loop checks trust before draft, publication, stored-verdict
   const all = fs.readFileSync(WATCH, "utf8");
   // Rule 8 (DEVOS-280): the isolation probe also receives "$RUNNER" as a path to check; only the call counts.
   assert.equal((all.match(/"\$RUNNER" main /g) || []).length, 1, "one runner call site");
-  assert.equal((all.match(/"\$RUNNER"/g) || []).length, 2, "the call and the probe's path argument, nothing else");
+  assert.equal((all.match(/"\$RUNNER"/g) || []).length, 3, "the call, the probe's path argument and the root-side owner check, nothing else");
   assert.match(all, /review_one "\$pr" "\$sha" "\$contract" <\/dev\/null\n[\s\S]*done < <\(printf '%s\\n' "\$\{cands\[@\]\}"/);
   assert.match(src, /external PR, not reviewed/);
 });
@@ -709,9 +709,12 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "launcher prints a success word": { launcher: "says-ok", want: /not ready: the reviewer isolation probe did not report success/ },
     "launcher replays an old nonce": { launcher: "replays-ok", want: /not ready: the reviewer isolation probe did not report success/ },
     "no no_new_privs": { launcher: "no-nnp", want: /not ready: the reviewer isolation probe failed \(can gain privileges\)/ },
-    "writable runner": { prep: ({ runner }) => fs.chmodSync(runner, 0o777), want: /probe failed \(writable: .*runner\.sh\)/ },
-    "writable file under bin": { prep: ({ d }) => { const f = path.join(d, "bin", "review-commit.sh"); fs.writeFileSync(f, "#!/bin/sh\n"); fs.chmodSync(f, 0o666); }, want: /probe failed \(writable: .*bin\/review-commit\.sh\)/ },
-    "writable verdict schema": { prep: ({ d }) => { const f = path.join(d, "verdict.schema.json"); fs.writeFileSync(f, "{}"); fs.chmodSync(f, 0o666); }, want: /probe failed \(writable: .*verdict\.schema\.json\)/ },
+    "writable runner": { prep: ({ runner }) => fs.chmodSync(runner, 0o777), want: /not ready: the reviewer could write under .*runner\.sh/ },
+    "writable file under bin": { prep: ({ d }) => { const f = path.join(d, "bin", "review-commit.sh"); fs.writeFileSync(f, "#!/bin/sh\n"); fs.chmodSync(f, 0o666); }, want: /not ready: the reviewer could write under .*bin\/review-commit\.sh/ },
+    "writable verdict schema": { prep: ({ d }) => { const f = path.join(d, "verdict.schema.json"); fs.writeFileSync(f, "{}"); fs.chmodSync(f, 0o666); }, want: /not ready: the reviewer could write under .*verdict\.schema\.json/ },
+    "writable dotfile under bin": { prep: ({ d }) => { const f = path.join(d, "bin", ".hook"); fs.writeFileSync(f, "x"); fs.chmodSync(f, 0o666); }, want: /not ready: the reviewer could write under .*bin\/\.hook/ },
+    "writable file nested under bin": { prep: ({ d }) => { fs.mkdirSync(path.join(d, "bin", "lib"), { mode: 0o755 }); const f = path.join(d, "bin", "lib", "x.sh"); fs.writeFileSync(f, "x"); fs.chmodSync(f, 0o666); }, want: /not ready: the reviewer could write under .*bin\/lib\/x\.sh/ },
+    "writable file in watch": { prep: ({ d }) => { const f = path.join(d, "watch", "x.green"); fs.writeFileSync(f, "1\n"); fs.chmodSync(f, 0o664); }, want: /not ready: the reviewer could write under .*\/watch\/x\.green/ },
     "stray readable key": { prep: ({ d, key }) => { const s = path.join(d, "github-app-1.pem"); fs.copyFileSync(key, s); fs.chmodSync(s, 0o644); }, want: /probe failed \(readable: .*github-app-1\.pem\)/ },
   };
   for (const [label, c] of Object.entries(cases)) {

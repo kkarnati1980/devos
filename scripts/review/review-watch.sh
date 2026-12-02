@@ -329,6 +329,19 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
 reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the runner cannot reach the credentials
   local out f nonce extra=()
   [[ -f "$ISOLATE" && ! -L "$ISOLATE" && -x "$ISOLATE" ]] || { APP_WHY="no reviewer isolation launcher at $ISOLATE (DEVOS-279)"; return 1; }
+  # Codex PR307-r3, design note: rather than list protected paths one by one (each round found one more: a dotfile,
+  # a nested file under bin/, the watch/ state), root checks the whole tree. Every entry under $DIR, at any depth and
+  # dotfiles included, except the reviewer's own verdicts/ subtree, must be owned by the watcher's uid and have no
+  # group or other write bit, and the script and runner likewise. Anything else means not ready. The uid probe below
+  # then proves the reviewer is another uid, so it can write none of them.
+  local bad
+  bad="$(find "$DIR" -path "$VDIR" -prune -o \( ! -user "$(id -u)" -o -perm /022 \) -print -quit 2>&1)" \
+    || { APP_WHY="cannot check the files under $DIR"; return 1; }
+  [[ -z "$bad" ]] || { APP_WHY="the reviewer could write under $DIR: ${bad:0:200} is not owned by $(id -un) or is group/other-writable"; return 1; }
+  for f in "$SELF" "$RUNNER"; do
+    [[ "$(stat -L -c %u -- "$f" 2>/dev/null)" == "$(id -u)" && -z "$(find -L "$f" -maxdepth 0 -perm /022 2>/dev/null)" ]] \
+      || { APP_WHY="$f is not owned by $(id -un) or is group/other-writable"; return 1; }
+  done
   # Root lists what the reviewer cannot: every App key under $DIR and every file under $DIR/bin. Only the probe's
   # stdout (its one-line reason) is kept; the launcher's or a shell's stderr noise never becomes the reason.
   for f in "$DIR"/github-app-*.pem "$DIR"/bin/*; do [[ -e "$f" || -L "$f" ]] && extra+=("$f"); done
