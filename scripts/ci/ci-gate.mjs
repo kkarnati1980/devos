@@ -270,7 +270,7 @@ export async function resolveMissingSuites(api, repo, sha, runs, prSuites, token
     seen.add(suite); // one read per suite per poll
     unresolved.delete(suite);
     const w = await readPage(`${api}/repos/${repo}/actions/runs/${runId}`, token, fetchImpl, pause, "workflow-run");
-    if (!w || typeof w !== "object" || w.check_suite_id == null) throw new GateError("workflow-run read returned an unexpected body");
+    if (!w || typeof w !== "object" || !Number.isSafeInteger(w.check_suite_id) || w.check_suite_id < 1) throw new GateError("workflow-run read returned an unexpected body");
     if (String(w.check_suite_id) !== suite) { unresolved.add(suite); continue; } // the link names another suite's run: not trusted, not cached
     // Codex PR304-r1: a record missing any field ownership is decided by is malformed (exit 2), never a cached "not a PR run".
     if (typeof w.event !== "string" || typeof w.head_sha !== "string" || typeof w.path !== "string") throw new GateError("workflow-run read returned an unexpected body");

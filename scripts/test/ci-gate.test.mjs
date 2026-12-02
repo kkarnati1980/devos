@@ -362,6 +362,11 @@ test("AT14 (DEVOS-197): suites the head_sha index has not listed are attributed 
   const base = async () => { calls++; clk = 100; return { ok: false, status: 503 }; };
   await assert.rejects(listRuns("https://api.example", "o/r", sha, "t", deadlineFetch(base, 100, () => clk), async () => {}), DeadlineReached);
   assert.equal(calls, 1, "only the attempt started before the deadline ran");
+  // Pre-review L2: a suite id that is not a positive whole number is a malformed body (exit 2), not an unresolved suite.
+  for (const bad of [{}, "11", 0, 1.5]) {
+    const body = { check_suite_id: bad, event: "pull_request", head_sha: sha, path: ".github/workflows/security.yml" };
+    await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, [cr(80, "secret-scan", 11, link(101))], new Map(), "t", async () => ({ ok: true, status: 200, json: async () => body }), async () => {}), /workflow-run read returned an unexpected body/);
+  }
   // listRuns carries details_url so the run id can be read.
   const page = async () => ({ ok: true, status: 200, json: async () => ({ total_count: 1, check_runs: [{ id: 1, name: "a", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 11 }, details_url: link(101) }] }) });
   assert.equal((await listRuns("https://api.example", "o/r", sha, "t", page, async () => {}))[0].details, link(101));
