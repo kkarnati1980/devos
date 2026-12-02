@@ -711,6 +711,7 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "no no_new_privs": { launcher: "no-nnp", want: /not ready: the reviewer isolation probe failed \(can gain privileges\)/ },
     "writable runner": { prep: ({ runner }) => fs.chmodSync(runner, 0o777), want: /probe failed \(writable: .*runner\.sh\)/ },
     "writable file under bin": { prep: ({ d }) => { const f = path.join(d, "bin", "review-commit.sh"); fs.writeFileSync(f, "#!/bin/sh\n"); fs.chmodSync(f, 0o666); }, want: /probe failed \(writable: .*bin\/review-commit\.sh\)/ },
+    "writable verdict schema": { prep: ({ d }) => { const f = path.join(d, "verdict.schema.json"); fs.writeFileSync(f, "{}"); fs.chmodSync(f, 0o666); }, want: /probe failed \(writable: .*verdict\.schema\.json\)/ },
     "stray readable key": { prep: ({ d, key }) => { const s = path.join(d, "github-app-1.pem"); fs.copyFileSync(key, s); fs.chmodSync(s, 0o644); }, want: /probe failed \(readable: .*github-app-1\.pem\)/ },
   };
   for (const [label, c] of Object.entries(cases)) {

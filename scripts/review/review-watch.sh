@@ -298,7 +298,8 @@ rec_live() {  # file -> 0 while the expiry it records is in the future, or it ex
 # command as an unprivileged user with no capabilities and no_new_privs. The watcher does not trust the launcher: a
 # probe run through it must show (1) a non-root uid that owns none of the protected paths; (2) CapEff 0 and
 # NoNewPrivs 1; (3) no read of the key, the env file, any $DIR/github-app-*.pem, or the same through /proc/*/root,
-# and no listing of the tick dir; (4) no write to the launcher, its directory, $DIR, this script or the runner.
+# and no listing of the tick dir; (4) no write to the launcher, its directory, $DIR, this script, the runner or
+# $DIR/verdict.schema.json (the schema the runner gives Codex; Codex PR307-r2), which it must not own either.
 ISOLATE="$DIR/bin/review-isolated"
 SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
 isolate_probe='nonce="$1" key="$2" envf="$3" tmp="$4" iso="$5" self="$6" dir="$7" runner="$8"; shift 8; me="$(id -u)"
@@ -307,12 +308,12 @@ no() { echo "$*"; exit 1; }
 [[ "$me" =~ ^[0-9]+$ && "$me" != 0 ]] || no "runs as root"
 grep -Eq "^CapEff:[[:space:]]*0+$" /proc/self/status || no "has capabilities"
 grep -Eq "^NoNewPrivs:[[:space:]]*1$" /proc/self/status || no "can gain privileges"
-for f in "$key" "$envf" "$tmp" "$dir" "$iso" "$self" "$runner" "$@"; do [[ "$(stat -c %u -- "$f" 2>/dev/null)" != "$me" ]] || no "owns $f"; done
+for f in "$key" "$envf" "$tmp" "$dir" "$iso" "$self" "$runner" "$dir/verdict.schema.json" "$@"; do [[ "$(stat -c %u -- "$f" 2>/dev/null)" != "$me" ]] || no "owns $f"; done
 for f in "$key" "$envf" "/proc/$PPID/root$key" "/proc/$PPID/root$envf" "/proc/1/root$key" "$@"; do
   [[ "$f" == "$dir/bin/"* || "$(head -c 64 -- "$f" 2>/dev/null | wc -c)" == 0 ]] || no "readable: $f"
 done
 [[ -z "$(ls -A -- "$tmp" 2>/dev/null)" && -z "$(ls -A -- "/proc/$PPID/root$tmp" 2>/dev/null)" ]] || no "readable: $tmp"
-for f in "$iso" "${iso%/*}" "$dir" "$self" "$runner" "$@"; do [[ ! -w "$f" ]] || no "writable: $f"; done
+for f in "$iso" "${iso%/*}" "$dir" "$self" "$runner" "$dir/verdict.schema.json" "$@"; do [[ ! -w "$f" ]] || no "writable: $f"; done
 printf "isolated-ok %s\n" "$nonce"'
 APP_WHY=""; HB_NOTE=""   # tick variables; never inherited from the service environment
 app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says why not
