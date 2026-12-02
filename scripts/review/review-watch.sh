@@ -93,6 +93,7 @@ install -d -m 700 "$STATE"
 exec 8>"$STATE/watch.lock"
 flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
 
+umask 077   # Codex PR301-r2: every file the watcher writes (responses, state) is mode 600
 TMP="$(mktemp -d)"; chmod 700 "$TMP"; trap 'rm -rf "$TMP"' EXIT
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
 ( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVF" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
@@ -372,6 +373,9 @@ for i in $(seq 0 $((count - 1))); do
   retry_at="$(cat "$STATE/$sha.retry_at" 2>/dev/null || true)"
   if [[ "$retry_at" =~ ^[0-9]{1,12}$ ]] && (( retry_at > tick_now && retry_at <= tick_now + REVIEW_RETRY_CAP )); then
     log "PR #$pr ${sha:0:7}: review could not run earlier; retry after $(date -u -d "@$retry_at" +%FT%TZ)"
+    if [[ -s "$STATE/$sha.pending-unposted" && $DRY -eq 0 ]]; then
+      if set_status "$sha" pending "$(cat "$STATE/$sha.pending-unposted")"; then rm -f "$STATE/$sha.pending-unposted"; log "PR #$pr ${sha:0:7}: pending retry status posted"; fi
+    fi
     continue
   fi
   # DEVOS-116: green and unreviewed. Remember when this SHA was first seen green (kept across ticks), and
@@ -418,7 +422,10 @@ review_one() {  # pr sha contract
       echo "$(( $(date +%s) + wait ))" > "$STATE/$sha.retry_at"
       # Codex PR94-r2: a new pending retry needs its own close if the SHA is superseded again later.
       rm -f "$STATE/$sha.retry-closed"
-      set_status "$sha" pending "Codex review $label could not run (attempt $fails of $REVIEW_RETRY_MAX); retry in $((wait / 60)) min" || true
+      # Codex PR301-r2: a pending post that fails (e.g. the App token is briefly unavailable) is kept and re-posted on
+      # later ticks during the back-off, instead of being lost for the whole window.
+      printf 'Codex review %s could not run (attempt %s of %s); retry in %s min\n' "$label" "$fails" "$REVIEW_RETRY_MAX" "$((wait / 60))" > "$STATE/$sha.pending-unposted"
+      if set_status "$sha" pending "$(cat "$STATE/$sha.pending-unposted")"; then rm -f "$STATE/$sha.pending-unposted"; fi
       log "PR #$pr ${sha:0:7}: runner failed (exit $rc) after ${elapsed}s, attempt $fails of $REVIEW_RETRY_MAX; retry in ${wait}s"
       return 0
     fi

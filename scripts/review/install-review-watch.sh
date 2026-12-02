@@ -99,6 +99,8 @@ if [[ -n "$AID" ]]; then
     if [[ ! "$APP_KEY_FILE" -ef "$APPKEY" ]]; then   # same inode (Codex PR301-r1: hard links), not path strings
       install -m 600 "$APP_KEY_FILE" "$APPKEY"
       shred -u "$APP_KEY_FILE" 2>/dev/null || rm -f "$APP_KEY_FILE"
+    elif [[ "$(realpath "$APP_KEY_FILE")" != "$(realpath "$APPKEY")" ]]; then
+      rm -f "$APP_KEY_FILE"   # Codex PR301-r2: a second hard link to the installed key; drop the link (never shred: same data)
     fi
     chmod 600 "$APPKEY"
     ( umask 077; grep -v -E '^GITHUB_APP_(ID|KEY|INSTALLATION_ID)=' "$ENVF" > "$ENVF.new" || true

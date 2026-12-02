@@ -736,6 +736,35 @@ test("AT23: the installer keeps App lines on a token rotation and never prints t
   assert.match(src, /== "\$AINST" \]\] \|\| fail/);
   assert.match(src, /\[\[ ! "\$APP_KEY_FILE" -ef "\$APPKEY" \]\]/);
   assert.match(src, /! -L "\$\{APP_KEY_FILE:-\}"/);
+  assert.match(src, /elif \[\[ "\$\(realpath "\$APP_KEY_FILE"\)" != "\$\(realpath "\$APPKEY"\)" \]\]; then\n\s+rm -f "\$APP_KEY_FILE"/, "a second hard link to the key is removed, never shredded");
   assert.doesNotMatch(src, /echo "\$jwt"|printf '%s\\n' "\$jwt"|cat "\$APPKEY"|cat "\$TMP\/jwt"/, "the JWT and the key are never printed");
   execFileSync("bash", ["-n", path.join(ROOT, "scripts/review/install-review-watch.sh")]);
+});
+
+test("AT23 (Codex PR301-r2): a pending retry status whose post failed is re-posted on a later tick during the back-off", async () => {
+  reset(); M.green = true;
+  const sha = "7d".repeat(20);
+  M.prs = [prObj(330, sha)];
+  const { d } = appDir();
+  const failing = path.join(d, "fail.sh");
+  fs.writeFileSync(failing, "#!/usr/bin/env bash\necho 'ERROR: Quota exceeded.'\nexit 1\n", { mode: 0o755 });
+  try {
+    M.app.refuseToken = true;
+    const r1 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: failing });
+    assert.equal(r1.code, 0, r1.out);
+    assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 0);
+    const pend = path.join(d, "watch", `${sha}.pending-unposted`);
+    assert.ok(fs.existsSync(pend), "kept for a later tick");
+    assert.equal((fs.statSync(pend).mode & 0o777), 0o600, "state files are mode 600");
+    M.app.refuseToken = false;
+    const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: failing });
+    assert.match(r2.out, /pending retry status posted/, r2.out);
+    const cr = M.statuses.filter((x) => x.context === "codex-review");
+    assert.equal(cr.length, 1);
+    assert.equal(cr[0].by, "app");
+    assert.match(cr[0].description, /could not run \(attempt 1 of 3\); retry in 10 min/);
+    assert.ok(!fs.existsSync(pend));
+    await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: failing });
+    assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 1, "posted once");
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
 });
