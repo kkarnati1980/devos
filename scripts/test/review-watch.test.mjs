@@ -832,3 +832,70 @@ test("AT23 (Codex PR303-r1): an unreadable env file stops the tick before any cr
   assert.match(src, /grep -q -E '\^GITHUB_APP_' "\$ENVS" \|\| APP_RC=\$\?/);
   assert.match(src, /\*\) die "cannot read the App settings/);
 });
+
+test("AT23 (Codex PR303-r2): a failed or partial App-token write mints once per tick and posts nothing", async () => {
+  // A PATH shim for `mv` breaks only the move of the installation-token header into place: "fail" makes it fail,
+  // "partial" leaves a truncated header and reports success. Every other mv is the real one.
+  for (const mode of ["fail", "partial"]) {
+    reset(); M.green = true;
+    const sha = crypto.randomBytes(20).toString("hex");
+    M.prs = [prObj(370, sha)];
+    const { d, runner } = appDir();
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), "rwb-"));
+    fs.writeFileSync(path.join(bin, "mv"), `#!/usr/bin/env bash
+dst="\${@: -1}"
+if [[ "$dst" == */appauth ]]; then
+  if [[ "${mode}" == fail ]]; then exit 1; fi
+  head -c 20 "\${@: -2:1}" > "$dst"; exit 0
+fi
+exec /bin/mv "$@"
+`, { mode: 0o755 });
+    try {
+      const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner, PATH: `${bin}:${process.env.PATH}` });
+      assert.equal(r.code, 0, `${mode}: ${r.out}`);
+      assert.equal(M.app.tokenReqs.length, 1, `${mode}: one installation-token exchange per tick, however many statuses`);
+      assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 0, `${mode}: no codex-review status by anyone`);
+      assert.match(r.out, /codex-review status not posted: App mode is set but no App token/, mode);
+      assert.ok(!fs.existsSync(path.join(d, "watch", `${sha}.published`)), `${mode}: left for a later tick`);
+      assert.ok(!r.out.includes(TOKEN) && !r.out.includes(APP_TOKEN), mode);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); fs.rmSync(bin, { recursive: true, force: true }); }
+  }
+});
+
+test("AT23 (Codex PR303-r2): an inherited GH_AUTH never changes the identity a request is sent under", async () => {
+  const bad = path.join(os.tmpdir(), `rw-bad-auth-${process.pid}`);
+  fs.writeFileSync(bad, "Authorization: Bearer not-the-watcher\n", { mode: 0o600 });
+  try {
+    // Without App settings: every request (reads, comment, heartbeat, codex-review) still uses the token.
+    reset(); M.green = true;
+    const { d, runner } = appDir();
+    fs.writeFileSync(path.join(d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\n`, { mode: 0o600 });
+    M.prs = [prObj(371, crypto.randomBytes(20).toString("hex"))];
+    try {
+      const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner, GH_AUTH: bad });
+      assert.equal(r.code, 0, r.out);
+      const cr = M.statuses.filter((x) => x.context === "codex-review");
+      assert.equal(cr.at(-1)?.state, "success", r.out);
+      assert.ok(cr.every((x) => x.by === "user"));
+      assert.equal(M.comments.length, 1);
+      assert.doesNotMatch(r.out, /HTTP 401/);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+    // In App mode: codex-review by the App, everything else by the token, the inherited value ignored.
+    reset(); M.green = true;
+    const a = appDir();
+    M.prs = [prObj(372, crypto.randomBytes(20).toString("hex"))];
+    try {
+      const r = await tick([], { DEVOS_DIR: a.d, REVIEW_RUNNER: a.runner, GH_AUTH: bad });
+      assert.equal(r.code, 0, r.out);
+      const cr = M.statuses.filter((x) => x.context === "codex-review");
+      assert.equal(cr.at(-1)?.state, "success", r.out);
+      assert.ok(cr.every((x) => x.by === "app"));
+      assert.ok(beats().every((x) => x.by === "user"));
+      assert.equal(M.comments.length, 1);
+    } finally { fs.rmSync(a.d, { recursive: true, force: true }); }
+  } finally { fs.rmSync(bad, { force: true }); }
+  // Source check: gh_api accepts only the watcher's own header files.
+  const src = fs.readFileSync(WATCH, "utf8");
+  assert.match(src, /^unset GH_AUTH$/m);
+  assert.match(src, /case "\$\{GH_AUTH:-\}" in ""\|"\$TMP\/jwtauth"\|"\$TMP\/appauth"\) ;;/);
+});

@@ -110,8 +110,13 @@ APP_ID="$(envval GITHUB_APP_ID)"; APP_KEY="$(envval GITHUB_APP_KEY)"; APP_INST="
 # grep: 0 = a line was found, 1 = none; anything else is a read error and stops the tick (never "no App lines").
 APP_MODE=0; APP_RC=0; grep -q -E '^GITHUB_APP_' "$ENVS" || APP_RC=$?
 case "$APP_RC" in 0) APP_MODE=1 ;; 1) ;; *) die "cannot read the App settings in $ENVF; no status posted this tick" ;; esac
+# Codex PR303-r2: GH_AUTH selects the header file for one call only (a command prefix). An inherited value from the
+# service environment is dropped here, and gh_api accepts only the watcher's own header files, so no outside value
+# can ever pick the identity a request is sent under.
+unset GH_AUTH
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error. GH_AUTH: header file (default: token)
   local method="$1" path="$2" body="${3:-}" code
+  case "${GH_AUTH:-}" in ""|"$TMP/jwtauth"|"$TMP/appauth") ;; *) log "refusing an unknown auth header file: $method $path"; return 1 ;; esac
   local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}' -X "$method" -H @"${GH_AUTH:-$TMP/auth}"
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
@@ -202,11 +207,17 @@ rerun_cigate() {  # sha
 # signed with the App's private key, then POST /app/installations/<id>/access_tokens, narrowed to this repo and
 # statuses: write. The JWT and the token only ever live in mode-600 files under the mode-700 $TMP.
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
-app_token() {  # -> 0 with $TMP/appauth written; 1 (logged) when the App is misconfigured or GitHub refuses
-  [[ -s "$TMP/appauth" ]] && return 0
-  [[ -e "$TMP/appfail" ]] && return 1   # pre-review: one failed attempt per tick, not one per status post
-  app_mint && return 0
-  : > "$TMP/appfail"; return 1
+# Codex PR303-r2: `app_mint` runs in an `||`/`&&` list, where Bash ignores errexit, so (1) every step in it checks its
+# own status, (2) the attempt marker is written BEFORE the mint, so a tick mints at most once whatever happens, and
+# (3) the cached header counts only when its whole content is a well-formed installation-token header, written to a
+# temp file and renamed into place, so a failed or partial write is never used.
+APP_HDR_RE='^Authorization: Bearer ghs_[A-Za-z0-9_]{20,}$'
+app_hdr_ok() { [[ -f "$TMP/appauth" && "$(wc -l < "$TMP/appauth")" -eq 1 ]] && grep -qE "$APP_HDR_RE" "$TMP/appauth"; }
+app_token() {  # -> 0 with a valid $TMP/appauth; 1 (logged) when the App is misconfigured, GitHub refuses or a write fails
+  if [[ -e "$TMP/appmint-tried" ]]; then app_hdr_ok; return; fi   # one mint per tick, success or not
+  : > "$TMP/appmint-tried" || { log "App mode: cannot write the attempt marker"; return 1; }
+  app_mint || { rm -f "$TMP/appauth" "$TMP/appauth.new" "$TMP/jwtauth"; return 1; }
+  app_hdr_ok || { rm -f "$TMP/appauth"; log "App mode: the installation token header is not well formed"; return 1; }
 }
 app_mint() {
   [[ "$APP_ID" =~ ^[1-9][0-9]{0,11}$ ]] || { log "App mode: GITHUB_APP_ID is not a number"; return 1; }
@@ -219,17 +230,19 @@ app_mint() {
   pl="$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' "$((now - 60))" "$((now + 540))" "$APP_ID" | b64url)"
   sig="$(printf '%s.%s' "$hdr" "$pl" | openssl dgst -sha256 -binary -sign "$APP_KEY" 2>/dev/null | b64url)"
   [[ -n "$sig" ]] || { log "App mode: cannot sign the JWT with the App key"; return 1; }
-  ( umask 077; printf 'Authorization: Bearer %s.%s.%s\n' "$hdr" "$pl" "$sig" > "$TMP/jwtauth" )
+  ( umask 077; printf 'Authorization: Bearer %s.%s.%s\n' "$hdr" "$pl" "$sig" > "$TMP/jwtauth" ) || { log "App mode: cannot write the JWT header"; return 1; }
   inst="$APP_INST"
   if [[ -z "$inst" ]]; then
     inst="$(GH_AUTH="$TMP/jwtauth" gh_api GET "/repos/$REPO/installation" | jq -r '.id // empty')" || { rm -f "$TMP/jwtauth"; log "App mode: the App is not installed on $REPO (or the JWT was refused)"; return 1; }
     [[ "$inst" =~ ^[1-9][0-9]{0,15}$ ]] || { rm -f "$TMP/jwtauth"; log "App mode: bad installation id"; return 1; }
   fi
-  jq -n --arg r "$repo_name" '{repositories: [$r], permissions: {statuses: "write"}}' > "$TMP/tokreq.json"
+  jq -n --arg r "$repo_name" '{repositories: [$r], permissions: {statuses: "write"}}' > "$TMP/tokreq.json" || { rm -f "$TMP/jwtauth"; log "App mode: cannot write the token request"; return 1; }
   tok="$(GH_AUTH="$TMP/jwtauth" gh_api POST "/app/installations/$inst/access_tokens" "$TMP/tokreq.json" | jq -r '.token // empty')" || tok=""
   rm -f "$TMP/jwtauth" "$TMP/resp"
   [[ "$tok" =~ ^ghs_[A-Za-z0-9_]{20,}$ ]] || { log "App mode: no installation token (check the App's 'Commit statuses: Read and write' permission)"; return 1; }
-  ( umask 077; printf 'Authorization: Bearer %s\n' "$tok" > "$TMP/appauth" ); tok=""
+  ( umask 077; printf 'Authorization: Bearer %s\n' "$tok" > "$TMP/appauth.new" ) || { tok=""; log "App mode: cannot write the installation token"; return 1; }
+  tok=""
+  mv -f -- "$TMP/appauth.new" "$TMP/appauth" || { log "App mode: cannot store the installation token"; return 1; }
 }
 
 set_status() {  # sha state description
