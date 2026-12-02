@@ -136,8 +136,11 @@ export function evaluate(expected, runs, owners) {
     const r = newest.get(name);
     // Two PR workflow runs of the owning file on one SHA (e.g. a close and reopen): ambiguous, fail closed.
     if ((suites.get(name)?.size ?? 0) > 1) failed.push(`${name}=reported-by-more-than-one-workflow-run`);
-    else if (!r || r.status !== "completed" || held.has(name)) pending.push(name);
+    else if (!r || r.status !== "completed") pending.push(name);
+    // Codex PR304-r1: a verified owning run that failed fails at once; an unresolved suite (`held`) only keeps a
+    // success or a missing run pending, never a known failure.
     else if (r.conclusion !== "success") failed.push(`${name}=${r.conclusion}`);
+    else if (held.has(name)) pending.push(name);
   }
   if (failed.length) return { state: "failure", failed, pending };
   if (pending.length) return { state: "pending", failed, pending };
@@ -241,6 +244,8 @@ export async function resolveMissingSuites(api, repo, sha, runs, prSuites, token
     const w = await readPage(`${api}/repos/${repo}/actions/runs/${runId}`, token, fetchImpl, pause, "workflow-run");
     if (!w || typeof w !== "object" || w.check_suite_id == null) throw new GateError("workflow-run read returned an unexpected body");
     if (String(w.check_suite_id) !== suite) { unresolved.add(suite); continue; } // the link names another suite's run: not trusted, not cached
+    // Codex PR304-r1: a record missing any field ownership is decided by is malformed (exit 2), never a cached "not a PR run".
+    if (typeof w.event !== "string" || typeof w.head_sha !== "string" || typeof w.path !== "string") throw new GateError("workflow-run read returned an unexpected body");
     const ok = w.event === "pull_request" && w.head_sha === sha && typeof w.path === "string";
     const file = ok ? w.path.split("@")[0].split("/").pop() : null;
     cache.set(suite, file);

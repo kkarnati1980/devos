@@ -275,6 +275,22 @@ test("AT14 (DEVOS-197): suites the head_sha index has not listed are attributed 
   const one = [cr(1, "secret-scan", 11, link(101))];
   await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, one, new Map(), "t", async () => ({ ok: false, status: 404 }), async () => {}), /workflow-run read failed: HTTP 404/);
   await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, one, new Map(), "t", async () => ({ ok: true, status: 200, json: async () => ({}) }), async () => {}), GateError);
+  // Codex PR304-r1 (1): a matching check_suite_id with event, head_sha or path missing is malformed (exit 2), never
+  // cached as "not a PR run".
+  for (const drop of ["event", "head_sha", "path"]) {
+    const body = { ...records[101] };
+    delete body[drop];
+    const c = new Map();
+    await assert.rejects(resolveMissingSuites("https://api.example", "o/r", sha, one, new Map(), "t", async () => ({ ok: true, status: 200, json: async () => body }), async () => {}, c), /workflow-run read returned an unexpected body/);
+    assert.equal(c.has("11"), false);
+  }
+  // Codex PR304-r1 (2): a verified owning run that failed fails at once, even while an unresolved suite reports the
+  // same name; the unresolved suite holds only a success pending.
+  const failedRun = [{ ...cr(40, "secret-scan", 11, link(101)), conclusion: "failure" }, cr(41, "secret-scan", 21, null)];
+  const s4 = await resolveMissingSuites("https://api.example", "o/r", sha, failedRun, new Map(), "t", direct, async () => {});
+  const v4 = evaluate(["secret-scan"], attributeRuns(failedRun, s4), owners);
+  assert.equal(v4.state, "failure");
+  assert.deepEqual(v4.failed, ["secret-scan=failure"]);
   // listRuns carries details_url so the run id can be read.
   const page = async () => ({ ok: true, status: 200, json: async () => ({ total_count: 1, check_runs: [{ id: 1, name: "a", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 11 }, details_url: link(101) }] }) });
   assert.equal((await listRuns("https://api.example", "o/r", sha, "t", page, async () => {}))[0].details, link(101));
