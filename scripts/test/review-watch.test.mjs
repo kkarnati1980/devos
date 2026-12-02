@@ -28,7 +28,7 @@ function jwtOk(auth) {  // RS256 signature, iss = App id, lifetime at most 10 mi
   const now = Date.now() / 1000;
   return sigOk && hdr.alg === "RS256" && pl.iss === APP.id && pl.iat <= now && pl.exp > now && pl.exp - pl.iat <= 600;
 }
-const reset = () => (M = { app: { installed: true, refuseToken: false, tokenReqs: [], jwtCalls: 0 }, statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null });
+const reset = () => (M = { app: { installed: true, refuseToken: false, token: APP_TOKEN, tokenReqs: [], jwtCalls: 0 }, statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null });
 
 before(async () => {
   reset();
@@ -47,11 +47,11 @@ before(async () => {
         const at = p.match(/^\/app\/installations\/(\d+)\/access_tokens$/);
         if (at && req.method === "POST" && Number(at[1]) === APP.inst) {
           M.app.tokenReqs.push(JSON.parse(body || "{}"));
-          return M.app.refuseToken ? send(422, {}) : send(201, { token: APP_TOKEN });
+          return M.app.refuseToken ? send(422, {}) : send(201, { token: M.app.token });
         }
         return send(404, {});
       }
-      const byApp = req.headers.authorization === `Bearer ${APP_TOKEN}`;
+      const byApp = req.headers.authorization === `Bearer ${M.app.token}`;
       if (byApp && !(req.method === "POST" && /^\/repos\/kkarnati1980\/devos\/statuses\//.test(p))) return send(403, { message: "installation token scoped to statuses" });
       if (!byApp && req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { message: "bad credentials" });
       if (p === "/repos/kkarnati1980/devos/pulls") return send(200, M.prs);
@@ -906,4 +906,26 @@ test("AT23 (Codex PR303-r2): an inherited GH_AUTH never changes the identity a r
   const src = fs.readFileSync(WATCH, "utf8");
   assert.match(src, /^unset GH_AUTH$/m);
   assert.match(src, /case "\$\{GH_AUTH:-\}" in ""\|"\$TMP\/jwtauth"\|"\$TMP\/appauth"\) ;;/);
+});
+
+test("AT23 (Codex PR303-r4): GitHub's token is opaque: a stateless token with periods is used; an unsafe one is refused", async () => {
+  const stateless = "ghs_" + "a".repeat(24) + "." + "b".repeat(40) + "." + "c-_".repeat(10);
+  for (const c of [{ token: stateless, ok: true }, { token: "ghs_" + "x".repeat(20) + " y", ok: false }, { token: "short", ok: false }]) {
+    reset(); M.green = true; M.app.token = c.token;
+    M.prs = [prObj(380, crypto.randomBytes(20).toString("hex"))];
+    const { d, runner } = appDir();
+    try {
+      const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+      assert.equal(r.code, 0, r.out);
+      const cr = M.statuses.filter((x) => x.context === "codex-review");
+      if (c.ok) {
+        assert.equal(cr.at(-1)?.state, "success", r.out);
+        assert.ok(cr.every((x) => x.by === "app"));
+        assert.ok(!r.out.includes(c.token));
+      } else {
+        assert.equal(cr.length, 0, `${c.token}: no codex-review status by anyone`);
+        assert.match(r.out, /App mode: no installation token/);
+      }
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  }
 });

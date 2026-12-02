@@ -241,7 +241,10 @@ app_mint() {
   jq -n --arg r "$repo_name" '{repositories: [$r], permissions: {statuses: "write"}}' > "$TMP/tokreq.json" || { rm -f "$TMP/jwtauth"; log "App mode: cannot write the token request"; return 1; }
   tok="$(GH_AUTH="$TMP/jwtauth" gh_api POST "/app/installations/$inst/access_tokens" "$TMP/tokreq.json" | jq -r '.token // empty')" || tok=""
   rm -f "$TMP/jwtauth" "$TMP/resp"
-  [[ "$tok" =~ ^ghs_[A-Za-z0-9_]{20,}$ ]] || { log "App mode: no installation token (check the App's 'Commit statuses: Read and write' permission)"; return 1; }
+  # Codex PR303-r4: the token is GitHub's opaque value, and its format changes (stateless installation tokens carry
+  # periods). No shape is assumed: it only has to be safe as one header line (visible ASCII, no space or control
+  # character, 20 to 4096 bytes); its integrity on disk is checked by the fingerprint (rule 5).
+  [[ "$tok" =~ ^[!-~]{20,4096}$ ]] || { log "App mode: no installation token (check the App's 'Commit statuses: Read and write' permission)"; return 1; }
   ( umask 077; printf 'Authorization: Bearer %s\n' "$tok" > "$TMP/appauth.new" ) || { tok=""; log "App mode: cannot write the installation token"; return 1; }
   APP_HDR_SUM="$(printf 'Authorization: Bearer %s\n' "$tok" | sha256sum | cut -d' ' -f1)"; tok=""
   [[ "$APP_HDR_SUM" =~ ^[0-9a-f]{64}$ ]] || { APP_HDR_SUM=""; log "App mode: cannot fingerprint the installation token header"; return 1; }
