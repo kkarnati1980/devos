@@ -96,13 +96,20 @@ flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
 umask 077   # Codex PR301-r2: every file the watcher writes (responses, state) is mode 600
 TMP="$(mktemp -d)"; chmod 700 "$TMP"; trap 'rm -rf "$TMP"' EXIT
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
-( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVF" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
+# Codex PR303-r1: the env file is read exactly once per tick, into a private snapshot, and every setting (the token
+# and the App lines) comes from that snapshot. A read error stops the tick before any credential is loaded, so the
+# token and the App-mode test can never come from two different reads of the file (fail closed).
+ENVS="$TMP/env"
+cat -- "$ENVF" > "$ENVS" 2>/dev/null || die "cannot read $ENVF; no status posted this tick"
+( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVS" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
 # v1.7.0 (DEVOS-276): App mode settings, read by name like the token; never sourced, never printed.
-envval() { sed -n "s/^$1=//p" "$ENVF" | head -n1 | tr -d '\r\n'; }
+envval() { sed -n "s/^$1=//p" "$ENVS" | head -n1 | tr -d '\r\n'; }
 APP_ID="$(envval GITHUB_APP_ID)"; APP_KEY="$(envval GITHUB_APP_KEY)"; APP_INST="$(envval GITHUB_APP_INSTALLATION_ID)"
 # Codex PR301-r4: App mode is on when the env file has ANY GITHUB_APP_* line, set or empty. An incomplete App config
 # then fails closed in app_mint (no status is posted); it never falls back to the personal token.
-APP_MODE=0; grep -q -E '^GITHUB_APP_' "$ENVF" && APP_MODE=1
+# grep: 0 = a line was found, 1 = none; anything else is a read error and stops the tick (never "no App lines").
+APP_MODE=0; APP_RC=0; grep -q -E '^GITHUB_APP_' "$ENVS" || APP_RC=$?
+case "$APP_RC" in 0) APP_MODE=1 ;; 1) ;; *) die "cannot read the App settings in $ENVF; no status posted this tick" ;; esac
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error. GH_AUTH: header file (default: token)
   local method="$1" path="$2" body="${3:-}" code
   local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}' -X "$method" -H @"${GH_AUTH:-$TMP/auth}"

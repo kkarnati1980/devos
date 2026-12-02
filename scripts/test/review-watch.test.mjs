@@ -808,3 +808,27 @@ test("AT23 (Codex PR301-r4): the pending replay runs even while CI is re-running
     } finally { fs.rmSync(d, { recursive: true, force: true }); }
   }
 });
+
+test("AT23 (Codex PR303-r1): an unreadable env file stops the tick before any credential is used; settings come from one read", async () => {
+  reset(); M.green = true;
+  M.prs = [prObj(360, crypto.randomBytes(20).toString("hex"))];
+  const { d, runner } = appDir();
+  try {
+    // A directory at the env path passes the "non-empty" check but cannot be read: the tick must stop, posting nothing.
+    const envp = path.join(d, "github-review.env");
+    fs.rmSync(envp); fs.mkdirSync(envp); fs.writeFileSync(path.join(envp, "x"), "GITHUB_APP_ID=1\n");
+    const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.notEqual(r.code, 0, r.out);
+    assert.match(r.out, /cannot read .*github-review\.env; no status posted this tick/);
+    assert.equal(M.statuses.length, 0, "no status of any context, by anyone");
+    assert.ok(!r.out.includes(TOKEN));
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  // Source check: the env file is opened once (the snapshot); the token, the App lines and the App-mode test all read
+  // the snapshot, and a grep read error (status > 1) stops the tick instead of meaning "no App lines".
+  const src = fs.readFileSync(WATCH, "utf8");
+  const reads = src.split("\n").filter((l) => /"\$ENVF"/.test(l) && !/^\s*#/.test(l) && !/\bdie\b.*"\$ENVF"\s*$/.test(l));
+  assert.deepEqual(reads.map((l) => l.trim()), ['[[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"', 'cat -- "$ENVF" > "$ENVS" 2>/dev/null || die "cannot read $ENVF; no status posted this tick"']);
+  assert.match(src, /GITHUB_REVIEW_TOKEN=\/\/p' "\$ENVS"/);
+  assert.match(src, /grep -q -E '\^GITHUB_APP_' "\$ENVS" \|\| APP_RC=\$\?/);
+  assert.match(src, /\*\) die "cannot read the App settings/);
+});
