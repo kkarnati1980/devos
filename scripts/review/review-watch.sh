@@ -355,6 +355,7 @@ heartbeat() {
   [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
   local d; d="alive at $(date -u +%FT%TZ), $count open PRs, $waiting waiting for green CI"
   (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
+  [[ -z "${HB_NOTE:-}" ]] || d="$d, $HB_NOTE"   # v1.7.0: an App-mode tick says it did no PR work
   jq -n --arg d "$d" \
     '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
   gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null || { log "heartbeat: post failed; will retry"; return 1; }
@@ -374,8 +375,9 @@ log "open PRs: $count"
 # Rule 10 (v1.7.0, DEVOS-280): in App mode the tick does no PR work at all in this version, ready or not; only the
 # heartbeat runs (it reports liveness with the personal token, as before). App-posted statuses arrive with DEVOS-281.
 if (( APP_MODE )); then
-  if app_ready; then log "App mode: ready; App-posted codex-review statuses arrive with DEVOS-281, so no PR work this tick"
-  else log "App mode: not ready: $APP_WHY; no PR work this tick"; fi
+  HB_NOTE="App mode: no PR work"
+  if app_ready; then HB_NOTE="$HB_NOTE (ready, part a1)"; log "App mode: ready; App-posted codex-review statuses arrive with DEVOS-281, so no PR work this tick"
+  else HB_NOTE="$HB_NOTE (not ready)"; log "App mode: not ready: $APP_WHY; no PR work this tick"; fi
   heartbeat || true
   exit 0
 fi

@@ -634,6 +634,7 @@ function assertNoPrWork(r, label, ran) {
   assert.equal(M.comments.length, 0, `${label}: no comment of any kind`);
   assert.deepEqual(M.statuses.filter((x) => x.context !== "codex-review-watch"), [], `${label}: no status but the heartbeat`);
   assert.deepEqual(M.reruns, [], `${label}: no ci-gate re-run`);
+  for (const b of beats()) assert.match(b.description, /, App mode: no PR work \((ready, part a1|not ready)\)$/, `${label}: the heartbeat says so`);
   const writes = M.reqs.filter((q) => !q.startsWith("GET ") && q !== `POST /repos/kkarnati1980/devos/statuses/${MAIN}`);
   assert.deepEqual(writes, [], `${label}: no write but the heartbeat`);
   assert.ok(!M.reqs.some((q) => /\/app\/|\/installation/.test(q)), `${label}: no App call in part a1`);
@@ -650,7 +651,10 @@ function seedWork(d) {
   fs.writeFileSync(path.join(w, `${c}.pr`), "399\n");
   fs.writeFileSync(path.join(w, `${c}.msg`), `### Codex review PR399-r1 — **PASS**\n\n- **Commit:** \`${c}\`\n`);
   fs.writeFileSync(path.join(w, `${c}.state`), "success Codex PASS (PR399-r1)\n");
-  return { a, b, c };
+  // A pending retry whose SHA is no longer a PR head: the retry-close loop would post an error status for it.
+  const e = crypto.randomBytes(20).toString("hex");
+  fs.writeFileSync(path.join(w, `${e}.fails`), "1\n"); fs.writeFileSync(path.join(w, `${e}.retry_at`), "1\n");
+  return { a, b, c, e };
 }
 
 test("AT23 (a1, rule 10): a ready App-mode tick does no PR work in this part; only the heartbeat runs, with the token", async () => {
@@ -736,6 +740,7 @@ test("AT23 (a1): without App lines the watcher is unchanged and needs no launche
     assert.equal(r.code, 0, r.out);
     assert.doesNotMatch(r.out, /App mode/);
     assert.equal(M.statuses.filter((x) => x.context === "codex-review").at(-1).description, "Codex PASS (PR403-r1)");
+    for (const b of beats()) assert.doesNotMatch(b.description, /App mode/);
     assert.equal(M.comments.length, 1);
     // An unreadable env file (a directory at its path) stops the tick before any credential is used.
     reset();
@@ -752,7 +757,7 @@ test("AT23 (a1): without App lines the watcher is unchanged and needs no launche
   const reads = src.split("\n").filter((l) => /"\$ENVF"/.test(l) && !/^\s*#/.test(l) && !/"\$ISOLATE"/.test(l));
   assert.deepEqual(reads.map((l) => l.trim()), ['[[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"', '( umask 077; cat -- "$ENVF" > "$ENVS" ) 2>/dev/null || die "cannot read $ENVF; no status posted this tick"']);
   assert.match(src, /grep -q -E '\^GITHUB_APP_' "\$ENVS" \|\| APP_RC=\$\?/);
-  const gate = src.indexOf("if (( APP_MODE )); then\n  if app_ready;"), loop = src.indexOf("for i in $(seq 0 $((count - 1))); do");
+  const gate = src.indexOf("if (( APP_MODE )); then\n  HB_NOTE="), loop = src.indexOf("for i in $(seq 0 $((count - 1))); do");
   assert.ok(gate > 0 && gate < loop, "the gate precedes the PR loop");
   assert.match(src.slice(gate, loop), /heartbeat \|\| true\n  exit 0\nfi/);
   assert.equal((src.match(/APP_MODE/g) || []).length, 3, "APP_MODE is set and tested only at the gate");
