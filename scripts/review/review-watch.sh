@@ -193,6 +193,11 @@ rerun_cigate() {  # sha
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 app_token() {  # -> 0 with $TMP/appauth written; 1 (logged) when the App is misconfigured or GitHub refuses
   [[ -s "$TMP/appauth" ]] && return 0
+  [[ -e "$TMP/appfail" ]] && return 1   # pre-review: one failed attempt per tick, not one per status post
+  app_mint && return 0
+  : > "$TMP/appfail"; return 1
+}
+app_mint() {
   [[ "$APP_ID" =~ ^[1-9][0-9]{0,11}$ ]] || { log "App mode: GITHUB_APP_ID is not a number"; return 1; }
   [[ "$APP_KEY" =~ ^/[A-Za-z0-9._/-]+$ && "$APP_KEY" != *..* && -f "$APP_KEY" && -r "$APP_KEY" ]] || { log "App mode: GITHUB_APP_KEY is not a readable file path"; return 1; }
   [[ "$(stat -c %a "$APP_KEY")" == 600 ]] || { log "App mode: the App key file must have mode 600"; return 1; }

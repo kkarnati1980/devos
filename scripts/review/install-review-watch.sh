@@ -66,30 +66,38 @@ echo "  (write access to comments and statuses is proven by the first real revie
 
 echo "==> 2b/4 GitHub App for codex-review (DEVOS-276)"
 APPKEY="$DIR/github-app.pem"
+# Pre-review: the candidate id and key are probed first; nothing is written unless every probe passes.
+AID="${APP_ID:-$(sed -n 's/^GITHUB_APP_ID=//p' "$ENVF" | head -n1 | tr -d '\r\n')}"
+KEYSRC="$APPKEY"
 if [[ -n "${APP_ID:-}${APP_KEY_FILE:-}" ]]; then
   [[ "${APP_ID:-}" =~ ^[1-9][0-9]{0,11}$ ]] || fail "APP_ID must be the App ID number from the App's settings page"
   [[ -f "${APP_KEY_FILE:-}" ]] || fail "APP_KEY_FILE must be the path of the downloaded .pem file"
   openssl pkey -in "$APP_KEY_FILE" -noout 2>/dev/null || fail "that file is not a private key (download it again from the App's settings page)"
-  install -m 600 "$APP_KEY_FILE" "$APPKEY"
-  if [[ "$(realpath "$APP_KEY_FILE")" != "$(realpath "$APPKEY")" ]]; then shred -u "$APP_KEY_FILE" 2>/dev/null || rm -f "$APP_KEY_FILE"; fi
-  ( umask 077; grep -v -E '^GITHUB_APP_(ID|KEY|INSTALLATION_ID)=' "$ENVF" > "$ENVF.new" || true
-    printf 'GITHUB_APP_ID=%s\nGITHUB_APP_KEY=%s\n' "$APP_ID" "$APPKEY" >> "$ENVF.new" ); mv "$ENVF.new" "$ENVF"; chmod 600 "$ENVF"
-  pass "App key stored as $APPKEY (mode $(stat -c %a "$APPKEY")); the downloaded copy is removed"
+  KEYSRC="$APP_KEY_FILE"
 fi
-AID="$(sed -n 's/^GITHUB_APP_ID=//p' "$ENVF" | head -n1 | tr -d '\r\n')"
 if [[ -n "$AID" ]]; then
   b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
   now="$(date +%s)"
   jwt="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url).$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' "$((now - 60))" "$((now + 540))" "$AID" | b64url)"
-  jwt="$jwt.$(printf '%s' "$jwt" | openssl dgst -sha256 -binary -sign "$APPKEY" | b64url)"
+  jwt="$jwt.$(printf '%s' "$jwt" | openssl dgst -sha256 -binary -sign "$KEYSRC" | b64url)"
   ( umask 077; printf 'Authorization: Bearer %s\n' "$jwt" > "$TMP/jwt" ); jwt=""
   c="$(curl -sS --max-time 30 -o "$TMP/app" -w '%{http_code}' -H @"$TMP/jwt" -H 'Accept: application/vnd.github+json' https://api.github.com/app)"
-  [[ "$c" == 200 ]] || fail "GitHub refused the App key (HTTP $c): check the App ID and download a new private key"
+  [[ "$c" == 200 ]] || fail "GitHub refused the App key (HTTP $c): check the App ID and download a new private key; nothing was changed"
   slug="$(jq -r '.slug // empty' "$TMP/app")"
   c="$(curl -sS --max-time 30 -o "$TMP/inst" -w '%{http_code}' -H @"$TMP/jwt" -H 'Accept: application/vnd.github+json' https://api.github.com/repos/kkarnati1980/devos/installation)"
   rm -f "$TMP/jwt"
-  [[ "$c" == 200 ]] || fail "the App is not installed on kkarnati1980/devos (HTTP $c): open the App's page, Install App, choose devos"
-  [[ "$(jq -r '.permissions.statuses // empty' "$TMP/inst")" == write ]] || fail "the App needs 'Commit statuses: Read and write' (App settings, Permissions)"
+  [[ "$c" == 200 ]] || fail "the App is not installed on kkarnati1980/devos (HTTP $c): open the App's page, Install App, choose devos; nothing was changed"
+  [[ "$(jq -r '.permissions.statuses // empty' "$TMP/inst")" == write ]] || fail "the App needs 'Commit statuses: Read and write' (App settings, Permissions); nothing was changed"
+  if [[ -n "${APP_KEY_FILE:-}" ]]; then
+    if [[ "$(realpath "$APP_KEY_FILE")" != "$(realpath -m "$APPKEY")" ]]; then
+      install -m 600 "$APP_KEY_FILE" "$APPKEY"
+      shred -u "$APP_KEY_FILE" 2>/dev/null || rm -f "$APP_KEY_FILE"
+    fi
+    chmod 600 "$APPKEY"
+    ( umask 077; grep -v -E '^GITHUB_APP_(ID|KEY|INSTALLATION_ID)=' "$ENVF" > "$ENVF.new" || true
+      printf 'GITHUB_APP_ID=%s\nGITHUB_APP_KEY=%s\n' "$APP_ID" "$APPKEY" >> "$ENVF.new" ); mv "$ENVF.new" "$ENVF"; chmod 600 "$ENVF"
+    pass "App key stored as $APPKEY (mode $(stat -c %a "$APPKEY")); the downloaded copy is removed"
+  fi
   pass "App mode on: codex-review is posted by ${slug}[bot] (send Claude this name)"
 else
   echo "  App mode off: codex-review is posted with the personal token"

@@ -640,8 +640,11 @@ test("AT23: in App mode every codex-review status is posted by the App; comments
   const sha = "7a".repeat(20);
   M.prs = [prObj(301, sha)];
   const { d, runner } = appDir();
+  const tmpd = fs.mkdtempSync(path.join(os.tmpdir(), "rwt-"));
   try {
-    const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner, TMPDIR: tmpd });
+    assert.deepEqual(fs.readdirSync(tmpd), [], "the tick's temp dir (JWT, App token) is removed");
+    fs.rmSync(tmpd, { recursive: true, force: true });
     assert.equal(r.code, 0, r.out);
     const cr = M.statuses.filter((x) => x.context === "codex-review");
     assert.ok(cr.length >= 2, "pending, then the verdict");
@@ -653,6 +656,7 @@ test("AT23: in App mode every codex-review status is posted by the App; comments
     assert.equal(M.app.tokenReqs.length, 1, "one installation token per tick, reused for every status");
     assert.deepEqual(M.app.tokenReqs[0], { repositories: ["devos"], permissions: { statuses: "write" } }, "least privilege");
     assert.ok(!r.out.includes(TOKEN) && !r.out.includes(APP_TOKEN), "no token in output");
+    assert.doesNotMatch(r.out, /eyJ[\w-]+\.eyJ/, "no JWT in output");
     const left = fs.readdirSync(d, { recursive: true }).map(String);
     for (const f of left) {
       const fp = path.join(d, f);
@@ -690,6 +694,7 @@ test("AT23: a broken App fails closed: no codex-review status by anyone, publica
       assert.equal(r.code, 0, `${c.why}: ${r.out}`);
       assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 0, `${c.why}: no codex-review status at all`);
       assert.match(r.out, /codex-review status not posted: App mode is set but no App token/, c.why);
+      assert.equal((r.out.match(/^\S+ App mode: /gm) || []).length, 1, `${c.why}: one App attempt per tick`);
       assert.ok(fs.existsSync(path.join(d, "watch", `${sha}.msg`)) && !fs.existsSync(path.join(d, "watch", `${sha}.published`)), `${c.why}: left for a later tick`);
       assert.ok(!r.out.includes(TOKEN), c.why);
       if (c.set) {  // fixed on GitHub's side: the next tick posts the stored verdict, by the App, without a second review
@@ -723,6 +728,7 @@ test("AT23: the installer keeps App lines on a token rotation and never prints t
   const src = fs.readFileSync(path.join(ROOT, "scripts/review/install-review-watch.sh"), "utf8");
   assert.match(src, /grep -E '\^GITHUB_APP_\(ID\|KEY\|INSTALLATION_ID\)=' "\$ENVF" 2>\/dev\/null \|\| true; \} > "\$ENVF.new"/, "rotation keeps the App lines");
   assert.match(src, /install -m 600 "\$APP_KEY_FILE" "\$APPKEY"/);
+  assert.ok(src.indexOf("repos/kkarnati1980/devos/installation") < src.indexOf('install -m 600 "$APP_KEY_FILE"'), "probes run before anything is written");
   assert.match(src, /shred -u "\$APP_KEY_FILE"/);
   assert.doesNotMatch(src, /echo "\$jwt"|printf '%s\\n' "\$jwt"|cat "\$APPKEY"|cat "\$TMP\/jwt"/, "the JWT and the key are never printed");
   execFileSync("bash", ["-n", path.join(ROOT, "scripts/review/install-review-watch.sh")]);
