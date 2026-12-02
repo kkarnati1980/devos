@@ -28,7 +28,7 @@ function jwtOk(auth) {  // RS256 signature, iss = App id, lifetime at most 10 mi
   const now = Date.now() / 1000;
   return sigOk && hdr.alg === "RS256" && pl.iss === APP.id && pl.iat <= now && pl.exp > now && pl.exp - pl.iat <= 600;
 }
-const reset = () => (M = { app: { installed: true, refuseToken: false, token: APP_TOKEN, tokenReqs: [], jwtCalls: 0 }, statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null });
+const reset = () => (M = { app: { installed: true, refuseToken: false, token: APP_TOKEN, tokenReqs: [], jwtCalls: 0, live: false, revoked: 0 }, events: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null });
 
 before(async () => {
   reset();
@@ -48,11 +48,18 @@ before(async () => {
         if (at && req.method === "POST" && Number(at[1]) === APP.inst) {
           M.app.tokenReqs.push(JSON.parse(body || "{}"));
           if (M.app.rawBody) { res.writeHead(201, { "content-type": "application/json" }); return res.end(M.app.rawBody); }
-          return M.app.refuseToken ? send(422, {}) : send(201, { token: M.app.token });
+          if (M.app.refuseToken) return send(422, {});
+          M.app.live = true; M.events.push("mint");
+          return send(201, { token: M.app.token });
         }
         return send(404, {});
       }
+      if (p === "/__runner") { M.events.push("runner"); return send(200, {}); } // the stub review runner checks in
       const byApp = req.headers.authorization === `Bearer ${M.app.token}`;
+      // Codex PR305-r1: a revoked installation token is refused, like GitHub does.
+      if (byApp && !M.app.live) return send(401, { message: "token revoked" });
+      if (byApp && req.method === "DELETE" && p === "/installation/token" && M.app.failRevoke) return send(502, {});
+      if (byApp && req.method === "DELETE" && p === "/installation/token") { M.app.live = false; M.app.revoked++; M.events.push("revoke"); res.writeHead(204); return res.end(); }
       if (byApp && !(req.method === "POST" && /^\/repos\/kkarnati1980\/devos\/statuses\//.test(p))) return send(403, { message: "installation token scoped to statuses" });
       if (!byApp && req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { message: "bad credentials" });
       if (p === "/repos/kkarnati1980/devos/pulls") return send(200, M.prs);
@@ -96,6 +103,7 @@ before(async () => {
       if (st && req.method === "POST") {
         if (M.failStatus) return send(500, {});
         M.statuses.push({ sha: st[1], by: byApp ? "app" : "user", ...JSON.parse(body) });
+        if (byApp) M.events.push("status");
         return send(201, {});
       }
       send(404, {});
@@ -250,7 +258,9 @@ test("AT18: the main loop checks trust before draft, publication, stored-verdict
   for (const later of ['"$draft" == "true"', "published \"$sha\"", '"$STATE/$sha.msg"', '"$VDIR/$sha.json"', "cands+="]) assert.ok(t < at(later), later);
   assert.ok(!src.includes("$RUNNER"), "the runner is never called inside the PR loop");
   const all = fs.readFileSync(WATCH, "utf8");
-  assert.equal((all.match(/"\$RUNNER"/g) || []).length, 1, "one runner call site");
+  // Rule 8: the probe also receives "$RUNNER" as a path to check; only the call (`"$RUNNER" main …`) counts.
+  assert.equal((all.match(/"\$RUNNER" main /g) || []).length, 1, "one runner call site");
+  assert.equal((all.match(/"\$RUNNER"/g) || []).length, 2, "the call and the isolation probe's path argument only");
   assert.match(all, /review_one "\$pr" "\$sha" "\$contract" <\/dev\/null\n[\s\S]*done < <\(printf '%s\\n' "\$\{cands\[@\]\}"/);
   assert.match(src, /external PR, not reviewed/);
 });
@@ -625,14 +635,30 @@ test("AT22: a PASS with FLOOR-GUARD KEEP re-runs the failed ci-gate run once; a 
 
 // DEVOS-276 (GI-3c): App mode. `codex-review` is posted only by the App's installation token, so the `main`
 // ruleset can pin it to the App; nothing else changes identity, and a broken App never falls back to the token.
-function appDir(extra = "") {
+function appDir(extra = "", { launcher = "isolating" } = {}) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "rwa-"));
   const key = path.join(d, "github-app.pem");
   fs.writeFileSync(key, APP.keys.privateKey.export({ type: "pkcs1", format: "pem" }), { mode: 0o600 });
   fs.writeFileSync(path.join(d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=${APP.id}\nGITHUB_APP_KEY=${key}\n${extra}`, { mode: 0o600 });
   fs.mkdirSync(path.join(d, "verdicts"), { recursive: true });
   const runner = path.join(d, "runner.sh");
-  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"\n`, { mode: 0o755 });
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\numask 022\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"\n`, { mode: 0o755 });
+  // Rule 8 (Codex PR305-r1): a stand-in for part (b)'s reviewer isolation launcher. Like the real one it runs the
+  // command as another, unprivileged uid (nobody) with no capabilities and no_new_privs (`setpriv`; via `sudo -n` when
+  // the tests are not root, as on CI). The watcher's files stay owned by this user, so the runner genuinely cannot read
+  // them. "leaky" runs the command as this user. The runner needs only to traverse $d and write its verdict.
+  if (launcher) {
+    fs.chmodSync(d, 0o711); fs.chmodSync(path.join(d, "verdicts"), 0o777);
+    fs.mkdirSync(path.join(d, "bin"), { mode: 0o755 });
+    fs.writeFileSync(path.join(d, "bin", "review-isolated"), launcher === "leaky"
+      ? `#!/usr/bin/env bash\nshift 4\nexec "$@"\n`
+      : `#!/usr/bin/env bash
+shift 3; [[ "$1" == -- ]] || exit 64; shift
+drop=(setpriv --reuid=65534 --regid=65534 --clear-groups ${launcher === "no-nnp" ? "" : "--no-new-privs "}--inh-caps=-all --bounding-set=-all --)
+if [[ "$(id -u)" == 0 ]]; then exec "\${drop[@]}" "$@"; fi
+exec sudo -n "\${drop[@]}" "$@"
+`, { mode: 0o755 });
+  }
   return { d, key, runner };
 }
 const prObj = (n, s) => ({ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/review-watch.md" });
@@ -655,7 +681,8 @@ test("AT23: in App mode every codex-review status is posted by the App; comments
     assert.equal(cr.at(-1).description, "Codex PASS (PR301-r1)");
     assert.equal(M.comments.length, 1, "the verdict comment is still posted (by the token's account)");
     assert.ok(beats().every((x) => x.by === "user"), "the heartbeat keeps the token");
-    assert.equal(M.app.tokenReqs.length, 1, "one installation token per tick, reused for every status");
+    assert.equal(M.app.tokenReqs.length, cr.length, "one installation token per codex-review post (Codex PR305-r1)");
+    assert.equal(M.app.revoked, cr.length, "each token is revoked right after its post");
     assert.deepEqual(M.app.tokenReqs[0], { repositories: ["devos"], permissions: { statuses: "write" } }, "least privilege");
     assert.ok(!r.out.includes(TOKEN) && !r.out.includes(APP_TOKEN), "no token in output");
     assert.doesNotMatch(r.out, /eyJ[\w-]+\.eyJ/, "no JWT in output");
@@ -669,7 +696,7 @@ test("AT23: in App mode every codex-review status is posted by the App; comments
     fs.appendFileSync(path.join(d, "github-review.env"), `GITHUB_APP_INSTALLATION_ID=${APP.inst}\n`);
     const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
     assert.equal(r2.code, 0, r2.out);
-    assert.equal(M.app.jwtCalls, 1, "only the token exchange, no installation lookup");
+    assert.equal(M.app.jwtCalls, M.app.tokenReqs.length, "only token exchanges, no installation lookup");
     assert.ok(M.statuses.filter((x) => x.context === "codex-review").every((x) => x.by === "app"));
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
 });
@@ -695,6 +722,13 @@ test("AT23: a broken App fails closed: no codex-review status by anyone, publica
       const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
       assert.equal(r.code, 0, `${c.why}: ${r.out}`);
       assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 0, `${c.why}: no codex-review status at all`);
+      if (c.why === "key file mode 644") {
+        // Rule 8 (Codex PR305-r1): a key the reviewer's uid could read means no review at all, not only no status.
+        assert.match(r.out, /reviewer isolation probe failed \(readable: .*github-app\.pem\)/, c.why);
+        assert.ok(!fs.existsSync(path.join(d, "watch", `${sha}.msg`)) && !fs.existsSync(path.join(d, "watch", `${sha}.pr`)), `${c.why}: not reviewed`);
+        assert.equal(M.app.tokenReqs.length, 0, `${c.why}: no token minted`);
+        continue;
+      }
       assert.match(r.out, /codex-review status not posted: App mode is set but no App token/, c.why);
       assert.equal((r.out.match(/^\S+ App mode: /gm) || []).length, 1, `${c.why}: one App attempt per tick`);
       assert.ok(fs.existsSync(path.join(d, "watch", `${sha}.msg`)) && !fs.existsSync(path.join(d, "watch", `${sha}.published`)), `${c.why}: left for a later tick`);
@@ -827,7 +861,8 @@ test("AT23 (Codex PR303-r1): an unreadable env file stops the tick before any cr
   // Source check: the env file is opened once (the snapshot); the token, the App lines and the App-mode test all read
   // the snapshot, and a grep read error (status > 1) stops the tick instead of meaning "no App lines".
   const src = fs.readFileSync(WATCH, "utf8");
-  const reads = src.split("\n").filter((l) => /"\$ENVF"/.test(l) && !/^\s*#/.test(l) && !/\bdie\b.*"\$ENVF"\s*$/.test(l));
+  // Rule 8 (Codex PR305-r1): lines that hand the path to the reviewer isolation launcher (to hide it) are not reads.
+  const reads = src.split("\n").filter((l) => /"\$ENVF"/.test(l) && !/^\s*#/.test(l) && !/\bdie\b.*"\$ENVF"\s*$/.test(l) && !/"\$ISOLATE"/.test(l));
   assert.deepEqual(reads.map((l) => l.trim()), ['[[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"', 'cat -- "$ENVF" > "$ENVS" 2>/dev/null || die "cannot read $ENVF; no status posted this tick"']);
   assert.match(src, /GITHUB_REVIEW_TOKEN=\/\/p' "\$ENVS"/);
   assert.match(src, /grep -q -E '\^GITHUB_APP_' "\$ENVS" \|\| APP_RC=\$\?/);
@@ -935,4 +970,118 @@ test("AT23 (Codex PR303-r4, r5): GitHub's token is opaque: a stateless token wit
       }
     } finally { fs.rmSync(d, { recursive: true, force: true }); }
   }
+});
+
+test("AT23 (Codex PR305-r1, rule 8): the review runner cannot read the App key, the env file or a token, and no token is live while it runs", async () => {
+  reset(); M.green = true;
+  const sha = crypto.randomBytes(20).toString("hex");
+  M.prs = [prObj(380, sha)];
+  const { d, key } = appDir();
+  const tmpd = fs.mkdtempSync(path.join(os.tmpdir(), "rwt-"));
+  const spy = path.join(d, "spy.sh");
+  const seen = path.join(d, "verdicts", "seen.txt");  // the verdicts dir stays writable for the runner
+  // The stub runner checks in with the mock API, then tries every route to the credentials a same-user reviewer has.
+  fs.writeFileSync(spy, `#!/usr/bin/env bash
+umask 022
+curl -s "http://127.0.0.1:${port}/__runner" >/dev/null
+env="${path.join(d, "github-review.env")}"
+{ for f in "${key}" "$env" "/proc/$PPID/root${key}" "/proc/1/root${key}" "/proc/$PPID/root$env"; do head -c 40 -- "$f" 2>/dev/null; done
+  umount "${key}" 2>/dev/null && head -c 40 -- "${key}" 2>/dev/null
+  echo x > "${path.join(d, "bin", "review-isolated")}" 2>/dev/null && echo "WROTE-LAUNCHER"
+  echo x > "${path.join(d, "planted")}" 2>/dev/null && echo "WROTE-DIR"; } > "${seen}" 2>/dev/null
+{ grep -rl -- "${APP_TOKEN}" "${tmpd}" 2>/dev/null; grep -rl -- "${TOKEN}" "${tmpd}" 2>/dev/null; } > "${seen}.tok" || true
+printf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"
+`, { mode: 0o755 });
+  try {
+    const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: spy, TMPDIR: tmpd });
+    assert.equal(r.code, 0, r.out);
+    assert.ok(M.events.includes("runner"), `the runner ran: ${r.out}`);
+    const got = fs.readFileSync(seen, "utf8");
+    assert.doesNotMatch(got, /BEGIN RSA PRIVATE KEY/, "the App key is unreadable");
+    assert.ok(!got.includes("GITHUB_APP_ID") && !got.includes(TOKEN), "the env file is unreadable");
+    assert.doesNotMatch(got, /WROTE-/, "the runner cannot change the launcher or $DIR");
+    assert.ok(!fs.existsSync(path.join(d, "planted")));
+    assert.equal(fs.readFileSync(`${seen}.tok`, "utf8"), "", "no readable file in the tick's directory holds a token");
+    // Every token minted before the runner started was revoked before it started.
+    const before = M.events.slice(0, M.events.indexOf("runner"));
+    assert.ok(before.includes("mint"), "the pending status was posted by the App first");
+    assert.equal(before.filter((e) => e === "mint").length, before.filter((e) => e === "revoke").length, `${M.events.join(",")}`);
+    assert.equal(before.at(-1), "revoke");
+    assert.equal(M.app.revoked, M.app.tokenReqs.length, "every token is revoked after its post");
+    const cr = M.statuses.filter((x) => x.context === "codex-review");
+    assert.equal(cr.at(-1).description, "Codex PASS (PR380-r1)");
+    assert.ok(cr.every((x) => x.by === "app"));
+    assert.equal(fs.statSync(key).mode & 0o777, 0o600, "the key is left as it was");
+  } finally { fs.rmSync(d, { recursive: true, force: true }); fs.rmSync(tmpd, { recursive: true, force: true }); }
+});
+
+test("AT23 (Codex PR305-r1, rule 8): without a working reviewer isolation, App mode reviews nothing and posts nothing", async () => {
+  // Each check of the probe fails on its own (pre-review of this fix): no launcher; the watcher's own uid; a runner
+  // that can gain privileges; a runner file or a file under $DIR/bin it could rewrite; an App key under $DIR it could
+  // read while the key setting names no file.
+  const want = { none: /no reviewer isolation launcher at /, leaky: /probe failed \((runs as root|owns )/, "no-nnp": /probe failed \(can gain privileges\)/,
+    "writable-runner": /probe failed \(writable: .*r\.sh\)/, "writable-bin": /probe failed \(writable: .*bin\/review-commit\.sh\)/, "stray-key": /probe failed \(readable: .*github-app-1\.pem\)/ };
+  for (const variant of Object.keys(want)) {
+    reset(); M.green = true;
+    const sha = crypto.randomBytes(20).toString("hex");
+    M.prs = [prObj(381, sha)];
+    const special = { none: null, leaky: "leaky", "no-nnp": "no-nnp" };
+    const launcher = variant in special ? special[variant] : "isolating";
+    const { d, key } = appDir("", { launcher });
+    const ran = path.join(d, "verdicts", "ran");
+    const runner = path.join(d, "r.sh");
+    fs.writeFileSync(runner, `#!/usr/bin/env bash\numask 022\ntouch "${ran}"\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"\n`, { mode: variant === "writable-runner" ? 0o777 : 0o755 });
+    if (variant === "writable-runner") fs.chmodSync(runner, 0o777);
+    if (variant === "writable-bin") fs.writeFileSync(path.join(d, "bin", "review-commit.sh"), "#!/bin/sh\n", { mode: 0o666 }), fs.chmodSync(path.join(d, "bin", "review-commit.sh"), 0o666);
+    if (variant === "stray-key") {
+      fs.copyFileSync(key, path.join(d, "github-app-1.pem")); fs.chmodSync(path.join(d, "github-app-1.pem"), 0o644);
+      fs.writeFileSync(path.join(d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=${APP.id}\nGITHUB_APP_KEY=\n`, { mode: 0o600 });
+    }
+    try {
+      const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+      assert.equal(r.code, 0, r.out);
+      assert.ok(!fs.existsSync(ran), `${variant}: the runner never ran`);
+      assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 0, `${variant}: no codex-review status`);
+      assert.equal(M.app.tokenReqs.length, 0, `${variant}: no token minted`);
+      assert.match(r.out, want[variant], `${variant}: ${r.out}`);
+      assert.ok(!fs.existsSync(path.join(d, "watch", `${sha}.pr`)), `${variant}: no round used; retried next tick`);
+      assert.ok(!r.out.includes(TOKEN) && !r.out.includes(APP_TOKEN));
+      assert.doesNotMatch(r.out, /BEGIN RSA/);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  }
+  // The token path (no App lines) needs no launcher: the runner runs as before.
+  reset(); M.green = true;
+  M.prs = [prObj(382, crypto.randomBytes(20).toString("hex"))];
+  const d2 = fs.mkdtempSync(path.join(os.tmpdir(), "rwn-"));
+  fs.writeFileSync(path.join(d2, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\n`, { mode: 0o600 });
+  fs.mkdirSync(path.join(d2, "verdicts"));
+  const r2run = path.join(d2, "r.sh");
+  fs.writeFileSync(r2run, `#!/usr/bin/env bash\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d2}/verdicts/$2.json"\n`, { mode: 0o755 });
+  try {
+    const r = await tick([], { DEVOS_DIR: d2, REVIEW_RUNNER: r2run });
+    assert.equal(r.code, 0, r.out);
+    assert.equal(M.statuses.filter((x) => x.context === "codex-review").at(-1).description, "Codex PASS (PR382-r1)");
+  } finally { fs.rmSync(d2, { recursive: true, force: true }); }
+});
+
+test("AT23 (Codex PR305-r1, rule 8): a token that could not be revoked keeps the reviewer from running this tick", async () => {
+  reset(); M.green = true; M.app.failRevoke = true;
+  const sha = crypto.randomBytes(20).toString("hex");
+  M.prs = [prObj(383, sha)];
+  const { d } = appDir();
+  const ran = path.join(d, "verdicts", "ran");
+  const runner = path.join(d, "r.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\numask 022\ntouch "${ran}"\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"\n`, { mode: 0o755 });
+  try {
+    const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /could not revoke the installation token; no review this tick/);
+    assert.match(r.out, /an App token may still be live; review left for the next tick/);
+    assert.ok(!fs.existsSync(ran), "the runner never ran beside a live token");
+    assert.ok(!fs.existsSync(path.join(d, "watch", `${sha}.pr`)), "no round used");
+    M.app.failRevoke = false;  // revoking works again: the next tick reviews
+    const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.ok(fs.existsSync(ran), r2.out);
+    assert.equal(M.statuses.filter((x) => x.context === "codex-review").at(-1).description, "Codex PASS (PR383-r1)");
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
 });
