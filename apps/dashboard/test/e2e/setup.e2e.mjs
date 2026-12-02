@@ -529,10 +529,28 @@ test("DEVOS-277 (M1.3-b): with the API origin set and no mock override, pages ne
   try {
     const home = await open("/");
     assert.equal(home.res.status(), 200);
-    await home.page.getByTestId("project-list-pending").waitFor();
-    assert.equal(await home.page.getByTestId("project-card").count(), 0, "no fixture project is listed");
+    // DEVOS-278 (M1.3-c, AT12b): the list comes from GET /projects, never the fixtures.
+    const list = home.page.getByTestId("project-list");
+    await list.getByTestId("project-card").first().waitFor();
+    assert.equal(await home.page.getByTestId("project-card").count(), 2, "the API's well-formed rows only (no fixture, no bad slug)");
     assert.equal(await home.page.getByTestId("mock-label").count(), 0, "no mock-data label");
+    assert.equal(await list.getByText("must not be linked").count(), 0, "a malformed slug is not listed");
+    assert.deepEqual(await list.locator("a.card-title").evaluateAll((as) => as.map((a) => a.getAttribute("href"))), ["/projects/devos-g2-run", "/projects/xss-probe"]);
+    await list.getByText("<img src=x onerror=window.__xss10=1>").waitFor(); // the markup name shows as text
+    assert.equal(await list.locator("img, script").count(), 0, "no injected element");
+    assert.match(await list.getByTestId("project-count").innerText(), /2 projects so far/);
+    await list.getByTestId("project-list-more").click();
+    await list.getByText("Last project").waitFor();
+    assert.equal(await home.page.getByTestId("project-card").count(), 3);
+    assert.equal(await list.getByTestId("project-list-more").count(), 0, "no more pages");
+    assert.match(await list.getByTestId("project-count").innerText(), /^3 projects$/);
+    assert.equal(await home.page.evaluate(() => [window.__xss10, window.__xss11].filter(Boolean).length), 0, "no payload ran");
+    assert.deepEqual(api.state.projectListAsked.slice(-2), ["/projects", "/projects?after=xss-probe"]);
+    assert.deepEqual(await home.page.evaluate(() => window.__cspViolations), []);
     assert.deepEqual(home.problems, []);
+    await home.page.getByRole("link", { name: "G2 run (throwaway test project)" }).click();
+    await home.page.waitForURL(/\/projects\/devos-g2-run$/);
+    await home.page.getByTestId("remove-panel").waitFor();
     await home.context.close();
 
     // A slug the fixtures do not have (the G2 throwaway project) is no longer a 404: the Remove panel asks the API.

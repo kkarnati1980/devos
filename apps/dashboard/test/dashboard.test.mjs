@@ -186,7 +186,8 @@ test("DEVOS-277 (M1.3-b): the source follows the API origin; the fixtures and th
     process.env.DEVOS_API_ORIGIN = "http://127.0.0.1:9";
     html = await (await get("/")).text();
     assert.equal(cards(html, "project-card"), 0);
-    assert.match(html, /data-testid="project-list-pending"/);
+    assert.match(html, /data-testid="project-list"/, "DEVOS-278: the API list (filled in the browser)");
+    assert.doesNotMatch(html, /data-testid="project-list-pending"/);
     assert.doesNotMatch(html, /data-testid="mock-label"/);
     for (const f of payloads ? Object.values(payloads) : []) assert.ok(!html.includes(f), "no fixture payload on the API home");
     const res = await get("/projects/devos-g2-run");
