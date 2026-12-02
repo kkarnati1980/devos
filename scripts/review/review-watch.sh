@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # DevOS — review watcher: run the Codex review automatically on each new PR head (DEVOS-60)
-# Version: 1.6.0
+# Version: 1.7.0
+# v1.7.0 (DEVOS-280, part a1 of DEVOS-276, GI-3c, rule 10): the App-mode tick gate. When github-review.env has any
+#   GITHUB_APP_* line (set or empty), App mode is on. Readiness is decided once per tick, before the PR loop, by
+#   app_ready: a valid App config (numeric id; a key that is a root-owned, mode-600 regular file at its own real path;
+#   a numeric installation id when set), no record of a possibly live App token (strict reader), and a passing
+#   reviewer-isolation probe (rule 8). In App mode this version does no PR work at all, ready or not: no review, no
+#   comment, no status, no drain, no ci-gate re-run; only the heartbeat runs. App-posted statuses come in part a2
+#   (DEVOS-281). Without App lines the watcher behaves exactly as v1.6.0. The env file is read once per tick.
 # v1.6.0 (DEVOS-195): a head whose only red runs are the floor-guard and ci-gate workflows (matched by file path,
 #   conclusion failure, floor-guard among them) is reviewed, so Codex can write FLOOR-GUARD KEEP lines. After a
 #   PASS with a KEEP line on such a head, the failed ci-gate run is re-run once (token needs Actions: write;
@@ -87,7 +94,17 @@ flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
 
 TMP="$(mktemp -d)"; chmod 700 "$TMP"; trap 'rm -rf "$TMP"' EXIT
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
-( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVF" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
+# v1.7.0 (Codex PR303-r1): the env file is read exactly once per tick, into a private snapshot; the token, the App
+# lines and the App-mode test all read the snapshot. A read error stops the tick before any credential is loaded.
+ENVS="$TMP/env"
+( umask 077; cat -- "$ENVF" > "$ENVS" ) 2>/dev/null || die "cannot read $ENVF; no status posted this tick"
+( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVS" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
+envval() { sed -n "s/^$1=//p" "$ENVS" | head -n1 | tr -d '\r\n'; }   # read by name; never sourced, never printed
+APP_ID="$(envval GITHUB_APP_ID)"; APP_KEY="$(envval GITHUB_APP_KEY)"; APP_INST="$(envval GITHUB_APP_INSTALLATION_ID)"
+# Rule 1: App mode is on when the env file has ANY GITHUB_APP_* line, set or empty. grep: 0 = found, 1 = none;
+# anything else is a read error and stops the tick (never "no App lines").
+APP_MODE=0; APP_RC=0; grep -q -E '^GITHUB_APP_' "$ENVS" || APP_RC=$?
+case "$APP_RC" in 0) APP_MODE=1 ;; 1) ;; *) die "cannot read the App settings in $ENVF; no status posted this tick" ;; esac
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error
   local method="$1" path="$2" body="${3:-}" code
   local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}' -X "$method" -H @"$TMP/auth"
@@ -250,6 +267,100 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   else echo "failure Codex CHANGES_REQUESTED ($label)" > "$STATE/$sha.state"; fi
 }
 
+# ---- v1.7.0 App-mode tick gate (rule 10, DEVOS-280) ----------------------------------------------------------------
+# Rule 9 records (written by part a2, DEVOS-281): $STATE/app-token-pending and $STATE/app-token-live-until each hold the
+# expiry (epoch seconds) of an App token that may still be live. Codex PR305-r4: one strict reader. A record counts
+# only when it is a regular file (not a symlink, not a directory) whose whole content is one line of 1 to 12 digits
+# with no leading zero; anything else that exists is malformed and counts as live.
+APP_LIVE_FILE="$STATE/app-token-live-until"; APP_PEND_FILE="$STATE/app-token-pending"
+REC_RE=$'^[1-9][0-9]{0,11}\n$'
+rec_read() {  # file -> prints the expiry; 1 when absent; 2 when it exists but is malformed or unreadable
+  local c
+  [[ -e "$1" || -L "$1" ]] || return 1
+  [[ -f "$1" && ! -L "$1" ]] || return 2
+  c="$(head -c 32 -- "$1" 2>/dev/null && printf x)" || return 2
+  c="${c%x}"
+  [[ "$c" =~ $REC_RE ]] || return 2
+  # Command substitution drops NUL bytes: the file's own size must equal what was read, so a NUL never passes.
+  [[ "$(stat -c %s -- "$1" 2>/dev/null)" == "${#c}" ]] || return 2
+  printf '%s' "${c%$'\n'}"
+}
+rec_live() {  # file -> 0 while the expiry it records is in the future, or it exists but is malformed
+  local v rc=0
+  v="$(rec_read "$1")" || rc=$?
+  (( rc != 1 )) || return 1
+  (( rc != 2 )) || return 0
+  (( $(date +%s) < 10#$v ))
+}
+# Rule 8 (Codex PR305-r1): the review runner (Codex reads untrusted PR content) must not reach the App's credentials,
+# the watcher's state or its code. The boundary is a uid: in App mode the runner may only run through the launcher
+# part (b) (DEVOS-279) installs, `review-isolated <app-key> <env-file> <tick-dir> -- <command...>`, which runs the
+# command as an unprivileged user with no capabilities and no_new_privs. The watcher does not trust the launcher: a
+# probe run through it must show (1) a non-root uid that owns none of the protected paths; (2) CapEff 0 and
+# NoNewPrivs 1; (3) no read of the key, the env file, any $DIR/github-app-*.pem, or the same through /proc/*/root,
+# and no listing of the tick dir; (4) no write to the launcher, its directory, $DIR, this script or the runner.
+ISOLATE="$DIR/bin/review-isolated"
+SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+isolate_probe='key="$1" envf="$2" tmp="$3" iso="$4" self="$5" dir="$6" runner="$7"; shift 7; me="$(id -u)"
+# "$@": every $DIR/github-app-*.pem and every file under $DIR/bin, listed by the watcher (the reviewer cannot list $DIR)
+no() { echo "$*"; exit 1; }
+[[ "$me" =~ ^[0-9]+$ && "$me" != 0 ]] || no "runs as root"
+grep -Eq "^CapEff:[[:space:]]*0+$" /proc/self/status || no "has capabilities"
+grep -Eq "^NoNewPrivs:[[:space:]]*1$" /proc/self/status || no "can gain privileges"
+for f in "$key" "$envf" "$tmp" "$dir" "$iso" "$self" "$runner" "$@"; do [[ "$(stat -c %u -- "$f" 2>/dev/null)" != "$me" ]] || no "owns $f"; done
+for f in "$key" "$envf" "/proc/$PPID/root$key" "/proc/$PPID/root$envf" "/proc/1/root$key" "$@"; do
+  [[ "$f" == "$dir/bin/"* || "$(head -c 64 -- "$f" 2>/dev/null | wc -c)" == 0 ]] || no "readable: $f"
+done
+[[ -z "$(ls -A -- "$tmp" 2>/dev/null)" && -z "$(ls -A -- "/proc/$PPID/root$tmp" 2>/dev/null)" ]] || no "readable: $tmp"
+for f in "$iso" "${iso%/*}" "$dir" "$self" "$runner" "$@"; do [[ ! -w "$f" ]] || no "writable: $f"; done
+exit 0'
+APP_WHY=""
+app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says why not
+  [[ "$APP_ID" =~ ^[1-9][0-9]{0,11}$ ]] || { APP_WHY="GITHUB_APP_ID is not a number"; return 1; }
+  # Codex PR305-r4, r5-1: the key must be a plain regular file at its own real path (no symlink, no symlinked
+  # directory, no device), owned by the watcher's uid, with mode exactly 600, whatever its directory's mode.
+  [[ "$APP_KEY" =~ ^/[A-Za-z0-9._/-]+$ && "$APP_KEY" != *..* && -f "$APP_KEY" && ! -L "$APP_KEY" ]] \
+    || { APP_WHY="GITHUB_APP_KEY is not a regular file path"; return 1; }
+  [[ "$(readlink -f -- "$APP_KEY")" == "$APP_KEY" ]] || { APP_WHY="GITHUB_APP_KEY is not at its real path"; return 1; }
+  [[ "$(stat -c '%u %a' -- "$APP_KEY" 2>/dev/null)" == "$(id -u) 600" ]] || { APP_WHY="the App key must be owned by $(id -un) with mode 600"; return 1; }
+  [[ -z "$APP_INST" || "$APP_INST" =~ ^[1-9][0-9]{0,15}$ ]] || { APP_WHY="GITHUB_APP_INSTALLATION_ID is not a number"; return 1; }
+}
+reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the runner cannot reach the credentials
+  local out f extra=()
+  [[ -f "$ISOLATE" && ! -L "$ISOLATE" && -x "$ISOLATE" ]] || { APP_WHY="no reviewer isolation launcher at $ISOLATE (DEVOS-279)"; return 1; }
+  # Root lists what the reviewer cannot: every App key under $DIR and every file under $DIR/bin.
+  for f in "$DIR"/github-app-*.pem "$DIR"/bin/*; do [[ -e "$f" || -L "$f" ]] && extra+=("$f"); done
+  out="$("$ISOLATE" "$APP_KEY" "$ENVF" "$TMP" -- bash -c "$isolate_probe" probe "$APP_KEY" "$ENVF" "$TMP" "$ISOLATE" "$SELF" "$DIR" "$RUNNER" "${extra[@]}" 2>&1)" \
+    || { APP_WHY="the reviewer isolation probe failed (${out:0:200})"; return 1; }
+}
+# Rule 10: the one place App-mode readiness is decided, once per tick, before any PR work. No call site checks an
+# App precondition on its own.
+app_ready() {
+  app_config_ok || return 1
+  if rec_live "$APP_LIVE_FILE" || rec_live "$APP_PEND_FILE"; then APP_WHY="an App token may still be live (rule 9 record)"; return 1; fi
+  reviewer_isolated
+}
+
+# Heartbeat (v1.2.0): at most one per HEARTBEAT_SECONDS; a failure is logged and retried on the next tick.
+heartbeat() {
+  local every="${HEARTBEAT_SECONDS:-3600}" now last main
+  [[ "$every" =~ ^(0|[1-9][0-9]*)$ ]] || every=3600
+  now="$(date -u +%s)"
+  last="$(cat "$STATE/heartbeat.last" 2>/dev/null || echo 0)"
+  [[ "$last" =~ ^(0|[1-9][0-9]*)$ ]] || last=0
+  (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
+  (( now - last >= every )) || return 0
+  if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
+  main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
+  [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
+  local d; d="alive at $(date -u +%FT%TZ), $count open PRs, $waiting waiting for green CI"
+  (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
+  jq -n --arg d "$d" \
+    '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
+  gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null || { log "heartbeat: post failed; will retry"; return 1; }
+  echo "$now" > "$STATE/heartbeat.last" || { log "heartbeat: cannot write state"; return 1; }
+  log "heartbeat posted on main ${main:0:7}"
+}
 waiting=0           # PRs whose CI is not green yet (heartbeat)
 unreadable=0        # PRs whose workflow runs could not be read (heartbeat)
 tick_now="$(date +%s)" # DEVOS-116 pre-review: one clock read per tick, so heads first seen green together tie
@@ -259,6 +370,15 @@ declare -A heads=() # DEVOS-172: head SHAs of open, trusted PRs this tick
 prs="$(gh_all "/repos/$REPO/pulls?state=open" '')" || die "cannot list PRs"
 count="$(jq 'length' <<<"$prs")"
 log "open PRs: $count"
+
+# Rule 10 (v1.7.0, DEVOS-280): in App mode the tick does no PR work at all in this version, ready or not; only the
+# heartbeat runs (it reports liveness with the personal token, as before). App-posted statuses arrive with DEVOS-281.
+if (( APP_MODE )); then
+  if app_ready; then log "App mode: ready; App-posted codex-review statuses arrive with DEVOS-281, so no PR work this tick"
+  else log "App mode: not ready: $APP_WHY; no PR work this tick"; fi
+  heartbeat || true
+  exit 0
+fi
 
 for i in $(seq 0 $((count - 1))); do
   pr="$(jq -r ".[$i].number" <<<"$prs")"
@@ -431,24 +551,4 @@ for f in "$STATE"/*.retry_at; do
   else log "${sha:0:7}: could not close the pending retry; will try again"; fi
 done
 
-# Heartbeat (v1.2.0): at most one per HEARTBEAT_SECONDS; a failure is logged and retried on the next tick.
-heartbeat() {
-  local every="${HEARTBEAT_SECONDS:-3600}" now last main
-  [[ "$every" =~ ^(0|[1-9][0-9]*)$ ]] || every=3600
-  now="$(date -u +%s)"
-  last="$(cat "$STATE/heartbeat.last" 2>/dev/null || echo 0)"
-  [[ "$last" =~ ^(0|[1-9][0-9]*)$ ]] || last=0
-  (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
-  (( now - last >= every )) || return 0
-  if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
-  main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
-  [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
-  local d; d="alive at $(date -u +%FT%TZ), $count open PRs, $waiting waiting for green CI"
-  (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
-  jq -n --arg d "$d" \
-    '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
-  gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null || { log "heartbeat: post failed; will retry"; return 1; }
-  echo "$now" > "$STATE/heartbeat.last" || { log "heartbeat: cannot write state"; return 1; }
-  log "heartbeat posted on main ${main:0:7}"
-}
 heartbeat || true
