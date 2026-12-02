@@ -121,7 +121,9 @@ export function evaluate(expected, runs, owners) {
   for (const name of expected) if (!owners.has(name)) throw new GateError(`no workflow owns expected check ${name}`);
   const newest = new Map();
   const suites = new Map(); // name → PR check suites it appeared in; a re-run stays in its suite
+  const held = new Set(); // DEVOS-197: names reported by a suite nothing could resolve
   for (const r of runs) {
+    if (r.workflow === UNRESOLVED) { held.add(r.name); continue; }
     if (!r.workflow || r.workflow !== owners.get(r.name)) continue;
     if (!suites.has(r.name)) suites.set(r.name, new Set());
     suites.get(r.name).add(String(r.suite));
@@ -134,7 +136,7 @@ export function evaluate(expected, runs, owners) {
     const r = newest.get(name);
     // Two PR workflow runs of the owning file on one SHA (e.g. a close and reopen): ambiguous, fail closed.
     if ((suites.get(name)?.size ?? 0) > 1) failed.push(`${name}=reported-by-more-than-one-workflow-run`);
-    else if (!r || r.status !== "completed") pending.push(name);
+    else if (!r || r.status !== "completed" || held.has(name)) pending.push(name);
     else if (r.conclusion !== "success") failed.push(`${name}=${r.conclusion}`);
   }
   if (failed.length) return { state: "failure", failed, pending };
@@ -199,9 +201,11 @@ export async function listPrWorkflowRuns(api, repo, sha, token, fetchImpl, pause
 }
 
 /** The workflow-run id in an Actions check run's `details_url` (`<prefix><id>/job/<n>`), or null. */
-function runIdFrom(details, prefix) {
-  let path;
-  try { path = new URL(details).pathname; } catch { return null; }
+function runIdFrom(details, prefix, origin) {
+  let url;
+  try { url = new URL(details); } catch { return null; }
+  if (url.origin !== origin) return null;
+  const path = url.pathname;
   if (!path.startsWith(prefix)) return null;
   const parts = path.slice(prefix.length).split("/");
   return parts.length === 3 && /^\d+$/.test(parts[0]) && parts[1] === "job" && /^\d+$/.test(parts[2]) ? parts[0] : null;
@@ -215,10 +219,13 @@ function runIdFrom(details, prefix) {
  * run's suite. Anything else leaves the suite unattributed (its checks stay pending, so the deadline still fails
  * closed); a failed read is exit 2, as for the index. `cache` (suite → file, or null for a run that is not a PR run of
  * this SHA) holds only answers read from a run's immutable fields, so later polls do not re-read them.
- * Adds the resolved suites to `prSuites` in place and returns it.
+ * A suite with no usable link (another host, another repo, an unknown shape, none) gets no answer and is marked
+ * UNRESOLVED, so `evaluate` holds its names pending: it can never hide a second PR suite (AT10) (pre-review L1).
+ * Adds the suites to `prSuites` in place and returns it.
  */
-export async function resolveMissingSuites(api, repo, sha, runs, prSuites, token, fetchImpl, pause = (ms) => new Promise((r) => setTimeout(r, ms)), cache = new Map()) {
+export async function resolveMissingSuites(api, repo, sha, runs, prSuites, token, fetchImpl, pause = (ms) => new Promise((r) => setTimeout(r, ms)), cache = new Map(), origin = process.env.GITHUB_SERVER_URL ?? "https://github.com") {
   const prefix = `/${repo}/actions/runs/`;
+  const unresolved = new Set();
   const seen = new Set();
   for (const r of runs) {
     const suite = r.suite == null ? null : String(r.suite);
@@ -227,19 +234,24 @@ export async function resolveMissingSuites(api, repo, sha, runs, prSuites, token
       if (cache.get(suite) !== null) prSuites.set(suite, cache.get(suite));
       continue;
     }
-    const runId = runIdFrom(r.details, prefix);
-    if (runId === null) continue; // no run id to read: unattributed unless another run of the suite has one
+    const runId = runIdFrom(r.details, prefix, origin);
+    if (runId === null) { unresolved.add(suite); continue; } // unless another run of the suite has a usable link
     seen.add(suite); // one read per suite per poll
+    unresolved.delete(suite);
     const w = await readPage(`${api}/repos/${repo}/actions/runs/${runId}`, token, fetchImpl, pause, "workflow-run");
     if (!w || typeof w !== "object" || w.check_suite_id == null) throw new GateError("workflow-run read returned an unexpected body");
-    if (String(w.check_suite_id) !== suite) continue; // the link does not name this suite's run: not trusted, not cached
+    if (String(w.check_suite_id) !== suite) { unresolved.add(suite); continue; } // the link names another suite's run: not trusted, not cached
     const ok = w.event === "pull_request" && w.head_sha === sha && typeof w.path === "string";
     const file = ok ? w.path.split("@")[0].split("/").pop() : null;
     cache.set(suite, file);
     if (file !== null) prSuites.set(suite, file);
   }
+  for (const suite of unresolved) if (!prSuites.has(suite) && !cache.has(suite)) prSuites.set(suite, UNRESOLVED);
   return prSuites;
 }
+
+/** DEVOS-197: the workflow of a suite nothing could resolve; its check names stay pending (`evaluate`). */
+export const UNRESOLVED = Symbol("unresolved-suite");
 
 /** Tag each check run with the workflow file of its PR workflow run, or null when its suite is not one. */
 export function attributeRuns(runs, prSuites) {

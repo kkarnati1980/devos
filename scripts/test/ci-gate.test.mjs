@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync, cpSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { attributeRuns, checkOwners, evaluate, expectedChecks, expectedFromWorkflow, expectedUnion, GateError, listPrWorkflowRuns, listRuns, resolveMissingSuites, waitForChecks } from "../ci/ci-gate.mjs";
+import { attributeRuns, checkOwners, evaluate, expectedChecks, expectedFromWorkflow, expectedUnion, GateError, listPrWorkflowRuns, listRuns, resolveMissingSuites, UNRESOLVED, waitForChecks } from "../ci/ci-gate.mjs";
 
 const run = (id, name, status, conclusion, suite = `s-${name}`, workflow = "w.yml") => ({ id, name, status, conclusion, suite, workflow });
 // Every expected name owned by w.yml, the workflow file `run()` attributes to by default.
@@ -234,21 +234,38 @@ test("AT14 (DEVOS-197): suites the head_sha index has not listed are attributed 
     cr(4, "build", 13, link(103)), // another SHA's run: stays unattributed
     cr(5, "lint", 14, link(104)), // a link naming another suite's run: not trusted
     cr(6, "test", 15, link(105, "evil/r")), cr(7, "x", 16, "not a url"), cr(8, "y", 17, null), // no usable run id
+    cr(9, "z", 18, link(101).replace("https://github.com", "https://evil.example")), // another host
   ];
   const cache = new Map();
   const suites = await resolveMissingSuites("https://api.example", "o/r", sha, runs, new Map(), "t", direct, async () => {}, cache);
-  assert.deepEqual([...suites.entries()], [["11", "security.yml"]]);
+  // Read answers: a PR run of this SHA is attributed; a push run and another SHA's run are known not to be (null).
+  // No answer (a link naming another suite's run, another repo or host, no usable link): UNRESOLVED.
+  const U = UNRESOLVED;
+  assert.deepEqual([...suites.entries()], [["11", "security.yml"], ["14", U], ["15", U], ["16", U], ["17", U], ["18", U]]);
   assert.deepEqual(urls.map((u) => new URL(u).pathname), ["/repos/o/r/actions/runs/101", "/repos/o/r/actions/runs/102", "/repos/o/r/actions/runs/103", "/repos/o/r/actions/runs/104"]);
   const tagged = attributeRuns(runs, suites);
-  assert.deepEqual(tagged.map((r) => r.workflow), ["security.yml", "security.yml", null, null, null, null, null, null]);
-  const owners = new Map([["secret-scan", "security.yml"], ["vuln-scan", "security.yml"], ["build", "ci.yml"]]);
-  // The resolved checks pass; the unresolved one stays pending (so the deadline still fails closed), never passes.
+  assert.deepEqual(tagged.map((r) => r.workflow), ["security.yml", "security.yml", null, null, U, U, U, U, U]);
+  const owners = new Map([["secret-scan", "security.yml"], ["vuln-scan", "security.yml"], ["build", "ci.yml"], ["lint", "ci.yml"]]);
+  // The resolved checks pass; one with no answer stays pending (so the deadline still fails closed), never passes.
   assert.equal(evaluate(["secret-scan", "vuln-scan"], tagged, owners).state, "success");
   assert.deepEqual(evaluate(["secret-scan", "build"], tagged, owners).pending, ["build"]);
+  assert.deepEqual(evaluate(["lint"], tagged, owners).pending, ["lint"]);
+  // Pre-review L1: an unresolved second suite of an expected name (e.g. a reopen, AT10) holds it pending, even when
+  // the resolved suite is green, so it can never be hidden; a cached "not a PR run" answer does not hold it.
+  const twoSuites = [cr(1, "secret-scan", 11, link(101)), cr(20, "secret-scan", 21, null)];
+  const s2 = await resolveMissingSuites("https://api.example", "o/r", sha, twoSuites, new Map(), "t", direct, async () => {});
+  assert.deepEqual(evaluate(["secret-scan"], attributeRuns(twoSuites, s2), owners).pending, ["secret-scan"]);
+  const withPush = [cr(1, "secret-scan", 11, link(101)), cr(21, "secret-scan", 12, link(102))];
+  const s3 = await resolveMissingSuites("https://api.example", "o/r", sha, withPush, new Map(), "t", direct, async () => {});
+  assert.equal(evaluate(["secret-scan"], attributeRuns(withPush, s3), owners).state, "success");
+  // A suite with one unusable and one usable link is read through the usable one, whatever the order.
+  for (const order of [[cr(30, "a", 11, null), cr(31, "b", 11, link(101))], [cr(31, "b", 11, link(101)), cr(30, "a", 11, null)]]) {
+    assert.deepEqual([...(await resolveMissingSuites("https://api.example", "o/r", sha, order, new Map(), "t", direct, async () => {})).entries()], [["11", "security.yml"]]);
+  }
   // Later polls use the cache for read answers (positive and negative), but re-read the untrusted mismatch.
   urls.length = 0;
   const again = await resolveMissingSuites("https://api.example", "o/r", sha, runs, new Map(), "t", direct, async () => {}, cache);
-  assert.deepEqual([...again.entries()], [["11", "security.yml"]]);
+  assert.deepEqual([...again.entries()], [["11", "security.yml"], ["14", U], ["15", U], ["16", U], ["17", U], ["18", U]]);
   assert.deepEqual(urls.map((u) => new URL(u).pathname), ["/repos/o/r/actions/runs/104"]);
   // A suite the index already lists is not read again.
   urls.length = 0;
