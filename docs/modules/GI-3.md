@@ -41,7 +41,7 @@ Every merge into `main` goes through one function that refuses unless the stored
 | AT10 | (GI-3b) `rulesetRequiredChecks` in `required-checks.json` lists `codex-review`, has no duplicates, and every name in it is enforced by the script (it is `codexContext` or is in `requiredCheckRuns`) |
 
 ## Pass rule
-`node --test scripts/test/merge-gate.test.mjs` exits 0 with every test passing (AT1–AT10), and the diff touches only the owned files above.
+`node --test scripts/test/merge-gate.test.mjs` exits 0 with 12 tests passing, and the diff touches only the owned files above.
 
 ## Green (DEVOS-143)
 - **GC5** is AT5 (script side).
