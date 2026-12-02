@@ -36,7 +36,9 @@ One check, `ci-gate`, that always reports on every PR into `main` and is green o
 ## Pass rule
 `node --test scripts/test/ci-gate.test.mjs` exits 0, and on this PR's head the `ci-gate` check run is `success` only after the 16 other checks succeeded.
 
-DEVOS-202 adds: `node --test scripts/test/ci-gate-workflow.test.mjs` exits 0 (AT13). DEVOS-197 adds AT14 to `scripts/test/ci-gate.test.mjs`.
+DEVOS-202 adds: `node --test scripts/test/ci-gate-workflow.test.mjs` exits 0 (AT13).
+
+DEVOS-197 adds AT14 to `scripts/test/ci-gate.test.mjs` (same command).
 
 ## Pre-review (runner B, 12 Nov 2026)
 9 findings (1 high, 3 medium, 5 low); 7 fixed, 2 recorded:
