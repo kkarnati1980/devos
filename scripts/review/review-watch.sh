@@ -203,7 +203,7 @@ gh_all() {
     if [[ -n "$key" ]]; then jq -c ".${key}" "$chunk" > "$chunk.k" && mv "$chunk.k" "$chunk" || { rm -f "$acc" "$chunk"; return 1; }; fi
     # Rule 20 (Codex PR314-r5-1): a read is a success only when its shape is proved. A 2xx page whose list (or whose
     # field) is missing, null or not an array is a failed read, never an empty list ([] + null is []).
-    jq -e 'type == "array"' "$chunk" >/dev/null 2>&1 || { log "not a list: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+    jq -e -s 'length == 1 and (.[0] | type == "array")' "$chunk" >/dev/null 2>&1 || { log "not a list: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
     jq -c -s '.[0] + .[1]' "$acc" "$chunk" > "$acc.n" && mv "$acc.n" "$acc" || { rm -f "$acc" "$chunk"; return 1; }
     n="$(jq 'length' "$chunk")"
     if (( n < 100 )) || (( page >= 30 )); then break; fi
@@ -398,8 +398,14 @@ heartbeat() {
       # settled, so the newest codex-review-watch on main is T's exactly when T landed.
       # Codex PR314-r3-1: every page is read (gh_all). A list that reaches gh_all's 30-page cap may be cut short, so
       # it proves nothing: it counts as a failed read, and nothing is posted.
+      # Rule 20 (pre-review of the PR314-r5 fix): a short page proves nothing either, so the list read must hold exactly
+      # the combined status's total_count of contexts (read first); any difference, or a total that is not a whole
+      # number, counts as a failed read and nothing is posted.
+      local total=""
+      total="$(gh_api GET "/repos/$REPO/commits/$main/status?per_page=1" | jq -r 'if (.total_count | type) == "number" then .total_count else empty end')" \
+        && [[ "$total" =~ ^(0|[1-9][0-9]{0,5})$ ]] || { log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; }
       found="$(gh_all "/repos/$REPO/commits/$main/status?x=1" statuses \
-        | jq -r --arg p "alive at $iso," 'if length >= 3000 then "cap" else [.[] | select(.context == "codex-review-watch" and ((.description // "") | startswith($p)))] | length end')" \
+        | jq -r --arg p "alive at $iso," --argjson total "$total" 'if length >= 3000 then "cap" elif length != $total then "short" else [.[] | select(.context == "codex-review-watch" and ((.description // "") | startswith($p)))] | length end')" \
         && [[ "$found" =~ ^[0-9]+$ ]] || { log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; }
       if (( found > 0 )); then
         last=$(( att <= now ? att : now ))   # a mark ahead of the clock counts as posted now, never in the future

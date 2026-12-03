@@ -41,7 +41,9 @@ before(async () => {
         // Codex PR314-r3-1: paged like GitHub (per_page at most 100, default 30), newest first
         const per = Math.min(Number(url.searchParams.get("per_page") || 30), 100), pg = Number(url.searchParams.get("page") || 1);
         M.statusPages = (M.statusPages || 0) + 1;
-        return send(200, { sha: cs[1], statuses: [...newest.values()].reverse().slice((pg - 1) * per, pg * per) });
+        const all = [...newest.values()].reverse();
+        if (M.shortStatusPage && pg > 1) return send(200, { sha: cs[1], total_count: all.length, statuses: [] });  // rule 20: a short page
+        return send(200, { sha: cs[1], total_count: all.length, statuses: all.slice((pg - 1) * per, pg * per) });
       }
       if (p === "/repos/kkarnati1980/devos/actions/runs") {
         if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { workflow_runs: [{ workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
@@ -324,11 +326,11 @@ test("AT14 (rule 20, Codex PR314-r5-1): gh_all fails a page whose list is missin
     fs.writeFileSync(f, RULE20_HARNESS(body));
     try { return execFileSync("bash", [f], { cwd: ROOT, encoding: "utf8" }).trim().split("\n"); } finally { fs.rmSync(d, { recursive: true, force: true }); }
   };
-  for (const body of ['{"sha":"abc"}', '{"statuses":null}', '{"statuses":{"n":1}}', '{"statuses":"x"}']) {
+  for (const body of ['{"sha":"abc"}', '{"statuses":null}', '{"statuses":{"n":1}}', '{"statuses":"x"}', '{"statuses":[1]} {"statuses":[2]}']) {
     assert.equal(run(body)[0], "failed", `keyed ${body}`);
   }
   assert.equal(run('{"statuses":[]}')[0], "ok []", "a real empty keyed list is a success");
-  for (const body of ['null', '{"a":1}', '"x"']) assert.equal(run(body)[1], "failed", `top-level ${body}`);
+  for (const body of ['null', '{"a":1}', '"x"', '[1] [2]']) assert.equal(run(body)[1], "failed", `top-level ${body}`);
   assert.equal(run('[]')[1], "ok []", "a real empty top-level list is a success");
 });
 
@@ -369,20 +371,24 @@ test("HB9 (rule 19, after Codex PR313-r1..r5, PR314-r1): an attempt whose outcom
   }
   // Rule 20 (Codex PR314-r5-1): the earlier post landed, but the lookup answers 2xx with the list missing, null or not
   // an array. That is a failed read: nothing is posted, the mark stays, and the next good read settles it.
-  for (const shape of ["missing", "null", "object"]) {
+  for (const shape of ["missing", "null", "object", "short page"]) {
     reset(); clear();
     fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
     fs.writeFileSync(LAST(), `${now() - 7200}\n`);
     const t = now() - 700;
     fs.writeFileSync(FLY(), `${t}\n`);
     M.statuses.push({ sha: MAIN, state: "success", context: "codex-review-watch", description: `alive at ${new Date(t * 1000).toISOString().replace(/\.\d{3}Z$/, "Z")}, 0 open PRs, 0 waiting for green CI` });
-    M.statusesShape = shape;
+    if (shape === "short page") {  // 150 other contexts, ours newest-first on page 1 would hide it, so push it first
+      M.statuses.unshift(M.statuses.pop());
+      for (let i = 0; i < 150; i++) M.statuses.push({ sha: MAIN, state: "success", context: `ctx-${i}`, description: "x" });
+      M.shortStatusPage = true;
+    } else M.statusesShape = shape;
     const r = await tick();
     assert.equal(r.code, 0, r.out);
     assert.equal(beats().length, 1, `${shape}: no second post on an unproved read`);
     assert.match(r.out, /heartbeat: cannot check whether the earlier post landed; will retry/, shape);
     assert.ok(fs.existsSync(FLY()), `${shape}: the attempt mark stays`);
-    M.statusesShape = null;
+    M.statusesShape = null; M.shortStatusPage = false;
     const r2 = await tick();
     assert.equal(r2.code, 0, r2.out);
     assert.equal(beats().length, 1, `${shape}: a good read finds the post, so it is recorded, not posted again`);
