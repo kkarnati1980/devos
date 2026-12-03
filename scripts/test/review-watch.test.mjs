@@ -25,7 +25,9 @@ before(async () => {
     req.on("data", (c) => (body += c));
     req.on("end", () => {
       const url = new URL(req.url, "http://x");
-      const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
+      // PR319-r3-1: M.statusDelayMs slows every read of a commit's combined status (a slow read before a post)
+      const slow = M.statusDelayMs && req.method === "GET" && /\/commits\/[0-9a-f]{40}\/status$/.test(url.pathname) ? M.statusDelayMs : 0;
+      const send = (code, obj) => { const go = () => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); }; slow ? setTimeout(go, slow) : go(); };
       M.reqs.push(`${req.method} ${url.pathname}`);  // DEVOS-280: every request, before the auth check
       if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { message: "bad credentials" });
       const p = url.pathname;
@@ -390,7 +392,7 @@ test("HB8 (rule 11, Codex PR309-r2-2, PR312-r2-2): an invalid record starts agai
     reset(); clear(); rec(v);
     const r = await tick();
     assert.equal(r.code, 0, r.out);
-    assert.equal(M.beatTries, 1, `${label}: posted at once, with no read`);
+    assert.equal(M.beatTries, 1, `${label}: posted at once (after one read of main's newest beat, PR319-r3-2)`);
     assert.match(beats()[0].description, /, beat #1$/, label);
     assert.match(recOf(), /^1 settled \d+\n$/, `${label}: replaced by a valid record`);
   }
@@ -446,6 +448,47 @@ test("HB11 (AT17, rule 21): --dry-run with a pending record reads nothing, posts
   assert.equal(M.statusPages || 0, 0);
   assert.equal(recOf(), line, "the record is unchanged");
   assert.ok(!r.out.includes(TOKEN));
+});
+
+test("HB12 (rule 21, Codex PR319-r3-1): the in-flight window starts after the reads, so slow reads never use up its margin", async () => {
+  reset(); clear(); rec(`1 pending ${now() - 1}\n`);  // the window has passed and nothing is on main: one retry
+  M.statusDelayMs = 2500; M.hangStatus = true;          // two slow status reads (about 5 s), then a POST with no answer
+  const r = await tick([], { GH_TIMEOUT: "3" });
+  const end = now();
+  assert.match(r.out, /heartbeat: post #1 did not land on main [0-9a-f]{7}; retrying/);
+  assert.equal(M.beatTries, 1);
+  const w = Number(recOf().match(/^2 pending (\d+)\n$/)[1]);
+  // The POST started at most GH_TIMEOUT (+1 s) before the tick ended; the window is GH_TIMEOUT + 60 from its start.
+  // Measured from the tick's first clock reading it would end about 5 s sooner.
+  assert.ok(w >= end + 58, `the window ends ${w - end} s after the tick, not inside the margin`);
+});
+
+test("HB13 (rule 21, Codex PR319-r3-2): with no valid record the beat number starts above main's newest, so an old beat never proves a new post", async () => {
+  for (const [label, setup] of [["absent", () => {}], ["invalid", () => rec("garbage\n")]]) {
+    reset(); clear(); setup(); stored(1);      // an old beat #1 is still main's newest heartbeat
+    M.hangStatus = true;                         // the new post has no answer and never lands
+    await tick([], { GH_TIMEOUT: "2" });
+    assert.equal(M.beatTries, 1, label);
+    assert.match(recOf(), /^2 pending \d+\n$/, `${label}: the new post is #2, not a second #1`);
+    M.hangStatus = false;
+    rec(`2 pending ${now() - 1}\n`);            // its window has passed
+    { const r = await tick([], { GH_TIMEOUT: "2" }); assert.match(r.out, /heartbeat: post #2 did not land on main [0-9a-f]{7}; retrying/, `${label}: the old #1 is not taken as proof`); }
+    assert.equal(M.beatTries, 2, `${label}: retried once`);
+    assert.match(beats().at(-1).description, /, beat #3$/, label);
+  }
+  // The read that sets the number must succeed and have a proved shape; otherwise nothing is posted.
+  for (const mode of ["failStatusesGet", "badEntry"]) {
+    reset(); clear(); stored(1); M[mode] = mode === "badEntry" ? "empty" : true;
+    const r = await tick();
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /heartbeat: cannot read main's newest heartbeat; not posting/, mode);
+    assert.equal(M.beatTries || 0, 0, `${mode}: nothing posted`);
+    assert.ok(!fs.existsSync(STATEF()), `${mode}: no record written`);
+  }
+  // No heartbeat on main yet: the first post is #1.
+  reset(); clear();
+  await tick();
+  assert.match(beats()[0].description, /, beat #1$/);
 });
 
 // DEVOS-113 (review-watch v1.1.3, AT14): a page bigger than the kernel's 128 KiB per-argument limit is listed in full.
