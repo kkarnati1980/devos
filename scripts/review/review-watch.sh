@@ -192,8 +192,10 @@ ENVS="$TMP/env"
 envval() { sed -n "s/^$1=//p" "$ENVS" | head -n1 | tr -d '\r\n'; }   # read by name; never sourced, never printed
 APP_ID="$(envval GITHUB_APP_ID)"; APP_KEY="$(envval GITHUB_APP_KEY)"; APP_INST="$(envval GITHUB_APP_INSTALLATION_ID)"
 # Rule 1: App mode is on when the env file has ANY GITHUB_APP_* line, set or empty. grep: 0 = found, 1 = none;
-# anything else is a read error and stops the tick (never "no App lines").
-APP_MODE=0; APP_RC=0; grep -q -E '^GITHUB_APP_' "$ENVS" || APP_RC=$?
+# anything else is a read error and stops the tick (never "no App lines"). a1 pre-review L3: the name may appear anywhere
+# on the line (leading blanks, `export `, a BOM, a comment), so a mistyped App line fails closed (App mode, not ready:
+# envval reads only plain NAME= lines) and never leaves the watcher doing PR work with the personal token.
+APP_MODE=0; APP_RC=0; grep -q -F 'GITHUB_APP_' "$ENVS" || APP_RC=$?
 case "$APP_RC" in 0) APP_MODE=1 ;; 1) ;; *) die "cannot read the App settings in $ENVF; no status posted this tick" ;; esac
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error
   local method="$1" path="$2" body="${3:-}" code
@@ -394,7 +396,7 @@ rec_live() {  # file -> 0 while the expiry it records is in the future, or it ex
 # part (b) (DEVOS-279) installs, `review-isolated <app-key> <env-file> <tick-dir> -- <command...>`, which runs the
 # command as an unprivileged user with no capabilities and no_new_privs. The watcher does not trust the launcher: a
 # probe run through it must show (1) a non-root uid that owns none of the protected paths; (2) empty inheritable,
-# permitted, effective and ambient capability sets and NoNewPrivs 1; (3) no read of the key, the env file, any $DIR/github-app-*.pem, or the same through /proc/*/root,
+# permitted, effective and ambient capability sets and NoNewPrivs 1; (3) no read of the key, the env file, any $DIR/github-app-*.pem, or the key and the env file through /proc/$PPID/root (the key also through /proc/1/root),
 # and no listing of the tick dir; (4) no write to the launcher, its directory, $DIR, this script, the runner or
 # $DIR/verdict.schema.json (the schema the runner gives Codex; Codex PR307-r2), which it must not own either.
 ISOLATE="$DIR/bin/review-isolated"
@@ -572,6 +574,155 @@ app_ready() {
   app_config_ok || return 1
   if rec_live "$APP_LIVE_FILE" || rec_live "$APP_PEND_FILE"; then APP_WHY="an App token may still be live (rule 9 record)"; return 1; fi
   reviewer_isolated
+}
+
+# Heartbeat (v1.2.0): at most one per HEARTBEAT_SECONDS; a failed read or post is logged and retried on the next tick.
+# Rule 21 (part a0b-2, DEVOS-283; design note after Codex PR313-r1..r5, PR314-r1..r5 and PR316-r1..r5): one record,
+# one atomic write, no clock in identity. heartbeat.state holds one line "<seq> <settled|pending> <time>"; it is only
+# ever replaced by a fresh file renamed into place (rule 11), never removed, and there is no second file.
+#   settled <time>  the last post known to have landed (or none) was at <time>; the next is due <every> after it.
+#   pending <time>  post #<seq> was started at <time> and its outcome is unknown; the description carries "beat #<seq>".
+# Before a post the record becomes "<seq+1> pending <now>"; if that write fails, nothing is posted. After the post:
+# (Codex PR319-r1-1: the pending time is now + GH_TIMEOUT + 60, the end of the window in which the POST may still land; a
+# 5xx answer narrows it to now.) 2xx -> "<seq+1> settled <now>"; 4xx (GitHub stored nothing) -> "<seq+1> settled <old time>", so the next tick retries
+# at once (AT16); anything else -> left pending. A pending record is settled only by a read of main's combined status
+# whose shape is proved (rule 20): our newest entry carries "beat #<seq>" -> settled at its time (never later than now);
+# it does not -> the post did not land on this main and is retried now; the read fails -> nothing is posted. Time never
+# settles a pending record, so no failed write, failed post or clock step can make a post repeat or pile up.
+# Codex PR319-r3: the window is measured from a clock read just before the pending write; with no valid record the
+# next number is set above main's newest beat by a proved read, so a beat number is never reused after a reset.
+HB_DESC_RE='^alive at [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z, [0-9]+ open PRs(, [0-9]+ waiting for green CI(, [0-9]+ CI unreadable [(]token[)])?|, App mode: no PR work [(](ready, part a1|not ready)[)])(, beat #[1-9][0-9]{0,10})?$'
+# Codex PR316-r3-1: the one shape a codex-review-watch description may have (only this watcher posts that context),
+# plain ERE read the same by bash [[ =~ ]] and jq test(). Without ", beat #<n>" it is a v1.6.0 heartbeat: a proved
+# entry, but never ours. Codex PR316-r4-1: jq's ^ and $ also match at a line break, so any control character fails.
+hb_read() {  # <name> -> HB_RAW = the file's whole content when it is a regular file of at most 64 bytes, else ""
+  # Rule 11: read only a regular file, only a bounded prefix (never a blocking read); a sentinel and the file's size
+  # prove the read is the whole file, so a NUL or anything past 64 bytes never passes (Codex PR312-r2-2).
+  local f="$STATE/$1" raw=""
+  HB_RAW=""
+  [[ -f "$f" && ! -L "$f" ]] || return 0
+  raw="$(head -c 64 -- "$f" 2>/dev/null && printf x)" || return 0
+  raw="${raw%x}"
+  [[ "$(stat -c %s -- "$f" 2>/dev/null)" == "${#raw}" ]] && HB_RAW="$raw"
+  return 0
+}
+hb_get() {  # -> HB_SEQ HB_ST HB_T from heartbeat.state; absent or invalid -> 0 settled <v1.6.0 heartbeat.last or 0>
+  local nl=$'\n' n='(0|[1-9][0-9]{0,10})'   # Codex PR309-r2-2: at most 11 digits, never wraps in 64-bit arithmetic
+  HB_SEQ=0; HB_ST=settled; HB_T=0; HB_FRESH=1   # HB_FRESH: no valid record, so the sequence is not known (PR319-r3-2)
+  hb_read heartbeat.state
+  if [[ "$HB_RAW" =~ ^$n\ (settled|pending)\ $n$nl?$ ]]; then
+    HB_SEQ="${BASH_REMATCH[1]}"; HB_ST="${BASH_REMATCH[2]}"; HB_T="${BASH_REMATCH[3]}"; HB_FRESH=0; return 0
+  fi
+  [[ -e "$STATE/heartbeat.state" || -L "$STATE/heartbeat.state" ]] && return 0   # invalid: start again from nothing
+  hb_read heartbeat.last   # upgrade from v1.6.0: its confirmed time, read once, never written or removed
+  [[ "$HB_RAW" =~ ^$n$nl?$ ]] && HB_T="${BASH_REMATCH[1]}"
+  return 0
+}
+hb_put() {  # <seq> <settled|pending> <time> -> 0 only when heartbeat.state now holds that line (fresh file, renamed)
+  local t=""
+  t="$(mktemp "$STATE/.heartbeat.XXXXXX" 2>/dev/null)" && echo "$1 $2 $3" > "$t" \
+    && mv -fT -- "$t" "$STATE/heartbeat.state" 2>/dev/null && return 0
+  rm -f -- "${t:-}"; return 1
+}
+hb_main() {  # -> HB_MAIN = the head of main
+  # Codex PR319-r2-3 (rule 20): the answer must be exactly one JSON object with a string sha.
+  HB_MAIN="$(gh_api GET "/repos/$REPO/commits/main" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].sha | type) == "string" then .[0].sha else empty end')" || { log "heartbeat: cannot read main"; return 1; }
+  [[ "$HB_MAIN" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
+}
+hb_newest() {  # -> HB_GOT = the beat number of main's newest codex-review-watch status, or "none"; 3 the read failed
+  local total="" got=""
+  HB_GOT=""
+  # Rule 20: the list must hold exactly the combined status's total_count of contexts (read first), every entry an
+  # object with a string context and a string (or null) description, one per context, and ours of HB_DESC_RE's shape
+  # (Codex PR314-r2/r3, PR316-r1..r4). The combined status holds the newest status of each context, so no number of
+  # other statuses can hide ours; a list at gh_all's 30-page cap may be cut short and proves nothing.
+  # Codex PR319-r1-2: the total's answer must be exactly one JSON value (jq -s), as each gh_all page must be.
+  total="$(gh_api GET "/repos/$REPO/commits/$HB_MAIN/status?per_page=1" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].total_count | type) == "number" then .[0].total_count else empty end')" \
+    && [[ "$total" =~ ^(0|[1-9][0-9]{0,5})$ ]] || return 3
+  got="$(gh_all "/repos/$REPO/commits/$HB_MAIN/status?x=1" statuses \
+    | jq -r --arg re "$HB_DESC_RE" --argjson total "$total" 'if length >= 3000 then "cap" elif length != $total then "short"
+        elif (all(.[]; type == "object" and has("context") and has("description") and (.context | type) == "string"
+              and (if .context == "codex-review-watch" then ((.description | type) == "string" and (.description | test($re))
+                     and (.description | test("[[:cntrl:]]") | not))
+                   else ((.description | type) == "string" or .description == null) end))
+              and ((map(.context) | unique | length) == length) | not) then "bad"
+        else ([.[] | select(.context == "codex-review-watch") | .description | capture(", beat #(?<n>[0-9]+)$").n] | first // "none") end')" \
+    || return 3
+  [[ "$got" =~ ^((0|[1-9][0-9]{0,10})|none)$ ]] || return 3
+  HB_GOT="$got"; return 0
+}
+hb_landed() {  # <seq> -> 0 post #<seq> is main's newest codex-review-watch status; 1 it is not; 3 the read failed
+  hb_newest || return 3
+  [[ "$HB_GOT" == "$1" ]] && return 0
+  return 1
+}
+heartbeat() {
+  local every="${HEARTBEAT_SECONDS:-3600}" now pnow seq st t d prc=0 rc=0 grace=$(( GH_TIMEOUT + 60 ))
+  [[ "$every" =~ ^(0|[1-9][0-9]{0,10})$ ]] || every=3600   # capped, never wraps
+  (( every >= 600 )) || every=600   # no setting posts on every tick
+  now="$(date -u +%s)"; HB_MAIN=""   # never inherited from the environment
+  hb_get; seq="$HB_SEQ"; st="$HB_ST"; t="$HB_T"
+  if [[ "$st" == pending ]]; then   # an outcome that is unknown: settled by a read before anything else
+    if [[ $DRY -eq 1 ]]; then log "WOULD check whether heartbeat #$seq landed"; return 0; fi
+    hb_main || return 1
+    hb_landed "$seq" || rc=$?
+    if (( rc == 3 )); then log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; fi
+    if (( rc == 0 )); then
+      (( t <= now )) || t="$now"   # a time ahead of the clock is recorded as now, never in the future
+      if hb_put "$seq" settled "$t"; then log "heartbeat: post #$seq had landed; recorded"
+      else log "heartbeat: post #$seq had landed; cannot record it, so the next tick checks again"; fi
+      return 0
+    fi
+    # Codex PR319-r1-1: a post whose request may still be in flight (no answer yet) is not proved absent by a read;
+    # its record's time is the end of that window, so it is retried only once the window has passed.
+    if (( t > now )); then
+      # Codex PR319-r2-2: a window more than one grace ahead means the clock stepped back. The post may be at most one
+      # grace old in real time, so a fresh window from the current clock still covers it; the wait stays bounded.
+      if (( t - now > grace )); then
+        hb_put "$seq" pending "$((now + grace))" || log "heartbeat: cannot shorten the in-flight window after a clock step"
+      fi
+      log "heartbeat: post #$seq not on main ${HB_MAIN:0:7} yet and may still be in flight; will check again"; return 1
+    fi
+    log "heartbeat: post #$seq did not land on main ${HB_MAIN:0:7}; retrying"   # AT16: retried now
+    t=0
+  fi
+  (( t <= now )) || t=0   # v1.2.0: a settled time ahead of the clock (a step back, a bad value) never silences it
+  (( now - t >= every )) || return 0
+  if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
+  [[ -n "${HB_MAIN:-}" ]] || hb_main || return 1
+  # Codex PR319-r3-2 (rule 21, identity never restarts): with no valid record the sequence is not known, so a new
+  # post #1 could match an old beat #1 still on main and be taken as landed when it failed. The number starts above
+  # main's newest beat instead, from a read whose shape is proved (rule 20); if that read fails, nothing is posted.
+  if (( HB_FRESH == 1 )); then
+    hb_newest || { log "heartbeat: cannot read main's newest heartbeat; not posting"; return 1; }
+    [[ "$HB_GOT" == none ]] || (( HB_GOT <= seq )) || seq="$HB_GOT"
+  fi
+  (( seq < 99999999999 )) || seq=0   # pre-review: the number stays within 11 digits
+  d="alive at $(date -u -d "@$now" +%FT%TZ), $count open PRs"
+  if [[ -n "${HB_NOTE:-}" ]]; then d="$d, $HB_NOTE"   # v1.7.0: an App-mode tick did no PR work, so it never claims a CI count (a1 pre-review L1)
+  else d="$d, $waiting waiting for green CI"; (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"; fi
+  d="$d, beat #$((seq + 1))"
+  [[ "$d" =~ $HB_DESC_RE ]] || { log "heartbeat: description has an unexpected shape; not posting"; return 1; }
+  jq -n --arg d "$d" \
+    '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
+  # Codex PR319-r1-1: the pending time is the end of the in-flight window (the POST's own timeout plus 60 s), so no read
+  # before it can authorise a second post while the first may still land. An answered failure narrows it (below).
+  # Codex PR319-r3-1: the window starts from the clock read just before the record is written, never from the tick's
+  # first reading, so slow reads of main and its statuses cannot use up the margin before the POST starts.
+  pnow="$(date -u +%s)"
+  hb_put "$((seq + 1))" pending "$((pnow + grace))" || { log "heartbeat: cannot record state; not posting"; return 1; }
+  gh_api POST "/repos/$REPO/statuses/$HB_MAIN" "$TMP/heartbeat.json" >/dev/null || prc=$?
+  if (( prc == 2 )); then   # GitHub refused it (4xx): nothing stored, so the old time stands and the next tick retries
+    hb_put "$((seq + 1))" settled "$t" || log "heartbeat: cannot record the refusal; the next tick checks main first"
+    log "heartbeat: post failed; will retry"; return 1
+  elif (( prc == 3 )); then   # no answer: GitHub may still store it; the next read after the window settles it
+    log "heartbeat: post failed; will retry on the next tick if it did not land"; return 1
+  elif (( prc != 0 )); then   # GitHub itself answered (a 500 or 503): nothing is in flight; it may have stored it, so read
+    hb_put "$((seq + 1))" pending "$now" || true   # a failed write keeps the longer window: later, never sooner
+    log "heartbeat: post failed; will retry on the next tick if it did not land"; return 1
+  fi
+  if hb_put "$((seq + 1))" settled "$now"; then log "heartbeat #$((seq + 1)) posted on main ${HB_MAIN:0:7}"
+  else log "heartbeat #$((seq + 1)) posted on main ${HB_MAIN:0:7}; cannot record it, so the next tick finds it on main"; fi
 }
 
 waiting=0           # PRs whose CI is not green yet (heartbeat)
@@ -765,152 +916,4 @@ for f in "$STATE"/*.retry_at; do
   else log "${sha:0:7}: could not close the pending retry; will try again"; fi
 done
 
-# Heartbeat (v1.2.0): at most one per HEARTBEAT_SECONDS; a failed read or post is logged and retried on the next tick.
-# Rule 21 (part a0b-2, DEVOS-283; design note after Codex PR313-r1..r5, PR314-r1..r5 and PR316-r1..r5): one record,
-# one atomic write, no clock in identity. heartbeat.state holds one line "<seq> <settled|pending> <time>"; it is only
-# ever replaced by a fresh file renamed into place (rule 11), never removed, and there is no second file.
-#   settled <time>  the last post known to have landed (or none) was at <time>; the next is due <every> after it.
-#   pending <time>  post #<seq> was started at <time> and its outcome is unknown; the description carries "beat #<seq>".
-# Before a post the record becomes "<seq+1> pending <now>"; if that write fails, nothing is posted. After the post:
-# (Codex PR319-r1-1: the pending time is now + GH_TIMEOUT + 60, the end of the window in which the POST may still land; a
-# 5xx answer narrows it to now.) 2xx -> "<seq+1> settled <now>"; 4xx (GitHub stored nothing) -> "<seq+1> settled <old time>", so the next tick retries
-# at once (AT16); anything else -> left pending. A pending record is settled only by a read of main's combined status
-# whose shape is proved (rule 20): our newest entry carries "beat #<seq>" -> settled at its time (never later than now);
-# it does not -> the post did not land on this main and is retried now; the read fails -> nothing is posted. Time never
-# settles a pending record, so no failed write, failed post or clock step can make a post repeat or pile up.
-# Codex PR319-r3: the window is measured from a clock read just before the pending write; with no valid record the
-# next number is set above main's newest beat by a proved read, so a beat number is never reused after a reset.
-HB_DESC_RE='^alive at [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z, [0-9]+ open PRs, [0-9]+ waiting for green CI(, [0-9]+ CI unreadable [(]token[)])?(, App mode: no PR work [(](ready, part a1|not ready)[)])?(, beat #[1-9][0-9]{0,10})?$'
-# Codex PR316-r3-1: the one shape a codex-review-watch description may have (only this watcher posts that context),
-# plain ERE read the same by bash [[ =~ ]] and jq test(). Without ", beat #<n>" it is a v1.6.0 heartbeat: a proved
-# entry, but never ours. Codex PR316-r4-1: jq's ^ and $ also match at a line break, so any control character fails.
-hb_read() {  # <name> -> HB_RAW = the file's whole content when it is a regular file of at most 64 bytes, else ""
-  # Rule 11: read only a regular file, only a bounded prefix (never a blocking read); a sentinel and the file's size
-  # prove the read is the whole file, so a NUL or anything past 64 bytes never passes (Codex PR312-r2-2).
-  local f="$STATE/$1" raw=""
-  HB_RAW=""
-  [[ -f "$f" && ! -L "$f" ]] || return 0
-  raw="$(head -c 64 -- "$f" 2>/dev/null && printf x)" || return 0
-  raw="${raw%x}"
-  [[ "$(stat -c %s -- "$f" 2>/dev/null)" == "${#raw}" ]] && HB_RAW="$raw"
-  return 0
-}
-hb_get() {  # -> HB_SEQ HB_ST HB_T from heartbeat.state; absent or invalid -> 0 settled <v1.6.0 heartbeat.last or 0>
-  local nl=$'\n' n='(0|[1-9][0-9]{0,10})'   # Codex PR309-r2-2: at most 11 digits, never wraps in 64-bit arithmetic
-  HB_SEQ=0; HB_ST=settled; HB_T=0; HB_FRESH=1   # HB_FRESH: no valid record, so the sequence is not known (PR319-r3-2)
-  hb_read heartbeat.state
-  if [[ "$HB_RAW" =~ ^$n\ (settled|pending)\ $n$nl?$ ]]; then
-    HB_SEQ="${BASH_REMATCH[1]}"; HB_ST="${BASH_REMATCH[2]}"; HB_T="${BASH_REMATCH[3]}"; HB_FRESH=0; return 0
-  fi
-  [[ -e "$STATE/heartbeat.state" || -L "$STATE/heartbeat.state" ]] && return 0   # invalid: start again from nothing
-  hb_read heartbeat.last   # upgrade from v1.6.0: its confirmed time, read once, never written or removed
-  [[ "$HB_RAW" =~ ^$n$nl?$ ]] && HB_T="${BASH_REMATCH[1]}"
-  return 0
-}
-hb_put() {  # <seq> <settled|pending> <time> -> 0 only when heartbeat.state now holds that line (fresh file, renamed)
-  local t=""
-  t="$(mktemp "$STATE/.heartbeat.XXXXXX" 2>/dev/null)" && echo "$1 $2 $3" > "$t" \
-    && mv -fT -- "$t" "$STATE/heartbeat.state" 2>/dev/null && return 0
-  rm -f -- "${t:-}"; return 1
-}
-hb_main() {  # -> HB_MAIN = the head of main
-  # Codex PR319-r2-3 (rule 20): the answer must be exactly one JSON object with a string sha.
-  HB_MAIN="$(gh_api GET "/repos/$REPO/commits/main" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].sha | type) == "string" then .[0].sha else empty end')" || { log "heartbeat: cannot read main"; return 1; }
-  [[ "$HB_MAIN" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
-}
-hb_newest() {  # -> HB_GOT = the beat number of main's newest codex-review-watch status, or "none"; 3 the read failed
-  local total="" got=""
-  HB_GOT=""
-  # Rule 20: the list must hold exactly the combined status's total_count of contexts (read first), every entry an
-  # object with a string context and a string (or null) description, one per context, and ours of HB_DESC_RE's shape
-  # (Codex PR314-r2/r3, PR316-r1..r4). The combined status holds the newest status of each context, so no number of
-  # other statuses can hide ours; a list at gh_all's 30-page cap may be cut short and proves nothing.
-  # Codex PR319-r1-2: the total's answer must be exactly one JSON value (jq -s), as each gh_all page must be.
-  total="$(gh_api GET "/repos/$REPO/commits/$HB_MAIN/status?per_page=1" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].total_count | type) == "number" then .[0].total_count else empty end')" \
-    && [[ "$total" =~ ^(0|[1-9][0-9]{0,5})$ ]] || return 3
-  got="$(gh_all "/repos/$REPO/commits/$HB_MAIN/status?x=1" statuses \
-    | jq -r --arg re "$HB_DESC_RE" --argjson total "$total" 'if length >= 3000 then "cap" elif length != $total then "short"
-        elif (all(.[]; type == "object" and has("context") and has("description") and (.context | type) == "string"
-              and (if .context == "codex-review-watch" then ((.description | type) == "string" and (.description | test($re))
-                     and (.description | test("[[:cntrl:]]") | not))
-                   else ((.description | type) == "string" or .description == null) end))
-              and ((map(.context) | unique | length) == length) | not) then "bad"
-        else ([.[] | select(.context == "codex-review-watch") | .description | capture(", beat #(?<n>[0-9]+)$").n] | first // "none") end')" \
-    || return 3
-  [[ "$got" =~ ^((0|[1-9][0-9]{0,10})|none)$ ]] || return 3
-  HB_GOT="$got"; return 0
-}
-hb_landed() {  # <seq> -> 0 post #<seq> is main's newest codex-review-watch status; 1 it is not; 3 the read failed
-  hb_newest || return 3
-  [[ "$HB_GOT" == "$1" ]] && return 0
-  return 1
-}
-heartbeat() {
-  local every="${HEARTBEAT_SECONDS:-3600}" now pnow seq st t d prc=0 rc=0 grace=$(( GH_TIMEOUT + 60 ))
-  [[ "$every" =~ ^(0|[1-9][0-9]{0,10})$ ]] || every=3600   # capped, never wraps
-  (( every >= 600 )) || every=600   # no setting posts on every tick
-  now="$(date -u +%s)"; HB_MAIN=""   # never inherited from the environment
-  hb_get; seq="$HB_SEQ"; st="$HB_ST"; t="$HB_T"
-  if [[ "$st" == pending ]]; then   # an outcome that is unknown: settled by a read before anything else
-    if [[ $DRY -eq 1 ]]; then log "WOULD check whether heartbeat #$seq landed"; return 0; fi
-    hb_main || return 1
-    hb_landed "$seq" || rc=$?
-    if (( rc == 3 )); then log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; fi
-    if (( rc == 0 )); then
-      (( t <= now )) || t="$now"   # a time ahead of the clock is recorded as now, never in the future
-      if hb_put "$seq" settled "$t"; then log "heartbeat: post #$seq had landed; recorded"
-      else log "heartbeat: post #$seq had landed; cannot record it, so the next tick checks again"; fi
-      return 0
-    fi
-    # Codex PR319-r1-1: a post whose request may still be in flight (no answer yet) is not proved absent by a read;
-    # its record's time is the end of that window, so it is retried only once the window has passed.
-    if (( t > now )); then
-      # Codex PR319-r2-2: a window more than one grace ahead means the clock stepped back. The post may be at most one
-      # grace old in real time, so a fresh window from the current clock still covers it; the wait stays bounded.
-      if (( t - now > grace )); then
-        hb_put "$seq" pending "$((now + grace))" || log "heartbeat: cannot shorten the in-flight window after a clock step"
-      fi
-      log "heartbeat: post #$seq not on main ${HB_MAIN:0:7} yet and may still be in flight; will check again"; return 1
-    fi
-    log "heartbeat: post #$seq did not land on main ${HB_MAIN:0:7}; retrying"   # AT16: retried now
-    t=0
-  fi
-  (( t <= now )) || t=0   # v1.2.0: a settled time ahead of the clock (a step back, a bad value) never silences it
-  (( now - t >= every )) || return 0
-  if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
-  [[ -n "${HB_MAIN:-}" ]] || hb_main || return 1
-  # Codex PR319-r3-2 (rule 21, identity never restarts): with no valid record the sequence is not known, so a new
-  # post #1 could match an old beat #1 still on main and be taken as landed when it failed. The number starts above
-  # main's newest beat instead, from a read whose shape is proved (rule 20); if that read fails, nothing is posted.
-  if (( HB_FRESH == 1 )); then
-    hb_newest || { log "heartbeat: cannot read main's newest heartbeat; not posting"; return 1; }
-    [[ "$HB_GOT" == none ]] || (( HB_GOT <= seq )) || seq="$HB_GOT"
-  fi
-  (( seq < 99999999999 )) || seq=0   # pre-review: the number stays within 11 digits
-  d="alive at $(date -u -d "@$now" +%FT%TZ), $count open PRs, $waiting waiting for green CI"
-  (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
-  [[ -z "${HB_NOTE:-}" ]] || d="$d, $HB_NOTE"   # v1.7.0: an App-mode tick says it did no PR work
-  d="$d, beat #$((seq + 1))"
-  [[ "$d" =~ $HB_DESC_RE ]] || { log "heartbeat: description has an unexpected shape; not posting"; return 1; }
-  jq -n --arg d "$d" \
-    '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
-  # Codex PR319-r1-1: the pending time is the end of the in-flight window (the POST's own timeout plus 60 s), so no read
-  # before it can authorise a second post while the first may still land. An answered failure narrows it (below).
-  # Codex PR319-r3-1: the window starts from the clock read just before the record is written, never from the tick's
-  # first reading, so slow reads of main and its statuses cannot use up the margin before the POST starts.
-  pnow="$(date -u +%s)"
-  hb_put "$((seq + 1))" pending "$((pnow + grace))" || { log "heartbeat: cannot record state; not posting"; return 1; }
-  gh_api POST "/repos/$REPO/statuses/$HB_MAIN" "$TMP/heartbeat.json" >/dev/null || prc=$?
-  if (( prc == 2 )); then   # GitHub refused it (4xx): nothing stored, so the old time stands and the next tick retries
-    hb_put "$((seq + 1))" settled "$t" || log "heartbeat: cannot record the refusal; the next tick checks main first"
-    log "heartbeat: post failed; will retry"; return 1
-  elif (( prc == 3 )); then   # no answer: GitHub may still store it; the next read after the window settles it
-    log "heartbeat: post failed; will retry on the next tick if it did not land"; return 1
-  elif (( prc != 0 )); then   # GitHub itself answered (a 500 or 503): nothing is in flight; it may have stored it, so read
-    hb_put "$((seq + 1))" pending "$now" || true   # a failed write keeps the longer window: later, never sooner
-    log "heartbeat: post failed; will retry on the next tick if it did not land"; return 1
-  fi
-  if hb_put "$((seq + 1))" settled "$now"; then log "heartbeat #$((seq + 1)) posted on main ${HB_MAIN:0:7}"
-  else log "heartbeat #$((seq + 1)) posted on main ${HB_MAIN:0:7}; cannot record it, so the next tick finds it on main"; fi
-}
 heartbeat || true

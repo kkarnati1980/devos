@@ -1058,7 +1058,8 @@ function assertNoPrWork(r, label, ran) {
   assert.equal(M.comments.length, 0, `${label}: no comment of any kind`);
   assert.deepEqual(M.statuses.filter((x) => x.context !== "codex-review-watch"), [], `${label}: no status but the heartbeat`);
   assert.deepEqual(M.reruns, [], `${label}: no ci-gate re-run`);
-  for (const b of beats()) assert.match(b.description, /, App mode: no PR work \((ready, part a1|not ready)\)$/, `${label}: the heartbeat says so`);
+  // a1 pre-review L1: an App-mode tick checked no CI, so its heartbeat claims no CI count.
+  for (const b of beats()) assert.match(b.description, /^alive at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ, \d+ open PRs, App mode: no PR work \((ready, part a1|not ready)\), beat #[1-9]\d*$/, `${label}: the heartbeat says so`);
   const writes = M.reqs.filter((q) => !q.startsWith("GET ") && q !== `POST /repos/kkarnati1980/devos/statuses/${MAIN}`);
   assert.deepEqual(writes, [], `${label}: no write but the heartbeat`);
   assert.ok(!M.reqs.some((q) => /\/app\/|\/installation/.test(q)), `${label}: no App call in part a1`);
@@ -1110,6 +1111,10 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
   const now = Math.floor(Date.now() / 1000);
   const cases = {
     "id not a number": { extraEnv: (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=42x\nGITHUB_APP_KEY=${k}\n`, want: /not ready: GITHUB_APP_ID is not a number/ },
+    // a1 pre-review L3: an App line that is not a plain NAME= line still switches App mode on (fail closed).
+    "an exported App line": { extraEnv: (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\nexport GITHUB_APP_ID=424242\nGITHUB_APP_KEY=${k}\n`, want: /not ready: GITHUB_APP_ID is not a number/ },
+    "an indented App line": { extraEnv: (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\n  GITHUB_APP_ID=424242\nGITHUB_APP_KEY=${k}\n`, want: /not ready: GITHUB_APP_ID is not a number/ },
+    "a BOM before the only App line": { extraEnv: () => `GITHUB_REVIEW_TOKEN=${TOKEN}\n\uFEFFGITHUB_APP_ID=424242\n`, want: /not ready: GITHUB_APP_ID is not a number/ },
     "only an empty App line": { extraEnv: () => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_INSTALLATION_ID=\n`, want: /not ready: GITHUB_APP_ID is not a number/ },
     "empty key": { extraEnv: () => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=\n`, want: /not ready: GITHUB_APP_KEY is not a regular file path/ },
     "key mode 644": { prep: ({ key }) => fs.chmodSync(key, 0o644), want: /not ready: the App key must be owned by .* with mode 600/ },
@@ -1442,7 +1447,7 @@ test("AT23 (a1): without App lines the watcher is unchanged and needs no launche
   const src = fs.readFileSync(WATCH, "utf8");
   const reads = src.split("\n").filter((l) => /"\$ENVF"/.test(l) && !/^\s*#/.test(l) && !/"\$ISOLATE"/.test(l));
   assert.deepEqual(reads.map((l) => l.trim()), ['[[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"', '( umask 077; cat -- "$ENVF" > "$ENVS" ) 2>/dev/null || die "cannot read $ENVF; no status posted this tick"']);
-  assert.match(src, /grep -q -E '\^GITHUB_APP_' "\$ENVS" \|\| APP_RC=\$\?/);
+  assert.match(src, /grep -q -F 'GITHUB_APP_' "\$ENVS" \|\| APP_RC=\$\?/);  // a1 pre-review L3: the name anywhere on a line
   const gate = src.indexOf("if (( APP_MODE )); then\n  HB_NOTE="), loop = src.indexOf("for i in $(seq 0 $((count - 1))); do");
   assert.ok(gate > 0 && gate < loop, "the gate precedes the PR loop");
   assert.match(src.slice(gate, loop), /heartbeat \|\| true\n  exit 0\nfi/);
