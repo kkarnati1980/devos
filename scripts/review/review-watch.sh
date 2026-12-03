@@ -105,7 +105,8 @@ if [[ -n "$LOCKF" ]]; then
   flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
 fi
 
-TMP="$(mktemp -d)"; chmod 700 "$TMP"; trap 'rm -rf "$TMP"' EXIT
+TMP="$(mktemp -d)"; chmod 700 "$TMP"; PROBE_ROOT=""   # rule 16: the probe root, if one is left, goes at exit too
+trap 'rm -rf -- "$TMP"; [[ -z "$PROBE_ROOT" ]] || rm -rf -- "$PROBE_ROOT"' EXIT
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
 # v1.7.0 (Codex PR303-r1): the env file is read exactly once per tick, into a private snapshot; the token, the App
 # lines and the App-mode test all read the snapshot. A read error stops the tick before any credential is loaded.
@@ -416,6 +417,9 @@ probe_reason() {  # <output> <nonce> <every path passed to the probe...> -> a fi
   (( ok )) || { echo "unrecognised output"; return; }
   case "$code" in owns) echo "owns $p" ;; readable) echo "readable: $p" ;; writable) echo "writable: $p" ;; noexec) echo "cannot run: $p" ;; esac
 }
+probe_done() {  # rule 16: remove this tick's probe root; if that fails, the EXIT trap tries again
+  [[ -z "$PROBE_ROOT" ]] || { rm -rf -- "$PROBE_ROOT" 2>/dev/null && PROBE_ROOT=""; } || true
+}
 reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the runner cannot reach the credentials
   local out f nonce extra=()
   [[ -f "$ISOLATE" && ! -L "$ISOLATE" && -x "$ISOLATE" ]] || { APP_WHY="no reviewer isolation launcher at $ISOLATE (DEVOS-279)"; return 1; }
@@ -456,11 +460,18 @@ reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the r
   # substitution would wait for every process holding the pipe, so a launcher that leaves a child behind could stall
   # the tick past the timeout. The watcher waits only for `timeout`, then reads a bounded prefix.
   pout="$(mktemp "$TMP/probe.XXXXXX")" || { APP_WHY="cannot make a probe output file"; return 1; }
-  # Codex PR311-r2-1: the witness goes in a fresh directory of the watcher's own, made for this probe only (sticky,
-  # write and search for others, no listing), so no existing file is ever removed, a --dry-run included.
+  # Codex PR311-r3 (rule 16): the witness directory never sits in the reviewer-writable verdicts/, where the reviewer
+  # could rename it and put an existing entry in its place before the cleanup. It sits in a probe root of the
+  # watcher's own, made fresh for this probe outside $DIR (mode 711: others may pass through, but only the watcher can
+  # add, rename or remove an entry in it), in a parent that rule 15 accepts. The witness directory inside is sticky
+  # (1733), so the reviewer can create its witness there but never list it. probe_done removes the root on every
+  # return path after it exists, and the EXIT trap removes it if the tick ends any other way.
   local drop wit
-  drop="$(mktemp -d "$VDIR/.probe.XXXXXX" 2>/dev/null)" && chmod 1733 -- "$drop" \
-    || { [[ -n "${drop:-}" ]] && rm -rf -- "$drop"; APP_WHY="cannot make a probe witness directory"; return 1; }
+  PROBE_ROOT="$(mktemp -d 2>/dev/null)" && chmod 711 -- "$PROBE_ROOT" \
+    || { probe_done; APP_WHY="cannot make a probe witness directory"; return 1; }
+  chain_safe "$PROBE_ROOT" || { probe_done; APP_WHY="the reviewer could replace the probe witness directory: $CHAIN_WHY"; return 1; }
+  drop="$PROBE_ROOT/d"
+  mkdir -m 1733 -- "$drop" 2>/dev/null || { probe_done; APP_WHY="cannot make a probe witness directory"; return 1; }
   wit="$drop/w"
   local paths=("$APP_KEY" "$ENVF" "$TMP" "$ISOLATE" "$SELF" "$DIR" "$RUNNER" "$drop" "${extra[@]}")
   # Codex PR308-r1-2: the launcher and everything it starts may write at most 1 KiB to any file (RLIMIT_FSIZE is
@@ -472,18 +483,22 @@ reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the r
   local want exact=1
   want="$(mktemp "$TMP/want.XXXXXX")" && printf 'isolated-ok %s\n' "$nonce" > "$want" && cmp -s -- "$pout" "$want" && exact=0
   out="$(head -c 512 -- "$pout")"; rm -f -- "$pout" "$want"
-  (( rc != 124 && rc != 137 )) || { APP_WHY="the reviewer isolation probe timed out after ${secs}s"; return 1; }
-  (( rc == 0 )) || { APP_WHY="the reviewer isolation probe failed ($(probe_reason "$out" "$nonce" "${paths[@]}"))"; return 1; }
-  (( exact == 0 )) || { APP_WHY="the reviewer isolation probe did not report success (no probe ran?)"; rm -rf -- "$drop"; return 1; }
   # Codex PR311-r1-1: the success line alone proves nothing (the launcher sees the nonce). The probe's witness must be
   # a regular file holding the nonce, owned by a uid that is neither root nor the watcher's.
   # Codex PR311-r2-2: the witness is read once, as a bounded copy under `timeout` into the tick dir, so a FIFO swapped
   # in after the type check cannot block the tick; the copy is what is compared.
+  # Codex PR311-r3-1: the witness is read, and the probe root removed, before any verdict, so no return path leaves it.
   local wu wok=1 wc
-  wc="$(mktemp "$TMP/wit.XXXXXX")" || wc=""
-  if [[ -n "$wc" && -f "$wit" && ! -L "$wit" ]] && wu="$(stat -c %u -- "$wit" 2>/dev/null)" && [[ "$wu" =~ ^[0-9]+$ && "$wu" != 0 && "$wu" != "$(id -u)" ]] \
-     && timeout -k 1 5 head -c 128 -- "$wit" > "$wc" 2>/dev/null </dev/null && cmp -s -- "$wc" <(printf '%s\n' "$nonce"); then wok=0; fi
-  rm -f -- "${wc:-}"; rm -rf -- "$drop"
+  if (( rc == 0 && exact == 0 )); then
+    wc="$(mktemp "$TMP/wit.XXXXXX")" || wc=""
+    if [[ -n "$wc" && -f "$wit" && ! -L "$wit" ]] && wu="$(stat -c %u -- "$wit" 2>/dev/null)" && [[ "$wu" =~ ^[0-9]+$ && "$wu" != 0 && "$wu" != "$(id -u)" ]] \
+       && timeout -k 1 5 head -c 128 -- "$wit" > "$wc" 2>/dev/null </dev/null && cmp -s -- "$wc" <(printf '%s\n' "$nonce"); then wok=0; fi
+    rm -f -- "${wc:-}"
+  fi
+  probe_done
+  (( rc != 124 && rc != 137 )) || { APP_WHY="the reviewer isolation probe timed out after ${secs}s"; return 1; }
+  (( rc == 0 )) || { APP_WHY="the reviewer isolation probe failed ($(probe_reason "$out" "$nonce" "${paths[@]}"))"; return 1; }
+  (( exact == 0 )) || { APP_WHY="the reviewer isolation probe did not report success (no probe ran?)"; return 1; }
   (( wok == 0 )) || { APP_WHY="the reviewer isolation probe left no witness from another uid (did the launcher run it?)"; return 1; }
 }
 # Rule 10: the one place App-mode readiness is decided, once per tick, before any PR work. No call site checks an

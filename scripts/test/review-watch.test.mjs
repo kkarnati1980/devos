@@ -691,6 +691,8 @@ function appDir(extra = "", { launcher = "isolating" } = {}) {
       "echoes-nonce": `#!/usr/bin/env bash\necho "isolated-ok \${9}"\n`,
       "witness-as-self": `#!/usr/bin/env bash\nprintf '%s\\n' "\${9}" > "\${17}/w"; echo "isolated-ok \${9}"\n`,
       "witness-fifo": `#!/usr/bin/env bash\nmkfifo -m 666 "\${17}/w"; echo "isolated-ok \${9}"\n`,
+      // PR311-r3-2: as another uid, rename the witness directory away and put an existing verdicts/ entry in its place.
+      swaps: `#!/usr/bin/env bash\nv="\${1%/*}/verdicts"; c='mv -T -- "$1" "$2/.moved" 2>/dev/null && mv -T -- "$2/keepdir" "$1" 2>/dev/null; echo "rc=$?" > "$2/swap.rc"'\nas=(setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all -- bash -c "$c" swap "\${17}" "$v")\nif [[ "$(id -u)" == 0 ]]; then "\${as[@]}"; else sudo -n "\${as[@]}"; fi\necho "isolated-ok \${9}"\n`,
       hangs: `#!/usr/bin/env bash\nexec sleep 30\n`, noisy: `#!/usr/bin/env bash\necho "SECRET-NOISE $(head -c 40 "$1")"\nexit 1\n`,
       "forged-path": `#!/usr/bin/env bash\nshift 4; n="$3"; echo "isolated-no $n readable /etc/SECRET-NOISE"; exit 1\n`, "leaves-child": `#!/usr/bin/env bash\nsetsid sleep 30 &\nexit 0\n`,
       floods: `#!/usr/bin/env bash\nd="\${1%/*}/verdicts"; head -c 1048576 /dev/zero 2>/dev/null; echo "rc=$?" > "$d/flood.rc"\nexit 1\n` };
@@ -835,6 +837,7 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "runner two levels under a writable directory (PR310-r1-1)": { runner: (t) => { const o = extDir(t, 0o777); fs.mkdirSync(path.join(o, "sub"), { mode: 0o755 }); const r = path.join(o, "sub", "runner.sh"); fs.copyFileSync(t.runner, r); fs.chmodSync(r, 0o755); return r; }, want: /not ready: the reviewer could replace .*\/sub\/runner\.sh: the directory .*rwx-[^ ]* above it is group\/other-writable/ },
     "runner via an intermediate symlink in a writable directory (PR310-r2-1)": { runner: (t) => { const o = extDir(t, 0o777); const mid = path.join(o, "mid.sh"); fs.symlinkSync(t.runner, mid); const r = path.join(extDir(t, 0o755), "runner-link.sh"); fs.symlinkSync(mid, r); return r; }, want: /not ready: the reviewer could replace .*runner-link\.sh: .*runner-link\.sh is a symlink/ },
     "launcher echoes the nonce without running the probe (PR311-r1-1)": { launcher: "echoes-nonce", prep: ({ d }) => { fs.mkdirSync(path.join(d, "verdicts", ".probe-witness")); fs.writeFileSync(path.join(d, "verdicts", ".probe-witness", "keep"), "x"); }, after: ({ d }) => { assert.equal(fs.readFileSync(path.join(d, "verdicts", ".probe-witness", "keep"), "utf8"), "x", "an existing entry is never removed (PR311-r2-1)"); assert.deepEqual(fs.readdirSync(path.join(d, "verdicts")).filter((n) => n.startsWith(".probe.")), [], "the probe directory is removed"); }, want: /not ready: the reviewer isolation probe left no witness from another uid/ },
+    "the reviewer swaps the witness directory for an existing entry (PR311-r3-2, rule 16)": { launcher: "swaps", prep: ({ d }) => { fs.mkdirSync(path.join(d, "verdicts", "keepdir"), { mode: 0o777 }); fs.writeFileSync(path.join(d, "verdicts", "keepdir", "keep"), "x"); }, after: ({ d }) => { assert.equal(fs.readFileSync(path.join(d, "verdicts", "keepdir", "keep"), "utf8"), "x", "the existing entry is never removed"); assert.match(fs.readFileSync(path.join(d, "verdicts", "swap.rc"), "utf8"), /^rc=[1-9]/, "the reviewer cannot rename the witness directory"); }, want: /not ready: the reviewer isolation probe left no witness from another uid/ },
     "the witness is a FIFO (PR311-r2-2)": { launcher: "witness-fifo", maxMs: 15000, want: /not ready: the reviewer isolation probe left no witness from another uid/ },
     "launcher writes the witness as the watcher's own uid (PR311-r1-1)": { launcher: "witness-as-self", want: /not ready: the reviewer isolation probe left no witness from another uid/ },
     "launcher adds blank lines after the success line (PR310-r2-2)": { launcher: "trail-nl", want: /not ready: the reviewer isolation probe did not report success/ },
@@ -856,7 +859,12 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
       if (c.extraEnv) fs.writeFileSync(envp, c.extraEnv(t.key), { mode: 0o600 });
       const t0 = Date.now();
       if (c.runner) t.runner = c.runner(t);
-      const r = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner, ...(c.env || {}) });
+      // PR311-r3-1 (rule 16): the probe root and the tick dir live in a TMPDIR of the test's own, which every tick, on
+      // every return path (a failed, hung or lying launcher included), leaves empty.
+      const tmpd = extDir(t, 0o1777);
+      const r = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner, TMPDIR: tmpd, ...(c.env || {}) });
+      assert.deepEqual(fs.readdirSync(tmpd), [], `${label}: nothing is left in TMPDIR`);
+      assert.deepEqual(fs.readdirSync(path.join(t.d, "verdicts")).filter((n) => n.startsWith(".probe.")), [], `${label}: no probe directory in verdicts/`);
       if (c.maxMs) assert.ok(Date.now() - t0 < c.maxMs, `${label}: the tick is not stalled (${Date.now() - t0} ms)`);
       assertNoPrWork(r, label, t.ran);
       assert.match(r.out, c.want, `${label}: ${r.out}`);
