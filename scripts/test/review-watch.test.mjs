@@ -292,7 +292,9 @@ test("AT18: the main loop checks trust before draft, publication, stored-verdict
   const all = fs.readFileSync(WATCH, "utf8");
   // Rule 8 (DEVOS-280): the isolation probe also receives "$RUNNER" as a path to check; only the call counts.
   assert.equal((all.match(/"\$RUNNER" main /g) || []).length, 1, "one runner call site");
-  assert.equal((all.match(/"\$RUNNER"/g) || []).length, 3, "the call, the probe's path argument and the root-side owner check, nothing else");
+  // Rule 14 (PR310-r1-1) adds the root-side path-chain check, which only reads the path.
+  assert.equal((all.match(/"\$RUNNER"/g) || []).length, 4, "the call, the probe's path argument, the root-side owner check and the path-chain check, nothing else");
+  assert.match(all, /for f in "\$DIR" "\$ISOLATE" "\$SELF" "\$RUNNER"; do\n    chain_safe "\$f"/);
   assert.match(all, /review_one "\$pr" "\$sha" "\$contract" <\/dev\/null\n[\s\S]*done < <\(printf '%s\\n' "\$\{cands\[@\]\}"/);
   assert.match(src, /external PR, not reviewed/);
 });
@@ -701,6 +703,13 @@ exec sudo -n "\${drop[@]}" "$@"
   }
   return { d, key, runner, ran };
 }
+// A directory outside $DIR with an exact mode (mkdtemp ignores the umask only for 0700), removed with the test's dir.
+function extDir(t, mode) {
+  const o = fs.mkdtempSync(path.join(os.tmpdir(), "rwx-"));
+  fs.chmodSync(o, mode);
+  (t.ext ||= []).push(o);
+  return o;
+}
 const prObj = (n, s, body = "Review-Contract: docs/modules/review-watch.md") => ({ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body });
 // In App mode the only requests allowed are reads (PR list, main) and the heartbeat status on main.
 function assertNoPrWork(r, label, ran) {
@@ -804,6 +813,9 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "FIFO heartbeat state (PR307-r5-1)": { prep: ({ d }) => { execFileSync("mkfifo", ["-m", "600", path.join(d, "watch", "heartbeat.last")]); }, maxMs: 15000, want: /not ready: .*heartbeat\.last under .* is not a regular file or directory/ },
     "FIFO lock file (PR308-r1-1)": { prep: ({ d }) => { execFileSync("mkfifo", ["-m", "600", path.join(d, "watch", "watch.lock")]); }, maxMs: 15000, want: /moved aside a non-regular [\s\S]*not ready: .*watch\.lock\.bad\.\d+ under .* is not a regular file or directory/ },
     "launcher floods its output (PR308-r1-2)": { launcher: "floods", after: ({ d }) => assert.match(fs.readFileSync(path.join(d, "verdicts", "flood.rc"), "utf8"), /^rc=[1-9]/, "the 1 MiB write was refused"), want: /not ready: the reviewer isolation probe failed \(unrecognised output\)/ },
+    "runner outside DIR in a writable directory (PR310-r1-1)": { runner: (t) => { const o = extDir(t, 0o777); const r = path.join(o, "runner.sh"); fs.copyFileSync(t.runner, r); fs.chmodSync(r, 0o755); return r; }, want: /not ready: the reviewer could replace .*\/runner\.sh: the directory .*rwx-[^ ]* above it is group\/other-writable/ },
+    "runner symlink in a writable directory (PR310-r1-1)": { runner: (t) => { const o = extDir(t, 0o777); const r = path.join(o, "runner.sh"); fs.symlinkSync(t.runner, r); return r; }, want: /not ready: the reviewer could replace .*\/runner\.sh: the directory .*rwx-[^ ]* above it is group\/other-writable/ },
+    "runner two levels under a writable directory (PR310-r1-1)": { runner: (t) => { const o = extDir(t, 0o777); fs.mkdirSync(path.join(o, "sub"), { mode: 0o755 }); const r = path.join(o, "sub", "runner.sh"); fs.copyFileSync(t.runner, r); fs.chmodSync(r, 0o755); return r; }, want: /not ready: the reviewer could replace .*\/sub\/runner\.sh: the directory .*rwx-[^ ]* above it is group\/other-writable/ },
     "stray readable key": { prep: ({ d, key }) => { const s = path.join(d, "github-app-1.pem"); fs.copyFileSync(key, s); fs.chmodSync(s, 0o644); }, want: /probe failed \(readable: .*github-app-1\.pem\)/ },
   };
   for (const [label, c] of Object.entries(cases)) {
@@ -816,6 +828,7 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
       if (typeof k2 === "string") fs.writeFileSync(envp, `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${k2}\n`, { mode: 0o600 });
       if (c.extraEnv) fs.writeFileSync(envp, c.extraEnv(t.key), { mode: 0o600 });
       const t0 = Date.now();
+      if (c.runner) t.runner = c.runner(t);
       const r = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner, ...(c.env || {}) });
       if (c.maxMs) assert.ok(Date.now() - t0 < c.maxMs, `${label}: the tick is not stalled (${Date.now() - t0} ms)`);
       assertNoPrWork(r, label, t.ran);
@@ -831,7 +844,7 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
         assert.doesNotMatch(r2.out, /still running/, `${label}: the next tick is not skipped`);
         assert.equal(beats().length, 2, `${label}: the next tick posts its heartbeat`);
       }
-    } finally { fs.rmSync(t.d, { recursive: true, force: true }); }
+    } finally { fs.rmSync(t.d, { recursive: true, force: true }); for (const x of t.ext || []) fs.rmSync(x, { recursive: true, force: true }); }
   }
 });
 
@@ -854,6 +867,47 @@ test("AT23 (a1, PR308-r2-2): a non-regular lock is moved aside, never deleted; -
     assert.equal(aside.length, 1);
     assert.equal(fs.readFileSync(path.join(d, "watch", aside[0], "keep"), "utf8"), "x", "moved aside, not deleted");
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test("AT23 (a1, PR310-r1-1): a runner outside DIR in a sticky or owner-only directory is ready", async () => {
+  for (const mode of [0o1777, 0o755]) {
+    reset();
+    const t = appDir();
+    try {
+      seedWork(t.d);
+      const o = extDir(t, mode); const r0 = path.join(o, "runner.sh");
+      fs.copyFileSync(t.runner, r0); fs.chmodSync(r0, 0o755);
+      const r = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: r0 });
+      assertNoPrWork(r, `mode ${mode.toString(8)}`, t.ran);
+      assert.match(r.out, /App mode: ready/, `mode ${mode.toString(8)}: ${r.out}`);
+    } finally { fs.rmSync(t.d, { recursive: true, force: true }); for (const x of t.ext || []) fs.rmSync(x, { recursive: true, force: true }); }
+  }
+});
+
+test("AT17 (PR310-r1-2): a first --dry-run on a fresh, unseeded state dir creates nothing; an existing one keeps its mode", async () => {
+  for (const app of [true, false]) {
+    reset(); M.green = true;
+    const t = appDir();
+    const label = app ? "App mode" : "token mode";
+    if (!app) fs.writeFileSync(path.join(t.d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\n`, { mode: 0o600 });
+    M.prs = [prObj(404, crypto.randomBytes(20).toString("hex"))];
+    const w = path.join(t.d, "watch");
+    try {
+      assert.ok(!fs.existsSync(w), `${label}: the fixture starts with no state dir`);
+      const r = await tick(["--dry-run"], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner });
+      assert.equal(r.code, 0, `${label}: ${r.out}`);
+      assert.ok(!fs.existsSync(w), `${label}: --dry-run created no state dir`);
+      assert.ok(!fs.existsSync(t.ran), `${label}: the runner never ran`);
+      assert.equal(M.statuses.length, 0); assert.equal(M.comments.length, 0);
+      // An existing state dir with another mode and no lock: the dry run neither chmods it nor creates the lock.
+      fs.mkdirSync(w, { mode: 0o755 }); fs.chmodSync(w, 0o755);
+      const r2 = await tick(["--dry-run"], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner });
+      assert.equal(r2.code, 0, `${label}: ${r2.out}`);
+      assert.equal(fs.statSync(w).mode & 0o7777, 0o755, `${label}: --dry-run kept the state dir's mode`);
+      assert.deepEqual(fs.readdirSync(w), [], `${label}: --dry-run wrote nothing, not even watch.lock`);
+      assert.equal(M.statuses.length, 0);
+    } finally { fs.rmSync(t.d, { recursive: true, force: true }); }
+  }
 });
 
 test("AT23 (a1): without App lines the watcher is unchanged and needs no launcher; the env file is read once", async () => {

@@ -88,7 +88,9 @@ trusted_pr() {  # one PR object on stdin -> 0 only when its head is in $REPO and
       and ($a | contains(" " + $u + " ")))' >/dev/null
 }
 die() { log "ERROR $*"; exit 1; }
-install -d -m 700 "$STATE"
+# Codex PR310-r1-2 (behaviour 10, AT17): a --dry-run tick creates and changes nothing, not even the state directory, its
+# mode or the lock file. It takes the lock only when a regular lock file already exists, opened read-only.
+if [[ $DRY -eq 0 ]]; then install -d -m 700 "$STATE"; fi
 # Rule 11 (Codex PR308-r1-1): the lock is opened only as a regular file; a FIFO there would block the open before any
 # readiness check or the heartbeat. Anything else is moved aside, never deleted (PR308-r2-2), and a --dry-run tick,
 # which changes nothing, then runs without the lock.
@@ -97,8 +99,9 @@ if [[ -L "$LOCKF" || ( -e "$LOCKF" && ! -f "$LOCKF" ) ]]; then
   if [[ $DRY -eq 1 ]]; then log "dry-run: $LOCKF is not a regular file; running without the lock"; LOCKF=""
   else mv -T -- "$LOCKF" "$LOCKF.bad.$(date -u +%s)" || die "cannot move aside $LOCKF"; log "moved aside a non-regular $LOCKF"; fi
 fi
+if [[ -n "$LOCKF" && $DRY -eq 1 && ! -f "$LOCKF" ]]; then log "dry-run: no lock file yet; running without the lock"; LOCKF=""; fi
 if [[ -n "$LOCKF" ]]; then
-  exec 8>>"$LOCKF"
+  if [[ $DRY -eq 1 ]]; then exec 8<"$LOCKF"; else exec 8>>"$LOCKF"; fi
   flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
 fi
 
@@ -357,6 +360,28 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
 # probe's reason is rebuilt from a closed set of codes, and a path is shown only when it is one the watcher itself
 # passed to the probe (or that path under /proc/<pid>/root); anything else is "unrecognised output". Launcher output
 # is never printed.
+# Rule 14 (Codex PR310-r1-1, design note): a file the reviewer must not replace is safe only when no other uid can
+# replace any component of its path. Every component of the path as given and of its real path, up to /, must be owned
+# by root or the watcher's uid, and every directory above the file must have no group or other write bit unless it is
+# sticky (there only an entry's owner can rename it, and the next component down is checked by the same walk). A
+# symlink component is checked as the link itself; its target is covered by the real-path walk.
+chain_safe() {  # <path> -> 0 only when no component of the path, or of its real path, can be replaced by another uid;
+  local p c o m me; me="$(id -u)"   # otherwise CHAIN_WHY says which component and why (pre-review L1, L3)
+  for p in "$1" "$(readlink -f -- "$1" 2>/dev/null)"; do
+    [[ "$p" == /* ]] || { CHAIN_WHY="the path is not absolute or cannot be resolved"; return 1; }
+    c="$p"
+    while :; do
+      read -r o m < <(stat -c '%u %a' -- "$c" 2>/dev/null) || { CHAIN_WHY="cannot stat ${c:0:200}"; return 1; }
+      [[ "$o" == 0 || "$o" == "$me" ]] || { CHAIN_WHY="${c:0:200} is not owned by root or $(id -un)"; return 1; }
+      if [[ "$c" != "$p" && -d "$c" && ! -L "$c" ]]; then
+        [[ "$m" =~ ^[0-7]{3,4}$ ]] || { CHAIN_WHY="cannot read the mode of ${c:0:200}"; return 1; }
+        (( (8#$m & 8#022) == 0 || (8#$m & 8#1000) != 0 )) || { CHAIN_WHY="the directory ${c:0:200} above it is group/other-writable"; return 1; }
+      fi
+      [[ "$c" == / ]] && break
+      c="$(dirname -- "$c")"
+    done
+  done
+}
 probe_reason() {  # <output> <nonce> <every path passed to the probe...> -> a fixed reason text
   local o="$1" n="$2" code p q; shift 2
   [[ "$o" =~ ^isolated-no\ $n\ (root|caps|nnp|owns|readable|writable)(\ (/[^[:cntrl:]]{0,300}))?$'\n'?$ ]] || { echo "unrecognised output"; return; }
@@ -388,6 +413,9 @@ reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the r
   for f in "$SELF" "$RUNNER"; do
     [[ "$(stat -L -c %u -- "$f" 2>/dev/null)" == "$(id -u)" && -z "$(find -L "$f" -maxdepth 0 -perm /022 2>/dev/null)" ]] \
       || { APP_WHY="$f is not owned by $(id -un) or is group/other-writable"; return 1; }
+  done
+  for f in "$DIR" "$ISOLATE" "$SELF" "$RUNNER"; do
+    chain_safe "$f" || { APP_WHY="the reviewer could replace $f: $CHAIN_WHY"; return 1; }
   done
   # Root lists what the reviewer cannot: every App key under $DIR and every file under $DIR/bin. Only the probe's
   # stdout (its one-line reason) is kept; the launcher's or a shell's stderr noise never becomes the reason.
