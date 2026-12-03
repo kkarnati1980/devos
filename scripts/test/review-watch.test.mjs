@@ -237,7 +237,7 @@ test("HB8 (rule 23; PR319-r3, r4, r5, the v1.6.0 upgrade) old or broken heartbea
   clear();
 });
 
-test("HB9 (rule 23) a local clock step either way changes nothing: the interval is GitHub's", async () => {
+test("HB9 (rule 23) a local clock step either way changes nothing: the interval and the published time are GitHub's", async () => {
   const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-date-"));
   const real = execFileSync("bash", ["-c", "command -v date"]).toString().trim();
   fs.writeFileSync(path.join(shim, "date"), `#!/bin/bash
@@ -250,6 +250,9 @@ exec ${real} -d "@$(( $(${real} +%s) + \${DATE_SHIFT:-0} ))" "$@"
       const env = { PATH: `${shim}:${process.env.PATH}`, DATE_SHIFT: shift };
       await tick([], env);
       assert.equal(beats().length, 1, `shift ${shift}: first beat`);
+      // PR321-r2-1: the published "alive at" is GitHub's time, not the stepped local clock.
+      const iso = (t) => new Date(t * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+      assert.match(beats()[0].description, new RegExp(`^alive at ${iso(T0)}, `), `shift ${shift}: published time`);
       M.clock = T0 + 180; await tick([], env);
       assert.equal(beats().length, 1, `shift ${shift}: none inside GitHub's interval`);
       M.clock = T0 + 3600; await tick([], env);

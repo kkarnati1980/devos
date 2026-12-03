@@ -600,7 +600,9 @@ heartbeat() {
   hb_main || return 1
   hb_newest || { log "heartbeat: cannot read main's heartbeat statuses; not posting"; return 1; }
   if [[ "$HB_LAST" != none ]] && (( HB_NOW - HB_LAST < every )); then return 0; fi
-  d="alive at $(date -u +%FT%TZ), $count open PRs, $waiting waiting for green CI"
+  # Codex PR321-r2-1: the published time is GitHub's (HB_NOW, from the same read), never the local clock, so a
+  # stepped local clock cannot make a fresh heartbeat claim to be old or from the future.
+  d="alive at $(date -u -d "@$HB_NOW" +%FT%TZ), $count open PRs, $waiting waiting for green CI"
   (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
   [[ "$d" =~ $HB_DESC_RE ]] || { log "heartbeat: description has an unexpected shape; not posting"; return 1; }
   jq -n --arg d "$d" '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
