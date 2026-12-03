@@ -692,14 +692,18 @@ function appDir(extra = "", { launcher = "isolating" } = {}) {
     // "inh-cap" leaves one inheritable capability (permitted and effective stay empty); "amb-cap" one ambient capability.
     const caps = { "inh-cap": "--inh-caps=+net_bind_service --bounding-set=-all,+net_bind_service",
       "amb-cap": "--inh-caps=+net_bind_service --ambient-caps=+net_bind_service --bounding-set=-all,+net_bind_service" }[launcher] || "--inh-caps=-all --bounding-set=-all";
+    // "trail-nl" and "trail-nul" run the real probe isolated, then print extra bytes after its success line.
+    const tail = { "trail-nl": "printf '\\n\\n'", "trail-nul": "printf '\\0'" }[launcher];
     fs.writeFileSync(path.join(d, "bin", "review-isolated"), stubs[launcher]
       ? stubs[launcher]
       : `#!/usr/bin/env bash
 shift 3; [[ "$1" == -- ]] || exit 64; shift
 drop=(setpriv --reuid=65534 --regid=65534 --clear-groups ${launcher === "no-nnp" ? "" : "--no-new-privs "}${caps} --)
-if [[ "$(id -u)" == 0 ]]; then exec "\${drop[@]}" "$@"; fi
+${tail ? `if [[ "$(id -u)" == 0 ]]; then "\${drop[@]}" "$@" || exit; else sudo -n "\${drop[@]}" "$@" || exit; fi
+${tail}
+` : `if [[ "$(id -u)" == 0 ]]; then exec "\${drop[@]}" "$@"; fi
 exec sudo -n "\${drop[@]}" "$@"
-`, { mode: 0o755 });
+`}`, { mode: 0o755 });
   }
   return { d, key, runner, ran };
 }
@@ -816,6 +820,9 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "runner outside DIR in a writable directory (PR310-r1-1)": { runner: (t) => { const o = extDir(t, 0o777); const r = path.join(o, "runner.sh"); fs.copyFileSync(t.runner, r); fs.chmodSync(r, 0o755); return r; }, want: /not ready: the reviewer could replace .*\/runner\.sh: the directory .*rwx-[^ ]* above it is group\/other-writable/ },
     "runner symlink in a writable directory (PR310-r1-1)": { runner: (t) => { const o = extDir(t, 0o777); const r = path.join(o, "runner.sh"); fs.symlinkSync(t.runner, r); return r; }, want: /not ready: the reviewer could replace .*\/runner\.sh: the directory .*rwx-[^ ]* above it is group\/other-writable/ },
     "runner two levels under a writable directory (PR310-r1-1)": { runner: (t) => { const o = extDir(t, 0o777); fs.mkdirSync(path.join(o, "sub"), { mode: 0o755 }); const r = path.join(o, "sub", "runner.sh"); fs.copyFileSync(t.runner, r); fs.chmodSync(r, 0o755); return r; }, want: /not ready: the reviewer could replace .*\/sub\/runner\.sh: the directory .*rwx-[^ ]* above it is group\/other-writable/ },
+    "runner via an intermediate symlink in a writable directory (PR310-r2-1)": { runner: (t) => { const o = extDir(t, 0o777); const mid = path.join(o, "mid.sh"); fs.symlinkSync(t.runner, mid); const r = path.join(extDir(t, 0o755), "runner-link.sh"); fs.symlinkSync(mid, r); return r; }, want: /not ready: the reviewer could replace .*runner-link\.sh: the directory .*rwx-[^ ]* above it is group\/other-writable/ },
+    "launcher adds blank lines after the success line (PR310-r2-2)": { launcher: "trail-nl", want: /not ready: the reviewer isolation probe did not report success/ },
+    "launcher adds a NUL after the success line (PR310-r2-2)": { launcher: "trail-nul", want: /not ready: the reviewer isolation probe did not report success/ },
     "stray readable key": { prep: ({ d, key }) => { const s = path.join(d, "github-app-1.pem"); fs.copyFileSync(key, s); fs.chmodSync(s, 0o644); }, want: /probe failed \(readable: .*github-app-1\.pem\)/ },
   };
   for (const [label, c] of Object.entries(cases)) {

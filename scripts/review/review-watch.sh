@@ -364,22 +364,34 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
 # replace any component of its path. Every component of the path as given and of its real path, up to /, must be owned
 # by root or the watcher's uid, and every directory above the file must have no group or other write bit unless it is
 # sticky (there only an entry's owner can rename it, and the next component down is checked by the same walk). A
-# symlink component is checked as the link itself; its target is covered by the real-path walk.
-chain_safe() {  # <path> -> 0 only when no component of the path, or of its real path, can be replaced by another uid;
-  local p c o m me; me="$(id -u)"   # otherwise CHAIN_WHY says which component and why (pre-review L1, L3)
-  for p in "$1" "$(readlink -f -- "$1" 2>/dev/null)"; do
-    [[ "$p" == /* ]] || { CHAIN_WHY="the path is not absolute or cannot be resolved"; return 1; }
-    c="$p"
-    while :; do
-      read -r o m < <(stat -c '%u %a' -- "$c" 2>/dev/null) || { CHAIN_WHY="cannot stat ${c:0:200}"; return 1; }
-      [[ "$o" == 0 || "$o" == "$me" ]] || { CHAIN_WHY="${c:0:200} is not owned by root or $(id -un)"; return 1; }
-      if [[ "$c" != "$p" && -d "$c" && ! -L "$c" ]]; then
-        [[ "$m" =~ ^[0-7]{3,4}$ ]] || { CHAIN_WHY="cannot read the mode of ${c:0:200}"; return 1; }
-        (( (8#$m & 8#022) == 0 || (8#$m & 8#1000) != 0 )) || { CHAIN_WHY="the directory ${c:0:200} above it is group/other-writable"; return 1; }
-      fi
-      [[ "$c" == / ]] && break
-      c="$(dirname -- "$c")"
-    done
+# symlink component is checked as the link itself, and its target is walked too (below).
+CHAIN_HOPS=0
+chain_safe() {  # <path> -> 0 only when no component of the path, or of any path a symlink on it leads to, can be
+  CHAIN_HOPS=0  # replaced by another uid; otherwise CHAIN_WHY says which component and why (pre-review L1, L3)
+  chain_walk "$1" && chain_walk "$(readlink -f -- "$1" 2>/dev/null)"
+}
+# Codex PR310-r2-1: every symlink met on the walk is followed one hop at a time (its target, then the rest of the
+# path) and that path is walked too, so an intermediate link in a writable directory is seen, not only the first and
+# last path. At most 40 hops in all, like the kernel's own limit; more is "not ready".
+chain_walk() {  # <path>
+  local p="$1" c o m t me; me="$(id -u)"
+  [[ "$p" == /* ]] || { CHAIN_WHY="the path is not absolute or cannot be resolved"; return 1; }
+  c="$p"
+  while :; do
+    read -r o m < <(stat -c '%u %a' -- "$c" 2>/dev/null) || { CHAIN_WHY="cannot stat ${c:0:200}"; return 1; }
+    [[ "$o" == 0 || "$o" == "$me" ]] || { CHAIN_WHY="${c:0:200} is not owned by root or $(id -un)"; return 1; }
+    if [[ "$c" != "$p" && -d "$c" && ! -L "$c" ]]; then
+      [[ "$m" =~ ^[0-7]{3,4}$ ]] || { CHAIN_WHY="cannot read the mode of ${c:0:200}"; return 1; }
+      (( (8#$m & 8#022) == 0 || (8#$m & 8#1000) != 0 )) || { CHAIN_WHY="the directory ${c:0:200} above it is group/other-writable"; return 1; }
+    fi
+    if [[ -L "$c" ]]; then
+      (( ++CHAIN_HOPS <= 40 )) || { CHAIN_WHY="more than 40 symlinks on the path"; return 1; }
+      t="$(readlink -- "$c" 2>/dev/null)" && [[ -n "$t" ]] || { CHAIN_WHY="cannot read the symlink ${c:0:200}"; return 1; }
+      [[ "$t" == /* ]] || t="$(dirname -- "$c")/$t"
+      chain_walk "$t${p#"$c"}" || return 1
+    fi
+    [[ "$c" == / ]] && break
+    c="$(dirname -- "$c")"
   done
 }
 probe_reason() {  # <output> <nonce> <every path passed to the probe...> -> a fixed reason text
@@ -436,10 +448,14 @@ reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the r
   # inherited and survives setsid), so a detached child cannot fill the disk through the output file.
   ( ulimit -f 1; exec timeout -k 5 "$secs" "$ISOLATE" "$APP_KEY" "$ENVF" "$TMP" -- bash -c "$isolate_probe" probe "$nonce" "${paths[@]}" ) \
     >"$pout" 2>/dev/null </dev/null 8>&- || rc=$?   # 8>&-: the tick lock never reaches the reviewer uid or its children
-  out="$(head -c 512 -- "$pout")"; rm -f -- "$pout"
+  # Codex PR310-r2-2: success is the exact bytes `isolated-ok <nonce>` and one newline, compared as a file; a command
+  # substitution would drop trailing newlines and NUL bytes and accept malformed output.
+  local want exact=1
+  want="$(mktemp "$TMP/want.XXXXXX")" && printf 'isolated-ok %s\n' "$nonce" > "$want" && cmp -s -- "$pout" "$want" && exact=0
+  out="$(head -c 512 -- "$pout")"; rm -f -- "$pout" "$want"
   (( rc != 124 && rc != 137 )) || { APP_WHY="the reviewer isolation probe timed out after ${secs}s"; return 1; }
   (( rc == 0 )) || { APP_WHY="the reviewer isolation probe failed ($(probe_reason "$out" "$nonce" "${paths[@]}"))"; return 1; }
-  [[ "$out" == "isolated-ok $nonce" ]] || { APP_WHY="the reviewer isolation probe did not report success (no probe ran?)"; return 1; }
+  (( exact == 0 )) || { APP_WHY="the reviewer isolation probe did not report success (no probe ran?)"; return 1; }
 }
 # Rule 10: the one place App-mode readiness is decided, once per tick, before any PR work. No call site checks an
 # App precondition on its own.
