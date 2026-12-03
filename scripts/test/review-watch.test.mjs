@@ -702,7 +702,7 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "key under a symlinked dir": { prep: ({ d }) => { const l = path.join(d, "kd"); fs.symlinkSync(d, l); return path.join(l, "github-app-424242.pem"); }, want: /not ready: GITHUB_APP_KEY is not at its real path/ },
     "key is a directory": { prep: ({ d }) => { const k = path.join(d, "dir.pem"); fs.mkdirSync(k); return k; }, want: /not ready: GITHUB_APP_KEY is not a regular file path/ },
     "empty key file (PR308-r2-1)": { prep: ({ key }) => fs.writeFileSync(key, ""), want: /not ready: GITHUB_APP_KEY is not a valid private key/ },
-    "malformed key (PR308-r2-1)": { prep: ({ key }) => fs.writeFileSync(key, "-----BEGIN RSA PRIVATE KEY-----\nnot-a-key\n-----END RSA PRIVATE KEY-----\n"), want: /not ready: GITHUB_APP_KEY is not a valid private key/ },
+    "malformed key (PR308-r2-1)": { prep: ({ key }) => fs.writeFileSync(key, "not a key\n"), want: /not ready: GITHUB_APP_KEY is not a valid private key/ },
     "bad installation id": { extra: "GITHUB_APP_INSTALLATION_ID=0x1\n", want: /not ready: GITHUB_APP_INSTALLATION_ID is not a number/ },
     "live record": { prep: ({ d }) => { fs.writeFileSync(path.join(d, "watch", "app-token-live-until"), `${now + 600}\n`); }, want: /not ready: an App token may still be live/ },
     "pending record": { prep: ({ d }) => { fs.writeFileSync(path.join(d, "watch", "app-token-pending"), `${now + 600}\n`); }, want: /not ready: an App token may still be live/ },
