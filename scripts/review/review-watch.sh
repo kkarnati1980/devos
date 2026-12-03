@@ -568,8 +568,8 @@ hb_newest() {  # -> HB_LAST = created_at (epoch) of main's newest codex-review-w
 }
 heartbeat() {
   local every="${HEARTBEAT_SECONDS:-3600}" d prc=0
-  [[ "$every" =~ ^[1-9][0-9]{0,6}$ ]] || every=3600
-  (( every >= 600 )) || every=600
+  [[ "$every" =~ ^[0-9]{1,7}$ ]] || every=3600   # pre-review 1: a number below 600 (0, 0600) counts as 600
+  every=$((10#$every)); (( every >= 600 )) || every=600
   if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat if due (dry run: main is not read)"; return 0; fi
   hb_main || return 1
   hb_newest || { log "heartbeat: cannot read main's heartbeat statuses; not posting"; return 1; }

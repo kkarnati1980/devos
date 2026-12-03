@@ -288,6 +288,20 @@ test("HB10 (rule 20/23) an unprovable read posts nothing: bad total, short or ma
   assert.equal(beats().length, 1, "a real empty list is a success: due");
 });
 
+test("HB12 (pre-review 1) HEARTBEAT_SECONDS below 600 counts as 600; ours is found among 150 other contexts (2 pages)", async () => {
+  for (const v of ["0", "1", "599", "0600"]) {
+    reset(); clear(); M.clock = T0;
+    for (let i = 0; i < 150; i++) M.statuses.push({ sha: MAIN, context: `ci/${i}`, state: "success", description: null, created_at: "2026-12-01T00:00:00Z" });
+    const env = { HEARTBEAT_SECONDS: v };
+    await tick([], env);
+    assert.equal(beats().length, 1, `${v}: first beat`);
+    M.clock = T0 + 599; await tick([], env);
+    assert.equal(beats().length, 1, `${v}: none before 600 s`);
+    M.clock = T0 + 600; await tick([], env);
+    assert.equal(beats().length, 2, `${v}: one at 600 s`);
+  }
+});
+
 test("HB11 (rule 23) the heartbeat POST's time limit is at most 60 s, whatever GH_TIMEOUT is", () => {
   const src = fs.readFileSync(WATCH, "utf8");
   const hb = src.slice(src.indexOf("\nheartbeat() {"), src.indexOf("\nheartbeat || true"));
