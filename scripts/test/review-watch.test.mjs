@@ -292,8 +292,10 @@ test("AT18: the main loop checks trust before draft, publication, stored-verdict
   const all = fs.readFileSync(WATCH, "utf8");
   // Rule 8 (DEVOS-280): the isolation probe also receives "$RUNNER" as a path to check; only the call counts.
   assert.equal((all.match(/"\$RUNNER" main /g) || []).length, 1, "one runner call site");
-  // Rule 14 (PR310-r1-1) adds the root-side path-chain check, which only reads the path.
-  assert.equal((all.match(/"\$RUNNER"/g) || []).length, 4, "the call, the probe's path argument, the root-side owner check and the path-chain check, nothing else");
+  // Rule 14 (PR310-r1-1) adds the root-side path-chain check and PR310-r3-2 the executable-file test (two uses); both
+  // only read the path.
+  assert.equal((all.match(/"\$RUNNER"/g) || []).length, 6, "the call, the probe's path argument, the root-side owner check, the executable test and the path-chain check, nothing else");
+  assert.match(all, /\[\[ -f "\$RUNNER" && -x "\$RUNNER" \]\] \|\| \{ APP_WHY=/);
   assert.match(all, /for f in "\$DIR" "\$ISOLATE" "\$SELF" "\$RUNNER"; do\n    chain_safe "\$f"/);
   assert.match(all, /review_one "\$pr" "\$sha" "\$contract" <\/dev\/null\n[\s\S]*done < <\(printf '%s\\n' "\$\{cands\[@\]\}"/);
   assert.match(src, /external PR, not reviewed/);
@@ -823,6 +825,7 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "runner via an intermediate symlink in a writable directory (PR310-r2-1)": { runner: (t) => { const o = extDir(t, 0o777); const mid = path.join(o, "mid.sh"); fs.symlinkSync(t.runner, mid); const r = path.join(extDir(t, 0o755), "runner-link.sh"); fs.symlinkSync(mid, r); return r; }, want: /not ready: the reviewer could replace .*runner-link\.sh: the directory .*rwx-[^ ]* above it is group\/other-writable/ },
     "launcher adds blank lines after the success line (PR310-r2-2)": { launcher: "trail-nl", want: /not ready: the reviewer isolation probe did not report success/ },
     "launcher adds a NUL after the success line (PR310-r2-2)": { launcher: "trail-nul", want: /not ready: the reviewer isolation probe did not report success/ },
+    "runner not executable (PR310-r3-2)": { prep: ({ runner }) => fs.chmodSync(runner, 0o644), want: /not ready: the runner .*runner\.sh is not an executable regular file/ },
     "stray readable key": { prep: ({ d, key }) => { const s = path.join(d, "github-app-1.pem"); fs.copyFileSync(key, s); fs.chmodSync(s, 0o644); }, want: /probe failed \(readable: .*github-app-1\.pem\)/ },
   };
   for (const [label, c] of Object.entries(cases)) {
@@ -876,14 +879,17 @@ test("AT23 (a1, PR308-r2-2): a non-regular lock is moved aside, never deleted; -
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
 });
 
-test("AT23 (a1, PR310-r1-1): a runner outside DIR in a sticky or owner-only directory is ready", async () => {
-  for (const mode of [0o1777, 0o755]) {
+test("AT23 (a1, PR310-r1-1, r3-1): a runner outside DIR in a sticky or owner-only directory, or through nested links, is ready", async () => {
+  // "nested": six nested relative directory links to "." in a 755 directory, six resolutions (Codex PR310-r3-1).
+  for (const mode of [0o1777, 0o755, "nested"]) {
     reset();
     const t = appDir();
     try {
       seedWork(t.d);
-      const o = extDir(t, mode); const r0 = path.join(o, "runner.sh");
-      fs.copyFileSync(t.runner, r0); fs.chmodSync(r0, 0o755);
+      const o = extDir(t, mode === "nested" ? 0o755 : mode);
+      fs.copyFileSync(t.runner, path.join(o, "runner.sh")); fs.chmodSync(path.join(o, "runner.sh"), 0o755);
+      let r0 = path.join(o, "runner.sh");
+      if (mode === "nested") { fs.symlinkSync(".", path.join(o, "l")); r0 = path.join(o, "l", "l", "l", "l", "l", "l", "runner.sh"); }
       const r = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: r0 });
       assertNoPrWork(r, `mode ${mode.toString(8)}`, t.ran);
       assert.match(r.out, /App mode: ready/, `mode ${mode.toString(8)}: ${r.out}`);

@@ -364,35 +364,43 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
 # replace any component of its path. Every component of the path as given and of its real path, up to /, must be owned
 # by root or the watcher's uid, and every directory above the file must have no group or other write bit unless it is
 # sticky (there only an entry's owner can rename it, and the next component down is checked by the same walk). A
-# symlink component is checked as the link itself, and its target is walked too (below).
-CHAIN_HOPS=0
-chain_safe() {  # <path> -> 0 only when no component of the path, or of any path a symlink on it leads to, can be
-  CHAIN_HOPS=0  # replaced by another uid; otherwise CHAIN_WHY says which component and why (pre-review L1, L3)
-  chain_walk "$1" && chain_walk "$(readlink -f -- "$1" 2>/dev/null)"
-}
-# Codex PR310-r2-1: every symlink met on the walk is followed one hop at a time (its target, then the rest of the
-# path) and that path is walked too, so an intermediate link in a writable directory is seen, not only the first and
-# last path. At most 40 hops in all, like the kernel's own limit; more is "not ready".
-chain_walk() {  # <path>
-  local p="$1" c o m t me; me="$(id -u)"
-  [[ "$p" == /* ]] || { CHAIN_WHY="the path is not absolute or cannot be resolved"; return 1; }
-  c="$p"
+# symlink component is checked as the link itself, and its target is resolved too (below).
+# Codex PR310-r3-1 (rule 14 as resolution): the path is resolved the way the kernel resolves it, one component at a
+# time from /, with a symlink-free prefix and a list of components still to go. A symlink's target replaces it at the
+# front of that list (from / when absolute), so each link is met once per resolution, at most 40 in all, and every
+# directory entered and every link met is checked; `..` steps up the resolved prefix, as the kernel does.
+chain_safe() {  # <path> -> 0 only when no directory or link the kernel uses to resolve it can be replaced by another
+  local rest="$1" cur=/ c next t hops=0  # uid; otherwise CHAIN_WHY says which component and why
+  [[ "$rest" == /* ]] || { CHAIN_WHY="the path is not absolute"; return 1; }
+  chain_own / || return 1
   while :; do
-    read -r o m < <(stat -c '%u %a' -- "$c" 2>/dev/null) || { CHAIN_WHY="cannot stat ${c:0:200}"; return 1; }
-    [[ "$o" == 0 || "$o" == "$me" ]] || { CHAIN_WHY="${c:0:200} is not owned by root or $(id -un)"; return 1; }
-    if [[ "$c" != "$p" && -d "$c" && ! -L "$c" ]]; then
-      [[ "$m" =~ ^[0-7]{3,4}$ ]] || { CHAIN_WHY="cannot read the mode of ${c:0:200}"; return 1; }
-      (( (8#$m & 8#022) == 0 || (8#$m & 8#1000) != 0 )) || { CHAIN_WHY="the directory ${c:0:200} above it is group/other-writable"; return 1; }
+    rest="${rest#"${rest%%[!/]*}"}"
+    [[ -n "$rest" ]] || break
+    c="${rest%%/*}"; if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+    case "$c" in .) continue ;; ..) cur="$(dirname -- "$cur")"; continue ;; esac
+    chain_dir "$cur" || return 1
+    next="${cur%/}/$c"
+    chain_own "$next" || return 1
+    if [[ -L "$next" ]]; then
+      (( ++hops <= 40 )) || { CHAIN_WHY="more than 40 symlinks on the path"; return 1; }
+      t="$(readlink -- "$next" 2>/dev/null)" && [[ -n "$t" ]] || { CHAIN_WHY="cannot read the symlink ${next:0:200}"; return 1; }
+      [[ "$t" == /* ]] && cur=/
+      rest="$t${rest:+/$rest}"
+    else
+      cur="$next"
     fi
-    if [[ -L "$c" ]]; then
-      (( ++CHAIN_HOPS <= 40 )) || { CHAIN_WHY="more than 40 symlinks on the path"; return 1; }
-      t="$(readlink -- "$c" 2>/dev/null)" && [[ -n "$t" ]] || { CHAIN_WHY="cannot read the symlink ${c:0:200}"; return 1; }
-      [[ "$t" == /* ]] || t="$(dirname -- "$c")/$t"
-      chain_walk "$t${p#"$c"}" || return 1
-    fi
-    [[ "$c" == / ]] && break
-    c="$(dirname -- "$c")"
   done
+}
+chain_own() {  # <path> -> 0 when the entry itself (not followed) is owned by root or the watcher's uid
+  local o
+  o="$(stat -c %u -- "$1" 2>/dev/null)" || { CHAIN_WHY="cannot stat ${1:0:200}"; return 1; }
+  [[ "$o" == 0 || "$o" == "$(id -u)" ]] || { CHAIN_WHY="${1:0:200} is not owned by root or $(id -un)"; return 1; }
+}
+chain_dir() {  # <dir> -> 0 when it is a real directory with no group or other write bit, or sticky
+  local m
+  [[ -d "$1" && ! -L "$1" ]] || { CHAIN_WHY="${1:0:200} is not a directory"; return 1; }
+  m="$(stat -c %a -- "$1" 2>/dev/null)" && [[ "$m" =~ ^[0-7]{3,4}$ ]] || { CHAIN_WHY="cannot read the mode of ${1:0:200}"; return 1; }
+  (( (8#$m & 8#022) == 0 || (8#$m & 8#1000) != 0 )) || { CHAIN_WHY="the directory ${1:0:200} above it is group/other-writable"; return 1; }
 }
 probe_reason() {  # <output> <nonce> <every path passed to the probe...> -> a fixed reason text
   local o="$1" n="$2" code p q; shift 2
@@ -426,6 +434,8 @@ reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the r
     [[ "$(stat -L -c %u -- "$f" 2>/dev/null)" == "$(id -u)" && -z "$(find -L "$f" -maxdepth 0 -perm /022 2>/dev/null)" ]] \
       || { APP_WHY="$f is not owned by $(id -un) or is group/other-writable"; return 1; }
   done
+  # Codex PR310-r3-2: the runner must be something the watcher can run: an executable regular file (after links).
+  [[ -f "$RUNNER" && -x "$RUNNER" ]] || { APP_WHY="the runner $RUNNER is not an executable regular file"; return 1; }
   for f in "$DIR" "$ISOLATE" "$SELF" "$RUNNER"; do
     chain_safe "$f" || { APP_WHY="the reviewer could replace $f: $CHAIN_WHY"; return 1; }
   done
