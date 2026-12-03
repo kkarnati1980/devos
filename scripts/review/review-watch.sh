@@ -183,9 +183,11 @@ gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an erro
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
   code="$(curl "${args[@]}" "$API$path")" || { log "curl failed: $method $path"; return 3; }
-  # Rule 21 (part a0b-2): 2 = GitHub refused the request with a 4xx (nothing was stored); 3 = no answer (curl failed or
-  # timed out: the request may still be in flight); 1 = any other answer that is not 2xx (a 5xx, or code 000).
-  [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; [[ "$code" =~ ^4[0-9][0-9]$ ]] && return 2; return 1; }
+  # Rule 21 (part a0b-2): 2 = GitHub refused the request with a 4xx (nothing was stored); 3 = no answer from GitHub (curl
+  # failed or timed out, or a gateway 502/504: the request may still be in flight); 1 = any other non-2xx answer.
+  # Codex PR319-r2-1: a 502 or 504 is a gateway that got no answer from GitHub itself, so the request may still finish.
+  [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; [[ "$code" =~ ^4[0-9][0-9]$ ]] && return 2
+    [[ "$code" == 502 || "$code" == 504 ]] && return 3; return 1; }
   cat "$TMP/resp"
 }
 redact() { sed -E 's/(sk-[A-Za-z0-9_*.-]{6})[A-Za-z0-9_*.-]*/\1[redacted]/g; s/(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/\1[redacted]/g'; }
@@ -572,7 +574,8 @@ hb_put() {  # <seq> <settled|pending> <time> -> 0 only when heartbeat.state now 
   rm -f -- "${t:-}"; return 1
 }
 hb_main() {  # -> HB_MAIN = the head of main
-  HB_MAIN="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
+  # Codex PR319-r2-3 (rule 20): the answer must be exactly one JSON object with a string sha.
+  HB_MAIN="$(gh_api GET "/repos/$REPO/commits/main" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].sha | type) == "string" then .[0].sha else empty end')" || { log "heartbeat: cannot read main"; return 1; }
   [[ "$HB_MAIN" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
 }
 hb_landed() {  # <seq> -> 0 post #<seq> is main's newest codex-review-watch status; 1 it is not; 3 the read failed
@@ -616,7 +619,12 @@ heartbeat() {
     fi
     # Codex PR319-r1-1: a post whose request may still be in flight (no answer yet) is not proved absent by a read;
     # its record's time is the end of that window, so it is retried only once the window has passed.
-    if (( t > now && t - now <= grace )); then
+    if (( t > now )); then
+      # Codex PR319-r2-2: a window more than one grace ahead means the clock stepped back. The post may be at most one
+      # grace old in real time, so a fresh window from the current clock still covers it; the wait stays bounded.
+      if (( t - now > grace )); then
+        hb_put "$seq" pending "$((now + grace))" || log "heartbeat: cannot shorten the in-flight window after a clock step"
+      fi
       log "heartbeat: post #$seq not on main ${HB_MAIN:0:7} yet and may still be in flight; will check again"; return 1
     fi
     log "heartbeat: post #$seq did not land on main ${HB_MAIN:0:7}; retrying"   # AT16: retried now
@@ -642,7 +650,7 @@ heartbeat() {
     log "heartbeat: post failed; will retry"; return 1
   elif (( prc == 3 )); then   # no answer: GitHub may still store it; the next read after the window settles it
     log "heartbeat: post failed; will retry on the next tick if it did not land"; return 1
-  elif (( prc != 0 )); then   # a 5xx: answered, so nothing is in flight; GitHub may have stored it, so the next tick reads
+  elif (( prc != 0 )); then   # GitHub itself answered (a 500 or 503): nothing is in flight; it may have stored it, so read
     hb_put "$((seq + 1))" pending "$now" || true   # a failed write keeps the longer window: later, never sooner
     log "heartbeat: post failed; will retry on the next tick if it did not land"; return 1
   fi
