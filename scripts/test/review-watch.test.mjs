@@ -41,7 +41,13 @@ before(async () => {
         // Codex PR314-r3-1: paged like GitHub (per_page at most 100, default 30), newest first
         const per = Math.min(Number(url.searchParams.get("per_page") || 30), 100), pg = Number(url.searchParams.get("page") || 1);
         M.statusPages = (M.statusPages || 0) + 1;
-        const all = [...newest.values()].reverse();
+        let all = [...newest.values()].reverse();
+        if (M.badEntry) {  // Codex PR316-r1-1: the right count, but a malformed entry in the heartbeat's slot
+          const at = all.findIndex((x) => x.context === "codex-review-watch");
+          if (M.badEntry === "empty") all[at] = {};
+          else if (M.badEntry === "numeric context") all[at] = { ...all[at], context: 5 };
+          else all = [...all, { ...all[at], description: "x" }];  // "duplicate context"
+        }
         if (M.shortStatusPage && pg > 1) return send(200, { sha: cs[1], total_count: all.length, statuses: [] });  // rule 20: a short page
         return send(200, { sha: cs[1], total_count: all.length, statuses: all.slice((pg - 1) * per, pg * per) });
       }
@@ -371,7 +377,7 @@ test("HB9 (rule 19, after Codex PR313-r1..r5, PR314-r1): an attempt whose outcom
   }
   // Rule 20 (Codex PR314-r5-1): the earlier post landed, but the lookup answers 2xx with the list missing, null or not
   // an array. That is a failed read: nothing is posted, the mark stays, and the next good read settles it.
-  for (const shape of ["missing", "null", "object", "short page"]) {
+  for (const shape of ["missing", "null", "object", "short page", "empty", "numeric context", "duplicate context"]) {
     reset(); clear();
     fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
     fs.writeFileSync(LAST(), `${now() - 7200}\n`);
@@ -382,13 +388,14 @@ test("HB9 (rule 19, after Codex PR313-r1..r5, PR314-r1): an attempt whose outcom
       M.statuses.unshift(M.statuses.pop());
       for (let i = 0; i < 150; i++) M.statuses.push({ sha: MAIN, state: "success", context: `ctx-${i}`, description: "x" });
       M.shortStatusPage = true;
-    } else M.statusesShape = shape;
+    } else if (["empty", "numeric context", "duplicate context"].includes(shape)) M.badEntry = shape;
+    else M.statusesShape = shape;
     const r = await tick();
     assert.equal(r.code, 0, r.out);
     assert.equal(beats().length, 1, `${shape}: no second post on an unproved read`);
     assert.match(r.out, /heartbeat: cannot check whether the earlier post landed; will retry/, shape);
     assert.ok(fs.existsSync(FLY()), `${shape}: the attempt mark stays`);
-    M.statusesShape = null; M.shortStatusPage = false;
+    M.statusesShape = null; M.shortStatusPage = false; M.badEntry = null;
     const r2 = await tick();
     assert.equal(r2.code, 0, r2.out);
     assert.equal(beats().length, 1, `${shape}: a good read finds the post, so it is recorded, not posted again`);

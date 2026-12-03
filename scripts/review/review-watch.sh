@@ -401,11 +401,13 @@ heartbeat() {
       # Rule 20 (pre-review of the PR314-r5 fix): a short page proves nothing either, so the list read must hold exactly
       # the combined status's total_count of contexts (read first); any difference, or a total that is not a whole
       # number, counts as a failed read and nothing is posted.
+      # Codex PR316-r1-1: every entry must be an object with a string context and a string (or null) description, one
+      # per context; a malformed entry could fill the stored heartbeat's slot, so any such entry is a failed read too.
       local total=""
       total="$(gh_api GET "/repos/$REPO/commits/$main/status?per_page=1" | jq -r 'if (.total_count | type) == "number" then .total_count else empty end')" \
         && [[ "$total" =~ ^(0|[1-9][0-9]{0,5})$ ]] || { log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; }
       found="$(gh_all "/repos/$REPO/commits/$main/status?x=1" statuses \
-        | jq -r --arg p "alive at $iso," --argjson total "$total" 'if length >= 3000 then "cap" elif length != $total then "short" else [.[] | select(.context == "codex-review-watch" and ((.description // "") | startswith($p)))] | length end')" \
+        | jq -r --arg p "alive at $iso," --argjson total "$total" 'if length >= 3000 then "cap" elif length != $total then "short" elif (all(.[]; type == "object" and (.context | type) == "string" and ((.description | type) == "string" or .description == null)) and ((map(.context) | unique | length) == length) | not) then "bad" else [.[] | select(.context == "codex-review-watch" and ((.description // "") | startswith($p)))] | length end')" \
         && [[ "$found" =~ ^[0-9]+$ ]] || { log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; }
       if (( found > 0 )); then
         last=$(( att <= now ? att : now ))   # a mark ahead of the clock counts as posted now, never in the future
