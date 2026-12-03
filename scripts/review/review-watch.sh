@@ -192,8 +192,10 @@ ENVS="$TMP/env"
 envval() { sed -n "s/^$1=//p" "$ENVS" | head -n1 | tr -d '\r\n'; }   # read by name; never sourced, never printed
 APP_ID="$(envval GITHUB_APP_ID)"; APP_KEY="$(envval GITHUB_APP_KEY)"; APP_INST="$(envval GITHUB_APP_INSTALLATION_ID)"
 # Rule 1: App mode is on when the env file has ANY GITHUB_APP_* line, set or empty. grep: 0 = found, 1 = none;
-# anything else is a read error and stops the tick (never "no App lines").
-APP_MODE=0; APP_RC=0; grep -q -E '^GITHUB_APP_' "$ENVS" || APP_RC=$?
+# anything else is a read error and stops the tick (never "no App lines"). a1 pre-review L3: the name may appear anywhere
+# on the line (leading blanks, `export `, a BOM, a comment), so a mistyped App line fails closed (App mode, not ready:
+# envval reads only plain NAME= lines) and never leaves the watcher doing PR work with the personal token.
+APP_MODE=0; APP_RC=0; grep -q -F 'GITHUB_APP_' "$ENVS" || APP_RC=$?
 case "$APP_RC" in 0) APP_MODE=1 ;; 1) ;; *) die "cannot read the App settings in $ENVF; no status posted this tick" ;; esac
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error
   local method="$1" path="$2" body="${3:-}" code
@@ -392,7 +394,7 @@ rec_live() {  # file -> 0 while the expiry it records is in the future, or it ex
 # part (b) (DEVOS-279) installs, `review-isolated <app-key> <env-file> <tick-dir> -- <command...>`, which runs the
 # command as an unprivileged user with no capabilities and no_new_privs. The watcher does not trust the launcher: a
 # probe run through it must show (1) a non-root uid that owns none of the protected paths; (2) empty inheritable,
-# permitted, effective and ambient capability sets and NoNewPrivs 1; (3) no read of the key, the env file, any $DIR/github-app-*.pem, or the same through /proc/*/root,
+# permitted, effective and ambient capability sets and NoNewPrivs 1; (3) no read of the key, the env file, any $DIR/github-app-*.pem, or the key and the env file through /proc/$PPID/root (the key also through /proc/1/root),
 # and no listing of the tick dir; (4) no write to the launcher, its directory, $DIR, this script, the runner or
 # $DIR/verdict.schema.json (the schema the runner gives Codex; Codex PR307-r2), which it must not own either.
 ISOLATE="$DIR/bin/review-isolated"
@@ -654,9 +656,9 @@ heartbeat() {
     main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
     [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
   fi
-  local d; d="alive at $(date -u -d "@$now" +%FT%TZ), $count open PRs, $waiting waiting for green CI"
-  (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
-  [[ -z "${HB_NOTE:-}" ]] || d="$d, $HB_NOTE"   # v1.7.0: an App-mode tick says it did no PR work
+  local d; d="alive at $(date -u -d "@$now" +%FT%TZ), $count open PRs"
+  if [[ -n "${HB_NOTE:-}" ]]; then d="$d, $HB_NOTE"   # v1.7.0: an App-mode tick did no PR work, so it never claims a CI count (a1 pre-review L1)
+  else d="$d, $waiting waiting for green CI"; (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"; fi
   jq -n --arg d "$d" \
     '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
   hb_put "$now" heartbeat.attempt || { log "heartbeat: cannot record state; not posting"; return 1; }
