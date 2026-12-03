@@ -378,9 +378,9 @@ test("AT18: the main loop checks trust before draft, publication, stored-verdict
 // behind never holds the lock and never blocks the next tick.
 test("AT17: a runner child left running does not hold the tick lock, so the next tick runs", async () => {
   reset(); M.green = true;
-  const sha = (c) => c.repeat(40);
+  const sha = (c) => c.repeat(20);  // two-character pattern: no other test uses these heads
   const pr = (n, c) => ({ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: sha(c), repo: { full_name: "kkarnati1980/devos" } }, body: `Review-Contract: docs/modules/M${n}.md` });
-  M.prs = [pr(41, "6"), pr(42, "7")];
+  M.prs = [pr(61, "4e"), pr(62, "5d")];  // PR numbers no other test uses
   fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
   const log = path.join(dir, "fd8-runner.log"), pidf = path.join(dir, "fd8-child.pid");
   const runner = path.join(dir, "fd8-runner.sh");
