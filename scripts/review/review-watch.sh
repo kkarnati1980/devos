@@ -533,7 +533,9 @@ done
 HB_DESC_RE='^alive at [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z, [0-9]+ open PRs, [0-9]+ waiting for green CI(, [0-9]+ CI unreadable [(]token[)])?$'
 HB_ISO_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
 hb_main() {  # -> HB_MAIN = the head of main; the answer must be exactly one JSON object with a 40-hex sha (rule 20)
-  HB_MAIN="$(gh_api GET "/repos/$REPO/commits/main" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].sha | type) == "string" then .[0].sha else empty end')" || { log "heartbeat: cannot read main"; return 1; }
+  # PR320-r1-1 applied here too: the sha is checked inside jq (exactly 40 characters), since $(...) strips a final newline.
+  HB_MAIN="$(gh_api GET "/repos/$REPO/commits/main" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].sha | type) == "string"
+      and (.[0].sha | length) == 40 and (.[0].sha | test("^[0-9a-f]+$")) then .[0].sha else empty end')" || { log "heartbeat: cannot read main"; return 1; }
   [[ "$HB_MAIN" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
 }
 hb_gh_now() {  # -> HB_NOW = epoch seconds from the Date header of GitHub's last answer (its final header block only)
@@ -549,14 +551,16 @@ hb_newest() {  # -> HB_LAST = created_at (epoch) of main's newest codex-review-w
   # Rule 20: the combined status holds the newest status of each context, so no number of other statuses can hide
   # ours. The list must hold exactly its total_count of contexts (read first, one JSON object), every entry an object
   # with a string context, one per context, and ours with a one-line description of HB_DESC_RE's shape and a
-  # created_at in ISO form. A list at gh_all's 30-page cap may be cut short and proves nothing.
+  # created_at in ISO form: exactly 20 characters and no control character, because jq's $ also matches before a
+  # final newline and $(...) strips it (Codex PR320-r1-1). A list at gh_all's 30-page cap may be cut short and proves nothing.
   total="$(gh_api GET "/repos/$REPO/commits/$HB_MAIN/status?per_page=1" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].total_count | type) == "number" then .[0].total_count else empty end')" \
     && [[ "$total" =~ ^(0|[1-9][0-9]{0,5})$ ]] || return 3
   got="$(gh_all "/repos/$REPO/commits/$HB_MAIN/status?x=1" statuses \
     | jq -r --arg re "$HB_DESC_RE" --arg iso "$HB_ISO_RE" --argjson total "$total" 'if length >= 3000 then "cap" elif length != $total then "short"
         elif (all(.[]; type == "object" and (.context | type) == "string"
               and (if .context == "codex-review-watch" then ((.description | type) == "string" and (.description | test($re))
-                     and (.description | test("[[:cntrl:]]") | not) and (.created_at | type) == "string" and (.created_at | test($iso)))
+                     and (.description | test("[[:cntrl:]]") | not) and (.created_at | type) == "string" and (.created_at | length) == 20
+                     and (.created_at | test("[[:cntrl:]]") | not) and (.created_at | test($iso)))
                    else true end))
               and ((map(.context) | unique | length) == length) | not) then "bad"
         else ([.[] | select(.context == "codex-review-watch") | .created_at] | first // "none") end')" || return 3

@@ -35,7 +35,7 @@ before(async () => {
       const p = url.pathname;
       if (p === "/repos/kkarnati1980/devos/pulls") return send(200, M.prs);
       if (p === "/repos/kkarnati1980/devos/commits/main" && M.hangMain) return; // never answers
-      if (p === "/repos/kkarnati1980/devos/commits/main") return M.failMain ? send(502, {}) : send(200, { sha: MAIN });
+      if (p === "/repos/kkarnati1980/devos/commits/main") return M.failMain ? send(502, {}) : send(200, { sha: M.mainSha ?? MAIN });
       if (p === "/repos/kkarnati1980/devos/actions/runs") {
         if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { workflow_runs: [{ workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
         if (M.runs) return send(200, { workflow_runs: M.runs });
@@ -269,6 +269,8 @@ test("HB10 (rule 20/23) an unprovable read posts nothing: bad total, short or ma
     ["entry not an object", { totalBody: { total_count: 1 }, combinedBody: ok(["x"]) }],
     ["ours without created_at", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ created_at: null })]) }],
     ["ours with a non-ISO created_at", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ created_at: "yesterday" })]) }],
+    ["ours with a created_at ending in a newline (PR320-r1-1)", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ created_at: "2026-12-01T00:00:00Z\n" })]) }],
+    ["ours with a created_at holding a control character", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ created_at: "2026-12-01T00:00:00Z\r" })]) }],
     ["ours with another description", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ description: "alive" })]) }],
     ["ours with a two-line description", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ description: "alive at 2026-12-01T00:00:00Z, 0 open PRs, 0 waiting for green CI\nx" })]) }],
     ["a context twice", { totalBody: { total_count: 2 }, combinedBody: ok([ours({}), ours({})]) }],
@@ -282,6 +284,10 @@ test("HB10 (rule 20/23) an unprovable read posts nothing: bad total, short or ma
     assert.equal(M.statuses.length, 0, `${label}: nothing posted`);
     assert.match(r.out, /not posting/, label);
   }
+  reset(); clear(); M.clock = T0; M.mainSha = MAIN + "\n";   // PR320-r1-1 applied to main's sha
+  const rm = await tick();
+  assert.match(rm.out, /heartbeat: (cannot read main|bad main sha)/);
+  assert.equal(M.statuses.length, 0, "a main sha ending in a newline is not proved");
   reset(); clear(); M.clock = T0;
   M.totalBody = { total_count: 0 }; M.combinedBody = ok([]);
   await tick();
