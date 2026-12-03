@@ -520,6 +520,33 @@ test("AT18: the main loop checks trust before draft, publication, stored-verdict
   assert.match(src, /external PR, not reviewed/);
 });
 
+// a0 pre-review low 1 (rule 11(3)): the runner is started with the tick lock (fd 8) closed, so a child it leaves
+// behind never holds the lock and never blocks the next tick.
+test("AT17: a runner child left running does not hold the tick lock, so the next tick runs", async () => {
+  reset(); M.green = true;
+  const sha = (c) => c.repeat(40);
+  const pr = (n, c) => ({ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: sha(c), repo: { full_name: "kkarnati1980/devos" } }, body: `Review-Contract: docs/modules/M${n}.md` });
+  M.prs = [pr(41, "6"), pr(42, "7")];
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const log = path.join(dir, "fd8-runner.log"), pidf = path.join(dir, "fd8-child.pid");
+  const runner = path.join(dir, "fd8-runner.sh");
+  // The child would inherit fd 8 if the watcher passed it on; it outlives the runner by far.
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$2" >> "${log}"\n( exec sleep 60 ) </dev/null >/dev/null 2>&1 &\necho $! > "${pidf}"\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  try {
+    const r1 = await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(r1.code, 0, r1.out);
+    const pid = Number(fs.readFileSync(pidf, "utf8").trim());
+    assert.ok(pid > 0 && fs.existsSync(`/proc/${pid}`), "the runner's child is still running");
+    assert.ok(!fs.readdirSync(`/proc/${pid}/fd`).includes("8"), "the child does not hold fd 8");
+    const r2 = await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(r2.code, 0, r2.out);
+    assert.doesNotMatch(r2.out, /previous tick still running/, "the next tick is not blocked");
+    assert.equal(fs.readFileSync(log, "utf8").trim().split("\n").length, 2, "the next tick reviews the next head");
+  } finally {
+    try { process.kill(Number(fs.readFileSync(pidf, "utf8").trim())); } catch {}
+  }
+});
+
 // DEVOS-116 (review-watch v1.4.0, AT19): the longest-waiting green head is reviewed first, not the newest PR.
 test("AT19: with three green waiting heads, the one green longest is reviewed first, then the next", async () => {
   reset();
