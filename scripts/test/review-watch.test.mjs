@@ -37,7 +37,10 @@ before(async () => {
         if (M.failStatusesGet) return send(502, {});
         const newest = new Map();
         for (const x of M.statuses.filter((y) => y.sha === cs[1])) newest.set(x.context, x);
-        return send(200, { sha: cs[1], statuses: [...newest.values()].reverse() });
+        // Codex PR314-r3-1: paged like GitHub (per_page at most 100, default 30), newest first
+        const per = Math.min(Number(url.searchParams.get("per_page") || 30), 100), pg = Number(url.searchParams.get("page") || 1);
+        M.statusPages = (M.statusPages || 0) + 1;
+        return send(200, { sha: cs[1], statuses: [...newest.values()].reverse().slice((pg - 1) * per, pg * per) });
       }
       if (p === "/repos/kkarnati1980/devos/actions/runs") {
         if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { workflow_runs: [{ workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
@@ -378,6 +381,7 @@ test("HB9 (rule 19, after Codex PR313-r1..r5, PR314-r1): an attempt whose outcom
   for (let i = 0; i < 150; i++) M.statuses.push({ sha: MAIN, state: "success", context: `ci-${i}`, description: "x" });
   { const r = await tick(); assert.match(r.out, /had landed; recorded/); }
   assert.equal(M.beatTries, 1, "150 newer statuses of other contexts never hide the stored heartbeat");
+  assert.ok(M.statusPages >= 2, "the stored heartbeat was on page 2 and every page was read (PR314-r3-1)");
   // A failed check is a failed read: nothing is posted, and the next tick checks again.
   reset(); clear(); M.gatewayStatus = true;
   await tick(); M.gatewayStatus = false; M.failStatusesGet = true;

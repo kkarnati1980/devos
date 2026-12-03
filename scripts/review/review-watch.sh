@@ -391,8 +391,10 @@ heartbeat() {
       # Codex PR314-r2-1: the combined status holds the newest status of each context, so no number of other
       # statuses can hide ours. Only this watcher posts codex-review-watch, and it posts again only after T is
       # settled, so the newest codex-review-watch on main is T's exactly when T landed.
-      found="$(gh_api GET "/repos/$REPO/commits/$main/status?per_page=100" \
-        | jq -r --arg p "alive at $iso," '[.statuses[] | select(.context == "codex-review-watch" and ((.description // "") | startswith($p)))] | length')" \
+      # Codex PR314-r3-1: every page is read (gh_all). A list that reaches gh_all's 30-page cap may be cut short, so
+      # it proves nothing: it counts as a failed read, and nothing is posted.
+      found="$(gh_all "/repos/$REPO/commits/$main/status?x=1" statuses \
+        | jq -r --arg p "alive at $iso," 'if length >= 3000 then "cap" else [.[] | select(.context == "codex-review-watch" and ((.description // "") | startswith($p)))] | length end')" \
         && [[ "$found" =~ ^[0-9]+$ ]] || { log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; }
       if (( found > 0 )); then
         last="$att"
