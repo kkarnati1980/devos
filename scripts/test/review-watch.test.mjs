@@ -180,7 +180,7 @@ test("AT14: gh_all never passes page data as a jq argument", () => {
   assert.doesNotMatch(src, /--argjson|--arg /);
 });
 
- 
+
 // Rule 20 (Codex PR314-r5-1): a 2xx page whose list is missing, null or not an array is a failed read, for every caller.
 const RULE20_HARNESS = (body) => `set -euo pipefail
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
