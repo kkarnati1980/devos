@@ -257,7 +257,7 @@ Run the existing Codex review automatically on every new PR head, so a review no
 ## Pass rule
 - **Part a0 (DEVOS-282, v1.7.0, tick hardening only):** `node --test --test-concurrency=1 scripts/test/review-watch.test.mjs` exits 0 on the merged SHA, 24/24 (HB1–HB3 unchanged, AT17 in token mode, and the AT23 temp-base, state-dir and lock cases included); `bash -n scripts/review/review-watch.sh` exits 0. The heartbeat is v1.6.0's, unchanged. a0 and a1 share v1.7.0: a1 completes it (the App-mode gate), and a1's line below then replaces this one.
 - **Part a0b (DEVOS-283, heartbeat, its own PR on top of a0):** the same command exits 0 on the merged SHA with HB4–HB10 (rule 19) and the rule 20 `gh_all` cases (a page whose list field is missing, null or not an array is a failed read) included; `bash -n scripts/review/review-watch.sh` exits 0.
-- **Part a0b, count (added with a0b; adds to the line above):** that run is 32/32, and HB9 includes the PR316-r1 malformed-entry cases.
+- **Part a0b, count (added with a0b; adds to the line above):** `node --test --test-concurrency=1 scripts/test/review-watch.test.mjs` reports 32/32 on the merged SHA, HB9 including the PR316-r1 malformed-entry cases.
 - **Part a1 (DEVOS-280):** `node --test --test-concurrency=1 scripts/test/review-watch.test.mjs` exits 0 on the merged SHA, at least 33/33 (every AT23 a1 test, the rule 15 cases, the PR310-r1-2 AT17 test, the a0 tests included, and HB4–HB10 once part a0b, DEVOS-283, has merged); `bash -n scripts/review/review-watch.sh` exits 0.
 - `node --test --test-concurrency=1 scripts/test/review-watch.test.mjs` exits 0 on the merged SHA (AT14–AT21, HB1–HB3).
 - The same command's two AT22 tests pass on the merged SHA (DEVOS-195), 18/18 tests in the file.
