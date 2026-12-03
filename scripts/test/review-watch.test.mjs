@@ -617,7 +617,8 @@ function appDir(extra = "", { launcher = "isolating" } = {}) {
     fs.mkdirSync(path.join(d, "bin"), { mode: 0o755 });
     const stubs = { leaky: `#!/usr/bin/env bash\nshift 4\nexec "$@"\n`, "exit-0": `#!/usr/bin/env bash\nexit 0\n`,
       "says-ok": `#!/usr/bin/env bash\necho isolated-ok\n`, "replays-ok": `#!/usr/bin/env bash\necho "isolated-ok 0123456789abcdef0123456789abcdef"\n`,
-      hangs: `#!/usr/bin/env bash\nexec sleep 30\n`, "leaves-child": `#!/usr/bin/env bash\nsetsid sleep 30 &\nexit 0\n` };
+      hangs: `#!/usr/bin/env bash\nexec sleep 30\n`, noisy: `#!/usr/bin/env bash\necho "SECRET-NOISE $(head -c 40 "$1")"\nexit 1\n`,
+      "forged-path": `#!/usr/bin/env bash\nshift 4; n="$3"; echo "isolated-no $n readable /etc/SECRET-NOISE"; exit 1\n`, "leaves-child": `#!/usr/bin/env bash\nsetsid sleep 30 &\nexit 0\n` };
     // "inh-cap" leaves one inheritable capability (permitted and effective stay empty); "amb-cap" one ambient capability.
     const caps = { "inh-cap": "--inh-caps=+net_bind_service --bounding-set=-all,+net_bind_service",
       "amb-cap": "--inh-caps=+net_bind_service --ambient-caps=+net_bind_service --bounding-set=-all,+net_bind_service" }[launcher] || "--inh-caps=-all --bounding-set=-all";
@@ -725,6 +726,9 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "symlink under bin (named by the type check)": { prep: ({ d }) => { fs.symlinkSync("/etc/hostname", path.join(d, "bin", "link")); }, want: /not ready: .*bin\/link under .* is not a regular file or directory/ },
     "launcher hangs (PR307-r4-2)": { launcher: "hangs", env: { REVIEW_PROBE_SECONDS: "2" }, want: /not ready: the reviewer isolation probe timed out after 2s/ },
     "launcher leaves a child holding stdout (r4 pre-review)": { launcher: "leaves-child", env: { REVIEW_PROBE_SECONDS: "2" }, maxMs: 15000, want: /not ready: the reviewer isolation probe did not report success/ },
+    "launcher prints its own text and fails (PR307-r5-2)": { launcher: "noisy", want: /not ready: the reviewer isolation probe failed \(unrecognised output\)/, absent: /SECRET-NOISE|BEGIN RSA/ },
+    "launcher forges a path the watcher never passed (PR307-r5-2)": { launcher: "forged-path", want: /not ready: the reviewer isolation probe failed \(unrecognised output\)/, absent: /SECRET-NOISE/ },
+    "FIFO heartbeat state (PR307-r5-1)": { prep: ({ d }) => { execFileSync("mkfifo", ["-m", "600", path.join(d, "watch", "heartbeat.last")]); }, maxMs: 15000, want: /not ready: .*heartbeat\.last under .* is not a regular file or directory/ },
     "stray readable key": { prep: ({ d, key }) => { const s = path.join(d, "github-app-1.pem"); fs.copyFileSync(key, s); fs.chmodSync(s, 0o644); }, want: /probe failed \(readable: .*github-app-1\.pem\)/ },
   };
   for (const [label, c] of Object.entries(cases)) {
@@ -741,9 +745,16 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
       if (c.maxMs) assert.ok(Date.now() - t0 < c.maxMs, `${label}: the tick is not stalled (${Date.now() - t0} ms)`);
       assertNoPrWork(r, label, t.ran);
       assert.match(r.out, c.want, `${label}: ${r.out}`);
+      if (c.absent) assert.doesNotMatch(r.out, c.absent, `${label}: launcher output is never logged`);
       assert.match(r.out, /no PR work this tick/, label);
       assert.equal(beats().length, 1, `${label}: the heartbeat still posts`);
       assert.ok(!fs.existsSync(path.join(t.d, "watch", `${a}.pr`)), `${label}: no round used`);
+      if (c.maxMs) {  // the next tick is not blocked either: nothing the launcher left behind holds the tick lock
+        fs.rmSync(path.join(t.d, "watch", "heartbeat.last"), { force: true });
+        const r2 = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner, ...(c.env || {}) });
+        assert.doesNotMatch(r2.out, /still running/, `${label}: the next tick is not skipped`);
+        assert.equal(beats().length, 2, `${label}: the next tick posts its heartbeat`);
+      }
     } finally { fs.rmSync(t.d, { recursive: true, force: true }); }
   }
 });

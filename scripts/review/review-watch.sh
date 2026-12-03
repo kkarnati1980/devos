@@ -304,20 +304,20 @@ ISOLATE="$DIR/bin/review-isolated"
 SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
 isolate_probe='nonce="$1" key="$2" envf="$3" tmp="$4" iso="$5" self="$6" dir="$7" runner="$8"; shift 8; me="$(id -u)"
 # "$@": every $DIR/github-app-*.pem and every file under $DIR/bin, listed by the watcher (the reviewer cannot list $DIR)
-no() { echo "$*"; exit 1; }
-[[ "$me" =~ ^[0-9]+$ && "$me" != 0 ]] || no "runs as root"
+no() { printf "isolated-no %s %s\n" "$nonce" "$*"; exit 1; }  # rule 11: a code from a closed set, then at most one path
+[[ "$me" =~ ^[0-9]+$ && "$me" != 0 ]] || no root
 # Codex PR307-r4-1: read the status of the probe shell itself ($$, no child process), and require every capability set it could
 # use or pass on (inheritable, permitted, effective, ambient) to be empty, not just the effective set of a grep.
 zero=0 nnp=""
 while read -r k v; do case "$k" in CapInh:|CapPrm:|CapEff:|CapAmb:) [[ "$v" =~ ^0+$ ]] && zero=$((zero + 1)) ;; NoNewPrivs:) nnp="$v" ;; esac; done < "/proc/$$/status"
-(( zero == 4 )) || no "has capabilities"
-[[ "$nnp" == 1 ]] || no "can gain privileges"
-for f in "$key" "$envf" "$tmp" "$dir" "$iso" "$self" "$runner" "$dir/verdict.schema.json" "$@"; do [[ "$(stat -c %u -- "$f" 2>/dev/null)" != "$me" ]] || no "owns $f"; done
+(( zero == 4 )) || no caps
+[[ "$nnp" == 1 ]] || no nnp
+for f in "$key" "$envf" "$tmp" "$dir" "$iso" "$self" "$runner" "$dir/verdict.schema.json" "$@"; do [[ "$(stat -c %u -- "$f" 2>/dev/null)" != "$me" ]] || no owns "$f"; done
 for f in "$key" "$envf" "/proc/$PPID/root$key" "/proc/$PPID/root$envf" "/proc/1/root$key" "$@"; do
-  [[ "$f" == "$dir/bin/"* || "$(head -c 64 -- "$f" 2>/dev/null | wc -c)" == 0 ]] || no "readable: $f"
+  [[ "$f" == "$dir/bin/"* || "$(head -c 64 -- "$f" 2>/dev/null | wc -c)" == 0 ]] || no readable "$f"
 done
-[[ -z "$(ls -A -- "$tmp" 2>/dev/null)" && -z "$(ls -A -- "/proc/$PPID/root$tmp" 2>/dev/null)" ]] || no "readable: $tmp"
-for f in "$iso" "${iso%/*}" "$dir" "$self" "$runner" "$dir/verdict.schema.json" "$@"; do [[ ! -w "$f" ]] || no "writable: $f"; done
+[[ -z "$(ls -A -- "$tmp" 2>/dev/null)" && -z "$(ls -A -- "/proc/$PPID/root$tmp" 2>/dev/null)" ]] || no readable "$tmp"
+for f in "$iso" "${iso%/*}" "$dir" "$self" "$runner" "$dir/verdict.schema.json" "$@"; do [[ ! -w "$f" ]] || no writable "$f"; done
 printf "isolated-ok %s\n" "$nonce"'
 APP_WHY=""; HB_NOTE=""   # tick variables; never inherited from the service environment
 app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says why not
@@ -329,6 +329,21 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
   [[ "$(readlink -f -- "$APP_KEY")" == "$APP_KEY" ]] || { APP_WHY="GITHUB_APP_KEY is not at its real path"; return 1; }
   [[ "$(stat -c '%u %a' -- "$APP_KEY" 2>/dev/null)" == "$(id -u) 600" ]] || { APP_WHY="the App key must be owned by $(id -un) with mode 600"; return 1; }
   [[ -z "$APP_INST" || "$APP_INST" =~ ^[1-9][0-9]{0,15}$ ]] || { APP_WHY="GITHUB_APP_INSTALLATION_ID is not a number"; return 1; }
+}
+# Rule 11 (design note after Codex PR307-r5): the watcher never logs or trusts bytes it does not control. A failed
+# probe's reason is rebuilt from a closed set of codes, and a path is shown only when it is one the watcher itself
+# passed to the probe (or that path under /proc/<pid>/root); anything else is "unrecognised output". Launcher output
+# is never printed.
+probe_reason() {  # <output> <nonce> <every path passed to the probe...> -> a fixed reason text
+  local o="$1" n="$2" code p q; shift 2
+  [[ "$o" =~ ^isolated-no\ $n\ (root|caps|nnp|owns|readable|writable)(\ (/[^[:cntrl:]]{0,300}))?$'\n'?$ ]] || { echo "unrecognised output"; return; }
+  code="${BASH_REMATCH[1]}"; p="${BASH_REMATCH[3]}"
+  case "$code" in root) echo "runs as root"; return ;; caps) echo "has capabilities"; return ;; nnp) echo "can gain privileges"; return ;; esac
+  q="$p"; [[ "$q" =~ ^/proc/[0-9]+/root(/.*)$ ]] && q="${BASH_REMATCH[1]}"
+  local ok=0 k
+  for k in "${ISOLATE%/*}" "$DIR/verdict.schema.json" "$@"; do [[ -n "$q" && "$q" == "$k" ]] && ok=1; done
+  (( ok )) || { echo "unrecognised output"; return; }
+  case "$code" in owns) echo "owns $p" ;; readable) echo "readable: $p" ;; writable) echo "writable: $p" ;; esac
 }
 reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the runner cannot reach the credentials
   local out f nonce extra=()
@@ -365,11 +380,12 @@ reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the r
   # substitution would wait for every process holding the pipe, so a launcher that leaves a child behind could stall
   # the tick past the timeout. The watcher waits only for `timeout`, then reads a bounded prefix.
   pout="$(mktemp "$TMP/probe.XXXXXX")" || { APP_WHY="cannot make a probe output file"; return 1; }
-  timeout -k 5 "$secs" "$ISOLATE" "$APP_KEY" "$ENVF" "$TMP" -- bash -c "$isolate_probe" probe "$nonce" "$APP_KEY" "$ENVF" "$TMP" "$ISOLATE" "$SELF" "$DIR" "$RUNNER" "${extra[@]}" \
-    >"$pout" 2>/dev/null </dev/null || rc=$?
+  local paths=("$APP_KEY" "$ENVF" "$TMP" "$ISOLATE" "$SELF" "$DIR" "$RUNNER" "${extra[@]}")
+  timeout -k 5 "$secs" "$ISOLATE" "$APP_KEY" "$ENVF" "$TMP" -- bash -c "$isolate_probe" probe "$nonce" "${paths[@]}" \
+    >"$pout" 2>/dev/null </dev/null 8>&- || rc=$?   # 8>&-: the tick lock never reaches the reviewer uid or its children
   out="$(head -c 512 -- "$pout")"; rm -f -- "$pout"
   (( rc != 124 && rc != 137 )) || { APP_WHY="the reviewer isolation probe timed out after ${secs}s"; return 1; }
-  (( rc == 0 )) || { APP_WHY="the reviewer isolation probe failed (${out:0:200})"; return 1; }
+  (( rc == 0 )) || { APP_WHY="the reviewer isolation probe failed ($(probe_reason "$out" "$nonce" "${paths[@]}"))"; return 1; }
   [[ "$out" == "isolated-ok $nonce" ]] || { APP_WHY="the reviewer isolation probe did not report success (no probe ran?)"; return 1; }
 }
 # Rule 10: the one place App-mode readiness is decided, once per tick, before any PR work. No call site checks an
@@ -385,7 +401,8 @@ heartbeat() {
   local every="${HEARTBEAT_SECONDS:-3600}" now last main
   [[ "$every" =~ ^(0|[1-9][0-9]*)$ ]] || every=3600
   now="$(date -u +%s)"
-  last="$(cat "$STATE/heartbeat.last" 2>/dev/null || echo 0)"
+  # Rule 11: a state file is read only if it is a regular file, and only a bounded prefix (never a blocking read).
+  last=0; [[ -f "$STATE/heartbeat.last" && ! -L "$STATE/heartbeat.last" ]] && last="$(head -c 32 -- "$STATE/heartbeat.last" 2>/dev/null)"
   [[ "$last" =~ ^(0|[1-9][0-9]*)$ ]] || last=0
   (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
   (( now - last >= every )) || return 0
@@ -398,7 +415,9 @@ heartbeat() {
   jq -n --arg d "$d" \
     '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
   gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null || { log "heartbeat: post failed; will retry"; return 1; }
-  echo "$now" > "$STATE/heartbeat.last" || { log "heartbeat: cannot write state"; return 1; }
+  # Rule 11: written to a fresh file and renamed into place, so a non-regular file there can never block the write.
+  local hbt; hbt="$(mktemp "$STATE/.heartbeat.XXXXXX")" && echo "$now" > "$hbt" && mv -fT -- "$hbt" "$STATE/heartbeat.last" \
+    || { rm -f -- "${hbt:-}"; log "heartbeat: cannot write state"; return 1; }
   log "heartbeat posted on main ${main:0:7}"
 }
 waiting=0           # PRs whose CI is not green yet (heartbeat)
@@ -506,7 +525,7 @@ review_one() {  # pr sha contract
   set_status "$sha" pending "Codex review $label running" || true
   local started=$SECONDS elapsed
   set +e
-  "$RUNNER" main "$sha" "$contract" "$label" > "$TMP/run.log" 2>&1; rc=$?
+  "$RUNNER" main "$sha" "$contract" "$label" > "$TMP/run.log" 2>&1 8>&-; rc=$?
   set -e
   elapsed=$(( SECONDS - started ))
   redact < "$TMP/run.log" > "$TMP/run.safe"
