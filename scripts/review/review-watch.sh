@@ -380,6 +380,8 @@ hb_get() {  # <name> -> HB_V = the epoch in $STATE/<name>, or 0 when absent or i
 # Codex PR316-r3-1 (rule 20): the one shape a codex-review-watch description may have. Only this watcher posts that
 # context, so a description of any other shape (empty, truncated, edited) proves nothing and counts as a failed read.
 # Plain ERE, read the same by bash [[ =~ ]] and jq test(); every post is checked against it before it is sent.
+# Codex PR316-r4-1: in jq (Oniguruma) ^ and $ also match at a line break, so the read also refuses any control
+# character: the description is then one line and the anchors hold for the whole string.
 HB_DESC_RE='^alive at [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z, [0-9]+ open PRs, [0-9]+ waiting for green CI(, [0-9]+ CI unreadable [(]token[)])?$'
 heartbeat() {
   local every="${HEARTBEAT_SECONDS:-3600}" now last att main iso
@@ -413,7 +415,7 @@ heartbeat() {
       total="$(gh_api GET "/repos/$REPO/commits/$main/status?per_page=1" | jq -r 'if (.total_count | type) == "number" then .total_count else empty end')" \
         && [[ "$total" =~ ^(0|[1-9][0-9]{0,5})$ ]] || { log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; }
       found="$(gh_all "/repos/$REPO/commits/$main/status?x=1" statuses \
-        | jq -r --arg p "alive at $iso," --arg re "$HB_DESC_RE" --argjson total "$total" 'if length >= 3000 then "cap" elif length != $total then "short" elif (all(.[]; type == "object" and has("context") and has("description") and (.context | type) == "string" and (if .context == "codex-review-watch" then ((.description | type) == "string" and (.description | test($re))) else ((.description | type) == "string" or .description == null) end)) and ((map(.context) | unique | length) == length) | not) then "bad" else [.[] | select(.context == "codex-review-watch" and ((.description // "") | startswith($p)))] | length end')" \
+        | jq -r --arg p "alive at $iso," --arg re "$HB_DESC_RE" --argjson total "$total" 'if length >= 3000 then "cap" elif length != $total then "short" elif (all(.[]; type == "object" and has("context") and has("description") and (.context | type) == "string" and (if .context == "codex-review-watch" then ((.description | type) == "string" and (.description | test($re)) and (.description | test("[[:cntrl:]]") | not)) else ((.description | type) == "string" or .description == null) end)) and ((map(.context) | unique | length) == length) | not) then "bad" else [.[] | select(.context == "codex-review-watch" and ((.description // "") | startswith($p)))] | length end')" \
         && [[ "$found" =~ ^[0-9]+$ ]] || { log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; }
       if (( found > 0 )); then
         last=$(( att <= now ? att : now ))   # a mark ahead of the clock counts as posted now, never in the future
