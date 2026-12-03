@@ -380,7 +380,7 @@ heartbeat() {
   hb_get heartbeat.last; last="$HB_V"
   hb_get heartbeat.attempt; att="$HB_V"
   (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
-  (( att <= now )) || att=0
+  # Codex PR314-r4-1: an attempt mark in the future (the clock stepped back) is still settled by the read below.
   if (( att > last )); then   # an attempt whose outcome is unknown: settle it with a read
     if [[ $DRY -eq 1 ]]; then log "WOULD check whether the heartbeat of $att landed"
     else
@@ -397,8 +397,8 @@ heartbeat() {
         | jq -r --arg p "alive at $iso," 'if length >= 3000 then "cap" else [.[] | select(.context == "codex-review-watch" and ((.description // "") | startswith($p)))] | length end')" \
         && [[ "$found" =~ ^[0-9]+$ ]] || { log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; }
       if (( found > 0 )); then
-        last="$att"
-        if hb_put "$att"; then
+        last=$(( att <= now ? att : now ))   # a mark ahead of the clock counts as posted now, never in the future
+        if hb_put "$last"; then
           rm -f -- "$STATE/heartbeat.attempt" 2>/dev/null || true   # a mark not newer than the record is ignored
           log "heartbeat: the post of $iso had landed; recorded"
         else

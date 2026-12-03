@@ -382,6 +382,17 @@ test("HB9 (rule 19, after Codex PR313-r1..r5, PR314-r1): an attempt whose outcom
   { const r = await tick(); assert.match(r.out, /had landed; recorded/); }
   assert.equal(M.beatTries, 1, "150 newer statuses of other contexts never hide the stored heartbeat");
   assert.ok(M.statusPages >= 2, "the stored heartbeat was on page 2 and every page was read (PR314-r3-1)");
+  // Codex PR314-r4-1: a stored post whose mark is ahead of the clock (the clock stepped back) is still found.
+  reset(); clear(); M.gatewayStatus = true;
+  await tick(); M.gatewayStatus = false;
+  { const t = Math.floor(Date.now() / 1000) + 5000; fs.writeFileSync(FLYMARK(), `${t}\n`);
+    const b = beats().at(-1); b.description = b.description.replace(/^alive at \S+,/, `alive at ${new Date(t * 1000).toISOString().replace(/\.\d{3}Z$/, "Z")},`);
+    fs.writeFileSync(LAST(), `${Math.floor(Date.now() / 1000) - 7200}\n`); }
+  { const r = await tick(); assert.match(r.out, /had landed; recorded/); }
+  assert.equal(M.beatTries, 1, "a future-dated stored post is found, not posted again");
+  assert.ok(Number(fs.readFileSync(LAST(), "utf8")) <= Math.floor(Date.now() / 1000), "and recorded no later than now");
+  await tick();
+  assert.equal(M.beatTries, 1, "and the interval holds");
   // A failed check is a failed read: nothing is posted, and the next tick checks again.
   reset(); clear(); M.gatewayStatus = true;
   await tick(); M.gatewayStatus = false; M.failStatusesGet = true;
