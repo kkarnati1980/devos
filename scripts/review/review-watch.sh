@@ -337,29 +337,41 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   else echo "failure Codex CHANGES_REQUESTED ($label)" > "$STATE/$sha.state"; fi
 }
 
-hb_put() {  # <epoch> -> 0 only when heartbeat.last now holds it (fresh file in $STATE, renamed into place)
-  local t=""
-  t="$(mktemp "$STATE/.heartbeat.XXXXXX" 2>/dev/null)" && echo "$1" > "$t" && mv -fT -- "$t" "$STATE/heartbeat.last" 2>/dev/null \
+hb_put() {  # <epoch> [name] -> 0 only when $STATE/<name> (default heartbeat.last) now holds it (fresh file, renamed)
+  local t="" f="$STATE/${2:-heartbeat.last}"
+  t="$(mktemp "$STATE/.heartbeat.XXXXXX" 2>/dev/null)" && echo "$1" > "$t" && mv -fT -- "$t" "$f" 2>/dev/null \
     && return 0
   rm -f -- "${t:-}"; return 1
 }
-# Heartbeat (v1.2.0): at most one per HEARTBEAT_SECONDS; a failure is logged and retried on the next tick.
-heartbeat() {
-  local every="${HEARTBEAT_SECONDS:-3600}" now last main
-  [[ "$every" =~ ^(0|[1-9][0-9]{0,10})$ ]] || every=3600   # pre-review: capped, never wraps
-  now="$(date -u +%s)"
+hb_get() {  # <name> -> HB_V = the epoch in $STATE/<name>, or 0 when absent or invalid; HB_HAD=1 when it was a file
   # Rule 11: a state file is read only if it is a regular file, and only a bounded prefix (never a blocking read).
   # Codex PR309-r2-2: at most 11 digits, so the value can never wrap in Bash's 64-bit arithmetic; anything else is 0.
-  local had=0; last=0
   # Codex PR312-r2-2: read with a sentinel and compare with the file's size, so a NUL or extra newline never passes;
   # at most one trailing newline (hb_put writes one) is allowed; anything else counts as 0.
-  local raw="" nl=$'\n'
-  if [[ -f "$STATE/heartbeat.last" && ! -L "$STATE/heartbeat.last" ]]; then
-    had=1; raw="$(head -c 32 -- "$STATE/heartbeat.last" 2>/dev/null && printf x)" || raw=""; raw="${raw%x}"
-    [[ "$(stat -c %s -- "$STATE/heartbeat.last" 2>/dev/null)" == "${#raw}" ]] && last="${raw%"$nl"}"
+  local f="$STATE/$1" raw="" nl=$'\n' v=0
+  HB_HAD=0
+  if [[ -f "$f" && ! -L "$f" ]]; then
+    HB_HAD=1; raw="$(head -c 32 -- "$f" 2>/dev/null && printf x)" || raw=""; raw="${raw%x}"
+    [[ "$(stat -c %s -- "$f" 2>/dev/null)" == "${#raw}" ]] && v="${raw%"$nl"}"
   fi
-  [[ "$last" =~ ^(0|[1-9][0-9]{0,10})$ ]] || last=0
+  [[ "$v" =~ ^(0|[1-9][0-9]{0,10})$ ]] || v=0
+  HB_V="$v"
+}
+# Heartbeat (v1.2.0): at most one per HEARTBEAT_SECONDS; a failure is logged and retried on the next tick.
+heartbeat() {
+  local every="${HEARTBEAT_SECONDS:-3600}" gap="${HEARTBEAT_RETRY_SECONDS:-600}" now last main had fly
+  [[ "$every" =~ ^(0|[1-9][0-9]{0,10})$ ]] || every=3600   # pre-review: capped, never wraps
+  [[ "$gap" =~ ^(0|[1-9][0-9]{0,10})$ ]] || gap=600
+  now="$(date -u +%s)"
+  hb_get heartbeat.last; last="$HB_V"; had="$HB_HAD"
+  hb_get heartbeat.inflight; fly="$HB_V"
   (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
+  # Codex PR313-r1-1 (rule 12): heartbeat.inflight holds the time of a post that was started but not confirmed. When
+  # it matches the record, the tick that wrote both was stopped before its post finished, so the record proves
+  # nothing: once HEARTBEAT_RETRY_SECONDS (default 600) have passed the heartbeat is due again. A record that cannot
+  # be confirmed (the inflight file cannot be removed) can therefore cause at most one post per retry gap, never one
+  # per tick.
+  if (( fly != 0 && fly == last && now - fly >= gap )); then last=0; fi
   (( now - last >= every )) || return 0
   if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
   main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
@@ -372,13 +384,17 @@ heartbeat() {
   # (fresh file, renamed; rule 11) before the POST, and if it cannot be put in place nothing is posted, whatever the
   # reason (a directory, an immutable file, a full disk). A failed POST rolls the record back so the next tick
   # retries; if even the roll-back fails, the next post waits for the interval. Either way a state that cannot be
-  # recorded can never turn the interval into one post per tick.
-  hb_put "$now" || { log "heartbeat: cannot record state; not posting"; return 1; }
+  # recorded can never turn the interval into one post per tick. PR313-r1-1: the inflight mark goes in first and is
+  # removed only once the post has succeeded or been rolled back.
+  hb_put "$now" heartbeat.inflight || { log "heartbeat: cannot record state; not posting"; return 1; }
+  hb_put "$now" || { rm -f -- "$STATE/heartbeat.inflight"; log "heartbeat: cannot record state; not posting"; return 1; }
   if ! gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null; then
     if (( had )); then hb_put "$last"; else rm -f -- "$STATE/heartbeat.last"; fi \
       || log "heartbeat: cannot roll back state; the next post waits for the interval"
+    rm -f -- "$STATE/heartbeat.inflight" || true
     log "heartbeat: post failed; will retry"; return 1
   fi
+  rm -f -- "$STATE/heartbeat.inflight" 2>/dev/null || log "heartbeat: cannot clear the inflight mark; the next post waits for the retry gap"
   log "heartbeat posted on main ${main:0:7}"
 }
 waiting=0           # PRs whose CI is not green yet (heartbeat)

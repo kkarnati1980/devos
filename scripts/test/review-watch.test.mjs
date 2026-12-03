@@ -280,6 +280,36 @@ const trust = (authors, prs) => {
   return execFileSync("bash", [f], { cwd: ROOT, encoding: "utf8", input: prs.join("\n") + "\n" }).trim().split("\n");
 };
 
+test("HB9 (Codex PR313-r1-1, rule 12): a tick stopped between the record and the post does not silence the heartbeat for the interval", async () => {
+  const FLY = () => path.join(dir, "watch", "heartbeat.inflight");
+  const now = () => Math.floor(Date.now() / 1000);
+  for (const [label, age, flyMatches, want] of [["stopped 700 s ago", 700, true, 1], ["stopped 100 s ago", 100, true, 0],
+    ["an inflight mark that is not the record's", 700, false, 0]]) {
+    reset(); clear(); fs.rmSync(FLY(), { force: true });
+    fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+    const t = now() - age;
+    fs.writeFileSync(LAST(), `${t}\n`); fs.writeFileSync(FLY(), `${flyMatches ? t : t - 5}\n`);
+    const r = await tick();
+    assert.equal(r.code, 0, r.out);
+    assert.equal(beats().length, want, label);
+    if (want) assert.ok(!fs.existsSync(FLY()), `${label}: a confirmed post clears the inflight mark`);
+  }
+  // A normal post leaves no inflight mark, and the interval then holds.
+  reset(); clear(); fs.rmSync(FLY(), { force: true });
+  await tick();
+  assert.equal(beats().length, 1);
+  assert.ok(!fs.existsSync(FLY()), "no inflight mark after a successful post");
+  await tick();
+  assert.equal(beats().length, 1, "the interval holds");
+  // A failed post clears the mark as well, so the next tick retries at once (AT16).
+  reset(); clear(); M.failStatus = true;
+  await tick();
+  assert.ok(!fs.existsSync(FLY()), "a failed post leaves no inflight mark");
+  M.failStatus = false;
+  await tick();
+  assert.equal(beats().length, 1, "the next tick retries");
+});
+
 test("AT18: only PRs whose head is in kkarnati1980/devos and whose author is allowed are trusted", () => {
   const got = trust(undefined, [
     pr("kkarnati1980", "kkarnati1980/devos"),       // own PR: reviewed
