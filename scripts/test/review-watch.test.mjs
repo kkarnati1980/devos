@@ -312,6 +312,25 @@ test("HB12 (pre-review 1) HEARTBEAT_SECONDS below 600 counts as 600; ours is fou
   }
 });
 
+test("HB13 (PR320-r3-1, pre-review nit 2) GitHub's time comes only from one unfolded Date in the final header block", () => {
+  const run = (hdr) => {
+    const h = `set -euo pipefail
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+printf '%b' "$1" > "$TMP/resp.hdr"
+eval "$(sed -n '/^hb_gh_now() {/,/^}/p' scripts/review/review-watch.sh)"
+if hb_gh_now; then echo "ok $HB_NOW"; else echo fail; fi
+`;
+    return execFileSync("bash", ["-c", h, "x", hdr], { cwd: ROOT }).toString().trim();
+  };
+  const D = "Fri, 04 Dec 2026 12:00:00 GMT", E = String(Date.UTC(2026, 11, 4, 12) / 1000);
+  assert.equal(run(`HTTP/2 200\\r\\ndate: ${D}\\r\\ncontent-type: x\\r\\n\\r\\n`), `ok ${E}`, "CRLF, lower-case name");
+  assert.equal(run(`HTTP/1.1 200 Connection established\\r\\nDate: Thu, 03 Dec 2026 00:00:00 GMT\\r\\n\\r\\nHTTP/2 200\\r\\nDate: ${D}\\r\\n\\r\\n`), `ok ${E}`, "a proxy block's Date is never used");
+  assert.equal(run(`HTTP/1.1 200 Connection established\\r\\nDate: ${D}\\r\\n\\r\\nHTTP/2 200\\r\\n\\r\\n`), "fail", "no Date in the final block");
+  assert.equal(run(`HTTP/2 200\\r\\nDate: ${D}\\r\\nDate: ${D}\\r\\n\\r\\n`), "fail", "two Dates");
+  assert.equal(run(`HTTP/1.1 200 OK\\r\\nDate: ${D}\\r\\n  extra\\r\\n\\r\\n`), "fail", "a folded Date field (PR320-r3-1)");
+  assert.equal(run(`HTTP/1.1 200 OK\\r\\nX-A: b\\r\\n\\tc\\r\\nDate: ${D}\\r\\n\\r\\n`), "fail", "any folded line in the final block");
+});
+
 test("HB11 (rule 23) the heartbeat POST's time limit is at most 60 s, whatever GH_TIMEOUT is", () => {
   const src = fs.readFileSync(WATCH, "utf8");
   const hb = src.slice(src.indexOf("\nheartbeat() {"), src.indexOf("\nheartbeat || true"));

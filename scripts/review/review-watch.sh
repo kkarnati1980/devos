@@ -540,7 +540,8 @@ hb_main() {  # -> HB_MAIN = the head of main; the answer must be exactly one JSO
 }
 hb_gh_now() {  # -> HB_NOW = epoch seconds from the Date header of GitHub's last answer (its final header block only)
   local d
-  d="$(awk 'BEGIN{IGNORECASE=1} /^HTTP\//{n=0; v=""} tolower($0) ~ /^date:/{n++; v=$0} END{if (n == 1) print v}' "$TMP/resp.hdr" 2>/dev/null \
+  # Codex PR320-r3-1: a folded (continuation) line anywhere in the final block makes the whole block unusable.
+  d="$(awk '/^HTTP\//{n=0; v=""; f=0} /^[ \t]/{f=1} tolower($0) ~ /^date:/{n++; v=$0} END{if (n == 1 && f == 0) print v}' "$TMP/resp.hdr" 2>/dev/null \
        | sed -E 's/^[Dd][Aa][Tt][Ee]:[[:space:]]*//; s/[[:space:]]+$//')"
   [[ "$d" =~ ^(Mon|Tue|Wed|Thu|Fri|Sat|Sun),\ [0-9]{2}\ (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\ [0-9]{4}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ GMT$ ]] || return 1
   HB_NOW="$(date -u -d "$d" +%s 2>/dev/null)" && [[ "$HB_NOW" =~ ^[1-9][0-9]{8,10}$ ]] || return 1
