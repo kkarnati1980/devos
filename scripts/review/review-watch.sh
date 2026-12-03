@@ -376,11 +376,13 @@ heartbeat() {
   # PR313-r3-1 (rule 12): such a mark governs on its own. Inside the retry gap the heartbeat is not due, whatever the
   # record says (due, absent or unwritable); once the gap has passed it is due. So no record state can make an
   # unconfirmed attempt repeat more often than once per retry gap.
+  # PR313-r4-2 (rule 12, design note): the decision is one choice. An unconfirmed mark decides alone (due once the
+  # gap has passed since it, whatever HEARTBEAT_SECONDS is); with no such mark, the record and the interval decide.
   if (( fly != 0 && fly >= last && fly <= now )); then
     (( now - fly >= gap )) || return 0
-    last=0
+  else
+    (( now - last >= every )) || return 0
   fi
-  (( now - last >= every )) || return 0
   if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
   main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
   [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
@@ -397,9 +399,12 @@ heartbeat() {
   hb_put "$now" heartbeat.inflight || { log "heartbeat: cannot record state; not posting"; return 1; }
   hb_put "$now" || { log "heartbeat: cannot record state; not posting"; return 1; }   # PR313-r2-1: the mark stays
   if ! gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null; then
-    if (( had )); then hb_put "$last"; else rm -f -- "$STATE/heartbeat.last"; fi \
-      || log "heartbeat: cannot roll back state; the next post waits for the interval"
-    rm -f -- "$STATE/heartbeat.inflight" || true
+    # PR313-r4-1 (rule 12): the mark is cleared only once the roll-back has succeeded. If the roll-back fails, the
+    # mark stays and governs, so the next attempt comes after the retry gap, never after the whole interval.
+    local rb=0
+    if (( had )); then hb_put "$last" || rb=1; else rm -f -- "$STATE/heartbeat.last" 2>/dev/null || rb=1; fi
+    if (( rb )); then log "heartbeat: cannot roll back state; the next post waits for the retry gap"
+    else rm -f -- "$STATE/heartbeat.inflight" 2>/dev/null || true; fi
     log "heartbeat: post failed; will retry"; return 1
   fi
   rm -f -- "$STATE/heartbeat.inflight" 2>/dev/null || log "heartbeat: cannot clear the inflight mark; the next post waits for the retry gap"

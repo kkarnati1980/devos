@@ -309,6 +309,32 @@ test("HB9 (Codex PR313-r1-1, rule 12): a tick stopped between the record and the
     assert.equal(beats().length, want, label);
     if (want) assert.ok(!fs.existsSync(FLY()), `${label}: a confirmed post clears the inflight mark`);
   }
+  // Codex PR313-r4-2: an expired unconfirmed mark is due on its own, whatever HEARTBEAT_SECONDS is.
+  reset(); clear();
+  { const t = now() - 700; fs.writeFileSync(LAST(), `${t}\n`); fs.writeFileSync(FLY(), `${t}\n`); }
+  { const r = await tick([], { HEARTBEAT_SECONDS: "99999999999" }); assert.equal(r.code, 0, r.out); }
+  assert.equal(beats().length, 1, "a 700 s old mark posts even with the largest interval");
+  // Codex PR313-r4-1: a failed post whose roll-back also fails keeps the mark, so the retry comes after the gap.
+  reset(); clear(); M.failStatus = true;
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-mv-"));
+  try {
+    const realMv = execFileSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).trim();
+    const n = path.join(shim, "n");
+    // The first rename onto heartbeat.last (the record) works; the next one (the roll-back) fails.
+    fs.writeFileSync(path.join(shim, "mv"), `#!/bin/sh\ncase "$*" in *heartbeat.last*) if [ -e "${n}" ]; then exit 1; fi; : > "${n}" ;; esac\nexec ${realMv} "$@"\n`, { mode: 0o755 });
+    fs.writeFileSync(LAST(), `${now() - 7200}\n`);
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.match(r.out, /heartbeat: cannot roll back state; the next post waits for the retry gap/);
+    assert.ok(fs.existsSync(FLY()), "the mark stays when the roll-back fails");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  M.failStatus = false;
+  await tick();
+  assert.equal(beats().length, 0, "inside the retry gap the fresh record is not trusted, and nothing is posted yet");
+  assert.equal(fs.readFileSync(FLY(), "utf8"), fs.readFileSync(LAST(), "utf8"), "the mark and the record hold the same attempt");
+  { const t = `${now() - 700}\n`; fs.writeFileSync(LAST(), t); fs.writeFileSync(FLY(), t); }  // both age together
+  await tick();
+  assert.equal(beats().length, 1, "once the gap has passed it retries and posts");
+  assert.ok(!fs.existsSync(FLY()));
   // Codex PR313-r3-1: a record that can never be written causes one attempt per retry gap, not one per tick.
   reset(); clear(); fs.rmSync(FLY(), { force: true }); fs.rmSync(LAST(), { force: true, recursive: true });
   fs.mkdirSync(path.join(LAST(), "x"), { recursive: true });
