@@ -180,6 +180,31 @@ test("AT14: gh_all never passes page data as a jq argument", () => {
   assert.doesNotMatch(src, /--argjson|--arg /);
 });
 
+
+// Rule 20 (Codex PR314-r5-1): a 2xx page whose list is missing, null or not an array is a failed read, for every caller.
+const RULE20_HARNESS = (body) => `set -euo pipefail
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+log(){ echo "$*" >&2; }
+gh_api(){ printf '%s' '${body}'; }
+eval "$(sed -n '/^gh_all() {/,/^}/p' scripts/review/review-watch.sh)"
+if out="$(gh_all "/repos/x/commits/abc/status?x=1" statuses)"; then echo "ok $out"; else echo "failed"; fi
+if out="$(gh_all "/repos/x/pulls?state=open" '')"; then echo "ok $out"; else echo "failed"; fi
+`;
+test("AT14 (rule 20, Codex PR314-r5-1): gh_all fails a page whose list is missing, null or not an array; a real empty list is fine", () => {
+  const run = (body) => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "rw-"));
+    const f = path.join(d, "r.sh");
+    fs.writeFileSync(f, RULE20_HARNESS(body));
+    try { return execFileSync("bash", [f], { cwd: ROOT, encoding: "utf8" }).trim().split("\n"); } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  };
+  for (const body of ['{"sha":"abc"}', '{"statuses":null}', '{"statuses":{"n":1}}', '{"statuses":"x"}', '{"statuses":[1]} {"statuses":[2]}']) {
+    assert.equal(run(body)[0], "failed", `keyed ${body}`);
+  }
+  assert.equal(run('{"statuses":[]}')[0], "ok []", "a real empty keyed list is a success");
+  for (const body of ['null', '{"a":1}', '"x"', '[1] [2]']) assert.equal(run(body)[1], "failed", `top-level ${body}`);
+  assert.equal(run('[]')[1], "ok []", "a real empty top-level list is a success");
+});
+
 // DEVOS-115 (review-watch v1.2.0): the repo is public; only own-repo PRs by an allowed author are reviewed.
 const trustHarness = (authors) => `set -euo pipefail
 REPO="kkarnati1980/devos"
