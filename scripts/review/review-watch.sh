@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # DevOS — review watcher: run the Codex review automatically on each new PR head (DEVOS-60)
 # Version: 1.7.0
+# a0b-3 (DEVOS-283, rule 23): the heartbeat is stateless and uses GitHub's clock (see heartbeat() below); no
+#   heartbeat file is read or written. The heartbeat POST's time limit is at most 60 s.
 # v1.7.0 (DEVOS-282, part a0 of DEVOS-276, GI-3c, rules 11, 15-17): tick hardening. Before anything is made,
 #   chmodded, opened or locked, the temp base and the state dir must be places no other uid can rearrange; a missing
 #   state dir is made with mkdir and then checked like an existing one. A non-regular lock is moved aside (never
@@ -177,7 +179,8 @@ TMP="$(mktemp -d -p "$TBASE")"; chmod 700 "$TMP"; trap 'rm -rf -- "$TMP"' EXIT  
 ( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVF" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error
   local method="$1" path="$2" body="${3:-}" code
-  local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}' -X "$method" -H @"$TMP/auth"
+  # a0b-3 (rule 23): the answer's headers are kept in $TMP/resp.hdr, so the heartbeat can take GitHub's own time.
+  local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -D "$TMP/resp.hdr" -w '%{http_code}' -X "$method" -H @"$TMP/auth"
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
   code="$(curl "${args[@]}" "$API$path")" || { log "curl failed: $method $path"; return 1; }
@@ -521,24 +524,64 @@ for f in "$STATE"/*.retry_at; do
   else log "${sha:0:7}: could not close the pending retry; will try again"; fi
 done
 
-# Heartbeat (v1.2.0): at most one per HEARTBEAT_SECONDS; a failure is logged and retried on the next tick.
+# Heartbeat, rule 23 (a0b-3, DEVOS-283): stateless, on GitHub's clock. No heartbeat file is read or written
+# (heartbeat.state and v1.6.0's heartbeat.last are ignored). Each tick reads main's combined status with a read whose
+# shape is proved (rule 20) and GitHub's time from that answer's Date header. The heartbeat is due when main has no
+# codex-review-watch status, or the newest one's created_at is at least HEARTBEAT_SECONDS (at least 600) older than
+# GitHub's time. Due -> one POST, whatever its answer; the next tick decides again from GitHub alone. A failed or
+# unprovable read posts nothing. --dry-run reads nothing and writes nothing (AT17).
+HB_DESC_RE='^alive at [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z, [0-9]+ open PRs, [0-9]+ waiting for green CI(, [0-9]+ CI unreadable [(]token[)])?$'
+HB_ISO_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+hb_main() {  # -> HB_MAIN = the head of main; the answer must be exactly one JSON object with a 40-hex sha (rule 20)
+  HB_MAIN="$(gh_api GET "/repos/$REPO/commits/main" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].sha | type) == "string" then .[0].sha else empty end')" || { log "heartbeat: cannot read main"; return 1; }
+  [[ "$HB_MAIN" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
+}
+hb_gh_now() {  # -> HB_NOW = epoch seconds from the Date header of GitHub's last answer (its final header block only)
+  local d
+  d="$(awk 'BEGIN{IGNORECASE=1} /^HTTP\//{n=0; v=""} tolower($0) ~ /^date:/{n++; v=$0} END{if (n == 1) print v}' "$TMP/resp.hdr" 2>/dev/null \
+       | sed -E 's/^[Dd][Aa][Tt][Ee]:[[:space:]]*//; s/[[:space:]]+$//')"
+  [[ "$d" =~ ^(Mon|Tue|Wed|Thu|Fri|Sat|Sun),\ [0-9]{2}\ (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\ [0-9]{4}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ GMT$ ]] || return 1
+  HB_NOW="$(date -u -d "$d" +%s 2>/dev/null)" && [[ "$HB_NOW" =~ ^[1-9][0-9]{8,10}$ ]]
+}
+hb_newest() {  # -> HB_LAST = created_at (epoch) of main's newest codex-review-watch status, or "none"; HB_NOW; 3 = failed read
+  local total="" got=""
+  HB_LAST=""; HB_NOW=""
+  # Rule 20: the combined status holds the newest status of each context, so no number of other statuses can hide
+  # ours. The list must hold exactly its total_count of contexts (read first, one JSON object), every entry an object
+  # with a string context, one per context, and ours with a one-line description of HB_DESC_RE's shape and a
+  # created_at in ISO form. A list at gh_all's 30-page cap may be cut short and proves nothing.
+  total="$(gh_api GET "/repos/$REPO/commits/$HB_MAIN/status?per_page=1" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].total_count | type) == "number" then .[0].total_count else empty end')" \
+    && [[ "$total" =~ ^(0|[1-9][0-9]{0,5})$ ]] || return 3
+  got="$(gh_all "/repos/$REPO/commits/$HB_MAIN/status?x=1" statuses \
+    | jq -r --arg re "$HB_DESC_RE" --arg iso "$HB_ISO_RE" --argjson total "$total" 'if length >= 3000 then "cap" elif length != $total then "short"
+        elif (all(.[]; type == "object" and (.context | type) == "string"
+              and (if .context == "codex-review-watch" then ((.description | type) == "string" and (.description | test($re))
+                     and (.description | test("[[:cntrl:]]") | not) and (.created_at | type) == "string" and (.created_at | test($iso)))
+                   else true end))
+              and ((map(.context) | unique | length) == length) | not) then "bad"
+        else ([.[] | select(.context == "codex-review-watch") | .created_at] | first // "none") end')" || return 3
+  # The Date header of the last page read: GitHub's time after the list was taken.
+  hb_gh_now || { log "heartbeat: GitHub's answer has no usable Date header"; return 3; }
+  if [[ "$got" == none ]]; then HB_LAST=none; return 0; fi
+  [[ "$got" =~ $HB_ISO_RE ]] || return 3
+  HB_LAST="$(date -u -d "$got" +%s 2>/dev/null)" && [[ "$HB_LAST" =~ ^[1-9][0-9]{8,10}$ ]] || return 3
+}
 heartbeat() {
-  local every="${HEARTBEAT_SECONDS:-3600}" now last main
-  [[ "$every" =~ ^(0|[1-9][0-9]*)$ ]] || every=3600
-  now="$(date -u +%s)"
-  last="$(cat "$STATE/heartbeat.last" 2>/dev/null || echo 0)"
-  [[ "$last" =~ ^(0|[1-9][0-9]*)$ ]] || last=0
-  (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
-  (( now - last >= every )) || return 0
-  if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
-  main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
-  [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
-  local d; d="alive at $(date -u +%FT%TZ), $count open PRs, $waiting waiting for green CI"
+  local every="${HEARTBEAT_SECONDS:-3600}" d prc=0
+  [[ "$every" =~ ^[1-9][0-9]{0,6}$ ]] || every=3600
+  (( every >= 600 )) || every=600
+  if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat if due (dry run: main is not read)"; return 0; fi
+  hb_main || return 1
+  hb_newest || { log "heartbeat: cannot read main's heartbeat statuses; not posting"; return 1; }
+  if [[ "$HB_LAST" != none ]] && (( HB_NOW - HB_LAST < every )); then return 0; fi
+  d="alive at $(date -u +%FT%TZ), $count open PRs, $waiting waiting for green CI"
   (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
-  jq -n --arg d "$d" \
-    '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
-  gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null || { log "heartbeat: post failed; will retry"; return 1; }
-  echo "$now" > "$STATE/heartbeat.last" || { log "heartbeat: cannot write state"; return 1; }
-  log "heartbeat posted on main ${main:0:7}"
+  [[ "$d" =~ $HB_DESC_RE ]] || { log "heartbeat: description has an unexpected shape; not posting"; return 1; }
+  jq -n --arg d "$d" '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
+  # Rule 23's bound: the POST's time limit is at most 60 s, so no POST of ours is still open when the next tick reads.
+  local GH_TIMEOUT=$(( GH_TIMEOUT < 60 ? GH_TIMEOUT : 60 ))
+  gh_api POST "/repos/$REPO/statuses/$HB_MAIN" "$TMP/heartbeat.json" >/dev/null || prc=$?
+  if (( prc != 0 )); then log "heartbeat: post failed; the next tick reads main and posts again if none landed"; return 1; fi
+  log "heartbeat posted on main ${HB_MAIN:0:7}"
 }
 heartbeat || true

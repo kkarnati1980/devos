@@ -16,7 +16,7 @@ const PR_SHA = "d".repeat(40);
 
 let srv, port, dir;
 let M;
-const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null });
+const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, totalBody: null, noDate: false, dateHeader: null });
 
 before(async () => {
   reset();
@@ -25,7 +25,11 @@ before(async () => {
     req.on("data", (c) => (body += c));
     req.on("end", () => {
       const url = new URL(req.url, "http://x");
-      const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
+      // a0b-3 (rule 23): GitHub's clock is M.clock (epoch seconds) when set; every answer carries it as its Date header.
+      const now = () => (M.clock ?? Math.floor(Date.now() / 1000));
+      const hdr = () => (M.noDate ? {} : { date: M.dateHeader ?? new Date(now() * 1000).toUTCString() });
+      const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json", ...hdr() }); res.end(typeof obj === "string" ? obj : JSON.stringify(obj)); };
+      if (M.noDate) res.sendDate = false;
       M.reqs.push(`${req.method} ${url.pathname}`);  // DEVOS-280: every request, before the auth check
       if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { message: "bad credentials" });
       const p = url.pathname;
@@ -68,8 +72,24 @@ before(async () => {
       const st = p.match(/^\/repos\/kkarnati1980\/devos\/statuses\/([0-9a-f]{40})$/);
       if (st && req.method === "POST") {
         if (M.failStatus) return send(500, {});
-        M.statuses.push({ sha: st[1], ...JSON.parse(body) });
+        if (M.refuseStatus) return send(422, { message: "refused" });
+        M.statuses.push({ sha: st[1], ...JSON.parse(body), created_at: new Date(now() * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") });
+        if (M.hangStatusStored) return; // stored, but the answer never arrives (PR319-r1, r4)
+        if (M.failStatusStored) return send(502, {}); // stored, then a gateway error (PR319-r2, r5)
         return send(201, {});
+      }
+      const cs = p.match(/^\/repos\/kkarnati1980\/devos\/commits\/([0-9a-f]{40})\/status$/);
+      if (cs && req.method === "GET") {
+        if (M.failCombined) return send(502, {});
+        // The newest status per context; a stored write GitHub still hides (M.hide reads left) is not shown (PR319-r5).
+        const vis = M.statuses.filter((x) => x.sha === cs[1]).slice(0, M.hide > 0 ? -1 : undefined);
+        const newest = new Map(); for (const x of vis) newest.set(x.context, x);
+        const list = [...newest.values()].reverse().map((x) => ({ context: x.context, state: x.state, description: x.description, created_at: x.created_at }));
+        const per = Number(url.searchParams.get("per_page") || 30), page = Number(url.searchParams.get("page") || 1);
+        if (per === 1 && M.totalBody !== null) return send(200, M.totalBody);
+        if (per !== 1 && M.combinedBody !== null) return send(200, M.combinedBody);
+        if (per !== 1 && M.hide > 0 && vis.length < M.statuses.filter((x) => x.sha === cs[1]).length) M.hide--; // one tick's read
+        return send(200, { state: "success", total_count: list.length, statuses: list.slice((page - 1) * per, page * per) });
       }
       send(404, {});
     });
@@ -89,11 +109,14 @@ function tick(args = [], env = {}) {
   });
 }
 const beats = () => M.statuses.filter((s) => s.context === "codex-review-watch");
-const LAST = () => path.join(dir, "watch", "heartbeat.last");
-const clear = () => fs.rmSync(LAST(), { force: true });
+const W = () => path.join(dir, "watch");
+const OLDSTATE = ["heartbeat.last", "heartbeat.state"];
+const clear = () => { for (const f of OLDSTATE) fs.rmSync(path.join(W(), f), { recursive: true, force: true }); };
+const noHbFiles = (label) => { for (const f of OLDSTATE) assert.equal(fs.existsSync(path.join(W(), f)), false, `${label}: ${f} is never written (rule 23)`); };
+const T0 = 1796000000; // a fixed GitHub time (epoch seconds) for the rule 23 cases
 
 test("HB1 a tick posts one heartbeat on main with counts; the next tick within the interval posts none", async () => {
-  reset(); clear();
+  reset(); clear(); M.clock = T0;
   M.prs = [{ number: 7, draft: false, user: { login: "kkarnati1980" }, head: { sha: PR_SHA, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/M2.3.md" }];
   const r1 = await tick();
   assert.equal(r1.code, 0, r1.out);
@@ -102,40 +125,43 @@ test("HB1 a tick posts one heartbeat on main with counts; the next tick within t
   assert.equal(beats()[0].state, "success");
   assert.match(beats()[0].description, /^alive at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ, 1 open PRs, 1 waiting for green CI$/);
   assert.ok(!r1.out.includes(TOKEN));
+  M.clock = T0 + 3599;
   const r2 = await tick();
   assert.equal(r2.code, 0, r2.out);
-  assert.equal(beats().length, 1, "no second heartbeat inside the interval");
-  fs.writeFileSync(LAST(), String(Math.floor(Date.now() / 1000) - 3601));
+  assert.equal(beats().length, 1, "no second heartbeat inside the interval (GitHub's clock)");
+  M.clock = T0 + 3600;
   const r3 = await tick();
   assert.equal(r3.code, 0);
   assert.equal(beats().length, 2, "a new heartbeat once the default interval has passed");
-  fs.writeFileSync(LAST(), "9999999999");
-  await tick();
-  assert.equal(beats().length, 3, "a future timestamp never silences the heartbeat");
+  noHbFiles("HB1");
 });
 
 test("HB2 a failed heartbeat never fails the tick and is retried on the next one", async () => {
-  reset(); clear();
+  reset(); clear(); M.clock = T0;
   M.failStatus = true;
   const r1 = await tick();
   assert.equal(r1.code, 0, r1.out);
-  assert.match(r1.out, /heartbeat: post failed; will retry/);
-  assert.equal(fs.existsSync(LAST()), false);
+  assert.match(r1.out, /heartbeat: post failed/);
   assert.ok(!r1.out.includes(TOKEN));
   M.failStatus = false; M.failMain = true;
   const r2 = await tick();
   assert.equal(r2.code, 0, r2.out);
   assert.match(r2.out, /heartbeat: cannot read main/);
-  assert.equal(fs.existsSync(LAST()), false);
   M.failMain = false; M.hangMain = true;
   const t0 = Date.now();
   const r3 = await tick([], { GH_TIMEOUT: "2" });
   assert.equal(r3.code, 0, r3.out);
   assert.ok(Date.now() - t0 < 15000, "a GitHub call that never answers is cut off");
   assert.match(r3.out, /heartbeat: cannot read main/);
-  M.hangMain = false;
+  M.hangMain = false; M.failCombined = true;
+  const r4 = await tick();
+  assert.equal(r4.code, 0, r4.out);
+  assert.match(r4.out, /cannot read main's heartbeat statuses; not posting/);
+  assert.equal(M.statuses.length, 0, "a failed read posts nothing");
+  M.failCombined = false;
   await tick();
-  assert.equal(beats().length, 1);
+  assert.equal(beats().length, 1, "retried on the next tick (AT16)");
+  noHbFiles("HB2");
 });
 
 test("HB3 --dry-run posts nothing and writes no heartbeat state; the token never appears in output", async () => {
@@ -144,8 +170,130 @@ test("HB3 --dry-run posts nothing and writes no heartbeat state; the token never
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /WOULD post heartbeat/);
   assert.equal(M.statuses.length, 0);
-  assert.equal(fs.existsSync(path.join(dir, "watch", "heartbeat.last")), false);
+  assert.ok(!M.reqs.some((q) => /\/commits\//.test(q)), "a --dry-run heartbeat reads nothing (rule 23)");
+  noHbFiles("HB3");
   assert.ok(!r.out.includes(TOKEN));
+});
+
+test("HB4 (rule 23, AT16) a refused (4xx) or 500 post leaves nothing on main, so the very next tick posts again", async () => {
+  reset(); clear(); M.clock = T0;
+  M.refuseStatus = true;
+  const r1 = await tick();
+  assert.equal(r1.code, 0, r1.out);
+  assert.match(r1.out, /heartbeat: post failed/);
+  M.refuseStatus = false; M.clock = T0 + 180;
+  await tick();
+  assert.equal(beats().length, 1, "retried on the next tick");
+});
+
+test("HB5 (rule 23; PR319-r1, r4) a post GitHub stored whose answer never came is found by the next read: one beat per interval", async () => {
+  reset(); clear(); M.clock = T0;
+  M.hangStatusStored = true;
+  const r1 = await tick([], { GH_TIMEOUT: "2" });
+  assert.equal(r1.code, 0, r1.out);
+  assert.match(r1.out, /heartbeat: post failed/);
+  M.hangStatusStored = false;
+  for (const dt of [180, 360, 3599]) { M.clock = T0 + dt; await tick(); }
+  assert.equal(beats().length, 1, "the stored post counts; nothing more inside the interval");
+});
+
+test("HB6 (rule 23; PR319-r2, r5) a stored post answered by a gateway 502 is found by the next read: one beat per interval", async () => {
+  reset(); clear(); M.clock = T0;
+  M.failStatusStored = true;
+  const r1 = await tick();
+  assert.equal(r1.code, 0, r1.out);
+  M.failStatusStored = false;
+  for (const dt of [180, 360]) { M.clock = T0 + dt; await tick(); }
+  assert.equal(beats().length, 1);
+});
+
+test("HB7 (rule 23's stated bound; PR319-r5) a stored write GitHub shows late gives at most one extra beat", async () => {
+  reset(); clear(); M.clock = T0;
+  M.failStatusStored = true; M.hide = 1;   // stored, answered 502, and hidden from the next tick's read
+  await tick();
+  M.failStatusStored = false;
+  for (const dt of [180, 360, 540]) { M.clock = T0 + dt; await tick(); }
+  assert.equal(beats().length, 2, "one extra beat while GitHub hid the stored write, then none");
+});
+
+test("HB8 (rule 23; PR319-r3, r4, r5, the v1.6.0 upgrade) old or broken heartbeat files are ignored and never written", async () => {
+  for (const seed of [
+    () => fs.writeFileSync(path.join(W(), "heartbeat.last"), "9999999999"),          // v1.6.0 file, time in the future
+    () => fs.writeFileSync(path.join(W(), "heartbeat.last"), String(T0)),            // v1.6.0 file, "just posted"
+    () => fs.writeFileSync(path.join(W(), "heartbeat.state"), "7 pending 1\n"),      // a #319 record
+    () => fs.mkdirSync(path.join(W(), "heartbeat.state")),                            // a directory record
+  ]) {
+    reset(); clear(); M.clock = T0;
+    fs.mkdirSync(W(), { recursive: true, mode: 0o700 });
+    seed();
+    const snap = OLDSTATE.map((f) => { const q = path.join(W(), f); return fs.existsSync(q) ? fs.statSync(q).mtimeMs + ":" + (fs.statSync(q).isFile() ? fs.readFileSync(q, "utf8") : "dir") : null; });
+    await tick();
+    assert.equal(beats().length, 1, "due by GitHub alone: nothing on main");
+    M.clock = T0 + 180; await tick();
+    assert.equal(beats().length, 1, "not due by GitHub alone: one inside the interval");
+    const after = OLDSTATE.map((f) => { const q = path.join(W(), f); return fs.existsSync(q) ? fs.statSync(q).mtimeMs + ":" + (fs.statSync(q).isFile() ? fs.readFileSync(q, "utf8") : "dir") : null; });
+    assert.deepEqual(after, snap, "old heartbeat files are left exactly as they were");
+  }
+  clear();
+});
+
+test("HB9 (rule 23) a local clock step either way changes nothing: the interval is GitHub's", async () => {
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-date-"));
+  const real = execFileSync("bash", ["-c", "command -v date"]).toString().trim();
+  fs.writeFileSync(path.join(shim, "date"), `#!/bin/bash
+for a in "$@"; do case "$a" in -d|-d*|--date*) exec ${real} "$@";; esac; done
+exec ${real} -d "@$(( $(${real} +%s) + \${DATE_SHIFT:-0} ))" "$@"
+`, { mode: 0o755 });
+  try {
+    for (const shift of ["-86400", "86400"]) {
+      reset(); clear(); M.clock = T0;
+      const env = { PATH: `${shim}:${process.env.PATH}`, DATE_SHIFT: shift };
+      await tick([], env);
+      assert.equal(beats().length, 1, `shift ${shift}: first beat`);
+      M.clock = T0 + 180; await tick([], env);
+      assert.equal(beats().length, 1, `shift ${shift}: none inside GitHub's interval`);
+      M.clock = T0 + 3600; await tick([], env);
+      assert.equal(beats().length, 2, `shift ${shift}: one after GitHub's interval`);
+    }
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("HB10 (rule 20/23) an unprovable read posts nothing: bad total, short or malformed list, bad created_at, no Date", async () => {
+  const ok = (st) => ({ state: "success", total_count: st.length, statuses: st });
+  const ours = (o) => ({ context: "codex-review-watch", description: "alive at 2026-12-01T00:00:00Z, 0 open PRs, 0 waiting for green CI", created_at: "2026-12-01T00:00:00Z", ...o });
+  const cases = [
+    ["total not a number", { totalBody: { total_count: "1", statuses: [] } }],
+    ["total two JSON values", { totalBody: '{"total_count":0}{"total_count":0}' }],
+    ["list short of the total", { totalBody: { total_count: 2, statuses: [] }, combinedBody: ok([ours({})]) }],
+    ["statuses null", { totalBody: { total_count: 0 }, combinedBody: { total_count: 0, statuses: null } }],
+    ["entry not an object", { totalBody: { total_count: 1 }, combinedBody: ok(["x"]) }],
+    ["ours without created_at", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ created_at: null })]) }],
+    ["ours with a non-ISO created_at", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ created_at: "yesterday" })]) }],
+    ["ours with another description", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ description: "alive" })]) }],
+    ["ours with a two-line description", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ description: "alive at 2026-12-01T00:00:00Z, 0 open PRs, 0 waiting for green CI\nx" })]) }],
+    ["a context twice", { totalBody: { total_count: 2 }, combinedBody: ok([ours({}), ours({})]) }],
+    ["no Date header", { noDate: true }],
+    ["a Date header of another shape", { dateHeader: "2026-12-01 00:00:00" }],
+  ];
+  for (const [label, set] of cases) {
+    reset(); clear(); M.clock = T0; Object.assign(M, set);
+    const r = await tick();
+    assert.equal(r.code, 0, `${label}: ${r.out}`);
+    assert.equal(M.statuses.length, 0, `${label}: nothing posted`);
+    assert.match(r.out, /not posting/, label);
+  }
+  reset(); clear(); M.clock = T0;
+  M.totalBody = { total_count: 0 }; M.combinedBody = ok([]);
+  await tick();
+  assert.equal(beats().length, 1, "a real empty list is a success: due");
+});
+
+test("HB11 (rule 23) the heartbeat POST's time limit is at most 60 s, whatever GH_TIMEOUT is", () => {
+  const src = fs.readFileSync(WATCH, "utf8");
+  const hb = src.slice(src.indexOf("\nheartbeat() {"), src.indexOf("\nheartbeat || true"));
+  const cap = hb.indexOf('local GH_TIMEOUT=$(( GH_TIMEOUT < 60 ? GH_TIMEOUT : 60 ))');
+  assert.ok(cap > 0 && cap < hb.indexOf('gh_api POST'), "the cap is set before the POST");
+  assert.ok(!/heartbeat\.(last|state)/.test(hb.replace(/^\s*#.*$/gm, "")), "heartbeat() names no state file");
 });
 
 // DEVOS-113 (review-watch v1.1.3, AT14): a page bigger than the kernel's 128 KiB per-argument limit is listed in full.
