@@ -32,6 +32,17 @@ before(async () => {
       if (p === "/repos/kkarnati1980/devos/pulls") return send(200, M.prs);
       if (p === "/repos/kkarnati1980/devos/commits/main" && M.hangMain) return; // never answers
       if (p === "/repos/kkarnati1980/devos/commits/main") return M.failMain ? send(502, {}) : send(200, { sha: MAIN });
+      const cs = p.match(/^\/repos\/kkarnati1980\/devos\/commits\/([0-9a-f]{40})\/status$/);  // rule 19: newest per context
+      if (cs && req.method === "GET") {
+        if (M.failStatusesGet) return send(502, {});
+        if (M.statusesShape) return send(200, { sha: cs[1], ...(M.statusesShape === "missing" ? {} : { statuses: M.statusesShape === "null" ? null : { n: 1 } }) });  // rule 20
+        const newest = new Map();
+        for (const x of M.statuses.filter((y) => y.sha === cs[1])) newest.set(x.context, x);
+        // Codex PR314-r3-1: paged like GitHub (per_page at most 100, default 30), newest first
+        const per = Math.min(Number(url.searchParams.get("per_page") || 30), 100), pg = Number(url.searchParams.get("page") || 1);
+        M.statusPages = (M.statusPages || 0) + 1;
+        return send(200, { sha: cs[1], statuses: [...newest.values()].reverse().slice((pg - 1) * per, pg * per) });
+      }
       if (p === "/repos/kkarnati1980/devos/actions/runs") {
         if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { workflow_runs: [{ workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
         if (M.runs) return send(200, { workflow_runs: M.runs });
@@ -67,8 +78,13 @@ before(async () => {
       }
       const st = p.match(/^\/repos\/kkarnati1980\/devos\/statuses\/([0-9a-f]{40})$/);
       if (st && req.method === "POST") {
+        if (JSON.parse(body).context === "codex-review-watch") M.beatTries = (M.beatTries || 0) + 1;  // every heartbeat POST
+        if (M.refuseStatus) return send(422, {});  // GitHub refused it: nothing stored
         if (M.failStatus) return send(500, {});
+        if (M.storedThen500 && JSON.parse(body).context === "codex-review-watch") { M.statuses.push({ sha: st[1], ...JSON.parse(body) }); return send(500, {}); }
+        if (M.gatewayStatus && JSON.parse(body).context === "codex-review-watch") { M.statuses.push({ sha: st[1], ...JSON.parse(body) }); return send(504, {}); }
         M.statuses.push({ sha: st[1], ...JSON.parse(body) });
+        if (M.hangStatusAfterRecord && JSON.parse(body).context === "codex-review-watch") return; // recorded, never answered
         return send(201, {});
       }
       send(404, {});
@@ -90,7 +106,10 @@ function tick(args = [], env = {}) {
 }
 const beats = () => M.statuses.filter((s) => s.context === "codex-review-watch");
 const LAST = () => path.join(dir, "watch", "heartbeat.last");
-const clear = () => fs.rmSync(LAST(), { force: true });
+const FLYMARK = () => path.join(dir, "watch", "heartbeat.attempt");  // rule 19
+const clear = () => { for (const f of [LAST(), FLYMARK()]) fs.rmSync(f, { force: true }); };  // each case starts clean
+// Rule 19: a mark for a post that never landed (no status on main carries its time), so the next tick retries.
+const ageMark = () => fs.writeFileSync(FLYMARK(), `${Math.floor(Date.now() / 1000) - 700}\n`);
 
 test("HB1 a tick posts one heartbeat on main with counts; the next tick within the interval posts none", async () => {
   reset(); clear();
@@ -148,6 +167,115 @@ test("HB3 --dry-run posts nothing and writes no heartbeat state; the token never
   assert.ok(!r.out.includes(TOKEN));
 });
 
+test("HB4 (rule 19, after Codex PR309-r1-2, PR314-r1): a record that cannot be written still allows one post per interval", async () => {
+  reset(); clear();
+  fs.mkdirSync(LAST());
+  try {
+    for (let i = 0; i < 3; i++) {
+      const r = await tick();
+      assert.equal(r.code, 0, r.out);
+      if (i === 0) assert.match(r.out, /cannot record it, so the next tick finds it on main/);
+    }
+    assert.equal(beats().length, 1, "one post; later ticks find it on main and post nothing");
+    // PR314-r1 pre-review low 1: with the record still unwritable, the post found on main sets the interval.
+    const iso = (t) => new Date(t * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const moveTo = (age) => { const t = Math.floor(Date.now() / 1000) - age; fs.writeFileSync(FLYMARK(), `${t}\n`);
+      const b = beats().at(-1); b.description = b.description.replace(/^alive at \S+,/, `alive at ${iso(t)},`); };
+    moveTo(3500); await tick();
+    assert.equal(beats().length, 1, "a found post 3500 s old: inside the interval, no post");
+    moveTo(3700); await tick();
+    assert.equal(beats().length, 2, "a found post 3700 s old: the interval has passed, one post");
+    ageMark();
+    await tick();
+    assert.equal(beats().length, 3, "a mark whose post never landed is retried");
+    assert.deepEqual(fs.readdirSync(path.join(dir, "watch")).filter((f) => f.startsWith(".heartbeat.")), [], "no temp file is left behind");
+  } finally { fs.rmSync(LAST(), { recursive: true, force: true }); }
+  ageMark();
+  await tick();
+  assert.equal(beats().length, 4);
+  assert.ok(fs.statSync(LAST()).isFile(), "once the slot is clear the confirmed time is recorded");
+  assert.ok(!fs.existsSync(FLYMARK()), "and the attempt mark is cleared");
+  await tick();
+  assert.equal(beats().length, 4, "and the interval holds");
+});
+
+test("HB5 (rule 19, after Codex PR309-r2-1): an attempt mark that cannot be put in place posts nothing; a record that cannot be renamed posts once per gap", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-mv-"));
+  const realMv = execFileSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).trim();
+  const fail = (name) => fs.writeFileSync(path.join(shim, "mv"), `#!/bin/sh\ncase "$*" in *${name}*) exit 1 ;; esac\nexec ${realMv} "$@"\n`, { mode: 0o755 });
+  try {
+    fs.writeFileSync(LAST(), String(Math.floor(Date.now() / 1000) - 7200));
+    fail("heartbeat.attempt");  // as with an immutable file (chattr +i needs root)
+    for (let i = 0; i < 3; i++) {
+      const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /heartbeat: cannot record state; not posting/);
+    }
+    assert.equal(beats().length, 0, "no heartbeat while the attempt mark cannot be put in place");
+    fail("heartbeat.last");
+    for (let i = 0; i < 3; i++) await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(beats().length, 1, "a record that cannot be renamed: one post, found on main by later ticks");
+    assert.deepEqual(fs.readdirSync(path.join(dir, "watch")).filter((f) => f.startsWith(".heartbeat.")), [], "no temp file is left behind");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("HB6 (rule 19, PR314-r1): a failed post leaves the confirmed record as it was; the next tick checks main and retries", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+  const old = String(Math.floor(Date.now() / 1000) - 7200);
+  fs.writeFileSync(LAST(), old);
+  M.failStatus = true;
+  const r1 = await tick();
+  assert.equal(r1.code, 0, r1.out);
+  assert.match(r1.out, /heartbeat: post failed; will retry/);
+  assert.equal(fs.readFileSync(LAST(), "utf8").trim(), old, "the confirmed time is untouched");
+  assert.ok(fs.existsSync(FLYMARK()), "a 500 keeps the attempt mark: GitHub may have stored it (PR314-r1-1)");
+  M.failStatus = false;
+  { const r = await tick(); assert.match(r.out, /did not land on main [0-9a-f]{7}; retrying/); }
+  assert.equal(beats().length, 1, "the next tick finds no such status on main, so it retries and posts");
+  assert.notEqual(fs.readFileSync(LAST(), "utf8").trim(), old);
+});
+
+test("HB7 (Codex PR309-r2-2): a timestamp too long for 64-bit arithmetic is invalid and never silences the heartbeat", async () => {
+  const now = BigInt(Math.floor(Date.now() / 1000));
+  for (const v of ["18446744073709551615", String((1n << 64n) + now - 10n), "999999999999"]) {
+    reset(); clear();
+    fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(LAST(), v);
+    const r = await tick();
+    assert.equal(r.code, 0, r.out);
+    assert.equal(beats().length, 1, `${v}: posted at once`);
+  }
+});
+
+test("HB8 (Codex PR312-r2-2): a recent timestamp followed by a NUL or extra newlines is invalid and never silences the heartbeat", async () => {
+  const recent = String(Math.floor(Date.now() / 1000) - 10);
+  for (const [label, v] of [["NUL", recent + "\0"], ["NUL then newline", recent + "\0\n"], ["two newlines", recent + "\n\n"]]) {
+    reset(); clear();
+    fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(LAST(), v);
+    const r = await tick();
+    assert.equal(r.code, 0, r.out);
+    assert.equal(beats().length, 1, `${label}: posted at once`);
+  }
+  reset(); clear();
+  fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(LAST(), recent + "\n");
+  await tick();
+  assert.equal(beats().length, 0, "a valid recent record (one newline) still holds the interval");
+  // Pre-review low 3 (rule 11(2)): a FIFO record or attempt mark is never read (no blocking read) and counts as absent.
+  for (const f of [LAST(), FLYMARK()]) {
+    reset(); clear();
+    execFileSync("mkfifo", [f]);
+    const r = await tick();
+    assert.equal(r.code, 0, r.out);
+    assert.equal(beats().length, 1, `${path.basename(f)} as a FIFO: posted, never blocked`);
+    assert.ok(fs.statSync(LAST()).isFile(), "the confirmed time replaced it as a regular file");
+  }
+});
+
 // DEVOS-113 (review-watch v1.1.3, AT14): a page bigger than the kernel's 128 KiB per-argument limit is listed in full.
 const AT14_HARNESS = `set -euo pipefail
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -180,6 +308,30 @@ test("AT14: gh_all never passes page data as a jq argument", () => {
   assert.doesNotMatch(src, /--argjson|--arg /);
 });
 
+// Rule 20 (Codex PR314-r5-1): a 2xx page whose list is missing, null or not an array is a failed read, for every caller.
+const RULE20_HARNESS = (body) => `set -euo pipefail
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+log(){ echo "$*" >&2; }
+gh_api(){ printf '%s' '${body}'; }
+eval "$(sed -n '/^gh_all() {/,/^}/p' scripts/review/review-watch.sh)"
+if out="$(gh_all "/repos/x/commits/abc/status?x=1" statuses)"; then echo "ok $out"; else echo "failed"; fi
+if out="$(gh_all "/repos/x/pulls?state=open" '')"; then echo "ok $out"; else echo "failed"; fi
+`;
+test("AT14 (rule 20, Codex PR314-r5-1): gh_all fails a page whose list is missing, null or not an array; a real empty list is fine", () => {
+  const run = (body) => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "rw-"));
+    const f = path.join(d, "r.sh");
+    fs.writeFileSync(f, RULE20_HARNESS(body));
+    try { return execFileSync("bash", [f], { cwd: ROOT, encoding: "utf8" }).trim().split("\n"); } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  };
+  for (const body of ['{"sha":"abc"}', '{"statuses":null}', '{"statuses":{"n":1}}', '{"statuses":"x"}']) {
+    assert.equal(run(body)[0], "failed", `keyed ${body}`);
+  }
+  assert.equal(run('{"statuses":[]}')[0], "ok []", "a real empty keyed list is a success");
+  for (const body of ['null', '{"a":1}', '"x"']) assert.equal(run(body)[1], "failed", `top-level ${body}`);
+  assert.equal(run('[]')[1], "ok []", "a real empty top-level list is a success");
+});
+
 // DEVOS-115 (review-watch v1.2.0): the repo is public; only own-repo PRs by an allowed author are reviewed.
 const trustHarness = (authors) => `set -euo pipefail
 REPO="kkarnati1980/devos"
@@ -195,6 +347,133 @@ const trust = (authors, prs) => {
   fs.writeFileSync(f, trustHarness(authors));
   return execFileSync("bash", [f], { cwd: ROOT, encoding: "utf8", input: prs.join("\n") + "\n" }).trim().split("\n");
 };
+
+test("HB9 (rule 19, after Codex PR313-r1..r5, PR314-r1): an attempt whose outcome is unknown is settled by a read on the next tick", async () => {
+  const FLY = FLYMARK;
+  const now = () => Math.floor(Date.now() / 1000);
+  for (const [label, recAge, attAge, env, want] of [
+    ["a tick stopped mid-post 700 s ago", 7200, 700, {}, 1],
+    ["a tick stopped mid-post 100 s ago (the post never landed)", 7200, 100, {}, 1],
+    ["an attempt in the future (clock stepped back)", 7200, -5000, {}, 1],
+    ["an old attempt with a recent confirmed post", 100, 700, {}, 0],
+    ["no record at all and a fresh attempt that never landed", null, 100, {}, 1],
+    ["a 700 s old attempt, a 7000 s interval and a 7200 s old record", 7200, 700, { HEARTBEAT_SECONDS: "7000" }, 1]]) {
+    reset(); clear();
+    fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+    if (recAge !== null) fs.writeFileSync(LAST(), `${now() - recAge}\n`);
+    fs.writeFileSync(FLY(), `${now() - attAge}\n`);
+    const r = await tick([], env);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(beats().length, want, label);
+    if (want) assert.ok(!fs.existsSync(FLY()), `${label}: a confirmed, recorded post clears the attempt mark`);
+  }
+  // Rule 20 (Codex PR314-r5-1): the earlier post landed, but the lookup answers 2xx with the list missing, null or not
+  // an array. That is a failed read: nothing is posted, the mark stays, and the next good read settles it.
+  for (const shape of ["missing", "null", "object"]) {
+    reset(); clear();
+    fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(LAST(), `${now() - 7200}\n`);
+    const t = now() - 700;
+    fs.writeFileSync(FLY(), `${t}\n`);
+    M.statuses.push({ sha: MAIN, state: "success", context: "codex-review-watch", description: `alive at ${new Date(t * 1000).toISOString().replace(/\.\d{3}Z$/, "Z")}, 0 open PRs, 0 waiting for green CI` });
+    M.statusesShape = shape;
+    const r = await tick();
+    assert.equal(r.code, 0, r.out);
+    assert.equal(beats().length, 1, `${shape}: no second post on an unproved read`);
+    assert.match(r.out, /heartbeat: cannot check whether the earlier post landed; will retry/, shape);
+    assert.ok(fs.existsSync(FLY()), `${shape}: the attempt mark stays`);
+    M.statusesShape = null;
+    const r2 = await tick();
+    assert.equal(r2.code, 0, r2.out);
+    assert.equal(beats().length, 1, `${shape}: a good read finds the post, so it is recorded, not posted again`);
+    assert.ok(!fs.existsSync(FLY()), `${shape}: the settled mark is cleared`);
+  }
+  // A normal post leaves no attempt mark, and the interval then holds.
+  reset(); clear();
+  await tick();
+  assert.equal(beats().length, 1);
+  assert.ok(!fs.existsSync(FLY()), "no attempt mark after a successful post");
+  await tick();
+  assert.equal(beats().length, 1, "the interval holds");
+  // Codex PR314-r1-1: a 5xx or no answer may come after GitHub stored the status. The next tick reads main's statuses:
+  // a stored post is recorded and never posted again, so a GitHub that keeps storing and failing cannot pile up
+  // statuses; a post that did not land is retried on that tick (AT16).
+  for (const [label, mode, env] of [
+    ["no answer", "hangStatusAfterRecord", { GH_TIMEOUT: "2" }],
+    ["a gateway 504", "gatewayStatus", {}],
+    ["a 500 after storing", "storedThen500", {}]]) {
+    reset(); clear(); M[mode] = true;
+    { const r = await tick([], env); assert.match(r.out, /heartbeat: post failed; will retry on the next tick if it did not land/, label); }
+    assert.ok(fs.existsSync(FLY()), `${label}: the attempt mark stays`);
+    const t = fs.readFileSync(FLY(), "utf8").trim();
+    { const r = await tick([], env); assert.match(r.out, /heartbeat: the post of \S+ had landed; recorded/, label); }
+    assert.equal(M.beatTries, 1, `${label}: the stored post is not posted again`);
+    assert.equal(fs.readFileSync(LAST(), "utf8").trim(), t, `${label}: its time is recorded`);
+    assert.ok(!fs.existsSync(FLY()), `${label}: and the mark cleared`);
+    for (let i = 0; i < 3; i++) await tick([], env);
+    assert.equal(M.beatTries, 1, `${label}: the interval holds`);
+  }
+  // A 500 that stored nothing is retried on the next tick, and again on each tick while nothing lands (nothing piles up).
+  reset(); clear(); M.failStatus = true;
+  await tick(); await tick(); await tick();
+  assert.equal(M.beatTries, 3, "a 500 that stored nothing: retried on every next tick");
+  assert.equal(M.statuses.length, 0);
+  M.failStatus = false;
+  await tick(); await tick();
+  assert.equal(beats().length, 1, "then one post, and the interval holds");
+  // Codex PR314-r2-1: a stored post is found however many other statuses come after it on main.
+  reset(); clear(); M.gatewayStatus = true;
+  await tick(); M.gatewayStatus = false;
+  for (let i = 0; i < 150; i++) M.statuses.push({ sha: MAIN, state: "success", context: `ci-${i}`, description: "x" });
+  { const r = await tick(); assert.match(r.out, /had landed; recorded/); }
+  assert.equal(M.beatTries, 1, "150 newer statuses of other contexts never hide the stored heartbeat");
+  assert.ok(M.statusPages >= 2, "the stored heartbeat was on page 2 and every page was read (PR314-r3-1)");
+  // Codex PR314-r4-1: a stored post whose mark is ahead of the clock (the clock stepped back) is still found.
+  reset(); clear(); M.gatewayStatus = true;
+  await tick(); M.gatewayStatus = false;
+  { const t = Math.floor(Date.now() / 1000) + 5000; fs.writeFileSync(FLYMARK(), `${t}\n`);
+    const b = beats().at(-1); b.description = b.description.replace(/^alive at \S+,/, `alive at ${new Date(t * 1000).toISOString().replace(/\.\d{3}Z$/, "Z")},`);
+    fs.writeFileSync(LAST(), `${Math.floor(Date.now() / 1000) - 7200}\n`); }
+  { const r = await tick(); assert.match(r.out, /had landed; recorded/); }
+  assert.equal(M.beatTries, 1, "a future-dated stored post is found, not posted again");
+  assert.ok(Number(fs.readFileSync(LAST(), "utf8")) <= Math.floor(Date.now() / 1000), "and recorded no later than now");
+  await tick();
+  assert.equal(M.beatTries, 1, "and the interval holds");
+  // A failed check is a failed read: nothing is posted, and the next tick checks again.
+  reset(); clear(); M.gatewayStatus = true;
+  await tick(); M.gatewayStatus = false; M.failStatusesGet = true;
+  { const r = await tick(); assert.match(r.out, /heartbeat: cannot check whether the earlier post landed; will retry/); }
+  { const r = await tick(); assert.match(r.out, /cannot check whether the earlier post landed/); }
+  assert.equal(M.beatTries, 1, "no blind re-post while the check fails");
+  M.failStatusesGet = false;
+  await tick();
+  assert.equal(M.beatTries, 1, "the check then finds the stored post");
+  assert.ok(fs.statSync(LAST()).isFile() && !fs.existsSync(FLY()));
+  // A post on a main that has since moved: the new main has no such status, so one post there, then the interval.
+  reset(); clear(); M.gatewayStatus = true;
+  await tick(); M.gatewayStatus = false;
+  for (const x of M.statuses) x.sha = "e".repeat(40);
+  await tick(); await tick();
+  assert.equal(M.beatTries, 2, "one post on the new main, then the interval holds");
+  // A post GitHub refused (4xx, nothing stored) clears the mark, so the next tick retries at once (AT16).
+  reset(); clear(); M.refuseStatus = true;
+  { const r = await tick(); assert.match(r.out, /heartbeat: post failed; will retry$/m); }
+  assert.ok(!fs.existsSync(FLY()), "a refused post leaves no mark");
+  M.refuseStatus = false;
+  await tick();
+  assert.equal(beats().length, 1, "the next tick retries");
+});
+
+test("HB10 (pre-review of the PR314-r1 fix): HEARTBEAT_SECONDS below 600 counts as 600, so no setting posts on every tick", async () => {
+  for (const e of ["0", "1", "599"]) {
+    reset(); clear();
+    for (let i = 0; i < 4; i++) { const r = await tick([], { HEARTBEAT_SECONDS: e }); assert.equal(r.code, 0, r.out); }
+    assert.equal(beats().length, 1, `HEARTBEAT_SECONDS=${e}: one post, then nothing`);
+    fs.writeFileSync(LAST(), `${Math.floor(Date.now() / 1000) - 601}\n`);
+    await tick([], { HEARTBEAT_SECONDS: e });
+    assert.equal(beats().length, 2, `HEARTBEAT_SECONDS=${e}: another once 600 s have passed`);
+  }
+});
 
 test("AT18: only PRs whose head is in kkarnati1980/devos and whose author is allowed are trusted", () => {
   const got = trust(undefined, [

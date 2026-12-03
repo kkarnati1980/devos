@@ -5,7 +5,9 @@
 #   chmodded, opened or locked, the temp base and the state dir must be places no other uid can rearrange; a missing
 #   state dir is made with mkdir and then checked like an existing one. A non-regular lock is moved aside (never
 #   deleted) under a short state-dir lock; --dry-run changes nothing. The review runner never inherits the tick lock (fd 8).
-#   Review and heartbeat behaviour are unchanged from v1.6.0 (the heartbeat's rule 19 is part a0b, DEVOS-283).
+#   Review behaviour is unchanged from v1.6.0. Part a0b (DEVOS-283, rules 11, 19, 20): the heartbeat record holds only
+#   confirmed posts, an attempt mark gates each post and an unknown outcome is settled by reading main; both files are
+#   read strictly; gh_all fails any page that is not a JSON array.
 # v1.6.0 (DEVOS-195): a head whose only red runs are the floor-guard and ci-gate workflows (matched by file path,
 #   conclusion failure, floor-guard among them) is reviewed, so Codex can write FLOOR-GUARD KEEP lines. After a
 #   PASS with a KEEP line on such a head, the failed ci-gate run is re-run once (token needs Actions: write;
@@ -181,7 +183,9 @@ gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an erro
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
   code="$(curl "${args[@]}" "$API$path")" || { log "curl failed: $method $path"; return 1; }
-  [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; return 1; }
+  # Rule 19 (Codex PR314-r1-1): 2 = GitHub refused the request with a 4xx (nothing was stored); 1 = anything else that
+  # is not 2xx (curl failed, timed out, code 000, or any 5xx, after which GitHub may still have stored it).
+  [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; [[ "$code" =~ ^4[0-9][0-9]$ ]] && return 2; return 1; }
   cat "$TMP/resp"
 }
 redact() { sed -E 's/(sk-[A-Za-z0-9_*.-]{6})[A-Za-z0-9_*.-]*/\1[redacted]/g; s/(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/\1[redacted]/g'; }
@@ -197,6 +201,9 @@ gh_all() {
   while :; do
     gh_api GET "${path}&per_page=100&page=${page}" > "$chunk" || { rm -f "$acc" "$chunk"; return 1; }
     if [[ -n "$key" ]]; then jq -c ".${key}" "$chunk" > "$chunk.k" && mv "$chunk.k" "$chunk" || { rm -f "$acc" "$chunk"; return 1; }; fi
+    # Rule 20 (Codex PR314-r5-1): a read is a success only when its shape is proved. A 2xx page whose list (or whose
+    # field) is missing, null or not an array is a failed read, never an empty list ([] + null is []).
+    jq -e 'type == "array"' "$chunk" >/dev/null 2>&1 || { log "not a list: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
     jq -c -s '.[0] + .[1]' "$acc" "$chunk" > "$acc.n" && mv "$acc.n" "$acc" || { rm -f "$acc" "$chunk"; return 1; }
     n="$(jq 'length' "$chunk")"
     if (( n < 100 )) || (( page >= 30 )); then break; fi
@@ -337,6 +344,102 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   else echo "failure Codex CHANGES_REQUESTED ($label)" > "$STATE/$sha.state"; fi
 }
 
+hb_put() {  # <epoch> [name] -> 0 only when $STATE/<name> (default heartbeat.last) now holds it (fresh file, renamed)
+  local t="" f="$STATE/${2:-heartbeat.last}"
+  t="$(mktemp "$STATE/.heartbeat.XXXXXX" 2>/dev/null)" && echo "$1" > "$t" && mv -fT -- "$t" "$f" 2>/dev/null \
+    && return 0
+  rm -f -- "${t:-}"; return 1
+}
+hb_get() {  # <name> -> HB_V = the epoch in $STATE/<name>, or 0 when absent or invalid
+  # Rule 11: a state file is read only if it is a regular file, and only a bounded prefix (never a blocking read).
+  # Codex PR309-r2-2: at most 11 digits, so the value can never wrap in Bash's 64-bit arithmetic; anything else is 0.
+  # Codex PR312-r2-2: read with a sentinel and compare with the file's size, so a NUL or extra newline never passes;
+  # at most one trailing newline (hb_put writes one) is allowed; anything else counts as 0.
+  local f="$STATE/$1" raw="" nl=$'\n' v=0
+  if [[ -f "$f" && ! -L "$f" ]]; then
+    raw="$(head -c 32 -- "$f" 2>/dev/null && printf x)" || raw=""; raw="${raw%x}"
+    [[ "$(stat -c %s -- "$f" 2>/dev/null)" == "${#raw}" ]] && v="${raw%"$nl"}"
+  fi
+  [[ "$v" =~ ^(0|[1-9][0-9]{0,10})$ ]] || v=0
+  HB_V="$v"
+}
+# Heartbeat (v1.2.0): at most one per HEARTBEAT_SECONDS; a failed read or post is logged and retried on the next tick.
+# Rule 19 (design note after Codex PR313-r1..r5 and PR314-r1): two files with one meaning each, and a read, not a blind
+# re-post, settles a post whose outcome is unknown.
+#   heartbeat.last    holds only the time of a post known to have landed. It is never rolled back.
+#   heartbeat.attempt holds the time T of a post that was started; the status description carries T ("alive at T").
+#                     It is put in place (fresh file, renamed; rule 11) before the POST, and if it cannot be, nothing is
+#                     posted. It is removed when GitHub refused the post (a 4xx: nothing stored) or once T is recorded.
+# A mark newer than the record is an attempt whose outcome is unknown (a 5xx, no answer, a stopped tick, or a record
+# that could not be written). The next tick reads main's combined status (newest status per context): if a codex-review-watch status for T is there, T is
+# the last heartbeat (recorded, or used for this tick when the record cannot be written) and nothing is posted; if it
+# is not there, the post did not land on main and is retried now (AT16); if the read fails, nothing is posted and the
+# next tick tries again. So a post is only ever repeated when the earlier one verifiably did not land on the current
+# main: no failure mode can pile statuses up, whatever the tick rate. HEARTBEAT_SECONDS is at least 600 (one post per
+# tick is never configurable).
+heartbeat() {
+  local every="${HEARTBEAT_SECONDS:-3600}" now last att main iso
+  [[ "$every" =~ ^(0|[1-9][0-9]{0,10})$ ]] || every=3600   # pre-review: capped, never wraps
+  (( every >= 600 )) || every=600   # pre-review of PR314-r1 fix: never one post per tick
+  now="$(date -u +%s)"
+  hb_get heartbeat.last; last="$HB_V"
+  hb_get heartbeat.attempt; att="$HB_V"
+  (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
+  # Codex PR314-r4-1: an attempt mark in the future (the clock stepped back) is still settled by the read below.
+  if (( att > last )); then   # an attempt whose outcome is unknown: settle it with a read
+    if [[ $DRY -eq 1 ]]; then log "WOULD check whether the heartbeat of $att landed"
+    else
+      main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
+      [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
+      iso="$(date -u -d "@$att" +%FT%TZ)"
+      local found
+      # Codex PR314-r2-1: the combined status holds the newest status of each context, so no number of other
+      # statuses can hide ours. Only this watcher posts codex-review-watch, and it posts again only after T is
+      # settled, so the newest codex-review-watch on main is T's exactly when T landed.
+      # Codex PR314-r3-1: every page is read (gh_all). A list that reaches gh_all's 30-page cap may be cut short, so
+      # it proves nothing: it counts as a failed read, and nothing is posted.
+      found="$(gh_all "/repos/$REPO/commits/$main/status?x=1" statuses \
+        | jq -r --arg p "alive at $iso," 'if length >= 3000 then "cap" else [.[] | select(.context == "codex-review-watch" and ((.description // "") | startswith($p)))] | length end')" \
+        && [[ "$found" =~ ^[0-9]+$ ]] || { log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; }
+      if (( found > 0 )); then
+        last=$(( att <= now ? att : now ))   # a mark ahead of the clock counts as posted now, never in the future
+        if hb_put "$last"; then
+          rm -f -- "$STATE/heartbeat.attempt" 2>/dev/null || true   # a mark not newer than the record is ignored
+          log "heartbeat: the post of $iso had landed; recorded"
+        else
+          log "heartbeat: the post of $iso had landed; cannot record it, so the next tick checks again"
+        fi
+      else
+        log "heartbeat: the post of $iso did not land on main ${main:0:7}; retrying"
+      fi
+    fi
+  fi
+  (( now - last >= every )) || return 0
+  if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
+  if [[ -z "${main:-}" ]]; then
+    main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
+    [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
+  fi
+  local d; d="alive at $(date -u -d "@$now" +%FT%TZ), $count open PRs, $waiting waiting for green CI"
+  (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
+  jq -n --arg d "$d" \
+    '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
+  hb_put "$now" heartbeat.attempt || { log "heartbeat: cannot record state; not posting"; return 1; }
+  local prc=0
+  gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null || prc=$?
+  if (( prc == 2 )); then   # GitHub refused the post (4xx): nothing was stored, so the next tick retries (AT16)
+    rm -f -- "$STATE/heartbeat.attempt" 2>/dev/null || log "heartbeat: cannot clear the attempt mark; the next tick checks main first"
+    log "heartbeat: post failed; will retry"; return 1
+  elif (( prc != 0 )); then # a 5xx or no answer: GitHub may have stored it, so the next tick reads before it posts
+    log "heartbeat: post failed; will retry on the next tick if it did not land"; return 1
+  fi
+  if hb_put "$now"; then
+    rm -f -- "$STATE/heartbeat.attempt" 2>/dev/null || true   # a mark not newer than the record is ignored
+    log "heartbeat posted on main ${main:0:7}"
+  else
+    log "heartbeat posted on main ${main:0:7}; cannot record it, so the next tick finds it on main"
+  fi
+}
 waiting=0           # PRs whose CI is not green yet (heartbeat)
 unreadable=0        # PRs whose workflow runs could not be read (heartbeat)
 tick_now="$(date +%s)" # DEVOS-116 pre-review: one clock read per tick, so heads first seen green together tie
@@ -518,24 +621,4 @@ for f in "$STATE"/*.retry_at; do
   else log "${sha:0:7}: could not close the pending retry; will try again"; fi
 done
 
-# Heartbeat (v1.2.0): at most one per HEARTBEAT_SECONDS; a failure is logged and retried on the next tick.
-heartbeat() {
-  local every="${HEARTBEAT_SECONDS:-3600}" now last main
-  [[ "$every" =~ ^(0|[1-9][0-9]*)$ ]] || every=3600
-  now="$(date -u +%s)"
-  last="$(cat "$STATE/heartbeat.last" 2>/dev/null || echo 0)"
-  [[ "$last" =~ ^(0|[1-9][0-9]*)$ ]] || last=0
-  (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
-  (( now - last >= every )) || return 0
-  if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
-  main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
-  [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
-  local d; d="alive at $(date -u +%FT%TZ), $count open PRs, $waiting waiting for green CI"
-  (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
-  jq -n --arg d "$d" \
-    '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
-  gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null || { log "heartbeat: post failed; will retry"; return 1; }
-  echo "$now" > "$STATE/heartbeat.last" || { log "heartbeat: cannot write state"; return 1; }
-  log "heartbeat posted on main ${main:0:7}"
-}
 heartbeat || true
