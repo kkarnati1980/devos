@@ -17,7 +17,7 @@ const PR_SHA = "d".repeat(40);
 
 let srv, port, dir;
 let M;
-const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, totalBody: null, noDate: false, dateHeader: null });
+const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
 
 before(async () => {
   reset();
@@ -87,9 +87,8 @@ before(async () => {
         const newest = new Map(); for (const x of vis) newest.set(x.context, x);
         const list = [...newest.values()].reverse().map((x) => ({ context: x.context, state: x.state, description: x.description, created_at: x.created_at }));
         const per = Number(url.searchParams.get("per_page") || 30), page = Number(url.searchParams.get("page") || 1);
-        if (per === 1 && M.totalBody !== null) return send(200, M.totalBody);
-        if (per !== 1 && M.combinedBody !== null) return send(200, M.combinedBody);
-        if (per !== 1 && M.hide > 0 && vis.length < M.statuses.filter((x) => x.sha === cs[1]).length) M.hide--; // one tick's read
+        if (M.combinedBody !== null) return send(200, M.combinedBody);
+        if (M.hide > 0 && vis.length < M.statuses.filter((x) => x.sha === cs[1]).length) M.hide--; // one tick's read
         return send(200, { state: "success", total_count: list.length, statuses: list.slice((page - 1) * per, page * per) });
       }
       send(404, {});
@@ -259,30 +258,34 @@ exec ${real} -d "@$(( $(${real} +%s) + \${DATE_SHIFT:-0} ))" "$@"
   } finally { fs.rmSync(shim, { recursive: true, force: true }); }
 });
 
-test("HB10 (rule 20/23) an unprovable read posts nothing: bad total, short or malformed list, bad created_at, no Date", async () => {
+test("HB10 (rule 20/23/25) an unprovable read posts nothing: a total the same answer contradicts, over 100 contexts, malformed list, bad created_at, no Date", async () => {
   const ok = (st) => ({ state: "success", total_count: st.length, statuses: st });
   const ours = (o) => ({ context: "codex-review-watch", description: "alive at 2026-12-01T00:00:00Z, 0 open PRs, 0 waiting for green CI", created_at: "2026-12-01T00:00:00Z", ...o });
   const cases = [
-    ["total not a number", { totalBody: { total_count: "1", statuses: [] } }],
-    ["total two JSON values", { totalBody: '{"total_count":0}{"total_count":0}' }],
-    ["list short of the total", { totalBody: { total_count: 2, statuses: [] }, combinedBody: ok([ours({})]) }],
-    ["statuses null", { totalBody: { total_count: 0 }, combinedBody: { total_count: 0, statuses: null } }],
-    ["entry not an object", { totalBody: { total_count: 1 }, combinedBody: ok(["x"]) }],
-    ["ours without created_at", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ created_at: null })]) }],
-    ["ours with a non-ISO created_at", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ created_at: "yesterday" })]) }],
-    ["ours with a created_at ending in a newline (PR320-r1-1)", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ created_at: "2026-12-01T00:00:00Z\n" })]) }],
-    ["ours with a created_at holding a control character", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ created_at: "2026-12-01T00:00:00Z\r" })]) }],
-    ["ours with another description", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ description: "alive" })]) }],
-    ["ours with a two-line description", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ description: "alive at 2026-12-01T00:00:00Z, 0 open PRs, 0 waiting for green CI\nx" })]) }],
-    ["a context twice", { totalBody: { total_count: 2 }, combinedBody: ok([ours({}), ours({})]) }],
-    ["two contexts equal but for case (PR320-r5-1)", { totalBody: { total_count: 2 }, combinedBody: ok([ours({}), ours({ context: "Codex-Review-Watch" })]) }],
-    ["a case variant of ours is ours, and is checked (PR320-r5-1)", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ context: "Codex-Review-Watch", created_at: null })]) }],
+    ["total not a number", { combinedBody: { total_count: "1", statuses: [ours({})] } }],
+    ["two JSON values", { combinedBody: '{"total_count":0,"statuses":[]}{"total_count":0,"statuses":[]}' }],
+    ["list short of its own total", { combinedBody: { total_count: 2, statuses: [ours({})] } }],
+    ["a total of 1 with an empty list (PR321-r1-1)", { combinedBody: { total_count: 1, statuses: [] } }],
+    ["a list longer than its own total", { combinedBody: { total_count: 0, statuses: [ours({})] } }],
+    ["more than 100 contexts: a second page would be needed (rule 25)", { combinedBody: { total_count: 101, statuses: Array.from({ length: 101 }, (_, i) => ({ context: `ci/${i}`, created_at: "2026-12-01T00:00:00Z" })) } }],
+    ["statuses null", { combinedBody: { total_count: 0, statuses: null } }],
+    ["no statuses field", { combinedBody: { total_count: 0 } }],
+    ["entry not an object", { combinedBody: ok(["x"]) }],
+    ["ours without created_at", { combinedBody: ok([ours({ created_at: null })]) }],
+    ["ours with a non-ISO created_at", { combinedBody: ok([ours({ created_at: "yesterday" })]) }],
+    ["ours with a created_at ending in a newline (PR320-r1-1)", { combinedBody: ok([ours({ created_at: "2026-12-01T00:00:00Z\n" })]) }],
+    ["ours with a created_at holding a control character", { combinedBody: ok([ours({ created_at: "2026-12-01T00:00:00Z\r" })]) }],
+    ["ours with another description", { combinedBody: ok([ours({ description: "alive" })]) }],
+    ["ours with a two-line description", { combinedBody: ok([ours({ description: "alive at 2026-12-01T00:00:00Z, 0 open PRs, 0 waiting for green CI\nx" })]) }],
+    ["a context twice", { combinedBody: ok([ours({}), ours({})]) }],
+    ["two contexts equal but for case (PR320-r5-1)", { combinedBody: ok([ours({}), ours({ context: "Codex-Review-Watch" })]) }],
+    ["a case variant of ours is ours, and is checked (PR320-r5-1)", { combinedBody: ok([ours({ context: "Codex-Review-Watch", created_at: null })]) }],
     ["no Date header", { noDate: true }],
     ["a Date header of another shape", { dateHeader: "2026-12-01 00:00:00" }],
     ["a Date header with the wrong weekday (PR320-r2-1)", { dateHeader: "Mon, 04 Dec 2026 12:00:00 GMT" }],
     ["a Date header on 31 Feb", { dateHeader: "Tue, 31 Feb 2026 12:00:00 GMT" }],
-    ["ours with a created_at on 31 Feb", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ created_at: "2026-02-31T00:00:00Z" })]) }],
-    ["ours with a created_at at 24:00", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ created_at: "2026-12-01T24:00:00Z" })]) }],
+    ["ours with a created_at on 31 Feb", { combinedBody: ok([ours({ created_at: "2026-02-31T00:00:00Z" })]) }],
+    ["ours with a created_at at 24:00", { combinedBody: ok([ours({ created_at: "2026-12-01T24:00:00Z" })]) }],
   ];
   for (const [label, set] of cases) {
     reset(); clear(); M.clock = T0; Object.assign(M, set);
@@ -296,19 +299,19 @@ test("HB10 (rule 20/23) an unprovable read posts nothing: bad total, short or ma
   assert.match(rm.out, /heartbeat: (cannot read main|bad main sha)/);
   assert.equal(M.statuses.length, 0, "a main sha ending in a newline is not proved");
   reset(); clear(); M.clock = T0 + 60;   // PR320-r5-1: a fresh heartbeat under a case variant is ours, so none is due
-  M.totalBody = { total_count: 1 }; M.combinedBody = ok([ours({ context: "CODEX-REVIEW-WATCH", created_at: new Date(T0 * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") })]);
+  M.combinedBody = ok([ours({ context: "CODEX-REVIEW-WATCH", created_at: new Date(T0 * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") })]);
   await tick();
   assert.equal(beats().length, 0, "a case-variant heartbeat 60 s old is not missing");
   reset(); clear(); M.clock = T0;
-  M.totalBody = { total_count: 0 }; M.combinedBody = ok([]);
+  M.combinedBody = ok([]);
   await tick();
   assert.equal(beats().length, 1, "a real empty list is a success: due");
 });
 
-test("HB12 (pre-review 1) HEARTBEAT_SECONDS below 600 counts as 600; ours is found among 150 other contexts (2 pages)", async () => {
+test("HB12 (pre-review 1, rule 25) HEARTBEAT_SECONDS below 600 counts as 600; ours is found among 99 other contexts (one read of 100)", async () => {
   for (const v of ["0", "1", "599", "0600"]) {
     reset(); clear(); M.clock = T0;
-    for (let i = 0; i < 150; i++) M.statuses.push({ sha: MAIN, context: `ci/${i}`, state: "success", description: null, created_at: "2026-12-01T00:00:00Z" });
+    for (let i = 0; i < 99; i++) M.statuses.push({ sha: MAIN, context: `ci/${i}`, state: "success", description: null, created_at: "2026-12-01T00:00:00Z" });
     const env = { HEARTBEAT_SECONDS: v };
     await tick([], env);
     assert.equal(beats().length, 1, `${v}: first beat`);
@@ -317,6 +320,12 @@ test("HB12 (pre-review 1) HEARTBEAT_SECONDS below 600 counts as 600; ours is fou
     M.clock = T0 + 600; await tick([], env);
     assert.equal(beats().length, 2, `${v}: one at 600 s`);
   }
+  // Rule 25: 150 contexts need a second page, so the read is unprovable and nothing is posted.
+  reset(); clear(); M.clock = T0;
+  for (let i = 0; i < 150; i++) M.statuses.push({ sha: MAIN, context: `ci/${i}`, state: "success", description: null, created_at: "2026-12-01T00:00:00Z" });
+  const r = await tick();
+  assert.equal(beats().length, 0, "over 100 contexts: not posted");
+  assert.match(r.out, /not posting/);
 });
 
 test("HB13 (rule 24 a; PR320-r3-1, r4-1) curl parses GitHub's headers: an earlier block, a trailer, two Dates or none give no time", async () => {

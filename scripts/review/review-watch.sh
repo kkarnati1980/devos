@@ -562,26 +562,30 @@ hb_gh_now() {  # -> HB_NOW = epoch seconds from the Date header of GitHub's last
   [[ "$(LC_ALL=C date -u -d "@$HB_NOW" '+%a, %d %b %Y %H:%M:%S GMT')" == "$d" ]]
 }
 hb_newest() {  # -> HB_LAST = created_at (epoch) of main's newest codex-review-watch status, or "none"; HB_NOW; 3 = failed read
-  local total="" got=""
+  local got=""
   HB_LAST=""; HB_NOW=""
   # Rule 20: the combined status holds the newest status of each context, so no number of other statuses can hide
-  # ours. The list must hold exactly its total_count of contexts (read first, one JSON object), every entry an object
-  # with a string context, one per context (contexts compared after ascii_downcase, as GitHub does: rule 24 b,
-  # Codex PR320-r5-1), and ours with a one-line description of HB_DESC_RE's shape and a
-  # created_at in ISO form: exactly 20 characters and no control character, because jq's $ also matches before a
-  # final newline and $(...) strips it (Codex PR320-r1-1). A list at gh_all's 30-page cap may be cut short and proves nothing.
-  total="$(gh_api GET "/repos/$REPO/commits/$HB_MAIN/status?per_page=1" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].total_count | type) == "number" then .[0].total_count else empty end')" \
-    && [[ "$total" =~ ^(0|[1-9][0-9]{0,5})$ ]] || return 3
-  got="$(gh_all "/repos/$REPO/commits/$HB_MAIN/status?x=1" statuses \
-    | jq -r --arg re "$HB_DESC_RE" --arg iso "$HB_ISO_RE" --argjson total "$total" 'if length >= 3000 then "cap" elif length != $total then "short"
-        elif (all(.[]; type == "object" and (.context | type) == "string"
+  # ours. Rule 25 (a0b-4, Codex PR321-r1-1): ONE read, one answer. GET .../status?per_page=100 must be exactly one
+  # JSON object whose total_count is a number from 0 to 100 and whose statuses array holds exactly total_count
+  # entries. The count and the list then come from the same answer, so no second page or earlier read can contradict
+  # it. Above 100 contexts the list needs a second page and is unprovable: nothing is posted. Every entry must be an
+  # object with a string context, one per context (contexts compared after ascii_downcase, as GitHub does: rule 24 b,
+  # Codex PR320-r5-1), and ours with a one-line description of HB_DESC_RE's shape and a created_at in ISO form:
+  # exactly 20 characters and no control character, because jq's $ also matches before a final newline and $(...)
+  # strips it (Codex PR320-r1-1).
+  got="$(gh_api GET "/repos/$REPO/commits/$HB_MAIN/status?per_page=100" \
+    | jq -r -s --arg re "$HB_DESC_RE" --arg iso "$HB_ISO_RE" 'if length != 1 or (.[0] | type) != "object"
+          or (.[0].total_count | type) != "number" or (.[0].statuses | type) != "array" then "bad"
+        elif .[0].total_count > 100 then "cap"
+        elif (.[0].statuses | length) != .[0].total_count then "short"
+        else .[0].statuses | if (all(.[]; type == "object" and (.context | type) == "string"
               and (if (.context | ascii_downcase) == "codex-review-watch" then ((.description | type) == "string" and (.description | test($re))
                      and (.description | test("[[:cntrl:]]") | not) and (.created_at | type) == "string" and (.created_at | length) == 20
                      and (.created_at | test("[[:cntrl:]]") | not) and (.created_at | test($iso)))
                    else true end))
               and ((map(.context | ascii_downcase) | unique | length) == length) | not) then "bad"
-        else ([.[] | select((.context | ascii_downcase) == "codex-review-watch") | .created_at] | first // "none") end')" || return 3
-  # The Date header of the last page read: GitHub's time after the list was taken.
+        else ([.[] | select((.context | ascii_downcase) == "codex-review-watch") | .created_at] | first // "none") end end')" || return 3
+  # The Date header of that same answer: GitHub's time when the list was taken.
   hb_gh_now || { log "heartbeat: GitHub's answer has no usable Date header"; return 3; }
   if [[ "$got" == none ]]; then HB_LAST=none; return 0; fi
   [[ "$got" =~ $HB_ISO_RE ]] || return 3
