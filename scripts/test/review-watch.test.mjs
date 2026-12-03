@@ -215,6 +215,23 @@ test("HB7 (Codex PR309-r2-2): a timestamp too long for 64-bit arithmetic is inva
   }
 });
 
+test("HB8 (Codex PR312-r2-2): a recent timestamp followed by a NUL or extra newlines is invalid and never silences the heartbeat", async () => {
+  const recent = String(Math.floor(Date.now() / 1000) - 10);
+  for (const [label, v] of [["NUL", recent + "\0"], ["NUL then newline", recent + "\0\n"], ["two newlines", recent + "\n\n"]]) {
+    reset(); clear();
+    fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(LAST(), v);
+    const r = await tick();
+    assert.equal(r.code, 0, r.out);
+    assert.equal(beats().length, 1, `${label}: posted at once`);
+  }
+  reset(); clear();
+  fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(LAST(), recent + "\n");
+  await tick();
+  assert.equal(beats().length, 0, "a valid recent record (one newline) still holds the interval");
+});
+
 // DEVOS-113 (review-watch v1.1.3, AT14): a page bigger than the kernel's 128 KiB per-argument limit is listed in full.
 const AT14_HARNESS = `set -euo pipefail
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -911,6 +928,24 @@ test("AT23 (PR311-r4-1, rule 16): a temp base another uid could rearrange stops 
       } finally { fs.rmSync(a.d, { recursive: true, force: true }); }
     }
   } finally { for (const x of t.ext) fs.rmSync(x, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR312-r2-1, rule 17): a symlinked state dir stops the tick before it is chmodded, locked or recovered", async () => {
+  reset();
+  const a = appDir(); const t = { ext: [] };
+  try {
+    const target = extDir(t, 0o755);
+    fs.mkdirSync(path.join(target, "watch.lock")); fs.writeFileSync(path.join(target, "watch.lock", "keep"), "x");
+    fs.symlinkSync(target, path.join(a.d, "watch"));
+    const r = await tick([], { DEVOS_DIR: a.d, REVIEW_RUNNER: a.runner });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /ERROR the state dir .*\/watch is not safe: .*\/watch is a symlink/);
+    assert.equal(fs.statSync(target).mode & 0o777, 0o755, "the target keeps its mode");
+    assert.deepEqual(fs.readdirSync(target), ["watch.lock"], "nothing is moved aside in the target");
+    assert.equal(fs.readFileSync(path.join(target, "watch.lock", "keep"), "utf8"), "x");
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+    assert.ok(!fs.existsSync(a.ran), "the runner never ran");
+  } finally { fs.rmSync(a.d, { recursive: true, force: true }); for (const x of t.ext) fs.rmSync(x, { recursive: true, force: true }); }
 });
 
 test("AT23 (a1, PR308-r2-2): a non-regular lock is moved aside, never deleted; --dry-run leaves it untouched", async () => {

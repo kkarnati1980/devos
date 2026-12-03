@@ -125,6 +125,15 @@ CHAIN_WHY=""
 # tick with the state directory, its mode and the lock untouched.
 # Codex PR310-r1-2 (behaviour 10, AT17): a --dry-run tick creates and changes nothing, not even the state directory, its
 # mode or the lock file. It takes the lock only when a regular lock file already exists, opened read-only.
+# Codex PR312-r2-1 (rule 17): the state dir is checked before it is made, chmodded, opened or locked. An existing one
+# (or a link there) must pass rule 15 and be a directory no other uid can write; a missing one is made only in a $DIR
+# that passes the same check. Then the state-dir lock below serializes on a directory only the watcher can replace.
+CHAIN_WHY=""
+if [[ -e "$STATE" || -L "$STATE" ]]; then
+  { chain_safe "$STATE" && chain_dir "$STATE"; } || die "the state dir ${STATE:0:200} is not safe: $CHAIN_WHY"
+elif [[ $DRY -eq 0 ]]; then
+  { chain_safe "$DIR" && chain_dir "$DIR"; } || die "the state dir's parent ${DIR:0:200} is not safe: $CHAIN_WHY"
+fi
 if [[ $DRY -eq 0 ]]; then install -d -m 700 "$STATE"; fi
 # Rule 11 (Codex PR308-r1-1): the lock is opened only as a regular file; a FIFO there would block the open before any
 # readiness check or the heartbeat. Anything else is moved aside, never deleted (PR308-r2-2), and a --dry-run tick,
@@ -549,7 +558,13 @@ heartbeat() {
   # Rule 11: a state file is read only if it is a regular file, and only a bounded prefix (never a blocking read).
   # Codex PR309-r2-2: at most 11 digits, so the value can never wrap in Bash's 64-bit arithmetic; anything else is 0.
   local had=0; last=0
-  [[ -f "$STATE/heartbeat.last" && ! -L "$STATE/heartbeat.last" ]] && { had=1; last="$(head -c 32 -- "$STATE/heartbeat.last" 2>/dev/null)"; }
+  # Codex PR312-r2-2: read with a sentinel and compare with the file's size, so a NUL or extra newline never passes;
+  # at most one trailing newline (hb_put writes one) is allowed; anything else counts as 0.
+  local raw="" nl=$'\n'
+  if [[ -f "$STATE/heartbeat.last" && ! -L "$STATE/heartbeat.last" ]]; then
+    had=1; raw="$(head -c 32 -- "$STATE/heartbeat.last" 2>/dev/null && printf x)" || raw=""; raw="${raw%x}"
+    [[ "$(stat -c %s -- "$STATE/heartbeat.last" 2>/dev/null)" == "${#raw}" ]] && last="${raw%"$nl"}"
+  fi
   [[ "$last" =~ ^(0|[1-9][0-9]{0,10})$ ]] || last=0
   (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
   (( now - last >= every )) || return 0
