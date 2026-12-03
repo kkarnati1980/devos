@@ -32,6 +32,33 @@ before(async () => {
       if (p === "/repos/kkarnati1980/devos/pulls") return send(200, M.prs);
       if (p === "/repos/kkarnati1980/devos/commits/main" && M.hangMain) return; // never answers
       if (p === "/repos/kkarnati1980/devos/commits/main") return M.failMain ? send(502, {}) : send(200, { sha: MAIN });
+      const cs = p.match(/^\/repos\/kkarnati1980\/devos\/commits\/([0-9a-f]{40})\/status$/);  // rule 21: newest per context
+      if (cs && req.method === "GET") {
+        if (M.failStatusesGet) return send(502, {});
+        if (M.statusesShape) return send(200, { sha: cs[1], ...(M.statusesShape === "missing" ? {} : { statuses: M.statusesShape === "null" ? null : { n: 1 } }) });  // rule 20
+        const newest = new Map();
+        for (const x of M.statuses.filter((y) => y.sha === cs[1])) newest.set(x.context, x);
+        // Codex PR314-r3-1: paged like GitHub (per_page at most 100, default 30), newest first
+        const per = Math.min(Number(url.searchParams.get("per_page") || 30), 100), pg = Number(url.searchParams.get("page") || 1);
+        M.statusPages = (M.statusPages || 0) + 1;
+        let all = [...newest.values()].reverse();
+        if (M.badEntry) {  // Codex PR316-r1..r4: the right count, but a malformed entry in the heartbeat's slot
+          const at = all.findIndex((x) => x.context === "codex-review-watch");
+          const ok = "alive at 2020-01-01T00:00:00Z, 0 open PRs, 0 waiting for green CI, beat #1";
+          if (M.badEntry === "empty") all[at] = {};
+          else if (M.badEntry === "numeric context") all[at] = { ...all[at], context: 5 };
+          else if (M.badEntry === "no description") { const { description, ...rest } = all[at]; all[at] = rest; }
+          else if (M.badEntry === "null description") all[at] = { ...all[at], description: null };
+          else if (M.badEntry === "empty description") all[at] = { ...all[at], description: "" };
+          else if (M.badEntry === "newline after") all[at] = { ...all[at], description: ok + "\n" };
+          else if (M.badEntry === "newline before") all[at] = { ...all[at], description: "x\n" + ok };
+          else if (M.badEntry === "truncated description") all[at] = { ...all[at], description: all[at].description.slice(0, 25) };
+          else if (M.badEntry === "beat with a leading zero") all[at] = { ...all[at], description: ok.replace("#1", "#01") };
+          else all = [...all, { ...all[at], description: "x" }];  // "duplicate context"
+        }
+        if (M.shortStatusPage && pg > 1) return send(200, { sha: cs[1], total_count: all.length, statuses: [] });  // rule 20: a short page
+        return send(200, { sha: cs[1], total_count: all.length, statuses: all.slice((pg - 1) * per, pg * per) });
+      }
       if (p === "/repos/kkarnati1980/devos/actions/runs") {
         if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { workflow_runs: [{ workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
         if (M.runs) return send(200, { workflow_runs: M.runs });
@@ -67,8 +94,14 @@ before(async () => {
       }
       const st = p.match(/^\/repos\/kkarnati1980\/devos\/statuses\/([0-9a-f]{40})$/);
       if (st && req.method === "POST") {
+        const ours = JSON.parse(body).context === "codex-review-watch";
+        if (ours) M.beatTries = (M.beatTries || 0) + 1;  // every heartbeat POST
+        if (M.refuseStatus) return send(422, {});  // GitHub refused it: nothing stored
         if (M.failStatus) return send(500, {});
         M.statuses.push({ sha: st[1], ...JSON.parse(body) });
+        if (ours && M.storedThen500) return send(500, {});
+        if (ours && M.gatewayStatus) return send(504, {});
+        if (ours && M.hangStatusAfterRecord) return; // recorded, never answered
         return send(201, {});
       }
       send(404, {});
@@ -90,7 +123,13 @@ function tick(args = [], env = {}) {
 }
 const beats = () => M.statuses.filter((s) => s.context === "codex-review-watch");
 const LAST = () => path.join(dir, "watch", "heartbeat.last");
-const clear = () => fs.rmSync(LAST(), { force: true });
+const STATEF = () => path.join(dir, "watch", "heartbeat.state");  // rule 21: the one heartbeat record
+const clear = () => { for (const f of [LAST(), STATEF()]) fs.rmSync(f, { recursive: true, force: true }); };
+const now = () => Math.floor(Date.now() / 1000);
+const rec = (line) => { fs.mkdirSync(path.dirname(STATEF()), { recursive: true, mode: 0o700 }); fs.writeFileSync(STATEF(), line); };
+const recOf = () => fs.readFileSync(STATEF(), "utf8");
+const iso = (t) => new Date(t * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+const stored = (n, t = now() - 700) => M.statuses.push({ sha: MAIN, state: "success", context: "codex-review-watch", description: `alive at ${iso(t)}, 0 open PRs, 0 waiting for green CI, beat #${n}` });
 
 test("HB1 a tick posts one heartbeat on main with counts; the next tick within the interval posts none", async () => {
   reset(); clear();
@@ -100,18 +139,20 @@ test("HB1 a tick posts one heartbeat on main with counts; the next tick within t
   assert.equal(beats().length, 1);
   assert.equal(beats()[0].sha, MAIN);
   assert.equal(beats()[0].state, "success");
-  assert.match(beats()[0].description, /^alive at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ, 1 open PRs, 1 waiting for green CI$/);
+  assert.match(beats()[0].description, /^alive at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ, 1 open PRs, 1 waiting for green CI, beat #1$/);
+  assert.match(recOf(), /^1 settled \d+\n$/, "rule 21: one record, settled at the post's time");
   assert.ok(!r1.out.includes(TOKEN));
   const r2 = await tick();
   assert.equal(r2.code, 0, r2.out);
   assert.equal(beats().length, 1, "no second heartbeat inside the interval");
-  fs.writeFileSync(LAST(), String(Math.floor(Date.now() / 1000) - 3601));
+  rec(`1 settled ${Math.floor(Date.now() / 1000) - 3601}`);
   const r3 = await tick();
   assert.equal(r3.code, 0);
   assert.equal(beats().length, 2, "a new heartbeat once the default interval has passed");
-  fs.writeFileSync(LAST(), "9999999999");
+  rec("2 settled 9999999999");
   await tick();
   assert.equal(beats().length, 3, "a future timestamp never silences the heartbeat");
+  assert.match(beats()[2].description, /, beat #3$/);
 });
 
 test("HB2 a failed heartbeat never fails the tick and is retried on the next one", async () => {
@@ -145,6 +186,214 @@ test("HB3 --dry-run posts nothing and writes no heartbeat state; the token never
   assert.match(r.out, /WOULD post heartbeat/);
   assert.equal(M.statuses.length, 0);
   assert.equal(fs.existsSync(path.join(dir, "watch", "heartbeat.last")), false);
+  assert.equal(fs.existsSync(STATEF()), false, "rule 21: no heartbeat record either");
+  assert.ok(!r.out.includes(TOKEN));
+});
+
+// Rule 21 (part a0b-2, DEVOS-283): one record "<seq> <settled|pending> <time>", one atomic write, no clock in identity.
+const noTemp = () => assert.deepEqual(fs.readdirSync(path.join(dir, "watch")).filter((f) => f.startsWith(".heartbeat.")), [], "no temp file is left behind");
+const mvShim = () => {  // every rename of the heartbeat record fails while the flag file exists (as with an immutable file)
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-mv-"));
+  const realMv = execFileSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).trim();
+  const flag = path.join(shim, "fail");
+  fs.writeFileSync(path.join(shim, "mv"), `#!/bin/sh\ncase "$*" in *heartbeat.state*) [ -e ${flag} ] && exit 1 ;; esac\nexec ${realMv} "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(flag, "");
+  return { env: { PATH: `${shim}:${process.env.PATH}` }, heal: () => fs.rmSync(flag, { force: true }), done: () => fs.rmSync(shim, { recursive: true, force: true }) };
+};
+
+test("HB4 (rule 21): a record that cannot be written posts nothing, so no tick rate can pile statuses up", async () => {
+  reset(); clear();
+  fs.mkdirSync(STATEF(), { recursive: true });  // a directory in the record's place: the rename always fails
+  for (let i = 0; i < 3; i++) {
+    const r = await tick();
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /heartbeat: cannot record state; not posting/);
+  }
+  assert.equal(M.beatTries || 0, 0, "nothing is posted while the pending record cannot be written");
+  noTemp();
+  clear();
+  await tick();
+  assert.equal(beats().length, 1, "once the slot is clear, one post");
+  assert.ok(fs.statSync(STATEF()).isFile());
+});
+
+test("HB5 (rule 21, Codex PR316-r5-1): after a clock step back, a landed post whose settle write fails is never posted again and never silences the watcher", async () => {
+  reset(); clear();
+  const fut = now() + 5000;  // the clock stepped back after post #1 was started
+  rec(`1 pending ${fut}\n`); stored(1, fut);
+  const sh = mvShim();
+  try {
+    for (let i = 0; i < 3; i++) {
+      const r = await tick([], sh.env);
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /heartbeat: post #1 had landed; cannot record it, so the next tick checks again/);
+    }
+    assert.equal(M.beatTries || 0, 0, "the landed post is never posted again while the record cannot be written");
+    assert.equal(recOf(), `1 pending ${fut}\n`, "a failed write leaves the earlier, still-true record");
+    sh.heal();
+    { const r = await tick([], sh.env); assert.match(r.out, /heartbeat: post #1 had landed; recorded/); }
+    const [, s, t] = recOf().trim().split(" ");
+    assert.equal(s, "settled");
+    assert.ok(Number(t) <= now(), "a time ahead of the clock is recorded as now");
+    await tick([], sh.env);
+    assert.equal(M.beatTries || 0, 0, "and the interval holds: a step back delays at most one interval");
+    rec(`1 settled ${now() - 3601}\n`);
+    await tick([], sh.env);
+    assert.equal(beats().length, 2, "the next interval posts #2");
+    assert.match(beats()[1].description, /, beat #2$/);
+    noTemp();
+  } finally { sh.done(); }
+});
+
+test("HB6 (rule 21, Codex PR314-r1-1): an unknown outcome is settled by a read; a stored post is never posted again", async () => {
+  for (const [label, mode, env] of [
+    ["no answer", "hangStatusAfterRecord", { GH_TIMEOUT: "2" }],
+    ["a gateway 504", "gatewayStatus", {}],
+    ["a 500 after storing", "storedThen500", {}]]) {
+    reset(); clear(); M[mode] = true;
+    { const r = await tick([], env); assert.match(r.out, /heartbeat: post failed; will retry on the next tick if it did not land/, label); }
+    const t = recOf().match(/^1 pending (\d+)\n$/);
+    assert.ok(t, `${label}: the record is pending`);
+    { const r = await tick([], env); assert.match(r.out, /heartbeat: post #1 had landed; recorded/, label); }
+    assert.equal(M.beatTries, 1, `${label}: the stored post is not posted again`);
+    assert.equal(recOf(), `1 settled ${t[1]}\n`, `${label}: settled at its own time`);
+    for (let i = 0; i < 3; i++) await tick([], env);
+    assert.equal(M.beatTries, 1, `${label}: the interval holds`);
+  }
+  // A 500 that stored nothing: the next tick finds no beat #1 on main and retries at once (AT16), on every tick.
+  reset(); clear(); M.failStatus = true;
+  await tick(); await tick(); await tick();
+  assert.equal(M.beatTries, 3, "a 500 that stored nothing: retried on every next tick");
+  assert.equal(M.statuses.length, 0);
+  M.failStatus = false;
+  { const r = await tick(); assert.match(r.out, /heartbeat: post #3 did not land on main [0-9a-f]{7}; retrying/); }
+  await tick();
+  assert.equal(beats().length, 1, "then one post, and the interval holds");
+  assert.match(beats()[0].description, /, beat #4$/);
+  // A post GitHub refused (4xx): the old time stands, so the next tick retries at once (AT16) without a read.
+  const old = now() - 7200;
+  reset(); clear(); rec(`5 settled ${old}\n`); M.refuseStatus = true;
+  { const r = await tick(); assert.match(r.out, /heartbeat: post failed; will retry$/m); }
+  assert.equal(recOf(), `6 settled ${old}\n`, "the old time is kept");
+  M.refuseStatus = false;
+  { const r = await tick(); assert.doesNotMatch(r.out, /had landed|did not land/, "a settled record needs no read"); }
+  assert.equal(beats().length, 1, "the next tick retries");
+  assert.match(beats()[0].description, /, beat #7$/);
+});
+
+test("HB7 (rule 21, rule 20): a pending post is settled only by a read whose shape is proved", async () => {
+  for (const shape of ["missing", "null", "object", "short page", "empty", "numeric context", "duplicate context", "no description",
+    "null description", "empty description", "truncated description", "newline after", "newline before", "beat with a leading zero"]) {
+    reset(); clear();
+    rec(`1 pending ${now() - 700}\n`); stored(1);
+    if (shape === "short page") {  // ours first, so it sits on page 2 behind 150 newer contexts
+      for (let i = 0; i < 150; i++) M.statuses.push({ sha: MAIN, state: "success", context: `ctx-${i}`, description: "x" });
+      M.shortStatusPage = true;
+    } else if (["missing", "null", "object"].includes(shape)) M.statusesShape = shape;
+    else M.badEntry = shape;
+    const r = await tick();
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /heartbeat: cannot check whether the earlier post landed; will retry/, shape);
+    assert.equal(M.beatTries || 0, 0, `${shape}: no post on an unproved read`);
+    assert.match(recOf(), /^1 pending /, `${shape}: the record stays pending`);
+    M.statusesShape = null; M.shortStatusPage = false; M.badEntry = null;
+    const r2 = await tick();
+    assert.match(r2.out, /heartbeat: post #1 had landed; recorded/, shape);
+    assert.equal(M.beatTries || 0, 0, `${shape}: a good read finds the post; it is recorded, not posted again`);
+  }
+  // 150 newer statuses of other contexts never hide ours, and every page is read (Codex PR314-r2-1, PR314-r3-1).
+  reset(); clear(); rec(`1 pending ${now() - 700}\n`); stored(1);
+  for (let i = 0; i < 150; i++) M.statuses.push({ sha: MAIN, state: "success", context: `ci-${i}`, description: "x" });
+  { const r = await tick(); assert.match(r.out, /post #1 had landed; recorded/); }
+  assert.ok(M.statusPages >= 2, "the stored heartbeat was on page 2");
+  // No clock in identity: only "beat #<seq>" proves the post landed. An older beat, a v1.6.0 heartbeat (no number) or
+  // none at all means it did not land on this main, so it is retried now (AT16).
+  for (const [label, seed] of [["an older beat", () => stored(1)], ["a v1.6.0 heartbeat", () => M.statuses.push({ sha: MAIN, state: "success", context: "codex-review-watch", description: `alive at ${iso(now() - 700)}, 0 open PRs, 0 waiting for green CI` })], ["nothing on main", () => {}]]) {
+    reset(); clear(); rec(`2 pending ${now() - 700}\n`); seed();
+    const r = await tick();
+    assert.match(r.out, /heartbeat: post #2 did not land on main [0-9a-f]{7}; retrying/, label);
+    assert.equal(M.beatTries, 1, `${label}: one post`);
+    assert.match(beats().at(-1).description, /, beat #3$/, label);
+    assert.match(recOf(), /^3 settled \d+\n$/, label);
+  }
+  // A read that fails is a failed read: nothing is posted, and the next tick reads again.
+  reset(); clear(); rec(`1 pending ${now() - 700}\n`); stored(1); M.failStatusesGet = true;
+  { const r = await tick(); assert.match(r.out, /cannot check whether the earlier post landed/); }
+  { const r = await tick(); assert.match(r.out, /cannot check whether the earlier post landed/); }
+  M.failStatusesGet = false; M.failMain = true;
+  { const r = await tick(); assert.match(r.out, /heartbeat: cannot read main/); }
+  M.failMain = false;
+  await tick();
+  assert.equal(M.beatTries || 0, 0, "no blind re-post while the read fails");
+  assert.match(recOf(), /^1 settled /);
+  // A post on a main that has since moved: the new main has no beat #1, so one post there, then the interval.
+  reset(); clear(); rec(`1 pending ${now() - 700}\n`); M.statuses.push({ sha: "e".repeat(40), state: "success", context: "codex-review-watch", description: `alive at ${iso(now() - 700)}, 0 open PRs, 0 waiting for green CI, beat #1` });
+  await tick(); await tick();
+  assert.equal(M.beatTries, 1, "one post on the new main, then the interval holds");
+});
+
+test("HB8 (rule 11, Codex PR309-r2-2, PR312-r2-2): an invalid record starts again from nothing and never silences the heartbeat", async () => {
+  const recent = now() - 10;
+  for (const [label, v] of [["seq too long", `18446744073709551615 settled ${recent}`], ["time too long", "1 settled 999999999999"],
+    ["NUL", `1 settled ${recent}\0`], ["two newlines", `1 settled ${recent}\n\n`], ["unknown state", `1 bogus ${recent}\n`],
+    ["leading zero", `01 settled ${recent}\n`], ["extra field", `1 settled ${recent} x\n`], ["pending, no time", "1 pending\n"]]) {
+    reset(); clear(); rec(v);
+    const r = await tick();
+    assert.equal(r.code, 0, r.out);
+    assert.equal(M.beatTries, 1, `${label}: posted at once, with no read`);
+    assert.match(beats()[0].description, /, beat #1$/, label);
+    assert.match(recOf(), /^1 settled \d+\n$/, `${label}: replaced by a valid record`);
+  }
+  reset(); clear(); rec(`4 settled ${recent}\n`);
+  await tick();
+  assert.equal(beats().length, 0, "a valid recent record (one newline) holds the interval");
+  // A FIFO or a symlink record is never read (no blocking read) and counts as invalid.
+  for (const make of [(f) => execFileSync("mkfifo", [f]), (f) => fs.symlinkSync("/dev/zero", f)]) {
+    reset(); clear(); fs.mkdirSync(path.dirname(STATEF()), { recursive: true, mode: 0o700 }); make(STATEF());
+    const r = await tick();
+    assert.equal(r.code, 0, r.out);
+    assert.equal(beats().length, 1, "posted, never blocked");
+    assert.ok(fs.lstatSync(STATEF()).isFile(), "replaced by a regular file");
+  }
+});
+
+test("HB9 (rule 21): the upgrade from v1.6.0 reads heartbeat.last once and never writes it", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(LAST(), `${now() - 100}\n`);
+  await tick();
+  assert.equal(beats().length, 0, "a recent v1.6.0 heartbeat holds the interval");
+  assert.ok(!fs.existsSync(STATEF()), "and nothing is written");
+  fs.writeFileSync(LAST(), `${now() - 3700}\n`);
+  await tick();
+  assert.equal(beats().length, 1, "an old one is due");
+  assert.equal(fs.readFileSync(LAST(), "utf8"), `${now() - 3700}\n`, "heartbeat.last is never written");
+  fs.writeFileSync(LAST(), `${now() - 100}\n`);
+  rec(`1 settled ${now() - 3700}\n`);
+  await tick();
+  assert.equal(beats().length, 2, "once heartbeat.state exists, heartbeat.last is ignored");
+});
+
+test("HB10: HEARTBEAT_SECONDS below 600 counts as 600, so no setting posts on every tick", async () => {
+  for (const e of ["0", "1", "599"]) {
+    reset(); clear();
+    for (let i = 0; i < 4; i++) { const r = await tick([], { HEARTBEAT_SECONDS: e }); assert.equal(r.code, 0, r.out); }
+    assert.equal(beats().length, 1, `HEARTBEAT_SECONDS=${e}: one post, then nothing`);
+    rec(`1 settled ${now() - 601}\n`);
+    await tick([], { HEARTBEAT_SECONDS: e });
+    assert.equal(beats().length, 2, `HEARTBEAT_SECONDS=${e}: another once 600 s have passed`);
+  }
+});
+
+test("HB11 (AT17, rule 21): --dry-run with a pending record reads nothing, posts nothing and leaves the record", async () => {
+  const line = `3 pending ${now() - 700}\n`;
+  reset(); clear(); rec(line);
+  const r = await tick(["--dry-run"]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /WOULD check whether heartbeat #3 landed/);
+  assert.equal(M.beatTries || 0, 0);
+  assert.equal(M.statusPages || 0, 0);
+  assert.equal(recOf(), line, "the record is unchanged");
   assert.ok(!r.out.includes(TOKEN));
 });
 
