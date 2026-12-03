@@ -89,7 +89,11 @@ trusted_pr() {  # one PR object on stdin -> 0 only when its head is in $REPO and
 }
 die() { log "ERROR $*"; exit 1; }
 install -d -m 700 "$STATE"
-exec 8>"$STATE/watch.lock"
+# Rule 11 (Codex PR308-r1-1): the lock is opened only as a regular file. Anything else there (a FIFO would block the
+# open, before any readiness check or the heartbeat) is removed first; $STATE is the watcher's own 700 directory.
+LOCKF="$STATE/watch.lock"
+if [[ -L "$LOCKF" || ( -e "$LOCKF" && ! -f "$LOCKF" ) ]]; then rm -rf -- "$LOCKF" || die "cannot replace $LOCKF"; fi
+exec 8>>"$LOCKF"
 flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
 
 TMP="$(mktemp -d)"; chmod 700 "$TMP"; trap 'rm -rf "$TMP"' EXIT
@@ -381,7 +385,9 @@ reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the r
   # the tick past the timeout. The watcher waits only for `timeout`, then reads a bounded prefix.
   pout="$(mktemp "$TMP/probe.XXXXXX")" || { APP_WHY="cannot make a probe output file"; return 1; }
   local paths=("$APP_KEY" "$ENVF" "$TMP" "$ISOLATE" "$SELF" "$DIR" "$RUNNER" "${extra[@]}")
-  timeout -k 5 "$secs" "$ISOLATE" "$APP_KEY" "$ENVF" "$TMP" -- bash -c "$isolate_probe" probe "$nonce" "${paths[@]}" \
+  # Codex PR308-r1-2: the launcher and everything it starts may write at most 1 KiB to any file (RLIMIT_FSIZE is
+  # inherited and survives setsid), so a detached child cannot fill the disk through the output file.
+  ( ulimit -f 1; exec timeout -k 5 "$secs" "$ISOLATE" "$APP_KEY" "$ENVF" "$TMP" -- bash -c "$isolate_probe" probe "$nonce" "${paths[@]}" ) \
     >"$pout" 2>/dev/null </dev/null 8>&- || rc=$?   # 8>&-: the tick lock never reaches the reviewer uid or its children
   out="$(head -c 512 -- "$pout")"; rm -f -- "$pout"
   (( rc != 124 && rc != 137 )) || { APP_WHY="the reviewer isolation probe timed out after ${secs}s"; return 1; }
