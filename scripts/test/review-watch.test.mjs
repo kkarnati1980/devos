@@ -35,6 +35,7 @@ before(async () => {
       const cs = p.match(/^\/repos\/kkarnati1980\/devos\/commits\/([0-9a-f]{40})\/status$/);  // rule 21: newest per context
       if (cs && req.method === "GET") {
         if (M.failStatusesGet) return send(502, {});
+        if (M.twoValueTotal && url.searchParams.get("per_page") === "1") { res.writeHead(200, { "content-type": "application/json" }); return res.end('{"total_count":0}{}'); }  // PR319-r1-2
         if (M.statusesShape) return send(200, { sha: cs[1], total_count: 1, ...(M.statusesShape === "missing" ? {} : { statuses: M.statusesShape === "null" ? null : { n: 1 } }) });  // rule 20: the total is right, so gh_all's own check must refuse the list
         const newest = new Map();
         for (const x of M.statuses.filter((y) => y.sha === cs[1])) newest.set(x.context, x);
@@ -97,6 +98,7 @@ before(async () => {
         const ours = JSON.parse(body).context === "codex-review-watch";
         if (ours) M.beatTries = (M.beatTries || 0) + 1;  // every heartbeat POST
         if (M.refuseStatus) return send(422, {});  // GitHub refused it: nothing stored
+        if (ours && M.hangStatus) return; // no answer, and nothing stored (yet)
         if (M.failStatus) return send(500, {});
         M.statuses.push({ sha: st[1], ...JSON.parse(body) });
         if (ours && M.storedThen500) return send(500, {});
@@ -254,12 +256,31 @@ test("HB6 (rule 21, Codex PR314-r1-1): an unknown outcome is settled by a read; 
     { const r = await tick([], env); assert.match(r.out, /heartbeat: post failed; will retry on the next tick if it did not land/, label); }
     const t = recOf().match(/^1 pending (\d+)\n$/);
     assert.ok(t, `${label}: the record is pending`);
+    // Codex PR319-r1-1: with no answer the pending time is the end of the in-flight window (GH_TIMEOUT + 60 s ahead);
+    // an answered 5xx narrows it to the post's time.
+    if (mode === "hangStatusAfterRecord") assert.ok(Number(t[1]) >= now() + 55, `${label}: the window is still open`);
+    else assert.ok(Number(t[1]) <= now(), `${label}: an answer closes the window`);
     { const r = await tick([], env); assert.match(r.out, /heartbeat: post #1 had landed; recorded/, label); }
     assert.equal(M.beatTries, 1, `${label}: the stored post is not posted again`);
-    assert.equal(recOf(), `1 settled ${t[1]}\n`, `${label}: settled at its own time`);
+    if (mode === "hangStatusAfterRecord") {  // its window is still ahead of the clock, so it is recorded as now
+      const got = Number(recOf().match(/^1 settled (\d+)\n$/)[1]);
+      assert.ok(got <= now() && got >= now() - 10, `${label}: settled as now, never in the future`);
+    } else assert.equal(recOf(), `1 settled ${t[1]}\n`, `${label}: settled at its own time`);
     for (let i = 0; i < 3; i++) await tick([], env);
     assert.equal(M.beatTries, 1, `${label}: the interval holds`);
   }
+  // Codex PR319-r1-1: no answer and nothing on main yet. The request may still land, so no read inside the window
+  // authorises a second post; once the window has passed, the next read that finds nothing retries (AT16).
+  reset(); clear(); M.hangStatus = true;
+  await tick([], { GH_TIMEOUT: "2" });
+  M.hangStatus = false;
+  for (let i = 0; i < 2; i++) { const r = await tick([], { GH_TIMEOUT: "2" }); assert.match(r.out, /heartbeat: post #1 not on main [0-9a-f]{7} yet and may still be in flight; will check again/); }
+  assert.equal(M.beatTries, 1, "no second post while the first may still be in flight");
+  assert.match(recOf(), /^1 pending /);
+  rec(`1 pending ${now() - 1}\n`);  // the window has passed
+  { const r = await tick([], { GH_TIMEOUT: "2" }); assert.match(r.out, /heartbeat: post #1 did not land on main [0-9a-f]{7}; retrying/); }
+  assert.equal(M.beatTries, 2, "then one retry");
+  assert.match(beats().at(-1).description, /, beat #2$/);
   // A 500 that stored nothing: the next tick finds no beat #1 on main and retries at once (AT16), on every tick.
   reset(); clear(); M.failStatus = true;
   await tick(); await tick(); await tick();
@@ -317,6 +338,12 @@ test("HB7 (rule 21, rule 20): a pending post is settled only by a read whose sha
     assert.match(beats().at(-1).description, /, beat #3$/, label);
     assert.match(recOf(), /^3 settled \d+\n$/, label);
   }
+  // Codex PR319-r1-2: a total answer holding two JSON values is a failed read, never "0, so not there".
+  reset(); clear(); rec(`1 pending ${now() - 700}\n`); stored(1); M.twoValueTotal = true;
+  { const r = await tick(); assert.match(r.out, /cannot check whether the earlier post landed/); }
+  assert.equal(M.beatTries || 0, 0, "no post on a total with two values");
+  M.twoValueTotal = false;
+  { const r = await tick(); assert.match(r.out, /post #1 had landed; recorded/); }
   // A read that fails is a failed read: nothing is posted, and the next tick reads again.
   reset(); clear(); rec(`1 pending ${now() - 700}\n`); stored(1); M.failStatusesGet = true;
   { const r = await tick(); assert.match(r.out, /cannot check whether the earlier post landed/); }

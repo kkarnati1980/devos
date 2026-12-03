@@ -182,9 +182,9 @@ gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an erro
   local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}' -X "$method" -H @"$TMP/auth"
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
-  code="$(curl "${args[@]}" "$API$path")" || { log "curl failed: $method $path"; return 1; }
-  # Rule 21 (part a0b-2): 2 = GitHub refused the request with a 4xx (nothing was stored); 1 = anything else that is
-  # not 2xx (curl failed, timed out, code 000, or any 5xx, after which GitHub may still have stored it).
+  code="$(curl "${args[@]}" "$API$path")" || { log "curl failed: $method $path"; return 3; }
+  # Rule 21 (part a0b-2): 2 = GitHub refused the request with a 4xx (nothing was stored); 3 = no answer (curl failed or
+  # timed out: the request may still be in flight); 1 = any other answer that is not 2xx (a 5xx, or code 000).
   [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; [[ "$code" =~ ^4[0-9][0-9]$ ]] && return 2; return 1; }
   cat "$TMP/resp"
 }
@@ -532,7 +532,8 @@ done
 #   settled <time>  the last post known to have landed (or none) was at <time>; the next is due <every> after it.
 #   pending <time>  post #<seq> was started at <time> and its outcome is unknown; the description carries "beat #<seq>".
 # Before a post the record becomes "<seq+1> pending <now>"; if that write fails, nothing is posted. After the post:
-# 2xx -> "<seq+1> settled <now>"; 4xx (GitHub stored nothing) -> "<seq+1> settled <old time>", so the next tick retries
+# (Codex PR319-r1-1: the pending time is now + GH_TIMEOUT + 60, the end of the window in which the POST may still land; a
+# 5xx answer narrows it to now.) 2xx -> "<seq+1> settled <now>"; 4xx (GitHub stored nothing) -> "<seq+1> settled <old time>", so the next tick retries
 # at once (AT16); anything else -> left pending. A pending record is settled only by a read of main's combined status
 # whose shape is proved (rule 20): our newest entry carries "beat #<seq>" -> settled at its time (never later than now);
 # it does not -> the post did not land on this main and is retried now; the read fails -> nothing is posted. Time never
@@ -580,7 +581,8 @@ hb_landed() {  # <seq> -> 0 post #<seq> is main's newest codex-review-watch stat
   # object with a string context and a string (or null) description, one per context, and ours of HB_DESC_RE's shape
   # (Codex PR314-r2/r3, PR316-r1..r4). The combined status holds the newest status of each context, so no number of
   # other statuses can hide ours; a list at gh_all's 30-page cap may be cut short and proves nothing.
-  total="$(gh_api GET "/repos/$REPO/commits/$HB_MAIN/status?per_page=1" | jq -r 'if (.total_count | type) == "number" then .total_count else empty end')" \
+  # Codex PR319-r1-2: the total's answer must be exactly one JSON value (jq -s), as each gh_all page must be.
+  total="$(gh_api GET "/repos/$REPO/commits/$HB_MAIN/status?per_page=1" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].total_count | type) == "number" then .[0].total_count else empty end')" \
     && [[ "$total" =~ ^(0|[1-9][0-9]{0,5})$ ]] || return 3
   got="$(gh_all "/repos/$REPO/commits/$HB_MAIN/status?x=1" statuses \
     | jq -r --arg re "$HB_DESC_RE" --argjson total "$total" 'if length >= 3000 then "cap" elif length != $total then "short"
@@ -596,7 +598,7 @@ hb_landed() {  # <seq> -> 0 post #<seq> is main's newest codex-review-watch stat
   return 1
 }
 heartbeat() {
-  local every="${HEARTBEAT_SECONDS:-3600}" now seq st t d prc=0 rc=0
+  local every="${HEARTBEAT_SECONDS:-3600}" now seq st t d prc=0 rc=0 grace=$(( GH_TIMEOUT + 60 ))
   [[ "$every" =~ ^(0|[1-9][0-9]{0,10})$ ]] || every=3600   # capped, never wraps
   (( every >= 600 )) || every=600   # no setting posts on every tick
   now="$(date -u +%s)"; HB_MAIN=""   # never inherited from the environment
@@ -612,6 +614,11 @@ heartbeat() {
       else log "heartbeat: post #$seq had landed; cannot record it, so the next tick checks again"; fi
       return 0
     fi
+    # Codex PR319-r1-1: a post whose request may still be in flight (no answer yet) is not proved absent by a read;
+    # its record's time is the end of that window, so it is retried only once the window has passed.
+    if (( t > now && t - now <= grace )); then
+      log "heartbeat: post #$seq not on main ${HB_MAIN:0:7} yet and may still be in flight; will check again"; return 1
+    fi
     log "heartbeat: post #$seq did not land on main ${HB_MAIN:0:7}; retrying"   # AT16: retried now
     t=0
   fi
@@ -626,12 +633,17 @@ heartbeat() {
   [[ "$d" =~ $HB_DESC_RE ]] || { log "heartbeat: description has an unexpected shape; not posting"; return 1; }
   jq -n --arg d "$d" \
     '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
-  hb_put "$((seq + 1))" pending "$now" || { log "heartbeat: cannot record state; not posting"; return 1; }
+  # Codex PR319-r1-1: the pending time is the end of the in-flight window (the POST's own timeout plus 60 s), so no read
+  # before it can authorise a second post while the first may still land. An answered failure narrows it (below).
+  hb_put "$((seq + 1))" pending "$((now + grace))" || { log "heartbeat: cannot record state; not posting"; return 1; }
   gh_api POST "/repos/$REPO/statuses/$HB_MAIN" "$TMP/heartbeat.json" >/dev/null || prc=$?
   if (( prc == 2 )); then   # GitHub refused it (4xx): nothing stored, so the old time stands and the next tick retries
     hb_put "$((seq + 1))" settled "$t" || log "heartbeat: cannot record the refusal; the next tick checks main first"
     log "heartbeat: post failed; will retry"; return 1
-  elif (( prc != 0 )); then   # a 5xx or no answer: GitHub may have stored it, so the next tick reads before it posts
+  elif (( prc == 3 )); then   # no answer: GitHub may still store it; the next read after the window settles it
+    log "heartbeat: post failed; will retry on the next tick if it did not land"; return 1
+  elif (( prc != 0 )); then   # a 5xx: answered, so nothing is in flight; GitHub may have stored it, so the next tick reads
+    hb_put "$((seq + 1))" pending "$now" || true   # a failed write keeps the longer window: later, never sooner
     log "heartbeat: post failed; will retry on the next tick if it did not land"; return 1
   fi
   if hb_put "$((seq + 1))" settled "$now"; then log "heartbeat #$((seq + 1)) posted on main ${HB_MAIN:0:7}"
