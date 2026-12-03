@@ -35,7 +35,7 @@ before(async () => {
       const cs = p.match(/^\/repos\/kkarnati1980\/devos\/commits\/([0-9a-f]{40})\/status$/);  // rule 21: newest per context
       if (cs && req.method === "GET") {
         if (M.failStatusesGet) return send(502, {});
-        if (M.statusesShape) return send(200, { sha: cs[1], ...(M.statusesShape === "missing" ? {} : { statuses: M.statusesShape === "null" ? null : { n: 1 } }) });  // rule 20
+        if (M.statusesShape) return send(200, { sha: cs[1], total_count: 1, ...(M.statusesShape === "missing" ? {} : { statuses: M.statusesShape === "null" ? null : { n: 1 } }) });  // rule 20: the total is right, so gh_all's own check must refuse the list
         const newest = new Map();
         for (const x of M.statuses.filter((y) => y.sha === cs[1])) newest.set(x.context, x);
         // Codex PR314-r3-1: paged like GitHub (per_page at most 100, default 30), newest first
@@ -294,6 +294,7 @@ test("HB7 (rule 21, rule 20): a pending post is settled only by a read whose sha
     const r = await tick();
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /heartbeat: cannot check whether the earlier post landed; will retry/, shape);
+    if (["missing", "null", "object"].includes(shape)) assert.match(r.out, /not a list: GET \/repos\/kkarnati1980\/devos\/commits\/[0-9a-f]{40}\/status/, `${shape}: refused by gh_all's rule 20 check`);
     assert.equal(M.beatTries || 0, 0, `${shape}: no post on an unproved read`);
     assert.match(recOf(), /^1 pending /, `${shape}: the record stays pending`);
     M.statusesShape = null; M.shortStatusPage = false; M.badEntry = null;
@@ -364,10 +365,11 @@ test("HB9 (rule 21): the upgrade from v1.6.0 reads heartbeat.last once and never
   await tick();
   assert.equal(beats().length, 0, "a recent v1.6.0 heartbeat holds the interval");
   assert.ok(!fs.existsSync(STATEF()), "and nothing is written");
-  fs.writeFileSync(LAST(), `${now() - 3700}\n`);
+  const oldLast = `${now() - 3700}\n`;
+  fs.writeFileSync(LAST(), oldLast);
   await tick();
   assert.equal(beats().length, 1, "an old one is due");
-  assert.equal(fs.readFileSync(LAST(), "utf8"), `${now() - 3700}\n`, "heartbeat.last is never written");
+  assert.equal(fs.readFileSync(LAST(), "utf8"), oldLast, "heartbeat.last is never written");
   fs.writeFileSync(LAST(), `${now() - 100}\n`);
   rec(`1 settled ${now() - 3700}\n`);
   await tick();
