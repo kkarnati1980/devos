@@ -653,14 +653,16 @@ heartbeat() {
     hb_newest || { log "heartbeat: cannot read main's newest heartbeat; not posting"; return 1; }
     if [[ "$HB_GOT" != none ]] || (( HB_INVALID == 1 )); then
       seq=0; [[ "$HB_GOT" == none ]] || seq="$HB_GOT"
-      (( seq < 99999999999 )) || seq=0
+      (( seq < 99999999999 )) || { log "heartbeat: beat number at its cap; not posting (see rule 22)"; return 1; }
       pnow="$(date -u +%s)"
       hb_put "$((seq + 1))" pending "$((pnow + grace))" || { log "heartbeat: cannot record state; not posting"; return 1; }
       log "heartbeat: no valid record; post #$((seq + 1)) may still be in flight, so nothing is posted before its window has passed"
       return 0
     fi
   fi
-  (( seq < 99999999999 )) || seq=0   # pre-review: the number stays within 11 digits
+  # Pre-review of PR319-r4 (low 3): the number never wraps, since a wrap to #1 would make every later failure read as
+  # landed under rule 22's "#seq or later". At the 11-digit cap nothing is posted and the silence is the alarm.
+  (( seq < 99999999999 )) || { log "heartbeat: beat number at its cap; not posting (see rule 22)"; return 1; }
   d="alive at $(date -u -d "@$now" +%FT%TZ), $count open PRs, $waiting waiting for green CI"
   (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
   d="$d, beat #$((seq + 1))"
@@ -680,8 +682,8 @@ heartbeat() {
   elif (( prc == 3 )); then   # no answer: GitHub may still store it; the next read after the window settles it
     log "heartbeat: post failed; will retry on the next tick if it did not land"; return 1
   elif (( prc != 0 )); then   # GitHub itself answered (a 500 or 503): it may have stored it, so the next tick reads first
-    # Codex PR319-r4-1 disputed (contract, PR319-r4 notes): AT16 retries a failed post on the next tick, and ticks are
-    # 180 s apart, longer than any window, so keeping the window here would protect nothing and break AT16.
+    # Codex PR319-r4-1 disputed (contract, PR319-r4 notes): AT16 (HB2, on main) retries a failed post on the next tick,
+    # including a tick that comes sooner than the window; GitHub answered, so a gateway is not holding the write.
     hb_put "$((seq + 1))" pending "$now" || true   # a failed write keeps the longer window: later, never sooner
     log "heartbeat: post failed; will retry on the next tick if it did not land"; return 1
   fi

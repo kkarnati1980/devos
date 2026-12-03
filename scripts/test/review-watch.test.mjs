@@ -414,6 +414,9 @@ test("HB8 (rule 11, Codex PR309-r2-2, PR312-r2-2, rule 22): an invalid record is
     assert.ok(Date.now() - t0 < 15000, "never blocked");
     assert.ok(fs.lstatSync(STATEF()).isFile(), "replaced by a regular file");
     assert.match(recOf(), /^1 pending \d+\n$/);
+    rec(`1 pending ${now() - 1}\n`);  // the window has passed
+    await tick();
+    assert.equal(beats().length, 1, "then posted, never silenced");
   }
 });
 
@@ -503,6 +506,10 @@ test("HB13 (rule 22, Codex PR319-r3-2, r4-2): with no valid record a number is n
     assert.equal(M.beatTries || 0, 0, `${mode}: nothing posted`);
     assert.ok(!fs.existsSync(STATEF()), `${mode}: no record written`);
   }
+  // Pre-review low 3: at the 11-digit cap the number never wraps to #1; nothing is posted.
+  reset(); clear(); rec(`99999999999 settled ${now() - 7200}\n`);
+  { const r = await tick(); assert.match(r.out, /heartbeat: beat number at its cap; not posting/); }
+  assert.equal(M.beatTries || 0, 0, "no wrap");
   // A first run (no record, no numbered beat on main) posts #1 at once (AT15).
   reset(); clear();
   await tick();
