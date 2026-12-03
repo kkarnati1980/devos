@@ -384,7 +384,7 @@ test("HB7 (rule 21, rule 20): a pending post is settled only by a read whose sha
   assert.equal(M.beatTries, 1, "one post on the new main, then the interval holds");
 });
 
-test("HB8 (rule 11, Codex PR309-r2-2, PR312-r2-2): an invalid record starts again from nothing and never silences the heartbeat", async () => {
+test("HB8 (rule 11, Codex PR309-r2-2, PR312-r2-2, rule 22): an invalid record is replaced, waits out one window and never silences the heartbeat", async () => {
   const recent = now() - 10;
   for (const [label, v] of [["seq too long", `18446744073709551615 settled ${recent}`], ["time too long", "1 settled 999999999999"],
     ["NUL", `1 settled ${recent}\0`], ["two newlines", `1 settled ${recent}\n\n`], ["unknown state", `1 bogus ${recent}\n`],
@@ -392,9 +392,15 @@ test("HB8 (rule 11, Codex PR309-r2-2, PR312-r2-2): an invalid record starts agai
     reset(); clear(); rec(v);
     const r = await tick();
     assert.equal(r.code, 0, r.out);
-    assert.equal(M.beatTries, 1, `${label}: posted at once (after one read of main's newest beat, PR319-r3-2)`);
-    assert.match(beats()[0].description, /, beat #1$/, label);
-    assert.match(recOf(), /^1 settled \d+\n$/, `${label}: replaced by a valid record`);
+    // Rule 22: a post of the lost record may still be in flight, so its window is waited out before anything is posted.
+    assert.match(r.out, /heartbeat: no valid record; post #1 may still be in flight/, label);
+    assert.equal(M.beatTries || 0, 0, `${label}: nothing posted inside the window`);
+    assert.match(recOf(), /^1 pending \d+\n$/, `${label}: replaced by a valid record`);
+    rec(`1 pending ${now() - 1}\n`);  // the window has passed
+    { const r2 = await tick(); assert.match(r2.out, /heartbeat: post #1 did not land on main [0-9a-f]{7}; retrying/, label); }
+    assert.equal(M.beatTries, 1, `${label}: then posted, never silenced`);
+    assert.match(beats()[0].description, /, beat #2$/, label);
+    assert.match(recOf(), /^2 settled \d+\n$/, label);
   }
   reset(); clear(); rec(`4 settled ${recent}\n`);
   await tick();
@@ -402,10 +408,12 @@ test("HB8 (rule 11, Codex PR309-r2-2, PR312-r2-2): an invalid record starts agai
   // A FIFO or a symlink record is never read (no blocking read) and counts as invalid.
   for (const make of [(f) => execFileSync("mkfifo", [f]), (f) => fs.symlinkSync("/dev/zero", f)]) {
     reset(); clear(); fs.mkdirSync(path.dirname(STATEF()), { recursive: true, mode: 0o700 }); make(STATEF());
+    const t0 = Date.now();
     const r = await tick();
     assert.equal(r.code, 0, r.out);
-    assert.equal(beats().length, 1, "posted, never blocked");
+    assert.ok(Date.now() - t0 < 15000, "never blocked");
     assert.ok(fs.lstatSync(STATEF()).isFile(), "replaced by a regular file");
+    assert.match(recOf(), /^1 pending \d+\n$/);
   }
 });
 
@@ -463,20 +471,30 @@ test("HB12 (rule 21, Codex PR319-r3-1): the in-flight window starts after the re
   assert.ok(w >= end + 58, `the window ends ${w - end} s after the tick, not inside the margin`);
 });
 
-test("HB13 (rule 21, Codex PR319-r3-2): with no valid record the beat number starts above main's newest, so an old beat never proves a new post", async () => {
+test("HB13 (rule 22, Codex PR319-r3-2, r4-2): with no valid record a number is never reused and a post that may be in flight is waited out", async () => {
   for (const [label, setup] of [["absent", () => {}], ["invalid", () => rec("garbage\n")]]) {
     reset(); clear(); setup(); stored(1);      // an old beat #1 is still main's newest heartbeat
-    M.hangStatus = true;                         // the new post has no answer and never lands
-    await tick([], { GH_TIMEOUT: "2" });
-    assert.equal(M.beatTries, 1, label);
-    assert.match(recOf(), /^2 pending \d+\n$/, `${label}: the new post is #2, not a second #1`);
-    M.hangStatus = false;
-    rec(`2 pending ${now() - 1}\n`);            // its window has passed
-    { const r = await tick([], { GH_TIMEOUT: "2" }); assert.match(r.out, /heartbeat: post #2 did not land on main [0-9a-f]{7}; retrying/, `${label}: the old #1 is not taken as proof`); }
-    assert.equal(M.beatTries, 2, `${label}: retried once`);
+    { const r = await tick(); assert.match(r.out, /heartbeat: no valid record; post #2 may still be in flight/, label); }
+    assert.equal(M.beatTries || 0, 0, `${label}: nothing posted inside the window`);
+    assert.match(recOf(), /^2 pending \d+\n$/, `${label}: the next number is above main's newest`);
+    rec(`2 pending ${now() - 1}\n`);            // its window has passed and #2 never landed
+    { const r = await tick(); assert.match(r.out, /heartbeat: post #2 did not land on main [0-9a-f]{7}; retrying/, `${label}: the old #1 is not taken as proof`); }
+    assert.equal(M.beatTries, 1, `${label}: one post`);
     assert.match(beats().at(-1).description, /, beat #3$/, label);
   }
-  // The read that sets the number must succeed and have a proved shape; otherwise nothing is posted.
+  // Codex PR319-r4-2: beat #8 of the lost record was still in flight (#7 visible). It is adopted, not posted again.
+  reset(); clear(); stored(7);
+  await tick();
+  assert.match(recOf(), /^8 pending \d+\n$/);
+  stored(8, now() - 5);                          // the old #8 lands inside the window
+  { const r = await tick(); assert.match(r.out, /heartbeat: post #8 had landed; recorded/); }
+  assert.equal(M.beatTries || 0, 0, "the in-flight post is never posted again");
+  // A newer beat than the pending one also settles it, at the newest number, so no number goes backwards.
+  reset(); clear(); rec(`2 pending ${now() + 30}\n`); stored(5, now() - 5);
+  { const r = await tick(); assert.match(r.out, /heartbeat: post #5 had landed; recorded/); }
+  assert.match(recOf(), /^5 settled \d+\n$/);
+  assert.equal(M.beatTries || 0, 0);
+  // The read that sets the number must succeed and have a proved shape; otherwise nothing is posted or written.
   for (const mode of ["failStatusesGet", "badEntry"]) {
     reset(); clear(); stored(1); M[mode] = mode === "badEntry" ? "empty" : true;
     const r = await tick();
@@ -485,7 +503,7 @@ test("HB13 (rule 21, Codex PR319-r3-2): with no valid record the beat number sta
     assert.equal(M.beatTries || 0, 0, `${mode}: nothing posted`);
     assert.ok(!fs.existsSync(STATEF()), `${mode}: no record written`);
   }
-  // No heartbeat on main yet: the first post is #1.
+  // A first run (no record, no numbered beat on main) posts #1 at once (AT15).
   reset(); clear();
   await tick();
   assert.match(beats()[0].description, /, beat #1$/);

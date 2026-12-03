@@ -559,12 +559,12 @@ hb_read() {  # <name> -> HB_RAW = the file's whole content when it is a regular 
 }
 hb_get() {  # -> HB_SEQ HB_ST HB_T from heartbeat.state; absent or invalid -> 0 settled <v1.6.0 heartbeat.last or 0>
   local nl=$'\n' n='(0|[1-9][0-9]{0,10})'   # Codex PR309-r2-2: at most 11 digits, never wraps in 64-bit arithmetic
-  HB_SEQ=0; HB_ST=settled; HB_T=0; HB_FRESH=1   # HB_FRESH: no valid record, so the sequence is not known (PR319-r3-2)
+  HB_SEQ=0; HB_ST=settled; HB_T=0; HB_FRESH=1; HB_INVALID=0   # HB_FRESH: no valid record (PR319-r3-2, rule 22)
   hb_read heartbeat.state
   if [[ "$HB_RAW" =~ ^$n\ (settled|pending)\ $n$nl?$ ]]; then
     HB_SEQ="${BASH_REMATCH[1]}"; HB_ST="${BASH_REMATCH[2]}"; HB_T="${BASH_REMATCH[3]}"; HB_FRESH=0; return 0
   fi
-  [[ -e "$STATE/heartbeat.state" || -L "$STATE/heartbeat.state" ]] && return 0   # invalid: start again from nothing
+  if [[ -e "$STATE/heartbeat.state" || -L "$STATE/heartbeat.state" ]]; then HB_INVALID=1; return 0; fi   # invalid (rule 22)
   hb_read heartbeat.last   # upgrade from v1.6.0: its confirmed time, read once, never written or removed
   [[ "$HB_RAW" =~ ^$n$nl?$ ]] && HB_T="${BASH_REMATCH[1]}"
   return 0
@@ -602,9 +602,10 @@ hb_newest() {  # -> HB_GOT = the beat number of main's newest codex-review-watch
   [[ "$got" =~ ^((0|[1-9][0-9]{0,10})|none)$ ]] || return 3
   HB_GOT="$got"; return 0
 }
-hb_landed() {  # <seq> -> 0 post #<seq> is main's newest codex-review-watch status; 1 it is not; 3 the read failed
+hb_landed() {  # <seq> -> 0 main's newest codex-review-watch status is beat #<seq> or later; 1 it is not; 3 the read failed
+  # Rule 22: numbers only grow, so a newest beat at or above <seq> means a heartbeat at least as new as ours is on main.
   hb_newest || return 3
-  [[ "$HB_GOT" == "$1" ]] && return 0
+  [[ "$HB_GOT" != none ]] && (( HB_GOT >= $1 )) && return 0
   return 1
 }
 heartbeat() {
@@ -620,6 +621,7 @@ heartbeat() {
     if (( rc == 3 )); then log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; fi
     if (( rc == 0 )); then
       (( t <= now )) || t="$now"   # a time ahead of the clock is recorded as now, never in the future
+      (( HB_GOT <= seq )) || seq="$HB_GOT"   # rule 22: the record takes the newest number on main, so none is reused
       if hb_put "$seq" settled "$t"; then log "heartbeat: post #$seq had landed; recorded"
       else log "heartbeat: post #$seq had landed; cannot record it, so the next tick checks again"; fi
       return 0
@@ -641,12 +643,22 @@ heartbeat() {
   (( now - t >= every )) || return 0
   if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
   [[ -n "${HB_MAIN:-}" ]] || hb_main || return 1
-  # Codex PR319-r3-2 (rule 21, identity never restarts): with no valid record the sequence is not known, so a new
-  # post #1 could match an old beat #1 still on main and be taken as landed when it failed. The number starts above
-  # main's newest beat instead, from a read whose shape is proved (rule 20); if that read fails, nothing is posted.
+  # Rule 22 (design note after Codex PR319-r3-2, r4-2): with no valid record the sequence is not known, and a post of
+  # the lost record may still be in flight. Main's newest beat is read first (rule 20; a failed read posts nothing).
+  # If main shows a numbered beat #N, or the record exists but is invalid, the watcher adopts "#N+1 pending" with a
+  # fresh window and posts nothing now: the normal recovery then settles it when #N+1 (or later) lands, or posts
+  # #N+2 once the window has passed. So no number is reused and nothing is posted while an old post may land. Only an
+  # absent record with no numbered beat on main (a first run, or the v1.6.0 upgrade) posts #1 at once (AT15).
   if (( HB_FRESH == 1 )); then
     hb_newest || { log "heartbeat: cannot read main's newest heartbeat; not posting"; return 1; }
-    [[ "$HB_GOT" == none ]] || (( HB_GOT <= seq )) || seq="$HB_GOT"
+    if [[ "$HB_GOT" != none ]] || (( HB_INVALID == 1 )); then
+      seq=0; [[ "$HB_GOT" == none ]] || seq="$HB_GOT"
+      (( seq < 99999999999 )) || seq=0
+      pnow="$(date -u +%s)"
+      hb_put "$((seq + 1))" pending "$((pnow + grace))" || { log "heartbeat: cannot record state; not posting"; return 1; }
+      log "heartbeat: no valid record; post #$((seq + 1)) may still be in flight, so nothing is posted before its window has passed"
+      return 0
+    fi
   fi
   (( seq < 99999999999 )) || seq=0   # pre-review: the number stays within 11 digits
   d="alive at $(date -u -d "@$now" +%FT%TZ), $count open PRs, $waiting waiting for green CI"
@@ -667,7 +679,9 @@ heartbeat() {
     log "heartbeat: post failed; will retry"; return 1
   elif (( prc == 3 )); then   # no answer: GitHub may still store it; the next read after the window settles it
     log "heartbeat: post failed; will retry on the next tick if it did not land"; return 1
-  elif (( prc != 0 )); then   # GitHub itself answered (a 500 or 503): nothing is in flight; it may have stored it, so read
+  elif (( prc != 0 )); then   # GitHub itself answered (a 500 or 503): it may have stored it, so the next tick reads first
+    # Codex PR319-r4-1 disputed (contract, PR319-r4 notes): AT16 retries a failed post on the next tick, and ticks are
+    # 180 s apart, longer than any window, so keeping the window here would protect nothing and break AT16.
     hb_put "$((seq + 1))" pending "$now" || true   # a failed write keeps the longer window: later, never sooner
     log "heartbeat: post failed; will retry on the next tick if it did not land"; return 1
   fi
