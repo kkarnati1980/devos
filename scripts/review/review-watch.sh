@@ -181,9 +181,9 @@ gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an erro
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
   code="$(curl "${args[@]}" "$API$path")" || { log "curl failed: $method $path"; return 1; }
-  # Pre-review (rule 19): 2 = GitHub itself answered with a code that is not 2xx (nothing was stored); 1 = no answer
-  # from GitHub (curl failed, timed out, code 000, or a 502/503/504 from a gateway, after which it may have stored it).
-  [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; [[ "$code" =~ ^[1-5][0-9][0-9]$ && ! "$code" =~ ^50[234]$ ]] && return 2; return 1; }
+  # Rule 19 (Codex PR314-r1-1): 2 = GitHub refused the request with a 4xx (nothing was stored); 1 = anything else that
+  # is not 2xx (curl failed, timed out, code 000, or any 5xx, after which GitHub may still have stored it).
+  [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; [[ "$code" =~ ^4[0-9][0-9]$ ]] && return 2; return 1; }
   cat "$TMP/resp"
 }
 redact() { sed -E 's/(sk-[A-Za-z0-9_*.-]{6})[A-Za-z0-9_*.-]*/\1[redacted]/g; s/(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/\1[redacted]/g'; }
@@ -359,48 +359,76 @@ hb_get() {  # <name> -> HB_V = the epoch in $STATE/<name>, or 0 when absent or i
   [[ "$v" =~ ^(0|[1-9][0-9]{0,10})$ ]] || v=0
   HB_V="$v"
 }
-# Heartbeat (v1.2.0): at most one per HEARTBEAT_SECONDS; a failed post is logged and retried on the next tick.
-# Rule 19 (design note after Codex PR313-r1..r5, replaces rule 12's roll-back): two files with one meaning each.
-#   heartbeat.last    holds only the time of a post GitHub confirmed. It is written after a confirmed post and never
-#                     rolled back, so an unconfirmed time can never look like a confirmed heartbeat.
-#   heartbeat.attempt holds the time a post was started. It is put in place (fresh file, renamed; rule 11) before the
-#                     POST, and if it cannot be, nothing is posted. It is removed only when GitHub said the post failed
-#                     (so the next tick retries, AT16) or once the confirmed time is recorded.
-# Due = the interval has passed since the last confirmed post AND no attempt was started within the retry gap. So a
-# stopped tick, a record that cannot be written or a mark that cannot be removed delays the next post by at most one
-# retry gap and never turns the interval into one post per tick.
+# Heartbeat (v1.2.0): at most one per HEARTBEAT_SECONDS; a failed read or post is logged and retried on the next tick.
+# Rule 19 (design note after Codex PR313-r1..r5 and PR314-r1): two files with one meaning each, and a read, not a blind
+# re-post, settles a post whose outcome is unknown.
+#   heartbeat.last    holds only the time of a post known to have landed. It is never rolled back.
+#   heartbeat.attempt holds the time T of a post that was started; the status description carries T ("alive at T").
+#                     It is put in place (fresh file, renamed; rule 11) before the POST, and if it cannot be, nothing is
+#                     posted. It is removed when GitHub refused the post (a 4xx: nothing stored) or once T is recorded.
+# A mark newer than the record is an attempt whose outcome is unknown (a 5xx, no answer, a stopped tick, or a record
+# that could not be written). The next tick reads main's statuses: if a codex-review-watch status for T is there, T is
+# the last heartbeat (recorded, or used for this tick when the record cannot be written) and nothing is posted; if it
+# is not there, the post did not land on main and is retried now (AT16); if the read fails, nothing is posted and the
+# next tick tries again. So a post is only ever repeated when the earlier one verifiably did not land on the current
+# main: no failure mode can pile statuses up, whatever the tick rate. HEARTBEAT_SECONDS is at least 600 (one post per
+# tick is never configurable).
 heartbeat() {
-  local every="${HEARTBEAT_SECONDS:-3600}" gap="${HEARTBEAT_RETRY_SECONDS:-600}" now last att main
+  local every="${HEARTBEAT_SECONDS:-3600}" now last att main iso
   [[ "$every" =~ ^(0|[1-9][0-9]{0,10})$ ]] || every=3600   # pre-review: capped, never wraps
-  [[ "$gap" =~ ^(0|[1-9][0-9]{0,10})$ ]] || gap=600
+  (( every >= 600 )) || every=600   # pre-review of PR314-r1 fix: never one post per tick
   now="$(date -u +%s)"
   hb_get heartbeat.last; last="$HB_V"
   hb_get heartbeat.attempt; att="$HB_V"
   (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
   (( att <= now )) || att=0
+  if (( att > last )); then   # an attempt whose outcome is unknown: settle it with a read
+    if [[ $DRY -eq 1 ]]; then log "WOULD check whether the heartbeat of $att landed"
+    else
+      main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
+      [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
+      iso="$(date -u -d "@$att" +%FT%TZ)"
+      local found
+      found="$(gh_api GET "/repos/$REPO/commits/$main/statuses?per_page=100" \
+        | jq -r --arg p "alive at $iso," '[.[] | select(.context == "codex-review-watch" and ((.description // "") | startswith($p)))] | length')" \
+        && [[ "$found" =~ ^[0-9]+$ ]] || { log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; }
+      if (( found > 0 )); then
+        last="$att"
+        if hb_put "$att"; then
+          rm -f -- "$STATE/heartbeat.attempt" 2>/dev/null || true   # a mark not newer than the record is ignored
+          log "heartbeat: the post of $iso had landed; recorded"
+        else
+          log "heartbeat: the post of $iso had landed; cannot record it, so the next tick checks again"
+        fi
+      else
+        log "heartbeat: the post of $iso did not land on main ${main:0:7}; retrying"
+      fi
+    fi
+  fi
   (( now - last >= every )) || return 0
-  (( att == 0 || now - att >= gap )) || return 0
   if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
-  main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
-  [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
-  local d; d="alive at $(date -u +%FT%TZ), $count open PRs, $waiting waiting for green CI"
+  if [[ -z "${main:-}" ]]; then
+    main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
+    [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
+  fi
+  local d; d="alive at $(date -u -d "@$now" +%FT%TZ), $count open PRs, $waiting waiting for green CI"
   (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
   jq -n --arg d "$d" \
     '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
   hb_put "$now" heartbeat.attempt || { log "heartbeat: cannot record state; not posting"; return 1; }
   local prc=0
   gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null || prc=$?
-  if (( prc == 2 )); then   # GitHub said the post failed: the next tick retries (AT16)
-    rm -f -- "$STATE/heartbeat.attempt" 2>/dev/null || log "heartbeat: cannot clear the attempt mark; the next try waits for the retry gap"
+  if (( prc == 2 )); then   # GitHub refused the post (4xx): nothing was stored, so the next tick retries (AT16)
+    rm -f -- "$STATE/heartbeat.attempt" 2>/dev/null || log "heartbeat: cannot clear the attempt mark; the next tick checks main first"
     log "heartbeat: post failed; will retry"; return 1
-  elif (( prc != 0 )); then # no answer: the post may have landed, so the mark stays and the retry waits for the gap
-    log "heartbeat: no answer to the post; the next try waits for the retry gap"; return 1
+  elif (( prc != 0 )); then # a 5xx or no answer: GitHub may have stored it, so the next tick reads before it posts
+    log "heartbeat: post failed; will retry on the next tick if it did not land"; return 1
   fi
   if hb_put "$now"; then
-    rm -f -- "$STATE/heartbeat.attempt" 2>/dev/null || true   # a mark left here only delays the next post by the gap
+    rm -f -- "$STATE/heartbeat.attempt" 2>/dev/null || true   # a mark not newer than the record is ignored
     log "heartbeat posted on main ${main:0:7}"
   else
-    log "heartbeat posted on main ${main:0:7}; cannot record it, so the next post waits for the retry gap"
+    log "heartbeat posted on main ${main:0:7}; cannot record it, so the next tick finds it on main"
   fi
 }
 waiting=0           # PRs whose CI is not green yet (heartbeat)
