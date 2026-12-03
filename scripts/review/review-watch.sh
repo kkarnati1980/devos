@@ -377,6 +377,10 @@ hb_get() {  # <name> -> HB_V = the epoch in $STATE/<name>, or 0 when absent or i
 # next tick tries again. So a post is only ever repeated when the earlier one verifiably did not land on the current
 # main: no failure mode can pile statuses up, whatever the tick rate. HEARTBEAT_SECONDS is at least 600 (one post per
 # tick is never configurable).
+# Codex PR316-r3-1 (rule 20): the one shape a codex-review-watch description may have. Only this watcher posts that
+# context, so a description of any other shape (empty, truncated, edited) proves nothing and counts as a failed read.
+# Plain ERE, read the same by bash [[ =~ ]] and jq test(); every post is checked against it before it is sent.
+HB_DESC_RE='^alive at [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z, [0-9]+ open PRs, [0-9]+ waiting for green CI(, [0-9]+ CI unreadable [(]token[)])?$'
 heartbeat() {
   local every="${HEARTBEAT_SECONDS:-3600}" now last att main iso
   [[ "$every" =~ ^(0|[1-9][0-9]{0,10})$ ]] || every=3600   # pre-review: capped, never wraps
@@ -404,11 +408,12 @@ heartbeat() {
       # Codex PR316-r1-1: every entry must be an object with a string context and a string (or null) description, one
       # per context; a malformed entry could fill the stored heartbeat's slot, so any such entry is a failed read too.
       # Codex PR316-r2-1: both keys must be present, and a codex-review-watch entry (ours) must carry a string description.
+      # Codex PR316-r3-1: and that description must have the exact shape this watcher posts (HB_DESC_RE).
       local total=""
       total="$(gh_api GET "/repos/$REPO/commits/$main/status?per_page=1" | jq -r 'if (.total_count | type) == "number" then .total_count else empty end')" \
         && [[ "$total" =~ ^(0|[1-9][0-9]{0,5})$ ]] || { log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; }
       found="$(gh_all "/repos/$REPO/commits/$main/status?x=1" statuses \
-        | jq -r --arg p "alive at $iso," --argjson total "$total" 'if length >= 3000 then "cap" elif length != $total then "short" elif (all(.[]; type == "object" and has("context") and has("description") and (.context | type) == "string" and ((.description | type) == "string" or (.description == null and .context != "codex-review-watch"))) and ((map(.context) | unique | length) == length) | not) then "bad" else [.[] | select(.context == "codex-review-watch" and ((.description // "") | startswith($p)))] | length end')" \
+        | jq -r --arg p "alive at $iso," --arg re "$HB_DESC_RE" --argjson total "$total" 'if length >= 3000 then "cap" elif length != $total then "short" elif (all(.[]; type == "object" and has("context") and has("description") and (.context | type) == "string" and (if .context == "codex-review-watch" then ((.description | type) == "string" and (.description | test($re))) else ((.description | type) == "string" or .description == null) end)) and ((map(.context) | unique | length) == length) | not) then "bad" else [.[] | select(.context == "codex-review-watch" and ((.description // "") | startswith($p)))] | length end')" \
         && [[ "$found" =~ ^[0-9]+$ ]] || { log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; }
       if (( found > 0 )); then
         last=$(( att <= now ? att : now ))   # a mark ahead of the clock counts as posted now, never in the future
@@ -431,6 +436,7 @@ heartbeat() {
   fi
   local d; d="alive at $(date -u -d "@$now" +%FT%TZ), $count open PRs, $waiting waiting for green CI"
   (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
+  [[ "$d" =~ $HB_DESC_RE ]] || { log "heartbeat: description has an unexpected shape; not posting"; return 1; }   # PR316-r3-1
   jq -n --arg d "$d" \
     '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
   hb_put "$now" heartbeat.attempt || { log "heartbeat: cannot record state; not posting"; return 1; }

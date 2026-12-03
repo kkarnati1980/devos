@@ -48,6 +48,8 @@ before(async () => {
           else if (M.badEntry === "numeric context") all[at] = { ...all[at], context: 5 };
           else if (M.badEntry === "no description") { const { description, ...rest } = all[at]; all[at] = rest; }  // PR316-r2-1
           else if (M.badEntry === "null description") all[at] = { ...all[at], description: null };
+          else if (M.badEntry === "empty description") all[at] = { ...all[at], description: "" };  // PR316-r3-1
+          else if (M.badEntry === "truncated description") all[at] = { ...all[at], description: all[at].description.slice(0, 25) };  // PR316-r3-1
           else all = [...all, { ...all[at], description: "x" }];  // "duplicate context"
         }
         if (M.shortStatusPage && pg > 1) return send(200, { sha: cs[1], total_count: all.length, statuses: [] });  // rule 20: a short page
@@ -379,7 +381,7 @@ test("HB9 (rule 19, after Codex PR313-r1..r5, PR314-r1): an attempt whose outcom
   }
   // Rule 20 (Codex PR314-r5-1): the earlier post landed, but the lookup answers 2xx with the list missing, null or not
   // an array. That is a failed read: nothing is posted, the mark stays, and the next good read settles it.
-  for (const shape of ["missing", "null", "object", "short page", "empty", "numeric context", "duplicate context", "no description", "null description"]) {
+  for (const shape of ["missing", "null", "object", "short page", "empty", "numeric context", "duplicate context", "no description", "null description", "empty description", "truncated description"]) {
     reset(); clear();
     fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
     fs.writeFileSync(LAST(), `${now() - 7200}\n`);
@@ -390,7 +392,7 @@ test("HB9 (rule 19, after Codex PR313-r1..r5, PR314-r1): an attempt whose outcom
       M.statuses.unshift(M.statuses.pop());
       for (let i = 0; i < 150; i++) M.statuses.push({ sha: MAIN, state: "success", context: `ctx-${i}`, description: "x" });
       M.shortStatusPage = true;
-    } else if (["empty", "numeric context", "duplicate context", "no description", "null description"].includes(shape)) M.badEntry = shape;
+    } else if (["empty", "numeric context", "duplicate context", "no description", "null description", "empty description", "truncated description"].includes(shape)) M.badEntry = shape;
     else M.statusesShape = shape;
     const r = await tick();
     assert.equal(r.code, 0, r.out);
