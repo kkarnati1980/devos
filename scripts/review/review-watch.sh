@@ -345,15 +345,14 @@ hb_put() {  # <epoch> [name] -> 0 only when $STATE/<name> (default heartbeat.las
     && return 0
   rm -f -- "${t:-}"; return 1
 }
-hb_get() {  # <name> -> HB_V = the epoch in $STATE/<name>, or 0 when absent or invalid; HB_HAD=1 when it was a file
+hb_get() {  # <name> -> HB_V = the epoch in $STATE/<name>, or 0 when absent or invalid
   # Rule 11: a state file is read only if it is a regular file, and only a bounded prefix (never a blocking read).
   # Codex PR309-r2-2: at most 11 digits, so the value can never wrap in Bash's 64-bit arithmetic; anything else is 0.
   # Codex PR312-r2-2: read with a sentinel and compare with the file's size, so a NUL or extra newline never passes;
   # at most one trailing newline (hb_put writes one) is allowed; anything else counts as 0.
   local f="$STATE/$1" raw="" nl=$'\n' v=0
-  HB_HAD=0
   if [[ -f "$f" && ! -L "$f" ]]; then
-    HB_HAD=1; raw="$(head -c 32 -- "$f" 2>/dev/null && printf x)" || raw=""; raw="${raw%x}"
+    raw="$(head -c 32 -- "$f" 2>/dev/null && printf x)" || raw=""; raw="${raw%x}"
     [[ "$(stat -c %s -- "$f" 2>/dev/null)" == "${#raw}" ]] && v="${raw%"$nl"}"
   fi
   [[ "$v" =~ ^(0|[1-9][0-9]{0,10})$ ]] || v=0
@@ -367,7 +366,7 @@ hb_get() {  # <name> -> HB_V = the epoch in $STATE/<name>, or 0 when absent or i
 #                     It is put in place (fresh file, renamed; rule 11) before the POST, and if it cannot be, nothing is
 #                     posted. It is removed when GitHub refused the post (a 4xx: nothing stored) or once T is recorded.
 # A mark newer than the record is an attempt whose outcome is unknown (a 5xx, no answer, a stopped tick, or a record
-# that could not be written). The next tick reads main's statuses: if a codex-review-watch status for T is there, T is
+# that could not be written). The next tick reads main's combined status (newest status per context): if a codex-review-watch status for T is there, T is
 # the last heartbeat (recorded, or used for this tick when the record cannot be written) and nothing is posted; if it
 # is not there, the post did not land on main and is retried now (AT16); if the read fails, nothing is posted and the
 # next tick tries again. So a post is only ever repeated when the earlier one verifiably did not land on the current
@@ -389,8 +388,11 @@ heartbeat() {
       [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
       iso="$(date -u -d "@$att" +%FT%TZ)"
       local found
-      found="$(gh_api GET "/repos/$REPO/commits/$main/statuses?per_page=100" \
-        | jq -r --arg p "alive at $iso," '[.[] | select(.context == "codex-review-watch" and ((.description // "") | startswith($p)))] | length')" \
+      # Codex PR314-r2-1: the combined status holds the newest status of each context, so no number of other
+      # statuses can hide ours. Only this watcher posts codex-review-watch, and it posts again only after T is
+      # settled, so the newest codex-review-watch on main is T's exactly when T landed.
+      found="$(gh_api GET "/repos/$REPO/commits/$main/status?per_page=100" \
+        | jq -r --arg p "alive at $iso," '[.statuses[] | select(.context == "codex-review-watch" and ((.description // "") | startswith($p)))] | length')" \
         && [[ "$found" =~ ^[0-9]+$ ]] || { log "heartbeat: cannot check whether the earlier post landed; will retry"; return 1; }
       if (( found > 0 )); then
         last="$att"
