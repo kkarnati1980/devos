@@ -2,10 +2,11 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 
 const ROOT = path.resolve(import.meta.dirname, "../..");
 const WATCH = path.join(ROOT, "scripts/review/review-watch.sh");
@@ -15,7 +16,7 @@ const PR_SHA = "d".repeat(40);
 
 let srv, port, dir;
 let M;
-const reset = () => (M = { statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null });
+const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null });
 
 before(async () => {
   reset();
@@ -25,6 +26,7 @@ before(async () => {
     req.on("end", () => {
       const url = new URL(req.url, "http://x");
       const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
+      M.reqs.push(`${req.method} ${url.pathname}`);  // DEVOS-280: every request, before the auth check
       if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { message: "bad credentials" });
       const p = url.pathname;
       if (p === "/repos/kkarnati1980/devos/pulls") return send(200, M.prs);
@@ -88,7 +90,10 @@ function tick(args = [], env = {}) {
 }
 const beats = () => M.statuses.filter((s) => s.context === "codex-review-watch");
 const LAST = () => path.join(dir, "watch", "heartbeat.last");
-const clear = () => fs.rmSync(LAST(), { force: true });
+const FLYMARK = () => path.join(dir, "watch", "heartbeat.attempt");  // rule 19
+const clear = () => { fs.rmSync(LAST(), { force: true }); fs.rmSync(FLYMARK(), { force: true }); };  // each case starts clean
+// Rule 19: age the attempt mark past the default 600 s retry gap.
+const ageMark = () => fs.writeFileSync(FLYMARK(), `${Math.floor(Date.now() / 1000) - 700}\n`);
 
 test("HB1 a tick posts one heartbeat on main with counts; the next tick within the interval posts none", async () => {
   reset(); clear();
@@ -146,6 +151,98 @@ test("HB3 --dry-run posts nothing and writes no heartbeat state; the token never
   assert.ok(!r.out.includes(TOKEN));
 });
 
+test("HB4 (rule 19, after Codex PR309-r1-2): a record that cannot be written allows at most one post per retry gap", async () => {
+  reset(); clear();
+  fs.mkdirSync(LAST());
+  try {
+    for (let i = 0; i < 3; i++) {
+      const r = await tick();
+      assert.equal(r.code, 0, r.out);
+      if (i === 0) assert.match(r.out, /cannot record it, so the next post waits for the retry gap/);
+    }
+    assert.equal(beats().length, 1, "one post, then nothing inside the retry gap");
+    ageMark();
+    await tick();
+    assert.equal(beats().length, 2, "one more once the gap has passed");
+    assert.deepEqual(fs.readdirSync(path.join(dir, "watch")).filter((f) => f.startsWith(".heartbeat.")), [], "no temp file is left behind");
+  } finally { fs.rmSync(LAST(), { recursive: true, force: true }); }
+  ageMark();
+  await tick();
+  assert.equal(beats().length, 3);
+  assert.ok(fs.statSync(LAST()).isFile(), "once the slot is clear the confirmed time is recorded");
+  assert.ok(!fs.existsSync(FLYMARK()), "and the attempt mark is cleared");
+  await tick();
+  assert.equal(beats().length, 3, "and the interval holds");
+});
+
+test("HB5 (rule 19, after Codex PR309-r2-1): an attempt mark that cannot be put in place posts nothing; a record that cannot be renamed posts once per gap", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-mv-"));
+  const realMv = execFileSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).trim();
+  const fail = (name) => fs.writeFileSync(path.join(shim, "mv"), `#!/bin/sh\ncase "$*" in *${name}*) exit 1 ;; esac\nexec ${realMv} "$@"\n`, { mode: 0o755 });
+  try {
+    fs.writeFileSync(LAST(), String(Math.floor(Date.now() / 1000) - 7200));
+    fail("heartbeat.attempt");  // as with an immutable file (chattr +i needs root)
+    for (let i = 0; i < 3; i++) {
+      const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /heartbeat: cannot record state; not posting/);
+    }
+    assert.equal(beats().length, 0, "no heartbeat while the attempt mark cannot be put in place");
+    fail("heartbeat.last");
+    for (let i = 0; i < 3; i++) await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(beats().length, 1, "a record that cannot be renamed: one post per retry gap");
+    assert.deepEqual(fs.readdirSync(path.join(dir, "watch")).filter((f) => f.startsWith(".heartbeat.")), [], "no temp file is left behind");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("HB6 (rule 19): a failed post leaves the confirmed record as it was and no attempt mark, so the next tick retries", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+  const old = String(Math.floor(Date.now() / 1000) - 7200);
+  fs.writeFileSync(LAST(), old);
+  M.failStatus = true;
+  const r1 = await tick();
+  assert.equal(r1.code, 0, r1.out);
+  assert.match(r1.out, /heartbeat: post failed; will retry/);
+  assert.equal(fs.readFileSync(LAST(), "utf8").trim(), old, "the confirmed time is untouched");
+  assert.ok(!fs.existsSync(FLYMARK()), "no attempt mark after a failed post");
+  M.failStatus = false;
+  await tick();
+  assert.equal(beats().length, 1, "the next tick retries and posts");
+  assert.notEqual(fs.readFileSync(LAST(), "utf8").trim(), old);
+});
+
+test("HB7 (Codex PR309-r2-2): a timestamp too long for 64-bit arithmetic is invalid and never silences the heartbeat", async () => {
+  const now = BigInt(Math.floor(Date.now() / 1000));
+  for (const v of ["18446744073709551615", String((1n << 64n) + now - 10n), "999999999999"]) {
+    reset(); clear();
+    fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(LAST(), v);
+    const r = await tick();
+    assert.equal(r.code, 0, r.out);
+    assert.equal(beats().length, 1, `${v}: posted at once`);
+  }
+});
+
+test("HB8 (Codex PR312-r2-2): a recent timestamp followed by a NUL or extra newlines is invalid and never silences the heartbeat", async () => {
+  const recent = String(Math.floor(Date.now() / 1000) - 10);
+  for (const [label, v] of [["NUL", recent + "\0"], ["NUL then newline", recent + "\0\n"], ["two newlines", recent + "\n\n"]]) {
+    reset(); clear();
+    fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(LAST(), v);
+    const r = await tick();
+    assert.equal(r.code, 0, r.out);
+    assert.equal(beats().length, 1, `${label}: posted at once`);
+  }
+  reset(); clear();
+  fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(LAST(), recent + "\n");
+  await tick();
+  assert.equal(beats().length, 0, "a valid recent record (one newline) still holds the interval");
+});
+
 // DEVOS-113 (review-watch v1.1.3, AT14): a page bigger than the kernel's 128 KiB per-argument limit is listed in full.
 const AT14_HARNESS = `set -euo pipefail
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -193,6 +290,41 @@ const trust = (authors, prs) => {
   fs.writeFileSync(f, trustHarness(authors));
   return execFileSync("bash", [f], { cwd: ROOT, encoding: "utf8", input: prs.join("\n") + "\n" }).trim().split("\n");
 };
+
+test("HB9 (rule 19, after Codex PR313-r1..r5): an attempt that was never confirmed delays the next post by at most the retry gap", async () => {
+  const FLY = FLYMARK;
+  const now = () => Math.floor(Date.now() / 1000);
+  for (const [label, recAge, attAge, env, want] of [
+    ["a tick stopped mid-post 700 s ago", 7200, 700, {}, 1],
+    ["a tick stopped mid-post 100 s ago", 7200, 100, {}, 0],
+    ["an attempt in the future (clock stepped back)", 7200, -5000, {}, 1],
+    ["an old attempt with a recent confirmed post", 100, 700, {}, 0],
+    ["no record at all and a fresh attempt", null, 100, {}, 0],
+    ["a 700 s old attempt, a 7000 s interval and a 7200 s old record", 7200, 700, { HEARTBEAT_SECONDS: "7000" }, 1]]) {
+    reset(); clear();
+    fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+    if (recAge !== null) fs.writeFileSync(LAST(), `${now() - recAge}\n`);
+    fs.writeFileSync(FLY(), `${now() - attAge}\n`);
+    const r = await tick([], env);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(beats().length, want, label);
+    if (want) assert.ok(!fs.existsSync(FLY()), `${label}: a confirmed, recorded post clears the attempt mark`);
+  }
+  // A normal post leaves no attempt mark, and the interval then holds.
+  reset(); clear();
+  await tick();
+  assert.equal(beats().length, 1);
+  assert.ok(!fs.existsSync(FLY()), "no attempt mark after a successful post");
+  await tick();
+  assert.equal(beats().length, 1, "the interval holds");
+  // A failed post clears the mark as well, so the next tick retries at once (AT16).
+  reset(); clear(); M.failStatus = true;
+  await tick();
+  assert.ok(!fs.existsSync(FLY()), "a failed post leaves no attempt mark");
+  M.failStatus = false;
+  await tick();
+  assert.equal(beats().length, 1, "the next tick retries");
+});
 
 test("AT18: only PRs whose head is in kkarnati1980/devos and whose author is allowed are trusted", () => {
   const got = trust(undefined, [
@@ -592,4 +724,189 @@ test("AT22: a PASS with FLOOR-GUARD KEEP re-runs the failed ci-gate run once; a 
   await tick([], { REVIEW_RUNNER: keep });
   await tick([], { REVIEW_RUNNER: keep });
   assert.deepEqual(M.reruns, []);
+});
+
+// Part a0 (DEVOS-282): a $DIR with a token-only env file and a runner that marks that it ran. Part a1 (DEVOS-280)
+// extends it with the App key and the isolation launcher.
+function appDir() {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "rwa-"));
+  fs.writeFileSync(path.join(d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\n`, { mode: 0o600 });
+  fs.mkdirSync(path.join(d, "verdicts"), { recursive: true });
+  const ran = path.join(d, "verdicts", "ran");
+  const runner = path.join(d, "runner.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\ntouch "${ran}"\nexit 1\n`, { mode: 0o755 });
+  return { d, runner, ran };
+}
+function extDir(t, mode) {
+  const o = fs.mkdtempSync(path.join(os.tmpdir(), "rwx-"));
+  fs.chmodSync(o, mode);
+  (t.ext ||= []).push(o);
+  return o;
+}
+const prObj = (n, s, body = "Review-Contract: docs/modules/review-watch.md") => ({ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body });
+// Part a0: these ticks list no PRs, so the runner never runs; the App-mode version of this check comes in part a1.
+function assertNoPrWork(r, label, ran) {
+  assert.equal(r.code, 0, `${label}: ${r.out}`);
+  assert.ok(!fs.existsSync(ran), `${label}: the runner never ran`);
+}
+function seedWork(d) { fs.mkdirSync(path.join(d, "watch"), { recursive: true, mode: 0o700 }); }
+
+test("AT23 (PR311-r4-1, rule 16): a temp base another uid could rearrange stops the tick before anything is made in it", async () => {
+  const t = { ext: [] };
+  try {
+    const open = extDir(t, 0o777);
+    const real = extDir(t, 0o1777); const link = path.join(extDir(t, 0o755), "tmp"); fs.symlinkSync(real, link);
+    for (const [label, base, want] of [["group/other-writable, not sticky", open, /ERROR the temp base .*rwx-[^ ]* is not safe for the tick dir: the directory .*rwx-[^ ]* above it is group\/other-writable/],
+      ["a symlink", link, /ERROR the temp base .*\/tmp is not safe for the tick dir: .*\/tmp is a symlink/]]) {
+      reset();
+      const a = appDir();
+      try {
+        // PR311-r5-1 (rule 17): the tick stops before the state dir is made and before a non-regular lock is moved.
+        const pre = label === "a symlink";
+        const w = path.join(a.d, "watch");
+        if (pre) { fs.mkdirSync(w, { mode: 0o755 }); fs.chmodSync(w, 0o755); fs.mkdirSync(path.join(w, "watch.lock")); }
+        const r = await tick([], { DEVOS_DIR: a.d, REVIEW_RUNNER: a.runner, TMPDIR: base });
+        if (pre) {
+          assert.equal(fs.statSync(w).mode & 0o777, 0o755, `${label}: the state dir keeps its mode`);
+          assert.deepEqual(fs.readdirSync(w), ["watch.lock"], `${label}: the lock is not moved aside`);
+          assert.ok(fs.statSync(path.join(w, "watch.lock")).isDirectory(), `${label}: the lock is untouched`);
+        } else assert.ok(!fs.existsSync(w), `${label}: no state dir is made`);
+        assert.equal(r.code, 1, `${label}: ${r.out}`);
+        assert.match(r.out, want, label);
+        assert.deepEqual(fs.readdirSync(base), [], `${label}: nothing is made in the temp base`);
+        assert.deepEqual(M.reqs, [], `${label}: no request of any kind`);
+        assert.ok(!fs.existsSync(a.ran), `${label}: the runner never ran`);
+      } finally { fs.rmSync(a.d, { recursive: true, force: true }); }
+    }
+  } finally { for (const x of t.ext) fs.rmSync(x, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR312-r2-1, rule 17): a symlinked state dir stops the tick before it is chmodded, locked or recovered", async () => {
+  reset();
+  const a = appDir(); const t = { ext: [] };
+  try {
+    const target = extDir(t, 0o755);
+    fs.mkdirSync(path.join(target, "watch.lock")); fs.writeFileSync(path.join(target, "watch.lock", "keep"), "x");
+    fs.symlinkSync(target, path.join(a.d, "watch"));
+    const r = await tick([], { DEVOS_DIR: a.d, REVIEW_RUNNER: a.runner });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /ERROR the state dir .*\/watch is not safe: .*\/watch is a symlink/);
+    assert.equal(fs.statSync(target).mode & 0o777, 0o755, "the target keeps its mode");
+    assert.deepEqual(fs.readdirSync(target), ["watch.lock"], "nothing is moved aside in the target");
+    assert.equal(fs.readFileSync(path.join(target, "watch.lock", "keep"), "utf8"), "x");
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+    assert.ok(!fs.existsSync(a.ran), "the runner never ran");
+  } finally { fs.rmSync(a.d, { recursive: true, force: true }); for (const x of t.ext) fs.rmSync(x, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR312-r3-1, rule 17): a sticky world-writable state dir stops even a --dry-run before the lock is opened", async () => {
+  for (const args of [["--dry-run"], []]) {
+    reset();
+    const a = appDir();
+    try {
+      const w = path.join(a.d, "watch");
+      fs.mkdirSync(w); fs.chmodSync(w, 0o1777); fs.writeFileSync(path.join(w, "watch.lock"), "");
+      const r = await tick(args, { DEVOS_DIR: a.d, REVIEW_RUNNER: a.runner });
+      assert.equal(r.code, 1, r.out);
+      assert.match(r.out, /ERROR the state dir .*\/watch is not safe: it is group\/other-writable/);
+      assert.equal(fs.statSync(w).mode & 0o7777, 0o1777, "its mode is not changed");
+      assert.deepEqual(M.reqs, [], "no request of any kind");
+    } finally { fs.rmSync(a.d, { recursive: true, force: true }); }
+  }
+});
+
+test("AT23 (a0, PR308-r2-2): a non-regular lock is moved aside, never deleted; --dry-run leaves it untouched", async () => {
+  reset();
+  const { d, ran, runner } = appDir();
+  try {
+    seedWork(d);
+    const lock = path.join(d, "watch", "watch.lock");
+    fs.mkdirSync(lock); fs.writeFileSync(path.join(lock, "keep"), "x");
+    const r = await tick(["--dry-run"], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assertNoPrWork(r, "dry-run, directory lock", ran);
+    assert.match(r.out, /running without the lock/);
+    assert.equal(fs.readFileSync(path.join(lock, "keep"), "utf8"), "x", "--dry-run changes nothing");
+    reset(); seedWork(d);
+    const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assertNoPrWork(r2, "directory lock", ran);
+    assert.ok(fs.statSync(lock).isFile(), "a fresh regular lock");
+    const asides = () => fs.readdirSync(path.join(d, "watch")).filter((f) => /^watch\.lock\.bad\.[A-Za-z0-9]{8}$/.test(f));
+    assert.equal(asides().length, 1);
+    assert.equal(fs.readFileSync(path.join(d, "watch", asides()[0], "entry", "keep"), "utf8"), "x", "moved aside, not deleted");
+    // PR311-r5-2 (rule 17): a second recovery, at once (the same second), keeps the first one's entry too.
+    fs.rmSync(lock); fs.mkdirSync(lock); fs.writeFileSync(path.join(lock, "keep"), "y");
+    reset(); seedWork(d);
+    const r3 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assertNoPrWork(r3, "second directory lock", ran);
+    assert.deepEqual(asides().map((a) => fs.readFileSync(path.join(d, "watch", a, "entry", "keep"), "utf8")).sort(), ["x", "y"],
+      "both moved-aside entries survive");
+    // PR312-r1-1 (rule 17): while another tick holds the state-dir recovery lock, a tick skips and moves nothing, so it
+    // can never move a lock another tick is about to hold.
+    fs.rmSync(lock); fs.mkdirSync(lock); fs.writeFileSync(path.join(lock, "keep"), "z");
+    const holder = spawn("flock", [path.join(d, "watch"), "sleep", "20"], { stdio: "ignore" });
+    try {
+      for (let i = 0; i < 100; i++) {
+        try { execFileSync("flock", ["-n", path.join(d, "watch"), "true"]); await new Promise((ok) => setTimeout(ok, 50)); } catch { break; }
+      }
+      reset(); seedWork(d);
+      const r4 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+      assert.equal(r4.code, 0, r4.out);
+      assert.match(r4.out, /previous tick still running; skipping/);
+      assert.equal(fs.readFileSync(path.join(lock, "keep"), "utf8"), "z", "the held tick's lock is not moved");
+      assert.equal(asides().length, 2, "no third move-aside");
+      assert.deepEqual(M.reqs, [], "no request while the other tick holds the lock");
+    } finally { holder.kill(); }
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR312-r4-1, rule 17): a state dir another uid plants in a sticky DIR after the absence test is checked, not used", async () => {
+  reset();
+  const a = appDir(); const t = { ext: [] };
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-plant-"));
+  try {
+    fs.chmodSync(a.d, 0o1777);   // sticky and world-writable: anyone may create the missing watch entry
+    const w = path.join(a.d, "watch");
+    const target = extDir(t, 0o755);
+    // Stands in for the other uid winning the race: right before the watcher makes the state dir (with mkdir or
+    // install), a symlink to a directory of the "attacker's" appears at that path. Then the real tool runs.
+    for (const tool of ["mkdir", "install"]) {
+      const real = execFileSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" }).trim();
+      fs.writeFileSync(path.join(shim, tool), `#!/bin/sh\nfor x in "$@"; do [ "$x" = "${w}" ] && [ ! -e "${w}" ] && ln -s "${target}" "${w}"; done\nexec ${real} "$@"\n`, { mode: 0o755 });
+    }
+    const r = await tick([], { DEVOS_DIR: a.d, REVIEW_RUNNER: a.runner, PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /ERROR the state dir .*\/watch is not safe: .*\/watch is a symlink/);
+    assert.equal(fs.statSync(target).mode & 0o777, 0o755, "the planted target is not chmodded");
+    assert.deepEqual(fs.readdirSync(target), [], "no lock file is made in the planted target");
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+    assert.ok(!fs.existsSync(a.ran), "the runner never ran");
+  } finally {
+    fs.rmSync(shim, { recursive: true, force: true });
+    fs.rmSync(a.d, { recursive: true, force: true }); for (const x of t.ext) fs.rmSync(x, { recursive: true, force: true });
+  }
+});
+
+test("AT17 (PR310-r1-2): a first --dry-run on a fresh, unseeded state dir creates nothing; an existing one keeps its mode", async () => {
+  {   // part a0: token mode only; part a1 adds the App-mode case
+    reset(); M.green = true;
+    const t = appDir();
+    const label = "token mode";
+    M.prs = [prObj(404, crypto.randomBytes(20).toString("hex"))];
+    const w = path.join(t.d, "watch");
+    try {
+      assert.ok(!fs.existsSync(w), `${label}: the fixture starts with no state dir`);
+      const r = await tick(["--dry-run"], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner });
+      assert.equal(r.code, 0, `${label}: ${r.out}`);
+      assert.ok(!fs.existsSync(w), `${label}: --dry-run created no state dir`);
+      assert.ok(!fs.existsSync(t.ran), `${label}: the runner never ran`);
+      assert.equal(M.statuses.length, 0); assert.equal(M.comments.length, 0);
+      // An existing state dir with another mode and no lock: the dry run neither chmods it nor creates the lock.
+      fs.mkdirSync(w, { mode: 0o755 }); fs.chmodSync(w, 0o755);
+      const r2 = await tick(["--dry-run"], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner });
+      assert.equal(r2.code, 0, `${label}: ${r2.out}`);
+      assert.equal(fs.statSync(w).mode & 0o7777, 0o755, `${label}: --dry-run kept the state dir's mode`);
+      assert.deepEqual(fs.readdirSync(w), [], `${label}: --dry-run wrote nothing, not even watch.lock`);
+      assert.equal(M.statuses.length, 0);
+    } finally { fs.rmSync(t.d, { recursive: true, force: true }); }
+  }
 });
