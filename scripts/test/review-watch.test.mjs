@@ -1,4 +1,5 @@
 // DEVOS-105 review watcher heartbeat (docs/modules/review-watch.md v1.2.0) against a mock GitHub API.
+import net from "node:net";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -274,6 +275,8 @@ test("HB10 (rule 20/23) an unprovable read posts nothing: bad total, short or ma
     ["ours with another description", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ description: "alive" })]) }],
     ["ours with a two-line description", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ description: "alive at 2026-12-01T00:00:00Z, 0 open PRs, 0 waiting for green CI\nx" })]) }],
     ["a context twice", { totalBody: { total_count: 2 }, combinedBody: ok([ours({}), ours({})]) }],
+    ["two contexts equal but for case (PR320-r5-1)", { totalBody: { total_count: 2 }, combinedBody: ok([ours({}), ours({ context: "Codex-Review-Watch" })]) }],
+    ["a case variant of ours is ours, and is checked (PR320-r5-1)", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ context: "Codex-Review-Watch", created_at: null })]) }],
     ["no Date header", { noDate: true }],
     ["a Date header of another shape", { dateHeader: "2026-12-01 00:00:00" }],
     ["a Date header with the wrong weekday (PR320-r2-1)", { dateHeader: "Mon, 04 Dec 2026 12:00:00 GMT" }],
@@ -292,6 +295,10 @@ test("HB10 (rule 20/23) an unprovable read posts nothing: bad total, short or ma
   const rm = await tick();
   assert.match(rm.out, /heartbeat: (cannot read main|bad main sha)/);
   assert.equal(M.statuses.length, 0, "a main sha ending in a newline is not proved");
+  reset(); clear(); M.clock = T0 + 60;   // PR320-r5-1: a fresh heartbeat under a case variant is ours, so none is due
+  M.totalBody = { total_count: 1 }; M.combinedBody = ok([ours({ context: "CODEX-REVIEW-WATCH", created_at: new Date(T0 * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") })]);
+  await tick();
+  assert.equal(beats().length, 0, "a case-variant heartbeat 60 s old is not missing");
   reset(); clear(); M.clock = T0;
   M.totalBody = { total_count: 0 }; M.combinedBody = ok([]);
   await tick();
@@ -312,27 +319,33 @@ test("HB12 (pre-review 1) HEARTBEAT_SECONDS below 600 counts as 600; ours is fou
   }
 });
 
-test("HB13 (PR320-r3-1, PR320-r4-1, pre-review nit 2) GitHub's time comes only from one unfolded Date inside the final, terminated header block", () => {
-  const run = (hdr) => {
-    const h = `set -euo pipefail
+test("HB13 (rule 24 a; PR320-r3-1, r4-1) curl parses GitHub's headers: an earlier block, a trailer, two Dates or none give no time", async () => {
+  // A raw HTTP/1.1 server, so the answer's exact bytes are under test. gh_api and hb_gh_now are the script's own.
+  const raw = (reply) => new Promise((resolve) => {
+    const s = net.createServer((c) => { c.once("data", () => { c.end(reply); }); });
+    s.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const run = async (reply) => {
+    const s = await raw(reply);
+    const h = `set -uo pipefail
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-printf '%b' "$1" > "$TMP/resp.hdr"
-eval "$(sed -n '/^hb_gh_now() {/,/^}/p' scripts/review/review-watch.sh)"
+log(){ :; }; GH_TIMEOUT=5; API="http://127.0.0.1:${s.address().port}"; : > "$TMP/auth"
+eval "$(sed -n '/^gh_api() {/,/^}/p; /^hb_gh_now() {/,/^}/p' scripts/review/review-watch.sh)"
+gh_api GET /x >/dev/null || { echo "fail-call"; exit 0; }
 if hb_gh_now; then echo "ok $HB_NOW"; else echo fail; fi
 `;
-    return execFileSync("bash", ["-c", h, "x", hdr], { cwd: ROOT }).toString().trim();
+    // execFile, not execFileSync: the raw server answers on this process's event loop.
+    try { return await new Promise((ok, no) => execFile("bash", ["-c", h], { cwd: ROOT, timeout: 15000 }, (e, out) => (e ? no(e) : ok(out.toString().trim())))); }
+    finally { s.close(); }
   };
   const D = "Fri, 04 Dec 2026 12:00:00 GMT", E = String(Date.UTC(2026, 11, 4, 12) / 1000);
-  assert.equal(run(`HTTP/2 200\\r\\ndate: ${D}\\r\\ncontent-type: x\\r\\n\\r\\n`), `ok ${E}`, "CRLF, lower-case name");
-  assert.equal(run(`HTTP/1.1 200 Connection established\\r\\nDate: Thu, 03 Dec 2026 00:00:00 GMT\\r\\n\\r\\nHTTP/2 200\\r\\nDate: ${D}\\r\\n\\r\\n`), `ok ${E}`, "a proxy block's Date is never used");
-  assert.equal(run(`HTTP/1.1 200 Connection established\\r\\nDate: ${D}\\r\\n\\r\\nHTTP/2 200\\r\\n\\r\\n`), "fail", "no Date in the final block");
-  assert.equal(run(`HTTP/2 200\\r\\nDate: ${D}\\r\\nDate: ${D}\\r\\n\\r\\n`), "fail", "two Dates");
-  assert.equal(run(`HTTP/1.1 200 OK\\r\\nDate: ${D}\\r\\n  extra\\r\\n\\r\\n`), "fail", "a folded Date field (PR320-r3-1)");
-  assert.equal(run(`HTTP/1.1 200 OK\\r\\nX-A: b\\r\\n\\tc\\r\\nDate: ${D}\\r\\n\\r\\n`), "fail", "any folded line in the final block");
-  assert.equal(run(`HTTP/2 200\\r\\ncontent-type: x\\r\\n\\r\\nDate: ${D}\\r\\n\\r\\n`), "fail", "a trailer's Date after a final block with none (PR320-r4-1)");
-  assert.equal(run(`HTTP/2 200\\r\\nDate: ${D}\\r\\n\\r\\nDate: Thu, 03 Dec 2026 00:00:00 GMT\\r\\n\\r\\n`), `ok ${E}`, "a trailer never counts as a second Date");
-  assert.equal(run(`HTTP/2 200\\r\\nDate: ${D}\\r\\n`), "fail", "a final block with no terminating blank line");
-  assert.equal(run(`Date: ${D}\\r\\n\\r\\n`), "fail", "a Date before any status line");
+  const body = "Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+  assert.equal(await run(`HTTP/1.1 200 OK\r\ndate: ${D}\r\n${body}`), `ok ${E}`, "one Date, lower-case name");
+  assert.equal(await run(`HTTP/1.1 100 Continue\r\nDate: ${D}\r\n\r\nHTTP/1.1 200 OK\r\n${body}`), "fail", "an earlier block's Date is never used");
+  assert.equal(await run(`HTTP/1.1 200 OK\r\nDate: ${D}\r\nDate: ${D}\r\n${body}`), "fail", "two Dates");
+  assert.equal(await run(`HTTP/1.1 200 OK\r\nDate: Fri, 04 Dec 2026\r\n 12:00:00 GMT\r\n${body}`), `ok ${E}`, "a folded Date is joined by curl into its real value (PR320-r3-1)");
+  assert.equal(await run(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nTrailer: Date\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\nDate: ${D}\r\n\r\n`), "fail", "a trailer's Date (PR320-r4-1)");
+  assert.equal(await run(`HTTP/1.1 200 OK\r\n${body}`), "fail", "no Date");
 });
 
 test("HB11 (rule 23) the heartbeat POST's time limit is at most 60 s, whatever GH_TIMEOUT is", () => {

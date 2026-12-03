@@ -3,6 +3,8 @@
 # Version: 1.7.0
 # a0b-3 (DEVOS-283, rule 23): the heartbeat is stateless and uses GitHub's clock (see heartbeat() below); no
 #   heartbeat file is read or written. The heartbeat POST's time limit is at most 60 s.
+# a0b-4 (DEVOS-283, rule 24): curl parses GitHub's headers (%{header_json}, curl 7.83+); status contexts are
+#   compared case-insensitively, as GitHub does.
 # v1.7.0 (DEVOS-282, part a0 of DEVOS-276, GI-3c, rules 11, 15-17): tick hardening. Before anything is made,
 #   chmodded, opened or locked, the temp base and the state dir must be places no other uid can rearrange; a missing
 #   state dir is made with mkdir and then checked like an existing one. A non-regular lock is moved aside (never
@@ -178,12 +180,16 @@ TMP="$(mktemp -d -p "$TBASE")"; chmod 700 "$TMP"; trap 'rm -rf -- "$TMP"' EXIT  
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
 ( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVF" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error
-  local method="$1" path="$2" body="${3:-}" code
-  # a0b-3 (rule 23): the answer's headers are kept in $TMP/resp.hdr, so the heartbeat can take GitHub's own time.
-  local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -D "$TMP/resp.hdr" -w '%{http_code}' -X "$method" -H @"$TMP/auth"
+  local method="$1" path="$2" body="${3:-}" code out
+  # a0b-4 (rule 24 a): curl itself parses the final answer's headers (%{header_json}, curl 7.83+) and they are kept
+  # in $TMP/resp.hdr.json, so the heartbeat can take GitHub's own time. We never parse HTTP header framing ourselves.
+  local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}\n%{header_json}' -X "$method" -H @"$TMP/auth"
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
-  code="$(curl "${args[@]}" "$API$path")" || { log "curl failed: $method $path"; return 1; }
+  : > "$TMP/resp.hdr.json"
+  out="$(curl "${args[@]}" "$API$path"; printf x)" || { log "curl failed: $method $path"; return 1; }
+  out="${out%x}"; code="${out%%$'\n'*}"
+  [[ "$out" == *$'\n'* ]] && printf '%s' "${out#*$'\n'}" > "$TMP/resp.hdr.json"
   [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; return 1; }
   cat "$TMP/resp"
 }
@@ -524,9 +530,9 @@ for f in "$STATE"/*.retry_at; do
   else log "${sha:0:7}: could not close the pending retry; will try again"; fi
 done
 
-# Heartbeat, rule 23 (a0b-3, DEVOS-283): stateless, on GitHub's clock. No heartbeat file is read or written
+# Heartbeat, rule 23 (a0b-3) with rule 24 (a0b-4, DEVOS-283): stateless, on GitHub's clock. No heartbeat file is read or written
 # (heartbeat.state and v1.6.0's heartbeat.last are ignored). Each tick reads main's combined status with a read whose
-# shape is proved (rule 20) and GitHub's time from that answer's Date header. The heartbeat is due when main has no
+# shape is proved (rule 20) and GitHub's time from that answer's Date header, as curl read it (rule 24 a). The heartbeat is due when main has no
 # codex-review-watch status, or the newest one's created_at is at least HEARTBEAT_SECONDS (at least 600) older than
 # GitHub's time. Due -> one POST, whatever its answer; the next tick decides again from GitHub alone. A failed or
 # unprovable read posts nothing. --dry-run reads nothing and writes nothing (AT17).
@@ -538,15 +544,15 @@ hb_main() {  # -> HB_MAIN = the head of main; the answer must be exactly one JSO
       and (.[0].sha | length) == 40 and (.[0].sha | test("^[0-9a-f]+$")) then .[0].sha else empty end')" || { log "heartbeat: cannot read main"; return 1; }
   [[ "$HB_MAIN" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
 }
-hb_gh_now() {  # -> HB_NOW = epoch seconds from the Date header of GitHub's last answer (its final header block only)
+hb_gh_now() {  # -> HB_NOW = epoch seconds from the Date header of GitHub's last answer, as curl parsed it (rule 24 a)
   local d
-  # Codex PR320-r3-1: a folded (continuation) line anywhere in the final block makes the whole block unusable.
-  # Codex PR320-r4-1: a block is only the lines from its status line to its terminating blank line. Anything after that
-  # blank line and before the next status line (an HTTP trailer, say) is never read, and a final block with no
-  # terminating blank line (a cut-short dump) gives no time at all.
-  d="$(awk '/^HTTP\//{n=0; v=""; f=0; inb=1; c=0; next} !inb{next} /^\r?$/{inb=0; c=1; next} /^[ \t]/{f=1} tolower($0) ~ /^date:/{n++; v=$0}
-            END{if (c == 1 && n == 1 && f == 0) print v}' "$TMP/resp.hdr" 2>/dev/null \
-       | sed -E 's/^[Dd][Aa][Tt][Ee]:[[:space:]]*//; s/[[:space:]]+$//')"
+  # Rule 24 (a): curl owns the header framing. %{header_json} holds only the final answer's headers (no earlier block,
+  # no trailer), folded lines already joined, and each name's values as one array, so no awk parser here (Codex
+  # PR320-r3-1 and r4-1 cannot arise). The answer must be one JSON object whose "date" holds exactly one string with
+  # no control character; anything else gives no time.
+  d="$(jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].date | type) == "array" and (.[0].date | length) == 1
+        and (.[0].date[0] | type) == "string" and (.[0].date[0] | test("[[:cntrl:]]") | not) then .[0].date[0] else empty end' \
+        "$TMP/resp.hdr.json" 2>/dev/null)" || return 1
   [[ "$d" =~ ^(Mon|Tue|Wed|Thu|Fri|Sat|Sun),\ [0-9]{2}\ (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\ [0-9]{4}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ GMT$ ]] || return 1
   HB_NOW="$(date -u -d "$d" +%s 2>/dev/null)" && [[ "$HB_NOW" =~ ^[1-9][0-9]{8,10}$ ]] || return 1
   # Codex PR320-r2-1: a parsed time counts only when it formats back to exactly the text read (a wrong weekday, a
@@ -558,7 +564,8 @@ hb_newest() {  # -> HB_LAST = created_at (epoch) of main's newest codex-review-w
   HB_LAST=""; HB_NOW=""
   # Rule 20: the combined status holds the newest status of each context, so no number of other statuses can hide
   # ours. The list must hold exactly its total_count of contexts (read first, one JSON object), every entry an object
-  # with a string context, one per context, and ours with a one-line description of HB_DESC_RE's shape and a
+  # with a string context, one per context (contexts compared after ascii_downcase, as GitHub does: rule 24 b,
+  # Codex PR320-r5-1), and ours with a one-line description of HB_DESC_RE's shape and a
   # created_at in ISO form: exactly 20 characters and no control character, because jq's $ also matches before a
   # final newline and $(...) strips it (Codex PR320-r1-1). A list at gh_all's 30-page cap may be cut short and proves nothing.
   total="$(gh_api GET "/repos/$REPO/commits/$HB_MAIN/status?per_page=1" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].total_count | type) == "number" then .[0].total_count else empty end')" \
@@ -566,12 +573,12 @@ hb_newest() {  # -> HB_LAST = created_at (epoch) of main's newest codex-review-w
   got="$(gh_all "/repos/$REPO/commits/$HB_MAIN/status?x=1" statuses \
     | jq -r --arg re "$HB_DESC_RE" --arg iso "$HB_ISO_RE" --argjson total "$total" 'if length >= 3000 then "cap" elif length != $total then "short"
         elif (all(.[]; type == "object" and (.context | type) == "string"
-              and (if .context == "codex-review-watch" then ((.description | type) == "string" and (.description | test($re))
+              and (if (.context | ascii_downcase) == "codex-review-watch" then ((.description | type) == "string" and (.description | test($re))
                      and (.description | test("[[:cntrl:]]") | not) and (.created_at | type) == "string" and (.created_at | length) == 20
                      and (.created_at | test("[[:cntrl:]]") | not) and (.created_at | test($iso)))
                    else true end))
-              and ((map(.context) | unique | length) == length) | not) then "bad"
-        else ([.[] | select(.context == "codex-review-watch") | .created_at] | first // "none") end')" || return 3
+              and ((map(.context | ascii_downcase) | unique | length) == length) | not) then "bad"
+        else ([.[] | select((.context | ascii_downcase) == "codex-review-watch") | .created_at] | first // "none") end')" || return 3
   # The Date header of the last page read: GitHub's time after the list was taken.
   hb_gh_now || { log "heartbeat: GitHub's answer has no usable Date header"; return 3; }
   if [[ "$got" == none ]]; then HB_LAST=none; return 0; fi
