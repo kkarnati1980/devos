@@ -312,7 +312,7 @@ test("HB12 (pre-review 1) HEARTBEAT_SECONDS below 600 counts as 600; ours is fou
   }
 });
 
-test("HB13 (PR320-r3-1, pre-review nit 2) GitHub's time comes only from one unfolded Date in the final header block", () => {
+test("HB13 (PR320-r3-1, PR320-r4-1, pre-review nit 2) GitHub's time comes only from one unfolded Date inside the final, terminated header block", () => {
   const run = (hdr) => {
     const h = `set -euo pipefail
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -329,6 +329,10 @@ if hb_gh_now; then echo "ok $HB_NOW"; else echo fail; fi
   assert.equal(run(`HTTP/2 200\\r\\nDate: ${D}\\r\\nDate: ${D}\\r\\n\\r\\n`), "fail", "two Dates");
   assert.equal(run(`HTTP/1.1 200 OK\\r\\nDate: ${D}\\r\\n  extra\\r\\n\\r\\n`), "fail", "a folded Date field (PR320-r3-1)");
   assert.equal(run(`HTTP/1.1 200 OK\\r\\nX-A: b\\r\\n\\tc\\r\\nDate: ${D}\\r\\n\\r\\n`), "fail", "any folded line in the final block");
+  assert.equal(run(`HTTP/2 200\\r\\ncontent-type: x\\r\\n\\r\\nDate: ${D}\\r\\n\\r\\n`), "fail", "a trailer's Date after a final block with none (PR320-r4-1)");
+  assert.equal(run(`HTTP/2 200\\r\\nDate: ${D}\\r\\n\\r\\nDate: Thu, 03 Dec 2026 00:00:00 GMT\\r\\n\\r\\n`), `ok ${E}`, "a trailer never counts as a second Date");
+  assert.equal(run(`HTTP/2 200\\r\\nDate: ${D}\\r\\n`), "fail", "a final block with no terminating blank line");
+  assert.equal(run(`Date: ${D}\\r\\n\\r\\n`), "fail", "a Date before any status line");
 });
 
 test("HB11 (rule 23) the heartbeat POST's time limit is at most 60 s, whatever GH_TIMEOUT is", () => {
