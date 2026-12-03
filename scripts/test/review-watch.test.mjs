@@ -68,6 +68,7 @@ before(async () => {
       const st = p.match(/^\/repos\/kkarnati1980\/devos\/statuses\/([0-9a-f]{40})$/);
       if (st && req.method === "POST") {
         if (M.failStatus) return send(500, {});
+        if (M.gatewayStatus && JSON.parse(body).context === "codex-review-watch") { M.statuses.push({ sha: st[1], ...JSON.parse(body) }); return send(504, {}); }
         M.statuses.push({ sha: st[1], ...JSON.parse(body) });
         if (M.hangStatusAfterRecord && JSON.parse(body).context === "codex-review-watch") return; // recorded, never answered
         return send(201, {});
@@ -334,6 +335,10 @@ test("HB9 (rule 19, after Codex PR313-r1..r5): an attempt that was never confirm
   M.hangStatusAfterRecord = false;
   await tick(); await tick();
   assert.equal(beats().length, 1, "no re-post inside the retry gap after a timed-out post");
+  // Pre-review 2 low 1: a gateway 504 (GitHub may have stored the status) counts as no answer, so the mark stays.
+  reset(); clear(); M.gatewayStatus = true;
+  await tick(); M.gatewayStatus = false; await tick();
+  assert.equal(beats().length, 1, "no re-post inside the retry gap after a gateway 504");
   // A failed post (GitHub answered 5xx) clears the mark, so the next tick retries at once (AT16).
   reset(); clear(); M.failStatus = true;
   await tick();

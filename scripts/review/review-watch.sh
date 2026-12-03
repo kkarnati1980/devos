@@ -181,8 +181,9 @@ gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an erro
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
   code="$(curl "${args[@]}" "$API$path")" || { log "curl failed: $method $path"; return 1; }
-  # Pre-review (rule 19): 2 = GitHub answered with a non-2xx code; 1 = no answer (curl failed, timed out, code 000).
-  [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; [[ "$code" =~ ^[1-5][0-9][0-9]$ ]] && return 2; return 1; }
+  # Pre-review (rule 19): 2 = GitHub itself answered with a code that is not 2xx (nothing was stored); 1 = no answer
+  # from GitHub (curl failed, timed out, code 000, or a 502/503/504 from a gateway, after which it may have stored it).
+  [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; [[ "$code" =~ ^[1-5][0-9][0-9]$ && ! "$code" =~ ^50[234]$ ]] && return 2; return 1; }
   cat "$TMP/resp"
 }
 redact() { sed -E 's/(sk-[A-Za-z0-9_*.-]{6})[A-Za-z0-9_*.-]*/\1[redacted]/g; s/(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/\1[redacted]/g'; }
