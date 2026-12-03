@@ -701,6 +701,8 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "symlinked key": { prep: ({ d, key }) => { const l = path.join(d, "link.pem"); fs.symlinkSync(key, l); return l; }, want: /not ready: GITHUB_APP_KEY is not a regular file path/ },
     "key under a symlinked dir": { prep: ({ d }) => { const l = path.join(d, "kd"); fs.symlinkSync(d, l); return path.join(l, "github-app-424242.pem"); }, want: /not ready: GITHUB_APP_KEY is not at its real path/ },
     "key is a directory": { prep: ({ d }) => { const k = path.join(d, "dir.pem"); fs.mkdirSync(k); return k; }, want: /not ready: GITHUB_APP_KEY is not a regular file path/ },
+    "empty key file (PR308-r2-1)": { prep: ({ key }) => fs.writeFileSync(key, ""), want: /not ready: GITHUB_APP_KEY is not a valid private key/ },
+    "malformed key (PR308-r2-1)": { prep: ({ key }) => fs.writeFileSync(key, "-----BEGIN RSA PRIVATE KEY-----\nnot-a-key\n-----END RSA PRIVATE KEY-----\n"), want: /not ready: GITHUB_APP_KEY is not a valid private key/ },
     "bad installation id": { extra: "GITHUB_APP_INSTALLATION_ID=0x1\n", want: /not ready: GITHUB_APP_INSTALLATION_ID is not a number/ },
     "live record": { prep: ({ d }) => { fs.writeFileSync(path.join(d, "watch", "app-token-live-until"), `${now + 600}\n`); }, want: /not ready: an App token may still be live/ },
     "pending record": { prep: ({ d }) => { fs.writeFileSync(path.join(d, "watch", "app-token-pending"), `${now + 600}\n`); }, want: /not ready: an App token may still be live/ },
@@ -730,7 +732,7 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "launcher prints its own text and fails (PR307-r5-2)": { launcher: "noisy", want: /not ready: the reviewer isolation probe failed \(unrecognised output\)/, absent: /SECRET-NOISE|BEGIN RSA/ },
     "launcher forges a path the watcher never passed (PR307-r5-2)": { launcher: "forged-path", want: /not ready: the reviewer isolation probe failed \(unrecognised output\)/, absent: /SECRET-NOISE/ },
     "FIFO heartbeat state (PR307-r5-1)": { prep: ({ d }) => { execFileSync("mkfifo", ["-m", "600", path.join(d, "watch", "heartbeat.last")]); }, maxMs: 15000, want: /not ready: .*heartbeat\.last under .* is not a regular file or directory/ },
-    "FIFO lock file (PR308-r1-1)": { prep: ({ d }) => { execFileSync("mkfifo", ["-m", "600", path.join(d, "watch", "watch.lock")]); }, maxMs: 15000, want: /App mode: ready/ },
+    "FIFO lock file (PR308-r1-1)": { prep: ({ d }) => { execFileSync("mkfifo", ["-m", "600", path.join(d, "watch", "watch.lock")]); }, maxMs: 15000, want: /moved aside a non-regular [\s\S]*not ready: .*watch\.lock\.bad\.\d+ under .* is not a regular file or directory/ },
     "launcher floods its output (PR308-r1-2)": { launcher: "floods", after: ({ d }) => assert.match(fs.readFileSync(path.join(d, "verdicts", "flood.rc"), "utf8"), /^rc=[1-9]/, "the 1 MiB write was refused"), want: /not ready: the reviewer isolation probe failed \(unrecognised output\)/ },
     "stray readable key": { prep: ({ d, key }) => { const s = path.join(d, "github-app-1.pem"); fs.copyFileSync(key, s); fs.chmodSync(s, 0o644); }, want: /probe failed \(readable: .*github-app-1\.pem\)/ },
   };
@@ -761,6 +763,27 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
       }
     } finally { fs.rmSync(t.d, { recursive: true, force: true }); }
   }
+});
+
+test("AT23 (a1, PR308-r2-2): a non-regular lock is moved aside, never deleted; --dry-run leaves it untouched", async () => {
+  reset();
+  const { d, ran, runner } = appDir();
+  try {
+    seedWork(d);
+    const lock = path.join(d, "watch", "watch.lock");
+    fs.mkdirSync(lock); fs.writeFileSync(path.join(lock, "keep"), "x");
+    const r = await tick(["--dry-run"], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assertNoPrWork(r, "dry-run, directory lock", ran);
+    assert.match(r.out, /running without the lock/);
+    assert.equal(fs.readFileSync(path.join(lock, "keep"), "utf8"), "x", "--dry-run changes nothing");
+    reset(); seedWork(d);
+    const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assertNoPrWork(r2, "directory lock", ran);
+    assert.ok(fs.statSync(lock).isFile(), "a fresh regular lock");
+    const aside = fs.readdirSync(path.join(d, "watch")).filter((f) => /^watch\.lock\.bad\.\d+$/.test(f));
+    assert.equal(aside.length, 1);
+    assert.equal(fs.readFileSync(path.join(d, "watch", aside[0], "keep"), "utf8"), "x", "moved aside, not deleted");
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
 });
 
 test("AT23 (a1): without App lines the watcher is unchanged and needs no launcher; the env file is read once", async () => {

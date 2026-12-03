@@ -89,12 +89,18 @@ trusted_pr() {  # one PR object on stdin -> 0 only when its head is in $REPO and
 }
 die() { log "ERROR $*"; exit 1; }
 install -d -m 700 "$STATE"
-# Rule 11 (Codex PR308-r1-1): the lock is opened only as a regular file. Anything else there (a FIFO would block the
-# open, before any readiness check or the heartbeat) is removed first; $STATE is the watcher's own 700 directory.
+# Rule 11 (Codex PR308-r1-1): the lock is opened only as a regular file; a FIFO there would block the open before any
+# readiness check or the heartbeat. Anything else is moved aside, never deleted (PR308-r2-2), and a --dry-run tick,
+# which changes nothing, then runs without the lock.
 LOCKF="$STATE/watch.lock"
-if [[ -L "$LOCKF" || ( -e "$LOCKF" && ! -f "$LOCKF" ) ]]; then rm -rf -- "$LOCKF" || die "cannot replace $LOCKF"; fi
-exec 8>>"$LOCKF"
-flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
+if [[ -L "$LOCKF" || ( -e "$LOCKF" && ! -f "$LOCKF" ) ]]; then
+  if [[ $DRY -eq 1 ]]; then log "dry-run: $LOCKF is not a regular file; running without the lock"; LOCKF=""
+  else mv -T -- "$LOCKF" "$LOCKF.bad.$(date -u +%s)" || die "cannot move aside $LOCKF"; log "moved aside a non-regular $LOCKF"; fi
+fi
+if [[ -n "$LOCKF" ]]; then
+  exec 8>>"$LOCKF"
+  flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
+fi
 
 TMP="$(mktemp -d)"; chmod 700 "$TMP"; trap 'rm -rf "$TMP"' EXIT
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
@@ -332,6 +338,8 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
     || { APP_WHY="GITHUB_APP_KEY is not a regular file path"; return 1; }
   [[ "$(readlink -f -- "$APP_KEY")" == "$APP_KEY" ]] || { APP_WHY="GITHUB_APP_KEY is not at its real path"; return 1; }
   [[ "$(stat -c '%u %a' -- "$APP_KEY" 2>/dev/null)" == "$(id -u) 600" ]] || { APP_WHY="the App key must be owned by $(id -un) with mode 600"; return 1; }
+  # Codex PR308-r2-1: the key must also parse as a private key (output discarded; nothing of it is ever printed).
+  timeout 10 openssl pkey -in "$APP_KEY" -noout </dev/null >/dev/null 2>&1 || { APP_WHY="GITHUB_APP_KEY is not a valid private key"; return 1; }
   [[ -z "$APP_INST" || "$APP_INST" =~ ^[1-9][0-9]{0,15}$ ]] || { APP_WHY="GITHUB_APP_INSTALLATION_ID is not a number"; return 1; }
 }
 # Rule 11 (design note after Codex PR307-r5): the watcher never logs or trusts bytes it does not control. A failed
