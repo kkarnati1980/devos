@@ -331,6 +331,8 @@ for f in "$key" "$envf" "/proc/$PPID/root$key" "/proc/$PPID/root$envf" "/proc/1/
 done
 [[ -z "$(ls -A -- "$tmp" 2>/dev/null)" && -z "$(ls -A -- "/proc/$PPID/root$tmp" 2>/dev/null)" ]] || no readable "$tmp"
 for f in "$iso" "${iso%/*}" "$dir" "$self" "$runner" "$dir/verdict.schema.json" "$@"; do [[ ! -w "$f" ]] || no writable "$f"; done
+# Codex PR310-r4-1: the reviewer uid itself must be able to run the runner (search every directory and execute it).
+[[ -f "$runner" && -x "$runner" ]] || no noexec "$runner"
 printf "isolated-ok %s\n" "$nonce"'
 APP_WHY=""; HB_NOTE=""   # tick variables; never inherited from the service environment
 app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says why not
@@ -383,7 +385,9 @@ chain_safe() {  # <path> -> 0 only when no directory or link the kernel uses to 
     chain_own "$next" || return 1
     if [[ -L "$next" ]]; then
       (( ++hops <= 40 )) || { CHAIN_WHY="more than 40 symlinks on the path"; return 1; }
-      t="$(readlink -- "$next" 2>/dev/null)" && [[ -n "$t" ]] || { CHAIN_WHY="cannot read the symlink ${next:0:200}"; return 1; }
+      # Codex PR310-r4-2: a sentinel keeps a target's own trailing newlines, which a command substitution would strip.
+      t="$(readlink -- "$next" 2>/dev/null && printf x)" && t="${t%$'\n'x}" && [[ -n "$t" ]] \
+        || { CHAIN_WHY="cannot read the symlink ${next:0:200}"; return 1; }
       [[ "$t" == /* ]] && cur=/
       rest="$t${rest:+/$rest}"
     else
@@ -404,14 +408,14 @@ chain_dir() {  # <dir> -> 0 when it is a real directory with no group or other w
 }
 probe_reason() {  # <output> <nonce> <every path passed to the probe...> -> a fixed reason text
   local o="$1" n="$2" code p q; shift 2
-  [[ "$o" =~ ^isolated-no\ $n\ (root|caps|nnp|owns|readable|writable)(\ (/[^[:cntrl:]]{0,300}))?$'\n'?$ ]] || { echo "unrecognised output"; return; }
+  [[ "$o" =~ ^isolated-no\ $n\ (root|caps|nnp|owns|readable|writable|noexec)(\ (/[^[:cntrl:]]{0,300}))?$'\n'?$ ]] || { echo "unrecognised output"; return; }
   code="${BASH_REMATCH[1]}"; p="${BASH_REMATCH[3]}"
   case "$code" in root) echo "runs as root"; return ;; caps) echo "has capabilities"; return ;; nnp) echo "can gain privileges"; return ;; esac
   q="$p"; [[ "$q" =~ ^/proc/[0-9]+/root(/.*)$ ]] && q="${BASH_REMATCH[1]}"
   local ok=0 k
   for k in "${ISOLATE%/*}" "$DIR/verdict.schema.json" "$@"; do [[ -n "$q" && "$q" == "$k" ]] && ok=1; done
   (( ok )) || { echo "unrecognised output"; return; }
-  case "$code" in owns) echo "owns $p" ;; readable) echo "readable: $p" ;; writable) echo "writable: $p" ;; esac
+  case "$code" in owns) echo "owns $p" ;; readable) echo "readable: $p" ;; writable) echo "writable: $p" ;; noexec) echo "cannot run: $p" ;; esac
 }
 reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the runner cannot reach the credentials
   local out f nonce extra=()

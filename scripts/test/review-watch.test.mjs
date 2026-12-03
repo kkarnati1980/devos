@@ -826,6 +826,8 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "launcher adds blank lines after the success line (PR310-r2-2)": { launcher: "trail-nl", want: /not ready: the reviewer isolation probe did not report success/ },
     "launcher adds a NUL after the success line (PR310-r2-2)": { launcher: "trail-nul", want: /not ready: the reviewer isolation probe did not report success/ },
     "runner not executable (PR310-r3-2)": { prep: ({ runner }) => fs.chmodSync(runner, 0o644), want: /not ready: the runner .*runner\.sh is not an executable regular file/ },
+    "runner the reviewer cannot run, mode 700 (PR310-r4-1)": { prep: ({ runner }) => fs.chmodSync(runner, 0o700), want: /not ready: the reviewer isolation probe failed \(cannot run: .*runner\.sh\)/ },
+    "runner via a link whose target ends in a newline (PR310-r4-2)": { runner: (t) => { const o = extDir(t, 0o755); const bad = extDir(t, 0o777); fs.mkdirSync(path.join(o, "x\n"), { mode: 0o755 }); fs.symlinkSync(bad, path.join(o, "x\n", "d")); fs.mkdirSync(path.join(o, "x"), { mode: 0o755 }); fs.copyFileSync(t.runner, path.join(bad, "runner.sh")); fs.chmodSync(path.join(bad, "runner.sh"), 0o755); fs.symlinkSync(path.join(o, "x\n"), path.join(o, "l")); return path.join(o, "l", "d", "runner.sh"); }, want: /not ready: the reviewer could replace .*runner\.sh: the directory .*rwx-[^ ]* above it is group\/other-writable/ },
     "stray readable key": { prep: ({ d, key }) => { const s = path.join(d, "github-app-1.pem"); fs.copyFileSync(key, s); fs.chmodSync(s, 0o644); }, want: /probe failed \(readable: .*github-app-1\.pem\)/ },
   };
   for (const [label, c] of Object.entries(cases)) {
