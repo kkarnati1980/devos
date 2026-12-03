@@ -948,6 +948,22 @@ test("AT23 (PR312-r2-1, rule 17): a symlinked state dir stops the tick before it
   } finally { fs.rmSync(a.d, { recursive: true, force: true }); for (const x of t.ext) fs.rmSync(x, { recursive: true, force: true }); }
 });
 
+test("AT23 (PR312-r3-1, rule 17): a sticky world-writable state dir stops even a --dry-run before the lock is opened", async () => {
+  for (const args of [["--dry-run"], []]) {
+    reset();
+    const a = appDir();
+    try {
+      const w = path.join(a.d, "watch");
+      fs.mkdirSync(w); fs.chmodSync(w, 0o1777); fs.writeFileSync(path.join(w, "watch.lock"), "");
+      const r = await tick(args, { DEVOS_DIR: a.d, REVIEW_RUNNER: a.runner });
+      assert.equal(r.code, 1, r.out);
+      assert.match(r.out, /ERROR the state dir .*\/watch is not safe: it is group\/other-writable/);
+      assert.equal(fs.statSync(w).mode & 0o7777, 0o1777, "its mode is not changed");
+      assert.deepEqual(M.reqs, [], "no request of any kind");
+    } finally { fs.rmSync(a.d, { recursive: true, force: true }); }
+  }
+});
+
 test("AT23 (a1, PR308-r2-2): a non-regular lock is moved aside, never deleted; --dry-run leaves it untouched", async () => {
   reset();
   const { d, ran, runner } = appDir();

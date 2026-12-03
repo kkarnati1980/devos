@@ -131,6 +131,9 @@ CHAIN_WHY=""
 CHAIN_WHY=""
 if [[ -e "$STATE" || -L "$STATE" ]]; then
   { chain_safe "$STATE" && chain_dir "$STATE"; } || die "the state dir ${STATE:0:200} is not safe: $CHAIN_WHY"
+  # Codex PR312-r3-1: no sticky exception for the state dir itself; only the watcher may create or swap entries in it.
+  SM="$(stat -c %a -- "$STATE" 2>/dev/null)" && [[ "$SM" =~ ^[0-7]{3,4}$ ]] && (( (8#$SM & 8#022) == 0 )) \
+    || die "the state dir ${STATE:0:200} is not safe: it is group/other-writable"
 elif [[ $DRY -eq 0 ]]; then
   { chain_safe "$DIR" && chain_dir "$DIR"; } || die "the state dir's parent ${DIR:0:200} is not safe: $CHAIN_WHY"
 fi
