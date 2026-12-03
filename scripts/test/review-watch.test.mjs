@@ -69,6 +69,7 @@ before(async () => {
       if (st && req.method === "POST") {
         if (M.failStatus) return send(500, {});
         M.statuses.push({ sha: st[1], ...JSON.parse(body) });
+        if (M.hangStatusAfterRecord && JSON.parse(body).context === "codex-review-watch") return; // recorded, never answered
         return send(201, {});
       }
       send(404, {});
@@ -241,6 +242,15 @@ test("HB8 (Codex PR312-r2-2): a recent timestamp followed by a NUL or extra newl
   fs.writeFileSync(LAST(), recent + "\n");
   await tick();
   assert.equal(beats().length, 0, "a valid recent record (one newline) still holds the interval");
+  // Pre-review low 3 (rule 11(2)): a FIFO record or attempt mark is never read (no blocking read) and counts as absent.
+  for (const f of [LAST(), FLYMARK()]) {
+    reset(); clear();
+    execFileSync("mkfifo", [f]);
+    const r = await tick();
+    assert.equal(r.code, 0, r.out);
+    assert.equal(beats().length, 1, `${path.basename(f)} as a FIFO: posted, never blocked`);
+    assert.ok(fs.statSync(LAST()).isFile(), "the confirmed time replaced it as a regular file");
+  }
 });
 
 // DEVOS-113 (review-watch v1.1.3, AT14): a page bigger than the kernel's 128 KiB per-argument limit is listed in full.
@@ -317,7 +327,14 @@ test("HB9 (rule 19, after Codex PR313-r1..r5): an attempt that was never confirm
   assert.ok(!fs.existsSync(FLY()), "no attempt mark after a successful post");
   await tick();
   assert.equal(beats().length, 1, "the interval holds");
-  // A failed post clears the mark as well, so the next tick retries at once (AT16).
+  // Pre-review (rule 19): a post GitHub records but never answers keeps the mark, so ticks inside the gap post nothing.
+  reset(); clear(); M.hangStatusAfterRecord = true;
+  { const r = await tick([], { GH_TIMEOUT: "2" }); assert.match(r.out, /heartbeat: no answer to the post; the next try waits for the retry gap/); }
+  assert.ok(fs.existsSync(FLY()), "no answer keeps the attempt mark");
+  M.hangStatusAfterRecord = false;
+  await tick(); await tick();
+  assert.equal(beats().length, 1, "no re-post inside the retry gap after a timed-out post");
+  // A failed post (GitHub answered 5xx) clears the mark, so the next tick retries at once (AT16).
   reset(); clear(); M.failStatus = true;
   await tick();
   assert.ok(!fs.existsSync(FLY()), "a failed post leaves no attempt mark");

@@ -181,7 +181,8 @@ gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an erro
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
   code="$(curl "${args[@]}" "$API$path")" || { log "curl failed: $method $path"; return 1; }
-  [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; return 1; }
+  # Pre-review (rule 19): 2 = GitHub answered with a non-2xx code; 1 = no answer (curl failed, timed out, code 000).
+  [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; [[ "$code" =~ ^[1-5][0-9][0-9]$ ]] && return 2; return 1; }
   cat "$TMP/resp"
 }
 redact() { sed -E 's/(sk-[A-Za-z0-9_*.-]{6})[A-Za-z0-9_*.-]*/\1[redacted]/g; s/(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/\1[redacted]/g'; }
@@ -386,9 +387,13 @@ heartbeat() {
   jq -n --arg d "$d" \
     '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
   hb_put "$now" heartbeat.attempt || { log "heartbeat: cannot record state; not posting"; return 1; }
-  if ! gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null; then
+  local prc=0
+  gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null || prc=$?
+  if (( prc == 2 )); then   # GitHub said the post failed: the next tick retries (AT16)
     rm -f -- "$STATE/heartbeat.attempt" 2>/dev/null || log "heartbeat: cannot clear the attempt mark; the next try waits for the retry gap"
     log "heartbeat: post failed; will retry"; return 1
+  elif (( prc != 0 )); then # no answer: the post may have landed, so the mark stays and the retry waits for the gap
+    log "heartbeat: no answer to the post; the next try waits for the retry gap"; return 1
   fi
   if hb_put "$now"; then
     rm -f -- "$STATE/heartbeat.attempt" 2>/dev/null || true   # a mark left here only delays the next post by the gap
