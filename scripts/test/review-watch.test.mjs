@@ -1025,6 +1025,33 @@ test("AT23 (a1, PR310-r1-1, rule 15): a runner outside DIR in a sticky or owner-
   }
 });
 
+test("AT23 (PR312-r4-1, rule 17): a state dir another uid plants in a sticky DIR after the absence test is checked, not used", async () => {
+  reset();
+  const a = appDir(); const t = { ext: [] };
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-plant-"));
+  try {
+    fs.chmodSync(a.d, 0o1777);   // sticky and world-writable: anyone may create the missing watch entry
+    const w = path.join(a.d, "watch");
+    const target = extDir(t, 0o755);
+    // Stands in for the other uid winning the race: right before the watcher makes the state dir (with mkdir or
+    // install), a symlink to a directory of the "attacker's" appears at that path. Then the real tool runs.
+    for (const tool of ["mkdir", "install"]) {
+      const real = execFileSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" }).trim();
+      fs.writeFileSync(path.join(shim, tool), `#!/bin/sh\nfor x in "$@"; do [ "$x" = "${w}" ] && [ ! -e "${w}" ] && ln -s "${target}" "${w}"; done\nexec ${real} "$@"\n`, { mode: 0o755 });
+    }
+    const r = await tick([], { DEVOS_DIR: a.d, REVIEW_RUNNER: a.runner, PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /ERROR the state dir .*\/watch is not safe: .*\/watch is a symlink/);
+    assert.equal(fs.statSync(target).mode & 0o777, 0o755, "the planted target is not chmodded");
+    assert.deepEqual(fs.readdirSync(target), [], "no lock file is made in the planted target");
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+    assert.ok(!fs.existsSync(a.ran), "the runner never ran");
+  } finally {
+    fs.rmSync(shim, { recursive: true, force: true });
+    fs.rmSync(a.d, { recursive: true, force: true }); for (const x of t.ext) fs.rmSync(x, { recursive: true, force: true });
+  }
+});
+
 test("AT17 (PR310-r1-2): a first --dry-run on a fresh, unseeded state dir creates nothing; an existing one keeps its mode", async () => {
   for (const app of [true, false]) {
     reset(); M.green = true;

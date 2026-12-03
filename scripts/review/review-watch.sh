@@ -128,16 +128,24 @@ CHAIN_WHY=""
 # Codex PR312-r2-1 (rule 17): the state dir is checked before it is made, chmodded, opened or locked. An existing one
 # (or a link there) must pass rule 15 and be a directory no other uid can write; a missing one is made only in a $DIR
 # that passes the same check. Then the state-dir lock below serializes on a directory only the watcher can replace.
+# Codex PR312-r4-1 (rule 17): a missing state dir is made with a plain mkdir, which never follows or reuses an entry
+# another uid made in a sticky $DIR after the absence test. Whatever is at the path afterwards, made by us or not, then
+# gets the full existing-dir check below before it is chmodded, opened or locked. Once it passes, only the watcher (or
+# root) owns it, and a sticky or private $DIR stops any other uid from renaming or replacing it.
 CHAIN_WHY=""
+if [[ $DRY -eq 0 && ! -e "$STATE" && ! -L "$STATE" ]]; then
+  { chain_safe "$DIR" && chain_dir "$DIR"; } || die "the state dir's parent ${DIR:0:200} is not safe: $CHAIN_WHY"
+  mkdir -m 700 -- "$STATE" 2>/dev/null || true   # lost a race: what is there now is checked like any existing entry
+fi
 if [[ -e "$STATE" || -L "$STATE" ]]; then
   { chain_safe "$STATE" && chain_dir "$STATE"; } || die "the state dir ${STATE:0:200} is not safe: $CHAIN_WHY"
   # Codex PR312-r3-1: no sticky exception for the state dir itself; only the watcher may create or swap entries in it.
   SM="$(stat -c %a -- "$STATE" 2>/dev/null)" && [[ "$SM" =~ ^[0-7]{3,4}$ ]] && (( (8#$SM & 8#022) == 0 )) \
     || die "the state dir ${STATE:0:200} is not safe: it is group/other-writable"
 elif [[ $DRY -eq 0 ]]; then
-  { chain_safe "$DIR" && chain_dir "$DIR"; } || die "the state dir's parent ${DIR:0:200} is not safe: $CHAIN_WHY"
+  die "cannot make the state dir ${STATE:0:200}"
 fi
-if [[ $DRY -eq 0 ]]; then install -d -m 700 "$STATE"; fi
+if [[ $DRY -eq 0 ]]; then chmod 700 -- "$STATE" || die "cannot set the mode of ${STATE:0:200}"; fi
 # Rule 11 (Codex PR308-r1-1): the lock is opened only as a regular file; a FIFO there would block the open before any
 # readiness check or the heartbeat. Anything else is moved aside, never deleted (PR308-r2-2), and a --dry-run tick,
 # which changes nothing, then runs without the lock.
