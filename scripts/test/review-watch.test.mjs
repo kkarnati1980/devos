@@ -276,6 +276,10 @@ test("HB10 (rule 20/23) an unprovable read posts nothing: bad total, short or ma
     ["a context twice", { totalBody: { total_count: 2 }, combinedBody: ok([ours({}), ours({})]) }],
     ["no Date header", { noDate: true }],
     ["a Date header of another shape", { dateHeader: "2026-12-01 00:00:00" }],
+    ["a Date header with the wrong weekday (PR320-r2-1)", { dateHeader: "Mon, 04 Dec 2026 12:00:00 GMT" }],
+    ["a Date header on 31 Feb", { dateHeader: "Tue, 31 Feb 2026 12:00:00 GMT" }],
+    ["ours with a created_at on 31 Feb", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ created_at: "2026-02-31T00:00:00Z" })]) }],
+    ["ours with a created_at at 24:00", { totalBody: { total_count: 1 }, combinedBody: ok([ours({ created_at: "2026-12-01T24:00:00Z" })]) }],
   ];
   for (const [label, set] of cases) {
     reset(); clear(); M.clock = T0; Object.assign(M, set);

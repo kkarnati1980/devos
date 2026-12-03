@@ -543,7 +543,10 @@ hb_gh_now() {  # -> HB_NOW = epoch seconds from the Date header of GitHub's last
   d="$(awk 'BEGIN{IGNORECASE=1} /^HTTP\//{n=0; v=""} tolower($0) ~ /^date:/{n++; v=$0} END{if (n == 1) print v}' "$TMP/resp.hdr" 2>/dev/null \
        | sed -E 's/^[Dd][Aa][Tt][Ee]:[[:space:]]*//; s/[[:space:]]+$//')"
   [[ "$d" =~ ^(Mon|Tue|Wed|Thu|Fri|Sat|Sun),\ [0-9]{2}\ (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\ [0-9]{4}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ GMT$ ]] || return 1
-  HB_NOW="$(date -u -d "$d" +%s 2>/dev/null)" && [[ "$HB_NOW" =~ ^[1-9][0-9]{8,10}$ ]]
+  HB_NOW="$(date -u -d "$d" +%s 2>/dev/null)" && [[ "$HB_NOW" =~ ^[1-9][0-9]{8,10}$ ]] || return 1
+  # Codex PR320-r2-1: a parsed time counts only when it formats back to exactly the text read (a wrong weekday, a
+  # 31 Feb or a 24:00 parses, but does not round-trip). The same rule is applied to created_at in hb_newest.
+  [[ "$(LC_ALL=C date -u -d "@$HB_NOW" '+%a, %d %b %Y %H:%M:%S GMT')" == "$d" ]]
 }
 hb_newest() {  # -> HB_LAST = created_at (epoch) of main's newest codex-review-watch status, or "none"; HB_NOW; 3 = failed read
   local total="" got=""
@@ -569,6 +572,7 @@ hb_newest() {  # -> HB_LAST = created_at (epoch) of main's newest codex-review-w
   if [[ "$got" == none ]]; then HB_LAST=none; return 0; fi
   [[ "$got" =~ $HB_ISO_RE ]] || return 3
   HB_LAST="$(date -u -d "$got" +%s 2>/dev/null)" && [[ "$HB_LAST" =~ ^[1-9][0-9]{8,10}$ ]] || return 3
+  [[ "$(date -u -d "@$HB_LAST" +%Y-%m-%dT%H:%M:%SZ)" == "$got" ]] || return 3   # PR320-r2-1: it must round-trip
 }
 heartbeat() {
   local every="${HEARTBEAT_SECONDS:-3600}" d prc=0
