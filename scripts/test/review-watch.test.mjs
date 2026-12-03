@@ -284,11 +284,12 @@ test("HB9 (Codex PR313-r1-1, rule 12): a tick stopped between the record and the
   const FLY = () => path.join(dir, "watch", "heartbeat.inflight");
   const now = () => Math.floor(Date.now() / 1000);
   for (const [label, age, flyMatches, want] of [["stopped 700 s ago", 700, true, 1], ["stopped 100 s ago", 100, true, 0],
-    ["an inflight mark that is not the record's", 700, false, 0]]) {
+    ["an inflight mark older than the record", 700, false, 0], ["a mark newer than the record (its record write failed)", 700, "newer", 1]]) {
     reset(); clear(); fs.rmSync(FLY(), { force: true });
     fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
     const t = now() - age;
-    fs.writeFileSync(LAST(), `${t}\n`); fs.writeFileSync(FLY(), `${flyMatches ? t : t - 5}\n`);
+    fs.writeFileSync(LAST(), `${t}\n`); fs.writeFileSync(FLY(), `${flyMatches === "newer" ? t : flyMatches ? t : t - 5}\n`);
+    if (flyMatches === "newer") fs.writeFileSync(LAST(), `${t - 300}\n`);
     const r = await tick();
     assert.equal(r.code, 0, r.out);
     assert.equal(beats().length, want, label);

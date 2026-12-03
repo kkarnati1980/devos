@@ -367,11 +367,13 @@ heartbeat() {
   hb_get heartbeat.inflight; fly="$HB_V"
   (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
   # Codex PR313-r1-1 (rule 12): heartbeat.inflight holds the time of a post that was started but not confirmed. When
-  # it matches the record, the tick that wrote both was stopped before its post finished, so the record proves
+  # it is not older than the record, the tick that wrote it was stopped before its post finished, so the record proves
   # nothing: once HEARTBEAT_RETRY_SECONDS (default 600) have passed the heartbeat is due again. A record that cannot
   # be confirmed (the inflight file cannot be removed) can therefore cause at most one post per retry gap, never one
   # per tick.
-  if (( fly != 0 && fly == last && now - fly >= gap )); then last=0; fi
+  # PR313-r2-1: a mark at or after the record (an attempt that never confirmed, even one whose record write failed)
+  # counts; an older mark does not.
+  if (( fly != 0 && fly >= last && fly <= now && now - fly >= gap )); then last=0; fi
   (( now - last >= every )) || return 0
   if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
   main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
@@ -387,7 +389,7 @@ heartbeat() {
   # recorded can never turn the interval into one post per tick. PR313-r1-1: the inflight mark goes in first and is
   # removed only once the post has succeeded or been rolled back.
   hb_put "$now" heartbeat.inflight || { log "heartbeat: cannot record state; not posting"; return 1; }
-  hb_put "$now" || { rm -f -- "$STATE/heartbeat.inflight"; log "heartbeat: cannot record state; not posting"; return 1; }
+  hb_put "$now" || { log "heartbeat: cannot record state; not posting"; return 1; }   # PR313-r2-1: the mark stays
   if ! gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null; then
     if (( had )); then hb_put "$last"; else rm -f -- "$STATE/heartbeat.last"; fi \
       || log "heartbeat: cannot roll back state; the next post waits for the interval"
