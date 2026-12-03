@@ -688,6 +688,8 @@ function appDir(extra = "", { launcher = "isolating" } = {}) {
     fs.mkdirSync(path.join(d, "bin"), { mode: 0o755 });
     const stubs = { leaky: `#!/usr/bin/env bash\nshift 4\nexec "$@"\n`, "exit-0": `#!/usr/bin/env bash\nexit 0\n`,
       "says-ok": `#!/usr/bin/env bash\necho isolated-ok\n`, "replays-ok": `#!/usr/bin/env bash\necho "isolated-ok 0123456789abcdef0123456789abcdef"\n`,
+      "echoes-nonce": `#!/usr/bin/env bash\necho "isolated-ok \${9}"\n`,
+      "witness-as-self": `#!/usr/bin/env bash\nd="\${1%/*}/verdicts"; printf '%s\\n' "\${9}" > "$d/.probe-witness"; echo "isolated-ok \${9}"\n`,
       hangs: `#!/usr/bin/env bash\nexec sleep 30\n`, noisy: `#!/usr/bin/env bash\necho "SECRET-NOISE $(head -c 40 "$1")"\nexit 1\n`,
       "forged-path": `#!/usr/bin/env bash\nshift 4; n="$3"; echo "isolated-no $n readable /etc/SECRET-NOISE"; exit 1\n`, "leaves-child": `#!/usr/bin/env bash\nsetsid sleep 30 &\nexit 0\n`,
       floods: `#!/usr/bin/env bash\nd="\${1%/*}/verdicts"; head -c 1048576 /dev/zero 2>/dev/null; echo "rc=$?" > "$d/flood.rc"\nexit 1\n` };
@@ -831,6 +833,8 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "runner under a directory whose name ends in a newline (PR310-r5-1, rule 15)": { runner: (t) => { const o = extDir(t, 0o755); fs.mkdirSync(path.join(o, "x\n"), { mode: 0o755 }); const r = path.join(o, "x\n", "runner.sh"); fs.copyFileSync(t.runner, r); fs.chmodSync(r, 0o755); return r; }, want: /not ready: the reviewer could replace [\s\S]*runner\.sh: the path is not a plain absolute path/ },
     "runner two levels under a writable directory (PR310-r1-1)": { runner: (t) => { const o = extDir(t, 0o777); fs.mkdirSync(path.join(o, "sub"), { mode: 0o755 }); const r = path.join(o, "sub", "runner.sh"); fs.copyFileSync(t.runner, r); fs.chmodSync(r, 0o755); return r; }, want: /not ready: the reviewer could replace .*\/sub\/runner\.sh: the directory .*rwx-[^ ]* above it is group\/other-writable/ },
     "runner via an intermediate symlink in a writable directory (PR310-r2-1)": { runner: (t) => { const o = extDir(t, 0o777); const mid = path.join(o, "mid.sh"); fs.symlinkSync(t.runner, mid); const r = path.join(extDir(t, 0o755), "runner-link.sh"); fs.symlinkSync(mid, r); return r; }, want: /not ready: the reviewer could replace .*runner-link\.sh: .*runner-link\.sh is a symlink/ },
+    "launcher echoes the nonce without running the probe (PR311-r1-1)": { launcher: "echoes-nonce", want: /not ready: the reviewer isolation probe left no witness from another uid/ },
+    "launcher writes the witness as the watcher's own uid (PR311-r1-1)": { launcher: "witness-as-self", want: /not ready: the reviewer isolation probe left no witness from another uid/ },
     "launcher adds blank lines after the success line (PR310-r2-2)": { launcher: "trail-nl", want: /not ready: the reviewer isolation probe did not report success/ },
     "launcher adds a NUL after the success line (PR310-r2-2)": { launcher: "trail-nul", want: /not ready: the reviewer isolation probe did not report success/ },
     "runner not executable (PR310-r3-2)": { prep: ({ runner }) => fs.chmodSync(runner, 0o644), want: /not ready: the runner .*runner\.sh is not an executable regular file/ },

@@ -314,7 +314,9 @@ rec_live() {  # file -> 0 while the expiry it records is in the future, or it ex
 # and no listing of the tick dir; (4) no write to the launcher, its directory, $DIR, this script, the runner or
 # $DIR/verdict.schema.json (the schema the runner gives Codex; Codex PR307-r2), which it must not own either.
 ISOLATE="$DIR/bin/review-isolated"
-SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+# Codex PR311-r1-2: the script is checked at the path it was started by, not its resolved target, so rule 15 sees
+# (and refuses) a symlink on the way to it; a relative path is joined to the physical working directory.
+SELF="${BASH_SOURCE[0]}"; [[ "$SELF" == /* ]] || SELF="$(pwd -P)/${SELF#./}"
 isolate_probe='nonce="$1" key="$2" envf="$3" tmp="$4" iso="$5" self="$6" dir="$7" runner="$8"; shift 8; me="$(id -u)"
 # "$@": every $DIR/github-app-*.pem and every file under $DIR/bin, listed by the watcher (the reviewer cannot list $DIR)
 no() { printf "isolated-no %s %s\n" "$nonce" "$*"; exit 1; }  # rule 11: a code from a closed set, then at most one path
@@ -334,6 +336,9 @@ for f in "$iso" "${iso%/*}" "$dir" "$self" "$runner" "$dir/verdict.schema.json" 
 # Codex PR310-r4-1, r5-2: the reviewer uid itself must be able to start the runner: search every directory, and
 # read and execute the file (the interpreter of a script opens it, so execute alone is not enough).
 [[ -f "$runner" && -r "$runner" && -x "$runner" ]] || no noexec "$runner"
+# Codex PR311-r1-1: an external witness. The file is created by the probe itself, so its owner (set by the kernel) is
+# the uid the probe really ran as; a launcher that only prints the success line leaves none.
+( set -o noclobber; printf "%s\n" "$nonce" > "$dir/verdicts/.probe-witness" ) 2>/dev/null || exit 1
 printf "isolated-ok %s\n" "$nonce"'
 APP_WHY=""; HB_NOTE=""   # tick variables; never inherited from the service environment
 app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says why not
@@ -451,6 +456,8 @@ reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the r
   # substitution would wait for every process holding the pipe, so a launcher that leaves a child behind could stall
   # the tick past the timeout. The watcher waits only for `timeout`, then reads a bounded prefix.
   pout="$(mktemp "$TMP/probe.XXXXXX")" || { APP_WHY="cannot make a probe output file"; return 1; }
+  local wit="$VDIR/.probe-witness"
+  rm -rf -- "$wit" 2>/dev/null; [[ ! -e "$wit" && ! -L "$wit" ]] || { APP_WHY="cannot clear $wit"; return 1; }
   local paths=("$APP_KEY" "$ENVF" "$TMP" "$ISOLATE" "$SELF" "$DIR" "$RUNNER" "${extra[@]}")
   # Codex PR308-r1-2: the launcher and everything it starts may write at most 1 KiB to any file (RLIMIT_FSIZE is
   # inherited and survives setsid), so a detached child cannot fill the disk through the output file.
@@ -463,7 +470,14 @@ reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the r
   out="$(head -c 512 -- "$pout")"; rm -f -- "$pout" "$want"
   (( rc != 124 && rc != 137 )) || { APP_WHY="the reviewer isolation probe timed out after ${secs}s"; return 1; }
   (( rc == 0 )) || { APP_WHY="the reviewer isolation probe failed ($(probe_reason "$out" "$nonce" "${paths[@]}"))"; return 1; }
-  (( exact == 0 )) || { APP_WHY="the reviewer isolation probe did not report success (no probe ran?)"; return 1; }
+  (( exact == 0 )) || { APP_WHY="the reviewer isolation probe did not report success (no probe ran?)"; rm -rf -- "$wit"; return 1; }
+  # Codex PR311-r1-1: the success line alone proves nothing (the launcher sees the nonce). The probe's witness must be
+  # a regular file holding the nonce, owned by a uid that is neither root nor the watcher's.
+  local wu wok=1
+  if [[ -f "$wit" && ! -L "$wit" ]] && wu="$(stat -c %u -- "$wit" 2>/dev/null)" && [[ "$wu" =~ ^[0-9]+$ && "$wu" != 0 && "$wu" != "$(id -u)" ]] \
+     && cmp -s -- "$wit" <(printf '%s\n' "$nonce"); then wok=0; fi
+  rm -rf -- "$wit"
+  (( wok == 0 )) || { APP_WHY="the reviewer isolation probe left no witness from another uid (did the launcher run it?)"; return 1; }
 }
 # Rule 10: the one place App-mode readiness is decided, once per tick, before any PR work. No call site checks an
 # App precondition on its own.
