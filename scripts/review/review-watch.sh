@@ -130,6 +130,13 @@ if [[ $DRY -eq 0 ]]; then install -d -m 700 "$STATE"; fi
 # readiness check or the heartbeat. Anything else is moved aside, never deleted (PR308-r2-2), and a --dry-run tick,
 # which changes nothing, then runs without the lock.
 LOCKF="$STATE/watch.lock"
+# Rule 17 (Codex PR312-r1-1): recovery and taking the lock happen under a short lock on the state directory itself, a
+# directory only the watcher can replace. So no tick can see a non-regular lock while another tick is between moving one
+# aside and holding the fresh lock, and no tick moves an active lock away. A --dry-run, which moves nothing, skips it.
+if [[ $DRY -eq 0 ]]; then
+  exec 7<"$STATE" || die "cannot open $STATE"
+  flock -n 7 || { log "previous tick still running; skipping"; exit 0; }
+fi
 if [[ -L "$LOCKF" || ( -e "$LOCKF" && ! -f "$LOCKF" ) ]]; then
   if [[ $DRY -eq 1 ]]; then log "dry-run: $LOCKF is not a regular file; running without the lock"; LOCKF=""
   else
@@ -137,8 +144,6 @@ if [[ -L "$LOCKF" || ( -e "$LOCKF" && ! -f "$LOCKF" ) ]]; then
     # own, so a move-aside can never replace an earlier one (a timestamp name could, twice in one second).
     LQ="$(mktemp -d -p "$STATE" watch.lock.bad.XXXXXXXX)" || die "cannot make a place to move aside $LOCKF"
     mv -T -- "$LOCKF" "$LQ/entry" || { rmdir -- "$LQ" 2>/dev/null; die "cannot move aside $LOCKF"; }
-    # A racing tick may have recovered first and made a regular lock, which this mv then took; stop rather than overlap.
-    [[ -L "$LQ/entry" || ! -f "$LQ/entry" ]] || die "another tick recovered $LOCKF first; stopping this tick"
     log "moved aside a non-regular $LOCKF to $LQ/entry"
   fi
 fi
@@ -147,6 +152,7 @@ if [[ -n "$LOCKF" ]]; then
   if [[ $DRY -eq 1 ]]; then exec 8<"$LOCKF"; else exec 8>>"$LOCKF"; fi
   flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
 fi
+[[ $DRY -eq 1 ]] || exec 7<&-   # the tick lock (fd 8) is held now; the recovery lock is released
 
 TMP="$(mktemp -d -p "$TBASE")"; chmod 700 "$TMP"; PROBE_ROOT=""   # rule 16: the probe root, if one is left, goes at exit too
 trap 'rm -rf -- "$TMP"; [[ -z "$PROBE_ROOT" ]] || rm -rf -- "$PROBE_ROOT"' EXIT

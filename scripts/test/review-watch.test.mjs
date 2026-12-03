@@ -2,7 +2,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -938,6 +938,22 @@ test("AT23 (a1, PR308-r2-2): a non-regular lock is moved aside, never deleted; -
     assertNoPrWork(r3, "second directory lock", ran);
     assert.deepEqual(asides().map((a) => fs.readFileSync(path.join(d, "watch", a, "entry", "keep"), "utf8")).sort(), ["x", "y"],
       "both moved-aside entries survive");
+    // PR312-r1-1 (rule 17): while another tick holds the state-dir recovery lock, a tick skips and moves nothing, so it
+    // can never move a lock another tick is about to hold.
+    fs.rmSync(lock); fs.mkdirSync(lock); fs.writeFileSync(path.join(lock, "keep"), "z");
+    const holder = spawn("flock", [path.join(d, "watch"), "sleep", "20"], { stdio: "ignore" });
+    try {
+      for (let i = 0; i < 100; i++) {
+        try { execFileSync("flock", ["-n", path.join(d, "watch"), "true"]); await new Promise((ok) => setTimeout(ok, 50)); } catch { break; }
+      }
+      reset(); seedWork(d);
+      const r4 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+      assert.equal(r4.code, 0, r4.out);
+      assert.match(r4.out, /previous tick still running; skipping/);
+      assert.equal(fs.readFileSync(path.join(lock, "keep"), "utf8"), "z", "the held tick's lock is not moved");
+      assert.equal(asides().length, 2, "no third move-aside");
+      assert.deepEqual(M.reqs, [], "no request while the other tick holds the lock");
+    } finally { holder.kill(); }
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
 });
 
