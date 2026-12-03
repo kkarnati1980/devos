@@ -148,6 +148,26 @@ test("HB3 --dry-run posts nothing and writes no heartbeat state; the token never
   assert.ok(!r.out.includes(TOKEN));
 });
 
+test("HB4 (Codex PR309-r1-2, rule 12): a heartbeat state slot that cannot be replaced stops the post, so ticks never flood", async () => {
+  reset(); clear();
+  fs.mkdirSync(LAST());
+  try {
+    for (let i = 0; i < 3; i++) {
+      const r = await tick();
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /heartbeat: state slot is a directory; not posting/);
+    }
+    assert.equal(beats().length, 0, "no heartbeat is posted while its state cannot be recorded");
+    assert.deepEqual(fs.readdirSync(path.join(dir, "watch")).filter((f) => f.startsWith(".heartbeat.")), [], "no temp file is left behind");
+  } finally { fs.rmSync(LAST(), { recursive: true, force: true }); }
+  const r = await tick();
+  assert.equal(r.code, 0, r.out);
+  assert.equal(beats().length, 1, "once the slot is clear the heartbeat posts again");
+  assert.ok(fs.statSync(LAST()).isFile());
+  await tick();
+  assert.equal(beats().length, 1, "and the interval holds");
+});
+
 // DEVOS-113 (review-watch v1.1.3, AT14): a page bigger than the kernel's 128 KiB per-argument limit is listed in full.
 const AT14_HARNESS = `set -euo pipefail
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -701,8 +721,10 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "symlinked key": { prep: ({ d, key }) => { const l = path.join(d, "link.pem"); fs.symlinkSync(key, l); return l; }, want: /not ready: GITHUB_APP_KEY is not a regular file path/ },
     "key under a symlinked dir": { prep: ({ d }) => { const l = path.join(d, "kd"); fs.symlinkSync(d, l); return path.join(l, "github-app-424242.pem"); }, want: /not ready: GITHUB_APP_KEY is not at its real path/ },
     "key is a directory": { prep: ({ d }) => { const k = path.join(d, "dir.pem"); fs.mkdirSync(k); return k; }, want: /not ready: GITHUB_APP_KEY is not a regular file path/ },
-    "empty key file (PR308-r2-1)": { prep: ({ key }) => fs.writeFileSync(key, ""), want: /not ready: GITHUB_APP_KEY is not a valid private key/ },
-    "malformed key (PR308-r2-1)": { prep: ({ key }) => fs.writeFileSync(key, "not a key\n"), want: /not ready: GITHUB_APP_KEY is not a valid private key/ },
+    "empty key file (PR308-r2-1)": { prep: ({ key }) => fs.writeFileSync(key, ""), want: /not ready: GITHUB_APP_KEY is not a valid RSA private key/ },
+    "malformed key (PR308-r2-1)": { prep: ({ key }) => fs.writeFileSync(key, "not a key\n"), want: /not ready: GITHUB_APP_KEY is not a valid RSA private key/ },
+    "EC key, not RS256-capable (PR309-r1-1)": { prep: ({ key }) => fs.writeFileSync(key, crypto.generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 }), want: /not ready: GITHUB_APP_KEY is not a valid RSA private key/ },
+    "Ed25519 key, not RS256-capable (PR309-r1-1)": { prep: ({ key }) => fs.writeFileSync(key, crypto.generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 }), want: /not ready: GITHUB_APP_KEY is not a valid RSA private key/ },
     "bad installation id": { extra: "GITHUB_APP_INSTALLATION_ID=0x1\n", want: /not ready: GITHUB_APP_INSTALLATION_ID is not a number/ },
     "live record": { prep: ({ d }) => { fs.writeFileSync(path.join(d, "watch", "app-token-live-until"), `${now + 600}\n`); }, want: /not ready: an App token may still be live/ },
     "pending record": { prep: ({ d }) => { fs.writeFileSync(path.join(d, "watch", "app-token-pending"), `${now + 600}\n`); }, want: /not ready: an App token may still be live/ },

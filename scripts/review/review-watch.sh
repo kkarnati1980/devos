@@ -338,8 +338,9 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
     || { APP_WHY="GITHUB_APP_KEY is not a regular file path"; return 1; }
   [[ "$(readlink -f -- "$APP_KEY")" == "$APP_KEY" ]] || { APP_WHY="GITHUB_APP_KEY is not at its real path"; return 1; }
   [[ "$(stat -c '%u %a' -- "$APP_KEY" 2>/dev/null)" == "$(id -u) 600" ]] || { APP_WHY="the App key must be owned by $(id -un) with mode 600"; return 1; }
-  # Codex PR308-r2-1: the key must also parse as a private key (output discarded; nothing of it is ever printed).
-  timeout 10 openssl pkey -in "$APP_KEY" -noout </dev/null >/dev/null 2>&1 || { APP_WHY="GITHUB_APP_KEY is not a valid private key"; return 1; }
+  # Codex PR308-r2-1, PR309-r1-1: the key must parse as an RSA private key (RS256), not just any private key
+  # (EC and Ed25519 keys are refused). Output discarded; nothing of it is ever printed.
+  timeout 10 openssl rsa -in "$APP_KEY" -noout -check </dev/null >/dev/null 2>&1 || { APP_WHY="GITHUB_APP_KEY is not a valid RSA private key"; return 1; }
   [[ -z "$APP_INST" || "$APP_INST" =~ ^[1-9][0-9]{0,15}$ ]] || { APP_WHY="GITHUB_APP_INSTALLATION_ID is not a number"; return 1; }
 }
 # Rule 11 (design note after Codex PR307-r5): the watcher never logs or trusts bytes it does not control. A failed
@@ -421,17 +422,23 @@ heartbeat() {
   (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
   (( now - last >= every )) || return 0
   if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
-  main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
-  [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
+  # Rule 12 (design note after Codex PR309-r1-2): a heartbeat is posted only when its state can be recorded. The
+  # slot must be replaceable by rename (anything but a real directory) and the new state file is written before the
+  # post, so a state that cannot be written never turns the interval into one post per tick.
+  local hbt=""
+  if [[ -d "$STATE/heartbeat.last" && ! -L "$STATE/heartbeat.last" ]]; then log "heartbeat: state slot is a directory; not posting"; return 1; fi
+  hbt="$(mktemp "$STATE/.heartbeat.XXXXXX" 2>/dev/null)" && echo "$now" > "$hbt" \
+    || { rm -f -- "${hbt:-}"; log "heartbeat: cannot write state; not posting"; return 1; }
+  main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { rm -f -- "$hbt"; log "heartbeat: cannot read main"; return 1; }
+  [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { rm -f -- "$hbt"; log "heartbeat: bad main sha"; return 1; }
   local d; d="alive at $(date -u +%FT%TZ), $count open PRs, $waiting waiting for green CI"
   (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
   [[ -z "${HB_NOTE:-}" ]] || d="$d, $HB_NOTE"   # v1.7.0: an App-mode tick says it did no PR work
   jq -n --arg d "$d" \
     '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
-  gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null || { log "heartbeat: post failed; will retry"; return 1; }
-  # Rule 11: written to a fresh file and renamed into place, so a non-regular file there can never block the write.
-  local hbt; hbt="$(mktemp "$STATE/.heartbeat.XXXXXX")" && echo "$now" > "$hbt" && mv -fT -- "$hbt" "$STATE/heartbeat.last" \
-    || { rm -f -- "${hbt:-}"; log "heartbeat: cannot write state"; return 1; }
+  gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null || { rm -f -- "$hbt"; log "heartbeat: post failed; will retry"; return 1; }
+  # Rule 11: the fresh file is renamed into place, so a non-regular file there can never block the write.
+  mv -fT -- "$hbt" "$STATE/heartbeat.last" || { rm -f -- "$hbt"; log "heartbeat: cannot write state"; return 1; }
   log "heartbeat posted on main ${main:0:7}"
 }
 waiting=0           # PRs whose CI is not green yet (heartbeat)
