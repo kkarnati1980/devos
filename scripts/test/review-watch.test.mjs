@@ -1327,7 +1327,13 @@ test("AT23 (a1): without App lines the watcher is unchanged and needs no launche
   // read error stops the tick, and the gate runs before the PR loop with an exit, so no later call site needs it.
   const src = fs.readFileSync(WATCH, "utf8");
   const reads = src.split("\n").filter((l) => /"\$ENVF"/.test(l) && !/^\s*#/.test(l) && !/"\$ISOLATE"/.test(l));
-  assert.deepEqual(reads.map((l) => l.trim()), ['[[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"', '( umask 077; cat -- "$ENVF" > "$ENVS" ) 2>/dev/null || die "cannot read $ENVF; no status posted this tick"']);
+  // Rule 26 (PR322-r2-2): besides the presence test and the one read, only envf_ok's checks name the file, all before the read.
+  assert.deepEqual(reads.map((l) => l.trim()), ['[[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"',
+    '[[ -f "$ENVF" && ! -L "$ENVF" ]] || { CHAIN_WHY="it is not a regular file"; return 1; }',
+    'local m; m="$(stat -c \'%u %a\' -- "$ENVF" 2>/dev/null)" || { CHAIN_WHY="cannot stat it"; return 1; }',
+    'chain_safe "$ENVF"',
+    '( umask 077; cat -- "$ENVF" > "$ENVS" ) 2>/dev/null || die "cannot read $ENVF; no status posted this tick"']);
+  assert.ok(src.indexOf('envf_ok || die') > 0 && src.indexOf('envf_ok || die') < src.indexOf('cat -- "$ENVF"'), "the env file is checked before its read");
   assert.match(src, /grep -q -F 'GITHUB_APP_' "\$ENVS" \|\| APP_RC=\$\?/);  // a1 pre-review L3: the name anywhere on a line
   const gate = src.indexOf("if (( APP_MODE )); then\n  HB_NOTE="), loop = src.indexOf("for i in $(seq 0 $((count - 1))); do");
   assert.ok(gate > 0 && gate < loop, "the gate precedes the PR loop");
@@ -1335,10 +1341,49 @@ test("AT23 (a1): without App lines the watcher is unchanged and needs no launche
   assert.equal((src.match(/APP_MODE/g) || []).length, 3, "APP_MODE is set and tested only at the gate");
 });
 
+test("AT23 (PR322-r2-2, rule 26): an env file that is a symlink, not ours or group/other-writable stops the tick before it is read, in both modes", async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "rwe-"));
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "rwe-o-"));
+  fs.mkdirSync(path.join(d, "verdicts"));
+  const runner = path.join(d, "r.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const envp = path.join(d, "github-review.env");
+  const tokenOnly = `GITHUB_REVIEW_TOKEN=${TOKEN}\n`;
+  const appLines = `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=/nonexistent/k.pem\n`;
+  const cases = {
+    "symlink, token mode (the finding)": { make: () => { const t = path.join(other, "t.env"); fs.writeFileSync(t, tokenOnly, { mode: 0o600 }); fs.symlinkSync(t, envp); }, why: /it is not a regular file/ },
+    "symlink, App mode": { make: () => { const t = path.join(other, "a.env"); fs.writeFileSync(t, appLines, { mode: 0o600 }); fs.symlinkSync(t, envp); }, why: /it is not a regular file/ },
+    "group-writable, token mode": { make: () => { fs.writeFileSync(envp, tokenOnly); fs.chmodSync(envp, 0o620); }, why: /it is group\/other-writable/ },
+    "other-writable, App mode": { make: () => { fs.writeFileSync(envp, appLines); fs.chmodSync(envp, 0o602); }, why: /it is group\/other-writable/ },
+    "a FIFO at its path": { make: () => { execFileSync("mkfifo", ["-m", "600", envp]); }, why: null },
+  };
+  try {
+    for (const [label, c] of Object.entries(cases)) {
+      reset(); M.green = true; M.prs = [prObj(404, crypto.randomBytes(20).toString("hex"))];
+      fs.rmSync(envp, { force: true });
+      c.make();
+      const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+      assert.notEqual(r.code, 0, `${label}: ${r.out}`);
+      if (c.why) assert.match(r.out, new RegExp(`cannot read .*github-review\\.env; no status posted this tick \\(not trusted: ${c.why.source}\\)`), `${label}: ${r.out}`);
+      else assert.match(r.out, /missing .*github-review\.env|not trusted: it is not a regular file/, `${label}: ${r.out}`);
+      assert.equal(M.reqs.length, 0, `${label}: no request at all`);
+      assert.ok(!fs.existsSync(path.join(d, "verdicts", "404.json")), `${label}: no review ran`);
+    }
+    // The same content as a plain 600 file of ours is used as before.
+    reset(); M.green = true; M.prs = [prObj(405, crypto.randomBytes(20).toString("hex"))];
+    fs.rmSync(envp, { force: true }); fs.writeFileSync(envp, tokenOnly, { mode: 0o600 });
+    const ok = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.equal(ok.code, 0, ok.out);
+    assert.equal(M.statuses.filter((x) => x.context === "codex-review").at(-1).description, "Codex PASS (PR405-r1)");
+  } finally { fs.rmSync(d, { recursive: true, force: true }); fs.rmSync(other, { recursive: true, force: true }); }
+});
+
 test("AT18b (PR322-r1-2, rule 8) the probe reads every credential at its path and through both process roots", () => {
   // A source check (like HB11): a launcher that hides a credential at one view only cannot be built without a mount
   // namespace, so the loop's shape is pinned instead. Every credential (key, env file, each stray App key) gets all three views.
   const src = fs.readFileSync(WATCH, "utf8");
-  assert.match(src, /for f in "\$key" "\$envf" "\$@"; do\n  \[\[ "\$f" != "\$dir\/bin\/"\* \]\] \|\| continue\n  for v in "\$f" "\/proc\/\$PPID\/root\$f" "\/proc\/1\/root\$f"; do/);
+  // PR322-r2-1: only the listed $dir/bin entries are exempt; the key and the env file never are.
+  assert.match(src, /creds=\("\$key" "\$envf"\); for f in "\$@"; do \[\[ "\$f" == "\$dir\/bin\/"\* \]\] \|\| creds\+=\("\$f"\); done\nfor f in "\$\{creds\[@\]\}"; do\n  for v in "\$f" "\/proc\/\$PPID\/root\$f" "\/proc\/1\/root\$f"; do/);
+  assert.doesNotMatch(src, /\|\| continue\n  for v in "\$f" "\/proc/, "the old loop (any path under bin skipped, the key included) is gone");
   assert.doesNotMatch(src, /"\/proc\/1\/root\$key" "\$@"/, "the old loop (the key only through /proc/1/root) is gone");
 });

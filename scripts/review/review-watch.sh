@@ -187,6 +187,18 @@ fi
 TMP="$(mktemp -d -p "$TBASE")"; chmod 700 "$TMP"; PROBE_ROOT=""   # rule 16: the probe root, if one is left, goes at exit too
 trap 'rm -rf -- "$TMP"; [[ -z "$PROBE_ROOT" ]] || rm -rf -- "$PROBE_ROOT"' EXIT
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
+# Rule 26 (Codex PR322-r2-2): the env file is a trusted input in both modes, so it is checked before its one read, not
+# only in App mode's reviewer_isolated: a regular file (never a symlink, so `cat` cannot be redirected), owned by the
+# watcher's uid, with no group or other write bit, on a path no other uid can replace (rule 15). Anything else stops
+# the tick before the App-mode decision or any credential is taken from it.
+envf_ok() {
+  [[ -f "$ENVF" && ! -L "$ENVF" ]] || { CHAIN_WHY="it is not a regular file"; return 1; }
+  local m; m="$(stat -c '%u %a' -- "$ENVF" 2>/dev/null)" || { CHAIN_WHY="cannot stat it"; return 1; }
+  [[ "$m" =~ ^([0-9]+)\ ([0-7]{3,4})$ && "${BASH_REMATCH[1]}" == "$(id -u)" ]] || { CHAIN_WHY="it is not owned by $(id -un)"; return 1; }
+  (( (8#${BASH_REMATCH[2]} & 8#022) == 0 )) || { CHAIN_WHY="it is group/other-writable"; return 1; }
+  chain_safe "$ENVF"
+}
+envf_ok || die "cannot read $ENVF; no status posted this tick (not trusted: $CHAIN_WHY)"
 # v1.7.0 (Codex PR303-r1): the env file is read exactly once per tick, into a private snapshot; the token, the App
 # lines and the App-mode test all read the snapshot. A read error stops the tick before any credential is loaded.
 ENVS="$TMP/env"
@@ -421,8 +433,10 @@ while read -r k v; do case "$k" in CapInh:|CapPrm:|CapEff:|CapAmb:) [[ "$v" =~ ^
 for f in "$key" "$envf" "$tmp" "$dir" "$iso" "$self" "$runner" "$dir/verdict.schema.json" "$@"; do [[ "$(stat -c %u -- "$f" 2>/dev/null)" != "$me" ]] || no owns "$f"; done
 # Codex PR322-r1-2: every credential (the key, the env file and each stray App key) is checked at its own path and
 # through both process roots; files under $dir/bin are programs, not credentials.
-for f in "$key" "$envf" "$@"; do
-  [[ "$f" != "$dir/bin/"* ]] || continue
+# Codex PR322-r2-1: only the stray entries the watcher listed under $dir/bin are exempt; the configured key and the env
+# file are always credentials, wherever they live, so a key placed under $dir/bin is still read-checked.
+creds=("$key" "$envf"); for f in "$@"; do [[ "$f" == "$dir/bin/"* ]] || creds+=("$f"); done
+for f in "${creds[@]}"; do
   for v in "$f" "/proc/$PPID/root$f" "/proc/1/root$f"; do
     [[ "$(head -c 64 -- "$v" 2>/dev/null | wc -c)" == 0 ]] || no readable "$v"
   done
