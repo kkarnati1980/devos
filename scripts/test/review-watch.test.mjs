@@ -148,14 +148,14 @@ test("HB3 --dry-run posts nothing and writes no heartbeat state; the token never
   assert.ok(!r.out.includes(TOKEN));
 });
 
-test("HB4 (Codex PR309-r1-2, rule 12): a heartbeat state slot that cannot be replaced stops the post, so ticks never flood", async () => {
+test("HB4 (Codex PR309-r1-2, rule 12): a directory heartbeat state stops the post, so ticks never flood", async () => {
   reset(); clear();
   fs.mkdirSync(LAST());
   try {
     for (let i = 0; i < 3; i++) {
       const r = await tick();
       assert.equal(r.code, 0, r.out);
-      assert.match(r.out, /heartbeat: state slot is a directory; not posting/);
+      assert.match(r.out, /heartbeat: cannot record state; not posting/);
     }
     assert.equal(beats().length, 0, "no heartbeat is posted while its state cannot be recorded");
     assert.deepEqual(fs.readdirSync(path.join(dir, "watch")).filter((f) => f.startsWith(".heartbeat.")), [], "no temp file is left behind");
@@ -166,6 +166,53 @@ test("HB4 (Codex PR309-r1-2, rule 12): a heartbeat state slot that cannot be rep
   assert.ok(fs.statSync(LAST()).isFile());
   await tick();
   assert.equal(beats().length, 1, "and the interval holds");
+});
+
+test("HB5 (Codex PR309-r2-1, rule 12): a state that cannot be renamed into place (immutable file, any reason) posts nothing", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-mv-"));
+  try {
+    // A regular, due timestamp whose rename always fails, as with an immutable file (chattr +i needs root).
+    const realMv = execFileSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "mv"), `#!/bin/sh\ncase "$*" in *heartbeat.last*) exit 1 ;; esac\nexec ${realMv} "$@"\n`, { mode: 0o755 });
+    fs.writeFileSync(LAST(), String(Math.floor(Date.now() / 1000) - 7200));
+    for (let i = 0; i < 3; i++) {
+      const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /heartbeat: cannot record state; not posting/);
+    }
+    assert.equal(beats().length, 0, "no heartbeat while the record cannot be put in place");
+    assert.deepEqual(fs.readdirSync(path.join(dir, "watch")).filter((f) => f.startsWith(".heartbeat.")), [], "no temp file is left behind");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("HB6 (rule 12): a failed post rolls the record back to its earlier value, so the next tick retries", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+  const old = String(Math.floor(Date.now() / 1000) - 7200);
+  fs.writeFileSync(LAST(), old);
+  M.failStatus = true;
+  const r1 = await tick();
+  assert.equal(r1.code, 0, r1.out);
+  assert.match(r1.out, /heartbeat: post failed; will retry/);
+  assert.equal(fs.readFileSync(LAST(), "utf8").trim(), old, "the earlier timestamp is restored");
+  M.failStatus = false;
+  await tick();
+  assert.equal(beats().length, 1, "the next tick retries and posts");
+  assert.notEqual(fs.readFileSync(LAST(), "utf8").trim(), old);
+});
+
+test("HB7 (Codex PR309-r2-2): a timestamp too long for 64-bit arithmetic is invalid and never silences the heartbeat", async () => {
+  const now = BigInt(Math.floor(Date.now() / 1000));
+  for (const v of ["18446744073709551615", String((1n << 64n) + now - 10n), "999999999999"]) {
+    reset(); clear();
+    fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(LAST(), v);
+    const r = await tick();
+    assert.equal(r.code, 0, r.out);
+    assert.equal(beats().length, 1, `${v}: posted at once`);
+  }
 });
 
 // DEVOS-113 (review-watch v1.1.3, AT14): a page bigger than the kernel's 128 KiB per-argument limit is listed in full.

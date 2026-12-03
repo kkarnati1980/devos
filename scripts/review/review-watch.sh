@@ -411,34 +411,43 @@ app_ready() {
   reviewer_isolated
 }
 
+hb_put() {  # <epoch> -> 0 only when heartbeat.last now holds it (fresh file in $STATE, renamed into place)
+  local t=""
+  t="$(mktemp "$STATE/.heartbeat.XXXXXX" 2>/dev/null)" && echo "$1" > "$t" && mv -fT -- "$t" "$STATE/heartbeat.last" 2>/dev/null \
+    && return 0
+  rm -f -- "${t:-}"; return 1
+}
 # Heartbeat (v1.2.0): at most one per HEARTBEAT_SECONDS; a failure is logged and retried on the next tick.
 heartbeat() {
   local every="${HEARTBEAT_SECONDS:-3600}" now last main
-  [[ "$every" =~ ^(0|[1-9][0-9]*)$ ]] || every=3600
+  [[ "$every" =~ ^(0|[1-9][0-9]{0,10})$ ]] || every=3600   # pre-review: capped, never wraps
   now="$(date -u +%s)"
   # Rule 11: a state file is read only if it is a regular file, and only a bounded prefix (never a blocking read).
-  last=0; [[ -f "$STATE/heartbeat.last" && ! -L "$STATE/heartbeat.last" ]] && last="$(head -c 32 -- "$STATE/heartbeat.last" 2>/dev/null)"
-  [[ "$last" =~ ^(0|[1-9][0-9]*)$ ]] || last=0
+  # Codex PR309-r2-2: at most 11 digits, so the value can never wrap in Bash's 64-bit arithmetic; anything else is 0.
+  local had=0; last=0
+  [[ -f "$STATE/heartbeat.last" && ! -L "$STATE/heartbeat.last" ]] && { had=1; last="$(head -c 32 -- "$STATE/heartbeat.last" 2>/dev/null)"; }
+  [[ "$last" =~ ^(0|[1-9][0-9]{0,10})$ ]] || last=0
   (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
   (( now - last >= every )) || return 0
   if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
-  # Rule 12 (design note after Codex PR309-r1-2): a heartbeat is posted only when its state can be recorded. The
-  # slot must be replaceable by rename (anything but a real directory) and the new state file is written before the
-  # post, so a state that cannot be written never turns the interval into one post per tick.
-  local hbt=""
-  if [[ -d "$STATE/heartbeat.last" && ! -L "$STATE/heartbeat.last" ]]; then log "heartbeat: state slot is a directory; not posting"; return 1; fi
-  hbt="$(mktemp "$STATE/.heartbeat.XXXXXX" 2>/dev/null)" && echo "$now" > "$hbt" \
-    || { rm -f -- "${hbt:-}"; log "heartbeat: cannot write state; not posting"; return 1; }
-  main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { rm -f -- "$hbt"; log "heartbeat: cannot read main"; return 1; }
-  [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { rm -f -- "$hbt"; log "heartbeat: bad main sha"; return 1; }
+  main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
+  [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
   local d; d="alive at $(date -u +%FT%TZ), $count open PRs, $waiting waiting for green CI"
   (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
   [[ -z "${HB_NOTE:-}" ]] || d="$d, $HB_NOTE"   # v1.7.0: an App-mode tick says it did no PR work
   jq -n --arg d "$d" \
     '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
-  gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null || { rm -f -- "$hbt"; log "heartbeat: post failed; will retry"; return 1; }
-  # Rule 11: the fresh file is renamed into place, so a non-regular file there can never block the write.
-  mv -fT -- "$hbt" "$STATE/heartbeat.last" || { rm -f -- "$hbt"; log "heartbeat: cannot write state"; return 1; }
+  # Rule 12 (design note after Codex PR309-r1-2, r2-1): record first, then post. The new timestamp is put in place
+  # (fresh file, renamed; rule 11) before the POST, and if it cannot be put in place nothing is posted, whatever the
+  # reason (a directory, an immutable file, a full disk). A failed POST rolls the record back so the next tick
+  # retries; if even the roll-back fails, the next post waits for the interval. Either way a state that cannot be
+  # recorded can never turn the interval into one post per tick.
+  hb_put "$now" || { log "heartbeat: cannot record state; not posting"; return 1; }
+  if ! gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null; then
+    if (( had )); then hb_put "$last"; else rm -f -- "$STATE/heartbeat.last"; fi \
+      || log "heartbeat: cannot roll back state; the next post waits for the interval"
+    log "heartbeat: post failed; will retry"; return 1
+  fi
   log "heartbeat posted on main ${main:0:7}"
 }
 waiting=0           # PRs whose CI is not green yet (heartbeat)
