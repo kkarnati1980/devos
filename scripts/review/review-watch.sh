@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # DevOS — review watcher: run the Codex review automatically on each new PR head (DEVOS-60)
 # Version: 1.7.0
-# v1.7.0 (DEVOS-282, part a0 of DEVOS-276, GI-3c, rules 11, 12, 15-17): tick hardening. Before anything is made,
-#   chmodded, opened or locked, the temp base and the state dir must be places no other uid can rearrange; a missing
-#   state dir is made with mkdir and then checked like an existing one. A non-regular lock is moved aside (never
-#   deleted) under a short state-dir lock; --dry-run changes nothing. The heartbeat record is put in place before the
-#   post, read strictly, and rolled back when the post fails. Review behaviour is unchanged from v1.6.0.
+# v1.7.0 (DEVOS-282, part a0): tick hardening (rules 11, 12, 15-17): the temp base and the state dir are checked
+#   before anything is made, chmodded, opened or locked; a missing state dir is made with mkdir and then checked; a
+#   non-regular lock is moved aside under a state-dir lock; the heartbeat record is put in place before the post.
+# v1.7.0 (DEVOS-280, part a1 of DEVOS-276, GI-3c, rules 10 and 18): the App-mode tick gate. When github-review.env has any
+#   GITHUB_APP_* line (set or empty), App mode is on. Readiness is decided once per tick, before the PR loop, by
+#   app_ready: a valid App config (numeric id; a key owned by the watcher's uid, a mode-600 regular file at its own real path;
+#   a numeric installation id when set), no record of a possibly live App token (strict reader), and a passing
+#   reviewer-isolation probe (rule 8). In App mode this version does no PR work at all, ready or not: no review, no
+#   comment, no status, no drain, no ci-gate re-run; only the heartbeat runs. App-posted statuses come in part a2
+#   (DEVOS-281). Without App lines the watcher behaves exactly as v1.6.0. The env file is read once per tick.
 # v1.6.0 (DEVOS-195): a head whose only red runs are the floor-guard and ci-gate workflows (matched by file path,
 #   conclusion failure, floor-guard among them) is reviewed, so Codex can write FLOOR-GUARD KEEP lines. After a
 #   PASS with a KEEP line on such a head, the failed ci-gate run is re-run once (token needs Actions: write;
@@ -111,7 +116,7 @@ chain_dir() {  # <dir> -> 0 when it is a real directory with no group or other w
   m="$(stat -c %a -- "$1" 2>/dev/null)" && [[ "$m" =~ ^[0-7]{3,4}$ ]] || { CHAIN_WHY="cannot read the mode of ${1:0:200}"; return 1; }
   (( (8#$m & 8#022) == 0 || (8#$m & 8#1000) != 0 )) || { CHAIN_WHY="the directory ${1:0:200} above it is group/other-writable"; return 1; }
 }
-# Rule 16 (Codex PR311-r3-2, r4-1): the tick dir is made only in a temp base no other uid can
+# Rule 16 (Codex PR311-r3-2, r4-1): the tick dir and the probe root are made only in a temp base no other uid can
 # rearrange: $TMPDIR (default /tmp) must pass rule 15 and be a directory with no group or other write bit unless
 # sticky, checked before anything is created in it. Then only the watcher can rename or replace what it made there,
 # so every recursive removal below (and in the EXIT trap) removes only what the watcher itself created.
@@ -172,9 +177,20 @@ if [[ -n "$LOCKF" ]]; then
 fi
 [[ $DRY -eq 1 ]] || exec 7<&-   # the tick lock (fd 8) is held now; the recovery lock is released
 
-TMP="$(mktemp -d -p "$TBASE")"; chmod 700 "$TMP"; trap 'rm -rf -- "$TMP"' EXIT   # rule 16: made only in a safe temp base
+TMP="$(mktemp -d -p "$TBASE")"; chmod 700 "$TMP"; PROBE_ROOT=""   # rule 16: the probe root, if one is left, goes at exit too
+trap 'rm -rf -- "$TMP"; [[ -z "$PROBE_ROOT" ]] || rm -rf -- "$PROBE_ROOT"' EXIT
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
-( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVF" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
+# v1.7.0 (Codex PR303-r1): the env file is read exactly once per tick, into a private snapshot; the token, the App
+# lines and the App-mode test all read the snapshot. A read error stops the tick before any credential is loaded.
+ENVS="$TMP/env"
+( umask 077; cat -- "$ENVF" > "$ENVS" ) 2>/dev/null || die "cannot read $ENVF; no status posted this tick"
+( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVS" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
+envval() { sed -n "s/^$1=//p" "$ENVS" | head -n1 | tr -d '\r\n'; }   # read by name; never sourced, never printed
+APP_ID="$(envval GITHUB_APP_ID)"; APP_KEY="$(envval GITHUB_APP_KEY)"; APP_INST="$(envval GITHUB_APP_INSTALLATION_ID)"
+# Rule 1: App mode is on when the env file has ANY GITHUB_APP_* line, set or empty. grep: 0 = found, 1 = none;
+# anything else is a read error and stops the tick (never "no App lines").
+APP_MODE=0; APP_RC=0; grep -q -E '^GITHUB_APP_' "$ENVS" || APP_RC=$?
+case "$APP_RC" in 0) APP_MODE=1 ;; 1) ;; *) die "cannot read the App settings in $ENVF; no status posted this tick" ;; esac
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error
   local method="$1" path="$2" body="${3:-}" code
   local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}' -X "$method" -H @"$TMP/auth"
@@ -337,6 +353,216 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   else echo "failure Codex CHANGES_REQUESTED ($label)" > "$STATE/$sha.state"; fi
 }
 
+# ---- v1.7.0 App-mode tick gate (rule 10, DEVOS-280) ----------------------------------------------------------------
+# Rule 9 records (written by part a2, DEVOS-281): $STATE/app-token-pending and $STATE/app-token-live-until each hold the
+# expiry (epoch seconds) of an App token that may still be live. Codex PR305-r4: one strict reader. A record counts
+# only when it is a regular file (not a symlink, not a directory) whose whole content is one line of 1 to 12 digits
+# with no leading zero; anything else that exists is malformed and counts as live.
+APP_LIVE_FILE="$STATE/app-token-live-until"; APP_PEND_FILE="$STATE/app-token-pending"
+REC_RE=$'^[1-9][0-9]{0,11}\n$'
+rec_read() {  # file -> prints the expiry; 1 when absent; 2 when it exists but is malformed or unreadable
+  local c
+  [[ -e "$1" || -L "$1" ]] || return 1
+  [[ -f "$1" && ! -L "$1" ]] || return 2
+  c="$(head -c 32 -- "$1" 2>/dev/null && printf x)" || return 2
+  c="${c%x}"
+  [[ "$c" =~ $REC_RE ]] || return 2
+  # Command substitution drops NUL bytes: the file's own size must equal what was read, so a NUL never passes.
+  [[ "$(stat -c %s -- "$1" 2>/dev/null)" == "${#c}" ]] || return 2
+  printf '%s' "${c%$'\n'}"
+}
+rec_live() {  # file -> 0 while the expiry it records is in the future, or it exists but is malformed
+  local v rc=0
+  v="$(rec_read "$1")" || rc=$?
+  (( rc != 1 )) || return 1
+  (( rc != 2 )) || return 0
+  (( $(date +%s) < 10#$v ))
+}
+# Rule 8 (Codex PR305-r1): the review runner (Codex reads untrusted PR content) must not reach the App's credentials,
+# the watcher's state or its code. The boundary is a uid: in App mode the runner may only run through the launcher
+# part (b) (DEVOS-279) installs, `review-isolated <app-key> <env-file> <tick-dir> -- <command...>`, which runs the
+# command as an unprivileged user with no capabilities and no_new_privs. The watcher does not trust the launcher: a
+# probe run through it must show (1) a non-root uid that owns none of the protected paths; (2) empty inheritable,
+# permitted, effective and ambient capability sets and NoNewPrivs 1; (3) no read of the key, the env file, any $DIR/github-app-*.pem, or the same through /proc/*/root,
+# and no listing of the tick dir; (4) no write to the launcher, its directory, $DIR, this script, the runner or
+# $DIR/verdict.schema.json (the schema the runner gives Codex; Codex PR307-r2), which it must not own either.
+ISOLATE="$DIR/bin/review-isolated"
+# Codex PR311-r1-2: the script is checked at the path it was started by, not its resolved target, so rule 15 sees
+# (and refuses) a symlink on the way to it; a relative path is joined to the physical working directory.
+SELF="${BASH_SOURCE[0]}"; [[ "$SELF" == /* ]] || SELF="$(pwd -P)/${SELF#./}"
+isolate_probe='nonce="$1" key="$2" envf="$3" tmp="$4" iso="$5" self="$6" dir="$7" runner="$8" drop="$9"; shift 9; me="$(id -u)"
+# "$@": every $DIR/github-app-*.pem and every file under $DIR/bin, listed by the watcher (the reviewer cannot list $DIR)
+no() { printf "isolated-no %s %s\n" "$nonce" "$*"; exit 1; }  # rule 11: a code from a closed set, then at most one path
+[[ "$me" =~ ^[0-9]+$ && "$me" != 0 ]] || no root
+# Codex PR307-r4-1: read the status of the probe shell itself ($$, no child process), and require every capability set it could
+# use or pass on (inheritable, permitted, effective, ambient) to be empty, not just the effective set of a grep.
+zero=0 nnp=""
+while read -r k v; do case "$k" in CapInh:|CapPrm:|CapEff:|CapAmb:) [[ "$v" =~ ^0+$ ]] && zero=$((zero + 1)) ;; NoNewPrivs:) nnp="$v" ;; esac; done < "/proc/$$/status"
+(( zero == 4 )) || no caps
+[[ "$nnp" == 1 ]] || no nnp
+for f in "$key" "$envf" "$tmp" "$dir" "$iso" "$self" "$runner" "$dir/verdict.schema.json" "$@"; do [[ "$(stat -c %u -- "$f" 2>/dev/null)" != "$me" ]] || no owns "$f"; done
+for f in "$key" "$envf" "/proc/$PPID/root$key" "/proc/$PPID/root$envf" "/proc/1/root$key" "$@"; do
+  [[ "$f" == "$dir/bin/"* || "$(head -c 64 -- "$f" 2>/dev/null | wc -c)" == 0 ]] || no readable "$f"
+done
+[[ -z "$(ls -A -- "$tmp" 2>/dev/null)" && -z "$(ls -A -- "/proc/$PPID/root$tmp" 2>/dev/null)" ]] || no readable "$tmp"
+for f in "$iso" "${iso%/*}" "$dir" "$self" "$runner" "$dir/verdict.schema.json" "$@"; do [[ ! -w "$f" ]] || no writable "$f"; done
+# Codex PR310-r4-1, r5-2: the reviewer uid itself must be able to start the runner: search every directory, and
+# read and execute the file (the interpreter of a script opens it, so execute alone is not enough).
+[[ -f "$runner" && -r "$runner" && -x "$runner" ]] || no noexec "$runner"
+# Codex PR311-r1-1: an external witness. The file is created by the probe itself, so its owner (set by the kernel) is
+# the uid the probe really ran as; a launcher that only prints the success line leaves none.
+( set -o noclobber; printf "%s\n" "$nonce" > "$drop/w" ) 2>/dev/null || exit 1
+printf "isolated-ok %s\n" "$nonce"'
+APP_WHY=""; HB_NOTE=""   # tick variables; never inherited from the service environment
+app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says why not
+  [[ "$APP_ID" =~ ^[1-9][0-9]{0,11}$ ]] || { APP_WHY="GITHUB_APP_ID is not a number"; return 1; }
+  # Codex PR305-r4, r5-1: the key must be a plain regular file at its own real path (no symlink, no symlinked
+  # directory, no device), owned by the watcher's uid, with mode exactly 600, whatever its directory's mode.
+  [[ "$APP_KEY" =~ ^/[A-Za-z0-9._/-]+$ && "$APP_KEY" != *..* && -f "$APP_KEY" && ! -L "$APP_KEY" ]] \
+    || { APP_WHY="GITHUB_APP_KEY is not a regular file path"; return 1; }
+  [[ "$(readlink -f -- "$APP_KEY")" == "$APP_KEY" ]] || { APP_WHY="GITHUB_APP_KEY is not at its real path"; return 1; }
+  [[ "$(stat -c '%u %a' -- "$APP_KEY" 2>/dev/null)" == "$(id -u) 600" ]] || { APP_WHY="the App key must be owned by $(id -un) with mode 600"; return 1; }
+  # Rule 13 (design note after Codex PR308-r2-1, PR309-r1-1, r3-1): the key is proved by doing the one operation
+  # the App needs, never by its type or format. It must sign a fixed message with RSASSA-PKCS1-v1_5 and SHA-256
+  # (RS256), and that signature must verify with the key's own public half, so an empty, malformed, EC, Ed25519 or
+  # RSA-PSS-only key is "not ready". The files live in the tick's private dir; no output is ever printed.
+  local kp; kp="$(mktemp -d "$TMP/keyprobe.XXXXXX")" || { APP_WHY="cannot test the App key"; return 1; }
+  printf 'devos-rs256-probe\n' > "$kp/m"
+  if ! { timeout 10 openssl dgst -sha256 -sign "$APP_KEY" -sigopt rsa_padding_mode:pkcs1 -out "$kp/s" "$kp/m" \
+         && timeout 10 openssl pkey -in "$APP_KEY" -pubout -out "$kp/p" \
+         && timeout 10 openssl dgst -sha256 -verify "$kp/p" -sigopt rsa_padding_mode:pkcs1 -signature "$kp/s" "$kp/m"; } \
+       </dev/null >/dev/null 2>&1; then
+    rm -rf -- "$kp"; APP_WHY="GITHUB_APP_KEY cannot sign RS256"; return 1
+  fi
+  rm -rf -- "$kp"
+  [[ -z "$APP_INST" || "$APP_INST" =~ ^[1-9][0-9]{0,15}$ ]] || { APP_WHY="GITHUB_APP_INSTALLATION_ID is not a number"; return 1; }
+}
+# Rule 11 (design note after Codex PR307-r5): the watcher never logs or trusts bytes it does not control. A failed
+# probe's reason is rebuilt from a closed set of codes, and a path is shown only when it is one the watcher itself
+# passed to the probe (or that path under /proc/<pid>/root); anything else is "unrecognised output". Launcher output
+# is never printed.
+# Rule 14 (Codex PR310-r1-1, design note): a file the reviewer must not replace is safe only when no other uid can
+# replace any component of its path. Every component of the path, up to /, must be owned by root or the watcher's
+# uid, and every directory above the file must have no group or other write bit unless it is sticky (there only an
+# entry's owner can rename it, and the next component down is checked the same way). A path that would need
+# resolving (a symlink, `.` or `..`) is refused outright by rule 15 (below), so the path checked is the path opened.
+# Rule 15 (design note after Codex PR310-r2-1, r3-1, r4-2, r5-1; review-round limit): rule 14 is kept, but the
+# watcher no longer re-implements the kernel's path resolution, which each round found one more way to get wrong
+# (hops, `..`, bytes a command substitution strips). A protected path must need no resolution at all: it is absolute,
+# every component matches [A-Za-z0-9._-]+ and is not `.` or `..` (so no empty component, newline or control byte),
+# and no component is a symlink. Then the path the kernel opens is the path checked: every directory on it is a real
+# directory owned by root or the watcher's uid with no group or other write bit unless sticky, and the final entry is
+# owned by root or the watcher's uid. A path that breaks the form is "not ready"; the operator names the real path.
+# chain_safe, chain_own and chain_dir are defined near the top (rule 16: the tick dir is checked with them).
+probe_reason() {  # <output> <nonce> <every path passed to the probe...> -> a fixed reason text
+  local o="$1" n="$2" code p q; shift 2
+  [[ "$o" =~ ^isolated-no\ $n\ (root|caps|nnp|owns|readable|writable|noexec)(\ (/[^[:cntrl:]]{0,300}))?$'\n'?$ ]] || { echo "unrecognised output"; return; }
+  code="${BASH_REMATCH[1]}"; p="${BASH_REMATCH[3]}"
+  case "$code" in root) echo "runs as root"; return ;; caps) echo "has capabilities"; return ;; nnp) echo "can gain privileges"; return ;; esac
+  q="$p"; [[ "$q" =~ ^/proc/[0-9]+/root(/.*)$ ]] && q="${BASH_REMATCH[1]}"
+  local ok=0 k
+  for k in "${ISOLATE%/*}" "$DIR/verdict.schema.json" "$@"; do [[ -n "$q" && "$q" == "$k" ]] && ok=1; done
+  (( ok )) || { echo "unrecognised output"; return; }
+  case "$code" in owns) echo "owns $p" ;; readable) echo "readable: $p" ;; writable) echo "writable: $p" ;; noexec) echo "cannot run: $p" ;; esac
+}
+probe_done() {  # rule 16: remove this tick's probe root; if that fails, the EXIT trap tries again
+  [[ -z "$PROBE_ROOT" ]] || { rm -rf -- "$PROBE_ROOT" 2>/dev/null && PROBE_ROOT=""; } || true
+}
+reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the runner cannot reach the credentials
+  local out f nonce extra=()
+  [[ -f "$ISOLATE" && ! -L "$ISOLATE" && -x "$ISOLATE" ]] || { APP_WHY="no reviewer isolation launcher at $ISOLATE (DEVOS-279)"; return 1; }
+  # Codex PR307-r3, design note: rather than list protected paths one by one (each round found one more: a dotfile,
+  # a nested file under bin/, the watch/ state), root checks the whole tree. Every entry under $DIR, at any depth and
+  # dotfiles included, except the reviewer's own verdicts/ subtree, must be owned by the watcher's uid and have no
+  # group or other write bit, and the script and runner likewise. Anything else means not ready. The uid probe below
+  # then proves the reviewer is another uid, so it can write none of them.
+  local bad
+  # Codex PR307-r4-2: only regular files and directories under $DIR (no FIFO, socket, device or symlink), so no probe
+  # read can block or be redirected; and the probe as a whole is bounded below, so nothing can stall the tick.
+  bad="$(find "$DIR" -path "$VDIR" -prune -o ! -type f ! -type d -print -quit 2>&1)" \
+    || { APP_WHY="cannot check the files under $DIR"; return 1; }
+  [[ -z "$bad" ]] || { APP_WHY="${bad:0:200} under $DIR is not a regular file or directory"; return 1; }
+  bad="$(find "$DIR" -path "$VDIR" -prune -o \( ! -user "$(id -u)" -o -perm /022 \) -print -quit 2>&1)" \
+    || { APP_WHY="cannot check the files under $DIR"; return 1; }
+  [[ -z "$bad" ]] || { APP_WHY="the reviewer could write under $DIR: ${bad:0:200} is not owned by $(id -un) or is group/other-writable"; return 1; }
+  for f in "$SELF" "$RUNNER"; do
+    [[ "$(stat -L -c %u -- "$f" 2>/dev/null)" == "$(id -u)" && -z "$(find -L "$f" -maxdepth 0 -perm /022 2>/dev/null)" ]] \
+      || { APP_WHY="$f is not owned by $(id -un) or is group/other-writable"; return 1; }
+  done
+  # Codex PR310-r3-2: the runner must be something the watcher can run: an executable regular file (after links).
+  [[ -f "$RUNNER" && -x "$RUNNER" ]] || { APP_WHY="the runner $RUNNER is not an executable regular file"; return 1; }
+  # Rule 18 (design note after Codex PR312-r4-1, r5-1): one table of the paths readiness trusts. Every path the
+  # tick executes or reads a credential from is listed here once, and each must pass rule 15 (no component another
+  # uid can replace) before the probe runs; the App key may live outside $DIR, so it is in the table too. The temp
+  # base and the state dir are checked by rules 16 and 17 before anything else in the tick.
+  local trusted=("$DIR" "$ISOLATE" "$SELF" "$RUNNER" "$APP_KEY")
+  for f in "${trusted[@]}"; do
+    chain_safe "$f" || { APP_WHY="the reviewer could replace $f: $CHAIN_WHY"; return 1; }
+  done
+  # Root lists what the reviewer cannot: every App key under $DIR and every file under $DIR/bin. Only the probe's
+  # stdout (its one-line reason) is kept; the launcher's or a shell's stderr noise never becomes the reason.
+  for f in "$DIR"/github-app-*.pem "$DIR"/bin/*; do [[ -e "$f" || -L "$f" ]] && extra+=("$f"); done
+  # Codex PR307-r1: a launcher's exit status proves nothing (a stub can exit 0 without running anything). The probe
+  # must print exactly `isolated-ok <nonce>`, with a fresh random nonce per probe, as the last thing it does after
+  # every check passed; any other output, or none, is a failed probe.
+  nonce="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || { APP_WHY="cannot make a probe nonce"; return 1; }
+  local secs="${REVIEW_PROBE_SECONDS:-60}" rc=0 pout
+  [[ "$secs" =~ ^[1-9][0-9]{0,2}$ ]] || secs=60
+  # Pre-review of r4: the probe's stdout goes to a file in the root-only tick dir, never a pipe. A command
+  # substitution would wait for every process holding the pipe, so a launcher that leaves a child behind could stall
+  # the tick past the timeout. The watcher waits only for `timeout`, then reads a bounded prefix.
+  pout="$(mktemp "$TMP/probe.XXXXXX")" || { APP_WHY="cannot make a probe output file"; return 1; }
+  # Codex PR311-r3 (rule 16): the witness directory never sits in the reviewer-writable verdicts/, where the reviewer
+  # could rename it and put an existing entry in its place before the cleanup. It sits in a probe root of the
+  # watcher's own, made fresh for this probe outside $DIR (mode 711: others may pass through, but only the watcher can
+  # add, rename or remove an entry in it), in the temp base rule 16 checked. The witness directory inside is sticky
+  # (1733), so the reviewer can create its witness there but never list it. probe_done removes the root on every
+  # return path after it exists, and the EXIT trap removes it if the tick ends any other way.
+  local drop wit
+  # Codex PR311-r4-1: the temp base was checked (rule 16, top of the script) before anything was made in it, so the
+  # root removed here is always the one made here; nothing whose identity is in doubt is ever removed.
+  PROBE_ROOT="$(mktemp -d -p "$TBASE" 2>/dev/null)" && chmod 711 -- "$PROBE_ROOT" \
+    || { probe_done; APP_WHY="cannot make a probe witness directory"; return 1; }
+  drop="$PROBE_ROOT/d"
+  mkdir -m 1733 -- "$drop" 2>/dev/null || { probe_done; APP_WHY="cannot make a probe witness directory"; return 1; }
+  wit="$drop/w"
+  local paths=("$APP_KEY" "$ENVF" "$TMP" "$ISOLATE" "$SELF" "$DIR" "$RUNNER" "$drop" "${extra[@]}")
+  # Codex PR308-r1-2: the launcher and everything it starts may write at most 1 KiB to any file (RLIMIT_FSIZE is
+  # inherited and survives setsid), so a detached child cannot fill the disk through the output file.
+  ( ulimit -f 1; exec timeout -k 5 "$secs" "$ISOLATE" "$APP_KEY" "$ENVF" "$TMP" -- bash -c "$isolate_probe" probe "$nonce" "${paths[@]}" ) \
+    >"$pout" 2>/dev/null </dev/null 8>&- || rc=$?   # 8>&-: the tick lock never reaches the reviewer uid or its children
+  # Codex PR310-r2-2: success is the exact bytes `isolated-ok <nonce>` and one newline, compared as a file; a command
+  # substitution would drop trailing newlines and NUL bytes and accept malformed output.
+  local want exact=1
+  want="$(mktemp "$TMP/want.XXXXXX")" && printf 'isolated-ok %s\n' "$nonce" > "$want" && cmp -s -- "$pout" "$want" && exact=0
+  out="$(head -c 512 -- "$pout")"; rm -f -- "$pout" "$want"
+  # Codex PR311-r1-1: the success line alone proves nothing (the launcher sees the nonce). The probe's witness must be
+  # a regular file holding the nonce, owned by a uid that is neither root nor the watcher's.
+  # Codex PR311-r2-2: the witness is read once, as a bounded copy under `timeout` into the tick dir, so a FIFO swapped
+  # in after the type check cannot block the tick; the copy is what is compared.
+  # Codex PR311-r3-1: the witness is read, and the probe root removed, before any verdict, so no return path leaves it.
+  local wu wok=1 wc
+  if (( rc == 0 && exact == 0 )); then
+    wc="$(mktemp "$TMP/wit.XXXXXX")" || wc=""
+    if [[ -n "$wc" && -f "$wit" && ! -L "$wit" ]] && wu="$(stat -c %u -- "$wit" 2>/dev/null)" && [[ "$wu" =~ ^[0-9]+$ && "$wu" != 0 && "$wu" != "$(id -u)" ]] \
+       && timeout -k 1 5 head -c 128 -- "$wit" > "$wc" 2>/dev/null </dev/null && cmp -s -- "$wc" <(printf '%s\n' "$nonce"); then wok=0; fi
+    rm -f -- "${wc:-}"
+  fi
+  probe_done
+  (( rc != 124 && rc != 137 )) || { APP_WHY="the reviewer isolation probe timed out after ${secs}s"; return 1; }
+  (( rc == 0 )) || { APP_WHY="the reviewer isolation probe failed ($(probe_reason "$out" "$nonce" "${paths[@]}"))"; return 1; }
+  (( exact == 0 )) || { APP_WHY="the reviewer isolation probe did not report success (no probe ran?)"; return 1; }
+  (( wok == 0 )) || { APP_WHY="the reviewer isolation probe left no witness from another uid (did the launcher run it?)"; return 1; }
+}
+# Rule 10: the one place App-mode readiness is decided, once per tick, before any PR work. No call site checks an
+# App precondition on its own.
+app_ready() {
+  app_config_ok || return 1
+  if rec_live "$APP_LIVE_FILE" || rec_live "$APP_PEND_FILE"; then APP_WHY="an App token may still be live (rule 9 record)"; return 1; fi
+  reviewer_isolated
+}
+
 hb_put() {  # <epoch> -> 0 only when heartbeat.last now holds it (fresh file in $STATE, renamed into place)
   local t=""
   t="$(mktemp "$STATE/.heartbeat.XXXXXX" 2>/dev/null)" && echo "$1" > "$t" && mv -fT -- "$t" "$STATE/heartbeat.last" 2>/dev/null \
@@ -366,6 +592,7 @@ heartbeat() {
   [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
   local d; d="alive at $(date -u +%FT%TZ), $count open PRs, $waiting waiting for green CI"
   (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
+  [[ -z "${HB_NOTE:-}" ]] || d="$d, $HB_NOTE"   # v1.7.0: an App-mode tick says it did no PR work
   jq -n --arg d "$d" \
     '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
   # Rule 12 (design note after Codex PR309-r1-2, r2-1): record first, then post. The new timestamp is put in place
@@ -390,6 +617,16 @@ declare -A heads=() # DEVOS-172: head SHAs of open, trusted PRs this tick
 prs="$(gh_all "/repos/$REPO/pulls?state=open" '')" || die "cannot list PRs"
 count="$(jq 'length' <<<"$prs")"
 log "open PRs: $count"
+
+# Rule 10 (v1.7.0, DEVOS-280): in App mode the tick does no PR work at all in this version, ready or not; only the
+# heartbeat runs (it reports liveness with the personal token, as before). App-posted statuses arrive with DEVOS-281.
+if (( APP_MODE )); then
+  HB_NOTE="App mode: no PR work"
+  if app_ready; then HB_NOTE="$HB_NOTE (ready, part a1)"; log "App mode: ready; App-posted codex-review statuses arrive with DEVOS-281, so no PR work this tick"
+  else HB_NOTE="$HB_NOTE (not ready)"; log "App mode: not ready: $APP_WHY; no PR work this tick"; fi
+  heartbeat || true
+  exit 0
+fi
 
 for i in $(seq 0 $((count - 1))); do
   pr="$(jq -r ".[$i].number" <<<"$prs")"
