@@ -419,8 +419,13 @@ while read -r k v; do case "$k" in CapInh:|CapPrm:|CapEff:|CapAmb:) [[ "$v" =~ ^
 (( zero == 4 )) || no caps
 [[ "$nnp" == 1 ]] || no nnp
 for f in "$key" "$envf" "$tmp" "$dir" "$iso" "$self" "$runner" "$dir/verdict.schema.json" "$@"; do [[ "$(stat -c %u -- "$f" 2>/dev/null)" != "$me" ]] || no owns "$f"; done
-for f in "$key" "$envf" "/proc/$PPID/root$key" "/proc/$PPID/root$envf" "/proc/1/root$key" "$@"; do
-  [[ "$f" == "$dir/bin/"* || "$(head -c 64 -- "$f" 2>/dev/null | wc -c)" == 0 ]] || no readable "$f"
+# Codex PR322-r1-2: every credential (the key, the env file and each stray App key) is checked at its own path and
+# through both process roots; files under $dir/bin are programs, not credentials.
+for f in "$key" "$envf" "$@"; do
+  [[ "$f" != "$dir/bin/"* ]] || continue
+  for v in "$f" "/proc/$PPID/root$f" "/proc/1/root$f"; do
+    [[ "$(head -c 64 -- "$v" 2>/dev/null | wc -c)" == 0 ]] || no readable "$v"
+  done
 done
 [[ -z "$(ls -A -- "$tmp" 2>/dev/null)" && -z "$(ls -A -- "/proc/$PPID/root$tmp" 2>/dev/null)" ]] || no readable "$tmp"
 for f in "$iso" "${iso%/*}" "$dir" "$self" "$runner" "$dir/verdict.schema.json" "$@"; do [[ ! -w "$f" ]] || no writable "$f"; done
@@ -434,6 +439,16 @@ printf "isolated-ok %s\n" "$nonce"'
 APP_WHY=""; HB_NOTE=""   # tick variables; never inherited from the service environment
 app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says why not
   [[ "$APP_ID" =~ ^[1-9][0-9]{0,11}$ ]] || { APP_WHY="GITHUB_APP_ID is not a number"; return 1; }
+  # Codex PR322-r1-1: every line that names GITHUB_APP_ anywhere must be a plain NAME=value line of one of the three
+  # names, each name at most once. envval reads only plain lines, so an indented, exported or commented App line
+  # (e.g. an installation id) would otherwise be ignored and its empty value pass as "not set": that is not ready.
+  local applines plain n
+  applines="$(grep -a -c 'GITHUB_APP_' "$ENVS" || true)"; plain="$(grep -a -c -E '^GITHUB_APP_(ID|KEY|INSTALLATION_ID)=' "$ENVS" || true)"
+  [[ "$applines" =~ ^[0-9]+$ && "$plain" =~ ^[0-9]+$ ]] || { APP_WHY="cannot read the App lines"; return 1; }
+  [[ "$applines" == "$plain" ]] || { APP_WHY="an App line in the env file is not a plain GITHUB_APP_<name>= line"; return 1; }
+  for n in ID KEY INSTALLATION_ID; do
+    (( $(grep -a -c -E "^GITHUB_APP_$n=" "$ENVS" || true) <= 1 )) || { APP_WHY="GITHUB_APP_$n is set more than once"; return 1; }
+  done
   # Codex PR305-r4, r5-1: the key must be a plain regular file at its own real path (no symlink, no symlinked
   # directory, no device), owned by the watcher's uid, with mode exactly 600, whatever its directory's mode.
   [[ "$APP_KEY" =~ ^/[A-Za-z0-9._/-]+$ && "$APP_KEY" != *..* && -f "$APP_KEY" && ! -L "$APP_KEY" ]] \

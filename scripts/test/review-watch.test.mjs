@@ -992,6 +992,10 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "an exported App line": { extraEnv: (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\nexport GITHUB_APP_ID=424242\nGITHUB_APP_KEY=${k}\n`, want: /not ready: GITHUB_APP_ID is not a number/ },
     "an indented App line": { extraEnv: (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\n  GITHUB_APP_ID=424242\nGITHUB_APP_KEY=${k}\n`, want: /not ready: GITHUB_APP_ID is not a number/ },
     "a BOM before the only App line": { extraEnv: () => `GITHUB_REVIEW_TOKEN=${TOKEN}\n\uFEFFGITHUB_APP_ID=424242\n`, want: /not ready: GITHUB_APP_ID is not a number/ },
+    // Codex PR322-r1-1: with a valid id and key, an indented, exported or repeated optional line is not ignored.
+    "an indented installation id (PR322-r1-1)": { extraEnv: (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${k}\n  GITHUB_APP_INSTALLATION_ID=7\n`, want: /not ready: an App line in the env file is not a plain GITHUB_APP_<name>= line/ },
+    "an exported installation id (PR322-r1-1)": { extraEnv: (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${k}\nexport GITHUB_APP_INSTALLATION_ID=7\n`, want: /not ready: an App line in the env file is not a plain GITHUB_APP_<name>= line/ },
+    "an installation id set twice (PR322-r1-1)": { extraEnv: (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${k}\nGITHUB_APP_INSTALLATION_ID=\nGITHUB_APP_INSTALLATION_ID=7\n`, want: /not ready: GITHUB_APP_INSTALLATION_ID is set more than once/ },
     "only an empty App line": { extraEnv: () => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_INSTALLATION_ID=\n`, want: /not ready: GITHUB_APP_ID is not a number/ },
     "empty key": { extraEnv: () => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=\n`, want: /not ready: GITHUB_APP_KEY is not a regular file path/ },
     "key mode 644": { prep: ({ key }) => fs.chmodSync(key, 0o644), want: /not ready: the App key must be owned by .* with mode 600/ },
@@ -1329,4 +1333,12 @@ test("AT23 (a1): without App lines the watcher is unchanged and needs no launche
   assert.ok(gate > 0 && gate < loop, "the gate precedes the PR loop");
   assert.match(src.slice(gate, loop), /heartbeat \|\| true\n  exit 0\nfi/);
   assert.equal((src.match(/APP_MODE/g) || []).length, 3, "APP_MODE is set and tested only at the gate");
+});
+
+test("AT18b (PR322-r1-2, rule 8) the probe reads every credential at its path and through both process roots", () => {
+  // A source check (like HB11): a launcher that hides a credential at one view only cannot be built without a mount
+  // namespace, so the loop's shape is pinned instead. Every credential (key, env file, each stray App key) gets all three views.
+  const src = fs.readFileSync(WATCH, "utf8");
+  assert.match(src, /for f in "\$key" "\$envf" "\$@"; do\n  \[\[ "\$f" != "\$dir\/bin\/"\* \]\] \|\| continue\n  for v in "\$f" "\/proc\/\$PPID\/root\$f" "\/proc\/1\/root\$f"; do/);
+  assert.doesNotMatch(src, /"\/proc\/1\/root\$key" "\$@"/, "the old loop (the key only through /proc/1/root) is gone");
 });
