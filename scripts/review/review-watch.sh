@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # DevOS — review watcher: run the Codex review automatically on each new PR head (DEVOS-60)
-# Version: 1.6.0
+# Version: 1.7.0
+# v1.7.0 (DEVOS-282, part a0 of DEVOS-276, GI-3c, rules 11, 12, 15-17): tick hardening. Before anything is made,
+#   chmodded, opened or locked, the temp base and the state dir must be places no other uid can rearrange; a missing
+#   state dir is made with mkdir and then checked like an existing one. A non-regular lock is moved aside (never
+#   deleted) under a short state-dir lock; --dry-run changes nothing. The heartbeat record is put in place before the
+#   post, read strictly, and rolled back when the post fails. Review behaviour is unchanged from v1.6.0.
 # v1.6.0 (DEVOS-195): a head whose only red runs are the floor-guard and ci-gate workflows (matched by file path,
 #   conclusion failure, floor-guard among them) is reviewed, so Codex can write FLOOR-GUARD KEEP lines. After a
 #   PASS with a KEEP line on such a head, the failed ci-gate run is re-run once (token needs Actions: write;
@@ -81,11 +86,93 @@ trusted_pr() {  # one PR object on stdin -> 0 only when its head is in $REPO and
       and ($a | contains(" " + $u + " ")))' >/dev/null
 }
 die() { log "ERROR $*"; exit 1; }
-install -d -m 700 "$STATE"
-exec 8>"$STATE/watch.lock"
-flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
+chain_safe() {  # <path> -> 0 only when no component of the path can be replaced by another uid; else CHAIN_WHY
+  local p="$1" cur="" c parts i
+  [[ "$p" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || { CHAIN_WHY="the path is not a plain absolute path"; return 1; }
+  IFS=/ read -r -a parts <<< "${p#/}"
+  chain_own / && chain_dir / || return 1
+  for (( i = 0; i < ${#parts[@]}; i++ )); do
+    c="${parts[i]}"
+    [[ "$c" != . && "$c" != .. ]] || { CHAIN_WHY="the path is not a plain absolute path"; return 1; }
+    cur="$cur/$c"
+    [[ ! -L "$cur" ]] || { CHAIN_WHY="$cur is a symlink"; return 1; }
+    chain_own "$cur" || return 1
+    (( i == ${#parts[@]} - 1 )) || chain_dir "$cur" || return 1
+  done
+}
+chain_own() {  # <path> -> 0 when the entry itself (not followed) is owned by root or the watcher's uid
+  local o
+  o="$(stat -c %u -- "$1" 2>/dev/null)" || { CHAIN_WHY="cannot stat ${1:0:200}"; return 1; }
+  [[ "$o" == 0 || "$o" == "$(id -u)" ]] || { CHAIN_WHY="${1:0:200} is not owned by root or $(id -un)"; return 1; }
+}
+chain_dir() {  # <dir> -> 0 when it is a real directory with no group or other write bit, or sticky
+  local m
+  [[ -d "$1" && ! -L "$1" ]] || { CHAIN_WHY="${1:0:200} is not a directory"; return 1; }
+  m="$(stat -c %a -- "$1" 2>/dev/null)" && [[ "$m" =~ ^[0-7]{3,4}$ ]] || { CHAIN_WHY="cannot read the mode of ${1:0:200}"; return 1; }
+  (( (8#$m & 8#022) == 0 || (8#$m & 8#1000) != 0 )) || { CHAIN_WHY="the directory ${1:0:200} above it is group/other-writable"; return 1; }
+}
+# Rule 16 (Codex PR311-r3-2, r4-1): the tick dir is made only in a temp base no other uid can
+# rearrange: $TMPDIR (default /tmp) must pass rule 15 and be a directory with no group or other write bit unless
+# sticky, checked before anything is created in it. Then only the watcher can rename or replace what it made there,
+# so every recursive removal below (and in the EXIT trap) removes only what the watcher itself created.
+TBASE="${TMPDIR:-/tmp}"; while [[ "$TBASE" == */ && "$TBASE" != / ]]; do TBASE="${TBASE%/}"; done
+CHAIN_WHY=""
+{ [[ "$TBASE" == / ]] || chain_safe "$TBASE"; } && chain_dir "$TBASE" \
+  || { printf '%s ERROR the temp base %s is not safe for the tick dir: %s\n' "$(date -u +%FT%TZ)" "${TBASE:0:200}" "$CHAIN_WHY" >&2; exit 1; }
+# Rule 17 (Codex PR311-r5-1): nothing below runs before the temp base check above, so an unsafe temp base stops the
+# tick with the state directory, its mode and the lock untouched.
+# Codex PR310-r1-2 (behaviour 10, AT17): a --dry-run tick creates and changes nothing, not even the state directory, its
+# mode or the lock file. It takes the lock only when a regular lock file already exists, opened read-only.
+# Codex PR312-r2-1 (rule 17): the state dir is checked before it is made, chmodded, opened or locked. An existing one
+# (or a link there) must pass rule 15 and be a directory no other uid can write; a missing one is made only in a $DIR
+# that passes the same check. Then the state-dir lock below serializes on a directory only the watcher can replace.
+# Codex PR312-r4-1 (rule 17): a missing state dir is made with a plain mkdir, which never follows or reuses an entry
+# another uid made in a sticky $DIR after the absence test. Whatever is at the path afterwards, made by us or not, then
+# gets the full existing-dir check below before it is chmodded, opened or locked. Once it passes, only the watcher (or
+# root) owns it, and a sticky or private $DIR stops any other uid from renaming or replacing it.
+CHAIN_WHY=""
+if [[ $DRY -eq 0 && ! -e "$STATE" && ! -L "$STATE" ]]; then
+  { chain_safe "$DIR" && chain_dir "$DIR"; } || die "the state dir's parent ${DIR:0:200} is not safe: $CHAIN_WHY"
+  mkdir -m 700 -- "$STATE" 2>/dev/null || true   # lost a race: what is there now is checked like any existing entry
+fi
+if [[ -e "$STATE" || -L "$STATE" ]]; then
+  { chain_safe "$STATE" && chain_dir "$STATE"; } || die "the state dir ${STATE:0:200} is not safe: $CHAIN_WHY"
+  # Codex PR312-r3-1: no sticky exception for the state dir itself; only the watcher may create or swap entries in it.
+  SM="$(stat -c %a -- "$STATE" 2>/dev/null)" && [[ "$SM" =~ ^[0-7]{3,4}$ ]] && (( (8#$SM & 8#022) == 0 )) \
+    || die "the state dir ${STATE:0:200} is not safe: it is group/other-writable"
+elif [[ $DRY -eq 0 ]]; then
+  die "cannot make the state dir ${STATE:0:200}"
+fi
+if [[ $DRY -eq 0 ]]; then chmod 700 -- "$STATE" || die "cannot set the mode of ${STATE:0:200}"; fi
+# Rule 11 (Codex PR308-r1-1): the lock is opened only as a regular file; a FIFO there would block the open before any
+# readiness check or the heartbeat. Anything else is moved aside, never deleted (PR308-r2-2), and a --dry-run tick,
+# which changes nothing, then runs without the lock.
+LOCKF="$STATE/watch.lock"
+# Rule 17 (Codex PR312-r1-1): recovery and taking the lock happen under a short lock on the state directory itself, a
+# directory only the watcher can replace. So no tick can see a non-regular lock while another tick is between moving one
+# aside and holding the fresh lock, and no tick moves an active lock away. A --dry-run, which moves nothing, skips it.
+if [[ $DRY -eq 0 ]]; then
+  exec 7<"$STATE" || die "cannot open $STATE"
+  flock -n 7 || { log "previous tick still running; skipping"; exit 0; }
+fi
+if [[ -L "$LOCKF" || ( -e "$LOCKF" && ! -f "$LOCKF" ) ]]; then
+  if [[ $DRY -eq 1 ]]; then log "dry-run: $LOCKF is not a regular file; running without the lock"; LOCKF=""
+  else
+    # Rule 17 (Codex PR311-r5-2): the entry goes to a name that did not exist, inside a fresh directory of the watcher's
+    # own, so a move-aside can never replace an earlier one (a timestamp name could, twice in one second).
+    LQ="$(mktemp -d -p "$STATE" watch.lock.bad.XXXXXXXX)" || die "cannot make a place to move aside $LOCKF"
+    mv -T -- "$LOCKF" "$LQ/entry" || { rmdir -- "$LQ" 2>/dev/null; die "cannot move aside $LOCKF"; }
+    log "moved aside a non-regular $LOCKF to $LQ/entry"
+  fi
+fi
+if [[ -n "$LOCKF" && $DRY -eq 1 && ! -f "$LOCKF" ]]; then log "dry-run: no lock file yet; running without the lock"; LOCKF=""; fi
+if [[ -n "$LOCKF" ]]; then
+  if [[ $DRY -eq 1 ]]; then exec 8<"$LOCKF"; else exec 8>>"$LOCKF"; fi
+  flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
+fi
+[[ $DRY -eq 1 ]] || exec 7<&-   # the tick lock (fd 8) is held now; the recovery lock is released
 
-TMP="$(mktemp -d)"; chmod 700 "$TMP"; trap 'rm -rf "$TMP"' EXIT
+TMP="$(mktemp -d -p "$TBASE")"; chmod 700 "$TMP"; trap 'rm -rf -- "$TMP"' EXIT   # rule 16: made only in a safe temp base
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
 ( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVF" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error
@@ -250,6 +337,50 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   else echo "failure Codex CHANGES_REQUESTED ($label)" > "$STATE/$sha.state"; fi
 }
 
+hb_put() {  # <epoch> -> 0 only when heartbeat.last now holds it (fresh file in $STATE, renamed into place)
+  local t=""
+  t="$(mktemp "$STATE/.heartbeat.XXXXXX" 2>/dev/null)" && echo "$1" > "$t" && mv -fT -- "$t" "$STATE/heartbeat.last" 2>/dev/null \
+    && return 0
+  rm -f -- "${t:-}"; return 1
+}
+# Heartbeat (v1.2.0): at most one per HEARTBEAT_SECONDS; a failure is logged and retried on the next tick.
+heartbeat() {
+  local every="${HEARTBEAT_SECONDS:-3600}" now last main
+  [[ "$every" =~ ^(0|[1-9][0-9]{0,10})$ ]] || every=3600   # pre-review: capped, never wraps
+  now="$(date -u +%s)"
+  # Rule 11: a state file is read only if it is a regular file, and only a bounded prefix (never a blocking read).
+  # Codex PR309-r2-2: at most 11 digits, so the value can never wrap in Bash's 64-bit arithmetic; anything else is 0.
+  local had=0; last=0
+  # Codex PR312-r2-2: read with a sentinel and compare with the file's size, so a NUL or extra newline never passes;
+  # at most one trailing newline (hb_put writes one) is allowed; anything else counts as 0.
+  local raw="" nl=$'\n'
+  if [[ -f "$STATE/heartbeat.last" && ! -L "$STATE/heartbeat.last" ]]; then
+    had=1; raw="$(head -c 32 -- "$STATE/heartbeat.last" 2>/dev/null && printf x)" || raw=""; raw="${raw%x}"
+    [[ "$(stat -c %s -- "$STATE/heartbeat.last" 2>/dev/null)" == "${#raw}" ]] && last="${raw%"$nl"}"
+  fi
+  [[ "$last" =~ ^(0|[1-9][0-9]{0,10})$ ]] || last=0
+  (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
+  (( now - last >= every )) || return 0
+  if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
+  main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
+  [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
+  local d; d="alive at $(date -u +%FT%TZ), $count open PRs, $waiting waiting for green CI"
+  (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
+  jq -n --arg d "$d" \
+    '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
+  # Rule 12 (design note after Codex PR309-r1-2, r2-1): record first, then post. The new timestamp is put in place
+  # (fresh file, renamed; rule 11) before the POST, and if it cannot be put in place nothing is posted, whatever the
+  # reason (a directory, an immutable file, a full disk). A failed POST rolls the record back so the next tick
+  # retries; if even the roll-back fails, the next post waits for the interval. Either way a state that cannot be
+  # recorded can never turn the interval into one post per tick.
+  hb_put "$now" || { log "heartbeat: cannot record state; not posting"; return 1; }
+  if ! gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null; then
+    if (( had )); then hb_put "$last"; else rm -f -- "$STATE/heartbeat.last"; fi \
+      || log "heartbeat: cannot roll back state; the next post waits for the interval"
+    log "heartbeat: post failed; will retry"; return 1
+  fi
+  log "heartbeat posted on main ${main:0:7}"
+}
 waiting=0           # PRs whose CI is not green yet (heartbeat)
 unreadable=0        # PRs whose workflow runs could not be read (heartbeat)
 tick_now="$(date +%s)" # DEVOS-116 pre-review: one clock read per tick, so heads first seen green together tie
@@ -345,7 +476,7 @@ review_one() {  # pr sha contract
   set_status "$sha" pending "Codex review $label running" || true
   local started=$SECONDS elapsed
   set +e
-  "$RUNNER" main "$sha" "$contract" "$label" > "$TMP/run.log" 2>&1; rc=$?
+  "$RUNNER" main "$sha" "$contract" "$label" > "$TMP/run.log" 2>&1 8>&-; rc=$?
   set -e
   elapsed=$(( SECONDS - started ))
   redact < "$TMP/run.log" > "$TMP/run.safe"
@@ -431,24 +562,4 @@ for f in "$STATE"/*.retry_at; do
   else log "${sha:0:7}: could not close the pending retry; will try again"; fi
 done
 
-# Heartbeat (v1.2.0): at most one per HEARTBEAT_SECONDS; a failure is logged and retried on the next tick.
-heartbeat() {
-  local every="${HEARTBEAT_SECONDS:-3600}" now last main
-  [[ "$every" =~ ^(0|[1-9][0-9]*)$ ]] || every=3600
-  now="$(date -u +%s)"
-  last="$(cat "$STATE/heartbeat.last" 2>/dev/null || echo 0)"
-  [[ "$last" =~ ^(0|[1-9][0-9]*)$ ]] || last=0
-  (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
-  (( now - last >= every )) || return 0
-  if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
-  main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
-  [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
-  local d; d="alive at $(date -u +%FT%TZ), $count open PRs, $waiting waiting for green CI"
-  (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
-  jq -n --arg d "$d" \
-    '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
-  gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null || { log "heartbeat: post failed; will retry"; return 1; }
-  echo "$now" > "$STATE/heartbeat.last" || { log "heartbeat: cannot write state"; return 1; }
-  log "heartbeat posted on main ${main:0:7}"
-}
 heartbeat || true
