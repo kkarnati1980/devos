@@ -187,7 +187,8 @@ gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an erro
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
   : > "$TMP/resp.hdr.json"
-  out="$(curl "${args[@]}" "$API$path"; printf x)" || { log "curl failed: $method $path"; return 1; }
+  # Pre-review 1: the sentinel x must not hide curl's own exit (a cut-short 2xx body is exit 18), so it is kept.
+  out="$(curl "${args[@]}" "$API$path"; c=$?; printf x; exit "$c")" || { log "curl failed: $method $path"; return 1; }
   out="${out%x}"; code="${out%%$'\n'*}"
   [[ "$out" == *$'\n'* ]] && printf '%s' "${out#*$'\n'}" > "$TMP/resp.hdr.json"
   [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; return 1; }
@@ -553,6 +554,7 @@ hb_gh_now() {  # -> HB_NOW = epoch seconds from the Date header of GitHub's last
   d="$(jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].date | type) == "array" and (.[0].date | length) == 1
         and (.[0].date[0] | type) == "string" and (.[0].date[0] | test("[[:cntrl:]]") | not) then .[0].date[0] else empty end' \
         "$TMP/resp.hdr.json" 2>/dev/null)" || return 1
+  [[ -s "$TMP/resp.hdr.json" ]] || log "heartbeat: curl gave no header JSON (curl 7.83 or later is needed)"
   [[ "$d" =~ ^(Mon|Tue|Wed|Thu|Fri|Sat|Sun),\ [0-9]{2}\ (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\ [0-9]{4}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ GMT$ ]] || return 1
   HB_NOW="$(date -u -d "$d" +%s 2>/dev/null)" && [[ "$HB_NOW" =~ ^[1-9][0-9]{8,10}$ ]] || return 1
   # Codex PR320-r2-1: a parsed time counts only when it formats back to exactly the text read (a wrong weekday, a

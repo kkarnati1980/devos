@@ -346,6 +346,8 @@ if hb_gh_now; then echo "ok $HB_NOW"; else echo fail; fi
   assert.equal(await run(`HTTP/1.1 200 OK\r\nDate: Fri, 04 Dec 2026\r\n 12:00:00 GMT\r\n${body}`), `ok ${E}`, "a folded Date is joined by curl into its real value (PR320-r3-1)");
   assert.equal(await run(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nTrailer: Date\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\nDate: ${D}\r\n\r\n`), "fail", "a trailer's Date (PR320-r4-1)");
   assert.equal(await run(`HTTP/1.1 200 OK\r\n${body}`), "fail", "no Date");
+  // Pre-review 1: a 2xx answer cut short (Content-Length overstated) is a failed call, whatever its code says.
+  assert.equal(await run(`HTTP/1.1 200 OK\r\nDate: ${D}\r\nContent-Length: 50\r\nConnection: close\r\n\r\n[]`), "fail-call", "a cut-short 2xx body");
 });
 
 test("HB11 (rule 23) the heartbeat POST's time limit is at most 60 s, whatever GH_TIMEOUT is", () => {
