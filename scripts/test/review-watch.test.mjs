@@ -517,7 +517,14 @@ test("AT18: the main loop checks trust before draft, publication, stored-verdict
   for (const later of ['"$draft" == "true"', "published \"$sha\"", '"$STATE/$sha.msg"', '"$VDIR/$sha.json"', "cands+="]) assert.ok(t < at(later), later);
   assert.ok(!src.includes("$RUNNER"), "the runner is never called inside the PR loop");
   const all = fs.readFileSync(WATCH, "utf8");
-  assert.equal((all.match(/"\$RUNNER"/g) || []).length, 1, "one runner call site");
+  // Rule 8 (DEVOS-280): the isolation probe also receives "$RUNNER" as a path to check; only the call counts.
+  assert.equal((all.match(/"\$RUNNER" main /g) || []).length, 1, "one runner call site");
+  // Rule 14 (PR310-r1-1) adds the root-side path-chain check and PR310-r3-2 the executable-file test (two uses); both
+  // only read the path.
+  assert.equal((all.match(/"\$RUNNER"/g) || []).length, 6, "the call, the probe's path argument, the root-side owner check, the executable test and the path-chain check, nothing else");
+  assert.match(all, /\[\[ -f "\$RUNNER" && -x "\$RUNNER" \]\] \|\| \{ APP_WHY=/);
+  // Rule 18 (PR312-r5-1): one table of trusted paths, the App key included, every entry chain-checked.
+  assert.match(all, /local trusted=\("\$DIR" "\$ISOLATE" "\$SELF" "\$RUNNER" "\$APP_KEY"\)\n  for f in "\$\{trusted\[@\]\}"; do\n    chain_safe "\$f"/);
   assert.match(all, /review_one "\$pr" "\$sha" "\$contract" <\/dev\/null\n[\s\S]*done < <\(printf '%s\\n' "\$\{cands\[@\]\}"/);
   assert.match(src, /external PR, not reviewed/);
 });
@@ -890,17 +897,52 @@ test("AT22: a PASS with FLOOR-GUARD KEEP re-runs the failed ci-gate run once; a 
   assert.deepEqual(M.reruns, []);
 });
 
-// Part a0 (DEVOS-282): a $DIR with a token-only env file and a runner that marks that it ran. Part a1 (DEVOS-280)
-// extends it with the App key and the isolation launcher.
-function appDir() {
+// DEVOS-280 (part a1 of DEVOS-276, rule 10): the App-mode tick gate. App mode is any GITHUB_APP_* line; readiness is
+// decided once per tick before the PR loop, and in this version an App-mode tick does no PR work at all, ready or not.
+const APP_KEY_PEM = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" });
+function appDir(extra = "", { launcher = "isolating" } = {}) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "rwa-"));
-  fs.writeFileSync(path.join(d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\n`, { mode: 0o600 });
+  const key = path.join(d, "github-app-424242.pem");
+  fs.writeFileSync(key, APP_KEY_PEM, { mode: 0o600 });
+  fs.writeFileSync(path.join(d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${key}\n${extra}`, { mode: 0o600 });
   fs.mkdirSync(path.join(d, "verdicts"), { recursive: true });
   const ran = path.join(d, "verdicts", "ran");
   const runner = path.join(d, "runner.sh");
-  fs.writeFileSync(runner, `#!/usr/bin/env bash\ntouch "${ran}"\nexit 1\n`, { mode: 0o755 });
-  return { d, runner, ran };
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\numask 022\ntouch "${ran}"\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"\n`, { mode: 0o755 });
+  // A stand-in for part (b)'s launcher: runs the command as nobody with no capabilities and no_new_privs (`setpriv`;
+  // via `sudo -n` when the tests are not root, as on CI). "leaky" runs it as this user; "no-nnp" omits no_new_privs.
+  if (launcher) {
+    fs.chmodSync(d, 0o711); fs.chmodSync(path.join(d, "verdicts"), 0o777);
+    fs.mkdirSync(path.join(d, "bin"), { mode: 0o755 });
+    const stubs = { leaky: `#!/usr/bin/env bash\nshift 4\nexec "$@"\n`, "exit-0": `#!/usr/bin/env bash\nexit 0\n`,
+      "says-ok": `#!/usr/bin/env bash\necho isolated-ok\n`, "replays-ok": `#!/usr/bin/env bash\necho "isolated-ok 0123456789abcdef0123456789abcdef"\n`,
+      "echoes-nonce": `#!/usr/bin/env bash\necho "isolated-ok \${9}"\n`,
+      "witness-as-self": `#!/usr/bin/env bash\nprintf '%s\\n' "\${9}" > "\${17}/w"; echo "isolated-ok \${9}"\n`,
+      "witness-fifo": `#!/usr/bin/env bash\nmkfifo -m 666 "\${17}/w"; echo "isolated-ok \${9}"\n`,
+      // PR311-r3-2: as another uid, rename the witness directory away and put an existing verdicts/ entry in its place.
+      swaps: `#!/usr/bin/env bash\nv="\${1%/*}/verdicts"; c='mv -T -- "$1" "$2/.moved" 2>/dev/null && mv -T -- "$2/keepdir" "$1" 2>/dev/null; echo "rc=$?" > "$2/swap.rc"'\nas=(setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all -- bash -c "$c" swap "\${17}" "$v")\nif [[ "$(id -u)" == 0 ]]; then "\${as[@]}"; else sudo -n "\${as[@]}"; fi\necho "isolated-ok \${9}"\n`,
+      hangs: `#!/usr/bin/env bash\nexec sleep 30\n`, noisy: `#!/usr/bin/env bash\necho "SECRET-NOISE $(head -c 40 "$1")"\nexit 1\n`,
+      "forged-path": `#!/usr/bin/env bash\nshift 4; n="$3"; echo "isolated-no $n readable /etc/SECRET-NOISE"; exit 1\n`, "leaves-child": `#!/usr/bin/env bash\nsetsid sleep 30 &\nexit 0\n`,
+      floods: `#!/usr/bin/env bash\nd="\${1%/*}/verdicts"; head -c 1048576 /dev/zero 2>/dev/null; echo "rc=$?" > "$d/flood.rc"\nexit 1\n` };
+    // "inh-cap" leaves one inheritable capability (permitted and effective stay empty); "amb-cap" one ambient capability.
+    const caps = { "inh-cap": "--inh-caps=+net_bind_service --bounding-set=-all,+net_bind_service",
+      "amb-cap": "--inh-caps=+net_bind_service --ambient-caps=+net_bind_service --bounding-set=-all,+net_bind_service" }[launcher] || "--inh-caps=-all --bounding-set=-all";
+    // "trail-nl" and "trail-nul" run the real probe isolated, then print extra bytes after its success line.
+    const tail = { "trail-nl": "printf '\\n\\n'", "trail-nul": "printf '\\0'" }[launcher];
+    fs.writeFileSync(path.join(d, "bin", "review-isolated"), stubs[launcher]
+      ? stubs[launcher]
+      : `#!/usr/bin/env bash
+shift 3; [[ "$1" == -- ]] || exit 64; shift
+drop=(setpriv --reuid=65534 --regid=65534 --clear-groups ${launcher === "no-nnp" ? "" : "--no-new-privs "}${caps} --)
+${tail ? `if [[ "$(id -u)" == 0 ]]; then "\${drop[@]}" "$@" || exit; else sudo -n "\${drop[@]}" "$@" || exit; fi
+${tail}
+` : `if [[ "$(id -u)" == 0 ]]; then exec "\${drop[@]}" "$@"; fi
+exec sudo -n "\${drop[@]}" "$@"
+`}`, { mode: 0o755 });
+  }
+  return { d, key, runner, ran };
 }
+// A directory outside $DIR with an exact mode (mkdtemp ignores the umask only for 0700), removed with the test's dir.
 function extDir(t, mode) {
   const o = fs.mkdtempSync(path.join(os.tmpdir(), "rwx-"));
   fs.chmodSync(o, mode);
@@ -908,12 +950,166 @@ function extDir(t, mode) {
   return o;
 }
 const prObj = (n, s, body = "Review-Contract: docs/modules/review-watch.md") => ({ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body });
-// Part a0: these ticks list no PRs, so the runner never runs; the App-mode version of this check comes in part a1.
+// In App mode the only requests allowed are reads (PR list, main) and the heartbeat status on main.
 function assertNoPrWork(r, label, ran) {
   assert.equal(r.code, 0, `${label}: ${r.out}`);
   assert.ok(!fs.existsSync(ran), `${label}: the runner never ran`);
+  assert.equal(M.comments.length, 0, `${label}: no comment of any kind`);
+  assert.deepEqual(M.statuses.filter((x) => x.context !== "codex-review-watch"), [], `${label}: no status but the heartbeat`);
+  assert.deepEqual(M.reruns, [], `${label}: no ci-gate re-run`);
+  for (const b of beats()) assert.match(b.description, /, App mode: no PR work \((ready, part a1|not ready)\)$/, `${label}: the heartbeat says so`);
+  const writes = M.reqs.filter((q) => !q.startsWith("GET ") && q !== `POST /repos/kkarnati1980/devos/statuses/${MAIN}`);
+  assert.deepEqual(writes, [], `${label}: no write but the heartbeat`);
+  assert.ok(!M.reqs.some((q) => /\/app\/|\/installation/.test(q)), `${label}: no App call in part a1`);
+  assert.ok(!r.out.includes(TOKEN), `${label}: the token is never printed`);
+  assert.doesNotMatch(r.out, /BEGIN RSA/);
 }
-function seedWork(d) { fs.mkdirSync(path.join(d, "watch"), { recursive: true, mode: 0o700 }); }
+// Per-tick work an App-mode tick must not do: a green unreviewed head, a PR without a contract line, and a stored
+// verdict whose publication is pending (the drain).
+function seedWork(d) {
+  M.green = true;
+  const a = crypto.randomBytes(20).toString("hex"), b = crypto.randomBytes(20).toString("hex"), c = crypto.randomBytes(20).toString("hex");
+  M.prs = [prObj(401, a), prObj(402, b, "no contract line here")];
+  const w = path.join(d, "watch"); fs.mkdirSync(w, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(w, `${c}.pr`), "399\n");
+  fs.writeFileSync(path.join(w, `${c}.msg`), `### Codex review PR399-r1 — **PASS**\n\n- **Commit:** \`${c}\`\n`);
+  fs.writeFileSync(path.join(w, `${c}.state`), "success Codex PASS (PR399-r1)\n");
+  // A pending retry whose SHA is no longer a PR head: the retry-close loop would post an error status for it.
+  const e = crypto.randomBytes(20).toString("hex");
+  fs.writeFileSync(path.join(w, `${e}.fails`), "1\n"); fs.writeFileSync(path.join(w, `${e}.retry_at`), "1\n");
+  return { a, b, c, e };
+}
+
+test("AT23 (a1, rule 10): a ready App-mode tick does no PR work in this part; only the heartbeat runs, with the token", async () => {
+  reset();
+  const { d, ran, runner } = appDir();
+  try {
+    seedWork(d);
+    const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assertNoPrWork(r, "ready", ran);
+    assert.match(r.out, /App mode: ready; App-posted codex-review statuses arrive with DEVOS-281, so no PR work this tick/);
+    assert.equal(beats().length, 1, "the heartbeat still posts");
+    // An expired record (rule 9) does not block readiness.
+    reset(); seedWork(d);
+    fs.writeFileSync(path.join(d, "watch", "app-token-live-until"), `${Math.floor(Date.now() / 1000) - 10}\n`);
+    fs.rmSync(path.join(d, "watch", "heartbeat.last"), { force: true });
+    const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assertNoPrWork(r2, "expired record", ran);
+    assert.match(r2.out, /App mode: ready/);
+    // --dry-run in App mode decides the same and posts nothing at all.
+    reset(); seedWork(d);
+    fs.rmSync(path.join(d, "watch", "heartbeat.last"), { force: true });
+    const r3 = await tick(["--dry-run"], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assertNoPrWork(r3, "dry-run", ran);
+    assert.equal(M.statuses.length, 0);
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test("AT23 (a1, rule 10): every broken precondition is decided once before the PR loop and stops all PR work", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const cases = {
+    "id not a number": { extraEnv: (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=42x\nGITHUB_APP_KEY=${k}\n`, want: /not ready: GITHUB_APP_ID is not a number/ },
+    "only an empty App line": { extraEnv: () => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_INSTALLATION_ID=\n`, want: /not ready: GITHUB_APP_ID is not a number/ },
+    "empty key": { extraEnv: () => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=\n`, want: /not ready: GITHUB_APP_KEY is not a regular file path/ },
+    "key mode 644": { prep: ({ key }) => fs.chmodSync(key, 0o644), want: /not ready: the App key must be owned by .* with mode 600/ },
+    "key mode 400": { prep: ({ key }) => fs.chmodSync(key, 0o400), want: /not ready: the App key must be owned by .* with mode 600/ },
+    "symlinked key": { prep: ({ d, key }) => { const l = path.join(d, "link.pem"); fs.symlinkSync(key, l); return l; }, want: /not ready: GITHUB_APP_KEY is not a regular file path/ },
+    "key under a symlinked dir": { prep: ({ d }) => { const l = path.join(d, "kd"); fs.symlinkSync(d, l); return path.join(l, "github-app-424242.pem"); }, want: /not ready: GITHUB_APP_KEY is not at its real path/ },
+    "key is a directory": { prep: ({ d }) => { const k = path.join(d, "dir.pem"); fs.mkdirSync(k); return k; }, want: /not ready: GITHUB_APP_KEY is not a regular file path/ },
+    "empty key file (PR308-r2-1)": { prep: ({ key }) => fs.writeFileSync(key, ""), want: /not ready: GITHUB_APP_KEY cannot sign RS256/ },
+    "malformed key (PR308-r2-1)": { prep: ({ key }) => fs.writeFileSync(key, "not a key\n"), want: /not ready: GITHUB_APP_KEY cannot sign RS256/ },
+    "EC key, not RS256-capable (PR309-r1-1)": { prep: ({ key }) => fs.writeFileSync(key, crypto.generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 }), want: /not ready: GITHUB_APP_KEY cannot sign RS256/ },
+    "Ed25519 key, not RS256-capable (PR309-r1-1)": { prep: ({ key }) => fs.writeFileSync(key, crypto.generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 }), want: /not ready: GITHUB_APP_KEY cannot sign RS256/ },
+    "RSA-PSS-only key, cannot sign RS256 (PR309-r3-1)": { prep: ({ key }) => fs.writeFileSync(key, crypto.generateKeyPairSync("rsa-pss", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 }), want: /not ready: GITHUB_APP_KEY cannot sign RS256/ },
+    "bad installation id": { extra: "GITHUB_APP_INSTALLATION_ID=0x1\n", want: /not ready: GITHUB_APP_INSTALLATION_ID is not a number/ },
+    "live record": { prep: ({ d }) => { fs.writeFileSync(path.join(d, "watch", "app-token-live-until"), `${now + 600}\n`); }, want: /not ready: an App token may still be live/ },
+    "pending record": { prep: ({ d }) => { fs.writeFileSync(path.join(d, "watch", "app-token-pending"), `${now + 600}\n`); }, want: /not ready: an App token may still be live/ },
+    "record two lines": { prep: ({ d }) => { fs.writeFileSync(path.join(d, "watch", "app-token-pending"), `1\n${now - 600}\n`); }, want: /not ready: an App token may still be live/ },
+    "record with NUL": { prep: ({ d }) => { fs.writeFileSync(path.join(d, "watch", "app-token-pending"), `1\0${now - 600}\n`); }, want: /not ready: an App token may still be live/ },
+    "record leading zero": { prep: ({ d }) => { fs.writeFileSync(path.join(d, "watch", "app-token-live-until"), `0${now - 600}\n`); }, want: /not ready: an App token may still be live/ },
+    "record is a directory": { prep: ({ d }) => { fs.mkdirSync(path.join(d, "watch", "app-token-live-until")); }, want: /not ready: an App token may still be live/ },
+    "record is a symlink": { prep: ({ d }) => { const t = path.join(d, "old"); fs.writeFileSync(t, `${now - 600}\n`); fs.symlinkSync(t, path.join(d, "watch", "app-token-pending")); }, want: /not ready: an App token may still be live/ },
+    "no launcher": { launcher: null, want: /not ready: no reviewer isolation launcher at / },
+    "leaky launcher": { launcher: "leaky", want: /not ready: the reviewer isolation probe failed \((runs as root|can gain privileges|owns )/ },
+    "launcher exits 0 without running the probe": { launcher: "exit-0", want: /not ready: the reviewer isolation probe did not report success/ },
+    "launcher prints a success word": { launcher: "says-ok", want: /not ready: the reviewer isolation probe did not report success/ },
+    "launcher replays an old nonce": { launcher: "replays-ok", want: /not ready: the reviewer isolation probe did not report success/ },
+    "no no_new_privs": { launcher: "no-nnp", want: /not ready: the reviewer isolation probe failed \(can gain privileges\)/ },
+    "writable runner": { prep: ({ runner }) => fs.chmodSync(runner, 0o777), want: /not ready: the reviewer could write under .*runner\.sh/ },
+    "writable file under bin": { prep: ({ d }) => { const f = path.join(d, "bin", "review-commit.sh"); fs.writeFileSync(f, "#!/bin/sh\n"); fs.chmodSync(f, 0o666); }, want: /not ready: the reviewer could write under .*bin\/review-commit\.sh/ },
+    "writable verdict schema": { prep: ({ d }) => { const f = path.join(d, "verdict.schema.json"); fs.writeFileSync(f, "{}"); fs.chmodSync(f, 0o666); }, want: /not ready: the reviewer could write under .*verdict\.schema\.json/ },
+    "writable dotfile under bin": { prep: ({ d }) => { const f = path.join(d, "bin", ".hook"); fs.writeFileSync(f, "x"); fs.chmodSync(f, 0o666); }, want: /not ready: the reviewer could write under .*bin\/\.hook/ },
+    "writable file nested under bin": { prep: ({ d }) => { fs.mkdirSync(path.join(d, "bin", "lib"), { mode: 0o755 }); const f = path.join(d, "bin", "lib", "x.sh"); fs.writeFileSync(f, "x"); fs.chmodSync(f, 0o666); }, want: /not ready: the reviewer could write under .*bin\/lib\/x\.sh/ },
+    "writable file in watch": { prep: ({ d }) => { const f = path.join(d, "watch", "x.green"); fs.writeFileSync(f, "1\n"); fs.chmodSync(f, 0o664); }, want: /not ready: the reviewer could write under .*\/watch\/x\.green/ },
+    "inheritable capability only (PR307-r4-1)": { launcher: "inh-cap", want: /not ready: the reviewer isolation probe failed \(has capabilities\)/ },
+    "ambient capability (PR307-r4-1)": { launcher: "amb-cap", want: /not ready: the reviewer isolation probe failed \(has capabilities\)/ },
+    "FIFO key path (PR307-r4-2)": { prep: ({ d }) => { execFileSync("mkfifo", ["-m", "644", path.join(d, "github-app-9.pem")]); }, want: /not ready: .*github-app-9\.pem under .* is not a regular file or directory/ },
+    "symlink under bin (named by the type check)": { prep: ({ d }) => { fs.symlinkSync("/etc/hostname", path.join(d, "bin", "link")); }, want: /not ready: .*bin\/link under .* is not a regular file or directory/ },
+    "launcher hangs (PR307-r4-2)": { launcher: "hangs", env: { REVIEW_PROBE_SECONDS: "2" }, want: /not ready: the reviewer isolation probe timed out after 2s/ },
+    "launcher leaves a child holding stdout (r4 pre-review)": { launcher: "leaves-child", env: { REVIEW_PROBE_SECONDS: "2" }, maxMs: 15000, want: /not ready: the reviewer isolation probe did not report success/ },
+    "launcher prints its own text and fails (PR307-r5-2)": { launcher: "noisy", want: /not ready: the reviewer isolation probe failed \(unrecognised output\)/, absent: /SECRET-NOISE|BEGIN RSA/ },
+    "launcher forges a path the watcher never passed (PR307-r5-2)": { launcher: "forged-path", want: /not ready: the reviewer isolation probe failed \(unrecognised output\)/, absent: /SECRET-NOISE/ },
+    "FIFO heartbeat state (PR307-r5-1)": { prep: ({ d }) => { execFileSync("mkfifo", ["-m", "600", path.join(d, "watch", "heartbeat.last")]); }, maxMs: 15000, want: /not ready: .*heartbeat\.last under .* is not a regular file or directory/ },
+    "FIFO lock file (PR308-r1-1)": { prep: ({ d }) => { execFileSync("mkfifo", ["-m", "600", path.join(d, "watch", "watch.lock")]); }, maxMs: 15000, want: /moved aside a non-regular [\s\S]*not ready: .*watch\.lock\.bad\.[A-Za-z0-9]{8}\/entry under .* is not a regular file or directory/ },
+    "launcher floods its output (PR308-r1-2)": { launcher: "floods", after: ({ d }) => assert.match(fs.readFileSync(path.join(d, "verdicts", "flood.rc"), "utf8"), /^rc=[1-9]/, "the 1 MiB write was refused"), want: /not ready: the reviewer isolation probe failed \(unrecognised output\)/ },
+    "runner outside DIR in a writable directory (PR310-r1-1)": { runner: (t) => { const o = extDir(t, 0o777); const r = path.join(o, "runner.sh"); fs.copyFileSync(t.runner, r); fs.chmodSync(r, 0o755); return r; }, want: /not ready: the reviewer could replace .*\/runner\.sh: the directory .*rwx-[^ ]* above it is group\/other-writable/ },
+    "runner symlink in a writable directory (PR310-r1-1)": { runner: (t) => { const o = extDir(t, 0o777); const r = path.join(o, "runner.sh"); fs.symlinkSync(t.runner, r); return r; }, want: /not ready: the reviewer could replace .*\/runner\.sh: the directory .*rwx-[^ ]* above it is group\/other-writable/ },
+    "runner symlink in an owner-only directory (rule 15)": { runner: (t) => { const o = extDir(t, 0o755); const r = path.join(o, "runner.sh"); fs.symlinkSync(t.runner, r); return r; }, want: /not ready: the reviewer could replace .*\/runner\.sh: .*\/runner\.sh is a symlink/ },
+    "runner through six nested links to . (rule 15; ready under rule 14)": { runner: (t) => { const o = extDir(t, 0o755); fs.copyFileSync(t.runner, path.join(o, "runner.sh")); fs.chmodSync(path.join(o, "runner.sh"), 0o755); fs.symlinkSync(".", path.join(o, "l")); return path.join(o, "l", "l", "l", "l", "l", "l", "runner.sh"); }, want: /not ready: the reviewer could replace .*runner\.sh: .*\/l is a symlink/ },
+    "runner path with .. (PR310-r5-1, rule 15)": { runner: (t) => { const o = extDir(t, 0o755); fs.mkdirSync(path.join(o, "sub"), { mode: 0o755 }); fs.copyFileSync(t.runner, path.join(o, "runner.sh")); fs.chmodSync(path.join(o, "runner.sh"), 0o755); return `${o}/sub/../runner.sh`; }, want: /not ready: the reviewer could replace .*runner\.sh: the path is not a plain absolute path/ },
+    "runner path with . or an empty component (rule 15)": { runner: (t) => { const o = extDir(t, 0o755); fs.copyFileSync(t.runner, path.join(o, "runner.sh")); fs.chmodSync(path.join(o, "runner.sh"), 0o755); return `${o}/.//runner.sh`; }, want: /not ready: the reviewer could replace .*runner\.sh: the path is not a plain absolute path/ },
+    "runner path with a . component only (rule 15, pre-review)": { runner: (t) => { const o = extDir(t, 0o755); fs.copyFileSync(t.runner, path.join(o, "runner.sh")); fs.chmodSync(path.join(o, "runner.sh"), 0o755); return `${o}/./runner.sh`; }, want: /not ready: the reviewer could replace .*runner\.sh: the path is not a plain absolute path/ },
+    // Making a directory owned by a third uid needs root (CI runs unprivileged); the root run covers the owner branch.
+    ...(process.getuid() === 0 ? { "runner under a directory owned by another uid (rule 14, pre-review)": { runner: (t) => { const o = extDir(t, 0o755); fs.mkdirSync(path.join(o, "other"), { mode: 0o755 }); const r = path.join(o, "other", "runner.sh"); fs.copyFileSync(t.runner, r); fs.chmodSync(r, 0o755); fs.chownSync(path.join(o, "other"), 65534, 65534); return r; }, want: /not ready: the reviewer could replace .*runner\.sh: .*\/other is not owned by root or / } } : {}),
+    "runner under a directory whose name ends in a newline (PR310-r5-1, rule 15)": { runner: (t) => { const o = extDir(t, 0o755); fs.mkdirSync(path.join(o, "x\n"), { mode: 0o755 }); const r = path.join(o, "x\n", "runner.sh"); fs.copyFileSync(t.runner, r); fs.chmodSync(r, 0o755); return r; }, want: /not ready: the reviewer could replace [\s\S]*runner\.sh: the path is not a plain absolute path/ },
+    "runner two levels under a writable directory (PR310-r1-1)": { runner: (t) => { const o = extDir(t, 0o777); fs.mkdirSync(path.join(o, "sub"), { mode: 0o755 }); const r = path.join(o, "sub", "runner.sh"); fs.copyFileSync(t.runner, r); fs.chmodSync(r, 0o755); return r; }, want: /not ready: the reviewer could replace .*\/sub\/runner\.sh: the directory .*rwx-[^ ]* above it is group\/other-writable/ },
+    "runner via an intermediate symlink in a writable directory (PR310-r2-1)": { runner: (t) => { const o = extDir(t, 0o777); const mid = path.join(o, "mid.sh"); fs.symlinkSync(t.runner, mid); const r = path.join(extDir(t, 0o755), "runner-link.sh"); fs.symlinkSync(mid, r); return r; }, want: /not ready: the reviewer could replace .*runner-link\.sh: .*runner-link\.sh is a symlink/ },
+    "launcher echoes the nonce without running the probe (PR311-r1-1)": { launcher: "echoes-nonce", prep: ({ d }) => { fs.mkdirSync(path.join(d, "verdicts", ".probe-witness")); fs.writeFileSync(path.join(d, "verdicts", ".probe-witness", "keep"), "x"); }, after: ({ d }) => { assert.equal(fs.readFileSync(path.join(d, "verdicts", ".probe-witness", "keep"), "utf8"), "x", "an existing entry is never removed (PR311-r2-1)"); assert.deepEqual(fs.readdirSync(path.join(d, "verdicts")).filter((n) => n.startsWith(".probe.")), [], "the probe directory is removed"); }, want: /not ready: the reviewer isolation probe left no witness from another uid/ },
+    "the reviewer swaps the witness directory for an existing entry (PR311-r3-2, rule 16)": { launcher: "swaps", prep: ({ d }) => { fs.mkdirSync(path.join(d, "verdicts", "keepdir"), { mode: 0o777 }); fs.writeFileSync(path.join(d, "verdicts", "keepdir", "keep"), "x"); }, after: ({ d }) => { assert.equal(fs.readFileSync(path.join(d, "verdicts", "keepdir", "keep"), "utf8"), "x", "the existing entry is never removed"); assert.match(fs.readFileSync(path.join(d, "verdicts", "swap.rc"), "utf8"), /^rc=[1-9]/, "the reviewer cannot rename the witness directory"); }, want: /not ready: the reviewer isolation probe left no witness from another uid/ },
+    "the witness is a FIFO (PR311-r2-2)": { launcher: "witness-fifo", maxMs: 15000, want: /not ready: the reviewer isolation probe left no witness from another uid/ },
+    "launcher writes the witness as the watcher's own uid (PR311-r1-1)": { launcher: "witness-as-self", want: /not ready: the reviewer isolation probe left no witness from another uid/ },
+    "launcher adds blank lines after the success line (PR310-r2-2)": { launcher: "trail-nl", want: /not ready: the reviewer isolation probe did not report success/ },
+    "launcher adds a NUL after the success line (PR310-r2-2)": { launcher: "trail-nul", want: /not ready: the reviewer isolation probe did not report success/ },
+    "runner not executable (PR310-r3-2)": { prep: ({ runner }) => fs.chmodSync(runner, 0o644), want: /not ready: the runner .*runner\.sh is not an executable regular file/ },
+    "runner the reviewer cannot run, mode 700 (PR310-r4-1)": { prep: ({ runner }) => fs.chmodSync(runner, 0o700), want: /not ready: the reviewer isolation probe failed \(cannot run: .*runner\.sh\)/ },
+    "runner the reviewer can execute but not read, mode 711 (PR310-r5-2)": { prep: ({ runner }) => fs.chmodSync(runner, 0o711), want: /not ready: the reviewer isolation probe failed \(cannot run: .*runner\.sh\)/ },
+    "runner via a link whose target ends in a newline (PR310-r4-2)": { runner: (t) => { const o = extDir(t, 0o755); const bad = extDir(t, 0o777); fs.mkdirSync(path.join(o, "x\n"), { mode: 0o755 }); fs.symlinkSync(bad, path.join(o, "x\n", "d")); fs.mkdirSync(path.join(o, "x"), { mode: 0o755 }); fs.copyFileSync(t.runner, path.join(bad, "runner.sh")); fs.chmodSync(path.join(bad, "runner.sh"), 0o755); fs.symlinkSync(path.join(o, "x\n"), path.join(o, "l")); return path.join(o, "l", "d", "runner.sh"); }, want: /not ready: the reviewer could replace .*runner\.sh: .*\/l is a symlink/ },
+    "stray readable key": { prep: ({ d, key }) => { const s = path.join(d, "github-app-1.pem"); fs.copyFileSync(key, s); fs.chmodSync(s, 0o644); }, want: /probe failed \(readable: .*github-app-1\.pem\)/ },
+  };
+  for (const [label, c] of Object.entries(cases)) {
+    reset();
+    const t = appDir(c.extra || "", { launcher: c.launcher === undefined ? "isolating" : c.launcher });
+    try {
+      const { a } = seedWork(t.d);
+      const envp = path.join(t.d, "github-review.env");
+      const k2 = c.prep ? c.prep(t) : undefined;
+      if (typeof k2 === "string") fs.writeFileSync(envp, `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${k2}\n`, { mode: 0o600 });
+      if (c.extraEnv) fs.writeFileSync(envp, c.extraEnv(t.key), { mode: 0o600 });
+      const t0 = Date.now();
+      if (c.runner) t.runner = c.runner(t);
+      // PR311-r3-1 (rule 16): the probe root and the tick dir live in a TMPDIR of the test's own, which every tick, on
+      // every return path (a failed, hung or lying launcher included), leaves empty.
+      const tmpd = extDir(t, 0o1777);
+      const r = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner, TMPDIR: tmpd, ...(c.env || {}) });
+      assert.deepEqual(fs.readdirSync(tmpd), [], `${label}: nothing is left in TMPDIR`);
+      assert.deepEqual(fs.readdirSync(path.join(t.d, "verdicts")).filter((n) => n.startsWith(".probe.")), [], `${label}: no probe directory in verdicts/`);
+      if (c.maxMs) assert.ok(Date.now() - t0 < c.maxMs, `${label}: the tick is not stalled (${Date.now() - t0} ms)`);
+      assertNoPrWork(r, label, t.ran);
+      assert.match(r.out, c.want, `${label}: ${r.out}`);
+      if (c.after) c.after(t);
+      if (c.absent) assert.doesNotMatch(r.out, c.absent, `${label}: launcher output is never logged`);
+      assert.match(r.out, /no PR work this tick/, label);
+      assert.equal(beats().length, 1, `${label}: the heartbeat still posts`);
+      assert.ok(!fs.existsSync(path.join(t.d, "watch", `${a}.pr`)), `${label}: no round used`);
+      if (c.maxMs) {  // the next tick is not blocked either: nothing the launcher left behind holds the tick lock
+        fs.rmSync(path.join(t.d, "watch", "heartbeat.last"), { force: true });
+        const r2 = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner, ...(c.env || {}) });
+        assert.doesNotMatch(r2.out, /still running/, `${label}: the next tick is not skipped`);
+        assert.equal(beats().length, 2, `${label}: the next tick posts its heartbeat`);
+      }
+    } finally { fs.rmSync(t.d, { recursive: true, force: true }); for (const x of t.ext || []) fs.rmSync(x, { recursive: true, force: true }); }
+  }
+});
 
 test("AT23 (PR311-r4-1, rule 16): a temp base another uid could rearrange stops the tick before anything is made in it", async () => {
   const t = { ext: [] };
@@ -979,7 +1175,7 @@ test("AT23 (PR312-r3-1, rule 17): a sticky world-writable state dir stops even a
   }
 });
 
-test("AT23 (a0, PR308-r2-2): a non-regular lock is moved aside, never deleted; --dry-run leaves it untouched", async () => {
+test("AT23 (a1, PR308-r2-2): a non-regular lock is moved aside, never deleted; --dry-run leaves it untouched", async () => {
   reset();
   const { d, ran, runner } = appDir();
   try {
@@ -1023,6 +1219,23 @@ test("AT23 (a0, PR308-r2-2): a non-regular lock is moved aside, never deleted; -
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
 });
 
+test("AT23 (a1, PR310-r1-1, rule 15): a runner outside DIR in a sticky or owner-only directory is ready", async () => {
+  // Rule 15: a runner reached through links (the r3-1 nested case) is now "not ready" (the cases table above).
+  for (const mode of [0o1777, 0o755]) {
+    reset();
+    const t = appDir();
+    try {
+      seedWork(t.d);
+      const o = extDir(t, mode);
+      fs.copyFileSync(t.runner, path.join(o, "runner.sh")); fs.chmodSync(path.join(o, "runner.sh"), 0o755);
+      const r0 = path.join(o, "runner.sh");
+      const r = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: r0 });
+      assertNoPrWork(r, `mode ${mode.toString(8)}`, t.ran);
+      assert.match(r.out, /App mode: ready/, `mode ${mode.toString(8)}: ${r.out}`);
+    } finally { fs.rmSync(t.d, { recursive: true, force: true }); for (const x of t.ext || []) fs.rmSync(x, { recursive: true, force: true }); }
+  }
+});
+
 test("AT23 (PR312-r4-1, rule 17): a state dir another uid plants in a sticky DIR after the absence test is checked, not used", async () => {
   reset();
   const a = appDir(); const t = { ext: [] };
@@ -1050,11 +1263,35 @@ test("AT23 (PR312-r4-1, rule 17): a state dir another uid plants in a sticky DIR
   }
 });
 
+test("AT23 (PR312-r5-1, rule 18): an App key outside DIR in a directory another uid can write is not ready", async () => {
+  reset();
+  const a = appDir(); const t = { ext: [] };
+  try {
+    seedWork(a.d);
+    const open = extDir(t, 0o777);   // group/other-writable, not sticky: another uid could swap the key path
+    const key = path.join(open, "github-app-424242.pem");
+    fs.writeFileSync(key, APP_KEY_PEM, { mode: 0o600 });
+    fs.writeFileSync(path.join(a.d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${key}\n`, { mode: 0o600 });
+    const r = await tick([], { DEVOS_DIR: a.d, REVIEW_RUNNER: a.runner });
+    assertNoPrWork(r, "key in an open dir", a.ran);
+    assert.match(r.out, /App mode: not ready: the reviewer could replace .*github-app-424242\.pem: the directory .*rwx-[^ ]* above it is group\/other-writable/);
+    // The same key in a private directory outside DIR is ready.
+    const priv = extDir(t, 0o700); const key2 = path.join(priv, "github-app-424242.pem");
+    fs.writeFileSync(key2, APP_KEY_PEM, { mode: 0o600 });
+    fs.writeFileSync(path.join(a.d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${key2}\n`, { mode: 0o600 });
+    reset(); seedWork(a.d);
+    const r2 = await tick([], { DEVOS_DIR: a.d, REVIEW_RUNNER: a.runner });
+    assertNoPrWork(r2, "key in a private dir", a.ran);
+    assert.match(r2.out, /App mode: ready/);
+  } finally { fs.rmSync(a.d, { recursive: true, force: true }); for (const x of t.ext) fs.rmSync(x, { recursive: true, force: true }); }
+});
+
 test("AT17 (PR310-r1-2): a first --dry-run on a fresh, unseeded state dir creates nothing; an existing one keeps its mode", async () => {
-  {   // part a0: token mode only; part a1 adds the App-mode case
+  for (const app of [true, false]) {
     reset(); M.green = true;
     const t = appDir();
-    const label = "token mode";
+    const label = app ? "App mode" : "token mode";
+    if (!app) fs.writeFileSync(path.join(t.d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\n`, { mode: 0o600 });
     M.prs = [prObj(404, crypto.randomBytes(20).toString("hex"))];
     const w = path.join(t.d, "watch");
     try {
@@ -1073,4 +1310,40 @@ test("AT17 (PR310-r1-2): a first --dry-run on a fresh, unseeded state dir create
       assert.equal(M.statuses.length, 0);
     } finally { fs.rmSync(t.d, { recursive: true, force: true }); }
   }
+});
+
+test("AT23 (a1): without App lines the watcher is unchanged and needs no launcher; the env file is read once", async () => {
+  reset(); M.green = true;
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "rwn-"));
+  fs.writeFileSync(path.join(d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\n`, { mode: 0o600 });
+  fs.mkdirSync(path.join(d, "verdicts"));
+  const runner = path.join(d, "r.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"\n`, { mode: 0o755 });
+  M.prs = [prObj(403, crypto.randomBytes(20).toString("hex"))];
+  try {
+    const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.equal(r.code, 0, r.out);
+    assert.doesNotMatch(r.out, /App mode/);
+    assert.equal(M.statuses.filter((x) => x.context === "codex-review").at(-1).description, "Codex PASS (PR403-r1)");
+    for (const b of beats()) assert.doesNotMatch(b.description, /App mode/);
+    assert.equal(M.comments.length, 1);
+    // An unreadable env file (a directory at its path) stops the tick before any credential is used.
+    reset();
+    const envp = path.join(d, "github-review.env");
+    fs.rmSync(envp); fs.mkdirSync(envp); fs.writeFileSync(path.join(envp, "x"), "GITHUB_APP_ID=1\n");
+    const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.notEqual(r2.code, 0, r2.out);
+    assert.match(r2.out, /cannot read .*github-review\.env; no status posted this tick/);
+    assert.equal(M.reqs.length, 0, "no request at all");
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  // Source: the env file is opened once (the snapshot); every setting and the App-mode test read the snapshot, a grep
+  // read error stops the tick, and the gate runs before the PR loop with an exit, so no later call site needs it.
+  const src = fs.readFileSync(WATCH, "utf8");
+  const reads = src.split("\n").filter((l) => /"\$ENVF"/.test(l) && !/^\s*#/.test(l) && !/"\$ISOLATE"/.test(l));
+  assert.deepEqual(reads.map((l) => l.trim()), ['[[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"', '( umask 077; cat -- "$ENVF" > "$ENVS" ) 2>/dev/null || die "cannot read $ENVF; no status posted this tick"']);
+  assert.match(src, /grep -q -E '\^GITHUB_APP_' "\$ENVS" \|\| APP_RC=\$\?/);
+  const gate = src.indexOf("if (( APP_MODE )); then\n  HB_NOTE="), loop = src.indexOf("for i in $(seq 0 $((count - 1))); do");
+  assert.ok(gate > 0 && gate < loop, "the gate precedes the PR loop");
+  assert.match(src.slice(gate, loop), /heartbeat \|\| true\n  exit 0\nfi/);
+  assert.equal((src.match(/APP_MODE/g) || []).length, 3, "APP_MODE is set and tested only at the gate");
 });
