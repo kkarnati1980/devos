@@ -1094,13 +1094,13 @@ test("AT23 (a1, rule 10): a ready App-mode tick does no PR work in this part; on
     // An expired record (rule 9) does not block readiness.
     reset(); seedWork(d);
     fs.writeFileSync(path.join(d, "watch", "app-token-live-until"), `${Math.floor(Date.now() / 1000) - 10}\n`);
-    fs.rmSync(path.join(d, "watch", "heartbeat.last"), { force: true });
+    fs.rmSync(path.join(d, "watch", "heartbeat.state"), { force: true });  // rule 21: the one record (a0b-2)
     const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
     assertNoPrWork(r2, "expired record", ran);
     assert.match(r2.out, /App mode: ready/);
     // --dry-run in App mode decides the same and posts nothing at all.
     reset(); seedWork(d);
-    fs.rmSync(path.join(d, "watch", "heartbeat.last"), { force: true });
+    fs.rmSync(path.join(d, "watch", "heartbeat.state"), { force: true });  // rule 21: the one record (a0b-2)
     const r3 = await tick(["--dry-run"], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
     assertNoPrWork(r3, "dry-run", ran);
     assert.equal(M.statuses.length, 0);
@@ -1208,7 +1208,7 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
       assert.equal(beats().length, 1, `${label}: the heartbeat still posts`);
       assert.ok(!fs.existsSync(path.join(t.d, "watch", `${a}.pr`)), `${label}: no round used`);
       if (c.maxMs) {  // the next tick is not blocked either: nothing the launcher left behind holds the tick lock
-        fs.rmSync(path.join(t.d, "watch", "heartbeat.last"), { force: true });
+        fs.rmSync(path.join(t.d, "watch", "heartbeat.state"), { force: true });  // rule 21: the one record (a0b-2)
         const r2 = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner, ...(c.env || {}) });
         assert.doesNotMatch(r2.out, /still running/, `${label}: the next tick is not skipped`);
         assert.equal(beats().length, 2, `${label}: the next tick posts its heartbeat`);
