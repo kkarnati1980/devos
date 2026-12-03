@@ -373,7 +373,13 @@ heartbeat() {
   # per tick.
   # PR313-r2-1: a mark at or after the record (an attempt that never confirmed, even one whose record write failed)
   # counts; an older mark does not.
-  if (( fly != 0 && fly >= last && fly <= now && now - fly >= gap )); then last=0; fi
+  # PR313-r3-1 (rule 12): such a mark governs on its own. Inside the retry gap the heartbeat is not due, whatever the
+  # record says (due, absent or unwritable); once the gap has passed it is due. So no record state can make an
+  # unconfirmed attempt repeat more often than once per retry gap.
+  if (( fly != 0 && fly >= last && fly <= now )); then
+    (( now - fly >= gap )) || return 0
+    last=0
+  fi
   (( now - last >= every )) || return 0
   if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
   main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }

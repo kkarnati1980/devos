@@ -90,7 +90,10 @@ function tick(args = [], env = {}) {
 }
 const beats = () => M.statuses.filter((s) => s.context === "codex-review-watch");
 const LAST = () => path.join(dir, "watch", "heartbeat.last");
-const clear = () => fs.rmSync(LAST(), { force: true });
+const FLYMARK = () => path.join(dir, "watch", "heartbeat.inflight");
+const clear = () => { fs.rmSync(LAST(), { force: true }); fs.rmSync(FLYMARK(), { force: true }); };  // each case starts clean
+// PR313-r3-1: age an unconfirmed attempt's mark past the default 600 s retry gap.
+const ageMark = () => fs.writeFileSync(FLYMARK(), `${Math.floor(Date.now() / 1000) - 700}\n`);
 
 test("HB1 a tick posts one heartbeat on main with counts; the next tick within the interval posts none", async () => {
   reset(); clear();
@@ -152,14 +155,20 @@ test("HB4 (Codex PR309-r1-2, rule 12): a directory heartbeat state stops the pos
   reset(); clear();
   fs.mkdirSync(LAST());
   try {
+    // PR313-r3-1: the first tick tries and cannot record; inside the retry gap later ticks do not try again.
     for (let i = 0; i < 3; i++) {
       const r = await tick();
       assert.equal(r.code, 0, r.out);
-      assert.match(r.out, /heartbeat: cannot record state; not posting/);
+      if (i === 0) assert.match(r.out, /heartbeat: cannot record state; not posting/);
+      else assert.doesNotMatch(r.out, /heartbeat: cannot record state/, `tick ${i + 1} waits for the retry gap`);
     }
+    ageMark();  // once the gap has passed, it tries again (and still cannot record)
+    const r0 = await tick();
+    assert.match(r0.out, /heartbeat: cannot record state; not posting/);
     assert.equal(beats().length, 0, "no heartbeat is posted while its state cannot be recorded");
     assert.deepEqual(fs.readdirSync(path.join(dir, "watch")).filter((f) => f.startsWith(".heartbeat.")), [], "no temp file is left behind");
   } finally { fs.rmSync(LAST(), { recursive: true, force: true }); }
+  ageMark();
   const r = await tick();
   assert.equal(r.code, 0, r.out);
   assert.equal(beats().length, 1, "once the slot is clear the heartbeat posts again");
@@ -178,9 +187,11 @@ test("HB5 (Codex PR309-r2-1, rule 12): a state that cannot be renamed into place
     fs.writeFileSync(path.join(shim, "mv"), `#!/bin/sh\ncase "$*" in *heartbeat.last*) exit 1 ;; esac\nexec ${realMv} "$@"\n`, { mode: 0o755 });
     fs.writeFileSync(LAST(), String(Math.floor(Date.now() / 1000) - 7200));
     for (let i = 0; i < 3; i++) {
+      if (i === 2) ageMark();  // PR313-r3-1: a new attempt only after the retry gap
       const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
       assert.equal(r.code, 0, r.out);
-      assert.match(r.out, /heartbeat: cannot record state; not posting/);
+      if (i !== 1) assert.match(r.out, /heartbeat: cannot record state; not posting/);
+      else assert.doesNotMatch(r.out, /heartbeat: cannot record state/, "inside the retry gap it does not try again");
     }
     assert.equal(beats().length, 0, "no heartbeat while the record cannot be put in place");
     assert.deepEqual(fs.readdirSync(path.join(dir, "watch")).filter((f) => f.startsWith(".heartbeat.")), [], "no temp file is left behind");
@@ -281,20 +292,33 @@ const trust = (authors, prs) => {
 };
 
 test("HB9 (Codex PR313-r1-1, rule 12): a tick stopped between the record and the post does not silence the heartbeat for the interval", async () => {
-  const FLY = () => path.join(dir, "watch", "heartbeat.inflight");
+  const FLY = FLYMARK;
   const now = () => Math.floor(Date.now() / 1000);
   for (const [label, age, flyMatches, want] of [["stopped 700 s ago", 700, true, 1], ["stopped 100 s ago", 100, true, 0],
-    ["an inflight mark older than the record", 700, false, 0], ["a mark newer than the record (its record write failed)", 700, "newer", 1]]) {
+    ["an inflight mark older than the record", 700, false, 0], ["a mark newer than the record (its record write failed)", 700, "newer", 1],
+    // Codex PR313-r3-1: a fresh unconfirmed mark holds the retry gap even when the record itself is already due.
+    ["a fresh mark newer than a due record", 100, "newer", 0], ["a fresh mark with no record", 100, "norecord", 0]]) {
     reset(); clear(); fs.rmSync(FLY(), { force: true });
     fs.mkdirSync(path.dirname(LAST()), { recursive: true, mode: 0o700 });
     const t = now() - age;
-    fs.writeFileSync(LAST(), `${t}\n`); fs.writeFileSync(FLY(), `${flyMatches === "newer" ? t : flyMatches ? t : t - 5}\n`);
-    if (flyMatches === "newer") fs.writeFileSync(LAST(), `${t - 300}\n`);
+    fs.writeFileSync(LAST(), `${t}\n`); fs.writeFileSync(FLY(), `${flyMatches ? t : t - 5}\n`);
+    if (flyMatches === "newer") fs.writeFileSync(LAST(), `${t - 4000}\n`);
+    if (flyMatches === "norecord") fs.rmSync(LAST(), { force: true });
     const r = await tick();
     assert.equal(r.code, 0, r.out);
     assert.equal(beats().length, want, label);
     if (want) assert.ok(!fs.existsSync(FLY()), `${label}: a confirmed post clears the inflight mark`);
   }
+  // Codex PR313-r3-1: a record that can never be written causes one attempt per retry gap, not one per tick.
+  reset(); clear(); fs.rmSync(FLY(), { force: true }); fs.rmSync(LAST(), { force: true, recursive: true });
+  fs.mkdirSync(path.join(LAST(), "x"), { recursive: true });
+  let r = await tick();
+  assert.match(r.out, /heartbeat: cannot record state; not posting/, "the first tick tries and cannot record");
+  assert.ok(fs.existsSync(FLY()), "the failed record write keeps the mark");
+  r = await tick();
+  assert.doesNotMatch(r.out, /heartbeat: cannot record state/, "the next tick inside the retry gap does not try again");
+  assert.equal(beats().length, 0);
+  fs.rmSync(LAST(), { force: true, recursive: true }); fs.rmSync(FLY(), { force: true });
   // A normal post leaves no inflight mark, and the interval then holds.
   reset(); clear(); fs.rmSync(FLY(), { force: true });
   await tick();
