@@ -883,6 +883,27 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
   }
 });
 
+test("AT23 (PR311-r4-1, rule 16): a temp base another uid could rearrange stops the tick before anything is made in it", async () => {
+  const t = { ext: [] };
+  try {
+    const open = extDir(t, 0o777);
+    const real = extDir(t, 0o1777); const link = path.join(extDir(t, 0o755), "tmp"); fs.symlinkSync(real, link);
+    for (const [label, base, want] of [["group/other-writable, not sticky", open, /ERROR the temp base .*rwx-[^ ]* is not safe for the tick dir: the directory .*rwx-[^ ]* above it is group\/other-writable/],
+      ["a symlink", link, /ERROR the temp base .*\/tmp is not safe for the tick dir: .*\/tmp is a symlink/]]) {
+      reset();
+      const a = appDir();
+      try {
+        const r = await tick([], { DEVOS_DIR: a.d, REVIEW_RUNNER: a.runner, TMPDIR: base });
+        assert.equal(r.code, 1, `${label}: ${r.out}`);
+        assert.match(r.out, want, label);
+        assert.deepEqual(fs.readdirSync(base), [], `${label}: nothing is made in the temp base`);
+        assert.deepEqual(M.reqs, [], `${label}: no request of any kind`);
+        assert.ok(!fs.existsSync(a.ran), `${label}: the runner never ran`);
+      } finally { fs.rmSync(a.d, { recursive: true, force: true }); }
+    }
+  } finally { for (const x of t.ext) fs.rmSync(x, { recursive: true, force: true }); }
+});
+
 test("AT23 (a1, PR308-r2-2): a non-regular lock is moved aside, never deleted; --dry-run leaves it untouched", async () => {
   reset();
   const { d, ran, runner } = appDir();

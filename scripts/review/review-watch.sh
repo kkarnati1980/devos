@@ -105,7 +105,40 @@ if [[ -n "$LOCKF" ]]; then
   flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
 fi
 
-TMP="$(mktemp -d)"; chmod 700 "$TMP"; PROBE_ROOT=""   # rule 16: the probe root, if one is left, goes at exit too
+chain_safe() {  # <path> -> 0 only when no component of the path can be replaced by another uid; else CHAIN_WHY
+  local p="$1" cur="" c parts i
+  [[ "$p" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || { CHAIN_WHY="the path is not a plain absolute path"; return 1; }
+  IFS=/ read -r -a parts <<< "${p#/}"
+  chain_own / && chain_dir / || return 1
+  for (( i = 0; i < ${#parts[@]}; i++ )); do
+    c="${parts[i]}"
+    [[ "$c" != . && "$c" != .. ]] || { CHAIN_WHY="the path is not a plain absolute path"; return 1; }
+    cur="$cur/$c"
+    [[ ! -L "$cur" ]] || { CHAIN_WHY="$cur is a symlink"; return 1; }
+    chain_own "$cur" || return 1
+    (( i == ${#parts[@]} - 1 )) || chain_dir "$cur" || return 1
+  done
+}
+chain_own() {  # <path> -> 0 when the entry itself (not followed) is owned by root or the watcher's uid
+  local o
+  o="$(stat -c %u -- "$1" 2>/dev/null)" || { CHAIN_WHY="cannot stat ${1:0:200}"; return 1; }
+  [[ "$o" == 0 || "$o" == "$(id -u)" ]] || { CHAIN_WHY="${1:0:200} is not owned by root or $(id -un)"; return 1; }
+}
+chain_dir() {  # <dir> -> 0 when it is a real directory with no group or other write bit, or sticky
+  local m
+  [[ -d "$1" && ! -L "$1" ]] || { CHAIN_WHY="${1:0:200} is not a directory"; return 1; }
+  m="$(stat -c %a -- "$1" 2>/dev/null)" && [[ "$m" =~ ^[0-7]{3,4}$ ]] || { CHAIN_WHY="cannot read the mode of ${1:0:200}"; return 1; }
+  (( (8#$m & 8#022) == 0 || (8#$m & 8#1000) != 0 )) || { CHAIN_WHY="the directory ${1:0:200} above it is group/other-writable"; return 1; }
+}
+# Rule 16 (Codex PR311-r3-2, r4-1): the tick dir and the probe root are made only in a temp base no other uid can
+# rearrange: $TMPDIR (default /tmp) must pass rule 15 and be a directory with no group or other write bit unless
+# sticky, checked before anything is created in it. Then only the watcher can rename or replace what it made there,
+# so every recursive removal below (and in the EXIT trap) removes only what the watcher itself created.
+TBASE="${TMPDIR:-/tmp}"; while [[ "$TBASE" == */ && "$TBASE" != / ]]; do TBASE="${TBASE%/}"; done
+CHAIN_WHY=""
+{ [[ "$TBASE" == / ]] || chain_safe "$TBASE"; } && chain_dir "$TBASE" \
+  || { printf '%s ERROR the temp base %s is not safe for the tick dir: %s\n' "$(date -u +%FT%TZ)" "${TBASE:0:200}" "$CHAIN_WHY" >&2; exit 1; }
+TMP="$(mktemp -d -p "$TBASE")"; chmod 700 "$TMP"; PROBE_ROOT=""   # rule 16: the probe root, if one is left, goes at exit too
 trap 'rm -rf -- "$TMP"; [[ -z "$PROBE_ROOT" ]] || rm -rf -- "$PROBE_ROOT"' EXIT
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
 # v1.7.0 (Codex PR303-r1): the env file is read exactly once per tick, into a private snapshot; the token, the App
@@ -381,31 +414,7 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
 # and no component is a symlink. Then the path the kernel opens is the path checked: every directory on it is a real
 # directory owned by root or the watcher's uid with no group or other write bit unless sticky, and the final entry is
 # owned by root or the watcher's uid. A path that breaks the form is "not ready"; the operator names the real path.
-chain_safe() {  # <path> -> 0 only when no component of the path can be replaced by another uid; else CHAIN_WHY
-  local p="$1" cur="" c parts i
-  [[ "$p" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || { CHAIN_WHY="the path is not a plain absolute path"; return 1; }
-  IFS=/ read -r -a parts <<< "${p#/}"
-  chain_own / && chain_dir / || return 1
-  for (( i = 0; i < ${#parts[@]}; i++ )); do
-    c="${parts[i]}"
-    [[ "$c" != . && "$c" != .. ]] || { CHAIN_WHY="the path is not a plain absolute path"; return 1; }
-    cur="$cur/$c"
-    [[ ! -L "$cur" ]] || { CHAIN_WHY="$cur is a symlink"; return 1; }
-    chain_own "$cur" || return 1
-    (( i == ${#parts[@]} - 1 )) || chain_dir "$cur" || return 1
-  done
-}
-chain_own() {  # <path> -> 0 when the entry itself (not followed) is owned by root or the watcher's uid
-  local o
-  o="$(stat -c %u -- "$1" 2>/dev/null)" || { CHAIN_WHY="cannot stat ${1:0:200}"; return 1; }
-  [[ "$o" == 0 || "$o" == "$(id -u)" ]] || { CHAIN_WHY="${1:0:200} is not owned by root or $(id -un)"; return 1; }
-}
-chain_dir() {  # <dir> -> 0 when it is a real directory with no group or other write bit, or sticky
-  local m
-  [[ -d "$1" && ! -L "$1" ]] || { CHAIN_WHY="${1:0:200} is not a directory"; return 1; }
-  m="$(stat -c %a -- "$1" 2>/dev/null)" && [[ "$m" =~ ^[0-7]{3,4}$ ]] || { CHAIN_WHY="cannot read the mode of ${1:0:200}"; return 1; }
-  (( (8#$m & 8#022) == 0 || (8#$m & 8#1000) != 0 )) || { CHAIN_WHY="the directory ${1:0:200} above it is group/other-writable"; return 1; }
-}
+# chain_safe, chain_own and chain_dir are defined near the top (rule 16: the tick dir is checked with them).
 probe_reason() {  # <output> <nonce> <every path passed to the probe...> -> a fixed reason text
   local o="$1" n="$2" code p q; shift 2
   [[ "$o" =~ ^isolated-no\ $n\ (root|caps|nnp|owns|readable|writable|noexec)(\ (/[^[:cntrl:]]{0,300}))?$'\n'?$ ]] || { echo "unrecognised output"; return; }
@@ -463,13 +472,14 @@ reviewer_isolated() {  # -> 0 only when a probe through the launcher shows the r
   # Codex PR311-r3 (rule 16): the witness directory never sits in the reviewer-writable verdicts/, where the reviewer
   # could rename it and put an existing entry in its place before the cleanup. It sits in a probe root of the
   # watcher's own, made fresh for this probe outside $DIR (mode 711: others may pass through, but only the watcher can
-  # add, rename or remove an entry in it), in a parent that rule 15 accepts. The witness directory inside is sticky
+  # add, rename or remove an entry in it), in the temp base rule 16 checked. The witness directory inside is sticky
   # (1733), so the reviewer can create its witness there but never list it. probe_done removes the root on every
   # return path after it exists, and the EXIT trap removes it if the tick ends any other way.
   local drop wit
-  PROBE_ROOT="$(mktemp -d 2>/dev/null)" && chmod 711 -- "$PROBE_ROOT" \
+  # Codex PR311-r4-1: the temp base was checked (rule 16, top of the script) before anything was made in it, so the
+  # root removed here is always the one made here; nothing whose identity is in doubt is ever removed.
+  PROBE_ROOT="$(mktemp -d -p "$TBASE" 2>/dev/null)" && chmod 711 -- "$PROBE_ROOT" \
     || { probe_done; APP_WHY="cannot make a probe witness directory"; return 1; }
-  chain_safe "$PROBE_ROOT" || { probe_done; APP_WHY="the reviewer could replace the probe witness directory: $CHAIN_WHY"; return 1; }
   drop="$PROBE_ROOT/d"
   mkdir -m 1733 -- "$drop" 2>/dev/null || { probe_done; APP_WHY="cannot make a probe witness directory"; return 1; }
   wit="$drop/w"
