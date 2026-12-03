@@ -440,6 +440,9 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
     || { APP_WHY="GITHUB_APP_KEY is not a regular file path"; return 1; }
   [[ "$(readlink -f -- "$APP_KEY")" == "$APP_KEY" ]] || { APP_WHY="GITHUB_APP_KEY is not at its real path"; return 1; }
   [[ "$(stat -c '%u %a' -- "$APP_KEY" 2>/dev/null)" == "$(id -u) 600" ]] || { APP_WHY="the App key must be owned by $(id -un) with mode 600"; return 1; }
+  # Rule 18 (a1 pre-review L1): the key's path is chain-checked before its first use (the openssl proof below), not only
+  # in reviewer_isolated's table, so no other uid can swap it between these checks and the read.
+  chain_safe "$APP_KEY" || { APP_WHY="the reviewer could replace $APP_KEY: $CHAIN_WHY"; return 1; }
   # Rule 13 (design note after Codex PR308-r2-1, PR309-r1-1, r3-1): the key is proved by doing the one operation
   # the App needs, never by its type or format. It must sign a fixed message with RSASSA-PKCS1-v1_5 and SHA-256
   # (RS256), and that signature must verify with the key's own public half, so an empty, malformed, EC, Ed25519 or
