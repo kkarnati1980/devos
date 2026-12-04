@@ -1,8 +1,8 @@
 // M2.6-b2b2 (DEVOS-247) AT7 (unit): archive marks the Linear project completed, restore starts it again, purge
-// archives it (never deletes it); every write runs under the sync's per-project advisory lock; errors carry fixed text.
+// archives it (moving it to Linear's trash only when Linear explicitly refuses the archive, DEVOS-284 part b); every write runs under the sync's per-project advisory lock; errors carry fixed text.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { LinearClient, LinearError, LINEAR_KEY_NOT_SET, graphqlApi, graphqlDetail, hasRateLimit, isKnownDetail, KNOWN_GRAPHQL_CODES, linearTeardownOps, linearScanner, withSyncLock, TEARDOWN_LOCK_WAIT_MS } from "../dist/index.js";
+import { LinearClient, LinearError, LINEAR_KEY_NOT_SET, graphqlApi, graphqlDetail, hasRateLimit, isKnownDetail, KNOWN_GRAPHQL_CODES, readGraphqlErrors, classifyGraphqlErrors, linearTeardownOps, linearScanner, withSyncLock, TEARDOWN_LOCK_WAIT_MS } from "../dist/index.js";
 
 const PID = "11111111-2222-4333-8444-555555555555";
 const OTHER = "99999999-2222-4333-8444-555555555555";
@@ -36,6 +36,8 @@ function fakeApi(db, project = { id: "lp1", description: `Mirror\n\ndevos-ref: p
     projectStatusId: async (type) => { L.reads = (L.reads ?? []).concat([["statusId", type, db.inTx]]); return `st-${type}`; },
     updateProjectStatus: async (id, sid) => { L.writes.push(["status", id, sid.slice(3), db.inTx]); },
     archiveProject: async (id) => { L.writes.push(["archive", id, db.inTx]); L.project.archivedAt = "2026-11-17T00:00:00Z"; },
+    // Linear reports a trashed project archived (M2.6 known gap 7 decision 3).
+    trashProject: async (id) => { L.writes.push(["trash", id, db.inTx]); L.project.archivedAt = "2026-12-04T00:00:00Z"; },
   };
   return L;
 }
@@ -69,18 +71,111 @@ test("AT7: purge archives the Linear project (no delete); afterwards it reads as
   await project.remove(row);
   assert.deepEqual(L.writes, [["archive", "lp1", true]]);
   assert.equal(await project.inspect(row), null);
-  assert.equal(Object.keys(L.api).some((k) => /delete|trash/i.test(k)), false);
+  assert.deepEqual(L.writes.filter((w) => w[0] === "trash"), [], "no trash when the archive works");
 });
 
-test("DEVOS-284 part a: a refused archive stops with its fixed cause and never writes anything else (no trash in this part)", async () => {
-  for (const [err, msg] of [[new LinearError("graphql", "Linear says: <secret>", undefined, undefined, "graphql-invalid-input"), "linear project archive: graphql-invalid-input"],
-    [new LinearError("graphql", "Linear refused project archive", undefined, undefined, "refused"), "linear project archive: refused"]]) {
+test("DEVOS-284: only when Linear refuses the archive (GraphQL error or success false) does the purge trash the project, under the lock", async () => {
+  for (const refusal of [new LinearError("graphql", "Linear GraphQL error (INVALID_INPUT)", undefined, undefined, "graphql-invalid-input", true),
+    new LinearError("graphql", "Linear refused project archive", undefined, undefined, "refused", true)]) {
     const db = fakeDb(); const L = fakeApi(db);
-    L.api.archiveProject = async (id) => { L.writes.push(["archive", id, db.inTx]); throw err; };
+    L.api.archiveProject = async (id) => { L.writes.push(["archive", id, db.inTx]); throw refusal; };
     const [project] = linearTeardownOps(db, L.api, PID, makeError);
-    await assert.rejects(project.remove(row), (e) => e.code === "bad-response" && e.message === msg);
-    assert.deepEqual(L.writes, [["archive", "lp1", true]], "one write, under the lock");
+    await project.remove(row);
+    assert.deepEqual(L.writes, [["archive", "lp1", true], ["trash", "lp1", true]], refusal.detail);
+    assert.equal(await project.inspect(row), null, "a trashed project reads as removed (Linear reports it archived)");
+    assert.equal(db.log.filter((x) => x[0] === "tx").length, 1, "Codex PR328-r3: archive and trash share one lock transaction");
   }
+  // A transient or HTTP failure of the archive never falls back to the trash.
+  for (const [err, code] of [[new LinearError("network", "x"), "network"], [new LinearError("timeout", "x"), "timeout"], [new LinearError("http", "x", 403), "http"], [new LinearError("bad-response", "x"), "bad-response"]]) {
+    const db = fakeDb(); const L = fakeApi(db);
+    L.api.archiveProject = async () => { throw err; };
+    const [project] = linearTeardownOps(db, L.api, PID, makeError);
+    await assert.rejects(project.remove(row), (e) => e.code === code && /^linear project archive: /.test(e.message));
+    assert.deepEqual(L.writes, [], `${code}: no trash`);
+  }
+  // Codex PR325-r1 (high): a GraphQL error that is not an explicit refusal (no userError flag: no code, an internal
+  // error, a mix) is ambiguous: no trash.
+  for (const detail of ["graphql-internal-server-error", "graphql-nocode", "graphql-invalid-input"]) {
+    const db = fakeDb(); const L = fakeApi(db);
+    L.api.archiveProject = async () => { throw new LinearError("graphql", "x", undefined, undefined, detail, false); };
+    const [project] = linearTeardownOps(db, L.api, PID, makeError);
+    await assert.rejects(project.remove(row), (e) => e.code === "bad-response" && e.message === `linear project archive: ${detail}`);
+    assert.deepEqual(L.writes, [], `${detail} without userError: no trash`);
+  }
+  // A held lock on the archive is busy (retryable), not a refusal.
+  const busy = fakeDb({ lockFails: "timeout" }); const B = fakeApi(busy);
+  const [pb] = linearTeardownOps(busy, B.api, PID, makeError);
+  await assert.rejects(pb.remove(row), (e) => e.code === "timeout" && /lock/.test(e.message));
+  assert.deepEqual(B.writes, []);
+  // Pre-review r5 (low): the project is re-read under the lock after the refusal. Archived or gone meanwhile reads as
+  // removed with no trash; a project no longer marked as ours is never trashed.
+  for (const [change, stops] of [[(P) => { P.archivedAt = "2026-12-04T00:00:00Z"; }, false], [(_P, L) => { L.project = null; }, false],
+    [(P) => { P.description = "Mirror\n\ndevos-ref: project/other"; }, true]]) {
+    const db = fakeDb(); const L = fakeApi(db);
+    L.api.archiveProject = async (id) => { L.writes.push(["archive", id, db.inTx]); change(L.project, L); throw new LinearError("graphql", "x", undefined, undefined, "graphql-invalid-input", true); };
+    const [p] = linearTeardownOps(db, L.api, PID, makeError);
+    if (stops) await assert.rejects(p.remove(row), (e) => /^linear project lookup: /.test(e.message));
+    else await p.remove(row);
+    assert.deepEqual(L.writes, [["archive", "lp1", true]], "no trash");
+  }
+  // Codex PR329-r3: the lookup after a refusal proves the project archived or gone, then the lock transaction itself
+  // fails (it expired during the lookup's retries, or its commit failed). The purge still counts as removed, with no
+  // trash. If the lookup found the project present and Linear then confirms the trash, that is the same proof (removed).
+  for (const [change, writes] of [[(P) => { P.archivedAt = "2026-12-04T00:00:00Z"; }, ["archive"]], [(_P, L) => { L.project = null; }, ["archive"]], [() => {}, ["archive", "trash"]]]) {
+    const db = fakeDb(); const L = fakeApi(db);
+    const tx0 = db.$transaction;
+    db.$transaction = async (fn, opts) => { await tx0(fn, opts); throw Object.assign(new Error("Transaction already closed: the timeout for this transaction was 120000 ms"), { code: "P2028" }); };
+    L.api.archiveProject = async (id) => { L.writes.push(["archive", id, db.inTx]); change(L.project, L); throw new LinearError("graphql", "x", undefined, undefined, "graphql-invalid-input", true); };
+    const [p] = linearTeardownOps(db, L.api, PID, makeError);
+    await p.remove(row);
+    assert.deepEqual(L.writes, writes.map((w) => [w, "lp1", true]));
+  }
+  // Pre-review (r5, low): a confirmed archive (`success: true`) followed by a failed transaction is removed as well.
+  {
+    const db = fakeDb(); const L = fakeApi(db);
+    const tx0 = db.$transaction;
+    db.$transaction = async (fn, opts) => { await tx0(fn, opts); throw Object.assign(new Error("Transaction already closed"), { code: "P2028" }); };
+    const [p] = linearTeardownOps(db, L.api, PID, makeError);
+    await p.remove(row);
+    assert.deepEqual(L.writes, [["archive", "lp1", true]]);
+  }
+  // Pre-review (r5, low): a row whose name is not this DevOS project is never trashed after a refusal.
+  {
+    const db = fakeDb(); const L = fakeApi(db);
+    L.api.archiveProject = async (id) => { L.writes.push(["archive", id, db.inTx]); throw new LinearError("graphql", "x", undefined, undefined, "graphql-invalid-input", true); };
+    const [p] = linearTeardownOps(db, L.api, PID, makeError);
+    await assert.rejects(p.remove({ ...row, name: OTHER }), (e) => /^linear project lookup: /.test(e.message));
+    assert.deepEqual(L.writes, [["archive", "lp1", true]], "no trash");
+  }
+  // Present, but the trash is not confirmed (the trash call fails) and the transaction fails too: still a stop, named
+  // for the trash, and never "removed".
+  {
+    const db = fakeDb(); const L = fakeApi(db);
+    const tx0 = db.$transaction;
+    db.$transaction = async (fn, opts) => { await tx0(fn, opts); throw Object.assign(new Error("Transaction already closed"), { code: "P2028" }); };
+    L.api.archiveProject = async (id) => { L.writes.push(["archive", id, db.inTx]); throw new LinearError("graphql", "x", undefined, undefined, "graphql-invalid-input", true); };
+    L.api.trashProject = async (id) => { L.writes.push(["trash", id, db.inTx]); throw new LinearError("bad-response", "Linear did not confirm project trash"); };
+    const [p] = linearTeardownOps(db, L.api, PID, makeError);
+    await assert.rejects(p.remove(row), (e) => e.code === "bad-response" && /^linear project trash: /.test(e.message));
+    assert.deepEqual(L.writes, [["archive", "lp1", true], ["trash", "lp1", true]]);
+  }
+  // Codex PR328-r3: the trash runs in the archive's lock transaction, after its own guard. If the lock is lost after
+  // the refusal, the trash is never sent and the stop is busy (retryable), naming the trash stage.
+  {
+    const db = fakeDb(); const L = fakeApi(db); let lost = false;
+    const tx0 = db.$transaction;
+    db.$transaction = (fn, opts) => tx0(async (tx) => fn({ ...tx, $queryRawUnsafe: async (sql, ...a) => { if (lost && sql === "SELECT 1") throw new Error("connection lost"); return tx.$queryRawUnsafe(sql, ...a); } }), opts);
+    L.api.archiveProject = async (id) => { L.writes.push(["archive", id, db.inTx]); lost = true; throw new LinearError("graphql", "x", undefined, undefined, "graphql-invalid-input", true); };
+    const [p] = linearTeardownOps(db, L.api, PID, makeError);
+    await assert.rejects(p.remove(row), (e) => e.code === "timeout" && /^linear project trash: /.test(e.message) && /lock/.test(e.message));
+    assert.deepEqual(L.writes, [["archive", "lp1", true]], "no trash once the lock is gone");
+  }
+  // Both refused: the stop names the trash call and its fixed cause, never Linear's text.
+  const db = fakeDb(); const L = fakeApi(db);
+  L.api.archiveProject = async () => { throw new LinearError("graphql", "Linear says: <secret>", undefined, undefined, "graphql-forbidden", true); };
+  L.api.trashProject = async () => { throw new LinearError("graphql", "Linear says: <secret>", undefined, undefined, "refused", true); };
+  const [project] = linearTeardownOps(db, L.api, PID, makeError);
+  await assert.rejects(project.remove(row), (e) => e.code === "bad-response" && e.message === "linear project trash: refused");
 });
 
 test("DEVOS-284: a refusal's provider error carries a fixed-form cause slug; any other detail shape is never passed on", async () => {
@@ -286,6 +381,151 @@ test("DEVOS-284: a GraphQL error and success false carry fixed detail slugs (gra
   // The same closed list as apps/api's LINEAR_DETAIL_CODES (pinned there too).
   assert.deepEqual([...KNOWN_GRAPHQL_CODES], ["AUTHENTICATION_ERROR", "BAD_USER_INPUT", "CONFLICT", "ENTITY_NOT_FOUND", "FEATURE_NOT_ACCESSIBLE", "FORBIDDEN",
     "GRAPHQL_ERROR", "GRAPHQL_VALIDATION_FAILED", "INTERNAL", "INTERNAL_SERVER_ERROR", "INVALID_INPUT", "LOCK_TIMEOUT", "RATELIMITED", "UNAUTHENTICATED", "USER_ERROR"]);
+});
+
+test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDelete", async () => {
+  const { a, calls } = gql(() => ({ projectDelete: { success: true } }));
+  await a.trashProject("lp1");
+  assert.match(calls[0].query, /projectDelete\(id: \$id\)/); assert.deepEqual(calls[0].variables, { id: "lp1" });
+  const { a: refused } = gql(() => ({ projectDelete: { success: false } }));
+  assert.equal((await refused.trashProject("lp1").catch((e) => e)).refusal, true, "success false is an explicit refusal");
+  for (const payload of [null, {}, { success: null }, { success: "true" }]) {
+    const { a: unconfirmed } = gql(() => ({ projectDelete: payload }));
+    await assert.rejects(unconfirmed.trashProject("lp1"), (e) => e.code === "bad-response" && e.refusal === false && /did not confirm project trash/.test(e.message));
+  }
+  const errsOf = (errors, status = 200) => graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+    fetchImpl: async () => new Response(JSON.stringify({ errors }), { status }) }));
+  // Codex PR328-r4: a refusal is an error on the mutation itself, so every refusal fixture carries path ["projectArchive"].
+  const onRoot = (x) => (x && typeof x === "object" && !Array.isArray(x) ? { ...x, path: ["projectArchive"] } : x);
+  const ue = onRoot({ message: "x", extensions: { code: "INVALID_INPUT", userError: true } });
+  await assert.rejects(errsOf([ue]).archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === true && e.detail === "graphql-invalid-input");
+  await assert.rejects(errsOf([ue, ue]).archiveProject("lp1"), (e) => e.refusal === true);
+  // Not refusals: a mix with an unflagged or internal error, a string flag, no code, an empty, internal or unknown code.
+  for (const list of [[ue, { message: "y", extensions: { code: "INTERNAL_SERVER_ERROR" } }], [{ message: "x", extensions: { code: "INVALID_INPUT", userError: "true" } }],
+    [{ message: "x", extensions: { userError: true } }], [{ message: "x", extensions: { code: "", userError: true } }],
+    [{ message: "x", extensions: { code: "INTERNAL_SERVER_ERROR", userError: true } }], [{ message: "x", extensions: { code: "FORBIDDEN", userError: true } }],
+    // Codex PR325-r4 (high): a non-string code is never coerced, so ["INVALID_INPUT"] or an object is not a refusal.
+    [{ message: "x", extensions: { code: ["INVALID_INPUT"], userError: true } }], [{ message: "x", extensions: { code: { toString: () => "INVALID_INPUT" }, userError: true } }],
+    [null], [{ message: "x", extensions: null }]]) {
+    await assert.rejects(errsOf(list.map(onRoot)).archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === false, JSON.stringify(list));
+  }
+  // A rate limit anywhere is a rate limit, never a refusal, on 2xx and (Codex PR325-r4 medium) on non-2xx.
+  const rl = { message: "z", extensions: { code: "RATELIMITED", userError: true } };
+  for (const list of [[ue, rl], [rl, ue]]) {
+    for (const status of [200, 400]) await assert.rejects(errsOf(list, status).archiveProject("lp1"), (e) => e.code === "http" && e.status === 429 && e.refusal === false);
+  }
+  // A refusal-shaped answer on an HTTP 4xx is an HTTP error (no trash), with the slug for the log.
+  await assert.rejects(errsOf([ue], 400).archiveProject("lp1"), (e) => e.code === "http" && e.status === 400 && e.refusal === false && e.detail === "graphql-invalid-input");
+  // The parser itself: only a string code and a strict true flag survive; a non-array is null.
+  assert.deepEqual(readGraphqlErrors([{ message: "m", extensions: { code: ["X"], userError: 1 } }, "s", { message: "m", extensions: { code: "A", userError: true } }]), [{ userError: false, oddCode: true }, { userError: false }, { code: "A", userError: true }]);
+  // Codex PR328-r1 (high): an entry that is not a well-formed GraphQL error never keeps userError, so never refuses.
+  for (const bad of [{ extensions: { code: "INVALID_INPUT", userError: true } }, { message: "", extensions: { code: "INVALID_INPUT", userError: true } },
+    { message: 1, extensions: { code: "INVALID_INPUT", userError: true } }, { message: ["x"], extensions: { code: "INVALID_INPUT", userError: true } },
+    Object.assign([], { message: "x", extensions: { code: "INVALID_INPUT", userError: true } }),
+    { message: "x", extensions: Object.assign([], { code: "INVALID_INPUT", userError: true }) }]) {
+    assert.equal(readGraphqlErrors([bad])[0].userError, false, JSON.stringify(bad));
+    await assert.rejects(errsOf([onRoot(bad)]).archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === false, JSON.stringify(bad));
+    await assert.rejects(errsOf([ue, onRoot(bad)]).archiveProject("lp1"), (e) => e.refusal === false, "mixed with a valid refusal");
+  }
+  assert.equal(readGraphqlErrors({ length: 1 }), null);
+  assert.deepEqual(classifyGraphqlErrors([]), { rateLimited: false, detail: "graphql-nocode", refusal: false });
+  // Pre-review r5 (low; M2.6 7h): `success: false` is a refusal only on a well-formed answer (exactly `projectArchive`).
+  for (const [data, want] of [[{ projectArchive: { success: false } }, "refusal"], [{ projectArchive: { success: false }, unrelated: {} }, "bad-response"],
+    [{ projectArchive: [] }, "bad-response"], [{ projectArchive: { success: true }, unrelated: null }, "bad-response"],
+    // Codex PR329-r4 (high): the payload must be exactly `{ success: <boolean> }`.
+    [{ projectArchive: { success: false, unexpected: true } }, "bad-response"], [{ projectArchive: { success: "false" } }, "bad-response"],
+    [{ projectArchive: { success: 0 } }, "bad-response"], [{ projectArchive: { success: null } }, "bad-response"], [{ projectArchive: {} }, "bad-response"],
+    [{ projectArchive: { success: true, unexpected: 1 } }, "bad-response"]]) {
+    const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+      fetchImpl: async () => new Response(JSON.stringify({ data }), { status: 200 }) }));
+    await assert.rejects(api.archiveProject("lp1"), (e) => want === "refusal" ? e.code === "graphql" && e.refusal === true : e.code === "bad-response" && e.refusal === false, JSON.stringify(data));
+  }
+  // 7j: the trash answer is a strict read too (a confirmed trash marks the purge removed).
+  for (const [data, want] of [[{ projectDelete: { success: true } }, "ok"], [{ projectDelete: { success: true, entity: {} } }, "bad-response"],
+    [{ projectDelete: { success: true }, unrelated: 1 }, "bad-response"], [{ projectDelete: { success: "true" } }, "bad-response"], [{ projectDelete: null }, "bad-response"]]) {
+    const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+      fetchImpl: async () => new Response(JSON.stringify({ data }), { status: 200 }) }));
+    if (want === "ok") await api.trashProject("lp1");
+    else await assert.rejects(api.trashProject("lp1"), (e) => e.code === "bad-response", JSON.stringify(data));
+  }
+  // Codex PR328-r4 (high): every error must sit on the mutation root itself. No path, a deeper path (a failure resolving
+  // `success`), another field, a non-string or empty segment, or one such entry among valid ones is never a refusal.
+  const bare = { message: "x", extensions: { code: "INVALID_INPUT", userError: true } };
+  for (const path of [undefined, null, [], ["projectArchive", "success"], ["projectDelete"], ["projectArchive", 0], [0], [""], "projectArchive", [["projectArchive"]]]) {
+    const e = path === undefined ? bare : { ...bare, path };
+    for (const data of [undefined, { projectArchive: null }]) {
+      const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+        fetchImpl: async () => new Response(JSON.stringify({ data, errors: [e] }), { status: 200 }) }));
+      await assert.rejects(api.archiveProject("lp1"), (x) => x.code === "graphql" && x.refusal === false, JSON.stringify(path));
+    }
+    await assert.rejects(errsOf([ue, e]).archiveProject("lp1"), (x) => x.refusal === false, `mixed ${JSON.stringify(path)}`);
+  }
+  assert.equal(readGraphqlErrors([ue])[0].field, "projectArchive");
+  // Pre-review (part b): errors next to a confirmed write are a partial answer, never a refusal.
+  const partialApi = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+    fetchImpl: async () => new Response(JSON.stringify({ data: { projectArchive: { success: true } }, errors: [ue] }), { status: 200 }) }));
+  await assert.rejects(partialApi.archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === false);
+  // Pre-review round 2 (part b): a malformed `data` next to a refusal-shaped list is never a refusal; a clean one is.
+  for (const [data, refusal] of [["x", false], [1, false], [true, false], [[], false], [{}, false], [{ projectArchive: null }, true], [null, true],
+    // Codex PR328-r2 (high): only the field this mutation selects counts; any other or extra key is malformed.
+    [{ unrelated: null }, false], [{ projectArchive: null, unrelated: null }, false], [{ projectDelete: null }, false],
+    [{ projectArchive: undefined }, false]]) {
+    const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+      fetchImpl: async () => new Response(JSON.stringify({ data, errors: [ue] }), { status: 200 }) }));
+    await assert.rejects(api.archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === refusal, JSON.stringify(data));
+  }
+  // Codex PR328-r2: a call that names no refusalRoot never reports a refusal, even for a clean refusal-shaped answer.
+  for (const data of [undefined, null, { projectArchive: null }]) {
+    const c = new LinearClient({ apiKey: () => "k", sleep: async () => {},
+      fetchImpl: async () => new Response(JSON.stringify({ data, errors: [ue] }), { status: 200 }) });
+    await assert.rejects(c.mutate("mutation { projectArchive(id: \"x\") { success } }"), (e) => e.code === "graphql" && e.refusal === false, String(data));
+    const r = await c.mutate("mutation { projectArchive(id: \"x\") { success } }", {}, { refusalRoot: "projectArchive" }).catch((e) => e);
+    assert.equal(r.refusal, true, `named root, data ${JSON.stringify(data)}`);
+  }
+  // M2.6 7i (Codex PR328-r5): the lookup is a strict read. An omitted or mistyped archivedAt/description, or a
+  // non-array list, is bad-response; through the ops, a refusal followed by such a lookup never trashes.
+  const good = { id: "lp1", description: `Mirror\n\ndevos-ref: project/${PID}`, archivedAt: null };
+  const { archivedAt: _a, ...noArch } = good; const { description: _d, ...noDesc } = good;
+  for (const projects of [{ nodes: [noArch] }, { nodes: [noDesc] }, { nodes: [{ ...good, archivedAt: 0 }] }, { nodes: [{ ...good, archivedAt: "" }] },
+    { nodes: [{ ...good, archivedAt: true }] }, { nodes: [{ ...good, description: 5 }] }, { nodes: null }, {}, null,
+    // Codex PR329-r1: a malformed node anywhere is bad-response, never "gone".
+    { nodes: [{ id: null, description: null, archivedAt: null }] }, { nodes: [good, { id: 7 }] }, { nodes: [null] }, { nodes: [[good]] }, { nodes: [{ ...good, id: "" }] },
+    // Codex PR329-r2: every node is fully checked; the id twice, or another id, is contradictory.
+    { nodes: [good, noArch] }, { nodes: [good, { ...good, archivedAt: 0 }] }, { nodes: [good, noDesc] },
+    { nodes: [good, { ...good, archivedAt: "2026-12-04T00:00:00Z" }] }, { nodes: [good, good] },
+    { nodes: [{ ...good, id: "lp2" }] }, { nodes: [{ ...good, id: "lp2" }, good] }, { nodes: [noArch, good] }]) {
+    const fetchImpl = async (_u, init) => {
+      const q = JSON.parse(init.body).query; sentStrict.push(/projectDelete/.test(q) ? "trash" : /projectArchive/.test(q) ? "archive" : "lookup");
+      if (/projects\(/.test(q)) return new Response(JSON.stringify({ data: { projects } }), { status: 200 });
+      return /projectDelete/.test(q) ? new Response(JSON.stringify({ data: { projectDelete: { success: true } } }), { status: 200 })
+        : new Response(JSON.stringify({ errors: [ue] }), { status: 200 });
+    };
+    const sentStrict = [];
+    const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {}, fetchImpl }));
+    await assert.rejects(api.projectState("lp1"), (e) => e.code === "bad-response", JSON.stringify(projects));
+    sentStrict.length = 0;
+    const [project] = linearTeardownOps(fakeDb(), api, PID, makeError);
+    await assert.rejects(project.remove(row), (e) => e.code === "bad-response" && /^linear project lookup: /.test(e.message), JSON.stringify(projects));
+    assert.deepEqual(sentStrict, ["archive", "lookup"], `no trash: ${JSON.stringify(projects)}`);
+  }
+  assert.deepEqual(await graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+    fetchImpl: async () => new Response(JSON.stringify({ data: { projects: { nodes: [{ ...good, archivedAt: "2026-12-04T00:00:00Z" }] } } }), { status: 200 }) })).projectState("lp1"),
+    { ...good, archivedAt: "2026-12-04T00:00:00Z" });
+  // End to end (real client + graphqlApi + ops): a 200 INVALID_INPUT refusal on the archive trashes under the lock;
+  // the same body on a 400 does not.
+  for (const [status, trashed] of [[200, true], [400, false]]) {
+    const db = fakeDb(); const sent = [];
+    const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {}, fetchImpl: async (_u, init) => {
+      const q = JSON.parse(init.body).query; sent.push(/projectDelete/.test(q) ? "trash" : /projectArchive/.test(q) ? "archive" : /projects\(/.test(q) ? "lookup" : "other");
+      if (/projects\(/.test(q)) return new Response(JSON.stringify({ data: { projects: { nodes: [{ id: "lp1", description: `Mirror\n\ndevos-ref: project/${PID}`, archivedAt: null }] } } }), { status: 200 });
+      return /projectDelete/.test(q) ? new Response(JSON.stringify({ data: { projectDelete: { success: true } } }), { status: 200 })
+        : new Response(JSON.stringify({ errors: [ue] }), { status });
+    } }));
+    const [project] = linearTeardownOps(db, api, PID, makeError);
+    if (trashed) await project.remove(row);
+    else await assert.rejects(project.remove(row), (e) => e.code === "http" && e.message === "linear project archive: HTTP 400 graphql-invalid-input");
+    assert.deepEqual(sent, trashed ? ["archive", "lookup", "trash"] : ["archive"], `HTTP ${status}`);
+  }
 });
 
 test("GraphQL: no status of the type, or a refused archive, fails closed", async () => {
