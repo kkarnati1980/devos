@@ -108,12 +108,14 @@ trusted_pr() {  # one PR object on stdin -> 0 only when its head is in $REPO and
       and ($a | contains(" " + $u + " ")))' >/dev/null
 }
 die() { log "ERROR $*"; exit 1; }
-# Rule 45 (Codex PR332-r2-1): the number checks prove a number's form from jq's text, which only jq 1.7 or later keeps;
-# jq 1.6 has already rounded a number such as 4503599627370496.1 when it parses the page. So the watcher runs only on
-# jq 1.7 or later (Ubuntu 24.04's apt jq is 1.7.1, ADR-0002), checked before any request; on an older jq it stops.
-JQV="$(jq --version 2>/dev/null)" || JQV=""
-[[ "$JQV" =~ ^jq-(1\.([7-9]|[1-9][0-9])|[2-9]|[1-9][0-9]+)(\.[0-9]+)*$ ]] \
-  || die "jq 1.7 or later is required (rule 45: an older jq rounds numbers before they can be checked); found '${JQV:-no jq}'"
+# Rule 45 (Codex PR332-r2-1, PR332-r4-1): the number checks read a number's exact decimal value from jq's text, which
+# only a jq that keeps decimal values gives (jq 1.6, or a 1.7 build without decimal support, rounds a number such as
+# 4503599627370496.1 when it parses the page). So the property itself is probed at start, before any request: jq must
+# print that number back unchanged, or the watcher stops. No version string is trusted. (Ubuntu 24.04's apt jq 1.7.1,
+# ADR-0002, keeps it.)
+JQP="$(printf '%s' '4503599627370496.1' | jq -r tostring 2>/dev/null)" || JQP=""
+[[ "$JQP" == "4503599627370496.1" ]] \
+  || die "this jq rounds numbers (rule 45: a jq that keeps decimal values, such as Ubuntu 24.04's jq 1.7.1, is required); 4503599627370496.1 came back as '${JQP:-nothing}'"
 chain_safe() {  # <path> -> 0 only when no component of the path can be replaced by another uid; else CHAIN_WHY
   local p="$1" cur="" c parts i
   [[ "$p" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || { CHAIN_WHY="the path is not a plain absolute path"; return 1; }
@@ -311,7 +313,7 @@ FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, n
 # while 4503599627370496.1 prints its fraction. So the test is: jq's text is plain digits (no leading zero, at most 16)
 # and, for ids, the value is 1..2^53-1. Forms that are integers but print otherwise (1.000, 100E1, 1E+1) are refused;
 # that fails closed, and GitHub sends none of them. The bytes are never the test, and neither is a double check
-# (`. == floor` passes 4503599627370496.1). This needs jq 1.7 or later, which the watcher checks at start (PR332-r2-1).
+# (`. == floor` passes 4503599627370496.1). This needs a jq that keeps decimal values, which the watcher probes at start (PR332-r4-1).
 # (hb_newest's total_count is a DEVOS-280 follow-up.)
 RUN_DEF='def safe_id: type == "number" and (tostring | test("^[1-9][0-9]{0,15}$")) and . <= 9007199254740991;
   def run_ok: type == "object" and (.id | safe_id)
