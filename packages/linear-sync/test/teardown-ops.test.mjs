@@ -118,6 +118,31 @@ test("DEVOS-284: only when Linear refuses the archive (GraphQL error or success 
     else await p.remove(row);
     assert.deepEqual(L.writes, [["archive", "lp1", true]], "no trash");
   }
+  // Codex PR329-r3: the lookup after a refusal proves the project archived or gone, then the lock transaction itself
+  // fails (it expired during the lookup's retries, or its commit failed). The purge still counts as removed, with no
+  // trash. If the lookup found the project present and Linear then confirms the trash, that is the same proof (removed).
+  for (const [change, resolves, writes] of [[(P) => { P.archivedAt = "2026-12-04T00:00:00Z"; }, true, ["archive"]], [(_P, L) => { L.project = null; }, true, ["archive"]], [() => {}, true, ["archive", "trash"]]]) {
+    const db = fakeDb(); const L = fakeApi(db);
+    const tx0 = db.$transaction;
+    db.$transaction = async (fn, opts) => { await tx0(fn, opts); throw Object.assign(new Error("Transaction already closed: the timeout for this transaction was 120000 ms"), { code: "P2028" }); };
+    L.api.archiveProject = async (id) => { L.writes.push(["archive", id, db.inTx]); change(L.project, L); throw new LinearError("graphql", "x", undefined, undefined, "graphql-invalid-input", true); };
+    const [p] = linearTeardownOps(db, L.api, PID, makeError);
+    assert.equal(resolves, true);
+    await p.remove(row);
+    assert.deepEqual(L.writes, writes.map((w) => [w, "lp1", true]));
+  }
+  // Present, but the trash is not confirmed (the trash call fails) and the transaction fails too: still a stop, named
+  // for the trash, and never "removed".
+  {
+    const db = fakeDb(); const L = fakeApi(db);
+    const tx0 = db.$transaction;
+    db.$transaction = async (fn, opts) => { await tx0(fn, opts); throw Object.assign(new Error("Transaction already closed"), { code: "P2028" }); };
+    L.api.archiveProject = async (id) => { L.writes.push(["archive", id, db.inTx]); throw new LinearError("graphql", "x", undefined, undefined, "graphql-invalid-input", true); };
+    L.api.trashProject = async (id) => { L.writes.push(["trash", id, db.inTx]); throw new LinearError("bad-response", "Linear did not confirm project trash"); };
+    const [p] = linearTeardownOps(db, L.api, PID, makeError);
+    await assert.rejects(p.remove(row), (e) => e.code === "bad-response" && /^linear project trash: /.test(e.message));
+    assert.deepEqual(L.writes, [["archive", "lp1", true], ["trash", "lp1", true]]);
+  }
   // Codex PR328-r3: the trash runs in the archive's lock transaction, after its own guard. If the lock is lost after
   // the refusal, the trash is never sent and the stop is busy (retryable), naming the trash stage.
   {

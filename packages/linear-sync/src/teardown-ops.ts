@@ -131,6 +131,10 @@ export function linearTeardownOps(db: PrismaLike, api: LinearTeardownApi, projec
       // no longer has the write margin after the archive, the guard answers busy (retryable) and nothing is trashed; the
       // re-run reads the project again and starts from the archive.
       let stage = "project archive";
+      // Codex PR329-r3: once the lookup after a refusal proves the project archived or gone (or Linear confirms the
+      // trash), the purge is done. A later failure of the lock transaction itself (it expired while the
+      // lookup's read retries ran, or its commit failed) cannot undo that, so it never turns the result into a stop.
+      let removed = false;
       try {
         await withSyncLock(db, projectId, async (guard) => {
           await guard();
@@ -143,15 +147,20 @@ export function linearTeardownOps(db: PrismaLike, api: LinearTeardownApi, projec
           // removed (never written again, contract item 3); a project no longer marked as ours is never trashed.
           stage = "project lookup";
           const p = await api.projectState(item.externalId);
-          if (!p || p.archivedAt) return;
+          if (!p || p.archivedAt) { removed = true; return; }
           if (item.name !== projectId || readMarker(p.description, "project") !== projectId) {
             throw new LinearError("bad-response", "Linear project is no longer marked as this DevOS project");
           }
           stage = "project trash";
           await guard();
           await api.trashProject(item.externalId);
+          // Pre-review (r4, low): a confirmed trash (`success: true`) is the same proof; Linear reports it archived.
+          removed = true;
         });
-      } catch (e) { throw toProviderError(e, makeError, stage); }
+      } catch (e) {
+        if (removed) return;
+        throw toProviderError(e, makeError, stage);
+      }
     },
   };
   const milestone: LinearResourceOps = {
