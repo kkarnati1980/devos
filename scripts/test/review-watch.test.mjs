@@ -1238,3 +1238,25 @@ test("AT23 (PR324-r1-1, rules 1 and 30): an App-line scan that finds a match and
     assert.deepEqual(M.reqs, [], "no request of any kind");
   } finally { fs.rmSync(shim, { recursive: true, force: true }); }
 });
+
+test("AT23 (PR324-r2, rule 33): no proof by grep -q or by a command embedded in a larger string; a failing heartbeat date posts nothing", async () => {
+  const src = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  assert.deepEqual(src.filter((l) => /grep -[A-Za-z]*q/.test(l)).map((l) => l.trim()),
+    ['if grep -q "another review is running" "$TMP/run.safe"; then'], "the only grep -q holds a review back");
+  // An assignment whose value has text before a command substitution (log() aside) discards that command's status.
+  const emb = src.filter((l) => !/^\s*log\(\)/.test(l) && /\b[A-Za-z_][A-Za-z0-9_]*="(?:[^"$]|\$[A-Za-z_{])+\$\(/.test(l));
+  assert.deepEqual(emb, []);
+  reset(); clear();
+  const control = await tick([]);
+  assert.equal(control.code, 0, control.out);
+  assert.equal(beats().length, 1, "control: the heartbeat is due and posts");
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-date-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v date"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "date"), `#!/bin/sh\ncase "$*" in *"+%FT%TZ"*@*|*@*"+%FT%TZ"*) ${real} "$@"; exit 1;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.match(r.out, /heartbeat: cannot format GitHub's time; not posting/, r.out);
+    assert.equal(beats().length, 0, "no heartbeat from a failed date");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});

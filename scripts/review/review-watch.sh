@@ -308,9 +308,10 @@ rerun_cigate() {  # sha
   local sha="$1" id
   [[ -s "$STATE/$sha.fgred" && ! -e "$STATE/$sha.cigate-rerun" && -s "$VDIR/$sha.json" ]] || return 0
   local v; cap v jq -r .verdict "$VDIR/$sha.json" && [[ "$v" == "PASS" ]] || return 0   # rule 32
-  # A here-string, not a pipe: grep -q exiting early must not fail a pipefail pipeline (pre-review L2).
-  local summ; cap summ jq -r .summary "$VDIR/$sha.json" || return 0   # rule 30 (a1-1a pre-review 4): jq's status is checked
-  grep -q 'FLOOR-GUARD KEEP ' <<<"$summ" || return 0
+  # Rule 33 (Codex PR324-r2-1): the summary is read by cap (jq's status checked) and matched by bash itself, so no
+  # command whose status could be lost (grep -q, a pipe) decides that a Keep exists.
+  local summ; cap summ jq -r .summary "$VDIR/$sha.json" || return 0
+  [[ "$summ" == *'FLOOR-GUARD KEEP '* ]] || return 0
   id="$(cat "$STATE/$sha.fgred")"
   [[ "$id" =~ ^[0-9]{1,20}$ ]] || { log "${sha:0:7}: no ci-gate run to re-run"; [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun"; return 0; }
   # Pre-review L1: a run that is no longer failed (re-run by hand, or in progress) is never POSTed again.
@@ -489,7 +490,10 @@ heartbeat() {
   if [[ "$HB_LAST" != none ]] && (( HB_NOW - HB_LAST < every )); then return 0; fi
   # Codex PR321-r2-1: the published time is GitHub's (HB_NOW, from the same read), never the local clock, so a
   # stepped local clock cannot make a fresh heartbeat claim to be old or from the future.
-  d="alive at $(date -u -d "@$HB_NOW" +%FT%TZ), $count open PRs"
+  # Rule 33 (Codex PR324-r2-2): the time is taken by cap, never embedded in a larger string, so a date that prints a
+  # good-looking time and then fails posts nothing.
+  local ts; cap ts date -u -d "@$HB_NOW" +%FT%TZ && [[ "$ts" =~ $HB_ISO_RE ]] || { log "heartbeat: cannot format GitHub's time; not posting"; return 1; }
+  d="alive at $ts, $count open PRs"
   if [[ -n "$HB_NOTE" ]]; then d="$d, $HB_NOTE"
   else d="$d, $waiting waiting for green CI"; (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"; fi
   [[ "$d" =~ $HB_DESC_RE ]] || { log "heartbeat: description has an unexpected shape; not posting"; return 1; }
@@ -607,6 +611,7 @@ review_one() {  # pr sha contract
   set -e
   elapsed=$(( SECONDS - started ))
   redact < "$TMP/run.log" > "$TMP/run.safe"
+  # Rule 33: the only grep -q left; a match only holds the review back (fail safe), it never authorises an action.
   if grep -q "another review is running" "$TMP/run.safe"; then
     log "PR #$pr: runner busy (manual review in progress); retry next tick"
     set_status "$sha" pending "Codex review queued (runner busy)" || true
