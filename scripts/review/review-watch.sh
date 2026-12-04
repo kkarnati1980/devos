@@ -255,7 +255,10 @@ FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, n
 # conclusions (null before). ci_green also needs workflow_id and path to group and match runs; workflow_id is a positive
 # integer. Rule 42 (design note after Codex PR330-r5-1): the latest run of a workflow is the one with the highest id
 # (GitHub allocates run ids in increasing order, and a re-run keeps its id), so order comes from an integer the list
-# already proves, never from a formatted string. created_at is not read, so it is not checked.
+# already proves, never from a formatted string. created_at is not read, so it is not checked. Rule 43 (design note
+# after Codex PR331-r4-1): a run answer is about the SHA asked for: every listed run's head_sha equals that SHA, so the
+# query filter is proved, never trusted. Identity is part of completeness: what a decision is about is checked like
+# what it reads.
 RUN_DEF='def run_ok: type == "object" and (.id | type) == "number" and (.id | . == floor and . > 0)
     and (.status | type) == "string"
     and (.status | IN("requested", "queued", "pending", "waiting", "in_progress", "completed"))
@@ -264,7 +267,8 @@ RUN_DEF='def run_ok: type == "object" and (.id | type) == "number" and (.id | . 
             "timed_out", "action_required", "stale", "startup_failure")))
          or (.status != "completed" and .conclusion == null));
   def list_run_ok: run_ok and (.workflow_id | type) == "number" and (.workflow_id | . == floor and . > 0)
-    and (.path | type) == "string" and (.path | length) > 0 and (.path | test("[[:cntrl:]]") | not);'
+    and (.path | type) == "string" and (.path | length) > 0 and (.path | test("[[:cntrl:]]") | not)
+    and .head_sha == $sha;'
 CG_WF=".github/workflows/ci-gate.yml"
 ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token lacks Actions: Read);
               # 4 reviewable: every red run is floor-guard or ci-gate with conclusion failure, floor-guard among them
@@ -276,7 +280,7 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
   # a missing id, workflow_id, path, status or conclusion makes the whole list unreadable (3), so no
   # grouping, match or "no failed ci-gate run" is ever drawn from a partial answer. PR331-r1-2: run ids are unique in
   # the list; two snapshots of one run (pages read while it was re-run) make it ambiguous, so it is unreadable too.
-  jq -e "$RUN_DEF"' all(.[]; list_run_ok) and (map(.id) | unique | length) == length' <<<"$runs" >/dev/null || { log "${1:0:7}: the workflow-run list is not a complete answer"; return 3; }
+  jq -e --arg sha "$1" "$RUN_DEF"' all(.[]; list_run_ok) and (map(.id) | unique | length) == length' <<<"$runs" >/dev/null || { log "${1:0:7}: the workflow-run list is not a complete answer"; return 3; }
   if jq -e '[group_by(.workflow_id)[] | max_by(.id)] as $latest
          | ($latest | length) > 0 and all($latest[]; .status == "completed"
            and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))' \
