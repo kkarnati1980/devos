@@ -226,6 +226,20 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "503": { $ref: "#/components/responses/Unavailable" }
+  /projects:
+    get:
+      operationId: listProjects
+      summary: "DEVOS-278 (M1.3-c): the dashboard home's project list, in slug order, keyset-paged (read-only)"
+      x-devos-access: session
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+        - { name: after, in: query, required: false, schema: { type: string, pattern: "^[a-z0-9-]{2,40}$" } }
+      responses:
+        "200": { description: "`{ projects: [{ slug, name, stage, updatedAt, pausedAt, archivedAt }], next: null | slug }`; pass `next` as `after` for the next page" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { description: "`project-list-not-configured` or `project-list-store-failed`" }
   /projects/{id}/settings:
     put:
       operationId: updateProjectSettings
