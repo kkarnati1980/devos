@@ -192,7 +192,8 @@ envf_ok() {
   [[ "$m" =~ ^([0-9]+)\ ([0-7]{3,4})$ && "${BASH_REMATCH[1]}" == "$(id -u)" ]] || { CHAIN_WHY="it is not owned by $(id -un)"; return 1; }
   # Codex PR322-r3-1: the file holds the personal token, so the Secrets section's mode 600 is required: no group or
   # other bit at all (read included), not only no write bit.
-  (( (8#${BASH_REMATCH[2]} & 8#077) == 0 )) || { CHAIN_WHY="its mode must be 600 (no group or other access)"; return 1; }
+  # a1-1 pre-review N2: exactly 600, as for the App key.
+  [[ "${BASH_REMATCH[2]}" == 600 ]] || { CHAIN_WHY="its mode must be 600 (no group or other access)"; return 1; }
   chain_safe "$ENVF"
 }
 envf_ok || die "cannot read $ENVF; no status posted this tick (not trusted: $CHAIN_WHY)"
@@ -402,6 +403,16 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
   # Rule 18 (a1 pre-review L1): the key's path is chain-checked before its first use (the openssl proof below), not only
   # in reviewer_isolated's table, so no other uid can swap it between these checks and the read.
   chain_safe "$APP_KEY" || { APP_WHY="the reviewer could replace $APP_KEY: $CHAIN_WHY"; return 1; }
+  # Rule 28 (Codex PR322-r4-1; a1-1 pre-review L1: before the key is used): the values above are read through envval, which drops every
+  # CR, and a command
+  # substitution drops NUL bytes, so "1<CR>2" would pass as 12. The raw snapshot is therefore checked too: it holds no
+  # NUL byte, and every App line, byte for byte, is one whole-line pattern of its name (one optional CR at the very end,
+  # for a CRLF file). A value is valid only if its raw bytes are.
+  local all nonul badl
+  all="$(wc -c < "$ENVS")" && nonul="$(LC_ALL=C tr -d '\000' < "$ENVS" | wc -c)" || { APP_WHY="cannot read the App lines"; return 1; }
+  [[ "$all" == "$nonul" ]] || { APP_WHY="the env file holds a NUL byte"; return 1; }
+  badl="$(LC_ALL=C grep -a 'GITHUB_APP_' "$ENVS" | LC_ALL=C grep -a -c -v -E $'^(GITHUB_APP_ID=[1-9][0-9]{0,11}|GITHUB_APP_KEY=/[A-Za-z0-9._/-]+|GITHUB_APP_INSTALLATION_ID=([1-9][0-9]{0,15})?)\r?$' || true)"
+  [[ "$badl" == 0 ]] || { APP_WHY="an App line in the env file has a malformed value (a stray control character?)"; return 1; }
   # Rule 13 (design note after Codex PR308-r2-1, PR309-r1-1, r3-1): the key is proved by doing the one operation
   # the App needs, never by its type or format. It must sign a fixed message with RSASSA-PKCS1-v1_5 and SHA-256
   # (RS256), and that signature must verify with the key's own public half, so an empty, malformed, EC, Ed25519 or
@@ -416,15 +427,6 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
   fi
   rm -rf -- "$kp"
   [[ -z "$APP_INST" || "$APP_INST" =~ ^[1-9][0-9]{0,15}$ ]] || { APP_WHY="GITHUB_APP_INSTALLATION_ID is not a number"; return 1; }
-  # Rule 28 (Codex PR322-r4-1): the values above were read through envval, which drops every CR, and a command
-  # substitution drops NUL bytes, so "1<CR>2" would pass as 12. The raw snapshot is therefore checked too: it holds no
-  # NUL byte, and every App line, byte for byte, is one whole-line pattern of its name (one optional CR at the very end,
-  # for a CRLF file). A value is valid only if its raw bytes are.
-  local all nonul badl
-  all="$(wc -c < "$ENVS")" && nonul="$(LC_ALL=C tr -d '\000' < "$ENVS" | wc -c)" || { APP_WHY="cannot read the App lines"; return 1; }
-  [[ "$all" == "$nonul" ]] || { APP_WHY="the env file holds a NUL byte"; return 1; }
-  badl="$(LC_ALL=C grep -a 'GITHUB_APP_' "$ENVS" | LC_ALL=C grep -a -c -v -E $'^(GITHUB_APP_ID=[1-9][0-9]{0,11}|GITHUB_APP_KEY=/[A-Za-z0-9._/-]+|GITHUB_APP_INSTALLATION_ID=([1-9][0-9]{0,15})?)\r?$' || true)"
-  [[ "$badl" == 0 ]] || { APP_WHY="an App line in the env file has a malformed value (a stray control character?)"; return 1; }
 }
 
 waiting=0           # PRs whose CI is not green yet (heartbeat)
