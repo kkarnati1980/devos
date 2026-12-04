@@ -22,6 +22,7 @@ COPY packages/sandbox/package.json packages/sandbox/
 COPY packages/linear-sync/package.json packages/linear-sync/
 COPY packages/policy/package.json packages/policy/
 COPY packages/provision/package.json packages/provision/
+COPY packages/review/package.json packages/review/
 COPY packages/run-engine/package.json packages/run-engine/
 COPY packages/shared/package.json packages/shared/
 COPY packages/teardown/package.json packages/teardown/
