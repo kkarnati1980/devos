@@ -273,6 +273,23 @@ gh_all() {
 }
 
 FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, never by workflow name
+# Rule 41 (design note after Codex PR330-r3): one definition of a complete workflow-run answer, used by every read of
+# a run (the list in ci_green and the single run in rerun_cigate). Every field a decision uses is present, key
+# included, in its documented form: an integer id, a status from GitHub's list and, once completed, one of its
+# conclusions (null before). ci_green also needs workflow_id, created_at and path to group and match runs.
+# PR330-r4-2: "documented form" is the form a decision relies on: created_at is compared as a string by max_by, so it
+# must be GitHub's ISO 8601 UTC form (then string order is time order); workflow_id is a positive integer.
+RUN_DEF='def run_ok: type == "object" and (.id | type) == "number" and (.id | . == floor and . > 0)
+    and (.status | type) == "string"
+    and (.status | IN("requested", "queued", "pending", "waiting", "in_progress", "completed"))
+    and has("conclusion")
+    and ((.status == "completed" and (.conclusion | IN("success", "failure", "neutral", "cancelled", "skipped",
+            "timed_out", "action_required", "stale", "startup_failure")))
+         or (.status != "completed" and .conclusion == null));
+  def list_run_ok: run_ok and (.workflow_id | type) == "number" and (.workflow_id | . == floor and . > 0)
+    and (.created_at | type) == "string" and (.created_at | length) == 20
+    and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+    and (.path | type) == "string" and (.path | length) > 0 and (.path | test("[[:cntrl:]]") | not);'
 CG_WF=".github/workflows/ci-gate.yml"
 ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token lacks Actions: Read);
               # 4 reviewable: every red run is floor-guard or ci-gate with conclusion failure, floor-guard among them
@@ -280,6 +297,10 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
   # must have completed with success/skipped/neutral, and there must be at least one.
   local runs
   runs="$(gh_all "/repos/$REPO/actions/runs?head_sha=$1" workflow_runs)" || return 3
+  # Rule 41 (Codex PR330-r3-2): the list decides only when every run in it is a complete answer (RUN_DEF). One run with
+  # a missing id, workflow_id, created_at, path, status or conclusion makes the whole list unreadable (3), so no
+  # grouping, match or "no failed ci-gate run" is ever drawn from a partial answer.
+  jq -e "$RUN_DEF"' all(.[]; list_run_ok)' <<<"$runs" >/dev/null || { log "${1:0:7}: the workflow-run list is not a complete answer"; return 3; }
   if jq -e '[group_by(.workflow_id)[] | max_by(.created_at)] as $latest
          | ($latest | length) > 0 and all($latest[]; .status == "completed"
            and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))' \
@@ -294,9 +315,13 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
     # The failed ci-gate run to re-run after a PASS with Keeps (none when ci-gate is not red).
     # Rule 34 (PR324-r4 sweep): ci_green runs under `set +e`, so the id is taken by cap (jq's own first(), no pipe) and
     # its write is checked; a failure is an unreadable head (3), never a head with no ci-gate run to re-run.
+    # Rule 41 (Codex PR330-r3-2): no `// empty`. "No failed ci-gate run" is an empty match list, and a matched run
+    # without an integer id is an error (3), so a partial answer can never read as "none".
     local cg
-    cap cg jq -r --arg cg "$CG_WF" 'first([group_by(.workflow_id)[] | max_by(.created_at)][]
-         | select(.path == $cg and .conclusion == "failure") | .id) // empty' <<<"$runs" || return 3
+    cap cg jq -r --arg cg "$CG_WF" '[[group_by(.workflow_id)[] | max_by(.created_at)][]
+         | select(.path == $cg and .conclusion == "failure")]
+         | if length == 0 then "" elif (.[0].id | type) == "number" and (.[0].id | . == floor and . > 0)
+           then (.[0].id | tostring) else error("ci-gate run without an id") end' <<<"$runs" || return 3
     printf '%s' "$cg" > "$TMP/cigate.$1" || return 3
     return 4
   fi
@@ -336,10 +361,10 @@ rerun_cigate() {  # sha
   # any other answer is read again next tick, never taken as "not failed".
   local rj
   cap rj gh_api GET "/repos/$REPO/actions/runs/$id" || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
-  cap info jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].status | type) == "string"
-      and (.[0].status | test("^[a-z_]+$")) and (.[0].run_attempt | type) == "number"
-      and (.[0].run_attempt | . == floor) and (.[0] | has("conclusion"))
-      and ((.[0].conclusion | type) == "string" or (.[0].conclusion == null and .[0].status != "completed"))
+  # Codex PR330-r2-1: status and conclusion must be documented GitHub values; a completed run has a conclusion.
+  # Rule 41: the same RUN_DEF as ci_green, plus run_attempt, and the run must be the one asked for.
+  cap info jq -r -s --arg id "$id" "$RUN_DEF"' if length == 1 and (.[0] | run_ok) and (.[0].id | tostring) == $id
+      and (.[0].run_attempt | type) == "number" and (.[0].run_attempt | . == floor)
     then .[0] | "\(.status) \(.conclusion) \(.run_attempt)" else "bad" end' <<<"$rj" \
     || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
   conc="${info% *}"; att="${info##* }"
@@ -356,6 +381,13 @@ rerun_cigate() {  # sha
       [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun" || log "${sha:0:7}: cannot mark the re-run done"
       return 0
     fi
+  fi
+  # Codex PR330-r4-1 (rule 41): only a final answer is a conclusion. A run that is not completed at the attempt we
+  # know of proves neither a landed re-run (that needs a higher run_attempt, above) nor "not failed", so it is read
+  # again next tick and never marked done.
+  if [[ "$conc" != completed\ * ]]; then
+    log "${sha:0:7}: ci-gate run $id is '$conc' (not finished); read again next tick"
+    return 0
   fi
   if [[ "$conc" != "completed failure" ]]; then
     log "${sha:0:7}: ci-gate run $id is '$conc', not failed; no re-run needed"
@@ -436,8 +468,13 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
   cs="$(gh_all "/repos/$REPO/issues/$pr/comments?per_page=100" '')" || return 2
   # Codex PR52-r5: gh_all stops at 30 pages; a list that reached the cap may be truncated, so it proves nothing.
   local nc rc=0; cap nc jq 'length' <<<"$cs" && [[ "$nc" =~ ^[0-9]+$ ]] && (( nc < 3000 )) || return 2   # rule 32
+  # Rule 41 (PR330-r3 sweep): "not on the PR" is drawn only from a complete list. Every comment must carry a string
+  # body and a user that is null (a deleted account) or has a string login; any other entry proves nothing (2), so a
+  # partial answer can never lead to a second verdict comment.
+  jq -e 'all(.[]; type == "object" and (.body | type) == "string" and has("user")
+      and (.user == null or ((.user | type) == "object" and (.user.login | type) == "string")))' <<<"$cs" >/dev/null || return 2
   jq -e --arg h "$head" --arg c "- **Commit:** \`$sha\`" --arg bot "${REVIEW_BOT_LOGIN:-kkarnati1980}" \
-    'any(.[]; ((.user.login // "") == $bot) and ((.body // "") | startswith($h) and contains($c)))' <<<"$cs" >/dev/null || rc=$?
+    'any(.[]; .user != null and .user.login == $bot and (.body | startswith($h) and contains($c)))' <<<"$cs" >/dev/null || rc=$?
   # Rule 34: jq -e is 1 only for "not found"; any other failure proves nothing, so no comment is POSTed this tick.
   case "$rc" in 0) return 0 ;; 1) return 1 ;; *) return 2 ;; esac
 }
@@ -500,10 +537,25 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   # Codex PR330-r1-3 (SC2318): out and sout are set after sha, never in the same `local`.
   local sha="$1" label="$2" contract="$3" v summ nf out sout
   out="$TMP/msg.$sha"; sout="$TMP/state.$sha"
+  # Rule 41 (PR330-r3 sweep; Codex PR330-r4-3): a stored verdict is published only when every value the message uses
+  # passes the value checks of the runner's own schema check (M0.3 review-commit.sh): a verdict of exactly PASS or CHANGES_REQUESTED, a non-blank summary, and
+  # findings whose severity is high, medium or low, whose file, evidence and consequence are non-blank strings and
+  # whose line is an integer from 0; a PASS has no high or medium finding and a CHANGES_REQUESTED has at least one.
+  # Anything else is never published (as CHANGES_REQUESTED or otherwise); it waits, with a journal line. The key set
+  # and the sha field are not checked again: the message uses neither, and only the runner writes the file.
+  jq -e -s 'def nonblank: type == "string" and test("[^[:space:]]");
+    length == 1 and (.[0] | type == "object" and (.verdict | IN("PASS", "CHANGES_REQUESTED"))
+      and (.summary | nonblank) and (.findings | type) == "array"
+      and all(.findings[]; type == "object" and (.severity | IN("high", "medium", "low")) and (.file | nonblank)
+        and (.evidence | nonblank) and (.consequence | nonblank)
+        and (.line | type) == "number" and (.line | . == floor and . >= 0))
+      # No `as` binding inside the `and` chain: jq 1.6 (CI) and 1.7 parse its precedence differently.
+      and ((.verdict == "PASS" and all(.findings[]; .severity == "low"))
+           or (.verdict == "CHANGES_REQUESTED" and any(.findings[]; .severity == "high" or .severity == "medium"))))' "$VDIR/$sha.json" >/dev/null \
+    || { log "${sha:0:7}: the stored verdict is not complete; not published"; return 1; }
   cap v jq -r .verdict "$VDIR/$sha.json" || { log "${sha:0:7}: cannot read the stored verdict"; return 1; }
   cap summ jq -r .summary "$VDIR/$sha.json" || { log "${sha:0:7}: cannot read the stored summary"; return 1; }
-  # Rule 32: an unreadable count prints the table anyway, so a read error never hides findings (a1-1a pre-review 3).
-  cap nf jq '.findings | length' "$VDIR/$sha.json" && [[ "$nf" =~ ^[0-9]+$ ]] || nf=1
+  cap nf jq '.findings | length' "$VDIR/$sha.json" && [[ "$nf" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: cannot count the findings"; return 1; }
   {
     printf '### Codex review %s — **%s**\n\n' "$label" "$v" \
       && printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$summ" \
@@ -530,6 +582,16 @@ cands=()            # DEVOS-116: green, unreviewed heads: "<first-green epoch> <
 declare -A tried=() # SHAs whose publication was attempted this tick
 declare -A heads=() # DEVOS-172: head SHAs of open, trusted PRs this tick
 prs="$(gh_all "/repos/$REPO/pulls?state=open" '')" || die "cannot list PRs"
+# Rule 41: the PR list decides only when every PR in it carries, key included, each field the loop reads: an integer
+# number, a head with a string sha and a repo key (null for a deleted fork), a user key, a boolean draft and a body that
+# is a string or null; a repo and a user are null or carry their name. A PR without its body would otherwise read as
+# "no Review-Contract line" and get a comment, and one without its repo name would be marked external for good.
+jq -e 'all(.[]; type == "object" and (.number | type) == "number" and (.number | . == floor and . > 0)
+    and (.head | type) == "object" and (.head.sha | type) == "string" and (.head | has("repo"))
+    and (.head.repo == null or ((.head.repo | type) == "object" and (.head.repo.full_name | type) == "string"))
+    and has("user") and (.user == null or ((.user | type) == "object" and (.user.login | type) == "string"))
+    and (.draft | type) == "boolean" and has("body") and ((.body | type) == "string" or .body == null))' <<<"$prs" >/dev/null \
+  || die "the PR list is not a complete answer"
 count="$(jq 'length' <<<"$prs")"
 # Heartbeat, rule 23 (a0b-3) with rule 24 (a0b-4, DEVOS-283): stateless, on GitHub's clock. No heartbeat file is read or written
 # (heartbeat.state and v1.6.0's heartbeat.last are ignored). Each tick reads main's combined status with a read whose
@@ -637,7 +699,10 @@ for i in $(seq 0 $((count - 1))); do
   pr="$(jq -r ".[$i].number" <<<"$prs")"
   sha="$(jq -r ".[$i].head.sha" <<<"$prs")"
   draft="$(jq -r ".[$i].draft" <<<"$prs")"
-  contract="$(jq -r ".[$i].body // \"\"" <<<"$prs" | sed -n 's/^[[:space:]]*Review-Contract:[[:space:]]*\(docs\/[A-Za-z0-9._/-]*\.md\)[[:space:]]*$/\1/p' | head -n1)"
+  # Rule 41 (pre-push review 4): the body is read by cap, so a jq failure stops here instead of reading as "no line".
+  # A null body (validated above) is a PR with no description, which really has no Review-Contract line.
+  cap prbody jq -r ".[$i].body // \"\"" <<<"$prs" || die "cannot read PR #$pr's body"
+  contract="$(printf '%s\n' "$prbody" | sed -n 's/^[[:space:]]*Review-Contract:[[:space:]]*\(docs\/[A-Za-z0-9._/-]*\.md\)[[:space:]]*$/\1/p' | head -n1)"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { log "PR #$pr: bad head sha"; continue; }
   # DEVOS-115: never review, publish or drain for a PR from a fork or an author not on REVIEW_AUTHORS.
   if ! jq -c ".[$i]" <<<"$prs" | trusted_pr; then
@@ -662,7 +727,12 @@ for i in $(seq 0 $((count - 1))); do
   if [[ -s "$VDIR/$sha.json" ]]; then
     tried[$sha]=1
     if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; continue; fi
-    label="$(cat "$STATE/$sha.label" 2>/dev/null || echo "PR${pr}-manual")"
+    # Rule 41 (Codex PR330-r3-1, as the drain does under rule 36): a recorded label that exists is read, or the
+    # publication is deferred; only a label that was never recorded (a manual run) is PR<n>-manual.
+    label="PR${pr}-manual"
+    if [[ -e "$STATE/$sha.label" ]]; then
+      cap label cat -- "$STATE/$sha.label" && [[ -n "$label" ]] || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick"; continue; }
+    fi
     # Codex PR326-r3-2: the contract recorded at review time (before the runner ran) is the one the verdict names;
     # the PR body's current line is used, and recorded, only when no review record exists (a manual run).
     local_contract=""
@@ -688,7 +758,7 @@ for i in $(seq 0 $((count - 1))); do
     continue
   fi
   set +e; ci_green "$sha"; ci=$?; set -e
-  if [[ $ci -eq 3 ]]; then log "PR #$pr ${sha:0:7}: cannot read workflow runs - the token needs 'Actions: Read'"; unreadable=$((unreadable + 1)); continue; fi
+  if [[ $ci -eq 3 ]]; then log "PR #$pr ${sha:0:7}: cannot read workflow runs (the token needs 'Actions: Read', or the answer was incomplete)"; unreadable=$((unreadable + 1)); continue; fi
   # Pre-review L1: a head that is green (or red for another reason) carries no stale floor-guard marker.
   if [[ $ci -ne 4 && $ci -ne 3 && $DRY -eq 0 ]]; then rm -f "$STATE/$sha.fgred"; fi
   if [[ $ci -eq 4 ]]; then
@@ -700,13 +770,19 @@ for i in $(seq 0 $((count - 1))); do
 
   # DEVOS-172: a head whose review could not run waits for its back-off. A value further ahead than the cap
   # (clock stepped back, or a bad file) never blocks it for longer than the cap.
-  retry_at="$(cat "$STATE/$sha.retry_at" 2>/dev/null || true)"
+  # Rule 41: a back-off record that exists is read, or the head waits a tick; an unreadable one never means "no back-off".
+  retry_at=""
+  if [[ -e "$STATE/$sha.retry_at" ]]; then
+    cap retry_at cat -- "$STATE/$sha.retry_at" || { log "PR #$pr ${sha:0:7}: cannot read its retry time; retry next tick"; continue; }
+  fi
   if [[ "$retry_at" =~ ^[0-9]{1,12}$ ]] && (( retry_at > tick_now && retry_at <= tick_now + REVIEW_RETRY_CAP )); then
     log "PR #$pr ${sha:0:7}: review could not run earlier; retry after $(date -u -d "@$retry_at" +%FT%TZ)"
     continue
   fi
   # DEVOS-116: green and unreviewed. Remember when this SHA was first seen green (kept across ticks), and
   # review the longest-waiting candidate after the loop, not the first one GitHub happens to list.
+  # Rule 41: the only fallback left on a record read. <sha>.green only orders candidates (oldest first); it never
+  # decides whether, how or as what a head is reviewed or published, so an unreadable one just means "first seen now".
   since="$(cat "$STATE/$sha.green" 2>/dev/null || true)"
   # A missing, malformed or future value (clock stepped back) is replaced by this tick's time.
   if [[ ! "$since" =~ ^[0-9]{1,12}$ ]] || (( since > tick_now )); then
@@ -759,7 +835,13 @@ review_one() {  # pr sha contract
   local ok=0 fails=0 wait
   [[ $rc -eq 0 || $rc -eq 2 ]] && [[ -s "$VDIR/$sha.json" ]] && ok=1
   if (( ! ok )); then
-    fails="$(cat "$STATE/$sha.fails" 2>/dev/null || true)"; [[ "$fails" =~ ^[0-9]{1,3}$ ]] || fails=0
+    # Rule 41: a failure count that exists but cannot be read counts as spent (final), never as 0, so it can never
+    # buy another paid review; a count that was never written is 0.
+    fails=0
+    if [[ -e "$STATE/$sha.fails" ]]; then
+      cap fails cat -- "$STATE/$sha.fails" && [[ "$fails" =~ ^[0-9]{1,3}$ ]] || { log "PR #$pr ${sha:0:7}: cannot read its failure count; counted as final"; fails=$REVIEW_RETRY_MAX; }
+    fi
+    fails=$((10#$fails))
     fails=$((fails + 1))
     if (( fails < REVIEW_RETRY_MAX && elapsed < REVIEW_RETRY_FAST )); then
       # DEVOS-172: not final yet. No comment, no .pr/.label (the round number is kept for the retry): the records
@@ -825,8 +907,15 @@ for f in "$STATE"/*.pr; do
   [[ "$pr" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: pending publication has no PR number; skipped"; continue; }
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
   if [[ ! -s "$STATE/$sha.msg" ]]; then
-    label=""; cap label cat -- "$STATE/$sha.label" && [[ -n "$label" ]] || label="PR${pr}-manual"
-    contract=""; cap contract cat -- "$STATE/$sha.contract" && [[ -n "$contract" ]] || contract=unknown
+    # Codex PR330-r2-2 (rule 40 b, as the head loop does): a record that exists is read, or the publication is deferred;
+    # only a record that does not exist (a manual run) takes the fallback. A failed read never becomes "manual"/"unknown".
+    label="PR${pr}-manual"; contract=unknown
+    if [[ -e "$STATE/$sha.label" ]]; then
+      cap label cat -- "$STATE/$sha.label" && [[ -n "$label" ]] || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick"; continue; }
+    fi
+    if [[ -e "$STATE/$sha.contract" ]]; then
+      cap contract cat -- "$STATE/$sha.contract" && [[ -n "$contract" ]] || { log "PR #$pr ${sha:0:7}: cannot read its recorded contract; retry next tick"; continue; }
+    fi
     verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
   fi
   if finish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed (no longer the PR head)"; fi
