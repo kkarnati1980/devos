@@ -1370,6 +1370,58 @@ test("AT23 (Codex PR339-r3-2, rule 52): a FIFO at a label record never blocks th
   assert.ok(!M.comments.some((c) => String(c.body ?? c).includes(sha)), "no comment");
 });
 
+test("AT23 (Codex PR339-r4-1, rule 52): a FIFO at a green-since record is replaced, never opened; the tick ends", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const sha = "d1".repeat(20);
+  M.prs = [{ number: 170, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  execFileSync("mkfifo", [path.join(dir, "watch", `${sha}.green`)]);
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  const st = fs.lstatSync(path.join(dir, "watch", `${sha}.green`));
+  assert.ok(st.isFile(), "replaced by a regular record");
+  assert.match(fs.readFileSync(path.join(dir, "watch", `${sha}.green`), "utf8"), /^[1-9][0-9]*\n$/);
+});
+
+test("AT23 (Codex PR339-r4-2, rule 52): a FIFO at a failed-attempt count makes the attempt final and the final report is published", async () => {
+  reset(); clear();
+  M.green = true;
+  const sha = "d2".repeat(20);
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  M.prs = [{ number: 171, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const failing = path.join(dir, "runner-fail171.sh");
+  fs.writeFileSync(failing, `#!/usr/bin/env bash\necho 'ERROR: Quota exceeded.'\nexit 1\n`, { mode: 0o755 });
+  execFileSync("mkfifo", [path.join(dir, "watch", `${sha}.fails`)]);
+  const r = await tick([], { REVIEW_RUNNER: failing });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /cannot read its failed-attempt count; this attempt is final/, r.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "error").length, 1, "the error status is published once");
+  assert.ok(fs.lstatSync(path.join(dir, "watch", `${sha}.fails`)).isFile(), "the count is rewritten as a regular record");
+});
+
+test("AT23 (Codex PR339-r4-3, rule 52): a FIFO at a drain PR record is skipped; other pending SHAs still publish", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const bad = "d3".repeat(20), good = "d4".repeat(20);
+  M.prs = [];
+  for (const sha of [bad, good]) fs.writeFileSync(path.join(dir, "verdicts", `${sha}.json`), JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] }));
+  execFileSync("mkfifo", [path.join(dir, "watch", `${bad}.pr`)]);
+  fs.writeFileSync(path.join(dir, "watch", `${good}.pr`), "173\n");
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /cannot read its PR number; retry next tick/, r.out);
+  assert.equal(M.statuses.filter((x) => x.sha === good && x.context === "codex-review").length, 1, "the other SHA publishes");
+  assert.ok(!M.statuses.some((x) => x.sha === bad), "nothing for the FIFO's SHA");
+});
+
+test("AT23 (PR339-r4, rule 52): every write of a line record goes through rec_write", () => {
+  const code = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  assert.doesNotMatch(code, />\s*"\$STATE\/\$sha\.(state|label|retry_at|green|fails|pr|msg)"/, "no direct redirect onto a record");
+});
+
 test("AT23 (PR339-r2-1, rule 52): every existence test of a line record also sees a dangling symlink", () => {
   const code = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
   assert.doesNotMatch(code, /-e "\$STATE\/\$sha\.(label|retry_at|green|fails)"/, "line records are tested with rec_exists");

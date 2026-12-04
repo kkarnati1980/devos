@@ -127,6 +127,15 @@ rec_line() {  # <var> <file>
 rec_exists() { [[ -e "$1" || -L "$1" ]]; }
 # Rule 52 (PR339-r2-2): a numeric record is decimal with no leading zero (bash arithmetic reads 08 as bad octal and
 # aborts the tick); one with a leading zero is malformed and handled as the caller's malformed case.
+# Rule 52 addendum 4 (PR339-r4): every write of a line record goes through rec_write. It writes a staged file in
+# $STATE and renames it onto the record's name, so the old entry (a FIFO, a symlink, a partial file) is replaced
+# without ever being opened; a write never blocks the tick. Returns non-zero when the record could not be written.
+rec_write() {  # <file> <value>
+  local __t
+  __t="$(mktemp -- "$STATE/.rec.XXXXXX")" || return 1
+  if printf '%s\n' "$2" > "$__t" && mv -f -T -- "$__t" "$1"; then return 0; fi
+  rm -f -- "$__t"; return 1
+}
 # Rule 52 (PR339-r3-1): the one check of a status record, used by publish and before any rebuild: read whole by
 # rec_line and in the form verdict_msg and review_one write. Sets STATE_ST and STATE_DESC on success.
 state_ok() {  # sha
@@ -689,7 +698,7 @@ for i in $(seq 0 $((count - 1))); do
       rec_line label "$STATE/$sha.label" || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick (remove ${sha}.label to publish as PR${pr}-manual)"; continue; }
     fi
     rebuild_ok "$pr" "$sha" || continue
-    echo "$pr" > "$STATE/$sha.pr"   # recorded before publishing, so the drain can finish it later
+    rec_write "$STATE/$sha.pr" "$pr"   # recorded before publishing, so the drain can finish it later
     verdict_msg "$sha" "$label" "${contract:-unknown}" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
     publish "$pr" "$sha" && log "PR #$pr ${sha:0:7}: stored verdict published"
     continue
@@ -734,7 +743,7 @@ for i in $(seq 0 $((count - 1))); do
   if [[ ! "$since" =~ ^(0|[1-9][0-9]{0,11})$ ]] || (( since > tick_now )); then
     since="$tick_now"
     # Pre-review 2 L1: a green-since time that cannot be recorded never stops the tick; the head stays a candidate.
-    [[ $DRY -eq 1 ]] || echo "$since" > "$STATE/$sha.green" || log "PR #$pr ${sha:0:7}: cannot record its green-since time"
+    [[ $DRY -eq 1 ]] || rec_write "$STATE/$sha.green" "$since" || log "PR #$pr ${sha:0:7}: cannot record its green-since time"
   fi
   cands+=("$since $pr $sha $contract")
 done
@@ -779,8 +788,8 @@ review_one() {  # pr sha contract
     if (( fails < REVIEW_RETRY_MAX && elapsed < REVIEW_RETRY_FAST )); then
       # DEVOS-172: not final yet. No comment, no .pr/.label (the round number is kept for the retry).
       wait=$(( REVIEW_RETRY_BASE << (fails - 1) )); (( wait <= REVIEW_RETRY_CAP )) || wait=$REVIEW_RETRY_CAP
-      echo "$fails" > "$STATE/$sha.fails"
-      echo "$(( $(date +%s) + wait ))" > "$STATE/$sha.retry_at"
+      rec_write "$STATE/$sha.fails" "$fails"
+      rec_write "$STATE/$sha.retry_at" "$(( $(date +%s) + wait ))"
       # Codex PR94-r2: a new pending retry needs its own close if the SHA is superseded again later.
       rm -f "$STATE/$sha.retry-closed"
       set_status "$sha" pending "Codex review $label could not run (attempt $fails of $REVIEW_RETRY_MAX); retry in $((wait / 60)) min" || true
@@ -790,23 +799,26 @@ review_one() {  # pr sha contract
     (( elapsed < REVIEW_RETRY_FAST )) || log "PR #$pr ${sha:0:7}: runner failed after ${elapsed}s (Codex may have run): final, not retried"
     # Pre-review L4: the final attempt is published even when its count cannot be recorded, so the head is never
     # re-run on every tick (publication marks it done).
-    echo "$fails" > "$STATE/$sha.fails" || log "PR #$pr ${sha:0:7}: cannot record the failed-attempt count; publishing the final report"
+    rec_write "$STATE/$sha.fails" "$fails" || log "PR #$pr ${sha:0:7}: cannot record the failed-attempt count; publishing the final report"
     (( fails <= REVIEW_RETRY_MAX )) || fails=$REVIEW_RETRY_MAX  # report never reads "2 of 1" after a lowered max
   fi
   tried[$sha]=1
-  echo "$pr" > "$STATE/$sha.pr"
-  echo "$label" > "$STATE/$sha.label"
+  rec_write "$STATE/$sha.pr" "$pr"
+  rec_write "$STATE/$sha.label" "$label"
   if (( ok )); then
     verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: verdict stored; publication retried next tick"; return 0; }
     log "PR #$pr ${sha:0:7}: $(jq -r .verdict "$VDIR/$sha.json")"
   else
+    # Rule 52 addendum 4: the report is staged in $STATE and renamed onto <sha>.msg, as rec_write does.
+    local mt; mt="$(mktemp -- "$STATE/.rec.XXXXXX")"
     {
       # Codex PR52-r2: the commit line makes a runner-failure report recognisable on a retry too (DEVOS-106).
       printf '### Codex review %s — could not run (exit %s)\n\n- **Commit:** `%s`\n- **Attempts:** %s of %s\n\nNo verdict was stored. Last lines of the runner log:\n\n```\n' "$label" "$rc" "$sha" "$fails" "$REVIEW_RETRY_MAX"
       tail -n 15 "$TMP/run.safe"
       printf '```\nIt will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n'
-    } > "$STATE/$sha.msg"
-    echo "error Codex review could not run ($label)" > "$STATE/$sha.state"
+    } > "$mt"
+    mv -f -T -- "$mt" "$STATE/$sha.msg"
+    rec_write "$STATE/$sha.state" "error Codex review could not run ($label)"
     log "PR #$pr ${sha:0:7}: runner failed (exit $rc)"
   fi
   if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
@@ -836,7 +848,7 @@ for f in "$STATE"/*.pr; do
   [[ -n "${tried[$sha]:-}" ]] && continue
   published "$sha" && continue
   [[ -s "$STATE/$sha.msg" || -s "$VDIR/$sha.json" ]] || continue
-  pr=""; cap pr cat -- "$f" || { log "${sha:0:7}: cannot read its PR number; retry next tick"; continue; }
+  pr=""; rec_line pr "$f" || { log "${sha:0:7}: cannot read its PR number; retry next tick"; continue; }
   [[ "$pr" =~ ^[1-9][0-9]{0,9}$ ]] || { log "${sha:0:7}: pending publication has no PR number; skipped"; continue; }
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
   if [[ ! -s "$STATE/$sha.msg" ]]; then
