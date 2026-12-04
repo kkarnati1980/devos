@@ -17,7 +17,7 @@ const PR_SHA = "d".repeat(40);
 
 let srv, port, dir;
 let M;
-const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, runsTotal: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
+const reset = () => (M = { reqs: [], runDrop: null, statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, runsTotal: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
 
 before(async () => {
   reset();
@@ -55,7 +55,10 @@ before(async () => {
       if (rg && req.method === "GET") {
         const id = Number(rg[1]);
         const st = (M.runState && M.runState[id]) || (M.reruns.includes(id) ? ["in_progress", null] : ["completed", "failure"]);
-        return send(200, { id, status: st[0], conclusion: st[1] });
+        // Rule 37: run_attempt goes up by one with every accepted re-run, as on GitHub.
+        const run = { id, status: st[0], conclusion: st[1], run_attempt: 1 + M.reruns.filter((x) => x === id).length };
+        if (M.runDrop) { delete run[M.runDrop]; M.runDrop = null; } // rule 40 (b): one incomplete answer
+        return send(200, run);
       }
       if (rr && req.method === "POST") {
         if (M.failRerun) return send(403, { message: "Resource not accessible by personal access token" });
@@ -77,10 +80,19 @@ before(async () => {
       if (st && req.method === "POST") {
         if (M.failStatus) return send(500, {});
         if (M.refuseStatus) return send(422, { message: "refused" });
-        M.statuses.push({ sha: st[1], ...JSON.parse(body), created_at: new Date(now() * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") });
+        M.statuses.push({ sha: st[1], creator: { login: "kkarnati1980" }, ...JSON.parse(body), created_at: new Date(now() * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") });
         if (M.hangStatusStored) return; // stored, but the answer never arrives (PR319-r1, r4)
         if (M.failStatusStored) return send(502, {}); // stored, then a gateway error (PR319-r2, r5)
         return send(201, {});
+      }
+      // Rule 37 (PR326-r2-1): the commit's status list, newest first, with each status's creator.
+      const sl = p.match(/^\/repos\/kkarnati1980\/devos\/commits\/([0-9a-f]{40})\/statuses$/);
+      if (sl && req.method === "GET") {
+        if (M.failCombined) return send(502, {});
+        // Rule 40 (b): the list is paged as on GitHub (newest first, per_page/page), so a read must go past page 1.
+        const pg = Number(url.searchParams.get("page") || 1), pp = Number(url.searchParams.get("per_page") || 30);
+        return send(200, M.statuses.filter((x) => x.sha === sl[1]).reverse().slice((pg - 1) * pp, pg * pp)
+          .map((x) => ({ context: x.context, state: x.state, description: x.description, creator: x.creator, created_at: x.created_at })));
       }
       const cs = p.match(/^\/repos\/kkarnati1980\/devos\/commits\/([0-9a-f]{40})\/status$/);
       if (cs && req.method === "GET") {
@@ -117,7 +129,6 @@ const OLDSTATE = ["heartbeat.last", "heartbeat.state"];
 const clear = () => { for (const f of OLDSTATE) fs.rmSync(path.join(W(), f), { recursive: true, force: true }); };
 const noHbFiles = (label) => { for (const f of OLDSTATE) assert.equal(fs.existsSync(path.join(W(), f)), false, `${label}: ${f} is never written (rule 23)`); };
 const T0 = 1796000000; // a fixed GitHub time (epoch seconds) for the rule 23 cases
-
 test("HB1 a tick posts one heartbeat on main with counts; the next tick within the interval posts none", async () => {
   reset(); clear(); M.clock = T0;
   M.prs = [{ number: 7, draft: false, user: { login: "kkarnati1980" }, head: { sha: PR_SHA, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/M2.3.md" }];
@@ -345,7 +356,7 @@ test("HB13 (rule 24 a; PR320-r3-1, r4-1) curl parses GitHub's headers: an earlie
     const h = `set -uo pipefail
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 log(){ :; }; GH_TIMEOUT=5; API="http://127.0.0.1:${s.address().port}"; : > "$TMP/auth"
-eval "$(sed -n '/^gh_api() {/,/^}/p; /^hb_gh_now() {/,/^}/p' scripts/review/review-watch.sh)"
+eval "$(sed -n '/^cap() {/,/^}/p; /^gh_api() {/,/^}/p; /^hb_gh_now() {/,/^}/p' scripts/review/review-watch.sh)"
 gh_api GET /x >/dev/null || { echo "fail-call"; exit 0; }
 if hb_gh_now; then echo "ok $HB_NOW"; else echo fail; fi
 `;
@@ -383,7 +394,7 @@ gh_api(){ case "$2" in
   *runs*page=1) jq -nc '{workflow_runs: [range(100) | {id: ., pad: ("y" * 2000)}]}';;
   *runs*page=2) jq -nc '{workflow_runs: [range(3) | {id: (. + 100)}]}';;
   esac; }
-eval "$(sed -n '/^gh_all() {/,/^}/p' scripts/review/review-watch.sh)"
+eval "$(sed -n '/^cap() {/,/^}/p; /^gh_all() {/,/^}/p' scripts/review/review-watch.sh)"
 p="$(gh_all "/repos/x/pulls?state=open" '')"
 r="$(gh_all "/repos/x/actions/runs?head_sha=abc" workflow_runs)"
 printf '%s %s %s\\n' "$(jq length <<<"$p")" "$(jq length <<<"$r")" "\${#p}"
@@ -411,7 +422,7 @@ const RULE20_HARNESS = (body) => `set -euo pipefail
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 log(){ echo "$*" >&2; }
 gh_api(){ printf '%s' '${body}'; }
-eval "$(sed -n '/^gh_all() {/,/^}/p' scripts/review/review-watch.sh)"
+eval "$(sed -n '/^cap() {/,/^}/p; /^gh_all() {/,/^}/p' scripts/review/review-watch.sh)"
 if out="$(gh_all "/repos/x/commits/abc/status?x=1" statuses)"; then echo "ok $out"; else echo "failed"; fi
 if out="$(gh_all "/repos/x/pulls?state=open" '')"; then echo "ok $out"; else echo "failed"; fi
 `;
@@ -788,7 +799,8 @@ test("AT22: a PASS with FLOOR-GUARD KEEP re-runs the failed ci-gate run once; a 
   const sha = "4c".repeat(20);
   M.runs = runs; M.failRerun = true;
   M.prs = [{ number: 117, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
-  const keep = mk("runner-keep.sh", "ok. FLOOR-GUARD KEEP test-script-changed apps/api/package.json:7 build step only");
+  // Codex PR324-r4-1: a Keep in the form the merge path honours (an inline marker counts, as in merge-gate B7).
+  const keep = mk("runner-keep.sh", "ok. FLOOR-GUARD KEEP fg-0123456789 apps/api/package.json:7 build step only");
   const r1 = await tick([], { REVIEW_RUNNER: keep });
   assert.equal(r1.code, 0, r1.out);
   assert.ok(M.statuses.some((x) => x.sha === sha && x.context === "codex-review" && x.state === "success"), r1.out);
@@ -1112,4 +1124,815 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
     .split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
   assert.doesNotMatch(cg, /\/\/\s*\S/, "ci_green has no jq default (`//` alternative operator)");
   assert.doesNotMatch(cg, /max_by\(\.created_at\)/, "order is by id");
+});
+
+// ---- Part a1-1a-i (DEVOS-280): hardening (rules 30-36). The App and env-trust tests move to a1-1a-ii. ----
+test("AT23 (PR323-r3-1, rule 30): a token read that fails after printing the whole token stops the tick before any request", async () => {
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-tr-"));
+  try {
+    // Stands in for a read error that is reported only after the full value was emitted: the env-value `tr` copies
+    // its input and then exits 1. Every other `tr` call runs unchanged.
+    const real = execFileSync("sh", ["-c", "command -v tr"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "tr"), `#!/bin/sh\nif [ "$1" = "-d" ] && [ "$2" = '\\r\\n' ]; then ${real} "$@"; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /cannot read .*github-review\.env; no status posted this tick/);
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+    assert.ok(!r.out.includes(TOKEN));
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR323-r5-1, rule 32): no command substitution is tested inside [[ ]] or (( )); a failing uid read stops the tick", async () => {
+  const src = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  // a1-1a pre-review 2: any `$(` between `[[` and its `]]` (whatever brackets come between), inside `(( ))`, or as a case word.
+  const bad = src.filter((l) => /\[\[(?:(?!\]\]).)*\$\(/.test(l) || /\(\((?:(?!\)\)).)*\$\(/.test(l.replace(/\$\(\(/g, "")) || /\bcase\s+"?\$\(/.test(l));
+  assert.deepEqual(bad, [], "every proof value is captured by cap or a checked assignment first");
+  assert.ok(!/id -u\)/.test(src.join("\n")), "the uid is read once, by cap");
+  // cap never drops the caller's local (a1-1a pre-review 1): a failed capture leaves an outer variable untouched.
+  const h = `eval "$(sed -n '/^cap() {/,/^}/p' scripts/review/review-watch.sh)"
+v=OUTER; g() { local v=x; cap v false; printf '%s|' "$?" "$v"; cap v echo hi; printf '%s|' "$v"; }; g; printf '%s' "$v"`;
+  assert.equal(execFileSync("bash", ["-c", h], { cwd: ROOT, encoding: "utf8" }), "1||hi|OUTER");
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-id-"));
+  try {
+    // `id -u` prints the right uid and then exits 1: the tick must stop, never compare the printed value.
+    const real = execFileSync("sh", ["-c", "command -v id"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "id"), `#!/bin/sh\nif [ "$1" = "-u" ]; then ${real} -u; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /cannot read the watcher's uid; no status posted this tick/);
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR324-r2, rule 33): no proof by grep -q or by a command embedded in a larger string; a failing heartbeat date posts nothing", async () => {
+  const src = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  assert.deepEqual(src.filter((l) => /grep -[A-Za-z]*q/.test(l)).map((l) => l.trim()),
+    ['if grep -q "another review is running" "$TMP/run.safe"; then'], "the only grep -q holds a review back");
+  // An assignment whose value has text before a command substitution (log() aside) discards that command's status.
+  const emb = src.filter((l) => !/^\s*log\(\)/.test(l) && /\b[A-Za-z_][A-Za-z0-9_]*="(?:[^"$]|\$[A-Za-z_{])+\$\(/.test(l));
+  assert.deepEqual(emb, []);
+  reset(); clear();
+  const control = await tick([]);
+  assert.equal(control.code, 0, control.out);
+  assert.equal(beats().length, 1, "control: the heartbeat is due and posts");
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-date-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v date"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "date"), `#!/bin/sh\ncase "$*" in *"+%FT%TZ"*@*|*@*"+%FT%TZ"*) ${real} "$@"; exit 1;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.match(r.out, /heartbeat: cannot format GitHub's time; not posting/, r.out);
+    assert.equal(beats().length, 0, "no heartbeat from a failed date");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR324-r3-1, rule 34): a page-length read that prints a short count and fails never ends the PR list early", async () => {
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-jq-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "length" ]; then case "$2" in */page.*) echo 50; exit 1;; esac; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.notEqual(r.code, 0, r.out);
+    assert.match(r.out, /cannot list PRs/, r.out);
+    assert.deepEqual(M.reqs.filter((q) => !q.startsWith("GET ")), [], "no write of any kind");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  const src = fs.readFileSync(WATCH, "utf8");
+  const body = src.slice(src.indexOf("gh_all() {"), src.indexOf("\n}\n", src.indexOf("gh_all() {")));
+  assert.match(body, /local rc=0; cat "\$acc" \|\| rc=\$\?\n  rm -f "\$acc" "\$chunk"; return "\$rc"/, "the result's status is cat's");
+});
+
+test("AT23 (PR324-r4, rule 34): a Keep is decided as the merge path decides it; a failed heartbeat body write posts nothing", async () => {
+  // (1) AT22 / GI-1b under rule 40 (a): the gate decides a Keep, the watcher only starts it. Any FLOOR-GUARD KEEP text
+  // in the Summary starts one re-run (the gate then fails a Keep it does not honour); no marker, no re-run.
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const mk = (name, summary) => {
+    const f = path.join(dir, name);
+    fs.writeFileSync(f, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary, findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+    return f;
+  };
+  const cases = [["FLOOR-GUARD KEEP test-script-changed apps/api/package.json:7 build step only", [777]],
+    ["ok.\n\nFLOOR-GUARD KEEP fg-0123456789 a.js:1 after the blank line", [777]], ["ok. FLOOR-GUARD CHANGE only, no keep", []],
+    ["ok.\nFLOOR-GUARD KEEP fg-0123456789 a.js:1 own line", [777]],
+    ["FLOOR-GUARD CHANGE scripts/floor-guard/floor-guard.mjs FLOOR-GUARD KEEP fg-0123456789 a b.ts:2 ok", [777]]];
+  for (const [i, [summary, want]] of cases.entries()) {
+    reset();
+    const sha = (6 * 16 + 0xc + i).toString(16).padStart(2, "0").repeat(20);
+    M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+      { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+    M.prs = [{ number: 130 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const r = await tick([], { REVIEW_RUNNER: mk(`runner-keepform-${i}.sh`, summary) });
+    assert.equal(r.code, 0, r.out);
+    assert.ok(M.statuses.some((x) => x.sha === sha && x.context === "codex-review" && x.state === "success"), r.out);
+    assert.deepEqual(M.reruns, want, `case ${i}: ${summary}`);
+  }
+  // (2) Rule 34: the heartbeat's request body is written by a jq that prints part of it and fails: nothing is posted.
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-hbjq-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\ncase "$*" in "-n --arg d "*codex-review-watch*) printf '{"state":'; exit 1;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.match(r.out, /heartbeat: cannot write the request; not posting/, r.out);
+    assert.equal(beats().length, 0, "no heartbeat from a failed body write");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  // (3) Source: every request body written for a POST is checked before the POST.
+  const src = fs.readFileSync(WATCH, "utf8");
+  for (const f of ["status.json", "comment.json", "heartbeat.json", "rerun.json"]) {
+    const line = src.split("\n").findIndex((l) => l.includes(`> "$TMP/${f}"`));
+    assert.ok(line >= 0, f);
+    const two = src.split("\n").slice(line, line + 2).join("\n");
+    assert.match(two, /\|\| \{ log .*return [01]; \}/, `${f}'s write is checked`);
+  }
+});
+
+test("AT23 (PR324-r4 sweep, rule 34): a verdict message that cannot be built publishes nothing, and the next tick rebuilds and publishes it once", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "7e".repeat(20);
+  M.green = true;
+  M.prs = [{ number: 140, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-vm.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-vm-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "-r" ] && [ "$2" = ".summary" ]; then printf 'fine'; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r1 = await tick([], { REVIEW_RUNNER: runner, PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r1.code, 0, r1.out);
+    assert.match(r1.out, /cannot read the stored summary/, r1.out);
+    assert.ok(!M.statuses.some((x) => x.sha === sha && x.state === "success"), "no PASS status from a message that was not built");
+    assert.ok(!fs.existsSync(path.join(dir, "watch", `${sha}.msg`)), "no partial message is left");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  const r2 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /stored verdict published/, r2.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length, 1);
+  assert.equal(M.comments.filter((c) => String(c.body ?? c).includes(sha)).length, 1, "one verdict comment");
+});
+
+test("AT23 (rule 40 a, after PR326-r5): whenever the gate honours a Keep on the shared corpus, the watcher re-runs ci-gate", async () => {
+  const { passVerdictText } = await import("../release/merge.mjs");
+  const { applyDispositions } = await import("../floor-guard/floor-guard.mjs");
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  // Every Keep in the corpus names the one hit fg-0123456789 at a.js:1, so "the gate honours a Keep for this head"
+  // and "the summary holds a well-formed Keep line" are the same question for both sides.
+  const K = "FLOOR-GUARD KEEP fg-0123456789 a.js:1";
+  const corpus = [
+    `${K} own line`, `ok. ${K} inline`, `ok.\n${K} second line`, `ok.\n\n${K} after a blank line`,
+    `FLOOR-GUARD CHANGE scripts/floor-guard/floor-guard.mjs ${K} after a CHANGE`, `ok. \t ${K}`,
+    "FLOOR-GUARD KEEP fg-0123456789   FLOOR-GUARD CHANGE scripts/floor-guard/floor-guard.mjs",
+    "FLOOR-GUARD KEEP test-script-changed a.js:1 no fg id", "FLOOR-GUARD KEEP fg-0123456789 \t ",
+    `ok.\r\n${K} after CRLF`, `ok.\r\n\r\n${K} after a CRLF blank line`, "no marker at all",
+    `${K}\u00a0after a no-break space`, `ok.\u2028${K} after a line separator`, `ok.\n\u00a0\u2028\n${K} after a Unicode-blank line`,
+    `ok.\u2028\u2028${K} after two line separators`, "FLOOR-GUARD KEEP fg-0123456789\u00a0a.js:1 no-break space before the file", `ok.\n\u3000${K} after an ideographic space`,
+    // Codex PR326-r1-1: a carriage return ends a line for the owner's /^...$/m, so text after it is a new line.
+    "FLOOR-GUARD KEEP fg-0123456789 prose\ra.js:1 a CR inside the line", `${K}\r tail after a CR`, `ok.\r${K} after a lone CR`,
+    `ok.\n\r\n${K} after a CR-only line`,
+    // A well-formed Keep that names no reported hit: the gate honours none; the watcher may still start a re-run.
+    "FLOOR-GUARD KEEP fg-0123456789 a.js:2 wrong line", "FLOOR-GUARD KEEP fg-abcdefabcd a.js:1 wrong id",
+    "FLOOR-GUARD KEEP fg-0123456789 a.js:10 a longer line number", "FLOOR-GUARD KEEP fg-0123456789 a.js:1x no blank after the line",
+    `FLOOR-GUARD KEEP fg-0123456789 b.js:1 wrong file ${K}`];
+  const hit = { id: "fg-0123456789", file: "a.js", line: 1 };
+  for (const [i, summary] of corpus.entries()) {
+    reset();
+    const sha = (i.toString(16).padStart(2, "0") + "f1e2d3").repeat(5);
+    M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+      { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+    M.prs = [{ number: 150 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const runner = path.join(dir, `runner-x-${i}.sh`);
+    fs.writeFileSync(runner, `#!/usr/bin/env bash\ncat > "${dir}/verdicts/$2.json" <<'JSON'\n${JSON.stringify({ verdict: "PASS", summary, findings: [] })}\nJSON\n`, { mode: 0o755 });
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(r.code, 0, r.out);
+    const watcher = M.reruns.length > 0;
+    const comments = M.comments.filter((c) => c.pr === 150 + i);
+    assert.equal(comments.length, 1, r.out);
+    const gh = { get: async (u) => (/page=1$/.test(u) ? comments : []) };
+    const text = await passVerdictText(gh, "kkarnati1980/devos", 150 + i, sha, `PR${150 + i}-r1`, "kkarnati1980");
+    assert.notEqual(text, null, `case ${i}: the merge path finds the watcher's PASS comment`);
+    const gate = applyDispositions({ exit: 1, sha, hits: [hit] }, { sha, source: "codex", text }).exit === 0;
+    // Rule 40 (a): one-way. The watcher's re-run is a superset of the gate's decision (it parses no Keep).
+    if (gate) assert.ok(watcher, `case ${i} ${JSON.stringify(summary)}: the gate honours a Keep, so the watcher must re-run`);
+    assert.equal(watcher, summary.includes("FLOOR-GUARD KEEP"), `case ${i}: a re-run exactly when the Summary has the marker text`);
+  }
+});
+
+test("AT23 (rule 36, PR324-r5-1): a stored verdict whose message was not built is published by the drain after its PR moves on", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "8f".repeat(20), next = "9e".repeat(20);
+  M.green = true;
+  M.prs = [{ number: 170, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-drain.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-drain-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "-r" ] && [ "$2" = ".summary" ]; then printf 'fine'; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r1 = await tick([], { REVIEW_RUNNER: runner, PATH: `${shim}:${process.env.PATH}` });
+    assert.match(r1.out, /cannot read the stored summary/, r1.out);
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  // The PR moves to a new head (not green yet) before the next tick: only the drain can publish the first verdict.
+  M.green = false;
+  M.prs = [{ number: 170, draft: false, user: { login: "kkarnati1980" }, head: { sha: next, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const r2 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /publication completed \(no longer the PR head\)/, r2.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length, 1);
+  const c = M.comments.filter((x) => String(x.body).includes(sha));
+  assert.equal(c.length, 1);
+  assert.match(c[0].body, /\*\*Contract:\*\* `docs\/modules\/S4\.md`/, "the contract recorded at review time");
+});
+
+test("AT23 (rule 34, a1-1a-i pre-review 1): a comment marker that cannot be written never leads to a second verdict comment", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "5e6f7a8b".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 180, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-touch.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-touch-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v touch"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "touch"), `#!/bin/sh\ncase "$*" in *.commented) exit 1;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    for (let k = 0; k < 2; k++) {
+      const r = await tick([], { REVIEW_RUNNER: runner, PATH: `${shim}:${process.env.PATH}` });
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /cannot mark the comment posted/, r.out);
+    }
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  const r3 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r3.code, 0, r3.out);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 1, "exactly one verdict comment over three ticks");
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length, 1, r3.out);
+});
+
+test("AT23 (rule 37, PR326-r1-2): a final status GitHub stored whose answer failed is found on the next tick, never posted twice", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "7a6b5c4d".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 190, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-st.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const finals = () => M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length;
+  M.failStatusStored = true;   // GitHub stores the status, then the answer fails on our side
+  const r1 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r1.code, 0, r1.out);
+  assert.equal(finals(), 1, r1.out);
+  assert.ok(fs.existsSync(path.join(W(), `${sha}.status-tried`)), "the attempt is recorded before the POST");
+  M.failStatusStored = false;
+  const r2 = await tick([], { REVIEW_RUNNER: runner });
+  assert.match(r2.out, /final status already on the commit/, r2.out);
+  assert.equal(finals(), 1, "one final status over two ticks");
+  assert.ok(fs.existsSync(path.join(W(), `${sha}.published`)), r2.out);
+  // Codex PR326-r2-1: an identical status by another account is not ours, so the watcher still POSTs its own.
+  reset(); clear();
+  const sha1 = "6c5d4e3f".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 195, draft: false, user: { login: "kkarnati1980" }, head: { sha: sha1, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  M.failStatus = true;
+  await tick([], { REVIEW_RUNNER: runner });
+  M.failStatus = false;
+  const d1 = fs.readFileSync(path.join(W(), `${sha1}.state`), "utf8").trim().replace(/^success /, "");
+  M.statuses.push({ sha: sha1, creator: { login: "someone-else" }, context: "codex-review", state: "success", description: d1, created_at: "2026-12-04T00:00:00Z" });
+  const ro = await tick([], { REVIEW_RUNNER: runner });
+  assert.doesNotMatch(ro.out, /already on the commit/, ro.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha1 && x.state === "success" && x.creator.login === "kkarnati1980").length, 1, ro.out);
+  // A status read that proves nothing defers the POST; a status that never landed is POSTed on the next tick.
+  reset(); clear();
+  const sha2 = "8b7c6d5e".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 191, draft: false, user: { login: "kkarnati1980" }, head: { sha: sha2, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  M.failStatus = true;
+  await tick([], { REVIEW_RUNNER: runner });
+  M.failStatus = false; M.failCombined = true;
+  const r3 = await tick([], { REVIEW_RUNNER: runner });
+  assert.match(r3.out, /status retry deferred/, r3.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha2 && x.context === "codex-review" && x.state === "success").length, 0);
+  M.failCombined = false;
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(M.statuses.filter((x) => x.sha === sha2 && x.context === "codex-review" && x.state === "success").length, 1);
+});
+
+test("AT22 (rule 37, PR326-r1-3): a re-run is proved by run_attempt: a stop before the POST re-POSTs, a lost done marker does not", async () => {
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const keep = path.join(dir, "runner-keep37.sh");
+  fs.writeFileSync(keep, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:7 build step only", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const setup = (n, sha) => {
+    reset();
+    M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+      { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+    M.prs = [{ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  };
+  // (1) The attempt is recorded, then the request never reaches GitHub (here: refused): no done marker, so the next
+  // tick POSTs it. The old marker-first order would have counted it as done.
+  const sha = "9c8d7e6f".repeat(5);
+  setup(192, sha); M.failRerun = true;
+  const r1 = await tick([], { REVIEW_RUNNER: keep });
+  assert.equal(r1.code, 0, r1.out);
+  assert.equal(fs.readFileSync(path.join(W(), `${sha}.cigate-attempt`), "utf8"), "777 1");
+  assert.ok(!fs.existsSync(path.join(W(), `${sha}.cigate-rerun`)), "no done marker before GitHub accepted the POST");
+  M.failRerun = false;
+  await tick([], { REVIEW_RUNNER: keep });
+  assert.deepEqual(M.reruns, [777]);
+  // (2) The POST lands but the done marker cannot be written, and the re-run finishes red again: run_attempt 2 > 1
+  // proves it landed, so no second POST.
+  const sha2 = "a1b2c3d4".repeat(5);
+  setup(193, sha2);
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-cg-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v touch"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "touch"), `#!/bin/sh\ncase "$*" in *.cigate-rerun) exit 1;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r2 = await tick([], { REVIEW_RUNNER: keep, PATH: `${shim}:${process.env.PATH}` });
+    assert.match(r2.out, /cannot mark the re-run done/, r2.out);
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  assert.deepEqual(M.reruns, [777]);
+  M.runState = { 777: ["completed", "failure"] };
+  const r3 = await tick([], { REVIEW_RUNNER: keep });
+  assert.match(r3.out, /the earlier re-run landed/, r3.out);
+  assert.ok(fs.existsSync(path.join(W(), `${sha2}.cigate-rerun`)));
+  await tick([], { REVIEW_RUNNER: keep });
+  assert.deepEqual(M.reruns, [777], "one re-run over three ticks");
+  // (3) Pre-push review 1: an empty record (the write stopped after the open) proves no POST went out, so it is POSTed once.
+  const sha3 = "b2c3d4e5".repeat(5);
+  setup(194, sha3); M.failRerun = true;
+  await tick([], { REVIEW_RUNNER: keep });
+  fs.writeFileSync(path.join(W(), `${sha3}.cigate-attempt`), "");
+  M.failRerun = false;
+  const r4 = await tick([], { REVIEW_RUNNER: keep });
+  assert.match(r4.out, /treated as no record/, r4.out);
+  await tick([], { REVIEW_RUNNER: keep });
+  assert.deepEqual(M.reruns, [777], "an empty record leads to exactly one POST");
+});
+
+test("AT23 (rule 36, PR326-r2-2): the review's PR, label and contract are recorded before the runner, so a stop after it loses no verdict", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "d4e5f6a7".repeat(5), next = "e5f6a7b8".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 196, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  // The runner stores a verdict, then the watcher is stopped (the runner kills its parent tick).
+  const runner = path.join(dir, "runner-stop.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\nkill -9 $PPID\n`, { mode: 0o755 });
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(fs.readFileSync(path.join(W(), `${sha}.pr`), "utf8").trim(), "196");
+  assert.equal(fs.readFileSync(path.join(W(), `${sha}.label`), "utf8").trim(), "PR196-r1");
+  M.green = false;
+  M.prs = [{ number: 196, draft: false, user: { login: "kkarnati1980" }, head: { sha: next, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /publication completed \(no longer the PR head\)/, r2.out);
+  const c = M.comments.filter((x) => String(x.body).includes(sha));
+  assert.equal(c.length, 1);
+  assert.match(c[0].body, /PR196-r1/);
+});
+
+test("AT23 (rule 38, PR326-r3-1): a busy runner or a stop before any verdict never uses up a round; the first real review is r1", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "f6a7b8c9".repeat(5), next = "a7b8c9d0".repeat(5), third = "b8c9d0e1".repeat(5);
+  M.green = true;
+  const pr = (s) => [{ number: 197, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  M.prs = pr(sha);
+  const busy = path.join(dir, "runner-busy.sh");
+  fs.writeFileSync(busy, "#!/usr/bin/env bash\necho 'another review is running'\nexit 1\n", { mode: 0o755 });
+  const rb = await tick([], { REVIEW_RUNNER: busy });
+  assert.match(rb.out, /runner busy/, rb.out);
+  assert.ok(!fs.existsSync(path.join(W(), `${sha}.pr`)), "a busy runner leaves no review record");
+  // A stop after the records were written but before the runner stored anything: the record stays, yet is no round.
+  M.prs = pr(next);
+  const stop = path.join(dir, "runner-stop0.sh");
+  fs.writeFileSync(stop, "#!/usr/bin/env bash\nkill -9 $PPID\n", { mode: 0o755 });
+  await tick([], { REVIEW_RUNNER: stop });
+  assert.ok(fs.existsSync(path.join(W(), `${next}.pr`)));
+  M.prs = pr(third);
+  const ok = path.join(dir, "runner-ok38.sh");
+  fs.writeFileSync(ok, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const r = await tick([], { REVIEW_RUNNER: ok });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /reviewing as PR197-r1 /, r.out);
+});
+
+test("AT23 (rule 36, PR326-r3-2): a stored verdict is published with the contract recorded at review time, not the PR body's new line", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "c9d0e1f2".repeat(5);
+  M.green = true;
+  const pr = (c) => [{ number: 198, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: `Review-Contract: ${c}` }];
+  M.prs = pr("docs/modules/S4.md");
+  const runner = path.join(dir, "runner-stop2.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\nkill -9 $PPID\n`, { mode: 0o755 });
+  await tick([], { REVIEW_RUNNER: runner });
+  M.prs = pr("docs/modules/other.md");   // the body changes, the head does not
+  const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.equal(r2.code, 0, r2.out);
+  const c = M.comments.filter((x) => String(x.body).includes(sha));
+  assert.equal(c.length, 1, r2.out);
+  assert.match(c[0].body, /\*\*Contract:\*\* `docs\/modules\/S4\.md`/);
+  assert.match(c[0].body, /PR198-r1/);
+});
+
+test("AT23 (rule 39, PR326-r4-1): landed means newest: an older matching final status under a newer pending one is POSTed again", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "d0e1f2a3".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 199, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-st39.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  M.failStatus = true;   // the final status POST fails; its attempt is recorded
+  await tick([], { REVIEW_RUNNER: runner });
+  M.failStatus = false;
+  assert.ok(fs.existsSync(path.join(W(), `${sha}.status-tried`)));
+  const d = fs.readFileSync(path.join(W(), `${sha}.state`), "utf8").trim().replace(/^success /, "");
+  // Our earlier identical final status, then a newer pending one (a retry): the commit's codex-review state is pending.
+  M.statuses.push({ sha, creator: { login: "kkarnati1980" }, context: "codex-review", state: "success", description: d, created_at: "2026-12-04T00:00:00Z" });
+  M.statuses.push({ sha, creator: { login: "kkarnati1980" }, context: "codex-review", state: "pending", description: "Codex review running", created_at: "2026-12-04T00:01:00Z" });
+  const r = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r.code, 0, r.out);
+  assert.doesNotMatch(r.out, /already on the commit/, r.out);
+  const mine = M.statuses.filter((x) => x.sha === sha && x.context === "codex-review");
+  assert.equal(mine.at(-1).state, "success", "the newest codex-review status is the final one again");
+  assert.ok(fs.existsSync(path.join(W(), `${sha}.published`)), r.out);
+  // The newest entry is ours and matches: proof, no second POST.
+  const n = M.statuses.length;
+  fs.rmSync(path.join(W(), `${sha}.statused`)); fs.rmSync(path.join(W(), `${sha}.published`));
+  const r2 = await tick([], { REVIEW_RUNNER: runner });
+  assert.match(r2.out, /final status already on the commit/, r2.out);
+  assert.equal(M.statuses.length, n, "nothing POSTed");
+});
+
+test("AT22 (rule 39, PR326-r4-3): a stored PASS published by the head loop or the drain, or a pending re-run after its PR moved, still re-runs ci-gate once", async () => {
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const verdict = JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:7 build step only", findings: [] });
+  const stop = path.join(dir, "runner-stop39.sh");
+  fs.writeFileSync(stop, `#!/usr/bin/env bash\nprintf '%s' '${verdict}' > "${dir}/verdicts/$2.json"\nkill -9 $PPID\n`, { mode: 0o755 });
+  const ok = path.join(dir, "runner-ok39.sh");
+  fs.writeFileSync(ok, `#!/usr/bin/env bash\nprintf '%s' '${verdict}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const red = () => [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+    { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+  const pr = (n, s) => [{ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  // (1) Head loop, stored-verdict branch: the tick stops after the runner stored the PASS; the next tick publishes it.
+  reset(); clear();
+  const s1 = "e1f2a3b4".repeat(5);
+  M.runs = red(); M.prs = pr(210, s1);
+  await tick([], { REVIEW_RUNNER: stop });
+  assert.deepEqual(M.reruns, []);
+  const r1 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.match(r1.out, /stored verdict published/, r1.out);
+  assert.deepEqual(M.reruns, [777], r1.out);
+  // (2) Drain: the same stop, then the PR moves to a new head before the next tick.
+  reset(); clear();
+  const s2 = "f2a3b4c5".repeat(5), n2 = "a3b4c5d6".repeat(5);
+  M.runs = red(); M.prs = pr(211, s2);
+  await tick([], { REVIEW_RUNNER: stop });
+  M.runs = null; M.green = false; M.prs = pr(211, n2);
+  const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.match(r2.out, /publication completed \(no longer the PR head\)/, r2.out);
+  assert.deepEqual(M.reruns, [777], r2.out);
+  // (3) Published, but the re-run POST failed; the PR then closes (no open head): the drain finishes the re-run.
+  reset(); clear();
+  const s3 = "b4c5d6e7".repeat(5);
+  M.runs = red(); M.prs = pr(212, s3); M.failRerun = true;
+  await tick([], { REVIEW_RUNNER: ok });
+  assert.ok(fs.existsSync(path.join(W(), `${s3}.published`)));
+  assert.deepEqual(M.reruns, []);
+  M.failRerun = false; M.prs = [];
+  await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.deepEqual(M.reruns, [777], "the drain re-runs it after the PR closed");
+  await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.deepEqual(M.reruns, [777], "only once");
+  // (4) Source: every publish call goes through finish, so no path can skip the re-run.
+  const src = fs.readFileSync(WATCH, "utf8");
+  const calls = src.split("\n").filter((l) => /\bpublish "\$/.test(l) && !/^\s*#/.test(l));
+  assert.deepEqual(calls.map((l) => l.trim()), ['publish "$1" "$2" || return 1'], "publish is called only inside finish");
+});
+
+test("AT23 (rule 40 b, PR326-r5-1): a codex-review status pushed off page 1 by 100 newer statuses is still found; nothing is POSTed twice", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "a4b5c6d7".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 220, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-40b.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  M.hangStatusStored = true;   // GitHub stores the final status, but its answer is lost
+  await tick([], { REVIEW_RUNNER: runner });
+  M.hangStatusStored = false;
+  assert.ok(fs.existsSync(path.join(W(), `${sha}.status-tried`)));
+  for (let i = 0; i < 120; i++) M.statuses.push({ sha, creator: { login: "kkarnati1980" }, context: `ci/${i}`, state: "success", description: "x", created_at: "2026-12-04T00:00:00Z" });
+  const n = M.statuses.filter((x) => x.context === "codex-review").length;
+  const r = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /final status already on the commit/, r.out);
+  assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, n, "no second final status");
+  assert.ok(M.reqs.some((q) => /\/statuses$/.test(q)), "the list was read");
+});
+
+test("AT22 (rule 40 b, PR326-r5-2): a run answer missing its status, conclusion or run_attempt is read again next tick, never taken as not failed", async () => {
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const verdict = JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:7 build step only", findings: [] });
+  for (const [i, field] of ["status", "conclusion", "run_attempt"].entries()) {
+    reset(); clear();
+    const sha = (0xb0 + i).toString(16).repeat(20);
+    M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+      { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+    M.prs = [{ number: 230 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const runner = path.join(dir, `runner-40b-${i}.sh`);
+    fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${verdict}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+    M.runDrop = field;
+    const r1 = await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(r1.code, 0, r1.out);
+    assert.match(r1.out, /not a complete answer/, `${field}: ${r1.out}`);
+    assert.deepEqual(M.reruns, [], `${field}: no re-run from an incomplete answer`);
+    assert.ok(!fs.existsSync(path.join(W(), `${sha}.cigate-rerun`)), `${field}: not marked done`);
+    const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+    assert.equal(r2.code, 0, r2.out);
+    assert.deepEqual(M.reruns, [777], `${field}: the complete answer next tick re-runs once`);
+  }
+});
+
+test("AT22/AT23 (rule 40 b, PR330-r1-1 and r1-2): an incomplete newest codex-review entry or a run answer without its conclusion key proves nothing", async () => {
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  // (1) The final status's answer is lost; the newest codex-review entry is then missing its description: no POST.
+  reset(); clear();
+  const sha = "c5d6e7f8".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 240, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-330.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  M.failStatus = true;
+  await tick([], { REVIEW_RUNNER: runner });
+  M.failStatus = false;
+  assert.ok(fs.existsSync(path.join(W(), `${sha}.status-tried`)));
+  M.statuses.push({ sha, creator: { login: "kkarnati1980" }, context: "codex-review", state: "success", created_at: "2026-12-04T00:00:00Z" });
+  const mine = () => M.statuses.filter((x) => x.sha === sha && x.context === "codex-review").length;
+  const n = mine();
+  const r1 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r1.code, 0, r1.out);
+  assert.match(r1.out, /cannot check the commit's statuses; status retry deferred/, r1.out);
+  assert.equal(mine(), n, "an incomplete newest entry defers: nothing POSTed");
+  assert.ok(!fs.existsSync(path.join(W(), `${sha}.published`)), r1.out);
+  // (2) A non-completed run whose answer has no conclusion key: read again, never marked done; the next complete
+  // answer (completed, failure, same attempt) re-runs it once.
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  reset(); clear();
+  const s2 = "d6e7f8a9".repeat(5);
+  M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+    { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+  M.prs = [{ number: 241, draft: false, user: { login: "kkarnati1980" }, head: { sha: s2, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const keep = path.join(dir, "runner-330k.sh");
+  fs.writeFileSync(keep, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:7 build step only", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  M.runState = { 777: ["in_progress", null] }; M.runDrop = "conclusion";
+  const r2 = await tick([], { REVIEW_RUNNER: keep });
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /not a complete answer/, r2.out);
+  assert.ok(!fs.existsSync(path.join(W(), `${s2}.cigate-rerun`)), "not marked done");
+  // Codex PR330-r2-1: a completed run with an empty conclusion is not a documented answer: read again, not done.
+  M.runState = { 777: ["completed", ""] };
+  const r2b = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.match(r2b.out, /not a complete answer/, r2b.out);
+  assert.ok(!fs.existsSync(path.join(W(), `${s2}.cigate-rerun`)), "an empty conclusion is not marked done");
+  M.runState = null;
+  const r3 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.equal(r3.code, 0, r3.out);
+  assert.deepEqual(M.reruns, [777], r3.out);
+});
+
+test("AT23 (rule 36, PR330-r2-2): the drain defers a stored verdict whose recorded label cannot be read, never publishes it as manual", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "e7f8a9b0".repeat(5), next = "f8a9b0c1".repeat(5);
+  M.green = true;
+  const pr = (s) => [{ number: 250, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  M.prs = pr(sha);
+  const runner = path.join(dir, "runner-330d.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\nkill -9 $PPID\n`, { mode: 0o755 });
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.ok(fs.existsSync(path.join(W(), `${sha}.label`)));
+  const lab = fs.readFileSync(path.join(W(), `${sha}.label`), "utf8");
+  fs.rmSync(path.join(W(), `${sha}.label`)); fs.mkdirSync(path.join(W(), `${sha}.label`));   // exists, cannot be read
+  M.green = false; M.prs = pr(next);
+  const r1 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  // Rule 42 (PR330-r5-2): a label that exists but is not a regular file now stops the whole tick before any request.
+  assert.match(r1.out, /\.label is not a regular file \(damaged state\); no status posted this tick/, r1.out);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 0, "nothing published as manual");
+  fs.rmSync(path.join(W(), `${sha}.label`), { recursive: true }); fs.writeFileSync(path.join(W(), `${sha}.label`), lab);
+  const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  const c = M.comments.filter((x) => String(x.body).includes(sha));
+  assert.equal(c.length, 1, r2.out);
+  assert.match(c[0].body, /PR250-r1/);
+});
+
+test("AT23 (rule 41, PR330-r3-1): the head loop defers a stored verdict whose recorded label cannot be read, never publishes it as manual", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "a9b0c1d2".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 251, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-330e.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\nkill -9 $PPID\n`, { mode: 0o755 });
+  await tick([], { REVIEW_RUNNER: runner });
+  const lf = path.join(W(), `${sha}.label`);
+  const lab = fs.readFileSync(lf, "utf8");
+  fs.rmSync(lf); fs.mkdirSync(lf);   // exists, cannot be read; the PR is still at this head
+  const r1 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  // Rule 42 (PR330-r5-2): a label that exists but is not a regular file now stops the whole tick before any request.
+  assert.match(r1.out, /a9b0c1d2a9b0c1d2a9b0c1d2a9b0c1d2a9b0c1d2\.label is not a regular file \(damaged state\); no status posted this tick/, r1.out);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 0, "nothing published as manual");
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state !== "pending").length, 0, "no final status");
+  fs.rmSync(lf, { recursive: true }); fs.writeFileSync(lf, lab);
+  const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  const c = M.comments.filter((x) => String(x.body).includes(sha));
+  assert.equal(c.length, 1, r2.out);
+  assert.match(c[0].body, /PR251-r1/);
+  assert.doesNotMatch(c[0].body, /manual/);
+});
+
+test("AT22 (rule 41, PR330-r3-2): a workflow-run list with an incomplete run is unreadable; a failed ci-gate run without an id never reads as none", async () => {
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  const fg = { id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" };
+  const cg = { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" };
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const runner = path.join(dir, "runner-330f.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:1 fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const drops = [["id", null], ["id", "missing"], ["path", "missing"], ["workflow_id", "missing"], ["conclusion", "missing"], ["status", "bogus"]];
+  for (const [i, [key, how]] of drops.entries()) {
+    reset();
+    const sha = (0xd0 + i).toString(16).repeat(20);
+    const bad = { ...cg };
+    if (how === "missing") delete bad[key]; else if (how === null) bad[key] = null; else bad[key] = how;
+    M.runs = [fg, bad];
+    M.prs = [{ number: 260 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const r1 = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r1.out, /the workflow-run list is not a complete answer/, `${key} ${how}: ${r1.out}`);
+    assert.equal(fs.existsSync(path.join(W(), `${sha}.fgred`)), false, `${key} ${how}: no ci-gate record from a partial list`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${sha}.json`)), false, `${key} ${how}: not reviewed`);
+    M.runs = [fg, cg];
+    const r2 = await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.readFileSync(path.join(W(), `${sha}.fgred`), "utf8").trim(), "777", r2.out);
+    assert.deepEqual(M.reruns, [777], `${key} ${how}: the re-run follows the complete answer`);
+  }
+  // Source: no `// empty` (or any `//` default) is left on a value a decision reads from a run.
+  const src = fs.readFileSync(WATCH, "utf8");
+  const ci = src.slice(src.indexOf("\nci_green() {"), src.indexOf("\nrerun_cigate() {"));
+  assert.doesNotMatch(ci.replace(/^\s*#.*$/gm, ""), /\/\/ empty/);
+});
+
+test("AT23 (rule 41 sweep): an incomplete PR, comment list or stored verdict is never read as a conclusion", async () => {
+  // (1) A PR without its body key is not "no Review-Contract line": no comment, and the tick stops.
+  reset(); clear(); M.green = true;
+  const sha = "b0c1d2e3".repeat(5);
+  M.prs = [{ number: 270, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } } }];
+  let r = await tick([]);
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out, /the PR list is not a complete answer/, r.out);
+  assert.deepEqual(M.reqs.filter((q) => !q.startsWith("GET ")), [], "no write of any kind");
+  // ... nor is a PR whose repo has no name (it would be marked external for good).
+  reset(); clear(); M.green = true;
+  M.prs = [{ number: 271, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: {} }, body: "Review-Contract: docs/modules/S4.md" }];
+  r = await tick([]);
+  assert.match(r.out, /the PR list is not a complete answer/, r.out);
+  assert.equal(fs.existsSync(path.join(W(), `${sha}.external`)), false, "not marked external");
+  // (2) A stored verdict with no verdict field is never published as CHANGES_REQUESTED.
+  reset(); clear(); M.green = true;
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const s2 = "c1d2e3f4".repeat(5);
+  fs.writeFileSync(path.join(dir, "verdicts", `${s2}.json`), JSON.stringify({ summary: "cut short", findings: [] }));
+  M.prs = [{ number: 272, draft: false, user: { login: "kkarnati1980" }, head: { sha: s2, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  r = await tick([]);
+  assert.match(r.out, /the stored verdict is not complete; not published/, r.out);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(s2)).length, 0, r.out);
+  assert.equal(M.statuses.filter((x) => x.sha === s2 && x.context === "codex-review").length, 0, r.out);
+  fs.writeFileSync(path.join(dir, "verdicts", `${s2}.json`), JSON.stringify({ verdict: "PASS", summary: "ok", findings: [] }));
+  r = await tick([]);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(s2)).length, 1, r.out);
+  // (3) Source: the comment check reads no `//` default; an incomplete comment entry is "cannot tell" (2).
+  const src = fs.readFileSync(WATCH, "utf8");
+  const ac = src.slice(src.indexOf("\nalready_commented() {"), src.indexOf("\npublish() {"));
+  assert.doesNotMatch(ac.replace(/^\s*#.*$/gm, ""), /\/\/ ""/);
+  assert.match(ac, /\(\.body \| type\) == "string" and has\("user"\)[\s\S]*\|\| return 2/);
+});
+
+test("AT22/AT23 (rule 41, PR330-r4): an unfinished ci-gate run is no conclusion; run fields and stored findings must be in their documented form; rule 42 run order by id", async () => {
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  const fg = { id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" };
+  const cg = { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" };
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const runner = path.join(dir, "runner-330g.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:1 fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  // (1) PR330-r4-1: the ci-gate run reads in_progress at the attempt we know: not marked done; when it then reads
+  // completed failure at that same attempt, it is re-run once.
+  reset();
+  const sha = "d2e3f4a5".repeat(5);
+  M.runs = [fg, cg];
+  M.runState = { 777: ["in_progress", null] };
+  M.prs = [{ number: 280, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const r1 = await tick([], { REVIEW_RUNNER: runner });
+  assert.match(r1.out, /ci-gate run 777 is 'in_progress null' \(not finished\); read again next tick/, r1.out);
+  assert.equal(fs.existsSync(path.join(W(), `${sha}.cigate-rerun`)), false, "an unfinished run is never marked done");
+  assert.deepEqual(M.reruns, []);
+  M.runState = { 777: ["completed", "failure"] };
+  const r2 = await tick([], { REVIEW_RUNNER: runner });
+  assert.deepEqual(M.reruns, [777], r2.out);
+  // (2) PR330-r4-2: a fractional or zero workflow_id, or a path with a control character, makes the list unreadable.
+  const forms = [{ workflow_id: 2.5 }, { workflow_id: 0 }, { path: ".github/workflows/ci.yml\u0001" }];
+  for (const [i, bad] of forms.entries()) {
+    reset();
+    const s2 = (0xe0 + i).toString(16).repeat(20);
+    M.runs = [{ id: 601, workflow_id: 9, path: ".github/workflows/ci.yml", created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+      { id: 602, workflow_id: 9, path: ".github/workflows/ci.yml", created_at: "2026-11-14T00:00:01Z", status: "completed", conclusion: "success", ...bad }];
+    M.prs = [{ number: 281 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha: s2, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /the workflow-run list is not a complete answer/, `${JSON.stringify(bad)}: ${r.out}`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s2}.json`)), false, `${JSON.stringify(bad)}: not reviewed`);
+  }
+  // (2b) Rule 42 (PR330-r5-1): the latest run of a workflow is the highest id; created_at is never compared. An older
+  // success whose created_at is impossible or sorts later never hides the newer failed run: the head waits, unreviewed.
+  for (const [i, ca] of ["2026-99-99T00:00:00Z", "9999-12-31T23:59:59Z", "zzz", null].entries()) {
+    reset();
+    const s2 = (0xc0 + i).toString(16).repeat(20);
+    M.runs = [{ id: 602, workflow_id: 9, path: ".github/workflows/ci.yml", created_at: "2026-11-14T00:00:01Z", status: "completed", conclusion: "failure" },
+      { id: 601, workflow_id: 9, path: ".github/workflows/ci.yml", created_at: ca, status: "completed", conclusion: "success" }];
+    M.prs = [{ number: 285 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha: s2, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s2}.json`)), false, `created_at ${ca}: not reviewed: ${r.out}`);
+    assert.doesNotMatch(r.out, /not a complete answer/, `created_at ${ca} is not read, so it does not block`);
+    // and the newest run, once it succeeds, makes the head green: reviewed once.
+    M.runs[0].conclusion = "success";
+    await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s2}.json`)), true, `created_at ${ca}: reviewed once green`);
+  }
+  // (3) PR330-r4-3: a stored verdict outside the runner's schema is never published; the valid one is, once.
+  const good = { severity: "low", file: "a.js", line: 3, evidence: "e", consequence: "c" };
+  const bads = [{ verdict: "PASS", summary: "ok", findings: [{ ...good, line: null }] },
+    { verdict: "PASS", summary: "ok", findings: [{ ...good, line: 1.5 }] },
+    { verdict: "PASS", summary: "ok", findings: [{ ...good, severity: "critical" }] },
+    { verdict: "PASS", summary: "ok", findings: [{ ...good, file: " " }] },
+    { verdict: "PASS", summary: "ok", findings: [{ ...good, line: -1 }] },
+    { verdict: "PASS", summary: "ok", findings: [{ ...good, evidence: "" }] },
+    { verdict: "PASS", summary: "ok", findings: [{ ...good, consequence: "\t" }] },
+    { verdict: "PASS", summary: "  ", findings: [] },
+    { verdict: "PASS", summary: "ok", findings: [{ ...good, severity: "medium" }] },
+    { verdict: "CHANGES_REQUESTED", summary: "ok", findings: [good] }];
+  for (const [i, v] of bads.entries()) {
+    reset(); M.green = true;
+    const s3 = (0xa0 + i).toString(16).repeat(20);
+    fs.writeFileSync(path.join(dir, "verdicts", `${s3}.json`), JSON.stringify(v));
+    M.prs = [{ number: 290 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha: s3, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const r = await tick([]);
+    assert.match(r.out, /the stored verdict is not complete; not published/, `case ${i}: ${r.out}`);
+    assert.equal(M.comments.length, 0, `case ${i}`);
+    assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 0, `case ${i}`);
+    fs.writeFileSync(path.join(dir, "verdicts", `${s3}.json`), JSON.stringify({ verdict: "PASS", summary: "ok", findings: [good] }));
+    const r2 = await tick([]);
+    assert.equal(M.comments.filter((c) => String(c.body).includes(s3)).length, 1, `case ${i}: ${r2.out}`);
+  }
+});
+
+test("AT23 (rule 42, PR330-r5-2): a record or stored verdict that is not a regular file stops the tick before any request; the status is read before the comment", async () => {
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const verdict = JSON.stringify({ verdict: "PASS", summary: "ok", findings: [] });
+  const cases = [
+    ["a directory at <sha>.state", (s) => fs.mkdirSync(path.join(W(), `${s}.state`))],
+    ["a directory at <sha>.msg", (s) => fs.mkdirSync(path.join(W(), `${s}.msg`))],
+    ["a symlink at <sha>.label", (s) => fs.symlinkSync("/etc/hostname", path.join(W(), `${s}.label`))],
+    ["a directory at verdicts/<sha>.json", (s) => { fs.rmSync(path.join(dir, "verdicts", `${s}.json`)); fs.mkdirSync(path.join(dir, "verdicts", `${s}.json`)); }],
+  ];
+  for (const [i, [label, damage]] of cases.entries()) {
+    reset(); M.green = true;
+    const s = `4${i}`.repeat(20);
+    fs.mkdirSync(W(), { recursive: true });
+    for (const f of fs.readdirSync(W())) if (f.startsWith(`${s}.`)) fs.rmSync(path.join(W(), f), { recursive: true, force: true });
+    fs.rmSync(path.join(dir, "verdicts", `${s}.json`), { recursive: true, force: true });
+    fs.writeFileSync(path.join(dir, "verdicts", `${s}.json`), verdict);
+    damage(s);
+    M.prs = [{ number: 300 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const r = await tick([]);
+    assert.match(r.out, /is not a regular file \(damaged state\); no status posted this tick/, `${label}: ${r.out}`);
+    assert.notEqual(r.code, 0, label);
+    assert.equal(M.reqs.length, 0, `${label}: no request at all`);
+    assert.equal(M.comments.length, 0, label);
+    // once repaired, the verdict is published once, with its status
+    for (const f of [`${s}.state`, `${s}.msg`, `${s}.label`]) fs.rmSync(path.join(W(), f), { recursive: true, force: true });
+    fs.rmSync(path.join(dir, "verdicts", `${s}.json`), { recursive: true, force: true });
+    fs.writeFileSync(path.join(dir, "verdicts", `${s}.json`), verdict);
+    const r2 = await tick([]);
+    assert.equal(M.comments.filter((c) => String(c.body).includes(s)).length, 1, `${label}: ${r2.out}`);
+    assert.equal(M.statuses.filter((x) => x.sha === s && x.context === "codex-review" && x.state === "success").length, 1, `${label}: ${r2.out}`);
+  }
+  // Source checks: records are installed with mv -fT, and publish reads the status record before its comment POST.
+  const src = fs.readFileSync(WATCH, "utf8");
+  assert.doesNotMatch(src, /mv -f -- /, "every record install uses mv -fT");
+  const pub = src.slice(src.indexOf("publish() {"), src.indexOf("\n}\n", src.indexOf("publish() {")));
+  assert.ok(pub.indexOf('read -r st desc < "$STATE/$sha.state"') >= 0 && pub.indexOf('read -r st desc < "$STATE/$sha.state"') < pub.indexOf('comment "$pr"'), "status read before the comment");
 });
