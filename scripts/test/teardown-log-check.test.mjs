@@ -1,6 +1,7 @@
 // DEVOS-284 follow-up (docs/modules/server-agent.md "teardown-log.sh"): the teardown-log server check against a fake
 // `docker` on PATH. AT-TL1 skipped without docker / container; AT-TL2 keeps only fixed-shape teardown lines, rebuilt;
-// AT-TL3 drops anything else (free text, secrets, bad ids) and counts it; AT-TL4 fails when docker fails.
+// AT-TL3 drops anything else (free text, secrets, bad ids) and counts it; AT-TL4 shows only the newest 15; AT-TL5 fails
+// when docker or jq fails, and a log over the byte cap is cut short, not failed.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -17,14 +18,14 @@ const A = "a1c2755e-1111-4222-8333-444455556666";
 const FAKE = `#!/usr/bin/env bash
 case "$1" in
   ps) [[ -n "\${FAKE_PS:-}" ]] && echo "$FAKE_PS"; exit "\${FAKE_PS_RC:-0}" ;;
-  logs) cat "$FAKE_DIR/log.txt"; echo "stderr noise" >&2; exit "\${FAKE_LOGS_RC:-0}" ;;
+  logs) echo "stderr noise" >&2; [[ -n "\${FAKE_LOGS_RC:-}" ]] && exit "$FAKE_LOGS_RC"; exec cat "$FAKE_DIR/log.txt" ;;
 esac
 exit 0
 `;
 
-function run(lines, env = {}, { docker = true } = {}) {
+function run(lines, env = {}, { docker = true, jq = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "tl-"));
-  for (const tool of ["bash", "sed", "grep", "head", "tail", "timeout", "tr", "cat", "jq"]) {
+  for (const tool of ["bash", "sed", "grep", "head", "tail", "timeout", "tr", "cat", ...(jq ? ["jq"] : [])]) {
     for (const d of ["/usr/bin", "/bin", "/usr/local/bin"]) if (existsSync(join(d, tool))) { try { symlinkSync(join(d, tool), join(dir, tool)); } catch {} break; }
   }
   if (docker) { writeFileSync(join(dir, "docker"), FAKE); chmodSync(join(dir, "docker"), 0o755); }
@@ -34,6 +35,8 @@ function run(lines, env = {}, { docker = true } = {}) {
 }
 
 const ts = "2026-12-04T12:44:01.123Z";
+// A real `stopReason` output of 89 characters (stage, provider/kind, Linear call, http status and GraphQL slug).
+const LONG = "archive:linear/project:linear-project-complete:http-400-graphql-graphql-validation-failed";
 
 test("AT-TL1: skipped (3) without docker or without a running API container", () => {
   assert.equal(run([], {}, { docker: false }).code, 3);
@@ -46,14 +49,14 @@ test("AT-TL2: fixed-shape teardown lines are kept and rebuilt, with the newest a
   const r = run([
     { ts, level: "info", msg: "api-started", port: 3001, teardownSweep: true, linearSync: true },
     { ts, level: "info", msg: "unrelated-line", code: "x" },
-    { ts, level: "warn", msg: "teardown-purge-stopped", projectId: P, approvalId: A, code: "provider_error", reason: "delete:linear/project:graphql-bad-user-input" },
+    { ts, level: "warn", msg: "teardown-purge-stopped", projectId: P, approvalId: A, code: "provider_error", reason: LONG },
     { ts, level: "warn", msg: "teardown-sweep-off", code: "linear-sync-disabled" },
   ]);
   assert.equal(r.code, 0, r.out);
   const out = r.out.trim().split("\n");
   assert.equal(out[0], "teardown log of the running API container: 2 line(s) kept, 0 dropped (unexpected shape)");
   assert.equal(out[1], `api-started: ${ts} teardownSweep=true linearSync=true`);
-  assert.equal(out[2], `${ts} teardown-purge-stopped code=provider_error reason=delete:linear/project:graphql-bad-user-input project=5d245990 approval=a1c2755e`);
+  assert.equal(out[2], `${ts} teardown-purge-stopped code=provider_error reason=${LONG} project=5d245990 approval=a1c2755e`);
   assert.equal(out[3], `${ts} teardown-sweep-off code=linear-sync-disabled`);
   assert.doesNotMatch(r.out, /stderr noise|unrelated/);
 });
@@ -69,8 +72,8 @@ test("AT-TL3: a line with free text, an extra-shaped field or a bad id is droppe
     { ts, level: "info", msg: "api-started", teardownSweep: "yes", linearSync: true },
   ]);
   assert.equal(r.code, 0, r.out);
-  assert.match(r.out, /0 line\(s\) kept, 6 dropped/);
-  assert.match(r.out, /api-started: not in the last 50000 lines/);
+  assert.match(r.out, /0 line\(s\) kept, 5 dropped/);
+  assert.match(r.out, /api-started: present but with an unexpected shape/);
   assert.doesNotMatch(r.out, /SECRET|secret|has spaces|not-a-uuid/);
 });
 
@@ -90,4 +93,18 @@ test("AT-TL5: a docker failure is a failure (1), not a pass", () => {
   assert.equal(r.code, 1);
   assert.match(r.out, /could not be read/);
   assert.equal(run([], { FAKE_PS: "NOT-AN-ID" }).code, 1);
+});
+
+test("AT-TL5: jq missing is a failure (1)", () => {
+  const r = run([], {}, { jq: false });
+  assert.equal(r.code, 1);
+  assert.match(r.out, /jq is not installed/);
+});
+
+test("AT-TL5: a log over the byte cap is read cut short (exit 0, reported), not failed", () => {
+  const many = Array.from({ length: 3000 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `c${i}` }));
+  const r = run(many, { TEARDOWN_LOG_MAX_BYTES: "4096" });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /read cut short at the 4096-byte cap/);
+  assert.match(r.out, /line\(s\) kept/);
 });

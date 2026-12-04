@@ -159,11 +159,12 @@ On a connection error curl prints `%{http_code}` as `000` itself, and the old `|
 ## `teardown-log.sh` (4 Dec 2026, DEVOS-284 follow-up, runner A)
 **Why.** The G2 purge of `devos-g2-run` stopped twice with a code the dashboard could not name, and the teardown job writes its fixed stop code and reason (`teardown-sweep.ts` `stopReason`) only to the API's log. No runner can read that log, so the cause stayed unknown. This check puts those log lines into the server-check comment.
 
-**What it does.** Reads the running API container's stdout (`docker logs --tail 50000`, at most 64 MB, 30 s), keeps only JSON lines whose `msg` is `teardown-*` or `api-started`, and prints each one rebuilt from fixed fields: `ts`, `msg`, `code`, `reason`, and the first 8 characters of `projectId` and `approvalId`. A field that does not match its shape (codes `[a-z0-9][a-z0-9_:/.-]{0,79}`, ids UUIDs, `ts` ISO UTC) drops the whole line, which is only counted. It prints the newest 15 lines (under the agent's 20-line comment) and whether the newest `api-started` line has `teardownSweep` and `linearSync` on.
+**What it does.** Reads the running API container's stdout (`docker logs --tail 50000`, at most 64 MB, 30 s), keeps only JSON lines whose `msg` is `teardown-*` or `api-started`, and prints each one rebuilt from fixed fields: `ts`, `msg`, `code`, `reason`, and the first 8 characters of `projectId` and `approvalId`. A field that does not match its shape (codes `[a-z0-9][a-z0-9_:/.-]{0,79}`, reasons the same characters up to 200, since a real `stopReason` runs to about 150; ids UUIDs, `ts` ISO UTC) drops the whole line, which is only counted. It prints the newest 15 lines (under the agent's 20-line comment) and whether the newest `api-started` line has `teardownSweep` and `linearSync` on (or that it is present with an unexpected shape).
 
 **Decisions.**
 - Informational: exit 0 whenever the log was read, whatever it shows; 1 when docker, the log read or jq fails; 3 when DevOS is not deployed. A purge stop is diagnosed from its lines, never turned into a server-check failure here (G2's own check, `g2-run`, decides pass or fail).
 - No app change: the teardown job's log lines already carry only fixed codes. Rebuilding every printed line from shape-checked fields means even an unexpected log line can only be dropped, never echoed. Codes are lowercase-only, so a mixed-case token cannot pass as a code.
+- A log over the 64 MB cap is read cut short (docker's SIGPIPE status 141 is accepted and the first line says so), never failed. `TEARDOWN_LOG_MAX_BYTES` can only lower the cap (the tests use it).
 - Limit: the log covers the current container only, so a stop from before the last deploy is not shown. The next purge attempt after this deploy is.
 
 | AT | Test (`scripts/test/teardown-log-check.test.mjs`) |
@@ -172,4 +173,4 @@ On a connection error curl prints `%{http_code}` as `000` itself, and the old `|
 | AT-TL2 | Fixed-shape teardown lines are kept and rebuilt; the newest `api-started` flags are shown |
 | AT-TL3 | Free text, a bad id or a bad timestamp drops the line (counted, never printed) |
 | AT-TL4 | Only the newest 15 lines are shown |
-| AT-TL5 | A docker failure is exit 1 |
+| AT-TL5 | A docker or jq failure is exit 1; a log over the byte cap is cut short with exit 0 |

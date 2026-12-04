@@ -8,11 +8,14 @@
 # Informational: exit 0 whenever the log was read (whatever it says), 1 when docker or jq fails, 3 (skipped) when
 # DevOS is not deployed. Bounded: docker ps 3 s, docker logs 30 s (the last 50,000 lines, at most 64 MB read), each
 # with a 1 s kill-after; well under the server agent's 120 s limit. The agent posts the last 20 output lines.
+# A log longer than the cap is cut short (reported), not failed.
 set -uo pipefail
 command -v docker >/dev/null 2>&1 || { echo "skipped: docker not installed (DevOS not deployed yet)"; exit 3; }
 command -v jq >/dev/null 2>&1 || { echo "teardown-log: jq is not installed on the server"; exit 1; }
-MAX_LINES="${TEARDOWN_LOG_SHOW:-15}"
-[[ "$MAX_LINES" =~ ^[0-9]{1,2}$ ]] && (( MAX_LINES >= 1 && MAX_LINES <= 17 )) || MAX_LINES=15
+MAX_LINES=15
+# The byte cap (64 MB). TEARDOWN_LOG_MAX_BYTES may only lower it (the tests use a small cap to reach the cut-short path).
+MAX_BYTES=67108864
+[[ "${TEARDOWN_LOG_MAX_BYTES:-}" =~ ^[1-9][0-9]{0,7}$ ]] && (( TEARDOWN_LOG_MAX_BYTES < MAX_BYTES )) && MAX_BYTES="$TEARDOWN_LOG_MAX_BYTES"
 
 ps_out="$(timeout -k 1 3 docker ps --filter label=io.devos.service=api --filter status=running --format '{{.ID}}' 2>/dev/null)"; ps_rc=$?
 (( ps_rc == 0 )) || { echo "teardown-log: docker ps failed (exit $ps_rc)"; exit 1; }
@@ -21,24 +24,28 @@ ID="${ps_out%%$'\n'*}"
 [[ "$ID" =~ ^[0-9a-f]{12,64}$ ]] || { echo "teardown-log: docker ps printed an unexpected container id"; exit 1; }
 
 # Only the container's stdout (the API's JSON log sink); stderr is dropped. NUL bytes become \001 so jq refuses them.
-raw="$( { timeout -k 1 30 docker logs --tail 50000 "$ID" 2>/dev/null | head -c 67108864 | tr '\000' '\001' | grep -a -E '"msg":"(teardown-[a-z-]{1,40}|api-started)"' | tail -n 2000; printf 'rc=%s' "${PIPESTATUS[*]}"; } )"
+raw="$( { timeout -k 1 30 docker logs --tail 50000 "$ID" 2>/dev/null | head -c "$MAX_BYTES" | tr '\000' '\001' | grep -a -E '"msg":"(teardown-[a-z-]{1,40}|api-started)"' | tail -n 2000; printf 'rc=%s' "${PIPESTATUS[*]}"; } )"
 st="${raw##*rc=}"; out="${raw%rc=*}"
-# docker logs, head and tr must exit 0; grep exits 1 when nothing matched (not an error); tail 0.
-ST_RE='^0 0 0 [01] 0$'
+# head and tr must exit 0; grep exits 1 when nothing matched (not an error); tail 0. docker logs exits 0, or 141
+# (SIGPIPE, passed on by timeout) when head stopped at the byte cap: the read was cut short, not failed.
+ST_RE='^(0|141) 0 0 [01] 0$'
 [[ "$st" =~ $ST_RE ]] || { echo "teardown-log: the container log could not be read (exit status docker/head/tr/grep/tail: ${st// //})"; exit 1; }
+cut=""; [[ "${BASH_REMATCH[1]}" == 141 ]] && cut=" (read cut short at the ${MAX_BYTES}-byte cap)"
 
 read -r -d '' SHAPE <<'JQ'
 def code: type == "string" and test("\\A[a-z0-9][a-z0-9_:/.-]{0,79}\\z");
 def uuid: type == "string" and test("\\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\z");
+# A stop reason (teardown-sweep.ts `stopReason`) runs to about 150 characters: stage, provider, kind, call, http and graphql slug.
+def reason: type == "string" and test("\\A[a-z0-9][a-z0-9_:/.-]{0,199}\\z");
 def ts: type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z\\z");
 def opt(f): (. == null) or f;
 (try fromjson catch null) as $v
 | if ($v | type) != "object" or ($v.ts | ts | not) then "drop"
   elif $v.msg == "api-started" then
     if ($v.teardownSweep | type) == "boolean" and (($v.linearSync | type) == "boolean")
-    then "start \($v.ts) teardownSweep=\($v.teardownSweep) linearSync=\($v.linearSync)" else "drop" end
+    then "start \($v.ts) teardownSweep=\($v.teardownSweep) linearSync=\($v.linearSync)" else "start present but with an unexpected shape" end
   elif ($v.msg | code) and ($v.msg | startswith("teardown-")) and ($v.level | opt(. == "info" or . == "warn" or . == "error"))
-       and ($v.code | opt(code)) and ($v.reason | opt(code)) and ($v.projectId | opt(uuid)) and ($v.approvalId | opt(uuid)) then
+       and ($v.code | opt(code)) and ($v.reason | opt(reason)) and ($v.projectId | opt(uuid)) and ($v.approvalId | opt(uuid)) then
     "line \($v.ts) \($v.msg)"
     + (if $v.code then " code=\($v.code)" else "" end)
     + (if $v.reason then " reason=\($v.reason)" else "" end)
@@ -53,7 +60,7 @@ lines="$(printf '%s\n' "$parsed" | grep -a '^line ' | sed 's/^line //')"
 n=0; [[ -n "$lines" ]] && n="$(printf '%s\n' "$lines" | grep -c .)"
 dropped="$(printf '%s\n' "$parsed" | grep -c '^drop$')"
 start="$(printf '%s\n' "$parsed" | grep -a '^start ' | tail -n 1 | sed 's/^start //')"
-echo "teardown log of the running API container: $n line(s) kept, $dropped dropped (unexpected shape)"
+echo "teardown log of the running API container: $n line(s) kept, $dropped dropped (unexpected shape)$cut"
 echo "api-started: ${start:-not in the last 50000 lines}"
 [[ -n "$lines" ]] && printf '%s\n' "$lines" | tail -n "$MAX_LINES"
 exit 0
