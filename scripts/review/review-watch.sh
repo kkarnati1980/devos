@@ -399,7 +399,8 @@ rerun_cigate() {  # sha
   grep -q 'FLOOR-GUARD KEEP ' <<<"$(jq -r .summary "$VDIR/$sha.json")" || return 0
   id="$(cat "$STATE/$sha.fgred")"
   [[ "$id" =~ ^[0-9]{1,20}$ ]] || { log "${sha:0:7}: no ci-gate run to re-run"; [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun"; return 0; }
-  # Pre-review L1: a run that is no longer failed (re-run by hand, or in progress) is never POSTed again.
+  # Pre-review L1: a run that is no longer failed (re-run by hand and green, say) is never POSTed again; a run still in
+  # progress is read again each tick and decided only once it has finished (rule 41 below).
   # a1-1a-i-B1 (DEVOS-280; the rerun_cigate half of rules 41, 43, 45 and 47): the single-run answer is a proof only
   # when it is read whole. It is kept as bytes in a file (never a shell variable or a pipe), accepted by the strict-JSON
   # validator (rule 47), and only then read by jq from that file. It must be one complete run by RUN_DEF, the same
