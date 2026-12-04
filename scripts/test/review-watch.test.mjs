@@ -1140,7 +1140,8 @@ test("AT23 (a1-1a): without App lines the watcher is unchanged; the env file is 
     'chain_safe "$ENVF"',
     '( umask 077; cat -- "$ENVF" > "$ENVS" ) 2>/dev/null || die "cannot read $ENVF; no status posted this tick"']);
   assert.ok(src.indexOf("envf_ok || die") > 0 && src.indexOf("envf_ok || die") < src.indexOf('cat -- "$ENVF"'), "the env file is checked before its read");
-  assert.match(src, /grep -q -F 'GITHUB_APP_' "\$ENVS" \|\| APP_RC=\$\?/);
+  assert.match(src, /APP_N="\$\(LC_ALL=C grep -a -c -F 'GITHUB_APP_' "\$ENVS"\)" \|\| APP_RC=\$\?/);
+  assert.doesNotMatch(src, /grep -q[^\n]*GITHUB_APP_/, "PR324-r1-1: the App-mode test never uses grep -q");
   const gate = src.indexOf("if (( APP_MODE )); then\n  HB_NOTE="), loop = src.indexOf("for i in $(seq 0 $((count - 1))); do");
   assert.ok(gate > 0 && gate < loop, "the gate precedes the PR loop");
   assert.match(src.slice(gate, loop), /heartbeat \|\| true\n  exit 0\nfi/);
@@ -1220,6 +1221,20 @@ v=OUTER; g() { local v=x; cap v false; printf '%s|' "$?" "$v"; cap v echo hi; pr
     const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, /cannot read the watcher's uid; no status posted this tick/);
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR324-r1-1, rules 1 and 30): an App-line scan that finds a match and then fails to read stops the tick", async () => {
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-grep-"));
+  try {
+    // Stands in for a read error after a match: the App-line count prints a number, then grep exits 2.
+    const real = execFileSync("sh", ["-c", "command -v grep"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "grep"), `#!/bin/sh\ncase "$*" in *"-c -F GITHUB_APP_"*) ${real} "$@"; exit 2;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /cannot read the App settings in .*github-review\.env; no status posted this tick/);
     assert.deepEqual(M.reqs, [], "no request of any kind");
   } finally { fs.rmSync(shim, { recursive: true, force: true }); }
 });

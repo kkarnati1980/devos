@@ -227,8 +227,12 @@ unset GH_TOKEN_VAL
 # anything else is a read error and stops the tick (never "no App lines"). a1 pre-review L3: the name may appear anywhere
 # on the line (leading blanks, `export `, a BOM, a comment), so a mistyped App line fails closed (App mode, not ready)
 # and never leaves the watcher doing PR work with the personal token.
-APP_MODE=0; APP_RC=0; grep -q -F 'GITHUB_APP_' "$ENVS" || APP_RC=$?
-case "$APP_RC" in 0) APP_MODE=1 ;; 1) ;; *) die "cannot read the App settings in $ENVF; no status posted this tick" ;; esac
+# Codex PR324-r1-1 (rule 30): never `grep -q`, which may exit 0 on a match even when a later read fails. `grep -c`
+# reads the whole snapshot, so any read error is its exit status 2; only 0 or 1 with a number counts. That one full
+# read also covers the token's `sed … q` read above, which stops at its line: no request is made before this check.
+APP_MODE=0; APP_RC=0; APP_N="$(LC_ALL=C grep -a -c -F 'GITHUB_APP_' "$ENVS")" || APP_RC=$?
+[[ ( "$APP_RC" == 0 || "$APP_RC" == 1 ) && "$APP_N" =~ ^[0-9]+$ ]] || die "cannot read the App settings in $ENVF; no status posted this tick"
+(( APP_N == 0 )) || APP_MODE=1
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error
   local method="$1" path="$2" body="${3:-}" code out
   # a0b-4 (rule 24 a): curl itself parses the final answer's headers (%{header_json}, curl 7.83+) and they are kept
