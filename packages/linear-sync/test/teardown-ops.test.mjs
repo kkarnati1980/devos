@@ -429,6 +429,29 @@ test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDe
     const r = await c.mutate("mutation { projectArchive(id: \"x\") { success } }", {}, { refusalRoot: "projectArchive" }).catch((e) => e);
     assert.equal(r.refusal, true, `named root, data ${JSON.stringify(data)}`);
   }
+  // M2.6 7i (Codex PR328-r5): the lookup is a strict read. An omitted or mistyped archivedAt/description, or a
+  // non-array list, is bad-response; through the ops, a refusal followed by such a lookup never trashes.
+  const good = { id: "lp1", description: `Mirror\n\ndevos-ref: project/${PID}`, archivedAt: null };
+  const { archivedAt: _a, ...noArch } = good; const { description: _d, ...noDesc } = good;
+  for (const projects of [{ nodes: [noArch] }, { nodes: [noDesc] }, { nodes: [{ ...good, archivedAt: 0 }] }, { nodes: [{ ...good, archivedAt: "" }] },
+    { nodes: [{ ...good, archivedAt: true }] }, { nodes: [{ ...good, description: 5 }] }, { nodes: null }, {}, null]) {
+    const fetchImpl = async (_u, init) => {
+      const q = JSON.parse(init.body).query; sentStrict.push(/projectDelete/.test(q) ? "trash" : /projectArchive/.test(q) ? "archive" : "lookup");
+      if (/projects\(/.test(q)) return new Response(JSON.stringify({ data: { projects } }), { status: 200 });
+      return /projectDelete/.test(q) ? new Response(JSON.stringify({ data: { projectDelete: { success: true } } }), { status: 200 })
+        : new Response(JSON.stringify({ errors: [ue] }), { status: 200 });
+    };
+    const sentStrict = [];
+    const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {}, fetchImpl }));
+    await assert.rejects(api.projectState("lp1"), (e) => e.code === "bad-response", JSON.stringify(projects));
+    sentStrict.length = 0;
+    const [project] = linearTeardownOps(fakeDb(), api, PID, makeError);
+    await assert.rejects(project.remove(row), (e) => e.code === "bad-response" && /^linear project lookup: /.test(e.message), JSON.stringify(projects));
+    assert.deepEqual(sentStrict, ["archive", "lookup"], `no trash: ${JSON.stringify(projects)}`);
+  }
+  assert.deepEqual(await graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+    fetchImpl: async () => new Response(JSON.stringify({ data: { projects: { nodes: [{ ...good, archivedAt: "2026-12-04T00:00:00Z" }] } } }), { status: 200 }) })).projectState("lp1"),
+    { ...good, archivedAt: "2026-12-04T00:00:00Z" });
   // End to end (real client + graphqlApi + ops): a 200 INVALID_INPUT refusal on the archive trashes under the lock;
   // the same body on a 400 does not.
   for (const [status, trashed] of [[200, true], [400, false]]) {

@@ -204,8 +204,17 @@ export function graphqlApi(client: LinearClient): LinearApi & LinearTeardownApi 
     async projectState(id) {
       const d = await client.query<{ projects: Conn<{ id: string; description: string | null; archivedAt: string | null }> }>(
         `query($id: ID!) { projects(filter: { id: { eq: $id } }, includeArchived: true) { nodes { id description archivedAt } } }`, { id });
-      const p = d.projects.nodes.find((x) => x.id === id);
-      return p ? { id: p.id, description: p.description ?? null, archivedAt: p.archivedAt ?? null } : null;
+      // M2.6 7i (strict reads; Codex PR328-r5): the purge decides on this answer, so it is checked, never normalised.
+      // `nodes` must be an array; a node with this id must carry `description` (string or null) and `archivedAt`
+      // (null or a non-empty string), both present. Anything else is an unconfirmed answer (bad-response).
+      const nodes = (d as { projects?: { nodes?: unknown } } | null)?.projects?.nodes;
+      if (!Array.isArray(nodes)) throw new LinearError("bad-response", "Linear answered the project lookup without a project list");
+      const p = nodes.find((x) => !!x && typeof x === "object" && (x as { id?: unknown }).id === id) as Record<string, unknown> | undefined;
+      if (!p) return null;
+      const okDesc = "description" in p && (p.description === null || typeof p.description === "string");
+      const okArch = "archivedAt" in p && (p.archivedAt === null || (typeof p.archivedAt === "string" && p.archivedAt.length > 0));
+      if (!okDesc || !okArch) throw new LinearError("bad-response", "Linear answered the project lookup with a malformed project");
+      return { id, description: p.description as string | null, archivedAt: p.archivedAt as string | null };
     },
     async projectStatusId(type) {
       // Workspace project statuses; several can share a type, the lowest position wins (as for issue states).
