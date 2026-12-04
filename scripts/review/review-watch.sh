@@ -9,6 +9,10 @@
 #   is taken by cap with its status checked; every function called under ||, && or if checks each read and write itself;
 #   ci-gate alone decides a FLOOR-GUARD KEEP (rule 40 a: the watcher only starts its re-run); the drain reaches every
 #   stored verdict; a proof is a complete read (rule 40 b).
+# a1-1a-ii (DEVOS-280, part a1 of DEVOS-276, rules 1, 10, 26): the env file is checked as a trusted mode-600 regular
+#   file before its one read, in both modes, and read once into a private snapshot. Any GITHUB_APP_ line switches App
+#   mode on; an App-mode tick does no PR work at all (never ready in this part: the App-line and key checks arrive in
+#   a1-1b, the isolation probe in a1-2); only the heartbeat runs. Without App lines the watcher is unchanged.
 # v1.7.0 (DEVOS-282, part a0 of DEVOS-276, GI-3c, rules 11, 15-17): tick hardening. Before anything is made,
 #   chmodded, opened or locked, the temp base and the state dir must be places no other uid can rearrange; a missing
 #   state dir is made with mkdir and then checked like an existing one. A non-regular lock is moved aside (never
@@ -196,12 +200,37 @@ fi
 
 TMP="$(mktemp -d -p "$TBASE")"; chmod 700 "$TMP"; trap 'rm -rf -- "$TMP"' EXIT   # rule 16: made only in a safe temp base
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
-# Rule 33 (a1-1a-i; Codex PR323-r3-1): the token is read by a plain assignment whose own status is checked (pipefail),
-# never inside an argument of another command, so a failed read stops the tick and can never reach the auth header. The
+# Rule 26 (Codex PR322-r2-2): the env file is a trusted input in both modes, so it is checked before its one read, not
+# only in App mode: a regular file (never a symlink, so `cat` cannot be redirected), owned by the watcher's uid, with
+# mode exactly 600 (Codex PR322-r3-1: it holds the personal token, so no group or other bit at all), on a path no other
+# uid can replace (rule 15). Anything else stops the tick before the App-mode decision or any credential is read.
+envf_ok() {
+  [[ -f "$ENVF" && ! -L "$ENVF" ]] || { CHAIN_WHY="it is not a regular file"; return 1; }
+  local m; cap m stat -c '%u %a' -- "$ENVF" || { CHAIN_WHY="cannot stat it"; return 1; }   # rule 32
+  [[ "$m" =~ ^([0-9]+)\ ([0-7]{3,4})$ && "${BASH_REMATCH[1]}" == "$MY_UID" ]] || { CHAIN_WHY="it is not owned by $MY_USER"; return 1; }
+  [[ "${BASH_REMATCH[2]}" == 600 ]] || { CHAIN_WHY="its mode must be 600 (no group or other access)"; return 1; }
+  chain_safe "$ENVF"
+}
+envf_ok || die "cannot read $ENVF; no status posted this tick (not trusted: $CHAIN_WHY)"
+# v1.7.0 (Codex PR303-r1): the env file is read exactly once per tick, into a private snapshot; the token and the
+# App-mode test both read the snapshot. A read error stops the tick before any credential is loaded.
+ENVS="$TMP/env"
+( umask 077; cat -- "$ENVF" > "$ENVS" ) 2>/dev/null || die "cannot read $ENVF; no status posted this tick"
+# Rule 33 (Codex PR323-r3-1): the token is read by a plain assignment whose own status is checked (pipefail), never
+# inside an argument of another command, so a failed read stops the tick and can never reach the auth header. The
 # first match is taken by sed's own `q`, never by `| head -n1`, so no stage can be killed by SIGPIPE (Codex PR323-r1-1).
-GH_TOKEN_VAL="$(sed -n '/^GITHUB_REVIEW_TOKEN=/{s/^GITHUB_REVIEW_TOKEN=//p;q;}' "$ENVF" | tr -d '\r\n')" || die "cannot read $ENVF; no status posted this tick"
+GH_TOKEN_VAL="$(sed -n '/^GITHUB_REVIEW_TOKEN=/{s/^GITHUB_REVIEW_TOKEN=//p;q;}' "$ENVS" | tr -d '\r\n')" || die "cannot read $ENVF; no status posted this tick"
 ( umask 077; printf 'Authorization: Bearer %s\n' "$GH_TOKEN_VAL" > "$TMP/auth" ) || die "cannot write the request header; no status posted this tick"
 unset GH_TOKEN_VAL
+# Rule 1: App mode is on when the env file has ANY line containing GITHUB_APP_, set or empty, anywhere on the line
+# (leading blanks, `export `, a BOM, a comment), so a mistyped App line fails closed (App mode, not ready) and never
+# leaves the watcher doing PR work with the personal token. Codex PR324-r1-1 (rule 30): never `grep -q`, which may exit
+# 0 on a match even when a later read fails; `grep -c` reads the whole snapshot, so a read error is its exit status 2,
+# and only 0 or 1 with a number counts. That full read also covers the token's `sed … q` read, which stops at its line;
+# no request is made before this check.
+APP_MODE=0; APP_RC=0; APP_N="$(LC_ALL=C grep -a -c -F 'GITHUB_APP_' "$ENVS")" || APP_RC=$?
+[[ ( "$APP_RC" == 0 || "$APP_RC" == 1 ) && "$APP_N" =~ ^[0-9]+$ ]] || die "cannot read the App settings in $ENVF; no status posted this tick"
+(( APP_N == 0 )) || APP_MODE=1
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error
   local method="$1" path="$2" body="${3:-}" code out
   # a0b-4 (rule 24 a): curl itself parses the final answer's headers (%{header_json}, curl 7.83+) and they are kept
@@ -485,6 +514,7 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
 }
 
 
+HB_NOTE=""   # tick variable; never inherited from the service environment
 waiting=0           # PRs whose CI is not green yet (heartbeat)
 unreadable=0        # PRs whose workflow runs could not be read (heartbeat)
 tick_now="$(date +%s)" # DEVOS-116 pre-review: one clock read per tick, so heads first seen green together tie
@@ -499,7 +529,8 @@ count="$(jq 'length' <<<"$prs")"
 # codex-review-watch status, or the newest one's created_at is at least HEARTBEAT_SECONDS (at least 600) older than
 # GitHub's time. Due -> one POST, whatever its answer; the next tick decides again from GitHub alone. A failed or
 # unprovable read posts nothing. --dry-run reads nothing and writes nothing (AT17).
-HB_DESC_RE='^alive at [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z, [0-9]+ open PRs, [0-9]+ waiting for green CI(, [0-9]+ CI unreadable [(]token[)])?$'
+# a1-1a-ii (DEVOS-280): an App-mode tick does no PR work, so its heartbeat says so in place of a CI count.
+HB_DESC_RE='^alive at [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z, [0-9]+ open PRs(, [0-9]+ waiting for green CI(, [0-9]+ CI unreadable [(]token[)])?|, App mode: no PR work [(]not ready[)])$'
 HB_ISO_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
 hb_main() {  # -> HB_MAIN = the head of main; the answer must be exactly one JSON object with a 40-hex sha (rule 20)
   # PR320-r1-1 applied here too: the sha is checked inside jq (exactly 40 characters), since $(...) strips a final newline.
@@ -568,7 +599,8 @@ heartbeat() {
   # good-looking time and then fails posts nothing.
   local ts; cap ts date -u -d "@$HB_NOW" +%FT%TZ && [[ "$ts" =~ $HB_ISO_RE ]] || { log "heartbeat: cannot format GitHub's time; not posting"; return 1; }
   d="alive at $ts, $count open PRs"
-  d="$d, $waiting waiting for green CI"; (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
+  if [[ -n "$HB_NOTE" ]]; then d="$d, $HB_NOTE"
+  else d="$d, $waiting waiting for green CI"; (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"; fi
   [[ "$d" =~ $HB_DESC_RE ]] || { log "heartbeat: description has an unexpected shape; not posting"; return 1; }
   # Codex PR324-r4-2 (rule 34): heartbeat runs under `|| true`, so the body write is checked; a failed write posts nothing.
   jq -n --arg d "$d" '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json" \
@@ -580,6 +612,17 @@ heartbeat() {
   log "heartbeat posted on main ${HB_MAIN:0:7}"
 }
 log "open PRs: $count"
+
+# Rule 10, part a1-1a-ii (DEVOS-280): in App mode the tick does no PR work at all, and in this part it is never ready:
+# the App lines and key are checked in part a1-1b and the reviewer-isolation probe (rule 8) in part a1-2, so no App
+# value is read yet. Only the heartbeat runs (with the personal token, as before). No review, comment, status, drain,
+# retry-close or ci-gate re-run happens; without App lines nothing here runs.
+if (( APP_MODE )); then
+  HB_NOTE="App mode: no PR work (not ready)"
+  log "App mode: not ready: the App config checks arrive in part a1-1b; no PR work this tick"
+  heartbeat || true
+  exit 0
+fi
 
 
 for i in $(seq 0 $((count - 1))); do
