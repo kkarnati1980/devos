@@ -494,6 +494,15 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
   fi
   rm -rf -- "$kp"
   [[ -z "$APP_INST" || "$APP_INST" =~ ^[1-9][0-9]{0,15}$ ]] || { APP_WHY="GITHUB_APP_INSTALLATION_ID is not a number"; return 1; }
+  # Rule 28 (Codex PR322-r4-1): the values above were read through envval, which drops every CR, and a command
+  # substitution drops NUL bytes, so "1<CR>2" would pass as 12. The raw snapshot is therefore checked too: it holds no
+  # NUL byte, and every App line, byte for byte, is one whole-line pattern of its name (one optional CR at the very end,
+  # for a CRLF file). A value is valid only if its raw bytes are.
+  local all nonul badl
+  all="$(wc -c < "$ENVS")" && nonul="$(LC_ALL=C tr -d '\000' < "$ENVS" | wc -c)" || { APP_WHY="cannot read the App lines"; return 1; }
+  [[ "$all" == "$nonul" ]] || { APP_WHY="the env file holds a NUL byte"; return 1; }
+  badl="$(LC_ALL=C grep -a 'GITHUB_APP_' "$ENVS" | LC_ALL=C grep -a -c -v -E $'^(GITHUB_APP_ID=[1-9][0-9]{0,11}|GITHUB_APP_KEY=/[A-Za-z0-9._/-]+|GITHUB_APP_INSTALLATION_ID=([1-9][0-9]{0,15})?)\r?$' || true)"
+  [[ "$badl" == 0 ]] || { APP_WHY="an App line in the env file has a malformed value (a stray control character?)"; return 1; }
 }
 # Rule 11 (design note after Codex PR307-r5): the watcher never logs or trusts bytes it does not control. A failed
 # probe's reason is rebuilt from a closed set of codes, and a path is shown only when it is one the watcher itself

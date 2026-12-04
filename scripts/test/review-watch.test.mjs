@@ -994,6 +994,10 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "a BOM before the only App line": { extraEnv: () => `GITHUB_REVIEW_TOKEN=${TOKEN}\n\uFEFFGITHUB_APP_ID=424242\n`, want: /not ready: GITHUB_APP_ID is not a number/ },
     // Codex PR322-r1-1: with a valid id and key, an indented, exported or repeated optional line is not ignored.
     "an indented installation id (PR322-r1-1)": { extraEnv: (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${k}\n  GITHUB_APP_INSTALLATION_ID=7\n`, want: /not ready: an App line in the env file is not a plain GITHUB_APP_<name>= line/ },
+    // Codex PR322-r4-1 (rule 28): envval drops CRs and $(...) drops NULs, so the raw line bytes are what count.
+    "a CR inside the App id (PR322-r4-1)": { extraEnv: (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=4242\r42\nGITHUB_APP_KEY=${k}\n`, want: /not ready: an App line in the env file has a malformed value/ },
+    "a CR inside the installation id (PR322-r4-1)": { extraEnv: (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${k}\nGITHUB_APP_INSTALLATION_ID=7\r7\n`, want: /not ready: an App line in the env file has a malformed value/ },
+    "a NUL inside the App id (PR322-r4-1)": { extraEnv: (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=4242\u000042\nGITHUB_APP_KEY=${k}\n`, want: /not ready: the env file holds a NUL byte/ },
     "an exported installation id (PR322-r1-1)": { extraEnv: (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${k}\nexport GITHUB_APP_INSTALLATION_ID=7\n`, want: /not ready: an App line in the env file is not a plain GITHUB_APP_<name>= line/ },
     "an installation id set twice (PR322-r1-1)": { extraEnv: (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${k}\nGITHUB_APP_INSTALLATION_ID=\nGITHUB_APP_INSTALLATION_ID=7\n`, want: /not ready: GITHUB_APP_INSTALLATION_ID is set more than once/ },
     "only an empty App line": { extraEnv: () => `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_INSTALLATION_ID=\n`, want: /not ready: GITHUB_APP_ID is not a number/ },
