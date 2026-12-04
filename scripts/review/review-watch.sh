@@ -393,8 +393,9 @@ rerun_cigate() {  # sha
   local rj
   cap rj gh_api GET "/repos/$REPO/actions/runs/$id" || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
   # Codex PR330-r2-1: status and conclusion must be documented GitHub values; a completed run has a conclusion.
-  # Rule 41: the same RUN_DEF as ci_green, plus run_attempt, and the run must be the one asked for (rule 43). Rule 44:
-  # the answer's id is compared in canonical form (`+ 0`), since jq 1.7 keeps a number's source text (777.0 is run 777).
+  # Rule 41: the same RUN_DEF as ci_green, plus run_attempt, and the run must be the one asked for (rule 43). Rule 45:
+  # run_ok's safe_id already refuses an id whose jq text is not a canonical integer (777.0 on jq 1.7), so the text
+  # compared here is canonical; `+ 0` is only a backstop.
   cap info jq -r -s --arg id "$id" "$RUN_DEF"' if length == 1 and (.[0] | run_ok) and (.[0].id + 0 | tostring) == $id
       and (.[0].run_attempt | type) == "number" and (.[0].run_attempt | . == floor)
     then .[0] | "\(.status) \(.conclusion) \(.run_attempt)" else "bad" end' <<<"$rj" \

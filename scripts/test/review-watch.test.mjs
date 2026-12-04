@@ -1756,7 +1756,7 @@ test("AT22/AT23 (rule 40 b, PR330-r1-1 and r1-2): an incomplete newest codex-rev
   assert.deepEqual(M.reruns, [777], r3.out);
 });
 
-test("AT22 (rules 43 and 44, part B): the ci-gate re-run reads back the run it asked for, compared in canonical form", async () => {
+test("AT22 (rules 43 and 44, part B): the ci-gate re-run reads back the run it asked for, in canonical form", async () => {
   const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
   const keep = path.join(dir, "runner-b44.sh");
   fs.writeFileSync(keep, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:7 build step only", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
@@ -1773,11 +1773,20 @@ test("AT22 (rules 43 and 44, part B): the ci-gate re-run reads back the run it a
   assert.match(r1.out, /not a complete answer/, r1.out);
   assert.deepEqual(M.reruns, [], "no re-run from another run's answer");
   assert.ok(!fs.existsSync(path.join(W(), `${s1}.cigate-rerun`)), "not marked done");
-  // (2) Rule 44: the same run written as 777.0 is run 777: re-run once.
+  // (2) Rule 45: the run written as 777.0 is not a canonical integer on jq 1.7: read again, no POST, not done. On jq 1.6
+  // the parser has made it 777, whose text is canonical, so it is run 777 and is re-run once.
+  const jq17 = !/^jq-1\.[0-6]\b/.test(execFileSync("jq", ["--version"], { encoding: "utf8" }).trim());
   const s2 = "b44e".repeat(10); setup(s2, 481);
   M.runRewrite = (t) => t.replace('"id":777', '"id":777.0');
   const r2 = await tick([], { REVIEW_RUNNER: keep });
-  assert.doesNotMatch(r2.out, /not a complete answer/, r2.out);
+  if (jq17) {
+    assert.match(r2.out, /not a complete answer/, r2.out);
+    assert.deepEqual(M.reruns, [], "no re-run from a non-canonical answer");
+    assert.ok(!fs.existsSync(path.join(W(), `${s2}.cigate-rerun`)), "not marked done");
+    // the canonical answer next tick is run 777: re-run once
+    M.runRewrite = null;
+    await tick([], { REVIEW_RUNNER: "/bin/false" });
+  }
   assert.deepEqual(M.reruns, [777], r2.out);
 });
 
