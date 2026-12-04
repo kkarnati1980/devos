@@ -1046,7 +1046,7 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
   // (1) Rule 41: one incomplete run makes the list unreadable: nothing is reviewed.
   const forms = [{ id: null }, { id: 1.5 }, { workflow_id: 2.5 }, { workflow_id: 0 }, { path: undefined }, { path: `${CI}\u0001` },
     { status: "done" }, { conclusion: undefined }, { status: "completed", conclusion: "" }, { status: "in_progress", conclusion: "success" },
-    { head_sha: "0".repeat(40) }, { head_sha: null }];   // PR331-r4-1 (rule 43): a green run for another SHA, or with no head_sha
+    { head_sha: "0".repeat(40) }, { head_sha: null }, { id: 1e100 }, { workflow_id: 2 ** 53 }];   // PR331-r4-1 (rule 43): a green run for another SHA, or with no head_sha
   for (const [i, bad] of forms.entries()) {
     reset();
     const s = `a1e${i.toString(16)}`.repeat(10); scrub(s);
@@ -1068,9 +1068,17 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
     await tick([], { REVIEW_RUNNER: runner });
     assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), true, `created_at ${ca}: reviewed once green`);
   }
+  // (2d) PR331-r5-2 (rule 44): a failed ci.yml run and a newer green ci-gate.yml run under one workflow_id contradict
+  // each other: the list is unreadable, never "latest of one workflow is green".
+  reset();
+  { const s = "a8e0".repeat(10); scrub(s);
+    M.runs = [{ ...ok, conclusion: "failure" }, { ...ok, id: 603, path: CG }]; M.prs = pr(460, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /not a complete answer/, r.out);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, "a contradictory list is not reviewed"); }
   // (2c) PR331-r1: the list is complete or unreadable. A total_count the pages do not reach, a list longer than 30
   // pages, and two snapshots of one run id (a run re-run between page reads) each make it unreadable: not reviewed.
-  const many = (n, last) => Array.from({ length: n }, (_, k) => ({ ...ok, id: 10000 + k, workflow_id: 100 + k, ...(k === n - 1 ? last : {}) }));
+  const many = (n, last) => Array.from({ length: n }, (_, k) => ({ ...ok, id: 10000 + k, workflow_id: 100 + k, path: `.github/workflows/w${k}.yml`, ...(k === n - 1 ? last : {}) }));
   const lists = [["a total the pages do not reach", many(3, {}), 4],
     ["a list longer than 30 pages", many(3001, {}), null],
     ["two snapshots of one run", [{ ...ok, status: "in_progress", conclusion: null }, { ...ok }], null],

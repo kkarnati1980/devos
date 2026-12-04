@@ -258,15 +258,19 @@ FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, n
 # already proves, never from a formatted string. created_at is not read, so it is not checked. Rule 43 (design note
 # after Codex PR331-r4-1): a run answer is about the SHA asked for: every listed run's head_sha equals that SHA, so the
 # query filter is proved, never trusted. Identity is part of completeness: what a decision is about is checked like
-# what it reads.
-RUN_DEF='def run_ok: type == "object" and (.id | type) == "number" and (.id | . == floor and . > 0)
+# what it reads. Rule 44 (design note after Codex PR331-r5): a number used as an identity is a safe integer
+# (1..2^53-1), so jq neither rounds it nor prints it in E notation; and an answer must be consistent with itself:
+# workflow_id and path name one workflow both ways (one path per workflow_id, one workflow_id per path), or the
+# list is unreadable.
+RUN_DEF='def safe_id: type == "number" and . == floor and . > 0 and . <= 9007199254740991;
+  def run_ok: type == "object" and (.id | safe_id)
     and (.status | type) == "string"
     and (.status | IN("requested", "queued", "pending", "waiting", "in_progress", "completed"))
     and has("conclusion")
     and ((.status == "completed" and (.conclusion | IN("success", "failure", "neutral", "cancelled", "skipped",
             "timed_out", "action_required", "stale", "startup_failure")))
          or (.status != "completed" and .conclusion == null));
-  def list_run_ok: run_ok and (.workflow_id | type) == "number" and (.workflow_id | . == floor and . > 0)
+  def list_run_ok: run_ok and (.workflow_id | safe_id)
     and (.path | type) == "string" and (.path | length) > 0 and (.path | test("[[:cntrl:]]") | not)
     and .head_sha == $sha;'
 CG_WF=".github/workflows/ci-gate.yml"
@@ -280,7 +284,8 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
   # a missing id, workflow_id, path, status or conclusion makes the whole list unreadable (3), so no
   # grouping, match or "no failed ci-gate run" is ever drawn from a partial answer. PR331-r1-2: run ids are unique in
   # the list; two snapshots of one run (pages read while it was re-run) make it ambiguous, so it is unreadable too.
-  jq -e --arg sha "$1" "$RUN_DEF"' all(.[]; list_run_ok) and (map(.id) | unique | length) == length' <<<"$runs" >/dev/null || { log "${1:0:7}: the workflow-run list is not a complete answer"; return 3; }
+  jq -e --arg sha "$1" "$RUN_DEF"' all(.[]; list_run_ok) and (map(.id) | unique | length) == length
+      and ([.[] | [.workflow_id, .path]] | unique | (map(.[0]) | unique | length) == length and (map(.[1]) | unique | length) == length)' <<<"$runs" >/dev/null || { log "${1:0:7}: the workflow-run list is not a complete answer"; return 3; }
   if jq -e '[group_by(.workflow_id)[] | max_by(.id)] as $latest
          | ($latest | length) > 0 and all($latest[]; .status == "completed"
            and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))' \
