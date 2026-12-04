@@ -301,12 +301,14 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
     # Rule 34 (PR324-r4 sweep): ci_green runs under `set +e`, so the id is taken by cap (jq's own first(), no pipe) and
     # its write is checked; a failure is an unreadable head (3), never a head with no ci-gate run to re-run.
     # Rule 41 (Codex PR330-r3-2): no `// empty`. "No failed ci-gate run" is an empty match list, and a matched run
-    # without an integer id is an error (3), so a partial answer can never read as "none".
+    # without an integer id is an error (3), so a partial answer can never read as "none". Rule 44 (pre-review of
+    # a1-1a-i-A2): `+ 0` makes jq print the id in canonical form; jq 1.7 keeps a number's source text, so 100E1 or
+    # 1.000 would otherwise be recorded as written and build a wrong re-run path.
     local cg
     cap cg jq -r --arg cg "$CG_WF" '[[group_by(.workflow_id)[] | max_by(.id)][]
          | select(.path == $cg and .conclusion == "failure")]
          | if length == 0 then "" elif (.[0].id | type) == "number" and (.[0].id | . == floor and . > 0)
-           then (.[0].id | tostring) else error("ci-gate run without an id") end' <<<"$runs" || return 3
+           then (.[0].id + 0 | tostring) else error("ci-gate run without an id") end' <<<"$runs" || return 3
     printf '%s' "$cg" > "$TMP/cigate.$1" || return 3
     return 4
   fi

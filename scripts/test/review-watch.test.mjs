@@ -17,7 +17,7 @@ const PR_SHA = "d".repeat(40);
 
 let srv, port, dir;
 let M;
-const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, runsTotal: null, runsOnePage: false, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
+const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, runsTotal: null, runsOnePage: false, runsRewrite: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
 
 before(async () => {
   reset();
@@ -44,8 +44,10 @@ before(async () => {
         const runsFor = () => M.runs.map((r) => ("head_sha" in r ? r : { ...r, head_sha: hs }));  // per answer; M.runs is shared
         if (M.runs) {   // paginated as GitHub does, with total_count (PR331-r1-1); M.runsTotal overrides the total
           const per = Number(url.searchParams.get("per_page") || 30), page = Number(url.searchParams.get("page") || 1);
-          if (M.runsOnePage) return send(200, { total_count: M.runsTotal ?? M.runs.length, workflow_runs: runsFor() }); // PR331-r3-1: ignores per_page
-          return send(200, { total_count: M.runsTotal ?? M.runs.length, workflow_runs: runsFor().slice((page - 1) * per, page * per) });
+          // A2 pre-review: M.runsRewrite edits the raw JSON text, so a test can send a number GitHub could write as 100E1.
+          const raw = (o) => send(200, M.runsRewrite ? M.runsRewrite(JSON.stringify(o)) : o);
+          if (M.runsOnePage) return raw({ total_count: M.runsTotal ?? M.runs.length, workflow_runs: runsFor() }); // PR331-r3-1: ignores per_page
+          return raw({ total_count: M.runsTotal ?? M.runs.length, workflow_runs: runsFor().slice((page - 1) * per, page * per) });
         }
         return send(200, { total_count: 1, workflow_runs: [M.green
           ? { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", head_sha: hs, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }
@@ -1057,6 +1059,8 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
     assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `${JSON.stringify(bad)}: not reviewed`);
   }
   // (2) Rule 42 a: an older success whose created_at is impossible or sorts later never hides the newer failed run.
+  // The impossible and late values tell the old created_at order from id order; null sorts lowest under both, so it
+  // only shows that a null created_at is not read.
   for (const [i, ca] of ["2026-99-99T00:00:00Z", "9999-12-31T23:59:59Z", "zzz", null].entries()) {
     reset();
     const s = `a2e${i}`.repeat(10); scrub(s);
@@ -1079,18 +1083,20 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
   // (2c) PR331-r1: the list is complete or unreadable. A total_count the pages do not reach, a list longer than 30
   // pages, and two snapshots of one run id (a run re-run between page reads) each make it unreadable: not reviewed.
   const many = (n, last) => Array.from({ length: n }, (_, k) => ({ ...ok, id: 10000 + k, workflow_id: 100 + k, path: `.github/workflows/w${k}.yml`, ...(k === n - 1 ? last : {}) }));
-  const lists = [["a total the pages do not reach", many(3, {}), 4],
-    ["a list longer than 30 pages", many(3001, {}), null],
-    ["two snapshots of one run", [{ ...ok, status: "in_progress", conclusion: null }, { ...ok }], null],
-    ["a total over two pages that is one short", many(150, {}), 151],
-    ["3,001 runs on one oversized page (PR331-r3-1)", many(3001, {}), null, true],
-    ["150 runs on one oversized page (PR331-r3-1)", many(150, {}), null, true]];
-  for (const [i, [label, runs, total, onePage]] of lists.entries()) {
+  // A2 pre-review: each case asserts its own refusal line, so a case cannot pass on a different check.
+  const lists = [["a total the pages do not reach", many(3, {}), 4, false, /list length is not its total_count/],
+    ["a list longer than 30 pages", many(3001, {}), null, false, /list longer than 30 pages/],
+    ["two snapshots of one run", [{ ...ok, status: "in_progress", conclusion: null }, { ...ok }], null, false, /not a complete answer/],
+    ["a total over two pages that is one short", many(150, {}), 151, false, /list length is not its total_count/],
+    ["3,001 runs on one oversized page (PR331-r3-1)", many(3001, {}), null, true, /list longer than 30 pages/],
+    ["150 runs on one oversized page (PR331-r3-1)", many(150, {}), null, true, /page longer than 100 entries/]];
+  for (const [i, [label, runs, total, onePage, why]] of lists.entries()) {
     reset();
     const s = `a5e${i}`.repeat(10); scrub(s);
     M.runs = runs; M.runsTotal = total; M.runsOnePage = !!onePage; M.prs = pr(440 + i, s);
     const r = await tick([], { REVIEW_RUNNER: runner });
     assert.match(r.out, /cannot read workflow runs/, `${label}: ${r.out.slice(-400)}`);
+    assert.match(r.out, why, `${label}: refused by its own check: ${r.out.slice(-400)}`);
     assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `${label}: not reviewed`);
   }
   // a complete green list over two pages is read whole and reviewed once
@@ -1113,6 +1119,16 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
   M.prs = pr(430, s3);
   await tick([], { REVIEW_RUNNER: runner });
   assert.equal(fs.readFileSync(path.join(W(), `${s3}.fgred`), "utf8").trim(), "777");
+  // A2 pre-review (rule 44): a ci-gate id written as 100E1 or 1.000 is recorded in canonical form, never as written.
+  for (const [i, [form, want]] of [["100E1", "1000"], ["1.000", "1"]].entries()) {
+    reset();
+    const s = `a9e${i}`.repeat(10); scrub(s);
+    M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }, { ...ok, id: 4242, workflow_id: 3, path: CG, conclusion: "failure" }];
+    M.runsRewrite = (t) => t.replace('"id":4242', `"id":${form}`);
+    M.prs = pr(470 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.readFileSync(path.join(W(), `${s}.fgred`), "utf8").trim(), want, `${form}: ${r.out.slice(-400)}`);
+  }
   // floor guard red with no ci-gate run: reviewable, and the record is none
   reset();
   const s4 = "a4e0".repeat(10); scrub(s4);
