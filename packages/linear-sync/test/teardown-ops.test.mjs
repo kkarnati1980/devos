@@ -2,7 +2,7 @@
 // archives it (never deletes it); every write runs under the sync's per-project advisory lock; errors carry fixed text.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { LinearClient, LinearError, LINEAR_KEY_NOT_SET, graphqlApi, graphqlDetail, hasRateLimit, linearTeardownOps, linearScanner, withSyncLock, TEARDOWN_LOCK_WAIT_MS } from "../dist/index.js";
+import { LinearClient, LinearError, LINEAR_KEY_NOT_SET, graphqlApi, graphqlDetail, hasRateLimit, isKnownDetail, KNOWN_GRAPHQL_CODES, linearTeardownOps, linearScanner, withSyncLock, TEARDOWN_LOCK_WAIT_MS } from "../dist/index.js";
 
 const PID = "11111111-2222-4333-8444-555555555555";
 const OTHER = "99999999-2222-4333-8444-555555555555";
@@ -266,6 +266,22 @@ test("DEVOS-284: a GraphQL error and success false carry fixed detail slugs (gra
     await assert.rejects(unconfirmed.archiveProject("lp1"), (e) => e.code === "bad-response" && /did not confirm project archive/.test(e.message));
   }
   assert.equal(graphqlDetail("ENTITY_NOT_FOUND"), "graphql-entity-not-found");
+  // Codex PR327-r1: only a known Linear code is named; any other code-shaped string (an id, a token) is graphql-other.
+  for (const v of ["abc123token", "LIN_API_9F8E7D", "invalid_input", "FOO"]) assert.equal(graphqlDetail(v), "graphql-other", v);
+  await assert.rejects(errs("SECRET_TOKEN_123").archiveProject("lp1"), (e) => e.detail === "graphql-other");
+  await assert.rejects(errsOf([{ message: "x", extensions: { code: "TOKEN_ABC" } }], 400).archiveProject("lp1"), (e) => e.detail === "graphql-other");
+  assert.equal(isKnownDetail("graphql-abc123token"), false); assert.equal(isKnownDetail("graphql-forbidden"), true); assert.equal(isKnownDetail("refused"), true);
+  {
+    const db = fakeDb(); const L = fakeApi(db);
+    const [project] = linearTeardownOps(db, L.api, PID, makeError);
+    L.api.archiveProject = async () => { throw new LinearError("http", "x", 400, undefined, "graphql-abc123token"); };
+    await assert.rejects(project.remove(row), (e) => e.message === "linear project archive: HTTP 400");
+    L.api.archiveProject = async () => { throw new LinearError("graphql", "x", undefined, undefined, "graphql-abc123token"); };
+    await assert.rejects(project.remove(row), (e) => e.message === "linear project archive: graphql-other");
+  }
+  // The same closed list as apps/api's LINEAR_DETAIL_CODES (pinned there too).
+  assert.deepEqual([...KNOWN_GRAPHQL_CODES], ["AUTHENTICATION_ERROR", "BAD_USER_INPUT", "CONFLICT", "ENTITY_NOT_FOUND", "FEATURE_NOT_ACCESSIBLE", "FORBIDDEN",
+    "GRAPHQL_ERROR", "GRAPHQL_VALIDATION_FAILED", "INTERNAL", "INTERNAL_SERVER_ERROR", "INVALID_INPUT", "LOCK_TIMEOUT", "RATELIMITED", "UNAUTHENTICATED", "USER_ERROR"]);
 });
 
 test("GraphQL: no status of the type, or a refused archive, fails closed", async () => {

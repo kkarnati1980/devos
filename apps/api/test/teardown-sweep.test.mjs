@@ -8,7 +8,7 @@ import { TeardownError } from "@devos/teardown";
 import { KkSessionRegistry } from "../dist/auth.js";
 import { Approvals, isUsablePurgeGrant, MemoryApprovalStore, MEMORY_ARCHIVE_RETIRED_BY, parseCard, replacedReason, REASON_MAX, REPLACEABLE_REASON_MAX } from "../dist/approvals.js";
 import {
-  TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, stopReason, istClock, withLimit, PurgeTimeout,
+  TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, stopReason, LINEAR_DETAIL_CODES, istClock, withLimit, PurgeTimeout,
   PURGE_ACTION, PURGE_STOPPED_ACTION, KEEP_ARCHIVED_MS, PURGE_TIME_LIMIT_MS, ARCHIVE_RETIRED_BY, STOP_REPLACED_REASON,
 } from "../dist/teardown-sweep.js";
 import { buildTeardownSweep, purgeCardAuthorizer } from "../dist/teardown-runtime.js";
@@ -580,6 +580,14 @@ test("DEVOS-284: stopReason keeps only fixed forms; Linear text, ids and unknown
   assert.equal(stopReason(`archive of linear project ${P} was refused by linear (http 403): the token lacks the permission`), "archive:linear/project");
   assert.equal(stopReason("purge preflight: something"), undefined);
   assert.equal(stopReason(42), undefined);
+  // Codex PR327-r1: only known causes are kept; a code-shaped value that is not a known Linear code is dropped.
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: graphql-abc123token`), "delete:linear/project:linear-project-archive");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: HTTP 400 graphql-lin-api-9f8e7d`), "delete:linear/project:linear-project-archive");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: graphql-other`), "delete:linear/project:linear-project-archive:graphql-other");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: bad-response`), "delete:linear/project:linear-project-archive:bad-response");
+  // The same closed list as @devos/linear-sync's KNOWN_GRAPHQL_CODES (pinned there too).
+  assert.deepEqual([...LINEAR_DETAIL_CODES], ["AUTHENTICATION_ERROR", "BAD_USER_INPUT", "CONFLICT", "ENTITY_NOT_FOUND", "FEATURE_NOT_ACCESSIBLE", "FORBIDDEN",
+    "GRAPHQL_ERROR", "GRAPHQL_VALIDATION_FAILED", "INTERNAL", "INTERNAL_SERVER_ERROR", "INVALID_INPUT", "LOCK_TIMEOUT", "RATELIMITED", "UNAUTHENTICATED", "USER_ERROR"]);
   assert.equal(stopReason(`delete of Linear Project x failed: y`), "delete:provider");
 });
 

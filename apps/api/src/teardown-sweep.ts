@@ -267,7 +267,24 @@ const teardownStop = (e: unknown): { code: string; retryable: boolean; reason?: 
 
 const STOP_STAGES = ["lookup", "archive", "restore", "delete"] as const;
 const LINEAR_CALLS = ["project lookup", "project archive", "project trash", "project complete", "project restart", "leftover scan"] as const;
-const SLUG_CAUSE = /^[a-z0-9]+(-[a-z0-9]+){0,8}$/;
+/**
+ * DEVOS-284 (Codex PR327-r1): the Linear GraphQL codes a reason may name, as `@devos/linear-sync`'s
+ * `KNOWN_GRAPHQL_CODES` (the api build does not depend on that package; a test in each pins the same list). Any other
+ * cause is dropped from the reason, so a code-shaped id or credential can never reach a log.
+ */
+export const LINEAR_DETAIL_CODES: readonly string[] = [
+  "AUTHENTICATION_ERROR", "BAD_USER_INPUT", "CONFLICT", "ENTITY_NOT_FOUND", "FEATURE_NOT_ACCESSIBLE", "FORBIDDEN",
+  "GRAPHQL_ERROR", "GRAPHQL_VALIDATION_FAILED", "INTERNAL", "INTERNAL_SERVER_ERROR", "INVALID_INPUT", "LOCK_TIMEOUT",
+  "RATELIMITED", "UNAUTHENTICATED", "USER_ERROR",
+];
+const GRAPHQL_CAUSES: ReadonlySet<string> = new Set(["graphql-other", "graphql-nocode",
+  ...LINEAR_DETAIL_CODES.map((c) => `graphql-${c.toLowerCase().replace(/_/g, "-")}`)]);
+/** A cause a reason may keep: `refused`, `bad-response`, a known GraphQL slug, or `http-<status>[-<known slug>]`. */
+const knownCause = (c: string): boolean => {
+  if (c === "refused" || c === "bad-response" || GRAPHQL_CAUSES.has(c)) return true;
+  const h = /^http-[1-5][0-9]{2}(?:-(.+))?$/.exec(c);
+  return !!h && (h[1] === undefined || GRAPHQL_CAUSES.has(h[1]));
+};
 
 /**
  * DEVOS-284: a fixed-form reason for a teardown stop, read from teardown's own message forms only
@@ -293,7 +310,7 @@ export function stopReason(message: unknown): string | undefined {
     // DEVOS-284 pre-review: an HTTP status (with the GraphQL slug sent on it, if any) becomes `http-400[-graphql-<code>]`.
     const http = /^HTTP ([1-5][0-9]{2})(?: (graphql-[a-z0-9]+(?:-[a-z0-9]+){0,5}))?$/.exec(raw);
     const cause = http ? `http-${http[1]}${http[2] ? `-${http[2]}` : ""}` : raw;
-    return `${where}:linear-${call.replace(" ", "-")}${SLUG_CAUSE.test(cause) && cause.length <= 48 ? `:${cause}` : ""}`;
+    return `${where}:linear-${call.replace(" ", "-")}${knownCause(cause) ? `:${cause}` : ""}`;
   }
   return `${where}:provider`;
 }
