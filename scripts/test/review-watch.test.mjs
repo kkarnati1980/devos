@@ -1266,6 +1266,72 @@ test("AT23 (Codex PR339-r1-2, rule 52): a label record that is not whole holds a
   for (const sha of [head, old]) assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review").length, 1, "published once the label is whole");
 });
 
+test("AT23 (Codex PR339-r2-1, rule 52): a dangling-symlink label record defers publication on the open head, a stored verdict and the drain", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const head = "b1".repeat(20), stored = "b2".repeat(20), old = "b3".repeat(20);
+  M.prs = [
+    { number: 150, draft: false, user: { login: "kkarnati1980" }, head: { sha: head, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" },
+    { number: 151, draft: false, user: { login: "kkarnati1980" }, head: { sha: stored, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" },
+  ];
+  for (const [sha, n] of [[head, 150], [old, 152]]) {
+    fs.writeFileSync(path.join(dir, "watch", `${sha}.msg`), `### Codex review PR${n}-r1 — **PASS**\n\n- **Commit:** \`${sha}\`\n`);
+    fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), `success Codex PASS (PR${n}-r1)\n`);
+    fs.writeFileSync(path.join(dir, "watch", `${sha}.pr`), `${n}\n`);
+  }
+  fs.writeFileSync(path.join(dir, "verdicts", `${stored}.json`), JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] }));
+  for (const sha of [head, stored, old]) fs.symlinkSync(path.join(dir, "no-such-target"), path.join(dir, "watch", `${sha}.label`));
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.equal((r.out.match(/cannot read its review label/g) || []).length, 3, r.out);
+  for (const sha of [head, stored, old]) {
+    assert.ok(!M.statuses.some((x) => x.sha === sha && x.context === "codex-review"), "no status");
+    assert.ok(!M.comments.some((c) => String(c.body ?? c).includes(sha)), "no comment");
+  }
+  assert.ok(!M.comments.some((c) => String(c.body ?? c).includes("-manual")), "no fallback label");
+});
+
+test("AT23 (Codex PR339-r2-2, rule 52): a failed-attempt count with a leading zero (08) is malformed: the attempt is final, the tick does not abort", async () => {
+  reset(); clear();
+  M.green = true;
+  const sha = "b4".repeat(20);
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  M.prs = [{ number: 153, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const calls = path.join(dir, "calls153.log");
+  const failing = path.join(dir, "runner-fail153.sh");
+  fs.writeFileSync(failing, `#!/usr/bin/env bash\necho "$4" >> "${calls}"\necho 'ERROR: Quota exceeded.'\nexit 1\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.fails`), "08\n");
+  const r = await tick([], { REVIEW_RUNNER: failing });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /cannot read its failed-attempt count; this attempt is final/, r.out);
+  assert.ok(!fs.existsSync(path.join(dir, "watch", `${sha}.retry_at`)), "no back-off is scheduled");
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "error").length, 1, "the error status is published once");
+  const r2 = await tick([], { REVIEW_RUNNER: failing });
+  assert.equal(r2.code, 0, r2.out);
+  assert.equal(fs.readFileSync(calls, "utf8").trim().split("\n").length, 1, "the runner is not run again");
+});
+
+test("AT23 (Codex PR339-r2-2, rule 52): back-off and green-since records with a leading zero never abort the tick", async () => {
+  reset(); clear();
+  M.green = true;
+  const sha = "b5".repeat(20);
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  M.prs = [{ number: 154, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.retry_at`), "09\n");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.green`), "08\n");
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.doesNotMatch(r.out, /value too great for base/, r.out);
+  assert.match(fs.readFileSync(path.join(dir, "watch", `${sha}.green`), "utf8"), /^[1-9][0-9]*\n$/, "green-since replaced by this tick's time");
+});
+
+test("AT23 (PR339-r2-1, rule 52): every existence test of a line record also sees a dangling symlink", () => {
+  const code = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  assert.doesNotMatch(code, /-e "\$STATE\/\$sha\.(label|retry_at|green|fails)"/, "line records are tested with rec_exists");
+});
+
 test("AT23 (rule 52): no watcher record is read except through rec_line or a checked cap", () => {
   const code = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
   assert.doesNotMatch(code, /\$\(cat [^)]*\$(STATE|VDIR)/, "no $(cat …) of a record");

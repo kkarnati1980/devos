@@ -84,6 +84,7 @@ GH_TIMEOUT="${GH_TIMEOUT:-30}"; [[ "$GH_TIMEOUT" =~ ^[1-9][0-9]{0,3}$ ]] || GH_T
 REVIEW_RETRY_MAX="${REVIEW_RETRY_MAX:-3}";   [[ "$REVIEW_RETRY_MAX" =~ ^[1-9]$ ]] || REVIEW_RETRY_MAX=3
 REVIEW_RETRY_BASE="${REVIEW_RETRY_BASE:-600}"; [[ "$REVIEW_RETRY_BASE" =~ ^[1-9][0-9]{0,4}$ ]] || REVIEW_RETRY_BASE=600
 REVIEW_RETRY_FAST="${REVIEW_RETRY_FAST:-120}"; [[ "$REVIEW_RETRY_FAST" =~ ^[0-9]{1,4}$ ]] || REVIEW_RETRY_FAST=120
+REVIEW_RETRY_FAST=$((10#$REVIEW_RETRY_FAST))   # PR339-r2-2: never read as octal
 REVIEW_RETRY_CAP="${REVIEW_RETRY_CAP:-3600}";  [[ "$REVIEW_RETRY_CAP" =~ ^[1-9][0-9]{0,5}$ ]] || REVIEW_RETRY_CAP=3600
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
 # Rule 32 (design note after Codex PR323-r5-1; part a1-1a of DEVOS-280): no command substitution is ever compared or
@@ -118,6 +119,11 @@ rec_line() {  # <var> <file>
   [[ -n "$__o" && "$__o" != *[[:cntrl:]]* ]] || return 3
   printf -v "$1" '%s' "$__o"
 }
+# Rule 52 (PR339-r2-1): a record "exists" when its name exists at all, a dangling symlink included (-e alone is false
+# for one), so it goes through rec_line and is refused there; only a truly absent record takes a fallback.
+rec_exists() { [[ -e "$1" || -L "$1" ]]; }
+# Rule 52 (PR339-r2-2): a numeric record is decimal with no leading zero (bash arithmetic reads 08 as bad octal and
+# aborts the tick); one with a leading zero is malformed and handled as the caller's malformed case.
 # The watcher's own uid and login, read once and checked (rule 32): every ownership test compares with MY_UID.
 cap MY_UID id -u && [[ "$MY_UID" =~ ^[0-9]+$ ]] || { log "cannot read the watcher's uid; no status posted this tick"; exit 1; }
 cap MY_USER id -un || MY_USER="uid $MY_UID"
@@ -552,7 +558,7 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
     log "PR #$pr ${sha:0:7}: cannot read a whole status record; publication deferred to the next tick ($hint)"; return 1
   fi
   st="${BASH_REMATCH[1]}"; desc="${BASH_REMATCH[2]}"
-  if [[ -e "$STATE/$sha.label" ]] && ! rec_line lab "$STATE/$sha.label"; then
+  if rec_exists "$STATE/$sha.label" && ! rec_line lab "$STATE/$sha.label"; then
     log "PR #$pr ${sha:0:7}: cannot read its review label; publication deferred to the next tick (rewrite ${sha}.label)"; return 1
   fi
   local seen=1
@@ -660,7 +666,7 @@ for i in $(seq 0 $((count - 1))); do
     # Rule 52 (PR338-r5-2): the fallback label is used only when no label record exists; one that exists but cannot
     # be read whole defers publication, as the drain does.
     label="PR${pr}-manual"
-    if [[ -e "$STATE/$sha.label" ]]; then
+    if rec_exists "$STATE/$sha.label"; then
       rec_line label "$STATE/$sha.label" || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick (remove ${sha}.label to publish as PR${pr}-manual)"; continue; }
     fi
     echo "$pr" > "$STATE/$sha.pr"   # recorded before publishing, so the drain can finish it later
@@ -693,8 +699,8 @@ for i in $(seq 0 $((count - 1))); do
   # Rule 52: an absent record, or one that cannot be read whole, means no back-off (as a bad value always has: the
   # head is never blocked by a record it cannot read; the paid retries stay bounded by <sha>.fails, read fail-closed).
   retry_at=""
-  [[ -e "$STATE/$sha.retry_at" ]] && { rec_line retry_at "$STATE/$sha.retry_at" || retry_at=""; }
-  if [[ "$retry_at" =~ ^[0-9]{1,12}$ ]] && (( retry_at > tick_now && retry_at <= tick_now + REVIEW_RETRY_CAP )); then
+  rec_exists "$STATE/$sha.retry_at" && { rec_line retry_at "$STATE/$sha.retry_at" || retry_at=""; }
+  if [[ "$retry_at" =~ ^(0|[1-9][0-9]{0,11})$ ]] && (( retry_at > tick_now && retry_at <= tick_now + REVIEW_RETRY_CAP )); then
     log "PR #$pr ${sha:0:7}: review could not run earlier; retry after $(date -u -d "@$retry_at" +%FT%TZ)"
     continue
   fi
@@ -703,9 +709,9 @@ for i in $(seq 0 $((count - 1))); do
   # Rule 52: a green-since record that exists but cannot be read whole is replaced below (fail-safe: the head is
   # still reviewed, only its queue position restarts), never read partly.
   since=""
-  [[ -e "$STATE/$sha.green" ]] && { rec_line since "$STATE/$sha.green" || since=""; }
+  rec_exists "$STATE/$sha.green" && { rec_line since "$STATE/$sha.green" || since=""; }
   # A missing, malformed or future value (clock stepped back) is replaced by this tick's time.
-  if [[ ! "$since" =~ ^[0-9]{1,12}$ ]] || (( since > tick_now )); then
+  if [[ ! "$since" =~ ^(0|[1-9][0-9]{0,11})$ ]] || (( since > tick_now )); then
     since="$tick_now"
     # Pre-review 2 L1: a green-since time that cannot be recorded never stops the tick; the head stays a candidate.
     [[ $DRY -eq 1 ]] || echo "$since" > "$STATE/$sha.green" || log "PR #$pr ${sha:0:7}: cannot record its green-since time"
@@ -745,7 +751,7 @@ review_one() {  # pr sha contract
     # Rule 52: an absent count is 0. A count that exists but cannot be read whole, or is malformed, is taken as the
     # last attempt (fail closed: no further paid retries), never as 0.
     fails=0
-    if [[ -e "$STATE/$sha.fails" ]] && { ! rec_line fails "$STATE/$sha.fails" || [[ ! "$fails" =~ ^[0-9]{1,3}$ ]]; }; then
+    if rec_exists "$STATE/$sha.fails" && { ! rec_line fails "$STATE/$sha.fails" || [[ ! "$fails" =~ ^(0|[1-9][0-9]{0,2})$ ]]; }; then
       log "PR #$pr ${sha:0:7}: cannot read its failed-attempt count; this attempt is final"
       fails=$(( REVIEW_RETRY_MAX - 1 ))
     fi
@@ -815,7 +821,7 @@ for f in "$STATE"/*.pr; do
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
   if [[ ! -s "$STATE/$sha.msg" ]]; then
     label="PR${pr}-manual"
-    if [[ -e "$STATE/$sha.label" ]]; then
+    if rec_exists "$STATE/$sha.label"; then
       rec_line label "$STATE/$sha.label" || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick (remove ${sha}.label to publish as PR${pr}-manual)"; continue; }
     fi
     verdict_msg "$sha" "$label" unknown || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
