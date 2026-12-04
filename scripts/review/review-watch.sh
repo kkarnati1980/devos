@@ -100,8 +100,8 @@ JQP="$(printf '%s' '4503599627370496.1' | jq -r tostring 2>/dev/null)" || JQP=""
   || die "this jq rounds numbers (rule 45: a jq that keeps decimal values, such as Ubuntu 24.04's jq 1.7.1, is required); 4503599627370496.1 came back as '${JQP:-nothing}'"
 # Rule 47 (PR333-r3-1): the strict-JSON validator. Every lenient form any parser here accepts is refused: a leading zero
 # or other non-RFC 8259 number, NaN or Infinity, a repeated member name at any depth, bad UTF-8 or a BOM, a lone
-# surrogate escape or noncharacter, a number beyond IEEE double (1e400), control characters in strings, and anything
-# after the one value.
+# surrogate escape or noncharacter, a number beyond IEEE double in either form (1e400, or an integer literal of 10^400:
+# PR333-r4-1, parse_int as well as parse_float), control characters in strings, and anything after the one value.
 STRICT_JSON_PY='
 import json, sys
 def no_dup(pairs):
@@ -113,6 +113,11 @@ def finite(x):
     f = float(x)
     if f in (float("inf"), float("-inf")): raise ValueError("number beyond IEEE double")
     return f
+def finite_int(x):
+    i = int(x)
+    try: float(i)
+    except OverflowError: raise ValueError("number beyond IEEE double")
+    return i
 def bad_char(o): return 0xD800 <= o <= 0xDFFF or 0xFDD0 <= o <= 0xFDEF or (o & 0xFFFE) == 0xFFFE
 def no_surrogate(v):
     if isinstance(v, str):
@@ -123,7 +128,7 @@ def no_surrogate(v):
         for x in v: no_surrogate(x)
 with open(sys.argv[1], "rb") as f: raw = f.read()
 text = raw.decode("utf-8", "strict")
-no_surrogate(json.loads(text, object_pairs_hook=no_dup, parse_constant=bad_const, parse_float=finite, strict=True))
+no_surrogate(json.loads(text, object_pairs_hook=no_dup, parse_constant=bad_const, parse_float=finite, parse_int=finite_int, strict=True))
 '
 # The validator itself is probed at start, before any request and before any file is made (it reads stdin): it must
 # accept a plain answer and refuse 01 and a repeated member name.
