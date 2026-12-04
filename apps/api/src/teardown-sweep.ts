@@ -267,7 +267,7 @@ const teardownStop = (e: unknown): { code: string; retryable: boolean; reason?: 
 
 const STOP_STAGES = ["lookup", "archive", "restore", "delete"] as const;
 const LINEAR_CALLS = ["project lookup", "project archive", "project trash", "project complete", "project restart", "leftover scan"] as const;
-const SLUG_CAUSE = /^[a-z0-9]+(-[a-z0-9]+){0,6}$/;
+const SLUG_CAUSE = /^[a-z0-9]+(-[a-z0-9]+){0,8}$/;
 
 /**
  * DEVOS-284: a fixed-form reason for a teardown stop, read from teardown's own message forms only
@@ -289,7 +289,10 @@ export function stopReason(message: unknown): string | undefined {
   const msg = message.slice(i + " failed: ".length);
   const call = LINEAR_CALLS.find((c) => msg.startsWith(`linear ${c}: `));
   if (call) {
-    const cause = msg.slice(`linear ${call}: `.length);
+    const raw = msg.slice(`linear ${call}: `.length);
+    // DEVOS-284 pre-review: an HTTP status (with the GraphQL slug sent on it, if any) becomes `http-400[-graphql-<code>]`.
+    const http = /^HTTP ([1-5][0-9]{2})(?: (graphql-[a-z0-9]+(?:-[a-z0-9]+){0,5}))?$/.exec(raw);
+    const cause = http ? `http-${http[1]}${http[2] ? `-${http[2]}` : ""}` : raw;
     return `${where}:linear-${call.replace(" ", "-")}${SLUG_CAUSE.test(cause) && cause.length <= 48 ? `:${cause}` : ""}`;
   }
   return `${where}:provider`;

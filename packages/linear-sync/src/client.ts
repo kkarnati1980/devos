@@ -169,11 +169,22 @@ export class LinearClient {
       const ra = Number(res.headers.get("retry-after"));
       // Linear reports rate limiting as a GraphQL error code, possibly on a 4xx: read the code before deciding.
       // Codex PR325-r4 (medium): every error is read, as on a 2xx answer (`hasRateLimit`).
+      // DEVOS-284 pre-review: a GraphQL code on a 4xx is kept as the fixed-form `detail` (graphqlDetail), so the stop
+      // reason can tell a refusal on HTTP 400 from any other 4xx. Linear's text is never kept.
       let limited = false;
-      try { limited = hasRateLimit(((await res.json()) as { errors?: unknown } | null)?.errors); } catch { /* not JSON */ }
+      let detail: string | undefined;
+      try {
+        const errors = ((await res.json()) as { errors?: unknown } | null)?.errors;
+        limited = hasRateLimit(errors);
+        if (Array.isArray(errors) && errors.length) {
+          const first: unknown = errors[0];
+          const ext = first && typeof first === "object" ? (first as { extensions?: unknown }).extensions : undefined;
+          detail = graphqlDetail(ext && typeof ext === "object" ? (ext as { code?: unknown }).code : undefined);
+        }
+      } catch { /* not JSON */ }
       const status = limited ? 429 : res.status;
       const retryMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 60_000) : undefined;   // bounded
-      throw new LinearError("http", `Linear answered HTTP ${res.status}${limited ? " (rate limited)" : ""}`, status, retryMs);
+      throw new LinearError("http", `Linear answered HTTP ${res.status}${limited ? " (rate limited)" : ""}`, status, retryMs, limited ? undefined : detail);
     }
     // Codex PR35-r8: fetch resolves at the headers, so the body read can still reset or hit the timeout. Those stay
     // network/timeout (reads retry them); only text that arrived whole but is not JSON is bad-response.
@@ -186,6 +197,8 @@ export class LinearClient {
     let body: { data?: T; errors?: { message?: string; extensions?: { code?: unknown } }[] };
     try { body = JSON.parse(text) as typeof body; } catch { throw new LinearError("bad-response", "Linear answered with invalid JSON"); }
     if (!body || typeof body !== "object") throw new LinearError("bad-response", "Linear answered with invalid JSON");
+    // DEVOS-284 pre-review: `errors` is read only as an array (as `hasRateLimit` does); any other shape is a bad answer.
+    if (body.errors !== undefined && body.errors !== null && !Array.isArray(body.errors)) throw new LinearError("bad-response", "Linear answered with a malformed error list");
     if (body.errors?.length) {
       const code = body.errors[0]?.extensions?.code;
       // Codex PR325-r3 (high): a rate limit anywhere in the list makes the whole answer rate limited (transient).

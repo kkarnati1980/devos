@@ -239,7 +239,21 @@ test("DEVOS-284: a GraphQL error and success false carry fixed detail slugs (gra
   for (const list of [[ue, rl], [rl, ue]]) {
     await assert.rejects(errsOf(list, 400).archiveProject("lp1"), (e) => e.code === "http" && e.status === 429 && /rate limited/.test(e.message));
   }
-  await assert.rejects(errsOf([ue], 400).archiveProject("lp1"), (e) => e.code === "http" && e.status === 400);
+  await assert.rejects(errsOf([ue], 400).archiveProject("lp1"), (e) => e.code === "http" && e.status === 400);  // pre-review: the GraphQL code sent on a 4xx is kept as the fixed slug and reaches the provider error.
+  await assert.rejects(errsOf([{ message: "Linear text <secret>", extensions: { code: "INVALID_INPUT" } }], 400).archiveProject("lp1"),
+    (e) => e.code === "http" && e.status === 400 && e.detail === "graphql-invalid-input" && !/secret/.test(e.message));
+  {
+    const db = fakeDb(); const L = fakeApi(db);
+    L.api.archiveProject = async () => { throw new LinearError("http", "x", 400, undefined, "graphql-invalid-input"); };
+    const [project] = linearTeardownOps(db, L.api, PID, makeError);
+    await assert.rejects(project.remove(row), (e) => e.message === "linear project archive: HTTP 400 graphql-invalid-input");
+    L.api.archiveProject = async () => { throw new LinearError("http", "x", 400, undefined, "Linear <secret>"); };
+    await assert.rejects(project.remove(row), (e) => e.message === "linear project archive: HTTP 400");
+  }
+  // pre-review: an `errors` value that is not an array is a bad answer, never read for codes.
+  const odd = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+    fetchImpl: async () => new Response(JSON.stringify({ errors: { length: 1, 0: { extensions: { code: "RATELIMITED" } } } }), { status: 200 }) }));
+  await assert.rejects(odd.archiveProject("lp1"), (e) => e.code === "bad-response" && /malformed error list/.test(e.message));
   // Only the exact string counts: an array or object code is never a rate limit (no coercion, Codex PR325-r4 high).
   assert.equal(hasRateLimit([{ extensions: { code: ["RATELIMITED"] } }]), false);
   assert.equal(hasRateLimit([{ extensions: { code: { toString: () => "RATELIMITED" } } }]), false);

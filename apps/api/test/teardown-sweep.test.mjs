@@ -571,6 +571,10 @@ test("DEVOS-284: stopReason keeps only fixed forms; Linear text, ids and unknown
   assert.equal(stopReason(`lookup of linear project ${P} failed: linear project lookup: refused`), "lookup:linear/project:linear-project-lookup:refused");
   assert.equal(stopReason(`delete of linear project ${P} failed: linear project trash: graphql-forbidden`), "delete:linear/project:linear-project-trash:graphql-forbidden");
   assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: Bad <secret> text`), "delete:linear/project:linear-project-archive");
+  // pre-review: an HTTP status, with the GraphQL slug Linear sent on it, is kept in fixed form.
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: HTTP 400 graphql-invalid-input`), "delete:linear/project:linear-project-archive:http-400-graphql-invalid-input");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: HTTP 403`), "delete:linear/project:linear-project-archive:http-403");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: HTTP 400 <secret>`), "delete:linear/project:linear-project-archive");
   assert.equal(stopReason(`delete of github repo kk/x failed: github said ghp_secret`), "delete:github/repo:provider");
   assert.equal(stopReason(`delete of coolify app x failed (timeout); safe to retry`), "delete:coolify/app:timeout");
   assert.equal(stopReason(`archive of linear project ${P} was refused by linear (http 403): the token lacks the permission`), "archive:linear/project");

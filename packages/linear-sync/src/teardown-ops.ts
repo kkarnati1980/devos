@@ -41,7 +41,8 @@ export function toProviderError(e: unknown, makeError: MakeError, what: string):
       case "network": return makeError("network", `linear ${what}: network error`);
       case "timeout": return makeError("timeout", `linear ${what}: timed out`);
       case "rate-limited": return makeError("http", `linear ${what}: rate limited`, 429);
-      case "http": return makeError("http", `linear ${what}: HTTP ${e.status ?? "error"}`, e.status);
+      // DEVOS-284 pre-review: a GraphQL code sent on the 4xx is appended as its fixed-form slug (`HTTP 400 graphql-invalid-input`).
+      case "http": return makeError("http", `linear ${what}: HTTP ${e.status ?? "error"}${e.detail && DETAIL.test(e.detail) && e.detail !== "refused" ? ` ${e.detail}` : ""}`, e.status);
       case "no-key": return makeError("no-token", `linear ${what}: the Linear key is not set`);
       // DEVOS-284: the cause is a fixed-form slug (`refused`, `graphql-<code>`, `bad-response`), never Linear's text,
       // so the stop log can say which call failed and how.
