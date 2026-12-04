@@ -1177,7 +1177,7 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
     assert.match(r.out, /no consistent total_count/, r.out.slice(-400));
     assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, "not reviewed"); }
   // Rule 47 (PR333-r1-1): a repeated member name is not a consistent answer, even when jq's last-value-wins reading of
-  // it would be a green one-run page. Two total_counts, two conclusions, a repeated name inside a nested object, and invalid UTF-8 bytes (jq would read them as U+FFFD).
+  // it would be a green one-run page. Two total_counts, two conclusions, a repeated name inside a nested object, invalid UTF-8 bytes (jq would read them as U+FFFD), and the forms jq's lenient parser accepts.
   for (const [i, [label, rw]] of [
     ["two total_counts and two conclusions", (t) => t.replace('"total_count":1,', '"total_count":2,"total_count":1,').replace('"conclusion":"success"', '"conclusion":"failure","conclusion":"success"')],
     ["two conclusions", (t) => t.replace('"conclusion":"success"', '"conclusion":"failure","conclusion":"success"')],
@@ -1187,13 +1187,23 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
     ["a scalar then an object under one name", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":1,"x":{"y":2}')],
     ["two empty objects under one name", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":{},"x":{}')],
     ["a repeated top-level list", (t) => t.replace('"workflow_runs":', '"workflow_runs":[],"workflow_runs":')],
+    // PR333-r3-1: jq's parser is lenient, so jq never decides whether the bytes are JSON.
+    ["a leading-zero total_count", (t) => t.replace('"total_count":1,', '"total_count":01,')],
+    ["a NaN member", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":NaN')],
+    ["a nan member", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":nan')],
+    ["a lone surrogate escape", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":"\\ud800"')],
+    ["a byte-order mark", (t) => "\ufeff" + t],
+    ["a number beyond IEEE double", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":1e400')],
+    // PR333-r4-1: the same range applies to an integer literal, which Python would otherwise read as an exact int.
+    ["an integer literal beyond IEEE double", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":1' + "0".repeat(400))],
+    ["a noncharacter", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":"\\ufffe"')],
     ["invalid UTF-8 in path", (t) => { const [a, b] = t.split(".github/workflows/"); return Buffer.concat([Buffer.from(a + ".github/workflows/"), Buffer.from([0xff]), Buffer.from(b)]); }],
   ].entries()) {
     reset();
-    const s = `a9f${i}`.repeat(10); scrub(s);
+    const s = `a9f${i.toString(16)}`.repeat(10); scrub(s);   // one hex digit, so 40 characters
     M.runs = [{ ...ok }]; M.runsRewrite = rw; M.prs = pr(470 + i, s);
     const r = await tick([], { REVIEW_RUNNER: runner });
-    assert.match(r.out, /repeated member name or invalid UTF-8 in the answer/, `${label}: ${r.out.slice(-400)}`);
+    assert.match(r.out, /not strict JSON \(rule 47\)/, `${label}: ${r.out.slice(-400)}`);
     assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `${label}: not reviewed`);
   }
   // floor guard red with no ci-gate run: reviewable, and the record is none
@@ -1822,6 +1832,20 @@ test("AT22 (rules 43 and 44, part B): the ci-gate re-run reads back the run it a
   M.runRewrite = null;
   await tick([], { REVIEW_RUNNER: "/bin/false" });
   assert.deepEqual(M.reruns, [777], r2.out);
+  // (3) Rule 47 (B half): the single-run answer is validated as bytes before jq reads it. A repeated conclusion (jq
+  // would keep the last, "failure") and an integer literal beyond IEEE double are each refused: no POST, not done.
+  for (const [i, [label, rw]] of [
+    ["a repeated conclusion", (t) => t.replace('"conclusion":"failure"', '"conclusion":"success","conclusion":"failure"')],
+    ["an integer literal beyond IEEE double", (t) => t.replace('"id":777', '"x":1' + "0".repeat(400) + ',"id":777')],
+  ].entries()) {
+    const s3 = `b47${i}`.repeat(10); setup(s3, 482 + i);
+    M.runRewrite = rw;
+    const r3 = await tick([], { REVIEW_RUNNER: keep });
+    assert.match(r3.out, /ci-gate run 777 is not strict JSON \(rule 47\)/, `${label}: ${r3.out.slice(-400)}`);
+    assert.deepEqual(M.reruns, [], `${label}: no re-run`);
+    assert.ok(!fs.existsSync(path.join(W(), `${s3}.cigate-rerun`)), `${label}: not marked done`);
+    M.runRewrite = null;
+  }
 });
 
 test("AT23 (rule 36, PR330-r2-2): the drain defers a stored verdict whose recorded label cannot be read, never publishes it as manual", async () => {
@@ -2051,6 +2075,29 @@ test("AT23 (rule 42, PR330-r5-2): a record or stored verdict that is not a regul
   assert.doesNotMatch(src, /mv -f -- /, "every record install uses mv -fT");
   const pub = src.slice(src.indexOf("publish() {"), src.indexOf("\n}\n", src.indexOf("publish() {")));
   assert.ok(pub.indexOf('read -r st desc < "$STATE/$sha.state"') >= 0 && pub.indexOf('read -r st desc < "$STATE/$sha.state"') < pub.indexOf('comment "$pr"'), "status read before the comment");
+});
+test("AT22 (rule 47, PR333-r3-1): the watcher runs only with a working strict-JSON validator, probed before any request", async () => {
+  const realPy = execFileSync("sh", ["-c", "command -v python3"], { encoding: "utf8" }).trim();
+  // A python3 that accepts everything (lenient), one that refuses everything, and none at all each stop the tick; the
+  // probe also needs a repeated member name refused.
+  for (const [label, body, runs] of [["accepts everything", "cat >/dev/null 2>&1; exit 0", false], ["refuses everything", "exit 1", false],
+    ["missing", "exit 127", false], ["the real python3", null, true]]) {
+    reset();
+    const shim = fs.mkdtempSync(path.join(os.tmpdir(), "pyv-"));
+    try {
+      fs.writeFileSync(path.join(shim, "python3"), body === null ? `#!/bin/sh\nexec ${realPy} "$@"\n` : `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+      const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+      if (runs) {
+        assert.doesNotMatch(r.out, /no working strict-JSON validator/, r.out.slice(-300));
+        assert.ok(M.reqs.length > 0, `the real python3: the tick goes on to its requests: ${r.out.slice(-300)}`);
+      }
+      else {
+        assert.equal(r.code, 1, `${label}: ${r.out}`);
+        assert.match(r.out, /ERROR no working strict-JSON validator/, r.out);
+        assert.deepEqual(M.reqs, [], `${label}: no request of any kind`);
+      }
+    } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  }
 });
 test("AT22 (rule 45, PR332-r2-1, r4-1): the watcher runs only on a jq that keeps decimal values, probed before any request", async () => {
   const realJq = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
