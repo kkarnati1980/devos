@@ -1,6 +1,6 @@
 // M2.6-b2b2 (DEVOS-247, AT7, docs/modules/M2.6.md "M2.6-b2b2 decisions"): the Linear side of M2.5's teardown.
 // Archive marks the project's Linear project completed, Restore marks it started again, and Purge archives it in
-// Linear, or moves it to Linear's trash only when Linear explicitly refuses the archive (DEVOS-284 part b); the purge then marks its `resource` rows deleted (G2 evidence). Every Linear write runs
+// Linear, or moves it to Linear's trash only when Linear does not accept the archive (DEVOS-284 parts b and c); the purge then marks its `resource` rows deleted (G2 evidence). Every Linear write runs
 // under the same per-project advisory lock as the sync (`devos:linear-sync`), so a sync that is mid-run never
 // interleaves with it. Shaped as `@devos/provision` ResourceOps / LeftoverScanner (structurally; no dependency).
 import { LINEAR_KEY_NOT_SET, LinearError, isKnownDetail } from "./client.js";
@@ -97,7 +97,7 @@ export function isLockTimeout(e: unknown): boolean {
  * The teardown ops for one DevOS project's Linear rows (provider `linear`).
  * - `project`: proven ours by its marker (`devos-ref: project/<id>`) and by the row's name (the DevOS project id).
  *   Archive → status completed; Restore → status started; Purge → archived in Linear, or trashed only when Linear
- *   explicitly refuses the archive (DEVOS-284 part b). A Linear project that is
+ *   does not accept the archive and a re-read proves it unchanged (DEVOS-284 parts b and c). A Linear project that is
  *   already archived or gone counts as removed, so a re-run after a crash does not write again.
  * - `milestone`: a milestone is archived with its project and has no Linear write of its own; its row is marked
  *   deleted by the purge (inspect answers "nothing left to remove").
@@ -123,8 +123,9 @@ export function linearTeardownOps(db: PrismaLike, api: LinearTeardownApi, projec
     archive: (item) => setStatus("project complete", item.externalId, "completed"),
     unarchive: (item) => setStatus("project restart", item.externalId, "started"),
     // DEVOS-284 (KK decision, 4 Dec 2026, recorded in docs/modules/M2.6.md "DEVOS-284 decisions"): the purge archives
-    // the Linear project. Only when Linear explicitly refuses that archive (`success: false`, or GraphQL errors all
-    // flagged userError with a code in REFUSAL_CODES; never a network, HTTP, lock or server fault) does it move the project to Linear's trash.
+    // the Linear project. Only when Linear does not accept that archive (a GraphQL error answer or `success: false`,
+    // decision 9) AND the strict re-read under the lock shows the project still present, unarchived and ours does it
+    // move the project to Linear's trash. Never on a network, HTTP, lock, rate-limit or unconfirmed-answer fault.
     async remove(item) {
       // Codex PR328-r3: the archive and the trash run in ONE lock transaction, each right after its own guard, so no
       // sync or other teardown can take the lock and change the project between the refusal and the trash. If the lock
@@ -139,9 +140,13 @@ export function linearTeardownOps(db: PrismaLike, api: LinearTeardownApi, projec
         await withSyncLock(db, projectId, async (guard) => {
           await guard();
           try { await api.archiveProject(item.externalId); removed = true; return; } catch (e) {
-            // Only `LinearError.refusal`, set by the one parser (client.ts `classifyGraphqlErrors`) or `success: false`,
-            // leads to the trash. An HTTP status, a rate limit, an unknown code or an unconfirmed write never does.
-            if (!(e instanceof LinearError && e.code === "graphql" && e.refusal)) throw e;
+            // DEVOS-284 part c (M2.6 "DEVOS-284 decisions" 9): Linear did not accept the archive when it answered the
+            // call (HTTP 2xx) with GraphQL errors and no result (`data` absent, null or `{ projectArchive: null }`), or
+            // with `success: false` (`noResult`), whatever the error code. The proof that nothing was archived is the
+            // strict re-read below, not the error's code. A partial or malformed `data` (the write may have happened),
+            // a network, timeout, HTTP status (4xx/5xx), rate limit, missing key or unconfirmed answer (`bad-response`)
+            // never leads to the trash.
+            if (!(e instanceof LinearError && e.code === "graphql" && e.noResult)) throw e;
           }
           // Pre-review (r5, low): re-read the project under the lock before the trash. Already archived or gone reads as
           // removed (never written again, contract item 3); a project no longer marked as ours is never trashed.
