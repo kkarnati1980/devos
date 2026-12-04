@@ -1131,33 +1131,25 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
   M.prs = pr(430, s3);
   await tick([], { REVIEW_RUNNER: runner });
   assert.equal(fs.readFileSync(path.join(W(), `${s3}.fgred`), "utf8").trim(), "777");
-  // Rule 45 (PR332-r1): a number written in any form but a canonical integer makes the answer unreadable on jq 1.7,
-  // which keeps the source text. On jq 1.6 the parser has already made it the double whose canonical text it reads, so
-  // the only thing that can be recorded is that canonical integer; a non-canonical record is never written.
-  const jq17 = !/^jq-1\.[0-6]\b/.test(execFileSync("jq", ["--version"], { encoding: "utf8" }).trim());
-  const forms45 = [["id", "100E1", "1000"], ["id", "1.000", "1"], ["id", "4503599627370496.1", "4503599627370496"], ["id", "4242.0", "4242"]];
-  for (const [i, [, form, as16]] of forms45.entries()) {
+  // Rule 45 (PR332-r1, r2): a number written in any form but a canonical integer makes the answer unreadable. The
+  // watcher runs only on jq 1.7 or later, which keeps the source text (see the start-up test).
+  for (const [i, form] of ["100E1", "1.000", "4503599627370496.1", "4242.0"].entries()) {
     reset();
     const s = `a9e${i}`.repeat(10); scrub(s);
     M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }, { ...ok, id: 4242, workflow_id: 3, path: CG, conclusion: "failure" }];
     M.runsRewrite = (t) => t.replace('"id":4242', `"id":${form}`);
     M.prs = pr(470 + i, s);
     const r = await tick([], { REVIEW_RUNNER: runner });
-    const rec = path.join(W(), `${s}.fgred`);
-    if (jq17) {
-      assert.match(r.out, /not a complete answer/, `${form}: ${r.out.slice(-400)}`);
-      assert.equal(fs.existsSync(rec), false, `${form}: nothing recorded`);
-    } else assert.equal(fs.readFileSync(rec, "utf8").trim(), as16, `${form} (jq 1.6): ${r.out.slice(-400)}`);
+    assert.match(r.out, /not a complete answer/, `${form}: ${r.out.slice(-400)}`);
+    assert.equal(fs.existsSync(path.join(W(), `${s}.fgred`)), false, `${form}: nothing recorded`);
   }
-  // Rule 45: total_count 1.000 is not a canonical integer: on jq 1.7 the list is unreadable.
-  if (jq17) {
-    reset();
+  // Rule 45: total_count 1.000 is not a canonical integer: the list is unreadable.
+  { reset();
     const s = "a9f0".repeat(10); scrub(s);
     M.runs = [{ ...ok }]; M.runsRewrite = (t) => t.replace('"total_count":1,', '"total_count":1.000,'); M.prs = pr(479, s);
     const r = await tick([], { REVIEW_RUNNER: runner });
     assert.match(r.out, /no consistent total_count/, r.out.slice(-400));
-    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, "not reviewed");
-  }
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, "not reviewed"); }
   // floor guard red with no ci-gate run: reviewable, and the record is none
   reset();
   const s4 = "a4e0".repeat(10); scrub(s4);
@@ -1773,20 +1765,16 @@ test("AT22 (rules 43 and 44, part B): the ci-gate re-run reads back the run it a
   assert.match(r1.out, /not a complete answer/, r1.out);
   assert.deepEqual(M.reruns, [], "no re-run from another run's answer");
   assert.ok(!fs.existsSync(path.join(W(), `${s1}.cigate-rerun`)), "not marked done");
-  // (2) Rule 45: the run written as 777.0 is not a canonical integer on jq 1.7: read again, no POST, not done. On jq 1.6
-  // the parser has made it 777, whose text is canonical, so it is run 777 and is re-run once.
-  const jq17 = !/^jq-1\.[0-6]\b/.test(execFileSync("jq", ["--version"], { encoding: "utf8" }).trim());
+  // (2) Rule 45: the run written as 777.0 is not a canonical integer: read again, no POST, not done; the canonical
+  // answer next tick is run 777 and is re-run once.
   const s2 = "b44e".repeat(10); setup(s2, 481);
   M.runRewrite = (t) => t.replace('"id":777', '"id":777.0');
   const r2 = await tick([], { REVIEW_RUNNER: keep });
-  if (jq17) {
-    assert.match(r2.out, /not a complete answer/, r2.out);
-    assert.deepEqual(M.reruns, [], "no re-run from a non-canonical answer");
-    assert.ok(!fs.existsSync(path.join(W(), `${s2}.cigate-rerun`)), "not marked done");
-    // the canonical answer next tick is run 777: re-run once
-    M.runRewrite = null;
-    await tick([], { REVIEW_RUNNER: "/bin/false" });
-  }
+  assert.match(r2.out, /not a complete answer/, r2.out);
+  assert.deepEqual(M.reruns, [], "no re-run from a non-canonical answer");
+  assert.ok(!fs.existsSync(path.join(W(), `${s2}.cigate-rerun`)), "not marked done");
+  M.runRewrite = null;
+  await tick([], { REVIEW_RUNNER: "/bin/false" });
   assert.deepEqual(M.reruns, [777], r2.out);
 });
 
@@ -2017,4 +2005,21 @@ test("AT23 (rule 42, PR330-r5-2): a record or stored verdict that is not a regul
   assert.doesNotMatch(src, /mv -f -- /, "every record install uses mv -fT");
   const pub = src.slice(src.indexOf("publish() {"), src.indexOf("\n}\n", src.indexOf("publish() {")));
   assert.ok(pub.indexOf('read -r st desc < "$STATE/$sha.state"') >= 0 && pub.indexOf('read -r st desc < "$STATE/$sha.state"') < pub.indexOf('comment "$pr"'), "status read before the comment");
+});
+test("AT22 (rule 45, PR332-r2-1): the watcher runs only on jq 1.7 or later, checked before any request", async () => {
+  const realJq = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+  for (const [ver, runs] of [["jq-1.6", false], ["jq-1.5", false], ["", false], ["jq-1.7.1", true], ["jq-1.8.0", true]]) {
+    reset();
+    const shim = fs.mkdtempSync(path.join(os.tmpdir(), "jqv-"));
+    try {
+      fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\n[ "$1" = --version ] && { [ -n "${ver}" ] && echo "${ver}"; exit 0; }\nexec ${realJq} "$@"\n`, { mode: 0o755 });
+      const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+      if (runs) assert.doesNotMatch(r.out, /jq 1\.7 or later is required/, `${ver}: ${r.out.slice(-300)}`);
+      else {
+        assert.equal(r.code, 1, `${ver || "no version"}: ${r.out}`);
+        assert.match(r.out, /ERROR jq 1\.7 or later is required/, r.out);
+        assert.deepEqual(M.reqs, [], `${ver || "no version"}: no request of any kind`);
+      }
+    } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  }
 });
