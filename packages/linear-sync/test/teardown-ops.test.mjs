@@ -434,7 +434,9 @@ test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDe
   const good = { id: "lp1", description: `Mirror\n\ndevos-ref: project/${PID}`, archivedAt: null };
   const { archivedAt: _a, ...noArch } = good; const { description: _d, ...noDesc } = good;
   for (const projects of [{ nodes: [noArch] }, { nodes: [noDesc] }, { nodes: [{ ...good, archivedAt: 0 }] }, { nodes: [{ ...good, archivedAt: "" }] },
-    { nodes: [{ ...good, archivedAt: true }] }, { nodes: [{ ...good, description: 5 }] }, { nodes: null }, {}, null]) {
+    { nodes: [{ ...good, archivedAt: true }] }, { nodes: [{ ...good, description: 5 }] }, { nodes: null }, {}, null,
+    // Codex PR329-r1: a malformed node anywhere is bad-response, never "gone".
+    { nodes: [{ id: null, description: null, archivedAt: null }] }, { nodes: [good, { id: 7 }] }, { nodes: [null] }, { nodes: [[good]] }, { nodes: [{ ...good, id: "" }] }]) {
     const fetchImpl = async (_u, init) => {
       const q = JSON.parse(init.body).query; sentStrict.push(/projectDelete/.test(q) ? "trash" : /projectArchive/.test(q) ? "archive" : "lookup");
       if (/projects\(/.test(q)) return new Response(JSON.stringify({ data: { projects } }), { status: 200 });

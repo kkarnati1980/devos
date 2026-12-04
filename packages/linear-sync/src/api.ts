@@ -209,7 +209,11 @@ export function graphqlApi(client: LinearClient): LinearApi & LinearTeardownApi 
       // (null or a non-empty string), both present. Anything else is an unconfirmed answer (bad-response).
       const nodes = (d as { projects?: { nodes?: unknown } } | null)?.projects?.nodes;
       if (!Array.isArray(nodes)) throw new LinearError("bad-response", "Linear answered the project lookup without a project list");
-      const p = nodes.find((x) => !!x && typeof x === "object" && (x as { id?: unknown }).id === id) as Record<string, unknown> | undefined;
+      // Codex PR329-r1: every node is checked before any is used, so a malformed node is never read as "gone".
+      if (!nodes.every((x) => !!x && typeof x === "object" && !Array.isArray(x) && typeof (x as { id?: unknown }).id === "string" && (x as { id: string }).id.length > 0)) {
+        throw new LinearError("bad-response", "Linear answered the project lookup with a malformed project");
+      }
+      const p = nodes.find((x) => (x as { id: string }).id === id) as Record<string, unknown> | undefined;
       if (!p) return null;
       const okDesc = "description" in p && (p.description === null || typeof p.description === "string");
       const okArch = "archivedAt" in p && (p.archivedAt === null || (typeof p.archivedAt === "string" && p.archivedAt.length > 0));
