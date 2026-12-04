@@ -92,6 +92,12 @@ test("DEVOS-284: only when Linear refuses the archive (GraphQL error or success 
     await assert.rejects(project.remove(row), (e) => e.code === code && /^linear project archive: /.test(e.message));
     assert.deepEqual(L.writes, [], `${code}: no trash`);
   }
+  // Pre-review 1: a GraphQL internal error is a Linear server fault, not a refusal: no trash.
+  { const db = fakeDb(); const L = fakeApi(db);
+    L.api.archiveProject = async () => { throw new LinearError("graphql", "x", undefined, undefined, "graphql-internal-server-error"); };
+    const [project] = linearTeardownOps(db, L.api, PID, makeError);
+    await assert.rejects(project.remove(row), (e) => e.message === "linear project archive: graphql-internal-server-error");
+    assert.deepEqual(L.writes, [], "internal: no trash"); }
   // A held lock on the archive is busy (retryable), not a refusal.
   const busy = fakeDb({ lockFails: "timeout" }); const B = fakeApi(busy);
   const [pb] = linearTeardownOps(busy, B.api, PID, makeError);

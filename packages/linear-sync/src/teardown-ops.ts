@@ -132,7 +132,8 @@ export function linearTeardownOps(db: PrismaLike, api: LinearTeardownApi, projec
         await withSyncLock(db, projectId, async (guard) => { await guard(); await api.archiveProject(item.externalId); });
         return;
       } catch (e) {
-        if (!(e instanceof LinearError && e.code === "graphql")) throw toProviderError(e, makeError, "project archive");
+        // Pre-review 1: a GraphQL `INTERNAL_*` code is a Linear server fault, not a refusal of the archive: no trash.
+        if (!(e instanceof LinearError && e.code === "graphql" && !/^graphql-internal/.test(e.detail ?? ""))) throw toProviderError(e, makeError, "project archive");
       }
       await locked("project trash", () => api.trashProject(item.externalId));
     },

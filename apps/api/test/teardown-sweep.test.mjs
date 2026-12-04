@@ -557,6 +557,16 @@ test("DEVOS-284: a provider_error stop gets a plain sentence, and its log names 
   assert.match(report.reason, /stopped: a provider answered with an error DevOS cannot retry \(the teardown log names the call\)\./);
 });
 
+test("DEVOS-284 (pre-review 4): a retryable stop's log carries the reason too", async () => {
+  const s = setup({ purgeImpl: async () => { throw new TeardownError("provider_error", true, `delete of linear project ${P} failed (timeout); safe to retry`); } });
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await s.approvals.approve(s.session, c.id, { confirmation: `PURGE project:${P}`, maxUses: 1, expiresInHours: 72 });
+  await s.job.tick();
+  const l = s.logs.find((x) => x.msg === "teardown-purge-retry" || x.msg === "teardown-purge-unfinished");
+  assert.equal(l.reason, "delete:linear/project:timeout");
+});
+
 test("DEVOS-284: stopReason keeps only fixed forms; Linear text, ids and unknown shapes never pass", () => {
   assert.equal(stopReason(`lookup of linear project ${P} failed: linear project lookup: refused`), "lookup:linear/project:linear-project-lookup:refused");
   assert.equal(stopReason(`delete of linear project ${P} failed: linear project trash: graphql-forbidden`), "delete:linear/project:linear-project-trash:graphql-forbidden");
