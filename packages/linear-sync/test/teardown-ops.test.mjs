@@ -107,6 +107,17 @@ test("DEVOS-284: only when Linear refuses the archive (GraphQL error or success 
   const [pb] = linearTeardownOps(busy, B.api, PID, makeError);
   await assert.rejects(pb.remove(row), (e) => e.code === "timeout" && /lock/.test(e.message));
   assert.deepEqual(B.writes, []);
+  // Pre-review r5 (low): the project is re-read under the lock after the refusal. Archived or gone meanwhile reads as
+  // removed with no trash; a project no longer marked as ours is never trashed.
+  for (const [change, stops] of [[(P) => { P.archivedAt = "2026-12-04T00:00:00Z"; }, false], [(_P, L) => { L.project = null; }, false],
+    [(P) => { P.description = "Mirror\n\ndevos-ref: project/other"; }, true]]) {
+    const db = fakeDb(); const L = fakeApi(db);
+    L.api.archiveProject = async (id) => { L.writes.push(["archive", id, db.inTx]); change(L.project, L); throw new LinearError("graphql", "x", undefined, undefined, "graphql-invalid-input", true); };
+    const [p] = linearTeardownOps(db, L.api, PID, makeError);
+    if (stops) await assert.rejects(p.remove(row), (e) => /^linear project lookup: /.test(e.message));
+    else await p.remove(row);
+    assert.deepEqual(L.writes, [["archive", "lp1", true]], "no trash");
+  }
   // Codex PR328-r3: the trash runs in the archive's lock transaction, after its own guard. If the lock is lost after
   // the refusal, the trash is never sent and the stop is busy (retryable), naming the trash stage.
   {
@@ -377,6 +388,13 @@ test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDe
   }
   assert.equal(readGraphqlErrors({ length: 1 }), null);
   assert.deepEqual(classifyGraphqlErrors([]), { rateLimited: false, detail: "graphql-nocode", refusal: false });
+  // Pre-review r5 (low; M2.6 7h): `success: false` is a refusal only on a well-formed answer (exactly `projectArchive`).
+  for (const [data, want] of [[{ projectArchive: { success: false } }, "refusal"], [{ projectArchive: { success: false }, unrelated: {} }, "bad-response"],
+    [{ projectArchive: [] }, "bad-response"], [{ projectArchive: { success: true }, unrelated: null }, "bad-response"]]) {
+    const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+      fetchImpl: async () => new Response(JSON.stringify({ data }), { status: 200 }) }));
+    await assert.rejects(api.archiveProject("lp1"), (e) => want === "refusal" ? e.code === "graphql" && e.refusal === true : e.code === "bad-response" && e.refusal === false, JSON.stringify(data));
+  }
   // Codex PR328-r4 (high): every error must sit on the mutation root itself. No path, a deeper path (a failure resolving
   // `success`), another field, a non-string or empty segment, or one such entry among valid ones is never a refusal.
   const bare = { message: "x", extensions: { code: "INVALID_INPUT", userError: true } };
@@ -416,14 +434,15 @@ test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDe
   for (const [status, trashed] of [[200, true], [400, false]]) {
     const db = fakeDb(); const sent = [];
     const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {}, fetchImpl: async (_u, init) => {
-      const q = JSON.parse(init.body).query; sent.push(/projectDelete/.test(q) ? "trash" : /projectArchive/.test(q) ? "archive" : "other");
+      const q = JSON.parse(init.body).query; sent.push(/projectDelete/.test(q) ? "trash" : /projectArchive/.test(q) ? "archive" : /projects\(/.test(q) ? "lookup" : "other");
+      if (/projects\(/.test(q)) return new Response(JSON.stringify({ data: { projects: { nodes: [{ id: "lp1", description: `Mirror\n\ndevos-ref: project/${PID}`, archivedAt: null }] } } }), { status: 200 });
       return /projectDelete/.test(q) ? new Response(JSON.stringify({ data: { projectDelete: { success: true } } }), { status: 200 })
         : new Response(JSON.stringify({ errors: [ue] }), { status });
     } }));
     const [project] = linearTeardownOps(db, api, PID, makeError);
     if (trashed) await project.remove(row);
     else await assert.rejects(project.remove(row), (e) => e.code === "http" && e.message === "linear project archive: HTTP 400 graphql-invalid-input");
-    assert.deepEqual(sent, trashed ? ["archive", "trash"] : ["archive"], `HTTP ${status}`);
+    assert.deepEqual(sent, trashed ? ["archive", "lookup", "trash"] : ["archive"], `HTTP ${status}`);
   }
 });
 

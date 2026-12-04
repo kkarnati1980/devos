@@ -139,6 +139,14 @@ export function linearTeardownOps(db: PrismaLike, api: LinearTeardownApi, projec
             // leads to the trash. An HTTP status, a rate limit, an unknown code or an unconfirmed write never does.
             if (!(e instanceof LinearError && e.code === "graphql" && e.refusal)) throw e;
           }
+          // Pre-review (r5, low): re-read the project under the lock before the trash. Already archived or gone reads as
+          // removed (never written again, contract item 3); a project no longer marked as ours is never trashed.
+          stage = "project lookup";
+          const p = await api.projectState(item.externalId);
+          if (!p || p.archivedAt) return;
+          if (item.name !== projectId || readMarker(p.description, "project") !== projectId) {
+            throw new LinearError("bad-response", "Linear project is no longer marked as this DevOS project");
+          }
           stage = "project trash";
           await guard();
           await api.trashProject(item.externalId);

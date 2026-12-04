@@ -225,8 +225,15 @@ export function graphqlApi(client: LinearClient): LinearApi & LinearTeardownApi 
         `mutation($id: String!) { projectUnarchive(id: $id) { success } }`, { id })).projectUnarchive, "project unarchive");
     },
     async archiveProject(id) {
-      ok((await client.mutate<{ projectArchive: { success: boolean } }>(
-        `mutation($id: String!) { projectArchive(id: $id) { success } }`, { id }, { refusalRoot: "projectArchive" })).projectArchive, "project archive");
+      const d = await client.mutate<{ projectArchive: { success: boolean } }>(
+        `mutation($id: String!) { projectArchive(id: $id) { success } }`, { id }, { refusalRoot: "projectArchive" });
+      // Pre-review (r5, low; M2.6 7h): `success: false` proves a refusal only on a well-formed answer: `data` has exactly
+      // the key `projectArchive`, holding a plain object. Any other shape is unconfirmed (bad-response), never a refusal.
+      const p = (d as { projectArchive?: unknown })?.projectArchive;
+      const wellFormed = !!d && typeof d === "object" && !Array.isArray(d) && Object.keys(d).length === 1
+        && !!p && typeof p === "object" && !Array.isArray(p);
+      if (!wellFormed) throw new LinearError("bad-response", "Linear did not confirm project archive");
+      ok(d.projectArchive, "project archive");
     },
     async trashProject(id) {
       // DEVOS-284 (KK decision, 4 Dec 2026): only when Linear refuses projectArchive. Linear's trash is restorable for
