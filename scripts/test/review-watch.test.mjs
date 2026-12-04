@@ -1172,6 +1172,7 @@ test("AT23 (rule 52): rec_line returns a record only when it is one whole newlin
   assert.equal(recLine("a\tb\n"), "3|", "a control character is refused");
   assert.equal(recLine(""), "3|", "an empty file is refused");
   assert.equal(recLine("DIR"), "1|", "an unreadable record is refused");
+  assert.equal(recLine("succ\0ess Codex PASS (x)\n"), "3|", "a NUL byte is refused, never dropped (pre-review L3)");
   assert.equal(recLine(null), "1|", "an absent record is refused (callers test -e first)");
 });
 
@@ -1215,6 +1216,27 @@ test("AT23 (Codex PR338-r5-2, rule 52): a label record that exists but cannot be
   assert.equal(r2.code, 0, r2.out);
   assert.match(r2.out, /stored verdict published/, r2.out);
   assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.description.includes("PR146-r2")).length, 1, "published under its own label");
+});
+
+test("AT23 (rule 52, pre-review M1): a failed-attempt count that is not whole makes this attempt final; no further paid retry", async () => {
+  reset(); clear();
+  M.green = true;
+  const sha = "a7".repeat(20);
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  M.prs = [{ number: 147, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const calls = path.join(dir, "calls147.log");
+  const failing = path.join(dir, "runner-fail147.sh");
+  fs.writeFileSync(failing, `#!/usr/bin/env bash\necho "$4" >> "${calls}"\necho 'ERROR: Quota exceeded.'\nexit 1\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.fails`), "1"); // unterminated
+  const r = await tick([], { REVIEW_RUNNER: failing });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /cannot read its failed-attempt count; this attempt is final/, r.out);
+  assert.ok(!fs.existsSync(path.join(dir, "watch", `${sha}.retry_at`)), "no back-off is scheduled");
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "error").length, 1, "the error status is published once");
+  assert.equal(M.comments.filter((c) => String(c.body ?? c).includes("PR147-r1 — could not run")).length, 1, "the could-not-run report is published once");
+  const r2 = await tick([], { REVIEW_RUNNER: failing });
+  assert.equal(r2.code, 0, r2.out);
+  assert.equal(fs.readFileSync(calls, "utf8").trim().split("\n").length, 1, "the runner is not run again");
 });
 
 test("AT23 (rule 52): no watcher record is read except through rec_line or a checked cap", () => {

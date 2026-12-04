@@ -107,6 +107,11 @@ rec_line() {  # <var> <file>
   __o="$(cat -- "$2" && printf x)" || __rc=$?
   printf -v "$1" '%s' ""
   (( __rc == 0 )) || return 1
+  # Pre-review L3: command substitution drops NUL bytes unseen, so a record holding one is refused by its byte count.
+  local __n __b
+  __n="$(LC_ALL=C wc -c < "$2")" || return 1
+  __b="$(printf '%s' "${__o%x}" | wc -c)" || return 1
+  [[ "$__n" =~ ^[[:space:]]*([0-9]+)$ && "${BASH_REMATCH[1]}" == "${__b//[[:space:]]/}" ]] || return 3
   __o="${__o%x}"
   [[ "$__o" == *$'\n' ]] || return 3
   __o="${__o%$'\n'}"
@@ -557,7 +562,7 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
     # write; an unreadable, partial or malformed record posts nothing and the publication stays pending.
     local line
     if ! rec_line line "$STATE/$sha.state" || [[ ! "$line" =~ ^(success|failure|error)\ (Codex\ .+)$ ]]; then
-      log "PR #$pr ${sha:0:7}: cannot read a whole status record; status deferred to the next tick"; return 1
+      log "PR #$pr ${sha:0:7}: cannot read a whole status record; status deferred to the next tick (remove ${sha}.msg and ${sha}.state to rebuild them from the stored verdict)"; return 1
     fi
     st="${BASH_REMATCH[1]}"; desc="${BASH_REMATCH[2]}"
     if set_status "$sha" "$st" "$desc"; then touch "$STATE/$sha.statused"; else log "PR #$pr ${sha:0:7}: status failed; will retry"; fi
@@ -650,7 +655,7 @@ for i in $(seq 0 $((count - 1))); do
     # be read whole defers publication, as the drain does.
     label="PR${pr}-manual"
     if [[ -e "$STATE/$sha.label" ]]; then
-      rec_line label "$STATE/$sha.label" || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick"; continue; }
+      rec_line label "$STATE/$sha.label" || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick (remove ${sha}.label to publish as PR${pr}-manual)"; continue; }
     fi
     echo "$pr" > "$STATE/$sha.pr"   # recorded before publishing, so the drain can finish it later
     verdict_msg "$sha" "$label" "${contract:-unknown}" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
@@ -750,7 +755,9 @@ review_one() {  # pr sha contract
       return 0
     fi
     (( elapsed < REVIEW_RETRY_FAST )) || log "PR #$pr ${sha:0:7}: runner failed after ${elapsed}s (Codex may have run): final, not retried"
-    echo "$fails" > "$STATE/$sha.fails"
+    # Pre-review L4: the final attempt is published even when its count cannot be recorded, so the head is never
+    # re-run on every tick (publication marks it done).
+    echo "$fails" > "$STATE/$sha.fails" || log "PR #$pr ${sha:0:7}: cannot record the failed-attempt count; publishing the final report"
     (( fails <= REVIEW_RETRY_MAX )) || fails=$REVIEW_RETRY_MAX  # report never reads "2 of 1" after a lowered max
   fi
   tried[$sha]=1
@@ -802,7 +809,7 @@ for f in "$STATE"/*.pr; do
   if [[ ! -s "$STATE/$sha.msg" ]]; then
     label="PR${pr}-manual"
     if [[ -e "$STATE/$sha.label" ]]; then
-      rec_line label "$STATE/$sha.label" || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick"; continue; }
+      rec_line label "$STATE/$sha.label" || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick (remove ${sha}.label to publish as PR${pr}-manual)"; continue; }
     fi
     verdict_msg "$sha" "$label" unknown || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
   fi
