@@ -168,7 +168,7 @@ export interface TeardownSweepDeps {
    * Absent (the memory wiring): the sweep reads its own page of rejections.
    */
   keepCandidates?(afterProjectId: string, limit: number): Promise<{ projectId: string; purgeAfter: Date; approvalId: string; decidedAt: Date | null; createdAt: Date }[]>;
-  log(e: { level: "info" | "warn"; msg: string; projectId?: string; code?: string; approvalId?: string }): void;
+  log(e: { level: "info" | "warn"; msg: string; projectId?: string; code?: string; approvalId?: string; reason?: string }): void;
   now?: () => number;
   intervalMs?: number;
   purgeTimeoutMs?: number;
@@ -219,6 +219,7 @@ const STOP_WORDS: Record<string, string> = {
   policy_denied: "a DevOS rule does not allow this purge",
   leftover: "after deleting, the leftover check still found resources of this project",
   incomplete: "the purge did not finish",
+  provider_error: "a provider answered with an error DevOS cannot retry (the teardown log names the call)",
   "scan-error": "after deleting, the leftover check could not reach every provider",
 };
 
@@ -257,10 +258,42 @@ export function purgeStoppedCard(p: { id: string; slug: string }, code: string, 
 }
 
 /** The fields of `@devos/teardown`'s TeardownError the job reads. */
-const teardownStop = (e: unknown): { code: string; retryable: boolean } | null => {
-  const x = e as { name?: unknown; code?: unknown; retryable?: unknown } | null;
-  return x && x.name === "TeardownError" && typeof x.code === "string" ? { code: x.code, retryable: x.retryable === true } : null;
+const teardownStop = (e: unknown): { code: string; retryable: boolean; reason?: string } | null => {
+  const x = e as { name?: unknown; code?: unknown; retryable?: unknown; message?: unknown } | null;
+  if (!(x && x.name === "TeardownError" && typeof x.code === "string")) return null;
+  const reason = stopReason(x.message);
+  return { code: x.code, retryable: x.retryable === true, ...(reason ? { reason } : {}) };
 };
+
+const STOP_STAGES = ["lookup", "archive", "restore", "delete"] as const;
+const LINEAR_CALLS = ["project lookup", "project archive", "project trash", "project complete", "project restart", "leftover scan"] as const;
+const SLUG_CAUSE = /^[a-z0-9]+(-[a-z0-9]+){0,6}$/;
+
+/**
+ * DEVOS-284: a fixed-form reason for a teardown stop, read from teardown's own message forms only
+ * (`<stage> of <resource> failed: <msg>`, `<stage> of <resource> failed (<code>); safe to retry`,
+ * `<stage> of <resource> was refused by ...`). It keeps the stage, the provider and kind of the resource, and for
+ * Linear the call name and a slug cause (`refused`, `graphql-<code>`), so the log says which call failed and how.
+ * The resource id and any other text are never kept; an unknown form gives the stage alone, or nothing.
+ */
+export function stopReason(message: unknown): string | undefined {
+  if (typeof message !== "string" || message.length > 600) return undefined;
+  const stage = STOP_STAGES.find((st) => message.startsWith(`${st} of `));
+  if (!stage) return undefined;
+  const res = /^[a-z]+ of ([a-z0-9-]{1,20}) ([a-z0-9:-]{1,30}) /.exec(message);
+  const where = res ? `${stage}:${res[1]}/${res[2]}` : stage;
+  const retry = / failed \(([a-z-]{1,20})\); safe to retry$/.exec(message);
+  if (retry) return `${where}:${retry[1]}`;
+  const i = message.lastIndexOf(" failed: ");
+  if (i < 0) return where;
+  const msg = message.slice(i + " failed: ".length);
+  const call = LINEAR_CALLS.find((c) => msg.startsWith(`linear ${c}: `));
+  if (call) {
+    const cause = msg.slice(`linear ${call}: `.length);
+    return `${where}:linear-${call.replace(" ", "-")}${SLUG_CAUSE.test(cause) && cause.length <= 48 ? `:${cause}` : ""}`;
+  }
+  return `${where}:provider`;
+}
 
 export class PurgeTimeout extends Error {
   constructor() {
@@ -511,7 +544,7 @@ export class TeardownSweepJob {
     }
     if (stop && !stop.retryable) {
       this.stopped.add(approvalId);
-      this.d.log({ level: "warn", msg: "teardown-purge-stopped", projectId: p.id, approvalId, code });
+      this.d.log({ level: "warn", msg: "teardown-purge-stopped", projectId: p.id, approvalId, code, ...(stop.reason ? { reason: stop.reason } : {}) });
       if (code === "approval_required") {
         // Design note 8 (Codex PR263-r3/r4): first check whether another run of this approval spent the grant (and so
         // owns the stop); only an unused grant makes this a stop of its own.
@@ -526,7 +559,7 @@ export class TeardownSweepJob {
     // grant unspent, nothing was written and the next daily run tries again.
     this.waitForDaily.add(approvalId);
     const spent = !(await this.d.unspentGrant(approvalId, new Date(this.now())).catch(() => grantId));
-    this.d.log({ level: "warn", msg: spent ? "teardown-purge-unfinished" : "teardown-purge-retry", projectId: p.id, approvalId, code });
+    this.d.log({ level: "warn", msg: spent ? "teardown-purge-unfinished" : "teardown-purge-retry", projectId: p.id, approvalId, code, ...(stop?.reason ? { reason: stop.reason } : {}) });
   }
 
   private async afterResult(p: TeardownProject, approvalId: string, r: PurgeResultLike): Promise<void> {

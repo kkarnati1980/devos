@@ -2,7 +2,7 @@
 // archives it (never deletes it); every write runs under the sync's per-project advisory lock; errors carry fixed text.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { LinearClient, LinearError, LINEAR_KEY_NOT_SET, graphqlApi, linearTeardownOps, linearScanner, withSyncLock, TEARDOWN_LOCK_WAIT_MS } from "../dist/index.js";
+import { LinearClient, LinearError, LINEAR_KEY_NOT_SET, graphqlApi, graphqlDetail, hasRateLimit, linearTeardownOps, linearScanner, withSyncLock, TEARDOWN_LOCK_WAIT_MS } from "../dist/index.js";
 
 const PID = "11111111-2222-4333-8444-555555555555";
 const OTHER = "99999999-2222-4333-8444-555555555555";
@@ -69,7 +69,30 @@ test("AT7: purge archives the Linear project (no delete); afterwards it reads as
   await project.remove(row);
   assert.deepEqual(L.writes, [["archive", "lp1", true]]);
   assert.equal(await project.inspect(row), null);
-  assert.equal(Object.keys(L.api).some((k) => /delete/i.test(k)), false);
+  assert.equal(Object.keys(L.api).some((k) => /delete|trash/i.test(k)), false);
+});
+
+test("DEVOS-284 part a: a refused archive stops with its fixed cause and never writes anything else (no trash in this part)", async () => {
+  for (const [err, msg] of [[new LinearError("graphql", "Linear says: <secret>", undefined, undefined, "graphql-invalid-input"), "linear project archive: graphql-invalid-input"],
+    [new LinearError("graphql", "Linear refused project archive", undefined, undefined, "refused"), "linear project archive: refused"]]) {
+    const db = fakeDb(); const L = fakeApi(db);
+    L.api.archiveProject = async (id) => { L.writes.push(["archive", id, db.inTx]); throw err; };
+    const [project] = linearTeardownOps(db, L.api, PID, makeError);
+    await assert.rejects(project.remove(row), (e) => e.code === "bad-response" && e.message === msg);
+    assert.deepEqual(L.writes, [["archive", "lp1", true]], "one write, under the lock");
+  }
+});
+
+test("DEVOS-284: a refusal's provider error carries a fixed-form cause slug; any other detail shape is never passed on", async () => {
+  const db = fakeDb(); const L = fakeApi(db);
+  const [project] = linearTeardownOps(db, L.api, PID, makeError);
+  const cases = [["graphql-invalid-input", "graphql-invalid-input"], ["refused", "refused"], ["Linear says <x>", "graphql-other"], [undefined, "graphql-other"]];
+  for (const [detail, want] of cases) {
+    L.api.projectState = async () => { throw new LinearError("graphql", "Linear text <secret>", undefined, undefined, detail); };
+    await assert.rejects(project.inspect(row), (e) => e.code === "bad-response" && e.message === `linear project lookup: ${want}`);
+  }
+  L.api.projectState = async () => { throw new LinearError("bad-response", "Linear text <secret>"); };
+  await assert.rejects(project.inspect(row), (e) => e.message === "linear project lookup: bad-response");
 });
 
 test("AT7: ownership needs both the marker and the row's name; a project gone from Linear reads as removed", async () => {
@@ -195,6 +218,40 @@ test("DEVOS-97 known gap 7: unarchive uses projectUnarchive; project reads retur
   assert.match(calls[2].query, /archivedAt/); assert.equal(f.archivedAt, "2026-11-17T00:00:00Z");
   const { a: refused } = gql(() => ({ projectUnarchive: { success: false } }));
   await assert.rejects(refused.unarchiveProject("lp1"), /refused/);
+});
+
+test("DEVOS-284: a GraphQL error and success false carry fixed detail slugs (graphqlDetail); writes need success true", async () => {
+  const { a: archRefused } = gql(() => ({ projectArchive: { success: false } }));
+  await assert.rejects(archRefused.archiveProject("lp1"), (e) => e instanceof LinearError && e.code === "graphql" && e.detail === "refused");
+  const errsOf = (errors, status = 200) => graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+    fetchImpl: async () => new Response(JSON.stringify({ errors }), { status }) }));
+  const errs = (code) => errsOf([{ message: "Linear text <secret>", extensions: code === undefined ? {} : { code } }]);
+  for (const [code, want] of [["INVALID_INPUT", "graphql-invalid-input"], ["FORBIDDEN", "graphql-forbidden"], [undefined, "graphql-nocode"], ["bad code <x>", "graphql-other"], [42, "graphql-other"], [["INVALID_INPUT"], "graphql-other"], ["X".repeat(40), "graphql-other"]]) {
+    await assert.rejects(errs(code).archiveProject("lp1"), (e) => e.code === "graphql" && e.detail === want && !/secret/.test(e.message) && (typeof code === "string" || e.message === "Linear GraphQL error"), JSON.stringify(code));
+  }
+  // Codex PR325-r3 (high): a rate limit anywhere in the list is a rate limit (transient), whatever the order.
+  const ue = { message: "x", extensions: { code: "INVALID_INPUT", userError: true } };
+  const rl = { message: "z", extensions: { code: "RATELIMITED", userError: true } };
+  for (const list of [[ue, rl], [rl, ue]]) {
+    await assert.rejects(errsOf(list).archiveProject("lp1"), (e) => e.code === "http" && e.status === 429);
+  }
+  // Codex PR325-r4 (medium): the same on a non-2xx answer: RATELIMITED after another error is still a rate limit.
+  for (const list of [[ue, rl], [rl, ue]]) {
+    await assert.rejects(errsOf(list, 400).archiveProject("lp1"), (e) => e.code === "http" && e.status === 429 && /rate limited/.test(e.message));
+  }
+  await assert.rejects(errsOf([ue], 400).archiveProject("lp1"), (e) => e.code === "http" && e.status === 400);
+  // Only the exact string counts: an array or object code is never a rate limit (no coercion, Codex PR325-r4 high).
+  assert.equal(hasRateLimit([{ extensions: { code: ["RATELIMITED"] } }]), false);
+  assert.equal(hasRateLimit([{ extensions: { code: { toString: () => "RATELIMITED" } } }]), false);
+  assert.equal(hasRateLimit("RATELIMITED"), false);
+  assert.equal(hasRateLimit([null, 3, { extensions: null }, { extensions: { code: "RATELIMITED" } }]), true);
+  await assert.rejects(errsOf([{ message: "x", extensions: { code: ["RATELIMITED"] } }], 400).archiveProject("lp1"), (e) => e.code === "http" && e.status === 400);
+  // Codex PR325-r1 (medium): a null payload or a missing success flag is an unconfirmed write, never a success.
+  for (const payload of [null, {}, { success: null }, { success: "true" }]) {
+    const { a: unconfirmed } = gql(() => ({ projectArchive: payload }));
+    await assert.rejects(unconfirmed.archiveProject("lp1"), (e) => e.code === "bad-response" && /did not confirm project archive/.test(e.message));
+  }
+  assert.equal(graphqlDetail("ENTITY_NOT_FOUND"), "graphql-entity-not-found");
 });
 
 test("GraphQL: no status of the type, or a refused archive, fails closed", async () => {

@@ -28,6 +28,9 @@ export const TEARDOWN_LOCK_WAIT_MS = 60_000;
 /** The lock transaction's bound: the wait, then at least WRITE_MARGIN_MS left for the one write (guarded). */
 export const TEARDOWN_LOCK_TX_MS = 120_000;
 
+/** The shape of a LinearError `detail` slug (`graphqlDetail` in client.ts, or `refused`). */
+const DETAIL = /^(refused|graphql-[a-z0-9]+(-[a-z0-9]+){0,5})$/;
+
 /**
  * Maps any failure to the caller's provider error with a fixed message (Linear's own error text is never passed on:
  * it ends up in cards and logs). Network, timeout, 5xx and 429 stay transient, so the teardown retries them.
@@ -40,7 +43,9 @@ export function toProviderError(e: unknown, makeError: MakeError, what: string):
       case "rate-limited": return makeError("http", `linear ${what}: rate limited`, 429);
       case "http": return makeError("http", `linear ${what}: HTTP ${e.status ?? "error"}`, e.status);
       case "no-key": return makeError("no-token", `linear ${what}: the Linear key is not set`);
-      default: return makeError("bad-response", `linear ${what}: refused or unexpected response`);
+      // DEVOS-284: the cause is a fixed-form slug (`refused`, `graphql-<code>`, `bad-response`), never Linear's text,
+      // so the stop log can say which call failed and how.
+      default: return makeError("bad-response", `linear ${what}: ${e.code === "graphql" && e.detail && DETAIL.test(e.detail) ? e.detail : e.code === "graphql" ? "graphql-other" : "bad-response"}`);
     }
   }
   if (e instanceof Error && e.message === LINEAR_KEY_NOT_SET) return makeError("no-token", `linear ${what}: the Linear key is not set`);

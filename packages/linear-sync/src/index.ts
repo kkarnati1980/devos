@@ -1,4 +1,4 @@
-export { LinearClient, LinearError, LINEAR_ENDPOINT, LINEAR_KEY_NOT_SET } from "./client.js";
+export { LinearClient, LinearError, LINEAR_ENDPOINT, LINEAR_KEY_NOT_SET, graphqlDetail, hasRateLimit } from "./client.js";
 export type { LinearCallOptions, LinearClientOptions } from "./client.js";
 export { marker, withMarker, stripMarkers, readMarker } from "./markers.js";
 export type { MarkerKind } from "./markers.js";
