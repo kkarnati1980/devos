@@ -1574,3 +1574,45 @@ test("AT22 (rule 40 b, PR326-r5-2): a run answer missing its status, conclusion 
     assert.deepEqual(M.reruns, [777], `${field}: the complete answer next tick re-runs once`);
   }
 });
+
+test("AT22/AT23 (rule 40 b, PR330-r1-1 and r1-2): an incomplete newest codex-review entry or a run answer without its conclusion key proves nothing", async () => {
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  // (1) The final status's answer is lost; the newest codex-review entry is then missing its description: no POST.
+  reset(); clear();
+  const sha = "c5d6e7f8".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 240, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-330.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  M.failStatus = true;
+  await tick([], { REVIEW_RUNNER: runner });
+  M.failStatus = false;
+  assert.ok(fs.existsSync(path.join(W(), `${sha}.status-tried`)));
+  M.statuses.push({ sha, creator: { login: "kkarnati1980" }, context: "codex-review", state: "success", created_at: "2026-12-04T00:00:00Z" });
+  const mine = () => M.statuses.filter((x) => x.sha === sha && x.context === "codex-review").length;
+  const n = mine();
+  const r1 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r1.code, 0, r1.out);
+  assert.match(r1.out, /cannot check the commit's statuses; status retry deferred/, r1.out);
+  assert.equal(mine(), n, "an incomplete newest entry defers: nothing POSTed");
+  assert.ok(!fs.existsSync(path.join(W(), `${sha}.published`)), r1.out);
+  // (2) A non-completed run whose answer has no conclusion key: read again, never marked done; the next complete
+  // answer (completed, failure, same attempt) re-runs it once.
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  reset(); clear();
+  const s2 = "d6e7f8a9".repeat(5);
+  M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+    { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+  M.prs = [{ number: 241, draft: false, user: { login: "kkarnati1980" }, head: { sha: s2, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const keep = path.join(dir, "runner-330k.sh");
+  fs.writeFileSync(keep, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:7 build step only", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  M.runState = { 777: ["in_progress", null] }; M.runDrop = "conclusion";
+  const r2 = await tick([], { REVIEW_RUNNER: keep });
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /not a complete answer/, r2.out);
+  assert.ok(!fs.existsSync(path.join(W(), `${s2}.cigate-rerun`)), "not marked done");
+  M.runState = null;
+  const r3 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.equal(r3.code, 0, r3.out);
+  assert.deepEqual(M.reruns, [777], r3.out);
+});
