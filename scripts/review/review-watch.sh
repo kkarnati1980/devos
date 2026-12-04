@@ -90,6 +90,57 @@ trusted_pr() {  # one PR object on stdin -> 0 only when its head is in $REPO and
       and ($a | contains(" " + $u + " ")))' >/dev/null
 }
 die() { log "ERROR $*"; exit 1; }
+# Rule 45 (Codex PR332-r2-1, PR332-r4-1): the number checks read a number's exact decimal value from jq's text, which
+# only a jq that keeps decimal values gives (jq 1.6, or a 1.7 build without decimal support, rounds a number such as
+# 4503599627370496.1 when it parses the page). So the property itself is probed at start, before any request: jq must
+# print that number back unchanged, or the watcher stops. No version string is trusted. (Ubuntu 24.04's apt jq 1.7.1,
+# ADR-0002, keeps it.)
+JQP="$(printf '%s' '4503599627370496.1' | jq -r tostring 2>/dev/null)" || JQP=""
+[[ "$JQP" == "4503599627370496.1" ]] \
+  || die "this jq rounds numbers (rule 45: a jq that keeps decimal values, such as Ubuntu 24.04's jq 1.7.1, is required); 4503599627370496.1 came back as '${JQP:-nothing}'"
+# Rule 47 (PR333-r3-1): the strict-JSON validator. Every lenient form any parser here accepts is refused: a leading zero
+# or other non-RFC 8259 number, NaN or Infinity, a repeated member name at any depth, bad UTF-8 or a BOM, a lone
+# surrogate escape or noncharacter, a number outside the IEEE double range (rule 48: decided on the token's exact decimal
+# value, in either form), control characters in strings, and anything after the one value.
+STRICT_JSON_PY='
+import json, sys
+def no_dup(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys): raise ValueError("repeated member name")
+    return dict(pairs)
+def bad_const(c): raise ValueError("not a JSON number: " + c)
+from decimal import Decimal
+DMAX = Decimal(sys.float_info.max)   # exact: a float converts to Decimal with no rounding
+DMIN = Decimal(5e-324)               # exact: the smallest subnormal, 2**-1074
+def in_range(x):
+    # Rule 48 (design note after PR333-r5): the range is decided on the token text exact decimal value, for both
+    # number forms, never after a conversion (int is exact and unbounded, float rounds). copy_abs and the comparisons are
+    # exact; no context rounding is applied anywhere.
+    d = Decimal(x)
+    if not d.is_finite(): raise ValueError("not a JSON number")
+    m = d.copy_abs()
+    if m > DMAX or (m != 0 and m < DMIN): raise ValueError("number outside the IEEE double range")
+    return d
+def bad_char(o): return 0xD800 <= o <= 0xDFFF or 0xFDD0 <= o <= 0xFDEF or (o & 0xFFFE) == 0xFFFE
+def no_surrogate(v):
+    if isinstance(v, str):
+        if any(bad_char(ord(ch)) for ch in v): raise ValueError("lone surrogate or noncharacter")
+    elif isinstance(v, dict):
+        for k, x in v.items(): no_surrogate(k); no_surrogate(x)
+    elif isinstance(v, list):
+        for x in v: no_surrogate(x)
+with open(sys.argv[1], "rb") as f: raw = f.read()
+text = raw.decode("utf-8", "strict")
+no_surrogate(json.loads(text, object_pairs_hook=no_dup, parse_constant=bad_const, parse_float=in_range, parse_int=in_range, strict=True))
+'
+# The validator itself is probed at start, before any request and before any file is made (it reads stdin): it must
+# accept a plain answer and refuse 01, a repeated member name and NaN.
+SJ1=0; printf '%s' '{"total_count":1,"a":[1,"x"]}' | python3 -I -c "$STRICT_JSON_PY" /dev/stdin >/dev/null 2>&1 || SJ1=$?
+SJ2=0; printf '%s' '{"total_count":01}' | python3 -I -c "$STRICT_JSON_PY" /dev/stdin >/dev/null 2>&1 || SJ2=$?
+SJ3=0; printf '%s' '{"x":{"a":1},"x":{"b":2}}' | python3 -I -c "$STRICT_JSON_PY" /dev/stdin >/dev/null 2>&1 || SJ3=$?
+SJ4=0; printf '%s' '{"x":NaN}' | python3 -I -c "$STRICT_JSON_PY" /dev/stdin >/dev/null 2>&1 || SJ4=$?   # pre-review L3
+(( SJ1 == 0 && SJ2 != 0 && SJ3 != 0 && SJ4 != 0 )) \
+  || die "no working strict-JSON validator (rule 47: python3 is required; installed by install-review-watch.sh)"
 chain_safe() {  # <path> -> 0 only when no component of the path can be replaced by another uid; else CHAIN_WHY
   local p="$1" cur="" c parts i
   [[ "$p" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || { CHAIN_WHY="the path is not a plain absolute path"; return 1; }
@@ -200,46 +251,136 @@ redact() { sed -E 's/(sk-[A-Za-z0-9_*.-]{6})[A-Za-z0-9_*.-]*/\1[redacted]/g; s/(
 # v1.1.3: pages are merged through temp files, never passed as a jq argument. A page larger than the kernel's
 # per-argument limit (128 KiB; 15 open PRs with long bodies on 11 Nov) made `jq --argjson` fail with
 # "Argument list too long", the list came back empty, and no PR was reviewed (DEVOS-113).
-gh_all() {
-  local path="$1" key="$2" page=1 n acc chunk
+cap() {  # <var> <cmd...> -> var = cmd's stdout when cmd exits 0; otherwise var = "" and cap returns cmd's status
+  # a1-1a pre-review 1: never `unset` the caller's variable (that would drop its `local` and write a global); the
+  # caller declares it local, and a non-zero return always means "no value".
+  local __o __rc=0
+  __o="$("${@:2}")" || __rc=$?
+  if (( __rc != 0 )); then printf -v "$1" '%s' ""; return "$__rc"; fi
+  printf -v "$1" '%s' "$__o"
+}
+strict_json() {  # <file> -> 0 only when the bytes are one I-JSON value (RFC 8259 and RFC 7493), rule 47
+  # PR333-r3-1: jq's parser is lenient (it reads 01 as 1, nan as null, keeps the last of two members with one name and
+  # turns bad UTF-8 into U+FFFD), so jq never decides whether an answer is JSON. Python's json module, with its
+  # lenient extensions turned off, is the validator; jq reads the page only after it passes.
+  python3 -I -c "$STRICT_JSON_PY" "$1" 2>/dev/null
+}
+gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR331-r1-1): the answer must be complete:
+  # each page carries the same numeric total_count, the joined list has exactly that many entries, and a list that
+  # would need more than 30 pages is a failed read, never a silently cut-short one. A list that reaches its total on a
+  # full page ends there (PR331-r2-1: exactly 3,000 entries is complete within the limit).
+  local path="$1" key="$2" strict="${3:-}" page=1 n acc chunk total="" t
   acc="$(mktemp "$TMP/all.XXXXXX")"; chunk="$(mktemp "$TMP/page.XXXXXX")"
   printf '[]' > "$acc"
   while :; do
     gh_api GET "${path}&per_page=100&page=${page}" > "$chunk" || { rm -f "$acc" "$chunk"; return 1; }
+    if [[ -n "$strict" ]]; then
+      # Rule 47 (Codex PR333-r1 to r3): a strict page is checked as bytes before jq reads it as values: one I-JSON
+      # value (valid UTF-8, RFC 8259 grammar, no repeated member name, no lone surrogate), or the list is unreadable.
+      strict_json "$chunk" || { log "not strict JSON (rule 47): GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+      # Rule 45 (see RUN_DEF): total_count's jq 1.7 text is plain digits, so its value is exactly that integer (no sign,
+      # point or exponent); any other text, such as 1.000, is not an answer GitHub gives, so the list is unreadable.
+      t="$(jq -e '.total_count | select(type == "number" and (tostring | test("^(0|[1-9][0-9]{0,15})$")))' "$chunk" 2>/dev/null)" && [[ "$t" =~ ^(0|[1-9][0-9]{0,15})$ ]] \
+        && [[ -z "$total" || "$t" == "$total" ]] || { log "no consistent total_count: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+      total="$t"
+      # Codex PR331-r3-1: the 30-page limit is a bound on the answer, not on the loop: a total over 3,000 is refused
+      # before any join, and below a page is never longer than the 100 entries asked for.
+      (( total <= 3000 )) || { log "list longer than 30 pages: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+    fi
     if [[ -n "$key" ]]; then jq -c ".${key}" "$chunk" > "$chunk.k" && mv "$chunk.k" "$chunk" || { rm -f "$acc" "$chunk"; return 1; }; fi
     # Rule 20 (Codex PR314-r5-1): a read is a success only when its shape is proved. A 2xx page whose list (or whose
     # field) is missing, null or not an array is a failed read, never an empty list ([] + null is []).
     jq -e -s 'length == 1 and (.[0] | type == "array")' "$chunk" >/dev/null 2>&1 || { log "not a list: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
     jq -c -s '.[0] + .[1]' "$acc" "$chunk" > "$acc.n" && mv "$acc.n" "$acc" || { rm -f "$acc" "$chunk"; return 1; }
     n="$(jq 'length' "$chunk")"
-    if (( n < 100 )) || (( page >= 30 )); then break; fi
+    if [[ -n "$strict" ]] && (( n > 100 )); then log "page longer than 100 entries: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; fi
+    if (( n < 100 )); then break; fi
+    # Codex PR331-r2-1: in strict mode the list ends when it holds total_count entries, so a complete list of exactly
+    # 30 full pages (3,000 entries) is read whole; only a list still short of its total after page 30 is refused.
+    if [[ -n "$strict" ]] && (( $(jq 'length' "$acc") >= total )); then break; fi
+    if (( page >= 30 )); then
+      [[ -z "$strict" ]] || { log "list longer than 30 pages: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+      break
+    fi
     page=$((page + 1))
   done
+  if [[ -n "$strict" ]]; then
+    n="$(jq 'length' "$acc")" && [[ "$n" == "$total" ]] || { log "list length is not its total_count: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+  fi
   cat "$acc"; rm -f "$acc" "$chunk"
 }
 
 FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, never by workflow name
+# Rule 41 (design note after Codex PR330-r3): one definition of a complete workflow-run answer. Part A uses it for the
+# run list in ci_green; part B (#330 split) also uses it for the single-run read in rerun_cigate. Every field a decision uses is present, key
+# included, in its documented form: an integer id, a status from GitHub's list and, once completed, one of its
+# conclusions (null before). ci_green also needs workflow_id and path to group and match runs; workflow_id is a positive
+# integer. Rule 42 (design note after Codex PR330-r5-1): the latest run of a workflow is the one with the highest id
+# (GitHub allocates run ids in increasing order, and a re-run keeps its id), so order comes from an integer the list
+# already proves, never from a formatted string. created_at is not read, so it is not checked. Rule 43 (design note
+# after Codex PR331-r4-1): a run answer is about the SHA asked for: every listed run's head_sha equals that SHA, so the
+# query filter is proved, never trusted. Identity is part of completeness: what a decision is about is checked like
+# what it reads. Rule 44 (design note after Codex PR331-r5): a number used as an identity is a safe integer
+# (1..2^53-1), so jq neither rounds it nor prints it in E notation; and an answer must be consistent with itself:
+# workflow_id and path name one workflow both ways (one path per workflow_id, one workflow_id per path), or the
+# list is unreadable.
+# Rule 45 (design note after Codex PR332-r1, restated after PR332-r3): a number the workflow-run reads use (a run id,
+# a workflow_id, the strict list's total_count) counts only when the decimal value GitHub sent is exactly the integer
+# used. jq 1.7 keeps a number's decimal value (not its bytes) and its text for it is plain digits exactly when that
+# value is an integer with no fraction or exponent left: 1e0, 1.0e1 and 0.1e1 are exactly 1, 10 and 1 and print so,
+# while 4503599627370496.1 prints its fraction. So the test is: jq's text is plain digits (no leading zero, at most 16)
+# and, for ids, the value is 1..2^53-1. Forms that are integers but print otherwise (1.000, 100E1, 1E+1) are refused;
+# that fails closed, and GitHub sends none of them. The bytes are never the test, and neither is a double check
+# (`. == floor` passes 4503599627370496.1). This needs a jq that keeps decimal values, which the watcher probes at start (PR332-r4-1).
+# (hb_newest's total_count is a DEVOS-280 follow-up.)
+RUN_DEF='def safe_id: type == "number" and (tostring | test("^[1-9][0-9]{0,15}$")) and . <= 9007199254740991;
+  def run_ok: type == "object" and (.id | safe_id)
+    and (.status | type) == "string"
+    and (.status | IN("requested", "queued", "pending", "waiting", "in_progress", "completed"))
+    and has("conclusion")
+    and ((.status == "completed" and (.conclusion | IN("success", "failure", "neutral", "cancelled", "skipped",
+            "timed_out", "action_required", "stale", "startup_failure")))
+         or (.status != "completed" and .conclusion == null));
+  def list_run_ok: run_ok and (.workflow_id | safe_id)
+    and (.path | type) == "string" and (.path | length) > 0 and (.path | test("[[:cntrl:]]") | not)
+    and .head_sha == $sha;'
 CG_WF=".github/workflows/ci-gate.yml"
 ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token lacks Actions: Read);
               # 4 reviewable: every red run is floor-guard or ci-gate with conclusion failure, floor-guard among them
   # All DevOS CI is GitHub Actions. Take the latest run of each workflow for this SHA (all pages); every one
   # must have completed with success/skipped/neutral, and there must be at least one.
   local runs
-  runs="$(gh_all "/repos/$REPO/actions/runs?head_sha=$1" workflow_runs)" || return 3
-  if jq -e '[group_by(.workflow_id)[] | max_by(.created_at)] as $latest
+  runs="$(gh_all "/repos/$REPO/actions/runs?head_sha=$1" workflow_runs strict)" || return 3   # PR331-r1-1: complete or nothing
+  # Rule 41 (Codex PR330-r3-2): the list decides only when every run in it is a complete answer (RUN_DEF). One run with
+  # a missing id, workflow_id, path, status or conclusion makes the whole list unreadable (3), so no
+  # grouping, match or "no failed ci-gate run" is ever drawn from a partial answer. PR331-r1-2: run ids are unique in
+  # the list; two snapshots of one run (pages read while it was re-run) make it ambiguous, so it is unreadable too.
+  jq -e --arg sha "$1" "$RUN_DEF"' all(.[]; list_run_ok) and (map(.id) | unique | length) == length
+      and ([.[] | [.workflow_id, .path]] | unique | (map(.[0]) | unique | length) == length and (map(.[1]) | unique | length) == length)' <<<"$runs" >/dev/null || { log "${1:0:7}: the workflow-run list is not a complete answer"; return 3; }
+  if jq -e '[group_by(.workflow_id)[] | max_by(.id)] as $latest
          | ($latest | length) > 0 and all($latest[]; .status == "completed"
            and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))' \
      <<<"$runs" >/dev/null; then return 0; fi
   # DEVOS-195: a head held only by the floor guard (and the ci-gate aggregator that reflects it) is reviewed, so
   # Codex can write FLOOR-GUARD KEEP lines. Any other red, or any unfinished run, still waits.
-  if jq -e --arg fg "$FG_WF" --arg cg "$CG_WF" '[group_by(.workflow_id)[] | max_by(.created_at)] as $latest
+  if jq -e --arg fg "$FG_WF" --arg cg "$CG_WF" '[group_by(.workflow_id)[] | max_by(.id)] as $latest
          | [$latest[] | select((.status == "completed"
              and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral")) | not)] as $red
          | all($red[]; .status == "completed" and .conclusion == "failure" and (.path == $fg or .path == $cg))
            and any($red[]; .path == $fg)' <<<"$runs" >/dev/null; then
     # The failed ci-gate run to re-run after a PASS with Keeps (none when ci-gate is not red).
-    jq -r --arg cg "$CG_WF" '[group_by(.workflow_id)[] | max_by(.created_at)][]
-         | select(.path == $cg and .conclusion == "failure") | .id' <<<"$runs" | head -n1 > "$TMP/cigate.$1"
+    # Rule 34 (PR324-r4 sweep): ci_green runs under `set +e`, so the id is taken by cap (jq's own first(), no pipe) and
+    # its write is checked; a failure is an unreadable head (3), never a head with no ci-gate run to re-run.
+    # Rule 41 (Codex PR330-r3-2): no `// empty`. "No failed ci-gate run" is an empty match list, and a matched run
+    # without an integer id is an error (3), so a partial answer can never read as "none". Rule 44 (pre-review of
+    # a1-1a-i-A2): `+ 0` makes jq print the id in canonical form; jq 1.7 keeps a number's source text, so 100E1 or
+    # 1.000 would otherwise be recorded as written and build a wrong re-run path.
+    local cg
+    cap cg jq -r --arg cg "$CG_WF" '[[group_by(.workflow_id)[] | max_by(.id)][]
+         | select(.path == $cg and .conclusion == "failure")]
+         | if length == 0 then "" elif (.[0].id | type) == "number" and (.[0].id | . == floor and . > 0)
+           then (.[0].id + 0 | tostring) else error("ci-gate run without an id") end' <<<"$runs" || return 3
+    printf '%s' "$cg" > "$TMP/cigate.$1" || return 3
     return 4
   fi
   return 1
@@ -405,7 +546,7 @@ for i in $(seq 0 $((count - 1))); do
     continue
   fi
   set +e; ci_green "$sha"; ci=$?; set -e
-  if [[ $ci -eq 3 ]]; then log "PR #$pr ${sha:0:7}: cannot read workflow runs - the token needs 'Actions: Read'"; unreadable=$((unreadable + 1)); continue; fi
+  if [[ $ci -eq 3 ]]; then log "PR #$pr ${sha:0:7}: cannot read workflow runs - the token needs 'Actions: Read' (or the answer was incomplete; see the line above)"; unreadable=$((unreadable + 1)); continue; fi
   # Pre-review L1: a head that is green (or red for another reason) carries no stale floor-guard marker.
   if [[ $ci -ne 4 && $ci -ne 3 && $DRY -eq 0 ]]; then rm -f "$STATE/$sha.fgred"; fi
   if [[ $ci -eq 4 ]]; then

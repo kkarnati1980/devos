@@ -17,7 +17,7 @@ const PR_SHA = "d".repeat(40);
 
 let srv, port, dir;
 let M;
-const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
+const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, runsTotal: null, runsOnePage: false, runsRewrite: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
 
 before(async () => {
   reset();
@@ -29,7 +29,7 @@ before(async () => {
       // a0b-3 (rule 23): GitHub's clock is M.clock (epoch seconds) when set; every answer carries it as its Date header.
       const now = () => (M.clock ?? Math.floor(Date.now() / 1000));
       const hdr = () => (M.noDate ? {} : { date: M.dateHeader ?? new Date(now() * 1000).toUTCString() });
-      const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json", ...hdr() }); res.end(typeof obj === "string" ? obj : JSON.stringify(obj)); };
+      const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json", ...hdr() }); res.end(typeof obj === "string" || Buffer.isBuffer(obj) ? obj : JSON.stringify(obj)); };  // rule 47: a Buffer is sent as raw bytes
       if (M.noDate) res.sendDate = false;
       M.reqs.push(`${req.method} ${url.pathname}`);  // DEVOS-280: every request, before the auth check
       if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { message: "bad credentials" });
@@ -38,11 +38,20 @@ before(async () => {
       if (p === "/repos/kkarnati1980/devos/commits/main" && M.hangMain) return; // never answers
       if (p === "/repos/kkarnati1980/devos/commits/main") return M.failMain ? send(502, {}) : send(200, { sha: M.mainSha ?? MAIN });
       if (p === "/repos/kkarnati1980/devos/actions/runs") {
-        if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { workflow_runs: [{ workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
-        if (M.runs) return send(200, { workflow_runs: M.runs });
-        return send(200, { workflow_runs: [M.green
-          ? { workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }
-          : { workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "in_progress", conclusion: null }] });
+        // PR331-r4-1: every run carries the head_sha it was asked for, as GitHub's filter does, unless the test sets the key.
+        const hs = url.searchParams.get("head_sha");
+        if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { total_count: 1, workflow_runs: [{ id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", head_sha: hs, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
+        const runsFor = () => M.runs.map((r) => ("head_sha" in r ? r : { ...r, head_sha: hs }));  // per answer; M.runs is shared
+        if (M.runs) {   // paginated as GitHub does, with total_count (PR331-r1-1); M.runsTotal overrides the total
+          const per = Number(url.searchParams.get("per_page") || 30), page = Number(url.searchParams.get("page") || 1);
+          // A2 pre-review: M.runsRewrite edits the raw JSON text, so a test can send a number GitHub could write as 100E1.
+          const raw = (o) => send(200, M.runsRewrite ? M.runsRewrite(JSON.stringify(o)) : o);
+          if (M.runsOnePage) return raw({ total_count: M.runsTotal ?? M.runs.length, workflow_runs: runsFor() }); // PR331-r3-1: ignores per_page
+          return raw({ total_count: M.runsTotal ?? M.runs.length, workflow_runs: runsFor().slice((page - 1) * per, page * per) });
+        }
+        return send(200, { total_count: 1, workflow_runs: [M.green
+          ? { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", head_sha: hs, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }
+          : { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", head_sha: hs, created_at: "2026-11-11T00:00:00Z", status: "in_progress", conclusion: null }] });
       }
       const rr = p.match(/^\/repos\/kkarnati1980\/devos\/actions\/runs\/(\d+)\/rerun$/);
       const rf = p.match(/^\/repos\/kkarnati1980\/devos\/actions\/runs\/(\d+)\/rerun-failed-jobs$/);
@@ -1025,5 +1034,242 @@ test("AT17 (PR310-r1-2): a first --dry-run on a fresh, unseeded state dir create
       assert.deepEqual(fs.readdirSync(w), [], `${label}: --dry-run wrote nothing, not even watch.lock`);
       assert.equal(M.statuses.length, 0);
     } finally { fs.rmSync(t.d, { recursive: true, force: true }); }
+  }
+});
+
+test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only when complete; the latest run of a workflow is its highest id", async () => {
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const runner = path.join(dir, "runner-a.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const CI = ".github/workflows/ci.yml", FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  const ok = { id: 602, workflow_id: 9, path: CI, created_at: "2026-11-14T00:00:01Z", status: "completed", conclusion: "success" };
+  const scrub = (s) => { fs.mkdirSync(W(), { recursive: true }); for (const f of fs.readdirSync(W())) if (f.startsWith(`${s}.`)) fs.rmSync(path.join(W(), f), { recursive: true, force: true }); fs.rmSync(path.join(dir, "verdicts", `${s}.json`), { force: true }); };
+  const pr = (n, s) => [{ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  // (1) Rule 41: one incomplete run makes the list unreadable: nothing is reviewed.
+  const forms = [{ id: null }, { id: 1.5 }, { workflow_id: 2.5 }, { workflow_id: 0 }, { path: undefined }, { path: `${CI}\u0001` },
+    { status: "done" }, { conclusion: undefined }, { status: "completed", conclusion: "" }, { status: "in_progress", conclusion: "success" },
+    { head_sha: "0".repeat(40) }, { head_sha: null }, { id: 1e100 }, { workflow_id: 2 ** 53 }];   // PR331-r4-1 (rule 43): a green run for another SHA, or with no head_sha
+  for (const [i, bad] of forms.entries()) {
+    reset();
+    const s = `a1e${i.toString(16)}`.repeat(10); scrub(s);
+    const run = { ...ok, ...bad }; for (const k of Object.keys(run)) if (run[k] === undefined) delete run[k];
+    M.runs = [run]; M.prs = pr(400 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /the workflow-run list is not a complete answer/, `${JSON.stringify(bad)}: ${r.out}`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `${JSON.stringify(bad)}: not reviewed`);
+  }
+  // (2) Rule 42 a: an older success whose created_at is impossible or sorts later never hides the newer failed run.
+  // The impossible and late values tell the old created_at order from id order; null sorts lowest under both, so it
+  // only shows that a null created_at is not read.
+  for (const [i, ca] of ["2026-99-99T00:00:00Z", "9999-12-31T23:59:59Z", "zzz", null].entries()) {
+    reset();
+    const s = `a2e${i}`.repeat(10); scrub(s);
+    M.runs = [{ ...ok, conclusion: "failure" }, { ...ok, id: 601, created_at: ca }]; M.prs = pr(420 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.doesNotMatch(r.out, /not a complete answer/, `created_at ${ca} is not read`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `created_at ${ca}: not reviewed: ${r.out}`);
+    M.runs[0].conclusion = "success";
+    await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), true, `created_at ${ca}: reviewed once green`);
+  }
+  // (2d) PR331-r5-2 (rule 44): a failed ci.yml run and a newer green ci-gate.yml run under one workflow_id contradict
+  // each other: the list is unreadable, never "latest of one workflow is green".
+  reset();
+  { const s = "a8e0".repeat(10); scrub(s);
+    M.runs = [{ ...ok, conclusion: "failure" }, { ...ok, id: 603, path: CG }]; M.prs = pr(460, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /not a complete answer/, r.out);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, "a contradictory list is not reviewed"); }
+  // (2c) PR331-r1: the list is complete or unreadable. A total_count the pages do not reach, a list longer than 30
+  // pages, and two snapshots of one run id (a run re-run between page reads) each make it unreadable: not reviewed.
+  const many = (n, last) => Array.from({ length: n }, (_, k) => ({ ...ok, id: 10000 + k, workflow_id: 100 + k, path: `.github/workflows/w${k}.yml`, ...(k === n - 1 ? last : {}) }));
+  // A2 pre-review: each case asserts its own refusal line, so a case cannot pass on a different check.
+  const lists = [["a total the pages do not reach", many(3, {}), 4, false, /list length is not its total_count/],
+    ["a list longer than 30 pages", many(3001, {}), null, false, /list longer than 30 pages/],
+    ["two snapshots of one run", [{ ...ok, status: "in_progress", conclusion: null }, { ...ok }], null, false, /not a complete answer/],
+    ["a total over two pages that is one short", many(150, {}), 151, false, /list length is not its total_count/],
+    ["3,001 runs on one oversized page (PR331-r3-1)", many(3001, {}), null, true, /list longer than 30 pages/],
+    ["150 runs on one oversized page (PR331-r3-1)", many(150, {}), null, true, /page longer than 100 entries/]];
+  for (const [i, [label, runs, total, onePage, why]] of lists.entries()) {
+    reset();
+    const s = `a5e${i}`.repeat(10); scrub(s);
+    M.runs = runs; M.runsTotal = total; M.runsOnePage = !!onePage; M.prs = pr(440 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /cannot read workflow runs/, `${label}: ${r.out.slice(-400)}`);
+    assert.match(r.out, why, `${label}: refused by its own check: ${r.out.slice(-400)}`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `${label}: not reviewed`);
+  }
+  // a complete green list over two pages is read whole and reviewed once
+  reset();
+  const s5 = "a6e0".repeat(10); scrub(s5);
+  M.runs = many(150, {}); M.prs = pr(450, s5);
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s5}.json`)), true, "a complete 150-run list is green");
+  // PR331-r2-1: exactly 30 full pages (3,000 runs, total_count 3,000) is complete within the limit: read whole and reviewed.
+  reset();
+  const s7 = "a7e0".repeat(10); scrub(s7);
+  M.runs = many(3000, {}); M.prs = pr(451, s7);
+  const r7 = await tick([], { REVIEW_RUNNER: runner });
+  assert.doesNotMatch(r7.out, /cannot read workflow runs/, r7.out.slice(-400));
+  assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s7}.json`)), true, "a complete 3,000-run list is green");
+  // (3) Rule 41: floor guard and ci-gate red: the failed ci-gate run's id is recorded; with no ci-gate run the record is none.
+  reset();
+  const s3 = "a3e0".repeat(10); scrub(s3);
+  M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }, { ...ok, id: 777, workflow_id: 3, path: CG, conclusion: "failure" }];
+  M.prs = pr(430, s3);
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(fs.readFileSync(path.join(W(), `${s3}.fgred`), "utf8").trim(), "777");
+  // Rule 45 (PR332-r1, r2): a number written in any form but a canonical integer makes the answer unreadable. The
+  // watcher runs only on jq 1.7 or later, which keeps the source text (see the start-up test).
+  for (const [i, form] of ["100E1", "1.000", "4503599627370496.1", "4242.0"].entries()) {
+    reset();
+    const s = `a9e${i}`.repeat(10); scrub(s);
+    M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }, { ...ok, id: 4242, workflow_id: 3, path: CG, conclusion: "failure" }];
+    M.runsRewrite = (t) => t.replace('"id":4242', `"id":${form}`);
+    M.prs = pr(470 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /not a complete answer/, `${form}: ${r.out.slice(-400)}`);
+    assert.equal(fs.existsSync(path.join(W(), `${s}.fgred`)), false, `${form}: nothing recorded`);
+  }
+  // Rule 45 restated (PR332-r3): the test is the exact value, not the bytes. An id or total_count whose value is exactly
+  // the integer and whose jq 1.7 text is plain digits (1e0, 1.0e1) is that integer: recorded and read as such.
+  for (const [i, [form, want]] of [["4242e0", "4242"], ["424.2e1", "4242"], ["4242E+0", "4242"]].entries()) {
+    reset();
+    const s = `a9d${i}`.repeat(10); scrub(s);
+    M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }, { ...ok, id: 4242, workflow_id: 3, path: CG, conclusion: "failure" }];
+    M.runsRewrite = (t) => t.replace('"id":4242', `"id":${form}`);
+    M.prs = pr(490 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.readFileSync(path.join(W(), `${s}.fgred`), "utf8").trim(), want, `${form}: ${r.out.slice(-400)}`);
+  }
+  { reset();
+    const s = "a9d8".repeat(10); scrub(s);
+    M.runs = [{ ...ok }]; M.runsRewrite = (t) => t.replace('"total_count":1,', '"total_count":1e0,'); M.prs = pr(498, s);
+    await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), true, "total_count 1e0 is exactly 1: reviewed"); }
+  // ...and one whose value is an integer but whose jq text is not plain digits fails closed, as does a fraction.
+  for (const [i, form] of ["10E-1", "1e1"].entries()) {
+    reset();
+    const s = `a9c${i}`.repeat(10); scrub(s);
+    M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }, { ...ok, id: 4242, workflow_id: 3, path: CG, conclusion: "failure" }];
+    M.runsRewrite = (t) => t.replace('"id":4242', `"id":${form}`);
+    M.prs = pr(480 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /not a complete answer/, `${form}: ${r.out.slice(-400)}`);
+  }
+  // Rule 45: total_count 1.000 is not a canonical integer: the list is unreadable.
+  { reset();
+    const s = "a9f0".repeat(10); scrub(s);
+    M.runs = [{ ...ok }]; M.runsRewrite = (t) => t.replace('"total_count":1,', '"total_count":1.000,'); M.prs = pr(479, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /no consistent total_count/, r.out.slice(-400));
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, "not reviewed"); }
+  // Rule 47 (PR333-r1-1): a repeated member name is not a consistent answer, even when jq's last-value-wins reading of
+  // it would be a green one-run page. Two total_counts, two conclusions, a repeated name inside a nested object, invalid UTF-8 bytes (jq would read them as U+FFFD), and the forms jq's lenient parser accepts.
+  for (const [i, [label, rw]] of [
+    ["two total_counts and two conclusions", (t) => t.replace('"total_count":1,', '"total_count":2,"total_count":1,').replace('"conclusion":"success"', '"conclusion":"failure","conclusion":"success"')],
+    ["two conclusions", (t) => t.replace('"conclusion":"success"', '"conclusion":"failure","conclusion":"success"')],
+    ["a repeated name in a nested object", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":{"y":1,"y":2}')],
+    // PR333-r2-1: a repeated name whose values are containers with different leaves, or a scalar then a container.
+    ["a repeated object member with different leaves", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":{"a":1},"x":{"b":2}')],
+    ["a scalar then an object under one name", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":1,"x":{"y":2}')],
+    ["two empty objects under one name", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":{},"x":{}')],
+    ["a repeated top-level list", (t) => t.replace('"workflow_runs":', '"workflow_runs":[],"workflow_runs":')],
+    // PR333-r3-1: jq's parser is lenient, so jq never decides whether the bytes are JSON.
+    ["a leading-zero total_count", (t) => t.replace('"total_count":1,', '"total_count":01,')],
+    ["a NaN member", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":NaN')],
+    ["a nan member", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":nan')],
+    ["a lone surrogate escape", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":"\\ud800"')],
+    ["a byte-order mark", (t) => "\ufeff" + t],
+    ["a number beyond IEEE double", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":1e400')],
+    // PR333-r4-1: the same range applies to an integer literal, which Python would otherwise read as an exact int.
+    ["an integer literal beyond IEEE double", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":1' + "0".repeat(400))],
+    // Rule 48 (PR333-r5-1): just past the largest double, which a float conversion rounds back into range.
+    ["a decimal just past the largest double", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":1.7976931348623158e308')],
+    // Pre-review (a1-1a-i-A4) L2: the other rule 47 refusals, each at page level.
+    ["a raw control character in a string", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":"a\tb"')],
+    ["data after the value", (t) => t + " {}"],
+    ["an Infinity member", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":-Infinity')],
+    ["a noncharacter", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":"\\ufffe"')],
+    ["invalid UTF-8 in path", (t) => { const [a, b] = t.split(".github/workflows/"); return Buffer.concat([Buffer.from(a + ".github/workflows/"), Buffer.from([0xff]), Buffer.from(b)]); }],
+  ].entries()) {
+    reset();
+    const s = `ab${i.toString(16).padStart(2, "0")}`.repeat(10); scrub(s);   // two hex digits, so 40 characters
+    M.runs = [{ ...ok }]; M.runsRewrite = rw; M.prs = pr(470 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /not strict JSON \(rule 47\)/, `${label}: ${r.out.slice(-400)}`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `${label}: not reviewed`);
+  }
+  // floor guard red with no ci-gate run: reviewable, and the record is none
+  reset();
+  const s4 = "a4e0".repeat(10); scrub(s4);
+  M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }];
+  M.prs = pr(431, s4);
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(fs.readFileSync(path.join(W(), `${s4}.fgred`), "utf8").trim(), "none");
+  assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s4}.json`)), true, "reviewed for Keep lines");
+  // and the jq source of ci_green carries no `//` default
+  const src = fs.readFileSync(WATCH, "utf8");
+  const cg = src.slice(src.indexOf("ci_green() {"), src.indexOf("\n}\n", src.indexOf("ci_green() {")))
+    .split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  assert.doesNotMatch(cg, /\/\/\s*\S/, "ci_green has no jq default (`//` alternative operator)");
+  assert.doesNotMatch(cg, /max_by\(\.created_at\)/, "order is by id");
+});
+
+test("AT22 (rule 48, PR333-r4-1 and r5-1): the strict-JSON validator decides the IEEE double range on each number's exact value", () => {
+  // The validator is run directly on single values. Both number forms, both signs, both edges: the largest double and
+  // the smallest subnormal are accepted exactly; anything past them, by however little, is refused.
+  const src = fs.readFileSync(WATCH, "utf8");
+  const py = src.slice(src.indexOf("STRICT_JSON_PY='") + "STRICT_JSON_PY='".length, src.indexOf("\n'\n", src.indexOf("STRICT_JSON_PY='")));
+  const MAX = "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368";
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sj48-")), "v.json");
+  const ok = (v) => { fs.writeFileSync(f, `{"x":${v}}`); try { execFileSync("python3", ["-I", "-c", py, f], { stdio: "ignore" }); return true; } catch { return false; } };
+  for (const v of ["0", "-0", "1", "0.5", "1.7976931348623157e308", "-1.7976931348623157e308", MAX, "-" + MAX, "5e-324", "1e308", "123456789012345678901234567890"])
+    assert.equal(ok(v), true, `accepted: ${v.slice(0, 40)}`);
+  for (const v of ["1.7976931348623158e308", "-1.7976931348623158e308", "1.79769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368000001e308",
+    (BigInt(MAX) + 1n).toString(), "-" + (BigInt(MAX) + 1n).toString(), "1" + "0".repeat(400), "1" + "0".repeat(5000), "1e400", "1e-400", "-1e-400", "2e-324", "4.9406564584124654e-324", "1e999999999"])
+    assert.equal(ok(v), false, `refused: ${v.slice(0, 40)}`);
+});
+test("AT22 (rule 47, PR333-r3-1): the watcher runs only with a working strict-JSON validator, probed before any request", async () => {
+  const realPy = execFileSync("sh", ["-c", "command -v python3"], { encoding: "utf8" }).trim();
+  // A python3 that accepts everything (lenient), one that refuses everything, and none at all each stop the tick; the
+  // probe also needs a repeated member name refused.
+  for (const [label, body, runs] of [["accepts everything", "cat >/dev/null 2>&1; exit 0", false], ["refuses everything", "exit 1", false],
+    ["missing", "exit 127", false], ["the real python3", null, true]]) {
+    reset();
+    const shim = fs.mkdtempSync(path.join(os.tmpdir(), "pyv-"));
+    try {
+      fs.writeFileSync(path.join(shim, "python3"), body === null ? `#!/bin/sh\nexec ${realPy} "$@"\n` : `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+      const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+      if (runs) {
+        assert.doesNotMatch(r.out, /no working strict-JSON validator/, r.out.slice(-300));
+        assert.ok(M.reqs.length > 0, `the real python3: the tick goes on to its requests: ${r.out.slice(-300)}`);
+      }
+      else {
+        assert.equal(r.code, 1, `${label}: ${r.out}`);
+        assert.match(r.out, /ERROR no working strict-JSON validator/, r.out);
+        assert.deepEqual(M.reqs, [], `${label}: no request of any kind`);
+      }
+    } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  }
+});
+test("AT22 (rule 45, PR332-r2-1, r4-1): the watcher runs only on a jq that keeps decimal values, probed before any request", async () => {
+  const realJq = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+  // The shim stands in for a jq that rounds (jq 1.6, or a 1.7 build without decimal support), whatever its version
+  // string says: only the probe's answer decides.
+  for (const [answer, runs] of [["4503599627370496", false], ["4.503599627370496e+15", false], ["", false], [null, true]]) {
+    reset();
+    const shim = fs.mkdtempSync(path.join(os.tmpdir(), "jqv-"));
+    try {
+      const fake = answer === null ? "" : `[ "$#" = 2 ] && [ "$1" = -r ] && [ "$2" = tostring ] && { cat >/dev/null; [ -n "${answer}" ] && echo "${answer}"; exit 0; }\n`;
+      fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\n[ "$1" = --version ] && { echo jq-1.7.1; exit 0; }\n${fake}exec ${realJq} "$@"\n`, { mode: 0o755 });
+      const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+      if (runs) { assert.doesNotMatch(r.out, /this jq rounds numbers/, r.out.slice(-300)); assert.ok(M.reqs.length > 0, `the real jq: the tick goes on to its requests: ${r.out.slice(-300)}`); }
+      else {
+        assert.equal(r.code, 1, `${answer || "no answer"}: ${r.out}`);
+        assert.match(r.out, /ERROR this jq rounds numbers/, r.out);
+        assert.deepEqual(M.reqs, [], `${answer || "no answer"}: no request of any kind`);
+      }
+    } finally { fs.rmSync(shim, { recursive: true, force: true }); }
   }
 });
