@@ -108,6 +108,12 @@ try:
     with open(sys.argv[1], encoding="utf-8") as fh: d = json.load(fh)
 except (OSError, ValueError) as e:
     bad(f"not readable JSON ({type(e).__name__})")
+# Codex PR292-r4: an escaped lone surrogate (e.g. \ud800) loads in Python but jq refuses it. Every string in the
+# document, keys included, must be valid Unicode, checked once for the whole document by a strict UTF-8 round-trip.
+try:
+    json.dumps(d, ensure_ascii=False).encode("utf-8")
+except UnicodeEncodeError:
+    bad("unpaired surrogate (not valid Unicode)")
 sha = sys.argv[2]
 def text(x): return isinstance(x, str) and x.strip() != ""
 if not (isinstance(d, dict) and set(d) == {"verdict", "sha", "summary", "findings"}): bad(f"top-level keys {sorted(d) if isinstance(d, dict) else type(d).__name__}")
@@ -186,8 +192,9 @@ t1="$(date +%s)"
 
 pristine "$H"   # Codex must not have changed anything; otherwise the verdict is void
 validate_verdict "$out" "$H" || fail "verdict does not match schema"
+# Read with jq before storing: only a verdict both readers accept replaces the per-SHA verdict (Codex PR292-r4).
+verdict="$(jq -er .verdict "$out")" || fail "verdict not readable by jq"
 cp "$out" "$VDIR/$H.json"
-verdict="$(jq -r .verdict "$out")"
 echo "----- review ${label} $(date -u +%FT%TZ) -----"
 echo "base ${base} ${B} (merge-base ${MB})"; echo "head ${head} ${H}"; echo "contract ${contract}"
 echo "verdict ${verdict} ($((t1 - t0))s) — findings: $(jq -r '[.findings[].severity] | group_by(.) | map("\(.[0])=\(length)") | join(" ")' "$out")"

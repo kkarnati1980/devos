@@ -33,6 +33,8 @@ test("AT12: the validator accepts only a consistent verdict of the exact schema,
     (({ summary, ...v }) => v)(verdict()), verdict({ findings: ["x"] }), verdict({ findings: [(({ file, ...f }) => f)(finding("low"))] }),
     verdict({ findings: [{ ...finding("low"), file: "" }] }), verdict({ findings: [{ ...finding("low"), evidence: " " }] }),
     verdict({ findings: [{ ...finding("low"), consequence: 1 }] }), verdict({ findings: [{ ...finding("low"), line: 1.5 }] }), verdict({ sha: 1 }),
+    // Codex PR292-r4: an unpaired surrogate escape anywhere (Python loads it, jq refuses it).
+    verdict({ summary: "\ud800" }), verdict({ summary: "ok \udc00" }), verdict({ findings: [{ ...finding("low"), evidence: "e\ud800" }] }),
   ];
   for (const env of [{}, { PYTHONOPTIMIZE: "2" }]) {
     for (const v of good) assert.equal(validate(v, env), 0, JSON.stringify(v));
@@ -44,6 +46,11 @@ test("AT12: the validator accepts only a consistent verdict of the exact schema,
   assert.ok(!/^\s*assert\b/m.test(py)); assert.match(py, /python3 -I - "\$1" "\$2" <<'PY'/);
   assert.equal((src.match(/validate_verdict "\$out" "\$H" \|\| fail/g) ?? []).length, 1, "the runner uses the validator");
   assert.match(src, /CHANGES_REQUESTED needs at least one high or medium finding/);
+  // Codex PR292-r4: jq reads the verdict, and must succeed, before it replaces the per-SHA verdict.
+  const jqAt = src.indexOf('verdict="$(jq -er .verdict "$out")" || fail'), cpAt = src.indexOf('cp "$out" "$VDIR/$H.json"');
+  assert.ok(jqAt > 0 && cpAt > jqAt, "jq read precedes storage");
+  // A valid surrogate pair (a real non-BMP character) is still accepted.
+  assert.equal(validate(verdict({ summary: "ok \ud83d\ude00" })), 0);
 });
 
 test("AT13: a label is 1-64 of [A-Za-z0-9._-] and never . or ..; the runner refuses any other", () => {
