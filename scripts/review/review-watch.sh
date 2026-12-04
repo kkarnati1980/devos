@@ -5,10 +5,9 @@
 #   heartbeat file is read or written. The heartbeat POST's time limit is at most 60 s.
 # a0b-4 (DEVOS-283, rule 24): curl parses GitHub's headers (%{header_json}, curl 7.83+); status contexts are
 #   compared case-insensitively, as GitHub does.
-# a1-1a-i (DEVOS-280, part a1 of DEVOS-276, rules 32-36): hardening only, no App-mode code. Every value used as proof
-#   is taken by cap with its status checked; every function called under ||, && or if checks each read and write itself;
-#   ci-gate alone decides a FLOOR-GUARD KEEP (rule 40 a: the watcher only starts its re-run); the drain reaches every
-#   stored verdict; a proof is a complete read (rule 40 b).
+# a1-1a-i-B2a (DEVOS-280, part a1 of DEVOS-276, rules 30, 32-34): hardening only, no App-mode code. Every value used
+#   as proof is taken by cap with its status checked; every function called under ||, && or if checks each read and
+#   write itself; a verdict message that cannot be built publishes nothing.
 # v1.7.0 (DEVOS-282, part a0 of DEVOS-276, GI-3c, rules 11, 15-17): tick hardening. Before anything is made,
 #   chmodded, opened or locked, the temp base and the state dir must be places no other uid can rearrange; a missing
 #   state dir is made with mkdir and then checked like an existing one. A non-regular lock is moved aside (never
