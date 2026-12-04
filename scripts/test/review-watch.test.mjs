@@ -1131,6 +1131,32 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
     assert.match(r.out, /not a complete answer/, `${form}: ${r.out.slice(-400)}`);
     assert.equal(fs.existsSync(path.join(W(), `${s}.fgred`)), false, `${form}: nothing recorded`);
   }
+  // Rule 45 restated (PR332-r3): the test is the exact value, not the bytes. An id or total_count whose value is exactly
+  // the integer and whose jq 1.7 text is plain digits (1e0, 1.0e1) is that integer: recorded and read as such.
+  for (const [i, [form, want]] of [["4242e0", "4242"], ["424.2e1", "4242"], ["4242E+0", "4242"]].entries()) {
+    reset();
+    const s = `a9d${i}`.repeat(10); scrub(s);
+    M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }, { ...ok, id: 4242, workflow_id: 3, path: CG, conclusion: "failure" }];
+    M.runsRewrite = (t) => t.replace('"id":4242', `"id":${form}`);
+    M.prs = pr(490 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.readFileSync(path.join(W(), `${s}.fgred`), "utf8").trim(), want, `${form}: ${r.out.slice(-400)}`);
+  }
+  { reset();
+    const s = "a9d8".repeat(10); scrub(s);
+    M.runs = [{ ...ok }]; M.runsRewrite = (t) => t.replace('"total_count":1,', '"total_count":1e0,'); M.prs = pr(498, s);
+    await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), true, "total_count 1e0 is exactly 1: reviewed"); }
+  // ...and one whose value is an integer but whose jq text is not plain digits fails closed, as does a fraction.
+  for (const [i, form] of ["10E-1", "1e1"].entries()) {
+    reset();
+    const s = `a9c${i}`.repeat(10); scrub(s);
+    M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }, { ...ok, id: 4242, workflow_id: 3, path: CG, conclusion: "failure" }];
+    M.runsRewrite = (t) => t.replace('"id":4242', `"id":${form}`);
+    M.prs = pr(480 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /not a complete answer/, `${form}: ${r.out.slice(-400)}`);
+  }
   // Rule 45: total_count 1.000 is not a canonical integer: the list is unreadable.
   { reset();
     const s = "a9f0".repeat(10); scrub(s);
