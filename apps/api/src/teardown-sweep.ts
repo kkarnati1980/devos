@@ -261,7 +261,7 @@ export function purgeStoppedCard(p: { id: string; slug: string }, code: string, 
 const teardownStop = (e: unknown): { code: string; retryable: boolean; reason?: string } | null => {
   const x = e as { name?: unknown; code?: unknown; retryable?: unknown; message?: unknown } | null;
   if (!(x && x.name === "TeardownError" && typeof x.code === "string")) return null;
-  const reason = stopReason(x.message);
+  const reason = stopReason(x.message, x.retryable === true);
   return { code: x.code, retryable: x.retryable === true, ...(reason ? { reason } : {}) };
 };
 
@@ -293,14 +293,17 @@ const knownCause = (c: string): boolean => {
  * Linear the call name and a slug cause (`refused`, `graphql-<code>`), so the log says which call failed and how.
  * The resource id and any other text are never kept; an unknown form gives the stage alone, or nothing.
  */
-export function stopReason(message: unknown): string | undefined {
+export function stopReason(message: unknown, retryable?: boolean): string | undefined {
   if (typeof message !== "string" || message.length > 600) return undefined;
   const stage = STOP_STAGES.find((st) => message.startsWith(`${st} of `));
   if (!stage) return undefined;
   const res = /^[a-z]+ of ([a-z0-9-]{1,20}) ([a-z0-9:-]{1,30}) /.exec(message);
   const where = res ? `${stage}:${res[1]}/${res[2]}` : stage;
-  const retry = / failed \(([a-z-]{1,20})\); safe to retry$/.exec(message);
+  // Codex PR327-r3: teardown's retry form is read only for a retryable stop, and its code only from
+  // `@devos/provision`'s fixed ErrorCode list, so provider text imitating the form never reaches the log.
+  const retry = retryable === true ? / failed \((network|timeout|http|bad-response|no-token)\); safe to retry$/.exec(message) : null;
   if (retry) return `${where}:${retry[1]}`;
+  if (retryable === true) return where;
   // Codex PR327-r2: teardown's forbidden form (`… was refused by <provider> (http 403): …`) drops the provider message,
   // so the reason keeps its status; for Linear the stage names the call (lookup: project lookup, delete: the purge's
   // remove, archive/restore: project complete/restart).

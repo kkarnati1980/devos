@@ -576,7 +576,12 @@ test("DEVOS-284: stopReason keeps only fixed forms; Linear text, ids and unknown
   assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: HTTP 403`), "delete:linear/project:linear-project-archive:http-403");
   assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: HTTP 400 <secret>`), "delete:linear/project:linear-project-archive");
   assert.equal(stopReason(`delete of github repo kk/x failed: github said ghp_secret`), "delete:github/repo:provider");
-  assert.equal(stopReason(`delete of coolify app x failed (timeout); safe to retry`), "delete:coolify/app:timeout");
+  assert.equal(stopReason(`delete of coolify app x failed (timeout); safe to retry`, true), "delete:coolify/app:timeout");
+  // Codex PR327-r3: provider text imitating the retry form is never read: not on a non-retryable stop, and on a
+  // retryable one only a fixed provision ErrorCode is kept.
+  assert.equal(stopReason(`delete of github repo kk/x failed: upstream failed (private-value); safe to retry`, false), "delete:github/repo:provider");
+  assert.equal(stopReason(`delete of github repo kk/x failed: upstream failed (timeout); safe to retry`), "delete:github/repo:provider");
+  assert.equal(stopReason(`delete of coolify app x failed (private-value); safe to retry`, true), "delete:coolify/app");
   // Codex PR327-r2: teardown's forbidden form keeps the status (the stage names the Linear call).
   assert.equal(stopReason(`archive of linear project ${P} was refused by linear (http 403): the token lacks the permission`), "archive:linear/project:http-403");
   assert.equal(stopReason(`delete of linear project ${P} was refused by linear (http 401): the token lacks the permission`), "delete:linear/project:http-401");
