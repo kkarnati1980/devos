@@ -90,6 +90,12 @@ trusted_pr() {  # one PR object on stdin -> 0 only when its head is in $REPO and
       and ($a | contains(" " + $u + " ")))' >/dev/null
 }
 die() { log "ERROR $*"; exit 1; }
+# Rule 45 (Codex PR332-r2-1): the number checks prove a number's form from jq's text, which only jq 1.7 or later keeps;
+# jq 1.6 has already rounded a number such as 4503599627370496.1 when it parses the page. So the watcher runs only on
+# jq 1.7 or later (Ubuntu 24.04's apt jq is 1.7.1, ADR-0002), checked before any request; on an older jq it stops.
+JQV="$(jq --version 2>/dev/null)" || JQV=""
+[[ "$JQV" =~ ^jq-(1\.([7-9]|[1-9][0-9])|[2-9]|[1-9][0-9]+)(\.[0-9]+)*$ ]] \
+  || die "jq 1.7 or later is required (rule 45: an older jq rounds numbers before they can be checked); found '${JQV:-no jq}'"
 chain_safe() {  # <path> -> 0 only when no component of the path can be replaced by another uid; else CHAIN_WHY
   local p="$1" cur="" c parts i
   [[ "$p" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || { CHAIN_WHY="the path is not a plain absolute path"; return 1; }
@@ -269,9 +275,8 @@ FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, n
 # integer as jq's text for it: digits only, no leading zero, sign, point or exponent. (hb_newest's total_count is a
 # DEVOS-280 follow-up.) jq 1.7 keeps a number's source text and compares it as a double, so a value
 # check (`. == floor`) passes 4503599627370496.1 and the text of 100E1 is not its value; checking jq's text proves both
-# the form and, with the range bound, the value. Any other form makes the answer unreadable (3). On jq 1.6 the parser
-# has already made such a number a double, and its text is the double's canonical form, so both versions agree on
-# every number they accept.
+# the form and, with the range bound, the value. Any other form makes the answer unreadable (3). This needs jq 1.7 or
+# later, which the watcher checks at start (PR332-r2-1).
 RUN_DEF='def safe_id: type == "number" and (tostring | test("^[1-9][0-9]{0,15}$")) and . <= 9007199254740991;
   def run_ok: type == "object" and (.id | safe_id)
     and (.status | type) == "string"
