@@ -288,7 +288,12 @@ export class LinearClient {
       // Codex PR328-r4 (high): and every error must sit on that field itself (`path` exactly [refusalRoot]); an error with
       // no path, a deeper path or another field does not prove Linear refused this mutation.
       const onRoot = refusalRoot !== undefined && list.every((x) => x.field === refusalRoot);
-      throw new LinearError("graphql", `Linear GraphQL error${code !== undefined && KNOWN_GRAPHQL_CODES.includes(code) ? ` (${code})` : ""}`, undefined, undefined, c.detail, c.refusal && cleanData && onRoot, cleanData);
+      // Codex PR340-r1 (high; M2.6 decision 9, strict read): `noResult` also needs every entry to be a GraphQL error
+      // (a plain object with a non-empty string `message`); `[null]` or a message-less entry is a malformed answer.
+      const isErr = (x: unknown) => !!x && typeof x === "object" && !Array.isArray(x)
+        && typeof (x as { message?: unknown }).message === "string" && ((x as { message: string }).message.length > 0);
+      const noResult = cleanData && (body.errors as unknown[]).every(isErr);
+      throw new LinearError("graphql", `Linear GraphQL error${code !== undefined && KNOWN_GRAPHQL_CODES.includes(code) ? ` (${code})` : ""}`, undefined, undefined, c.detail, c.refusal && cleanData && onRoot, noResult);
     }
     if (body.data === undefined) throw new LinearError("bad-response", "Linear answered without data");
     return body.data;

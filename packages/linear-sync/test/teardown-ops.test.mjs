@@ -584,6 +584,22 @@ test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDe
     else await project.remove(row);
     assert.deepEqual(sent, want, JSON.stringify(data));
   }
+  // Codex PR340-r1 (high): a malformed error entry (null, no message, an empty or non-string message, an array) is not a
+  // GraphQL error answer, so it never reaches the lookup or the trash, even with absent data.
+  for (const errors of [[null], ["x"], [1], [[]], [{}], [{ message: "" }], [{ message: 5 }], [{ extensions: { code: "X" } }], [unknown, null], [null, unknown]]) {
+    for (const data of [undefined, null, { projectArchive: null }]) {
+      const db = fakeDb(); const sent = [];
+      const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {}, fetchImpl: async (_u, init) => {
+        const q = JSON.parse(init.body).query; sent.push(/projectDelete/.test(q) ? "trash" : /projectArchive/.test(q) ? "archive" : "lookup");
+        if (/projects\(/.test(q)) return new Response(JSON.stringify({ data: { projects: { nodes: [{ id: "lp1", description: `Mirror\n\ndevos-ref: project/${PID}`, archivedAt: null }] } } }), { status: 200 });
+        return /projectDelete/.test(q) ? new Response(JSON.stringify({ data: { projectDelete: { success: true } } }), { status: 200 })
+          : new Response(JSON.stringify({ data, errors }), { status: 200 });
+      } }));
+      const [project] = linearTeardownOps(db, api, PID, makeError);
+      await assert.rejects(project.remove(row), (e) => /^linear project archive: /.test(e.message), JSON.stringify({ errors, data }));
+      assert.deepEqual(sent, ["archive"], JSON.stringify({ errors, data }));
+    }
+  }
 });
 
 test("GraphQL: no status of the type, or a refused archive, fails closed", async () => {
