@@ -258,7 +258,8 @@ RUN_DEF='def run_ok: type == "object" and (.id | type) == "number" and (.id | . 
             "timed_out", "action_required", "stale", "startup_failure")))
          or (.status != "completed" and .conclusion == null));
   def list_run_ok: run_ok and (.workflow_id | type) == "number" and (.workflow_id | . == floor and . > 0)
-    and (.created_at | type) == "string" and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z"))
+    and (.created_at | type) == "string" and (.created_at | length) == 20
+    and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
     and (.path | type) == "string" and (.path | length) > 0 and (.path | test("[[:cntrl:]]") | not);'
 CG_WF=".github/workflows/ci-gate.yml"
 ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token lacks Actions: Read);
@@ -513,14 +514,15 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   # whose line is an integer from 0; a PASS has no high or medium finding and a CHANGES_REQUESTED has at least one.
   # Anything else is never published (as CHANGES_REQUESTED or otherwise); it waits, with a journal line. The key set
   # and the sha field are not checked again: the message uses neither, and only the runner writes the file.
-  jq -e -s 'def text: type == "string" and test("\\S");
+  jq -e -s 'def nonblank: type == "string" and test("[^[:space:]]");
     length == 1 and (.[0] | type == "object" and (.verdict | IN("PASS", "CHANGES_REQUESTED"))
-      and (.summary | text) and (.findings | type) == "array"
-      and all(.findings[]; type == "object" and (.severity | IN("high", "medium", "low")) and (.file | text)
-        and (.evidence | text) and (.consequence | text)
+      and (.summary | nonblank) and (.findings | type) == "array"
+      and all(.findings[]; type == "object" and (.severity | IN("high", "medium", "low")) and (.file | nonblank)
+        and (.evidence | nonblank) and (.consequence | nonblank)
         and (.line | type) == "number" and (.line | . == floor and . >= 0))
-      and ([.findings[] | select(.severity == "high" or .severity == "medium")] | length) as $b
-      | (.verdict == "PASS" and $b == 0) or (.verdict == "CHANGES_REQUESTED" and $b > 0))' "$VDIR/$sha.json" >/dev/null \
+      # No `as` binding inside the `and` chain: jq 1.6 (CI) and 1.7 parse its precedence differently.
+      and ((.verdict == "PASS" and all(.findings[]; .severity == "low"))
+           or (.verdict == "CHANGES_REQUESTED" and any(.findings[]; .severity == "high" or .severity == "medium"))))' "$VDIR/$sha.json" >/dev/null \
     || { log "${sha:0:7}: the stored verdict is not complete; not published"; return 1; }
   cap v jq -r .verdict "$VDIR/$sha.json" || { log "${sha:0:7}: cannot read the stored verdict"; return 1; }
   cap summ jq -r .summary "$VDIR/$sha.json" || { log "${sha:0:7}: cannot read the stored summary"; return 1; }
