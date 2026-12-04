@@ -271,9 +271,15 @@ test("DEVOS-284: trash uses projectDelete; a GraphQL error and success false car
   await assert.rejects(errsOf([ue]).archiveProject("lp1"), (e) => e.refusal === true && e.detail === "graphql-invalid-input");
   await assert.rejects(errsOf([ue, { message: "y", extensions: { code: "INTERNAL_SERVER_ERROR" } }]).archiveProject("lp1"), (e) => e.refusal === false);
   await assert.rejects(errsOf([{ message: "x", extensions: { code: "INVALID_INPUT", userError: "true" } }]).archiveProject("lp1"), (e) => e.refusal === false);
-  // Codex PR325-r2 (high): a flagged error with no code, an empty code or an INTERNAL* code is still not a refusal.
-  for (const ext of [{ userError: true }, { code: "", userError: true }, { code: "INTERNAL_SERVER_ERROR", userError: true }, { code: "internal", userError: true }]) {
+  // Codex PR325-r2/r3 (high): a refusal is an allow-list (REFUSAL_CODES). A flagged error with no code, an empty, an
+  // internal or any other code is not one.
+  for (const ext of [{ userError: true }, { code: "", userError: true }, { code: "INTERNAL_SERVER_ERROR", userError: true }, { code: "internal", userError: true }, { code: "FORBIDDEN", userError: true }]) {
     await assert.rejects(errsOf([{ message: "x", extensions: ext }]).archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === false, JSON.stringify(ext));
+  }
+  // Codex PR325-r3 (high): a rate limit anywhere in the list is a rate limit (transient), whatever the order.
+  const rl = { message: "z", extensions: { code: "RATELIMITED", userError: true } };
+  for (const list of [[ue, rl], [rl, ue]]) {
+    await assert.rejects(errsOf(list).archiveProject("lp1"), (e) => e.code === "http" && e.status === 429 && e.refusal === false);
   }
   // Codex PR325-r1 (medium): a null payload or a missing success flag is an unconfirmed write, never a success.
   for (const payload of [null, {}, { success: null }, { success: "true" }]) {

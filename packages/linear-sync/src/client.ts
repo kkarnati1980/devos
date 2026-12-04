@@ -22,6 +22,12 @@ export function graphqlDetail(code: unknown): string {
   return /^[a-z0-9]+(-[a-z0-9]+){0,4}$/.test(slug) && slug.length <= 32 ? `graphql-${slug}` : "graphql-other";
 }
 
+/**
+ * DEVOS-284: the GraphQL error codes that mean Linear refused the request itself (with `userError: true`). Closed list:
+ * a code not here is never a refusal. `INVALID_INPUT` is Linear's code for a request it will not carry out.
+ */
+export const REFUSAL_CODES: ReadonlySet<string> = new Set(["INVALID_INPUT"]);
+
 export class LinearError extends Error {
   constructor(public readonly code: "network" | "timeout" | "http" | "graphql" | "rate-limited" | "bad-response" | "no-key", message: string,
               public readonly status?: number, public readonly retryAfterMs?: number,
@@ -182,13 +188,13 @@ export class LinearClient {
     if (!body || typeof body !== "object") throw new LinearError("bad-response", "Linear answered with invalid JSON");
     if (body.errors?.length) {
       const code = body.errors[0]?.extensions?.code;
-      if (code === "RATELIMITED") throw new LinearError("http", "Linear rate limited the request", 429);
+      // Codex PR325-r3 (high): a rate limit anywhere in the list makes the whole answer rate limited (transient).
+      if (body.errors.some((x) => x?.extensions?.code === "RATELIMITED")) throw new LinearError("http", "Linear rate limited the request", 429);
       // Error text from Linear is data: keep it short and never echo variables (they may hold descriptions).
-      // Codex PR325-r2 (high): each error must be flagged userError AND carry a code that is not an internal fault.
-      const refusal = body.errors.every((x) => {
-        const c = x?.extensions?.code;
-        return x?.extensions?.userError === true && typeof c === "string" && c !== "" && !/^internal/i.test(c);
-      });
+      // DEVOS-284 design note (Codex PR325-r1..r3): a refusal is an allow-list, never a deny-list. Every error must be
+      // flagged userError and carry a code from REFUSAL_CODES; anything else (no flag, no code, an internal or unknown
+      // code, a rate limit, a mix) is not a refusal, so no deny rule can be missed.
+      const refusal = body.errors.every((x) => x?.extensions?.userError === true && REFUSAL_CODES.has(String(x?.extensions?.code ?? "")));
       throw new LinearError("graphql", `Linear GraphQL error${code ? ` (${String(code).slice(0, 40)})` : ""}`, undefined, undefined, graphqlDetail(code), refusal);
     }
     if (body.data === undefined) throw new LinearError("bad-response", "Linear answered without data");
