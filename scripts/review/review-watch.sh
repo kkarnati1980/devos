@@ -331,12 +331,14 @@ rerun_cigate() {  # sha
   # failed, means it never did, so it is POSTed again. A stop between the record and the POST can no longer lose it.
   local info conc att
   # Rule 40 (b) (Codex PR326-r5-2): a proof is a complete read. The run proves something only when its status, its
-  # conclusion (a string once completed, null before) and its run_attempt are all present in their documented form;
+  # conclusion (a string once completed, null before; Codex PR330-r1-2: the key itself must be present, since jq reads
+  # a missing key as null) and its run_attempt are all present in their documented form;
   # any other answer is read again next tick, never taken as "not failed".
   local rj
   cap rj gh_api GET "/repos/$REPO/actions/runs/$id" || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
   cap info jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].status | type) == "string"
       and (.[0].status | test("^[a-z_]+$")) and (.[0].run_attempt | type) == "number"
+      and (.[0].run_attempt | . == floor) and (.[0] | has("conclusion"))
       and ((.[0].conclusion | type) == "string" or (.[0].conclusion == null and .[0].status != "completed"))
     then .[0] | "\(.status) \(.conclusion) \(.run_attempt)" else "bad" end' <<<"$rj" \
     || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
@@ -401,6 +403,10 @@ status_landed() {  # sha state description
     'if (all(.[]; type == "object" and (.context | type) == "string") | not) then "bad"
      else ([.[] | select((.context | ascii_downcase) == "codex-review")] | first) as $n
        | if $n == null then (if length >= 3000 then "cap" else "no" end)
+         # Codex PR330-r1-1 (rule 40 b): the newest entry decides only when it is complete: state and description strings
+         # and a creator with a string login. An incomplete newest entry proves nothing (no POST this tick).
+         elif (($n.state | type) != "string" or ($n.description | type) != "string" or ($n.creator | type) != "object"
+               or ($n.creator.login | type) != "string") then "bad"
          elif $n.state == $s and $n.description == $d and (($n.creator | type) == "object") and ($n.creator.login == $bot)
          then "yes" else "no" end end' <<<"$list" || return 2
   [[ "$got" != cap ]] || log "${1:0:7}: the status list reached the page cap with no codex-review status, so whether the final status landed cannot be proved"
@@ -491,7 +497,9 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   # Rules 33 and 34 (PR324-r4 sweep): every value is taken by cap before use (none embedded in printf's arguments),
   # each write is checked, and the message is built in the tick dir. <sha>.state is moved into place first and
   # <sha>.msg last, so a partial run leaves no message: the next tick rebuilds both from the stored verdict.
-  local sha="$1" label="$2" contract="$3" v summ nf out="$TMP/msg.$sha" sout="$TMP/state.$sha"
+  # Codex PR330-r1-3 (SC2318): out and sout are set after sha, never in the same `local`.
+  local sha="$1" label="$2" contract="$3" v summ nf out sout
+  out="$TMP/msg.$sha"; sout="$TMP/state.$sha"
   cap v jq -r .verdict "$VDIR/$sha.json" || { log "${sha:0:7}: cannot read the stored verdict"; return 1; }
   cap summ jq -r .summary "$VDIR/$sha.json" || { log "${sha:0:7}: cannot read the stored summary"; return 1; }
   # Rule 32: an unreadable count prints the table anyway, so a read error never hides findings (a1-1a pre-review 3).
