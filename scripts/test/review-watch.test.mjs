@@ -864,6 +864,48 @@ test("AT22: a PASS with FLOOR-GUARD KEEP re-runs the failed ci-gate run once; a 
   assert.deepEqual(M.reruns, []);
 });
 
+// a1-1a-i-B1 (DEVOS-280, the rerun_cigate half of rules 41, 43, 45 and 47; first part of the #335 split): the ci-gate
+// run read before a re-run is a proof only when it is read whole. Every case below fails on main 57653014.
+test("AT22 (a1-1a-i-B1, rules 41, 43, 45 and 47): the ci-gate re-run reads back the run it asked for, whole; anything else is read again", async () => {
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  const keep = path.join(dir, "runner-b1.sh");
+  fs.writeFileSync(keep, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:7 build step only", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const setup = (s, n) => {
+    reset(); clear(); fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+    M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+      { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+    M.prs = [{ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  };
+  const done = (s) => fs.existsSync(path.join(W(), `${s}.cigate-rerun`));
+  // Each refused answer: no POST and not marked done; the complete answer on the next tick re-runs run 777 once.
+  const cases = [
+    ["no status key", () => { M.runDrop = "status"; }, /not a complete answer/],
+    ["no conclusion key", () => { M.runDrop = "conclusion"; }, /not a complete answer/],
+    ["an empty conclusion", () => { M.runState = { 777: ["completed", ""] }; }, /not a complete answer/],
+    ["an undocumented status", () => { M.runState = { 777: ["done", "failure"] }; }, /not a complete answer/],
+    ["another run's answer (rule 43)", () => { M.runRewrite = (t) => t.replace('"id":777', '"id":778'); }, /not a complete answer/],
+    ["the id written 777.0 (rule 45)", () => { M.runRewrite = (t) => t.replace('"id":777', '"id":777.0'); }, /not a complete answer/],
+    ["a list instead of one run", () => { M.runRewrite = (t) => `[${t}]`; }, /not a complete answer/],
+    ["a repeated conclusion (rule 47)", () => { M.runRewrite = (t) => t.replace('"conclusion":"failure"', '"conclusion":"success","conclusion":"failure"'); }, /ci-gate run 777 is not strict JSON \(rule 47\)/],
+    ["an integer literal beyond IEEE double (rule 47)", () => { M.runRewrite = (t) => t.replace('"id":777', '"x":1' + "0".repeat(400) + ',"id":777'); }, /ci-gate run 777 is not strict JSON \(rule 47\)/],
+    ["an unfinished run (rule 41, PR330-r4-1)", () => { M.runState = { 777: ["in_progress", null] }; }, /ci-gate run 777 is 'in_progress null' \(not finished\); read again next tick/],
+  ];
+  for (const [i, [label, arm, why]] of cases.entries()) {
+    const s = ("b1" + i.toString(16).padStart(2, "0")).repeat(10); setup(s, 600 + i);
+    arm();
+    const r1 = await tick([], { REVIEW_RUNNER: keep });
+    assert.equal(r1.code, 0, `${label}: ${r1.out}`);
+    assert.match(r1.out, why, `${label}: ${r1.out.slice(-600)}`);
+    assert.deepEqual(M.reruns, [], `${label}: no re-run`);
+    assert.equal(done(s), false, `${label}: not marked done`);
+    M.runRewrite = null; M.runState = null; M.runDrop = null;
+    const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+    assert.equal(r2.code, 0, `${label}: ${r2.out}`);
+    assert.deepEqual(M.reruns, [777], `${label}: the complete answer re-runs once: ${r2.out.slice(-600)}`);
+    assert.equal(done(s), true, `${label}: marked done after the POST`);
+  }
+});
+
 // Part a0 (DEVOS-282): a $DIR with a token-only env file and a runner that marks that it ran. Part a1 (DEVOS-280)
 // extends it with the App key and the isolation launcher.
 function appDir() {
@@ -2217,15 +2259,15 @@ test("AT23 (rule 49 a, PR335-r1-1): a verdict goes only to the PR recorded for i
   assert.equal(M.comments.filter((c) => String(c.body).includes(s5)).length, 0, r5.out);
   // (6) PR335-r2-1: the record is checked whole; `401` followed by blank lines publishes nowhere (head loop and drain).
   reset(); M.green = true;
-  const s6 = "a0".repeat(20);
+  const s6 = "a6b6".repeat(10);   // not "a0" x 20, which the rule 41 PR330-r4 test publishes earlier
   fs.writeFileSync(path.join(W(), `${s6}.pr`), "401\n\n");
   fs.writeFileSync(path.join(dir, "verdicts", `${s6}.json`), JSON.stringify({ verdict: "PASS", summary: "manual", findings: [] }));
   M.prs = [pr(401, s6)];
   const r6 = await tick([]);
-  assert.match(r6.out, /PR #401 a0a0a0a: cannot read the PR its verdict belongs to/, r6.out);
+  assert.match(r6.out, /PR #401 a6b6a6b: cannot read the PR its verdict belongs to/, r6.out);
   M.prs = [];
   const r6b = await tick([]);
-  assert.match(r6b.out, /a0a0a0a: cannot read its PR number/, r6b.out);
+  assert.match(r6b.out, /a6b6a6b: cannot read its PR number/, r6b.out);
   assert.equal(M.comments.filter((c) => String(c.body).includes(s6)).length, 0, r6b.out);
   for (const s of [s1, s2, s3, s4, s5, s6]) for (const f of fs.readdirSync(W())) if (f.startsWith(`${s}.`)) fs.rmSync(path.join(W(), f), { recursive: true, force: true });
 });
