@@ -8,6 +8,7 @@ overrides:
   multer: 2.5.0
   postcss: 8.5.32
   effect: 3.22.5
+  cross-spawn: 7.1.2
 
 importers:
 
@@ -239,6 +240,15 @@ importers:
         specifier: ^5.6.3
         version: 5.9.3
 
+  packages/review:
+    devDependencies:
+      '@types/node':
+        specifier: ^22.7.0
+        version: 22.20.5
+      typescript:
+        specifier: ^5.6.3
+        version: 5.9.3
+
   packages/run-engine:
     dependencies:
       '@devos/db':
@@ -253,6 +263,15 @@ importers:
       ioredis:
         specifier: 5.11.1
         version: 5.11.1
+    devDependencies:
+      '@types/node':
+        specifier: ^22.7.0
+        version: 22.20.5
+      typescript:
+        specifier: ^5.6.3
+        version: 5.9.3
+
+  packages/sandbox:
     devDependencies:
       '@types/node':
         specifier: ^22.7.0
@@ -279,6 +298,15 @@ importers:
       '@devos/db':
         specifier: workspace:*
         version: link:../db
+      '@types/node':
+        specifier: ^22.7.0
+        version: 22.20.5
+      typescript:
+        specifier: ^5.6.3
+        version: 5.9.3
+
+  packages/tester:
+    devDependencies:
       '@types/node':
         specifier: ^22.7.0
         version: 22.20.5
@@ -959,8 +987,8 @@ packages:
     resolution: {integrity: sha512-JfAYMY0LZaWQTuict8PhtF/ksSnq8xefSDmQUnnoqvkPYkU/y3UP0DTWzJKFBz0P1IXsDG8q0vY3zHkoFZOhvw==}
     engines: {node: '>=18'}
 
-  cross-spawn@7.0.6:
-    resolution: {integrity: sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==}
+  cross-spawn@7.1.2:
+    resolution: {integrity: sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==}
     engines: {node: '>= 8'}
 
   csstype@3.2.3:
@@ -2404,7 +2432,7 @@ snapshots:
     dependencies:
       luxon: 3.7.2
 
-  cross-spawn@7.0.6:
+  cross-spawn@7.1.2:
     dependencies:
       path-key: 3.1.1
       shebang-command: 2.0.0
@@ -2593,7 +2621,7 @@ snapshots:
 
   foreground-child@3.3.1:
     dependencies:
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       signal-exit: 4.1.0
 
   forwarded@0.2.0: {}

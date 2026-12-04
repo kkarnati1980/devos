@@ -71,4 +71,9 @@ export interface LinearTeardownApi {
   updateProjectStatus(id: string, statusId: string): Promise<void>;
   /** Archives the project in Linear (not a delete). */
   archiveProject(id: string): Promise<void>;
+  /**
+   * DEVOS-284: moves the project to Linear's trash (`projectDelete`; restorable for 30 days, then deleted by Linear).
+   * Used by the purge only when Linear refuses `archiveProject` (KK decision, 4 Dec 2026).
+   */
+  trashProject(id: string): Promise<void>;
 }

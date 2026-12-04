@@ -1,5 +1,5 @@
 // DEVOS-163 (M2.6-b2b1, docs/modules/M2.6.md "M2.6-b2b split and M2.6-b2b1 decisions"): runtime wiring of the
-// M2.6-b2a scheduled Linear sync. Off unless DEVOS_LINEAR_SYNC=on (decision 2: mirroring spends Linear capacity on
+// M2.6-b2a scheduled Linear sync. Off unless DEVOS_LINEAR_SYNC=on (or `listed` / `listed:<slugs>` with a non-empty list, M2.6-d/e) (decision 2: mirroring spends Linear capacity on
 // KK's plan). The key is read from the vault by name at call time; it never leaves the server and is never logged.
 // Pure: the @devos/linear-sync module, the database and the vault are injected; main.ts starts and stops it.
 
@@ -7,7 +7,7 @@
 export interface LinearSyncModule {
   LinearClient: new (o: { apiKey: () => Promise<string> }) => unknown;
   graphqlApi(client: any): unknown;
-  listActiveProjects(db: any): Promise<string[]>;
+  listActiveProjects(db: any, opts?: { slugs?: readonly string[] }): Promise<string[]>;
   syncActiveProjects(deps: {
     list: () => Promise<string[]>;
     syncOne: (projectId: string) => Promise<"synced" | "skipped" | "inactive">;
@@ -28,6 +28,57 @@ export interface LinearSyncJob {
 }
 
 const TEAM_KEY = /^[A-Za-z0-9]{1,10}$/;
+/** A project slug as the intake stores it: lower-case letters, digits and hyphens, at most 63 characters (the @devos/provision pattern). */
+const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
+/** At most this many slugs in `DEVOS_LINEAR_SYNC_PROJECTS` (it is a test allow-list, not a project registry). */
+export const SYNC_PROJECTS_MAX = 20;
+
+/**
+ * M2.6-c (DEVOS-257, docs/modules/M2.6.md "M2.6-c decisions"): `DEVOS_LINEAR_SYNC_PROJECTS`, an optional
+ * comma-separated list of project slugs. Unset or blank → `undefined` (every active project, as before). A list →
+ * only those projects are mirrored. Anything malformed (an empty item, a bad slug, a repeat, too many) → `null`, and
+ * the caller turns the sync off, so a typo can never widen the mirror to every project.
+ */
+export function syncProjectSlugs(raw: string | undefined): readonly string[] | undefined | null {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const items = raw.split(",").map((s) => s.trim());
+  if (items.length > SYNC_PROJECTS_MAX || items.some((s) => !SLUG.test(s)) || new Set(items).size !== items.length) return null;
+  return items;
+}
+
+/**
+ * M2.6-d/e (DEVOS-271, DEVOS-272, docs/modules/M2.6.md "M2.6-d decisions", "M2.6-e decisions"): what the mirror covers.
+ * - `on` → every active project, or `DEVOS_LINEAR_SYNC_PROJECTS` when that is set (M2.6-c).
+ * - `listed` → only `DEVOS_LINEAR_SYNC_PROJECTS`; off when it is blank or missing (M2.6-d).
+ * - `listed:<slug>[,<slug>…]` → only the slugs in this one value; `DEVOS_LINEAR_SYNC_PROJECTS` is ignored, so a
+ *   stale second setting can never add a project (M2.6-e, Codex PR294-r3).
+ * - anything else → off.
+ * A malformed list is `linear-sync-projects-invalid`; a blank list where one is required is `linear-sync-projects-missing`.
+ */
+export type LinearSyncScope = { on: true; slugs: readonly string[] | undefined } | { on: false; off: string };
+export function linearSyncScope(env: NodeJS.ProcessEnv): LinearSyncScope {
+  const v = env.DEVOS_LINEAR_SYNC;
+  const own = v !== undefined && v.startsWith("listed:");
+  if (v !== "on" && v !== "listed" && !own) return { on: false, off: "linear-sync-disabled" };
+  const slugs = syncProjectSlugs(own ? v.slice("listed:".length) : env.DEVOS_LINEAR_SYNC_PROJECTS);
+  if (slugs === null) return { on: false, off: "linear-sync-projects-invalid" };
+  if (v !== "on" && slugs === undefined) return { on: false, off: "linear-sync-projects-missing" };
+  return { on: true, slugs };
+}
+
+/** Whether the Linear mirror is on (`linearSyncScope`): the one rule for the sync, teardown, links, shared client and the G2 seed gate. */
+export function linearSyncOn(env: NodeJS.ProcessEnv): boolean {
+  // `on` keeps its M2.6-c meaning for the teardown, links and shared client: on whatever the list holds (a malformed
+  // list turns only the scheduled sync off, in buildLinearSync), so earlier mirrored projects still close on archive.
+  if (env.DEVOS_LINEAR_SYNC === "on") return true;
+  return linearSyncScope(env).on;
+}
+
+/** The team key: `DEVOS_LINEAR_TEAM_KEY`, or `DEVOS` when unset or blank (in the image, with-db-url.mjs already drops empty values). */
+function teamKeyOf(env: NodeJS.ProcessEnv): string {
+  const k = env.DEVOS_LINEAR_TEAM_KEY;
+  return k === undefined || k.trim() === "" ? "DEVOS" : k;
+}
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** The key callback every Linear client uses: the vault's `linear_api_key`, by name at call time (never logged). */
@@ -49,7 +100,7 @@ export function sharedLinearClient(w: {
   vault: { reveal(name: string): Promise<string | null> } | null;
   env: NodeJS.ProcessEnv;
 }): unknown | null {
-  if (w.env.DEVOS_LINEAR_SYNC !== "on" || !w.vault || !w.mod || typeof w.mod.LinearClient !== "function") return null;
+  if (!linearSyncOn(w.env) || !w.vault || !w.mod || typeof w.mod.LinearClient !== "function") return null;
   try {
     return new (w.mod.LinearClient as new (o: { apiKey: () => Promise<string> }) => unknown)({ apiKey: linearKeyReader(w.vault) });
   } catch {
@@ -68,14 +119,17 @@ export function buildLinearSync(w: {
   /** The shared client (`sharedLinearClient`); absent → the job builds its own. */
   client?: unknown;
 }): LinearSyncJob | { off: string } {
-  if (w.env.DEVOS_LINEAR_SYNC !== "on") return { off: "linear-sync-disabled" };
+  // M2.6-d/e: the switch and the list are checked before anything else, so a missing list is off whatever else is set.
+  const scope = linearSyncScope(w.env);
+  if (!scope.on) return { off: scope.off };
+  const slugs = scope.slugs;
   if (!w.db) return { off: "linear-sync-no-database" };
   if (!w.vault) return { off: "linear-sync-vault-not-configured" };
   if (!w.mod) return { off: "linear-sync-not-loaded" };
   // Pre-review r2: every export this wiring calls must be a function, or the sync is off (the API still starts).
   const EXPORTS = ["LinearClient", "graphqlApi", "listActiveProjects", "syncActiveProjects", "lockedSyncOne", "startSchedule"] as const;
   if (EXPORTS.some((k) => typeof (w.mod as unknown as Record<string, unknown>)[k] !== "function")) return { off: "linear-sync-not-loaded" };
-  const teamKey = w.env.DEVOS_LINEAR_TEAM_KEY ?? "DEVOS";
+  const teamKey = teamKeyOf(w.env);
   if (!TEAM_KEY.test(teamKey)) return { off: "linear-team-key-invalid" };
   const mod = w.mod;
   const vault = w.vault;
@@ -103,7 +157,7 @@ export function buildLinearSync(w: {
       w.log({ level: "warn", msg: "linear-sync-skipped", code: key === "unreadable" ? "linear-key-unreadable" : "linear-key-not-set" });
       return;
     }
-    const r = await mod.syncActiveProjects({ list: () => mod.listActiveProjects(db), syncOne });
+    const r = await mod.syncActiveProjects({ list: () => (slugs === undefined ? mod.listActiveProjects(db) : mod.listActiveProjects(db, { slugs })), syncOne });
     for (const f of r.failed) w.log({ level: "warn", msg: "linear-sync-project-failed", code: "linear-sync-failed", projectId: UUID.test(f.projectId) ? f.projectId : undefined });
     w.log({ level: "info", msg: "linear-sync-swept", synced: r.synced.length, skipped: r.skipped.length, inactive: r.inactive.length, failed: r.failed.length });
   };
@@ -152,13 +206,13 @@ export function buildLinearTeardown(w: {
   /** The shared client (`sharedLinearClient`); absent → the parts build their own. */
   client?: unknown;
 }): LinearTeardownParts | { off: string } {
-  if (w.env.DEVOS_LINEAR_SYNC !== "on") return { off: "linear-sync-disabled" };
+  if (!linearSyncOn(w.env)) return { off: "linear-sync-disabled" };
   if (!w.db) return { off: "linear-sync-no-database" };
   if (!w.vault) return { off: "linear-sync-vault-not-configured" };
   const mod = w.mod;
   const EXPORTS = ["LinearClient", "graphqlApi", "linearTeardownOps", "linearScanner"] as const;
   if (!mod || EXPORTS.some((k) => typeof (mod as Record<string, unknown>)[k] !== "function") || !w.providerError) return { off: "linear-sync-not-loaded" };
-  const teamKey = w.env.DEVOS_LINEAR_TEAM_KEY ?? "DEVOS";
+  const teamKey = teamKeyOf(w.env);
   if (!TEAM_KEY.test(teamKey)) return { off: "linear-team-key-invalid" };
   const m = mod as LinearTeardownModule;
   const vault = w.vault;

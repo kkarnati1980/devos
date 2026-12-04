@@ -11,10 +11,15 @@ export const SYNC_INTERVAL_MS = 10 * 60_000;
 /** Stages whose projects the scheduled job skips (AT8). */
 export const INACTIVE_STAGES = ["archived", "purged"] as const;
 
-/** Active projects, oldest first: not in an inactive stage and not archived. One bounded read (ADR-0011 §9). */
-export async function listActiveProjects(db: PrismaLike): Promise<string[]> {
+/**
+ * Active projects, oldest first: not in an inactive stage and not archived. One bounded read (ADR-0011 §9).
+ * M2.6-c (DEVOS-257): `slugs`, when given, keeps only those projects (the `DEVOS_LINEAR_SYNC_PROJECTS` allow-list);
+ * an empty list means no project, never "all" (the runtime passes `undefined` for "all").
+ */
+export async function listActiveProjects(db: PrismaLike, opts: { slugs?: readonly string[] } = {}): Promise<string[]> {
+  const only = opts.slugs === undefined ? {} : { slug: { in: [...opts.slugs] } };
   const rows: { id: string }[] = await bounded(db, (tx) => tx.project.findMany({
-    where: { stage: { notIn: [...INACTIVE_STAGES] }, archivedAt: null },
+    where: { stage: { notIn: [...INACTIVE_STAGES] }, archivedAt: null, ...only },
     select: { id: true },
     orderBy: [{ createdAt: "asc" }, { id: "asc" }],
   }));
