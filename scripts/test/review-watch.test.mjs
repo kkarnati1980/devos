@@ -29,7 +29,7 @@ before(async () => {
       // a0b-3 (rule 23): GitHub's clock is M.clock (epoch seconds) when set; every answer carries it as its Date header.
       const now = () => (M.clock ?? Math.floor(Date.now() / 1000));
       const hdr = () => (M.noDate ? {} : { date: M.dateHeader ?? new Date(now() * 1000).toUTCString() });
-      const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json", ...hdr() }); res.end(typeof obj === "string" ? obj : JSON.stringify(obj)); };
+      const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json", ...hdr() }); res.end(typeof obj === "string" || Buffer.isBuffer(obj) ? obj : JSON.stringify(obj)); };  // rule 47: a Buffer is sent as raw bytes
       if (M.noDate) res.sendDate = false;
       M.reqs.push(`${req.method} ${url.pathname}`);  // DEVOS-280: every request, before the auth check
       if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { message: "bad credentials" });
@@ -1164,6 +1164,21 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
     const r = await tick([], { REVIEW_RUNNER: runner });
     assert.match(r.out, /no consistent total_count/, r.out.slice(-400));
     assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, "not reviewed"); }
+  // Rule 47 (PR333-r1-1): a repeated member name is not a consistent answer, even when jq's last-value-wins reading of
+  // it would be a green one-run page. Two total_counts, two conclusions, a repeated name inside a nested object, and invalid UTF-8 bytes (jq would read them as U+FFFD).
+  for (const [i, [label, rw]] of [
+    ["two total_counts and two conclusions", (t) => t.replace('"total_count":1,', '"total_count":2,"total_count":1,').replace('"conclusion":"success"', '"conclusion":"failure","conclusion":"success"')],
+    ["two conclusions", (t) => t.replace('"conclusion":"success"', '"conclusion":"failure","conclusion":"success"')],
+    ["a repeated name in a nested object", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":{"y":1,"y":2}')],
+    ["invalid UTF-8 in path", (t) => { const [a, b] = t.split(".github/workflows/"); return Buffer.concat([Buffer.from(a + ".github/workflows/"), Buffer.from([0xff]), Buffer.from(b)]); }],
+  ].entries()) {
+    reset();
+    const s = `a9f${i}`.repeat(10); scrub(s);
+    M.runs = [{ ...ok }]; M.runsRewrite = rw; M.prs = pr(470 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /repeated member name or invalid UTF-8 in the answer/, `${label}: ${r.out.slice(-400)}`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `${label}: not reviewed`);
+  }
   // floor guard red with no ci-gate run: reviewable, and the record is none
   reset();
   const s4 = "a4e0".repeat(10); scrub(s4);

@@ -216,6 +216,13 @@ cap() {  # <var> <cmd...> -> var = cmd's stdout when cmd exits 0; otherwise var 
   if (( __rc != 0 )); then printf -v "$1" '%s' ""; return "$__rc"; fi
   printf -v "$1" '%s' "$__o"
 }
+dup_free() {  # <file> -> 0 only when it is UTF-8, jq parses it and no object in it repeats a member name (rule 47)
+  local p
+  # jq turns invalid UTF-8 into U+FFFD, so two different byte strings could read as one path; refuse such bytes first.
+  iconv -f UTF-8 -t UTF-8 "$1" >/dev/null 2>&1 || return 1
+  p="$(jq -c --stream 'select(length == 2) | .[0]' "$1" 2>/dev/null)" || return 1
+  [[ -z "$(printf '%s\n' "$p" | LC_ALL=C sort | uniq -d)" ]]
+}
 gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR331-r1-1): the answer must be complete:
   # each page carries the same numeric total_count, the joined list has exactly that many entries, and a list that
   # would need more than 30 pages is a failed read, never a silently cut-short one. A list that reaches its total on a
@@ -226,6 +233,10 @@ gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR3
   while :; do
     gh_api GET "${path}&per_page=100&page=${page}" > "$chunk" || { rm -f "$acc" "$chunk"; return 1; }
     if [[ -n "$strict" ]]; then
+      # Rule 47 (Codex PR333-r1-1): jq keeps only the last of two members with one name, so a page that repeats a name
+      # (two total_counts, two conclusions) would be read as a consistent answer it is not. Strict pages are checked on
+      # the parser's own event stream first: any member path seen twice, at any depth, makes the list unreadable.
+      dup_free "$chunk" || { log "repeated member name or invalid UTF-8 in the answer: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
       # Rule 45 (see RUN_DEF): total_count's jq 1.7 text is plain digits, so its value is exactly that integer (no sign,
       # point or exponent); any other text, such as 1.000, is not an answer GitHub gives, so the list is unreadable.
       t="$(jq -e '.total_count | select(type == "number" and (tostring | test("^(0|[1-9][0-9]{0,15})$")))' "$chunk" 2>/dev/null)" && [[ "$t" =~ ^(0|[1-9][0-9]{0,15})$ ]] \
