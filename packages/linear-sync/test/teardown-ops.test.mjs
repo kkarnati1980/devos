@@ -1,5 +1,5 @@
 // M2.6-b2b2 (DEVOS-247) AT7 (unit): archive marks the Linear project completed, restore starts it again, purge
-// archives it (never deletes it); every write runs under the sync's per-project advisory lock; errors carry fixed text.
+// archives it (moving it to Linear's trash only when Linear explicitly refuses the archive, DEVOS-284 part b); every write runs under the sync's per-project advisory lock; errors carry fixed text.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { LinearClient, LinearError, LINEAR_KEY_NOT_SET, graphqlApi, graphqlDetail, hasRateLimit, readGraphqlErrors, classifyGraphqlErrors, linearTeardownOps, linearScanner, withSyncLock, TEARDOWN_LOCK_WAIT_MS } from "../dist/index.js";
@@ -335,6 +335,24 @@ test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDe
   assert.deepEqual(readGraphqlErrors([{ extensions: { code: ["X"], userError: 1 } }, "s", { extensions: { code: "A", userError: true } }]), [{ userError: false, oddCode: true }, { userError: false }, { code: "A", userError: true }]);
   assert.equal(readGraphqlErrors({ length: 1 }), null);
   assert.deepEqual(classifyGraphqlErrors([]), { rateLimited: false, detail: "graphql-nocode", refusal: false });
+  // Pre-review (part b): errors next to a confirmed write are a partial answer, never a refusal.
+  const partialApi = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+    fetchImpl: async () => new Response(JSON.stringify({ data: { projectArchive: { success: true } }, errors: [ue] }), { status: 200 }) }));
+  await assert.rejects(partialApi.archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === false);
+  // End to end (real client + graphqlApi + ops): a 200 INVALID_INPUT refusal on the archive trashes under the lock;
+  // the same body on a 400 does not.
+  for (const [status, trashed] of [[200, true], [400, false]]) {
+    const db = fakeDb(); const sent = [];
+    const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {}, fetchImpl: async (_u, init) => {
+      const q = JSON.parse(init.body).query; sent.push(/projectDelete/.test(q) ? "trash" : /projectArchive/.test(q) ? "archive" : "other");
+      return /projectDelete/.test(q) ? new Response(JSON.stringify({ data: { projectDelete: { success: true } } }), { status: 200 })
+        : new Response(JSON.stringify({ errors: [ue] }), { status });
+    } }));
+    const [project] = linearTeardownOps(db, api, PID, makeError);
+    if (trashed) await project.remove(row);
+    else await assert.rejects(project.remove(row), (e) => e.code === "http" && e.message === "linear project archive: HTTP 400 graphql-invalid-input");
+    assert.deepEqual(sent, trashed ? ["archive", "trash"] : ["archive"], `HTTP ${status}`);
+  }
 });
 
 test("GraphQL: no status of the type, or a refused archive, fails closed", async () => {

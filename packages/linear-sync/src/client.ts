@@ -235,7 +235,10 @@ export class LinearClient {
       if (c.rateLimited) throw new LinearError("http", "Linear rate limited the request", 429);
       // Error text from Linear is data: keep it short and never echo variables (they may hold descriptions).
       const code = list[0]?.code;
-      throw new LinearError("graphql", `Linear GraphQL error${code ? ` (${code.slice(0, 40)})` : ""}`, undefined, undefined, c.detail, c.refusal);
+      // Pre-review (part b): errors next to a non-null data field are a partial answer, never a refusal (the write
+      // may have happened), so the trash is never reached for it.
+      const partial = !!body.data && typeof body.data === "object" && Object.values(body.data as object).some((v) => v !== null && v !== undefined);
+      throw new LinearError("graphql", `Linear GraphQL error${code ? ` (${code.slice(0, 40)})` : ""}`, undefined, undefined, c.detail, c.refusal && !partial);
     }
     if (body.data === undefined) throw new LinearError("bad-response", "Linear answered without data");
     return body.data;

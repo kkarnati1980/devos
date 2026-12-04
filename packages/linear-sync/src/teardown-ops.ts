@@ -99,7 +99,8 @@ export function isLockTimeout(e: unknown): boolean {
 /**
  * The teardown ops for one DevOS project's Linear rows (provider `linear`).
  * - `project`: proven ours by its marker (`devos-ref: project/<id>`) and by the row's name (the DevOS project id).
- *   Archive → status completed; Restore → status started; Purge → archived in Linear. A Linear project that is
+ *   Archive → status completed; Restore → status started; Purge → archived in Linear, or trashed only when Linear
+ *   explicitly refuses the archive (DEVOS-284 part b). A Linear project that is
  *   already archived or gone counts as removed, so a re-run after a crash does not write again.
  * - `milestone`: a milestone is archived with its project and has no Linear write of its own; its row is marked
  *   deleted by the purge (inspect answers "nothing left to remove").
