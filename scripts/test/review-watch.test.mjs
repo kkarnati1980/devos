@@ -17,7 +17,7 @@ const PR_SHA = "d".repeat(40);
 
 let srv, port, dir;
 let M;
-const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, runsTotal: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
+const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, runsTotal: null, runsOnePage: false, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
 
 before(async () => {
   reset();
@@ -41,6 +41,7 @@ before(async () => {
         if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { total_count: 1, workflow_runs: [{ id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
         if (M.runs) {   // paginated as GitHub does, with total_count (PR331-r1-1); M.runsTotal overrides the total
           const per = Number(url.searchParams.get("per_page") || 30), page = Number(url.searchParams.get("page") || 1);
+          if (M.runsOnePage) return send(200, { total_count: M.runsTotal ?? M.runs.length, workflow_runs: M.runs }); // PR331-r3-1: ignores per_page
           return send(200, { total_count: M.runsTotal ?? M.runs.length, workflow_runs: M.runs.slice((page - 1) * per, page * per) });
         }
         return send(200, { total_count: 1, workflow_runs: [M.green
@@ -1069,11 +1070,13 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
   const lists = [["a total the pages do not reach", many(3, {}), 4],
     ["a list longer than 30 pages", many(3001, {}), null],
     ["two snapshots of one run", [{ ...ok, status: "in_progress", conclusion: null }, { ...ok }], null],
-    ["a total over two pages that is one short", many(150, {}), 151]];
-  for (const [i, [label, runs, total]] of lists.entries()) {
+    ["a total over two pages that is one short", many(150, {}), 151],
+    ["3,001 runs on one oversized page (PR331-r3-1)", many(3001, {}), null, true],
+    ["150 runs on one oversized page (PR331-r3-1)", many(150, {}), null, true]];
+  for (const [i, [label, runs, total, onePage]] of lists.entries()) {
     reset();
     const s = `a5e${i}`.repeat(10); scrub(s);
-    M.runs = runs; M.runsTotal = total; M.prs = pr(440 + i, s);
+    M.runs = runs; M.runsTotal = total; M.runsOnePage = !!onePage; M.prs = pr(440 + i, s);
     const r = await tick([], { REVIEW_RUNNER: runner });
     assert.match(r.out, /cannot read workflow runs/, `${label}: ${r.out.slice(-400)}`);
     assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `${label}: not reviewed`);
