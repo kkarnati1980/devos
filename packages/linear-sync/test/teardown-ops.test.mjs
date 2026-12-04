@@ -343,7 +343,9 @@ test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDe
   }
   const errsOf = (errors, status = 200) => graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
     fetchImpl: async () => new Response(JSON.stringify({ errors }), { status }) }));
-  const ue = { message: "x", extensions: { code: "INVALID_INPUT", userError: true } };
+  // Codex PR328-r4: a refusal is an error on the mutation itself, so every refusal fixture carries path ["projectArchive"].
+  const onRoot = (x) => (x && typeof x === "object" && !Array.isArray(x) ? { ...x, path: ["projectArchive"] } : x);
+  const ue = onRoot({ message: "x", extensions: { code: "INVALID_INPUT", userError: true } });
   await assert.rejects(errsOf([ue]).archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === true && e.detail === "graphql-invalid-input");
   await assert.rejects(errsOf([ue, ue]).archiveProject("lp1"), (e) => e.refusal === true);
   // Not refusals: a mix with an unflagged or internal error, a string flag, no code, an empty, internal or unknown code.
@@ -353,7 +355,7 @@ test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDe
     // Codex PR325-r4 (high): a non-string code is never coerced, so ["INVALID_INPUT"] or an object is not a refusal.
     [{ message: "x", extensions: { code: ["INVALID_INPUT"], userError: true } }], [{ message: "x", extensions: { code: { toString: () => "INVALID_INPUT" }, userError: true } }],
     [null], [{ message: "x", extensions: null }]]) {
-    await assert.rejects(errsOf(list).archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === false, JSON.stringify(list));
+    await assert.rejects(errsOf(list.map(onRoot)).archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === false, JSON.stringify(list));
   }
   // A rate limit anywhere is a rate limit, never a refusal, on 2xx and (Codex PR325-r4 medium) on non-2xx.
   const rl = { message: "z", extensions: { code: "RATELIMITED", userError: true } };
@@ -370,11 +372,24 @@ test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDe
     Object.assign([], { message: "x", extensions: { code: "INVALID_INPUT", userError: true } }),
     { message: "x", extensions: Object.assign([], { code: "INVALID_INPUT", userError: true }) }]) {
     assert.equal(readGraphqlErrors([bad])[0].userError, false, JSON.stringify(bad));
-    await assert.rejects(errsOf([bad]).archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === false, JSON.stringify(bad));
-    await assert.rejects(errsOf([ue, bad]).archiveProject("lp1"), (e) => e.refusal === false, "mixed with a valid refusal");
+    await assert.rejects(errsOf([onRoot(bad)]).archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === false, JSON.stringify(bad));
+    await assert.rejects(errsOf([ue, onRoot(bad)]).archiveProject("lp1"), (e) => e.refusal === false, "mixed with a valid refusal");
   }
   assert.equal(readGraphqlErrors({ length: 1 }), null);
   assert.deepEqual(classifyGraphqlErrors([]), { rateLimited: false, detail: "graphql-nocode", refusal: false });
+  // Codex PR328-r4 (high): every error must sit on the mutation root itself. No path, a deeper path (a failure resolving
+  // `success`), another field, a non-string or empty segment, or one such entry among valid ones is never a refusal.
+  const bare = { message: "x", extensions: { code: "INVALID_INPUT", userError: true } };
+  for (const path of [undefined, null, [], ["projectArchive", "success"], ["projectDelete"], ["projectArchive", 0], [0], [""], "projectArchive", [["projectArchive"]]]) {
+    const e = path === undefined ? bare : { ...bare, path };
+    for (const data of [undefined, { projectArchive: null }]) {
+      const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+        fetchImpl: async () => new Response(JSON.stringify({ data, errors: [e] }), { status: 200 }) }));
+      await assert.rejects(api.archiveProject("lp1"), (x) => x.code === "graphql" && x.refusal === false, JSON.stringify(path));
+    }
+    await assert.rejects(errsOf([ue, e]).archiveProject("lp1"), (x) => x.refusal === false, `mixed ${JSON.stringify(path)}`);
+  }
+  assert.equal(readGraphqlErrors([ue])[0].field, "projectArchive");
   // Pre-review (part b): errors next to a confirmed write are a partial answer, never a refusal.
   const partialApi = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
     fetchImpl: async () => new Response(JSON.stringify({ data: { projectArchive: { success: true } }, errors: [ue] }), { status: 200 }) }));

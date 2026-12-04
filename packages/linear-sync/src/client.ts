@@ -41,7 +41,8 @@ export function isKnownDetail(d: unknown): boolean {
 }
 
 /** One GraphQL error as DevOS reads it: only a string code and a strict boolean flag survive. */
-interface GraphqlErrorEntry { code?: string; userError: boolean; /** a code was present but not a string */ oddCode?: true }
+interface GraphqlErrorEntry { code?: string; userError: boolean; /** a code was present but not a string */ oddCode?: true;
+  /** Codex PR328-r4: the root field the error is on, only when `path` is exactly one non-empty string */ field?: string }
 
 /**
  * DEVOS-284 part b (design note after Codex PR325-r1..r4, docs/modules/M2.6.md decision 2): the ONE typed parser of a
@@ -60,7 +61,11 @@ export function readGraphqlErrors(errors: unknown): GraphqlErrorEntry[] | null {
     // Codex PR328-r1 (high): only a well-formed GraphQL error (a plain object with a non-empty string `message` and a
     // plain-object `extensions`) can carry the userError flag, so a malformed entry is never part of a refusal.
     const wellFormed = isPlain(x) && typeof x.message === "string" && x.message.length > 0 && isPlain(ext);
-    return { ...(typeof e.code === "string" ? { code: e.code } : {}), userError: wellFormed && e.userError === true, ...(odd ? { oddCode: true as const } : {}) };
+    // Codex PR328-r4 (high): an error on the mutation itself has `path` ["<root>"]; a deeper path (e.g. ["projectArchive",
+    // "success"]) is a failure resolving the answer, not a refusal. Only a one-string path is kept.
+    const path = isPlain(x) ? x.path : undefined;
+    const field = Array.isArray(path) && path.length === 1 && typeof path[0] === "string" && path[0].length > 0 ? path[0] : undefined;
+    return { ...(typeof e.code === "string" ? { code: e.code } : {}), userError: wellFormed && e.userError === true, ...(odd ? { oddCode: true as const } : {}), ...(field !== undefined ? { field } : {}) };
   });
 }
 
@@ -273,7 +278,10 @@ export class LinearClient {
       const cleanData = refusalRoot !== undefined && (d === undefined || d === null
         || (Object.getPrototypeOf(d) === Object.prototype && keys?.length === 1 && keys[0] === refusalRoot
           && (d as Record<string, unknown>)[refusalRoot] === null));
-      throw new LinearError("graphql", `Linear GraphQL error${code !== undefined && KNOWN_GRAPHQL_CODES.includes(code) ? ` (${code})` : ""}`, undefined, undefined, c.detail, c.refusal && cleanData);
+      // Codex PR328-r4 (high): and every error must sit on that field itself (`path` exactly [refusalRoot]); an error with
+      // no path, a deeper path or another field does not prove Linear refused this mutation.
+      const onRoot = refusalRoot !== undefined && list.every((x) => x.field === refusalRoot);
+      throw new LinearError("graphql", `Linear GraphQL error${code !== undefined && KNOWN_GRAPHQL_CODES.includes(code) ? ` (${code})` : ""}`, undefined, undefined, c.detail, c.refusal && cleanData && onRoot);
     }
     if (body.data === undefined) throw new LinearError("bad-response", "Linear answered without data");
     return body.data;
