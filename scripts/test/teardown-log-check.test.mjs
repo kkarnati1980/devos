@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, symlinkSync, existsSync, chmodSync } from "node:fs";
+import { mkdtempSync, writeFileSync, symlinkSync, existsSync, chmodSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -81,12 +81,12 @@ test("AT-TL3: a line with free text, an extra-shaped field or a bad id is droppe
 });
 
 test("AT-TL4: only the newest lines are shown (bounded under the agent's 20-line comment)", () => {
-  const many = Array.from({ length: 40 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `code-${i}` }));
+  const many = Array.from({ length: 40 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `http-${100 + (i % 500)}` }));
   const r = run(many);
   assert.equal(r.code, 0);
   const out = r.out.trim().split("\n");
   assert.equal(out.length, 2 + 15);
-  assert.match(out[out.length - 1], /code=code-39$/);
+  assert.match(out[out.length - 1], /code=http-139$/);
   assert.match(out[0], /40 line\(s\) kept/);
 });
 
@@ -105,12 +105,13 @@ test("AT-TL5: jq missing is a failure (1)", () => {
 });
 
 test("AT-TL5: a log over the byte cap is read cut short (exit 0, reported), not failed", () => {
-  const many = Array.from({ length: 3000 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `code-${i}` }));
+  const many = Array.from({ length: 3000 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `http-${100 + (i % 500)}` }));
   const r = run(many, { TEARDOWN_LOG_MAX_BYTES: "4096" });
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /read cut short: only the newest 4096 bytes/);
-  assert.match(r.out, /code=code-2999\n?$/);
-  assert.doesNotMatch(r.out, /code=code-0\b/);
+  assert.match(r.out, /code=http-599\n?$/);
+  const kept = Number(/: (\d+) line\(s\) kept/.exec(r.out)[1]);
+  assert.ok(kept > 0 && kept < 3000, r.out);
 });
 
 test("AT-TL5: a docker logs timeout (124) or a jq failure at run time is a failure (1)", () => {
@@ -123,7 +124,7 @@ test("AT-TL5: a docker logs timeout (124) or a jq failure at run time is a failu
   assert.match(r.out, /jq failed \(exit 5\)/);
 });
 
-test("AT-TL3: a token-shaped value without spaces (any prefix, lowercase) is dropped, never printed", () => {
+test("AT-TL3: a token-shaped or free-text value (no spaces, any prefix) is shown as ?, never printed; the line stays", () => {
   const tok = "lin_api_" + "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0";
   const r = run([
     { ts, level: "warn", msg: "teardown-purge-stopped", code: tok },
@@ -131,14 +132,36 @@ test("AT-TL3: a token-shaped value without spaces (any prefix, lowercase) is dro
     { ts, level: "warn", msg: "teardown-purge-stopped", code: "provider_error", reason: "delete:linear/project:abcdefghijklmnopqrstuvwxyz" },
   ]);
   assert.equal(r.code, 0, r.out);
-  assert.match(r.out, /0 line\(s\) kept, 3 dropped/);
+  assert.match(r.out, /3 line\(s\) kept, 0 dropped/);
+  assert.match(r.out, /teardown-purge-stopped code=\?\n/);
+  assert.match(r.out, /teardown-purge-stopped code=provider_error reason=\?\n/);
   assert.doesNotMatch(r.out, /lin_api|a1b2c3|abcdefghijklmnopq/);
 });
 
-test("AT-TL2: the newest api-started line is shown even after more than 2,000 teardown lines", () => {
-  const many = Array.from({ length: 2100 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `code-${i}` }));
+test("AT-TL2/TL4: the newest api-started line and every valid line are kept, however many rejected records come after", () => {
+  const many = Array.from({ length: 2100 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `http-${100 + (i % 500)}` }));
   const r = run([{ ts, level: "info", msg: "api-started", teardownSweep: true, linearSync: false }, ...many]);
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /api-started: [^ ]+ teardownSweep=true linearSync=false/);
-  assert.match(r.out, /2000 line\(s\) kept/);
+  assert.match(r.out, /2100 line\(s\) kept/);
+});
+
+test("AT-TL4: 3,000 rejected records after a valid stop never hide it", () => {
+  const bad = Array.from({ length: 3000 }, () => ({ ts, level: "warn", msg: "teardown-purge-stopped", projectId: "not-a-uuid" }));
+  const r = run([{ ts, level: "warn", msg: "teardown-purge-stopped", code: "provider_error", reason: LONG }, ...bad]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /1 line\(s\) kept, 3000 dropped/);
+  assert.match(r.out, /teardown-purge-stopped code=provider_error reason=archive:linear\/project/);
+});
+
+test("AT-TL2: every fixed code and msg in the teardown and Linear teardown sources is in the vocabulary (printed whole)", () => {
+  const dir = join(root, "apps/api/src");
+  const src = readdirSync(dir).filter((f) => /^teardown.*\.ts$|^linear-sync-runtime\.ts$/.test(f)).map((f) => readFileSync(join(dir, f), "utf8")).join("\n");
+  const codes = [...new Set([...src.matchAll(/(?:code|off|msg): "([a-z0-9_:/.-]+)"/g)].map((m) => m[1]))];
+  assert.ok(codes.length > 20, `found ${codes.length}`);
+  for (let i = 0; i < codes.length; i += 15) {
+    const part = codes.slice(i, i + 15);
+    const r = run(part.map((c) => ({ ts, level: "warn", msg: "teardown-purge-stopped", code: c })));
+    for (const c of part) assert.ok(r.out.includes(` code=${c}\n`), `${c} not printed whole:\n${r.out}`);
+  }
 });
