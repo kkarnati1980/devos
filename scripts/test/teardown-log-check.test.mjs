@@ -102,6 +102,12 @@ test("AT-TL5: a docker failure is a failure (1), not a pass", () => {
   assert.equal(run([], { FAKE_PS: "NOT-AN-ID" }).code, 1);
 });
 
+test("AT-TL1 (Codex PR336-r5): without a running API container the check is skipped (3) even when jq is missing", () => {
+  const r = run([], { FAKE_PS: "" }, { jq: false });
+  assert.equal(r.code, 3, r.out);
+  assert.match(r.out, /^skipped: no running DevOS API container/);
+});
+
 test("AT-TL5: jq missing is a failure (1)", () => {
   const r = run([], {}, { jq: false });
   assert.equal(r.code, 1);
@@ -210,15 +216,19 @@ test("AT-TL3 (Codex PR336-r3): a value made of allowed words is not on the list,
 
 test("AT-TL2: every reason form stopReason produces is printed whole", () => {
   const ok = [
-    "lookup", "delete:github/repo", "archive:coolify/application:timeout", "delete:vault/secret:no-token",
+    "lookup", "delete:github/repo", "archive:coolify/application:timeout", "delete:coolify/app", "delete:coolify/app:timeout",
+    "delete:provider", "archive:linear/project:http-403", "delete:vault/secret:no-token",
     "restore:coolify/inventory:project:network", "delete:github/repo:http-403", "delete:coolify/project:provider",
     "lookup:linear/project:linear-project-lookup", "delete:linear/project:linear-project-trash:refused",
     "lookup:linear/milestone:linear-leftover-scan:graphql-nocode", "archive:linear/project:linear-project-complete:http-502",
     LONG, "restore:linear/project:linear-project-restart:http-429-graphql-ratelimited",
   ];
-  const r = run(ok.map((reason, k) => ({ ts: tsN(k), level: "warn", msg: "teardown-purge-stopped", code: "provider_error", reason })));
-  assert.equal(r.code, 0, r.out);
-  for (const [k, reason] of ok.entries()) assert.ok(r.out.includes(`${tsN(k)} teardown-purge-stopped code=provider_error reason=${reason}\n`), `${reason}:\n${r.out}`);
+  for (let i = 0; i < ok.length; i += 15) {
+    const part = ok.slice(i, i + 15);
+    const r = run(part.map((reason, k) => ({ ts: tsN(k), level: "warn", msg: "teardown-purge-stopped", code: "provider_error", reason })));
+    assert.equal(r.code, 0, r.out);
+    for (const [k, reason] of part.entries()) assert.ok(r.out.includes(`${tsN(k)} teardown-purge-stopped code=provider_error reason=${reason}\n`), `${reason}:\n${r.out}`);
+  }
 });
 
 test("AT-TL2: the reason grammar's stages, Linear calls and GraphQL codes match teardown-sweep.ts", () => {

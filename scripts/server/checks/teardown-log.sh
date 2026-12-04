@@ -12,7 +12,6 @@
 # A log longer than the cap keeps its newest bytes (reported), not failed.
 set -uo pipefail
 command -v docker >/dev/null 2>&1 || { echo "skipped: docker not installed (DevOS not deployed yet)"; exit 3; }
-command -v jq >/dev/null 2>&1 || { echo "teardown-log: jq is not installed on the server"; exit 1; }
 MAX_LINES=15
 # The byte cap (64 MB). TEARDOWN_LOG_MAX_BYTES may only lower it (the tests use a small cap to reach the cut-short path).
 MAX_BYTES=67108864
@@ -23,6 +22,8 @@ ps_out="$(timeout -k 1 3 docker ps --filter label=io.devos.service=api --filter 
 [[ -n "$ps_out" ]] || { echo "skipped: no running DevOS API container (DevOS not deployed yet)"; exit 3; }
 ID="${ps_out%%$'\n'*}"
 [[ "$ID" =~ ^[0-9a-f]{12,64}$ ]] || { echo "teardown-log: docker ps printed an unexpected container id"; exit 1; }
+# jq is checked only once DevOS is known to be deployed, so a host without it is skipped (3), not failed (Codex PR336-r5).
+command -v jq >/dev/null 2>&1 || { echo "teardown-log: jq is not installed on the server"; exit 1; }
 
 # Only the container's stdout (the API's JSON log sink); stderr is dropped. The NEWEST bytes are kept (docker writes
 # oldest first): tail -c holds one byte more than the cap, so a longer log is detected by its size, never by a signal.
@@ -88,7 +89,7 @@ def msgs: [
 def gql: "graphql-(other|nocode|authentication-error|bad-user-input|conflict|entity-not-found|feature-not-accessible|forbidden|graphql-error|graphql-validation-failed|internal|internal-server-error|invalid-input|lock-timeout|ratelimited|unauthenticated|user-error)";
 def cause: "(refused|bad-response|\(gql)|http-[1-5][0-9]{2}(-\(gql))?)";
 def call: "(project-lookup|project-archive|project-trash|project-complete|project-restart|leftover-scan)";
-def where: "(lookup|archive|restore|delete)(:(anthropic|coolify|github|linear|vault)/(inventory:)?(application|environment|milestone|port|project|repo|scan-incomplete|secret))?";
+def where: "(lookup|archive|restore|delete)(:(anthropic|coolify|github|linear|vault)/(inventory:)?(app|application|environment|milestone|port|project|repo|scan-incomplete|secret))?";
 def tail: "(network|timeout|http|bad-response|no-token|provider|http-[1-5][0-9]{2}|linear-\(call)(:\(cause))?)";
 def reasonok: type == "string" and length <= 200 and test("\\A\(where)(:\(tail))?\\z");
 def listed($l): type == "string" and (. as $x | $l | index([$x]) != null);
