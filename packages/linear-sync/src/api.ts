@@ -21,7 +21,10 @@ export const LINEAR_MAX_COMPLEXITY = 10_000;
 type Conn<T> = { nodes: T[]; pageInfo?: { hasNextPage: boolean; endCursor: string | null } };
 
 function ok<T>(payload: { success?: boolean } & T, what: string): T {
-  if (payload?.success === false) throw new LinearError("graphql", `Linear refused ${what}`);
+  if (payload?.success === false) throw new LinearError("graphql", `Linear refused ${what}`, undefined, undefined, "refused", true, true);
+  // DEVOS-284 (Codex PR325-r1): a write counts as done only on `success: true`; a null payload or a missing flag is
+  // an unconfirmed write (bad-response), never a success and never a refusal.
+  if (payload?.success !== true) throw new LinearError("bad-response", `Linear did not confirm ${what}`);
   return payload;
 }
 
@@ -201,8 +204,28 @@ export function graphqlApi(client: LinearClient): LinearApi & LinearTeardownApi 
     async projectState(id) {
       const d = await client.query<{ projects: Conn<{ id: string; description: string | null; archivedAt: string | null }> }>(
         `query($id: ID!) { projects(filter: { id: { eq: $id } }, includeArchived: true) { nodes { id description archivedAt } } }`, { id });
-      const p = d.projects.nodes.find((x) => x.id === id);
-      return p ? { id: p.id, description: p.description ?? null, archivedAt: p.archivedAt ?? null } : null;
+      // M2.6 7i (strict reads; Codex PR328-r5): the purge decides on this answer, so it is checked, never normalised.
+      // `nodes` must be an array; a node with this id must carry `description` (string or null) and `archivedAt`
+      // (null or a non-empty string), both present. Anything else is an unconfirmed answer (bad-response).
+      const nodes = (d as { projects?: { nodes?: unknown } } | null)?.projects?.nodes;
+      if (!Array.isArray(nodes)) throw new LinearError("bad-response", "Linear answered the project lookup without a project list");
+      // Codex PR329-r1/r2: every node is fully checked (id, description, archivedAt) before any is used, so a
+      // malformed node is never read as "gone" and never hidden behind a good one. The filter is by id, so the answer
+      // must hold zero nodes (gone) or exactly one node with this id; another id, or the id twice, is contradictory.
+      const valid = (x: unknown): x is { id: string; description: string | null; archivedAt: string | null } => {
+        if (!x || typeof x !== "object" || Array.isArray(x)) return false;
+        const n = x as Record<string, unknown>;
+        return typeof n.id === "string" && n.id.length > 0
+          && "description" in n && (n.description === null || typeof n.description === "string")
+          && "archivedAt" in n && (n.archivedAt === null || (typeof n.archivedAt === "string" && n.archivedAt.length > 0));
+      };
+      if (!nodes.every(valid)) throw new LinearError("bad-response", "Linear answered the project lookup with a malformed project");
+      if (nodes.length > 1 || nodes.some((x) => x.id !== id)) {
+        throw new LinearError("bad-response", "Linear answered the project lookup with a contradictory project list");
+      }
+      const p = nodes[0];
+      if (!p) return null;
+      return { id, description: p.description as string | null, archivedAt: p.archivedAt as string | null };
     },
     async projectStatusId(type) {
       // Workspace project statuses; several can share a type, the lowest position wins (as for issue states).
@@ -222,8 +245,32 @@ export function graphqlApi(client: LinearClient): LinearApi & LinearTeardownApi 
         `mutation($id: String!) { projectUnarchive(id: $id) { success } }`, { id })).projectUnarchive, "project unarchive");
     },
     async archiveProject(id) {
-      ok((await client.mutate<{ projectArchive: { success: boolean } }>(
-        `mutation($id: String!) { projectArchive(id: $id) { success } }`, { id })).projectArchive, "project archive");
+      const d = await client.mutate<{ projectArchive: { success: boolean } }>(
+        `mutation($id: String!) { projectArchive(id: $id) { success } }`, { id }, { refusalRoot: "projectArchive" });
+      // Pre-review (r5, low; M2.6 7h): `success: false` proves a refusal only on a well-formed answer: `data` has exactly
+      // the key `projectArchive`, holding a plain object. Any other shape is unconfirmed (bad-response), never a refusal.
+      const p = (d as { projectArchive?: unknown })?.projectArchive;
+      // Codex PR329-r4 (high; 7i): the payload is checked too. The mutation selects only `success`, so the payload must
+      // be a plain object with exactly the key `success`, holding a boolean; an extra or missing key is bad-response.
+      const wellFormed = !!d && typeof d === "object" && !Array.isArray(d) && Object.keys(d).length === 1
+        && !!p && typeof p === "object" && !Array.isArray(p)
+        && Object.keys(p).length === 1 && typeof (p as { success?: unknown }).success === "boolean";
+      if (!wellFormed) throw new LinearError("bad-response", "Linear did not confirm project archive");
+      ok(d.projectArchive, "project archive");
+    },
+    async trashProject(id) {
+      // DEVOS-284 (KK decision, 4 Dec 2026): only when Linear refuses projectArchive. Linear's trash is restorable for
+      // 30 days, then Linear deletes the project; projectUnarchive takes it back out (known gap 7 decision 3).
+      const d = await client.mutate<{ projectDelete: { success: boolean } }>(
+        `mutation($id: String!) { projectDelete(id: $id) { success } }`, { id });
+      // 7i/7j: a confirmed trash marks the purge removed, so its answer is a strict read as well: `data` holds exactly
+      // `projectDelete`, a plain object with exactly the boolean key `success`. Anything else is unconfirmed (bad-response).
+      const p = (d as { projectDelete?: unknown })?.projectDelete;
+      const wellFormed = !!d && typeof d === "object" && !Array.isArray(d) && Object.keys(d).length === 1
+        && !!p && typeof p === "object" && !Array.isArray(p)
+        && Object.keys(p).length === 1 && typeof (p as { success?: unknown }).success === "boolean";
+      if (!wellFormed) throw new LinearError("bad-response", "Linear did not confirm project trash");
+      ok(d.projectDelete, "project trash");
     },
     async addBlockedBy(issueId, blockerId) {
       ok((await client.mutate<{ issueRelationCreate: { success: boolean } }>(

@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # DevOS — review watcher: run the Codex review automatically on each new PR head (DEVOS-60)
-# Version: 1.6.0
+# Version: 1.7.0
+# a0b-3 (DEVOS-283, rule 23): the heartbeat is stateless and uses GitHub's clock (see heartbeat() below); no
+#   heartbeat file is read or written. The heartbeat POST's time limit is at most 60 s.
+# a0b-4 (DEVOS-283, rule 24): curl parses GitHub's headers (%{header_json}, curl 7.83+); status contexts are
+#   compared case-insensitively, as GitHub does.
+# v1.7.0 (DEVOS-282, part a0 of DEVOS-276, GI-3c, rules 11, 15-17): tick hardening. Before anything is made,
+#   chmodded, opened or locked, the temp base and the state dir must be places no other uid can rearrange; a missing
+#   state dir is made with mkdir and then checked like an existing one. A non-regular lock is moved aside (never
+#   deleted) under a short state-dir lock; --dry-run changes nothing. The review runner never inherits the tick lock (fd 8).
+#   Review and heartbeat behaviour are unchanged from v1.6.0 (the heartbeat's rule 19 is part a0b, DEVOS-283).
 # v1.6.0 (DEVOS-195): a head whose only red runs are the floor-guard and ci-gate workflows (matched by file path,
 #   conclusion failure, floor-guard among them) is reviewed, so Codex can write FLOOR-GUARD KEEP lines. After a
 #   PASS with a KEEP line on such a head, the failed ci-gate run is re-run once (token needs Actions: write;
@@ -81,19 +90,158 @@ trusted_pr() {  # one PR object on stdin -> 0 only when its head is in $REPO and
       and ($a | contains(" " + $u + " ")))' >/dev/null
 }
 die() { log "ERROR $*"; exit 1; }
-install -d -m 700 "$STATE"
-exec 8>"$STATE/watch.lock"
-flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
+# Rule 45 (Codex PR332-r2-1, PR332-r4-1): the number checks read a number's exact decimal value from jq's text, which
+# only a jq that keeps decimal values gives (jq 1.6, or a 1.7 build without decimal support, rounds a number such as
+# 4503599627370496.1 when it parses the page). So the property itself is probed at start, before any request: jq must
+# print that number back unchanged, or the watcher stops. No version string is trusted. (Ubuntu 24.04's apt jq 1.7.1,
+# ADR-0002, keeps it.)
+JQP="$(printf '%s' '4503599627370496.1' | jq -r tostring 2>/dev/null)" || JQP=""
+[[ "$JQP" == "4503599627370496.1" ]] \
+  || die "this jq rounds numbers (rule 45: a jq that keeps decimal values, such as Ubuntu 24.04's jq 1.7.1, is required); 4503599627370496.1 came back as '${JQP:-nothing}'"
+# Rule 47 (PR333-r3-1): the strict-JSON validator. Every lenient form any parser here accepts is refused: a leading zero
+# or other non-RFC 8259 number, NaN or Infinity, a repeated member name at any depth, bad UTF-8 or a BOM, a lone
+# surrogate escape or noncharacter, a number outside the IEEE double range (rule 48: decided on the token's exact decimal
+# value, in either form), control characters in strings, and anything after the one value.
+STRICT_JSON_PY='
+import json, sys
+def no_dup(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys): raise ValueError("repeated member name")
+    return dict(pairs)
+def bad_const(c): raise ValueError("not a JSON number: " + c)
+from decimal import Decimal
+DMAX = Decimal(sys.float_info.max)   # exact: a float converts to Decimal with no rounding
+DMIN = Decimal(5e-324)               # exact: the smallest subnormal, 2**-1074
+def in_range(x):
+    # Rule 48 (design note after PR333-r5): the range is decided on the token text exact decimal value, for both
+    # number forms, never after a conversion (int is exact and unbounded, float rounds). copy_abs and the comparisons are
+    # exact; no context rounding is applied anywhere.
+    d = Decimal(x)
+    if not d.is_finite(): raise ValueError("not a JSON number")
+    m = d.copy_abs()
+    if m > DMAX or (m != 0 and m < DMIN): raise ValueError("number outside the IEEE double range")
+    return d
+def bad_char(o): return 0xD800 <= o <= 0xDFFF or 0xFDD0 <= o <= 0xFDEF or (o & 0xFFFE) == 0xFFFE
+def no_surrogate(v):
+    if isinstance(v, str):
+        if any(bad_char(ord(ch)) for ch in v): raise ValueError("lone surrogate or noncharacter")
+    elif isinstance(v, dict):
+        for k, x in v.items(): no_surrogate(k); no_surrogate(x)
+    elif isinstance(v, list):
+        for x in v: no_surrogate(x)
+with open(sys.argv[1], "rb") as f: raw = f.read()
+text = raw.decode("utf-8", "strict")
+no_surrogate(json.loads(text, object_pairs_hook=no_dup, parse_constant=bad_const, parse_float=in_range, parse_int=in_range, strict=True))
+'
+# The validator itself is probed at start, before any request and before any file is made (it reads stdin): it must
+# accept a plain answer and refuse 01, a repeated member name and NaN.
+SJ1=0; printf '%s' '{"total_count":1,"a":[1,"x"]}' | python3 -I -c "$STRICT_JSON_PY" /dev/stdin >/dev/null 2>&1 || SJ1=$?
+SJ2=0; printf '%s' '{"total_count":01}' | python3 -I -c "$STRICT_JSON_PY" /dev/stdin >/dev/null 2>&1 || SJ2=$?
+SJ3=0; printf '%s' '{"x":{"a":1},"x":{"b":2}}' | python3 -I -c "$STRICT_JSON_PY" /dev/stdin >/dev/null 2>&1 || SJ3=$?
+SJ4=0; printf '%s' '{"x":NaN}' | python3 -I -c "$STRICT_JSON_PY" /dev/stdin >/dev/null 2>&1 || SJ4=$?   # pre-review L3
+(( SJ1 == 0 && SJ2 != 0 && SJ3 != 0 && SJ4 != 0 )) \
+  || die "no working strict-JSON validator (rule 47: python3 is required; installed by install-review-watch.sh)"
+chain_safe() {  # <path> -> 0 only when no component of the path can be replaced by another uid; else CHAIN_WHY
+  local p="$1" cur="" c parts i
+  [[ "$p" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || { CHAIN_WHY="the path is not a plain absolute path"; return 1; }
+  IFS=/ read -r -a parts <<< "${p#/}"
+  chain_own / && chain_dir / || return 1
+  for (( i = 0; i < ${#parts[@]}; i++ )); do
+    c="${parts[i]}"
+    [[ "$c" != . && "$c" != .. ]] || { CHAIN_WHY="the path is not a plain absolute path"; return 1; }
+    cur="$cur/$c"
+    [[ ! -L "$cur" ]] || { CHAIN_WHY="$cur is a symlink"; return 1; }
+    chain_own "$cur" || return 1
+    (( i == ${#parts[@]} - 1 )) || chain_dir "$cur" || return 1
+  done
+}
+chain_own() {  # <path> -> 0 when the entry itself (not followed) is owned by root or the watcher's uid
+  local o
+  o="$(stat -c %u -- "$1" 2>/dev/null)" || { CHAIN_WHY="cannot stat ${1:0:200}"; return 1; }
+  [[ "$o" == 0 || "$o" == "$(id -u)" ]] || { CHAIN_WHY="${1:0:200} is not owned by root or $(id -un)"; return 1; }
+}
+chain_dir() {  # <dir> -> 0 when it is a real directory with no group or other write bit, or sticky
+  local m
+  [[ -d "$1" && ! -L "$1" ]] || { CHAIN_WHY="${1:0:200} is not a directory"; return 1; }
+  m="$(stat -c %a -- "$1" 2>/dev/null)" && [[ "$m" =~ ^[0-7]{3,4}$ ]] || { CHAIN_WHY="cannot read the mode of ${1:0:200}"; return 1; }
+  (( (8#$m & 8#022) == 0 || (8#$m & 8#1000) != 0 )) || { CHAIN_WHY="the directory ${1:0:200} above it is group/other-writable"; return 1; }
+}
+# Rule 16 (Codex PR311-r3-2, r4-1): the tick dir is made only in a temp base no other uid can
+# rearrange: $TMPDIR (default /tmp) must pass rule 15 and be a directory with no group or other write bit unless
+# sticky, checked before anything is created in it. Then only the watcher can rename or replace what it made there,
+# so every recursive removal below (and in the EXIT trap) removes only what the watcher itself created.
+TBASE="${TMPDIR:-/tmp}"; while [[ "$TBASE" == */ && "$TBASE" != / ]]; do TBASE="${TBASE%/}"; done
+CHAIN_WHY=""
+{ [[ "$TBASE" == / ]] || chain_safe "$TBASE"; } && chain_dir "$TBASE" \
+  || { printf '%s ERROR the temp base %s is not safe for the tick dir: %s\n' "$(date -u +%FT%TZ)" "${TBASE:0:200}" "$CHAIN_WHY" >&2; exit 1; }
+# Rule 17 (Codex PR311-r5-1): nothing below runs before the temp base check above, so an unsafe temp base stops the
+# tick with the state directory, its mode and the lock untouched.
+# Codex PR310-r1-2 (behaviour 10, AT17): a --dry-run tick creates and changes nothing, not even the state directory, its
+# mode or the lock file. It takes the lock only when a regular lock file already exists, opened read-only.
+# Codex PR312-r2-1 (rule 17): the state dir is checked before it is made, chmodded, opened or locked. An existing one
+# (or a link there) must pass rule 15 and be a directory no other uid can write; a missing one is made only in a $DIR
+# that passes the same check. Then the state-dir lock below serializes on a directory only the watcher can replace.
+# Codex PR312-r4-1 (rule 17): a missing state dir is made with a plain mkdir, which never follows or reuses an entry
+# another uid made in a sticky $DIR after the absence test. Whatever is at the path afterwards, made by us or not, then
+# gets the full existing-dir check below before it is chmodded, opened or locked. Once it passes, only the watcher (or
+# root) owns it, and a sticky or private $DIR stops any other uid from renaming or replacing it.
+CHAIN_WHY=""
+if [[ $DRY -eq 0 && ! -e "$STATE" && ! -L "$STATE" ]]; then
+  { chain_safe "$DIR" && chain_dir "$DIR"; } || die "the state dir's parent ${DIR:0:200} is not safe: $CHAIN_WHY"
+  mkdir -m 700 -- "$STATE" 2>/dev/null || true   # lost a race: what is there now is checked like any existing entry
+fi
+if [[ -e "$STATE" || -L "$STATE" ]]; then
+  { chain_safe "$STATE" && chain_dir "$STATE"; } || die "the state dir ${STATE:0:200} is not safe: $CHAIN_WHY"
+  # Codex PR312-r3-1: no sticky exception for the state dir itself; only the watcher may create or swap entries in it.
+  SM="$(stat -c %a -- "$STATE" 2>/dev/null)" && [[ "$SM" =~ ^[0-7]{3,4}$ ]] && (( (8#$SM & 8#022) == 0 )) \
+    || die "the state dir ${STATE:0:200} is not safe: it is group/other-writable"
+elif [[ $DRY -eq 0 ]]; then
+  die "cannot make the state dir ${STATE:0:200}"
+fi
+if [[ $DRY -eq 0 ]]; then chmod 700 -- "$STATE" || die "cannot set the mode of ${STATE:0:200}"; fi
+# Rule 11 (Codex PR308-r1-1): the lock is opened only as a regular file; a FIFO there would block the open before any
+# readiness check or the heartbeat. Anything else is moved aside, never deleted (PR308-r2-2), and a --dry-run tick,
+# which changes nothing, then runs without the lock.
+LOCKF="$STATE/watch.lock"
+# Rule 17 (Codex PR312-r1-1): recovery and taking the lock happen under a short lock on the state directory itself, a
+# directory only the watcher can replace. So no tick can see a non-regular lock while another tick is between moving one
+# aside and holding the fresh lock, and no tick moves an active lock away. A --dry-run, which moves nothing, skips it.
+if [[ $DRY -eq 0 ]]; then
+  exec 7<"$STATE" || die "cannot open $STATE"
+  flock -n 7 || { log "previous tick still running; skipping"; exit 0; }
+fi
+if [[ -L "$LOCKF" || ( -e "$LOCKF" && ! -f "$LOCKF" ) ]]; then
+  if [[ $DRY -eq 1 ]]; then log "dry-run: $LOCKF is not a regular file; running without the lock"; LOCKF=""
+  else
+    # Rule 17 (Codex PR311-r5-2): the entry goes to a name that did not exist, inside a fresh directory of the watcher's
+    # own, so a move-aside can never replace an earlier one (a timestamp name could, twice in one second).
+    LQ="$(mktemp -d -p "$STATE" watch.lock.bad.XXXXXXXX)" || die "cannot make a place to move aside $LOCKF"
+    mv -T -- "$LOCKF" "$LQ/entry" || { rmdir -- "$LQ" 2>/dev/null; die "cannot move aside $LOCKF"; }
+    log "moved aside a non-regular $LOCKF to $LQ/entry"
+  fi
+fi
+if [[ -n "$LOCKF" && $DRY -eq 1 && ! -f "$LOCKF" ]]; then log "dry-run: no lock file yet; running without the lock"; LOCKF=""; fi
+if [[ -n "$LOCKF" ]]; then
+  if [[ $DRY -eq 1 ]]; then exec 8<"$LOCKF"; else exec 8>>"$LOCKF"; fi
+  flock -n 8 || { log "previous tick still running; skipping"; exit 0; }
+fi
+[[ $DRY -eq 1 ]] || exec 7<&-   # the tick lock (fd 8) is held now; the recovery lock is released
 
-TMP="$(mktemp -d)"; chmod 700 "$TMP"; trap 'rm -rf "$TMP"' EXIT
+TMP="$(mktemp -d -p "$TBASE")"; chmod 700 "$TMP"; trap 'rm -rf -- "$TMP"' EXIT   # rule 16: made only in a safe temp base
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
 ( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVF" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error
-  local method="$1" path="$2" body="${3:-}" code
-  local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}' -X "$method" -H @"$TMP/auth"
+  local method="$1" path="$2" body="${3:-}" code out
+  # a0b-4 (rule 24 a): curl itself parses the final answer's headers (%{header_json}, curl 7.83+) and they are kept
+  # in $TMP/resp.hdr.json, so the heartbeat can take GitHub's own time. We never parse HTTP header framing ourselves.
+  local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}\n%{header_json}' -X "$method" -H @"$TMP/auth"
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
-  code="$(curl "${args[@]}" "$API$path")" || { log "curl failed: $method $path"; return 1; }
+  : > "$TMP/resp.hdr.json"
+  # Pre-review 1: the sentinel x must not hide curl's own exit (a cut-short 2xx body is exit 18), so it is kept.
+  out="$(curl "${args[@]}" "$API$path"; c=$?; printf x; exit "$c")" || { log "curl failed: $method $path"; return 1; }
+  out="${out%x}"; code="${out%%$'\n'*}"
+  [[ "$out" == *$'\n'* ]] && printf '%s' "${out#*$'\n'}" > "$TMP/resp.hdr.json"
   [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; return 1; }
   cat "$TMP/resp"
 }
@@ -103,43 +251,136 @@ redact() { sed -E 's/(sk-[A-Za-z0-9_*.-]{6})[A-Za-z0-9_*.-]*/\1[redacted]/g; s/(
 # v1.1.3: pages are merged through temp files, never passed as a jq argument. A page larger than the kernel's
 # per-argument limit (128 KiB; 15 open PRs with long bodies on 11 Nov) made `jq --argjson` fail with
 # "Argument list too long", the list came back empty, and no PR was reviewed (DEVOS-113).
-gh_all() {
-  local path="$1" key="$2" page=1 n acc chunk
+cap() {  # <var> <cmd...> -> var = cmd's stdout when cmd exits 0; otherwise var = "" and cap returns cmd's status
+  # a1-1a pre-review 1: never `unset` the caller's variable (that would drop its `local` and write a global); the
+  # caller declares it local, and a non-zero return always means "no value".
+  local __o __rc=0
+  __o="$("${@:2}")" || __rc=$?
+  if (( __rc != 0 )); then printf -v "$1" '%s' ""; return "$__rc"; fi
+  printf -v "$1" '%s' "$__o"
+}
+strict_json() {  # <file> -> 0 only when the bytes are one I-JSON value (RFC 8259 and RFC 7493), rule 47
+  # PR333-r3-1: jq's parser is lenient (it reads 01 as 1, nan as null, keeps the last of two members with one name and
+  # turns bad UTF-8 into U+FFFD), so jq never decides whether an answer is JSON. Python's json module, with its
+  # lenient extensions turned off, is the validator; jq reads the page only after it passes.
+  python3 -I -c "$STRICT_JSON_PY" "$1" 2>/dev/null
+}
+gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR331-r1-1): the answer must be complete:
+  # each page carries the same numeric total_count, the joined list has exactly that many entries, and a list that
+  # would need more than 30 pages is a failed read, never a silently cut-short one. A list that reaches its total on a
+  # full page ends there (PR331-r2-1: exactly 3,000 entries is complete within the limit).
+  local path="$1" key="$2" strict="${3:-}" page=1 n acc chunk total="" t
   acc="$(mktemp "$TMP/all.XXXXXX")"; chunk="$(mktemp "$TMP/page.XXXXXX")"
   printf '[]' > "$acc"
   while :; do
     gh_api GET "${path}&per_page=100&page=${page}" > "$chunk" || { rm -f "$acc" "$chunk"; return 1; }
+    if [[ -n "$strict" ]]; then
+      # Rule 47 (Codex PR333-r1 to r3): a strict page is checked as bytes before jq reads it as values: one I-JSON
+      # value (valid UTF-8, RFC 8259 grammar, no repeated member name, no lone surrogate), or the list is unreadable.
+      strict_json "$chunk" || { log "not strict JSON (rule 47): GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+      # Rule 45 (see RUN_DEF): total_count's jq 1.7 text is plain digits, so its value is exactly that integer (no sign,
+      # point or exponent); any other text, such as 1.000, is not an answer GitHub gives, so the list is unreadable.
+      t="$(jq -e '.total_count | select(type == "number" and (tostring | test("^(0|[1-9][0-9]{0,15})$")))' "$chunk" 2>/dev/null)" && [[ "$t" =~ ^(0|[1-9][0-9]{0,15})$ ]] \
+        && [[ -z "$total" || "$t" == "$total" ]] || { log "no consistent total_count: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+      total="$t"
+      # Codex PR331-r3-1: the 30-page limit is a bound on the answer, not on the loop: a total over 3,000 is refused
+      # before any join, and below a page is never longer than the 100 entries asked for.
+      (( total <= 3000 )) || { log "list longer than 30 pages: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+    fi
     if [[ -n "$key" ]]; then jq -c ".${key}" "$chunk" > "$chunk.k" && mv "$chunk.k" "$chunk" || { rm -f "$acc" "$chunk"; return 1; }; fi
+    # Rule 20 (Codex PR314-r5-1): a read is a success only when its shape is proved. A 2xx page whose list (or whose
+    # field) is missing, null or not an array is a failed read, never an empty list ([] + null is []).
+    jq -e -s 'length == 1 and (.[0] | type == "array")' "$chunk" >/dev/null 2>&1 || { log "not a list: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
     jq -c -s '.[0] + .[1]' "$acc" "$chunk" > "$acc.n" && mv "$acc.n" "$acc" || { rm -f "$acc" "$chunk"; return 1; }
     n="$(jq 'length' "$chunk")"
-    if (( n < 100 )) || (( page >= 30 )); then break; fi
+    if [[ -n "$strict" ]] && (( n > 100 )); then log "page longer than 100 entries: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; fi
+    if (( n < 100 )); then break; fi
+    # Codex PR331-r2-1: in strict mode the list ends when it holds total_count entries, so a complete list of exactly
+    # 30 full pages (3,000 entries) is read whole; only a list still short of its total after page 30 is refused.
+    if [[ -n "$strict" ]] && (( $(jq 'length' "$acc") >= total )); then break; fi
+    if (( page >= 30 )); then
+      [[ -z "$strict" ]] || { log "list longer than 30 pages: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+      break
+    fi
     page=$((page + 1))
   done
+  if [[ -n "$strict" ]]; then
+    n="$(jq 'length' "$acc")" && [[ "$n" == "$total" ]] || { log "list length is not its total_count: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+  fi
   cat "$acc"; rm -f "$acc" "$chunk"
 }
 
 FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, never by workflow name
+# Rule 41 (design note after Codex PR330-r3): one definition of a complete workflow-run answer. Part A uses it for the
+# run list in ci_green; part B (#330 split) also uses it for the single-run read in rerun_cigate. Every field a decision uses is present, key
+# included, in its documented form: an integer id, a status from GitHub's list and, once completed, one of its
+# conclusions (null before). ci_green also needs workflow_id and path to group and match runs; workflow_id is a positive
+# integer. Rule 42 (design note after Codex PR330-r5-1): the latest run of a workflow is the one with the highest id
+# (GitHub allocates run ids in increasing order, and a re-run keeps its id), so order comes from an integer the list
+# already proves, never from a formatted string. created_at is not read, so it is not checked. Rule 43 (design note
+# after Codex PR331-r4-1): a run answer is about the SHA asked for: every listed run's head_sha equals that SHA, so the
+# query filter is proved, never trusted. Identity is part of completeness: what a decision is about is checked like
+# what it reads. Rule 44 (design note after Codex PR331-r5): a number used as an identity is a safe integer
+# (1..2^53-1), so jq neither rounds it nor prints it in E notation; and an answer must be consistent with itself:
+# workflow_id and path name one workflow both ways (one path per workflow_id, one workflow_id per path), or the
+# list is unreadable.
+# Rule 45 (design note after Codex PR332-r1, restated after PR332-r3): a number the workflow-run reads use (a run id,
+# a workflow_id, the strict list's total_count) counts only when the decimal value GitHub sent is exactly the integer
+# used. jq 1.7 keeps a number's decimal value (not its bytes) and its text for it is plain digits exactly when that
+# value is an integer with no fraction or exponent left: 1e0, 1.0e1 and 0.1e1 are exactly 1, 10 and 1 and print so,
+# while 4503599627370496.1 prints its fraction. So the test is: jq's text is plain digits (no leading zero, at most 16)
+# and, for ids, the value is 1..2^53-1. Forms that are integers but print otherwise (1.000, 100E1, 1E+1) are refused;
+# that fails closed, and GitHub sends none of them. The bytes are never the test, and neither is a double check
+# (`. == floor` passes 4503599627370496.1). This needs a jq that keeps decimal values, which the watcher probes at start (PR332-r4-1).
+# (hb_newest's total_count is a DEVOS-280 follow-up.)
+RUN_DEF='def safe_id: type == "number" and (tostring | test("^[1-9][0-9]{0,15}$")) and . <= 9007199254740991;
+  def run_ok: type == "object" and (.id | safe_id)
+    and (.status | type) == "string"
+    and (.status | IN("requested", "queued", "pending", "waiting", "in_progress", "completed"))
+    and has("conclusion")
+    and ((.status == "completed" and (.conclusion | IN("success", "failure", "neutral", "cancelled", "skipped",
+            "timed_out", "action_required", "stale", "startup_failure")))
+         or (.status != "completed" and .conclusion == null));
+  def list_run_ok: run_ok and (.workflow_id | safe_id)
+    and (.path | type) == "string" and (.path | length) > 0 and (.path | test("[[:cntrl:]]") | not)
+    and .head_sha == $sha;'
 CG_WF=".github/workflows/ci-gate.yml"
 ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token lacks Actions: Read);
               # 4 reviewable: every red run is floor-guard or ci-gate with conclusion failure, floor-guard among them
   # All DevOS CI is GitHub Actions. Take the latest run of each workflow for this SHA (all pages); every one
   # must have completed with success/skipped/neutral, and there must be at least one.
   local runs
-  runs="$(gh_all "/repos/$REPO/actions/runs?head_sha=$1" workflow_runs)" || return 3
-  if jq -e '[group_by(.workflow_id)[] | max_by(.created_at)] as $latest
+  runs="$(gh_all "/repos/$REPO/actions/runs?head_sha=$1" workflow_runs strict)" || return 3   # PR331-r1-1: complete or nothing
+  # Rule 41 (Codex PR330-r3-2): the list decides only when every run in it is a complete answer (RUN_DEF). One run with
+  # a missing id, workflow_id, path, status or conclusion makes the whole list unreadable (3), so no
+  # grouping, match or "no failed ci-gate run" is ever drawn from a partial answer. PR331-r1-2: run ids are unique in
+  # the list; two snapshots of one run (pages read while it was re-run) make it ambiguous, so it is unreadable too.
+  jq -e --arg sha "$1" "$RUN_DEF"' all(.[]; list_run_ok) and (map(.id) | unique | length) == length
+      and ([.[] | [.workflow_id, .path]] | unique | (map(.[0]) | unique | length) == length and (map(.[1]) | unique | length) == length)' <<<"$runs" >/dev/null || { log "${1:0:7}: the workflow-run list is not a complete answer"; return 3; }
+  if jq -e '[group_by(.workflow_id)[] | max_by(.id)] as $latest
          | ($latest | length) > 0 and all($latest[]; .status == "completed"
            and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))' \
      <<<"$runs" >/dev/null; then return 0; fi
   # DEVOS-195: a head held only by the floor guard (and the ci-gate aggregator that reflects it) is reviewed, so
   # Codex can write FLOOR-GUARD KEEP lines. Any other red, or any unfinished run, still waits.
-  if jq -e --arg fg "$FG_WF" --arg cg "$CG_WF" '[group_by(.workflow_id)[] | max_by(.created_at)] as $latest
+  if jq -e --arg fg "$FG_WF" --arg cg "$CG_WF" '[group_by(.workflow_id)[] | max_by(.id)] as $latest
          | [$latest[] | select((.status == "completed"
              and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral")) | not)] as $red
          | all($red[]; .status == "completed" and .conclusion == "failure" and (.path == $fg or .path == $cg))
            and any($red[]; .path == $fg)' <<<"$runs" >/dev/null; then
     # The failed ci-gate run to re-run after a PASS with Keeps (none when ci-gate is not red).
-    jq -r --arg cg "$CG_WF" '[group_by(.workflow_id)[] | max_by(.created_at)][]
-         | select(.path == $cg and .conclusion == "failure") | .id' <<<"$runs" | head -n1 > "$TMP/cigate.$1"
+    # Rule 34 (PR324-r4 sweep): ci_green runs under `set +e`, so the id is taken by cap (jq's own first(), no pipe) and
+    # its write is checked; a failure is an unreadable head (3), never a head with no ci-gate run to re-run.
+    # Rule 41 (Codex PR330-r3-2): no `// empty`. "No failed ci-gate run" is an empty match list, and a matched run
+    # without an integer id is an error (3), so a partial answer can never read as "none". Rule 44 (pre-review of
+    # a1-1a-i-A2): `+ 0` makes jq print the id in canonical form; jq 1.7 keeps a number's source text, so 100E1 or
+    # 1.000 would otherwise be recorded as written and build a wrong re-run path.
+    local cg
+    cap cg jq -r --arg cg "$CG_WF" '[[group_by(.workflow_id)[] | max_by(.id)][]
+         | select(.path == $cg and .conclusion == "failure")]
+         | if length == 0 then "" elif (.[0].id | type) == "number" and (.[0].id | . == floor and . > 0)
+           then (.[0].id + 0 | tostring) else error("ci-gate run without an id") end' <<<"$runs" || return 3
+    printf '%s' "$cg" > "$TMP/cigate.$1" || return 3
     return 4
   fi
   return 1
@@ -158,9 +399,29 @@ rerun_cigate() {  # sha
   grep -q 'FLOOR-GUARD KEEP ' <<<"$(jq -r .summary "$VDIR/$sha.json")" || return 0
   id="$(cat "$STATE/$sha.fgred")"
   [[ "$id" =~ ^[0-9]{1,20}$ ]] || { log "${sha:0:7}: no ci-gate run to re-run"; [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun"; return 0; }
-  # Pre-review L1: a run that is no longer failed (re-run by hand, or in progress) is never POSTed again.
-  local conc
-  conc="$(gh_api GET "/repos/$REPO/actions/runs/$id" | jq -r '"\(.status) \(.conclusion)"')" || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
+  # Pre-review L1: a run that is no longer failed (re-run by hand and green, say) is never POSTed again; a run still in
+  # progress is read again each tick and decided only once it has finished (rule 41 below).
+  # a1-1a-i-B1 (DEVOS-280; the rerun_cigate half of rules 41, 43, 45 and 47): the single-run answer is a proof only
+  # when it is read whole. It is kept as bytes in a file (never a shell variable or a pipe), accepted by the strict-JSON
+  # validator (rule 47), and only then read by jq from that file. It must be one complete run by RUN_DEF, the same
+  # definition ci_green uses (rule 41: a documented status and, once completed, a documented conclusion, key present),
+  # and it must be the run asked for (rule 43), compared as jq's canonical integer text (rule 45: safe_id refuses 777.0).
+  # Any other answer is read again next tick: never POSTed, never marked done.
+  local rj conc
+  rj="$(mktemp "$TMP/run.XXXXXX")" || { log "${sha:0:7}: cannot make a place for ci-gate run $id; retry next tick"; return 0; }
+  gh_api GET "/repos/$REPO/actions/runs/$id" > "$rj" || { rm -f "$rj"; log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
+  strict_json "$rj" || { rm -f "$rj"; log "${sha:0:7}: ci-gate run $id is not strict JSON (rule 47); retry next tick"; return 0; }
+  cap conc jq -r -s --arg id "$id" "$RUN_DEF"' if length == 1 and (.[0] | run_ok) and (.[0].id | tostring) == $id
+      then .[0] | "\(.status) \(.conclusion)" else "bad" end' "$rj" \
+    || { rm -f "$rj"; log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
+  rm -f "$rj"
+  [[ "$conc" != bad ]] || { log "${sha:0:7}: ci-gate run $id is not a complete answer (status, conclusion, id); retry next tick"; return 0; }
+  # Rule 41 (Codex PR330-r4-1): only a final answer is a conclusion. A run that is not completed proves neither "failed"
+  # nor "not failed", so it is read again next tick and never marked done.
+  if [[ "$conc" != completed\ * ]]; then
+    log "${sha:0:7}: ci-gate run $id is '$conc' (not finished); read again next tick"
+    return 0
+  fi
   if [[ "$conc" != "completed failure" ]]; then
     log "${sha:0:7}: ci-gate run $id is '$conc', not failed; no re-run needed"
     [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun"
@@ -305,7 +566,7 @@ for i in $(seq 0 $((count - 1))); do
     continue
   fi
   set +e; ci_green "$sha"; ci=$?; set -e
-  if [[ $ci -eq 3 ]]; then log "PR #$pr ${sha:0:7}: cannot read workflow runs - the token needs 'Actions: Read'"; unreadable=$((unreadable + 1)); continue; fi
+  if [[ $ci -eq 3 ]]; then log "PR #$pr ${sha:0:7}: cannot read workflow runs - the token needs 'Actions: Read' (or the answer was incomplete; see the line above)"; unreadable=$((unreadable + 1)); continue; fi
   # Pre-review L1: a head that is green (or red for another reason) carries no stale floor-guard marker.
   if [[ $ci -ne 4 && $ci -ne 3 && $DRY -eq 0 ]]; then rm -f "$STATE/$sha.fgred"; fi
   if [[ $ci -eq 4 ]]; then
@@ -345,7 +606,7 @@ review_one() {  # pr sha contract
   set_status "$sha" pending "Codex review $label running" || true
   local started=$SECONDS elapsed
   set +e
-  "$RUNNER" main "$sha" "$contract" "$label" > "$TMP/run.log" 2>&1; rc=$?
+  "$RUNNER" main "$sha" "$contract" "$label" > "$TMP/run.log" 2>&1 8>&-; rc=$?
   set -e
   elapsed=$(( SECONDS - started ))
   redact < "$TMP/run.log" > "$TMP/run.safe"
@@ -431,24 +692,85 @@ for f in "$STATE"/*.retry_at; do
   else log "${sha:0:7}: could not close the pending retry; will try again"; fi
 done
 
-# Heartbeat (v1.2.0): at most one per HEARTBEAT_SECONDS; a failure is logged and retried on the next tick.
+# Heartbeat, rule 23 (a0b-3) with rule 24 (a0b-4, DEVOS-283): stateless, on GitHub's clock. No heartbeat file is read or written
+# (heartbeat.state and v1.6.0's heartbeat.last are ignored). Each tick reads main's combined status with a read whose
+# shape is proved (rule 20) and GitHub's time from that answer's Date header, as curl read it (rule 24 a). The heartbeat is due when main has no
+# codex-review-watch status, or the newest one's created_at is at least HEARTBEAT_SECONDS (at least 600) older than
+# GitHub's time. Due -> one POST, whatever its answer; the next tick decides again from GitHub alone. A failed or
+# unprovable read posts nothing. --dry-run reads nothing and writes nothing (AT17).
+HB_DESC_RE='^alive at [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z, [0-9]+ open PRs, [0-9]+ waiting for green CI(, [0-9]+ CI unreadable [(]token[)])?$'
+HB_ISO_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+hb_main() {  # -> HB_MAIN = the head of main; the answer must be exactly one JSON object with a 40-hex sha (rule 20)
+  # PR320-r1-1 applied here too: the sha is checked inside jq (exactly 40 characters), since $(...) strips a final newline.
+  HB_MAIN="$(gh_api GET "/repos/$REPO/commits/main" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].sha | type) == "string"
+      and (.[0].sha | length) == 40 and (.[0].sha | test("^[0-9a-f]+$")) then .[0].sha else empty end')" || { log "heartbeat: cannot read main"; return 1; }
+  [[ "$HB_MAIN" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
+}
+hb_gh_now() {  # -> HB_NOW = epoch seconds from the Date header of GitHub's last answer, as curl parsed it (rule 24 a)
+  local d
+  # Rule 24 (a): curl owns the header framing. %{header_json} holds only the final answer's headers (no earlier block,
+  # no trailer), folded lines already joined, and each name's values as one array, so no awk parser here (Codex
+  # PR320-r3-1 and r4-1 cannot arise). The answer must be one JSON object whose "date" holds exactly one string with
+  # no control character; anything else gives no time.
+  d="$(jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].date | type) == "array" and (.[0].date | length) == 1
+        and (.[0].date[0] | type) == "string" and (.[0].date[0] | test("[[:cntrl:]]") | not) then .[0].date[0] else empty end' \
+        "$TMP/resp.hdr.json" 2>/dev/null)" || return 1
+  [[ -s "$TMP/resp.hdr.json" ]] || log "heartbeat: curl gave no header JSON (curl 7.83 or later is needed)"
+  [[ "$d" =~ ^(Mon|Tue|Wed|Thu|Fri|Sat|Sun),\ [0-9]{2}\ (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\ [0-9]{4}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ GMT$ ]] || return 1
+  HB_NOW="$(date -u -d "$d" +%s 2>/dev/null)" && [[ "$HB_NOW" =~ ^[1-9][0-9]{8,10}$ ]] || return 1
+  # Codex PR320-r2-1: a parsed time counts only when it formats back to exactly the text read (a wrong weekday, a
+  # 31 Feb or a 24:00 parses, but does not round-trip). The same rule is applied to created_at in hb_newest.
+  [[ "$(LC_ALL=C date -u -d "@$HB_NOW" '+%a, %d %b %Y %H:%M:%S GMT')" == "$d" ]]
+}
+hb_newest() {  # -> HB_LAST = created_at (epoch) of main's newest codex-review-watch status, or "none"; HB_NOW; 3 = failed read
+  local got=""
+  HB_LAST=""; HB_NOW=""
+  # Rule 20: the combined status holds the newest status of each context, so no number of other statuses can hide
+  # ours. Rule 25 (a0b-4, Codex PR321-r1-1): ONE read, one answer. GET .../status?per_page=100 must be exactly one
+  # JSON object whose total_count is a number from 0 to 100 and whose statuses array holds exactly total_count
+  # entries. The count and the list then come from the same answer, so no second page or earlier read can contradict
+  # it. Above 100 contexts the list needs a second page and is unprovable: nothing is posted. Every entry must be an
+  # object with a string context, one per context (contexts compared after ascii_downcase, as GitHub does: rule 24 b,
+  # Codex PR320-r5-1), and ours with a one-line description of HB_DESC_RE's shape and a created_at in ISO form:
+  # exactly 20 characters and no control character, because jq's $ also matches before a final newline and $(...)
+  # strips it (Codex PR320-r1-1).
+  got="$(gh_api GET "/repos/$REPO/commits/$HB_MAIN/status?per_page=100" \
+    | jq -r -s --arg re "$HB_DESC_RE" --arg iso "$HB_ISO_RE" 'if length != 1 or (.[0] | type) != "object"
+          or (.[0].total_count | type) != "number" or (.[0].statuses | type) != "array" then "bad"
+        elif .[0].total_count > 100 then "cap"
+        elif (.[0].statuses | length) != .[0].total_count then "short"
+        else .[0].statuses | if (all(.[]; type == "object" and (.context | type) == "string"
+              and (if (.context | ascii_downcase) == "codex-review-watch" then ((.description | type) == "string" and (.description | test($re))
+                     and (.description | test("[[:cntrl:]]") | not) and (.created_at | type) == "string" and (.created_at | length) == 20
+                     and (.created_at | test("[[:cntrl:]]") | not) and (.created_at | test($iso)))
+                   else true end))
+              and ((map(.context | ascii_downcase) | unique | length) == length) | not) then "bad"
+        else ([.[] | select((.context | ascii_downcase) == "codex-review-watch") | .created_at] | first // "none") end end')" || return 3
+  # The Date header of that same answer: GitHub's time when the list was taken.
+  hb_gh_now || { log "heartbeat: GitHub's answer has no usable Date header"; return 3; }
+  if [[ "$got" == none ]]; then HB_LAST=none; return 0; fi
+  [[ "$got" =~ $HB_ISO_RE ]] || return 3
+  HB_LAST="$(date -u -d "$got" +%s 2>/dev/null)" && [[ "$HB_LAST" =~ ^[1-9][0-9]{8,10}$ ]] || return 3
+  [[ "$(date -u -d "@$HB_LAST" +%Y-%m-%dT%H:%M:%SZ)" == "$got" ]] || return 3   # PR320-r2-1: it must round-trip
+}
 heartbeat() {
-  local every="${HEARTBEAT_SECONDS:-3600}" now last main
-  [[ "$every" =~ ^(0|[1-9][0-9]*)$ ]] || every=3600
-  now="$(date -u +%s)"
-  last="$(cat "$STATE/heartbeat.last" 2>/dev/null || echo 0)"
-  [[ "$last" =~ ^(0|[1-9][0-9]*)$ ]] || last=0
-  (( last <= now )) || last=0   # a clock step back or a bad value never silences the heartbeat
-  (( now - last >= every )) || return 0
-  if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat"; return 0; fi
-  main="$(gh_api GET "/repos/$REPO/commits/main" | jq -r '.sha // empty')" || { log "heartbeat: cannot read main"; return 1; }
-  [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
-  local d; d="alive at $(date -u +%FT%TZ), $count open PRs, $waiting waiting for green CI"
+  local every="${HEARTBEAT_SECONDS:-3600}" d prc=0
+  [[ "$every" =~ ^[0-9]{1,7}$ ]] || every=3600   # pre-review 1: a number below 600 (0, 0600) counts as 600
+  every=$((10#$every)); (( every >= 600 )) || every=600
+  if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat if due (dry run: main is not read)"; return 0; fi
+  hb_main || return 1
+  hb_newest || { log "heartbeat: cannot read main's heartbeat statuses; not posting"; return 1; }
+  if [[ "$HB_LAST" != none ]] && (( HB_NOW - HB_LAST < every )); then return 0; fi
+  # Codex PR321-r2-1: the published time is GitHub's (HB_NOW, from the same read), never the local clock, so a
+  # stepped local clock cannot make a fresh heartbeat claim to be old or from the future.
+  d="alive at $(date -u -d "@$HB_NOW" +%FT%TZ), $count open PRs, $waiting waiting for green CI"
   (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
-  jq -n --arg d "$d" \
-    '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
-  gh_api POST "/repos/$REPO/statuses/$main" "$TMP/heartbeat.json" >/dev/null || { log "heartbeat: post failed; will retry"; return 1; }
-  echo "$now" > "$STATE/heartbeat.last" || { log "heartbeat: cannot write state"; return 1; }
-  log "heartbeat posted on main ${main:0:7}"
+  [[ "$d" =~ $HB_DESC_RE ]] || { log "heartbeat: description has an unexpected shape; not posting"; return 1; }
+  jq -n --arg d "$d" '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
+  # Rule 23's bound: the POST's time limit is at most 60 s, so no POST of ours is still open when the next tick reads.
+  local GH_TIMEOUT=$(( GH_TIMEOUT < 60 ? GH_TIMEOUT : 60 ))
+  gh_api POST "/repos/$REPO/statuses/$HB_MAIN" "$TMP/heartbeat.json" >/dev/null || prc=$?
+  if (( prc != 0 )); then log "heartbeat: post failed; the next tick reads main and posts again if none landed"; return 1; fi
+  log "heartbeat posted on main ${HB_MAIN:0:7}"
 }
 heartbeat || true
