@@ -200,6 +200,14 @@ redact() { sed -E 's/(sk-[A-Za-z0-9_*.-]{6})[A-Za-z0-9_*.-]*/\1[redacted]/g; s/(
 # v1.1.3: pages are merged through temp files, never passed as a jq argument. A page larger than the kernel's
 # per-argument limit (128 KiB; 15 open PRs with long bodies on 11 Nov) made `jq --argjson` fail with
 # "Argument list too long", the list came back empty, and no PR was reviewed (DEVOS-113).
+cap() {  # <var> <cmd...> -> var = cmd's stdout when cmd exits 0; otherwise var = "" and cap returns cmd's status
+  # a1-1a pre-review 1: never `unset` the caller's variable (that would drop its `local` and write a global); the
+  # caller declares it local, and a non-zero return always means "no value".
+  local __o __rc=0
+  __o="$("${@:2}")" || __rc=$?
+  if (( __rc != 0 )); then printf -v "$1" '%s' ""; return "$__rc"; fi
+  printf -v "$1" '%s' "$__o"
+}
 gh_all() {
   local path="$1" key="$2" page=1 n acc chunk
   acc="$(mktemp "$TMP/all.XXXXXX")"; chunk="$(mktemp "$TMP/page.XXXXXX")"
@@ -219,6 +227,22 @@ gh_all() {
 }
 
 FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, never by workflow name
+# Rule 41 (design note after Codex PR330-r3): one definition of a complete workflow-run answer, used by every read of
+# a run (the list in ci_green and the single run in rerun_cigate). Every field a decision uses is present, key
+# included, in its documented form: an integer id, a status from GitHub's list and, once completed, one of its
+# conclusions (null before). ci_green also needs workflow_id and path to group and match runs; workflow_id is a positive
+# integer. Rule 42 (design note after Codex PR330-r5-1): the latest run of a workflow is the one with the highest id
+# (GitHub allocates run ids in increasing order, and a re-run keeps its id), so order comes from an integer the list
+# already proves, never from a formatted string. created_at is not read, so it is not checked.
+RUN_DEF='def run_ok: type == "object" and (.id | type) == "number" and (.id | . == floor and . > 0)
+    and (.status | type) == "string"
+    and (.status | IN("requested", "queued", "pending", "waiting", "in_progress", "completed"))
+    and has("conclusion")
+    and ((.status == "completed" and (.conclusion | IN("success", "failure", "neutral", "cancelled", "skipped",
+            "timed_out", "action_required", "stale", "startup_failure")))
+         or (.status != "completed" and .conclusion == null));
+  def list_run_ok: run_ok and (.workflow_id | type) == "number" and (.workflow_id | . == floor and . > 0)
+    and (.path | type) == "string" and (.path | length) > 0 and (.path | test("[[:cntrl:]]") | not);'
 CG_WF=".github/workflows/ci-gate.yml"
 ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token lacks Actions: Read);
               # 4 reviewable: every red run is floor-guard or ci-gate with conclusion failure, floor-guard among them
@@ -226,20 +250,32 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
   # must have completed with success/skipped/neutral, and there must be at least one.
   local runs
   runs="$(gh_all "/repos/$REPO/actions/runs?head_sha=$1" workflow_runs)" || return 3
-  if jq -e '[group_by(.workflow_id)[] | max_by(.created_at)] as $latest
+  # Rule 41 (Codex PR330-r3-2): the list decides only when every run in it is a complete answer (RUN_DEF). One run with
+  # a missing id, workflow_id, path, status or conclusion makes the whole list unreadable (3), so no
+  # grouping, match or "no failed ci-gate run" is ever drawn from a partial answer.
+  jq -e "$RUN_DEF"' all(.[]; list_run_ok)' <<<"$runs" >/dev/null || { log "${1:0:7}: the workflow-run list is not a complete answer"; return 3; }
+  if jq -e '[group_by(.workflow_id)[] | max_by(.id)] as $latest
          | ($latest | length) > 0 and all($latest[]; .status == "completed"
            and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))' \
      <<<"$runs" >/dev/null; then return 0; fi
   # DEVOS-195: a head held only by the floor guard (and the ci-gate aggregator that reflects it) is reviewed, so
   # Codex can write FLOOR-GUARD KEEP lines. Any other red, or any unfinished run, still waits.
-  if jq -e --arg fg "$FG_WF" --arg cg "$CG_WF" '[group_by(.workflow_id)[] | max_by(.created_at)] as $latest
+  if jq -e --arg fg "$FG_WF" --arg cg "$CG_WF" '[group_by(.workflow_id)[] | max_by(.id)] as $latest
          | [$latest[] | select((.status == "completed"
              and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral")) | not)] as $red
          | all($red[]; .status == "completed" and .conclusion == "failure" and (.path == $fg or .path == $cg))
            and any($red[]; .path == $fg)' <<<"$runs" >/dev/null; then
     # The failed ci-gate run to re-run after a PASS with Keeps (none when ci-gate is not red).
-    jq -r --arg cg "$CG_WF" '[group_by(.workflow_id)[] | max_by(.created_at)][]
-         | select(.path == $cg and .conclusion == "failure") | .id' <<<"$runs" | head -n1 > "$TMP/cigate.$1"
+    # Rule 34 (PR324-r4 sweep): ci_green runs under `set +e`, so the id is taken by cap (jq's own first(), no pipe) and
+    # its write is checked; a failure is an unreadable head (3), never a head with no ci-gate run to re-run.
+    # Rule 41 (Codex PR330-r3-2): no `// empty`. "No failed ci-gate run" is an empty match list, and a matched run
+    # without an integer id is an error (3), so a partial answer can never read as "none".
+    local cg
+    cap cg jq -r --arg cg "$CG_WF" '[[group_by(.workflow_id)[] | max_by(.id)][]
+         | select(.path == $cg and .conclusion == "failure")]
+         | if length == 0 then "" elif (.[0].id | type) == "number" and (.[0].id | . == floor and . > 0)
+           then (.[0].id | tostring) else error("ci-gate run without an id") end' <<<"$runs" || return 3
+    printf '%s' "$cg" > "$TMP/cigate.$1" || return 3
     return 4
   fi
   return 1

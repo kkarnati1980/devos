@@ -38,11 +38,11 @@ before(async () => {
       if (p === "/repos/kkarnati1980/devos/commits/main" && M.hangMain) return; // never answers
       if (p === "/repos/kkarnati1980/devos/commits/main") return M.failMain ? send(502, {}) : send(200, { sha: M.mainSha ?? MAIN });
       if (p === "/repos/kkarnati1980/devos/actions/runs") {
-        if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { workflow_runs: [{ workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
+        if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { workflow_runs: [{ id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
         if (M.runs) return send(200, { workflow_runs: M.runs });
         return send(200, { workflow_runs: [M.green
-          ? { workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }
-          : { workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "in_progress", conclusion: null }] });
+          ? { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }
+          : { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", created_at: "2026-11-11T00:00:00Z", status: "in_progress", conclusion: null }] });
       }
       const rr = p.match(/^\/repos\/kkarnati1980\/devos\/actions\/runs\/(\d+)\/rerun$/);
       const rf = p.match(/^\/repos\/kkarnati1980\/devos\/actions\/runs\/(\d+)\/rerun-failed-jobs$/);
@@ -1026,4 +1026,51 @@ test("AT17 (PR310-r1-2): a first --dry-run on a fresh, unseeded state dir create
       assert.equal(M.statuses.length, 0);
     } finally { fs.rmSync(t.d, { recursive: true, force: true }); }
   }
+});
+
+test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only when complete; the latest run of a workflow is its highest id", async () => {
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const runner = path.join(dir, "runner-a.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const CI = ".github/workflows/ci.yml", FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  const ok = { id: 602, workflow_id: 9, path: CI, created_at: "2026-11-14T00:00:01Z", status: "completed", conclusion: "success" };
+  const scrub = (s) => { fs.mkdirSync(W(), { recursive: true }); for (const f of fs.readdirSync(W())) if (f.startsWith(`${s}.`)) fs.rmSync(path.join(W(), f), { recursive: true, force: true }); fs.rmSync(path.join(dir, "verdicts", `${s}.json`), { force: true }); };
+  const pr = (n, s) => [{ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  // (1) Rule 41: one incomplete run makes the list unreadable: nothing is reviewed.
+  const forms = [{ id: null }, { id: 1.5 }, { workflow_id: 2.5 }, { workflow_id: 0 }, { path: undefined }, { path: `${CI}\u0001` },
+    { status: "done" }, { conclusion: undefined }, { status: "completed", conclusion: "" }, { status: "in_progress", conclusion: "success" }];
+  for (const [i, bad] of forms.entries()) {
+    reset();
+    const s = `a1e${i}`.repeat(10); scrub(s);
+    const run = { ...ok, ...bad }; for (const k of Object.keys(run)) if (run[k] === undefined) delete run[k];
+    M.runs = [run]; M.prs = pr(400 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /the workflow-run list is not a complete answer/, `${JSON.stringify(bad)}: ${r.out}`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `${JSON.stringify(bad)}: not reviewed`);
+  }
+  // (2) Rule 42 a: an older success whose created_at is impossible or sorts later never hides the newer failed run.
+  for (const [i, ca] of ["2026-99-99T00:00:00Z", "9999-12-31T23:59:59Z", "zzz", null].entries()) {
+    reset();
+    const s = `a2e${i}`.repeat(10); scrub(s);
+    M.runs = [{ ...ok, conclusion: "failure" }, { ...ok, id: 601, created_at: ca }]; M.prs = pr(420 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.doesNotMatch(r.out, /not a complete answer/, `created_at ${ca} is not read`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `created_at ${ca}: not reviewed: ${r.out}`);
+    M.runs[0].conclusion = "success";
+    await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), true, `created_at ${ca}: reviewed once green`);
+  }
+  // (3) Rule 41: floor guard and ci-gate red: the failed ci-gate run's id is recorded; with no ci-gate run the record is none.
+  reset();
+  const s3 = "a3e0".repeat(10); scrub(s3);
+  M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }, { ...ok, id: 777, workflow_id: 3, path: CG, conclusion: "failure" }];
+  M.prs = pr(430, s3);
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(fs.readFileSync(path.join(W(), `${s3}.fgred`), "utf8").trim(), "777");
+  // and the jq source of ci_green carries no `//` default
+  const src = fs.readFileSync(WATCH, "utf8");
+  const cg = src.slice(src.indexOf("ci_green() {"), src.indexOf("\n}\n", src.indexOf("ci_green() {")))
+    .split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  assert.doesNotMatch(cg, /\/\/ (empty|")/, "ci_green has no jq default");
+  assert.doesNotMatch(cg, /max_by\(\.created_at\)/, "order is by id");
 });
