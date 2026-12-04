@@ -307,13 +307,13 @@ gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR3
     # field) is missing, null or not an array is a failed read, never an empty list ([] + null is []).
     jq -e -s 'length == 1 and (.[0] | type == "array")' "$chunk" >/dev/null 2>&1 || { log "not a list: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
     jq -c -s '.[0] + .[1]' "$acc" "$chunk" > "$acc.n" && mv "$acc.n" "$acc" || { rm -f "$acc" "$chunk"; return 1; }
-    cap n jq 'length' "$chunk" && [[ "$n" =~ ^[0-9]+$ ]] || { rm -f "$acc" "$chunk"; return 1; }
+    cap n jq 'length' "$chunk" && [[ "$n" =~ ^[0-9]+$ ]] || { log "cannot count a page: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
     if [[ -n "$strict" ]] && (( n > 100 )); then log "page longer than 100 entries: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; fi
     if (( n < 100 )); then break; fi
     # Codex PR331-r2-1: in strict mode the list ends when it holds total_count entries, so a complete list of exactly
     # 30 full pages (3,000 entries) is read whole; only a list still short of its total after page 30 is refused.
     if [[ -n "$strict" ]]; then
-      cap n jq 'length' "$acc" && [[ "$n" =~ ^[0-9]+$ ]] || { rm -f "$acc" "$chunk"; return 1; }
+      cap n jq 'length' "$acc" && [[ "$n" =~ ^[0-9]+$ ]] || { log "cannot count the list: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
       if (( n >= total )); then break; fi
     fi
     if (( page >= 30 )); then
