@@ -599,10 +599,15 @@ read_state() {  # sha -> REC_ST, REC_DESC from <sha>.state; non-zero = no comple
   REC_ST="${rec%% *}"; REC_DESC="${rec#* }"
 }
 rec_pr() {  # sha -> REC_PR = the PR recorded in <sha>.pr; 0 recorded, 1 none recorded, 2 unreadable or malformed (rule 49 a)
-  local sha="$1"
+  local sha="$1" snap="$TMP/pr-read.$1" v
   REC_PR=""
   [[ -e "$STATE/$sha.pr" ]] || return 1
-  cap REC_PR cat -- "$STATE/$sha.pr" && [[ "$REC_PR" =~ ^[1-9][0-9]{0,9}$ ]] || { REC_PR=""; return 2; }
+  # Codex PR335-r2-1: checked whole, as rule 49 (b) checks the status record. One copy is read, and it must be byte for
+  # byte the number plus one newline, so `401` followed by blank lines or a NUL byte is a damaged record (2).
+  cat -- "$STATE/$sha.pr" > "$snap" || return 2
+  cap v cat -- "$snap" && [[ "$v" =~ ^[1-9][0-9]{0,9}$ ]] || return 2
+  printf '%s\n' "$v" > "$snap.line" && cmp -s -- "$snap" "$snap.line" || return 2
+  REC_PR="$v"
 }
 
 publish() {  # pr sha -> 0 when comment and final status are both posted (retried on later ticks otherwise)
