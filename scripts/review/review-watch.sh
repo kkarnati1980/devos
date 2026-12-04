@@ -5,6 +5,10 @@
 #   heartbeat file is read or written. The heartbeat POST's time limit is at most 60 s.
 # a0b-4 (DEVOS-283, rule 24): curl parses GitHub's headers (%{header_json}, curl 7.83+); status contexts are
 #   compared case-insensitively, as GitHub does.
+# a1-1a-i (DEVOS-280, part a1 of DEVOS-276, rules 32-36): hardening only, no App-mode code. Every value used as proof
+#   is taken by cap with its status checked; every function called under ||, && or if checks each read and write itself;
+#   ci-gate alone decides a FLOOR-GUARD KEEP (rule 40 a: the watcher only starts its re-run); the drain reaches every
+#   stored verdict; a proof is a complete read (rule 40 b).
 # v1.7.0 (DEVOS-282, part a0 of DEVOS-276, GI-3c, rules 11, 15-17): tick hardening. Before anything is made,
 #   chmodded, opened or locked, the temp base and the state dir must be places no other uid can rearrange; a missing
 #   state dir is made with mkdir and then checked like an existing one. A non-regular lock is moved aside (never
@@ -83,6 +87,20 @@ REVIEW_RETRY_BASE="${REVIEW_RETRY_BASE:-600}"; [[ "$REVIEW_RETRY_BASE" =~ ^[1-9]
 REVIEW_RETRY_FAST="${REVIEW_RETRY_FAST:-120}"; [[ "$REVIEW_RETRY_FAST" =~ ^[0-9]{1,4}$ ]] || REVIEW_RETRY_FAST=120
 REVIEW_RETRY_CAP="${REVIEW_RETRY_CAP:-3600}";  [[ "$REVIEW_RETRY_CAP" =~ ^[1-9][0-9]{0,5}$ ]] || REVIEW_RETRY_CAP=3600
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
+# Rule 32 (design note after Codex PR323-r5-1; part a1-1a of DEVOS-280): no command substitution is ever compared or
+# tested inside [[ ]], (( )) or a case word, because that discards the command's exit status. A value used as proof is
+# first taken by cap (or a plain assignment followed by `|| ...`), whose status is checked, and only then compared.
+cap() {  # <var> <cmd...> -> var = cmd's stdout when cmd exits 0; otherwise var = "" and cap returns cmd's status
+  # a1-1a pre-review 1: never `unset` the caller's variable (that would drop its `local` and write a global); the
+  # caller declares it local, and a non-zero return always means "no value".
+  local __o __rc=0
+  __o="$("${@:2}")" || __rc=$?
+  if (( __rc != 0 )); then printf -v "$1" '%s' ""; return "$__rc"; fi
+  printf -v "$1" '%s' "$__o"
+}
+# The watcher's own uid and login, read once and checked (rule 32): every ownership test compares with MY_UID.
+cap MY_UID id -u && [[ "$MY_UID" =~ ^[0-9]+$ ]] || { log "cannot read the watcher's uid; no status posted this tick"; exit 1; }
+cap MY_USER id -un || MY_USER="uid $MY_UID"
 REVIEW_AUTHORS="${REVIEW_AUTHORS:-kkarnati1980}"   # space-separated GitHub logins whose PRs are reviewed
 trusted_pr() {  # one PR object on stdin -> 0 only when its head is in $REPO and its author is on REVIEW_AUTHORS
   jq -e --arg r "$REPO" --arg a " $REVIEW_AUTHORS " \
@@ -158,7 +176,7 @@ chain_safe() {  # <path> -> 0 only when no component of the path can be replaced
 chain_own() {  # <path> -> 0 when the entry itself (not followed) is owned by root or the watcher's uid
   local o
   o="$(stat -c %u -- "$1" 2>/dev/null)" || { CHAIN_WHY="cannot stat ${1:0:200}"; return 1; }
-  [[ "$o" == 0 || "$o" == "$(id -u)" ]] || { CHAIN_WHY="${1:0:200} is not owned by root or $(id -un)"; return 1; }
+  [[ "$o" =~ ^[0-9]+$ && ( "$o" == 0 || "$o" == "$MY_UID" ) ]] || { CHAIN_WHY="${1:0:200} is not owned by root or $MY_USER"; return 1; }
 }
 chain_dir() {  # <dir> -> 0 when it is a real directory with no group or other write bit, or sticky
   local m
@@ -229,7 +247,12 @@ fi
 
 TMP="$(mktemp -d -p "$TBASE")"; chmod 700 "$TMP"; trap 'rm -rf -- "$TMP"' EXIT   # rule 16: made only in a safe temp base
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
-( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVF" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
+# Rule 33 (a1-1a-i; Codex PR323-r3-1): the token is read by a plain assignment whose own status is checked (pipefail),
+# never inside an argument of another command, so a failed read stops the tick and can never reach the auth header. The
+# first match is taken by sed's own `q`, never by `| head -n1`, so no stage can be killed by SIGPIPE (Codex PR323-r1-1).
+GH_TOKEN_VAL="$(sed -n '/^GITHUB_REVIEW_TOKEN=/{s/^GITHUB_REVIEW_TOKEN=//p;q;}' "$ENVF" | tr -d '\r\n')" || die "cannot read $ENVF; no status posted this tick"
+( umask 077; printf 'Authorization: Bearer %s\n' "$GH_TOKEN_VAL" > "$TMP/auth" ) || die "cannot write the request header; no status posted this tick"
+unset GH_TOKEN_VAL
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error
   local method="$1" path="$2" body="${3:-}" code out
   # a0b-4 (rule 24 a): curl itself parses the final answer's headers (%{header_json}, curl 7.83+) and they are kept
@@ -237,11 +260,11 @@ gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an erro
   local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}\n%{header_json}' -X "$method" -H @"$TMP/auth"
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
-  : > "$TMP/resp.hdr.json"
+  : > "$TMP/resp.hdr.json" || { log "cannot reset the header file: $method $path"; return 1; }   # rule 34
   # Pre-review 1: the sentinel x must not hide curl's own exit (a cut-short 2xx body is exit 18), so it is kept.
   out="$(curl "${args[@]}" "$API$path"; c=$?; printf x; exit "$c")" || { log "curl failed: $method $path"; return 1; }
   out="${out%x}"; code="${out%%$'\n'*}"
-  [[ "$out" == *$'\n'* ]] && printf '%s' "${out#*$'\n'}" > "$TMP/resp.hdr.json"
+  if [[ "$out" == *$'\n'* ]]; then printf '%s' "${out#*$'\n'}" > "$TMP/resp.hdr.json" || { log "cannot store the answer's headers: $method $path"; return 1; }; fi
   [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; return 1; }
   cat "$TMP/resp"
 }
@@ -251,14 +274,6 @@ redact() { sed -E 's/(sk-[A-Za-z0-9_*.-]{6})[A-Za-z0-9_*.-]*/\1[redacted]/g; s/(
 # v1.1.3: pages are merged through temp files, never passed as a jq argument. A page larger than the kernel's
 # per-argument limit (128 KiB; 15 open PRs with long bodies on 11 Nov) made `jq --argjson` fail with
 # "Argument list too long", the list came back empty, and no PR was reviewed (DEVOS-113).
-cap() {  # <var> <cmd...> -> var = cmd's stdout when cmd exits 0; otherwise var = "" and cap returns cmd's status
-  # a1-1a pre-review 1: never `unset` the caller's variable (that would drop its `local` and write a global); the
-  # caller declares it local, and a non-zero return always means "no value".
-  local __o __rc=0
-  __o="$("${@:2}")" || __rc=$?
-  if (( __rc != 0 )); then printf -v "$1" '%s' ""; return "$__rc"; fi
-  printf -v "$1" '%s' "$__o"
-}
 strict_json() {  # <file> -> 0 only when the bytes are one I-JSON value (RFC 8259 and RFC 7493), rule 47
   # PR333-r3-1: jq's parser is lenient (it reads 01 as 1, nan as null, keeps the last of two members with one name and
   # turns bad UTF-8 into U+FFFD), so jq never decides whether an answer is JSON. Python's json module, with its
@@ -270,8 +285,9 @@ gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR3
   # would need more than 30 pages is a failed read, never a silently cut-short one. A list that reaches its total on a
   # full page ends there (PR331-r2-1: exactly 3,000 entries is complete within the limit).
   local path="$1" key="$2" strict="${3:-}" page=1 n acc chunk total="" t
-  acc="$(mktemp "$TMP/all.XXXXXX")"; chunk="$(mktemp "$TMP/page.XXXXXX")"
-  printf '[]' > "$acc"
+  # Rule 34 (Codex PR324-r3-1): gh_all runs in a conditional context (`|| die`), where errexit is off, so every step's
+  # status is checked here explicitly, and the result's status is cat's, never the cleanup's.
+  acc="$(mktemp "$TMP/all.XXXXXX")" && chunk="$(mktemp "$TMP/page.XXXXXX")" && printf '[]' > "$acc" || return 1
   while :; do
     gh_api GET "${path}&per_page=100&page=${page}" > "$chunk" || { rm -f "$acc" "$chunk"; return 1; }
     if [[ -n "$strict" ]]; then
@@ -292,12 +308,15 @@ gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR3
     # field) is missing, null or not an array is a failed read, never an empty list ([] + null is []).
     jq -e -s 'length == 1 and (.[0] | type == "array")' "$chunk" >/dev/null 2>&1 || { log "not a list: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
     jq -c -s '.[0] + .[1]' "$acc" "$chunk" > "$acc.n" && mv "$acc.n" "$acc" || { rm -f "$acc" "$chunk"; return 1; }
-    n="$(jq 'length' "$chunk")"
+    cap n jq 'length' "$chunk" && [[ "$n" =~ ^[0-9]+$ ]] || { rm -f "$acc" "$chunk"; return 1; }
     if [[ -n "$strict" ]] && (( n > 100 )); then log "page longer than 100 entries: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; fi
     if (( n < 100 )); then break; fi
     # Codex PR331-r2-1: in strict mode the list ends when it holds total_count entries, so a complete list of exactly
     # 30 full pages (3,000 entries) is read whole; only a list still short of its total after page 30 is refused.
-    if [[ -n "$strict" ]] && (( $(jq 'length' "$acc") >= total )); then break; fi
+    if [[ -n "$strict" ]]; then
+      cap n jq 'length' "$acc" && [[ "$n" =~ ^[0-9]+$ ]] || { rm -f "$acc" "$chunk"; return 1; }
+      if (( n >= total )); then break; fi
+    fi
     if (( page >= 30 )); then
       [[ -z "$strict" ]] || { log "list longer than 30 pages: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
       break
@@ -305,14 +324,15 @@ gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR3
     page=$((page + 1))
   done
   if [[ -n "$strict" ]]; then
-    n="$(jq 'length' "$acc")" && [[ "$n" == "$total" ]] || { log "list length is not its total_count: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+    cap n jq 'length' "$acc" && [[ "$n" == "$total" ]] || { log "list length is not its total_count: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
   fi
-  cat "$acc"; rm -f "$acc" "$chunk"
+  local rc=0; cat "$acc" || rc=$?
+  rm -f "$acc" "$chunk"; return "$rc"
 }
 
 FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, never by workflow name
-# Rule 41 (design note after Codex PR330-r3): one definition of a complete workflow-run answer. Part A uses it for the
-# run list in ci_green; part B (#330 split) also uses it for the single-run read in rerun_cigate. Every field a decision uses is present, key
+# Rule 41 (design note after Codex PR330-r3): one definition of a complete workflow-run answer, used by every read of
+# a run (the list in ci_green and the single run in rerun_cigate). Every field a decision uses is present, key
 # included, in its documented form: an integer id, a status from GitHub's list and, once completed, one of its
 # conclusions (null before). ci_green also needs workflow_id and path to group and match runs; workflow_id is a positive
 # integer. Rule 42 (design note after Codex PR330-r5-1): the latest run of a workflow is the one with the highest id
