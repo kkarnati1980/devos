@@ -218,7 +218,9 @@ gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR3
   while :; do
     gh_api GET "${path}&per_page=100&page=${page}" > "$chunk" || { rm -f "$acc" "$chunk"; return 1; }
     if [[ -n "$strict" ]]; then
-      t="$(jq -e '.total_count | select(type == "number" and . == floor and . >= 0)' "$chunk" 2>/dev/null)" && [[ "$t" =~ ^[0-9]+$ ]] \
+      # Rule 45 (design note after Codex PR332-r1): total_count's jq text is a canonical integer (digits, no sign,
+      # point or exponent); any other text, such as 1.000, is not an answer GitHub gives, so the list is unreadable.
+      t="$(jq -e '.total_count | select(type == "number" and (tostring | test("^(0|[1-9][0-9]{0,15})$")))' "$chunk" 2>/dev/null)" && [[ "$t" =~ ^(0|[1-9][0-9]{0,15})$ ]] \
         && [[ -z "$total" || "$t" == "$total" ]] || { log "no consistent total_count: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
       total="$t"
       # Codex PR331-r3-1: the 30-page limit is a bound on the answer, not on the loop: a total over 3,000 is refused
@@ -262,7 +264,15 @@ FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, n
 # (1..2^53-1), so jq neither rounds it nor prints it in E notation; and an answer must be consistent with itself:
 # workflow_id and path name one workflow both ways (one path per workflow_id, one workflow_id per path), or the
 # list is unreadable.
-RUN_DEF='def safe_id: type == "number" and . == floor and . > 0 and . <= 9007199254740991;
+# Rule 45 (design note after Codex PR332-r1, closing the class PR331-r5-1, the A2 pre-review and PR332-r1 hit): every
+# number the workflow-run reads use (a run id, a workflow_id, the strict list's total_count) must have a canonical
+# integer as jq's text for it: digits only, no leading zero, sign, point or exponent. (hb_newest's total_count is a
+# DEVOS-280 follow-up.) jq 1.7 keeps a number's source text and compares it as a double, so a value
+# check (`. == floor`) passes 4503599627370496.1 and the text of 100E1 is not its value; checking jq's text proves both
+# the form and, with the range bound, the value. Any other form makes the answer unreadable (3). On jq 1.6 the parser
+# has already made such a number a double, and its text is the double's canonical form, so both versions agree on
+# every number they accept.
+RUN_DEF='def safe_id: type == "number" and (tostring | test("^[1-9][0-9]{0,15}$")) and . <= 9007199254740991;
   def run_ok: type == "object" and (.id | safe_id)
     and (.status | type) == "string"
     and (.status | IN("requested", "queued", "pending", "waiting", "in_progress", "completed"))
