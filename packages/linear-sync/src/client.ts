@@ -255,10 +255,13 @@ export class LinearClient {
       if (c.rateLimited) throw new LinearError("http", "Linear rate limited the request", 429);
       // Error text from Linear is data: name only a code from the closed list, and never echo variables.
       const code = list[0]?.code;
-      // Pre-review (part b): errors next to a non-null data field are a partial answer, never a refusal (the write
-      // may have happened), so the trash is never reached for it.
-      const partial = !!body.data && typeof body.data === "object" && Object.values(body.data as object).some((v) => v !== null && v !== undefined);
-      throw new LinearError("graphql", `Linear GraphQL error${code !== undefined && KNOWN_GRAPHQL_CODES.includes(code) ? ` (${code})` : ""}`, undefined, undefined, c.detail, c.refusal && !partial);
+      // Pre-review (part b, rounds 1 and 2): a refusal needs a clean `data`: absent, null, or a plain object with at least
+      // one field and every field null. Errors next to a non-null field are a partial answer (the write may have
+      // happened); a string, number, boolean, array or `{}` is a malformed answer. Neither ever reaches the trash.
+      const d = body.data as unknown;
+      const cleanData = d === undefined || d === null
+        || (typeof d === "object" && !Array.isArray(d) && Object.keys(d as object).length > 0 && Object.values(d as object).every((v) => v === null));
+      throw new LinearError("graphql", `Linear GraphQL error${code !== undefined && KNOWN_GRAPHQL_CODES.includes(code) ? ` (${code})` : ""}`, undefined, undefined, c.detail, c.refusal && cleanData);
     }
     if (body.data === undefined) throw new LinearError("bad-response", "Linear answered without data");
     return body.data;

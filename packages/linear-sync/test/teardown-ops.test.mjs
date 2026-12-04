@@ -359,6 +359,12 @@ test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDe
   const partialApi = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
     fetchImpl: async () => new Response(JSON.stringify({ data: { projectArchive: { success: true } }, errors: [ue] }), { status: 200 }) }));
   await assert.rejects(partialApi.archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === false);
+  // Pre-review round 2 (part b): a malformed `data` next to a refusal-shaped list is never a refusal; a clean one is.
+  for (const [data, refusal] of [["x", false], [1, false], [true, false], [[], false], [{}, false], [{ projectArchive: null }, true], [null, true]]) {
+    const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+      fetchImpl: async () => new Response(JSON.stringify({ data, errors: [ue] }), { status: 200 }) }));
+    await assert.rejects(api.archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === refusal, JSON.stringify(data));
+  }
   // End to end (real client + graphqlApi + ops): a 200 INVALID_INPUT refusal on the archive trashes under the lock;
   // the same body on a 400 does not.
   for (const [status, trashed] of [[200, true], [400, false]]) {
