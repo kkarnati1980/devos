@@ -52,7 +52,8 @@ before(async () => {
       if (rg && req.method === "GET") {
         const id = Number(rg[1]);
         const st = (M.runState && M.runState[id]) || (M.reruns.includes(id) ? ["in_progress", null] : ["completed", "failure"]);
-        return send(200, { id, status: st[0], conclusion: st[1] });
+        // Rule 37: run_attempt goes up by one with every accepted re-run, as on GitHub.
+        return send(200, { id, status: st[0], conclusion: st[1], run_attempt: 1 + M.reruns.filter((x) => x === id).length });
       }
       if (rr && req.method === "POST") {
         if (M.failRerun) return send(403, { message: "Resource not accessible by personal access token" });
@@ -1193,7 +1194,10 @@ test("AT23 (rule 35, PR324-r5-2): the watcher's Keep decision equals the merge p
     "FLOOR-GUARD KEEP test-script-changed a.js:1 no fg id", "FLOOR-GUARD KEEP fg-0123456789 \t ",
     `ok.\r\n${K} after CRLF`, `ok.\r\n\r\n${K} after a CRLF blank line`, "no marker at all",
     `${K}\u00a0after a no-break space`, `ok.\u2028${K} after a line separator`, `ok.\n\u00a0\u2028\n${K} after a Unicode-blank line`,
-    `ok.\u2028\u2028${K} after two line separators`, "FLOOR-GUARD KEEP fg-0123456789\u00a0a.js:1 no-break space before the file", `ok.\n\u3000${K} after an ideographic space`];
+    `ok.\u2028\u2028${K} after two line separators`, "FLOOR-GUARD KEEP fg-0123456789\u00a0a.js:1 no-break space before the file", `ok.\n\u3000${K} after an ideographic space`,
+    // Codex PR326-r1-1: a carriage return ends a line for the owner's /^...$/m, so text after it is a new line.
+    "FLOOR-GUARD KEEP fg-0123456789 prose\ra.js:1 a CR inside the line", `${K}\r tail after a CR`, `ok.\r${K} after a lone CR`,
+    `ok.\n\r\n${K} after a CR-only line`];
   const hit = { id: "fg-0123456789", file: "a.js", line: 1 };
   for (const [i, summary] of corpus.entries()) {
     reset();
@@ -1265,4 +1269,91 @@ test("AT23 (rule 34, a1-1a-i pre-review 1): a comment marker that cannot be writ
   assert.equal(r3.code, 0, r3.out);
   assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 1, "exactly one verdict comment over three ticks");
   assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length, 1, r3.out);
+});
+
+test("AT23 (rule 37, PR326-r1-2): a final status GitHub stored whose answer failed is found on the next tick, never posted twice", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "7a6b5c4d".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 190, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-st.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const finals = () => M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length;
+  M.failStatusStored = true;   // GitHub stores the status, then the answer fails on our side
+  const r1 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r1.code, 0, r1.out);
+  assert.equal(finals(), 1, r1.out);
+  assert.ok(fs.existsSync(path.join(W(), `${sha}.status-tried`)), "the attempt is recorded before the POST");
+  M.failStatusStored = false;
+  const r2 = await tick([], { REVIEW_RUNNER: runner });
+  assert.match(r2.out, /final status already on the commit/, r2.out);
+  assert.equal(finals(), 1, "one final status over two ticks");
+  assert.ok(fs.existsSync(path.join(W(), `${sha}.published`)), r2.out);
+  // A status read that proves nothing defers the POST; a status that never landed is POSTed on the next tick.
+  reset(); clear();
+  const sha2 = "8b7c6d5e".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 191, draft: false, user: { login: "kkarnati1980" }, head: { sha: sha2, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  M.failStatus = true;
+  await tick([], { REVIEW_RUNNER: runner });
+  M.failStatus = false; M.failCombined = true;
+  const r3 = await tick([], { REVIEW_RUNNER: runner });
+  assert.match(r3.out, /status retry deferred/, r3.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha2 && x.context === "codex-review" && x.state === "success").length, 0);
+  M.failCombined = false;
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(M.statuses.filter((x) => x.sha === sha2 && x.context === "codex-review" && x.state === "success").length, 1);
+});
+
+test("AT22 (rule 37, PR326-r1-3): a re-run is proved by run_attempt: a stop before the POST re-POSTs, a lost done marker does not", async () => {
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const keep = path.join(dir, "runner-keep37.sh");
+  fs.writeFileSync(keep, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:7 build step only", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const setup = (n, sha) => {
+    reset();
+    M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+      { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+    M.prs = [{ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  };
+  // (1) The attempt is recorded, then the request never reaches GitHub (here: refused): no done marker, so the next
+  // tick POSTs it. The old marker-first order would have counted it as done.
+  const sha = "9c8d7e6f".repeat(5);
+  setup(192, sha); M.failRerun = true;
+  const r1 = await tick([], { REVIEW_RUNNER: keep });
+  assert.equal(r1.code, 0, r1.out);
+  assert.equal(fs.readFileSync(path.join(W(), `${sha}.cigate-attempt`), "utf8"), "777 1");
+  assert.ok(!fs.existsSync(path.join(W(), `${sha}.cigate-rerun`)), "no done marker before GitHub accepted the POST");
+  M.failRerun = false;
+  await tick([], { REVIEW_RUNNER: keep });
+  assert.deepEqual(M.reruns, [777]);
+  // (2) The POST lands but the done marker cannot be written, and the re-run finishes red again: run_attempt 2 > 1
+  // proves it landed, so no second POST.
+  const sha2 = "a1b2c3d4".repeat(5);
+  setup(193, sha2);
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-cg-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v touch"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "touch"), `#!/bin/sh\ncase "$*" in *.cigate-rerun) exit 1;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r2 = await tick([], { REVIEW_RUNNER: keep, PATH: `${shim}:${process.env.PATH}` });
+    assert.match(r2.out, /cannot mark the re-run done/, r2.out);
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  assert.deepEqual(M.reruns, [777]);
+  M.runState = { 777: ["completed", "failure"] };
+  const r3 = await tick([], { REVIEW_RUNNER: keep });
+  assert.match(r3.out, /the earlier re-run landed/, r3.out);
+  assert.ok(fs.existsSync(path.join(W(), `${sha2}.cigate-rerun`)));
+  await tick([], { REVIEW_RUNNER: keep });
+  assert.deepEqual(M.reruns, [777], "one re-run over three ticks");
+  // (3) Pre-push review 1: an empty record (the write stopped after the open) proves no POST went out, so it is POSTed once.
+  const sha3 = "b2c3d4e5".repeat(5);
+  setup(194, sha3); M.failRerun = true;
+  await tick([], { REVIEW_RUNNER: keep });
+  fs.writeFileSync(path.join(W(), `${sha3}.cigate-attempt`), "");
+  M.failRerun = false;
+  const r4 = await tick([], { REVIEW_RUNNER: keep });
+  assert.match(r4.out, /treated as no record/, r4.out);
+  await tick([], { REVIEW_RUNNER: keep });
+  assert.deepEqual(M.reruns, [777], "an empty record leads to exactly one POST");
 });

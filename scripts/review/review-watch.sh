@@ -306,7 +306,10 @@ rerun_cigate() {  # sha
     if (( ! first )) && [[ "$t" =~ ^[[:space:]]*$ ]]; then break; fi
     if (( first )); then block="$line"; first=0; else block="$block"$'\n'"$line"; fi
   done <<<"$summ"
-  block="${block//"$LS"/$'\n'}"; block="${block//"$PS"/$'\n'}"
+  # Codex PR326-r1-1 (rule 35): the owner's /^...$/m also ends a line at a carriage return (and its `.` never crosses
+  # one), so a CR inside a Summary line splits it there, exactly as U+2028/U+2029 do. A CR alone on a line is already
+  # blank above ([[:space:]] holds CR, as trim() removes it), so the block ends at the same line on both sides.
+  block="${block//"$LS"/$'\n'}"; block="${block//"$PS"/$'\n'}"; block="${block//$'\r'/$'\n'}"
   cap block sed -E 's/[ \t]*(FLOOR-GUARD (KEEP|CHANGE) )/\n\1/g' <<<"$block" || return 0
   while IFS= read -r line; do
     # applyDispositions keeps a hit only when the rest after the id starts with "<file>:<line>" followed by a blank or
@@ -318,8 +321,28 @@ rerun_cigate() {  # sha
   cap id cat -- "$STATE/$sha.fgred" || { log "${sha:0:7}: cannot read the ci-gate run id; retry next tick"; return 0; }
   [[ "$id" =~ ^[0-9]{1,20}$ ]] || { log "${sha:0:7}: no ci-gate run to re-run"; [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun" || log "${sha:0:7}: cannot mark the re-run done"; return 0; }
   # Pre-review L1: a run that is no longer failed (re-run by hand, or in progress) is never POSTed again.
-  local conc
-  conc="$(gh_api GET "/repos/$REPO/actions/runs/$id" | jq -r '"\(.status) \(.conclusion)"')" || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
+  # Rule 37 (Codex PR326-r1-3): the run's own run_attempt is the proof that a re-run landed. Before the POST the watcher
+  # records the attempt it saw in <sha>.cigate-attempt (no record, no POST); the done marker is written only after
+  # GitHub accepted the POST. A tick that finds a record and no done marker (the service stopped, or the marker write
+  # failed) reads the run again: a higher run_attempt means the re-run landed (done, no POST); the same attempt, still
+  # failed, means it never did, so it is POSTed again. A stop between the record and the POST can no longer lose it.
+  local info conc att
+  info="$(gh_api GET "/repos/$REPO/actions/runs/$id" | jq -r '"\(.status) \(.conclusion) \(.run_attempt)"')" || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
+  conc="${info% *}"; att="${info##* }"
+  [[ "$att" =~ ^[1-9][0-9]{0,5}$ ]] || { log "${sha:0:7}: ci-gate run $id has no readable run_attempt; retry next tick"; return 0; }
+  if [[ -e "$STATE/$sha.cigate-attempt" ]]; then
+    # Pre-push review 1 and 3: the record is "<run id> <attempt>", written whole by a temp file and mv, and the POST
+    # follows only a write that succeeded. A record that reads but is malformed, or names another run, therefore proves
+    # no POST went out and counts as no record; only a read that fails defers to the next tick.
+    local seen rec; cap rec cat -- "$STATE/$sha.cigate-attempt" || { log "${sha:0:7}: cannot read the recorded re-run attempt; retry next tick"; return 0; }
+    seen=""; [[ "$rec" =~ ^([0-9]{1,20})\ ([1-9][0-9]{0,5})$ && "${BASH_REMATCH[1]}" == "$id" ]] && seen="${BASH_REMATCH[2]}"
+    [[ -n "$seen" ]] || log "${sha:0:7}: the recorded re-run attempt is malformed or names another run; treated as no record"
+    if [[ -n "$seen" ]] && (( att > seen )); then
+      log "${sha:0:7}: ci-gate run $id is on attempt $att (recorded $seen); the earlier re-run landed"
+      [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun" || log "${sha:0:7}: cannot mark the re-run done"
+      return 0
+    fi
+  fi
   if [[ "$conc" != "completed failure" ]]; then
     log "${sha:0:7}: ci-gate run $id is '$conc', not failed; no re-run needed"
     [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun" || log "${sha:0:7}: cannot mark the re-run done"
@@ -327,13 +350,15 @@ rerun_cigate() {  # sha
   fi
   if [[ $DRY -eq 1 ]]; then log "${sha:0:7}: WOULD re-run ci-gate run $id"; return 0; fi
   printf '{}' > "$TMP/rerun.json" || { log "${sha:0:7}: cannot write the re-run request; retry next tick"; return 0; }
-  # Rule 34 (pre-review finding 1): the done marker is written ahead of the POST, so a marker that cannot be written
-  # means no POST (no repeated re-runs); a refused POST removes it again so the re-run is retried on a later tick.
-  : > "$STATE/$sha.cigate-rerun" || { log "${sha:0:7}: cannot record the re-run; retry next tick"; return 0; }
+  # Rule 37 (replaces pre-review finding 1's marker-first order): the attempt record is written and checked ahead of the
+  # POST, so a record that cannot be written means no POST, and a POST whose answer or done marker is lost is proved
+  # by run_attempt on the next tick, never by a marker written before the request went out.
+  printf '%s %s' "$id" "$att" > "$STATE/$sha.cigate-attempt.tmp" && mv -f -- "$STATE/$sha.cigate-attempt.tmp" "$STATE/$sha.cigate-attempt" \
+    || { log "${sha:0:7}: cannot record the re-run attempt; retry next tick"; return 0; }
   if gh_api POST "/repos/$REPO/actions/runs/$id/rerun" "$TMP/rerun.json" >/dev/null; then
     log "${sha:0:7}: re-ran ci-gate run $id after a PASS with FLOOR-GUARD KEEP"
+    touch "$STATE/$sha.cigate-rerun" || log "${sha:0:7}: cannot mark the re-run done; the next tick reads run_attempt"
   else
-    rm -f -- "$STATE/$sha.cigate-rerun" || log "${sha:0:7}: cannot clear the re-run record; the re-run is not retried"
     log "${sha:0:7}: ci-gate re-run failed (the token needs 'Actions: Read and write'); retry next tick"
   fi
 }
@@ -343,6 +368,23 @@ set_status() {  # sha state description
   jq -n --arg s "$2" --arg d "${3:0:140}" '{state: $s, context: "codex-review", description: $d}' > "$TMP/status.json" \
     || { log "cannot write the status request"; return 1; }
   gh_api POST "/repos/$REPO/statuses/$1" "$TMP/status.json" >/dev/null
+}
+
+# Rule 37 (Codex PR326-r1-2): a final status whose POST may have landed (curl, the answer or a local write failed after
+# the request went out) is looked up before it is POSTed again. One read of the combined status (rule 25: count and
+# list from one answer, at most 100 contexts): 0 = codex-review's newest status already has this state and
+# description; 1 = it does not; 2 = the read proves nothing (no POST this tick).
+status_landed() {  # sha state description
+  local got
+  got="$(gh_api GET "/repos/$REPO/commits/$1/status?per_page=100" \
+    | jq -r -s --arg s "$2" --arg d "${3:0:140}" 'if length != 1 or (.[0] | type) != "object"
+          or (.[0].total_count | type) != "number" or (.[0].statuses | type) != "array"
+          then "bad" elif .[0].total_count > 100 then "cap" elif (.[0].statuses | length) != .[0].total_count
+          or (all(.[0].statuses[]; type == "object" and (.context | type) == "string") | not) then "bad"
+        elif any(.[0].statuses[]; (.context | ascii_downcase) == "codex-review" and .state == $s and .description == $d)
+          then "yes" else "no" end')" || return 2
+  [[ "$got" != cap ]] || log "${1:0:7}: the commit has more than 100 status contexts, so whether the final status landed cannot be proved (rule 25)"
+  case "$got" in yes) return 0 ;; no) return 1 ;; *) return 2 ;; esac
 }
 
 comment() {  # pr markdown-file
@@ -396,7 +438,20 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
   if [[ ! -e "$STATE/$sha.statused" ]]; then
     read -r st desc < "$STATE/$sha.state" && [[ "$st" =~ ^(success|failure|error)$ ]] \
       || { log "PR #$pr ${sha:0:7}: cannot read the status to publish; will retry"; return 1; }   # rule 34
-    if set_status "$sha" "$st" "$desc"; then touch "$STATE/$sha.statused" || log "PR #$pr ${sha:0:7}: cannot mark the status posted"; else log "PR #$pr ${sha:0:7}: status failed; will retry"; fi
+    local landed=1
+    if [[ -e "$STATE/$sha.status-tried" ]]; then
+      set +e; status_landed "$sha" "$st" "$desc"; landed=$?; set -e
+      case "$landed" in
+        0) log "PR #$pr ${sha:0:7}: final status already on the commit (an earlier POST landed)"
+           touch "$STATE/$sha.statused" || { log "PR #$pr ${sha:0:7}: cannot mark the status posted; will retry"; return 1; } ;;
+        2) log "PR #$pr ${sha:0:7}: cannot check the commit's statuses; status retry deferred to the next tick"; return 1 ;;
+      esac
+    fi
+    if [[ $landed -ne 0 ]]; then
+      # Rule 37: no POST unless the attempt is recorded, so a POST whose outcome was lost is looked up, never repeated.
+      : > "$STATE/$sha.status-tried" || { log "PR #$pr ${sha:0:7}: cannot record the status attempt; will retry"; return 1; }
+      if set_status "$sha" "$st" "$desc"; then touch "$STATE/$sha.statused" || log "PR #$pr ${sha:0:7}: cannot mark the status posted; the next tick finds it on the commit"; else log "PR #$pr ${sha:0:7}: status failed; will retry"; fi
+    fi
   fi
   if [[ -e "$STATE/$sha.commented" && -e "$STATE/$sha.statused" ]]; then touch "$STATE/$sha.published" || return 1; return 0; fi
   return 1
