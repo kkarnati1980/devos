@@ -1100,6 +1100,40 @@ test("AT23 (Codex PR338-r2-1, AT9): a 2xx answer is never turned into a failure 
   assert.match(code[iStore], /rm -f -- "\$TMP\/resp\.hdr\.json"/, "a failed store removes the file");
 });
 
+test("AT23 (Codex PR338-r3-1, rule 50, AT9): a POST GitHub accepted counts as done even when its answer cannot be read locally", async () => {
+  reset(); clear();
+  M.green = true;
+  const sha = "5e".repeat(20);
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  M.prs = [{ number: 143, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.msg`), "### Codex review PR143-r1 — **PASS**\n\n- **Commit:** `" + sha + "`\n");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), "success Codex PASS (PR143-r1)\n");
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-cat-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v cat"], { encoding: "utf8" }).trim();
+    // Only the answers to our POSTs are "{}" in the mock: reading one of them fails.
+    fs.writeFileSync(path.join(shim, "cat"), `#!/bin/sh\nif [ "$#" = 1 ] && [ "\${1##*/}" = resp ] && [ "$(${real} "$1")" = "{}" ]; then exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /cannot read the answer \(accepted by GitHub, kept\)/, r.out);
+    assert.ok(fs.existsSync(path.join(dir, "watch", `${sha}.statused`)), "the accepted status is recorded");
+    assert.ok(fs.existsSync(path.join(dir, "watch", `${sha}.published`)), "publication is complete");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  const r2 = await tick([]);
+  assert.equal(r2.code, 0, r2.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review").length, 1, "the status is posted once");
+  assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 1, "the comment is posted once");
+});
+
+test("AT23 (Codex PR338-r3-2, rule 51): verdict_msg gives a record its final name only by a rename within the state dir", () => {
+  const src = fs.readFileSync(WATCH, "utf8");
+  const body = src.slice(src.indexOf("verdict_msg() {"), src.indexOf("\n}\n", src.indexOf("verdict_msg() {")));
+  const code = body.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  const mvs = [...code.matchAll(/mv -fT -- (\S+) (\S+)/g)].map((m) => [m[1], m[2]]);
+  assert.deepEqual(mvs, [['"$STATE/$sha.state.stage"', '"$STATE/$sha.state"'], ['"$STATE/$sha.msg.stage"', '"$STATE/$sha.msg"']]);
+  assert.doesNotMatch(code, /> "\$STATE\/\$sha\.(msg|state)"/, "no direct write to a final name");
+});
+
 // Part a0 (DEVOS-282): a $DIR with a token-only env file and a runner that marks that it ran. Part a1 (DEVOS-280)
 // extends it with the App key and the isolation launcher.
 function appDir() {

@@ -270,7 +270,14 @@ gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an erro
   if [[ "$out" == *$'\n'* ]]; then
     printf '%s' "${out#*$'\n'}" > "$TMP/resp.hdr.json" || { rm -f -- "$TMP/resp.hdr.json"; log "cannot store the answer's headers (answer kept): $method $path"; }
   fi
-  cat "$TMP/resp"
+  # Rule 50 (Codex PR338-r2-1, r3-1): a write's outcome is GitHub's 2xx alone. Nothing local after that answer can turn
+  # an accepted POST into a failure, or the next tick would send it again (AT9). Only a GET, whose caller needs the
+  # body, fails when the body cannot be read.
+  if ! cat "$TMP/resp"; then
+    [[ "$method" == GET ]] && { log "cannot read the answer: $method $path"; return 1; }
+    log "cannot read the answer (accepted by GitHub, kept): $method $path"
+  fi
+  return 0
 }
 redact() { sed -E 's/(sk-[A-Za-z0-9_*.-]{6})[A-Za-z0-9_*.-]*/\1[redacted]/g; s/(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/\1[redacted]/g'; }
 
@@ -531,6 +538,10 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   # Rules 33 and 34 (PR324-r4 sweep): every value is taken by cap before use (none embedded in printf's arguments),
   # each write is checked, and the message is built in the tick dir. <sha>.state is moved into place first and
   # <sha>.msg last, so a partial run leaves no message: the next tick rebuilds both from the stored verdict.
+  # Rule 51 (Codex PR338-r3-2): a record reaches its final name only by rename(2) within $STATE. Both files are first
+  # copied, checked, to staging names in $STATE itself (<sha>.state.stage, <sha>.msg.stage; no glob of the watcher
+  # matches them, and the next build overwrites them), so a kill mid-copy can never leave a partial <sha>.msg: the
+  # tick dir may be on another filesystem, where mv would copy straight to the final name.
   local sha="$1" label="$2" contract="$3" v summ nf out sout vsnap
   out="$TMP/msg.$sha"; sout="$TMP/state.$sha"; vsnap="$TMP/verdict.$sha"
   # The stored verdict is read once, into a copy in the tick dir; every value of the message and the status comes
@@ -552,7 +563,9 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   if [[ "$v" == "PASS" ]]; then printf 'success Codex PASS (%s)\n' "$label" > "$sout"
   else printf 'failure Codex CHANGES_REQUESTED (%s)\n' "$label" > "$sout"; fi || { log "${sha:0:7}: cannot write the status to publish"; return 1; }
   redact < "$out" > "$out.safe" || { log "${sha:0:7}: cannot redact the verdict message"; return 1; }
-  mv -fT -- "$sout" "$STATE/$sha.state" && mv -fT -- "$out.safe" "$STATE/$sha.msg" \
+  cat -- "$sout" > "$STATE/$sha.state.stage" && cat -- "$out.safe" > "$STATE/$sha.msg.stage" \
+    || { rm -f -- "$STATE/$sha.state.stage" "$STATE/$sha.msg.stage"; log "${sha:0:7}: cannot stage the verdict message"; return 1; }
+  mv -fT -- "$STATE/$sha.state.stage" "$STATE/$sha.state" && mv -fT -- "$STATE/$sha.msg.stage" "$STATE/$sha.msg" \
     || { log "${sha:0:7}: cannot store the verdict message"; return 1; }
 }
 
