@@ -79,25 +79,3 @@ test("AT10: hit text cannot close the envelope, and long lists and lines are cap
   assert.ok(hitLines.every((l) => l.length <= 300));
   assert.match(inner.at(-1), /more hit\(s\) not shown/);
 });
-
-test("AT12 (DEVOS-280 a1-1a-i, review-watch rule 39): the guard's report keeps the hits Codex was shown; the hit list is stored before the verdict", () => {
-  const { d, main } = repo();
-  const h = commit(d, "test/a.test.mjs", `import { test } from "node:test";\ntest("a", () => {});\n${SKIP}("b", () => {});\n`);
-  const rep = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rc-rep-")), "report.json");
-  const out = block(d, main, h, { FG_REPORT: rep });
-  const r = JSON.parse(fs.readFileSync(rep, "utf8"));
-  assert.equal(r.sha, h); assert.equal(r.exit, 1);
-  const shown = out.match(/^HIT (\S+) \S+ (\S+) /m);
-  assert.deepEqual(r.hits.map((x) => [x.id, `${x.file}:${x.line}`]), [[shown[1], shown[2]]], "the same hit as in the prompt");
-  assert.equal(git(d, "status", "--porcelain"), ""); // the report is written outside the work tree
-  // Without FG_REPORT the block is unchanged and writes no report (AT8-AT10 callers).
-  assert.match(block(d, main, h), /exit 1, 1 hit\(s\)/);
-  // Source: the list is moved into place before the verdict is copied, and a stale list is removed before the guard runs.
-  const src = fs.readFileSync(SCRIPT, "utf8");
-  const mv = src.indexOf('mv -f -- "$VDIR/$H.fghits.json.tmp" "$VDIR/$H.fghits.json"'), cp = src.indexOf('cp "$out" "$VDIR/$H.json"');
-  const rm = src.indexOf('rm -f -- "$FG_REPORT"'), fg = src.indexOf('fgblock="$(floor_guard_block');
-  const stale = src.indexOf('rm -f -- "$VDIR/$H.fghits.json"   # no list');
-  assert.ok(mv > 0 && cp > mv, "hits before the verdict");
-  assert.ok(rm > 0 && fg > rm, "an old report is removed before the guard runs");
-  assert.ok(stale > 0 && cp > stale, "a stale list is removed before the new verdict, never earlier");
-});

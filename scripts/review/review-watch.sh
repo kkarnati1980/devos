@@ -280,74 +280,16 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
 # (GI-1d). A failed POST is retried on later ticks; <sha>.cigate-rerun marks it done.
 rerun_cigate() {  # sha
   local sha="$1" id
-  [[ -s "$STATE/$sha.fgred" && ! -e "$STATE/$sha.cigate-rerun" && ! -e "$STATE/$sha.cigate-none" && -s "$VDIR/$sha.json" ]] || return 0
+  [[ -s "$STATE/$sha.fgred" && ! -e "$STATE/$sha.cigate-rerun" && -s "$VDIR/$sha.json" ]] || return 0
   local v; cap v jq -r .verdict "$VDIR/$sha.json" && [[ "$v" == "PASS" ]] || return 0   # rule 32
   # Rule 33 (Codex PR324-r2-1): the summary is read by cap (jq's status checked) and matched by bash itself, so no
   # command whose status could be lost (grep -q, a pipe) decides that a Keep exists.
   local summ; cap summ jq -r .summary "$VDIR/$sha.json" || return 0
-  # Codex PR324-r4-1 (AT22, GI-1b): a Keep is decided exactly as the merge path decides it, never by a bare substring.
-  # merge.mjs passVerdictText takes the Summary's first line plus the lines after it up to the first blank line, moves
-  # each "FLOOR-GUARD KEEP|CHANGE " marker onto its own line, and floor-guard.mjs then reads only lines of the form
-  # ^\s*FLOOR-GUARD KEEP fg-<10 hex> <rest>$, honouring one only when <rest> starts with "<file>:<line>". The same steps
-  # are taken here in bash, so the watcher re-runs ci-gate for a Keep the gate can honour (inline ones included) and for
-  # no text it ignores; the rule 35 test runs both sides on one corpus.
-  local line keep=0 first=1 block="" t u
-  # JS \s and trim() also cover Unicode blanks (pre-review finding 2), but only where the owner uses them: the blank
-  # line that ends the block (trim), the blanks before a KEEP (^\s*) and the one after <file>:<line> (\s). The
-  # literal spaces inside "FLOOR-GUARD KEEP fg-<id> " stay ASCII, as in the owner's regex. U+2028/U+2029 become line
-  # ends once the block is taken, where the owner's /^...$/m treats them as line terminators.
-  local LS=$'\xe2\x80\xa8' PS=$'\xe2\x80\xa9'
-  local UB=($'\xc2\xa0' $'\xe1\x9a\x80' $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' $'\xe2\x80\x83' $'\xe2\x80\x84'
-    $'\xe2\x80\x85' $'\xe2\x80\x86' $'\xe2\x80\x87' $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a' "$LS" "$PS"
-    $'\xe2\x80\xaf' $'\xe2\x81\x9f' $'\xe3\x80\x80' $'\xef\xbb\xbf')
-  local UBRE; printf -v UBRE '%s|' "${UB[@]}"; UBRE="(${UBRE%|})"
-  while IFS= read -r line; do
-    t="$line"; for u in "${UB[@]}"; do t="${t//"$u"/}"; done
-    if (( ! first )) && [[ "$t" =~ ^[[:space:]]*$ ]]; then break; fi
-    if (( first )); then block="$line"; first=0; else block="$block"$'\n'"$line"; fi
-  done <<<"$summ"
-  # Codex PR326-r1-1 (rule 35): the owner's /^...$/m also ends a line at a carriage return (and its `.` never crosses
-  # one), so a CR inside a Summary line splits it there, exactly as U+2028/U+2029 do. A CR alone on a line is already
-  # blank above ([[:space:]] holds CR, as trim() removes it), so the block ends at the same line on both sides.
-  block="${block//"$LS"/$'\n'}"; block="${block//"$PS"/$'\n'}"; block="${block//$'\r'/$'\n'}"
-  cap block sed -E 's/[ \t]*(FLOOR-GUARD (KEEP|CHANGE) )/\n\1/g' <<<"$block" || return 0
-  # Rule 39 (Codex PR326-r4-2): a Keep counts only when it names a hit the floor guard reported on this head, as
-  # applyDispositions decides it: the same id, and the rest after it starting with that hit's exact "<file>:<line>"
-  # followed by a blank or the line end. The hits are the runner's own record, <sha>.fghits.json in $VDIR, written
-  # from the floor guard's report (main's copy, main...head) before the verdict. No record, or one that does not
-  # read whole and name this SHA, means no Keep can be proved, so nothing is re-run (fail closed; a person can
-  # re-run ci-gate by hand).
-  local cand=() rest id_k tail loc hits hl
-  while IFS= read -r line; do
-    [[ "$line" =~ ^([[:space:]]|$UBRE)*FLOOR-GUARD\ KEEP\ fg-[0-9a-f]{10}\ [^[:space:]].*:[0-9]+(([[:space:]]|$UBRE).*)?$ ]] || continue
-    rest="${line#*FLOOR-GUARD KEEP }"; cand+=("$rest")
-  done <<<"$block"
-  (( ${#cand[@]} > 0 )) || return 0
-  # A stored verdict and its hit list never change, so "no list" and "no Keep matches" are final: <sha>.cigate-none
-  # records that no re-run is due, so the drain does not decide it again every tick. A failed read is not final.
-  local none="$STATE/$sha.cigate-none"
-  [[ -s "$VDIR/$sha.fghits.json" ]] || { log "${sha:0:7}: no floor-guard hit list was stored with the verdict, so no Keep can be proved; no re-run"; [[ $DRY -eq 1 ]] || : > "$none" || log "${sha:0:7}: cannot record that no re-run is due; decided again next tick"; return 0; }
-  # A list that reads whole but is malformed or names another SHA is final too (no Keep can be proved from it); only
-  # a read that fails is retried on the next tick.
-  local fmt; cap fmt jq -r --arg sha "$sha" 'if type == "object" and .sha == $sha and (.hits | type) == "array"
-      and all(.hits[]; type == "object" and (.id | type) == "string" and (.id | test("^fg-[0-9a-f]{10}$"))
-        and (.file | type) == "string" and (.file | test("[\r\n]") | not) and (.line | type) == "number")
-    then "ok" else "bad" end' "$VDIR/$sha.fghits.json" \
-    || { log "${sha:0:7}: cannot read the stored floor-guard hit list; retry next tick"; return 0; }
-  [[ "$fmt" == ok ]] || { log "${sha:0:7}: the stored floor-guard hit list is malformed or names another SHA; no re-run"; [[ $DRY -eq 1 ]] || : > "$none" || log "${sha:0:7}: cannot record that no re-run is due; decided again next tick"; return 0; }
-  cap hl jq -r '.hits[] | "\(.id) \(.file):\(.line)"' "$VDIR/$sha.fghits.json" \
-    || { log "${sha:0:7}: cannot read the stored floor-guard hit list; retry next tick"; return 0; }
-  for rest in "${cand[@]}"; do
-    id_k="${rest%% *}"; rest="${rest#* }"
-    while IFS= read -r hits; do
-      [[ -n "$hits" && "${hits%% *}" == "$id_k" ]] || continue
-      loc="${hits#* }"
-      [[ "$rest" == "$loc"* ]] || continue
-      tail="${rest#"$loc"}"
-      if [[ -z "$tail" || "$tail" =~ ^([[:space:]]|$UBRE) ]]; then keep=1; break 2; fi
-    done <<<"$hl"
-  done
-  (( keep )) || { log "${sha:0:7}: no FLOOR-GUARD KEEP names a hit reported on this head; no re-run"; [[ $DRY -eq 1 ]] || : > "$none" || log "${sha:0:7}: cannot record that no re-run is due; decided again next tick"; return 0; }
+  # Rule 40 (a) (design note after Codex PR326-r5): the gate decides, the watcher only starts it. ci-gate, with the
+  # base's floor guard and applyDispositions, is the only decider of a Keep; the watcher parses none and reads no hit
+  # list. Any "FLOOR-GUARD KEEP" text in the stored Summary (a superset of every Keep the gate can honour) starts one
+  # re-run; a spurious one costs one ci-gate run, which fails again. Matched by bash on a checked read (rule 33).
+  [[ "$summ" == *'FLOOR-GUARD KEEP'* ]] || return 0
   # Rule 34 (PR324-r4 sweep): the run id is read by cap; an unreadable marker is retried next tick, never taken as "none".
   cap id cat -- "$STATE/$sha.fgred" || { log "${sha:0:7}: cannot read the ci-gate run id; retry next tick"; return 0; }
   [[ "$id" =~ ^[0-9]{1,20}$ ]] || { log "${sha:0:7}: no ci-gate run to re-run"; [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun" || log "${sha:0:7}: cannot mark the re-run done"; return 0; }
@@ -358,9 +300,18 @@ rerun_cigate() {  # sha
   # failed) reads the run again: a higher run_attempt means the re-run landed (done, no POST); the same attempt, still
   # failed, means it never did, so it is POSTed again. A stop between the record and the POST can no longer lose it.
   local info conc att
-  info="$(gh_api GET "/repos/$REPO/actions/runs/$id" | jq -r '"\(.status) \(.conclusion) \(.run_attempt)"')" || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
+  # Rule 40 (b) (Codex PR326-r5-2): a proof is a complete read. The run proves something only when its status, its
+  # conclusion (a string once completed, null before) and its run_attempt are all present in their documented form;
+  # any other answer is read again next tick, never taken as "not failed".
+  local rj
+  cap rj gh_api GET "/repos/$REPO/actions/runs/$id" || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
+  cap info jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].status | type) == "string"
+      and (.[0].status | test("^[a-z_]+$")) and (.[0].run_attempt | type) == "number"
+      and ((.[0].conclusion | type) == "string" or (.[0].conclusion == null and .[0].status != "completed"))
+    then .[0] | "\(.status) \(.conclusion) \(.run_attempt)" else "bad" end' <<<"$rj" \
+    || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
   conc="${info% *}"; att="${info##* }"
-  [[ "$att" =~ ^[1-9][0-9]{0,5}$ ]] || { log "${sha:0:7}: ci-gate run $id has no readable run_attempt; retry next tick"; return 0; }
+  [[ "$info" != bad && "$att" =~ ^[1-9][0-9]{0,5}$ ]] || { log "${sha:0:7}: ci-gate run $id is not a complete answer (status, conclusion, run_attempt); retry next tick"; return 0; }
   if [[ -e "$STATE/$sha.cigate-attempt" ]]; then
     # Pre-push review 1 and 3: the record is "<run id> <attempt>", written whole by a temp file and mv, and the POST
     # follows only a write that succeeded. A record that reads but is malformed, or names another run, therefore proves
@@ -405,23 +356,24 @@ set_status() {  # sha state description
 # the request went out) is looked up before it is POSTed again: 0 = a codex-review status by the watcher's account with
 # this state and description is on the commit; 1 = none is; 2 = the read proves nothing (no POST this tick).
 status_landed() {  # sha state description
-  local got
+  local list got
   # Codex PR326-r2-1: only a status the watcher's own account created counts (REVIEW_BOT_LOGIN, as for comments and as
   # ADR-0015's creator check on the release path), so another account's identical status never ends the retry. The
-  # combined status carries no creator, so the commit's status list is read: one page of 100, newest first. A match
-  # Codex PR326-r4-1 (rule 39, "landed means newest"): GitHub lists a commit's statuses newest first, and the commit's
-  # codex-review state is its newest codex-review status. So only the FIRST codex-review entry is looked at: it proves
-  # the POST landed only when it is ours with this state and description. An older matching entry (an earlier final
-  # status, followed by a newer pending one) proves nothing and the status is POSTed again. A full page with no
-  # codex-review entry at all proves nothing either (the newest one may be on a later page).
-  got="$(gh_api GET "/repos/$REPO/commits/$1/statuses?per_page=100" \
-    | jq -r -s --arg s "$2" --arg d "${3:0:140}" --arg bot "${REVIEW_BOT_LOGIN:-kkarnati1980}" 'if length != 1
-          or (.[0] | type) != "array" or (all(.[0][]; type == "object" and (.context | type) == "string") | not) then "bad"
-        else ([.[0][] | select((.context | ascii_downcase) == "codex-review")] | first) as $n
-          | if $n == null then (if (.[0] | length) >= 100 then "cap" else "no" end)
-            elif $n.state == $s and $n.description == $d and (($n.creator | type) == "object") and ($n.creator.login == $bot)
-            then "yes" else "no" end end')" || return 2
-  [[ "$got" != cap ]] || log "${1:0:7}: 100 or more statuses on the commit and no codex-review status among them, so whether the final status landed cannot be proved"
+  # combined status carries no creator, so the commit's status list is read.
+  # Rule 39 ("landed means newest"): GitHub lists a commit's statuses newest first, and the commit's codex-review state
+  # is its newest codex-review status, so only the FIRST codex-review entry decides: ours with this state and
+  # description proves the POST landed; anything else (an older match under a newer pending one included) does not.
+  # Rule 40 (b) (Codex PR326-r5-1): a proof is a complete read. The list is read with gh_all across pages, so newer
+  # statuses of other contexts cannot push codex-review off a single page; only a list that reaches gh_all's page cap
+  # with no codex-review entry proves nothing (logged, no POST this tick).
+  list="$(gh_all "/repos/$REPO/commits/$1/statuses?" '')" || return 2
+  cap got jq -r --arg s "$2" --arg d "${3:0:140}" --arg bot "${REVIEW_BOT_LOGIN:-kkarnati1980}" \
+    'if (all(.[]; type == "object" and (.context | type) == "string") | not) then "bad"
+     else ([.[] | select((.context | ascii_downcase) == "codex-review")] | first) as $n
+       | if $n == null then (if length >= 3000 then "cap" else "no" end)
+         elif $n.state == $s and $n.description == $d and (($n.creator | type) == "object") and ($n.creator.login == $bot)
+         then "yes" else "no" end end' <<<"$list" || return 2
+  [[ "$got" != cap ]] || log "${1:0:7}: the status list reached the page cap with no codex-review status, so whether the final status landed cannot be proved"
   case "$got" in yes) return 0 ;; no) return 1 ;; *) return 2 ;; esac
 }
 

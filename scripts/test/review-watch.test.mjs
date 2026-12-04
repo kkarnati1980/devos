@@ -17,7 +17,7 @@ const PR_SHA = "d".repeat(40);
 
 let srv, port, dir;
 let M;
-const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
+const reset = () => (M = { reqs: [], runDrop: null, statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
 
 before(async () => {
   reset();
@@ -53,7 +53,9 @@ before(async () => {
         const id = Number(rg[1]);
         const st = (M.runState && M.runState[id]) || (M.reruns.includes(id) ? ["in_progress", null] : ["completed", "failure"]);
         // Rule 37: run_attempt goes up by one with every accepted re-run, as on GitHub.
-        return send(200, { id, status: st[0], conclusion: st[1], run_attempt: 1 + M.reruns.filter((x) => x === id).length });
+        const run = { id, status: st[0], conclusion: st[1], run_attempt: 1 + M.reruns.filter((x) => x === id).length };
+        if (M.runDrop) { delete run[M.runDrop]; M.runDrop = null; } // rule 40 (b): one incomplete answer
+        return send(200, run);
       }
       if (rr && req.method === "POST") {
         if (M.failRerun) return send(403, { message: "Resource not accessible by personal access token" });
@@ -84,7 +86,9 @@ before(async () => {
       const sl = p.match(/^\/repos\/kkarnati1980\/devos\/commits\/([0-9a-f]{40})\/statuses$/);
       if (sl && req.method === "GET") {
         if (M.failCombined) return send(502, {});
-        return send(200, M.statuses.filter((x) => x.sha === sl[1]).reverse().slice(0, 100)
+        // Rule 40 (b): the list is paged as on GitHub (newest first, per_page/page), so a read must go past page 1.
+        const pg = Number(url.searchParams.get("page") || 1), pp = Number(url.searchParams.get("per_page") || 30);
+        return send(200, M.statuses.filter((x) => x.sha === sl[1]).reverse().slice((pg - 1) * pp, pg * pp)
           .map((x) => ({ context: x.context, state: x.state, description: x.description, creator: x.creator, created_at: x.created_at })));
       }
       const cs = p.match(/^\/repos\/kkarnati1980\/devos\/commits\/([0-9a-f]{40})\/status$/);
@@ -122,12 +126,6 @@ const OLDSTATE = ["heartbeat.last", "heartbeat.state"];
 const clear = () => { for (const f of OLDSTATE) fs.rmSync(path.join(W(), f), { recursive: true, force: true }); };
 const noHbFiles = (label) => { for (const f of OLDSTATE) assert.equal(fs.existsSync(path.join(W(), f)), false, `${label}: ${f} is never written (rule 23)`); };
 const T0 = 1796000000; // a fixed GitHub time (epoch seconds) for the rule 23 cases
-// Rule 39 (PR326-r4-2): the runner stores the floor guard's hits for the head as verdicts/<sha>.fghits.json before the
-// verdict; a fake runner line that does the same. HITS holds every hit the Keep tests below name.
-const HITS = [{ id: "fg-0123456789", file: "apps/api/package.json", line: 7 }, { id: "fg-0123456789", file: "a.js", line: 1 },
-  { id: "fg-0123456789", file: "a.js", line: 7 }, { id: "fg-0123456789", file: "a b.ts", line: 2 }];
-const fgHits = (hits = HITS) => `jq -n --arg s "$2" --argjson h '${JSON.stringify(hits)}' '{sha: $s, hits: $h}' > "${dir}/verdicts/$2.fghits.json"\n`;
-
 test("HB1 a tick posts one heartbeat on main with counts; the next tick within the interval posts none", async () => {
   reset(); clear(); M.clock = T0;
   M.prs = [{ number: 7, draft: false, user: { login: "kkarnati1980" }, head: { sha: PR_SHA, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/M2.3.md" }];
@@ -790,7 +788,7 @@ test("AT22: a PASS with FLOOR-GUARD KEEP re-runs the failed ci-gate run once; a 
   fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
   const mk = (name, summary) => {
     const f = path.join(dir, name);
-    fs.writeFileSync(f, `#!/usr/bin/env bash\n${fgHits()}printf '%s' '${JSON.stringify({ verdict: "PASS", summary, findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+    fs.writeFileSync(f, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary, findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
     return f;
   };
   // With Keeps: the re-run POST fails once (token without Actions: write), then succeeds on the next tick, once.
@@ -1121,18 +1119,17 @@ test("AT23 (PR324-r3-1, rule 34): a page-length read that prints a short count a
 });
 
 test("AT23 (PR324-r4, rule 34): a Keep is decided as the merge path decides it; a failed heartbeat body write posts nothing", async () => {
-  // (1) AT22 / GI-1b, decided as merge.mjs passVerdictText + floor-guard.mjs decide it: a marker without the fg- id
-  // form, or one after the Summary's first blank line, is not a Keep (no re-run); an own-line or an inline Keep
-  // after a CHANGE marker is (one re-run each).
+  // (1) AT22 / GI-1b under rule 40 (a): the gate decides a Keep, the watcher only starts it. Any FLOOR-GUARD KEEP text
+  // in the Summary starts one re-run (the gate then fails a Keep it does not honour); no marker, no re-run.
   const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
   fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
   const mk = (name, summary) => {
     const f = path.join(dir, name);
-    fs.writeFileSync(f, `#!/usr/bin/env bash\n${fgHits()}printf '%s' '${JSON.stringify({ verdict: "PASS", summary, findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+    fs.writeFileSync(f, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary, findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
     return f;
   };
-  const cases = [["FLOOR-GUARD KEEP test-script-changed apps/api/package.json:7 build step only", []],
-    ["ok.\n\nFLOOR-GUARD KEEP fg-0123456789 a.js:1 after the blank line", []],
+  const cases = [["FLOOR-GUARD KEEP test-script-changed apps/api/package.json:7 build step only", [777]],
+    ["ok.\n\nFLOOR-GUARD KEEP fg-0123456789 a.js:1 after the blank line", [777]], ["ok. FLOOR-GUARD CHANGE only, no keep", []],
     ["ok.\nFLOOR-GUARD KEEP fg-0123456789 a.js:1 own line", [777]],
     ["FLOOR-GUARD CHANGE scripts/floor-guard/floor-guard.mjs FLOOR-GUARD KEEP fg-0123456789 a b.ts:2 ok", [777]]];
   for (const [i, [summary, want]] of cases.entries()) {
@@ -1191,7 +1188,7 @@ test("AT23 (PR324-r4 sweep, rule 34): a verdict message that cannot be built pub
   assert.equal(M.comments.filter((c) => String(c.body ?? c).includes(sha)).length, 1, "one verdict comment");
 });
 
-test("AT23 (rule 35, PR324-r5-2): the watcher's Keep decision equals the merge path's own on a shared corpus", async () => {
+test("AT23 (rule 40 a, after PR326-r5): whenever the gate honours a Keep on the shared corpus, the watcher re-runs ci-gate", async () => {
   const { passVerdictText } = await import("../release/merge.mjs");
   const { applyDispositions } = await import("../floor-guard/floor-guard.mjs");
   const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
@@ -1210,7 +1207,7 @@ test("AT23 (rule 35, PR324-r5-2): the watcher's Keep decision equals the merge p
     // Codex PR326-r1-1: a carriage return ends a line for the owner's /^...$/m, so text after it is a new line.
     "FLOOR-GUARD KEEP fg-0123456789 prose\ra.js:1 a CR inside the line", `${K}\r tail after a CR`, `ok.\r${K} after a lone CR`,
     `ok.\n\r\n${K} after a CR-only line`,
-    // Codex PR326-r4-2 (rule 39): a well-formed Keep that names no reported hit is honoured by neither side.
+    // A well-formed Keep that names no reported hit: the gate honours none; the watcher may still start a re-run.
     "FLOOR-GUARD KEEP fg-0123456789 a.js:2 wrong line", "FLOOR-GUARD KEEP fg-abcdefabcd a.js:1 wrong id",
     "FLOOR-GUARD KEEP fg-0123456789 a.js:10 a longer line number", "FLOOR-GUARD KEEP fg-0123456789 a.js:1x no blank after the line",
     `FLOOR-GUARD KEEP fg-0123456789 b.js:1 wrong file ${K}`];
@@ -1222,7 +1219,7 @@ test("AT23 (rule 35, PR324-r5-2): the watcher's Keep decision equals the merge p
       { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
     M.prs = [{ number: 150 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
     const runner = path.join(dir, `runner-x-${i}.sh`);
-    fs.writeFileSync(runner, `#!/usr/bin/env bash\n${fgHits([hit])}cat > "${dir}/verdicts/$2.json" <<'JSON'\n${JSON.stringify({ verdict: "PASS", summary, findings: [] })}\nJSON\n`, { mode: 0o755 });
+    fs.writeFileSync(runner, `#!/usr/bin/env bash\ncat > "${dir}/verdicts/$2.json" <<'JSON'\n${JSON.stringify({ verdict: "PASS", summary, findings: [] })}\nJSON\n`, { mode: 0o755 });
     const r = await tick([], { REVIEW_RUNNER: runner });
     assert.equal(r.code, 0, r.out);
     const watcher = M.reruns.length > 0;
@@ -1232,7 +1229,9 @@ test("AT23 (rule 35, PR324-r5-2): the watcher's Keep decision equals the merge p
     const text = await passVerdictText(gh, "kkarnati1980/devos", 150 + i, sha, `PR${150 + i}-r1`, "kkarnati1980");
     assert.notEqual(text, null, `case ${i}: the merge path finds the watcher's PASS comment`);
     const gate = applyDispositions({ exit: 1, sha, hits: [hit] }, { sha, source: "codex", text }).exit === 0;
-    assert.equal(watcher, gate, `case ${i} ${JSON.stringify(summary)}: watcher re-run ${watcher}, gate honours a Keep ${gate}`);
+    // Rule 40 (a): one-way. The watcher's re-run is a superset of the gate's decision (it parses no Keep).
+    if (gate) assert.ok(watcher, `case ${i} ${JSON.stringify(summary)}: the gate honours a Keep, so the watcher must re-run`);
+    assert.equal(watcher, summary.includes("FLOOR-GUARD KEEP"), `case ${i}: a re-run exactly when the Summary has the marker text`);
   }
 });
 
@@ -1339,7 +1338,7 @@ test("AT22 (rule 37, PR326-r1-3): a re-run is proved by run_attempt: a stop befo
   const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
   fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
   const keep = path.join(dir, "runner-keep37.sh");
-  fs.writeFileSync(keep, `#!/usr/bin/env bash\n${fgHits()}printf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:7 build step only", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  fs.writeFileSync(keep, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:7 build step only", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
   const setup = (n, sha) => {
     reset();
     M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
@@ -1484,43 +1483,14 @@ test("AT23 (rule 39, PR326-r4-1): landed means newest: an older matching final s
   assert.equal(M.statuses.length, n, "nothing POSTed");
 });
 
-test("AT22 (rule 39, PR326-r4-2): a Keep re-runs ci-gate only when it names a hit stored for that head; no list, no re-run", async () => {
-  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
-  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
-  const summary = "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:7 build step only";
-  const cases = [["right id and line", fgHits([{ id: "fg-0123456789", file: "a.js", line: 7 }]), [777]],
-    ["wrong line", fgHits([{ id: "fg-0123456789", file: "a.js", line: 8 }]), []],
-    ["wrong id", fgHits([{ id: "fg-abcdefabcd", file: "a.js", line: 7 }]), []],
-    ["no hit list", "", []],
-    ["a list for another SHA", `jq -n --argjson h '${JSON.stringify(HITS)}' '{sha: "${"0".repeat(40)}", hits: $h}' > "${dir}/verdicts/$2.fghits.json"\n`, []]];
-  for (const [i, [name, line, want]] of cases.entries()) {
-    reset();
-    const sha = (0xa0 + i).toString(16).repeat(20);
-    M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
-      { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
-    M.prs = [{ number: 200 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
-    const runner = path.join(dir, `runner-hits-${i}.sh`);
-    fs.writeFileSync(runner, `#!/usr/bin/env bash\n${line}printf '%s' '${JSON.stringify({ verdict: "PASS", summary, findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
-    const r = await tick([], { REVIEW_RUNNER: runner });
-    assert.equal(r.code, 0, r.out);
-    assert.deepEqual(M.reruns, want, `${name}: ${r.out}`);
-    if (want.length === 0) {
-      assert.ok(fs.existsSync(path.join(W(), `${sha}.cigate-none`)), `${name}: decided once`);
-      const r2 = await tick([], { REVIEW_RUNNER: runner });
-      assert.doesNotMatch(r2.out, /no re-run$/m, `${name}: not decided again on the next tick`);
-      assert.deepEqual(M.reruns, [], name);
-    }
-  }
-});
-
 test("AT22 (rule 39, PR326-r4-3): a stored PASS published by the head loop or the drain, or a pending re-run after its PR moved, still re-runs ci-gate once", async () => {
   const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
   fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
   const verdict = JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:7 build step only", findings: [] });
   const stop = path.join(dir, "runner-stop39.sh");
-  fs.writeFileSync(stop, `#!/usr/bin/env bash\n${fgHits()}printf '%s' '${verdict}' > "${dir}/verdicts/$2.json"\nkill -9 $PPID\n`, { mode: 0o755 });
+  fs.writeFileSync(stop, `#!/usr/bin/env bash\nprintf '%s' '${verdict}' > "${dir}/verdicts/$2.json"\nkill -9 $PPID\n`, { mode: 0o755 });
   const ok = path.join(dir, "runner-ok39.sh");
-  fs.writeFileSync(ok, `#!/usr/bin/env bash\n${fgHits()}printf '%s' '${verdict}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  fs.writeFileSync(ok, `#!/usr/bin/env bash\nprintf '%s' '${verdict}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
   const red = () => [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
     { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
   const pr = (n, s) => [{ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
@@ -1558,4 +1528,49 @@ test("AT22 (rule 39, PR326-r4-3): a stored PASS published by the head loop or th
   const src = fs.readFileSync(WATCH, "utf8");
   const calls = src.split("\n").filter((l) => /\bpublish "\$/.test(l) && !/^\s*#/.test(l));
   assert.deepEqual(calls.map((l) => l.trim()), ['publish "$1" "$2" || return 1'], "publish is called only inside finish");
+});
+
+test("AT23 (rule 40 b, PR326-r5-1): a codex-review status pushed off page 1 by 100 newer statuses is still found; nothing is POSTed twice", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "a4b5c6d7".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 220, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-40b.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  M.hangStatusStored = true;   // GitHub stores the final status, but its answer is lost
+  await tick([], { REVIEW_RUNNER: runner });
+  M.hangStatusStored = false;
+  assert.ok(fs.existsSync(path.join(W(), `${sha}.status-tried`)));
+  for (let i = 0; i < 120; i++) M.statuses.push({ sha, creator: { login: "kkarnati1980" }, context: `ci/${i}`, state: "success", description: "x", created_at: "2026-12-04T00:00:00Z" });
+  const n = M.statuses.filter((x) => x.context === "codex-review").length;
+  const r = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /final status already on the commit/, r.out);
+  assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, n, "no second final status");
+  assert.ok(M.reqs.some((q) => /\/statuses$/.test(q)), "the list was read");
+});
+
+test("AT22 (rule 40 b, PR326-r5-2): a run answer missing its status, conclusion or run_attempt is read again next tick, never taken as not failed", async () => {
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const verdict = JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:7 build step only", findings: [] });
+  for (const [i, field] of ["status", "conclusion", "run_attempt"].entries()) {
+    reset(); clear();
+    const sha = (0xb0 + i).toString(16).repeat(20);
+    M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+      { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+    M.prs = [{ number: 230 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const runner = path.join(dir, `runner-40b-${i}.sh`);
+    fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${verdict}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+    M.runDrop = field;
+    const r1 = await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(r1.code, 0, r1.out);
+    assert.match(r1.out, /not a complete answer/, `${field}: ${r1.out}`);
+    assert.deepEqual(M.reruns, [], `${field}: no re-run from an incomplete answer`);
+    assert.ok(!fs.existsSync(path.join(W(), `${sha}.cigate-rerun`)), `${field}: not marked done`);
+    const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+    assert.equal(r2.code, 0, r2.out);
+    assert.deepEqual(M.reruns, [777], `${field}: the complete answer next tick re-runs once`);
+  }
 });
