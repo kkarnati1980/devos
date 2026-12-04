@@ -1029,44 +1029,7 @@ test("AT17 (PR310-r1-2): a first --dry-run on a fresh, unseeded state dir create
   }
 });
 
-// ---- Part a1-1 (DEVOS-280): env-file trust in both modes (rule 26) and App-line validation (rules 1 and 28). ----
-const APP_KEY_PEM = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" });
-// A $DIR in App mode: a valid id and RSA key, a runner that marks that it ran, and per-tick work an App-mode tick must
-// not do (a green unreviewed head, a PR without a contract line, a pending publication and a pending retry).
-function appModeDir(envText) {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), "rwa1-"));
-  const key = path.join(d, "github-app-424242.pem");
-  fs.writeFileSync(key, APP_KEY_PEM, { mode: 0o600 });
-  const text = envText ? envText(key) : `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${key}\n`;
-  fs.writeFileSync(path.join(d, "github-review.env"), text, { mode: 0o600 });
-  fs.mkdirSync(path.join(d, "verdicts"));
-  const ran = path.join(d, "verdicts", "ran");
-  const runner = path.join(d, "runner.sh");
-  fs.writeFileSync(runner, `#!/usr/bin/env bash\ntouch "${ran}"\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"\n`, { mode: 0o755 });
-  M.green = true;
-  M.prs = [prObj(401, crypto.randomBytes(20).toString("hex")), prObj(402, crypto.randomBytes(20).toString("hex"), "no contract line here")];
-  const w = path.join(d, "watch"); fs.mkdirSync(w, { mode: 0o700 });
-  const c = crypto.randomBytes(20).toString("hex"), e = crypto.randomBytes(20).toString("hex");
-  fs.writeFileSync(path.join(w, `${c}.pr`), "399\n");
-  fs.writeFileSync(path.join(w, `${c}.msg`), `### Codex review PR399-r1 — **PASS**\n\n- **Commit:** \`${c}\`\n`);
-  fs.writeFileSync(path.join(w, `${c}.state`), "success Codex PASS (PR399-r1)\n");
-  fs.writeFileSync(path.join(w, `${e}.fails`), "1\n"); fs.writeFileSync(path.join(w, `${e}.retry_at`), "1\n");
-  return { d, key, ran, runner };
-}
-function assertAppNoWork(r, label, ran) {
-  assert.equal(r.code, 0, `${label}: ${r.out}`);
-  assert.ok(!fs.existsSync(ran), `${label}: the runner never ran`);
-  assert.equal(M.comments.length, 0, `${label}: no comment of any kind`);
-  assert.deepEqual(M.statuses.filter((x) => x.context !== "codex-review-watch"), [], `${label}: no status but the heartbeat`);
-  assert.deepEqual(M.reruns, [], `${label}: no ci-gate re-run`);
-  for (const b of beats()) assert.match(b.description, /^alive at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ, \d+ open PRs, App mode: no PR work \(not ready\)$/, `${label}: the heartbeat says so`);
-  const writes = M.reqs.filter((q) => !q.startsWith("GET ") && q !== `POST /repos/kkarnati1980/devos/statuses/${MAIN}`);
-  assert.deepEqual(writes, [], `${label}: no write but the heartbeat`);
-  assert.ok(!M.reqs.some((q) => /\/app\/|\/installation/.test(q)), `${label}: no App call`);
-  assert.ok(!r.out.includes(TOKEN), `${label}: the token is never printed`);
-  assert.doesNotMatch(r.out, /BEGIN RSA/);
-}
-
+// ---- Part a1-1a-i (DEVOS-280): hardening (rules 30-36). The App and env-trust tests move to a1-1a-ii. ----
 test("AT23 (PR323-r3-1, rule 30): a token read that fails after printing the whole token stops the tick before any request", async () => {
   reset(); clear();
   const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-tr-"));
@@ -1228,7 +1191,9 @@ test("AT23 (rule 35, PR324-r5-2): the watcher's Keep decision equals the merge p
     `FLOOR-GUARD CHANGE scripts/floor-guard/floor-guard.mjs ${K} after a CHANGE`, `ok. \t ${K}`,
     "FLOOR-GUARD KEEP fg-0123456789   FLOOR-GUARD CHANGE scripts/floor-guard/floor-guard.mjs",
     "FLOOR-GUARD KEEP test-script-changed a.js:1 no fg id", "FLOOR-GUARD KEEP fg-0123456789 \t ",
-    `ok.\r\n${K} after CRLF`, `ok.\r\n\r\n${K} after a CRLF blank line`, "no marker at all"];
+    `ok.\r\n${K} after CRLF`, `ok.\r\n\r\n${K} after a CRLF blank line`, "no marker at all",
+    `${K}\u00a0after a no-break space`, `ok.\u2028${K} after a line separator`, `ok.\n\u00a0\u2028\n${K} after a Unicode-blank line`,
+    `ok.\u2028\u2028${K} after two line separators`, "FLOOR-GUARD KEEP fg-0123456789\u00a0a.js:1 no-break space before the file", `ok.\n\u3000${K} after an ideographic space`];
   const hit = { id: "fg-0123456789", file: "a.js", line: 1 };
   for (const [i, summary] of corpus.entries()) {
     reset();
@@ -1276,4 +1241,28 @@ test("AT23 (rule 36, PR324-r5-1): a stored verdict whose message was not built i
   const c = M.comments.filter((x) => String(x.body).includes(sha));
   assert.equal(c.length, 1);
   assert.match(c[0].body, /\*\*Contract:\*\* `docs\/modules\/S4\.md`/, "the contract recorded at review time");
+});
+
+test("AT23 (rule 34, a1-1a-i pre-review 1): a comment marker that cannot be written never leads to a second verdict comment", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "5e6f7a8b".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 180, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-touch.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-touch-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v touch"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "touch"), `#!/bin/sh\ncase "$*" in *.commented) exit 1;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    for (let k = 0; k < 2; k++) {
+      const r = await tick([], { REVIEW_RUNNER: runner, PATH: `${shim}:${process.env.PATH}` });
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /cannot mark the comment posted/, r.out);
+    }
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  const r3 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r3.code, 0, r3.out);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 1, "exactly one verdict comment over three ticks");
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length, 1, r3.out);
 });

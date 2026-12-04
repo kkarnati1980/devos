@@ -291,18 +291,27 @@ rerun_cigate() {  # sha
   # ^\s*FLOOR-GUARD KEEP fg-<10 hex> <rest>$, honouring one only when <rest> starts with "<file>:<line>". The same steps
   # are taken here in bash, so the watcher re-runs ci-gate for a Keep the gate can honour (inline ones included) and for
   # no text it ignores; the rule 35 test runs both sides on one corpus.
-  local line keep=0 first=1 block=""
+  local line keep=0 first=1 block="" t u
+  # JS \s and trim() also cover Unicode blanks (pre-review finding 2), but only where the owner uses them: the blank
+  # line that ends the block (trim), the blanks before a KEEP (^\s*) and the one after <file>:<line> (\s). The
+  # literal spaces inside "FLOOR-GUARD KEEP fg-<id> " stay ASCII, as in the owner's regex. U+2028/U+2029 become line
+  # ends once the block is taken, where the owner's /^...$/m treats them as line terminators.
+  local LS=$'\xe2\x80\xa8' PS=$'\xe2\x80\xa9'
+  local UB=($'\xc2\xa0' $'\xe1\x9a\x80' $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' $'\xe2\x80\x83' $'\xe2\x80\x84'
+    $'\xe2\x80\x85' $'\xe2\x80\x86' $'\xe2\x80\x87' $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a' "$LS" "$PS"
+    $'\xe2\x80\xaf' $'\xe2\x81\x9f' $'\xe3\x80\x80' $'\xef\xbb\xbf')
+  local UBRE; printf -v UBRE '%s|' "${UB[@]}"; UBRE="(${UBRE%|})"
   while IFS= read -r line; do
-    if (( ! first )) && [[ "$line" =~ ^[[:space:]]*$ ]]; then break; fi
+    t="$line"; for u in "${UB[@]}"; do t="${t//"$u"/}"; done
+    if (( ! first )) && [[ "$t" =~ ^[[:space:]]*$ ]]; then break; fi
     if (( first )); then block="$line"; first=0; else block="$block"$'\n'"$line"; fi
   done <<<"$summ"
-  # Codex PR324-r5-2 (rule 35): the blanks before each marker are removed with it, exactly as passVerdictText's
-  # replace(/[ \t]*(FLOOR-GUARD (?:KEEP|CHANGE) )/g, "\n$1") does, so no blank-only remainder can satisfy `.+`.
+  block="${block//"$LS"/$'\n'}"; block="${block//"$PS"/$'\n'}"
   cap block sed -E 's/[ \t]*(FLOOR-GUARD (KEEP|CHANGE) )/\n\1/g' <<<"$block" || return 0
   while IFS= read -r line; do
     # applyDispositions keeps a hit only when the rest after the id starts with "<file>:<line>" followed by a blank or
     # the line end, so a rest that is blank, or names no file:line, can never be honoured (rule 35 cross-check).
-    [[ "$line" =~ ^[[:space:]]*FLOOR-GUARD\ KEEP\ fg-[0-9a-f]{10}\ [^[:space:]].*:[0-9]+([[:space:]].*)?$ ]] && keep=1
+    [[ "$line" =~ ^([[:space:]]|$UBRE)*FLOOR-GUARD\ KEEP\ fg-[0-9a-f]{10}\ [^[:space:]].*:[0-9]+(([[:space:]]|$UBRE).*)?$ ]] && keep=1
   done <<<"$block"
   (( keep )) || return 0
   # Rule 34 (PR324-r4 sweep): the run id is read by cap; an unreadable marker is retried next tick, never taken as "none".
@@ -318,10 +327,13 @@ rerun_cigate() {  # sha
   fi
   if [[ $DRY -eq 1 ]]; then log "${sha:0:7}: WOULD re-run ci-gate run $id"; return 0; fi
   printf '{}' > "$TMP/rerun.json" || { log "${sha:0:7}: cannot write the re-run request; retry next tick"; return 0; }
+  # Rule 34 (pre-review finding 1): the done marker is written ahead of the POST, so a marker that cannot be written
+  # means no POST (no repeated re-runs); a refused POST removes it again so the re-run is retried on a later tick.
+  : > "$STATE/$sha.cigate-rerun" || { log "${sha:0:7}: cannot record the re-run; retry next tick"; return 0; }
   if gh_api POST "/repos/$REPO/actions/runs/$id/rerun" "$TMP/rerun.json" >/dev/null; then
-    touch "$STATE/$sha.cigate-rerun" || log "${sha:0:7}: cannot mark the re-run done"
     log "${sha:0:7}: re-ran ci-gate run $id after a PASS with FLOOR-GUARD KEEP"
   else
+    rm -f -- "$STATE/$sha.cigate-rerun" || log "${sha:0:7}: cannot clear the re-run record; the re-run is not retried"
     log "${sha:0:7}: ci-gate re-run failed (the token needs 'Actions: Read and write'); retry next tick"
   fi
 }
@@ -371,7 +383,7 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
     if [[ $seen -eq 0 ]]; then
       # DEVOS-106: an earlier POST timed out on our side but GitHub completed it; never post the verdict twice.
       log "PR #$pr ${sha:0:7}: verdict comment already on the PR (earlier POST completed after its timeout)"
-      touch "$STATE/$sha.commented"
+      touch "$STATE/$sha.commented" || { log "PR #$pr ${sha:0:7}: cannot mark the comment posted; will retry"; return 1; }   # rule 34: never fall through to a POST
     elif [[ $seen -eq 2 ]]; then
       log "PR #$pr ${sha:0:7}: cannot check the PR's comments; comment retry deferred to the next tick"
     fi
@@ -379,7 +391,7 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
   if [[ ! -e "$STATE/$sha.commented" && $seen -ne 2 ]]; then
     # Rule 34: no POST unless the attempt is recorded, so a lost answer is always checked before a second POST.
     : > "$STATE/$sha.comment-tried" || { log "PR #$pr ${sha:0:7}: cannot record the comment attempt; will retry"; return 1; }
-    if comment "$pr" "$STATE/$sha.msg"; then touch "$STATE/$sha.commented" || log "PR #$pr ${sha:0:7}: cannot mark the comment posted"; else log "PR #$pr ${sha:0:7}: comment failed; will retry"; fi
+    if comment "$pr" "$STATE/$sha.msg"; then touch "$STATE/$sha.commented" || { log "PR #$pr ${sha:0:7}: cannot mark the comment posted; the next tick finds it on the PR"; return 1; }; else log "PR #$pr ${sha:0:7}: comment failed; will retry"; fi
   fi
   if [[ ! -e "$STATE/$sha.statused" ]]; then
     read -r st desc < "$STATE/$sha.state" && [[ "$st" =~ ^(success|failure|error)$ ]] \
@@ -545,6 +557,7 @@ for i in $(seq 0 $((count - 1))); do
     if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; continue; fi
     label="$(cat "$STATE/$sha.label" 2>/dev/null || echo "PR${pr}-manual")"
     echo "$pr" > "$STATE/$sha.pr"   # recorded before publishing, so the drain can finish it later
+    echo "${contract:-unknown}" > "$STATE/$sha.contract"   # rule 36
     verdict_msg "$sha" "$label" "${contract:-unknown}" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
     publish "$pr" "$sha" && log "PR #$pr ${sha:0:7}: stored verdict published"
     continue
