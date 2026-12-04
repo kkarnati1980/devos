@@ -114,10 +114,19 @@ test("AT5 handoff data cannot break out of its envelope and is bounded", () => {
   assert.ok(d.handoff.failedAttempts[0].diff.endsWith("…[truncated]"));
   const many = decideNext(TASK, [fail("r1", "internal", { errors: [...Array.from({ length: 29 }, (_, i) => `e${i}`), "y".repeat(5_000)], artifacts: Array.from({ length: 80 }, (_, i) => `a${i}`) })]);
   const fa = many.handoff.failedAttempts[0];
-  assert.equal(fa.errors.length, 21);
-  assert.equal(fa.errors[20], "…[10 more truncated]");
-  assert.equal(fa.artifacts.length, 51);
-  assert.equal(fa.artifacts[50], "…[30 more truncated]");
+  // Each list limit includes its marker item (Codex PR276-r6).
+  assert.equal(fa.errors.length, 20);
+  assert.equal(fa.errors[18], "e18");
+  assert.equal(fa.errors[19], "…[11 more truncated]");
+  assert.equal(fa.artifacts.length, 50);
+  assert.equal(fa.artifacts[48], "a48");
+  assert.equal(fa.artifacts[49], "…[31 more truncated]");
+  // A list exactly at its limit is kept whole, with no marker.
+  const full = decideNext(TASK, [fail("r1", "internal", { errors: Array.from({ length: 20 }, (_, i) => `e${i}`), artifacts: Array.from({ length: 50 }, (_, i) => `a${i}`) })]).handoff.failedAttempts[0];
+  assert.equal(full.errors.length, 20);
+  assert.equal(full.errors[19], "e19");
+  assert.equal(full.artifacts.length, 50);
+  assert.equal(full.artifacts[49], "a49");
   const long = decideNext(TASK, [fail("r1", "internal", { errors: ["z".repeat(5_000)], artifacts: ["h".repeat(900)], runId: "i".repeat(300) })]).handoff.failedAttempts[0];
   // Every cut field, marker included, is exactly at its limit.
   assert.equal(long.errors[0].length, 4_000);

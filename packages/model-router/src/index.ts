@@ -171,10 +171,14 @@ const MAX_ID_CHARS = 200;
 /** Cuts `s` so the result, marker included, is at most `max` characters. */
 const cut = (s: string, max: number, mark: string): string => (s.length > max ? s.slice(0, Math.max(0, max - mark.length)) + mark : s);
 
-/** Keeps the first `max` items and, when some are dropped, adds one marker item saying how many. */
+/**
+ * At most `max` items, marker included: a list that fits is kept whole; a longer one keeps its first `max - 1`
+ * items and ends with one marker item saying how many were dropped (Codex PR276-r6).
+ */
 function capList(items: readonly string[], max: number, each: number): string[] {
-  const kept = items.slice(0, max).map((e) => cut(e, each, " …[truncated]"));
-  if (items.length > max) kept.push(`…[${items.length - max} more truncated]`);
+  const keep = items.length > max ? max - 1 : items.length;
+  const kept = items.slice(0, keep).map((e) => cut(e, each, " …[truncated]"));
+  if (keep < items.length) kept.push(`…[${items.length - keep} more truncated]`);
   return kept;
 }
 
