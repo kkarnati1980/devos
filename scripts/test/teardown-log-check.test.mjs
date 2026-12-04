@@ -1,0 +1,93 @@
+// DEVOS-284 follow-up (docs/modules/server-agent.md "teardown-log.sh"): the teardown-log server check against a fake
+// `docker` on PATH. AT-TL1 skipped without docker / container; AT-TL2 keeps only fixed-shape teardown lines, rebuilt;
+// AT-TL3 drops anything else (free text, secrets, bad ids) and counts it; AT-TL4 fails when docker fails.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, symlinkSync, existsSync, chmodSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const root = new URL("../../", import.meta.url).pathname;
+const CHECK = join(root, "scripts/server/checks/teardown-log.sh");
+const ID = "abcdef012345";
+const P = "5d245990-9221-4e50-ae31-dca84bc8c791";
+const A = "a1c2755e-1111-4222-8333-444455556666";
+
+const FAKE = `#!/usr/bin/env bash
+case "$1" in
+  ps) [[ -n "\${FAKE_PS:-}" ]] && echo "$FAKE_PS"; exit "\${FAKE_PS_RC:-0}" ;;
+  logs) cat "$FAKE_DIR/log.txt"; echo "stderr noise" >&2; exit "\${FAKE_LOGS_RC:-0}" ;;
+esac
+exit 0
+`;
+
+function run(lines, env = {}, { docker = true } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "tl-"));
+  for (const tool of ["bash", "sed", "grep", "head", "tail", "timeout", "tr", "cat", "jq"]) {
+    for (const d of ["/usr/bin", "/bin", "/usr/local/bin"]) if (existsSync(join(d, tool))) { try { symlinkSync(join(d, tool), join(dir, tool)); } catch {} break; }
+  }
+  if (docker) { writeFileSync(join(dir, "docker"), FAKE); chmodSync(join(dir, "docker"), 0o755); }
+  writeFileSync(join(dir, "log.txt"), lines.map((l) => (typeof l === "string" ? l : JSON.stringify(l))).join("\n") + (lines.length ? "\n" : ""));
+  const r = spawnSync(join(dir, "bash"), [CHECK], { env: { PATH: dir, FAKE_DIR: dir, FAKE_PS: ID, ...env }, encoding: "utf8", timeout: 30_000 });
+  return { code: r.status, out: r.stdout + r.stderr };
+}
+
+const ts = "2026-12-04T12:44:01.123Z";
+
+test("AT-TL1: skipped (3) without docker or without a running API container", () => {
+  assert.equal(run([], {}, { docker: false }).code, 3);
+  const r = run([], { FAKE_PS: "" });
+  assert.equal(r.code, 3);
+  assert.match(r.out, /^skipped: no running DevOS API container/);
+});
+
+test("AT-TL2: fixed-shape teardown lines are kept and rebuilt, with the newest api-started flags", () => {
+  const r = run([
+    { ts, level: "info", msg: "api-started", port: 3001, teardownSweep: true, linearSync: true },
+    { ts, level: "info", msg: "unrelated-line", code: "x" },
+    { ts, level: "warn", msg: "teardown-purge-stopped", projectId: P, approvalId: A, code: "provider_error", reason: "delete:linear/project:graphql-bad-user-input" },
+    { ts, level: "warn", msg: "teardown-sweep-off", code: "linear-sync-disabled" },
+  ]);
+  assert.equal(r.code, 0, r.out);
+  const out = r.out.trim().split("\n");
+  assert.equal(out[0], "teardown log of the running API container: 2 line(s) kept, 0 dropped (unexpected shape)");
+  assert.equal(out[1], `api-started: ${ts} teardownSweep=true linearSync=true`);
+  assert.equal(out[2], `${ts} teardown-purge-stopped code=provider_error reason=delete:linear/project:graphql-bad-user-input project=5d245990 approval=a1c2755e`);
+  assert.equal(out[3], `${ts} teardown-sweep-off code=linear-sync-disabled`);
+  assert.doesNotMatch(r.out, /stderr noise|unrelated/);
+});
+
+test("AT-TL3: a line with free text, an extra-shaped field or a bad id is dropped and counted, never printed", () => {
+  const secret = "lin_api_SECRETSECRET";
+  const r = run([
+    { ts, level: "warn", msg: "teardown-purge-stopped", code: "provider_error", reason: `has spaces ${secret}` },
+    { ts, level: "warn", msg: "teardown-purge-stopped", code: "provider_error", projectId: "not-a-uuid" },
+    { ts: "yesterday", level: "warn", msg: "teardown-purged" },
+    `{"ts":"${ts}","msg":"teardown-purged","code":"${secret.toLowerCase()} x"}`,
+    `not json "msg":"teardown-purged"`,
+    { ts, level: "info", msg: "api-started", teardownSweep: "yes", linearSync: true },
+  ]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /0 line\(s\) kept, 6 dropped/);
+  assert.match(r.out, /api-started: not in the last 50000 lines/);
+  assert.doesNotMatch(r.out, /SECRET|secret|has spaces|not-a-uuid/);
+});
+
+test("AT-TL4: only the newest lines are shown (bounded under the agent's 20-line comment)", () => {
+  const many = Array.from({ length: 40 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `c${i}` }));
+  const r = run(many);
+  assert.equal(r.code, 0);
+  const out = r.out.trim().split("\n");
+  assert.equal(out.length, 2 + 15);
+  assert.match(out[out.length - 1], /code=c39$/);
+  assert.match(out[0], /40 line\(s\) kept/);
+});
+
+test("AT-TL5: a docker failure is a failure (1), not a pass", () => {
+  assert.equal(run([], { FAKE_PS_RC: "1" }).code, 1);
+  const r = run([{ ts, msg: "teardown-purged" }], { FAKE_LOGS_RC: "1" });
+  assert.equal(r.code, 1);
+  assert.match(r.out, /could not be read/);
+  assert.equal(run([], { FAKE_PS: "NOT-AN-ID" }).code, 1);
+});

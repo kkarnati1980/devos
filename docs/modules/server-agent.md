@@ -155,3 +155,21 @@ On a connection error curl prints `%{http_code}` as `000` itself, and the old `|
 - **Effect timing (Codex PR294-r1):** a SHA is deployed by the agent process that was running before it installed that SHA (as for v1.7.0): `self_update` replaces the files, but the running process keeps its loaded `deploy` function. So the deploy of this version's own merge SHA still sends no mirror settings, and the **next** main SHA deployed after it is the one that switches the mirror on. Runner A merges the next PR (any reviewed change) for that, and the G2 run waits for it.
 - **Tests:** `server-agent.test.mjs` "v1.9.0 (DEVOS-269)": the upsert carries both entries with their exact values and flags (newer and older Coolify schema) and replaces stored ones; a wrong value, a missing entry, a non-runtime entry or a second copy with another value on the read-back starts no deploy; with hidden values, one copy of each deploys and a second copy or a missing entry does not; a malformed constant (`Listed`, `on`, a comma list, an empty list) upserts nothing and starts no deploy. The existing provisioning cases now expect the two keys in the upsert.
 - **Install:** on the allow-list, so it self-updates when this merges; KK runs nothing.
+
+## `teardown-log.sh` (4 Dec 2026, DEVOS-284 follow-up, runner A)
+**Why.** The G2 purge of `devos-g2-run` stopped twice with a code the dashboard could not name, and the teardown job writes its fixed stop code and reason (`teardown-sweep.ts` `stopReason`) only to the API's log. No runner can read that log, so the cause stayed unknown. This check puts those log lines into the server-check comment.
+
+**What it does.** Reads the running API container's stdout (`docker logs --tail 50000`, at most 64 MB, 30 s), keeps only JSON lines whose `msg` is `teardown-*` or `api-started`, and prints each one rebuilt from fixed fields: `ts`, `msg`, `code`, `reason`, and the first 8 characters of `projectId` and `approvalId`. A field that does not match its shape (codes `[a-z0-9][a-z0-9_:/.-]{0,79}`, ids UUIDs, `ts` ISO UTC) drops the whole line, which is only counted. It prints the newest 15 lines (under the agent's 20-line comment) and whether the newest `api-started` line has `teardownSweep` and `linearSync` on.
+
+**Decisions.**
+- Informational: exit 0 whenever the log was read, whatever it shows; 1 when docker, the log read or jq fails; 3 when DevOS is not deployed. A purge stop is diagnosed from its lines, never turned into a server-check failure here (G2's own check, `g2-run`, decides pass or fail).
+- No app change: the teardown job's log lines already carry only fixed codes. Rebuilding every printed line from shape-checked fields means even an unexpected log line can only be dropped, never echoed. Codes are lowercase-only, so a mixed-case token cannot pass as a code.
+- Limit: the log covers the current container only, so a stop from before the last deploy is not shown. The next purge attempt after this deploy is.
+
+| AT | Test (`scripts/test/teardown-log-check.test.mjs`) |
+|---|---|
+| AT-TL1 | Skipped (3) without docker or without a running API container |
+| AT-TL2 | Fixed-shape teardown lines are kept and rebuilt; the newest `api-started` flags are shown |
+| AT-TL3 | Free text, a bad id or a bad timestamp drops the line (counted, never printed) |
+| AT-TL4 | Only the newest 15 lines are shown |
+| AT-TL5 | A docker failure is exit 1 |
