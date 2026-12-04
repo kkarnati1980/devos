@@ -227,8 +227,8 @@ gh_all() {
 }
 
 FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, never by workflow name
-# Rule 41 (design note after Codex PR330-r3): one definition of a complete workflow-run answer, used by every read of
-# a run (the list in ci_green and the single run in rerun_cigate). Every field a decision uses is present, key
+# Rule 41 (design note after Codex PR330-r3): one definition of a complete workflow-run answer. Part A uses it for the
+# run list in ci_green; part B (#330 split) also uses it for the single-run read in rerun_cigate. Every field a decision uses is present, key
 # included, in its documented form: an integer id, a status from GitHub's list and, once completed, one of its
 # conclusions (null before). ci_green also needs workflow_id and path to group and match runs; workflow_id is a positive
 # integer. Rule 42 (design note after Codex PR330-r5-1): the latest run of a workflow is the one with the highest id
@@ -441,7 +441,7 @@ for i in $(seq 0 $((count - 1))); do
     continue
   fi
   set +e; ci_green "$sha"; ci=$?; set -e
-  if [[ $ci -eq 3 ]]; then log "PR #$pr ${sha:0:7}: cannot read workflow runs - the token needs 'Actions: Read'"; unreadable=$((unreadable + 1)); continue; fi
+  if [[ $ci -eq 3 ]]; then log "PR #$pr ${sha:0:7}: cannot read workflow runs - the token needs 'Actions: Read' (or the answer was incomplete; see the line above)"; unreadable=$((unreadable + 1)); continue; fi
   # Pre-review L1: a head that is green (or red for another reason) carries no stale floor-guard marker.
   if [[ $ci -ne 4 && $ci -ne 3 && $DRY -eq 0 ]]; then rm -f "$STATE/$sha.fgred"; fi
   if [[ $ci -eq 4 ]]; then

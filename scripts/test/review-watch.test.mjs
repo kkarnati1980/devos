@@ -1067,10 +1067,18 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
   M.prs = pr(430, s3);
   await tick([], { REVIEW_RUNNER: runner });
   assert.equal(fs.readFileSync(path.join(W(), `${s3}.fgred`), "utf8").trim(), "777");
+  // floor guard red with no ci-gate run: reviewable, and the record is none
+  reset();
+  const s4 = "a4e0".repeat(10); scrub(s4);
+  M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }];
+  M.prs = pr(431, s4);
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(fs.readFileSync(path.join(W(), `${s4}.fgred`), "utf8").trim(), "none");
+  assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s4}.json`)), true, "reviewed for Keep lines");
   // and the jq source of ci_green carries no `//` default
   const src = fs.readFileSync(WATCH, "utf8");
   const cg = src.slice(src.indexOf("ci_green() {"), src.indexOf("\n}\n", src.indexOf("ci_green() {")))
     .split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
-  assert.doesNotMatch(cg, /\/\/ (empty|")/, "ci_green has no jq default");
+  assert.doesNotMatch(cg, /\/\/\s*\S/, "ci_green has no jq default (`//` alternative operator)");
   assert.doesNotMatch(cg, /max_by\(\.created_at\)/, "order is by id");
 });
