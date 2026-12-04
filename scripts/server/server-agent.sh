@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # DevOS — server agent: self-update, deploy-on-PASS and server checks for each passing main SHA (DEVOS-74)
-# Version: 1.9.0
+# Version: 1.10.0
+# v1.10.0 (DEVOS-258, G2-run end): the G2 run is done (`g2-run` = pass on d466cefd, purged, Linear 0 active), so the
+# mirror goes off as v1.9.0 promised (decision 0039): the MIRROR_SYNC constant is off, sent as DEVOS_LINEAR_SYNC=off, which the api
+# reads as off (M2.6-d). DEVOS_LINEAR_SYNC_PROJECTS keeps its slug and is ignored while the sync is off.
 # v1.9.0 (DEVOS-269, G2-run part 3): the same upsert also sets the M2.6 Linear mirror for the G2 throwaway-project run, on
 # KK's "G2 Linear test: yes" (DEVOS-46, 1 Dec 2026): DEVOS_LINEAR_SYNC=listed:devos-g2-run (M2.6-e: the list is in the
 # same setting, so only that project is mirrored and a stale DEVOS_LINEAR_SYNC_PROJECTS is ignored; that key is still
@@ -282,7 +285,8 @@ self_update() {  # sha -> installs the allow-list at sha; 0 only if every step s
 # v1.9.0 (DEVOS-269): the Linear mirror settings, fixed in this reviewed script (decision 0039). Only KK's answer on
 # DEVOS-46 allows the mirror; `listed` (M2.6-d, fail closed) keeps it to the G2 run's one project even if the list
 # were lost, and `on` is refused here because with `on` a blank list means every project (Codex PR294-r2).
-MIRROR_SYNC='listed'
+# v1.10.0 (DEVOS-258): off again now that the G2 run is purged (decision 0039: the mirror was for that one run).
+MIRROR_SYNC='off'
 MIRROR_PROJECTS='devos-g2-run'
 CF_MODERN=false   # set by set_git_sha_env from the first env read of each deploy (Codex PR214-r15)
 OWNER_RE='^[A-Za-z0-9][A-Za-z0-9-]{0,38}$'
