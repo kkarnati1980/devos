@@ -1182,6 +1182,11 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
     ["two total_counts and two conclusions", (t) => t.replace('"total_count":1,', '"total_count":2,"total_count":1,').replace('"conclusion":"success"', '"conclusion":"failure","conclusion":"success"')],
     ["two conclusions", (t) => t.replace('"conclusion":"success"', '"conclusion":"failure","conclusion":"success"')],
     ["a repeated name in a nested object", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":{"y":1,"y":2}')],
+    // PR333-r2-1: a repeated name whose values are containers with different leaves, or a scalar then a container.
+    ["a repeated object member with different leaves", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":{"a":1},"x":{"b":2}')],
+    ["a scalar then an object under one name", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":1,"x":{"y":2}')],
+    ["two empty objects under one name", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":{},"x":{}')],
+    ["a repeated top-level list", (t) => t.replace('"workflow_runs":', '"workflow_runs":[],"workflow_runs":')],
     ["invalid UTF-8 in path", (t) => { const [a, b] = t.split(".github/workflows/"); return Buffer.concat([Buffer.from(a + ".github/workflows/"), Buffer.from([0xff]), Buffer.from(b)]); }],
   ].entries()) {
     reset();

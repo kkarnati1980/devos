@@ -245,13 +245,19 @@ redact() { sed -E 's/(sk-[A-Za-z0-9_*.-]{6})[A-Za-z0-9_*.-]*/\1[redacted]/g; s/(
 # v1.1.3: pages are merged through temp files, never passed as a jq argument. A page larger than the kernel's
 # per-argument limit (128 KiB; 15 open PRs with long bodies on 11 Nov) made `jq --argjson` fail with
 # "Argument list too long", the list came back empty, and no PR was reviewed (DEVOS-113).
-dup_free() {  # <file> -> 0 only when it is UTF-8, jq parses it and no object in it repeats a member name (rule 47)
-  local p d
+dup_free() {  # <file> -> 0 only when it is UTF-8 and the answer jq keeps is the whole answer sent (rule 47)
   # jq turns invalid UTF-8 into U+FFFD, so two different byte strings could read as one path; refuse such bytes first.
   iconv -f UTF-8 -t UTF-8 "$1" >/dev/null 2>&1 || return 1
-  p="$(jq -c --stream 'select(length == 2) | .[0]' "$1" 2>/dev/null)" || return 1
-  d="$(printf '%s\n' "$p" | LC_ALL=C sort | uniq -d)" || return 1   # rule 32: no command substitution inside [[ ]]
-  [[ -z "$d" ]]
+  # PR333-r2-1: a repeated name can hide at any depth and with any value (scalar, object, array, empty). jq's --stream
+  # events are the parser's, one per member as sent; the events of the value jq keeps lose every dropped member. The
+  # two event lists are equal exactly when no object repeats a name, so they are compared whole.
+  local r=0
+  jq -c --stream . "$1" > "$1.ev" 2>/dev/null || r=1
+  (( r == 0 )) && { jq -c . "$1" > "$1.kept" 2>/dev/null || r=1; }
+  (( r == 0 )) && { jq -c --stream . "$1.kept" > "$1.kev" 2>/dev/null || r=1; }
+  (( r == 0 )) && { cmp -s "$1.ev" "$1.kev" || r=1; }
+  rm -f "$1.ev" "$1.kept" "$1.kev"
+  return "$r"
 }
 gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR331-r1-1): the answer must be complete:
   # each page carries the same numeric total_count, the joined list has exactly that many entries, and a list that
