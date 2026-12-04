@@ -785,7 +785,8 @@ test("AT22: a PASS with FLOOR-GUARD KEEP re-runs the failed ci-gate run once; a 
   const sha = "4c".repeat(20);
   M.runs = runs; M.failRerun = true;
   M.prs = [{ number: 117, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
-  const keep = mk("runner-keep.sh", "ok. FLOOR-GUARD KEEP test-script-changed apps/api/package.json:7 build step only");
+  // Codex PR324-r4-1: a Keep in the form the merge path honours (an inline marker counts, as in merge-gate B7).
+  const keep = mk("runner-keep.sh", "ok. FLOOR-GUARD KEEP fg-0123456789 apps/api/package.json:7 build step only");
   const r1 = await tick([], { REVIEW_RUNNER: keep });
   assert.equal(r1.code, 0, r1.out);
   assert.ok(M.statuses.some((x) => x.sha === sha && x.context === "codex-review" && x.state === "success"), r1.out);
@@ -1275,4 +1276,75 @@ test("AT23 (PR324-r3-1, rule 34): a page-length read that prints a short count a
   const src = fs.readFileSync(WATCH, "utf8");
   const body = src.slice(src.indexOf("gh_all() {"), src.indexOf("\n}\n", src.indexOf("gh_all() {")));
   assert.match(body, /local rc=0; cat "\$acc" \|\| rc=\$\?\n  rm -f "\$acc" "\$chunk"; return "\$rc"/, "the result's status is cat's");
+});
+
+test("AT23 (PR324-r4, rule 34): a Keep is decided as the merge path decides it; a failed heartbeat body write posts nothing", async () => {
+  // (1) AT22 / GI-1b, decided as merge.mjs passVerdictText + floor-guard.mjs decide it: a marker without the fg- id
+  // form, or one after the Summary's first blank line, is not a Keep (no re-run); an own-line or an inline Keep
+  // after a CHANGE marker is (one re-run each).
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const mk = (name, summary) => {
+    const f = path.join(dir, name);
+    fs.writeFileSync(f, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary, findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+    return f;
+  };
+  const cases = [["FLOOR-GUARD KEEP test-script-changed apps/api/package.json:7 build step only", []],
+    ["ok.\n\nFLOOR-GUARD KEEP fg-0123456789 a.js:1 after the blank line", []],
+    ["ok.\nFLOOR-GUARD KEEP fg-0123456789 a.js:1 own line", [777]],
+    ["FLOOR-GUARD CHANGE scripts/floor-guard/floor-guard.mjs FLOOR-GUARD KEEP fg-0123456789 a b.ts:2 ok", [777]]];
+  for (const [i, [summary, want]] of cases.entries()) {
+    reset();
+    const sha = (6 * 16 + 0xc + i).toString(16).padStart(2, "0").repeat(20);
+    M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+      { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+    M.prs = [{ number: 130 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const r = await tick([], { REVIEW_RUNNER: mk(`runner-keepform-${i}.sh`, summary) });
+    assert.equal(r.code, 0, r.out);
+    assert.ok(M.statuses.some((x) => x.sha === sha && x.context === "codex-review" && x.state === "success"), r.out);
+    assert.deepEqual(M.reruns, want, `case ${i}: ${summary}`);
+  }
+  // (2) Rule 34: the heartbeat's request body is written by a jq that prints part of it and fails: nothing is posted.
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-hbjq-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\ncase "$*" in "-n --arg d "*codex-review-watch*) printf '{"state":'; exit 1;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.match(r.out, /heartbeat: cannot write the request; not posting/, r.out);
+    assert.equal(beats().length, 0, "no heartbeat from a failed body write");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  // (3) Source: every request body written for a POST is checked before the POST.
+  const src = fs.readFileSync(WATCH, "utf8");
+  for (const f of ["status.json", "comment.json", "heartbeat.json", "rerun.json"]) {
+    const line = src.split("\n").findIndex((l) => l.includes(`> "$TMP/${f}"`));
+    assert.ok(line >= 0, f);
+    const two = src.split("\n").slice(line, line + 2).join("\n");
+    assert.match(two, /\|\| \{ log .*return [01]; \}/, `${f}'s write is checked`);
+  }
+});
+
+test("AT23 (PR324-r4 sweep, rule 34): a verdict message that cannot be built publishes nothing, and the next tick rebuilds and publishes it once", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "7e".repeat(20);
+  M.green = true;
+  M.prs = [{ number: 140, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-vm.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-vm-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "-r" ] && [ "$2" = ".summary" ]; then printf 'fine'; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r1 = await tick([], { REVIEW_RUNNER: runner, PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r1.code, 0, r1.out);
+    assert.match(r1.out, /cannot read the stored summary/, r1.out);
+    assert.ok(!M.statuses.some((x) => x.sha === sha && x.state === "success"), "no PASS status from a message that was not built");
+    assert.ok(!fs.existsSync(path.join(dir, "watch", `${sha}.msg`)), "no partial message is left");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  const r2 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /stored verdict published/, r2.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length, 1);
+  assert.equal(M.comments.filter((c) => String(c.body ?? c).includes(sha)).length, 1, "one verdict comment");
 });
