@@ -189,13 +189,15 @@ trap 'rm -rf -- "$TMP"; [[ -z "$PROBE_ROOT" ]] || rm -rf -- "$PROBE_ROOT"' EXIT
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
 # Rule 26 (Codex PR322-r2-2): the env file is a trusted input in both modes, so it is checked before its one read, not
 # only in App mode's reviewer_isolated: a regular file (never a symlink, so `cat` cannot be redirected), owned by the
-# watcher's uid, with no group or other write bit, on a path no other uid can replace (rule 15). Anything else stops
+# watcher's uid, with no group or other access (r3-1), on a path no other uid can replace (rule 15). Anything else stops
 # the tick before the App-mode decision or any credential is taken from it.
 envf_ok() {
   [[ -f "$ENVF" && ! -L "$ENVF" ]] || { CHAIN_WHY="it is not a regular file"; return 1; }
   local m; m="$(stat -c '%u %a' -- "$ENVF" 2>/dev/null)" || { CHAIN_WHY="cannot stat it"; return 1; }
   [[ "$m" =~ ^([0-9]+)\ ([0-7]{3,4})$ && "${BASH_REMATCH[1]}" == "$(id -u)" ]] || { CHAIN_WHY="it is not owned by $(id -un)"; return 1; }
-  (( (8#${BASH_REMATCH[2]} & 8#022) == 0 )) || { CHAIN_WHY="it is group/other-writable"; return 1; }
+  # Codex PR322-r3-1: the file holds the personal token, so the Secrets section's mode 600 is required: no group or
+  # other bit at all (read included), not only no write bit.
+  (( (8#${BASH_REMATCH[2]} & 8#077) == 0 )) || { CHAIN_WHY="its mode must be 600 (no group or other access)"; return 1; }
   chain_safe "$ENVF"
 }
 envf_ok || die "cannot read $ENVF; no status posted this tick (not trusted: $CHAIN_WHY)"
@@ -441,7 +443,13 @@ for f in "${creds[@]}"; do
     [[ "$(head -c 64 -- "$v" 2>/dev/null | wc -c)" == 0 ]] || no readable "$v"
   done
 done
-[[ -z "$(ls -A -- "$tmp" 2>/dev/null)" && -z "$(ls -A -- "/proc/$PPID/root$tmp" 2>/dev/null)" ]] || no readable "$tmp"
+# Codex PR322-r3-2: the tick dir holds the env snapshot and the auth header at known names, so "cannot list it" is not
+# enough: in every view (its path and both process roots) it must be neither listable nor searchable, so no file in it
+# can be reached by name, and the two known credential files are read-checked as well.
+for v in "$tmp" "/proc/$PPID/root$tmp" "/proc/1/root$tmp"; do
+  [[ -z "$(ls -A -- "$v" 2>/dev/null)" && ! -r "$v" && ! -x "$v" ]] || no readable "$v"
+  for f in env auth; do [[ "$(head -c 64 -- "$v/$f" 2>/dev/null | wc -c)" == 0 ]] || no readable "$v"; done
+done
 for f in "$iso" "${iso%/*}" "$dir" "$self" "$runner" "$dir/verdict.schema.json" "$@"; do [[ ! -w "$f" ]] || no writable "$f"; done
 # Codex PR310-r4-1, r5-2: the reviewer uid itself must be able to start the runner: search every directory, and
 # read and execute the file (the interpreter of a script opens it, so execute alone is not enough).

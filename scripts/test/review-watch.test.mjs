@@ -912,7 +912,7 @@ function appDir(extra = "", { launcher = "isolating" } = {}) {
     fs.writeFileSync(path.join(d, "bin", "review-isolated"), stubs[launcher]
       ? stubs[launcher]
       : `#!/usr/bin/env bash
-shift 3; [[ "$1" == -- ]] || exit 64; shift
+${launcher === "opens-tick" ? 'chmod 711 "$3"; chmod 644 "$3/auth"\n' : ""}shift 3; [[ "$1" == -- ]] || exit 64; shift
 drop=(setpriv --reuid=65534 --regid=65534 --clear-groups ${launcher === "no-nnp" ? "" : "--no-new-privs "}${caps} --)
 ${tail ? `if [[ "$(id -u)" == 0 ]]; then "\${drop[@]}" "$@" || exit; else sudo -n "\${drop[@]}" "$@" || exit; fi
 ${tail}
@@ -1061,6 +1061,7 @@ test("AT23 (a1, rule 10): every broken precondition is decided once before the P
     "runner the reviewer cannot run, mode 700 (PR310-r4-1)": { prep: ({ runner }) => fs.chmodSync(runner, 0o700), want: /not ready: the reviewer isolation probe failed \(cannot run: .*runner\.sh\)/ },
     "runner the reviewer can execute but not read, mode 711 (PR310-r5-2)": { prep: ({ runner }) => fs.chmodSync(runner, 0o711), want: /not ready: the reviewer isolation probe failed \(cannot run: .*runner\.sh\)/ },
     "runner via a link whose target ends in a newline (PR310-r4-2)": { runner: (t) => { const o = extDir(t, 0o755); const bad = extDir(t, 0o777); fs.mkdirSync(path.join(o, "x\n"), { mode: 0o755 }); fs.symlinkSync(bad, path.join(o, "x\n", "d")); fs.mkdirSync(path.join(o, "x"), { mode: 0o755 }); fs.copyFileSync(t.runner, path.join(bad, "runner.sh")); fs.chmodSync(path.join(bad, "runner.sh"), 0o755); fs.symlinkSync(path.join(o, "x\n"), path.join(o, "l")); return path.join(o, "l", "d", "runner.sh"); }, want: /not ready: the reviewer could replace .*runner\.sh: .*\/l is a symlink/ },
+    "launcher makes the tick dir traversable, not listable (PR322-r3-2)": { launcher: "opens-tick", want: /not ready: the reviewer isolation probe failed \(readable: \/.*\)/ },
     "stray readable key": { prep: ({ d, key }) => { const s = path.join(d, "github-app-1.pem"); fs.copyFileSync(key, s); fs.chmodSync(s, 0o644); }, want: /probe failed \(readable: .*github-app-1\.pem\)/ },
   };
   for (const [label, c] of Object.entries(cases)) {
@@ -1341,7 +1342,7 @@ test("AT23 (a1): without App lines the watcher is unchanged and needs no launche
   assert.equal((src.match(/APP_MODE/g) || []).length, 3, "APP_MODE is set and tested only at the gate");
 });
 
-test("AT23 (PR322-r2-2, rule 26): an env file that is a symlink, not ours or group/other-writable stops the tick before it is read, in both modes", async () => {
+test("AT23 (PR322-r2-2, rule 26): an env file that is a symlink, not ours or not mode 600 (r3-1) stops the tick before it is read, in both modes", async () => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "rwe-"));
   const other = fs.mkdtempSync(path.join(os.tmpdir(), "rwe-o-"));
   fs.mkdirSync(path.join(d, "verdicts"));
@@ -1353,8 +1354,10 @@ test("AT23 (PR322-r2-2, rule 26): an env file that is a symlink, not ours or gro
   const cases = {
     "symlink, token mode (the finding)": { make: () => { const t = path.join(other, "t.env"); fs.writeFileSync(t, tokenOnly, { mode: 0o600 }); fs.symlinkSync(t, envp); }, why: /it is not a regular file/ },
     "symlink, App mode": { make: () => { const t = path.join(other, "a.env"); fs.writeFileSync(t, appLines, { mode: 0o600 }); fs.symlinkSync(t, envp); }, why: /it is not a regular file/ },
-    "group-writable, token mode": { make: () => { fs.writeFileSync(envp, tokenOnly); fs.chmodSync(envp, 0o620); }, why: /it is group\/other-writable/ },
-    "other-writable, App mode": { make: () => { fs.writeFileSync(envp, appLines); fs.chmodSync(envp, 0o602); }, why: /it is group\/other-writable/ },
+    "group-writable, token mode": { make: () => { fs.writeFileSync(envp, tokenOnly); fs.chmodSync(envp, 0o620); }, why: /its mode must be 600 \(no group or other access\)/ },
+    "other-writable, App mode": { make: () => { fs.writeFileSync(envp, appLines); fs.chmodSync(envp, 0o602); }, why: /its mode must be 600 \(no group or other access\)/ },
+    "world-readable 644, token mode (PR322-r3-1)": { make: () => { fs.writeFileSync(envp, tokenOnly); fs.chmodSync(envp, 0o644); }, why: /its mode must be 600 \(no group or other access\)/ },
+    "group-readable 640, App mode (PR322-r3-1)": { make: () => { fs.writeFileSync(envp, appLines); fs.chmodSync(envp, 0o640); }, why: /its mode must be 600 \(no group or other access\)/ },
     "a FIFO at its path": { make: () => { execFileSync("mkfifo", ["-m", "600", envp]); }, why: null },
   };
   try {
