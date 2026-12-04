@@ -100,8 +100,8 @@ JQP="$(printf '%s' '4503599627370496.1' | jq -r tostring 2>/dev/null)" || JQP=""
   || die "this jq rounds numbers (rule 45: a jq that keeps decimal values, such as Ubuntu 24.04's jq 1.7.1, is required); 4503599627370496.1 came back as '${JQP:-nothing}'"
 # Rule 47 (PR333-r3-1): the strict-JSON validator. Every lenient form any parser here accepts is refused: a leading zero
 # or other non-RFC 8259 number, NaN or Infinity, a repeated member name at any depth, bad UTF-8 or a BOM, a lone
-# surrogate escape or noncharacter, a number beyond IEEE double in either form (1e400, or an integer literal of 10^400:
-# PR333-r4-1, parse_int as well as parse_float), control characters in strings, and anything after the one value.
+# surrogate escape or noncharacter, a number outside the IEEE double range (rule 48: decided on the token's exact decimal
+# value, in either form), control characters in strings, and anything after the one value.
 STRICT_JSON_PY='
 import json, sys
 def no_dup(pairs):
@@ -109,15 +109,18 @@ def no_dup(pairs):
     if len(set(keys)) != len(keys): raise ValueError("repeated member name")
     return dict(pairs)
 def bad_const(c): raise ValueError("not a JSON number: " + c)
-def finite(x):
-    f = float(x)
-    if f in (float("inf"), float("-inf")): raise ValueError("number beyond IEEE double")
-    return f
-def finite_int(x):
-    i = int(x)
-    try: float(i)
-    except OverflowError: raise ValueError("number beyond IEEE double")
-    return i
+from decimal import Decimal
+DMAX = Decimal(sys.float_info.max)   # exact: a float converts to Decimal with no rounding
+DMIN = Decimal(5e-324)               # exact: the smallest subnormal, 2**-1074
+def in_range(x):
+    # Rule 48 (design note after PR333-r5): the range is decided on the token text exact decimal value, for both
+    # number forms, never after a conversion (int is exact and unbounded, float rounds). copy_abs and the comparisons are
+    # exact; no context rounding is applied anywhere.
+    d = Decimal(x)
+    if not d.is_finite(): raise ValueError("not a JSON number")
+    m = d.copy_abs()
+    if m > DMAX or (m != 0 and m < DMIN): raise ValueError("number outside the IEEE double range")
+    return d
 def bad_char(o): return 0xD800 <= o <= 0xDFFF or 0xFDD0 <= o <= 0xFDEF or (o & 0xFFFE) == 0xFFFE
 def no_surrogate(v):
     if isinstance(v, str):
@@ -128,14 +131,15 @@ def no_surrogate(v):
         for x in v: no_surrogate(x)
 with open(sys.argv[1], "rb") as f: raw = f.read()
 text = raw.decode("utf-8", "strict")
-no_surrogate(json.loads(text, object_pairs_hook=no_dup, parse_constant=bad_const, parse_float=finite, parse_int=finite_int, strict=True))
+no_surrogate(json.loads(text, object_pairs_hook=no_dup, parse_constant=bad_const, parse_float=in_range, parse_int=in_range, strict=True))
 '
 # The validator itself is probed at start, before any request and before any file is made (it reads stdin): it must
-# accept a plain answer and refuse 01 and a repeated member name.
+# accept a plain answer and refuse 01, a repeated member name and NaN.
 SJ1=0; printf '%s' '{"total_count":1,"a":[1,"x"]}' | python3 -I -c "$STRICT_JSON_PY" /dev/stdin >/dev/null 2>&1 || SJ1=$?
 SJ2=0; printf '%s' '{"total_count":01}' | python3 -I -c "$STRICT_JSON_PY" /dev/stdin >/dev/null 2>&1 || SJ2=$?
 SJ3=0; printf '%s' '{"x":{"a":1},"x":{"b":2}}' | python3 -I -c "$STRICT_JSON_PY" /dev/stdin >/dev/null 2>&1 || SJ3=$?
-(( SJ1 == 0 && SJ2 != 0 && SJ3 != 0 )) \
+SJ4=0; printf '%s' '{"x":NaN}' | python3 -I -c "$STRICT_JSON_PY" /dev/stdin >/dev/null 2>&1 || SJ4=$?   # pre-review L3
+(( SJ1 == 0 && SJ2 != 0 && SJ3 != 0 && SJ4 != 0 )) \
   || die "no working strict-JSON validator (rule 47: python3 is required; installed by install-review-watch.sh)"
 chain_safe() {  # <path> -> 0 only when no component of the path can be replaced by another uid; else CHAIN_WHY
   local p="$1" cur="" c parts i
