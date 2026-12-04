@@ -1203,9 +1203,14 @@ test("AT23 (PR323-r3-1, rule 30): a token read that fails after printing the who
 
 test("AT23 (PR323-r5-1, rule 32): no command substitution is tested inside [[ ]] or (( )); a failing uid read stops the tick", async () => {
   const src = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
-  const bad = src.filter((l) => /\[\[[^\]]*\$\(/.test(l) || /\(\(\s*[^)]*\$\(/.test(l.replace(/\$\(\(/g, "")));
+  // a1-1a pre-review 2: any `$(` between `[[` and its `]]` (whatever brackets come between), inside `(( ))`, or as a case word.
+  const bad = src.filter((l) => /\[\[(?:(?!\]\]).)*\$\(/.test(l) || /\(\((?:(?!\)\)).)*\$\(/.test(l.replace(/\$\(\(/g, "")) || /\bcase\s+"?\$\(/.test(l));
   assert.deepEqual(bad, [], "every proof value is captured by cap or a checked assignment first");
   assert.ok(!/id -u\)/.test(src.join("\n")), "the uid is read once, by cap");
+  // cap never drops the caller's local (a1-1a pre-review 1): a failed capture leaves an outer variable untouched.
+  const h = `eval "$(sed -n '/^cap() {/,/^}/p' scripts/review/review-watch.sh)"
+v=OUTER; g() { local v=x; cap v false; printf '%s|' "$?" "$v"; cap v echo hi; printf '%s|' "$v"; }; g; printf '%s' "$v"`;
+  assert.equal(execFileSync("bash", ["-c", h], { cwd: ROOT, encoding: "utf8" }), "1||hi|OUTER");
   reset(); clear();
   const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-id-"));
   try {

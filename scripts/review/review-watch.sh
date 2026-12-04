@@ -90,11 +90,12 @@ log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
 # Rule 32 (design note after Codex PR323-r5-1; part a1-1a of DEVOS-280): no command substitution is ever compared or
 # tested inside [[ ]], (( )) or a case word, because that discards the command's exit status. A value used as proof is
 # first taken by cap (or a plain assignment followed by `|| ...`), whose status is checked, and only then compared.
-cap() {  # <var> <cmd...> -> var = cmd's stdout only when cmd exits 0; otherwise var is unset and the status is non-zero
+cap() {  # <var> <cmd...> -> var = cmd's stdout when cmd exits 0; otherwise var = "" and cap returns cmd's status
+  # a1-1a pre-review 1: never `unset` the caller's variable (that would drop its `local` and write a global); the
+  # caller declares it local, and a non-zero return always means "no value".
   local __o __rc=0
-  unset -v "$1"
   __o="$("${@:2}")" || __rc=$?
-  (( __rc == 0 )) || return "$__rc"
+  if (( __rc != 0 )); then printf -v "$1" '%s' ""; return "$__rc"; fi
   printf -v "$1" '%s' "$__o"
 }
 # The watcher's own uid and login, read once and checked (rule 32): every ownership test compares with MY_UID.
@@ -304,7 +305,8 @@ rerun_cigate() {  # sha
   [[ -s "$STATE/$sha.fgred" && ! -e "$STATE/$sha.cigate-rerun" && -s "$VDIR/$sha.json" ]] || return 0
   local v; cap v jq -r .verdict "$VDIR/$sha.json" && [[ "$v" == "PASS" ]] || return 0   # rule 32
   # A here-string, not a pipe: grep -q exiting early must not fail a pipefail pipeline (pre-review L2).
-  grep -q 'FLOOR-GUARD KEEP ' <<<"$(jq -r .summary "$VDIR/$sha.json")" || return 0
+  local summ; cap summ jq -r .summary "$VDIR/$sha.json" || return 0   # rule 30 (a1-1a pre-review 4): jq's status is checked
+  grep -q 'FLOOR-GUARD KEEP ' <<<"$summ" || return 0
   id="$(cat "$STATE/$sha.fgred")"
   [[ "$id" =~ ^[0-9]{1,20}$ ]] || { log "${sha:0:7}: no ci-gate run to re-run"; [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun"; return 0; }
   # Pre-review L1: a run that is no longer failed (re-run by hand, or in progress) is never POSTed again.
@@ -388,7 +390,8 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   {
     printf '### Codex review %s — **%s**\n\n' "$label" "$v"
     printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$(jq -r .summary "$VDIR/$sha.json")"
-    local nf; cap nf jq '.findings | length' "$VDIR/$sha.json" && [[ "$nf" =~ ^[0-9]+$ ]] || nf=0   # rule 32
+    # Rule 32: an unreadable count prints the table anyway, so a read error never hides findings (a1-1a pre-review 3).
+    local nf; cap nf jq '.findings | length' "$VDIR/$sha.json" && [[ "$nf" =~ ^[0-9]+$ ]] || nf=1
     if (( nf > 0 )); then
       printf '| Severity | File:line | Evidence | Consequence |\n|---|---|---|---|\n'
       jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$VDIR/$sha.json"
@@ -581,8 +584,13 @@ done
 
 review_one() {  # pr sha contract
   local pr="$1" sha="$2" contract="$3" round=1 label rc f
+  local fp
   for f in "$STATE"/*.pr; do
-    local fp; if [[ -f "$f" ]] && cap fp cat -- "$f" && [[ "$fp" == "$pr" ]]; then round=$((round + 1)); fi   # rule 32
+    [[ -f "$f" ]] || continue
+    # Rule 32 (a1-1a pre-review 3): an unreadable round file never undercounts the round (a reused label); the PR is
+    # skipped this tick and tried again on the next one.
+    cap fp cat -- "$f" || { log "PR #$pr: cannot read ${f##*/}; no review this tick"; return 0; }
+    [[ "$fp" == "$pr" ]] && round=$((round + 1))
   done
   label="PR${pr}-r${round}"
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD review as $label against $contract"; return 0; fi
