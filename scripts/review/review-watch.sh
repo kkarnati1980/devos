@@ -280,7 +280,7 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
 # (GI-1d). A failed POST is retried on later ticks; <sha>.cigate-rerun marks it done.
 rerun_cigate() {  # sha
   local sha="$1" id
-  [[ -s "$STATE/$sha.fgred" && ! -e "$STATE/$sha.cigate-rerun" && -s "$VDIR/$sha.json" ]] || return 0
+  [[ -s "$STATE/$sha.fgred" && ! -e "$STATE/$sha.cigate-rerun" && ! -e "$STATE/$sha.cigate-none" && -s "$VDIR/$sha.json" ]] || return 0
   local v; cap v jq -r .verdict "$VDIR/$sha.json" && [[ "$v" == "PASS" ]] || return 0   # rule 32
   # Rule 33 (Codex PR324-r2-1): the summary is read by cap (jq's status checked) and matched by bash itself, so no
   # command whose status could be lost (grep -q, a pipe) decides that a Keep exists.
@@ -311,12 +311,43 @@ rerun_cigate() {  # sha
   # blank above ([[:space:]] holds CR, as trim() removes it), so the block ends at the same line on both sides.
   block="${block//"$LS"/$'\n'}"; block="${block//"$PS"/$'\n'}"; block="${block//$'\r'/$'\n'}"
   cap block sed -E 's/[ \t]*(FLOOR-GUARD (KEEP|CHANGE) )/\n\1/g' <<<"$block" || return 0
+  # Rule 39 (Codex PR326-r4-2): a Keep counts only when it names a hit the floor guard reported on this head, as
+  # applyDispositions decides it: the same id, and the rest after it starting with that hit's exact "<file>:<line>"
+  # followed by a blank or the line end. The hits are the runner's own record, <sha>.fghits.json in $VDIR, written
+  # from the floor guard's report (main's copy, main...head) before the verdict. No record, or one that does not
+  # read whole and name this SHA, means no Keep can be proved, so nothing is re-run (fail closed; a person can
+  # re-run ci-gate by hand).
+  local cand=() rest id_k tail loc hits hl
   while IFS= read -r line; do
-    # applyDispositions keeps a hit only when the rest after the id starts with "<file>:<line>" followed by a blank or
-    # the line end, so a rest that is blank, or names no file:line, can never be honoured (rule 35 cross-check).
-    [[ "$line" =~ ^([[:space:]]|$UBRE)*FLOOR-GUARD\ KEEP\ fg-[0-9a-f]{10}\ [^[:space:]].*:[0-9]+(([[:space:]]|$UBRE).*)?$ ]] && keep=1
+    [[ "$line" =~ ^([[:space:]]|$UBRE)*FLOOR-GUARD\ KEEP\ fg-[0-9a-f]{10}\ [^[:space:]].*:[0-9]+(([[:space:]]|$UBRE).*)?$ ]] || continue
+    rest="${line#*FLOOR-GUARD KEEP }"; cand+=("$rest")
   done <<<"$block"
-  (( keep )) || return 0
+  (( ${#cand[@]} > 0 )) || return 0
+  # A stored verdict and its hit list never change, so "no list" and "no Keep matches" are final: <sha>.cigate-none
+  # records that no re-run is due, so the drain does not decide it again every tick. A failed read is not final.
+  local none="$STATE/$sha.cigate-none"
+  [[ -s "$VDIR/$sha.fghits.json" ]] || { log "${sha:0:7}: no floor-guard hit list was stored with the verdict, so no Keep can be proved; no re-run"; [[ $DRY -eq 1 ]] || : > "$none" || log "${sha:0:7}: cannot record that no re-run is due; decided again next tick"; return 0; }
+  # A list that reads whole but is malformed or names another SHA is final too (no Keep can be proved from it); only
+  # a read that fails is retried on the next tick.
+  local fmt; cap fmt jq -r --arg sha "$sha" 'if type == "object" and .sha == $sha and (.hits | type) == "array"
+      and all(.hits[]; type == "object" and (.id | type) == "string" and (.id | test("^fg-[0-9a-f]{10}$"))
+        and (.file | type) == "string" and (.file | test("[\r\n]") | not) and (.line | type) == "number")
+    then "ok" else "bad" end' "$VDIR/$sha.fghits.json" \
+    || { log "${sha:0:7}: cannot read the stored floor-guard hit list; retry next tick"; return 0; }
+  [[ "$fmt" == ok ]] || { log "${sha:0:7}: the stored floor-guard hit list is malformed or names another SHA; no re-run"; [[ $DRY -eq 1 ]] || : > "$none" || log "${sha:0:7}: cannot record that no re-run is due; decided again next tick"; return 0; }
+  cap hl jq -r '.hits[] | "\(.id) \(.file):\(.line)"' "$VDIR/$sha.fghits.json" \
+    || { log "${sha:0:7}: cannot read the stored floor-guard hit list; retry next tick"; return 0; }
+  for rest in "${cand[@]}"; do
+    id_k="${rest%% *}"; rest="${rest#* }"
+    while IFS= read -r hits; do
+      [[ -n "$hits" && "${hits%% *}" == "$id_k" ]] || continue
+      loc="${hits#* }"
+      [[ "$rest" == "$loc"* ]] || continue
+      tail="${rest#"$loc"}"
+      if [[ -z "$tail" || "$tail" =~ ^([[:space:]]|$UBRE) ]]; then keep=1; break 2; fi
+    done <<<"$hl"
+  done
+  (( keep )) || { log "${sha:0:7}: no FLOOR-GUARD KEEP names a hit reported on this head; no re-run"; [[ $DRY -eq 1 ]] || : > "$none" || log "${sha:0:7}: cannot record that no re-run is due; decided again next tick"; return 0; }
   # Rule 34 (PR324-r4 sweep): the run id is read by cap; an unreadable marker is retried next tick, never taken as "none".
   cap id cat -- "$STATE/$sha.fgred" || { log "${sha:0:7}: cannot read the ci-gate run id; retry next tick"; return 0; }
   [[ "$id" =~ ^[0-9]{1,20}$ ]] || { log "${sha:0:7}: no ci-gate run to re-run"; [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun" || log "${sha:0:7}: cannot mark the re-run done"; return 0; }
@@ -378,14 +409,19 @@ status_landed() {  # sha state description
   # Codex PR326-r2-1: only a status the watcher's own account created counts (REVIEW_BOT_LOGIN, as for comments and as
   # ADR-0015's creator check on the release path), so another account's identical status never ends the retry. The
   # combined status carries no creator, so the commit's status list is read: one page of 100, newest first. A match
-  # by our account is proof; a full page without one proves nothing (an older entry may be ours).
+  # Codex PR326-r4-1 (rule 39, "landed means newest"): GitHub lists a commit's statuses newest first, and the commit's
+  # codex-review state is its newest codex-review status. So only the FIRST codex-review entry is looked at: it proves
+  # the POST landed only when it is ours with this state and description. An older matching entry (an earlier final
+  # status, followed by a newer pending one) proves nothing and the status is POSTed again. A full page with no
+  # codex-review entry at all proves nothing either (the newest one may be on a later page).
   got="$(gh_api GET "/repos/$REPO/commits/$1/statuses?per_page=100" \
     | jq -r -s --arg s "$2" --arg d "${3:0:140}" --arg bot "${REVIEW_BOT_LOGIN:-kkarnati1980}" 'if length != 1
           or (.[0] | type) != "array" or (all(.[0][]; type == "object" and (.context | type) == "string") | not) then "bad"
-        elif any(.[0][]; (.context | ascii_downcase) == "codex-review" and .state == $s and .description == $d
-          and ((.creator | type) == "object") and (.creator.login == $bot)) then "yes"
-        elif (.[0] | length) >= 100 then "cap" else "no" end')" || return 2
-  [[ "$got" != cap ]] || log "${1:0:7}: 100 or more statuses on the commit and none is ours, so whether the final status landed cannot be proved"
+        else ([.[0][] | select((.context | ascii_downcase) == "codex-review")] | first) as $n
+          | if $n == null then (if (.[0] | length) >= 100 then "cap" else "no" end)
+            elif $n.state == $s and $n.description == $d and (($n.creator | type) == "object") and ($n.creator.login == $bot)
+            then "yes" else "no" end end')" || return 2
+  [[ "$got" != cap ]] || log "${1:0:7}: 100 or more statuses on the commit and no codex-review status among them, so whether the final status landed cannot be proved"
   case "$got" in yes) return 0 ;; no) return 1 ;; *) return 2 ;; esac
 }
 
@@ -457,6 +493,16 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
   fi
   if [[ -e "$STATE/$sha.commented" && -e "$STATE/$sha.statused" ]]; then touch "$STATE/$sha.published" || return 1; return 0; fi
   return 1
+}
+
+# Rule 39 (Codex PR326-r4-3, "one finish step"): every path that publishes a verdict ends here, so none can skip the
+# ci-gate re-run: the head loop's retry and stored-verdict branches, review_one, and the drain. rerun_cigate is a
+# no-op unless the SHA was reviewed with only floor-guard/ci-gate red, its verdict is a PASS and a Keep names one of
+# its reported hits; it is also called for a SHA already published whose re-run is still pending (head loop, drain).
+finish() {  # pr sha -> 0 when publication is complete (the re-run then follows); 1 = publication retried later
+  publish "$1" "$2" || return 1
+  rerun_cigate "$2"
+  return 0
 }
 
 verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from the stored verdict; non-zero = nothing written
@@ -599,13 +645,13 @@ for i in $(seq 0 $((count - 1))); do
   fi
   heads[$sha]=1
   if [[ "$draft" == "true" ]]; then log "PR #$pr ${sha:0:7}: draft, skipped"; continue; fi
-  if published "$sha"; then log "PR #$pr ${sha:0:7}: already reviewed and published"; rerun_cigate "$sha"; continue; fi
+  if published "$sha"; then log "PR #$pr ${sha:0:7}: already reviewed and published"; tried[$sha]=1; rerun_cigate "$sha"; continue; fi
 
   # Reviewed (or could not run) earlier, but publication is incomplete: publish again, never re-review.
   if [[ -s "$STATE/$sha.msg" ]]; then
     tried[$sha]=1
     if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication"; continue; fi
-    if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed"; rerun_cigate "$sha"; fi
+    if finish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed"; fi
     continue
   fi
   # A stored verdict without a message (e.g. from a manual run): build the message and publish it.
@@ -625,7 +671,7 @@ for i in $(seq 0 $((count - 1))); do
     fi
     echo "$pr" > "$STATE/$sha.pr" || { log "PR #$pr ${sha:0:7}: cannot record the PR number; retry next tick"; continue; }   # so the drain can finish it later
     verdict_msg "$sha" "$label" "$local_contract" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
-    publish "$pr" "$sha" && log "PR #$pr ${sha:0:7}: stored verdict published"
+    if finish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: stored verdict published"; fi
     continue
   fi
 
@@ -744,7 +790,7 @@ review_one() {  # pr sha contract
     mv -f -- "$TMP/msg.$sha" "$STATE/$sha.msg"
     log "PR #$pr ${sha:0:7}: runner failed (exit $rc)"
   fi
-  if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
+  finish "$pr" "$sha" || true
 }
 
 # DEVOS-116: one review per tick (runner limit 900 s < service limit 1200 s), oldest first-green time first,
@@ -767,7 +813,9 @@ for f in "$STATE"/*.pr; do
   sha="$(basename "$f" .pr)"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
   [[ -n "${tried[$sha]:-}" ]] && continue
-  published "$sha" && continue
+  # Rule 39: a published SHA whose ci-gate re-run is still pending (the POST failed, or the service stopped after
+  # publishing) is finished here even after its PR moved on or closed; rerun_cigate returns at once otherwise.
+  if published "$sha"; then [[ $DRY -eq 1 ]] || rerun_cigate "$sha"; continue; fi
   [[ -s "$STATE/$sha.msg" || -s "$VDIR/$sha.json" ]] || continue
   pr=""; cap pr cat -- "$f" || { log "${sha:0:7}: cannot read its PR number; retry next tick"; continue; }
   [[ "$pr" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: pending publication has no PR number; skipped"; continue; }
@@ -777,7 +825,7 @@ for f in "$STATE"/*.pr; do
     contract=""; cap contract cat -- "$STATE/$sha.contract" && [[ -n "$contract" ]] || contract=unknown
     verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
   fi
-  if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed (no longer the PR head)"; fi
+  if finish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed (no longer the PR head)"; fi
 done
 
 # DEVOS-172: a non-final retry whose SHA is no longer the head of any open PR is never retried; close its pending

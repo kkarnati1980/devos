@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # DevOS — Codex review of one change (D1 Reviewer; bootstrap tool for Phases 0–4, superseded by M3.4)
-# Version: 1.0.4
+# Version: 1.0.5
 # v1.0.1 (Codex review 55ee78d): pristine checkout — reset + clean the work tree, verify
 # HEAD == head SHA and an empty `git status` before AND after the review, else no verdict
 # is stored; strict schema validation; diff is base...head (merge-base), so a stacked
@@ -8,6 +8,8 @@
 # v1.0.2 (Codex review 65df054): an exclusive lock serialises whole reviews (the work tree
 # and output paths are shared); a verdict whose verdict field contradicts its findings
 # (PASS with high/medium, or CHANGES_REQUESTED without) is rejected, not stored.
+# v1.0.5 (DEVOS-280 a1-1a-i, review-watch rule 39): the floor guard's JSON report is kept and its hits ({id, file, line})
+# are stored as verdicts/<sha>.fghits.json before the verdict, so the watcher re-runs ci-gate only for a Keep that names one.
 # v1.0.3 (DEVOS-180): main's copy of the floor guard runs on main...head in the review clone before
 # the review, and its HIT lines reach the prompt as an enveloped data block, so Codex can judge each
 # hit and write FLOOR-GUARD KEEP / CHANGE markers (GI-1b) on its Summary line.
@@ -49,7 +51,8 @@ floor_guard_block() {
   fi
   tmp="$(mktemp -d)"
   git show "${b}:scripts/floor-guard/floor-guard.mjs" >"$tmp/floor-guard.mjs"
-  out="$(timeout 120 node "$tmp/floor-guard.mjs" --base "$b" --head "$h" 2>/dev/null)" || rc=$?
+  local rep=(); [[ -z "${FG_REPORT:-}" ]] || rep=(--report "$FG_REPORT")   # rule 39: the caller keeps the JSON report
+  out="$(timeout 120 node "$tmp/floor-guard.mjs" --base "$b" --head "$h" "${rep[@]}" 2>/dev/null)" || rc=$?
   rm -rf "$tmp"
   case "$rc" in
     0) echo "Floor guard (the base's copy, ${b:0:12}...${h:0:12}): exit 0, no hits." ;;
@@ -120,6 +123,10 @@ git clean -qffdx
 pristine "$H"
 [[ -f "$contract" ]] || fail "contract $contract not present at $H"
 MB="$(git merge-base "$B" "$H")"
+# DEVOS-280 a1-1a-i (review-watch rule 39): the guard's own JSON report is kept, so the hit list Codex was shown is
+# stored beside the verdict as <sha>.fghits.json; the watcher re-runs ci-gate only for a Keep that names one of them.
+FG_REPORT="$DIR/fg-report-${label}.json"
+rm -f -- "$FG_REPORT"   # the old verdict keeps its old list until the new verdict replaces it (pre-push review 2)
 fgblock="$(floor_guard_block "$B" "$H")"
 fgrules="$(floor_guard_rules)"
 pristine "$H"   # the guard only reads; prove it
@@ -165,6 +172,17 @@ assert not (d["verdict"] == "PASS" and blocking), "inconsistent: PASS with high/
 assert not (d["verdict"] == "CHANGES_REQUESTED" and not blocking), "inconsistent: CHANGES_REQUESTED without a high/medium finding"
 print("  schema OK")
 PY
+# Rule 39: the hit list is stored before the verdict (temp file, then rename), so no verdict is ever read without the
+# list it was made with. Only a report for this exact head with exit 1 and its hits counts; any other outcome stores
+# no list, and the watcher then re-runs nothing (fail closed).
+if [[ -s "$FG_REPORT" ]] && jq -e --arg h "$H" '.sha == $h and .exit == 1 and (.hits | type) == "array" and (.hits | length) > 0' "$FG_REPORT" >/dev/null 2>&1; then
+  jq --arg h "$H" '{sha: $h, hits: [.hits[] | {id, file, line}]}' "$FG_REPORT" > "$VDIR/$H.fghits.json.tmp" \
+    && mv -f -- "$VDIR/$H.fghits.json.tmp" "$VDIR/$H.fghits.json" \
+    || { rm -f -- "$VDIR/$H.fghits.json.tmp" "$VDIR/$H.fghits.json"; echo "floor-guard hit list not stored for ${H:0:12}; no ci-gate re-run will follow a Keep" >&2; }
+else
+  rm -f -- "$VDIR/$H.fghits.json"   # no list for this review: a stale one never stands beside the new verdict
+fi
+rm -f -- "$FG_REPORT"
 cp "$out" "$VDIR/$H.json"
 verdict="$(jq -r .verdict "$out")"
 echo "----- review ${label} $(date -u +%FT%TZ) -----"
