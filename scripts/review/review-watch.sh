@@ -384,17 +384,26 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
 }
 
 APP_WHY=""; HB_NOTE=""   # tick variables; never inherited from the service environment
+envcount() {  # grep-options pattern -> the snapshot's count of matching lines; non-zero on any read error (rule 30)
+  local c rc=0
+  c="$(LC_ALL=C grep -a -c "$@" "$ENVS")" || rc=$?
+  [[ ( "$rc" == 0 || "$rc" == 1 ) && "$c" =~ ^[0-9]+$ ]] || return 2
+  printf '%s' "$c"
+}
 app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says why not
   [[ "$APP_ID" =~ ^[1-9][0-9]{0,11}$ ]] || { APP_WHY="GITHUB_APP_ID is not a number"; return 1; }
   # Codex PR322-r1-1: every line that names GITHUB_APP_ anywhere must be a plain NAME=value line of one of the three
   # names, each name at most once. envval reads only plain lines, so an indented, exported or commented App line
   # (e.g. an installation id) would otherwise be ignored and its empty value pass as "not set": that is not ready.
-  local applines plain n
-  applines="$(grep -a -c 'GITHUB_APP_' "$ENVS" || true)"; plain="$(grep -a -c -E '^GITHUB_APP_(ID|KEY|INSTALLATION_ID)=' "$ENVS" || true)"
-  [[ "$applines" =~ ^[0-9]+$ && "$plain" =~ ^[0-9]+$ ]] || { APP_WHY="cannot read the App lines"; return 1; }
+  # Codex PR323-r2-1 (rule 30): every count comes from envcount, which checks grep's own exit status (0 = some, 1 = none,
+  # anything else = read error) and that the output is a number; no `|| true`, so a read error is never a count.
+  local applines plain n cnt
+  applines="$(envcount -F 'GITHUB_APP_')" && plain="$(envcount -E '^GITHUB_APP_(ID|KEY|INSTALLATION_ID)=')" \
+    || { APP_WHY="cannot read the App lines"; return 1; }
   [[ "$applines" == "$plain" ]] || { APP_WHY="an App line in the env file is not a plain GITHUB_APP_<name>= line"; return 1; }
   for n in ID KEY INSTALLATION_ID; do
-    (( $(grep -a -c -E "^GITHUB_APP_$n=" "$ENVS" || true) <= 1 )) || { APP_WHY="GITHUB_APP_$n is set more than once"; return 1; }
+    cnt="$(envcount -E "^GITHUB_APP_$n=")" || { APP_WHY="cannot read the App lines"; return 1; }
+    (( cnt <= 1 )) || { APP_WHY="GITHUB_APP_$n is set more than once"; return 1; }
   done
   # Codex PR305-r4, r5-1: the key must be a plain regular file at its own real path (no symlink, no symlinked
   # directory, no device), owned by the watcher's uid, with mode exactly 600, whatever its directory's mode.
