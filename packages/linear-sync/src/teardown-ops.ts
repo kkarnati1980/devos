@@ -3,7 +3,7 @@
 // Linear (never deletes it); the purge then marks its `resource` rows deleted (G2 evidence). Every Linear write runs
 // under the same per-project advisory lock as the sync (`devos:linear-sync`), so a sync that is mid-run never
 // interleaves with it. Shaped as `@devos/provision` ResourceOps / LeftoverScanner (structurally; no dependency).
-import { LINEAR_KEY_NOT_SET, LinearError } from "./client.js";
+import { LINEAR_KEY_NOT_SET, LinearError, isKnownDetail } from "./client.js";
 import { readMarker } from "./markers.js";
 import { WRITE_MARGIN_MS, type PrismaLike } from "./prisma-store.js";
 import type { LinearTeardownApi } from "./types.js";
@@ -38,9 +38,12 @@ export function toProviderError(e: unknown, makeError: MakeError, what: string):
       case "network": return makeError("network", `linear ${what}: network error`);
       case "timeout": return makeError("timeout", `linear ${what}: timed out`);
       case "rate-limited": return makeError("http", `linear ${what}: rate limited`, 429);
-      case "http": return makeError("http", `linear ${what}: HTTP ${e.status ?? "error"}`, e.status);
+      // DEVOS-284 pre-review: a GraphQL code sent on the 4xx is appended as its fixed-form slug (`HTTP 400 graphql-invalid-input`).
+      case "http": return makeError("http", `linear ${what}: HTTP ${e.status ?? "error"}${isKnownDetail(e.detail) && e.detail !== "refused" ? ` ${e.detail}` : ""}`, e.status);
       case "no-key": return makeError("no-token", `linear ${what}: the Linear key is not set`);
-      default: return makeError("bad-response", `linear ${what}: refused or unexpected response`);
+      // DEVOS-284: the cause is a fixed-form slug (`refused`, `graphql-<code>`, `bad-response`), never Linear's text,
+      // so the stop log can say which call failed and how.
+      default: return makeError("bad-response", `linear ${what}: ${e.code === "graphql" && isKnownDetail(e.detail) ? e.detail : e.code === "graphql" ? "graphql-other" : "bad-response"}`);
     }
   }
   if (e instanceof Error && e.message === LINEAR_KEY_NOT_SET) return makeError("no-token", `linear ${what}: the Linear key is not set`);
