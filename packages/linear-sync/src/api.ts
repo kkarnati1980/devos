@@ -226,7 +226,7 @@ export function graphqlApi(client: LinearClient): LinearApi & LinearTeardownApi 
     },
     async archiveProject(id) {
       ok((await client.mutate<{ projectArchive: { success: boolean } }>(
-        `mutation($id: String!) { projectArchive(id: $id) { success } }`, { id })).projectArchive, "project archive");
+        `mutation($id: String!) { projectArchive(id: $id) { success } }`, { id }, { refusalRoot: "projectArchive" })).projectArchive, "project archive");
     },
     async trashProject(id) {
       // DEVOS-284 (KK decision, 4 Dec 2026): only when Linear refuses projectArchive. Linear's trash is restorable for

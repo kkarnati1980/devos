@@ -369,10 +369,21 @@ test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDe
     fetchImpl: async () => new Response(JSON.stringify({ data: { projectArchive: { success: true } }, errors: [ue] }), { status: 200 }) }));
   await assert.rejects(partialApi.archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === false);
   // Pre-review round 2 (part b): a malformed `data` next to a refusal-shaped list is never a refusal; a clean one is.
-  for (const [data, refusal] of [["x", false], [1, false], [true, false], [[], false], [{}, false], [{ projectArchive: null }, true], [null, true]]) {
+  for (const [data, refusal] of [["x", false], [1, false], [true, false], [[], false], [{}, false], [{ projectArchive: null }, true], [null, true],
+    // Codex PR328-r2 (high): only the field this mutation selects counts; any other or extra key is malformed.
+    [{ unrelated: null }, false], [{ projectArchive: null, unrelated: null }, false], [{ projectDelete: null }, false],
+    [{ projectArchive: undefined }, false]]) {
     const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
       fetchImpl: async () => new Response(JSON.stringify({ data, errors: [ue] }), { status: 200 }) }));
     await assert.rejects(api.archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === refusal, JSON.stringify(data));
+  }
+  // Codex PR328-r2: a call that names no refusalRoot never reports a refusal, even for a clean refusal-shaped answer.
+  for (const data of [undefined, null, { projectArchive: null }]) {
+    const c = new LinearClient({ apiKey: () => "k", sleep: async () => {},
+      fetchImpl: async () => new Response(JSON.stringify({ data, errors: [ue] }), { status: 200 }) });
+    await assert.rejects(c.mutate("mutation { projectArchive(id: \"x\") { success } }"), (e) => e.code === "graphql" && e.refusal === false, String(data));
+    const r = await c.mutate("mutation { projectArchive(id: \"x\") { success } }", {}, { refusalRoot: "projectArchive" }).catch((e) => e);
+    assert.equal(r.refusal, true, `named root, data ${JSON.stringify(data)}`);
   }
   // End to end (real client + graphqlApi + ops): a 200 INVALID_INPUT refusal on the archive trashes under the lock;
   // the same body on a 400 does not.

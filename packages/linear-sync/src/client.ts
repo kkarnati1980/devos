@@ -122,6 +122,10 @@ export interface LinearClientOptions {
  * wait, the request in flight is cancelled) and fails with LinearError("timeout"). DEVOS-97 (M2.6-b2b3 decision 5). */
 export interface LinearCallOptions {
   signal?: AbortSignal;
+  /** Codex PR328-r2: the one root field the mutation selects (e.g. `projectArchive`). A GraphQL refusal is reported
+   * (`LinearError.refusal`) only for a call that names it, and only when `data` is absent, null, or exactly
+   * `{ [refusalRoot]: null }`. Without it no answer is ever a refusal. */
+  refusalRoot?: string;
 }
 
 const budgetEnded = () => new LinearError("timeout", "Linear call budget ended");
@@ -140,15 +144,15 @@ export class LinearClient {
 
   /** A read (GraphQL query): retried on network errors, timeouts, 429 and 5xx. */
   query<T>(query: string, variables: Record<string, unknown> = {}, opts: LinearCallOptions = {}): Promise<T> {
-    return this.call<T>(query, variables, true, opts.signal);
+    return this.call<T>(query, variables, true, opts.signal, opts.refusalRoot);
   }
 
   /** A write (GraphQL mutation): never retried; the caller re-reads before trying again. */
   mutate<T>(query: string, variables: Record<string, unknown> = {}, opts: LinearCallOptions = {}): Promise<T> {
-    return this.call<T>(query, variables, false, opts.signal);
+    return this.call<T>(query, variables, false, opts.signal, opts.refusalRoot);
   }
 
-  private async call<T>(query: string, variables: Record<string, unknown>, retry: boolean, signal?: AbortSignal): Promise<T> {
+  private async call<T>(query: string, variables: Record<string, unknown>, retry: boolean, signal?: AbortSignal, refusalRoot?: string): Promise<T> {
     const attempts = retry ? this.o.maxAttempts : 1;
     let last: LinearError | undefined;
     for (let i = 0; i < attempts; i++) {
@@ -157,7 +161,7 @@ export class LinearClient {
         throw new LinearError("rate-limited", "Linear rate limit headroom is low; paused", 429, this.pausedUntil - this.o.now());
       }
       try {
-        return await this.once<T>(query, variables, signal);
+        return await this.once<T>(query, variables, signal, refusalRoot);
       } catch (e) {
         // A real non-transient answer (refused, no key, bad response) keeps its code; only the abort itself is the budget.
         if (signal?.aborted) throw e instanceof LinearError && e.code !== "timeout" && e.code !== "network" ? e : budgetEnded();
@@ -184,7 +188,7 @@ export class LinearClient {
     if (signal.aborted) throw budgetEnded();
   }
 
-  private async once<T>(query: string, variables: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  private async once<T>(query: string, variables: Record<string, unknown>, signal?: AbortSignal, refusalRoot?: string): Promise<T> {
     let key: string;
     // Bounded (Codex PR35-r3): a stalled vault read must not let a fenced write start after the lock is gone.
     // Worst case for one write: keyTimeoutMs + timeoutMs = 25 s, inside WRITE_MARGIN_MS (60 s).
@@ -260,12 +264,15 @@ export class LinearClient {
       if (c.rateLimited) throw new LinearError("http", "Linear rate limited the request", 429);
       // Error text from Linear is data: name only a code from the closed list, and never echo variables.
       const code = list[0]?.code;
-      // Pre-review (part b, rounds 1 and 2): a refusal needs a clean `data`: absent, null, or a plain object with at least
-      // one field and every field null. Errors next to a non-null field are a partial answer (the write may have
-      // happened); a string, number, boolean, array or `{}` is a malformed answer. Neither ever reaches the trash.
+      // Pre-review (part b, rounds 1 and 2) and Codex PR328-r2: a refusal needs a clean `data` for the field this call
+      // asked for: absent, null, or a plain object whose only key is `refusalRoot`, set to null. A non-null value is a
+      // partial answer (the write may have happened); any other key, `{}`, a string, number, boolean or array is a
+      // malformed answer. A call that names no `refusalRoot` never gets a refusal. None of these reaches the trash.
       const d = body.data as unknown;
-      const cleanData = d === undefined || d === null
-        || (typeof d === "object" && !Array.isArray(d) && Object.keys(d as object).length > 0 && Object.values(d as object).every((v) => v === null));
+      const keys = d !== null && typeof d === "object" && !Array.isArray(d) ? Object.keys(d as object) : undefined;
+      const cleanData = refusalRoot !== undefined && (d === undefined || d === null
+        || (Object.getPrototypeOf(d) === Object.prototype && keys?.length === 1 && keys[0] === refusalRoot
+          && (d as Record<string, unknown>)[refusalRoot] === null));
       throw new LinearError("graphql", `Linear GraphQL error${code !== undefined && KNOWN_GRAPHQL_CODES.includes(code) ? ` (${code})` : ""}`, undefined, undefined, c.detail, c.refusal && cleanData);
     }
     if (body.data === undefined) throw new LinearError("bad-response", "Linear answered without data");
