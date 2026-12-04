@@ -98,6 +98,40 @@ die() { log "ERROR $*"; exit 1; }
 JQP="$(printf '%s' '4503599627370496.1' | jq -r tostring 2>/dev/null)" || JQP=""
 [[ "$JQP" == "4503599627370496.1" ]] \
   || die "this jq rounds numbers (rule 45: a jq that keeps decimal values, such as Ubuntu 24.04's jq 1.7.1, is required); 4503599627370496.1 came back as '${JQP:-nothing}'"
+# Rule 47 (PR333-r3-1): the strict-JSON validator. Every lenient form any parser here accepts is refused: a leading zero
+# or other non-RFC 8259 number, NaN or Infinity, a repeated member name at any depth, bad UTF-8 or a BOM, a lone
+# surrogate escape or noncharacter, a number beyond IEEE double (1e400), control characters in strings, and anything
+# after the one value.
+STRICT_JSON_PY='
+import json, sys
+def no_dup(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys): raise ValueError("repeated member name")
+    return dict(pairs)
+def bad_const(c): raise ValueError("not a JSON number: " + c)
+def finite(x):
+    f = float(x)
+    if f in (float("inf"), float("-inf")): raise ValueError("number beyond IEEE double")
+    return f
+def bad_char(o): return 0xD800 <= o <= 0xDFFF or 0xFDD0 <= o <= 0xFDEF or (o & 0xFFFE) == 0xFFFE
+def no_surrogate(v):
+    if isinstance(v, str):
+        if any(bad_char(ord(ch)) for ch in v): raise ValueError("lone surrogate or noncharacter")
+    elif isinstance(v, dict):
+        for k, x in v.items(): no_surrogate(k); no_surrogate(x)
+    elif isinstance(v, list):
+        for x in v: no_surrogate(x)
+with open(sys.argv[1], "rb") as f: raw = f.read()
+text = raw.decode("utf-8", "strict")
+no_surrogate(json.loads(text, object_pairs_hook=no_dup, parse_constant=bad_const, parse_float=finite, strict=True))
+'
+# The validator itself is probed at start, before any request and before any file is made (it reads stdin): it must
+# accept a plain answer and refuse 01 and a repeated member name.
+SJ1=0; printf '%s' '{"total_count":1,"a":[1,"x"]}' | python3 -I -c "$STRICT_JSON_PY" /dev/stdin >/dev/null 2>&1 || SJ1=$?
+SJ2=0; printf '%s' '{"total_count":01}' | python3 -I -c "$STRICT_JSON_PY" /dev/stdin >/dev/null 2>&1 || SJ2=$?
+SJ3=0; printf '%s' '{"x":{"a":1},"x":{"b":2}}' | python3 -I -c "$STRICT_JSON_PY" /dev/stdin >/dev/null 2>&1 || SJ3=$?
+(( SJ1 == 0 && SJ2 != 0 && SJ3 != 0 )) \
+  || die "no working strict-JSON validator (rule 47: python3 is required; installed by install-review-watch.sh)"
 chain_safe() {  # <path> -> 0 only when no component of the path can be replaced by another uid; else CHAIN_WHY
   local p="$1" cur="" c parts i
   [[ "$p" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || { CHAIN_WHY="the path is not a plain absolute path"; return 1; }
@@ -216,19 +250,11 @@ cap() {  # <var> <cmd...> -> var = cmd's stdout when cmd exits 0; otherwise var 
   if (( __rc != 0 )); then printf -v "$1" '%s' ""; return "$__rc"; fi
   printf -v "$1" '%s' "$__o"
 }
-dup_free() {  # <file> -> 0 only when it is UTF-8 and the answer jq keeps is the whole answer sent (rule 47)
-  # jq turns invalid UTF-8 into U+FFFD, so two different byte strings could read as one path; refuse such bytes first.
-  iconv -f UTF-8 -t UTF-8 "$1" >/dev/null 2>&1 || return 1
-  # PR333-r2-1: a repeated name can hide at any depth and with any value (scalar, object, array, empty). jq's --stream
-  # events are the parser's, one per member as sent; the events of the value jq keeps lose every dropped member. The
-  # two event lists are equal exactly when no object repeats a name, so they are compared whole.
-  local r=0
-  jq -c --stream . "$1" > "$1.ev" 2>/dev/null || r=1
-  (( r == 0 )) && { jq -c . "$1" > "$1.kept" 2>/dev/null || r=1; }
-  (( r == 0 )) && { jq -c --stream . "$1.kept" > "$1.kev" 2>/dev/null || r=1; }
-  (( r == 0 )) && { cmp -s "$1.ev" "$1.kev" || r=1; }
-  rm -f "$1.ev" "$1.kept" "$1.kev"
-  return "$r"
+strict_json() {  # <file> -> 0 only when the bytes are one I-JSON value (RFC 8259 and RFC 7493), rule 47
+  # PR333-r3-1: jq's parser is lenient (it reads 01 as 1, nan as null, keeps the last of two members with one name and
+  # turns bad UTF-8 into U+FFFD), so jq never decides whether an answer is JSON. Python's json module, with its
+  # lenient extensions turned off, is the validator; jq reads the page only after it passes.
+  python3 -I -c "$STRICT_JSON_PY" "$1" 2>/dev/null
 }
 gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR331-r1-1): the answer must be complete:
   # each page carries the same numeric total_count, the joined list has exactly that many entries, and a list that
@@ -240,10 +266,9 @@ gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR3
   while :; do
     gh_api GET "${path}&per_page=100&page=${page}" > "$chunk" || { rm -f "$acc" "$chunk"; return 1; }
     if [[ -n "$strict" ]]; then
-      # Rule 47 (Codex PR333-r1-1): jq keeps only the last of two members with one name, so a page that repeats a name
-      # (two total_counts, two conclusions) would be read as a consistent answer it is not. Strict pages are checked on
-      # the parser's own event stream first: any member path seen twice, at any depth, makes the list unreadable.
-      dup_free "$chunk" || { log "repeated member name or invalid UTF-8 in the answer: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+      # Rule 47 (Codex PR333-r1 to r3): a strict page is checked as bytes before jq reads it as values: one I-JSON
+      # value (valid UTF-8, RFC 8259 grammar, no repeated member name, no lone surrogate), or the list is unreadable.
+      strict_json "$chunk" || { log "not strict JSON (rule 47): GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
       # Rule 45 (see RUN_DEF): total_count's jq 1.7 text is plain digits, so its value is exactly that integer (no sign,
       # point or exponent); any other text, such as 1.000, is not an answer GitHub gives, so the list is unreadable.
       t="$(jq -e '.total_count | select(type == "number" and (tostring | test("^(0|[1-9][0-9]{0,15})$")))' "$chunk" 2>/dev/null)" && [[ "$t" =~ ^(0|[1-9][0-9]{0,15})$ ]] \
