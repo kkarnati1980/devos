@@ -17,7 +17,7 @@ const PR_SHA = "d".repeat(40);
 
 let srv, port, dir;
 let M;
-const reset = () => (M = { reqs: [], runDrop: null, runRewrite: null, statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, runsTotal: null, runsOnePage: false, runsRewrite: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
+const reset = () => (M = { reqs: [], runDrop: null, runRewrite: null, statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, runsTotal: null, runsOnePage: false, runsRewrite: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null, truncStatus: false });
 
 before(async () => {
   reset();
@@ -87,6 +87,8 @@ before(async () => {
         if (M.refuseStatus) return send(422, { message: "refused" });
         M.statuses.push({ sha: st[1], ...JSON.parse(body), created_at: new Date(now() * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") });
         if (M.hangStatusStored) return; // stored, but the answer never arrives (PR319-r1, r4)
+        // PR338-r4-1: stored and answered 201, but the body is cut short (curl exits 18).
+        if (M.truncStatus) { res.writeHead(201, { "content-type": "application/json", "content-length": "100", ...hdr() }); res.write("{}"); return void setTimeout(() => res.destroy(), 50); }
         if (M.failStatusStored) return send(502, {}); // stored, then a gateway error (PR319-r2, r5)
         return send(201, {});
       }
@@ -353,7 +355,7 @@ test("HB13 (rule 24 a; PR320-r3-1, r4-1) curl parses GitHub's headers: an earlie
     const h = `set -uo pipefail
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 log(){ :; }; GH_TIMEOUT=5; API="http://127.0.0.1:${s.address().port}"; : > "$TMP/auth"
-eval "$(sed -n '/^gh_api() {/,/^}/p; /^hb_gh_now() {/,/^}/p' scripts/review/review-watch.sh)"
+eval "$(sed -n '/^cap() {/,/^}/p; /^gh_api() {/,/^}/p; /^hb_gh_now() {/,/^}/p' scripts/review/review-watch.sh)"
 gh_api GET /x >/dev/null || { echo "fail-call"; exit 0; }
 if hb_gh_now; then echo "ok $HB_NOW"; else echo fail; fi
 `;
@@ -391,7 +393,7 @@ gh_api(){ case "$2" in
   *runs*page=1) jq -nc '{workflow_runs: [range(100) | {id: ., pad: ("y" * 2000)}]}';;
   *runs*page=2) jq -nc '{workflow_runs: [range(3) | {id: (. + 100)}]}';;
   esac; }
-eval "$(sed -n '/^gh_all() {/,/^}/p' scripts/review/review-watch.sh)"
+eval "$(sed -n '/^cap() {/,/^}/p; /^gh_all() {/,/^}/p' scripts/review/review-watch.sh)"
 p="$(gh_all "/repos/x/pulls?state=open" '')"
 r="$(gh_all "/repos/x/actions/runs?head_sha=abc" workflow_runs)"
 printf '%s %s %s\\n' "$(jq length <<<"$p")" "$(jq length <<<"$r")" "\${#p}"
@@ -419,7 +421,7 @@ const RULE20_HARNESS = (body) => `set -euo pipefail
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 log(){ echo "$*" >&2; }
 gh_api(){ printf '%s' '${body}'; }
-eval "$(sed -n '/^gh_all() {/,/^}/p' scripts/review/review-watch.sh)"
+eval "$(sed -n '/^cap() {/,/^}/p; /^gh_all() {/,/^}/p' scripts/review/review-watch.sh)"
 if out="$(gh_all "/repos/x/commits/abc/status?x=1" statuses)"; then echo "ok $out"; else echo "failed"; fi
 if out="$(gh_all "/repos/x/pulls?state=open" '')"; then echo "ok $out"; else echo "failed"; fi
 `;
@@ -497,8 +499,8 @@ test("AT19: with three green waiting heads, the one green longest is reviewed fi
   fs.mkdirSync(ws, { recursive: true });
   fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
   const now = Math.floor(Date.now() / 1000);
-  fs.writeFileSync(path.join(ws, `${sha("b")}.green`), String(now - 3000)); // #8 waited longest
-  fs.writeFileSync(path.join(ws, `${sha("e")}.green`), String(now - 2000));
+  fs.writeFileSync(path.join(ws, `${sha("b")}.green`), String(now - 3000) + "\n"); // #8 waited longest
+  fs.writeFileSync(path.join(ws, `${sha("e")}.green`), String(now - 2000) + "\n");
   // #9 has no stored time: first seen green now.
   const log = path.join(dir, "runner.log");
   const runner = path.join(dir, "runner.sh");
@@ -523,7 +525,7 @@ test("AT19: with three green waiting heads, the one green longest is reviewed fi
   // Pre-review 1: heads first seen green in one slow tick (each CI read takes > 1 s) all get the tick's time, so
   // the lower PR number still wins; a future first-green time (clock stepped back) is reset to now.
   reset(); M.green = true; M.runsDelayMs = 1100; M.prs = [pr(22, "3"), pr(21, "4")];
-  fs.writeFileSync(path.join(ws, `${sha("3")}.green`), String(now + 86400));
+  fs.writeFileSync(path.join(ws, `${sha("3")}.green`), String(now + 86400) + "\n");
   const r5 = await tick([], { REVIEW_RUNNER: runner });
   assert.equal(r5.code, 0, r5.out);
   assert.equal(order().at(-1), sha("4"), "PR #21 (lower number) first despite being listed and timed second");
@@ -643,7 +645,7 @@ test("AT21: a head whose review could not run is retried after a growing back-of
   assert.match(r2.out, /PR #41 5555555: review could not run earlier; retry after/);
   assert.equal(runs().length, 1, "no retry before the back-off has passed");
 
-  fs.writeFileSync(RA, String(now() - 1));
+  fs.writeFileSync(RA, String(now() - 1) + "\n");
   const t3 = now();
   await tick([], { REVIEW_RUNNER: failing });
   assert.deepEqual(runs(), ["PR41-r1", "PR41-r1"], "the retry keeps the label");
@@ -651,7 +653,7 @@ test("AT21: a head whose review could not run is retried after a growing back-of
   assert.ok(ra2 >= t3 + 1200 && ra2 <= now() + 1200, "the back-off doubles");
   assert.match(st().at(-1).description, /attempt 2 of 3/);
 
-  fs.writeFileSync(RA, String(now() - 1));
+  fs.writeFileSync(RA, String(now() - 1) + "\n");
   await tick([], { REVIEW_RUNNER: failing });
   assert.equal(runs().length, 3);
   assert.equal(M.comments.length, 1, "the last attempt posts the report");
@@ -679,7 +681,7 @@ test("AT21: a retry that succeeds publishes the verdict with the first attempt's
   const ra = Number(fs.readFileSync(path.join(ws, `${sha}.retry_at`), "utf8"));
   assert.ok(ra >= t0 + 60 && ra <= Math.floor(Date.now() / 1000) + 60, "REVIEW_RETRY_BASE sets the first back-off");
   // A value far beyond the cap (clock stepped back, or a bad file) is treated as due.
-  fs.writeFileSync(path.join(ws, `${sha}.retry_at`), String(Math.floor(Date.now() / 1000) + 99999));
+  fs.writeFileSync(path.join(ws, `${sha}.retry_at`), String(Math.floor(Date.now() / 1000) + 99999) + "\n");
   const r = await tick([], { REVIEW_RUNNER: runner });
   assert.equal(r.code, 0, r.out);
   assert.equal(M.comments.length, 1);
@@ -894,6 +896,333 @@ test("AT22 (a1-1a-i-B1, rules 41, 43, 45 and 47): the ci-gate re-run reads back 
     assert.deepEqual(M.reruns, [777], `${label}: the complete answer re-runs once: ${r2.out.slice(-600)}`);
     assert.equal(done(s), true, `${label}: marked done after the POST`);
   }
+});
+
+// a1-1a-i-B2a (DEVOS-280, rules 30 and 32-34; first part of the B2 split): checked reads and writes.
+test("AT23 (PR323-r3-1, rule 30): a token read that fails after printing the whole token stops the tick before any request", async () => {
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-tr-"));
+  try {
+    // Stands in for a read error that is reported only after the full value was emitted: the env-value `tr` copies
+    // its input and then exits 1. Every other `tr` call runs unchanged.
+    const real = execFileSync("sh", ["-c", "command -v tr"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "tr"), `#!/bin/sh\nif [ "$1" = "-d" ] && [ "$2" = '\\r\\n' ]; then ${real} "$@"; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /cannot read .*github-review\.env; no status posted this tick/);
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+    assert.ok(!r.out.includes(TOKEN));
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("AT23 (rule 30, pre-review a1-1a-i-B M1): a long body of Review-Contract lines never stops the tick; no first match by head -n1", async () => {
+  const src = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  assert.doesNotMatch(src, /\|\s*head -n ?1/, "first matches are taken by sed's own q");
+  reset(); clear(); fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const runner = path.join(dir, "runner-m1.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  M.green = true;
+  const body = "Review-Contract: docs/modules/S4.md\n".repeat(1700);   // about 60 KB, under GitHub's 65,536 limit
+  const s1 = "c30d".repeat(10), s2 = "c30e".repeat(10);
+  M.prs = [{ number: 601, draft: false, user: { login: "someone-else" }, head: { sha: s1, repo: { full_name: "kkarnati1980/devos" } }, body },
+    { number: 602, draft: false, user: { login: "kkarnati1980" }, head: { sha: s2, repo: { full_name: "kkarnati1980/devos" } }, body }];
+  const r = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r.code, 0, r.out.slice(-400));
+  assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s2}.json`)), true, `the trusted PR is still reviewed: ${r.out.slice(-400)}`);
+});
+
+test("AT23 (PR323-r5-1, rule 32): no command substitution is tested inside [[ ]] or (( )); a failing uid read stops the tick", async () => {
+  const src = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  // a1-1a pre-review 2: any `$(` between `[[` and its `]]` (whatever brackets come between), inside `(( ))`, or as a case word.
+  const bad = src.filter((l) => /\[\[(?:(?!\]\]).)*\$\(/.test(l) || /\(\((?:(?!\)\)).)*\$\(/.test(l.replace(/\$\(\(/g, "")) || /\bcase\s+"?\$\(/.test(l));
+  assert.deepEqual(bad, [], "every proof value is captured by cap or a checked assignment first");
+  assert.ok(!/id -u\)/.test(src.join("\n")), "the uid is read once, by cap");
+  // cap never drops the caller's local (a1-1a pre-review 1): a failed capture leaves an outer variable untouched.
+  const h = `eval "$(sed -n '/^cap() {/,/^}/p' scripts/review/review-watch.sh)"
+v=OUTER; g() { local v=x; cap v false; printf '%s|' "$?" "$v"; cap v echo hi; printf '%s|' "$v"; }; g; printf '%s' "$v"`;
+  assert.equal(execFileSync("bash", ["-c", h], { cwd: ROOT, encoding: "utf8" }), "1||hi|OUTER");
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-id-"));
+  try {
+    // `id -u` prints the right uid and then exits 1: the tick must stop, never compare the printed value.
+    const real = execFileSync("sh", ["-c", "command -v id"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "id"), `#!/bin/sh\nif [ "$1" = "-u" ]; then ${real} -u; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /cannot read the watcher's uid; no status posted this tick/);
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR324-r2, rule 33): no proof by grep -q or by a command embedded in a larger string; a failing heartbeat date posts nothing", async () => {
+  const src = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  assert.deepEqual(src.filter((l) => /grep -[A-Za-z]*q/.test(l)).map((l) => l.trim()),
+    ['if grep -q "another review is running" "$TMP/run.safe"; then'], "the only grep -q holds a review back");
+  // An assignment whose value has text before a command substitution (log() aside) discards that command's status.
+  const emb = src.filter((l) => !/^\s*log\(\)/.test(l) && /\b[A-Za-z_][A-Za-z0-9_]*="(?:[^"$]|\$[A-Za-z_{])+\$\(/.test(l));
+  assert.deepEqual(emb, []);
+  reset(); clear();
+  const control = await tick([]);
+  assert.equal(control.code, 0, control.out);
+  assert.equal(beats().length, 1, "control: the heartbeat is due and posts");
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-date-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v date"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "date"), `#!/bin/sh\ncase "$*" in *"+%FT%TZ"*@*|*@*"+%FT%TZ"*) ${real} "$@"; exit 1;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.match(r.out, /heartbeat: cannot format GitHub's time; not posting/, r.out);
+    assert.equal(beats().length, 0, "no heartbeat from a failed date");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR324-r3-1, rule 34): a page-length read that prints a short count and fails never ends the PR list early", async () => {
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-jq-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "length" ]; then case "$2" in */page.*) echo 50; exit 1;; esac; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.notEqual(r.code, 0, r.out);
+    assert.match(r.out, /cannot list PRs/, r.out);
+    assert.deepEqual(M.reqs.filter((q) => !q.startsWith("GET ")), [], "no write of any kind");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  const src = fs.readFileSync(WATCH, "utf8");
+  const body = src.slice(src.indexOf("gh_all() {"), src.indexOf("\n}\n", src.indexOf("gh_all() {")));
+  assert.match(body, /local rc=0; cat "\$acc" \|\| rc=\$\?\n  rm -f "\$acc" "\$chunk"; return "\$rc"/, "the result's status is cat's");
+});
+
+test("AT23 (PR324-r4 sweep, rule 34): a verdict message that cannot be built publishes nothing, and the next tick rebuilds and publishes it once", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "7e".repeat(20);
+  M.green = true;
+  M.prs = [{ number: 140, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-vm.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-vm-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "-r" ] && [ "$2" = ".summary" ]; then printf 'fine'; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r1 = await tick([], { REVIEW_RUNNER: runner, PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r1.code, 0, r1.out);
+    assert.match(r1.out, /cannot read the stored summary/, r1.out);
+    assert.ok(!M.statuses.some((x) => x.sha === sha && x.state === "success"), "no PASS status from a message that was not built");
+    assert.ok(!fs.existsSync(path.join(dir, "watch", `${sha}.msg`)), "no partial message is left");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  const r2 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /stored verdict published/, r2.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length, 1);
+  assert.equal(M.comments.filter((c) => String(c.body ?? c).includes(sha)).length, 1, "one verdict comment");
+});
+
+test("AT23 (Codex PR338-r1-1, rule 36 listing): a stored verdict whose message failed is published by the drain after its PR closed", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "3c".repeat(20);
+  M.green = true;
+  M.prs = [{ number: 141, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-dr.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-dr-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "-r" ] && [ "$2" = ".summary" ]; then exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r1 = await tick([], { REVIEW_RUNNER: runner, PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r1.code, 0, r1.out);
+    assert.match(r1.out, /verdict stored; publication retried next tick/, r1.out);
+    assert.ok(!fs.existsSync(path.join(dir, "watch", `${sha}.msg`)), "no message was written");
+    assert.ok(fs.existsSync(path.join(dir, "watch", `${sha}.pr`)), "the PR number is recorded");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  M.prs = [];   // the PR closed before the next tick: only the drain can reach this SHA
+  const r2 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /publication completed \(no longer the PR head\)/, r2.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length, 1);
+  const posted = M.comments.filter((c) => c.pr === 141 && String(c.body).includes(sha));
+  assert.equal(posted.length, 1, "one verdict comment, on the recorded PR");
+  assert.match(posted[0].body, /Codex review PR141-r1/, "the recorded label is used");
+  const r3 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r3.code, 0, r3.out);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 1, "published once");
+});
+
+test("AT23 (Codex PR338-r1-2, rule 34): a comment lookup whose jq fails is unreadable (2), never 'not posted', so nothing is posted twice", async () => {
+  reset(); clear();
+  M.green = true;
+  const sha = "4d".repeat(20);
+  M.prs = [{ number: 142, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const msg = "### Codex review PR142-r1 — **PASS**\n\n- **Commit:** `" + sha + "`\n";
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.msg`), msg);
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), "success Codex PASS (PR142-r1)\n");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.comment-tried`), "");
+  M.comments.push({ pr: 142, user: { login: "kkarnati1980" }, body: msg });   // the timed-out POST that landed
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-ac-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "-e" ]; then for a in "$@"; do [ "$a" = "bot" ] && exit 5; done; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /cannot check the PR's comments/, r.out);
+    assert.equal(M.comments.length, 1, "no second POST from a failed lookup");
+    assert.equal(fs.existsSync(path.join(dir, "watch", `${sha}.commented`)), false);
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  const r2 = await tick([]);
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /verdict comment already on the PR/, r2.out);
+  assert.equal(M.comments.length, 1);
+});
+
+test("AT23 (Codex PR338-r1-3, rule 34): a heartbeat whose body write fails posts nothing", async () => {
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-hb-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    // jq prints a complete body and then fails: the write is not proven, so no POST.
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "-n" ]; then case "$*" in *codex-review-watch*) ${real} "$@"; exit 1;; esac; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /heartbeat: cannot write the request body; not posting/, r.out);
+    assert.equal(beats().length, 0, "no heartbeat from an unproven body");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  const r2 = await tick([]);
+  assert.equal(r2.code, 0, r2.out);
+  assert.equal(beats().length, 1, "the next tick posts");
+});
+
+test("AT23 (Codex PR338-r2-1, AT9): a 2xx answer is never turned into a failure by the header store; a failed store leaves no header file", () => {
+  const src = fs.readFileSync(WATCH, "utf8");
+  const body = src.slice(src.indexOf("gh_api() {"), src.indexOf("\n}\n", src.indexOf("gh_api() {")));
+  const code = body.split("\n").filter((l) => !/^\s*#/.test(l));
+  const iCode = code.findIndex((l) => /\[\[ "\$code" =~ \^2 \]\] \|\| \{/.test(l));
+  const iStore = code.findIndex((l) => /printf '%s' .*> "\$TMP\/resp\.hdr\.json" \|\|/.test(l));
+  assert.ok(iCode >= 0 && iStore > iCode, "the headers are stored only after the 2xx check");
+  assert.doesNotMatch(code[iStore], /return/, "a failed header store does not fail the request");
+  assert.match(code[iStore], /rm -f -- "\$TMP\/resp\.hdr\.json"/, "a failed store removes the file");
+});
+
+test("AT23 (Codex PR338-r3-1, rule 50, AT9): a POST GitHub accepted counts as done even when its answer cannot be read locally", async () => {
+  reset(); clear();
+  M.green = true;
+  const sha = "5e".repeat(20);
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  M.prs = [{ number: 143, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.msg`), "### Codex review PR143-r1 — **PASS**\n\n- **Commit:** `" + sha + "`\n");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), "success Codex PASS (PR143-r1)\n");
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-cat-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v cat"], { encoding: "utf8" }).trim();
+    // Only the answers to our POSTs are "{}" in the mock: reading one of them fails.
+    fs.writeFileSync(path.join(shim, "cat"), `#!/bin/sh\nif [ "$#" = 1 ] && [ "\${1##*/}" = resp ] && [ "$(${real} "$1")" = "{}" ]; then exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /cannot read the answer \(accepted by GitHub, kept\)/, r.out);
+    assert.ok(fs.existsSync(path.join(dir, "watch", `${sha}.statused`)), "the accepted status is recorded");
+    assert.ok(fs.existsSync(path.join(dir, "watch", `${sha}.published`)), "publication is complete");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  const r2 = await tick([]);
+  assert.equal(r2.code, 0, r2.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review").length, 1, "the status is posted once");
+  assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 1, "the comment is posted once");
+});
+
+test("AT23 (Codex PR338-r4-1, rule 50, AT9): a status POST answered 2xx whose body is cut short (curl exit 18) is done, never re-posted", async () => {
+  reset(); clear();
+  M.green = true; M.truncStatus = true;
+  const sha = "6f".repeat(20);
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  M.prs = [{ number: 144, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.msg`), "### Codex review PR144-r1 — **PASS**\n\n- **Commit:** `" + sha + "`\n");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), "success Codex PASS (PR144-r1)\n");
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /curl failed after GitHub answered 201 \(accepted, kept\)/, r.out);
+  assert.ok(fs.existsSync(path.join(dir, "watch", `${sha}.statused`)), "the accepted status is recorded");
+  M.truncStatus = false;
+  const r2 = await tick([]);
+  assert.equal(r2.code, 0, r2.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review").length, 1, "the status is posted once");
+});
+
+test("AT23 (Codex PR338-r3-2, rule 51): verdict_msg gives a record its final name only by a rename within the state dir", () => {
+  const src = fs.readFileSync(WATCH, "utf8");
+  const body = src.slice(src.indexOf("verdict_msg() {"), src.indexOf("\n}\n", src.indexOf("verdict_msg() {")));
+  const code = body.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  const mvs = [...code.matchAll(/mv -fT -- (\S+) (\S+)/g)].map((m) => [m[1], m[2]]);
+  assert.deepEqual(mvs, [['"$STATE/$sha.state.stage"', '"$STATE/$sha.state"'], ['"$STATE/$sha.msg.stage"', '"$STATE/$sha.msg"']]);
+  assert.doesNotMatch(code, /> "\$STATE\/\$sha\.(msg|state)"/, "no direct write to a final name");
+});
+
+// Rule 52 (design note after PR338-r5): every read of a watcher record is a whole, checked read through rec_line.
+function recLine(content) {
+  const src = fs.readFileSync(WATCH, "utf8");
+  const s = src.indexOf("rec_line() {"), fn = src.slice(s, src.indexOf("\n}\n", s) + 3);
+  const f = path.join(dir, "rec-probe");
+  fs.rmSync(f, { recursive: true, force: true });
+  if (content === "DIR") fs.mkdirSync(f); else if (content !== null) fs.writeFileSync(f, content);
+  return execFileSync("bash", ["-c", `${fn}\nrc=0; rec_line v "$1" || rc=$?; printf '%s|%s' "$rc" "$v"`, "_", f], { encoding: "utf8" });
+}
+
+test("AT23 (rule 52): rec_line returns a record only when it is one whole newline-terminated line", () => {
+  assert.equal(recLine("success Codex PASS (PR1-r1)\n"), "0|success Codex PASS (PR1-r1)");
+  assert.equal(recLine("success Codex PASS (PR1-r1)"), "3|", "an unterminated record is refused");
+  assert.equal(recLine("a\nb\n"), "3|", "two lines are refused");
+  assert.equal(recLine("\n"), "3|", "an empty line is refused");
+  assert.equal(recLine("a\tb\n"), "3|", "a control character is refused");
+  assert.equal(recLine(""), "3|", "an empty file is refused");
+  assert.equal(recLine("DIR"), "1|", "an unreadable record is refused");
+  assert.equal(recLine(null), "1|", "an absent record is refused (callers test -e first)");
+});
+
+test("AT23 (Codex PR338-r5-1, rule 52): an unterminated state record posts no status and is never marked posted", async () => {
+  reset(); clear();
+  M.green = true;
+  const sha = "5c".repeat(20);
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  M.prs = [{ number: 145, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.msg`), "### Codex review PR145-r1 — **PASS**\n\n- **Commit:** `" + sha + "`\n");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), "success Codex PASS (PR145-r1)");
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /cannot read a whole status record/, r.out);
+  assert.ok(!M.statuses.some((x) => x.sha === sha && x.context === "codex-review"), "no status from a partial record");
+  assert.ok(!fs.existsSync(path.join(dir, "watch", `${sha}.statused`)), "never marked posted");
+  assert.ok(!fs.existsSync(path.join(dir, "watch", `${sha}.published`)), "never marked published");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), "success Codex PASS (PR145-r1)\n");
+  const r2 = await tick([]);
+  assert.equal(r2.code, 0, r2.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length, 1, "posted once the record is whole");
+});
+
+test("AT23 (Codex PR338-r5-2, rule 52): a label record that exists but cannot be read defers the stored verdict, never the fallback label", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const sha = "5d".repeat(20);
+  M.prs = [{ number: 146, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  fs.writeFileSync(path.join(dir, "verdicts", `${sha}.json`), JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] }));
+  fs.mkdirSync(path.join(dir, "watch", `${sha}.label`)); // exists, but cat fails on it
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /cannot read its review label; retry next tick/, r.out);
+  assert.ok(!M.statuses.some((x) => x.sha === sha && x.context === "codex-review"), "nothing published");
+  assert.ok(!M.comments.some((c) => String(c.body ?? c).includes("PR146-manual")), "no fallback label");
+  fs.rmdirSync(path.join(dir, "watch", `${sha}.label`));
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.label`), "PR146-r2\n");
+  const r2 = await tick([]);
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /stored verdict published/, r2.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.description.includes("PR146-r2")).length, 1, "published under its own label");
+});
+
+test("AT23 (rule 52): no watcher record is read except through rec_line or a checked cap", () => {
+  const code = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  assert.doesNotMatch(code, /\$\(cat [^)]*\$(STATE|VDIR)/, "no $(cat …) of a record");
+  assert.doesNotMatch(code, /\bread\b[^\n]*<\s*"?\$(STATE|VDIR)\//, "no bare read from a record");
+  assert.doesNotMatch(code, /cat [^\n]*\$(STATE|VDIR)[^\n]*2>\/dev\/null\s*\|\|/, "no read with a fallback on failure");
+  assert.doesNotMatch(code, /cap \w+ cat -- "\$STATE\/\$sha\.(state|label|retry_at|green|fails)"/, "line records go through rec_line");
 });
 
 // Part a0 (DEVOS-282): a $DIR with a token-only env file and a runner that marks that it ran. Part a1 (DEVOS-280)
