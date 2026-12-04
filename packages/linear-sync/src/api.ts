@@ -250,16 +250,27 @@ export function graphqlApi(client: LinearClient): LinearApi & LinearTeardownApi 
       // Pre-review (r5, low; M2.6 7h): `success: false` proves a refusal only on a well-formed answer: `data` has exactly
       // the key `projectArchive`, holding a plain object. Any other shape is unconfirmed (bad-response), never a refusal.
       const p = (d as { projectArchive?: unknown })?.projectArchive;
+      // Codex PR329-r4 (high; 7i): the payload is checked too. The mutation selects only `success`, so the payload must
+      // be a plain object with exactly the key `success`, holding a boolean; an extra or missing key is bad-response.
       const wellFormed = !!d && typeof d === "object" && !Array.isArray(d) && Object.keys(d).length === 1
-        && !!p && typeof p === "object" && !Array.isArray(p);
+        && !!p && typeof p === "object" && !Array.isArray(p)
+        && Object.keys(p).length === 1 && typeof (p as { success?: unknown }).success === "boolean";
       if (!wellFormed) throw new LinearError("bad-response", "Linear did not confirm project archive");
       ok(d.projectArchive, "project archive");
     },
     async trashProject(id) {
       // DEVOS-284 (KK decision, 4 Dec 2026): only when Linear refuses projectArchive. Linear's trash is restorable for
       // 30 days, then Linear deletes the project; projectUnarchive takes it back out (known gap 7 decision 3).
-      ok((await client.mutate<{ projectDelete: { success: boolean } }>(
-        `mutation($id: String!) { projectDelete(id: $id) { success } }`, { id })).projectDelete, "project trash");
+      const d = await client.mutate<{ projectDelete: { success: boolean } }>(
+        `mutation($id: String!) { projectDelete(id: $id) { success } }`, { id });
+      // 7i/7j: a confirmed trash marks the purge removed, so its answer is a strict read as well: `data` holds exactly
+      // `projectDelete`, a plain object with exactly the boolean key `success`. Anything else is unconfirmed (bad-response).
+      const p = (d as { projectDelete?: unknown })?.projectDelete;
+      const wellFormed = !!d && typeof d === "object" && !Array.isArray(d) && Object.keys(d).length === 1
+        && !!p && typeof p === "object" && !Array.isArray(p)
+        && Object.keys(p).length === 1 && typeof (p as { success?: unknown }).success === "boolean";
+      if (!wellFormed) throw new LinearError("bad-response", "Linear did not confirm project trash");
+      ok(d.projectDelete, "project trash");
     },
     async addBlockedBy(issueId, blockerId) {
       ok((await client.mutate<{ issueRelationCreate: { success: boolean } }>(

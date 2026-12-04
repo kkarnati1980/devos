@@ -121,15 +121,31 @@ test("DEVOS-284: only when Linear refuses the archive (GraphQL error or success 
   // Codex PR329-r3: the lookup after a refusal proves the project archived or gone, then the lock transaction itself
   // fails (it expired during the lookup's retries, or its commit failed). The purge still counts as removed, with no
   // trash. If the lookup found the project present and Linear then confirms the trash, that is the same proof (removed).
-  for (const [change, resolves, writes] of [[(P) => { P.archivedAt = "2026-12-04T00:00:00Z"; }, true, ["archive"]], [(_P, L) => { L.project = null; }, true, ["archive"]], [() => {}, true, ["archive", "trash"]]]) {
+  for (const [change, writes] of [[(P) => { P.archivedAt = "2026-12-04T00:00:00Z"; }, ["archive"]], [(_P, L) => { L.project = null; }, ["archive"]], [() => {}, ["archive", "trash"]]]) {
     const db = fakeDb(); const L = fakeApi(db);
     const tx0 = db.$transaction;
     db.$transaction = async (fn, opts) => { await tx0(fn, opts); throw Object.assign(new Error("Transaction already closed: the timeout for this transaction was 120000 ms"), { code: "P2028" }); };
     L.api.archiveProject = async (id) => { L.writes.push(["archive", id, db.inTx]); change(L.project, L); throw new LinearError("graphql", "x", undefined, undefined, "graphql-invalid-input", true); };
     const [p] = linearTeardownOps(db, L.api, PID, makeError);
-    assert.equal(resolves, true);
     await p.remove(row);
     assert.deepEqual(L.writes, writes.map((w) => [w, "lp1", true]));
+  }
+  // Pre-review (r5, low): a confirmed archive (`success: true`) followed by a failed transaction is removed as well.
+  {
+    const db = fakeDb(); const L = fakeApi(db);
+    const tx0 = db.$transaction;
+    db.$transaction = async (fn, opts) => { await tx0(fn, opts); throw Object.assign(new Error("Transaction already closed"), { code: "P2028" }); };
+    const [p] = linearTeardownOps(db, L.api, PID, makeError);
+    await p.remove(row);
+    assert.deepEqual(L.writes, [["archive", "lp1", true]]);
+  }
+  // Pre-review (r5, low): a row whose name is not this DevOS project is never trashed after a refusal.
+  {
+    const db = fakeDb(); const L = fakeApi(db);
+    L.api.archiveProject = async (id) => { L.writes.push(["archive", id, db.inTx]); throw new LinearError("graphql", "x", undefined, undefined, "graphql-invalid-input", true); };
+    const [p] = linearTeardownOps(db, L.api, PID, makeError);
+    await assert.rejects(p.remove({ ...row, name: OTHER }), (e) => /^linear project lookup: /.test(e.message));
+    assert.deepEqual(L.writes, [["archive", "lp1", true]], "no trash");
   }
   // Present, but the trash is not confirmed (the trash call fails) and the transaction fails too: still a stop, named
   // for the trash, and never "removed".
@@ -415,10 +431,22 @@ test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDe
   assert.deepEqual(classifyGraphqlErrors([]), { rateLimited: false, detail: "graphql-nocode", refusal: false });
   // Pre-review r5 (low; M2.6 7h): `success: false` is a refusal only on a well-formed answer (exactly `projectArchive`).
   for (const [data, want] of [[{ projectArchive: { success: false } }, "refusal"], [{ projectArchive: { success: false }, unrelated: {} }, "bad-response"],
-    [{ projectArchive: [] }, "bad-response"], [{ projectArchive: { success: true }, unrelated: null }, "bad-response"]]) {
+    [{ projectArchive: [] }, "bad-response"], [{ projectArchive: { success: true }, unrelated: null }, "bad-response"],
+    // Codex PR329-r4 (high): the payload must be exactly `{ success: <boolean> }`.
+    [{ projectArchive: { success: false, unexpected: true } }, "bad-response"], [{ projectArchive: { success: "false" } }, "bad-response"],
+    [{ projectArchive: { success: 0 } }, "bad-response"], [{ projectArchive: { success: null } }, "bad-response"], [{ projectArchive: {} }, "bad-response"],
+    [{ projectArchive: { success: true, unexpected: 1 } }, "bad-response"]]) {
     const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
       fetchImpl: async () => new Response(JSON.stringify({ data }), { status: 200 }) }));
     await assert.rejects(api.archiveProject("lp1"), (e) => want === "refusal" ? e.code === "graphql" && e.refusal === true : e.code === "bad-response" && e.refusal === false, JSON.stringify(data));
+  }
+  // 7j: the trash answer is a strict read too (a confirmed trash marks the purge removed).
+  for (const [data, want] of [[{ projectDelete: { success: true } }, "ok"], [{ projectDelete: { success: true, entity: {} } }, "bad-response"],
+    [{ projectDelete: { success: true }, unrelated: 1 }, "bad-response"], [{ projectDelete: { success: "true" } }, "bad-response"], [{ projectDelete: null }, "bad-response"]]) {
+    const api = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+      fetchImpl: async () => new Response(JSON.stringify({ data }), { status: 200 }) }));
+    if (want === "ok") await api.trashProject("lp1");
+    else await assert.rejects(api.trashProject("lp1"), (e) => e.code === "bad-response", JSON.stringify(data));
   }
   // Codex PR328-r4 (high): every error must sit on the mutation root itself. No path, a deeper path (a failure resolving
   // `success`), another field, a non-string or empty segment, or one such entry among valid ones is never a refusal.

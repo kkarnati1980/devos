@@ -131,14 +131,14 @@ export function linearTeardownOps(db: PrismaLike, api: LinearTeardownApi, projec
       // no longer has the write margin after the archive, the guard answers busy (retryable) and nothing is trashed; the
       // re-run reads the project again and starts from the archive.
       let stage = "project archive";
-      // Codex PR329-r3: once the lookup after a refusal proves the project archived or gone (or Linear confirms the
+      // Codex PR329-r3: once Linear confirms the archive, or the lookup after a refusal proves the project archived or gone, or Linear confirms the
       // trash), the purge is done. A later failure of the lock transaction itself (it expired while the
       // lookup's read retries ran, or its commit failed) cannot undo that, so it never turns the result into a stop.
       let removed = false;
       try {
         await withSyncLock(db, projectId, async (guard) => {
           await guard();
-          try { await api.archiveProject(item.externalId); return; } catch (e) {
+          try { await api.archiveProject(item.externalId); removed = true; return; } catch (e) {
             // Only `LinearError.refusal`, set by the one parser (client.ts `classifyGraphqlErrors`) or `success: false`,
             // leads to the trash. An HTTP status, a rate limit, an unknown code or an unconfirmed write never does.
             if (!(e instanceof LinearError && e.code === "graphql" && e.refusal)) throw e;
