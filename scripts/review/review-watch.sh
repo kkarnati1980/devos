@@ -371,19 +371,21 @@ set_status() {  # sha state description
 }
 
 # Rule 37 (Codex PR326-r1-2): a final status whose POST may have landed (curl, the answer or a local write failed after
-# the request went out) is looked up before it is POSTed again. One read of the combined status (rule 25: count and
-# list from one answer, at most 100 contexts): 0 = codex-review's newest status already has this state and
-# description; 1 = it does not; 2 = the read proves nothing (no POST this tick).
+# the request went out) is looked up before it is POSTed again: 0 = a codex-review status by the watcher's account with
+# this state and description is on the commit; 1 = none is; 2 = the read proves nothing (no POST this tick).
 status_landed() {  # sha state description
   local got
-  got="$(gh_api GET "/repos/$REPO/commits/$1/status?per_page=100" \
-    | jq -r -s --arg s "$2" --arg d "${3:0:140}" 'if length != 1 or (.[0] | type) != "object"
-          or (.[0].total_count | type) != "number" or (.[0].statuses | type) != "array"
-          then "bad" elif .[0].total_count > 100 then "cap" elif (.[0].statuses | length) != .[0].total_count
-          or (all(.[0].statuses[]; type == "object" and (.context | type) == "string") | not) then "bad"
-        elif any(.[0].statuses[]; (.context | ascii_downcase) == "codex-review" and .state == $s and .description == $d)
-          then "yes" else "no" end')" || return 2
-  [[ "$got" != cap ]] || log "${1:0:7}: the commit has more than 100 status contexts, so whether the final status landed cannot be proved (rule 25)"
+  # Codex PR326-r2-1: only a status the watcher's own account created counts (REVIEW_BOT_LOGIN, as for comments and as
+  # ADR-0015's creator check on the release path), so another account's identical status never ends the retry. The
+  # combined status carries no creator, so the commit's status list is read: one page of 100, newest first. A match
+  # by our account is proof; a full page without one proves nothing (an older entry may be ours).
+  got="$(gh_api GET "/repos/$REPO/commits/$1/statuses?per_page=100" \
+    | jq -r -s --arg s "$2" --arg d "${3:0:140}" --arg bot "${REVIEW_BOT_LOGIN:-kkarnati1980}" 'if length != 1
+          or (.[0] | type) != "array" or (all(.[0][]; type == "object" and (.context | type) == "string") | not) then "bad"
+        elif any(.[0][]; (.context | ascii_downcase) == "codex-review" and .state == $s and .description == $d
+          and ((.creator | type) == "object") and (.creator.login == $bot)) then "yes"
+        elif (.[0] | length) >= 100 then "cap" else "no" end')" || return 2
+  [[ "$got" != cap ]] || log "${1:0:7}: 100 or more statuses on the commit and none is ours, so whether the final status landed cannot be proved"
   case "$got" in yes) return 0 ;; no) return 1 ;; *) return 2 ;; esac
 }
 
@@ -663,11 +665,18 @@ review_one() {  # pr sha contract
     # Rule 32 (a1-1a pre-review 3): an unreadable round file never undercounts the round (a reused label); the PR is
     # skipped this tick and tried again on the next one.
     cap fp cat -- "$f" || { log "PR #$pr: cannot read ${f##*/}; no review this tick"; return 0; }
+    # Codex PR326-r2-2: this SHA's own record is written before its runner runs, so it never counts as an earlier round.
+    [[ "$f" == "$STATE/$sha.pr" ]] && continue
     [[ "$fp" == "$pr" ]] && round=$((round + 1))
   done
   label="PR${pr}-r${round}"
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD review as $label against $contract"; return 0; fi
 
+  # Codex PR326-r2-2 (rule 36): the PR number, label and contract are recorded, and checked, before the runner can
+  # store a verdict, so a stop (or a failed write) after the runner never leaves a verdict the drain cannot reach.
+  # No record, no review this tick. A non-final runner failure removes them again (no publication for a retry).
+  { echo "$pr" > "$STATE/$sha.pr" && echo "$label" > "$STATE/$sha.label" && echo "$contract" > "$STATE/$sha.contract"; } \
+    || { log "PR #$pr ${sha:0:7}: cannot record the review's PR, label and contract; no review this tick"; return 0; }
   log "PR #$pr ${sha:0:7}: reviewing as $label against $contract"
   set_status "$sha" pending "Codex review $label running" || true
   local started=$SECONDS elapsed
@@ -688,7 +697,9 @@ review_one() {  # pr sha contract
     fails="$(cat "$STATE/$sha.fails" 2>/dev/null || true)"; [[ "$fails" =~ ^[0-9]{1,3}$ ]] || fails=0
     fails=$((fails + 1))
     if (( fails < REVIEW_RETRY_MAX && elapsed < REVIEW_RETRY_FAST )); then
-      # DEVOS-172: not final yet. No comment, no .pr/.label (the round number is kept for the retry).
+      # DEVOS-172: not final yet. No comment, no .pr/.label (the round number is kept for the retry): the records
+      # written before the runner are removed, so the drain never publishes for a review that is to be retried.
+      rm -f -- "$STATE/$sha.pr" "$STATE/$sha.label" "$STATE/$sha.contract" || log "PR #$pr ${sha:0:7}: cannot remove the review records"
       wait=$(( REVIEW_RETRY_BASE << (fails - 1) )); (( wait <= REVIEW_RETRY_CAP )) || wait=$REVIEW_RETRY_CAP
       echo "$fails" > "$STATE/$sha.fails"
       echo "$(( $(date +%s) + wait ))" > "$STATE/$sha.retry_at"
@@ -702,10 +713,7 @@ review_one() {  # pr sha contract
     echo "$fails" > "$STATE/$sha.fails"
     (( fails <= REVIEW_RETRY_MAX )) || fails=$REVIEW_RETRY_MAX  # report never reads "2 of 1" after a lowered max
   fi
-  tried[$sha]=1
-  echo "$pr" > "$STATE/$sha.pr"
-  echo "$label" > "$STATE/$sha.label"
-  echo "$contract" > "$STATE/$sha.contract"   # rule 36: the drain can rebuild the message for this SHA later
+  tried[$sha]=1   # rule 36: <sha>.pr, .label and .contract were recorded before the runner ran
   if (( ok )); then
     verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: verdict stored; publication retried next tick"; return 0; }
     log "PR #$pr ${sha:0:7}: verdict message built"

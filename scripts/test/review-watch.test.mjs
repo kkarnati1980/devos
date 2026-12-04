@@ -75,10 +75,17 @@ before(async () => {
       if (st && req.method === "POST") {
         if (M.failStatus) return send(500, {});
         if (M.refuseStatus) return send(422, { message: "refused" });
-        M.statuses.push({ sha: st[1], ...JSON.parse(body), created_at: new Date(now() * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") });
+        M.statuses.push({ sha: st[1], creator: { login: "kkarnati1980" }, ...JSON.parse(body), created_at: new Date(now() * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") });
         if (M.hangStatusStored) return; // stored, but the answer never arrives (PR319-r1, r4)
         if (M.failStatusStored) return send(502, {}); // stored, then a gateway error (PR319-r2, r5)
         return send(201, {});
+      }
+      // Rule 37 (PR326-r2-1): the commit's status list, newest first, with each status's creator.
+      const sl = p.match(/^\/repos\/kkarnati1980\/devos\/commits\/([0-9a-f]{40})\/statuses$/);
+      if (sl && req.method === "GET") {
+        if (M.failCombined) return send(502, {});
+        return send(200, M.statuses.filter((x) => x.sha === sl[1]).reverse().slice(0, 100)
+          .map((x) => ({ context: x.context, state: x.state, description: x.description, creator: x.creator, created_at: x.created_at })));
       }
       const cs = p.match(/^\/repos\/kkarnati1980\/devos\/commits\/([0-9a-f]{40})\/status$/);
       if (cs && req.method === "GET") {
@@ -1290,6 +1297,19 @@ test("AT23 (rule 37, PR326-r1-2): a final status GitHub stored whose answer fail
   assert.match(r2.out, /final status already on the commit/, r2.out);
   assert.equal(finals(), 1, "one final status over two ticks");
   assert.ok(fs.existsSync(path.join(W(), `${sha}.published`)), r2.out);
+  // Codex PR326-r2-1: an identical status by another account is not ours, so the watcher still POSTs its own.
+  reset(); clear();
+  const sha1 = "6c5d4e3f".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 195, draft: false, user: { login: "kkarnati1980" }, head: { sha: sha1, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  M.failStatus = true;
+  await tick([], { REVIEW_RUNNER: runner });
+  M.failStatus = false;
+  const d1 = fs.readFileSync(path.join(W(), `${sha1}.state`), "utf8").trim().replace(/^success /, "");
+  M.statuses.push({ sha: sha1, creator: { login: "someone-else" }, context: "codex-review", state: "success", description: d1, created_at: "2026-12-04T00:00:00Z" });
+  const ro = await tick([], { REVIEW_RUNNER: runner });
+  assert.doesNotMatch(ro.out, /already on the commit/, ro.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha1 && x.state === "success" && x.creator.login === "kkarnati1980").length, 1, ro.out);
   // A status read that proves nothing defers the POST; a status that never landed is POSTed on the next tick.
   reset(); clear();
   const sha2 = "8b7c6d5e".repeat(5);
@@ -1356,4 +1376,26 @@ test("AT22 (rule 37, PR326-r1-3): a re-run is proved by run_attempt: a stop befo
   assert.match(r4.out, /treated as no record/, r4.out);
   await tick([], { REVIEW_RUNNER: keep });
   assert.deepEqual(M.reruns, [777], "an empty record leads to exactly one POST");
+});
+
+test("AT23 (rule 36, PR326-r2-2): the review's PR, label and contract are recorded before the runner, so a stop after it loses no verdict", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "d4e5f6a7".repeat(5), next = "e5f6a7b8".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 196, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  // The runner stores a verdict, then the watcher is stopped (the runner kills its parent tick).
+  const runner = path.join(dir, "runner-stop.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\nkill -9 $PPID\n`, { mode: 0o755 });
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(fs.readFileSync(path.join(W(), `${sha}.pr`), "utf8").trim(), "196");
+  assert.equal(fs.readFileSync(path.join(W(), `${sha}.label`), "utf8").trim(), "PR196-r1");
+  M.green = false;
+  M.prs = [{ number: 196, draft: false, user: { login: "kkarnati1980" }, head: { sha: next, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /publication completed \(no longer the PR head\)/, r2.out);
+  const c = M.comments.filter((x) => String(x.body).includes(sha));
+  assert.equal(c.length, 1);
+  assert.match(c[0].body, /PR196-r1/);
 });
