@@ -8,7 +8,7 @@ import { TeardownError } from "@devos/teardown";
 import { KkSessionRegistry } from "../dist/auth.js";
 import { Approvals, isUsablePurgeGrant, MemoryApprovalStore, MEMORY_ARCHIVE_RETIRED_BY, parseCard, replacedReason, REASON_MAX, REPLACEABLE_REASON_MAX } from "../dist/approvals.js";
 import {
-  TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, istClock, withLimit, PurgeTimeout,
+  TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, stopReason, istClock, withLimit, PurgeTimeout,
   PURGE_ACTION, PURGE_STOPPED_ACTION, KEEP_ARCHIVED_MS, PURGE_TIME_LIMIT_MS, ARCHIVE_RETIRED_BY, STOP_REPLACED_REASON,
 } from "../dist/teardown-sweep.js";
 import { buildTeardownSweep, purgeCardAuthorizer } from "../dist/teardown-runtime.js";
@@ -540,6 +540,33 @@ test("pre-review 2: a non-retryable stop is never re-run (maxUses 3 asked; desig
   await s.job.tick();
   assert.equal(s.calls.purge.length, 1);
   assert.equal((await s.approvals.store.list({ action: PURGE_STOPPED_ACTION, limit: 10 })).length, 1);
+});
+
+test("DEVOS-284: a provider_error stop gets a plain sentence, and its log names the stage, resource kind, Linear call and fixed cause", async () => {
+  const msg = `delete of linear project ${P} failed: linear project archive: graphql-invalid-input`;
+  const s = setup({ purgeImpl: async () => { throw new TeardownError("provider_error", false, msg); } });
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await s.approvals.approve(s.session, c.id, { confirmation: `PURGE project:${P}`, maxUses: 1, expiresInHours: 72 });
+  await s.job.tick();
+  const stop = s.logs.find((l) => l.msg === "teardown-purge-stopped");
+  assert.equal(stop.code, "provider_error");
+  assert.equal(stop.reason, "delete:linear/project:linear-project-archive:graphql-invalid-input");
+  assert.ok(s.logs.every((l) => !l.reason || !l.reason.includes(P)), "the resource id is never in a reason");
+  const [report] = await s.approvals.store.list({ action: PURGE_STOPPED_ACTION, limit: 10 });
+  assert.match(report.reason, /stopped: a provider answered with an error DevOS cannot retry \(the teardown log names the call\)\./);
+});
+
+test("DEVOS-284: stopReason keeps only fixed forms; Linear text, ids and unknown shapes never pass", () => {
+  assert.equal(stopReason(`lookup of linear project ${P} failed: linear project lookup: refused`), "lookup:linear/project:linear-project-lookup:refused");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project trash: graphql-forbidden`), "delete:linear/project:linear-project-trash:graphql-forbidden");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: Bad <secret> text`), "delete:linear/project:linear-project-archive");
+  assert.equal(stopReason(`delete of github repo kk/x failed: github said ghp_secret`), "delete:github/repo:provider");
+  assert.equal(stopReason(`delete of coolify app x failed (timeout); safe to retry`), "delete:coolify/app:timeout");
+  assert.equal(stopReason(`archive of linear project ${P} was refused by linear (http 403): the token lacks the permission`), "archive:linear/project");
+  assert.equal(stopReason("purge preflight: something"), undefined);
+  assert.equal(stopReason(42), undefined);
+  assert.equal(stopReason(`delete of Linear Project x failed: y`), "delete:provider");
 });
 
 test("pre-review 1: approve, Restore, Archive again → the old card never purges", async () => {

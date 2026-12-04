@@ -1,6 +1,6 @@
 // M2.6-b2b2 (DEVOS-247, AT7, docs/modules/M2.6.md "M2.6-b2b2 decisions"): the Linear side of M2.5's teardown.
 // Archive marks the project's Linear project completed, Restore marks it started again, and Purge archives it in
-// Linear (never deletes it); the purge then marks its `resource` rows deleted (G2 evidence). Every Linear write runs
+// Linear, or moves it to Linear's trash only when Linear refuses the archive (DEVOS-284); the purge then marks its `resource` rows deleted (G2 evidence). Every Linear write runs
 // under the same per-project advisory lock as the sync (`devos:linear-sync`), so a sync that is mid-run never
 // interleaves with it. Shaped as `@devos/provision` ResourceOps / LeftoverScanner (structurally; no dependency).
 import { LINEAR_KEY_NOT_SET, LinearError } from "./client.js";
@@ -28,6 +28,9 @@ export const TEARDOWN_LOCK_WAIT_MS = 60_000;
 /** The lock transaction's bound: the wait, then at least WRITE_MARGIN_MS left for the one write (guarded). */
 export const TEARDOWN_LOCK_TX_MS = 120_000;
 
+/** The shape of a LinearError `detail` slug (`graphqlDetail` in client.ts, or `refused`). */
+const DETAIL = /^(refused|graphql-[a-z0-9]+(-[a-z0-9]+){0,5})$/;
+
 /**
  * Maps any failure to the caller's provider error with a fixed message (Linear's own error text is never passed on:
  * it ends up in cards and logs). Network, timeout, 5xx and 429 stay transient, so the teardown retries them.
@@ -40,7 +43,9 @@ export function toProviderError(e: unknown, makeError: MakeError, what: string):
       case "rate-limited": return makeError("http", `linear ${what}: rate limited`, 429);
       case "http": return makeError("http", `linear ${what}: HTTP ${e.status ?? "error"}`, e.status);
       case "no-key": return makeError("no-token", `linear ${what}: the Linear key is not set`);
-      default: return makeError("bad-response", `linear ${what}: refused or unexpected response`);
+      // DEVOS-284: the cause is a fixed-form slug (`refused`, `graphql-<code>`, `bad-response`), never Linear's text,
+      // so the stop log can say which call failed and how.
+      default: return makeError("bad-response", `linear ${what}: ${e.code === "graphql" && e.detail && DETAIL.test(e.detail) ? e.detail : e.code === "graphql" ? "graphql-other" : "bad-response"}`);
     }
   }
   if (e instanceof Error && e.message === LINEAR_KEY_NOT_SET) return makeError("no-token", `linear ${what}: the Linear key is not set`);
@@ -93,7 +98,8 @@ export function isLockTimeout(e: unknown): boolean {
 /**
  * The teardown ops for one DevOS project's Linear rows (provider `linear`).
  * - `project`: proven ours by its marker (`devos-ref: project/<id>`) and by the row's name (the DevOS project id).
- *   Archive → status completed; Restore → status started; Purge → archived in Linear. A Linear project that is
+ *   Archive → status completed; Restore → status started; Purge → archived in Linear, or trashed when Linear refuses
+ *   the archive (DEVOS-284). A Linear project that is
  *   already archived or gone counts as removed, so a re-run after a crash does not write again.
  * - `milestone`: a milestone is archived with its project and has no Linear write of its own; its row is marked
  *   deleted by the purge (inspect answers "nothing left to remove").
@@ -118,7 +124,18 @@ export function linearTeardownOps(db: PrismaLike, api: LinearTeardownApi, projec
     },
     archive: (item) => setStatus("project complete", item.externalId, "completed"),
     unarchive: (item) => setStatus("project restart", item.externalId, "started"),
-    remove: (item) => locked("project archive", () => api.archiveProject(item.externalId)),
+    // DEVOS-284 (KK decision, 4 Dec 2026, recorded in docs/modules/M2.6.md "DEVOS-284 decisions"): the purge archives
+    // the Linear project. Only when Linear refuses that archive (a GraphQL error or `success: false`, not a network,
+    // HTTP or lock failure) does it move the project to Linear's trash instead (restorable for 30 days).
+    async remove(item) {
+      try {
+        await withSyncLock(db, projectId, async (guard) => { await guard(); await api.archiveProject(item.externalId); });
+        return;
+      } catch (e) {
+        if (!(e instanceof LinearError && e.code === "graphql")) throw toProviderError(e, makeError, "project archive");
+      }
+      await locked("project trash", () => api.trashProject(item.externalId));
+    },
   };
   const milestone: LinearResourceOps = {
     provider: "linear",

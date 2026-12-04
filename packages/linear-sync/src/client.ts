@@ -11,9 +11,22 @@ export const LINEAR_ENDPOINT = "https://api.linear.app/graphql";
  */
 export const LINEAR_KEY_NOT_SET = "linear-key-not-set";
 
+/**
+ * DEVOS-284: a fixed-form slug naming why Linear refused a call: `refused` (the payload's `success` was false),
+ * `graphql-<code>` (the first GraphQL error's `extensions.code`, lowercased, `_` → `-`, kept only when it has the shape
+ * of a code), `graphql-other` (a code of another shape) or `graphql-nocode`. Never Linear's own error text.
+ */
+export function graphqlDetail(code: unknown): string {
+  if (code === undefined || code === null || code === "") return "graphql-nocode";
+  const slug = typeof code === "string" ? code.toLowerCase().replace(/_/g, "-") : "";
+  return /^[a-z0-9]+(-[a-z0-9]+){0,4}$/.test(slug) && slug.length <= 32 ? `graphql-${slug}` : "graphql-other";
+}
+
 export class LinearError extends Error {
   constructor(public readonly code: "network" | "timeout" | "http" | "graphql" | "rate-limited" | "bad-response" | "no-key", message: string,
-              public readonly status?: number, public readonly retryAfterMs?: number) {
+              public readonly status?: number, public readonly retryAfterMs?: number,
+              /** DEVOS-284: for a `graphql` error, the fixed-form slug from `graphqlDetail` or `refused`. */
+              public readonly detail?: string) {
     super(message);
     this.name = "LinearError";
   }
@@ -164,7 +177,7 @@ export class LinearClient {
       const code = body.errors[0]?.extensions?.code;
       if (code === "RATELIMITED") throw new LinearError("http", "Linear rate limited the request", 429);
       // Error text from Linear is data: keep it short and never echo variables (they may hold descriptions).
-      throw new LinearError("graphql", `Linear GraphQL error${code ? ` (${String(code).slice(0, 40)})` : ""}`);
+      throw new LinearError("graphql", `Linear GraphQL error${code ? ` (${String(code).slice(0, 40)})` : ""}`, undefined, undefined, graphqlDetail(code));
     }
     if (body.data === undefined) throw new LinearError("bad-response", "Linear answered without data");
     return body.data;

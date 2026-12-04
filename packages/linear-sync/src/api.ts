@@ -21,7 +21,7 @@ export const LINEAR_MAX_COMPLEXITY = 10_000;
 type Conn<T> = { nodes: T[]; pageInfo?: { hasNextPage: boolean; endCursor: string | null } };
 
 function ok<T>(payload: { success?: boolean } & T, what: string): T {
-  if (payload?.success === false) throw new LinearError("graphql", `Linear refused ${what}`);
+  if (payload?.success === false) throw new LinearError("graphql", `Linear refused ${what}`, undefined, undefined, "refused");
   return payload;
 }
 
@@ -224,6 +224,12 @@ export function graphqlApi(client: LinearClient): LinearApi & LinearTeardownApi 
     async archiveProject(id) {
       ok((await client.mutate<{ projectArchive: { success: boolean } }>(
         `mutation($id: String!) { projectArchive(id: $id) { success } }`, { id })).projectArchive, "project archive");
+    },
+    async trashProject(id) {
+      // DEVOS-284 (KK decision, 4 Dec 2026): only when Linear refuses projectArchive. Linear's trash is restorable for
+      // 30 days, then Linear deletes the project; projectUnarchive takes it back out (known gap 7 decision 3).
+      ok((await client.mutate<{ projectDelete: { success: boolean } }>(
+        `mutation($id: String!) { projectDelete(id: $id) { success } }`, { id })).projectDelete, "project trash");
     },
     async addBlockedBy(issueId, blockerId) {
       ok((await client.mutate<{ issueRelationCreate: { success: boolean } }>(

@@ -2,7 +2,7 @@
 // archives it (never deletes it); every write runs under the sync's per-project advisory lock; errors carry fixed text.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { LinearClient, LinearError, LINEAR_KEY_NOT_SET, graphqlApi, linearTeardownOps, linearScanner, withSyncLock, TEARDOWN_LOCK_WAIT_MS } from "../dist/index.js";
+import { LinearClient, LinearError, LINEAR_KEY_NOT_SET, graphqlApi, graphqlDetail, linearTeardownOps, linearScanner, withSyncLock, TEARDOWN_LOCK_WAIT_MS } from "../dist/index.js";
 
 const PID = "11111111-2222-4333-8444-555555555555";
 const OTHER = "99999999-2222-4333-8444-555555555555";
@@ -36,6 +36,8 @@ function fakeApi(db, project = { id: "lp1", description: `Mirror\n\ndevos-ref: p
     projectStatusId: async (type) => { L.reads = (L.reads ?? []).concat([["statusId", type, db.inTx]]); return `st-${type}`; },
     updateProjectStatus: async (id, sid) => { L.writes.push(["status", id, sid.slice(3), db.inTx]); },
     archiveProject: async (id) => { L.writes.push(["archive", id, db.inTx]); L.project.archivedAt = "2026-11-17T00:00:00Z"; },
+    // Linear reports a trashed project archived (M2.6 known gap 7 decision 3).
+    trashProject: async (id) => { L.writes.push(["trash", id, db.inTx]); L.project.archivedAt = "2026-12-04T00:00:00Z"; },
   };
   return L;
 }
@@ -63,13 +65,56 @@ test("AT7: restore marks it started again, under the same lock", async () => {
   assert.deepEqual(L.writes, [["status", "lp1", "started", true]]);
 });
 
-test("AT7: purge archives the Linear project (no delete); afterwards it reads as removed, so a re-run writes nothing", async () => {
+test("AT7: purge archives the Linear project (no trash when the archive works); afterwards it reads as removed, so a re-run writes nothing", async () => {
   const db = fakeDb(); const L = fakeApi(db);
   const [project] = linearTeardownOps(db, L.api, PID, makeError);
   await project.remove(row);
   assert.deepEqual(L.writes, [["archive", "lp1", true]]);
   assert.equal(await project.inspect(row), null);
-  assert.equal(Object.keys(L.api).some((k) => /delete/i.test(k)), false);
+});
+
+test("DEVOS-284: only when Linear refuses the archive (GraphQL error or success false) does the purge trash the project, under the lock", async () => {
+  for (const refusal of [new LinearError("graphql", "Linear GraphQL error (INVALID_INPUT)", undefined, undefined, "graphql-invalid-input"),
+    new LinearError("graphql", "Linear refused project archive", undefined, undefined, "refused")]) {
+    const db = fakeDb(); const L = fakeApi(db);
+    L.api.archiveProject = async (id) => { L.writes.push(["archive", id, db.inTx]); throw refusal; };
+    const [project] = linearTeardownOps(db, L.api, PID, makeError);
+    await project.remove(row);
+    assert.deepEqual(L.writes, [["archive", "lp1", true], ["trash", "lp1", true]], refusal.detail);
+    assert.equal(await project.inspect(row), null, "a trashed project reads as removed (Linear reports it archived)");
+    assert.equal(db.log.filter((x) => x[0] === "tx").length, 2, "each write takes the project's lock");
+  }
+  // A transient or HTTP failure of the archive never falls back to the trash.
+  for (const [err, code] of [[new LinearError("network", "x"), "network"], [new LinearError("timeout", "x"), "timeout"], [new LinearError("http", "x", 403), "http"], [new LinearError("bad-response", "x"), "bad-response"]]) {
+    const db = fakeDb(); const L = fakeApi(db);
+    L.api.archiveProject = async () => { throw err; };
+    const [project] = linearTeardownOps(db, L.api, PID, makeError);
+    await assert.rejects(project.remove(row), (e) => e.code === code && /^linear project archive: /.test(e.message));
+    assert.deepEqual(L.writes, [], `${code}: no trash`);
+  }
+  // A held lock on the archive is busy (retryable), not a refusal.
+  const busy = fakeDb({ lockFails: "timeout" }); const B = fakeApi(busy);
+  const [pb] = linearTeardownOps(busy, B.api, PID, makeError);
+  await assert.rejects(pb.remove(row), (e) => e.code === "timeout" && /lock/.test(e.message));
+  assert.deepEqual(B.writes, []);
+  // Both refused: the stop names the trash call and its fixed cause, never Linear's text.
+  const db = fakeDb(); const L = fakeApi(db);
+  L.api.archiveProject = async () => { throw new LinearError("graphql", "Linear says: <secret>", undefined, undefined, "graphql-forbidden"); };
+  L.api.trashProject = async () => { throw new LinearError("graphql", "Linear says: <secret>", undefined, undefined, "refused"); };
+  const [project] = linearTeardownOps(db, L.api, PID, makeError);
+  await assert.rejects(project.remove(row), (e) => e.code === "bad-response" && e.message === "linear project trash: refused");
+});
+
+test("DEVOS-284: a refusal's provider error carries a fixed-form cause slug; any other detail shape is never passed on", async () => {
+  const db = fakeDb(); const L = fakeApi(db);
+  const [project] = linearTeardownOps(db, L.api, PID, makeError);
+  const cases = [["graphql-invalid-input", "graphql-invalid-input"], ["refused", "refused"], ["Linear says <x>", "graphql-other"], [undefined, "graphql-other"]];
+  for (const [detail, want] of cases) {
+    L.api.projectState = async () => { throw new LinearError("graphql", "Linear text <secret>", undefined, undefined, detail); };
+    await assert.rejects(project.inspect(row), (e) => e.code === "bad-response" && e.message === `linear project lookup: ${want}`);
+  }
+  L.api.projectState = async () => { throw new LinearError("bad-response", "Linear text <secret>"); };
+  await assert.rejects(project.inspect(row), (e) => e.message === "linear project lookup: bad-response");
 });
 
 test("AT7: ownership needs both the marker and the row's name; a project gone from Linear reads as removed", async () => {
@@ -195,6 +240,22 @@ test("DEVOS-97 known gap 7: unarchive uses projectUnarchive; project reads retur
   assert.match(calls[2].query, /archivedAt/); assert.equal(f.archivedAt, "2026-11-17T00:00:00Z");
   const { a: refused } = gql(() => ({ projectUnarchive: { success: false } }));
   await assert.rejects(refused.unarchiveProject("lp1"), /refused/);
+});
+
+test("DEVOS-284: trash uses projectDelete; a GraphQL error and success false carry fixed detail slugs (graphqlDetail)", async () => {
+  const { a, calls } = gql(() => ({ projectDelete: { success: true } }));
+  await a.trashProject("lp1");
+  assert.match(calls[0].query, /projectDelete\(id: \$id\)/); assert.deepEqual(calls[0].variables, { id: "lp1" });
+  const { a: refused } = gql(() => ({ projectDelete: { success: false } }));
+  await assert.rejects(refused.trashProject("lp1"), (e) => e instanceof LinearError && e.code === "graphql" && e.detail === "refused");
+  const { a: archRefused } = gql(() => ({ projectArchive: { success: false } }));
+  await assert.rejects(archRefused.archiveProject("lp1"), (e) => e.detail === "refused");
+  const errs = (code) => graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+    fetchImpl: async () => new Response(JSON.stringify({ errors: [{ message: "Linear text <secret>", extensions: code === undefined ? {} : { code } }] }), { status: 200 }) }));
+  for (const [code, want] of [["INVALID_INPUT", "graphql-invalid-input"], ["FORBIDDEN", "graphql-forbidden"], [undefined, "graphql-nocode"], ["bad code <x>", "graphql-other"], [42, "graphql-other"], ["X".repeat(40), "graphql-other"]]) {
+    await assert.rejects(errs(code).archiveProject("lp1"), (e) => e.code === "graphql" && e.detail === want && !/secret/.test(e.message));
+  }
+  assert.equal(graphqlDetail("ENTITY_NOT_FOUND"), "graphql-entity-not-found");
 });
 
 test("GraphQL: no status of the type, or a refused archive, fails closed", async () => {
