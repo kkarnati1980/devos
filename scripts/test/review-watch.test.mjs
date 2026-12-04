@@ -1084,6 +1084,13 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
   M.runs = many(150, {}); M.prs = pr(450, s5);
   await tick([], { REVIEW_RUNNER: runner });
   assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s5}.json`)), true, "a complete 150-run list is green");
+  // PR331-r2-1: exactly 30 full pages (3,000 runs, total_count 3,000) is complete within the limit: read whole and reviewed.
+  reset();
+  const s7 = "a7e0".repeat(10); scrub(s7);
+  M.runs = many(3000, {}); M.prs = pr(451, s7);
+  const r7 = await tick([], { REVIEW_RUNNER: runner });
+  assert.doesNotMatch(r7.out, /cannot read workflow runs/, r7.out.slice(-400));
+  assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s7}.json`)), true, "a complete 3,000-run list is green");
   // (3) Rule 41: floor guard and ci-gate red: the failed ci-gate run's id is recorded; with no ci-gate run the record is none.
   reset();
   const s3 = "a3e0".repeat(10); scrub(s3);

@@ -210,7 +210,8 @@ cap() {  # <var> <cmd...> -> var = cmd's stdout when cmd exits 0; otherwise var 
 }
 gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR331-r1-1): the answer must be complete:
   # each page carries the same numeric total_count, the joined list has exactly that many entries, and a list that
-  # would need more than 30 pages is a failed read, never a silently cut-short one.
+  # would need more than 30 pages is a failed read, never a silently cut-short one. A list that reaches its total on a
+  # full page ends there (PR331-r2-1: exactly 3,000 entries is complete within the limit).
   local path="$1" key="$2" strict="${3:-}" page=1 n acc chunk total="" t
   acc="$(mktemp "$TMP/all.XXXXXX")"; chunk="$(mktemp "$TMP/page.XXXXXX")"
   printf '[]' > "$acc"
@@ -228,6 +229,9 @@ gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR3
     jq -c -s '.[0] + .[1]' "$acc" "$chunk" > "$acc.n" && mv "$acc.n" "$acc" || { rm -f "$acc" "$chunk"; return 1; }
     n="$(jq 'length' "$chunk")"
     if (( n < 100 )); then break; fi
+    # Codex PR331-r2-1: in strict mode the list ends when it holds total_count entries, so a complete list of exactly
+    # 30 full pages (3,000 entries) is read whole; only a list still short of its total after page 30 is refused.
+    if [[ -n "$strict" ]] && (( $(jq 'length' "$acc") >= total )); then break; fi
     if (( page >= 30 )); then
       [[ -z "$strict" ]] || { log "list longer than 30 pages: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
       break
