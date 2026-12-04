@@ -271,6 +271,10 @@ test("DEVOS-284: trash uses projectDelete; a GraphQL error and success false car
   await assert.rejects(errsOf([ue]).archiveProject("lp1"), (e) => e.refusal === true && e.detail === "graphql-invalid-input");
   await assert.rejects(errsOf([ue, { message: "y", extensions: { code: "INTERNAL_SERVER_ERROR" } }]).archiveProject("lp1"), (e) => e.refusal === false);
   await assert.rejects(errsOf([{ message: "x", extensions: { code: "INVALID_INPUT", userError: "true" } }]).archiveProject("lp1"), (e) => e.refusal === false);
+  // Codex PR325-r2 (high): a flagged error with no code, an empty code or an INTERNAL* code is still not a refusal.
+  for (const ext of [{ userError: true }, { code: "", userError: true }, { code: "INTERNAL_SERVER_ERROR", userError: true }, { code: "internal", userError: true }]) {
+    await assert.rejects(errsOf([{ message: "x", extensions: ext }]).archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === false, JSON.stringify(ext));
+  }
   // Codex PR325-r1 (medium): a null payload or a missing success flag is an unconfirmed write, never a success.
   for (const payload of [null, {}, { success: null }, { success: "true" }]) {
     const { a: unconfirmed } = gql(() => ({ projectDelete: payload, projectArchive: payload }));

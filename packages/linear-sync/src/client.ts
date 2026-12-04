@@ -30,7 +30,8 @@ export class LinearError extends Error {
               /**
                * DEVOS-284 (Codex PR325-r1): true only when Linear refused the call itself: `success: false`, or a
                * GraphQL answer whose every error is flagged `extensions.userError: true` (Linear's mark for a refused
-               * request, as opposed to a server fault). Anything else (no flag, a mix, an internal error) is false.
+               * request) and carries a non-empty code that is not `INTERNAL*`. Anything else (no flag, no code, an
+               * internal code, a mix) is false.
                */
               public readonly refusal = false) {
     super(message);
@@ -183,7 +184,11 @@ export class LinearClient {
       const code = body.errors[0]?.extensions?.code;
       if (code === "RATELIMITED") throw new LinearError("http", "Linear rate limited the request", 429);
       // Error text from Linear is data: keep it short and never echo variables (they may hold descriptions).
-      const refusal = body.errors.every((x) => x?.extensions?.userError === true);
+      // Codex PR325-r2 (high): each error must be flagged userError AND carry a code that is not an internal fault.
+      const refusal = body.errors.every((x) => {
+        const c = x?.extensions?.code;
+        return x?.extensions?.userError === true && typeof c === "string" && c !== "" && !/^internal/i.test(c);
+      });
       throw new LinearError("graphql", `Linear GraphQL error${code ? ` (${String(code).slice(0, 40)})` : ""}`, undefined, undefined, graphqlDetail(code), refusal);
     }
     if (body.data === undefined) throw new LinearError("bad-response", "Linear answered without data");
