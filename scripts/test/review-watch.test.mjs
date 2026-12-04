@@ -1327,6 +1327,49 @@ test("AT23 (Codex PR339-r2-2, rule 52): back-off and green-since records with a 
   assert.match(fs.readFileSync(path.join(dir, "watch", `${sha}.green`), "utf8"), /^[1-9][0-9]*\n$/, "green-since replaced by this tick's time");
 });
 
+test("AT23 (Codex PR339-r3-1, rule 52): a malformed status record is never overwritten by a stored-verdict rebuild, on the open head or in the drain", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const head = "c1".repeat(20), old = "c2".repeat(20);
+  M.prs = [{ number: 160, draft: false, user: { login: "kkarnati1980" }, head: { sha: head, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  for (const sha of [head, old]) {
+    fs.writeFileSync(path.join(dir, "verdicts", `${sha}.json`), JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] }));
+    fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), "success Codex PASS"); // unterminated
+  }
+  fs.writeFileSync(path.join(dir, "watch", `${old}.pr`), "161\n");
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.equal((r.out.match(/cannot read a whole status record; publication deferred/g) || []).length, 2, r.out);
+  for (const sha of [head, old]) {
+    assert.equal(fs.readFileSync(path.join(dir, "watch", `${sha}.state`), "utf8"), "success Codex PASS", "the record is kept as it was");
+    assert.ok(!M.statuses.some((x) => x.sha === sha && x.context === "codex-review"), "no status");
+    assert.ok(!M.comments.some((c) => String(c.body ?? c).includes(sha)), "no comment");
+  }
+  for (const sha of [head, old]) fs.rmSync(path.join(dir, "watch", `${sha}.state`));
+  const r2 = await tick([]);
+  assert.equal(r2.code, 0, r2.out);
+  for (const sha of [head, old]) assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review").length, 1, "rebuilt and published once the record is removed");
+});
+
+test("AT23 (Codex PR339-r3-2, rule 52): a FIFO at a label record never blocks the tick; that SHA's publication is deferred", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const sha = "c3".repeat(20);
+  M.prs = [{ number: 162, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.msg`), `### Codex review PR162-r1 — **PASS**\n\n- **Commit:** \`${sha}\`\n`);
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), "success Codex PASS (PR162-r1)\n");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.pr`), "162\n");
+  execFileSync("mkfifo", [path.join(dir, "watch", `${sha}.label`)]);
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /cannot read its review label; publication deferred/, r.out);
+  assert.ok(!M.statuses.some((x) => x.sha === sha && x.context === "codex-review"), "no status");
+  assert.ok(!M.comments.some((c) => String(c.body ?? c).includes(sha)), "no comment");
+});
+
 test("AT23 (PR339-r2-1, rule 52): every existence test of a line record also sees a dangling symlink", () => {
   const code = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
   assert.doesNotMatch(code, /-e "\$STATE\/\$sha\.(label|retry_at|green|fails)"/, "line records are tested with rec_exists");

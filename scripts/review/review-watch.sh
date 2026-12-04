@@ -105,8 +105,11 @@ cap() {  # <var> <cmd...> -> var = cmd's stdout when cmd exits 0; otherwise var 
 # but fails this check; a fallback is used only when the record is absent (! -e), checked by the caller first.
 rec_line() {  # <var> <file>
   local __o __rc=0
-  __o="$(cat -- "$2" && printf x)" || __rc=$?
   printf -v "$1" '%s' ""
+  # PR339-r3-2: only a regular file is opened (a FIFO or device would block cat and stall the whole tick under the
+  # lock); anything else at a record's name, a dangling symlink included, cannot be read (1).
+  [[ -f "$2" ]] || return 1
+  __o="$(cat -- "$2" && printf x)" || __rc=$?
   (( __rc == 0 )) || return 1
   # Pre-review L3: command substitution drops NUL bytes unseen, so a record holding one is refused by its byte count.
   local __n __b
@@ -124,6 +127,21 @@ rec_line() {  # <var> <file>
 rec_exists() { [[ -e "$1" || -L "$1" ]]; }
 # Rule 52 (PR339-r2-2): a numeric record is decimal with no leading zero (bash arithmetic reads 08 as bad octal and
 # aborts the tick); one with a leading zero is malformed and handled as the caller's malformed case.
+# Rule 52 (PR339-r3-1): the one check of a status record, used by publish and before any rebuild: read whole by
+# rec_line and in the form verdict_msg and review_one write. Sets STATE_ST and STATE_DESC on success.
+state_ok() {  # sha
+  local __l
+  rec_line __l "$STATE/$1.state" && [[ "$__l" =~ ^(success|failure|error)\ (Codex\ .+)$ ]] || return 1
+  STATE_ST="${BASH_REMATCH[1]}"; STATE_DESC="${BASH_REMATCH[2]}"
+}
+# Before a stored verdict's message is rebuilt: a status record that exists must pass state_ok, so verdict_msg never
+# overwrites a malformed one (rule 52: it holds publication until it is removed or rewritten).
+rebuild_ok() {  # pr sha
+  if rec_exists "$STATE/$2.state" && ! state_ok "$2"; then
+    log "PR #$1 ${2:0:7}: cannot read a whole status record; publication deferred to the next tick (remove ${2}.msg and ${2}.state to rebuild them from the stored verdict)"
+    return 1
+  fi
+}
 # The watcher's own uid and login, read once and checked (rule 32): every ownership test compares with MY_UID.
 cap MY_UID id -u && [[ "$MY_UID" =~ ^[0-9]+$ ]] || { log "cannot read the watcher's uid; no status posted this tick"; exit 1; }
 cap MY_USER id -un || MY_USER="uid $MY_UID"
@@ -546,21 +564,22 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
 }
 
 publish() {  # pr sha -> 0 when comment and final status are both posted (retried on later ticks otherwise)
-  local pr="$1" sha="$2" st desc line lab
+  local pr="$1" sha="$2" st desc lab=""
   [[ -s "$STATE/$sha.msg" && -s "$STATE/$sha.state" ]] || { log "PR #$pr ${sha:0:7}: nothing to publish"; return 1; }
   # Rule 52 (PR338-r5-1, PR339-r1-1 and r1-2): publication is gated as a whole, before any write to GitHub. The state
   # record is read whole and checked against the form verdict_msg and review_one write, and a label record that
   # exists must be whole too; otherwise neither the comment nor the status is posted and the SHA stays pending.
   # Every path that publishes (the open head, a stored verdict, the drain) goes through here.
-  if ! rec_line line "$STATE/$sha.state" || [[ ! "$line" =~ ^(success|failure|error)\ (Codex\ .+)$ ]]; then
+  if ! state_ok "$sha"; then
     local hint="rewrite ${sha}.state as '<success|failure|error> Codex <description>'"
     [[ -s "$VDIR/$sha.json" ]] && hint="remove ${sha}.msg and ${sha}.state to rebuild them from the stored verdict"
     log "PR #$pr ${sha:0:7}: cannot read a whole status record; publication deferred to the next tick ($hint)"; return 1
   fi
-  st="${BASH_REMATCH[1]}"; desc="${BASH_REMATCH[2]}"
+  st="$STATE_ST"; desc="$STATE_DESC"
   if rec_exists "$STATE/$sha.label" && ! rec_line lab "$STATE/$sha.label"; then
     log "PR #$pr ${sha:0:7}: cannot read its review label; publication deferred to the next tick (rewrite ${sha}.label)"; return 1
   fi
+  : "$lab"   # PR339-r3-3: only the whole-record check matters here; the comment already carries the label
   local seen=1
   if [[ ! -e "$STATE/$sha.commented" && -e "$STATE/$sha.comment-tried" ]]; then
     set +e; already_commented "$pr" "$sha"; seen=$?; set -e
@@ -669,6 +688,7 @@ for i in $(seq 0 $((count - 1))); do
     if rec_exists "$STATE/$sha.label"; then
       rec_line label "$STATE/$sha.label" || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick (remove ${sha}.label to publish as PR${pr}-manual)"; continue; }
     fi
+    rebuild_ok "$pr" "$sha" || continue
     echo "$pr" > "$STATE/$sha.pr"   # recorded before publishing, so the drain can finish it later
     verdict_msg "$sha" "$label" "${contract:-unknown}" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
     publish "$pr" "$sha" && log "PR #$pr ${sha:0:7}: stored verdict published"
@@ -824,6 +844,7 @@ for f in "$STATE"/*.pr; do
     if rec_exists "$STATE/$sha.label"; then
       rec_line label "$STATE/$sha.label" || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick (remove ${sha}.label to publish as PR${pr}-manual)"; continue; }
     fi
+    rebuild_ok "$pr" "$sha" || continue
     verdict_msg "$sha" "$label" unknown || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
   fi
   if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed (no longer the PR head)"; fi
