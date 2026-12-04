@@ -440,8 +440,11 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
   # RSA-PSS-only key is "not ready". The files live in the tick's private dir; no output is ever printed.
   local kp; kp="$(mktemp -d "$TMP/keyprobe.XXXXXX")" || { APP_WHY="cannot test the App key"; return 1; }
   # Codex PR323-r3-2 (rule 30): the probe message is written and then compared byte for byte, so a failed or short
-  # write can never let OpenSSL sign and verify an empty or truncated message.
-  { printf 'devos-rs256-probe\n' > "$kp/m" && [[ "$(cat -- "$kp/m"; printf x)" == $'devos-rs256-probe\nx' ]]; } 2>/dev/null \
+  # write can never let OpenSSL sign and verify an empty or truncated message. Codex PR323-r4-1 (rule 31): the sentinel
+  # is printed only after `cat` succeeds (`&&`, never `;`), and the capture's own status is checked, so a read that
+  # fails after emitting the whole message is `cannot test the App key`.
+  local km
+  { printf 'devos-rs256-probe\n' > "$kp/m" && km="$(cat -- "$kp/m" && printf x)" && [[ "$km" == $'devos-rs256-probe\nx' ]]; } 2>/dev/null \
     || { rm -rf -- "$kp"; APP_WHY="cannot test the App key"; return 1; }
   if ! { timeout 10 openssl dgst -sha256 -sign "$APP_KEY" -sigopt rsa_padding_mode:pkcs1 -out "$kp/s" "$kp/m" \
          && timeout 10 openssl pkey -in "$APP_KEY" -pubout -out "$kp/p" \

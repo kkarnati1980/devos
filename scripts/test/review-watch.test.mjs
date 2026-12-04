@@ -1143,6 +1143,21 @@ test("AT23 (a1-1, rules 1 and 28; PR322-r1-1, r4-1): every malformed App line is
   } finally { fs.rmSync(t.d, { recursive: true, force: true }); }
 });
 
+test("AT23 (PR323-r4-1, rule 31): a probe-message read that fails after emitting the whole message is \"cannot test the App key\"", async () => {
+  reset();
+  const t = appModeDir();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-cat-"));
+  try {
+    // The probe-message `cat` copies the file and then exits 1; every other `cat` call runs unchanged.
+    const real = execFileSync("sh", ["-c", "command -v cat"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "cat"), `#!/bin/sh\ncase "$2" in */keyprobe.*/m) ${real} "$@"; exit 1;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner, PATH: `${shim}:${process.env.PATH}` });
+    assertAppNoWork(r, "failing probe read", t.ran);
+    assert.match(r.out, /not ready: cannot test the App key/, r.out);
+    assert.ok(!/the App config is valid/.test(r.out), r.out);
+  } finally { fs.rmSync(t.d, { recursive: true, force: true }); fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
 test("AT23 (a1-1): without App lines the watcher is unchanged; the env file is read once, from a snapshot", async () => {
   reset(); M.green = true;
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "rwn-"));
