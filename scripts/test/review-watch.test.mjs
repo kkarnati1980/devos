@@ -342,7 +342,7 @@ test("HB13 (rule 24 a; PR320-r3-1, r4-1) curl parses GitHub's headers: an earlie
     const h = `set -uo pipefail
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 log(){ :; }; GH_TIMEOUT=5; API="http://127.0.0.1:${s.address().port}"; : > "$TMP/auth"
-eval "$(sed -n '/^gh_api() {/,/^}/p; /^hb_gh_now() {/,/^}/p' scripts/review/review-watch.sh)"
+eval "$(sed -n '/^cap() {/,/^}/p; /^gh_api() {/,/^}/p; /^hb_gh_now() {/,/^}/p' scripts/review/review-watch.sh)"
 gh_api GET /x >/dev/null || { echo "fail-call"; exit 0; }
 if hb_gh_now; then echo "ok $HB_NOW"; else echo fail; fi
 `;
@@ -1026,4 +1026,195 @@ test("AT17 (PR310-r1-2): a first --dry-run on a fresh, unseeded state dir create
       assert.equal(M.statuses.length, 0);
     } finally { fs.rmSync(t.d, { recursive: true, force: true }); }
   }
+});
+
+// ---- Part a1-1 (DEVOS-280): env-file trust in both modes (rule 26) and App-line validation (rules 1 and 28). ----
+const APP_KEY_PEM = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" });
+// A $DIR in App mode: a valid id and RSA key, a runner that marks that it ran, and per-tick work an App-mode tick must
+// not do (a green unreviewed head, a PR without a contract line, a pending publication and a pending retry).
+function appModeDir(envText) {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "rwa1-"));
+  const key = path.join(d, "github-app-424242.pem");
+  fs.writeFileSync(key, APP_KEY_PEM, { mode: 0o600 });
+  const text = envText ? envText(key) : `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${key}\n`;
+  fs.writeFileSync(path.join(d, "github-review.env"), text, { mode: 0o600 });
+  fs.mkdirSync(path.join(d, "verdicts"));
+  const ran = path.join(d, "verdicts", "ran");
+  const runner = path.join(d, "runner.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\ntouch "${ran}"\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"\n`, { mode: 0o755 });
+  M.green = true;
+  M.prs = [prObj(401, crypto.randomBytes(20).toString("hex")), prObj(402, crypto.randomBytes(20).toString("hex"), "no contract line here")];
+  const w = path.join(d, "watch"); fs.mkdirSync(w, { mode: 0o700 });
+  const c = crypto.randomBytes(20).toString("hex"), e = crypto.randomBytes(20).toString("hex");
+  fs.writeFileSync(path.join(w, `${c}.pr`), "399\n");
+  fs.writeFileSync(path.join(w, `${c}.msg`), `### Codex review PR399-r1 — **PASS**\n\n- **Commit:** \`${c}\`\n`);
+  fs.writeFileSync(path.join(w, `${c}.state`), "success Codex PASS (PR399-r1)\n");
+  fs.writeFileSync(path.join(w, `${e}.fails`), "1\n"); fs.writeFileSync(path.join(w, `${e}.retry_at`), "1\n");
+  return { d, key, ran, runner };
+}
+function assertAppNoWork(r, label, ran) {
+  assert.equal(r.code, 0, `${label}: ${r.out}`);
+  assert.ok(!fs.existsSync(ran), `${label}: the runner never ran`);
+  assert.equal(M.comments.length, 0, `${label}: no comment of any kind`);
+  assert.deepEqual(M.statuses.filter((x) => x.context !== "codex-review-watch"), [], `${label}: no status but the heartbeat`);
+  assert.deepEqual(M.reruns, [], `${label}: no ci-gate re-run`);
+  for (const b of beats()) assert.match(b.description, /^alive at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ, \d+ open PRs, App mode: no PR work \(not ready\)$/, `${label}: the heartbeat says so`);
+  const writes = M.reqs.filter((q) => !q.startsWith("GET ") && q !== `POST /repos/kkarnati1980/devos/statuses/${MAIN}`);
+  assert.deepEqual(writes, [], `${label}: no write but the heartbeat`);
+  assert.ok(!M.reqs.some((q) => /\/app\/|\/installation/.test(q)), `${label}: no App call`);
+  assert.ok(!r.out.includes(TOKEN), `${label}: the token is never printed`);
+  assert.doesNotMatch(r.out, /BEGIN RSA/);
+}
+
+test("AT23 (a1-1a, rule 10): an App-mode tick does no PR work and is not ready until parts a1-1b and a1-2", async () => {
+  reset();
+  const t = appModeDir();
+  try {
+    const r = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner });
+    assertAppNoWork(r, "valid config", t.ran);
+    assert.match(r.out, /App mode: not ready: the App config checks arrive in part a1-1b; no PR work this tick/);
+    assert.equal(beats().length, 1, "the heartbeat still posts");
+    // --dry-run decides the same and posts nothing at all.
+    reset(); const t2 = appModeDir(); try {
+      const r2 = await tick(["--dry-run"], { DEVOS_DIR: t2.d, REVIEW_RUNNER: t2.runner });
+      assertAppNoWork(r2, "dry-run", t2.ran);
+      assert.equal(M.statuses.length, 0);
+    } finally { fs.rmSync(t2.d, { recursive: true, force: true }); }
+  } finally { fs.rmSync(t.d, { recursive: true, force: true }); }
+});
+
+test("AT23 (a1-1a, rule 1): every form of App line switches App mode on and stops all PR work (fail closed)", async () => {
+  const E = (s) => (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\n` + s.replaceAll("@KEY@", k);
+  const cases = {
+    "id not a number": E("GITHUB_APP_ID=42x\nGITHUB_APP_KEY=@KEY@\n"),
+    "an exported App id": E("export GITHUB_APP_ID=424242\nGITHUB_APP_KEY=@KEY@\n"),
+    "an indented App id": E("  GITHUB_APP_ID=424242\nGITHUB_APP_KEY=@KEY@\n"),
+    "a BOM before the only App line": E("\uFEFFGITHUB_APP_ID=424242\n"),
+    "a commented App line": E("# GITHUB_APP_ID=424242\n"),
+    "only an empty App line": E("GITHUB_APP_INSTALLATION_ID=\n"),
+    "a CRLF file": (k) => `GITHUB_REVIEW_TOKEN=${TOKEN}\r\nGITHUB_APP_ID=424242\r\nGITHUB_APP_KEY=${k}\r\n`,
+    "an App id repeated 100000 times": E("GITHUB_APP_ID=424242\n".repeat(100000) + "GITHUB_APP_KEY=@KEY@\n"),
+  };
+  for (const [label, env] of Object.entries(cases)) {
+    reset();
+    const t = appModeDir(env);
+    try {
+      const r = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner });
+      assertAppNoWork(r, label, t.ran);
+      assert.match(r.out, /App mode: not ready: the App config checks arrive in part a1-1b; no PR work this tick/, `${label}: ${r.out}`);
+    } finally { fs.rmSync(t.d, { recursive: true, force: true }); }
+  }
+});
+
+test("AT23 (a1-1a): without App lines the watcher is unchanged; the env file is read once, from a snapshot", async () => {
+  reset(); M.green = true;
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "rwn-"));
+  fs.writeFileSync(path.join(d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\n`, { mode: 0o600 });
+  fs.mkdirSync(path.join(d, "verdicts"));
+  const runner = path.join(d, "r.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"\n`, { mode: 0o755 });
+  M.prs = [prObj(403, crypto.randomBytes(20).toString("hex"))];
+  try {
+    const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.equal(r.code, 0, r.out);
+    assert.doesNotMatch(r.out, /App mode/);
+    assert.equal(M.statuses.filter((x) => x.context === "codex-review").at(-1).description, "Codex PASS (PR403-r1)");
+    for (const b of beats()) assert.match(b.description, /waiting for green CI/);
+    assert.equal(M.comments.length, 1);
+    // An unreadable env file (a directory at its path) stops the tick before any credential is used.
+    reset();
+    const envp = path.join(d, "github-review.env");
+    fs.rmSync(envp); fs.mkdirSync(envp); fs.writeFileSync(path.join(envp, "x"), "GITHUB_APP_ID=1\n");
+    const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.notEqual(r2.code, 0, r2.out);
+    assert.match(r2.out, /cannot read .*github-review\.env; no status posted this tick/);
+    assert.equal(M.reqs.length, 0, "no request at all");
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  // Source: besides the presence test and envf_ok's checks, the env file is opened once (the snapshot); every
+  // setting and the App-mode test read the snapshot; the gate runs before the PR loop and exits.
+  const src = fs.readFileSync(WATCH, "utf8");
+  const reads = src.split("\n").filter((l) => /"\$ENVF"/.test(l) && !/^\s*#/.test(l));
+  assert.deepEqual(reads.map((l) => l.trim()), ['[[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"',
+    '[[ -f "$ENVF" && ! -L "$ENVF" ]] || { CHAIN_WHY="it is not a regular file"; return 1; }',
+    'local m; m="$(stat -c \'%u %a\' -- "$ENVF" 2>/dev/null)" || { CHAIN_WHY="cannot stat it"; return 1; }',
+    'chain_safe "$ENVF"',
+    '( umask 077; cat -- "$ENVF" > "$ENVS" ) 2>/dev/null || die "cannot read $ENVF; no status posted this tick"']);
+  assert.ok(src.indexOf("envf_ok || die") > 0 && src.indexOf("envf_ok || die") < src.indexOf('cat -- "$ENVF"'), "the env file is checked before its read");
+  assert.match(src, /grep -q -F 'GITHUB_APP_' "\$ENVS" \|\| APP_RC=\$\?/);
+  const gate = src.indexOf("if (( APP_MODE )); then\n  HB_NOTE="), loop = src.indexOf("for i in $(seq 0 $((count - 1))); do");
+  assert.ok(gate > 0 && gate < loop, "the gate precedes the PR loop");
+  assert.match(src.slice(gate, loop), /heartbeat \|\| true\n  exit 0\nfi/);
+  assert.equal((src.match(/APP_MODE/g) || []).length, 3, "APP_MODE is set and tested only at the gate");
+});
+
+test("AT23 (a1-1a, rule 26; PR322-r2-2, r3-1): an env file that is a symlink, not ours or not mode 600 stops the tick before it is read, in both modes", async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "rwe-"));
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "rwe-o-"));
+  fs.mkdirSync(path.join(d, "verdicts"));
+  const runner = path.join(d, "r.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const envp = path.join(d, "github-review.env");
+  const tokenOnly = `GITHUB_REVIEW_TOKEN=${TOKEN}\n`;
+  const appLines = `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=/nonexistent/k.pem\n`;
+  const cases = {
+    "symlink, token mode": { make: () => { const t = path.join(other, "t.env"); fs.writeFileSync(t, tokenOnly, { mode: 0o600 }); fs.symlinkSync(t, envp); }, why: /it is not a regular file/ },
+    "symlink, App mode": { make: () => { const t = path.join(other, "a.env"); fs.writeFileSync(t, appLines, { mode: 0o600 }); fs.symlinkSync(t, envp); }, why: /it is not a regular file/ },
+    "group-writable, token mode": { make: () => { fs.writeFileSync(envp, tokenOnly); fs.chmodSync(envp, 0o620); }, why: /its mode must be 600 \(no group or other access\)/ },
+    "other-writable, App mode": { make: () => { fs.writeFileSync(envp, appLines); fs.chmodSync(envp, 0o602); }, why: /its mode must be 600 \(no group or other access\)/ },
+    "world-readable 644, token mode (PR322-r3-1)": { make: () => { fs.writeFileSync(envp, tokenOnly); fs.chmodSync(envp, 0o644); }, why: /its mode must be 600 \(no group or other access\)/ },
+    "group-readable 640, App mode (PR322-r3-1)": { make: () => { fs.writeFileSync(envp, appLines); fs.chmodSync(envp, 0o640); }, why: /its mode must be 600 \(no group or other access\)/ },
+    "a FIFO at its path": { make: () => { execFileSync("mkfifo", ["-m", "600", envp]); }, why: null },
+  };
+  try {
+    for (const [label, c] of Object.entries(cases)) {
+      reset(); M.green = true; M.prs = [prObj(404, crypto.randomBytes(20).toString("hex"))];
+      fs.rmSync(envp, { force: true });
+      c.make();
+      const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+      assert.notEqual(r.code, 0, `${label}: ${r.out}`);
+      if (c.why) assert.match(r.out, new RegExp(`cannot read .*github-review\\.env; no status posted this tick \\(not trusted: ${c.why.source}\\)`), `${label}: ${r.out}`);
+      else assert.match(r.out, /missing .*github-review\.env|not trusted: it is not a regular file/, `${label}: ${r.out}`);
+      assert.equal(M.reqs.length, 0, `${label}: no request at all`);
+      assert.ok(!fs.existsSync(path.join(d, "verdicts", "404.json")), `${label}: no review ran`);
+    }
+    reset(); M.green = true; M.prs = [prObj(405, crypto.randomBytes(20).toString("hex"))];
+    fs.rmSync(envp, { force: true }); fs.writeFileSync(envp, tokenOnly, { mode: 0o600 });
+    const ok = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assert.equal(ok.code, 0, ok.out);
+    assert.equal(M.statuses.filter((x) => x.context === "codex-review").at(-1).description, "Codex PASS (PR405-r1)");
+  } finally { fs.rmSync(d, { recursive: true, force: true }); fs.rmSync(other, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR323-r3-1, rule 30): a token read that fails after printing the whole token stops the tick before any request", async () => {
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-tr-"));
+  try {
+    // Stands in for a read error that is reported only after the full value was emitted: the env-value `tr` copies
+    // its input and then exits 1. Every other `tr` call runs unchanged.
+    const real = execFileSync("sh", ["-c", "command -v tr"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "tr"), `#!/bin/sh\nif [ "$1" = "-d" ] && [ "$2" = '\\r\\n' ]; then ${real} "$@"; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /cannot read .*github-review\.env; no status posted this tick/);
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+    assert.ok(!r.out.includes(TOKEN));
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR323-r5-1, rule 32): no command substitution is tested inside [[ ]] or (( )); a failing uid read stops the tick", async () => {
+  const src = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  const bad = src.filter((l) => /\[\[[^\]]*\$\(/.test(l) || /\(\(\s*[^)]*\$\(/.test(l.replace(/\$\(\(/g, "")));
+  assert.deepEqual(bad, [], "every proof value is captured by cap or a checked assignment first");
+  assert.ok(!/id -u\)/.test(src.join("\n")), "the uid is read once, by cap");
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-id-"));
+  try {
+    // `id -u` prints the right uid and then exits 1: the tick must stop, never compare the printed value.
+    const real = execFileSync("sh", ["-c", "command -v id"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "id"), `#!/bin/sh\nif [ "$1" = "-u" ]; then ${real} -u; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /cannot read the watcher's uid; no status posted this tick/);
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
 });

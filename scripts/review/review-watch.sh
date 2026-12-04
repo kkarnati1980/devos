@@ -5,6 +5,10 @@
 #   heartbeat file is read or written. The heartbeat POST's time limit is at most 60 s.
 # a0b-4 (DEVOS-283, rule 24): curl parses GitHub's headers (%{header_json}, curl 7.83+); status contexts are
 #   compared case-insensitively, as GitHub does.
+# a1-1a (DEVOS-280, part a1 of DEVOS-276, rules 1, 10, 26, 32): the env file is checked as a trusted mode-600 regular
+#   file before its one read, in both modes, and read once into a private snapshot. Any GITHUB_APP_ line switches App
+#   mode on; an App-mode tick does no PR work at all (never ready in this part: the App-line and key checks arrive in
+#   a1-1b, the isolation probe in a1-2); only the heartbeat runs. Without App lines the watcher is unchanged.
 # v1.7.0 (DEVOS-282, part a0 of DEVOS-276, GI-3c, rules 11, 15-17): tick hardening. Before anything is made,
 #   chmodded, opened or locked, the temp base and the state dir must be places no other uid can rearrange; a missing
 #   state dir is made with mkdir and then checked like an existing one. A non-regular lock is moved aside (never
@@ -83,6 +87,19 @@ REVIEW_RETRY_BASE="${REVIEW_RETRY_BASE:-600}"; [[ "$REVIEW_RETRY_BASE" =~ ^[1-9]
 REVIEW_RETRY_FAST="${REVIEW_RETRY_FAST:-120}"; [[ "$REVIEW_RETRY_FAST" =~ ^[0-9]{1,4}$ ]] || REVIEW_RETRY_FAST=120
 REVIEW_RETRY_CAP="${REVIEW_RETRY_CAP:-3600}";  [[ "$REVIEW_RETRY_CAP" =~ ^[1-9][0-9]{0,5}$ ]] || REVIEW_RETRY_CAP=3600
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
+# Rule 32 (design note after Codex PR323-r5-1; part a1-1a of DEVOS-280): no command substitution is ever compared or
+# tested inside [[ ]], (( )) or a case word, because that discards the command's exit status. A value used as proof is
+# first taken by cap (or a plain assignment followed by `|| ...`), whose status is checked, and only then compared.
+cap() {  # <var> <cmd...> -> var = cmd's stdout only when cmd exits 0; otherwise var is unset and the status is non-zero
+  local __o __rc=0
+  unset -v "$1"
+  __o="$("${@:2}")" || __rc=$?
+  (( __rc == 0 )) || return "$__rc"
+  printf -v "$1" '%s' "$__o"
+}
+# The watcher's own uid and login, read once and checked (rule 32): every ownership test compares with MY_UID.
+cap MY_UID id -u && [[ "$MY_UID" =~ ^[0-9]+$ ]] || { log "cannot read the watcher's uid; no status posted this tick"; exit 1; }
+cap MY_USER id -un || MY_USER="uid $MY_UID"
 REVIEW_AUTHORS="${REVIEW_AUTHORS:-kkarnati1980}"   # space-separated GitHub logins whose PRs are reviewed
 trusted_pr() {  # one PR object on stdin -> 0 only when its head is in $REPO and its author is on REVIEW_AUTHORS
   jq -e --arg r "$REPO" --arg a " $REVIEW_AUTHORS " \
@@ -107,7 +124,7 @@ chain_safe() {  # <path> -> 0 only when no component of the path can be replaced
 chain_own() {  # <path> -> 0 when the entry itself (not followed) is owned by root or the watcher's uid
   local o
   o="$(stat -c %u -- "$1" 2>/dev/null)" || { CHAIN_WHY="cannot stat ${1:0:200}"; return 1; }
-  [[ "$o" == 0 || "$o" == "$(id -u)" ]] || { CHAIN_WHY="${1:0:200} is not owned by root or $(id -un)"; return 1; }
+  [[ "$o" =~ ^[0-9]+$ && ( "$o" == 0 || "$o" == "$MY_UID" ) ]] || { CHAIN_WHY="${1:0:200} is not owned by root or $MY_USER"; return 1; }
 }
 chain_dir() {  # <dir> -> 0 when it is a real directory with no group or other write bit, or sticky
   local m
@@ -178,7 +195,39 @@ fi
 
 TMP="$(mktemp -d -p "$TBASE")"; chmod 700 "$TMP"; trap 'rm -rf -- "$TMP"' EXIT   # rule 16: made only in a safe temp base
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
-( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVF" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
+# Rule 26 (Codex PR322-r2-2; part a1-1 of DEVOS-280): the env file is a trusted input in both modes, so it is checked before its one read, not
+# only in App mode: a regular file (never a symlink, so `cat` cannot be redirected), owned by the
+# watcher's uid, with no group or other access (r3-1), on a path no other uid can replace (rule 15). Anything else stops
+# the tick before the App-mode decision or any credential is taken from it.
+envf_ok() {
+  [[ -f "$ENVF" && ! -L "$ENVF" ]] || { CHAIN_WHY="it is not a regular file"; return 1; }
+  local m; m="$(stat -c '%u %a' -- "$ENVF" 2>/dev/null)" || { CHAIN_WHY="cannot stat it"; return 1; }
+  [[ "$m" =~ ^([0-9]+)\ ([0-7]{3,4})$ && "${BASH_REMATCH[1]}" == "$MY_UID" ]] || { CHAIN_WHY="it is not owned by $MY_USER"; return 1; }
+  # Codex PR322-r3-1: the file holds the personal token, so the Secrets section's mode 600 is required: no group or
+  # other bit at all (read included), not only no write bit.
+  # a1-1 pre-review N2: exactly 600, as for the App key.
+  [[ "${BASH_REMATCH[2]}" == 600 ]] || { CHAIN_WHY="its mode must be 600 (no group or other access)"; return 1; }
+  chain_safe "$ENVF"
+}
+envf_ok || die "cannot read $ENVF; no status posted this tick (not trusted: $CHAIN_WHY)"
+# v1.7.0 (Codex PR303-r1): the env file is read exactly once per tick, into a private snapshot; the token, the App
+# lines and the App-mode test all read the snapshot. A read error stops the tick before any credential is loaded.
+ENVS="$TMP/env"
+( umask 077; cat -- "$ENVF" > "$ENVS" ) 2>/dev/null || die "cannot read $ENVF; no status posted this tick"
+# Codex PR323-r1-1: the first match is taken by sed's own `q`, never by `| head -n1`, so no stage of the pipeline can be
+# killed by SIGPIPE (set -e + pipefail) on a file with many repeated lines; duplicates are then rejected by app_config_ok.
+envval() { sed -n "/^$1=/{s/^$1=//p;q;}" "$ENVS" | tr -d '\r\n'; }   # read by name; never sourced, never printed
+# Codex PR323-r3-1 (rule 30): every value is read by a plain assignment whose own status is checked (pipefail), never
+# inside an argument of another command, so a failed read stops the tick and can never reach the auth header.
+GH_TOKEN_VAL="$(envval GITHUB_REVIEW_TOKEN)" || die "cannot read $ENVF; no status posted this tick"
+( umask 077; printf 'Authorization: Bearer %s\n' "$GH_TOKEN_VAL" > "$TMP/auth" ) || die "cannot write the request header; no status posted this tick"
+unset GH_TOKEN_VAL
+# Rule 1: App mode is on when the env file has ANY GITHUB_APP_* line, set or empty. grep: 0 = found, 1 = none;
+# anything else is a read error and stops the tick (never "no App lines"). a1 pre-review L3: the name may appear anywhere
+# on the line (leading blanks, `export `, a BOM, a comment), so a mistyped App line fails closed (App mode, not ready)
+# and never leaves the watcher doing PR work with the personal token.
+APP_MODE=0; APP_RC=0; grep -q -F 'GITHUB_APP_' "$ENVS" || APP_RC=$?
+case "$APP_RC" in 0) APP_MODE=1 ;; 1) ;; *) die "cannot read the App settings in $ENVF; no status posted this tick" ;; esac
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error
   local method="$1" path="$2" body="${3:-}" code out
   # a0b-4 (rule 24 a): curl itself parses the final answer's headers (%{header_json}, curl 7.83+) and they are kept
@@ -253,7 +302,7 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
 rerun_cigate() {  # sha
   local sha="$1" id
   [[ -s "$STATE/$sha.fgred" && ! -e "$STATE/$sha.cigate-rerun" && -s "$VDIR/$sha.json" ]] || return 0
-  [[ "$(jq -r .verdict "$VDIR/$sha.json")" == "PASS" ]] || return 0
+  local v; cap v jq -r .verdict "$VDIR/$sha.json" && [[ "$v" == "PASS" ]] || return 0   # rule 32
   # A here-string, not a pipe: grep -q exiting early must not fail a pipefail pipeline (pre-review L2).
   grep -q 'FLOOR-GUARD KEEP ' <<<"$(jq -r .summary "$VDIR/$sha.json")" || return 0
   id="$(cat "$STATE/$sha.fgred")"
@@ -301,7 +350,7 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
   head="$(head -n1 "$STATE/$sha.msg")"
   cs="$(gh_all "/repos/$REPO/issues/$pr/comments?per_page=100" '')" || return 2
   # Codex PR52-r5: gh_all stops at 30 pages; a list that reached the cap may be truncated, so it proves nothing.
-  (( $(jq 'length' <<<"$cs") < 3000 )) || return 2
+  local nc; cap nc jq 'length' <<<"$cs" && [[ "$nc" =~ ^[0-9]+$ ]] && (( nc < 3000 )) || return 2   # rule 32
   jq -e --arg h "$head" --arg c "- **Commit:** \`$sha\`" --arg bot "${REVIEW_BOT_LOGIN:-kkarnati1980}" \
     'any(.[]; ((.user.login // "") == $bot) and ((.body // "") | startswith($h) and contains($c)))' <<<"$cs" >/dev/null && return 0
   return 1
@@ -339,7 +388,8 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   {
     printf '### Codex review %s — **%s**\n\n' "$label" "$v"
     printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$(jq -r .summary "$VDIR/$sha.json")"
-    if [[ "$(jq '.findings | length' "$VDIR/$sha.json")" -gt 0 ]]; then
+    local nf; cap nf jq '.findings | length' "$VDIR/$sha.json" && [[ "$nf" =~ ^[0-9]+$ ]] || nf=0   # rule 32
+    if (( nf > 0 )); then
       printf '| Severity | File:line | Evidence | Consequence |\n|---|---|---|---|\n'
       jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$VDIR/$sha.json"
       printf '\n'
@@ -350,6 +400,8 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   else echo "failure Codex CHANGES_REQUESTED ($label)" > "$STATE/$sha.state"; fi
 }
 
+HB_NOTE=""   # tick variable; never inherited from the service environment
+
 waiting=0           # PRs whose CI is not green yet (heartbeat)
 unreadable=0        # PRs whose workflow runs could not be read (heartbeat)
 tick_now="$(date +%s)" # DEVOS-116 pre-review: one clock read per tick, so heads first seen green together tie
@@ -358,7 +410,101 @@ declare -A tried=() # SHAs whose publication was attempted this tick
 declare -A heads=() # DEVOS-172: head SHAs of open, trusted PRs this tick
 prs="$(gh_all "/repos/$REPO/pulls?state=open" '')" || die "cannot list PRs"
 count="$(jq 'length' <<<"$prs")"
+# Heartbeat, rule 23 (a0b-3) with rule 24 (a0b-4, DEVOS-283): stateless, on GitHub's clock. No heartbeat file is read or written
+# (heartbeat.state and v1.6.0's heartbeat.last are ignored). Each tick reads main's combined status with a read whose
+# shape is proved (rule 20) and GitHub's time from that answer's Date header, as curl read it (rule 24 a). The heartbeat is due when main has no
+# codex-review-watch status, or the newest one's created_at is at least HEARTBEAT_SECONDS (at least 600) older than
+# GitHub's time. Due -> one POST, whatever its answer; the next tick decides again from GitHub alone. A failed or
+# unprovable read posts nothing. --dry-run reads nothing and writes nothing (AT17).
+# a1-1 (DEVOS-280): an App-mode tick does no PR work, so its heartbeat says so in place of a CI count.
+HB_DESC_RE='^alive at [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z, [0-9]+ open PRs(, [0-9]+ waiting for green CI(, [0-9]+ CI unreadable [(]token[)])?|, App mode: no PR work [(]not ready[)])$'
+HB_ISO_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+hb_main() {  # -> HB_MAIN = the head of main; the answer must be exactly one JSON object with a 40-hex sha (rule 20)
+  # PR320-r1-1 applied here too: the sha is checked inside jq (exactly 40 characters), since $(...) strips a final newline.
+  HB_MAIN="$(gh_api GET "/repos/$REPO/commits/main" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].sha | type) == "string"
+      and (.[0].sha | length) == 40 and (.[0].sha | test("^[0-9a-f]+$")) then .[0].sha else empty end')" || { log "heartbeat: cannot read main"; return 1; }
+  [[ "$HB_MAIN" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
+}
+hb_gh_now() {  # -> HB_NOW = epoch seconds from the Date header of GitHub's last answer, as curl parsed it (rule 24 a)
+  local d
+  # Rule 24 (a): curl owns the header framing. %{header_json} holds only the final answer's headers (no earlier block,
+  # no trailer), folded lines already joined, and each name's values as one array, so no awk parser here (Codex
+  # PR320-r3-1 and r4-1 cannot arise). The answer must be one JSON object whose "date" holds exactly one string with
+  # no control character; anything else gives no time.
+  d="$(jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].date | type) == "array" and (.[0].date | length) == 1
+        and (.[0].date[0] | type) == "string" and (.[0].date[0] | test("[[:cntrl:]]") | not) then .[0].date[0] else empty end' \
+        "$TMP/resp.hdr.json" 2>/dev/null)" || return 1
+  [[ -s "$TMP/resp.hdr.json" ]] || log "heartbeat: curl gave no header JSON (curl 7.83 or later is needed)"
+  [[ "$d" =~ ^(Mon|Tue|Wed|Thu|Fri|Sat|Sun),\ [0-9]{2}\ (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\ [0-9]{4}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ GMT$ ]] || return 1
+  HB_NOW="$(date -u -d "$d" +%s 2>/dev/null)" && [[ "$HB_NOW" =~ ^[1-9][0-9]{8,10}$ ]] || return 1
+  # Codex PR320-r2-1: a parsed time counts only when it formats back to exactly the text read (a wrong weekday, a
+  # 31 Feb or a 24:00 parses, but does not round-trip). The same rule is applied to created_at in hb_newest.
+  local back; LC_ALL=C cap back date -u -d "@$HB_NOW" '+%a, %d %b %Y %H:%M:%S GMT' && [[ "$back" == "$d" ]]   # rule 32
+}
+hb_newest() {  # -> HB_LAST = created_at (epoch) of main's newest codex-review-watch status, or "none"; HB_NOW; 3 = failed read
+  local got=""
+  HB_LAST=""; HB_NOW=""
+  # Rule 20: the combined status holds the newest status of each context, so no number of other statuses can hide
+  # ours. Rule 25 (a0b-4, Codex PR321-r1-1): ONE read, one answer. GET .../status?per_page=100 must be exactly one
+  # JSON object whose total_count is a number from 0 to 100 and whose statuses array holds exactly total_count
+  # entries. The count and the list then come from the same answer, so no second page or earlier read can contradict
+  # it. Above 100 contexts the list needs a second page and is unprovable: nothing is posted. Every entry must be an
+  # object with a string context, one per context (contexts compared after ascii_downcase, as GitHub does: rule 24 b,
+  # Codex PR320-r5-1), and ours with a one-line description of HB_DESC_RE's shape and a created_at in ISO form:
+  # exactly 20 characters and no control character, because jq's $ also matches before a final newline and $(...)
+  # strips it (Codex PR320-r1-1).
+  got="$(gh_api GET "/repos/$REPO/commits/$HB_MAIN/status?per_page=100" \
+    | jq -r -s --arg re "$HB_DESC_RE" --arg iso "$HB_ISO_RE" 'if length != 1 or (.[0] | type) != "object"
+          or (.[0].total_count | type) != "number" or (.[0].statuses | type) != "array" then "bad"
+        elif .[0].total_count > 100 then "cap"
+        elif (.[0].statuses | length) != .[0].total_count then "short"
+        else .[0].statuses | if (all(.[]; type == "object" and (.context | type) == "string"
+              and (if (.context | ascii_downcase) == "codex-review-watch" then ((.description | type) == "string" and (.description | test($re))
+                     and (.description | test("[[:cntrl:]]") | not) and (.created_at | type) == "string" and (.created_at | length) == 20
+                     and (.created_at | test("[[:cntrl:]]") | not) and (.created_at | test($iso)))
+                   else true end))
+              and ((map(.context | ascii_downcase) | unique | length) == length) | not) then "bad"
+        else ([.[] | select((.context | ascii_downcase) == "codex-review-watch") | .created_at] | first // "none") end end')" || return 3
+  # The Date header of that same answer: GitHub's time when the list was taken.
+  hb_gh_now || { log "heartbeat: GitHub's answer has no usable Date header"; return 3; }
+  if [[ "$got" == none ]]; then HB_LAST=none; return 0; fi
+  [[ "$got" =~ $HB_ISO_RE ]] || return 3
+  HB_LAST="$(date -u -d "$got" +%s 2>/dev/null)" && [[ "$HB_LAST" =~ ^[1-9][0-9]{8,10}$ ]] || return 3
+  local back; cap back date -u -d "@$HB_LAST" +%Y-%m-%dT%H:%M:%SZ && [[ "$back" == "$got" ]] || return 3   # PR320-r2-1: it must round-trip; rule 32
+}
+heartbeat() {
+  local every="${HEARTBEAT_SECONDS:-3600}" d prc=0
+  [[ "$every" =~ ^[0-9]{1,7}$ ]] || every=3600   # pre-review 1: a number below 600 (0, 0600) counts as 600
+  every=$((10#$every)); (( every >= 600 )) || every=600
+  if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat if due (dry run: main is not read)"; return 0; fi
+  hb_main || return 1
+  hb_newest || { log "heartbeat: cannot read main's heartbeat statuses; not posting"; return 1; }
+  if [[ "$HB_LAST" != none ]] && (( HB_NOW - HB_LAST < every )); then return 0; fi
+  # Codex PR321-r2-1: the published time is GitHub's (HB_NOW, from the same read), never the local clock, so a
+  # stepped local clock cannot make a fresh heartbeat claim to be old or from the future.
+  d="alive at $(date -u -d "@$HB_NOW" +%FT%TZ), $count open PRs"
+  if [[ -n "$HB_NOTE" ]]; then d="$d, $HB_NOTE"
+  else d="$d, $waiting waiting for green CI"; (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"; fi
+  [[ "$d" =~ $HB_DESC_RE ]] || { log "heartbeat: description has an unexpected shape; not posting"; return 1; }
+  jq -n --arg d "$d" '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
+  # Rule 23's bound: the POST's time limit is at most 60 s, so no POST of ours is still open when the next tick reads.
+  local GH_TIMEOUT=$(( GH_TIMEOUT < 60 ? GH_TIMEOUT : 60 ))
+  gh_api POST "/repos/$REPO/statuses/$HB_MAIN" "$TMP/heartbeat.json" >/dev/null || prc=$?
+  if (( prc != 0 )); then log "heartbeat: post failed; the next tick reads main and posts again if none landed"; return 1; fi
+  log "heartbeat posted on main ${HB_MAIN:0:7}"
+}
 log "open PRs: $count"
+
+# Rule 10, part a1-1a (DEVOS-280): in App mode the tick does no PR work at all, and in this part it is never ready:
+# the App lines and key are checked in part a1-1b and the reviewer-isolation probe (rule 8) in part a1-2, so no App
+# value is read yet. Only the heartbeat runs (with the personal token, as before). No review, comment, status, drain,
+# retry-close or ci-gate re-run happens; without App lines nothing here runs.
+if (( APP_MODE )); then
+  HB_NOTE="App mode: no PR work (not ready)"
+  log "App mode: not ready: the App config checks arrive in part a1-1b; no PR work this tick"
+  heartbeat || true
+  exit 0
+fi
 
 for i in $(seq 0 $((count - 1))); do
   pr="$(jq -r ".[$i].number" <<<"$prs")"
@@ -436,7 +582,7 @@ done
 review_one() {  # pr sha contract
   local pr="$1" sha="$2" contract="$3" round=1 label rc f
   for f in "$STATE"/*.pr; do
-    if [[ -f "$f" && "$(cat "$f")" == "$pr" ]]; then round=$((round + 1)); fi
+    local fp; if [[ -f "$f" ]] && cap fp cat -- "$f" && [[ "$fp" == "$pr" ]]; then round=$((round + 1)); fi   # rule 32
   done
   label="PR${pr}-r${round}"
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD review as $label against $contract"; return 0; fi
@@ -531,85 +677,4 @@ for f in "$STATE"/*.retry_at; do
   else log "${sha:0:7}: could not close the pending retry; will try again"; fi
 done
 
-# Heartbeat, rule 23 (a0b-3) with rule 24 (a0b-4, DEVOS-283): stateless, on GitHub's clock. No heartbeat file is read or written
-# (heartbeat.state and v1.6.0's heartbeat.last are ignored). Each tick reads main's combined status with a read whose
-# shape is proved (rule 20) and GitHub's time from that answer's Date header, as curl read it (rule 24 a). The heartbeat is due when main has no
-# codex-review-watch status, or the newest one's created_at is at least HEARTBEAT_SECONDS (at least 600) older than
-# GitHub's time. Due -> one POST, whatever its answer; the next tick decides again from GitHub alone. A failed or
-# unprovable read posts nothing. --dry-run reads nothing and writes nothing (AT17).
-HB_DESC_RE='^alive at [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z, [0-9]+ open PRs, [0-9]+ waiting for green CI(, [0-9]+ CI unreadable [(]token[)])?$'
-HB_ISO_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
-hb_main() {  # -> HB_MAIN = the head of main; the answer must be exactly one JSON object with a 40-hex sha (rule 20)
-  # PR320-r1-1 applied here too: the sha is checked inside jq (exactly 40 characters), since $(...) strips a final newline.
-  HB_MAIN="$(gh_api GET "/repos/$REPO/commits/main" | jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].sha | type) == "string"
-      and (.[0].sha | length) == 40 and (.[0].sha | test("^[0-9a-f]+$")) then .[0].sha else empty end')" || { log "heartbeat: cannot read main"; return 1; }
-  [[ "$HB_MAIN" =~ ^[0-9a-f]{40}$ ]] || { log "heartbeat: bad main sha"; return 1; }
-}
-hb_gh_now() {  # -> HB_NOW = epoch seconds from the Date header of GitHub's last answer, as curl parsed it (rule 24 a)
-  local d
-  # Rule 24 (a): curl owns the header framing. %{header_json} holds only the final answer's headers (no earlier block,
-  # no trailer), folded lines already joined, and each name's values as one array, so no awk parser here (Codex
-  # PR320-r3-1 and r4-1 cannot arise). The answer must be one JSON object whose "date" holds exactly one string with
-  # no control character; anything else gives no time.
-  d="$(jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].date | type) == "array" and (.[0].date | length) == 1
-        and (.[0].date[0] | type) == "string" and (.[0].date[0] | test("[[:cntrl:]]") | not) then .[0].date[0] else empty end' \
-        "$TMP/resp.hdr.json" 2>/dev/null)" || return 1
-  [[ -s "$TMP/resp.hdr.json" ]] || log "heartbeat: curl gave no header JSON (curl 7.83 or later is needed)"
-  [[ "$d" =~ ^(Mon|Tue|Wed|Thu|Fri|Sat|Sun),\ [0-9]{2}\ (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\ [0-9]{4}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ GMT$ ]] || return 1
-  HB_NOW="$(date -u -d "$d" +%s 2>/dev/null)" && [[ "$HB_NOW" =~ ^[1-9][0-9]{8,10}$ ]] || return 1
-  # Codex PR320-r2-1: a parsed time counts only when it formats back to exactly the text read (a wrong weekday, a
-  # 31 Feb or a 24:00 parses, but does not round-trip). The same rule is applied to created_at in hb_newest.
-  [[ "$(LC_ALL=C date -u -d "@$HB_NOW" '+%a, %d %b %Y %H:%M:%S GMT')" == "$d" ]]
-}
-hb_newest() {  # -> HB_LAST = created_at (epoch) of main's newest codex-review-watch status, or "none"; HB_NOW; 3 = failed read
-  local got=""
-  HB_LAST=""; HB_NOW=""
-  # Rule 20: the combined status holds the newest status of each context, so no number of other statuses can hide
-  # ours. Rule 25 (a0b-4, Codex PR321-r1-1): ONE read, one answer. GET .../status?per_page=100 must be exactly one
-  # JSON object whose total_count is a number from 0 to 100 and whose statuses array holds exactly total_count
-  # entries. The count and the list then come from the same answer, so no second page or earlier read can contradict
-  # it. Above 100 contexts the list needs a second page and is unprovable: nothing is posted. Every entry must be an
-  # object with a string context, one per context (contexts compared after ascii_downcase, as GitHub does: rule 24 b,
-  # Codex PR320-r5-1), and ours with a one-line description of HB_DESC_RE's shape and a created_at in ISO form:
-  # exactly 20 characters and no control character, because jq's $ also matches before a final newline and $(...)
-  # strips it (Codex PR320-r1-1).
-  got="$(gh_api GET "/repos/$REPO/commits/$HB_MAIN/status?per_page=100" \
-    | jq -r -s --arg re "$HB_DESC_RE" --arg iso "$HB_ISO_RE" 'if length != 1 or (.[0] | type) != "object"
-          or (.[0].total_count | type) != "number" or (.[0].statuses | type) != "array" then "bad"
-        elif .[0].total_count > 100 then "cap"
-        elif (.[0].statuses | length) != .[0].total_count then "short"
-        else .[0].statuses | if (all(.[]; type == "object" and (.context | type) == "string"
-              and (if (.context | ascii_downcase) == "codex-review-watch" then ((.description | type) == "string" and (.description | test($re))
-                     and (.description | test("[[:cntrl:]]") | not) and (.created_at | type) == "string" and (.created_at | length) == 20
-                     and (.created_at | test("[[:cntrl:]]") | not) and (.created_at | test($iso)))
-                   else true end))
-              and ((map(.context | ascii_downcase) | unique | length) == length) | not) then "bad"
-        else ([.[] | select((.context | ascii_downcase) == "codex-review-watch") | .created_at] | first // "none") end end')" || return 3
-  # The Date header of that same answer: GitHub's time when the list was taken.
-  hb_gh_now || { log "heartbeat: GitHub's answer has no usable Date header"; return 3; }
-  if [[ "$got" == none ]]; then HB_LAST=none; return 0; fi
-  [[ "$got" =~ $HB_ISO_RE ]] || return 3
-  HB_LAST="$(date -u -d "$got" +%s 2>/dev/null)" && [[ "$HB_LAST" =~ ^[1-9][0-9]{8,10}$ ]] || return 3
-  [[ "$(date -u -d "@$HB_LAST" +%Y-%m-%dT%H:%M:%SZ)" == "$got" ]] || return 3   # PR320-r2-1: it must round-trip
-}
-heartbeat() {
-  local every="${HEARTBEAT_SECONDS:-3600}" d prc=0
-  [[ "$every" =~ ^[0-9]{1,7}$ ]] || every=3600   # pre-review 1: a number below 600 (0, 0600) counts as 600
-  every=$((10#$every)); (( every >= 600 )) || every=600
-  if [[ $DRY -eq 1 ]]; then log "WOULD post heartbeat if due (dry run: main is not read)"; return 0; fi
-  hb_main || return 1
-  hb_newest || { log "heartbeat: cannot read main's heartbeat statuses; not posting"; return 1; }
-  if [[ "$HB_LAST" != none ]] && (( HB_NOW - HB_LAST < every )); then return 0; fi
-  # Codex PR321-r2-1: the published time is GitHub's (HB_NOW, from the same read), never the local clock, so a
-  # stepped local clock cannot make a fresh heartbeat claim to be old or from the future.
-  d="alive at $(date -u -d "@$HB_NOW" +%FT%TZ), $count open PRs, $waiting waiting for green CI"
-  (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
-  [[ "$d" =~ $HB_DESC_RE ]] || { log "heartbeat: description has an unexpected shape; not posting"; return 1; }
-  jq -n --arg d "$d" '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
-  # Rule 23's bound: the POST's time limit is at most 60 s, so no POST of ours is still open when the next tick reads.
-  local GH_TIMEOUT=$(( GH_TIMEOUT < 60 ? GH_TIMEOUT : 60 ))
-  gh_api POST "/repos/$REPO/statuses/$HB_MAIN" "$TMP/heartbeat.json" >/dev/null || prc=$?
-  if (( prc != 0 )); then log "heartbeat: post failed; the next tick reads main and posts again if none landed"; return 1; fi
-  log "heartbeat posted on main ${HB_MAIN:0:7}"
-}
 heartbeat || true
