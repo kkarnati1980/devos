@@ -216,7 +216,7 @@ export class LinearClient {
     try { body = JSON.parse(text) as typeof body; } catch { throw new LinearError("bad-response", "Linear answered with invalid JSON"); }
     if (!body || typeof body !== "object") throw new LinearError("bad-response", "Linear answered with invalid JSON");
     // DEVOS-284 pre-review: `errors` is read only as an array (as `hasRateLimit` does); any other shape is a bad answer.
-    if (body.errors !== undefined && body.errors !== null && !Array.isArray(body.errors)) throw new LinearError("bad-response", "Linear answered with a malformed error list");
+    if (body.errors !== undefined && !Array.isArray(body.errors)) throw new LinearError("bad-response", "Linear answered with a malformed error list");
     if (body.errors?.length) {
       const code = body.errors[0]?.extensions?.code;
       // Codex PR325-r3 (high): a rate limit anywhere in the list makes the whole answer rate limited (transient).

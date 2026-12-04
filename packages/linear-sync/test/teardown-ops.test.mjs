@@ -254,6 +254,10 @@ test("DEVOS-284: a GraphQL error and success false carry fixed detail slugs (gra
   const odd = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
     fetchImpl: async () => new Response(JSON.stringify({ errors: { length: 1, 0: { extensions: { code: "RATELIMITED" } } } }), { status: 200 }) }));
   await assert.rejects(odd.archiveProject("lp1"), (e) => e.code === "bad-response" && /malformed error list/.test(e.message));
+  // Codex PR327-r4: a present `errors: null` is malformed too, even next to a confirmed write.
+  const nul = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+    fetchImpl: async () => new Response(JSON.stringify({ errors: null, data: { projectArchive: { success: true } } }), { status: 200 }) }));
+  await assert.rejects(nul.archiveProject("lp1"), (e) => e.code === "bad-response" && /malformed error list/.test(e.message));
   // Only the exact string counts: an array or object code is never a rate limit (no coercion, Codex PR325-r4 high).
   assert.equal(hasRateLimit([{ extensions: { code: ["RATELIMITED"] } }]), false);
   assert.equal(hasRateLimit([{ extensions: { code: { toString: () => "RATELIMITED" } } }]), false);
