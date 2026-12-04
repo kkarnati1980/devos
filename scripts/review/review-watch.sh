@@ -292,15 +292,19 @@ FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, n
 # already proves, never from a formatted string. created_at is not read, so it is not checked. Rule 43 (design note
 # after Codex PR331-r4-1): a run answer is about the SHA asked for: every listed run's head_sha equals that SHA, so the
 # query filter is proved, never trusted. Identity is part of completeness: what a decision is about is checked like
-# what it reads.
-RUN_DEF='def run_ok: type == "object" and (.id | type) == "number" and (.id | . == floor and . > 0)
+# what it reads. Rule 44 (design note after Codex PR331-r5): a number used as an identity is a safe integer
+# (1..2^53-1), so jq neither rounds it nor prints it in E notation; and an answer must be consistent with itself:
+# workflow_id and path name one workflow both ways (one path per workflow_id, one workflow_id per path), or the
+# list is unreadable.
+RUN_DEF='def safe_id: type == "number" and . == floor and . > 0 and . <= 9007199254740991;
+  def run_ok: type == "object" and (.id | safe_id)
     and (.status | type) == "string"
     and (.status | IN("requested", "queued", "pending", "waiting", "in_progress", "completed"))
     and has("conclusion")
     and ((.status == "completed" and (.conclusion | IN("success", "failure", "neutral", "cancelled", "skipped",
             "timed_out", "action_required", "stale", "startup_failure")))
          or (.status != "completed" and .conclusion == null));
-  def list_run_ok: run_ok and (.workflow_id | type) == "number" and (.workflow_id | . == floor and . > 0)
+  def list_run_ok: run_ok and (.workflow_id | safe_id)
     and (.path | type) == "string" and (.path | length) > 0 and (.path | test("[[:cntrl:]]") | not)
     and .head_sha == $sha;'
 CG_WF=".github/workflows/ci-gate.yml"
@@ -314,7 +318,8 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
   # a missing id, workflow_id, path, status or conclusion makes the whole list unreadable (3), so no
   # grouping, match or "no failed ci-gate run" is ever drawn from a partial answer. PR331-r1-2: run ids are unique in
   # the list; two snapshots of one run (pages read while it was re-run) make it ambiguous, so it is unreadable too.
-  jq -e --arg sha "$1" "$RUN_DEF"' all(.[]; list_run_ok) and (map(.id) | unique | length) == length' <<<"$runs" >/dev/null || { log "${1:0:7}: the workflow-run list is not a complete answer"; return 3; }
+  jq -e --arg sha "$1" "$RUN_DEF"' all(.[]; list_run_ok) and (map(.id) | unique | length) == length
+      and ([.[] | [.workflow_id, .path]] | unique | (map(.[0]) | unique | length) == length and (map(.[1]) | unique | length) == length)' <<<"$runs" >/dev/null || { log "${1:0:7}: the workflow-run list is not a complete answer"; return 3; }
   if jq -e '[group_by(.workflow_id)[] | max_by(.id)] as $latest
          | ($latest | length) > 0 and all($latest[]; .status == "completed"
            and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))' \
@@ -330,12 +335,14 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
     # Rule 34 (PR324-r4 sweep): ci_green runs under `set +e`, so the id is taken by cap (jq's own first(), no pipe) and
     # its write is checked; a failure is an unreadable head (3), never a head with no ci-gate run to re-run.
     # Rule 41 (Codex PR330-r3-2): no `// empty`. "No failed ci-gate run" is an empty match list, and a matched run
-    # without an integer id is an error (3), so a partial answer can never read as "none".
+    # without an integer id is an error (3), so a partial answer can never read as "none". Rule 44 (pre-review of
+    # a1-1a-i-A2): `+ 0` makes jq print the id in canonical form; jq 1.7 keeps a number's source text, so 100E1 or
+    # 1.000 would otherwise be recorded as written and build a wrong re-run path.
     local cg
     cap cg jq -r --arg cg "$CG_WF" '[[group_by(.workflow_id)[] | max_by(.id)][]
          | select(.path == $cg and .conclusion == "failure")]
          | if length == 0 then "" elif (.[0].id | type) == "number" and (.[0].id | . == floor and . > 0)
-           then (.[0].id | tostring) else error("ci-gate run without an id") end' <<<"$runs" || return 3
+           then (.[0].id + 0 | tostring) else error("ci-gate run without an id") end' <<<"$runs" || return 3
     printf '%s' "$cg" > "$TMP/cigate.$1" || return 3
     return 4
   fi
@@ -376,8 +383,9 @@ rerun_cigate() {  # sha
   local rj
   cap rj gh_api GET "/repos/$REPO/actions/runs/$id" || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
   # Codex PR330-r2-1: status and conclusion must be documented GitHub values; a completed run has a conclusion.
-  # Rule 41: the same RUN_DEF as ci_green, plus run_attempt, and the run must be the one asked for.
-  cap info jq -r -s --arg id "$id" "$RUN_DEF"' if length == 1 and (.[0] | run_ok) and (.[0].id | tostring) == $id
+  # Rule 41: the same RUN_DEF as ci_green, plus run_attempt, and the run must be the one asked for (rule 43). Rule 44:
+  # the answer's id is compared in canonical form (`+ 0`), since jq 1.7 keeps a number's source text (777.0 is run 777).
+  cap info jq -r -s --arg id "$id" "$RUN_DEF"' if length == 1 and (.[0] | run_ok) and (.[0].id + 0 | tostring) == $id
       and (.[0].run_attempt | type) == "number" and (.[0].run_attempt | . == floor)
     then .[0] | "\(.status) \(.conclusion) \(.run_attempt)" else "bad" end' <<<"$rj" \
     || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
