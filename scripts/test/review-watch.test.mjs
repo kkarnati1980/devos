@@ -38,15 +38,18 @@ before(async () => {
       if (p === "/repos/kkarnati1980/devos/commits/main" && M.hangMain) return; // never answers
       if (p === "/repos/kkarnati1980/devos/commits/main") return M.failMain ? send(502, {}) : send(200, { sha: M.mainSha ?? MAIN });
       if (p === "/repos/kkarnati1980/devos/actions/runs") {
-        if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { total_count: 1, workflow_runs: [{ id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
+        // PR331-r4-1: every run carries the head_sha it was asked for, as GitHub's filter does, unless the test sets the key.
+        const hs = url.searchParams.get("head_sha");
+        if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { total_count: 1, workflow_runs: [{ id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", head_sha: hs, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
+        const runsFor = () => M.runs.map((r) => ("head_sha" in r ? r : { ...r, head_sha: hs }));  // per answer; M.runs is shared
         if (M.runs) {   // paginated as GitHub does, with total_count (PR331-r1-1); M.runsTotal overrides the total
           const per = Number(url.searchParams.get("per_page") || 30), page = Number(url.searchParams.get("page") || 1);
-          if (M.runsOnePage) return send(200, { total_count: M.runsTotal ?? M.runs.length, workflow_runs: M.runs }); // PR331-r3-1: ignores per_page
-          return send(200, { total_count: M.runsTotal ?? M.runs.length, workflow_runs: M.runs.slice((page - 1) * per, page * per) });
+          if (M.runsOnePage) return send(200, { total_count: M.runsTotal ?? M.runs.length, workflow_runs: runsFor() }); // PR331-r3-1: ignores per_page
+          return send(200, { total_count: M.runsTotal ?? M.runs.length, workflow_runs: runsFor().slice((page - 1) * per, page * per) });
         }
         return send(200, { total_count: 1, workflow_runs: [M.green
-          ? { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }
-          : { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", created_at: "2026-11-11T00:00:00Z", status: "in_progress", conclusion: null }] });
+          ? { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", head_sha: hs, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }
+          : { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", head_sha: hs, created_at: "2026-11-11T00:00:00Z", status: "in_progress", conclusion: null }] });
       }
       const rr = p.match(/^\/repos\/kkarnati1980\/devos\/actions\/runs\/(\d+)\/rerun$/);
       const rf = p.match(/^\/repos\/kkarnati1980\/devos\/actions\/runs\/(\d+)\/rerun-failed-jobs$/);
@@ -1054,10 +1057,11 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
   const pr = (n, s) => [{ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
   // (1) Rule 41: one incomplete run makes the list unreadable: nothing is reviewed.
   const forms = [{ id: null }, { id: 1.5 }, { workflow_id: 2.5 }, { workflow_id: 0 }, { path: undefined }, { path: `${CI}\u0001` },
-    { status: "done" }, { conclusion: undefined }, { status: "completed", conclusion: "" }, { status: "in_progress", conclusion: "success" }];
+    { status: "done" }, { conclusion: undefined }, { status: "completed", conclusion: "" }, { status: "in_progress", conclusion: "success" },
+    { head_sha: "0".repeat(40) }, { head_sha: null }];   // PR331-r4-1 (rule 43): a green run for another SHA, or with no head_sha
   for (const [i, bad] of forms.entries()) {
     reset();
-    const s = `a1e${i}`.repeat(10); scrub(s);
+    const s = `a1e${i.toString(16)}`.repeat(10); scrub(s);
     const run = { ...ok, ...bad }; for (const k of Object.keys(run)) if (run[k] === undefined) delete run[k];
     M.runs = [run]; M.prs = pr(400 + i, s);
     const r = await tick([], { REVIEW_RUNNER: runner });
