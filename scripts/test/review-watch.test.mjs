@@ -1,11 +1,13 @@
 // DEVOS-105 review watcher heartbeat (docs/modules/review-watch.md v1.2.0) against a mock GitHub API.
+import net from "node:net";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 
 const ROOT = path.resolve(import.meta.dirname, "../..");
 const WATCH = path.join(ROOT, "scripts/review/review-watch.sh");
@@ -15,7 +17,7 @@ const PR_SHA = "d".repeat(40);
 
 let srv, port, dir;
 let M;
-const reset = () => (M = { statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null });
+const reset = () => (M = { reqs: [], runDrop: null, runRewrite: null, statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, runsTotal: null, runsOnePage: false, runsRewrite: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
 
 before(async () => {
   reset();
@@ -24,18 +26,32 @@ before(async () => {
     req.on("data", (c) => (body += c));
     req.on("end", () => {
       const url = new URL(req.url, "http://x");
-      const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
+      // a0b-3 (rule 23): GitHub's clock is M.clock (epoch seconds) when set; every answer carries it as its Date header.
+      const now = () => (M.clock ?? Math.floor(Date.now() / 1000));
+      const hdr = () => (M.noDate ? {} : { date: M.dateHeader ?? new Date(now() * 1000).toUTCString() });
+      const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json", ...hdr() }); res.end(typeof obj === "string" || Buffer.isBuffer(obj) ? obj : JSON.stringify(obj)); };  // rule 47: a Buffer is sent as raw bytes
+      if (M.noDate) res.sendDate = false;
+      M.reqs.push(`${req.method} ${url.pathname}`);  // DEVOS-280: every request, before the auth check
       if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { message: "bad credentials" });
       const p = url.pathname;
       if (p === "/repos/kkarnati1980/devos/pulls") return send(200, M.prs);
       if (p === "/repos/kkarnati1980/devos/commits/main" && M.hangMain) return; // never answers
-      if (p === "/repos/kkarnati1980/devos/commits/main") return M.failMain ? send(502, {}) : send(200, { sha: MAIN });
+      if (p === "/repos/kkarnati1980/devos/commits/main") return M.failMain ? send(502, {}) : send(200, { sha: M.mainSha ?? MAIN });
       if (p === "/repos/kkarnati1980/devos/actions/runs") {
-        if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { workflow_runs: [{ workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
-        if (M.runs) return send(200, { workflow_runs: M.runs });
-        return send(200, { workflow_runs: [M.green
-          ? { workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }
-          : { workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "in_progress", conclusion: null }] });
+        // PR331-r4-1: every run carries the head_sha it was asked for, as GitHub's filter does, unless the test sets the key.
+        const hs = url.searchParams.get("head_sha");
+        if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { total_count: 1, workflow_runs: [{ id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", head_sha: hs, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
+        const runsFor = () => M.runs.map((r) => ("head_sha" in r ? r : { ...r, head_sha: hs }));  // per answer; M.runs is shared
+        if (M.runs) {   // paginated as GitHub does, with total_count (PR331-r1-1); M.runsTotal overrides the total
+          const per = Number(url.searchParams.get("per_page") || 30), page = Number(url.searchParams.get("page") || 1);
+          // A2 pre-review: M.runsRewrite edits the raw JSON text, so a test can send a number GitHub could write as 100E1.
+          const raw = (o) => send(200, M.runsRewrite ? M.runsRewrite(JSON.stringify(o)) : o);
+          if (M.runsOnePage) return raw({ total_count: M.runsTotal ?? M.runs.length, workflow_runs: runsFor() }); // PR331-r3-1: ignores per_page
+          return raw({ total_count: M.runsTotal ?? M.runs.length, workflow_runs: runsFor().slice((page - 1) * per, page * per) });
+        }
+        return send(200, { total_count: 1, workflow_runs: [M.green
+          ? { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", head_sha: hs, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }
+          : { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", head_sha: hs, created_at: "2026-11-11T00:00:00Z", status: "in_progress", conclusion: null }] });
       }
       const rr = p.match(/^\/repos\/kkarnati1980\/devos\/actions\/runs\/(\d+)\/rerun$/);
       const rf = p.match(/^\/repos\/kkarnati1980\/devos\/actions\/runs\/(\d+)\/rerun-failed-jobs$/);
@@ -45,7 +61,9 @@ before(async () => {
       if (rg && req.method === "GET") {
         const id = Number(rg[1]);
         const st = (M.runState && M.runState[id]) || (M.reruns.includes(id) ? ["in_progress", null] : ["completed", "failure"]);
-        return send(200, { id, status: st[0], conclusion: st[1] });
+        const run = { id, status: st[0], conclusion: st[1] };
+        if (M.runDrop) { delete run[M.runDrop]; M.runDrop = null; } // a1-1a-i-B1 (rule 41): one incomplete answer
+        return send(200, M.runRewrite ? M.runRewrite(JSON.stringify(run)) : run);   // rules 43, 45, 47: raw answer text
       }
       if (rr && req.method === "POST") {
         if (M.failRerun) return send(403, { message: "Resource not accessible by personal access token" });
@@ -66,8 +84,23 @@ before(async () => {
       const st = p.match(/^\/repos\/kkarnati1980\/devos\/statuses\/([0-9a-f]{40})$/);
       if (st && req.method === "POST") {
         if (M.failStatus) return send(500, {});
-        M.statuses.push({ sha: st[1], ...JSON.parse(body) });
+        if (M.refuseStatus) return send(422, { message: "refused" });
+        M.statuses.push({ sha: st[1], ...JSON.parse(body), created_at: new Date(now() * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") });
+        if (M.hangStatusStored) return; // stored, but the answer never arrives (PR319-r1, r4)
+        if (M.failStatusStored) return send(502, {}); // stored, then a gateway error (PR319-r2, r5)
         return send(201, {});
+      }
+      const cs = p.match(/^\/repos\/kkarnati1980\/devos\/commits\/([0-9a-f]{40})\/status$/);
+      if (cs && req.method === "GET") {
+        if (M.failCombined) return send(502, {});
+        // The newest status per context; a stored write GitHub still hides (M.hide reads left) is not shown (PR319-r5).
+        const vis = M.statuses.filter((x) => x.sha === cs[1]).slice(0, M.hide > 0 ? -1 : undefined);
+        const newest = new Map(); for (const x of vis) newest.set(x.context, x);
+        const list = [...newest.values()].reverse().map((x) => ({ context: x.context, state: x.state, description: x.description, created_at: x.created_at }));
+        const per = Number(url.searchParams.get("per_page") || 30), page = Number(url.searchParams.get("page") || 1);
+        if (M.combinedBody !== null) return send(200, M.combinedBody);
+        if (M.hide > 0 && vis.length < M.statuses.filter((x) => x.sha === cs[1]).length) M.hide--; // one tick's read
+        return send(200, { state: "success", total_count: list.length, statuses: list.slice((page - 1) * per, page * per) });
       }
       send(404, {});
     });
@@ -87,11 +120,14 @@ function tick(args = [], env = {}) {
   });
 }
 const beats = () => M.statuses.filter((s) => s.context === "codex-review-watch");
-const LAST = () => path.join(dir, "watch", "heartbeat.last");
-const clear = () => fs.rmSync(LAST(), { force: true });
+const W = () => path.join(dir, "watch");
+const OLDSTATE = ["heartbeat.last", "heartbeat.state"];
+const clear = () => { for (const f of OLDSTATE) fs.rmSync(path.join(W(), f), { recursive: true, force: true }); };
+const noHbFiles = (label) => { for (const f of OLDSTATE) assert.equal(fs.existsSync(path.join(W(), f)), false, `${label}: ${f} is never written (rule 23)`); };
+const T0 = 1796000000; // a fixed GitHub time (epoch seconds) for the rule 23 cases
 
 test("HB1 a tick posts one heartbeat on main with counts; the next tick within the interval posts none", async () => {
-  reset(); clear();
+  reset(); clear(); M.clock = T0;
   M.prs = [{ number: 7, draft: false, user: { login: "kkarnati1980" }, head: { sha: PR_SHA, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/M2.3.md" }];
   const r1 = await tick();
   assert.equal(r1.code, 0, r1.out);
@@ -100,40 +136,43 @@ test("HB1 a tick posts one heartbeat on main with counts; the next tick within t
   assert.equal(beats()[0].state, "success");
   assert.match(beats()[0].description, /^alive at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ, 1 open PRs, 1 waiting for green CI$/);
   assert.ok(!r1.out.includes(TOKEN));
+  M.clock = T0 + 3599;
   const r2 = await tick();
   assert.equal(r2.code, 0, r2.out);
-  assert.equal(beats().length, 1, "no second heartbeat inside the interval");
-  fs.writeFileSync(LAST(), String(Math.floor(Date.now() / 1000) - 3601));
+  assert.equal(beats().length, 1, "no second heartbeat inside the interval (GitHub's clock)");
+  M.clock = T0 + 3600;
   const r3 = await tick();
   assert.equal(r3.code, 0);
   assert.equal(beats().length, 2, "a new heartbeat once the default interval has passed");
-  fs.writeFileSync(LAST(), "9999999999");
-  await tick();
-  assert.equal(beats().length, 3, "a future timestamp never silences the heartbeat");
+  noHbFiles("HB1");
 });
 
 test("HB2 a failed heartbeat never fails the tick and is retried on the next one", async () => {
-  reset(); clear();
+  reset(); clear(); M.clock = T0;
   M.failStatus = true;
   const r1 = await tick();
   assert.equal(r1.code, 0, r1.out);
-  assert.match(r1.out, /heartbeat: post failed; will retry/);
-  assert.equal(fs.existsSync(LAST()), false);
+  assert.match(r1.out, /heartbeat: post failed/);
   assert.ok(!r1.out.includes(TOKEN));
   M.failStatus = false; M.failMain = true;
   const r2 = await tick();
   assert.equal(r2.code, 0, r2.out);
   assert.match(r2.out, /heartbeat: cannot read main/);
-  assert.equal(fs.existsSync(LAST()), false);
   M.failMain = false; M.hangMain = true;
   const t0 = Date.now();
   const r3 = await tick([], { GH_TIMEOUT: "2" });
   assert.equal(r3.code, 0, r3.out);
   assert.ok(Date.now() - t0 < 15000, "a GitHub call that never answers is cut off");
   assert.match(r3.out, /heartbeat: cannot read main/);
-  M.hangMain = false;
+  M.hangMain = false; M.failCombined = true;
+  const r4 = await tick();
+  assert.equal(r4.code, 0, r4.out);
+  assert.match(r4.out, /cannot read main's heartbeat statuses; not posting/);
+  assert.equal(M.statuses.length, 0, "a failed read posts nothing");
+  M.failCombined = false;
   await tick();
-  assert.equal(beats().length, 1);
+  assert.equal(beats().length, 1, "retried on the next tick (AT16)");
+  noHbFiles("HB2");
 });
 
 test("HB3 --dry-run posts nothing and writes no heartbeat state; the token never appears in output", async () => {
@@ -142,8 +181,204 @@ test("HB3 --dry-run posts nothing and writes no heartbeat state; the token never
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /WOULD post heartbeat/);
   assert.equal(M.statuses.length, 0);
-  assert.equal(fs.existsSync(path.join(dir, "watch", "heartbeat.last")), false);
+  assert.ok(!M.reqs.some((q) => /\/commits\//.test(q)), "a --dry-run heartbeat reads nothing (rule 23)");
+  noHbFiles("HB3");
   assert.ok(!r.out.includes(TOKEN));
+});
+
+test("HB4 (rule 23, AT16) a refused (4xx) or 500 post leaves nothing on main, so the very next tick posts again", async () => {
+  reset(); clear(); M.clock = T0;
+  M.refuseStatus = true;
+  const r1 = await tick();
+  assert.equal(r1.code, 0, r1.out);
+  assert.match(r1.out, /heartbeat: post failed/);
+  M.refuseStatus = false; M.clock = T0 + 180;
+  await tick();
+  assert.equal(beats().length, 1, "retried on the next tick");
+});
+
+test("HB5 (rule 23; PR319-r1, r4) a post GitHub stored whose answer never came is found by the next read: one beat per interval", async () => {
+  reset(); clear(); M.clock = T0;
+  M.hangStatusStored = true;
+  const r1 = await tick([], { GH_TIMEOUT: "2" });
+  assert.equal(r1.code, 0, r1.out);
+  assert.match(r1.out, /heartbeat: post failed/);
+  M.hangStatusStored = false;
+  for (const dt of [180, 360, 3599]) { M.clock = T0 + dt; await tick(); }
+  assert.equal(beats().length, 1, "the stored post counts; nothing more inside the interval");
+});
+
+test("HB6 (rule 23; PR319-r2, r5) a stored post answered by a gateway 502 is found by the next read: one beat per interval", async () => {
+  reset(); clear(); M.clock = T0;
+  M.failStatusStored = true;
+  const r1 = await tick();
+  assert.equal(r1.code, 0, r1.out);
+  M.failStatusStored = false;
+  for (const dt of [180, 360]) { M.clock = T0 + dt; await tick(); }
+  assert.equal(beats().length, 1);
+});
+
+test("HB7 (rule 23's stated bound; PR319-r5) a stored write GitHub shows late gives at most one extra beat", async () => {
+  reset(); clear(); M.clock = T0;
+  M.failStatusStored = true; M.hide = 1;   // stored, answered 502, and hidden from the next tick's read
+  await tick();
+  M.failStatusStored = false;
+  for (const dt of [180, 360, 540]) { M.clock = T0 + dt; await tick(); }
+  assert.equal(beats().length, 2, "one extra beat while GitHub hid the stored write, then none");
+});
+
+test("HB8 (rule 23; PR319-r3, r4, r5, the v1.6.0 upgrade) old or broken heartbeat files are ignored and never written", async () => {
+  for (const seed of [
+    () => fs.writeFileSync(path.join(W(), "heartbeat.last"), "9999999999"),          // v1.6.0 file, time in the future
+    () => fs.writeFileSync(path.join(W(), "heartbeat.last"), String(T0)),            // v1.6.0 file, "just posted"
+    () => fs.writeFileSync(path.join(W(), "heartbeat.state"), "7 pending 1\n"),      // a #319 record
+    () => fs.mkdirSync(path.join(W(), "heartbeat.state")),                            // a directory record
+  ]) {
+    reset(); clear(); M.clock = T0;
+    fs.mkdirSync(W(), { recursive: true, mode: 0o700 });
+    seed();
+    const snap = OLDSTATE.map((f) => { const q = path.join(W(), f); return fs.existsSync(q) ? fs.statSync(q).mtimeMs + ":" + (fs.statSync(q).isFile() ? fs.readFileSync(q, "utf8") : "dir") : null; });
+    await tick();
+    assert.equal(beats().length, 1, "due by GitHub alone: nothing on main");
+    M.clock = T0 + 180; await tick();
+    assert.equal(beats().length, 1, "not due by GitHub alone: one inside the interval");
+    const after = OLDSTATE.map((f) => { const q = path.join(W(), f); return fs.existsSync(q) ? fs.statSync(q).mtimeMs + ":" + (fs.statSync(q).isFile() ? fs.readFileSync(q, "utf8") : "dir") : null; });
+    assert.deepEqual(after, snap, "old heartbeat files are left exactly as they were");
+  }
+  clear();
+});
+
+test("HB9 (rule 23) a local clock step either way changes nothing: the interval and the published time are GitHub's", async () => {
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-date-"));
+  const real = execFileSync("bash", ["-c", "command -v date"]).toString().trim();
+  fs.writeFileSync(path.join(shim, "date"), `#!/bin/bash
+for a in "$@"; do case "$a" in -d|-d*|--date*) exec ${real} "$@";; esac; done
+exec ${real} -d "@$(( $(${real} +%s) + \${DATE_SHIFT:-0} ))" "$@"
+`, { mode: 0o755 });
+  try {
+    for (const shift of ["-86400", "86400"]) {
+      reset(); clear(); M.clock = T0;
+      const env = { PATH: `${shim}:${process.env.PATH}`, DATE_SHIFT: shift };
+      await tick([], env);
+      assert.equal(beats().length, 1, `shift ${shift}: first beat`);
+      // PR321-r2-1: the published "alive at" is GitHub's time, not the stepped local clock.
+      const iso = (t) => new Date(t * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+      assert.match(beats()[0].description, new RegExp(`^alive at ${iso(T0)}, `), `shift ${shift}: published time`);
+      M.clock = T0 + 180; await tick([], env);
+      assert.equal(beats().length, 1, `shift ${shift}: none inside GitHub's interval`);
+      M.clock = T0 + 3600; await tick([], env);
+      assert.equal(beats().length, 2, `shift ${shift}: one after GitHub's interval`);
+    }
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("HB10 (rule 20/23/25) an unprovable read posts nothing: a total the same answer contradicts, over 100 contexts, malformed list, bad created_at, no Date", async () => {
+  const ok = (st) => ({ state: "success", total_count: st.length, statuses: st });
+  const ours = (o) => ({ context: "codex-review-watch", description: "alive at 2026-12-01T00:00:00Z, 0 open PRs, 0 waiting for green CI", created_at: "2026-12-01T00:00:00Z", ...o });
+  const cases = [
+    ["total not a number", { combinedBody: { total_count: "1", statuses: [ours({})] } }],
+    ["two JSON values", { combinedBody: '{"total_count":0,"statuses":[]}{"total_count":0,"statuses":[]}' }],
+    ["list short of its own total", { combinedBody: { total_count: 2, statuses: [ours({})] } }],
+    ["a total of 1 with an empty list (PR321-r1-1)", { combinedBody: { total_count: 1, statuses: [] } }],
+    ["a list longer than its own total", { combinedBody: { total_count: 0, statuses: [ours({})] } }],
+    ["more than 100 contexts: a second page would be needed (rule 25)", { combinedBody: { total_count: 101, statuses: Array.from({ length: 101 }, (_, i) => ({ context: `ci/${i}`, created_at: "2026-12-01T00:00:00Z" })) } }],
+    ["statuses null", { combinedBody: { total_count: 0, statuses: null } }],
+    ["no statuses field", { combinedBody: { total_count: 0 } }],
+    ["entry not an object", { combinedBody: ok(["x"]) }],
+    ["ours without created_at", { combinedBody: ok([ours({ created_at: null })]) }],
+    ["ours with a non-ISO created_at", { combinedBody: ok([ours({ created_at: "yesterday" })]) }],
+    ["ours with a created_at ending in a newline (PR320-r1-1)", { combinedBody: ok([ours({ created_at: "2026-12-01T00:00:00Z\n" })]) }],
+    ["ours with a created_at holding a control character", { combinedBody: ok([ours({ created_at: "2026-12-01T00:00:00Z\r" })]) }],
+    ["ours with another description", { combinedBody: ok([ours({ description: "alive" })]) }],
+    ["ours with a two-line description", { combinedBody: ok([ours({ description: "alive at 2026-12-01T00:00:00Z, 0 open PRs, 0 waiting for green CI\nx" })]) }],
+    ["a context twice", { combinedBody: ok([ours({}), ours({})]) }],
+    ["two contexts equal but for case (PR320-r5-1)", { combinedBody: ok([ours({}), ours({ context: "Codex-Review-Watch" })]) }],
+    ["a case variant of ours is ours, and is checked (PR320-r5-1)", { combinedBody: ok([ours({ context: "Codex-Review-Watch", created_at: null })]) }],
+    ["no Date header", { noDate: true }],
+    ["a Date header of another shape", { dateHeader: "2026-12-01 00:00:00" }],
+    ["a Date header with the wrong weekday (PR320-r2-1)", { dateHeader: "Mon, 04 Dec 2026 12:00:00 GMT" }],
+    ["a Date header on 31 Feb", { dateHeader: "Tue, 31 Feb 2026 12:00:00 GMT" }],
+    ["ours with a created_at on 31 Feb", { combinedBody: ok([ours({ created_at: "2026-02-31T00:00:00Z" })]) }],
+    ["ours with a created_at at 24:00", { combinedBody: ok([ours({ created_at: "2026-12-01T24:00:00Z" })]) }],
+  ];
+  for (const [label, set] of cases) {
+    reset(); clear(); M.clock = T0; Object.assign(M, set);
+    const r = await tick();
+    assert.equal(r.code, 0, `${label}: ${r.out}`);
+    assert.equal(M.statuses.length, 0, `${label}: nothing posted`);
+    assert.match(r.out, /not posting/, label);
+  }
+  reset(); clear(); M.clock = T0; M.mainSha = MAIN + "\n";   // PR320-r1-1 applied to main's sha
+  const rm = await tick();
+  assert.match(rm.out, /heartbeat: (cannot read main|bad main sha)/);
+  assert.equal(M.statuses.length, 0, "a main sha ending in a newline is not proved");
+  reset(); clear(); M.clock = T0 + 60;   // PR320-r5-1: a fresh heartbeat under a case variant is ours, so none is due
+  M.combinedBody = ok([ours({ context: "CODEX-REVIEW-WATCH", created_at: new Date(T0 * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") })]);
+  await tick();
+  assert.equal(beats().length, 0, "a case-variant heartbeat 60 s old is not missing");
+  reset(); clear(); M.clock = T0;
+  M.combinedBody = ok([]);
+  await tick();
+  assert.equal(beats().length, 1, "a real empty list is a success: due");
+});
+
+test("HB12 (pre-review 1, rule 25) HEARTBEAT_SECONDS below 600 counts as 600; ours is found among 99 other contexts (one read of 100)", async () => {
+  for (const v of ["0", "1", "599", "0600"]) {
+    reset(); clear(); M.clock = T0;
+    for (let i = 0; i < 99; i++) M.statuses.push({ sha: MAIN, context: `ci/${i}`, state: "success", description: null, created_at: "2026-12-01T00:00:00Z" });
+    const env = { HEARTBEAT_SECONDS: v };
+    await tick([], env);
+    assert.equal(beats().length, 1, `${v}: first beat`);
+    M.clock = T0 + 599; await tick([], env);
+    assert.equal(beats().length, 1, `${v}: none before 600 s`);
+    M.clock = T0 + 600; await tick([], env);
+    assert.equal(beats().length, 2, `${v}: one at 600 s`);
+  }
+  // Rule 25: 150 contexts need a second page, so the read is unprovable and nothing is posted.
+  reset(); clear(); M.clock = T0;
+  for (let i = 0; i < 150; i++) M.statuses.push({ sha: MAIN, context: `ci/${i}`, state: "success", description: null, created_at: "2026-12-01T00:00:00Z" });
+  const r = await tick();
+  assert.equal(beats().length, 0, "over 100 contexts: not posted");
+  assert.match(r.out, /not posting/);
+});
+
+test("HB13 (rule 24 a; PR320-r3-1, r4-1) curl parses GitHub's headers: an earlier block, a trailer, two Dates or none give no time", async () => {
+  // A raw HTTP/1.1 server, so the answer's exact bytes are under test. gh_api and hb_gh_now are the script's own.
+  const raw = (reply) => new Promise((resolve) => {
+    const s = net.createServer((c) => { c.once("data", () => { c.end(reply); }); });
+    s.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const run = async (reply) => {
+    const s = await raw(reply);
+    const h = `set -uo pipefail
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+log(){ :; }; GH_TIMEOUT=5; API="http://127.0.0.1:${s.address().port}"; : > "$TMP/auth"
+eval "$(sed -n '/^gh_api() {/,/^}/p; /^hb_gh_now() {/,/^}/p' scripts/review/review-watch.sh)"
+gh_api GET /x >/dev/null || { echo "fail-call"; exit 0; }
+if hb_gh_now; then echo "ok $HB_NOW"; else echo fail; fi
+`;
+    // execFile, not execFileSync: the raw server answers on this process's event loop.
+    try { return await new Promise((ok, no) => execFile("bash", ["-c", h], { cwd: ROOT, timeout: 15000 }, (e, out) => (e ? no(e) : ok(out.toString().trim())))); }
+    finally { s.close(); }
+  };
+  const D = "Fri, 04 Dec 2026 12:00:00 GMT", E = String(Date.UTC(2026, 11, 4, 12) / 1000);
+  const body = "Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+  assert.equal(await run(`HTTP/1.1 200 OK\r\ndate: ${D}\r\n${body}`), `ok ${E}`, "one Date, lower-case name");
+  assert.equal(await run(`HTTP/1.1 100 Continue\r\nDate: ${D}\r\n\r\nHTTP/1.1 200 OK\r\n${body}`), "fail", "an earlier block's Date is never used");
+  assert.equal(await run(`HTTP/1.1 200 OK\r\nDate: ${D}\r\nDate: ${D}\r\n${body}`), "fail", "two Dates");
+  assert.equal(await run(`HTTP/1.1 200 OK\r\nDate: Fri, 04 Dec 2026\r\n 12:00:00 GMT\r\n${body}`), `ok ${E}`, "a folded Date is joined by curl into its real value (PR320-r3-1)");
+  assert.equal(await run(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nTrailer: Date\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\nDate: ${D}\r\n\r\n`), "fail", "a trailer's Date (PR320-r4-1)");
+  assert.equal(await run(`HTTP/1.1 200 OK\r\n${body}`), "fail", "no Date");
+  // Pre-review 1: a 2xx answer cut short (Content-Length overstated) is a failed call, whatever its code says.
+  assert.equal(await run(`HTTP/1.1 200 OK\r\nDate: ${D}\r\nContent-Length: 50\r\nConnection: close\r\n\r\n[]`), "fail-call", "a cut-short 2xx body");
+});
+
+test("HB11 (rule 23) the heartbeat POST's time limit is at most 60 s, whatever GH_TIMEOUT is", () => {
+  const src = fs.readFileSync(WATCH, "utf8");
+  const hb = src.slice(src.indexOf("\nheartbeat() {"), src.indexOf("\nheartbeat || true"));
+  const cap = hb.indexOf('local GH_TIMEOUT=$(( GH_TIMEOUT < 60 ? GH_TIMEOUT : 60 ))');
+  assert.ok(cap > 0 && cap < hb.indexOf('gh_api POST'), "the cap is set before the POST");
+  assert.ok(!/heartbeat\.(last|state)/.test(hb.replace(/^\s*#.*$/gm, "")), "heartbeat() names no state file");
 });
 
 // DEVOS-113 (review-watch v1.1.3, AT14): a page bigger than the kernel's 128 KiB per-argument limit is listed in full.
@@ -176,6 +411,31 @@ test("AT14: gh_all lists a page larger than 128 KiB in full (two pages, top-leve
 test("AT14: gh_all never passes page data as a jq argument", () => {
   const src = execFileSync("sed", ["-n", "/^gh_all() {/,/^}/p", "scripts/review/review-watch.sh"], { cwd: ROOT, encoding: "utf8" });
   assert.doesNotMatch(src, /--argjson|--arg /);
+});
+
+
+// Rule 20 (Codex PR314-r5-1): a 2xx page whose list is missing, null or not an array is a failed read, for every caller.
+const RULE20_HARNESS = (body) => `set -euo pipefail
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+log(){ echo "$*" >&2; }
+gh_api(){ printf '%s' '${body}'; }
+eval "$(sed -n '/^gh_all() {/,/^}/p' scripts/review/review-watch.sh)"
+if out="$(gh_all "/repos/x/commits/abc/status?x=1" statuses)"; then echo "ok $out"; else echo "failed"; fi
+if out="$(gh_all "/repos/x/pulls?state=open" '')"; then echo "ok $out"; else echo "failed"; fi
+`;
+test("AT14 (rule 20, Codex PR314-r5-1): gh_all fails a page whose list is missing, null or not an array; a real empty list is fine", () => {
+  const run = (body) => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "rw-"));
+    const f = path.join(d, "r.sh");
+    fs.writeFileSync(f, RULE20_HARNESS(body));
+    try { return execFileSync("bash", [f], { cwd: ROOT, encoding: "utf8" }).trim().split("\n"); } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  };
+  for (const body of ['{"sha":"abc"}', '{"statuses":null}', '{"statuses":{"n":1}}', '{"statuses":"x"}', '{"statuses":[1]} {"statuses":[2]}']) {
+    assert.equal(run(body)[0], "failed", `keyed ${body}`);
+  }
+  assert.equal(run('{"statuses":[]}')[0], "ok []", "a real empty keyed list is a success");
+  for (const body of ['null', '{"a":1}', '"x"', '[1] [2]']) assert.equal(run(body)[1], "failed", `top-level ${body}`);
+  assert.equal(run('[]')[1], "ok []", "a real empty top-level list is a success");
 });
 
 // DEVOS-115 (review-watch v1.2.0): the repo is public; only own-repo PRs by an allowed author are reviewed.
@@ -592,4 +852,468 @@ test("AT22: a PASS with FLOOR-GUARD KEEP re-runs the failed ci-gate run once; a 
   await tick([], { REVIEW_RUNNER: keep });
   await tick([], { REVIEW_RUNNER: keep });
   assert.deepEqual(M.reruns, []);
+});
+
+// a1-1a-i-B1 (DEVOS-280, the rerun_cigate half of rules 41, 43, 45 and 47; first part of the #335 split): the ci-gate
+// run read before a re-run is a proof only when it is read whole. Every case below fails on main 57653014.
+test("AT22 (a1-1a-i-B1, rules 41, 43, 45 and 47): the ci-gate re-run reads back the run it asked for, whole; anything else is read again", async () => {
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  const keep = path.join(dir, "runner-b1.sh");
+  fs.writeFileSync(keep, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:7 build step only", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const setup = (s, n) => {
+    reset(); clear(); fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+    M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+      { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+    M.prs = [{ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  };
+  const done = (s) => fs.existsSync(path.join(W(), `${s}.cigate-rerun`));
+  // Each refused answer: no POST and not marked done; the complete answer on the next tick re-runs run 777 once.
+  const cases = [
+    ["no status key", () => { M.runDrop = "status"; }, /not a complete answer/],
+    ["no conclusion key", () => { M.runDrop = "conclusion"; }, /not a complete answer/],
+    ["an empty conclusion", () => { M.runState = { 777: ["completed", ""] }; }, /not a complete answer/],
+    ["an undocumented status", () => { M.runState = { 777: ["done", "failure"] }; }, /not a complete answer/],
+    ["another run's answer (rule 43)", () => { M.runRewrite = (t) => t.replace('"id":777', '"id":778'); }, /not a complete answer/],
+    ["the id written 777.0 (rule 45)", () => { M.runRewrite = (t) => t.replace('"id":777', '"id":777.0'); }, /not a complete answer/],
+    ["a list instead of one run", () => { M.runRewrite = (t) => `[${t}]`; }, /not a complete answer/],
+    ["a repeated conclusion (rule 47)", () => { M.runRewrite = (t) => t.replace('"conclusion":"failure"', '"conclusion":"success","conclusion":"failure"'); }, /ci-gate run 777 is not strict JSON \(rule 47\)/],
+    ["an integer literal beyond IEEE double (rule 47)", () => { M.runRewrite = (t) => t.replace('"id":777', '"x":1' + "0".repeat(400) + ',"id":777'); }, /ci-gate run 777 is not strict JSON \(rule 47\)/],
+    ["an unfinished run (rule 41, PR330-r4-1)", () => { M.runState = { 777: ["in_progress", null] }; }, /ci-gate run 777 is 'in_progress null' \(not finished\); read again next tick/],
+  ];
+  for (const [i, [label, arm, why]] of cases.entries()) {
+    const s = ("b1" + i.toString(16).padStart(2, "0")).repeat(10); setup(s, 600 + i);
+    arm();
+    const r1 = await tick([], { REVIEW_RUNNER: keep });
+    assert.equal(r1.code, 0, `${label}: ${r1.out}`);
+    assert.match(r1.out, why, `${label}: ${r1.out.slice(-600)}`);
+    assert.deepEqual(M.reruns, [], `${label}: no re-run`);
+    assert.equal(done(s), false, `${label}: not marked done`);
+    M.runRewrite = null; M.runState = null; M.runDrop = null;
+    const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+    assert.equal(r2.code, 0, `${label}: ${r2.out}`);
+    assert.deepEqual(M.reruns, [777], `${label}: the complete answer re-runs once: ${r2.out.slice(-600)}`);
+    assert.equal(done(s), true, `${label}: marked done after the POST`);
+  }
+});
+
+// Part a0 (DEVOS-282): a $DIR with a token-only env file and a runner that marks that it ran. Part a1 (DEVOS-280)
+// extends it with the App key and the isolation launcher.
+function appDir() {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "rwa-"));
+  fs.writeFileSync(path.join(d, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\n`, { mode: 0o600 });
+  fs.mkdirSync(path.join(d, "verdicts"), { recursive: true });
+  const ran = path.join(d, "verdicts", "ran");
+  const runner = path.join(d, "runner.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\ntouch "${ran}"\nexit 1\n`, { mode: 0o755 });
+  return { d, runner, ran };
+}
+function extDir(t, mode) {
+  const o = fs.mkdtempSync(path.join(os.tmpdir(), "rwx-"));
+  fs.chmodSync(o, mode);
+  (t.ext ||= []).push(o);
+  return o;
+}
+const prObj = (n, s, body = "Review-Contract: docs/modules/review-watch.md") => ({ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body });
+// Part a0: these ticks list no PRs, so the runner never runs; the App-mode version of this check comes in part a1.
+function assertNoPrWork(r, label, ran) {
+  assert.equal(r.code, 0, `${label}: ${r.out}`);
+  assert.ok(!fs.existsSync(ran), `${label}: the runner never ran`);
+}
+function seedWork(d) { fs.mkdirSync(path.join(d, "watch"), { recursive: true, mode: 0o700 }); }
+
+test("AT23 (PR311-r4-1, rule 16): a temp base another uid could rearrange stops the tick before anything is made in it", async () => {
+  const t = { ext: [] };
+  try {
+    const open = extDir(t, 0o777);
+    const real = extDir(t, 0o1777); const link = path.join(extDir(t, 0o755), "tmp"); fs.symlinkSync(real, link);
+    for (const [label, base, want] of [["group/other-writable, not sticky", open, /ERROR the temp base .*rwx-[^ ]* is not safe for the tick dir: the directory .*rwx-[^ ]* above it is group\/other-writable/],
+      ["a symlink", link, /ERROR the temp base .*\/tmp is not safe for the tick dir: .*\/tmp is a symlink/]]) {
+      reset();
+      const a = appDir();
+      try {
+        // PR311-r5-1 (rule 17): the tick stops before the state dir is made and before a non-regular lock is moved.
+        const pre = label === "a symlink";
+        const w = path.join(a.d, "watch");
+        if (pre) { fs.mkdirSync(w, { mode: 0o755 }); fs.chmodSync(w, 0o755); fs.mkdirSync(path.join(w, "watch.lock")); }
+        const r = await tick([], { DEVOS_DIR: a.d, REVIEW_RUNNER: a.runner, TMPDIR: base });
+        if (pre) {
+          assert.equal(fs.statSync(w).mode & 0o777, 0o755, `${label}: the state dir keeps its mode`);
+          assert.deepEqual(fs.readdirSync(w), ["watch.lock"], `${label}: the lock is not moved aside`);
+          assert.ok(fs.statSync(path.join(w, "watch.lock")).isDirectory(), `${label}: the lock is untouched`);
+        } else assert.ok(!fs.existsSync(w), `${label}: no state dir is made`);
+        assert.equal(r.code, 1, `${label}: ${r.out}`);
+        assert.match(r.out, want, label);
+        assert.deepEqual(fs.readdirSync(base), [], `${label}: nothing is made in the temp base`);
+        assert.deepEqual(M.reqs, [], `${label}: no request of any kind`);
+        assert.ok(!fs.existsSync(a.ran), `${label}: the runner never ran`);
+      } finally { fs.rmSync(a.d, { recursive: true, force: true }); }
+    }
+  } finally { for (const x of t.ext) fs.rmSync(x, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR312-r2-1, rule 17): a symlinked state dir stops the tick before it is chmodded, locked or recovered", async () => {
+  reset();
+  const a = appDir(); const t = { ext: [] };
+  try {
+    const target = extDir(t, 0o755);
+    fs.mkdirSync(path.join(target, "watch.lock")); fs.writeFileSync(path.join(target, "watch.lock", "keep"), "x");
+    fs.symlinkSync(target, path.join(a.d, "watch"));
+    const r = await tick([], { DEVOS_DIR: a.d, REVIEW_RUNNER: a.runner });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /ERROR the state dir .*\/watch is not safe: .*\/watch is a symlink/);
+    assert.equal(fs.statSync(target).mode & 0o777, 0o755, "the target keeps its mode");
+    assert.deepEqual(fs.readdirSync(target), ["watch.lock"], "nothing is moved aside in the target");
+    assert.equal(fs.readFileSync(path.join(target, "watch.lock", "keep"), "utf8"), "x");
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+    assert.ok(!fs.existsSync(a.ran), "the runner never ran");
+  } finally { fs.rmSync(a.d, { recursive: true, force: true }); for (const x of t.ext) fs.rmSync(x, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR312-r3-1, rule 17): a sticky world-writable state dir stops even a --dry-run before the lock is opened", async () => {
+  for (const args of [["--dry-run"], []]) {
+    reset();
+    const a = appDir();
+    try {
+      const w = path.join(a.d, "watch");
+      fs.mkdirSync(w); fs.chmodSync(w, 0o1777); fs.writeFileSync(path.join(w, "watch.lock"), "");
+      const r = await tick(args, { DEVOS_DIR: a.d, REVIEW_RUNNER: a.runner });
+      assert.equal(r.code, 1, r.out);
+      assert.match(r.out, /ERROR the state dir .*\/watch is not safe: it is group\/other-writable/);
+      assert.equal(fs.statSync(w).mode & 0o7777, 0o1777, "its mode is not changed");
+      assert.deepEqual(M.reqs, [], "no request of any kind");
+    } finally { fs.rmSync(a.d, { recursive: true, force: true }); }
+  }
+});
+
+test("AT23 (a0, PR308-r2-2): a non-regular lock is moved aside, never deleted; --dry-run leaves it untouched", async () => {
+  reset();
+  const { d, ran, runner } = appDir();
+  try {
+    seedWork(d);
+    const lock = path.join(d, "watch", "watch.lock");
+    fs.mkdirSync(lock); fs.writeFileSync(path.join(lock, "keep"), "x");
+    const r = await tick(["--dry-run"], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assertNoPrWork(r, "dry-run, directory lock", ran);
+    assert.match(r.out, /running without the lock/);
+    assert.equal(fs.readFileSync(path.join(lock, "keep"), "utf8"), "x", "--dry-run changes nothing");
+    reset(); seedWork(d);
+    const r2 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assertNoPrWork(r2, "directory lock", ran);
+    assert.ok(fs.statSync(lock).isFile(), "a fresh regular lock");
+    const asides = () => fs.readdirSync(path.join(d, "watch")).filter((f) => /^watch\.lock\.bad\.[A-Za-z0-9]{8}$/.test(f));
+    assert.equal(asides().length, 1);
+    assert.equal(fs.readFileSync(path.join(d, "watch", asides()[0], "entry", "keep"), "utf8"), "x", "moved aside, not deleted");
+    // PR311-r5-2 (rule 17): a second recovery, at once (the same second), keeps the first one's entry too.
+    fs.rmSync(lock); fs.mkdirSync(lock); fs.writeFileSync(path.join(lock, "keep"), "y");
+    reset(); seedWork(d);
+    const r3 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+    assertNoPrWork(r3, "second directory lock", ran);
+    assert.deepEqual(asides().map((a) => fs.readFileSync(path.join(d, "watch", a, "entry", "keep"), "utf8")).sort(), ["x", "y"],
+      "both moved-aside entries survive");
+    // PR312-r1-1 (rule 17): while another tick holds the state-dir recovery lock, a tick skips and moves nothing, so it
+    // can never move a lock another tick is about to hold.
+    fs.rmSync(lock); fs.mkdirSync(lock); fs.writeFileSync(path.join(lock, "keep"), "z");
+    const holder = spawn("flock", [path.join(d, "watch"), "sleep", "20"], { stdio: "ignore" });
+    try {
+      for (let i = 0; i < 100; i++) {
+        try { execFileSync("flock", ["-n", path.join(d, "watch"), "true"]); await new Promise((ok) => setTimeout(ok, 50)); } catch { break; }
+      }
+      reset(); seedWork(d);
+      const r4 = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
+      assert.equal(r4.code, 0, r4.out);
+      assert.match(r4.out, /previous tick still running; skipping/);
+      assert.equal(fs.readFileSync(path.join(lock, "keep"), "utf8"), "z", "the held tick's lock is not moved");
+      assert.equal(asides().length, 2, "no third move-aside");
+      assert.deepEqual(M.reqs, [], "no request while the other tick holds the lock");
+    } finally { holder.kill(); }
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR312-r4-1, rule 17): a state dir another uid plants in a sticky DIR after the absence test is checked, not used", async () => {
+  reset();
+  const a = appDir(); const t = { ext: [] };
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-plant-"));
+  try {
+    fs.chmodSync(a.d, 0o1777);   // sticky and world-writable: anyone may create the missing watch entry
+    const w = path.join(a.d, "watch");
+    const target = extDir(t, 0o755);
+    // Stands in for the other uid winning the race: right before the watcher makes the state dir (with mkdir or
+    // install), a symlink to a directory of the "attacker's" appears at that path. Then the real tool runs.
+    for (const tool of ["mkdir", "install"]) {
+      const real = execFileSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" }).trim();
+      fs.writeFileSync(path.join(shim, tool), `#!/bin/sh\nfor x in "$@"; do [ "$x" = "${w}" ] && [ ! -e "${w}" ] && ln -s "${target}" "${w}"; done\nexec ${real} "$@"\n`, { mode: 0o755 });
+    }
+    const r = await tick([], { DEVOS_DIR: a.d, REVIEW_RUNNER: a.runner, PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /ERROR the state dir .*\/watch is not safe: .*\/watch is a symlink/);
+    assert.equal(fs.statSync(target).mode & 0o777, 0o755, "the planted target is not chmodded");
+    assert.deepEqual(fs.readdirSync(target), [], "no lock file is made in the planted target");
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+    assert.ok(!fs.existsSync(a.ran), "the runner never ran");
+  } finally {
+    fs.rmSync(shim, { recursive: true, force: true });
+    fs.rmSync(a.d, { recursive: true, force: true }); for (const x of t.ext) fs.rmSync(x, { recursive: true, force: true });
+  }
+});
+
+test("AT17 (PR310-r1-2): a first --dry-run on a fresh, unseeded state dir creates nothing; an existing one keeps its mode", async () => {
+  {   // part a0: token mode only; part a1 adds the App-mode case
+    reset(); M.green = true;
+    const t = appDir();
+    const label = "token mode";
+    M.prs = [prObj(404, crypto.randomBytes(20).toString("hex"))];
+    const w = path.join(t.d, "watch");
+    try {
+      assert.ok(!fs.existsSync(w), `${label}: the fixture starts with no state dir`);
+      const r = await tick(["--dry-run"], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner });
+      assert.equal(r.code, 0, `${label}: ${r.out}`);
+      assert.ok(!fs.existsSync(w), `${label}: --dry-run created no state dir`);
+      assert.ok(!fs.existsSync(t.ran), `${label}: the runner never ran`);
+      assert.equal(M.statuses.length, 0); assert.equal(M.comments.length, 0);
+      // An existing state dir with another mode and no lock: the dry run neither chmods it nor creates the lock.
+      fs.mkdirSync(w, { mode: 0o755 }); fs.chmodSync(w, 0o755);
+      const r2 = await tick(["--dry-run"], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner });
+      assert.equal(r2.code, 0, `${label}: ${r2.out}`);
+      assert.equal(fs.statSync(w).mode & 0o7777, 0o755, `${label}: --dry-run kept the state dir's mode`);
+      assert.deepEqual(fs.readdirSync(w), [], `${label}: --dry-run wrote nothing, not even watch.lock`);
+      assert.equal(M.statuses.length, 0);
+    } finally { fs.rmSync(t.d, { recursive: true, force: true }); }
+  }
+});
+
+test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only when complete; the latest run of a workflow is its highest id", async () => {
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const runner = path.join(dir, "runner-a.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const CI = ".github/workflows/ci.yml", FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  const ok = { id: 602, workflow_id: 9, path: CI, created_at: "2026-11-14T00:00:01Z", status: "completed", conclusion: "success" };
+  const scrub = (s) => { fs.mkdirSync(W(), { recursive: true }); for (const f of fs.readdirSync(W())) if (f.startsWith(`${s}.`)) fs.rmSync(path.join(W(), f), { recursive: true, force: true }); fs.rmSync(path.join(dir, "verdicts", `${s}.json`), { force: true }); };
+  const pr = (n, s) => [{ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  // (1) Rule 41: one incomplete run makes the list unreadable: nothing is reviewed.
+  const forms = [{ id: null }, { id: 1.5 }, { workflow_id: 2.5 }, { workflow_id: 0 }, { path: undefined }, { path: `${CI}\u0001` },
+    { status: "done" }, { conclusion: undefined }, { status: "completed", conclusion: "" }, { status: "in_progress", conclusion: "success" },
+    { head_sha: "0".repeat(40) }, { head_sha: null }, { id: 1e100 }, { workflow_id: 2 ** 53 }];   // PR331-r4-1 (rule 43): a green run for another SHA, or with no head_sha
+  for (const [i, bad] of forms.entries()) {
+    reset();
+    const s = `a1e${i.toString(16)}`.repeat(10); scrub(s);
+    const run = { ...ok, ...bad }; for (const k of Object.keys(run)) if (run[k] === undefined) delete run[k];
+    M.runs = [run]; M.prs = pr(400 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /the workflow-run list is not a complete answer/, `${JSON.stringify(bad)}: ${r.out}`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `${JSON.stringify(bad)}: not reviewed`);
+  }
+  // (2) Rule 42 a: an older success whose created_at is impossible or sorts later never hides the newer failed run.
+  // The impossible and late values tell the old created_at order from id order; null sorts lowest under both, so it
+  // only shows that a null created_at is not read.
+  for (const [i, ca] of ["2026-99-99T00:00:00Z", "9999-12-31T23:59:59Z", "zzz", null].entries()) {
+    reset();
+    const s = `a2e${i}`.repeat(10); scrub(s);
+    M.runs = [{ ...ok, conclusion: "failure" }, { ...ok, id: 601, created_at: ca }]; M.prs = pr(420 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.doesNotMatch(r.out, /not a complete answer/, `created_at ${ca} is not read`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `created_at ${ca}: not reviewed: ${r.out}`);
+    M.runs[0].conclusion = "success";
+    await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), true, `created_at ${ca}: reviewed once green`);
+  }
+  // (2d) PR331-r5-2 (rule 44): a failed ci.yml run and a newer green ci-gate.yml run under one workflow_id contradict
+  // each other: the list is unreadable, never "latest of one workflow is green".
+  reset();
+  { const s = "a8e0".repeat(10); scrub(s);
+    M.runs = [{ ...ok, conclusion: "failure" }, { ...ok, id: 603, path: CG }]; M.prs = pr(460, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /not a complete answer/, r.out);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, "a contradictory list is not reviewed"); }
+  // (2c) PR331-r1: the list is complete or unreadable. A total_count the pages do not reach, a list longer than 30
+  // pages, and two snapshots of one run id (a run re-run between page reads) each make it unreadable: not reviewed.
+  const many = (n, last) => Array.from({ length: n }, (_, k) => ({ ...ok, id: 10000 + k, workflow_id: 100 + k, path: `.github/workflows/w${k}.yml`, ...(k === n - 1 ? last : {}) }));
+  // A2 pre-review: each case asserts its own refusal line, so a case cannot pass on a different check.
+  const lists = [["a total the pages do not reach", many(3, {}), 4, false, /list length is not its total_count/],
+    ["a list longer than 30 pages", many(3001, {}), null, false, /list longer than 30 pages/],
+    ["two snapshots of one run", [{ ...ok, status: "in_progress", conclusion: null }, { ...ok }], null, false, /not a complete answer/],
+    ["a total over two pages that is one short", many(150, {}), 151, false, /list length is not its total_count/],
+    ["3,001 runs on one oversized page (PR331-r3-1)", many(3001, {}), null, true, /list longer than 30 pages/],
+    ["150 runs on one oversized page (PR331-r3-1)", many(150, {}), null, true, /page longer than 100 entries/]];
+  for (const [i, [label, runs, total, onePage, why]] of lists.entries()) {
+    reset();
+    const s = `a5e${i}`.repeat(10); scrub(s);
+    M.runs = runs; M.runsTotal = total; M.runsOnePage = !!onePage; M.prs = pr(440 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /cannot read workflow runs/, `${label}: ${r.out.slice(-400)}`);
+    assert.match(r.out, why, `${label}: refused by its own check: ${r.out.slice(-400)}`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `${label}: not reviewed`);
+  }
+  // a complete green list over two pages is read whole and reviewed once
+  reset();
+  const s5 = "a6e0".repeat(10); scrub(s5);
+  M.runs = many(150, {}); M.prs = pr(450, s5);
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s5}.json`)), true, "a complete 150-run list is green");
+  // PR331-r2-1: exactly 30 full pages (3,000 runs, total_count 3,000) is complete within the limit: read whole and reviewed.
+  reset();
+  const s7 = "a7e0".repeat(10); scrub(s7);
+  M.runs = many(3000, {}); M.prs = pr(451, s7);
+  const r7 = await tick([], { REVIEW_RUNNER: runner });
+  assert.doesNotMatch(r7.out, /cannot read workflow runs/, r7.out.slice(-400));
+  assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s7}.json`)), true, "a complete 3,000-run list is green");
+  // (3) Rule 41: floor guard and ci-gate red: the failed ci-gate run's id is recorded; with no ci-gate run the record is none.
+  reset();
+  const s3 = "a3e0".repeat(10); scrub(s3);
+  M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }, { ...ok, id: 777, workflow_id: 3, path: CG, conclusion: "failure" }];
+  M.prs = pr(430, s3);
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(fs.readFileSync(path.join(W(), `${s3}.fgred`), "utf8").trim(), "777");
+  // Rule 45 (PR332-r1, r2): a number written in any form but a canonical integer makes the answer unreadable. The
+  // watcher runs only on jq 1.7 or later, which keeps the source text (see the start-up test).
+  for (const [i, form] of ["100E1", "1.000", "4503599627370496.1", "4242.0"].entries()) {
+    reset();
+    const s = `a9e${i}`.repeat(10); scrub(s);
+    M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }, { ...ok, id: 4242, workflow_id: 3, path: CG, conclusion: "failure" }];
+    M.runsRewrite = (t) => t.replace('"id":4242', `"id":${form}`);
+    M.prs = pr(470 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /not a complete answer/, `${form}: ${r.out.slice(-400)}`);
+    assert.equal(fs.existsSync(path.join(W(), `${s}.fgred`)), false, `${form}: nothing recorded`);
+  }
+  // Rule 45 restated (PR332-r3): the test is the exact value, not the bytes. An id or total_count whose value is exactly
+  // the integer and whose jq 1.7 text is plain digits (1e0, 1.0e1) is that integer: recorded and read as such.
+  for (const [i, [form, want]] of [["4242e0", "4242"], ["424.2e1", "4242"], ["4242E+0", "4242"]].entries()) {
+    reset();
+    const s = `a9d${i}`.repeat(10); scrub(s);
+    M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }, { ...ok, id: 4242, workflow_id: 3, path: CG, conclusion: "failure" }];
+    M.runsRewrite = (t) => t.replace('"id":4242', `"id":${form}`);
+    M.prs = pr(490 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.readFileSync(path.join(W(), `${s}.fgred`), "utf8").trim(), want, `${form}: ${r.out.slice(-400)}`);
+  }
+  { reset();
+    const s = "a9d8".repeat(10); scrub(s);
+    M.runs = [{ ...ok }]; M.runsRewrite = (t) => t.replace('"total_count":1,', '"total_count":1e0,'); M.prs = pr(498, s);
+    await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), true, "total_count 1e0 is exactly 1: reviewed"); }
+  // ...and one whose value is an integer but whose jq text is not plain digits fails closed, as does a fraction.
+  for (const [i, form] of ["10E-1", "1e1"].entries()) {
+    reset();
+    const s = `a9c${i}`.repeat(10); scrub(s);
+    M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }, { ...ok, id: 4242, workflow_id: 3, path: CG, conclusion: "failure" }];
+    M.runsRewrite = (t) => t.replace('"id":4242', `"id":${form}`);
+    M.prs = pr(480 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /not a complete answer/, `${form}: ${r.out.slice(-400)}`);
+  }
+  // Rule 45: total_count 1.000 is not a canonical integer: the list is unreadable.
+  { reset();
+    const s = "a9f0".repeat(10); scrub(s);
+    M.runs = [{ ...ok }]; M.runsRewrite = (t) => t.replace('"total_count":1,', '"total_count":1.000,'); M.prs = pr(479, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /no consistent total_count/, r.out.slice(-400));
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, "not reviewed"); }
+  // Rule 47 (PR333-r1-1): a repeated member name is not a consistent answer, even when jq's last-value-wins reading of
+  // it would be a green one-run page. Two total_counts, two conclusions, a repeated name inside a nested object, invalid UTF-8 bytes (jq would read them as U+FFFD), and the forms jq's lenient parser accepts.
+  for (const [i, [label, rw]] of [
+    ["two total_counts and two conclusions", (t) => t.replace('"total_count":1,', '"total_count":2,"total_count":1,').replace('"conclusion":"success"', '"conclusion":"failure","conclusion":"success"')],
+    ["two conclusions", (t) => t.replace('"conclusion":"success"', '"conclusion":"failure","conclusion":"success"')],
+    ["a repeated name in a nested object", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":{"y":1,"y":2}')],
+    // PR333-r2-1: a repeated name whose values are containers with different leaves, or a scalar then a container.
+    ["a repeated object member with different leaves", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":{"a":1},"x":{"b":2}')],
+    ["a scalar then an object under one name", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":1,"x":{"y":2}')],
+    ["two empty objects under one name", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":{},"x":{}')],
+    ["a repeated top-level list", (t) => t.replace('"workflow_runs":', '"workflow_runs":[],"workflow_runs":')],
+    // PR333-r3-1: jq's parser is lenient, so jq never decides whether the bytes are JSON.
+    ["a leading-zero total_count", (t) => t.replace('"total_count":1,', '"total_count":01,')],
+    ["a NaN member", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":NaN')],
+    ["a nan member", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":nan')],
+    ["a lone surrogate escape", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":"\\ud800"')],
+    ["a byte-order mark", (t) => "\ufeff" + t],
+    ["a number beyond IEEE double", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":1e400')],
+    // PR333-r4-1: the same range applies to an integer literal, which Python would otherwise read as an exact int.
+    ["an integer literal beyond IEEE double", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":1' + "0".repeat(400))],
+    // Rule 48 (PR333-r5-1): just past the largest double, which a float conversion rounds back into range.
+    ["a decimal just past the largest double", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":1.7976931348623158e308')],
+    // Pre-review (a1-1a-i-A4) L2: the other rule 47 refusals, each at page level.
+    ["a raw control character in a string", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":"a\tb"')],
+    ["data after the value", (t) => t + " {}"],
+    ["an Infinity member", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":-Infinity')],
+    ["a noncharacter", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":"\\ufffe"')],
+    ["invalid UTF-8 in path", (t) => { const [a, b] = t.split(".github/workflows/"); return Buffer.concat([Buffer.from(a + ".github/workflows/"), Buffer.from([0xff]), Buffer.from(b)]); }],
+  ].entries()) {
+    reset();
+    const s = `ab${i.toString(16).padStart(2, "0")}`.repeat(10); scrub(s);   // two hex digits, so 40 characters
+    M.runs = [{ ...ok }]; M.runsRewrite = rw; M.prs = pr(470 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /not strict JSON \(rule 47\)/, `${label}: ${r.out.slice(-400)}`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `${label}: not reviewed`);
+  }
+  // floor guard red with no ci-gate run: reviewable, and the record is none
+  reset();
+  const s4 = "a4e0".repeat(10); scrub(s4);
+  M.runs = [{ ...ok, id: 501, workflow_id: 2, path: FG, conclusion: "failure" }];
+  M.prs = pr(431, s4);
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(fs.readFileSync(path.join(W(), `${s4}.fgred`), "utf8").trim(), "none");
+  assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s4}.json`)), true, "reviewed for Keep lines");
+  // and the jq source of ci_green carries no `//` default
+  const src = fs.readFileSync(WATCH, "utf8");
+  const cg = src.slice(src.indexOf("ci_green() {"), src.indexOf("\n}\n", src.indexOf("ci_green() {")))
+    .split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  assert.doesNotMatch(cg, /\/\/\s*\S/, "ci_green has no jq default (`//` alternative operator)");
+  assert.doesNotMatch(cg, /max_by\(\.created_at\)/, "order is by id");
+});
+
+test("AT22 (rule 48, PR333-r4-1 and r5-1): the strict-JSON validator decides the IEEE double range on each number's exact value", () => {
+  // The validator is run directly on single values. Both number forms, both signs, both edges: the largest double and
+  // the smallest subnormal are accepted exactly; anything past them, by however little, is refused.
+  const src = fs.readFileSync(WATCH, "utf8");
+  const py = src.slice(src.indexOf("STRICT_JSON_PY='") + "STRICT_JSON_PY='".length, src.indexOf("\n'\n", src.indexOf("STRICT_JSON_PY='")));
+  const MAX = "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368";
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sj48-")), "v.json");
+  const ok = (v) => { fs.writeFileSync(f, `{"x":${v}}`); try { execFileSync("python3", ["-I", "-c", py, f], { stdio: "ignore" }); return true; } catch { return false; } };
+  for (const v of ["0", "-0", "1", "0.5", "1.7976931348623157e308", "-1.7976931348623157e308", MAX, "-" + MAX, "5e-324", "1e308", "123456789012345678901234567890"])
+    assert.equal(ok(v), true, `accepted: ${v.slice(0, 40)}`);
+  for (const v of ["1.7976931348623158e308", "-1.7976931348623158e308", "1.79769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368000001e308",
+    (BigInt(MAX) + 1n).toString(), "-" + (BigInt(MAX) + 1n).toString(), "1" + "0".repeat(400), "1" + "0".repeat(5000), "1e400", "1e-400", "-1e-400", "2e-324", "4.9406564584124654e-324", "1e999999999"])
+    assert.equal(ok(v), false, `refused: ${v.slice(0, 40)}`);
+});
+test("AT22 (rule 47, PR333-r3-1): the watcher runs only with a working strict-JSON validator, probed before any request", async () => {
+  const realPy = execFileSync("sh", ["-c", "command -v python3"], { encoding: "utf8" }).trim();
+  // A python3 that accepts everything (lenient), one that refuses everything, and none at all each stop the tick; the
+  // probe also needs a repeated member name refused.
+  for (const [label, body, runs] of [["accepts everything", "cat >/dev/null 2>&1; exit 0", false], ["refuses everything", "exit 1", false],
+    ["missing", "exit 127", false], ["the real python3", null, true]]) {
+    reset();
+    const shim = fs.mkdtempSync(path.join(os.tmpdir(), "pyv-"));
+    try {
+      fs.writeFileSync(path.join(shim, "python3"), body === null ? `#!/bin/sh\nexec ${realPy} "$@"\n` : `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+      const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+      if (runs) {
+        assert.doesNotMatch(r.out, /no working strict-JSON validator/, r.out.slice(-300));
+        assert.ok(M.reqs.length > 0, `the real python3: the tick goes on to its requests: ${r.out.slice(-300)}`);
+      }
+      else {
+        assert.equal(r.code, 1, `${label}: ${r.out}`);
+        assert.match(r.out, /ERROR no working strict-JSON validator/, r.out);
+        assert.deepEqual(M.reqs, [], `${label}: no request of any kind`);
+      }
+    } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  }
+});
+test("AT22 (rule 45, PR332-r2-1, r4-1): the watcher runs only on a jq that keeps decimal values, probed before any request", async () => {
+  const realJq = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+  // The shim stands in for a jq that rounds (jq 1.6, or a 1.7 build without decimal support), whatever its version
+  // string says: only the probe's answer decides.
+  for (const [answer, runs] of [["4503599627370496", false], ["4.503599627370496e+15", false], ["", false], [null, true]]) {
+    reset();
+    const shim = fs.mkdtempSync(path.join(os.tmpdir(), "jqv-"));
+    try {
+      const fake = answer === null ? "" : `[ "$#" = 2 ] && [ "$1" = -r ] && [ "$2" = tostring ] && { cat >/dev/null; [ -n "${answer}" ] && echo "${answer}"; exit 0; }\n`;
+      fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\n[ "$1" = --version ] && { echo jq-1.7.1; exit 0; }\n${fake}exec ${realJq} "$@"\n`, { mode: 0o755 });
+      const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+      if (runs) { assert.doesNotMatch(r.out, /this jq rounds numbers/, r.out.slice(-300)); assert.ok(M.reqs.length > 0, `the real jq: the tick goes on to its requests: ${r.out.slice(-300)}`); }
+      else {
+        assert.equal(r.code, 1, `${answer || "no answer"}: ${r.out}`);
+        assert.match(r.out, /ERROR this jq rounds numbers/, r.out);
+        assert.deepEqual(M.reqs, [], `${answer || "no answer"}: no request of any kind`);
+      }
+    } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  }
 });
