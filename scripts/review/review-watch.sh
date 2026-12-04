@@ -256,8 +256,9 @@ redact() { sed -E 's/(sk-[A-Za-z0-9_*.-]{6})[A-Za-z0-9_*.-]*/\1[redacted]/g; s/(
 # "Argument list too long", the list came back empty, and no PR was reviewed (DEVOS-113).
 gh_all() {
   local path="$1" key="$2" page=1 n acc chunk
-  acc="$(mktemp "$TMP/all.XXXXXX")"; chunk="$(mktemp "$TMP/page.XXXXXX")"
-  printf '[]' > "$acc"
+  # Rule 34 (Codex PR324-r3-1): gh_all runs in a conditional context (`|| die`), where errexit is off, so every step's
+  # status is checked here explicitly, and the result's status is cat's, never the cleanup's.
+  acc="$(mktemp "$TMP/all.XXXXXX")" && chunk="$(mktemp "$TMP/page.XXXXXX")" && printf '[]' > "$acc" || return 1
   while :; do
     gh_api GET "${path}&per_page=100&page=${page}" > "$chunk" || { rm -f "$acc" "$chunk"; return 1; }
     if [[ -n "$key" ]]; then jq -c ".${key}" "$chunk" > "$chunk.k" && mv "$chunk.k" "$chunk" || { rm -f "$acc" "$chunk"; return 1; }; fi
@@ -265,11 +266,12 @@ gh_all() {
     # field) is missing, null or not an array is a failed read, never an empty list ([] + null is []).
     jq -e -s 'length == 1 and (.[0] | type == "array")' "$chunk" >/dev/null 2>&1 || { log "not a list: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
     jq -c -s '.[0] + .[1]' "$acc" "$chunk" > "$acc.n" && mv "$acc.n" "$acc" || { rm -f "$acc" "$chunk"; return 1; }
-    n="$(jq 'length' "$chunk")"
+    cap n jq 'length' "$chunk" && [[ "$n" =~ ^[0-9]+$ ]] || { rm -f "$acc" "$chunk"; return 1; }
     if (( n < 100 )) || (( page >= 30 )); then break; fi
     page=$((page + 1))
   done
-  cat "$acc"; rm -f "$acc" "$chunk"
+  local rc=0; cat "$acc" || rc=$?
+  rm -f "$acc" "$chunk"; return "$rc"
 }
 
 FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, never by workflow name
