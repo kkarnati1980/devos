@@ -1,6 +1,7 @@
 // DEVOS-284 follow-up (docs/modules/server-agent.md "teardown-log.sh"): the teardown-log server check against a fake
 // `docker` on PATH. AT-TL1 skipped without docker / container; AT-TL2 keeps only fixed-shape teardown lines, rebuilt;
-// AT-TL3 drops anything else (free text, secrets, bad ids) and counts it; AT-TL4 shows only the newest 15; AT-TL5 fails
+// AT-TL3 drops anything else (free text, secrets, bad ids) and counts it, and shows a code or reason that is not on the
+// exact list (or in the exact stopReason grammar) as `?`; AT-TL4 shows only the newest 15; AT-TL5 fails
 // when docker or jq fails, and a log over the byte cap is cut short, not failed.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -36,6 +37,8 @@ function run(lines, env = {}, { docker = true, jq = true, extra = null } = {}) {
 }
 
 const ts = "2026-12-04T12:44:01.123Z";
+// A distinct timestamp per record (the codes are an exact list now, so records are told apart by time).
+const tsN = (i) => new Date(Date.UTC(2026, 11, 4, 12, 0, 0) + i * 1000).toISOString();
 // A real `stopReason` output of 89 characters (stage, provider/kind, Linear call, http status and GraphQL slug).
 const LONG = "archive:linear/project:linear-project-complete:http-400-graphql-graphql-validation-failed";
 
@@ -81,12 +84,13 @@ test("AT-TL3: a line with free text, an extra-shaped field or a bad id is droppe
 });
 
 test("AT-TL4: only the newest lines are shown (bounded under the agent's 20-line comment)", () => {
-  const many = Array.from({ length: 40 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `http-${100 + (i % 500)}` }));
+  const many = Array.from({ length: 40 }, (_, i) => ({ ts: tsN(i), level: "info", msg: "teardown-purge-skipped", code: "purge-running" }));
   const r = run(many);
   assert.equal(r.code, 0);
   const out = r.out.trim().split("\n");
   assert.equal(out.length, 2 + 15);
-  assert.match(out[out.length - 1], /code=http-139$/);
+  assert.equal(out[2], `${tsN(25)} teardown-purge-skipped code=purge-running`);
+  assert.equal(out[out.length - 1], `${tsN(39)} teardown-purge-skipped code=purge-running`);
   assert.match(out[0], /40 line\(s\) kept/);
 });
 
@@ -105,11 +109,11 @@ test("AT-TL5: jq missing is a failure (1)", () => {
 });
 
 test("AT-TL5: a log over the byte cap is read cut short (exit 0, reported), not failed", () => {
-  const many = Array.from({ length: 3000 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `http-${100 + (i % 500)}` }));
+  const many = Array.from({ length: 3000 }, (_, i) => ({ ts: tsN(i), level: "info", msg: "teardown-purge-skipped", code: "purge-running" }));
   const r = run(many, { TEARDOWN_LOG_MAX_BYTES: "4096" });
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /read cut short: only the newest 4096 bytes/);
-  assert.match(r.out, /code=http-599\n?$/);
+  assert.ok(r.out.endsWith(`${tsN(2999)} teardown-purge-skipped code=purge-running\n`), r.out);
   const kept = Number(/: (\d+) line\(s\) kept/.exec(r.out)[1]);
   assert.ok(kept > 0 && kept < 3000, r.out);
 });
@@ -139,7 +143,7 @@ test("AT-TL3: a token-shaped or free-text value (no spaces, any prefix) is shown
 });
 
 test("AT-TL2/TL4: the newest api-started line and every valid line are kept, however many rejected records come after", () => {
-  const many = Array.from({ length: 2100 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `http-${100 + (i % 500)}` }));
+  const many = Array.from({ length: 2100 }, (_, i) => ({ ts: tsN(i), level: "info", msg: "teardown-purge-skipped", code: "purge-running" }));
   const r = run([{ ts, level: "info", msg: "api-started", teardownSweep: true, linearSync: false }, ...many]);
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /api-started: [^ ]+ teardownSweep=true linearSync=false/);
@@ -154,14 +158,97 @@ test("AT-TL4: 3,000 rejected records after a valid stop never hide it", () => {
   assert.match(r.out, /teardown-purge-stopped code=provider_error reason=archive:linear\/project/);
 });
 
-test("AT-TL2: every fixed code and msg in the teardown and Linear teardown sources is in the vocabulary (printed whole)", () => {
+// The same extraction the allow-list was built from (design note "exact allow-list"): every fixed code literal in the
+// teardown, approvals, Linear and provision sources, the TeardownErrorCode union, and the teardown msg literals.
+function sourceCodes() {
   const dir = join(root, "apps/api/src");
-  const src = readdirSync(dir).filter((f) => /^teardown.*\.ts$|^linear-sync-runtime\.ts$/.test(f)).map((f) => readFileSync(join(dir, f), "utf8")).join("\n");
-  const codes = [...new Set([...src.matchAll(/(?:code|off|msg): "([a-z0-9_:/.-]+)"/g)].map((m) => m[1]))];
-  assert.ok(codes.length > 20, `found ${codes.length}`);
-  for (let i = 0; i < codes.length; i += 15) {
-    const part = codes.slice(i, i + 15);
-    const r = run(part.map((c) => ({ ts, level: "warn", msg: "teardown-purge-stopped", code: c })));
-    for (const c of part) assert.ok(r.out.includes(` code=${c}\n`), `${c} not printed whole:\n${r.out}`);
+  const files = readdirSync(dir).filter((f) => /^(teardown.*|runtime|approvals|linear-.*|provision-.*)\.ts$/.test(f) && !/\.(spec|test)\.ts$/.test(f));
+  const src = files.map((f) => readFileSync(join(dir, f), "utf8")).join("\n");
+  const codes = new Set();
+  // Every quoted literal in a `code:` / `refused:` / `off:` value, ternary branches included (pre-review: `project-missing`).
+  for (const m of src.matchAll(/\b(?:code|refused|off): ([^,}\n]{1,200})/g)) {
+    for (const q of m[1].matchAll(/"([a-z][a-z0-9_-]{1,60})"/g)) codes.add(q[1]);
   }
+  for (const m of src.matchAll(/step\("([a-z][a-z0-9_-]{1,60})"/g)) codes.add(m[1]);
+  const td = readFileSync(join(root, "packages/teardown/src/teardown.ts"), "utf8");
+  for (const m of /TeardownErrorCode =([\s\S]*?);/.exec(td)[1].matchAll(/"([a-z_]+)"/g)) codes.add(m[1]);
+  const msgLits = new Set([...src.matchAll(/msg: (?:[a-z.]+ \? )?"(teardown-[a-z-]+|linear-teardown-off)"(?: : "(teardown-[a-z-]+)")?/g)].flatMap((m) => [m[1], m[2]]).filter(Boolean));
+  return { codes: [...codes], msgs: [...msgLits] };
+}
+
+test("AT-TL2: every fixed code and msg in the API sources is on the exact list (printed whole)", () => {
+  const { codes, msgs } = sourceCodes();
+  assert.ok(codes.length > 60 && msgs.length > 15, `found ${codes.length} codes, ${msgs.length} msgs`);
+  const recs = [...codes.map((c) => ({ msg: "teardown-purge-stopped", code: c })), ...msgs.map((m) => ({ msg: m }))];
+  for (let i = 0; i < recs.length; i += 15) {
+    const part = recs.slice(i, i + 15);
+    const r = run(part.map((x, k) => ({ ts: tsN(k), level: "warn", ...x })));
+    assert.match(r.out, /, 0 dropped/, r.out);
+    for (const [k, x] of part.entries()) {
+      const want = `${tsN(k)} ${x.msg}${x.code ? ` code=${x.code}` : ""}\n`;
+      assert.ok(r.out.includes(want), `${want.trim()} not printed whole:\n${r.out}`);
+    }
+  }
+});
+
+test("AT-TL3 (Codex PR336-r3): a value made of allowed words is not on the list, so it is shown as ?", () => {
+  const r = run([
+    { ts: tsN(0), level: "warn", msg: "teardown-purge-stopped", code: "secret-key-found-in-environment" },
+    { ts: tsN(1), level: "warn", msg: "teardown-purge-stopped", code: "provider_error", reason: "secret-key-found-in-environment" },
+    { ts: tsN(2), level: "warn", msg: "teardown-purge-stopped", code: "provider_error", reason: "delete:linear/project:secret-key-found" },
+    { ts: tsN(3), level: "warn", msg: "teardown-purge-stopped", code: "provider_error", reason: "delete:linear/secret-key:provider" },
+    { ts: tsN(4), level: "warn", msg: "teardown-purge-stopped", code: "provider_error", reason: "delete:linear/project:linear-project-trash:graphql-secret-key" },
+    { ts: tsN(5), level: "warn", msg: "teardown-purge-stopped", code: "provider_error-x" },
+    { ts: tsN(6), level: "warn", msg: "teardown-secret-key-found", code: "provider_error" },
+  ]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /6 line\(s\) kept, 1 dropped/);
+  assert.doesNotMatch(r.out, /secret|key-found|error-x/);
+  assert.match(r.out, new RegExp(`${tsN(0)} teardown-purge-stopped code=\\?\\n`));
+  for (const k of [1, 2, 3, 4]) assert.match(r.out, new RegExp(`${tsN(k)} teardown-purge-stopped code=provider_error reason=\\?\\n`));
+});
+
+test("AT-TL2: every reason form stopReason produces is printed whole", () => {
+  const ok = [
+    "lookup", "delete:github/repo", "archive:coolify/application:timeout", "delete:vault/secret:no-token",
+    "restore:coolify/inventory:project:network", "delete:github/repo:http-403", "delete:coolify/project:provider",
+    "lookup:linear/project:linear-project-lookup", "delete:linear/project:linear-project-trash:refused",
+    "lookup:linear/milestone:linear-leftover-scan:graphql-nocode", "archive:linear/project:linear-project-complete:http-502",
+    LONG, "restore:linear/project:linear-project-restart:http-429-graphql-ratelimited",
+  ];
+  const r = run(ok.map((reason, k) => ({ ts: tsN(k), level: "warn", msg: "teardown-purge-stopped", code: "provider_error", reason })));
+  assert.equal(r.code, 0, r.out);
+  for (const [k, reason] of ok.entries()) assert.ok(r.out.includes(`${tsN(k)} teardown-purge-stopped code=provider_error reason=${reason}\n`), `${reason}:\n${r.out}`);
+});
+
+test("AT-TL2: the reason grammar's stages, Linear calls and GraphQL codes match teardown-sweep.ts", () => {
+  const sweep = readFileSync(join(root, "apps/api/src/teardown-sweep.ts"), "utf8");
+  const script = readFileSync(CHECK, "utf8");
+  const arr = (name) => [...new RegExp(`(?:const|export const) ${name}(?::[^=]+)? = \\[([\\s\\S]*?)\\]`).exec(sweep)[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  const stages = arr("STOP_STAGES"), calls = arr("LINEAR_CALLS"), gql = arr("LINEAR_DETAIL_CODES");
+  assert.deepEqual(stages, ["lookup", "archive", "restore", "delete"]);
+  assert.ok(script.includes(`def where: "(${stages.join("|")})`), "stages differ");
+  assert.ok(script.includes(`def call: "(${calls.map((c) => c.replace(" ", "-")).join("|")})"`), "Linear calls differ");
+  const slugs = ["other", "nocode", ...gql.map((c) => c.toLowerCase().replace(/_/g, "-"))].sort();
+  const got = /def gql: "graphql-\(([^)]+)\)"/.exec(script)[1].split("|").sort();
+  assert.deepEqual(got, slugs);
+  assert.match(sweep, /failed \\\(\(network\|timeout\|http\|bad-response\|no-token\)\\\)/);
+  assert.ok(script.includes("(network|timeout|http|bad-response|no-token|provider|"), "retry codes differ");
+});
+
+test("AT-TL2 (Codex PR336-r3): a later record that only nests api-started never hides the real start record", () => {
+  const r = run([
+    { ts: tsN(0), level: "info", msg: "api-started", teardownSweep: true, linearSync: true },
+    { ts: tsN(1), level: "info", msg: "other", detail: { msg: "api-started" } },
+    `{"ts":"${tsN(2)}","msg":"other","note":"\\"msg\\":\\"api-started\\""}`,
+  ]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, new RegExp(`api-started: ${tsN(0)} teardownSweep=true linearSync=true`));
+});
+
+test("AT-TL3 (Codex PR336-r3): a valid start record with no teardown lines counts nothing as dropped", () => {
+  const r = run([{ ts, level: "info", msg: "api-started", teardownSweep: false, linearSync: true }]);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.out.split("\n")[0], "teardown log of the running API container: 0 line(s) kept, 0 dropped (unexpected shape)");
+  assert.match(r.out, /teardownSweep=false linearSync=true/);
 });
