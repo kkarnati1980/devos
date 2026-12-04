@@ -342,7 +342,7 @@ test("HB13 (rule 24 a; PR320-r3-1, r4-1) curl parses GitHub's headers: an earlie
     const h = `set -uo pipefail
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 log(){ :; }; GH_TIMEOUT=5; API="http://127.0.0.1:${s.address().port}"; : > "$TMP/auth"
-eval "$(sed -n '/^gh_api() {/,/^}/p; /^hb_gh_now() {/,/^}/p' scripts/review/review-watch.sh)"
+eval "$(sed -n '/^cap() {/,/^}/p; /^gh_api() {/,/^}/p; /^hb_gh_now() {/,/^}/p' scripts/review/review-watch.sh)"
 gh_api GET /x >/dev/null || { echo "fail-call"; exit 0; }
 if hb_gh_now; then echo "ok $HB_NOW"; else echo fail; fi
 `;
@@ -380,7 +380,7 @@ gh_api(){ case "$2" in
   *runs*page=1) jq -nc '{workflow_runs: [range(100) | {id: ., pad: ("y" * 2000)}]}';;
   *runs*page=2) jq -nc '{workflow_runs: [range(3) | {id: (. + 100)}]}';;
   esac; }
-eval "$(sed -n '/^gh_all() {/,/^}/p' scripts/review/review-watch.sh)"
+eval "$(sed -n '/^cap() {/,/^}/p; /^gh_all() {/,/^}/p' scripts/review/review-watch.sh)"
 p="$(gh_all "/repos/x/pulls?state=open" '')"
 r="$(gh_all "/repos/x/actions/runs?head_sha=abc" workflow_runs)"
 printf '%s %s %s\\n' "$(jq length <<<"$p")" "$(jq length <<<"$r")" "\${#p}"
@@ -408,7 +408,7 @@ const RULE20_HARNESS = (body) => `set -euo pipefail
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 log(){ echo "$*" >&2; }
 gh_api(){ printf '%s' '${body}'; }
-eval "$(sed -n '/^gh_all() {/,/^}/p' scripts/review/review-watch.sh)"
+eval "$(sed -n '/^cap() {/,/^}/p; /^gh_all() {/,/^}/p' scripts/review/review-watch.sh)"
 if out="$(gh_all "/repos/x/commits/abc/status?x=1" statuses)"; then echo "ok $out"; else echo "failed"; fi
 if out="$(gh_all "/repos/x/pulls?state=open" '')"; then echo "ok $out"; else echo "failed"; fi
 `;
@@ -785,7 +785,8 @@ test("AT22: a PASS with FLOOR-GUARD KEEP re-runs the failed ci-gate run once; a 
   const sha = "4c".repeat(20);
   M.runs = runs; M.failRerun = true;
   M.prs = [{ number: 117, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
-  const keep = mk("runner-keep.sh", "ok. FLOOR-GUARD KEEP test-script-changed apps/api/package.json:7 build step only");
+  // Codex PR324-r4-1: a Keep in the form the merge path honours (an inline marker counts, as in merge-gate B7).
+  const keep = mk("runner-keep.sh", "ok. FLOOR-GUARD KEEP fg-0123456789 apps/api/package.json:7 build step only");
   const r1 = await tick([], { REVIEW_RUNNER: keep });
   assert.equal(r1.code, 0, r1.out);
   assert.ok(M.statuses.some((x) => x.sha === sha && x.context === "codex-review" && x.state === "success"), r1.out);
@@ -1026,4 +1027,253 @@ test("AT17 (PR310-r1-2): a first --dry-run on a fresh, unseeded state dir create
       assert.equal(M.statuses.length, 0);
     } finally { fs.rmSync(t.d, { recursive: true, force: true }); }
   }
+});
+
+// ---- Part a1-1 (DEVOS-280): env-file trust in both modes (rule 26) and App-line validation (rules 1 and 28). ----
+const APP_KEY_PEM = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" });
+// A $DIR in App mode: a valid id and RSA key, a runner that marks that it ran, and per-tick work an App-mode tick must
+// not do (a green unreviewed head, a PR without a contract line, a pending publication and a pending retry).
+function appModeDir(envText) {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "rwa1-"));
+  const key = path.join(d, "github-app-424242.pem");
+  fs.writeFileSync(key, APP_KEY_PEM, { mode: 0o600 });
+  const text = envText ? envText(key) : `GITHUB_REVIEW_TOKEN=${TOKEN}\nGITHUB_APP_ID=424242\nGITHUB_APP_KEY=${key}\n`;
+  fs.writeFileSync(path.join(d, "github-review.env"), text, { mode: 0o600 });
+  fs.mkdirSync(path.join(d, "verdicts"));
+  const ran = path.join(d, "verdicts", "ran");
+  const runner = path.join(d, "runner.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\ntouch "${ran}"\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${d}/verdicts/$2.json"\n`, { mode: 0o755 });
+  M.green = true;
+  M.prs = [prObj(401, crypto.randomBytes(20).toString("hex")), prObj(402, crypto.randomBytes(20).toString("hex"), "no contract line here")];
+  const w = path.join(d, "watch"); fs.mkdirSync(w, { mode: 0o700 });
+  const c = crypto.randomBytes(20).toString("hex"), e = crypto.randomBytes(20).toString("hex");
+  fs.writeFileSync(path.join(w, `${c}.pr`), "399\n");
+  fs.writeFileSync(path.join(w, `${c}.msg`), `### Codex review PR399-r1 — **PASS**\n\n- **Commit:** \`${c}\`\n`);
+  fs.writeFileSync(path.join(w, `${c}.state`), "success Codex PASS (PR399-r1)\n");
+  fs.writeFileSync(path.join(w, `${e}.fails`), "1\n"); fs.writeFileSync(path.join(w, `${e}.retry_at`), "1\n");
+  return { d, key, ran, runner };
+}
+function assertAppNoWork(r, label, ran) {
+  assert.equal(r.code, 0, `${label}: ${r.out}`);
+  assert.ok(!fs.existsSync(ran), `${label}: the runner never ran`);
+  assert.equal(M.comments.length, 0, `${label}: no comment of any kind`);
+  assert.deepEqual(M.statuses.filter((x) => x.context !== "codex-review-watch"), [], `${label}: no status but the heartbeat`);
+  assert.deepEqual(M.reruns, [], `${label}: no ci-gate re-run`);
+  for (const b of beats()) assert.match(b.description, /^alive at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ, \d+ open PRs, App mode: no PR work \(not ready\)$/, `${label}: the heartbeat says so`);
+  const writes = M.reqs.filter((q) => !q.startsWith("GET ") && q !== `POST /repos/kkarnati1980/devos/statuses/${MAIN}`);
+  assert.deepEqual(writes, [], `${label}: no write but the heartbeat`);
+  assert.ok(!M.reqs.some((q) => /\/app\/|\/installation/.test(q)), `${label}: no App call`);
+  assert.ok(!r.out.includes(TOKEN), `${label}: the token is never printed`);
+  assert.doesNotMatch(r.out, /BEGIN RSA/);
+}
+
+test("AT23 (PR323-r3-1, rule 30): a token read that fails after printing the whole token stops the tick before any request", async () => {
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-tr-"));
+  try {
+    // Stands in for a read error that is reported only after the full value was emitted: the env-value `tr` copies
+    // its input and then exits 1. Every other `tr` call runs unchanged.
+    const real = execFileSync("sh", ["-c", "command -v tr"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "tr"), `#!/bin/sh\nif [ "$1" = "-d" ] && [ "$2" = '\\r\\n' ]; then ${real} "$@"; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /cannot read .*github-review\.env; no status posted this tick/);
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+    assert.ok(!r.out.includes(TOKEN));
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR323-r5-1, rule 32): no command substitution is tested inside [[ ]] or (( )); a failing uid read stops the tick", async () => {
+  const src = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  // a1-1a pre-review 2: any `$(` between `[[` and its `]]` (whatever brackets come between), inside `(( ))`, or as a case word.
+  const bad = src.filter((l) => /\[\[(?:(?!\]\]).)*\$\(/.test(l) || /\(\((?:(?!\)\)).)*\$\(/.test(l.replace(/\$\(\(/g, "")) || /\bcase\s+"?\$\(/.test(l));
+  assert.deepEqual(bad, [], "every proof value is captured by cap or a checked assignment first");
+  assert.ok(!/id -u\)/.test(src.join("\n")), "the uid is read once, by cap");
+  // cap never drops the caller's local (a1-1a pre-review 1): a failed capture leaves an outer variable untouched.
+  const h = `eval "$(sed -n '/^cap() {/,/^}/p' scripts/review/review-watch.sh)"
+v=OUTER; g() { local v=x; cap v false; printf '%s|' "$?" "$v"; cap v echo hi; printf '%s|' "$v"; }; g; printf '%s' "$v"`;
+  assert.equal(execFileSync("bash", ["-c", h], { cwd: ROOT, encoding: "utf8" }), "1||hi|OUTER");
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-id-"));
+  try {
+    // `id -u` prints the right uid and then exits 1: the tick must stop, never compare the printed value.
+    const real = execFileSync("sh", ["-c", "command -v id"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "id"), `#!/bin/sh\nif [ "$1" = "-u" ]; then ${real} -u; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /cannot read the watcher's uid; no status posted this tick/);
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR324-r2, rule 33): no proof by grep -q or by a command embedded in a larger string; a failing heartbeat date posts nothing", async () => {
+  const src = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  assert.deepEqual(src.filter((l) => /grep -[A-Za-z]*q/.test(l)).map((l) => l.trim()),
+    ['if grep -q "another review is running" "$TMP/run.safe"; then'], "the only grep -q holds a review back");
+  // An assignment whose value has text before a command substitution (log() aside) discards that command's status.
+  const emb = src.filter((l) => !/^\s*log\(\)/.test(l) && /\b[A-Za-z_][A-Za-z0-9_]*="(?:[^"$]|\$[A-Za-z_{])+\$\(/.test(l));
+  assert.deepEqual(emb, []);
+  reset(); clear();
+  const control = await tick([]);
+  assert.equal(control.code, 0, control.out);
+  assert.equal(beats().length, 1, "control: the heartbeat is due and posts");
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-date-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v date"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "date"), `#!/bin/sh\ncase "$*" in *"+%FT%TZ"*@*|*@*"+%FT%TZ"*) ${real} "$@"; exit 1;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.match(r.out, /heartbeat: cannot format GitHub's time; not posting/, r.out);
+    assert.equal(beats().length, 0, "no heartbeat from a failed date");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("AT23 (PR324-r3-1, rule 34): a page-length read that prints a short count and fails never ends the PR list early", async () => {
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-jq-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "length" ]; then case "$2" in */page.*) echo 50; exit 1;; esac; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.notEqual(r.code, 0, r.out);
+    assert.match(r.out, /cannot list PRs/, r.out);
+    assert.deepEqual(M.reqs.filter((q) => !q.startsWith("GET ")), [], "no write of any kind");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  const src = fs.readFileSync(WATCH, "utf8");
+  const body = src.slice(src.indexOf("gh_all() {"), src.indexOf("\n}\n", src.indexOf("gh_all() {")));
+  assert.match(body, /local rc=0; cat "\$acc" \|\| rc=\$\?\n  rm -f "\$acc" "\$chunk"; return "\$rc"/, "the result's status is cat's");
+});
+
+test("AT23 (PR324-r4, rule 34): a Keep is decided as the merge path decides it; a failed heartbeat body write posts nothing", async () => {
+  // (1) AT22 / GI-1b, decided as merge.mjs passVerdictText + floor-guard.mjs decide it: a marker without the fg- id
+  // form, or one after the Summary's first blank line, is not a Keep (no re-run); an own-line or an inline Keep
+  // after a CHANGE marker is (one re-run each).
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const mk = (name, summary) => {
+    const f = path.join(dir, name);
+    fs.writeFileSync(f, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary, findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+    return f;
+  };
+  const cases = [["FLOOR-GUARD KEEP test-script-changed apps/api/package.json:7 build step only", []],
+    ["ok.\n\nFLOOR-GUARD KEEP fg-0123456789 a.js:1 after the blank line", []],
+    ["ok.\nFLOOR-GUARD KEEP fg-0123456789 a.js:1 own line", [777]],
+    ["FLOOR-GUARD CHANGE scripts/floor-guard/floor-guard.mjs FLOOR-GUARD KEEP fg-0123456789 a b.ts:2 ok", [777]]];
+  for (const [i, [summary, want]] of cases.entries()) {
+    reset();
+    const sha = (6 * 16 + 0xc + i).toString(16).padStart(2, "0").repeat(20);
+    M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+      { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+    M.prs = [{ number: 130 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const r = await tick([], { REVIEW_RUNNER: mk(`runner-keepform-${i}.sh`, summary) });
+    assert.equal(r.code, 0, r.out);
+    assert.ok(M.statuses.some((x) => x.sha === sha && x.context === "codex-review" && x.state === "success"), r.out);
+    assert.deepEqual(M.reruns, want, `case ${i}: ${summary}`);
+  }
+  // (2) Rule 34: the heartbeat's request body is written by a jq that prints part of it and fails: nothing is posted.
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-hbjq-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\ncase "$*" in "-n --arg d "*codex-review-watch*) printf '{"state":'; exit 1;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.match(r.out, /heartbeat: cannot write the request; not posting/, r.out);
+    assert.equal(beats().length, 0, "no heartbeat from a failed body write");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  // (3) Source: every request body written for a POST is checked before the POST.
+  const src = fs.readFileSync(WATCH, "utf8");
+  for (const f of ["status.json", "comment.json", "heartbeat.json", "rerun.json"]) {
+    const line = src.split("\n").findIndex((l) => l.includes(`> "$TMP/${f}"`));
+    assert.ok(line >= 0, f);
+    const two = src.split("\n").slice(line, line + 2).join("\n");
+    assert.match(two, /\|\| \{ log .*return [01]; \}/, `${f}'s write is checked`);
+  }
+});
+
+test("AT23 (PR324-r4 sweep, rule 34): a verdict message that cannot be built publishes nothing, and the next tick rebuilds and publishes it once", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "7e".repeat(20);
+  M.green = true;
+  M.prs = [{ number: 140, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-vm.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-vm-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "-r" ] && [ "$2" = ".summary" ]; then printf 'fine'; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r1 = await tick([], { REVIEW_RUNNER: runner, PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r1.code, 0, r1.out);
+    assert.match(r1.out, /cannot read the stored summary/, r1.out);
+    assert.ok(!M.statuses.some((x) => x.sha === sha && x.state === "success"), "no PASS status from a message that was not built");
+    assert.ok(!fs.existsSync(path.join(dir, "watch", `${sha}.msg`)), "no partial message is left");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  const r2 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /stored verdict published/, r2.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length, 1);
+  assert.equal(M.comments.filter((c) => String(c.body ?? c).includes(sha)).length, 1, "one verdict comment");
+});
+
+test("AT23 (rule 35, PR324-r5-2): the watcher's Keep decision equals the merge path's own on a shared corpus", async () => {
+  const { passVerdictText } = await import("../release/merge.mjs");
+  const { applyDispositions } = await import("../floor-guard/floor-guard.mjs");
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  // Every Keep in the corpus names the one hit fg-0123456789 at a.js:1, so "the gate honours a Keep for this head"
+  // and "the summary holds a well-formed Keep line" are the same question for both sides.
+  const K = "FLOOR-GUARD KEEP fg-0123456789 a.js:1";
+  const corpus = [
+    `${K} own line`, `ok. ${K} inline`, `ok.\n${K} second line`, `ok.\n\n${K} after a blank line`,
+    `FLOOR-GUARD CHANGE scripts/floor-guard/floor-guard.mjs ${K} after a CHANGE`, `ok. \t ${K}`,
+    "FLOOR-GUARD KEEP fg-0123456789   FLOOR-GUARD CHANGE scripts/floor-guard/floor-guard.mjs",
+    "FLOOR-GUARD KEEP test-script-changed a.js:1 no fg id", "FLOOR-GUARD KEEP fg-0123456789 \t ",
+    `ok.\r\n${K} after CRLF`, `ok.\r\n\r\n${K} after a CRLF blank line`, "no marker at all"];
+  const hit = { id: "fg-0123456789", file: "a.js", line: 1 };
+  for (const [i, summary] of corpus.entries()) {
+    reset();
+    const sha = (i.toString(16).padStart(2, "0") + "f1e2d3").repeat(5);
+    M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+      { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+    M.prs = [{ number: 150 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const runner = path.join(dir, `runner-x-${i}.sh`);
+    fs.writeFileSync(runner, `#!/usr/bin/env bash\ncat > "${dir}/verdicts/$2.json" <<'JSON'\n${JSON.stringify({ verdict: "PASS", summary, findings: [] })}\nJSON\n`, { mode: 0o755 });
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(r.code, 0, r.out);
+    const watcher = M.reruns.length > 0;
+    const comments = M.comments.filter((c) => c.pr === 150 + i);
+    assert.equal(comments.length, 1, r.out);
+    const gh = { get: async (u) => (/page=1$/.test(u) ? comments : []) };
+    const text = await passVerdictText(gh, "kkarnati1980/devos", 150 + i, sha, `PR${150 + i}-r1`, "kkarnati1980");
+    assert.notEqual(text, null, `case ${i}: the merge path finds the watcher's PASS comment`);
+    const gate = applyDispositions({ exit: 1, sha, hits: [hit] }, { sha, source: "codex", text }).exit === 0;
+    assert.equal(watcher, gate, `case ${i} ${JSON.stringify(summary)}: watcher re-run ${watcher}, gate honours a Keep ${gate}`);
+  }
+});
+
+test("AT23 (rule 36, PR324-r5-1): a stored verdict whose message was not built is published by the drain after its PR moves on", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "8f".repeat(20), next = "9e".repeat(20);
+  M.green = true;
+  M.prs = [{ number: 170, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-drain.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-drain-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "-r" ] && [ "$2" = ".summary" ]; then printf 'fine'; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r1 = await tick([], { REVIEW_RUNNER: runner, PATH: `${shim}:${process.env.PATH}` });
+    assert.match(r1.out, /cannot read the stored summary/, r1.out);
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  // The PR moves to a new head (not green yet) before the next tick: only the drain can publish the first verdict.
+  M.green = false;
+  M.prs = [{ number: 170, draft: false, user: { login: "kkarnati1980" }, head: { sha: next, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const r2 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /publication completed \(no longer the PR head\)/, r2.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length, 1);
+  const c = M.comments.filter((x) => String(x.body).includes(sha));
+  assert.equal(c.length, 1);
+  assert.match(c[0].body, /\*\*Contract:\*\* `docs\/modules\/S4\.md`/, "the contract recorded at review time");
 });
