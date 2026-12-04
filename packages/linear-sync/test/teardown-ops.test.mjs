@@ -83,7 +83,7 @@ test("DEVOS-284: only when Linear refuses the archive (GraphQL error or success 
     await project.remove(row);
     assert.deepEqual(L.writes, [["archive", "lp1", true], ["trash", "lp1", true]], refusal.detail);
     assert.equal(await project.inspect(row), null, "a trashed project reads as removed (Linear reports it archived)");
-    assert.equal(db.log.filter((x) => x[0] === "tx").length, 2, "each write takes the project's lock");
+    assert.equal(db.log.filter((x) => x[0] === "tx").length, 1, "Codex PR328-r3: archive and trash share one lock transaction");
   }
   // A transient or HTTP failure of the archive never falls back to the trash.
   for (const [err, code] of [[new LinearError("network", "x"), "network"], [new LinearError("timeout", "x"), "timeout"], [new LinearError("http", "x", 403), "http"], [new LinearError("bad-response", "x"), "bad-response"]]) {
@@ -107,6 +107,17 @@ test("DEVOS-284: only when Linear refuses the archive (GraphQL error or success 
   const [pb] = linearTeardownOps(busy, B.api, PID, makeError);
   await assert.rejects(pb.remove(row), (e) => e.code === "timeout" && /lock/.test(e.message));
   assert.deepEqual(B.writes, []);
+  // Codex PR328-r3: the trash runs in the archive's lock transaction, after its own guard. If the lock is lost after
+  // the refusal, the trash is never sent and the stop is busy (retryable), naming the trash stage.
+  {
+    const db = fakeDb(); const L = fakeApi(db); let lost = false;
+    const tx0 = db.$transaction;
+    db.$transaction = (fn, opts) => tx0(async (tx) => fn({ ...tx, $queryRawUnsafe: async (sql, ...a) => { if (lost && sql === "SELECT 1") throw new Error("connection lost"); return tx.$queryRawUnsafe(sql, ...a); } }), opts);
+    L.api.archiveProject = async (id) => { L.writes.push(["archive", id, db.inTx]); lost = true; throw new LinearError("graphql", "x", undefined, undefined, "graphql-invalid-input", true); };
+    const [p] = linearTeardownOps(db, L.api, PID, makeError);
+    await assert.rejects(p.remove(row), (e) => e.code === "timeout" && /^linear project trash: /.test(e.message) && /lock/.test(e.message));
+    assert.deepEqual(L.writes, [["archive", "lp1", true]], "no trash once the lock is gone");
+  }
   // Both refused: the stop names the trash call and its fixed cause, never Linear's text.
   const db = fakeDb(); const L = fakeApi(db);
   L.api.archiveProject = async () => { throw new LinearError("graphql", "Linear says: <secret>", undefined, undefined, "graphql-forbidden", true); };

@@ -126,15 +126,24 @@ export function linearTeardownOps(db: PrismaLike, api: LinearTeardownApi, projec
     // the Linear project. Only when Linear explicitly refuses that archive (`success: false`, or GraphQL errors all
     // flagged userError with a code in REFUSAL_CODES; never a network, HTTP, lock or server fault) does it move the project to Linear's trash.
     async remove(item) {
+      // Codex PR328-r3: the archive and the trash run in ONE lock transaction, each right after its own guard, so no
+      // sync or other teardown can take the lock and change the project between the refusal and the trash. If the lock
+      // no longer has the write margin after the archive, the guard answers busy (retryable) and nothing is trashed; the
+      // re-run reads the project again and starts from the archive.
+      let stage = "project archive";
       try {
-        await withSyncLock(db, projectId, async (guard) => { await guard(); await api.archiveProject(item.externalId); });
-        return;
-      } catch (e) {
-        // Only `LinearError.refusal`, set by the one parser (client.ts `classifyGraphqlErrors`) or `success: false`,
-        // leads to the trash. An HTTP status, a rate limit, an unknown code or an unconfirmed write never does.
-        if (!(e instanceof LinearError && e.code === "graphql" && e.refusal)) throw toProviderError(e, makeError, "project archive");
-      }
-      await locked("project trash", () => api.trashProject(item.externalId));
+        await withSyncLock(db, projectId, async (guard) => {
+          await guard();
+          try { await api.archiveProject(item.externalId); return; } catch (e) {
+            // Only `LinearError.refusal`, set by the one parser (client.ts `classifyGraphqlErrors`) or `success: false`,
+            // leads to the trash. An HTTP status, a rate limit, an unknown code or an unconfirmed write never does.
+            if (!(e instanceof LinearError && e.code === "graphql" && e.refusal)) throw e;
+          }
+          stage = "project trash";
+          await guard();
+          await api.trashProject(item.externalId);
+        });
+      } catch (e) { throw toProviderError(e, makeError, stage); }
     },
   };
   const milestone: LinearResourceOps = {
