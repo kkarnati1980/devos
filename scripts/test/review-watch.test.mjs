@@ -17,7 +17,7 @@ const PR_SHA = "d".repeat(40);
 
 let srv, port, dir;
 let M;
-const reset = () => (M = { reqs: [], runDrop: null, runRewrite: null, statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, runsTotal: null, runsOnePage: false, runsRewrite: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
+const reset = () => (M = { reqs: [], runDrop: null, runRewrite: null, statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, runsTotal: null, runsOnePage: false, runsRewrite: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null, truncStatus: false });
 
 before(async () => {
   reset();
@@ -87,6 +87,8 @@ before(async () => {
         if (M.refuseStatus) return send(422, { message: "refused" });
         M.statuses.push({ sha: st[1], ...JSON.parse(body), created_at: new Date(now() * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") });
         if (M.hangStatusStored) return; // stored, but the answer never arrives (PR319-r1, r4)
+        // PR338-r4-1: stored and answered 201, but the body is cut short (curl exits 18).
+        if (M.truncStatus) { res.writeHead(201, { "content-type": "application/json", "content-length": "100", ...hdr() }); res.write("{}"); return void setTimeout(() => res.destroy(), 50); }
         if (M.failStatusStored) return send(502, {}); // stored, then a gateway error (PR319-r2, r5)
         return send(201, {});
       }
@@ -1123,6 +1125,24 @@ test("AT23 (Codex PR338-r3-1, rule 50, AT9): a POST GitHub accepted counts as do
   assert.equal(r2.code, 0, r2.out);
   assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review").length, 1, "the status is posted once");
   assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 1, "the comment is posted once");
+});
+
+test("AT23 (Codex PR338-r4-1, rule 50, AT9): a status POST answered 2xx whose body is cut short (curl exit 18) is done, never re-posted", async () => {
+  reset(); clear();
+  M.green = true; M.truncStatus = true;
+  const sha = "6f".repeat(20);
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  M.prs = [{ number: 144, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.msg`), "### Codex review PR144-r1 — **PASS**\n\n- **Commit:** `" + sha + "`\n");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), "success Codex PASS (PR144-r1)\n");
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /curl failed after GitHub answered 201 \(accepted, kept\)/, r.out);
+  assert.ok(fs.existsSync(path.join(dir, "watch", `${sha}.statused`)), "the accepted status is recorded");
+  M.truncStatus = false;
+  const r2 = await tick([]);
+  assert.equal(r2.code, 0, r2.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review").length, 1, "the status is posted once");
 });
 
 test("AT23 (Codex PR338-r3-2, rule 51): verdict_msg gives a record its final name only by a rename within the state dir", () => {

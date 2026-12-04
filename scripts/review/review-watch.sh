@@ -261,8 +261,18 @@ gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an erro
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
   : > "$TMP/resp.hdr.json" || { log "cannot reset the header file: $method $path"; return 1; }   # rule 34
   # Pre-review 1: the sentinel x must not hide curl's own exit (a cut-short 2xx body is exit 18), so it is kept.
-  out="$(curl "${args[@]}" "$API$path"; c=$?; printf x; exit "$c")" || { log "curl failed: $method $path"; return 1; }
+  local crc=0
+  out="$(curl "${args[@]}" "$API$path"; c=$?; printf x; exit "$c")" || crc=$?
   out="${out%x}"; code="${out%%$'\n'*}"
+  if (( crc != 0 )); then
+    # Rule 50 (Codex PR338-r4-1): a write GitHub answered 2xx was accepted even when curl then fails (exit 18, a body
+    # cut short; or a time limit hit while reading it), so it is never sent again. A GET, or any answer without a
+    # 2xx, is a failure.
+    [[ "$method" != GET && "$code" =~ ^2[0-9][0-9]$ ]] || { log "curl failed: $method $path"; return 1; }
+    log "curl failed after GitHub answered $code (accepted, kept): $method $path"
+    rm -f -- "$TMP/resp.hdr.json"   # an incomplete exchange gives no time to trust
+    return 0
+  fi
   [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; return 1; }
   # Codex PR338-r2-1: the headers are stored only after GitHub's answer is known to be 2xx, and a failed store never
   # turns that answer into a failure (a POST GitHub accepted would be sent again next tick, e.g. a second verdict
