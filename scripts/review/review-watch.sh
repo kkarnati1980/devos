@@ -7,7 +7,8 @@
 #   compared case-insensitively, as GitHub does.
 # a1-1a-i (DEVOS-280, part a1 of DEVOS-276, rules 32-36): hardening only, no App-mode code. Every value used as proof
 #   is taken by cap with its status checked; every function called under ||, && or if checks each read and write itself;
-#   the FLOOR-GUARD KEEP decision is the merge path's own (cross-checked by a test); the drain reaches every stored verdict.
+#   ci-gate alone decides a FLOOR-GUARD KEEP (rule 40 a: the watcher only starts its re-run); the drain reaches every
+#   stored verdict; a proof is a complete read (rule 40 b).
 # v1.7.0 (DEVOS-282, part a0 of DEVOS-276, GI-3c, rules 11, 15-17): tick hardening. Before anything is made,
 #   chmodded, opened or locked, the temp base and the state dir must be places no other uid can rearrange; a missing
 #   state dir is made with mkdir and then checked like an existing one. A non-regular lock is moved aside (never
@@ -449,8 +450,8 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
 
 # Rule 39 (Codex PR326-r4-3, "one finish step"): every path that publishes a verdict ends here, so none can skip the
 # ci-gate re-run: the head loop's retry and stored-verdict branches, review_one, and the drain. rerun_cigate is a
-# no-op unless the SHA was reviewed with only floor-guard/ci-gate red, its verdict is a PASS and a Keep names one of
-# its reported hits; it is also called for a SHA already published whose re-run is still pending (head loop, drain).
+# no-op unless the SHA was reviewed with only floor-guard/ci-gate red, its verdict is a PASS and its Summary has
+# FLOOR-GUARD KEEP text (rule 40 a); it is also called for a SHA already published whose re-run is still pending (head loop, drain).
 finish() {  # pr sha -> 0 when publication is complete (the re-run then follows); 1 = publication retried later
   publish "$1" "$2" || return 1
   rerun_cigate "$2"
