@@ -2206,7 +2206,16 @@ test("AT23 (rule 49 a, PR335-r1-1): a verdict goes only to the PR recorded for i
   const r4 = await tick([]);
   assert.match(r4.out, /PR #405 8d8d8d8: cannot read the PR its verdict belongs to; retry next tick/, r4.out);
   assert.equal(M.comments.filter((c) => String(c.body).includes(s4)).length, 0, r4.out);
-  for (const s of [s1, s2, s3, s4]) for (const f of fs.readdirSync(W())) if (f.startsWith(`${s}.`)) fs.rmSync(path.join(W(), f), { recursive: true, force: true });
+  // (5) The drain reads the record the same way: a PR number of 0401 (not a positive integer in canonical form) publishes nowhere.
+  reset(); M.green = true;
+  const s5 = "9f".repeat(20);
+  fs.writeFileSync(path.join(W(), `${s5}.pr`), "0401\n");
+  fs.writeFileSync(path.join(dir, "verdicts", `${s5}.json`), JSON.stringify({ verdict: "PASS", summary: "manual", findings: [] }));
+  M.prs = [];
+  const r5 = await tick([]);
+  assert.match(r5.out, /9f9f9f9: cannot read its PR number; retry next tick/, r5.out);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(s5)).length, 0, r5.out);
+  for (const s of [s1, s2, s3, s4, s5]) for (const f of fs.readdirSync(W())) if (f.startsWith(`${s}.`)) fs.rmSync(path.join(W(), f), { recursive: true, force: true });
 });
 
 test("AT23 (rule 49 b, PR335-r1-2): a status record that is not one complete line the watcher writes publishes nothing", async () => {

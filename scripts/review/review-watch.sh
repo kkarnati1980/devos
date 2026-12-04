@@ -843,6 +843,7 @@ for i in $(seq 0 $((count - 1))); do
   # head (two PRs on one commit, or a new PR on a SHA whose first PR closed before publication), this PR publishes
   # nothing and leaves the SHA untried, so the recorded PR's own turn in this loop, or the drain, publishes it there.
   # An unreadable record publishes nowhere this tick.
+  own=1   # pre-push review L1: set on every pass, so a verdict stored mid-tick never meets an unset or stale value
   if [[ -s "$STATE/$sha.msg" || -s "$VDIR/$sha.json" ]]; then
     set +e; rec_pr "$sha"; own=$?; set -e
     if [[ $own -eq 2 ]]; then tried[$sha]=1; log "PR #$pr ${sha:0:7}: cannot read the PR its verdict belongs to; retry next tick"; continue; fi
@@ -1039,8 +1040,10 @@ for f in "$STATE"/*.pr; do
   # publishing) is finished here even after its PR moved on or closed; rerun_cigate returns at once otherwise.
   if published "$sha"; then [[ $DRY -eq 1 ]] || rerun_cigate "$sha"; continue; fi
   [[ -s "$STATE/$sha.msg" || -s "$VDIR/$sha.json" ]] || continue
-  pr=""; cap pr cat -- "$f" || { log "${sha:0:7}: cannot read its PR number; retry next tick"; continue; }
-  [[ "$pr" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: pending publication has no PR number; skipped"; continue; }
+  # Rule 49 (a) (pre-push review L2): the drain reads the record as the head loop does; only a positive integer counts.
+  set +e; rec_pr "$sha"; own=$?; set -e
+  [[ $own -eq 0 ]] || { log "${sha:0:7}: cannot read its PR number; retry next tick"; continue; }
+  pr="$REC_PR"
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
   if [[ ! -s "$STATE/$sha.msg" ]]; then
     # Codex PR330-r2-2 (rule 40 b, as the head loop does): a record that exists is read, or the publication is deferred;
