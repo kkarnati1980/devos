@@ -414,11 +414,14 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
 rerun_cigate() {  # sha
   local sha="$1" id
   [[ -s "$STATE/$sha.fgred" && ! -e "$STATE/$sha.cigate-rerun" && -s "$VDIR/$sha.json" ]] || return 0
-  [[ "$(jq -r .verdict "$VDIR/$sha.json")" == "PASS" ]] || return 0
-  # A here-string, not a pipe: grep -q exiting early must not fail a pipefail pipeline (pre-review L2).
-  grep -q 'FLOOR-GUARD KEEP ' <<<"$(jq -r .summary "$VDIR/$sha.json")" || return 0
-  id="$(cat "$STATE/$sha.fgred")"
-  [[ "$id" =~ ^[0-9]{1,20}$ ]] || { log "${sha:0:7}: no ci-gate run to re-run"; [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun"; return 0; }
+  local v; cap v jq -r .verdict "$VDIR/$sha.json" && [[ "$v" == "PASS" ]] || return 0   # rule 32
+  # Rule 33 (Codex PR324-r2-1): the summary is read by cap (jq's status checked) and matched by bash itself, so no
+  # command whose status could be lost (grep -q, a pipe) decides that a Keep exists.
+  local summ; cap summ jq -r .summary "$VDIR/$sha.json" || return 0
+  [[ "$summ" == *'FLOOR-GUARD KEEP '* ]] || return 0
+  # Rule 34 (PR324-r4 sweep): the run id is read by cap; an unreadable marker is retried next tick, never taken as "none".
+  cap id cat -- "$STATE/$sha.fgred" || { log "${sha:0:7}: cannot read the ci-gate run id; retry next tick"; return 0; }
+  [[ "$id" =~ ^[0-9]{1,20}$ ]] || { log "${sha:0:7}: no ci-gate run to re-run"; [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun" || log "${sha:0:7}: cannot mark the re-run done"; return 0; }
   # Pre-review L1: a run that is no longer failed (re-run by hand and green, say) is never POSTed again; a run still in
   # progress is read again each tick and decided only once it has finished (rule 41 below).
   # a1-1a-i-B1 (DEVOS-280; the rerun_cigate half of rules 41, 43, 45 and 47): the single-run answer is a proof only
@@ -457,12 +460,14 @@ rerun_cigate() {  # sha
 }
 
 set_status() {  # sha state description
-  jq -n --arg s "$2" --arg d "${3:0:140}" '{state: $s, context: "codex-review", description: $d}' > "$TMP/status.json"
+  # Rule 34 (Codex PR324-r4-2 sweep): called under `if` and `|| true`, so the body write is checked before the POST.
+  jq -n --arg s "$2" --arg d "${3:0:140}" '{state: $s, context: "codex-review", description: $d}' > "$TMP/status.json" \
+    || { log "cannot write the status request"; return 1; }
   gh_api POST "/repos/$REPO/statuses/$1" "$TMP/status.json" >/dev/null
 }
 
 comment() {  # pr markdown-file
-  jq -Rs '{body: .}' "$2" > "$TMP/comment.json"
+  jq -Rs '{body: .}' "$2" > "$TMP/comment.json" || { log "cannot write the comment request"; return 1; }   # rule 34
   gh_api POST "/repos/$REPO/issues/$1/comments" "$TMP/comment.json" >/dev/null
 }
 
@@ -479,7 +484,8 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
   # Only a comment by the watcher's own account counts (REVIEW_BOT_LOGIN, default the repo owner whose token posts),
   # so another user's copy of the first line can never stand in for the verdict.
   local pr="$1" sha="$2" head cs
-  head="$(head -n1 "$STATE/$sha.msg")"
+  # Rule 34 (PR324-r4 sweep): the first line is read by cap; an unreadable or empty one cannot prove anything (2).
+  cap head head -n1 -- "$STATE/$sha.msg" && [[ -n "$head" ]] || return 2
   cs="$(gh_all "/repos/$REPO/issues/$pr/comments?per_page=100" '')" || return 2
   # Codex PR52-r5: gh_all stops at 30 pages; a list that reached the cap may be truncated, so it proves nothing.
   (( $(jq 'length' <<<"$cs") < 3000 )) || return 2
@@ -545,7 +551,11 @@ for i in $(seq 0 $((count - 1))); do
   pr="$(jq -r ".[$i].number" <<<"$prs")"
   sha="$(jq -r ".[$i].head.sha" <<<"$prs")"
   draft="$(jq -r ".[$i].draft" <<<"$prs")"
-  contract="$(jq -r ".[$i].body // \"\"" <<<"$prs" | sed -n 's/^[[:space:]]*Review-Contract:[[:space:]]*\(docs\/[A-Za-z0-9._/-]*\.md\)[[:space:]]*$/\1/p' | head -n1)"
+  # Rule 32: the body is read by cap, so a jq failure stops here instead of reading as "no line".
+  cap prbody jq -r ".[$i].body // \"\"" <<<"$prs" || die "cannot read PR #$pr's body"
+  # Rule 30 (pre-review a1-1a-i-B M1): the first match is taken by sed's own q, from a here-string, so no pipeline stage
+  # can die of SIGPIPE on a long body (a writer whose reader already exited stopped the whole tick under errexit).
+  contract="$(sed -n '/^[[:space:]]*Review-Contract:[[:space:]]*\(docs\/[A-Za-z0-9._/-]*\.md\)[[:space:]]*$/{s//\1/p;q;}' <<<"$prbody")"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { log "PR #$pr: bad head sha"; continue; }
   # DEVOS-115: never review, publish or drain for a PR from a fork or an author not on REVIEW_AUTHORS.
   if ! jq -c ".[$i]" <<<"$prs" | trusted_pr; then
