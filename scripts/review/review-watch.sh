@@ -488,7 +488,7 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
   cap head head -n1 -- "$STATE/$sha.msg" && [[ -n "$head" ]] || return 2
   cs="$(gh_all "/repos/$REPO/issues/$pr/comments?per_page=100" '')" || return 2
   # Codex PR52-r5: gh_all stops at 30 pages; a list that reached the cap may be truncated, so it proves nothing.
-  (( $(jq 'length' <<<"$cs") < 3000 )) || return 2
+  local nc; cap nc jq 'length' <<<"$cs" && [[ "$nc" =~ ^[0-9]+$ ]] && (( nc < 3000 )) || return 2   # rule 32
   jq -e --arg h "$head" --arg c "- **Commit:** \`$sha\`" --arg bot "${REVIEW_BOT_LOGIN:-kkarnati1980}" \
     'any(.[]; ((.user.login // "") == $bot) and ((.body // "") | startswith($h) and contains($c)))' <<<"$cs" >/dev/null && return 0
   return 1
@@ -520,22 +520,35 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
   return 1
 }
 
-verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from the stored verdict
-  local sha="$1" label="$2" contract="$3" v
-  v="$(jq -r .verdict "$VDIR/$sha.json")"
+verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from the stored verdict; non-zero = nothing written
+  # Rules 33 and 34 (PR324-r4 sweep): every value is taken by cap before use (none embedded in printf's arguments),
+  # each write is checked, and the message is built in the tick dir. <sha>.state is moved into place first and
+  # <sha>.msg last, so a partial run leaves no message: the next tick rebuilds both from the stored verdict.
+  local sha="$1" label="$2" contract="$3" v summ nf out sout vsnap
+  out="$TMP/msg.$sha"; sout="$TMP/state.$sha"; vsnap="$TMP/verdict.$sha"
+  # The stored verdict is read once, into a copy in the tick dir; every value of the message and the status comes
+  # from that one copy.
+  cat -- "$VDIR/$sha.json" > "$vsnap" || { log "${sha:0:7}: cannot read the stored verdict"; return 1; }
+  cap v jq -r .verdict "$vsnap" || { log "${sha:0:7}: cannot read the stored verdict"; return 1; }
+  cap summ jq -r .summary "$vsnap" || { log "${sha:0:7}: cannot read the stored summary"; return 1; }
+  cap nf jq '.findings | length' "$vsnap" && [[ "$nf" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: cannot count the findings"; return 1; }
   {
-    printf '### Codex review %s — **%s**\n\n' "$label" "$v"
-    printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$(jq -r .summary "$VDIR/$sha.json")"
-    if [[ "$(jq '.findings | length' "$VDIR/$sha.json")" -gt 0 ]]; then
-      printf '| Severity | File:line | Evidence | Consequence |\n|---|---|---|---|\n'
-      jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$VDIR/$sha.json"
-      printf '\n'
-    fi
-    printf 'Merge gate (D1): green CI **and** a PASS on this exact SHA. Verdict stored on the server as `verdicts/%s.json`.\n' "$sha"
-  } | redact > "$STATE/$sha.msg"
-  if [[ "$v" == "PASS" ]]; then echo "success Codex PASS ($label)" > "$STATE/$sha.state"
-  else echo "failure Codex CHANGES_REQUESTED ($label)" > "$STATE/$sha.state"; fi
+    printf '### Codex review %s — **%s**\n\n' "$label" "$v" \
+      && printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$summ" \
+      && if (( nf > 0 )); then
+           printf '| Severity | File:line | Evidence | Consequence |\n|---|---|---|---|\n' \
+             && jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$vsnap" \
+             && printf '\n'
+         fi \
+      && printf 'Merge gate (D1): green CI **and** a PASS on this exact SHA. Verdict stored on the server as `verdicts/%s.json`.\n' "$sha"
+  } > "$out" || { log "${sha:0:7}: cannot build the verdict message"; return 1; }
+  if [[ "$v" == "PASS" ]]; then printf 'success Codex PASS (%s)\n' "$label" > "$sout"
+  else printf 'failure Codex CHANGES_REQUESTED (%s)\n' "$label" > "$sout"; fi || { log "${sha:0:7}: cannot write the status to publish"; return 1; }
+  redact < "$out" > "$out.safe" || { log "${sha:0:7}: cannot redact the verdict message"; return 1; }
+  mv -fT -- "$sout" "$STATE/$sha.state" && mv -fT -- "$out.safe" "$STATE/$sha.msg" \
+    || { log "${sha:0:7}: cannot store the verdict message"; return 1; }
 }
+
 
 waiting=0           # PRs whose CI is not green yet (heartbeat)
 unreadable=0        # PRs whose workflow runs could not be read (heartbeat)
@@ -582,7 +595,7 @@ for i in $(seq 0 $((count - 1))); do
     if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; continue; fi
     label="$(cat "$STATE/$sha.label" 2>/dev/null || echo "PR${pr}-manual")"
     echo "$pr" > "$STATE/$sha.pr"   # recorded before publishing, so the drain can finish it later
-    verdict_msg "$sha" "$label" "${contract:-unknown}"
+    verdict_msg "$sha" "$label" "${contract:-unknown}" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
     publish "$pr" "$sha" && log "PR #$pr ${sha:0:7}: stored verdict published"
     continue
   fi
@@ -626,8 +639,13 @@ done
 
 review_one() {  # pr sha contract
   local pr="$1" sha="$2" contract="$3" round=1 label rc f
+  local fp
   for f in "$STATE"/*.pr; do
-    if [[ -f "$f" && "$(cat "$f")" == "$pr" ]]; then round=$((round + 1)); fi
+    [[ -f "$f" ]] || continue
+    # Rule 32 (a1-1a pre-review 3): an unreadable round file never undercounts the round (a reused label); the PR is
+    # skipped this tick and tried again on the next one.
+    cap fp cat -- "$f" || { log "PR #$pr: cannot read ${f##*/}; no review this tick"; return 0; }
+    [[ "$fp" == "$pr" ]] && round=$((round + 1))
   done
   label="PR${pr}-r${round}"
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD review as $label against $contract"; return 0; fi
@@ -669,7 +687,7 @@ review_one() {  # pr sha contract
   echo "$pr" > "$STATE/$sha.pr"
   echo "$label" > "$STATE/$sha.label"
   if (( ok )); then
-    verdict_msg "$sha" "$label" "$contract"
+    verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: verdict stored; publication retried next tick"; return 0; }
     log "PR #$pr ${sha:0:7}: $(jq -r .verdict "$VDIR/$sha.json")"
   else
     {
@@ -750,7 +768,7 @@ hb_gh_now() {  # -> HB_NOW = epoch seconds from the Date header of GitHub's last
   HB_NOW="$(date -u -d "$d" +%s 2>/dev/null)" && [[ "$HB_NOW" =~ ^[1-9][0-9]{8,10}$ ]] || return 1
   # Codex PR320-r2-1: a parsed time counts only when it formats back to exactly the text read (a wrong weekday, a
   # 31 Feb or a 24:00 parses, but does not round-trip). The same rule is applied to created_at in hb_newest.
-  [[ "$(LC_ALL=C date -u -d "@$HB_NOW" '+%a, %d %b %Y %H:%M:%S GMT')" == "$d" ]]
+  local back; LC_ALL=C cap back date -u -d "@$HB_NOW" '+%a, %d %b %Y %H:%M:%S GMT' && [[ "$back" == "$d" ]]   # rule 32
 }
 hb_newest() {  # -> HB_LAST = created_at (epoch) of main's newest codex-review-watch status, or "none"; HB_NOW; 3 = failed read
   local got=""
@@ -781,7 +799,7 @@ hb_newest() {  # -> HB_LAST = created_at (epoch) of main's newest codex-review-w
   if [[ "$got" == none ]]; then HB_LAST=none; return 0; fi
   [[ "$got" =~ $HB_ISO_RE ]] || return 3
   HB_LAST="$(date -u -d "$got" +%s 2>/dev/null)" && [[ "$HB_LAST" =~ ^[1-9][0-9]{8,10}$ ]] || return 3
-  [[ "$(date -u -d "@$HB_LAST" +%Y-%m-%dT%H:%M:%SZ)" == "$got" ]] || return 3   # PR320-r2-1: it must round-trip
+  local back; cap back date -u -d "@$HB_LAST" +%Y-%m-%dT%H:%M:%SZ && [[ "$back" == "$got" ]] || return 3   # PR320-r2-1: it must round-trip; rule 32
 }
 heartbeat() {
   local every="${HEARTBEAT_SECONDS:-3600}" d prc=0
@@ -793,7 +811,10 @@ heartbeat() {
   if [[ "$HB_LAST" != none ]] && (( HB_NOW - HB_LAST < every )); then return 0; fi
   # Codex PR321-r2-1: the published time is GitHub's (HB_NOW, from the same read), never the local clock, so a
   # stepped local clock cannot make a fresh heartbeat claim to be old or from the future.
-  d="alive at $(date -u -d "@$HB_NOW" +%FT%TZ), $count open PRs, $waiting waiting for green CI"
+  # Rule 33 (Codex PR324-r2-2): the time is taken by cap, never embedded in a larger string, so a date that prints a
+  # good-looking time and then fails posts nothing.
+  local ts; cap ts date -u -d "@$HB_NOW" +%FT%TZ && [[ "$ts" =~ $HB_ISO_RE ]] || { log "heartbeat: cannot format GitHub's time; not posting"; return 1; }
+  d="alive at $ts, $count open PRs, $waiting waiting for green CI"
   (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
   [[ "$d" =~ $HB_DESC_RE ]] || { log "heartbeat: description has an unexpected shape; not posting"; return 1; }
   jq -n --arg d "$d" '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
