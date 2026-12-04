@@ -436,7 +436,11 @@ test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDe
   for (const projects of [{ nodes: [noArch] }, { nodes: [noDesc] }, { nodes: [{ ...good, archivedAt: 0 }] }, { nodes: [{ ...good, archivedAt: "" }] },
     { nodes: [{ ...good, archivedAt: true }] }, { nodes: [{ ...good, description: 5 }] }, { nodes: null }, {}, null,
     // Codex PR329-r1: a malformed node anywhere is bad-response, never "gone".
-    { nodes: [{ id: null, description: null, archivedAt: null }] }, { nodes: [good, { id: 7 }] }, { nodes: [null] }, { nodes: [[good]] }, { nodes: [{ ...good, id: "" }] }]) {
+    { nodes: [{ id: null, description: null, archivedAt: null }] }, { nodes: [good, { id: 7 }] }, { nodes: [null] }, { nodes: [[good]] }, { nodes: [{ ...good, id: "" }] },
+    // Codex PR329-r2: every node is fully checked; the id twice, or another id, is contradictory.
+    { nodes: [good, noArch] }, { nodes: [good, { ...good, archivedAt: 0 }] }, { nodes: [good, noDesc] },
+    { nodes: [good, { ...good, archivedAt: "2026-12-04T00:00:00Z" }] }, { nodes: [good, good] },
+    { nodes: [{ ...good, id: "lp2" }] }, { nodes: [{ ...good, id: "lp2" }, good] }, { nodes: [noArch, good] }]) {
     const fetchImpl = async (_u, init) => {
       const q = JSON.parse(init.body).query; sentStrict.push(/projectDelete/.test(q) ? "trash" : /projectArchive/.test(q) ? "archive" : "lookup");
       if (/projects\(/.test(q)) return new Response(JSON.stringify({ data: { projects } }), { status: 200 });

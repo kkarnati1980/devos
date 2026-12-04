@@ -209,15 +209,22 @@ export function graphqlApi(client: LinearClient): LinearApi & LinearTeardownApi 
       // (null or a non-empty string), both present. Anything else is an unconfirmed answer (bad-response).
       const nodes = (d as { projects?: { nodes?: unknown } } | null)?.projects?.nodes;
       if (!Array.isArray(nodes)) throw new LinearError("bad-response", "Linear answered the project lookup without a project list");
-      // Codex PR329-r1: every node is checked before any is used, so a malformed node is never read as "gone".
-      if (!nodes.every((x) => !!x && typeof x === "object" && !Array.isArray(x) && typeof (x as { id?: unknown }).id === "string" && (x as { id: string }).id.length > 0)) {
-        throw new LinearError("bad-response", "Linear answered the project lookup with a malformed project");
+      // Codex PR329-r1/r2: every node is fully checked (id, description, archivedAt) before any is used, so a
+      // malformed node is never read as "gone" and never hidden behind a good one. The filter is by id, so the answer
+      // must hold zero nodes (gone) or exactly one node with this id; another id, or the id twice, is contradictory.
+      const valid = (x: unknown): x is { id: string; description: string | null; archivedAt: string | null } => {
+        if (!x || typeof x !== "object" || Array.isArray(x)) return false;
+        const n = x as Record<string, unknown>;
+        return typeof n.id === "string" && n.id.length > 0
+          && "description" in n && (n.description === null || typeof n.description === "string")
+          && "archivedAt" in n && (n.archivedAt === null || (typeof n.archivedAt === "string" && n.archivedAt.length > 0));
+      };
+      if (!nodes.every(valid)) throw new LinearError("bad-response", "Linear answered the project lookup with a malformed project");
+      if (nodes.length > 1 || nodes.some((x) => x.id !== id)) {
+        throw new LinearError("bad-response", "Linear answered the project lookup with a contradictory project list");
       }
-      const p = nodes.find((x) => (x as { id: string }).id === id) as Record<string, unknown> | undefined;
+      const p = nodes[0];
       if (!p) return null;
-      const okDesc = "description" in p && (p.description === null || typeof p.description === "string");
-      const okArch = "archivedAt" in p && (p.archivedAt === null || (typeof p.archivedAt === "string" && p.archivedAt.length > 0));
-      if (!okDesc || !okArch) throw new LinearError("bad-response", "Linear answered the project lookup with a malformed project");
       return { id, description: p.description as string | null, archivedAt: p.archivedAt as string | null };
     },
     async projectStatusId(type) {
