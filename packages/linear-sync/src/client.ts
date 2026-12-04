@@ -22,23 +22,58 @@ export function graphqlDetail(code: unknown): string {
   return /^[a-z0-9]+(-[a-z0-9]+){0,4}$/.test(slug) && slug.length <= 32 ? `graphql-${slug}` : "graphql-other";
 }
 
+/** One GraphQL error as DevOS reads it: only a string code and a strict boolean flag survive. */
+interface GraphqlErrorEntry { code?: string; userError: boolean; /** a code was present but not a string */ oddCode?: true }
+
 /**
- * DEVOS-284 (Codex PR325-r3/r4): true when any entry of a GraphQL `errors` value is Linear's rate limit. One rule for
- * both the HTTP 2xx and the non-2xx answer: `errors` must be an array and the code must be exactly the string
- * `RATELIMITED` (no coercion, so an array or object code never matches).
+ * DEVOS-284 part b (design note after Codex PR325-r1..r4, docs/modules/M2.6.md decision 2): the ONE typed parser of a
+ * GraphQL `errors` value. Every decision about Linear's errors (rate limit, detail slug, refusal) is derived from its
+ * output, so no caller reads raw values and nothing is coerced: a code that is not a string is dropped, a flag that is
+ * not exactly `true` is false, and a non-array `errors` gives null.
  */
-export function hasRateLimit(errors: unknown): boolean {
-  return Array.isArray(errors) && errors.some((x) => {
+export function readGraphqlErrors(errors: unknown): GraphqlErrorEntry[] | null {
+  if (!Array.isArray(errors)) return null;
+  return errors.map((x): GraphqlErrorEntry => {
     const ext = x && typeof x === "object" ? (x as { extensions?: unknown }).extensions : undefined;
-    return !!ext && typeof ext === "object" && (ext as { code?: unknown }).code === "RATELIMITED";
+    const e = ext && typeof ext === "object" ? (ext as { code?: unknown; userError?: unknown }) : {};
+    const odd = e.code !== undefined && e.code !== null && typeof e.code !== "string";
+    return { ...(typeof e.code === "string" ? { code: e.code } : {}), userError: e.userError === true, ...(odd ? { oddCode: true as const } : {}) };
   });
+}
+
+/**
+ * DEVOS-284: the GraphQL error codes that mean Linear refused the request itself (with `userError: true`). Closed list:
+ * a code not here is never a refusal. `INVALID_INPUT` is Linear's code for a request it will not carry out.
+ */
+export const REFUSAL_CODES: ReadonlySet<string> = new Set(["INVALID_INPUT"]);
+
+/** What the parser's entries mean: a rate limit anywhere, the first entry's slug, and an explicit refusal. */
+export function classifyGraphqlErrors(list: GraphqlErrorEntry[]): { rateLimited: boolean; detail: string; refusal: boolean } {
+  const rateLimited = list.some((x) => x.code === "RATELIMITED");
+  return {
+    rateLimited,
+    detail: list[0]?.oddCode ? "graphql-other" : graphqlDetail(list[0]?.code),
+    // Allow-list: non-empty, not rate limited, and every entry flagged userError with a code from REFUSAL_CODES.
+    refusal: list.length > 0 && !rateLimited && list.every((x) => x.userError && x.code !== undefined && REFUSAL_CODES.has(x.code)),
+  };
+}
+
+/** DEVOS-284 (Codex PR325-r3/r4): true when any entry of a GraphQL `errors` value is Linear's rate limit. */
+export function hasRateLimit(errors: unknown): boolean {
+  const list = readGraphqlErrors(errors);
+  return list !== null && classifyGraphqlErrors(list).rateLimited;
 }
 
 export class LinearError extends Error {
   constructor(public readonly code: "network" | "timeout" | "http" | "graphql" | "rate-limited" | "bad-response" | "no-key", message: string,
               public readonly status?: number, public readonly retryAfterMs?: number,
               /** DEVOS-284: for a `graphql` error, the fixed-form slug from `graphqlDetail` or `refused`. */
-              public readonly detail?: string) {
+              public readonly detail?: string,
+              /**
+               * DEVOS-284 part b: true only when Linear refused the call itself: `success: false`, or a GraphQL answer
+               * (HTTP 2xx) that `classifyGraphqlErrors` reads as a refusal. Always false for any other error.
+               */
+              public readonly refusal = false) {
     super(message);
     this.name = "LinearError";
   }
@@ -174,13 +209,8 @@ export class LinearClient {
       let limited = false;
       let detail: string | undefined;
       try {
-        const errors = ((await res.json()) as { errors?: unknown } | null)?.errors;
-        limited = hasRateLimit(errors);
-        if (Array.isArray(errors) && errors.length) {
-          const first: unknown = errors[0];
-          const ext = first && typeof first === "object" ? (first as { extensions?: unknown }).extensions : undefined;
-          detail = graphqlDetail(ext && typeof ext === "object" ? (ext as { code?: unknown }).code : undefined);
-        }
+        const list = readGraphqlErrors(((await res.json()) as { errors?: unknown } | null)?.errors);
+        if (list?.length) { const c = classifyGraphqlErrors(list); limited = c.rateLimited; detail = c.detail; }
       } catch { /* not JSON */ }
       const status = limited ? 429 : res.status;
       const retryMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 60_000) : undefined;   // bounded
@@ -199,12 +229,13 @@ export class LinearClient {
     if (!body || typeof body !== "object") throw new LinearError("bad-response", "Linear answered with invalid JSON");
     // DEVOS-284 pre-review: `errors` is read only as an array (as `hasRateLimit` does); any other shape is a bad answer.
     if (body.errors !== undefined && body.errors !== null && !Array.isArray(body.errors)) throw new LinearError("bad-response", "Linear answered with a malformed error list");
-    if (body.errors?.length) {
-      const code = body.errors[0]?.extensions?.code;
-      // Codex PR325-r3 (high): a rate limit anywhere in the list makes the whole answer rate limited (transient).
-      if (hasRateLimit(body.errors)) throw new LinearError("http", "Linear rate limited the request", 429);
+    const list = readGraphqlErrors(body.errors);
+    if (list?.length) {
+      const c = classifyGraphqlErrors(list);
+      if (c.rateLimited) throw new LinearError("http", "Linear rate limited the request", 429);
       // Error text from Linear is data: keep it short and never echo variables (they may hold descriptions).
-      throw new LinearError("graphql", `Linear GraphQL error${typeof code === "string" && code ? ` (${code.slice(0, 40)})` : ""}`, undefined, undefined, graphqlDetail(code));
+      const code = list[0]?.code;
+      throw new LinearError("graphql", `Linear GraphQL error${code ? ` (${code.slice(0, 40)})` : ""}`, undefined, undefined, c.detail, c.refusal);
     }
     if (body.data === undefined) throw new LinearError("bad-response", "Linear answered without data");
     return body.data;

@@ -1,6 +1,6 @@
 // M2.6-b2b2 (DEVOS-247, AT7, docs/modules/M2.6.md "M2.6-b2b2 decisions"): the Linear side of M2.5's teardown.
 // Archive marks the project's Linear project completed, Restore marks it started again, and Purge archives it in
-// Linear (never deletes it); the purge then marks its `resource` rows deleted (G2 evidence). Every Linear write runs
+// Linear, or moves it to Linear's trash only when Linear explicitly refuses the archive (DEVOS-284 part b); the purge then marks its `resource` rows deleted (G2 evidence). Every Linear write runs
 // under the same per-project advisory lock as the sync (`devos:linear-sync`), so a sync that is mid-run never
 // interleaves with it. Shaped as `@devos/provision` ResourceOps / LeftoverScanner (structurally; no dependency).
 import { LINEAR_KEY_NOT_SET, LinearError } from "./client.js";
@@ -124,7 +124,20 @@ export function linearTeardownOps(db: PrismaLike, api: LinearTeardownApi, projec
     },
     archive: (item) => setStatus("project complete", item.externalId, "completed"),
     unarchive: (item) => setStatus("project restart", item.externalId, "started"),
-    remove: (item) => locked("project archive", () => api.archiveProject(item.externalId)),
+    // DEVOS-284 (KK decision, 4 Dec 2026, recorded in docs/modules/M2.6.md "DEVOS-284 decisions"): the purge archives
+    // the Linear project. Only when Linear explicitly refuses that archive (`success: false`, or GraphQL errors all
+    // flagged userError with a code in REFUSAL_CODES; never a network, HTTP, lock or server fault) does it move the project to Linear's trash.
+    async remove(item) {
+      try {
+        await withSyncLock(db, projectId, async (guard) => { await guard(); await api.archiveProject(item.externalId); });
+        return;
+      } catch (e) {
+        // Only `LinearError.refusal`, set by the one parser (client.ts `classifyGraphqlErrors`) or `success: false`,
+        // leads to the trash. An HTTP status, a rate limit, an unknown code or an unconfirmed write never does.
+        if (!(e instanceof LinearError && e.code === "graphql" && e.refusal)) throw toProviderError(e, makeError, "project archive");
+      }
+      await locked("project trash", () => api.trashProject(item.externalId));
+    },
   };
   const milestone: LinearResourceOps = {
     provider: "linear",
