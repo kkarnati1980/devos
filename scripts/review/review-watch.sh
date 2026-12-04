@@ -203,9 +203,14 @@ ENVS="$TMP/env"
 ( umask 077; cat -- "$ENVF" > "$ENVS" ) 2>/dev/null || die "cannot read $ENVF; no status posted this tick"
 # Codex PR323-r1-1: the first match is taken by sed's own `q`, never by `| head -n1`, so no stage of the pipeline can be
 # killed by SIGPIPE (set -e + pipefail) on a file with many repeated lines; duplicates are then rejected by app_config_ok.
-( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n '/^GITHUB_REVIEW_TOKEN=/{s/^GITHUB_REVIEW_TOKEN=//p;q;}' "$ENVS" | tr -d '\r\n')" > "$TMP/auth" )
 envval() { sed -n "/^$1=/{s/^$1=//p;q;}" "$ENVS" | tr -d '\r\n'; }   # read by name; never sourced, never printed
-APP_ID="$(envval GITHUB_APP_ID)"; APP_KEY="$(envval GITHUB_APP_KEY)"; APP_INST="$(envval GITHUB_APP_INSTALLATION_ID)"
+# Codex PR323-r3-1 (rule 30): every value is read by a plain assignment whose own status is checked (pipefail), never
+# inside an argument of another command, so a failed read stops the tick and can never reach the auth header.
+GH_TOKEN_VAL="$(envval GITHUB_REVIEW_TOKEN)" || die "cannot read $ENVF; no status posted this tick"
+( umask 077; printf 'Authorization: Bearer %s\n' "$GH_TOKEN_VAL" > "$TMP/auth" ) || die "cannot write the request header; no status posted this tick"
+unset GH_TOKEN_VAL
+APP_ID="$(envval GITHUB_APP_ID)" && APP_KEY="$(envval GITHUB_APP_KEY)" && APP_INST="$(envval GITHUB_APP_INSTALLATION_ID)" \
+  || die "cannot read the App settings in $ENVF; no status posted this tick"
 # Rule 1: App mode is on when the env file has ANY GITHUB_APP_* line, set or empty. grep: 0 = found, 1 = none;
 # anything else is a read error and stops the tick (never "no App lines"). a1 pre-review L3: the name may appear anywhere
 # on the line (leading blanks, `export `, a BOM, a comment), so a mistyped App line fails closed (App mode, not ready:
@@ -434,7 +439,10 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
   # (RS256), and that signature must verify with the key's own public half, so an empty, malformed, EC, Ed25519 or
   # RSA-PSS-only key is "not ready". The files live in the tick's private dir; no output is ever printed.
   local kp; kp="$(mktemp -d "$TMP/keyprobe.XXXXXX")" || { APP_WHY="cannot test the App key"; return 1; }
-  printf 'devos-rs256-probe\n' > "$kp/m"
+  # Codex PR323-r3-2 (rule 30): the probe message is written and then compared byte for byte, so a failed or short
+  # write can never let OpenSSL sign and verify an empty or truncated message.
+  { printf 'devos-rs256-probe\n' > "$kp/m" && [[ "$(cat -- "$kp/m"; printf x)" == $'devos-rs256-probe\nx' ]]; } 2>/dev/null \
+    || { rm -rf -- "$kp"; APP_WHY="cannot test the App key"; return 1; }
   if ! { timeout 10 openssl dgst -sha256 -sign "$APP_KEY" -sigopt rsa_padding_mode:pkcs1 -out "$kp/s" "$kp/m" \
          && timeout 10 openssl pkey -in "$APP_KEY" -pubout -out "$kp/p" \
          && timeout 10 openssl dgst -sha256 -verify "$kp/p" -sigopt rsa_padding_mode:pkcs1 -signature "$kp/s" "$kp/m"; } \

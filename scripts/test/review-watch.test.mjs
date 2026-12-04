@@ -1221,3 +1221,19 @@ test("AT23 (a1-1, rule 26; PR322-r2-2, r3-1): an env file that is a symlink, not
     assert.equal(M.statuses.filter((x) => x.context === "codex-review").at(-1).description, "Codex PASS (PR405-r1)");
   } finally { fs.rmSync(d, { recursive: true, force: true }); fs.rmSync(other, { recursive: true, force: true }); }
 });
+
+test("AT23 (PR323-r3-1, rule 30): a token read that fails after printing the whole token stops the tick before any request", async () => {
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-tr-"));
+  try {
+    // Stands in for a read error that is reported only after the full value was emitted: the env-value `tr` copies
+    // its input and then exits 1. Every other `tr` call runs unchanged.
+    const real = execFileSync("sh", ["-c", "command -v tr"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "tr"), `#!/bin/sh\nif [ "$1" = "-d" ] && [ "$2" = '\\r\\n' ]; then ${real} "$@"; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /cannot read .*github-review\.env; no status posted this tick/);
+    assert.deepEqual(M.reqs, [], "no request of any kind");
+    assert.ok(!r.out.includes(TOKEN));
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+});
