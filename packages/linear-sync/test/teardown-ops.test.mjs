@@ -352,7 +352,16 @@ test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDe
   // A refusal-shaped answer on an HTTP 4xx is an HTTP error (no trash), with the slug for the log.
   await assert.rejects(errsOf([ue], 400).archiveProject("lp1"), (e) => e.code === "http" && e.status === 400 && e.refusal === false && e.detail === "graphql-invalid-input");
   // The parser itself: only a string code and a strict true flag survive; a non-array is null.
-  assert.deepEqual(readGraphqlErrors([{ extensions: { code: ["X"], userError: 1 } }, "s", { extensions: { code: "A", userError: true } }]), [{ userError: false, oddCode: true }, { userError: false }, { code: "A", userError: true }]);
+  assert.deepEqual(readGraphqlErrors([{ message: "m", extensions: { code: ["X"], userError: 1 } }, "s", { message: "m", extensions: { code: "A", userError: true } }]), [{ userError: false, oddCode: true }, { userError: false }, { code: "A", userError: true }]);
+  // Codex PR328-r1 (high): an entry that is not a well-formed GraphQL error never keeps userError, so never refuses.
+  for (const bad of [{ extensions: { code: "INVALID_INPUT", userError: true } }, { message: "", extensions: { code: "INVALID_INPUT", userError: true } },
+    { message: 1, extensions: { code: "INVALID_INPUT", userError: true } }, { message: ["x"], extensions: { code: "INVALID_INPUT", userError: true } },
+    Object.assign([], { message: "x", extensions: { code: "INVALID_INPUT", userError: true } }),
+    { message: "x", extensions: Object.assign([], { code: "INVALID_INPUT", userError: true }) }]) {
+    assert.equal(readGraphqlErrors([bad])[0].userError, false, JSON.stringify(bad));
+    await assert.rejects(errsOf([bad]).archiveProject("lp1"), (e) => e.code === "graphql" && e.refusal === false, JSON.stringify(bad));
+    await assert.rejects(errsOf([ue, bad]).archiveProject("lp1"), (e) => e.refusal === false, "mixed with a valid refusal");
+  }
   assert.equal(readGraphqlErrors({ length: 1 }), null);
   assert.deepEqual(classifyGraphqlErrors([]), { rateLimited: false, detail: "graphql-nocode", refusal: false });
   // Pre-review (part b): errors next to a confirmed write are a partial answer, never a refusal.

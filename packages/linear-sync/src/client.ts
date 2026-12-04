@@ -47,15 +47,20 @@ interface GraphqlErrorEntry { code?: string; userError: boolean; /** a code was 
  * DEVOS-284 part b (design note after Codex PR325-r1..r4, docs/modules/M2.6.md decision 2): the ONE typed parser of a
  * GraphQL `errors` value. Every decision about Linear's errors (rate limit, detail slug, refusal) is derived from its
  * output, so no caller reads raw values and nothing is coerced: a code that is not a string is dropped, a flag that is
- * not exactly `true` is false, and a non-array `errors` gives null.
+ * not exactly `true` is false (and false on any entry that is not a well-formed GraphQL error), and a non-array `errors`
+ * gives null.
  */
 export function readGraphqlErrors(errors: unknown): GraphqlErrorEntry[] | null {
   if (!Array.isArray(errors)) return null;
+  const isPlain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
   return errors.map((x): GraphqlErrorEntry => {
-    const ext = x && typeof x === "object" ? (x as { extensions?: unknown }).extensions : undefined;
-    const e = ext && typeof ext === "object" ? (ext as { code?: unknown; userError?: unknown }) : {};
+    const ext = isPlain(x) ? x.extensions : undefined;
+    const e: { code?: unknown; userError?: unknown } = isPlain(ext) ? ext : {};
     const odd = e.code !== undefined && e.code !== null && typeof e.code !== "string";
-    return { ...(typeof e.code === "string" ? { code: e.code } : {}), userError: e.userError === true, ...(odd ? { oddCode: true as const } : {}) };
+    // Codex PR328-r1 (high): only a well-formed GraphQL error (a plain object with a non-empty string `message` and a
+    // plain-object `extensions`) can carry the userError flag, so a malformed entry is never part of a refusal.
+    const wellFormed = isPlain(x) && typeof x.message === "string" && x.message.length > 0 && isPlain(ext);
+    return { ...(typeof e.code === "string" ? { code: e.code } : {}), userError: wellFormed && e.userError === true, ...(odd ? { oddCode: true as const } : {}) };
   });
 }
 
