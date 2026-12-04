@@ -562,7 +562,9 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
     # write; an unreadable, partial or malformed record posts nothing and the publication stays pending.
     local line
     if ! rec_line line "$STATE/$sha.state" || [[ ! "$line" =~ ^(success|failure|error)\ (Codex\ .+)$ ]]; then
-      log "PR #$pr ${sha:0:7}: cannot read a whole status record; status deferred to the next tick (remove ${sha}.msg and ${sha}.state to rebuild them from the stored verdict)"; return 1
+      local hint="rewrite ${sha}.state as '<success|failure|error> Codex <description>'"
+      [[ -s "$VDIR/$sha.json" ]] && hint="remove ${sha}.msg and ${sha}.state to rebuild them from the stored verdict"
+      log "PR #$pr ${sha:0:7}: cannot read a whole status record; status deferred to the next tick ($hint)"; return 1
     fi
     st="${BASH_REMATCH[1]}"; desc="${BASH_REMATCH[2]}"
     if set_status "$sha" "$st" "$desc"; then touch "$STATE/$sha.statused"; else log "PR #$pr ${sha:0:7}: status failed; will retry"; fi
@@ -701,7 +703,8 @@ for i in $(seq 0 $((count - 1))); do
   # A missing, malformed or future value (clock stepped back) is replaced by this tick's time.
   if [[ ! "$since" =~ ^[0-9]{1,12}$ ]] || (( since > tick_now )); then
     since="$tick_now"
-    [[ $DRY -eq 1 ]] || echo "$since" > "$STATE/$sha.green"
+    # Pre-review 2 L1: a green-since time that cannot be recorded never stops the tick; the head stays a candidate.
+    [[ $DRY -eq 1 ]] || echo "$since" > "$STATE/$sha.green" || log "PR #$pr ${sha:0:7}: cannot record its green-since time"
   fi
   cands+=("$since $pr $sha $contract")
 done
