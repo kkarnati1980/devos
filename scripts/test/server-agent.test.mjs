@@ -519,7 +519,7 @@ test("M2.4-d4b: DEVOS_GITHUB_OWNER and DEVOS_COOLIFY_SERVER_UUID are upserted ru
 
 test("v1.10.0 (DEVOS-258): the GIT_SHA upsert sets DEVOS_LINEAR_SYNC=off (mirror off after the G2 run) and DEVOS_LINEAR_SYNC_PROJECTS=devos-g2-run, runtime, replacing stored values", async () => {
   resetMock(); freshState({ deploy: true });
-  M.envs.push({ key: "DEVOS_LINEAR_SYNC", value: "", is_preview: false, is_buildtime: false, is_runtime: true });
+  M.envs.push({ key: "DEVOS_LINEAR_SYNC", value: "listed:devos-g2-run", is_preview: false, is_buildtime: false, is_runtime: true });
   M.envs.push({ key: "DEVOS_LINEAR_SYNC_PROJECTS", value: "other-project", is_preview: false, is_buildtime: false, is_runtime: true });
   const sha = commit({ ...baseFiles(), "x19a": "1" }, "mirror a");
   M.main = sha; green(sha); pass(sha);
@@ -580,7 +580,7 @@ for (const [name, from, to] of [["a sync value other than listed/off", "MIRROR_S
   ["the widening value on (a blank list would mean every project)", "MIRROR_SYNC='off'", "MIRROR_SYNC='on'"],
   ["a comma list of projects", "MIRROR_PROJECTS='devos-g2-run'", "MIRROR_PROJECTS='devos-g2-run,other'"],
   ["an empty project list", "MIRROR_PROJECTS='devos-g2-run'", "MIRROR_PROJECTS=''"]]) {
-  test(`v1.9.0 (DEVOS-269): ${name} upserts nothing and starts no deploy`, async () => {
+  test(`v1.10.0 (DEVOS-258): ${name} upserts nothing and starts no deploy`, async () => {
     resetMock(); freshState({ deploy: true });
     const src = fs.readFileSync(AGENT, "utf8");
     assert.ok(src.includes(from), "constant present");
