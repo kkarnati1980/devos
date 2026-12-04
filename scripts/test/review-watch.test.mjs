@@ -1734,3 +1734,64 @@ test("AT23 (rule 41 sweep): an incomplete PR, comment list or stored verdict is 
   assert.doesNotMatch(ac.replace(/^\s*#.*$/gm, ""), /\/\/ ""/);
   assert.match(ac, /\(\.body \| type\) == "string" and has\("user"\)[\s\S]*\|\| return 2/);
 });
+
+test("AT22/AT23 (rule 41, PR330-r4): an unfinished ci-gate run is no conclusion; created_at and stored findings must be in their documented form", async () => {
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  const fg = { id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" };
+  const cg = { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" };
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const runner = path.join(dir, "runner-330g.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:1 fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  // (1) PR330-r4-1: the ci-gate run reads in_progress at the attempt we know: not marked done; when it then reads
+  // completed failure at that same attempt, it is re-run once.
+  reset();
+  const sha = "d2e3f4a5".repeat(5);
+  M.runs = [fg, cg];
+  M.runState = { 777: ["in_progress", null] };
+  M.prs = [{ number: 280, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const r1 = await tick([], { REVIEW_RUNNER: runner });
+  assert.match(r1.out, /ci-gate run 777 is 'in_progress null' \(not finished\); read again next tick/, r1.out);
+  assert.equal(fs.existsSync(path.join(W(), `${sha}.cigate-rerun`)), false, "an unfinished run is never marked done");
+  assert.deepEqual(M.reruns, []);
+  M.runState = { 777: ["completed", "failure"] };
+  const r2 = await tick([], { REVIEW_RUNNER: runner });
+  assert.deepEqual(M.reruns, [777], r2.out);
+  // (2) PR330-r4-2: a run whose created_at is not ISO 8601 UTC (it would sort after a real time) makes the list unreadable.
+  const forms = [{ created_at: "z" }, { created_at: "2026-11-14 00:00:00" }, { created_at: "2026-11-14T00:00:00.000Z" },
+    { created_at: "2026-11-14T00:00:00Z\n" }, { workflow_id: 2.5 }, { workflow_id: 0 }, { path: ".github/workflows/ci.yml\u0001" }];
+  for (const [i, bad] of forms.entries()) {
+    reset();
+    const s2 = (0xe0 + i).toString(16).repeat(20);
+    M.runs = [{ id: 601, workflow_id: 9, path: ".github/workflows/ci.yml", created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+      { id: 602, workflow_id: 9, path: ".github/workflows/ci.yml", created_at: "2026-11-14T00:00:01Z", status: "completed", conclusion: "success", ...bad }];
+    M.prs = [{ number: 281 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha: s2, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /the workflow-run list is not a complete answer/, `${JSON.stringify(bad)}: ${r.out}`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s2}.json`)), false, `${JSON.stringify(bad)}: not reviewed`);
+  }
+  // (3) PR330-r4-3: a stored verdict outside the runner's schema is never published; the valid one is, once.
+  const good = { severity: "low", file: "a.js", line: 3, evidence: "e", consequence: "c" };
+  const bads = [{ verdict: "PASS", summary: "ok", findings: [{ ...good, line: null }] },
+    { verdict: "PASS", summary: "ok", findings: [{ ...good, line: 1.5 }] },
+    { verdict: "PASS", summary: "ok", findings: [{ ...good, severity: "critical" }] },
+    { verdict: "PASS", summary: "ok", findings: [{ ...good, file: " " }] },
+    { verdict: "PASS", summary: "ok", findings: [{ ...good, line: -1 }] },
+    { verdict: "PASS", summary: "ok", findings: [{ ...good, evidence: "" }] },
+    { verdict: "PASS", summary: "ok", findings: [{ ...good, consequence: "\t" }] },
+    { verdict: "PASS", summary: "  ", findings: [] },
+    { verdict: "PASS", summary: "ok", findings: [{ ...good, severity: "medium" }] },
+    { verdict: "CHANGES_REQUESTED", summary: "ok", findings: [good] }];
+  for (const [i, v] of bads.entries()) {
+    reset(); M.green = true;
+    const s3 = (0xa0 + i).toString(16).repeat(20);
+    fs.writeFileSync(path.join(dir, "verdicts", `${s3}.json`), JSON.stringify(v));
+    M.prs = [{ number: 290 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha: s3, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const r = await tick([]);
+    assert.match(r.out, /the stored verdict is not complete; not published/, `case ${i}: ${r.out}`);
+    assert.equal(M.comments.length, 0, `case ${i}`);
+    assert.equal(M.statuses.filter((x) => x.context === "codex-review").length, 0, `case ${i}`);
+    fs.writeFileSync(path.join(dir, "verdicts", `${s3}.json`), JSON.stringify({ verdict: "PASS", summary: "ok", findings: [good] }));
+    const r2 = await tick([]);
+    assert.equal(M.comments.filter((c) => String(c.body).includes(s3)).length, 1, `case ${i}: ${r2.out}`);
+  }
+});

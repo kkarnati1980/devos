@@ -248,6 +248,8 @@ FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, n
 # a run (the list in ci_green and the single run in rerun_cigate). Every field a decision uses is present, key
 # included, in its documented form: an integer id, a status from GitHub's list and, once completed, one of its
 # conclusions (null before). ci_green also needs workflow_id, created_at and path to group and match runs.
+# PR330-r4-2: "documented form" is the form a decision relies on: created_at is compared as a string by max_by, so it
+# must be GitHub's ISO 8601 UTC form (then string order is time order); workflow_id is a positive integer.
 RUN_DEF='def run_ok: type == "object" and (.id | type) == "number" and (.id | . == floor and . > 0)
     and (.status | type) == "string"
     and (.status | IN("requested", "queued", "pending", "waiting", "in_progress", "completed"))
@@ -255,8 +257,9 @@ RUN_DEF='def run_ok: type == "object" and (.id | type) == "number" and (.id | . 
     and ((.status == "completed" and (.conclusion | IN("success", "failure", "neutral", "cancelled", "skipped",
             "timed_out", "action_required", "stale", "startup_failure")))
          or (.status != "completed" and .conclusion == null));
-  def list_run_ok: run_ok and (.workflow_id | type) == "number" and (.created_at | type) == "string"
-    and (.created_at | length) > 0 and (.path | type) == "string" and (.path | length) > 0;'
+  def list_run_ok: run_ok and (.workflow_id | type) == "number" and (.workflow_id | . == floor and . > 0)
+    and (.created_at | type) == "string" and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z"))
+    and (.path | type) == "string" and (.path | length) > 0 and (.path | test("[[:cntrl:]]") | not);'
 CG_WF=".github/workflows/ci-gate.yml"
 ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token lacks Actions: Read);
               # 4 reviewable: every red run is floor-guard or ci-gate with conclusion failure, floor-guard among them
@@ -348,6 +351,13 @@ rerun_cigate() {  # sha
       [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun" || log "${sha:0:7}: cannot mark the re-run done"
       return 0
     fi
+  fi
+  # Codex PR330-r4-1 (rule 41): only a final answer is a conclusion. A run that is not completed at the attempt we
+  # know of proves neither a landed re-run (that needs a higher run_attempt, above) nor "not failed", so it is read
+  # again next tick and never marked done.
+  if [[ "$conc" != completed\ * ]]; then
+    log "${sha:0:7}: ci-gate run $id is '$conc' (not finished); read again next tick"
+    return 0
   fi
   if [[ "$conc" != "completed failure" ]]; then
     log "${sha:0:7}: ci-gate run $id is '$conc', not failed; no re-run needed"
@@ -497,13 +507,20 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   # Codex PR330-r1-3 (SC2318): out and sout are set after sha, never in the same `local`.
   local sha="$1" label="$2" contract="$3" v summ nf out sout
   out="$TMP/msg.$sha"; sout="$TMP/state.$sha"
-  # Rule 41 (PR330-r3 sweep): a stored verdict is published only when it is complete: a verdict of exactly PASS or
-  # CHANGES_REQUESTED, a string summary and a findings array whose entries carry string severity, file, evidence and
-  # consequence and a line. Anything else is never published (as CHANGES_REQUESTED or otherwise); it waits.
-  jq -e -s 'length == 1 and (.[0] | type == "object" and (.verdict | IN("PASS", "CHANGES_REQUESTED"))
-      and (.summary | type) == "string" and (.findings | type) == "array"
-      and all(.findings[]; type == "object" and (.severity | type) == "string" and (.file | type) == "string"
-        and (.evidence | type) == "string" and (.consequence | type) == "string" and has("line")))' "$VDIR/$sha.json" >/dev/null \
+  # Rule 41 (PR330-r3 sweep; Codex PR330-r4-3): a stored verdict is published only when every value the message uses
+  # passes the value checks of the runner's own schema check (M0.3 review-commit.sh): a verdict of exactly PASS or CHANGES_REQUESTED, a non-blank summary, and
+  # findings whose severity is high, medium or low, whose file, evidence and consequence are non-blank strings and
+  # whose line is an integer from 0; a PASS has no high or medium finding and a CHANGES_REQUESTED has at least one.
+  # Anything else is never published (as CHANGES_REQUESTED or otherwise); it waits, with a journal line. The key set
+  # and the sha field are not checked again: the message uses neither, and only the runner writes the file.
+  jq -e -s 'def text: type == "string" and test("\\S");
+    length == 1 and (.[0] | type == "object" and (.verdict | IN("PASS", "CHANGES_REQUESTED"))
+      and (.summary | text) and (.findings | type) == "array"
+      and all(.findings[]; type == "object" and (.severity | IN("high", "medium", "low")) and (.file | text)
+        and (.evidence | text) and (.consequence | text)
+        and (.line | type) == "number" and (.line | . == floor and . >= 0))
+      and ([.findings[] | select(.severity == "high" or .severity == "medium")] | length) as $b
+      | (.verdict == "PASS" and $b == 0) or (.verdict == "CHANGES_REQUESTED" and $b > 0))' "$VDIR/$sha.json" >/dev/null \
     || { log "${sha:0:7}: the stored verdict is not complete; not published"; return 1; }
   cap v jq -r .verdict "$VDIR/$sha.json" || { log "${sha:0:7}: cannot read the stored verdict"; return 1; }
   cap summ jq -r .summary "$VDIR/$sha.json" || { log "${sha:0:7}: cannot read the stored summary"; return 1; }
