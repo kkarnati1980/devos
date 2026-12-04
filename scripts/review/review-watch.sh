@@ -428,10 +428,12 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
 rerun_cigate() {  # sha
   local sha="$1" id
   [[ -s "$STATE/$sha.fgred" && ! -e "$STATE/$sha.cigate-rerun" && -s "$VDIR/$sha.json" ]] || return 0
-  local v; cap v jq -r .verdict "$VDIR/$sha.json" && [[ "$v" == "PASS" ]] || return 0   # rule 32
+  # Rule 49 (c): the verdict and the summary that start a re-run come from one read of the stored verdict.
+  local vs="$TMP/rerun-verdict.$sha"; cat -- "$VDIR/$sha.json" > "$vs" || return 0
+  local v; cap v jq -r .verdict "$vs" && [[ "$v" == "PASS" ]] || return 0   # rule 32
   # Rule 33 (Codex PR324-r2-1): the summary is read by cap (jq's status checked) and matched by bash itself, so no
   # command whose status could be lost (grep -q, a pipe) decides that a Keep exists.
-  local summ; cap summ jq -r .summary "$VDIR/$sha.json" || return 0
+  local summ; cap summ jq -r .summary "$vs" || return 0
   # Rule 40 (a) (design note after Codex PR326-r5): the gate decides, the watcher only starts it. ci-gate, with the
   # base's floor guard and applyDispositions, is the only decider of a Keep; the watcher parses none and reads no hit
   # list. Any "FLOOR-GUARD KEEP" text in the stored Summary (a superset of every Keep the gate can honour) starts one
@@ -578,13 +580,41 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
   case "$rc" in 0) return 0 ;; 1) return 1 ;; *) return 2 ;; esac
 }
 
+# Rule 49 (design note after Codex PR335-r1): a publication is built from one read of each record it uses, and each
+# read is checked whole. (a) The PR a verdict goes to is <sha>.pr, recorded once when the review (or the first
+# publication of a manual verdict) began; no path overwrites it, and no path publishes to any other PR. (b) The status
+# record is one complete line of a form the watcher writes. (c) The stored verdict is read once into a snapshot; the
+# check and every value of the message come from that snapshot.
+STATE_RE='^(success Codex PASS|failure Codex CHANGES_REQUESTED|error Codex review could not run) [(][^[:cntrl:]()]+[)]$'
+read_state() {  # sha -> REC_ST, REC_DESC from <sha>.state; non-zero = no complete record (rule 49 b)
+  local sha="$1" rec snap="$TMP/state-read.$1"
+  REC_ST=""; REC_DESC=""
+  # One read: the record is copied once, and only the copy is examined.
+  cat -- "$STATE/$sha.state" > "$snap" || return 1
+  cap rec cat -- "$snap" || return 1
+  [[ "$rec" =~ $STATE_RE ]] || return 1
+  # $(...) drops final newlines and NUL bytes, so the copy must be byte for byte the one line read plus its newline:
+  # a second line, a missing newline or a NUL byte is not a record the watcher wrote.
+  printf '%s\n' "$rec" > "$snap.line" && cmp -s -- "$snap" "$snap.line" || return 1
+  REC_ST="${rec%% *}"; REC_DESC="${rec#* }"
+}
+rec_pr() {  # sha -> REC_PR = the PR recorded in <sha>.pr; 0 recorded, 1 none recorded, 2 unreadable or malformed (rule 49 a)
+  local sha="$1"
+  REC_PR=""
+  [[ -e "$STATE/$sha.pr" ]] || return 1
+  cap REC_PR cat -- "$STATE/$sha.pr" && [[ "$REC_PR" =~ ^[1-9][0-9]{0,9}$ ]] || { REC_PR=""; return 2; }
+}
+
 publish() {  # pr sha -> 0 when comment and final status are both posted (retried on later ticks otherwise)
   local pr="$1" sha="$2" st desc
   [[ -s "$STATE/$sha.msg" && -s "$STATE/$sha.state" ]] || { log "PR #$pr ${sha:0:7}: nothing to publish"; return 1; }
   # Rule 42 (PR330-r5-2): the status to publish is read and checked before anything is posted, so a comment never goes
   # out for a verdict whose status record cannot be read (rule 34: an unreadable record is retried, never guessed).
-  read -r st desc < "$STATE/$sha.state" && [[ "$st" =~ ^(success|failure|error)$ ]] \
-    || { log "PR #$pr ${sha:0:7}: cannot read the status to publish; will retry"; return 1; }
+  # Rule 49 (b) (Codex PR335-r1-2): the record is read once, whole, and must be exactly one line in a form the
+  # watcher itself writes (state, then a non-empty description with no control character). A bare state, an empty
+  # description or a second line is an incomplete record: nothing is posted, and the next tick retries.
+  read_state "$sha" || { log "PR #$pr ${sha:0:7}: cannot read the status to publish; will retry"; return 1; }
+  st="$REC_ST"; desc="$REC_DESC"
   local seen=1
   if [[ ! -e "$STATE/$sha.commented" && -e "$STATE/$sha.comment-tried" ]]; then
     set +e; already_commented "$pr" "$sha"; seen=$?; set -e
@@ -636,8 +666,12 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   # each write is checked, and the message is built in the tick dir. <sha>.state is moved into place first and
   # <sha>.msg last, so a partial run leaves no message: the next tick rebuilds both from the stored verdict.
   # Codex PR330-r1-3 (SC2318): out and sout are set after sha, never in the same `local`.
-  local sha="$1" label="$2" contract="$3" v summ nf out sout
-  out="$TMP/msg.$sha"; sout="$TMP/state.$sha"
+  local sha="$1" label="$2" contract="$3" v summ nf out sout vsnap
+  out="$TMP/msg.$sha"; sout="$TMP/state.$sha"; vsnap="$TMP/verdict.$sha"
+  # Rule 49 (c) (Codex PR335-r1-3): the stored verdict is read once, into a snapshot in the tick dir; the check below
+  # and every value of the message and the status come from that one copy, so a verdict replaced mid-build can never
+  # mix with the one that was checked.
+  cat -- "$VDIR/$sha.json" > "$vsnap" || { log "${sha:0:7}: cannot read the stored verdict"; return 1; }
   # Rule 41 (PR330-r3 sweep; Codex PR330-r4-3): a stored verdict is published only when every value the message uses
   # passes the value checks of the runner's own schema check (M0.3 review-commit.sh): a verdict of exactly PASS or CHANGES_REQUESTED, a non-blank summary, and
   # findings whose severity is high, medium or low, whose file, evidence and consequence are non-blank strings and
@@ -652,17 +686,17 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
         and (.line | type) == "number" and (.line | . == floor and . >= 0))
       # No `as` binding inside the `and` chain: jq 1.6 (CI) and 1.7 parse its precedence differently.
       and ((.verdict == "PASS" and all(.findings[]; .severity == "low"))
-           or (.verdict == "CHANGES_REQUESTED" and any(.findings[]; .severity == "high" or .severity == "medium"))))' "$VDIR/$sha.json" >/dev/null \
+           or (.verdict == "CHANGES_REQUESTED" and any(.findings[]; .severity == "high" or .severity == "medium"))))' "$vsnap" >/dev/null \
     || { log "${sha:0:7}: the stored verdict is not complete; not published"; return 1; }
-  cap v jq -r .verdict "$VDIR/$sha.json" || { log "${sha:0:7}: cannot read the stored verdict"; return 1; }
-  cap summ jq -r .summary "$VDIR/$sha.json" || { log "${sha:0:7}: cannot read the stored summary"; return 1; }
-  cap nf jq '.findings | length' "$VDIR/$sha.json" && [[ "$nf" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: cannot count the findings"; return 1; }
+  cap v jq -r .verdict "$vsnap" || { log "${sha:0:7}: cannot read the stored verdict"; return 1; }
+  cap summ jq -r .summary "$vsnap" || { log "${sha:0:7}: cannot read the stored summary"; return 1; }
+  cap nf jq '.findings | length' "$vsnap" && [[ "$nf" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: cannot count the findings"; return 1; }
   {
     printf '### Codex review %s — **%s**\n\n' "$label" "$v" \
       && printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$summ" \
       && if (( nf > 0 )); then
            printf '| Severity | File:line | Evidence | Consequence |\n|---|---|---|---|\n' \
-             && jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$VDIR/$sha.json" \
+             && jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$vsnap" \
              && printf '\n'
          fi \
       && printf 'Merge gate (D1): green CI **and** a PASS on this exact SHA. Verdict stored on the server as `verdicts/%s.json`.\n' "$sha"
@@ -805,9 +839,19 @@ for i in $(seq 0 $((count - 1))); do
   if [[ "$draft" == "true" ]]; then log "PR #$pr ${sha:0:7}: draft, skipped"; continue; fi
   if published "$sha"; then log "PR #$pr ${sha:0:7}: already reviewed and published"; tried[$sha]=1; rerun_cigate "$sha"; continue; fi
 
+  # Rule 49 (a) (Codex PR335-r1-1): a verdict goes only to the PR recorded for its SHA. When another PR shares this
+  # head (two PRs on one commit, or a new PR on a SHA whose first PR closed before publication), this PR publishes
+  # nothing and leaves the SHA untried, so the recorded PR's own turn in this loop, or the drain, publishes it there.
+  # An unreadable record publishes nowhere this tick.
+  if [[ -s "$STATE/$sha.msg" || -s "$VDIR/$sha.json" ]]; then
+    set +e; rec_pr "$sha"; own=$?; set -e
+    if [[ $own -eq 2 ]]; then tried[$sha]=1; log "PR #$pr ${sha:0:7}: cannot read the PR its verdict belongs to; retry next tick"; continue; fi
+    if [[ $own -eq 0 && "$REC_PR" != "$pr" ]]; then log "PR #$pr ${sha:0:7}: verdict belongs to PR #$REC_PR; not published here"; continue; fi
+  fi
+
   # Reviewed (or could not run) earlier, but publication is incomplete: publish again, never re-review.
   if [[ -s "$STATE/$sha.msg" ]]; then
-    tried[$sha]=1
+    tried[$sha]=1   # rule 49 a: a message with no PR record (from before records were kept) goes to the PR it heads
     if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication"; continue; fi
     if finish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed"; fi
     continue
@@ -832,7 +876,10 @@ for i in $(seq 0 $((count - 1))); do
       local_contract="${contract:-unknown}"
       echo "$local_contract" > "$STATE/$sha.contract" || { log "PR #$pr ${sha:0:7}: cannot record the contract; retry next tick"; continue; }   # rule 36
     fi
-    echo "$pr" > "$STATE/$sha.pr" || { log "PR #$pr ${sha:0:7}: cannot record the PR number; retry next tick"; continue; }   # so the drain can finish it later
+    # Rule 49 (a): the PR number is recorded only when none exists, never overwritten, so the drain finishes it there.
+    if [[ $own -eq 1 ]]; then
+      echo "$pr" > "$STATE/$sha.pr" || { log "PR #$pr ${sha:0:7}: cannot record the PR number; retry next tick"; continue; }
+    fi
     verdict_msg "$sha" "$label" "$local_contract" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
     if finish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: stored verdict published"; fi
     continue

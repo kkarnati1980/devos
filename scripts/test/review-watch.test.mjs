@@ -2096,7 +2096,8 @@ test("AT23 (rule 42, PR330-r5-2): a record or stored verdict that is not a regul
   const src = fs.readFileSync(WATCH, "utf8");
   assert.doesNotMatch(src, /mv -f -- /, "every record install uses mv -fT");
   const pub = src.slice(src.indexOf("publish() {"), src.indexOf("\n}\n", src.indexOf("publish() {")));
-  assert.ok(pub.indexOf('read -r st desc < "$STATE/$sha.state"') >= 0 && pub.indexOf('read -r st desc < "$STATE/$sha.state"') < pub.indexOf('comment "$pr"'), "status read before the comment");
+  // Rule 49 (b): the status record is read through read_state, still before the comment POST.
+  assert.ok(pub.indexOf('read_state "$sha"') >= 0 && pub.indexOf('read_state "$sha"') < pub.indexOf('comment "$pr"'), "status read before the comment");
 });
 
 test("AT22 (rule 48, PR333-r4-1 and r5-1): the strict-JSON validator decides the IEEE double range on each number's exact value", () => {
@@ -2155,4 +2156,115 @@ test("AT22 (rule 45, PR332-r2-1, r4-1): the watcher runs only on a jq that keeps
       }
     } finally { fs.rmSync(shim, { recursive: true, force: true }); }
   }
+});
+
+test("AT23 (rule 49 a, PR335-r1-1): a verdict goes only to the PR recorded for its SHA, never to another PR on the same head", async () => {
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const runner = path.join(dir, "runner-349a.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\nkill -9 $PPID\n`, { mode: 0o755 });
+  const pr = (number, sha) => ({ number, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" });
+  // (1) Two open PRs share one head; PR 401 was reviewed (the tick stopped before publishing). PR 402 is listed first.
+  reset(); clear(); M.green = true;
+  const s1 = "5a".repeat(20);
+  M.prs = [pr(401, s1)];
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(fs.readFileSync(path.join(W(), `${s1}.pr`), "utf8").trim(), "401");
+  M.prs = [pr(402, s1), pr(401, s1)];
+  const r1 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.match(r1.out, /PR #402 5a5a5a5: verdict belongs to PR #401; not published here/, r1.out);
+  const c1 = M.comments.filter((c) => String(c.body).includes(s1));
+  assert.deepEqual(c1.map((c) => c.pr), [401], r1.out);
+  assert.match(c1[0].body, /PR401-r1/);
+  assert.equal(fs.readFileSync(path.join(W(), `${s1}.pr`), "utf8").trim(), "401", "the record is never overwritten");
+  assert.equal(M.statuses.filter((x) => x.sha === s1 && x.context === "codex-review" && x.state === "success").length, 1);
+  // (2) PR 401 closed before publication and a new PR 402 reuses the SHA: the drain publishes to 401, 402 gets nothing.
+  reset(); M.green = true;
+  const s2 = "6b".repeat(20);
+  M.prs = [pr(401, s2)];
+  await tick([], { REVIEW_RUNNER: runner });
+  M.prs = [pr(402, s2)];
+  const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.match(r2.out, /PR #401 6b6b6b6: publication completed \(no longer the PR head\)/, r2.out);
+  assert.deepEqual(M.comments.filter((c) => String(c.body).includes(s2)).map((c) => c.pr), [401], r2.out);
+  assert.equal(fs.readFileSync(path.join(W(), `${s2}.pr`), "utf8").trim(), "401");
+  // (3) A stored manual verdict for PR 403 is recorded once; a later PR 404 on the same head does not take it over.
+  reset(); M.green = true;
+  const s3 = "7c".repeat(20);
+  fs.writeFileSync(path.join(W(), `${s3}.pr`), "403\n");
+  fs.writeFileSync(path.join(dir, "verdicts", `${s3}.json`), JSON.stringify({ verdict: "PASS", summary: "manual", findings: [] }));
+  M.prs = [pr(404, s3)];
+  const r3 = await tick([]);
+  assert.match(r3.out, /PR #404 7c7c7c7: verdict belongs to PR #403/, r3.out);
+  assert.deepEqual(M.comments.filter((c) => String(c.body).includes(s3)).map((c) => c.pr), [403], r3.out);
+  assert.equal(fs.readFileSync(path.join(W(), `${s3}.pr`), "utf8").trim(), "403");
+  // (4) An unreadable PR record publishes nowhere.
+  reset(); M.green = true;
+  const s4 = "8d".repeat(20);
+  fs.writeFileSync(path.join(W(), `${s4}.pr`), "40x\n");
+  fs.writeFileSync(path.join(dir, "verdicts", `${s4}.json`), JSON.stringify({ verdict: "PASS", summary: "manual", findings: [] }));
+  M.prs = [pr(405, s4)];
+  const r4 = await tick([]);
+  assert.match(r4.out, /PR #405 8d8d8d8: cannot read the PR its verdict belongs to; retry next tick/, r4.out);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(s4)).length, 0, r4.out);
+  for (const s of [s1, s2, s3, s4]) for (const f of fs.readdirSync(W())) if (f.startsWith(`${s}.`)) fs.rmSync(path.join(W(), f), { recursive: true, force: true });
+});
+
+test("AT23 (rule 49 b, PR335-r1-2): a status record that is not one complete line the watcher writes publishes nothing", async () => {
+  const sha = "9e".repeat(20);
+  const msg = "### Codex review PR410-r1 — **PASS**\n\n- **Commit:** `" + sha + "`\n- **Contract:** `docs/modules/S4.md`\n- **Summary:** ok\n";
+  const bad = [
+    ["a bare state", "success\n"],
+    ["an empty description", "success \n"],
+    ["a second line", "success Codex PASS (PR410-r1)\nmore\n"],
+    ["a blank second line", "success Codex PASS (PR410-r1)\n\n"],
+    ["no final newline", "success Codex PASS (PR410-r1)"],
+    ["a NUL byte", "success Codex PASS (PR410-r1)\n\u0000"],
+    ["a description the watcher never writes", "success looks fine (PR410-r1)\n"],
+    ["an empty label", "success Codex PASS ()\n"],
+  ];
+  for (const [label, rec] of bad) {
+    reset(); clear(); M.green = true;
+    for (const f of fs.readdirSync(W())) if (f.startsWith(`${sha}.`)) fs.rmSync(path.join(W(), f), { recursive: true, force: true });
+    M.prs = [{ number: 410, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    fs.writeFileSync(path.join(W(), `${sha}.pr`), "410\n");
+    fs.writeFileSync(path.join(W(), `${sha}.state`), rec);
+    fs.writeFileSync(path.join(W(), `${sha}.msg`), msg);
+    const r = await tick([], { REVIEW_RUNNER: "/bin/false" });
+    assert.match(r.out, /PR #410 9e9e9e9: cannot read the status to publish; will retry/, `${label}: ${r.out}`);
+    assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 0, label);
+    assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state !== "pending").length, 0, label);
+  }
+  fs.writeFileSync(path.join(W(), `${sha}.state`), "success Codex PASS (PR410-r1)\n");
+  const r = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 1, r.out);
+  const st = M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success");
+  assert.equal(st.length, 1, r.out);
+  assert.equal(st[0].description, "Codex PASS (PR410-r1)");
+  for (const f of fs.readdirSync(W())) if (f.startsWith(`${sha}.`)) fs.rmSync(path.join(W(), f), { recursive: true, force: true });
+});
+
+test("AT23 (rule 49 c, PR335-r1-3): a stored verdict replaced while its message is built is published as the one copy that was checked", async () => {
+  reset(); clear(); M.green = true;
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "af".repeat(20);
+  const vf = path.join(dir, "verdicts", `${sha}.json`);
+  fs.writeFileSync(vf, JSON.stringify({ verdict: "PASS", summary: "first summary", findings: [] }));
+  const second = JSON.stringify({ verdict: "CHANGES_REQUESTED", summary: "second summary", findings: [{ severity: "high", file: "x.sh", line: 1, evidence: "e2", consequence: "c2" }] });
+  M.prs = [{ number: 420, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-349c-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    // A manual review replaces the stored verdict right after the first value is read from it.
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "-r" ] && [ "$2" = ".verdict" ]; then ${real} "$@"; rc=$?; printf '%s' '${second}' > "${vf}"; exit $rc; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { REVIEW_RUNNER: "/bin/false", PATH: `${shim}:${process.env.PATH}` });
+    const c = M.comments.filter((x) => String(x.body).includes(sha));
+    assert.equal(c.length, 1, r.out);
+    assert.match(c[0].body, /\*\*PASS\*\*/);
+    assert.match(c[0].body, /first summary/);
+    assert.doesNotMatch(c[0].body, /second summary|x\.sh/);
+    assert.equal(fs.readFileSync(vf, "utf8"), second, "the shim did replace the stored verdict mid-build");
+    assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length, 1, r.out);
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  for (const f of fs.readdirSync(W())) if (f.startsWith(`${sha}.`)) fs.rmSync(path.join(W(), f), { recursive: true, force: true });
+  fs.rmSync(vf, { force: true });
 });
