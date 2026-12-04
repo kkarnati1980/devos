@@ -6,9 +6,9 @@
 # `reason`, and the first 8 characters of `projectId` / `approvalId`. Any other line or field is dropped and counted.
 # It also prints whether the newest `api-started` line has the teardown job and the Linear sync on.
 # Informational: exit 0 whenever the log was read (whatever it says), 1 when docker or jq fails, 3 (skipped) when
-# DevOS is not deployed. Bounded: docker ps 3 s, docker logs 30 s (the last 50,000 lines, at most 64 MB read), each
+# DevOS is not deployed. Bounded: docker ps 3 s, docker logs 30 s (the last 50,000 lines, the newest 64 MB kept), each
 # with a 1 s kill-after; well under the server agent's 120 s limit. The agent posts the last 20 output lines.
-# A log longer than the cap is cut short (reported), not failed.
+# A log longer than the cap keeps its newest bytes (reported), not failed.
 set -uo pipefail
 command -v docker >/dev/null 2>&1 || { echo "skipped: docker not installed (DevOS not deployed yet)"; exit 3; }
 command -v jq >/dev/null 2>&1 || { echo "teardown-log: jq is not installed on the server"; exit 1; }
@@ -23,14 +23,20 @@ ps_out="$(timeout -k 1 3 docker ps --filter label=io.devos.service=api --filter 
 ID="${ps_out%%$'\n'*}"
 [[ "$ID" =~ ^[0-9a-f]{12,64}$ ]] || { echo "teardown-log: docker ps printed an unexpected container id"; exit 1; }
 
-# Only the container's stdout (the API's JSON log sink); stderr is dropped. NUL bytes become \001 so jq refuses them.
-raw="$( { timeout -k 1 30 docker logs --tail 50000 "$ID" 2>/dev/null | head -c "$MAX_BYTES" | tr '\000' '\001' | grep -a -E '"msg":"(teardown-[a-z-]{1,40}|api-started)"' | tail -n 2000; printf 'rc=%s' "${PIPESTATUS[*]}"; } )"
+# Only the container's stdout (the API's JSON log sink); stderr is dropped. The NEWEST bytes are kept (docker writes
+# oldest first): tail -c holds one byte more than the cap, so a longer log is detected by its size, never by a signal.
+TMP="$(mktemp)" || { echo "teardown-log: mktemp failed"; exit 1; }
+trap 'rm -f "$TMP"' EXIT
+timeout -k 1 30 docker logs --tail 50000 "$ID" 2>/dev/null | tail -c "$((MAX_BYTES + 1))" > "$TMP"
+st="${PIPESTATUS[*]}"
+[[ "$st" == "0 0" ]] || { echo "teardown-log: the container log could not be read (exit status docker/tail: ${st// //})"; exit 1; }
+size="$(wc -c < "$TMP")"; size="${size//[^0-9]/}"
+cut=""; (( size > MAX_BYTES )) && cut=" (read cut short: only the newest ${MAX_BYTES} bytes)"
+# NUL bytes become \001 so jq refuses them. grep exits 1 when nothing matched (not an error).
+raw="$( { tail -c "$MAX_BYTES" "$TMP" | tr '\000' '\001' | grep -a -E '"msg":"(teardown-[a-z-]{1,40}|linear-teardown-off|api-started)"' | tail -n 2000; printf 'rc=%s' "${PIPESTATUS[*]}"; } )"
 st="${raw##*rc=}"; out="${raw%rc=*}"
-# head and tr must exit 0; grep exits 1 when nothing matched (not an error); tail 0. docker logs exits 0, or 141
-# (SIGPIPE, passed on by timeout) when head stopped at the byte cap: the read was cut short, not failed.
-ST_RE='^(0|141) 0 0 [01] 0$'
-[[ "$st" =~ $ST_RE ]] || { echo "teardown-log: the container log could not be read (exit status docker/head/tr/grep/tail: ${st// //})"; exit 1; }
-cut=""; [[ "${BASH_REMATCH[1]}" == 141 ]] && cut=" (read cut short at the ${MAX_BYTES}-byte cap)"
+ST_RE='^0 0 [01] 0$'
+[[ "$st" =~ $ST_RE ]] || { echo "teardown-log: the container log could not be filtered (exit status tail/tr/grep/tail: ${st// //})"; exit 1; }
 
 read -r -d '' SHAPE <<'JQ'
 def code: type == "string" and test("\\A[a-z0-9][a-z0-9_:/.-]{0,79}\\z");
@@ -44,7 +50,7 @@ def opt(f): (. == null) or f;
   elif $v.msg == "api-started" then
     if ($v.teardownSweep | type) == "boolean" and (($v.linearSync | type) == "boolean")
     then "start \($v.ts) teardownSweep=\($v.teardownSweep) linearSync=\($v.linearSync)" else "start present but with an unexpected shape" end
-  elif ($v.msg | code) and ($v.msg | startswith("teardown-")) and ($v.level | opt(. == "info" or . == "warn" or . == "error"))
+  elif ($v.msg | code) and (($v.msg | startswith("teardown-")) or $v.msg == "linear-teardown-off") and ($v.level | opt(. == "info" or . == "warn" or . == "error"))
        and ($v.code | opt(code)) and ($v.reason | opt(reason)) and ($v.projectId | opt(uuid)) and ($v.approvalId | opt(uuid)) then
     "line \($v.ts) \($v.msg)"
     + (if $v.code then " code=\($v.code)" else "" end)

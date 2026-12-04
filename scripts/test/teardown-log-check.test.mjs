@@ -23,12 +23,13 @@ esac
 exit 0
 `;
 
-function run(lines, env = {}, { docker = true, jq = true } = {}) {
+function run(lines, env = {}, { docker = true, jq = true, extra = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "tl-"));
-  for (const tool of ["bash", "sed", "grep", "head", "tail", "timeout", "tr", "cat", ...(jq ? ["jq"] : [])]) {
+  for (const tool of ["bash", "sed", "grep", "head", "tail", "timeout", "tr", "cat", "wc", "mktemp", "rm", ...(jq ? ["jq"] : [])]) {
     for (const d of ["/usr/bin", "/bin", "/usr/local/bin"]) if (existsSync(join(d, tool))) { try { symlinkSync(join(d, tool), join(dir, tool)); } catch {} break; }
   }
   if (docker) { writeFileSync(join(dir, "docker"), FAKE); chmodSync(join(dir, "docker"), 0o755); }
+  if (extra) symlinkSync(join(extra, "jq"), join(dir, "jq"));
   writeFileSync(join(dir, "log.txt"), lines.map((l) => (typeof l === "string" ? l : JSON.stringify(l))).join("\n") + (lines.length ? "\n" : ""));
   const r = spawnSync(join(dir, "bash"), [CHECK], { env: { PATH: dir, FAKE_DIR: dir, FAKE_PS: ID, ...env }, encoding: "utf8", timeout: 30_000 });
   return { code: r.status, out: r.stdout + r.stderr };
@@ -51,13 +52,15 @@ test("AT-TL2: fixed-shape teardown lines are kept and rebuilt, with the newest a
     { ts, level: "info", msg: "unrelated-line", code: "x" },
     { ts, level: "warn", msg: "teardown-purge-stopped", projectId: P, approvalId: A, code: "provider_error", reason: LONG },
     { ts, level: "warn", msg: "teardown-sweep-off", code: "linear-sync-disabled" },
+    { ts, level: "warn", msg: "linear-teardown-off", code: "linear-sync-not-loaded" },
   ]);
   assert.equal(r.code, 0, r.out);
   const out = r.out.trim().split("\n");
-  assert.equal(out[0], "teardown log of the running API container: 2 line(s) kept, 0 dropped (unexpected shape)");
+  assert.equal(out[0], "teardown log of the running API container: 3 line(s) kept, 0 dropped (unexpected shape)");
   assert.equal(out[1], `api-started: ${ts} teardownSweep=true linearSync=true`);
   assert.equal(out[2], `${ts} teardown-purge-stopped code=provider_error reason=${LONG} project=5d245990 approval=a1c2755e`);
   assert.equal(out[3], `${ts} teardown-sweep-off code=linear-sync-disabled`);
+  assert.equal(out[4], `${ts} linear-teardown-off code=linear-sync-not-loaded`);
   assert.doesNotMatch(r.out, /stderr noise|unrelated/);
 });
 
@@ -105,6 +108,17 @@ test("AT-TL5: a log over the byte cap is read cut short (exit 0, reported), not 
   const many = Array.from({ length: 3000 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `c${i}` }));
   const r = run(many, { TEARDOWN_LOG_MAX_BYTES: "4096" });
   assert.equal(r.code, 0, r.out);
-  assert.match(r.out, /read cut short at the 4096-byte cap/);
-  assert.match(r.out, /line\(s\) kept/);
+  assert.match(r.out, /read cut short: only the newest 4096 bytes/);
+  assert.match(r.out, /code=c2999\n?$/);
+  assert.doesNotMatch(r.out, /code=c0\b/);
+});
+
+test("AT-TL5: a docker logs timeout (124) or a jq failure at run time is a failure (1)", () => {
+  assert.equal(run([{ ts, msg: "teardown-purged" }], { FAKE_LOGS_RC: "124" }).code, 1);
+  const dir = mkdtempSync(join(tmpdir(), "tl-jq-"));
+  // A jq that always fails, linked into the run() bin in place of the real one.
+  writeFileSync(join(dir, "jq"), "#!/usr/bin/env bash\nexit 5\n"); chmodSync(join(dir, "jq"), 0o755);
+  const r = run([{ ts, msg: "teardown-purged" }], {}, { jq: false, extra: dir });
+  assert.equal(r.code, 1);
+  assert.match(r.out, /jq failed \(exit 5\)/);
 });
