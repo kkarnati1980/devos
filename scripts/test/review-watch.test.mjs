@@ -1725,6 +1725,21 @@ test("AT23 (a1-1a-ii, rule 26; PR322-r2-2, r3-1): an env file that is a symlink,
       assert.equal(M.reqs.length, 0, `${label}: no request at all`);
       assert.ok(!fs.existsSync(path.join(d, "verdicts", "404.json")), `${label}: no review ran`);
     }
+    // Not ours (pre-review finding 1): a mode-600 regular file whose owner, as stat reports it, is another uid.
+    const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rwe-st-"));
+    try {
+      const real = execFileSync("sh", ["-c", "command -v stat"], { encoding: "utf8" }).trim();
+      const uid = Number(execFileSync("id", ["-u"], { encoding: "utf8" }).trim());
+      fs.writeFileSync(path.join(shim, "stat"), `#!/bin/sh\ncase "$*" in *"%u %a -- "*github-review.env) echo "${uid + 1} 600"; exit 0;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+      for (const [label, text] of [["another owner, token mode", tokenOnly], ["another owner, App mode", appLines]]) {
+        reset(); M.green = true; M.prs = [prObj(406, crypto.randomBytes(20).toString("hex"))];
+        fs.rmSync(envp, { force: true }); fs.writeFileSync(envp, text, { mode: 0o600 });
+        const r = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner, PATH: `${shim}:${process.env.PATH}` });
+        assert.notEqual(r.code, 0, `${label}: ${r.out}`);
+        assert.match(r.out, /not trusted: it is not owned by /, `${label}: ${r.out}`);
+        assert.equal(M.reqs.length, 0, `${label}: no request at all`);
+      }
+    } finally { fs.rmSync(shim, { recursive: true, force: true }); }
     reset(); M.green = true; M.prs = [prObj(405, crypto.randomBytes(20).toString("hex"))];
     fs.rmSync(envp, { force: true }); fs.writeFileSync(envp, tokenOnly, { mode: 0o600 });
     const ok = await tick([], { DEVOS_DIR: d, REVIEW_RUNNER: runner });
@@ -1744,5 +1759,14 @@ test("AT23 (PR324-r1-1, rules 1 and 30): an App-line scan that finds a match and
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, /cannot read the App settings in .*github-review\.env; no status posted this tick/);
     assert.deepEqual(M.reqs, [], "no request of any kind");
+    // Pre-review finding 2: the same with App lines present, so grep finds a match and then reports a read error.
+    reset();
+    const t = appModeDir();
+    try {
+      const r2 = await tick([], { DEVOS_DIR: t.d, REVIEW_RUNNER: t.runner, PATH: `${shim}:${process.env.PATH}` });
+      assert.equal(r2.code, 1, r2.out);
+      assert.match(r2.out, /cannot read the App settings in .*github-review\.env; no status posted this tick/);
+      assert.deepEqual(M.reqs, [], "a match then a read error: no request of any kind");
+    } finally { fs.rmSync(t.d, { recursive: true, force: true }); }
   } finally { fs.rmSync(shim, { recursive: true, force: true }); }
 });
