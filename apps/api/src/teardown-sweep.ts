@@ -301,6 +301,11 @@ export function stopReason(message: unknown): string | undefined {
   const where = res ? `${stage}:${res[1]}/${res[2]}` : stage;
   const retry = / failed \(([a-z-]{1,20})\); safe to retry$/.exec(message);
   if (retry) return `${where}:${retry[1]}`;
+  // Codex PR327-r2: teardown's forbidden form (`… was refused by <provider> (http 403): …`) drops the provider message,
+  // so the reason keeps its status; for Linear the stage names the call (lookup: project lookup, delete: the purge's
+  // remove, archive/restore: project complete/restart).
+  const forbidden = / was refused by [a-z0-9-]{1,20} \(http ([1-5][0-9]{2})\): the token lacks the permission$/.exec(message);
+  if (forbidden) return `${where}:http-${forbidden[1]}`;
   const i = message.lastIndexOf(" failed: ");
   if (i < 0) return where;
   const msg = message.slice(i + " failed: ".length);

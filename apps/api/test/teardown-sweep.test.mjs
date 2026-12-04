@@ -577,7 +577,10 @@ test("DEVOS-284: stopReason keeps only fixed forms; Linear text, ids and unknown
   assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: HTTP 400 <secret>`), "delete:linear/project:linear-project-archive");
   assert.equal(stopReason(`delete of github repo kk/x failed: github said ghp_secret`), "delete:github/repo:provider");
   assert.equal(stopReason(`delete of coolify app x failed (timeout); safe to retry`), "delete:coolify/app:timeout");
-  assert.equal(stopReason(`archive of linear project ${P} was refused by linear (http 403): the token lacks the permission`), "archive:linear/project");
+  // Codex PR327-r2: teardown's forbidden form keeps the status (the stage names the Linear call).
+  assert.equal(stopReason(`archive of linear project ${P} was refused by linear (http 403): the token lacks the permission`), "archive:linear/project:http-403");
+  assert.equal(stopReason(`delete of linear project ${P} was refused by linear (http 401): the token lacks the permission`), "delete:linear/project:http-401");
+  assert.equal(stopReason(`delete of linear project ${P} was refused by linear (http 403): <secret>`), "delete:linear/project");
   assert.equal(stopReason("purge preflight: something"), undefined);
   assert.equal(stopReason(42), undefined);
   // Codex PR327-r1: only known causes are kept; a code-shaped value that is not a known Linear code is dropped.

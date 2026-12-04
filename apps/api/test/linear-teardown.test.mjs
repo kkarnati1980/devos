@@ -106,7 +106,9 @@ test("DEVOS-284 (pre-review): through the real teardown, a refused Linear archiv
   // The provider messages are toProviderError's fixed forms (pinned on the real code in packages/linear-sync's tests);
   // this pins teardown's own message wording, which stopReason reads.
   for (const [msg, want] of [["linear project archive: graphql-invalid-input", "delete:linear/project:linear-project-archive:graphql-invalid-input"],
-    ["linear project archive: HTTP 400 graphql-invalid-input", "delete:linear/project:linear-project-archive:http-400-graphql-invalid-input"]]) {
+    ["linear project archive: HTTP 400 graphql-invalid-input", "delete:linear/project:linear-project-archive:http-400-graphql-invalid-input"],
+    // Codex PR327-r2: a 403 becomes teardown's provider_forbidden form; the reason keeps the stage and the status.
+    ["linear project archive: HTTP 403", "delete:linear/project:http-403"]]) {
     const L = fakeLinear(); const { pm } = wiringModules();
     const parts = buildLinearTeardown({ mod: L.mod, db: {}, vault: vault(), env: { DEVOS_LINEAR_SYNC: "on" }, providerError });
     const store = new realTeardown.MemoryTeardownStore();
@@ -114,7 +116,7 @@ test("DEVOS-284 (pre-review): through the real teardown, a refused Linear archiv
     await store.recordResource(PID, { provider: "linear", kind: "project", externalId: "lp1", name: PID });
     const db = { vaultSecret: { findMany: async () => [] } };
     const w = await teardownWiring(pm, realTeardown, { gh: {}, cf: {}, store, db, projectId: PID, owner: "kkarnati1980", timeoutMs: 1000, linear: parts });
-    const status = /HTTP 400/.test(msg) ? 400 : undefined;
+    const status = /HTTP (\d{3})/.exec(msg)?.[1] ? Number(/HTTP (\d{3})/.exec(msg)[1]) : undefined;
     const ops = w.ops.map((o) => (o.provider === "linear" && o.kind === "project" ? { ...o, remove: async () => { throw L.args.makeError(status ? "http" : "bad-response", msg, status); } } : o));
     const e = await realTeardown.purgeProject(PID, { store, authorize: async () => "allow", ops, scanners: w.scanners, preflight: [] }).then(() => null, (x) => x);
     assert.ok(e && e.name === "TeardownError" && e.retryable === false, msg);
