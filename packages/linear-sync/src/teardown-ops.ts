@@ -125,15 +125,16 @@ export function linearTeardownOps(db: PrismaLike, api: LinearTeardownApi, projec
     archive: (item) => setStatus("project complete", item.externalId, "completed"),
     unarchive: (item) => setStatus("project restart", item.externalId, "started"),
     // DEVOS-284 (KK decision, 4 Dec 2026, recorded in docs/modules/M2.6.md "DEVOS-284 decisions"): the purge archives
-    // the Linear project. Only when Linear refuses that archive (a GraphQL error or `success: false`, not a network,
-    // HTTP or lock failure) does it move the project to Linear's trash instead (restorable for 30 days).
+    // the Linear project. Only when Linear explicitly refuses that archive (`success: false`, or GraphQL errors all
+    // flagged userError; never a network, HTTP, lock or server fault) does it move the project to Linear's trash.
     async remove(item) {
       try {
         await withSyncLock(db, projectId, async (guard) => { await guard(); await api.archiveProject(item.externalId); });
         return;
       } catch (e) {
-        // Pre-review 1: a GraphQL `INTERNAL_*` code is a Linear server fault, not a refusal of the archive: no trash.
-        if (!(e instanceof LinearError && e.code === "graphql" && !/^graphql-internal/.test(e.detail ?? ""))) throw toProviderError(e, makeError, "project archive");
+        // Codex PR325-r1 (high): only an explicit refusal (`success: false`, or every GraphQL error flagged userError)
+        // leads to the trash. No code, an internal error, a mix of errors or an unconfirmed write never does.
+        if (!(e instanceof LinearError && e.code === "graphql" && e.refusal)) throw toProviderError(e, makeError, "project archive");
       }
       await locked("project trash", () => api.trashProject(item.externalId));
     },

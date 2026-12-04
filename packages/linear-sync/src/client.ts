@@ -26,7 +26,13 @@ export class LinearError extends Error {
   constructor(public readonly code: "network" | "timeout" | "http" | "graphql" | "rate-limited" | "bad-response" | "no-key", message: string,
               public readonly status?: number, public readonly retryAfterMs?: number,
               /** DEVOS-284: for a `graphql` error, the fixed-form slug from `graphqlDetail` or `refused`. */
-              public readonly detail?: string) {
+              public readonly detail?: string,
+              /**
+               * DEVOS-284 (Codex PR325-r1): true only when Linear refused the call itself: `success: false`, or a
+               * GraphQL answer whose every error is flagged `extensions.userError: true` (Linear's mark for a refused
+               * request, as opposed to a server fault). Anything else (no flag, a mix, an internal error) is false.
+               */
+              public readonly refusal = false) {
     super(message);
     this.name = "LinearError";
   }
@@ -170,14 +176,15 @@ export class LinearClient {
       throw new LinearError(name === "TimeoutError" || name === "AbortError" ? "timeout" : "network",
         name === "TimeoutError" || name === "AbortError" ? "Linear call timed out while reading the answer" : "Linear answer was cut off");
     }
-    let body: { data?: T; errors?: { message?: string; extensions?: { code?: string } }[] };
+    let body: { data?: T; errors?: { message?: string; extensions?: { code?: string; userError?: unknown } }[] };
     try { body = JSON.parse(text) as typeof body; } catch { throw new LinearError("bad-response", "Linear answered with invalid JSON"); }
     if (!body || typeof body !== "object") throw new LinearError("bad-response", "Linear answered with invalid JSON");
     if (body.errors?.length) {
       const code = body.errors[0]?.extensions?.code;
       if (code === "RATELIMITED") throw new LinearError("http", "Linear rate limited the request", 429);
       // Error text from Linear is data: keep it short and never echo variables (they may hold descriptions).
-      throw new LinearError("graphql", `Linear GraphQL error${code ? ` (${String(code).slice(0, 40)})` : ""}`, undefined, undefined, graphqlDetail(code));
+      const refusal = body.errors.every((x) => x?.extensions?.userError === true);
+      throw new LinearError("graphql", `Linear GraphQL error${code ? ` (${String(code).slice(0, 40)})` : ""}`, undefined, undefined, graphqlDetail(code), refusal);
     }
     if (body.data === undefined) throw new LinearError("bad-response", "Linear answered without data");
     return body.data;

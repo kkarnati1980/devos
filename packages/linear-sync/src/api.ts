@@ -21,7 +21,10 @@ export const LINEAR_MAX_COMPLEXITY = 10_000;
 type Conn<T> = { nodes: T[]; pageInfo?: { hasNextPage: boolean; endCursor: string | null } };
 
 function ok<T>(payload: { success?: boolean } & T, what: string): T {
-  if (payload?.success === false) throw new LinearError("graphql", `Linear refused ${what}`, undefined, undefined, "refused");
+  if (payload?.success === false) throw new LinearError("graphql", `Linear refused ${what}`, undefined, undefined, "refused", true);
+  // DEVOS-284 (Codex PR325-r1): a write counts as done only on `success: true`; a null payload or a missing flag is
+  // an unconfirmed write (bad-response), never a success and never a refusal.
+  if (payload?.success !== true) throw new LinearError("bad-response", `Linear did not confirm ${what}`);
   return payload;
 }
 
