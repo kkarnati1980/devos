@@ -195,6 +195,20 @@ fi
 [[ $DRY -eq 1 ]] || exec 7<&-   # the tick lock (fd 8) is held now; the recovery lock is released
 
 TMP="$(mktemp -d -p "$TBASE")"; chmod 700 "$TMP"; trap 'rm -rf -- "$TMP"' EXIT   # rule 16: made only in a safe temp base
+# Rule 42 (design note after Codex PR330-r5-2): every per-SHA record (`<sha>.*` in the state dir) and every stored
+# verdict (`<sha>.json` in verdicts/) is a regular file, never a directory, symlink or other entry. The watcher only
+# ever creates regular files there, so anything else is a damaged state dir: it is checked once per tick, under the lock
+# and before any read or write, and the tick stops with no request at all (the heartbeat then goes stale, which is the
+# alarm). No record test below (`-s`, `-e`, a read or an `mv`) has to tell a file from a directory on its own. Records
+# are also installed with `mv -fT`, which never moves a file into a directory of the same name.
+REC_RE='.*/[0-9a-f]{40}\.[^/]*'
+for d in "$STATE" "$VDIR"; do
+  [[ -e "$d" || -L "$d" ]] || continue
+  [[ -d "$d" && ! -L "$d" ]] || die "${d:0:200} is not a directory; no status posted this tick"
+  cap badrec find "$d" -mindepth 1 -maxdepth 1 -regextype posix-extended -regex "$REC_RE" ! -type f -print -quit \
+    || die "cannot list ${d:0:200}; no status posted this tick"
+  [[ -z "$badrec" ]] || die "${badrec:0:200} is not a regular file (damaged state); no status posted this tick"
+done
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
 # Rule 33 (a1-1a-i; Codex PR323-r3-1): the token is read by a plain assignment whose own status is checked (pipefail),
 # never inside an argument of another command, so a failed read stops the tick and can never reach the auth header. The
@@ -247,9 +261,10 @@ FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, n
 # Rule 41 (design note after Codex PR330-r3): one definition of a complete workflow-run answer, used by every read of
 # a run (the list in ci_green and the single run in rerun_cigate). Every field a decision uses is present, key
 # included, in its documented form: an integer id, a status from GitHub's list and, once completed, one of its
-# conclusions (null before). ci_green also needs workflow_id, created_at and path to group and match runs.
-# PR330-r4-2: "documented form" is the form a decision relies on: created_at is compared as a string by max_by, so it
-# must be GitHub's ISO 8601 UTC form (then string order is time order); workflow_id is a positive integer.
+# conclusions (null before). ci_green also needs workflow_id and path to group and match runs; workflow_id is a positive
+# integer. Rule 42 (design note after Codex PR330-r5-1): the latest run of a workflow is the one with the highest id
+# (GitHub allocates run ids in increasing order, and a re-run keeps its id), so order comes from an integer the list
+# already proves, never from a formatted string. created_at is not read, so it is not checked.
 RUN_DEF='def run_ok: type == "object" and (.id | type) == "number" and (.id | . == floor and . > 0)
     and (.status | type) == "string"
     and (.status | IN("requested", "queued", "pending", "waiting", "in_progress", "completed"))
@@ -258,8 +273,6 @@ RUN_DEF='def run_ok: type == "object" and (.id | type) == "number" and (.id | . 
             "timed_out", "action_required", "stale", "startup_failure")))
          or (.status != "completed" and .conclusion == null));
   def list_run_ok: run_ok and (.workflow_id | type) == "number" and (.workflow_id | . == floor and . > 0)
-    and (.created_at | type) == "string" and (.created_at | length) == 20
-    and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
     and (.path | type) == "string" and (.path | length) > 0 and (.path | test("[[:cntrl:]]") | not);'
 CG_WF=".github/workflows/ci-gate.yml"
 ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token lacks Actions: Read);
@@ -269,16 +282,16 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
   local runs
   runs="$(gh_all "/repos/$REPO/actions/runs?head_sha=$1" workflow_runs)" || return 3
   # Rule 41 (Codex PR330-r3-2): the list decides only when every run in it is a complete answer (RUN_DEF). One run with
-  # a missing id, workflow_id, created_at, path, status or conclusion makes the whole list unreadable (3), so no
+  # a missing id, workflow_id, path, status or conclusion makes the whole list unreadable (3), so no
   # grouping, match or "no failed ci-gate run" is ever drawn from a partial answer.
   jq -e "$RUN_DEF"' all(.[]; list_run_ok)' <<<"$runs" >/dev/null || { log "${1:0:7}: the workflow-run list is not a complete answer"; return 3; }
-  if jq -e '[group_by(.workflow_id)[] | max_by(.created_at)] as $latest
+  if jq -e '[group_by(.workflow_id)[] | max_by(.id)] as $latest
          | ($latest | length) > 0 and all($latest[]; .status == "completed"
            and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))' \
      <<<"$runs" >/dev/null; then return 0; fi
   # DEVOS-195: a head held only by the floor guard (and the ci-gate aggregator that reflects it) is reviewed, so
   # Codex can write FLOOR-GUARD KEEP lines. Any other red, or any unfinished run, still waits.
-  if jq -e --arg fg "$FG_WF" --arg cg "$CG_WF" '[group_by(.workflow_id)[] | max_by(.created_at)] as $latest
+  if jq -e --arg fg "$FG_WF" --arg cg "$CG_WF" '[group_by(.workflow_id)[] | max_by(.id)] as $latest
          | [$latest[] | select((.status == "completed"
              and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral")) | not)] as $red
          | all($red[]; .status == "completed" and .conclusion == "failure" and (.path == $fg or .path == $cg))
@@ -289,7 +302,7 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
     # Rule 41 (Codex PR330-r3-2): no `// empty`. "No failed ci-gate run" is an empty match list, and a matched run
     # without an integer id is an error (3), so a partial answer can never read as "none".
     local cg
-    cap cg jq -r --arg cg "$CG_WF" '[[group_by(.workflow_id)[] | max_by(.created_at)][]
+    cap cg jq -r --arg cg "$CG_WF" '[[group_by(.workflow_id)[] | max_by(.id)][]
          | select(.path == $cg and .conclusion == "failure")]
          | if length == 0 then "" elif (.[0].id | type) == "number" and (.[0].id | . == floor and . > 0)
            then (.[0].id | tostring) else error("ci-gate run without an id") end' <<<"$runs" || return 3
@@ -370,7 +383,7 @@ rerun_cigate() {  # sha
   # Rule 37 (replaces pre-review finding 1's marker-first order): the attempt record is written and checked ahead of the
   # POST, so a record that cannot be written means no POST, and a POST whose answer or done marker is lost is proved
   # by run_attempt on the next tick, never by a marker written before the request went out.
-  printf '%s %s' "$id" "$att" > "$STATE/$sha.cigate-attempt.tmp" && mv -f -- "$STATE/$sha.cigate-attempt.tmp" "$STATE/$sha.cigate-attempt" \
+  printf '%s %s' "$id" "$att" > "$STATE/$sha.cigate-attempt.tmp" && mv -fT -- "$STATE/$sha.cigate-attempt.tmp" "$STATE/$sha.cigate-attempt" \
     || { log "${sha:0:7}: cannot record the re-run attempt; retry next tick"; return 0; }
   if gh_api POST "/repos/$REPO/actions/runs/$id/rerun" "$TMP/rerun.json" >/dev/null; then
     log "${sha:0:7}: re-ran ci-gate run $id after a PASS with FLOOR-GUARD KEEP"
@@ -453,6 +466,10 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
 publish() {  # pr sha -> 0 when comment and final status are both posted (retried on later ticks otherwise)
   local pr="$1" sha="$2" st desc
   [[ -s "$STATE/$sha.msg" && -s "$STATE/$sha.state" ]] || { log "PR #$pr ${sha:0:7}: nothing to publish"; return 1; }
+  # Rule 42 (PR330-r5-2): the status to publish is read and checked before anything is posted, so a comment never goes
+  # out for a verdict whose status record cannot be read (rule 34: an unreadable record is retried, never guessed).
+  read -r st desc < "$STATE/$sha.state" && [[ "$st" =~ ^(success|failure|error)$ ]] \
+    || { log "PR #$pr ${sha:0:7}: cannot read the status to publish; will retry"; return 1; }
   local seen=1
   if [[ ! -e "$STATE/$sha.commented" && -e "$STATE/$sha.comment-tried" ]]; then
     set +e; already_commented "$pr" "$sha"; seen=$?; set -e
@@ -470,8 +487,6 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
     if comment "$pr" "$STATE/$sha.msg"; then touch "$STATE/$sha.commented" || { log "PR #$pr ${sha:0:7}: cannot mark the comment posted; the next tick finds it on the PR"; return 1; }; else log "PR #$pr ${sha:0:7}: comment failed; will retry"; fi
   fi
   if [[ ! -e "$STATE/$sha.statused" ]]; then
-    read -r st desc < "$STATE/$sha.state" && [[ "$st" =~ ^(success|failure|error)$ ]] \
-      || { log "PR #$pr ${sha:0:7}: cannot read the status to publish; will retry"; return 1; }   # rule 34
     local landed=1
     if [[ -e "$STATE/$sha.status-tried" ]]; then
       set +e; status_landed "$sha" "$st" "$desc"; landed=$?; set -e
@@ -540,7 +555,7 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   if [[ "$v" == "PASS" ]]; then printf 'success Codex PASS (%s)\n' "$label" > "$sout"
   else printf 'failure Codex CHANGES_REQUESTED (%s)\n' "$label" > "$sout"; fi || { log "${sha:0:7}: cannot write the status to publish"; return 1; }
   redact < "$out" > "$out.safe" || { log "${sha:0:7}: cannot redact the verdict message"; return 1; }
-  mv -f -- "$sout" "$STATE/$sha.state" && mv -f -- "$out.safe" "$STATE/$sha.msg" \
+  mv -fT -- "$sout" "$STATE/$sha.state" && mv -fT -- "$out.safe" "$STATE/$sha.msg" \
     || { log "${sha:0:7}: cannot store the verdict message"; return 1; }
 }
 
@@ -830,7 +845,7 @@ review_one() {  # pr sha contract
     } > "$TMP/msg.$sha"
     # Rule 34 (PR324-r4 sweep): <sha>.state first, <sha>.msg last (moved into place), so no message waits without a status.
     echo "error Codex review could not run ($label)" > "$STATE/$sha.state"
-    mv -f -- "$TMP/msg.$sha" "$STATE/$sha.msg"
+    mv -fT -- "$TMP/msg.$sha" "$STATE/$sha.msg"
     log "PR #$pr ${sha:0:7}: runner failed (exit $rc)"
   fi
   finish "$pr" "$sha" || true

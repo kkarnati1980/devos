@@ -1637,7 +1637,8 @@ test("AT23 (rule 36, PR330-r2-2): the drain defers a stored verdict whose record
   fs.rmSync(path.join(W(), `${sha}.label`)); fs.mkdirSync(path.join(W(), `${sha}.label`));   // exists, cannot be read
   M.green = false; M.prs = pr(next);
   const r1 = await tick([], { REVIEW_RUNNER: "/bin/false" });
-  assert.match(r1.out, /cannot read its review label; retry next tick/, r1.out);
+  // Rule 42 (PR330-r5-2): a label that exists but is not a regular file now stops the whole tick before any request.
+  assert.match(r1.out, /\.label is not a regular file \(damaged state\); no status posted this tick/, r1.out);
   assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 0, "nothing published as manual");
   fs.rmSync(path.join(W(), `${sha}.label`), { recursive: true }); fs.writeFileSync(path.join(W(), `${sha}.label`), lab);
   const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
@@ -1659,7 +1660,8 @@ test("AT23 (rule 41, PR330-r3-1): the head loop defers a stored verdict whose re
   const lab = fs.readFileSync(lf, "utf8");
   fs.rmSync(lf); fs.mkdirSync(lf);   // exists, cannot be read; the PR is still at this head
   const r1 = await tick([], { REVIEW_RUNNER: "/bin/false" });
-  assert.match(r1.out, /PR #251 a9b0c1d: cannot read its review label; retry next tick/, r1.out);
+  // Rule 42 (PR330-r5-2): a label that exists but is not a regular file now stops the whole tick before any request.
+  assert.match(r1.out, /a9b0c1d2a9b0c1d2a9b0c1d2a9b0c1d2a9b0c1d2\.label is not a regular file \(damaged state\); no status posted this tick/, r1.out);
   assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 0, "nothing published as manual");
   assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state !== "pending").length, 0, "no final status");
   fs.rmSync(lf, { recursive: true }); fs.writeFileSync(lf, lab);
@@ -1735,7 +1737,7 @@ test("AT23 (rule 41 sweep): an incomplete PR, comment list or stored verdict is 
   assert.match(ac, /\(\.body \| type\) == "string" and has\("user"\)[\s\S]*\|\| return 2/);
 });
 
-test("AT22/AT23 (rule 41, PR330-r4): an unfinished ci-gate run is no conclusion; created_at and stored findings must be in their documented form", async () => {
+test("AT22/AT23 (rule 41, PR330-r4): an unfinished ci-gate run is no conclusion; run fields and stored findings must be in their documented form; rule 42 run order by id", async () => {
   const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
   const fg = { id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" };
   const cg = { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" };
@@ -1756,9 +1758,8 @@ test("AT22/AT23 (rule 41, PR330-r4): an unfinished ci-gate run is no conclusion;
   M.runState = { 777: ["completed", "failure"] };
   const r2 = await tick([], { REVIEW_RUNNER: runner });
   assert.deepEqual(M.reruns, [777], r2.out);
-  // (2) PR330-r4-2: a run whose created_at is not ISO 8601 UTC (it would sort after a real time) makes the list unreadable.
-  const forms = [{ created_at: "z" }, { created_at: "2026-11-14 00:00:00" }, { created_at: "2026-11-14T00:00:00.000Z" },
-    { created_at: "2026-11-14T00:00:00Z\n" }, { workflow_id: 2.5 }, { workflow_id: 0 }, { path: ".github/workflows/ci.yml\u0001" }];
+  // (2) PR330-r4-2: a fractional or zero workflow_id, or a path with a control character, makes the list unreadable.
+  const forms = [{ workflow_id: 2.5 }, { workflow_id: 0 }, { path: ".github/workflows/ci.yml\u0001" }];
   for (const [i, bad] of forms.entries()) {
     reset();
     const s2 = (0xe0 + i).toString(16).repeat(20);
@@ -1768,6 +1769,22 @@ test("AT22/AT23 (rule 41, PR330-r4): an unfinished ci-gate run is no conclusion;
     const r = await tick([], { REVIEW_RUNNER: runner });
     assert.match(r.out, /the workflow-run list is not a complete answer/, `${JSON.stringify(bad)}: ${r.out}`);
     assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s2}.json`)), false, `${JSON.stringify(bad)}: not reviewed`);
+  }
+  // (2b) Rule 42 (PR330-r5-1): the latest run of a workflow is the highest id; created_at is never compared. An older
+  // success whose created_at is impossible or sorts later never hides the newer failed run: the head waits, unreviewed.
+  for (const [i, ca] of ["2026-99-99T00:00:00Z", "9999-12-31T23:59:59Z", "zzz", null].entries()) {
+    reset();
+    const s2 = (0xc0 + i).toString(16).repeat(20);
+    M.runs = [{ id: 602, workflow_id: 9, path: ".github/workflows/ci.yml", created_at: "2026-11-14T00:00:01Z", status: "completed", conclusion: "failure" },
+      { id: 601, workflow_id: 9, path: ".github/workflows/ci.yml", created_at: ca, status: "completed", conclusion: "success" }];
+    M.prs = [{ number: 285 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha: s2, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s2}.json`)), false, `created_at ${ca}: not reviewed: ${r.out}`);
+    assert.doesNotMatch(r.out, /not a complete answer/, `created_at ${ca} is not read, so it does not block`);
+    // and the newest run, once it succeeds, makes the head green: reviewed once.
+    M.runs[0].conclusion = "success";
+    await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s2}.json`)), true, `created_at ${ca}: reviewed once green`);
   }
   // (3) PR330-r4-3: a stored verdict outside the runner's schema is never published; the valid one is, once.
   const good = { severity: "low", file: "a.js", line: 3, evidence: "e", consequence: "c" };
@@ -1794,4 +1811,42 @@ test("AT22/AT23 (rule 41, PR330-r4): an unfinished ci-gate run is no conclusion;
     const r2 = await tick([]);
     assert.equal(M.comments.filter((c) => String(c.body).includes(s3)).length, 1, `case ${i}: ${r2.out}`);
   }
+});
+
+test("AT23 (rule 42, PR330-r5-2): a record or stored verdict that is not a regular file stops the tick before any request; the status is read before the comment", async () => {
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const verdict = JSON.stringify({ verdict: "PASS", summary: "ok", findings: [] });
+  const cases = [
+    ["a directory at <sha>.state", (s) => fs.mkdirSync(path.join(W(), `${s}.state`))],
+    ["a directory at <sha>.msg", (s) => fs.mkdirSync(path.join(W(), `${s}.msg`))],
+    ["a symlink at <sha>.label", (s) => fs.symlinkSync("/etc/hostname", path.join(W(), `${s}.label`))],
+    ["a directory at verdicts/<sha>.json", (s) => { fs.rmSync(path.join(dir, "verdicts", `${s}.json`)); fs.mkdirSync(path.join(dir, "verdicts", `${s}.json`)); }],
+  ];
+  for (const [i, [label, damage]] of cases.entries()) {
+    reset(); M.green = true;
+    const s = `4${i}`.repeat(20);
+    fs.mkdirSync(W(), { recursive: true });
+    for (const f of fs.readdirSync(W())) if (f.startsWith(`${s}.`)) fs.rmSync(path.join(W(), f), { recursive: true, force: true });
+    fs.rmSync(path.join(dir, "verdicts", `${s}.json`), { recursive: true, force: true });
+    fs.writeFileSync(path.join(dir, "verdicts", `${s}.json`), verdict);
+    damage(s);
+    M.prs = [{ number: 300 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const r = await tick([]);
+    assert.match(r.out, /is not a regular file \(damaged state\); no status posted this tick/, `${label}: ${r.out}`);
+    assert.notEqual(r.code, 0, label);
+    assert.equal(M.reqs.length, 0, `${label}: no request at all`);
+    assert.equal(M.comments.length, 0, label);
+    // once repaired, the verdict is published once, with its status
+    for (const f of [`${s}.state`, `${s}.msg`, `${s}.label`]) fs.rmSync(path.join(W(), f), { recursive: true, force: true });
+    fs.rmSync(path.join(dir, "verdicts", `${s}.json`), { recursive: true, force: true });
+    fs.writeFileSync(path.join(dir, "verdicts", `${s}.json`), verdict);
+    const r2 = await tick([]);
+    assert.equal(M.comments.filter((c) => String(c.body).includes(s)).length, 1, `${label}: ${r2.out}`);
+    assert.equal(M.statuses.filter((x) => x.sha === s && x.context === "codex-review" && x.state === "success").length, 1, `${label}: ${r2.out}`);
+  }
+  // Source checks: records are installed with mv -fT, and publish reads the status record before its comment POST.
+  const src = fs.readFileSync(WATCH, "utf8");
+  assert.doesNotMatch(src, /mv -f -- /, "every record install uses mv -fT");
+  const pub = src.slice(src.indexOf("publish() {"), src.indexOf("\n}\n", src.indexOf("publish() {")));
+  assert.ok(pub.indexOf('read -r st desc < "$STATE/$sha.state"') >= 0 && pub.indexOf('read -r st desc < "$STATE/$sha.state"') < pub.indexOf('comment "$pr"'), "status read before the comment");
 });
