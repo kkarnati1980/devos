@@ -1188,12 +1188,14 @@ test("AT23 (Codex PR338-r5-1, rule 52): an unterminated state record posts no st
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /cannot read a whole status record/, r.out);
   assert.ok(!M.statuses.some((x) => x.sha === sha && x.context === "codex-review"), "no status from a partial record");
+  assert.ok(!M.comments.some((c) => String(c.body ?? c).includes(sha)), "no verdict comment either (PR339-r1-1)");
   assert.ok(!fs.existsSync(path.join(dir, "watch", `${sha}.statused`)), "never marked posted");
   assert.ok(!fs.existsSync(path.join(dir, "watch", `${sha}.published`)), "never marked published");
   fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), "success Codex PASS (PR145-r1)\n");
   const r2 = await tick([]);
   assert.equal(r2.code, 0, r2.out);
   assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length, 1, "posted once the record is whole");
+  assert.equal(M.comments.filter((c) => String(c.body ?? c).includes(sha)).length, 1, "one verdict comment once the record is whole");
 });
 
 test("AT23 (Codex PR338-r5-2, rule 52): a label record that exists but cannot be read defers the stored verdict, never the fallback label", async () => {
@@ -1237,6 +1239,31 @@ test("AT23 (rule 52, pre-review M1): a failed-attempt count that is not whole ma
   const r2 = await tick([], { REVIEW_RUNNER: failing });
   assert.equal(r2.code, 0, r2.out);
   assert.equal(fs.readFileSync(calls, "utf8").trim().split("\n").length, 1, "the runner is not run again");
+});
+
+test("AT23 (Codex PR339-r1-2, rule 52): a label record that is not whole holds a cached message on the open head and in the drain", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const head = "a8".repeat(20), old = "a9".repeat(20);
+  M.prs = [{ number: 148, draft: false, user: { login: "kkarnati1980" }, head: { sha: head, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  for (const [sha, n] of [[head, 148], [old, 149]]) {
+    fs.writeFileSync(path.join(dir, "watch", `${sha}.msg`), `### Codex review PR${n}-r1 — **PASS**\n\n- **Commit:** \`${sha}\`\n`);
+    fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), `success Codex PASS (PR${n}-r1)\n`);
+    fs.writeFileSync(path.join(dir, "watch", `${sha}.pr`), `${n}\n`);
+    fs.writeFileSync(path.join(dir, "watch", `${sha}.label`), `PR${n}-r1`); // unterminated
+  }
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.equal((r.out.match(/cannot read its review label; publication deferred/g) || []).length, 2, r.out);
+  for (const sha of [head, old]) {
+    assert.ok(!M.statuses.some((x) => x.sha === sha && x.context === "codex-review"), "no status");
+    assert.ok(!M.comments.some((c) => String(c.body ?? c).includes(sha)), "no comment");
+  }
+  for (const [sha, n] of [[head, 148], [old, 149]]) fs.writeFileSync(path.join(dir, "watch", `${sha}.label`), `PR${n}-r1\n`);
+  const r2 = await tick([]);
+  assert.equal(r2.code, 0, r2.out);
+  for (const sha of [head, old]) assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review").length, 1, "published once the label is whole");
 });
 
 test("AT23 (rule 52): no watcher record is read except through rec_line or a checked cap", () => {

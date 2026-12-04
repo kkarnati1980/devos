@@ -540,8 +540,21 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
 }
 
 publish() {  # pr sha -> 0 when comment and final status are both posted (retried on later ticks otherwise)
-  local pr="$1" sha="$2" st desc
+  local pr="$1" sha="$2" st desc line lab
   [[ -s "$STATE/$sha.msg" && -s "$STATE/$sha.state" ]] || { log "PR #$pr ${sha:0:7}: nothing to publish"; return 1; }
+  # Rule 52 (PR338-r5-1, PR339-r1-1 and r1-2): publication is gated as a whole, before any write to GitHub. The state
+  # record is read whole and checked against the form verdict_msg and review_one write, and a label record that
+  # exists must be whole too; otherwise neither the comment nor the status is posted and the SHA stays pending.
+  # Every path that publishes (the open head, a stored verdict, the drain) goes through here.
+  if ! rec_line line "$STATE/$sha.state" || [[ ! "$line" =~ ^(success|failure|error)\ (Codex\ .+)$ ]]; then
+    local hint="rewrite ${sha}.state as '<success|failure|error> Codex <description>'"
+    [[ -s "$VDIR/$sha.json" ]] && hint="remove ${sha}.msg and ${sha}.state to rebuild them from the stored verdict"
+    log "PR #$pr ${sha:0:7}: cannot read a whole status record; publication deferred to the next tick ($hint)"; return 1
+  fi
+  st="${BASH_REMATCH[1]}"; desc="${BASH_REMATCH[2]}"
+  if [[ -e "$STATE/$sha.label" ]] && ! rec_line lab "$STATE/$sha.label"; then
+    log "PR #$pr ${sha:0:7}: cannot read its review label; publication deferred to the next tick (rewrite ${sha}.label)"; return 1
+  fi
   local seen=1
   if [[ ! -e "$STATE/$sha.commented" && -e "$STATE/$sha.comment-tried" ]]; then
     set +e; already_commented "$pr" "$sha"; seen=$?; set -e
@@ -558,15 +571,6 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
     if comment "$pr" "$STATE/$sha.msg"; then touch "$STATE/$sha.commented"; else log "PR #$pr ${sha:0:7}: comment failed; will retry"; fi
   fi
   if [[ ! -e "$STATE/$sha.statused" ]]; then
-    # Rule 52 (PR338-r5-1): the state record is read whole and checked against the form verdict_msg and review_one
-    # write; an unreadable, partial or malformed record posts nothing and the publication stays pending.
-    local line
-    if ! rec_line line "$STATE/$sha.state" || [[ ! "$line" =~ ^(success|failure|error)\ (Codex\ .+)$ ]]; then
-      local hint="rewrite ${sha}.state as '<success|failure|error> Codex <description>'"
-      [[ -s "$VDIR/$sha.json" ]] && hint="remove ${sha}.msg and ${sha}.state to rebuild them from the stored verdict"
-      log "PR #$pr ${sha:0:7}: cannot read a whole status record; status deferred to the next tick ($hint)"; return 1
-    fi
-    st="${BASH_REMATCH[1]}"; desc="${BASH_REMATCH[2]}"
     if set_status "$sha" "$st" "$desc"; then touch "$STATE/$sha.statused"; else log "PR #$pr ${sha:0:7}: status failed; will retry"; fi
   fi
   if [[ -e "$STATE/$sha.commented" && -e "$STATE/$sha.statused" ]]; then touch "$STATE/$sha.published"; return 0; fi
