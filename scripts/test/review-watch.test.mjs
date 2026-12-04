@@ -1196,11 +1196,17 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
     ["a number beyond IEEE double", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":1e400')],
     // PR333-r4-1: the same range applies to an integer literal, which Python would otherwise read as an exact int.
     ["an integer literal beyond IEEE double", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":1' + "0".repeat(400))],
+    // Rule 48 (PR333-r5-1): just past the largest double, which a float conversion rounds back into range.
+    ["a decimal just past the largest double", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":1.7976931348623158e308')],
+    // Pre-review (a1-1a-i-A4) L2: the other rule 47 refusals, each at page level.
+    ["a raw control character in a string", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":"a\tb"')],
+    ["data after the value", (t) => t + " {}"],
+    ["an Infinity member", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":-Infinity')],
     ["a noncharacter", (t) => t.replace('"conclusion":"success"', '"conclusion":"success","x":"\\ufffe"')],
     ["invalid UTF-8 in path", (t) => { const [a, b] = t.split(".github/workflows/"); return Buffer.concat([Buffer.from(a + ".github/workflows/"), Buffer.from([0xff]), Buffer.from(b)]); }],
   ].entries()) {
     reset();
-    const s = `a9f${i.toString(16)}`.repeat(10); scrub(s);   // one hex digit, so 40 characters
+    const s = `ab${i.toString(16).padStart(2, "0")}`.repeat(10); scrub(s);   // two hex digits, so 40 characters
     M.runs = [{ ...ok }]; M.runsRewrite = rw; M.prs = pr(470 + i, s);
     const r = await tick([], { REVIEW_RUNNER: runner });
     assert.match(r.out, /not strict JSON \(rule 47\)/, `${label}: ${r.out.slice(-400)}`);
@@ -2076,6 +2082,21 @@ test("AT23 (rule 42, PR330-r5-2): a record or stored verdict that is not a regul
   const pub = src.slice(src.indexOf("publish() {"), src.indexOf("\n}\n", src.indexOf("publish() {")));
   assert.ok(pub.indexOf('read -r st desc < "$STATE/$sha.state"') >= 0 && pub.indexOf('read -r st desc < "$STATE/$sha.state"') < pub.indexOf('comment "$pr"'), "status read before the comment");
 });
+
+test("AT22 (rule 48, PR333-r4-1 and r5-1): the strict-JSON validator decides the IEEE double range on each number's exact value", () => {
+  // The validator is run directly on single values. Both number forms, both signs, both edges: the largest double and
+  // the smallest subnormal are accepted exactly; anything past them, by however little, is refused.
+  const src = fs.readFileSync(WATCH, "utf8");
+  const py = src.slice(src.indexOf("STRICT_JSON_PY='") + "STRICT_JSON_PY='".length, src.indexOf("\n'\n", src.indexOf("STRICT_JSON_PY='")));
+  const MAX = "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368";
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sj48-")), "v.json");
+  const ok = (v) => { fs.writeFileSync(f, `{"x":${v}}`); try { execFileSync("python3", ["-I", "-c", py, f], { stdio: "ignore" }); return true; } catch { return false; } };
+  for (const v of ["0", "-0", "1", "0.5", "1.7976931348623157e308", "-1.7976931348623157e308", MAX, "-" + MAX, "5e-324", "1e308", "123456789012345678901234567890"])
+    assert.equal(ok(v), true, `accepted: ${v.slice(0, 40)}`);
+  for (const v of ["1.7976931348623158e308", "-1.7976931348623158e308", "1.79769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368000001e308",
+    (BigInt(MAX) + 1n).toString(), "-" + (BigInt(MAX) + 1n).toString(), "1" + "0".repeat(400), "1" + "0".repeat(5000), "1e400", "1e-400", "-1e-400", "2e-324", "4.9406564584124654e-324", "1e999999999"])
+    assert.equal(ok(v), false, `refused: ${v.slice(0, 40)}`);
+});
 test("AT22 (rule 47, PR333-r3-1): the watcher runs only with a working strict-JSON validator, probed before any request", async () => {
   const realPy = execFileSync("sh", ["-c", "command -v python3"], { encoding: "utf8" }).trim();
   // A python3 that accepts everything (lenient), one that refuses everything, and none at all each stop the tick; the
@@ -2110,7 +2131,7 @@ test("AT22 (rule 45, PR332-r2-1, r4-1): the watcher runs only on a jq that keeps
       const fake = answer === null ? "" : `[ "$#" = 2 ] && [ "$1" = -r ] && [ "$2" = tostring ] && { cat >/dev/null; [ -n "${answer}" ] && echo "${answer}"; exit 0; }\n`;
       fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\n[ "$1" = --version ] && { echo jq-1.7.1; exit 0; }\n${fake}exec ${realJq} "$@"\n`, { mode: 0o755 });
       const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
-      if (runs) assert.doesNotMatch(r.out, /this jq rounds numbers/, r.out.slice(-300));
+      if (runs) { assert.doesNotMatch(r.out, /this jq rounds numbers/, r.out.slice(-300)); assert.ok(M.reqs.length > 0, `the real jq: the tick goes on to its requests: ${r.out.slice(-300)}`); }
       else {
         assert.equal(r.code, 1, `${answer || "no answer"}: ${r.out}`);
         assert.match(r.out, /ERROR this jq rounds numbers/, r.out);
