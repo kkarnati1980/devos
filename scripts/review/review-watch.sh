@@ -613,9 +613,18 @@ for i in $(seq 0 $((count - 1))); do
     tried[$sha]=1
     if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; continue; fi
     label="$(cat "$STATE/$sha.label" 2>/dev/null || echo "PR${pr}-manual")"
-    echo "$pr" > "$STATE/$sha.pr"   # recorded before publishing, so the drain can finish it later
-    echo "${contract:-unknown}" > "$STATE/$sha.contract"   # rule 36
-    verdict_msg "$sha" "$label" "${contract:-unknown}" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
+    # Codex PR326-r3-2: the contract recorded at review time (before the runner ran) is the one the verdict names;
+    # the PR body's current line is used, and recorded, only when no review record exists (a manual run).
+    local_contract=""
+    if [[ -e "$STATE/$sha.contract" ]]; then
+      cap local_contract cat -- "$STATE/$sha.contract" && [[ -n "$local_contract" ]] \
+        || { log "PR #$pr ${sha:0:7}: cannot read the recorded contract; retry next tick"; continue; }
+    else
+      local_contract="${contract:-unknown}"
+      echo "$local_contract" > "$STATE/$sha.contract" || { log "PR #$pr ${sha:0:7}: cannot record the contract; retry next tick"; continue; }   # rule 36
+    fi
+    echo "$pr" > "$STATE/$sha.pr" || { log "PR #$pr ${sha:0:7}: cannot record the PR number; retry next tick"; continue; }   # so the drain can finish it later
+    verdict_msg "$sha" "$label" "$local_contract" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
     publish "$pr" "$sha" && log "PR #$pr ${sha:0:7}: stored verdict published"
     continue
   fi
@@ -667,6 +676,11 @@ review_one() {  # pr sha contract
     cap fp cat -- "$f" || { log "PR #$pr: cannot read ${f##*/}; no review this tick"; return 0; }
     # Codex PR326-r2-2: this SHA's own record is written before its runner runs, so it never counts as an earlier round.
     [[ "$f" == "$STATE/$sha.pr" ]] && continue
+    # Rule 38 (Codex PR326-r3-1): a round is a SHA that was reviewed, so a .pr counts only beside its stored verdict, a
+    # message, or a finished publication. A record left by a busy runner, a retry or a stop before the runner stored
+    # anything is never a round.
+    local fs="${f%.pr}"; fs="${fs##*/}"
+    [[ -s "$VDIR/$fs.json" || -s "$STATE/$fs.msg" || -e "$STATE/$fs.published" || -e "$STATE/$fs.done" ]] || continue
     [[ "$fp" == "$pr" ]] && round=$((round + 1))
   done
   label="PR${pr}-r${round}"
@@ -688,6 +702,7 @@ review_one() {  # pr sha contract
   # Rule 33: the only grep -q left; a match only holds the review back (fail safe), it never authorises an action.
   if grep -q "another review is running" "$TMP/run.safe"; then
     log "PR #$pr: runner busy (manual review in progress); retry next tick"
+    rm -f -- "$STATE/$sha.pr" "$STATE/$sha.label" "$STATE/$sha.contract" || log "PR #$pr ${sha:0:7}: cannot remove the review records"   # PR326-r3-1
     set_status "$sha" pending "Codex review queued (runner busy)" || true
     return 0
   fi

@@ -1399,3 +1399,48 @@ test("AT23 (rule 36, PR326-r2-2): the review's PR, label and contract are record
   assert.equal(c.length, 1);
   assert.match(c[0].body, /PR196-r1/);
 });
+
+test("AT23 (rule 38, PR326-r3-1): a busy runner or a stop before any verdict never uses up a round; the first real review is r1", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "f6a7b8c9".repeat(5), next = "a7b8c9d0".repeat(5), third = "b8c9d0e1".repeat(5);
+  M.green = true;
+  const pr = (s) => [{ number: 197, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  M.prs = pr(sha);
+  const busy = path.join(dir, "runner-busy.sh");
+  fs.writeFileSync(busy, "#!/usr/bin/env bash\necho 'another review is running'\nexit 1\n", { mode: 0o755 });
+  const rb = await tick([], { REVIEW_RUNNER: busy });
+  assert.match(rb.out, /runner busy/, rb.out);
+  assert.ok(!fs.existsSync(path.join(W(), `${sha}.pr`)), "a busy runner leaves no review record");
+  // A stop after the records were written but before the runner stored anything: the record stays, yet is no round.
+  M.prs = pr(next);
+  const stop = path.join(dir, "runner-stop0.sh");
+  fs.writeFileSync(stop, "#!/usr/bin/env bash\nkill -9 $PPID\n", { mode: 0o755 });
+  await tick([], { REVIEW_RUNNER: stop });
+  assert.ok(fs.existsSync(path.join(W(), `${next}.pr`)));
+  M.prs = pr(third);
+  const ok = path.join(dir, "runner-ok38.sh");
+  fs.writeFileSync(ok, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const r = await tick([], { REVIEW_RUNNER: ok });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /reviewing as PR197-r1 /, r.out);
+});
+
+test("AT23 (rule 36, PR326-r3-2): a stored verdict is published with the contract recorded at review time, not the PR body's new line", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "c9d0e1f2".repeat(5);
+  M.green = true;
+  const pr = (c) => [{ number: 198, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: `Review-Contract: ${c}` }];
+  M.prs = pr("docs/modules/S4.md");
+  const runner = path.join(dir, "runner-stop2.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\nkill -9 $PPID\n`, { mode: 0o755 });
+  await tick([], { REVIEW_RUNNER: runner });
+  M.prs = pr("docs/modules/other.md");   // the body changes, the head does not
+  const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.equal(r2.code, 0, r2.out);
+  const c = M.comments.filter((x) => String(x.body).includes(sha));
+  assert.equal(c.length, 1, r2.out);
+  assert.match(c[0].body, /\*\*Contract:\*\* `docs\/modules\/S4\.md`/);
+  assert.match(c[0].body, /PR198-r1/);
+});
