@@ -141,11 +141,12 @@ export function linearTeardownOps(db: PrismaLike, api: LinearTeardownApi, projec
           await guard();
           try { await api.archiveProject(item.externalId); removed = true; return; } catch (e) {
             // DEVOS-284 part c (M2.6 "DEVOS-284 decisions" 9): Linear did not accept the archive when it answered the
-            // call (HTTP 2xx) with GraphQL errors, or with `success: false`: both are `code === "graphql"`, whatever the
-            // error code. The proof that nothing was archived is the strict re-read below, not the error's code. A
-            // network, timeout, HTTP status (4xx/5xx), rate limit, missing key or unconfirmed answer (`bad-response`)
+            // call (HTTP 2xx) with GraphQL errors and no result (`data` absent, null or `{ projectArchive: null }`), or
+            // with `success: false` (`noResult`), whatever the error code. The proof that nothing was archived is the
+            // strict re-read below, not the error's code. A partial or malformed `data` (the write may have happened),
+            // a network, timeout, HTTP status (4xx/5xx), rate limit, missing key or unconfirmed answer (`bad-response`)
             // never leads to the trash.
-            if (!(e instanceof LinearError && e.code === "graphql")) throw e;
+            if (!(e instanceof LinearError && e.code === "graphql" && e.noResult)) throw e;
           }
           // Pre-review (r5, low): re-read the project under the lock before the trash. Already archived or gone reads as
           // removed (never written again, contract item 3); a project no longer marked as ours is never trashed.
