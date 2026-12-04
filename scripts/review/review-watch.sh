@@ -399,9 +399,29 @@ rerun_cigate() {  # sha
   grep -q 'FLOOR-GUARD KEEP ' <<<"$(jq -r .summary "$VDIR/$sha.json")" || return 0
   id="$(cat "$STATE/$sha.fgred")"
   [[ "$id" =~ ^[0-9]{1,20}$ ]] || { log "${sha:0:7}: no ci-gate run to re-run"; [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun"; return 0; }
-  # Pre-review L1: a run that is no longer failed (re-run by hand, or in progress) is never POSTed again.
-  local conc
-  conc="$(gh_api GET "/repos/$REPO/actions/runs/$id" | jq -r '"\(.status) \(.conclusion)"')" || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
+  # Pre-review L1: a run that is no longer failed (re-run by hand and green, say) is never POSTed again; a run still in
+  # progress is read again each tick and decided only once it has finished (rule 41 below).
+  # a1-1a-i-B1 (DEVOS-280; the rerun_cigate half of rules 41, 43, 45 and 47): the single-run answer is a proof only
+  # when it is read whole. It is kept as bytes in a file (never a shell variable or a pipe), accepted by the strict-JSON
+  # validator (rule 47), and only then read by jq from that file. It must be one complete run by RUN_DEF, the same
+  # definition ci_green uses (rule 41: a documented status and, once completed, a documented conclusion, key present),
+  # and it must be the run asked for (rule 43), compared as jq's canonical integer text (rule 45: safe_id refuses 777.0).
+  # Any other answer is read again next tick: never POSTed, never marked done.
+  local rj conc
+  rj="$(mktemp "$TMP/run.XXXXXX")" || { log "${sha:0:7}: cannot make a place for ci-gate run $id; retry next tick"; return 0; }
+  gh_api GET "/repos/$REPO/actions/runs/$id" > "$rj" || { rm -f "$rj"; log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
+  strict_json "$rj" || { rm -f "$rj"; log "${sha:0:7}: ci-gate run $id is not strict JSON (rule 47); retry next tick"; return 0; }
+  cap conc jq -r -s --arg id "$id" "$RUN_DEF"' if length == 1 and (.[0] | run_ok) and (.[0].id | tostring) == $id
+      then .[0] | "\(.status) \(.conclusion)" else "bad" end' "$rj" \
+    || { rm -f "$rj"; log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
+  rm -f "$rj"
+  [[ "$conc" != bad ]] || { log "${sha:0:7}: ci-gate run $id is not a complete answer (status, conclusion, id); retry next tick"; return 0; }
+  # Rule 41 (Codex PR330-r4-1): only a final answer is a conclusion. A run that is not completed proves neither "failed"
+  # nor "not failed", so it is read again next tick and never marked done.
+  if [[ "$conc" != completed\ * ]]; then
+    log "${sha:0:7}: ci-gate run $id is '$conc' (not finished); read again next tick"
+    return 0
+  fi
   if [[ "$conc" != "completed failure" ]]; then
     log "${sha:0:7}: ci-gate run $id is '$conc', not failed; no re-run needed"
     [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun"

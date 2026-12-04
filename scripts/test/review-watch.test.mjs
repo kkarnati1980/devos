@@ -17,7 +17,7 @@ const PR_SHA = "d".repeat(40);
 
 let srv, port, dir;
 let M;
-const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, runsTotal: null, runsOnePage: false, runsRewrite: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
+const reset = () => (M = { reqs: [], runDrop: null, runRewrite: null, statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, runsTotal: null, runsOnePage: false, runsRewrite: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
 
 before(async () => {
   reset();
@@ -61,7 +61,9 @@ before(async () => {
       if (rg && req.method === "GET") {
         const id = Number(rg[1]);
         const st = (M.runState && M.runState[id]) || (M.reruns.includes(id) ? ["in_progress", null] : ["completed", "failure"]);
-        return send(200, { id, status: st[0], conclusion: st[1] });
+        const run = { id, status: st[0], conclusion: st[1] };
+        if (M.runDrop) { delete run[M.runDrop]; M.runDrop = null; } // a1-1a-i-B1 (rule 41): one incomplete answer
+        return send(200, M.runRewrite ? M.runRewrite(JSON.stringify(run)) : run);   // rules 43, 45, 47: raw answer text
       }
       if (rr && req.method === "POST") {
         if (M.failRerun) return send(403, { message: "Resource not accessible by personal access token" });
@@ -850,6 +852,48 @@ test("AT22: a PASS with FLOOR-GUARD KEEP re-runs the failed ci-gate run once; a 
   await tick([], { REVIEW_RUNNER: keep });
   await tick([], { REVIEW_RUNNER: keep });
   assert.deepEqual(M.reruns, []);
+});
+
+// a1-1a-i-B1 (DEVOS-280, the rerun_cigate half of rules 41, 43, 45 and 47; first part of the #335 split): the ci-gate
+// run read before a re-run is a proof only when it is read whole. Every case below fails on main 57653014.
+test("AT22 (a1-1a-i-B1, rules 41, 43, 45 and 47): the ci-gate re-run reads back the run it asked for, whole; anything else is read again", async () => {
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  const keep = path.join(dir, "runner-b1.sh");
+  fs.writeFileSync(keep, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:7 build step only", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const setup = (s, n) => {
+    reset(); clear(); fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+    M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+      { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+    M.prs = [{ number: n, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  };
+  const done = (s) => fs.existsSync(path.join(W(), `${s}.cigate-rerun`));
+  // Each refused answer: no POST and not marked done; the complete answer on the next tick re-runs run 777 once.
+  const cases = [
+    ["no status key", () => { M.runDrop = "status"; }, /not a complete answer/],
+    ["no conclusion key", () => { M.runDrop = "conclusion"; }, /not a complete answer/],
+    ["an empty conclusion", () => { M.runState = { 777: ["completed", ""] }; }, /not a complete answer/],
+    ["an undocumented status", () => { M.runState = { 777: ["done", "failure"] }; }, /not a complete answer/],
+    ["another run's answer (rule 43)", () => { M.runRewrite = (t) => t.replace('"id":777', '"id":778'); }, /not a complete answer/],
+    ["the id written 777.0 (rule 45)", () => { M.runRewrite = (t) => t.replace('"id":777', '"id":777.0'); }, /not a complete answer/],
+    ["a list instead of one run", () => { M.runRewrite = (t) => `[${t}]`; }, /not a complete answer/],
+    ["a repeated conclusion (rule 47)", () => { M.runRewrite = (t) => t.replace('"conclusion":"failure"', '"conclusion":"success","conclusion":"failure"'); }, /ci-gate run 777 is not strict JSON \(rule 47\)/],
+    ["an integer literal beyond IEEE double (rule 47)", () => { M.runRewrite = (t) => t.replace('"id":777', '"x":1' + "0".repeat(400) + ',"id":777'); }, /ci-gate run 777 is not strict JSON \(rule 47\)/],
+    ["an unfinished run (rule 41, PR330-r4-1)", () => { M.runState = { 777: ["in_progress", null] }; }, /ci-gate run 777 is 'in_progress null' \(not finished\); read again next tick/],
+  ];
+  for (const [i, [label, arm, why]] of cases.entries()) {
+    const s = ("b1" + i.toString(16).padStart(2, "0")).repeat(10); setup(s, 600 + i);
+    arm();
+    const r1 = await tick([], { REVIEW_RUNNER: keep });
+    assert.equal(r1.code, 0, `${label}: ${r1.out}`);
+    assert.match(r1.out, why, `${label}: ${r1.out.slice(-600)}`);
+    assert.deepEqual(M.reruns, [], `${label}: no re-run`);
+    assert.equal(done(s), false, `${label}: not marked done`);
+    M.runRewrite = null; M.runState = null; M.runDrop = null;
+    const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+    assert.equal(r2.code, 0, `${label}: ${r2.out}`);
+    assert.deepEqual(M.reruns, [777], `${label}: the complete answer re-runs once: ${r2.out.slice(-600)}`);
+    assert.equal(done(s), true, `${label}: marked done after the POST`);
+  }
 });
 
 // Part a0 (DEVOS-282): a $DIR with a token-only env file and a runner that marks that it ran. Part a1 (DEVOS-280)
