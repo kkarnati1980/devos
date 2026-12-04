@@ -1089,6 +1089,17 @@ test("AT23 (Codex PR338-r1-3, rule 34): a heartbeat whose body write fails posts
   assert.equal(beats().length, 1, "the next tick posts");
 });
 
+test("AT23 (Codex PR338-r2-1, AT9): a 2xx answer is never turned into a failure by the header store; a failed store leaves no header file", () => {
+  const src = fs.readFileSync(WATCH, "utf8");
+  const body = src.slice(src.indexOf("gh_api() {"), src.indexOf("\n}\n", src.indexOf("gh_api() {")));
+  const code = body.split("\n").filter((l) => !/^\s*#/.test(l));
+  const iCode = code.findIndex((l) => /\[\[ "\$code" =~ \^2 \]\] \|\| \{/.test(l));
+  const iStore = code.findIndex((l) => /printf '%s' .*> "\$TMP\/resp\.hdr\.json" \|\|/.test(l));
+  assert.ok(iCode >= 0 && iStore > iCode, "the headers are stored only after the 2xx check");
+  assert.doesNotMatch(code[iStore], /return/, "a failed header store does not fail the request");
+  assert.match(code[iStore], /rm -f -- "\$TMP\/resp\.hdr\.json"/, "a failed store removes the file");
+});
+
 // Part a0 (DEVOS-282): a $DIR with a token-only env file and a runner that marks that it ran. Part a1 (DEVOS-280)
 // extends it with the App key and the isolation launcher.
 function appDir() {

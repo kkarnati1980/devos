@@ -263,8 +263,13 @@ gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an erro
   # Pre-review 1: the sentinel x must not hide curl's own exit (a cut-short 2xx body is exit 18), so it is kept.
   out="$(curl "${args[@]}" "$API$path"; c=$?; printf x; exit "$c")" || { log "curl failed: $method $path"; return 1; }
   out="${out%x}"; code="${out%%$'\n'*}"
-  if [[ "$out" == *$'\n'* ]]; then printf '%s' "${out#*$'\n'}" > "$TMP/resp.hdr.json" || { log "cannot store the answer's headers: $method $path"; return 1; }; fi
   [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; return 1; }
+  # Codex PR338-r2-1: the headers are stored only after GitHub's answer is known to be 2xx, and a failed store never
+  # turns that answer into a failure (a POST GitHub accepted would be sent again next tick, e.g. a second verdict
+  # status). The file is removed instead, so a reader that needs GitHub's time (the heartbeat) finds none and posts nothing.
+  if [[ "$out" == *$'\n'* ]]; then
+    printf '%s' "${out#*$'\n'}" > "$TMP/resp.hdr.json" || { rm -f -- "$TMP/resp.hdr.json"; log "cannot store the answer's headers (answer kept): $method $path"; }
+  fi
   cat "$TMP/resp"
 }
 redact() { sed -E 's/(sk-[A-Za-z0-9_*.-]{6})[A-Za-z0-9_*.-]*/\1[redacted]/g; s/(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/\1[redacted]/g'; }
