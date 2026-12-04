@@ -1245,6 +1245,22 @@ test("AT23 (PR323-r3-1, rule 30): a token read that fails after printing the who
   } finally { fs.rmSync(shim, { recursive: true, force: true }); }
 });
 
+test("AT23 (rule 30, pre-review a1-1a-i-B M1): a long body of Review-Contract lines never stops the tick; no first match by head -n1", async () => {
+  const src = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  assert.doesNotMatch(src, /\|\s*head -n ?1/, "first matches are taken by sed's own q");
+  reset(); clear(); fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const runner = path.join(dir, "runner-m1.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  M.green = true;
+  const body = "Review-Contract: docs/modules/S4.md\n".repeat(1700);   // about 60 KB, under GitHub's 65,536 limit
+  const s1 = "c30d".repeat(10), s2 = "c30e".repeat(10);
+  M.prs = [{ number: 601, draft: false, user: { login: "someone-else" }, head: { sha: s1, repo: { full_name: "kkarnati1980/devos" } }, body },
+    { number: 602, draft: false, user: { login: "kkarnati1980" }, head: { sha: s2, repo: { full_name: "kkarnati1980/devos" } }, body }];
+  const r = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r.code, 0, r.out.slice(-400));
+  assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s2}.json`)), true, `the trusted PR is still reviewed: ${r.out.slice(-400)}`);
+});
+
 test("AT23 (PR323-r5-1, rule 32): no command substitution is tested inside [[ ]] or (( )); a failing uid read stops the tick", async () => {
   const src = fs.readFileSync(WATCH, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
   // a1-1a pre-review 2: any `$(` between `[[` and its `]]` (whatever brackets come between), inside `(( ))`, or as a case word.
