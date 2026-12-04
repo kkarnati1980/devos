@@ -637,7 +637,10 @@ for i in $(seq 0 $((count - 1))); do
   pr="$(jq -r ".[$i].number" <<<"$prs")"
   sha="$(jq -r ".[$i].head.sha" <<<"$prs")"
   draft="$(jq -r ".[$i].draft" <<<"$prs")"
-  contract="$(jq -r ".[$i].body // \"\"" <<<"$prs" | sed -n 's/^[[:space:]]*Review-Contract:[[:space:]]*\(docs\/[A-Za-z0-9._/-]*\.md\)[[:space:]]*$/\1/p' | head -n1)"
+  # Rule 41 (pre-push review 4): the body is read by cap, so a jq failure stops here instead of reading as "no line".
+  # A null body (validated above) is a PR with no description, which really has no Review-Contract line.
+  cap prbody jq -r ".[$i].body // \"\"" <<<"$prs" || die "cannot read PR #$pr's body"
+  contract="$(printf '%s\n' "$prbody" | sed -n 's/^[[:space:]]*Review-Contract:[[:space:]]*\(docs\/[A-Za-z0-9._/-]*\.md\)[[:space:]]*$/\1/p' | head -n1)"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { log "PR #$pr: bad head sha"; continue; }
   # DEVOS-115: never review, publish or drain for a PR from a fork or an author not on REVIEW_AUTHORS.
   if ! jq -c ".[$i]" <<<"$prs" | trusted_pr; then
