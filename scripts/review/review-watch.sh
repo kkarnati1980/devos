@@ -254,7 +254,7 @@ gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR3
   while :; do
     gh_api GET "${path}&per_page=100&page=${page}" > "$chunk" || { rm -f "$acc" "$chunk"; return 1; }
     if [[ -n "$strict" ]]; then
-      # Rule 45 (design note after Codex PR332-r1): total_count's jq text is a canonical integer (digits, no sign,
+      # Rule 45 (see RUN_DEF): total_count's jq 1.7 text is plain digits, so its value is exactly that integer (no sign,
       # point or exponent); any other text, such as 1.000, is not an answer GitHub gives, so the list is unreadable.
       t="$(jq -e '.total_count | select(type == "number" and (tostring | test("^(0|[1-9][0-9]{0,15})$")))' "$chunk" 2>/dev/null)" && [[ "$t" =~ ^(0|[1-9][0-9]{0,15})$ ]] \
         && [[ -z "$total" || "$t" == "$total" ]] || { log "no consistent total_count: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
@@ -304,13 +304,15 @@ FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, n
 # (1..2^53-1), so jq neither rounds it nor prints it in E notation; and an answer must be consistent with itself:
 # workflow_id and path name one workflow both ways (one path per workflow_id, one workflow_id per path), or the
 # list is unreadable.
-# Rule 45 (design note after Codex PR332-r1, closing the class PR331-r5-1, the A2 pre-review and PR332-r1 hit): every
-# number the workflow-run reads use (a run id, a workflow_id, the strict list's total_count) must have a canonical
-# integer as jq's text for it: digits only, no leading zero, sign, point or exponent. (hb_newest's total_count is a
-# DEVOS-280 follow-up.) jq 1.7 keeps a number's source text and compares it as a double, so a value
-# check (`. == floor`) passes 4503599627370496.1 and the text of 100E1 is not its value; checking jq's text proves both
-# the form and, with the range bound, the value. Any other form makes the answer unreadable (3). This needs jq 1.7 or
-# later, which the watcher checks at start (PR332-r2-1).
+# Rule 45 (design note after Codex PR332-r1, restated after PR332-r3): a number the workflow-run reads use (a run id,
+# a workflow_id, the strict list's total_count) counts only when the decimal value GitHub sent is exactly the integer
+# used. jq 1.7 keeps a number's decimal value (not its bytes) and its text for it is plain digits exactly when that
+# value is an integer with no fraction or exponent left: 1e0, 1.0e1 and 0.1e1 are exactly 1, 10 and 1 and print so,
+# while 4503599627370496.1 prints its fraction. So the test is: jq's text is plain digits (no leading zero, at most 16)
+# and, for ids, the value is 1..2^53-1. Forms that are integers but print otherwise (1.000, 100E1, 1E+1) are refused;
+# that fails closed, and GitHub sends none of them. The bytes are never the test, and neither is a double check
+# (`. == floor` passes 4503599627370496.1). This needs jq 1.7 or later, which the watcher checks at start (PR332-r2-1).
+# (hb_newest's total_count is a DEVOS-280 follow-up.)
 RUN_DEF='def safe_id: type == "number" and (tostring | test("^[1-9][0-9]{0,15}$")) and . <= 9007199254740991;
   def run_ok: type == "object" and (.id | safe_id)
     and (.status | type) == "string"
