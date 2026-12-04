@@ -2,7 +2,7 @@
 
 - **Linear:** DEVOS-74 (amended by DEVOS-83, DEVOS-82, DEVOS-87, DEVOS-90, DEVOS-114) · P1 · Lane C · critical path (blocks DEVOS-47, the G1 gate)
 - **Depends on:** M0.3 (read-only deploy key `/root/.ssh/devos_ro`), the review watcher (DEVOS-60: `codex-review` commit status and the GitHub token in `/root/.devos/github-review.env`), M0.4 (local Coolify API on `http://localhost:8000/api/v1`).
-- **Owned files:** `scripts/server/server-agent.sh` (v1.4.0), `scripts/server/install-server-agent.sh` (v1.3.0), `scripts/server/coolify-token-check.sh` (v1.0.1), `scripts/server/checks/*.sh`, `scripts/test/server-agent.test.mjs`, this contract.
+- **Owned files:** `scripts/server/server-agent.sh` (v1.4.0), `scripts/server/install-server-agent.sh` (v1.3.0), `scripts/server/coolify-token-check.sh` (v1.0.1), `scripts/server/checks/*.sh`, `scripts/test/server-agent.test.mjs`, `scripts/test/teardown-log-check.test.mjs`, this contract.
 - **Approved by KK:** 6 Nov 2026 (DEVOS-74). It removes the need for KK at the server terminal after one install.
 - **Applies:** ADR-0011 (timeouts on every outbound call, retries only for safe operations), D1 (merge and deploy only on green CI + Codex PASS for the exact SHA), the continuous-build runbook (no runner access to the server; one installer that KK runs once).
 
@@ -163,7 +163,8 @@ On a connection error curl prints `%{http_code}` as `000` itself, and the old `|
 
 **Decisions.**
 - Informational: exit 0 whenever the log was read, whatever it shows; 1 when docker, the log read or jq fails; 3 when DevOS is not deployed. A purge stop is diagnosed from its lines, never turned into a server-check failure here (G2's own check, `g2-run`, decides pass or fail).
-- No app change: the teardown job's log lines already carry only fixed codes. Rebuilding every printed line from shape-checked fields means even an unexpected log line can only be dropped, never echoed. Codes are lowercase-only, so a mixed-case token cannot pass as a code.
+- Codex PR336-r1 design note: a code or reason is printed only when every part between `:` `/` `-` `_` `.` is a short lowercase word (at most 16 letters) or a short number (at most 4 digits). Real codes are built from such words; a key or token is a long random run of letters and digits, so no token-shaped value can reach the comment, whatever its prefix or case. The newest `api-started` line is picked separately, so later teardown lines cannot push it out.
+- No app change: the teardown job's log lines already carry only fixed codes. Rebuilding every printed line from shape-checked fields means even an unexpected log line can only be dropped, never echoed.
 - A log over the 64 MB cap keeps its newest bytes (docker writes oldest first; `tail -c` holds one byte over the cap, so the cut is found by size, never by a signal) and the first line says so; it is never failed. `TEARDOWN_LOG_MAX_BYTES` can only lower the cap (the tests use it).
 - Limit: the log covers the current container only, so a stop from before the last deploy is not shown. The next purge attempt after this deploy is.
 

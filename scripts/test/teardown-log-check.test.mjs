@@ -81,12 +81,12 @@ test("AT-TL3: a line with free text, an extra-shaped field or a bad id is droppe
 });
 
 test("AT-TL4: only the newest lines are shown (bounded under the agent's 20-line comment)", () => {
-  const many = Array.from({ length: 40 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `c${i}` }));
+  const many = Array.from({ length: 40 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `code-${i}` }));
   const r = run(many);
   assert.equal(r.code, 0);
   const out = r.out.trim().split("\n");
   assert.equal(out.length, 2 + 15);
-  assert.match(out[out.length - 1], /code=c39$/);
+  assert.match(out[out.length - 1], /code=code-39$/);
   assert.match(out[0], /40 line\(s\) kept/);
 });
 
@@ -105,12 +105,12 @@ test("AT-TL5: jq missing is a failure (1)", () => {
 });
 
 test("AT-TL5: a log over the byte cap is read cut short (exit 0, reported), not failed", () => {
-  const many = Array.from({ length: 3000 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `c${i}` }));
+  const many = Array.from({ length: 3000 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `code-${i}` }));
   const r = run(many, { TEARDOWN_LOG_MAX_BYTES: "4096" });
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /read cut short: only the newest 4096 bytes/);
-  assert.match(r.out, /code=c2999\n?$/);
-  assert.doesNotMatch(r.out, /code=c0\b/);
+  assert.match(r.out, /code=code-2999\n?$/);
+  assert.doesNotMatch(r.out, /code=code-0\b/);
 });
 
 test("AT-TL5: a docker logs timeout (124) or a jq failure at run time is a failure (1)", () => {
@@ -121,4 +121,24 @@ test("AT-TL5: a docker logs timeout (124) or a jq failure at run time is a failu
   const r = run([{ ts, msg: "teardown-purged" }], {}, { jq: false, extra: dir });
   assert.equal(r.code, 1);
   assert.match(r.out, /jq failed \(exit 5\)/);
+});
+
+test("AT-TL3: a token-shaped value without spaces (any prefix, lowercase) is dropped, never printed", () => {
+  const tok = "lin_api_" + "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0";
+  const r = run([
+    { ts, level: "warn", msg: "teardown-purge-stopped", code: tok },
+    { ts, level: "warn", msg: "teardown-purge-stopped", code: "provider_error", reason: `delete:linear/project:${tok}` },
+    { ts, level: "warn", msg: "teardown-purge-stopped", code: "provider_error", reason: "delete:linear/project:abcdefghijklmnopqrstuvwxyz" },
+  ]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /0 line\(s\) kept, 3 dropped/);
+  assert.doesNotMatch(r.out, /lin_api|a1b2c3|abcdefghijklmnopq/);
+});
+
+test("AT-TL2: the newest api-started line is shown even after more than 2,000 teardown lines", () => {
+  const many = Array.from({ length: 2100 }, (_, i) => ({ ts, level: "info", msg: "teardown-purge-skipped", code: `code-${i}` }));
+  const r = run([{ ts, level: "info", msg: "api-started", teardownSweep: true, linearSync: false }, ...many]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /api-started: [^ ]+ teardownSweep=true linearSync=false/);
+  assert.match(r.out, /2000 line\(s\) kept/);
 });

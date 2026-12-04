@@ -2,7 +2,7 @@
 # DevOS server check (DEVOS-284 follow-up, docs/modules/server-agent.md "teardown-log.sh"): shows the teardown job's own
 # log lines from the running API container, so a purge that stops can be diagnosed from the server-check comment.
 # The teardown job logs only fixed codes (never provider text, never a secret: teardown-sweep.ts `stopReason`), and this
-# check prints nothing it has not rebuilt from fields that match a fixed shape: `ts`, `msg` (teardown-*), `code`,
+# check prints nothing it has not rebuilt from fields that match a fixed shape (codes and reasons only of short words): `ts`, `msg` (teardown-*), `code`,
 # `reason`, and the first 8 characters of `projectId` / `approvalId`. Any other line or field is dropped and counted.
 # It also prints whether the newest `api-started` line has the teardown job and the Linear sync on.
 # Informational: exit 0 whenever the log was read (whatever it says), 1 when docker or jq fails, 3 (skipped) when
@@ -32,17 +32,30 @@ st="${PIPESTATUS[*]}"
 [[ "$st" == "0 0" ]] || { echo "teardown-log: the container log could not be read (exit status docker/tail: ${st// //})"; exit 1; }
 size="$(wc -c < "$TMP")"; size="${size//[^0-9]/}"
 cut=""; (( size > MAX_BYTES )) && cut=" (read cut short: only the newest ${MAX_BYTES} bytes)"
-# NUL bytes become \001 so jq refuses them. grep exits 1 when nothing matched (not an error).
-raw="$( { tail -c "$MAX_BYTES" "$TMP" | tr '\000' '\001' | grep -a -E '"msg":"(teardown-[a-z-]{1,40}|linear-teardown-off|api-started)"' | tail -n 2000; printf 'rc=%s' "${PIPESTATUS[*]}"; } )"
-st="${raw##*rc=}"; out="${raw%rc=*}"
-ST_RE='^0 0 [01] 0$'
-[[ "$st" =~ $ST_RE ]] || { echo "teardown-log: the container log could not be filtered (exit status tail/tr/grep/tail: ${st// //})"; exit 1; }
+# NUL bytes become \001 so jq refuses them. grep exits 1 when nothing matched (not an error). The newest api-started
+# line is picked on its own, so any number of teardown lines after it cannot push it out of the 2,000-line window.
+pick() { # $1 = msg pattern, $2 = how many of the newest matches
+  local r s
+  r="$( { tail -c "$MAX_BYTES" "$TMP" | tr '\000' '\001' | grep -a -E "\"msg\":\"($1)\"" | tail -n "$2"; printf 'rc=%s' "${PIPESTATUS[*]}"; } )"
+  s="${r##*rc=}"
+  [[ "$s" =~ ^0\ 0\ [01]\ 0$ ]] || { echo "teardown-log: the container log could not be filtered (exit status tail/tr/grep/tail: ${s// //})"; return 1; }
+  printf '%s' "${r%rc=*}"
+}
+started="$(pick 'api-started' 1)" || { printf '%s\n' "$started"; exit 1; }
+teardown="$(pick 'teardown-[a-z-]{1,40}|linear-teardown-off' 2000)" || { printf '%s\n' "$teardown"; exit 1; }
+out="$teardown"; [[ -n "$started" ]] && out="$started"$'\n'"$teardown"
 
 read -r -d '' SHAPE <<'JQ'
-def code: type == "string" and test("\\A[a-z0-9][a-z0-9_:/.-]{0,79}\\z");
+# Design note (Codex PR336-r1): a value is printed only when every part between separators is a short lowercase
+# word (at most 16 letters) or a short number (at most 4 digits). Real codes and reasons are made of such words
+# (`delete:linear/project:linear-project-trash:http-400-graphql-bad-user-input`); a token or key is a long random run
+# of letters and digits, so no token-shaped value can reach the comment, whatever its prefix.
+def words: type == "string" and (split(":") | map(split("/")) | flatten | map(split("-")) | flatten | map(split("_")) | flatten | map(split(".")) | flatten
+  | all(test("\\A([a-z]{1,16}|[0-9]{1,4})\\z")));
+def code: type == "string" and test("\\A[a-z0-9][a-z0-9_:/.-]{0,79}\\z") and words;
 def uuid: type == "string" and test("\\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\z");
 # A stop reason (teardown-sweep.ts `stopReason`) runs to about 150 characters: stage, provider, kind, call, http and graphql slug.
-def reason: type == "string" and test("\\A[a-z0-9][a-z0-9_:/.-]{0,199}\\z");
+def reason: type == "string" and test("\\A[a-z0-9][a-z0-9_:/.-]{0,199}\\z") and words;
 def ts: type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z\\z");
 def opt(f): (. == null) or f;
 (try fromjson catch null) as $v
