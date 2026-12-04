@@ -1101,6 +1101,9 @@ test("AT23 (a1-1, rules 1 and 28; PR322-r1-1, r4-1): every malformed App line is
     "a NUL inside the App id (PR322-r4-1)": [E("GITHUB_APP_ID=4242\u000042\nGITHUB_APP_KEY=@KEY@\n"), /not ready: the env file holds a NUL byte/],
     "installation id not a number": [E("GITHUB_APP_ID=424242\nGITHUB_APP_KEY=@KEY@\nGITHUB_APP_INSTALLATION_ID=7a\n"), /not ready: an App line in the env file has a malformed value/],   // rule 28 runs before the key is used
     "empty key": [E("GITHUB_APP_ID=424242\nGITHUB_APP_KEY=\n"), /not ready: GITHUB_APP_KEY is not a regular file path/],
+    // Codex PR323-r1-1: ~2 MB of repeated App lines once killed the extraction pipeline (SIGPIPE under pipefail) before the
+    // duplicate check; the tick must still reach the not-ready line.
+    "an App id repeated 100000 times (PR323-r1-1)": [E("GITHUB_APP_ID=424242\n".repeat(100000) + "GITHUB_APP_KEY=@KEY@\n"), /not ready: GITHUB_APP_ID is set more than once/],
   };
   for (const [label, [env, want]] of Object.entries(cases)) {
     reset();

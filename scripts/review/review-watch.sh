@@ -201,8 +201,10 @@ envf_ok || die "cannot read $ENVF; no status posted this tick (not trusted: $CHA
 # lines and the App-mode test all read the snapshot. A read error stops the tick before any credential is loaded.
 ENVS="$TMP/env"
 ( umask 077; cat -- "$ENVF" > "$ENVS" ) 2>/dev/null || die "cannot read $ENVF; no status posted this tick"
-( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVS" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
-envval() { sed -n "s/^$1=//p" "$ENVS" | head -n1 | tr -d '\r\n'; }   # read by name; never sourced, never printed
+# Codex PR323-r1-1: the first match is taken by sed's own `q`, never by `| head -n1`, so no stage of the pipeline can be
+# killed by SIGPIPE (set -e + pipefail) on a file with many repeated lines; duplicates are then rejected by app_config_ok.
+( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n '/^GITHUB_REVIEW_TOKEN=/{s/^GITHUB_REVIEW_TOKEN=//p;q;}' "$ENVS" | tr -d '\r\n')" > "$TMP/auth" )
+envval() { sed -n "/^$1=/{s/^$1=//p;q;}" "$ENVS" | tr -d '\r\n'; }   # read by name; never sourced, never printed
 APP_ID="$(envval GITHUB_APP_ID)"; APP_KEY="$(envval GITHUB_APP_KEY)"; APP_INST="$(envval GITHUB_APP_INSTALLATION_ID)"
 # Rule 1: App mode is on when the env file has ANY GITHUB_APP_* line, set or empty. grep: 0 = found, 1 = none;
 # anything else is a read error and stops the tick (never "no App lines"). a1 pre-review L3: the name may appear anywhere
@@ -408,10 +410,15 @@ app_config_ok() {  # -> 0 only for a complete, valid App config; APP_WHY says wh
   # substitution drops NUL bytes, so "1<CR>2" would pass as 12. The raw snapshot is therefore checked too: it holds no
   # NUL byte, and every App line, byte for byte, is one whole-line pattern of its name (one optional CR at the very end,
   # for a CRLF file). A value is valid only if its raw bytes are.
-  local all nonul badl
+  local all nonul badl rc
   all="$(wc -c < "$ENVS")" && nonul="$(LC_ALL=C tr -d '\000' < "$ENVS" | wc -c)" || { APP_WHY="cannot read the App lines"; return 1; }
   [[ "$all" == "$nonul" ]] || { APP_WHY="the env file holds a NUL byte"; return 1; }
-  badl="$(LC_ALL=C grep -a 'GITHUB_APP_' "$ENVS" | LC_ALL=C grep -a -c -v -E $'^(GITHUB_APP_ID=[1-9][0-9]{0,11}|GITHUB_APP_KEY=/[A-Za-z0-9._/-]+|GITHUB_APP_INSTALLATION_ID=([1-9][0-9]{0,15})?)\r?$' || true)"
+  # Codex PR323-r1-2: no pipeline and no `|| true`. Each grep's own exit status is checked (0 = match, 1 = none, anything
+  # else = read error), so a failed read can never turn into an empty stream that counts as "0 bad lines".
+  rc=0; LC_ALL=C grep -a 'GITHUB_APP_' "$ENVS" > "$TMP/applines" || rc=$?
+  [[ "$rc" == 0 || "$rc" == 1 ]] || { APP_WHY="cannot read the App lines"; return 1; }
+  rc=0; badl="$(LC_ALL=C grep -a -c -v -E $'^(GITHUB_APP_ID=[1-9][0-9]{0,11}|GITHUB_APP_KEY=/[A-Za-z0-9._/-]+|GITHUB_APP_INSTALLATION_ID=([1-9][0-9]{0,15})?)\r?$' "$TMP/applines")" || rc=$?
+  [[ "$rc" == 0 || "$rc" == 1 ]] || { APP_WHY="cannot read the App lines"; return 1; }
   [[ "$badl" == 0 ]] || { APP_WHY="an App line in the env file has a malformed value (a stray control character?)"; return 1; }
   # Rule 13 (design note after Codex PR308-r2-1, PR309-r1-1, r3-1): the key is proved by doing the one operation
   # the App needs, never by its type or format. It must sign a fixed message with RSASSA-PKCS1-v1_5 and SHA-256
