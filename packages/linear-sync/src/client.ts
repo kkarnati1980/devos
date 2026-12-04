@@ -12,14 +12,32 @@ export const LINEAR_ENDPOINT = "https://api.linear.app/graphql";
 export const LINEAR_KEY_NOT_SET = "linear-key-not-set";
 
 /**
- * DEVOS-284: a fixed-form slug naming why Linear refused a call: `refused` (the payload's `success` was false),
- * `graphql-<code>` (the first GraphQL error's `extensions.code`, lowercased, `_` → `-`, kept only when it has the shape
- * of a code), `graphql-other` (a code of another shape) or `graphql-nocode`. Never Linear's own error text.
+ * DEVOS-284 (Codex PR327-r1): the GraphQL error codes DevOS names in a log. A closed list of Linear's documented error
+ * codes (plus the standard GraphQL ones): a code-shaped string that is not here could carry an id or a credential, so it
+ * is never logged. Keep in step with `LINEAR_DETAIL_CODES` in apps/api/src/teardown-sweep.ts (the api build does not
+ * depend on this package); a test in each package pins the same list.
+ */
+export const KNOWN_GRAPHQL_CODES: readonly string[] = [
+  "AUTHENTICATION_ERROR", "BAD_USER_INPUT", "CONFLICT", "ENTITY_NOT_FOUND", "FEATURE_NOT_ACCESSIBLE", "FORBIDDEN",
+  "GRAPHQL_ERROR", "GRAPHQL_VALIDATION_FAILED", "INTERNAL", "INTERNAL_SERVER_ERROR", "INVALID_INPUT", "LOCK_TIMEOUT",
+  "RATELIMITED", "UNAUTHENTICATED", "USER_ERROR",
+];
+const KNOWN_SLUGS: ReadonlySet<string> = new Set(KNOWN_GRAPHQL_CODES.map((c) => `graphql-${c.toLowerCase().replace(/_/g, "-")}`));
+
+/**
+ * DEVOS-284: a fixed-form slug naming why Linear refused a call: `graphql-<code>` only for a code in
+ * `KNOWN_GRAPHQL_CODES` (lowercased, `_` → `-`), `graphql-other` for any other value (an unknown string, a number, an
+ * array), or `graphql-nocode`. Never Linear's own text, and never a value DevOS does not already know.
  */
 export function graphqlDetail(code: unknown): string {
   if (code === undefined || code === null || code === "") return "graphql-nocode";
-  const slug = typeof code === "string" ? code.toLowerCase().replace(/_/g, "-") : "";
-  return /^[a-z0-9]+(-[a-z0-9]+){0,4}$/.test(slug) && slug.length <= 32 ? `graphql-${slug}` : "graphql-other";
+  const slug = typeof code === "string" ? `graphql-${code.toLowerCase().replace(/_/g, "-")}` : "";
+  return KNOWN_SLUGS.has(slug) && KNOWN_GRAPHQL_CODES.includes(code as string) ? slug : "graphql-other";
+}
+
+/** DEVOS-284 (Codex PR327-r1): true for a `detail` slug DevOS may log (`refused`, the fixed fallbacks, a known code). */
+export function isKnownDetail(d: unknown): boolean {
+  return d === "refused" || d === "graphql-other" || d === "graphql-nocode" || (typeof d === "string" && KNOWN_SLUGS.has(d));
 }
 
 /** One GraphQL error as DevOS reads it: only a string code and a strict boolean flag survive. */
@@ -228,17 +246,19 @@ export class LinearClient {
     try { body = JSON.parse(text) as typeof body; } catch { throw new LinearError("bad-response", "Linear answered with invalid JSON"); }
     if (!body || typeof body !== "object") throw new LinearError("bad-response", "Linear answered with invalid JSON");
     // DEVOS-284 pre-review: `errors` is read only as an array (as `hasRateLimit` does); any other shape is a bad answer.
-    if (body.errors !== undefined && body.errors !== null && !Array.isArray(body.errors)) throw new LinearError("bad-response", "Linear answered with a malformed error list");
+    // Codex PR327-r4: `errors: null` is malformed too; only an absent `errors` or an array is accepted.
+    if (body.errors !== undefined && !Array.isArray(body.errors)) throw new LinearError("bad-response", "Linear answered with a malformed error list");
     const list = readGraphqlErrors(body.errors);
     if (list?.length) {
       const c = classifyGraphqlErrors(list);
+      // Codex PR325-r3 (high): a rate limit anywhere in the list makes the whole answer rate limited (transient).
       if (c.rateLimited) throw new LinearError("http", "Linear rate limited the request", 429);
-      // Error text from Linear is data: keep it short and never echo variables (they may hold descriptions).
+      // Error text from Linear is data: name only a code from the closed list, and never echo variables.
       const code = list[0]?.code;
       // Pre-review (part b): errors next to a non-null data field are a partial answer, never a refusal (the write
       // may have happened), so the trash is never reached for it.
       const partial = !!body.data && typeof body.data === "object" && Object.values(body.data as object).some((v) => v !== null && v !== undefined);
-      throw new LinearError("graphql", `Linear GraphQL error${code ? ` (${code.slice(0, 40)})` : ""}`, undefined, undefined, c.detail, c.refusal && !partial);
+      throw new LinearError("graphql", `Linear GraphQL error${code !== undefined && KNOWN_GRAPHQL_CODES.includes(code) ? ` (${code})` : ""}`, undefined, undefined, c.detail, c.refusal && !partial);
     }
     if (body.data === undefined) throw new LinearError("bad-response", "Linear answered without data");
     return body.data;

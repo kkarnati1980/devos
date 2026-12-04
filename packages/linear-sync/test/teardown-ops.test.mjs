@@ -2,7 +2,7 @@
 // archives it (moving it to Linear's trash only when Linear explicitly refuses the archive, DEVOS-284 part b); every write runs under the sync's per-project advisory lock; errors carry fixed text.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { LinearClient, LinearError, LINEAR_KEY_NOT_SET, graphqlApi, graphqlDetail, hasRateLimit, readGraphqlErrors, classifyGraphqlErrors, linearTeardownOps, linearScanner, withSyncLock, TEARDOWN_LOCK_WAIT_MS } from "../dist/index.js";
+import { LinearClient, LinearError, LINEAR_KEY_NOT_SET, graphqlApi, graphqlDetail, hasRateLimit, isKnownDetail, KNOWN_GRAPHQL_CODES, readGraphqlErrors, classifyGraphqlErrors, linearTeardownOps, linearScanner, withSyncLock, TEARDOWN_LOCK_WAIT_MS } from "../dist/index.js";
 
 const PID = "11111111-2222-4333-8444-555555555555";
 const OTHER = "99999999-2222-4333-8444-555555555555";
@@ -286,6 +286,10 @@ test("DEVOS-284: a GraphQL error and success false carry fixed detail slugs (gra
   const odd = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
     fetchImpl: async () => new Response(JSON.stringify({ errors: { length: 1, 0: { extensions: { code: "RATELIMITED" } } } }), { status: 200 }) }));
   await assert.rejects(odd.archiveProject("lp1"), (e) => e.code === "bad-response" && /malformed error list/.test(e.message));
+  // Codex PR327-r4: a present `errors: null` is malformed too, even next to a confirmed write.
+  const nul = graphqlApi(new LinearClient({ apiKey: () => "k", sleep: async () => {},
+    fetchImpl: async () => new Response(JSON.stringify({ errors: null, data: { projectArchive: { success: true } } }), { status: 200 }) }));
+  await assert.rejects(nul.archiveProject("lp1"), (e) => e.code === "bad-response" && /malformed error list/.test(e.message));
   // Only the exact string counts: an array or object code is never a rate limit (no coercion, Codex PR325-r4 high).
   assert.equal(hasRateLimit([{ extensions: { code: ["RATELIMITED"] } }]), false);
   assert.equal(hasRateLimit([{ extensions: { code: { toString: () => "RATELIMITED" } } }]), false);
@@ -298,6 +302,22 @@ test("DEVOS-284: a GraphQL error and success false carry fixed detail slugs (gra
     await assert.rejects(unconfirmed.archiveProject("lp1"), (e) => e.code === "bad-response" && /did not confirm project archive/.test(e.message));
   }
   assert.equal(graphqlDetail("ENTITY_NOT_FOUND"), "graphql-entity-not-found");
+  // Codex PR327-r1: only a known Linear code is named; any other code-shaped string (an id, a token) is graphql-other.
+  for (const v of ["abc123token", "LIN_API_9F8E7D", "invalid_input", "FOO"]) assert.equal(graphqlDetail(v), "graphql-other", v);
+  await assert.rejects(errs("SECRET_TOKEN_123").archiveProject("lp1"), (e) => e.detail === "graphql-other");
+  await assert.rejects(errsOf([{ message: "x", extensions: { code: "TOKEN_ABC" } }], 400).archiveProject("lp1"), (e) => e.detail === "graphql-other");
+  assert.equal(isKnownDetail("graphql-abc123token"), false); assert.equal(isKnownDetail("graphql-forbidden"), true); assert.equal(isKnownDetail("refused"), true);
+  {
+    const db = fakeDb(); const L = fakeApi(db);
+    const [project] = linearTeardownOps(db, L.api, PID, makeError);
+    L.api.archiveProject = async () => { throw new LinearError("http", "x", 400, undefined, "graphql-abc123token"); };
+    await assert.rejects(project.remove(row), (e) => e.message === "linear project archive: HTTP 400");
+    L.api.archiveProject = async () => { throw new LinearError("graphql", "x", undefined, undefined, "graphql-abc123token"); };
+    await assert.rejects(project.remove(row), (e) => e.message === "linear project archive: graphql-other");
+  }
+  // The same closed list as apps/api's LINEAR_DETAIL_CODES (pinned there too).
+  assert.deepEqual([...KNOWN_GRAPHQL_CODES], ["AUTHENTICATION_ERROR", "BAD_USER_INPUT", "CONFLICT", "ENTITY_NOT_FOUND", "FEATURE_NOT_ACCESSIBLE", "FORBIDDEN",
+    "GRAPHQL_ERROR", "GRAPHQL_VALIDATION_FAILED", "INTERNAL", "INTERNAL_SERVER_ERROR", "INVALID_INPUT", "LOCK_TIMEOUT", "RATELIMITED", "UNAUTHENTICATED", "USER_ERROR"]);
 });
 
 test("DEVOS-284 part b: one typed parser decides a refusal; trash uses projectDelete", async () => {

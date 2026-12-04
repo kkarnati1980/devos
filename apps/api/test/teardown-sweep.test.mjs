@@ -8,7 +8,7 @@ import { TeardownError } from "@devos/teardown";
 import { KkSessionRegistry } from "../dist/auth.js";
 import { Approvals, isUsablePurgeGrant, MemoryApprovalStore, MEMORY_ARCHIVE_RETIRED_BY, parseCard, replacedReason, REASON_MAX, REPLACEABLE_REASON_MAX } from "../dist/approvals.js";
 import {
-  TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, stopReason, istClock, withLimit, PurgeTimeout,
+  TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, stopReason, LINEAR_DETAIL_CODES, istClock, withLimit, PurgeTimeout,
   PURGE_ACTION, PURGE_STOPPED_ACTION, KEEP_ARCHIVED_MS, PURGE_TIME_LIMIT_MS, ARCHIVE_RETIRED_BY, STOP_REPLACED_REASON,
 } from "../dist/teardown-sweep.js";
 import { buildTeardownSweep, purgeCardAuthorizer } from "../dist/teardown-runtime.js";
@@ -576,10 +576,26 @@ test("DEVOS-284: stopReason keeps only fixed forms; Linear text, ids and unknown
   assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: HTTP 403`), "delete:linear/project:linear-project-archive:http-403");
   assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: HTTP 400 <secret>`), "delete:linear/project:linear-project-archive");
   assert.equal(stopReason(`delete of github repo kk/x failed: github said ghp_secret`), "delete:github/repo:provider");
-  assert.equal(stopReason(`delete of coolify app x failed (timeout); safe to retry`), "delete:coolify/app:timeout");
-  assert.equal(stopReason(`archive of linear project ${P} was refused by linear (http 403): the token lacks the permission`), "archive:linear/project");
+  assert.equal(stopReason(`delete of coolify app x failed (timeout); safe to retry`, true), "delete:coolify/app:timeout");
+  // Codex PR327-r3: provider text imitating the retry form is never read: not on a non-retryable stop, and on a
+  // retryable one only a fixed provision ErrorCode is kept.
+  assert.equal(stopReason(`delete of github repo kk/x failed: upstream failed (private-value); safe to retry`, false), "delete:github/repo:provider");
+  assert.equal(stopReason(`delete of github repo kk/x failed: upstream failed (timeout); safe to retry`), "delete:github/repo:provider");
+  assert.equal(stopReason(`delete of coolify app x failed (private-value); safe to retry`, true), "delete:coolify/app");
+  // Codex PR327-r2: teardown's forbidden form keeps the status (the stage names the Linear call).
+  assert.equal(stopReason(`archive of linear project ${P} was refused by linear (http 403): the token lacks the permission`), "archive:linear/project:http-403");
+  assert.equal(stopReason(`delete of linear project ${P} was refused by linear (http 401): the token lacks the permission`), "delete:linear/project:http-401");
+  assert.equal(stopReason(`delete of linear project ${P} was refused by linear (http 403): <secret>`), "delete:linear/project");
   assert.equal(stopReason("purge preflight: something"), undefined);
   assert.equal(stopReason(42), undefined);
+  // Codex PR327-r1: only known causes are kept; a code-shaped value that is not a known Linear code is dropped.
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: graphql-abc123token`), "delete:linear/project:linear-project-archive");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: HTTP 400 graphql-lin-api-9f8e7d`), "delete:linear/project:linear-project-archive");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: graphql-other`), "delete:linear/project:linear-project-archive:graphql-other");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: bad-response`), "delete:linear/project:linear-project-archive:bad-response");
+  // The same closed list as @devos/linear-sync's KNOWN_GRAPHQL_CODES (pinned there too).
+  assert.deepEqual([...LINEAR_DETAIL_CODES], ["AUTHENTICATION_ERROR", "BAD_USER_INPUT", "CONFLICT", "ENTITY_NOT_FOUND", "FEATURE_NOT_ACCESSIBLE", "FORBIDDEN",
+    "GRAPHQL_ERROR", "GRAPHQL_VALIDATION_FAILED", "INTERNAL", "INTERNAL_SERVER_ERROR", "INVALID_INPUT", "LOCK_TIMEOUT", "RATELIMITED", "UNAUTHENTICATED", "USER_ERROR"]);
   assert.equal(stopReason(`delete of Linear Project x failed: y`), "delete:provider");
 });
 
