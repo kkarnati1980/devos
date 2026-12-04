@@ -308,9 +308,13 @@ rerun_cigate() {  # sha
   local rj
   cap rj gh_api GET "/repos/$REPO/actions/runs/$id" || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
   cap info jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].status | type) == "string"
-      and (.[0].status | test("^[a-z_]+$")) and (.[0].run_attempt | type) == "number"
+      and (.[0].status | IN("requested", "queued", "pending", "waiting", "in_progress", "completed"))
+      and (.[0].run_attempt | type) == "number"
       and (.[0].run_attempt | . == floor) and (.[0] | has("conclusion"))
-      and ((.[0].conclusion | type) == "string" or (.[0].conclusion == null and .[0].status != "completed"))
+      # Codex PR330-r2-1: status and conclusion must be documented GitHub values; a completed run has a conclusion.
+      and ((.[0].status == "completed" and (.[0].conclusion | IN("success", "failure", "neutral", "cancelled", "skipped",
+              "timed_out", "action_required", "stale", "startup_failure")))
+           or (.[0].status != "completed" and .[0].conclusion == null))
     then .[0] | "\(.status) \(.conclusion) \(.run_attempt)" else "bad" end' <<<"$rj" \
     || { log "${sha:0:7}: cannot read ci-gate run $id; retry next tick"; return 0; }
   conc="${info% *}"; att="${info##* }"
@@ -782,8 +786,15 @@ for f in "$STATE"/*.pr; do
   [[ "$pr" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: pending publication has no PR number; skipped"; continue; }
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
   if [[ ! -s "$STATE/$sha.msg" ]]; then
-    label=""; cap label cat -- "$STATE/$sha.label" && [[ -n "$label" ]] || label="PR${pr}-manual"
-    contract=""; cap contract cat -- "$STATE/$sha.contract" && [[ -n "$contract" ]] || contract=unknown
+    # Codex PR330-r2-2 (rule 40 b, as the head loop does): a record that exists is read, or the publication is deferred;
+    # only a record that does not exist (a manual run) takes the fallback. A failed read never becomes "manual"/"unknown".
+    label="PR${pr}-manual"; contract=unknown
+    if [[ -e "$STATE/$sha.label" ]]; then
+      cap label cat -- "$STATE/$sha.label" && [[ -n "$label" ]] || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick"; continue; }
+    fi
+    if [[ -e "$STATE/$sha.contract" ]]; then
+      cap contract cat -- "$STATE/$sha.contract" && [[ -n "$contract" ]] || { log "PR #$pr ${sha:0:7}: cannot read its recorded contract; retry next tick"; continue; }
+    fi
     verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
   fi
   if finish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed (no longer the PR head)"; fi

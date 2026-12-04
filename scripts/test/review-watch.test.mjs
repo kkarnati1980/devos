@@ -1611,8 +1611,37 @@ test("AT22/AT23 (rule 40 b, PR330-r1-1 and r1-2): an incomplete newest codex-rev
   assert.equal(r2.code, 0, r2.out);
   assert.match(r2.out, /not a complete answer/, r2.out);
   assert.ok(!fs.existsSync(path.join(W(), `${s2}.cigate-rerun`)), "not marked done");
+  // Codex PR330-r2-1: a completed run with an empty conclusion is not a documented answer: read again, not done.
+  M.runState = { 777: ["completed", ""] };
+  const r2b = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.match(r2b.out, /not a complete answer/, r2b.out);
+  assert.ok(!fs.existsSync(path.join(W(), `${s2}.cigate-rerun`)), "an empty conclusion is not marked done");
   M.runState = null;
   const r3 = await tick([], { REVIEW_RUNNER: "/bin/false" });
   assert.equal(r3.code, 0, r3.out);
   assert.deepEqual(M.reruns, [777], r3.out);
+});
+
+test("AT23 (rule 36, PR330-r2-2): the drain defers a stored verdict whose recorded label cannot be read, never publishes it as manual", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "e7f8a9b0".repeat(5), next = "f8a9b0c1".repeat(5);
+  M.green = true;
+  const pr = (s) => [{ number: 250, draft: false, user: { login: "kkarnati1980" }, head: { sha: s, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  M.prs = pr(sha);
+  const runner = path.join(dir, "runner-330d.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\nkill -9 $PPID\n`, { mode: 0o755 });
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.ok(fs.existsSync(path.join(W(), `${sha}.label`)));
+  const lab = fs.readFileSync(path.join(W(), `${sha}.label`), "utf8");
+  fs.rmSync(path.join(W(), `${sha}.label`)); fs.mkdirSync(path.join(W(), `${sha}.label`));   // exists, cannot be read
+  M.green = false; M.prs = pr(next);
+  const r1 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.match(r1.out, /cannot read its review label; retry next tick/, r1.out);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 0, "nothing published as manual");
+  fs.rmSync(path.join(W(), `${sha}.label`), { recursive: true }); fs.writeFileSync(path.join(W(), `${sha}.label`), lab);
+  const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  const c = M.comments.filter((x) => String(x.body).includes(sha));
+  assert.equal(c.length, 1, r2.out);
+  assert.match(c[0].body, /PR250-r1/);
 });
