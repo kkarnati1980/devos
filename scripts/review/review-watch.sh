@@ -208,21 +208,35 @@ cap() {  # <var> <cmd...> -> var = cmd's stdout when cmd exits 0; otherwise var 
   if (( __rc != 0 )); then printf -v "$1" '%s' ""; return "$__rc"; fi
   printf -v "$1" '%s' "$__o"
 }
-gh_all() {
-  local path="$1" key="$2" page=1 n acc chunk
+gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR331-r1-1): the answer must be complete:
+  # each page carries the same numeric total_count, the joined list has exactly that many entries, and a list that
+  # would need more than 30 pages is a failed read, never a silently cut-short one.
+  local path="$1" key="$2" strict="${3:-}" page=1 n acc chunk total="" t
   acc="$(mktemp "$TMP/all.XXXXXX")"; chunk="$(mktemp "$TMP/page.XXXXXX")"
   printf '[]' > "$acc"
   while :; do
     gh_api GET "${path}&per_page=100&page=${page}" > "$chunk" || { rm -f "$acc" "$chunk"; return 1; }
+    if [[ -n "$strict" ]]; then
+      t="$(jq -e '.total_count | select(type == "number" and . == floor and . >= 0)' "$chunk" 2>/dev/null)" && [[ "$t" =~ ^[0-9]+$ ]] \
+        && [[ -z "$total" || "$t" == "$total" ]] || { log "no consistent total_count: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+      total="$t"
+    fi
     if [[ -n "$key" ]]; then jq -c ".${key}" "$chunk" > "$chunk.k" && mv "$chunk.k" "$chunk" || { rm -f "$acc" "$chunk"; return 1; }; fi
     # Rule 20 (Codex PR314-r5-1): a read is a success only when its shape is proved. A 2xx page whose list (or whose
     # field) is missing, null or not an array is a failed read, never an empty list ([] + null is []).
     jq -e -s 'length == 1 and (.[0] | type == "array")' "$chunk" >/dev/null 2>&1 || { log "not a list: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
     jq -c -s '.[0] + .[1]' "$acc" "$chunk" > "$acc.n" && mv "$acc.n" "$acc" || { rm -f "$acc" "$chunk"; return 1; }
     n="$(jq 'length' "$chunk")"
-    if (( n < 100 )) || (( page >= 30 )); then break; fi
+    if (( n < 100 )); then break; fi
+    if (( page >= 30 )); then
+      [[ -z "$strict" ]] || { log "list longer than 30 pages: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+      break
+    fi
     page=$((page + 1))
   done
+  if [[ -n "$strict" ]]; then
+    n="$(jq 'length' "$acc")" && [[ "$n" == "$total" ]] || { log "list length is not its total_count: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+  fi
   cat "$acc"; rm -f "$acc" "$chunk"
 }
 
@@ -249,11 +263,12 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
   # All DevOS CI is GitHub Actions. Take the latest run of each workflow for this SHA (all pages); every one
   # must have completed with success/skipped/neutral, and there must be at least one.
   local runs
-  runs="$(gh_all "/repos/$REPO/actions/runs?head_sha=$1" workflow_runs)" || return 3
+  runs="$(gh_all "/repos/$REPO/actions/runs?head_sha=$1" workflow_runs strict)" || return 3   # PR331-r1-1: complete or nothing
   # Rule 41 (Codex PR330-r3-2): the list decides only when every run in it is a complete answer (RUN_DEF). One run with
   # a missing id, workflow_id, path, status or conclusion makes the whole list unreadable (3), so no
-  # grouping, match or "no failed ci-gate run" is ever drawn from a partial answer.
-  jq -e "$RUN_DEF"' all(.[]; list_run_ok)' <<<"$runs" >/dev/null || { log "${1:0:7}: the workflow-run list is not a complete answer"; return 3; }
+  # grouping, match or "no failed ci-gate run" is ever drawn from a partial answer. PR331-r1-2: run ids are unique in
+  # the list; two snapshots of one run (pages read while it was re-run) make it ambiguous, so it is unreadable too.
+  jq -e "$RUN_DEF"' all(.[]; list_run_ok) and (map(.id) | unique | length) == length' <<<"$runs" >/dev/null || { log "${1:0:7}: the workflow-run list is not a complete answer"; return 3; }
   if jq -e '[group_by(.workflow_id)[] | max_by(.id)] as $latest
          | ($latest | length) > 0 and all($latest[]; .status == "completed"
            and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))' \

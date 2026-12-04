@@ -17,7 +17,7 @@ const PR_SHA = "d".repeat(40);
 
 let srv, port, dir;
 let M;
-const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
+const reset = () => (M = { reqs: [], statuses: [], failStatus: false, failMain: false, hangMain: false, prs: [], green: false, comments: [], runsDelayMs: 0, hangComment: false, failCommentsGet: false, manyComments: false, runs: null, reruns: [], failedOnlyReruns: [], failRerun: false, runState: null, runsTotal: null, clock: null, failStatusStored: false, hangStatusStored: false, refuseStatus: false, hide: 0, failCombined: false, combinedBody: null, noDate: false, dateHeader: null });
 
 before(async () => {
   reset();
@@ -38,9 +38,12 @@ before(async () => {
       if (p === "/repos/kkarnati1980/devos/commits/main" && M.hangMain) return; // never answers
       if (p === "/repos/kkarnati1980/devos/commits/main") return M.failMain ? send(502, {}) : send(200, { sha: M.mainSha ?? MAIN });
       if (p === "/repos/kkarnati1980/devos/actions/runs") {
-        if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { workflow_runs: [{ id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
-        if (M.runs) return send(200, { workflow_runs: M.runs });
-        return send(200, { workflow_runs: [M.green
+        if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { total_count: 1, workflow_runs: [{ id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
+        if (M.runs) {   // paginated as GitHub does, with total_count (PR331-r1-1); M.runsTotal overrides the total
+          const per = Number(url.searchParams.get("per_page") || 30), page = Number(url.searchParams.get("page") || 1);
+          return send(200, { total_count: M.runsTotal ?? M.runs.length, workflow_runs: M.runs.slice((page - 1) * per, page * per) });
+        }
+        return send(200, { total_count: 1, workflow_runs: [M.green
           ? { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }
           : { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", created_at: "2026-11-11T00:00:00Z", status: "in_progress", conclusion: null }] });
       }
@@ -1060,6 +1063,27 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
     await tick([], { REVIEW_RUNNER: runner });
     assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), true, `created_at ${ca}: reviewed once green`);
   }
+  // (2c) PR331-r1: the list is complete or unreadable. A total_count the pages do not reach, a list longer than 30
+  // pages, and two snapshots of one run id (a run re-run between page reads) each make it unreadable: not reviewed.
+  const many = (n, last) => Array.from({ length: n }, (_, k) => ({ ...ok, id: 10000 + k, workflow_id: 100 + k, ...(k === n - 1 ? last : {}) }));
+  const lists = [["a total the pages do not reach", many(3, {}), 4],
+    ["a list longer than 30 pages", many(3001, {}), null],
+    ["two snapshots of one run", [{ ...ok, status: "in_progress", conclusion: null }, { ...ok }], null],
+    ["a total over two pages that is one short", many(150, {}), 151]];
+  for (const [i, [label, runs, total]] of lists.entries()) {
+    reset();
+    const s = `a5e${i}`.repeat(10); scrub(s);
+    M.runs = runs; M.runsTotal = total; M.prs = pr(440 + i, s);
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r.out, /cannot read workflow runs/, `${label}: ${r.out.slice(-400)}`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s}.json`)), false, `${label}: not reviewed`);
+  }
+  // a complete green list over two pages is read whole and reviewed once
+  reset();
+  const s5 = "a6e0".repeat(10); scrub(s5);
+  M.runs = many(150, {}); M.prs = pr(450, s5);
+  await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(fs.existsSync(path.join(dir, "verdicts", `${s5}.json`)), true, "a complete 150-run list is green");
   // (3) Rule 41: floor guard and ci-gate red: the failed ci-gate run's id is recorded; with no ci-gate run the record is none.
   reset();
   const s3 = "a3e0".repeat(10); scrub(s3);
