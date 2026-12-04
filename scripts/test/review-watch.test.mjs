@@ -1015,6 +1015,80 @@ test("AT23 (PR324-r4 sweep, rule 34): a verdict message that cannot be built pub
   assert.equal(M.comments.filter((c) => String(c.body ?? c).includes(sha)).length, 1, "one verdict comment");
 });
 
+test("AT23 (Codex PR338-r1-1, rule 36 listing): a stored verdict whose message failed is published by the drain after its PR closed", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "3c".repeat(20);
+  M.green = true;
+  M.prs = [{ number: 141, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-dr.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-dr-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "-r" ] && [ "$2" = ".summary" ]; then exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r1 = await tick([], { REVIEW_RUNNER: runner, PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r1.code, 0, r1.out);
+    assert.match(r1.out, /verdict stored; publication retried next tick/, r1.out);
+    assert.ok(!fs.existsSync(path.join(dir, "watch", `${sha}.msg`)), "no message was written");
+    assert.ok(fs.existsSync(path.join(dir, "watch", `${sha}.pr`)), "the PR number is recorded");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  M.prs = [];   // the PR closed before the next tick: only the drain can reach this SHA
+  const r2 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /publication completed \(no longer the PR head\)/, r2.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success").length, 1);
+  const posted = M.comments.filter((c) => c.pr === 141 && String(c.body).includes(sha));
+  assert.equal(posted.length, 1, "one verdict comment, on the recorded PR");
+  assert.match(posted[0].body, /Codex review PR141-r1/, "the recorded label is used");
+  const r3 = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r3.code, 0, r3.out);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 1, "published once");
+});
+
+test("AT23 (Codex PR338-r1-2, rule 34): a comment lookup whose jq fails is unreadable (2), never 'not posted', so nothing is posted twice", async () => {
+  reset(); clear();
+  M.green = true;
+  const sha = "4d".repeat(20);
+  M.prs = [{ number: 142, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const msg = "### Codex review PR142-r1 — **PASS**\n\n- **Commit:** `" + sha + "`\n";
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.msg`), msg);
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), "success Codex PASS (PR142-r1)\n");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.comment-tried`), "");
+  M.comments.push({ pr: 142, user: { login: "kkarnati1980" }, body: msg });   // the timed-out POST that landed
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-ac-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "-e" ]; then for a in "$@"; do [ "$a" = "bot" ] && exit 5; done; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /cannot check the PR's comments/, r.out);
+    assert.equal(M.comments.length, 1, "no second POST from a failed lookup");
+    assert.equal(fs.existsSync(path.join(dir, "watch", `${sha}.commented`)), false);
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  const r2 = await tick([]);
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /verdict comment already on the PR/, r2.out);
+  assert.equal(M.comments.length, 1);
+});
+
+test("AT23 (Codex PR338-r1-3, rule 34): a heartbeat whose body write fails posts nothing", async () => {
+  reset(); clear();
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-hb-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+    // jq prints a complete body and then fails: the write is not proven, so no POST.
+    fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\nif [ "$1" = "-n" ]; then case "$*" in *codex-review-watch*) ${real} "$@"; exit 1;; esac; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /heartbeat: cannot write the request body; not posting/, r.out);
+    assert.equal(beats().length, 0, "no heartbeat from an unproven body");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  const r2 = await tick([]);
+  assert.equal(r2.code, 0, r2.out);
+  assert.equal(beats().length, 1, "the next tick posts");
+});
+
 // Part a0 (DEVOS-282): a $DIR with a token-only env file and a runner that marks that it ran. Part a1 (DEVOS-280)
 // extends it with the App key and the isolation launcher.
 function appDir() {

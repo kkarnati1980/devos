@@ -488,9 +488,12 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
   cs="$(gh_all "/repos/$REPO/issues/$pr/comments?per_page=100" '')" || return 2
   # Codex PR52-r5: gh_all stops at 30 pages; a list that reached the cap may be truncated, so it proves nothing.
   local nc; cap nc jq 'length' <<<"$cs" && [[ "$nc" =~ ^[0-9]+$ ]] && (( nc < 3000 )) || return 2   # rule 32
+  # Codex PR338-r1-2 (rule 34): only jq's own "false" (exit 1) means not on the PR; any other failure proves nothing (2),
+  # so a failed lookup after a POST that timed out locally but landed can never post the verdict a second time.
+  local rc=0
   jq -e --arg h "$head" --arg c "- **Commit:** \`$sha\`" --arg bot "${REVIEW_BOT_LOGIN:-kkarnati1980}" \
-    'any(.[]; ((.user.login // "") == $bot) and ((.body // "") | startswith($h) and contains($c)))' <<<"$cs" >/dev/null && return 0
-  return 1
+    'any(.[]; ((.user.login // "") == $bot) and ((.body // "") | startswith($h) and contains($c)))' <<<"$cs" >/dev/null || rc=$?
+  case "$rc" in 0) return 0 ;; 1) return 1 ;; *) return 2 ;; esac
 }
 
 publish() {  # pr sha -> 0 when comment and final status are both posted (retried on later ticks otherwise)
@@ -564,6 +567,7 @@ for i in $(seq 0 $((count - 1))); do
   sha="$(jq -r ".[$i].head.sha" <<<"$prs")"
   draft="$(jq -r ".[$i].draft" <<<"$prs")"
   # Rule 32: the body is read by cap, so a jq failure stops here instead of reading as "no line".
+  prbody=""   # Codex PR338-r1-4: assigned by cap; initialised so ShellCheck (SC2154) sees the assignment
   cap prbody jq -r ".[$i].body // \"\"" <<<"$prs" || die "cannot read PR #$pr's body"
   # Rule 30 (pre-review a1-1a-i-B M1): the first match is taken by sed's own q, from a here-string, so no pipeline stage
   # can die of SIGPIPE on a long body (a writer whose reader already exited stopped the whole tick under errexit).
@@ -714,14 +718,27 @@ fi
 
 # Drain: a SHA reviewed earlier whose comment or status never posted is published even if its PR has since
 # moved to a newer head or closed. The PR number comes from <sha>.pr, recorded when the review ran.
-for m in "$STATE"/*.msg; do
-  [[ -e "$m" ]] || continue
-  sha="$(basename "$m" .msg)"
+# Rule 36, listing half (Codex PR338-r1-1): the drain lists every <sha>.pr, not only <sha>.msg, so a stored verdict
+# whose message could not be built (verdict_msg failed) is still reached after its PR moved on or closed: the message
+# is rebuilt here from the stored verdict, as the head loop does. (B2b adds the recorded contract; until then the
+# rebuilt message names the contract as "unknown", as the head loop's manual-run path does.)
+for f in "$STATE"/*.pr; do
+  [[ -e "$f" ]] || continue
+  sha="$(basename "$f" .pr)"
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
   [[ -n "${tried[$sha]:-}" ]] && continue
   published "$sha" && continue
-  pr="$(cat "$STATE/$sha.pr" 2>/dev/null || true)"
-  [[ "$pr" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: pending publication has no PR number; skipped"; continue; }
+  [[ -s "$STATE/$sha.msg" || -s "$VDIR/$sha.json" ]] || continue
+  pr=""; cap pr cat -- "$f" || { log "${sha:0:7}: cannot read its PR number; retry next tick"; continue; }
+  [[ "$pr" =~ ^[1-9][0-9]{0,9}$ ]] || { log "${sha:0:7}: pending publication has no PR number; skipped"; continue; }
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
+  if [[ ! -s "$STATE/$sha.msg" ]]; then
+    label="PR${pr}-manual"
+    if [[ -e "$STATE/$sha.label" ]]; then
+      cap label cat -- "$STATE/$sha.label" && [[ -n "$label" ]] || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick"; continue; }
+    fi
+    verdict_msg "$sha" "$label" unknown || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
+  fi
   if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed (no longer the PR head)"; fi
 done
 
@@ -816,7 +833,10 @@ heartbeat() {
   d="alive at $ts, $count open PRs, $waiting waiting for green CI"
   (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
   [[ "$d" =~ $HB_DESC_RE ]] || { log "heartbeat: description has an unexpected shape; not posting"; return 1; }
-  jq -n --arg d "$d" '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
+  # Codex PR338-r1-3 (rule 34): the body write is checked before the POST (heartbeat runs under "|| true", so errexit
+  # would not stop a failed jq here), so an empty or partial body is never posted.
+  jq -n --arg d "$d" '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json" \
+    || { log "heartbeat: cannot write the request body; not posting"; return 1; }
   # Rule 23's bound: the POST's time limit is at most 60 s, so no POST of ours is still open when the next tick reads.
   local GH_TIMEOUT=$(( GH_TIMEOUT < 60 ? GH_TIMEOUT : 60 ))
   gh_api POST "/repos/$REPO/statuses/$HB_MAIN" "$TMP/heartbeat.json" >/dev/null || prc=$?
