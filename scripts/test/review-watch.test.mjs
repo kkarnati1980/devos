@@ -1180,19 +1180,22 @@ test("AT22 (a1-1a-i-A, rules 41 and 42 a): the workflow-run list decides only wh
   assert.doesNotMatch(cg, /max_by\(\.created_at\)/, "order is by id");
 });
 
-test("AT22 (rule 45, PR332-r2-1): the watcher runs only on jq 1.7 or later, checked before any request", async () => {
+test("AT22 (rule 45, PR332-r2-1, r4-1): the watcher runs only on a jq that keeps decimal values, probed before any request", async () => {
   const realJq = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
-  for (const [ver, runs] of [["jq-1.6", false], ["jq-1.5", false], ["", false], ["jq-1.7.1", true], ["jq-1.8.0", true]]) {
+  // The shim stands in for a jq that rounds (jq 1.6, or a 1.7 build without decimal support), whatever its version
+  // string says: only the probe's answer decides.
+  for (const [answer, runs] of [["4503599627370496", false], ["4.503599627370496e+15", false], ["", false], [null, true]]) {
     reset();
     const shim = fs.mkdtempSync(path.join(os.tmpdir(), "jqv-"));
     try {
-      fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\n[ "$1" = --version ] && { [ -n "${ver}" ] && echo "${ver}"; exit 0; }\nexec ${realJq} "$@"\n`, { mode: 0o755 });
+      const fake = answer === null ? "" : `[ "$#" = 2 ] && [ "$1" = -r ] && [ "$2" = tostring ] && { cat >/dev/null; [ -n "${answer}" ] && echo "${answer}"; exit 0; }\n`;
+      fs.writeFileSync(path.join(shim, "jq"), `#!/bin/sh\n[ "$1" = --version ] && { echo jq-1.7.1; exit 0; }\n${fake}exec ${realJq} "$@"\n`, { mode: 0o755 });
       const r = await tick([], { PATH: `${shim}:${process.env.PATH}` });
-      if (runs) assert.doesNotMatch(r.out, /jq 1\.7 or later is required/, `${ver}: ${r.out.slice(-300)}`);
+      if (runs) assert.doesNotMatch(r.out, /this jq rounds numbers/, r.out.slice(-300));
       else {
-        assert.equal(r.code, 1, `${ver || "no version"}: ${r.out}`);
-        assert.match(r.out, /ERROR jq 1\.7 or later is required/, r.out);
-        assert.deepEqual(M.reqs, [], `${ver || "no version"}: no request of any kind`);
+        assert.equal(r.code, 1, `${answer || "no answer"}: ${r.out}`);
+        assert.match(r.out, /ERROR this jq rounds numbers/, r.out);
+        assert.deepEqual(M.reqs, [], `${answer || "no answer"}: no request of any kind`);
       }
     } finally { fs.rmSync(shim, { recursive: true, force: true }); }
   }
