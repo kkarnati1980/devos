@@ -38,11 +38,11 @@ before(async () => {
       if (p === "/repos/kkarnati1980/devos/commits/main" && M.hangMain) return; // never answers
       if (p === "/repos/kkarnati1980/devos/commits/main") return M.failMain ? send(502, {}) : send(200, { sha: M.mainSha ?? MAIN });
       if (p === "/repos/kkarnati1980/devos/actions/runs") {
-        if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { workflow_runs: [{ workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
+        if (M.runsDelayMs) { const d = M.runsDelayMs; return void setTimeout(() => send(200, { workflow_runs: [{ id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }] }), d); }
         if (M.runs) return send(200, { workflow_runs: M.runs });
         return send(200, { workflow_runs: [M.green
-          ? { workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }
-          : { workflow_id: 1, created_at: "2026-11-11T00:00:00Z", status: "in_progress", conclusion: null }] });
+          ? { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", created_at: "2026-11-11T00:00:00Z", status: "completed", conclusion: "success" }
+          : { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", created_at: "2026-11-11T00:00:00Z", status: "in_progress", conclusion: null }] });
       }
       const rr = p.match(/^\/repos\/kkarnati1980\/devos\/actions\/runs\/(\d+)\/rerun$/);
       const rf = p.match(/^\/repos\/kkarnati1980\/devos\/actions\/runs\/(\d+)\/rerun-failed-jobs$/);
@@ -1644,4 +1644,93 @@ test("AT23 (rule 36, PR330-r2-2): the drain defers a stored verdict whose record
   const c = M.comments.filter((x) => String(x.body).includes(sha));
   assert.equal(c.length, 1, r2.out);
   assert.match(c[0].body, /PR250-r1/);
+});
+
+test("AT23 (rule 41, PR330-r3-1): the head loop defers a stored verdict whose recorded label cannot be read, never publishes it as manual", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "a9b0c1d2".repeat(5);
+  M.green = true;
+  M.prs = [{ number: 251, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  const runner = path.join(dir, "runner-330e.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\nkill -9 $PPID\n`, { mode: 0o755 });
+  await tick([], { REVIEW_RUNNER: runner });
+  const lf = path.join(W(), `${sha}.label`);
+  const lab = fs.readFileSync(lf, "utf8");
+  fs.rmSync(lf); fs.mkdirSync(lf);   // exists, cannot be read; the PR is still at this head
+  const r1 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.match(r1.out, /PR #251 a9b0c1d: cannot read its review label; retry next tick/, r1.out);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 0, "nothing published as manual");
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state !== "pending").length, 0, "no final status");
+  fs.rmSync(lf, { recursive: true }); fs.writeFileSync(lf, lab);
+  const r2 = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  const c = M.comments.filter((x) => String(x.body).includes(sha));
+  assert.equal(c.length, 1, r2.out);
+  assert.match(c[0].body, /PR251-r1/);
+  assert.doesNotMatch(c[0].body, /manual/);
+});
+
+test("AT22 (rule 41, PR330-r3-2): a workflow-run list with an incomplete run is unreadable; a failed ci-gate run without an id never reads as none", async () => {
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  const fg = { id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" };
+  const cg = { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" };
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const runner = path.join(dir, "runner-330f.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP fg-0123456789 a.js:1 fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const drops = [["id", null], ["id", "missing"], ["path", "missing"], ["workflow_id", "missing"], ["conclusion", "missing"], ["status", "bogus"]];
+  for (const [i, [key, how]] of drops.entries()) {
+    reset();
+    const sha = (0xd0 + i).toString(16).repeat(20);
+    const bad = { ...cg };
+    if (how === "missing") delete bad[key]; else if (how === null) bad[key] = null; else bad[key] = how;
+    M.runs = [fg, bad];
+    M.prs = [{ number: 260 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    const r1 = await tick([], { REVIEW_RUNNER: runner });
+    assert.match(r1.out, /the workflow-run list is not a complete answer/, `${key} ${how}: ${r1.out}`);
+    assert.equal(fs.existsSync(path.join(W(), `${sha}.fgred`)), false, `${key} ${how}: no ci-gate record from a partial list`);
+    assert.equal(fs.existsSync(path.join(dir, "verdicts", `${sha}.json`)), false, `${key} ${how}: not reviewed`);
+    M.runs = [fg, cg];
+    const r2 = await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(fs.readFileSync(path.join(W(), `${sha}.fgred`), "utf8").trim(), "777", r2.out);
+    assert.deepEqual(M.reruns, [777], `${key} ${how}: the re-run follows the complete answer`);
+  }
+  // Source: no `// empty` (or any `//` default) is left on a value a decision reads from a run.
+  const src = fs.readFileSync(WATCH, "utf8");
+  const ci = src.slice(src.indexOf("\nci_green() {"), src.indexOf("\nrerun_cigate() {"));
+  assert.doesNotMatch(ci.replace(/^\s*#.*$/gm, ""), /\/\/ empty/);
+});
+
+test("AT23 (rule 41 sweep): an incomplete PR, comment list or stored verdict is never read as a conclusion", async () => {
+  // (1) A PR without its body key is not "no Review-Contract line": no comment, and the tick stops.
+  reset(); clear(); M.green = true;
+  const sha = "b0c1d2e3".repeat(5);
+  M.prs = [{ number: 270, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } } }];
+  let r = await tick([]);
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out, /the PR list is not a complete answer/, r.out);
+  assert.deepEqual(M.reqs.filter((q) => !q.startsWith("GET ")), [], "no write of any kind");
+  // ... nor is a PR whose repo has no name (it would be marked external for good).
+  reset(); clear(); M.green = true;
+  M.prs = [{ number: 271, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: {} }, body: "Review-Contract: docs/modules/S4.md" }];
+  r = await tick([]);
+  assert.match(r.out, /the PR list is not a complete answer/, r.out);
+  assert.equal(fs.existsSync(path.join(W(), `${sha}.external`)), false, "not marked external");
+  // (2) A stored verdict with no verdict field is never published as CHANGES_REQUESTED.
+  reset(); clear(); M.green = true;
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const s2 = "c1d2e3f4".repeat(5);
+  fs.writeFileSync(path.join(dir, "verdicts", `${s2}.json`), JSON.stringify({ summary: "cut short", findings: [] }));
+  M.prs = [{ number: 272, draft: false, user: { login: "kkarnati1980" }, head: { sha: s2, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+  r = await tick([]);
+  assert.match(r.out, /the stored verdict is not complete; not published/, r.out);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(s2)).length, 0, r.out);
+  assert.equal(M.statuses.filter((x) => x.sha === s2 && x.context === "codex-review").length, 0, r.out);
+  fs.writeFileSync(path.join(dir, "verdicts", `${s2}.json`), JSON.stringify({ verdict: "PASS", summary: "ok", findings: [] }));
+  r = await tick([]);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(s2)).length, 1, r.out);
+  // (3) Source: the comment check reads no `//` default; an incomplete comment entry is "cannot tell" (2).
+  const src = fs.readFileSync(WATCH, "utf8");
+  const ac = src.slice(src.indexOf("\nalready_commented() {"), src.indexOf("\npublish() {"));
+  assert.doesNotMatch(ac.replace(/^\s*#.*$/gm, ""), /\/\/ ""/);
+  assert.match(ac, /\(\.body \| type\) == "string" and has\("user"\)[\s\S]*\|\| return 2/);
 });
