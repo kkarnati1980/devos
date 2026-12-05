@@ -41,17 +41,23 @@ export function reviewGuidelinesSection(rulesMd: string): string {
   // Headings outside fenced code blocks only (pre-review): a `## ` line inside a fence is text, never a section end.
   // A fence opens with 3+ backticks or tildes (indented up to 3 spaces) and closes only with the same character, at least
   // as long, and nothing else on the line (CommonMark). A fence that never closes is refused: it would swallow later sections.
+  // Codex PR349-r1: a CRLF file is read the same as an LF one. Each line's trailing CR is ignored for every check
+  // (headings, fences), while the quoted section keeps the original bytes.
+  const bare = lines.map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
   const heading: boolean[] = [];
   let fence: { ch: string; len: number } | null = null;
-  for (const l of lines) {
-    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(l);
+  for (const l of bare) {
+    const raw = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(l);
+    // Codex PR349-r1 (CommonMark): a backtick fence's info string holds no backtick, so a line such as an inline code
+    // span between triple backticks is text, not a fence opener.
+    const m = raw && (raw[1] as string)[0] === "`" && (raw[2] as string).includes("`") ? null : raw;
     if (fence === null && m) fence = { ch: (m[1] as string)[0] as string, len: (m[1] as string).length };
     else if (fence !== null && m && (m[1] as string)[0] === fence.ch && (m[1] as string).length >= fence.len && (m[2] as string).trim() === "") fence = null;
     heading.push(fence === null && !m && l.startsWith("## "));
   }
   if (fence !== null) throw new ReviewError("bad_input", "rules.md has a code fence that never closes");
   // One heading rule for both functions (pre-review): the heading line is exactly `## Review guidelines`.
-  const starts = lines.flatMap((l, i) => (heading[i] && l === HEADING ? [i] : []));
+  const starts = bare.flatMap((l, i) => (heading[i] && l === HEADING ? [i] : []));
   if (starts.length !== 1) throw new ReviewError("bad_input", "rules.md has not exactly one Review guidelines section");
   const from = starts[0] as number;
   let to = lines.length;
