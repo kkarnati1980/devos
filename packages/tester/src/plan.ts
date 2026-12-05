@@ -146,6 +146,26 @@ function parseTest(raw: unknown, i: number): ContractTest {
   return t as unknown as ContractTest;
 }
 
+/**
+ * Design note "A plan entry is only what testPlan can return" (Codex PR343-r6): the one shape check for an entry, used
+ * by `moduleStatus`/`evidenceFor` on our own copy of a caller's entry. It holds every rule `parseTest` applies (id,
+ * module, requirement ids, decision 2, decision 3a command, cwd, timeout bounds), so an altered or hand-built plan
+ * entry (a `["true"]` command, say) can never be judged green.
+ */
+export function validPlanEntry(e: PlanEntry): boolean {
+  try {
+    if (typeof e.id !== "string" || !TEST_RE.test(e.id)) return false;
+    if (e.module !== null && (typeof e.module !== "string" || !(FLOOR_ID.test(e.module) || MODULE_RE.test(e.module)))) return false;
+    const reqs = e.requirementIds;
+    if (!Array.isArray(reqs) || reqs.length > MAX_REQS || !reqs.every((r) => typeof r === "string" && REQUIREMENT_RE.test(r)) || new Set(reqs).size !== reqs.length) return false;
+    if (e.module === null && reqs.length === 0) return false;
+    if (!validCommand(e.command) || !validCwd(e.cwd)) return false;
+    return typeof e.timeoutSec === "number" && Number.isInteger(e.timeoutSec) && e.timeoutSec >= TIMEOUT.minSec && e.timeoutSec <= TIMEOUT.maxSec;
+  } catch {
+    return false;
+  }
+}
+
 /** The plan input's two own data properties, read once; an accessor is refused. */
 function snapshotInput(input: Record<string, unknown>): { contractTests: unknown; selected: unknown } {
   if (types.isProxy(input)) throw new TesterError("bad_input", "plan input is a proxy");
