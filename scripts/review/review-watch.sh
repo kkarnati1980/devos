@@ -148,8 +148,8 @@ rec_put() {  # <file> <source file in the tick dir>: its whole body
   if cat -- "$2" > "$__t" && mv -f -T -- "$__t" "$1"; then return 0; fi
   rm -f -- "$__t"; return 1
 }
-rec_mark() { rec_write "$1" mark; }
-msg_ok() { [[ -f "$STATE/$1.msg" && -s "$STATE/$1.msg" ]]; }  # <sha>: a .msg body that is a non-empty regular file  # <file>: a marker record (only its existence is ever tested)
+rec_mark() { rec_write "$1" mark; }  # <file>: a marker record (only its existence is ever tested)
+msg_ok() { [[ -f "$STATE/$1.msg" && -s "$STATE/$1.msg" ]]; }  # <sha>: a .msg body that is a non-empty regular file
 # Rule 53 (c), PR339-r5-3: a .state/.msg pair is installed .state first, then .msg, on every path (a stored verdict,
 # could-not-run, a rebuild). A tick that dies between the two renames leaves .state without .msg, which finish_pair
 # completes on a later tick; a .msg is never left without its .state.
@@ -842,7 +842,10 @@ review_one() {  # pr sha contract
   if rec_exists "$STATE/$sha.fails" && rec_line prior "$STATE/$sha.fails" && [[ "$prior" =~ ^[1-9][0-9]{0,2}$ ]] && (( prior >= REVIEW_RETRY_MAX )); then
     final_only=1
     local stored=""   # the label the final attempt ran under, when its record is whole (round counting saw its .pr)
-    rec_exists "$STATE/$sha.label" && rec_line stored "$STATE/$sha.label" && label="$stored"
+    # Pre-review 2 L1: without a whole label record, the round just counted includes this SHA's own .pr; the final
+    # attempt ran one round lower.
+    if rec_exists "$STATE/$sha.label" && rec_line stored "$STATE/$sha.label"; then label="$stored"
+    elif rec_pr stored "$STATE/$sha.pr" && [[ "$stored" == "$pr" ]] && (( round > 1 )); then round=$((round - 1)); label="PR${pr}-r${round}"; fi
     log "PR #$pr ${sha:0:7}: the final attempt already ran ($prior of $REVIEW_RETRY_MAX); storing its report, no new run"
     rc="n/a"; printf 'The final attempt ran on an earlier tick; its report could not be stored then.\n' > "$TMP/run.safe" || true
   else
