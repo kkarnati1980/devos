@@ -100,7 +100,7 @@ before(async () => {
         if (M.failCombined) return send(502, {});
         const pg = Number(url.searchParams.get("page") || 1), pp = Number(url.searchParams.get("per_page") || 30);
         return send(200, M.statuses.filter((x) => x.sha === sl[1]).reverse().slice((pg - 1) * pp, pg * pp)
-          .map((x) => ({ context: x.context, state: x.state, description: x.description, creator: x.creator, created_at: x.created_at })));
+          .map((x) => x.__raw ?? ({ context: x.context, state: x.state, description: x.description, creator: x.creator, created_at: x.created_at })));
       }
       const cs = p.match(/^\/repos\/kkarnati1980\/devos\/commits\/([0-9a-f]{40})\/status$/);
       if (cs && req.method === "GET") {
@@ -2169,7 +2169,7 @@ test("AT23 B2b (rule 39, PR326-r4-1): landed means newest: an older matching fin
   assert.equal(M.statuses.length, n, "nothing POSTed");
 });
 
-test("AT23 B2b (rule 40 b, PR326-r5-1): a codex-review status pushed off page 1 by 100 newer statuses is still found; nothing is POSTed twice", async () => {
+test("AT23 B2b (rule 40 b, PR326-r5-1): a codex-review status pushed off page 1 by 120 newer statuses is still found; nothing is POSTed twice", async () => {
   reset(); clear();
   fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
   const sha = "a4b5c6d7".repeat(5);
@@ -2259,4 +2259,30 @@ test("AT22/AT23 B2b (rule 40 b, PR330-r1-1 and r1-2): an incomplete newest codex
   const r3 = await tick([], { REVIEW_RUNNER: "/bin/false" });
   assert.equal(r3.code, 0, r3.out);
   assert.deepEqual(M.reruns, [777], r3.out);
+});
+
+test("AT23 B2b (rule 40 b, pre-review L2): a status list holding a non-object entry, or one at the page cap with no codex-review entry, proves nothing; nothing is POSTed", async () => {
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const runner = path.join(dir, "runner-b2b-l2.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  for (const [i, kind] of ["non-object", "page cap"].entries()) {
+    reset(); clear();
+    const sha = ["e1f2a3b4", "e2f3a4b5"][i].repeat(5);
+    M.green = true;
+    M.prs = [{ number: 250 + i, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" }];
+    M.failStatus = true;   // the final status POST fails; its attempt is recorded
+    await tick([], { REVIEW_RUNNER: runner });
+    M.failStatus = false;
+    assert.ok(fs.existsSync(path.join(W(), `${sha}.status-tried`)), kind);
+    if (i === 0) M.statuses.push({ sha, context: "ci/x", state: "success", description: "x", creator: { login: "kkarnati1980" }, created_at: "2026-12-04T00:00:00Z", __raw: "oops" });
+    else for (let k = 0; k < 3000; k++) M.statuses.push({ sha, creator: { login: "kkarnati1980" }, context: `ci/${k}`, state: "success", description: "x", created_at: "2026-12-04T00:00:00Z" });
+    // B2b: __raw makes the mock list that entry as a bare string (a non-object entry).
+    const mine = () => M.statuses.filter((x) => x.sha === sha && x.context === "codex-review").length;
+    const n = mine();
+    const r = await tick([], { REVIEW_RUNNER: runner });
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /cannot check the commit's statuses; status retry deferred/, `${kind}: ${r.out}`);
+    assert.equal(mine(), n, `${kind}: nothing POSTed`);
+    assert.ok(!fs.existsSync(path.join(W(), `${sha}.published`)), kind);
+  }
 });

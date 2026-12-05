@@ -735,7 +735,7 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
         0) log "PR #$pr ${sha:0:7}: final status already on the commit (an earlier POST landed)"
            touch "$STATE/$sha.statused" || { log "PR #$pr ${sha:0:7}: cannot mark the status posted; will retry"; return 1; } ;;
         1) ;;
-        *) log "PR #$pr ${sha:0:7}: cannot check the commit's statuses; status retry deferred to the next tick"; return 1 ;;
+        *) log "PR #$pr ${sha:0:7}: cannot check the commit's statuses; status retry deferred to the next tick (if the newest codex-review status stays incomplete, remove ${sha}.status-tried to post the final status)"; return 1 ;;
       esac
     fi
     if [[ $landed -ne 0 ]]; then
