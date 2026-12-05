@@ -4,10 +4,11 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import { once } from "node:events";
+import { Duplex } from "node:stream";
 import { connectServer, proxyConfig, clientHelloName } from "../dist/index.js";
 
 /** A minimal TLS ClientHello record naming `sni` (or none), enough for the proxy's server_name check. */
-function hello(sni, extra = [], tail = Buffer.alloc(0), after = Buffer.alloc(0)) {
+function hello(sni, extra = [], tail = Buffer.alloc(0), after = Buffer.alloc(0), cs = Buffer.from([0x13, 0x01]), comp = Buffer.from([0]), sid = Buffer.alloc(0)) {
   const exts = [];
   if (sni !== null) {
     const n = Buffer.from(sni, "latin1");
@@ -17,7 +18,7 @@ function hello(sni, extra = [], tail = Buffer.alloc(0), after = Buffer.alloc(0))
   }
   for (const [type, data] of extra) exts.push(Buffer.concat([Buffer.from([type >> 8, type & 255, data.length >> 8, data.length & 255]), data]));
   const ext = Buffer.concat([...exts, tail]);
-  const ch = Buffer.concat([Buffer.from([3, 3]), Buffer.alloc(32), Buffer.from([0]), Buffer.from([0, 2, 0x13, 0x01]), Buffer.from([1, 0]), Buffer.from([ext.length >> 8, ext.length & 255]), ext, after]);
+  const ch = Buffer.concat([Buffer.from([3, 3]), Buffer.alloc(32), Buffer.from([sid.length]), sid, Buffer.from([cs.length >> 8, cs.length & 255]), cs, Buffer.from([comp.length]), comp, Buffer.from([ext.length >> 8, ext.length & 255]), ext, after]);
   const hs = Buffer.concat([Buffer.from([1, 0, ch.length >> 8, ch.length & 255]), ch]);
   return Buffer.concat([Buffer.from([0x16, 3, 1, hs.length >> 8, hs.length & 255]), hs]);
 }
@@ -105,6 +106,13 @@ test("AT5: CONNECT tunnels only to a listed host on 443 with the run's token", a
     for (const n of [1, 2, 3]) assert.equal(clientHelloName(hello("a.example", [], Buffer.alloc(n))), null, `tail ${n}`);
     for (const n of [1, 4]) assert.equal(clientHelloName(hello("a.example", [], Buffer.alloc(0), Buffer.alloc(n))), null, `after ${n}`);
     assert.equal(clientHelloName(hello("a.example", [[0x000a, Buffer.from([0, 2, 0, 0x1d])]])), "a.example");
+    // Codex PR362-r1: the vectors before the extensions are checked for shape, not only skipped by length.
+    const none = Buffer.alloc(0);
+    assert.equal(clientHelloName(hello("a.example", [], none, none, Buffer.alloc(0))), null, "an empty cipher-suite list");
+    assert.equal(clientHelloName(hello("a.example", [], none, none, Buffer.from([0x13, 0x01, 0x13]))), null, "a half cipher suite");
+    assert.equal(clientHelloName(hello("a.example", [], none, none, Buffer.from([0x13, 0x01]), Buffer.alloc(0))), null, "no compression method");
+    assert.equal(clientHelloName(hello("a.example", [], none, none, Buffer.from([0x13, 0x01]), Buffer.from([0]), Buffer.alloc(33))), null, "a 33-byte session id");
+    assert.equal(clientHelloName(hello("a.example", [], none, none, Buffer.from([0x13, 0x01, 0x13, 0x02]), Buffer.from([0]), Buffer.alloc(32))), "a.example", "a usual TLS 1.3 shape");
     assert.ok(p.logs.some((l) => l.reason === "sni"));
     assert.ok(dialled.length === 5 && dialled.every(([a, pt]) => a === PUBLIC && pt === 443), "the checked address is dialled, not the name");
     for (const [target, headers, status] of [
@@ -124,7 +132,17 @@ test("AT5: CONNECT tunnels only to a listed host on 443 with the run's token", a
       assert.equal(r.status, status, `${target} ${JSON.stringify(headers)}`);
       r.socket.destroy();
     }
-    assert.equal(echo.server.count, 5, "only authorised, listed CONNECTs were dialled (one relayed, four refused at the ClientHello)");
+    // Codex PR362-r1: a valid ClientHello arriving in one chunk with TLS 1.3 early-data records after it (more than one
+    // record's worth in all) is relayed whole; the size limit is the first record's, not the chunk's.
+    const early = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    const rec = (n) => Buffer.concat([Buffer.from([0x17, 3, 3, n >> 8, n & 255]), Buffer.alloc(n, 7)]);
+    const burst = Buffer.concat([hello("listed.example"), rec(16384), rec(4000)]);
+    early.socket.write(burst);
+    let back = 0;
+    for await (const d of early.socket) { back += d.length; if (back >= burst.length) break; }
+    assert.equal(back, burst.length);
+    early.socket.destroy();
+    assert.equal(echo.server.count, 6, "only authorised, listed CONNECTs were dialled (two relayed, four refused at the ClientHello)");
     assert.ok(!p.looked.includes("unlisted.example"), "an unlisted name is never resolved");
     const reasons = p.logs.map((l) => `${l.host}:${l.port} ${l.decision} ${l.reason}`);
     assert.ok(reasons.includes("listed.example:443 allow listed"));
@@ -207,5 +225,41 @@ test("AT7 (CONNECT): every tunnel has a connect and an idle timeout, and nothing
     assert.equal(silent.count, 1, "no retry after an idle timeout");
   } finally {
     for (const s of [s1, s2, s3, silent]) s.close();
+  }
+});
+
+test("AT5 (Codex PR362-r1): a clean upstream close never truncates a response still queued for a slow client", async () => {
+  // An upstream that answers with one large chunk and closes cleanly at once: the chunk is still in the proxy's write
+  // queue towards a client that is not reading yet when the upstream's close arrives. The old handler destroyed the
+  // client there and dropped it; now the client is ended gracefully and gets every byte before the FIN.
+  const SIZE = 6 * 1024 * 1024;
+  const p = proxy();
+  p.opts.dial = () => {
+    const fake = new Duplex({
+      allowHalfOpen: false,
+      read() {},
+      write(_chunk, _enc, cb) { if (!fake.answered) { fake.answered = true; fake.push(Buffer.alloc(SIZE, 1)); fake.push(null); } cb(); },
+    });
+    fake.setTimeout = () => fake;
+    setImmediate(() => fake.emit("connect"));
+    return fake;
+  };
+  const srv = connectServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const t = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(t.status, 200);
+    t.socket.pause();
+    t.socket.write(hello("listed.example"));
+    await new Promise((r) => setTimeout(r, 300));
+    let got = 0;
+    t.socket.on("data", (d) => { got += d.length; });
+    const ended = new Promise((r) => { t.socket.once("end", r); t.socket.once("close", r); });
+    t.socket.resume();
+    await ended;
+    assert.equal(got, SIZE, "every byte the upstream sent reaches the client before the FIN");
+    t.socket.destroy();
+  } finally {
+    srv.close();
   }
 });

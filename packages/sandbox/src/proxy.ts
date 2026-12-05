@@ -76,12 +76,21 @@ export function clientHelloName(b: Buffer): string | null | "more" {
   if (4 + hsLen > r.length) return null; // a ClientHello split over records is refused
   let i = 4 + 2 + 32;
   const need = (n: number): boolean => i + n <= 4 + hsLen;
+  // Codex PR362-r1: each vector before the extensions is checked for its shape, not only skipped by its length: a
+  // session id of at most 32 bytes, a nonempty cipher-suite list of whole two-byte entries, and at least one
+  // compression method, each ending inside the declared handshake.
   if (!need(1)) return null;
-  i += 1 + (r[i] as number);
+  const sidLen = r[i] as number;
+  if (sidLen > 32 || !need(1 + sidLen)) return null;
+  i += 1 + sidLen;
   if (!need(2)) return null;
-  i += 2 + r.readUInt16BE(i);
+  const csLen = r.readUInt16BE(i);
+  if (csLen === 0 || csLen % 2 !== 0 || !need(2 + csLen)) return null;
+  i += 2 + csLen;
   if (!need(1)) return null;
-  i += 1 + (r[i] as number);
+  const compLen = r[i] as number;
+  if (compLen === 0 || !need(1 + compLen)) return null;
+  i += 1 + compLen;
   if (!need(2)) return null;
   const extEnd = i + 2 + r.readUInt16BE(i);
   i += 2;
@@ -167,8 +176,16 @@ export function connectServer(o: ProxyOptions): http.Server {
         if (client.destroyed) { upstream.destroy(); return; }
         // Idle timeout on both sides; either side closing or going idle ends the tunnel. No retry.
         for (const s of [client, upstream]) s.setTimeout(idleMs, () => { client.destroy(); upstream.destroy(); });
+        let relaying = false;
         client.on("close", () => upstream.destroy());
-        upstream.on("close", () => client.destroy());
+        // Codex PR362-r1: once relaying, a clean upstream close ends the client gracefully, so the response bytes still
+        // queued under backpressure are flushed before the FIN (the pipe has already called end()). The client is
+        // destroyed only after an error, before relaying, or if the flush does not finish within the idle timeout.
+        upstream.on("close", (hadError: boolean) => {
+          if (hadError || !relaying) { client.destroy(); return; }
+          client.end();
+          setTimeout(() => client.destroy(), idleMs).unref();
+        });
         client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         // Codex PR360-r1: nothing is relayed until the ClientHello names exactly the CONNECT host.
         let first = head;
@@ -183,20 +200,25 @@ export function connectServer(o: ProxyOptions): http.Server {
             return;
           }
           o.log({ runId: o.runId, host: name, port, decision: "allow", reason: "listed" });
+          relaying = true;
           upstream.write(first);
           client.pipe(upstream);
           upstream.pipe(client);
         };
         const onData = (d: Buffer): void => {
           first = Buffer.concat([first, d]);
+          // Codex PR362-r1: the size limit is the first record's, not the TCP chunk's. The record is parsed first;
+          // bytes after a complete first record (TLS 1.3 early data, say) are relayed with it. Only an incomplete first
+          // record can still be waiting, and its declared length is at most 16384, so this guard never refuses a
+          // valid ClientHello; it bounds what is buffered before the record is complete.
+          check();
+          if (relaying || client.destroyed) return;
           if (first.length > 5 + 16384) {
             client.off("data", onData);
             o.log({ runId: o.runId, host: name, port, decision: "deny", reason: "sni" });
             client.destroy();
             upstream.destroy();
-            return;
           }
-          check();
         };
         client.on("data", onData);
         if (first.length > 0) check();
