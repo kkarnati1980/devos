@@ -239,7 +239,7 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   assert.ok(J(bigRow).length > 2 * 2 ** 20 + 4096);
   assert.equal(pe(bigRow), null);
   assert.deepEqual(ms(H, plan, [ok(H, a), ok(H, b), bigRow]), blocked(["AT2"], []));
-  const fits = testPlan({ contractTests: wideArgs.slice(0, 80), selected: [] });
+  const fits = testPlan({ contractTests: wideArgs.slice(0, 12), selected: [] });
   assert.deepEqual(ms(H, fits, fits.entries.map((e) => ok(H, e))), { status: "green" });
   // Codex PR359-r1: a plan entry within the plan bound always yields a row that parses, and the largest plan has room
   // for two rows per entry in the evidence list.

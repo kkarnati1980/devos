@@ -207,10 +207,12 @@ function planOf(input: { contractTests: unknown; selected: unknown }): TestPlan 
   const dropped: Dropped[] = [];
   // Codex PR359-r2: the plan's text is charged as each test is kept or dropped, by the lengths of its strings plus a
   // fixed overhead (an O(1) read each, no serialisation), so an oversized plan stops at the first test past the bound;
-  // the exact serialised size is checked once at the end, when it is already known to be small.
+  // the charge is an upper bound on the serialised size, and the exact size is checked once at the end.
   let text = 0;
-  const charge = (strings: readonly string[]): void => {
+  // An upper bound: only argv strings can hold characters JSON escapes (up to 6 units each), so they count 6 per unit.
+  const charge = (strings: readonly string[], argv: readonly string[] = []): void => {
     for (const x of strings) text += x.length + 3;
+    for (const x of argv) text += 6 * x.length + 3;
     text += 128;
     if (text > MAX_PLAN_TEXT) throw new TesterError("bad_plan", "the plan's text is larger than any module needs");
   };
@@ -226,7 +228,7 @@ function planOf(input: { contractTests: unknown; selected: unknown }): TestPlan 
       dropped.push({ id: t.id, reason: `unselected:${mod}` });
       return;
     }
-    charge([t.id, mod ?? "", t.cwd, ...t.requirementIds, ...t.command]);
+    charge([t.id, mod ?? "", t.cwd, ...t.requirementIds], t.command);
     entries.push({ id: t.id, module: mod, requirementIds: [...t.requirementIds], command: [...t.command], cwd: t.cwd, timeoutSec: t.timeoutSec ?? TIMEOUT.defaultSec });
   });
   if (JSON.stringify({ entries, dropped }).length > MAX_PLAN_TEXT) throw new TesterError("bad_plan", "the plan's text is larger than any module needs");
