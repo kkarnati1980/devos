@@ -19,7 +19,9 @@
  * `"password":"…"` and an encoded `password%3D…` are secrets. Codex PR350-r1: the value is six non-whitespace
  * characters as M1.6 writes it (quotes included, so `password=abc"def` counts), and a flag value may be quoted.
  * Codex PR350-r2: a flag's value is the same six non-whitespace characters, with no character class special-cased (a
- * leading `-` included), so `--password -x…` counts; `--token --verbose` counting too is the safe direction.
+ * leading `-` included), so `--password -x…` counts; `--token --verbose` counting too is the safe direction. The
+ * keyword rule's name may hold `-` as the flag rule's does (`--secret-key=…`, `client-secret-key: …`), and `api key`
+ * may be spelt with a space (pre-review).
  */
 export const SECRET_SOURCES: readonly (readonly [string, string])[] = Object.freeze([
   Object.freeze(["sk-ant-[A-Za-z0-9_*.-]{8}", ""] as const),
@@ -33,8 +35,8 @@ export const SECRET_SOURCES: readonly (readonly [string, string])[] = Object.fre
   Object.freeze(["-----BEGIN [A-Z ]*PRIVATE KEY-----", ""] as const),
   // Pre-review r2: up to 24 name characters may follow the keyword (`AWS_SECRET_ACCESS_KEY=…`, `PASSWORD_HASH=…`;
   // bounded, so the rule stays linear), and a CLI flag takes its value after a space (`--password <value>`).
-  Object.freeze(["(?:password|passwd|secret|token|api[_-]?key)[A-Za-z_]{0,24}[\"']?\\s*(?:[:=]|%3D)\\s*[\"']?\\S{6}", "i"] as const),
-  Object.freeze(["--(?:password|passwd|secret|token|api[_-]?key)[A-Za-z_-]{0,24}\\s+[\"']?\\S{6}", "i"] as const),
+  Object.freeze(["(?:password|passwd|secret|token|api[ _-]?key)[A-Za-z_-]{0,24}[\"']?\\s*(?:[:=]|%3D)\\s*[\"']?\\S{6}", "i"] as const),
+  Object.freeze(["--(?:password|passwd|secret|token|api[ _-]?key)[A-Za-z_-]{0,24}\\s+[\"']?\\S{6}", "i"] as const),
 ]);
 
 /**

@@ -56,7 +56,7 @@ test("AT5/AT6 detection: a log with a secret shape never gets a receipt and neve
   }
   assert.equal(looksSecret("PASSWORD = hunter22"), true, "the keyword rule ignores case");
   // Pre-review: the keyword rule has no word boundary, so prefixed env names, JSON keys and an encoded "=" count.
-  for (const leak of ["DB_PASSWORD=test-key-not-real", "GITHUB_TOKEN=test-key-not-real", '{"password":"test-key-not-real"}', "{'api_key': 'test-key-not-real'}", "password%3Dtest-key-not-real", "x?secret%3dtest-key-not-real", "AWS_SECRET_ACCESS_KEY=test-key-not-real", "--password test-key-not-real", "--api-key  test-key-not-real", 'password=abc"def', '--password "test-key-not-real"', "--token 'test-key-not-real'", "--password -test-key-not-real", "--secret=-test-key-not-real"]) {
+  for (const leak of ["DB_PASSWORD=test-key-not-real", "GITHUB_TOKEN=test-key-not-real", '{"password":"test-key-not-real"}', "{'api_key': 'test-key-not-real'}", "password%3Dtest-key-not-real", "x?secret%3dtest-key-not-real", "AWS_SECRET_ACCESS_KEY=test-key-not-real", "--password test-key-not-real", "--api-key  test-key-not-real", 'password=abc"def', '--password "test-key-not-real"', "--token 'test-key-not-real'", "--password -test-key-not-real", "--secret=-test-key-not-real", "--secret-key=test-key-not-real", "SECRET-KEY=test-key-not-real", "client-secret-key: test-key-not-real", "api key = test-key-not-real"]) {
     assert.equal(looksSecret(leak), true, leak);
     assert.equal(shouldRead(passLog + leak, true), false, leak);
   }
@@ -84,7 +84,7 @@ test("AT5/AT6 detection: a log with a secret shape never gets a receipt and neve
   // its own against 1 MiB inputs dense with its near misses (no shape short-circuits another here).
   const MiB = 1 << 20;
   const fill = (unit) => unit.repeat(Math.ceil(MiB / unit.length)).slice(0, MiB);
-  const dense = [fill("sk-"), fill("sk-a"), fill("sk-ant-"), fill("ask-"), fill("ghp_a"), fill("github_pat_"), fill("lin_api_"), fill("AKIA"), fill("-----BEGIN A"), fill("password "), fill("token%3"), fill("passwordpassword"), fill("--token "), fill("x".repeat(1000) + " ")];
+  const dense = [fill("sk-"), fill("sk-a"), fill("sk-ant-"), fill("ask-"), fill("ghp_a"), fill("github_pat_"), fill("lin_api_"), fill("AKIA"), fill("-----BEGIN A"), fill("password "), fill("token%3"), fill("passwordpassword"), fill("--token "), fill("token-"), fill("--token-"), fill("x".repeat(1000) + " ")];
   for (const [src, flags] of SECRET_SOURCES) {
     const re = new RegExp(src, flags);
     const t0 = process.hrtime.bigint();
