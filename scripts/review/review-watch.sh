@@ -168,6 +168,25 @@ rec_pr() {  # <var> <file>
   rec_line "$1" "$2" || return 1
   [[ "${!1}" =~ ^[1-9][0-9]{0,9}$ ]] || { printf -v "$1" '%s' ""; return 3; }
 }
+# Rule 55 (design note after PR346-r4): the write-ahead attempt record. <sha>.final is written before the paid runner
+# starts and holds "<pr> <label>", so the attempt's PR, its round and its label are recorded in one whole line before
+# anything can be lost. It is removed only when the attempt is proven not final (the runner was busy, or a non-final
+# failure whose count was recorded). Any other end of the tick, a write that fails included, leaves it, and the
+# attempt is then final: never run again, its report built from this record (fail closed). The one reader is rec_final.
+rec_final() {  # <prvar> <labelvar> <file>
+  local __l
+  printf -v "$1" '%s' ""; printf -v "$2" '%s' ""
+  rec_line __l "$3" || return 1
+  [[ "$__l" =~ ^([1-9][0-9]{0,9})\ (PR([1-9][0-9]{0,9})-r[1-9][0-9]{0,3})$ && "${BASH_REMATCH[3]}" == "${BASH_REMATCH[1]}" ]] || return 3
+  printf -v "$1" '%s' "${BASH_REMATCH[1]}"; printf -v "$2" '%s' "${BASH_REMATCH[2]}"
+}
+# Rule 55: the PR number recorded for a SHA, from its .pr record, else its .final record. 1 = neither exists.
+rec_sha_pr() {  # <var> <sha>
+  local __x
+  if rec_exists "$STATE/$2.pr"; then rec_pr "$1" "$STATE/$2.pr"; return; fi
+  if rec_exists "$STATE/$2.final"; then rec_final "$1" __x "$STATE/$2.final"; return; fi
+  printf -v "$1" '%s' ""; return 1
+}
 # Rule 52 (PR339-r3-1): the one check of a status record, used by publish and before any rebuild: read whole by
 # rec_line and in the form verdict_msg and review_one write. Sets STATE_ST and STATE_DESC on success.
 state_ok() {  # sha
@@ -528,7 +547,9 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
 # (GI-1d). A failed POST is retried on later ticks; <sha>.cigate-rerun marks it done.
 rerun_cigate() {  # sha
   local sha="$1" id
-  [[ -s "$STATE/$sha.fgred" && ! -e "$STATE/$sha.cigate-rerun" && -s "$VDIR/$sha.json" ]] || return 0
+  # Codex PR346-r4-3: a record that exists at all (an empty one included) goes on to rec_line, so a cut or empty
+  # record is derived again from GitHub below, never taken as "nothing to re-run".
+  rec_exists "$STATE/$sha.fgred" && [[ ! -e "$STATE/$sha.cigate-rerun" && -s "$VDIR/$sha.json" ]] || return 0
   local v; cap v jq -r .verdict "$VDIR/$sha.json" && [[ "$v" == "PASS" ]] || return 0   # rule 32
   # Rule 33 (Codex PR324-r2-1): the summary is read by cap (jq's status checked) and matched by bash itself, so no
   # command whose status could be lost (grep -q, a pipe) decides that a Keep exists.
@@ -651,6 +672,11 @@ finish_pair() {  # pr sha contract
   label="PR${pr}-manual"
   if rec_exists "$STATE/$sha.label"; then
     rec_line label "$STATE/$sha.label" || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick (remove ${sha}.label to publish as PR${pr}-manual)"; return 1; }
+  elif rec_exists "$STATE/$sha.final"; then
+    # Rule 55: without a label record, the write-ahead attempt record carries the label the attempt ran under.
+    local fpr flab
+    rec_final fpr flab "$STATE/$sha.final" || { log "PR #$pr ${sha:0:7}: cannot read its attempt record; retry next tick (rewrite ${sha}.final)"; return 1; }
+    [[ "$fpr" == "$pr" ]] && label="$flab"
   fi
   if [[ -s "$VDIR/$sha.json" ]]; then
     rebuild_ok "$pr" "$sha" || return 1
@@ -862,14 +888,23 @@ done
 
 review_one() {  # pr sha contract
   local pr="$1" sha="$2" contract="$3" round=1 label rc f
-  local fp
-  for f in "$STATE"/*.pr; do
-    rec_exists "$f" || continue   # pre-review M2: anything at the name (FIFO, dir, dangling link) goes to rec_pr
+  local fp fs
+  local -A counted=()
+  # Codex PR346-r4-2, rule 55: a round is any other SHA with a recorded PR number, from its .pr record or else its
+  # write-ahead .final record (written before its runner started), so a reviewed round whose .pr write failed is
+  # still counted and its label is never reused. This head's own records never count: its label is the next round,
+  # or the one its attempt record holds (final_only below).
+  for f in "$STATE"/*.pr "$STATE"/*.final; do
+    rec_exists "$f" || continue   # pre-review M2: anything at the name (FIFO, dir, dangling link) goes to the reader
+    fs="${f##*/}"; fs="${fs%.*}"
+    [[ "$fs" =~ ^[0-9a-f]{40}$ && -z "${counted[$fs]:-}" ]] || continue
+    counted[$fs]=1
     # Rule 32 (a1-1a pre-review 3): an unreadable round file never undercounts the round (a reused label); the PR is
-    # skipped this tick and tried again on the next one. Rule 53 (a), PR339-r5-2: read by rec_pr, as the drain reads
-    # it, so a malformed record is unreadable in both places.
-    fp=""; rec_pr fp "$f" || { log "PR #$pr: cannot read ${f##*/}; no review this tick"; return 0; }
-    [[ "$fp" == "$pr" ]] && round=$((round + 1))
+    # skipped this tick and tried again on the next one. Rule 53 (a), PR339-r5-2: read by the same readers as the
+    # drain (rec_sha_pr), so a malformed record is unreadable in both places.
+    fp=""; rec_sha_pr fp "$fs" || { rec_exists "$STATE/$fs.pr" && f="$STATE/$fs.pr"; log "PR #$pr: cannot read ${f##*/}; no review this tick"; return 0; }
+    # This head's own record is read (an unreadable one holds the review, as before) but never counted.
+    [[ "$fp" == "$pr" && "$fs" != "$sha" ]] && round=$((round + 1))
   done
   label="PR${pr}-r${round}"
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD review as $label against $contract"; return 0; fi
@@ -890,14 +925,16 @@ review_one() {  # pr sha contract
   fi
   if (( fin )); then
     final_only=1
-    local stored=""   # the label the final attempt ran under, when its record is whole (round counting saw its .pr)
-    # Pre-review 2 L1: without a whole label record, the round just counted includes this SHA's own .pr; the final
-    # attempt ran one round lower.
-    if rec_exists "$STATE/$sha.label" && rec_line stored "$STATE/$sha.label"; then label="$stored"
-    elif rec_pr stored "$STATE/$sha.pr" && [[ "$stored" == "$pr" ]] && (( round > 1 )); then round=$((round - 1)); label="PR${pr}-r${round}"; fi
+    local stored="" spr=""   # the label the final attempt ran under
+    # Rule 55: the write-ahead attempt record holds it; else the label record; else the round just counted (this
+    # head's own records are never counted, so that is the round it ran as).
+    if rec_final spr stored "$STATE/$sha.final" && [[ "$spr" == "$pr" ]]; then label="$stored"
+    elif rec_exists "$STATE/$sha.label" && rec_line stored "$STATE/$sha.label"; then label="$stored"; fi
     log "PR #$pr ${sha:0:7}: the final attempt already ran ($prior of $REVIEW_RETRY_MAX); storing its report, no new run"
     rc="n/a"; printf 'The final attempt ran on an earlier tick; its report could not be stored then.\n' > "$TMP/run.safe" || true
   else
+    # Rule 55 (Codex PR346-r4-1): the attempt is recorded before the paid runner starts. No record, no run.
+    rec_write "$STATE/$sha.final" "$pr $label" || { log "PR #$pr ${sha:0:7}: cannot write its attempt record; no review this tick"; return 0; }
     log "PR #$pr ${sha:0:7}: reviewing as $label against $contract"
     set_status "$sha" pending "Codex review $label running" || true
     set +e
@@ -906,6 +943,8 @@ review_one() {  # pr sha contract
     redact < "$TMP/run.log" > "$TMP/run.safe"
     if grep -q "another review is running" "$TMP/run.safe"; then
       log "PR #$pr: runner busy (manual review in progress); retry next tick"
+      # Rule 55: the runner did not run; the attempt record goes (one left behind makes the head final, fail closed).
+      rm -f -- "$STATE/$sha.final" || log "PR #$pr ${sha:0:7}: cannot remove its attempt record"
       set_status "$sha" pending "Codex review queued (runner busy)" || true
       return 0
     fi
@@ -926,7 +965,11 @@ review_one() {  # pr sha contract
     if (( fails < REVIEW_RETRY_MAX && elapsed < REVIEW_RETRY_FAST )); then
       # DEVOS-172: not final yet. No comment, no .pr/.label (the round number is kept for the retry).
       wait=$(( REVIEW_RETRY_BASE << (fails - 1) )); (( wait <= REVIEW_RETRY_CAP )) || wait=$REVIEW_RETRY_CAP
-      rec_write "$STATE/$sha.fails" "$fails" || log "PR #$pr ${sha:0:7}: cannot record the failed-attempt count"
+      # Rule 55: the attempt record is removed only once the count is recorded, so the retries stay bounded; a count
+      # that cannot be recorded leaves the record, and the attempt is final (fail closed, no unbounded paid retries).
+      if rec_write "$STATE/$sha.fails" "$fails"; then
+        rm -f -- "$STATE/$sha.final" || log "PR #$pr ${sha:0:7}: cannot remove its attempt record; the next tick takes it as final"
+      else log "PR #$pr ${sha:0:7}: cannot record the failed-attempt count; this attempt stays final"; fi
       rec_write "$STATE/$sha.retry_at" "$(( $(date +%s) + wait ))" || log "PR #$pr ${sha:0:7}: cannot record the retry time"
       # Codex PR94-r2: a new pending retry needs its own close if the SHA is superseded again later.
       rm -f "$STATE/$sha.retry-closed"
@@ -935,11 +978,9 @@ review_one() {  # pr sha contract
       return 0
     fi
     (( elapsed < REVIEW_RETRY_FAST )) || log "PR #$pr ${sha:0:7}: runner failed after ${elapsed}s (Codex may have run): final, not retried"
-    # Codex PR346-r1-1: the final attempt is marked before any other record, so a tick that stops before its report
-    # is stored never runs the runner again for this head (final_only recovers the report instead).
-    # Codex PR346-r3-1: the marker holds the PR number, so the drain finds a final attempt even when its .pr record
-    # was never written (one record carries both facts; no ordering gap between them).
-    rec_write "$STATE/$sha.final" "$pr" || log "PR #$pr ${sha:0:7}: cannot mark the final attempt"
+    # Codex PR346-r1-1, r3-1, r4-1 (rule 55): the final attempt is already marked by its write-ahead .final record
+    # (PR and label), written before the runner started, so a tick that stops before its report is stored never runs
+    # the runner again for this head, and the drain finds it even when no other record was written.
     # Pre-review L4: the final attempt is published even when its count cannot be recorded, so the head is never
     # re-run on every tick (publication marks it done).
     rec_write "$STATE/$sha.fails" "$fails" || log "PR #$pr ${sha:0:7}: cannot record the failed-attempt count; publishing the final report"
@@ -1000,12 +1041,11 @@ for f in "$STATE"/*.pr "$STATE"/*.final; do
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
   [[ -n "${drained[$sha]:-}" ]] && continue
   drained[$sha]=1
-  rec_exists "$STATE/$sha.pr" && f="$STATE/$sha.pr"
   [[ -n "${tried[$sha]:-}" ]] && continue
   published "$sha" && continue
   # Codex PR346-r2-1: a final attempt whose report was never stored (<sha>.final) is drained too.
   msg_ok "$sha" || [[ -s "$VDIR/$sha.json" ]] || rec_exists "$STATE/$sha.state" || rec_exists "$STATE/$sha.final" || continue
-  pr=""; rec_pr pr "$f" || { log "${sha:0:7}: cannot read its PR number; retry next tick"; continue; }
+  pr=""; rec_sha_pr pr "$sha" || { log "${sha:0:7}: cannot read its PR number; retry next tick"; continue; }
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
   finish_pair "$pr" "$sha" unknown || continue
   if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed (no longer the PR head)"; fi

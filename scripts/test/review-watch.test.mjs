@@ -1754,7 +1754,7 @@ test("AT23 (Codex PR346-r3-1, rule 36): a final attempt whose .pr record was nev
     const r1 = await tick([], { ...env, PATH: `${shim}:${process.env.PATH}` });
     assert.equal(r1.code, 0, r1.out);
     assert.equal(fs.existsSync(path.join(dir, "watch", `${sha}.pr`)), false, "no .pr record");
-    assert.equal(fs.readFileSync(path.join(dir, "watch", `${sha}.final`), "utf8"), "208\n", "the marker holds the PR number");
+    assert.equal(fs.readFileSync(path.join(dir, "watch", `${sha}.final`), "utf8"), "208 PR208-r1\n", "the attempt record holds the PR number and label");
   } finally { fs.rmSync(shim, { recursive: true, force: true }); }
   M.prs = [{ ...prObj(208, next), draft: true }];
   const r2 = await tick([], env);
@@ -1795,6 +1795,80 @@ test("AT23 (Codex PR346-r3-2, rule 53 c): a could-not-run pair cut between its r
   const st = M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "error");
   assert.equal(st.length, 1); assert.equal(st[0].description, "Codex review could not run (PR209-r1)");
   for (const f of fs.readdirSync(path.join(dir, "watch"))) if (f.startsWith(sha)) fs.rmSync(path.join(dir, "watch", f), { recursive: true, force: true });
+});
+
+// Codex PR346-r4 (rule 55: the write-ahead attempt record).
+test("AT23 (Codex PR346-r4-1, rule 55): an attempt record that cannot be written means no paid run, never a repeated final one", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const sha = "71".repeat(20);
+  M.prs = [prObj(211, sha)];
+  const ran = path.join(dir, "ran211");
+  const runner = path.join(dir, "runner211.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$4" >> "${ran}"\nexit 1\n`, { mode: 0o755 });
+  const env = { REVIEW_RUNNER: runner, REVIEW_RETRY_FAST: "0", REVIEW_RETRY_MAX: "3" };
+  const shim = mvShim(["final"]);
+  try {
+    // The report cannot be built either (tail fails), so before rule 55 nothing marked the slow attempt as final.
+    const real = execFileSync("sh", ["-c", "command -v tail"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "tail"), `#!/bin/sh\nif [ "$1" = "-n" ] && [ "$2" = "15" ]; then exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    for (let i = 0; i < 3; i++) {
+      const r = await tick([], { ...env, PATH: `${shim}:${process.env.PATH}` });
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /cannot write its attempt record; no review this tick/, r.out);
+    }
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  assert.equal(fs.existsSync(ran), false, "the paid runner never ran without its attempt record");
+  for (const f of fs.readdirSync(path.join(dir, "watch"))) if (f.startsWith(sha)) fs.rmSync(path.join(dir, "watch", f), { recursive: true, force: true });
+});
+
+test("AT23 (Codex PR346-r4-2, rule 55, AT4): a final round whose .pr write failed is still counted; the next head gets the next round", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const a = "72".repeat(20), b = "73".repeat(20);
+  M.prs = [prObj(212, a)];
+  const runner = path.join(dir, "runner212.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nexit 1\n`, { mode: 0o755 });
+  const env = { REVIEW_RUNNER: runner, REVIEW_RETRY_FAST: "0", REVIEW_RETRY_MAX: "3" };
+  const shim = mvShim(["pr"]);
+  try {
+    const r1 = await tick([], { ...env, PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r1.code, 0, r1.out);
+    assert.equal(fs.existsSync(path.join(dir, "watch", `${a}.pr`)), false, "no .pr record for round 1");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  assert.match(M.comments.filter((c) => String(c.body).includes(a))[0].body, /### Codex review PR212-r1 — could not run/);
+  M.prs = [prObj(212, b)];
+  const r2 = await tick([], env);
+  assert.equal(r2.code, 0, r2.out);
+  const cs = M.comments.filter((c) => c.pr === 212 && String(c.body).includes(b));
+  assert.equal(cs.length, 1, `one report for the new head: ${r2.out.slice(-600)}`);
+  assert.match(cs[0].body, /### Codex review PR212-r2 — could not run/, "round 1 is never reused");
+  for (const f of fs.readdirSync(path.join(dir, "watch"))) if (f.startsWith(a) || f.startsWith(b)) fs.rmSync(path.join(dir, "watch", f), { recursive: true, force: true });
+});
+
+test("AT23 (Codex PR346-r4-3, rule 53 a): an empty ci-gate run id record on a published PASS with a Keep is derived again, re-run once", async () => {
+  reset(); clear();
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+    { id: 778, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "74".repeat(20);
+  M.prs = [prObj(213, sha)];
+  fs.writeFileSync(path.join(dir, "verdicts", `${sha}.json`), JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP test-script-changed apps/api/package.json:7 build step only", findings: [] }));
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.published`), "");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.fgred`), "");   // a write cut to nothing
+  const r1 = await tick([]);
+  assert.equal(r1.code, 0, r1.out);
+  assert.deepEqual(M.reruns, [778], `the failed ci-gate run is re-run: ${r1.out.slice(-600)}`);
+  assert.equal(fs.readFileSync(path.join(dir, "watch", `${sha}.fgred`), "utf8"), "778\n", "the record is rewritten as one line");
+  const r2 = await tick([]);
+  assert.equal(r2.code, 0, r2.out);
+  assert.deepEqual(M.reruns, [778], "only once");
+  for (const f of fs.readdirSync(path.join(dir, "watch"))) if (f.startsWith(sha)) fs.rmSync(path.join(dir, "watch", f), { recursive: true, force: true });
+  fs.rmSync(path.join(dir, "verdicts", `${sha}.json`), { force: true });
 });
 
 test("AT23 (rule 53 a, B2a3 pre-review M2): a FIFO or a dangling symlink at a .pr record holds round counting, as the drain does", async () => {
