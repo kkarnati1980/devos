@@ -156,8 +156,21 @@ export function connectServer(o: ProxyOptions): http.Server {
     // Codex PR360-r1 (low): a refused name is never logged as sent (it could carry a token); only a listed name is.
     const ch = canonicalHost(host);
     const logHost = ch !== null && o.hosts.includes(ch) ? ch : "(unlisted)";
+    // Design note "Every dialled attempt has exactly one decision line" (Codex PR362-r2, and pre-review of r3): one
+    // owner per CONNECT attempt, from the moment it arrives. `decide` writes the attempt's only line; every path that
+    // ends the attempt goes through it, and a second call does nothing.
+    let decided = false;
+    let relaying = false;
+    // What a client leaving before the ClientHello check is logged as: `client-closed` while the proxy resolves or
+    // dials, `sni` once the tunnel is open and the ClientHello is awaited.
+    let leftReason = "client-closed";
+    const decide = (decision: "allow" | "deny", reason: string): void => {
+      if (decided) return;
+      decided = true;
+      o.log({ runId: o.runId, host: logHost, port, decision, reason });
+    };
     const deny = (status: number, text: string, reason: string, extra = ""): void => {
-      o.log({ runId: o.runId, host: logHost, port, decision: "deny", reason });
+      decide("deny", reason);
       refuse(client, status, text, extra);
     };
     if (!connectAuthorised(req.headers["proxy-authorization"], o.token)) {
@@ -169,7 +182,12 @@ export function connectServer(o: ProxyOptions): http.Server {
     if (!pre.allow && pre.reason !== "no-address") { deny(403, "Forbidden", pre.reason); return; }
     const name = canonicalHost(host) as string;
     const started = Date.now();
+    // From here the attempt is in flight: a client that leaves (closes, or ends its half-open side) before the
+    // ClientHello is checked ends it with one line, also during the lookup and the dial.
+    client.on("close", () => { if (!relaying) decide("deny", leftReason); });
+    client.on("end", () => { if (leftReason === "client-closed") { decide("deny", leftReason); client.destroy(); } });
     within(lookup(name), connectMs).then((addresses) => {
+      if (client.destroyed) return; // the close handler has logged it; never dial for a client that has gone
       const d = egressDecision(host, port, o.hosts, addresses);
       if (!d.allow) { deny(403, "Forbidden", d.reason); return; }
       // Decision 3: dial the address that was checked, so a second lookup cannot rebind the name.
@@ -184,17 +202,12 @@ export function connectServer(o: ProxyOptions): http.Server {
       upstream.once("connect", () => {
         clearTimeout(connectTimer);
         if (client.destroyed) { upstream.destroy(); return; }
-        let relaying = false;
-        let decided = false;
+        leftReason = "sni";
         // Idle timeout on both sides; either side closing or going idle ends the tunnel. No retry.
         // Codex PR362-r2: a tunnel that goes idle before its ClientHello was checked is logged as refused (`sni`), so
         // every dialled attempt has exactly one decision line; once relaying, the allow line was already written.
         // The same holds when either side closes before the check.
-        const undecided = (): void => {
-          if (relaying || decided) return;
-          decided = true;
-          o.log({ runId: o.runId, host: name, port, decision: "deny", reason: "sni" });
-        };
+        const undecided = (): void => { if (!relaying) decide("deny", "sni"); };
         for (const s of [client, upstream]) s.setTimeout(idleMs, () => {
           undecided();
           client.destroy();
@@ -221,12 +234,12 @@ export function connectServer(o: ProxyOptions): http.Server {
           if (sni === "more") return;
           client.off("data", onData);
           if (sni === null || canonicalHost(sni) !== name) {
-            decided = true; o.log({ runId: o.runId, host: name, port, decision: "deny", reason: "sni" });
+            decide("deny", "sni");
             client.destroy();
             upstream.destroy();
             return;
           }
-          decided = true; o.log({ runId: o.runId, host: name, port, decision: "allow", reason: "listed" });
+          decide("allow", "listed");
           relaying = true;
           upstream.write(first);
           client.pipe(upstream);
@@ -243,7 +256,7 @@ export function connectServer(o: ProxyOptions): http.Server {
           if (relaying || client.destroyed) return;
           if (first.length > 5 + 16384) {
             client.off("data", onData);
-            decided = true; o.log({ runId: o.runId, host: name, port, decision: "deny", reason: "sni" });
+            decide("deny", "sni");
             client.destroy();
             upstream.destroy();
           }
@@ -251,7 +264,7 @@ export function connectServer(o: ProxyOptions): http.Server {
         client.on("data", onData);
         if (first.length > 0) check();
       });
-    }, () => deny(502, "Bad Gateway", "lookup-failed")).catch(() => { client.destroy(); });
+    }, () => deny(502, "Bad Gateway", "lookup-failed")).catch(() => { decide("deny", "internal"); client.destroy(); });
   });
   return server;
 }

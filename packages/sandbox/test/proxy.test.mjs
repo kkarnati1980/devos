@@ -285,3 +285,71 @@ test("AT5 (Codex PR362-r1): a clean upstream close never truncates a response st
     srv.close();
   }
 });
+
+test("AT5 (design note \"Every dialled attempt has exactly one decision line\"): every way an attempt ends writes one line", async () => {
+  const lines = (p) => p.logs.map((l) => `${l.decision} ${l.reason}`);
+  const settle = () => new Promise((r) => setTimeout(r, 400));
+  const authd = { "Proxy-Authorization": auth(TOKEN) };
+  // A raw CONNECT whose client goes away (reset, or a half-open end) before any reply arrives.
+  const leave = async (port, how) => {
+    const s = net.connect(port, "127.0.0.1");
+    s.on("error", () => {});
+    await once(s, "connect");
+    s.write(`CONNECT listed.example:443 HTTP/1.1\r\nHost: listed.example:443\r\nProxy-Authorization: ${auth(TOKEN)}\r\n\r\n`);
+    await new Promise((r) => setTimeout(r, 50));
+    if (how === "reset") s.resetAndDestroy(); else s.end();
+  };
+  const servers = [];
+  try {
+    // 1. The client leaves during a slow lookup: one line, and nothing is dialled.
+    let dials = 0;
+    const slowLookup = proxy({ lookup: () => new Promise((r) => setTimeout(() => r([PUBLIC]), 150)), dial: () => { dials += 1; return new net.Socket(); } });
+    const s1 = connectServer(slowLookup.opts); servers.push(s1);
+    const port1 = await listen(s1);
+    await leave(port1, "reset");
+    await settle();
+    assert.deepEqual(lines(slowLookup), ["deny client-closed"]);
+    assert.equal(dials, 0, "never dial for a client that has gone");
+    // 2. The client resets while the dial is in flight; the upstream then connects, or refuses.
+    for (const outcome of ["connect", "refuse"]) {
+      const p = proxy();
+      p.opts.dial = () => {
+        const fake = new Duplex({ read() {}, write(_c, _e, cb) { cb(); } });
+        fake.setTimeout = () => fake;
+        setTimeout(() => (outcome === "connect" ? fake.emit("connect") : fake.destroy(new Error("ECONNREFUSED"))), 150);
+        return fake;
+      };
+      const srv = connectServer(p.opts); servers.push(srv);
+      const port = await listen(srv);
+      await leave(port, "reset");
+      await settle();
+      assert.deepEqual(lines(p), ["deny client-closed"], outcome);
+    }
+    // 3. A half-open end with no data, during the lookup and after the 200.
+    const halfLookup = proxy({ lookup: () => new Promise((r) => setTimeout(() => r([PUBLIC]), 150)) });
+    const s3 = connectServer(halfLookup.opts); servers.push(s3);
+    await leave(await listen(s3), "end");
+    await settle();
+    assert.deepEqual(lines(halfLookup), ["deny client-closed"]);
+    const echo = await echoUpstream(); servers.push(echo.server);
+    const halfOpen = proxy({ upstreamPort: echo.port });
+    const s4 = connectServer(halfOpen.opts); servers.push(s4);
+    const t4 = await connect(await listen(s4), "listed.example:443", authd);
+    assert.equal(t4.status, 200);
+    t4.socket.end();
+    await settle();
+    assert.deepEqual(lines(halfOpen), ["deny sni"]);
+    // 4. The upstream closes before the ClientHello is checked.
+    const closer = net.createServer((c) => { c.on("error", () => {}); c.end(); }); servers.push(closer);
+    const upClose = proxy({ upstreamPort: await listen(closer) });
+    const s5 = connectServer(upClose.opts); servers.push(s5);
+    const t5 = await connect(await listen(s5), "listed.example:443", authd);
+    assert.equal(t5.status, 200);
+    t5.socket.on("error", () => {});
+    await settle();
+    assert.deepEqual(lines(upClose), ["deny sni"]);
+    t5.socket.destroy();
+  } finally {
+    for (const s of servers) s.close();
+  }
+});
