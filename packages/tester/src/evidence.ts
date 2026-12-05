@@ -263,6 +263,9 @@ function headRows(head: string, evidence: unknown, wanted: (testId: string) => b
   // Pre-review: a row object is read as plain data once per call, however often the list repeats it, so a row with
   // many own keys costs its size once (linear in the input), never once per reference.
   const snapshots = new Map<object, Record<string, unknown> | null>();
+  // Pre-review (high): a row repeated in the list is also parsed once; its parse is reused per reference, so a wide row
+  // costs one key scan however often it is repeated.
+  const parsed = new Map<Record<string, unknown>, Evidence | null>();
   const low = (v: unknown) => {
     if (typeof v !== "string") return null;
     if (v.length <= MAX_NAME) return v.trim().toLowerCase();
@@ -331,7 +334,9 @@ function headRows(head: string, evidence: unknown, wanted: (testId: string) => b
       const c = copyList(own[k], MAX_LIST);
       if (c !== null) chargeText(c);
     }
-    const row = parseSnapshot(own);
+    let row: Evidence | null;
+    if (parsed.has(own)) row = parsed.get(own) as Evidence | null;
+    else { row = parseSnapshot(own); parsed.set(own, row); }
     visit({ row, names: row === null ? names : null });
   }
 }

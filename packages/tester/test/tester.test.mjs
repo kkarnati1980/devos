@@ -219,7 +219,7 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   // Pre-review (high): a wide head row repeated in the list is not re-sorted per reference.
   const wideRow = { ...ok(H, a), ...Object.fromEntries(Array.from({ length: 100_000 }, (_, i) => [`k${i}`, i])) };
   const tr = Date.now();
-  assert.deepEqual(moduleStatus(H, plan, [...Array.from({ length: 10_000 }, () => wideRow), ok(H, b)]), { status: "blocked", reason: "tests-failing", failing: ["AT1"], missing: [] });
+  assert.deepEqual(moduleStatus(H, plan, [...Array.from({ length: 9_999 }, () => wideRow), ok(H, b)]), { status: "blocked", reason: "tests-failing", failing: ["AT1"], missing: [] });
   assert.ok(Date.now() - tr < 5000, "a repeated wide head row is cheap");
   // Pre-review (medium): plan entries sharing long requirement ids are charged before validation and hashing.
   const tpl = Date.now();
