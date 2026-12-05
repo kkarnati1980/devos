@@ -153,7 +153,12 @@ msg_ok() { [[ -f "$STATE/$1.msg" && -s "$STATE/$1.msg" ]]; }  # <sha>: a .msg bo
 # Rule 53 (c), PR339-r5-3: a .state/.msg pair is installed .state first, then .msg, on every path (a stored verdict,
 # could-not-run, a rebuild). A tick that dies between the two renames leaves .state without .msg, which finish_pair
 # completes on a later tick; a .msg is never left without its .state.
+# Codex PR346-r1-3: an existing .msg is removed before the new .state is installed, so a tick that dies between the
+# two renames can never leave an old message beside the new status as a seemingly whole pair (finish_pair then sees
+# .state without .msg and rebuilds the pair). A .msg that cannot be removed stops the install (non-zero).
 rec_pair() {  # <sha> <status line> <message file in the tick dir>
+  rm -f -- "$STATE/$1.msg" || return 1
+  ! rec_exists "$STATE/$1.msg" || return 1
   rec_write "$STATE/$1.state" "$2" || return 1
   rec_put "$STATE/$1.msg" "$3"
 }
@@ -839,7 +844,17 @@ review_one() {  # pr sha contract
   # and only its report could not be stored (a record write failed). The runner is never run again for this head
   # (fail closed: no paid re-run on every tick); the final report is stored and published without a new run.
   local ok=0 fails=0 wait started=$SECONDS elapsed prior="" final_only=0
+  # Codex PR346-r1-1: a final failure below the maximum (a slow run, Codex may have run) leaves the <sha>.final
+  # marker, written before anything else is recorded, so it is never run again either.
+  local fin=0
+  rec_exists "$STATE/$sha.final" && fin=1
   if rec_exists "$STATE/$sha.fails" && rec_line prior "$STATE/$sha.fails" && [[ "$prior" =~ ^[1-9][0-9]{0,2}$ ]] && (( prior >= REVIEW_RETRY_MAX )); then
+    fin=1
+  elif (( fin )); then
+    # The count is only reported; an absent or unreadable one is reported as the maximum, never re-run.
+    [[ "$prior" =~ ^[1-9][0-9]{0,2}$ ]] || prior=$REVIEW_RETRY_MAX
+  fi
+  if (( fin )); then
     final_only=1
     local stored=""   # the label the final attempt ran under, when its record is whole (round counting saw its .pr)
     # Pre-review 2 L1: without a whole label record, the round just counted includes this SHA's own .pr; the final
@@ -886,6 +901,9 @@ review_one() {  # pr sha contract
       return 0
     fi
     (( elapsed < REVIEW_RETRY_FAST )) || log "PR #$pr ${sha:0:7}: runner failed after ${elapsed}s (Codex may have run): final, not retried"
+    # Codex PR346-r1-1: the final attempt is marked before any other record, so a tick that stops before its report
+    # is stored never runs the runner again for this head (final_only recovers the report instead).
+    rec_mark "$STATE/$sha.final" || log "PR #$pr ${sha:0:7}: cannot mark the final attempt"
     # Pre-review L4: the final attempt is published even when its count cannot be recorded, so the head is never
     # re-run on every tick (publication marks it done).
     rec_write "$STATE/$sha.fails" "$fails" || log "PR #$pr ${sha:0:7}: cannot record the failed-attempt count; publishing the final report"
@@ -901,12 +919,18 @@ review_one() {  # pr sha contract
   else
     # Rule 53 (c), PR339-r5-3: the report is built in the tick dir and installed with its status by rec_pair.
     local mt="$TMP/cnr.$sha"
-    {
+    # Codex PR346-r1-2 (rule 34): every write of the report is checked, chained, and a report that could not be built
+    # whole is never stored or published. The final attempt is already recorded (.final, .fails), so the next tick
+    # takes the final_only path and builds the report again without a new run.
+    if ! {
       # Codex PR52-r2: the commit line makes a runner-failure report recognisable on a retry too (DEVOS-106).
-      printf '### Codex review %s — could not run (exit %s)\n\n- **Commit:** `%s`\n- **Attempts:** %s of %s\n\nNo verdict was stored. Last lines of the runner log:\n\n```\n' "$label" "$rc" "$sha" "$fails" "$REVIEW_RETRY_MAX"
-      tail -n 15 "$TMP/run.safe"
-      printf '```\nIt will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n'
-    } > "$mt" || log "PR #$pr ${sha:0:7}: cannot build the full could-not-run report"
+      printf '### Codex review %s — could not run (exit %s)\n\n- **Commit:** `%s`\n- **Attempts:** %s of %s\n\nNo verdict was stored. Last lines of the runner log:\n\n```\n' "$label" "$rc" "$sha" "$fails" "$REVIEW_RETRY_MAX" \
+        && tail -n 15 -- "$TMP/run.safe" \
+        && printf '```\nIt will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n'
+    } > "$mt"; then
+      log "PR #$pr ${sha:0:7}: cannot build the could-not-run report; built again next tick (no new run)"
+      return 0
+    fi
     log "PR #$pr ${sha:0:7}: runner failed (exit $rc)"
     rec_pair "$sha" "error Codex review could not run ($label)" "$mt" \
       || { log "PR #$pr ${sha:0:7}: cannot store the could-not-run report; finished next tick"; return 0; }

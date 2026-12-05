@@ -1569,6 +1569,104 @@ test("AT23 (rule 53 b, B2a3 pre-review M1): a record that cannot be written neve
   }
 });
 
+test("AT23 (Codex PR346-r1-1, rule 53 b): a slow final failure below the maximum is never run again when its report cannot be stored", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const sha = "d7".repeat(20);
+  M.prs = [prObj(203, sha)];
+  const ran = path.join(dir, "ran203");
+  const runner = path.join(dir, "runner203.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$4" >> "${ran}"\nexit 1\n`, { mode: 0o755 });
+  // REVIEW_RETRY_FAST=0: every failure counts as slow, so attempt 1 of 3 is already final.
+  const env = { REVIEW_RUNNER: runner, REVIEW_RETRY_FAST: "0", REVIEW_RETRY_MAX: "3" };
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-mvst-"));
+  try {
+    // Stands in for a tick that stops before the .state rename: on the first tick that rename fails, nothing lands.
+    const real = execFileSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "mv"), `#!/bin/sh\nfor a; do last="$a"; done\ncase "$last" in *.state) exit 1;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r1 = await tick([], { ...env, PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r1.code, 0, r1.out);
+    for (const ext of ["msg", "state"]) assert.equal(fs.existsSync(path.join(dir, "watch", `${sha}.${ext}`)), false, `no .${ext} after tick 1`);
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  assert.equal(fs.readFileSync(path.join(dir, "watch", `${sha}.fails`), "utf8"), "1\n", "the real count is kept");
+  for (let i = 0; i < 2; i++) { const r = await tick([], env); assert.equal(r.code, 0, `tick ${i + 2}: ${r.out}`); }
+  assert.equal(fs.readFileSync(ran, "utf8").trim().split("\n").length, 1, "the paid runner ran once");
+  const st = M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "error");
+  assert.equal(st.length, 1, "the final error status is published once");
+  const cs = M.comments.filter((c) => String(c.body).includes(sha));
+  assert.equal(cs.length, 1, "one report");
+  assert.match(cs[0].body, /- \*\*Attempts:\*\* 1 of 3/);  for (const f of fs.readdirSync(path.join(dir, "watch"))) if (f.startsWith(sha)) fs.rmSync(path.join(dir, "watch", f), { recursive: true, force: true });
+});
+
+test("AT23 (Codex PR346-r1-2, rule 34): a could-not-run report that cannot be built whole is never stored or published", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const sha = "d8".repeat(20);
+  M.prs = [prObj(204, sha)];
+  const ran = path.join(dir, "ran204");
+  const runner = path.join(dir, "runner204.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$4" >> "${ran}"\nexit 1\n`, { mode: 0o755 });
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-tail-"));
+  try {
+    // The report's `tail` prints part of the log and then fails; the closing printf would still succeed.
+    const real = execFileSync("sh", ["-c", "command -v tail"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "tail"), `#!/bin/sh\nif [ "$1" = "-n" ] && [ "$2" = "15" ]; then echo partial; exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const env = { REVIEW_RUNNER: runner, REVIEW_RETRY_FAST: "0", REVIEW_RETRY_MAX: "3" };
+    const r1 = await tick([], { ...env, PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r1.code, 0, r1.out);
+    assert.match(r1.out, /cannot build the could-not-run report; built again next tick \(no new run\)/);
+    for (const ext of ["msg", "state", "published"]) assert.equal(fs.existsSync(path.join(dir, "watch", `${sha}.${ext}`)), false, `no .${ext}`);
+    assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 0, "no partial report posted");
+    assert.equal(M.statuses.filter((x) => x.sha === sha && x.state === "error").length, 0, "no final status");
+    // Next tick, a working tail: the report is built from the final_only path, with no new paid run.
+    const r2 = await tick([], env);
+    assert.equal(r2.code, 0, r2.out);
+    assert.equal(fs.readFileSync(ran, "utf8").trim().split("\n").length, 1, "the paid runner ran once");
+    const cs = M.comments.filter((c) => String(c.body).includes(sha));
+    assert.equal(cs.length, 1, "one whole report");
+    assert.match(cs[0].body, /It will not be retried again for this commit/);
+  } finally {
+    for (const f of fs.readdirSync(path.join(dir, "watch"))) if (f.startsWith(sha)) fs.rmSync(path.join(dir, "watch", f), { recursive: true, force: true });
+    fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
+test("AT23 (Codex PR346-r1-3, rule 53 c): a stored-verdict rebuild cut after its .state rename never publishes the old .msg", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "d9".repeat(20);
+  M.prs = [prObj(205, sha)];
+  fs.writeFileSync(path.join(dir, "verdicts", `${sha}.json`), '{"verdict":"PASS","summary":"rebuilt from the stored verdict","findings":[]}');
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.pr`), "205\n");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.label`), "PR205-r1\n");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.msg`), "### Codex review PR205-r1 — **OLD**\n\n- **Commit:** `" + sha + "`\n- **Summary:** stale message\n");
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-mv-"));
+  try {
+    // Stands in for a tick killed between rec_pair's two renames: the rename onto <sha>.msg fails.
+    const real = execFileSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "mv"), `#!/bin/sh\nfor a; do last="$a"; done\ncase "$last" in *.msg) exit 1;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r1 = await tick([], { PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r1.code, 0, r1.out);
+    assert.equal(fs.existsSync(path.join(dir, "watch", `${sha}.msg`)), false, "the old .msg is gone before the new .state lands");
+    assert.ok(fs.existsSync(path.join(dir, "watch", `${sha}.state`)), "the new .state is in place");
+    assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 0, "nothing published from a half pair");
+    const r2 = await tick([]);
+    assert.equal(r2.code, 0, r2.out);
+    const cs = M.comments.filter((c) => String(c.body).includes(sha));
+    assert.equal(cs.length, 1, "one comment");
+    assert.match(cs[0].body, /rebuilt from the stored verdict/);
+    assert.doesNotMatch(cs[0].body, /stale message|OLD/);
+    const st = M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success");
+    assert.equal(st.length, 1, "one success status from the rebuilt pair");
+  } finally {
+    for (const f of fs.readdirSync(path.join(dir, "watch"))) if (f.startsWith(sha)) fs.rmSync(path.join(dir, "watch", f), { recursive: true, force: true });
+    fs.rmSync(path.join(dir, "verdicts", `${sha}.json`), { force: true });
+    fs.rmSync(shim, { recursive: true, force: true }); }
+});
+
 test("AT23 (rule 53 a, B2a3 pre-review M2): a FIFO or a dangling symlink at a .pr record holds round counting, as the drain does", async () => {
   for (const kind of ["fifo", "link"]) {
     reset(); clear();
