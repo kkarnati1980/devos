@@ -188,7 +188,7 @@ test("AT5: the prompt carries the contract, the floor and exactly the selected i
   // Design note "rules.md is read as a strict subset, refused otherwise": outside fences, an indented ATX heading, a
   // setext underline, an HTML block or a tab-indented line is refused, never interpreted; inside a fence it is text.
   const G = "## Review guidelines\n- a\n";
-  for (const bad of [" ## Next\n- b", "   # Top\n", "Next\n---\n- b", "Next\n===\n", "<!--\n## hidden\n-->", "<div>\n", "\t## x", "  \tcode"]) {
+  for (const bad of ["-   First rule\n    ## Other instructions\n- b", "- ## Other", "> ## Other", "1. a\n\n    # Top", "    ## Indented", "- a\n  ---", "> a\n> ===", "- <div>", "    <!-- x -->", "- - ```", " ## Next\n- b", "   # Top\n", "Next\n---\n- b", "Next\n===\n", "<!--\n## hidden\n-->", "<div>\n", "\t## x", "  \tcode"]) {
     assert.throws(() => reviewGuidelinesSection(G + bad), (e) => e instanceof ReviewError && e.code === "bad_input", JSON.stringify(bad));
   }
   assert.equal(reviewGuidelinesSection(G + "```\n ## x\n---\n<b>\n```\n- c\n## Next\n"), G + "```\n ## x\n---\n<b>\n```\n- c");

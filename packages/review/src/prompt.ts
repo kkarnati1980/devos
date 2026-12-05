@@ -23,7 +23,27 @@ const HEADING = "## Review guidelines";
 /** Bounds on the quoted section (ADR-0011: bounded input); it is refused, not cut. */
 export const MAX_GUIDELINES = 50_000;
 /** Outside fences, a line CommonMark could read as a heading or an HTML block that this reader does not model. */
-const STRICT_REFUSED = /^(?: {1,3}#{1,6}(?:[ \t]|$)| {0,3}(?:=+|-+)[ \t]*$| {0,3}<|[ ]{0,3}\t)/;
+const STRICT_REFUSED = /^(?:(?:=+|-+)[ \t]*$|<|[ ]{0,3}\t)/;
+/** What may not follow indentation or a container prefix: an ATX heading, a setext underline, an HTML block, a fence. */
+const NESTED_REFUSED = /^(?:#{1,6}(?:[ \t]|$)|(?:=+|-+)[ \t]*$|<|`{3,}|~{3,})/;
+const LIST_MARKER = /(?:[-*+]|\d{1,9}[.)])[ \t]/y;
+/**
+ * Codex PR352-r1 (strict subset): CommonMark reads a heading, setext underline, HTML block or fence inside a list item or
+ * block quote, at any indentation (`-   First rule` then `    ## Other`). So any leading whitespace and any run of
+ * container markers (`>`, `-`, `*`, `+`, `1.`, `1)`) is skipped once, forward only (linear), and when anything was
+ * skipped, a line whose rest starts one of those constructs is refused. Only a column-0 `#`/`##` heading is read.
+ */
+function nestedConstruct(l: string): boolean {
+  let i = 0;
+  for (;;) {
+    while (i < l.length && (l[i] === " " || l[i] === "\t")) i += 1;
+    if (l[i] === ">") { i += 1; continue; }
+    LIST_MARKER.lastIndex = i;
+    if (LIST_MARKER.test(l)) { i = LIST_MARKER.lastIndex; continue; }
+    break;
+  }
+  return i > 0 && NESTED_REFUSED.test(l.slice(i));
+}
 /** A fence opened inside a list item or block quote (`- `````, `1. ~~~`, `> ````). */
 const CONTAINER_FENCE = /^ {0,3}(?:(?:[-*+]|\d{1,9}[.)])[ \t]+|>[ \t]*)+(?:`{3,}|~{3,})/;
 /** The heading lines that end the section: level 1 or 2, at column 0 (`# x`, `## x`, a bare `##`). */
@@ -71,7 +91,7 @@ export function reviewGuidelinesSection(rulesMd: string): string {
     // construct that CommonMark could read as a heading, or as a block that hides one, and that this reader does not
     // model is refused, never interpreted: an indented ATX heading, a setext underline, an HTML block, a tab before
     // `#`. rules.md uses none of them, so the real file reads exactly as before.
-    if (outside && STRICT_REFUSED.test(l)) throw new ReviewError("bad_input", "rules.md uses a Markdown construct the reader does not accept");
+    if (outside && (STRICT_REFUSED.test(l) || nestedConstruct(l))) throw new ReviewError("bad_input", "rules.md uses a Markdown construct the reader does not accept");
     // A level-1 or level-2 ATX heading (`#`/`##`, then a blank or the line end) ends the section.
     heading.push(outside && SECTION_END.test(l));
   }
