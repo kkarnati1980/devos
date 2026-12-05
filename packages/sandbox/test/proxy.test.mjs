@@ -224,6 +224,13 @@ test("AT6 (Goal 1): the model route cannot make the API fetch or read files for 
     const ok = await fetch(url, { method: "POST", body: msg({ tools: [{ name: "Bash", input_schema: {} }, { type: "custom", name: "x", input_schema: {} }, { type: "text_editor_20250728", name: "str_replace_based_edit_tool" }] }), headers: { "anthropic-beta": "files-api-2025-04-14, interleaved-thinking-2025-05-14,mcp-client-2025-04-04" } });
     assert.equal(ok.status, 200);
     assert.equal(fake.seen[0].headers["anthropic-beta"], "interleaved-thinking-2025-05-14");
+    // A duplicate key is sent as the value that was checked (re-serialised), and a client tool's own file_id argument passes.
+    const dupBody = '{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}],"tools":[]}';
+    assert.equal((await fetch(url, { method: "POST", body: dupBody })).status, 200);
+    assert.equal(fake.seen.at(-1).body, JSON.stringify(JSON.parse(dupBody)));
+    assert.ok(!fake.seen.at(-1).body.includes("web_search"));
+    const own = msg({ tools: [{ name: "Read", input_schema: { properties: { file_id: { type: "string" } } } }], messages: [{ role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Read", input: { file_id: "abc" } }] }] });
+    assert.equal((await fetch(url, { method: "POST", body: own })).status, 200);
     assert.equal(modelBodyRefusal("[".repeat(200_000) + "]".repeat(200_000)), "body", "deep nesting is not an object and never overflows the stack");
     assert.equal(modelBodyRefusal('{"a":' + "[".repeat(100_000) + "]".repeat(100_000) + "}"), null);
   } finally {

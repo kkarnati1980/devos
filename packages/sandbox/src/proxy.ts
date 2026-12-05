@@ -191,13 +191,15 @@ export function modelBodyRefusal(body: string): string | null {
       if (type !== undefined && !(typeof type === "string" && CLIENT_TOOL_TYPE.test(type))) return "server-tool";
     }
   }
-  // Iterative walk (no recursion, so deep nesting cannot overflow the stack): no URL or file source, no file id.
-  const stack: unknown[] = [v];
+  // Iterative walk (no recursion, so deep nesting cannot overflow the stack) over the content the API reads (messages
+  // and system, not tool schemas or a tool call's own input): no URL or file source, no file id.
+  const stack: unknown[] = [top.messages, top.system];
   while (stack.length > 0) {
     const x = stack.pop();
     if (typeof x !== "object" || x === null) continue;
     if (Array.isArray(x)) { for (const y of x) stack.push(y); continue; }
     const o = x as Record<string, unknown>;
+    if (o.type === "tool_use") continue; // its input is the sandbox's own tool arguments, never fetched by the API
     if ("file_id" in o) return "file";
     const src = o.source;
     if (typeof src === "object" && src !== null && !Array.isArray(src)) {
@@ -214,8 +216,8 @@ function betaHeader(v: string): string | null {
   const kept = v.split(",").map((x) => x.trim()).filter((x) => x !== "" && !REFUSED_BETAS.test(x));
   return kept.length > 0 ? kept.join(",") : null;
 }
-/** Model requests in flight per proxy; more is 429 (the proxy has 256 MB and each body may be 32 MiB). */
-export const MAX_MODEL_INFLIGHT = 4;
+/** Model requests in flight per proxy; more is 429 (the proxy has 256 MB, and each body may be 32 MiB plus its copies). */
+export const MAX_MODEL_INFLIGHT = 2;
 
 /** The model route listener (decision 5). */
 export function modelServer(o: ProxyOptions): http.Server {
@@ -271,9 +273,13 @@ export function modelServer(o: ProxyOptions): http.Server {
     req.on("end", () => {
       if (done) return;
       res.setTimeout(0);
-      const body = Buffer.concat(chunks);
-      const refusal = modelBodyRefusal(body.toString("utf8"));
+      const text = Buffer.concat(chunks).toString("utf8");
+      chunks.length = 0;
+      const refusal = modelBodyRefusal(text);
       if (refusal !== null) { fail(403, refusal); return; }
+      // Pre-review: what was checked is exactly what is sent. The body goes upstream re-serialised from the parsed value,
+      // so a duplicate key or any other form the API might read differently from JSON.parse cannot slip past the check.
+      const body = Buffer.from(JSON.stringify(JSON.parse(text)), "utf8");
       const headers: Record<string, string> = {};
       for (const k of FORWARD_HEADERS) {
         const v = req.headers[k];
@@ -301,7 +307,12 @@ export function modelServer(o: ProxyOptions): http.Server {
           o.log({ runId: o.runId, host: MODEL_HOST, port: 443, decision: "allow", reason: "model-route" });
           const out: Record<string, string | string[]> = {};
           for (const [k, v] of Object.entries(resp.headers)) if (v !== undefined && !DROP_RESPONSE.has(k)) out[k] = v;
-          res.writeHead(resp.statusCode ?? 502, out);
+          try {
+            res.writeHead(resp.statusCode ?? 502, out);
+          } catch {
+            fail(502, "upstream-failed");
+            return;
+          }
           resp.pipe(res);
           resp.on("end", finish);
           resp.on("error", () => fail(502, "upstream-failed"));
