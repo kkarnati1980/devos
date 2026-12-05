@@ -4,3 +4,4 @@ export * from "./plan.js";
 export * from "./evidence.js";
 export * from "./secrets.js";
 export * from "./receipt.js";
+export * from "./redact.js";
