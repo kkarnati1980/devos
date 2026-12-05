@@ -35,6 +35,13 @@ test("AT12: the validator accepts only a consistent verdict of the exact schema,
     verdict({ findings: [{ ...finding("low"), consequence: 1 }] }), verdict({ findings: [{ ...finding("low"), line: 1.5 }] }), verdict({ sha: 1 }),
     // Codex PR292-r4: an unpaired surrogate escape anywhere (Python loads it, jq refuses it).
     verdict({ summary: "\ud800" }), verdict({ summary: "ok \udc00" }), verdict({ findings: [{ ...finding("low"), evidence: "e\ud800" }] }),
+    // Codex PR292-r6: a document with more than one reading (a repeated member at any depth, NaN/Infinity, a line
+    // number jq would round) is rejected.
+    `{"verdict":"CHANGES_REQUESTED","verdict":"PASS","sha":"${H40}","summary":"ok","findings":[]}`,
+    `{"verdict":"PASS","sha":"${H40}","summary":"ok","summary":"x","findings":[]}`,
+    `{"verdict":"PASS","sha":"${H40}","summary":"ok","findings":[{"severity":"low","severity":"high","file":"a","line":1,"evidence":"e","consequence":"c"}]}`,
+    `{"verdict":"PASS","sha":"${H40}","summary":"ok","findings":[{"severity":"low","file":"a","line":NaN,"evidence":"e","consequence":"c"}]}`,
+    verdict({ findings: [{ ...finding("low"), line: 2 ** 53 }] }),
   ];
   for (const env of [{}, { PYTHONOPTIMIZE: "2" }]) {
     for (const v of good) assert.equal(validate(v, env), 0, JSON.stringify(v));

@@ -104,8 +104,21 @@ validate_verdict() {
 import json, sys
 def bad(msg):
     print(f"  verdict rejected: {msg}", file=sys.stderr); sys.exit(1)
+# Codex PR292-r6 (the class: Python and jq must read the same document). Python's json keeps the last of two equal
+# member names and accepts NaN/Infinity; jq differs or refuses. So a document is read only if it has exactly one
+# reading: a repeated member name at any depth, or a non-standard constant, is rejected while it is parsed.
+class Ambiguous(ValueError): pass
+def pairs(items):
+    out = {}
+    for k, v in items:
+        if k in out: raise Ambiguous(f"repeated member {k!r}")
+        out[k] = v
+    return out
+def no_constant(name): raise Ambiguous(f"non-standard constant {name}")
 try:
-    with open(sys.argv[1], encoding="utf-8") as fh: d = json.load(fh)
+    with open(sys.argv[1], encoding="utf-8") as fh: d = json.load(fh, object_pairs_hook=pairs, parse_constant=no_constant)
+except Ambiguous as e:
+    bad(f"ambiguous JSON ({e})")
 except (OSError, ValueError) as e:
     bad(f"not readable JSON ({type(e).__name__})")
 # Codex PR292-r4: an escaped lone surrogate (e.g. \ud800) loads in Python but jq refuses it. Every string in the
@@ -125,7 +138,7 @@ for i, f in enumerate(d["findings"]):
     if not (isinstance(f, dict) and set(f) == {"severity", "file", "line", "evidence", "consequence"}): bad(f"finding {i} keys")
     if f["severity"] not in ("high", "medium", "low"): bad(f"finding {i} severity")
     if not (text(f["file"]) and text(f["evidence"]) and text(f["consequence"])): bad(f"finding {i} text fields")
-    if not (isinstance(f["line"], int) and not isinstance(f["line"], bool) and f["line"] >= 0): bad(f"finding {i} line")
+    if not (isinstance(f["line"], int) and not isinstance(f["line"], bool) and 0 <= f["line"] <= 2**31): bad(f"finding {i} line")
 blocking = [f for f in d["findings"] if f["severity"] in ("high", "medium")]
 if d["verdict"] == "PASS" and blocking: bad("inconsistent: PASS with high/medium findings")
 if d["verdict"] == "CHANGES_REQUESTED" and not blocking: bad("inconsistent: CHANGES_REQUESTED without a high/medium finding")
