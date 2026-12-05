@@ -180,10 +180,36 @@ rec_contract() {  # <var> <sha> <fallback>
 }
 # Rule 52 (PR339-r3-1): the one check of a status record, used by publish and before any rebuild: read whole by
 # rec_line and in the form verdict_msg and review_one write. Sets STATE_ST and STATE_DESC on success.
+# Rule 49 (b) (B2c): the line must also be one of the three forms the watcher writes, with a non-empty label that has no
+# control character or parenthesis, so a record such as "success Codex anything" is never published as a status.
+STATE_RE='^(success) (Codex PASS [(][^[:cntrl:]()]+[)])$|^(failure) (Codex CHANGES_REQUESTED [(][^[:cntrl:]()]+[)])$|^(error) (Codex review could not run [(][^[:cntrl:]()]+[)])$'
 state_ok() {  # sha
   local __l
-  rec_line __l "$STATE/$1.state" && [[ "$__l" =~ ^(success|failure|error)\ (Codex\ .+)$ ]] || return 1
-  STATE_ST="${BASH_REMATCH[1]}"; STATE_DESC="${BASH_REMATCH[2]}"
+  rec_line __l "$STATE/$1.state" && [[ "$__l" =~ $STATE_RE ]] || return 1
+  STATE_ST="${BASH_REMATCH[1]}${BASH_REMATCH[3]}${BASH_REMATCH[5]}"; STATE_DESC="${BASH_REMATCH[2]}${BASH_REMATCH[4]}${BASH_REMATCH[6]}"
+}
+# Rule 42 b (B2c): the stored verdict <sha>.json is read only when it is a regular file, and then exactly once, into a
+# copy in the tick dir (rule 49 c); a FIFO, directory or dangling link at its name is never opened (it would block cat
+# under the tick lock) and reads as "cannot read" (the caller waits a tick).
+verdict_snap() {  # <sha> <dest file in the tick dir>
+  [[ -f "$VDIR/$1.json" && ! -L "$VDIR/$1.json" ]] || return 1
+  cat -- "$VDIR/$1.json" > "$2"
+}
+# Rule 41, record half (B2c): a stored verdict is published, or starts a ci-gate re-run, only when every value the
+# message uses passes the value checks of the runner's own schema check (M0.3 review-commit.sh): one JSON object; a
+# verdict of exactly PASS or CHANGES_REQUESTED; a non-blank summary; findings whose severity is high, medium or low,
+# whose file, evidence and consequence are non-blank strings and whose line is an integer from 0; a PASS has no high or
+# medium finding and a CHANGES_REQUESTED has at least one. Anything else waits with a journal line, never published.
+verdict_ok() {  # <snapshot file>
+  jq -e -s 'def nonblank: type == "string" and test("[^[:space:]]");
+    length == 1 and (.[0] | type == "object" and (.verdict | IN("PASS", "CHANGES_REQUESTED"))
+      and (.summary | nonblank) and (.findings | type) == "array"
+      and all(.findings[]; type == "object" and (.severity | IN("high", "medium", "low")) and (.file | nonblank)
+        and (.evidence | nonblank) and (.consequence | nonblank)
+        and (.line | type) == "number" and (.line | . == floor and . >= 0))
+      # No `as` binding inside the `and` chain: jq 1.6 (CI) and 1.7 parse its precedence differently.
+      and ((.verdict == "PASS" and all(.findings[]; .severity == "low"))
+           or (.verdict == "CHANGES_REQUESTED" and any(.findings[]; .severity == "high" or .severity == "medium"))))' "$1" >/dev/null
 }
 # Before a stored verdict's message is rebuilt: a status record that exists must pass state_ok, so verdict_msg never
 # overwrites a malformed one (rule 52: it holds publication until it is removed or rewritten).
@@ -539,10 +565,14 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
 rerun_cigate() {  # sha
   local sha="$1" id
   [[ -s "$STATE/$sha.fgred" && ! -e "$STATE/$sha.cigate-rerun" && -s "$VDIR/$sha.json" ]] || return 0
-  local v; cap v jq -r .verdict "$VDIR/$sha.json" && [[ "$v" == "PASS" ]] || return 0   # rule 32
+  # Rule 49 (c) (B2c): the verdict and the summary that start a re-run come from one checked copy of the stored verdict
+  # (rule 42 b: a regular file only; rule 41: a complete verdict only).
+  local vs="$TMP/rerun-verdict.$sha"
+  verdict_snap "$sha" "$vs" && verdict_ok "$vs" || { log "${sha:0:7}: the stored verdict is not a complete record; no ci-gate re-run this tick"; return 0; }
+  local v; cap v jq -r .verdict "$vs" && [[ "$v" == "PASS" ]] || return 0   # rule 32
   # Rule 33 (Codex PR324-r2-1): the summary is read by cap (jq's status checked) and matched by bash itself, so no
   # command whose status could be lost (grep -q, a pipe) decides that a Keep exists.
-  local summ; cap summ jq -r .summary "$VDIR/$sha.json" || return 0
+  local summ; cap summ jq -r .summary "$vs" || return 0
   [[ "$summ" == *'FLOOR-GUARD KEEP '* ]] || return 0
   # Rule 34 (PR324-r4 sweep): the run id is read by cap; an unreadable marker is retried next tick, never taken as "none".
   # Rule 53 (a): read by rec_line. A record written by v1.7.0's cp (no final newline) is not whole: the re-run is held
@@ -719,7 +749,7 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
   # exists must be whole too; otherwise neither the comment nor the status is posted and the SHA stays pending.
   # Every path that publishes (the open head, a stored verdict, the drain) goes through here.
   if ! state_ok "$sha"; then
-    local hint="rewrite ${sha}.state as '<success|failure|error> Codex <description>'"
+    local hint="rewrite ${sha}.state as 'success Codex PASS (<label>)', 'failure Codex CHANGES_REQUESTED (<label>)' or 'error Codex review could not run (<label>)'"
     [[ -s "$VDIR/$sha.json" ]] && hint="remove ${sha}.msg and ${sha}.state to rebuild them from the stored verdict"
     log "PR #$pr ${sha:0:7}: cannot read a whole status record; publication deferred to the next tick ($hint)"; return 1
   fi
@@ -781,7 +811,8 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   out="$TMP/msg.$sha"; sout="$TMP/state.$sha"; vsnap="$TMP/verdict.$sha"
   # The stored verdict is read once, into a copy in the tick dir; every value of the message and the status comes
   # from that one copy.
-  cat -- "$VDIR/$sha.json" > "$vsnap" || { log "${sha:0:7}: cannot read the stored verdict"; return 1; }
+  verdict_snap "$sha" "$vsnap" || { log "${sha:0:7}: cannot read the stored verdict"; return 1; }
+  verdict_ok "$vsnap" || { log "${sha:0:7}: the stored verdict is not complete; not published"; return 1; }
   cap v jq -r .verdict "$vsnap" || { log "${sha:0:7}: cannot read the stored verdict"; return 1; }
   cap summ jq -r .summary "$vsnap" || { log "${sha:0:7}: cannot read the stored summary"; return 1; }
   cap nf jq '.findings | length' "$vsnap" && [[ "$nf" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: cannot count the findings"; return 1; }
@@ -841,6 +872,15 @@ for i in $(seq 0 $((count - 1))); do
   # finish the pair and publish, never re-review. Rule 52 (PR338-r5-2): the fallback label is used only when no label
   # record exists; one that exists but cannot be read whole defers publication (finish_pair), as the drain does.
   if msg_ok "$sha" || [[ -s "$VDIR/$sha.json" ]] || rec_exists "$STATE/$sha.state"; then
+    # Rule 49 (a) (B2c): a verdict goes only to the PR recorded for its SHA in <sha>.pr (read by rec_pr, as round
+    # counting and the drain read it). When another PR shares this head (two PRs on one commit, or a new PR on a SHA
+    # whose first PR closed before publication), this PR publishes nothing and leaves the SHA untried, so the recorded
+    # PR's own turn in this loop, or the drain, publishes it there. A record that cannot be read publishes nowhere.
+    own_pr=""
+    if rec_exists "$STATE/$sha.pr"; then
+      rec_pr own_pr "$STATE/$sha.pr" || { tried[$sha]=1; log "PR #$pr ${sha:0:7}: cannot read the PR its verdict belongs to; publication deferred to the next tick (rewrite ${sha}.pr)"; continue; }
+      if [[ "$own_pr" != "$pr" ]]; then log "PR #$pr ${sha:0:7}: verdict belongs to PR #$own_pr; not published here"; continue; fi
+    fi
     tried[$sha]=1
     if [[ $DRY -eq 1 ]]; then
       if msg_ok "$sha"; then log "PR #$pr ${sha:0:7}: WOULD retry publication"; else log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; fi
@@ -849,7 +889,11 @@ for i in $(seq 0 $((count - 1))); do
     had_msg=0; msg_ok "$sha" && had_msg=1
     # A pair still to be built is recorded before publishing, so the drain can finish it later (a cached message
     # keeps the .pr record it has, or none, as before: its round was counted when it was reviewed).
-    (( had_msg )) || rec_write "$STATE/$sha.pr" "$pr" || log "PR #$pr ${sha:0:7}: cannot record its PR number"
+    # Rule 49 (a): recorded only when no record exists, never overwritten (a message with no record, left by a version
+    # that kept none, still goes to the PR whose head it is).
+    if (( ! had_msg )) && [[ -z "$own_pr" ]]; then
+      rec_write "$STATE/$sha.pr" "$pr" || log "PR #$pr ${sha:0:7}: cannot record its PR number"
+    fi
     # Rule 36 (B2b-2): the message names the contract recorded at review time, not the PR body's current line.
     rc_contract=""; rec_contract rc_contract "$sha" "${contract:-unknown}" \
       || { log "PR #$pr ${sha:0:7}: cannot read its recorded contract; publication deferred to the next tick (rewrite ${sha}.contract)"; continue; }
@@ -1009,13 +1053,17 @@ review_one() {  # pr sha contract
   # head reviewed this tick had its records written before the runner, so only the final-only path writes them here,
   # and never replaces the contract recorded when the final attempt ran (pre-review B2b-2 N1).
   if (( final_only )); then
-    rec_write "$STATE/$sha.pr" "$pr" || log "PR #$pr ${sha:0:7}: cannot record its PR number"
+    # Rule 49 (a) (pre-review B2c L1): a PR record that exists is never overwritten, so a report whose PR closed is
+    # finished on that PR by the drain, never posted on a new PR that reuses the head.
+    rec_exists "$STATE/$sha.pr" || rec_write "$STATE/$sha.pr" "$pr" || log "PR #$pr ${sha:0:7}: cannot record its PR number"
     rec_write "$STATE/$sha.label" "$label" || log "PR #$pr ${sha:0:7}: cannot record its review label"
     rec_exists "$STATE/$sha.contract" || rec_write "$STATE/$sha.contract" "$contract" || log "PR #$pr ${sha:0:7}: cannot record its contract"
   fi
   if (( ok )); then
     verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: verdict stored; publication retried next tick"; return 0; }
-    log "PR #$pr ${sha:0:7}: $(jq -r .verdict "$VDIR/$sha.json")"
+    # Rule 49 (c): the journal line names the verdict from verdict_msg's checked copy, not a second read of the file.
+    local vv=""; cap vv jq -r .verdict "$TMP/verdict.$sha" || vv="verdict stored"
+    log "PR #$pr ${sha:0:7}: $vv"
   else
     # Rule 53 (c), PR339-r5-3: the report is built in the tick dir and installed with its status by rec_pair.
     local mt="$TMP/cnr.$sha"

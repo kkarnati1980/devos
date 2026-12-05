@@ -2423,3 +2423,200 @@ test("AT23 B2b (rule 40 b, pre-review L2): a status list holding a non-object en
     assert.ok(!fs.existsSync(path.join(W(), `${sha}.published`)), kind);
   }
 });
+
+// ---- B2c (DEVOS-280): publication — rule 41 record half, rule 42 b, rule 49 (a, b, c) ----
+const b2cPr = (number, sha) => ({ number, draft: false, user: { login: "kkarnati1980" }, head: { sha, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S4.md" });
+const b2cPass = JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] });
+
+test("AT23 (B2c, rule 49 a): a verdict goes only to the PR recorded in <sha>.pr; the record is never overwritten", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  // Case 1: two open PRs on one head, PR 402 listed first; the verdict was recorded for PR 401.
+  const two = "f1".repeat(20);
+  fs.writeFileSync(path.join(dir, "verdicts", `${two}.json`), b2cPass);
+  fs.writeFileSync(path.join(dir, "watch", `${two}.pr`), "401\n");
+  fs.writeFileSync(path.join(dir, "watch", `${two}.label`), "PR401-r1\n");
+  // Case 2: the recorded PR 403 closed; a new PR 404 has the same head. The drain publishes to 403.
+  const moved = "f2".repeat(20);
+  fs.writeFileSync(path.join(dir, "verdicts", `${moved}.json`), b2cPass);
+  fs.writeFileSync(path.join(dir, "watch", `${moved}.pr`), "403\n");
+  fs.writeFileSync(path.join(dir, "watch", `${moved}.label`), "PR403-r2\n");
+  // Case 3: an unreadable record (a directory at its name) publishes nowhere.
+  const bad = "f3".repeat(20);
+  fs.writeFileSync(path.join(dir, "verdicts", `${bad}.json`), b2cPass);
+  fs.mkdirSync(path.join(dir, "watch", `${bad}.pr`));
+  // Case 4: a malformed record (leading zero) publishes nowhere, on the open head or in the drain.
+  const zero = "f4".repeat(20);
+  fs.writeFileSync(path.join(dir, "verdicts", `${zero}.json`), b2cPass);
+  fs.writeFileSync(path.join(dir, "watch", `${zero}.pr`), "0405\n");
+  M.prs = [b2cPr(402, two), b2cPr(401, two), b2cPr(404, moved), b2cPr(406, bad), b2cPr(405, zero)];
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /PR #402 f1f1f1f: verdict belongs to PR #401; not published here/, r.out);
+  assert.match(r.out, /PR #404 f2f2f2f: verdict belongs to PR #403; not published here/, r.out);
+  assert.match(r.out, /PR #406 f3f3f3f: cannot read the PR its verdict belongs to/, r.out);
+  assert.match(r.out, /PR #405 f4f4f4f: cannot read the PR its verdict belongs to/, r.out);
+  const on = (sha) => M.comments.filter((c) => String(c.body).includes(sha));
+  assert.deepEqual(on(two).map((c) => c.pr), [401], "one comment, on the recorded PR only");
+  assert.deepEqual(on(moved).map((c) => c.pr), [403], "the drain publishes to the recorded (closed) PR");
+  assert.equal(M.statuses.filter((x) => x.sha === two && x.context === "codex-review" && x.description === "Codex PASS (PR401-r1)").length, 1);
+  for (const sha of [bad, zero]) {
+    assert.equal(on(sha).length, 0, "an unreadable or malformed record publishes nowhere");
+    assert.ok(!M.statuses.some((x) => x.sha === sha && x.context === "codex-review"), "no status");
+  }
+  assert.equal(fs.readFileSync(path.join(dir, "watch", `${moved}.pr`), "utf8"), "403\n", "the record is never overwritten");
+  assert.equal(fs.readFileSync(path.join(dir, "watch", `${zero}.pr`), "utf8"), "0405\n", "a malformed record is never overwritten");
+  const r2 = await tick([]);
+  assert.equal(r2.code, 0, r2.out);
+  assert.equal(on(two).length + on(moved).length, 2, "published once each");
+});
+
+test("AT23 (B2c, rule 49 a): a stored verdict with no record is recorded for the PR whose head it is", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "f7".repeat(20);
+  fs.writeFileSync(path.join(dir, "verdicts", `${sha}.json`), b2cPass);
+  M.prs = [b2cPr(407, sha)];
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /stored verdict published/, r.out);
+  assert.equal(fs.readFileSync(path.join(dir, "watch", `${sha}.pr`), "utf8"), "407\n");
+  assert.deepEqual(M.comments.filter((c) => String(c.body).includes(sha)).map((c) => c.pr), [407]);
+});
+
+test("AT23 (B2c, rule 49 b): a status record is published only in a form the watcher writes", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const sha = "b6".repeat(20);
+  M.prs = [b2cPr(410, sha)];
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.msg`), `### Codex review PR410-r1 — **PASS**\n\n- **Commit:** \`${sha}\`\n`);
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.pr`), "410\n");
+  const bads = ["success\n", "success Codex anything (PR410-r1)\n", "success Codex PASS ()\n", "success Codex PASS (PR410-r1)\nsecond\n",
+    "success Codex PASS (PR410-r1)\n\n", "success Codex PASS (PR410-r1)", "success Codex PASS (PR4\u000010-r1)\n", "failure Codex PASS (PR410-r1)\n",
+    "error Codex CHANGES_REQUESTED (PR410-r1)\n", "success Codex PASS (PR(410)-r1)\n"];
+  for (const b of bads) {
+    fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), b);
+    const r = await tick([]);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /cannot read a whole status record; publication deferred/, `${JSON.stringify(b)}: ${r.out}`);
+    assert.ok(!M.statuses.some((x) => x.sha === sha && x.context === "codex-review"), `${JSON.stringify(b)}: no status`);
+    assert.ok(!M.comments.some((c) => String(c.body).includes(sha)), `${JSON.stringify(b)}: no comment`);
+  }
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), "success Codex PASS (PR410-r1)\n");
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "success" && x.description === "Codex PASS (PR410-r1)").length, 1);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 1);
+});
+
+test("AT23 (B2c, rule 41 record half): an incomplete stored verdict is never published; the complete one is, once", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "b7".repeat(20);
+  M.prs = [b2cPr(411, sha)];
+  const f = { severity: "high", file: "a.sh", line: 3, evidence: "e", consequence: "c" };
+  const bads = [
+    "not json", "[]", `${b2cPass}${b2cPass}`,
+    JSON.stringify({ verdict: "pass", summary: "fine", findings: [] }),
+    JSON.stringify({ verdict: "PASS", summary: "  ", findings: [] }),
+    JSON.stringify({ verdict: "PASS", summary: "fine" }),
+    JSON.stringify({ verdict: "PASS", summary: "fine", findings: [f] }),
+    JSON.stringify({ verdict: "CHANGES_REQUESTED", summary: "x", findings: [] }),
+    JSON.stringify({ verdict: "CHANGES_REQUESTED", summary: "x", findings: [{ ...f, line: 1.5 }] }),
+    JSON.stringify({ verdict: "CHANGES_REQUESTED", summary: "x", findings: [{ ...f, line: -1 }] }),
+    JSON.stringify({ verdict: "CHANGES_REQUESTED", summary: "x", findings: [{ ...f, severity: "critical" }] }),
+    JSON.stringify({ verdict: "CHANGES_REQUESTED", summary: "x", findings: [{ ...f, file: "" }] }),
+  ];
+  for (const b of bads) {
+    fs.writeFileSync(path.join(dir, "verdicts", `${sha}.json`), b);
+    const r = await tick([]);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /the stored verdict is not complete; not published/, `${b}: ${r.out}`);
+    assert.ok(!M.statuses.some((x) => x.sha === sha && x.context === "codex-review"), `${b}: no status`);
+    assert.ok(!M.comments.some((c) => String(c.body).includes(sha)), `${b}: no comment`);
+    assert.ok(!fs.existsSync(path.join(dir, "watch", `${sha}.msg`)), `${b}: no message built`);
+  }
+  fs.writeFileSync(path.join(dir, "verdicts", `${sha}.json`), JSON.stringify({ verdict: "CHANGES_REQUESTED", summary: "x", findings: [f] }));
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "failure").length, 1);
+  assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 1);
+});
+
+test("AT23 (B2c, rule 42 b): a FIFO at a stored verdict's name is never opened; the tick finishes and publishes nothing", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const sha = "b8".repeat(20);
+  M.prs = [b2cPr(412, sha)];
+  execFileSync("mkfifo", [path.join(dir, "verdicts", `${sha}.json`)]);
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.pr`), "412\n");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.state`), "success Codex PASS (PR412-r1)\n");   // .state without .msg: a rebuild is due
+  try {
+    const r = await tick([], {}, 60000);
+    assert.equal(r.code, 0, r.out);
+    assert.ok(!M.statuses.some((x) => x.sha === sha && x.context === "codex-review"), "no status");
+    assert.ok(!M.comments.some((c) => String(c.body).includes(sha)), "no comment");
+  } finally { fs.rmSync(path.join(dir, "verdicts", `${sha}.json`), { force: true }); }
+});
+
+test("AT23 (B2c, rules 49 c and 42 b): the stored verdict is read only through verdict_snap, once per use", () => {
+  const src = fs.readFileSync(WATCH, "utf8");
+  const reads = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\$VDIR\/\$[A-Za-z0-9_{}]+\.json/.test(l) && /\b(cat|jq|read|cp|source)\b|<\s*"?\$VDIR/.test(l));
+  assert.deepEqual(reads.map((l) => l.trim()), ['cat -- "$VDIR/$1.json" > "$2"'], "only verdict_snap opens a stored verdict");
+  const rr = src.slice(src.indexOf("rerun_cigate() {"), src.indexOf("\n}\n", src.indexOf("rerun_cigate() {")));
+  assert.match(rr, /verdict_snap "\$sha" "\$vs" && verdict_ok "\$vs"/, "rerun_cigate checks one copy");
+  assert.doesNotMatch(rr, /jq[^\n]*\$VDIR/, "rerun_cigate never runs jq on the stored file");
+});
+
+test("AT23 (B2c, rule 42 b, pre-review L2): a symlink or a directory at a stored verdict's name is never read as a verdict", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const link = "e9".repeat(20), dirv = "ea".repeat(20);
+  const target = path.join(dir, "elsewhere.json");
+  for (const sha of [link, dirv]) fs.rmSync(path.join(dir, "verdicts", `${sha}.json`), { recursive: true, force: true });
+  fs.writeFileSync(target, b2cPass);
+  fs.symlinkSync(target, path.join(dir, "verdicts", `${link}.json`));
+  fs.mkdirSync(path.join(dir, "verdicts", `${dirv}.json`));
+  fs.writeFileSync(path.join(dir, "verdicts", `${dirv}.json`, "x"), "x");
+  M.prs = [b2cPr(413, link), b2cPr(414, dirv)];
+  try {
+    const r = await tick([]);
+    assert.equal(r.code, 0, r.out);
+    assert.equal((r.out.match(/cannot read the stored verdict/g) || []).length, 2, r.out);
+    for (const sha of [link, dirv]) {
+      assert.ok(!M.statuses.some((x) => x.sha === sha && x.context === "codex-review" && x.state !== "pending"), "no verdict status");
+      assert.ok(!M.comments.some((c) => String(c.body).includes(sha)), "no comment");
+    }
+  } finally {
+    fs.rmSync(path.join(dir, "verdicts", `${link}.json`), { force: true });
+    fs.rmSync(path.join(dir, "verdicts", `${dirv}.json`), { recursive: true, force: true });
+    fs.rmSync(target, { force: true });
+  }
+});
+
+test("AT23 (B2c, rule 41, pre-review L3): an incomplete stored PASS with a Keep line starts no ci-gate re-run", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const sha = "eb".repeat(20);
+  M.prs = [b2cPr(415, sha)];
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.published`), "");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.fgred`), "777\n");
+  const f = { severity: "high", file: "a.sh", line: 3, evidence: "e", consequence: "c" };
+  fs.writeFileSync(path.join(dir, "verdicts", `${sha}.json`), JSON.stringify({ verdict: "PASS", summary: "FLOOR-GUARD KEEP FG-1 a.sh:3 ok", findings: [f] }));
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /the stored verdict is not a complete record; no ci-gate re-run this tick/, r.out);
+  assert.deepEqual(M.reruns, [], "no re-run POST");
+  assert.deepEqual(M.failedOnlyReruns, [], "no failed-jobs re-run POST");
+  assert.ok(!fs.existsSync(path.join(dir, "watch", `${sha}.cigate-rerun`)), "never marked done");
+});
