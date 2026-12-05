@@ -240,6 +240,21 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "503": { description: "`project-list-not-configured` or `project-list-store-failed`" }
+  /projects/{slug}/review-verdict:
+    get:
+      operationId: getReviewVerdict
+      summary: "DEVOS-286 (M3.4-b): the review badge for one exact head SHA of a project PR (read-only; another SHA's verdict never shows)"
+      x-devos-access: session
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string, pattern: "^[a-z0-9-]{2,40}$" } }
+        - { name: head, in: query, required: true, schema: { type: string, pattern: "^[0-9a-f]{40}$" } }
+      responses:
+        "200": { description: "`{ head, status: none }` or `{ head, status: PASS | CHANGES_REQUESTED, round, summary, findings: { high, medium, low }, reviewedAt }`" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { description: "`project-not-found`" }
+        "503": { description: "`review-verdicts-not-configured` or `review-verdicts-store-failed`" }
   /projects/{id}/settings:
     put:
       operationId: updateProjectSettings
