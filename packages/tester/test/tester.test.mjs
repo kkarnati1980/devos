@@ -226,6 +226,21 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   const sharedIds = Array.from({ length: 20 }, (_, i) => `FR-${i}`.padEnd(1_000_000, "x"));
   assert.equal(code(() => moduleStatus(H, { entries: Array.from({ length: 500 }, (_, i) => ({ ...t(`AT${i + 1}`), requirementIds: sharedIds })) }, [])), "bad_input");
   assert.ok(Date.now() - tpl < 5000, "a plan of shared long ids is refused quickly");
+  // Pre-review (medium): a wide plan entry listed many times is refused before it is read per reference.
+  const wideEntry = { ...a, ...Object.fromEntries(Array.from({ length: 200_000 }, (_, i) => [`k${i}`, i])) };
+  const twe = Date.now();
+  assert.equal(code(() => moduleStatus(H, { entries: Array(500).fill(wideEntry) }, [])), "bad_input");
+  assert.equal(code(() => moduleStatus(H, { entries: [a, a] }, [ok(H, a)])), "bad_input", "an entry object listed twice");
+  assert.ok(Date.now() - twe < 5000, "a repeated wide plan entry is refused quickly");
+  // Pre-review (medium): rows with no own commitSha name no commit and are dropped before they are copied, so
+  // 1,000,000 distinct such rows (each naming a plan test) leave the head's result unchanged and finish quickly.
+  const tnc = Date.now();
+  const noSha = Array.from({ length: 1_000_000 }, () => ({ testId: "AT1", exitCode: 1, passed: false }));
+  assert.deepEqual(moduleStatus(H, plan, [...noSha, ok(H, a), ok(H, b)]), { status: "green" });
+  assert.ok(Date.now() - tnc < 10_000, "rows naming no commit are dropped uncopied");
+  // Pre-review (low): one padded history row repeated 100 times is scanned and charged once, so it never refuses the call.
+  const padRow = { ...ok(OLD, a), commitSha: OLD + " ".repeat(2_000_000) };
+  assert.deepEqual(moduleStatus(H, plan, [...Array(100).fill(padRow), ok(H, a), ok(H, b)]), { status: "green" });
   // Pre-review (low): an empty plan is no-tests before any evidence is read.
   assert.deepEqual(moduleStatus(H, { entries: [] }, [Object.create(bad(H, b))]), { status: "blocked", reason: "no-tests", failing: [], missing: [] });
   // Codex PR343-r3 (design note "Only head rows count"): evidence from 21 older commits (10,500 rows) never stops a fully
@@ -281,8 +296,8 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   const t1 = process.hrtime.bigint();
   assert.deepEqual(moduleStatus(H, { entries: [a], dropped: [] }, [good, ...distinct]), { status: "green" });
   assert.ok(Number(process.hrtime.bigint() - t1) / 1e6 < 5_000, "distinct long names are scanned once each");
-  const blank = " ".repeat(1_000_000);
-  assert.equal(code(() => moduleStatus(H, { entries: [a], dropped: [] }, [good, ...Array.from({ length: 100 }, () => ({ ...failA, commitSha: blank }))])), "bad_input");
+  // Distinct padded names (a repeated one is scanned once, below) past the budget refuse the list.
+  assert.equal(code(() => moduleStatus(H, { entries: [a], dropped: [] }, [good, ...Array.from({ length: 100 }, (_, i) => ({ ...failA, commitSha: " ".repeat(1_000_000 + i) }))])), "bad_input");
   // Codex PR351-r3, design note "Work is charged before it is done, once": a padded head is charged once, so a row whose
   // blanks fit the budget (40 MiB of 64) is read, and its failure blocks; a row naming no plan test is never parsed.
   assert.equal(moduleStatus(H, { entries: [a], dropped: [] }, [good, { ...failA, commitSha: H + " ".repeat(40 * 2 ** 20) }]).status, "blocked", "a padded head within the budget is charged once");

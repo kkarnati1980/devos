@@ -266,6 +266,7 @@ function headRows(head: string, evidence: unknown, wanted: (testId: string) => b
   // Pre-review (high): a row repeated in the list is also parsed once; its parse is reused per reference, so a wide row
   // costs one key scan however often it is repeated.
   const parsed = new Map<Record<string, unknown>, Evidence | null>();
+  const padded = new Map<string, string>();
   const low = (v: unknown) => {
     if (typeof v !== "string") return null;
     if (v.length <= MAX_NAME) return v.trim().toLowerCase();
@@ -274,9 +275,16 @@ function headRows(head: string, evidence: unknown, wanted: (testId: string) => b
     const charge = (): void => { if (++padScanned > MAX_PAD_SCAN) bad("evidence rows pad their names with more blanks than any evidence needs"); };
     let i = 0;
     let j = v.length;
+    const memo = padded.get(v);
+    if (memo !== undefined) return memo;
+    const before = padScanned;
     while (i < j && WS.test(v[i] as string)) { charge(); i += 1; }
     while (j > i && WS.test(v[j - 1] as string)) { charge(); j -= 1; }
-    return j - i <= MAX_NAME ? v.slice(i, j).toLowerCase() : "";
+    const out = j - i <= MAX_NAME ? v.slice(i, j).toLowerCase() : "";
+    // Pre-review (low): a padded name repeated in the list is scanned and charged once. Only padded names are kept, so
+    // the memo holds at most MAX_PAD_SCAN entries.
+    if (padScanned > before) padded.set(v, out);
+    return out;
   };
   for (let i = 0; i < len; i++) {
     let e: unknown;
@@ -295,14 +303,19 @@ function headRows(head: string, evidence: unknown, wanted: (testId: string) => b
     try {
       if (typeof e === "object" && e !== null && !types.isProxy(e) && !Array.isArray(e)) {
         const proto: unknown = Object.getPrototypeOf(e);
-        const d = proto === Object.prototype || proto === null ? Object.getOwnPropertyDescriptor(e, "commitSha") : undefined;
+        const plain = proto === Object.prototype || proto === null;
+        const d = plain ? Object.getOwnPropertyDescriptor(e, "commitSha") : undefined;
         // Codex PR343-r4: enumerable or not, an own data `commitSha` naming another commit drops the row.
+        // Pre-review: a plain row with no own `commitSha` names no commit, so it is dropped before it is copied; only rows
+        // that may name the head are read as plain data and kept in the per-call memo (at most MAX_HEAD_ROWS count).
+        if (plain && d === undefined) continue;
         if (d !== undefined && "value" in d && typeof d.value === "string") {
           headName = { raw: d.value, low: low(d.value) };
           if (headName.low !== head) continue;
         }
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof TesterError) throw err; // pre-review (low): a budget refusal keeps its own reason
       bad("an evidence row is not plain data");
     }
     let own: Record<string, unknown> | null;
@@ -356,6 +369,9 @@ export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Ev
   if (typeof head !== "string" || !SHA_RE.test(head)) throw new TesterError("bad_input", "head is not 40 lower-case hex");
   const pl = ownData(plan);
   const rawEntries = pl === null ? null : copyList(pl.entries, 500);
+  // Pre-review (medium): an entry object listed twice is refused before any entry is read (it would repeat a test id
+  // anyway), so each entry object is read a bounded number of times however wide it is.
+  if (rawEntries !== null && new Set(rawEntries.filter((r) => typeof r === "object" && r !== null)).size !== rawEntries.filter((r) => typeof r === "object" && r !== null).length) throw new TesterError("bad_input", "plan repeats an entry");
   // Pre-review (medium), same design note: the plan's text is charged by length before any entry is validated or
   // hashed, so plan entries sharing long strings cost at most MAX_ROW_TEXT characters of work.
   if (rawEntries !== null) {
