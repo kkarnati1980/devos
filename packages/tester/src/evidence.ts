@@ -259,6 +259,9 @@ export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Ev
   const rawEntries = pl === null ? null : copyList(pl.entries, 500);
   const entries = rawEntries === null ? null : rawEntries.map(readEntry);
   if (entries === null || entries.some((e) => e === null)) throw new TesterError("bad_input", "plan is not a list of plan entries");
+  // Codex PR343-r7: the whole plan is one testPlan could return, so its test ids are unique ignoring case (decision 2);
+  // otherwise one evidence row could satisfy two entries.
+  if (new Set(entries.map((e) => (e as PlanEntry).id.toLowerCase())).size !== entries.length) throw new TesterError("bad_input", "plan repeats a test id");
   const parsed = headRows(head, evidence);
   if (entries.length === 0) return { status: "blocked", reason: "no-tests", failing: [], missing: [] };
   const failing: string[] = [];

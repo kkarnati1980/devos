@@ -139,6 +139,9 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   assert.deepEqual(moduleStatus(H, plan, [ok(H, a), bad(H, b), ok(H, b)]), { status: "blocked", reason: "tests-failing", failing: ["AT2"], missing: [] }, "a re-run never clears a failure on the same SHA");
   // Evidence for another command is not evidence for the declared test (decision 3).
   assert.deepEqual(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), command: ["true"] }]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] });
+  // Codex PR343-r7: a plan that repeats a test id (ignoring case) is refused, so one row never satisfies two entries.
+  assert.equal(code(() => moduleStatus(H, { entries: [a, b, b], dropped: [] }, [ok(H, a), ok(H, b)])), "bad_input");
+  assert.equal(code(() => moduleStatus(H, { entries: [a, b, { ...b, id: b.id.toLowerCase(), cwd: "apps" }], dropped: [] }, [ok(H, a), ok(H, b)])), "bad_input");
   // Codex PR343-r6: a plan altered to an entry testPlan would never return (a command off the decision 3a allowlist,
   // an empty argv, a cwd outside the worktree, a timeout out of bounds, a bad id) is refused, never judged green.
   for (const alt of [{ command: ["true"] }, { command: [] }, { cwd: "../x" }, { timeoutSec: 0 }, { timeoutSec: 99999 }, { id: "" }, { module: null, requirementIds: [] }]) {
