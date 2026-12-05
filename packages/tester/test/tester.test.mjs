@@ -238,9 +238,13 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   const noSha = Array.from({ length: 1_000_000 }, () => ({ testId: "AT1", exitCode: 1, passed: false }));
   assert.deepEqual(moduleStatus(H, plan, [...noSha, ok(H, a), ok(H, b)]), { status: "green" });
   assert.ok(Date.now() - tnc < 10_000, "rows naming no commit are dropped uncopied");
-  // Pre-review (low): one padded history row repeated 100 times is scanned and charged once, so it never refuses the call.
-  const padRow = { ...ok(OLD, a), commitSha: OLD + " ".repeat(2_000_000) };
-  assert.deepEqual(moduleStatus(H, plan, [...Array(100).fill(padRow), ok(H, a), ok(H, b)]), { status: "green" });
+  // Pre-review of dc80fd7a (high): equal-length long names (over V8's 16,383-character hash limit), some padded, plus many
+  // references to one more such name, finish quickly: no lookup compares whole names.
+  const L = 20_000;
+  const eq = [...Array.from({ length: 2_000 }, (_, k) => ({ commitSha: "c".repeat(L - 10) + String(k).padStart(8, "0") + "x " })), ...Array(20_000).fill({ commitSha: "c".repeat(L - 10) + "zzzzzzzzzz" })];
+  const teq = Date.now();
+  assert.deepEqual(moduleStatus(H, plan, [...eq, ok(H, a), ok(H, b)]), { status: "green" });
+  assert.ok(Date.now() - teq < 5000, "equal-length long names cost no whole-name comparison");
   // Pre-review (low): an empty plan is no-tests before any evidence is read.
   assert.deepEqual(moduleStatus(H, { entries: [] }, [Object.create(bad(H, b))]), { status: "blocked", reason: "no-tests", failing: [], missing: [] });
   // Codex PR343-r3 (design note "Only head rows count"): evidence from 21 older commits (10,500 rows) never stops a fully
@@ -296,7 +300,7 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   const t1 = process.hrtime.bigint();
   assert.deepEqual(moduleStatus(H, { entries: [a], dropped: [] }, [good, ...distinct]), { status: "green" });
   assert.ok(Number(process.hrtime.bigint() - t1) / 1e6 < 5_000, "distinct long names are scanned once each");
-  // Distinct padded names (a repeated one is scanned once, below) past the budget refuse the list.
+  // Padded names past the budget refuse the list (distinct lengths here; a repeated name is charged per reference too).
   assert.equal(code(() => moduleStatus(H, { entries: [a], dropped: [] }, [good, ...Array.from({ length: 100 }, (_, i) => ({ ...failA, commitSha: " ".repeat(1_000_000 + i) }))])), "bad_input");
   // Codex PR351-r3, design note "Work is charged before it is done, once": a padded head is charged once, so a row whose
   // blanks fit the budget (40 MiB of 64) is read, and its failure blocks; a row naming no plan test is never parsed.

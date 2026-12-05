@@ -266,7 +266,6 @@ function headRows(head: string, evidence: unknown, wanted: (testId: string) => b
   // Pre-review (high): a row repeated in the list is also parsed once; its parse is reused per reference, so a wide row
   // costs one key scan however often it is repeated.
   const parsed = new Map<Record<string, unknown>, Evidence | null>();
-  const padded = new Map<string, string>();
   const low = (v: unknown) => {
     if (typeof v !== "string") return null;
     if (v.length <= MAX_NAME) return v.trim().toLowerCase();
@@ -275,16 +274,11 @@ function headRows(head: string, evidence: unknown, wanted: (testId: string) => b
     const charge = (): void => { if (++padScanned > MAX_PAD_SCAN) bad("evidence rows pad their names with more blanks than any evidence needs"); };
     let i = 0;
     let j = v.length;
-    const memo = padded.get(v);
-    if (memo !== undefined) return memo;
-    const before = padScanned;
+    // No memo keyed on a name's text (pre-review of dc80fd7a, high): V8 hashes long strings by length, so such a memo
+    // compares whole names on every lookup. A repeated padded name is charged per reference instead; it fails closed.
     while (i < j && WS.test(v[i] as string)) { charge(); i += 1; }
     while (j > i && WS.test(v[j - 1] as string)) { charge(); j -= 1; }
-    const out = j - i <= MAX_NAME ? v.slice(i, j).toLowerCase() : "";
-    // Pre-review (low): a padded name repeated in the list is scanned and charged once. Only padded names are kept, so
-    // the memo holds at most MAX_PAD_SCAN entries.
-    if (padScanned > before) padded.set(v, out);
-    return out;
+    return j - i <= MAX_NAME ? v.slice(i, j).toLowerCase() : "";
   };
   for (let i = 0; i < len; i++) {
     let e: unknown;
