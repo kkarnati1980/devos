@@ -148,7 +148,8 @@ rec_put() {  # <file> <source file in the tick dir>: its whole body
   if cat -- "$2" > "$__t" && mv -f -T -- "$__t" "$1"; then return 0; fi
   rm -f -- "$__t"; return 1
 }
-rec_mark() { rec_write "$1" mark; }  # <file>: a marker record (only its existence is ever tested)
+rec_mark() { rec_write "$1" mark; }
+msg_ok() { [[ -f "$STATE/$1.msg" && -s "$STATE/$1.msg" ]]; }  # <sha>: a .msg body that is a non-empty regular file  # <file>: a marker record (only its existence is ever tested)
 # Rule 53 (c), PR339-r5-3: a .state/.msg pair is installed .state first, then .msg, on every path (a stored verdict,
 # could-not-run, a rebuild). A tick that dies between the two renames leaves .state without .msg, which finish_pair
 # completes on a later tick; a .msg is never left without its .state.
@@ -616,7 +617,7 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
 #   without .msg (the tick died between rec_pair's two renames) gets a report rebuilt from .label and .fails.
 finish_pair() {  # pr sha contract
   local pr="$1" sha="$2" contract="$3" label hm=0 hs=0 fails=""
-  [[ -f "$STATE/$sha.msg" && -s "$STATE/$sha.msg" ]] && hm=1
+  msg_ok "$sha" && hm=1
   rec_exists "$STATE/$sha.state" && hs=1
   (( hm && hs )) && return 0
   label="PR${pr}-manual"
@@ -648,7 +649,7 @@ finish_pair() {  # pr sha contract
 
 publish() {  # pr sha -> 0 when comment and final status are both posted (retried on later ticks otherwise)
   local pr="$1" sha="$2" st desc lab=""
-  [[ -s "$STATE/$sha.msg" && -s "$STATE/$sha.state" ]] || { log "PR #$pr ${sha:0:7}: nothing to publish"; return 1; }
+  msg_ok "$sha" && rec_exists "$STATE/$sha.state" || { log "PR #$pr ${sha:0:7}: nothing to publish"; return 1; }
   # Rule 52 (PR338-r5-1, PR339-r1-1 and r1-2): publication is gated as a whole, before any write to GitHub. The state
   # record is read whole and checked against the form verdict_msg and review_one write, and a label record that
   # exists must be whole too; otherwise neither the comment nor the status is posted and the SHA stays pending.
@@ -756,13 +757,13 @@ for i in $(seq 0 $((count - 1))); do
   # Reviewed (or could not run) earlier, or a stored verdict (e.g. from a manual run), but publication is incomplete:
   # finish the pair and publish, never re-review. Rule 52 (PR338-r5-2): the fallback label is used only when no label
   # record exists; one that exists but cannot be read whole defers publication (finish_pair), as the drain does.
-  if [[ -s "$STATE/$sha.msg" || -s "$VDIR/$sha.json" ]] || rec_exists "$STATE/$sha.state"; then
+  if msg_ok "$sha" || [[ -s "$VDIR/$sha.json" ]] || rec_exists "$STATE/$sha.state"; then
     tried[$sha]=1
     if [[ $DRY -eq 1 ]]; then
-      if [[ -s "$STATE/$sha.msg" ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication"; else log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; fi
+      if msg_ok "$sha"; then log "PR #$pr ${sha:0:7}: WOULD retry publication"; else log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; fi
       continue
     fi
-    had_msg=0; [[ -s "$STATE/$sha.msg" ]] && had_msg=1
+    had_msg=0; msg_ok "$sha" && had_msg=1
     # A pair still to be built is recorded before publishing, so the drain can finish it later (a cached message
     # keeps the .pr record it has, or none, as before: its round was counted when it was reviewed).
     (( had_msg )) || rec_write "$STATE/$sha.pr" "$pr" || log "PR #$pr ${sha:0:7}: cannot record its PR number"
@@ -824,7 +825,7 @@ review_one() {  # pr sha contract
   local pr="$1" sha="$2" contract="$3" round=1 label rc f
   local fp
   for f in "$STATE"/*.pr; do
-    [[ -f "$f" ]] || continue
+    rec_exists "$f" || continue   # pre-review M2: anything at the name (FIFO, dir, dangling link) goes to rec_pr
     # Rule 32 (a1-1a pre-review 3): an unreadable round file never undercounts the round (a reused label); the PR is
     # skipped this tick and tried again on the next one. Rule 53 (a), PR339-r5-2: read by rec_pr, as the drain reads
     # it, so a malformed record is unreadable in both places.
@@ -834,22 +835,34 @@ review_one() {  # pr sha contract
   label="PR${pr}-r${round}"
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD review as $label against $contract"; return 0; fi
 
-  log "PR #$pr ${sha:0:7}: reviewing as $label against $contract"
-  set_status "$sha" pending "Codex review $label running" || true
-  local started=$SECONDS elapsed
-  set +e
-  "$RUNNER" main "$sha" "$contract" "$label" > "$TMP/run.log" 2>&1 8>&-; rc=$?
-  set -e
-  elapsed=$(( SECONDS - started ))
-  redact < "$TMP/run.log" > "$TMP/run.safe"
-  if grep -q "another review is running" "$TMP/run.safe"; then
-    log "PR #$pr: runner busy (manual review in progress); retry next tick"
-    set_status "$sha" pending "Codex review queued (runner busy)" || true
-    return 0
+  # Rule 53 (b), B2a3 pre-review M1: a whole failed-attempt count already at the maximum means the final attempt ran
+  # and only its report could not be stored (a record write failed). The runner is never run again for this head
+  # (fail closed: no paid re-run on every tick); the final report is stored and published without a new run.
+  local ok=0 fails=0 wait started=$SECONDS elapsed prior="" final_only=0
+  if rec_exists "$STATE/$sha.fails" && rec_line prior "$STATE/$sha.fails" && [[ "$prior" =~ ^[1-9][0-9]{0,2}$ ]] && (( prior >= REVIEW_RETRY_MAX )); then
+    final_only=1
+    local stored=""   # the label the final attempt ran under, when its record is whole (round counting saw its .pr)
+    rec_exists "$STATE/$sha.label" && rec_line stored "$STATE/$sha.label" && label="$stored"
+    log "PR #$pr ${sha:0:7}: the final attempt already ran ($prior of $REVIEW_RETRY_MAX); storing its report, no new run"
+    rc="n/a"; printf 'The final attempt ran on an earlier tick; its report could not be stored then.\n' > "$TMP/run.safe" || true
+  else
+    log "PR #$pr ${sha:0:7}: reviewing as $label against $contract"
+    set_status "$sha" pending "Codex review $label running" || true
+    set +e
+    "$RUNNER" main "$sha" "$contract" "$label" > "$TMP/run.log" 2>&1 8>&-; rc=$?
+    set -e
+    redact < "$TMP/run.log" > "$TMP/run.safe"
+    if grep -q "another review is running" "$TMP/run.safe"; then
+      log "PR #$pr: runner busy (manual review in progress); retry next tick"
+      set_status "$sha" pending "Codex review queued (runner busy)" || true
+      return 0
+    fi
   fi
-  local ok=0 fails=0 wait
-  [[ $rc -eq 0 || $rc -eq 2 ]] && [[ -s "$VDIR/$sha.json" ]] && ok=1
-  if (( ! ok )); then
+  elapsed=$(( SECONDS - started ))
+  [[ "$rc" == 0 || "$rc" == 2 ]] && [[ -s "$VDIR/$sha.json" ]] && ok=1
+  if (( final_only )); then
+    fails=$prior; (( fails <= REVIEW_RETRY_MAX )) || fails=$REVIEW_RETRY_MAX
+  elif (( ! ok )); then
     # Rule 52: an absent count is 0. A count that exists but cannot be read whole, or is malformed, is taken as the
     # last attempt (fail closed: no further paid retries), never as 0.
     fails=0
@@ -861,8 +874,8 @@ review_one() {  # pr sha contract
     if (( fails < REVIEW_RETRY_MAX && elapsed < REVIEW_RETRY_FAST )); then
       # DEVOS-172: not final yet. No comment, no .pr/.label (the round number is kept for the retry).
       wait=$(( REVIEW_RETRY_BASE << (fails - 1) )); (( wait <= REVIEW_RETRY_CAP )) || wait=$REVIEW_RETRY_CAP
-      rec_write "$STATE/$sha.fails" "$fails"
-      rec_write "$STATE/$sha.retry_at" "$(( $(date +%s) + wait ))"
+      rec_write "$STATE/$sha.fails" "$fails" || log "PR #$pr ${sha:0:7}: cannot record the failed-attempt count"
+      rec_write "$STATE/$sha.retry_at" "$(( $(date +%s) + wait ))" || log "PR #$pr ${sha:0:7}: cannot record the retry time"
       # Codex PR94-r2: a new pending retry needs its own close if the SHA is superseded again later.
       rm -f "$STATE/$sha.retry-closed"
       set_status "$sha" pending "Codex review $label could not run (attempt $fails of $REVIEW_RETRY_MAX); retry in $((wait / 60)) min" || true
@@ -876,8 +889,9 @@ review_one() {  # pr sha contract
     (( fails <= REVIEW_RETRY_MAX )) || fails=$REVIEW_RETRY_MAX  # report never reads "2 of 1" after a lowered max
   fi
   tried[$sha]=1
-  rec_write "$STATE/$sha.pr" "$pr"
-  rec_write "$STATE/$sha.label" "$label"
+  # Pre-review M1: a record that cannot be written is logged and the pair is still stored and published.
+  rec_write "$STATE/$sha.pr" "$pr" || log "PR #$pr ${sha:0:7}: cannot record its PR number"
+  rec_write "$STATE/$sha.label" "$label" || log "PR #$pr ${sha:0:7}: cannot record its review label"
   if (( ok )); then
     verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: verdict stored; publication retried next tick"; return 0; }
     log "PR #$pr ${sha:0:7}: $(jq -r .verdict "$VDIR/$sha.json")"
@@ -915,12 +929,12 @@ fi
 # is rebuilt here from the stored verdict, as the head loop does. (B2b adds the recorded contract; until then the
 # rebuilt message names the contract as "unknown", as the head loop's manual-run path does.)
 for f in "$STATE"/*.pr; do
-  [[ -e "$f" ]] || continue
+  rec_exists "$f" || continue
   sha="$(basename "$f" .pr)"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
   [[ -n "${tried[$sha]:-}" ]] && continue
   published "$sha" && continue
-  [[ -s "$STATE/$sha.msg" || -s "$VDIR/$sha.json" ]] || rec_exists "$STATE/$sha.state" || continue
+  msg_ok "$sha" || [[ -s "$VDIR/$sha.json" ]] || rec_exists "$STATE/$sha.state" || continue
   pr=""; rec_pr pr "$f" || { log "${sha:0:7}: cannot read its PR number; retry next tick"; continue; }
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
   finish_pair "$pr" "$sha" unknown || continue
@@ -934,7 +948,8 @@ for f in "$STATE"/*.retry_at; do
   [[ -e "$f" ]] || continue
   sha="$(basename "$f" .retry_at)"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
-  [[ -n "${heads[$sha]:-}" || -s "$STATE/$sha.msg" || -e "$STATE/$sha.retry-closed" ]] && continue
+  [[ -n "${heads[$sha]:-}" || -e "$STATE/$sha.retry-closed" ]] && continue
+  msg_ok "$sha" && continue
   if [[ $DRY -eq 1 ]]; then log "${sha:0:7}: WOULD close the pending retry (no longer a PR head)"; continue; fi
   if set_status "$sha" error "Codex review could not run; not retried: no longer a PR head"; then
     rec_mark "$STATE/$sha.retry-closed" || log "${sha:0:7}: cannot mark the closed retry"; log "${sha:0:7}: pending retry closed (no longer a PR head)"

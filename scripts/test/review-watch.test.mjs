@@ -481,7 +481,7 @@ test("AT18: the main loop checks trust before draft, publication, stored-verdict
   const at = (s) => { const i = src.indexOf(s); assert.ok(i > 0, s); return i; };
   const t = at("trusted_pr");
   // v1.4.0 (DEVOS-116): the loop queues review candidates (`cands+=`); the runner runs only on a queued candidate.
-  for (const later of ['"$draft" == "true"', "published \"$sha\"", '"$STATE/$sha.msg"', '"$VDIR/$sha.json"', "cands+="]) assert.ok(t < at(later), later);
+  for (const later of ['"$draft" == "true"', "published \"$sha\"", 'msg_ok "$sha"', '"$VDIR/$sha.json"', "cands+="]) assert.ok(t < at(later), later);
   assert.ok(!src.includes("$RUNNER"), "the runner is never called inside the PR loop");
   const all = fs.readFileSync(WATCH, "utf8");
   assert.equal((all.match(/"\$RUNNER"/g) || []).length, 1, "one runner call site");
@@ -1417,6 +1417,7 @@ test("AT23 (Codex PR339-r4-3, rule 52): a FIFO at a drain PR record is skipped; 
   assert.match(r.out, /cannot read its PR number; retry next tick/, r.out);
   assert.equal(M.statuses.filter((x) => x.sha === good && x.context === "codex-review").length, 1, "the other SHA publishes");
   assert.ok(!M.statuses.some((x) => x.sha === bad), "nothing for the FIFO's SHA");
+  fs.rmSync(path.join(dir, "watch", `${bad}.pr`), { force: true });   // rule 53 a: it would hold every later review
 });
 
 test("AT23 (PR339-r4, rule 52): every write of a line record goes through rec_write", () => {
@@ -1483,6 +1484,7 @@ test("AT23 (Codex PR339-r5-1, rule 53 b): FIFOs at the old fixed staging names a
   // Its .retry_at FIFO is only listed, never opened: the pending-retry close may post its one error status.
   assert.ok(!M.statuses.some((x) => x.sha === b && x.state !== "error"), "no verdict status for the SHA whose records are all FIFOs");
   assert.ok(!M.comments.some((c) => String(c.body ?? c).includes(b)), "no comment for it");
+  for (const r of RECS) fs.rmSync(path.join(dir, "watch", `${b}.${r}`), { force: true });
 });
 
 test("AT23 (Codex PR339-r5-2, rule 53 a): a malformed .pr record has one outcome in round counting and in the drain", async () => {
@@ -1529,6 +1531,63 @@ test("AT23 (Codex PR339-r5-3, rule 53 c): a could-not-run pair cut after the .st
     assert.ok(fs.existsSync(path.join(dir, "watch", `${sha}.published`)));
   }
   assert.match(M.comments.find((c) => c.pr === 183).body, /- \*\*Attempts:\*\* 3 of 3/);
+});
+
+test("AT23 (rule 53 b, B2a3 pre-review M1): a record that cannot be written never aborts the tick or re-runs a final review", async () => {
+  for (const [n, rec] of [[201, "label"], [202, "pr"]]) {
+    reset(); clear();
+    M.green = true;
+    fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+    const sha = (n === 201 ? "f1" : "f2").repeat(20);
+    M.prs = [prObj(n, sha)];
+    fs.mkdirSync(path.join(dir, "watch", `${sha}.${rec}`));   // mv -T cannot replace a directory
+    const ran = path.join(dir, `ran${n}`);
+    const runner = path.join(dir, `runner${n}.sh`);
+    fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$4" >> "${ran}"\nexit 1\n`, { mode: 0o755 });
+    for (let i = 0; i < 3; i++) {
+      const r = await tick([], { REVIEW_RUNNER: runner, REVIEW_RETRY_FAST: "0" });
+      assert.equal(r.code, 0, `${rec} tick ${i}: ${r.out}`);
+    }
+    if (rec === "pr") {
+      // Rule 53 a (pre-review M2): an unreadable .pr makes the round uncountable, so no paid review runs at all.
+      assert.equal(fs.existsSync(ran), false, "pr: no review while a round record is unreadable");
+      for (const f of fs.readdirSync(path.join(dir, "watch"))) if (f.startsWith(sha)) fs.rmSync(path.join(dir, "watch", f), { recursive: true, force: true });
+      continue;
+    }
+    assert.equal(fs.readFileSync(ran, "utf8").trim().split("\n").length, 1, `${rec}: the paid runner ran once`);
+    const st = M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "error");
+    if (rec === "label") {
+      // Rule 52: a label record that exists but cannot be read holds publication (logged) until it is removed.
+      assert.equal(st.length, 0, "label: publication is held, never published under another label");
+      const r = await tick([], { REVIEW_RUNNER: runner, REVIEW_RETRY_FAST: "0" });
+      assert.match(r.out, /cannot read its review label; publication deferred/, r.out);
+    } else {
+      assert.equal(st.length, 1, `${rec}: the final error status is published once`);
+      assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 1, `${rec}: one report`);
+    }
+    for (const f of fs.readdirSync(path.join(dir, "watch"))) if (f.startsWith(sha)) fs.rmSync(path.join(dir, "watch", f), { recursive: true, force: true });
+  }
+});
+
+test("AT23 (rule 53 a, B2a3 pre-review M2): a FIFO or a dangling symlink at a .pr record holds round counting, as the drain does", async () => {
+  for (const kind of ["fifo", "link"]) {
+    reset(); clear();
+    M.green = true;
+    fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+    const bad = (kind === "fifo" ? "f3" : "f4").repeat(20), head = "f5".repeat(20);
+    const p = path.join(dir, "watch", `${bad}.pr`);
+    if (kind === "fifo") execFileSync("mkfifo", [p]); else fs.symlinkSync(path.join(dir, "nowhere"), p);
+    M.prs = [prObj(203, head)];
+    const ran = path.join(dir, "ran203");
+    fs.rmSync(ran, { force: true });
+    const runner = path.join(dir, "runner203.sh");
+    fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$4" >> "${ran}"\nexit 1\n`, { mode: 0o755 });
+    const r = await tick([], { REVIEW_RUNNER: runner }, 30000);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, new RegExp(`cannot read ${bad}\\.pr; no review this tick`), `${kind}: round counting holds`);
+    assert.equal(fs.existsSync(ran), false, `${kind}: no paid review`);
+    fs.rmSync(p, { force: true });
+  }
 });
 
 test("AT23 (rule 53 d): staging files a dead tick left are removed once older than a tick interval; fresh ones stay", async () => {
