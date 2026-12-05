@@ -19,6 +19,7 @@ import { ExpiringRequirementsPipeline, approvalStepBoundMs, type ExpiryLog, type
 import { PrismaRequirementsStore } from "./requirements-store.js";
 import { PrismaBatchViewStore, type PrismaViewTxLike } from "./card-batch-view.js";
 import { PrismaProjectListStore, type PrismaListTxLike, type ProjectListReader } from "./project-list.js";
+import { PrismaReviewVerdictStore, type PrismaVerdictTxLike, type ReviewVerdictReader } from "./review-verdicts.js";
 import { reanswerSettleMs, type RequirementsServices } from "./requirements.js";
 import { RequirementsSyncJob, skipDecidedQuestions, syncIntervalMs, type DecidedCardLister } from "./requirements-sync.js";
 import { isProbeProjectRow } from "./provision-probe.js";
@@ -109,6 +110,8 @@ export interface Runtime {
   linearLinks: LinearLinksService | null;
   /** DEVOS-278 (M1.3-c): the dashboard home's project list; null without a database (503 `project-list-not-configured`). */
   projectList: ProjectListReader | null;
+  /** DEVOS-286 (M3.4-b): the review badge's verdict reader; null without a database (503 `review-verdicts-not-configured`). */
+  reviewVerdicts: ReviewVerdictReader | null;
 }
 
 const notReady = (code: string): ReadinessProbe => async () => {
@@ -161,7 +164,7 @@ export async function buildRuntime(
   const noDead: DeadLetterServices = { queue: null, audit: null };
   const noApprovals: ApprovalRouteServices = { approvals: null, grantsFor: null, revokeGrant: null };
   const noRequirements: RequirementsServices = { pipeline: null, store: null, cards: null };
-  const off = { setup: noSetup, notify: noNotify, deadLetters: noDead, approvals: noApprovals, requirements: noRequirements, requirementsSync: null, analystSweep: null, cardBatch: null, cardBatchQueue: null, isolation: null, runnerWatchdog: null, provisionSweep: null, provision: { reader: null, sweep: null }, teardown: { reader: null, actions: null } as TeardownServices, teardownSweep: null, linearSync: null, linearLinks: null, projectList: null };
+  const off = { setup: noSetup, notify: noNotify, deadLetters: noDead, approvals: noApprovals, requirements: noRequirements, requirementsSync: null, analystSweep: null, cardBatch: null, cardBatchQueue: null, isolation: null, runnerWatchdog: null, provisionSweep: null, provision: { reader: null, sweep: null }, teardown: { reader: null, actions: null } as TeardownServices, teardownSweep: null, linearSync: null, linearLinks: null, projectList: null, reviewVerdicts: null };
   if (!databaseUrl) return { grants: null, readiness: notReady("database-not-configured"), ...off };
   if (!hmac) return { grants: null, readiness: notReady("policy-not-configured"), ...off };
   const db = await opts.loadDb(databaseUrl);
@@ -310,7 +313,8 @@ export async function buildRuntime(
   const linearLinks = "off" in ll ? null : ll;
   return { grants, readiness: dbReadiness(db, opts.outboundTimeoutMs), setup, notify: { notifier }, deadLetters, approvals, requirements, requirementsSync, analystSweep, cardBatch, cardBatchQueue, isolation, runnerWatchdog, provisionSweep,
     provision: { reader: provisionSweep ? new PrismaProvisionReader(db, t) : null, sweep: provisionSweep }, teardown: teardownRoutes, teardownSweep, linearSync, linearLinks,
-    projectList: new PrismaProjectListStore(db as unknown as PrismaListTxLike, t) };
+    projectList: new PrismaProjectListStore(db as unknown as PrismaListTxLike, t),
+    reviewVerdicts: new PrismaReviewVerdictStore(db as unknown as PrismaVerdictTxLike, t) };
 }
 
 /**
