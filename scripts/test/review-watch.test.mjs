@@ -1679,6 +1679,41 @@ test("AT23 (rule 38, pre-review B2b-2 M1/L1): a .state-only could-not-run SHA is
   }
 });
 
+test("AT23 (rule 38, second pre-review B2b-2 M1/L1): a final attempt that ran but stored nothing is a round; a busy runner leaves no records", async () => {
+  reset(); clear();
+  M.green = true;
+  const w = path.join(dir, "watch");
+  // A fresh state dir: records other tests leave (a final count beside an unreadable .pr) would now be rounds.
+  fs.rmSync(w, { recursive: true, force: true });
+  fs.mkdirSync(w, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  // h1: its final attempt ran as PR211-r1 but rec_pair failed, so only .pr, .label and .fails at the maximum remain.
+  const h1 = "d7".repeat(20), h2 = "d8".repeat(20), h3 = "d9".repeat(20);
+  for (const s of [h1, h2, h3]) fs.rmSync(path.join(dir, "verdicts", `${s}.json`), { force: true });
+  fs.writeFileSync(path.join(w, `${h1}.pr`), "211\n"); fs.writeFileSync(path.join(w, `${h1}.label`), "PR211-r1\n");
+  fs.writeFileSync(path.join(w, `${h1}.fails`), "3\n");
+  M.prs = [prObj(211, h2)];
+  const ran = path.join(dir, "ran211");
+  const runner = path.join(dir, "runner211.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$4" >> "${ran}"\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const r = await tick([], { REVIEW_RUNNER: runner }, 30000);
+  assert.equal(r.code, 0, r.out);
+  assert.ok(fs.existsSync(ran), r.out);
+  assert.deepEqual(fs.readFileSync(ran, "utf8").trim().split("\n"), ["PR211-r2"], "h1's label is used up");
+  // A busy runner: nothing ran, so the records written before it are removed and nothing is counted.
+  M.prs = [prObj(212, h3)];
+  const busy = path.join(dir, "runner212.sh");
+  fs.writeFileSync(busy, `#!/usr/bin/env bash\necho 'another review is running'\nexit 1\n`, { mode: 0o755 });
+  const b = await tick([], { REVIEW_RUNNER: busy }, 30000);
+  assert.equal(b.code, 0, b.out);
+  assert.match(b.out, /runner busy/);
+  for (const rec of ["pr", "label"]) assert.equal(fs.existsSync(path.join(w, `${h3}.${rec}`)), false, `busy: no .${rec} left`);
+  for (const s of [h1, h2, h3]) {
+    for (const f of fs.readdirSync(w)) if (f.startsWith(s)) fs.rmSync(path.join(w, f), { recursive: true, force: true });
+    fs.rmSync(path.join(dir, "verdicts", `${s}.json`), { force: true });
+  }
+});
+
 test("AT23 (rule 38, B2b-2): a .pr with no stored verdict, message or publication is not a round and is never opened", async () => {
   reset(); clear();
   M.green = true;

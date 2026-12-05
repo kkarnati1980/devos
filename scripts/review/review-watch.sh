@@ -166,6 +166,12 @@ rec_pr() {  # <var> <file>
 # Rule 36 (B2b-2): the contract a SHA was reviewed against, recorded in <sha>.contract before the runner ran. An absent
 # record (a manual run) takes the caller's fallback; one that exists must be whole (rec_line) and a contract path in
 # the form the head loop accepts, otherwise it cannot be read (non-zero) and publication waits (never a guess).
+# Second pre-review M1 (B2b-2): the final paid attempt for this SHA already ran (a whole failed-attempt count at the
+# maximum); read by rec_line, so a FIFO or a malformed count is not opened or not counted (no round, never blocks).
+final_ran() {  # <sha>
+  local n=""
+  rec_exists "$STATE/$1.fails" && rec_line n "$STATE/$1.fails" && [[ "$n" =~ ^[1-9][0-9]{0,2}$ ]] && (( n >= REVIEW_RETRY_MAX ))
+}
 rec_contract() {  # <var> <sha> <fallback>
   printf -v "$1" '%s' "$3"
   rec_exists "$STATE/$2.contract" || return 0
@@ -915,7 +921,9 @@ review_one() {  # pr sha contract
     # drain and finish_pair publish it; the condition matches the drain's.
     fs="$(basename "$f" .pr)"
     [[ "$fs" == "$sha" ]] && continue
-    [[ -s "$VDIR/$fs.json" ]] || msg_ok "$fs" || rec_exists "$STATE/$fs.state" || published "$fs" || continue
+    # Second pre-review M1: so is a SHA whose final paid attempt ran but stored nothing (a whole .fails at the
+    # maximum): its final-only path publishes a report under its label later, so the label is used up.
+    [[ -s "$VDIR/$fs.json" ]] || msg_ok "$fs" || rec_exists "$STATE/$fs.state" || published "$fs" || final_ran "$fs" || continue
     # Rule 32 (a1-1a pre-review 3): an unreadable round file never undercounts the round (a reused label); the PR is
     # skipped this tick and tried again on the next one. Rule 53 (a), PR339-r5-2: read by rec_pr, as the drain reads
     # it, so a malformed record is unreadable in both places.
@@ -955,6 +963,9 @@ review_one() {  # pr sha contract
     redact < "$TMP/run.log" > "$TMP/run.safe"
     if grep -q "another review is running" "$TMP/run.safe"; then
       log "PR #$pr: runner busy (manual review in progress); retry next tick"
+      # Second pre-review L1: nothing ran, so the records written before the runner go (when no verdict is stored),
+      # and a manual verdict that lands later is published as PR<n>-manual, never under a round the watcher never ran.
+      [[ -s "$VDIR/$sha.json" ]] || rm -f "$STATE/$sha.pr" "$STATE/$sha.label" || log "PR #$pr ${sha:0:7}: cannot remove its records"
       set_status "$sha" pending "Codex review queued (runner busy)" || true
       return 0
     fi
