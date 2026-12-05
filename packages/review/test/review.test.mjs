@@ -185,6 +185,11 @@ test("AT5: the prompt carries the contract, the floor and exactly the selected i
   assert.equal(reviewGuidelinesSection("## Review guidelines\n```\n  ```\n## Next"), "## Review guidelines\n```\n  ```");
   // Codex PR349-r1: a CRLF file gives the same section (original bytes kept); a triple-backtick inline code span is not a fence.
   assert.equal(reviewGuidelinesSection("# R\r\n## Review guidelines\r\n- a\r\n```\r\n## in fence\r\n```\r\n- b\r\n## Next\r\nB\r\n"), "## Review guidelines\r\n- a\r\n```\r\n## in fence\r\n```\r\n- b");
+  // Pre-review: a second heading a renderer would title "Review guidelines" is refused, before or after the exact one.
+  for (const v of ["## Review guidelines ##", "## Review guidelines ", "## Review\u00A0guidelines", "## review guidelines", "# Review guidelines"]) {
+    assert.equal(code(() => reviewGuidelinesSection(`## Review guidelines\n- a\n${v}\n- b`)), "bad_input", v);
+    assert.equal(code(() => reviewGuidelinesSection(`${v}\n- b\n## Review guidelines\n- a`)), "bad_input", v);
+  }
   // Codex PR352-r2: a BOM (here hiding an HTML comment opener), a NUL, a zero-width or bidi mark, or another control
   // character is refused anywhere in rules.md, inside fences too.
   for (const bad of ["\uFEFF<!--\n## Review guidelines\n- First rule\n-->\n", "\uFEFF## Review guidelines\n- a", "## Review guidelines\n- a\u0000b", "## Review guidelines\n- a\u200Bb", "## Review guidelines\n- a\u202Eb", "## Review guidelines\n```\n\u0007\n```", "## Review guidelines\n- a\fb"]) {

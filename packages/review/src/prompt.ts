@@ -103,6 +103,14 @@ export function reviewGuidelinesSection(rulesMd: string): string {
   }
   if (fence !== null) throw new ReviewError("bad_input", "rules.md has a code fence that never closes");
   // One heading rule for both functions (pre-review): the heading line is exactly `## Review guidelines`.
+  // Pre-review: a heading that a renderer shows with the same title (`## Review guidelines ##`, a trailing blank, an
+  // NBSP, other case, level 1) but is not the exact heading line is refused, so the file never shows two such sections.
+  for (let i = 0; i < bare.length; i++) {
+    const l = bare[i] as string;
+    if (heading[i] && l !== HEADING && l.length < 200 && l.replace(/^#{1,2}/, "").replace(/\s#+\s*$/, "").replace(/\s+/g, " ").trim().toLowerCase() === "review guidelines") {
+      throw new ReviewError("bad_input", "rules.md has a heading titled like the Review guidelines section that is not the exact heading");
+    }
+  }
   const starts = bare.flatMap((l, i) => (heading[i] && l === HEADING ? [i] : []));
   if (starts.length !== 1) throw new ReviewError("bad_input", "rules.md has not exactly one Review guidelines section");
   const from = starts[0] as number;
