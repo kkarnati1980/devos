@@ -92,6 +92,7 @@ test("AT16: every Codex run appends a cost line with the tokens Codex reported; 
   assert.equal(tokens("tokens used: 500\ntokens used: 1,2x3\n"), "unknown");
   assert.equal(tokens("x\x0ctokens used: 77\n"), "unknown"); // lines break on \n only (a form feed does not start a report)
   assert.equal(tokens("tokens used\r\n1,234\r\n"), "1234");
+  assert.equal(tokens("x\rtokens used: 77\n"), "unknown"); // a lone carriage return (progress output) stays inside its line
   // Codex PR353-r1 (M): no log (a failed run) is unknown, whatever a command printed.
   assert.equal(execFileSync("bash", ["-c", 'source "$1"; codex_tokens ""', "x", SCRIPT], { encoding: "utf8" }).trim(), "unknown");
   assert.equal(execFileSync("bash", ["-c", 'source "$1"; codex_tokens /nonexistent/log', "x", SCRIPT], { encoding: "utf8" }).trim(), "unknown");

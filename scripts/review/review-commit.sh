@@ -197,7 +197,7 @@ codex_tokens() {
   python3 -I - "${1-}" <<'PY'
 import re, sys
 try:
-    with open(sys.argv[1], encoding="utf-8", errors="replace") as fh: t = fh.read()
+    with open(sys.argv[1], encoding="utf-8", errors="replace", newline="") as fh: t = fh.read()
 except OSError:
     print("unknown"); sys.exit(0)
 lines = [l[:-1] if l.endswith("\r") else l for l in re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", t).split("\n")]  # \n only, as Codex writes
