@@ -200,7 +200,13 @@ export function connectServer(o: ProxyOptions): http.Server {
         };
         const onData = (d: Buffer): void => {
           first = Buffer.concat([first, d]);
-          if (first.length > 5 + 16384) { client.off("data", onData); client.destroy(); upstream.destroy(); return; }
+          if (first.length > 5 + 16384) {
+            client.off("data", onData);
+            o.log({ runId: o.runId, host: name, port, decision: "deny", reason: "sni" });
+            client.destroy();
+            upstream.destroy();
+            return;
+          }
           check();
         };
         client.on("data", onData);
@@ -312,7 +318,7 @@ function betaHeader(v: string): string | null {
   return kept.length > 0 ? kept.join(",") : null;
 }
 /** Model requests in flight per proxy; more is 429 (the proxy has 256 MB, and each body may be 32 MiB plus its copies). */
-export const MAX_MODEL_INFLIGHT = 2;
+export const MAX_MODEL_INFLIGHT = 1;
 
 /** The model route listener (decision 5). */
 export function modelServer(o: ProxyOptions): http.Server {
