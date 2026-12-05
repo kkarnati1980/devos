@@ -35,6 +35,9 @@ test("AT5: verifyReceipt accepts only a receipt that checks out against the log"
   assert.equal(verifyReceipt(passLog, 0, rec(passLog, { failingTests: ["AT1"] })), null);
   assert.equal(verifyReceipt(passLog, null, rec(passLog)), null, "no raw exit code: nothing to agree with");
   assert.equal(verifyReceipt(42, 0, rec(passLog)), null, "a log that is not text");
+  // Codex PR350-r1: a log under READER_MIN_LOG_BYTES never gets a receipt, however small the receipt.
+  const kib = passLog.slice(0, 1024);
+  assert.equal(verifyReceipt(kib, 0, rec(kib, { quotes: ["ok 1"] })), null);
   // A receipt as large as the log is refused.
   const short = "# pass 1\n";
   assert.equal(verifyReceipt(short, 0, rec(short, { quotes: ["# pass 1"] })), null);
@@ -53,7 +56,7 @@ test("AT5/AT6 detection: a log with a secret shape never gets a receipt and neve
   }
   assert.equal(looksSecret("PASSWORD = hunter22"), true, "the keyword rule ignores case");
   // Pre-review: the keyword rule has no word boundary, so prefixed env names, JSON keys and an encoded "=" count.
-  for (const leak of ["DB_PASSWORD=test-key-not-real", "GITHUB_TOKEN=test-key-not-real", '{"password":"test-key-not-real"}', "{'api_key': 'test-key-not-real'}", "password%3Dtest-key-not-real", "x?secret%3dtest-key-not-real", "AWS_SECRET_ACCESS_KEY=test-key-not-real", "--password test-key-not-real", "--api-key  test-key-not-real"]) {
+  for (const leak of ["DB_PASSWORD=test-key-not-real", "GITHUB_TOKEN=test-key-not-real", '{"password":"test-key-not-real"}', "{'api_key': 'test-key-not-real'}", "password%3Dtest-key-not-real", "x?secret%3dtest-key-not-real", "AWS_SECRET_ACCESS_KEY=test-key-not-real", "--password test-key-not-real", "--api-key  test-key-not-real", 'password=abc"def', '--password "test-key-not-real"', "--token 'test-key-not-real'"]) {
     assert.equal(looksSecret(leak), true, leak);
     assert.equal(shouldRead(passLog + leak, true), false, leak);
   }

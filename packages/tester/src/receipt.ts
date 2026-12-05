@@ -87,6 +87,8 @@ function readReceipt(r: unknown): Receipt | null {
 export function verifyReceipt(log: string, rawExitCode: number | null, receipt: unknown): Receipt | null {
   if (typeof log !== "string" || looksSecret(log)) return null;
   if (typeof rawExitCode !== "number" || !Number.isSafeInteger(rawExitCode)) return null; // no exit code: nothing to agree with
+  // Codex PR350-r1 (decision 7, ADR-0008 §4): only a log of READER_MIN_LOG_BYTES or more may be replaced by a receipt.
+  if (Buffer.byteLength(log, "utf8") < READER_MIN_LOG_BYTES) return null;
   const r = readReceipt(receipt);
   if (r === null || r.exitCode !== rawExitCode) return null;
   if ((r.verdict === "pass") !== (rawExitCode === 0)) return null;

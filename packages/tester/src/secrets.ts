@@ -16,7 +16,8 @@
  * rather than `{16,}`; a short dotted `sk-` value as `sk-[...]{0,15}[.*]`, since a longer one already matches the
  * 16-character shape), so every shape alone runs in time linear in the log, whatever order `some` tries them in.
  * The keyword rule has no word boundary either (pre-review): `DB_PASSWORD=…`, `GITHUB_TOKEN=…`, a JSON
- * `"password":"…"` and an encoded `password%3D…` are secrets.
+ * `"password":"…"` and an encoded `password%3D…` are secrets. Codex PR350-r1: the value is six non-whitespace
+ * characters as M1.6 writes it (quotes included, so `password=abc"def` counts), and a flag value may be quoted.
  */
 export const SECRET_SOURCES: readonly (readonly [string, string])[] = Object.freeze([
   Object.freeze(["sk-ant-[A-Za-z0-9_*.-]{8}", ""] as const),
@@ -30,8 +31,8 @@ export const SECRET_SOURCES: readonly (readonly [string, string])[] = Object.fre
   Object.freeze(["-----BEGIN [A-Z ]*PRIVATE KEY-----", ""] as const),
   // Pre-review r2: up to 24 name characters may follow the keyword (`AWS_SECRET_ACCESS_KEY=…`, `PASSWORD_HASH=…`;
   // bounded, so the rule stays linear), and a CLI flag takes its value after a space (`--password <value>`).
-  Object.freeze(["(?:password|passwd|secret|token|api[_-]?key)[A-Za-z_]{0,24}[\"']?\\s*(?:[:=]|%3D)\\s*[\"']?[^\\s\"']{6}", "i"] as const),
-  Object.freeze(["--(?:password|passwd|secret|token|api[_-]?key)[A-Za-z_-]{0,24}\\s+[^\\s\"'-][^\\s\"']{5}", "i"] as const),
+  Object.freeze(["(?:password|passwd|secret|token|api[_-]?key)[A-Za-z_]{0,24}[\"']?\\s*(?:[:=]|%3D)\\s*[\"']?\\S{6}", "i"] as const),
+  Object.freeze(["--(?:password|passwd|secret|token|api[_-]?key)[A-Za-z_-]{0,24}\\s+[\"']?[^\\s-]\\S{5}", "i"] as const),
 ]);
 
 /**
