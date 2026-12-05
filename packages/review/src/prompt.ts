@@ -37,13 +37,17 @@ function trimEndWs(t: string): string {
 export function reviewGuidelinesSection(rulesMd: string): string {
   if (typeof rulesMd !== "string") throw new ReviewError("bad_input", "rules.md is not text");
   if (rulesMd.length > MAX_RULES) throw new ReviewError("bad_input", "rules.md is too long");
-  const lines = rulesMd.split("\n");
+  // Codex PR349-r4 (CommonMark): a line ends at LF, CRLF or a lone CR. Lines are split on all three, and each line
+  // ending is kept so the quoted section is byte-exact.
+  const parts = rulesMd.split(/(\r\n|\r|\n)/);
+  const lines = parts.filter((_, i) => i % 2 === 0);
+  const ends = parts.filter((_, i) => i % 2 === 1);
   // Headings outside fenced code blocks only (pre-review): a `## ` line inside a fence is text, never a section end.
   // A fence opens with 3+ backticks or tildes (indented up to 3 spaces) and closes only with the same character, at least
   // as long, and nothing else on the line (CommonMark). A fence that never closes is refused: it would swallow later sections.
   // Codex PR349-r1: a CRLF file is read the same as an LF one. Each line's trailing CR is ignored for every check
   // (headings, fences), while the quoted section keeps the original bytes.
-  const bare = lines.map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+  const bare = lines; // no line holds a line ending any more (Codex PR349-r1/r4)
   const heading: boolean[] = [];
   let fence: { ch: string; len: number } | null = null;
   for (const l of bare) {
@@ -62,7 +66,9 @@ export function reviewGuidelinesSection(rulesMd: string): string {
   const from = starts[0] as number;
   let to = lines.length;
   for (let i = from + 1; i < lines.length; i++) if (heading[i]) { to = i; break; }
-  const section = trimEndWs(lines.slice(from, to).join("\n"));
+  let joined = lines[from] as string;
+  for (let i = from + 1; i < to; i++) joined += (ends[i - 1] as string) + (lines[i] as string);
+  const section = trimEndWs(joined);
   if (section.length > MAX_GUIDELINES) throw new ReviewError("bad_input", "the Review guidelines section is too long");
   return section;
 }

@@ -177,6 +177,10 @@ test("AT5: the prompt carries the contract, the floor and exactly the selected i
   assert.equal(reviewGuidelinesSection("## Review guidelines\n  ```\n## In fence\n  ```\n## Next"), "## Review guidelines\n  ```\n## In fence\n  ```");
   // Codex PR349-r1: a CRLF file gives the same section (original bytes kept); a triple-backtick inline code span is not a fence.
   assert.equal(reviewGuidelinesSection("# R\r\n## Review guidelines\r\n- a\r\n```\r\n## in fence\r\n```\r\n- b\r\n## Next\r\nB\r\n"), "## Review guidelines\r\n- a\r\n```\r\n## in fence\r\n```\r\n- b");
+  // Codex PR349-r4 (CommonMark): a lone CR ends a line too, so the next heading after a CR-only or mixed ending still
+  // closes the section, and the quoted bytes are kept exactly.
+  assert.equal(reviewGuidelinesSection("## Review guidelines\n- one\r## Next\r- two"), "## Review guidelines\n- one");
+  assert.equal(reviewGuidelinesSection("# R\r## Review guidelines\r- a\r```\r## in fence\r```\r\n- b\r## Next\rB"), "## Review guidelines\r- a\r```\r## in fence\r```\r\n- b");
   assert.equal(reviewGuidelinesSection("## Review guidelines\n```x``` is code\n- a\n## Next\nB"), "## Review guidelines\n```x``` is code\n- a");
   // Codex PR349-r3: a line or paragraph separator in an info string is an ordinary character; the fence still opens.
   for (const sep of ["\u2028", "\u2029"]) assert.equal(reviewGuidelinesSection(`## Review guidelines\n~~~a${sep}b\n## in fence\n~~~\n- b\n## Next`), `## Review guidelines\n~~~a${sep}b\n## in fence\n~~~\n- b`);
