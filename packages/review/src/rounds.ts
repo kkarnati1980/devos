@@ -36,6 +36,9 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
 function fields(v: unknown, keys: readonly string[], optional: readonly string[], what: string): Record<string, unknown> {
   // Codex PR289-r3 (same class): a Proxy can answer anything to any read, so it is refused outright.
   if (!isObj(v) || types.isProxy(v)) return bad(`${what} is not a plain object`);
+  // Pre-review (5 Dec): an inherited key (say an optional `tieBreak` on the prototype) is refused, not read as absent.
+  const proto: unknown = Object.getPrototypeOf(v);
+  if (proto !== Object.prototype && proto !== null) return bad(`${what} is not a plain object`);
   const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   const ds = Object.getOwnPropertyDescriptors(v);
   for (const k of Reflect.ownKeys(ds)) {
@@ -189,7 +192,9 @@ export function nextStep(input: unknown): NextStep {
   const { rounds } = h;
   const onHead = rounds.filter((r) => r.sha === h.head);
   const last = onHead.at(-1);
-  if (last?.verdict === "PASS") return h.ci !== null && h.ci.sha === h.head && h.ci.green ? "merge-ready" : "wait-ci";
+  // Pre-review (5 Dec): step 1 reads the newest round that ran; an error round after a PASS on the head never ran.
+  const lastRan = onHead.filter((r) => r.verdict !== "error").at(-1);
+  if (lastRan?.verdict === "PASS") return h.ci !== null && h.ci.sha === h.head && h.ci.green ? "merge-ready" : "wait-ci";
   const lastPass = lastPassOf(rounds);
   const tb = h.tieBreak && h.tieBreak.round > lastPass ? h.tieBreak : null;
   const decider = deciding(h);

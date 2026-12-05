@@ -25,6 +25,8 @@ test("AT4: nextStep follows D1's dispute rule, the 5-round limit and the per-fin
   assert.equal(nextStep(hist(H, [cr(H2, "accepted"), pass(H)], { ci: { sha: H, green: true } })), "merge-ready");
   assert.equal(nextStep(hist(H, [pass(H)], { ci: { sha: H2, green: true } })), "wait-ci");
   assert.equal(nextStep(hist(H, [pass(H)], { ci: { sha: H, green: false } })), "wait-ci");
+  // Pre-review (5 Dec): an error round after a PASS on the same head never ran, so the PASS still stands.
+  assert.equal(nextStep(hist(H, [pass(H), { sha: H, verdict: "error", findings: [] }], { ci: { sha: H, green: true } })), "merge-ready");
   // 5 rounds without a PASS is split, whatever the dispute count; error rounds do not count; a PASS resets the window.
   const five = ["1", "2", "3", "4", "5"].map((c) => cr(c.repeat(40), "accepted"));
   assert.equal(nextStep(hist(H, five)), "split");
@@ -72,6 +74,9 @@ test("AT4: after a tie-break on the current head, the per-finding outcome decide
 
 test("AT4: a malformed history is refused, and every input value is read once", () => {
   const rounds = [cr(H, "disputed", "disputed")];
+  // Pre-review (5 Dec): an inherited tieBreak is refused, never read as absent.
+  const inherited = Object.assign(Object.create({ tieBreak: { round: 0, rulings: [] } }), hist(H, rounds));
+  assert.equal(code(() => nextStep(inherited)), "bad_input");
   // A ruling for every disputed finding, exactly once; none for an accepted or unknown finding; dismissed has no Builder side.
   assert.equal(code(() => nextStep(hist(H, rounds, { tieBreak: { round: 0, rulings: [{ finding: "f1", outcome: "dismissed" }] } }))), "bad_input");
   assert.equal(code(() => nextStep(hist(H, rounds, { tieBreak: { round: 0, rulings: [{ finding: "f1", outcome: "dismissed" }, { finding: "f1", outcome: "dismissed" }] } }))), "bad_input");
