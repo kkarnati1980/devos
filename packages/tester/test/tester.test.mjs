@@ -107,6 +107,12 @@ test("AT2: evidence is passed only for a raw exit code 0; a receipt or summary i
   ]) assert.equal(evidenceFor(H, e, r).passed, false, JSON.stringify(r));
   const lying = evidenceFor(H, e, { exitCode: 1, timedOut: false, receipt: { verdict: "pass", exitCode: 0 }, summary: "all tests passed", passed: true });
   assert.equal(lying.passed, false, "a receipt never turns a failing exit code green");
+  // Codex PR343-r2: metadata of any kind (non-enumerable, symbol-keyed, an accessor) is ignored, never a refusal.
+  const meta = Object.defineProperty({ exitCode: 0, timedOut: false, [Symbol("receipt")]: 1 }, "summary", { value: "ok", enumerable: false });
+  Object.defineProperty(meta, "receipt", { get: () => { throw new Error("never read"); }, enumerable: true });
+  assert.equal(evidenceFor(H, e, meta).passed, true);
+  // One of the five result fields held by an accessor is refused.
+  assert.equal(code(() => evidenceFor(H, e, Object.defineProperty({ timedOut: false }, "exitCode", { get: () => 0, enumerable: true }))), "bad_result");
   assert.deepEqual(Object.keys(lying).sort(), ["command", "commitSha", "cwd", "exitCode", "module", "outputRef", "passed", "provenance", "requirementIds", "testId", "timeoutSec"]);
   assert.equal(code(() => evidenceFor("HEAD", e, { exitCode: 0, timedOut: false })), "bad_input");
   assert.equal(code(() => evidenceFor(H, { id: "AT1" }, { exitCode: 0, timedOut: false })), "bad_input", "a malformed entry is a TesterError");

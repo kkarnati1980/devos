@@ -124,12 +124,36 @@ function readEntry(e: unknown): PlanEntry | null {
 // One key function (pre-review): a row is keyed through entryKey itself, so decision 5a has one place to change.
 const keyOf = (e: Evidence): string => entryKey({ id: e.testId, module: e.module, requirementIds: e.requirementIds, command: e.command, cwd: e.cwd, timeoutSec: e.timeoutSec });
 
+/**
+ * Codex PR343-r2: a run result is read for its five fields only, each once as an own data property; any other key, of
+ * any kind (a non-enumerable summary, a symbol, an accessor receipt), is never read and never refuses the result. One
+ * of the five fields held by an accessor, a Proxy or a non-plain object is refused (`bad_result`).
+ */
+const RESULT_KEYS = ["exitCode", "timedOut", "signal", "error", "outputRef"] as const;
+function readResult(o: unknown): Record<string, unknown> | null {
+  try {
+    if (typeof o !== "object" || o === null || types.isProxy(o) || Array.isArray(o)) return null;
+    const proto: unknown = Object.getPrototypeOf(o);
+    if (proto !== Object.prototype && proto !== null) return null;
+    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    for (const k of RESULT_KEYS) {
+      const d = Object.getOwnPropertyDescriptor(o, k);
+      if (d === undefined) continue;
+      if (!("value" in d)) return null; // one of the five fields held by an accessor: refused (it could answer twice)
+      out[k] = d.value as unknown;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 export function evidenceFor(commitSha: string, entry: PlanEntry, result: RunResult): Evidence {
   if (typeof commitSha !== "string" || !SHA_RE.test(commitSha)) throw new TesterError("bad_input", "commit sha is not 40 lower-case hex");
   const en = readEntry(entry);
   if (en === null) throw new TesterError("bad_input", "plan entry is not a plan entry");
   // The run result's fields are read once each, as own data properties; any other key (a receipt) is never read.
-  const res = ownData(result);
+  const res = readResult(result);
   if (res === null) throw new TesterError("bad_result", "run result is not a plain object");
   const code = res.exitCode;
   const exitCode = typeof code === "number" && Number.isSafeInteger(code) ? code : null; // what parseEvidence accepts (pre-review)
