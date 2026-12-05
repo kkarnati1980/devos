@@ -54,8 +54,13 @@ test("AT2: the sandbox carries every hardening flag and the requested limits, an
   const env = all(sb, "-e");
   assert.deepEqual(env.map((e) => e.split("=")[0]), [...SANDBOX_ENV]);
   const withToken = env.filter((e) => e.includes(TOKEN)).map((e) => e.split("=")[0]);
-  assert.deepEqual(withToken, ["HTTPS_PROXY", "HTTP_PROXY", "ANTHROPIC_BASE_URL"]);
-  assert.deepEqual(sb.filter((a) => a.includes(TOKEN)).map((e) => e.split("=")[0]), ["HTTPS_PROXY", "HTTP_PROXY", "ANTHROPIC_BASE_URL"], "no other sandbox argv element holds the token");
+  assert.deepEqual(withToken, ["HTTPS_PROXY", "HTTP_PROXY", "ANTHROPIC_BASE_URL", "https_proxy", "http_proxy"]);
+  assert.deepEqual(sb.filter((a) => a.includes(TOKEN)).map((e) => e.split("=")[0]), ["HTTPS_PROXY", "HTTP_PROXY", "ANTHROPIC_BASE_URL", "https_proxy", "http_proxy"], "no other sandbox argv element holds the token");
+  // Codex PR342-r2: every name the Docker client config can inject is set on both containers (so none is injected).
+  const proxyNames = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "FTP_PROXY", "ftp_proxy", "ALL_PROXY", "all_proxy"];
+  for (const k of proxyNames) assert.ok(env.some((e) => e.startsWith(`${k}=`)), `sandbox sets ${k}`);
+  for (const k of ["FTP_PROXY", "ftp_proxy", "ALL_PROXY", "all_proxy"]) assert.ok(env.includes(`${k}=`), `${k} is empty on the sandbox`);
+  for (const k of proxyNames) assert.ok(proxy.includes(`${k}=`), `proxy sets ${k} empty`);
   assert.equal(sandboxEnv(RUN, TOKEN).ANTHROPIC_BASE_URL, `http://egress:8080/anthropic/${TOKEN}`);
   assert.equal(sandboxEnv(RUN, TOKEN).HTTPS_PROXY, `http://run:${TOKEN}@egress:3128`);
   // Each role gets its own image and host list.
@@ -188,6 +193,9 @@ test("AT2 (one read per input value): a getter or proxy in the request or catalo
   assert.equal(code(() => sandboxPlan(parseRequest(START), { ...CAT, hosts: { ...CAT.hosts, builder: shortHosts } }, TOKEN)), "bad_catalogue");
   assert.equal(code(() => sandboxPlan(new Proxy({ ...START }, {}), readCatalogue(CAT), TOKEN)), "bad_request");
   for (const o of [SANDBOX_ENV, PROXY_ENV, IMAGE_ENV_VALUE]) assert.ok(Object.isFrozen(o));
+  // Codex PR342-r2: the exported value patterns are strings, so changing an export cannot change the check.
+  for (const v of Object.values(IMAGE_ENV_VALUE)) assert.equal(typeof v, "string");
+  assert.equal(code(() => checkImageConfig(JSON.stringify({ Env: ["LANG=$(id)"] }), "sandbox")), "bad_image");
   // The copy is plain data equal to the input.
   assert.deepEqual(plainCopy(CAT, "bad_catalogue"), CAT);
 });

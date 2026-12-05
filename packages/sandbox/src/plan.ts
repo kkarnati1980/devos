@@ -13,11 +13,21 @@ export const MODEL_PORT = 8080;
 export const KEY_RUN_ROOT = "/run/devos-sandbox/keys";
 /** The proxy token: 32 random bytes, base64url (the launcher makes it; part c). */
 export const TOKEN = /^[A-Za-z0-9_-]{43}$/;
+// Codex PR342-r2: exported RegExps are mutable (`lastIndex`, `test` can be replaced), so the checks use private copies.
+const TOKEN_RE = new RegExp(TOKEN.source);
+/**
+ * Codex PR342-r2: the Docker CLI injects these from its client config (`proxies`) into every container it creates,
+ * unless the container already sets that exact name. So the plan sets every one of them on both containers.
+ */
+export const DOCKER_PROXY_NAMES = Object.freeze(["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "FTP_PROXY", "ftp_proxy", "ALL_PROXY", "all_proxy"] as const);
 /** Decision 6: the only env names a sandbox may carry. */
-export const SANDBOX_ENV = Object.freeze(["HOME", "PATH", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ANTHROPIC_BASE_URL", "DEVOS_RUN_ID"] as const);
+export const SANDBOX_ENV = Object.freeze(["HOME", "PATH", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ANTHROPIC_BASE_URL", "DEVOS_RUN_ID", "https_proxy", "http_proxy", "no_proxy", "FTP_PROXY", "ftp_proxy", "ALL_PROXY", "all_proxy"] as const);
 /** Codex PR279-r3: the only env names the proxy carries, all set by the plan's `-e`. */
 /** Pre-review (5 Dec): PATH is set on the proxy too, so a base image's own `ENV PATH` passes the preflight. */
-export const PROXY_ENV = Object.freeze(["DEVOS_RUN_ID", "DEVOS_PROXY_TOKEN", "DEVOS_EGRESS_HOSTS", "PATH"] as const);
+/** The names a proxy image may declare (the plan overrides each): no proxy route, even an overridden one (Codex PR279-r3). */
+const PROXY_IMAGE_ENV = Object.freeze(["DEVOS_RUN_ID", "DEVOS_PROXY_TOKEN", "DEVOS_EGRESS_HOSTS", "PATH"] as const);
+/** Every name the plan sets on the proxy: the four above, plus each Docker proxy name set empty (Codex PR342-r2). */
+export const PROXY_ENV = Object.freeze([...PROXY_IMAGE_ENV, ...DOCKER_PROXY_NAMES] as const);
 const FIXED_PATH = "/usr/local/bin:/usr/bin:/bin";
 /** The proxy's resource limits (small and fixed: it only relays). */
 const PROXY_LIMITS = { memoryMb: 256, cpus: "0.5", pids: 128 };
@@ -31,12 +41,14 @@ const PROXY_LIMITS = { memoryMb: 256, cpus: "0.5", pids: 128 };
  * any value, and the few base-image names allowed besides must hold a plain version or locale value, which cannot
  * carry a credential or a route.
  */
-export const IMAGE_ENV_VALUE: Readonly<Record<string, RegExp>> = Object.freeze({
-  NODE_VERSION: /^[0-9]{1,3}(\.[0-9]{1,3}){0,3}$/,
-  YARN_VERSION: /^[0-9]{1,3}(\.[0-9]{1,3}){0,3}$/,
-  LANG: /^(C|POSIX|[a-z]{2}_[A-Z]{2})(\.UTF-8)?$/,
-  LC_ALL: /^(C|POSIX|[a-z]{2}_[A-Z]{2})(\.UTF-8)?$/,
+export const IMAGE_ENV_VALUE: Readonly<Record<string, string>> = Object.freeze({
+  NODE_VERSION: "^[0-9]{1,3}(\\.[0-9]{1,3}){0,3}$",
+  YARN_VERSION: "^[0-9]{1,3}(\\.[0-9]{1,3}){0,3}$",
+  LANG: "^(C|POSIX|[a-z]{2}_[A-Z]{2})(\\.UTF-8)?$",
+  LC_ALL: "^(C|POSIX|[a-z]{2}_[A-Z]{2})(\\.UTF-8)?$",
 });
+// Codex PR342-r2: the export holds pattern strings (immutable); the checks use these private RegExps only.
+const IMAGE_ENV_RE: ReadonlyMap<string, RegExp> = new Map(Object.entries(IMAGE_ENV_VALUE).map(([k, v]) => [k, new RegExp(v)]));
 /** The inspect each preflight step runs: the image's own config, as one JSON line. */
 export const IMAGE_CONFIG_FORMAT = "{{json .Config}}";
 
@@ -86,11 +98,11 @@ export function imageEnvMap(output: string): Map<string, string> {
  * nothing else. Throws `bad_image`. Every later image-config rule goes into this one map check.
  */
 export function checkImageConfig(output: string, container: "proxy" | "sandbox"): void {
-  const overridden: readonly string[] = container === "proxy" ? PROXY_ENV : container === "sandbox" ? SANDBOX_ENV : [];
+  const overridden: readonly string[] = container === "proxy" ? PROXY_IMAGE_ENV : container === "sandbox" ? SANDBOX_ENV : [];
   if (overridden.length === 0) throw new SandboxError("bad_image", "unknown container");
   for (const [name, value] of imageEnvMap(output)) {
     if (overridden.includes(name)) continue;
-    const ok = Object.prototype.hasOwnProperty.call(IMAGE_ENV_VALUE, name) ? IMAGE_ENV_VALUE[name] : undefined;
+    const ok = IMAGE_ENV_RE.get(name);
     if (!ok) throw new SandboxError("bad_image", "image env has a name that is not allowed");
     if (!ok.test(value)) throw new SandboxError("bad_image", "image env has a base-image name whose value is not a plain version or locale");
   }
@@ -170,11 +182,20 @@ export function sandboxEnv(runId: string, token: string): Record<(typeof SANDBOX
     NO_PROXY: PROXY_ALIAS,
     ANTHROPIC_BASE_URL: `http://${PROXY_ALIAS}:${MODEL_PORT}/anthropic/${token}`,
     DEVOS_RUN_ID: runId,
+    // Codex PR342-r2: the lower-case names (curl and most tools read these first) carry the same values, and the
+    // routes nothing else should use are set empty, so the Docker client config can add none of them.
+    https_proxy: proxy,
+    http_proxy: proxy,
+    no_proxy: PROXY_ALIAS,
+    FTP_PROXY: "",
+    ftp_proxy: "",
+    ALL_PROXY: "",
+    all_proxy: "",
   };
 }
 
 export function sandboxPlan(req: StartRequest, cat: Catalogue, token: string): SandboxPlan {
-  if (typeof token !== "string" || !TOKEN.test(token)) throw new SandboxError("bad_plan", "the proxy token must be 32 bytes of base64url");
+  if (typeof token !== "string" || !TOKEN_RE.test(token)) throw new SandboxError("bad_plan", "the proxy token must be 32 bytes of base64url");
   // Pre-review: the types are compile-time only, so the request and the catalogue are re-validated at the argv boundary
   // (a raw or merged object from the caller never reaches a --mount string or a name).
   const parsed = parseRequest(plainCopy(req, "bad_request"));
@@ -191,6 +212,8 @@ export function sandboxPlan(req: StartRequest, cat: Catalogue, token: string): S
       "create", "--name", names.proxy, ...labels(id), "--network", names.network, "--network-alias", PROXY_ALIAS,
       ...hardening(PROXY_LIMITS.memoryMb, PROXY_LIMITS.cpus, PROXY_LIMITS.pids),
       "-e", `DEVOS_RUN_ID=${id}`, "-e", `DEVOS_PROXY_TOKEN=${token}`, "-e", `DEVOS_EGRESS_HOSTS=${cat.hosts[req.role].join(",")}`, "-e", `PATH=${FIXED_PATH}`,
+      // Codex PR342-r2: every Docker-injectable proxy name set empty, so the proxy relays directly over the egress bridge.
+      ...DOCKER_PROXY_NAMES.flatMap((k) => ["-e", `${k}=`]),
       "--mount", `type=bind,source=${KEY_RUN_ROOT}/${id}/model-key,target=/run/devos/model-key,readonly`,
       cat.proxyImage,
     ],
