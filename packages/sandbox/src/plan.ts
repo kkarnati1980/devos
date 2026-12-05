@@ -12,7 +12,7 @@ export const MODEL_PORT = 8080;
 /** Decision 5: the launcher copies the vault key per run to `<KEY_RUN_ROOT>/<runId>/model-key` (1000:1000, 0400). */
 export const KEY_RUN_ROOT = "/run/devos-sandbox/keys";
 /** The proxy token: 32 random bytes, base64url (the launcher makes it; part c). */
-export const TOKEN = /^[A-Za-z0-9_-]{43}$/;
+export const TOKEN: RegExp = Object.freeze(/^[A-Za-z0-9_-]{43}$/);
 // Codex PR342-r2: exported RegExps are mutable (`lastIndex`, `test` can be replaced), so the checks use private copies.
 const TOKEN_RE = new RegExp(TOKEN.source);
 /**

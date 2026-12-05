@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseRequest, readCatalogue, sandboxPlan, sandboxEnv, checkImageConfig, imageEnvMap, plainCopy, IMAGE_ENV_VALUE, SANDBOX_ENV, PROXY_ENV, SandboxError } from "../dist/index.js";
+import { parseRequest, readCatalogue, sandboxPlan, sandboxEnv, checkImageConfig, imageEnvMap, plainCopy, IMAGE_ENV_VALUE, SANDBOX_ENV, PROXY_ENV, SandboxError, WORKTREE, UUID, SLUG, IMAGE, HOST, CEILING, FLOOR, ROLES, TOKEN as TOKEN_SHAPE } from "../dist/index.js";
 
 const D = "a".repeat(64);
 const CAT = {
@@ -199,3 +199,17 @@ test("AT2 (one read per input value): a getter or proxy in the request or catalo
   // The copy is plain data equal to the input.
   assert.deepEqual(plainCopy(CAT, "bad_catalogue"), CAT);
 });
+
+test("AT2 (design note \"No exported value is validation state\", Codex PR342-r4): exports are frozen copies; no check reads them", () => {
+  // Every exported pattern, limit table and list is frozen: a caller cannot replace `test` or raise a cap.
+  for (const v of [WORKTREE, UUID, SLUG, IMAGE, HOST, TOKEN_SHAPE, CEILING, FLOOR, ROLES]) assert.ok(Object.isFrozen(v));
+  assert.throws(() => { "use strict"; WORKTREE.test = () => true; }, TypeError);
+  assert.throws(() => { "use strict"; CEILING.cpus = 64; }, TypeError);
+  assert.throws(() => { "use strict"; ROLES.push("root"); }, TypeError);
+  // Even if a copy were changed, the planner's final validation uses private values: traversal and over-cap stay refused.
+  const cat = readCatalogue(CAT);
+  assert.notEqual(code(() => sandboxPlan({ ...START, worktree: "../../etc" }, cat, TOKEN)), "ok");
+  assert.equal(code(() => sandboxPlan({ ...START, limits: { cpus: 4 } }, cat, TOKEN)), "bad_request");
+  assert.equal(code(() => readCatalogue({ ...CAT, caps: { ...CAT.caps, memoryMb: 4096 } })), "bad_catalogue");
+});
+
