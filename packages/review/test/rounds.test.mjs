@@ -21,6 +21,13 @@ test("AT4: nextStep follows D1's dispute rule, the 5-round limit and the per-fin
   assert.equal(nextStep(hist(H3, [cr(H, "accepted"), cr(H2, "accepted", "accepted")])), "review");
   // The 3rd round after 2 disputed rounds is a tie-break, not a review.
   assert.equal(nextStep(hist(H3, [cr(H, "disputed"), cr(H2, "accepted", "disputed")])), "tie-break");
+  // Codex PR344-r5: that tie-break rules on H2's round; an upheld finding still disputed is a KK card although the head
+  // (H3) has moved, and any other ruling reviews H3. Once H3 has a round of its own, the old ruling decides nothing.
+  const moved = [cr(H, "disputed"), cr(H2, "accepted", "disputed")];
+  assert.equal(nextStep(hist(H3, moved, { tieBreak: { round: 1, rulings: [{ finding: "f2", outcome: "upheld", builder: "disputing" }] } })), "kk-card");
+  assert.equal(nextStep(hist(H3, moved, { tieBreak: { round: 1, rulings: [{ finding: "f2", outcome: "upheld", builder: "fixing" }] } })), "review");
+  assert.equal(nextStep(hist(H3, moved, { tieBreak: { round: 1, rulings: [{ finding: "f2", outcome: "dismissed" }] } })), "review");
+  assert.equal(nextStep(hist(H3, [...moved, cr(H3, "accepted")], { tieBreak: { round: 1, rulings: [{ finding: "f2", outcome: "upheld", builder: "disputing" }] } })), "fix");
   // A PASS with green CI on the same head is merge-ready; green CI on another head, or red, is wait-ci.
   assert.equal(nextStep(hist(H, [cr(H2, "accepted"), pass(H)], { ci: { sha: H, green: true } })), "merge-ready");
   assert.equal(nextStep(hist(H, [pass(H)], { ci: { sha: H2, green: true } })), "wait-ci");

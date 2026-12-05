@@ -168,6 +168,14 @@ function deciding(h: ReviewHistory): TieBreak | null {
   return tb.round === newest && (h.rounds[newest] as Round).sha === h.head ? tb : null;
 }
 
+/** The outcome of a tie-break that ruled on the newest round that ran, when that round is on an older head; else null. */
+function movedTieBreak(h: ReviewHistory, tb: TieBreak): TieBreakOutcome | null {
+  let newest = h.rounds.length - 1;
+  while (newest >= 0 && (h.rounds[newest] as Round).verdict === "error") newest--;
+  if (tb.round !== newest || newest < 0 || (h.rounds[newest] as Round).sha === h.head) return null;
+  return outcomeOf(h.rounds[newest] as Round, tb);
+}
+
 function outcomeOf(round: Round, tb: TieBreak): TieBreakOutcome {
   const upheld = tb.rulings.filter((r) => r.outcome === "upheld");
   const dismissed = tb.rulings.filter((r) => r.outcome === "dismissed");
@@ -184,7 +192,8 @@ function outcomeOf(round: Round, tb: TieBreak): TieBreakOutcome {
  * Decisions 5 and 6 with the per-finding tie-break outcome, in this order:
  * 1. a PASS on the current head: `merge-ready` with green CI on that same head, else `wait-ci`;
  * 2. a tie-break on the head's newest round (the newest round that is not an error, on the current head) with an upheld finding the
- *    Builder still disputes: `kk-card` (an M2.3 decision card; the lane moves on);
+ *    Builder still disputes: `kk-card` (an M2.3 decision card; the lane moves on); also when that ruled round is on an
+ *    older head and the current head has no round that ran yet (Codex PR344-r5: the card is never lost);
  * 3. 5 CHANGES_REQUESTED rounds since the last PASS: `split`, whatever the dispute count or the tie-break says;
  * 4. that same tie-break: an upheld finding, or a finding of that round the Builder accepted, is `fix` (a new head);
  *    every finding dismissed and none accepted is `review` of the same head (with `settled`, see `tieBreakOutcome`), once:
@@ -208,6 +217,11 @@ export function nextStep(input: unknown): NextStep {
   const decider = deciding(h);
   const outcome = decider ? outcomeOf(rounds[decider.round] as Round, decider) : null;
   if (outcome && outcome.stillDisputed > 0) return "kk-card";
+  // Codex PR344-r5: a tie-break asked for while the head had already moved on (its rounds were on older heads and the
+  // current head has no round that ran) still raises the KK card for an upheld finding the Builder disputes; whatever
+  // else it ruled, the unreviewed head is reviewed next. It never decides once the head has a round of its own.
+  const pending = tb !== null && lastRan === undefined ? movedTieBreak(h, tb) : null;
+  if (pending !== null && pending.stillDisputed > 0) return "kk-card";
   const window = rounds.slice(lastPass + 1).filter((r) => r.verdict === "CHANGES_REQUESTED");
   if (window.length >= ROUNDS_WITHOUT_PASS_LIMIT) return "split";
   if (outcome) {
