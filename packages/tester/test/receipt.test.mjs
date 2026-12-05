@@ -69,6 +69,13 @@ test("AT6: a log with a secret pattern bypasses the reader; the full log is used
     assert.equal(redactLog(ok), ok);
   }
   assert.equal(looksSecret("PASSWORD = hunter22"), true, "the keyword rule ignores case");
+  // Codex PR347-r3: overlapping patterns are matched on the original log and their union is redacted, so one
+  // pattern's replacement never hides a value another pattern catches.
+  const overlap = "sk-api-key=test-key-not-real";
+  assert.ok(!redactLog(overlap).includes("test-key-not-real"), redactLog(overlap));
+  assert.ok(!redactLog(`x ${overlap} y`).includes("not-real"));
+  assert.equal(redactLog(`a ${overlap} b`), "a [redacted] b");
+  assert.equal(redactLog("token=abcdef123 and sk-abc1"), "[redacted] and [redacted]");
   // Codex PR347-r1: M0.3's shape: dots and asterisks in an sk- value, with a short first segment, are still caught.
   for (const leak of [`key sk-ab.${"c".repeat(20)}`, "sk-a.b", "sk-ant-ab*cd", `sk-proj.${"Q".repeat(5)}*${"R".repeat(5)}`, "sk-abc123", "KEY=sk-x", "AUTH_sk-x9", "(sk-1)"]) {
     assert.equal(looksSecret(leak), true, leak);

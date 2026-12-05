@@ -56,8 +56,31 @@ export function looksSecret(log: string): boolean {
   return secretRes(false).some((re) => re.test(log));
 }
 /** The log with every secret-shaped match replaced by `[redacted]`. */
+/**
+ * Design note "Redact the union of matches on the original log" (Codex PR347-r3): every pattern is matched against the
+ * original log, never against another pattern's output, and the union of all matched spans (overlapping or touching
+ * spans merged) is replaced once. So one pattern's replacement can never hide what another pattern would have caught.
+ */
 export function redactLog(log: string): string {
-  return secretRes(true).reduce((s, re) => s.replace(re, "[redacted]"), log);
+  const spans: [number, number][] = [];
+  for (const re of secretRes(true)) {
+    for (const m of log.matchAll(re)) {
+      const start = m.index ?? 0;
+      if (m[0].length > 0) spans.push([start, start + m[0].length]);
+    }
+  }
+  if (spans.length === 0) return log;
+  spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let out = "";
+  let at = 0;
+  let [cs, ce] = spans[0] as [number, number];
+  for (const [s0, e0] of spans.slice(1)) {
+    if (s0 <= ce) { ce = Math.max(ce, e0); continue; }
+    out += log.slice(at, cs) + "[redacted]";
+    at = ce;
+    [cs, ce] = [s0, e0];
+  }
+  return out + log.slice(at, cs) + "[redacted]" + log.slice(ce);
 }
 
 /** The reader flag from an environment: on only for exactly "1". */
