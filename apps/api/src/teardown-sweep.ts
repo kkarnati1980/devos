@@ -168,7 +168,7 @@ export interface TeardownSweepDeps {
    * Absent (the memory wiring): the sweep reads its own page of rejections.
    */
   keepCandidates?(afterProjectId: string, limit: number): Promise<{ projectId: string; purgeAfter: Date; approvalId: string; decidedAt: Date | null; createdAt: Date }[]>;
-  log(e: { level: "info" | "warn"; msg: string; projectId?: string; code?: string; approvalId?: string }): void;
+  log(e: { level: "info" | "warn"; msg: string; projectId?: string; code?: string; approvalId?: string; reason?: string }): void;
   now?: () => number;
   intervalMs?: number;
   purgeTimeoutMs?: number;
@@ -219,6 +219,7 @@ const STOP_WORDS: Record<string, string> = {
   policy_denied: "a DevOS rule does not allow this purge",
   leftover: "after deleting, the leftover check still found resources of this project",
   incomplete: "the purge did not finish",
+  provider_error: "a provider answered with an error DevOS cannot retry (the teardown log names the call)",
   "scan-error": "after deleting, the leftover check could not reach every provider",
 };
 
@@ -257,10 +258,70 @@ export function purgeStoppedCard(p: { id: string; slug: string }, code: string, 
 }
 
 /** The fields of `@devos/teardown`'s TeardownError the job reads. */
-const teardownStop = (e: unknown): { code: string; retryable: boolean } | null => {
-  const x = e as { name?: unknown; code?: unknown; retryable?: unknown } | null;
-  return x && x.name === "TeardownError" && typeof x.code === "string" ? { code: x.code, retryable: x.retryable === true } : null;
+const teardownStop = (e: unknown): { code: string; retryable: boolean; reason?: string } | null => {
+  const x = e as { name?: unknown; code?: unknown; retryable?: unknown; message?: unknown } | null;
+  if (!(x && x.name === "TeardownError" && typeof x.code === "string")) return null;
+  const reason = stopReason(x.message, x.retryable === true);
+  return { code: x.code, retryable: x.retryable === true, ...(reason ? { reason } : {}) };
 };
+
+const STOP_STAGES = ["lookup", "archive", "restore", "delete"] as const;
+const LINEAR_CALLS = ["project lookup", "project archive", "project trash", "project complete", "project restart", "leftover scan"] as const;
+/**
+ * DEVOS-284 (Codex PR327-r1): the Linear GraphQL codes a reason may name, as `@devos/linear-sync`'s
+ * `KNOWN_GRAPHQL_CODES` (the api build does not depend on that package; a test in each pins the same list). Any other
+ * cause is dropped from the reason, so a code-shaped id or credential can never reach a log.
+ */
+export const LINEAR_DETAIL_CODES: readonly string[] = [
+  "AUTHENTICATION_ERROR", "BAD_USER_INPUT", "CONFLICT", "ENTITY_NOT_FOUND", "FEATURE_NOT_ACCESSIBLE", "FORBIDDEN",
+  "GRAPHQL_ERROR", "GRAPHQL_VALIDATION_FAILED", "INTERNAL", "INTERNAL_SERVER_ERROR", "INVALID_INPUT", "LOCK_TIMEOUT",
+  "RATELIMITED", "UNAUTHENTICATED", "USER_ERROR",
+];
+const GRAPHQL_CAUSES: ReadonlySet<string> = new Set(["graphql-other", "graphql-nocode",
+  ...LINEAR_DETAIL_CODES.map((c) => `graphql-${c.toLowerCase().replace(/_/g, "-")}`)]);
+/** A cause a reason may keep: `refused`, `bad-response`, a known GraphQL slug, or `http-<status>[-<known slug>]`. */
+const knownCause = (c: string): boolean => {
+  if (c === "refused" || c === "bad-response" || GRAPHQL_CAUSES.has(c)) return true;
+  const h = /^http-[1-5][0-9]{2}(?:-(.+))?$/.exec(c);
+  return !!h && (h[1] === undefined || GRAPHQL_CAUSES.has(h[1]));
+};
+
+/**
+ * DEVOS-284: a fixed-form reason for a teardown stop, read from teardown's own message forms only
+ * (`<stage> of <resource> failed: <msg>`, `<stage> of <resource> failed (<code>); safe to retry`,
+ * `<stage> of <resource> was refused by ...`). It keeps the stage, the provider and kind of the resource, and for
+ * Linear the call name and a slug cause (`refused`, `graphql-<code>`), so the log says which call failed and how.
+ * The resource id and any other text are never kept; an unknown form gives the stage alone, or nothing.
+ */
+export function stopReason(message: unknown, retryable?: boolean): string | undefined {
+  if (typeof message !== "string" || message.length > 600) return undefined;
+  const stage = STOP_STAGES.find((st) => message.startsWith(`${st} of `));
+  if (!stage) return undefined;
+  const res = /^[a-z]+ of ([a-z0-9-]{1,20}) ([a-z0-9:-]{1,30}) /.exec(message);
+  const where = res ? `${stage}:${res[1]}/${res[2]}` : stage;
+  // Codex PR327-r3: teardown's retry form is read only for a retryable stop, and its code only from
+  // `@devos/provision`'s fixed ErrorCode list, so provider text imitating the form never reaches the log.
+  const retry = retryable === true ? / failed \((network|timeout|http|bad-response|no-token)\); safe to retry$/.exec(message) : null;
+  if (retry) return `${where}:${retry[1]}`;
+  if (retryable === true) return where;
+  // Codex PR327-r2: teardown's forbidden form (`… was refused by <provider> (http 403): …`) drops the provider message,
+  // so the reason keeps its status; for Linear the stage names the call (lookup: project lookup, delete: the purge's
+  // remove, archive/restore: project complete/restart).
+  const forbidden = / was refused by [a-z0-9-]{1,20} \(http ([1-5][0-9]{2})\): the token lacks the permission$/.exec(message);
+  if (forbidden) return `${where}:http-${forbidden[1]}`;
+  const i = message.lastIndexOf(" failed: ");
+  if (i < 0) return where;
+  const msg = message.slice(i + " failed: ".length);
+  const call = LINEAR_CALLS.find((c) => msg.startsWith(`linear ${c}: `));
+  if (call) {
+    const raw = msg.slice(`linear ${call}: `.length);
+    // DEVOS-284 pre-review: an HTTP status (with the GraphQL slug sent on it, if any) becomes `http-400[-graphql-<code>]`.
+    const http = /^HTTP ([1-5][0-9]{2})(?: (graphql-[a-z0-9]+(?:-[a-z0-9]+){0,5}))?$/.exec(raw);
+    const cause = http ? `http-${http[1]}${http[2] ? `-${http[2]}` : ""}` : raw;
+    return `${where}:linear-${call.replace(" ", "-")}${knownCause(cause) ? `:${cause}` : ""}`;
+  }
+  return `${where}:provider`;
+}
 
 export class PurgeTimeout extends Error {
   constructor() {
@@ -511,7 +572,7 @@ export class TeardownSweepJob {
     }
     if (stop && !stop.retryable) {
       this.stopped.add(approvalId);
-      this.d.log({ level: "warn", msg: "teardown-purge-stopped", projectId: p.id, approvalId, code });
+      this.d.log({ level: "warn", msg: "teardown-purge-stopped", projectId: p.id, approvalId, code, ...(stop.reason ? { reason: stop.reason } : {}) });
       if (code === "approval_required") {
         // Design note 8 (Codex PR263-r3/r4): first check whether another run of this approval spent the grant (and so
         // owns the stop); only an unused grant makes this a stop of its own.
@@ -526,7 +587,7 @@ export class TeardownSweepJob {
     // grant unspent, nothing was written and the next daily run tries again.
     this.waitForDaily.add(approvalId);
     const spent = !(await this.d.unspentGrant(approvalId, new Date(this.now())).catch(() => grantId));
-    this.d.log({ level: "warn", msg: spent ? "teardown-purge-unfinished" : "teardown-purge-retry", projectId: p.id, approvalId, code });
+    this.d.log({ level: "warn", msg: spent ? "teardown-purge-unfinished" : "teardown-purge-retry", projectId: p.id, approvalId, code, ...(stop?.reason ? { reason: stop.reason } : {}) });
   }
 
   private async afterResult(p: TeardownProject, approvalId: string, r: PurgeResultLike): Promise<void> {

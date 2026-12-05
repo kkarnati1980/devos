@@ -29,6 +29,8 @@ import { PROVISION, ProvisionController, type ProvisionServices } from "./provis
 import { TEARDOWN, TeardownController, type TeardownServices } from "./teardown-routes.js";
 import { LINEAR_LINKS, LinearLinksController, type LinearLinksService } from "./linear-links.js";
 import { APPROVALS, ApprovalsController, type ApprovalRouteServices } from "./approvals-routes.js";
+import { PROJECT_LIST, ProjectListController, type ProjectListReader } from "./project-list.js";
+import { REVIEW_VERDICTS, ReviewVerdictController, type ReviewVerdictReader } from "./review-verdicts.js";
 
 export interface AppDeps {
   config: ApiConfig;
@@ -56,6 +58,10 @@ export interface AppDeps {
   teardown?: TeardownServices;
   /** DEVOS-248 (M2.6-b2b3): the "Open in Linear" links (null → `enabled: false`, no Linear call). */
   linearLinks?: LinearLinksService | null;
+  /** DEVOS-278 (M1.3-c): the dashboard home's project list (null → 503 `project-list-not-configured`). */
+  projectList?: ProjectListReader | null;
+  /** DEVOS-286 (M3.4-b): the review badge for one exact head SHA (null → 503 `review-verdicts-not-configured`). */
+  reviewVerdicts?: ReviewVerdictReader | null;
   /** R3-a: certificate + key → the API listens on HTTPS (TLS 1.2+); null/absent → plain HTTP (tests, CI). */
   tls?: ApiTls | null;
 }
@@ -65,7 +71,7 @@ class ApiModule {
   static register(deps: Required<Omit<AppDeps, "now" | "log" | "tls">> & { sessions: SessionService }): DynamicModule {
     return {
       module: ApiModule,
-      controllers: [HealthController, AuthController, GrantsController, SetupController, SettingsController, ProjectSettingsController, VaultController, NotificationsController, DeadLettersController, RequirementsController, ApprovalsController, ProvisionController, TeardownController, LinearLinksController],
+      controllers: [HealthController, AuthController, GrantsController, SetupController, SettingsController, ProjectSettingsController, VaultController, NotificationsController, DeadLettersController, RequirementsController, ApprovalsController, ProvisionController, TeardownController, LinearLinksController, ProjectListController, ReviewVerdictController],
       providers: [
         { provide: CONFIG, useValue: deps.config },
         { provide: IDENTITY, useValue: deps.identity },
@@ -81,6 +87,8 @@ class ApiModule {
         { provide: PROVISION, useValue: deps.provision },
         { provide: TEARDOWN, useValue: deps.teardown },
         { provide: LINEAR_LINKS, useValue: deps.linearLinks },
+        { provide: PROJECT_LIST, useValue: deps.projectList },
+        { provide: REVIEW_VERDICTS, useValue: deps.reviewVerdicts },
         { provide: APP_GUARD, useClass: AccessGuard },
       ],
     };
@@ -105,6 +113,8 @@ export async function createApp(deps: AppDeps): Promise<NestExpressApplication> 
       provision: deps.provision ?? { reader: null, sweep: null },
       teardown: deps.teardown ?? { reader: null, actions: null },
       linearLinks: deps.linearLinks ?? null,
+      projectList: deps.projectList ?? null,
+      reviewVerdicts: deps.reviewVerdicts ?? null,
       sessions,
     }),
     {

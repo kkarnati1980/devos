@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # DevOS — Codex review of one change (D1 Reviewer; bootstrap tool for Phases 0–4, superseded by M3.4)
-# Version: 1.0.4
+# Version: 1.0.5
 # v1.0.1 (Codex review 55ee78d): pristine checkout — reset + clean the work tree, verify
 # HEAD == head SHA and an empty `git status` before AND after the review, else no verdict
 # is stored; strict schema validation; diff is base...head (merge-base), so a stacked
@@ -13,6 +13,10 @@
 # hit and write FLOOR-GUARD KEEP / CHANGE markers (GI-1b) on its Summary line.
 # v1.0.4 (DEVOS-249): the prompt says a KK-only hit gets no Codex KEEP and is not a finding only because KK's
 # SHA-bound Linear answer is absent (the merge gate checks that answer, GI-1e); the change itself is still judged.
+# v1.0.5 (DEVOS-53, the low notes of the Opus tie-break on 7c46031): the verdict validator uses explicit checks run by
+# `python3 -I` (an `assert` is dropped under PYTHONOPTIMIZE, -I ignores PYTHON* variables); the label must match
+# [A-Za-z0-9._-]{1,64} and is not . or .. (it names files under /root/.devos); the prompt states that
+# CHANGES_REQUESTED needs at least one high or medium finding.
 # Usage (as root on the DevOS server):
 #   review-commit.sh <base-ref> <head-ref> <contract-path> [label]
 #   e.g. review-commit.sh main kishore/devos-33-m01-server-baseline docs/modules/M0.1.md M0.1
@@ -89,11 +93,64 @@ Still judge the change itself: if it weakens a scan, a check or a control, or do
 that is a finding.
 RULES
 }
+# A label names files under $DIR: letters, digits, dot, underscore and hyphen only, 1–64 of them, never . or ..
+# Explicit characters, not ranges: a bash range follows the locale's collation and can match non-ASCII letters.
+LABEL_RE='^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]{1,64}$'
+valid_label() { [[ "$1" =~ $LABEL_RE && "$1" != "." && "$1" != ".." ]]; }
+# validate_verdict FILE SHA: exit 0 only for a verdict of the exact schema whose verdict agrees with its findings.
+# Explicit checks under `python3 -I` (isolated: no PYTHON* variables, so no PYTHONOPTIMIZE; no user site, no cwd on the path).
+validate_verdict() {
+  python3 -I - "$1" "$2" <<'PY'
+import json, sys
+def bad(msg):
+    print(f"  verdict rejected: {msg}", file=sys.stderr); sys.exit(1)
+# Codex PR292-r6 (the class: Python and jq must read the same document). Python's json keeps the last of two equal
+# member names and accepts NaN/Infinity; jq differs or refuses. So a document is read only if it has exactly one
+# reading: a repeated member name at any depth, or a non-standard constant, is rejected while it is parsed.
+class Ambiguous(ValueError): pass
+def pairs(items):
+    out = {}
+    for k, v in items:
+        if k in out: raise Ambiguous(f"repeated member {k!r}")
+        out[k] = v
+    return out
+def no_constant(name): raise Ambiguous(f"non-standard constant {name}")
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh: d = json.load(fh, object_pairs_hook=pairs, parse_constant=no_constant)
+except Ambiguous as e:
+    bad(f"ambiguous JSON ({e})")
+except (OSError, ValueError) as e:
+    bad(f"not readable JSON ({type(e).__name__})")
+# Codex PR292-r4: an escaped lone surrogate (e.g. \ud800) loads in Python but jq refuses it. Every string in the
+# document, keys included, must be valid Unicode, checked once for the whole document by a strict UTF-8 round-trip.
+try:
+    json.dumps(d, ensure_ascii=False).encode("utf-8")
+except UnicodeEncodeError:
+    bad("unpaired surrogate (not valid Unicode)")
+sha = sys.argv[2]
+def text(x): return isinstance(x, str) and x.strip() != ""
+if not (isinstance(d, dict) and set(d) == {"verdict", "sha", "summary", "findings"}): bad(f"top-level keys {sorted(d) if isinstance(d, dict) else type(d).__name__}")
+if d["verdict"] not in ("PASS", "CHANGES_REQUESTED"): bad(f"verdict {d['verdict']!r}")
+if not (isinstance(d["sha"], str) and d["sha"] == sha): bad(f"sha {d['sha']!r} != {sha}")
+if not text(d["summary"]): bad("summary must be a non-empty string")
+if not isinstance(d["findings"], list): bad("findings must be a list")
+for i, f in enumerate(d["findings"]):
+    if not (isinstance(f, dict) and set(f) == {"severity", "file", "line", "evidence", "consequence"}): bad(f"finding {i} keys")
+    if f["severity"] not in ("high", "medium", "low"): bad(f"finding {i} severity")
+    if not (text(f["file"]) and text(f["evidence"]) and text(f["consequence"])): bad(f"finding {i} text fields")
+    if not (isinstance(f["line"], int) and not isinstance(f["line"], bool) and 0 <= f["line"] <= 2**31): bad(f"finding {i} line")
+blocking = [f for f in d["findings"] if f["severity"] in ("high", "medium")]
+if d["verdict"] == "PASS" and blocking: bad("inconsistent: PASS with high/medium findings")
+if d["verdict"] == "CHANGES_REQUESTED" and not blocking: bad("inconsistent: CHANGES_REQUESTED without a high/medium finding")
+print("  schema OK")
+PY
+}
 # Sourced (tests): define the helpers only.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 [[ "${EUID}" -eq 0 ]] || fail "run as root"
 [[ $# -ge 3 ]] || fail "usage: $0 <base-ref> <head-ref> <contract-path> [label]"
-base="$1"; head="$2"; contract="$3"; label="${4:-review}"
+base="$1"; head="$2"; contract="$3"; label="${4-review}"
+valid_label "$label" || fail "label must be 1-64 of [A-Za-z0-9._-] and not . or .."
 [[ -s "$SCHEMA" ]] || fail "missing $SCHEMA — run the M0.3 spike first"
 install -d -m 700 "$VDIR"
 exec 9>"$DIR/review.lock"
@@ -134,7 +191,8 @@ Rules for you:
 Return PASS only if the change meets its contract, has no logic error, unsafe default or regression,
 commits no secret, and stays within the module's owned files (plus cited ADRs).
 Otherwise CHANGES_REQUESTED with one finding per concrete defect: severity (high/medium/low), file,
-line (in the head version), evidence, consequence. Low-severity notes alone must not block PASS.
+line (in the head version), evidence, consequence. Low-severity notes alone must not block PASS:
+CHANGES_REQUESTED needs at least one high or medium finding (a verdict that breaks this is rejected).
 ${fgrules}
 ${fgblock}
 Set \"sha\" to ${H}. Respond only with the JSON object."
@@ -146,27 +204,10 @@ timeout 900 codex exec --sandbox read-only --output-schema "$SCHEMA" --output-la
 t1="$(date +%s)"
 
 pristine "$H"   # Codex must not have changed anything; otherwise the verdict is void
-python3 - "$out" "$H" <<'PY' || fail "verdict does not match schema"
-import json, sys
-d = json.load(open(sys.argv[1])); sha = sys.argv[2]
-def text(x): return isinstance(x, str) and x.strip() != ""
-assert isinstance(d, dict) and set(d) == {"verdict", "sha", "summary", "findings"}, f"top-level keys {sorted(d) if isinstance(d, dict) else type(d)}"
-assert d["verdict"] in ("PASS", "CHANGES_REQUESTED"), f"verdict {d['verdict']!r}"
-assert isinstance(d["sha"], str) and d["sha"] == sha, f"sha {d['sha']!r} != {sha}"
-assert text(d["summary"]), "summary must be a non-empty string"
-assert isinstance(d["findings"], list), "findings must be a list"
-for i, f in enumerate(d["findings"]):
-    assert isinstance(f, dict) and set(f) == {"severity", "file", "line", "evidence", "consequence"}, f"finding {i} keys"
-    assert f["severity"] in ("high", "medium", "low"), f"finding {i} severity"
-    assert text(f["file"]) and text(f["evidence"]) and text(f["consequence"]), f"finding {i} text fields"
-    assert isinstance(f["line"], int) and not isinstance(f["line"], bool) and f["line"] >= 0, f"finding {i} line"
-blocking = [f for f in d["findings"] if f["severity"] in ("high", "medium")]
-assert not (d["verdict"] == "PASS" and blocking), "inconsistent: PASS with high/medium findings"
-assert not (d["verdict"] == "CHANGES_REQUESTED" and not blocking), "inconsistent: CHANGES_REQUESTED without a high/medium finding"
-print("  schema OK")
-PY
+validate_verdict "$out" "$H" || fail "verdict does not match schema"
+# Read with jq before storing: only a verdict both readers accept replaces the per-SHA verdict (Codex PR292-r4).
+verdict="$(jq -er .verdict "$out")" || fail "verdict not readable by jq"
 cp "$out" "$VDIR/$H.json"
-verdict="$(jq -r .verdict "$out")"
 echo "----- review ${label} $(date -u +%FT%TZ) -----"
 echo "base ${base} ${B} (merge-base ${MB})"; echo "head ${head} ${H}"; echo "contract ${contract}"
 echo "verdict ${verdict} ($((t1 - t0))s) — findings: $(jq -r '[.findings[].severity] | group_by(.) | map("\(.[0])=\(length)") | join(" ")' "$out")"
