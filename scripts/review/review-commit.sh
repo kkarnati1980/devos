@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # DevOS — Codex review of one change (D1 Reviewer; bootstrap tool for Phases 0–4, superseded by M3.4)
-# Version: 1.0.5
+# Version: 1.0.6
 # v1.0.1 (Codex review 55ee78d): pristine checkout — reset + clean the work tree, verify
 # HEAD == head SHA and an empty `git status` before AND after the review, else no verdict
 # is stored; strict schema validation; diff is base...head (merge-base), so a stacked
@@ -17,6 +17,10 @@
 # `python3 -I` (an `assert` is dropped under PYTHONOPTIMIZE, -I ignores PYTHON* variables); the label must match
 # [A-Za-z0-9._-]{1,64} and is not . or .. (it names files under /root/.devos); the prompt states that
 # CHANGES_REQUESTED needs at least one high or medium finding.
+# v1.0.6 (DEVOS-288, KK's Codex budget of $5–10/week, 5 Dec 2026): `codex exec` runs at a set reasoning effort read from
+# /root/.devos/review.conf (CODEX_REASONING_EFFORT=low|medium|high, default medium; any other value is medium with a
+# warning) with an optional CODEX_MODEL override (unset by default), and every run appends one line with the tokens
+# Codex reported to /root/.devos/review-cost.log. Same SHA, schema, prompt, rules and floor-guard markers (D1).
 # Usage (as root on the DevOS server):
 #   review-commit.sh <base-ref> <head-ref> <contract-path> [label]
 #   e.g. review-commit.sh main kishore/devos-33-m01-server-baseline docs/modules/M0.1.md M0.1
@@ -145,6 +149,77 @@ if d["verdict"] == "CHANGES_REQUESTED" and not blocking: bad("inconsistent: CHAN
 print("  schema OK")
 PY
 }
+# --- Cost settings (DEVOS-288, docs/modules/M0.3.md "Review cost settings", AT14–AT16) ---
+# review_settings CONF: sets REVIEW_EFFORT (low|medium|high, default medium) and REVIEW_MODEL (empty = Codex's default)
+# from CONF, a KEY=VALUE file that is parsed, never sourced. A missing file gives the defaults. An effort outside the
+# three allowed values, or a model name outside [A-Za-z0-9._:-], fails closed to the default with a warning that does
+# not echo the value. Unknown keys, blank lines and # comments are ignored; the last line for a key wins.
+MODEL_RE='^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789][ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-]{0,63}$'
+review_settings() {
+  local conf="$1" line key val effort="" model="" have_effort=0
+  REVIEW_EFFORT=medium; REVIEW_MODEL=""
+  if [[ -f "$conf" && -r "$conf" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ "$line" =~ ^[[:space:]]*(CODEX_REASONING_EFFORT|CODEX_MODEL)[[:space:]]*=(.*)$ ]] || continue
+      key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
+      val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
+      if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then val="${BASH_REMATCH[1]}"; fi
+      if [[ "$key" == CODEX_REASONING_EFFORT ]]; then effort="$val"; have_effort=1; else model="$val"; fi
+    done <"$conf"
+  fi
+  if [[ "$have_effort" -eq 1 ]]; then
+    case "$effort" in  # exact words only (pre-review M1: a substring test let "low medium" through)
+      low|medium|high) REVIEW_EFFORT="$effort" ;;
+      *) echo "  warning: CODEX_REASONING_EFFORT in $conf is not one of low, medium, high; using medium" >&2 ;;
+    esac
+  fi
+  if [[ -n "$model" ]]; then
+    if [[ "$model" =~ $MODEL_RE ]]; then REVIEW_MODEL="$model"
+    else echo "  warning: CODEX_MODEL in $conf is not a valid model name; using Codex's default model" >&2; fi
+  fi
+}
+# run_codex PROMPT OUT LOG: one read-only Codex review at REVIEW_EFFORT (and REVIEW_MODEL when set), with the M0.3
+# schema; Codex's own output goes to LOG. The prompt, schema, sandbox and timeout are those of v1.0.5.
+run_codex() {
+  local -a args=(exec --sandbox read-only -c "model_reasoning_effort=\"${REVIEW_EFFORT}\"")
+  if [[ -n "$REVIEW_MODEL" ]]; then args+=(--model "$REVIEW_MODEL"); fi
+  args+=(--output-schema "$SCHEMA" --output-last-message "$2")
+  timeout 900 codex "${args[@]}" "$1" </dev/null >"$3" 2>&1
+}
+# codex_tokens LOG: prints the total tokens of Codex's own usage report in LOG, or "unknown" (design note "Tokens only
+# from a completed run's last report", Codex PR353-r1). (1) The caller passes LOG only for a Codex run that exited 0:
+# Codex prints its report after all command output, so the last report line is Codex's own. A failed run passes no
+# LOG, so text a command printed (git show of a file that holds a report-like line) can never stand in for a missing
+# report. (2) The last report line (column 0, optionally after a [timestamp]; quoted diff lines start with a space, +
+# or -) is chosen first, and only then read: its number on the same line or the next, thousands commas allowed, at
+# most 15 digits. A last report that does not read so is "unknown", never an earlier one. Never a gate.
+codex_tokens() {
+  python3 -I - "${1-}" <<'PY'
+import re, sys
+try:
+    with open(sys.argv[1], encoding="utf-8", errors="replace", newline="") as fh: t = fh.read()
+except OSError:
+    print("unknown"); sys.exit(0)
+lines = [l[:-1] if l.endswith("\r") else l for l in re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", t).split("\n")]  # \n only, as Codex writes
+idx = [i for i, l in enumerate(lines) if re.match(r"(?i)(?:\[[^\]]*\][ \t]*)?tokens used\b", l)]
+if not idx:
+    print("unknown"); sys.exit(0)
+i = idx[-1]
+rest = re.sub(r"(?i)^(?:\[[^\]]*\][ \t]*)?tokens used:?", "", lines[i]).strip()
+if rest == "" and i + 1 < len(lines): rest = lines[i + 1].strip()
+n = rest.replace(",", "") if re.fullmatch(r"[0-9][0-9,]*", rest) else ""
+print(n if n.isdigit() and len(n) <= 15 else "unknown")
+PY
+}
+# log_cost COSTLOG LABEL SHA VERDICT SECONDS [CODEXLOG]: appends one line per Codex run (failed runs too, as they are
+# billed) with the effort, model and tokens, for the weekly cost check. The file is created 600. No secret goes in it:
+# every field is a fixed word, a checked label, a SHA or a number.
+log_cost() {
+  local tokens; tokens="$(codex_tokens "${6-}")"
+  ( umask 077
+    printf '%s label=%s sha=%s verdict=%s effort=%s model=%s tokens=%s seconds=%s\n' "$(date -u +%FT%TZ)" "$2" "$3" "$4" \
+      "$REVIEW_EFFORT" "${REVIEW_MODEL:-default}" "$tokens" "$5" >>"$1" )
+}
 # Sourced (tests): define the helpers only.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 [[ "${EUID}" -eq 0 ]] || fail "run as root"
@@ -197,20 +272,25 @@ ${fgrules}
 ${fgblock}
 Set \"sha\" to ${H}. Respond only with the JSON object."
 
-out="$DIR/last-${label}.json"; log="$DIR/codex-${label}.log"
+out="$DIR/last-${label}.json"; log="$DIR/codex-${label}.log"; costlog="$DIR/review-cost.log"
+review_settings "$DIR/review.conf"
+# One cost line per Codex run, however the script ends after it starts: failed (Codex failed), rejected (the tree,
+# schema or jq check refused the verdict), or the stored verdict. A failing log write never changes the exit code.
+# Tokens are read only from a run that completed (tlog is set after Codex exits 0; codex_tokens design note).
+costv=failed; t1=""; tlog=""
 t0="$(date +%s)"
-timeout 900 codex exec --sandbox read-only --output-schema "$SCHEMA" --output-last-message "$out" "$prompt" \
-  </dev/null >"$log" 2>&1 || { tail -n 20 "$log" | redact >&2; fail "codex exec failed ($label)"; }
-t1="$(date +%s)"
+trap 'log_cost "$costlog" "$label" "$H" "$costv" "$(( ${t1:-$(date +%s)} - t0 ))" "$tlog" 2>/dev/null || true' EXIT
+run_codex "$prompt" "$out" "$log" || { tail -n 20 "$log" | redact >&2; fail "codex exec failed ($label)"; }
+t1="$(date +%s)"; costv=rejected; tlog="$log"
 
 pristine "$H"   # Codex must not have changed anything; otherwise the verdict is void
 validate_verdict "$out" "$H" || fail "verdict does not match schema"
 # Read with jq before storing: only a verdict both readers accept replaces the per-SHA verdict (Codex PR292-r4).
 verdict="$(jq -er .verdict "$out")" || fail "verdict not readable by jq"
-cp "$out" "$VDIR/$H.json"
+cp "$out" "$VDIR/$H.json"; costv="$verdict"
 echo "----- review ${label} $(date -u +%FT%TZ) -----"
 echo "base ${base} ${B} (merge-base ${MB})"; echo "head ${head} ${H}"; echo "contract ${contract}"
-echo "verdict ${verdict} ($((t1 - t0))s) — findings: $(jq -r '[.findings[].severity] | group_by(.) | map("\(.[0])=\(length)") | join(" ")' "$out")"
+echo "verdict ${verdict} ($((t1 - t0))s, effort ${REVIEW_EFFORT}, model ${REVIEW_MODEL:-default}, tokens $(codex_tokens "$log")) — findings: $(jq -r '[.findings[].severity] | group_by(.) | map("\(.[0])=\(length)") | join(" ")' "$out")"
 jq . "$out"
 echo "----- end review ${label} -----"
 [[ "$verdict" == "PASS" ]] && exit 0 || exit 2
