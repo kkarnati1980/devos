@@ -139,6 +139,14 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   assert.deepEqual(moduleStatus(H, plan, [ok(H, a), bad(H, b), ok(H, b)]), { status: "blocked", reason: "tests-failing", failing: ["AT2"], missing: [] }, "a re-run never clears a failure on the same SHA");
   // Evidence for another command is not evidence for the declared test (decision 3).
   assert.deepEqual(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), command: ["true"] }]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] });
+  // Codex PR343-r6: a plan altered to an entry testPlan would never return (a command off the decision 3a allowlist,
+  // an empty argv, a cwd outside the worktree, a timeout out of bounds, a bad id) is refused, never judged green.
+  for (const alt of [{ command: ["true"] }, { command: [] }, { cwd: "../x" }, { timeoutSec: 0 }, { timeoutSec: 99999 }, { id: "" }, { module: null, requirementIds: [] }]) {
+    const b2 = { ...b, ...alt };
+    const row = { ...ok(H, b), ...Object.fromEntries(Object.entries(alt).map(([k, v]) => [k === "id" ? "testId" : k, v])) };
+    assert.equal(code(() => moduleStatus(H, { entries: [a, b2], dropped: [] }, [ok(H, a), row])), "bad_input", JSON.stringify(alt));
+    assert.equal(code(() => evidenceFor(H, b2, { exitCode: 0, timedOut: false })), "bad_input", JSON.stringify(alt));
+  }
   assert.deepEqual(moduleStatus(H, { entries: [], dropped: [] }, []), { status: "blocked", reason: "no-tests", failing: [], missing: [] });
   // A stored row whose flag disagrees with its raw exit code is not passing.
   assert.equal(moduleStatus(H, plan, [ok(H, a), { ...bad(H, b), passed: true }]).status, "blocked");
@@ -187,7 +195,9 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   // evidenceFor's own output always parses: an exit code beyond the safe-integer range is not an exit code.
   assert.notEqual(parseEvidence(evidenceFor(H, a, { exitCode: 2 ** 60, timedOut: false })), null);
   assert.deepEqual(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), cwd: "apps/api" }]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] }, "an edited row never matches");
-  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(H, { ...b, command: ["true"] })]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] }, "a run of another command");
+  // Codex PR343-r6: evidence is never built for a command off the allowlist; a run of another allowed command is not evidence either.
+  assert.equal(code(() => ok(H, { ...b, command: ["true"] })), "bad_input");
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(H, { ...b, command: ["node", "-e", "0"] })]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] }, "a run of another command");
   // Codex PR286-r1: a sparse command of the same length never matches the declared command.
   assert.equal(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), command: new Array(b.command.length) }]).status, "blocked");
 });

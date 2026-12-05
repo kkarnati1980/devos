@@ -1,7 +1,7 @@
 // M3.3-a2 (docs/modules/M3.3.md, decisions 4–6 and the design note "Evidence rows are parsed, never trusted"): evidence from the raw exit code only, per SHA, and the block rule.
 import { types } from "node:util";
 import { TesterError } from "./errors.js";
-import type { PlanEntry, TestPlan } from "./plan.js";
+import { validPlanEntry, type PlanEntry, type TestPlan } from "./plan.js";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 /** Design note "No exported value is validation state": validation reads only SHA_RE; this export is a frozen copy for callers. */
@@ -127,7 +127,9 @@ function readEntry(e: unknown): PlanEntry | null {
   const requirementIds = copyStrings(v.requirementIds);
   const command = copyStrings(v.command);
   if (typeof v.id !== "string" || v.id.trim().length === 0 || !(v.module === null || v.module === undefined || typeof v.module === "string") || requirementIds === null || command === null || typeof v.cwd !== "string" || typeof v.timeoutSec !== "number" || !Number.isSafeInteger(v.timeoutSec)) return null;
-  return { id: v.id, module: (v.module as string | null | undefined) ?? null, requirementIds, command, cwd: v.cwd, timeoutSec: v.timeoutSec };
+  const entry: PlanEntry = { id: v.id, module: (v.module as string | null | undefined) ?? null, requirementIds, command, cwd: v.cwd, timeoutSec: v.timeoutSec };
+  // Codex PR343-r6: the copy must also be an entry `testPlan` could return (decision 3a command, cwd, bounds).
+  return validPlanEntry(entry) ? entry : null;
 }
 
 // One key function (pre-review): a row is keyed through entryKey itself, so decision 5a has one place to change.
