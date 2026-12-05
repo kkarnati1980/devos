@@ -247,7 +247,7 @@ test("AT3 (design notes, Codex PR286-r5, #357): only rows that parse are evidenc
     assert.ok(text.length <= 16 * 2 ** 20);
     const ts = Date.now();
     try { moduleStatus(H, J(plan), text); } catch (e) { assert.ok(e instanceof TesterError, `case ${i}: ${e}`); }
-    assert.ok(Date.now() - ts < 15_000, `case ${i} is linear in its text`);
+    assert.ok(Date.now() - ts < (i === cases.length - 1 ? 10_000 : 5_000), `case ${i} is linear in its text`);
   }
 });
 
