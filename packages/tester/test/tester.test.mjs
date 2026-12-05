@@ -368,6 +368,42 @@ test("AT3 (design note, Codex PR286-r5): only rows that parse are evidence; a ma
   assert.deepEqual(moduleStatus(H, plan, [ok, { ...noModule, commitSha: OLD }, { ...noModule, testId: "AT9" }]), { status: "green" });
 });
 
+test("AT3 (Codex PR357-r1): text is charged from our own copies, and a repeated row is worked out once", () => {
+  const plan = testPlan({ contractTests: [t("AT1")], selected: [] });
+  const [a] = plan.entries;
+  const ok = evidenceFor(H, a, { exitCode: 0, timedOut: false });
+  // r1-1: a scalar field holding a list, a Proxy or a revoked Proxy is never iterated or read: the row is malformed and
+  // blocks its test with the reason the contract gives, never a native TypeError.
+  const { proxy: dead, revoke } = Proxy.revocable([], {});
+  revoke();
+  let trapped = 0;
+  const spy = new Proxy(["r"], { get: (o, k) => { trapped += 1; return Reflect.get(o, k); }, ownKeys: (o) => { trapped += 1; return Reflect.ownKeys(o); } });
+  for (const outputRef of [dead, spy, ["x".repeat(100)], { length: 1, 0: "r" }]) {
+    assert.deepEqual(moduleStatus(H, plan, [ok, { ...ok, outputRef }]), { status: "blocked", reason: "tests-failing", failing: ["AT1"], missing: [] });
+  }
+  for (const cwd of [dead, spy]) assert.equal(moduleStatus(H, plan, [ok, { ...ok, cwd }]).status, "blocked");
+  assert.equal(trapped, 0, "a Proxy in a row field is never read");
+  // r1-3: a row object listed again is charged, parsed and keyed once, so eight references to one passing row with an
+  // 8 Mi-character requirement id (64 Mi charged per reference before) are green, and quickly.
+  const long = testPlan({ contractTests: [t("AT1", null, { requirementIds: [`REQ1-${"X".repeat(8 * 2 ** 20)}`] })], selected: [] });
+  const pass = evidenceFor(H, long.entries[0], { exitCode: 0, timedOut: false });
+  const tr = Date.now();
+  assert.deepEqual(moduleStatus(H, long, Array(8).fill(pass)), { status: "green" });
+  assert.deepEqual(moduleStatus(H, long, Array(9_000).fill(pass)), { status: "green" });
+  assert.ok(Date.now() - tr < 5000, "a repeated row is worked out once");
+  // Distinct copies are still charged each: the per-call text budget still refuses them.
+  assert.equal(code(() => moduleStatus(H, long, Array.from({ length: 8 }, () => ({ ...pass })))), "bad_input");
+  // A repeated failing row still blocks, and each reference still counts towards the head-row cap.
+  const fail = evidenceFor(H, a, { exitCode: 1, timedOut: false });
+  assert.equal(moduleStatus(H, plan, [ok, ...Array(5).fill(fail)]).status, "blocked");
+  assert.equal(code(() => moduleStatus(H, plan, Array(10_001).fill(ok))), "bad_input");
+  // r1-2: distinct wide head rows for tests outside the plan leave only an outcome each; their snapshots are dropped.
+  const wide = (i) => ({ ...ok, testId: `AT${i + 2}`, ...Object.fromEntries(Array.from({ length: 500 }, (_, k) => [`k${k}`, k])) });
+  assert.deepEqual(moduleStatus(H, plan, [ok, ...Array.from({ length: 9_000 }, (_, i) => wide(i))]), { status: "green" });
+  // r1-4: a plan entry is read once; its lists are our copies, and an entry built from them judges rows as before.
+  assert.deepEqual(moduleStatus(H, { entries: [{ ...a, command: [...a.command] }] }, [ok]), { status: "green" });
+});
+
 test("AT4: a command is an argv array with a bounded timeout and a working directory inside the worktree", () => {
   assert.equal(validCommand(["pnpm", "test"]), true);
   // Decision 3a: only allowlisted programs; an empty later argument is kept (Codex PR286-r3).
