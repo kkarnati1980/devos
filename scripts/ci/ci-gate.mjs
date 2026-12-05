@@ -121,7 +121,9 @@ export function evaluate(expected, runs, owners) {
   for (const name of expected) if (!owners.has(name)) throw new GateError(`no workflow owns expected check ${name}`);
   const newest = new Map();
   const suites = new Map(); // name → PR check suites it appeared in; a re-run stays in its suite
+  const held = new Set(); // DEVOS-197: names reported by a suite nothing could resolve
   for (const r of runs) {
+    if (r.workflow === UNRESOLVED) { held.add(r.name); continue; }
     if (!r.workflow || r.workflow !== owners.get(r.name)) continue;
     if (!suites.has(r.name)) suites.set(r.name, new Set());
     suites.get(r.name).add(String(r.suite));
@@ -135,7 +137,14 @@ export function evaluate(expected, runs, owners) {
     // Two PR workflow runs of the owning file on one SHA (e.g. a close and reopen): ambiguous, fail closed.
     if ((suites.get(name)?.size ?? 0) > 1) failed.push(`${name}=reported-by-more-than-one-workflow-run`);
     else if (!r || r.status !== "completed") pending.push(name);
-    else if (r.conclusion !== "success") failed.push(`${name}=${r.conclusion}`);
+    // Codex PR304-r1: a verified owning run that failed fails at once; an unresolved suite (`held`) only keeps a
+    // success or a missing run pending, never a known failure.
+    else if (r.conclusion !== "success") {
+      failed.push(`${name}=${r.conclusion}`);
+      // Codex PR304-r4: an unresolved suite of the same name stays pending beside the known failure, so nothing
+      // (the floor-guard disposition included) can turn this verdict green while that suite is unknown.
+      if (held.has(name)) pending.push(name);
+    } else if (held.has(name)) pending.push(name);
   }
   if (failed.length) return { state: "failure", failed, pending };
   if (pending.length) return { state: "pending", failed, pending };
@@ -145,20 +154,49 @@ export function evaluate(expected, runs, owners) {
 /** `filter=all`: GitHub's default (`latest`) would hide an older same-named run from another suite (PR73-r1). Only GitHub Actions' own check runs count; another app posting a same-named "success" is ignored. */
 export const ACTIONS_APP_SLUG = "github-actions";
 
-/** One page read; a GET is safe to retry (ADR-0011), so a transient error gets 3 attempts before exit 2. */
+/**
+ * Thrown by a deadline-bound fetch (`deadlineFetch`) instead of starting an HTTP attempt at or after the gate's
+ * deadline (liveness: the gate reports its own timeout inside the job's limit). `readPage` never retries it, and
+ * `waitForChecks` turns it into the timeout failure.
+ */
+export class DeadlineReached extends Error {}
+
+/** A fetch that refuses to start an attempt at or after `deadline`, so at most one attempt (15 s) runs past it. */
+export function deadlineFetch(fetchImpl, deadline, now = Date.now) {
+  return (url, opts) => {
+    if (now() >= deadline) throw new DeadlineReached("deadline reached before a read");
+    return fetchImpl(url, opts);
+  };
+}
+
+/**
+ * One page read; a GET is safe to retry (ADR-0011), so a transient error gets 3 attempts before exit 2.
+ * Only transport is retried: the body's bytes are read inside the retry `try`, but they are parsed outside it, so a
+ * 2xx whose body is not valid JSON is an answer, not a network error — it exits 2 at once and is never retried into a
+ * later "good" answer (Codex PR306-r2).
+ */
 async function readPage(url, token, fetchImpl, pause, what = "check-runs") {
   let last = "unknown";
   for (let attempt = 1; attempt <= 3; attempt++) {
+    let text;
     try {
       const res = await fetchImpl(url, {
         headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" },
         signal: AbortSignal.timeout(15_000), // ADR-0011: every outbound call has a timeout
       });
-      if (res.ok) return await res.json();
-      last = `HTTP ${res.status}`;
-      if (res.status < 500 && res.status !== 429) break;
-    } catch {
+      if (res.ok) text = await res.text();
+      else last = `HTTP ${res.status}`;
+      if (text === undefined && res.status < 500 && res.status !== 429) break;
+    } catch (e) {
+      if (e instanceof DeadlineReached) throw e;
       last = "network error or timeout";
+    }
+    if (text !== undefined) {
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw new GateError(`${what} read returned an unexpected body`);
+      }
     }
     if (attempt < 3) await pause(attempt * 2_000);
   }
@@ -171,7 +209,7 @@ export async function listRuns(api, repo, sha, token, fetchImpl, pause = (ms) =>
     const body = await readPage(`${api}/repos/${repo}/commits/${sha}/check-runs?filter=all&per_page=100&page=${page}`, token, fetchImpl, pause);
     if (!Array.isArray(body?.check_runs) || typeof body.total_count !== "number") throw new GateError("check-runs read returned an unexpected body");
     for (const c of body.check_runs) {
-      if (c.app?.slug === ACTIONS_APP_SLUG) runs.push({ id: c.id, name: c.name, status: c.status, conclusion: c.conclusion, suite: c.check_suite?.id ?? null });
+      if (c.app?.slug === ACTIONS_APP_SLUG) runs.push({ id: c.id, name: c.name, status: c.status, conclusion: c.conclusion, suite: c.check_suite?.id ?? null, details: c.details_url ?? null });
     }
     if (page * 100 >= body.total_count || body.check_runs.length < 100) return runs;
   }
@@ -198,20 +236,115 @@ export async function listPrWorkflowRuns(api, repo, sha, token, fetchImpl, pause
   throw new GateError("more than 1,000 workflow runs on one SHA");
 }
 
-/** Tag each check run with the workflow file of its PR workflow run, or null when its suite is not one. */
-export function attributeRuns(runs, prSuites) {
-  return runs.map((r) => ({ ...r, workflow: prSuites.get(String(r.suite)) ?? null }));
+/** The workflow-run id in an Actions check run's `details_url` (`<prefix><id>/job/<n>`), or null. */
+function runIdFrom(details, prefix, origin) {
+  let url;
+  try { url = new URL(details); } catch { return null; }
+  if (url.origin !== origin) return null;
+  const path = url.pathname;
+  if (!path.startsWith(prefix)) return null;
+  const parts = path.slice(prefix.length).split("/");
+  return parts.length === 3 && /^\d+$/.test(parts[0]) && parts[1] === "job" && /^\d+$/.test(parts[2]) ? parts[0] : null;
 }
 
-/** Poll until every expected check has finished, one fails, or the deadline passes. */
+/**
+ * DEVOS-197 (AT14): GitHub fills the `head_sha` workflow-run index late (PR #303: 0 runs for 30+ minutes while every
+ * check had finished), so a check suite that index has not listed yet is resolved by a direct read of its workflow
+ * run: the run id comes from the check run's `details_url` (`…/<repo>/actions/runs/<id>/job/<n>`), and the run counts
+ * only when GitHub's own record of it is a `pull_request` run of this head SHA whose `check_suite_id` is the check
+ * run's suite. Anything else leaves the suite unattributed (its checks stay pending, so the deadline still fails
+ * closed); a failed read is exit 2, as for the index. `cache` (suite → file, or null for a run that is not a PR run of
+ * this SHA) holds only answers read from a run's immutable fields, so later polls do not re-read them.
+ * A suite with no usable link (another host, another repo, an unknown shape, none) gets no answer and is marked
+ * UNRESOLVED, so `evaluate` holds its names pending: it can never hide a second PR suite (AT10) (pre-review L1).
+ * Adds the suites to `prSuites` in place and returns it.
+ */
+export async function resolveMissingSuites(api, repo, sha, runs, prSuites, token, fetchImpl, pause = (ms) => new Promise((r) => setTimeout(r, ms)), cache = new Map(), origin = process.env.GITHUB_SERVER_URL ?? "https://github.com", { wanted = null, deadline = Infinity, now = Date.now } = {}) {
+  const prefix = `/${repo}/actions/runs/`;
+  const unresolved = new Set();
+  const seen = new Set();
+  // Codex PR304-r3 (design rule a): only a suite that reports at least one expected name can change the verdict, so
+  // only such a suite is looked up; any other suite is left unattributed, which `evaluate` ignores.
+  const relevant = new Set();
+  for (const r of runs) if (r.suite != null && (wanted === null || wanted.has(r.name))) relevant.add(String(r.suite));
+  let expired = false;
+  for (const r of runs) {
+    const suite = r.suite == null ? null : String(r.suite);
+    if (suite === null || !relevant.has(suite) || prSuites.has(suite) || seen.has(suite)) continue;
+    if (cache.has(suite)) {
+      if (cache.get(suite) !== null) prSuites.set(suite, cache.get(suite));
+      continue;
+    }
+    const runId = runIdFrom(r.details, prefix, origin);
+    if (runId === null) { unresolved.add(suite); continue; } // unless another run of the suite has a usable link
+    // Liveness (contract design rule): past the deadline no more direct reads are made; every suite still unread is
+    // UNRESOLVED (not cached), so its names stay pending and the gate fails `not-finished-in-time`.
+    if (expired || now() >= deadline) { expired = true; unresolved.add(suite); continue; }
+    seen.add(suite); // one read per suite per poll
+    unresolved.delete(suite);
+    let w;
+    try {
+      w = await readPage(`${api}/repos/${repo}/actions/runs/${runId}`, token, fetchImpl, pause, "workflow-run");
+    } catch (e) {
+      // Codex PR306-r1 (1): a read cut off by the deadline leaves only its own suite unresolved; the rest of this
+      // poll (verified suites, and so any verified failure) is kept and judged.
+      if (e instanceof DeadlineReached) { expired = true; unresolved.add(suite); continue; }
+      throw e;
+    }
+    // Codex PR304-r1, PR306-r1 (2): the whole record is validated before any field is used: a record missing any
+    // field ownership is decided by is malformed (exit 2), never a wrong-suite or cached "not a PR run" answer.
+    if (!w || typeof w !== "object" || !Number.isSafeInteger(w.check_suite_id) || w.check_suite_id < 1) throw new GateError("workflow-run read returned an unexpected body");
+    if (typeof w.event !== "string" || typeof w.head_sha !== "string" || typeof w.path !== "string") throw new GateError("workflow-run read returned an unexpected body");
+    if (String(w.check_suite_id) !== suite) { unresolved.add(suite); continue; } // the link names another suite's run: not trusted, not cached
+    const ok = w.event === "pull_request" && w.head_sha === sha && typeof w.path === "string";
+    const file = ok ? w.path.split("@")[0].split("/").pop() : null;
+    cache.set(suite, file);
+    if (file !== null) prSuites.set(suite, file);
+  }
+  for (const suite of unresolved) if (!prSuites.has(suite) && !cache.has(suite)) prSuites.set(suite, UNRESOLVED);
+  return prSuites;
+}
+
+/** DEVOS-197: the workflow of a suite nothing could resolve; its check names stay pending (`evaluate`). */
+export const UNRESOLVED = Symbol("unresolved-suite");
+
+/** Tag each check run with the workflow file of its PR workflow run, or null when its suite is not one. */
+export function attributeRuns(runs, prSuites) {
+  // Codex PR304-r2: a check run with no suite id has unknown ownership, so it is UNRESOLVED (its name stays pending),
+  // never ignored: it could be a second PR suite of an expected name (AT10).
+  return runs.map((r) => ({ ...r, workflow: r.suite == null ? UNRESOLVED : (prSuites.get(String(r.suite)) ?? null) }));
+}
+
+/**
+ * Poll until every expected check has finished, one fails, or the deadline passes.
+ * Design rule (Codex PR304-r5, contract): time is a liveness bound, never a safety one. A verdict is judged only on
+ * the check runs it read, whenever it is reached; the deadline only turns "still pending" into
+ * `not-finished-in-time`, early enough that the gate reports its own failure inside the job's 30-minute timeout
+ * (and if GitHub cancels the job, the check is not green: fail closed). So no poll starts at or after the deadline,
+ * the last sleep is cut short at it, and a read that reaches it (`DeadlineReached`) ends the wait.
+ */
 export async function waitForChecks({ expected, owners, read, deadlineMs, intervalMs, now = Date.now, sleep, log = () => {} }) {
   const end = now() + deadlineMs;
+  const timeout = (v) => {
+    const pending = v ? v.pending : [...expected];
+    return { state: "failure", pending, failed: pending.map((n) => `${n}=not-finished-in-time`) };
+  };
+  let last = null;
   for (;;) {
-    const v = evaluate(expected, await read(), owners);
+    if (now() >= end) return timeout(last);
+    let runs;
+    try {
+      runs = await read(end);
+    } catch (e) {
+      if (e instanceof DeadlineReached) return timeout(last);
+      throw e;
+    }
+    const v = evaluate(expected, runs, owners);
     if (v.state !== "pending") return v;
-    if (now() >= end) return { ...v, state: "failure", failed: v.pending.map((n) => `${n}=not-finished-in-time`) };
+    last = v;
+    if (now() >= end) return timeout(v);
     log(`waiting for: ${v.pending.join(", ")}`);
-    await sleep(intervalMs);
+    await sleep(Math.max(0, Math.min(intervalMs, end - now())));
   }
 }
 
@@ -315,13 +448,19 @@ async function main() {
   const expected = expectedUnion(process.env.GATE_BASE_WORKFLOWS_DIR, headDir, GATE_BASE);
   const owners = checkOwners(headDir, GATE_BASE);
   console.log(`ci-gate: ${GATE_SHA} needs ${expected.length} checks: ${expected.join(", ")}`);
+  const suiteCache = new Map(); // DEVOS-197: direct workflow-run answers, kept across polls
   const v = await waitForChecks({
     expected,
     owners,
     // Check runs first, then the PR workflow runs: a suite created between the two reads is still found.
-    read: async () => {
-      const runs = await listRuns(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, GITHUB_TOKEN, fetch);
-      return attributeRuns(runs, await listPrWorkflowRuns(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, GITHUB_TOKEN, fetch));
+    read: async (deadline) => {
+      // Codex PR304-r4: every HTTP attempt of a poll checks the deadline before it starts (DeadlineReached).
+      const f = deadlineFetch(fetch, deadline);
+      const runs = await listRuns(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, GITHUB_TOKEN, f);
+      const prSuites = await listPrWorkflowRuns(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, GITHUB_TOKEN, f);
+      // DEVOS-197: suites the late head_sha index has not listed yet are read directly (AT14).
+      await resolveMissingSuites(GITHUB_API_URL, GITHUB_REPOSITORY, GATE_SHA, runs, prSuites, GITHUB_TOKEN, f, undefined, suiteCache, undefined, { wanted: new Set(expected), deadline });
+      return attributeRuns(runs, prSuites);
     },
     deadlineMs: Number(process.env.GATE_DEADLINE_MS ?? 27 * 60_000), // inside the job's 30-minute timeout
     intervalMs: 20_000,
