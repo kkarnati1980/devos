@@ -10,6 +10,9 @@ import dns from "node:dns";
 import http from "node:http";
 import net from "node:net";
 import { canonicalHost, egressDecision } from "./egress.js";
+import { HOST } from "./schema.js";
+/** The catalogue's host-name rule (schema.ts), copied once from its frozen export; validation reads only this copy. */
+const CATALOGUE_HOST = new RegExp(HOST.source);
 
 export const CONNECT_TIMEOUT_MS = 10_000;
 export const IDLE_TIMEOUT_MS = 30_000;
@@ -43,7 +46,11 @@ function connectAuthorised(header: string | string[] | undefined, token: string)
   if (typeof header !== "string") return false;
   const m = /^Basic ([A-Za-z0-9+/]+={0,2})$/.exec(header);
   if (m === null) return false;
-  const decoded = Buffer.from(m[1] as string, "base64").toString("utf8");
+  const raw = Buffer.from(m[1] as string, "base64");
+  // Codex PR362-r2 (low): the credential must be the canonical base64 spelling (padding included); Node's decoder also
+  // accepts other spellings of the same bytes, which the contract refuses with 407.
+  if (raw.toString("base64") !== m[1]) return false;
+  const decoded = raw.toString("utf8");
   return decoded.startsWith("run:") && sameToken(decoded.slice(4), token);
 }
 
@@ -97,12 +104,15 @@ export function clientHelloName(b: Buffer): string | null | "more" {
   // Codex PR360-r2: the extension block ends exactly where the declared handshake ends.
   if (extEnd !== 4 + hsLen) return null;
   let name: string | null = null;
+  // Codex PR362-r2: an extension type may appear at most once (RFC 8446 §4.2); a repeat of any type is malformed.
+  const seen = new Set<number>();
   while (i + 4 <= extEnd) {
     const type = r.readUInt16BE(i);
     const len = r.readUInt16BE(i + 2);
     const start = i + 4;
     if (start + len > extEnd) return null;
-    if (type === 0xfe0d) return null;
+    if (type === 0xfe0d || seen.has(type)) return null;
+    seen.add(type);
     if (type === 0x0000) {
       if (name !== null || len < 5) return null;
       const listLen = r.readUInt16BE(start);
@@ -174,14 +184,31 @@ export function connectServer(o: ProxyOptions): http.Server {
       upstream.once("connect", () => {
         clearTimeout(connectTimer);
         if (client.destroyed) { upstream.destroy(); return; }
-        // Idle timeout on both sides; either side closing or going idle ends the tunnel. No retry.
-        for (const s of [client, upstream]) s.setTimeout(idleMs, () => { client.destroy(); upstream.destroy(); });
         let relaying = false;
-        client.on("close", () => upstream.destroy());
+        let decided = false;
+        // Idle timeout on both sides; either side closing or going idle ends the tunnel. No retry.
+        // Codex PR362-r2: a tunnel that goes idle before its ClientHello was checked is logged as refused (`sni`), so
+        // every dialled attempt has exactly one decision line; once relaying, the allow line was already written.
+        // The same holds when either side closes before the check.
+        const undecided = (): void => {
+          if (relaying || decided) return;
+          decided = true;
+          o.log({ runId: o.runId, host: name, port, decision: "deny", reason: "sni" });
+        };
+        for (const s of [client, upstream]) s.setTimeout(idleMs, () => {
+          undecided();
+          client.destroy();
+          upstream.destroy();
+        });
+        client.on("close", () => { undecided(); upstream.destroy(); });
+        // The listener's sockets allow half-open, so a client that leaves before its ClientHello is checked sends only
+        // an end; that ends the attempt (logged) at once rather than at the idle timeout. Once relaying, the pipe owns it.
+        client.on("end", () => { if (relaying) return; undecided(); client.destroy(); upstream.destroy(); });
         // Codex PR362-r1: once relaying, a clean upstream close ends the client gracefully, so the response bytes still
         // queued under backpressure are flushed before the FIN (the pipe has already called end()). The client is
         // destroyed only after an error, before relaying, or if the flush does not finish within the idle timeout.
         upstream.on("close", (hadError: boolean) => {
+          undecided();
           if (hadError || !relaying) { client.destroy(); return; }
           client.end();
           setTimeout(() => client.destroy(), idleMs).unref();
@@ -194,12 +221,12 @@ export function connectServer(o: ProxyOptions): http.Server {
           if (sni === "more") return;
           client.off("data", onData);
           if (sni === null || canonicalHost(sni) !== name) {
-            o.log({ runId: o.runId, host: name, port, decision: "deny", reason: "sni" });
+            decided = true; o.log({ runId: o.runId, host: name, port, decision: "deny", reason: "sni" });
             client.destroy();
             upstream.destroy();
             return;
           }
-          o.log({ runId: o.runId, host: name, port, decision: "allow", reason: "listed" });
+          decided = true; o.log({ runId: o.runId, host: name, port, decision: "allow", reason: "listed" });
           relaying = true;
           upstream.write(first);
           client.pipe(upstream);
@@ -216,7 +243,7 @@ export function connectServer(o: ProxyOptions): http.Server {
           if (relaying || client.destroyed) return;
           if (first.length > 5 + 16384) {
             client.off("data", onData);
-            o.log({ runId: o.runId, host: name, port, decision: "deny", reason: "sni" });
+            decided = true; o.log({ runId: o.runId, host: name, port, decision: "deny", reason: "sni" });
             client.destroy();
             upstream.destroy();
           }
@@ -238,8 +265,11 @@ export function proxyConfig(env: Record<string, string | undefined>, readKey: ()
   const token = env.DEVOS_PROXY_TOKEN ?? "";
   if (!UUID_SHAPE.test(runId)) return { error: "run id" };
   if (!TOKEN_SHAPE.test(token)) return { error: "token" };
-  const hosts = (env.DEVOS_EGRESS_HOSTS ?? "").split(",").filter((h) => h !== "");
-  if (hosts.some((h) => canonicalHost(h) !== h)) return { error: "hosts" };
+  // Codex PR362-r2 (low): the list is exact catalogue host names, comma-separated, with no empty entry (an empty list is
+  // an empty variable); a malformed name such as `bad..example` or an IP literal fails before anything listens.
+  const hostText = env.DEVOS_EGRESS_HOSTS ?? "";
+  const hosts = hostText === "" ? [] : hostText.split(",");
+  if (hosts.some((h) => !CATALOGUE_HOST.test(h) || /^[0-9.]+$/.test(h) || canonicalHost(h) !== h)) return { error: "hosts" };
   let modelKey: string;
   try {
     modelKey = readKey().trim();

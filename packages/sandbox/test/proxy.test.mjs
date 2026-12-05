@@ -106,6 +106,9 @@ test("AT5: CONNECT tunnels only to a listed host on 443 with the run's token", a
     for (const n of [1, 2, 3]) assert.equal(clientHelloName(hello("a.example", [], Buffer.alloc(n))), null, `tail ${n}`);
     for (const n of [1, 4]) assert.equal(clientHelloName(hello("a.example", [], Buffer.alloc(0), Buffer.alloc(n))), null, `after ${n}`);
     assert.equal(clientHelloName(hello("a.example", [[0x000a, Buffer.from([0, 2, 0, 0x1d])]])), "a.example");
+    // Codex PR362-r2: an extension type that repeats is malformed, whatever the type.
+    const groups = [0x000a, Buffer.from([0, 2, 0, 0x1d])];
+    assert.equal(clientHelloName(hello("a.example", [groups, groups])), null, "a repeated supported_groups");
     // Codex PR362-r1: the vectors before the extensions are checked for shape, not only skipped by length.
     const none = Buffer.alloc(0);
     assert.equal(clientHelloName(hello("a.example", [], none, none, Buffer.alloc(0))), null, "an empty cipher-suite list");
@@ -127,6 +130,8 @@ test("AT5: CONNECT tunnels only to a listed host on 443 with the run's token", a
       ["listed.example:443", { "Proxy-Authorization": auth(TOKEN + "x") }, 407],
       ["listed.example:443", { "Proxy-Authorization": `Basic ${Buffer.from(`user:${TOKEN}`).toString("base64")}` }, 407],
       ["listed.example:443", { "Proxy-Authorization": `Bearer ${TOKEN}` }, 407],
+      // Codex PR362-r2 (low): only the canonical base64 spelling of the credential (padding included) is accepted.
+      ["listed.example:443", { "Proxy-Authorization": auth(TOKEN).replace(/=+$/, "") }, 407],
     ]) {
       const r = await connect(port, target, headers);
       assert.equal(r.status, status, `${target} ${JSON.stringify(headers)}`);
@@ -170,12 +175,19 @@ test("AT5: CONNECT tunnels only to a listed host on 443 with the run's token", a
 test("b1 settings (pre-review, not AT6): the proxy's settings are checked before it listens, and the key comes from its file", () => {
   const env = { DEVOS_RUN_ID: RUN, DEVOS_PROXY_TOKEN: TOKEN, DEVOS_EGRESS_HOSTS: "registry.npmjs.org,api.example" };
   const cfg = proxyConfig(env, () => `${KEY}\n`);
+  assert.deepEqual(proxyConfig({ ...env, DEVOS_EGRESS_HOSTS: "" }, () => KEY).hosts, [], "an empty variable is an empty list");
   assert.deepEqual(cfg, { runId: RUN, token: TOKEN, hosts: ["registry.npmjs.org", "api.example"], modelKey: KEY });
   for (const [e, read, reason] of [
     [{ ...env, DEVOS_RUN_ID: "x" }, () => KEY, "run id"],
     [{ ...env, DEVOS_PROXY_TOKEN: "short" }, () => KEY, "token"],
     [{ ...env, DEVOS_EGRESS_HOSTS: "Evil.example" }, () => KEY, "hosts"],
     [{ ...env, DEVOS_EGRESS_HOSTS: "10.0.0.1:443" }, () => KEY, "hosts"],
+    // Codex PR362-r2 (low): an empty entry, a malformed name or an IP literal fails before anything listens.
+    [{ ...env, DEVOS_EGRESS_HOSTS: "bad..example" }, () => KEY, "hosts"],
+    [{ ...env, DEVOS_EGRESS_HOSTS: "a.example,,b.example" }, () => KEY, "hosts"],
+    [{ ...env, DEVOS_EGRESS_HOSTS: "a.example," }, () => KEY, "hosts"],
+    [{ ...env, DEVOS_EGRESS_HOSTS: "10.0.0.1" }, () => KEY, "hosts"],
+    [{ ...env, DEVOS_EGRESS_HOSTS: "-a.example" }, () => KEY, "hosts"],
     [env, () => { throw new Error("EACCES"); }, "key file unreadable"],
     [env, () => "", "key file content"],
     [env, () => "sk ant", "key file content"],
@@ -223,6 +235,16 @@ test("AT7 (CONNECT): every tunnel has a connect and an idle timeout, and nothing
     await once(r3.socket, "close");
     assert.ok(Date.now() - t < 3000, "an idle tunnel is closed");
     assert.equal(silent.count, 1, "no retry after an idle timeout");
+    // Codex PR362-r2: a tunnel that goes idle before any ClientHello still gets exactly one decision line.
+    assert.deepEqual(p3.logs.map((l) => `${l.decision} ${l.reason}`), ["deny sni"]);
+    // So does one whose client leaves before sending a complete ClientHello.
+    const r4 = await connect(port3, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(r4.status, 200);
+    r4.socket.write(hello("listed.example").subarray(0, 20));
+    await new Promise((r) => setTimeout(r, 50));
+    r4.socket.destroy();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(p3.logs.map((l) => `${l.decision} ${l.reason}`), ["deny sni", "deny sni"]);
   } finally {
     for (const s of [s1, s2, s3, silent]) s.close();
   }
