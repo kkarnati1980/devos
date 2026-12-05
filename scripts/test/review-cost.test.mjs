@@ -26,7 +26,7 @@ function run(confText, { conf = true } = {}) {
   const r = execFileSync("bash", ["-c", 'source "$1"; SCHEMA=/x/schema.json; review_settings "$2"; run_codex "the prompt" "$3/out.json" "$3/codex.log"; echo "effort=$REVIEW_EFFORT model=${REVIEW_MODEL:-default}"', "x", SCRIPT, cf, d],
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, CODEX_ARGS: argsFile } });
   const args = fs.readFileSync(argsFile, "utf8").split("\n--ARG--\n").slice(0, -1);
-  return { out: r.trim(), args, d };
+  return { out: r.trim(), args, d, log: fs.readFileSync(path.join(d, "codex.log"), "utf8") };
 }
 // Same, but captures stderr (the warnings).
 function settings(confText) {
@@ -37,10 +37,11 @@ function settings(confText) {
 
 test("AT14: the configured effort (and a model override) is passed to codex exec; the rest of the call is unchanged", () => {
   for (const e of ["low", "medium", "high"]) {
-    const { out, args } = run(`# review settings\nCODEX_REASONING_EFFORT=${e}\n`);
+    const { out, args, log } = run(`# review settings\nCODEX_REASONING_EFFORT=${e}\n`);
     assert.equal(out, `effort=${e} model=default`);
     assert.deepEqual(args, ["exec", "--sandbox", "read-only", "-c", `model_reasoning_effort="${e}"`, "--output-schema", "/x/schema.json", "--output-last-message", args[8], "the prompt"]);
     assert.match(args[8], /out\.json$/);
+    assert.equal(log, "tokens used: 1,234\n"); // Codex's own output goes to the log codex_tokens reads
   }
   // No file, an empty file, or a file without the key: medium, and no model flag.
   for (const r of [run("", { conf: false }), run(""), run("OTHER=1\n")]) {
