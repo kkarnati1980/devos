@@ -200,7 +200,7 @@ try:
     with open(sys.argv[1], encoding="utf-8", errors="replace") as fh: t = fh.read()
 except OSError:
     print("unknown"); sys.exit(0)
-lines = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", t).splitlines()
+lines = [l[:-1] if l.endswith("\r") else l for l in re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", t).split("\n")]  # \n only, as Codex writes
 idx = [i for i, l in enumerate(lines) if re.match(r"(?i)(?:\[[^\]]*\][ \t]*)?tokens used\b", l)]
 if not idx:
     print("unknown"); sys.exit(0)
