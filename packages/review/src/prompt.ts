@@ -107,7 +107,10 @@ export function reviewGuidelinesSection(rulesMd: string): string {
   // NBSP, other case, level 1) but is not the exact heading line is refused, so the file never shows two such sections.
   for (let i = 0; i < bare.length; i++) {
     const l = bare[i] as string;
-    if (heading[i] && l !== HEADING && l.length < 200 && l.replace(/^#{1,2}/, "").replace(/\s#+\s*$/, "").replace(/\s+/g, " ").trim().toLowerCase() === "review guidelines") {
+    if (!heading[i] || l === HEADING) continue;
+    let n = l.length; // trailing blanks and `#`s dropped by a backward loop first (linear), then the 200-character cap
+    while (n > 0 && /[\s#]/.test(l[n - 1] as string)) n -= 1;
+    if (n < 200 && l.slice(0, n).replace(/^#{1,2}/, "").replace(/\s+/g, " ").trim().toLowerCase() === "review guidelines") {
       throw new ReviewError("bad_input", "rules.md has a heading titled like the Review guidelines section that is not the exact heading");
     }
   }

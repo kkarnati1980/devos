@@ -186,7 +186,7 @@ test("AT5: the prompt carries the contract, the floor and exactly the selected i
   // Codex PR349-r1: a CRLF file gives the same section (original bytes kept); a triple-backtick inline code span is not a fence.
   assert.equal(reviewGuidelinesSection("# R\r\n## Review guidelines\r\n- a\r\n```\r\n## in fence\r\n```\r\n- b\r\n## Next\r\nB\r\n"), "## Review guidelines\r\n- a\r\n```\r\n## in fence\r\n```\r\n- b");
   // Pre-review: a second heading a renderer would title "Review guidelines" is refused, before or after the exact one.
-  for (const v of ["## Review guidelines ##", "## Review guidelines ", "## Review\u00A0guidelines", "## review guidelines", "# Review guidelines"]) {
+  for (const v of ["## Review guidelines ##", "## Review guidelines ", "## Review\u00A0guidelines", "## review guidelines", "# Review guidelines", "## Review guidelines" + " ".repeat(190) + "##", "## Review guidelines" + " ".repeat(5000)]) {
     assert.equal(code(() => reviewGuidelinesSection(`## Review guidelines\n- a\n${v}\n- b`)), "bad_input", v);
     assert.equal(code(() => reviewGuidelinesSection(`${v}\n- b\n## Review guidelines\n- a`)), "bad_input", v);
   }
