@@ -194,10 +194,11 @@ type HeadRow = { row: Evidence | null; names: { commitSha: string | null; testId
  * Design notes "One read per input value" and "Only head rows count" (Codex PR343-r3): the caller's list is walked once
  * by index, each element read from its own data descriptor, and each row read once into one own-data snapshot that both
  * the parser and the naming check use. A row that names another commit is dropped right there and counts towards no
- * limit; only rows that name the head are kept, at most MAX_HEAD_ROWS. A hole, an accessor element or a Proxy list is
+ * limit; each row that names the head is handed to `visit` and never kept (Codex PR351-r1), at most MAX_HEAD_ROWS of
+ * them. A hole, an accessor element or a Proxy list is
  * `bad_input`, as before.
  */
-function headRows(head: string, evidence: unknown): HeadRow[] {
+function headRows(head: string, evidence: unknown, visit: (r: HeadRow) => void): void {
   const bad = (why: string): never => { throw new TesterError("bad_input", why); };
   let len: unknown;
   try {
@@ -208,7 +209,7 @@ function headRows(head: string, evidence: unknown): HeadRow[] {
     return bad("evidence is not a list");
   }
   if (typeof len !== "number" || !Number.isInteger(len) || len < 0 || len > MAX_ARRAY_LENGTH) return bad("evidence is not a list");
-  const out: HeadRow[] = [];
+  let count = 0; // Codex PR351-r1: head rows are counted and handed to `visit` one at a time, never kept
   // Pre-review: a name is lower-cased only within MAX_NAME characters. A longer name cannot be read without copying it
   // (it might be a head or test id padded with blanks), so its row is refused as malformed (`bad_input`), never dropped:
   // dropping could hide a failing row, and copying it per row could exhaust memory.
@@ -253,11 +254,11 @@ function headRows(head: string, evidence: unknown): HeadRow[] {
     // in upper case still names it.
     const names = { commitSha: low(own.commitSha), testId: low(own.testId) };
     if (names.commitSha !== head) continue; // another commit: not evidence for this head (decision 5), never counted
-    if (out.length >= MAX_HEAD_ROWS) bad("more evidence rows on the head than any plan needs");
+    if (count >= MAX_HEAD_ROWS) bad("more evidence rows on the head than any plan needs");
+    count += 1;
     const row = parseSnapshot(own);
-    out.push({ row, names: row === null ? names : null });
+    visit({ row, names: row === null ? names : null });
   }
-  return out;
 }
 
 export type ModuleStatus =
@@ -280,28 +281,24 @@ export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Ev
   // Codex PR343-r7: the whole plan is one testPlan could return, so its test ids are unique ignoring case (decision 2);
   // otherwise one evidence row could satisfy two entries.
   if (new Set(entries.map((e) => (e as PlanEntry).id.toLowerCase())).size !== entries.length) throw new TesterError("bad_input", "plan repeats a test id");
-  const parsed = headRows(head, evidence);
-  if (entries.length === 0) return { status: "blocked", reason: "no-tests", failing: [], missing: [] };
   const failing: string[] = [];
   const missing: string[] = [];
-  // Codex PR343-r1: each row is keyed and named once, before the per-entry loop (one pass over the rows, not one per
-  // entry), so a plan at its limits costs one key per row.
-  // Design note "Rows are compared against the plan, never collected" (Codex PR343-r10): the plan's keys are built
-  // first (at most 500), and a passing row is keyed only when its test id names a plan entry; its key is then looked up
-  // and dropped at once. Nothing kept grows with the rows: only plan ids and plan keys are stored, so passing rows for
-  // other commands, however many and however large within the row limits, cost no retained memory (decision 5a, AT3).
+  // Design note "Rows are compared against the plan, never collected" (Codex PR343-r10, PR351-r1): the plan's keys and
+  // ids are built first (at most 500 each); then each head row is compared the moment it is read and dropped. A row for
+  // no plan id has no effect; a passing row for a plan id is keyed, looked up and dropped at once. Nothing kept grows
+  // with the rows: only plan ids, plan keys and the ids that failed (decision 5a, AT3).
   const planKeys = new Set<string>();
   const planIds = new Set<string>();
   for (const p of entries as PlanEntry[]) { planKeys.add(entryKey(p)); planIds.add(p.id.trim().toLowerCase()); }
   const brokenIds = new Set<string>();
   const failedIds = new Set<string>();
   const matchedKeys = new Set<string>();
-  for (const { row, names } of parsed) {
+  headRows(head, evidence, ({ row, names }) => {
     if (row === null) {
       if (names !== null && names.commitSha === head && names.testId !== null && planIds.has(names.testId)) brokenIds.add(names.testId);
     } else if (row.commitSha === head) {
       const id = row.testId.trim().toLowerCase();
-      if (!planIds.has(id)) continue; // a row for no plan entry has no effect (decision 5a)
+      if (!planIds.has(id)) return; // a row for no plan entry has no effect (decision 5a)
       // Decision 6 wins over 5a for failures: any failing row on the head for this test id blocks, whatever entry it
       // declares; only passing rows must match the whole declared entry (5a) to count.
       if (!(row.passed === true && row.exitCode === 0)) failedIds.add(id);
@@ -310,7 +307,8 @@ export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Ev
         if (planKeys.has(k)) matchedKeys.add(k);
       }
     }
-  }
+  });
+  if (entries.length === 0) return { status: "blocked", reason: "no-tests", failing: [], missing: [] };
   for (const p of entries as PlanEntry[]) {
     const id = p.id.trim().toLowerCase();
     if (brokenIds.has(id) || failedIds.has(id)) failing.push(p.id);
