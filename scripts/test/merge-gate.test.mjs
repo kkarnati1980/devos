@@ -20,6 +20,7 @@ function fakeGitHub(over = {}) {
     checkRuns: [
       { name: "build", status: "completed", conclusion: "success" },
       { name: "floor-guard", status: "completed", conclusion: "success" },
+      { name: "ci-gate", status: "completed", conclusion: "success" },
       { name: "e2e", status: "completed", conclusion: "skipped" },
     ],
     statuses: [{ context: "codex-review", state: "success", description: "Codex PASS (PR7-r2)", creator: WATCHER, updated_at: "2026-11-12T10:00:00Z" }],
@@ -182,9 +183,21 @@ test("AT5b a merge PUT that fails in flight is read back: merged → exit 0; not
   assert.match(out.join("\n"), /not merged/);
 });
 
+test("AT10 GI-3b: every check the main ruleset requires is also enforced by the Release script", () => {
+  const listed = DEFAULT_CONFIG.rulesetRequiredChecks;
+  assert.ok(Array.isArray(listed), "required-checks.json records the ruleset's required checks");
+  assert.ok(listed.includes("codex-review"), "codex-review is the ruleset's first required check (ruleset 28391256)");
+  assert.equal(new Set(listed).size, listed.length, "no duplicates");
+  for (const name of listed) {
+    assert.ok(name === DEFAULT_CONFIG.codexContext || DEFAULT_CONFIG.requiredCheckRuns.includes(name), `${name} is required by the ruleset but not enforced by merge.mjs`);
+  }
+});
+
 test("AT6 a required check run (e.g. the CI aggregator or floor guard once listed) must report success", async () => {
   const config = { ...DEFAULT_CONFIG, requiredCheckRuns: ["floor-guard"] };
-  assert.deepEqual(DEFAULT_CONFIG.requiredCheckRuns, ["floor-guard"], "GI-1b: the floor guard is a required check");
+  assert.deepEqual(DEFAULT_CONFIG.requiredCheckRuns, ["floor-guard", "ci-gate"], "GI-1b: the floor guard is a required check; GI-3b: so is the ci-gate aggregator (ruleset 28391256)");
+  const noGate = fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "success" }] });
+  assert.equal((await run(noGate)).code, 1, "GI-3b: a head without a ci-gate check run is refused under the default config");
   let f = fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }] });
   assert.equal((await run(f, { config })).code, 1, "missing required check");
   f = fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "skipped" }] });
@@ -219,6 +232,7 @@ test("AT8 --dry-run never merges; paginated check runs beyond page 1 are judged"
   assert.equal(merges(f).length, 0);
   const many = Array.from({ length: 150 }, (_, i) => ({ name: `job${i}`, status: "completed", conclusion: "success" }));
   many[0] = { name: "floor-guard", status: "completed", conclusion: "success" };
+  many[1] = { name: "ci-gate", status: "completed", conclusion: "success" };
   const ok = fakeGitHub({ checkRuns: many.slice() });
   assert.equal((await run(ok, { dryRun: true })).code, 0, "150 green runs over two pages pass");
   many[140] = { name: "job140", status: "completed", conclusion: "failure" };

@@ -38,6 +38,7 @@ Every merge into `main` goes through one function that refuses unless the stored
 | AT7 | A closed, draft, wrong-base or fork-headed PR, or another status that is failure, error or pending, refuses |
 | AT8 | `--dry-run` never merges; a failure among check runs on page 2 is seen |
 | AT9 | Bad arguments (including a `--repo` segment of dots), a network failure or persistent 5xx exit 2 with no merge; two 5xx on GET are retried; every call carries a timeout; the token never appears in output |
+| AT10 | (GI-3b) `rulesetRequiredChecks` in `required-checks.json` lists `codex-review`, has no duplicates, and every name in it is enforced by the script (it is `codexContext` or is in `requiredCheckRuns`) |
 
 ## Pass rule
 `node --test scripts/test/merge-gate.test.mjs` exits 0 with 12 tests passing, and the diff touches only the owned files above.
@@ -45,8 +46,22 @@ Every merge into `main` goes through one function that refuses unless the stored
 ## Green (DEVOS-143)
 - **GC5** is AT5 (script side).
 - **GC4** (direct merge refused, direct push rejected) is completed by GI-3b's ruleset; evidence goes on DEVOS-140.
+  - *Added 2 Dec 2026 (runner-b):* the ruleset delivers it in two tasks. **GI-3b** (DEVOS-145): direct and force pushes are rejected, and a direct merge without a `codex-review` success and a GitHub Actions `ci-gate` success is refused (ruleset 28391256). **GI-3c** (DEVOS-276): a direct merge whose `codex-review` success was not posted by the review watcher is refused (acceptance test GC4b). Evidence for both goes on DEVOS-140.
 
 ## DEVOS-148: backoff between GET retries (runner-b, 13 Nov 2026, ADR-0013)
 - Codex PR67-r2 (low): `githubClient` retried a failed GET at once, so a short GitHub blip used up every retry together. Now each retry waits `backoffMs(i)`: base 500 ms doubling per attempt, capped at 4 s, with "equal jitter" (a random point in the upper half), so retries from two runners do not line up and the wait is never near zero. A random source outside [0, 1] or NaN is clamped. **Runner decision:** equal rather than full jitter, because a full-jitter wait of ~0 ms is the immediate retry this issue removes.
 - The sleep and the random source are injectable (`githubClient({ sleep, random })`, `main(argv, { sleep })`); tests never wait for real.
 - **Tests** (`scripts/test/merge-gate.test.mjs`): two 502s then success → two waits, in [250, 500] and [500, 1000] ms; no failures → no wait; a GET network error → retried after one wait; the merge PUT failing in flight → no wait and no retry (read back); exact schedule at jitter 0 and 1, the cap, and clamping of bad random values. AT9 passes the fake sleep.
+
+## GI-3b: the `main` ruleset recorded (DEVOS-145, runner-b, 2 Dec 2026, ADR-0013)
+- **Applied by KK** in the GitHub UI on 30 Nov 2026, 18:09 IST: ruleset `main-protect` (id 28391256). He holds admin, so the H3 token was not needed. GC4 verified the same day (evidence on DEVOS-140 and in ADR-0015).
+- **`rulesetRequiredChecks`** (new field in `required-checks.json`) mirrors the ruleset's `required_status_checks` list. It starts as `["codex-review"]`. **Runner decision:** a separate field rather than adding `codex-review` to `requiredCheckRuns`, because `codex-review` is a commit status, not a check run; listing it in `requiredCheckRuns` would make step 2 look for a check run that never exists and refuse every merge. The script already enforces it through `codexContext` (step 3).
+- **AT10** keeps the two in step: a check the ruleset requires but the script does not enforce fails the test. When KK adds the next check (the `ci-gate` aggregator, then `floor-guard`) to the ruleset, the same PR that records it here adds it to `rulesetRequiredChecks` and, if not already there, to `requiredCheckRuns`.
+- **`ci-gate` added** (KK, 2 Dec 2026, 19:15 IST, pinned to GitHub Actions, id 15368): `rulesetRequiredChecks` = `["codex-review", "ci-gate"]`, and `requiredCheckRuns` = `["floor-guard", "ci-gate"]`. The test fixtures' default CI now includes a green `ci-gate`, and AT6 also checks that a head without one is refused under the default config.
+- Pass rule for this section: `node --test scripts/test/merge-gate.test.mjs` exits 0 with AT10 passing.
+
+## GI-3c: the watcher's identity enforced by GitHub (DEVOS-276, split by runner-b on 2 Dec 2026, ADR-0013)
+- **Why it is split out:** Codex PR299-r1 and r2 (high) found that the ruleset accepts a `codex-review` success from any source. GitHub can pin a required status only to a GitHub App, and the watcher posts with a user token, so no ruleset edit and no file in this module can close it. The fix needs either a GitHub App identity for the watcher (KK creates the App, and the server changes) or a verifier whose required check a PR branch cannot forge. Both are a second concern with a design of their own, so they get their own task and PR (size rule: one concern per PR). **Runner decision**, recorded with this reason.
+- **Acceptance test GC4b (kept, moved here, not weakened):** a PR whose head has green CI and a `codex-review` success posted by any account other than `codexCreator`, or with a PASS label naming another PR, cannot be merged through GitHub. Proof: a probe PR in the real repo, the refused merge recorded in ADR-0015, and evidence on DEVOS-140.
+- Also in GI-3c: `floor-guard` as a ruleset check of its own. It is already enforced through `ci-gate` (the aggregator fails on an undisposed floor-guard failure).
+- Until GI-3c lands, the Release script (AT2) remains the only control on the watcher's identity, as ADR-0015 item 6 already states.
