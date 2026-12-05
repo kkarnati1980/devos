@@ -30,7 +30,7 @@ const PROXY_IMAGE_ENV = Object.freeze(["DEVOS_RUN_ID", "DEVOS_PROXY_TOKEN", "DEV
 export const PROXY_ENV = Object.freeze([...PROXY_IMAGE_ENV, ...DOCKER_PROXY_NAMES] as const);
 const FIXED_PATH = "/usr/local/bin:/usr/bin:/bin";
 /** The proxy's resource limits (small and fixed: it only relays). */
-const PROXY_LIMITS = { memoryMb: 256, cpus: "0.5", pids: 128 };
+const PROXY_LIMITS = { memoryMb: 512, cpus: "0.5", pids: 128 }; // Pre-review PR360 r3: twice the measured peak at the body limits
 
 /**
  * Codex PR279-r2 (decisions 6 and 7): image config a run accepts. Docker merges an image's `ENV` into the container

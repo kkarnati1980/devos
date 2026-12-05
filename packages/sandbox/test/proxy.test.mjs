@@ -3,11 +3,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
+import { fork } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { once } from "node:events";
 import { connectServer, modelServer, resolveModelHost, modelBodyRefusal, proxyConfig, clientHelloName } from "../dist/index.js";
 
 /** A minimal TLS ClientHello record naming `sni` (or none), enough for the proxy's server_name check. */
-function hello(sni, extra = []) {
+function hello(sni, extra = [], tail = Buffer.alloc(0), after = Buffer.alloc(0)) {
   const exts = [];
   if (sni !== null) {
     const n = Buffer.from(sni, "latin1");
@@ -16,8 +18,8 @@ function hello(sni, extra = []) {
     exts.push(Buffer.concat([Buffer.from([0, 0, body.length >> 8, body.length & 255]), body]));
   }
   for (const [type, data] of extra) exts.push(Buffer.concat([Buffer.from([type >> 8, type & 255, data.length >> 8, data.length & 255]), data]));
-  const ext = Buffer.concat(exts);
-  const ch = Buffer.concat([Buffer.from([3, 3]), Buffer.alloc(32), Buffer.from([0]), Buffer.from([0, 2, 0x13, 0x01]), Buffer.from([1, 0]), Buffer.from([ext.length >> 8, ext.length & 255]), ext]);
+  const ext = Buffer.concat([...exts, tail]);
+  const ch = Buffer.concat([Buffer.from([3, 3]), Buffer.alloc(32), Buffer.from([0]), Buffer.from([0, 2, 0x13, 0x01]), Buffer.from([1, 0]), Buffer.from([ext.length >> 8, ext.length & 255]), ext, after]);
   const hs = Buffer.concat([Buffer.from([1, 0, ch.length >> 8, ch.length & 255]), ch]);
   return Buffer.concat([Buffer.from([0x16, 3, 1, hs.length >> 8, hs.length & 255]), hs]);
 }
@@ -100,6 +102,11 @@ test("AT5: CONNECT tunnels only to a listed host on 443 with the run's token", a
     }
     assert.equal(clientHelloName(hello("a.example")), "a.example");
     assert.equal(clientHelloName(hello("a.example").subarray(0, 20)), "more");
+    // Codex PR360-r2: an extension block that stops short of the handshake's end, or leaves 1-3 bytes that cannot form an
+    // extension header, is malformed and refused even when it names the listed host.
+    for (const n of [1, 2, 3]) assert.equal(clientHelloName(hello("a.example", [], Buffer.alloc(n))), null, `tail ${n}`);
+    for (const n of [1, 4]) assert.equal(clientHelloName(hello("a.example", [], Buffer.alloc(0), Buffer.alloc(n))), null, `after ${n}`);
+    assert.equal(clientHelloName(hello("a.example", [[0x000a, Buffer.from([0, 2, 0, 0x1d])]])), "a.example");
     assert.ok(p.logs.some((l) => l.reason === "sni"));
     assert.ok(dialled.length === 5 && dialled.every(([a, pt]) => a === PUBLIC && pt === 443), "the checked address is dialled, not the name");
     for (const [target, headers, status] of [
@@ -201,13 +208,37 @@ test("AT6: the model route forwards only the two message paths, strips the sandb
     // A body over the model API's limit is refused with 413 before anything is forwarded (Codex PR360-r1: a real 413).
     const seenBefore = fake.seen.length;
     const status413 = await new Promise((resolve, reject) => {
-      const rq = http.request({ host: "127.0.0.1", port, method: "POST", path: `/anthropic/${TOKEN}/v1/messages`, headers: { "content-length": String(33 * 2 ** 20) } });
+      const rq = http.request({ host: "127.0.0.1", port, method: "POST", path: `/anthropic/${TOKEN}/v1/messages`, headers: { "content-length": String(8 * 2 ** 20 + 1) } });
       rq.on("response", (r) => { r.resume(); resolve(r.statusCode); });
       rq.on("error", reject);
       rq.flushHeaders();
     });
     assert.equal(status413, 413);
     assert.equal(fake.seen.length, seenBefore);
+    // Codex PR360-r2: a chunked body sent in thousands of tiny pieces (and growing past the first buffer) arrives whole,
+    // and a chunked body over the limit is refused with 413 and never forwarded.
+    const big = { model: "m", pad: "x".repeat(200_000) };
+    const bigText = JSON.stringify(big);
+    const statusChunked = await new Promise((resolve, reject) => {
+      const rq = http.request({ host: "127.0.0.1", port, method: "POST", path: `/anthropic/${TOKEN}/v1/messages`, headers: { "transfer-encoding": "chunked" } });
+      rq.on("response", (r) => { r.resume(); resolve(r.statusCode); });
+      rq.on("error", reject);
+      for (let i = 0; i < bigText.length; i += 37) rq.write(bigText.slice(i, i + 37));
+      rq.end();
+    });
+    assert.equal(statusChunked, 200);
+    assert.equal(fake.seen.at(-1).body, bigText);
+    const seenChunked = fake.seen.length;
+    const statusOver = await new Promise((resolve, reject) => {
+      const rq = http.request({ host: "127.0.0.1", port, method: "POST", path: `/anthropic/${TOKEN}/v1/messages`, headers: { "transfer-encoding": "chunked" } });
+      rq.on("response", (r) => { r.resume(); resolve(r.statusCode); });
+      rq.on("error", reject);
+      const piece = Buffer.alloc(2 ** 20, 0x20);
+      for (let i = 0; i < 8; i++) rq.write(piece);
+      rq.end(Buffer.from(" "));
+    });
+    assert.equal(statusOver, 413);
+    assert.equal(fake.seen.length, seenChunked);
   } finally {
     srv.close();
     fake.server.close();
@@ -270,7 +301,7 @@ test("AT6 (Goal 1): the model route cannot make the API fetch or read files for 
     // Codex PR360-r1: depth and value count are bounded on the text before the parse.
     assert.equal(modelBodyRefusal('{"a":' + "[".repeat(100_000) + "]".repeat(100_000) + "}"), "body");
     assert.equal(modelBodyRefusal('{"a":' + "[".repeat(60) + "]".repeat(60) + "}"), null);
-    assert.equal(modelBodyRefusal("[" + "0,".repeat(1_000_001) + "0]"), "body");
+    assert.equal(modelBodyRefusal("[" + "0,".repeat(200_001) + "0]"), "body");
     assert.equal(modelBodyRefusal(JSON.stringify({ s: "[[[[,,,,".repeat(1000) })), null, "brackets inside strings do not count");
   } finally {
     srv.close();
@@ -347,5 +378,50 @@ test("AT7: every upstream call has a connect and an idle timeout, and nothing is
     assert.ok(p4.logs.some((l) => l.reason === "idle-timeout"));
   } finally {
     for (const s of [s1, s2, s3, s4, silent, stall.server]) s.close();
+  }
+});
+
+test("AT6 (Codex PR360-r2): repeated bodies at the size and value limits keep the proxy under half its 512 MB", async () => {
+  const LIMIT = 8 * 2 ** 20;
+  // The proxy image's own Node flags (its ENTRYPOINT), so the test measures what the container runs.
+  const entry = JSON.parse(readFileSync(new URL("../proxy.Dockerfile", import.meta.url), "utf8").match(/^ENTRYPOINT (\[.*\])$/m)[1]);
+  const execArgv = entry.slice(1, -1);
+  assert.ok(execArgv.includes("--max-old-space-size=96"), JSON.stringify(entry));
+  const child = fork(new URL("./mem-harness.mjs", import.meta.url), { execArgv });
+  try {
+    const [{ port }] = await once(child, "message");
+    const send = (buf) => new Promise((resolve, reject) => {
+      const rq = http.request({ host: "127.0.0.1", port, method: "POST", path: `/anthropic/${"A".repeat(43)}/v1/messages`, headers: { "content-length": buf.length } });
+      rq.on("response", (r) => { r.resume(); r.on("end", () => resolve(r.statusCode)); });
+      rq.on("error", reject);
+      rq.end(buf);
+    });
+    const textBody = (fill) => {
+      const head = '{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"';
+      const tail = '"}]}]}';
+      return Buffer.concat([Buffer.from(head), fill(LIMIT - head.length - tail.length), Buffer.from(tail)]);
+    };
+    // One plain ASCII text block at the limit (a pasted document or an image).
+    const ascii = textBody((n) => Buffer.alloc(n, 0x61));
+    // The same with one three-byte character, so every string is two bytes per character in memory.
+    const mixed = textBody((n) => Buffer.concat([Buffer.from("\u4e00"), Buffer.alloc(n - 3, 0x61)]));
+    // Nearly the value limit, filled to the size limit with a three-byte character.
+    const head = '{"model":"m","messages":[' + '"\u4e00",'.repeat(199_000) + '"';
+    const room = LIMIT - Buffer.byteLength(head) - 3;
+    const many = Buffer.from(head + "\u4e00".repeat(Math.floor(room / 3)) + '"]}', "utf8");
+    // Invalid UTF-8 inside a string is refused, never decoded into replacement characters and forwarded larger.
+    const invalid = textBody((n) => Buffer.alloc(n, 0xff));
+    for (const b of [ascii, mixed, many, invalid]) assert.ok(b.length <= LIMIT, String(b.length));
+    for (let i = 0; i < 4; i++) {
+      for (const b of [ascii, mixed, many]) assert.equal(await send(b), 200);
+      assert.equal(await send(invalid), 403);
+    }
+    child.send("hwm");
+    const [{ hwmMb, maxSeen }] = await once(child, "message");
+    assert.ok(hwmMb > 0, "peak memory is readable");
+    assert.ok(maxSeen <= LIMIT, `the largest body forwarded was ${maxSeen} bytes`);
+    assert.ok(hwmMb < 256, `peak resident memory ${hwmMb.toFixed(0)} MB is not under half the proxy's 512 MB`);
+  } finally {
+    child.kill();
   }
 });

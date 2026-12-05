@@ -5,6 +5,7 @@
 //   to https://api.anthropic.com with an allow-listed set of the sandbox's headers and the key from the proxy's file.
 // Timeouts: 10 s to connect (lookup included), 30 s idle. Nothing is retried. Each decision is logged as
 // `{runId, host, port, decision, reason}`: never a header, a token, a key or a body.
+import { isUtf8 } from "node:buffer";
 import { timingSafeEqual } from "node:crypto";
 import dns from "node:dns";
 import http from "node:http";
@@ -14,8 +15,8 @@ import { canonicalHost, egressDecision, isBlockedAddress } from "./egress.js";
 
 export const CONNECT_TIMEOUT_MS = 10_000;
 export const IDLE_TIMEOUT_MS = 30_000;
-/** The model API's request size limit; a larger body is refused with 413, never forwarded. */
-export const MAX_MODEL_BODY = 32 * 2 ** 20;
+/** The model body limit (a quarter of the API's 32 MB, so repeated bodies stay under half the proxy's 512 MB); larger is 413. */
+export const MAX_MODEL_BODY = 8 * 2 ** 20;
 export const MODEL_HOST = "api.anthropic.com";
 const MODEL_PATHS = new Set(["/v1/messages", "/v1/messages/count_tokens"]);
 /** The Agent SDK calls `/v1/messages?beta=true`; that is the only query string forwarded. */
@@ -99,7 +100,8 @@ export function clientHelloName(b: Buffer): string | null | "more" {
   if (!need(2)) return null;
   const extEnd = i + 2 + r.readUInt16BE(i);
   i += 2;
-  if (extEnd > 4 + hsLen) return null;
+  // Codex PR360-r2: the extension block ends exactly where the declared handshake ends.
+  if (extEnd !== 4 + hsLen) return null;
   let name: string | null = null;
   while (i + 4 <= extEnd) {
     const type = r.readUInt16BE(i);
@@ -117,6 +119,8 @@ export function clientHelloName(b: Buffer): string | null | "more" {
     }
     i = start + len;
   }
+  // Codex PR360-r2: every extension byte is consumed; one to three leftover bytes cannot form an extension header.
+  if (i !== extEnd) return null;
   return name;
 }
 
@@ -250,7 +254,7 @@ function defaultModelRequest(lookupAll: (host: string) => Promise<string[]>, con
  */
 const CLIENT_TOOL_TYPE = /^(?:custom|bash_[0-9]+|text_editor_[0-9a-z_]+|computer_[0-9]+|memory_[0-9]+)$/;
 /** Codex PR360-r1: at most this many JSON values and this nesting depth, checked on the text before it is parsed. */
-export const MAX_BODY_VALUES = 1_000_000;
+export const MAX_BODY_VALUES = 200_000;
 export const MAX_BODY_DEPTH = 64;
 function bodyShapeOk(t: string): boolean {
   let values = 0;
@@ -271,17 +275,27 @@ function bodyShapeOk(t: string): boolean {
   }
   return true;
 }
-export function modelBodyRefusal(body: string): string | null {
-  // Codex PR360-r1: the value count and depth are bounded on the text, so the parsed graph (and re-serialising it) stays
-  // small and can never overflow the stack.
-  if (!bodyShapeOk(body)) return "body";
+/**
+ * Codex PR360-r1: the value count and depth are bounded on the text, so the parsed graph (and re-serialising it) stays
+ * small and can never overflow the stack. Pre-review (r3): the body is parsed once; the listener keeps only the parsed
+ * value, so an 8 MiB body never exists as several full copies at once (design note "The body has one buffer").
+ */
+export function parseModelBody(body: string): { value: Record<string, unknown> } | { refusal: string } {
+  if (!bodyShapeOk(body)) return { refusal: "body" };
   let v: unknown;
   try {
     v = JSON.parse(body);
   } catch {
-    return "body";
+    return { refusal: "body" };
   }
-  if (typeof v !== "object" || v === null || Array.isArray(v)) return "body";
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return { refusal: "body" };
+  return { value: v as Record<string, unknown> };
+}
+export function modelBodyRefusal(body: string): string | null {
+  const p = parseModelBody(body);
+  return "refusal" in p ? p.refusal : valueRefusal(p.value);
+}
+function valueRefusal(v: Record<string, unknown>): string | null {
   const top = v as Record<string, unknown>;
   if ("mcp_servers" in top || "container" in top) return "server-side";
   if ("tools" in top) {
@@ -317,8 +331,32 @@ function betaHeader(v: string): string | null {
   const kept = v.split(",").map((x) => x.trim()).filter((x) => x !== "" && !REFUSED_BETAS.test(x));
   return kept.length > 0 ? kept.join(",") : null;
 }
-/** Model requests in flight per proxy; more is 429 (the proxy has 256 MB, and each body may be 32 MiB plus its copies). */
+/** Model requests in flight per proxy; more is 429 (the proxy has 512 MB, and each body may be 8 MiB plus its copies). */
 export const MAX_MODEL_INFLIGHT = 1;
+/** The model body buffer's first size when no Content-Length was declared (it doubles as needed). */
+const BODY_START = 64 * 1024;
+
+/**
+ * The checked body to send upstream, or a refusal reason. `release` drops the caller's raw buffer once the text exists;
+ * the text, then the parsed value, go out of scope as soon as the next stage exists.
+ */
+function checkedBody(raw: Buffer, release: () => void): Buffer | string {
+  // Pre-review (r3): only valid UTF-8 is read; a replacement character would make the text, and what is sent, larger.
+  if (!isUtf8(raw)) { release(); return "body"; }
+  let text = raw.toString("utf8");
+  release();
+  const parsed = parseModelBody(text);
+  text = "";
+  if ("refusal" in parsed) return parsed.refusal;
+  const refusal = valueRefusal(parsed.value);
+  if (refusal !== null) return refusal;
+  let out = JSON.stringify(parsed.value);
+  (parsed as { value: unknown }).value = null;
+  const b = Buffer.from(out, "utf8");
+  out = "";
+  // What is sent is never larger than the limit the sandbox's body was held to.
+  return b.length > MAX_MODEL_BODY ? "too-large" : b;
+}
 
 /** The model route listener (decision 5). */
 export function modelServer(o: ProxyOptions): http.Server {
@@ -351,7 +389,10 @@ export function modelServer(o: ProxyOptions): http.Server {
     let done = false;
     let up: http.ClientRequest | null = null;
     let connectTimer: NodeJS.Timeout | undefined;
-    const finish = (): void => { if (!done) { done = true; inflight -= 1; clearTimeout(connectTimer); } };
+    // Pre-review (r3): an upstream socket may be kept alive and reused, so its idle listener is removed when this
+    // request ends; a listener left behind would keep this request's body alive with it (measured: a leak per request).
+    let unhook = (): void => {};
+    const finish = (): void => { if (!done) { done = true; inflight -= 1; clearTimeout(connectTimer); unhook(); } };
     const fail = (status: number, reason: string): void => {
       if (done) return;
       finish();
@@ -360,33 +401,44 @@ export function modelServer(o: ProxyOptions): http.Server {
       else deny(status, reason);
     };
     res.on("close", () => { if (!done) { finish(); up?.destroy(); } });
-    // The body is read whole (at most 32 MiB) and inspected before anything is sent upstream; the sandbox's side is
+    // The body is read whole (at most 8 MiB) and inspected before anything is sent upstream; the sandbox's side is
     // idle-timed while it arrives (a listener on `res`, so Node does not just drop the socket).
-    res.setTimeout(idleMs, () => fail(408, "idle-timeout"));
-    const chunks: Buffer[] = [];
+    const onIdle = (): void => fail(408, "idle-timeout");
+    res.setTimeout(idleMs, onIdle);
+    // Codex PR360-r2, design note "The body has one buffer": every chunk is copied into a single growing buffer and
+    // never retained, so memory is bounded by the bytes received (at most 2 x 8 MiB while growing), not by how many
+    // chunks they came in.
+    // A declared length sizes the first buffer up to 1 MiB only, so a length that is never sent holds little.
+    let buf = Buffer.allocUnsafe(Math.min(declared !== undefined ? Number(declared) : BODY_START, 2 ** 20) || BODY_START);
     let size = 0;
     req.on("data", (chunk: Buffer) => {
+      if (done) return;
+      if (size + chunk.length > MAX_MODEL_BODY) {
+        // Pre-review (r3): the 413 is sent before the request is closed, so the client sees it.
+        fail(413, "too-large");
+        buf = Buffer.alloc(0); // pre-review (r3): the slot is free, so the body held so far goes now
+        res.once("finish", () => req.destroy());
+        setTimeout(() => req.destroy(), 1000).unref();
+        return;
+      }
+      if (size + chunk.length > buf.length) {
+        const grown = Buffer.allocUnsafe(Math.min(MAX_MODEL_BODY, Math.max(buf.length * 2, size + chunk.length)));
+        buf.copy(grown, 0, 0, size);
+        buf = grown;
+      }
+      chunk.copy(buf, size);
       size += chunk.length;
-      if (size > MAX_MODEL_BODY) { fail(413, "too-large"); req.destroy(); return; }
-      chunks.push(chunk);
     });
     req.on("error", () => fail(400, "client-failed"));
     req.on("end", () => {
       if (done) return;
       res.setTimeout(0);
-      const text = Buffer.concat(chunks).toString("utf8");
-      chunks.length = 0;
-      const refusal = modelBodyRefusal(text);
-      if (refusal !== null) { fail(403, refusal); return; }
+      res.removeListener("timeout", onIdle); // pre-review (r3): no listener left behind on a kept-alive socket
       // Pre-review: what was checked is exactly what is sent. The body goes upstream re-serialised from the parsed value,
       // so a duplicate key or any other form the API might read differently from JSON.parse cannot slip past the check.
-      let body: Buffer;
-      try {
-        body = Buffer.from(JSON.stringify(JSON.parse(text)), "utf8");
-      } catch {
-        fail(400, "body");
-        return;
-      }
+      // Pre-review (r3): one parse, and each stage drops the one before it, so at most two full copies live at once.
+      const body = checkedBody(buf.subarray(0, size), () => { buf = Buffer.alloc(0); });
+      if (typeof body === "string") { fail(body === "too-large" ? 413 : 403, body); return; }
       const headers: Record<string, string> = {};
       for (const k of FORWARD_HEADERS) {
         const v = req.headers[k];
@@ -404,7 +456,10 @@ export function modelServer(o: ProxyOptions): http.Server {
         if (done) { r.destroy(); return; }
         up = r;
         r.on("socket", (s: net.Socket) => {
-          const connected = (): void => { clearTimeout(connectTimer); s.setTimeout(idleMs, () => fail(504, "idle-timeout")); };
+          const onIdle = (): void => fail(504, "idle-timeout");
+          const connected = (): void => { clearTimeout(connectTimer); s.setTimeout(idleMs, onIdle); };
+          unhook = (): void => { s.removeListener("connect", connected); s.removeListener("timeout", onIdle); s.setTimeout(0); };
+          if (done) { unhook(); return; }
           // TCP connect ends the connect phase; the TLS handshake then falls under the idle timeout.
           if (!s.connecting) connected(); else s.once("connect", connected);
         });

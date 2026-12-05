@@ -23,4 +23,6 @@ COPY --from=build /out/ /
 ENV PATH=/usr/local/bin:/usr/bin:/bin
 USER 1000:1000
 EXPOSE 3128 8080
-ENTRYPOINT ["/usr/local/bin/node", "/app/dist/proxy-main.js"]
+# Pre-review PR360 r3: a 96 MB heap makes V8 collect between model requests, so repeated 8 MiB bodies stay near 200 MB
+# resident in the 512 MB container (AT6 memory test runs with these same flags, read from this line).
+ENTRYPOINT ["/usr/local/bin/node", "--max-old-space-size=96", "/app/dist/proxy-main.js"]
