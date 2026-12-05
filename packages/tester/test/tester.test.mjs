@@ -228,6 +228,17 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   // Pre-review: testPlan refuses a plan whose text is over the bound moduleStatus reads, so its output is always readable.
   const wideArgs = Array.from({ length: 100 }, (_, i) => t(`AT${i + 1}`, undefined, { command: ["node", ...Array(63).fill("a".repeat(400))] }));
   assert.equal(code(() => testPlan({ contractTests: wideArgs, selected: [] })), "bad_plan");
+  // Codex PR359-r2: a plan of 500 tests sharing 20 ids of 100,000 characters is refused at the first test past the bound.
+  const shared = Array.from({ length: 20 }, (_, i) => `R${i}-${"X".repeat(100_000)}`);
+  const tShared = Date.now();
+  assert.equal(code(() => testPlan({ contractTests: Array.from({ length: 500 }, (_, i) => t(`AT${i + 1}`, null, { requirementIds: shared })), selected: [] })), "bad_plan");
+  assert.ok(Date.now() - tShared < 2000, "an oversized plan is refused before it is serialised");
+  // Codex PR359-r2: an oversized passing head row is malformed in moduleStatus as in parseEvidence, and blocks its test.
+  const bigRowEntry = { ...b, requirementIds: Array.from({ length: 20 }, (_, i) => `R${i}-${"Y".repeat(106_000)}`) };
+  const bigRow = { ...ok(H, b), requirementIds: bigRowEntry.requirementIds };
+  assert.ok(J(bigRow).length > 2 * 2 ** 20 + 4096);
+  assert.equal(pe(bigRow), null);
+  assert.deepEqual(ms(H, plan, [ok(H, a), ok(H, b), bigRow]), blocked(["AT2"], []));
   const fits = testPlan({ contractTests: wideArgs.slice(0, 80), selected: [] });
   assert.deepEqual(ms(H, fits, fits.entries.map((e) => ok(H, e))), { status: "green" });
   // Codex PR359-r1: a plan entry within the plan bound always yields a row that parses, and the largest plan has room

@@ -205,6 +205,15 @@ function planOf(input: { contractTests: unknown; selected: unknown }): TestPlan 
   const seen = new Set<string>();
   const entries: PlanEntry[] = [];
   const dropped: Dropped[] = [];
+  // Codex PR359-r2: the plan's text is charged as each test is kept or dropped, by the lengths of its strings plus a
+  // fixed overhead (an O(1) read each, no serialisation), so an oversized plan stops at the first test past the bound;
+  // the exact serialised size is checked once at the end, when it is already known to be small.
+  let text = 0;
+  const charge = (strings: readonly string[]): void => {
+    for (const x of strings) text += x.length + 3;
+    text += 128;
+    if (text > MAX_PLAN_TEXT) throw new TesterError("bad_plan", "the plan's text is larger than any module needs");
+  };
   contractTests.forEach((raw, i) => {
     // `contractTests` is our own copy (copyArray), so this never touches the caller's iterator.
     const t = parseTest(raw, i);
@@ -213,9 +222,11 @@ function planOf(input: { contractTests: unknown; selected: unknown }): TestPlan 
     seen.add(idKey);
     const mod = t.module ?? null;
     if (mod !== null && !FLOOR_ID.test(mod) && !sel.has(mod)) {
+      charge([t.id, mod]);
       dropped.push({ id: t.id, reason: `unselected:${mod}` });
       return;
     }
+    charge([t.id, mod ?? "", t.cwd, ...t.requirementIds, ...t.command]);
     entries.push({ id: t.id, module: mod, requirementIds: [...t.requirementIds], command: [...t.command], cwd: t.cwd, timeoutSec: t.timeoutSec ?? TIMEOUT.defaultSec });
   });
   if (JSON.stringify({ entries, dropped }).length > MAX_PLAN_TEXT) throw new TesterError("bad_plan", "the plan's text is larger than any module needs");

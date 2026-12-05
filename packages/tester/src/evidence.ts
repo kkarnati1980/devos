@@ -184,7 +184,9 @@ export function moduleStatus(head: string, plan: string, evidence: string): Modu
     const id = nameOf(tid);
     const want = id === null ? undefined : byId.get(id);
     if (want === undefined) continue; // a row for no plan test has no effect (decision 5a)
-    const row = rowOf(v);
+    // Codex PR359-r2: a row in the list obeys the same row bound as parseEvidence (its serialised text, linear in what
+    // the list bound already admitted), so a row parseEvidence refuses is malformed here too and blocks its test.
+    const row = JSON.stringify(v).length <= MAX_ROW_TEXT ? rowOf(v) : null;
     // Decision 6 over 5a: a malformed or failing head row for a plan test blocks it, whatever entry it declares.
     if (row === null || !row.passed) failed.add(want.id);
     else if (keyOf({ id: row.testId, module: row.module, requirementIds: row.requirementIds, command: row.command, cwd: row.cwd, timeoutSec: row.timeoutSec }) === planKey.get(want)) passed.add(want.id);
