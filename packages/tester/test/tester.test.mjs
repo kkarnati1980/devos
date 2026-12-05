@@ -162,6 +162,20 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   const t0 = Date.now();
   assert.deepEqual(moduleStatus(H, big, big.entries.map((e) => ok(H, e))), { status: "green" });
   assert.ok(Date.now() - t0 < 5000, "500 entries with one row each finish quickly");
+  // Codex PR343-r3 (design note "Only head rows count"): evidence from 21 older commits (10,500 rows) never stops a fully
+  // passing head from being green; the row cap counts only rows on the head.
+  const older = Array.from({ length: 21 }, (_, c) => String(c).padStart(40, "c")).filter((s) => s !== H);
+  const history = older.flatMap((s) => big.entries.map((e) => bad(s, e)));
+  assert.ok(history.length > 10_000);
+  assert.deepEqual(moduleStatus(H, big, [...history, ...big.entries.map((e) => ok(H, e))]), { status: "green" });
+  // Pre-review: a malformed row on an older commit is dropped, never refused; exactly 10,000 head rows are accepted.
+  assert.deepEqual(moduleStatus(H, plan, [{ commitSha: "b".repeat(40), testId: 5 }, ok(H, a), ok(H, b)]), { status: "green" });
+  assert.deepEqual(moduleStatus(H, plan, [...Array.from({ length: 9_999 }, () => ok(H, a)), ok(H, b)]), { status: "green" });
+  // More rows on the head than any plan needs is refused as malformed.
+  assert.equal(code(() => moduleStatus(H, plan, Array.from({ length: 10_001 }, () => ok(H, a)))), "bad_input");
+  // A list with a hole is still refused, wherever the hole is.
+  const holed = [ok(H, a), ok(H, b)]; holed.length = 3;
+  assert.equal(code(() => moduleStatus(H, plan, holed)), "bad_input");
   // An entry with an empty id is not a plan entry.
   assert.throws(() => evidenceFor(H, { ...a, id: "" }, { exitCode: 0, timedOut: false }), (e) => e.code === "bad_input");
   // evidenceFor's own output always parses: an exit code beyond the safe-integer range is not an exit code.

@@ -31,7 +31,13 @@ export function entryKey(entry: PlanEntry): string {
 /** The exact key set `evidenceFor` writes; `parseEvidence` accepts no other. */
 export const EVIDENCE_KEYS = Object.freeze(["command", "commitSha", "cwd", "exitCode", "module", "outputRef", "passed", "provenance", "requirementIds", "testId", "timeoutSec"]);
 const MAX_LIST = 64;
-const MAX_ROWS = 10_000;
+/**
+ * Design note "Only head rows count" (Codex PR343-r3): the row cap applies to rows that name the head, never to the
+ * caller's whole list, so evidence accumulated on older commits can never stop a passing head from being green
+ * (decision 5). 10,000 head rows is 20 per test for a 500-test plan; more on one head is refused as malformed.
+ */
+const MAX_HEAD_ROWS = 10_000;
+const MAX_ARRAY_LENGTH = 2 ** 32 - 1;
 
 /**
  * Design note "One read per input value" (M3.3-a1, Codex PR289-r1–r3), here too: a caller's array is copied once by
@@ -86,7 +92,10 @@ function ownData(o: unknown): Record<string, unknown> | null {
  * null). Returns a copy, or null for anything else; no field of a row that does not parse is ever compared.
  */
 export function parseEvidence(row: unknown): Evidence | null {
-  const v = ownData(row);
+  return parseSnapshot(ownData(row));
+}
+/** Codex PR343-r3 (low): the parser over a row's one own-data snapshot, so `moduleStatus` reads each row once. */
+function parseSnapshot(v: Record<string, unknown> | null): Evidence | null {
   if (v === null) return null;
   const keys = Object.keys(v).sort();
   if (keys.length !== EVIDENCE_KEYS.length || keys.some((k, i) => k !== EVIDENCE_KEYS[i])) return null;
@@ -166,6 +175,70 @@ export function evidenceFor(commitSha: string, entry: PlanEntry, result: RunResu
   };
 }
 
+type HeadRow = { row: Evidence | null; names: { commitSha: string | null; testId: string | null } | null };
+
+/**
+ * Design notes "One read per input value" and "Only head rows count" (Codex PR343-r3): the caller's list is walked once
+ * by index, each element read from its own data descriptor, and each row read once into one own-data snapshot that both
+ * the parser and the naming check use. A row that names another commit is dropped right there and counts towards no
+ * limit; only rows that name the head are kept, at most MAX_HEAD_ROWS. A hole, an accessor element or a Proxy list is
+ * `bad_input`, as before.
+ */
+function headRows(head: string, evidence: unknown): HeadRow[] {
+  const bad = (why: string): never => { throw new TesterError("bad_input", why); };
+  let len: unknown;
+  try {
+    if (types.isProxy(evidence) || !Array.isArray(evidence)) return bad("evidence is not a list");
+    const ld = Object.getOwnPropertyDescriptor(evidence, "length");
+    len = ld !== undefined && "value" in ld ? (ld.value as unknown) : undefined;
+  } catch {
+    return bad("evidence is not a list");
+  }
+  if (typeof len !== "number" || !Number.isInteger(len) || len < 0 || len > MAX_ARRAY_LENGTH) return bad("evidence is not a list");
+  const out: HeadRow[] = [];
+  const low = (v: unknown) => (typeof v === "string" ? v.trim().toLowerCase() : null);
+  for (let i = 0; i < len; i++) {
+    let e: unknown;
+    try {
+      const d = Object.getOwnPropertyDescriptor(evidence, i);
+      if (d === undefined || !("value" in d)) return bad("evidence is not a list");
+      e = d.value as unknown;
+    } catch {
+      return bad("evidence is not a list");
+    }
+    // A plain row whose own `commitSha` is text naming another commit is dropped before anything else is read or
+    // checked (pre-review, design note "Only head rows count"): a corrupt history row never blocks the head, and a large
+    // history row is never copied. One descriptor read; the row is never read again.
+    try {
+      if (typeof e === "object" && e !== null && !types.isProxy(e) && !Array.isArray(e)) {
+        const proto: unknown = Object.getPrototypeOf(e);
+        const d = proto === Object.prototype || proto === null ? Object.getOwnPropertyDescriptor(e, "commitSha") : undefined;
+        if (d !== undefined && "value" in d && d.enumerable === true && typeof d.value === "string" && low(d.value) !== head) continue;
+      }
+    } catch {
+      bad("an evidence row is not plain data");
+    }
+    const own = ownData(e);
+    // An object row that cannot even be read as plain data (a Proxy, an accessor) is refused: what it names is unknown,
+    // so it can neither be dropped (it might name a failing test) nor be compared. A primitive names nothing: dropped.
+    if (own === null) {
+      if ((typeof e === "object" && e !== null) || typeof e === "function") bad("an evidence row is not plain data");
+      continue;
+    }
+    // A row whose naming fields are present but not strings (a String object, a number) cannot be read for what it
+    // names, so it is refused rather than dropped (pre-review: it may serialise as naming the test).
+    if (("testId" in own && typeof own.testId !== "string") || ("commitSha" in own && typeof own.commitSha !== "string")) bad("an evidence row names a test or head that is not text");
+    // Names are compared case-insensitively (pre-review): plan test ids are unique that way, and a row naming the head
+    // in upper case still names it.
+    const names = { commitSha: low(own.commitSha), testId: low(own.testId) };
+    if (names.commitSha !== head) continue; // another commit: not evidence for this head (decision 5), never counted
+    if (out.length >= MAX_HEAD_ROWS) bad("more evidence rows on the head than any plan needs");
+    const row = parseSnapshot(own);
+    out.push({ row, names: row === null ? names : null });
+  }
+  return out;
+}
+
 export type ModuleStatus =
   | { status: "green" }
   | { status: "blocked"; reason: "no-tests" | "tests-failing"; failing: string[]; missing: string[] };
@@ -182,29 +255,11 @@ export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Ev
   const pl = ownData(plan);
   const rawEntries = pl === null ? null : copyList(pl.entries, 500);
   const entries = rawEntries === null ? null : rawEntries.map(readEntry);
-  const rawRows = copyList(evidence, MAX_ROWS);
-  if (entries === null || entries.some((e) => e === null) || rawRows === null) throw new TesterError("bad_input", "plan or evidence is not a list");
+  if (entries === null || entries.some((e) => e === null)) throw new TesterError("bad_input", "plan is not a list of plan entries");
+  const parsed = headRows(head, evidence);
   if (entries.length === 0) return { status: "blocked", reason: "no-tests", failing: [], missing: [] };
   const failing: string[] = [];
   const missing: string[] = [];
-  // Parse first (design note): only rows that parse are compared. A row on the head that names this test but does not
-  // parse blocks it (failing), so a malformed row can never be silently dropped to let a passing row stand alone.
-  // Each row is read once: a row that parses is used only through its copy; one that does not parse is read once more,
-  // as own data, only for the two fields that name a test on a head.
-  const parsed = rawRows.map((e) => {
-    const row = parseEvidence(e);
-    const own = row === null ? ownData(e) : null;
-    // An object row that cannot even be read as plain data (a Proxy, an accessor) is refused: what it names is unknown,
-    // so it can neither be dropped (it might name a failing test) nor be compared.
-    if (row === null && own === null && ((typeof e === "object" && e !== null) || typeof e === "function")) throw new TesterError("bad_input", "an evidence row is not plain data");
-    // Names are compared case-insensitively (pre-review): plan test ids are unique that way, and a row naming the head
-    // in upper case still names it.
-    // A malformed row whose naming fields are present but not strings (a String object, a number) cannot be read for
-    // what it names, so it is refused rather than dropped (pre-review: it may serialise as naming the test).
-    if (own !== null && (("testId" in own && typeof own.testId !== "string") || ("commitSha" in own && typeof own.commitSha !== "string"))) throw new TesterError("bad_input", "an evidence row names a test or head that is not text");
-    const low = (v: unknown) => (typeof v === "string" ? v.trim().toLowerCase() : null);
-    return { row, names: own === null ? null : { commitSha: low(own.commitSha), testId: low(own.testId) } };
-  });
   // Codex PR343-r1: each row is keyed and named once, before the per-entry loop (one pass over the rows, not one per
   // entry), so a plan at its limits costs one key per row.
   const brokenIds = new Set<string>();
