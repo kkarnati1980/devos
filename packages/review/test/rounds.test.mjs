@@ -98,7 +98,19 @@ test("AT4: a malformed history is refused, and every input value is read once", 
   assert.equal(code(() => nextStep(hist(H, [flip]))), "bad_input");
   const viaIndex = [cr(H, "accepted")];
   viaIndex[Symbol.iterator] = function* () { yield pass(H); };
-  assert.equal(nextStep(hist(H, viaIndex, { ci: { sha: H, green: true } })), "fix");
+  // Codex PR344-r1: an own key on a list other than its indices (a symbol, an extra name, an accessor) is bad_input.
+  assert.equal(code(() => nextStep(hist(H, viaIndex, { ci: { sha: H, green: true } }))), "bad_input");
+  const extra = [cr(H, "accepted")];
+  Object.defineProperty(extra, "extra", { get: () => 1, enumerable: true });
+  assert.equal(code(() => nextStep(hist(H, extra))), "bad_input");
+  const named = [cr(H, "accepted")];
+  named.note = "x";
+  assert.equal(code(() => nextStep(hist(H, named))), "bad_input");
+  const findingsExtra = cr(H, "accepted");
+  findingsExtra.findings.extra = 1;
+  assert.equal(code(() => nextStep(hist(H, [findingsExtra]))), "bad_input");
+  // A plain list still reads by index.
+  assert.equal(nextStep(hist(H, [cr(H, "accepted")])), "fix");
   assert.equal(code(() => nextStep(Object.create(hist(H, [])))), "bad_input", "inherited fields are not read");
   // Reading that throws (a revoked proxy) is bad_input, not another error.
   const { proxy, revoke } = Proxy.revocable({}, {});

@@ -57,6 +57,13 @@ function list(v: unknown, max: number, what: string): unknown[] {
   const ld = Object.getOwnPropertyDescriptor(v, "length");
   const len = ld !== undefined && "value" in ld ? (ld.value as unknown) : undefined;
   if (typeof len !== "number" || !Number.isInteger(len) || len < 0 || len > max) return bad(`${what} is too long`);
+  // Codex PR344-r1: an array is plain data too: Array.prototype only, and no own key but its indices and `length`
+  // (an extra property, accessor or symbol is an unknown key, so bad_input).
+  if (Object.getPrototypeOf(v) !== Array.prototype) return bad(`${what} is not a plain list`);
+  for (const k of Reflect.ownKeys(v)) {
+    if (k === "length") continue;
+    if (typeof k !== "string" || !/^(0|[1-9][0-9]*)$/.test(k) || Number(k) >= len) return bad(`${what} has an unknown key`);
+  }
   const out: unknown[] = new Array<unknown>(len);
   for (let i = 0; i < len; i++) {
     const d = Object.getOwnPropertyDescriptor(v, i);
