@@ -11,7 +11,7 @@ const FLOOR_ID = /^F[1-3]$/;
 const TEST_RE = /^[A-Za-z][A-Za-z0-9._-]{0,39}$/;
 /**
  * Requirement ids (decision 2a, Codex PR286-r2): a token shape, not a scheme. An upper-case letter, then upper-case
- * letters/digits in segments joined by `-` or `.`, of any length (Codex PR284-r4; at most 20 per test): `FR-12`, `FR12`, `NFR-3.1`, `FR-A001`,
+ * letters/digits in segments joined by `-` or `.`, at most 128 characters (Codex PR359-r3, design note "Every input has a declared maximum"; at most 20 per test): `FR-12`, `FR12`, `NFR-3.1`, `FR-A001`,
  * `FR-1234567`, `DV-FR-006`, `DV-NFR-07`. Which ids exist is the requirements list's business, never this pattern's.
  */
 const REQUIREMENT_RE = /^[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
@@ -28,6 +28,8 @@ const MAX_ARGS = 64;
 const MAX_ARG = 1000;
 const MAX_TESTS = 500;
 const MAX_REQS = 20;
+/** Codex PR359-r3: a requirement id is at most this long, checked before its pattern (real ids are under 20). */
+const MAX_REQ_ID = 128;
 /** The number of selectable build-standard module ids (SM-01…SM-18, SM-C1…SM-C3). */
 const MAX_SELECTED = 21;
 
@@ -117,6 +119,8 @@ function snapshot(t: Record<string, unknown>, where: string): Record<string, unk
   if (types.isProxy(t)) throw new TesterError("bad_plan", `${where} is a proxy`);
   // Codex PR289-r1: no prototype, so an own `__proto__` key is just a key (and refused as unknown), never a prototype.
   const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  // Pre-review (v5): a test has at most the six known keys, counted before any property is read or copied.
+  if (Reflect.ownKeys(t).length > KEYS.size) throw new TesterError("bad_plan", `${where} has an unknown key`);
   for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(t))) {
     if (!("value" in d)) throw new TesterError("bad_plan", `${where} has an accessor property`);
     const v = d.value as unknown;
@@ -131,6 +135,11 @@ function snapshot(t: Record<string, unknown>, where: string): Record<string, unk
   return out;
 }
 
+/** Codex PR359-r3: the length is checked before the pattern, so no id longer than any real one is ever scanned. */
+function reqIdOk(r: unknown): boolean {
+  return typeof r === "string" && r.length <= MAX_REQ_ID && REQUIREMENT_RE.test(r);
+}
+
 function parseTest(raw: unknown, i: number): ContractTest {
   const where = `test ${i + 1}`;
   if (!isObj(raw)) throw new TesterError("bad_plan", `${where} is not an object`);
@@ -139,7 +148,7 @@ function parseTest(raw: unknown, i: number): ContractTest {
   if (typeof t.id !== "string" || !TEST_RE.test(t.id)) throw new TesterError("bad_plan", `${where} has a bad id`);
   if (t.module !== undefined && (typeof t.module !== "string" || !(FLOOR_ID.test(t.module) || MODULE_RE.test(t.module)))) throw new TesterError("bad_plan", `${where} has a bad module id`);
   const reqs = t.requirementIds;
-  if (!Array.isArray(reqs) || reqs.length > MAX_REQS || !reqs.every((r) => typeof r === "string" && REQUIREMENT_RE.test(r)) || new Set(reqs).size !== reqs.length) throw new TesterError("bad_plan", `${where} has bad requirement ids`);
+  if (!Array.isArray(reqs) || reqs.length > MAX_REQS || !reqs.every(reqIdOk) || new Set(reqs).size !== reqs.length) throw new TesterError("bad_plan", `${where} has bad requirement ids`);
   // Decision 2: a functional test (no standard tag) is tied to at least one requirement.
   if (t.module === undefined && reqs.length === 0) throw new TesterError("bad_plan", `${where} has no module and no requirement id`);
   if (!validCommand(t.command)) throw new TesterError("bad_plan", `${where} has a bad command (an argv array is required)`);
@@ -159,7 +168,7 @@ export function validPlanEntry(e: PlanEntry): boolean {
     if (typeof e.id !== "string" || !TEST_RE.test(e.id)) return false;
     if (e.module !== null && (typeof e.module !== "string" || !(FLOOR_ID.test(e.module) || MODULE_RE.test(e.module)))) return false;
     const reqs = e.requirementIds;
-    if (!Array.isArray(reqs) || reqs.length > MAX_REQS || !reqs.every((r) => typeof r === "string" && REQUIREMENT_RE.test(r)) || new Set(reqs).size !== reqs.length) return false;
+    if (!Array.isArray(reqs) || reqs.length > MAX_REQS || !reqs.every(reqIdOk) || new Set(reqs).size !== reqs.length) return false;
     if (e.module === null && reqs.length === 0) return false;
     if (!validCommand(e.command) || !validCwd(e.cwd)) return false;
     return typeof e.timeoutSec === "number" && Number.isInteger(e.timeoutSec) && e.timeoutSec >= TIMEOUT.minSec && e.timeoutSec <= TIMEOUT.maxSec;
@@ -205,15 +214,15 @@ function planOf(input: { contractTests: unknown; selected: unknown }): TestPlan 
   const seen = new Set<string>();
   const entries: PlanEntry[] = [];
   const dropped: Dropped[] = [];
-  // Codex PR359-r2: the plan's text is charged as each test is kept or dropped, by the lengths of its strings plus a
-  // fixed overhead (an O(1) read each, no serialisation), so an oversized plan stops at the first test past the bound;
-  // the charge is an upper bound on the serialised size, and the exact size is checked once at the end.
-  let text = 0;
-  // An upper bound: only argv strings can hold characters JSON escapes (up to 6 units each), so they count 6 per unit.
-  const charge = (strings: readonly string[], argv: readonly string[] = []): void => {
-    for (const x of strings) text += x.length + 3;
-    for (const x of argv) text += 6 * x.length + 3;
-    text += 128;
+  // Design note "Every input has a declared maximum" (Codex PR359-r3): each test is at most 64 x 1000 argv units, a
+  // 300-unit cwd, 20 x 128-unit requirement ids and short ids, so validating one test is bounded work and validating
+  // the 500 a contract may hold is bounded too. As each test is kept or dropped, the plan text is charged by exactly
+  // what that record adds (the record serialised alone, at most about 390 000 units, plus its comma), from the exact
+  // length of the empty plan. So the running charge is the plan's exact length: a plan within MAX_PLAN_TEXT is never
+  // refused, and an oversized one stops at the first record past it, before the whole plan is serialised.
+  let text = JSON.stringify({ entries: [], dropped: [] }).length;
+  const charge = (record: PlanEntry | Dropped, count: number): void => {
+    text += JSON.stringify(record).length + (count > 0 ? 1 : 0);
     if (text > MAX_PLAN_TEXT) throw new TesterError("bad_plan", "the plan's text is larger than any module needs");
   };
   contractTests.forEach((raw, i) => {
@@ -224,13 +233,16 @@ function planOf(input: { contractTests: unknown; selected: unknown }): TestPlan 
     seen.add(idKey);
     const mod = t.module ?? null;
     if (mod !== null && !FLOOR_ID.test(mod) && !sel.has(mod)) {
-      charge([t.id, mod]);
-      dropped.push({ id: t.id, reason: `unselected:${mod}` });
+      const d: Dropped = { id: t.id, reason: `unselected:${mod}` };
+      charge(d, dropped.length);
+      dropped.push(d);
       return;
     }
-    charge([t.id, mod ?? "", t.cwd, ...t.requirementIds], t.command);
-    entries.push({ id: t.id, module: mod, requirementIds: [...t.requirementIds], command: [...t.command], cwd: t.cwd, timeoutSec: t.timeoutSec ?? TIMEOUT.defaultSec });
+    const e: PlanEntry = { id: t.id, module: mod, requirementIds: [...t.requirementIds], command: [...t.command], cwd: t.cwd, timeoutSec: t.timeoutSec ?? TIMEOUT.defaultSec };
+    charge(e, entries.length);
+    entries.push(e);
   });
+  // The charge is exact; this final check is a guard, and its serialisation is within the bound by then.
   if (JSON.stringify({ entries, dropped }).length > MAX_PLAN_TEXT) throw new TesterError("bad_plan", "the plan's text is larger than any module needs");
   return { entries, dropped };
 }

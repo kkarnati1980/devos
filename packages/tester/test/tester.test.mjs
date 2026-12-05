@@ -23,8 +23,8 @@ test("AT1: the plan keeps the floor, the selected modules and functional tests, 
   assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), note: "x" }], selected: [] })), "bad_plan");
   assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), requirementIds: ["FR-1", "FR-1"] }], selected: [] })), "bad_plan");
   // Decision 2a (Codex PR286-r2): the repository's own ids and every id M2.1/M2.2 can produce are accepted.
-  for (const r of ["DV-FR-006", "DV-NFR-07", "FR-1234567", `FR-${"1".repeat(200)}`, "NFR-3.1", "FR12", "FR-A001", "FR-1.2.3.4.5.6.7"]) assert.equal(testPlan({ contractTests: [{ ...t("AT1"), requirementIds: [r] }], selected: [] }).entries.length, 1, r);
-  for (const r of ["fr-1", "FR-", "FR--1", "-FR-1", "FR 1", "FR-1."]) assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), requirementIds: [r] }], selected: [] })), "bad_plan", r);
+  for (const r of ["DV-FR-006", "DV-NFR-07", "FR-1234567", `FR-${"1".repeat(125)}`, "NFR-3.1", "FR12", "FR-A001", "FR-1.2.3.4.5.6.7"]) assert.equal(testPlan({ contractTests: [{ ...t("AT1"), requirementIds: [r] }], selected: [] }).entries.length, 1, r);
+  for (const r of [`FR-${"1".repeat(126)}`, "fr-1", "FR-", "FR--1", "-FR-1", "FR 1", "FR-1."]) assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), requirementIds: [r] }], selected: [] })), "bad_plan", r);
   // Pre-review on a1: a getter cannot pass the check with one value and enter the plan with another, and inherited keys are not read.
   let n = 0;
   const flip = { ...t("AT1"), get module() { return n++ === 0 ? "F1" : "SM-17"; } };
@@ -228,11 +228,52 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   // Pre-review: testPlan refuses a plan whose text is over the bound moduleStatus reads, so its output is always readable.
   const wideArgs = Array.from({ length: 100 }, (_, i) => t(`AT${i + 1}`, undefined, { command: ["node", ...Array(63).fill("a".repeat(400))] }));
   assert.equal(code(() => testPlan({ contractTests: wideArgs, selected: [] })), "bad_plan");
-  // Codex PR359-r2: a plan of 500 tests sharing 20 ids of 100,000 characters is refused at the first test past the bound.
+  // Codex PR359-r2/r3 (design note "Every input has a declared maximum"): a requirement id over 128 characters is refused
+  // before its pattern is scanned, even on a test that would be dropped, so 500 tests sharing 20 ids of 100,000
+  // characters cost almost nothing.
   const shared = Array.from({ length: 20 }, (_, i) => `R${i}-${"X".repeat(100_000)}`);
   const tShared = Date.now();
+  assert.equal(code(() => testPlan({ contractTests: Array.from({ length: 500 }, (_, i) => t(`AT${i + 1}`, "SM-05", { requirementIds: shared })), selected: [] })), "bad_plan");
   assert.equal(code(() => testPlan({ contractTests: Array.from({ length: 500 }, (_, i) => t(`AT${i + 1}`, null, { requirementIds: shared })), selected: [] })), "bad_plan");
-  assert.ok(Date.now() - tShared < 2000, "an oversized plan is refused before it is serialised");
+  assert.ok(Date.now() - tShared < 2000, "an oversized id is refused before it is scanned");
+  const id128 = `R-${"X".repeat(126)}`;
+  assert.equal(testPlan({ contractTests: [t("AT1", null, { requirementIds: [id128] })], selected: [] }).entries.length, 1);
+  assert.equal(code(() => testPlan({ contractTests: [t("AT1", null, { requirementIds: [id128 + "X"] })], selected: [] })), "bad_plan");
+  // Codex PR359-r3: the charge is exact, so six tests of 63 plain 1,000-letter arguments (under
+  // 400,000 units) are a valid plan, and the largest plan validates 500 full tests in bounded time.
+  const plain = Array.from({ length: 6 }, (_, i) => t(`AT${i + 1}`, undefined, { command: ["node", ...Array(63).fill("a".repeat(1000))] }));
+  assert.equal(testPlan({ contractTests: plain, selected: [] }).entries.length, 6);
+  const full = Array.from({ length: 500 }, (_, i) => t(`AT${i + 1}`, "SM-05", { requirementIds: Array.from({ length: 20 }, (_, j) => `R${j}-${"X".repeat(124)}`), command: ["node", ...Array(63).fill("a".repeat(1000))] }));
+  const tFull = Date.now();
+  assert.equal(testPlan({ contractTests: full, selected: [] }).dropped.length, 500);
+  assert.ok(Date.now() - tFull < 2000, `500 full dropped tests took ${Date.now() - tFull} ms`);
+  // Pre-review (v5): the charge is the plan's exact length, so a plan of exactly MAX_PLAN_TEXT units (dropped and kept
+  // tests mixed) is accepted and one unit more is refused.
+  const CAP = 2 * 2 ** 20;
+  const base = [
+    ...Array.from({ length: 466 }, (_, i) => t(`D${i + 1}`, "SM-05")),
+    ...Array.from({ length: 32 }, (_, i) => t(`K${i + 1}`, undefined, { command: ["node", ...Array(63).fill("a".repeat(1000))] })),
+  ];
+  const baseLen = J(testPlan({ contractTests: base, selected: [] })).length;
+  const pad = (n) => t("LAST", undefined, { command: ["node", ...Array.from({ length: Math.ceil(n / 1000) }, (_, i) => "a".repeat(Math.min(1000, n - 1000 * i)))] });
+  const entryOf = (n) => { const x = pad(n); return { id: x.id, module: null, requirementIds: x.requirementIds, command: x.command, cwd: x.cwd, timeoutSec: TIMEOUT.defaultSec }; };
+  let n = CAP - baseLen - J(entryOf(0)).length - 1;
+  while (baseLen + 1 + J(entryOf(n)).length > CAP) n--;
+  assert.equal(baseLen + 1 + J(entryOf(n)).length, CAP, "a padding length that lands exactly on the cap");
+  const atCap = testPlan({ contractTests: [...base, pad(n)], selected: [] });
+  assert.equal(J(atCap).length, CAP);
+  assert.equal(code(() => testPlan({ contractTests: [...base, pad(n + 1)], selected: [] })), "bad_plan");
+  // A cwd's quotes are charged at their escaped length (the charge is the record's own serialisation).
+  const q = t("AT1", undefined, { cwd: `a${'"'.repeat(250)}` });
+  const qp = testPlan({ contractTests: [q], selected: [] });
+  assert.equal(qp.entries[0].cwd, q.cwd);
+  assert.ok(J(qp).length > 500);
+  // A test object with many extra keys is refused before any of them is read.
+  const wide = t("AT1");
+  for (let i = 0; i < 300_000; i++) wide[`k${i}`] = i;
+  const tWide = Date.now();
+  assert.equal(code(() => testPlan({ contractTests: [wide], selected: [] })), "bad_plan");
+  assert.ok(Date.now() - tWide < 500, `refused in ${Date.now() - tWide} ms`);
   // Codex PR359-r2: an oversized passing head row is malformed in moduleStatus as in parseEvidence, and blocks its test.
   const bigRowEntry = { ...b, requirementIds: Array.from({ length: 20 }, (_, i) => `R${i}-${"Y".repeat(106_000)}`) };
   const bigRow = { ...ok(H, b), requirementIds: bigRowEntry.requirementIds };
@@ -243,14 +284,17 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   assert.deepEqual(ms(H, fits, fits.entries.map((e) => ok(H, e))), { status: "green" });
   // Codex PR359-r1: a plan entry within the plan bound always yields a row that parses, and the largest plan has room
   // for two rows per entry in the evidence list.
-  const near = testPlan({ contractTests: [t("AT1", null, { requirementIds: Array.from({ length: 20 }, (_, i) => `R${i}-${"X".repeat(104_000)}`) })], selected: [] });
-  assert.ok(J(near).length > 2 * 2 ** 20 - 20_000 && J(near).length <= 2 * 2 ** 20, String(J(near).length));
-  const nearRow = ok(H, near.entries[0]);
-  assert.notEqual(pe(nearRow), null, "evidenceFor's own output parses");
-  assert.deepEqual(ms(H, near, [bad(H, near.entries[0]), nearRow]), blocked(["AT1"], []));
-  assert.deepEqual(ms(H, near, [nearRow, nearRow]), { status: "green" });
-  // Long requirement ids (decision 2a sets no length) are judged as usual.
-  const longReqs = Array.from({ length: 20 }, (_, i) => `REQ${i}-${"X".repeat(100_000)}`);
+  // The largest entry testPlan can return (every argv unit escaped to six) and a plan of such entries near the cap.
+  const widest = (id) => t(id, null, { requirementIds: Array.from({ length: 20 }, (_, i) => `R${i}-${"X".repeat(124)}`), command: ["node", ...Array(63).fill("\u0001".repeat(1000))] });
+  const near = testPlan({ contractTests: ["AT1", "AT2", "AT3", "AT4", "AT5"].map(widest), selected: [] });
+  assert.ok(J(near).length > 1.75 * 2 ** 20 && J(near).length <= 2 * 2 ** 20, String(J(near).length));
+  assert.equal(code(() => testPlan({ contractTests: ["AT1", "AT2", "AT3", "AT4", "AT5", "AT6"].map(widest), selected: [] })), "bad_plan");
+  const nearRows = near.entries.map((e) => ok(H, e));
+  for (const r of nearRows) assert.notEqual(pe(r), null, "evidenceFor's own output parses");
+  assert.deepEqual(ms(H, near, [bad(H, near.entries[0]), ...nearRows]), blocked(["AT1"], []));
+  assert.deepEqual(ms(H, near, [...nearRows, ...nearRows]), { status: "green" });
+  // Requirement ids at the 128-character limit are judged as usual.
+  const longReqs = Array.from({ length: 20 }, (_, i) => `REQ${i}-${"X".repeat(122)}`);
   const lp = testPlan({ contractTests: [t("AT1", null, { requirementIds: longReqs })], selected: [] });
   assert.deepEqual(ms(H, lp, [ok(H, lp.entries[0])]), { status: "green" });
   assert.deepEqual(ms(H, lp, []), blocked([], ["AT1"]));

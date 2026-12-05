@@ -152,15 +152,17 @@ export function moduleStatus(head: string, plan: string, evidence: string): Modu
   // Codex PR359-r1: `dropped` is only what testPlan writes: `{id, reason: "unselected:<build-standard module>"}`, never a
   // floor test (testPlan always keeps F1–F3), and no id twice across entries and dropped.
   const ids = new Set(byId.keys());
+  // Pre-review (v5): the test count is checked before any dropped record is read.
+  if (entries.length + (pl.dropped as Json[]).length > MAX_PLAN) throw new TesterError("bad_input", "plan holds more tests than a contract may");
+  const keptModules = new Set(entries.map((e) => e.module));
   for (const d of pl.dropped as Json[]) {
     if (!isRecord(d) || !exactKeys(d, ["id", "reason"]) || typeof d.id !== "string" || !TEST_RE.test(d.id) || typeof d.reason !== "string") throw new TesterError("bad_input", "plan drops a test testPlan would not drop");
     const m = /^unselected:(.*)$/.exec(d.reason);
     if (m === null || !MODULE_RE.test(m[1] as string) || ids.has(d.id.toLowerCase())) throw new TesterError("bad_input", "plan drops a test testPlan would not drop");
     // testPlan never drops a module it keeps.
-    if (entries.some((e) => e.module === m[1])) throw new TesterError("bad_input", "plan drops a test testPlan would not drop");
+    if (keptModules.has(m[1] as string)) throw new TesterError("bad_input", "plan drops a test testPlan would not drop");
     ids.add(d.id.toLowerCase());
   }
-  if (entries.length + (pl.dropped as Json[]).length > MAX_PLAN) throw new TesterError("bad_input", "plan holds more tests than a contract may");
   if (entries.length === 0) return { status: "blocked", reason: "no-tests", failing: [], missing: [] };
   const planKey = new Map<PlanEntry, string>(entries.map((e) => [e, keyOf(e)]));
 
