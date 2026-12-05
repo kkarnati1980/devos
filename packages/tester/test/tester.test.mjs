@@ -147,6 +147,19 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   assert.equal(parseEvidence(bigRow), null);
   assert.equal(parseEvidence({ ...ok(H, b), command: ["true"] }), null);
   assert.equal(moduleStatus(H, plan, [ok(H, a), ok(H, b), bigRow]).status, "blocked");
+  // Codex PR343-r9: a passing row whose declared entry testPlan could never emit (an oversized cwd, a module id off the
+  // list, a bad test id, a timeout out of bounds) is malformed: it never parses, never throws, and blocks its test.
+  for (const alt of [{ cwd: "d".repeat(400_000) }, { module: "NOPE" }, { timeoutSec: 0 }, { requirementIds: ["not a req"] }]) {
+    const row = { ...ok(H, b), ...alt };
+    assert.equal(parseEvidence(row), null, Object.keys(alt)[0]);
+    assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(H, b), row]), { status: "blocked", reason: "tests-failing", failing: ["AT2"], missing: [] }, Object.keys(alt)[0]);
+  }
+  // Codex PR343-r9: testPlan always writes `module`; an entry without its own `module` (absent or explicitly undefined)
+  // is refused by evidenceFor and moduleStatus, never read as null.
+  for (const noMod of [Object.fromEntries(Object.entries(b).filter(([k]) => k !== "module")), { ...b, module: undefined }]) {
+    assert.equal(code(() => evidenceFor(H, noMod, { exitCode: 0, timedOut: false })), "bad_input");
+    assert.equal(code(() => moduleStatus(H, { entries: [a, noMod], dropped: [] }, [ok(H, a), ok(H, b)])), "bad_input");
+  }
   // Codex PR343-r7: a plan that repeats a test id (ignoring case) is refused, so one row never satisfies two entries.
   assert.equal(code(() => moduleStatus(H, { entries: [a, b, b], dropped: [] }, [ok(H, a), ok(H, b)])), "bad_input");
   assert.equal(code(() => moduleStatus(H, { entries: [a, b, { ...b, id: b.id.toLowerCase(), cwd: "apps" }], dropped: [] }, [ok(H, a), ok(H, b)])), "bad_input");
