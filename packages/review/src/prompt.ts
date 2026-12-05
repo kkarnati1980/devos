@@ -48,6 +48,8 @@ function nestedConstruct(l: string): boolean {
 const CONTAINER_FENCE = /^ {0,3}(?:(?:[-*+]|\d{1,9}[.)])[ \t]+|>[ \t]*)+(?:`{3,}|~{3,})/;
 /** The heading lines that end the section: level 1 or 2, at column 0 (`# x`, `## x`, a bare `##`). */
 const SECTION_END = /^#{1,2}(?:[ \t]|$)/;
+/** Any control character but tab, LF and CR, and any format character (Unicode Cf: BOM, zero-width, bidi marks). */
+const INVISIBLE = /(?![\t\n\r])[\p{Cc}\p{Cf}]/u;
 /** rules.md itself is bounded before any scan. */
 const MAX_RULES = 1_000_000;
 /** Trailing whitespace dropped by a backward loop (linear; a `\s+$` regex is quadratic on long whitespace runs). */
@@ -63,6 +65,10 @@ function trimEndWs(t: string): string {
 export function reviewGuidelinesSection(rulesMd: string): string {
   if (typeof rulesMd !== "string") throw new ReviewError("bad_input", "rules.md is not text");
   if (rulesMd.length > MAX_RULES) throw new ReviewError("bad_input", "rules.md is too long");
+  // Codex PR352-r2, strict subset: a control or invisible format character (a BOM, a NUL, a zero-width or bidi mark) is
+  // refused anywhere in rules.md. Markdown readers strip or replace some of them (a leading BOM, NUL), so a file holding
+  // one could read differently there than here; rules.md holds none.
+  if (INVISIBLE.test(rulesMd)) throw new ReviewError("bad_input", "rules.md holds a control or invisible format character");
   // Codex PR349-r4 (CommonMark): a line ends at LF, CRLF or a lone CR. Lines are split on all three, and each line
   // ending is kept so the quoted section is byte-exact.
   const parts = rulesMd.split(/(\r\n|\r|\n)/);
