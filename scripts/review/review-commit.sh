@@ -186,28 +186,36 @@ run_codex() {
   args+=(--output-schema "$SCHEMA" --output-last-message "$2")
   timeout 900 codex "${args[@]}" "$1" </dev/null >"$3" 2>&1
 }
-# codex_tokens LOG: prints the total tokens of the last "tokens used" line Codex wrote to LOG (the number may follow on
-# the same line or the next, with thousands commas), or "unknown". Only a line that is the report itself counts (it
-# starts at column 0, optionally after a [timestamp]; a quoted diff line starts with a space, + or -), so
-# quoted diff or verdict text that mentions tokens does not. The figure is for the weekly cost check, never a gate.
+# codex_tokens LOG: prints the total tokens of Codex's own usage report in LOG, or "unknown" (design note "Tokens only
+# from a completed run's last report", Codex PR353-r1). (1) The caller passes LOG only for a Codex run that exited 0:
+# Codex prints its report after all command output, so the last report line is Codex's own. A failed run passes no
+# LOG, so text a command printed (git show of a file that holds a report-like line) can never stand in for a missing
+# report. (2) The last report line (column 0, optionally after a [timestamp]; quoted diff lines start with a space, +
+# or -) is chosen first, and only then read: its number on the same line or the next, thousands commas allowed, at
+# most 15 digits. A last report that does not read so is "unknown", never an earlier one. Never a gate.
 codex_tokens() {
-  python3 -I - "$1" <<'PY'
+  python3 -I - "${1-}" <<'PY'
 import re, sys
 try:
     with open(sys.argv[1], encoding="utf-8", errors="replace") as fh: t = fh.read()
 except OSError:
     print("unknown"); sys.exit(0)
-t = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", t)
-m = re.findall(r"(?mi)^(?:\[[^\]\n]*\][ \t]*)?tokens used:?[ \t]*(?:\r?\n[ \t]*)?([0-9][0-9,]{0,19})[ \t]*\r?$", t)
-n = m[-1].replace(",", "") if m else ""
+lines = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", t).splitlines()
+idx = [i for i, l in enumerate(lines) if re.match(r"(?i)(?:\[[^\]]*\][ \t]*)?tokens used\b", l)]
+if not idx:
+    print("unknown"); sys.exit(0)
+i = idx[-1]
+rest = re.sub(r"(?i)^(?:\[[^\]]*\][ \t]*)?tokens used:?", "", lines[i]).strip()
+if rest == "" and i + 1 < len(lines): rest = lines[i + 1].strip()
+n = rest.replace(",", "") if re.fullmatch(r"[0-9][0-9,]*", rest) else ""
 print(n if n.isdigit() and len(n) <= 15 else "unknown")
 PY
 }
-# log_cost COSTLOG LABEL SHA VERDICT SECONDS CODEXLOG: appends one line per Codex run (failed runs too, as they are
+# log_cost COSTLOG LABEL SHA VERDICT SECONDS [CODEXLOG]: appends one line per Codex run (failed runs too, as they are
 # billed) with the effort, model and tokens, for the weekly cost check. The file is created 600. No secret goes in it:
 # every field is a fixed word, a checked label, a SHA or a number.
 log_cost() {
-  local tokens; tokens="$(codex_tokens "$6")"
+  local tokens; tokens="$(codex_tokens "${6-}")"
   ( umask 077
     printf '%s label=%s sha=%s verdict=%s effort=%s model=%s tokens=%s seconds=%s\n' "$(date -u +%FT%TZ)" "$2" "$3" "$4" \
       "$REVIEW_EFFORT" "${REVIEW_MODEL:-default}" "$tokens" "$5" >>"$1" )
@@ -268,11 +276,12 @@ out="$DIR/last-${label}.json"; log="$DIR/codex-${label}.log"; costlog="$DIR/revi
 review_settings "$DIR/review.conf"
 # One cost line per Codex run, however the script ends after it starts: failed (Codex failed), rejected (the tree,
 # schema or jq check refused the verdict), or the stored verdict. A failing log write never changes the exit code.
-costv=failed; t1=""
+# Tokens are read only from a run that completed (tlog is set after Codex exits 0; codex_tokens design note).
+costv=failed; t1=""; tlog=""
 t0="$(date +%s)"
-trap 'log_cost "$costlog" "$label" "$H" "$costv" "$(( ${t1:-$(date +%s)} - t0 ))" "$log" 2>/dev/null || true' EXIT
+trap 'log_cost "$costlog" "$label" "$H" "$costv" "$(( ${t1:-$(date +%s)} - t0 ))" "$tlog" 2>/dev/null || true' EXIT
 run_codex "$prompt" "$out" "$log" || { tail -n 20 "$log" | redact >&2; fail "codex exec failed ($label)"; }
-t1="$(date +%s)"; costv=rejected
+t1="$(date +%s)"; costv=rejected; tlog="$log"
 
 pristine "$H"   # Codex must not have changed anything; otherwise the verdict is void
 validate_verdict "$out" "$H" || fail "verdict does not match schema"
