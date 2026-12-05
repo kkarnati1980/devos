@@ -114,9 +114,10 @@ before(async () => {
 });
 after(() => { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); });
 
-function tick(args = [], env = {}) {
+function tick(args = [], env = {}, timeout = 0) {
   return new Promise((resolve) => {
     execFile("bash", [WATCH, ...args], {
+      timeout, killSignal: "SIGKILL",
       env: { ...process.env, GITHUB_API: `http://127.0.0.1:${port}`, DEVOS_DIR: dir, REVIEW_RUNNER: "/bin/false", ...env },
     }, (err, stdout, stderr) => resolve({ code: err ? err.code : 0, out: stdout + stderr }));
   });
@@ -1145,13 +1146,14 @@ test("AT23 (Codex PR338-r4-1, rule 50, AT9): a status POST answered 2xx whose bo
   assert.equal(M.statuses.filter((x) => x.sha === sha && x.context === "codex-review").length, 1, "the status is posted once");
 });
 
-test("AT23 (Codex PR338-r3-2, rule 51): verdict_msg gives a record its final name only by a rename within the state dir", () => {
+test("AT23 (Codex PR338-r3-2 rule 51, PR339-r5-1 rule 53): verdict_msg installs its pair only through rec_pair", () => {
   const src = fs.readFileSync(WATCH, "utf8");
   const body = src.slice(src.indexOf("verdict_msg() {"), src.indexOf("\n}\n", src.indexOf("verdict_msg() {")));
   const code = body.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
-  const mvs = [...code.matchAll(/mv -fT -- (\S+) (\S+)/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(mvs, [['"$STATE/$sha.state.stage"', '"$STATE/$sha.state"'], ['"$STATE/$sha.msg.stage"', '"$STATE/$sha.msg"']]);
-  assert.doesNotMatch(code, /> "\$STATE\/\$sha\.(msg|state)"/, "no direct write to a final name");
+  assert.match(code, /rec_pair "\$sha" "\$sline" "\$out\.safe"/);
+  assert.doesNotMatch(code, /\bmv\b/, "no rename of its own");
+  assert.doesNotMatch(code, /\.stage/, "no fixed staging name");
+  assert.doesNotMatch(code, /> "\$STATE\//, "no direct write into the state dir");
 });
 
 // Rule 52 (design note after PR338-r5): every read of a watcher record is a whole, checked read through rec_line.
@@ -1433,6 +1435,114 @@ test("AT23 (rule 52): no watcher record is read except through rec_line or a che
   assert.doesNotMatch(code, /\bread\b[^\n]*<\s*"?\$(STATE|VDIR)\//, "no bare read from a record");
   assert.doesNotMatch(code, /cat [^\n]*\$(STATE|VDIR)[^\n]*2>\/dev\/null\s*\|\|/, "no read with a fallback on failure");
   assert.doesNotMatch(code, /cap \w+ cat -- "\$STATE\/\$sha\.(state|label|retry_at|green|fails)"/, "line records go through rec_line");
+});
+
+// Rule 53 (design note after PR339-r5): the record layer.
+const RECS = ["state", "label", "retry_at", "green", "fails", "pr", "fgred", "msg"];
+function layerFree() {  // the script without comments and without the record-layer functions themselves
+  const src = fs.readFileSync(WATCH, "utf8");
+  let out = src;
+  for (const fn of ["rec_line", "rec_write", "rec_put", "rec_pair", "rec_pr"]) {
+    const s = out.indexOf(`${fn}() {`); assert.ok(s >= 0, fn);
+    out = out.slice(0, s) + out.slice(out.indexOf("\n}\n", s) + 3);
+  }
+  return out.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+}
+
+test("AT23 (rule 53 a): no record is read outside rec_line (no cat, cap cat, read < or $(<) of a record path)", () => {
+  const code = layerFree();
+  const rec = `\\$STATE/\\$\\{?sha\\}?\\.(${RECS.filter((r) => r !== "msg").join("|")})"`;
+  for (const re of [`cat -- "${rec}`, `cat "${rec}`, `<\\s*"${rec}`, `\\$\\(<\\s*"${rec}`]) {
+    assert.doesNotMatch(code, new RegExp(re), `no read matching ${re}`);
+  }
+  assert.doesNotMatch(code, /cap \w+ cat -- "\$f"/, "round counting reads .pr through rec_pr");
+});
+
+test("AT23 (rule 53 b): no redirection or rename onto a state-dir path outside rec_write, rec_put and rec_pair", () => {
+  const code = layerFree();
+  assert.doesNotMatch(code, />>?\s*"\$STATE\//, "no > \"$STATE/…\" redirection");
+  assert.doesNotMatch(code, /\bmv\b[^\n]*"\$STATE\/\$\{?sha/, "no mv onto a record");
+  assert.doesNotMatch(code, /\bcp\b[^\n]*"\$STATE\//, "no cp into the state dir");
+  assert.doesNotMatch(code, /\$\{?sha\}?\.(state|msg)\.stage/, "no fixed staging name is used");
+});
+
+test("AT23 (Codex PR339-r5-1, rule 53 b): FIFOs at the old fixed staging names and at every record name never block the tick", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const a = "e1".repeat(20), b = "e2".repeat(20);
+  M.prs = [prObj(181, a)];
+  fs.writeFileSync(path.join(dir, "verdicts", `${a}.json`), JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] }));
+  for (const n of [`${a}.state.stage`, `${a}.msg.stage`]) execFileSync("mkfifo", [path.join(dir, "watch", n)]);
+  for (const r of RECS) execFileSync("mkfifo", [path.join(dir, "watch", `${b}.${r}`)]);
+  const r = await tick([], {}, 30000);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(M.statuses.filter((x) => x.sha === a && x.context === "codex-review" && x.state === "success").length, 1, "the stored verdict publishes once");
+  assert.ok(fs.lstatSync(path.join(dir, "watch", `${a}.msg`)).isFile() && fs.lstatSync(path.join(dir, "watch", `${a}.state`)).isFile());
+  // Its .retry_at FIFO is only listed, never opened: the pending-retry close may post its one error status.
+  assert.ok(!M.statuses.some((x) => x.sha === b && x.state !== "error"), "no verdict status for the SHA whose records are all FIFOs");
+  assert.ok(!M.comments.some((c) => String(c.body ?? c).includes(b)), "no comment for it");
+});
+
+test("AT23 (Codex PR339-r5-2, rule 53 a): a malformed .pr record has one outcome in round counting and in the drain", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const bad = "e3".repeat(20), head = "e4".repeat(20);
+  fs.writeFileSync(path.join(dir, "verdicts", `${bad}.json`), JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] }));
+  fs.writeFileSync(path.join(dir, "watch", `${bad}.pr`), "182");   // unterminated: not a whole record
+  M.prs = [prObj(182, head)];
+  const ran = path.join(dir, "ran182");
+  const runner = path.join(dir, "runner182.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$4" >> "${ran}"\nexit 1\n`, { mode: 0o755 });
+  const r = await tick([], { REVIEW_RUNNER: runner });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, new RegExp(`cannot read ${bad}\\.pr; no review this tick`), "round counting: unreadable");
+  assert.match(r.out, new RegExp(`${bad.slice(0, 7)}: cannot read its PR number; retry next tick`), "drain: unreadable");
+  assert.equal(fs.existsSync(ran), false, "no paid review on an uncountable round");
+  assert.ok(!M.statuses.some((x) => x.sha === bad && x.context === "codex-review"), "the drain publishes nothing for it");
+  fs.rmSync(path.join(dir, "watch", `${bad}.pr`));
+});
+
+test("AT23 (Codex PR339-r5-3, rule 53 c): a could-not-run pair cut after the .state rename or after the .msg rename is finished once, next tick", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const w = (n, v) => fs.writeFileSync(path.join(dir, "watch", n), v);
+  // Killed after the .state rename: .state, .label, .fails and .pr are in place, no .msg, no stored verdict.
+  const s1 = "e5".repeat(20);
+  w(`${s1}.pr`, "183\n"); w(`${s1}.label`, "PR183-r1\n"); w(`${s1}.fails`, "3\n"); w(`${s1}.state`, "error Codex review could not run (PR183-r1)\n");
+  // An older install order, killed after the .msg rename: .msg without .state.
+  const s2 = "e6".repeat(20);
+  w(`${s2}.pr`, "184\n"); w(`${s2}.label`, "PR184-r1\n");
+  w(`${s2}.msg`, "### Codex review PR184-r1 — could not run (exit 1)\n\n- **Commit:** `" + s2 + "`\n");
+  M.prs = [prObj(183, s1)];   // s1 is still a head; s2's PR moved on (drain)
+  for (let i = 0; i < 2; i++) { const r = await tick([]); assert.equal(r.code, 0, r.out); }
+  for (const [sha, pr, lab] of [[s1, 183, "PR183-r1"], [s2, 184, "PR184-r1"]]) {
+    const st = M.statuses.filter((x) => x.sha === sha && x.context === "codex-review");
+    assert.equal(st.length, 1, `${lab}: one status`);
+    assert.equal(st[0].state, "error"); assert.equal(st[0].description, `Codex review could not run (${lab})`);
+    const cs = M.comments.filter((c) => c.pr === pr && String(c.body).includes(sha));
+    assert.equal(cs.length, 1, `${lab}: one comment`);
+    assert.ok(fs.existsSync(path.join(dir, "watch", `${sha}.published`)));
+  }
+  assert.match(M.comments.find((c) => c.pr === 183).body, /- \*\*Attempts:\*\* 3 of 3/);
+});
+
+test("AT23 (rule 53 d): staging files a dead tick left are removed once older than a tick interval; fresh ones stay", async () => {
+  reset(); clear();
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  M.prs = [];
+  const old = path.join(dir, "watch", ".stage.OLDOLD"), fresh = path.join(dir, "watch", ".stage.NEWNEW");
+  fs.writeFileSync(old, "x"); fs.writeFileSync(fresh, "x");
+  const t = Date.now() / 1000 - 600; fs.utimesSync(old, t, t);
+  const r = await tick([]);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(fs.existsSync(old), false, "the stale staging file is removed");
+  assert.equal(fs.existsSync(fresh), true, "a fresh one is left");
+  fs.rmSync(fresh);
 });
 
 // Part a0 (DEVOS-282): a $DIR with a token-only env file and a runner that marks that it ran. Part a1 (DEVOS-280)

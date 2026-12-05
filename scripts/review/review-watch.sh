@@ -130,11 +130,37 @@ rec_exists() { [[ -e "$1" || -L "$1" ]]; }
 # Rule 52 addendum 4 (PR339-r4): every write of a line record goes through rec_write. It writes a staged file in
 # $STATE and renames it onto the record's name, so the old entry (a FIFO, a symlink, a partial file) is replaced
 # without ever being opened; a write never blocks the tick. Returns non-zero when the record could not be written.
+# Rule 53 (design note after PR339-r5, review-round limit): the record layer. rec_line is the only reader of a
+# record, rec_write (one line), rec_put (a multi-line body such as .msg) and rec_mark (a marker) the only writers,
+# and rec_pair the only installer of a .state/.msg pair. A writer stages into a fresh mktemp name
+# ("$STATE/.stage.XXXXXX", created O_EXCL, mode 0600), never a fixed or record-derived name, so nothing pre-placed
+# can sit at the staging path; mv -T then replaces whatever is at the record's name (a FIFO, a symlink, a partial
+# file) without opening it. A failed stage or rename removes the staging file and returns non-zero.
 rec_write() {  # <file> <value>
   local __t
-  __t="$(mktemp -- "$STATE/.rec.XXXXXX")" || return 1
+  __t="$(mktemp -- "$STATE/.stage.XXXXXX")" || return 1
   if printf '%s\n' "$2" > "$__t" && mv -f -T -- "$__t" "$1"; then return 0; fi
   rm -f -- "$__t"; return 1
+}
+rec_put() {  # <file> <source file in the tick dir>: its whole body
+  local __t
+  __t="$(mktemp -- "$STATE/.stage.XXXXXX")" || return 1
+  if cat -- "$2" > "$__t" && mv -f -T -- "$__t" "$1"; then return 0; fi
+  rm -f -- "$__t"; return 1
+}
+rec_mark() { rec_write "$1" mark; }  # <file>: a marker record (only its existence is ever tested)
+# Rule 53 (c), PR339-r5-3: a .state/.msg pair is installed .state first, then .msg, on every path (a stored verdict,
+# could-not-run, a rebuild). A tick that dies between the two renames leaves .state without .msg, which finish_pair
+# completes on a later tick; a .msg is never left without its .state.
+rec_pair() {  # <sha> <status line> <message file in the tick dir>
+  rec_write "$STATE/$1.state" "$2" || return 1
+  rec_put "$STATE/$1.msg" "$3"
+}
+# Rule 53 (a), PR339-r5-2: the one reader of a <sha>.pr record, used by round counting and by the drain alike, so a
+# malformed record has one outcome everywhere: it cannot be read (non-zero) and that SHA's PR number is unknown.
+rec_pr() {  # <var> <file>
+  rec_line "$1" "$2" || return 1
+  [[ "${!1}" =~ ^[1-9][0-9]{0,9}$ ]] || { printf -v "$1" '%s' ""; return 3; }
 }
 # Rule 52 (PR339-r3-1): the one check of a status record, used by publish and before any rebuild: read whole by
 # rec_line and in the form verdict_msg and review_one write. Sets STATE_ST and STATE_DESC on success.
@@ -299,6 +325,14 @@ fi
 [[ $DRY -eq 1 ]] || exec 7<&-   # the tick lock (fd 8) is held now; the recovery lock is released
 
 TMP="$(mktemp -d -p "$TBASE")"; chmod 700 "$TMP"; trap 'rm -rf -- "$TMP"' EXIT   # rule 16: made only in a safe temp base
+# Rule 53 (d): staging files a dead tick left behind are removed before this tick's first record write. Only regular
+# files older than one tick interval (3 min) match; a later tick never removes one a live tick is writing (the tick
+# lock is held here, so no other tick runs). The fixed names of v1.7.0 (<sha>.state.stage, <sha>.msg.stage) and rule
+# 52's .rec.* names are swept the same way; nothing reads or writes them any more.
+if [[ $DRY -eq 0 ]]; then
+  find "$STATE" -maxdepth 1 -type f \( -name '.stage.*' -o -name '.rec.*' -o -name '*.state.stage' -o -name '*.msg.stage' \) \
+    -mmin +3 -delete 2>/dev/null || log "cannot remove stale staging files; continuing"
+fi
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
 # Rule 33 (a1-1a-i; Codex PR323-r3-1): the token is read by a plain assignment whose own status is checked (pipefail),
 # never inside an argument of another command, so a failed read stops the tick and can never reach the auth header. The
@@ -495,7 +529,9 @@ rerun_cigate() {  # sha
   local summ; cap summ jq -r .summary "$VDIR/$sha.json" || return 0
   [[ "$summ" == *'FLOOR-GUARD KEEP '* ]] || return 0
   # Rule 34 (PR324-r4 sweep): the run id is read by cap; an unreadable marker is retried next tick, never taken as "none".
-  cap id cat -- "$STATE/$sha.fgred" || { log "${sha:0:7}: cannot read the ci-gate run id; retry next tick"; return 0; }
+  # Rule 53 (a): read by rec_line. A record written by v1.7.0's cp (no final newline) is not whole: the re-run is held
+  # and logged with the fix (fail closed: a run id is never read from a partial record).
+  id=""; rec_line id "$STATE/$sha.fgred" || { log "${sha:0:7}: cannot read the ci-gate run id (rewrite ${sha}.fgred as one line); retry next tick"; return 0; }
   [[ "$id" =~ ^[0-9]{1,20}$ ]] || { log "${sha:0:7}: no ci-gate run to re-run"; [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun" || log "${sha:0:7}: cannot mark the re-run done"; return 0; }
   # Pre-review L1: a run that is no longer failed (re-run by hand and green, say) is never POSTed again; a run still in
   # progress is read again each tick and decided only once it has finished (rule 41 below).
@@ -572,6 +608,44 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
   case "$rc" in 0) return 0 ;; 1) return 1 ;; *) return 2 ;; esac
 }
 
+# Rule 53 (c): makes a .state/.msg pair whole before publication, on the open head and in the drain alike.
+# 0 = a pair is in place (publish still checks .state whole); 1 = deferred or nothing to finish (logged).
+# - A stored verdict: the pair is (re)built from it when either half is missing (rebuild_ok first: a malformed
+#   .state is never overwritten, rule 52).
+# - No stored verdict (could not run): a .msg without .state gets its status from the label record; a .state
+#   without .msg (the tick died between rec_pair's two renames) gets a report rebuilt from .label and .fails.
+finish_pair() {  # pr sha contract
+  local pr="$1" sha="$2" contract="$3" label hm=0 hs=0 fails=""
+  [[ -f "$STATE/$sha.msg" && -s "$STATE/$sha.msg" ]] && hm=1
+  rec_exists "$STATE/$sha.state" && hs=1
+  (( hm && hs )) && return 0
+  label="PR${pr}-manual"
+  if rec_exists "$STATE/$sha.label"; then
+    rec_line label "$STATE/$sha.label" || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick (remove ${sha}.label to publish as PR${pr}-manual)"; return 1; }
+  fi
+  if [[ -s "$VDIR/$sha.json" ]]; then
+    rebuild_ok "$pr" "$sha" || return 1
+    verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; return 1; }
+    return 0
+  fi
+  if (( hm )); then
+    rec_write "$STATE/$sha.state" "error Codex review could not run ($label)" \
+      || { log "PR #$pr ${sha:0:7}: cannot store the could-not-run status; retry next tick"; return 1; }
+    return 0
+  fi
+  if (( hs )) && state_ok "$sha" && [[ "$STATE_ST" == error && "$STATE_DESC" == "Codex review could not run ($label)" ]]; then
+    rec_exists "$STATE/$sha.fails" && { rec_line fails "$STATE/$sha.fails" || fails=""; }
+    [[ "$fails" =~ ^[1-9][0-9]{0,2}$ ]] || fails="?"
+    printf '### Codex review %s — could not run\n\n- **Commit:** `%s`\n- **Attempts:** %s of %s\n\nNo verdict was stored. The runner log was not kept (the report was finished on a later tick).\n\nIt will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n' \
+      "$label" "$sha" "$fails" "$REVIEW_RETRY_MAX" > "$TMP/cnr.$sha" \
+      && rec_put "$STATE/$sha.msg" "$TMP/cnr.$sha" \
+      || { log "PR #$pr ${sha:0:7}: cannot rebuild the could-not-run report; retry next tick"; return 1; }
+    return 0
+  fi
+  log "PR #$pr ${sha:0:7}: a status record without a message or a stored verdict; publication deferred (remove ${sha}.state to review again)"
+  return 1
+}
+
 publish() {  # pr sha -> 0 when comment and final status are both posted (retried on later ticks otherwise)
   local pr="$1" sha="$2" st desc lab=""
   [[ -s "$STATE/$sha.msg" && -s "$STATE/$sha.state" ]] || { log "PR #$pr ${sha:0:7}: nothing to publish"; return 1; }
@@ -601,7 +675,7 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
     fi
   fi
   if [[ ! -e "$STATE/$sha.commented" && $seen -ne 2 ]]; then
-    : > "$STATE/$sha.comment-tried"
+    rec_mark "$STATE/$sha.comment-tried" || { log "PR #$pr ${sha:0:7}: cannot mark the comment attempt; comment deferred to the next tick"; return 1; }
     if comment "$pr" "$STATE/$sha.msg"; then touch "$STATE/$sha.commented"; else log "PR #$pr ${sha:0:7}: comment failed; will retry"; fi
   fi
   if [[ ! -e "$STATE/$sha.statused" ]]; then
@@ -640,10 +714,9 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   if [[ "$v" == "PASS" ]]; then printf 'success Codex PASS (%s)\n' "$label" > "$sout"
   else printf 'failure Codex CHANGES_REQUESTED (%s)\n' "$label" > "$sout"; fi || { log "${sha:0:7}: cannot write the status to publish"; return 1; }
   redact < "$out" > "$out.safe" || { log "${sha:0:7}: cannot redact the verdict message"; return 1; }
-  cat -- "$sout" > "$STATE/$sha.state.stage" && cat -- "$out.safe" > "$STATE/$sha.msg.stage" \
-    || { rm -f -- "$STATE/$sha.state.stage" "$STATE/$sha.msg.stage"; log "${sha:0:7}: cannot stage the verdict message"; return 1; }
-  mv -fT -- "$STATE/$sha.state.stage" "$STATE/$sha.state" && mv -fT -- "$STATE/$sha.msg.stage" "$STATE/$sha.msg" \
-    || { log "${sha:0:7}: cannot store the verdict message"; return 1; }
+  # Rule 53 (b, c), PR339-r5-1: installed through rec_pair (fresh staging names, .state first), never fixed names.
+  local sline; sline="$(cat -- "$sout")" || { log "${sha:0:7}: cannot read the status to publish"; return 1; }
+  rec_pair "$sha" "$sline" "$out.safe" || { log "${sha:0:7}: cannot store the verdict message"; return 1; }
 }
 
 
@@ -672,7 +745,7 @@ for i in $(seq 0 $((count - 1))); do
   if ! jq -c ".[$i]" <<<"$prs" | trusted_pr; then
     if [[ ! -e "$STATE/$sha.external" ]]; then
       log "PR #$pr ${sha:0:7}: external PR, not reviewed"
-      [[ $DRY -eq 1 ]] || : > "$STATE/$sha.external"
+      [[ $DRY -eq 1 ]] || rec_mark "$STATE/$sha.external" || log "PR #$pr ${sha:0:7}: cannot mark it external"
     fi
     continue
   fi
@@ -680,27 +753,24 @@ for i in $(seq 0 $((count - 1))); do
   if [[ "$draft" == "true" ]]; then log "PR #$pr ${sha:0:7}: draft, skipped"; continue; fi
   if published "$sha"; then log "PR #$pr ${sha:0:7}: already reviewed and published"; rerun_cigate "$sha"; continue; fi
 
-  # Reviewed (or could not run) earlier, but publication is incomplete: publish again, never re-review.
-  if [[ -s "$STATE/$sha.msg" ]]; then
+  # Reviewed (or could not run) earlier, or a stored verdict (e.g. from a manual run), but publication is incomplete:
+  # finish the pair and publish, never re-review. Rule 52 (PR338-r5-2): the fallback label is used only when no label
+  # record exists; one that exists but cannot be read whole defers publication (finish_pair), as the drain does.
+  if [[ -s "$STATE/$sha.msg" || -s "$VDIR/$sha.json" ]] || rec_exists "$STATE/$sha.state"; then
     tried[$sha]=1
-    if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication"; continue; fi
-    if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed"; rerun_cigate "$sha"; fi
-    continue
-  fi
-  # A stored verdict without a message (e.g. from a manual run): build the message and publish it.
-  if [[ -s "$VDIR/$sha.json" ]]; then
-    tried[$sha]=1
-    if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; continue; fi
-    # Rule 52 (PR338-r5-2): the fallback label is used only when no label record exists; one that exists but cannot
-    # be read whole defers publication, as the drain does.
-    label="PR${pr}-manual"
-    if rec_exists "$STATE/$sha.label"; then
-      rec_line label "$STATE/$sha.label" || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick (remove ${sha}.label to publish as PR${pr}-manual)"; continue; }
+    if [[ $DRY -eq 1 ]]; then
+      if [[ -s "$STATE/$sha.msg" ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication"; else log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; fi
+      continue
     fi
-    rebuild_ok "$pr" "$sha" || continue
-    rec_write "$STATE/$sha.pr" "$pr"   # recorded before publishing, so the drain can finish it later
-    verdict_msg "$sha" "$label" "${contract:-unknown}" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
-    publish "$pr" "$sha" && log "PR #$pr ${sha:0:7}: stored verdict published"
+    had_msg=0; [[ -s "$STATE/$sha.msg" ]] && had_msg=1
+    # A pair still to be built is recorded before publishing, so the drain can finish it later (a cached message
+    # keeps the .pr record it has, or none, as before: its round was counted when it was reviewed).
+    (( had_msg )) || rec_write "$STATE/$sha.pr" "$pr" || log "PR #$pr ${sha:0:7}: cannot record its PR number"
+    finish_pair "$pr" "$sha" "${contract:-unknown}" || continue
+    if publish "$pr" "$sha"; then
+      if (( had_msg )); then log "PR #$pr ${sha:0:7}: publication completed"; else log "PR #$pr ${sha:0:7}: stored verdict published"; fi
+      rerun_cigate "$sha"
+    fi
     continue
   fi
 
@@ -719,7 +789,9 @@ for i in $(seq 0 $((count - 1))); do
   if [[ $ci -eq 4 ]]; then
     log "PR #$pr ${sha:0:7}: only floor-guard/ci-gate red; reviewable for FLOOR-GUARD KEEP lines"
     if [[ $DRY -eq 0 ]]; then
-      if [[ -s "$TMP/cigate.$sha" ]]; then cp "$TMP/cigate.$sha" "$STATE/$sha.fgred"; else echo none > "$STATE/$sha.fgred"; fi
+      # Rule 53 (b): the ci-gate run id is stored as one whole line by rec_write (read back by rec_line).
+      cgid=""; [[ -s "$TMP/cigate.$sha" ]] && { cap cgid cat -- "$TMP/cigate.$sha" || cgid=""; }
+      rec_write "$STATE/$sha.fgred" "${cgid:-none}" || log "PR #$pr ${sha:0:7}: cannot record the ci-gate run id"
     fi
   elif [[ $ci -ne 0 ]]; then log "PR #$pr ${sha:0:7}: CI not green yet"; waiting=$((waiting + 1)); continue; fi
 
@@ -754,8 +826,9 @@ review_one() {  # pr sha contract
   for f in "$STATE"/*.pr; do
     [[ -f "$f" ]] || continue
     # Rule 32 (a1-1a pre-review 3): an unreadable round file never undercounts the round (a reused label); the PR is
-    # skipped this tick and tried again on the next one.
-    cap fp cat -- "$f" || { log "PR #$pr: cannot read ${f##*/}; no review this tick"; return 0; }
+    # skipped this tick and tried again on the next one. Rule 53 (a), PR339-r5-2: read by rec_pr, as the drain reads
+    # it, so a malformed record is unreadable in both places.
+    fp=""; rec_pr fp "$f" || { log "PR #$pr: cannot read ${f##*/}; no review this tick"; return 0; }
     [[ "$fp" == "$pr" ]] && round=$((round + 1))
   done
   label="PR${pr}-r${round}"
@@ -809,17 +882,17 @@ review_one() {  # pr sha contract
     verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: verdict stored; publication retried next tick"; return 0; }
     log "PR #$pr ${sha:0:7}: $(jq -r .verdict "$VDIR/$sha.json")"
   else
-    # Rule 52 addendum 4: the report is staged in $STATE and renamed onto <sha>.msg, as rec_write does.
-    local mt; mt="$(mktemp -- "$STATE/.rec.XXXXXX")"
+    # Rule 53 (c), PR339-r5-3: the report is built in the tick dir and installed with its status by rec_pair.
+    local mt="$TMP/cnr.$sha"
     {
       # Codex PR52-r2: the commit line makes a runner-failure report recognisable on a retry too (DEVOS-106).
       printf '### Codex review %s — could not run (exit %s)\n\n- **Commit:** `%s`\n- **Attempts:** %s of %s\n\nNo verdict was stored. Last lines of the runner log:\n\n```\n' "$label" "$rc" "$sha" "$fails" "$REVIEW_RETRY_MAX"
       tail -n 15 "$TMP/run.safe"
       printf '```\nIt will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n'
-    } > "$mt"
-    mv -f -T -- "$mt" "$STATE/$sha.msg"
-    rec_write "$STATE/$sha.state" "error Codex review could not run ($label)"
+    } > "$mt" || log "PR #$pr ${sha:0:7}: cannot build the full could-not-run report"
     log "PR #$pr ${sha:0:7}: runner failed (exit $rc)"
+    rec_pair "$sha" "error Codex review could not run ($label)" "$mt" \
+      || { log "PR #$pr ${sha:0:7}: cannot store the could-not-run report; finished next tick"; return 0; }
   fi
   if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
 }
@@ -847,18 +920,10 @@ for f in "$STATE"/*.pr; do
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
   [[ -n "${tried[$sha]:-}" ]] && continue
   published "$sha" && continue
-  [[ -s "$STATE/$sha.msg" || -s "$VDIR/$sha.json" ]] || continue
-  pr=""; rec_line pr "$f" || { log "${sha:0:7}: cannot read its PR number; retry next tick"; continue; }
-  [[ "$pr" =~ ^[1-9][0-9]{0,9}$ ]] || { log "${sha:0:7}: pending publication has no PR number; skipped"; continue; }
+  [[ -s "$STATE/$sha.msg" || -s "$VDIR/$sha.json" ]] || rec_exists "$STATE/$sha.state" || continue
+  pr=""; rec_pr pr "$f" || { log "${sha:0:7}: cannot read its PR number; retry next tick"; continue; }
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
-  if [[ ! -s "$STATE/$sha.msg" ]]; then
-    label="PR${pr}-manual"
-    if rec_exists "$STATE/$sha.label"; then
-      rec_line label "$STATE/$sha.label" || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick (remove ${sha}.label to publish as PR${pr}-manual)"; continue; }
-    fi
-    rebuild_ok "$pr" "$sha" || continue
-    verdict_msg "$sha" "$label" unknown || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; continue; }
-  fi
+  finish_pair "$pr" "$sha" unknown || continue
   if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed (no longer the PR head)"; fi
 done
 
@@ -872,7 +937,7 @@ for f in "$STATE"/*.retry_at; do
   [[ -n "${heads[$sha]:-}" || -s "$STATE/$sha.msg" || -e "$STATE/$sha.retry-closed" ]] && continue
   if [[ $DRY -eq 1 ]]; then log "${sha:0:7}: WOULD close the pending retry (no longer a PR head)"; continue; fi
   if set_status "$sha" error "Codex review could not run; not retried: no longer a PR head"; then
-    : > "$STATE/$sha.retry-closed"; log "${sha:0:7}: pending retry closed (no longer a PR head)"
+    rec_mark "$STATE/$sha.retry-closed" || log "${sha:0:7}: cannot mark the closed retry"; log "${sha:0:7}: pending retry closed (no longer a PR head)"
   else log "${sha:0:7}: could not close the pending retry; will try again"; fi
 done
 
