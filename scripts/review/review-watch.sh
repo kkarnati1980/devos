@@ -657,12 +657,18 @@ finish_pair() {  # pr sha contract
     verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; return 1; }
     return 0
   fi
+  # Codex PR346-r3-2: a could-not-run half carries the label it was built with (the .msg heading, the .state
+  # description); that label is used, so a .label write that failed never leaves a half that matches nothing.
+  local own=""
   if (( hm )); then
+    cap own head -n1 -- "$STATE/$sha.msg" || own=""
+    [[ "$own" =~ ^###\ Codex\ review\ (PR[1-9][0-9]{0,9}-(r[1-9][0-9]{0,3}|manual))\ —\ could\ not\ run ]] && label="${BASH_REMATCH[1]}"
     rec_write "$STATE/$sha.state" "error Codex review could not run ($label)" \
       || { log "PR #$pr ${sha:0:7}: cannot store the could-not-run status; retry next tick"; return 1; }
     return 0
   fi
-  if (( hs )) && state_ok "$sha" && [[ "$STATE_ST" == error && "$STATE_DESC" == "Codex review could not run ($label)" ]]; then
+  if (( hs )) && state_ok "$sha" && [[ "$STATE_ST" == error && "$STATE_DESC" =~ ^Codex\ review\ could\ not\ run\ \((PR[1-9][0-9]{0,9}-(r[1-9][0-9]{0,3}|manual))\)$ ]]; then
+    label="${BASH_REMATCH[1]}"
     cnr_late "$sha" "$label" \
       && rec_put "$STATE/$sha.msg" "$TMP/cnr.$sha" \
       || { log "PR #$pr ${sha:0:7}: cannot rebuild the could-not-run report; retry next tick"; return 1; }
@@ -931,7 +937,9 @@ review_one() {  # pr sha contract
     (( elapsed < REVIEW_RETRY_FAST )) || log "PR #$pr ${sha:0:7}: runner failed after ${elapsed}s (Codex may have run): final, not retried"
     # Codex PR346-r1-1: the final attempt is marked before any other record, so a tick that stops before its report
     # is stored never runs the runner again for this head (final_only recovers the report instead).
-    rec_mark "$STATE/$sha.final" || log "PR #$pr ${sha:0:7}: cannot mark the final attempt"
+    # Codex PR346-r3-1: the marker holds the PR number, so the drain finds a final attempt even when its .pr record
+    # was never written (one record carries both facts; no ordering gap between them).
+    rec_write "$STATE/$sha.final" "$pr" || log "PR #$pr ${sha:0:7}: cannot mark the final attempt"
     # Pre-review L4: the final attempt is published even when its count cannot be recorded, so the head is never
     # re-run on every tick (publication marks it done).
     rec_write "$STATE/$sha.fails" "$fails" || log "PR #$pr ${sha:0:7}: cannot record the failed-attempt count; publishing the final report"
@@ -983,10 +991,16 @@ fi
 # whose message could not be built (verdict_msg failed) is still reached after its PR moved on or closed: the message
 # is rebuilt here from the stored verdict, as the head loop does. (B2b adds the recorded contract; until then the
 # rebuilt message names the contract as "unknown", as the head loop's manual-run path does.)
-for f in "$STATE"/*.pr; do
+# Codex PR346-r3-1: a final attempt is also listed by its <sha>.final record, which holds its PR number, so one whose
+# .pr record was never written is still drained; the .pr record is preferred when it exists.
+declare -A drained=()
+for f in "$STATE"/*.pr "$STATE"/*.final; do
   rec_exists "$f" || continue
-  sha="$(basename "$f" .pr)"
+  sha="$(basename "$f")"; sha="${sha%.*}"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
+  [[ -n "${drained[$sha]:-}" ]] && continue
+  drained[$sha]=1
+  rec_exists "$STATE/$sha.pr" && f="$STATE/$sha.pr"
   [[ -n "${tried[$sha]:-}" ]] && continue
   published "$sha" && continue
   # Codex PR346-r2-1: a final attempt whose report was never stored (<sha>.final) is drained too.
@@ -1006,8 +1020,9 @@ for f in "$STATE"/*.retry_at; do
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
   [[ -n "${heads[$sha]:-}" || -e "$STATE/$sha.retry-closed" ]] && continue
   msg_ok "$sha" && continue
-  # Codex PR346-r2-1: a final attempt with a PR record is published by the drain with its own report; never closed here.
-  rec_exists "$STATE/$sha.final" && rec_exists "$STATE/$sha.pr" && continue
+  # Codex PR346-r2-1, r3-1: a final attempt (its .final record holds the PR) is published by the drain with its own
+  # report; never closed here.
+  rec_exists "$STATE/$sha.final" && continue
   if [[ $DRY -eq 1 ]]; then log "${sha:0:7}: WOULD close the pending retry (no longer a PR head)"; continue; fi
   if set_status "$sha" error "Codex review could not run; not retried: no longer a PR head"; then
     rec_mark "$STATE/$sha.retry-closed" || log "${sha:0:7}: cannot mark the closed retry"; log "${sha:0:7}: pending retry closed (no longer a PR head)"
