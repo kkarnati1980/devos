@@ -3,3 +3,4 @@ export * from "./errors.js";
 export * from "./verdict.js";
 export * from "./challenge.js";
 export * from "./prompt.js";
+export * from "./rounds.js";
