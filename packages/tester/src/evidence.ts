@@ -63,6 +63,10 @@ const copyStrings = (v: unknown): string[] | null => {
 function ownData(o: unknown): Record<string, unknown> | null {
   try {
     if (typeof o !== "object" || o === null || types.isProxy(o) || Array.isArray(o)) return null; // proxy check first (revoked proxy)
+    // Codex PR343-r1: plain data only. A row wrapped with Object.create(row) has no own fields, so reading it as empty
+    // would drop what it names; it is not plain data, and moduleStatus refuses it.
+    const proto: unknown = Object.getPrototypeOf(o);
+    if (proto !== Object.prototype && proto !== null) return null;
     const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     const ds = Object.getOwnPropertyDescriptors(o);
     for (const k of Reflect.ownKeys(ds)) {
@@ -177,16 +181,25 @@ export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Ev
     const low = (v: unknown) => (typeof v === "string" ? v.trim().toLowerCase() : null);
     return { row, names: own === null ? null : { commitSha: low(own.commitSha), testId: low(own.testId) } };
   });
+  // Codex PR343-r1: each row is keyed and named once, before the per-entry loop (one pass over the rows, not one per
+  // entry), so a plan at its limits costs one key per row.
+  const brokenIds = new Set<string>();
+  const failedIds = new Set<string>();
+  const headKeys = new Set<string>();
+  for (const { row, names } of parsed) {
+    if (row === null) {
+      if (names !== null && names.commitSha === head && names.testId !== null) brokenIds.add(names.testId);
+    } else if (row.commitSha === head) {
+      // Decision 6 wins over 5a for failures: any failing row on the head for this test id blocks, whatever entry it
+      // declares; only passing rows must match the whole declared entry (5a) to count.
+      if (!(row.passed === true && row.exitCode === 0)) failedIds.add(row.testId.trim().toLowerCase());
+      else headKeys.add(keyOf(row));
+    }
+  }
   for (const p of entries as PlanEntry[]) {
-    const key = entryKey(p);
     const id = p.id.trim().toLowerCase();
-    const broken = parsed.some(({ row, names }) => row === null && names !== null && names.commitSha === head && names.testId === id);
-    // Decision 6 wins over 5a for failures: any failing row on the head for this test id blocks, whatever entry it
-    // declares; only passing rows must match the whole declared entry (5a) to count.
-    const failed = parsed.some(({ row }) => row !== null && row.commitSha === head && row.testId.trim().toLowerCase() === id && !(row.passed === true && row.exitCode === 0));
-    const rows = parsed.flatMap(({ row }) => (row && row.commitSha === head && keyOf(row) === key ? [row] : []));
-    if (broken || failed) failing.push(p.id);
-    else if (rows.length === 0) missing.push(p.id);
+    if (brokenIds.has(id) || failedIds.has(id)) failing.push(p.id);
+    else if (!headKeys.has(entryKey(p))) missing.push(p.id);
   }
   if (failing.length === 0 && missing.length === 0) return { status: "green" };
   return { status: "blocked", reason: "tests-failing", failing, missing };
