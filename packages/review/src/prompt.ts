@@ -47,7 +47,7 @@ export function reviewGuidelinesSection(rulesMd: string): string {
   const heading: boolean[] = [];
   let fence: { ch: string; len: number } | null = null;
   for (const l of bare) {
-    const raw = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(l);
+    const raw = /^ {0,3}(`{3,}|~{3,})([\s\S]*)$/.exec(l); // Codex PR349-r3: the rest of the line is any character, U+2028/U+2029 included
     // Codex PR349-r1 (CommonMark): a backtick fence's info string holds no backtick, so a line such as an inline code
     // span between triple backticks is text, not a fence opener.
     const m = raw && (raw[1] as string)[0] === "`" && (raw[2] as string).includes("`") ? null : raw;

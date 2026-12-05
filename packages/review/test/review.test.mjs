@@ -178,6 +178,8 @@ test("AT5: the prompt carries the contract, the floor and exactly the selected i
   // Codex PR349-r1: a CRLF file gives the same section (original bytes kept); a triple-backtick inline code span is not a fence.
   assert.equal(reviewGuidelinesSection("# R\r\n## Review guidelines\r\n- a\r\n```\r\n## in fence\r\n```\r\n- b\r\n## Next\r\nB\r\n"), "## Review guidelines\r\n- a\r\n```\r\n## in fence\r\n```\r\n- b");
   assert.equal(reviewGuidelinesSection("## Review guidelines\n```x``` is code\n- a\n## Next\nB"), "## Review guidelines\n```x``` is code\n- a");
+  // Codex PR349-r3: a line or paragraph separator in an info string is an ordinary character; the fence still opens.
+  for (const sep of ["\u2028", "\u2029"]) assert.equal(reviewGuidelinesSection(`## Review guidelines\n~~~a${sep}b\n## in fence\n~~~\n- b\n## Next`), `## Review guidelines\n~~~a${sep}b\n## in fence\n~~~\n- b`);
   // Codex PR349-r2: a closing fence is followed only by spaces or tabs; a no-break space keeps the fence open.
   assert.equal(reviewGuidelinesSection("## Review guidelines\n```\n```\u00a0\n## in fence\n```\t \n- b\n## Next"), "## Review guidelines\n```\n```\u00a0\n## in fence\n```\t \n- b");
   assert.equal(reviewGuidelinesSection("## Review guidelines\n~~~a`b\n## in fence\n~~~\n## Next"), "## Review guidelines\n~~~a`b\n## in fence\n~~~", "a tilde fence's info string may hold a backtick");
