@@ -147,6 +147,10 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   // Pre-review (decision 6 over 5a): a failing row on the head for the test blocks it, whatever entry it declares.
   assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(H, b), { ...bad(H, b), cwd: "x" }]), { status: "blocked", reason: "tests-failing", failing: ["AT2"], missing: [] });
   assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(H, b), { ...bad(H, b), testId: "at2" }]), { status: "blocked", reason: "tests-failing", failing: ["AT2"], missing: [] });
+  // Pre-review (5 Dec): a padded id on a failing row still names the test (names are trimmed before they are compared).
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(H, b), { ...bad(H, b), testId: "AT2 " }]), { status: "blocked", reason: "tests-failing", failing: ["AT2"], missing: [] });
+  // An entry with an empty id is not a plan entry.
+  assert.throws(() => evidenceFor(H, { ...a, id: "" }, { exitCode: 0, timedOut: false }), (e) => e.code === "bad_input");
   // evidenceFor's own output always parses: an exit code beyond the safe-integer range is not an exit code.
   assert.notEqual(parseEvidence(evidenceFor(H, a, { exitCode: 2 ** 60, timedOut: false })), null);
   assert.deepEqual(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), cwd: "apps/api" }]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] }, "an edited row never matches");

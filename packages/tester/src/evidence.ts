@@ -113,7 +113,7 @@ function readEntry(e: unknown): PlanEntry | null {
   if (v === null) return null;
   const requirementIds = copyStrings(v.requirementIds);
   const command = copyStrings(v.command);
-  if (typeof v.id !== "string" || !(v.module === null || v.module === undefined || typeof v.module === "string") || requirementIds === null || command === null || typeof v.cwd !== "string" || typeof v.timeoutSec !== "number" || !Number.isSafeInteger(v.timeoutSec)) return null;
+  if (typeof v.id !== "string" || v.id.trim().length === 0 || !(v.module === null || v.module === undefined || typeof v.module === "string") || requirementIds === null || command === null || typeof v.cwd !== "string" || typeof v.timeoutSec !== "number" || !Number.isSafeInteger(v.timeoutSec)) return null;
   return { id: v.id, module: (v.module as string | null | undefined) ?? null, requirementIds, command, cwd: v.cwd, timeoutSec: v.timeoutSec };
 }
 
@@ -179,11 +179,11 @@ export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Ev
   });
   for (const p of entries as PlanEntry[]) {
     const key = entryKey(p);
-    const id = p.id.toLowerCase();
+    const id = p.id.trim().toLowerCase();
     const broken = parsed.some(({ row, names }) => row === null && names !== null && names.commitSha === head && names.testId === id);
     // Decision 6 wins over 5a for failures: any failing row on the head for this test id blocks, whatever entry it
     // declares; only passing rows must match the whole declared entry (5a) to count.
-    const failed = parsed.some(({ row }) => row !== null && row.commitSha === head && row.testId.toLowerCase() === id && !(row.passed === true && row.exitCode === 0));
+    const failed = parsed.some(({ row }) => row !== null && row.commitSha === head && row.testId.trim().toLowerCase() === id && !(row.passed === true && row.exitCode === 0));
     const rows = parsed.flatMap(({ row }) => (row && row.commitSha === head && keyOf(row) === key ? [row] : []));
     if (broken || failed) failing.push(p.id);
     else if (rows.length === 0) missing.push(p.id);
