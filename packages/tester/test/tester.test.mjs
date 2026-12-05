@@ -203,6 +203,34 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   for (const alt of [{ passed: true, exitCode: null }, { outputRef: "" }, { outputRef: "r".repeat(501) }, { outputRef: 7 }]) assert.equal(pe({ ...good, ...alt }), null, J(alt).slice(0, 60));
   assert.notEqual(pe({ ...good, passed: false }), null, "a clean exit 0 with a timeout is a failing row evidenceFor can write");
   assert.equal(ev(H, a, { exitCode: 0, timedOut: false, outputRef: "r".repeat(501) }).outputRef, null);
+  // Codex PR359-r1: input text must be canonical JSON, so a duplicate member, whitespace or an exit code written as a
+  // number JSON.stringify would not write (1e-400 parses to 0) is refused, never folded into a passing row.
+  const passText = J(ok(H, b));
+  const dup = passText.replace('"passed":true', '"passed":false,"passed":true');
+  assert.notEqual(dup, passText);
+  assert.equal(parseEvidence(dup), null);
+  assert.equal(code(() => moduleStatus(H, J(plan), `[${J(ok(H, a))},${dup}]`)), "bad_input");
+  assert.equal(parseEvidence(passText.replace('"exitCode":0', '"exitCode":1e-400')), null);
+  assert.equal(code(() => evidenceFor(H, J(b), '{"exitCode":1e-400,"timedOut":false}')), "bad_result");
+  assert.equal(code(() => evidenceFor(H, J(b), '{"exitCode":0,"exitCode":1,"timedOut":false}')), "bad_result");
+  assert.equal(code(() => moduleStatus(H, JSON.stringify(plan, null, 1), J([ok(H, a), ok(H, b)]))), "bad_input");
+  assert.equal(code(() => moduleStatus(H, J(plan), JSON.stringify([ok(H, a), ok(H, b)], null, 1))), "bad_input");
+  // Codex PR359-r1: `dropped` holds only what testPlan writes; a floor test or a kept id is never dropped.
+  const withDrop = testPlan({ contractTests: [t("AT1", "F1"), t("AT2"), t("AT3", "SM-02")], selected: [] });
+  assert.equal(withDrop.dropped.length, 1);
+  assert.deepEqual(ms(H, withDrop, [ok(H, a), ok(H, b)]), { status: "green" });
+  for (const d of [{ id: "AT9", reason: "unselected:F1" }, { id: "AT2", reason: "unselected:SM-02" }, { id: "AT9", reason: "dropped" }, { id: "AT9", reason: "unselected:SM-02", x: 1 }, { id: "", reason: "unselected:SM-02" }]) {
+    assert.equal(code(() => ms(H, { entries: [a, b], dropped: [d] }, [ok(H, a), ok(H, b)])), "bad_input", J(d));
+  }
+  assert.equal(code(() => ms(H, { entries: [a, b], dropped: [{ id: "AT9", reason: "unselected:SM-02" }, { id: "at9", reason: "unselected:SM-03" }] }, [])), "bad_input");
+  // Codex PR359-r1: a plan entry within the plan bound always yields a row that parses, and the largest plan has room
+  // for two rows per entry in the evidence list.
+  const near = testPlan({ contractTests: [t("AT1", null, { requirementIds: Array.from({ length: 20 }, (_, i) => `R${i}-${"X".repeat(104_000)}`) })], selected: [] });
+  assert.ok(J(near).length > 2 * 2 ** 20 - 20_000 && J(near).length <= 2 * 2 ** 20, String(J(near).length));
+  const nearRow = ok(H, near.entries[0]);
+  assert.notEqual(pe(nearRow), null, "evidenceFor's own output parses");
+  assert.deepEqual(ms(H, near, [bad(H, near.entries[0]), nearRow]), blocked(["AT1"], []));
+  assert.deepEqual(ms(H, near, [nearRow, nearRow]), { status: "green" });
   // Long requirement ids (decision 2a sets no length) are judged as usual.
   const longReqs = Array.from({ length: 20 }, (_, i) => `REQ${i}-${"X".repeat(100_000)}`);
   const lp = testPlan({ contractTests: [t("AT1", null, { requirementIds: longReqs })], selected: [] });
@@ -226,7 +254,7 @@ test("AT3 (design notes, Codex PR286-r5, #357): only rows that parse are evidenc
     { ...ok, requirementIds: "FR-1" }, { ...ok, commitSha: "A".repeat(40) }, null, [], "row"]) assert.equal(pe(bad), null, J(bad)?.slice(0, 60));
   assert.equal(parseEvidence(J(ok).replace("{", '{"__proto__":{},')), null, "an own __proto__ key is an extra key");
   // Design note "Data crosses as text": each input is bounded by its length before it is parsed; past 16 Mi units it is refused unread.
-  const over = "[" + " ".repeat(16 * 2 ** 20) + "]";
+  const over = "[" + "0,".repeat(8 * 2 ** 20) + "0]";
   const tb = Date.now();
   assert.equal(code(() => moduleStatus(H, J(plan), over)), "bad_input");
   assert.equal(code(() => moduleStatus(H, over, J([ok]))), "bad_input");

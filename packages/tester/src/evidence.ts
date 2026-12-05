@@ -1,7 +1,7 @@
 // M3.3-a2 (docs/modules/M3.3.md, decisions 4–6, design notes "Evidence rows are parsed, never trusted" and
 // "Data crosses as text"): evidence from the raw exit code only, per SHA, and the block rule.
 import { TesterError } from "./errors.js";
-import { validPlanEntry, type PlanEntry } from "./plan.js";
+import { MODULE_ID, TEST_ID, validPlanEntry, type PlanEntry } from "./plan.js";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 /** Design note "No exported value is validation state": validation reads only SHA_RE; this export is a frozen copy for callers. */
@@ -19,24 +19,36 @@ export const EVIDENCE_KEYS = Object.freeze(["command", "commitSha", "cwd", "exit
 const ENTRY_KEYS = ["command", "cwd", "id", "module", "requirementIds", "timeoutSec"];
 /**
  * Design note "Data crosses as text" (#357 closed at the review-round limit): every input of this file is JSON text,
- * at most MAX_TEXT UTF-16 units (16 Mi; the worst shape, a flood of empty objects, parses to about 0.5 GB in a few seconds), checked by its length (an O(1) read) before it is parsed. JSON.parse returns only
- * fresh plain data (no accessor, Proxy, prototype, symbol key, shared reference or cycle), so no caller code runs here
- * and every later step is linear in text the call has already bounded.
+ * checked by its length (an O(1) read) before it is parsed. JSON.parse returns only fresh plain data (no accessor,
+ * Proxy, prototype, symbol key, shared reference or cycle), so no caller code runs here and every later step is linear
+ * in text the call has already bounded. Codex PR359-r1: the text must also be canonical, i.e. exactly what
+ * JSON.stringify writes for the value it parses to, so a duplicate member, whitespace or a number written in a form
+ * JSON.stringify would not write (an exit code of 1e-400 that parses to 0) is refused, never silently folded.
+ * Bounds (Codex PR359-r1): a plan or a plan entry at most MAX_PLAN_TEXT, one row at most MAX_ROW_TEXT (an entry plus the
+ * fixed row fields, so evidenceFor's output always parses), the evidence list at most MAX_LIST_TEXT (room for two rows
+ * per entry of the largest plan plus 10 000 rows of fixed fields). The worst shape at MAX_LIST_TEXT, a flood of empty
+ * objects, parses to about 0.5 GB in a few seconds.
  */
-const MAX_TEXT = 16 * 2 ** 20;
+const MAX_PLAN_TEXT = 2 * 2 ** 20;
+const MAX_ROW_TEXT = MAX_PLAN_TEXT + 4096;
+const MAX_LIST_TEXT = 16 * 2 ** 20;
+const MAX_RESULT_TEXT = 64 * 1024;
 /** Decision 5 ("Only head rows count"): rows on the head per call; more is refused as malformed. */
 const MAX_HEAD_ROWS = 10_000;
 const MAX_PLAN = 500;
 /** A name (test id, commit) longer than this after trimming names nothing. */
 const MAX_NAME = 256;
 const MAX_REF = 500;
+const TEST_RE = new RegExp(TEST_ID.source);
+const MODULE_RE = new RegExp(MODULE_ID.source);
 
 type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
-/** The one way text becomes data here: a string primitive within MAX_TEXT that parses as JSON, or `undefined`. */
-function readText(text: unknown): Json | undefined {
-  if (typeof text !== "string" || text.length > MAX_TEXT) return undefined;
+/** The one way text becomes data here: a string primitive within `max` that is canonical JSON, or `undefined`. */
+function readText(text: unknown, max: number): Json | undefined {
+  if (typeof text !== "string" || text.length > max) return undefined;
   try {
-    return JSON.parse(text) as Json;
+    const v = JSON.parse(text) as Json;
+    return JSON.stringify(v) === text ? v : undefined;
   } catch {
     return undefined;
   }
@@ -76,7 +88,7 @@ function rowOf(v: Json | undefined): Evidence | null {
 
 /** One stored row (JSON text) as evidence, or null when it is not exactly what `evidenceFor` writes. */
 export function parseEvidence(row: unknown): Evidence | null {
-  return rowOf(readText(row));
+  return rowOf(readText(row, MAX_ROW_TEXT));
 }
 
 /**
@@ -86,9 +98,9 @@ export function parseEvidence(row: unknown): Evidence | null {
  */
 export function evidenceFor(commitSha: string, entry: string, result: string): Evidence {
   if (typeof commitSha !== "string" || !SHA_RE.test(commitSha)) throw new TesterError("bad_input", "commit sha is not 40 lower-case hex");
-  const en = entryOf(readText(entry));
+  const en = entryOf(readText(entry, MAX_PLAN_TEXT));
   if (en === null) throw new TesterError("bad_input", "plan entry is not a plan entry");
-  const res = readText(result);
+  const res = readText(result, MAX_RESULT_TEXT);
   if (!isRecord(res)) throw new TesterError("bad_result", "run result is not a JSON object");
   const field = (k: string): Json | undefined => (hasOwn(res, k) ? res[k] : undefined);
   const code = field("exitCode");
@@ -122,9 +134,10 @@ export type ModuleStatus =
  */
 export function moduleStatus(head: string, plan: string, evidence: string): ModuleStatus {
   if (typeof head !== "string" || !SHA_RE.test(head)) throw new TesterError("bad_input", "head is not 40 lower-case hex");
-  const pl = readText(plan);
+  const pl = readText(plan, MAX_PLAN_TEXT);
   // A plan is exactly what testPlan returns: `{entries, dropped}` (pre-review nit).
   const raw = isRecord(pl) && exactKeys(pl, ["dropped", "entries"]) && Array.isArray(pl.dropped) ? pl.entries : undefined;
+  if (!isRecord(pl)) throw new TesterError("bad_input", "plan is not a list of plan entries");
   if (!Array.isArray(raw) || raw.length > MAX_PLAN) throw new TesterError("bad_input", "plan is not a list of plan entries");
   const entries: PlanEntry[] = [];
   for (const r of raw) {
@@ -136,10 +149,20 @@ export function moduleStatus(head: string, plan: string, evidence: string): Modu
   const byId = new Map<string, PlanEntry>();
   for (const e of entries) byId.set(e.id.toLowerCase(), e);
   if (byId.size !== entries.length) throw new TesterError("bad_input", "plan repeats a test id");
+  // Codex PR359-r1: `dropped` is only what testPlan writes: `{id, reason: "unselected:<build-standard module>"}`, never a
+  // floor test (testPlan always keeps F1–F3), and no id twice across entries and dropped.
+  const ids = new Set(byId.keys());
+  for (const d of pl.dropped as Json[]) {
+    if (!isRecord(d) || !exactKeys(d, ["id", "reason"]) || typeof d.id !== "string" || !TEST_RE.test(d.id) || typeof d.reason !== "string") throw new TesterError("bad_input", "plan drops a test testPlan would not drop");
+    const m = /^unselected:(.*)$/.exec(d.reason);
+    if (m === null || !MODULE_RE.test(m[1] as string) || ids.has(d.id.toLowerCase())) throw new TesterError("bad_input", "plan drops a test testPlan would not drop");
+    ids.add(d.id.toLowerCase());
+  }
+  if (entries.length + (pl.dropped as Json[]).length > MAX_PLAN) throw new TesterError("bad_input", "plan holds more tests than a contract may");
   if (entries.length === 0) return { status: "blocked", reason: "no-tests", failing: [], missing: [] };
   const planKey = new Map<PlanEntry, string>(entries.map((e) => [e, keyOf(e)]));
 
-  const rows = readText(evidence);
+  const rows = readText(evidence, MAX_LIST_TEXT);
   if (!Array.isArray(rows)) throw new TesterError("bad_input", "evidence is not a JSON list");
   const failed = new Set<string>();
   const passed = new Set<string>();
