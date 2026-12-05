@@ -213,7 +213,8 @@ function headRows(head: string, evidence: unknown): HeadRow[] {
       if (typeof e === "object" && e !== null && !types.isProxy(e) && !Array.isArray(e)) {
         const proto: unknown = Object.getPrototypeOf(e);
         const d = proto === Object.prototype || proto === null ? Object.getOwnPropertyDescriptor(e, "commitSha") : undefined;
-        if (d !== undefined && "value" in d && d.enumerable === true && typeof d.value === "string" && low(d.value) !== head) continue;
+        // Codex PR343-r4: enumerable or not, an own data `commitSha` naming another commit drops the row.
+        if (d !== undefined && "value" in d && typeof d.value === "string" && low(d.value) !== head) continue;
       }
     } catch {
       bad("an evidence row is not plain data");

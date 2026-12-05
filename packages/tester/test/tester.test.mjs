@@ -171,6 +171,12 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   // Pre-review: a malformed row on an older commit is dropped, never refused; exactly 10,000 head rows are accepted.
   assert.deepEqual(moduleStatus(H, plan, [{ commitSha: "b".repeat(40), testId: 5 }, ok(H, a), ok(H, b)]), { status: "green" });
   assert.deepEqual(moduleStatus(H, plan, [...Array.from({ length: 9_999 }, () => ok(H, a)), ok(H, b)]), { status: "green" });
+  // Codex PR343-r4: a non-enumerable own commitSha naming an older commit drops the row too.
+  const hidden = Object.defineProperty({ testId: "AT1" }, "commitSha", { value: "b".repeat(40), enumerable: false });
+  assert.deepEqual(moduleStatus(H, plan, [hidden, ok(H, a), ok(H, b)]), { status: "green" });
+  // One on the head is still not plain data: refused, never dropped.
+  const hiddenHead = Object.defineProperty({ testId: "AT1" }, "commitSha", { value: H, enumerable: false });
+  assert.equal(code(() => moduleStatus(H, plan, [hiddenHead, ok(H, a), ok(H, b)])), "bad_input");
   // More rows on the head than any plan needs is refused as malformed.
   assert.equal(code(() => moduleStatus(H, plan, Array.from({ length: 10_001 }, () => ok(H, a)))), "bad_input");
   // A list with a hole is still refused, wherever the hole is.
