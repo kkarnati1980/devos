@@ -64,13 +64,13 @@ test("AT6: a log with a secret pattern bypasses the reader; the full log is used
   assert.equal(looksSecret(leaky), true);
   assert.equal(looksSecret(passLog), false);
   // Pre-review: ordinary test output is not a secret and keeps its names (case-sensitive shapes, a word boundary on sk-).
-  for (const ok of ["not ok 7 - risk-assessment passes", "DISK-USAGE-REPORT ok", "akiaabcdefghijklmnop"]) {
+  for (const ok of ["not ok 7 - risk-assessment passes", "DISK-USAGE-REPORT ok", "akiaabcdefghijklmnop", "ok 3 - task-list renders", "desk-top"]) {
     assert.equal(looksSecret(ok), false, ok);
     assert.equal(redactLog(ok), ok);
   }
   assert.equal(looksSecret("PASSWORD = hunter22"), true, "the keyword rule ignores case");
   // Codex PR347-r1: M0.3's shape: dots and asterisks in an sk- value, with a short first segment, are still caught.
-  for (const leak of [`key sk-ab.${"c".repeat(20)}`, "sk-a.b", "sk-ant-ab*cd", `sk-proj.${"Q".repeat(5)}*${"R".repeat(5)}`]) {
+  for (const leak of [`key sk-ab.${"c".repeat(20)}`, "sk-a.b", "sk-ant-ab*cd", `sk-proj.${"Q".repeat(5)}*${"R".repeat(5)}`, "sk-abc123", "KEY=sk-x", "AUTH_sk-x9", "(sk-1)"]) {
     assert.equal(looksSecret(leak), true, leak);
     assert.ok(!redactLog(leak).includes("sk-"), leak);
     assert.equal(shouldRead(passLog + leak, true), false, leak);

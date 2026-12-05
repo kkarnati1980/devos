@@ -36,6 +36,11 @@ const SECRET_SOURCES: readonly (readonly [string, string])[] = [
   ["sk-ant-[A-Za-z0-9_*.-]{8,}", ""],
   ["sk-[A-Za-z0-9_*.-]{16,}", ""],
   ["sk-[A-Za-z0-9_-]*[.*][A-Za-z0-9_*.-]*", ""],
+  // Design note "M0.3's shape at a word start" (Codex PR347-r2): M0.3's redactor verbatim (`sk-` and one or more of
+  // `[A-Za-z0-9_*.-]`) whenever `sk-` is not the tail of a lower-case word, so a short standalone value (`sk-abc123`,
+  // `=sk-x`, `AUTH_sk-x`) is caught at any length; only words such as `risk-assessment` or `task-list` are left, and
+  // a long value glued to a word is still caught by the rules above.
+  ["(?<![a-z])sk-[A-Za-z0-9_*.-]+", ""],
   ["gh[pousr]_[A-Za-z0-9]{20,}", ""],
   ["github_pat_[A-Za-z0-9_]{20,}", ""],
   ["lin_api_[A-Za-z0-9]{16,}", ""],
