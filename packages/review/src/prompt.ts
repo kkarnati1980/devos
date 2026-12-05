@@ -52,7 +52,7 @@ export function reviewGuidelinesSection(rulesMd: string): string {
     // span between triple backticks is text, not a fence opener.
     const m = raw && (raw[1] as string)[0] === "`" && (raw[2] as string).includes("`") ? null : raw;
     if (fence === null && m) fence = { ch: (m[1] as string)[0] as string, len: (m[1] as string).length };
-    else if (fence !== null && m && (m[1] as string)[0] === fence.ch && (m[1] as string).length >= fence.len && (m[2] as string).trim() === "") fence = null;
+    else if (fence !== null && m && (m[1] as string)[0] === fence.ch && (m[1] as string).length >= fence.len && /^[ \t]*$/.test(m[2] as string)) fence = null; // Codex PR349-r2: only spaces or tabs may follow a closing fence (CommonMark), never another whitespace character
     heading.push(fence === null && !m && l.startsWith("## "));
   }
   if (fence !== null) throw new ReviewError("bad_input", "rules.md has a code fence that never closes");
