@@ -19,11 +19,11 @@ export const EVIDENCE_KEYS = Object.freeze(["command", "commitSha", "cwd", "exit
 const ENTRY_KEYS = ["command", "cwd", "id", "module", "requirementIds", "timeoutSec"];
 /**
  * Design note "Data crosses as text" (#357 closed at the review-round limit): every input of this file is JSON text,
- * at most MAX_TEXT UTF-16 units, checked by its length (an O(1) read) before it is parsed. JSON.parse returns only
+ * at most MAX_TEXT UTF-16 units (16 Mi; the worst shape, a flood of empty objects, parses to about 0.5 GB in a few seconds), checked by its length (an O(1) read) before it is parsed. JSON.parse returns only
  * fresh plain data (no accessor, Proxy, prototype, symbol key, shared reference or cycle), so no caller code runs here
  * and every later step is linear in text the call has already bounded.
  */
-const MAX_TEXT = 64 * 2 ** 20;
+const MAX_TEXT = 16 * 2 ** 20;
 /** Decision 5 ("Only head rows count"): rows on the head per call; more is refused as malformed. */
 const MAX_HEAD_ROWS = 10_000;
 const MAX_PLAN = 500;
@@ -123,7 +123,8 @@ export type ModuleStatus =
 export function moduleStatus(head: string, plan: string, evidence: string): ModuleStatus {
   if (typeof head !== "string" || !SHA_RE.test(head)) throw new TesterError("bad_input", "head is not 40 lower-case hex");
   const pl = readText(plan);
-  const raw = isRecord(pl) && hasOwn(pl, "entries") ? pl.entries : undefined;
+  // A plan is exactly what testPlan returns: `{entries, dropped}` (pre-review nit).
+  const raw = isRecord(pl) && exactKeys(pl, ["dropped", "entries"]) && Array.isArray(pl.dropped) ? pl.entries : undefined;
   if (!Array.isArray(raw) || raw.length > MAX_PLAN) throw new TesterError("bad_input", "plan is not a list of plan entries");
   const entries: PlanEntry[] = [];
   for (const r of raw) {

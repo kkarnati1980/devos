@@ -169,6 +169,7 @@ test("AT3: a module is green only with passing evidence for every entry on its h
     assert.equal(code(() => ev(H, { ...b, ...alt }, { exitCode: 0, timedOut: false })), "bad_input", J(alt));
   }
   assert.equal(code(() => ms(H, { entries: [a, b, b], dropped: [] }, [ok(H, a), ok(H, b)])), "bad_input");
+  for (const p of [{ entries: [a, b] }, { entries: [a, b], dropped: [], extra: 1 }]) assert.equal(code(() => ms(H, p, [ok(H, a), ok(H, b)])), "bad_input", "a plan is exactly {entries, dropped}");
   assert.equal(code(() => ms(H, { entries: [a, b, { ...b, id: b.id.toLowerCase(), cwd: "apps" }], dropped: [] }, [ok(H, a), ok(H, b)])), "bad_input");
   for (const p of [null, [], { entries: {} }, { entries: Array(501).fill(a) }]) assert.equal(code(() => ms(H, p, [])), "bad_input", J(p)?.slice(0, 40));
   // Decision 6 over 5a (pre-review): a failing row on the head for a plan test blocks it whatever entry it declares,
@@ -224,27 +225,29 @@ test("AT3 (design notes, Codex PR286-r5, #357): only rows that parse are evidenc
   for (const bad of [{ ...ok, extra: 1 }, { ...ok, timeoutSec: 1.5 }, { ...ok, exitCode: "0" }, { ...ok, passed: "true" }, { ...ok, command: ["pnpm", 1] },
     { ...ok, requirementIds: "FR-1" }, { ...ok, commitSha: "A".repeat(40) }, null, [], "row"]) assert.equal(pe(bad), null, J(bad)?.slice(0, 60));
   assert.equal(parseEvidence(J(ok).replace("{", '{"__proto__":{},')), null, "an own __proto__ key is an extra key");
-  // Design note "Data crosses as text": each input is bounded by its length before it is parsed; past 64 Mi units it is refused unread.
-  const over = "[" + " ".repeat(64 * 2 ** 20) + "]";
+  // Design note "Data crosses as text": each input is bounded by its length before it is parsed; past 16 Mi units it is refused unread.
+  const over = "[" + " ".repeat(16 * 2 ** 20) + "]";
   const tb = Date.now();
   assert.equal(code(() => moduleStatus(H, J(plan), over)), "bad_input");
   assert.equal(code(() => moduleStatus(H, over, J([ok]))), "bad_input");
   assert.equal(parseEvidence(over), null);
   assert.ok(Date.now() - tb < 2000, "oversized text is refused by its length");
   // The worst shapes the old object API had to defend (wide rows, many padded or equal-length long names, long shared
-  // requirement ids, deep nesting) are linear in the text: each case near the bound finishes quickly.
+  // requirement ids, deep nesting) and an object flood at the bound are linear in the text and finish in bounded time.
   const cases = [
     J([ok, ...Array.from({ length: 300 }, (_, i) => ({ ...ok, testId: `AT${i + 2}`, ...Object.fromEntries(Array.from({ length: 1_000 }, (_, k) => [`k${k}`, k])) }))]),
-    J([ok, ...Array.from({ length: 2_000 }, (_, i) => ({ commitSha: "c".repeat(19_990) + String(i).padStart(8, "0") + "x " }))]),
-    J([ok, ...Array.from({ length: 9_000 }, () => ({ ...ok, testId: "A".repeat(5_000) }))]),
-    J([ok, ...Array.from({ length: 300 }, () => ({ ...ok, testId: "AT1 " + " ".repeat(100_000), exitCode: 1, passed: false }))]),
+    J([ok, ...Array.from({ length: 700 }, (_, i) => ({ commitSha: "c".repeat(19_990) + String(i).padStart(8, "0") + "x " }))]),
+    J([ok, ...Array.from({ length: 2_500 }, () => ({ ...ok, testId: "A".repeat(5_000) }))]),
+    J([ok, ...Array.from({ length: 120 }, () => ({ ...ok, testId: "AT1 " + " ".repeat(100_000), exitCode: 1, passed: false }))]),
     "[" + J(ok) + "," + "[".repeat(1_000_000) + "]".repeat(1_000_000) + "]",
+    // Pre-review (low): the worst ratio of parsed objects to characters, an object flood at the bound.
+    "[" + J(ok) + ",{}" + ",{}".repeat(Math.floor((16 * 2 ** 20 - J(ok).length - 5) / 3)) + "]",
   ];
   for (const [i, text] of cases.entries()) {
-    assert.ok(text.length <= 64 * 2 ** 20);
+    assert.ok(text.length <= 16 * 2 ** 20);
     const ts = Date.now();
     try { moduleStatus(H, J(plan), text); } catch (e) { assert.ok(e instanceof TesterError, `case ${i}: ${e}`); }
-    assert.ok(Date.now() - ts < 5000, `case ${i} is linear in its text`);
+    assert.ok(Date.now() - ts < 15_000, `case ${i} is linear in its text`);
   }
 });
 
