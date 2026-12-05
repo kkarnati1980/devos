@@ -56,11 +56,11 @@ test("AT14: the configured effort (and a model override) is passed to codex exec
 });
 
 test("AT15: an effort outside low/medium/high falls back to medium, a bad model name to the default, with a warning", () => {
-  for (const v of ["", "minimal", "xhigh", "MEDIUM", "low high", "low;rm -rf /", '"', "$(id)", "medium\"x"]) {
+  for (const v of ["", "minimal", "xhigh", "MEDIUM", "low high", "low medium", "medium high", "low medium high", "low;rm -rf /", '"', "$(id)", "medium\"x"]) {
     const { out, err } = settings(`CODEX_REASONING_EFFORT=${v}\n`);
     assert.equal(out, "effort=medium model=default", v);
     assert.match(err, /CODEX_REASONING_EFFORT .* is not one of low, medium, high; using medium/, v);
-    if (v.length > 2) assert.ok(!err.includes(v), "the warning does not echo the value");
+    if (v.length > 0) assert.ok(!err.includes(v), `the warning does not echo the value ${v}`);
   }
   for (const m of ["-x", "a b", "a;b", "x".repeat(65), "gpt/5", "$(id)"]) {
     const { out, err } = settings(`CODEX_REASONING_EFFORT=low\nCODEX_MODEL=${m}\n`);
@@ -83,6 +83,7 @@ test("AT16: every Codex run appends a cost line with the tokens Codex reported; 
   assert.equal(tokens("no report here\n"), "unknown");
   assert.equal(tokens('+ echo "tokens used: 999999"\n  evidence: tokens used: 5 in the diff\n'), "unknown"); // quoted text is not a report
   assert.equal(tokens("tokens used: 99999999999999999999\n"), "unknown");
+  assert.equal(tokens("codex\n diff context\n tokens used: 999\n\ttokens used\n12\n"), "unknown"); // indented (quoted) lines are not reports
   assert.equal(execFileSync("bash", ["-c", 'source "$1"; codex_tokens /nonexistent/log', "x", SCRIPT], { encoding: "utf8" }).trim(), "unknown");
 
   const log = path.join(d, "codex.log"); fs.writeFileSync(log, "tokens used: 4,321\n");

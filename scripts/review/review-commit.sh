@@ -154,7 +154,6 @@ PY
 # from CONF, a KEY=VALUE file that is parsed, never sourced. A missing file gives the defaults. An effort outside the
 # three allowed values, or a model name outside [A-Za-z0-9._:-], fails closed to the default with a warning that does
 # not echo the value. Unknown keys, blank lines and # comments are ignored; the last line for a key wins.
-REVIEW_EFFORTS=" low medium high "
 MODEL_RE='^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789][ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-]{0,63}$'
 review_settings() {
   local conf="$1" line key val effort="" model="" have_effort=0
@@ -169,8 +168,10 @@ review_settings() {
     done <"$conf"
   fi
   if [[ "$have_effort" -eq 1 ]]; then
-    if [[ -n "$effort" && "$REVIEW_EFFORTS" == *" $effort "* ]]; then REVIEW_EFFORT="$effort"
-    else echo "  warning: CODEX_REASONING_EFFORT in $conf is not one of low, medium, high; using medium" >&2; fi
+    case "$effort" in  # exact words only (pre-review M1: a substring test let "low medium" through)
+      low|medium|high) REVIEW_EFFORT="$effort" ;;
+      *) echo "  warning: CODEX_REASONING_EFFORT in $conf is not one of low, medium, high; using medium" >&2 ;;
+    esac
   fi
   if [[ -n "$model" ]]; then
     if [[ "$model" =~ $MODEL_RE ]]; then REVIEW_MODEL="$model"
@@ -186,7 +187,8 @@ run_codex() {
   timeout 900 codex "${args[@]}" "$1" </dev/null >"$3" 2>&1
 }
 # codex_tokens LOG: prints the total tokens of the last "tokens used" line Codex wrote to LOG (the number may follow on
-# the same line or the next, with thousands commas), or "unknown". Only a line that is the report itself counts, so
+# the same line or the next, with thousands commas), or "unknown". Only a line that is the report itself counts (it
+# starts at column 0, optionally after a [timestamp]; a quoted diff line starts with a space, + or -), so
 # quoted diff or verdict text that mentions tokens does not. The figure is for the weekly cost check, never a gate.
 codex_tokens() {
   python3 -I - "$1" <<'PY'
@@ -196,7 +198,7 @@ try:
 except OSError:
     print("unknown"); sys.exit(0)
 t = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", t)
-m = re.findall(r"(?mi)^[ \t]*(?:\[[^\]\n]*\][ \t]*)?tokens used:?[ \t]*(?:\r?\n[ \t]*)?([0-9][0-9,]{0,19})[ \t]*\r?$", t)
+m = re.findall(r"(?mi)^(?:\[[^\]\n]*\][ \t]*)?tokens used:?[ \t]*(?:\r?\n[ \t]*)?([0-9][0-9,]{0,19})[ \t]*\r?$", t)
 n = m[-1].replace(",", "") if m else ""
 print(n if n.isdigit() and len(n) <= 15 else "unknown")
 PY
