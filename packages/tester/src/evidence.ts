@@ -1,7 +1,7 @@
 // M3.3-a2 (docs/modules/M3.3.md, decisions 4–6, design notes "Evidence rows are parsed, never trusted" and
 // "Data crosses as text"): evidence from the raw exit code only, per SHA, and the block rule.
 import { TesterError } from "./errors.js";
-import { MODULE_ID, TEST_ID, validPlanEntry, type PlanEntry } from "./plan.js";
+import { MAX_PLAN_TEXT, MODULE_ID, TEST_ID, validPlanEntry, type PlanEntry } from "./plan.js";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 /** Design note "No exported value is validation state": validation reads only SHA_RE; this export is a frozen copy for callers. */
@@ -29,7 +29,6 @@ const ENTRY_KEYS = ["command", "cwd", "id", "module", "requirementIds", "timeout
  * per entry of the largest plan plus 10 000 rows of fixed fields). The worst shape at MAX_LIST_TEXT, a flood of empty
  * objects, parses to about 0.5 GB in a few seconds.
  */
-const MAX_PLAN_TEXT = 2 * 2 ** 20;
 const MAX_ROW_TEXT = MAX_PLAN_TEXT + 4096;
 const MAX_LIST_TEXT = 16 * 2 ** 20;
 const MAX_RESULT_TEXT = 64 * 1024;
@@ -38,7 +37,8 @@ const MAX_HEAD_ROWS = 10_000;
 const MAX_PLAN = 500;
 /** A name (test id, commit) longer than this after trimming names nothing. */
 const MAX_NAME = 256;
-const MAX_REF = 500;
+/** An artifact reference: 1–500 printable ASCII characters, so a row's fixed fields stay under 1 Ki of text. */
+const REF_RE = /^[\x20-\x7e]{1,500}$/;
 const TEST_RE = new RegExp(TEST_ID.source);
 const MODULE_RE = new RegExp(MODULE_ID.source);
 
@@ -81,7 +81,7 @@ function rowOf(v: Json | undefined): Evidence | null {
   if (typeof commitSha !== "string" || !SHA_RE.test(commitSha) || provenance !== "tool_result" || typeof passed !== "boolean") return null;
   if (exitCode !== null && !(typeof exitCode === "number" && Number.isSafeInteger(exitCode))) return null;
   if (passed && exitCode !== 0) return null;
-  if (outputRef !== null && !(typeof outputRef === "string" && outputRef.length > 0 && outputRef.length <= MAX_REF)) return null;
+  if (outputRef !== null && !(typeof outputRef === "string" && REF_RE.test(outputRef))) return null;
   if (entryOf({ id: testId, module, requirementIds, command, cwd, timeoutSec } as Json) === null) return null;
   return v as unknown as Evidence;
 }
@@ -108,7 +108,7 @@ export function evidenceFor(commitSha: string, entry: string, result: string): E
   const nil = (x: Json | undefined): boolean => x === undefined || x === null;
   const clean = field("timedOut") === false && nil(field("signal")) && nil(field("error"));
   const out = field("outputRef");
-  const ref = typeof out === "string" && out.length > 0 && out.length <= MAX_REF ? out : null;
+  const ref = typeof out === "string" && REF_RE.test(out) ? out : null;
   return {
     commitSha, testId: en.id, module: en.module, requirementIds: en.requirementIds, command: en.command, cwd: en.cwd, timeoutSec: en.timeoutSec,
     exitCode, passed: exitCode === 0 && clean, outputRef: ref, provenance: "tool_result",
@@ -156,6 +156,8 @@ export function moduleStatus(head: string, plan: string, evidence: string): Modu
     if (!isRecord(d) || !exactKeys(d, ["id", "reason"]) || typeof d.id !== "string" || !TEST_RE.test(d.id) || typeof d.reason !== "string") throw new TesterError("bad_input", "plan drops a test testPlan would not drop");
     const m = /^unselected:(.*)$/.exec(d.reason);
     if (m === null || !MODULE_RE.test(m[1] as string) || ids.has(d.id.toLowerCase())) throw new TesterError("bad_input", "plan drops a test testPlan would not drop");
+    // testPlan never drops a module it keeps.
+    if (entries.some((e) => e.module === m[1])) throw new TesterError("bad_input", "plan drops a test testPlan would not drop");
     ids.add(d.id.toLowerCase());
   }
   if (entries.length + (pl.dropped as Json[]).length > MAX_PLAN) throw new TesterError("bad_input", "plan holds more tests than a contract may");

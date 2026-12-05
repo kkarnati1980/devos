@@ -200,7 +200,7 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   assert.equal(hugeCode.exitCode, null);
   assert.equal(hugeCode.passed, false);
   const good = ev(H, a, { exitCode: 0, timedOut: false });
-  for (const alt of [{ passed: true, exitCode: null }, { outputRef: "" }, { outputRef: "r".repeat(501) }, { outputRef: 7 }]) assert.equal(pe({ ...good, ...alt }), null, J(alt).slice(0, 60));
+  for (const alt of [{ passed: true, exitCode: null }, { outputRef: "" }, { outputRef: "r".repeat(501) }, { outputRef: 7 }, { outputRef: "\u0000" }, { outputRef: "é" }]) assert.equal(pe({ ...good, ...alt }), null, J(alt).slice(0, 60));
   assert.notEqual(pe({ ...good, passed: false }), null, "a clean exit 0 with a timeout is a failing row evidenceFor can write");
   assert.equal(ev(H, a, { exitCode: 0, timedOut: false, outputRef: "r".repeat(501) }).outputRef, null);
   // Codex PR359-r1: input text must be canonical JSON, so a duplicate member, whitespace or an exit code written as a
@@ -223,6 +223,13 @@ test("AT3: a module is green only with passing evidence for every entry on its h
     assert.equal(code(() => ms(H, { entries: [a, b], dropped: [d] }, [ok(H, a), ok(H, b)])), "bad_input", J(d));
   }
   assert.equal(code(() => ms(H, { entries: [a, b], dropped: [{ id: "AT9", reason: "unselected:SM-02" }, { id: "at9", reason: "unselected:SM-03" }] }, [])), "bad_input");
+  const keptSm = testPlan({ contractTests: [t("AT1", "SM-02")], selected: ["SM-02"] });
+  assert.equal(code(() => ms(H, { entries: keptSm.entries, dropped: [{ id: "AT9", reason: "unselected:SM-02" }] }, [])), "bad_input", "a kept module is never dropped");
+  // Pre-review: testPlan refuses a plan whose text is over the bound moduleStatus reads, so its output is always readable.
+  const wideArgs = Array.from({ length: 100 }, (_, i) => t(`AT${i + 1}`, undefined, { command: ["node", ...Array(63).fill("a".repeat(400))] }));
+  assert.equal(code(() => testPlan({ contractTests: wideArgs, selected: [] })), "bad_plan");
+  const fits = testPlan({ contractTests: wideArgs.slice(0, 80), selected: [] });
+  assert.deepEqual(ms(H, fits, fits.entries.map((e) => ok(H, e))), { status: "green" });
   // Codex PR359-r1: a plan entry within the plan bound always yields a row that parses, and the largest plan has room
   // for two rows per entry in the evidence list.
   const near = testPlan({ contractTests: [t("AT1", null, { requirementIds: Array.from({ length: 20 }, (_, i) => `R${i}-${"X".repeat(104_000)}`) })], selected: [] });

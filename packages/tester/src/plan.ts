@@ -40,6 +40,8 @@ export interface ContractTest {
   cwd: string;
   timeoutSec?: number;
 }
+/** Codex PR359-r1 (M3.3-a2, design note "Data crosses as text"): a plan's JSON text is at most this many UTF-16 units; testPlan refuses a larger plan so moduleStatus always accepts testPlan's output. */
+export const MAX_PLAN_TEXT = 2 * 2 ** 20;
 export interface PlanEntry { id: string; module: string | null; requirementIds: string[]; command: string[]; cwd: string; timeoutSec: number }
 export interface Dropped { id: string; reason: string }
 export interface TestPlan { entries: PlanEntry[]; dropped: Dropped[] }
@@ -216,5 +218,6 @@ function planOf(input: { contractTests: unknown; selected: unknown }): TestPlan 
     }
     entries.push({ id: t.id, module: mod, requirementIds: [...t.requirementIds], command: [...t.command], cwd: t.cwd, timeoutSec: t.timeoutSec ?? TIMEOUT.defaultSec });
   });
+  if (JSON.stringify({ entries, dropped }).length > MAX_PLAN_TEXT) throw new TesterError("bad_plan", "the plan's text is larger than any module needs");
   return { entries, dropped };
 }
