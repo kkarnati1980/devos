@@ -52,30 +52,31 @@ test("AT6: a log with a secret pattern bypasses the reader; the full log is used
     const out = redactLog(`x ${leak} y`);
     assert.ok(!out.includes("sk-") && !out.includes(tail) && !out.includes("AKIA"), `${leak} => ${out}`);
   }
-  // A PEM block, from its BEGIN line to its END line, or to the end of the log when there is no END (assembled at run
-  // time so the repo's secret scan never sees a key block in source).
+  // Design note "A private-key BEGIN line ends what the model reads" (Codex PR354-r1/r2): from the token holding the
+  // first BEGIN line, the rest of the log is one `[redacted]`; no END line is trusted (assembled at run time so the
+  // repo's secret scan never sees a key block in source).
   const pk = ["PRIVATE", "KEY"].join(" ");
   const pem = `-----BEGIN RSA ${pk}-----\nMIIEow\nQQQQ\n-----END RSA ${pk}-----\n`;
-  assert.equal(redactLog(`before\n${pem}after`), "before\n[redacted]\nafter");
+  assert.equal(redactLog(`before\n${pem}after`), "before\n[redacted]");
   assert.equal(redactLog(`a\n-----BEGIN ${pk}-----\nMIIEow\nrest of log`), "a\n[redacted]");
-  assert.equal(redactLog(`${pem}${pem}x`), "[redacted]\n[redacted]\nx");
-  // Codex PR354-r1: an END line of another type inside a block does not end it; only the END of its own type does.
   const ecBody = "MHcCAQEEIBodyOfTheEcKeyNotReal";
-  const mixed = `-----BEGIN EC ${pk}-----\nMHcC\n-----END RSA ${pk}-----\n${ecBody}\n-----END EC ${pk}-----\nafter`;
-  assert.equal(redactLog(mixed), "[redacted]\nafter");
-  assert.equal(redactLog(`-----BEGIN EC ${pk}-----\nMHcC\n-----END RSA ${pk}-----\n${ecBody}\nrest`), "[redacted]");
-  assert.equal(redactLog(`-----BEGIN ${pk}-----\nMIIE\n-----END RSA ${pk}-----\n${ecBody}`), "[redacted]", "an untyped BEGIN is not ended by a typed END");
-  // Pre-review: interleaved output opening a second block before the first ends; the cut runs until both are closed.
-  const inner = `-----BEGIN RSA ${pk}-----\n-----BEGIN EC ${pk}-----\nRSABODY1\nECBODY1\n-----END RSA ${pk}-----\nECBODY2SECRET\n-----END EC ${pk}-----\nafter`;
-  assert.equal(redactLog(inner), "[redacted]\nafter");
-  const workers = `[w1] -----BEGIN RSA ${pk}-----\n[w2] -----BEGIN RSA ${pk}-----\n[w1] AAAA\n[w2] BBBB\n[w1] -----END RSA ${pk}-----\n[w2] BBBBSECRET\n[w2] -----END RSA ${pk}-----\n[w1] done`;
-  assert.equal(redactLog(workers), "[w1] [redacted]\n[w1] done");
-  // Pre-review r3: an END line glued to the next BEGIN line (two PEM files joined with no newline) cuts both blocks.
-  assert.equal(redactLog(`-----BEGIN RSA ${pk}-----\nA\n-----END RSA ${pk}----------BEGIN EC ${pk}-----\nSECRET9\n-----END EC ${pk}-----\nafter`), "[redacted][redacted]\nafter");
-  assert.equal(redactLog(`-----BEGIN ${pk}-----\nA\n-----END ${pk}-----x-----BEGIN ${pk}-----\nSECRET11\n-----END ${pk}----- after`), "[redacted][redacted] after");
-  // Pre-review r4 (low): a look-alike `-----BEGIN` glued in a value after an END line does not split the value.
-  const lookAlike = redactLog(`-----BEGIN ${pk}-----\nX\n-----END ${pk}-----sk------BEGINabcdefghijklmn tail`);
-  assert.equal(lookAlike, "[redacted] tail");
+  const cases = [
+    `${pem}${pem}x`,
+    // Codex PR354-r1: an END line of another type.
+    `-----BEGIN EC ${pk}-----\nMHcC\n-----END RSA ${pk}-----\n${ecBody}\n-----END EC ${pk}-----\nafter`,
+    // Codex PR354-r2: a diagnostic quoting an END line of the same type between body lines.
+    `-----BEGIN RSA ${pk}-----\nMIIE\nerror: expected '-----END RSA ${pk}-----' here\n${ecBody}\n-----END RSA ${pk}-----\nafter`,
+    `-----BEGIN RSA ${pk}-----\nMIIE\n-----END RSA ${pk}-----\n${ecBody}\n-----END RSA ${pk}-----`,
+    // Interleaved worker output and an END line glued to the next BEGIN line.
+    `[w1] -----BEGIN RSA ${pk}-----\n[w2] -----BEGIN RSA ${pk}-----\n[w1] AAAA\n[w1] -----END RSA ${pk}-----\n[w2] ${ecBody}\n[w2] -----END RSA ${pk}-----`,
+    `-----BEGIN RSA ${pk}-----\nA\n-----END RSA ${pk}----------BEGIN EC ${pk}-----\n${ecBody}\n-----END EC ${pk}-----\nafter`,
+    `-----BEGIN ${pk}-----\nX\n-----END ${pk}-----sk------BEGIN${ecBody} tail`,
+  ];
+  for (const c of cases) {
+    const out = redactLog(c);
+    assert.ok(out.endsWith("[redacted]") && !out.includes(ecBody) && !out.includes("MIIE") && !out.includes("after"), `${JSON.stringify(c).slice(0, 80)} => ${out}`);
+  }
+  assert.equal(redactLog(`[w1] ok\n[w1] -----BEGIN RSA ${pk}-----\nx`), "[w1] ok\n[w1] [redacted]");
   assert.equal(redactLog(`x -----END RSA ${pk}----- y`), `x -----END RSA ${pk}----- y`, "a lone END line is not a block");
   // Planted values are gone wherever they sit.
   const values = [key, `ghp_${"b".repeat(36)}`, `lin_api_${"c".repeat(20)}`, `AKIA${"D".repeat(16)}`, `github_pat_${"e".repeat(25)}`, "sk-x.y"];
@@ -109,12 +110,10 @@ test("AT6: a log with a secret pattern bypasses the reader; the full log is used
   }
   assert.ok(planted > 500, `planted ${planted}`);
   assert.ok(!redactLog(`xsk-abcdefghijk-----BEGIN ${pk}-----\nMIIEow`).includes("abcdefghijk"));
-  // Pre-review r2: a secret glued after a PEM END line crosses the cut, which the residual check cannot see.
+  // A secret glued after a PEM END line is inside the cut.
   const gluedEnd = `-----BEGIN ${pk}-----\nMIIEow\n-----END ${pk}------password test-key-not-real tail`;
-  const apiAfterEnd = `-----BEGIN ${pk}-----\nMIIEow\n-----END ${pk}-----api key= test-key-not-real tail`;
-  assert.ok(!redactLog(apiAfterEnd).includes("not-real"), redactLog(apiAfterEnd));
   assert.equal(looksSecret(gluedEnd), true);
-  assert.equal(redactLog(gluedEnd), "[redacted] [redacted] tail");
+  assert.equal(redactLog(gluedEnd), "[redacted]");
   assert.throws(() => redactLog(42), (e) => e instanceof TesterError && e.code === "bad_input");
 });
 
