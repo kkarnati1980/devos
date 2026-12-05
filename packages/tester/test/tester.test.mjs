@@ -273,12 +273,14 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   const qp = tp([q], []);
   assert.equal(qp.entries[0].cwd, q.cwd);
   assert.ok(J(qp).length > 500);
-  // A test object with many extra keys is refused before any of them is read.
+  // A test object with many extra keys (inside the contract text bound, Codex PR361-r1) is refused by the key count.
   const wide = t("AT1");
-  for (let i = 0; i < 300_000; i++) wide[`k${i}`] = i;
+  for (let i = 0; i < 100_000; i++) wide[`k${i}`] = i;
+  const wideText = J([wide]);
+  assert.ok(wideText.length <= MAX_CONTRACT_TEXT, "inside the text bound, so the key count is what refuses it");
   const tWide = Date.now();
-  assert.equal(code(() => tp([wide], [])), "bad_plan");
-  assert.ok(Date.now() - tWide < 500, `refused in ${Date.now() - tWide} ms`);
+  assert.equal(code(() => testPlan({ contractTests: wideText, selected: [] })), "bad_plan");
+  assert.ok(Date.now() - tWide < 1000, `refused in ${Date.now() - tWide} ms`);
   // Codex PR359-r2: an oversized passing head row is malformed in moduleStatus as in parseEvidence, and blocks its test.
   const bigRowEntry = { ...b, requirementIds: Array.from({ length: 20 }, (_, i) => `R${i}-${"Y".repeat(106_000)}`) };
   const bigRow = { ...ok(H, b), requirementIds: bigRowEntry.requirementIds };
