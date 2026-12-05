@@ -31,8 +31,11 @@ const SECRET_SOURCES: readonly (readonly [string, string])[] = [
   // [source, flags]: exactly as M1.6 writes them, case-sensitive with no word boundary (pre-review: a boundary let
   // `key%3Dsk-…` and `\\nsk-…` through; a case-insensitive `sk-` redacted "risk-assessment"); only the keyword rule
   // ignores case. A long kebab-case word after `sk-` is redacted too: that is the safe direction.
-  ["sk-ant-[A-Za-z0-9_-]{8,}", ""],
-  ["sk-[A-Za-z0-9_-]{16,}", ""],
+  // Codex PR347-r1: M0.3's `sk-` value also holds `.` and `*`. Those count towards the length, and a value that holds
+  // either is a secret at any length, as M0.3's redactor treats it (the safe direction).
+  ["sk-ant-[A-Za-z0-9_*.-]{8,}", ""],
+  ["sk-[A-Za-z0-9_*.-]{16,}", ""],
+  ["sk-[A-Za-z0-9_-]*[.*][A-Za-z0-9_*.-]*", ""],
   ["gh[pousr]_[A-Za-z0-9]{20,}", ""],
   ["github_pat_[A-Za-z0-9_]{20,}", ""],
   ["lin_api_[A-Za-z0-9]{16,}", ""],

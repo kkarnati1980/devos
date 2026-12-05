@@ -69,6 +69,12 @@ test("AT6: a log with a secret pattern bypasses the reader; the full log is used
     assert.equal(redactLog(ok), ok);
   }
   assert.equal(looksSecret("PASSWORD = hunter22"), true, "the keyword rule ignores case");
+  // Codex PR347-r1: M0.3's shape: dots and asterisks in an sk- value, with a short first segment, are still caught.
+  for (const leak of [`key sk-ab.${"c".repeat(20)}`, "sk-a.b", "sk-ant-ab*cd", `sk-proj.${"Q".repeat(5)}*${"R".repeat(5)}`]) {
+    assert.equal(looksSecret(leak), true, leak);
+    assert.ok(!redactLog(leak).includes("sk-"), leak);
+    assert.equal(shouldRead(passLog + leak, true), false, leak);
+  }
   // Pre-review r2: no word boundary, so a prefix glued to a word, an encoded "=" or an escaped newline is still a secret.
   const tail = "Z".repeat(30);
   for (const leak of [`url?key%3Dsk-ant-${tail}`, `{"msg":"line1\\nsk-ant-${tail}"}`, `AUTH_sk-ant-${tail}`, `xghp_${tail}`, `IDXAKIA${"Q".repeat(16)}`, `task-scheduler-is-fine-today-ok`]) {
