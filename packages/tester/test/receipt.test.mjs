@@ -38,9 +38,14 @@ test("AT5: verifyReceipt accepts only a receipt that checks out against the log"
   // Codex PR350-r1: a log under READER_MIN_LOG_BYTES never gets a receipt, however small the receipt.
   const kib = passLog.slice(0, 1024);
   assert.equal(verifyReceipt(kib, 0, rec(kib, { quotes: ["ok 1"] })), null);
-  // A receipt as large as the log is refused.
-  const short = "# pass 1\n";
-  assert.equal(verifyReceipt(short, 0, rec(short, { quotes: ["# pass 1"] })), null);
+  // A receipt as large as the log is refused (Codex PR350-r3, low: the log is above the 4 KiB floor, so the size
+  // comparison itself decides). The receipt holds enough verbatim quotes of the log to outgrow it.
+  const dense = "ab ".repeat(1400);
+  assert.ok(Buffer.byteLength(dense) >= READER_MIN_LOG_BYTES);
+  const big = rec(dense, { quotes: Array.from({ length: 20 }, () => dense.slice(0, 500)) });
+  assert.ok(Buffer.byteLength(JSON.stringify(big)) >= Buffer.byteLength(dense));
+  assert.equal(verifyReceipt(dense, 0, big), null);
+  assert.deepEqual(verifyReceipt(dense, 0, rec(dense, { quotes: ["ab ab"] })), rec(dense, { quotes: ["ab ab"] }), "the same log with a small receipt is accepted");
 });
 
 test("AT5/AT6 detection: a log with a secret shape never gets a receipt and never goes to the reader", () => {
