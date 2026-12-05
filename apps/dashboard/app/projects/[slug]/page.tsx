@@ -1,5 +1,5 @@
 import { notFound } from "next/navigation";
-import { getSource, isSlug } from "../../../lib/source";
+import { getSource, isSlug, sourceKind } from "../../../lib/source";
 import { formatIst, formatUsd, label, safeHttpUrl } from "../../../lib/format";
 import { MODULE_STATUSES } from "../../../lib/types";
 import { ReadinessPanel } from "../../readiness-panel";
@@ -13,11 +13,13 @@ import { LinearPanel } from "./linear-panel";
 export default async function ProjectPage({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
   if (!isSlug(slug)) notFound();
+  // ADR-0012 CR-a3: the pre-flight is read from the API client-side, with KK's session.
+  const apiOrigin = parseApiOrigin(process.env.DEVOS_API_ORIGIN);
+  // DEVOS-277 (M1.3-b): on a real server the page never reads the fixtures; the panels below read the API.
+  if (apiOrigin && sourceKind() === "api") return <ApiProjectPage apiOrigin={apiOrigin} slug={slug} />;
   const project = await getSource().getProject(slug);
   if (!project) notFound();
   const repo = safeHttpUrl(project.repoUrl);
-  // ADR-0012 CR-a3: the pre-flight is read from the API client-side, with KK's session.
-  const apiOrigin = parseApiOrigin(process.env.DEVOS_API_ORIGIN);
   return (
     <>
       <p><a href="/">← All projects</a></p>
@@ -92,6 +94,27 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
       {apiOrigin ? <RemovePanel apiOrigin={apiOrigin} slug={project.slug} /> : null}
 
       <ReadinessPanel scope={project.slug} />
+    </>
+  );
+}
+
+/**
+ * DEVOS-277 (M1.3-b): the project page on a real server. The API has no project-detail route yet, and the server
+ * render has no session, so the page shows the slug and the panels; each panel reads the API with KK's session and
+ * says so in plain words when DevOS has no such project ("DevOS has no record of this project on the server yet.").
+ */
+function ApiProjectPage({ apiOrigin, slug }: { apiOrigin: string; slug: string }) {
+  return (
+    <>
+      <p><a href="/">← All projects</a></p>
+      <h1 data-testid="project-name">{slug}</h1>
+      <p className="muted" data-testid="api-project-note">This page reads the project from the DevOS server.</p>
+      <LinearPanel apiOrigin={apiOrigin} slug={slug} />
+      <PreflightPanel apiOrigin={apiOrigin} slug={slug} />
+      <BatchesPanel apiOrigin={apiOrigin} slug={slug} />
+      <ProvisioningPanel apiOrigin={apiOrigin} slug={slug} />
+      <RemovePanel apiOrigin={apiOrigin} slug={slug} />
+      <ReadinessPanel scope={slug} />
     </>
   );
 }

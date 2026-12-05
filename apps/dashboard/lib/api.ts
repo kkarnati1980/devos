@@ -123,6 +123,10 @@ export interface BatchesView {
   truncated: boolean;
 }
 
+/** DEVOS-278 (M1.3-c): one row of the home page's project list (`GET /projects`). */
+export interface ProjectListItem { slug: string; name: string; stage: string; updatedAt: string; pausedAt: string | null; archivedAt: string | null }
+export interface ProjectListPage { projects: ProjectListItem[]; next: string | null }
+
 /** M1.6 notifications. */
 export type ChannelKind = "dashboard" | "mybrain" | "email";
 export interface Delivery {
@@ -287,6 +291,10 @@ export class DevosApi {
   }
   retryProvision(projectId: string) {
     return this.call<{ queued: boolean }>("POST", `/projects/${encodeURIComponent(projectId)}/provision`);
+  }
+  /** DEVOS-278 (M1.3-c): one page of the project list, in slug order; pass `next` as `after` for the next page. */
+  projects(after?: string | null) {
+    return this.call<ProjectListPage>("GET", after ? `/projects?after=${encodeURIComponent(after)}` : "/projects");
   }
   /** M2.6-b2b3 (DEVOS-248): the "Open in Linear" links; `enabled: false` while the Linear sync is off. */
   linearLinks(slug: string) {
