@@ -48,9 +48,14 @@ test("AT4: after a tie-break on the current head, the per-finding outcome decide
   // All disputed findings dismissed, but the round also had an accepted finding: fix.
   const mixed = [cr(H2, "disputed"), cr(H, "disputed", "accepted")];
   assert.equal(nextStep(hist(H, mixed, { tieBreak: { round: 1, rulings: [{ finding: "f1", outcome: "dismissed" }] } })), "fix");
-  // Pre-review: a review of the same head after an all-dismissed tie-break that errors still reviews it (no new SHA).
+  // PR344-r3: the same-head re-review after an all-dismissed tie-break started and errored: never a second paid review
+  // (decision 8, no automatic retry); it is the error path, `fix`, also after two failed re-reviews.
   const err = { sha: H, verdict: "error", findings: [] };
-  assert.equal(nextStep(hist(H, [...rounds, err], { tieBreak: { round: 1, rulings: [{ finding: "f1", outcome: "dismissed" }, { finding: "f2", outcome: "dismissed" }] } })), "review");
+  const allDismissed = { tieBreak: { round: 1, rulings: [{ finding: "f1", outcome: "dismissed" }, { finding: "f2", outcome: "dismissed" }] } };
+  assert.equal(nextStep(hist(H, [...rounds, err], allDismissed)), "fix");
+  assert.equal(nextStep(hist(H, [...rounds, err, err], allDismissed)), "fix");
+  // The error round still keeps the tie-break deciding: an upheld finding still disputed after a failed review is a KK card.
+  assert.equal(nextStep(hist(H, [...rounds, err], { tieBreak: { round: 1, rulings: [{ finding: "f1", outcome: "upheld", builder: "disputing" }, { finding: "f2", outcome: "dismissed" }] } })), "kk-card");
   assert.deepEqual(tieBreakOutcome(hist(H, rounds, { tieBreak: { round: 1, rulings: [{ finding: "f1", outcome: "dismissed" }, { finding: "f2", outcome: "upheld", builder: "fixing" }] } })), { upheld: 1, dismissed: 1, stillDisputed: 0, accepted: 0, settled: ["f1"] });
   assert.equal(tieBreakOutcome(hist(H, rounds)), null);
   // Pre-review r2: a tie-break that no longer decides (the head moved) gives no outcome, so nothing is settled.

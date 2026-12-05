@@ -187,7 +187,8 @@ function outcomeOf(round: Round, tb: TieBreak): TieBreakOutcome {
  *    Builder still disputes: `kk-card` (an M2.3 decision card; the lane moves on);
  * 3. 5 CHANGES_REQUESTED rounds since the last PASS: `split`, whatever the dispute count or the tie-break says;
  * 4. that same tie-break: an upheld finding, or a finding of that round the Builder accepted, is `fix` (a new head);
- *    every finding dismissed and none accepted is `review` of the same head (with `settled`, see `tieBreakOutcome`);
+ *    every finding dismissed and none accepted is `review` of the same head (with `settled`, see `tieBreakOutcome`), once:
+ *    if that re-review already started and failed (an error round on the head after the deciding round), `fix` (decision 8);
  * 5. 2 disputed rounds since the last PASS and no tie-break in that window: `tie-break` (never a 3rd disputed review);
  * 6. the current head not reviewed yet: `review`; its newest round CHANGES_REQUESTED or an error: `fix`.
  * A tie-break older than the head's newest round never decides a step; one from before the last PASS is not in the
@@ -209,7 +210,13 @@ export function nextStep(input: unknown): NextStep {
   if (outcome && outcome.stillDisputed > 0) return "kk-card";
   const window = rounds.slice(lastPass + 1).filter((r) => r.verdict === "CHANGES_REQUESTED");
   if (window.length >= ROUNDS_WITHOUT_PASS_LIMIT) return "split";
-  if (outcome) return outcome.upheld > 0 || outcome.accepted > 0 ? "fix" : "review";
+  if (outcome) {
+    if (outcome.upheld > 0 || outcome.accepted > 0) return "fix";
+    // PR344-r3: the all-dismissed re-review of this head already started and failed (an error round after the deciding
+    // round). Decision 8 never retries a started review, so it is the error path (`fix`, dead-letter), not another review.
+    const retried = rounds.slice((decider as TieBreak).round + 1).some((r) => r.sha === h.head && r.verdict === "error");
+    return retried ? "fix" : "review";
+  }
   const disputed = window.filter((r) => r.findings.some((f) => f.response === "disputed")).length;
   if (disputed >= DISPUTED_LIMIT && tb === null) return "tie-break";
   return last ? "fix" : "review";
