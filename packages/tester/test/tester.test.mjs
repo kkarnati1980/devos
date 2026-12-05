@@ -205,6 +205,19 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   const t0 = Date.now();
   assert.deepEqual(moduleStatus(H, big, big.entries.map((e) => ok(H, e))), { status: "green" });
   assert.ok(Date.now() - t0 < 5000, "500 entries with one row each finish quickly");
+  // Design note "Work is charged before it is done, once" (pre-review of the #351 replacement): rows sharing long
+  // requirement ids are charged by length before they are validated or hashed, so the call is refused quickly.
+  const longIds = Array.from({ length: 20 }, (_, i) => `FR-${i}`.padEnd(100_000, "x"));
+  const tl = Date.now();
+  assert.equal(code(() => moduleStatus(H, plan, Array.from({ length: 10_000 }, () => ({ ...ok(H, a), requirementIds: longIds })))), "bad_input");
+  assert.ok(Date.now() - tl < 5000, "long shared requirement ids are refused quickly");
+  // A row object repeated in the list is read once: 2,000 references to one 100,000-key row with no commitSha cost one read.
+  const wide = Object.fromEntries(Array.from({ length: 100_000 }, (_, i) => [`k${i}`, i]));
+  const tw = Date.now();
+  assert.deepEqual(moduleStatus(H, plan, [...Array.from({ length: 2_000 }, () => wide), ok(H, a), ok(H, b)]), { status: "green" });
+  assert.ok(Date.now() - tw < 5000, "a repeated wide row is read once");
+  // Pre-review (low): an empty plan is no-tests before any evidence is read.
+  assert.deepEqual(moduleStatus(H, { entries: [] }, [Object.create(bad(H, b))]), { status: "blocked", reason: "no-tests", failing: [], missing: [] });
   // Codex PR343-r3 (design note "Only head rows count"): evidence from 21 older commits (10,500 rows) never stops a fully
   // passing head from being green; the row cap counts only rows on the head.
   const older = Array.from({ length: 21 }, (_, c) => String(c).padStart(40, "c")).filter((s) => s !== H);

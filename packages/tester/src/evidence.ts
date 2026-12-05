@@ -61,6 +61,13 @@ const MAX_NAME = 256;
 /** Blanks scanned around long names per call (Codex PR351-r2): 64 MiB, far beyond any evidence a plan produces. */
 const MAX_PAD_SCAN = 64 * 2 ** 20;
 const WS = /\s/;
+/**
+ * Design note "Work is charged before it is done, once" (pre-review of the #351 replacement): a head row's text (its
+ * test id, module, requirement ids, argv, directory, output ref and provenance) is charged by length, read in O(1),
+ * before the row is validated, keyed or hashed. Past 64 Mi characters per call the list is refused as malformed, so
+ * validation and hashing stay linear in a bounded amount of text whatever strings the rows share.
+ */
+const MAX_ROW_TEXT = 64 * 2 ** 20;
 
 /**
  * Design note "One read per input value" (M3.3-a1, Codex PR289-r1–r3), here too: a caller's array is copied once by
@@ -244,6 +251,15 @@ function headRows(head: string, evidence: unknown, wanted: (testId: string) => b
   // fewer. The blanks scanned in long names count against MAX_PAD_SCAN per call; past it the list is refused as
   // malformed (`bad_input`), so a call's work stays linear in a bounded amount of text whatever the rows share.
   let padScanned = 0;
+  let rowText = 0;
+  const chargeText = (v: unknown): void => {
+    if (typeof v === "string") rowText += v.length;
+    else if (Array.isArray(v)) for (const x of v) if (typeof x === "string") rowText += x.length;
+    if (rowText > MAX_ROW_TEXT) bad("evidence rows hold more text than any evidence needs");
+  };
+  // Pre-review: a row object is read as plain data once per call, however often the list repeats it, so a row with
+  // many own keys costs its size once (linear in the input), never once per reference.
+  const snapshots = new Map<object, Record<string, unknown> | null>();
   const low = (v: unknown) => {
     if (typeof v !== "string") return null;
     if (v.length <= MAX_NAME) return v.trim().toLowerCase();
@@ -283,7 +299,11 @@ function headRows(head: string, evidence: unknown, wanted: (testId: string) => b
     } catch {
       bad("an evidence row is not plain data");
     }
-    const own = ownData(e);
+    let own: Record<string, unknown> | null;
+    if (typeof e === "object" && e !== null) {
+      if (snapshots.has(e)) own = snapshots.get(e) as Record<string, unknown> | null;
+      else { own = ownData(e); snapshots.set(e, own); }
+    } else own = ownData(e);
     // An object row that cannot even be read as plain data (a Proxy, an accessor) is refused: what it names is unknown,
     // so it can neither be dropped (it might name a failing test) nor be compared. A primitive names nothing: dropped.
     if (own === null) {
@@ -301,6 +321,13 @@ function headRows(head: string, evidence: unknown, wanted: (testId: string) => b
     count += 1;
     // Pre-review of #351 (low): a row naming no plan test is dropped before it is parsed.
     if (names.testId === null || !wanted(names.testId)) continue;
+    // Charged before parseSnapshot validates the declared entry and before the caller keys it. The arrays are copied
+    // by copyStrings later; here only own-array lengths of at most MAX_LIST elements are summed.
+    for (const k of ["testId", "module", "cwd", "outputRef", "provenance"] as const) chargeText(own[k]);
+    for (const k of ["requirementIds", "command"] as const) {
+      const c = copyList(own[k], MAX_LIST);
+      if (c !== null) chargeText(c);
+    }
     const row = parseSnapshot(own);
     visit({ row, names: row === null ? names : null });
   }
@@ -332,9 +359,12 @@ export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Ev
   // ids are built first (at most 500 each); then each head row is compared the moment it is read and dropped. A row for
   // no plan id has no effect; a passing row for a plan id is keyed, looked up and dropped at once. Nothing kept grows
   // with the rows: only plan ids, plan keys and the ids that failed (decision 5a, AT3).
+  // Pre-review (low): an empty plan is `no-tests` before any evidence is read, and each plan key is hashed once.
+  if (entries.length === 0) return { status: "blocked", reason: "no-tests", failing: [], missing: [] };
   const planKeys = new Set<string>();
   const planIds = new Set<string>();
-  for (const p of entries as PlanEntry[]) { planKeys.add(entryKey(p)); planIds.add(p.id.trim().toLowerCase()); }
+  const keyFor = new Map<PlanEntry, string>();
+  for (const p of entries as PlanEntry[]) { const k = entryKey(p); keyFor.set(p, k); planKeys.add(k); planIds.add(p.id.trim().toLowerCase()); }
   const brokenIds = new Set<string>();
   const failedIds = new Set<string>();
   const matchedKeys = new Set<string>();
@@ -353,11 +383,10 @@ export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Ev
       }
     }
   });
-  if (entries.length === 0) return { status: "blocked", reason: "no-tests", failing: [], missing: [] };
   for (const p of entries as PlanEntry[]) {
     const id = p.id.trim().toLowerCase();
     if (brokenIds.has(id) || failedIds.has(id)) failing.push(p.id);
-    else if (!matchedKeys.has(entryKey(p))) missing.push(p.id);
+    else if (!matchedKeys.has(keyFor.get(p) as string)) missing.push(p.id);
   }
   if (failing.length === 0 && missing.length === 0) return { status: "green" };
   return { status: "blocked", reason: "tests-failing", failing, missing };
