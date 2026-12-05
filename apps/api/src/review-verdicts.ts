@@ -17,6 +17,7 @@ const SHA_RE = /^[0-9a-f]{40}$/;
 const SLUG_RE = /^[a-z0-9-]{2,40}$/;
 /** M3.4 rounds count from 0 (`nextStep`); M1.1's `review_verdict.round` counts from 1 (check `round >= 1`). */
 const MAX_ROUND = 1000;
+const PG_INT_MAX = 2_147_483_647;
 
 /** What part c stores after one Codex review: the raw reply, parsed for `headSha` before anything is written. */
 export interface ReviewVerdictInput {
@@ -51,6 +52,8 @@ export function checkVerdictInput(i: ReviewVerdictInput): { projectId: string; h
   // Pre-review: Postgres text and jsonb refuse NUL, so a reply holding one is a bad reply, not a store failure.
   const nul = (t: string): boolean => t.includes("\u0000");
   if (nul(parsed.summary) || parsed.findings.some((f) => nul(f.file) || nul(f.evidence) || nul(f.consequence))) return bad();
+  // Codex PR348-r1: `review_finding.line` is a Postgres integer, so a line above its range is a bad reply.
+  if (parsed.findings.some((f) => f.line > PG_INT_MAX)) return bad();
   return { projectId, headSha, round, verdict: parsed };
 }
 

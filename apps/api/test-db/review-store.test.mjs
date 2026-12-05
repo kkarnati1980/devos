@@ -37,6 +37,13 @@ test("AT7: a verdict is read back only for its own (project, head); a second sto
   assert.equal(first.verdict, "changes_requested");
   assert.equal(first.reviewer, "codex");
   assert.deepEqual(first.findings.map((f) => f.severity), ["high"]);
+  // Codex PR348-r1 (AT7 "kind" = reviewer): an Opus tie-break row on the same commit, at a later round, never shows as
+  // the Codex verdict.
+  const commit = await db.commit.findUnique({ where: { projectId_sha: { projectId: a.id, sha: h1 } }, select: { id: true } });
+  await db.reviewVerdict.create({ data: { commitId: commit.id, round: 9, reviewer: "opus_tiebreak", verdict: "changes_requested", summary: "opus", raw: cr(h1) } });
+  const still = await store.latest(a.slug, h1);
+  assert.equal(still.round, 1);
+  assert.deepEqual(still.verdict, pass(h1));
   // Another head of the same project, another project's head: never this verdict; an unknown project is null.
   assert.equal(await store.latest(a.slug, h2), "none");
   assert.equal(await store.latest(b.slug, h1), "none");
@@ -46,7 +53,7 @@ test("AT7: a verdict is read back only for its own (project, head); a second sto
   const before = await db.reviewVerdict.findMany({ where: { commit: { projectId: b.id } }, include: { findings: true } });
   await assert.rejects(store.record(input(a, h1, 1, cr(h1))), (e) => e.code === "review-verdict-exists");
   assert.deepEqual((await store.latest(a.slug, h1)).verdict, pass(h1));
-  assert.equal(await db.reviewVerdict.count({ where: { commit: { projectId: a.id } } }), 2);
+  assert.equal(await db.reviewVerdict.count({ where: { commit: { projectId: a.id }, reviewer: "codex" } }), 2);
   assert.equal(await db.reviewFinding.count({ where: { reviewVerdict: { commit: { projectId: a.id } } } }), 1, "the refused store wrote no finding");
   assert.deepEqual(await db.reviewVerdict.findMany({ where: { commit: { projectId: b.id } }, include: { findings: true } }), before);
   // One commit row per (project, head), shared by its rounds.

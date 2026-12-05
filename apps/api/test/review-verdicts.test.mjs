@@ -141,6 +141,10 @@ test("AT7 (input rules, no database): checkVerdictInput refuses what the store m
     { ...ok, round: -1 }, { ...ok, round: 1.5 }, { ...ok, round: 1000 }, { ...ok, projectId: "x" }, null, { ...ok, verdict: pass(A, "nul \u0000 here") },
   ]) assert.equal(code(bad), "review-verdict-invalid", JSON.stringify(bad)?.slice(0, 80));
   assert.equal(code({ ...ok, verdict: pass(A, "a literal \\u0000 in text is fine") }), "ok");
+  // Codex PR348-r1: a finding line beyond Postgres integer range is refused; the largest one is kept.
+  const lineAt = (line) => ({ ...ok, verdict: { ...pass(A), findings: [{ ...finding("low"), line }] } });
+  assert.equal(code(lineAt(2_147_483_648)), "review-verdict-invalid");
+  assert.equal(code(lineAt(2_147_483_647)), "ok");
   // The Postgres store refuses bad input before any database call.
   let calls = 0;
   const store = new PrismaReviewVerdictStore({ $transaction: async () => { calls++; } });
