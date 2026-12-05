@@ -23,8 +23,12 @@ export interface ReviewInput { head: string; contractPath: string; contract: str
 const HEADING = "## Review guidelines";
 /** Bounds on the quoted section (ADR-0011: bounded input); it is refused, not cut. */
 export const MAX_GUIDELINES = 12_000;
-/** Any control character but tab, LF and CR, any format character (Unicode Cf: BOM, zero-width, bidi marks), and U+2028/U+2029. */
-const INVISIBLE = /(?![\t\n\r])[\p{Cc}\p{Cf}\u2028\u2029]/u;
+/**
+ * Any control character but tab, LF and CR, any format character (Unicode Cf: BOM, zero-width, bidi marks), U+2028/U+2029,
+ * and (pre-review of the #355 replacement) the variation selectors U+FE00–FE0F and U+E0100–E01EF, which are Mn, not Cf,
+ * yet render as nothing and can carry hidden text after an emoji.
+ */
+const INVISIBLE = /(?![\t\n\r])[\p{Cc}\p{Cf}\u2028\u2029\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u;
 /**
  * Design note "The parse is bounded by size, not by shape" (pre-review of PR355-r2): commonmark.js has several paths that
  * are quadratic in a line's length or a line's nesting depth (an ATX closing-sequence strip over a long blank run, the
@@ -83,7 +87,8 @@ function title(h: CmNode): string {
  * it. The parser decides, not this code: the section is parsed on its own followed by a blank line and SENTINEL, and is
  * accepted only when SENTINEL is a paragraph directly under the document on the line where it was placed. A fence that
  * never closes (it would run to the end of rules.md), or any other construct that would take in the next line, fails
- * this. The prompt joins its parts with a blank line, exactly as tested here.
+ * this. Since "Nothing of ours follows quoted text" (PR355-r3) only the END RULES marker follows the section in the
+ * prompt, so this check is defence in depth: it keeps the section CommonMark reads in rules.md self-contained.
  */
 const SENTINEL = "Answer format follows.";
 function closesEveryBlock(section: string): boolean {
