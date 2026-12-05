@@ -22,13 +22,25 @@ export interface ReviewInput { head: string; contractPath: string; contract: str
 
 const HEADING = "## Review guidelines";
 /** Bounds on the quoted section (ADR-0011: bounded input); it is refused, not cut. */
-export const MAX_GUIDELINES = 50_000;
-/** Any control character but tab, LF and CR, and any format character (Unicode Cf: BOM, zero-width, bidi marks). */
-const INVISIBLE = /(?![\t\n\r])[\p{Cc}\p{Cf}]/u;
-/** rules.md itself is bounded before it is parsed. */
-const MAX_RULES = 1_000_000;
-/** At most this many `[` in rules.md (commonmark.js link parsing costs about openers × file length; 50 keep 1 MB near 1 s). */
-const MAX_BRACKETS = 50;
+export const MAX_GUIDELINES = 12_000;
+/** Any control character but tab, LF and CR, any format character (Unicode Cf: BOM, zero-width, bidi marks), and U+2028/U+2029. */
+const INVISIBLE = /(?![\t\n\r])[\p{Cc}\p{Cf}\u2028\u2029]/u;
+/**
+ * Design note "The parse is bounded by size, not by shape" (pre-review of PR355-r2): commonmark.js has several paths that
+ * are quadratic in a line's length or a line's nesting depth (an ATX closing-sequence strip over a long blank run, the
+ * final-space strip before a hard break, list markers nested on one line, a long backtick fence opener, unclosed `<!--`,
+ * `<?` and `<!X` openers, lone backticks left by escaped `` \` `` runs, each scanning every later run). Refusing each shape would be another hand-written subset, so rules.md is bounded instead: at
+ * 16 384 characters (twice today's 8 KB rules.md; UTF-16 code units, the measure of parse cost) the slowest class found
+ * takes about a second, and a test times every class at the cap. The pre-parse refusals below remain only for shapes the parser reads wrongly or exponentially.
+ */
+const MAX_RULES = 16_384;
+/**
+ * Design note "Paths the parser reads wrongly or exponentially are never reached, and every decoded string is checked" (Codex PR355-r1): commonmark.js
+ * reaches its backtracking link-title regex only after a `[` (links, images, reference definitions, titles and destinations
+ * all start there), and its `.`-based regexes treat U+2028/U+2029 as line ends where CommonMark does not. Both are refused
+ * before the parse (rules.md holds neither), so those paths never run and the opener-count cap is no longer needed.
+ */
+const PARSER_UNSAFE = /[[\u2028\u2029]/;
 /** Trailing whitespace dropped by a backward loop (linear; a `\s+$` regex is quadratic on long whitespace runs). */
 function trimEndWs(t: string): string {
   let n = t.length;
@@ -54,23 +66,18 @@ function title(h: CmNode): string {
  * (the CommonMark reference parser), so the section is exactly what a CommonMark renderer shows. Only the bytes are taken
  * from the file: the section is the source lines from the heading's line up to the line before the next top-level
  * heading of level 1 or 2 (or the end), with the original line endings, trailing whitespace dropped.
- * Refused (`bad_input`): text that is not a string or over 1 MB; more than 50 `[` (bounds the parse); a control or
+ * Refused (`bad_input`): text that is not a string or over 16 384 characters (MAX_RULES); any `[`, U+2028 or U+2029 (see PARSER_UNSAFE); a control or
  * invisible format character anywhere (other readers strip or replace some); HTML (block or inline), a link reference
- * definition, an image, a link title or an entity decoding to such a character anywhere (a rendered view hides them); not exactly one heading, at any level or depth, whose rendered title is "Review
+ * definition, an image, a link title or an entity decoding to such a character in any decoded string anywhere (a rendered view hides them); not exactly one heading, at any level or depth, whose rendered title is "Review
  * guidelines", or that one not a top-level level-2 heading whose line is exactly `## Review guidelines`; a level-1 or
  * level-2 heading nested in a list item or block quote inside the section (it would read as a new section yet be quoted
- * as part of this one); a section over 50 000 characters.
+ * as part of this one); a section over 12 000 characters.
  */
 export function reviewGuidelinesSection(rulesMd: string): string {
   if (typeof rulesMd !== "string") throw new ReviewError("bad_input", "rules.md is not text");
   if (rulesMd.length > MAX_RULES) throw new ReviewError("bad_input", "rules.md is too long");
   if (INVISIBLE.test(rulesMd)) throw new ReviewError("bad_input", "rules.md holds a control or invisible format character");
-  // Pre-review (commonmark.js is quadratic on repeated unclosed link openers, `[a](` × n): the number of `[` is bounded
-  // before the parse, so the parse stays fast on any input under 1 MB. rules.md holds none.
-  let brackets = 0;
-  for (let i = rulesMd.indexOf("["); i >= 0; i = rulesMd.indexOf("[", i + 1)) {
-    if (++brackets > MAX_BRACKETS) throw new ReviewError("bad_input", "rules.md holds too many `[` characters");
-  }
+  if (PARSER_UNSAFE.test(rulesMd)) throw new ReviewError("bad_input", "rules.md holds a `[`, U+2028 or U+2029, which the parser cannot read safely");
   const parser = new Parser();
   const doc = parser.parse(rulesMd);
   // Pre-review: content no rendered view shows (an HTML block or inline HTML, such as a comment or a hidden span, and a
@@ -84,7 +91,9 @@ export function reviewGuidelinesSection(rulesMd: string): string {
     // Pre-review r2: an image (its alt text renders as no text), a link title (shown only on hover) and an entity that
     // decodes to a control or format character (`&#8203;`, `&#x202E;`) are hidden content too.
     if (e.entering && (e.node.type === "image" || (e.node.type === "link" && (e.node.title ?? "") !== ""))) throw new ReviewError("bad_input", "rules.md holds an image or a link title, which a rendered view does not show as text");
-    if (e.entering && (e.node.type === "text" || e.node.type === "code") && INVISIBLE.test(e.node.literal ?? "")) throw new ReviewError("bad_input", "rules.md holds an entity that renders as a control or invisible format character");
+    // Codex PR355-r1: every string the parser decoded (a literal, a fence's info string, a destination or title) is
+    // checked, not only text and code literals.
+    if (e.entering && [e.node.literal, e.node.info, e.node.destination, e.node.title].some((v) => typeof v === "string" && INVISIBLE.test(v))) throw new ReviewError("bad_input", "rules.md holds an entity that renders as a control or invisible format character");
     if (!e.entering || e.node.type !== "heading") continue;
     headings.push(e.node);
     if (title(e.node) === "review guidelines") named.push(e.node);
