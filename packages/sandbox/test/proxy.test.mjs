@@ -4,7 +4,23 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import { once } from "node:events";
-import { connectServer, modelServer, resolveModelHost, modelBodyRefusal, proxyConfig } from "../dist/index.js";
+import { connectServer, modelServer, resolveModelHost, modelBodyRefusal, proxyConfig, clientHelloName } from "../dist/index.js";
+
+/** A minimal TLS ClientHello record naming `sni` (or none), enough for the proxy's server_name check. */
+function hello(sni, extra = []) {
+  const exts = [];
+  if (sni !== null) {
+    const n = Buffer.from(sni, "latin1");
+    const body = Buffer.concat([Buffer.from([0, n.length + 3, 0]), Buffer.from([n.length >> 8, n.length & 255]), n]);
+    body.writeUInt16BE(n.length + 3, 0);
+    exts.push(Buffer.concat([Buffer.from([0, 0, body.length >> 8, body.length & 255]), body]));
+  }
+  for (const [type, data] of extra) exts.push(Buffer.concat([Buffer.from([type >> 8, type & 255, data.length >> 8, data.length & 255]), data]));
+  const ext = Buffer.concat(exts);
+  const ch = Buffer.concat([Buffer.from([3, 3]), Buffer.alloc(32), Buffer.from([0]), Buffer.from([0, 2, 0x13, 0x01]), Buffer.from([1, 0]), Buffer.from([ext.length >> 8, ext.length & 255]), ext]);
+  const hs = Buffer.concat([Buffer.from([1, 0, ch.length >> 8, ch.length & 255]), ch]);
+  return Buffer.concat([Buffer.from([0x16, 3, 1, hs.length >> 8, hs.length & 255]), hs]);
+}
 
 const RUN = "11111111-2222-4333-8444-555555555555";
 const TOKEN = "A".repeat(42) + "b";
@@ -70,11 +86,22 @@ test("AT5: CONNECT tunnels only to a listed host on 443 with the run's token", a
   try {
     const ok = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
     assert.equal(ok.status, 200);
-    ok.socket.write("ping");
+    const ch = hello("listed.example");
+    ok.socket.write(ch);
     const [echoed] = await once(ok.socket, "data");
-    assert.equal(echoed.toString(), "ping");
+    assert.deepEqual(echoed, ch, "a ClientHello naming the CONNECT host is relayed");
     ok.socket.destroy();
-    assert.deepEqual(dialled, [[PUBLIC, 443]], "the checked address is dialled, not the name");
+    // Codex PR360-r1: a tunnel to a checked address relays only a ClientHello naming the CONNECT host itself.
+    for (const bad of [hello("other.example"), hello(null), hello("listed.example", [[0xfe0d, Buffer.from([0])]]), Buffer.from("GET / HTTP/1.1\r\nHost: other.example\r\n\r\n")]) {
+      const t2 = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+      assert.equal(t2.status, 200);
+      t2.socket.write(bad);
+      await once(t2.socket, "close");
+    }
+    assert.equal(clientHelloName(hello("a.example")), "a.example");
+    assert.equal(clientHelloName(hello("a.example").subarray(0, 20)), "more");
+    assert.ok(p.logs.some((l) => l.reason === "sni"));
+    assert.ok(dialled.length === 5 && dialled.every(([a, pt]) => a === PUBLIC && pt === 443), "the checked address is dialled, not the name");
     for (const [target, headers, status] of [
       ["unlisted.example:443", { "Proxy-Authorization": auth(TOKEN) }, 403],
       ["internal.example:443", { "Proxy-Authorization": auth(TOKEN) }, 403],
@@ -92,12 +119,13 @@ test("AT5: CONNECT tunnels only to a listed host on 443 with the run's token", a
       assert.equal(r.status, status, `${target} ${JSON.stringify(headers)}`);
       r.socket.destroy();
     }
-    assert.equal(echo.server.count, 1, "no refused CONNECT reached an upstream");
+    assert.equal(echo.server.count, 5, "only authorised, listed CONNECTs were dialled (one relayed, four refused at the ClientHello)");
     assert.ok(!p.looked.includes("unlisted.example"), "an unlisted name is never resolved");
     const reasons = p.logs.map((l) => `${l.host}:${l.port} ${l.decision} ${l.reason}`);
     assert.ok(reasons.includes("listed.example:443 allow listed"));
     assert.ok(reasons.includes("internal.example:443 deny internal-address"));
-    assert.ok(reasons.includes("unlisted.example:443 deny not-listed"));
+    assert.ok(reasons.includes("(unlisted):443 deny not-listed"));
+    assert.ok(!reasons.some((r) => r.startsWith("unlisted.example")), "a refused name is never logged as sent");
     assert.ok(reasons.includes("listed.example:443 deny token"));
     for (const l of p.logs) assert.deepEqual(Object.keys(l).sort(), ["decision", "host", "port", "reason", "runId"]);
     assert.ok(!JSON.stringify(p.logs).includes(TOKEN), "no token in a log line");
@@ -170,9 +198,16 @@ test("AT6: the model route forwards only the two message paths, strips the sandb
     }
     assert.equal(fake.seen.length, 2, "only the two allowed requests reached the upstream");
     assert.ok(!JSON.stringify(p.logs).includes(KEY) && !JSON.stringify(p.logs).includes(TOKEN), "no key or token in a log line");
-    // A body over the model API's limit is refused before it is forwarded.
-    const big = await fetch(`${base}/v1/messages`, { method: "POST", body: "{}", headers: { "content-length": String(33 * 2 ** 20) } }).catch(() => ({ status: 413 }));
-    assert.equal(big.status, 413);
+    // A body over the model API's limit is refused with 413 before anything is forwarded (Codex PR360-r1: a real 413).
+    const seenBefore = fake.seen.length;
+    const status413 = await new Promise((resolve, reject) => {
+      const rq = http.request({ host: "127.0.0.1", port, method: "POST", path: `/anthropic/${TOKEN}/v1/messages`, headers: { "content-length": String(33 * 2 ** 20) } });
+      rq.on("response", (r) => { r.resume(); resolve(r.statusCode); });
+      rq.on("error", reject);
+      rq.flushHeaders();
+    });
+    assert.equal(status413, 413);
+    assert.equal(fake.seen.length, seenBefore);
   } finally {
     srv.close();
     fake.server.close();
@@ -232,7 +267,11 @@ test("AT6 (Goal 1): the model route cannot make the API fetch or read files for 
     const own = msg({ tools: [{ name: "Read", input_schema: { properties: { file_id: { type: "string" } } } }], messages: [{ role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Read", input: { file_id: "abc" } }] }] });
     assert.equal((await fetch(url, { method: "POST", body: own })).status, 200);
     assert.equal(modelBodyRefusal("[".repeat(200_000) + "]".repeat(200_000)), "body", "deep nesting is not an object and never overflows the stack");
-    assert.equal(modelBodyRefusal('{"a":' + "[".repeat(100_000) + "]".repeat(100_000) + "}"), null);
+    // Codex PR360-r1: depth and value count are bounded on the text before the parse.
+    assert.equal(modelBodyRefusal('{"a":' + "[".repeat(100_000) + "]".repeat(100_000) + "}"), "body");
+    assert.equal(modelBodyRefusal('{"a":' + "[".repeat(60) + "]".repeat(60) + "}"), null);
+    assert.equal(modelBodyRefusal("[" + "0,".repeat(1_000_001) + "0]"), "body");
+    assert.equal(modelBodyRefusal(JSON.stringify({ s: "[[[[,,,,".repeat(1000) })), null, "brackets inside strings do not count");
   } finally {
     srv.close();
     fake.server.close();

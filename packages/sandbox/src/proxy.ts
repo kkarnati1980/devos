@@ -72,6 +72,54 @@ function within<T>(p: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+/**
+ * Codex PR360-r1 (Goal 1): the name a tunnel's TLS ClientHello asks for. A checked address may serve other names, so a
+ * tunnel relays only when the ClientHello's server_name is exactly the CONNECT host; a ClientHello without one, with
+ * Encrypted ClientHello (0xfe0d), split over records or malformed is refused. Returns the name, null when it cannot be
+ * read, or "more" when the record is not complete yet.
+ */
+export function clientHelloName(b: Buffer): string | null | "more" {
+  if (b.length < 5) return "more";
+  if (b[0] !== 0x16) return null;
+  const recLen = b.readUInt16BE(3);
+  if (recLen > 16384) return null;
+  if (b.length < 5 + recLen) return "more";
+  const r = b.subarray(5, 5 + recLen);
+  if (r.length < 4 || r[0] !== 0x01) return null;
+  const hsLen = (r[1] as number) * 65536 + r.readUInt16BE(2);
+  if (4 + hsLen > r.length) return null; // a ClientHello split over records is refused
+  let i = 4 + 2 + 32;
+  const need = (n: number): boolean => i + n <= 4 + hsLen;
+  if (!need(1)) return null;
+  i += 1 + (r[i] as number);
+  if (!need(2)) return null;
+  i += 2 + r.readUInt16BE(i);
+  if (!need(1)) return null;
+  i += 1 + (r[i] as number);
+  if (!need(2)) return null;
+  const extEnd = i + 2 + r.readUInt16BE(i);
+  i += 2;
+  if (extEnd > 4 + hsLen) return null;
+  let name: string | null = null;
+  while (i + 4 <= extEnd) {
+    const type = r.readUInt16BE(i);
+    const len = r.readUInt16BE(i + 2);
+    const start = i + 4;
+    if (start + len > extEnd) return null;
+    if (type === 0xfe0d) return null;
+    if (type === 0x0000) {
+      if (name !== null || len < 5) return null;
+      const listLen = r.readUInt16BE(start);
+      if (listLen !== len - 2 || r[start + 2] !== 0) return null;
+      const nameLen = r.readUInt16BE(start + 3);
+      if (5 + nameLen !== len) return null;
+      name = r.subarray(start + 5, start + 5 + nameLen).toString("latin1");
+    }
+    i = start + len;
+  }
+  return name;
+}
+
 /** Reply on a raw client socket and close it (CONNECT refusals). */
 function refuse(socket: net.Socket, status: number, text: string, extra = ""): void {
   if (socket.destroyed) return;
@@ -97,7 +145,9 @@ export function connectServer(o: ProxyOptions): http.Server {
     const host = colon > 0 ? target.slice(0, colon) : target;
     const portText = colon > 0 ? target.slice(colon + 1) : "";
     const port = /^[0-9]{1,5}$/.test(portText) ? Number(portText) : -1;
-    const logHost = canonicalHost(host) ?? "(invalid)";
+    // Codex PR360-r1 (low): a refused name is never logged as sent (it could carry a token); only a listed name is.
+    const ch = canonicalHost(host);
+    const logHost = ch !== null && o.hosts.includes(ch) ? ch : "(unlisted)";
     const deny = (status: number, text: string, reason: string, extra = ""): void => {
       o.log({ runId: o.runId, host: logHost, port, decision: "deny", reason });
       refuse(client, status, text, extra);
@@ -126,15 +176,35 @@ export function connectServer(o: ProxyOptions): http.Server {
       upstream.once("connect", () => {
         clearTimeout(connectTimer);
         if (client.destroyed) { upstream.destroy(); return; }
-        o.log({ runId: o.runId, host: name, port, decision: "allow", reason: "listed" });
         // Idle timeout on both sides; either side closing or going idle ends the tunnel. No retry.
         for (const s of [client, upstream]) s.setTimeout(idleMs, () => { client.destroy(); upstream.destroy(); });
         client.on("close", () => upstream.destroy());
         upstream.on("close", () => client.destroy());
         client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-        if (head.length > 0) upstream.write(head);
-        client.pipe(upstream);
-        upstream.pipe(client);
+        // Codex PR360-r1: nothing is relayed until the ClientHello names exactly the CONNECT host.
+        let first = head;
+        const check = (): void => {
+          const sni = clientHelloName(first);
+          if (sni === "more") return;
+          client.off("data", onData);
+          if (sni === null || canonicalHost(sni) !== name) {
+            o.log({ runId: o.runId, host: name, port, decision: "deny", reason: "sni" });
+            client.destroy();
+            upstream.destroy();
+            return;
+          }
+          o.log({ runId: o.runId, host: name, port, decision: "allow", reason: "listed" });
+          upstream.write(first);
+          client.pipe(upstream);
+          upstream.pipe(client);
+        };
+        const onData = (d: Buffer): void => {
+          first = Buffer.concat([first, d]);
+          if (first.length > 5 + 16384) { client.off("data", onData); client.destroy(); upstream.destroy(); return; }
+          check();
+        };
+        client.on("data", onData);
+        if (first.length > 0) check();
       });
     }, () => deny(502, "Bad Gateway", "lookup-failed")).catch(() => { client.destroy(); });
   });
@@ -173,7 +243,32 @@ function defaultModelRequest(lookupAll: (host: string) => Promise<string[]>, con
  * `computer_*`, `memory_*`), which the sandbox runs itself. Returns the refusal reason, or null.
  */
 const CLIENT_TOOL_TYPE = /^(?:custom|bash_[0-9]+|text_editor_[0-9a-z_]+|computer_[0-9]+|memory_[0-9]+)$/;
+/** Codex PR360-r1: at most this many JSON values and this nesting depth, checked on the text before it is parsed. */
+export const MAX_BODY_VALUES = 1_000_000;
+export const MAX_BODY_DEPTH = 64;
+function bodyShapeOk(t: string): boolean {
+  let values = 0;
+  let depth = 0;
+  let inStr = false;
+  for (let i = 0; i < t.length; i++) {
+    const c = t.charCodeAt(i);
+    if (inStr) {
+      if (c === 0x5c) i++;
+      else if (c === 0x22) inStr = false;
+      continue;
+    }
+    if (c === 0x22) inStr = true;
+    else if (c === 0x5b || c === 0x7b) { depth++; values++; if (depth > MAX_BODY_DEPTH) return false; }
+    else if (c === 0x5d || c === 0x7d) depth--;
+    else if (c === 0x2c || c === 0x3a) values++;
+    if (values > MAX_BODY_VALUES) return false;
+  }
+  return true;
+}
 export function modelBodyRefusal(body: string): string | null {
+  // Codex PR360-r1: the value count and depth are bounded on the text, so the parsed graph (and re-serialising it) stays
+  // small and can never overflow the stack.
+  if (!bodyShapeOk(body)) return "body";
   let v: unknown;
   try {
     v = JSON.parse(body);
@@ -279,7 +374,13 @@ export function modelServer(o: ProxyOptions): http.Server {
       if (refusal !== null) { fail(403, refusal); return; }
       // Pre-review: what was checked is exactly what is sent. The body goes upstream re-serialised from the parsed value,
       // so a duplicate key or any other form the API might read differently from JSON.parse cannot slip past the check.
-      const body = Buffer.from(JSON.stringify(JSON.parse(text)), "utf8");
+      let body: Buffer;
+      try {
+        body = Buffer.from(JSON.stringify(JSON.parse(text)), "utf8");
+      } catch {
+        fail(400, "body");
+        return;
+      }
       const headers: Record<string, string> = {};
       for (const k of FORWARD_HEADERS) {
         const v = req.headers[k];
