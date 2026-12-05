@@ -171,6 +171,22 @@ export async function startStubApi(allowedOrigin) {
         ],
       });
     }
+    // DEVOS-278 (M1.3-c): the home page's project list, two pages. One name carries markup, one row has a slug that
+    // is not well formed (the dashboard must not link it), and paging follows `next`.
+    if (req.method === "GET" && (url === "/projects" || url.startsWith("/projects?"))) {
+      state.projectListAsked = [...(state.projectListAsked ?? []), url];
+      if (url === "/projects?after=xss-probe") {
+        return json(200, { projects: [{ slug: "zz-last", name: "Last project", stage: "live", updatedAt: "2026-12-02T09:00:00.000Z", pausedAt: null, archivedAt: "2026-12-01T09:00:00.000Z" }], next: null });
+      }
+      return json(200, {
+        projects: [
+          { slug: "devos-g2-run", name: "G2 run (throwaway test project)", stage: "building", updatedAt: "2026-12-02T08:30:00.000Z", pausedAt: null, archivedAt: null },
+          { slug: "BAD SLUG", name: "must not be linked", stage: "intake", updatedAt: "2026-12-02T08:30:00.000Z", pausedAt: null, archivedAt: null },
+          { slug: "xss-probe", name: "<img src=x onerror=window.__xss10=1>", stage: "intake<script>window.__xss11=1</script>", updatedAt: "2026-12-02T08:00:00.000Z", pausedAt: "2026-12-02T08:10:00.000Z", archivedAt: null },
+        ],
+        next: "xss-probe",
+      });
+    }
     if (req.method === "GET" && url.startsWith("/projects/by-slug/")) return json(404, { statusCode: 404, code: "project-not-found" });
     if (req.method === "GET" && url === "/setup") {
       return json(200, { capsConfirmed: state.settings.capsConfirmedAt !== null, vaultConfigured: true, secrets: NAMES.map((n) => ({ name: n, set: state.secrets.has(n) })), complete: false });

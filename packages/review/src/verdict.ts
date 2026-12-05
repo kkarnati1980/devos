@@ -1,0 +1,57 @@
+// M3.4-a (docs/modules/M3.4.md, decisions 2 and 3): M0.3's verdict schema, unchanged, and the verdict-per-SHA rule.
+import { ReviewError } from "./errors.js";
+
+export type Severity = "high" | "medium" | "low";
+export interface Finding { severity: Severity; file: string; line: number; evidence: string; consequence: string }
+export interface Verdict { verdict: "PASS" | "CHANGES_REQUESTED"; sha: string; summary: string; findings: Finding[] }
+
+export const SHA = /^[0-9a-f]{40}$/;
+/** Decision 2: string caps (characters). */
+export const CAPS = { summary: 4000, file: 300, evidence: 2000, consequence: 2000 } as const;
+const MAX_FINDINGS = 100;
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+/** Exactly these keys: none missing, none extra. */
+export function exactKeys(o: Record<string, unknown>, keys: readonly string[]): boolean {
+  const k = Object.keys(o);
+  return k.length === keys.length && keys.every((x) => Object.prototype.hasOwnProperty.call(o, x));
+}
+const text = (v: unknown, cap: number): v is string => typeof v === "string" && v.trim() !== "" && v.length <= cap;
+
+/**
+ * Decision 2: parses one verdict for the reviewed `head`. Refuses any shape outside the schema, a verdict that
+ * contradicts its findings, and a verdict for another SHA. The messages name the rule only, never the text.
+ */
+export function parseVerdict(raw: unknown, head: string): Verdict {
+  const bad = (m: string): never => { throw new ReviewError("bad_verdict", m); };
+  if (typeof head !== "string" || !SHA.test(head)) return bad("the reviewed head is not a 40-hex sha");
+  const v = typeof raw === "string" ? (() => { try { return JSON.parse(raw) as unknown; } catch { return bad("verdict is not JSON"); } })() : raw;
+  if (!isObj(v) || !exactKeys(v, ["verdict", "sha", "summary", "findings"])) return bad("verdict keys are not exactly verdict, sha, summary, findings");
+  if (v.verdict !== "PASS" && v.verdict !== "CHANGES_REQUESTED") return bad("verdict is not PASS or CHANGES_REQUESTED");
+  if (typeof v.sha !== "string" || !SHA.test(v.sha)) return bad("sha is not 40 lower-case hex");
+  if (v.sha !== head) return bad("verdict is for another sha");
+  if (!text(v.summary, CAPS.summary)) return bad("summary is empty or too long");
+  if (!Array.isArray(v.findings) || v.findings.length > MAX_FINDINGS) return bad("findings is not a list of at most 100");
+  const findings: Finding[] = [];
+  for (const f of v.findings) {
+    if (!isObj(f) || !exactKeys(f, ["severity", "file", "line", "evidence", "consequence"])) return bad("a finding's keys are not exact");
+    if (f.severity !== "high" && f.severity !== "medium" && f.severity !== "low") return bad("a finding's severity is not high, medium or low");
+    if (!text(f.file, CAPS.file)) return bad("a finding's file is empty or too long");
+    if (typeof f.line !== "number" || !Number.isSafeInteger(f.line) || f.line < 0) return bad("a finding's line is not an integer of at least 0");
+    if (!text(f.evidence, CAPS.evidence) || !text(f.consequence, CAPS.consequence)) return bad("a finding's evidence or consequence is empty or too long");
+    findings.push({ severity: f.severity, file: f.file, line: f.line, evidence: f.evidence, consequence: f.consequence });
+  }
+  const blocking = findings.some((f) => f.severity !== "low");
+  if (v.verdict === "PASS" && blocking) return bad("PASS with a high or medium finding");
+  if (v.verdict === "CHANGES_REQUESTED" && !blocking) return bad("CHANGES_REQUESTED without a high or medium finding");
+  return { verdict: v.verdict, sha: v.sha, summary: v.summary as string, findings };
+}
+
+/**
+ * Decision 3 ("done when"): the stored verdict counts only for the head it was given for. Any other head (one more
+ * commit, a merge of main, a force-push) has no verdict; nothing carries over.
+ */
+export function verdictFor<T extends { sha: string }>(stored: T | null | undefined, head: string): T | null {
+  if (!stored || typeof head !== "string" || !SHA.test(head)) return null;
+  return stored.sha === head ? stored : null;
+}

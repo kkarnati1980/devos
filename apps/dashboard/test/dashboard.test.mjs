@@ -165,3 +165,51 @@ test("M1.4: DEVOS_API_ORIGIN must be an exact origin; it widens connect-src only
   assert.match(csp, /script-src 'nonce-AAAAAAAAAAAAAAAAAAAAAAAA' 'strict-dynamic';/);
   assert.throws(() => buildCsp(nonce, "https://a.example; script-src *"), /csp-api-origin-invalid/);
 });
+
+test("DEVOS-277 (M1.3-b): the source follows the API origin; the fixtures and the mock label only show in mock mode", async () => {
+  const saved = { origin: process.env.DEVOS_API_ORIGIN, source: process.env.DEVOS_DASHBOARD_SOURCE };
+  const restore = () => {
+    for (const [k, v] of [["DEVOS_API_ORIGIN", saved.origin], ["DEVOS_DASHBOARD_SOURCE", saved.source]]) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  };
+  try {
+    // No API origin: the M1.3 fixtures, with the label (AT1/AT2 above run this way).
+    delete process.env.DEVOS_API_ORIGIN;
+    delete process.env.DEVOS_DASHBOARD_SOURCE;
+    let html = await (await get("/")).text();
+    assert.equal(cards(html, "project-card"), 20);
+    assert.match(html, /data-testid="mock-label"/);
+    assert.equal((await get("/projects/devos-g2-run")).status, 404, "an unknown slug is 404 on the mock");
+
+    // A real server (API origin set): no fixture, no label, and a real slug renders with the Remove panel.
+    process.env.DEVOS_API_ORIGIN = "http://127.0.0.1:9";
+    html = await (await get("/")).text();
+    assert.equal(cards(html, "project-card"), 0);
+    assert.match(html, /data-testid="project-list"/, "DEVOS-278: the API list (filled in the browser)");
+    assert.doesNotMatch(html, /data-testid="project-list-pending"/);
+    assert.doesNotMatch(html, /data-testid="mock-label"/);
+    for (const f of payloads ? Object.values(payloads) : []) assert.ok(!html.includes(f), "no fixture payload on the API home");
+    const res = await get("/projects/devos-g2-run");
+    assert.equal(res.status, 200);
+    html = await res.text();
+    assert.match(html, /data-testid="remove-panel"/);
+    assert.match(html, /data-testid="project-name"[^>]*>devos-g2-run</);
+    assert.doesNotMatch(html, /data-testid="module-board"/);
+    assert.doesNotMatch(html, /data-testid="mock-label"/);
+    for (const bad of ["/projects/a", "/projects/UPPER", "/projects/%3Cscript%3E"]) assert.equal((await get(bad)).status, 404, bad);
+
+    // An invalid origin is ignored (parseApiOrigin → null), so the dashboard stays on the mock rather than widening anything.
+    process.env.DEVOS_API_ORIGIN = "https://a.example/path";
+    assert.equal(cards(await (await get("/")).text(), "project-card"), 20);
+
+    // The tests' override: API origin set but DEVOS_DASHBOARD_SOURCE=mock → the fixtures again.
+    process.env.DEVOS_API_ORIGIN = "http://127.0.0.1:9";
+    process.env.DEVOS_DASHBOARD_SOURCE = "mock";
+    html = await (await get("/")).text();
+    assert.equal(cards(html, "project-card"), 20);
+    assert.match(html, /data-testid="mock-label"/);
+  } finally {
+    restore();
+  }
+});

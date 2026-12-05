@@ -26,7 +26,7 @@ fail() { printf '  \033[1;31mFAIL\033[0m %s\n' "$*" >&2; exit 1; }
 [[ -f "$SRC/review-watch.sh" && -f "$SRC/review-commit.sh" ]] || fail "run from a repo checkout"
 [[ -s "$DIR/verdict.schema.json" ]] || fail "M0.3 review setup missing ($DIR/verdict.schema.json)"
 command -v codex >/dev/null || fail "codex CLI missing (M0.3)"
-apt-get install -y -qq jq curl >/dev/null
+apt-get install -y -qq jq curl python3 >/dev/null   # python3: the strict-JSON validator (review-watch rule 47)
 
 echo "==> 1/4 scripts"
 install -d -m 700 "$DIR" "$DIR/bin"

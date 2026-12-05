@@ -9,6 +9,7 @@ import * as realProvision from "@devos/provision";
 import * as realTeardown from "@devos/teardown";
 import { buildLinearTeardown } from "../dist/linear-sync-runtime.js";
 import { teardownWiring } from "../dist/teardown-wiring.js";
+import { stopReason } from "../dist/teardown-sweep.js";
 
 const PID = "11111111-1111-4111-8111-111111111111";
 const vault = (key = "lin_key") => { const reads = []; return { reads, reveal: async (n) => { reads.push(n); return key; } }; };
@@ -99,6 +100,28 @@ test("AT7: through the real teardown, Purge archives the Linear project, marks i
   assert.deepEqual(L.writes, [["archived", "lp1"]], "archived in Linear, never deleted; the milestone has no write of its own");
   assert.equal(r.purged, true); assert.equal(r.deleted, 1);
   assert.deepEqual(await store.activeResources(PID), [], "both Linear rows are marked deleted (G2 evidence)");
+});
+
+test("DEVOS-284 (pre-review): through the real teardown, a refused Linear archive stops with a reason naming the call and its cause", async () => {
+  // The provider messages are toProviderError's fixed forms (pinned on the real code in packages/linear-sync's tests);
+  // this pins teardown's own message wording, which stopReason reads.
+  for (const [msg, want] of [["linear project archive: graphql-invalid-input", "delete:linear/project:linear-project-archive:graphql-invalid-input"],
+    ["linear project archive: HTTP 400 graphql-invalid-input", "delete:linear/project:linear-project-archive:http-400-graphql-invalid-input"],
+    // Codex PR327-r2: a 403 becomes teardown's provider_forbidden form; the reason keeps the stage and the status.
+    ["linear project archive: HTTP 403", "delete:linear/project:http-403"]]) {
+    const L = fakeLinear(); const { pm } = wiringModules();
+    const parts = buildLinearTeardown({ mod: L.mod, db: {}, vault: vault(), env: { DEVOS_LINEAR_SYNC: "on" }, providerError });
+    const store = new realTeardown.MemoryTeardownStore();
+    store.addProject({ id: PID, slug: "demo", stage: "archived" });
+    await store.recordResource(PID, { provider: "linear", kind: "project", externalId: "lp1", name: PID });
+    const db = { vaultSecret: { findMany: async () => [] } };
+    const w = await teardownWiring(pm, realTeardown, { gh: {}, cf: {}, store, db, projectId: PID, owner: "kkarnati1980", timeoutMs: 1000, linear: parts });
+    const status = /HTTP (\d{3})/.exec(msg)?.[1] ? Number(/HTTP (\d{3})/.exec(msg)[1]) : undefined;
+    const ops = w.ops.map((o) => (o.provider === "linear" && o.kind === "project" ? { ...o, remove: async () => { throw L.args.makeError(status ? "http" : "bad-response", msg, status); } } : o));
+    const e = await realTeardown.purgeProject(PID, { store, authorize: async () => "allow", ops, scanners: w.scanners, preflight: [] }).then(() => null, (x) => x);
+    assert.ok(e && e.name === "TeardownError" && e.retryable === false, msg);
+    assert.equal(stopReason(e.message), want);
+  }
 });
 
 test("AT7: without the Linear parts, a project with a Linear row is not purged half way (unsupported_resource before any delete)", async () => {

@@ -8,7 +8,7 @@ import { TeardownError } from "@devos/teardown";
 import { KkSessionRegistry } from "../dist/auth.js";
 import { Approvals, isUsablePurgeGrant, MemoryApprovalStore, MEMORY_ARCHIVE_RETIRED_BY, parseCard, replacedReason, REASON_MAX, REPLACEABLE_REASON_MAX } from "../dist/approvals.js";
 import {
-  TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, istClock, withLimit, PurgeTimeout,
+  TeardownSweepJob, purgeCard, purgeStoppedCard, countsText, stopReason, LINEAR_DETAIL_CODES, istClock, withLimit, PurgeTimeout,
   PURGE_ACTION, PURGE_STOPPED_ACTION, KEEP_ARCHIVED_MS, PURGE_TIME_LIMIT_MS, ARCHIVE_RETIRED_BY, STOP_REPLACED_REASON,
 } from "../dist/teardown-sweep.js";
 import { buildTeardownSweep, purgeCardAuthorizer } from "../dist/teardown-runtime.js";
@@ -540,6 +540,63 @@ test("pre-review 2: a non-retryable stop is never re-run (maxUses 3 asked; desig
   await s.job.tick();
   assert.equal(s.calls.purge.length, 1);
   assert.equal((await s.approvals.store.list({ action: PURGE_STOPPED_ACTION, limit: 10 })).length, 1);
+});
+
+test("DEVOS-284: a provider_error stop gets a plain sentence, and its log names the stage, resource kind, Linear call and fixed cause", async () => {
+  const msg = `delete of linear project ${P} failed: linear project archive: graphql-invalid-input`;
+  const s = setup({ purgeImpl: async () => { throw new TeardownError("provider_error", false, msg); } });
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await s.approvals.approve(s.session, c.id, { confirmation: `PURGE project:${P}`, maxUses: 1, expiresInHours: 72 });
+  await s.job.tick();
+  const stop = s.logs.find((l) => l.msg === "teardown-purge-stopped");
+  assert.equal(stop.code, "provider_error");
+  assert.equal(stop.reason, "delete:linear/project:linear-project-archive:graphql-invalid-input");
+  assert.ok(s.logs.every((l) => !l.reason || !l.reason.includes(P)), "the resource id is never in a reason");
+  const [report] = await s.approvals.store.list({ action: PURGE_STOPPED_ACTION, limit: 10 });
+  assert.match(report.reason, /stopped: a provider answered with an error DevOS cannot retry \(the teardown log names the call\)\./);
+});
+
+test("DEVOS-284 (pre-review 4): a retryable stop's log carries the reason too", async () => {
+  const s = setup({ purgeImpl: async () => { throw new TeardownError("provider_error", true, `delete of linear project ${P} failed (timeout); safe to retry`); } });
+  await s.job.tick();
+  const [c] = await s.purgeCards("pending");
+  await s.approvals.approve(s.session, c.id, { confirmation: `PURGE project:${P}`, maxUses: 1, expiresInHours: 72 });
+  await s.job.tick();
+  const l = s.logs.find((x) => x.msg === "teardown-purge-retry" || x.msg === "teardown-purge-unfinished");
+  assert.equal(l.reason, "delete:linear/project:timeout");
+});
+
+test("DEVOS-284: stopReason keeps only fixed forms; Linear text, ids and unknown shapes never pass", () => {
+  assert.equal(stopReason(`lookup of linear project ${P} failed: linear project lookup: refused`), "lookup:linear/project:linear-project-lookup:refused");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project trash: graphql-forbidden`), "delete:linear/project:linear-project-trash:graphql-forbidden");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: Bad <secret> text`), "delete:linear/project:linear-project-archive");
+  // pre-review: an HTTP status, with the GraphQL slug Linear sent on it, is kept in fixed form.
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: HTTP 400 graphql-invalid-input`), "delete:linear/project:linear-project-archive:http-400-graphql-invalid-input");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: HTTP 403`), "delete:linear/project:linear-project-archive:http-403");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: HTTP 400 <secret>`), "delete:linear/project:linear-project-archive");
+  assert.equal(stopReason(`delete of github repo kk/x failed: github said ghp_secret`), "delete:github/repo:provider");
+  assert.equal(stopReason(`delete of coolify app x failed (timeout); safe to retry`, true), "delete:coolify/app:timeout");
+  // Codex PR327-r3: provider text imitating the retry form is never read: not on a non-retryable stop, and on a
+  // retryable one only a fixed provision ErrorCode is kept.
+  assert.equal(stopReason(`delete of github repo kk/x failed: upstream failed (private-value); safe to retry`, false), "delete:github/repo:provider");
+  assert.equal(stopReason(`delete of github repo kk/x failed: upstream failed (timeout); safe to retry`), "delete:github/repo:provider");
+  assert.equal(stopReason(`delete of coolify app x failed (private-value); safe to retry`, true), "delete:coolify/app");
+  // Codex PR327-r2: teardown's forbidden form keeps the status (the stage names the Linear call).
+  assert.equal(stopReason(`archive of linear project ${P} was refused by linear (http 403): the token lacks the permission`), "archive:linear/project:http-403");
+  assert.equal(stopReason(`delete of linear project ${P} was refused by linear (http 401): the token lacks the permission`), "delete:linear/project:http-401");
+  assert.equal(stopReason(`delete of linear project ${P} was refused by linear (http 403): <secret>`), "delete:linear/project");
+  assert.equal(stopReason("purge preflight: something"), undefined);
+  assert.equal(stopReason(42), undefined);
+  // Codex PR327-r1: only known causes are kept; a code-shaped value that is not a known Linear code is dropped.
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: graphql-abc123token`), "delete:linear/project:linear-project-archive");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: HTTP 400 graphql-lin-api-9f8e7d`), "delete:linear/project:linear-project-archive");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: graphql-other`), "delete:linear/project:linear-project-archive:graphql-other");
+  assert.equal(stopReason(`delete of linear project ${P} failed: linear project archive: bad-response`), "delete:linear/project:linear-project-archive:bad-response");
+  // The same closed list as @devos/linear-sync's KNOWN_GRAPHQL_CODES (pinned there too).
+  assert.deepEqual([...LINEAR_DETAIL_CODES], ["AUTHENTICATION_ERROR", "BAD_USER_INPUT", "CONFLICT", "ENTITY_NOT_FOUND", "FEATURE_NOT_ACCESSIBLE", "FORBIDDEN",
+    "GRAPHQL_ERROR", "GRAPHQL_VALIDATION_FAILED", "INTERNAL", "INTERNAL_SERVER_ERROR", "INVALID_INPUT", "LOCK_TIMEOUT", "RATELIMITED", "UNAUTHENTICATED", "USER_ERROR"]);
+  assert.equal(stopReason(`delete of Linear Project x failed: y`), "delete:provider");
 });
 
 test("pre-review 1: approve, Restore, Archive again → the old card never purges", async () => {
