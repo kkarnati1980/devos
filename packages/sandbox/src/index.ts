@@ -3,3 +3,4 @@ export * from "./errors.js";
 export * from "./schema.js";
 export * from "./egress.js";
 export * from "./plan.js";
+export * from "./proxy.js";

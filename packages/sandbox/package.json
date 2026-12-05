@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "DevOS sandbox runner core (M3.1-a1): request schema, catalogue reader and egress decision; part a2 adds the Docker argv plan.",
+  "description": "DevOS sandbox runner core (M3.1-a1): request schema, catalogue reader and egress decision; part a2 adds the Docker argv plan; part b the egress proxy.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
