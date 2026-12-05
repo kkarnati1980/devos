@@ -68,11 +68,25 @@ function title(h: CmNode): string {
  * heading of level 1 or 2 (or the end), with the original line endings, trailing whitespace dropped.
  * Refused (`bad_input`): text that is not a string or over 16 384 characters (MAX_RULES); any `[`, U+2028 or U+2029 (see PARSER_UNSAFE); a control or
  * invisible format character anywhere (other readers strip or replace some); HTML (block or inline), a link reference
- * definition, an image, a link title or an entity decoding to such a character in any decoded string anywhere (a rendered view hides them); not exactly one heading, at any level or depth, whose rendered title is "Review
+ * definition, an image, any link (an autolink too) or an entity decoding to such a character in any decoded string anywhere (a rendered view hides them); not exactly one heading, at any level or depth, whose rendered title is "Review
  * guidelines", or that one not a top-level level-2 heading whose line is exactly `## Review guidelines`; a level-1 or
  * level-2 heading nested in a list item or block quote inside the section (it would read as a new section yet be quoted
- * as part of this one); a section over 12 000 characters.
+ * as part of this one); a section over 12 000 characters; a section that ends inside an open block (closesEveryBlock).
  */
+/**
+ * Design note "The quoted section closes every block it opens" (Codex PR355-r2): the prompt places text after the section
+ * (the answer format, the D1 rules and the envelope), so the section must end with no block still open that could absorb
+ * it. The parser decides, not this code: the section is parsed on its own followed by a blank line and SENTINEL, and is
+ * accepted only when SENTINEL is a paragraph directly under the document on the line where it was placed. A fence that
+ * never closes (it would run to the end of rules.md), or any other construct that would take in the next line, fails
+ * this. The prompt joins its parts with a blank line, exactly as tested here.
+ */
+const SENTINEL = "Answer format follows.";
+function closesEveryBlock(section: string): boolean {
+  const lineCount = section.split(/\r\n|\r|\n/).length;
+  const last = new Parser().parse(`${section}\n\n${SENTINEL}`).lastChild;
+  return last !== null && last.type === "paragraph" && last.parent?.type === "document" && last.sourcepos[0][0] === lineCount + 2 && last.firstChild?.literal === SENTINEL && last.firstChild.next === null;
+}
 export function reviewGuidelinesSection(rulesMd: string): string {
   if (typeof rulesMd !== "string") throw new ReviewError("bad_input", "rules.md is not text");
   if (rulesMd.length > MAX_RULES) throw new ReviewError("bad_input", "rules.md is too long");
@@ -90,7 +104,9 @@ export function reviewGuidelinesSection(rulesMd: string): string {
     if (e.entering && (e.node.type === "html_block" || e.node.type === "html_inline")) throw new ReviewError("bad_input", "rules.md holds HTML, which a rendered view does not show as text");
     // Pre-review r2: an image (its alt text renders as no text), a link title (shown only on hover) and an entity that
     // decodes to a control or format character (`&#8203;`, `&#x202E;`) are hidden content too.
-    if (e.entering && (e.node.type === "image" || (e.node.type === "link" && (e.node.title ?? "") !== ""))) throw new ReviewError("bad_input", "rules.md holds an image or a link title, which a rendered view does not show as text");
+    // Codex PR355-r2: with `[` refused, a link can only be an autolink (`<scheme:...>` or `<a@b>`); every link is refused,
+    // as the contract says, so no destination reaches the prompt.
+    if (e.entering && (e.node.type === "image" || e.node.type === "link")) throw new ReviewError("bad_input", "rules.md holds a link or an image");
     // Codex PR355-r1: every string the parser decoded (a literal, a fence's info string, a destination or title) is
     // checked, not only text and code literals.
     if (e.entering && [e.node.literal, e.node.info, e.node.destination, e.node.title].some((v) => typeof v === "string" && INVISIBLE.test(v))) throw new ReviewError("bad_input", "rules.md holds an entity that renders as a control or invisible format character");
@@ -124,6 +140,7 @@ export function reviewGuidelinesSection(rulesMd: string): string {
   for (let i = from + 1; i < to; i++) joined += (ends[i - 1] as string) + (lines[i] as string);
   const section = trimEndWs(joined);
   if (section.length > MAX_GUIDELINES) throw new ReviewError("bad_input", "the Review guidelines section is too long");
+  if (!closesEveryBlock(section)) throw new ReviewError("bad_input", "the Review guidelines section ends inside an open block (a fence or a container), which would absorb the prompt text after it");
   return section;
 }
 const CONTRACT_PATH = /^docs\/modules\/[A-Za-z0-9._-]{1,80}\.md$/;
