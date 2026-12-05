@@ -639,7 +639,8 @@ comment() {  # pr markdown-file
 }
 
 # Per-SHA state in $STATE:
-#   <sha>.pr / <sha>.label   PR number and review label, written when the review runs
+#   <sha>.pr / <sha>.label / <sha>.contract   PR number, review label and contract path, written before the runner
+#                            runs (rule 36, B2b-2); a non-final failure with no stored verdict removes its .pr
 #   <sha>.msg                the comment to publish (verdict or could-not-run report)
 #   <sha>.state              final status to publish: "<success|failure|error> <description>"
 #   <sha>.commented, <sha>.statused   publication steps that succeeded (each done exactly once)
@@ -910,9 +911,11 @@ review_one() {  # pr sha contract
     # finished publication, so a record written before a runner that was busy, failed without being final, or was
     # stopped before it stored anything is never a round; this SHA's own record never counts (its retry keeps the
     # label it was first reviewed under). A record of another SHA that is not a round is not even opened.
+    # Pre-review B2b-2 M1: a final status record alone (.state without .msg, rule 53 c) is a round too, because the
+    # drain and finish_pair publish it; the condition matches the drain's.
     fs="$(basename "$f" .pr)"
     [[ "$fs" == "$sha" ]] && continue
-    [[ -s "$VDIR/$fs.json" ]] || msg_ok "$fs" || published "$fs" || continue
+    [[ -s "$VDIR/$fs.json" ]] || msg_ok "$fs" || rec_exists "$STATE/$fs.state" || published "$fs" || continue
     # Rule 32 (a1-1a pre-review 3): an unreadable round file never undercounts the round (a reused label); the PR is
     # skipped this tick and tried again on the next one. Rule 53 (a), PR339-r5-2: read by rec_pr, as the drain reads
     # it, so a malformed record is unreadable in both places.
@@ -938,7 +941,10 @@ review_one() {  # pr sha contract
     # Rule 36 (B2b-2): the PR, label and contract are recorded, and checked, before the runner runs (no record, no
     # review), so a stop or a failed write after the runner stored a verdict never leaves it out of the drain's reach.
     # A retry keeps the label it was first reviewed under (rule 38: its own .pr is not a round).
-    if rec_exists "$STATE/$sha.label" && rec_line stored "$STATE/$sha.label" && [[ "$stored" =~ ^PR${pr}-r[1-9][0-9]{0,3}$ ]]; then label="$stored"; fi
+    # Pre-review B2b-2 L1: the stored label is kept only while no other head of this PR has been reviewed since (its
+    # round is not below the one just counted), so a head pushed back after another was published never reuses a label.
+    if rec_exists "$STATE/$sha.label" && rec_line stored "$STATE/$sha.label" && [[ "$stored" =~ ^PR${pr}-r([1-9][0-9]{0,3})$ ]] \
+       && (( BASH_REMATCH[1] >= round )); then label="$stored"; fi
     rec_write "$STATE/$sha.pr" "$pr" && rec_write "$STATE/$sha.label" "$label" && rec_write "$STATE/$sha.contract" "$contract" \
       || { log "PR #$pr ${sha:0:7}: cannot record the review (PR, label, contract); no review this tick"; return 0; }
     log "PR #$pr ${sha:0:7}: reviewing as $label against $contract"
@@ -988,11 +994,14 @@ review_one() {  # pr sha contract
     (( fails <= REVIEW_RETRY_MAX )) || fails=$REVIEW_RETRY_MAX  # report never reads "2 of 1" after a lowered max
   fi
   tried[$sha]=1
-  # Pre-review M1: a record that cannot be written is logged and the pair is still stored and published. (Rule 36:
-  # a reviewed head's records were written before the runner; this rewrite covers the final-only path.)
-  rec_write "$STATE/$sha.pr" "$pr" || log "PR #$pr ${sha:0:7}: cannot record its PR number"
-  rec_write "$STATE/$sha.label" "$label" || log "PR #$pr ${sha:0:7}: cannot record its review label"
-  rec_write "$STATE/$sha.contract" "$contract" || log "PR #$pr ${sha:0:7}: cannot record its contract"
+  # Pre-review M1: a record that cannot be written is logged and the pair is still stored and published. Rule 36: a
+  # head reviewed this tick had its records written before the runner, so only the final-only path writes them here,
+  # and never replaces the contract recorded when the final attempt ran (pre-review B2b-2 N1).
+  if (( final_only )); then
+    rec_write "$STATE/$sha.pr" "$pr" || log "PR #$pr ${sha:0:7}: cannot record its PR number"
+    rec_write "$STATE/$sha.label" "$label" || log "PR #$pr ${sha:0:7}: cannot record its review label"
+    rec_exists "$STATE/$sha.contract" || rec_write "$STATE/$sha.contract" "$contract" || log "PR #$pr ${sha:0:7}: cannot record its contract"
+  fi
   if (( ok )); then
     verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: verdict stored; publication retried next tick"; return 0; }
     log "PR #$pr ${sha:0:7}: $(jq -r .verdict "$VDIR/$sha.json")"

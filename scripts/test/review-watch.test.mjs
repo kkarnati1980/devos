@@ -1652,6 +1652,33 @@ test("AT23 (rule 36, B2b-2): the drain and the head loop name the contract recor
   }
 });
 
+test("AT23 (rule 38, pre-review B2b-2 M1/L1): a .state-only could-not-run SHA is a round; a kept retry label never goes below the count", async () => {
+  reset(); clear();
+  M.green = true;
+  const w = path.join(dir, "watch");
+  fs.mkdirSync(w, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  // g1: its final attempt ran as PR210-r1; .state landed, .msg did not (rule 53 c). The PR moved on to g2, whose
+  // non-final retry kept the label PR210-r1 from before g1 was counted.
+  const g1 = "a1".repeat(20), g2 = "a2".repeat(20);
+  fs.writeFileSync(path.join(w, `${g1}.pr`), "210\n"); fs.writeFileSync(path.join(w, `${g1}.label`), "PR210-r1\n");
+  fs.writeFileSync(path.join(w, `${g1}.fails`), "3\n"); fs.writeFileSync(path.join(w, `${g1}.state`), "error Codex review could not run (PR210-r1)\n");
+  fs.writeFileSync(path.join(w, `${g2}.label`), "PR210-r1\n");
+  M.prs = [prObj(210, g2)];
+  const ran = path.join(dir, "ran210");
+  const runner = path.join(dir, "runner210.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$4" >> "${ran}"\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const r = await tick([], { REVIEW_RUNNER: runner }, 30000);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(fs.readFileSync(ran, "utf8").trim().split("\n"), ["PR210-r2"], "g1 is a round, and g2's stored r1 is below it");
+  const labels = M.statuses.filter((x) => x.context === "codex-review" && x.state !== "pending").map((x) => x.description);
+  assert.equal(new Set(labels.map((d) => d.match(/PR210-r\d+/)?.[0])).size, labels.length, `no label published twice: ${labels}`);
+  for (const s of [g1, g2]) {
+    for (const f of fs.readdirSync(w)) if (f.startsWith(s)) fs.rmSync(path.join(w, f), { recursive: true, force: true });
+    fs.rmSync(path.join(dir, "verdicts", `${s}.json`), { force: true });
+  }
+});
+
 test("AT23 (rule 38, B2b-2): a .pr with no stored verdict, message or publication is not a round and is never opened", async () => {
   reset(); clear();
   M.green = true;
@@ -1665,11 +1692,12 @@ test("AT23 (rule 38, B2b-2): a .pr with no stored verdict, message or publicatio
   M.prs = [prObj(206, head)];
   const ran = path.join(dir, "ran206");
   const runner = path.join(dir, "runner206.sh");
-  fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$4" >> "${ran}"\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  // Rule 36 (pre-review B2b-2 L3): the runner itself checks that the three records are already in place.
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\nfor r in pr label contract; do [[ -s "${w}/$2.$r" ]] || { echo "missing $r" >> "${ran}"; exit 1; }; done\necho "$4" >> "${ran}"\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
   fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
   const r = await tick([], { REVIEW_RUNNER: runner }, 30000);
   assert.equal(r.code, 0, r.out);
-  assert.deepEqual(fs.readFileSync(ran, "utf8").trim().split("\n"), ["PR206-r1"], "neither record is a round");
+  assert.deepEqual(fs.readFileSync(ran, "utf8").trim().split("\n"), ["PR206-r1"], "neither record is a round; the records were written before the runner");
   assert.equal(fs.readFileSync(path.join(w, `${head}.contract`), "utf8").trim(), "docs/modules/review-watch.md", "rule 36: the contract is recorded");
   for (const s of [f1, f2, head]) for (const f of fs.readdirSync(w)) if (f.startsWith(s)) fs.rmSync(path.join(w, f), { recursive: true, force: true });
 });
