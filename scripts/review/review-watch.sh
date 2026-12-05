@@ -163,6 +163,15 @@ rec_pr() {  # <var> <file>
   rec_line "$1" "$2" || return 1
   [[ "${!1}" =~ ^[1-9][0-9]{0,9}$ ]] || { printf -v "$1" '%s' ""; return 3; }
 }
+# Rule 36 (B2b-2): the contract a SHA was reviewed against, recorded in <sha>.contract before the runner ran. An absent
+# record (a manual run) takes the caller's fallback; one that exists must be whole (rec_line) and a contract path in
+# the form the head loop accepts, otherwise it cannot be read (non-zero) and publication waits (never a guess).
+rec_contract() {  # <var> <sha> <fallback>
+  printf -v "$1" '%s' "$3"
+  rec_exists "$STATE/$2.contract" || return 0
+  rec_line "$1" "$STATE/$2.contract" || return 1
+  [[ "${!1}" =~ ^docs/[A-Za-z0-9._/-]*\.md$ && "${!1}" != *..* ]] || { printf -v "$1" '%s' ""; return 3; }
+}
 # Rule 52 (PR339-r3-1): the one check of a status record, used by publish and before any rebuild: read whole by
 # rec_line and in the form verdict_msg and review_one write. Sets STATE_ST and STATE_DESC on success.
 state_ok() {  # sha
@@ -834,7 +843,10 @@ for i in $(seq 0 $((count - 1))); do
     # A pair still to be built is recorded before publishing, so the drain can finish it later (a cached message
     # keeps the .pr record it has, or none, as before: its round was counted when it was reviewed).
     (( had_msg )) || rec_write "$STATE/$sha.pr" "$pr" || log "PR #$pr ${sha:0:7}: cannot record its PR number"
-    finish_pair "$pr" "$sha" "${contract:-unknown}" || continue
+    # Rule 36 (B2b-2): the message names the contract recorded at review time, not the PR body's current line.
+    rc_contract=""; rec_contract rc_contract "$sha" "${contract:-unknown}" \
+      || { log "PR #$pr ${sha:0:7}: cannot read its recorded contract; publication deferred to the next tick (rewrite ${sha}.contract)"; continue; }
+    finish_pair "$pr" "$sha" "$rc_contract" || continue
     if publish "$pr" "$sha"; then
       if (( had_msg )); then log "PR #$pr ${sha:0:7}: publication completed"; else log "PR #$pr ${sha:0:7}: stored verdict published"; fi
       rerun_cigate "$sha"
@@ -889,10 +901,18 @@ for i in $(seq 0 $((count - 1))); do
 done
 
 review_one() {  # pr sha contract
-  local pr="$1" sha="$2" contract="$3" round=1 label rc f
+  local pr="$1" sha="$2" contract="$3" round=1 label rc f stored=""
   local fp
+  local fs
   for f in "$STATE"/*.pr; do
     rec_exists "$f" || continue   # pre-review M2: anything at the name (FIFO, dir, dangling link) goes to rec_pr
+    # Rule 38 (B2b-2): a round is a reviewed SHA. A <sha>.pr counts only beside that SHA's stored verdict, message or
+    # finished publication, so a record written before a runner that was busy, failed without being final, or was
+    # stopped before it stored anything is never a round; this SHA's own record never counts (its retry keeps the
+    # label it was first reviewed under). A record of another SHA that is not a round is not even opened.
+    fs="$(basename "$f" .pr)"
+    [[ "$fs" == "$sha" ]] && continue
+    [[ -s "$VDIR/$fs.json" ]] || msg_ok "$fs" || published "$fs" || continue
     # Rule 32 (a1-1a pre-review 3): an unreadable round file never undercounts the round (a reused label); the PR is
     # skipped this tick and tried again on the next one. Rule 53 (a), PR339-r5-2: read by rec_pr, as the drain reads
     # it, so a malformed record is unreadable in both places.
@@ -908,14 +928,19 @@ review_one() {  # pr sha contract
   local ok=0 fails=0 wait started=$SECONDS elapsed prior="" final_only=0
   if rec_exists "$STATE/$sha.fails" && rec_line prior "$STATE/$sha.fails" && [[ "$prior" =~ ^[1-9][0-9]{0,2}$ ]] && (( prior >= REVIEW_RETRY_MAX )); then
     final_only=1
-    local stored=""   # the label the final attempt ran under, when its record is whole (round counting saw its .pr)
-    # Pre-review 2 L1: without a whole label record, the round just counted includes this SHA's own .pr; the final
-    # attempt ran one round lower.
-    if rec_exists "$STATE/$sha.label" && rec_line stored "$STATE/$sha.label"; then label="$stored"
-    elif rec_pr stored "$STATE/$sha.pr" && [[ "$stored" == "$pr" ]] && (( round > 1 )); then round=$((round - 1)); label="PR${pr}-r${round}"; fi
+    stored=""   # the label the final attempt ran under, when its record is whole
+    # Rule 38 (B2b-2): round counting skips this SHA's own .pr, so without a whole label record the label just
+    # computed is already the one the final attempt ran under.
+    if rec_exists "$STATE/$sha.label" && rec_line stored "$STATE/$sha.label"; then label="$stored"; fi
     log "PR #$pr ${sha:0:7}: the final attempt already ran ($prior of $REVIEW_RETRY_MAX); storing its report, no new run"
     rc="n/a"; printf 'The final attempt ran on an earlier tick; its report could not be stored then.\n' > "$TMP/run.safe" || true
   else
+    # Rule 36 (B2b-2): the PR, label and contract are recorded, and checked, before the runner runs (no record, no
+    # review), so a stop or a failed write after the runner stored a verdict never leaves it out of the drain's reach.
+    # A retry keeps the label it was first reviewed under (rule 38: its own .pr is not a round).
+    if rec_exists "$STATE/$sha.label" && rec_line stored "$STATE/$sha.label" && [[ "$stored" =~ ^PR${pr}-r[1-9][0-9]{0,3}$ ]]; then label="$stored"; fi
+    rec_write "$STATE/$sha.pr" "$pr" && rec_write "$STATE/$sha.label" "$label" && rec_write "$STATE/$sha.contract" "$contract" \
+      || { log "PR #$pr ${sha:0:7}: cannot record the review (PR, label, contract); no review this tick"; return 0; }
     log "PR #$pr ${sha:0:7}: reviewing as $label against $contract"
     set_status "$sha" pending "Codex review $label running" || true
     set +e
@@ -959,9 +984,11 @@ review_one() {  # pr sha contract
     (( fails <= REVIEW_RETRY_MAX )) || fails=$REVIEW_RETRY_MAX  # report never reads "2 of 1" after a lowered max
   fi
   tried[$sha]=1
-  # Pre-review M1: a record that cannot be written is logged and the pair is still stored and published.
+  # Pre-review M1: a record that cannot be written is logged and the pair is still stored and published. (Rule 36:
+  # a reviewed head's records were written before the runner; this rewrite covers the final-only path.)
   rec_write "$STATE/$sha.pr" "$pr" || log "PR #$pr ${sha:0:7}: cannot record its PR number"
   rec_write "$STATE/$sha.label" "$label" || log "PR #$pr ${sha:0:7}: cannot record its review label"
+  rec_write "$STATE/$sha.contract" "$contract" || log "PR #$pr ${sha:0:7}: cannot record its contract"
   if (( ok )); then
     verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: verdict stored; publication retried next tick"; return 0; }
     log "PR #$pr ${sha:0:7}: $(jq -r .verdict "$VDIR/$sha.json")"
@@ -996,8 +1023,8 @@ fi
 # moved to a newer head or closed. The PR number comes from <sha>.pr, recorded when the review ran.
 # Rule 36, listing half (Codex PR338-r1-1): the drain lists every <sha>.pr, not only <sha>.msg, so a stored verdict
 # whose message could not be built (verdict_msg failed) is still reached after its PR moved on or closed: the message
-# is rebuilt here from the stored verdict, as the head loop does. (B2b adds the recorded contract; until then the
-# rebuilt message names the contract as "unknown", as the head loop's manual-run path does.)
+# is rebuilt here from the stored verdict, as the head loop does, naming the contract recorded at review time
+# (rule 36, B2b-2; "unknown" only for a manual run, which has no record).
 for f in "$STATE"/*.pr; do
   rec_exists "$f" || continue
   sha="$(basename "$f" .pr)"
@@ -1007,7 +1034,9 @@ for f in "$STATE"/*.pr; do
   msg_ok "$sha" || [[ -s "$VDIR/$sha.json" ]] || rec_exists "$STATE/$sha.state" || continue
   pr=""; rec_pr pr "$f" || { log "${sha:0:7}: cannot read its PR number; retry next tick"; continue; }
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
-  finish_pair "$pr" "$sha" unknown || continue
+  rc_contract=""; rec_contract rc_contract "$sha" unknown \
+    || { log "PR #$pr ${sha:0:7}: cannot read its recorded contract; retry next tick (rewrite ${sha}.contract)"; continue; }
+  finish_pair "$pr" "$sha" "$rc_contract" || continue
   if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed (no longer the PR head)"; fi
 done
 
