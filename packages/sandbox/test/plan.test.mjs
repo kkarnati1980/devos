@@ -198,6 +198,18 @@ test("AT2 (one read per input value): a getter or proxy in the request or catalo
   assert.equal(code(() => checkImageConfig(JSON.stringify({ Env: ["LANG=$(id)"] }), "sandbox")), "bad_image");
   // The copy is plain data equal to the input.
   assert.deepEqual(plainCopy(CAT, "bad_catalogue"), CAT);
+  // Codex PR342-r5: an array with any own key other than `length` and its indices is refused, not copied.
+  const withProto = ["registry.npmjs.org"];
+  Object.defineProperty(withProto, "__proto__", { value: { polluted: true }, enumerable: true });
+  const withAccessor = ["registry.npmjs.org"];
+  Object.defineProperty(withAccessor, "extra", { get: () => "evil.example.org", enumerable: false });
+  const withNamed = Object.assign(["registry.npmjs.org"], { extra: 1 });
+  const withSymbol = Object.assign(["registry.npmjs.org"], { [Symbol("s")]: 1 });
+  class Sub extends Array {}
+  const sub = Sub.from(["registry.npmjs.org"]);
+  for (const bad of [withProto, withAccessor, withNamed, withSymbol, sub]) {
+    assert.equal(code(() => sandboxPlan(parseRequest(START), { ...CAT, hosts: { ...CAT.hosts, builder: bad } }, TOKEN)), "bad_catalogue");
+  }
 });
 
 test("AT2 (design note \"No exported value is validation state\", Codex PR342-r4): exports are frozen copies; no check reads them", () => {

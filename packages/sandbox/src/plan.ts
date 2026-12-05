@@ -125,6 +125,15 @@ export function plainCopy(v: unknown, code: "bad_request" | "bad_catalogue", dep
       const ld = Object.getOwnPropertyDescriptor(v, "length");
       const len = ld !== undefined && "value" in ld ? (ld.value as unknown) : undefined;
       if (typeof len !== "number" || !Number.isInteger(len) || len > 64) return fail();
+      // Codex PR342-r5: an array is plain data only when its own keys are exactly `length` and the indices 0..len-1;
+      // an own `__proto__`, a named or symbol key, or a non-index accessor is refused, not silently dropped.
+      if (Object.getPrototypeOf(v) !== Array.prototype) return fail();
+      const keys = Reflect.ownKeys(v);
+      if (keys.length !== len + 1) return fail();
+      for (const k of keys) {
+        if (k === "length") continue;
+        if (typeof k !== "string" || !/^(0|[1-9][0-9]*)$/.test(k) || Number(k) >= len) return fail();
+      }
       const out: unknown[] = new Array<unknown>(len);
       for (let i = 0; i < len; i++) {
         const d = Object.getOwnPropertyDescriptor(v, i);
