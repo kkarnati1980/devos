@@ -76,6 +76,11 @@ test("AT6: a log with a secret pattern bypasses the reader; the full log is used
   assert.ok(!redactLog(`x ${overlap} y`).includes("not-real"));
   assert.equal(redactLog(`a ${overlap} b`), "a [redacted] b");
   assert.equal(redactLog("token=abcdef123 and sk-abc1"), "[redacted] and [redacted]");
+  // Codex PR347-r4: a match of the same pattern that starts inside an earlier match is found too.
+  for (const leak of ["password=token= test-key-not-real", "secret: token= test-key-not-real", "x password=api_key= test-key-not-real y"]) {
+    assert.ok(!redactLog(leak).includes("test-key-not-real"), redactLog(leak));
+    for (const on of [false, true]) assert.ok(!JSON.stringify(modelContext({ log: leak, rawExitCode: 1, readerOn: on })).includes("test-key-not-real"));
+  }
   // Codex PR347-r1: M0.3's shape: dots and asterisks in an sk- value, with a short first segment, are still caught.
   for (const leak of [`key sk-ab.${"c".repeat(20)}`, "sk-a.b", "sk-ant-ab*cd", `sk-proj.${"Q".repeat(5)}*${"R".repeat(5)}`, "sk-abc123", "KEY=sk-x", "AUTH_sk-x9", "(sk-1)"]) {
     assert.equal(looksSecret(leak), true, leak);

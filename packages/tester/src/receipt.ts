@@ -63,10 +63,14 @@ export function looksSecret(log: string): boolean {
  */
 export function redactLog(log: string): string {
   const spans: [number, number][] = [];
+  // Design note "Matches at every start position" (Codex PR347-r4): `matchAll` resumes after each match, so a match
+  // that starts inside an earlier match of the same pattern was skipped. Each pattern is instead re-run from one
+  // character after the previous match's start, so every start position that admits a match yields its span.
   for (const re of secretRes(true)) {
-    for (const m of log.matchAll(re)) {
-      const start = m.index ?? 0;
-      if (m[0].length > 0) spans.push([start, start + m[0].length]);
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(log)) !== null) {
+      if (m[0].length > 0) spans.push([m.index, m.index + m[0].length]);
+      re.lastIndex = m.index + 1;
     }
   }
   if (spans.length === 0) return log;
