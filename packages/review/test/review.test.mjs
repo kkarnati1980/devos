@@ -10,11 +10,11 @@ const { readFileSync } = await import("node:fs");
 /** The repository's own rules.md: the prompt quotes its Review guidelines (design note "The prompt quotes the rules"). */
 const RULES = readFileSync(new URL("../../../rules.md", import.meta.url), "utf8");
 const GUIDE = reviewGuidelinesSection(RULES);
-// Pre-review: the real section is not cut short. Its last bullet is the floor guard one, and what follows it in rules.md
-// is the next level-2 heading or the end of the file.
+// Pre-review: the real section is not cut short. It still holds the floor guard bullet, and what follows it in rules.md
+// is the next level-2 heading or the end of the file (so a guideline added later needs no test change).
 {
   const end = RULES.indexOf(GUIDE) + GUIDE.length;
-  if (!GUIDE.split("\n").filter((l) => l.startsWith("- ")).at(-1)?.startsWith("- **Floor guard markers (GI-1b):**")) throw new Error("the quoted section lost its last bullet");
+  if (!GUIDE.split("\n").some((l) => l.startsWith("- **Floor guard markers (GI-1b):**"))) throw new Error("the quoted section lost the floor guard bullet");
   if (!/^\s*(## |$)/.test(RULES.slice(end))) throw new Error("the quoted section ends before the next heading");
 }
 
