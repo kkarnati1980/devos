@@ -216,6 +216,16 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   const tw = Date.now();
   assert.deepEqual(moduleStatus(H, plan, [...Array.from({ length: 2_000 }, () => wide), ok(H, a), ok(H, b)]), { status: "green" });
   assert.ok(Date.now() - tw < 5000, "a repeated wide row is read once");
+  // Pre-review (high): a wide head row repeated in the list is not re-sorted per reference.
+  const wideRow = { ...ok(H, a), ...Object.fromEntries(Array.from({ length: 100_000 }, (_, i) => [`k${i}`, i])) };
+  const tr = Date.now();
+  assert.deepEqual(moduleStatus(H, plan, [...Array.from({ length: 10_000 }, () => wideRow), ok(H, b)]), { status: "blocked", reason: "tests-failing", failing: ["AT1"], missing: [] });
+  assert.ok(Date.now() - tr < 5000, "a repeated wide head row is cheap");
+  // Pre-review (medium): plan entries sharing long requirement ids are charged before validation and hashing.
+  const tpl = Date.now();
+  const sharedIds = Array.from({ length: 20 }, (_, i) => `FR-${i}`.padEnd(1_000_000, "x"));
+  assert.equal(code(() => moduleStatus(H, { entries: Array.from({ length: 500 }, (_, i) => ({ ...t(`AT${i + 1}`), requirementIds: sharedIds })) }, [])), "bad_input");
+  assert.ok(Date.now() - tpl < 5000, "a plan of shared long ids is refused quickly");
   // Pre-review (low): an empty plan is no-tests before any evidence is read.
   assert.deepEqual(moduleStatus(H, { entries: [] }, [Object.create(bad(H, b))]), { status: "blocked", reason: "no-tests", failing: [], missing: [] });
   // Codex PR343-r3 (design note "Only head rows count"): evidence from 21 older commits (10,500 rows) never stops a fully

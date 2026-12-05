@@ -127,7 +127,10 @@ export function parseEvidence(row: unknown): Evidence | null {
 /** Codex PR343-r3 (low): the parser over a row's one own-data snapshot, so `moduleStatus` reads each row once. */
 function parseSnapshot(v: Record<string, unknown> | null): Evidence | null {
   if (v === null) return null;
-  const keys = Object.keys(v).sort();
+  // Pre-review (high): the key count is checked before the keys are sorted, so a wide row costs O(1) here per reference.
+  const all = Object.keys(v);
+  if (all.length !== EVIDENCE_KEYS.length) return null;
+  const keys = all.sort();
   if (keys.length !== EVIDENCE_KEYS.length || keys.some((k, i) => k !== EVIDENCE_KEYS[i])) return null;
   const requirementIds = copyStrings(v.requirementIds);
   const command = copyStrings(v.command);
@@ -348,6 +351,19 @@ export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Ev
   if (typeof head !== "string" || !SHA_RE.test(head)) throw new TesterError("bad_input", "head is not 40 lower-case hex");
   const pl = ownData(plan);
   const rawEntries = pl === null ? null : copyList(pl.entries, 500);
+  // Pre-review (medium), same design note: the plan's text is charged by length before any entry is validated or
+  // hashed, so plan entries sharing long strings cost at most MAX_ROW_TEXT characters of work.
+  if (rawEntries !== null) {
+    let planText = 0;
+    const charge = (x: unknown): void => { if (typeof x === "string") planText += x.length; };
+    for (const r of rawEntries) {
+      const v = ownData(r);
+      if (v === null) continue; // readEntry refuses it below
+      for (const k of ["id", "module", "cwd"] as const) charge(v[k]);
+      for (const k of ["requirementIds", "command"] as const) for (const x of copyList(v[k], MAX_LIST) ?? []) charge(x);
+      if (planText > MAX_ROW_TEXT) throw new TesterError("bad_input", "plan holds more text than any plan needs");
+    }
+  }
   const entries = rawEntries === null ? null : rawEntries.map(readEntry);
   if (entries === null || entries.some((e) => e === null)) throw new TesterError("bad_input", "plan is not a list of plan entries");
   // Codex PR343-r7: the whole plan is one testPlan could return, so its test ids are unique ignoring case (decision 2);
