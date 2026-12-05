@@ -1,7 +1,7 @@
 // M3.3-a2 (docs/modules/M3.3.md, decisions 4–6 and the design note "Evidence rows are parsed, never trusted"): evidence from the raw exit code only, per SHA, and the block rule.
 import { types } from "node:util";
 import { TesterError } from "./errors.js";
-import { validPlanEntry, type PlanEntry, type TestPlan } from "./plan.js";
+import { validCommand, validPlanEntry, type PlanEntry, type TestPlan } from "./plan.js";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 /** Design note "No exported value is validation state": validation reads only SHA_RE; this export is a frozen copy for callers. */
@@ -105,7 +105,9 @@ function parseSnapshot(v: Record<string, unknown> | null): Evidence | null {
     typeof v.commitSha === "string" && SHA_RE.test(v.commitSha) &&
     typeof v.testId === "string" && v.testId.length > 0 &&
     (v.module === null || typeof v.module === "string") &&
-    requirementIds !== null && command !== null &&
+    // Codex PR343-r8: a row's command passes the same decision 3a check as a plan entry (allowlist, argument count and
+    // length bounds), so an oversized or off-list argv is a malformed row and is never keyed.
+    requirementIds !== null && command !== null && validCommand(command) &&
     typeof v.cwd === "string" &&
     typeof v.timeoutSec === "number" && Number.isSafeInteger(v.timeoutSec) &&
     (v.exitCode === null || (typeof v.exitCode === "number" && Number.isSafeInteger(v.exitCode))) &&

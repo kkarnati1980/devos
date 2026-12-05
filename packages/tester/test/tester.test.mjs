@@ -138,7 +138,15 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   assert.deepEqual(moduleStatus(H, plan, [ok(H, a), ok(OLD, b)]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] }, "an older head's evidence is missing");
   assert.deepEqual(moduleStatus(H, plan, [ok(H, a), bad(H, b), ok(H, b)]), { status: "blocked", reason: "tests-failing", failing: ["AT2"], missing: [] }, "a re-run never clears a failure on the same SHA");
   // Evidence for another command is not evidence for the declared test (decision 3).
-  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), command: ["true"] }]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] });
+  // Codex PR343-r8: a row with an off-list command is malformed, so it blocks the test it names (design note PR286-r5).
+  assert.deepEqual(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), command: ["true"] }]), { status: "blocked", reason: "tests-failing", failing: ["AT2"], missing: [] });
+  // Codex PR343-r8: a row whose command breaks decision 3a (an oversized argument repeated, an off-list program) is a
+  // malformed row: it never parses, never throws, and blocks the test it names.
+  const huge = "x".repeat(200_000);
+  const bigRow = { ...ok(H, b), command: new Array(64).fill(huge) };
+  assert.equal(parseEvidence(bigRow), null);
+  assert.equal(parseEvidence({ ...ok(H, b), command: ["true"] }), null);
+  assert.equal(moduleStatus(H, plan, [ok(H, a), ok(H, b), bigRow]).status, "blocked");
   // Codex PR343-r7: a plan that repeats a test id (ignoring case) is refused, so one row never satisfies two entries.
   assert.equal(code(() => moduleStatus(H, { entries: [a, b, b], dropped: [] }, [ok(H, a), ok(H, b)])), "bad_input");
   assert.equal(code(() => moduleStatus(H, { entries: [a, b, { ...b, id: b.id.toLowerCase(), cwd: "apps" }], dropped: [] }, [ok(H, a), ok(H, b)])), "bad_input");
