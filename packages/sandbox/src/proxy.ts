@@ -209,8 +209,9 @@ export function connectServer(o: ProxyOptions): http.Server {
           first = Buffer.concat([first, d]);
           // Codex PR362-r1: the size limit is the first record's, not the TCP chunk's. The record is parsed first;
           // bytes after a complete first record (TLS 1.3 early data, say) are relayed with it. Only an incomplete first
-          // record can still be waiting, and its declared length is at most 16384, so this guard never refuses a
-          // valid ClientHello; it bounds what is buffered before the record is complete.
+          // record can still be waiting. The buffering limit is clientHelloName's own check (a declared record length
+          // over 16384 is refused at once), so the guard below cannot fire today; it is kept only as a defensive
+          // backstop in case that parser check ever changes.
           check();
           if (relaying || client.destroyed) return;
           if (first.length > 5 + 16384) {

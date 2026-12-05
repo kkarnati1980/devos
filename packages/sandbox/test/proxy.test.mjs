@@ -167,7 +167,7 @@ test("AT5: CONNECT tunnels only to a listed host on 443 with the run's token", a
   }
 });
 
-test("AT6: the proxy's settings are checked before it listens, and the key comes from its file", () => {
+test("b1 settings (pre-review, not AT6): the proxy's settings are checked before it listens, and the key comes from its file", () => {
   const env = { DEVOS_RUN_ID: RUN, DEVOS_PROXY_TOKEN: TOKEN, DEVOS_EGRESS_HOSTS: "registry.npmjs.org,api.example" };
   const cfg = proxyConfig(env, () => `${KEY}\n`);
   assert.deepEqual(cfg, { runId: RUN, token: TOKEN, hosts: ["registry.npmjs.org", "api.example"], modelKey: KEY });
