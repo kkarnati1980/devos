@@ -967,7 +967,11 @@ review_one() {  # pr sha contract
     fi
     fails=$((fails + 1))
     if (( fails < REVIEW_RETRY_MAX && elapsed < REVIEW_RETRY_FAST )); then
-      # DEVOS-172: not final yet. No comment, no .pr/.label (the round number is kept for the retry).
+      # DEVOS-172: not final yet. No comment. Rule 36/38 (B2b-2): the .pr written before the runner is removed when
+      # no verdict was stored, so a pending retry is listed by neither round counting nor the drain (AT21 unchanged);
+      # the .label stays, so the retry keeps the label it was first reviewed under. A stored verdict keeps its .pr
+      # (the drain must still reach it if the PR moves on).
+      [[ -s "$VDIR/$sha.json" ]] || rm -f "$STATE/$sha.pr" || log "PR #$pr ${sha:0:7}: cannot remove its PR record"
       wait=$(( REVIEW_RETRY_BASE << (fails - 1) )); (( wait <= REVIEW_RETRY_CAP )) || wait=$REVIEW_RETRY_CAP
       rec_write "$STATE/$sha.fails" "$fails" || log "PR #$pr ${sha:0:7}: cannot record the failed-attempt count"
       rec_write "$STATE/$sha.retry_at" "$(( $(date +%s) + wait ))" || log "PR #$pr ${sha:0:7}: cannot record the retry time"

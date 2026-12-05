@@ -1544,29 +1544,41 @@ test("AT23 (Codex PR339-r5-3, rule 53 c): a could-not-run pair cut after the .st
 });
 
 test("AT23 (rule 53 b, B2a3 pre-review M1): a record that cannot be written never aborts the tick or re-runs a final review", async () => {
-  for (const [n, rec] of [[201, "label"], [202, "pr"]]) {
+  // B2b-2 (rules 36 and 38): every record is written before the runner, so a record that cannot be written then
+  // means no paid review at all (pr, label, contract); one broken while the runner ran (label-late) is the case where
+  // the paid runner ran once and its publication is held, never re-run.
+  for (const [n, rec] of [[201, "label-late"], [202, "pr"], [204, "label"], [205, "contract"]]) {
     reset(); clear();
     M.green = true;
     fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
-    const sha = (n === 201 ? "f1" : "f2").repeat(20);
+    const sha = ({ 201: "f1", 202: "f2", 204: "f6", 205: "f7" })[n].repeat(20);
     M.prs = [prObj(n, sha)];
-    fs.mkdirSync(path.join(dir, "watch", `${sha}.${rec}`));   // mv -T cannot replace a directory
     const ran = path.join(dir, `ran${n}`);
     const runner = path.join(dir, `runner${n}.sh`);
-    fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$4" >> "${ran}"\nexit 1\n`, { mode: 0o755 });
-    for (let i = 0; i < 3; i++) {
-      const r = await tick([], { REVIEW_RUNNER: runner, REVIEW_RETRY_FAST: "0" });
-      assert.equal(r.code, 0, `${rec} tick ${i}: ${r.out}`);
+    const lab = path.join(dir, "watch", `${sha}.label`);
+    if (rec === "label-late") {
+      // The runner replaces the label record written before it with a directory: mv -T cannot replace it afterwards.
+      fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$4" >> "${ran}"\nrm -f "${lab}"; mkdir -p "${lab}"\nexit 1\n`, { mode: 0o755 });
+    } else {
+      fs.mkdirSync(path.join(dir, "watch", `${sha}.${rec}`));   // mv -T cannot replace a directory
+      fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$4" >> "${ran}"\nexit 1\n`, { mode: 0o755 });
     }
-    if (rec === "pr") {
-      // Rule 53 a (pre-review M2): an unreadable .pr makes the round uncountable, so no paid review runs at all.
-      assert.equal(fs.existsSync(ran), false, "pr: no review while a round record is unreadable");
+    let last;
+    for (let i = 0; i < 3; i++) {
+      last = await tick([], { REVIEW_RUNNER: runner, REVIEW_RETRY_FAST: "0" });
+      assert.equal(last.code, 0, `${rec} tick ${i}: ${last.out}`);
+    }
+    if (rec !== "label-late") {
+      // Rule 36: no record, no review. Nothing is published for the SHA and the tick names the cause.
+      assert.equal(fs.existsSync(ran), false, `${rec}: no paid review while a record cannot be written`);
+      assert.match(last.out, /cannot record the review \(PR, label, contract\); no review this tick/, `${rec}: ${last.out}`);
+      assert.ok(!M.statuses.some((x) => x.sha === sha && x.context === "codex-review" && x.state !== "pending"), `${rec}: no verdict status`);
       for (const f of fs.readdirSync(path.join(dir, "watch"))) if (f.startsWith(sha)) fs.rmSync(path.join(dir, "watch", f), { recursive: true, force: true });
       continue;
     }
     assert.equal(fs.readFileSync(ran, "utf8").trim().split("\n").length, 1, `${rec}: the paid runner ran once`);
     const st = M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "error");
-    if (rec === "label") {
+    if (rec === "label-late") {
       // Rule 52: a label record that exists but cannot be read holds publication (logged) until it is removed.
       assert.equal(st.length, 0, "label: publication is held, never published under another label");
       const r = await tick([], { REVIEW_RUNNER: runner, REVIEW_RETRY_FAST: "0" });
@@ -1587,6 +1599,9 @@ test("AT23 (rule 53 a, B2a3 pre-review M2): a FIFO or a dangling symlink at a .p
     const bad = (kind === "fifo" ? "f3" : "f4").repeat(20), head = "f5".repeat(20);
     const p = path.join(dir, "watch", `${bad}.pr`);
     if (kind === "fifo") execFileSync("mkfifo", [p]); else fs.symlinkSync(path.join(dir, "nowhere"), p);
+    // Rule 38 (B2b-2): only a reviewed SHA's .pr is a round, so the bad record sits beside a stored verdict.
+    fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "verdicts", `${bad}.json`), JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] }));
     M.prs = [prObj(203, head)];
     const ran = path.join(dir, "ran203");
     fs.rmSync(ran, { force: true });
@@ -1597,7 +1612,66 @@ test("AT23 (rule 53 a, B2a3 pre-review M2): a FIFO or a dangling symlink at a .p
     assert.match(r.out, new RegExp(`cannot read ${bad}\\.pr; no review this tick`), `${kind}: round counting holds`);
     assert.equal(fs.existsSync(ran), false, `${kind}: no paid review`);
     fs.rmSync(p, { force: true });
+    fs.rmSync(path.join(dir, "verdicts", `${bad}.json`), { force: true });
   }
+});
+
+test("AT23 (rule 36, B2b-2): the drain and the head loop name the contract recorded at review time; an unreadable record defers", async () => {
+  reset(); clear();
+  M.green = true;
+  const w = path.join(dir, "watch");
+  fs.mkdirSync(w, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const v = JSON.stringify({ verdict: "PASS", summary: "fine", findings: [] });
+  // d1: its PR moved on (drain). d2: still the head, its PR body now names another contract (head loop).
+  // d3: moved on, its contract record is a directory (cannot be read): publication waits, nothing is guessed.
+  const d1 = "fb".repeat(20), d2 = "fc".repeat(20), d3 = "fd".repeat(20), head = "fe".repeat(20);
+  for (const [sha, pr] of [[d1, 207], [d2, 208], [d3, 209]]) {
+    fs.writeFileSync(path.join(dir, "verdicts", `${sha}.json`), v);
+    fs.writeFileSync(path.join(w, `${sha}.pr`), `${pr}\n`);
+    fs.writeFileSync(path.join(w, `${sha}.label`), `PR${pr}-r1\n`);
+  }
+  fs.writeFileSync(path.join(w, `${d1}.contract`), "docs/modules/recorded-one.md\n");
+  fs.writeFileSync(path.join(w, `${d2}.contract`), "docs/modules/recorded-two.md\n");
+  fs.mkdirSync(path.join(w, `${d3}.contract`));
+  M.prs = [prObj(207, head), prObj(208, d2, "Review-Contract: docs/modules/changed-since.md"), prObj(209, "ff".repeat(20))];
+  const ran = path.join(dir, "ran207");
+  const runner = path.join(dir, "runner207.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$4" >> "${ran}"\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  const r = await tick([], { REVIEW_RUNNER: runner }, 30000);
+  assert.equal(r.code, 0, r.out);
+  const body = (sha) => M.comments.filter((c) => String(c.body).includes(sha)).map((c) => String(c.body)).join("\n");
+  assert.match(body(d1), /- \*\*Contract:\*\* `docs\/modules\/recorded-one\.md`/, "drain: the recorded contract");
+  assert.match(body(d2), /- \*\*Contract:\*\* `docs\/modules\/recorded-two\.md`/, "head loop: the recorded contract, not the PR body's");
+  assert.equal(body(d3), "", "an unreadable contract record publishes nothing");
+  assert.ok(!M.statuses.some((x) => x.sha === d3 && x.context === "codex-review"), "no status for it either");
+  assert.match(r.out, new RegExp(`${d3.slice(0, 7)}: cannot read its recorded contract; retry next tick`));
+  for (const s of [d1, d2, d3, head, "ff".repeat(20)]) {
+    for (const f of fs.readdirSync(w)) if (f.startsWith(s)) fs.rmSync(path.join(w, f), { recursive: true, force: true });
+    fs.rmSync(path.join(dir, "verdicts", `${s}.json`), { force: true });
+  }
+});
+
+test("AT23 (rule 38, B2b-2): a .pr with no stored verdict, message or publication is not a round and is never opened", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const w = path.join(dir, "watch");
+  // A FIFO .pr (would block if opened) and a whole .pr of the same PR, neither beside a verdict: a review that was
+  // busy, failed without being final, or was stopped before it stored anything.
+  const f1 = "f8".repeat(20), f2 = "f9".repeat(20), head = "fa".repeat(20);
+  execFileSync("mkfifo", [path.join(w, `${f1}.pr`)]);
+  fs.writeFileSync(path.join(w, `${f2}.pr`), "206\n");
+  M.prs = [prObj(206, head)];
+  const ran = path.join(dir, "ran206");
+  const runner = path.join(dir, "runner206.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$4" >> "${ran}"\nprintf '{"verdict":"PASS","summary":"ok","findings":[]}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const r = await tick([], { REVIEW_RUNNER: runner }, 30000);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(fs.readFileSync(ran, "utf8").trim().split("\n"), ["PR206-r1"], "neither record is a round");
+  assert.equal(fs.readFileSync(path.join(w, `${head}.contract`), "utf8").trim(), "docs/modules/review-watch.md", "rule 36: the contract is recorded");
+  for (const s of [f1, f2, head]) for (const f of fs.readdirSync(w)) if (f.startsWith(s)) fs.rmSync(path.join(w, f), { recursive: true, force: true });
 });
 
 test("AT23 (rule 53 d): staging files a dead tick left are removed once older than a tick interval; fresh ones stay", async () => {
