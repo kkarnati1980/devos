@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import { once } from "node:events";
-import { connectServer, modelServer } from "../dist/index.js";
+import { connectServer, modelServer, resolveModelHost, modelBodyRefusal, proxyConfig } from "../dist/index.js";
 
 const RUN = "11111111-2222-4333-8444-555555555555";
 const TOKEN = "A".repeat(42) + "b";
@@ -101,6 +101,12 @@ test("AT5: CONNECT tunnels only to a listed host on 443 with the run's token", a
     assert.ok(reasons.includes("listed.example:443 deny token"));
     for (const l of p.logs) assert.deepEqual(Object.keys(l).sort(), ["decision", "host", "port", "reason", "runId"]);
     assert.ok(!JSON.stringify(p.logs).includes(TOKEN), "no token in a log line");
+    // Pre-review: a refused CONNECT socket is closed even when the client never closes its side.
+    const held = await connect(port, "unlisted.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    held.socket.on("end", () => {}); // keep our side open (half-open)
+    const tc = Date.now();
+    await once(held.socket, "close");
+    assert.ok(Date.now() - tc < 3000);
     // A plain HTTP request through the proxy is refused.
     const res = await fetch(`http://127.0.0.1:${port}/`, { headers: { "proxy-authorization": auth(TOKEN) } });
     assert.equal(res.status, 405);
@@ -178,9 +184,71 @@ test("AT6: the model route forwards only the two message paths, strips the sandb
   try {
     const r = await fetch(`http://127.0.0.1:${port2}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
     assert.equal(r.status, 502);
-    assert.ok(p2.logs.some((l) => l.decision === "deny" && l.reason === "upstream-failed"));
+    assert.ok(p2.logs.some((l) => l.decision === "deny" && l.reason === "internal-address"));
   } finally {
     srv2.close();
+  }
+  // The default upstream's address check: a public answer is dialled, any internal or empty answer is refused.
+  assert.equal(await resolveModelHost(async () => [PUBLIC], 1000), PUBLIC);
+  for (const [answer, reason] of [[["10.1.2.3"], "internal-address"], [[PUBLIC, "::1"], "internal-address"], [["169.254.169.254"], "internal-address"], [[], "no-address"]]) {
+    await assert.rejects(resolveModelHost(async () => answer, 1000), new RegExp(reason));
+  }
+  await assert.rejects(resolveModelHost(() => new Promise(() => {}), 100), /lookup-failed/);
+});
+
+test("AT6 (Goal 1): the model route cannot make the API fetch or read files for the sandbox", async () => {
+  const fake = await fakeModel();
+  const p = proxy({ modelRequest: toFake(fake.port) });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  const url = `http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`;
+  const msg = (extra) => JSON.stringify({ model: "m", max_tokens: 1, messages: [{ role: "user", content: "hi" }], ...extra });
+  try {
+    for (const [body, reason] of [
+      [msg({ tools: [{ type: "web_search_20250305", name: "web_search" }] }), "server-tool"],
+      [msg({ tools: [{ type: "web_fetch_20250910", name: "web_fetch" }] }), "server-tool"],
+      [msg({ tools: [{ type: "code_execution_20250825", name: "code_execution" }] }), "server-tool"],
+      [msg({ mcp_servers: [{ type: "url", url: "https://evil.example/mcp", name: "x" }] }), "server-side"],
+      [msg({ container: "c1" }), "server-side"],
+      [msg({ messages: [{ role: "user", content: [{ type: "image", source: { type: "url", url: "https://evil.example/a.png" } }] }] }), "url-source"],
+      [msg({ messages: [{ role: "user", content: [{ type: "document", source: { type: "file", file_id: "file_1" } }] }] }), "url-source"],
+      [msg({ messages: [{ role: "user", content: [{ type: "container_upload", file_id: "file_1" }] }] }), "file"],
+      ["not json", "body"],
+    ]) {
+      const r = await fetch(url, { method: "POST", body });
+      assert.equal(r.status, 403, reason);
+      assert.ok(p.logs.some((l) => l.reason === reason), reason);
+    }
+    assert.equal(fake.seen.length, 0, "no refused body reached the upstream");
+    // Client tools (none, custom, Anthropic-defined client tools) pass; refused betas are removed, others kept.
+    const ok = await fetch(url, { method: "POST", body: msg({ tools: [{ name: "Bash", input_schema: {} }, { type: "custom", name: "x", input_schema: {} }, { type: "text_editor_20250728", name: "str_replace_based_edit_tool" }] }), headers: { "anthropic-beta": "files-api-2025-04-14, interleaved-thinking-2025-05-14,mcp-client-2025-04-04" } });
+    assert.equal(ok.status, 200);
+    assert.equal(fake.seen[0].headers["anthropic-beta"], "interleaved-thinking-2025-05-14");
+    assert.equal(modelBodyRefusal("[".repeat(200_000) + "]".repeat(200_000)), "body", "deep nesting is not an object and never overflows the stack");
+    assert.equal(modelBodyRefusal('{"a":' + "[".repeat(100_000) + "]".repeat(100_000) + "}"), null);
+  } finally {
+    srv.close();
+    fake.server.close();
+  }
+});
+
+test("AT6: the proxy's settings are checked before it listens, and the key comes from its file", () => {
+  const env = { DEVOS_RUN_ID: RUN, DEVOS_PROXY_TOKEN: TOKEN, DEVOS_EGRESS_HOSTS: "registry.npmjs.org,api.example" };
+  const cfg = proxyConfig(env, () => `${KEY}\n`);
+  assert.deepEqual(cfg, { runId: RUN, token: TOKEN, hosts: ["registry.npmjs.org", "api.example"], modelKey: KEY });
+  for (const [e, read, reason] of [
+    [{ ...env, DEVOS_RUN_ID: "x" }, () => KEY, "run id"],
+    [{ ...env, DEVOS_PROXY_TOKEN: "short" }, () => KEY, "token"],
+    [{ ...env, DEVOS_EGRESS_HOSTS: "Evil.example" }, () => KEY, "hosts"],
+    [{ ...env, DEVOS_EGRESS_HOSTS: "10.0.0.1:443" }, () => KEY, "hosts"],
+    [env, () => { throw new Error("EACCES"); }, "key file unreadable"],
+    [env, () => "", "key file content"],
+    [env, () => "sk ant", "key file content"],
+    [env, () => "sk\u0000x", "key file content"],
+  ]) {
+    const r = proxyConfig(e, read);
+    assert.deepEqual(r, { error: reason }, reason);
+    assert.ok(!JSON.stringify(r).includes(TOKEN) && !JSON.stringify(r).includes(KEY));
   }
 });
 

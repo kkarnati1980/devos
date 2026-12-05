@@ -2,7 +2,12 @@
 # launcher's installer (part c), which pins the result by digest in the catalogue (`proxyImage`).
 # The final stage is `scratch` with only the node binary, its musl libraries, the CA bundle and the compiled package, so
 # the image config declares no volume and no env name except PATH (checkImageConfig, PROXY_IMAGE_ENV).
-FROM node:22-alpine AS build
+# The base is passed by digest (`--build-arg NODE_IMAGE=node:22-alpine@sha256:…`); the build stops without one, so the
+# same SHA always builds from the same base (pre-review).
+ARG NODE_IMAGE=unset
+FROM ${NODE_IMAGE} AS build
+ARG NODE_IMAGE
+RUN case "$NODE_IMAGE" in node:22-alpine@sha256:*) ;; *) echo "NODE_IMAGE must be node:22-alpine@sha256:<digest>" >&2; exit 1 ;; esac
 WORKDIR /src
 COPY packages/sandbox/package.json packages/sandbox/tsconfig.json ./
 COPY tsconfig.base.json /tsconfig.base.json

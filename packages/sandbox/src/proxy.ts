@@ -40,7 +40,7 @@ export interface ProxyOptions {
   /** Tests only: open the TCP connection to a checked address (default: net.connect). */
   dial?: (address: string, port: number) => net.Socket;
   /** Tests only: open the upstream model request (default: https to api.anthropic.com on a checked address). */
-  modelRequest?: (path: string, headers: Record<string, string>) => http.ClientRequest;
+  modelRequest?: (path: string, headers: Record<string, string>) => http.ClientRequest | Promise<http.ClientRequest>;
   connectTimeoutMs?: number;
   idleTimeoutMs?: number;
 }
@@ -74,7 +74,10 @@ function within<T>(p: Promise<T>, ms: number): Promise<T> {
 
 /** Reply on a raw client socket and close it (CONNECT refusals). */
 function refuse(socket: net.Socket, status: number, text: string, extra = ""): void {
-  if (!socket.destroyed) socket.end(`HTTP/1.1 ${status} ${text}\r\n${extra}Content-Length: 0\r\nConnection: close\r\n\r\n`);
+  if (socket.destroyed) return;
+  socket.end(`HTTP/1.1 ${status} ${text}\r\n${extra}Content-Length: 0\r\nConnection: close\r\n\r\n`);
+  // Pre-review: the server's sockets allow half-open, so a client that never closes would keep a refused socket open.
+  setTimeout(() => socket.destroy(), 1000).unref();
 }
 
 /** The CONNECT listener (decision 3). */
@@ -133,24 +136,86 @@ export function connectServer(o: ProxyOptions): http.Server {
         client.pipe(upstream);
         upstream.pipe(client);
       });
-    }, () => deny(502, "Bad Gateway", "lookup-failed"));
+    }, () => deny(502, "Bad Gateway", "lookup-failed")).catch(() => { client.destroy(); });
   });
   return server;
 }
 
-/** The default upstream: https to api.anthropic.com, on an address that passed F2's check, with the connect timeout. */
-function defaultModelRequest(lookupAll: (host: string) => Promise<string[]>, connectMs: number) {
-  return (path: string, headers: Record<string, string>): http.ClientRequest =>
-    https.request({
-      host: MODEL_HOST, port: 443, method: "POST", path, headers, servername: MODEL_HOST, agent: false, timeout: connectMs,
-      lookup: (hostname: string, _opts: unknown, cb: (err: Error | null, address: string, family: number) => void) => {
-        within(lookupAll(hostname), connectMs).then((addrs) => {
-          if (addrs.length === 0 || addrs.some((a) => isBlockedAddress(a))) cb(new Error("internal-address"), "", 4);
-          else cb(null, addrs[0] as string, net.isIP(addrs[0] as string));
-        }, (e: unknown) => cb(e instanceof Error ? e : new Error("lookup-failed"), "", 4));
-      },
-    } as https.RequestOptions);
+/**
+ * Pre-review (M3.1-b): the model API's address, resolved by the proxy and checked against F2 before any connection, so
+ * the model route is dialled at a checked address exactly like a tunnel. Throws with the refusal reason.
+ */
+export async function resolveModelHost(lookupAll: (host: string) => Promise<string[]>, connectMs: number): Promise<string> {
+  let addrs: string[];
+  try {
+    addrs = await within(lookupAll(MODEL_HOST), connectMs);
+  } catch {
+    throw new Error("lookup-failed");
+  }
+  if (!Array.isArray(addrs) || addrs.length === 0) throw new Error("no-address");
+  if (addrs.some((a) => typeof a !== "string" || isBlockedAddress(a))) throw new Error("internal-address");
+  return addrs[0] as string;
 }
+
+/** The default upstream: https to the checked address, with SNI and certificate checks for api.anthropic.com. */
+function defaultModelRequest(lookupAll: (host: string) => Promise<string[]>, connectMs: number) {
+  return async (path: string, headers: Record<string, string>): Promise<http.ClientRequest> => {
+    const address = await resolveModelHost(lookupAll, connectMs);
+    return https.request({ host: address, port: 443, method: "POST", path, headers: { ...headers, host: MODEL_HOST }, servername: MODEL_HOST, agent: false });
+  };
+}
+
+/**
+ * Pre-review (M3.1-b, Goal 1): the model route must not become a way to reach hosts off the run's allow-list. The
+ * model API can fetch for a request (server tools such as web search, web fetch and code execution, MCP servers, URL
+ * sources) or read workspace files (`file_id`), so a body asking for any of that is refused with 403. A tool is allowed
+ * only when it is a client tool: no `type`, `custom`, or an Anthropic-defined client tool (`bash_*`, `text_editor_*`,
+ * `computer_*`, `memory_*`), which the sandbox runs itself. Returns the refusal reason, or null.
+ */
+const CLIENT_TOOL_TYPE = /^(?:custom|bash_[0-9]+|text_editor_[0-9a-z_]+|computer_[0-9]+|memory_[0-9]+)$/;
+export function modelBodyRefusal(body: string): string | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(body);
+  } catch {
+    return "body";
+  }
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return "body";
+  const top = v as Record<string, unknown>;
+  if ("mcp_servers" in top || "container" in top) return "server-side";
+  if ("tools" in top) {
+    if (!Array.isArray(top.tools)) return "body";
+    for (const t of top.tools as unknown[]) {
+      if (typeof t !== "object" || t === null || Array.isArray(t)) return "body";
+      const type = (t as Record<string, unknown>).type;
+      if (type !== undefined && !(typeof type === "string" && CLIENT_TOOL_TYPE.test(type))) return "server-tool";
+    }
+  }
+  // Iterative walk (no recursion, so deep nesting cannot overflow the stack): no URL or file source, no file id.
+  const stack: unknown[] = [v];
+  while (stack.length > 0) {
+    const x = stack.pop();
+    if (typeof x !== "object" || x === null) continue;
+    if (Array.isArray(x)) { for (const y of x) stack.push(y); continue; }
+    const o = x as Record<string, unknown>;
+    if ("file_id" in o) return "file";
+    const src = o.source;
+    if (typeof src === "object" && src !== null && !Array.isArray(src)) {
+      const st = (src as Record<string, unknown>).type;
+      if (st === "url" || st === "file") return "url-source";
+    }
+    for (const k of Object.keys(o)) stack.push(o[k]);
+  }
+  return null;
+}
+/** `anthropic-beta` values that turn on fetching or file access by the API are removed before forwarding. */
+const REFUSED_BETAS = /^(?:mcp-client|files-api|web-fetch|web-search|code-execution)/;
+function betaHeader(v: string): string | null {
+  const kept = v.split(",").map((x) => x.trim()).filter((x) => x !== "" && !REFUSED_BETAS.test(x));
+  return kept.length > 0 ? kept.join(",") : null;
+}
+/** Model requests in flight per proxy; more is 429 (the proxy has 256 MB and each body may be 32 MiB). */
+export const MAX_MODEL_INFLIGHT = 4;
 
 /** The model route listener (decision 5). */
 export function modelServer(o: ProxyOptions): http.Server {
@@ -158,6 +223,7 @@ export function modelServer(o: ProxyOptions): http.Server {
   const idleMs = o.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
   const open = o.modelRequest ?? defaultModelRequest(o.lookup ?? systemLookup, connectMs);
   const prefix = "/anthropic/";
+  let inflight = 0;
   return http.createServer((req, res) => {
     const deny = (status: number, reason: string): void => {
       o.log({ runId: o.runId, host: MODEL_HOST, port: 443, decision: "deny", reason });
@@ -177,51 +243,96 @@ export function modelServer(o: ProxyOptions): http.Server {
     if (req.method !== "POST" || !MODEL_PATHS.has(apiPath) || !MODEL_QUERIES.has(query)) { deny(404, "path"); return; }
     const declared = req.headers["content-length"];
     if (declared !== undefined && !(/^[0-9]{1,10}$/.test(declared) && Number(declared) <= MAX_MODEL_BODY)) { deny(413, "too-large"); return; }
-    const headers: Record<string, string> = {};
-    for (const k of FORWARD_HEADERS) {
-      const v = req.headers[k];
-      if (typeof v === "string") headers[k] = v;
-    }
-    if (declared !== undefined) headers["content-length"] = declared;
-    headers["x-api-key"] = o.modelKey;
-    const up = open(apiPath + query, headers);
+    if (inflight >= MAX_MODEL_INFLIGHT) { deny(429, "busy"); return; }
+    inflight += 1;
     let done = false;
+    let up: http.ClientRequest | null = null;
+    let connectTimer: NodeJS.Timeout | undefined;
+    const finish = (): void => { if (!done) { done = true; inflight -= 1; clearTimeout(connectTimer); } };
     const fail = (status: number, reason: string): void => {
       if (done) return;
-      done = true;
-      up.destroy();
+      finish();
+      up?.destroy();
       if (res.headersSent) { res.destroy(); o.log({ runId: o.runId, host: MODEL_HOST, port: 443, decision: "deny", reason }); }
       else deny(status, reason);
     };
-    // Connect timeout (lookup included) until the upstream socket connects; then the idle timeout. No retry.
-    const connectTimer = setTimeout(() => fail(504, "connect-timeout"), connectMs);
-    up.on("socket", (s: net.Socket) => {
-      const connected = (): void => { clearTimeout(connectTimer); s.setTimeout(idleMs, () => fail(504, "idle-timeout")); };
-      // TCP connect ends the connect phase; the TLS handshake then falls under the idle timeout.
-      if (!s.connecting) connected(); else s.once("connect", connected);
-    });
-    up.on("error", () => { clearTimeout(connectTimer); fail(502, "upstream-failed"); });
-    up.on("response", (r: http.IncomingMessage) => {
-      clearTimeout(connectTimer);
-      o.log({ runId: o.runId, host: MODEL_HOST, port: 443, decision: "allow", reason: "model-route" });
-      const out: Record<string, string | string[]> = {};
-      for (const [k, v] of Object.entries(r.headers)) if (v !== undefined && !DROP_RESPONSE.has(k)) out[k] = v;
-      res.writeHead(r.statusCode ?? 502, out);
-      r.pipe(res);
-      r.on("end", () => { done = true; });
-      r.on("error", () => fail(502, "upstream-failed"));
-    });
-    // The sandbox's side is idle-timed while its body arrives (a listener on `res`, so Node does not just drop the socket);
-    // once the body is complete, the upstream's idle timeout governs the exchange.
+    res.on("close", () => { if (!done) { finish(); up?.destroy(); } });
+    // The body is read whole (at most 32 MiB) and inspected before anything is sent upstream; the sandbox's side is
+    // idle-timed while it arrives (a listener on `res`, so Node does not just drop the socket).
     res.setTimeout(idleMs, () => fail(408, "idle-timeout"));
+    const chunks: Buffer[] = [];
     let size = 0;
     req.on("data", (chunk: Buffer) => {
       size += chunk.length;
-      if (size > MAX_MODEL_BODY) { fail(413, "too-large"); return; }
-      up.write(chunk);
+      if (size > MAX_MODEL_BODY) { fail(413, "too-large"); req.destroy(); return; }
+      chunks.push(chunk);
     });
-    req.on("end", () => { res.setTimeout(0); if (!done) up.end(); });
     req.on("error", () => fail(400, "client-failed"));
-    res.on("close", () => { if (!done) { done = true; up.destroy(); } });
+    req.on("end", () => {
+      if (done) return;
+      res.setTimeout(0);
+      const body = Buffer.concat(chunks);
+      const refusal = modelBodyRefusal(body.toString("utf8"));
+      if (refusal !== null) { fail(403, refusal); return; }
+      const headers: Record<string, string> = {};
+      for (const k of FORWARD_HEADERS) {
+        const v = req.headers[k];
+        if (typeof v === "string") headers[k] = v;
+      }
+      if (headers["anthropic-beta"] !== undefined) {
+        const b = betaHeader(headers["anthropic-beta"]);
+        if (b === null) delete headers["anthropic-beta"]; else headers["anthropic-beta"] = b;
+      }
+      headers["content-length"] = String(body.length);
+      headers["x-api-key"] = o.modelKey;
+      // Connect timeout (lookup included) until the upstream socket connects; then the idle timeout. No retry.
+      connectTimer = setTimeout(() => fail(504, "connect-timeout"), connectMs);
+      Promise.resolve().then(() => open(apiPath + query, headers)).then((r) => {
+        if (done) { r.destroy(); return; }
+        up = r;
+        r.on("socket", (s: net.Socket) => {
+          const connected = (): void => { clearTimeout(connectTimer); s.setTimeout(idleMs, () => fail(504, "idle-timeout")); };
+          // TCP connect ends the connect phase; the TLS handshake then falls under the idle timeout.
+          if (!s.connecting) connected(); else s.once("connect", connected);
+        });
+        r.on("error", () => fail(502, "upstream-failed"));
+        r.on("response", (resp: http.IncomingMessage) => {
+          clearTimeout(connectTimer);
+          o.log({ runId: o.runId, host: MODEL_HOST, port: 443, decision: "allow", reason: "model-route" });
+          const out: Record<string, string | string[]> = {};
+          for (const [k, v] of Object.entries(resp.headers)) if (v !== undefined && !DROP_RESPONSE.has(k)) out[k] = v;
+          res.writeHead(resp.statusCode ?? 502, out);
+          resp.pipe(res);
+          resp.on("end", finish);
+          resp.on("error", () => fail(502, "upstream-failed"));
+        });
+        r.end(body);
+      }).catch((e: unknown) => {
+        const reason = e instanceof Error && ["internal-address", "no-address", "lookup-failed"].includes(e.message) ? e.message : "upstream-failed";
+        fail(502, reason);
+      });
+    });
   });
+}
+
+/** Pre-review: the container's settings, checked before anything listens. Returns the reason for a bad value. */
+export interface ProxyConfig { runId: string; token: string; hosts: string[]; modelKey: string }
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/;
+export function proxyConfig(env: Record<string, string | undefined>, readKey: () => string): ProxyConfig | { error: string } {
+  const runId = env.DEVOS_RUN_ID ?? "";
+  const token = env.DEVOS_PROXY_TOKEN ?? "";
+  if (!UUID_SHAPE.test(runId)) return { error: "run id" };
+  if (!TOKEN_SHAPE.test(token)) return { error: "token" };
+  const hosts = (env.DEVOS_EGRESS_HOSTS ?? "").split(",").filter((h) => h !== "");
+  if (hosts.some((h) => canonicalHost(h) !== h)) return { error: "hosts" };
+  let modelKey: string;
+  try {
+    modelKey = readKey().trim();
+  } catch {
+    return { error: "key file unreadable" };
+  }
+  // A valid header value only, so a key can never make a request throw inside a handler.
+  if (!/^[\x21-\x7e]{1,512}$/.test(modelKey)) return { error: "key file content" };
+  return { runId, token, hosts, modelKey };
 }
