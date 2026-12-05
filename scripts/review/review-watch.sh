@@ -5,6 +5,9 @@
 #   heartbeat file is read or written. The heartbeat POST's time limit is at most 60 s.
 # a0b-4 (DEVOS-283, rule 24): curl parses GitHub's headers (%{header_json}, curl 7.83+); status contexts are
 #   compared case-insensitively, as GitHub does.
+# a1-1a-i-B2a (DEVOS-280, part a1 of DEVOS-276, rules 30, 32-34): hardening only, no App-mode code. Every value used
+#   as proof is taken by cap with its status checked; every function called under ||, && or if checks each read and
+#   write itself; a verdict message that cannot be built publishes nothing.
 # v1.7.0 (DEVOS-282, part a0 of DEVOS-276, GI-3c, rules 11, 15-17): tick hardening. Before anything is made,
 #   chmodded, opened or locked, the temp base and the state dir must be places no other uid can rearrange; a missing
 #   state dir is made with mkdir and then checked like an existing one. A non-regular lock is moved aside (never
@@ -81,8 +84,108 @@ GH_TIMEOUT="${GH_TIMEOUT:-30}"; [[ "$GH_TIMEOUT" =~ ^[1-9][0-9]{0,3}$ ]] || GH_T
 REVIEW_RETRY_MAX="${REVIEW_RETRY_MAX:-3}";   [[ "$REVIEW_RETRY_MAX" =~ ^[1-9]$ ]] || REVIEW_RETRY_MAX=3
 REVIEW_RETRY_BASE="${REVIEW_RETRY_BASE:-600}"; [[ "$REVIEW_RETRY_BASE" =~ ^[1-9][0-9]{0,4}$ ]] || REVIEW_RETRY_BASE=600
 REVIEW_RETRY_FAST="${REVIEW_RETRY_FAST:-120}"; [[ "$REVIEW_RETRY_FAST" =~ ^[0-9]{1,4}$ ]] || REVIEW_RETRY_FAST=120
+REVIEW_RETRY_FAST=$((10#$REVIEW_RETRY_FAST))   # PR339-r2-2: never read as octal
 REVIEW_RETRY_CAP="${REVIEW_RETRY_CAP:-3600}";  [[ "$REVIEW_RETRY_CAP" =~ ^[1-9][0-9]{0,5}$ ]] || REVIEW_RETRY_CAP=3600
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
+# Rule 32 (design note after Codex PR323-r5-1; part a1-1a of DEVOS-280): no command substitution is ever compared or
+# tested inside [[ ]], (( )) or a case word, because that discards the command's exit status. A value used as proof is
+# first taken by cap (or a plain assignment followed by `|| ...`), whose status is checked, and only then compared.
+cap() {  # <var> <cmd...> -> var = cmd's stdout when cmd exits 0; otherwise var = "" and cap returns cmd's status
+  # a1-1a pre-review 1: never `unset` the caller's variable (that would drop its `local` and write a global); the
+  # caller declares it local, and a non-zero return always means "no value".
+  local __o __rc=0
+  __o="$("${@:2}")" || __rc=$?
+  if (( __rc != 0 )); then printf -v "$1" '%s' ""; return "$__rc"; fi
+  printf -v "$1" '%s' "$__o"
+}
+# Rule 52 (design note after PR338-r5, review-round limit): every read of a watcher record goes through rec_line.
+# It succeeds only when the whole file was read (cat exit 0) and is exactly one newline-terminated line with no
+# control characters; var is then that line. Otherwise var = "" and it returns non-zero: 1 = cannot read, 3 = not
+# one whole line (an unterminated or partial record). A caller never substitutes a fallback for a record that exists
+# but fails this check; a fallback is used only when the record is absent (! -e), checked by the caller first.
+rec_line() {  # <var> <file>
+  local __o __rc=0
+  printf -v "$1" '%s' ""
+  # PR339-r3-2: only a regular file is opened (a FIFO or device would block cat and stall the whole tick under the
+  # lock); anything else at a record's name, a dangling symlink included, cannot be read (1).
+  [[ -f "$2" ]] || return 1
+  __o="$(cat -- "$2" && printf x)" || __rc=$?
+  (( __rc == 0 )) || return 1
+  # Pre-review L3: command substitution drops NUL bytes unseen, so a record holding one is refused by its byte count.
+  local __n __b
+  __n="$(LC_ALL=C wc -c < "$2")" || return 1
+  __b="$(printf '%s' "${__o%x}" | wc -c)" || return 1
+  [[ "$__n" =~ ^[[:space:]]*([0-9]+)$ && "${BASH_REMATCH[1]}" == "${__b//[[:space:]]/}" ]] || return 3
+  __o="${__o%x}"
+  [[ "$__o" == *$'\n' ]] || return 3
+  __o="${__o%$'\n'}"
+  [[ -n "$__o" && "$__o" != *[[:cntrl:]]* ]] || return 3
+  printf -v "$1" '%s' "$__o"
+}
+# Rule 52 (PR339-r2-1): a record "exists" when its name exists at all, a dangling symlink included (-e alone is false
+# for one), so it goes through rec_line and is refused there; only a truly absent record takes a fallback.
+rec_exists() { [[ -e "$1" || -L "$1" ]]; }
+# Rule 52 (PR339-r2-2): a numeric record is decimal with no leading zero (bash arithmetic reads 08 as bad octal and
+# aborts the tick); one with a leading zero is malformed and handled as the caller's malformed case.
+# Rule 52 addendum 4 (PR339-r4): every write of a line record goes through rec_write. It writes a staged file in
+# $STATE and renames it onto the record's name, so the old entry (a FIFO, a symlink, a partial file) is replaced
+# without ever being opened; a write never blocks the tick. Returns non-zero when the record could not be written.
+# Rule 53 (design note after PR339-r5, review-round limit): the record layer. rec_line is the only reader of a
+# record, rec_write (one line), rec_put (a multi-line body such as .msg) and rec_mark (a marker) the only writers,
+# and rec_pair the only installer of a .state/.msg pair. A writer stages into a fresh mktemp name
+# ("$STATE/.stage.XXXXXX", created O_EXCL, mode 0600), never a fixed or record-derived name, so nothing pre-placed
+# can sit at the staging path; mv -T then replaces whatever is at the record's name (a FIFO, a symlink, a partial
+# file) without opening it. A failed stage or rename removes the staging file and returns non-zero.
+rec_write() {  # <file> <value>
+  local __t
+  __t="$(mktemp -- "$STATE/.stage.XXXXXX")" || return 1
+  if printf '%s\n' "$2" > "$__t" && mv -f -T -- "$__t" "$1"; then return 0; fi
+  rm -f -- "$__t"; return 1
+}
+rec_put() {  # <file> <source file in the tick dir>: its whole body
+  local __t
+  __t="$(mktemp -- "$STATE/.stage.XXXXXX")" || return 1
+  if cat -- "$2" > "$__t" && mv -f -T -- "$__t" "$1"; then return 0; fi
+  rm -f -- "$__t"; return 1
+}
+rec_mark() { rec_write "$1" mark; }  # <file>: a marker record (only its existence is ever tested)
+msg_ok() { [[ -f "$STATE/$1.msg" && -s "$STATE/$1.msg" ]]; }  # <sha>: a .msg body that is a non-empty regular file
+# Rule 53 (c), PR339-r5-3: a .state/.msg pair is installed .state first, then .msg, on every path (a stored verdict,
+# could-not-run, a rebuild). A tick that dies between the two renames leaves .state without .msg, which finish_pair
+# completes on a later tick; a .msg is never left without its .state.
+# Codex PR346-r1-3: an existing .msg is removed before the new .state is installed, so a tick that dies between the
+# two renames can never leave an old message beside the new status as a seemingly whole pair (finish_pair then sees
+# .state without .msg and rebuilds the pair). A .msg that cannot be removed stops the install (non-zero).
+rec_pair() {  # <sha> <status line> <message file in the tick dir>
+  rm -f -- "$STATE/$1.msg" || return 1
+  ! rec_exists "$STATE/$1.msg" || return 1
+  rec_write "$STATE/$1.state" "$2" || return 1
+  rec_put "$STATE/$1.msg" "$3"
+}
+# Rule 53 (a), PR339-r5-2: the one reader of a <sha>.pr record, used by round counting and by the drain alike, so a
+# malformed record has one outcome everywhere: it cannot be read (non-zero) and that SHA's PR number is unknown.
+rec_pr() {  # <var> <file>
+  rec_line "$1" "$2" || return 1
+  [[ "${!1}" =~ ^[1-9][0-9]{0,9}$ ]] || { printf -v "$1" '%s' ""; return 3; }
+}
+# Rule 52 (PR339-r3-1): the one check of a status record, used by publish and before any rebuild: read whole by
+# rec_line and in the form verdict_msg and review_one write. Sets STATE_ST and STATE_DESC on success.
+state_ok() {  # sha
+  local __l
+  rec_line __l "$STATE/$1.state" && [[ "$__l" =~ ^(success|failure|error)\ (Codex\ .+)$ ]] || return 1
+  STATE_ST="${BASH_REMATCH[1]}"; STATE_DESC="${BASH_REMATCH[2]}"
+}
+# Before a stored verdict's message is rebuilt: a status record that exists must pass state_ok, so verdict_msg never
+# overwrites a malformed one (rule 52: it holds publication until it is removed or rewritten).
+rebuild_ok() {  # pr sha
+  if rec_exists "$STATE/$2.state" && ! state_ok "$2"; then
+    log "PR #$1 ${2:0:7}: cannot read a whole status record; publication deferred to the next tick (remove ${2}.msg and ${2}.state to rebuild them from the stored verdict)"
+    return 1
+  fi
+}
+# The watcher's own uid and login, read once and checked (rule 32): every ownership test compares with MY_UID.
+cap MY_UID id -u && [[ "$MY_UID" =~ ^[0-9]+$ ]] || { log "cannot read the watcher's uid; no status posted this tick"; exit 1; }
+cap MY_USER id -un || MY_USER="uid $MY_UID"
 REVIEW_AUTHORS="${REVIEW_AUTHORS:-kkarnati1980}"   # space-separated GitHub logins whose PRs are reviewed
 trusted_pr() {  # one PR object on stdin -> 0 only when its head is in $REPO and its author is on REVIEW_AUTHORS
   jq -e --arg r "$REPO" --arg a " $REVIEW_AUTHORS " \
@@ -158,7 +261,7 @@ chain_safe() {  # <path> -> 0 only when no component of the path can be replaced
 chain_own() {  # <path> -> 0 when the entry itself (not followed) is owned by root or the watcher's uid
   local o
   o="$(stat -c %u -- "$1" 2>/dev/null)" || { CHAIN_WHY="cannot stat ${1:0:200}"; return 1; }
-  [[ "$o" == 0 || "$o" == "$(id -u)" ]] || { CHAIN_WHY="${1:0:200} is not owned by root or $(id -un)"; return 1; }
+  [[ "$o" =~ ^[0-9]+$ && ( "$o" == 0 || "$o" == "$MY_UID" ) ]] || { CHAIN_WHY="${1:0:200} is not owned by root or $MY_USER"; return 1; }
 }
 chain_dir() {  # <dir> -> 0 when it is a real directory with no group or other write bit, or sticky
   local m
@@ -228,8 +331,21 @@ fi
 [[ $DRY -eq 1 ]] || exec 7<&-   # the tick lock (fd 8) is held now; the recovery lock is released
 
 TMP="$(mktemp -d -p "$TBASE")"; chmod 700 "$TMP"; trap 'rm -rf -- "$TMP"' EXIT   # rule 16: made only in a safe temp base
+# Rule 53 (d): staging files a dead tick left behind are removed before this tick's first record write. Only regular
+# files older than one tick interval (3 min) match; a later tick never removes one a live tick is writing (the tick
+# lock is held here, so no other tick runs). The fixed names of v1.7.0 (<sha>.state.stage, <sha>.msg.stage) and rule
+# 52's .rec.* names are swept the same way; nothing reads or writes them any more.
+if [[ $DRY -eq 0 ]]; then
+  find "$STATE" -maxdepth 1 -type f \( -name '.stage.*' -o -name '.rec.*' -o -name '*.state.stage' -o -name '*.msg.stage' \) \
+    -mmin +3 -delete 2>/dev/null || log "cannot remove stale staging files; continuing"
+fi
 [[ -s "$ENVF" ]] || die "missing $ENVF (run install-review-watch.sh)"
-( umask 077; printf 'Authorization: Bearer %s\n' "$(sed -n 's/^GITHUB_REVIEW_TOKEN=//p' "$ENVF" | head -n1 | tr -d '\r\n')" > "$TMP/auth" )
+# Rule 33 (a1-1a-i; Codex PR323-r3-1): the token is read by a plain assignment whose own status is checked (pipefail),
+# never inside an argument of another command, so a failed read stops the tick and can never reach the auth header. The
+# first match is taken by sed's own `q`, never by `| head -n1`, so no stage can be killed by SIGPIPE (Codex PR323-r1-1).
+GH_TOKEN_VAL="$(sed -n '/^GITHUB_REVIEW_TOKEN=/{s/^GITHUB_REVIEW_TOKEN=//p;q;}' "$ENVF" | tr -d '\r\n')" || die "cannot read $ENVF; no status posted this tick"
+( umask 077; printf 'Authorization: Bearer %s\n' "$GH_TOKEN_VAL" > "$TMP/auth" ) || die "cannot write the request header; no status posted this tick"
+unset GH_TOKEN_VAL
 gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an error
   local method="$1" path="$2" body="${3:-}" code out
   # a0b-4 (rule 24 a): curl itself parses the final answer's headers (%{header_json}, curl 7.83+) and they are kept
@@ -237,13 +353,35 @@ gh_api() {  # method path [json-body-file] -> body on stdout; non-2xx is an erro
   local args=(-sS --connect-timeout 10 --max-time "$GH_TIMEOUT" -o "$TMP/resp" -w '%{http_code}\n%{header_json}' -X "$method" -H @"$TMP/auth"
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @"$body")
-  : > "$TMP/resp.hdr.json"
+  : > "$TMP/resp.hdr.json" || { log "cannot reset the header file: $method $path"; return 1; }   # rule 34
   # Pre-review 1: the sentinel x must not hide curl's own exit (a cut-short 2xx body is exit 18), so it is kept.
-  out="$(curl "${args[@]}" "$API$path"; c=$?; printf x; exit "$c")" || { log "curl failed: $method $path"; return 1; }
+  local crc=0
+  out="$(curl "${args[@]}" "$API$path"; c=$?; printf x; exit "$c")" || crc=$?
   out="${out%x}"; code="${out%%$'\n'*}"
-  [[ "$out" == *$'\n'* ]] && printf '%s' "${out#*$'\n'}" > "$TMP/resp.hdr.json"
+  if (( crc != 0 )); then
+    # Rule 50 (Codex PR338-r4-1): a write GitHub answered 2xx was accepted even when curl then fails (exit 18, a body
+    # cut short; or a time limit hit while reading it), so it is never sent again. A GET, or any answer without a
+    # 2xx, is a failure.
+    [[ "$method" != GET && "$code" =~ ^2[0-9][0-9]$ ]] || { log "curl failed: $method $path"; return 1; }
+    log "curl failed after GitHub answered $code (accepted, kept): $method $path"
+    rm -f -- "$TMP/resp.hdr.json"   # an incomplete exchange gives no time to trust
+    return 0
+  fi
   [[ "$code" =~ ^2 ]] || { log "HTTP $code: $method $path"; return 1; }
-  cat "$TMP/resp"
+  # Codex PR338-r2-1: the headers are stored only after GitHub's answer is known to be 2xx, and a failed store never
+  # turns that answer into a failure (a POST GitHub accepted would be sent again next tick, e.g. a second verdict
+  # status). The file is removed instead, so a reader that needs GitHub's time (the heartbeat) finds none and posts nothing.
+  if [[ "$out" == *$'\n'* ]]; then
+    printf '%s' "${out#*$'\n'}" > "$TMP/resp.hdr.json" || { rm -f -- "$TMP/resp.hdr.json"; log "cannot store the answer's headers (answer kept): $method $path"; }
+  fi
+  # Rule 50 (Codex PR338-r2-1, r3-1): a write's outcome is GitHub's 2xx alone. Nothing local after that answer can turn
+  # an accepted POST into a failure, or the next tick would send it again (AT9). Only a GET, whose caller needs the
+  # body, fails when the body cannot be read.
+  if ! cat "$TMP/resp"; then
+    [[ "$method" == GET ]] && { log "cannot read the answer: $method $path"; return 1; }
+    log "cannot read the answer (accepted by GitHub, kept): $method $path"
+  fi
+  return 0
 }
 redact() { sed -E 's/(sk-[A-Za-z0-9_*.-]{6})[A-Za-z0-9_*.-]*/\1[redacted]/g; s/(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/\1[redacted]/g'; }
 
@@ -251,14 +389,6 @@ redact() { sed -E 's/(sk-[A-Za-z0-9_*.-]{6})[A-Za-z0-9_*.-]*/\1[redacted]/g; s/(
 # v1.1.3: pages are merged through temp files, never passed as a jq argument. A page larger than the kernel's
 # per-argument limit (128 KiB; 15 open PRs with long bodies on 11 Nov) made `jq --argjson` fail with
 # "Argument list too long", the list came back empty, and no PR was reviewed (DEVOS-113).
-cap() {  # <var> <cmd...> -> var = cmd's stdout when cmd exits 0; otherwise var = "" and cap returns cmd's status
-  # a1-1a pre-review 1: never `unset` the caller's variable (that would drop its `local` and write a global); the
-  # caller declares it local, and a non-zero return always means "no value".
-  local __o __rc=0
-  __o="$("${@:2}")" || __rc=$?
-  if (( __rc != 0 )); then printf -v "$1" '%s' ""; return "$__rc"; fi
-  printf -v "$1" '%s' "$__o"
-}
 strict_json() {  # <file> -> 0 only when the bytes are one I-JSON value (RFC 8259 and RFC 7493), rule 47
   # PR333-r3-1: jq's parser is lenient (it reads 01 as 1, nan as null, keeps the last of two members with one name and
   # turns bad UTF-8 into U+FFFD), so jq never decides whether an answer is JSON. Python's json module, with its
@@ -270,8 +400,9 @@ gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR3
   # would need more than 30 pages is a failed read, never a silently cut-short one. A list that reaches its total on a
   # full page ends there (PR331-r2-1: exactly 3,000 entries is complete within the limit).
   local path="$1" key="$2" strict="${3:-}" page=1 n acc chunk total="" t
-  acc="$(mktemp "$TMP/all.XXXXXX")"; chunk="$(mktemp "$TMP/page.XXXXXX")"
-  printf '[]' > "$acc"
+  # Rule 34 (Codex PR324-r3-1): gh_all runs in a conditional context (`|| die`), where errexit is off, so every step's
+  # status is checked here explicitly, and the result's status is cat's, never the cleanup's.
+  acc="$(mktemp "$TMP/all.XXXXXX")" && chunk="$(mktemp "$TMP/page.XXXXXX")" && printf '[]' > "$acc" || return 1
   while :; do
     gh_api GET "${path}&per_page=100&page=${page}" > "$chunk" || { rm -f "$acc" "$chunk"; return 1; }
     if [[ -n "$strict" ]]; then
@@ -292,12 +423,15 @@ gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR3
     # field) is missing, null or not an array is a failed read, never an empty list ([] + null is []).
     jq -e -s 'length == 1 and (.[0] | type == "array")' "$chunk" >/dev/null 2>&1 || { log "not a list: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
     jq -c -s '.[0] + .[1]' "$acc" "$chunk" > "$acc.n" && mv "$acc.n" "$acc" || { rm -f "$acc" "$chunk"; return 1; }
-    n="$(jq 'length' "$chunk")"
+    cap n jq 'length' "$chunk" && [[ "$n" =~ ^[0-9]+$ ]] || { log "cannot count a page: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
     if [[ -n "$strict" ]] && (( n > 100 )); then log "page longer than 100 entries: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; fi
     if (( n < 100 )); then break; fi
     # Codex PR331-r2-1: in strict mode the list ends when it holds total_count entries, so a complete list of exactly
     # 30 full pages (3,000 entries) is read whole; only a list still short of its total after page 30 is refused.
-    if [[ -n "$strict" ]] && (( $(jq 'length' "$acc") >= total )); then break; fi
+    if [[ -n "$strict" ]]; then
+      cap n jq 'length' "$acc" && [[ "$n" =~ ^[0-9]+$ ]] || { log "cannot count the list: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+      if (( n >= total )); then break; fi
+    fi
     if (( page >= 30 )); then
       [[ -z "$strict" ]] || { log "list longer than 30 pages: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
       break
@@ -305,14 +439,15 @@ gh_all() {  # path key [strict] -> the joined list. strict (a1-1a-i-A, Codex PR3
     page=$((page + 1))
   done
   if [[ -n "$strict" ]]; then
-    n="$(jq 'length' "$acc")" && [[ "$n" == "$total" ]] || { log "list length is not its total_count: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
+    cap n jq 'length' "$acc" && [[ "$n" == "$total" ]] || { log "list length is not its total_count: GET ${path%%\?*}"; rm -f "$acc" "$chunk"; return 1; }
   fi
-  cat "$acc"; rm -f "$acc" "$chunk"
+  local rc=0; cat "$acc" || rc=$?
+  rm -f "$acc" "$chunk"; return "$rc"
 }
 
 FG_WF=".github/workflows/floor-guard.yml"   # DEVOS-195: matched by file path, never by workflow name
-# Rule 41 (design note after Codex PR330-r3): one definition of a complete workflow-run answer. Part A uses it for the
-# run list in ci_green; part B (#330 split) also uses it for the single-run read in rerun_cigate. Every field a decision uses is present, key
+# Rule 41 (design note after Codex PR330-r3): one definition of a complete workflow-run answer, used by every read of
+# a run (the list in ci_green and the single run in rerun_cigate). Every field a decision uses is present, key
 # included, in its documented form: an integer id, a status from GitHub's list and, once completed, one of its
 # conclusions (null before). ci_green also needs workflow_id and path to group and match runs; workflow_id is a positive
 # integer. Rule 42 (design note after Codex PR330-r5-1): the latest run of a workflow is the one with the highest id
@@ -394,11 +529,31 @@ ci_green() {  # sha -> 0 green; 1 not green; 3 cannot read workflow runs (token 
 rerun_cigate() {  # sha
   local sha="$1" id
   [[ -s "$STATE/$sha.fgred" && ! -e "$STATE/$sha.cigate-rerun" && -s "$VDIR/$sha.json" ]] || return 0
-  [[ "$(jq -r .verdict "$VDIR/$sha.json")" == "PASS" ]] || return 0
-  # A here-string, not a pipe: grep -q exiting early must not fail a pipefail pipeline (pre-review L2).
-  grep -q 'FLOOR-GUARD KEEP ' <<<"$(jq -r .summary "$VDIR/$sha.json")" || return 0
-  id="$(cat "$STATE/$sha.fgred")"
-  [[ "$id" =~ ^[0-9]{1,20}$ ]] || { log "${sha:0:7}: no ci-gate run to re-run"; [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun"; return 0; }
+  local v; cap v jq -r .verdict "$VDIR/$sha.json" && [[ "$v" == "PASS" ]] || return 0   # rule 32
+  # Rule 33 (Codex PR324-r2-1): the summary is read by cap (jq's status checked) and matched by bash itself, so no
+  # command whose status could be lost (grep -q, a pipe) decides that a Keep exists.
+  local summ; cap summ jq -r .summary "$VDIR/$sha.json" || return 0
+  [[ "$summ" == *'FLOOR-GUARD KEEP '* ]] || return 0
+  # Rule 34 (PR324-r4 sweep): the run id is read by cap; an unreadable marker is retried next tick, never taken as "none".
+  # Rule 53 (a): read by rec_line; a run id is never read from a partial record.
+  # Codex PR346-r2-2: a record that is not whole (v1.7.0 wrote it with no final newline, or a write was cut) is never
+  # read; the id is derived again from GitHub by ci_green, the same proof the head loop records it from, and the
+  # record is rewritten as one line. A head whose ci-gate is no longer failed has nothing to re-run (as an empty id);
+  # any other answer (unreadable, or red for another reason) is read again next tick.
+  id=""
+  if ! rec_line id "$STATE/$sha.fgred"; then
+    local cgrc=0
+    set +e; ci_green "$sha"; cgrc=$?; set -e
+    case "$cgrc" in
+      4) id=""; [[ -s "$TMP/cigate.$sha" ]] && { cap id cat -- "$TMP/cigate.$sha" || id=""; }
+         [[ "$id" =~ ^[1-9][0-9]{0,19}$ ]] || { log "${sha:0:7}: cannot derive the ci-gate run id again; retry next tick"; return 0; }
+         [[ $DRY -eq 1 ]] || rec_write "$STATE/$sha.fgred" "$id" || log "${sha:0:7}: cannot rewrite the ci-gate run id record"
+         log "${sha:0:7}: ci-gate run id record was not whole; derived again from GitHub ($id)" ;;
+      0) id="" ;;
+      *) log "${sha:0:7}: cannot read the ci-gate run id record, and ci-gate cannot be read again now; retry next tick"; return 0 ;;
+    esac
+  fi
+  [[ "$id" =~ ^[0-9]{1,20}$ ]] || { log "${sha:0:7}: no ci-gate run to re-run"; [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun" || log "${sha:0:7}: cannot mark the re-run done"; return 0; }
   # Pre-review L1: a run that is no longer failed (re-run by hand and green, say) is never POSTed again; a run still in
   # progress is read again each tick and decided only once it has finished (rule 41 below).
   # a1-1a-i-B1 (DEVOS-280; the rerun_cigate half of rules 41, 43, 45 and 47): the single-run answer is a proof only
@@ -437,12 +592,14 @@ rerun_cigate() {  # sha
 }
 
 set_status() {  # sha state description
-  jq -n --arg s "$2" --arg d "${3:0:140}" '{state: $s, context: "codex-review", description: $d}' > "$TMP/status.json"
+  # Rule 34 (Codex PR324-r4-2 sweep): called under `if` and `|| true`, so the body write is checked before the POST.
+  jq -n --arg s "$2" --arg d "${3:0:140}" '{state: $s, context: "codex-review", description: $d}' > "$TMP/status.json" \
+    || { log "cannot write the status request"; return 1; }
   gh_api POST "/repos/$REPO/statuses/$1" "$TMP/status.json" >/dev/null
 }
 
 comment() {  # pr markdown-file
-  jq -Rs '{body: .}' "$2" > "$TMP/comment.json"
+  jq -Rs '{body: .}' "$2" > "$TMP/comment.json" || { log "cannot write the comment request"; return 1; }   # rule 34
   gh_api POST "/repos/$REPO/issues/$1/comments" "$TMP/comment.json" >/dev/null
 }
 
@@ -459,18 +616,93 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
   # Only a comment by the watcher's own account counts (REVIEW_BOT_LOGIN, default the repo owner whose token posts),
   # so another user's copy of the first line can never stand in for the verdict.
   local pr="$1" sha="$2" head cs
-  head="$(head -n1 "$STATE/$sha.msg")"
+  # Rule 34 (PR324-r4 sweep): the first line is read by cap; an unreadable or empty one cannot prove anything (2).
+  cap head head -n1 -- "$STATE/$sha.msg" && [[ -n "$head" ]] || return 2
   cs="$(gh_all "/repos/$REPO/issues/$pr/comments?per_page=100" '')" || return 2
   # Codex PR52-r5: gh_all stops at 30 pages; a list that reached the cap may be truncated, so it proves nothing.
-  (( $(jq 'length' <<<"$cs") < 3000 )) || return 2
+  local nc; cap nc jq 'length' <<<"$cs" && [[ "$nc" =~ ^[0-9]+$ ]] && (( nc < 3000 )) || return 2   # rule 32
+  # Codex PR338-r1-2 (rule 34): only jq's own "false" (exit 1) means not on the PR; any other failure proves nothing (2),
+  # so a failed lookup after a POST that timed out locally but landed can never post the verdict a second time.
+  local rc=0
   jq -e --arg h "$head" --arg c "- **Commit:** \`$sha\`" --arg bot "${REVIEW_BOT_LOGIN:-kkarnati1980}" \
-    'any(.[]; ((.user.login // "") == $bot) and ((.body // "") | startswith($h) and contains($c)))' <<<"$cs" >/dev/null && return 0
+    'any(.[]; ((.user.login // "") == $bot) and ((.body // "") | startswith($h) and contains($c)))' <<<"$cs" >/dev/null || rc=$?
+  case "$rc" in 0) return 0 ;; 1) return 1 ;; *) return 2 ;; esac
+}
+
+# Rule 53 (c): makes a .state/.msg pair whole before publication, on the open head and in the drain alike.
+# 0 = a pair is in place (publish still checks .state whole); 1 = deferred or nothing to finish (logged).
+# - A stored verdict: the pair is (re)built from it when either half is missing (rebuild_ok first: a malformed
+#   .state is never overwritten, rule 52).
+# - No stored verdict (could not run): a .msg without .state gets its status from the label record; a .state
+#   without .msg (the tick died between rec_pair's two renames) gets a report rebuilt from .label and .fails.
+# The could-not-run report finished on a later tick (the runner log is gone): built whole into $TMP/cnr.<sha>.
+cnr_late() {  # sha label
+  local fails=""
+  rec_exists "$STATE/$1.fails" && { rec_line fails "$STATE/$1.fails" || fails=""; }
+  [[ "$fails" =~ ^[1-9][0-9]{0,2}$ ]] || fails="?"
+  printf '### Codex review %s — could not run\n\n- **Commit:** `%s`\n- **Attempts:** %s of %s\n\nNo verdict was stored. The runner log was not kept (the report was finished on a later tick).\n\nIt will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n' \
+    "$2" "$1" "$fails" "$REVIEW_RETRY_MAX" > "$TMP/cnr.$1"
+}
+finish_pair() {  # pr sha contract
+  local pr="$1" sha="$2" contract="$3" label hm=0 hs=0
+  msg_ok "$sha" && hm=1
+  rec_exists "$STATE/$sha.state" && hs=1
+  (( hm && hs )) && return 0
+  label="PR${pr}-manual"
+  if rec_exists "$STATE/$sha.label"; then
+    rec_line label "$STATE/$sha.label" || { log "PR #$pr ${sha:0:7}: cannot read its review label; retry next tick (remove ${sha}.label to publish as PR${pr}-manual)"; return 1; }
+  fi
+  if [[ -s "$VDIR/$sha.json" ]]; then
+    rebuild_ok "$pr" "$sha" || return 1
+    verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: stored verdict not published; retry next tick"; return 1; }
+    return 0
+  fi
+  # Codex PR346-r3-2: a could-not-run half carries the label it was built with (the .msg heading, the .state
+  # description); that label is used, so a .label write that failed never leaves a half that matches nothing.
+  local own=""
+  if (( hm )); then
+    cap own head -n1 -- "$STATE/$sha.msg" || own=""
+    [[ "$own" =~ ^###\ Codex\ review\ (PR[1-9][0-9]{0,9}-(r[1-9][0-9]{0,3}|manual))\ —\ could\ not\ run ]] && label="${BASH_REMATCH[1]}"
+    rec_write "$STATE/$sha.state" "error Codex review could not run ($label)" \
+      || { log "PR #$pr ${sha:0:7}: cannot store the could-not-run status; retry next tick"; return 1; }
+    return 0
+  fi
+  if (( hs )) && state_ok "$sha" && [[ "$STATE_ST" == error && "$STATE_DESC" =~ ^Codex\ review\ could\ not\ run\ \((PR[1-9][0-9]{0,9}-(r[1-9][0-9]{0,3}|manual))\)$ ]]; then
+    label="${BASH_REMATCH[1]}"
+    cnr_late "$sha" "$label" \
+      && rec_put "$STATE/$sha.msg" "$TMP/cnr.$sha" \
+      || { log "PR #$pr ${sha:0:7}: cannot rebuild the could-not-run report; retry next tick"; return 1; }
+    return 0
+  fi
+  # Codex PR346-r2-1: a final attempt (<sha>.final) whose report was never stored (the build or install failed, then
+  # the PR moved on or closed) gets its report and status here, on the drain as on any path, with no new run.
+  if (( ! hm && ! hs )) && rec_exists "$STATE/$sha.final"; then
+    cnr_late "$sha" "$label" \
+      && rec_pair "$sha" "error Codex review could not run ($label)" "$TMP/cnr.$sha" \
+      || { log "PR #$pr ${sha:0:7}: cannot build the final could-not-run report; retry next tick"; return 1; }
+    return 0
+  fi
+  log "PR #$pr ${sha:0:7}: a status record without a message or a stored verdict; publication deferred (remove ${sha}.state to review again)"
   return 1
 }
 
 publish() {  # pr sha -> 0 when comment and final status are both posted (retried on later ticks otherwise)
-  local pr="$1" sha="$2" st desc
-  [[ -s "$STATE/$sha.msg" && -s "$STATE/$sha.state" ]] || { log "PR #$pr ${sha:0:7}: nothing to publish"; return 1; }
+  local pr="$1" sha="$2" st desc lab=""
+  msg_ok "$sha" && rec_exists "$STATE/$sha.state" || { log "PR #$pr ${sha:0:7}: nothing to publish"; return 1; }
+  # Rule 52 (PR338-r5-1, PR339-r1-1 and r1-2): publication is gated as a whole, before any write to GitHub. The state
+  # record is read whole and checked against the form verdict_msg and review_one write, and a label record that
+  # exists must be whole too; otherwise neither the comment nor the status is posted and the SHA stays pending.
+  # Every path that publishes (the open head, a stored verdict, the drain) goes through here.
+  if ! state_ok "$sha"; then
+    local hint="rewrite ${sha}.state as '<success|failure|error> Codex <description>'"
+    [[ -s "$VDIR/$sha.json" ]] && hint="remove ${sha}.msg and ${sha}.state to rebuild them from the stored verdict"
+    log "PR #$pr ${sha:0:7}: cannot read a whole status record; publication deferred to the next tick ($hint)"; return 1
+  fi
+  st="$STATE_ST"; desc="$STATE_DESC"
+  if rec_exists "$STATE/$sha.label" && ! rec_line lab "$STATE/$sha.label"; then
+    log "PR #$pr ${sha:0:7}: cannot read its review label; publication deferred to the next tick (rewrite ${sha}.label)"; return 1
+  fi
+  : "$lab"   # PR339-r3-3: only the whole-record check matters here; the comment already carries the label
   local seen=1
   if [[ ! -e "$STATE/$sha.commented" && -e "$STATE/$sha.comment-tried" ]]; then
     set +e; already_commented "$pr" "$sha"; seen=$?; set -e
@@ -483,33 +715,50 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
     fi
   fi
   if [[ ! -e "$STATE/$sha.commented" && $seen -ne 2 ]]; then
-    : > "$STATE/$sha.comment-tried"
+    rec_mark "$STATE/$sha.comment-tried" || { log "PR #$pr ${sha:0:7}: cannot mark the comment attempt; comment deferred to the next tick"; return 1; }
     if comment "$pr" "$STATE/$sha.msg"; then touch "$STATE/$sha.commented"; else log "PR #$pr ${sha:0:7}: comment failed; will retry"; fi
   fi
   if [[ ! -e "$STATE/$sha.statused" ]]; then
-    read -r st desc < "$STATE/$sha.state"
     if set_status "$sha" "$st" "$desc"; then touch "$STATE/$sha.statused"; else log "PR #$pr ${sha:0:7}: status failed; will retry"; fi
   fi
   if [[ -e "$STATE/$sha.commented" && -e "$STATE/$sha.statused" ]]; then touch "$STATE/$sha.published"; return 0; fi
   return 1
 }
 
-verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from the stored verdict
-  local sha="$1" label="$2" contract="$3" v
-  v="$(jq -r .verdict "$VDIR/$sha.json")"
+verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from the stored verdict; non-zero = nothing written
+  # Rules 33 and 34 (PR324-r4 sweep): every value is taken by cap before use (none embedded in printf's arguments),
+  # each write is checked, and the message is built in the tick dir. <sha>.state is moved into place first and
+  # <sha>.msg last, so a partial run leaves no message: the next tick rebuilds both from the stored verdict.
+  # Rule 51 (Codex PR338-r3-2): a record reaches its final name only by rename(2) within $STATE. Both files are first
+  # copied, checked, to staging names in $STATE itself (<sha>.state.stage, <sha>.msg.stage; no glob of the watcher
+  # matches them, and the next build overwrites them), so a kill mid-copy can never leave a partial <sha>.msg: the
+  # tick dir may be on another filesystem, where mv would copy straight to the final name.
+  local sha="$1" label="$2" contract="$3" v summ nf out sout vsnap
+  out="$TMP/msg.$sha"; sout="$TMP/state.$sha"; vsnap="$TMP/verdict.$sha"
+  # The stored verdict is read once, into a copy in the tick dir; every value of the message and the status comes
+  # from that one copy.
+  cat -- "$VDIR/$sha.json" > "$vsnap" || { log "${sha:0:7}: cannot read the stored verdict"; return 1; }
+  cap v jq -r .verdict "$vsnap" || { log "${sha:0:7}: cannot read the stored verdict"; return 1; }
+  cap summ jq -r .summary "$vsnap" || { log "${sha:0:7}: cannot read the stored summary"; return 1; }
+  cap nf jq '.findings | length' "$vsnap" && [[ "$nf" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: cannot count the findings"; return 1; }
   {
-    printf '### Codex review %s — **%s**\n\n' "$label" "$v"
-    printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$(jq -r .summary "$VDIR/$sha.json")"
-    if [[ "$(jq '.findings | length' "$VDIR/$sha.json")" -gt 0 ]]; then
-      printf '| Severity | File:line | Evidence | Consequence |\n|---|---|---|---|\n'
-      jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$VDIR/$sha.json"
-      printf '\n'
-    fi
-    printf 'Merge gate (D1): green CI **and** a PASS on this exact SHA. Verdict stored on the server as `verdicts/%s.json`.\n' "$sha"
-  } | redact > "$STATE/$sha.msg"
-  if [[ "$v" == "PASS" ]]; then echo "success Codex PASS ($label)" > "$STATE/$sha.state"
-  else echo "failure Codex CHANGES_REQUESTED ($label)" > "$STATE/$sha.state"; fi
+    printf '### Codex review %s — **%s**\n\n' "$label" "$v" \
+      && printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$summ" \
+      && if (( nf > 0 )); then
+           printf '| Severity | File:line | Evidence | Consequence |\n|---|---|---|---|\n' \
+             && jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$vsnap" \
+             && printf '\n'
+         fi \
+      && printf 'Merge gate (D1): green CI **and** a PASS on this exact SHA. Verdict stored on the server as `verdicts/%s.json`.\n' "$sha"
+  } > "$out" || { log "${sha:0:7}: cannot build the verdict message"; return 1; }
+  if [[ "$v" == "PASS" ]]; then printf 'success Codex PASS (%s)\n' "$label" > "$sout"
+  else printf 'failure Codex CHANGES_REQUESTED (%s)\n' "$label" > "$sout"; fi || { log "${sha:0:7}: cannot write the status to publish"; return 1; }
+  redact < "$out" > "$out.safe" || { log "${sha:0:7}: cannot redact the verdict message"; return 1; }
+  # Rule 53 (b, c), PR339-r5-1: installed through rec_pair (fresh staging names, .state first), never fixed names.
+  local sline; sline="$(cat -- "$sout")" || { log "${sha:0:7}: cannot read the status to publish"; return 1; }
+  rec_pair "$sha" "$sline" "$out.safe" || { log "${sha:0:7}: cannot store the verdict message"; return 1; }
 }
+
 
 waiting=0           # PRs whose CI is not green yet (heartbeat)
 unreadable=0        # PRs whose workflow runs could not be read (heartbeat)
@@ -525,13 +774,18 @@ for i in $(seq 0 $((count - 1))); do
   pr="$(jq -r ".[$i].number" <<<"$prs")"
   sha="$(jq -r ".[$i].head.sha" <<<"$prs")"
   draft="$(jq -r ".[$i].draft" <<<"$prs")"
-  contract="$(jq -r ".[$i].body // \"\"" <<<"$prs" | sed -n 's/^[[:space:]]*Review-Contract:[[:space:]]*\(docs\/[A-Za-z0-9._/-]*\.md\)[[:space:]]*$/\1/p' | head -n1)"
+  # Rule 32: the body is read by cap, so a jq failure stops here instead of reading as "no line".
+  prbody=""   # Codex PR338-r1-4: assigned by cap; initialised so ShellCheck (SC2154) sees the assignment
+  cap prbody jq -r ".[$i].body // \"\"" <<<"$prs" || die "cannot read PR #$pr's body"
+  # Rule 30 (pre-review a1-1a-i-B M1): the first match is taken by sed's own q, from a here-string, so no pipeline stage
+  # can die of SIGPIPE on a long body (a writer whose reader already exited stopped the whole tick under errexit).
+  contract="$(sed -n '/^[[:space:]]*Review-Contract:[[:space:]]*\(docs\/[A-Za-z0-9._/-]*\.md\)[[:space:]]*$/{s//\1/p;q;}' <<<"$prbody")"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { log "PR #$pr: bad head sha"; continue; }
   # DEVOS-115: never review, publish or drain for a PR from a fork or an author not on REVIEW_AUTHORS.
   if ! jq -c ".[$i]" <<<"$prs" | trusted_pr; then
     if [[ ! -e "$STATE/$sha.external" ]]; then
       log "PR #$pr ${sha:0:7}: external PR, not reviewed"
-      [[ $DRY -eq 1 ]] || : > "$STATE/$sha.external"
+      [[ $DRY -eq 1 ]] || rec_mark "$STATE/$sha.external" || log "PR #$pr ${sha:0:7}: cannot mark it external"
     fi
     continue
   fi
@@ -539,21 +793,24 @@ for i in $(seq 0 $((count - 1))); do
   if [[ "$draft" == "true" ]]; then log "PR #$pr ${sha:0:7}: draft, skipped"; continue; fi
   if published "$sha"; then log "PR #$pr ${sha:0:7}: already reviewed and published"; rerun_cigate "$sha"; continue; fi
 
-  # Reviewed (or could not run) earlier, but publication is incomplete: publish again, never re-review.
-  if [[ -s "$STATE/$sha.msg" ]]; then
+  # Reviewed (or could not run) earlier, or a stored verdict (e.g. from a manual run), but publication is incomplete:
+  # finish the pair and publish, never re-review. Rule 52 (PR338-r5-2): the fallback label is used only when no label
+  # record exists; one that exists but cannot be read whole defers publication (finish_pair), as the drain does.
+  if msg_ok "$sha" || [[ -s "$VDIR/$sha.json" ]] || rec_exists "$STATE/$sha.state"; then
     tried[$sha]=1
-    if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication"; continue; fi
-    if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed"; rerun_cigate "$sha"; fi
-    continue
-  fi
-  # A stored verdict without a message (e.g. from a manual run): build the message and publish it.
-  if [[ -s "$VDIR/$sha.json" ]]; then
-    tried[$sha]=1
-    if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; continue; fi
-    label="$(cat "$STATE/$sha.label" 2>/dev/null || echo "PR${pr}-manual")"
-    echo "$pr" > "$STATE/$sha.pr"   # recorded before publishing, so the drain can finish it later
-    verdict_msg "$sha" "$label" "${contract:-unknown}"
-    publish "$pr" "$sha" && log "PR #$pr ${sha:0:7}: stored verdict published"
+    if [[ $DRY -eq 1 ]]; then
+      if msg_ok "$sha"; then log "PR #$pr ${sha:0:7}: WOULD retry publication"; else log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; fi
+      continue
+    fi
+    had_msg=0; msg_ok "$sha" && had_msg=1
+    # A pair still to be built is recorded before publishing, so the drain can finish it later (a cached message
+    # keeps the .pr record it has, or none, as before: its round was counted when it was reviewed).
+    (( had_msg )) || rec_write "$STATE/$sha.pr" "$pr" || log "PR #$pr ${sha:0:7}: cannot record its PR number"
+    finish_pair "$pr" "$sha" "${contract:-unknown}" || continue
+    if publish "$pr" "$sha"; then
+      if (( had_msg )); then log "PR #$pr ${sha:0:7}: publication completed"; else log "PR #$pr ${sha:0:7}: stored verdict published"; fi
+      rerun_cigate "$sha"
+    fi
     continue
   fi
 
@@ -572,59 +829,105 @@ for i in $(seq 0 $((count - 1))); do
   if [[ $ci -eq 4 ]]; then
     log "PR #$pr ${sha:0:7}: only floor-guard/ci-gate red; reviewable for FLOOR-GUARD KEEP lines"
     if [[ $DRY -eq 0 ]]; then
-      if [[ -s "$TMP/cigate.$sha" ]]; then cp "$TMP/cigate.$sha" "$STATE/$sha.fgred"; else echo none > "$STATE/$sha.fgred"; fi
+      # Rule 53 (b): the ci-gate run id is stored as one whole line by rec_write (read back by rec_line).
+      cgid=""; [[ -s "$TMP/cigate.$sha" ]] && { cap cgid cat -- "$TMP/cigate.$sha" || cgid=""; }
+      rec_write "$STATE/$sha.fgred" "${cgid:-none}" || log "PR #$pr ${sha:0:7}: cannot record the ci-gate run id"
     fi
   elif [[ $ci -ne 0 ]]; then log "PR #$pr ${sha:0:7}: CI not green yet"; waiting=$((waiting + 1)); continue; fi
 
   # DEVOS-172: a head whose review could not run waits for its back-off. A value further ahead than the cap
   # (clock stepped back, or a bad file) never blocks it for longer than the cap.
-  retry_at="$(cat "$STATE/$sha.retry_at" 2>/dev/null || true)"
-  if [[ "$retry_at" =~ ^[0-9]{1,12}$ ]] && (( retry_at > tick_now && retry_at <= tick_now + REVIEW_RETRY_CAP )); then
+  # Rule 52: an absent record, or one that cannot be read whole, means no back-off (as a bad value always has: the
+  # head is never blocked by a record it cannot read; the paid retries stay bounded by <sha>.fails, read fail-closed).
+  retry_at=""
+  rec_exists "$STATE/$sha.retry_at" && { rec_line retry_at "$STATE/$sha.retry_at" || retry_at=""; }
+  if [[ "$retry_at" =~ ^(0|[1-9][0-9]{0,11})$ ]] && (( retry_at > tick_now && retry_at <= tick_now + REVIEW_RETRY_CAP )); then
     log "PR #$pr ${sha:0:7}: review could not run earlier; retry after $(date -u -d "@$retry_at" +%FT%TZ)"
     continue
   fi
   # DEVOS-116: green and unreviewed. Remember when this SHA was first seen green (kept across ticks), and
   # review the longest-waiting candidate after the loop, not the first one GitHub happens to list.
-  since="$(cat "$STATE/$sha.green" 2>/dev/null || true)"
+  # Rule 52: a green-since record that exists but cannot be read whole is replaced below (fail-safe: the head is
+  # still reviewed, only its queue position restarts), never read partly.
+  since=""
+  rec_exists "$STATE/$sha.green" && { rec_line since "$STATE/$sha.green" || since=""; }
   # A missing, malformed or future value (clock stepped back) is replaced by this tick's time.
-  if [[ ! "$since" =~ ^[0-9]{1,12}$ ]] || (( since > tick_now )); then
+  if [[ ! "$since" =~ ^(0|[1-9][0-9]{0,11})$ ]] || (( since > tick_now )); then
     since="$tick_now"
-    [[ $DRY -eq 1 ]] || echo "$since" > "$STATE/$sha.green"
+    # Pre-review 2 L1: a green-since time that cannot be recorded never stops the tick; the head stays a candidate.
+    [[ $DRY -eq 1 ]] || rec_write "$STATE/$sha.green" "$since" || log "PR #$pr ${sha:0:7}: cannot record its green-since time"
   fi
   cands+=("$since $pr $sha $contract")
 done
 
 review_one() {  # pr sha contract
   local pr="$1" sha="$2" contract="$3" round=1 label rc f
+  local fp
   for f in "$STATE"/*.pr; do
-    if [[ -f "$f" && "$(cat "$f")" == "$pr" ]]; then round=$((round + 1)); fi
+    rec_exists "$f" || continue   # pre-review M2: anything at the name (FIFO, dir, dangling link) goes to rec_pr
+    # Rule 32 (a1-1a pre-review 3): an unreadable round file never undercounts the round (a reused label); the PR is
+    # skipped this tick and tried again on the next one. Rule 53 (a), PR339-r5-2: read by rec_pr, as the drain reads
+    # it, so a malformed record is unreadable in both places.
+    fp=""; rec_pr fp "$f" || { log "PR #$pr: cannot read ${f##*/}; no review this tick"; return 0; }
+    [[ "$fp" == "$pr" ]] && round=$((round + 1))
   done
   label="PR${pr}-r${round}"
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD review as $label against $contract"; return 0; fi
 
-  log "PR #$pr ${sha:0:7}: reviewing as $label against $contract"
-  set_status "$sha" pending "Codex review $label running" || true
-  local started=$SECONDS elapsed
-  set +e
-  "$RUNNER" main "$sha" "$contract" "$label" > "$TMP/run.log" 2>&1 8>&-; rc=$?
-  set -e
-  elapsed=$(( SECONDS - started ))
-  redact < "$TMP/run.log" > "$TMP/run.safe"
-  if grep -q "another review is running" "$TMP/run.safe"; then
-    log "PR #$pr: runner busy (manual review in progress); retry next tick"
-    set_status "$sha" pending "Codex review queued (runner busy)" || true
-    return 0
+  # Rule 53 (b), B2a3 pre-review M1: a whole failed-attempt count already at the maximum means the final attempt ran
+  # and only its report could not be stored (a record write failed). The runner is never run again for this head
+  # (fail closed: no paid re-run on every tick); the final report is stored and published without a new run.
+  local ok=0 fails=0 wait started=$SECONDS elapsed prior="" final_only=0
+  # Codex PR346-r1-1: a final failure below the maximum (a slow run, Codex may have run) leaves the <sha>.final
+  # marker, written before anything else is recorded, so it is never run again either.
+  local fin=0
+  rec_exists "$STATE/$sha.final" && fin=1
+  if rec_exists "$STATE/$sha.fails" && rec_line prior "$STATE/$sha.fails" && [[ "$prior" =~ ^[1-9][0-9]{0,2}$ ]] && (( prior >= REVIEW_RETRY_MAX )); then
+    fin=1
+  elif (( fin )); then
+    # The count is only reported; an absent or unreadable one is reported as the maximum, never re-run.
+    [[ "$prior" =~ ^[1-9][0-9]{0,2}$ ]] || prior=$REVIEW_RETRY_MAX
   fi
-  local ok=0 fails=0 wait
-  [[ $rc -eq 0 || $rc -eq 2 ]] && [[ -s "$VDIR/$sha.json" ]] && ok=1
-  if (( ! ok )); then
-    fails="$(cat "$STATE/$sha.fails" 2>/dev/null || true)"; [[ "$fails" =~ ^[0-9]{1,3}$ ]] || fails=0
+  if (( fin )); then
+    final_only=1
+    local stored=""   # the label the final attempt ran under, when its record is whole (round counting saw its .pr)
+    # Pre-review 2 L1: without a whole label record, the round just counted includes this SHA's own .pr; the final
+    # attempt ran one round lower.
+    if rec_exists "$STATE/$sha.label" && rec_line stored "$STATE/$sha.label"; then label="$stored"
+    elif rec_pr stored "$STATE/$sha.pr" && [[ "$stored" == "$pr" ]] && (( round > 1 )); then round=$((round - 1)); label="PR${pr}-r${round}"; fi
+    log "PR #$pr ${sha:0:7}: the final attempt already ran ($prior of $REVIEW_RETRY_MAX); storing its report, no new run"
+    rc="n/a"; printf 'The final attempt ran on an earlier tick; its report could not be stored then.\n' > "$TMP/run.safe" || true
+  else
+    log "PR #$pr ${sha:0:7}: reviewing as $label against $contract"
+    set_status "$sha" pending "Codex review $label running" || true
+    set +e
+    "$RUNNER" main "$sha" "$contract" "$label" > "$TMP/run.log" 2>&1 8>&-; rc=$?
+    set -e
+    redact < "$TMP/run.log" > "$TMP/run.safe"
+    if grep -q "another review is running" "$TMP/run.safe"; then
+      log "PR #$pr: runner busy (manual review in progress); retry next tick"
+      set_status "$sha" pending "Codex review queued (runner busy)" || true
+      return 0
+    fi
+  fi
+  elapsed=$(( SECONDS - started ))
+  [[ "$rc" == 0 || "$rc" == 2 ]] && [[ -s "$VDIR/$sha.json" ]] && ok=1
+  if (( final_only )); then
+    fails=$prior; (( fails <= REVIEW_RETRY_MAX )) || fails=$REVIEW_RETRY_MAX
+  elif (( ! ok )); then
+    # Rule 52: an absent count is 0. A count that exists but cannot be read whole, or is malformed, is taken as the
+    # last attempt (fail closed: no further paid retries), never as 0.
+    fails=0
+    if rec_exists "$STATE/$sha.fails" && { ! rec_line fails "$STATE/$sha.fails" || [[ ! "$fails" =~ ^(0|[1-9][0-9]{0,2})$ ]]; }; then
+      log "PR #$pr ${sha:0:7}: cannot read its failed-attempt count; this attempt is final"
+      fails=$(( REVIEW_RETRY_MAX - 1 ))
+    fi
     fails=$((fails + 1))
     if (( fails < REVIEW_RETRY_MAX && elapsed < REVIEW_RETRY_FAST )); then
       # DEVOS-172: not final yet. No comment, no .pr/.label (the round number is kept for the retry).
       wait=$(( REVIEW_RETRY_BASE << (fails - 1) )); (( wait <= REVIEW_RETRY_CAP )) || wait=$REVIEW_RETRY_CAP
-      echo "$fails" > "$STATE/$sha.fails"
-      echo "$(( $(date +%s) + wait ))" > "$STATE/$sha.retry_at"
+      rec_write "$STATE/$sha.fails" "$fails" || log "PR #$pr ${sha:0:7}: cannot record the failed-attempt count"
+      rec_write "$STATE/$sha.retry_at" "$(( $(date +%s) + wait ))" || log "PR #$pr ${sha:0:7}: cannot record the retry time"
       # Codex PR94-r2: a new pending retry needs its own close if the SHA is superseded again later.
       rm -f "$STATE/$sha.retry-closed"
       set_status "$sha" pending "Codex review $label could not run (attempt $fails of $REVIEW_RETRY_MAX); retry in $((wait / 60)) min" || true
@@ -632,24 +935,41 @@ review_one() {  # pr sha contract
       return 0
     fi
     (( elapsed < REVIEW_RETRY_FAST )) || log "PR #$pr ${sha:0:7}: runner failed after ${elapsed}s (Codex may have run): final, not retried"
-    echo "$fails" > "$STATE/$sha.fails"
+    # Codex PR346-r1-1: the final attempt is marked before any other record, so a tick that stops before its report
+    # is stored never runs the runner again for this head (final_only recovers the report instead).
+    # Codex PR346-r3-1: the marker holds the PR number, so the drain finds a final attempt even when its .pr record
+    # was never written (one record carries both facts; no ordering gap between them).
+    rec_write "$STATE/$sha.final" "$pr" || log "PR #$pr ${sha:0:7}: cannot mark the final attempt"
+    # Pre-review L4: the final attempt is published even when its count cannot be recorded, so the head is never
+    # re-run on every tick (publication marks it done).
+    rec_write "$STATE/$sha.fails" "$fails" || log "PR #$pr ${sha:0:7}: cannot record the failed-attempt count; publishing the final report"
     (( fails <= REVIEW_RETRY_MAX )) || fails=$REVIEW_RETRY_MAX  # report never reads "2 of 1" after a lowered max
   fi
   tried[$sha]=1
-  echo "$pr" > "$STATE/$sha.pr"
-  echo "$label" > "$STATE/$sha.label"
+  # Pre-review M1: a record that cannot be written is logged and the pair is still stored and published.
+  rec_write "$STATE/$sha.pr" "$pr" || log "PR #$pr ${sha:0:7}: cannot record its PR number"
+  rec_write "$STATE/$sha.label" "$label" || log "PR #$pr ${sha:0:7}: cannot record its review label"
   if (( ok )); then
-    verdict_msg "$sha" "$label" "$contract"
+    verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: verdict stored; publication retried next tick"; return 0; }
     log "PR #$pr ${sha:0:7}: $(jq -r .verdict "$VDIR/$sha.json")"
   else
-    {
+    # Rule 53 (c), PR339-r5-3: the report is built in the tick dir and installed with its status by rec_pair.
+    local mt="$TMP/cnr.$sha"
+    # Codex PR346-r1-2 (rule 34): every write of the report is checked, chained, and a report that could not be built
+    # whole is never stored or published. The final attempt is already recorded (.final, .fails), so the next tick
+    # takes the final_only path and builds the report again without a new run.
+    if ! {
       # Codex PR52-r2: the commit line makes a runner-failure report recognisable on a retry too (DEVOS-106).
-      printf '### Codex review %s — could not run (exit %s)\n\n- **Commit:** `%s`\n- **Attempts:** %s of %s\n\nNo verdict was stored. Last lines of the runner log:\n\n```\n' "$label" "$rc" "$sha" "$fails" "$REVIEW_RETRY_MAX"
-      tail -n 15 "$TMP/run.safe"
-      printf '```\nIt will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n'
-    } > "$STATE/$sha.msg"
-    echo "error Codex review could not run ($label)" > "$STATE/$sha.state"
+      printf '### Codex review %s — could not run (exit %s)\n\n- **Commit:** `%s`\n- **Attempts:** %s of %s\n\nNo verdict was stored. Last lines of the runner log:\n\n```\n' "$label" "$rc" "$sha" "$fails" "$REVIEW_RETRY_MAX" \
+        && tail -n 15 -- "$TMP/run.safe" \
+        && printf '```\nIt will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n'
+    } > "$mt"; then
+      log "PR #$pr ${sha:0:7}: cannot build the could-not-run report; built again next tick (no new run)"
+      return 0
+    fi
     log "PR #$pr ${sha:0:7}: runner failed (exit $rc)"
+    rec_pair "$sha" "error Codex review could not run ($label)" "$mt" \
+      || { log "PR #$pr ${sha:0:7}: cannot store the could-not-run report; finished next tick"; return 0; }
   fi
   if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
 }
@@ -667,14 +987,27 @@ fi
 
 # Drain: a SHA reviewed earlier whose comment or status never posted is published even if its PR has since
 # moved to a newer head or closed. The PR number comes from <sha>.pr, recorded when the review ran.
-for m in "$STATE"/*.msg; do
-  [[ -e "$m" ]] || continue
-  sha="$(basename "$m" .msg)"
+# Rule 36, listing half (Codex PR338-r1-1): the drain lists every <sha>.pr, not only <sha>.msg, so a stored verdict
+# whose message could not be built (verdict_msg failed) is still reached after its PR moved on or closed: the message
+# is rebuilt here from the stored verdict, as the head loop does. (B2b adds the recorded contract; until then the
+# rebuilt message names the contract as "unknown", as the head loop's manual-run path does.)
+# Codex PR346-r3-1: a final attempt is also listed by its <sha>.final record, which holds its PR number, so one whose
+# .pr record was never written is still drained; the .pr record is preferred when it exists.
+declare -A drained=()
+for f in "$STATE"/*.pr "$STATE"/*.final; do
+  rec_exists "$f" || continue
+  sha="$(basename "$f")"; sha="${sha%.*}"
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
+  [[ -n "${drained[$sha]:-}" ]] && continue
+  drained[$sha]=1
+  rec_exists "$STATE/$sha.pr" && f="$STATE/$sha.pr"
   [[ -n "${tried[$sha]:-}" ]] && continue
   published "$sha" && continue
-  pr="$(cat "$STATE/$sha.pr" 2>/dev/null || true)"
-  [[ "$pr" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: pending publication has no PR number; skipped"; continue; }
+  # Codex PR346-r2-1: a final attempt whose report was never stored (<sha>.final) is drained too.
+  msg_ok "$sha" || [[ -s "$VDIR/$sha.json" ]] || rec_exists "$STATE/$sha.state" || rec_exists "$STATE/$sha.final" || continue
+  pr=""; rec_pr pr "$f" || { log "${sha:0:7}: cannot read its PR number; retry next tick"; continue; }
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
+  finish_pair "$pr" "$sha" unknown || continue
   if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed (no longer the PR head)"; fi
 done
 
@@ -685,10 +1018,14 @@ for f in "$STATE"/*.retry_at; do
   [[ -e "$f" ]] || continue
   sha="$(basename "$f" .retry_at)"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
-  [[ -n "${heads[$sha]:-}" || -s "$STATE/$sha.msg" || -e "$STATE/$sha.retry-closed" ]] && continue
+  [[ -n "${heads[$sha]:-}" || -e "$STATE/$sha.retry-closed" ]] && continue
+  msg_ok "$sha" && continue
+  # Codex PR346-r2-1, r3-1: a final attempt (its .final record holds the PR) is published by the drain with its own
+  # report; never closed here.
+  rec_exists "$STATE/$sha.final" && continue
   if [[ $DRY -eq 1 ]]; then log "${sha:0:7}: WOULD close the pending retry (no longer a PR head)"; continue; fi
   if set_status "$sha" error "Codex review could not run; not retried: no longer a PR head"; then
-    : > "$STATE/$sha.retry-closed"; log "${sha:0:7}: pending retry closed (no longer a PR head)"
+    rec_mark "$STATE/$sha.retry-closed" || log "${sha:0:7}: cannot mark the closed retry"; log "${sha:0:7}: pending retry closed (no longer a PR head)"
   else log "${sha:0:7}: could not close the pending retry; will try again"; fi
 done
 
@@ -720,7 +1057,7 @@ hb_gh_now() {  # -> HB_NOW = epoch seconds from the Date header of GitHub's last
   HB_NOW="$(date -u -d "$d" +%s 2>/dev/null)" && [[ "$HB_NOW" =~ ^[1-9][0-9]{8,10}$ ]] || return 1
   # Codex PR320-r2-1: a parsed time counts only when it formats back to exactly the text read (a wrong weekday, a
   # 31 Feb or a 24:00 parses, but does not round-trip). The same rule is applied to created_at in hb_newest.
-  [[ "$(LC_ALL=C date -u -d "@$HB_NOW" '+%a, %d %b %Y %H:%M:%S GMT')" == "$d" ]]
+  local back; LC_ALL=C cap back date -u -d "@$HB_NOW" '+%a, %d %b %Y %H:%M:%S GMT' && [[ "$back" == "$d" ]]   # rule 32
 }
 hb_newest() {  # -> HB_LAST = created_at (epoch) of main's newest codex-review-watch status, or "none"; HB_NOW; 3 = failed read
   local got=""
@@ -751,7 +1088,7 @@ hb_newest() {  # -> HB_LAST = created_at (epoch) of main's newest codex-review-w
   if [[ "$got" == none ]]; then HB_LAST=none; return 0; fi
   [[ "$got" =~ $HB_ISO_RE ]] || return 3
   HB_LAST="$(date -u -d "$got" +%s 2>/dev/null)" && [[ "$HB_LAST" =~ ^[1-9][0-9]{8,10}$ ]] || return 3
-  [[ "$(date -u -d "@$HB_LAST" +%Y-%m-%dT%H:%M:%SZ)" == "$got" ]] || return 3   # PR320-r2-1: it must round-trip
+  local back; cap back date -u -d "@$HB_LAST" +%Y-%m-%dT%H:%M:%SZ && [[ "$back" == "$got" ]] || return 3   # PR320-r2-1: it must round-trip; rule 32
 }
 heartbeat() {
   local every="${HEARTBEAT_SECONDS:-3600}" d prc=0
@@ -763,10 +1100,16 @@ heartbeat() {
   if [[ "$HB_LAST" != none ]] && (( HB_NOW - HB_LAST < every )); then return 0; fi
   # Codex PR321-r2-1: the published time is GitHub's (HB_NOW, from the same read), never the local clock, so a
   # stepped local clock cannot make a fresh heartbeat claim to be old or from the future.
-  d="alive at $(date -u -d "@$HB_NOW" +%FT%TZ), $count open PRs, $waiting waiting for green CI"
+  # Rule 33 (Codex PR324-r2-2): the time is taken by cap, never embedded in a larger string, so a date that prints a
+  # good-looking time and then fails posts nothing.
+  local ts; cap ts date -u -d "@$HB_NOW" +%FT%TZ && [[ "$ts" =~ $HB_ISO_RE ]] || { log "heartbeat: cannot format GitHub's time; not posting"; return 1; }
+  d="alive at $ts, $count open PRs, $waiting waiting for green CI"
   (( unreadable == 0 )) || d="$d, $unreadable CI unreadable (token)"
   [[ "$d" =~ $HB_DESC_RE ]] || { log "heartbeat: description has an unexpected shape; not posting"; return 1; }
-  jq -n --arg d "$d" '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json"
+  # Codex PR338-r1-3 (rule 34): the body write is checked before the POST (heartbeat runs under "|| true", so errexit
+  # would not stop a failed jq here), so an empty or partial body is never posted.
+  jq -n --arg d "$d" '{state: "success", context: "codex-review-watch", description: $d}' > "$TMP/heartbeat.json" \
+    || { log "heartbeat: cannot write the request body; not posting"; return 1; }
   # Rule 23's bound: the POST's time limit is at most 60 s, so no POST of ours is still open when the next tick reads.
   local GH_TIMEOUT=$(( GH_TIMEOUT < 60 ? GH_TIMEOUT : 60 ))
   gh_api POST "/repos/$REPO/statuses/$HB_MAIN" "$TMP/heartbeat.json" >/dev/null || prc=$?
