@@ -59,6 +59,24 @@ test("AT6: a log with a secret pattern bypasses the reader; the full log is used
   assert.equal(redactLog(`before\n${pem}after`), "before\n[redacted]\nafter");
   assert.equal(redactLog(`a\n-----BEGIN ${pk}-----\nMIIEow\nrest of log`), "a\n[redacted]");
   assert.equal(redactLog(`${pem}${pem}x`), "[redacted]\n[redacted]\nx");
+  // Codex PR354-r1: an END line of another type inside a block does not end it; only the END of its own type does.
+  const ecBody = "MHcCAQEEIBodyOfTheEcKeyNotReal";
+  const mixed = `-----BEGIN EC ${pk}-----\nMHcC\n-----END RSA ${pk}-----\n${ecBody}\n-----END EC ${pk}-----\nafter`;
+  assert.equal(redactLog(mixed), "[redacted]\nafter");
+  assert.equal(redactLog(`-----BEGIN EC ${pk}-----\nMHcC\n-----END RSA ${pk}-----\n${ecBody}\nrest`), "[redacted]");
+  assert.equal(redactLog(`-----BEGIN ${pk}-----\nMIIE\n-----END RSA ${pk}-----\n${ecBody}`), "[redacted]", "an untyped BEGIN is not ended by a typed END");
+  // Pre-review: interleaved output opening a second block before the first ends; the cut runs until both are closed.
+  const inner = `-----BEGIN RSA ${pk}-----\n-----BEGIN EC ${pk}-----\nRSABODY1\nECBODY1\n-----END RSA ${pk}-----\nECBODY2SECRET\n-----END EC ${pk}-----\nafter`;
+  assert.equal(redactLog(inner), "[redacted]\nafter");
+  const workers = `[w1] -----BEGIN RSA ${pk}-----\n[w2] -----BEGIN RSA ${pk}-----\n[w1] AAAA\n[w2] BBBB\n[w1] -----END RSA ${pk}-----\n[w2] BBBBSECRET\n[w2] -----END RSA ${pk}-----\n[w1] done`;
+  assert.equal(redactLog(workers), "[w1] [redacted]\n[w1] done");
+  // Pre-review r3: an END line glued to the next BEGIN line (two PEM files joined with no newline) cuts both blocks.
+  assert.equal(redactLog(`-----BEGIN RSA ${pk}-----\nA\n-----END RSA ${pk}----------BEGIN EC ${pk}-----\nSECRET9\n-----END EC ${pk}-----\nafter`), "[redacted][redacted]\nafter");
+  assert.equal(redactLog(`-----BEGIN ${pk}-----\nA\n-----END ${pk}-----x-----BEGIN ${pk}-----\nSECRET11\n-----END ${pk}----- after`), "[redacted][redacted] after");
+  // Pre-review r4 (low): a look-alike `-----BEGIN` glued in a value after an END line does not split the value.
+  const lookAlike = redactLog(`-----BEGIN ${pk}-----\nX\n-----END ${pk}-----sk------BEGINabcdefghijklmn tail`);
+  assert.equal(lookAlike, "[redacted] tail");
+  assert.equal(redactLog(`x -----END RSA ${pk}----- y`), `x -----END RSA ${pk}----- y`, "a lone END line is not a block");
   // Planted values are gone wherever they sit.
   const values = [key, `ghp_${"b".repeat(36)}`, `lin_api_${"c".repeat(20)}`, `AKIA${"D".repeat(16)}`, `github_pat_${"e".repeat(25)}`, "sk-x.y"];
   for (const v of values) for (const ctx of [`${v}`, `a=${v}`, `"${v}",`, `(${v})`, `key: ${v}`]) {
