@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "DevOS Tester core (M3.3-a): test plan from the selection (a1); evidence and the module block rule follow in a2.",
+  "description": "DevOS Tester core (M3.3-a): test plan from the selection (a1), the log reader (b); evidence and the module block rule are a2.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
