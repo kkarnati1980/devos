@@ -31,7 +31,8 @@ export function entryKey(entry: PlanEntry): string {
   // string length-prefixed and each list count-prefixed (so no two entries share a stream), and never joined into one
   // string. A key is always 64 hex characters, however long the requirement ids an entry may legally hold (decision 2a).
   const h = createHash("sha256");
-  const str = (v: string): void => { h.update(`s${v.length}:`); h.update(v, "utf8"); };
+  // Pre-review: hashed as UTF-16LE, the units `length` counts, so a lone surrogate is never folded into U+FFFD.
+  const str = (v: string): void => { h.update(`s${v.length}:`); h.update(Buffer.from(v, "utf16le")); };
   const list = (vs: readonly string[]): void => { h.update(`l${vs.length}:`); for (const v of vs) str(v); };
   h.update("m3.3-entry-v2|");
   str(entry.id);
@@ -54,6 +55,9 @@ const MAX_HEAD_ROWS = 10_000;
 const MAX_ARRAY_LENGTH = 2 ** 32 - 1;
 /** Longer than any head (40 hex) or plan test id (decision 2), with room for surrounding blanks. */
 const MAX_NAME = 256;
+/** Blanks scanned around long names per call (Codex PR351-r2): 64 MiB, far beyond any evidence a plan produces. */
+const MAX_PAD_SCAN = 64 * 2 ** 20;
+const WS = /\s/;
 
 /**
  * Design note "One read per input value" (M3.3-a1, Codex PR289-r1–r3), here too: a caller's array is copied once by
@@ -228,20 +232,21 @@ function headRows(head: string, evidence: unknown, visit: (r: HeadRow) => void):
   // (it might be a head or test id padded with blanks), so its row is refused as malformed (`bad_input`), never dropped:
   // dropping could hide a failing row, and copying it per row could exhaust memory.
   // Codex PR351-r2: a name is trimmed and lower-cased as before, so a padded older commit is still another commit
-  // (dropped) and a padded failing test id still names its test (it blocks). A name longer than MAX_NAME is trimmed once
-  // per distinct value (memoised by value; V8 caches a string's hash, so a shared huge name costs one scan in all), and
-  // only a trimmed result within MAX_NAME is kept; a longer one names nothing (""). Nothing kept grows with the rows.
-  const memo = new Map<string, string>();
+  // (dropped) and a padded failing test id still names its test (it blocks). A name longer than MAX_NAME is trimmed by
+  // scanning its blanks from both ends (no copy, no memo), and names nothing unless its core is MAX_NAME characters or
+  // fewer. The blanks scanned in long names count against MAX_PAD_SCAN per call; past it the list is refused as
+  // malformed (`bad_input`), so a call's work stays linear in a bounded amount of text whatever the rows share.
+  let padScanned = 0;
   const low = (v: unknown) => {
     if (typeof v !== "string") return null;
     if (v.length <= MAX_NAME) return v.trim().toLowerCase();
-    let r = memo.get(v);
-    if (r === undefined) {
-      const t = v.trim();
-      r = t.length <= MAX_NAME ? t.toLowerCase() : "";
-      memo.set(v, r);
-    }
-    return r;
+    let i = 0;
+    let j = v.length;
+    while (i < j && WS.test(v[i] as string)) i += 1;
+    while (j > i && WS.test(v[j - 1] as string)) j -= 1;
+    padScanned += i + (v.length - j);
+    if (padScanned > MAX_PAD_SCAN) bad("evidence rows pad their names with more blanks than any evidence needs");
+    return j - i <= MAX_NAME ? v.slice(i, j).toLowerCase() : "";
   };
   for (let i = 0; i < len; i++) {
     let e: unknown;

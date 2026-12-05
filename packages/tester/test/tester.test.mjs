@@ -249,6 +249,17 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   assert.deepEqual(moduleStatus(H, { entries: [a], dropped: [] }, [good, { ...failA, commitSha: OLD + pad }]), { status: "green" }, "a padded older commit is another commit");
   assert.equal(moduleStatus(H, { entries: [a], dropped: [] }, [good, { ...failA, testId: "AT1" + pad }]).status, "blocked", "a padded failing test id blocks");
   assert.equal(moduleStatus(H, { entries: [a], dropped: [] }, [good, { ...failA, commitSha: H + pad }]).status, "blocked", "a padded head blocks");
+  // Pre-review: a lone surrogate and U+FFFD are different arguments, so a run of one is never evidence for the other.
+  const sur = testPlan({ contractTests: [t("AT1", "F1", { command: ["node", "\uFFFD"] })], selected: [] });
+  const surRun = evidenceFor(H, { ...sur.entries[0], command: ["node", "\uD800"] }, { exitCode: 0, timedOut: false });
+  assert.deepEqual(moduleStatus(H, sur, [surRun]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT1"] });
+  // Pre-review: distinct long padded names cost one scan each; blanks past the per-call budget refuse the list.
+  const distinct = Array.from({ length: 4_000 }, (_, i) => ({ ...failA, commitSha: OLD + String(i).padStart(20_000, " ") }));
+  const t1 = process.hrtime.bigint();
+  assert.deepEqual(moduleStatus(H, { entries: [a], dropped: [] }, [good, ...distinct]), { status: "green" });
+  assert.ok(Number(process.hrtime.bigint() - t1) / 1e6 < 5_000, "distinct long names are scanned once each");
+  const blank = " ".repeat(1_000_000);
+  assert.equal(code(() => moduleStatus(H, { entries: [a], dropped: [] }, [good, ...Array.from({ length: 100 }, () => ({ ...failA, commitSha: blank }))])), "bad_input");
   // Codex PR351-r2, design note "A key never grows with its entry": an entry with long requirement ids (decision 2a
   // sets no length) is keyed by a 64-hex stream hash, never one joined string, and judged as usual.
   const longReqs = Array.from({ length: 20 }, (_, i) => `REQ${i}-${"X".repeat(1_000_000)}`);
