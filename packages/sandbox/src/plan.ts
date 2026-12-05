@@ -16,7 +16,9 @@ export const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 /** Decision 6: the only env names a sandbox may carry. */
 export const SANDBOX_ENV = Object.freeze(["HOME", "PATH", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ANTHROPIC_BASE_URL", "DEVOS_RUN_ID"] as const);
 /** Codex PR279-r3: the only env names the proxy carries, all set by the plan's `-e`. */
-export const PROXY_ENV = Object.freeze(["DEVOS_RUN_ID", "DEVOS_PROXY_TOKEN", "DEVOS_EGRESS_HOSTS"] as const);
+/** Pre-review (5 Dec): PATH is set on the proxy too, so a base image's own `ENV PATH` passes the preflight. */
+export const PROXY_ENV = Object.freeze(["DEVOS_RUN_ID", "DEVOS_PROXY_TOKEN", "DEVOS_EGRESS_HOSTS", "PATH"] as const);
+const FIXED_PATH = "/usr/local/bin:/usr/bin:/bin";
 /** The proxy's resource limits (small and fixed: it only relays). */
 const PROXY_LIMITS = { memoryMb: 256, cpus: "0.5", pids: 128 };
 
@@ -95,7 +97,7 @@ export function checkImageConfig(output: string, container: "proxy" | "sandbox")
 }
 
 /**
- * One read per input value at the argv boundary (the M3.3 design note of the same name): the request and the catalogue
+ * One read per input value at the argv boundary (this contract's design note "one read per input value at the argv boundary"): the request and the catalogue
  * are copied once into plain data (own data properties and indexed array elements only; an accessor, a hole, a
  * non-plain object, a cycle or over-deep nesting is refused), and only the copy is validated and used. So no getter or
  * proxy can answer one value to `parseRequest`/`readCatalogue` and another to a `--mount` string or a name.
@@ -161,7 +163,7 @@ export function sandboxEnv(runId: string, token: string): Record<(typeof SANDBOX
   const proxy = `http://run:${token}@${PROXY_ALIAS}:${PROXY_PORT}`;
   return {
     HOME: "/tmp",
-    PATH: "/usr/local/bin:/usr/bin:/bin",
+    PATH: FIXED_PATH,
     TMPDIR: "/tmp",
     HTTPS_PROXY: proxy,
     HTTP_PROXY: proxy,
@@ -188,7 +190,7 @@ export function sandboxPlan(req: StartRequest, cat: Catalogue, token: string): S
     [
       "create", "--name", names.proxy, ...labels(id), "--network", names.network, "--network-alias", PROXY_ALIAS,
       ...hardening(PROXY_LIMITS.memoryMb, PROXY_LIMITS.cpus, PROXY_LIMITS.pids),
-      "-e", `DEVOS_RUN_ID=${id}`, "-e", `DEVOS_PROXY_TOKEN=${token}`, "-e", `DEVOS_EGRESS_HOSTS=${cat.hosts[req.role].join(",")}`,
+      "-e", `DEVOS_RUN_ID=${id}`, "-e", `DEVOS_PROXY_TOKEN=${token}`, "-e", `DEVOS_EGRESS_HOSTS=${cat.hosts[req.role].join(",")}`, "-e", `PATH=${FIXED_PATH}`,
       "--mount", `type=bind,source=${KEY_RUN_ROOT}/${id}/model-key,target=/run/devos/model-key,readonly`,
       cat.proxyImage,
     ],

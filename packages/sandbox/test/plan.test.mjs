@@ -62,6 +62,9 @@ test("AT2: the sandbox carries every hardening flag and the requested limits, an
   const t = sandboxPlan(parseRequest({ ...START, role: "architect" }), cat, TOKEN);
   assert.equal(t.steps[4].at(-1), CAT.images.architect);
   assert.ok(t.steps[1].includes("DEVOS_EGRESS_HOSTS="), "the architect has no extra host");
+  // Every name the plan sets on the proxy is exactly PROXY_ENV (so the preflight's proxy allow-list matches the argv).
+  const proxyEnv = t.steps[1].filter((x, i) => t.steps[1][i - 1] === "-e").map((e) => e.split("=")[0]);
+  assert.deepEqual(proxyEnv, [...PROXY_ENV]);
 });
 
 test("AT2 (Codex PR279-r2): both images are inspected first, and an image with extra env or a volume is refused", () => {
@@ -80,10 +83,12 @@ test("AT2 (Codex PR279-r2): both images are inspected first, and an image with e
   ];
   for (const c of ok) assert.equal(code(() => checkImageConfig(JSON.stringify(c), "sandbox")), "ok", JSON.stringify(c));
   // The proxy may not inherit the sandbox's names (the plan does not set them there), e.g. a route out.
-  for (const e of ["HTTPS_PROXY=http://elsewhere:1", "HTTP_PROXY=http://x:1", "NO_PROXY=*", "ANTHROPIC_BASE_URL=http://x", "PATH=/bin"]) {
+  for (const e of ["HTTPS_PROXY=http://elsewhere:1", "HTTP_PROXY=http://x:1", "NO_PROXY=*", "ANTHROPIC_BASE_URL=http://x"]) {
     assert.equal(code(() => checkImageConfig(JSON.stringify({ Env: [e] }), "proxy")), "bad_image", e);
   }
   assert.equal(code(() => checkImageConfig(JSON.stringify({ Env: ["DEVOS_EGRESS_HOSTS=evil.example", "NODE_VERSION=22.1.0"] }), "proxy")), "ok", "a name the plan sets on the proxy");
+  // Pre-review (5 Dec): the plan sets PATH on the proxy with -e, so a base image's own PATH is allowed there.
+  assert.equal(code(() => checkImageConfig(JSON.stringify({ Env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "NODE_VERSION=22.11.0"] }), "proxy")), "ok", "a base image PATH on the proxy");
   assert.equal(code(() => checkImageConfig(JSON.stringify({ Env: ["DEVOS_PROXY_TOKEN=x"] }), "sandbox")), "bad_image", "a proxy name on the sandbox");
   assert.equal(code(() => checkImageConfig("{}", "other")), "bad_image");
   const refused = [
