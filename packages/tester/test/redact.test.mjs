@@ -40,11 +40,11 @@ test("AT6: a log with a secret pattern bypasses the reader; the full log is used
   for (const ok of ["not ok 7 - risk-assessment passes", "DISK-USAGE-REPORT ok", "ok 3 - task-list renders", "desk-top", "ok 4 - token refresh works", "ok 5 - password:", "ok 6 - password:\n"]) {
     assert.equal(redactLog(ok), ok, ok);
   }
-  // Over-redaction is the safe direction: after a keyword-like name and its separator, the rest of the line goes
-  // (design note "One rule for detection and redaction"), secret or not, and b1 detects it alike.
-  assert.equal(redactLog("tokenizer = new Tokenizer()\nnext"), "tokenizer = [redacted]\nnext");
+  // Over-redaction is the safe direction: after a keyword-like name and its separator, the rest of the log goes
+  // (design note "A keyword value ends what the model reads"), secret or not, and b1 detects it alike.
+  assert.equal(redactLog("ok 1\ntokenizer = new Tokenizer()\nnext"), "ok 1\ntokenizer = [redacted]");
   // #347 r3: overlapping shapes (one shape's match inside another's) leave nothing behind.
-  assert.equal(redactLog("a sk-api-key=test-key-not-real b\nc"), "a [redacted][redacted]\nc");
+  assert.equal(redactLog("a sk-api-key=test-key-not-real b\nc"), "a [redacted][redacted]");
   assert.equal(redactLog("token=test-key-not-real and sk-abc1"), "token=[redacted]");
   assert.equal(redactLog("sk-abc1 then token=test-key-not-real"), "[redacted] then token=[redacted]");
   // #347 r4: a keyword whose value is another keyword; values after separators split by whitespace.
@@ -157,20 +157,21 @@ test("AT6 (Codex PR354-r3, design note \"One rule for detection and redaction\")
   // r3 high: every word of a quoted value goes, whatever quote or keyword shape carries it, and the next line is kept.
   for (const leak of ['--password "correct horse battery staple" --verbose', "--password 'correct horse battery staple'", 'password = "correct horse battery staple"', '{"password": "correct horse battery staple", "user": "x"}', "PGPASSWORD='correct horse battery staple' psql", 'api key: "correct horse battery staple"']) {
     const out = redactLog(`${leak}\nok 2 - next line`);
-    for (const w of ["correct", "horse", "battery", "staple"]) assert.ok(!out.includes(w), `${leak} => ${out}`);
-    assert.ok(out.endsWith("\nok 2 - next line"), `${leak} => ${out}`);
+    for (const w of ["correct", "horse", "battery", "staple", "next line"]) assert.ok(!out.includes(w), `${leak} => ${out}`);
+    assert.ok(out.endsWith("[redacted]"), `${leak} => ${out}`);
     assert.equal(looksSecret(leak), true, leak);
   }
   // A quote left open runs over the following lines up to the line that closes it; with no close, to the end.
-  assert.equal(redactLog('password="correct horse\nbattery staple"\nok 3'), 'password="[redacted]\nok 3'.replace('"[redacted]', "[redacted]"));
+  assert.equal(redactLog('ok 1\npassword="correct horse\nbattery staple"\nok 3'), "ok 1\npassword=[redacted]");
   assert.equal(redactLog("--token 'abc\ndef\nghi"), "--token [redacted]");
   // r3 medium: a short value is detected by b1 exactly as b2 redacts it.
   for (const leak of ["password = 12345", "password=1", "token: x", "ok 5 - password: ****"]) {
     assert.equal(looksSecret(leak), true, leak);
     assert.notEqual(redactLog(leak), leak, leak);
   }
-  // Pre-review of the replacement: a value that continues below its line goes with it (a shell continuation, a backtick
-  // string, a quote opened before the keyword), and the next line is kept.
+  // Pre-review of the replacement and Codex PR358-r1: a value that continues below its line (a shell continuation, a
+  // backtick string, a quote opened before the keyword, an escaped quote, a second keyword with a block scalar on the
+  // same line) goes, with the rest of the log.
   for (const leak of ["password: |\n  hunter2-correct-horse\n\n  more-secret\nok 9", "  password: >-\n    hunter2-correct-horse\n  ok 9", "# password: |\n#   hunter2-correct-horse\n#\n#   more-secret\n# ok 9", "2026-12-05T10:00:00Z password: |\n2026-12-05T10:00:01Z   hunter2-correct-horse\nok 9", "app  | password: |\napp  |   hunter2-correct-horse\nok 9", "password: |  # db\n  hunter2-correct-horse\nok 9", "  db_password: |-\n    hunter2-correct-horse\n  ok 9"]) {
     assert.ok(redactLog(leak).endsWith(": [redacted]"), `${JSON.stringify(leak)} => ${JSON.stringify(redactLog(leak))}`);
   }
@@ -178,10 +179,10 @@ test("AT6 (Codex PR354-r3, design note \"One rule for detection and redaction\")
   for (const leak of ["Admin password: |\n  hunter2-correct-horse\nok 9", '"admin password": |\n  hunter2-correct-horse', "[9.5s] password: |\n[10.25s]   hunter2-correct-horse\n[11s] ok", "# password: |\n#   x\nok 2", "password: >-  # db\nhunter2-correct-horse"]) {
     assert.ok(redactLog(leak).endsWith("password: [redacted]") || redactLog(leak).endsWith('password": [redacted]'), `${JSON.stringify(leak)} => ${JSON.stringify(redactLog(leak))}`);
   }
-  for (const leak of ["mysql --password \\\n  hunter2-correct-horse\nok 9", "const password = `correct\nhunter2-correct-horse`;\nok 9", 'cmd = "mysql --password correct\nhunter2-correct-horse"\nok 9', "token=a \\ \r\nhunter2-correct-horse\nok 9"]) {
+  for (const leak of ["mysql --password \\\n  hunter2-correct-horse\nok 9", "const password = `correct\nhunter2-correct-horse`;\nok 9", 'cmd = "mysql --password correct\nhunter2-correct-horse"\nok 9', "token=a \\ \r\nhunter2-correct-horse\nok 9", 'password="a\\"b\nhunter2-correct-horse"\nok 9', "user=bob password: |\n  hunter2-correct-horse\nok 9", "x=1 token: abc password: |\n  hunter2-correct-horse"]) {
     const out = redactLog(leak);
     assert.ok(!out.includes("hunter2") && !out.includes("more-secret"), `${JSON.stringify(leak)} => ${JSON.stringify(out)}`);
-    assert.ok(out.endsWith("ok 9"), `${JSON.stringify(leak)} => ${JSON.stringify(out)}`);
+    assert.ok(out.endsWith("[redacted]"), `${JSON.stringify(leak)} => ${JSON.stringify(out)}`);
   }
   // One rule: over a corpus of logs with and without secrets, the log changes only when b1 detects a secret.
   const pk = ["PRIVATE", "KEY"].join(" ");
@@ -198,7 +199,7 @@ test("AT6 (Codex PR354-r3, design note \"One rule for detection and redaction\")
 test("AT6: quoted-span redaction stays linear (design note, #347 r5)", () => {
   const MiB = 1 << 20;
   const fill = (unit) => unit.repeat(Math.ceil(MiB / unit.length)).slice(0, MiB);
-  for (const d of [fill('password="a\n'), fill("token='\n"), fill('password=" "\n'), fill("password=x\n"), fill("--token \"a b\" c\n"), fill("\"'\n"), fill("password=" + " ".repeat(1000) + "\n"), 'password="\'\n' + '""\n'.repeat(MiB / 3), "password=`'\"\n" + '"`\n'.repeat(MiB / 3), "password: |\n" + "  x\n".repeat(MiB / 4), "token=\\\n".repeat(MiB / 8), fill("a password: |\n")]) {
+  for (const d of [fill('password="a\n'), fill("token='\n"), fill('password=" "\n'), fill("password=x\n"), fill("--token \"a b\" c\n"), fill("\"'\n"), fill("password=" + " ".repeat(1000) + "\n"), 'password="\'\n' + '""\n'.repeat(MiB / 3), "password=`'\"\n" + '"`\n'.repeat(MiB / 3), "password: |\n" + "  x\n".repeat(MiB / 4), "token=\\\n".repeat(MiB / 8), fill("a password: |\n"), "token: |  #" + " ".repeat(MiB) + "\rx\n"]) {
     const t0 = process.hrtime.bigint();
     redactLog(d);
     const ms = Number(process.hrtime.bigint() - t0) / 1e6;
