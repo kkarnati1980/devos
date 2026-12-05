@@ -60,7 +60,10 @@ test("AT5/AT6 detection: a log with a secret shape never gets a receipt and neve
     assert.equal(looksSecret(leak), true, leak);
     assert.equal(shouldRead(passLog + leak, true), false, leak);
   }
-  for (const ok of ["ok 4 - token refresh works", "ok 5 - password: ****", "tokenizer = new Tokenizer()"]) assert.equal(looksSecret(ok), false, ok);
+  assert.equal(looksSecret("ok 4 - token refresh works"), false);
+  // Design note "One rule for detection and redaction" (M3.3-b2, Codex PR354-r3): a keyword value of any length counts,
+  // as b2 redacts it, so a masked or code-like value is a secret too (over-detection is the safe direction).
+  for (const leak of ["ok 5 - password: ****", "tokenizer = new Tokenizer()", "password = 12345"]) assert.equal(looksSecret(leak), true, leak);
   // Kept from #347 r1–r4: M0.3's shape with dots and asterisks, short standalone values, overlapping keywords.
   for (const leak of [`key sk-ab.${"c".repeat(20)}`, "sk-a.b", "sk-ant-ab*cd", `sk-proj.${"Q".repeat(5)}*${"R".repeat(5)}`, "sk-abc123", "KEY=sk-x", "AUTH_sk-x9", "(sk-1)", "sk-api-key=test-key-not-real", "password=token= test-key-not-real"]) {
     assert.equal(looksSecret(leak), true, leak);

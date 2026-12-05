@@ -3,6 +3,20 @@
 // note "Linear redaction by token"); this file only detects.
 
 /**
+ * Design note "One rule for detection and redaction" (M3.3-b2, Codex PR354-r3): a keyword value is found by one of two
+ * sources, and detection (here) and redaction (`redact.ts`) both use exactly these. A keyword (`password`, `passwd`,
+ * `secret`, `token`, `api key` with `_`, `-`, a space or nothing) with up to 24 name characters and an optional closing
+ * quote is followed either by a separator (`:`, `=`, `%3D`, blanks around it allowed) or, for a `--` flag, by blanks;
+ * then any non-blank character starts the value. A value of any length counts (Codex PR354-r3: `password = 12345` was
+ * redacted but not detected), so `password: ****` and `tokenizer = new Tokenizer()` count too: over-detection is the
+ * safe direction. Each source has no open-ended repeat except blank runs that a match consumes once, so it is linear.
+ */
+export const KEYWORD_VALUE_SOURCES: readonly (readonly [string, string])[] = Object.freeze([
+  Object.freeze(["(?:password|passwd|secret|token|api[ _-]?key)[A-Za-z_-]{0,24}[\"']?\\s*(?:[:=]|%3D)\\s*(?=\\S)", "i"] as const),
+  Object.freeze(["--(?:password|passwd|secret|token|api[ _-]?key)[A-Za-z_-]{0,24}[\"']?\\s+(?=\\S)", "i"] as const),
+]);
+
+/**
  * Secret shapes (decision 7: the M0.3 redaction pattern `sk-…` of `scripts/review/review-commit.sh`, plus the shapes M1.6
  * refuses in notices, `apps/api/src/notify.ts`). A package cannot import from the API, so the list is kept here.
  * Case-sensitive with no word boundary (a boundary let `key%3Dsk-…` and `\nsk-…` through; a case-insensitive `sk-`
@@ -16,12 +30,10 @@
  * rather than `{16,}`; a short dotted `sk-` value as `sk-[...]{0,15}[.*]`, since a longer one already matches the
  * 16-character shape), so every shape alone runs in time linear in the log, whatever order `some` tries them in.
  * The keyword rule has no word boundary either (pre-review): `DB_PASSWORD=…`, `GITHUB_TOKEN=…`, a JSON
- * `"password":"…"` and an encoded `password%3D…` are secrets. Codex PR350-r1: the value is six non-whitespace
- * characters as M1.6 writes it (quotes included, so `password=abc"def` counts), and a flag value may be quoted.
- * Codex PR350-r2: a flag's value is the same six non-whitespace characters, with no character class special-cased (a
- * leading `-` included), so `--password -x…` counts; `--token --verbose` counting too is the safe direction. The
- * keyword rule's name may hold `-` as the flag rule's does (`--secret-key=…`, `client-secret-key: …`), and `api key`
- * may be spelt with a space (pre-review).
+ * `"password":"…"` and an encoded `password%3D…` are secrets. Codex PR350-r1/r2: a value may be quoted and may start
+ * with `-` (`--password -x…`; `--token --verbose` counting too is the safe direction). The keyword's name may hold `-`
+ * (`--secret-key=…`, `client-secret-key: …`), and `api key` may be spelt with a space (pre-review). M3.3-b2: the
+ * keyword rule is KEYWORD_VALUE_SOURCES (any value length), shared with redaction.
  */
 export const SECRET_SOURCES: readonly (readonly [string, string])[] = Object.freeze([
   Object.freeze(["sk-ant-[A-Za-z0-9_*.-]{8}", ""] as const),
@@ -33,10 +45,9 @@ export const SECRET_SOURCES: readonly (readonly [string, string])[] = Object.fre
   Object.freeze(["lin_api_[A-Za-z0-9]{16}", ""] as const),
   Object.freeze(["AKIA[0-9A-Z]{16}", ""] as const),
   Object.freeze(["-----BEGIN [A-Z ]*PRIVATE KEY-----", ""] as const),
-  // Pre-review r2: up to 24 name characters may follow the keyword (`AWS_SECRET_ACCESS_KEY=…`, `PASSWORD_HASH=…`;
-  // bounded, so the rule stays linear), and a CLI flag takes its value after a space (`--password <value>`).
-  Object.freeze(["(?:password|passwd|secret|token|api[ _-]?key)[A-Za-z_-]{0,24}[\"']?\\s*(?:[:=]|%3D)\\s*[\"']?\\S{6}", "i"] as const),
-  Object.freeze(["--(?:password|passwd|secret|token|api[ _-]?key)[A-Za-z_-]{0,24}\\s+[\"']?\\S{6}", "i"] as const),
+  // Design note "One rule for detection and redaction" (Codex PR354-r3): the keyword rule is KEYWORD_VALUE_SOURCES,
+  // the same two sources b2's redaction uses to find a value, so whatever is redacted is detected and the reverse.
+  ...KEYWORD_VALUE_SOURCES,
 ]);
 
 /**
