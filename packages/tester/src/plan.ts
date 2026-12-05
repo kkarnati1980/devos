@@ -2,6 +2,7 @@
 // argv command with a bounded timeout and a working directory inside the worktree.
 import { types } from "node:util";
 import { TesterError } from "./errors.js";
+import { readText } from "./text.js";
 
 export const FLOOR = Object.freeze(["F1", "F2", "F3"] as const);
 /** Build-standard module ids (S1): `SM-01`…`SM-18` and `SM-C1`…`SM-C3`. */
@@ -44,6 +45,12 @@ export interface ContractTest {
 }
 /** Codex PR359-r1 (M3.3-a2, design note "Data crosses as text"): a plan's JSON text is at most this many UTF-16 units; testPlan refuses a larger plan so moduleStatus always accepts testPlan's output. */
 export const MAX_PLAN_TEXT = 2 * 2 ** 20;
+/**
+ * Codex PR361-r1 (design note "Data crosses as text", extended to testPlan): the contract tests arrive as canonical JSON
+ * text of at most this many UTF-16 units, checked before the parse, so no caller object is ever enumerated. A larger
+ * contract is refused with `bad_plan`, as an oversized plan is; real contracts are a few KiB.
+ */
+export const MAX_CONTRACT_TEXT = MAX_PLAN_TEXT;
 export interface PlanEntry { id: string; module: string | null; requirementIds: string[]; command: string[]; cwd: string; timeoutSec: number }
 export interface Dropped { id: string; reason: string }
 export interface TestPlan { entries: PlanEntry[]; dropped: Dropped[] }
@@ -119,7 +126,8 @@ function snapshot(t: Record<string, unknown>, where: string): Record<string, unk
   if (types.isProxy(t)) throw new TesterError("bad_plan", `${where} is a proxy`);
   // Codex PR289-r1: no prototype, so an own `__proto__` key is just a key (and refused as unknown), never a prototype.
   const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-  // Pre-review (v5): a test has at most the six known keys, counted before any property is read or copied.
+  // Pre-review (v5): a test has at most the six known keys, counted before any property is read or copied. `t` is
+  // fresh data from JSON.parse of text within MAX_CONTRACT_TEXT (Codex PR361-r1), so this count is bounded by that text.
   if (Reflect.ownKeys(t).length > KEYS.size) throw new TesterError("bad_plan", `${where} has an unknown key`);
   for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(t))) {
     if (!("value" in d)) throw new TesterError("bad_plan", `${where} has an accessor property`);
@@ -167,8 +175,9 @@ export function validPlanEntry(e: PlanEntry): boolean {
   try {
     if (typeof e.id !== "string" || !TEST_RE.test(e.id)) return false;
     if (e.module !== null && (typeof e.module !== "string" || !(FLOOR_ID.test(e.module) || MODULE_RE.test(e.module)))) return false;
-    const reqs = e.requirementIds;
-    if (!Array.isArray(reqs) || reqs.length > MAX_REQS || !reqs.every(reqIdOk) || new Set(reqs).size !== reqs.length) return false;
+    // Codex PR361-r1 (low): copied by index, so a hole (which `every` would skip) is refused, as testPlan refuses it.
+    const reqs = copyArray(e.requirementIds, MAX_REQS);
+    if (reqs === null || !reqs.every(reqIdOk) || new Set(reqs).size !== reqs.length) return false;
     if (e.module === null && reqs.length === 0) return false;
     if (!validCommand(e.command) || !validCwd(e.cwd)) return false;
     return typeof e.timeoutSec === "number" && Number.isInteger(e.timeoutSec) && e.timeoutSec >= TIMEOUT.minSec && e.timeoutSec <= TIMEOUT.maxSec;
@@ -190,9 +199,10 @@ function snapshotInput(input: Record<string, unknown>): { contractTests: unknown
 
 /**
  * Decision 2: keep floor tests, the selected modules' tests and untagged functional tests; drop an unselected module's
- * test with `unselected:<id>`. Duplicate test ids (compared case-insensitively, pre-review) and a selection naming a module twice are refused. The input is copied, never mutated.
+ * test with `unselected:<id>`. `contractTests` is the contract's tests as canonical JSON text (`JSON.stringify` of the
+ * array), at most MAX_CONTRACT_TEXT units (Codex PR361-r1). Duplicate test ids (compared case-insensitively, pre-review) and a selection naming a module twice are refused. The input is copied, never mutated.
  */
-export function testPlan(input: { contractTests: unknown; selected: unknown }): TestPlan {
+export function testPlan(input: { contractTests: string; selected: unknown }): TestPlan {
   // Codex PR289-r4: every failure is a TesterError with a fixed code; a native error from reading an input (a revoked
   // proxy, say) is bad_input, never a different kind of exception.
   try {
@@ -207,7 +217,11 @@ function planOf(input: { contractTests: unknown; selected: unknown }): TestPlan 
   const inp = snapshotInput(input);
   const selected = copyArray(inp.selected, MAX_SELECTED);
   if (selected === null || !selected.every((s) => typeof s === "string" && MODULE_RE.test(s))) throw new TesterError("bad_input", "selection is not a list of module ids");
-  const contractTests = copyArray(inp.contractTests, MAX_TESTS);
+  // Codex PR361-r1: the contract tests are canonical JSON text within MAX_CONTRACT_TEXT; anything else (an object, an
+  // array, a Proxy, text over the bound or not canonical) is refused before any of it is read.
+  const parsed = readText(inp.contractTests, MAX_CONTRACT_TEXT);
+  if (parsed === undefined) throw new TesterError("bad_plan", "contract tests are not canonical JSON text within the bound");
+  const contractTests = copyArray(parsed, MAX_TESTS);
   if (contractTests === null) throw new TesterError("bad_plan", "contract tests are not a list");
   const sel = new Set(selected as string[]);
   if (sel.size !== selected.length) throw new TesterError("bad_input", "selection names a module twice");

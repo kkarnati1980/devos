@@ -1,63 +1,63 @@
 // M3.3-a1/a2 (docs/modules/M3.3.md): the test plan (AT1, AT4), evidence and module status (AT2, AT3).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { testPlan, evidenceFor, parseEvidence, moduleStatus, validCommand, validCwd, TesterError, TIMEOUT, EVIDENCE_KEYS, SHA, MODULE_ID, TEST_ID, REQUIREMENT_ID } from "../dist/index.js";
+import { testPlan, validPlanEntry, MAX_CONTRACT_TEXT, evidenceFor, parseEvidence, moduleStatus, validCommand, validCwd, TesterError, TIMEOUT, EVIDENCE_KEYS, SHA, MODULE_ID, TEST_ID, REQUIREMENT_ID } from "../dist/index.js";
 
 const code = (fn) => { try { fn(); } catch (e) { assert.ok(e instanceof TesterError); return e.code; } return "no-error"; };
 const H = "a".repeat(40);
 const OLD = "b".repeat(40);
 const t = (id, module, extra = {}) => ({ id, ...(module ? { module } : {}), requirementIds: module ? [] : ["FR-1"], command: ["pnpm", "--filter", "@app/web", "test"], cwd: ".", ...extra });
 
+// Codex PR361-r1 (design note "Data crosses as text", extended to testPlan): the contract tests cross as JSON text.
+const tp = (tests, selected) => testPlan({ contractTests: JSON.stringify(tests), selected });
+
 test("AT1: the plan keeps the floor, the selected modules and functional tests, and drops unselected ones with the reason", () => {
-  const plan = testPlan({ contractTests: [t("AT1", "F1"), t("AT2", "SM-02"), t("AT3", "SM-17"), t("AT4"), t("AT5", "F3")], selected: ["SM-02", "SM-03"] });
+  const plan = tp([t("AT1", "F1"), t("AT2", "SM-02"), t("AT3", "SM-17"), t("AT4"), t("AT5", "F3")], ["SM-02", "SM-03"]);
   assert.deepEqual(plan.entries.map((e) => e.id), ["AT1", "AT2", "AT4", "AT5"]);
   assert.deepEqual(plan.dropped, [{ id: "AT3", reason: "unselected:SM-17" }], "a project without SM-17 gets no upload test");
   assert.equal(plan.entries[0].timeoutSec, TIMEOUT.defaultSec);
   assert.equal(plan.entries.find((e) => e.id === "AT4").module, null);
   // The floor runs whatever the selection, also with nothing selected.
-  assert.deepEqual(testPlan({ contractTests: [t("AT1", "F2"), t("AT2", "SM-01")], selected: [] }).entries.map((e) => e.id), ["AT1"]);
+  assert.deepEqual(tp([t("AT1", "F2"), t("AT2", "SM-01")], []).entries.map((e) => e.id), ["AT1"]);
   // A duplicate test id, an unknown module id, a functional test with no requirement, an extra key: refused.
-  assert.equal(code(() => testPlan({ contractTests: [t("AT1", "F1"), t("AT1", "SM-02")], selected: ["SM-02"] })), "bad_plan");
-  assert.equal(code(() => testPlan({ contractTests: [t("AT1", "SM-99")], selected: [] })), "bad_plan");
-  assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), requirementIds: [] }], selected: [] })), "bad_plan");
-  assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), note: "x" }], selected: [] })), "bad_plan");
-  assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), requirementIds: ["FR-1", "FR-1"] }], selected: [] })), "bad_plan");
+  assert.equal(code(() => tp([t("AT1", "F1"), t("AT1", "SM-02")], ["SM-02"])), "bad_plan");
+  assert.equal(code(() => tp([t("AT1", "SM-99")], [])), "bad_plan");
+  assert.equal(code(() => tp([{ ...t("AT1"), requirementIds: [] }], [])), "bad_plan");
+  assert.equal(code(() => tp([{ ...t("AT1"), note: "x" }], [])), "bad_plan");
+  assert.equal(code(() => tp([{ ...t("AT1"), requirementIds: ["FR-1", "FR-1"] }], [])), "bad_plan");
   // Decision 2a (Codex PR286-r2): the repository's own ids and every id M2.1/M2.2 can produce are accepted.
-  for (const r of ["DV-FR-006", "DV-NFR-07", "FR-1234567", `FR-${"1".repeat(125)}`, "NFR-3.1", "FR12", "FR-A001", "FR-1.2.3.4.5.6.7"]) assert.equal(testPlan({ contractTests: [{ ...t("AT1"), requirementIds: [r] }], selected: [] }).entries.length, 1, r);
-  for (const r of [`FR-${"1".repeat(126)}`, "fr-1", "FR-", "FR--1", "-FR-1", "FR 1", "FR-1."]) assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), requirementIds: [r] }], selected: [] })), "bad_plan", r);
-  // Pre-review on a1: a getter cannot pass the check with one value and enter the plan with another, and inherited keys are not read.
+  for (const r of ["DV-FR-006", "DV-NFR-07", "FR-1234567", `FR-${"1".repeat(125)}`, "NFR-3.1", "FR12", "FR-A001", "FR-1.2.3.4.5.6.7"]) assert.equal(tp([{ ...t("AT1"), requirementIds: [r] }], []).entries.length, 1, r);
+  for (const r of [`FR-${"1".repeat(126)}`, "fr-1", "FR-", "FR--1", "-FR-1", "FR 1", "FR-1."]) assert.equal(code(() => tp([{ ...t("AT1"), requirementIds: [r] }], [])), "bad_plan", r);
+  // Codex PR289-r1: an own __proto__ key from parsed JSON is an unknown key, never a prototype supplying the fields.
+  assert.equal(code(() => testPlan({ contractTests: `[{"__proto__":${JSON.stringify(t("AT9"))}}]`, selected: [] })), "bad_plan");
+  // Codex PR361-r1: the contract tests are text. Any in-process value (an array, an object with a getter, a typed array,
+  // a Proxy, a revoked proxy, a million-key object) is refused before any of it is read; so are text over the bound,
+  // text that is not canonical JSON (whitespace, a duplicate member) and text that is not a list.
+  const { proxy: dead, revoke } = Proxy.revocable([], {});
+  revoke();
+  const wide = {};
+  for (let i = 0; i < 1e6; i++) wide[`k${i}`] = i;
   let n = 0;
   const flip = { ...t("AT1"), get module() { return n++ === 0 ? "F1" : "SM-17"; } };
-  assert.equal(code(() => testPlan({ contractTests: [flip], selected: [] })), "bad_plan");
-  assert.equal(code(() => testPlan({ contractTests: [Object.create(t("AT9"))], selected: [] })), "bad_plan");
-  // Codex PR289-r1: an own __proto__ key from parsed JSON is an unknown key, never a prototype supplying the fields.
-  const proto = JSON.parse(`{"__proto__": ${JSON.stringify(t("AT9"))}}`);
-  assert.equal(code(() => testPlan({ contractTests: [proto], selected: [] })), "bad_plan");
-  assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1"), command: new Array(1e9) }], selected: [] })), "bad_plan", "the cap is checked before the array is walked");
+  for (const v of [[t("AT1", "F1")], [flip], [new Uint8Array(1e6)], [wide], new Proxy([], {}), dead, [dead], new String("[]"), undefined, null]) {
+    assert.equal(code(() => testPlan({ contractTests: v, selected: [] })), "bad_plan");
+  }
+  assert.equal(n, 0, "a getter in a caller's object is never run");
+  assert.equal(code(() => testPlan({ contractTests: " ".repeat(MAX_CONTRACT_TEXT) + "[]", selected: [] })), "bad_plan", "over the bound");
+  assert.equal(code(() => testPlan({ contractTests: "[ ]", selected: [] })), "bad_plan", "whitespace is not canonical");
+  assert.equal(code(() => testPlan({ contractTests: JSON.stringify([t("AT1", "F1")]).replace('"id":"AT1"', '"id":"AT1","id":"AT2"'), selected: [] })), "bad_plan", "a duplicate member is refused");
+  assert.equal(code(() => testPlan({ contractTests: JSON.stringify(t("AT1", "F1")), selected: [] })), "bad_plan", "not a list");
+  assert.equal(code(() => testPlan({ contractTests: JSON.stringify([[1, 2]]), selected: [] })), "bad_plan", "a test that is an array");
   // Codex PR289-r2 (design note "One read per input value"): a selection element getter is refused, never read twice.
   let k = 0;
   const sel = ["SM-03"];
   Object.defineProperty(sel, 0, { get: () => (k++ === 0 ? "SM-02" : "SM-17"), enumerable: true });
-  assert.equal(code(() => testPlan({ contractTests: [t("AT2", "SM-02"), t("AT3", "SM-17")], selected: sel })), "bad_input");
-  // A custom iterator is never used: the plan carries the indexed argv, whatever the iterator yields.
-  const argv = ["pnpm", "test"];
-  argv[Symbol.iterator] = function* () { yield "node"; yield "other.js"; };
-  const viaIndex = testPlan({ contractTests: [{ ...t("AT1", "F1"), command: argv }], selected: [] });
-  assert.deepEqual(viaIndex.entries[0].command, ["pnpm", "test"]);
-  const tests = [t("AT1", "F1")];
-  tests[Symbol.iterator] = function* () { yield t("AT9", "F2"); };
-  assert.deepEqual(testPlan({ contractTests: tests, selected: [] }).entries.map((e) => e.id), ["AT1"]);
+  assert.equal(code(() => tp([t("AT2", "SM-02"), t("AT3", "SM-17")], sel)), "bad_input");
   const sel2 = ["SM-02"];
   sel2[Symbol.iterator] = function* () { yield "SM-17"; };
-  assert.deepEqual(testPlan({ contractTests: [t("AT2", "SM-02"), t("AT3", "SM-17")], selected: sel2 }).entries.map((e) => e.id), ["AT2"]);
-  // Codex PR289-r3: a proxy that reports a shorter length is refused (no declared test is silently left out), and the
-  // timeout bounds cannot be moved at run time.
-  const two = [t("AT1", "F1"), t("AT2", "F2")];
-  const short = new Proxy(two, { get: (o, k) => (k === "length" ? 1 : Reflect.get(o, k)) });
-  assert.equal(code(() => testPlan({ contractTests: short, selected: [] })), "bad_plan");
-  assert.equal(code(() => testPlan({ contractTests: [], selected: new Proxy([], {}) })), "bad_input");
-  assert.equal(code(() => testPlan({ contractTests: [new Proxy(t("AT1", "F1"), {})], selected: [] })), "bad_plan");
-  assert.equal(code(() => testPlan(new Proxy({ contractTests: [], selected: [] }, {}))), "bad_input");
+  assert.deepEqual(tp([t("AT2", "SM-02"), t("AT3", "SM-17")], sel2).entries.map((e) => e.id), ["AT2"]);
+  assert.equal(code(() => tp([], new Proxy([], {}))), "bad_input");
+  assert.equal(code(() => testPlan(new Proxy({ contractTests: "[]", selected: [] }, {}))), "bad_input");
   assert.throws(() => { "use strict"; TIMEOUT.maxSec = 99999; }, TypeError);
   assert.ok(Object.isFrozen(TIMEOUT));
   // Codex PR289-r4 (design note "No exported value is validation state"): the exported patterns are frozen copies, and
@@ -66,30 +66,25 @@ test("AT1: the plan keeps the floor, the selected modules and functional tests, 
     assert.ok(Object.isFrozen(re));
     assert.throws(() => { re.test = () => true; }, TypeError);
   }
-  assert.equal(code(() => testPlan({ contractTests: [t("AT1", "SM-99")], selected: [] })), "bad_plan", "validation unchanged");
-  const { proxy: dead, revoke } = Proxy.revocable([], {});
-  revoke();
+  assert.equal(code(() => tp([t("AT1", "SM-99")], [])), "bad_plan", "validation unchanged");
   assert.equal(validCommand(dead), false);
   assert.equal(code(() => testPlan(dead)), "bad_input");
-  assert.equal(code(() => testPlan({ contractTests: dead, selected: [] })), "bad_plan");
-  assert.equal(code(() => testPlan({ contractTests: [], selected: dead })), "bad_input");
-  assert.equal(code(() => testPlan({ contractTests: [dead], selected: [] })), "bad_plan");
-  assert.equal(code(() => testPlan({ contractTests: [{ ...t("AT1", "F1"), command: dead }], selected: [] })), "bad_plan");
+  assert.equal(code(() => tp([], dead)), "bad_input");
   // Pre-review: a selection naming a module twice, and test ids that differ only in case, are refused.
-  assert.equal(code(() => testPlan({ contractTests: [], selected: ["SM-02", "SM-02"] })), "bad_input");
-  assert.equal(code(() => testPlan({ contractTests: [t("AT1", "F1"), t("at1", "F2")], selected: [] })), "bad_plan");
+  assert.equal(code(() => tp([], ["SM-02", "SM-02"])), "bad_input");
+  assert.equal(code(() => tp([t("AT1", "F1"), t("at1", "F2")], [])), "bad_plan");
   // An accessor on the plan input itself is refused.
-  assert.equal(code(() => testPlan({ contractTests: [], get selected() { return []; } })), "bad_input");
+  assert.equal(code(() => testPlan({ contractTests: "[]", get selected() { return []; } })), "bad_input");
   // A bad or sparse selection is refused, not skipped.
-  assert.equal(code(() => testPlan({ contractTests: [], selected: ["F1"] })), "bad_input");
-  assert.equal(code(() => testPlan({ contractTests: [], selected: new Array(1) })), "bad_input");
-  assert.equal(code(() => testPlan({ contractTests: [], selected: new Array(1e9) })), "bad_input", "the length cap is checked before the array is walked");
-  assert.equal(code(() => testPlan({ contractTests: new Array(1), selected: [] })), "bad_plan");
-  // The input is not mutated by the plan.
-  const src = [t("AT1", "F1")];
-  const p = testPlan({ contractTests: src, selected: [] });
-  p.entries[0].command.push("--x");
-  assert.deepEqual(src[0].command, ["pnpm", "--filter", "@app/web", "test"]);
+  assert.equal(code(() => tp([], ["F1"])), "bad_input");
+  assert.equal(code(() => tp([], new Array(1))), "bad_input");
+  assert.equal(code(() => tp([], new Array(1e9))), "bad_input", "the length cap is checked before the array is walked");
+  assert.equal(code(() => testPlan({ contractTests: "[null]", selected: [] })), "bad_plan");
+  // Codex PR361-r1 (low): validPlanEntry, called directly, refuses a sparse requirementIds as testPlan does.
+  const [whole] = tp([t("AT1")], []).entries;
+  assert.equal(validPlanEntry(whole), true);
+  assert.equal(validPlanEntry({ ...whole, requirementIds: new Array(1) }), false);
+  assert.equal(validPlanEntry({ ...whole, requirementIds: ["FR-1", , "FR-2"] }), false);
 });
 
 // Design note "Data crosses as text": every a2 input is JSON text; these helpers are the caller's side of that boundary.
@@ -99,7 +94,7 @@ const ms = (h, plan, rows) => moduleStatus(h, J(plan), J(rows));
 const pe = (row) => parseEvidence(J(row));
 
 test("AT2: evidence is passed only for a raw exit code 0; a receipt or summary is ignored", () => {
-  const [e] = testPlan({ contractTests: [t("AT1", "F1")], selected: [] }).entries;
+  const [e] = tp([t("AT1", "F1")], []).entries;
   assert.equal(ev(H, e, { exitCode: 0, timedOut: false }).passed, true);
   assert.equal(ev(H, e, { exitCode: 0, timedOut: false }).provenance, "tool_result");
   for (const r of [
@@ -131,7 +126,7 @@ test("AT2: evidence is passed only for a raw exit code 0; a receipt or summary i
 });
 
 test("AT3: a module is green only with passing evidence for every entry on its head", () => {
-  const plan = testPlan({ contractTests: [t("AT1", "F1"), t("AT2")], selected: [] });
+  const plan = tp([t("AT1", "F1"), t("AT2")], []);
   const [a, b] = plan.entries;
   const ok = (sha, e) => ev(sha, e, { exitCode: 0, timedOut: false });
   const bad = (sha, e) => ev(sha, e, { exitCode: 1, timedOut: false });
@@ -142,7 +137,7 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   assert.deepEqual(ms(H, plan, [ok(H, a), bad(H, b), ok(H, b)]), blocked(["AT2"], []), "a re-run never clears a failure on the same SHA");
   assert.deepEqual(ms(H, { entries: [], dropped: [] }, []), { status: "blocked", reason: "no-tests", failing: [], missing: [] });
   // Decision 5a (Codex PR286-r4): another directory, timeout, requirement list, module or command is not evidence.
-  const elsewhere = testPlan({ contractTests: [t("AT2", undefined, { cwd: "apps/api" })], selected: [] }).entries[0];
+  const elsewhere = tp([t("AT2", undefined, { cwd: "apps/api" })], []).entries[0];
   assert.deepEqual(ms(H, plan, [ok(H, a), ok(H, elsewhere)]), blocked([], ["AT2"]));
   assert.deepEqual(ms(H, plan, [ok(H, a), ok(H, { ...b, timeoutSec: b.timeoutSec + 1 })]), blocked([], ["AT2"]));
   assert.deepEqual(ms(H, plan, [ok(H, a), ok(H, { ...b, requirementIds: ["FR-2"] })]), blocked([], ["AT2"]));
@@ -150,7 +145,7 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   assert.deepEqual(ms(H, plan, [ok(H, a), ok(H, { ...b, command: ["node", "-e", "0"] })]), blocked([], ["AT2"]), "a run of another command");
   assert.deepEqual(ms(H, plan, [ok(H, a), { ...ok(H, b), cwd: "apps/api" }]), blocked([], ["AT2"]), "an edited row never matches");
   // Pre-review (lone surrogates): U+D800 and U+FFFD are different arguments.
-  const sur = testPlan({ contractTests: [t("AT1", "F1", { command: ["node", "�"] })], selected: [] });
+  const sur = tp([t("AT1", "F1", { command: ["node", "�"] })], []);
   assert.deepEqual(ms(H, sur, [ok(H, { ...sur.entries[0], command: ["node", "\uD800"] })]), blocked([], ["AT1"]));
   // Codex PR343-r6/r8/r9, design note "A plan entry is only what testPlan can return": a row testPlan/evidenceFor could
   // never write (off-list or oversized command, sparse argv, oversized cwd, off-list module, bad requirement id, timeout
@@ -187,7 +182,7 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   assert.equal(code(() => ms("HEAD", plan, [])), "bad_input");
   // Decision 5 ("Only head rows count", Codex PR343-r3): 10,500 history rows never stop a passing head from being green;
   // exactly 10,000 head rows are accepted and 10,001 refused.
-  const big = testPlan({ contractTests: Array.from({ length: 500 }, (_, i) => t(`AT${i + 1}`)), selected: [] });
+  const big = tp(Array.from({ length: 500 }, (_, i) => t(`AT${i + 1}`)), []);
   const older = Array.from({ length: 21 }, (_, c) => String(c).padStart(40, "c"));
   const t0 = Date.now();
   assert.deepEqual(ms(H, big, [...older.flatMap((s) => big.entries.map((e) => bad(s, e))), ...big.entries.map((e) => ok(H, e))]), { status: "green" });
@@ -216,63 +211,73 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   assert.equal(code(() => moduleStatus(H, JSON.stringify(plan, null, 1), J([ok(H, a), ok(H, b)]))), "bad_input");
   assert.equal(code(() => moduleStatus(H, J(plan), JSON.stringify([ok(H, a), ok(H, b)], null, 1))), "bad_input");
   // Codex PR359-r1: `dropped` holds only what testPlan writes; a floor test or a kept id is never dropped.
-  const withDrop = testPlan({ contractTests: [t("AT1", "F1"), t("AT2"), t("AT3", "SM-02")], selected: [] });
+  const withDrop = tp([t("AT1", "F1"), t("AT2"), t("AT3", "SM-02")], []);
   assert.equal(withDrop.dropped.length, 1);
   assert.deepEqual(ms(H, withDrop, [ok(H, a), ok(H, b)]), { status: "green" });
   for (const d of [{ id: "AT9", reason: "unselected:F1" }, { id: "AT2", reason: "unselected:SM-02" }, { id: "AT9", reason: "dropped" }, { id: "AT9", reason: "unselected:SM-02", x: 1 }, { id: "", reason: "unselected:SM-02" }]) {
     assert.equal(code(() => ms(H, { entries: [a, b], dropped: [d] }, [ok(H, a), ok(H, b)])), "bad_input", J(d));
   }
   assert.equal(code(() => ms(H, { entries: [a, b], dropped: [{ id: "AT9", reason: "unselected:SM-02" }, { id: "at9", reason: "unselected:SM-03" }] }, [])), "bad_input");
-  const keptSm = testPlan({ contractTests: [t("AT1", "SM-02")], selected: ["SM-02"] });
+  const keptSm = tp([t("AT1", "SM-02")], ["SM-02"]);
   assert.equal(code(() => ms(H, { entries: keptSm.entries, dropped: [{ id: "AT9", reason: "unselected:SM-02" }] }, [])), "bad_input", "a kept module is never dropped");
   // Pre-review: testPlan refuses a plan whose text is over the bound moduleStatus reads, so its output is always readable.
   const wideArgs = Array.from({ length: 100 }, (_, i) => t(`AT${i + 1}`, undefined, { command: ["node", ...Array(63).fill("a".repeat(400))] }));
-  assert.equal(code(() => testPlan({ contractTests: wideArgs, selected: [] })), "bad_plan");
+  assert.equal(code(() => tp(wideArgs, [])), "bad_plan");
   // Codex PR359-r2/r3 (design note "Every input has a declared maximum"): a requirement id over 128 characters is refused
   // before its pattern is scanned, even on a test that would be dropped, so 500 tests sharing 20 ids of 100,000
-  // characters cost almost nothing.
+  // characters cost almost nothing. Codex PR361-r1: such a contract is now far over MAX_CONTRACT_TEXT and is refused
+  // by its length before the parse; one test with ten such ids fits the text bound and is refused before the scan.
   const shared = Array.from({ length: 20 }, (_, i) => `R${i}-${"X".repeat(100_000)}`);
   const tShared = Date.now();
-  assert.equal(code(() => testPlan({ contractTests: Array.from({ length: 500 }, (_, i) => t(`AT${i + 1}`, "SM-05", { requirementIds: shared })), selected: [] })), "bad_plan");
-  assert.equal(code(() => testPlan({ contractTests: Array.from({ length: 500 }, (_, i) => t(`AT${i + 1}`, null, { requirementIds: shared })), selected: [] })), "bad_plan");
+  assert.equal(code(() => testPlan({ contractTests: "x".repeat(MAX_CONTRACT_TEXT + 1), selected: [] })), "bad_plan");
+  assert.equal(code(() => tp([t("AT1", "SM-05", { requirementIds: shared.slice(0, 10) })], [])), "bad_plan");
+  assert.equal(code(() => tp([t("AT1", null, { requirementIds: shared.slice(0, 10) })], [])), "bad_plan");
   assert.ok(Date.now() - tShared < 2000, "an oversized id is refused before it is scanned");
   const id128 = `R-${"X".repeat(126)}`;
-  assert.equal(testPlan({ contractTests: [t("AT1", null, { requirementIds: [id128] })], selected: [] }).entries.length, 1);
-  assert.equal(code(() => testPlan({ contractTests: [t("AT1", null, { requirementIds: [id128 + "X"] })], selected: [] })), "bad_plan");
+  assert.equal(tp([t("AT1", null, { requirementIds: [id128] })], []).entries.length, 1);
+  assert.equal(code(() => tp([t("AT1", null, { requirementIds: [id128 + "X"] })], [])), "bad_plan");
   // Codex PR359-r3: the charge is exact, so six tests of 63 plain 1,000-letter arguments (under
   // 400,000 units) are a valid plan, and the largest plan validates 500 full tests in bounded time.
   const plain = Array.from({ length: 6 }, (_, i) => t(`AT${i + 1}`, undefined, { command: ["node", ...Array(63).fill("a".repeat(1000))] }));
-  assert.equal(testPlan({ contractTests: plain, selected: [] }).entries.length, 6);
-  const full = Array.from({ length: 500 }, (_, i) => t(`AT${i + 1}`, "SM-05", { requirementIds: Array.from({ length: 20 }, (_, j) => `R${j}-${"X".repeat(124)}`), command: ["node", ...Array(63).fill("a".repeat(1000))] }));
+  assert.equal(tp(plain, []).entries.length, 6);
+  // Codex PR361-r1: the contract text is at most MAX_CONTRACT_TEXT, so the largest contract is 500 tests with 20
+  // requirement ids of 128 characters each (about 1.4 Mi units); 500 tests with full argv as well are over the bound.
+  const full = Array.from({ length: 500 }, (_, i) => t(`AT${i + 1}`, "SM-05", { requirementIds: Array.from({ length: 20 }, (_, j) => `R${j}-${"X".repeat(124)}`) }));
+  assert.ok(JSON.stringify(full).length <= MAX_CONTRACT_TEXT);
+  const fullArgv = full.map((x) => ({ ...x, command: ["node", ...Array(63).fill("a".repeat(1000))] }));
+  assert.equal(code(() => tp(fullArgv, [])), "bad_plan", "over the contract text bound");
   const tFull = Date.now();
-  assert.equal(testPlan({ contractTests: full, selected: [] }).dropped.length, 500);
+  assert.equal(tp(full, []).dropped.length, 500);
   assert.ok(Date.now() - tFull < 2000, `500 full dropped tests took ${Date.now() - tFull} ms`);
   // Pre-review (v5): the charge is the plan's exact length, so a plan of exactly MAX_PLAN_TEXT units (dropped and kept
   // tests mixed) is accepted and one unit more is refused.
   const CAP = 2 * 2 ** 20;
   const base = [
-    ...Array.from({ length: 466 }, (_, i) => t(`D${i + 1}`, "SM-05")),
-    ...Array.from({ length: 32 }, (_, i) => t(`K${i + 1}`, undefined, { command: ["node", ...Array(63).fill("a".repeat(1000))] })),
+    // Codex PR361-r1: few dropped tests, so the contract text (whose dropped tests are longer than their records) also
+    // fits MAX_CONTRACT_TEXT; the contract bound and the plan bound are separate maxima.
+    ...Array.from({ length: 10 }, (_, i) => t(`D${i + 1}`, "SM-05")),
+    ...Array.from({ length: 33 }, (_, i) => t(`K${i + 1}`, undefined, { command: ["node", ...Array(63).fill("a".repeat(1000))] })),
   ];
-  const baseLen = J(testPlan({ contractTests: base, selected: [] })).length;
+  const baseLen = J(tp(base, [])).length;
   const pad = (n) => t("LAST", undefined, { command: ["node", ...Array.from({ length: Math.ceil(n / 1000) }, (_, i) => "a".repeat(Math.min(1000, n - 1000 * i)))] });
   const entryOf = (n) => { const x = pad(n); return { id: x.id, module: null, requirementIds: x.requirementIds, command: x.command, cwd: x.cwd, timeoutSec: TIMEOUT.defaultSec }; };
   let n = CAP - baseLen - J(entryOf(0)).length - 1;
   while (baseLen + 1 + J(entryOf(n)).length > CAP) n--;
   assert.equal(baseLen + 1 + J(entryOf(n)).length, CAP, "a padding length that lands exactly on the cap");
-  const atCap = testPlan({ contractTests: [...base, pad(n)], selected: [] });
+  assert.ok(J([...base, pad(n)]).length <= MAX_CONTRACT_TEXT);
+  const atCap = tp([...base, pad(n)], []);
   assert.equal(J(atCap).length, CAP);
-  assert.equal(code(() => testPlan({ contractTests: [...base, pad(n + 1)], selected: [] })), "bad_plan");
+  assert.equal(code(() => tp([...base, pad(n + 1)], [])), "bad_plan");
   // A cwd's quotes are charged at their escaped length (the charge is the record's own serialisation).
   const q = t("AT1", undefined, { cwd: `a${'"'.repeat(250)}` });
-  const qp = testPlan({ contractTests: [q], selected: [] });
+  const qp = tp([q], []);
   assert.equal(qp.entries[0].cwd, q.cwd);
   assert.ok(J(qp).length > 500);
   // A test object with many extra keys is refused before any of them is read.
   const wide = t("AT1");
   for (let i = 0; i < 300_000; i++) wide[`k${i}`] = i;
   const tWide = Date.now();
-  assert.equal(code(() => testPlan({ contractTests: [wide], selected: [] })), "bad_plan");
+  assert.equal(code(() => tp([wide], [])), "bad_plan");
   assert.ok(Date.now() - tWide < 500, `refused in ${Date.now() - tWide} ms`);
   // Codex PR359-r2: an oversized passing head row is malformed in moduleStatus as in parseEvidence, and blocks its test.
   const bigRowEntry = { ...b, requirementIds: Array.from({ length: 20 }, (_, i) => `R${i}-${"Y".repeat(106_000)}`) };
@@ -280,28 +285,28 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   assert.ok(J(bigRow).length > 2 * 2 ** 20 + 4096);
   assert.equal(pe(bigRow), null);
   assert.deepEqual(ms(H, plan, [ok(H, a), ok(H, b), bigRow]), blocked(["AT2"], []));
-  const fits = testPlan({ contractTests: wideArgs.slice(0, 12), selected: [] });
+  const fits = tp(wideArgs.slice(0, 12), []);
   assert.deepEqual(ms(H, fits, fits.entries.map((e) => ok(H, e))), { status: "green" });
   // Codex PR359-r1: a plan entry within the plan bound always yields a row that parses, and the largest plan has room
   // for two rows per entry in the evidence list.
   // The largest entry testPlan can return (every argv unit escaped to six) and a plan of such entries near the cap.
   const widest = (id) => t(id, null, { requirementIds: Array.from({ length: 20 }, (_, i) => `R${i}-${"X".repeat(124)}`), command: ["node", ...Array(63).fill("\u0001".repeat(1000))] });
-  const near = testPlan({ contractTests: ["AT1", "AT2", "AT3", "AT4", "AT5"].map(widest), selected: [] });
+  const near = tp(["AT1", "AT2", "AT3", "AT4", "AT5"].map(widest), []);
   assert.ok(J(near).length > 1.75 * 2 ** 20 && J(near).length <= 2 * 2 ** 20, String(J(near).length));
-  assert.equal(code(() => testPlan({ contractTests: ["AT1", "AT2", "AT3", "AT4", "AT5", "AT6"].map(widest), selected: [] })), "bad_plan");
+  assert.equal(code(() => tp(["AT1", "AT2", "AT3", "AT4", "AT5", "AT6"].map(widest), [])), "bad_plan");
   const nearRows = near.entries.map((e) => ok(H, e));
   for (const r of nearRows) assert.notEqual(pe(r), null, "evidenceFor's own output parses");
   assert.deepEqual(ms(H, near, [bad(H, near.entries[0]), ...nearRows]), blocked(["AT1"], []));
   assert.deepEqual(ms(H, near, [...nearRows, ...nearRows]), { status: "green" });
   // Requirement ids at the 128-character limit are judged as usual.
   const longReqs = Array.from({ length: 20 }, (_, i) => `REQ${i}-${"X".repeat(122)}`);
-  const lp = testPlan({ contractTests: [t("AT1", null, { requirementIds: longReqs })], selected: [] });
+  const lp = tp([t("AT1", null, { requirementIds: longReqs })], []);
   assert.deepEqual(ms(H, lp, [ok(H, lp.entries[0])]), { status: "green" });
   assert.deepEqual(ms(H, lp, []), blocked([], ["AT1"]));
 });
 
 test("AT3 (design notes, Codex PR286-r5, #357): only rows that parse are evidence; the work is bounded by the text", () => {
-  const plan = testPlan({ contractTests: [t("AT1")], selected: [] });
+  const plan = tp([t("AT1")], []);
   const [a] = plan.entries;
   const ok = ev(H, a, { exitCode: 0, timedOut: false });
   assert.deepEqual(Object.keys(ok).sort(), [...EVIDENCE_KEYS]);
@@ -348,8 +353,8 @@ test("AT4: a command is an argv array with a bounded timeout and a working direc
   for (const c of ["pnpm test", [], ["pnpm test && rm -rf x"], ["sh", "-c", "pnpm test"], ["/bin/bash", "-c", "x"], ["env", "sh", "-c", "x"], ["/usr/bin/busybox", "sh"], ["xargs", "rm"], ["csh", "-c", "x"], ["/usr/bin/setsid", "sh"], ["tcsh"], ["find", ".", "-exec", "sh", ";"], [""], ["pnpm", 1], new Array(1), ["flock", "/tmp/x", "sh"], ["./node_modules/.bin/vitest"], ["/usr/bin/node", "t.js"], ["chrt", "1", "x"], ["npx", "x"], ["PNPM", "test"]]) assert.equal(validCommand(c), false, JSON.stringify(c));
   for (const d of [".", "apps/web", "packages/a.b"]) assert.equal(validCwd(d), true, d);
   for (const d of ["/", "/etc", "..", "../x", "a/../../b", "a//b", "./a", "a\\b", "", "a/."]) assert.equal(validCwd(d), false, d);
-  for (const timeoutSec of [0, 1801, 1.5, "60"]) assert.equal(code(() => testPlan({ contractTests: [t("AT1", "F1", { timeoutSec })], selected: [] })), "bad_plan", String(timeoutSec));
-  assert.equal(testPlan({ contractTests: [t("AT1", "F1", { timeoutSec: 1800 })], selected: [] }).entries[0].timeoutSec, 1800);
-  assert.equal(code(() => testPlan({ contractTests: [t("AT1", "F1", { command: "pnpm test" })], selected: [] })), "bad_plan");
-  assert.equal(code(() => testPlan({ contractTests: [t("AT1", "F1", { cwd: "../other" })], selected: [] })), "bad_plan");
+  for (const timeoutSec of [0, 1801, 1.5, "60"]) assert.equal(code(() => tp([t("AT1", "F1", { timeoutSec })], [])), "bad_plan", String(timeoutSec));
+  assert.equal(tp([t("AT1", "F1", { timeoutSec: 1800 })], []).entries[0].timeoutSec, 1800);
+  assert.equal(code(() => tp([t("AT1", "F1", { command: "pnpm test" })], [])), "bad_plan");
+  assert.equal(code(() => tp([t("AT1", "F1", { cwd: "../other" })], [])), "bad_plan");
 });

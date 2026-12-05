@@ -2,6 +2,7 @@
 // "Data crosses as text"): evidence from the raw exit code only, per SHA, and the block rule.
 import { TesterError } from "./errors.js";
 import { MAX_PLAN_TEXT, MODULE_ID, TEST_ID, validPlanEntry, type PlanEntry } from "./plan.js";
+import { readText, type Json } from "./text.js";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 /** Design note "No exported value is validation state": validation reads only SHA_RE; this export is a frozen copy for callers. */
@@ -42,17 +43,6 @@ const REF_RE = /^[\x20-\x7e]{1,500}$/;
 const TEST_RE = new RegExp(TEST_ID.source);
 const MODULE_RE = new RegExp(MODULE_ID.source);
 
-type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
-/** The one way text becomes data here: a string primitive within `max` that is canonical JSON, or `undefined`. */
-function readText(text: unknown, max: number): Json | undefined {
-  if (typeof text !== "string" || text.length > max) return undefined;
-  try {
-    const v = JSON.parse(text) as Json;
-    return JSON.stringify(v) === text ? v : undefined;
-  } catch {
-    return undefined;
-  }
-}
 const isRecord = (v: Json | undefined): v is { [k: string]: Json } => typeof v === "object" && v !== null && !Array.isArray(v);
 const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
 /** Exactly these keys (JSON objects have no symbol or non-enumerable keys). */
