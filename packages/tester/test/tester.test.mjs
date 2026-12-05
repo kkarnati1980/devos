@@ -236,13 +236,25 @@ test("AT3: a module is green only with passing evidence for every entry on its h
   const good = evidenceFor(H, a, { exitCode: 0, timedOut: false });
   for (const alt of [{ passed: true, exitCode: 1 }, { passed: true, exitCode: null }, { outputRef: "" }, { outputRef: "r".repeat(501) }]) assert.equal(parseEvidence({ ...good, ...alt }), null, JSON.stringify(alt).slice(0, 60));
   assert.notEqual(parseEvidence({ ...good, passed: false }), null, "a clean exit 0 with a timeout is a failing row evidenceFor can write");
-  // Pre-review: a row naming an oversized test id or commit (it might be a padded name) is refused, never dropped and
-  // never copied: a failing row padded past the limit cannot slip through, and a shared huge name costs nothing per row.
+  // Codex PR351-r2: names are trimmed and lower-cased, also past MAX_NAME (once per distinct value): an older commit
+  // padded with blanks is still another commit (dropped, the head stays green), a padded head or failing test id still
+  // blocks, and a shared huge name that trims to no plan id or head has no effect and costs no memory per row.
   const bigName = "A".repeat(1_000_000);
-  assert.equal(code(() => moduleStatus(H, { entries: [a], dropped: [] }, [good, ...Array.from({ length: 9_000 }, () => ({ ...good, testId: bigName }))])), "bad_input");
-  assert.equal(code(() => moduleStatus(H, { entries: [a], dropped: [] }, [good, ...Array.from({ length: 10_000 }, () => ({ ...good, commitSha: bigName }))])), "bad_input");
-  assert.equal(code(() => moduleStatus(H, { entries: [a], dropped: [] }, [good, { ...evidenceFor(H, a, { exitCode: 1, timedOut: false }), testId: "AT1" + " ".repeat(300) }])), "bad_input");
-  assert.equal(code(() => moduleStatus(H, { entries: [a], dropped: [] }, [good, { ...evidenceFor(H, a, { exitCode: 1, timedOut: false }), commitSha: H + " ".repeat(300) }])), "bad_input");
+  const pad = " ".repeat(300);
+  const failA = evidenceFor(H, a, { exitCode: 1, timedOut: false });
+  const before = process.memoryUsage().heapUsed;
+  assert.deepEqual(moduleStatus(H, { entries: [a], dropped: [] }, [good, ...Array.from({ length: 9_000 }, () => ({ ...good, testId: bigName }))]), { status: "green" });
+  assert.deepEqual(moduleStatus(H, { entries: [a], dropped: [] }, [good, ...Array.from({ length: 10_000 }, () => ({ ...good, commitSha: bigName }))]), { status: "green" });
+  assert.ok(process.memoryUsage().heapUsed - before < 200 * 2 ** 20, "no per-row copy of an oversized name");
+  assert.deepEqual(moduleStatus(H, { entries: [a], dropped: [] }, [good, { ...failA, commitSha: OLD + pad }]), { status: "green" }, "a padded older commit is another commit");
+  assert.equal(moduleStatus(H, { entries: [a], dropped: [] }, [good, { ...failA, testId: "AT1" + pad }]).status, "blocked", "a padded failing test id blocks");
+  assert.equal(moduleStatus(H, { entries: [a], dropped: [] }, [good, { ...failA, commitSha: H + pad }]).status, "blocked", "a padded head blocks");
+  // Codex PR351-r2, design note "A key never grows with its entry": an entry with long requirement ids (decision 2a
+  // sets no length) is keyed by a 64-hex stream hash, never one joined string, and judged as usual.
+  const longReqs = Array.from({ length: 20 }, (_, i) => `REQ${i}-${"X".repeat(1_000_000)}`);
+  const lp = testPlan({ contractTests: [t("AT1", null, { requirementIds: longReqs })], selected: [] });
+  assert.deepEqual(moduleStatus(H, lp, [evidenceFor(H, lp.entries[0], { exitCode: 0, timedOut: false })]), { status: "green" });
+  assert.deepEqual(moduleStatus(H, lp, []), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT1"] });
   assert.deepEqual(moduleStatus(H, plan, [ok(H, a), { ...ok(H, b), cwd: "apps/api" }]), { status: "blocked", reason: "tests-failing", failing: [], missing: ["AT2"] }, "an edited row never matches");
   // Codex PR343-r6: evidence is never built for a command off the allowlist; a run of another allowed command is not evidence either.
   assert.equal(code(() => ok(H, { ...b, command: ["true"] })), "bad_input");

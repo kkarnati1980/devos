@@ -1,4 +1,5 @@
 // M3.3-a2 (docs/modules/M3.3.md, decisions 4–6 and the design note "Evidence rows are parsed, never trusted"): evidence from the raw exit code only, per SHA, and the block rule.
+import { createHash } from "node:crypto";
 import { types } from "node:util";
 import { TesterError } from "./errors.js";
 import { validPlanEntry, type PlanEntry, type TestPlan } from "./plan.js";
@@ -26,7 +27,20 @@ export interface Evidence {
  * out of the match (r1: a sparse argv, r4: the directory).
  */
 export function entryKey(entry: PlanEntry): string {
-  return JSON.stringify(["m3.3-entry-v1", entry.id, entry.module, entry.requirementIds, entry.command, entry.cwd, entry.timeoutSec]);
+  // Codex PR351-r2, design note "A key never grows with its entry": the canonical entry is streamed into SHA-256, each
+  // string length-prefixed and each list count-prefixed (so no two entries share a stream), and never joined into one
+  // string. A key is always 64 hex characters, however long the requirement ids an entry may legally hold (decision 2a).
+  const h = createHash("sha256");
+  const str = (v: string): void => { h.update(`s${v.length}:`); h.update(v, "utf8"); };
+  const list = (vs: readonly string[]): void => { h.update(`l${vs.length}:`); for (const v of vs) str(v); };
+  h.update("m3.3-entry-v2|");
+  str(entry.id);
+  if (entry.module === null) h.update("n"); else str(entry.module);
+  list(entry.requirementIds);
+  list(entry.command);
+  str(entry.cwd);
+  h.update(`t${entry.timeoutSec}`);
+  return h.digest("hex");
 }
 /** The exact key set `evidenceFor` writes; `parseEvidence` accepts no other. */
 export const EVIDENCE_KEYS = Object.freeze(["command", "commitSha", "cwd", "exitCode", "module", "outputRef", "passed", "provenance", "requirementIds", "testId", "timeoutSec"]);
@@ -213,10 +227,21 @@ function headRows(head: string, evidence: unknown, visit: (r: HeadRow) => void):
   // Pre-review: a name is lower-cased only within MAX_NAME characters. A longer name cannot be read without copying it
   // (it might be a head or test id padded with blanks), so its row is refused as malformed (`bad_input`), never dropped:
   // dropping could hide a failing row, and copying it per row could exhaust memory.
+  // Codex PR351-r2: a name is trimmed and lower-cased as before, so a padded older commit is still another commit
+  // (dropped) and a padded failing test id still names its test (it blocks). A name longer than MAX_NAME is trimmed once
+  // per distinct value (memoised by value; V8 caches a string's hash, so a shared huge name costs one scan in all), and
+  // only a trimmed result within MAX_NAME is kept; a longer one names nothing (""). Nothing kept grows with the rows.
+  const memo = new Map<string, string>();
   const low = (v: unknown) => {
     if (typeof v !== "string") return null;
-    if (v.length > MAX_NAME) bad("an evidence row names a test or head longer than any name");
-    return v.trim().toLowerCase();
+    if (v.length <= MAX_NAME) return v.trim().toLowerCase();
+    let r = memo.get(v);
+    if (r === undefined) {
+      const t = v.trim();
+      r = t.length <= MAX_NAME ? t.toLowerCase() : "";
+      memo.set(v, r);
+    }
+    return r;
   };
   for (let i = 0; i < len; i++) {
     let e: unknown;
