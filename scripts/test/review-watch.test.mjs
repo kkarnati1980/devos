@@ -1667,6 +1667,66 @@ test("AT23 (Codex PR346-r1-3, rule 53 c): a stored-verdict rebuild cut after its
     fs.rmSync(shim, { recursive: true, force: true }); }
 });
 
+test("AT23 (Codex PR346-r2-1, rule 36): a final attempt whose report was never stored is published by the drain after its PR moved on", async () => {
+  reset(); clear();
+  M.green = true;
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  const sha = "da".repeat(20), next = "db".repeat(20);
+  M.prs = [prObj(206, sha)];
+  // An earlier non-final attempt left a back-off record whose time has passed.
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.retry_at`), "1\n");
+  const ran = path.join(dir, "ran206");
+  const runner = path.join(dir, "runner206.sh");
+  fs.writeFileSync(runner, `#!/usr/bin/env bash\necho "$4" >> "${ran}"\nexit 1\n`, { mode: 0o755 });
+  const env = { REVIEW_RUNNER: runner, REVIEW_RETRY_FAST: "0", REVIEW_RETRY_MAX: "3" };
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), "rw-tail2-"));
+  try {
+    const real = execFileSync("sh", ["-c", "command -v tail"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(shim, "tail"), `#!/bin/sh\nif [ "$1" = "-n" ] && [ "$2" = "15" ]; then exit 1; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const r1 = await tick([], { ...env, PATH: `${shim}:${process.env.PATH}` });
+    assert.equal(r1.code, 0, r1.out);
+    assert.ok(fs.existsSync(path.join(dir, "watch", `${sha}.final`)), "the final attempt is marked");
+    assert.equal(M.comments.filter((c) => String(c.body).includes(sha)).length, 0, "no report yet");
+  } finally { fs.rmSync(shim, { recursive: true, force: true }); }
+  // The PR moves to a new head (draft, so nothing else is reviewed): the old SHA is reached only by the drain.
+  M.prs = [{ ...prObj(206, next), draft: true }];
+  const r2 = await tick([], env);
+  assert.equal(r2.code, 0, r2.out);
+  assert.equal(fs.readFileSync(ran, "utf8").trim().split("\n").length, 1, "the paid runner ran once");
+  const cs = M.comments.filter((c) => c.pr === 206 && String(c.body).includes(sha));
+  assert.equal(cs.length, 1, `one final report: ${r2.out.slice(-600)}`);
+  assert.match(cs[0].body, /### Codex review PR206-r1 — could not run/);
+  assert.match(cs[0].body, /- \*\*Attempts:\*\* 1 of 3/);
+  const st = M.statuses.filter((x) => x.sha === sha && x.context === "codex-review" && x.state === "error");
+  assert.equal(st.length, 1, "one final status");
+  assert.equal(st[0].description, "Codex review could not run (PR206-r1)", "its own status, never the generic retry close");
+  assert.ok(fs.existsSync(path.join(dir, "watch", `${sha}.published`)));
+  for (const f of fs.readdirSync(path.join(dir, "watch"))) if (f.startsWith(sha) || f.startsWith(next)) fs.rmSync(path.join(dir, "watch", f), { recursive: true, force: true });
+});
+
+test("AT23 (Codex PR346-r2-2, rule 53 a): a ci-gate run id record with no final newline (v1.7.0) is derived again from GitHub, re-run once", async () => {
+  reset(); clear();
+  const FG = ".github/workflows/floor-guard.yml", CG = ".github/workflows/ci-gate.yml";
+  M.runs = [{ id: 501, workflow_id: 2, path: FG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" },
+    { id: 777, workflow_id: 3, path: CG, created_at: "2026-11-14T00:00:00Z", status: "completed", conclusion: "failure" }];
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  const sha = "dc".repeat(20);
+  M.prs = [prObj(207, sha)];
+  fs.writeFileSync(path.join(dir, "verdicts", `${sha}.json`), JSON.stringify({ verdict: "PASS", summary: "ok. FLOOR-GUARD KEEP test-script-changed apps/api/package.json:7 build step only", findings: [] }));
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.published`), "");
+  fs.writeFileSync(path.join(dir, "watch", `${sha}.fgred`), "777");   // as v1.7.0's cp left it: no final newline
+  const r1 = await tick([]);
+  assert.equal(r1.code, 0, r1.out);
+  assert.deepEqual(M.reruns, [777], `the failed ci-gate run is re-run: ${r1.out.slice(-600)}`);
+  assert.equal(fs.readFileSync(path.join(dir, "watch", `${sha}.fgred`), "utf8"), "777\n", "the record is rewritten as one line");
+  const r2 = await tick([]);
+  assert.equal(r2.code, 0, r2.out);
+  assert.deepEqual(M.reruns, [777], "only once");
+  for (const f of fs.readdirSync(path.join(dir, "watch"))) if (f.startsWith(sha)) fs.rmSync(path.join(dir, "watch", f), { recursive: true, force: true });
+  fs.rmSync(path.join(dir, "verdicts", `${sha}.json`), { force: true });
+});
+
 test("AT23 (rule 53 a, B2a3 pre-review M2): a FIFO or a dangling symlink at a .pr record holds round counting, as the drain does", async () => {
   for (const kind of ["fifo", "link"]) {
     reset(); clear();

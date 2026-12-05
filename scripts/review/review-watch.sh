@@ -535,9 +535,24 @@ rerun_cigate() {  # sha
   local summ; cap summ jq -r .summary "$VDIR/$sha.json" || return 0
   [[ "$summ" == *'FLOOR-GUARD KEEP '* ]] || return 0
   # Rule 34 (PR324-r4 sweep): the run id is read by cap; an unreadable marker is retried next tick, never taken as "none".
-  # Rule 53 (a): read by rec_line. A record written by v1.7.0's cp (no final newline) is not whole: the re-run is held
-  # and logged with the fix (fail closed: a run id is never read from a partial record).
-  id=""; rec_line id "$STATE/$sha.fgred" || { log "${sha:0:7}: cannot read the ci-gate run id (rewrite ${sha}.fgred as one line); retry next tick"; return 0; }
+  # Rule 53 (a): read by rec_line; a run id is never read from a partial record.
+  # Codex PR346-r2-2: a record that is not whole (v1.7.0 wrote it with no final newline, or a write was cut) is never
+  # read; the id is derived again from GitHub by ci_green, the same proof the head loop records it from, and the
+  # record is rewritten as one line. A head whose ci-gate is no longer failed has nothing to re-run (as an empty id);
+  # any other answer (unreadable, or red for another reason) is read again next tick.
+  id=""
+  if ! rec_line id "$STATE/$sha.fgred"; then
+    local cgrc=0
+    set +e; ci_green "$sha"; cgrc=$?; set -e
+    case "$cgrc" in
+      4) id=""; [[ -s "$TMP/cigate.$sha" ]] && { cap id cat -- "$TMP/cigate.$sha" || id=""; }
+         [[ "$id" =~ ^[1-9][0-9]{0,19}$ ]] || { log "${sha:0:7}: cannot derive the ci-gate run id again; retry next tick"; return 0; }
+         [[ $DRY -eq 1 ]] || rec_write "$STATE/$sha.fgred" "$id" || log "${sha:0:7}: cannot rewrite the ci-gate run id record"
+         log "${sha:0:7}: ci-gate run id record was not whole; derived again from GitHub ($id)" ;;
+      0) id="" ;;
+      *) log "${sha:0:7}: cannot read the ci-gate run id record, and ci-gate cannot be read again now; retry next tick"; return 0 ;;
+    esac
+  fi
   [[ "$id" =~ ^[0-9]{1,20}$ ]] || { log "${sha:0:7}: no ci-gate run to re-run"; [[ $DRY -eq 1 ]] || touch "$STATE/$sha.cigate-rerun" || log "${sha:0:7}: cannot mark the re-run done"; return 0; }
   # Pre-review L1: a run that is no longer failed (re-run by hand and green, say) is never POSTed again; a run still in
   # progress is read again each tick and decided only once it has finished (rule 41 below).
@@ -620,8 +635,16 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
 #   .state is never overwritten, rule 52).
 # - No stored verdict (could not run): a .msg without .state gets its status from the label record; a .state
 #   without .msg (the tick died between rec_pair's two renames) gets a report rebuilt from .label and .fails.
+# The could-not-run report finished on a later tick (the runner log is gone): built whole into $TMP/cnr.<sha>.
+cnr_late() {  # sha label
+  local fails=""
+  rec_exists "$STATE/$1.fails" && { rec_line fails "$STATE/$1.fails" || fails=""; }
+  [[ "$fails" =~ ^[1-9][0-9]{0,2}$ ]] || fails="?"
+  printf '### Codex review %s — could not run\n\n- **Commit:** `%s`\n- **Attempts:** %s of %s\n\nNo verdict was stored. The runner log was not kept (the report was finished on a later tick).\n\nIt will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n' \
+    "$2" "$1" "$fails" "$REVIEW_RETRY_MAX" > "$TMP/cnr.$1"
+}
 finish_pair() {  # pr sha contract
-  local pr="$1" sha="$2" contract="$3" label hm=0 hs=0 fails=""
+  local pr="$1" sha="$2" contract="$3" label hm=0 hs=0
   msg_ok "$sha" && hm=1
   rec_exists "$STATE/$sha.state" && hs=1
   (( hm && hs )) && return 0
@@ -640,12 +663,17 @@ finish_pair() {  # pr sha contract
     return 0
   fi
   if (( hs )) && state_ok "$sha" && [[ "$STATE_ST" == error && "$STATE_DESC" == "Codex review could not run ($label)" ]]; then
-    rec_exists "$STATE/$sha.fails" && { rec_line fails "$STATE/$sha.fails" || fails=""; }
-    [[ "$fails" =~ ^[1-9][0-9]{0,2}$ ]] || fails="?"
-    printf '### Codex review %s — could not run\n\n- **Commit:** `%s`\n- **Attempts:** %s of %s\n\nNo verdict was stored. The runner log was not kept (the report was finished on a later tick).\n\nIt will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n' \
-      "$label" "$sha" "$fails" "$REVIEW_RETRY_MAX" > "$TMP/cnr.$sha" \
+    cnr_late "$sha" "$label" \
       && rec_put "$STATE/$sha.msg" "$TMP/cnr.$sha" \
       || { log "PR #$pr ${sha:0:7}: cannot rebuild the could-not-run report; retry next tick"; return 1; }
+    return 0
+  fi
+  # Codex PR346-r2-1: a final attempt (<sha>.final) whose report was never stored (the build or install failed, then
+  # the PR moved on or closed) gets its report and status here, on the drain as on any path, with no new run.
+  if (( ! hm && ! hs )) && rec_exists "$STATE/$sha.final"; then
+    cnr_late "$sha" "$label" \
+      && rec_pair "$sha" "error Codex review could not run ($label)" "$TMP/cnr.$sha" \
+      || { log "PR #$pr ${sha:0:7}: cannot build the final could-not-run report; retry next tick"; return 1; }
     return 0
   fi
   log "PR #$pr ${sha:0:7}: a status record without a message or a stored verdict; publication deferred (remove ${sha}.state to review again)"
@@ -961,7 +989,8 @@ for f in "$STATE"/*.pr; do
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
   [[ -n "${tried[$sha]:-}" ]] && continue
   published "$sha" && continue
-  msg_ok "$sha" || [[ -s "$VDIR/$sha.json" ]] || rec_exists "$STATE/$sha.state" || continue
+  # Codex PR346-r2-1: a final attempt whose report was never stored (<sha>.final) is drained too.
+  msg_ok "$sha" || [[ -s "$VDIR/$sha.json" ]] || rec_exists "$STATE/$sha.state" || rec_exists "$STATE/$sha.final" || continue
   pr=""; rec_pr pr "$f" || { log "${sha:0:7}: cannot read its PR number; retry next tick"; continue; }
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
   finish_pair "$pr" "$sha" unknown || continue
@@ -977,6 +1006,8 @@ for f in "$STATE"/*.retry_at; do
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
   [[ -n "${heads[$sha]:-}" || -e "$STATE/$sha.retry-closed" ]] && continue
   msg_ok "$sha" && continue
+  # Codex PR346-r2-1: a final attempt with a PR record is published by the drain with its own report; never closed here.
+  rec_exists "$STATE/$sha.final" && rec_exists "$STATE/$sha.pr" && continue
   if [[ $DRY -eq 1 ]]; then log "${sha:0:7}: WOULD close the pending retry (no longer a PR head)"; continue; fi
   if set_status "$sha" error "Codex review could not run; not retried: no longer a PR head"; then
     rec_mark "$STATE/$sha.retry-closed" || log "${sha:0:7}: cannot mark the closed retry"; log "${sha:0:7}: pending retry closed (no longer a PR head)"
