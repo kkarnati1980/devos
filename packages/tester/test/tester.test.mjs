@@ -400,6 +400,23 @@ test("AT3 (Codex PR357-r1): text is charged from our own copies, and a repeated 
   // r1-2: distinct wide head rows for tests outside the plan leave only an outcome each; their snapshots are dropped.
   const wide = (i) => ({ ...ok, testId: `AT${i + 2}`, ...Object.fromEntries(Array.from({ length: 500 }, (_, k) => [`k${k}`, k])) });
   assert.deepEqual(moduleStatus(H, plan, [ok, ...Array.from({ length: 9_000 }, (_, i) => wide(i))]), { status: "green" });
+  // r2-1: a head row is counted before it is read, and one whose own `testId` names no plan test is dropped uncopied:
+  // 9,000 distinct head rows of 2,000 extra fields each for other tests cost no copy, and the 10,001st head row is refused.
+  const otherWide = Array.from({ length: 9_000 }, (_, i) => Object.assign({ commitSha: H, testId: `AT${i + 2}` }, Object.fromEntries(Array.from({ length: 2_000 }, (_, k) => [`k${k}`, 0]))));
+  const tw = Date.now();
+  assert.deepEqual(moduleStatus(H, plan, [ok, ...otherWide]), { status: "green" });
+  assert.ok(Date.now() - tw < 3000, "head rows for other tests are not copied");
+  assert.equal(code(() => moduleStatus(H, plan, [...Array.from({ length: 10_000 }, (_, i) => ({ commitSha: H, testId: `AT${i + 2}` })), otherWide[0]])), "bad_input");
+  // r2-1: head rows naming a plan test have their own fields counted before they are copied (1 Mi per call).
+  const planWide = Array.from({ length: 600 }, () => Object.assign({ ...fail }, Object.fromEntries(Array.from({ length: 2_000 }, (_, k) => [`k${k}`, 0]))));
+  assert.equal(code(() => moduleStatus(H, plan, planWide)), "bad_input");
+  assert.equal(moduleStatus(H, plan, [ok, ...planWide.slice(0, 400)]).status, "blocked", "within the field budget a malformed row still blocks");
+  // r2-2: the plan and the rows share one 64 Mi text budget: a 40 Mi plan with a 40 Mi matching row is refused.
+  const big40 = testPlan({ contractTests: [t("AT1", null, { requirementIds: [`REQ1-${"Y".repeat(40 * 2 ** 20)}`] })], selected: [] });
+  const row40 = evidenceFor(H, big40.entries[0], { exitCode: 0, timedOut: false });
+  assert.equal(code(() => moduleStatus(H, big40, [row40])), "bad_input");
+  const big20 = testPlan({ contractTests: [t("AT1", null, { requirementIds: [`REQ1-${"Y".repeat(20 * 2 ** 20)}`] })], selected: [] });
+  assert.deepEqual(moduleStatus(H, big20, [evidenceFor(H, big20.entries[0], { exitCode: 0, timedOut: false })]), { status: "green" });
   // r1-4: a plan entry is read once; its lists are our copies, and an entry built from them judges rows as before.
   assert.deepEqual(moduleStatus(H, { entries: [{ ...a, command: [...a.command] }] }, [ok]), { status: "green" });
 });

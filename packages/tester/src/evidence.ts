@@ -68,6 +68,8 @@ const WS = /\s/;
  * validation and hashing stay linear in a bounded amount of text whatever strings the rows share.
  */
 const MAX_ROW_TEXT = 64 * 2 ** 20;
+/** Own fields of head rows naming a plan test, per call: 11 per row is 110,000 for 10,000 rows; 1 Mi leaves room. */
+const MAX_ROW_FIELDS = 2 ** 20;
 
 /**
  * Design note "One read per input value" (M3.3-a1, Codex PR289-r1–r3), here too: a caller's array is copied once by
@@ -263,7 +265,7 @@ type Outcome = { id: string; blocks: boolean; key: string | null } | null;
  * A row object listed again reuses its outcome: it is never read, charged, parsed or hashed again (Codex PR357-r1).
  * A hole, an accessor element or a Proxy list is `bad_input`, as before.
  */
-function headRows(head: string, evidence: unknown, wanted: (testId: string) => boolean, visit: (o: Outcome) => void): void {
+function headRows(head: string, evidence: unknown, wanted: (testId: string) => boolean, visit: (o: Outcome) => void, planText: number): void {
   const bad = (why: string): never => { throw new TesterError("bad_input", why); };
   let len: unknown;
   try {
@@ -285,7 +287,12 @@ function headRows(head: string, evidence: unknown, wanted: (testId: string) => b
   // blanks scanned in long names count against MAX_PAD_SCAN per call; past it the list is refused as malformed
   // (`bad_input`), so a call's work stays linear in a bounded amount of text whatever the rows share.
   let padScanned = 0;
-  let rowText = 0;
+  // Codex PR357-r2: one 64 Mi text budget per call, shared by the plan and the rows: the rows start where the plan
+  // left it, never with a fresh budget.
+  let rowText = planText;
+  // Codex PR357-r2: a head row's own fields are counted (one key list, no descriptor or value copied) before it is read
+  // as plain data, against MAX_ROW_FIELDS per call; past it the list is refused as malformed.
+  let fields = 0;
   // Codex PR357-r1: one outcome per head row object, at most MAX_HEAD_ROWS of them (each reference is counted), each a
   // plan id and a 64-hex key at most. Rows naming another commit are never memoised.
   const outcomes = new Map<object, Outcome>();
@@ -324,6 +331,7 @@ function headRows(head: string, evidence: unknown, wanted: (testId: string) => b
     // history row is never copied. One descriptor read; the row is never read again.
     // Codex PR351-r3: the row's `commitSha` is normalised once; the naming check below reuses it (never charged twice).
     let headName: { raw: string; low: string | null } | null = null;
+    let early: { raw: string; low: string | null } | null = null; // the row's `testId`, read before the snapshot
     try {
       if (typeof e === "object" && e !== null && !types.isProxy(e) && !Array.isArray(e)) {
         const proto: unknown = Object.getPrototypeOf(e);
@@ -335,6 +343,17 @@ function headRows(head: string, evidence: unknown, wanted: (testId: string) => b
         if (d !== undefined && "value" in d && typeof d.value === "string") {
           headName = { raw: d.value, low: low(d.value) };
           if (headName.low !== head) continue;
+          // Codex PR357-r2: the row names the head, so it is counted before anything else of it is read (the
+          // 10,001st head row is refused uncopied), and a row whose own data `testId` names no plan test has no
+          // effect: it is dropped by that one descriptor read, never copied (design note "Only head rows count").
+          counted();
+          const t = Object.getOwnPropertyDescriptor(e, "testId");
+          if (t !== undefined && "value" in t && typeof t.value === "string") {
+            early = { raw: t.value, low: low(t.value) };
+            if (early.low === null || !wanted(early.low)) { outcomes.set(e as object, null); visit(null); continue; }
+          }
+          fields += Reflect.ownKeys(e as object).length;
+          if (fields > MAX_ROW_FIELDS) bad("evidence rows hold more fields than any evidence needs");
         }
       }
     } catch (err) {
@@ -356,8 +375,8 @@ function headRows(head: string, evidence: unknown, wanted: (testId: string) => b
     // in upper case still names it.
     const commitName = headName !== null && headName.raw === own.commitSha ? headName.low : low(own.commitSha);
     if (commitName !== head) continue; // another commit: not evidence for this head (decision 5), never counted
-    counted();
-    const testName = low(own.testId);
+    if (headName === null) counted(); // a head row is counted once: above, or here when it was not named up front
+    const testName = early !== null && early.raw === own.testId ? early.low : low(own.testId);
     let outcome: Outcome = null;
     // Pre-review of #351 (low): a row naming no plan test is dropped before it is charged or parsed.
     if (testName !== null && wanted(testName)) {
@@ -404,8 +423,8 @@ export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Ev
   // Codex PR357-r1 (low): each entry is read once into a snapshot whose lists are our copies; the charge and the entry
   // are both built from that snapshot, so no entry or array of the caller's is read twice.
   let entries: (PlanEntry | null)[] | null = null;
+  let planText = 0;
   if (rawEntries !== null) {
-    let planText = 0;
     entries = [];
     for (const r of rawEntries) {
       const v = ownData(r);
@@ -438,7 +457,7 @@ export function moduleStatus(head: string, plan: TestPlan, evidence: readonly Ev
     if (o === null) return; // a row for no plan entry has no effect (decision 5a)
     if (o.blocks) failedIds.add(o.id);
     else if (o.key !== null && planKeys.has(o.key)) matchedKeys.add(o.key);
-  });
+  }, planText);
   for (const p of entries as PlanEntry[]) {
     const id = p.id.trim().toLowerCase();
     if (failedIds.has(id)) failing.push(p.id);
