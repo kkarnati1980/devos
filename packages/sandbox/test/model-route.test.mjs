@@ -194,8 +194,25 @@ test("AT7 (model route): the upstream call has a connect and an idle timeout, an
   const p5 = proxy({ ...fast, lookup: () => new Promise(() => {}) });
   const s5 = modelServer(p5.opts);
   const port5 = await listen(s5);
+  // An upstream whose TCP connect never completes (its socket stays connecting) is cut at the connect timeout.
+  let opens = 0;
+  const p6 = proxy({
+    ...fast,
+    modelRequest: (path, headers) => {
+      opens += 1;
+      return http.request({ method: "POST", path, headers, createConnection: () => { const s = new net.Socket(); s.connecting = true; return s; } });
+    },
+  });
+  const s6 = modelServer(p6.opts);
+  const port6 = await listen(s6);
   try {
     let t = Date.now();
+    const r6 = await fetch(`http://127.0.0.1:${port6}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(r6.status, 504);
+    assert.ok(Date.now() - t < 3000);
+    assert.equal(opens, 1, "no retry after a connect timeout");
+    assert.deepEqual(p6.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
+    t = Date.now();
     const r4 = await fetch(`http://127.0.0.1:${port4}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
     assert.equal(r4.status, 504);
     assert.ok(Date.now() - t < 3000);
@@ -207,7 +224,7 @@ test("AT7 (model route): the upstream call has a connect and an idle timeout, an
     assert.ok(Date.now() - t < 3000);
     assert.deepEqual(p5.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
   } finally {
-    for (const s of [s4, s5, stall.server]) s.close();
+    for (const s of [s4, s5, s6, stall.server]) s.close();
   }
 });
 

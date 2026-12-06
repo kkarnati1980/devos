@@ -182,7 +182,7 @@ function responseHeaders(h: http.IncomingHttpHeaders): Record<string, string | s
   return out;
 }
 
-type Ctx = { o: ModelRouteOptions; lookup: (host: string) => Promise<string[]>; open: ModelRequestOpener; connectMs: number; idleMs: number; release: () => void };
+type Ctx = { o: ModelRouteOptions; lookup: (host: string) => Promise<string[]>; open: ModelRequestOpener; connectMs: number; idleMs: number };
 
 /**
  * Design note "One owner per model call" (DEVOS-289 b2, after PR360-r3): one model request is one `ModelCall`. It owns
@@ -199,11 +199,12 @@ class ModelCall {
   private up: http.ClientRequest | null = null;
   private resp: http.IncomingMessage | null = null;
   private connectTimer: NodeJS.Timeout | null = null;
+  private destroyTimer: NodeJS.Timeout | null = null;
   private deadline = Infinity;
   private unhook: () => void = () => {};
   private readonly onClientIdle = (): void => this.fail(408, "idle-timeout");
 
-  constructor(private readonly c: Ctx, private readonly req: http.IncomingMessage, private readonly res: http.ServerResponse, private readonly apiPath: string, declared: number | null) {
+  constructor(private readonly c: Ctx, private readonly release: () => void, private readonly req: http.IncomingMessage, private readonly res: http.ServerResponse, private readonly apiPath: string, declared: number | null) {
     // A declared length sizes the first buffer up to 1 MiB only, so a length that is never sent holds little.
     this.buf = Buffer.allocUnsafe(Math.min(declared ?? BODY_START, 2 ** 20) || BODY_START);
     res.on("close", () => this.close());
@@ -227,7 +228,7 @@ class ModelCall {
   private close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.c.release();
+    this.release();
     if (this.connectTimer !== null) clearTimeout(this.connectTimer);
     this.connectTimer = null;
     this.res.setTimeout(0);
@@ -250,8 +251,8 @@ class ModelCall {
     this.res.end();
     if (status === 413) {
       // The 413 is sent before the request is closed, so the client sees it.
-      this.res.once("finish", () => this.req.destroy());
-      setTimeout(() => this.req.destroy(), 1000).unref();
+      this.res.once("finish", () => { if (this.destroyTimer !== null) clearTimeout(this.destroyTimer); this.req.destroy(); });
+      this.destroyTimer = setTimeout(() => this.req.destroy(), 1000).unref();
     } else this.req.resume();
   }
 
@@ -351,7 +352,6 @@ export function modelServer(o: ModelRouteOptions): http.Server {
     open: o.modelRequest ?? defaultModelRequest,
     connectMs: o.connectTimeoutMs ?? MODEL_CONNECT_MS,
     idleMs: o.idleTimeoutMs ?? MODEL_IDLE_MS,
-    release: () => { inflight -= 1; },
   };
   const prefix = "/anthropic/";
   return http.createServer((req, res) => {
@@ -376,7 +376,15 @@ export function modelServer(o: ModelRouteOptions): http.Server {
       if (declared !== undefined && !(/^[0-9]{1,10}$/.test(declared) && Number(declared) <= MAX_MODEL_BODY)) { deny(413, "too-large"); return; }
       if (inflight >= MAX_MODEL_INFLIGHT) { deny(429, "busy"); return; }
       inflight += 1;
-      new ModelCall(c, req, res, apiPath + query, declared === undefined ? null : Number(declared));
+      // Each call's release runs once, whoever calls it (its close(), or the catch below if the constructor throws).
+      let held = true;
+      const release = (): void => { if (held) { held = false; inflight -= 1; } };
+      try {
+        new ModelCall(c, release, req, res, apiPath + query, declared === undefined ? null : Number(declared));
+      } catch (e) {
+        release();
+        throw e;
+      }
     } catch {
       if (!res.headersSent) deny(500, "internal");
     }

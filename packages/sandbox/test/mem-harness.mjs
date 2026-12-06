@@ -13,7 +13,7 @@ const sink = http.createServer((q, r) => {
 sink.listen(0, "127.0.0.1", () => {
   const up = sink.address().port;
   const s = modelServer({
-    runId: "11111111-2222-4333-8444-555555555555", token: "A".repeat(43), modelKey: "k", log: () => {},
+    runId: "11111111-2222-4333-8444-555555555555", token: "A".repeat(43), modelKey: "k", log: () => {}, lookup: async () => ["93.184.216.34"],
     modelRequest: (path, headers) => http.request({ host: "127.0.0.1", port: up, method: "POST", path, headers }),
   });
   s.listen(0, "127.0.0.1", () => process.send({ port: s.address().port }));
