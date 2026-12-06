@@ -5,6 +5,8 @@ import http from "node:http";
 import net from "node:net";
 import { once } from "node:events";
 import { Duplex } from "node:stream";
+import { fork } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { modelServer, resolveModelHost } from "../dist/index.js";
 
 const RUN = "11111111-2222-4333-8444-555555555555";
@@ -1245,4 +1247,109 @@ test("AT7 (pre-review, \"Every timer on the port is the route's\"): a head that 
     srv.close();
     up.server.close();
   }
+});
+
+test("AT7 (model route): the upstream call has a connect and an idle timeout, and nothing is retried", { timeout: 20_000 }, async () => {
+  const fast = { connectTimeoutMs: 300, idleTimeoutMs: 300 };
+  // A model upstream that accepts the request and never answers is cut at the idle timeout.
+  const stall = await fakeModel("stall");
+  const p4 = proxy({ ...fast, modelRequest: toFake(stall.port) });
+  const s4 = modelServer(p4.opts);
+  const port4 = await listen(s4);
+  // A resolver that never answers is cut at the connect timeout.
+  const p5 = proxy({ ...fast, lookup: () => new Promise(() => {}) });
+  const s5 = modelServer(p5.opts);
+  const port5 = await listen(s5);
+  // An upstream whose TCP connect never completes (its socket stays connecting) is cut at the connect timeout.
+  let opens = 0;
+  const p6 = proxy({
+    ...fast,
+    modelRequest: (path, headers) => {
+      opens += 1;
+      return http.request({ method: "POST", path, headers, createConnection: () => { const s = new net.Socket(); s.connecting = true; return s; } });
+    },
+  });
+  const s6 = modelServer(p6.opts);
+  const port6 = await listen(s6);
+  try {
+    let t = Date.now();
+    const r6 = await fetch(`http://127.0.0.1:${port6}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(r6.status, 504);
+    let took = Date.now() - t;
+    assert.ok(took >= 250 && took < 3000, `connect cut after ${took} ms`);
+    assert.equal(opens, 1, "no retry after a connect timeout");
+    assert.deepEqual(p6.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
+    t = Date.now();
+    const r4 = await fetch(`http://127.0.0.1:${port4}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(r4.status, 504);
+    took = Date.now() - t;
+    assert.ok(took >= 250 && took < 3000, `idle cut after ${took} ms`);
+    assert.equal(stall.seen.length, 1, "the model request is not retried");
+    assert.ok(p4.logs.some((l) => l.reason === "idle-timeout"), JSON.stringify(p4.logs));
+    t = Date.now();
+    const r5 = await fetch(`http://127.0.0.1:${port5}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(r5.status, 504);
+    took = Date.now() - t;
+    assert.ok(took >= 250 && took < 3000, `lookup cut after ${took} ms`);
+    assert.deepEqual(p5.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
+  } finally {
+    for (const s of [s4, s5, s6, stall.server]) s.close();
+  }
+});
+
+// Design note "A test's child is the test's to end" (Codex PR375-r3): node:test's timeout does not interrupt a pending
+// await, so a `finally` after one never runs if the child stops answering. The child is killed by `t.after`, which runs
+// when the case ends for any reason (a timeout included), and every wait on it is bounded and fails if it exits.
+const childReply = (child, what, ms) => new Promise((resolve, reject) => {
+  const done = (fn, v) => { clearTimeout(timer); child.off("message", onMsg); child.off("exit", onExit); fn(v); };
+  const onMsg = (m) => done(resolve, m);
+  const onExit = (code) => done(reject, new Error(`the memory harness exited while waiting for ${what} (${code})`));
+  const timer = setTimeout(() => done(reject, new Error(`the memory harness did not report ${what} within ${ms} ms`)), ms);
+  child.on("message", onMsg);
+  child.once("exit", onExit);
+});
+
+test("AT6 (Codex PR360-r2): repeated bodies at the size and value limits keep the proxy under half its 512 MB", { timeout: 60_000 }, async (t) => {
+  const LIMIT = 8 * 2 ** 20;
+  // The proxy image's own Node flags (its ENTRYPOINT), so the test measures what the container runs.
+  const entry = JSON.parse(readFileSync(new URL("../proxy.Dockerfile", import.meta.url), "utf8").match(/^ENTRYPOINT (\[.*\])$/m)[1]);
+  const execArgv = entry.slice(1, -1);
+  assert.ok(execArgv.includes("--max-old-space-size=96"), JSON.stringify(entry));
+  const child = fork(new URL("./mem-harness.mjs", import.meta.url), { execArgv });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+  // A harness that exits at startup, or never reports its port, fails the case instead of leaving it waiting.
+  const { port } = await childReply(child, "its port", 10_000);
+  const send = (buf) => new Promise((resolve, reject) => {
+    const rq = http.request({ host: "127.0.0.1", port, method: "POST", path: `/anthropic/${"A".repeat(43)}/v1/messages`, headers: { "content-length": buf.length } });
+    rq.on("response", (r) => { r.resume(); r.on("end", () => resolve(r.statusCode)); });
+    rq.on("error", reject);
+    rq.setTimeout(10_000, () => rq.destroy(new Error("the memory harness did not answer within 10 s")));
+    rq.end(buf);
+  });
+  const textBody = (fill) => {
+    const head = '{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"';
+    const tail = '"}]}]}';
+    return Buffer.concat([Buffer.from(head), fill(LIMIT - head.length - tail.length), Buffer.from(tail)]);
+  };
+  // One plain ASCII text block at the limit (a pasted document or an image).
+  const ascii = textBody((n) => Buffer.alloc(n, 0x61));
+  // The same with one three-byte character, so every string is two bytes per character in memory.
+  const mixed = textBody((n) => Buffer.concat([Buffer.from("\u4e00"), Buffer.alloc(n - 3, 0x61)]));
+  // Nearly the value limit, filled to the size limit with a three-byte character.
+  const head = '{"model":"m","messages":[' + '"\u4e00",'.repeat(199_000) + '"';
+  const room = LIMIT - Buffer.byteLength(head) - 3;
+  const many = Buffer.from(head + "\u4e00".repeat(Math.floor(room / 3)) + '"]}', "utf8");
+  // Invalid UTF-8 inside a string is refused, never decoded into replacement characters and forwarded larger.
+  const invalid = textBody((n) => Buffer.alloc(n, 0xff));
+  for (const b of [ascii, mixed, many, invalid]) assert.ok(b.length <= LIMIT, String(b.length));
+  for (let i = 0; i < 4; i++) {
+    for (const b of [ascii, mixed, many]) assert.equal(await send(b), 200);
+    assert.equal(await send(invalid), 403);
+  }
+  // Each request above and this report are bounded (one 8 MiB body takes well under a second), so a harness that stops answering fails the case.
+  child.send("hwm");
+  const { hwmMb, maxSeen } = await childReply(child, "its peak memory", 10_000);
+  assert.ok(hwmMb > 0, "peak memory is readable");
+  assert.ok(maxSeen <= LIMIT, `the largest body forwarded was ${maxSeen} bytes`);
+  assert.ok(hwmMb < 256, `peak resident memory ${hwmMb.toFixed(0)} MB is not under half the proxy's 512 MB`);
 });

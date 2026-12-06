@@ -420,7 +420,9 @@ class ModelCall {
     this.res.writeHead(resp.statusCode ?? 502, responseHeaders(resp.headers));
     this.decide("allow", "model-route");
     this.allowed = true;
-    resp.on("data", (d: Buffer) => {
+    // Pre-review (#373, low): the upstream response's events go through `guard` like every other event of the call, so
+    // an unexpected throw fails this one call (`internal`) instead of escaping into the HTTP parser.
+    resp.on("data", (d: Buffer) => this.guard(() => {
       if (this.closed) return;
       const out = scan.push(d);
       if (out === null) { this.fail(502, "key-in-response"); return; }
@@ -446,16 +448,18 @@ class ModelCall {
         this.res.once("drain", drained);
         sock.once("drain", drained);
       }
-    });
-    resp.on("end", () => {
+    }));
+    resp.on("end", () => this.guard(() => {
       if (this.closed) return;
       // Codex PR366-r2 (M2): the upstream is done and released, but the slot waits for the response's `close`; the last
       // bytes may still be queued behind a client that stopped reading, so delivery is timed until then (design note
       // "Delivery is timed by delivery", Codex PR369-r2: never by the socket's idle timer, which inbound bytes refresh).
+      // The scan's tail is taken before `close()`, so a throw from it still fails the call through `guard` (pre-review L1).
+      const last = scan.end();
       this.close();
-      this.res.end(scan.end());
+      this.res.end(last);
       if (this.resOpen) this.watchDelivery(() => { this.decide("deny", "idle-timeout"); this.cut(); });
-    });
+    }));
   }
 }
 
