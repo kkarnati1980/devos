@@ -77,9 +77,21 @@ class Relay {
   private held = 0;
   private stopped = false;
   private idle: (() => void) | null = null;
-  /** `onThrow` is the attempt's `internal()`: a throw on a relay path closes that attempt only (pre-review b1b). */
-  constructor(private readonly from: net.Socket, private readonly to: net.Socket, private readonly onThrow: () => void) {
+  private stall: NodeJS.Timeout | null = null;
+  /**
+   * `onThrow` is the attempt's `internal()`: a throw on a relay path closes that attempt only (pre-review b1b).
+   * `onStall` (Codex PR364-r1): a held chunk whose next slice does not complete within `idleMs` is a stalled receiver,
+   * in every state, also while draining when the sockets' own idle timers are off.
+   */
+  constructor(
+    private readonly from: net.Socket, private readonly to: net.Socket, private readonly onThrow: () => void,
+    private readonly idleMs: number, private readonly onStall: () => void,
+  ) {
     from.on("data", (d: Buffer) => this.guard(() => this.send(d)));
+  }
+  private arm(): void {
+    if (this.stall !== null) clearTimeout(this.stall);
+    this.stall = this.held > 0 && !this.stopped ? setTimeout(() => this.guard(this.onStall), this.idleMs) : null;
   }
   private guard(f: () => void): void {
     try { f(); } catch { this.onThrow(); }
@@ -88,16 +100,21 @@ class Relay {
   stop(): void {
     this.stopped = true;
     this.idle = null;
+    this.arm();
     this.from.resume();
   }
+  /** Whether this direction still carries data (not stopped). */
+  live(): boolean { return !this.stopped; }
   send(d: Buffer): void {
     if (d.length === 0 || this.stopped) return;
     this.held += 1;
     this.from.pause();
     const next = (i: number): void => {
       if (this.to.destroyed || this.stopped) return;
+      this.arm(); // each completed slice is progress
       if (i >= d.length) {
         this.held -= 1;
+        this.arm();
         if (this.held === 0) {
           this.from.resume();
           const cb = this.idle;
@@ -191,6 +208,8 @@ class Attempt {
     if (this.lookupTimer !== null) clearTimeout(this.lookupTimer);
     this.lookupTimer = null;
     this.first = Buffer.alloc(0);
+    this.toUp?.stop();
+    this.toClient?.stop();
     if (this.upstream !== null) {
       this.upstream.destroy();
     }
@@ -206,6 +225,9 @@ class Attempt {
       }
       const pre = egressDecision(this.host, this.port, this.o.hosts, []);
       if (!pre.allow && pre.reason !== "no-address") { this.refuse(403, "Forbidden", pre.reason); return; }
+      // Codex PR364-r1: the server's `head` is bounded before any lookup, like every later byte before the 200.
+      this.held();
+      if (this.state === "done") return;
       this.start();
     } catch {
       this.internal();
@@ -307,12 +329,14 @@ class Attempt {
         this.held();
         return;
       case "client-end":
-        if (s === "relaying") { // pass the half-close on, after what the client sent has been written
+        // Pass the half-close on, after what the client sent has been written; also while draining (Codex PR364-r1),
+        // unless the upload has stopped because the upstream has gone.
+        if (s === "relaying" || s === "draining") {
           const up = this.upstream as net.Socket;
-          this.toUp?.whenIdle(() => { if (!up.destroyed) up.end(); });
+          if (this.toUp?.live()) this.toUp.whenIdle(() => { if (!up.destroyed) up.end(); });
           return;
         }
-        if (s !== "draining") this.finish(); // a client that leaves before relaying ends the attempt at once
+        this.finish(); // a client that leaves before relaying ends the attempt at once
         return;
       case "up-end":
         if (s === "relaying") {
@@ -376,8 +400,9 @@ class Attempt {
     this.first = Buffer.alloc(0);
     // The whole buffer is relayed, so bytes after the first record (TLS 1.3 early data) go with it. The ends are passed
     // on by the state machine, not by the relays.
-    this.toUp = new Relay(this.client, up, () => this.internal());
-    this.toClient = new Relay(up, this.client, () => this.internal());
+    const stalled = (): void => this.on({ t: "idle" });
+    this.toUp = new Relay(this.client, up, () => this.internal(), this.o.idleMs, stalled);
+    this.toClient = new Relay(up, this.client, () => this.internal(), this.o.idleMs, stalled);
     this.toUp.send(first);
   }
 }

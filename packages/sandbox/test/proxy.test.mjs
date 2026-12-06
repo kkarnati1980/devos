@@ -43,9 +43,9 @@ async function echoUpstream() {
 }
 
 /** Send a raw CONNECT and return { status, socket } once the proxy's status line arrives. */
-function connect(port, target, headers = {}) {
+function connect(port, target, headers = {}, sockOpts = {}) {
   return new Promise((resolve, reject) => {
-    const s = net.connect(port, "127.0.0.1");
+    const s = net.connect({ port, host: "127.0.0.1", ...sockOpts });
     let buf = "";
     s.on("error", reject);
     s.on("data", function onData(d) {
@@ -158,11 +158,13 @@ test("AT5: CONNECT tunnels only to a listed host on 443 with the run's token", a
     for (const l of p.logs) assert.deepEqual(Object.keys(l).sort(), ["decision", "host", "port", "reason", "runId"]);
     assert.ok(!JSON.stringify(p.logs).includes(TOKEN), "no token in a log line");
     // Pre-review: a refused CONNECT socket is closed even when the client never closes its side.
-    const held = await connect(port, "unlisted.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    // Codex PR364-r1 (low): the client really allows half-open, so only the proxy's backstop (1 s) can close it.
+    const held = await connect(port, "unlisted.example:443", { "Proxy-Authorization": auth(TOKEN) }, { allowHalfOpen: true });
     held.socket.on("end", () => {}); // keep our side open (half-open)
     const tc = Date.now();
     await once(held.socket, "close");
     assert.ok(Date.now() - tc < 3000);
+    assert.ok(Date.now() - tc >= 700, "closed by the proxy's backstop, not by the client");
     // A plain HTTP request through the proxy is refused.
     const res = await fetch(`http://127.0.0.1:${port}/`, { headers: { "proxy-authorization": auth(TOKEN) } });
     assert.equal(res.status, 405);
@@ -598,5 +600,83 @@ test("AT7 (pre-review b1b): a draining client that never reads but keeps sending
   } finally {
     if (drip !== null) clearInterval(drip);
     srv.close();
+  }
+});
+
+test("AT5/AT7 (Codex PR364-r1): bytes before the 200, a half-close while draining, and an upload stalled while draining", async () => {
+  // 1. A CONNECT whose own packet carries more than one record is refused before any lookup.
+  const p1 = proxy();
+  const s1 = connectServer(p1.opts);
+  const port1 = await listen(s1);
+  // 2. After the upstream has answered and ended, the client's half-close reaches the upstream as an end, not a teardown.
+  const p2 = proxy();
+  let upEnded = false;
+  p2.opts.dial = () => {
+    const fake = new Duplex({
+      allowHalfOpen: true,
+      read() {},
+      write(_c, _e, cb) { if (!fake.answered) { fake.answered = true; fake.push(Buffer.from("answer")); fake.push(null); } cb(); },
+      final(cb) { upEnded = true; cb(); },
+    });
+    fake.on("error", () => {});
+    fake.setTimeout = () => fake;
+    setImmediate(() => fake.emit("connect"));
+    return fake;
+  };
+  const s2 = connectServer(p2.opts);
+  const port2 = await listen(s2);
+  // 3. After the upstream has answered and ended, an upload it stops reading is cut at the idle limit, not the backstop.
+  const IDLE = 300;
+  const p3 = proxy({ idleTimeoutMs: IDLE });
+  p3.opts.dial = () => {
+    const fake = new Duplex({
+      allowHalfOpen: true,
+      read() {},
+      write(_c, _e, cb) { if (!fake.answered) { fake.answered = true; fake.push(Buffer.from("answer")); fake.push(null); cb(); } }, // then never reads
+    });
+    fake.on("error", () => {});
+    fake.setTimeout = () => fake;
+    setImmediate(() => fake.emit("connect"));
+    return fake;
+  };
+  const s3 = connectServer(p3.opts);
+  const port3 = await listen(s3);
+  try {
+    const c = net.connect(port1, "127.0.0.1");
+    c.on("error", () => {});
+    await once(c, "connect");
+    let reply = "";
+    c.on("data", (d) => { reply += d.toString("latin1"); });
+    c.write(Buffer.concat([Buffer.from(`CONNECT listed.example:443 HTTP/1.1\r\nHost: listed.example:443\r\nProxy-Authorization: ${auth(TOKEN)}\r\n\r\n`), Buffer.alloc(5 + 16384 + 1, 0x16)]));
+    await new Promise((r) => { c.once("close", r); setTimeout(r, 3000).unref(); });
+    assert.ok(!reply.startsWith("HTTP/1.1 200"), "no 200 for an oversized head");
+    assert.deepEqual(p1.looked, [], "nothing resolved");
+    assert.deepEqual(p1.logs.map((l) => `${l.decision} ${l.reason}`), ["deny sni"]);
+    c.destroy();
+
+    const t2 = await connect(port2, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) }, { allowHalfOpen: true });
+    t2.socket.on("error", () => {});
+    t2.socket.write(hello("listed.example"));
+    t2.socket.resume();
+    await new Promise((r) => { t2.socket.once("end", r); setTimeout(r, 3000).unref(); });
+    t2.socket.end(Buffer.from("more upload"));
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(upEnded, true, "the half-close while draining reached the upstream as an end");
+    assert.deepEqual(p2.logs.map((l) => `${l.decision} ${l.reason}`), ["allow listed"]);
+    t2.socket.destroy();
+
+    const t3 = await connect(port3, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    t3.socket.on("error", () => {});
+    t3.socket.resume();
+    t3.socket.write(hello("listed.example"));
+    await new Promise((r) => setTimeout(r, 100));
+    const started = Date.now();
+    t3.socket.write(Buffer.alloc(1024 * 1024, 8));
+    await new Promise((r) => { t3.socket.once("close", r); setTimeout(r, 10_000).unref(); });
+    const took = Date.now() - started;
+    assert.ok(took < IDLE * 10 - 500, `a stalled upload is cut near the idle limit, not the backstop (${took} ms)`);
+    assert.deepEqual(p3.logs.map((l) => `${l.decision} ${l.reason}`), ["allow listed"]);
+  } finally {
+    for (const s of [s1, s2, s3]) s.close();
   }
 });
