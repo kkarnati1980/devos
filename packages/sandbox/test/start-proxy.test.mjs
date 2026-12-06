@@ -64,7 +64,7 @@ function rawConnect(port, headers = {}) {
   });
 }
 
-test("AT6: the entry point pins the container's key file and ports", () => {
+test("AT6: the entry point pins the container's key file and ports", { timeout: 20_000 }, () => {
   assert.equal(KEY_FILE, "/run/devos/model-key");
   assert.equal(MODEL_PORT, 8080);
   assert.equal(PROXY_PORT, 3128);
@@ -83,7 +83,7 @@ test("AT6: the entry point pins the container's key file and ports", () => {
   assert.match(src, /process\.exit\(1\)/, "a start failure exits 1");
 });
 
-test("AT6: startProxy reads the key from its file, serves the model route on its port and the CONNECT listener on its own", async () => {
+test("AT6: startProxy reads the key from its file, serves the model route on its port and the CONNECT listener on its own", { timeout: 20_000 }, async () => {
   const fake = await fakeModel();
   const echo = net.createServer((c) => { c.on("error", () => {}); c.pipe(c); });
   echo.listen(0, "127.0.0.1");
@@ -132,7 +132,7 @@ test("AT6: startProxy reads the key from its file, serves the model route on its
   }
 });
 
-test("AT6: a missing, unreadable or bad key file is a start failure with nothing listening", async (t) => {
+test("AT6: a missing, unreadable or bad key file is a start failure with nothing listening", { timeout: 20_000 }, async (t) => {
   const cases = [["missing", null, "key file unreadable"], ["bad content", "has space\n", "key file content"]];
   if (process.getuid?.() !== 0) cases.push(["unreadable", `${FILE_KEY}\n`, "key file unreadable"]);
   for (const [name, content, reason] of cases) {
@@ -154,7 +154,7 @@ test("AT6: a missing, unreadable or bad key file is a start failure with nothing
   }
 });
 
-test("AT6: a busy model port is a start failure that names the port, and the CONNECT listener is closed again", async () => {
+test("AT6: a busy model port is a start failure that names the port, and the CONNECT listener is closed again", { timeout: 20_000 }, async () => {
   const k = keyDir();
   const busy = net.createServer().listen(0, "127.0.0.1");
   await once(busy, "listening");
@@ -168,6 +168,52 @@ test("AT6: a busy model port is a start failure that names the port, and the CON
     await new Promise((res) => probe.close(res));
   } finally {
     busy.close();
+    rmSync(k.dir, { recursive: true, force: true });
+  }
+});
+
+test("AT6: the built entry point exits 1 with one start-failed line when its key file is missing", { timeout: 20_000 }, async (t) => {
+  // Pre-review pass 2 (low): the exit code is what the launcher reads, so it is checked by running `dist/proxy-main.js`.
+  // The real KEY_FILE does not exist outside the proxy image, so a valid environment fails on the key file, before listening.
+  const { existsSync } = await import("node:fs");
+  if (existsSync(KEY_FILE)) { t.skip(`${KEY_FILE} exists on this host`); return; }
+  const { spawn } = await import("node:child_process");
+  const child = spawn(process.execPath, [new URL("../dist/proxy-main.js", import.meta.url).pathname], {
+    env: { PATH: process.env.PATH ?? "", ...env() }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  let out = "";
+  let err = "";
+  child.stdout.on("data", (d) => { out += d; });
+  child.stderr.on("data", (d) => { err += d; });
+  const [code] = await once(child, "exit");
+  assert.equal(code, 1);
+  assert.equal(err, `${JSON.stringify({ event: "egress-proxy-start-failed", reason: "key file unreadable" })}\n`);
+  assert.equal(out, "");
+});
+
+test("AT6: an accept failure after start reports one line and the route keeps serving", { timeout: 20_000 }, async () => {
+  const fake = await fakeModel();
+  const k = keyDir();
+  const reports = [];
+  const started = await startProxy({
+    env: env(), keyFile: k.file, proxyPort: 0, modelPort: 0, host: "127.0.0.1", log: () => {}, report: (l) => reports.push(l),
+    lookup: async () => [PUBLIC],
+    modelRequest: (path, headers) => http.request({ host: "127.0.0.1", port: fake.port, method: "POST", path, headers }),
+  });
+  try {
+    assert.ok(!("error" in started), JSON.stringify(started));
+    const e = Object.assign(new Error("accept"), { code: "EMFILE" });
+    started.model.emit("error", e);
+    started.proxy.emit("error", e);
+    assert.deepEqual(reports, Array(2).fill(JSON.stringify({ event: "egress-proxy-accept-failed", reason: "EMFILE" })));
+    const res = await fetch(`http://127.0.0.1:${started.model.address().port}/anthropic/${TOKEN}/v1/messages`, {
+      method: "POST", body: JSON.stringify({ model: "m" }), headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+  } finally {
+    if (!("error" in started)) await started.close();
+    fake.server.close();
     rmSync(k.dir, { recursive: true, force: true });
   }
 });
