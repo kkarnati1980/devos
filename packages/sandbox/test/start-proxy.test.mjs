@@ -69,6 +69,11 @@ test("AT6: the entry point pins the container's key file and ports", () => {
   assert.equal(MODEL_PORT, 8080);
   assert.equal(PROXY_PORT, 3128);
   const src = readFileSync(new URL("../src/proxy-main.ts", import.meta.url), "utf8");
+  // Where the constants come from is pinned too (pre-review): no local KEY_FILE or port can stand in for them.
+  assert.match(src, /^import \{ MODEL_PORT, PROXY_PORT \} from "\.\/plan\.js";$/m);
+  assert.match(src, /^import \{ KEY_FILE, startProxy \} from "\.\/start-proxy\.js";$/m);
+  assert.equal((src.match(/^import /gm) ?? []).length, 2, "proxy-main.ts imports only those two");
+  assert.doesNotMatch(src, /\b(const|let|var)\s+(KEY_FILE|MODEL_PORT|PROXY_PORT)\b/, "no local stand-in for the constants");
   const calls = src.match(/startProxy\(\{[^}]*\}\)/g) ?? [];
   assert.equal(calls.length, 1, "proxy-main.ts makes exactly one startProxy call");
   for (const part of ["env: process.env", "keyFile: KEY_FILE", "proxyPort: PROXY_PORT", "modelPort: MODEL_PORT"]) {
@@ -80,20 +85,28 @@ test("AT6: the entry point pins the container's key file and ports", () => {
 
 test("AT6: startProxy reads the key from its file, serves the model route on its port and the CONNECT listener on its own", async () => {
   const fake = await fakeModel();
+  const echo = net.createServer((c) => { c.on("error", () => {}); c.pipe(c); });
+  echo.listen(0, "127.0.0.1");
+  await once(echo, "listening");
   const k = keyDir();
   const e = env();
   const logs = [];
+  // Two fixed, distinct ports (pre-review): each listener must be on the port it was given, not merely on some port.
+  const modelPort = await freePort();
+  let proxyPort = await freePort();
+  while (proxyPort === modelPort) proxyPort = await freePort();
+  const dialled = [];
   const started = await startProxy({
-    env: e, keyFile: k.file, proxyPort: 0, modelPort: 0, host: "127.0.0.1", log: (x) => logs.push(x), report: () => {},
+    env: e, keyFile: k.file, proxyPort, modelPort, host: "127.0.0.1", log: (x) => logs.push(x), report: () => {},
     lookup: async () => [PUBLIC],
+    dial: (addr, port) => { dialled.push([addr, port]); return net.connect(echo.address().port, "127.0.0.1"); },
     modelRequest: (path, headers) => http.request({ host: "127.0.0.1", port: fake.port, method: "POST", path, headers }),
   });
   try {
     assert.ok(!("error" in started), JSON.stringify(started));
     assert.equal(e.DEVOS_PROXY_TOKEN, undefined, "the token is removed from the environment once read");
-    const modelPort = started.model.address().port;
-    const proxyPort = started.proxy.address().port;
-    assert.notEqual(modelPort, proxyPort);
+    assert.equal(started.model.address().port, modelPort, "the model route listens on modelPort");
+    assert.equal(started.proxy.address().port, proxyPort, "the CONNECT listener listens on proxyPort");
     const res = await fetch(`http://127.0.0.1:${modelPort}/anthropic/${TOKEN}/v1/messages`, {
       method: "POST", body: JSON.stringify({ model: "m" }),
       headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "sandbox-key" },
@@ -102,9 +115,11 @@ test("AT6: startProxy reads the key from its file, serves the model route on its
     await res.text();
     assert.equal(fake.seen.length, 1);
     assert.equal(fake.seen[0].headers["x-api-key"], FILE_KEY, "the upstream gets the key file's contents (trimmed)");
-    // The CONNECT listener answers on its own port: without the run's token it is refused, with it it is checked.
+    // The CONNECT listener answers on its own port: without the run's token it is refused, with it a listed host is tunnelled.
     assert.equal(await rawConnect(proxyPort), 407);
     assert.equal(await rawConnect(proxyPort, { "Proxy-Authorization": auth(TOKEN + "x") }), 407);
+    assert.equal(await rawConnect(proxyPort, { "Proxy-Authorization": auth(TOKEN) }), 200, "the run's token, read from the env, opens a tunnel");
+    assert.deepEqual(dialled, [[PUBLIC, 443]]);
     // The model route is not served on the CONNECT port.
     const wrong = await fetch(`http://127.0.0.1:${proxyPort}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" }).catch(() => null);
     assert.ok(wrong === null || wrong.status !== 200, "the CONNECT port does not forward model calls");
@@ -112,6 +127,7 @@ test("AT6: startProxy reads the key from its file, serves the model route on its
   } finally {
     if (!("error" in started)) await started.close();
     fake.server.close();
+    echo.close();
     rmSync(k.dir, { recursive: true, force: true });
   }
 });

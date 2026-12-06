@@ -71,7 +71,12 @@ export async function startProxy(o: StartProxyOptions): Promise<StartedProxy | {
         resolve(`port ${port} ${errCode(err)}`);
       });
       server.once("listening", () => { listening = true; resolve(null); });
-      server.listen(port, host);
+      // A synchronous throw (a bad port value) is a start failure like any other, so the other listener is still closed.
+      try {
+        server.listen(port, host);
+      } catch (err) {
+        resolve(`port ${String(port)} ${err instanceof Error && "code" in err ? errCode(err as NodeJS.ErrnoException) : "unknown"}`);
+      }
     });
   const [a, b] = await Promise.all([listen(proxy, o.proxyPort), listen(model, o.modelPort)]);
   const closeAll = async (): Promise<void> => {
