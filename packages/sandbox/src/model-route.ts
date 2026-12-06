@@ -121,7 +121,8 @@ const defaultModelRequest: ModelRequestOpener = (path, headers, address) =>
   https.request({ host: address, port: 443, method: "POST", path, headers: { ...headers, host: MODEL_HOST }, servername: MODEL_HOST, agent: false });
 
 
-type Ctx = { o: ModelRouteOptions; hosts: HostLookup; open: ModelRequestOpener; connectMs: number; idleMs: number };
+/** `left`: sockets whose client sent a FIN after a pipelined CONNECT (set before the socket is destroyed). */
+type Ctx = { o: ModelRouteOptions; hosts: HostLookup; open: ModelRequestOpener; connectMs: number; idleMs: number; left: WeakSet<net.Socket> };
 
 /**
  * Design note "One owner per model call" (DEVOS-289 b2, after PR360-r3): one model request is one `ModelCall`. It owns
@@ -239,6 +240,19 @@ class ModelCall {
     this.releaseIfDone();
   }
 
+  /**
+   * Design note "Gone is checked, not only heard" (Codex PR370-r3): a call never decides to open or send anything from
+   * events alone, because the event that says the client left (`close`) can arrive after the step that needed it. Just
+   * before taking the lookup's answer, opening the upstream or sending the body, it reads the client's state directly:
+   * the socket destroyed, its read side ended (a FIN) or its write side ended (the server is closing it), the response
+   * destroyed, or the socket marked as left by the CONNECT handler. (Not `req.destroyed`: a request auto-destroys once
+   * its body is read, while its client is still there.)
+   */
+  private clientGone(): boolean {
+    const s = this.req.socket;
+    return this.closed || !this.resOpen || s.destroyed || s.readableEnded || s.writableEnded || this.res.destroyed || this.c.left.has(s);
+  }
+
   /** Delivered bytes so far: those the socket has handed to the kernel (its own buffer excluded). */
   private progress(): number {
     const s = this.req.socket;
@@ -320,8 +334,10 @@ class ModelCall {
     // Codex PR366-r2 (M1): the lookup is the proxy's; `close()` removes this call's waiter, so nothing keeps it.
     this.body = body;
     this.headers = headers;
+    if (this.clientGone()) { this.close(); return; } // no lookup is started for a client that has already left
     this.unwait = this.c.hosts.wait((a) => {
       this.unwait = () => {};
+      if (this.clientGone()) { this.close(); return; } // "Gone is checked, not only heard": nothing answers a gone client
       if ("address" in a) this.guard(() => this.upstream(a.address));
       else if (performance.now() >= this.deadline) this.fail(504, "connect-timeout"); // a late failure is a timeout too
       else this.fail(502, a.reason);
@@ -333,7 +349,7 @@ class ModelCall {
    * is attached on the line `open` returns, before it can emit anything (an error or `socket` on the next tick).
    */
   private upstream(address: string): void {
-    if (this.closed) return; // the client left during the lookup: nothing is opened or sent
+    if (this.clientGone()) { this.close(); return; } // the client left during the lookup: nothing is opened or sent
     if (performance.now() >= this.deadline) { this.fail(504, "connect-timeout"); return; }
     const body = this.body;
     this.body = Buffer.alloc(0);
@@ -352,6 +368,7 @@ class ModelCall {
     r.on("socket", (s: net.Socket) => this.guard(() => this.socket(s)));
     r.on("response", (resp: http.IncomingMessage) => this.guard(() => this.response(resp)));
     this.up = r;
+    if (this.clientGone()) { this.close(); return; } // checked again before the body is sent (close() destroys `r`)
     r.end(body);
   }
 
@@ -448,6 +465,7 @@ export function modelServer(options: ModelRouteOptions): http.Server {
     open: o.modelRequest ?? defaultModelRequest,
     connectMs: o.connectTimeoutMs ?? MODEL_CONNECT_MS,
     idleMs: o.idleTimeoutMs ?? MODEL_IDLE_MS,
+    left: new WeakSet<net.Socket>(),
   };
   // Design note "A refusal waits its turn" (Codex PR370-r1, low): Node can emit `connect` for a CONNECT pipelined behind
   // a model POST on the same socket. Its raw 404 must not cut into that response, so each socket counts its open
@@ -516,7 +534,9 @@ export function modelServer(options: ModelRouteOptions): http.Server {
     // when it hands the socket to `connect`, and that handler is what turns a client's FIN into the abort a call
     // watches for. Without it a call still waiting on the lookup would open the upstream for a client that left. A FIN
     // here is the client leaving, exactly as on a plain socket, so the socket is destroyed and every call on it closes.
-    sock.once("end", () => sock.destroy());
+    // Design note "Gone is checked, not only heard": the mark is set before the destroy, so a call that checks its client
+    // between the FIN and the socket's `close` sees it as gone.
+    sock.once("end", () => { c.left.add(sock); sock.destroy(); });
     const refuse = (): void => {
       if (sock.destroyed) return;
       // Destroyed once written: a half-open client that never closes its side must not keep the socket (pre-review).

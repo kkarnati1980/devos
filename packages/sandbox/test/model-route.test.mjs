@@ -956,3 +956,54 @@ test("AT6/AT7 (Codex PR370-r2, design note \"A client that leaves is seen after 
     srv.close();
   }
 });
+
+// Design note "Gone is checked, not only heard" (Codex PR370-r3): the lookup answers inside the window between the
+// client's FIN and the socket's `close`. Each ordering must open nothing and log `deny client-closed`.
+async function finWindow({ connect, hook }) {
+  let answer;
+  let asked = false;
+  let opened = 0;
+  const p = proxy({
+    lookup: async () => { asked = true; await new Promise((r) => { answer = r; }); return [PUBLIC]; },
+    modelRequest: (path, headers) => { opened += 1; return http.request({ host: "127.0.0.1", port: 1, method: "POST", path, headers }); },
+  });
+  const srv = modelServer(p.opts);
+  // `hook` attaches the answer to the server side of the client's socket, at the moment the case names.
+  hook(srv, () => answer([PUBLIC]));
+  const port = await listen(srv);
+  try {
+    const sock = net.connect({ port, host: "127.0.0.1", allowHalfOpen: true });
+    sock.on("error", () => {});
+    await once(sock, "connect");
+    sock.resume();
+    sock.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}` +
+      (connect ? "CONNECT api.anthropic.com:443 HTTP/1.1\r\nhost: api.anthropic.com:443\r\n\r\n" : ""));
+    while (!asked || answer === undefined) await new Promise((r) => setTimeout(r, 5));
+    sock.end(); // a FIN: the answer is delivered from inside the server's handling of it
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(opened, 0, "nothing is opened for a call whose client has left");
+    assert.ok(p.logs.some((l) => l.decision === "deny" && l.reason === "client-closed"), JSON.stringify(p.logs));
+    assert.ok(!p.logs.some((l) => l.decision === "allow"), JSON.stringify(p.logs));
+    sock.destroy();
+  } finally {
+    srv.close();
+  }
+}
+const onServerSocketEnd = (deliver) => (srv, go) => srv.on("connection", (s) => s.once("end", () => deliver(go)));
+
+test("AT6/AT7 (Codex PR370-r3, \"Gone is checked, not only heard\"): after a CONNECT, a lookup answered in the FIN's own tick opens nothing", { timeout: 10_000 }, async () => {
+  await finWindow({ connect: true, hook: onServerSocketEnd((go) => go()) });
+});
+
+test("AT6/AT7 (Codex PR370-r3, \"Gone is checked, not only heard\"): after a CONNECT, a lookup answered on the next setImmediate after the FIN opens nothing", { timeout: 10_000 }, async () => {
+  await finWindow({ connect: true, hook: onServerSocketEnd((go) => setImmediate(go)) });
+});
+
+test("AT6/AT7 (Codex PR370-r3, \"Gone is checked, not only heard\"): after a CONNECT, a lookup answered right after the socket is destroyed, before its close, opens nothing", { timeout: 10_000 }, async () => {
+  // This `connect` listener is added after the route's, so its `end` listener runs after the route's destroy.
+  await finWindow({ connect: true, hook: (srv, go) => srv.on("connect", (_req, s) => s.once("end", () => { assert.ok(s.destroyed); go(); })) });
+});
+
+test("AT6/AT7 (\"Gone is checked, not only heard\"): without a CONNECT, a lookup answered in the FIN's own tick opens nothing", { timeout: 10_000 }, async () => {
+  await finWindow({ connect: false, hook: onServerSocketEnd((go) => go()) });
+});
