@@ -550,7 +550,17 @@ export function modelServer(options: ModelRouteOptions): http.Server {
   // handler (or `checkExpectation`, `connect`, `clientError` below): `requireHostHeader` (Node's 400 for an HTTP/1.1
   // request with no Host; the route never reads Host, it dials the fixed model host); `maxRequestsPerSocket` (Node's 503
   // once a socket passes it) is left at its default 0, no limit, and the test pins that.
-  const server = http.createServer({ requireHostHeader: false }, (req, res) => {
+  // Design note "Every timer on the port is the route's" (pre-review of the replacement): Node's own request timers are
+  // the route's too. `requestTimeout` (Node's 300 s on the whole request, which would cut a body that is still moving)
+  // is off: a call's body is bounded by its own idle timer, a refusal's by its delivery timer. The head (before any
+  // handler runs) is bounded by `headersTimeout` set to the route's idle limit, checked every tenth of it, so a head
+  // that has not arrived within about 1.1 idle periods is refused through `clientError` (`deny bad-request`).
+  const server = http.createServer({
+    requireHostHeader: false,
+    requestTimeout: 0,
+    headersTimeout: c.idleMs,
+    connectionsCheckingInterval: Math.max(1, Math.floor(c.idleMs / 10)),
+  }, (req, res) => {
     track(req, res);
     const deny = (status: number, reason: string): void => refuse(req, res, status, reason);
     try {

@@ -1199,3 +1199,50 @@ test("AT7 (Codex PR372-r3, \"Node writes no answer of its own\"): a request with
     up.server.close();
   }
 });
+
+test("AT7 (pre-review, \"Every timer on the port is the route's\"): a head that never completes is refused at the idle limit, and a body that keeps moving is never cut by Node", { timeout: 15_000 }, async () => {
+  const up = await fakeModel();
+  const p = proxy({ idleTimeoutMs: 400, modelRequest: toFake(up.port) });
+  const srv = modelServer(p.opts);
+  assert.equal(srv.requestTimeout, 0);
+  assert.equal(srv.headersTimeout, 400);
+  const port = await listen(srv);
+  try {
+    // A head that trickles but never ends: refused by the route (400, one deny bad-request) within about 1.1 idle periods.
+    const t0 = Date.now();
+    const answer = await new Promise((resolve, reject) => {
+      const s = net.connect(port, "127.0.0.1");
+      let got = "";
+      s.on("data", (b) => { got += b; });
+      s.on("close", () => { clearInterval(drip); resolve(got); });
+      s.on("error", () => {});
+      s.write("POST /anthropic/");
+      const drip = setInterval(() => { if (!s.destroyed) s.write("a"); }, 100);
+      setTimeout(() => reject(new Error("head never refused")), 5000).unref();
+    });
+    const took = Date.now() - t0;
+    assert.match(answer, /^HTTP\/1\.1 400 /);
+    assert.ok(took >= 350 && took < 1500, `head refused after ${took} ms`);
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["deny bad-request"]);
+    p.logs.length = 0;
+    // A body sent one byte every 150 ms for about 1.8 s (over four idle periods in total, never one idle period
+    // without progress) is served whole: no Node timer cuts a request that is still moving.
+    const body = "{\"a\":\"xxxxxxxx\"}";
+    const served = await new Promise((resolve, reject) => {
+      const s = net.connect(port, "127.0.0.1");
+      let got = "";
+      s.on("data", (b) => { got += b; if (/^HTTP\/1\.1 \d{3} /.test(got) && /\r\n\r\n/.test(got)) s.end(); });
+      s.on("close", () => resolve(got));
+      s.on("error", reject);
+      s.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n`);
+      let i = 0;
+      const drip = setInterval(() => { if (s.destroyed) { clearInterval(drip); return; } s.write(body[i]); i += 1; if (i === body.length) clearInterval(drip); }, 150);
+    });
+    assert.match(served, /^HTTP\/1\.1 200 /);
+    assert.equal(up.seen.length, 1);
+    assert.equal(p.logs.filter((l) => l.decision === "deny").length, 0);
+  } finally {
+    srv.close();
+    up.server.close();
+  }
+});
