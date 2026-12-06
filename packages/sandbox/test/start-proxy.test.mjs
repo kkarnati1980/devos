@@ -201,6 +201,8 @@ test("AT6: a busy model port is a start failure that names the port, and the CON
   let r = null;
   t.after(async () => {
     if (r !== null && !("error" in r)) await r.close();
+    // `_getActiveHandles` is Node's only way to reach a server the code under test did not return; it runs only in this
+    // cleanup, so a Node without it fails the case loudly (TypeError) rather than passing it.
     for (const h of process._getActiveHandles()) {
       if (h instanceof net.Server && h !== busy && h.address()?.port === proxyPort) h.close();
     }
@@ -404,6 +406,7 @@ test("AT6: close() also ends an upstream a draining attempt keeps writing after 
   // after its client closes (proxy.ts, Codex PR364-r2). close() must end that upstream too, not only the client.
   const k = keyDir();
   let upGone = false;
+  let writes = 0;
   let fake = null;
   let started = null;
   let client = null;
@@ -421,7 +424,7 @@ test("AT6: close() also ends an upstream a draining attempt keeps writing after 
       fake = new Duplex({
         allowHalfOpen: true,
         read() {},
-        write(_c, _e, cb) { if (!fake.answered) { fake.answered = true; fake.push(Buffer.from("server-hello")); fake.push(null); cb(); } },
+        write(_c, _e, cb) { writes += 1; if (!fake.answered) { fake.answered = true; fake.push(Buffer.from("server-hello")); fake.push(null); cb(); } },
         destroy(_e, cb) { upGone = true; cb(); },
       });
       fake.on("error", () => {});
@@ -443,10 +446,49 @@ test("AT6: close() also ends an upstream a draining attempt keeps writing after 
   assert.ok(got.includes("server-hello"), "the tunnel relayed the upstream's answer");
   client.write(Buffer.alloc(64 * 1024, 9)); // an upload the upstream never takes: queued while draining
   await new Promise((r) => setTimeout(r, 100));
+  for (let i = 0; i < 100 && writes < 2; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(writes, 2, "the upload reached the upstream, which has not taken it: it is queued");
   assert.equal(upGone, false, "the upstream is still open while the attempt drains");
   const outcome = await Promise.race([started.close().then(() => "closed"), new Promise((r) => setTimeout(() => r("still waiting"), 3_000))]);
   assert.equal(outcome, "closed");
-  for (let i = 0; i < 100 && !upGone; i++) await new Promise((r) => setTimeout(r, 10));
-  assert.equal(upGone, true, "close() ended the upstream the draining attempt held");
+  assert.equal(upGone, true, "by the time close() resolves, the upstream the draining attempt held is ended");
   started = null;
+});
+
+test("AT6: by the time close() resolves, a forwarded model call's upstream request is ended", { timeout: 20_000 }, async (t) => {
+  // Pre-review (r3): the route releases its upstream request on the client's close, which comes after the server's own
+  // close callback; close() waits for it.
+  const hang = http.createServer(() => { /* never answers */ });
+  hang.listen(0, "127.0.0.1");
+  await once(hang, "listening");
+  const k = keyDir();
+  const upReqs = [];
+  let started = null;
+  t.after(async () => {
+    if (started !== null && !("error" in started)) await Promise.race([started.close(), new Promise((r) => setTimeout(r, 1_000))]);
+    hang.closeAllConnections();
+    hang.close();
+    rmSync(k.dir, { recursive: true, force: true });
+  });
+  started = await startProxy({
+    env: env(), keyFile: k.file, proxyPort: 0, modelPort: 0, host: "127.0.0.1", log: () => {}, report: () => {},
+    lookup: async () => [PUBLIC],
+    modelRequest: (path, headers) => {
+      const r = http.request({ host: "127.0.0.1", port: hang.address().port, method: "POST", path, headers });
+      upReqs.push(r);
+      return r;
+    },
+  });
+  assert.ok(!("error" in started), JSON.stringify(started));
+  const call = fetch(`http://127.0.0.1:${started.model.address().port}/anthropic/${TOKEN}/v1/messages`, {
+    method: "POST", body: JSON.stringify({ model: "m" }), headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+  }).catch(() => null);
+  for (let i = 0; i < 200 && upReqs.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(upReqs.length, 1, "the call was forwarded upstream");
+  assert.equal(upReqs[0].destroyed, false);
+  const outcome = await Promise.race([started.close().then(() => "closed"), new Promise((r) => setTimeout(() => r("still waiting"), 3_000))]);
+  assert.equal(outcome, "closed");
+  assert.equal(upReqs[0].destroyed, true, "the upstream request is ended before close() resolves");
+  started = null;
+  await call;
 });

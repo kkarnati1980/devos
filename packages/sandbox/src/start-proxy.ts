@@ -101,8 +101,16 @@ export async function startProxy(o: StartProxyOptions): Promise<StartedProxy | {
   const closeAll = async (): Promise<void> => {
     // Stop accepting first, then end what was accepted; the close callbacks run once the last socket is gone.
     const closed = Promise.all([proxy, model].map((s) => new Promise<void>((r) => { if (s.listening) s.close(() => r()); else r(); })));
-    for (const sock of accepted) sock.destroy();
-    for (const up of dialled) up.destroy();
+    // Pre-review (r3): close() resolves only once every socket has emitted `close`, so the routes' own client-close
+    // handling (which releases a model upstream request, or a dial an attempt started meanwhile) has run; anything
+    // dialled in that window is ended too.
+    const gone = (sock: net.Socket): Promise<void> => new Promise((r) => { if (sock.destroyed && sock.closed) r(); else sock.once("close", () => r()); });
+    while (accepted.size > 0 || dialled.size > 0) {
+      const all = [...accepted, ...dialled];
+      for (const sock of all) sock.destroy();
+      await Promise.all(all.map(gone));
+      await new Promise<void>((r) => setImmediate(r));
+    }
     await closed;
   };
   if (a !== null || b !== null) {
