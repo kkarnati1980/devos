@@ -927,3 +927,32 @@ test("AT6 (pre-review, design note \"A refusal waits its turn\"): bytes sent aft
     up.close();
   }
 });
+
+test("AT6/AT7 (Codex PR370-r2, design note \"A client that leaves is seen after CONNECT too\"): a FIN after a pipelined CONNECT opens nothing for a call waiting on the lookup", async () => {
+  let answer;
+  let opened = 0;
+  const p = proxy({
+    lookup: async () => { await new Promise((r) => { answer = r; }); return [PUBLIC]; },
+    modelRequest: (path, headers) => { opened += 1; return http.request({ host: "127.0.0.1", port: 1, method: "POST", path, headers }); },
+  });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const sock = net.connect({ port, host: "127.0.0.1", allowHalfOpen: true });
+    sock.on("error", () => {});
+    await once(sock, "connect");
+    sock.resume();
+    sock.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}` +
+      "CONNECT api.anthropic.com:443 HTTP/1.1\r\nhost: api.anthropic.com:443\r\n\r\n");
+    while (answer === undefined) await new Promise((r) => setTimeout(r, 10));
+    sock.end(); // a FIN, not a reset: the client has left
+    await new Promise((r) => setTimeout(r, 100));
+    answer();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(opened, 0, "nothing is opened for a call whose client has left");
+    assert.ok(p.logs.some((l) => l.decision === "deny" && l.reason === "client-closed"), JSON.stringify(p.logs));
+    sock.destroy();
+  } finally {
+    srv.close();
+  }
+});

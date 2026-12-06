@@ -512,6 +512,11 @@ export function modelServer(options: ModelRouteOptions): http.Server {
     // Pre-review (b2-i-b r2): read and discard whatever follows the CONNECT, so no unread bytes are left when the socket
     // is closed (unread bytes make the close an RST that drops the tail of the response the refusal waited for).
     sock.resume();
+    // Design note "A client that leaves is seen after CONNECT too" (Codex PR370-r2): Node removes its own `end` handler
+    // when it hands the socket to `connect`, and that handler is what turns a client's FIN into the abort a call
+    // watches for. Without it a call still waiting on the lookup would open the upstream for a client that left. A FIN
+    // here is the client leaving, exactly as on a plain socket, so the socket is destroyed and every call on it closes.
+    sock.once("end", () => sock.destroy());
     const refuse = (): void => {
       if (sock.destroyed) return;
       // Destroyed once written: a half-open client that never closes its side must not keep the socket (pre-review).
