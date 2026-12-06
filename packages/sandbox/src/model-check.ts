@@ -17,7 +17,15 @@ const DROP_RESPONSE = new Set(["connection", "keep-alive", "proxy-authenticate",
  * letters, digits, `-` and `_` (every Anthropic API key has this shape). The proxy refuses any other key before it
  * listens (`proxyConfig`), and the scan refuses to run on one, so an escaped echo can never slip past it.
  */
-export const MODEL_KEY_SHAPE = /^[A-Za-z0-9_-]{16,512}$/;
+const MODEL_KEY_RE = /^[A-Za-z0-9_-]{16,512}$/;
+/**
+ * Codex PR367-r2, design note "No exported value is validation state" (PR342-r4): the checks read the private
+ * `MODEL_KEY_RE` through `isModelKey`; the export is a frozen copy, so an importer that changes it changes no decision.
+ */
+export const MODEL_KEY_SHAPE: RegExp = Object.freeze(new RegExp(MODEL_KEY_RE.source));
+export function isModelKey(key: string): boolean {
+  return MODEL_KEY_RE.test(key);
+}
 
 /**
  * Goal 1: the model route must not become a way to reach hosts off the run's allow-list. A body asking the API to
@@ -124,26 +132,33 @@ export function responseHeaders(h: http.IncomingHttpHeaders): Record<string, str
  * never partly emitted; `push` returns null on a match, and nothing at or after it is emitted.
  */
 export class KeyScan {
-  private tail: Buffer = Buffer.alloc(0);
-  constructor(private readonly key: Buffer) {
-    if (!MODEL_KEY_SHAPE.test(key.toString("latin1"))) throw new Error("KeyScan needs a key of letters, digits, - and _");
+  // ES private fields holding a copy of the key, taken before the check: nothing outside can change what was checked.
+  readonly #key: Buffer;
+  #tail: Buffer = Buffer.alloc(0);
+  constructor(key: Buffer) {
+    const k = Buffer.from(key);
+    if (!isModelKey(k.toString("latin1"))) throw new Error("KeyScan needs a key of letters, digits, - and _");
+    this.#key = k;
   }
   push(d: Buffer): Buffer | null {
-    const w = this.tail.length > 0 ? Buffer.concat([this.tail, d]) : d;
-    if (w.indexOf(this.key) !== -1) return null;
-    const keep = Math.min(w.length, Math.max(0, this.key.length - 1));
-    this.tail = Buffer.from(w.subarray(w.length - keep)); // a copy, so a large chunk is not retained
+    const w = this.#tail.length > 0 ? Buffer.concat([this.#tail, d]) : d;
+    if (w.indexOf(this.#key) !== -1) return null;
+    const keep = Math.min(w.length, Math.max(0, this.#key.length - 1));
+    this.#tail = Buffer.from(w.subarray(w.length - keep)); // a copy, so a large chunk is not retained
     return w.subarray(0, w.length - keep);
   }
   end(): Buffer {
-    const t = this.tail;
-    this.tail = Buffer.alloc(0);
+    const t = this.#tail;
+    this.#tail = Buffer.alloc(0);
     return t;
   }
 }
+// The class and its prototype are frozen, so an importer cannot replace the scan the route runs.
+Object.freeze(KeyScan.prototype);
+Object.freeze(KeyScan);
 /** A response header (name or any value) that carries the key, or a content encoding the scan cannot read. */
 export function headersLeakKey(h: http.IncomingHttpHeaders, key: string): boolean {
-  if (!MODEL_KEY_SHAPE.test(key)) return true; // a key the scan cannot match in every encoding fails closed
+  if (!isModelKey(key)) return true; // a key the scan cannot match in every encoding fails closed
   const ce = h["content-encoding"];
   if (ce !== undefined && ce.trim().toLowerCase() !== "identity") return true;
   // A transfer coding other than chunked (`gzip, chunked`) is left on the body by Node, so the scan could not read it.

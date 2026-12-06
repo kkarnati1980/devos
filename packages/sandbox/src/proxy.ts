@@ -12,7 +12,7 @@ import net from "node:net";
 import { performance } from "node:perf_hooks";
 import { CLIENT_HELLO_MAX_RECORD, clientHelloName } from "./client-hello.js";
 import { canonicalHost, egressDecision } from "./egress.js";
-import { MODEL_KEY_SHAPE } from "./model-check.js";
+import { isModelKey } from "./model-check.js";
 import { HOST } from "./schema.js";
 /** The catalogue's host-name rule (schema.ts), copied once from its frozen export; validation reads only this copy. */
 const CATALOGUE_HOST = new RegExp(HOST.source);
@@ -516,6 +516,6 @@ export function proxyConfig(env: Record<string, string | undefined>, readKey: ()
   }
   // Letters, digits, - and _ only (Codex PR367-r1): a valid header value that JSON and SSE never escape, so the model
   // route's key scan matches every echo of it.
-  if (!MODEL_KEY_SHAPE.test(modelKey)) return { error: "key file content" };
+  if (!isModelKey(modelKey)) return { error: "key file content" };
   return { runId, token, hosts, modelKey };
 }

@@ -1,7 +1,7 @@
 // M3.1-b2 (docs/modules/M3.1.md, decision 5): the model route's pure checks (AT6, Goal 1, design note "The key never crosses back").
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { MODEL_KEY_SHAPE, modelBodyRefusal, checkedBody, betaHeader, responseHeaders, headersLeakKey, KeyScan, MAX_MODEL_BODY } from "../dist/index.js";
+import { MODEL_KEY_SHAPE, isModelKey, modelBodyRefusal, checkedBody, betaHeader, responseHeaders, headersLeakKey, KeyScan, MAX_MODEL_BODY } from "../dist/index.js";
 
 const KEY = "test-key-not-real-0000";
 const msg = (extra) => JSON.stringify({ model: "m", max_tokens: 1, messages: [{ role: "user", content: "hi" }], ...extra });
@@ -85,6 +85,18 @@ test("AT6 (design note \"The key never crosses back\"): a header carrying the ke
     assert.equal(headersLeakKey({ "content-type": "application/json" }, bad), true, bad);
   }
   assert.ok(MODEL_KEY_SHAPE.test("sk-ant-api03-AbC_dEf-0123456789"));
+  // Codex PR367-r2: the export is a frozen copy; changing what an importer can reach changes no decision.
+  assert.ok(Object.isFrozen(MODEL_KEY_SHAPE) && Object.isFrozen(KeyScan) && Object.isFrozen(KeyScan.prototype));
+  assert.throws(() => { MODEL_KEY_SHAPE.test = () => true; });
+  assert.throws(() => { KeyScan.prototype.push = () => Buffer.alloc(0); });
+  assert.equal(isModelKey('test-key-"not"-real-00'), false);
+  assert.equal(isModelKey("sk-ant-api03-AbC_dEf-0123456789"), true);
+  // Pre-review: the scan keeps its own copy of the checked key in private fields.
+  const k = Buffer.from(KEY);
+  const held = new KeyScan(k);
+  k.fill(0x7a);
+  held.key = Buffer.from("zzzzzzzzzzzzzzzz");
+  assert.equal(held.push(Buffer.from(`x ${KEY} y`)), null, "changing the caller's buffer or adding a field changes nothing");
 });
 
 test("AT6 (design note \"The key never crosses back\"): the body scan never emits the key or any part of it at a match", () => {
