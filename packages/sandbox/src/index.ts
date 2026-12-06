@@ -7,3 +7,4 @@ export * from "./client-hello.js";
 export * from "./proxy.js";
 export * from "./model-check.js";
 export * from "./model-route.js";
+export * from "./start-proxy.js";

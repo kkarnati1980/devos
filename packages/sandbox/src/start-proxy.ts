@@ -1,0 +1,85 @@
+// M3.1-b2-ii (docs/modules/M3.1.md, design note "The entry point is what the tests start", Codex PR374-r1): everything
+// the proxy container's entry point does, as one function. `proxy-main.ts` is a single call to it with the container's
+// constants (KEY_FILE, PROXY_PORT, MODEL_PORT), so the acceptance tests start the same code the image runs.
+import { readFileSync } from "node:fs";
+import type http from "node:http";
+import type net from "node:net";
+import { connectServer, proxyConfig, type ProxyLog } from "./proxy.js";
+import { modelServer, type ModelRequestOpener } from "./model-route.js";
+
+/** The per-run key file, bind-mounted read-only by the plan (decision 5). */
+export const KEY_FILE = "/run/devos/model-key";
+
+export interface StartProxyOptions {
+  /** The container's environment (DEVOS_RUN_ID, DEVOS_PROXY_TOKEN, DEVOS_EGRESS_HOSTS). The token is removed from it once read. */
+  env: Record<string, string | undefined>;
+  /** Path of the model key file. */
+  keyFile: string;
+  /** Port of the CONNECT listener. */
+  proxyPort: number;
+  /** Port of the model route listener. */
+  modelPort: number;
+  /** Listen address (default 0.0.0.0, the container's network). */
+  host?: string;
+  /** One decision line per call (default: JSON on stdout). */
+  log?: (entry: ProxyLog) => void;
+  /** One operational line, already JSON (default: stderr). */
+  report?: (line: string) => void;
+  /** Tests only: passed through to both listeners. */
+  lookup?: (host: string) => Promise<string[]>;
+  /** Tests only: passed through to the CONNECT listener. */
+  dial?: (address: string, port: number) => net.Socket;
+  /** Tests only: passed through to the model route. */
+  modelRequest?: ModelRequestOpener;
+}
+
+export interface StartedProxy {
+  proxy: http.Server;
+  model: http.Server;
+  /** Closes both listeners. */
+  close(): Promise<void>;
+}
+
+const errCode = (err: NodeJS.ErrnoException): string =>
+  typeof err.code === "string" && /^E[A-Z]{1,20}$/.test(err.code) ? err.code : "unknown";
+
+/**
+ * Reads the settings and the key file, then starts the CONNECT listener on `proxyPort` and the model route on
+ * `modelPort`. It resolves once both are listening, or with the start-failed reason, in which case nothing is left
+ * listening: a bad setting or an unreadable key file starts nothing, and a port that cannot be bound closes the other
+ * listener. After start, an accept failure (EMFILE, ENFILE) reports one `egress-proxy-accept-failed` line and keeps serving.
+ */
+export async function startProxy(o: StartProxyOptions): Promise<StartedProxy | { error: string }> {
+  const cfg = proxyConfig(o.env, () => readFileSync(o.keyFile, "utf8"));
+  if ("error" in cfg) return { error: cfg.error };
+  // The token is only needed by the listeners; it is removed from the environment it was read from.
+  delete o.env.DEVOS_PROXY_TOKEN;
+  const report = o.report ?? ((line: string) => { process.stderr.write(`${line}\n`); });
+  const log = o.log ?? ((entry: ProxyLog) => { process.stdout.write(`${JSON.stringify(entry)}\n`); });
+  const opts = { ...cfg, log, lookup: o.lookup, dial: o.dial, modelRequest: o.modelRequest };
+  const proxy = connectServer(opts);
+  const model = modelServer(opts);
+  const host = o.host ?? "0.0.0.0";
+  const listen = (server: http.Server, port: number): Promise<string | null> =>
+    new Promise((resolve) => {
+      let listening = false;
+      server.on("error", (err: NodeJS.ErrnoException) => {
+        if (listening) {
+          report(JSON.stringify({ event: "egress-proxy-accept-failed", reason: errCode(err) }));
+          return;
+        }
+        resolve(`port ${port} ${errCode(err)}`);
+      });
+      server.once("listening", () => { listening = true; resolve(null); });
+      server.listen(port, host);
+    });
+  const [a, b] = await Promise.all([listen(proxy, o.proxyPort), listen(model, o.modelPort)]);
+  const closeAll = async (): Promise<void> => {
+    await Promise.all([proxy, model].map((s) => new Promise<void>((r) => { if (s.listening) s.close(() => r()); else r(); })));
+  };
+  if (a !== null || b !== null) {
+    await closeAll();
+    return { error: (a ?? b) as string };
+  }
+  return { proxy, model, close: closeAll };
+}
