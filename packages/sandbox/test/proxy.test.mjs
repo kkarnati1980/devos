@@ -198,6 +198,11 @@ test("b1 settings (pre-review, not AT6): the proxy's settings are checked before
     [env, () => "", "key file content"],
     [env, () => "sk ant", "key file content"],
     [env, () => "sk\u0000x", "key file content"],
+    // Codex PR367-r1: only letters, digits, - and _, which JSON and SSE never escape, so the key scan sees every echo.
+    [env, () => 'sk-ant-api03-"quoted"0000000000', "key file content"],
+    [env, () => "sk-ant-api03-back\\slash000000000", "key file content"],
+    [env, () => "sk-ant-api03-slash/plus+000000000", "key file content"],
+    [env, () => "sk-ant-short", "key file content"],
   ]) {
     const r = proxyConfig(e, read);
     assert.deepEqual(r, { error: reason }, reason);
