@@ -61,6 +61,9 @@ function serverName(data: Buffer): string | null {
   return hostName(name);
 }
 
+/** The result of reading a tunnel's first record. A name is always wrapped, so no name can be mistaken for "more". */
+export type ClientHelloResult = { name: string } | "more" | null;
+
 /** The ClientHello body (RFC 8446 §4.1.2), field by field; returns the server_name, or null. */
 function clientHelloBody(body: Buffer): string | null {
   const r = new Reader(body);
@@ -96,10 +99,11 @@ function clientHelloBody(body: Buffer): string | null {
  * - `null`: refused. The record header is not a handshake record of version 0x0301-0x0304 with a length of 4-16384, the
  *   record does not hold exactly one ClientHello, a field is malformed, the server_name is missing or not one host
  *   name, an extension repeats, or the ClientHello offers Encrypted ClientHello.
- * - otherwise the host name, exactly as sent (the caller compares it with the CONNECT host).
+ * - `{ name }`: the host name, exactly as sent (the caller compares it with the CONNECT host). Codex PR363-r1: the name
+ *   is wrapped, so a complete ClientHello naming the host `more` can never read as an incomplete record.
  * Bytes after the first record are never read: the caller relays them unchanged.
  */
-export function clientHelloName(b: Buffer): string | null | "more" {
+export function clientHelloName(b: Buffer): ClientHelloResult {
   // The header is judged on every byte as it arrives, so a stream that cannot become a ClientHello is refused early.
   if (b.length >= 1 && b[0] !== RECORD_HANDSHAKE) return null;
   if (b.length >= 2 && b[1] !== 0x03) return null;
@@ -118,5 +122,6 @@ export function clientHelloName(b: Buffer): string | null | "more" {
   // One ClientHello fills the record exactly: a ClientHello split over records, or a record carrying more, is refused.
   const body = r.bytes(hi * 65536 + lo);
   if (body === null || r.left() !== 0) return null;
-  return clientHelloBody(body);
+  const name = clientHelloBody(body);
+  return name === null ? null : { name };
 }
