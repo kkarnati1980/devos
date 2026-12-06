@@ -14,6 +14,17 @@ export type DockerRun = (argv: string[], timeoutMs: number) => Promise<DockerRes
 /** The per-run key copy (decision 5): written before the proxy is created, removed after cleanup. */
 export interface RunKeys { put(runId: string): Promise<void>; remove(runId: string): Promise<void> }
 export interface LauncherLog { runId: string; event: string; reason?: string }
+/** The run's clock: a monotonic `now` and the wall timer. Injectable so the deadline and the timer are tested directly. */
+export interface LauncherClock {
+  now(): number;
+  setTimer(fn: () => void, ms: number): unknown;
+  clearTimer(handle: unknown): void;
+}
+const realClock: LauncherClock = {
+  now: () => performance.now(),
+  setTimer: (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; },
+  clearTimer: (h) => { clearTimeout(h as NodeJS.Timeout); },
+};
 export interface LauncherOptions {
   catalogue: unknown;
   docker: DockerRun;
@@ -23,6 +34,7 @@ export interface LauncherOptions {
   callTimeoutMs?: number;
   rmTimeoutMs?: number;
   requestIdleMs?: number;
+  clock?: LauncherClock;
 }
 export type RunState = "preflight" | "steps" | "running" | "cleaning" | "ended";
 type Answer = Record<string, unknown> & { ok: boolean };
@@ -35,17 +47,28 @@ const MAX_OUTPUT = 64 * 1024;
 /** Ended runs kept for `status` and `list`. */
 const MAX_ENDED = 256;
 
-/** The default driver: the `docker` binary with an argv array (no shell), a per-call timeout and capped output. */
+/**
+ * The default driver: the `docker` binary with an argv array (no shell), a per-call timeout and capped output.
+ * Design note "A timeout ends the call" (pre-review c1): the child runs in its own process group, and at the timeout the
+ * whole group is killed and the call settles at once. Waiting for `close` instead would wait for any grandchild that still
+ * holds the output pipe, so a timed-out call could outlive its limit.
+ */
 export function dockerCli(bin = "docker"): DockerRun {
   return (argv, timeoutMs) => new Promise((resolve) => {
-    const child = spawn(bin, argv, { stdio: ["ignore", "pipe", "ignore"], env: { PATH: "/usr/local/bin:/usr/bin:/bin" } });
+    let settled = false;
+    const settle = (r: DockerResult): void => { if (!settled) { settled = true; clearTimeout(t); resolve(r); } };
+    const child = spawn(bin, argv, { stdio: ["ignore", "pipe", "ignore"], detached: true, env: { PATH: "/usr/local/bin:/usr/bin:/bin" } });
     let out = "";
-    let timedOut = false;
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (d: string) => { if (out.length < MAX_OUTPUT) out += d.slice(0, MAX_OUTPUT - out.length); });
-    const t = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
-    child.on("error", () => { clearTimeout(t); resolve({ code: null, stdout: "", timeout: false }); });
-    child.on("close", (code) => { clearTimeout(t); resolve({ code: timedOut ? null : code, stdout: out, timeout: timedOut }); });
+    child.stdout.on("error", () => undefined);
+    const t = setTimeout(() => {
+      try { if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+      child.stdout.destroy();
+      settle({ code: null, stdout: out, timeout: true });
+    }, timeoutMs);
+    child.on("error", () => settle({ code: null, stdout: "", timeout: false }));
+    child.on("close", (code) => settle({ code, stdout: out, timeout: false }));
   });
 }
 
@@ -65,7 +88,7 @@ class Run {
   #cleanupArgv: string[][] = [];
   #ending: Promise<void> | null = null;
   #deadline = 0;
-  #wallTimer: NodeJS.Timeout | null = null;
+  #wallTimer: unknown = null;
   #onStarted: ((a: Answer) => void) | null = null;
   #keyStarted = false;
   /** The step in flight (a preflight or step call, or the key copy), never the sandbox's `docker wait`. */
@@ -86,7 +109,7 @@ class Run {
     if (f) f(a);
   }
 
-  #overdue(): boolean { return performance.now() >= this.#deadline; }
+  #overdue(): boolean { return this.l.clock.now() >= this.#deadline; }
 
   /** Runs one step as the run's step in flight, so cleanup can wait for it. */
   async #run<T>(p: Promise<T>): Promise<T> {
@@ -107,9 +130,8 @@ class Run {
     this.#cleanupArgv = plan.cleanup;
     // Decision 4: the wall clock covers the whole run. A monotonic deadline, checked before every step as well as timed
     // (design note "A deadline is checked, not only timed").
-    this.#deadline = performance.now() + wallMinutes * 60_000;
-    this.#wallTimer = setTimeout(() => void this.end("wall-clock"), wallMinutes * 60_000);
-    this.#wallTimer.unref?.();
+    this.#deadline = this.l.clock.now() + wallMinutes * 60_000;
+    this.#wallTimer = this.l.clock.setTimer(() => void this.end("wall-clock"), wallMinutes * 60_000);
     // Preflight: every image passes before anything is created, so a refusal needs no cleanup.
     for (const p of plan.preflight) {
       if (this.#ending) return;
@@ -136,8 +158,9 @@ class Run {
     this.state = "running";
     this.l.log({ runId: this.runId, event: "started" });
     this.#answer({ ok: true, runId: this.runId, names: { ...plan.names } });
-    // The sandbox runs until it exits; `docker wait` is timed to the rest of the wall clock.
-    const left = Math.max(0, this.#deadline - performance.now());
+    // The sandbox runs until it exits; `docker wait` is timed to the rest of the wall clock plus 1 s, so the wall timer
+    // (which ends the run as `wall-clock`) normally fires first and the wait's own timeout is only a backstop.
+    const left = Math.max(0, this.#deadline - this.l.clock.now());
     const w = await this.l.call(["wait", plan.names.sandbox], left + 1_000);
     if (this.#ending) return;
     if (w.timeout || this.#overdue()) return this.end("wall-clock");
@@ -152,7 +175,7 @@ class Run {
   }
 
   async #cleanup(): Promise<void> {
-    if (this.#wallTimer) clearTimeout(this.#wallTimer);
+    if (this.#wallTimer !== null) this.l.clock.clearTimer(this.#wallTimer);
     const started = this.state !== "preflight";
     this.state = "cleaning";
     this.#answer({ ok: false, error: this.reason === "bad_request" ? "bad_request" : "start-failed", reason: this.reason });
@@ -176,6 +199,7 @@ export class Launcher {
   readonly keys: RunKeys;
   readonly log: (e: LauncherLog) => void;
   readonly rmMs: number;
+  readonly clock: LauncherClock;
   readonly #callMs: number;
   readonly #idleMs: number;
   readonly #cat: Catalogue;
@@ -189,6 +213,7 @@ export class Launcher {
     this.#callMs = o.callTimeoutMs ?? CALL_MS;
     this.rmMs = o.rmTimeoutMs ?? RM_MS;
     this.#idleMs = o.requestIdleMs ?? REQUEST_IDLE_MS;
+    this.clock = o.clock ?? realClock;
   }
   call(argv: string[], timeoutMs = this.#callMs): Promise<DockerResult> {
     return this.docker(argv, timeoutMs).catch(() => ({ code: null, stdout: "", timeout: false }));

@@ -5,7 +5,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
-import { Launcher } from "../../packages/sandbox/dist/index.js";
+import { mkdtempSync, writeFileSync, chmodSync, rmSync } from "node:fs";
+import { Launcher, dockerCli } from "../../packages/sandbox/dist/index.js";
 
 const D = "a".repeat(64);
 const CAT = {
@@ -22,9 +23,11 @@ const start = (n, extra = {}) => ({ op: "start", runId: run(n), projectSlug: "de
 /** A fake docker: every call is recorded; `wait` resolves when the test says the sandbox exits. */
 function fakeDocker(behave = () => null) {
   const calls = [];
+  const times = [];
   const waits = new Map();
   const docker = async (argv, timeoutMs) => {
     calls.push(argv);
+    times.push(timeoutMs);
     const b = behave(argv, timeoutMs);
     if (b) return b instanceof Promise ? b : b;
     if (argv[0] === "image") return { code: 0, stdout: JSON.stringify({ Env: [] }), timeout: false };
@@ -32,7 +35,7 @@ function fakeDocker(behave = () => null) {
     return { code: 0, stdout: "", timeout: false };
   };
   const exit = (name, code = 0) => waits.get(name)?.({ code, stdout: "", timeout: false });
-  return { docker, calls, exit, waits };
+  return { docker, calls, times, exit, waits };
 }
 function launcher(fd, extra = {}) {
   const logs = [];
@@ -96,6 +99,14 @@ test("AT8: a run's sandbox, proxy and network are removed once after exit, failu
     assert.equal(l.held, 0);
     assert.deepEqual(logs.map((e) => e.event), ["started", "ended"]);
     assert.equal(logs[1].reason, "exited");
+    // ADR-0011 (pre-review c1): every call is timed. Preflight and steps get the 30 s call limit, every cleanup call
+    // the 60 s rm limit, and only `docker wait` gets the rest of the wall clock.
+    fd.calls.forEach((c, i) => {
+      const isCleanup = cleanupOf([c], 0).length === 1;
+      const want = c[0] === "wait" ? null : isCleanup ? 60_000 : 30_000;
+      if (want === null) assert.ok(fd.times[i] > 44 * 60_000 && fd.times[i] <= 45 * 60_000 + 1_000, `wait timeout ${fd.times[i]}`);
+      else assert.equal(fd.times[i], want, `timeout of ${c.slice(0, 2).join(" ")}`);
+    });
   }
   // A step fails, and a step times out: the start is refused and cleanup runs once.
   for (const [what, result] of [["fails", { code: 1, stdout: "", timeout: false }], ["times out", { code: null, stdout: "", timeout: true }]]) {
@@ -106,6 +117,7 @@ test("AT8: a run's sandbox, proxy and network are removed once after exit, failu
     await until(() => l.runs.get(run(1)).state === "ended");
     assert.equal(cleanupOf(fd.calls, 1).length, 3, what);
     assert.ok(!fd.calls.some((c) => c[0] === "wait"), `${what}: nothing after the failed step`);
+    assert.equal(fd.calls.filter((c) => c[0] === "network" && c[1] === "connect").length, 1, `${what}: the failed step is not retried`);
     assert.equal(l.held, 0);
   }
   // Cancel while running: cleanup once, even if cancel is repeated.
@@ -214,5 +226,91 @@ test("AT8 (design note \"Cleanup follows the step in flight\"): cancel during a 
     assert.deepEqual(removes, [run(2)]);
     assert.ok(!fd.calls.some((c) => c[0] === "create"));
     assert.equal(l.held, 0);
+  }
+});
+
+/** A fake clock (pre-review c1): `now` moves only when the test says so; the wall timer fires only when the test fires it. */
+function fakeClock() {
+  const c = { t: 0, timers: [], cleared: [] };
+  c.now = () => c.t;
+  c.setTimer = (fn, ms) => { const h = { fn, ms }; c.timers.push(h); return h; };
+  c.clearTimer = (h) => { c.cleared.push(h); };
+  return c;
+}
+
+test("AT8 (design note \"A deadline is checked, not only timed\"): a step that returns after the deadline starts no further step", async () => {
+  for (const at of ["preflight", "steps"]) {
+    const clock = fakeClock();
+    // The first image check (preflight) or the network create (steps) returns 2 minutes late on a 1-minute run.
+    const late = at === "preflight" ? (a) => a[0] === "image" : (a) => a[0] === "network" && a[1] === "create";
+    let seen = 0;
+    const fd = fakeDocker((argv) => { if (late(argv) && seen++ === 0) clock.t += 120_000; return null; });
+    const { l, logs } = launcher(fd, { clock });
+    const a = await l.handle(start(0, { limits: { wallMinutes: 1 } }));
+    assert.deepEqual([a.ok, a.reason], [false, "wall-clock"], at);
+    await until(() => l.runs.get(run(0)).state === "ended");
+    const lateIdx = fd.calls.findIndex(late);
+    const after = fd.calls.slice(lateIdx + 1).filter((c) => cleanupOf([c], 0).length === 0);
+    assert.deepEqual(after, [], `${at}: nothing but cleanup runs after the late step`);
+    assert.equal(cleanupOf(fd.calls, 0).length, at === "preflight" ? 0 : 3, `${at}: cleanup once`);
+    assert.deepEqual(logs.map((e) => [e.event, e.reason]), [["ended", "wall-clock"]]);
+    assert.equal(l.held, 0);
+  }
+});
+
+test("AT8: the wall timer ends a running sandbox as wall-clock, cleans up once and is cleared on any other end", async () => {
+  {
+    const clock = fakeClock();
+    const fd = fakeDocker();
+    const { l } = launcher(fd, { clock });
+    assert.equal((await l.handle(start(1, { limits: { wallMinutes: 2 } }))).ok, true);
+    assert.equal(clock.timers.length, 1);
+    assert.equal(clock.timers[0].ms, 120_000, "the wall timer is set to the run's wall clock");
+    clock.timers[0].fn(); // the wall clock runs out while the sandbox is running
+    await until(() => l.runs.get(run(1)).state === "ended");
+    fd.exit(fd.calls.find((c) => c[0] === "wait")[1]); // a late exit changes nothing
+    assert.equal((await l.handle({ op: "status", runId: run(1) })).reason, "wall-clock");
+    assert.equal(cleanupOf(fd.calls, 1).length, 3);
+    assert.equal(l.held, 0);
+  }
+  {
+    const clock = fakeClock();
+    const fd = fakeDocker();
+    const { l } = launcher(fd, { clock });
+    assert.equal((await l.handle(start(2))).ok, true);
+    fd.exit(fd.calls.find((c) => c[0] === "wait")[1]);
+    await until(() => l.runs.get(run(2)).state === "ended");
+    assert.deepEqual(clock.cleared, [clock.timers[0]], "an exit clears the wall timer");
+  }
+});
+
+test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its timeout and caps its output", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "devos-fake-docker-"));
+  const bin = path.join(dir, "docker");
+  writeFileSync(bin, [
+    "#!/bin/sh",
+    'case "$1" in',
+    '  sleep) sleep 10 ;;',
+    "  big) head -c 200000 /dev/zero | tr '\\000' x ;;",
+    '  *) for a in "$@"; do printf "%s|" "$a"; done; exit 3 ;;',
+    "esac",
+  ].join("\n") + "\n");
+  chmodSync(bin, 0o755);
+  const docker = dockerCli(bin);
+  try {
+    const t0 = Date.now();
+    const slow = await docker(["sleep"], 300);
+    assert.deepEqual(slow, { code: null, stdout: "", timeout: true });
+    assert.ok(Date.now() - t0 < 5_000, "the child is killed at its timeout, not waited for");
+    const big = await docker(["big"], 10_000);
+    assert.equal(big.timeout, false);
+    assert.equal(big.code, 0);
+    assert.equal(big.stdout.length, 64 * 1024, "output is capped at 64 KiB");
+    const echo = await docker(["inspect", "$(touch x)", "a b;c"], 10_000);
+    assert.deepEqual(echo, { code: 3, stdout: "inspect|$(touch x)|a b;c|", timeout: false }, "each argv element is passed as is, no shell");
+    const missing = await dockerCli(path.join(dir, "absent"))(["ps"], 1_000);
+    assert.deepEqual(missing, { code: null, stdout: "", timeout: false });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
