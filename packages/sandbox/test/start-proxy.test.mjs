@@ -210,7 +210,7 @@ test("AT6: the built entry point exits 1 with one start-failed line when its key
   child.stdout.on("data", (d) => { out += d; });
   child.stderr.on("data", (d) => { err += d; });
   t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
-  const [code] = await once(child, "exit");
+  const [code] = await once(child, "close"); // close, not exit: stdio has delivered its last data (pre-review low)
   assert.equal(code, 1);
   assert.equal(err, `${JSON.stringify({ event: "egress-proxy-start-failed", reason: "key file unreadable" })}\n`);
   assert.equal(out, "");
@@ -261,7 +261,7 @@ test("AT6: the built entry point, started with its own constants, keeps both lis
   await right.text();
   assert.equal(child.exitCode, null);
   child.kill("SIGTERM");
-  await once(child, "exit");
+  await once(child, "close");
   assert.doesNotMatch(out + err, new RegExp(FILE_KEY), "the key never appears in the output");
 });
 
