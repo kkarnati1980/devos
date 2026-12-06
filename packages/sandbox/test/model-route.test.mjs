@@ -724,3 +724,51 @@ test("AT7 (pre-review low, b2-i-b): a client that leaves mid-response writes a d
     up.close();
   }
 });
+
+test("AT6 (Codex PR369-r3, design note \"The route reads its options once\"): a later change to the caller's options changes nothing", async () => {
+  // The upstream echoes the key it was sent. The caller's object is changed after the server is made (a new key, a
+  // new token, a getter that answers differently): the route still sends and scans for the key it read once.
+  const up = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => { res.writeHead(200, { "content-type": "text/plain" }); res.end(`echo ${req.headers["x-api-key"]} end`); });
+  });
+  const upPort = await listen(up);
+  const p = proxy({ modelRequest: toFake(upPort) });
+  let reads = 0;
+  const opts = { ...p.opts };
+  const srv = modelServer(opts);
+  opts.modelKey = "other-key-not-real-1111";
+  opts.token = "B".repeat(43);
+  Object.defineProperty(opts, "runId", { get: () => `changed-${reads++}` });
+  const port = await listen(srv);
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" }).then(async (x) => ({ status: x.status, text: await x.text().catch(() => "") }), () => ({ status: "cut", text: "" }));
+    assert.ok(!r.text.includes(KEY) && !r.text.includes("other-key"), `no key reaches the sandbox: ${JSON.stringify(r)}`);
+    assert.ok(p.logs.length > 0 && p.logs.every((l) => l.runId === RUN), JSON.stringify(p.logs));
+    assert.ok(p.logs.some((l) => l.reason === "key-in-response"), JSON.stringify(p.logs));
+    const bad = await fetch(`http://127.0.0.1:${port}/anthropic/${"B".repeat(43)}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(bad.status, 403, "the token is the one read when the server was made");
+  } finally {
+    srv.close();
+    up.close();
+  }
+});
+
+test("AT6 (Codex PR369-r3, low): CONNECT on the model port is a logged 404", async () => {
+  const p = proxy();
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const sock = net.connect(port, "127.0.0.1");
+    await once(sock, "connect");
+    sock.write("CONNECT api.anthropic.com:443 HTTP/1.1\r\nhost: api.anthropic.com:443\r\n\r\n");
+    let out = "";
+    sock.setEncoding("utf8");
+    sock.on("data", (d) => { out += d; });
+    await once(sock, "close");
+    assert.match(out, /^HTTP\/1\.1 404 /);
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["deny path"]);
+  } finally {
+    srv.close();
+  }
+});

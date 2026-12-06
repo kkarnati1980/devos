@@ -394,8 +394,25 @@ class ModelCall {
   }
 }
 
-/** The model route listener (decision 5). */
-export function modelServer(o: ModelRouteOptions): http.Server {
+/**
+ * The model route listener (decision 5).
+ *
+ * Design note "The route reads its options once" (Codex PR369-r3): every option is read once, here, into a frozen
+ * copy that the route owns; the caller's object is never read again. The key the upstream is sent and the key both
+ * response scans look for are therefore the same value by construction, whatever later happens to the caller's object
+ * (a changed property, a getter that answers differently on each read).
+ */
+export function modelServer(options: ModelRouteOptions): http.Server {
+  const o: Readonly<ModelRouteOptions> = Object.freeze({
+    runId: String(options.runId),
+    token: String(options.token),
+    modelKey: String(options.modelKey),
+    log: options.log,
+    lookup: options.lookup,
+    modelRequest: options.modelRequest,
+    connectTimeoutMs: options.connectTimeoutMs,
+    idleTimeoutMs: options.idleTimeoutMs,
+  });
   // A key the scan cannot match in every echo (or none) is a misconfiguration, refused before anything listens.
   if (!isModelKey(o.modelKey)) throw new Error("modelServer: the model key must be letters, digits, - and _");
   let inflight = 0;
@@ -407,7 +424,7 @@ export function modelServer(o: ModelRouteOptions): http.Server {
     idleMs: o.idleTimeoutMs ?? MODEL_IDLE_MS,
   };
   const prefix = "/anthropic/";
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     const deny = (status: number, reason: string): void => {
       o.log({ runId: o.runId, host: MODEL_HOST, port: 443, decision: "deny", reason });
       res.writeHead(status, { "content-type": "text/plain", connection: "close" });
@@ -442,4 +459,11 @@ export function modelServer(o: ModelRouteOptions): http.Server {
       if (!res.headersSent) deny(500, "internal");
     }
   });
+  // Codex PR369-r3 (low): Node hands CONNECT to its own event, never to the request handler; it is a path refusal too.
+  server.on("connect", (_req: http.IncomingMessage, sock: net.Socket) => {
+    o.log({ runId: o.runId, host: MODEL_HOST, port: 443, decision: "deny", reason: "path" });
+    sock.on("error", () => sock.destroy());
+    sock.end("HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+  });
+  return server;
 }
