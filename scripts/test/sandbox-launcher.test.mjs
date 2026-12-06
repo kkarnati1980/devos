@@ -400,3 +400,71 @@ test("AT8 (pre-review c1-a, low): a start the plan refuses (over a lowered catal
   fd.exit([...fd.waits.keys()][0]);
   await until(() => l.held === 0);
 });
+
+test("AT8 (design note \"A run's id is held until its key work settles\", Codex PR381-r1): a run with late key work is not pruned, so its id is not reused", { timeout: 20_000 }, async () => {
+  const fd = fakeDocker();
+  let finish;
+  const removes = [];
+  let puts = 0;
+  const keys = {
+    put: () => { puts += 1; return puts === 1 ? new Promise((r) => { finish = r; }) : Promise.resolve(); },
+    async remove(id) { removes.push(id); },
+  };
+  const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: () => {}, callTimeoutMs: 100, maxEnded: 1 });
+  // Run 1's copy outlives its timeout; the run ends confirmed and frees its slot.
+  assert.deepEqual((await l.handle(start(1))).reason, "timeout");
+  await until(() => l.runs.get(run(1)).state === "ended");
+  assert.equal(l.held, 0);
+  // Run 2 ends too; with maxEnded 1, run 1 would be pruned now if it were retired.
+  assert.equal((await l.handle(start(2))).ok, true);
+  await l.handle({ op: "cancel", runId: run(2) });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(l.runs.has(run(1)), "the run with late key work is kept");
+  assert.deepEqual(await l.handle(start(1)), { ok: false, error: "bad_request" }, "its id is not accepted again");
+  // Once the late copy settles and its removal runs, the run is retired: it becomes the newest ended run, and run 2 is
+  // pruned to keep the list at maxEnded.
+  finish();
+  await until(() => !l.runs.has(run(2)));
+  assert.ok(l.runs.has(run(1)));
+  assert.deepEqual(removes.filter((id) => id === run(1)).length, 2, "the late copy is removed again");
+});
+
+test("AT8 (Codex PR381-r1, low): a request object is read once, so an accessor cannot change the run id after its check", { timeout: 20_000 }, async () => {
+  const fd = fakeDocker();
+  const { l } = launcher(fd);
+  let reads = 0;
+  const req = { ...start(3) };
+  Object.defineProperty(req, "runId", { enumerable: true, get: () => (reads++ === 0 ? run(3) : "../../evil") });
+  const a = await l.handle(req);
+  assert.equal(a.ok, true);
+  assert.deepEqual([...l.runs.keys()], [run(3)]);
+  assert.equal(reads, 1);
+  await l.handle({ op: "cancel", runId: run(3) });
+});
+
+test("AT8 (design note \"A run's id is held until its key work settles\", pre-review r2): a copy that settles during the first removal holds the id until its late removal has run", { timeout: 20_000 }, async () => {
+  const fd = fakeDocker();
+  let finishPut;
+  let finishLateRemove;
+  let removes = 0;
+  let puts = 0;
+  const keys = {
+    put: () => { puts += 1; return puts === 1 ? new Promise((r) => { finishPut = r; }) : Promise.resolve(); },
+    remove: () => {
+      removes += 1;
+      if (removes === 1) { finishPut(); return new Promise((r) => setTimeout(r, 10)); } // the copy settles during the first removal
+      if (removes === 2) return new Promise((r) => { finishLateRemove = r; }); // the late removal is still pending
+      return Promise.resolve();
+    },
+  };
+  const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: () => {}, callTimeoutMs: 100, maxEnded: 1 });
+  assert.equal((await l.handle(start(1))).reason, "timeout");
+  await until(() => l.runs.get(run(1)).state === "ended" && removes === 2);
+  assert.equal((await l.handle(start(2))).ok, true);
+  await l.handle({ op: "cancel", runId: run(2) });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(await l.handle(start(1)), { ok: false, error: "bad_request" }, "the id is held while the late removal runs");
+  finishLateRemove();
+  await until(() => !l.runs.has(run(2)));
+  assert.ok(l.runs.has(run(1)), "retired once the late removal settled");
+});

@@ -32,6 +32,8 @@ export interface LauncherOptions {
   callTimeoutMs?: number;
   rmTimeoutMs?: number;
   clock?: LauncherClock;
+  /** Ended runs kept for `status` and `list` (tests lower it). */
+  maxEnded?: number;
 }
 /** `cleanup-failed`: a removal was not confirmed, so the run keeps its slot (design note "An end is confirmed, not assumed"). */
 export type RunState = "preflight" | "steps" | "running" | "cleaning" | "cleanup-failed" | "ended";
@@ -64,6 +66,22 @@ class Run {
   #keyStarted = false;
   /** The step in flight (a preflight or step call, or the key copy), never the sandbox's `docker wait`. */
   #step: Promise<unknown> | null = null;
+  /**
+   * Design note "A run's id is held until its key work settles" (Codex PR381-r1): every key copy and key removal of the
+   * run, as started (not as bounded), until it settles. The run is retired (made prunable, so its id could be accepted
+   * again) only once this set is empty, so a late copy or removal can never touch the key of a later run with the same id.
+   */
+  readonly #keyOps = new Set<Promise<unknown>>();
+  #track<T>(p: Promise<T>): Promise<T> {
+    this.#keyOps.add(p);
+    const done = (): void => { this.#keyOps.delete(p); };
+    p.then(done, done);
+    return p;
+  }
+  /** Resolves once no key work of the run is in flight, including a late removal started when a late copy settles. */
+  async keyIdle(): Promise<void> {
+    while (this.#keyOps.size > 0) await Promise.allSettled([...this.#keyOps]);
+  }
   /** The key copy itself, which may outlive its timeout; cleanup removes the copy again once it settles. */
   #keyPut: Promise<unknown> | null = null;
   #keySettled = false;
@@ -123,7 +141,7 @@ class Run {
     this.#keyStarted = true;
     // Codex PR376-r2: the key copy is a step like any other, bounded by the call limit, so a source that never answers
     // cannot hold the run (and its cleanup, which waits for the step in flight) past it.
-    const put = Promise.resolve().then(() => this.l.keys.put(this.runId));
+    const put = this.#track(Promise.resolve().then(() => this.l.keys.put(this.runId)));
     this.#keyPut = put;
     put.then(() => { this.#keySettled = true; }, () => { this.#keySettled = true; });
     let keyed: "ok" | "timeout";
@@ -184,7 +202,7 @@ class Run {
       if (this.#keyStarted) {
         // The removal is bounded like the copy (pre-review r3, low), so a hung filesystem cannot hold cleanup or a cancel.
         const remove = (): Promise<boolean> =>
-          this.l.bounded(Promise.resolve().then(() => this.l.keys.remove(this.runId))).then((v) => v !== "timeout", () => false);
+          this.l.bounded(this.#track(Promise.resolve().then(() => this.l.keys.remove(this.runId)))).then((v) => v !== "timeout", () => false);
         // Design note "A late copy's removal is decided before the first removal" (Codex PR376-r3): whether the copy is
         // still running is read before the first removal, since the copy can write and settle while that removal runs.
         const lateCopy = this.#keyPut !== null && !this.#keySettled;
@@ -192,12 +210,13 @@ class Run {
         // A copy that outlived its timeout is removed again when it settles, so a late write never stays behind; a failed
         // late removal is logged (`key-remove-failed`) for the c2 sweep, since the run's end was already confirmed.
         if (lateCopy && this.#keyPut !== null) {
-          const late = (): void => {
-            void remove().then((ok) => {
+          const late = (): Promise<void> =>
+            remove().then((ok) => {
               if (!ok) try { this.l.log({ runId: this.runId, event: "key-remove-failed", reason: this.reason ?? "unknown" }); } catch { /* best effort */ }
             });
-          };
-          this.#keyPut.then(late, late);
+          // The late removal is tracked from the moment it is scheduled (pre-review r2, medium), so a copy that settled
+          // during the first removal still holds the id until its late removal has run.
+          void this.#track(this.#keyPut.then(late, late));
         }
       }
     } catch {
@@ -226,6 +245,7 @@ export class Launcher {
   readonly #cat: Catalogue;
   #held = 0;
   readonly #ended: string[] = [];
+  readonly #maxEnded: number;
   constructor(o: LauncherOptions) {
     this.#cat = readCatalogue(o.catalogue);
     this.docker = o.docker;
@@ -234,6 +254,7 @@ export class Launcher {
     this.#callMs = o.callTimeoutMs ?? CALL_MS;
     this.rmMs = o.rmTimeoutMs ?? RM_MS;
     this.clock = o.clock ?? realClock;
+    this.#maxEnded = o.maxEnded ?? MAX_ENDED;
   }
   /** `p`, or "timeout" once the call limit passes (`p` itself is not stopped; a call's limit is real time, not the run's clock). */
   bounded<T>(p: Promise<T>, ms = this.#callMs): Promise<T | "timeout"> {
@@ -250,19 +271,25 @@ export class Launcher {
       .catch(() => ({ code: null, stdout: "", timeout: false }));
   }
   /**
-   * Frees the run's slot. The ended run stays visible to `status` and `list`; only the newest `MAX_ENDED` ended runs are
-   * kept, so the map is bounded (an id seen before and pruned would be accepted again; run ids are fresh uuids).
+   * Frees the run's slot. The ended run stays visible to `status` and `list`; only the newest `maxEnded` ended runs are
+   * kept, so the map is bounded (an id seen before and pruned would be accepted again; run ids are fresh uuids). A run
+   * joins that list only once its key work has settled (design note "A run's id is held until its key work settles"),
+   * so a run whose late key work never settles is never pruned and its id is never reused.
    */
   release(r: Run): void {
     this.#held -= 1;
-    this.#ended.push(r.runId);
-    while (this.#ended.length > MAX_ENDED) this.runs.delete(this.#ended.shift() as string);
+    void r.keyIdle().then(() => {
+      this.#ended.push(r.runId);
+      while (this.#ended.length > this.#maxEnded) this.runs.delete(this.#ended.shift() as string);
+    });
   }
   get held(): number { return this.#held; }
 
   async handle(raw: unknown): Promise<Answer> {
     let req;
-    try { req = parseRequest(raw); } catch { return { ok: false, error: "bad_request" }; }
+    // Codex PR381-r1 (low): the request is copied to plain data first, so an accessor read twice cannot change a value
+    // between its check and its use (a socket request is already plain JSON).
+    try { req = parseRequest(JSON.parse(JSON.stringify(raw ?? null)) as unknown); } catch { return { ok: false, error: "bad_request" }; }
     if (req.op === "list") {
       return { ok: true, runs: [...this.runs.values()].map((r) => ({ runId: r.runId, state: r.state })) };
     }
