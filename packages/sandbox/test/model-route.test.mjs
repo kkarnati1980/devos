@@ -788,3 +788,74 @@ test("AT6 (Codex PR369-r3, low): CONNECT on the model port is a logged 404", asy
     srv.close();
   }
 });
+
+test("AT6 (Codex PR370-r1, design note \"What is checked is what is dialled\"): a sparse, accessor or proxy answer never returns an unchecked address", async () => {
+  // A hole first: Array.some skipped it, and index 0 then read as undefined (which the opener dials as localhost).
+  const sparse = []; sparse[1] = PUBLIC;
+  await assert.rejects(resolveModelHost(async () => sparse), /internal-address/);
+  // An accessor that answers a public address to the check and loopback to a second read.
+  const flip = [PUBLIC];
+  let reads = 0;
+  Object.defineProperty(flip, 0, { get: () => (reads++ === 0 ? PUBLIC : "127.0.0.1") });
+  assert.equal(await resolveModelHost(async () => flip), PUBLIC);
+  assert.equal(reads, 1, "each entry is read once");
+  // A proxy whose entries change between reads gets the same treatment; a lying length is refused.
+  let preads = 0;
+  const px = new Proxy([PUBLIC], { get: (t, k) => (k === "0" ? (preads++ === 0 ? PUBLIC : "::1") : t[k]) });
+  assert.equal(await resolveModelHost(async () => px), PUBLIC);
+  const badLen = new Proxy([PUBLIC], { get: (t, k) => (k === "length" ? "1" : t[k]) });
+  await assert.rejects(resolveModelHost(async () => badLen), /no-address/);
+  // Through the route: a sparse answer is a logged internal-address refusal and the opener is never called.
+  let opened = 0;
+  const p = proxy({ lookup: async () => sparse, modelRequest: () => { opened += 1; throw new Error("must not open"); } });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(r.status, 502);
+    assert.equal(opened, 0);
+    assert.ok(p.logs.some((l) => l.decision === "deny" && l.reason === "internal-address"));
+  } finally {
+    srv.close();
+  }
+});
+
+test("AT6 (Codex PR370-r1, low, design note \"A refusal waits its turn\"): a CONNECT pipelined behind a model POST does not cut its response", { timeout: 10_000 }, async () => {
+  let finish;
+  const gate = new Promise((r) => { finish = r; });
+  const up = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", async () => {
+      res.writeHead(200, { "content-type": "application/json", "content-length": "11" });
+      res.write('{"ok":');
+      await gate;
+      res.end("true}");
+    });
+  });
+  const upPort = await listen(up);
+  const p = proxy({ modelRequest: toFake(upPort) });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const sock = net.connect(port, "127.0.0.1");
+    await once(sock, "connect");
+    let out = "";
+    sock.setEncoding("utf8");
+    sock.on("data", (d) => { out += d; });
+    sock.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}` +
+      "CONNECT api.anthropic.com:443 HTTP/1.1\r\nhost: api.anthropic.com:443\r\n\r\n");
+    const t0 = Date.now();
+    while (!out.includes('{"ok":') && Date.now() - t0 < 3000) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(!out.includes("404"), "no refusal while the POST's response is open");
+    finish();
+    await once(sock, "close");
+    const at200 = out.indexOf("HTTP/1.1 200 ");
+    const at404 = out.indexOf("HTTP/1.1 404 ");
+    assert.ok(at200 === 0, out);
+    assert.ok(out.includes('{"ok":true}'), "the POST's body arrived whole");
+    assert.ok(at404 > out.indexOf('{"ok":true}'), "the refusal comes after the whole response");
+  } finally {
+    srv.close();
+    up.close();
+  }
+});

@@ -67,9 +67,21 @@ export async function resolveModelHost(lookupAll: (host: string) => Promise<stri
   } catch {
     throw new Error("lookup-failed");
   }
-  if (!Array.isArray(addrs) || addrs.length === 0) throw new Error("no-address");
-  if (addrs.some((a) => typeof a !== "string" || isBlockedAddress(a))) throw new Error("internal-address");
-  return addrs[0] as string;
+  // Design note "What is checked is what is dialled" (Codex PR370-r1): each entry is read exactly once, by index, into a
+  // copy the route owns, and the address returned is that copy's checked value. A hole reads as undefined and is
+  // refused; an accessor or proxy that answers differently on a second read is never read a second time.
+  if (!Array.isArray(addrs)) throw new Error("no-address");
+  const n: unknown = addrs.length;
+  if (typeof n !== "number" || !Number.isInteger(n) || n <= 0) throw new Error("no-address");
+  const checked: string[] = [];
+  for (let i = 0; i < n; i += 1) {
+    const a: unknown = addrs[i];
+    if (typeof a !== "string" || isBlockedAddress(a)) throw new Error("internal-address");
+    checked.push(a);
+  }
+  const first = checked[0];
+  if (first === undefined) throw new Error("no-address");
+  return first;
 }
 
 type Answer = { address: string } | { reason: string };
@@ -426,8 +438,28 @@ export function modelServer(options: ModelRouteOptions): http.Server {
     connectMs: o.connectTimeoutMs ?? MODEL_CONNECT_MS,
     idleMs: o.idleTimeoutMs ?? MODEL_IDLE_MS,
   };
+  // Design note "A refusal waits its turn" (Codex PR370-r1, low): Node can emit `connect` for a CONNECT pipelined behind
+  // a model POST on the same socket. Its raw 404 must not cut into that response, so each socket counts its open
+  // responses, and the refusal is written only once the last one has finished (or at once when none is open).
+  const sockets = new WeakMap<net.Socket, { open: number; refuse: (() => void) | null }>();
+  const track = (req: http.IncomingMessage, res: http.ServerResponse): void => {
+    let st = sockets.get(req.socket);
+    if (st === undefined) { st = { open: 0, refuse: null }; sockets.set(req.socket, st); }
+    const s = st;
+    s.open += 1;
+    let counted = true;
+    const done = (): void => {
+      if (!counted) return;
+      counted = false;
+      s.open -= 1;
+      if (s.open === 0 && s.refuse !== null) { const r = s.refuse; s.refuse = null; r(); }
+    };
+    res.once("finish", done);
+    res.once("close", done);
+  };
   const prefix = "/anthropic/";
   const server = http.createServer((req, res) => {
+    track(req, res);
     const deny = (status: number, reason: string): void => {
       o.log({ runId: o.runId, host: MODEL_HOST, port: 443, decision: "deny", reason });
       res.writeHead(status, { "content-type": "text/plain", connection: "close" });
@@ -466,9 +498,16 @@ export function modelServer(options: ModelRouteOptions): http.Server {
   server.on("connect", (_req: http.IncomingMessage, sock: net.Socket) => {
     o.log({ runId: o.runId, host: MODEL_HOST, port: 443, decision: "deny", reason: "path" });
     sock.on("error", () => sock.destroy());
-    // Destroyed once written: a half-open client that never closes its side must not keep the socket (pre-review).
-    sock.end("HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", () => sock.destroy());
-    setTimeout(() => sock.destroy(), 1000).unref();
+    const refuse = (): void => {
+      if (sock.destroyed) return;
+      // Destroyed once written: a half-open client that never closes its side must not keep the socket (pre-review).
+      sock.end("HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", () => sock.destroy());
+      setTimeout(() => sock.destroy(), 1000).unref();
+    };
+    // An open response on this socket is bounded by its own call's connect and idle timers, so the wait always ends.
+    const st = sockets.get(sock);
+    if (st !== undefined && st.open > 0) st.refuse = refuse;
+    else refuse();
   });
   return server;
 }
