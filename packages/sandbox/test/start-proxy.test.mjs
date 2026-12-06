@@ -176,7 +176,8 @@ test("AT6: the built entry point exits 1 with one start-failed line when its key
   // Pre-review pass 2 (low): the exit code is what the launcher reads, so it is checked by running `dist/proxy-main.js`.
   // The real KEY_FILE does not exist outside the proxy image, so a valid environment fails on the key file, before listening.
   const { existsSync } = await import("node:fs");
-  if (existsSync(KEY_FILE)) { t.skip(`${KEY_FILE} exists on this host`); return; }
+  // A precondition, not a skip (floor guard): the tests never run inside the proxy image, where the key file is mounted.
+  assert.equal(existsSync(KEY_FILE), false, `${KEY_FILE} must not exist where the tests run`);
   const { spawn } = await import("node:child_process");
   const child = spawn(process.execPath, [new URL("../dist/proxy-main.js", import.meta.url).pathname], {
     env: { PATH: process.env.PATH ?? "", ...env() }, stdio: ["ignore", "pipe", "pipe"],
