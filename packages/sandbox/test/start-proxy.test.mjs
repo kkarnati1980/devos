@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import { once } from "node:events";
+import { Duplex } from "node:stream";
 import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -189,8 +190,9 @@ test("AT6: a missing, unreadable or bad key file is a start failure with nothing
 });
 
 test("AT6: a busy model port is a start failure that names the port, and the CONNECT listener is closed again", { timeout: 20_000 }, async (t) => {
-  // Pre-review (medium): a rollback that leaves the CONNECT listener open fails the probe below; that listener is not
-  // reachable from here, so the package's `node --test --test-force-exit` ends the worker once the tests are done.
+  // Pre-review (medium): a rollback that leaves the CONNECT listener open fails the probe below. That listener is not
+  // returned, so t.after finds any server still bound to proxyPort among the process's handles and closes it, and the
+  // worker exits with the failure reported (Codex PR375-r2: no suite-wide force exit).
   const k = keyDir();
   const busy = net.createServer().listen(0, "127.0.0.1");
   await once(busy, "listening");
@@ -199,6 +201,9 @@ test("AT6: a busy model port is a start failure that names the port, and the CON
   let r = null;
   t.after(async () => {
     if (r !== null && !("error" in r)) await r.close();
+    for (const h of process._getActiveHandles()) {
+      if (h instanceof net.Server && h !== busy && h.address()?.port === proxyPort) h.close();
+    }
     busy.close();
     rmSync(k.dir, { recursive: true, force: true });
   });
@@ -375,5 +380,72 @@ test("AT6: close() ends open connections instead of waiting for their clients", 
   assert.equal(ended, "ended", "both client connections were ended by close()");
   const released = await Promise.race([upstreamsClosed.then(() => "released"), new Promise((r) => setTimeout(() => r("held"), 3_000))]);
   assert.equal(released, "released", "the tunnel's upstream dial was released");
+  started = null;
+});
+
+// A TLS ClientHello carrying `sni`, as in proxy.test.mjs.
+function hello(sni, extra = [], tail = Buffer.alloc(0), after = Buffer.alloc(0), cs = Buffer.from([0x13, 0x01]), comp = Buffer.from([0]), sid = Buffer.alloc(0)) {
+  const exts = [];
+  if (sni !== null) {
+    const n = Buffer.from(sni, "latin1");
+    const body = Buffer.concat([Buffer.from([0, n.length + 3, 0]), Buffer.from([n.length >> 8, n.length & 255]), n]);
+    body.writeUInt16BE(n.length + 3, 0);
+    exts.push(Buffer.concat([Buffer.from([0, 0, body.length >> 8, body.length & 255]), body]));
+  }
+  for (const [type, data] of extra) exts.push(Buffer.concat([Buffer.from([type >> 8, type & 255, data.length >> 8, data.length & 255]), data]));
+  const ext = Buffer.concat([...exts, tail]);
+  const ch = Buffer.concat([Buffer.from([3, 3]), Buffer.alloc(32), Buffer.from([sid.length]), sid, Buffer.from([cs.length >> 8, cs.length & 255]), cs, Buffer.from([comp.length]), comp, Buffer.from([ext.length >> 8, ext.length & 255]), ext, after]);
+  const hs = Buffer.concat([Buffer.from([1, 0, ch.length >> 8, ch.length & 255]), ch]);
+  return Buffer.concat([Buffer.from([0x16, 3, 1, hs.length >> 8, hs.length & 255]), hs]);
+}
+
+test("AT6: close() also ends an upstream a draining attempt keeps writing after its client is gone", { timeout: 20_000 }, async (t) => {
+  // Codex PR375-r2: in the draining state, an attempt whose upload is still queued upstream keeps the upstream open
+  // after its client closes (proxy.ts, Codex PR364-r2). close() must end that upstream too, not only the client.
+  const k = keyDir();
+  let upGone = false;
+  let fake = null;
+  let started = null;
+  let client = null;
+  t.after(async () => {
+    client?.destroy();
+    fake?.destroy();
+    if (started !== null && !("error" in started)) await Promise.race([started.close(), new Promise((r) => setTimeout(r, 1_000))]);
+    rmSync(k.dir, { recursive: true, force: true });
+  });
+  started = await startProxy({
+    env: env(), keyFile: k.file, proxyPort: 0, modelPort: 0, host: "127.0.0.1", log: () => {}, report: () => {},
+    lookup: async () => [PUBLIC],
+    dial: () => {
+      // Answers the ClientHello and ends (so the attempt drains), then never takes another upload chunk (so it stays queued).
+      fake = new Duplex({
+        allowHalfOpen: true,
+        read() {},
+        write(_c, _e, cb) { if (!fake.answered) { fake.answered = true; fake.push(Buffer.from("server-hello")); fake.push(null); cb(); } },
+        destroy(_e, cb) { upGone = true; cb(); },
+      });
+      fake.on("error", () => {});
+      fake.setTimeout = () => fake;
+      setImmediate(() => fake.emit("connect"));
+      return fake;
+    },
+  });
+  assert.ok(!("error" in started), JSON.stringify(started));
+  client = net.connect(started.proxy.address().port, "127.0.0.1", { allowHalfOpen: true });
+  client.on("error", () => {});
+  client.write(`CONNECT listed.example:443 HTTP/1.1\r\nHost: listed.example:443\r\nProxy-Authorization: ${auth(TOKEN)}\r\n\r\n`);
+  let got = "";
+  client.on("data", (d) => { got += d; });
+  for (let i = 0; i < 200 && !/^HTTP\/1\.1 200 /.test(got); i++) await new Promise((r) => setTimeout(r, 10));
+  client.write(hello("listed.example"));
+  for (let i = 0; i < 200 && !got.includes("server-hello"); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(got.includes("server-hello"), "the tunnel relayed the upstream's answer");
+  client.write(Buffer.alloc(64 * 1024, 9)); // an upload the upstream never takes: queued while draining
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(upGone, false, "the upstream is still open while the attempt drains");
+  const outcome = await Promise.race([started.close().then(() => "closed"), new Promise((r) => setTimeout(() => r("still waiting"), 3_000))]);
+  assert.equal(outcome, "closed");
+  for (let i = 0; i < 100 && !upGone; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(upGone, true, "close() ended the upstream the draining attempt held");
   started = null;
 });

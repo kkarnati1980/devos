@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import type http from "node:http";
 import type net from "node:net";
-import { connectServer, proxyConfig, type ProxyLog } from "./proxy.js";
+import { connectServer, defaultDial, proxyConfig, type ProxyLog } from "./proxy.js";
 import { modelServer, type ModelRequestOpener } from "./model-route.js";
 
 /** The per-run key file, bind-mounted read-only by the plan (decision 5). */
@@ -56,7 +56,17 @@ export async function startProxy(o: StartProxyOptions): Promise<StartedProxy | {
   delete o.env.DEVOS_PROXY_TOKEN;
   const report = o.report ?? ((line: string) => { process.stderr.write(`${line}\n`); });
   const log = o.log ?? ((entry: ProxyLog) => { process.stdout.write(`${JSON.stringify(entry)}\n`); });
-  const opts = { ...cfg, log, lookup: o.lookup, dial: o.dial, modelRequest: o.modelRequest };
+  // Codex PR375-r2: the upstream side is the proxy's too. Every socket the CONNECT listener dials is tracked, so close()
+  // ends it even where an attempt keeps it open after its client has gone (a draining attempt still writing a queued upload).
+  const dialled = new Set<net.Socket>();
+  const baseDial = o.dial ?? defaultDial;
+  const dial = (address: string, port: number): net.Socket => {
+    const up = baseDial(address, port);
+    dialled.add(up);
+    up.once("close", () => dialled.delete(up));
+    return up;
+  };
+  const opts = { ...cfg, log, lookup: o.lookup, dial, modelRequest: o.modelRequest };
   const proxy = connectServer(opts);
   const model = modelServer(opts);
   const host = o.host ?? "0.0.0.0";
@@ -92,6 +102,7 @@ export async function startProxy(o: StartProxyOptions): Promise<StartedProxy | {
     // Stop accepting first, then end what was accepted; the close callbacks run once the last socket is gone.
     const closed = Promise.all([proxy, model].map((s) => new Promise<void>((r) => { if (s.listening) s.close(() => r()); else r(); })));
     for (const sock of accepted) sock.destroy();
+    for (const up of dialled) up.destroy();
     await closed;
   };
   if (a !== null || b !== null) {
