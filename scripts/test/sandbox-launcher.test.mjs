@@ -492,17 +492,20 @@ test("AT8 (Codex PR376-r3): a timed-out key copy that settles while the first re
   await until(() => removes.length === 2);
 });
 
-test("AT8 (pre-review c1-a, low): a start over the catalogue's caps is refused as bad_request, runs nothing and holds no slot", { timeout: 20_000 }, async () => {
+test("AT8 (pre-review c1-a, low): a start the plan refuses (over a lowered catalogue cap) answers bad_request, runs nothing and holds no slot", { timeout: 20_000 }, async () => {
+  // The catalogue's cap is below decision 4's ceiling, so `parseRequest` accepts the request and `sandboxPlan` refuses it:
+  // this is the launcher's own plan-refusal path, not the schema check (pre-review c1-a pass 2).
   const fd = fakeDocker();
-  const { l, keys } = launcher(fd);
-  for (const limits of [{ wallMinutes: CAT.caps.wallMinutes + 1 }, { memoryMb: CAT.caps.memoryMb * 2 }, { cpus: CAT.caps.cpus + 1 }]) {
-    assert.deepEqual(await l.handle(start(7, { limits })), { ok: false, error: "bad_request" }, JSON.stringify(limits));
-  }
+  const { l, keys, logs } = launcher(fd, { catalogue: { ...CAT, caps: { ...CAT.caps, wallMinutes: 30 } } });
+  assert.deepEqual(await l.handle(start(7, { limits: { wallMinutes: 31 } })), { ok: false, error: "bad_request", reason: "bad_request" });
   assert.equal(fd.calls.length, 0, "no Docker call for a refused start");
   assert.deepEqual(keys.puts, [], "no key copy for a refused start");
   assert.equal(l.held, 0, "a refused start holds no slot");
-  // The same run id starts normally afterwards: a refusal leaves nothing behind that makes it a duplicate.
-  const ok = l.handle(start(7));
+  assert.deepEqual(logs.filter((e) => e.runId === run(7)).map((e) => [e.event, e.reason]), [["ended", "bad_request"]]);
+  // The refused run is kept as ended (for `status`), so its run id is not reused: run ids are fresh uuids.
+  assert.deepEqual(await l.handle(start(7)), { ok: false, error: "bad_request" });
+  // A request within the lowered cap starts.
+  const ok = l.handle(start(8, { limits: { wallMinutes: 30 } }));
   await until(() => fd.waits.size === 1);
   assert.equal((await ok).ok, true);
   fd.exit([...fd.waits.keys()][0]);
