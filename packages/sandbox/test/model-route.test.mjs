@@ -928,7 +928,7 @@ test("AT6 (pre-review, design note \"A refusal waits its turn\"): bytes sent aft
   }
 });
 
-test("AT6/AT7 (Codex PR370-r2, design note \"A client that leaves is seen after CONNECT too\"): a FIN after a pipelined CONNECT opens nothing for a call waiting on the lookup", async () => {
+test("AT6/AT7 (Codex PR370-r2, design note \"A client that leaves is seen after CONNECT too\"): a FIN after a pipelined CONNECT opens nothing for a call waiting on the lookup", { timeout: 10_000 }, async () => {
   let answer;
   let opened = 0;
   const p = proxy({
