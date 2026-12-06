@@ -32,6 +32,8 @@ const RM_MS = 60_000;
 const REQUEST_IDLE_MS = 5_000;
 const MAX_REQUEST = 4096;
 const MAX_OUTPUT = 64 * 1024;
+/** Ended runs kept for `status` and `list`. */
+const MAX_ENDED = 256;
 
 /** The default driver: the `docker` binary with an argv array (no shell), a per-call timeout and capped output. */
 export function dockerCli(bin = "docker"): DockerRun {
@@ -51,23 +53,30 @@ export function dockerCli(bin = "docker"): DockerRun {
  * Design note "One owner per run": a run owns its state, and every way it ends (the sandbox exits, a step fails or
  * times out, the wall-clock limit, cancel) goes through one idempotent `end(reason)`. Cleanup runs exactly once, every
  * step in order, each one's exit ignored. The slot is freed only after cleanup, so a cleaning run still counts.
+ *
+ * Design note "Cleanup follows the step in flight" (pre-review c1): `end()` may come while a step is still running (a
+ * `create`, the key copy). Cleanup first waits for that step to return (each is bounded by its call timeout), so it
+ * never removes an object before the daemon has made it, and the key copy is removed whenever it was started.
  */
 class Run {
   state: RunState = "preflight";
   reason: string | null = null;
   names: SandboxPlan["names"] | null = null;
+  #cleanupArgv: string[][] = [];
   #ending: Promise<void> | null = null;
   #deadline = 0;
   #wallTimer: NodeJS.Timeout | null = null;
   #onStarted: ((a: Answer) => void) | null = null;
-  #keyPut = false;
+  #keyStarted = false;
+  /** The step in flight (a preflight or step call, or the key copy), never the sandbox's `docker wait`. */
+  #step: Promise<unknown> | null = null;
   constructor(readonly runId: string, private readonly l: Launcher) {}
 
   /** Resolves with the start answer: once the sandbox has started, or when the run ends before that. */
   start(req: StartRequest, cat: Catalogue): Promise<Answer> {
     return new Promise((resolve) => {
       this.#onStarted = resolve;
-      void this.#go(req, cat);
+      void this.#go(req, cat).catch(() => this.end("internal"));
     });
   }
 
@@ -79,6 +88,12 @@ class Run {
 
   #overdue(): boolean { return performance.now() >= this.#deadline; }
 
+  /** Runs one step as the run's step in flight, so cleanup can wait for it. */
+  async #run<T>(p: Promise<T>): Promise<T> {
+    this.#step = p;
+    try { return await p; } finally { this.#step = null; }
+  }
+
   async #go(req: StartRequest, cat: Catalogue): Promise<void> {
     let plan: SandboxPlan;
     let wallMinutes: number;
@@ -89,6 +104,7 @@ class Run {
       return this.end("bad_request");
     }
     this.names = plan.names;
+    this.#cleanupArgv = plan.cleanup;
     // Decision 4: the wall clock covers the whole run. A monotonic deadline, checked before every step as well as timed
     // (design note "A deadline is checked, not only timed").
     this.#deadline = performance.now() + wallMinutes * 60_000;
@@ -97,28 +113,32 @@ class Run {
     // Preflight: every image passes before anything is created, so a refusal needs no cleanup.
     for (const p of plan.preflight) {
       if (this.#ending) return;
-      const r = await this.l.call(p.argv);
+      if (this.#overdue()) return this.end("wall-clock");
+      const r = await this.#run(this.l.call(p.argv));
       if (this.#ending) return;
       if (r.timeout) return this.end("timeout");
       if (r.code !== 0) return this.end("step-failed");
       try { checkImageConfig(r.stdout, p.container); } catch { return this.end("bad_image"); }
     }
+    if (this.#ending) return;
     this.state = "steps";
-    try { await this.l.keys.put(this.runId); this.#keyPut = true; } catch { return this.end("key-failed"); }
+    this.#keyStarted = true;
+    try { await this.#run(this.l.keys.put(this.runId)); } catch { return this.end("key-failed"); }
     for (const argv of [...plan.steps, ["start", plan.names.sandbox]]) {
       if (this.#ending) return;
       if (this.#overdue()) return this.end("wall-clock");
-      const r = await this.l.call(argv);
+      const r = await this.#run(this.l.call(argv));
       if (this.#ending) return;
       if (r.timeout) return this.end("timeout");
       if (r.code !== 0) return this.end("step-failed");
     }
+    if (this.#ending) return;
     this.state = "running";
     this.l.log({ runId: this.runId, event: "started" });
-    this.#answer({ ok: true, runId: this.runId, state: "running" });
+    this.#answer({ ok: true, runId: this.runId, names: { ...plan.names } });
     // The sandbox runs until it exits; `docker wait` is timed to the rest of the wall clock.
     const left = Math.max(0, this.#deadline - performance.now());
-    const w = await this.l.docker(["wait", plan.names.sandbox], left + 1_000);
+    const w = await this.l.call(["wait", plan.names.sandbox], left + 1_000);
     if (this.#ending) return;
     if (w.timeout || this.#overdue()) return this.end("wall-clock");
     return this.end(w.code === 0 ? "exited" : "wait-failed");
@@ -135,14 +155,15 @@ class Run {
     if (this.#wallTimer) clearTimeout(this.#wallTimer);
     const started = this.state !== "preflight";
     this.state = "cleaning";
-    this.#answer({ ok: false, error: this.reason === "busy" ? "busy" : "start-failed", reason: this.reason });
-    if (started && this.names) {
-      const n = this.names;
-      for (const argv of [["rm", "-f", n.sandbox], ["rm", "-f", n.proxy], ["network", "rm", "-f", n.network]]) {
+    this.#answer({ ok: false, error: this.reason === "bad_request" ? "bad_request" : "start-failed", reason: this.reason });
+    // "Cleanup follows the step in flight": wait for it to return before removing anything.
+    if (this.#step) await this.#step.catch(() => undefined);
+    if (started) {
+      for (const argv of this.#cleanupArgv) {
         await this.l.docker(argv, this.l.rmMs).catch(() => undefined);
       }
     }
-    if (this.#keyPut) await this.l.keys.remove(this.runId).catch(() => undefined);
+    if (this.#keyStarted) await this.l.keys.remove(this.runId).catch(() => undefined);
     this.state = "ended";
     this.l.log({ runId: this.runId, event: "ended", reason: this.reason ?? "unknown" });
     this.l.release(this);
@@ -159,6 +180,7 @@ export class Launcher {
   readonly #idleMs: number;
   readonly #cat: Catalogue;
   #held = 0;
+  readonly #ended: string[] = [];
   constructor(o: LauncherOptions) {
     this.#cat = readCatalogue(o.catalogue);
     this.docker = o.docker;
@@ -168,12 +190,17 @@ export class Launcher {
     this.rmMs = o.rmTimeoutMs ?? RM_MS;
     this.#idleMs = o.requestIdleMs ?? REQUEST_IDLE_MS;
   }
-  call(argv: string[]): Promise<DockerResult> {
-    return this.docker(argv, this.#callMs).catch(() => ({ code: null, stdout: "", timeout: false }));
+  call(argv: string[], timeoutMs = this.#callMs): Promise<DockerResult> {
+    return this.docker(argv, timeoutMs).catch(() => ({ code: null, stdout: "", timeout: false }));
   }
-  /** Frees the run's slot; the ended run stays visible to `status` until the next start for another id replaces it. */
+  /**
+   * Frees the run's slot. The ended run stays visible to `status` and `list`; only the newest `MAX_ENDED` ended runs are
+   * kept, so the map is bounded (an id seen before and pruned would be accepted again; run ids are fresh uuids).
+   */
   release(r: Run): void {
-    if (this.runs.get(r.runId) === r) this.#held -= 1;
+    this.#held -= 1;
+    this.#ended.push(r.runId);
+    while (this.#ended.length > MAX_ENDED) this.runs.delete(this.#ended.shift() as string);
   }
   get held(): number { return this.#held; }
 
@@ -203,28 +230,28 @@ export class Launcher {
   /** One JSON request per connection, newline-terminated, at most 4 KiB, idle-timed; one answer, then close. */
   server(): net.Server {
     return net.createServer((sock) => {
-      let buf = "";
+      let buf = Buffer.alloc(0);
       let done = false;
-      sock.setEncoding("utf8");
       sock.setTimeout(this.#idleMs, () => sock.destroy());
       const reply = (a: Answer): void => {
         if (sock.destroyed) return;
         sock.end(`${JSON.stringify(a)}\n`);
       };
       sock.on("error", () => sock.destroy());
-      sock.on("data", (d: string) => {
+      // The 4 KiB cap counts bytes (pre-review c1), not UTF-16 units.
+      sock.on("data", (d: Buffer) => {
         if (done) return;
-        buf += d;
-        const nl = buf.indexOf("\n");
+        buf = Buffer.concat([buf, d]);
+        const nl = buf.indexOf(0x0a);
         if (nl === -1) {
           if (buf.length > MAX_REQUEST) { done = true; reply({ ok: false, error: "bad_request" }); }
           return;
         }
         done = true;
-        const line = buf.slice(0, nl);
-        if (line.length > MAX_REQUEST) return reply({ ok: false, error: "bad_request" });
+        if (nl > MAX_REQUEST) return reply({ ok: false, error: "bad_request" });
         let v: unknown;
-        try { v = JSON.parse(line); } catch { return reply({ ok: false, error: "bad_request" }); }
+        try { v = JSON.parse(buf.subarray(0, nl).toString("utf8")); } catch { return reply({ ok: false, error: "bad_request" }); }
+        buf = Buffer.alloc(0);
         // The answer may wait for a whole start; the connection is not idle-timed while the launcher works on it.
         sock.setTimeout(0);
         void this.handle(v).then(reply, () => reply({ ok: false, error: "internal" }));
@@ -241,13 +268,21 @@ export function fileKeys(source: string, root: string): RunKeys {
   const dir = (runId: string): string => `${root}/${runId}`;
   return {
     async put(runId) {
-      const { readFile, mkdir, writeFile, chown } = await import("node:fs/promises");
-      const key = await readFile(source);
-      await mkdir(dir(runId), { mode: 0o700 });
-      await chown(dir(runId), 1000, 1000);
-      await writeFile(`${dir(runId)}/model-key`, key, { mode: 0o400, flag: "wx" });
-      key.fill(0);
-      await chown(`${dir(runId)}/model-key`, 1000, 1000);
+      const { readFile, mkdir, writeFile, chown, rm } = await import("node:fs/promises");
+      let key: Buffer | null = null;
+      try {
+        key = await readFile(source);
+        await mkdir(dir(runId), { mode: 0o700 });
+        await chown(dir(runId), 1000, 1000);
+        await writeFile(`${dir(runId)}/model-key`, key, { mode: 0o400, flag: "wx" });
+        await chown(`${dir(runId)}/model-key`, 1000, 1000);
+      } catch (e) {
+        // A copy that fails half-way removes what it wrote (pre-review c1); the launcher's cleanup removes it again.
+        await rm(dir(runId), { recursive: true, force: true }).catch(() => undefined);
+        throw e;
+      } finally {
+        key?.fill(0);
+      }
     },
     async remove(runId) {
       const { rm } = await import("node:fs/promises");

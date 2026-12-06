@@ -68,6 +68,8 @@ test("AT8: only schema-valid requests are accepted, and a refused one runs nothi
     assert.equal(await ask("{not json\n"), '{"ok":false,"error":"bad_request"}\n');
     assert.equal(await ask("x".repeat(5000)), '{"ok":false,"error":"bad_request"}\n');
     assert.equal(await ask('{"op":"list"}\n'), '{"ok":true,"runs":[]}\n');
+    // The 4 KiB cap counts bytes: 1500 three-byte characters (4500 bytes, no newline yet) are refused at once.
+    assert.equal(await ask("\u20ac".repeat(1500)), '{"ok":false,"error":"bad_request"}\n');
   } finally {
     srv.close();
   }
@@ -87,7 +89,8 @@ test("AT8: a run's sandbox, proxy and network are removed once after exit, failu
     assert.equal(fd.calls.at(-1)[0], "wait");
     fd.exit(fd.calls.at(-1)[1]);
     await until(() => (l.runs.get(run(0)).state === "ended"));
-    assert.equal(cleanupOf(fd.calls, 0).length, 3);
+    assert.deepEqual(cleanupOf(fd.calls, 0).map((c) => [c[0], c[1], c.at(-1)]), [["rm", "-f", a.names.sandbox], ["rm", "-f", a.names.proxy], ["network", "rm", a.names.network]], "cleanup in order: sandbox, proxy, network");
+    assert.deepEqual(Object.keys(a.names).sort(), ["network", "proxy", "sandbox"]);
     assert.deepEqual(keys.puts, [run(0)]);
     assert.deepEqual(keys.removes, [run(0)]);
     assert.equal(l.held, 0);
@@ -119,9 +122,12 @@ test("AT8: a run's sandbox, proxy and network are removed once after exit, failu
   }
   // Wall clock: `docker wait` is timed to the rest of the run's wall clock.
   {
-    const fd = fakeDocker((argv, t) => (argv[0] === "wait" ? { code: null, stdout: "", timeout: true, t } : null));
+    let waitMs = 0;
+    const fd = fakeDocker((argv, t) => (argv[0] === "wait" ? (waitMs = t, { code: null, stdout: "", timeout: true }) : null));
     const { l } = launcher(fd);
     assert.equal((await l.handle(start(3, { limits: { wallMinutes: 1 } }))).ok, true);
+    await until(() => waitMs > 0);
+    assert.ok(waitMs > 59_000 && waitMs <= 61_000, `wait is timed to the rest of the wall clock (${waitMs})`);
     await until(() => l.runs.get(run(3)).state === "ended");
     assert.equal((await l.handle({ op: "status", runId: run(3) })).reason, "wall-clock");
     assert.equal(cleanupOf(fd.calls, 3).length, 3);
@@ -156,4 +162,57 @@ test("AT10: a start beyond caps.concurrent is busy and runs nothing; a cleaning 
   assert.equal(l.runs.get(run(5)).state, "ended");
   assert.equal((await l.handle(start(8))).ok, true, "the slot is free once cleanup has finished");
   assert.equal(l.held, 2);
+});
+
+test("AT8 (design note \"Cleanup follows the step in flight\"): cancel during a create or the key copy cleans up after it", async () => {
+  // Cancel while the sandbox's `create` is still running: nothing is removed before it returns.
+  {
+    let releaseCreate;
+    const gate = new Promise((r) => { releaseCreate = r; });
+    const fd = fakeDocker((argv) => (argv[0] === "create" && String(argv[2]).endsWith("-run") ? gate.then(() => ({ code: 0, stdout: "", timeout: false })) : null));
+    const { l, keys } = launcher(fd);
+    const starting = l.handle(start(0));
+    await until(() => fd.calls.some((c) => c[0] === "create" && String(c[2]).endsWith("-run")));
+    const cancelling = l.handle({ op: "cancel", runId: run(0) });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(cleanupOf(fd.calls, 0).length, 0, "nothing is removed while the create is in flight");
+    assert.equal(l.held, 1);
+    releaseCreate();
+    await cancelling;
+    assert.equal((await starting).ok, false);
+    assert.equal(cleanupOf(fd.calls, 0).length, 3);
+    assert.ok(!fd.calls.some((c) => c[0] === "start" && String(c[1]).endsWith("-run")), "the sandbox is never started after the cancel");
+    assert.deepEqual(keys.removes, [run(0)]);
+    assert.equal(l.held, 0);
+  }
+  // Cancel while the key copy is still being written: it is removed once written.
+  {
+    const fd = fakeDocker();
+    let releasePut;
+    const gate = new Promise((r) => { releasePut = r; });
+    const order = [];
+    const keys = { async put(id) { order.push("put-start"); await gate; order.push(`put ${id}`); }, async remove(id) { order.push(`remove ${id}`); } };
+    const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: () => {} });
+    const starting = l.handle(start(1));
+    await until(() => order.includes("put-start"));
+    const cancelling = l.handle({ op: "cancel", runId: run(1) });
+    releasePut();
+    await cancelling;
+    assert.equal((await starting).ok, false);
+    assert.deepEqual(order, ["put-start", `put ${run(1)}`, `remove ${run(1)}`]);
+    assert.ok(!fd.calls.some((c) => c[0] === "create"), "nothing is created after the cancel");
+  }
+  // A key copy that fails is still removed, and nothing is created.
+  {
+    const fd = fakeDocker();
+    const removes = [];
+    const keys = { async put() { throw new Error("chown"); }, async remove(id) { removes.push(id); } };
+    const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: () => {} });
+    const a = await l.handle(start(2));
+    assert.deepEqual([a.ok, a.reason], [false, "key-failed"]);
+    await until(() => l.runs.get(run(2)).state === "ended");
+    assert.deepEqual(removes, [run(2)]);
+    assert.ok(!fd.calls.some((c) => c[0] === "create"));
+    assert.equal(l.held, 0);
+  }
 });
