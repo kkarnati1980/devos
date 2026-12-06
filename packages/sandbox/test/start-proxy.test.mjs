@@ -9,6 +9,7 @@ import { once } from "node:events";
 import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { startProxy, KEY_FILE, MODEL_PORT, PROXY_PORT } from "../dist/index.js";
 
 const RUN = "11111111-2222-4333-8444-555555555555";
@@ -200,7 +201,8 @@ test("AT6: the built entry point exits 1 with one start-failed line when its key
   // A precondition, not a skip (floor guard): the tests never run inside the proxy image, where the key file is mounted.
   assert.equal(existsSync(KEY_FILE), false, `${KEY_FILE} must not exist where the tests run`);
   const { spawn } = await import("node:child_process");
-  const child = spawn(process.execPath, [new URL("../dist/proxy-main.js", import.meta.url).pathname], {
+  // Codex PR374-r3 (low): a file path, not a URL pathname, so a checkout path with a space still loads.
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../dist/proxy-main.js", import.meta.url))], {
     env: { PATH: process.env.PATH ?? "", ...env() }, stdio: ["ignore", "pipe", "pipe"],
   });
   let out = "";
@@ -212,6 +214,55 @@ test("AT6: the built entry point exits 1 with one start-failed line when its key
   assert.equal(code, 1);
   assert.equal(err, `${JSON.stringify({ event: "egress-proxy-start-failed", reason: "key file unreadable" })}\n`);
   assert.equal(out, "");
+});
+
+test("AT6: the built entry point, started with its own constants, keeps both listeners serving", { timeout: 20_000 }, async (t) => {
+  // Design note "The entry point's success path is run" (Codex PR374-r3): `dist/proxy-main.js` runs unchanged, on its own
+  // ports 3128 and 8080. Only its fixed key path is redirected, by a test-only preload, to a fixture file. So an entry point
+  // that exits or closes its listeners after a successful start, or listens on other ports, fails here.
+  const { spawn } = await import("node:child_process");
+  const canBind = (port) => new Promise((res) => {
+    const s = net.createServer();
+    s.once("error", () => res(false));
+    s.listen(port, "0.0.0.0", () => s.close(() => res(true)));
+  });
+  // Preconditions, not skips (floor guard): the CI runner and this sandbox keep 3128 and 8080 free.
+  assert.equal(await canBind(PROXY_PORT), true, `port ${PROXY_PORT} must be free where the tests run`);
+  assert.equal(await canBind(MODEL_PORT), true, `port ${MODEL_PORT} must be free where the tests run`);
+  const k = keyDir();
+  const child = spawn(process.execPath, [
+    "--import", fileURLToPath(new URL("./fixtures/key-redirect.mjs", import.meta.url)),
+    fileURLToPath(new URL("../dist/proxy-main.js", import.meta.url)),
+  ], { env: { PATH: process.env.PATH ?? "", ...env(), DEVOS_TEST_KEY_REDIRECT: k.file }, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  let err = "";
+  child.stdout.on("data", (d) => { out += d; });
+  child.stderr.on("data", (d) => { err += d; });
+  t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); rmSync(k.dir, { recursive: true, force: true }); });
+  const up = (port) => new Promise((res) => {
+    const c = net.connect(port, "127.0.0.1");
+    c.once("connect", () => { c.destroy(); res(true); });
+    c.once("error", () => res(false));
+  });
+  for (let i = 0; i < 200 && !((await up(PROXY_PORT)) && (await up(MODEL_PORT))); i++) {
+    assert.equal(child.exitCode, null, `the entry point exited at start: ${err}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  // Still serving a while after the start, so an exit or close right after a successful start fails.
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(child.exitCode, null, `the entry point is still running (${err})`);
+  assert.equal(err, "", "no start-failed line");
+  assert.equal(await rawConnect(PROXY_PORT), 407, "the CONNECT listener answers on 3128");
+  const wrong = await fetch(`http://127.0.0.1:${MODEL_PORT}/anthropic/${"B".repeat(43)}/v1/messages`, { method: "POST", body: "{}" });
+  assert.equal(wrong.status, 403, "the model route answers on 8080 and checks the run's token");
+  await wrong.text();
+  const right = await fetch(`http://127.0.0.1:${MODEL_PORT}/anthropic/${TOKEN}/v1/models`);
+  assert.equal(right.status, 404, "the run's token from the env passes the token check; an unlisted path is refused locally");
+  await right.text();
+  assert.equal(child.exitCode, null);
+  child.kill("SIGTERM");
+  await once(child, "exit");
+  assert.doesNotMatch(out + err, new RegExp(FILE_KEY), "the key never appears in the output");
 });
 
 test("AT6: an accept failure after start reports one line and the route keeps serving", { timeout: 20_000 }, async () => {
