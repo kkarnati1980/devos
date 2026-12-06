@@ -674,6 +674,7 @@ test("AT7 (pre-review low, b2-i-b): an upstream request that closes with an inco
           const resp = new Readable({ read() {} });
           resp.statusCode = 200;
           resp.headers = { "content-type": "application/json", "content-length": "100" };
+          resp.rawHeaders = ["content-type", "application/json", "content-length", "100"]; // as on every IncomingMessage
           resp.complete = false;
           r.emit("response", resp);
           resp.push("{\"part");
@@ -1006,4 +1007,60 @@ test("AT6/AT7 (Codex PR370-r3, \"Gone is checked, not only heard\"): after a CON
 
 test("AT6/AT7 (\"Gone is checked, not only heard\"): without a CONNECT, a lookup answered in the FIN's own tick opens nothing", { timeout: 10_000 }, async () => {
   await finWindow({ connect: false, hook: onServerSocketEnd((go) => go()) });
+});
+
+test("AT7 (Codex PR371-r1, \"Every answer the call queues is timed by delivery\"): a refusal stuck behind a client that does not read frees the slot at the idle limit", { timeout: 15_000 }, async () => {
+  const p = proxy({ idleTimeoutMs: 300, modelRequest: () => { throw new Error("nothing is opened for a refused body"); } });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  // A client socket whose writes are never accepted: anything written to it stays queued, as behind an earlier answer
+  // that a keep-alive client has stopped reading.
+  const d = new Duplex({ read() {}, write() { /* never calls back: no write is ever delivered */ } });
+  for (const m of ["setTimeout", "setNoDelay", "setKeepAlive", "ref", "unref"]) d[m] = () => d;
+  d.bytesWritten = 0;
+  try {
+    srv.emit("connection", d);
+    d.push(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 3\r\n\r\nnot`); // refused before any head
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(p.logs.some((l) => l.decision === "deny" && l.reason !== "client-closed"), JSON.stringify(p.logs));
+    const busy = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "not" });
+    assert.equal(busy.status, 429, "the queued refusal holds the slot while it is undelivered");
+    await busy.text();
+    let status = 429;
+    for (let i = 0; i < 20 && status === 429; i += 1) {
+      await new Promise((r) => setTimeout(r, 150));
+      const next = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "not" });
+      status = next.status;
+      await next.text();
+    }
+    assert.notEqual(status, 429, "the stalled refusal is cut at the idle limit and the slot is free again");
+    assert.ok(d.destroyed, "the stalled client's socket is destroyed");
+  } finally {
+    d.destroy();
+    srv.close();
+  }
+});
+
+test("AT6 (Codex PR371-r1, \"A list that may be cut is refused, not trusted\"): a response with more headers than are read is refused, even when its encoding comes last", { timeout: 10_000 }, async () => {
+  const zlib = await import("node:zlib");
+  const body = zlib.gzipSync(Buffer.from(JSON.stringify({ echo: KEY })));
+  const filler = Array.from({ length: 2100 }, (_, i) => `x${i}: y\r\n`).join(""); // under 16 KiB, over Node's default count
+  const up = net.createServer((s) => {
+    s.on("error", () => {});
+    s.once("data", () => s.end(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\n${filler}content-length: ${body.length}\r\ncontent-encoding: gzip\r\nconnection: close\r\n\r\n`), body])));
+  });
+  const upPort = await listen(up);
+  const p = proxy({ modelRequest: toFake(upPort) });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    const got = Buffer.from(await r.arrayBuffer());
+    assert.equal(r.status, 502, "a header list that may have been cut is refused");
+    assert.ok(!got.includes(body), "the compressed body never reaches the sandbox");
+    assert.ok(p.logs.some((l) => l.decision === "deny" && l.reason === "upstream-headers"), JSON.stringify(p.logs));
+  } finally {
+    srv.close();
+    up.close();
+  }
 });

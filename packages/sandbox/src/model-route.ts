@@ -24,6 +24,8 @@ const MODEL_QUERIES = new Set(["", "?beta=true"]);
 const FORWARD_HEADERS = Object.freeze(["accept", "anthropic-beta", "anthropic-version", "content-type", "user-agent"] as const);
 /** The body buffer's first size when no Content-Length was declared (it doubles as needed). */
 const BODY_START = 64 * 1024;
+/** Upstream response headers read; a response with this many or more may have been cut by Node and is refused. */
+const MAX_UPSTREAM_HEADERS = 200;
 
 type Log = (entry: { runId: string; host: string; port: number; decision: "allow" | "deny"; reason: string }) => void;
 /**
@@ -291,6 +293,10 @@ class ModelCall {
       this.res.once("finish", () => { if (this.destroyTimer !== null) clearTimeout(this.destroyTimer); this.req.destroy(); });
       this.destroyTimer = setTimeout(() => this.req.destroy(), 1000).unref();
     } else this.req.resume();
+    // Design note "Every answer the call queues is timed by delivery" (Codex PR371-r1): the refusal is queued behind
+    // whatever the socket still holds (an earlier answer a client has stopped reading), and the slot waits for its
+    // `close`. So it is timed like any other delivery: no progress in one idle period destroys the socket.
+    if (this.resOpen) this.watchDelivery(() => { this.res.destroy(); this.req.socket.destroy(); });
   }
 
   /** Design note "The body has one buffer": every chunk is copied into one growing buffer and never retained. */
@@ -367,6 +373,10 @@ class ModelCall {
     r.on("error", () => this.fail(502, "upstream-failed"));
     r.on("socket", (s: net.Socket) => this.guard(() => this.socket(s)));
     r.on("response", (resp: http.IncomingMessage) => this.guard(() => this.response(resp)));
+    // Design note "A list that may be cut is refused, not trusted" (Codex PR371-r1): Node drops response headers past
+    // the request's header-count limit, so the encoding and key checks could read a cut list. The limit is set here
+    // (before the socket is assigned, which is when Node reads it) and a response that reaches it is refused.
+    r.maxHeadersCount = MAX_UPSTREAM_HEADERS;
     this.up = r;
     if (this.clientGone()) { this.close(); return; } // checked again before the body is sent (close() destroys `r`)
     r.end(body);
@@ -392,6 +402,8 @@ class ModelCall {
     this.resp = resp;
     if (this.connectTimer !== null) clearTimeout(this.connectTimer);
     this.connectTimer = null;
+    const raw: unknown = resp.rawHeaders;
+    if (!Array.isArray(raw) || raw.length >= 2 * MAX_UPSTREAM_HEADERS) { this.fail(502, "upstream-headers"); return; }
     const key = this.c.o.modelKey;
     if (headersLeakKey(resp.headers, key)) { this.fail(502, "key-in-response"); return; }
     const scan = new KeyScan(key);
