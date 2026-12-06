@@ -158,13 +158,17 @@ test("AT5: CONNECT tunnels only to a listed host on 443 with the run's token", a
     for (const l of p.logs) assert.deepEqual(Object.keys(l).sort(), ["decision", "host", "port", "reason", "runId"]);
     assert.ok(!JSON.stringify(p.logs).includes(TOKEN), "no token in a log line");
     // Pre-review: a refused CONNECT socket is closed even when the client never closes its side.
-    // Codex PR364-r1 (low): the client really allows half-open, so only the proxy's backstop (1 s) can close it.
+    // Codex PR364-r1 (low): the client really allows half-open, so only the proxy's backstop (1 s) can close it. After
+    // the proxy's FIN, TCP has no packet that tells a half-open peer of a later close, so the proxy's own count of open
+    // sockets is what is checked: still open before the backstop, closed after it.
+    const conns = () => new Promise((r) => srv.getConnections((_e, n) => r(n)));
     const held = await connect(port, "unlisted.example:443", { "Proxy-Authorization": auth(TOKEN) }, { allowHalfOpen: true });
     held.socket.on("end", () => {}); // keep our side open (half-open)
-    const tc = Date.now();
-    await once(held.socket, "close");
-    assert.ok(Date.now() - tc < 3000);
-    assert.ok(Date.now() - tc >= 700, "closed by the proxy's backstop, not by the client");
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(await conns(), 1, "the refused socket is still open before the backstop");
+    await new Promise((r) => setTimeout(r, 900));
+    assert.equal(await conns(), 0, "the proxy's backstop closed the refused socket though the client never closed");
+    held.socket.destroy();
     // A plain HTTP request through the proxy is refused.
     const res = await fetch(`http://127.0.0.1:${port}/`, { headers: { "proxy-authorization": auth(TOKEN) } });
     assert.equal(res.status, 405);
@@ -628,11 +632,13 @@ test("AT5/AT7 (Codex PR364-r1): bytes before the 200, a half-close while drainin
   // 3. After the upstream has answered and ended, an upload it stops reading is cut at the idle limit, not the backstop.
   const IDLE = 300;
   const p3 = proxy({ idleTimeoutMs: IDLE });
+  let upGone = 0; // when the attempt released its upstream (the proxy's own end of the attempt)
   p3.opts.dial = () => {
     const fake = new Duplex({
       allowHalfOpen: true,
       read() {},
       write(_c, _e, cb) { if (!fake.answered) { fake.answered = true; fake.push(Buffer.from("answer")); fake.push(null); cb(); } }, // then never reads
+      destroy(_e, cb) { upGone = Date.now(); cb(); },
     });
     fake.on("error", () => {});
     fake.setTimeout = () => fake;
@@ -665,16 +671,21 @@ test("AT5/AT7 (Codex PR364-r1): bytes before the 200, a half-close while drainin
     assert.deepEqual(p2.logs.map((l) => `${l.decision} ${l.reason}`), ["allow listed"]);
     t2.socket.destroy();
 
-    const t3 = await connect(port3, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    // The client allows half-open, so the proxy's FIN after the answer does not end its upload.
+    const t3 = await connect(port3, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) }, { allowHalfOpen: true });
     t3.socket.on("error", () => {});
+    t3.socket.on("end", () => {});
     t3.socket.resume();
     t3.socket.write(hello("listed.example"));
     await new Promise((r) => setTimeout(r, 100));
     const started = Date.now();
     t3.socket.write(Buffer.alloc(1024 * 1024, 8));
-    await new Promise((r) => { t3.socket.once("close", r); setTimeout(r, 10_000).unref(); });
-    const took = Date.now() - started;
-    assert.ok(took < IDLE * 10 - 500, `a stalled upload is cut near the idle limit, not the backstop (${took} ms)`);
+    // The client may not see the close (it already has the proxy's FIN), so the proxy's release of the upstream is timed.
+    for (let i = 0; i < 100 && upGone === 0; i += 1) await new Promise((r) => setTimeout(r, 50));
+    const took = (upGone || Date.now()) - started;
+    t3.socket.destroy();
+    assert.ok(upGone > started, "the attempt was still open when the upload started");
+    assert.ok(took >= IDLE - 50 && took < IDLE * 10 - 500, `a stalled upload is cut near the idle limit, not the backstop (${took} ms)`);
     assert.deepEqual(p3.logs.map((l) => `${l.decision} ${l.reason}`), ["allow listed"]);
   } finally {
     for (const s of [s1, s2, s3]) s.close();
