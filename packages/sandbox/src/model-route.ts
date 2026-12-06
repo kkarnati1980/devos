@@ -164,7 +164,7 @@ class ModelCall {
       sock.removeListener("close", resEnded);
       this.stopDelivery();
       // Pre-review low (b2-i-b): a client that leaves before the whole response was handed over is logged.
-      if (this.decided && !this.res.writableFinished) this.decide("deny", "client-left");
+      if (this.allowed && !this.res.writableFinished) this.decide("deny", "client-left");
       this.close();
       this.releaseIfDone();
     };
@@ -183,6 +183,8 @@ class ModelCall {
 
   /** Set once a cut after the response head has written its line (the head's `allow` line came first). */
   private cutLogged = false;
+  /** The response head was relayed (`allow`); only then can a client leave mid-response. */
+  private allowed = false;
   private decide(decision: "allow" | "deny", reason: string): void {
     if (this.decided) {
       // A response cut after its head writes one more line: the deny that ended it (the key in the body, an idle client
@@ -366,6 +368,7 @@ class ModelCall {
     const scan = new KeyScan(key);
     this.res.writeHead(resp.statusCode ?? 502, responseHeaders(resp.headers));
     this.decide("allow", "model-route");
+    this.allowed = true;
     resp.on("data", (d: Buffer) => {
       if (this.closed) return;
       const out = scan.push(d);
@@ -463,7 +466,9 @@ export function modelServer(options: ModelRouteOptions): http.Server {
   server.on("connect", (_req: http.IncomingMessage, sock: net.Socket) => {
     o.log({ runId: o.runId, host: MODEL_HOST, port: 443, decision: "deny", reason: "path" });
     sock.on("error", () => sock.destroy());
-    sock.end("HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    // Destroyed once written: a half-open client that never closes its side must not keep the socket (pre-review).
+    sock.end("HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", () => sock.destroy());
+    setTimeout(() => sock.destroy(), 1000).unref();
   });
   return server;
 }

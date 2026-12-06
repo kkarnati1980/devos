@@ -768,6 +768,22 @@ test("AT6 (Codex PR369-r3, low): CONNECT on the model port is a logged 404", asy
     await once(sock, "close");
     assert.match(out, /^HTTP\/1\.1 404 /);
     assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["deny path"]);
+    // A half-open client that never closes its own side does not keep the proxy's socket.
+    const half = net.connect({ port, host: "127.0.0.1", allowHalfOpen: true });
+    half.on("error", () => {});
+    await once(half, "connect");
+    half.write("CONNECT api.anthropic.com:443 HTTP/1.1\r\nhost: api.anthropic.com:443\r\n\r\n");
+    half.resume();
+    await once(half, "end");
+    const t0 = Date.now();
+    let n = 1;
+    while (Date.now() - t0 < 2000) {
+      n = await new Promise((r) => srv.getConnections((_e, c) => r(c)));
+      if (n === 0) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    half.destroy();
+    assert.equal(n, 0, "the proxy closed its side");
   } finally {
     srv.close();
   }
