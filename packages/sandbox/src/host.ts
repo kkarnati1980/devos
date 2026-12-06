@@ -1,0 +1,94 @@
+// M3.1-c1-b (docs/modules/M3.1.md, decisions 1 and 5; section "Part c split"): the launcher's host bindings, the two
+// drivers behind c1-a's injected seams. `dockerCli` is the `DockerRun` that reaches the `docker` binary; `fileKeys` is the
+// `RunKeys` that writes and removes each run's model-key copy. `sandboxd-main.ts` wires both into the `Launcher`.
+import { spawn } from "node:child_process";
+import type { DockerResult, DockerRun, RunKeys } from "./launcher.js";
+
+const MAX_OUTPUT = 64 * 1024;
+/** The model key is one short line; a larger source is refused rather than read (Codex PR376-r2). */
+const MAX_KEY = 4096;
+
+/**
+ * The default driver: the `docker` binary with an argv array (no shell), a per-call timeout and capped output.
+ * Design note "A timeout ends the call" (pre-review c1): the child runs in its own process group, and at the timeout the
+ * whole group is killed and the call settles at once. Waiting for `close` instead would wait for any grandchild that still
+ * holds the output pipe, so a timed-out call could outlive its limit.
+ */
+export function dockerCli(bin = "docker"): DockerRun {
+  return (argv, timeoutMs) => new Promise((resolve) => {
+    let settled = false;
+    const settle = (r: DockerResult): void => { if (!settled) { settled = true; clearTimeout(t); resolve(r); } };
+    const child = spawn(bin, argv, { stdio: ["ignore", "pipe", "ignore"], detached: true, env: { PATH: "/usr/local/bin:/usr/bin:/bin" } });
+    // Codex PR376-r2 (low): the 64 KiB cap counts bytes, not decoded characters; the kept bytes are decoded once.
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    const output = (): string => Buffer.concat(chunks).toString("utf8");
+    child.stdout.on("data", (d: Buffer) => {
+      if (bytes >= MAX_OUTPUT) return;
+      const keep = d.subarray(0, MAX_OUTPUT - bytes);
+      chunks.push(keep);
+      bytes += keep.length;
+    });
+    child.stdout.on("error", () => undefined);
+    const t = setTimeout(() => {
+      try { if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+      child.stdout.destroy();
+      settle({ code: null, stdout: output(), timeout: true });
+    }, timeoutMs);
+    child.on("error", () => settle({ code: null, stdout: "", timeout: false }));
+    child.on("close", (code) => settle({ code, stdout: output(), timeout: false }));
+  });
+}
+
+
+/**
+ * Decision 5: the per-run key copy at `<root>/<runId>/model-key`, owned 1000:1000 (the proxy's user) with mode 0400, in a
+ * root-owned directory of mode 0711 (Codex PR376-r1): uid 1000 can reach the file but not list or change the directory.
+ * The file is created exclusively, written and chowned through its own file descriptor, never by path, so nothing can
+ * swap the entry in between. The run id is a checked uuid, so the path never leaves the root. The key is never logged.
+ */
+export function fileKeys(source: string, root: string, owner: { uid: number; gid: number } = { uid: 1000, gid: 1000 }): RunKeys {
+  const dir = (runId: string): string => `${root}/${runId}`;
+  return {
+    async put(runId) {
+      const { mkdir, chmod, open, rm } = await import("node:fs/promises");
+      const { constants } = await import("node:fs");
+      let key: Buffer | null = null;
+      try {
+        // Codex PR376-r2: the source must be a regular file of at most MAX_KEY bytes. It is opened without following a
+        // link and without blocking (a FIFO or device opens at once), checked through its descriptor, and read bounded.
+        const src = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try {
+          const st = await src.stat();
+          if (!st.isFile() || st.size > MAX_KEY) throw new Error("fileKeys: the key source is not a regular file of at most 4 KiB");
+          const buf = Buffer.alloc(MAX_KEY + 1);
+          const { bytesRead } = await src.read(buf, 0, MAX_KEY + 1, 0);
+          if (bytesRead > MAX_KEY) { buf.fill(0); throw new Error("fileKeys: the key source is larger than 4 KiB"); }
+          key = Buffer.from(buf.subarray(0, bytesRead));
+          buf.fill(0);
+        } finally {
+          await src.close();
+        }
+        await mkdir(dir(runId), { mode: 0o711 });
+        await chmod(dir(runId), 0o711); // the mode is exact whatever the umask
+        const fh = await open(`${dir(runId)}/model-key`, "wx", 0o400);
+        try {
+          await fh.writeFile(key);
+          await fh.chown(owner.uid, owner.gid);
+        } finally {
+          await fh.close();
+        }
+      } catch (e) {
+        // A copy that fails half-way removes what it wrote (pre-review c1); the launcher's cleanup removes it again.
+        await rm(dir(runId), { recursive: true, force: true }).catch(() => undefined);
+        throw e;
+      } finally {
+        key?.fill(0);
+      }
+    },
+    async remove(runId) {
+      const { rm } = await import("node:fs/promises");
+      await rm(dir(runId), { recursive: true, force: true });
+    },
+  };
+}
