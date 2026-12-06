@@ -214,6 +214,38 @@ function responseHeaders(h: http.IncomingHttpHeaders): Record<string, string | s
   return out;
 }
 
+/**
+ * Design note "The key never crosses back" (Codex PR366-r3): the body passed back to the sandbox is scanned for the key.
+ * The last `len(key) - 1` bytes seen are held back until the next chunk or the end, so a key split across chunks is
+ * never partly emitted; `push` returns null on a match, and nothing at or after it is emitted.
+ */
+export class KeyScan {
+  private tail: Buffer = Buffer.alloc(0);
+  constructor(private readonly key: Buffer) {}
+  push(d: Buffer): Buffer | null {
+    const w = this.tail.length > 0 ? Buffer.concat([this.tail, d]) : d;
+    if (w.indexOf(this.key) !== -1) return null;
+    const keep = Math.min(w.length, Math.max(0, this.key.length - 1));
+    this.tail = Buffer.from(w.subarray(w.length - keep)); // a copy, so a large chunk is not retained
+    return w.subarray(0, w.length - keep);
+  }
+  end(): Buffer {
+    const t = this.tail;
+    this.tail = Buffer.alloc(0);
+    return t;
+  }
+}
+/** A response header (name or any value) that carries the key, or a content encoding the scan cannot read. */
+function headersLeakKey(h: http.IncomingHttpHeaders, key: string): boolean {
+  const ce = h["content-encoding"];
+  if (ce !== undefined && ce.trim().toLowerCase() !== "identity") return true;
+  for (const [k, v] of Object.entries(h)) {
+    if (k.includes(key)) return true;
+    for (const x of Array.isArray(v) ? v : [v]) if (typeof x === "string" && x.includes(key)) return true;
+  }
+  return false;
+}
+
 type Ctx = { o: ModelRouteOptions; hosts: HostLookup; open: ModelRequestOpener; connectMs: number; idleMs: number };
 
 /**
@@ -275,8 +307,17 @@ class ModelCall {
     try { f(); } catch { this.fail(502, "internal"); }
   }
 
+  /** Set once a cut after the response head has written its line (the head's `allow` line came first). */
+  private cutLogged = false;
   private decide(decision: "allow" | "deny", reason: string): void {
-    if (this.decided) return;
+    if (this.decided) {
+      // A response cut after its head (the key found in the body) writes one more line: the deny that ended it.
+      if (decision === "deny" && reason === "key-in-response" && !this.cutLogged) {
+        this.cutLogged = true;
+        this.c.o.log({ runId: this.c.o.runId, host: MODEL_HOST, port: 443, decision, reason });
+      }
+      return;
+    }
     this.decided = true;
     this.c.o.log({ runId: this.c.o.runId, host: MODEL_HOST, port: 443, decision, reason });
   }
@@ -356,6 +397,7 @@ class ModelCall {
     }
     headers["content-length"] = String(body.length);
     headers["x-api-key"] = this.c.o.modelKey;
+    headers["accept-encoding"] = "identity"; // "The key never crosses back": the scan reads the body as sent
     // Design note "A deadline is checked, not only timed": one deadline for the lookup and the TCP connect, taken once
     // from the monotonic clock; the timer only makes sure a check runs. No retry.
     this.deadline = performance.now() + this.c.connectMs;
@@ -411,16 +453,24 @@ class ModelCall {
     this.resp = resp;
     if (this.connectTimer !== null) clearTimeout(this.connectTimer);
     this.connectTimer = null;
+    const key = this.c.o.modelKey;
+    if (key.length === 0 || headersLeakKey(resp.headers, key)) { this.fail(502, "key-in-response"); return; }
+    const scan = new KeyScan(Buffer.from(key, "utf8"));
     this.res.writeHead(resp.statusCode ?? 502, responseHeaders(resp.headers));
     this.decide("allow", "model-route");
-    resp.on("data", (d: Buffer) => { if (!this.closed && !this.res.write(d)) { resp.pause(); this.res.once("drain", () => resp.resume()); } });
+    resp.on("data", (d: Buffer) => {
+      if (this.closed) return;
+      const out = scan.push(d);
+      if (out === null) { this.fail(502, "key-in-response"); return; }
+      if (out.length > 0 && !this.res.write(out)) { resp.pause(); this.res.once("drain", () => resp.resume()); }
+    });
     resp.on("end", () => {
       if (this.closed) return;
       // Codex PR366-r2 (M2): the upstream is done and released, but the slot waits for the response's `close`; the last
       // bytes may still be queued behind a client that stopped reading, so the client is idle-timed again until then.
       this.close();
       this.res.setTimeout(this.c.idleMs, () => this.res.destroy());
-      this.res.end();
+      this.res.end(scan.end());
     });
   }
 }

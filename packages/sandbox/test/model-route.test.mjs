@@ -424,6 +424,55 @@ test("AT6 (design note \"One owner per model call\"): an upstream that fails on 
   }
 });
 
+test("AT6 (Codex PR366-r3, design note \"The key never crosses back\"): an upstream that echoes the key never hands it to the sandbox", async () => {
+  let mode = "header";
+  let split = 0;
+  const s = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      const k = req.headers["x-api-key"];
+      if (mode === "header") { res.writeHead(401, { "x-debug": `bad key ${k}` }); res.end("{}"); return; }
+      if (mode === "gzip") { res.writeHead(200, { "content-encoding": "gzip" }); res.end("x"); return; }
+      const body = Buffer.from(`{"error":"invalid x-api-key ${k} given"}`);
+      const at = body.indexOf(k) + split;
+      res.writeHead(400, { "content-type": "application/json" });
+      res.write(body.subarray(0, at));
+      setTimeout(() => res.end(body.subarray(at)), 20); // two chunks, split inside the key
+    });
+  });
+  const up = await listen(s);
+  const p = proxy({ modelRequest: toFake(up) });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  const call = async () => {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+      const text = await r.text().catch(() => "");
+      return { status: r.status, all: JSON.stringify([...r.headers]) + text };
+    } catch { return { status: "cut", all: "" }; }
+  };
+  try {
+    let r = await call();
+    assert.equal(r.status, 502);
+    assert.ok(!r.all.includes(KEY));
+    mode = "gzip";
+    r = await call();
+    assert.equal(r.status, 502, "an encoded body cannot be scanned, so it is refused");
+    mode = "body";
+    for (split = 0; split <= KEY.length; split++) {
+      r = await call();
+      assert.ok(!r.all.includes(KEY), `split ${split}: the key reached the client`);
+      if (split > 0) assert.ok(!r.all.includes(`x-api-key ${KEY.slice(0, split)}`), `split ${split}: part of the key reached the client`);
+    }
+    const lines = p.logs.map((l) => `${l.decision} ${l.reason}`);
+    assert.equal(lines.filter((l) => l === "deny key-in-response").length, 2 + KEY.length + 1, JSON.stringify(lines));
+    assert.ok(!JSON.stringify(p.logs).includes(KEY));
+  } finally {
+    srv.close();
+    s.close();
+  }
+});
+
 test("AT6 (PR360-r3 low): response headers named by Connection, and proxy-authorization, are not passed back", async () => {
   const s = http.createServer((req, res) => {
     req.resume();
