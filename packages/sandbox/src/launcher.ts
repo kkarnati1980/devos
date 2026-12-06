@@ -99,9 +99,11 @@ class Run {
 
   /**
    * Runs one step as the run's step in flight, so cleanup can wait for it.
-   * Design note "An unknown end is unsure" (Codex PR380-r1): only a step whose CLI exited with a code is known to have
-   * ended at the daemon. A timeout, an exit with no code (the CLI killed or failed to spawn) or a driver that throws
-   * leaves the run unsure, so cleanup re-checks by label as after a timeout. The key copy is not a Docker step (`docker`
+   * Design note "An unknown end is unsure" (Codex PR380-r1): only a Docker step that exited 0 is known to have ended at
+   * the daemon. A timeout, an exit with no code (the CLI killed or failed to spawn) or any non-zero exit (the CLI can lose
+   * the daemon after sending a create, pre-review) leaves the run unsure, so cleanup re-checks by label as after a timeout.
+   * The cost is the settle checks (about 10 s) after a failed step. `Launcher.call` turns a driver throw into
+   * `{code: null}`, so the catch below is a guard for a direct promise, not the path the "driver threw" case takes. The key copy is not a Docker step (`docker`
    * false); its own late-copy rule covers it.
    */
   async #run<T>(p: Promise<T>, docker = true): Promise<T> {
@@ -109,7 +111,7 @@ class Run {
     try {
       const v = await p;
       const r = (typeof v === "object" && v !== null ? v : {}) as { timeout?: unknown; code?: unknown };
-      if (docker && (r.timeout === true || typeof r.code !== "number")) this.#unsure = true;
+      if (docker && (r.timeout === true || r.code !== 0)) this.#unsure = true;
       return v;
     } catch (e) {
       if (docker) this.#unsure = true;

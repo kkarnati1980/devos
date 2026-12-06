@@ -167,7 +167,9 @@ test("AT8: a run's sandbox, proxy and network are removed once after exit, failu
   }
   // Codex PR380-r1: the sandbox image is checked too, not only the proxy image (inspected first). A valid proxy config and
   // a sandbox image with a volume or an undeclared env value starts nothing.
-  for (const bad of [{ Volumes: { "/x": {} } }, { Env: ["EXTRA=1"] }]) {
+  // `DEVOS_PROXY_TOKEN` is allowed on the proxy and refused on the sandbox, so it pins that the sandbox output is checked
+  // against the sandbox's rules (pre-review nit).
+  for (const bad of [{ Volumes: { "/x": {} } }, { Env: ["EXTRA=1"] }, { Env: ["DEVOS_PROXY_TOKEN=x"] }]) {
     const fd = fakeDocker((argv) => (argv[0] === "image" ? { code: 0, stdout: JSON.stringify(argv.includes(CAT.images.builder) ? bad : { Env: [] }), timeout: false } : null));
     const { l, keys } = launcher(fd);
     const a = await l.handle(start(4));
@@ -430,7 +432,7 @@ test("AT8 (design note \"A step's end is the daemon's, not the CLI's\"): after a
   // Design note "An unknown end is unsure" (Codex PR380-r1): a step whose CLI ended with no exit code (killed before its
   // limit, or failed to spawn), or whose driver threw, gets the same settle checks as a timed-out step: the container
   // the daemon finishes later is found and removed by id.
-  for (const [name, outcome] of [["no exit code", () => ({ code: null, stdout: "", timeout: false })], ["driver threw", () => Promise.reject(new Error("spawn"))]]) {
+  for (const [name, outcome] of [["no exit code", () => ({ code: null, stdout: "", timeout: false })], ["driver threw", () => Promise.reject(new Error("spawn"))], ["non-zero exit", () => ({ code: 1, stdout: "", timeout: false })]]) {
     let psCalls = 0;
     let removed = false;
     const fd = fakeDocker((a) => {
