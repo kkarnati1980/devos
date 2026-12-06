@@ -788,3 +788,44 @@ test("AT5 (pre-review r2): a held upload while draining releases the upstream bu
     srv.close();
   }
 });
+
+test("AT5 (Codex PR364-r2): a client that closes while draining still delivers its last upload chunk and half-close", async () => {
+  const p = proxy();
+  let upBytes = 0;
+  let upEnded = false;
+  let upGone = false;
+  p.opts.dial = () => {
+    const fake = new Duplex({
+      allowHalfOpen: true,
+      read() {},
+      // Answers and ends at once; every later chunk is taken slowly (backpressure), so the client closes first.
+      write(c, _e, cb) {
+        if (!fake.answered) { fake.answered = true; fake.push(Buffer.from("answer")); fake.push(null); cb(); return; }
+        setTimeout(() => { upBytes += c.length; cb(); }, 100);
+      },
+      final(cb) { upEnded = true; cb(); },
+      destroy(_e, cb) { upGone = true; cb(); },
+    });
+    fake.on("error", () => {});
+    fake.setTimeout = () => fake;
+    setImmediate(() => fake.emit("connect"));
+    return fake;
+  };
+  const srv = connectServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const t = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) }, { allowHalfOpen: true });
+    t.socket.on("error", () => {});
+    t.socket.resume();
+    t.socket.write(hello("listed.example"));
+    await once(t.socket, "end"); // the proxy's FIN after the answer
+    const N = 256 * 1024;
+    t.socket.end(Buffer.alloc(N, 5)); // our FIN: both sides closed, so the proxy's client socket closes
+    for (let i = 0; i < 80 && !upGone; i += 1) await new Promise((r) => setTimeout(r, 25));
+    assert.equal(upBytes, N, "every upload byte reached the upstream");
+    assert.equal(upEnded, true, "then the half-close");
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["allow listed"]);
+  } finally {
+    srv.close();
+  }
+});

@@ -132,7 +132,7 @@ class Relay {
 
 type State = "checking" | "resolving" | "dialling" | "awaiting-hello" | "relaying" | "draining" | "done";
 type Event =
-  | { t: "lookup-ok"; addresses: string[] } | { t: "lookup-failed" } | { t: "lookup-timeout" } | { t: "connect-timeout" }
+  | { t: "lookup-ok"; addresses: string[] } | { t: "lookup-failed" } | { t: "connect-timeout" }
   | { t: "up-connect" } | { t: "up-end" } | { t: "up-close"; hadError: boolean } | { t: "up-error" }
   | { t: "client-data"; d: Buffer } | { t: "client-end" } | { t: "client-finish" } | { t: "drain-backstop" } | { t: "client-close" } | { t: "client-error" } | { t: "idle" } | { t: "stall" };
 
@@ -150,10 +150,9 @@ class Attempt {
   private connectTimer: NodeJS.Timeout | null = null;
   private refuseTimer: NodeJS.Timeout | null = null;
   private drainTimer: NodeJS.Timeout | null = null;
-  private lookupTimer: NodeJS.Timeout | null = null;
   private stallTimer: NodeJS.Timeout | null = null;
+  private clientGone = false;
   private first: Buffer;
-  private readonly started = Date.now();
   private toUp: Relay | null = null;
   private toClient: Relay | null = null;
   private readonly name: string;
@@ -202,8 +201,6 @@ class Attempt {
     this.connectTimer = null;
     if (this.drainTimer !== null) clearTimeout(this.drainTimer);
     this.drainTimer = null;
-    if (this.lookupTimer !== null) clearTimeout(this.lookupTimer);
-    this.lookupTimer = null;
     this.first = Buffer.alloc(0);
     this.toUp?.stop();
     this.toClient?.stop();
@@ -240,7 +237,9 @@ class Attempt {
    */
   private start(): void {
     this.state = "resolving";
-    this.lookupTimer = setTimeout(() => this.on({ t: "lookup-timeout" }), this.o.connectMs);
+    // Codex PR364-r2: one deadline for the lookup and the dial together, armed once here and never recomputed from the
+    // wall clock, so a late lookup answer cannot start a dial past it (the timer has already ended the attempt).
+    this.connectTimer = setTimeout(() => this.on({ t: "connect-timeout" }), this.o.connectMs);
     this.o.lookup(this.name).then(
       (addresses) => this.on({ t: "lookup-ok", addresses }),
       () => this.on({ t: "lookup-failed" }),
@@ -267,13 +266,20 @@ class Attempt {
       if (e.t === "client-close" && this.refuseTimer !== null) clearTimeout(this.refuseTimer);
       return;
     }
-    // A client that goes away ends the attempt in every state; while draining, its close is the normal end.
+    // Codex PR364-r2: while draining, the client's close can come (after both FINs) while its last upload chunk is
+    // still being written upstream; that upload and the half-close are delivered first, then the upstream's close, a
+    // stall or the backstop ends the attempt.
+    if (e.t === "client-close" && s === "draining" && this.toUp?.holding()) {
+      this.clientGone = true;
+      const up = this.upstream as net.Socket;
+      this.toUp.whenIdle(() => { if (!up.destroyed) up.end(); });
+      return;
+    }
+    // Otherwise a client that goes away ends the attempt in every state; while draining, its close is the normal end.
     if (e.t === "client-close" || e.t === "client-error") { this.finish(); return; }
     switch (e.t) {
       case "lookup-ok": {
         if (s !== "resolving") return;
-        if (this.lookupTimer !== null) clearTimeout(this.lookupTimer);
-        this.lookupTimer = null;
         const d = egressDecision(this.host, this.port, this.o.hosts, e.addresses);
         if (!d.allow) { this.refuse(403, "Forbidden", d.reason); return; }
         this.state = "dialling";
@@ -285,25 +291,21 @@ class Attempt {
         up.on("end", () => this.on({ t: "up-end" }));
         up.on("close", (hadError: boolean) => this.on({ t: "up-close", hadError }));
         up.on("error", () => this.on({ t: "up-error" }));
-        const left = Math.max(1, this.o.connectMs - (Date.now() - this.started));
-        this.connectTimer = setTimeout(() => this.on({ t: "connect-timeout" }), left);
         return;
       }
       case "lookup-failed":
-      case "lookup-timeout":
-        if (this.lookupTimer !== null) clearTimeout(this.lookupTimer);
-        this.lookupTimer = null;
-        // Pre-review b1b (low): a lookup that times out is logged as a timeout, like a dial that does.
-        if (s === "resolving") this.refuse(502, "Bad Gateway", e.t);
+        if (s === "resolving") this.refuse(502, "Bad Gateway", "lookup-failed");
         return;
       case "connect-timeout":
-        if (s === "dialling") this.refuse(502, "Bad Gateway", "connect-timeout");
+        // Pre-review b1b (low): a deadline reached while resolving is logged as a lookup timeout.
+        if (s === "resolving") this.refuse(502, "Bad Gateway", "lookup-timeout");
+        else if (s === "dialling") this.refuse(502, "Bad Gateway", "connect-timeout");
         return;
       case "up-error":
         if (s === "dialling") this.refuse(502, "Bad Gateway", "connect-failed");
         // Pre-review b1b (medium): once the upstream has ended cleanly, an error writing to it (the client still
         // sending after the server finished) ends only the client-to-upstream direction; the response keeps draining.
-        else if (s === "draining") this.toUp?.stop();
+        else if (s === "draining" && !this.clientGone) this.toUp?.stop();
         else this.finish();
         return;
       case "up-connect": {
@@ -355,6 +357,7 @@ class Attempt {
       case "up-close":
         // Pre-review b1b (nit): an upstream that closes without an error before connecting is a failed connect too.
         if (s === "dialling") { this.refuse(502, "Bad Gateway", "connect-failed"); return; }
+        if (s === "draining" && this.clientGone) { this.finish(); return; } // nothing is left to deliver either way
         if (s === "draining") { this.toUp?.stop(); return; } // the client's own close (or the backstop) ends the attempt
         if (s === "relaying" && !e.hadError) return; // the end event has moved the attempt on
         this.finish();
@@ -372,7 +375,7 @@ class Attempt {
         // Pre-review r2 (medium): while draining, an upload the ended upstream no longer takes stops only the upload and
         // releases the upstream; the response may still be in the client's kernel buffer, so the client is left to its
         // own close, its idle timer and the drain backstop, like any draining client. Otherwise a stall is idle.
-        if (s === "draining" && !this.toClient?.holding()) {
+        if (s === "draining" && !this.toClient?.holding() && !this.clientGone) {
           this.toUp?.stop();
           this.upstream?.destroy();
           return;
