@@ -43,18 +43,24 @@ export interface LauncherOptions {
  * exactly the driver's shape, `timeout === false`, `code === 0` and a string `stdout`. A missing or non-boolean `timeout`,
  * any other code or a non-string `stdout` is unconfirmed, never success by default.
  */
-/** The result of a step the launcher cut at its backstop: the driver's call is still pending (design note "No Docker work outlives cleanup"). */
-const ABANDONED: DockerResult = Object.freeze({ code: null, stdout: "", timeout: true });
-function abandonedCall(r: unknown): boolean { return r === ABANDONED; }
-
-function proved(r: unknown): { stdout: string } | null {
+/**
+ * One read of a driver result (Codex PR384-r2, low): its three fields are read once, together, and judged from that read
+ * alone. `ok` is the proved shape above; otherwise `timeout` is whether that same read found `timeout === true`.
+ */
+type Judged = { ok: true; stdout: string } | { ok: false; timeout: boolean };
+function judge(r: unknown): Judged {
   try {
-    if (typeof r !== "object" || r === null) return null;
+    if (typeof r !== "object" || r === null) return { ok: false, timeout: false };
     const { timeout, code, stdout } = r as { timeout?: unknown; code?: unknown; stdout?: unknown };
-    return timeout === false && code === 0 && typeof stdout === "string" ? { stdout } : null;
+    if (timeout === false && code === 0 && typeof stdout === "string") return { ok: true, stdout };
+    return { ok: false, timeout: timeout === true };
   } catch {
-    return null;
+    return { ok: false, timeout: false };
   }
+}
+function proved(r: unknown): { stdout: string } | null {
+  const j = judge(r);
+  return j.ok ? { stdout: j.stdout } : null;
 }
 
 /** `cleanup-failed`: a removal was not confirmed, so the run keeps its slot (design note "An end is confirmed, not assumed"). */
@@ -94,8 +100,17 @@ class Run {
   /** A Docker step's end is unknown (a timeout, no exit code, a non-zero exit or a throw): the daemon may still finish
    * what the CLI asked for, so cleanup re-checks by label. */
   #unsure = false;
-  /** Design note "No Docker work outlives cleanup" (Codex PR384-r1): a driver call the launcher cut is still pending. */
-  #abandoned = false;
+  /**
+   * Design note "No Docker work outlives cleanup" (Codex PR384-r1/r2): every driver call the run starts through `call`
+   * (preflight, steps, `start`, `wait`), held from the moment the driver is invoked until its own promise settles, even
+   * after the launcher has cut the call at its backstop.
+   */
+  readonly #pending = new Set<Promise<void>>();
+  #track = (p: Promise<unknown>): void => {
+    const settled = p.then(() => undefined, () => undefined);
+    this.#pending.add(settled);
+    void settled.then(() => { this.#pending.delete(settled); });
+  };
   /** The key copy itself, which may outlive its call limit; cleanup waits for it to settle before removing the key. */
   #keyPut: Promise<unknown> | null = null;
   constructor(readonly runId: string, private readonly l: Launcher) {}
@@ -132,9 +147,6 @@ class Run {
       // Design note "Every Docker result is judged by one rule" (Codex PR383-r3): only a result `proved` accepts is a
       // known end; anything else leaves the run unsure, so cleanup runs every settle round.
       if (docker && proved(v) === null) this.#unsure = true;
-      // Only a call that can create something counts: preflight is read-only (`image inspect`), so an abandoned inspection
-      // does not hold the slot (pre-review PR384-r2). Steps run only after `#keyStarted` is set.
-      if (docker && this.#keyStarted && abandonedCall(v)) this.#abandoned = true;
       return v;
     } catch (e) {
       if (docker) this.#unsure = true;
@@ -161,7 +173,7 @@ class Run {
     for (const p of plan.preflight) {
       if (this.#ending) return;
       if (this.#overdue()) return this.end("wall-clock");
-      const r = await this.#run(this.l.call(p.argv));
+      const r = await this.#run(this.l.call(p.argv, undefined, this.#track));
       if (this.#ending) return;
       if (r.timeout) return this.end("timeout");
       if (r.code !== 0) return this.end("step-failed");
@@ -182,7 +194,7 @@ class Run {
     for (const argv of [...plan.steps, ["start", plan.names.sandbox]]) {
       if (this.#ending) return;
       if (this.#overdue()) return this.end("wall-clock");
-      const r = await this.#run(this.l.call(argv));
+      const r = await this.#run(this.l.call(argv, undefined, this.#track));
       if (this.#ending) return;
       if (r.timeout) return this.end("timeout");
       if (r.code !== 0) return this.end("step-failed");
@@ -197,8 +209,8 @@ class Run {
     // The sandbox runs until it exits; `docker wait` is timed to the rest of the wall clock plus 1 s, so the wall timer
     // (which ends the run as `wall-clock`) normally fires first and the wait's own timeout is only a backstop.
     const left = Math.max(0, this.#deadline - this.l.clock.now());
-    // `docker wait` creates nothing, so an abandoned wait is not "Docker work" for the rule below (pre-review PR384-r2).
-    const w = await this.l.call(["wait", plan.names.sandbox], left + 1_000);
+    // The wait is tracked like every other call: once `rm -f` has removed the sandbox it returns, so it drains in cleanup.
+    const w = await this.l.call(["wait", plan.names.sandbox], left + 1_000, this.#track);
     if (this.#ending) return;
     if (w.timeout || this.#overdue()) return this.end("wall-clock");
     return this.end(w.code === 0 ? "exited" : "wait-failed");
@@ -304,15 +316,28 @@ class Run {
           const r = await this.l.bounded(Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)), this.l.rmMs + 1_000).catch(() => null);
           if (proved(r) === null) confirmed = false;
         }
-        // A throw in the label check is unconfirmed, and never skips the key copy's removal below (pre-review c1-a-ii r2, low).
-        if (!(await this.#confirmGone().catch(() => false))) confirmed = false;
       }
-      // Design note "No Docker work outlives cleanup" (Codex PR384-r1): a step the launcher cut at its backstop is a
-      // driver call still pending, which may yet create something after the label checks. The run never confirms its end
-      // then: it stays `cleanup-failed`, slot and id held, like key work that did not settle. (The checks above still run.)
-      if (this.#abandoned) {
-        confirmed = false;
+      // Design note "No Docker work outlives cleanup" (Codex PR384-r1/r2): a driver call the launcher cut at its backstop
+      // may still be running, and may yet create something. So after the removals (which also end a `docker wait`) and
+      // before the label check, cleanup waits for every call the run started to settle, bounded by the call limit from
+      // here, the same way it waits for the key copy. Whatever a late call created is then found by the label check that
+      // follows (pre-review PR384 r3, high: the drain used to come after it). A call still pending at the bound (a hung
+      // preflight inspection included) leaves the run `cleanup-failed`, slot and id held, so pending calls stay bounded by
+      // `caps.concurrent`. Cleanup's own calls need no tracking: one cut at its bound is already unconfirmed. The wait is
+      // skipped once the end is unconfirmed, since the slot is held either way; the label check still runs.
+      if (confirmed && this.#pending.size > 0) {
+        let stop = false;
+        const drain = async (): Promise<"drained"> => {
+          // `stop` ends the loop once the bound has passed (pre-review PR384 r3, low).
+          while (!stop && this.#pending.size > 0) await Promise.all([...this.#pending]);
+          return "drained";
+        };
+        const d = await this.l.bounded(drain());
+        stop = true;
+        if (d === "timeout") confirmed = false;
       }
+      // A throw in the label check is unconfirmed, and never skips the key copy's removal below (pre-review c1-a-ii r2, low).
+      if (started && !(await this.#confirmGone().catch(() => false))) confirmed = false;
       if (this.#keyStarted && this.#keyPut !== null) {
         // Design note "No key work outlives cleanup" (Codex PR381-r3, replacing the late-copy rules of PR376-r3 and
         // PR381-r1/r2): the key is removed only after its copy has settled, and both are bounded. A copy still running at
@@ -383,7 +408,7 @@ export class Launcher {
       p.then((v) => { clearTimeout(h); resolve(v); }, (e: unknown) => { clearTimeout(h); reject(e); });
     });
   }
-  call(argv: string[], timeoutMs = this.#callMs): Promise<DockerResult> {
+  call(argv: string[], timeoutMs = this.#callMs, track?: (p: Promise<unknown>) => void): Promise<DockerResult> {
     // Design note "A driver is reached only through a promise" (Codex PR380-r2): the driver is invoked inside `then`, so
     // a driver that throws synchronously gives the same `{code: null}` (and so the same unsure path) as one that rejects.
     // Design note "Every Docker result is judged by one rule" (Codex PR383-r3): a step's result is trusted only in the
@@ -392,16 +417,16 @@ export class Launcher {
     // `{code: null}`, an unknown end, so the step fails and the run is unsure, exactly as cleanup would judge it.
     // The step is also bounded by the launcher, 1 s past the driver's limit (pre-review c1-a-ii v3, low), so a driver
     // that never settles is a timeout (and the run unsure), and cleanup's wait on the step in flight is bounded too.
-    // What is returned is a fresh object built from what `proved` read, so the step path never reads the driver's object
-    // again (the read-once rule of Codex PR381-r1).
-    return this.bounded(Promise.resolve().then(() => this.docker(argv, timeoutMs)), timeoutMs + 1_000, true)
+    // What is returned is a fresh object built from the one read `judge` makes, so the driver's object is never read
+    // again (the read-once rule of Codex PR381-r1 and PR384-r2). `track` receives the driver's own promise (design note
+    // "No Docker work outlives cleanup"), so a call cut at the backstop is still known to be pending.
+    const raw = Promise.resolve().then(() => this.docker(argv, timeoutMs));
+    track?.(raw);
+    return this.bounded(raw, timeoutMs + 1_000, true)
       .then((r: unknown): DockerResult => {
-        if (r === "timeout") return ABANDONED;
-        const p = proved(r);
-        if (p !== null) return { code: 0, stdout: p.stdout, timeout: false };
-        let t = false;
-        try { t = typeof r === "object" && r !== null && (r as { timeout?: unknown }).timeout === true; } catch { /* unknown end */ }
-        return { code: null, stdout: "", timeout: t };
+        if (r === "timeout") return { code: null, stdout: "", timeout: true };
+        const j = judge(r);
+        return j.ok ? { code: 0, stdout: j.stdout, timeout: false } : { code: null, stdout: "", timeout: j.timeout };
       })
       .catch(() => ({ code: null, stdout: "", timeout: false }));
   }

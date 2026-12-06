@@ -16,16 +16,26 @@ const CAT = {
 const run = (n) => `0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f${n}`;
 const start = (n, extra = {}) => ({ op: "start", runId: run(n), projectSlug: "demo-app", worktree: "demo-app-t42", role: "builder", ...extra });
 
-/** A fake docker: every call is recorded; `wait` resolves when the test says the sandbox exits. */
+/**
+ * A fake docker: every call is recorded; `wait` resolves when the test says the sandbox exits, or (as Docker's own
+ * `docker wait` does) when a successful `rm -f` removes the sandbox (design note "No Docker work outlives cleanup").
+ */
 function fakeDocker(behave = () => null) {
   const calls = [];
   const times = [];
   const waits = new Map();
+  const removed = (argv, r) => {
+    if (argv[0] !== "rm" || !r) return r;
+    if (typeof r.then === "function") return r.then((v) => removed(argv, v));
+    if (r.code === 0) for (const n of argv.slice(2)) waits.get(n)?.({ code: 137, stdout: "", timeout: false });
+    return r;
+  };
   const docker = async (argv, timeoutMs) => {
     calls.push(argv);
     times.push(timeoutMs);
     const b = behave(argv, timeoutMs);
-    if (b) return b;
+    if (b) return removed(argv, b);
+    if (argv[0] === "rm") return removed(argv, { code: 0, stdout: "", timeout: false });
     if (argv[0] === "image") return { code: 0, stdout: JSON.stringify({ Env: [] }), timeout: false };
     if (argv[0] === "wait") return new Promise((resolve) => waits.set(argv[1], resolve));
     return { code: 0, stdout: "", timeout: false };
@@ -827,12 +837,60 @@ test("AT8 (design note \"No Docker work outlives cleanup\", Codex PR384-r1): a s
   assert.equal(l.held, 0);
 });
 
-test("AT8 (pre-review PR384-r2, low): an abandoned read-only preflight inspection does not hold the slot", { timeout: 20_000 }, async () => {
+/** Polls (up to 4 s) until the run has left preflight, steps and cleaning: the backstop cut comes 1 s past the limit. */
+const settled = async (l, n) => { for (let i = 0; i < 400 && !["ended", "cleanup-failed", "running"].includes(l.runs.get(run(n))?.state); i++) await new Promise((r) => setTimeout(r, 10)); };
+
+test("AT8 (design note \"No Docker work outlives cleanup\", Codex PR384-r2): a preflight inspection the launcher cut is still pending, so the run is cleanup-failed with its slot held", { timeout: 20_000 }, async () => {
   const fd = fakeDocker((a) => (a[0] === "image" ? new Promise(() => {}) : null));
   const { l } = launcher(fd, { callTimeoutMs: 100 });
   const started = l.handle(start(8));
-  for (let i = 0; i < 400 && !["ended", "cleanup-failed"].includes(l.runs.get(run(8)).state); i++) await new Promise((r) => setTimeout(r, 10));
+  await settled(l, 8);
   assert.equal((await started).reason, "timeout");
-  assert.equal(l.runs.get(run(8)).state, "ended");
+  assert.equal(l.runs.get(run(8)).state, "cleanup-failed");
+  assert.equal(l.held, 1, "the slot stays held while the inspection may still run");
+  assert.equal((await l.handle({ op: "cancel", runId: run(8) })).error, "cleanup-failed");
+});
+
+test("AT10 (design note \"No Docker work outlives cleanup\", Codex PR384-r2): a sustained inspection stall is bounded by caps.concurrent", { timeout: 20_000 }, async () => {
+  let inspections = 0;
+  const fd = fakeDocker((a) => (a[0] === "image" ? (inspections += 1, new Promise(() => {})) : null));
+  const { l } = launcher(fd, { callTimeoutMs: 100 });
+  for (const n of [1, 2]) { const a = l.handle(start(n)); await settled(l, n); assert.equal((await a).ok, false); }
+  for (const n of [3, 4, 5]) assert.deepEqual(await l.handle(start(n)), { ok: false, error: "busy" }, "no new driver call while the stalled ones hold the slots");
+  assert.equal(inspections, 2, "pending inspections never exceed caps.concurrent");
+  assert.equal(l.held, 2);
+});
+
+test("AT8 (design note \"No Docker work outlives cleanup\", Codex PR384-r2; pre-review r3): a cut create that settles while cleanup waits for it has its container found by the label check that follows", { timeout: 20_000 }, async () => {
+  const ID = "f".repeat(64);
+  const late = { settle: null, created: false, gone: false, atFirstPs: null };
+  // The sandbox `create` ignores its limit and settles 300 ms after the launcher's cut, inside cleanup's wait; only then
+  // does its container exist, so a label check made before that settle would miss it.
+  const fd = fakeDocker((a) => {
+    if (a[0] === "create" && a.some((x) => String(x).endsWith("-run"))) return new Promise((r) => { late.settle = () => { late.created = true; r({ code: 0, stdout: "", timeout: false }); }; });
+    if (a[0] === "ps") { late.atFirstPs ??= late.created; return { code: 0, stdout: late.created && !late.gone ? `${ID}\n` : "", timeout: false }; }
+    if (a[0] === "rm" && a[2] === ID) { late.gone = true; return { code: 0, stdout: "", timeout: false }; }
+    return null;
+  });
+  const { l } = launcher(fd, { callTimeoutMs: 1_000 });
+  const started = l.handle(start(9));
+  await until(() => late.settle !== null);
+  const t = setTimeout(() => late.settle(), 2_300);
+  await settled(l, 9);
+  clearTimeout(t);
+  assert.equal((await started).reason, "timeout");
+  assert.equal(late.atFirstPs, true, "the first label check runs after the cut create settled");
+  assert.ok(fd.calls.some((c) => c[0] === "rm" && c[2] === ID), "the late container is removed by id");
+  assert.equal(l.runs.get(run(9)).state, "ended", "every call the run started has settled, and nothing of the run is left");
   assert.equal(l.held, 0);
+});
+
+test("AT8 (Codex PR384-r2, low): a step result is read once, so a timeout getter cannot change between the judgement and the answer", { timeout: 20_000 }, async () => {
+  let reads = 0;
+  const result = { code: 1, stdout: "", get timeout() { reads += 1; return reads === 1 ? false : true; } };
+  const fd = fakeDocker((a) => (a[0] === "network" && a[1] === "connect" ? result : null));
+  const { l } = launcher(fd);
+  assert.equal((await l.handle(start(4))).reason, "step-failed", "the first read (false) decides: a failed step, not a timeout");
+  assert.equal(reads, 1);
+  await until(() => l.runs.get(run(4)).state !== "cleaning");
 });
