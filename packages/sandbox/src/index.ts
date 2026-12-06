@@ -8,3 +8,4 @@ export * from "./proxy.js";
 export * from "./model-check.js";
 export * from "./model-route.js";
 export * from "./launcher.js";
+export * from "./host.js";
