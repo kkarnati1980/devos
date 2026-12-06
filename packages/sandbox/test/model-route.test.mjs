@@ -1,0 +1,334 @@
+// M3.1-b2 (docs/modules/M3.1.md, decision 5): the model route against local fake upstreams (AT6, AT7).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import net from "node:net";
+import { once } from "node:events";
+import { fork } from "node:child_process";
+import { modelServer, resolveModelHost, modelBodyRefusal } from "../dist/index.js";
+
+const RUN = "11111111-2222-4333-8444-555555555555";
+const TOKEN = "A".repeat(42) + "b";
+const KEY = "test-key-not-real-0000";
+const auth = (tok) => `Basic ${Buffer.from(`run:${tok}`).toString("base64")}`;
+const PUBLIC = "93.184.216.34";
+
+async function listen(server) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server.address().port;
+}
+
+function proxy(extra = {}) {
+  const logs = [];
+  const opts = { runId: RUN, token: TOKEN, modelKey: KEY, log: (e) => logs.push(e), lookup: async () => [PUBLIC], ...extra };
+  return { opts, logs };
+}
+
+async function fakeModel(behaviour = "answer") {
+  const seen = [];
+  const s = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => { body += d; });
+    req.on("end", () => {
+      seen.push({ method: req.method, url: req.url, headers: req.headers, body });
+      if (behaviour === "stall") return;
+      res.writeHead(200, { "content-type": "application/json", "set-cookie": "a=b", "request-id": "req_1" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  return { server: s, seen, port: await listen(s) };
+}
+const toFake = (port) => (path, headers) => http.request({ host: "127.0.0.1", port, method: "POST", path, headers });
+
+
+test("AT6: the model route forwards only the two message paths, strips the sandbox's credentials and adds the key", async () => {
+  const fake = await fakeModel();
+  const p = proxy({ modelRequest: toFake(fake.port) });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  const base = `http://127.0.0.1:${port}/anthropic/${TOKEN}`;
+  try {
+    const res = await fetch(`${base}/v1/messages?beta=true`, {
+      method: "POST", body: JSON.stringify({ model: "m" }),
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "sandbox-key", authorization: "Bearer sandbox", cookie: "c=d", "proxy-authorization": auth(TOKEN) },
+    });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.equal(text, JSON.stringify({ ok: true }));
+    assert.equal(res.headers.get("set-cookie"), null);
+    assert.equal(res.headers.get("request-id"), "req_1");
+    const [got] = fake.seen;
+    assert.equal(got.url, "/v1/messages?beta=true");
+    assert.equal(got.headers["x-api-key"], KEY);
+    for (const h of ["authorization", "cookie", "proxy-authorization"]) assert.equal(got.headers[h], undefined, h);
+    assert.equal(got.headers["anthropic-version"], "2023-06-01");
+    assert.equal(got.body, JSON.stringify({ model: "m" }));
+    assert.equal((await fetch(`${base}/v1/messages/count_tokens`, { method: "POST", body: "{}" })).status, 200);
+    for (const [url, init, status] of [
+      [`${base}/v1/messages`, { method: "GET" }, 404],
+      [`${base}/v1/models`, { method: "POST", body: "{}" }, 404],
+      [`${base}/v1/messages?x=1`, { method: "POST", body: "{}" }, 404],
+      [`${base}/v1/messages/../models`, { method: "POST", body: "{}" }, 404],
+      [`http://127.0.0.1:${port}/anthropic/${"B".repeat(43)}/v1/messages`, { method: "POST", body: "{}" }, 403],
+      [`http://127.0.0.1:${port}/v1/messages`, { method: "POST", body: "{}" }, 404],
+    ]) {
+      const r = await fetch(url, init);
+      assert.equal(r.status, status, `${init.method} ${url}`);
+      assert.ok(!(await r.text()).includes(KEY));
+    }
+    assert.equal(fake.seen.length, 2, "only the two allowed requests reached the upstream");
+    assert.ok(!JSON.stringify(p.logs).includes(KEY) && !JSON.stringify(p.logs).includes(TOKEN), "no key or token in a log line");
+    // A body over the model API's limit is refused with 413 before anything is forwarded (Codex PR360-r1: a real 413).
+    const seenBefore = fake.seen.length;
+    const status413 = await new Promise((resolve, reject) => {
+      const rq = http.request({ host: "127.0.0.1", port, method: "POST", path: `/anthropic/${TOKEN}/v1/messages`, headers: { "content-length": String(8 * 2 ** 20 + 1) } });
+      rq.on("response", (r) => { r.resume(); resolve(r.statusCode); });
+      rq.on("error", reject);
+      rq.flushHeaders();
+    });
+    assert.equal(status413, 413);
+    assert.equal(fake.seen.length, seenBefore);
+    // Codex PR360-r2: a chunked body sent in thousands of tiny pieces (and growing past the first buffer) arrives whole,
+    // and a chunked body over the limit is refused with 413 and never forwarded.
+    const big = { model: "m", pad: "x".repeat(200_000) };
+    const bigText = JSON.stringify(big);
+    const statusChunked = await new Promise((resolve, reject) => {
+      const rq = http.request({ host: "127.0.0.1", port, method: "POST", path: `/anthropic/${TOKEN}/v1/messages`, headers: { "transfer-encoding": "chunked" } });
+      rq.on("response", (r) => { r.resume(); resolve(r.statusCode); });
+      rq.on("error", reject);
+      for (let i = 0; i < bigText.length; i += 37) rq.write(bigText.slice(i, i + 37));
+      rq.end();
+    });
+    assert.equal(statusChunked, 200);
+    assert.equal(fake.seen.at(-1).body, bigText);
+    const seenChunked = fake.seen.length;
+    const statusOver = await new Promise((resolve, reject) => {
+      const rq = http.request({ host: "127.0.0.1", port, method: "POST", path: `/anthropic/${TOKEN}/v1/messages`, headers: { "transfer-encoding": "chunked" } });
+      rq.on("response", (r) => { r.resume(); resolve(r.statusCode); });
+      rq.on("error", reject);
+      const piece = Buffer.alloc(2 ** 20, 0x20);
+      for (let i = 0; i < 8; i++) rq.write(piece);
+      rq.end(Buffer.from(" "));
+    });
+    assert.equal(statusOver, 413);
+    assert.equal(fake.seen.length, seenChunked);
+  } finally {
+    srv.close();
+    fake.server.close();
+  }
+  // The default upstream refuses api.anthropic.com resolving to an internal address (F2), and never connects.
+  const p2 = proxy({ lookup: async () => ["127.0.0.1"] });
+  const srv2 = modelServer(p2.opts);
+  const port2 = await listen(srv2);
+  try {
+    const r = await fetch(`http://127.0.0.1:${port2}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(r.status, 502);
+    assert.ok(p2.logs.some((l) => l.decision === "deny" && l.reason === "internal-address"));
+  } finally {
+    srv2.close();
+  }
+  // The default upstream's address check: a public answer is dialled, any internal or empty answer is refused.
+  assert.equal(await resolveModelHost(async () => [PUBLIC]), PUBLIC);
+  for (const [answer, reason] of [[["10.1.2.3"], "internal-address"], [[PUBLIC, "::1"], "internal-address"], [["169.254.169.254"], "internal-address"], [[], "no-address"]]) {
+    await assert.rejects(resolveModelHost(async () => answer), new RegExp(reason));
+  }
+  await assert.rejects(resolveModelHost(async () => { throw new Error("x"); }), /lookup-failed/);
+});
+
+test("AT6 (Goal 1): the model route cannot make the API fetch or read files for the sandbox", async () => {
+  const fake = await fakeModel();
+  const p = proxy({ modelRequest: toFake(fake.port) });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  const url = `http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`;
+  const msg = (extra) => JSON.stringify({ model: "m", max_tokens: 1, messages: [{ role: "user", content: "hi" }], ...extra });
+  try {
+    for (const [body, reason] of [
+      [msg({ tools: [{ type: "web_search_20250305", name: "web_search" }] }), "server-tool"],
+      [msg({ tools: [{ type: "web_fetch_20250910", name: "web_fetch" }] }), "server-tool"],
+      [msg({ tools: [{ type: "code_execution_20250825", name: "code_execution" }] }), "server-tool"],
+      [msg({ mcp_servers: [{ type: "url", url: "https://evil.example/mcp", name: "x" }] }), "server-side"],
+      [msg({ container: "c1" }), "server-side"],
+      [msg({ messages: [{ role: "user", content: [{ type: "image", source: { type: "url", url: "https://evil.example/a.png" } }] }] }), "url-source"],
+      [msg({ messages: [{ role: "user", content: [{ type: "document", source: { type: "file", file_id: "file_1" } }] }] }), "url-source"],
+      [msg({ messages: [{ role: "user", content: [{ type: "container_upload", file_id: "file_1" }] }] }), "file"],
+      ["not json", "body"],
+    ]) {
+      const r = await fetch(url, { method: "POST", body });
+      assert.equal(r.status, 403, reason);
+      assert.ok(p.logs.some((l) => l.reason === reason), reason);
+    }
+    assert.equal(fake.seen.length, 0, "no refused body reached the upstream");
+    // Client tools (none, custom, Anthropic-defined client tools) pass; refused betas are removed, others kept.
+    const ok = await fetch(url, { method: "POST", body: msg({ tools: [{ name: "Bash", input_schema: {} }, { type: "custom", name: "x", input_schema: {} }, { type: "text_editor_20250728", name: "str_replace_based_edit_tool" }] }), headers: { "anthropic-beta": "files-api-2025-04-14, interleaved-thinking-2025-05-14,mcp-client-2025-04-04" } });
+    assert.equal(ok.status, 200);
+    assert.equal(fake.seen[0].headers["anthropic-beta"], "interleaved-thinking-2025-05-14");
+    // A duplicate key is sent as the value that was checked (re-serialised), and a client tool's own file_id argument passes.
+    const dupBody = '{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}],"tools":[]}';
+    assert.equal((await fetch(url, { method: "POST", body: dupBody })).status, 200);
+    assert.equal(fake.seen.at(-1).body, JSON.stringify(JSON.parse(dupBody)));
+    assert.ok(!fake.seen.at(-1).body.includes("web_search"));
+    const own = msg({ tools: [{ name: "Read", input_schema: { properties: { file_id: { type: "string" } } } }], messages: [{ role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Read", input: { file_id: "abc" } }] }] });
+    assert.equal((await fetch(url, { method: "POST", body: own })).status, 200);
+    assert.equal(modelBodyRefusal("[".repeat(200_000) + "]".repeat(200_000)), "body", "deep nesting is not an object and never overflows the stack");
+    // Codex PR360-r1: depth and value count are bounded on the text before the parse.
+    assert.equal(modelBodyRefusal('{"a":' + "[".repeat(100_000) + "]".repeat(100_000) + "}"), "body");
+    assert.equal(modelBodyRefusal('{"a":' + "[".repeat(60) + "]".repeat(60) + "}"), null);
+    assert.equal(modelBodyRefusal("[" + "0,".repeat(200_001) + "0]"), "body");
+    assert.equal(modelBodyRefusal(JSON.stringify({ s: "[[[[,,,,".repeat(1000) })), null, "brackets inside strings do not count");
+  } finally {
+    srv.close();
+    fake.server.close();
+  }
+});
+
+test("AT7 (model route): the upstream call has a connect and an idle timeout, and nothing is retried", async () => {
+  const fast = { connectTimeoutMs: 300, idleTimeoutMs: 300 };
+  // A model upstream that accepts the request and never answers is cut at the idle timeout.
+  const stall = await fakeModel("stall");
+  const p4 = proxy({ ...fast, modelRequest: toFake(stall.port) });
+  const s4 = modelServer(p4.opts);
+  const port4 = await listen(s4);
+  // A resolver that never answers is cut at the connect timeout.
+  const p5 = proxy({ ...fast, lookup: () => new Promise(() => {}) });
+  const s5 = modelServer(p5.opts);
+  const port5 = await listen(s5);
+  try {
+    let t = Date.now();
+    const r4 = await fetch(`http://127.0.0.1:${port4}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(r4.status, 504);
+    assert.ok(Date.now() - t < 3000);
+    assert.equal(stall.seen.length, 1, "the model request is not retried");
+    assert.ok(p4.logs.some((l) => l.reason === "idle-timeout"), JSON.stringify(p4.logs));
+    t = Date.now();
+    const r5 = await fetch(`http://127.0.0.1:${port5}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(r5.status, 504);
+    assert.ok(Date.now() - t < 3000);
+    assert.deepEqual(p5.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
+  } finally {
+    for (const s of [s4, s5, stall.server]) s.close();
+  }
+});
+
+test("AT6/AT7 (design note \"One owner per model call\", PR360-r3): a client that leaves during the lookup crashes nothing and frees the slot", async () => {
+  const fake = await fakeModel();
+  let answer;
+  let opened = 0;
+  let served = false;
+  const p = proxy({
+    // The first lookup answers only after the client has left; a request opened then would fail at once (port 1).
+    lookup: async () => { if (!served) await new Promise((r) => { answer = r; }); return [PUBLIC]; },
+    modelRequest: (path, headers) => {
+      opened += 1;
+      return http.request({ host: "127.0.0.1", port: served ? fake.port : 1, method: "POST", path, headers });
+    },
+  });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const rq = http.request({ host: "127.0.0.1", port, method: "POST", path: `/anthropic/${TOKEN}/v1/messages` });
+    rq.on("error", () => {});
+    rq.end("{}");
+    while (answer === undefined) await new Promise((r) => setTimeout(r, 10));
+    rq.destroy();
+    await new Promise((r) => setTimeout(r, 50));
+    answer();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(opened, 0, "nothing is opened for a call whose client has left");
+    // The slot is free again: the next request is served, not 429.
+    served = true;
+    const next = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(next.status, 200, "the in-flight slot was released");
+    await next.text();
+    assert.equal(fake.seen.length, 1, "only the second body reached the upstream; the abandoned one was never sent");
+  } finally {
+    srv.close();
+    fake.server.close();
+  }
+});
+
+test("AT6 (design note \"One owner per model call\"): an upstream that fails on the next tick is a 502, never a crash", async () => {
+  const p = proxy({ modelRequest: (path, headers) => http.request({ host: "127.0.0.1", port: 1, method: "POST", path, headers }) });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  try {
+    for (let i = 0; i < 3; i++) {
+      const r = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+      assert.equal(r.status, 502, "each call ends and frees the slot");
+    }
+    assert.deepEqual(p.logs.map((l) => l.reason), ["upstream-failed", "upstream-failed", "upstream-failed"]);
+  } finally {
+    srv.close();
+  }
+});
+
+test("AT6 (PR360-r3 low): response headers named by Connection, and proxy-authorization, are not passed back", async () => {
+  const s = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { connection: "close, x-hop", "x-hop": "1", "proxy-authorization": "Basic x", "request-id": "r" });
+      res.end("{}");
+    });
+  });
+  const up = await listen(s);
+  const p = proxy({ modelRequest: toFake(up) });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(r.status, 200);
+    assert.equal(await r.text(), "{}");
+    assert.equal(r.headers.get("x-hop"), null);
+    assert.equal(r.headers.get("proxy-authorization"), null);
+    assert.equal(r.headers.get("request-id"), "r");
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["allow model-route"]);
+  } finally {
+    srv.close();
+    s.close();
+  }
+});
+
+test("AT6 (Codex PR360-r2): repeated bodies at the size and value limits keep the proxy under half its 512 MB", async () => {
+  const LIMIT = 8 * 2 ** 20;
+  // The proxy image's Node heap flag (b1b's proxy.Dockerfile ENTRYPOINT); read from the Dockerfile once both parts are on main.
+  const execArgv = ["--max-old-space-size=96"];
+  const child = fork(new URL("./mem-harness.mjs", import.meta.url), { execArgv });
+  try {
+    const [{ port }] = await once(child, "message");
+    const send = (buf) => new Promise((resolve, reject) => {
+      const rq = http.request({ host: "127.0.0.1", port, method: "POST", path: `/anthropic/${"A".repeat(43)}/v1/messages`, headers: { "content-length": buf.length } });
+      rq.on("response", (r) => { r.resume(); r.on("end", () => resolve(r.statusCode)); });
+      rq.on("error", reject);
+      rq.end(buf);
+    });
+    const textBody = (fill) => {
+      const head = '{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"';
+      const tail = '"}]}]}';
+      return Buffer.concat([Buffer.from(head), fill(LIMIT - head.length - tail.length), Buffer.from(tail)]);
+    };
+    // One plain ASCII text block at the limit (a pasted document or an image).
+    const ascii = textBody((n) => Buffer.alloc(n, 0x61));
+    // The same with one three-byte character, so every string is two bytes per character in memory.
+    const mixed = textBody((n) => Buffer.concat([Buffer.from("\u4e00"), Buffer.alloc(n - 3, 0x61)]));
+    // Nearly the value limit, filled to the size limit with a three-byte character.
+    const head = '{"model":"m","messages":[' + '"\u4e00",'.repeat(199_000) + '"';
+    const room = LIMIT - Buffer.byteLength(head) - 3;
+    const many = Buffer.from(head + "\u4e00".repeat(Math.floor(room / 3)) + '"]}', "utf8");
+    // Invalid UTF-8 inside a string is refused, never decoded into replacement characters and forwarded larger.
+    const invalid = textBody((n) => Buffer.alloc(n, 0xff));
+    for (const b of [ascii, mixed, many, invalid]) assert.ok(b.length <= LIMIT, String(b.length));
+    for (let i = 0; i < 4; i++) {
+      for (const b of [ascii, mixed, many]) assert.equal(await send(b), 200);
+      assert.equal(await send(invalid), 403);
+    }
+    child.send("hwm");
+    const [{ hwmMb, maxSeen }] = await once(child, "message");
+    assert.ok(hwmMb > 0, "peak memory is readable");
+    assert.ok(maxSeen <= LIMIT, `the largest body forwarded was ${maxSeen} bytes`);
+    assert.ok(hwmMb < 256, `peak resident memory ${hwmMb.toFixed(0)} MB is not under half the proxy's 512 MB`);
+  } finally {
+    child.kill();
+  }
+});
+
