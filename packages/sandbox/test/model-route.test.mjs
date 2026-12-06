@@ -1249,52 +1249,52 @@ test("AT7 (pre-review, \"Every timer on the port is the route's\"): a head that 
   }
 });
 
-test("AT7 (model route): the upstream call has a connect and an idle timeout, and nothing is retried", { timeout: 20_000 }, async () => {
+test("AT7 (model route): the upstream call has a connect and an idle timeout, and nothing is retried", { timeout: 20_000 }, async (t) => {
   const fast = { connectTimeoutMs: 300, idleTimeoutMs: 300 };
   // A model upstream that accepts the request and never answers is cut at the idle timeout.
   const stall = await fakeModel("stall");
+  t.after(() => { stall.server.closeAllConnections(); stall.server.close(); });
   const p4 = proxy({ ...fast, modelRequest: toFake(stall.port) });
   const s4 = modelServer(p4.opts);
   const port4 = await listen(s4);
+  t.after(() => { s4.closeAllConnections(); s4.close(); });
   // A resolver that never answers is cut at the connect timeout.
   const p5 = proxy({ ...fast, lookup: () => new Promise(() => {}) });
   const s5 = modelServer(p5.opts);
   const port5 = await listen(s5);
+  t.after(() => { s5.closeAllConnections(); s5.close(); });
   // An upstream whose TCP connect never completes (its socket stays connecting) is cut at the connect timeout.
   let opens = 0;
   const p6 = proxy({
-    ...fast,
-    modelRequest: (path, headers) => {
+  ...fast,
+  modelRequest: (path, headers) => {
       opens += 1;
       return http.request({ method: "POST", path, headers, createConnection: () => { const s = new net.Socket(); s.connecting = true; return s; } });
-    },
+  },
   });
   const s6 = modelServer(p6.opts);
   const port6 = await listen(s6);
-  try {
-    let t = Date.now();
-    const r6 = await fetch(`http://127.0.0.1:${port6}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
-    assert.equal(r6.status, 504);
-    let took = Date.now() - t;
-    assert.ok(took >= 250 && took < 3000, `connect cut after ${took} ms`);
-    assert.equal(opens, 1, "no retry after a connect timeout");
-    assert.deepEqual(p6.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
-    t = Date.now();
-    const r4 = await fetch(`http://127.0.0.1:${port4}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
-    assert.equal(r4.status, 504);
-    took = Date.now() - t;
-    assert.ok(took >= 250 && took < 3000, `idle cut after ${took} ms`);
-    assert.equal(stall.seen.length, 1, "the model request is not retried");
-    assert.ok(p4.logs.some((l) => l.reason === "idle-timeout"), JSON.stringify(p4.logs));
-    t = Date.now();
-    const r5 = await fetch(`http://127.0.0.1:${port5}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
-    assert.equal(r5.status, 504);
-    took = Date.now() - t;
-    assert.ok(took >= 250 && took < 3000, `lookup cut after ${took} ms`);
-    assert.deepEqual(p5.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
-  } finally {
-    for (const s of [s4, s5, s6, stall.server]) s.close();
-  }
+  t.after(() => { s6.closeAllConnections(); s6.close(); });
+  let start = Date.now();
+  const r6 = await fetch(`http://127.0.0.1:${port6}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}", signal: AbortSignal.timeout(5_000) });
+  assert.equal(r6.status, 504);
+  let took = Date.now() - start;
+  assert.ok(took >= 250 && took < 3000, `connect cut after ${took} ms`);
+  assert.equal(opens, 1, "no retry after a connect timeout");
+  assert.deepEqual(p6.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
+  start = Date.now();
+  const r4 = await fetch(`http://127.0.0.1:${port4}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}", signal: AbortSignal.timeout(5_000) });
+  assert.equal(r4.status, 504);
+  took = Date.now() - start;
+  assert.ok(took >= 250 && took < 3000, `idle cut after ${took} ms`);
+  assert.equal(stall.seen.length, 1, "the model request is not retried");
+  assert.deepEqual(p4.logs.map((l) => `${l.decision} ${l.reason}`), ["deny idle-timeout"]);
+  start = Date.now();
+  const r5 = await fetch(`http://127.0.0.1:${port5}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}", signal: AbortSignal.timeout(5_000) });
+  assert.equal(r5.status, 504);
+  took = Date.now() - start;
+  assert.ok(took >= 250 && took < 3000, `lookup cut after ${took} ms`);
+  assert.deepEqual(p5.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
 });
 
 // Design note "A test's child is the test's to end" (Codex PR375-r3): node:test's timeout does not interrupt a pending

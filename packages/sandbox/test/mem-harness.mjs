@@ -5,6 +5,8 @@ import fs from "node:fs";
 import { modelServer } from "../dist/index.js";
 
 let maxSeen = 0;
+// The sink upstream runs in this process, so its memory counts toward VmHWM too: the check is stricter than the real
+// proxy (whose upstream is remote). A failure here is never fixed by raising the bound without measuring the route alone.
 const sink = http.createServer((q, r) => {
   let n = 0;
   q.on("data", (d) => { n += d.length; });
