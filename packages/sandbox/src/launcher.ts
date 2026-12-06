@@ -204,7 +204,8 @@ class Run {
     const label = `label=io.devos.sandbox.run=${this.runId}`;
     // Design note "Confirmation has one budget, not an early exit" (Codex PR380-r3): every settle round runs, since a
     // late object can appear in any of them; what bounds a hung daemon is one budget (`rmMs`) for the whole label
-    // check, each call getting at most what is left of it. Once the budget is spent the run is unconfirmed.
+    // check, each call getting at most what is left of it (and bounded by the launcher itself, 1 s past that, should the
+    // driver ignore its limit). Once the budget is spent the run is unconfirmed.
     const until = this.l.clock.now() + this.l.rmMs;
     const left = (): number => until - this.l.clock.now();
     // Design note "A call is judged where it is made" (Codex PR383-r1): each label-check call's result is judged right
@@ -215,7 +216,10 @@ class Run {
       const ms = left();
       if (ms <= 0) return null;
       try {
-        const r: unknown = await Promise.resolve().then(() => this.l.docker(argv, Math.min(this.l.rmMs, Math.ceil(ms))));
+        // Design note "A result is proved, not presumed" (pre-review PR383-r3, low): the launcher bounds the call itself,
+        // 1 s past the limit it gives the driver, so a driver that never settles is unconfirmed, not a run stuck cleaning.
+        const lim = Math.min(this.l.rmMs, Math.ceil(ms));
+        const r: unknown = await this.l.bounded(Promise.resolve().then(() => this.l.docker(argv, lim)), lim + 1_000);
         if (left() <= 0) return null;
         return proved(r);
       } catch {
@@ -286,7 +290,7 @@ class Run {
       if (started) {
         for (const argv of this.#cleanupArgv) {
           // Every step is still tried, in order, after a failed one.
-          const r = await Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)).catch(() => null);
+          const r = await this.l.bounded(Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)), this.l.rmMs + 1_000).catch(() => null);
           if (proved(r) === null) confirmed = false;
         }
         // A throw in the label check is unconfirmed, and never skips the key copy's removal below (pre-review c1-a-ii r2, low).

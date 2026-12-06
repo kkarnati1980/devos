@@ -753,3 +753,15 @@ test("AT8 (design note \"A result is proved, not presumed\", Codex PR383-r2): on
     assert.equal(l.held, 1);
   }
 });
+
+test("AT8 (pre-review PR383-r3, low): a driver that never settles during cleanup is cut by the launcher, so the run is cleanup-failed, not stuck cleaning", { timeout: 20_000 }, async () => {
+  for (const hang of [(a) => a[0] === "ps", (a) => a[0] === "rm"]) {
+    const fd = fakeDocker((a) => (hang(a) ? new Promise(() => {}) : null)); // ignores its timeout and never settles
+    const { l } = launcher(fd, { rmTimeoutMs: 200 });
+    assert.equal((await l.handle(start(4))).ok, true);
+    const t0 = Date.now();
+    assert.equal((await l.handle({ op: "cancel", runId: run(4) })).error, "cleanup-failed", String(hang));
+    assert.ok(Date.now() - t0 < 5_000, `cancel answers within the bound (${Date.now() - t0} ms)`);
+    assert.equal(l.held, 1);
+  }
+});
