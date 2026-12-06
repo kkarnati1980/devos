@@ -232,3 +232,26 @@ export class Launcher {
     });
   }
 }
+
+/**
+ * Decision 5: the per-run key copy at `<root>/<runId>/model-key`, owned 1000:1000 (the proxy's user) with mode 0400.
+ * The run id is a checked uuid, so the path never leaves the root. The source key is read, never logged.
+ */
+export function fileKeys(source: string, root: string): RunKeys {
+  const dir = (runId: string): string => `${root}/${runId}`;
+  return {
+    async put(runId) {
+      const { readFile, mkdir, writeFile, chown } = await import("node:fs/promises");
+      const key = await readFile(source);
+      await mkdir(dir(runId), { mode: 0o700 });
+      await chown(dir(runId), 1000, 1000);
+      await writeFile(`${dir(runId)}/model-key`, key, { mode: 0o400, flag: "wx" });
+      key.fill(0);
+      await chown(`${dir(runId)}/model-key`, 1000, 1000);
+    },
+    async remove(runId) {
+      const { rm } = await import("node:fs/promises");
+      await rm(dir(runId), { recursive: true, force: true });
+    },
+  };
+}
