@@ -132,7 +132,9 @@ class Run {
       // Design note "Every Docker result is judged by one rule" (Codex PR383-r3): only a result `proved` accepts is a
       // known end; anything else leaves the run unsure, so cleanup runs every settle round.
       if (docker && proved(v) === null) this.#unsure = true;
-      if (docker && abandonedCall(v)) this.#abandoned = true;
+      // Only a call that can create something counts: preflight is read-only (`image inspect`), so an abandoned inspection
+      // does not hold the slot (pre-review PR384-r2). Steps run only after `#keyStarted` is set.
+      if (docker && this.#keyStarted && abandonedCall(v)) this.#abandoned = true;
       return v;
     } catch (e) {
       if (docker) this.#unsure = true;
@@ -195,8 +197,8 @@ class Run {
     // The sandbox runs until it exits; `docker wait` is timed to the rest of the wall clock plus 1 s, so the wall timer
     // (which ends the run as `wall-clock`) normally fires first and the wait's own timeout is only a backstop.
     const left = Math.max(0, this.#deadline - this.l.clock.now());
+    // `docker wait` creates nothing, so an abandoned wait is not "Docker work" for the rule below (pre-review PR384-r2).
     const w = await this.l.call(["wait", plan.names.sandbox], left + 1_000);
-    if (abandonedCall(w)) this.#abandoned = true;
     if (this.#ending) return;
     if (w.timeout || this.#overdue()) return this.end("wall-clock");
     return this.end(w.code === 0 ? "exited" : "wait-failed");

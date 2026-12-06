@@ -826,3 +826,13 @@ test("AT8 (design note \"No Docker work outlives cleanup\", Codex PR384-r1): a s
   assert.equal(l.runs.get(run(7)).state, "ended");
   assert.equal(l.held, 0);
 });
+
+test("AT8 (pre-review PR384-r2, low): an abandoned read-only preflight inspection does not hold the slot", { timeout: 20_000 }, async () => {
+  const fd = fakeDocker((a) => (a[0] === "image" ? new Promise(() => {}) : null));
+  const { l } = launcher(fd, { callTimeoutMs: 100 });
+  const started = l.handle(start(8));
+  for (let i = 0; i < 400 && !["ended", "cleanup-failed"].includes(l.runs.get(run(8)).state); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal((await started).reason, "timeout");
+  assert.equal(l.runs.get(run(8)).state, "ended");
+  assert.equal(l.held, 0);
+});
