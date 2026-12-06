@@ -5,6 +5,8 @@ import http from "node:http";
 import net from "node:net";
 import { once } from "node:events";
 import { Duplex } from "node:stream";
+import { fork } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { modelServer, resolveModelHost } from "../dist/index.js";
 
 const RUN = "11111111-2222-4333-8444-555555555555";
@@ -1113,5 +1115,96 @@ test("AT7 (Codex PR372-r1, \"Every refusal is timed by delivery\"): a path refus
   } finally {
     d.destroy();
     srv.close();
+  }
+});
+
+test("AT7 (model route): the upstream call has a connect and an idle timeout, and nothing is retried", async () => {
+  const fast = { connectTimeoutMs: 300, idleTimeoutMs: 300 };
+  // A model upstream that accepts the request and never answers is cut at the idle timeout.
+  const stall = await fakeModel("stall");
+  const p4 = proxy({ ...fast, modelRequest: toFake(stall.port) });
+  const s4 = modelServer(p4.opts);
+  const port4 = await listen(s4);
+  // A resolver that never answers is cut at the connect timeout.
+  const p5 = proxy({ ...fast, lookup: () => new Promise(() => {}) });
+  const s5 = modelServer(p5.opts);
+  const port5 = await listen(s5);
+  // An upstream whose TCP connect never completes (its socket stays connecting) is cut at the connect timeout.
+  let opens = 0;
+  const p6 = proxy({
+    ...fast,
+    modelRequest: (path, headers) => {
+      opens += 1;
+      return http.request({ method: "POST", path, headers, createConnection: () => { const s = new net.Socket(); s.connecting = true; return s; } });
+    },
+  });
+  const s6 = modelServer(p6.opts);
+  const port6 = await listen(s6);
+  try {
+    let t = Date.now();
+    const r6 = await fetch(`http://127.0.0.1:${port6}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(r6.status, 504);
+    assert.ok(Date.now() - t < 3000);
+    assert.equal(opens, 1, "no retry after a connect timeout");
+    assert.deepEqual(p6.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
+    t = Date.now();
+    const r4 = await fetch(`http://127.0.0.1:${port4}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(r4.status, 504);
+    assert.ok(Date.now() - t < 3000);
+    assert.equal(stall.seen.length, 1, "the model request is not retried");
+    assert.ok(p4.logs.some((l) => l.reason === "idle-timeout"), JSON.stringify(p4.logs));
+    t = Date.now();
+    const r5 = await fetch(`http://127.0.0.1:${port5}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(r5.status, 504);
+    assert.ok(Date.now() - t < 3000);
+    assert.deepEqual(p5.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
+  } finally {
+    for (const s of [s4, s5, s6, stall.server]) s.close();
+  }
+});
+
+
+test("AT6 (Codex PR360-r2): repeated bodies at the size and value limits keep the proxy under half its 512 MB", async () => {
+  const LIMIT = 8 * 2 ** 20;
+  // The proxy image's own Node flags (its ENTRYPOINT), so the test measures what the container runs.
+  const entry = JSON.parse(readFileSync(new URL("../proxy.Dockerfile", import.meta.url), "utf8").match(/^ENTRYPOINT (\[.*\])$/m)[1]);
+  const execArgv = entry.slice(1, -1);
+  assert.ok(execArgv.includes("--max-old-space-size=96"), JSON.stringify(entry));
+  const child = fork(new URL("./mem-harness.mjs", import.meta.url), { execArgv });
+  try {
+    const [{ port }] = await once(child, "message");
+    const send = (buf) => new Promise((resolve, reject) => {
+      const rq = http.request({ host: "127.0.0.1", port, method: "POST", path: `/anthropic/${"A".repeat(43)}/v1/messages`, headers: { "content-length": buf.length } });
+      rq.on("response", (r) => { r.resume(); r.on("end", () => resolve(r.statusCode)); });
+      rq.on("error", reject);
+      rq.end(buf);
+    });
+    const textBody = (fill) => {
+      const head = '{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"';
+      const tail = '"}]}]}';
+      return Buffer.concat([Buffer.from(head), fill(LIMIT - head.length - tail.length), Buffer.from(tail)]);
+    };
+    // One plain ASCII text block at the limit (a pasted document or an image).
+    const ascii = textBody((n) => Buffer.alloc(n, 0x61));
+    // The same with one three-byte character, so every string is two bytes per character in memory.
+    const mixed = textBody((n) => Buffer.concat([Buffer.from("\u4e00"), Buffer.alloc(n - 3, 0x61)]));
+    // Nearly the value limit, filled to the size limit with a three-byte character.
+    const head = '{"model":"m","messages":[' + '"\u4e00",'.repeat(199_000) + '"';
+    const room = LIMIT - Buffer.byteLength(head) - 3;
+    const many = Buffer.from(head + "\u4e00".repeat(Math.floor(room / 3)) + '"]}', "utf8");
+    // Invalid UTF-8 inside a string is refused, never decoded into replacement characters and forwarded larger.
+    const invalid = textBody((n) => Buffer.alloc(n, 0xff));
+    for (const b of [ascii, mixed, many, invalid]) assert.ok(b.length <= LIMIT, String(b.length));
+    for (let i = 0; i < 4; i++) {
+      for (const b of [ascii, mixed, many]) assert.equal(await send(b), 200);
+      assert.equal(await send(invalid), 403);
+    }
+    child.send("hwm");
+    const [{ hwmMb, maxSeen }] = await once(child, "message");
+    assert.ok(hwmMb > 0, "peak memory is readable");
+    assert.ok(maxSeen <= LIMIT, `the largest body forwarded was ${maxSeen} bytes`);
+    assert.ok(hwmMb < 256, `peak resident memory ${hwmMb.toFixed(0)} MB is not under half the proxy's 512 MB`);
+  } finally {
+    child.kill();
   }
 });
