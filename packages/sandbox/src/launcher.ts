@@ -412,6 +412,8 @@ export class Launcher {
   readonly #callMs: number;
   /** The call limit in use (read by the tests). */
   get callMs(): number { return this.#callMs; }
+  /** The socket's idle limit in use (read by the tests). */
+  get requestIdleMs(): number { return this.#idleMs; }
   readonly #idleMs: number;
   readonly #cat: Catalogue;
   #held = 0;

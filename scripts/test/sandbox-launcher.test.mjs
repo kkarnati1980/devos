@@ -1091,6 +1091,13 @@ test("AT8 (pre-review r3): after its answer, a client that never ends its side i
   assert.equal(out, '{"ok":true,"runs":[]}\n');
 });
 
+test("AT8 (pre-review PR386-r1, low): every out-of-range requestIdleMs, past Node's timer limit included, falls back to 5 s", { timeout: 20_000 }, async () => {
+  for (const requestIdleMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 3e9]) {
+    assert.equal(launcher(fakeDocker(), { requestIdleMs }).l.requestIdleMs, 5_000, String(requestIdleMs));
+  }
+  assert.equal(launcher(fakeDocker(), { requestIdleMs: 250 }).l.requestIdleMs, 250);
+});
+
 test("AT8 (c1-a-iii): a non-finite or non-positive requestIdleMs falls back to the 5 s default, so a silent client is still closed", { timeout: 20_000 }, async (t) => {
   for (const requestIdleMs of [Number.NaN, 0]) {
     const { l } = launcher(fakeDocker(), { requestIdleMs });
