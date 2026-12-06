@@ -132,12 +132,15 @@ export function responseHeaders(h: http.IncomingHttpHeaders): Record<string, str
  * never partly emitted; `push` returns null on a match, and nothing at or after it is emitted.
  */
 export class KeyScan {
-  // ES private fields holding a copy of the key, taken before the check: nothing outside can change what was checked.
+  // Design note "The key lives in memory no one else can reach" (Codex PR367-r3): the key arrives as a string and is
+  // copied into its own unpooled ArrayBuffer (`allocUnsafeSlow`), held in an ES private field. A pooled copy would share
+  // its backing memory with other small Buffers, including those this scan returns, whose `.buffer` would expose it.
   readonly #key: Buffer;
   #tail: Buffer = Buffer.alloc(0);
-  constructor(key: Buffer) {
-    const k = Buffer.from(key);
-    if (!isModelKey(k.toString("latin1"))) throw new Error("KeyScan needs a key of letters, digits, - and _");
+  constructor(key: string) {
+    if (!isModelKey(key)) throw new Error("KeyScan needs a key of letters, digits, - and _");
+    const k = Buffer.allocUnsafeSlow(key.length);
+    k.write(key, "latin1");
     this.#key = k;
   }
   push(d: Buffer): Buffer | null {

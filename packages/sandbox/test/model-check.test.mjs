@@ -77,11 +77,11 @@ test("AT6 (design note \"The key never crosses back\"): a header carrying the ke
   assert.equal(headersLeakKey({ "transfer-encoding": "gzip, chunked" }, KEY), true, "a transfer coding Node leaves on the body");
   const mixed = "Test-Key-Not-Real-0000";
   assert.equal(headersLeakKey({ [`x-${mixed.toLowerCase()}`]: "1" }, mixed), true, "header names arrive lower-cased");
-  assert.throws(() => new KeyScan(Buffer.alloc(0)));
+  assert.throws(() => new KeyScan(""));
   // Codex PR367-r1: a key JSON or SSE would escape cannot be scanned for every echo, so it fails closed.
   for (const bad of ['test-key-"not"-real-00', "test-key-not\\real-000", "test-key-n\u00f6t-real-00", "short-key"]) {
     assert.equal(MODEL_KEY_SHAPE.test(bad), false, bad);
-    assert.throws(() => new KeyScan(Buffer.from(bad)), bad);
+    assert.throws(() => new KeyScan(bad), bad);
     assert.equal(headersLeakKey({ "content-type": "application/json" }, bad), true, bad);
   }
   assert.ok(MODEL_KEY_SHAPE.test("sk-ant-api03-AbC_dEf-0123456789"));
@@ -91,20 +91,22 @@ test("AT6 (design note \"The key never crosses back\"): a header carrying the ke
   assert.throws(() => { KeyScan.prototype.push = () => Buffer.alloc(0); });
   assert.equal(isModelKey('test-key-"not"-real-00'), false);
   assert.equal(isModelKey("sk-ant-api03-AbC_dEf-0123456789"), true);
-  // Pre-review: the scan keeps its own copy of the checked key in private fields.
-  const k = Buffer.from(KEY);
-  const held = new KeyScan(k);
-  k.fill(0x7a);
-  held.key = Buffer.from("zzzzzzzzzzzzzzzz");
-  assert.equal(held.push(Buffer.from(`x ${KEY} y`)), null, "changing the caller's buffer or adding a field changes nothing");
+  // Codex PR367-r3, design note "The key lives in memory no one else can reach": no Buffer the scan hands back shares
+  // backing memory with the key, so `.buffer` on any of them never shows it, and assigning a field changes nothing.
+  const held = new KeyScan(KEY);
+  held.key = "zzzzzzzzzzzzzzzz";
+  const outs = [];
+  for (let i = 0; i < 50; i++) outs.push(held.push(Buffer.from(`chunk ${i} `)));
+  outs.push(held.end());
+  for (const o of outs) assert.equal(Buffer.from(o.buffer).indexOf(KEY), -1, "the key's bytes are not in a returned Buffer's backing memory");
+  assert.equal(held.push(Buffer.from(`x ${KEY} y`)), null);
 });
 
 test("AT6 (design note \"The key never crosses back\"): the body scan never emits the key or any part of it at a match", () => {
-  const key = Buffer.from(KEY);
-  const body = Buffer.from(`{"error":"invalid x-api-key ${KEY} given"}`);
-  const at = body.indexOf(key);
+    const body = Buffer.from(`{"error":"invalid x-api-key ${KEY} given"}`);
+  const at = body.indexOf(KEY);
   for (let split = 0; split <= body.length; split++) {
-    const s = new KeyScan(key);
+    const s = new KeyScan(KEY);
     const a = s.push(body.subarray(0, split));
     const b = a === null ? null : s.push(body.subarray(split));
     const emitted = Buffer.concat([a ?? Buffer.alloc(0), b ?? Buffer.alloc(0)]);
@@ -113,7 +115,7 @@ test("AT6 (design note \"The key never crosses back\"): the body scan never emit
     assert.equal(emitted.toString(), body.subarray(0, emitted.length).toString(), `split ${split}: what was emitted is the body's start`);
   }
   // One byte at a time: the same.
-  const s = new KeyScan(key);
+  const s = new KeyScan(KEY);
   let out = Buffer.alloc(0);
   let hit = false;
   for (const c of body) { const r = s.push(Buffer.from([c])); if (r === null) { hit = true; break; } out = Buffer.concat([out, r]); }
@@ -121,7 +123,7 @@ test("AT6 (design note \"The key never crosses back\"): the body scan never emit
   // A clean body passes whole, in order, once `end()` hands back the held tail.
   const clean = Buffer.from(`{"ok":true,"near":"${KEY.slice(0, -1)}"}`);
   for (let split = 0; split <= clean.length; split++) {
-    const c = new KeyScan(key);
+    const c = new KeyScan(KEY);
     const parts = [c.push(clean.subarray(0, split)), c.push(clean.subarray(split)), c.end()];
     assert.ok(parts.every((p) => p !== null));
     assert.equal(Buffer.concat(parts).toString(), clean.toString(), `split ${split}`);
