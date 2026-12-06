@@ -1,7 +1,7 @@
 // M3.1-b2 (docs/modules/M3.1.md, decision 5): the model route's pure checks (AT6, Goal 1, design note "The key never crosses back").
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { modelBodyRefusal, checkedBody, betaHeader, responseHeaders, headersLeakKey, KeyScan, MAX_MODEL_BODY } from "../dist/index.js";
+import { MODEL_KEY_SHAPE, modelBodyRefusal, checkedBody, betaHeader, responseHeaders, headersLeakKey, KeyScan, MAX_MODEL_BODY } from "../dist/index.js";
 
 const KEY = "test-key-not-real-0000";
 const msg = (extra) => JSON.stringify({ model: "m", max_tokens: 1, messages: [{ role: "user", content: "hi" }], ...extra });
@@ -78,6 +78,13 @@ test("AT6 (design note \"The key never crosses back\"): a header carrying the ke
   const mixed = "Test-Key-Not-Real-0000";
   assert.equal(headersLeakKey({ [`x-${mixed.toLowerCase()}`]: "1" }, mixed), true, "header names arrive lower-cased");
   assert.throws(() => new KeyScan(Buffer.alloc(0)));
+  // Codex PR367-r1: a key JSON or SSE would escape cannot be scanned for every echo, so it fails closed.
+  for (const bad of ['test-key-"not"-real-00', "test-key-not\\real-000", "test-key-n\u00f6t-real-00", "short-key"]) {
+    assert.equal(MODEL_KEY_SHAPE.test(bad), false, bad);
+    assert.throws(() => new KeyScan(Buffer.from(bad)), bad);
+    assert.equal(headersLeakKey({ "content-type": "application/json" }, bad), true, bad);
+  }
+  assert.ok(MODEL_KEY_SHAPE.test("sk-ant-api03-AbC_dEf-0123456789"));
 });
 
 test("AT6 (design note \"The key never crosses back\"): the body scan never emits the key or any part of it at a match", () => {

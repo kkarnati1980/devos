@@ -13,6 +13,13 @@ export const MAX_BODY_DEPTH = 64;
 const DROP_RESPONSE = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "set-cookie", "te", "trailer", "transfer-encoding", "upgrade"]);
 
 /**
+ * Codex PR367-r1: the key scan matches the key's literal bytes, so the key must be one JSON and SSE never escape:
+ * letters, digits, `-` and `_` (every Anthropic API key has this shape). The proxy refuses any other key before it
+ * listens (`proxyConfig`), and the scan refuses to run on one, so an escaped echo can never slip past it.
+ */
+export const MODEL_KEY_SHAPE = /^[A-Za-z0-9_-]{16,512}$/;
+
+/**
  * Goal 1: the model route must not become a way to reach hosts off the run's allow-list. A body asking the API to
  * fetch (server tools, MCP servers, URL sources) or read workspace files (`file_id`) is refused with 403. A tool is
  * allowed only when it is a client tool: no `type`, `custom`, or `bash_*`, `text_editor_*`, `computer_*`, `memory_*`.
@@ -119,7 +126,7 @@ export function responseHeaders(h: http.IncomingHttpHeaders): Record<string, str
 export class KeyScan {
   private tail: Buffer = Buffer.alloc(0);
   constructor(private readonly key: Buffer) {
-    if (key.length === 0) throw new Error("KeyScan needs a non-empty key");
+    if (!MODEL_KEY_SHAPE.test(key.toString("latin1"))) throw new Error("KeyScan needs a key of letters, digits, - and _");
   }
   push(d: Buffer): Buffer | null {
     const w = this.tail.length > 0 ? Buffer.concat([this.tail, d]) : d;
@@ -136,6 +143,7 @@ export class KeyScan {
 }
 /** A response header (name or any value) that carries the key, or a content encoding the scan cannot read. */
 export function headersLeakKey(h: http.IncomingHttpHeaders, key: string): boolean {
+  if (!MODEL_KEY_SHAPE.test(key)) return true; // a key the scan cannot match in every encoding fails closed
   const ce = h["content-encoding"];
   if (ce !== undefined && ce.trim().toLowerCase() !== "identity") return true;
   // A transfer coding other than chunked (`gzip, chunked`) is left on the body by Node, so the scan could not read it.
