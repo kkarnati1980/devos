@@ -1266,11 +1266,11 @@ test("AT7 (model route): the upstream call has a connect and an idle timeout, an
   // An upstream whose TCP connect never completes (its socket stays connecting) is cut at the connect timeout.
   let opens = 0;
   const p6 = proxy({
-  ...fast,
-  modelRequest: (path, headers) => {
+    ...fast,
+    modelRequest: (path, headers) => {
       opens += 1;
       return http.request({ method: "POST", path, headers, createConnection: () => { const s = new net.Socket(); s.connecting = true; return s; } });
-  },
+    },
   });
   const s6 = modelServer(p6.opts);
   const port6 = await listen(s6);
