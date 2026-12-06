@@ -41,6 +41,25 @@ async function teardown(started) {
   }
 }
 
+/**
+ * Design note "Cleanup can reach what a start makes before it resolves" (Codex PR378-r3): a case takes this snapshot of
+ * the process's listening servers before it calls `startProxy`, and its `t.after` (registered before that call) closes
+ * every server bound since then, with its connections. So a start that binds a listener and then stalls, or a rollback
+ * that leaves one bound, is still closed when the case times out or fails, whatever `startProxy` returned or did not.
+ * `_getActiveHandles` is Node's only way to reach a server the code under test did not return; it runs only in cleanup,
+ * so a Node without it fails the case loudly (TypeError) rather than passing it.
+ */
+function listeningServers() {
+  return new Set(process._getActiveHandles().filter((h) => h instanceof net.Server));
+}
+function sweepSince(before) {
+  for (const h of process._getActiveHandles()) {
+    if (!(h instanceof net.Server) || before.has(h)) continue;
+    if (typeof h.closeAllConnections === "function") h.closeAllConnections();
+    if (h.listening) h.close();
+  }
+}
+
 async function freePort() {
   const s = net.createServer();
   s.listen(0, "127.0.0.1");
@@ -114,11 +133,15 @@ test("AT6: with no host given, startProxy listens on 0.0.0.0, the container's ne
   const modelPort = await freePort();
   let proxyPort = await freePort();
   while (proxyPort === modelPort) proxyPort = await freePort();
-  const started = await startProxy({ env: env(), keyFile: k.file, proxyPort, modelPort, log: () => {}, report: () => {} });
+  // Codex PR378-r3: cleanup is registered before the start, so a start that binds and then stalls is still closed.
+  const before = listeningServers();
+  let started = null;
   t.after(async () => {
     await teardown(started);
+    sweepSince(before);
     rmSync(k.dir, { recursive: true, force: true });
   });
+  started = await startProxy({ env: env(), keyFile: k.file, proxyPort, modelPort, log: () => {}, report: () => {} });
   assert.ok(!("error" in started), JSON.stringify(started));
   assert.equal(started.model.address().address, "0.0.0.0");
   assert.equal(started.proxy.address().address, "0.0.0.0");
@@ -132,9 +155,11 @@ test("AT6: startProxy reads the key from its file, serves the model route on its
   const k = keyDir();
   // Codex PR375-r1: cleanup is registered with t.after, which also runs when the test times out, so no listener or
   // fake server keeps the worker alive. A server closed here also ends its open connections.
+  const before = listeningServers();
   let started = null;
   t.after(async () => {
     await teardown(started);
+    sweepSince(before);
     fake.server.closeAllConnections();
     fake.server.close();
     echo.close();
@@ -189,8 +214,10 @@ test("AT6: a missing, unreadable or bad key file is a start failure with nothing
       // Pre-review (medium): a start that wrongly succeeds is closed again, so it fails this case instead of keeping
       // the worker alive.
       let r = null;
+      const before = listeningServers();
       st.after(async () => {
         await teardown(r);
+        sweepSince(before);
         rmSync(k.dir, { recursive: true, force: true });
       });
       r = await startProxy({ env: env(), keyFile: k.file, proxyPort: port, modelPort: 0, host: "127.0.0.1", report: () => {} });
@@ -213,13 +240,10 @@ test("AT6: a busy model port is a start failure that names the port, and the CON
   const busyPort = busy.address().port;
   const proxyPort = await freePort();
   let r = null;
+  const before = listeningServers(); // after `busy`, so the sweep leaves it to the line below
   t.after(async () => {
     await teardown(r);
-    // `_getActiveHandles` is Node's only way to reach a server the code under test did not return; it runs only in this
-    // cleanup, so a Node without it fails the case loudly (TypeError) rather than passing it.
-    for (const h of process._getActiveHandles()) {
-      if (h instanceof net.Server && h !== busy && h.address()?.port === proxyPort) h.close();
-    }
+    sweepSince(before);
     busy.close();
     rmSync(k.dir, { recursive: true, force: true });
   });
@@ -306,9 +330,11 @@ test("AT6: an accept failure after start reports one line and the route keeps se
   const fake = await fakeModel();
   const k = keyDir();
   const reports = [];
+  const before = listeningServers();
   let started = null;
   t.after(async () => {
     await teardown(started);
+    sweepSince(before);
     fake.server.closeAllConnections();
     fake.server.close();
     rmSync(k.dir, { recursive: true, force: true });
@@ -346,11 +372,13 @@ test("AT6: close() ends open connections instead of waiting for their clients", 
   const k = keyDir();
   const clients = [];
   let timer = null;
+  const before = listeningServers();
   let started = null;
   t.after(async () => {
     if (timer !== null) clearInterval(timer);
     for (const c of clients) c.destroy();
     await teardown(started);
+    sweepSince(before);
     fake.server.closeAllConnections();
     fake.server.close();
     echo.close();
@@ -425,10 +453,12 @@ test("AT6: close() also ends an upstream a draining attempt keeps writing after 
   let fake = null;
   let started = null;
   let client = null;
+  const before = listeningServers();
   t.after(async () => {
     client?.destroy();
     fake?.destroy();
     await teardown(started);
+    sweepSince(before);
     rmSync(k.dir, { recursive: true, force: true });
   });
   started = await startProxy({
@@ -480,9 +510,11 @@ test("AT6: by the time close() resolves, a forwarded model call's upstream reque
   const k = keyDir();
   const upReqs = [];
   let upClosed = 0;
+  const before = listeningServers();
   let started = null;
   t.after(async () => {
     await teardown(started);
+    sweepSince(before);
     hang.closeAllConnections();
     hang.close();
     rmSync(k.dir, { recursive: true, force: true });
@@ -513,4 +545,20 @@ test("AT6: by the time close() resolves, a forwarded model call's upstream reque
   assert.equal(slot, "free", "the route's in-flight slot is released before close() resolves");
   started = null;
   await call;
+});
+
+test("AT6: every startProxy case registers its sweep before it starts (design note \"Cleanup can reach what a start makes before it resolves\")", { timeout: 20_000 }, () => {
+  // Codex PR378-r3: the class is cleanup registered after the start it cleans up. Each case that calls startProxy in this
+  // file takes its snapshot and registers its sweep before the call, so a new case written the other way round fails here.
+  const src = readFileSync(fileURLToPath(import.meta.url), "utf8");
+  const cases = src.split(/\ntest\(/).slice(1).filter((c) => c.includes("await startProxy" + "({"));
+  assert.ok(cases.length >= 8, `found ${cases.length} startProxy cases`);
+  for (const c of cases) {
+    const name = c.slice(0, 80);
+    const start = c.indexOf("await startProxy" + "({");
+    const snap = c.indexOf("listeningServers()");
+    const sweep = c.indexOf("sweepSince(before)");
+    assert.ok(snap !== -1 && snap < start, `snapshot before the start: ${name}`);
+    assert.ok(sweep !== -1 && sweep < start, `sweep registered before the start: ${name}`);
+  }
 });
