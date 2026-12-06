@@ -195,6 +195,9 @@ class ModelCall {
   private closed = false;
   private decided = false;
   private buf: Buffer;
+  /** The checked body, held by the call (never by a callback) so `close()` drops it even while a lookup is pending. */
+  private body: Buffer = Buffer.alloc(0);
+  private headers: Record<string, string> = {};
   private size = 0;
   private up: http.ClientRequest | null = null;
   private resp: http.IncomingMessage | null = null;
@@ -228,6 +231,8 @@ class ModelCall {
   private close(): void {
     if (this.closed) return;
     this.closed = true;
+    // Codex PR366-r1 (low): every call writes one line; a client that leaves before any decision is `client-closed`.
+    this.decide("deny", "client-closed");
     this.release();
     if (this.connectTimer !== null) clearTimeout(this.connectTimer);
     this.connectTimer = null;
@@ -236,6 +241,8 @@ class ModelCall {
     this.unhook();
     this.unhook = () => {};
     this.buf = Buffer.alloc(0);
+    this.body = Buffer.alloc(0);
+    this.headers = {};
     this.resp?.destroy();
     this.up?.destroy();
   }
@@ -292,8 +299,12 @@ class ModelCall {
     // from the monotonic clock; the timer only makes sure a check runs. No retry.
     this.deadline = performance.now() + this.c.connectMs;
     this.connectTimer = setTimeout(() => this.fail(504, "connect-timeout"), this.c.connectMs);
+    // Codex PR366-r1 (medium): the pending lookup's callbacks hold only the call, never the body; `close()` drops the
+    // body and headers, so an abandoned call whose lookup stalls keeps nothing large alive after its slot is freed.
+    this.body = body;
+    this.headers = headers;
     resolveModelHost(this.c.lookup).then(
-      (address) => this.guard(() => this.upstream(address, headers, body)),
+      (address) => this.guard(() => this.upstream(address)),
       (e: unknown) => {
         const reason = e instanceof Error && ["internal-address", "no-address", "lookup-failed"].includes(e.message) ? e.message : "upstream-failed";
         this.fail(502, reason);
@@ -305,10 +316,12 @@ class ModelCall {
    * Opens and owns the upstream request: it is created only for a live call within the deadline, and every listener
    * is attached on the line `open` returns, before it can emit anything (an error or `socket` on the next tick).
    */
-  private upstream(address: string, headers: Record<string, string>, body: Buffer): void {
+  private upstream(address: string): void {
     if (this.closed) return; // the client left during the lookup: nothing is opened or sent
     if (performance.now() >= this.deadline) { this.fail(504, "connect-timeout"); return; }
-    const r = this.c.open(this.apiPath, headers, address);
+    const body = this.body;
+    this.body = Buffer.alloc(0);
+    const r = this.c.open(this.apiPath, this.headers, address);
     r.on("error", () => this.fail(502, "upstream-failed"));
     r.on("socket", (s: net.Socket) => this.guard(() => this.socket(s)));
     r.on("response", (resp: http.IncomingMessage) => this.guard(() => this.response(resp)));

@@ -5,6 +5,7 @@ import http from "node:http";
 import net from "node:net";
 import { once } from "node:events";
 import { fork } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { modelServer, resolveModelHost, modelBodyRefusal } from "../dist/index.js";
 
 const RUN = "11111111-2222-4333-8444-555555555555";
@@ -259,6 +260,8 @@ test("AT6/AT7 (design note \"One owner per model call\", PR360-r3): a client tha
     assert.equal(next.status, 200, "the in-flight slot was released");
     await next.text();
     assert.equal(fake.seen.length, 1, "only the second body reached the upstream; the abandoned one was never sent");
+    // Codex PR366-r1 (low): the abandoned call still writes its one decision line.
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["deny client-closed", "allow model-route"]);
   } finally {
     srv.close();
     fake.server.close();
@@ -308,8 +311,10 @@ test("AT6 (PR360-r3 low): response headers named by Connection, and proxy-author
 
 test("AT6 (Codex PR360-r2): repeated bodies at the size and value limits keep the proxy under half its 512 MB", async () => {
   const LIMIT = 8 * 2 ** 20;
-  // The proxy image's Node heap flag (b1b's proxy.Dockerfile ENTRYPOINT); read from the Dockerfile once both parts are on main.
-  const execArgv = ["--max-old-space-size=96"];
+  // The proxy image's own Node flags (its ENTRYPOINT), so the test measures what the container runs.
+  const entry = JSON.parse(readFileSync(new URL("../proxy.Dockerfile", import.meta.url), "utf8").match(/^ENTRYPOINT (\[.*\])$/m)[1]);
+  const execArgv = entry.slice(1, -1);
+  assert.ok(execArgv.includes("--max-old-space-size=96"), JSON.stringify(entry));
   const child = fork(new URL("./mem-harness.mjs", import.meta.url), { execArgv });
   try {
     const [{ port }] = await once(child, "message");
