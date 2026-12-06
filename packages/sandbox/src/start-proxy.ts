@@ -36,7 +36,7 @@ export interface StartProxyOptions {
 export interface StartedProxy {
   proxy: http.Server;
   model: http.Server;
-  /** Closes both listeners. */
+  /** Closes both listeners and ends every connection they accepted, so it never waits on a client. */
   close(): Promise<void>;
 }
 
@@ -60,6 +60,15 @@ export async function startProxy(o: StartProxyOptions): Promise<StartedProxy | {
   const proxy = connectServer(opts);
   const model = modelServer(opts);
   const host = o.host ?? "0.0.0.0";
+  // Design note "Closing ends every connection" (Codex PR375-r1): every socket either listener accepts is tracked, so
+  // close() and the start rollback end them instead of waiting for clients (a slow upload, an open tunnel) to go away.
+  const accepted = new Set<net.Socket>();
+  for (const s of [proxy, model]) {
+    s.on("connection", (sock: net.Socket) => {
+      accepted.add(sock);
+      sock.once("close", () => accepted.delete(sock));
+    });
+  }
   const listen = (server: http.Server, port: number): Promise<string | null> =>
     new Promise((resolve) => {
       let listening = false;
@@ -80,7 +89,10 @@ export async function startProxy(o: StartProxyOptions): Promise<StartedProxy | {
     });
   const [a, b] = await Promise.all([listen(proxy, o.proxyPort), listen(model, o.modelPort)]);
   const closeAll = async (): Promise<void> => {
-    await Promise.all([proxy, model].map((s) => new Promise<void>((r) => { if (s.listening) s.close(() => r()); else r(); })));
+    // Stop accepting first, then end what was accepted; the close callbacks run once the last socket is gone.
+    const closed = Promise.all([proxy, model].map((s) => new Promise<void>((r) => { if (s.listening) s.close(() => r()); else r(); })));
+    for (const sock of accepted) sock.destroy();
+    await closed;
   };
   if (a !== null || b !== null) {
     await closeAll();

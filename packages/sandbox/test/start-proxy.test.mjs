@@ -60,6 +60,11 @@ function rawConnect(port, headers = {}) {
       if (m) { sock.destroy(); resolve(Number(m[1])); }
     });
     sock.on("error", reject);
+    // Codex PR375-r1: a clean EOF or close before a status line settles too, so a regression that closes CONNECT without
+    // its reply fails at once instead of leaving the test worker waiting.
+    sock.on("end", () => reject(new Error(`closed before a status line: ${JSON.stringify(buf)}`)));
+    sock.on("close", () => reject(new Error(`closed before a status line: ${JSON.stringify(buf)}`)));
+    sock.setTimeout(5_000, () => { sock.destroy(); reject(new Error("no status line within 5s")); });
     const lines = ["CONNECT listed.example:443 HTTP/1.1", "Host: listed.example:443", ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`)];
     sock.write(`${lines.join("\r\n")}\r\n\r\n`);
   });
@@ -87,7 +92,7 @@ test("AT6: the entry point pins the container's key file and ports", { timeout: 
   assert.match(src, /process\.exit\(1\)/, "a start failure exits 1");
 });
 
-test("AT6: with no host given, startProxy listens on 0.0.0.0, the container's network", { timeout: 20_000 }, async () => {
+test("AT6: with no host given, startProxy listens on 0.0.0.0, the container's network", { timeout: 20_000 }, async (t) => {
   // Pre-review (low): the entry point passes no host, so the default is what the image binds. A loopback default would
   // leave the sandbox unable to reach either listener, so the default itself is checked.
   const k = keyDir();
@@ -95,22 +100,31 @@ test("AT6: with no host given, startProxy listens on 0.0.0.0, the container's ne
   let proxyPort = await freePort();
   while (proxyPort === modelPort) proxyPort = await freePort();
   const started = await startProxy({ env: env(), keyFile: k.file, proxyPort, modelPort, log: () => {}, report: () => {} });
-  try {
-    assert.ok(!("error" in started), JSON.stringify(started));
-    assert.equal(started.model.address().address, "0.0.0.0");
-    assert.equal(started.proxy.address().address, "0.0.0.0");
-  } finally {
+  t.after(async () => {
     if (!("error" in started)) await started.close();
     rmSync(k.dir, { recursive: true, force: true });
-  }
+  });
+  assert.ok(!("error" in started), JSON.stringify(started));
+  assert.equal(started.model.address().address, "0.0.0.0");
+  assert.equal(started.proxy.address().address, "0.0.0.0");
 });
 
-test("AT6: startProxy reads the key from its file, serves the model route on its port and the CONNECT listener on its own", { timeout: 20_000 }, async () => {
+test("AT6: startProxy reads the key from its file, serves the model route on its port and the CONNECT listener on its own", { timeout: 20_000 }, async (t) => {
   const fake = await fakeModel();
   const echo = net.createServer((c) => { c.on("error", () => {}); c.pipe(c); });
   echo.listen(0, "127.0.0.1");
   await once(echo, "listening");
   const k = keyDir();
+  // Codex PR375-r1: cleanup is registered with t.after, which also runs when the test times out, so no listener or
+  // fake server keeps the worker alive. A server closed here also ends its open connections.
+  let started = null;
+  t.after(async () => {
+    if (started !== null && !("error" in started)) await started.close();
+    fake.server.closeAllConnections();
+    fake.server.close();
+    echo.close();
+    rmSync(k.dir, { recursive: true, force: true });
+  });
   const e = env();
   const logs = [];
   // Two fixed, distinct ports (pre-review): each listener must be on the port it was given, not merely on some port.
@@ -118,13 +132,13 @@ test("AT6: startProxy reads the key from its file, serves the model route on its
   let proxyPort = await freePort();
   while (proxyPort === modelPort) proxyPort = await freePort();
   const dialled = [];
-  const started = await startProxy({
+  started = await startProxy({
     env: e, keyFile: k.file, proxyPort, modelPort, host: "127.0.0.1", log: (x) => logs.push(x), report: () => {},
     lookup: async () => [PUBLIC],
     dial: (addr, port) => { dialled.push([addr, port]); return net.connect(echo.address().port, "127.0.0.1"); },
     modelRequest: (path, headers) => http.request({ host: "127.0.0.1", port: fake.port, method: "POST", path, headers }),
   });
-  try {
+  {
     assert.ok(!("error" in started), JSON.stringify(started));
     assert.equal(e.DEVOS_PROXY_TOKEN, undefined, "the token is removed from the environment once read");
     assert.equal(started.model.address().port, modelPort, "the model route listens on modelPort");
@@ -146,11 +160,6 @@ test("AT6: startProxy reads the key from its file, serves the model route on its
     const wrong = await fetch(`http://127.0.0.1:${proxyPort}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" }).catch(() => null);
     assert.ok(wrong === null || wrong.status !== 200, "the CONNECT port does not forward model calls");
     assert.equal(fake.seen.length, 1);
-  } finally {
-    if (!("error" in started)) await started.close();
-    fake.server.close();
-    echo.close();
-    rmSync(k.dir, { recursive: true, force: true });
   }
 });
 
@@ -265,16 +274,23 @@ test("AT6: the built entry point, started with its own constants, keeps both lis
   assert.doesNotMatch(out + err, new RegExp(FILE_KEY), "the key never appears in the output");
 });
 
-test("AT6: an accept failure after start reports one line and the route keeps serving", { timeout: 20_000 }, async () => {
+test("AT6: an accept failure after start reports one line and the route keeps serving", { timeout: 20_000 }, async (t) => {
   const fake = await fakeModel();
   const k = keyDir();
   const reports = [];
-  const started = await startProxy({
+  let started = null;
+  t.after(async () => {
+    if (started !== null && !("error" in started)) await started.close();
+    fake.server.closeAllConnections();
+    fake.server.close();
+    rmSync(k.dir, { recursive: true, force: true });
+  });
+  started = await startProxy({
     env: env(), keyFile: k.file, proxyPort: 0, modelPort: 0, host: "127.0.0.1", log: () => {}, report: (l) => reports.push(l),
     lookup: async () => [PUBLIC],
     modelRequest: (path, headers) => http.request({ host: "127.0.0.1", port: fake.port, method: "POST", path, headers }),
   });
-  try {
+  {
     assert.ok(!("error" in started), JSON.stringify(started));
     const e = Object.assign(new Error("accept"), { code: "EMFILE" });
     started.model.emit("error", e);
@@ -285,9 +301,61 @@ test("AT6: an accept failure after start reports one line and the route keeps se
     });
     assert.equal(res.status, 200);
     await res.text();
-  } finally {
-    if (!("error" in started)) await started.close();
-    fake.server.close();
-    rmSync(k.dir, { recursive: true, force: true });
   }
+});
+
+test("AT6: close() ends open connections instead of waiting for their clients", { timeout: 20_000 }, async (t) => {
+  // Design note "Closing ends every connection" (Codex PR375-r1): a model upload that keeps sending within the idle limit
+  // and an open CONNECT tunnel must not hold close() (or the start rollback, which uses the same close) open.
+  const fake = await fakeModel();
+  const echo = net.createServer((c) => { c.on("error", () => {}); c.pipe(c); });
+  echo.listen(0, "127.0.0.1");
+  await once(echo, "listening");
+  const k = keyDir();
+  const clients = [];
+  let timer = null;
+  let started = null;
+  t.after(async () => {
+    if (timer !== null) clearInterval(timer);
+    for (const c of clients) c.destroy();
+    if (started !== null && !("error" in started)) await Promise.race([started.close(), new Promise((r) => setTimeout(r, 1_000))]);
+    fake.server.closeAllConnections();
+    fake.server.close();
+    echo.close();
+    rmSync(k.dir, { recursive: true, force: true });
+  });
+  started = await startProxy({
+    env: env(), keyFile: k.file, proxyPort: 0, modelPort: 0, host: "127.0.0.1", log: () => {}, report: () => {},
+    lookup: async () => [PUBLIC],
+    dial: () => net.connect(echo.address().port, "127.0.0.1"),
+    modelRequest: (path, headers) => http.request({ host: "127.0.0.1", port: fake.port, method: "POST", path, headers }),
+  });
+  assert.ok(!("error" in started), JSON.stringify(started));
+  // An upload still in progress: a large declared body, one small chunk every 100 ms.
+  const upload = net.connect(started.model.address().port, "127.0.0.1");
+  clients.push(upload);
+  upload.on("error", () => {});
+  await once(upload, "connect");
+  upload.write([
+    `POST /anthropic/${TOKEN}/v1/messages HTTP/1.1`, "Host: 127.0.0.1", "content-type: application/json",
+    "anthropic-version: 2023-06-01", "content-length: 1000000", "", "{",
+  ].join("\r\n"));
+  timer = setInterval(() => { upload.write(" "); }, 100);
+  // An open tunnel: CONNECT answered 200, then left open.
+  const tunnel = net.connect(started.proxy.address().port, "127.0.0.1");
+  clients.push(tunnel);
+  tunnel.on("error", () => {});
+  tunnel.write(`CONNECT listed.example:443 HTTP/1.1\r\nHost: listed.example:443\r\nProxy-Authorization: ${auth(TOKEN)}\r\n\r\n`);
+  const [head] = await once(tunnel, "data");
+  assert.match(String(head), /^HTTP\/1\.1 200 /);
+  await new Promise((r) => setTimeout(r, 300)); // the upload is flowing
+  assert.equal(upload.destroyed, false);
+  const closedAll = Promise.all([once(upload, "close"), once(tunnel, "close")]);
+  const outcome = await Promise.race([started.close().then(() => "closed"), new Promise((r) => setTimeout(() => r("still waiting"), 3_000))]);
+  assert.equal(outcome, "closed", "close() resolves without waiting for the clients");
+  assert.equal(started.model.listening, false);
+  assert.equal(started.proxy.listening, false);
+  const ended = await Promise.race([closedAll.then(() => "ended"), new Promise((r) => setTimeout(() => r("open"), 3_000))]);
+  assert.equal(ended, "ended", "both client connections were ended by close()");
+  started = null;
 });
