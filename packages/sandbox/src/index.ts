@@ -6,3 +6,4 @@ export * from "./plan.js";
 export * from "./client-hello.js";
 export * from "./proxy.js";
 export * from "./model-check.js";
+export * from "./launcher.js";
