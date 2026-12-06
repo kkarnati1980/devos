@@ -1249,7 +1249,7 @@ test("AT7 (pre-review, \"Every timer on the port is the route's\"): a head that 
   }
 });
 
-test("AT7 (model route): the upstream call has a connect and an idle timeout, and nothing is retried", async () => {
+test("AT7 (model route): the upstream call has a connect and an idle timeout, and nothing is retried", { timeout: 20_000 }, async () => {
   const fast = { connectTimeoutMs: 300, idleTimeoutMs: 300 };
   // A model upstream that accepts the request and never answers is cut at the idle timeout.
   const stall = await fakeModel("stall");
@@ -1257,7 +1257,8 @@ test("AT7 (model route): the upstream call has a connect and an idle timeout, an
   const s4 = modelServer(p4.opts);
   const port4 = await listen(s4);
   // A resolver that never answers is cut at the connect timeout.
-  const p5 = proxy({ ...fast, lookup: () => new Promise(() => {}) });
+  let lookups = 0;
+  const p5 = proxy({ ...fast, lookup: () => { lookups += 1; return new Promise(() => {}); } });
   const s5 = modelServer(p5.opts);
   const port5 = await listen(s5);
   // An upstream whose TCP connect never completes (its socket stays connecting) is cut at the connect timeout.
@@ -1275,27 +1276,30 @@ test("AT7 (model route): the upstream call has a connect and an idle timeout, an
     let t = Date.now();
     const r6 = await fetch(`http://127.0.0.1:${port6}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
     assert.equal(r6.status, 504);
-    assert.ok(Date.now() - t < 3000);
+    let took = Date.now() - t;
+    assert.ok(took >= 250 && took < 3000, `connect cut after ${took} ms`);
     assert.equal(opens, 1, "no retry after a connect timeout");
     assert.deepEqual(p6.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
     t = Date.now();
     const r4 = await fetch(`http://127.0.0.1:${port4}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
     assert.equal(r4.status, 504);
-    assert.ok(Date.now() - t < 3000);
+    took = Date.now() - t;
+    assert.ok(took >= 250 && took < 3000, `idle cut after ${took} ms`);
     assert.equal(stall.seen.length, 1, "the model request is not retried");
     assert.ok(p4.logs.some((l) => l.reason === "idle-timeout"), JSON.stringify(p4.logs));
     t = Date.now();
     const r5 = await fetch(`http://127.0.0.1:${port5}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
     assert.equal(r5.status, 504);
-    assert.ok(Date.now() - t < 3000);
+    took = Date.now() - t;
+    assert.ok(took >= 250 && took < 3000, `lookup cut after ${took} ms`);
+    assert.equal(lookups, 1, "the lookup is not retried");
     assert.deepEqual(p5.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
   } finally {
     for (const s of [s4, s5, s6, stall.server]) s.close();
   }
 });
 
-
-test("AT6 (Codex PR360-r2): repeated bodies at the size and value limits keep the proxy under half its 512 MB", async () => {
+test("AT6 (Codex PR360-r2): repeated bodies at the size and value limits keep the proxy under half its 512 MB", { timeout: 60_000 }, async () => {
   const LIMIT = 8 * 2 ** 20;
   // The proxy image's own Node flags (its ENTRYPOINT), so the test measures what the container runs.
   const entry = JSON.parse(readFileSync(new URL("../proxy.Dockerfile", import.meta.url), "utf8").match(/^ENTRYPOINT (\[.*\])$/m)[1]);
@@ -1303,7 +1307,11 @@ test("AT6 (Codex PR360-r2): repeated bodies at the size and value limits keep th
   assert.ok(execArgv.includes("--max-old-space-size=96"), JSON.stringify(entry));
   const child = fork(new URL("./mem-harness.mjs", import.meta.url), { execArgv });
   try {
-    const [{ port }] = await once(child, "message");
+    // A harness that exits at startup fails the case instead of leaving it waiting.
+    const [{ port }] = await Promise.race([
+      once(child, "message"),
+      once(child, "exit").then(([code]) => { throw new Error(`the memory harness exited at startup (${code})`); }),
+    ]);
     const send = (buf) => new Promise((resolve, reject) => {
       const rq = http.request({ host: "127.0.0.1", port, method: "POST", path: `/anthropic/${"A".repeat(43)}/v1/messages`, headers: { "content-length": buf.length } });
       rq.on("response", (r) => { r.resume(); r.on("end", () => resolve(r.statusCode)); });

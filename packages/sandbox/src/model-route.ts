@@ -454,8 +454,10 @@ class ModelCall {
       // Codex PR366-r2 (M2): the upstream is done and released, but the slot waits for the response's `close`; the last
       // bytes may still be queued behind a client that stopped reading, so delivery is timed until then (design note
       // "Delivery is timed by delivery", Codex PR369-r2: never by the socket's idle timer, which inbound bytes refresh).
+      // The scan's tail is taken before `close()`, so a throw from it still fails the call through `guard` (pre-review L1).
+      const last = scan.end();
       this.close();
-      this.res.end(scan.end());
+      this.res.end(last);
       if (this.resOpen) this.watchDelivery(() => { this.decide("deny", "idle-timeout"); this.cut(); });
     }));
   }
