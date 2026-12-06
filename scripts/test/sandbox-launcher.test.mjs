@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
 import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync } from "node:fs";
-import { Launcher, dockerCli } from "../../packages/sandbox/dist/index.js";
+import { Launcher, dockerCli, fileKeys } from "../../packages/sandbox/dist/index.js";
+import { sandboxPlan } from "../../packages/sandbox/dist/plan.js";
 
 const D = "a".repeat(64);
 const CAT = {
@@ -86,10 +87,10 @@ test("AT8: a run's sandbox, proxy and network are removed once after exit, failu
     const { l, keys, logs } = launcher(fd);
     const a = await l.handle(start(0));
     assert.equal(a.ok, true, JSON.stringify(a));
-    assert.deepEqual(fd.calls.slice(0, 2).map((c) => c[0]), ["image", "image"]);
-    assert.equal(fd.calls.at(-2)[0], "start");
-    assert.equal(fd.calls.at(-2)[1], fd.calls.at(-1)[1], "the sandbox is started, then waited on");
-    assert.equal(fd.calls.at(-1)[0], "wait");
+    // Codex PR376-r1 (low): the whole call sequence is the plan's, in order: preflight, every step, start, wait.
+    const tokenArg = fd.calls.flat().find((x) => x.startsWith("DEVOS_PROXY_TOKEN="));
+    const plan = sandboxPlan(start(0), CAT, tokenArg.slice("DEVOS_PROXY_TOKEN=".length));
+    assert.deepEqual(fd.calls, [...plan.preflight.map((p) => p.argv), ...plan.steps, ["start", plan.names.sandbox], ["wait", plan.names.sandbox]]);
     fd.exit(fd.calls.at(-1)[1]);
     await until(() => (l.runs.get(run(0)).state === "ended"));
     assert.deepEqual(cleanupOf(fd.calls, 0).map((c) => [c[0], c[1], c.at(-1)]), [["rm", "-f", a.names.sandbox], ["rm", "-f", a.names.proxy], ["network", "rm", a.names.network]], "cleanup in order: sandbox, proxy, network");
@@ -239,21 +240,30 @@ function fakeClock() {
 }
 
 test("AT8 (design note \"A deadline is checked, not only timed\"): a step that returns after the deadline starts no further step", async () => {
-  for (const at of ["preflight", "steps"]) {
+  // Codex PR376-r1: the last preflight step and the final `docker start` count too, so a late last inspection copies no
+  // key and a late start is not acknowledged.
+  const isRunStart = (a) => a[0] === "start" && a[1].endsWith("-run");
+  for (const [at, late, nth] of [
+    ["preflight", (a) => a[0] === "image", 0],
+    ["last preflight", (a) => a[0] === "image", 1],
+    ["steps", (a) => a[0] === "network" && a[1] === "create", 0],
+    ["final start", isRunStart, 0],
+  ]) {
     const clock = fakeClock();
-    // The first image check (preflight) or the network create (steps) returns 2 minutes late on a 1-minute run.
-    const late = at === "preflight" ? (a) => a[0] === "image" : (a) => a[0] === "network" && a[1] === "create";
+    // The chosen call returns 2 minutes late on a 1-minute run.
     let seen = 0;
-    const fd = fakeDocker((argv) => { if (late(argv) && seen++ === 0) clock.t += 120_000; return null; });
-    const { l, logs } = launcher(fd, { clock });
+    const fd = fakeDocker((argv) => { if (late(argv) && seen++ === nth) clock.t += 120_000; return null; });
+    const { l, logs, keys } = launcher(fd, { clock });
     const a = await l.handle(start(0, { limits: { wallMinutes: 1 } }));
     assert.deepEqual([a.ok, a.reason], [false, "wall-clock"], at);
     await until(() => l.runs.get(run(0)).state === "ended");
-    const lateIdx = fd.calls.findIndex(late);
+    const lateIdx = fd.calls.findIndex((c, i) => late(c) && fd.calls.slice(0, i + 1).filter(late).length === nth + 1);
     const after = fd.calls.slice(lateIdx + 1).filter((c) => cleanupOf([c], 0).length === 0);
     assert.deepEqual(after, [], `${at}: nothing but cleanup runs after the late step`);
-    assert.equal(cleanupOf(fd.calls, 0).length, at === "preflight" ? 0 : 3, `${at}: cleanup once`);
-    assert.deepEqual(logs.map((e) => [e.event, e.reason]), [["ended", "wall-clock"]]);
+    const inPreflight = at === "preflight" || at === "last preflight";
+    assert.equal(cleanupOf(fd.calls, 0).length, inPreflight ? 0 : 3, `${at}: cleanup once`);
+    assert.deepEqual(keys.puts, inPreflight ? [] : [run(0)], `${at}: the key is copied only after an in-time preflight`);
+    assert.deepEqual(logs.map((e) => [e.event, e.reason]), [["ended", "wall-clock"]], `${at}: never started`);
     assert.equal(l.held, 0);
   }
 });
@@ -328,4 +338,101 @@ test("AT10: a run's slot is freed even if logging its end throws", async () => {
   await l.handle({ op: "cancel", runId: run(3) });
   assert.equal(l.runs.get(run(3)).state, "ended");
   assert.equal(l.held, 0, "the slot is free");
+});
+
+test("AT8 (design note \"An end is confirmed, not assumed\"): an unconfirmed removal keeps the slot and fails the cancel", async () => {
+  for (const [what, bad] of [
+    ["rm times out", (a) => (a[0] === "rm" && a[2].endsWith("-run") ? { code: null, stdout: "", timeout: true } : null)],
+    ["network rm fails", (a) => (a[0] === "network" && a[1] === "rm" ? { code: 1, stdout: "", timeout: false } : null)],
+  ]) {
+    const fd = fakeDocker(bad);
+    const { l, logs } = launcher(fd);
+    assert.equal((await l.handle(start(4))).ok, true, what);
+    assert.deepEqual(await l.handle({ op: "cancel", runId: run(4) }), { ok: false, error: "cleanup-failed", runId: run(4) }, what);
+    assert.equal(l.runs.get(run(4)).state, "cleanup-failed", what);
+    assert.equal(cleanupOf(fd.calls, 4).length, 3, `${what}: every removal is still tried`);
+    assert.equal(l.held, 1, `${what}: the slot stays held`);
+    assert.deepEqual(logs.map((e) => [e.event, e.reason]), [["started", undefined], ["cleanup-failed", "cancel"]], what);
+  }
+  // A key removal that throws is unconfirmed too.
+  const fd = fakeDocker();
+  const l = new Launcher({ catalogue: CAT, docker: fd.docker, log: () => {},
+    keys: { async put() {}, async remove() { throw new Error("rm"); } } });
+  assert.equal((await l.handle(start(5))).ok, true);
+  assert.equal((await l.handle({ op: "cancel", runId: run(5) })).error, "cleanup-failed");
+  assert.equal(l.held, 1);
+});
+
+test("AT8: a client that ends its side after its request still gets the answer", async () => {
+  // Each step answers 20 ms later, so the client's FIN arrives while the start is still being worked on.
+  const fd = fakeDocker((argv) => (argv[0] === "wait" ? null : new Promise((r) => setTimeout(() => r(argv[0] === "image" ? { code: 0, stdout: JSON.stringify({ Env: [] }), timeout: false } : { code: 0, stdout: "", timeout: false }), 20))));
+  const { l } = launcher(fd);
+  const srv = l.server();
+  const sockPath = path.join(os.tmpdir(), `sbd-half-${process.pid}.sock`);
+  rmSync(sockPath, { force: true });
+  srv.listen(sockPath);
+  await once(srv, "listening");
+  const ask = (text) => new Promise((resolve) => {
+    const c = net.connect(sockPath);
+    let out = "";
+    c.setEncoding("utf8");
+    c.on("data", (d) => { out += d; });
+    c.on("close", () => resolve(out));
+    c.on("error", () => resolve(out));
+    c.end(text); // the request, then the client's FIN
+  });
+  try {
+    // A start answers only after its Docker steps, asynchronously; the answer still reaches the half-closed client.
+    const a = JSON.parse(await ask(`${JSON.stringify(start(6))}\n`));
+    assert.equal(a.ok, true, JSON.stringify(a));
+    assert.deepEqual(JSON.parse(await ask(`${JSON.stringify({ op: "cancel", runId: run(6) })}\n`)), { ok: true, runId: run(6) });
+    // A FIN before a whole request is refused.
+    assert.equal(await ask('{"op":"list"}'), '{"ok":false,"error":"bad_request"}\n');
+  } finally {
+    srv.close();
+    rmSync(sockPath, { force: true });
+  }
+});
+
+test("AT8 (decision 1): the launcher listens on /run/devos-sandbox/sandbox.sock", () => {
+  const src = readFileSync(new URL("../../packages/sandbox/src/sandboxd-main.ts", import.meta.url), "utf8");
+  assert.match(src, /^const SOCKET = "\/run\/devos-sandbox\/sandbox\.sock";$/m);
+  assert.equal((src.match(/devos-sandbox\//g) ?? []).length, 1, "no other socket path");
+});
+
+test("AT8 (decision 5): the key copy is 0400 1000:1000 in a root-owned 0711 directory, written through its descriptor", async () => {
+  const { statSync, existsSync } = await import("node:fs");
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "devos-keys-"));
+  const src = path.join(tmp, "vault-key");
+  writeFileSync(src, "not-a-real-key\n");
+  const root = path.join(tmp, "keys");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(root);
+  const keys = fileKeys(src, root);
+  try {
+    if (process.getuid?.() === 0) {
+      await keys.put(run(7));
+      const d = statSync(path.join(root, run(7)));
+      assert.equal(d.mode & 0o777, 0o711, "directory mode 0711");
+      assert.deepEqual([d.uid, d.gid], [0, 0], "the directory stays root-owned");
+      const f = statSync(path.join(root, run(7), "model-key"));
+      assert.equal(f.mode & 0o777, 0o400);
+      assert.deepEqual([f.uid, f.gid], [1000, 1000]);
+      assert.equal(readFileSync(path.join(root, run(7), "model-key"), "utf8"), "not-a-real-key\n");
+      await assert.rejects(keys.put(run(7)), "a second copy for the same run is refused");
+      await keys.remove(run(7));
+      assert.equal(existsSync(path.join(root, run(7))), false);
+    } else {
+      // Not root (CI): the chown to 1000 fails and the half-written copy is removed, unless the tests run as uid 1000.
+      const ok = await keys.put(run(7)).then(() => true, () => false);
+      if (ok) {
+        assert.equal(statSync(path.join(root, run(7))).mode & 0o777, 0o711);
+        assert.equal(statSync(path.join(root, run(7), "model-key")).mode & 0o777, 0o400);
+      } else {
+        assert.equal(existsSync(path.join(root, run(7))), false, "nothing is left behind");
+      }
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

@@ -5,7 +5,8 @@ import { Launcher, dockerCli, fileKeys } from "./launcher.js";
 import { KEY_RUN_ROOT } from "./plan.js";
 
 const CATALOGUE = "/root/.devos/sandbox/catalogue.json";
-const SOCKET = "/run/devos-sandbox/sandboxd.sock";
+// Decision 1 (Codex PR376-r1): the one worker-facing socket, mounted into the worker only.
+const SOCKET = "/run/devos-sandbox/sandbox.sock";
 let catalogue: unknown;
 try {
   catalogue = JSON.parse(readFileSync(CATALOGUE, "utf8"));

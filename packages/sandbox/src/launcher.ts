@@ -36,7 +36,8 @@ export interface LauncherOptions {
   requestIdleMs?: number;
   clock?: LauncherClock;
 }
-export type RunState = "preflight" | "steps" | "running" | "cleaning" | "ended";
+/** `cleanup-failed`: a removal was not confirmed, so the run keeps its slot (design note "An end is confirmed, not assumed"). */
+export type RunState = "preflight" | "steps" | "running" | "cleaning" | "cleanup-failed" | "ended";
 type Answer = Record<string, unknown> & { ok: boolean };
 
 const CALL_MS = 30_000;
@@ -143,6 +144,8 @@ class Run {
       try { checkImageConfig(r.stdout, p.container); } catch { return this.end("bad_image"); }
     }
     if (this.#ending) return;
+    // Codex PR376-r1: the deadline is checked after the last preflight step too, so a late inspection copies no key.
+    if (this.#overdue()) return this.end("wall-clock");
     this.state = "steps";
     this.#keyStarted = true;
     try { await this.#run(this.l.keys.put(this.runId)); } catch { return this.end("key-failed"); }
@@ -155,6 +158,8 @@ class Run {
       if (r.code !== 0) return this.end("step-failed");
     }
     if (this.#ending) return;
+    // Codex PR376-r1: and after the last step, so a `docker start` that returns after the deadline is not acknowledged.
+    if (this.#overdue()) return this.end("wall-clock");
     this.state = "running";
     this.l.log({ runId: this.runId, event: "started" });
     this.#answer({ ok: true, runId: this.runId, names: { ...plan.names } });
@@ -175,7 +180,12 @@ class Run {
   }
 
   async #cleanup(): Promise<void> {
-    // The slot is freed in `finally` (pre-review c1 low), so even a throwing log or driver never holds a slot forever.
+    // Design note "An end is confirmed, not assumed" (Codex PR376-r1): every removal must be confirmed (the docker call
+    // exits 0; `rm -f` and `network rm -f` exit 0 for a missing object, and the key removal resolves). An unconfirmed one
+    // (a non-zero exit, a timeout, a throw) leaves the run in `cleanup-failed` holding its slot, with one log line, so the
+    // launcher never admits a run over the cap while a sandbox may still be running. Otherwise the slot is freed in
+    // `finally` (pre-review c1 low), so a throwing log never holds it.
+    let confirmed = true;
     try {
       if (this.#wallTimer !== null) this.l.clock.clearTimer(this.#wallTimer);
       const started = this.state !== "preflight";
@@ -185,14 +195,26 @@ class Run {
       if (this.#step) await this.#step.catch(() => undefined);
       if (started) {
         for (const argv of this.#cleanupArgv) {
-          await Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)).catch(() => undefined);
+          // Every step is still tried, in order, after a failed one.
+          const r = await Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)).catch(() => null);
+          if (r === null || r.timeout || r.code !== 0) confirmed = false;
         }
       }
-      if (this.#keyStarted) await Promise.resolve().then(() => this.l.keys.remove(this.runId)).catch(() => undefined);
+      if (this.#keyStarted) {
+        const ok = await Promise.resolve().then(() => this.l.keys.remove(this.runId)).then(() => true, () => false);
+        if (!ok) confirmed = false;
+      }
+    } catch {
+      confirmed = false;
     } finally {
-      this.state = "ended";
-      try { this.l.log({ runId: this.runId, event: "ended", reason: this.reason ?? "unknown" }); } catch { /* a log failure never holds the slot */ }
-      this.l.release(this);
+      if (confirmed) {
+        this.state = "ended";
+        try { this.l.log({ runId: this.runId, event: "ended", reason: this.reason ?? "unknown" }); } catch { /* a log failure never holds the slot */ }
+        this.l.release(this);
+      } else {
+        this.state = "cleanup-failed";
+        try { this.l.log({ runId: this.runId, event: "cleanup-failed", reason: this.reason ?? "unknown" }); } catch { /* the slot stays held either way */ }
+      }
     }
   }
 }
@@ -246,6 +268,8 @@ export class Launcher {
     if (req.op === "cancel") {
       const r = this.runs.get(req.runId);
       if (r && r.state !== "ended") await r.end("cancel");
+      // Codex PR376-r1: success only once the run's end is confirmed.
+      if (r && r.state === "cleanup-failed") return { ok: false, error: "cleanup-failed", runId: req.runId };
       return { ok: true, runId: req.runId };
     }
     if (this.runs.has(req.runId)) return { ok: false, error: "bad_request" };
@@ -258,7 +282,8 @@ export class Launcher {
 
   /** One JSON request per connection, newline-terminated, at most 4 KiB, idle-timed; one answer, then close. */
   server(): net.Server {
-    return net.createServer((sock) => {
+    // Codex PR376-r1: half-open allowed, so a client that sends its request and then ends its side still gets the answer.
+    return net.createServer({ allowHalfOpen: true }, (sock) => {
       let buf = Buffer.alloc(0);
       let done = false;
       sock.setTimeout(this.#idleMs, () => sock.destroy());
@@ -267,6 +292,8 @@ export class Launcher {
         sock.end(`${JSON.stringify(a)}\n`);
       };
       sock.on("error", () => sock.destroy());
+      // A client that ends its side before a whole request is refused (with half-open allowed, Node no longer ends ours).
+      sock.on("end", () => { if (!done) { done = true; reply({ ok: false, error: "bad_request" }); } });
       // The 4 KiB cap counts bytes (pre-review c1), not UTF-16 units.
       sock.on("data", (d: Buffer) => {
         if (done) return;
@@ -290,21 +317,28 @@ export class Launcher {
 }
 
 /**
- * Decision 5: the per-run key copy at `<root>/<runId>/model-key`, owned 1000:1000 (the proxy's user) with mode 0400.
- * The run id is a checked uuid, so the path never leaves the root. The source key is read, never logged.
+ * Decision 5: the per-run key copy at `<root>/<runId>/model-key`, owned 1000:1000 (the proxy's user) with mode 0400, in a
+ * root-owned directory of mode 0711 (Codex PR376-r1): uid 1000 can reach the file but not list or change the directory.
+ * The file is created exclusively, written and chowned through its own file descriptor, never by path, so nothing can
+ * swap the entry in between. The run id is a checked uuid, so the path never leaves the root. The key is never logged.
  */
 export function fileKeys(source: string, root: string): RunKeys {
   const dir = (runId: string): string => `${root}/${runId}`;
   return {
     async put(runId) {
-      const { readFile, mkdir, writeFile, chown, rm } = await import("node:fs/promises");
+      const { readFile, mkdir, chmod, open, rm } = await import("node:fs/promises");
       let key: Buffer | null = null;
       try {
         key = await readFile(source);
-        await mkdir(dir(runId), { mode: 0o700 });
-        await chown(dir(runId), 1000, 1000);
-        await writeFile(`${dir(runId)}/model-key`, key, { mode: 0o400, flag: "wx" });
-        await chown(`${dir(runId)}/model-key`, 1000, 1000);
+        await mkdir(dir(runId), { mode: 0o711 });
+        await chmod(dir(runId), 0o711); // the mode is exact whatever the umask
+        const fh = await open(`${dir(runId)}/model-key`, "wx", 0o400);
+        try {
+          await fh.writeFile(key);
+          await fh.chown(1000, 1000);
+        } finally {
+          await fh.close();
+        }
       } catch (e) {
         // A copy that fails half-way removes what it wrote (pre-review c1); the launcher's cleanup removes it again.
         await rm(dir(runId), { recursive: true, force: true }).catch(() => undefined);

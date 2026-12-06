@@ -167,7 +167,7 @@ export interface SandboxPlan {
   preflight: { container: "proxy" | "sandbox"; argv: string[] }[];
   /** In order: the run's internal network, the proxy (create, attach to the egress bridge, start), the sandbox (create). */
   steps: string[][];
-  /** Always run, in order, after the run ends for any reason. Each step tolerates a missing object (`rm -f`, `network rm -f`); part c also ignores a non-zero exit of a cleanup step. */
+  /** Always run, in order, after the run ends for any reason. Each step tolerates a missing object (`rm -f`, `network rm -f`); part c treats any other non-zero exit, a timeout or a throw as an unconfirmed removal (the run keeps its slot, design note "An end is confirmed, not assumed"). */
   cleanup: string[][];
 }
 
