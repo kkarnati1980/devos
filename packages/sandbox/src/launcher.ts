@@ -518,7 +518,7 @@ export class Launcher {
     return run.start(req as StartRequest, this.#cat);
   }
 
-  /** One JSON request per connection, newline-terminated, at most 4 KiB, idle-timed; one answer, then close. */
+  /** One JSON request per connection, newline-terminated, at most 4 KiB with its newline, idle-timed; one answer, then close. */
   server(): net.Server {
     // Codex PR376-r1: half-open allowed, so a client that sends its request and then ends its side still gets the answer.
     return net.createServer({ allowHalfOpen: true }, (sock) => {
@@ -547,11 +547,13 @@ export class Launcher {
         buf = Buffer.concat([buf, d]);
         const nl = buf.indexOf(0x0a);
         if (nl === -1) {
-          if (buf.length > MAX_REQUEST) { done = true; reply({ ok: false, error: "bad_request" }); }
+          // A request with its newline fits in MAX_REQUEST bytes, so MAX_REQUEST bytes with no newline yet can never fit.
+          if (buf.length >= MAX_REQUEST) { done = true; reply({ ok: false, error: "bad_request" }); }
           return;
         }
         done = true;
-        if (nl > MAX_REQUEST) return reply({ ok: false, error: "bad_request" });
+        // Codex PR386-r2: the cap counts the whole request on the wire, the newline included (`nl` is the count before it).
+        if (nl + 1 > MAX_REQUEST) return reply({ ok: false, error: "bad_request" });
         let v: unknown;
         try { v = JSON.parse(buf.subarray(0, nl).toString("utf8")); } catch { return reply({ ok: false, error: "bad_request" }); }
         buf = Buffer.alloc(0);

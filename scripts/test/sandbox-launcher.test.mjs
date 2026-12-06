@@ -1013,9 +1013,12 @@ test("AT8 (c1-a-iii): over the socket, bad JSON, an oversized line and a byte-co
   assert.equal(await ask('{"op":"list"}\n'), '{"ok":true,"runs":[]}\n');
   // The 4 KiB cap counts bytes: 1500 three-byte characters (4500 bytes, no newline yet) are refused at once.
   assert.equal(await ask("\u20ac".repeat(1500)), '{"ok":false,"error":"bad_request"}\n');
-  // Pre-review c1-a-iii (low): a whole line arriving with its newline in one write is held to the same cap. A 4096-byte
-  // request (padded with JSON whitespace) is parsed; one byte more is refused.
-  const line = (n) => `{"op":"list"}${" ".repeat(n - 13)}\n`;
+  // Pre-review c1-a-iii (low): a whole line arriving with its newline in one write is held to the same cap. Codex
+  // PR386-r2: `line(n)` is n bytes on the wire, the newline included. A 4096-byte request (padded with JSON whitespace)
+  // is parsed; one byte more is refused; and 4096 bytes with no newline yet are refused at once, since they cannot fit.
+  const line = (n) => `{"op":"list"}${" ".repeat(n - 14)}\n`;
+  assert.equal(Buffer.byteLength(line(4096)), 4096);
+  assert.equal(await ask(`{${" ".repeat(4095)}`), '{"ok":false,"error":"bad_request"}\n');
   assert.equal(await ask(line(4096)), '{"ok":true,"runs":[]}\n');
   assert.equal(await ask(line(4097)), '{"ok":false,"error":"bad_request"}\n');
   // Codex PR386-r1 (medium): a whole, in-limit JSON request that the schema refuses gets the same fixed answer over the
