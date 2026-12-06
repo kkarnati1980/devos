@@ -297,7 +297,8 @@ class Attempt {
         if (s === "resolving") this.refuse(502, "Bad Gateway", "lookup-failed");
         return;
       case "connect-timeout":
-        // Pre-review b1b (low): a deadline reached while resolving is logged as a lookup timeout.
+        // The one deadline of `start()`: the dial has no timer of its own. Reached while resolving, it is logged as a
+        // lookup timeout (pre-review b1b, low); while dialling, as a connect timeout.
         if (s === "resolving") this.refuse(502, "Bad Gateway", "lookup-timeout");
         else if (s === "dialling") this.refuse(502, "Bad Gateway", "connect-timeout");
         return;

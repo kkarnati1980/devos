@@ -829,3 +829,39 @@ test("AT5 (Codex PR364-r2): a client that closes while draining still delivers i
     srv.close();
   }
 });
+
+test("AT7 (Codex PR364-r2): the lookup and the dial share one deadline, and a late lookup answer dials nothing", async () => {
+  // A 300 ms lookup and a dial that never connects, with a 400 ms deadline: cut near 400 ms, not 300 + 400.
+  const p1 = proxy({ connectTimeoutMs: 400, idleTimeoutMs: 400 });
+  let dials1 = 0;
+  p1.opts.lookup = () => new Promise((r) => setTimeout(() => r([PUBLIC]), 300));
+  p1.opts.dial = () => { dials1 += 1; return new net.Socket(); };
+  const s1 = connectServer(p1.opts);
+  const port1 = await listen(s1);
+  // A lookup answering at 400 ms with a 200 ms deadline.
+  const p2 = proxy({ connectTimeoutMs: 200, idleTimeoutMs: 200 });
+  let dials2 = 0;
+  p2.opts.lookup = () => new Promise((r) => setTimeout(() => r([PUBLIC]), 400));
+  p2.opts.dial = () => { dials2 += 1; return new net.Socket(); };
+  const s2 = connectServer(p2.opts);
+  const port2 = await listen(s2);
+  try {
+    const t = Date.now();
+    const r1 = await connect(port1, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    const took = Date.now() - t;
+    assert.equal(r1.status, 502);
+    assert.ok(took < 650, `one shared deadline (${took} ms)`);
+    assert.equal(dials1, 1);
+    assert.deepEqual(p1.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
+    r1.socket.destroy();
+    const r2 = await connect(port2, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(r2.status, 502);
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(dials2, 0, "a lookup answer after the deadline starts no dial");
+    assert.deepEqual(p2.logs.map((l) => `${l.decision} ${l.reason}`), ["deny lookup-timeout"]);
+    r2.socket.destroy();
+  } finally {
+    s1.close();
+    s2.close();
+  }
+});
