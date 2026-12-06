@@ -1,6 +1,11 @@
 // M3.1-c1 (DEVOS-290, docs/modules/M3.1.md "Part c split"): the launcher core with a fake `docker` (AT8, AT10).
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { once } from "node:events";
+import { rmSync } from "node:fs";
 import { Launcher } from "../../packages/sandbox/dist/index.js";
 import { sandboxPlan } from "../../packages/sandbox/dist/plan.js";
 
@@ -53,6 +58,21 @@ function launcher(fd, extra = {}) {
 /** Cleanup's label checks (design note "A step's end is the daemon's, not the CLI's"): `ps` and `network ls` for the run's label. */
 const labelChecksOf = (calls, n) => calls.filter((a) => (a[0] === "ps" || (a[0] === "network" && a[1] === "ls")) && a.at(-1) === `label=io.devos.sandbox.run=${run(n)}`);
 const cleanupOf = (calls, n) => calls.filter((a) => (a[0] === "rm" || (a[0] === "network" && a[1] === "rm")) && a.at(-1).includes(run(n)));
+/**
+ * One request over the launcher's socket. The client is tracked for the case's t.after, and the answer is awaited with a
+ * 5 s bound, so a launcher that never answers fails the case instead of holding the worker (pre-review c1-a, medium).
+ */
+const askOn = (sockPath, clients, send) => new Promise((resolve, reject) => {
+  const c = net.connect(sockPath);
+  clients.push(c);
+  let out = "";
+  c.setEncoding("utf8");
+  const timer = setTimeout(() => { c.destroy(); reject(new Error(`no answer within 5s: ${JSON.stringify(out)}`)); }, 5_000);
+  c.on("data", (d) => { out += d; });
+  c.on("close", () => { clearTimeout(timer); resolve(out); });
+  c.on("error", () => { clearTimeout(timer); resolve(out); });
+  send(c);
+});
 const until = async (f) => { for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(f()); };
 
 test("AT8: only schema-valid requests are accepted, and a refused one runs nothing", { timeout: 20_000 }, async () => {
@@ -709,6 +729,14 @@ test("AT8 (pre-review PR383-r2, low): a non-finite or non-positive rmTimeoutMs f
   }
 });
 
+test("AT8 (DEVOS-290 checklist, pre-review PR385-r2): a non-finite or non-positive callTimeoutMs falls back to the default", { timeout: 20_000 }, async () => {
+  for (const callTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1]) {
+    const { l } = launcher(fakeDocker(), { callTimeoutMs });
+    assert.equal(l.callMs, 30_000, String(callTimeoutMs));
+  }
+  assert.equal(launcher(fakeDocker(), { callTimeoutMs: 250 }).l.callMs, 250);
+});
+
 test("AT8 (design note \"A call is judged where it is made\", Codex PR383-r1): a malformed listing fails only itself, so the other kind is still removed", { timeout: 20_000 }, async () => {
   const ID = "b".repeat(64);
   for (const bad of [{ code: 0, stdout: 42, timeout: false }, null, "oops", { code: 0, timeout: false }]) {
@@ -962,4 +990,115 @@ test("AT8 (design note \"An unknown end is held, not guessed\", pre-review v4): 
   await until(() => l.runs.get(run(8)).state !== "cleaning");
   assert.equal(l.runs.get(run(8)).state, "ended");
   assert.equal(l.held, 0);
+});
+
+test("AT8 (c1-a-iii): over the socket, bad JSON, an oversized line and a byte-counted cap are refused, and a valid request is answered", { timeout: 20_000 }, async (t) => {
+  const fd = fakeDocker();
+  const { l } = launcher(fd);
+  // Over the socket: bad JSON, an oversized line, and a valid list.
+  const sockPath = path.join(os.tmpdir(), `sbd-${process.pid}.sock`);
+  rmSync(sockPath, { force: true });
+  const srv = l.server();
+  // Design note "A test's child is the test's to end" (pre-review c1-a, medium): the server and every client are ended by
+  // t.after, registered as they start, and every answer is awaited with a bound.
+  const clients = [];
+  t.after(() => { for (const c of clients) c.destroy(); srv.close(); rmSync(sockPath, { force: true }); });
+  srv.listen(sockPath);
+  await once(srv, "listening");
+  const ask = (text) => askOn(sockPath, clients, (c) => c.write(text));
+  assert.equal(await ask("{not json\n"), '{"ok":false,"error":"bad_request"}\n');
+  assert.equal(await ask("x".repeat(5000)), '{"ok":false,"error":"bad_request"}\n');
+  assert.equal(await ask('{"op":"list"}\n'), '{"ok":true,"runs":[]}\n');
+  // The 4 KiB cap counts bytes: 1500 three-byte characters (4500 bytes, no newline yet) are refused at once.
+  assert.equal(await ask("\u20ac".repeat(1500)), '{"ok":false,"error":"bad_request"}\n');
+  assert.equal(fd.calls.length, 0);
+});
+
+test("AT8: a client that ends its side after its request still gets the answer", { timeout: 20_000 }, async (t) => {
+  // Each step answers 20 ms later, so the client's FIN arrives while the start is still being worked on.
+  const fd = fakeDocker((argv) => (argv[0] === "wait" ? null : new Promise((r) => setTimeout(() => r(argv[0] === "image" ? { code: 0, stdout: JSON.stringify({ Env: [] }), timeout: false } : { code: 0, stdout: "", timeout: false }), 20))));
+  const { l } = launcher(fd);
+  const srv = l.server();
+  const sockPath = path.join(os.tmpdir(), `sbd-half-${process.pid}.sock`);
+  rmSync(sockPath, { force: true });
+  const clients = [];
+  t.after(() => { for (const c of clients) c.destroy(); srv.close(); rmSync(sockPath, { force: true }); });
+  srv.listen(sockPath);
+  await once(srv, "listening");
+  const ask = (text) => askOn(sockPath, clients, (c) => c.end(text)); // the request, then the client's FIN
+  // A start answers only after its Docker steps, asynchronously; the answer still reaches the half-closed client.
+  const a = JSON.parse(await ask(`${JSON.stringify(start(6))}\n`));
+  assert.equal(a.ok, true, JSON.stringify(a));
+  assert.deepEqual(JSON.parse(await ask(`${JSON.stringify({ op: "cancel", runId: run(6) })}\n`)), { ok: true, runId: run(6) });
+  // A FIN before a whole request is refused.
+  assert.equal(await ask('{"op":"list"}'), '{"ok":false,"error":"bad_request"}\n');
+  // Codex PR380-r1: one request per connection. A peer that keeps writing after its answer (without ending its side) is
+  // cut at its next bytes, not held until it goes idle.
+  // Half-open on the client too, so it does not end its side when the answer's FIN arrives.
+  const chatty = net.connect({ path: sockPath, allowHalfOpen: true });
+  const closed = new Promise((r) => chatty.once("close", () => r("closed")));
+  clients.push(chatty);
+  chatty.on("error", () => {});
+  let got = "";
+  chatty.setEncoding("utf8");
+  chatty.on("data", (d) => { got += d; });
+  chatty.write('{"op":"list"}\n');
+  for (let i = 0; i < 200 && !got.endsWith("\n"); i++) await new Promise((r) => setTimeout(r, 5));
+  assert.match(got, /^\{"ok":true/);
+  const writer = setInterval(() => { if (!chatty.destroyed) chatty.write(" "); }, 20);
+  t.after(() => clearInterval(writer));
+  const outcome = await Promise.race([closed, new Promise((r) => setTimeout(() => r("open"), 2_000))]);
+  clearInterval(writer);
+  assert.equal(outcome, "closed", "bytes after the answer close the connection well before the 5 s idle limit");
+});
+
+test("AT8 (pre-review r3): after its answer, a client that never ends its side is closed at the idle limit", { timeout: 10_000 }, async (t) => {
+  const { l } = launcher(fakeDocker(), { requestIdleMs: 200 });
+  const srv = l.server();
+  const sockPath = path.join(os.tmpdir(), `sbd-idle-${process.pid}.sock`);
+  rmSync(sockPath, { force: true });
+  // Codex PR380-r3: teardown is registered before `listen`, so a server that binds but never reports ready is still ended.
+  const clients = [];
+  t.after(() => { for (const x of clients) x.destroy(); srv.close(); rmSync(sockPath, { force: true }); });
+  srv.listen(sockPath);
+  await once(srv, "listening");
+  // allowHalfOpen: the client keeps its side open after the server's FIN, as a client that never ends would.
+  const c = net.connect({ path: sockPath, allowHalfOpen: true });
+  clients.push(c);
+  let out = "";
+  c.setEncoding("utf8");
+  c.on("data", (d) => { out += d; });
+  c.on("error", () => {});
+  c.write(`${JSON.stringify({ op: "list" })}\n`); // the request, and no FIN
+  // The client stays half-open, so its own `close` never comes; the server's connection count shows the server's side.
+  const count = () => new Promise((r) => srv.getConnections((_e, n) => r(n)));
+  for (let i = 0; i < 300 && out === ""; i++) await new Promise((r) => setTimeout(r, 10));
+  let n = await count();
+  for (let i = 0; i < 300 && n > 0; i++) { await new Promise((r) => setTimeout(r, 10)); n = await count(); }
+  assert.equal(n, 0, "the server closes the half-open connection after the idle limit");
+  assert.equal(out, '{"ok":true,"runs":[]}\n');
+});
+
+test("AT8 (c1-a-iii): a non-finite or non-positive requestIdleMs falls back to the 5 s default, so a silent client is still closed", { timeout: 20_000 }, async (t) => {
+  for (const requestIdleMs of [Number.NaN, 0]) {
+    const { l } = launcher(fakeDocker(), { requestIdleMs });
+    const srv = l.server();
+    const sockPath = path.join(os.tmpdir(), `sbd-idle0-${process.pid}.sock`);
+    rmSync(sockPath, { force: true });
+    const clients = [];
+    t.after(() => { for (const x of clients) x.destroy(); srv.close(); rmSync(sockPath, { force: true }); });
+    srv.listen(sockPath);
+    await once(srv, "listening");
+    const c = net.connect(sockPath);
+    clients.push(c);
+    c.on("error", () => {});
+    const t0 = Date.now();
+    await new Promise((r) => { const h = setTimeout(r, 8_000); c.once("close", () => { clearTimeout(h); r(); }); });
+    const closed = c.destroyed;
+    const took = Date.now() - t0;
+    c.destroy();
+    srv.close();
+    assert.ok(closed && took < 7_500, `${requestIdleMs}: closed at the default idle limit (${took} ms)`);
+    rmSync(sockPath, { force: true });
+  }
 });
