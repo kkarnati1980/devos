@@ -272,10 +272,20 @@ class Run {
         if (!(await this.#confirmGone())) confirmed = false;
       }
       if (this.#keyStarted) {
-        const remove = (): Promise<boolean> => Promise.resolve().then(() => this.l.keys.remove(this.runId)).then(() => true, () => false);
+        // The removal is bounded like the copy (pre-review r3, low), so a hung filesystem cannot hold cleanup or a cancel.
+        const remove = (): Promise<boolean> =>
+          this.l.bounded(Promise.resolve().then(() => this.l.keys.remove(this.runId))).then((v) => v !== "timeout", () => false);
         if (!(await remove())) confirmed = false;
-        // A copy that outlived its timeout is removed again when it settles, so a late write never stays behind.
-        if (this.#keyPut !== null && !this.#keySettled) void this.#keyPut.then(remove, remove);
+        // A copy that outlived its timeout is removed again when it settles, so a late write never stays behind; a failed
+        // late removal is logged (`key-remove-failed`) for the c2 sweep, since the run's end was already confirmed.
+        if (this.#keyPut !== null && !this.#keySettled) {
+          const late = (): void => {
+            void remove().then((ok) => {
+              if (!ok) try { this.l.log({ runId: this.runId, event: "key-remove-failed", reason: this.reason ?? "unknown" }); } catch { /* best effort */ }
+            });
+          };
+          this.#keyPut.then(late, late);
+        }
       }
     } catch {
       confirmed = false;
@@ -373,6 +383,9 @@ export class Launcher {
       sock.setTimeout(this.#idleMs, () => sock.destroy());
       const reply = (a: Answer): void => {
         if (sock.destroyed) return;
+        // The idle timer runs again once the answer is sent (pre-review r3, low): with half-open allowed, a client that
+        // never ends its side would otherwise hold the socket for good.
+        sock.setTimeout(this.#idleMs, () => sock.destroy());
         sock.end(`${JSON.stringify(a)}\n`);
       };
       sock.on("error", () => sock.destroy());

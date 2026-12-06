@@ -549,3 +549,40 @@ test("AT8 (decision 5, Codex PR376-r2): the key source must be a regular file of
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("AT8 (pre-review r3): after its answer, a client that never ends its side is closed at the idle limit", { timeout: 10_000 }, async (t) => {
+  const { l } = launcher(fakeDocker(), { requestIdleMs: 200 });
+  const srv = l.server();
+  const sockPath = path.join(os.tmpdir(), `sbd-idle-${process.pid}.sock`);
+  rmSync(sockPath, { force: true });
+  srv.listen(sockPath);
+  await once(srv, "listening");
+  // allowHalfOpen: the client keeps its side open after the server's FIN, as a client that never ends would.
+  const c = net.connect({ path: sockPath, allowHalfOpen: true });
+  t.after(() => { c.destroy(); srv.close(); rmSync(sockPath, { force: true }); });
+  let out = "";
+  c.setEncoding("utf8");
+  c.on("data", (d) => { out += d; });
+  c.on("error", () => {});
+  c.write(`${JSON.stringify({ op: "list" })}\n`); // the request, and no FIN
+  // The client stays half-open, so its own `close` never comes; the server's connection count shows the server's side.
+  const count = () => new Promise((r) => srv.getConnections((_e, n) => r(n)));
+  for (let i = 0; i < 300 && out === ""; i++) await new Promise((r) => setTimeout(r, 10));
+  let n = await count();
+  for (let i = 0; i < 300 && n > 0; i++) { await new Promise((r) => setTimeout(r, 10)); n = await count(); }
+  assert.equal(n, 0, "the server closes the half-open connection after the idle limit");
+  assert.equal(out, '{"ok":true,"runs":[]}\n');
+});
+
+test("AT8 (pre-review r3): a late key copy whose second removal fails is logged as key-remove-failed", async () => {
+  let finish;
+  let n = 0;
+  const logs = [];
+  const l = new Launcher({ catalogue: CAT, docker: fakeDocker().docker, log: (e) => logs.push(e), callTimeoutMs: 100, settleMs: 10,
+    keys: { put: () => new Promise((r) => { finish = r; }), async remove() { n += 1; if (n === 2) throw new Error("rm"); } } });
+  assert.equal((await l.handle(start(8))).ok, false);
+  await until(() => l.runs.get(run(8)).state === "ended");
+  finish();
+  await until(() => logs.some((e) => e.event === "key-remove-failed"));
+  assert.deepEqual(logs.map((e) => [e.event, e.reason]), [["ended", "timeout"], ["key-remove-failed", "timeout"]]);
+});
