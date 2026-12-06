@@ -246,7 +246,7 @@ class Attempt {
       if (e.t === "client-close" && this.refuseTimer !== null) clearTimeout(this.refuseTimer);
       return;
     }
-    // A client that goes away ends the attempt in every state, except that while draining a clean close is the goal.
+    // A client that goes away ends the attempt in every state; while draining, its close is the normal end.
     if (e.t === "client-close" || e.t === "client-error") { this.finish(); return; }
     switch (e.t) {
       case "lookup-ok": {
@@ -289,11 +289,11 @@ class Attempt {
         this.connectTimer = null;
         this.state = "awaiting-hello";
         const up = this.upstream as net.Socket;
-        // Idle timeout on both sides from here; Node resets a socket's timer on every read and every completed write,
+        // Idle timeout on both sides from here; Node resets a socket's timer on every read and every write dispatch,
         // so it measures inactivity, also while draining.
         for (const sock of [this.client, up]) sock.setTimeout(this.o.idleMs, () => this.on({ t: "idle" }));
         this.client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-        if (this.first.length > 0) this.check();
+        this.held(); // bytes sent before the 200 (the server's `head` included) are checked and bounded like later ones
         return;
       }
       case "client-data":
@@ -302,8 +302,7 @@ class Attempt {
         // ClientHello is refused by its declared length long before that, so this bound only stops a client that
         // sends early, before the 200.
         this.first = Buffer.concat([this.first, e.d]);
-        if (s === "awaiting-hello") this.check(); // a complete first record decides, early data after it included
-        if (this.state !== "relaying" && this.first.length > 5 + CLIENT_HELLO_MAX_RECORD) { this.decide("deny", "sni"); this.finish(); }
+        this.held();
         return;
       case "client-end":
         if (s === "relaying") { // pass the half-close on, after what the client sent has been written
@@ -326,6 +325,8 @@ class Attempt {
         if (s === "awaiting-hello") this.finish();
         return;
       case "up-close":
+        // Pre-review b1b (nit): an upstream that closes without an error before connecting is a failed connect too.
+        if (s === "dialling") { this.refuse(502, "Bad Gateway", "connect-failed"); return; }
         if (s === "draining") { this.toUp?.stop(); return; } // the client's own close (or the backstop) ends the attempt
         if (s === "relaying" && !e.hadError) return; // the end event has moved the attempt on
         this.finish();
@@ -343,6 +344,18 @@ class Attempt {
       case "drain-backstop":
         this.finish();
         return;
+    }
+  }
+
+  /**
+   * The bytes held before relaying: once the 200 is sent, a complete first record decides (early data after it
+   * included); in any state, more than one whole record plus its header is `deny sni`.
+   */
+  private held(): void {
+    if (this.state === "awaiting-hello" && this.first.length > 0) this.check();
+    if (this.state !== "relaying" && this.state !== "done" && this.first.length > 5 + CLIENT_HELLO_MAX_RECORD) {
+      this.decide("deny", "sni");
+      this.finish();
     }
   }
 

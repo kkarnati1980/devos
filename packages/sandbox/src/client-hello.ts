@@ -113,6 +113,9 @@ export function clientHelloName(b: Buffer): ClientHelloResult {
   const recLen = b.readUInt16BE(3);
   if (recLen < 4 || recLen > CLIENT_HELLO_MAX_RECORD) return null;
   if (b.length >= 6 && b[5] !== HANDSHAKE_CLIENT_HELLO) return null;
+  // Codex PR363-r2 (low): the handshake header's length must fill the record exactly, so a contradiction is refused as
+  // soon as the 4-byte header is in, not after the whole record has arrived.
+  if (b.length >= 9 && b.readUIntBE(6, 3) !== recLen - 4) return null;
   if (b.length < 5 + recLen) return "more";
   const r = new Reader(b.subarray(5, 5 + recLen));
   if (r.u8() !== HANDSHAKE_CLIENT_HELLO) return null;

@@ -41,8 +41,15 @@ test("AT5 (b1a): a well-formed ClientHello yields its server_name, and only afte
   for (const v of [0x0301, 0x0302, 0x0303, 0x0304]) assert.deepEqual(clientHelloName(hello({ recVersion: v })), { name: "a.example" }, `record ${v}`);
   assert.deepEqual(clientHelloName(hello({ sid: none })), { name: "a.example" }, "an empty session id");
   // Codex PR363-r1 (low): a TLS 1.2 ClientHello (no supported_versions offering TLS 1.3) may offer other methods too.
+  // Codex PR363-r2 (low): TLS 1.2 cipher suites too (0xc02f, 0x009c), so the fixture could really negotiate TLS 1.2.
   const tls12 = [[0x000a, Buffer.from([0, 2, 0, 0x1d])]];
-  assert.deepEqual(clientHelloName(hello({ exts: tls12, comp: Buffer.from([1, 0]) })), { name: "a.example" }, "null among other methods (TLS 1.2)");
+  const suites12 = Buffer.from([0xc0, 0x2f, 0x00, 0x9c]);
+  assert.deepEqual(clientHelloName(hello({ exts: tls12, suites: suites12, comp: Buffer.from([1, 0]) })), { name: "a.example" }, "null among other methods (TLS 1.2)");
+  // Codex PR363-r2 (low): a handshake length that contradicts the record length is refused once its 4-byte header is in.
+  for (const d of [-1, 1]) {
+    const bad = hello({ hsLenDelta: d });
+    assert.equal(clientHelloName(bad.subarray(0, 9)), null, `handshake length ${d > 0 ? "over" : "under"} the record, header only`);
+  }
   // Codex PR363-r1: a complete ClientHello naming the host "more" is a name, never the incomplete-record answer.
   assert.deepEqual(clientHelloName(hello({ sni: "more" })), { name: "more" }, "a host named more");
   assert.deepEqual(clientHelloName(hello({ exts: [[0x0017, none], [0x000a, Buffer.from([0, 2, 0, 0x1d])]] })), { name: "a.example" }, "an extension with empty data (extended_master_secret)");

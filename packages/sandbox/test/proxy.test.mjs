@@ -453,11 +453,13 @@ test("AT5 (pre-review b1b): a server that answers and ends while the client is s
         read() {},
         write(_c, _e, cb) { if (!fake.answered) { fake.answered = true; fake.push(Buffer.alloc(SIZE, 3)); fake.push(null); setTimeout(cb, 50); } else cb(); },
       });
-      fake.on("error", () => {});
+      // Pre-review b1b (low): record the fake's error, so the case proves the upload's write really failed.
+      fake.on("error", (err) => { writeErrors.push(err.code ?? err.message); });
       fake.setTimeout = () => fake;
       setImmediate(() => fake.emit("connect"));
       return fake;
     };
+    const writeErrors = [];
     const srv2 = connectServer(p2.opts);
     const t2 = await connect(await listen(srv2), "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
     t2.socket.on("error", () => {});
@@ -470,11 +472,92 @@ test("AT5 (pre-review b1b): a server that answers and ends while the client is s
     t2.socket.resume();
     await ended2;
     assert.equal(got2, SIZE, "every response byte reaches the client after the upload's write fails");
+    assert.ok(writeErrors.length > 0, "the upstream write failed during the upload");
     assert.deepEqual(p2.logs.map((l) => `${l.decision} ${l.reason}`), ["allow listed"]);
     t2.socket.destroy();
     srv2.close();
   } finally {
     srv.close();
     up.close();
+  }
+});
+
+test("AT7 (pre-review b1b): a tunnel whose upstream stalls after a valid ClientHello is cut at the idle limit, not before", async () => {
+  const IDLE = 400;
+  const silent = net.createServer((c) => { silent.count += 1; c.on("error", () => {}); c.on("data", () => {}); });
+  silent.count = 0;
+  const silentPort = await listen(silent);
+  const p = proxy({ idleTimeoutMs: IDLE, upstreamPort: silentPort });
+  const srv = connectServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const t = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(t.status, 200);
+    t.socket.on("error", () => {});
+    t.socket.write(hello("listed.example"));
+    const sent = Date.now();
+    await once(t.socket, "close");
+    const took = Date.now() - sent;
+    assert.ok(took >= IDLE - 50, `cut at or after the idle limit (${took} ms)`);
+    assert.ok(took < IDLE + 2000, `cut soon after the idle limit (${took} ms)`);
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["allow listed"], "relaying had started");
+    assert.equal(silent.count, 1, "no retry after an idle timeout");
+  } finally {
+    srv.close();
+    silent.close();
+  }
+});
+
+test("AT5 (pre-review b1b): a client half-close while relaying reaches the upstream after every byte", async () => {
+  const UPLOAD = 3 * 1024 * 1024;
+  let resolveUp;
+  const upDone = new Promise((r) => { resolveUp = r; });
+  const up = net.createServer({ allowHalfOpen: true }, (c) => {
+    let n = 0;
+    c.on("error", () => {});
+    c.on("data", (d) => { n += d.length; });
+    c.on("end", () => { resolveUp(n); c.end("bye"); });
+  });
+  const upPort = await listen(up);
+  const p = proxy({ dial: () => defaultDial("127.0.0.1", upPort) });
+  const srv = connectServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const t = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(t.status, 200);
+    t.socket.on("error", () => {});
+    const first = hello("listed.example");
+    let reply = "";
+    t.socket.on("data", (d) => { reply += d.toString("latin1"); });
+    const ended = new Promise((r) => { t.socket.once("end", r); setTimeout(r, 10_000).unref(); });
+    t.socket.end(Buffer.concat([first, Buffer.alloc(UPLOAD, 7)]));
+    const timeout = new Promise((r) => setTimeout(() => r(-1), 10_000).unref());
+    assert.equal(await Promise.race([upDone, timeout]), first.length + UPLOAD, "the upstream gets every byte, then its EOF");
+    await ended;
+    assert.equal(reply, "bye", "the upstream's answer after the half-close still reaches the client");
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["allow listed"]);
+    t.socket.destroy();
+  } finally {
+    srv.close();
+    up.close();
+  }
+});
+
+test("AT5 (pre-review b1b): an upstream that closes without an error before connecting is logged as connect-failed", async () => {
+  const p = proxy();
+  p.opts.dial = () => {
+    const fake = new Duplex({ read() {}, write(_c, _e, cb) { cb(); } });
+    fake.setTimeout = () => fake;
+    setImmediate(() => fake.destroy());
+    return fake;
+  };
+  const srv = connectServer(p.opts);
+  try {
+    const r = await connect(await listen(srv), "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(r.status, 502);
+    r.socket.destroy();
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-failed"]);
+  } finally {
+    srv.close();
   }
 });
