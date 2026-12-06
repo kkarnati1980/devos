@@ -137,6 +137,7 @@ export class KeyScan {
   // its backing memory with other small Buffers, including those this scan returns, whose `.buffer` would expose it.
   readonly #key: Buffer;
   #tail: Buffer = Buffer.alloc(0);
+  #stopped = false; // once a match is found the scan stays stopped: nothing at or after it is ever emitted
   constructor(key: string) {
     if (!isModelKey(key)) throw new Error("KeyScan needs a key of letters, digits, - and _");
     const k = Buffer.allocUnsafeSlow(key.length);
@@ -144,6 +145,7 @@ export class KeyScan {
     this.#key = k;
   }
   push(d: Buffer): Buffer | null {
+    if (this.#stopped) return null;
     // Design note "The scan hands back only memory it wrote" (Codex PR368-r1): every Buffer the scan returns is a fresh,
     // exact, unpooled allocation holding only released bytes. It is never a view of the caller's chunk (whose backing
     // memory may hold an unchecked key outside the view) nor of the working copy (which also holds the held-back tail).
@@ -154,6 +156,7 @@ export class KeyScan {
     if (w.indexOf(this.#key) !== -1) {
       w.fill(0);
       this.#tail = Buffer.alloc(0);
+      this.#stopped = true;
       return null;
     }
     const keep = Math.min(w.length, Math.max(0, this.#key.length - 1));
@@ -166,6 +169,7 @@ export class KeyScan {
     return out;
   }
   end(): Buffer {
+    if (this.#stopped) return Buffer.alloc(0);
     const t = this.#tail;
     this.#tail = Buffer.alloc(0);
     return t;
