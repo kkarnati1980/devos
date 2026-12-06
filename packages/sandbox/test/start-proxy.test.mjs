@@ -76,9 +76,8 @@ test("AT6: the entry point pins the container's key file and ports", { timeout: 
   assert.doesNotMatch(src, /\b(const|let|var)\s+(KEY_FILE|MODEL_PORT|PROXY_PORT)\b/, "no local stand-in for the constants");
   const calls = src.match(/startProxy\(\{[^}]*\}\)/g) ?? [];
   assert.equal(calls.length, 1, "proxy-main.ts makes exactly one startProxy call");
-  for (const part of ["env: process.env", "keyFile: KEY_FILE", "proxyPort: PROXY_PORT", "modelPort: MODEL_PORT"]) {
-    assert.ok(calls[0].includes(part), `the call passes ${part}`);
-  }
+  // Codex PR374-r2: the call is pinned exactly (whitespace aside), so `MODEL_PORT + 1` or `KEY_FILE + ".wrong"` fails.
+  assert.equal(calls[0].replace(/\s+/g, " "), "startProxy({ env: process.env, keyFile: KEY_FILE, proxyPort: PROXY_PORT, modelPort: MODEL_PORT })");
   assert.doesNotMatch(calls[0], /lookup|dial|modelRequest|host:/, "no test-only option in the container's call");
   assert.match(src, /process\.exit\(1\)/, "a start failure exits 1");
 });
