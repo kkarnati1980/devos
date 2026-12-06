@@ -516,13 +516,38 @@ export function modelServer(options: ModelRouteOptions): http.Server {
       res.writeHead(status, { "content-type": "text/plain", connection: "close" });
       res.end();
       req.resume();
+      // Design note "Every refusal is timed by delivery" (Codex PR372-r1): a refusal holds no slot, but it can queue
+      // behind an answer the client has stopped reading, and `connection: close` only takes effect once it is written.
+      // So it is timed like every other delivery: no progress on the socket in one idle period destroys the socket.
+      // A refusal queued behind an earlier answer (pipelined) is timed from when Node binds it to the socket: until
+      // then the earlier answer is the one being delivered, and its own timers bound the wait.
+      if (res.socket === null) res.once("socket", () => timeRefusal(req, res));
+      else timeRefusal(req, res);
+    };
+    const timeRefusal = (req: http.IncomingMessage, res: http.ServerResponse): void => {
+      const sock = req.socket;
+      const progress = (): number => sock.bytesWritten - sock.writableLength;
+      let seen = progress();
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const check = (): void => {
+        const now = progress();
+        if (!Number.isFinite(now) || now === seen) { timer = null; res.destroy(); sock.destroy(); return; }
+        seen = now;
+        timer = setTimeout(check, c.idleMs);
+        timer.unref();
+      };
+      if (!sock.destroyed) {
+        timer = setTimeout(check, c.idleMs);
+        timer.unref();
+        sock.once("close", () => { if (timer !== null) clearTimeout(timer); timer = null; });
+      }
     };
     try {
       // Design note "A call is served only on a response bound to its socket" (Codex PR371-r3): Node queues a pipelined
       // request's response without a socket until every earlier response on the connection has finished, and defers
       // everything set on it (`setTimeout`, `destroy()`) until then. A call that held the slot on such a response would
       // be timed by nothing. So a request whose response has no socket is refused before it can take the slot: the
-      // refusal holds no slot and no timer, and is delivered (then the connection closed) after the earlier answer,
+      // refusal holds no slot, and is delivered (then the connection closed, or cut by its own delivery timer) after the earlier answer,
       // which keeps its own timers. The SDK clients never pipeline.
       if (res.socket === null) { deny(400, "pipelined"); return; }
       const url = req.url ?? "";

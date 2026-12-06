@@ -1087,9 +1087,31 @@ test("AT7 (Codex PR371-r2/r3, \"A call is served only on a response bound to its
     assert.equal(res.status, 200, "the slot was never taken by a pipelined request");
     await res.text();
     assert.equal(fake.seen.length, 1, "nothing pipelined reached the upstream");
+    // Codex PR372-r1, "Every refusal is timed by delivery": the queued refusals are cut at the idle limit.
+    for (let i = 0; i < 20 && !d.destroyed; i += 1) await new Promise((r) => setTimeout(r, 100));
+    assert.ok(d.destroyed, "the stalled client's socket is destroyed within a few idle periods");
   } finally {
     d.destroy();
     srv.close();
     fake.server.close();
+  }
+});
+
+test("AT7 (Codex PR372-r1, \"Every refusal is timed by delivery\"): a path refusal to a client that never reads is cut at the idle limit", { timeout: 10_000 }, async () => {
+  const p = proxy({ idleTimeoutMs: 300, modelRequest: () => { throw new Error("nothing is opened for a refused path"); } });
+  const srv = modelServer(p.opts);
+  await listen(srv);
+  const d = new Duplex({ read() {}, write() { /* never calls back */ } });
+  for (const m of ["setTimeout", "setNoDelay", "setKeepAlive", "ref", "unref"]) d[m] = () => d;
+  d.bytesWritten = 0;
+  try {
+    srv.emit("connection", d);
+    d.push(`GET /nope HTTP/1.1\r\nhost: x\r\n\r\n`);
+    for (let i = 0; i < 20 && !d.destroyed; i += 1) await new Promise((r) => setTimeout(r, 100));
+    assert.ok(d.destroyed, "the refused client's stalled socket is destroyed");
+    assert.ok(p.logs.some((l) => l.decision === "deny" && l.reason === "path"), JSON.stringify(p.logs));
+  } finally {
+    d.destroy();
+    srv.close();
   }
 });
