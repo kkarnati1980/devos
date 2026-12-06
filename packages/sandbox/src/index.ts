@@ -1,4 +1,4 @@
-// @devos/sandbox (M3.1, docs/modules/M3.1.md): parts a1 (request schema, catalogue, egress decision), a2 (the plan), b1a (the ClientHello parser), b1b (the CONNECT listener) and b2-i-a (the model route's checks).
+// @devos/sandbox (M3.1, docs/modules/M3.1.md): parts a1 (request schema, catalogue, egress decision), a2 (the plan), b1a (the ClientHello parser), b1b (the CONNECT listener) and b2 (the model route and its checks).
 export * from "./errors.js";
 export * from "./schema.js";
 export * from "./egress.js";
@@ -6,3 +6,4 @@ export * from "./plan.js";
 export * from "./client-hello.js";
 export * from "./proxy.js";
 export * from "./model-check.js";
+export * from "./model-route.js";
