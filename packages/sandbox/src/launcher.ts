@@ -1,4 +1,4 @@
-// M3.1-c1-a-i (docs/modules/M3.1.md, decisions 1, 4, 8 and 9; section "Part c split"): the run lifecycle. It answers
+// M3.1-c1-a (docs/modules/M3.1.md, decisions 1, 4, 8 and 9; section "Part c split"): the run lifecycle. It answers
 // the four requests (`handle`) and runs each start's `sandboxPlan` through an injected Docker driver; the unix socket
 // that carries the requests is c1-a-iii. The request and the catalogue are checked by the part-a functions, unchanged; the launcher adds only lifecycle.
 import { randomBytes } from "node:crypto";
@@ -31,6 +31,9 @@ export interface LauncherOptions {
   /** Overrides for tests; the defaults are the contract's. */
   callTimeoutMs?: number;
   rmTimeoutMs?: number;
+  /** Design note "A step's end is the daemon's, not the CLI's": the label checks after a timed-out step. */
+  settleChecks?: number;
+  settleMs?: number;
   clock?: LauncherClock;
   /** Ended runs kept for `status` and `list` (tests lower it). */
   maxEnded?: number;
@@ -41,6 +44,9 @@ export type Answer = Record<string, unknown> & { ok: boolean };
 
 const CALL_MS = 30_000;
 const RM_MS = 60_000;
+/** Label checks after a timed-out step, and the wait between them (10 s in all, inside the 60 s rm limit). */
+const SETTLE_CHECKS = 3;
+const SETTLE_MS = 5_000;
 /** Ended runs kept for `status` and `list`. */
 const MAX_ENDED = 256;
 
@@ -66,6 +72,9 @@ class Run {
   #keyStarted = false;
   /** The step in flight (a preflight or step call, or the key copy), never the sandbox's `docker wait`. */
   #step: Promise<unknown> | null = null;
+  /** A Docker step's end is unknown (a timeout, no exit code, a non-zero exit or a throw): the daemon may still finish
+   * what the CLI asked for, so cleanup re-checks by label. */
+  #unsure = false;
   /** The key copy itself, which may outlive its call limit; cleanup waits for it to settle before removing the key. */
   #keyPut: Promise<unknown> | null = null;
   constructor(readonly runId: string, private readonly l: Launcher) {}
@@ -86,10 +95,26 @@ class Run {
 
   #overdue(): boolean { return this.l.clock.now() >= this.#deadline; }
 
-  /** Runs one step as the run's step in flight, so cleanup can wait for it. */
-  async #run<T>(p: Promise<T>): Promise<T> {
+  /**
+   * Runs one step as the run's step in flight, so cleanup can wait for it.
+   * Design note "An unknown end is unsure" (Codex PR380-r1): only a Docker step that exited 0 is known to have ended at
+   * the daemon. A timeout, an exit with no code (the CLI killed or failed to spawn) or any non-zero exit (the CLI can lose
+   * the daemon after sending a create, pre-review) leaves the run unsure, so cleanup re-checks by label as after a timeout.
+   * The cost is the settle checks (about 10 s) after a failed step. `Launcher.call` turns a driver throw into
+   * `{code: null}`, so the catch below is a guard for a direct promise, not the path the "driver threw" case takes. The key copy is not a Docker step (`docker`
+   * false); design note "No key work outlives cleanup" covers it.
+   */
+  async #run<T>(p: Promise<T>, docker = true): Promise<T> {
     this.#step = p;
-    try { return await p; } finally { this.#step = null; }
+    try {
+      const v = await p;
+      const r = (typeof v === "object" && v !== null ? v : {}) as { timeout?: unknown; code?: unknown };
+      if (docker && (r.timeout === true || r.code !== 0)) this.#unsure = true;
+      return v;
+    } catch (e) {
+      if (docker) this.#unsure = true;
+      throw e;
+    } finally { this.#step = null; }
   }
 
   async #go(req: StartRequest, cat: Catalogue): Promise<void> {
@@ -127,7 +152,7 @@ class Run {
     const put = Promise.resolve().then(() => this.l.keys.put(this.runId));
     this.#keyPut = put;
     let keyed: "ok" | "timeout";
-    try { keyed = await this.#run(this.l.bounded(put.then(() => "ok" as const))); } catch { return this.end("key-failed"); }
+    try { keyed = await this.#run(this.l.bounded(put.then(() => "ok" as const)), false); } catch { return this.end("key-failed"); }
     if (keyed === "timeout") return this.end("timeout");
     for (const argv of [...plan.steps, ["start", plan.names.sandbox]]) {
       if (this.#ending) return;
@@ -151,6 +176,61 @@ class Run {
     if (this.#ending) return;
     if (w.timeout || this.#overdue()) return this.end("wall-clock");
     return this.end(w.code === 0 ? "exited" : "wait-failed");
+  }
+
+  /**
+   * Design note "A step's end is the daemon's, not the CLI's" (Codex PR376-r2): a killed CLI does not stop the daemon,
+   * which can still finish a `create` after the removals ran (they exit 0 for an object not there yet). So after the
+   * removals, the run's objects are listed by its label: anything found is removed by id and the list is checked again.
+   * After a timed-out step the check is repeated `settleChecks` times, `settleMs` apart, every round running even after
+   * a failed one. Any check that fails or still finds something leaves the run unconfirmed (`cleanup-failed`, slot held).
+   */
+  async #confirmGone(): Promise<boolean> {
+    const label = `label=io.devos.sandbox.run=${this.runId}`;
+    // Design note "Confirmation has one budget, not an early exit" (Codex PR380-r3): every settle round runs, since a
+    // late object can appear in any of them; what bounds a hung daemon is one budget (`rmMs`) for the whole label
+    // check, each call getting at most what is left of it. Once the budget is spent the run is unconfirmed.
+    const until = this.l.clock.now() + this.l.rmMs;
+    const left = (): number => until - this.l.clock.now();
+    const ok = async (argv: string[]): Promise<DockerResult | null> => {
+      const ms = left();
+      if (ms <= 0) return null;
+      const r = await Promise.resolve().then(() => this.l.docker(argv, Math.min(this.l.rmMs, Math.ceil(ms)))).catch(() => null);
+      return r === null || r.timeout || r.code !== 0 ? null : r;
+    };
+    const ids = async (argv: string[]): Promise<string[] | null> => {
+      const r = await ok(argv);
+      if (r === null) return null;
+      const out = r.stdout.split(/\s+/).filter((x) => x !== "");
+      return out.every((x) => /^[0-9a-f]{12,64}$/.test(x)) ? out : null;
+    };
+    // Design note "Each listing stands on its own" (Codex PR380-r2): containers and networks are listed, removed and
+    // re-checked separately, so a failed `ps` does not stop the removal of a network `network ls` found (and the other
+    // way round). Any listing or removal that fails, or a re-check that still finds something, leaves the run unconfirmed,
+    // but the remaining checks and removals still run. Containers go first: a network in use cannot be removed.
+    const kinds: Array<{ list: string[]; rm: string[] }> = [
+      { list: ["ps", "-a", "-q", "--no-trunc", "--filter", label], rm: ["rm", "-f"] },
+      { list: ["network", "ls", "-q", "--no-trunc", "--filter", label], rm: ["network", "rm", "-f"] },
+    ];
+    let confirmed = true;
+    const rounds = this.#unsure ? this.l.settleChecks : 1;
+    for (let i = 0; i < rounds; i++) {
+      // The wait between rounds is part of the one budget too (pre-review c1-a-ii, low): it is cut to what is left, and
+      // skipped once the budget is spent (every later call then counts as failed at once).
+      if (i > 0 && left() > 0) {
+        const wait = Math.min(this.l.settleMs, Math.ceil(left()));
+        await new Promise<void>((r) => { this.l.clock.setTimer(r, wait); });
+      }
+      for (const k of kinds) {
+        const found = await ids(k.list);
+        if (found === null) { confirmed = false; continue; }
+        if (found.length === 0) continue;
+        if ((await ok([...k.rm, ...found])) === null) confirmed = false;
+        const again = await ids(k.list);
+        if (again === null || again.length > 0) confirmed = false;
+      }
+    }
+    return confirmed;
   }
 
   end(reason: string): Promise<void> {
@@ -180,6 +260,7 @@ class Run {
           const r = await Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)).catch(() => null);
           if (r === null || r.timeout || r.code !== 0) confirmed = false;
         }
+        if (!(await this.#confirmGone())) confirmed = false;
       }
       if (this.#keyStarted && this.#keyPut !== null) {
         // Design note "No key work outlives cleanup" (Codex PR381-r3, replacing the late-copy rules of PR376-r3 and
@@ -216,6 +297,8 @@ export class Launcher {
   readonly log: (e: LauncherLog) => void;
   readonly rmMs: number;
   readonly clock: LauncherClock;
+  readonly settleChecks: number;
+  readonly settleMs: number;
   readonly #callMs: number;
   readonly #cat: Catalogue;
   #held = 0;
@@ -229,7 +312,14 @@ export class Launcher {
     this.#callMs = o.callTimeoutMs ?? CALL_MS;
     this.rmMs = o.rmTimeoutMs ?? RM_MS;
     this.clock = o.clock ?? realClock;
-    this.#maxEnded = Math.max(1, Math.floor(o.maxEnded ?? MAX_ENDED));
+    // Codex PR382-r1 (low): a non-finite override (NaN, Infinity) would turn pruning off, so only a finite integer ≥ 1 is taken.
+    const m = o.maxEnded ?? MAX_ENDED;
+    this.#maxEnded = Number.isFinite(m) ? Math.max(1, Math.floor(m)) : MAX_ENDED;
+    // Pre-review c1-a-ii (low): 0 or a non-finite count would skip the label check (fail open) or never end it.
+    const n = o.settleChecks ?? SETTLE_CHECKS;
+    this.settleChecks = Number.isFinite(n) ? Math.max(1, Math.floor(n)) : SETTLE_CHECKS;
+    const w = o.settleMs ?? SETTLE_MS;
+    this.settleMs = Number.isFinite(w) ? Math.max(0, w) : SETTLE_MS;
   }
   /** `p`, or "timeout" once the call limit passes (`p` itself is not stopped; a call's limit is real time, not the run's clock). */
   bounded<T>(p: Promise<T>, ms = this.#callMs): Promise<T | "timeout"> {
@@ -240,7 +330,7 @@ export class Launcher {
   }
   call(argv: string[], timeoutMs = this.#callMs): Promise<DockerResult> {
     // Design note "A driver is reached only through a promise" (Codex PR380-r2): the driver is invoked inside `then`, so
-    // a driver that throws synchronously gives the same `{code: null}` as one that rejects.
+    // a driver that throws synchronously gives the same `{code: null}` (and so the same unsure path) as one that rejects.
     return Promise.resolve()
       .then(() => this.docker(argv, timeoutMs))
       .catch(() => ({ code: null, stdout: "", timeout: false }));
