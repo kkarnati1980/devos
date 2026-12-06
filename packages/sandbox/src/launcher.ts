@@ -100,7 +100,8 @@ class Run {
   /** The step in flight (a preflight or step call, or the key copy), never the sandbox's `docker wait`. */
   #step: Promise<unknown> | null = null;
   /** A Docker step's end is unknown (a timeout, no exit code, a non-zero exit or a throw): the daemon may still finish
-   * what the CLI asked for, so cleanup re-checks by label. */
+   * what the CLI asked for, so cleanup re-checks by label. After the key copy starts, such a step is also indeterminate
+   * and holds the run's slot (below). */
   #unsure = false;
   /**
    * Design note "An unknown end is held, not guessed" (Codex PR384-r3, PR385-r1): a step that can create something (any
@@ -145,7 +146,8 @@ class Run {
    * Runs one step as the run's step in flight, so cleanup can wait for it.
    * Design note "An unknown end is unsure" (Codex PR380-r1): only a Docker step that exited 0 is known to have ended at
    * the daemon. A timeout, an exit with no code (the CLI killed or failed to spawn) or any non-zero exit (the CLI can lose
-   * the daemon after sending a create, pre-review) leaves the run unsure, so cleanup re-checks by label as after a timeout.
+   * the daemon after sending a create, pre-review) leaves the run unsure, so cleanup re-checks by label as after a timeout; after the key copy starts it is also indeterminate, so the run is held
+   * (design note "An unknown end is held, not guessed", Codex PR385-r1).
    * The cost is the settle checks (about 10 s) after a failed step. `Launcher.call` turns a driver throw into
    * `{code: null}`, so the catch below is a guard for a direct promise, not the path the "driver threw" case takes. The key copy is not a Docker step (`docker`
    * false); design note "No key work outlives cleanup" covers it.

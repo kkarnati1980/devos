@@ -104,12 +104,11 @@ test("AT8: a run's sandbox, proxy and network are removed once after exit, failu
     await until(() => l.runs.get(run(1)).state !== "cleaning");
     // Design note "An unknown end is held, not guessed" (Codex PR384-r3, PR385-r1): a step after the key copy that has no
     // proved success, a non-zero exit included, is never confirmed gone.
-    const held = true;
-    assert.equal(l.runs.get(run(1)).state, held ? "cleanup-failed" : "ended", what);
+    assert.equal(l.runs.get(run(1)).state, "cleanup-failed", what);
     assert.equal(cleanupOf(fd.calls, 1).length, 3, what);
     assert.ok(!fd.calls.some((c) => c[0] === "wait"), `${what}: nothing after the failed step`);
     assert.equal(fd.calls.filter((c) => c[0] === "network" && c[1] === "connect").length, 1, `${what}: the failed step is not retried`);
-    assert.equal(l.held, held ? 1 : 0, what);
+    assert.equal(l.held, 1, what);
   }
   // Cancel while running: cleanup once, even if cancel is repeated.
   {
