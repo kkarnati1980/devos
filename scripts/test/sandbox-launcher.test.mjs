@@ -485,7 +485,10 @@ test("AT8 (design note \"A step's end is the daemon's, not the CLI's\"): after a
     assert.equal((await l.handle(start(4))).ok, true);
     await l.handle({ op: "cancel", runId: run(4) });
     assert.equal(l.runs.get(run(4)).state, "ended");
-    assert.deepEqual(labelChecksOf(fd.calls, 4).map((c) => c.slice(0, 2)), [["ps", "-a"], ["network", "ls"]]);
+    // Codex PR383-r3: the whole listing is checked, flags included, so a listing without `--no-trunc` (which would give
+    // short ids the launcher refuses) fails here.
+    const label = `label=io.devos.sandbox.run=${run(4)}`;
+    assert.deepEqual(labelChecksOf(fd.calls, 4), [["ps", "-a", "-q", "--no-trunc", "--filter", label], ["network", "ls", "-q", "--no-trunc", "--filter", label]]);
   }
 });
 
@@ -763,5 +766,34 @@ test("AT8 (pre-review PR383-r3, low): a driver that never settles during cleanup
     assert.equal((await l.handle({ op: "cancel", runId: run(4) })).error, "cleanup-failed", String(hang));
     assert.ok(Date.now() - t0 < 5_000, `cancel answers within the bound (${Date.now() - t0} ms)`);
     assert.equal(l.held, 1);
+  }
+});
+
+test("AT8 (design note \"Every Docker result is judged by one rule\", Codex PR383-r3): a step result without timeout === false is an unknown end, so cleanup runs every settle round", { timeout: 20_000 }, async () => {
+  for (const shape of [{ code: 0, stdout: "" }, { code: 0, stdout: "", timeout: 0 }, { code: 0, stdout: 7, timeout: false }]) {
+    let created = false;
+    const ID = "e".repeat(64);
+    const gate = { open: null };
+    // The container shows up from the second `ps` on: a single label check (a known end) would miss it.
+    // The sandbox create answers with a malformed result while cancel is waiting on it; its container appears only later.
+    const fd = fakeDocker((a, ms) => {
+      if (a[0] === "create" && a.some((x) => String(x).endsWith("-run"))) return new Promise((r) => { gate.open = () => r(shape); });
+      if (a[0] === "ps") { const n = labelChecksOf(fd.calls, 5).filter((c) => c[0] === "ps").length; if (n === 2 && created === false) created = true; return { code: 0, stdout: created === true ? `${ID}\n` : "", timeout: false }; }
+      if (a[0] === "rm" && a[2] === ID) { created = "gone"; return { code: 0, stdout: "", timeout: false }; }
+      return null;
+    });
+    const { l } = launcher(fd);
+    const started = l.handle(start(5));
+    await until(() => gate.open !== null);
+    const cancelled = l.handle({ op: "cancel", runId: run(5) });
+    gate.open();
+    await started;
+    // The real clock's settle timers are unref'd, so the case polls (keeping the loop alive) before awaiting cancel.
+    await until(() => l.runs.get(run(5)).state !== "cleaning");
+    await cancelled;
+    assert.ok(labelChecksOf(fd.calls, 5).filter((c) => c[0] === "ps").length >= 3, `${JSON.stringify(shape)}: settle rounds run as after an unknown end`);
+    assert.ok(fd.calls.some((c) => c[0] === "rm" && c[2] === ID), `${JSON.stringify(shape)}: the late container is removed by id`);
+    assert.equal(l.runs.get(run(5)).state, "ended", JSON.stringify(shape));
+    assert.equal((await started).reason, "cancel");
   }
 });

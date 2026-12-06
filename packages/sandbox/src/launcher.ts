@@ -123,8 +123,9 @@ class Run {
     this.#step = p;
     try {
       const v = await p;
-      const r = (typeof v === "object" && v !== null ? v : {}) as { timeout?: unknown; code?: unknown };
-      if (docker && (r.timeout === true || r.code !== 0)) this.#unsure = true;
+      // Design note "Every Docker result is judged by one rule" (Codex PR383-r3): only a result `proved` accepts is a
+      // known end; anything else leaves the run unsure, so cleanup runs every settle round.
+      if (docker && proved(v) === null) this.#unsure = true;
       return v;
     } catch (e) {
       if (docker) this.#unsure = true;
@@ -367,8 +368,17 @@ export class Launcher {
   call(argv: string[], timeoutMs = this.#callMs): Promise<DockerResult> {
     // Design note "A driver is reached only through a promise" (Codex PR380-r2): the driver is invoked inside `then`, so
     // a driver that throws synchronously gives the same `{code: null}` (and so the same unsure path) as one that rejects.
+    // Design note "Every Docker result is judged by one rule" (Codex PR383-r3): a step's result is trusted only in the
+    // driver's exact shape. A timeout that is exactly `true` stays a timeout; any other result that `proved` does not
+    // accept (a missing or non-boolean `timeout`, a non-string `stdout`, a non-zero or missing code) becomes
+    // `{code: null}`, an unknown end, so the step fails and the run is unsure, exactly as cleanup would judge it.
     return Promise.resolve()
       .then(() => this.docker(argv, timeoutMs))
+      .then((r: unknown): DockerResult => {
+        if (proved(r) !== null) return r as DockerResult;
+        const t = typeof r === "object" && r !== null && (r as { timeout?: unknown }).timeout === true;
+        return { code: null, stdout: "", timeout: t };
+      })
       .catch(() => ({ code: null, stdout: "", timeout: false }));
   }
   /**
