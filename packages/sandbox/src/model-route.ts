@@ -10,7 +10,7 @@ import https from "node:https";
 import type net from "node:net";
 import { performance } from "node:perf_hooks";
 import { isBlockedAddress } from "./egress.js";
-import { MAX_MODEL_BODY, MODEL_KEY_SHAPE, betaHeader, checkedBody, headersLeakKey, KeyScan, responseHeaders } from "./model-check.js";
+import { MAX_MODEL_BODY, betaHeader, isModelKey, checkedBody, headersLeakKey, KeyScan, responseHeaders } from "./model-check.js";
 
 export const MODEL_HOST = "api.anthropic.com";
 /** Model requests in flight per proxy; more is 429 (each body may be 8 MiB plus its copies). */
@@ -356,7 +356,7 @@ class ModelCall {
 /** The model route listener (decision 5). */
 export function modelServer(o: ModelRouteOptions): http.Server {
   // A key the scan cannot match in every echo (or none) is a misconfiguration, refused before anything listens.
-  if (!MODEL_KEY_SHAPE.test(o.modelKey)) throw new Error("modelServer: the model key must be letters, digits, - and _");
+  if (!isModelKey(o.modelKey)) throw new Error("modelServer: the model key must be letters, digits, - and _");
   let inflight = 0;
   const c: Ctx = {
     o,
