@@ -185,6 +185,7 @@ test("AT6: the built entry point exits 1 with one start-failed line when its key
   let err = "";
   child.stdout.on("data", (d) => { out += d; });
   child.stderr.on("data", (d) => { err += d; });
+  t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
   const [code] = await once(child, "exit");
   assert.equal(code, 1);
   assert.equal(err, `${JSON.stringify({ event: "egress-proxy-start-failed", reason: "key file unreadable" })}\n`);
