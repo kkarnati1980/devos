@@ -859,3 +859,34 @@ test("AT6 (Codex PR370-r1, low, design note \"A refusal waits its turn\"): a CON
     up.close();
   }
 });
+
+test("AT6 (pre-review, design note \"A refusal waits its turn\"): a CONNECT pipelined behind a 4 MiB answer still lets it arrive whole", { timeout: 15_000 }, async () => {
+  const SIZE = 4 * 2 ** 20;
+  const up = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(SIZE) });
+      res.end(Buffer.alloc(SIZE, 0x61));
+    });
+  });
+  const upPort = await listen(up);
+  const p = proxy({ modelRequest: toFake(upPort), idleTimeoutMs: 1000 });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const sock = net.connect(port, "127.0.0.1");
+    await once(sock, "connect");
+    let got = 0;
+    let head = "";
+    sock.on("data", (d) => { got += d.length; if (head.length < 64) head += d.toString("latin1").slice(0, 64); });
+    sock.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}` +
+      "CONNECT api.anthropic.com:443 HTTP/1.1\r\nhost: api.anthropic.com:443\r\n\r\n");
+    await once(sock, "close");
+    assert.match(head, /^HTTP\/1\.1 200 /);
+    assert.ok(got > SIZE, `the whole answer arrived (${got} bytes)`);
+    assert.ok(!p.logs.some((l) => l.reason === "idle-timeout"), JSON.stringify(p.logs));
+  } finally {
+    srv.close();
+    up.close();
+  }
+});

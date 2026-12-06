@@ -390,11 +390,19 @@ class ModelCall {
         // (its paused response then never emits `end`), so delivery is timed until it drains.
         resp.pause();
         this.watchDelivery(() => this.fail(504, "idle-timeout"));
-        this.res.once("drain", () => {
+        // Pre-review (b2-i-b r2): after a pipelined CONNECT, Node's upgrade path removes the listener that turns the
+        // socket's `drain` into the response's, so the call waits on both; whichever comes first resumes it, and a
+        // resume that is early only pauses again on the next write.
+        const sock = this.req.socket;
+        const drained = (): void => {
+          this.res.removeListener("drain", drained);
+          sock.removeListener("drain", drained);
           if (this.closed) return;
           this.stopDelivery();
           resp.resume();
-        });
+        };
+        this.res.once("drain", drained);
+        sock.once("drain", drained);
       }
     });
     resp.on("end", () => {
