@@ -429,7 +429,7 @@ test("AT8 (design note \"A step's end is the daemon's, not the CLI's\"): after a
     await until(() => l.runs.get(run(3)).state !== "cleaning");
     assert.equal(l.runs.get(run(3)).state, "cleanup-failed", JSON.stringify(out));
   }
-  // Design note "An unknown end is unsure" (Codex PR380-r1): a step whose CLI ended with no exit code (killed before its
+  // Design note "An unknown end is unsure" (Codex PR380-r1): a step whose CLI exited non-zero or with no exit code (killed before its
   // limit, or failed to spawn), or whose driver threw, gets the same settle checks as a timed-out step: the container
   // the daemon finishes later is found and removed by id.
   for (const [name, outcome] of [["no exit code", () => ({ code: null, stdout: "", timeout: false })], ["driver threw", () => Promise.reject(new Error("spawn"))], ["non-zero exit", () => ({ code: 1, stdout: "", timeout: false })]]) {
