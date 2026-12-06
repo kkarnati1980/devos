@@ -198,6 +198,8 @@ test("AT8 (design note \"Cleanup follows the step in flight\"): cancel during a 
     assert.equal((await starting).ok, false);
     assert.deepEqual(order, ["put-start", `put ${run(1)}`, `remove ${run(1)}`]);
     assert.ok(!fd.calls.some((c) => c[0] === "create"), "nothing is created after the cancel");
+    assert.equal(l.runs.get(run(1)).state, "ended");
+    assert.equal(l.held, 0);
   }
   // A key copy that fails is still removed, and nothing is created.
   {
@@ -286,6 +288,15 @@ test("AT10: a run's slot is freed even if logging its end throws", { timeout: 20
   await l.handle({ op: "cancel", runId: run(3) });
   assert.equal(l.runs.get(run(3)).state, "ended");
   assert.equal(l.held, 0, "the slot is free");
+  // And a log that throws on "started" does not end a run that started (pre-review c1-a-i, low).
+  const fd2 = fakeDocker();
+  const l2 = new Launcher({ catalogue: CAT, docker: fd2.docker, keys: { async put() {}, async remove() {} },
+    log: (e) => { if (e.event === "started") throw new Error("log down"); } });
+  assert.equal((await l2.handle(start(4))).ok, true);
+  assert.equal(l2.runs.get(run(4)).state, "running");
+  assert.ok(!fd2.calls.some((c) => c[0] === "rm"), "nothing is removed");
+  await l2.handle({ op: "cancel", runId: run(4) });
+  assert.equal(l2.held, 0);
 });
 
 test("AT8 (design note \"An end is confirmed, not assumed\"): an unconfirmed removal keeps the slot and fails the cancel", { timeout: 20_000 }, async () => {

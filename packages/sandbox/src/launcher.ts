@@ -1,6 +1,6 @@
 // M3.1-c1-a-i (docs/modules/M3.1.md, decisions 1, 4, 8 and 9; section "Part c split"): the run lifecycle. It answers
 // the four requests (`handle`) and runs each start's `sandboxPlan` through an injected Docker driver; the unix socket
-// that carries the requests is c1-a-ii. The request and the catalogue are checked by the part-a functions, unchanged; the launcher adds only lifecycle.
+// that carries the requests is c1-a-iii. The request and the catalogue are checked by the part-a functions, unchanged; the launcher adds only lifecycle.
 import { randomBytes } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { parseRequest, readCatalogue, type Catalogue, type StartRequest } from "./schema.js";
@@ -39,7 +39,6 @@ export type Answer = Record<string, unknown> & { ok: boolean };
 
 const CALL_MS = 30_000;
 const RM_MS = 60_000;
-/** Label checks after a timed-out step, and the wait between them (10 s in all, inside the 60 s rm limit). */
 /** Ended runs kept for `status` and `list`. */
 const MAX_ENDED = 256;
 
@@ -127,7 +126,7 @@ class Run {
     const put = Promise.resolve().then(() => this.l.keys.put(this.runId));
     this.#keyPut = put;
     put.then(() => { this.#keySettled = true; }, () => { this.#keySettled = true; });
-    let keyed: "ok" | "failed" | "timeout";
+    let keyed: "ok" | "timeout";
     try { keyed = await this.#run(this.l.bounded(put.then(() => "ok" as const))); } catch { return this.end("key-failed"); }
     if (keyed === "timeout") return this.end("timeout");
     for (const argv of [...plan.steps, ["start", plan.names.sandbox]]) {
@@ -142,7 +141,8 @@ class Run {
     // Codex PR376-r1: and after the last step, so a `docker start` that returns after the deadline is not acknowledged.
     if (this.#overdue()) return this.end("wall-clock");
     this.state = "running";
-    this.l.log({ runId: this.runId, event: "started" });
+    // A throwing log never ends a run that started (pre-review c1-a-i, low).
+    try { this.l.log({ runId: this.runId, event: "started" }); } catch { /* best effort */ }
     this.#answer({ ok: true, runId: this.runId, names: { ...plan.names } });
     // The sandbox runs until it exits; `docker wait` is timed to the rest of the wall clock plus 1 s, so the wall timer
     // (which ends the run as `wall-clock`) normally fires first and the wait's own timeout is only a backstop.
