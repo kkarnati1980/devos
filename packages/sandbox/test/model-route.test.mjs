@@ -1065,32 +1065,28 @@ test("AT6 (Codex PR371-r1, \"A list that may be cut is refused, not trusted\"): 
   }
 });
 
-test("AT7 (Codex PR371-r2, \"A cut ends the connection, not only the response\"): an answer queued behind a blocked response, whose final flush stalls, frees the slot", { timeout: 15_000 }, async () => {
+test("AT7 (Codex PR371-r2/r3, \"A call is served only on a response bound to its socket\"): a request pipelined behind a blocked answer is refused and never takes the slot", { timeout: 15_000 }, async () => {
   const fake = await fakeModel();
   const p = proxy({ idleTimeoutMs: 300, modelRequest: toFake(fake.port) });
   const srv = modelServer(p.opts);
   const port = await listen(srv);
-  // A client socket whose writes are never accepted: the first answer (a 404) stays queued, so the second answer never
-  // gets the socket, and destroying that second response alone is held back by Node.
+  // A client socket whose writes are never accepted: the first answer (a 404) stays queued, so every later response on
+  // the connection has no socket, and Node would defer its timeouts and destroy().
   const d = new Duplex({ read() {}, write() { /* never calls back */ } });
   for (const m of ["setTimeout", "setNoDelay", "setKeepAlive", "ref", "unref"]) d[m] = () => d;
   d.bytesWritten = 0;
   try {
     srv.emit("connection", d);
     d.push(`POST /anthropic/${TOKEN}/v1/models HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}`);
+    // r3: an upload that never completes; r2: a complete call whose answer could never be delivered.
     d.push(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}`);
-    for (let i = 0; i < 40 && fake.seen.length === 0; i += 1) await new Promise((r) => setTimeout(r, 25));
-    assert.equal(fake.seen.length, 1, "the pipelined call reached the upstream");
-    let status = 429;
-    for (let i = 0; i < 20 && status === 429; i += 1) {
-      await new Promise((r) => setTimeout(r, 150));
-      const next = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "not" });
-      status = next.status;
-      await next.text();
-    }
-    assert.notEqual(status, 429, "the stalled queued answer is cut and the slot is free again");
-    assert.ok(d.destroyed, "the stalled client's socket is destroyed");
-    assert.ok(p.logs.some((l) => l.decision === "deny" && l.reason === "idle-timeout"), JSON.stringify(p.logs));
+    d.push(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{}`);
+    for (let i = 0; i < 40 && p.logs.filter((l) => l.reason === "pipelined").length < 2; i += 1) await new Promise((r) => setTimeout(r, 25));
+    assert.equal(p.logs.filter((l) => l.decision === "deny" && l.reason === "pipelined").length, 2, JSON.stringify(p.logs));
+    const res = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}", headers: { "content-type": "application/json" } });
+    assert.equal(res.status, 200, "the slot was never taken by a pipelined request");
+    await res.text();
+    assert.equal(fake.seen.length, 1, "nothing pipelined reached the upstream");
   } finally {
     d.destroy();
     srv.close();

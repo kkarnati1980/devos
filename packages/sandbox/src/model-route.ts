@@ -518,6 +518,13 @@ export function modelServer(options: ModelRouteOptions): http.Server {
       req.resume();
     };
     try {
+      // Design note "A call is served only on a response bound to its socket" (Codex PR371-r3): Node queues a pipelined
+      // request's response without a socket until every earlier response on the connection has finished, and defers
+      // everything set on it (`setTimeout`, `destroy()`) until then. A call that held the slot on such a response would
+      // be timed by nothing. So a request whose response has no socket is refused before it can take the slot: the
+      // refusal holds no slot and no timer, and is delivered (then the connection closed) after the earlier answer,
+      // which keeps its own timers. The SDK clients never pipeline.
+      if (res.socket === null) { deny(400, "pipelined"); return; }
       const url = req.url ?? "";
       const q = url.indexOf("?");
       const path = q === -1 ? url : url.slice(0, q);
