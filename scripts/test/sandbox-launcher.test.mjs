@@ -101,11 +101,14 @@ test("AT8: a run's sandbox, proxy and network are removed once after exit, failu
     const { l } = launcher(fd);
     const a = await l.handle(start(1));
     assert.equal(a.ok, false, what);
-    await until(() => l.runs.get(run(1)).state === "ended");
+    await until(() => l.runs.get(run(1)).state !== "cleaning");
+    // Design note "An unknown end is held, not guessed" (Codex PR384-r3): a timed-out step is never confirmed gone.
+    const held = what === "times out";
+    assert.equal(l.runs.get(run(1)).state, held ? "cleanup-failed" : "ended", what);
     assert.equal(cleanupOf(fd.calls, 1).length, 3, what);
     assert.ok(!fd.calls.some((c) => c[0] === "wait"), `${what}: nothing after the failed step`);
     assert.equal(fd.calls.filter((c) => c[0] === "network" && c[1] === "connect").length, 1, `${what}: the failed step is not retried`);
-    assert.equal(l.held, 0);
+    assert.equal(l.held, held ? 1 : 0, what);
   }
   // Cancel while running: cleanup once, even if cancel is repeated.
   {
@@ -352,15 +355,19 @@ test("AT8 (design note \"A step's end is the daemon's, not the CLI's\"): after a
     const { l, logs } = launcher(fd);
     const a = await l.handle(start(1));
     assert.deepEqual([a.ok, a.reason], [false, "timeout"]);
-    await until(() => l.runs.get(run(1)).state === "ended");
+    await until(() => l.runs.get(run(1)).state !== "cleaning");
     assert.ok(fd.calls.some((c) => c[0] === "rm" && c[1] === "-f" && c[2] === ID), "the late container is removed by id");
     assert.equal(labelChecksOf(fd.calls, 1).filter((c) => c[0] === "ps").length, 4, "three settle checks, plus one re-check after the removal");
-    assert.deepEqual(logs.map((e) => [e.event, e.reason]), [["ended", "timeout"]]);
-    assert.equal(l.held, 0);
+    // Design note "An unknown end is held, not guessed": the late container is removed, but the end is still not confirmed.
+    assert.deepEqual(logs.map((e) => [e.event, e.reason]), [["cleanup-failed", "timeout"]]);
+    assert.equal(l.held, 1);
   }
+  // The two cases below fail their step with a known end (a non-zero exit), so only the label check can leave the run
+  // unconfirmed (pre-review v4, medium: a timed-out step would hold the slot whatever the check found).
+  const failed = (a) => (a[0] === "network" && a[1] === "connect" ? { code: 1, stdout: "", timeout: false } : null);
   // A network that is still there after its removal by id keeps the run unconfirmed: slot held, cancel fails.
   {
-    const fd = fakeDocker((a) => (a[0] === "network" && a[1] === "ls" ? { code: 0, stdout: `${ID}\n`, timeout: false } : timedOut(a)));
+    const fd = fakeDocker((a) => (a[0] === "network" && a[1] === "ls" ? { code: 0, stdout: `${ID}\n`, timeout: false } : failed(a)));
     const { l } = launcher(fd);
     assert.equal((await l.handle(start(2))).ok, false);
     await until(() => l.runs.get(run(2)).state !== "cleaning");
@@ -371,7 +378,7 @@ test("AT8 (design note \"A step's end is the daemon's, not the CLI's\"): after a
   }
   // A label check that fails (or prints something that is not an id) is unconfirmed too.
   for (const out of [{ code: 1, stdout: "", timeout: false }, { code: 0, stdout: "Error: daemon\n", timeout: false }]) {
-    const fd = fakeDocker((a) => (a[0] === "ps" ? out : timedOut(a)));
+    const fd = fakeDocker((a) => (a[0] === "ps" ? out : failed(a)));
     const { l } = launcher(fd);
     await l.handle(start(3));
     await until(() => l.runs.get(run(3)).state !== "cleaning");
@@ -393,8 +400,10 @@ test("AT8 (design note \"A step's end is the daemon's, not the CLI's\"): after a
     await until(() => l.runs.get(run(5)).state !== "cleaning");
     assert.ok(fd.calls.some((c) => c[0] === "rm" && c[1] === "-f" && c[2] === ID), `${name}: the late container is removed by id`);
     assert.equal(labelChecksOf(fd.calls, 5).filter((c) => c[0] === "ps").length, 4, `${name}: settle checks as after a timeout`);
-    assert.equal(l.runs.get(run(5)).state, "ended", name);
-    assert.equal(l.held, 0, name);
+    // Design note "An unknown end is held, not guessed": only a non-zero integer exit is a known end.
+    const known = name === "non-zero exit";
+    assert.equal(l.runs.get(run(5)).state, known ? "ended" : "cleanup-failed", name);
+    assert.equal(l.held, known ? 0 : 1, name);
   }
   // Design note "A driver is reached only through a promise" (Codex PR380-r2): a driver that throws synchronously (not
   // a rejected promise) takes the same unsure path, so the late container is still found and removed.
@@ -415,8 +424,8 @@ test("AT8 (design note \"A step's end is the daemon's, not the CLI's\"): after a
     await until(() => l.runs.get(run(6)).state !== "cleaning");
     assert.ok(fd.calls.some((c) => c[0] === "rm" && c[1] === "-f" && c[2] === ID), "sync throw: the late container is removed by id");
     assert.equal(labelChecksOf(fd.calls, 6).filter((c) => c[0] === "ps").length, 4, "sync throw: settle checks as after a timeout");
-    assert.equal(l.runs.get(run(6)).state, "ended");
-    assert.equal(l.held, 0);
+    assert.equal(l.runs.get(run(6)).state, "cleanup-failed", "a throw is an indeterminate end");
+    assert.equal(l.held, 1);
   }
   // Design note "Each listing stands on its own" (Codex PR380-r2): a failed container listing still lets the network the
   // network listing found be removed by id; the run stays unconfirmed (slot held) because the containers were not checked.
@@ -660,8 +669,10 @@ test("AT8 (pre-review c1-a-ii, lows): the waits between settle rounds stay insid
     assert.ok(Date.now() - t0 < 1_000, `the label check stays within its budget (took ${Date.now() - t0} ms)`);
   }
   // settleChecks 0, NaN or Infinity: the label check still runs (at least one round) and ends.
+  // The create exits non-zero: an unsure but known end (design note "An unknown end is held, not guessed"), so a clean
+  // label check ends the run.
   for (const settleChecks of [0, Number.NaN, Number.POSITIVE_INFINITY]) {
-    const fd = fakeDocker((a) => (a[0] === "network" && a[1] === "create" ? { code: null, stdout: "", timeout: true } : null));
+    const fd = fakeDocker((a) => (a[0] === "network" && a[1] === "create" ? { code: 1, stdout: "", timeout: false } : null));
     const { l } = launcher(fd, { settleChecks, settleMs: 1 });
     await l.handle(start(2));
     await until(() => l.runs.get(run(2)).state !== "cleaning");
@@ -780,7 +791,7 @@ test("AT8 (pre-review PR383-r3, low): a driver that never settles during cleanup
 });
 
 test("AT8 (design note \"Every Docker result is judged by one rule\", Codex PR383-r3): a step result without timeout === false is an unknown end, so cleanup runs every settle round", { timeout: 20_000 }, async () => {
-  for (const shape of [{ code: 0, stdout: "" }, { code: 0, stdout: "", timeout: 0 }, { code: 0, stdout: 7, timeout: false }]) {
+  for (const shape of [{ code: 0, stdout: "" }, { code: 0, stdout: "", timeout: 0 }, { code: 0, stdout: 7, timeout: false }, { code: 1, stdout: "" }]) {
     let created = false;
     const ID = "e".repeat(64);
     const gate = { open: null };
@@ -804,7 +815,9 @@ test("AT8 (design note \"Every Docker result is judged by one rule\", Codex PR38
     // Three settle rounds, plus the re-check after the late container's removal.
     assert.equal(labelChecksOf(fd.calls, 5).filter((c) => c[0] === "ps").length, 4, `${JSON.stringify(shape)}: settle rounds run as after an unknown end`);
     assert.ok(fd.calls.some((c) => c[0] === "rm" && c[2] === ID), `${JSON.stringify(shape)}: the late container is removed by id`);
-    assert.equal(l.runs.get(run(5)).state, "ended", JSON.stringify(shape));
+    // Design note "An unknown end is held, not guessed": a malformed result is an indeterminate end, never confirmed.
+    assert.equal(l.runs.get(run(5)).state, "cleanup-failed", JSON.stringify(shape));
+    assert.equal(l.held, 1, JSON.stringify(shape));
     assert.equal((await started).reason, "cancel");
   }
 });
@@ -828,13 +841,21 @@ test("AT8 (design note \"No Docker work outlives cleanup\", Codex PR384-r1): a s
   assert.equal((await started).ok, false);
 });
 
-test("AT8 (design note \"No Docker work outlives cleanup\", Codex PR384-r1): a step the driver reports as timed out is not abandoned, so a clean label check still ends the run", { timeout: 20_000 }, async () => {
-  const fd = fakeDocker((a) => (a[0] === "network" && a[1] === "connect" ? { code: null, stdout: "", timeout: true } : null));
+test("AT8 (design note \"An unknown end is held, not guessed\", Codex PR384-r3): a create the driver reports as timed out is never confirmed gone, even when its network appears only after the last settle round", { timeout: 20_000 }, async () => {
+  const ID = "d".repeat(64);
+  let after = false; // the network shows up only once every settle round has listed nothing
+  const fd = fakeDocker((a) => {
+    if (a[0] === "network" && a[1] === "create") return { code: null, stdout: "", timeout: true };
+    if (a[0] === "network" && a[1] === "ls") { const n = labelChecksOf(fd.calls, 7).filter((c) => c[1] === "ls").length; if (n > 3) after = true; return { code: 0, stdout: after ? `${ID}\n` : "", timeout: false }; }
+    return null;
+  });
   const { l } = launcher(fd);
-  assert.equal((await l.handle(start(7))).ok, false);
+  assert.equal((await l.handle(start(7))).reason, "timeout");
   await until(() => l.runs.get(run(7)).state !== "cleaning");
-  assert.equal(l.runs.get(run(7)).state, "ended");
-  assert.equal(l.held, 0);
+  assert.equal(labelChecksOf(fd.calls, 7).filter((c) => c[1] === "ls").length, 3, "every settle round ran and listed nothing");
+  assert.equal(l.runs.get(run(7)).state, "cleanup-failed", "clean snapshots do not prove the daemon has finished the create");
+  assert.equal(l.held, 1, "the slot stays held until the c2 sweep");
+  assert.equal((await l.handle({ op: "cancel", runId: run(7) })).error, "cleanup-failed");
 });
 
 /** Polls (up to 4 s) until the run has left preflight, steps and cleaning: the backstop cut comes 1 s past the limit. */
@@ -861,7 +882,7 @@ test("AT10 (design note \"No Docker work outlives cleanup\", Codex PR384-r2): a 
   assert.equal(l.held, 2);
 });
 
-test("AT8 (design note \"No Docker work outlives cleanup\", Codex PR384-r2; pre-review r3): a cut create that settles while cleanup waits for it has its container found by the label check that follows", { timeout: 20_000 }, async () => {
+test("AT8 (design note \"No Docker work outlives cleanup\", Codex PR384-r2; pre-review r3): a cut create that settles while cleanup waits for it has its container found and removed by the label check that follows, and the run stays held", { timeout: 20_000 }, async () => {
   const ID = "f".repeat(64);
   const late = { settle: null, created: false, gone: false, atFirstPs: null };
   // The sandbox `create` ignores its limit and settles 300 ms after the launcher's cut, inside cleanup's wait; only then
@@ -881,8 +902,9 @@ test("AT8 (design note \"No Docker work outlives cleanup\", Codex PR384-r2; pre-
   assert.equal((await started).reason, "timeout");
   assert.equal(late.atFirstPs, true, "the first label check runs after the cut create settled");
   assert.ok(fd.calls.some((c) => c[0] === "rm" && c[2] === ID), "the late container is removed by id");
-  assert.equal(l.runs.get(run(9)).state, "ended", "every call the run started has settled, and nothing of the run is left");
-  assert.equal(l.held, 0);
+  // Design note "An unknown end is held, not guessed" (Codex PR384-r3): the cut create is an indeterminate end.
+  assert.equal(l.runs.get(run(9)).state, "cleanup-failed");
+  assert.equal(l.held, 1);
 });
 
 test("AT8 (Codex PR384-r2, low): a step result is read once, so a timeout getter cannot change between the judgement and the answer", { timeout: 20_000 }, async () => {
@@ -893,4 +915,15 @@ test("AT8 (Codex PR384-r2, low): a step result is read once, so a timeout getter
   assert.equal((await l.handle(start(4))).reason, "step-failed", "the first read (false) decides: a failed step, not a timeout");
   assert.equal(reads, 1);
   await until(() => l.runs.get(run(4)).state !== "cleaning");
+  assert.equal(l.runs.get(run(4)).state, "ended", "a non-zero exit read through a getter is a known end");
+  assert.equal(l.held, 0);
+});
+
+test("AT8 (design note \"An unknown end is held, not guessed\", pre-review v4): a preflight inspection the driver reports as timed out created nothing, so the run ends", { timeout: 20_000 }, async () => {
+  const fd = fakeDocker((a) => (a[0] === "image" ? { code: null, stdout: "", timeout: true } : null));
+  const { l } = launcher(fd);
+  assert.equal((await l.handle(start(8))).reason, "timeout");
+  await until(() => l.runs.get(run(8)).state !== "cleaning");
+  assert.equal(l.runs.get(run(8)).state, "ended");
+  assert.equal(l.held, 0);
 });
