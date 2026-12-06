@@ -99,7 +99,15 @@ test("AT6 (design note \"The key never crosses back\"): a header carrying the ke
   for (let i = 0; i < 50; i++) outs.push(held.push(Buffer.from(`chunk ${i} `)));
   outs.push(held.end());
   for (const o of outs) assert.equal(Buffer.from(o.buffer).indexOf(KEY), -1, "the key's bytes are not in a returned Buffer's backing memory");
-  assert.equal(held.push(Buffer.from(`x ${KEY} y`)), null);
+  // Chunks are unpooled, like socket reads, so a key found in the shared pool can only have come from the scan.
+  const slow = (t) => { const b = Buffer.allocUnsafeSlow(Buffer.byteLength(t)); b.write(t); return b; };
+  assert.equal(held.push(slow(`x ${KEY} y`)), null);
+  // An echo split across two chunks leaves the key in no pooled or returned memory.
+  const echo = new KeyScan(KEY);
+  const first = echo.push(slow(`{"error":"invalid x-api-key ${KEY.slice(0, 12)}`));
+  assert.equal(echo.push(slow(`${KEY.slice(12)} given"}`)), null);
+  assert.equal(Buffer.from(first.buffer).indexOf(KEY), -1, "a returned Buffer's memory");
+  assert.equal(Buffer.from(Buffer.from("x").buffer).indexOf(KEY), -1, "the shared pool");
 });
 
 test("AT6 (design note \"The key never crosses back\"): the body scan never emits the key or any part of it at a match", () => {

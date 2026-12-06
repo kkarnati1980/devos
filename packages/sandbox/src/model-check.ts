@@ -144,10 +144,23 @@ export class KeyScan {
     this.#key = k;
   }
   push(d: Buffer): Buffer | null {
-    const w = this.#tail.length > 0 ? Buffer.concat([this.#tail, d]) : d;
-    if (w.indexOf(this.#key) !== -1) return null;
+    // Joined and held bytes live in unpooled memory too: an echoed key, joined across chunks, never enters the pool.
+    let w = d;
+    if (this.#tail.length > 0) {
+      w = Buffer.allocUnsafeSlow(this.#tail.length + d.length);
+      this.#tail.copy(w, 0);
+      d.copy(w, this.#tail.length);
+    }
+    if (w.indexOf(this.#key) !== -1) {
+      if (w !== d) w.fill(0);
+      this.#tail.fill(0);
+      this.#tail = Buffer.alloc(0);
+      return null;
+    }
     const keep = Math.min(w.length, Math.max(0, this.#key.length - 1));
-    this.#tail = Buffer.from(w.subarray(w.length - keep)); // a copy, so a large chunk is not retained
+    const t = Buffer.allocUnsafeSlow(keep); // a copy, so a large chunk is not retained
+    w.copy(t, 0, w.length - keep);
+    this.#tail = t;
     return w.subarray(0, w.length - keep);
   }
   end(): Buffer {
