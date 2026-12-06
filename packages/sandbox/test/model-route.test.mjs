@@ -316,7 +316,7 @@ test("AT7 (Codex PR366-r2 M2): a client that stops reading keeps the slot until 
 
 test("AT7 (design note \"Every wait on the client is idle-timed\"): a client that stops reading while the upstream finishes and closes is cut at the idle limit", { timeout: 20_000 }, async () => {
   // The upstream sends 32 MiB, then (once the response is paused for the stalled client) its last chunk and its close.
-  // A paused response never emits `end`, so only the client's idle timer, armed while paused, can free the slot.
+  // A paused response never emits `end`, so only the delivery timer, armed while paused, can free the slot.
   // Both with and without a client that keeps sending while it reads nothing (design note "Delivery is timed by delivery").
   for (const drip of [false, true]) {
     const big = Buffer.alloc(32 * 2 ** 20, 0x61);
@@ -366,9 +366,9 @@ test("AT7 (design note \"Every wait on the client is idle-timed\"): a client tha
         await next.text();
         await new Promise((r) => setTimeout(r, 100));
       }
-      assert.equal(next.status, 200, "the stalled client was cut and the slot freed (it was held for the rest of the run before)");
+      assert.equal(next.status, 200, `drip=${drip}: the stalled client was cut and the slot freed (it was held for the rest of the run before)`);
       assert.equal(await next.text(), "{}");
-      assert.ok(p.logs.some((l) => l.reason === "busy"), "the slot was held while the client was stalled");
+      assert.ok(p.logs.some((l) => l.reason === "busy"), `drip=${drip}: the slot was held while the client was stalled`);
     } finally {
       if (dripTimer !== null) clearInterval(dripTimer);
       sock.destroy();
