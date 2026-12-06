@@ -66,27 +66,8 @@ class Run {
   #keyStarted = false;
   /** The step in flight (a preflight or step call, or the key copy), never the sandbox's `docker wait`. */
   #step: Promise<unknown> | null = null;
-  /**
-   * Design note "A run's id is held until its key work settles" (Codex PR381-r1): every key copy and key removal of the
-   * run, as started (not as bounded), until it settles. The run is retired (made prunable, so its id could be accepted
-   * again) only once this set is empty, so a late copy or removal can never touch the key of a later run with the same id.
-   */
-  readonly #keyOps = new Set<Promise<unknown>>();
-  #track<T>(p: Promise<T>): Promise<T> {
-    this.#keyOps.add(p);
-    const done = (): void => { this.#keyOps.delete(p); };
-    p.then(done, done);
-    return p;
-  }
-  /** True while any key copy or removal of the run is in flight. */
-  get keyBusy(): boolean { return this.#keyOps.size > 0; }
-  /** Resolves once no key work of the run is in flight, including a late removal started when a late copy settles. */
-  async keyIdle(): Promise<void> {
-    while (this.#keyOps.size > 0) await Promise.allSettled([...this.#keyOps]);
-  }
-  /** The key copy itself, which may outlive its timeout; cleanup removes the copy again once it settles. */
+  /** The key copy itself, which may outlive its call limit; cleanup waits for it to settle before removing the key. */
   #keyPut: Promise<unknown> | null = null;
-  #keySettled = false;
   constructor(readonly runId: string, private readonly l: Launcher) {}
 
   /** Resolves with the start answer: once the sandbox has started, or when the run ends before that. */
@@ -143,9 +124,8 @@ class Run {
     this.#keyStarted = true;
     // Codex PR376-r2: the key copy is a step like any other, bounded by the call limit, so a source that never answers
     // cannot hold the run (and its cleanup, which waits for the step in flight) past it.
-    const put = this.#track(Promise.resolve().then(() => this.l.keys.put(this.runId)));
+    const put = Promise.resolve().then(() => this.l.keys.put(this.runId));
     this.#keyPut = put;
-    put.then(() => { this.#keySettled = true; }, () => { this.#keySettled = true; });
     let keyed: "ok" | "timeout";
     try { keyed = await this.#run(this.l.bounded(put.then(() => "ok" as const))); } catch { return this.end("key-failed"); }
     if (keyed === "timeout") return this.end("timeout");
@@ -201,25 +181,18 @@ class Run {
           if (r === null || r.timeout || r.code !== 0) confirmed = false;
         }
       }
-      if (this.#keyStarted) {
-        // The removal is bounded like the copy (pre-review r3, low), so a hung filesystem cannot hold cleanup or a cancel.
-        const remove = (): Promise<boolean> =>
-          this.l.bounded(this.#track(Promise.resolve().then(() => this.l.keys.remove(this.runId)))).then((v) => v !== "timeout", () => false);
-        // Design note "A late copy's removal is decided before the first removal" (Codex PR376-r3): whether the copy is
-        // still running is read before the first removal, since the copy can write and settle while that removal runs.
-        const lateCopy = this.#keyPut !== null && !this.#keySettled;
-        if (!(await remove())) confirmed = false;
-        // A copy that outlived its timeout is removed again when it settles, so a late write never stays behind; a failed
-        // late removal is logged (`key-remove-failed`) for the c2 sweep, since the run's end was already confirmed.
-        if (lateCopy && this.#keyPut !== null) {
-          const late = (): Promise<void> =>
-            remove().then((ok) => {
-              if (!ok) try { this.l.log({ runId: this.runId, event: "key-remove-failed", reason: this.reason ?? "unknown" }); } catch { /* best effort */ }
-            });
-          // The late removal is tracked from the moment it is scheduled (pre-review r2, medium), so a copy that settled
-          // during the first removal still holds the id until its late removal has run.
-          void this.#track(this.#keyPut.then(late, late));
-        }
+      if (this.#keyStarted && this.#keyPut !== null) {
+        // Design note "No key work outlives cleanup" (Codex PR381-r3, replacing the late-copy rules of PR376-r3 and
+        // PR381-r1/r2): the key is removed only after its copy has settled, and both are bounded. A copy still running at
+        // the call limit, or a removal that fails or times out, leaves the run unconfirmed (`cleanup-failed`, slot and id
+        // held, cancel failing). Nothing of the run's key work is ever left running after a confirmed end, so nothing can
+        // write or remove `<runId>`'s key after the slot or the id is freed.
+        const copied = await this.l.bounded(this.#keyPut.then(() => "settled" as const, () => "settled" as const));
+        if (copied === "timeout") confirmed = false;
+        const removed = await this.l
+          .bounded(Promise.resolve().then(() => this.l.keys.remove(this.runId)))
+          .then((v) => v !== "timeout", () => false);
+        if (!removed) confirmed = false;
       }
     } catch {
       confirmed = false;
@@ -256,7 +229,7 @@ export class Launcher {
     this.#callMs = o.callTimeoutMs ?? CALL_MS;
     this.rmMs = o.rmTimeoutMs ?? RM_MS;
     this.clock = o.clock ?? realClock;
-    this.#maxEnded = o.maxEnded ?? MAX_ENDED;
+    this.#maxEnded = Math.max(1, Math.floor(o.maxEnded ?? MAX_ENDED));
   }
   /** `p`, or "timeout" once the call limit passes (`p` itself is not stopped; a call's limit is real time, not the run's clock). */
   bounded<T>(p: Promise<T>, ms = this.#callMs): Promise<T | "timeout"> {
@@ -273,25 +246,16 @@ export class Launcher {
       .catch(() => ({ code: null, stdout: "", timeout: false }));
   }
   /**
-   * Frees the run's slot. The ended run stays visible to `status` and `list`; only the newest `maxEnded` ended runs are
-   * kept, so the map is bounded (an id seen before and pruned would be accepted again; run ids are fresh uuids). A run
-   * joins that list only once its key work has settled (design note "A run's id is held until its key work settles"),
-   * so a run whose late key work never settles is never pruned and its id is never reused.
-   *
-   * Design note "Key work holds the slot" (Codex PR381-r2): the slot is freed at the same moment, never before. A run
-   * whose key work is still in flight is `ended` (its Docker objects are confirmed gone, so cancel succeeds) but keeps
-   * counting against `caps.concurrent`. A sustained key stall is then bounded by the cap: later starts answer `busy`
-   * instead of piling up retained runs and pending operations outside both the cap and `maxEnded`.
+   * Frees the run's slot; called only after a confirmed end, so no Docker object and no key work of the run is left
+   * (design note "No key work outlives cleanup"). The ended run stays visible to `status` and `list`; only the newest
+   * `maxEnded` ended runs are kept, so the map is bounded (a pruned id would be accepted again; run ids are fresh uuids,
+   * and nothing of a pruned run can still act on its id). A `cleanup-failed` run is never released or pruned, so its id
+   * is never reused and its slot stays held.
    */
   release(r: Run): void {
-    const free = (): void => {
-      this.#held -= 1;
-      this.#ended.push(r.runId);
-      while (this.#ended.length > this.#maxEnded) this.runs.delete(this.#ended.shift() as string);
-    };
-    // Synchronous when no key work is in flight, so a confirmed end with nothing pending frees its slot at once.
-    if (r.keyBusy) void r.keyIdle().then(free);
-    else free();
+    this.#held -= 1;
+    this.#ended.push(r.runId);
+    while (this.#ended.length > this.#maxEnded) this.runs.delete(this.#ended.shift() as string);
   }
   get held(): number { return this.#held; }
 
