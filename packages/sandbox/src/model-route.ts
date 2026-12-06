@@ -279,13 +279,23 @@ class ModelCall {
     this.deliveryTimer = null;
   }
 
+  /**
+   * Design note "A cut ends the connection, not only the response" (Codex PR371-r2): a pipelined response queued behind
+   * an earlier one has no socket yet, and Node holds its `destroy()` back until it gets one, so destroying the response
+   * alone can leave the slot held. Every cut therefore goes through here and destroys the connection too.
+   */
+  private cut(): void {
+    this.res.destroy();
+    this.req.socket.destroy();
+  }
+
   /** Refuse (before the response head) or cut (after it), log once, and close. */
   private fail(status: number, reason: string): void {
     if (this.closed) return;
     this.decide("deny", reason);
     const headersSent = this.res.headersSent;
     this.close();
-    if (headersSent) { this.res.destroy(); return; }
+    if (headersSent) { this.cut(); return; }
     this.res.writeHead(status, { "content-type": "text/plain", connection: "close" });
     this.res.end();
     if (status === 413) {
@@ -296,7 +306,7 @@ class ModelCall {
     // Design note "Every answer the call queues is timed by delivery" (Codex PR371-r1): the refusal is queued behind
     // whatever the socket still holds (an earlier answer a client has stopped reading), and the slot waits for its
     // `close`. So it is timed like any other delivery: no progress in one idle period destroys the socket.
-    if (this.resOpen) this.watchDelivery(() => { this.res.destroy(); this.req.socket.destroy(); });
+    if (this.resOpen) this.watchDelivery(() => this.cut());
   }
 
   /** Design note "The body has one buffer": every chunk is copied into one growing buffer and never retained. */
@@ -444,7 +454,7 @@ class ModelCall {
       // "Delivery is timed by delivery", Codex PR369-r2: never by the socket's idle timer, which inbound bytes refresh).
       this.close();
       this.res.end(scan.end());
-      if (this.resOpen) this.watchDelivery(() => { this.decide("deny", "idle-timeout"); this.res.destroy(); });
+      if (this.resOpen) this.watchDelivery(() => { this.decide("deny", "idle-timeout"); this.cut(); });
     });
   }
 }
