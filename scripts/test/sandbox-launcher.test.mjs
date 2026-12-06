@@ -729,8 +729,8 @@ test("AT8 (pre-review PR383-r2, low): a non-finite or non-positive rmTimeoutMs f
   }
 });
 
-test("AT8 (DEVOS-290 checklist, pre-review PR385-r2): a non-finite or non-positive callTimeoutMs falls back to the default", { timeout: 20_000 }, async () => {
-  for (const callTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1]) {
+test("AT8 (DEVOS-290 checklist, pre-review PR385-r2): a non-finite, non-positive or over-long callTimeoutMs falls back to the default", { timeout: 20_000 }, async () => {
+  for (const callTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 3e9]) {
     const { l } = launcher(fakeDocker(), { callTimeoutMs });
     assert.equal(l.callMs, 30_000, String(callTimeoutMs));
   }
@@ -1011,6 +1011,11 @@ test("AT8 (c1-a-iii): over the socket, bad JSON, an oversized line and a byte-co
   assert.equal(await ask('{"op":"list"}\n'), '{"ok":true,"runs":[]}\n');
   // The 4 KiB cap counts bytes: 1500 three-byte characters (4500 bytes, no newline yet) are refused at once.
   assert.equal(await ask("\u20ac".repeat(1500)), '{"ok":false,"error":"bad_request"}\n');
+  // Pre-review c1-a-iii (low): a whole line arriving with its newline in one write is held to the same cap. A 4096-byte
+  // request (padded with JSON whitespace) is parsed; one byte more is refused.
+  const line = (n) => `{"op":"list"}${" ".repeat(n - 13)}\n`;
+  assert.equal(await ask(line(4096)), '{"ok":true,"runs":[]}\n');
+  assert.equal(await ask(line(4097)), '{"ok":false,"error":"bad_request"}\n');
   assert.equal(fd.calls.length, 0);
 });
 
@@ -1098,7 +1103,7 @@ test("AT8 (c1-a-iii): a non-finite or non-positive requestIdleMs falls back to t
     const took = Date.now() - t0;
     c.destroy();
     srv.close();
-    assert.ok(closed && took < 7_500, `${requestIdleMs}: closed at the default idle limit (${took} ms)`);
+    assert.ok(closed && took >= 4_500 && took < 7_500, `${requestIdleMs}: closed at the default idle limit (${took} ms)`);
     rmSync(sockPath, { force: true });
   }
 });

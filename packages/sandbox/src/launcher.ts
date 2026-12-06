@@ -76,6 +76,8 @@ const CALL_MS = 30_000;
 const RM_MS = 60_000;
 const REQUEST_IDLE_MS = 5_000;
 const MAX_REQUEST = 4096;
+/** Node's largest timer delay; a longer one fires at once. */
+const MAX_TIMER_MS = 2_147_483_647;
 /** Label checks after a timed-out step, and the wait between them (10 s in all, inside the 60 s rm limit). */
 const SETTLE_CHECKS = 3;
 const SETTLE_MS = 5_000;
@@ -419,12 +421,13 @@ export class Launcher {
     this.keys = o.keys;
     this.log = o.log;
     // DEVOS-290 checklist (pre-review PR385-r2, low): a non-finite or non-positive call limit falls back to the default,
-    // like the other overrides, instead of failing every call at once.
+    // like the other overrides, instead of failing every call at once. So does one past Node's timer limit, which
+    // `setTimeout` would fire after 1 ms (pre-review c1-a-iii, low).
     const c = o.callTimeoutMs ?? CALL_MS;
-    this.#callMs = Number.isFinite(c) && c > 0 ? c : CALL_MS;
+    this.#callMs = Number.isFinite(c) && c > 0 && c <= MAX_TIMER_MS ? c : CALL_MS;
     // A non-finite or non-positive idle limit would leave a silent client holding its socket (c1-a-iii).
     const idle = o.requestIdleMs ?? REQUEST_IDLE_MS;
-    this.#idleMs = Number.isFinite(idle) && idle > 0 ? idle : REQUEST_IDLE_MS;
+    this.#idleMs = Number.isFinite(idle) && idle > 0 && idle <= MAX_TIMER_MS ? idle : REQUEST_IDLE_MS;
     // Pre-review PR383-r2 (low): a non-finite or non-positive override would lose the label check's one budget.
     const rm = o.rmTimeoutMs ?? RM_MS;
     this.rmMs = Number.isFinite(rm) && rm > 0 ? rm : RM_MS;
