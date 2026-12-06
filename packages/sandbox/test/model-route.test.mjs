@@ -587,3 +587,129 @@ test("AT7 (Codex PR369-r1, design note \"Every way the upstream ends ends the ca
     }
   }
 });
+
+test("AT7 (Codex PR369-r2, design note \"Delivery is timed by delivery\"): a client that never reads but keeps sending is cut at the delivery limit", { timeout: 20_000 }, async () => {
+  // The client never reads its 32 MiB answer but keeps writing: a pipelined request's body, a few bytes every 100 ms.
+  // Those reads refreshed the socket's idle timer, which timed the final flush, so the slot was held as long as the
+  // client kept writing. Delivery is now timed by delivery progress alone.
+  const big = Buffer.alloc(32 * 2 ** 20, 0x61);
+  let opens = 0;
+  const upstream = () => {
+    const payload = opens++ === 0 ? big : Buffer.from("{}");
+    let answered = false;
+    const d = new Duplex({
+      read() {},
+      write(_c, _e, cb) {
+        cb();
+        if (!answered) { answered = true; setImmediate(() => { d.push(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\ncontent-length: ${payload.length}\r\nconnection: close\r\n\r\n`), payload])); d.push(null); }); }
+      },
+    });
+    for (const m of ["setTimeout", "setNoDelay", "setKeepAlive", "ref", "unref"]) d[m] = () => d;
+    d.connecting = false;
+    return d;
+  };
+  const p = proxy({ idleTimeoutMs: 400, modelRequest: (path, headers) => http.request({ method: "POST", path, headers, createConnection: upstream }) });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  const sock = net.connect(port, "127.0.0.1");
+  sock.on("error", () => {});
+  let drip = null;
+  try {
+    await once(sock, "connect");
+    sock.pause(); // never reads its response
+    sock.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}`);
+    sock.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 1000000\r\n\r\n`);
+    drip = setInterval(() => { if (!sock.destroyed) sock.write("x"); }, 100);
+    while (opens === 0) await new Promise((r) => setTimeout(r, 10));
+    const start = Date.now();
+    let next;
+    for (;;) {
+      next = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+      if (next.status !== 429 || Date.now() - start > 6000) break;
+      await next.text();
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(next.status, 200, "the client was cut at the delivery limit although it kept sending, and the slot freed");
+    assert.equal(await next.text(), "{}");
+    const lines = p.logs.map((l) => `${l.decision} ${l.reason}`);
+    // The pipelined request is refused (busy) as soon as it is parsed, which may come before the first call's head.
+    assert.equal(lines.filter((l) => l === "allow model-route").length, 2, JSON.stringify(lines));
+    assert.ok(lines.includes("deny idle-timeout"), JSON.stringify(lines));
+  } finally {
+    if (drip !== null) clearInterval(drip);
+    sock.destroy();
+    srv.close();
+  }
+});
+
+test("AT7 (pre-review low, b2-i-b): an upstream request that closes with an incomplete response and no error is a cut and frees the slot", async () => {
+  // A fake upstream request: it emits a response head, part of a body, then its own close, with no `error` and no `end`
+  // on the response, so only the `!resp.complete` check on the request's close can end the call.
+  const { EventEmitter } = await import("node:events");
+  const { Readable } = await import("node:stream");
+  let opens = 0;
+  const p = proxy({
+    modelRequest: (path, headers) => {
+      const first = opens++ === 0;
+      if (!first) return http.request({ method: "POST", path, headers, createConnection: () => {
+        const d = new Duplex({ read() {}, write(_c, _e, cb) { cb(); if (!d.done) { d.done = true; setImmediate(() => { d.push("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"); d.push(null); }); } } });
+        for (const m of ["setTimeout", "setNoDelay", "setKeepAlive", "ref", "unref"]) d[m] = () => d;
+        d.connecting = false;
+        return d;
+      } });
+      const r = new EventEmitter();
+      r.end = () => {
+        setImmediate(() => {
+          const resp = new Readable({ read() {} });
+          resp.statusCode = 200;
+          resp.headers = { "content-type": "application/json", "content-length": "100" };
+          resp.complete = false;
+          r.emit("response", resp);
+          resp.push("{\"part");
+          setTimeout(() => r.emit("close"), 50);
+        });
+      };
+      r.destroy = () => {};
+      return r;
+    },
+  });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const r1 = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" }).then(async (r) => { await r.text().catch(() => {}); return r.status; }, () => "cut");
+    assert.ok(r1 === 200 || r1 === "cut", String(r1)); // the head was relayed; the body is cut
+    const r2 = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(r2.status, 200, "the slot was freed");
+    assert.equal(await r2.text(), "{}");
+    const lines = p.logs.map((l) => `${l.decision} ${l.reason}`);
+    assert.deepEqual(lines.slice(0, 2), ["allow model-route", "deny upstream-failed"], JSON.stringify(lines));
+  } finally {
+    srv.close();
+  }
+});
+
+test("AT7 (pre-review low, b2-i-b): a client that leaves mid-response writes a deny line", { timeout: 10_000 }, async () => {
+  const up = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => { res.writeHead(200, { "content-type": "application/json" }); res.write(`{"a":"${"x".repeat(200)}`); }); // more than the scan holds back
+  });
+  const upPort = await listen(up);
+  const p = proxy({ modelRequest: toFake(upPort) });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const sock = net.connect(port, "127.0.0.1");
+    await once(sock, "connect");
+    sock.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}`);
+    await once(sock, "data"); // the head and the first bytes
+    sock.destroy();
+    const start = Date.now();
+    while (!p.logs.some((l) => l.reason === "client-left") && Date.now() - start < 3000) await new Promise((r) => setTimeout(r, 20));
+    const lines = p.logs.map((l) => `${l.decision} ${l.reason}`);
+    assert.deepEqual(lines, ["allow model-route", "deny client-left"]);
+  } finally {
+    srv.close();
+    up.closeAllConnections();
+    up.close();
+  }
+});

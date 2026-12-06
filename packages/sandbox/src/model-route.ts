@@ -143,8 +143,14 @@ class ModelCall {
   private deadline = Infinity;
   private unhook: () => void = () => {};
   private readonly onClientIdle = (): void => this.fail(408, "idle-timeout");
-  /** Design note "Every wait on the client is idle-timed" (pre-review b2-i-b): a response paused for a client that stopped reading. */
-  private readonly onClientStall = (): void => this.fail(504, "idle-timeout");
+  /**
+   * Design note "Delivery is timed by delivery" (Codex PR369-r2): a wait on a client that is not reading (the response
+   * paused for it, or the final flush after the upstream ended) is timed by this timer, never by the socket's idle
+   * timer, which inbound bytes (a pipelined request) refresh. It is refreshed only by delivery progress: bytes handed
+   * from the socket's buffer to the kernel (`bytesWritten - writableLength`). No progress in one idle period cuts it.
+   */
+  private deliveryTimer: NodeJS.Timeout | null = null;
+  private delivered = 0;
 
   constructor(private readonly c: Ctx, private readonly release: () => void, private readonly req: http.IncomingMessage, private readonly res: http.ServerResponse, private readonly apiPath: string, declared: number | null) {
     // A declared length sizes the first buffer up to 1 MiB only, so a length that is never sent holds little.
@@ -156,6 +162,9 @@ class ModelCall {
       if (!this.resOpen) return;
       this.resOpen = false;
       sock.removeListener("close", resEnded);
+      this.stopDelivery();
+      // Pre-review low (b2-i-b): a client that leaves before the whole response was handed over is logged.
+      if (this.decided && !this.res.writableFinished) this.decide("deny", "client-left");
       this.close();
       this.releaseIfDone();
     };
@@ -205,7 +214,7 @@ class ModelCall {
     this.connectTimer = null;
     this.res.setTimeout(0);
     this.res.removeListener("timeout", this.onClientIdle);
-    this.res.removeListener("timeout", this.onClientStall);
+    this.stopDelivery();
     this.unhook();
     this.unhook = () => {};
     this.buf = Buffer.alloc(0);
@@ -214,6 +223,30 @@ class ModelCall {
     this.resp?.destroy();
     this.up?.destroy();
     this.releaseIfDone();
+  }
+
+  /** Delivered bytes so far: those the socket has handed to the kernel (its own buffer excluded). */
+  private progress(): number {
+    const s = this.req.socket;
+    return s.bytesWritten - s.writableLength;
+  }
+
+  /** Starts timing a wait on delivery (once; a running timer keeps its period). `onStall` cuts the call. */
+  private watchDelivery(onStall: () => void): void {
+    if (this.deliveryTimer !== null) return;
+    this.delivered = this.progress();
+    const check = (): void => {
+      const now = this.progress();
+      if (now === this.delivered) { this.deliveryTimer = null; onStall(); return; }
+      this.delivered = now;
+      this.deliveryTimer = setTimeout(check, this.c.idleMs);
+    };
+    this.deliveryTimer = setTimeout(check, this.c.idleMs);
+  }
+
+  private stopDelivery(): void {
+    if (this.deliveryTimer !== null) clearTimeout(this.deliveryTimer);
+    this.deliveryTimer = null;
   }
 
   /** Refuse (before the response head) or cut (after it), log once, and close. */
@@ -339,14 +372,12 @@ class ModelCall {
       if (out === null) { this.fail(502, "key-in-response"); return; }
       if (out.length > 0 && !this.res.write(out)) {
         // While paused, the call waits on the client alone: the upstream may already have sent its last bytes and closed
-        // (its paused response then never emits `end`), so the client is idle-timed until it drains.
+        // (its paused response then never emits `end`), so delivery is timed until it drains.
         resp.pause();
-        this.res.setTimeout(this.c.idleMs);
-        this.res.once("timeout", this.onClientStall);
+        this.watchDelivery(() => this.fail(504, "idle-timeout"));
         this.res.once("drain", () => {
           if (this.closed) return;
-          this.res.removeListener("timeout", this.onClientStall);
-          this.res.setTimeout(0);
+          this.stopDelivery();
           resp.resume();
         });
       }
@@ -354,10 +385,11 @@ class ModelCall {
     resp.on("end", () => {
       if (this.closed) return;
       // Codex PR366-r2 (M2): the upstream is done and released, but the slot waits for the response's `close`; the last
-      // bytes may still be queued behind a client that stopped reading, so the client is idle-timed again until then.
+      // bytes may still be queued behind a client that stopped reading, so delivery is timed until then (design note
+      // "Delivery is timed by delivery", Codex PR369-r2: never by the socket's idle timer, which inbound bytes refresh).
       this.close();
-      this.res.setTimeout(this.c.idleMs, () => { this.decide("deny", "idle-timeout"); this.res.destroy(); });
       this.res.end(scan.end());
+      if (this.resOpen) this.watchDelivery(() => { this.decide("deny", "idle-timeout"); this.res.destroy(); });
     });
   }
 }
