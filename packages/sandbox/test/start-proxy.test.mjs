@@ -33,30 +33,42 @@ function keyDir(content = `${FILE_KEY}\n`) {
  * that leaves a listener bound fails its case without keeping the worker alive.
  */
 async function teardown(started) {
-  if (started === null || started === undefined || "error" in started) return;
-  await Promise.race([started.close().catch(() => undefined), new Promise((r) => setTimeout(r, 1_000))]);
-  for (const s of [started.proxy, started.model]) {
-    s.closeAllConnections();
-    if (s.listening) s.close();
+  // Pre-review (low): teardown never throws, so the sweep and fixture closes after it in each `t.after` always run, even
+  // when `close()` throws synchronously or the returned object lacks a listener.
+  try {
+    if (started === null || started === undefined || "error" in started) return;
+    await Promise.race([Promise.resolve().then(() => started.close()).catch(() => undefined), new Promise((r) => setTimeout(r, 1_000))]);
+    for (const s of [started.proxy, started.model]) {
+      s?.closeAllConnections?.();
+      if (s?.listening) s.close();
+    }
+  } catch {
+    // The sweep that follows reaches whatever is left.
   }
 }
 
 /**
  * Design note "Cleanup can reach what a start makes before it resolves" (Codex PR378-r3): a case takes this snapshot of
- * the process's listening servers before it calls `startProxy`, and its `t.after` (registered before that call) closes
- * every server bound since then, with its connections. So a start that binds a listener and then stalls, or a rollback
+ * the process's servers and sockets before it calls `startProxy`, and its `t.after` (registered before that call) closes
+ * every server bound and every socket opened since then. So a start that binds a listener and then stalls, or a rollback
  * that leaves one bound, is still closed when the case times out or fails, whatever `startProxy` returned or did not.
  * `_getActiveHandles` is Node's only way to reach a server the code under test did not return; it runs only in cleanup,
  * so a Node without it fails the case loudly (TypeError) rather than passing it.
  */
 function listeningServers() {
-  return new Set(process._getActiveHandles().filter((h) => h instanceof net.Server));
+  return new Set(process._getActiveHandles().filter((h) => h instanceof net.Server || h instanceof net.Socket));
 }
 function sweepSince(before) {
+  // Sockets too (pre-review low): a socket that went through CONNECT is no longer tracked by `closeAllConnections`, so
+  // every socket opened since the snapshot (a tunnel's proxy side, its dialled upstream, an echo server's accepted side) is
+  // destroyed here, not left to the proxy's own idle timer.
   for (const h of process._getActiveHandles()) {
-    if (!(h instanceof net.Server) || before.has(h)) continue;
-    if (typeof h.closeAllConnections === "function") h.closeAllConnections();
-    if (h.listening) h.close();
+    if (before.has(h)) continue;
+    if (h instanceof net.Socket) h.destroy();
+    else if (h instanceof net.Server) {
+      if (typeof h.closeAllConnections === "function") h.closeAllConnections();
+      if (h.listening) h.close();
+    }
   }
 }
 
