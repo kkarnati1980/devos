@@ -504,6 +504,42 @@ test("AT8 (design note \"A step's end is the daemon's, not the CLI's\"): after a
     assert.equal(l.runs.get(run(8)).state, "cleanup-failed");
     assert.equal(l.held, 1);
   }
+  // Design note "Confirmation has one budget, not an early exit" (Codex PR380-r3): after a timed-out `network create`,
+  // the first container listing fails and the network is not there yet; it appears in a later settle round and is
+  // still removed by id. The run stays unconfirmed (the failed listing), slot held.
+  {
+    let netLs = 0;
+    let netGone = false;
+    let psCalls = 0;
+    const fd = fakeDocker((a) => {
+      if (a[0] === "network" && a[1] === "create") return { code: null, stdout: "", timeout: true };
+      if (a[0] === "ps") { psCalls += 1; return psCalls === 1 ? { code: 1, stdout: "", timeout: false } : { code: 0, stdout: "", timeout: false }; }
+      if (a[0] === "network" && a[1] === "ls") { netLs += 1; return { code: 0, stdout: netLs >= 2 && !netGone ? `${ID}\n` : "", timeout: false }; }
+      if (a[0] === "network" && a[1] === "rm" && a[3] === ID) { netGone = true; return { code: 0, stdout: "", timeout: false }; }
+      return null;
+    });
+    const { l } = launcher(fd);
+    assert.equal((await l.handle(start(9))).ok, false);
+    await until(() => l.runs.get(run(9)).state !== "cleaning");
+    assert.ok(netGone, "the network that appeared in a later round is removed");
+    assert.equal(labelChecksOf(fd.calls, 9).filter((c) => c[0] === "ps").length, 3, "every settle round runs after a failed listing");
+    assert.equal(l.runs.get(run(9)).state, "cleanup-failed");
+    assert.equal(l.held, 1);
+  }
+  // A hung daemon is bounded by the one budget: the first listing takes it all and nothing after it waits again.
+  {
+    const fd = fakeDocker((a, ms) => {
+      if (a[0] === "network" && a[1] === "create") return { code: null, stdout: "", timeout: true };
+      if (a[0] === "ps" || (a[0] === "network" && a[1] === "ls")) return new Promise((r) => setTimeout(() => r({ code: null, stdout: "", timeout: true }), ms));
+      return null;
+    });
+    const { l } = launcher(fd, { rmTimeoutMs: 150 });
+    const t0 = Date.now();
+    await l.handle(start("a"));
+    await until(() => l.runs.get(run("a")).state !== "cleaning");
+    assert.equal(l.runs.get(run("a")).state, "cleanup-failed");
+    assert.ok(Date.now() - t0 < 900, `label checks bounded by one budget (took ${Date.now() - t0} ms)`);
+  }
   // Without a timed-out step, one label check follows the removals.
   {
     const fd = fakeDocker();
@@ -548,11 +584,14 @@ test("AT8 (pre-review r3): after its answer, a client that never ends its side i
   const srv = l.server();
   const sockPath = path.join(os.tmpdir(), `sbd-idle-${process.pid}.sock`);
   rmSync(sockPath, { force: true });
+  // Codex PR380-r3: teardown is registered before `listen`, so a server that binds but never reports ready is still ended.
+  const clients = [];
+  t.after(() => { for (const x of clients) x.destroy(); srv.close(); rmSync(sockPath, { force: true }); });
   srv.listen(sockPath);
   await once(srv, "listening");
   // allowHalfOpen: the client keeps its side open after the server's FIN, as a client that never ends would.
   const c = net.connect({ path: sockPath, allowHalfOpen: true });
-  t.after(() => { c.destroy(); srv.close(); rmSync(sockPath, { force: true }); });
+  clients.push(c);
   let out = "";
   c.setEncoding("utf8");
   c.on("data", (d) => { out += d; });

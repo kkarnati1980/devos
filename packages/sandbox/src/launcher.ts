@@ -184,13 +184,20 @@ class Run {
    * Design note "A step's end is the daemon's, not the CLI's" (Codex PR376-r2): a killed CLI does not stop the daemon,
    * which can still finish a `create` after the removals ran (they exit 0 for an object not there yet). So after the
    * removals, the run's objects are listed by its label: anything found is removed by id and the list is checked again.
-   * After a timed-out step the check is repeated `settleChecks` times, `settleMs` apart. Any check that fails or still
-   * finds something leaves the run unconfirmed (`cleanup-failed`, slot held).
+   * After a timed-out step the check is repeated `settleChecks` times, `settleMs` apart, every round running even after
+   * a failed one. Any check that fails or still finds something leaves the run unconfirmed (`cleanup-failed`, slot held).
    */
   async #confirmGone(): Promise<boolean> {
     const label = `label=io.devos.sandbox.run=${this.runId}`;
+    // Design note "Confirmation has one budget, not an early exit" (Codex PR380-r3): every settle round runs, since a
+    // late object can appear in any of them; what bounds a hung daemon is one budget (`rmMs`) for the whole label
+    // check, each call getting at most what is left of it. Once the budget is spent the run is unconfirmed.
+    const until = this.l.clock.now() + this.l.rmMs;
+    const left = (): number => until - this.l.clock.now();
     const ok = async (argv: string[]): Promise<DockerResult | null> => {
-      const r = await Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)).catch(() => null);
+      const ms = left();
+      if (ms <= 0) return null;
+      const r = await Promise.resolve().then(() => this.l.docker(argv, Math.min(this.l.rmMs, Math.ceil(ms)))).catch(() => null);
       return r === null || r.timeout || r.code !== 0 ? null : r;
     };
     const ids = async (argv: string[]): Promise<string[] | null> => {
@@ -219,9 +226,6 @@ class Run {
         const again = await ids(k.list);
         if (again === null || again.length > 0) confirmed = false;
       }
-      // Both kinds were tried this round; once the run is unconfirmed, further rounds cannot confirm it, so they are
-      // skipped (pre-review r3, low: a hung daemon would otherwise cost every remaining listing its full rm limit).
-      if (!confirmed) break;
     }
     return confirmed;
   }
