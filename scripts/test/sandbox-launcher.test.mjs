@@ -165,6 +165,17 @@ test("AT8: a run's sandbox, proxy and network are removed once after exit, failu
     assert.ok(fd.calls.every((c) => c[0] === "image"));
     assert.deepEqual(keys.puts, []);
   }
+  // Codex PR380-r1: the sandbox image is checked too, not only the proxy image (inspected first). A valid proxy config and
+  // a sandbox image with a volume or an undeclared env value starts nothing.
+  for (const bad of [{ Volumes: { "/x": {} } }, { Env: ["EXTRA=1"] }]) {
+    const fd = fakeDocker((argv) => (argv[0] === "image" ? { code: 0, stdout: JSON.stringify(argv.includes(CAT.images.builder) ? bad : { Env: [] }), timeout: false } : null));
+    const { l, keys } = launcher(fd);
+    const a = await l.handle(start(4));
+    assert.deepEqual([a.ok, a.reason], [false, "bad_image"], JSON.stringify(bad));
+    assert.equal(fd.calls.filter((c) => c[0] === "image").length, 2, "both images were inspected");
+    assert.ok(fd.calls.every((c) => c[0] === "image"), "nothing created");
+    assert.deepEqual(keys.puts, []);
+  }
 });
 
 test("AT10: a start beyond caps.concurrent is busy and runs nothing; a cleaning run holds its slot", { timeout: 20_000 }, async () => {
@@ -356,6 +367,24 @@ test("AT8: a client that ends its side after its request still gets the answer",
   assert.deepEqual(JSON.parse(await ask(`${JSON.stringify({ op: "cancel", runId: run(6) })}\n`)), { ok: true, runId: run(6) });
   // A FIN before a whole request is refused.
   assert.equal(await ask('{"op":"list"}'), '{"ok":false,"error":"bad_request"}\n');
+  // Codex PR380-r1: one request per connection. A peer that keeps writing after its answer (without ending its side) is
+  // cut at its next bytes, not held until it goes idle.
+  // Half-open on the client too, so it does not end its side when the answer's FIN arrives.
+  const chatty = net.connect({ path: sockPath, allowHalfOpen: true });
+  const closed = new Promise((r) => chatty.once("close", () => r("closed")));
+  clients.push(chatty);
+  chatty.on("error", () => {});
+  let got = "";
+  chatty.setEncoding("utf8");
+  chatty.on("data", (d) => { got += d; });
+  chatty.write('{"op":"list"}\n');
+  for (let i = 0; i < 200 && !got.endsWith("\n"); i++) await new Promise((r) => setTimeout(r, 5));
+  assert.match(got, /^\{"ok":true/);
+  const writer = setInterval(() => { if (!chatty.destroyed) chatty.write(" "); }, 20);
+  t.after(() => clearInterval(writer));
+  const outcome = await Promise.race([closed, new Promise((r) => setTimeout(() => r("open"), 2_000))]);
+  clearInterval(writer);
+  assert.equal(outcome, "closed", "bytes after the answer close the connection well before the 5 s idle limit");
 });
 
 test("AT8 (design note \"A step's end is the daemon's, not the CLI's\"): after a timed-out step, cleanup confirms by label that nothing of the run is left", { timeout: 20_000 }, async () => {
@@ -397,6 +426,25 @@ test("AT8 (design note \"A step's end is the daemon's, not the CLI's\"): after a
     await l.handle(start(3));
     await until(() => l.runs.get(run(3)).state !== "cleaning");
     assert.equal(l.runs.get(run(3)).state, "cleanup-failed", JSON.stringify(out));
+  }
+  // Design note "An unknown end is unsure" (Codex PR380-r1): a step whose CLI ended with no exit code (killed before its
+  // limit, or failed to spawn), or whose driver threw, gets the same settle checks as a timed-out step: the container
+  // the daemon finishes later is found and removed by id.
+  for (const [name, outcome] of [["no exit code", () => ({ code: null, stdout: "", timeout: false })], ["driver threw", () => Promise.reject(new Error("spawn"))]]) {
+    let psCalls = 0;
+    let removed = false;
+    const fd = fakeDocker((a) => {
+      if (a[0] === "ps") { psCalls += 1; return { code: 0, stdout: psCalls >= 2 && !removed ? `${ID}\n` : "", timeout: false }; }
+      if (a[0] === "rm" && a[2] === ID) { removed = true; return { code: 0, stdout: `${ID}\n`, timeout: false }; }
+      return a[0] === "network" && a[1] === "connect" ? outcome() : null;
+    });
+    const { l } = launcher(fd);
+    assert.equal((await l.handle(start(5))).ok, false, name);
+    await until(() => l.runs.get(run(5)).state !== "cleaning");
+    assert.ok(fd.calls.some((c) => c[0] === "rm" && c[1] === "-f" && c[2] === ID), `${name}: the late container is removed by id`);
+    assert.equal(labelChecksOf(fd.calls, 5).filter((c) => c[0] === "ps").length, 4, `${name}: settle checks as after a timeout`);
+    assert.equal(l.runs.get(run(5)).state, "ended", name);
+    assert.equal(l.held, 0, name);
   }
   // Without a timed-out step, one label check follows the removals.
   {

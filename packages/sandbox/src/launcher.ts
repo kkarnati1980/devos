@@ -97,13 +97,23 @@ class Run {
 
   #overdue(): boolean { return this.l.clock.now() >= this.#deadline; }
 
-  /** Runs one step as the run's step in flight, so cleanup can wait for it. */
-  async #run<T>(p: Promise<T>): Promise<T> {
+  /**
+   * Runs one step as the run's step in flight, so cleanup can wait for it.
+   * Design note "An unknown end is unsure" (Codex PR380-r1): only a step whose CLI exited with a code is known to have
+   * ended at the daemon. A timeout, an exit with no code (the CLI killed or failed to spawn) or a driver that throws
+   * leaves the run unsure, so cleanup re-checks by label as after a timeout. The key copy is not a Docker step (`docker`
+   * false); its own late-copy rule covers it.
+   */
+  async #run<T>(p: Promise<T>, docker = true): Promise<T> {
     this.#step = p;
     try {
       const v = await p;
-      if (typeof v === "object" && v !== null && (v as { timeout?: unknown }).timeout === true) this.#unsure = true;
+      const r = (typeof v === "object" && v !== null ? v : {}) as { timeout?: unknown; code?: unknown };
+      if (docker && (r.timeout === true || typeof r.code !== "number")) this.#unsure = true;
       return v;
+    } catch (e) {
+      if (docker) this.#unsure = true;
+      throw e;
     } finally { this.#step = null; }
   }
 
@@ -143,7 +153,7 @@ class Run {
     this.#keyPut = put;
     put.then(() => { this.#keySettled = true; }, () => { this.#keySettled = true; });
     let keyed: "ok" | "failed" | "timeout";
-    try { keyed = await this.#run(this.l.bounded(put.then(() => "ok" as const))); } catch { return this.end("key-failed"); }
+    try { keyed = await this.#run(this.l.bounded(put.then(() => "ok" as const)), false); } catch { return this.end("key-failed"); }
     if (keyed === "timeout") return this.end("timeout");
     for (const argv of [...plan.steps, ["start", plan.names.sandbox]]) {
       if (this.#ending) return;
@@ -347,9 +357,11 @@ export class Launcher {
     return net.createServer({ allowHalfOpen: true }, (sock) => {
       let buf = Buffer.alloc(0);
       let done = false;
+      let answered = false;
       sock.setTimeout(this.#idleMs, () => sock.destroy());
       const reply = (a: Answer): void => {
         if (sock.destroyed) return;
+        answered = true;
         // The idle timer runs again once the answer is sent (pre-review r3, low): with half-open allowed, a client that
         // never ends its side would otherwise hold the socket for good.
         sock.setTimeout(this.#idleMs, () => sock.destroy());
@@ -360,6 +372,10 @@ export class Launcher {
       sock.on("end", () => { if (!done) { done = true; reply({ ok: false, error: "bad_request" }); } });
       // The 4 KiB cap counts bytes (pre-review c1), not UTF-16 units.
       sock.on("data", (d: Buffer) => {
+        // One request per connection (Codex PR380-r1): bytes after the answer end the connection at once, so a peer that
+        // keeps writing cannot hold a completed socket. Bytes after the request but before the answer are ignored; the
+        // answer is bounded by the start's own steps, and then this rule applies.
+        if (answered) { sock.destroy(); return; }
         if (done) return;
         buf = Buffer.concat([buf, d]);
         const nl = buf.indexOf(0x0a);
