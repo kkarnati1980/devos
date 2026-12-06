@@ -36,9 +36,12 @@ function fakeDocker(behave = () => null) {
 function launcher(fd, extra = {}) {
   const logs = [];
   const keys = { puts: [], removes: [], async put(id) { this.puts.push(id); }, async remove(id) { this.removes.push(id); } };
-  const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: (e) => logs.push(e), ...extra });
+  // The label re-checks after a timed-out step are 10 ms apart here (5 s in production) so the cases stay fast.
+  const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: (e) => logs.push(e), settleMs: 10, ...extra });
   return { l, logs, keys };
 }
+/** Cleanup's label checks (design note "A step's end is the daemon's, not the CLI's"): `ps` and `network ls` for the run's label. */
+const labelChecksOf = (calls, n) => calls.filter((a) => (a[0] === "ps" || (a[0] === "network" && a[1] === "ls")) && a.at(-1) === `label=io.devos.sandbox.run=${run(n)}`);
 const cleanupOf = (calls, n) => calls.filter((a) => (a[0] === "rm" || (a[0] === "network" && a[1] === "rm")) && a.at(-1).includes(run(n)));
 const until = async (f) => { for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(f()); };
 
@@ -74,7 +77,7 @@ test("AT8: a run's sandbox, proxy and network are removed once after exit, failu
     // ADR-0011 (pre-review c1): every call is timed. Preflight and steps get the 30 s call limit, every cleanup call
     // the 60 s rm limit, and only `docker wait` gets the rest of the wall clock.
     fd.calls.forEach((c, i) => {
-      const isCleanup = cleanupOf([c], 0).length === 1;
+      const isCleanup = cleanupOf([c], 0).length === 1 || labelChecksOf([c], 0).length === 1;
       const want = c[0] === "wait" ? null : isCleanup ? 60_000 : 30_000;
       if (want === null) assert.ok(fd.times[i] > 44 * 60_000 && fd.times[i] <= 45 * 60_000 + 1_000, `wait timeout ${fd.times[i]}`);
       else assert.equal(fd.times[i], want, `timeout of ${c.slice(0, 2).join(" ")}`);
@@ -244,7 +247,7 @@ test("AT8 (design note \"A deadline is checked, not only timed\"): a step that r
     assert.deepEqual([a.ok, a.reason], [false, "wall-clock"], at);
     await until(() => l.runs.get(run(0)).state === "ended");
     const lateIdx = fd.calls.findIndex((c, i) => late(c) && fd.calls.slice(0, i + 1).filter(late).length === nth + 1);
-    const after = fd.calls.slice(lateIdx + 1).filter((c) => cleanupOf([c], 0).length === 0);
+    const after = fd.calls.slice(lateIdx + 1).filter((c) => cleanupOf([c], 0).length === 0 && labelChecksOf([c], 0).length === 0);
     assert.deepEqual(after, [], `${at}: nothing but cleanup runs after the late step`);
     const inPreflight = at === "preflight" || at === "last preflight";
     assert.equal(cleanupOf(fd.calls, 0).length, inPreflight ? 0 : 3, `${at}: cleanup once`);
@@ -320,6 +323,168 @@ test("AT8 (design note \"An end is confirmed, not assumed\"): an unconfirmed rem
   assert.equal((await l.handle(start(5))).ok, true);
   assert.equal((await l.handle({ op: "cancel", runId: run(5) })).error, "cleanup-failed");
   assert.equal(l.held, 1);
+});
+
+test("AT8 (design note \"A step's end is the daemon's, not the CLI's\"): after a timed-out step, cleanup confirms by label that nothing of the run is left", { timeout: 20_000 }, async () => {
+  const timedOut = (a) => (a[0] === "network" && a[1] === "connect" ? { code: null, stdout: "", timeout: true } : null);
+  const ID = "c".repeat(64);
+  // The daemon finishes the killed create after the removals: the run's container appears at the second label check.
+  {
+    let psCalls = 0;
+    let removed = false;
+    const fd = fakeDocker((a) => {
+      if (a[0] === "ps") { psCalls += 1; return { code: 0, stdout: psCalls >= 2 && !removed ? `${ID}\n` : "", timeout: false }; }
+      if (a[0] === "rm" && a[2] === ID) { removed = true; return { code: 0, stdout: `${ID}\n`, timeout: false }; }
+      return timedOut(a);
+    });
+    const { l, logs } = launcher(fd);
+    const a = await l.handle(start(1));
+    assert.deepEqual([a.ok, a.reason], [false, "timeout"]);
+    await until(() => l.runs.get(run(1)).state === "ended");
+    assert.ok(fd.calls.some((c) => c[0] === "rm" && c[1] === "-f" && c[2] === ID), "the late container is removed by id");
+    assert.equal(labelChecksOf(fd.calls, 1).filter((c) => c[0] === "ps").length, 4, "three settle checks, plus one re-check after the removal");
+    assert.deepEqual(logs.map((e) => [e.event, e.reason]), [["ended", "timeout"]]);
+    assert.equal(l.held, 0);
+  }
+  // A network that is still there after its removal by id keeps the run unconfirmed: slot held, cancel fails.
+  {
+    const fd = fakeDocker((a) => (a[0] === "network" && a[1] === "ls" ? { code: 0, stdout: `${ID}\n`, timeout: false } : timedOut(a)));
+    const { l } = launcher(fd);
+    assert.equal((await l.handle(start(2))).ok, false);
+    await until(() => l.runs.get(run(2)).state !== "cleaning");
+    assert.equal(l.runs.get(run(2)).state, "cleanup-failed");
+    assert.ok(fd.calls.some((c) => c[0] === "network" && c[1] === "rm" && c[2] === "-f" && c[3] === ID));
+    assert.equal(l.held, 1);
+    assert.equal((await l.handle({ op: "cancel", runId: run(2) })).error, "cleanup-failed");
+  }
+  // A label check that fails (or prints something that is not an id) is unconfirmed too.
+  for (const out of [{ code: 1, stdout: "", timeout: false }, { code: 0, stdout: "Error: daemon\n", timeout: false }]) {
+    const fd = fakeDocker((a) => (a[0] === "ps" ? out : timedOut(a)));
+    const { l } = launcher(fd);
+    await l.handle(start(3));
+    await until(() => l.runs.get(run(3)).state !== "cleaning");
+    assert.equal(l.runs.get(run(3)).state, "cleanup-failed", JSON.stringify(out));
+  }
+  // Design note "An unknown end is unsure" (Codex PR380-r1): a step whose CLI exited non-zero or with no exit code (killed before its
+  // limit, or failed to spawn), or whose driver threw, gets the same settle checks as a timed-out step: the container
+  // the daemon finishes later is found and removed by id.
+  for (const [name, outcome] of [["no exit code", () => ({ code: null, stdout: "", timeout: false })], ["driver threw", () => Promise.reject(new Error("spawn"))], ["non-zero exit", () => ({ code: 1, stdout: "", timeout: false })]]) {
+    let psCalls = 0;
+    let removed = false;
+    const fd = fakeDocker((a) => {
+      if (a[0] === "ps") { psCalls += 1; return { code: 0, stdout: psCalls >= 2 && !removed ? `${ID}\n` : "", timeout: false }; }
+      if (a[0] === "rm" && a[2] === ID) { removed = true; return { code: 0, stdout: `${ID}\n`, timeout: false }; }
+      return a[0] === "network" && a[1] === "connect" ? outcome() : null;
+    });
+    const { l } = launcher(fd);
+    assert.equal((await l.handle(start(5))).ok, false, name);
+    await until(() => l.runs.get(run(5)).state !== "cleaning");
+    assert.ok(fd.calls.some((c) => c[0] === "rm" && c[1] === "-f" && c[2] === ID), `${name}: the late container is removed by id`);
+    assert.equal(labelChecksOf(fd.calls, 5).filter((c) => c[0] === "ps").length, 4, `${name}: settle checks as after a timeout`);
+    assert.equal(l.runs.get(run(5)).state, "ended", name);
+    assert.equal(l.held, 0, name);
+  }
+  // Design note "A driver is reached only through a promise" (Codex PR380-r2): a driver that throws synchronously (not
+  // a rejected promise) takes the same unsure path, so the late container is still found and removed.
+  {
+    let psCalls = 0;
+    let removed = false;
+    const fd = fakeDocker((a) => {
+      if (a[0] === "ps") { psCalls += 1; return { code: 0, stdout: psCalls >= 2 && !removed ? `${ID}\n` : "", timeout: false }; }
+      if (a[0] === "rm" && a[2] === ID) { removed = true; return { code: 0, stdout: `${ID}\n`, timeout: false }; }
+      return null;
+    });
+    const docker = (argv, ms) => {
+      if (argv[0] === "network" && argv[1] === "connect") { fd.calls.push(argv); throw new Error("spawn EAGAIN"); }
+      return fd.docker(argv, ms);
+    };
+    const { l } = launcher({ docker });
+    assert.equal((await l.handle(start(6))).ok, false);
+    await until(() => l.runs.get(run(6)).state !== "cleaning");
+    assert.ok(fd.calls.some((c) => c[0] === "rm" && c[1] === "-f" && c[2] === ID), "sync throw: the late container is removed by id");
+    assert.equal(labelChecksOf(fd.calls, 6).filter((c) => c[0] === "ps").length, 4, "sync throw: settle checks as after a timeout");
+    assert.equal(l.runs.get(run(6)).state, "ended");
+    assert.equal(l.held, 0);
+  }
+  // Design note "Each listing stands on its own" (Codex PR380-r2): a failed container listing still lets the network the
+  // network listing found be removed by id; the run stays unconfirmed (slot held) because the containers were not checked.
+  for (const failedPs of [{ code: 1, stdout: "", timeout: false }, { code: null, stdout: "", timeout: true }]) {
+    let netGone = false;
+    const fd = fakeDocker((a) => {
+      if (a[0] === "ps") return failedPs;
+      if (a[0] === "network" && a[1] === "ls") return { code: 0, stdout: netGone ? "" : `${ID}\n`, timeout: false };
+      if (a[0] === "network" && a[1] === "rm" && a[3] === ID) { netGone = true; return { code: 0, stdout: "", timeout: false }; }
+      return null;
+    });
+    const { l } = launcher(fd);
+    assert.equal((await l.handle(start(7))).ok, true);
+    await l.handle({ op: "cancel", runId: run(7) });
+    assert.ok(fd.calls.some((c) => c[0] === "network" && c[1] === "rm" && c[2] === "-f" && c[3] === ID), `${JSON.stringify(failedPs)}: the found network is removed`);
+    assert.ok(netGone);
+    assert.equal(l.runs.get(run(7)).state, "cleanup-failed");
+    assert.equal(l.held, 1);
+  }
+  // And the other way round: a failed network listing still lets a found container be removed.
+  {
+    let cGone = false;
+    const fd = fakeDocker((a) => {
+      if (a[0] === "ps") return { code: 0, stdout: cGone ? "" : `${ID}\n`, timeout: false };
+      if (a[0] === "network" && a[1] === "ls") return { code: 1, stdout: "", timeout: false };
+      if (a[0] === "rm" && a[2] === ID) { cGone = true; return { code: 0, stdout: "", timeout: false }; }
+      return null;
+    });
+    const { l } = launcher(fd);
+    assert.equal((await l.handle(start(8))).ok, true);
+    await l.handle({ op: "cancel", runId: run(8) });
+    assert.ok(cGone, "the found container is removed");
+    assert.equal(l.runs.get(run(8)).state, "cleanup-failed");
+    assert.equal(l.held, 1);
+  }
+  // Design note "Confirmation has one budget, not an early exit" (Codex PR380-r3): after a timed-out `network create`,
+  // the first container listing fails and the network is not there yet; it appears in a later settle round and is
+  // still removed by id. The run stays unconfirmed (the failed listing), slot held.
+  {
+    let netLs = 0;
+    let netGone = false;
+    let psCalls = 0;
+    const fd = fakeDocker((a) => {
+      if (a[0] === "network" && a[1] === "create") return { code: null, stdout: "", timeout: true };
+      if (a[0] === "ps") { psCalls += 1; return psCalls === 1 ? { code: 1, stdout: "", timeout: false } : { code: 0, stdout: "", timeout: false }; }
+      if (a[0] === "network" && a[1] === "ls") { netLs += 1; return { code: 0, stdout: netLs >= 2 && !netGone ? `${ID}\n` : "", timeout: false }; }
+      if (a[0] === "network" && a[1] === "rm" && a[3] === ID) { netGone = true; return { code: 0, stdout: "", timeout: false }; }
+      return null;
+    });
+    const { l } = launcher(fd);
+    assert.equal((await l.handle(start(9))).ok, false);
+    await until(() => l.runs.get(run(9)).state !== "cleaning");
+    assert.ok(netGone, "the network that appeared in a later round is removed");
+    assert.equal(labelChecksOf(fd.calls, 9).filter((c) => c[0] === "ps").length, 3, "every settle round runs after a failed listing");
+    assert.equal(l.runs.get(run(9)).state, "cleanup-failed");
+    assert.equal(l.held, 1);
+  }
+  // A hung daemon is bounded by the one budget: the first listing takes it all and nothing after it waits again.
+  {
+    const fd = fakeDocker((a, ms) => {
+      if (a[0] === "network" && a[1] === "create") return { code: null, stdout: "", timeout: true };
+      if (a[0] === "ps" || (a[0] === "network" && a[1] === "ls")) return new Promise((r) => setTimeout(() => r({ code: null, stdout: "", timeout: true }), ms));
+      return null;
+    });
+    const { l } = launcher(fd, { rmTimeoutMs: 150 });
+    const t0 = Date.now();
+    await l.handle(start("a"));
+    await until(() => l.runs.get(run("a")).state !== "cleaning");
+    assert.equal(l.runs.get(run("a")).state, "cleanup-failed");
+    assert.ok(Date.now() - t0 < 900, `label checks bounded by one budget (took ${Date.now() - t0} ms)`);
+  }
+  // Without a timed-out step, one label check follows the removals.
+  {
+    const fd = fakeDocker();
+    const { l } = launcher(fd);
+    assert.equal((await l.handle(start(4))).ok, true);
+    await l.handle({ op: "cancel", runId: run(4) });
+    assert.equal(l.runs.get(run(4)).state, "ended");
+    assert.deepEqual(labelChecksOf(fd.calls, 4).map((c) => c.slice(0, 2)), [["ps", "-a"], ["network", "ls"]]);
+  }
 });
 
 test("AT8 (Codex PR376-r2): a key copy that never returns is cut at the call limit, and a late copy is removed when it settles", { timeout: 20_000 }, async () => {
