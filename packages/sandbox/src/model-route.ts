@@ -321,7 +321,7 @@ class ModelCall {
     this.connectTimer = null;
     const key = this.c.o.modelKey;
     if (headersLeakKey(resp.headers, key)) { this.fail(502, "key-in-response"); return; }
-    const scan = new KeyScan(Buffer.from(key, "utf8"));
+    const scan = new KeyScan(key);
     this.res.writeHead(resp.statusCode ?? 502, responseHeaders(resp.headers));
     this.decide("allow", "model-route");
     resp.on("data", (d: Buffer) => {
