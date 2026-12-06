@@ -167,40 +167,46 @@ test("AT6: a missing, unreadable or bad key file is a start failure with nothing
   const cases = [["missing", null, "key file unreadable"], ["bad content", "has space\n", "key file content"]];
   if (process.getuid?.() !== 0) cases.push(["unreadable", `${FILE_KEY}\n`, "key file unreadable"]);
   for (const [name, content, reason] of cases) {
-    await t.test(name, async () => {
+    await t.test(name, async (st) => {
       const k = keyDir(content);
       if (name === "unreadable") chmodSync(k.file, 0o000);
       const port = await freePort();
-      try {
-        const r = await startProxy({ env: env(), keyFile: k.file, proxyPort: port, modelPort: 0, host: "127.0.0.1", report: () => {} });
-        assert.deepEqual(r, { error: reason });
-        // Nothing listens on the requested port: binding it succeeds.
-        const probe = net.createServer().listen(port, "127.0.0.1");
-        await once(probe, "listening");
-        await new Promise((res) => probe.close(res));
-      } finally {
+      // Pre-review (medium): a start that wrongly succeeds is closed again, so it fails this case instead of keeping
+      // the worker alive.
+      let r = null;
+      st.after(async () => {
+        if (r !== null && !("error" in r)) await r.close();
         rmSync(k.dir, { recursive: true, force: true });
-      }
+      });
+      r = await startProxy({ env: env(), keyFile: k.file, proxyPort: port, modelPort: 0, host: "127.0.0.1", report: () => {} });
+      assert.deepEqual("error" in r ? r : { started: true }, { error: reason });
+      // Nothing listens on the requested port: binding it succeeds.
+      const probe = net.createServer().listen(port, "127.0.0.1");
+      await once(probe, "listening");
+      await new Promise((res) => probe.close(res));
     });
   }
 });
 
-test("AT6: a busy model port is a start failure that names the port, and the CONNECT listener is closed again", { timeout: 20_000 }, async () => {
+test("AT6: a busy model port is a start failure that names the port, and the CONNECT listener is closed again", { timeout: 20_000 }, async (t) => {
+  // Pre-review (medium): a rollback that leaves the CONNECT listener open fails the probe below; that listener is not
+  // reachable from here, so the package's `node --test --test-force-exit` ends the worker once the tests are done.
   const k = keyDir();
   const busy = net.createServer().listen(0, "127.0.0.1");
   await once(busy, "listening");
   const busyPort = busy.address().port;
   const proxyPort = await freePort();
-  try {
-    const r = await startProxy({ env: env(), keyFile: k.file, proxyPort, modelPort: busyPort, host: "127.0.0.1", report: () => {} });
-    assert.deepEqual(r, { error: `port ${busyPort} EADDRINUSE` });
-    const probe = net.createServer().listen(proxyPort, "127.0.0.1");
-    await once(probe, "listening");
-    await new Promise((res) => probe.close(res));
-  } finally {
+  let r = null;
+  t.after(async () => {
+    if (r !== null && !("error" in r)) await r.close();
     busy.close();
     rmSync(k.dir, { recursive: true, force: true });
-  }
+  });
+  r = await startProxy({ env: env(), keyFile: k.file, proxyPort, modelPort: busyPort, host: "127.0.0.1", report: () => {} });
+  assert.deepEqual("error" in r ? r : { started: true }, { error: `port ${busyPort} EADDRINUSE` });
+  const probe = net.createServer().listen(proxyPort, "127.0.0.1");
+  await once(probe, "listening");
+  await new Promise((res) => probe.close(res));
 });
 
 test("AT6: the built entry point exits 1 with one start-failed line when its key file is missing", { timeout: 20_000 }, async (t) => {
@@ -308,7 +314,11 @@ test("AT6: close() ends open connections instead of waiting for their clients", 
   // Design note "Closing ends every connection" (Codex PR375-r1): a model upload that keeps sending within the idle limit
   // and an open CONNECT tunnel must not hold close() (or the start rollback, which uses the same close) open.
   const fake = await fakeModel();
-  const echo = net.createServer((c) => { c.on("error", () => {}); c.pipe(c); });
+  // The upstream side is watched too (pre-review low): close() must release the tunnel's dial. The model call has no
+  // upstream yet, because the route sends a body upstream only once it has all of it (design note "The body has one buffer").
+  const upstreams = [];
+  fake.server.on("connection", (c) => upstreams.push(c));
+  const echo = net.createServer((c) => { upstreams.push(c); c.on("error", () => {}); c.pipe(c); });
   echo.listen(0, "127.0.0.1");
   await once(echo, "listening");
   const k = keyDir();
@@ -350,12 +360,20 @@ test("AT6: close() ends open connections instead of waiting for their clients", 
   assert.match(String(head), /^HTTP\/1\.1 200 /);
   await new Promise((r) => setTimeout(r, 300)); // the upload is flowing
   assert.equal(upload.destroyed, false);
-  const closedAll = Promise.all([once(upload, "close"), once(tunnel, "close")]);
+  assert.equal(upstreams.length, 1, "the tunnel's dial is the one upstream connection; the upload is still being buffered");
+  // Only `close` is awaited: a destroyed peer may be seen as a reset (ECONNRESET) or a FIN, and either ends the connection.
+  const closed = (c) => new Promise((r) => { if (c.destroyed) r(); else c.once("close", () => r()); });
+  const closedAll = Promise.all([closed(upload), closed(tunnel)]);
+  const upstreamsClosed = Promise.all(upstreams.map(closed));
   const outcome = await Promise.race([started.close().then(() => "closed"), new Promise((r) => setTimeout(() => r("still waiting"), 3_000))]);
+  clearInterval(timer);
+  timer = null;
   assert.equal(outcome, "closed", "close() resolves without waiting for the clients");
   assert.equal(started.model.listening, false);
   assert.equal(started.proxy.listening, false);
   const ended = await Promise.race([closedAll.then(() => "ended"), new Promise((r) => setTimeout(() => r("open"), 3_000))]);
   assert.equal(ended, "ended", "both client connections were ended by close()");
+  const released = await Promise.race([upstreamsClosed.then(() => "released"), new Promise((r) => setTimeout(() => r("held"), 3_000))]);
+  assert.equal(released, "released", "the tunnel's upstream dial was released");
   started = null;
 });
