@@ -736,3 +736,54 @@ test("AT7 (design note \"A tunnel is idle only when both directions are\", pre-r
     srv.close();
   }
 });
+
+test("AT5 (pre-review r2): a held upload while draining releases the upstream but never truncates a response the client is still reading", async () => {
+  const IDLE = 300;
+  const SIZE = 2 * 1024 * 1024;
+  const p = proxy({ idleTimeoutMs: IDLE });
+  let upGone = 0;
+  p.opts.dial = () => {
+    const fake = new Duplex({
+      allowHalfOpen: true,
+      read() {},
+      // Answers the ClientHello with 2 MiB and ends; never takes another upload chunk.
+      write(_c, _e, cb) { if (!fake.answered) { fake.answered = true; fake.push(Buffer.alloc(SIZE, 3)); fake.push(null); cb(); } },
+      destroy(_e, cb) { upGone = Date.now(); cb(); },
+    });
+    fake.on("error", () => {});
+    fake.setTimeout = () => fake;
+    setImmediate(() => fake.emit("connect"));
+    return fake;
+  };
+  const srv = connectServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const t = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) }, { allowHalfOpen: true });
+    let got = 0;
+    let ended = false;
+    let err = null;
+    t.socket.on("error", (e) => { err = e.code; });
+    t.socket.on("end", () => { ended = true; });
+    t.socket.pause();
+    t.socket.on("readable", () => {});
+    t.socket.write(hello("listed.example"));
+    // A slow reader (64 KiB every 50 ms) that keeps uploading once the answer starts.
+    let sent = false;
+    const iv = setInterval(() => {
+      const c = t.socket.read(64 * 1024) ?? t.socket.read();
+      if (c !== null) got += c.length;
+      if (got > 0 && !sent) { sent = true; t.socket.write(Buffer.alloc(1024 * 1024, 9)); }
+    }, 50);
+    const start = Date.now();
+    while (!ended && err === null && Date.now() - start < 8000) await new Promise((r) => setTimeout(r, 25));
+    clearInterval(iv);
+    assert.equal(err, null);
+    assert.equal(got, SIZE, "every response byte arrived");
+    assert.ok(ended, "then the proxy's end");
+    assert.ok(upGone > 0, "the upstream, which no longer took the upload, was released");
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["allow listed"]);
+    t.socket.destroy();
+  } finally {
+    srv.close();
+  }
+});

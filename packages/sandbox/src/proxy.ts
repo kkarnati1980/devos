@@ -105,6 +105,7 @@ class Relay {
     this.from.pause();
     this.onProgress();
     const next = (i: number): void => {
+      // A destroyed receiver leaves the chunk held; the attempt ends on that socket's close or error, stopping this relay.
       if (this.to.destroyed || this.stopped) return;
       if (i >= d.length) {
         this.held -= 1;
@@ -133,7 +134,7 @@ type State = "checking" | "resolving" | "dialling" | "awaiting-hello" | "relayin
 type Event =
   | { t: "lookup-ok"; addresses: string[] } | { t: "lookup-failed" } | { t: "lookup-timeout" } | { t: "connect-timeout" }
   | { t: "up-connect" } | { t: "up-end" } | { t: "up-close"; hadError: boolean } | { t: "up-error" }
-  | { t: "client-data"; d: Buffer } | { t: "client-end" } | { t: "client-finish" } | { t: "drain-backstop" } | { t: "client-close" } | { t: "client-error" } | { t: "idle" };
+  | { t: "client-data"; d: Buffer } | { t: "client-end" } | { t: "client-finish" } | { t: "drain-backstop" } | { t: "client-close" } | { t: "client-error" } | { t: "idle" } | { t: "stall" };
 
 /**
  * Design note "One attempt, one state machine" (DEVOS-289 b1b, after PR362-r3): one CONNECT is one `Attempt`. It owns
@@ -367,6 +368,17 @@ class Attempt {
         this.client.setTimeout(0);
         this.upstream?.setTimeout(0);
         return;
+      case "stall":
+        // Pre-review r2 (medium): while draining, an upload the ended upstream no longer takes stops only the upload and
+        // releases the upstream; the response may still be in the client's kernel buffer, so the client is left to its
+        // own close, its idle timer and the drain backstop, like any draining client. Otherwise a stall is idle.
+        if (s === "draining" && !this.toClient?.holding()) {
+          this.toUp?.stop();
+          this.upstream?.destroy();
+          return;
+        }
+        this.finish();
+        return;
       case "idle":
       case "drain-backstop":
         this.finish();
@@ -397,7 +409,7 @@ class Attempt {
     if (this.stallTimer !== null) clearTimeout(this.stallTimer);
     this.stallTimer = null;
     if (this.state === "done" || !(this.toUp?.holding() || this.toClient?.holding())) return;
-    this.stallTimer = setTimeout(() => this.on({ t: "idle" }), this.o.idleMs);
+    this.stallTimer = setTimeout(() => this.on({ t: "stall" }), this.o.idleMs);
   }
 
   /** Codex PR360-r1: nothing is relayed until the ClientHello names exactly the CONNECT host (`clientHelloName`, b1a). */
