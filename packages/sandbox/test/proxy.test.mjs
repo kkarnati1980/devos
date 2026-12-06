@@ -5,7 +5,7 @@ import http from "node:http";
 import net from "node:net";
 import { once } from "node:events";
 import { Duplex } from "node:stream";
-import { connectServer, proxyConfig, clientHelloName } from "../dist/index.js";
+import { connectServer, proxyConfig, clientHelloName, defaultDial } from "../dist/index.js";
 
 /** A minimal TLS ClientHello record naming `sni` (or none), enough for the proxy's server_name check. */
 function hello(sni, extra = [], tail = Buffer.alloc(0), after = Buffer.alloc(0), cs = Buffer.from([0x13, 0x01]), comp = Buffer.from([0]), sid = Buffer.alloc(0)) {
@@ -415,5 +415,66 @@ test("AT7 (design note \"One attempt, one state machine\", PR362-r3): the upstre
   } finally {
     s1.close();
     s2.close();
+  }
+});
+
+test("AT5 (pre-review b1b): a server that answers and ends while the client is still sending loses no response byte", async () => {
+  // A real upstream that answers 8 MiB on the first bytes and ends its side at once, while the client keeps uploading:
+  // through the proxy's default dial the client gets every byte, and the attempt still has exactly one line.
+  const SIZE = 8 * 1024 * 1024;
+  const up = net.createServer((c) => { c.on("error", () => {}); c.once("data", () => c.end(Buffer.alloc(SIZE, 3))); });
+  const upPort = await listen(up);
+  const p = proxy({ dial: () => defaultDial("127.0.0.1", upPort) });
+  const srv = connectServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const t = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(t.status, 200);
+    t.socket.on("error", () => {});
+    t.socket.pause();
+    t.socket.write(Buffer.concat([hello("listed.example"), Buffer.alloc(100 * 1024, 9)]));
+    const more = setInterval(() => t.socket.write(Buffer.alloc(64 * 1024, 9)), 5);
+    await new Promise((r) => setTimeout(r, 300));
+    let got = 0;
+    t.socket.on("data", (d) => { got += d.length; });
+    const ended = new Promise((r) => { t.socket.once("end", r); t.socket.once("close", r); });
+    t.socket.resume();
+    await ended;
+    clearInterval(more);
+    assert.equal(got, SIZE, "every response byte reaches the client");
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["allow listed"]);
+    t.socket.destroy();
+    // The same with an upstream whose write side ends with its read side (net.connect's default, allowHalfOpen false),
+    // while a slice of the client's upload is still being written: the write that fails ends only the upload.
+    const p2 = proxy();
+    p2.opts.dial = () => {
+      const fake = new Duplex({
+        allowHalfOpen: false,
+        read() {},
+        write(_c, _e, cb) { if (!fake.answered) { fake.answered = true; fake.push(Buffer.alloc(SIZE, 3)); fake.push(null); setTimeout(cb, 50); } else cb(); },
+      });
+      fake.on("error", () => {});
+      fake.setTimeout = () => fake;
+      setImmediate(() => fake.emit("connect"));
+      return fake;
+    };
+    const srv2 = connectServer(p2.opts);
+    const t2 = await connect(await listen(srv2), "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    t2.socket.on("error", () => {});
+    t2.socket.pause();
+    t2.socket.write(Buffer.concat([hello("listed.example"), Buffer.alloc(100 * 1024, 5)]));
+    await new Promise((r) => setTimeout(r, 300));
+    let got2 = 0;
+    t2.socket.on("data", (d) => { got2 += d.length; });
+    const ended2 = new Promise((r) => { t2.socket.once("end", r); t2.socket.once("close", r); });
+    t2.socket.resume();
+    await ended2;
+    assert.equal(got2, SIZE, "every response byte reaches the client after the upload's write fails");
+    assert.deepEqual(p2.logs.map((l) => `${l.decision} ${l.reason}`), ["allow listed"]);
+    t2.socket.destroy();
+    srv2.close();
+  } finally {
+    srv.close();
+    up.close();
   }
 });

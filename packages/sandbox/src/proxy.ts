@@ -58,14 +58,6 @@ function connectAuthorised(header: string | string[] | undefined, token: string)
 const systemLookup = async (host: string): Promise<string[]> =>
   (await dns.promises.lookup(host, { all: true, verbatim: true })).map((a) => a.address);
 
-/** A promise that rejects after `ms`, so a stalled resolver counts against the connect timeout. */
-function within<T>(p: Promise<T>, ms: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error("timeout")), ms);
-    p.then((v) => { clearTimeout(t); resolve(v); }, (e: unknown) => { clearTimeout(t); reject(e); });
-  });
-}
-
 /** Reply on a raw client socket and end it (CONNECT refusals). Returns the backstop timer that destroys it. */
 function refuse(socket: net.Socket, status: number, text: string, extra = ""): NodeJS.Timeout | null {
   if (socket.destroyed) return null;
@@ -83,16 +75,27 @@ function refuse(socket: net.Socket, status: number, text: string, extra = ""): N
 const RELAY_SLICE = 64 * 1024;
 class Relay {
   private held = 0;
+  private stopped = false;
   private idle: (() => void) | null = null;
-  constructor(private readonly from: net.Socket, private readonly to: net.Socket) {
-    from.on("data", (d: Buffer) => this.send(d));
+  /** `onThrow` is the attempt's `internal()`: a throw on a relay path closes that attempt only (pre-review b1b). */
+  constructor(private readonly from: net.Socket, private readonly to: net.Socket, private readonly onThrow: () => void) {
+    from.on("data", (d: Buffer) => this.guard(() => this.send(d)));
+  }
+  private guard(f: () => void): void {
+    try { f(); } catch { this.onThrow(); }
+  }
+  /** This direction is over (its receiver has gone): nothing more is written, and what `from` sends is discarded. */
+  stop(): void {
+    this.stopped = true;
+    this.idle = null;
+    this.from.resume();
   }
   send(d: Buffer): void {
-    if (d.length === 0) return;
+    if (d.length === 0 || this.stopped) return;
     this.held += 1;
     this.from.pause();
     const next = (i: number): void => {
-      if (this.to.destroyed) return;
+      if (this.to.destroyed || this.stopped) return;
       if (i >= d.length) {
         this.held -= 1;
         if (this.held === 0) {
@@ -103,13 +106,14 @@ class Relay {
         }
         return;
       }
-      this.to.write(d.subarray(i, i + RELAY_SLICE), (err) => { if (!err) next(i + RELAY_SLICE); });
+      this.to.write(d.subarray(i, i + RELAY_SLICE), (err) => { if (!err) this.guard(() => next(i + RELAY_SLICE)); });
     };
     next(0);
   }
   whenIdle(cb: () => void): void {
-    if (this.held === 0) cb();
-    else this.idle = cb;
+    if (this.stopped) return;
+    if (this.held === 0) this.guard(cb);
+    else this.idle = () => this.guard(cb);
   }
 }
 
@@ -133,6 +137,7 @@ class Attempt {
   private connectTimer: NodeJS.Timeout | null = null;
   private refuseTimer: NodeJS.Timeout | null = null;
   private drainTimer: NodeJS.Timeout | null = null;
+  private lookupTimer: NodeJS.Timeout | null = null;
   private first: Buffer;
   private readonly started = Date.now();
   private toUp: Relay | null = null;
@@ -183,6 +188,8 @@ class Attempt {
     this.connectTimer = null;
     if (this.drainTimer !== null) clearTimeout(this.drainTimer);
     this.drainTimer = null;
+    if (this.lookupTimer !== null) clearTimeout(this.lookupTimer);
+    this.lookupTimer = null;
     this.first = Buffer.alloc(0);
     if (this.upstream !== null) {
       this.upstream.destroy();
@@ -205,10 +212,15 @@ class Attempt {
     }
   }
 
-  /** Resolve within the connect timeout; the result comes back as an event. */
+  /**
+   * Resolve within the connect timeout; the result comes back as an event. The timeout is the attempt's own timer
+   * (cleared when it ends; pre-review b1b). A system lookup itself cannot be cancelled: a late answer is ignored, and
+   * the cap on concurrent tunnels that bounds stalled lookups is M3.1-c's (DEVOS-289 checklist).
+   */
   private start(): void {
     this.state = "resolving";
-    within(this.o.lookup(this.name), this.o.connectMs).then(
+    this.lookupTimer = setTimeout(() => this.on({ t: "lookup-failed" }), this.o.connectMs);
+    this.o.lookup(this.name).then(
       (addresses) => this.on({ t: "lookup-ok", addresses }),
       () => this.on({ t: "lookup-failed" }),
     ).catch(() => this.internal());
@@ -239,6 +251,8 @@ class Attempt {
     switch (e.t) {
       case "lookup-ok": {
         if (s !== "resolving") return;
+        if (this.lookupTimer !== null) clearTimeout(this.lookupTimer);
+        this.lookupTimer = null;
         const d = egressDecision(this.host, this.port, this.o.hosts, e.addresses);
         if (!d.allow) { this.refuse(403, "Forbidden", d.reason); return; }
         this.state = "dialling";
@@ -255,6 +269,8 @@ class Attempt {
         return;
       }
       case "lookup-failed":
+        if (this.lookupTimer !== null) clearTimeout(this.lookupTimer);
+        this.lookupTimer = null;
         if (s === "resolving") this.refuse(502, "Bad Gateway", "lookup-failed");
         return;
       case "connect-timeout":
@@ -262,6 +278,9 @@ class Attempt {
         return;
       case "up-error":
         if (s === "dialling") this.refuse(502, "Bad Gateway", "connect-failed");
+        // Pre-review b1b (medium): once the upstream has ended cleanly, an error writing to it (the client still
+        // sending after the server finished) ends only the client-to-upstream direction; the response keeps draining.
+        else if (s === "draining") this.toUp?.stop();
         else this.finish();
         return;
       case "up-connect": {
@@ -284,7 +303,7 @@ class Attempt {
         // sends early, before the 200.
         this.first = Buffer.concat([this.first, e.d]);
         if (s === "awaiting-hello") this.check(); // a complete first record decides, early data after it included
-        if (this.state !== "relaying" && this.first.length > 5 + CLIENT_HELLO_MAX_RECORD) this.finish();
+        if (this.state !== "relaying" && this.first.length > 5 + CLIENT_HELLO_MAX_RECORD) { this.decide("deny", "sni"); this.finish(); }
         return;
       case "client-end":
         if (s === "relaying") { // pass the half-close on, after what the client sent has been written
@@ -299,13 +318,15 @@ class Attempt {
           // Codex PR362-r1/r3: a clean upstream close ends the client gracefully; bytes still queued are flushed, and
           // the client's idle timer (reset on write progress) bounds a client that stops reading.
           this.state = "draining";
+          // The upstream has nothing more to send, so its idle timer stops; the client's measures the drain.
+          this.upstream?.setTimeout(0);
           this.toClient?.whenIdle(() => { if (!this.client.destroyed) this.client.end(); });
           return;
         }
         if (s === "awaiting-hello") this.finish();
         return;
       case "up-close":
-        if (s === "draining" && !e.hadError) return; // the client's own close ends the attempt
+        if (s === "draining") { this.toUp?.stop(); return; } // the client's own close (or the backstop) ends the attempt
         if (s === "relaying" && !e.hadError) return; // the end event has moved the attempt on
         this.finish();
         return;
@@ -337,10 +358,18 @@ class Attempt {
     this.first = Buffer.alloc(0);
     // The whole buffer is relayed, so bytes after the first record (TLS 1.3 early data) go with it. The ends are passed
     // on by the state machine, not by the relays.
-    this.toUp = new Relay(this.client, up);
-    this.toClient = new Relay(up, this.client);
+    this.toUp = new Relay(this.client, up, () => this.internal());
+    this.toClient = new Relay(up, this.client, () => this.internal());
     this.toUp.send(first);
   }
+}
+
+/**
+ * The default dial. Half-open is allowed (pre-review b1b, medium): an upstream's FIN is passed on to the client by the
+ * attempt, instead of Node ending the proxy's write side by itself while the client may still be sending.
+ */
+export function defaultDial(address: string, port: number): net.Socket {
+  return net.connect({ host: address, port, allowHalfOpen: true });
 }
 
 /** The CONNECT listener (decision 3). */
@@ -348,7 +377,7 @@ export function connectServer(o: ProxyOptions): http.Server {
   const opts = {
     runId: o.runId, hosts: o.hosts, log: o.log,
     lookup: o.lookup ?? systemLookup,
-    dial: o.dial ?? ((address: string, port: number) => net.connect({ host: address, port })),
+    dial: o.dial ?? defaultDial,
     connectMs: o.connectTimeoutMs ?? CONNECT_TIMEOUT_MS,
     idleMs: o.idleTimeoutMs ?? IDLE_TIMEOUT_MS,
   };
