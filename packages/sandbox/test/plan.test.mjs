@@ -46,6 +46,8 @@ test("AT2: the sandbox carries every hardening flag and the requested limits, an
   assert.equal(sb.at(-1), CAT.images.builder);
   assert.deepEqual(all(proxy, "--mount"), [`type=bind,source=/run/devos-sandbox/keys/${RUN}/model-key,target=/run/devos/model-key,readonly`]);
   assert.equal(flagValue(proxy, "--network-alias"), "egress");
+  // Pre-review PR360 r3: the proxy gets 512 MB, twice the model route's measured peak (AT6 memory test).
+  assert.deepEqual([flagValue(proxy, "--memory"), flagValue(proxy, "--memory-swap")], ["512m", "512m"]);
   assert.equal(proxy.at(-1), CAT.proxyImage);
   assert.deepEqual(connect, ["network", "connect", "devos-sb-egress", `devos-sb-${RUN}-egress`], "only the proxy joins the egress bridge");
   assert.deepEqual(start, ["start", `devos-sb-${RUN}-egress`]);

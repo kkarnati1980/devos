@@ -4,3 +4,4 @@ export * from "./schema.js";
 export * from "./egress.js";
 export * from "./plan.js";
 export * from "./client-hello.js";
+export * from "./proxy.js";
