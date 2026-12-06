@@ -37,6 +37,9 @@ test("AT6 (Codex PR360-r1): depth and value count are bounded on the text before
   assert.equal(modelBodyRefusal('{"a":' + "[".repeat(100_000) + "]".repeat(100_000) + "}"), "body");
   assert.equal(modelBodyRefusal('{"a":' + "[".repeat(60) + "]".repeat(60) + "}"), null);
   assert.equal(modelBodyRefusal("[" + "0,".repeat(200_001) + "0]"), "body");
+  // Codex PR368-r1 (low): the value count on a top-level object, which the parse would otherwise accept.
+  assert.equal(modelBodyRefusal('{"a":[' + "0,".repeat(200_001) + "0]}"), "body", "too many values in an object body");
+  assert.equal(modelBodyRefusal('{"a":[' + "0,".repeat(1_000) + "0]}"), null, "a body under the value limit passes");
   assert.equal(modelBodyRefusal(JSON.stringify({ s: "[[[[,,,,".repeat(1000) })), null, "brackets inside strings do not count");
   assert.equal(modelBodyRefusal(JSON.stringify({ s: '\\"[[[['.repeat(1000) })), null, "an escaped quote does not end the string");
 });
@@ -108,6 +111,26 @@ test("AT6 (design note \"The key never crosses back\"): a header carrying the ke
   assert.equal(echo.push(slow(`${KEY.slice(12)} given"}`)), null);
   assert.equal(Buffer.from(first.buffer).indexOf(KEY), -1, "a returned Buffer's memory");
   assert.equal(Buffer.from(Buffer.from("x").buffer).indexOf(KEY), -1, "the shared pool");
+  // After a match the scan stays stopped: a second echo split after it is never released, and end() gives nothing.
+  const stop = new KeyScan(KEY);
+  assert.equal(stop.push(slow(`a ${KEY} b ${KEY.slice(0, 10)}`)), null);
+  assert.equal(stop.push(slow(`${KEY.slice(10)} more data after`)), null);
+  assert.equal(stop.end().length, 0);
+  // Codex PR368-r1, design note "The scan hands back only memory it wrote": a chunk that is a view into a larger
+  // allocation holding the key outside the view (and so never scanned) gives back a Buffer that cannot reach the key.
+  for (const tailFirst of [false, true]) {
+    const head = "clean part one, long enough that some bytes are released past the held tail|";
+    const big = slow(`${head}${KEY}`);
+    const view = big.subarray(0, head.length);
+    const v = new KeyScan(KEY);
+    if (tailFirst) assert.notEqual(v.push(slow("ab")), null);
+    const r = v.push(view);
+    assert.notEqual(r, null, "the view itself is clean");
+    assert.ok(r.length > 0, "bytes are released next to a held tail");
+    assert.equal(Buffer.from(r.buffer).indexOf(KEY), -1, `tailFirst=${tailFirst}: the returned Buffer's backing memory`);
+    assert.equal(r.byteOffset, 0);
+    assert.equal(r.buffer.byteLength, r.length, "an exact allocation: no held-back bytes behind the returned ones");
+  }
 });
 
 test("AT6 (design note \"The key never crosses back\"): the body scan never emits the key or any part of it at a match", () => {
