@@ -319,13 +319,13 @@ test("AT10: a run's slot is freed even if logging its end throws", { timeout: 20
 
 test("AT8 (design note \"An end is confirmed, not assumed\"): an unconfirmed removal keeps the slot and fails the cancel", { timeout: 20_000 }, async () => {
   for (const [what, bad] of [
-    ["rm times out", (a) => (a[0] === "rm" && a[2].endsWith("-run") ? { code: null, stdout: "", timeout: true } : null)],
+    // The proxy removal times out (pre-review PR385-r2, low): the sandbox is removed, so its `docker wait` returns, the
+    // drain finishes and only the removal's result decides the end.
+    ["rm times out", (a) => (a[0] === "rm" && a[2].endsWith("-egress") ? { code: null, stdout: "", timeout: true } : null)],
     ["network rm fails", (a) => (a[0] === "network" && a[1] === "rm" ? { code: 1, stdout: "", timeout: false } : null)],
   ]) {
     const fd = fakeDocker(bad);
-    // Codex PR385-r2: cleanup now drains pending calls after a failed removal too, and an unremoved sandbox's `docker
-    // wait` stays pending until the call limit, so the limit is lowered here to keep the case fast.
-    const { l, logs } = launcher(fd, { callTimeoutMs: 200 });
+    const { l, logs } = launcher(fd);
     assert.equal((await l.handle(start(4))).ok, true, what);
     assert.deepEqual(await l.handle({ op: "cancel", runId: run(4) }), { ok: false, error: "cleanup-failed", runId: run(4) }, what);
     assert.equal(l.runs.get(run(4)).state, "cleanup-failed", what);
@@ -783,10 +783,11 @@ test("AT8 (design note \"A result is proved, not presumed\", Codex PR383-r2): on
 });
 
 test("AT8 (pre-review PR383-r3, low): a driver that never settles during cleanup is cut by the launcher, so the run is cleanup-failed, not stuck cleaning", { timeout: 20_000 }, async () => {
-  for (const hang of [(a) => a[0] === "ps", (a) => a[0] === "rm"]) {
+  // The hung removal is the proxy's (pre-review PR385-r2, low), so the sandbox's `docker wait` returns and the drain
+  // finishes: only the launcher's cut of the hung call decides the end.
+  for (const hang of [(a) => a[0] === "ps", (a) => a[0] === "rm" && a[2].endsWith("-egress")]) {
     const fd = fakeDocker((a) => (hang(a) ? new Promise(() => {}) : null)); // ignores its timeout and never settles
-    // The drain of the still-pending `docker wait` (Codex PR385-r2) is bounded by the call limit, lowered with rmMs.
-    const { l } = launcher(fd, { rmTimeoutMs: 200, callTimeoutMs: 200 });
+    const { l } = launcher(fd, { rmTimeoutMs: 200 });
     assert.equal((await l.handle(start(4))).ok, true);
     const t0 = Date.now();
     assert.equal((await l.handle({ op: "cancel", runId: run(4) })).error, "cleanup-failed", String(hang));
