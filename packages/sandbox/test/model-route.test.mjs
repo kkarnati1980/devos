@@ -643,7 +643,7 @@ test("AT7 (Codex PR369-r2, design note \"Delivery is timed by delivery\"): a cli
     assert.equal(next.status, 200, "the client was cut at the delivery limit although it kept sending, and the slot freed");
     assert.equal(await next.text(), "{}");
     const lines = p.logs.map((l) => `${l.decision} ${l.reason}`);
-    // The pipelined request is refused (busy) as soon as it is parsed, which may come before the first call's head.
+    // The pipelined request is refused (pipelined) as soon as it is parsed, which may come before the first call's head.
     assert.equal(lines.filter((l) => l === "allow model-route").length, 2, JSON.stringify(lines));
     assert.ok(lines.includes("deny idle-timeout"), JSON.stringify(lines));
   } finally {
