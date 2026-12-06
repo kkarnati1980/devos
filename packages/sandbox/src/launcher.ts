@@ -1,0 +1,234 @@
+// M3.1-c1 (docs/modules/M3.1.md, decisions 1, 4, 8 and 9; section "Part c split"): the launcher core. It serves the
+// four requests on a unix socket and runs each start's `sandboxPlan` through an injected Docker driver. The request
+// and the catalogue are checked by the part-a functions, unchanged; the launcher adds only lifecycle.
+import net from "node:net";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import { parseRequest, readCatalogue, type Catalogue, type StartRequest } from "./schema.js";
+import { checkImageConfig, sandboxPlan, type SandboxPlan } from "./plan.js";
+
+/** One Docker call's outcome. `timeout` means the child was killed at its limit; nothing is retried. */
+export interface DockerResult { code: number | null; stdout: string; timeout: boolean }
+export type DockerRun = (argv: string[], timeoutMs: number) => Promise<DockerResult>;
+/** The per-run key copy (decision 5): written before the proxy is created, removed after cleanup. */
+export interface RunKeys { put(runId: string): Promise<void>; remove(runId: string): Promise<void> }
+export interface LauncherLog { runId: string; event: string; reason?: string }
+export interface LauncherOptions {
+  catalogue: unknown;
+  docker: DockerRun;
+  keys: RunKeys;
+  log: (e: LauncherLog) => void;
+  /** Overrides for tests; the defaults are the contract's. */
+  callTimeoutMs?: number;
+  rmTimeoutMs?: number;
+  requestIdleMs?: number;
+}
+export type RunState = "preflight" | "steps" | "running" | "cleaning" | "ended";
+type Answer = Record<string, unknown> & { ok: boolean };
+
+const CALL_MS = 30_000;
+const RM_MS = 60_000;
+const REQUEST_IDLE_MS = 5_000;
+const MAX_REQUEST = 4096;
+const MAX_OUTPUT = 64 * 1024;
+
+/** The default driver: the `docker` binary with an argv array (no shell), a per-call timeout and capped output. */
+export function dockerCli(bin = "docker"): DockerRun {
+  return (argv, timeoutMs) => new Promise((resolve) => {
+    const child = spawn(bin, argv, { stdio: ["ignore", "pipe", "ignore"], env: { PATH: "/usr/local/bin:/usr/bin:/bin" } });
+    let out = "";
+    let timedOut = false;
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (d: string) => { if (out.length < MAX_OUTPUT) out += d.slice(0, MAX_OUTPUT - out.length); });
+    const t = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
+    child.on("error", () => { clearTimeout(t); resolve({ code: null, stdout: "", timeout: false }); });
+    child.on("close", (code) => { clearTimeout(t); resolve({ code: timedOut ? null : code, stdout: out, timeout: timedOut }); });
+  });
+}
+
+/**
+ * Design note "One owner per run": a run owns its state, and every way it ends (the sandbox exits, a step fails or
+ * times out, the wall-clock limit, cancel) goes through one idempotent `end(reason)`. Cleanup runs exactly once, every
+ * step in order, each one's exit ignored. The slot is freed only after cleanup, so a cleaning run still counts.
+ */
+class Run {
+  state: RunState = "preflight";
+  reason: string | null = null;
+  names: SandboxPlan["names"] | null = null;
+  #ending: Promise<void> | null = null;
+  #deadline = 0;
+  #wallTimer: NodeJS.Timeout | null = null;
+  #onStarted: ((a: Answer) => void) | null = null;
+  #keyPut = false;
+  constructor(readonly runId: string, private readonly l: Launcher) {}
+
+  /** Resolves with the start answer: once the sandbox has started, or when the run ends before that. */
+  start(req: StartRequest, cat: Catalogue): Promise<Answer> {
+    return new Promise((resolve) => {
+      this.#onStarted = resolve;
+      void this.#go(req, cat);
+    });
+  }
+
+  #answer(a: Answer): void {
+    const f = this.#onStarted;
+    this.#onStarted = null;
+    if (f) f(a);
+  }
+
+  #overdue(): boolean { return performance.now() >= this.#deadline; }
+
+  async #go(req: StartRequest, cat: Catalogue): Promise<void> {
+    let plan: SandboxPlan;
+    let wallMinutes: number;
+    try {
+      plan = sandboxPlan(req, cat, randomBytes(32).toString("base64url"));
+      wallMinutes = req.limits?.wallMinutes ?? cat.caps.wallMinutes;
+    } catch {
+      return this.end("bad_request");
+    }
+    this.names = plan.names;
+    // Decision 4: the wall clock covers the whole run. A monotonic deadline, checked before every step as well as timed
+    // (design note "A deadline is checked, not only timed").
+    this.#deadline = performance.now() + wallMinutes * 60_000;
+    this.#wallTimer = setTimeout(() => void this.end("wall-clock"), wallMinutes * 60_000);
+    this.#wallTimer.unref?.();
+    // Preflight: every image passes before anything is created, so a refusal needs no cleanup.
+    for (const p of plan.preflight) {
+      if (this.#ending) return;
+      const r = await this.l.call(p.argv);
+      if (this.#ending) return;
+      if (r.timeout) return this.end("timeout");
+      if (r.code !== 0) return this.end("step-failed");
+      try { checkImageConfig(r.stdout, p.container); } catch { return this.end("bad_image"); }
+    }
+    this.state = "steps";
+    try { await this.l.keys.put(this.runId); this.#keyPut = true; } catch { return this.end("key-failed"); }
+    for (const argv of [...plan.steps, ["start", plan.names.sandbox]]) {
+      if (this.#ending) return;
+      if (this.#overdue()) return this.end("wall-clock");
+      const r = await this.l.call(argv);
+      if (this.#ending) return;
+      if (r.timeout) return this.end("timeout");
+      if (r.code !== 0) return this.end("step-failed");
+    }
+    this.state = "running";
+    this.l.log({ runId: this.runId, event: "started" });
+    this.#answer({ ok: true, runId: this.runId, state: "running" });
+    // The sandbox runs until it exits; `docker wait` is timed to the rest of the wall clock.
+    const left = Math.max(0, this.#deadline - performance.now());
+    const w = await this.l.docker(["wait", plan.names.sandbox], left + 1_000);
+    if (this.#ending) return;
+    if (w.timeout || this.#overdue()) return this.end("wall-clock");
+    return this.end(w.code === 0 ? "exited" : "wait-failed");
+  }
+
+  end(reason: string): Promise<void> {
+    if (this.#ending) return this.#ending;
+    this.reason = reason;
+    this.#ending = this.#cleanup();
+    return this.#ending;
+  }
+
+  async #cleanup(): Promise<void> {
+    if (this.#wallTimer) clearTimeout(this.#wallTimer);
+    const started = this.state !== "preflight";
+    this.state = "cleaning";
+    this.#answer({ ok: false, error: this.reason === "busy" ? "busy" : "start-failed", reason: this.reason });
+    if (started && this.names) {
+      const n = this.names;
+      for (const argv of [["rm", "-f", n.sandbox], ["rm", "-f", n.proxy], ["network", "rm", "-f", n.network]]) {
+        await this.l.docker(argv, this.l.rmMs).catch(() => undefined);
+      }
+    }
+    if (this.#keyPut) await this.l.keys.remove(this.runId).catch(() => undefined);
+    this.state = "ended";
+    this.l.log({ runId: this.runId, event: "ended", reason: this.reason ?? "unknown" });
+    this.l.release(this);
+  }
+}
+
+export class Launcher {
+  readonly runs = new Map<string, Run>();
+  readonly docker: DockerRun;
+  readonly keys: RunKeys;
+  readonly log: (e: LauncherLog) => void;
+  readonly rmMs: number;
+  readonly #callMs: number;
+  readonly #idleMs: number;
+  readonly #cat: Catalogue;
+  #held = 0;
+  constructor(o: LauncherOptions) {
+    this.#cat = readCatalogue(o.catalogue);
+    this.docker = o.docker;
+    this.keys = o.keys;
+    this.log = o.log;
+    this.#callMs = o.callTimeoutMs ?? CALL_MS;
+    this.rmMs = o.rmTimeoutMs ?? RM_MS;
+    this.#idleMs = o.requestIdleMs ?? REQUEST_IDLE_MS;
+  }
+  call(argv: string[]): Promise<DockerResult> {
+    return this.docker(argv, this.#callMs).catch(() => ({ code: null, stdout: "", timeout: false }));
+  }
+  /** Frees the run's slot; the ended run stays visible to `status` until the next start for another id replaces it. */
+  release(r: Run): void {
+    if (this.runs.get(r.runId) === r) this.#held -= 1;
+  }
+  get held(): number { return this.#held; }
+
+  async handle(raw: unknown): Promise<Answer> {
+    let req;
+    try { req = parseRequest(raw); } catch { return { ok: false, error: "bad_request" }; }
+    if (req.op === "list") {
+      return { ok: true, runs: [...this.runs.values()].map((r) => ({ runId: r.runId, state: r.state })) };
+    }
+    if (req.op === "status") {
+      const r = this.runs.get(req.runId);
+      return r ? { ok: true, runId: r.runId, state: r.state, reason: r.reason } : { ok: false, error: "unknown_run" };
+    }
+    if (req.op === "cancel") {
+      const r = this.runs.get(req.runId);
+      if (r && r.state !== "ended") await r.end("cancel");
+      return { ok: true, runId: req.runId };
+    }
+    if (this.runs.has(req.runId)) return { ok: false, error: "bad_request" };
+    if (this.#held >= this.#cat.caps.concurrent) return { ok: false, error: "busy" };
+    const run = new Run(req.runId, this);
+    this.runs.set(req.runId, run);
+    this.#held += 1;
+    return run.start(req as StartRequest, this.#cat);
+  }
+
+  /** One JSON request per connection, newline-terminated, at most 4 KiB, idle-timed; one answer, then close. */
+  server(): net.Server {
+    return net.createServer((sock) => {
+      let buf = "";
+      let done = false;
+      sock.setEncoding("utf8");
+      sock.setTimeout(this.#idleMs, () => sock.destroy());
+      const reply = (a: Answer): void => {
+        if (sock.destroyed) return;
+        sock.end(`${JSON.stringify(a)}\n`);
+      };
+      sock.on("error", () => sock.destroy());
+      sock.on("data", (d: string) => {
+        if (done) return;
+        buf += d;
+        const nl = buf.indexOf("\n");
+        if (nl === -1) {
+          if (buf.length > MAX_REQUEST) { done = true; reply({ ok: false, error: "bad_request" }); }
+          return;
+        }
+        done = true;
+        const line = buf.slice(0, nl);
+        if (line.length > MAX_REQUEST) return reply({ ok: false, error: "bad_request" });
+        let v: unknown;
+        try { v = JSON.parse(line); } catch { return reply({ ok: false, error: "bad_request" }); }
+        // The answer may wait for a whole start; the connection is not idle-timed while the launcher works on it.
+        sock.setTimeout(0);
+        void this.handle(v).then(reply, () => reply({ ok: false, error: "internal" }));
+      });
+    });
+  }
+}
