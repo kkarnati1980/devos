@@ -45,20 +45,19 @@ export interface LauncherOptions {
  */
 /**
  * One read of a driver result (Codex PR384-r2, low): its three fields are read once, together, and judged from that read
- * alone. `ok` is the proved shape above; otherwise `timeout` is whether that same read found `timeout === true`.
+ * alone. `ok` is the proved shape above; otherwise `timeout` is whether that same read found `timeout === true`. No exit
+ * code is kept (Codex PR385-r1): a result that is not proved is never a known end, whatever its code (design note "An
+ * unknown end is held, not guessed").
  */
-type Judged = { ok: true; stdout: string } | { ok: false; timeout: boolean; exit: number | null };
+type Judged = { ok: true; stdout: string } | { ok: false; timeout: boolean };
 function judge(r: unknown): Judged {
   try {
-    if (typeof r !== "object" || r === null) return { ok: false, timeout: false, exit: null };
+    if (typeof r !== "object" || r === null) return { ok: false, timeout: false };
     const { timeout, code, stdout } = r as { timeout?: unknown; code?: unknown; stdout?: unknown };
     if (timeout === false && code === 0 && typeof stdout === "string") return { ok: true, stdout };
-    // A well-formed failed exit (`timeout === false`, a non-zero integer code) is a known end at the CLI; anything else
-    // has no usable code (design note "An unknown end is held, not guessed").
-    const exit = timeout === false && Number.isInteger(code) && code !== 0 ? (code as number) : null;
-    return { ok: false, timeout: timeout === true, exit };
+    return { ok: false, timeout: timeout === true };
   } catch {
-    return { ok: false, timeout: false, exit: null };
+    return { ok: false, timeout: false };
   }
 }
 function proved(r: unknown): { stdout: string } | null {
@@ -104,8 +103,9 @@ class Run {
    * what the CLI asked for, so cleanup re-checks by label. */
   #unsure = false;
   /**
-   * Design note "An unknown end is held, not guessed" (Codex PR384-r3): a step that can create something (any call after
-   * the key copy starts) ended indeterminately: a timeout (reported or cut), no exit code, a malformed result or a throw.
+   * Design note "An unknown end is held, not guessed" (Codex PR384-r3, PR385-r1): a step that can create something (any
+   * call after the key copy starts) ended without a proved success: a timeout (reported or cut), any non-zero exit, no
+   * exit code, a malformed result or a throw.
    * No finite set of label snapshots proves the daemon has finished it, so the run's end is never confirmed by the
    * launcher; the c2 sweep (AT9) frees it.
    */
@@ -156,12 +156,12 @@ class Run {
       const v = await p;
       // Design note "Every Docker result is judged by one rule" (Codex PR383-r3): only a result `proved` accepts is a
       // known end; anything else leaves the run unsure, so cleanup runs every settle round.
-      if (docker && proved(v) === null) this.#unsure = true;
-      // `call` returns `{code: null}` for every timeout, malformed result and throw; a non-zero integer code is not
-      // indeterminate (the settle rounds decide).
-      if (docker && this.#keyStarted) {
-        const r = v as unknown as DockerResult;
-        if (r.timeout || r.code === null) this.#indeterminate = true;
+      // Design note "An unknown end is held, not guessed" (Codex PR385-r1): after the key copy starts, any step without a
+      // proved success is an indeterminate end, a well-formed non-zero exit included, since the CLI exits 1 both for a
+      // daemon rejection and for a connection lost after the daemon took the create.
+      if (docker && proved(v) === null) {
+        this.#unsure = true;
+        if (this.#keyStarted) this.#indeterminate = true;
       }
       return v;
     } catch (e) {
@@ -433,9 +433,8 @@ export class Launcher {
     // a driver that throws synchronously gives the same `{code: null}` (and so the same unsure path) as one that rejects.
     // Design note "Every Docker result is judged by one rule" (Codex PR383-r3): a step's result is trusted only in the
     // driver's exact shape. A timeout that is exactly `true` stays a timeout; any other result that `proved` does not
-    // accept fails the step and leaves the run unsure, exactly as cleanup would judge it. Only a well-formed non-zero
-    // integer exit keeps its code; a missing or non-boolean `timeout`, a non-string `stdout` or a missing code becomes
-    // `{code: null}`, an indeterminate end (design note "An unknown end is held, not guessed").
+    // accept fails the step and leaves the run unsure, exactly as cleanup would judge it. No exit code is kept: every
+    // result that is not proved becomes `{code: null}` (Codex PR385-r1; design note "An unknown end is held, not guessed").
     // The step is also bounded by the launcher, 1 s past the driver's limit (pre-review c1-a-ii v3, low), so a driver
     // that never settles is a timeout (and the run unsure), and cleanup's wait on the step in flight is bounded too.
     // What is returned is a fresh object built from the one read `judge` makes, so the driver's object is never read
@@ -447,7 +446,7 @@ export class Launcher {
       .then((r: unknown): DockerResult => {
         if (r === "timeout") return { code: null, stdout: "", timeout: true };
         const j = judge(r);
-        return j.ok ? { code: 0, stdout: j.stdout, timeout: false } : { code: j.exit, stdout: "", timeout: j.timeout };
+        return j.ok ? { code: 0, stdout: j.stdout, timeout: false } : { code: null, stdout: "", timeout: j.timeout };
       })
       .catch(() => ({ code: null, stdout: "", timeout: false }));
   }
