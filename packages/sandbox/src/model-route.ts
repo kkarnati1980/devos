@@ -394,7 +394,10 @@ class ModelCall {
         // socket's `drain` into the response's, so the call waits on both; whichever comes first resumes it, and a
         // resume that is early only pauses again on the next write.
         const sock = this.req.socket;
+        let resumed = false;
         const drained = (): void => {
+          if (resumed) return; // Node may emit both in one tick; the first one resumes (pre-review nit).
+          resumed = true;
           this.res.removeListener("drain", drained);
           sock.removeListener("drain", drained);
           if (this.closed) return;
@@ -506,6 +509,9 @@ export function modelServer(options: ModelRouteOptions): http.Server {
   server.on("connect", (_req: http.IncomingMessage, sock: net.Socket) => {
     o.log({ runId: o.runId, host: MODEL_HOST, port: 443, decision: "deny", reason: "path" });
     sock.on("error", () => sock.destroy());
+    // Pre-review (b2-i-b r2): read and discard whatever follows the CONNECT, so no unread bytes are left when the socket
+    // is closed (unread bytes make the close an RST that drops the tail of the response the refusal waited for).
+    sock.resume();
     const refuse = (): void => {
       if (sock.destroyed) return;
       // Destroyed once written: a half-open client that never closes its side must not keep the socket (pre-review).
