@@ -1044,7 +1044,7 @@ test("AT7 (Codex PR371-r1, \"Every answer the call queues is timed by delivery\"
 test("AT6 (Codex PR371-r1, \"A list that may be cut is refused, not trusted\"): a response with more headers than are read is refused, even when its encoding comes last", { timeout: 10_000 }, async () => {
   const zlib = await import("node:zlib");
   const body = zlib.gzipSync(Buffer.from(JSON.stringify({ echo: KEY })));
-  const filler = Array.from({ length: 2100 }, (_, i) => `x${i}: y\r\n`).join(""); // under 16 KiB, over Node's default count
+  const filler = Array.from({ length: 2100 }, (_, i) => `x${i}: y\r\n`).join(""); // over Node's default count of 2000 (Node stops counting header bytes for headers it drops)
   const up = net.createServer((s) => {
     s.on("error", () => {});
     s.once("data", () => s.end(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\n${filler}content-length: ${body.length}\r\ncontent-encoding: gzip\r\nconnection: close\r\n\r\n`), body])));
