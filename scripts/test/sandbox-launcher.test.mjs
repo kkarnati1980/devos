@@ -791,9 +791,26 @@ test("AT8 (design note \"Every Docker result is judged by one rule\", Codex PR38
     // The real clock's settle timers are unref'd, so the case polls (keeping the loop alive) before awaiting cancel.
     await until(() => l.runs.get(run(5)).state !== "cleaning");
     await cancelled;
-    assert.ok(labelChecksOf(fd.calls, 5).filter((c) => c[0] === "ps").length >= 3, `${JSON.stringify(shape)}: settle rounds run as after an unknown end`);
+    // Three settle rounds, plus the re-check after the late container's removal.
+    assert.equal(labelChecksOf(fd.calls, 5).filter((c) => c[0] === "ps").length, 4, `${JSON.stringify(shape)}: settle rounds run as after an unknown end`);
     assert.ok(fd.calls.some((c) => c[0] === "rm" && c[2] === ID), `${JSON.stringify(shape)}: the late container is removed by id`);
     assert.equal(l.runs.get(run(5)).state, "ended", JSON.stringify(shape));
     assert.equal((await started).reason, "cancel");
   }
+});
+
+test("AT8 (pre-review c1-a-ii v3, low): a step whose driver never settles is cut by the launcher, so cancel still answers", { timeout: 20_000 }, async () => {
+  const fd = fakeDocker((a) => (a[0] === "network" && a[1] === "connect" ? new Promise(() => {}) : null)); // ignores its limit
+  const { l } = launcher(fd, { callTimeoutMs: 100 });
+  const started = l.handle(start(6));
+  await until(() => fd.calls.some((c) => c[0] === "network" && c[1] === "connect"));
+  const t0 = Date.now();
+  const cancelled = l.handle({ op: "cancel", runId: run(6) });
+  // The cut comes 1 s past the 100 ms limit, so this case polls for up to 4 s (the shared helper stops at about 1 s).
+  for (let i = 0; i < 400 && ["steps", "cleaning"].includes(l.runs.get(run(6)).state); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok((await cancelled).ok, "cancel answers once the cut step is cleaned up");
+  assert.ok(Date.now() - t0 < 5_000, `bounded (${Date.now() - t0} ms)`);
+  // The cut step is an unknown end, so cleanup ran the settle rounds.
+  assert.equal(labelChecksOf(fd.calls, 6).filter((c) => c[0] === "ps").length, 3);
+  assert.equal((await started).ok, false);
 });

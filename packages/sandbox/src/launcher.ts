@@ -359,9 +359,11 @@ export class Launcher {
     this.settleMs = Number.isFinite(w) ? Math.max(0, w) : SETTLE_MS;
   }
   /** `p`, or "timeout" once the call limit passes (`p` itself is not stopped; a call's limit is real time, not the run's clock). */
-  bounded<T>(p: Promise<T>, ms = this.#callMs): Promise<T | "timeout"> {
+  bounded<T>(p: Promise<T>, ms = this.#callMs, unref = false): Promise<T | "timeout"> {
     return new Promise((resolve, reject) => {
       const h = setTimeout(() => resolve("timeout"), ms);
+      // A step's backstop (up to the whole wall clock for `docker wait`) never holds the process open on its own.
+      if (unref) h.unref();
       p.then((v) => { clearTimeout(h); resolve(v); }, (e: unknown) => { clearTimeout(h); reject(e); });
     });
   }
@@ -372,11 +374,17 @@ export class Launcher {
     // driver's exact shape. A timeout that is exactly `true` stays a timeout; any other result that `proved` does not
     // accept (a missing or non-boolean `timeout`, a non-string `stdout`, a non-zero or missing code) becomes
     // `{code: null}`, an unknown end, so the step fails and the run is unsure, exactly as cleanup would judge it.
-    return Promise.resolve()
-      .then(() => this.docker(argv, timeoutMs))
+    // The step is also bounded by the launcher, 1 s past the driver's limit (pre-review c1-a-ii v3, low), so a driver
+    // that never settles is a timeout (and the run unsure), and cleanup's wait on the step in flight is bounded too.
+    // What is returned is a fresh object built from what `proved` read, so the step path never reads the driver's object
+    // again (the read-once rule of Codex PR381-r1).
+    return this.bounded(Promise.resolve().then(() => this.docker(argv, timeoutMs)), timeoutMs + 1_000, true)
       .then((r: unknown): DockerResult => {
-        if (proved(r) !== null) return r as DockerResult;
-        const t = typeof r === "object" && r !== null && (r as { timeout?: unknown }).timeout === true;
+        if (r === "timeout") return { code: null, stdout: "", timeout: true };
+        const p = proved(r);
+        if (p !== null) return { code: 0, stdout: p.stdout, timeout: false };
+        let t = false;
+        try { t = typeof r === "object" && r !== null && (r as { timeout?: unknown }).timeout === true; } catch { /* unknown end */ }
         return { code: null, stdout: "", timeout: t };
       })
       .catch(() => ({ code: null, stdout: "", timeout: false }));
