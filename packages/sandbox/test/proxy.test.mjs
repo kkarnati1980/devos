@@ -99,13 +99,13 @@ test("AT5: CONNECT tunnels only to a listed host on 443 with the run's token", a
       t2.socket.write(bad);
       await once(t2.socket, "close");
     }
-    assert.equal(clientHelloName(hello("a.example")), "a.example");
+    assert.deepEqual(clientHelloName(hello("a.example")), { name: "a.example" });
     assert.equal(clientHelloName(hello("a.example").subarray(0, 20)), "more");
     // Codex PR360-r2: an extension block that stops short of the handshake's end, or leaves 1-3 bytes that cannot form an
     // extension header, is malformed and refused even when it names the listed host.
     for (const n of [1, 2, 3]) assert.equal(clientHelloName(hello("a.example", [], Buffer.alloc(n))), null, `tail ${n}`);
     for (const n of [1, 4]) assert.equal(clientHelloName(hello("a.example", [], Buffer.alloc(0), Buffer.alloc(n))), null, `after ${n}`);
-    assert.equal(clientHelloName(hello("a.example", [[0x000a, Buffer.from([0, 2, 0, 0x1d])]])), "a.example");
+    assert.deepEqual(clientHelloName(hello("a.example", [[0x000a, Buffer.from([0, 2, 0, 0x1d])]])), { name: "a.example" });
     // Codex PR362-r2: an extension type that repeats is malformed, whatever the type.
     const groups = [0x000a, Buffer.from([0, 2, 0, 0x1d])];
     assert.equal(clientHelloName(hello("a.example", [groups, groups])), null, "a repeated supported_groups");
@@ -115,7 +115,7 @@ test("AT5: CONNECT tunnels only to a listed host on 443 with the run's token", a
     assert.equal(clientHelloName(hello("a.example", [], none, none, Buffer.from([0x13, 0x01, 0x13]))), null, "a half cipher suite");
     assert.equal(clientHelloName(hello("a.example", [], none, none, Buffer.from([0x13, 0x01]), Buffer.alloc(0))), null, "no compression method");
     assert.equal(clientHelloName(hello("a.example", [], none, none, Buffer.from([0x13, 0x01]), Buffer.from([0]), Buffer.alloc(33))), null, "a 33-byte session id");
-    assert.equal(clientHelloName(hello("a.example", [], none, none, Buffer.from([0x13, 0x01, 0x13, 0x02]), Buffer.from([0]), Buffer.alloc(32))), "a.example", "a usual TLS 1.3 shape");
+    assert.deepEqual(clientHelloName(hello("a.example", [], none, none, Buffer.from([0x13, 0x01, 0x13, 0x02]), Buffer.from([0]), Buffer.alloc(32))), { name: "a.example" }, "a usual TLS 1.3 shape");
     assert.ok(p.logs.some((l) => l.reason === "sni"));
     assert.ok(dialled.length === 5 && dialled.every(([a, pt]) => a === PUBLIC && pt === 443), "the checked address is dialled, not the name");
     for (const [target, headers, status] of [

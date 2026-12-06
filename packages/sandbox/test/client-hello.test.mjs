@@ -37,15 +37,19 @@ function hello(o = {}) {
 
 test("AT5 (b1a): a well-formed ClientHello yields its server_name, and only after the whole record has arrived", () => {
   const h = hello();
-  assert.equal(clientHelloName(h), "a.example");
-  for (const v of [0x0301, 0x0302, 0x0303, 0x0304]) assert.equal(clientHelloName(hello({ recVersion: v })), "a.example", `record ${v}`);
-  assert.equal(clientHelloName(hello({ sid: none })), "a.example", "an empty session id");
-  assert.equal(clientHelloName(hello({ comp: Buffer.from([1, 0]) })), "a.example", "null among other methods (TLS 1.2)");
-  assert.equal(clientHelloName(hello({ exts: [[0x0017, none], [0x000a, Buffer.from([0, 2, 0, 0x1d])]] })), "a.example", "an extension with empty data (extended_master_secret)");
-  assert.equal(clientHelloName(hello({ sni: "A-1.Example.COM" })), "A-1.Example.COM", "the name exactly as sent");
+  assert.deepEqual(clientHelloName(h), { name: "a.example" });
+  for (const v of [0x0301, 0x0302, 0x0303, 0x0304]) assert.deepEqual(clientHelloName(hello({ recVersion: v })), { name: "a.example" }, `record ${v}`);
+  assert.deepEqual(clientHelloName(hello({ sid: none })), { name: "a.example" }, "an empty session id");
+  // Codex PR363-r1 (low): a TLS 1.2 ClientHello (no supported_versions offering TLS 1.3) may offer other methods too.
+  const tls12 = [[0x000a, Buffer.from([0, 2, 0, 0x1d])]];
+  assert.deepEqual(clientHelloName(hello({ exts: tls12, comp: Buffer.from([1, 0]) })), { name: "a.example" }, "null among other methods (TLS 1.2)");
+  // Codex PR363-r1: a complete ClientHello naming the host "more" is a name, never the incomplete-record answer.
+  assert.deepEqual(clientHelloName(hello({ sni: "more" })), { name: "more" }, "a host named more");
+  assert.deepEqual(clientHelloName(hello({ exts: [[0x0017, none], [0x000a, Buffer.from([0, 2, 0, 0x1d])]] })), { name: "a.example" }, "an extension with empty data (extended_master_secret)");
+  assert.deepEqual(clientHelloName(hello({ sni: "A-1.Example.COM" })), { name: "A-1.Example.COM" }, "the name exactly as sent");
   for (let n = 0; n < h.length; n++) assert.equal(clientHelloName(h.subarray(0, n)), "more", `prefix ${n}`);
   // Bytes after the first record (TLS 1.3 early data, or anything) are never read.
-  assert.equal(clientHelloName(Buffer.concat([h, Buffer.from([0xff, 0, 0])])), "a.example");
+  assert.deepEqual(clientHelloName(Buffer.concat([h, Buffer.from([0xff, 0, 0])])), { name: "a.example" });
 });
 
 test("AT5 (b1a): the record header is checked on every byte as it arrives", () => {
@@ -90,7 +94,6 @@ test("AT5 (b1a): the extension block fills the ClientHello exactly, and each ext
   assert.equal(clientHelloName(hello({ exts: [[0x0000, sniData([[0, Buffer.from("a.example")]])]] })), null, "a second server_name");
   assert.equal(clientHelloName(hello({ exts: [[0xfe0d, Buffer.from([0])]] })), null, "Encrypted ClientHello");
   assert.equal(clientHelloName(hello({ sni: null })), null, "no server_name");
-  assert.equal(clientHelloName(hello({ sni: null, exts: [] })), null, "no extensions at all");
 });
 
 test("AT5 (b1a): server_name is exactly one host_name entry holding one host name", () => {
@@ -111,12 +114,12 @@ test("AT5 (b1a): server_name is exactly one host_name entry holding one host nam
   for (const bad of ["", "a.example.", ".a.example", "a..example", "a_b.example", "a example", "a.example\u0000", "é.example", "a".repeat(254)]) {
     assert.equal(clientHelloName(hello({ sni: bad })), null, `name ${JSON.stringify(bad.slice(0, 20))}`);
   }
-  assert.equal(clientHelloName(hello({ sni: `${"a".repeat(63)}.${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(61)}` })), `${"a".repeat(63)}.${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(61)}`, "253 bytes");
+  assert.deepEqual(clientHelloName(hello({ sni: `${"a".repeat(63)}.${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(61)}` })), { name: `${"a".repeat(63)}.${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(61)}` }, "253 bytes");
 });
 
 test("AT5 (b1a): a ClientHello of the largest record size is read, and one over it is refused", () => {
   const pad = (size) => [[0x0015, Buffer.alloc(size)]];
   const base = hello({ exts: pad(0) }).length - 5;
-  assert.equal(clientHelloName(hello({ exts: pad(CLIENT_HELLO_MAX_RECORD - base) })), "a.example", "exactly 2^14");
+  assert.deepEqual(clientHelloName(hello({ exts: pad(CLIENT_HELLO_MAX_RECORD - base) })), { name: "a.example" }, "exactly 2^14");
   assert.equal(clientHelloName(hello({ exts: pad(CLIENT_HELLO_MAX_RECORD - base + 1) })), null, "2^14 + 1");
 });

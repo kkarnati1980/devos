@@ -329,7 +329,7 @@ class Attempt {
   private check(): void {
     const sni = clientHelloName(this.first);
     if (sni === "more") return;
-    if (sni === null || canonicalHost(sni) !== this.name) { this.decide("deny", "sni"); this.finish(); return; }
+    if (sni === null || canonicalHost(sni.name) !== this.name) { this.decide("deny", "sni"); this.finish(); return; }
     this.decide("allow", "listed");
     this.state = "relaying";
     const up = this.upstream as net.Socket;
