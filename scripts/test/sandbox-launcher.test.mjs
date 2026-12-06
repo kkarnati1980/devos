@@ -1009,7 +1009,10 @@ test("AT8 (c1-a-iii): over the socket, bad JSON, an oversized line and a byte-co
   await once(srv, "listening");
   const ask = (text) => askOn(sockPath, clients, (c) => c.write(text));
   assert.equal(await ask("{not json\n"), '{"ok":false,"error":"bad_request"}\n');
+  // 5000 bytes with no newline (the no-newline branch); the newline branch is the line(4097) case below.
   assert.equal(await ask("x".repeat(5000)), '{"ok":false,"error":"bad_request"}\n');
+  // Pre-review PR386-r2 (low): a client still writing after its refusal still gets the answer before it is cut.
+  assert.equal(await askOn(sockPath, clients, (c) => { c.write("x".repeat(4096)); c.write("y".repeat(4096)); c.on("error", () => {}); }), '{"ok":false,"error":"bad_request"}\n');
   assert.equal(await ask('{"op":"list"}\n'), '{"ok":true,"runs":[]}\n');
   // The 4 KiB cap counts bytes: 1500 three-byte characters (4500 bytes, no newline yet) are refused at once.
   assert.equal(await ask("\u20ac".repeat(1500)), '{"ok":false,"error":"bad_request"}\n');

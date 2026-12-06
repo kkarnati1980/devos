@@ -427,14 +427,15 @@ export class Launcher {
     // DEVOS-290 checklist (pre-review PR385-r2, low): a non-finite or non-positive call limit falls back to the default,
     // like the other overrides, instead of failing every call at once. So does one past Node's timer limit, which
     // `setTimeout` would fire after 1 ms (pre-review c1-a-iii, low), counting the margin `call` adds (Codex PR386-r1, low).
-    const c = o.callTimeoutMs ?? CALL_MS;
+    const c = Math.floor(o.callTimeoutMs ?? CALL_MS);
     this.#callMs = Number.isFinite(c) && c > 0 && c <= MAX_TIMER_MS - CALL_MARGIN_MS ? c : CALL_MS;
     // A non-finite or non-positive idle limit would leave a silent client holding its socket (c1-a-iii).
-    const idle = o.requestIdleMs ?? REQUEST_IDLE_MS;
+    const idle = Math.floor(o.requestIdleMs ?? REQUEST_IDLE_MS);
     this.#idleMs = Number.isFinite(idle) && idle > 0 && idle <= MAX_TIMER_MS ? idle : REQUEST_IDLE_MS;
     // Pre-review PR383-r2 (low): a non-finite or non-positive override would lose the label check's one budget.
-    const rm = o.rmTimeoutMs ?? RM_MS;
-    // Codex PR386-r1 (low): past Node's timer limit, less the backstop margin, the bound would fire at once.
+    const rm = Math.floor(o.rmTimeoutMs ?? RM_MS);
+    // Codex PR386-r1 (low): past Node's timer limit, less the backstop margin, the bound would fire at once. The limits are
+    // whole milliseconds (pre-review PR386-r2, nit), so a fraction cannot carry a bound past the timer limit.
     this.rmMs = Number.isFinite(rm) && rm > 0 && rm <= MAX_TIMER_MS - CALL_MARGIN_MS ? rm : RM_MS;
     this.clock = o.clock ?? realClock;
     // Codex PR382-r1 (low): a non-finite override (NaN, Infinity) would turn pruning off, so only a finite integer ≥ 1 is taken.
@@ -525,6 +526,16 @@ export class Launcher {
       let buf = Buffer.alloc(0);
       let done = false;
       let answered = false;
+      let cutting = false;
+      // Bytes after the answer end the connection, but never before the answer has left (pre-review PR386-r2, low):
+      // reading stops at once, and the socket is destroyed when the answer is written out (the idle timer stays a backstop).
+      const cut = (): void => {
+        if (cutting) return;
+        cutting = true;
+        sock.pause();
+        if (sock.writableLength === 0) sock.destroy();
+        else sock.once("finish", () => sock.destroy());
+      };
       sock.setTimeout(this.#idleMs, () => sock.destroy());
       const reply = (a: Answer): void => {
         if (sock.destroyed) return;
@@ -542,7 +553,7 @@ export class Launcher {
         // One request per connection (Codex PR380-r1): bytes after the answer end the connection at once, so a peer that
         // keeps writing cannot hold a completed socket. Bytes after the request but before the answer are ignored; the
         // answer is bounded by the start's own steps, and then this rule applies.
-        if (answered) { sock.destroy(); return; }
+        if (answered) { cut(); return; }
         if (done) return;
         buf = Buffer.concat([buf, d]);
         const nl = buf.indexOf(0x0a);
