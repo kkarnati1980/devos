@@ -1,0 +1,159 @@
+// M3.1-c1 (DEVOS-290, docs/modules/M3.1.md "Part c split"): the launcher core with a fake `docker` (AT8, AT10).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { once } from "node:events";
+import { Launcher } from "../../packages/sandbox/dist/index.js";
+
+const D = "a".repeat(64);
+const CAT = {
+  images: { builder: `ghcr.io/devos/sandbox-builder@sha256:${D}`, tester: `ghcr.io/devos/sandbox-tester@sha256:${D}`, architect: `ghcr.io/devos/sandbox-architect@sha256:${D}` },
+  proxyImage: `ghcr.io/devos/sandbox-egress@sha256:${D}`,
+  hosts: { builder: ["registry.npmjs.org"], tester: ["registry.npmjs.org"], architect: [] },
+  caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 },
+  worktreeRoot: "/srv/devos/worktrees",
+  modelKeyFile: "/root/.devos/sandbox/model-key",
+};
+const run = (n) => `0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f${n}`;
+const start = (n, extra = {}) => ({ op: "start", runId: run(n), projectSlug: "demo-app", worktree: "demo-app-t42", role: "builder", ...extra });
+
+/** A fake docker: every call is recorded; `wait` resolves when the test says the sandbox exits. */
+function fakeDocker(behave = () => null) {
+  const calls = [];
+  const waits = new Map();
+  const docker = async (argv, timeoutMs) => {
+    calls.push(argv);
+    const b = behave(argv, timeoutMs);
+    if (b) return b instanceof Promise ? b : b;
+    if (argv[0] === "image") return { code: 0, stdout: JSON.stringify({ Env: [] }), timeout: false };
+    if (argv[0] === "wait") return new Promise((resolve) => waits.set(argv[1], resolve));
+    return { code: 0, stdout: "", timeout: false };
+  };
+  const exit = (name, code = 0) => waits.get(name)?.({ code, stdout: "", timeout: false });
+  return { docker, calls, exit, waits };
+}
+function launcher(fd, extra = {}) {
+  const logs = [];
+  const keys = { puts: [], removes: [], async put(id) { this.puts.push(id); }, async remove(id) { this.removes.push(id); } };
+  const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: (e) => logs.push(e), ...extra });
+  return { l, logs, keys };
+}
+const cleanupOf = (calls, n) => calls.filter((a) => (a[0] === "rm" || (a[0] === "network" && a[1] === "rm")) && a.at(-1).includes(run(n)));
+const until = async (f) => { for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(f()); };
+
+test("AT8: only schema-valid requests are accepted, and a refused one runs nothing", async () => {
+  const fd = fakeDocker();
+  const { l } = launcher(fd);
+  for (const bad of [null, {}, { op: "start" }, { ...start(0), image: "x" }, { ...start(0), runId: "nope" }, { ...start(0), worktree: "../x" }, { op: "rm" }]) {
+    assert.deepEqual(await l.handle(bad), { ok: false, error: "bad_request" }, JSON.stringify(bad));
+  }
+  assert.equal(fd.calls.length, 0);
+  // Over the socket: bad JSON, an oversized line, and a valid list.
+  const sockPath = path.join(os.tmpdir(), `sbd-${process.pid}.sock`);
+  const srv = l.server();
+  srv.listen(sockPath);
+  await once(srv, "listening");
+  const ask = (text) => new Promise((resolve) => {
+    const c = net.connect(sockPath);
+    let out = "";
+    c.setEncoding("utf8");
+    c.on("data", (d) => { out += d; });
+    c.on("close", () => resolve(out));
+    c.on("error", () => resolve(out));
+    c.write(text);
+  });
+  try {
+    assert.equal(await ask("{not json\n"), '{"ok":false,"error":"bad_request"}\n');
+    assert.equal(await ask("x".repeat(5000)), '{"ok":false,"error":"bad_request"}\n');
+    assert.equal(await ask('{"op":"list"}\n'), '{"ok":true,"runs":[]}\n');
+  } finally {
+    srv.close();
+  }
+  assert.equal(fd.calls.length, 0);
+});
+
+test("AT8: a run's sandbox, proxy and network are removed once after exit, failure, timeout and cancel", async () => {
+  // Exit: preflight, the plan's steps, start, then wait; cleanup once when the sandbox exits.
+  {
+    const fd = fakeDocker();
+    const { l, keys, logs } = launcher(fd);
+    const a = await l.handle(start(0));
+    assert.equal(a.ok, true, JSON.stringify(a));
+    assert.deepEqual(fd.calls.slice(0, 2).map((c) => c[0]), ["image", "image"]);
+    assert.equal(fd.calls.at(-2)[0], "start");
+    assert.equal(fd.calls.at(-2)[1], fd.calls.at(-1)[1], "the sandbox is started, then waited on");
+    assert.equal(fd.calls.at(-1)[0], "wait");
+    fd.exit(fd.calls.at(-1)[1]);
+    await until(() => (l.runs.get(run(0)).state === "ended"));
+    assert.equal(cleanupOf(fd.calls, 0).length, 3);
+    assert.deepEqual(keys.puts, [run(0)]);
+    assert.deepEqual(keys.removes, [run(0)]);
+    assert.equal(l.held, 0);
+    assert.deepEqual(logs.map((e) => e.event), ["started", "ended"]);
+    assert.equal(logs[1].reason, "exited");
+  }
+  // A step fails, and a step times out: the start is refused and cleanup runs once.
+  for (const [what, result] of [["fails", { code: 1, stdout: "", timeout: false }], ["times out", { code: null, stdout: "", timeout: true }]]) {
+    const fd = fakeDocker((argv) => (argv[0] === "network" && argv[1] === "connect" ? result : null));
+    const { l } = launcher(fd);
+    const a = await l.handle(start(1));
+    assert.equal(a.ok, false, what);
+    await until(() => l.runs.get(run(1)).state === "ended");
+    assert.equal(cleanupOf(fd.calls, 1).length, 3, what);
+    assert.ok(!fd.calls.some((c) => c[0] === "wait"), `${what}: nothing after the failed step`);
+    assert.equal(l.held, 0);
+  }
+  // Cancel while running: cleanup once, even if cancel is repeated.
+  {
+    const fd = fakeDocker();
+    const { l } = launcher(fd);
+    assert.equal((await l.handle(start(2))).ok, true);
+    assert.deepEqual(await l.handle({ op: "cancel", runId: run(2) }), { ok: true, runId: run(2) });
+    assert.deepEqual(await l.handle({ op: "cancel", runId: run(2) }), { ok: true, runId: run(2) });
+    fd.exit(fd.calls.find((c) => c[0] === "wait")[1]); // a late exit changes nothing
+    await until(() => l.runs.get(run(2)).state === "ended");
+    assert.equal(cleanupOf(fd.calls, 2).length, 3);
+    assert.equal((await l.handle({ op: "status", runId: run(2) })).reason, "cancel");
+  }
+  // Wall clock: `docker wait` is timed to the rest of the run's wall clock.
+  {
+    const fd = fakeDocker((argv, t) => (argv[0] === "wait" ? { code: null, stdout: "", timeout: true, t } : null));
+    const { l } = launcher(fd);
+    assert.equal((await l.handle(start(3, { limits: { wallMinutes: 1 } }))).ok, true);
+    await until(() => l.runs.get(run(3)).state === "ended");
+    assert.equal((await l.handle({ op: "status", runId: run(3) })).reason, "wall-clock");
+    assert.equal(cleanupOf(fd.calls, 3).length, 3);
+  }
+  // A preflight image that fails its check starts nothing and needs no cleanup.
+  {
+    const fd = fakeDocker((argv) => (argv[0] === "image" ? { code: 0, stdout: JSON.stringify({ Volumes: { "/x": {} } }), timeout: false } : null));
+    const { l, keys } = launcher(fd);
+    assert.equal((await l.handle(start(4))).ok, false);
+    await until(() => l.runs.get(run(4)).state === "ended");
+    assert.ok(fd.calls.every((c) => c[0] === "image"));
+    assert.deepEqual(keys.puts, []);
+  }
+});
+
+test("AT10: a start beyond caps.concurrent is busy and runs nothing; a cleaning run holds its slot", async () => {
+  let releaseRm;
+  const rmGate = new Promise((r) => { releaseRm = r; });
+  const fd = fakeDocker((argv) => (argv[0] === "rm" ? rmGate.then(() => ({ code: 0, stdout: "", timeout: false })) : null));
+  const { l } = launcher(fd);
+  assert.equal((await l.handle(start(5))).ok, true);
+  assert.equal((await l.handle(start(6))).ok, true);
+  const before = fd.calls.length;
+  assert.deepEqual(await l.handle(start(7)), { ok: false, error: "busy" });
+  assert.equal(fd.calls.length, before, "a busy start runs no docker command");
+  // Cancel one: while its cleanup is still running, the slot stays held.
+  const cancelling = l.handle({ op: "cancel", runId: run(5) });
+  await until(() => l.runs.get(run(5)).state === "cleaning");
+  assert.deepEqual(await l.handle(start(8)), { ok: false, error: "busy" });
+  releaseRm();
+  await cancelling;
+  assert.equal(l.runs.get(run(5)).state, "ended");
+  assert.equal((await l.handle(start(8))).ok, true, "the slot is free once cleanup has finished");
+  assert.equal(l.held, 2);
+});
