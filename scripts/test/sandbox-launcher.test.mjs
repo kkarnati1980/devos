@@ -665,3 +665,45 @@ test("AT8 (pre-review c1-a-ii r2, low): a label check that throws leaves the run
   assert.deepEqual(keys.removes, [run(1)]);
   assert.equal(l.held, 1);
 });
+
+test("AT8 (design note \"A call is judged where it is made\", Codex PR383-r1): a malformed listing fails only itself, so the other kind is still removed", { timeout: 20_000 }, async () => {
+  const ID = "b".repeat(64);
+  for (const bad of [{ code: 0, stdout: 42, timeout: false }, null, "oops", { code: 0, timeout: false }]) {
+    let netGone = false;
+    const fd = fakeDocker((a) => {
+      if (a[0] === "ps") return bad === null ? Promise.resolve(null) : bad;
+      if (a[0] === "network" && a[1] === "ls") return { code: 0, stdout: netGone ? "" : `${ID}\n`, timeout: false };
+      if (a[0] === "network" && a[1] === "rm" && a[3] === ID) { netGone = true; return { code: 0, stdout: "", timeout: false }; }
+      return null;
+    });
+    const { l, keys } = launcher(fd);
+    assert.equal((await l.handle(start(1))).ok, true);
+    assert.equal((await l.handle({ op: "cancel", runId: run(1) })).error, "cleanup-failed", JSON.stringify(bad));
+    assert.ok(netGone, `${JSON.stringify(bad)}: the network the listing found is removed by id`);
+    assert.equal(labelChecksOf(fd.calls, 1).filter((c) => c[0] === "network").length, 2, `${JSON.stringify(bad)}: the network is listed and re-checked`);
+    assert.deepEqual(keys.removes, [run(1)]);
+    assert.equal(l.held, 1);
+  }
+});
+
+test("AT8 (design note \"A call is judged where it is made\", Codex PR383-r1): a listing that succeeds after the budget is spent does not confirm the end", { timeout: 20_000 }, async () => {
+  for (const [what, lateAt] of [["at the deadline", 60_000], ["after the deadline", 60_001]]) {
+    const clock = fakeClock();
+    const fd = fakeDocker((a) => {
+      if (a[0] === "network" && a[1] === "ls") { clock.t += lateAt; return { code: 0, stdout: "", timeout: false }; }
+      return null;
+    });
+    const { l } = launcher(fd, { clock });
+    assert.equal((await l.handle(start(2))).ok, true);
+    assert.equal((await l.handle({ op: "cancel", runId: run(2) })).error, "cleanup-failed", what);
+    assert.equal(l.runs.get(run(2)).state, "cleanup-failed", what);
+    assert.equal(l.held, 1, what);
+  }
+  // Control: the same empty listing inside the budget confirms the end.
+  const clock = fakeClock();
+  const fd = fakeDocker((a) => { if (a[0] === "network" && a[1] === "ls") clock.t += 59_999; return null; });
+  const { l } = launcher(fd, { clock });
+  await l.handle(start(3));
+  assert.equal((await l.handle({ op: "cancel", runId: run(3) })).ok, true);
+  assert.equal(l.held, 0);
+});

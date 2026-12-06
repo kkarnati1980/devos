@@ -192,11 +192,23 @@ class Run {
     // check, each call getting at most what is left of it. Once the budget is spent the run is unconfirmed.
     const until = this.l.clock.now() + this.l.rmMs;
     const left = (): number => until - this.l.clock.now();
-    const ok = async (argv: string[]): Promise<DockerResult | null> => {
+    // Design note "A call is judged where it is made" (Codex PR383-r1): each label-check call's result is judged right
+    // where it is made, inside its own try, so a malformed or throwing result fails only that call (the other kind's
+    // listing and the later settle rounds still run), and the budget is checked again after the await, so a result that
+    // arrives once the budget is spent counts as failed even when it reports success.
+    const ok = async (argv: string[]): Promise<{ stdout: string } | null> => {
       const ms = left();
       if (ms <= 0) return null;
-      const r = await Promise.resolve().then(() => this.l.docker(argv, Math.min(this.l.rmMs, Math.ceil(ms)))).catch(() => null);
-      return r === null || r.timeout || r.code !== 0 ? null : r;
+      try {
+        const r: unknown = await Promise.resolve().then(() => this.l.docker(argv, Math.min(this.l.rmMs, Math.ceil(ms))));
+        if (left() <= 0) return null;
+        if (typeof r !== "object" || r === null) return null;
+        const { timeout, code, stdout } = r as { timeout?: unknown; code?: unknown; stdout?: unknown };
+        if (timeout || code !== 0 || typeof stdout !== "string") return null;
+        return { stdout };
+      } catch {
+        return null;
+      }
     };
     const ids = async (argv: string[]): Promise<string[] | null> => {
       const r = await ok(argv);
