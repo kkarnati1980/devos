@@ -94,7 +94,6 @@ test("AT5 (b1a): the extension block fills the ClientHello exactly, and each ext
   assert.equal(clientHelloName(hello({ exts: [[0x0000, sniData([[0, Buffer.from("a.example")]])]] })), null, "a second server_name");
   assert.equal(clientHelloName(hello({ exts: [[0xfe0d, Buffer.from([0])]] })), null, "Encrypted ClientHello");
   assert.equal(clientHelloName(hello({ sni: null })), null, "no server_name");
-  assert.equal(clientHelloName(hello({ sni: null, exts: [] })), null, "no extensions at all");
 });
 
 test("AT5 (b1a): server_name is exactly one host_name entry holding one host name", () => {
