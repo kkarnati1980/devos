@@ -176,8 +176,9 @@ class ModelCall {
   private cutLogged = false;
   private decide(decision: "allow" | "deny", reason: string): void {
     if (this.decided) {
-      // A response cut after its head (the key found in the body) writes one more line: the deny that ended it.
-      if (decision === "deny" && reason === "key-in-response" && !this.cutLogged) {
+      // A response cut after its head writes one more line: the deny that ended it (the key in the body, an idle client
+      // or upstream, an upstream failure). A client that closes after its answer is the normal end, not a cut (Codex PR369-r1).
+      if (decision === "deny" && reason !== "client-closed" && !this.cutLogged) {
         this.cutLogged = true;
         this.c.o.log({ runId: this.c.o.runId, host: MODEL_HOST, port: 443, decision, reason });
       }
@@ -291,7 +292,15 @@ class ModelCall {
     this.body = Buffer.alloc(0);
     const r = this.c.open(this.apiPath, this.headers, address);
     this.upOpen = true;
-    r.on("close", () => { this.upOpen = false; this.releaseIfDone(); });
+    // Design note "Every way the upstream ends ends the call" (Codex PR369-r1): an upstream request that closes before
+    // its response head, or before the whole response arrived, fails the call. A 101 is taken (so Node hands over the
+    // socket) and destroyed, never relayed. Otherwise nothing would be left to time the call and the slot stays held.
+    r.on("close", () => {
+      this.upOpen = false;
+      if (!this.closed && (this.resp === null || !this.resp.complete)) this.fail(502, "upstream-failed");
+      this.releaseIfDone();
+    });
+    r.on("upgrade", (_u: http.IncomingMessage, s: net.Socket) => { s.destroy(); this.fail(502, "upstream-failed"); });
     r.on("error", () => this.fail(502, "upstream-failed"));
     r.on("socket", (s: net.Socket) => this.guard(() => this.socket(s)));
     r.on("response", (resp: http.IncomingMessage) => this.guard(() => this.response(resp)));
@@ -347,7 +356,7 @@ class ModelCall {
       // Codex PR366-r2 (M2): the upstream is done and released, but the slot waits for the response's `close`; the last
       // bytes may still be queued behind a client that stopped reading, so the client is idle-timed again until then.
       this.close();
-      this.res.setTimeout(this.c.idleMs, () => this.res.destroy());
+      this.res.setTimeout(this.c.idleMs, () => { this.decide("deny", "idle-timeout"); this.res.destroy(); });
       this.res.end(scan.end());
     });
   }

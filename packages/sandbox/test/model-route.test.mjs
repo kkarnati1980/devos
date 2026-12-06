@@ -304,7 +304,10 @@ test("AT7 (Codex PR366-r2 M2): a client that stops reading keeps the slot until 
     const lines = p.logs.map((l) => `${l.decision} ${l.reason}`);
     assert.equal(lines[0], "allow model-route");
     assert.equal(lines.at(-1), "allow model-route");
-    assert.ok(lines.slice(1, -1).every((l) => l === "deny busy") && lines.length >= 3, JSON.stringify(lines));
+    // Codex PR369-r1 (low): the cut after the head writes its own line.
+    const mid = lines.slice(1, -1);
+    assert.equal(mid.filter((l) => l === "deny idle-timeout").length, 1, JSON.stringify(lines));
+    assert.ok(mid.every((l) => l === "deny busy" || l === "deny idle-timeout") && lines.length >= 4, JSON.stringify(lines));
   } finally {
     sock.destroy();
     srv.close();
@@ -553,3 +556,34 @@ test("AT6 (PR360-r3 low): response headers named by Connection, and proxy-author
   }
 });
 
+test("AT7 (Codex PR369-r1, design note \"Every way the upstream ends ends the call\"): an upstream 101 or an early close is a 502 and frees the slot", { timeout: 20_000 }, async () => {
+  for (const kind of ["101", "close"]) {
+    let calls = 0;
+    const up = net.createServer((s) => {
+      calls += 1;
+      s.once("data", () => {
+        if (calls > 1) { s.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"); return; }
+        if (kind === "101") s.write("HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\nconnection: upgrade\r\n\r\n");
+        else s.end("HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{\"part");
+      });
+      s.on("error", () => {});
+    });
+    const upPort = await listen(up);
+    const p = proxy({ modelRequest: toFake(upPort) });
+    const srv = modelServer(p.opts);
+    const port = await listen(srv);
+    try {
+      const r1 = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" }).then(async (r) => { await r.text().catch(() => {}); return r.status; }, () => "cut");
+      if (kind === "101") assert.equal(r1, 502, "a 101 is never relayed");
+      else assert.ok(r1 === 200 || r1 === "cut", String(r1)); // the head was relayed; the body is cut
+      const r2 = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+      assert.equal(r2.status, 200, `${kind}: the slot was freed`);
+      assert.equal(await r2.text(), "{}");
+      const lines = p.logs.map((l) => `${l.decision} ${l.reason}`);
+      assert.ok(lines.includes("deny upstream-failed"), `${kind}: ${JSON.stringify(lines)}`);
+    } finally {
+      srv.close();
+      up.close();
+    }
+  }
+});
