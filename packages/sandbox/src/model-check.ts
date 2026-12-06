@@ -17,7 +17,7 @@ const DROP_RESPONSE = new Set(["connection", "keep-alive", "proxy-authenticate",
  * fetch (server tools, MCP servers, URL sources) or read workspace files (`file_id`) is refused with 403. A tool is
  * allowed only when it is a client tool: no `type`, `custom`, or `bash_*`, `text_editor_*`, `computer_*`, `memory_*`.
  */
-const CLIENT_TOOL_TYPE = /^(?:custom|bash_[0-9]+|text_editor_[0-9a-z_]+|computer_[0-9]+|memory_[0-9]+)$/;
+const CLIENT_TOOL_TYPE = /^(?:custom|bash_[0-9]+|text_editor_[0-9]+|computer_[0-9]+|memory_[0-9]+)$/;
 function bodyShapeOk(t: string): boolean {
   let values = 0;
   let depth = 0;
@@ -118,7 +118,9 @@ export function responseHeaders(h: http.IncomingHttpHeaders): Record<string, str
  */
 export class KeyScan {
   private tail: Buffer = Buffer.alloc(0);
-  constructor(private readonly key: Buffer) {}
+  constructor(private readonly key: Buffer) {
+    if (key.length === 0) throw new Error("KeyScan needs a non-empty key");
+  }
   push(d: Buffer): Buffer | null {
     const w = this.tail.length > 0 ? Buffer.concat([this.tail, d]) : d;
     if (w.indexOf(this.key) !== -1) return null;
@@ -136,8 +138,12 @@ export class KeyScan {
 export function headersLeakKey(h: http.IncomingHttpHeaders, key: string): boolean {
   const ce = h["content-encoding"];
   if (ce !== undefined && ce.trim().toLowerCase() !== "identity") return true;
+  // A transfer coding other than chunked (`gzip, chunked`) is left on the body by Node, so the scan could not read it.
+  const te = h["transfer-encoding"];
+  if (te !== undefined && te.trim().toLowerCase() !== "chunked") return true;
+  const lowerKey = key.toLowerCase(); // Node lower-cases header names
   for (const [k, v] of Object.entries(h)) {
-    if (k.includes(key)) return true;
+    if (k.includes(lowerKey)) return true;
     for (const x of Array.isArray(v) ? v : [v]) if (typeof x === "string" && x.includes(key)) return true;
   }
   return false;

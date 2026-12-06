@@ -12,6 +12,7 @@ test("AT6 (Goal 1): a body that would make the API fetch or read files is refuse
     [msg({ tools: [{ type: "web_fetch_20250910", name: "web_fetch" }] }), "server-tool"],
     [msg({ tools: [{ type: "code_execution_20250825", name: "code_execution" }] }), "server-tool"],
     [msg({ tools: [{ type: 7, name: "x" }] }), "server-tool"],
+    [msg({ tools: [{ type: "text_editor_x", name: "x" }] }), "server-tool"],
     [msg({ mcp_servers: [] }), "server-side"],
     [msg({ container: "c1" }), "server-side"],
     [msg({ system: [{ type: "text", text: "x", source: { type: "url", url: "https://evil.example" } }] }), "url-source"],
@@ -72,6 +73,11 @@ test("AT6 (design note \"The key never crosses back\"): a header carrying the ke
   assert.equal(headersLeakKey({ [`x-${KEY}`]: "1" }, KEY), true);
   assert.equal(headersLeakKey({ "content-encoding": "gzip" }, KEY), true);
   assert.equal(headersLeakKey({ "content-encoding": "identity, gzip" }, KEY), true);
+  assert.equal(headersLeakKey({ "transfer-encoding": "chunked" }, KEY), false);
+  assert.equal(headersLeakKey({ "transfer-encoding": "gzip, chunked" }, KEY), true, "a transfer coding Node leaves on the body");
+  const mixed = "Test-Key-Not-Real-0000";
+  assert.equal(headersLeakKey({ [`x-${mixed.toLowerCase()}`]: "1" }, mixed), true, "header names arrive lower-cased");
+  assert.throws(() => new KeyScan(Buffer.alloc(0)));
 });
 
 test("AT6 (design note \"The key never crosses back\"): the body scan never emits the key or any part of it at a match", () => {
