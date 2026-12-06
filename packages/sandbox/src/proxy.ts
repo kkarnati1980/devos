@@ -119,7 +119,7 @@ class Relay {
 
 type State = "checking" | "resolving" | "dialling" | "awaiting-hello" | "relaying" | "draining" | "done";
 type Event =
-  | { t: "lookup-ok"; addresses: string[] } | { t: "lookup-failed" } | { t: "connect-timeout" }
+  | { t: "lookup-ok"; addresses: string[] } | { t: "lookup-failed" } | { t: "lookup-timeout" } | { t: "connect-timeout" }
   | { t: "up-connect" } | { t: "up-end" } | { t: "up-close"; hadError: boolean } | { t: "up-error" }
   | { t: "client-data"; d: Buffer } | { t: "client-end" } | { t: "client-finish" } | { t: "drain-backstop" } | { t: "client-close" } | { t: "client-error" } | { t: "idle" };
 
@@ -219,7 +219,7 @@ class Attempt {
    */
   private start(): void {
     this.state = "resolving";
-    this.lookupTimer = setTimeout(() => this.on({ t: "lookup-failed" }), this.o.connectMs);
+    this.lookupTimer = setTimeout(() => this.on({ t: "lookup-timeout" }), this.o.connectMs);
     this.o.lookup(this.name).then(
       (addresses) => this.on({ t: "lookup-ok", addresses }),
       () => this.on({ t: "lookup-failed" }),
@@ -269,9 +269,11 @@ class Attempt {
         return;
       }
       case "lookup-failed":
+      case "lookup-timeout":
         if (this.lookupTimer !== null) clearTimeout(this.lookupTimer);
         this.lookupTimer = null;
-        if (s === "resolving") this.refuse(502, "Bad Gateway", "lookup-failed");
+        // Pre-review b1b (low): a lookup that times out is logged as a timeout, like a dial that does.
+        if (s === "resolving") this.refuse(502, "Bad Gateway", e.t);
         return;
       case "connect-timeout":
         if (s === "dialling") this.refuse(502, "Bad Gateway", "connect-timeout");
@@ -319,6 +321,9 @@ class Attempt {
           this.state = "draining";
           // The upstream has nothing more to send, so its idle timer stops; the client's measures the drain.
           this.upstream?.setTimeout(0);
+          // Pre-review b1b (low): the backstop of 10 idle periods starts here, not at `finish`, so a client that never
+          // reads but keeps sending (discarded once the upload is stopped, yet resetting its idle timer) is still bounded.
+          this.drainTimer = setTimeout(() => this.on({ t: "drain-backstop" }), this.o.idleMs * 10);
           this.toClient?.whenIdle(() => { if (!this.client.destroyed) this.client.end(); });
           return;
         }
@@ -334,11 +339,11 @@ class Attempt {
       case "client-finish":
         // Draining, and every byte and the FIN are now in the kernel, which delivers them as the client reads; the
         // proxy can no longer see that progress, and destroying the socket would discard them. So the idle timers stop
-        // and one backstop of 10 idle periods bounds a client that never reads or closes; its own close ends the attempt.
+        // and the backstop of 10 idle periods (started on entering draining) bounds a client that never reads or
+        // closes; its own close ends the attempt.
         if (s !== "draining") return;
         this.client.setTimeout(0);
         this.upstream?.setTimeout(0);
-        this.drainTimer = setTimeout(() => this.on({ t: "drain-backstop" }), this.o.idleMs * 10);
         return;
       case "idle":
       case "drain-backstop":

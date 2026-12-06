@@ -223,6 +223,7 @@ test("AT7 (CONNECT): every tunnel has a connect and an idle timeout, and nothing
     assert.equal(r1.status, 502);
     assert.ok(Date.now() - t < 3000);
     r1.socket.destroy();
+    assert.deepEqual(p1.logs.map((l) => `${l.decision} ${l.reason}`), ["deny lookup-timeout"], "a lookup timeout is logged as one");
     t = Date.now();
     const r2 = await connect(port2, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
     assert.equal(r2.status, 502);
@@ -558,6 +559,44 @@ test("AT5 (pre-review b1b): an upstream that closes without an error before conn
     r.socket.destroy();
     assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-failed"]);
   } finally {
+    srv.close();
+  }
+});
+
+test("AT7 (pre-review b1b): a draining client that never reads but keeps sending is cut by the backstop", async () => {
+  const IDLE = 150;
+  // The answer arrives as one chunk followed by its end, so the attempt is draining while most of it is still held.
+  const SIZE = 32 * 1024 * 1024;
+  const p = proxy({ idleTimeoutMs: IDLE });
+  p.opts.dial = () => {
+    const fake = new Duplex({
+      allowHalfOpen: true,
+      read() {},
+      write(_chunk, _enc, cb) { if (!fake.answered) { fake.answered = true; fake.push(Buffer.alloc(SIZE, 4)); fake.push(null); } cb(); },
+    });
+    fake.on("error", () => {});
+    fake.setTimeout = () => fake;
+    setImmediate(() => fake.emit("connect"));
+    return fake;
+  };
+  const srv = connectServer(p.opts);
+  const port = await listen(srv);
+  let drip = null;
+  try {
+    const t = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(t.status, 200);
+    t.socket.on("error", () => {});
+    t.socket.pause(); // never reads
+    t.socket.write(hello("listed.example"));
+    drip = setInterval(() => { if (!t.socket.destroyed) t.socket.write(Buffer.from([1])); }, IDLE / 3);
+    const started = Date.now();
+    const closed = await Promise.race([new Promise((r) => t.socket.once("close", () => r(true))), new Promise((r) => setTimeout(() => r(false), 10_000).unref())]);
+    assert.equal(closed, true, "the tunnel is closed by the backstop");
+    assert.ok(Date.now() - started < IDLE * 10 + 3000, `closed near the backstop (${Date.now() - started} ms)`);
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["allow listed"]);
+    t.socket.destroy();
+  } finally {
+    if (drip !== null) clearInterval(drip);
     srv.close();
   }
 });
