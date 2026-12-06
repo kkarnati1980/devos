@@ -437,7 +437,7 @@ test("AT5 (pre-review b1b): a server that answers and ends while the client is s
     await new Promise((r) => setTimeout(r, 300));
     let got = 0;
     t.socket.on("data", (d) => { got += d.length; });
-    const ended = new Promise((r) => { t.socket.once("end", r); t.socket.once("close", r); });
+    const ended = new Promise((r) => { t.socket.once("end", r); t.socket.once("close", r); setTimeout(r, 20_000).unref(); });
     t.socket.resume();
     await ended;
     clearInterval(more);
@@ -466,7 +466,7 @@ test("AT5 (pre-review b1b): a server that answers and ends while the client is s
     await new Promise((r) => setTimeout(r, 300));
     let got2 = 0;
     t2.socket.on("data", (d) => { got2 += d.length; });
-    const ended2 = new Promise((r) => { t2.socket.once("end", r); t2.socket.once("close", r); });
+    const ended2 = new Promise((r) => { t2.socket.once("end", r); t2.socket.once("close", r); setTimeout(r, 20_000).unref(); });
     t2.socket.resume();
     await ended2;
     assert.equal(got2, SIZE, "every response byte reaches the client after the upload's write fails");
