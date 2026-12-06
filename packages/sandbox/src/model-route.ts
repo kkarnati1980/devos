@@ -545,7 +545,12 @@ export function modelServer(options: ModelRouteOptions): http.Server {
       sock.once("close", () => { if (timer !== null) clearTimeout(timer); timer = null; });
     }
   };
-  const server = http.createServer((req, res) => {
+  // Design note "Node writes no answer of its own" (Codex PR372-r3): Node's own answers come from its settings as well as
+  // its events. Each setting that makes Node answer by itself is turned off here, so every request reaches the route's
+  // handler (or `checkExpectation`, `connect`, `clientError` below): `requireHostHeader` (Node's 400 for an HTTP/1.1
+  // request with no Host; the route never reads Host, it dials the fixed model host); `maxRequestsPerSocket` (Node's 503
+  // once a socket passes it) is left at its default 0, no limit, and the test pins that.
+  const server = http.createServer({ requireHostHeader: false }, (req, res) => {
     track(req, res);
     const deny = (status: number, reason: string): void => refuse(req, res, status, reason);
     try {

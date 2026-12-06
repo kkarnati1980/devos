@@ -1171,3 +1171,31 @@ test("AT7 (Codex PR372-r2): a request Node cannot parse is logged by the route a
     up.server.close();
   }
 });
+
+test("AT7 (Codex PR372-r3, \"Node writes no answer of its own\"): a request with no Host reaches the route, which logs and answers it", { timeout: 10_000 }, async () => {
+  const up = await fakeModel();
+  const p = proxy({ modelRequest: toFake(up.port) });
+  const srv = modelServer(p.opts);
+  assert.equal(srv.requireHostHeader, false);
+  assert.equal(srv.maxRequestsPerSocket, 0);
+  const port = await listen(srv);
+  const raw = (text) => new Promise((resolve, reject) => {
+    const s = net.connect(port, "127.0.0.1");
+    let got = "";
+    s.on("data", (b) => { got += b; if (/\r\n\r\n/.test(got) && /^HTTP\/1\.1 (404|200)/.test(got)) s.end(); });
+    s.on("close", () => resolve(got));
+    s.on("error", reject);
+    s.write(text);
+  });
+  try {
+    // No Host: a refused path is the route's 404 with its deny line, not Node's silent 400.
+    assert.match(await raw("GET /nope HTTP/1.1\r\nconnection: close\r\n\r\n"), /^HTTP\/1\.1 404 /);
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["deny path"]);
+    // No Host: a valid call is served (the route dials the fixed model host and never reads Host).
+    assert.match(await raw(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}`), /^HTTP\/1\.1 200 /);
+    assert.equal(up.seen.length, 1);
+  } finally {
+    srv.close();
+    up.server.close();
+  }
+});
