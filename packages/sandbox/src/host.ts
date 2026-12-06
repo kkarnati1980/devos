@@ -64,6 +64,8 @@ export function fileKeys(source: string, root: string, owner: { uid: number; gid
           const buf = Buffer.alloc(MAX_KEY + 1);
           const { bytesRead } = await src.read(buf, 0, MAX_KEY + 1, 0);
           if (bytesRead > MAX_KEY) { buf.fill(0); throw new Error("fileKeys: the key source is larger than 4 KiB"); }
+          // Pre-review c1-b (nit): an empty source, or one that changed size since the stat, is refused, never copied in part.
+          if (bytesRead === 0 || bytesRead !== st.size) { buf.fill(0); throw new Error("fileKeys: the key source is empty or changed while read"); }
           key = Buffer.from(buf.subarray(0, bytesRead));
           buf.fill(0);
         } finally {

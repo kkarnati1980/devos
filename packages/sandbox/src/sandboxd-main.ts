@@ -30,8 +30,15 @@ try {
 }
 rmSync(SOCKET, { force: true });
 const server = launcher.server();
-server.on("error", () => {
+const failedListen = (): void => {
   process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "listen" })}\n`);
   process.exit(1);
+};
+server.once("error", failedListen);
+server.listen(SOCKET, () => {
+  // Pre-review c1-b (low): once listening, a server error (an accept error such as EMFILE under a connection flood) is
+  // logged and the launcher keeps serving, so the runs in flight still reach their cleanup. The connection cap is c2's.
+  server.off("error", failedListen);
+  server.on("error", () => { process.stderr.write(`${JSON.stringify({ event: "sandboxd-server-error" })}\n`); });
+  chmodSync(SOCKET, 0o660);
 });
-server.listen(SOCKET, () => chmodSync(SOCKET, 0o660));

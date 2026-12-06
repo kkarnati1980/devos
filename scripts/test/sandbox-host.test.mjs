@@ -112,6 +112,14 @@ test("AT8 (decision 5, Codex PR376-r2): the key source must be a regular file of
       assert.equal(outcome, "refused", what);
       assert.equal(existsSync(path.join(root, run(8))), false, `${what}: nothing is left in the key root`);
     }
+    // Pre-review c1-b: an empty source is refused too.
+    writeFileSync(path.join(tmp, "empty"), "");
+    await assert.rejects(fileKeys(path.join(tmp, "empty"), root, owner).put(run(8)), /empty/);
+    assert.equal(existsSync(path.join(root, run(8))), false, "an empty source: nothing is left in the key root");
+    // Pre-review c1-b (low): a copy that fails after its directory and file exist (here the chown, given an owner it
+    // refuses) removes what it wrote.
+    await assert.rejects(fileKeys(real, root, { uid: 1.5, gid: 1.5 }).put(run(8)));
+    assert.equal(existsSync(path.join(root, run(8))), false, "a failed chown: the run's directory is removed");
     writeFileSync(path.join(tmp, "max"), Buffer.alloc(4096, 0x61));
     await fileKeys(path.join(tmp, "max"), root, owner).put(run(9));
     assert.equal(readFileSync(path.join(root, run(9), "model-key")).length, 4096, "a 4 KiB key is copied whole");
