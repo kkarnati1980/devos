@@ -48,9 +48,24 @@ function launcher(fd, extra = {}) {
 /** Cleanup's label checks (design note "A step's end is the daemon's, not the CLI's"): `ps` and `network ls` for the run's label. */
 const labelChecksOf = (calls, n) => calls.filter((a) => (a[0] === "ps" || (a[0] === "network" && a[1] === "ls")) && a.at(-1) === `label=io.devos.sandbox.run=${run(n)}`);
 const cleanupOf = (calls, n) => calls.filter((a) => (a[0] === "rm" || (a[0] === "network" && a[1] === "rm")) && a.at(-1).includes(run(n)));
+/**
+ * One request over the launcher's socket. The client is tracked for the case's t.after, and the answer is awaited with a
+ * 5 s bound, so a launcher that never answers fails the case instead of holding the worker (pre-review c1-a, medium).
+ */
+const askOn = (sockPath, clients, send) => new Promise((resolve, reject) => {
+  const c = net.connect(sockPath);
+  clients.push(c);
+  let out = "";
+  c.setEncoding("utf8");
+  const timer = setTimeout(() => { c.destroy(); reject(new Error(`no answer within 5s: ${JSON.stringify(out)}`)); }, 5_000);
+  c.on("data", (d) => { out += d; });
+  c.on("close", () => { clearTimeout(timer); resolve(out); });
+  c.on("error", () => { clearTimeout(timer); resolve(out); });
+  send(c);
+});
 const until = async (f) => { for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(f()); };
 
-test("AT8: only schema-valid requests are accepted, and a refused one runs nothing", async () => {
+test("AT8: only schema-valid requests are accepted, and a refused one runs nothing", { timeout: 20_000 }, async (t) => {
   const fd = fakeDocker();
   const { l } = launcher(fd);
   for (const bad of [null, {}, { op: "start" }, { ...start(0), image: "x" }, { ...start(0), runId: "nope" }, { ...start(0), worktree: "../x" }, { op: "rm" }]) {
@@ -59,31 +74,24 @@ test("AT8: only schema-valid requests are accepted, and a refused one runs nothi
   assert.equal(fd.calls.length, 0);
   // Over the socket: bad JSON, an oversized line, and a valid list.
   const sockPath = path.join(os.tmpdir(), `sbd-${process.pid}.sock`);
+  rmSync(sockPath, { force: true });
   const srv = l.server();
+  // Design note "A test's child is the test's to end" (pre-review c1-a, medium): the server and every client are ended by
+  // t.after, registered as they start, and every answer is awaited with a bound.
+  const clients = [];
+  t.after(() => { for (const c of clients) c.destroy(); srv.close(); rmSync(sockPath, { force: true }); });
   srv.listen(sockPath);
   await once(srv, "listening");
-  const ask = (text) => new Promise((resolve) => {
-    const c = net.connect(sockPath);
-    let out = "";
-    c.setEncoding("utf8");
-    c.on("data", (d) => { out += d; });
-    c.on("close", () => resolve(out));
-    c.on("error", () => resolve(out));
-    c.write(text);
-  });
-  try {
-    assert.equal(await ask("{not json\n"), '{"ok":false,"error":"bad_request"}\n');
-    assert.equal(await ask("x".repeat(5000)), '{"ok":false,"error":"bad_request"}\n');
-    assert.equal(await ask('{"op":"list"}\n'), '{"ok":true,"runs":[]}\n');
-    // The 4 KiB cap counts bytes: 1500 three-byte characters (4500 bytes, no newline yet) are refused at once.
-    assert.equal(await ask("\u20ac".repeat(1500)), '{"ok":false,"error":"bad_request"}\n');
-  } finally {
-    srv.close();
-  }
+  const ask = (text) => askOn(sockPath, clients, (c) => c.write(text));
+  assert.equal(await ask("{not json\n"), '{"ok":false,"error":"bad_request"}\n');
+  assert.equal(await ask("x".repeat(5000)), '{"ok":false,"error":"bad_request"}\n');
+  assert.equal(await ask('{"op":"list"}\n'), '{"ok":true,"runs":[]}\n');
+  // The 4 KiB cap counts bytes: 1500 three-byte characters (4500 bytes, no newline yet) are refused at once.
+  assert.equal(await ask("\u20ac".repeat(1500)), '{"ok":false,"error":"bad_request"}\n');
   assert.equal(fd.calls.length, 0);
 });
 
-test("AT8: a run's sandbox, proxy and network are removed once after exit, failure, timeout and cancel", async () => {
+test("AT8: a run's sandbox, proxy and network are removed once after exit, failure, timeout and cancel", { timeout: 20_000 }, async () => {
   // Exit: preflight, the plan's steps, start, then wait; cleanup once when the sandbox exits.
   {
     const fd = fakeDocker();
@@ -159,7 +167,7 @@ test("AT8: a run's sandbox, proxy and network are removed once after exit, failu
   }
 });
 
-test("AT10: a start beyond caps.concurrent is busy and runs nothing; a cleaning run holds its slot", async () => {
+test("AT10: a start beyond caps.concurrent is busy and runs nothing; a cleaning run holds its slot", { timeout: 20_000 }, async () => {
   let releaseRm;
   const rmGate = new Promise((r) => { releaseRm = r; });
   const fd = fakeDocker((argv) => (argv[0] === "rm" ? rmGate.then(() => ({ code: 0, stdout: "", timeout: false })) : null));
@@ -180,7 +188,7 @@ test("AT10: a start beyond caps.concurrent is busy and runs nothing; a cleaning 
   assert.equal(l.held, 2);
 });
 
-test("AT8 (design note \"Cleanup follows the step in flight\"): cancel during a create or the key copy cleans up after it", async () => {
+test("AT8 (design note \"Cleanup follows the step in flight\"): cancel during a create or the key copy cleans up after it", { timeout: 20_000 }, async () => {
   // Cancel while the sandbox's `create` is still running: nothing is removed before it returns.
   {
     let releaseCreate;
@@ -242,7 +250,7 @@ function fakeClock() {
   return c;
 }
 
-test("AT8 (design note \"A deadline is checked, not only timed\"): a step that returns after the deadline starts no further step", async () => {
+test("AT8 (design note \"A deadline is checked, not only timed\"): a step that returns after the deadline starts no further step", { timeout: 20_000 }, async () => {
   // Codex PR376-r1: the last preflight step and the final `docker start` count too, so a late last inspection copies no
   // key and a late start is not acknowledged.
   const isRunStart = (a) => a[0] === "start" && a[1].endsWith("-run");
@@ -271,7 +279,7 @@ test("AT8 (design note \"A deadline is checked, not only timed\"): a step that r
   }
 });
 
-test("AT8: the wall timer ends a running sandbox as wall-clock, cleans up once and is cleared on any other end", async () => {
+test("AT8: the wall timer ends a running sandbox as wall-clock, cleans up once and is cleared on any other end", { timeout: 20_000 }, async () => {
   {
     const clock = fakeClock();
     const fd = fakeDocker();
@@ -297,7 +305,7 @@ test("AT8: the wall timer ends a running sandbox as wall-clock, cleans up once a
   }
 });
 
-test("AT10: a run's slot is freed even if logging its end throws", async () => {
+test("AT10: a run's slot is freed even if logging its end throws", { timeout: 20_000 }, async () => {
   const fd = fakeDocker();
   const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys: { async put() {}, async remove() {} },
     log: (e) => { if (e.event === "ended") throw new Error("log down"); } });
@@ -307,7 +315,7 @@ test("AT10: a run's slot is freed even if logging its end throws", async () => {
   assert.equal(l.held, 0, "the slot is free");
 });
 
-test("AT8 (design note \"An end is confirmed, not assumed\"): an unconfirmed removal keeps the slot and fails the cancel", async () => {
+test("AT8 (design note \"An end is confirmed, not assumed\"): an unconfirmed removal keeps the slot and fails the cancel", { timeout: 20_000 }, async () => {
   for (const [what, bad] of [
     ["rm times out", (a) => (a[0] === "rm" && a[2].endsWith("-run") ? { code: null, stdout: "", timeout: true } : null)],
     ["network rm fails", (a) => (a[0] === "network" && a[1] === "rm" ? { code: 1, stdout: "", timeout: false } : null)],
@@ -330,38 +338,27 @@ test("AT8 (design note \"An end is confirmed, not assumed\"): an unconfirmed rem
   assert.equal(l.held, 1);
 });
 
-test("AT8: a client that ends its side after its request still gets the answer", async () => {
+test("AT8: a client that ends its side after its request still gets the answer", { timeout: 20_000 }, async (t) => {
   // Each step answers 20 ms later, so the client's FIN arrives while the start is still being worked on.
   const fd = fakeDocker((argv) => (argv[0] === "wait" ? null : new Promise((r) => setTimeout(() => r(argv[0] === "image" ? { code: 0, stdout: JSON.stringify({ Env: [] }), timeout: false } : { code: 0, stdout: "", timeout: false }), 20))));
   const { l } = launcher(fd);
   const srv = l.server();
   const sockPath = path.join(os.tmpdir(), `sbd-half-${process.pid}.sock`);
   rmSync(sockPath, { force: true });
+  const clients = [];
+  t.after(() => { for (const c of clients) c.destroy(); srv.close(); rmSync(sockPath, { force: true }); });
   srv.listen(sockPath);
   await once(srv, "listening");
-  const ask = (text) => new Promise((resolve) => {
-    const c = net.connect(sockPath);
-    let out = "";
-    c.setEncoding("utf8");
-    c.on("data", (d) => { out += d; });
-    c.on("close", () => resolve(out));
-    c.on("error", () => resolve(out));
-    c.end(text); // the request, then the client's FIN
-  });
-  try {
-    // A start answers only after its Docker steps, asynchronously; the answer still reaches the half-closed client.
-    const a = JSON.parse(await ask(`${JSON.stringify(start(6))}\n`));
-    assert.equal(a.ok, true, JSON.stringify(a));
-    assert.deepEqual(JSON.parse(await ask(`${JSON.stringify({ op: "cancel", runId: run(6) })}\n`)), { ok: true, runId: run(6) });
-    // A FIN before a whole request is refused.
-    assert.equal(await ask('{"op":"list"}'), '{"ok":false,"error":"bad_request"}\n');
-  } finally {
-    srv.close();
-    rmSync(sockPath, { force: true });
-  }
+  const ask = (text) => askOn(sockPath, clients, (c) => c.end(text)); // the request, then the client's FIN
+  // A start answers only after its Docker steps, asynchronously; the answer still reaches the half-closed client.
+  const a = JSON.parse(await ask(`${JSON.stringify(start(6))}\n`));
+  assert.equal(a.ok, true, JSON.stringify(a));
+  assert.deepEqual(JSON.parse(await ask(`${JSON.stringify({ op: "cancel", runId: run(6) })}\n`)), { ok: true, runId: run(6) });
+  // A FIN before a whole request is refused.
+  assert.equal(await ask('{"op":"list"}'), '{"ok":false,"error":"bad_request"}\n');
 });
 
-test("AT8 (design note \"A step's end is the daemon's, not the CLI's\"): after a timed-out step, cleanup confirms by label that nothing of the run is left", async () => {
+test("AT8 (design note \"A step's end is the daemon's, not the CLI's\"): after a timed-out step, cleanup confirms by label that nothing of the run is left", { timeout: 20_000 }, async () => {
   const timedOut = (a) => (a[0] === "network" && a[1] === "connect" ? { code: null, stdout: "", timeout: true } : null);
   const ID = "c".repeat(64);
   // The daemon finishes the killed create after the removals: the run's container appears at the second label check.
@@ -412,7 +409,7 @@ test("AT8 (design note \"A step's end is the daemon's, not the CLI's\"): after a
   }
 });
 
-test("AT8 (Codex PR376-r2): a key copy that never returns is cut at the call limit, and a late copy is removed when it settles", async () => {
+test("AT8 (Codex PR376-r2): a key copy that never returns is cut at the call limit, and a late copy is removed when it settles", { timeout: 20_000 }, async () => {
   let finish;
   const fd = fakeDocker();
   const removes = [];
@@ -464,7 +461,7 @@ test("AT8 (pre-review r3): after its answer, a client that never ends its side i
   assert.equal(out, '{"ok":true,"runs":[]}\n');
 });
 
-test("AT8 (pre-review r3): a late key copy whose second removal fails is logged as key-remove-failed", async () => {
+test("AT8 (pre-review r3): a late key copy whose second removal fails is logged as key-remove-failed", { timeout: 20_000 }, async () => {
   let finish;
   let n = 0;
   const logs = [];
@@ -477,7 +474,7 @@ test("AT8 (pre-review r3): a late key copy whose second removal fails is logged 
   assert.deepEqual(logs.map((e) => [e.event, e.reason]), [["ended", "timeout"], ["key-remove-failed", "timeout"]]);
 });
 
-test("AT8 (Codex PR376-r3): a timed-out key copy that settles while the first removal runs is removed again", async () => {
+test("AT8 (Codex PR376-r3): a timed-out key copy that settles while the first removal runs is removed again", { timeout: 20_000 }, async () => {
   let finish;
   let releaseFirst;
   const removes = [];
@@ -493,4 +490,21 @@ test("AT8 (Codex PR376-r3): a timed-out key copy that settles while the first re
   releaseFirst();
   await until(() => l.runs.get(run(9)).state === "ended");
   await until(() => removes.length === 2);
+});
+
+test("AT8 (pre-review c1-a, low): a start over the catalogue's caps is refused as bad_request, runs nothing and holds no slot", { timeout: 20_000 }, async () => {
+  const fd = fakeDocker();
+  const { l, keys } = launcher(fd);
+  for (const limits of [{ wallMinutes: CAT.caps.wallMinutes + 1 }, { memoryMb: CAT.caps.memoryMb * 2 }, { cpus: CAT.caps.cpus + 1 }]) {
+    assert.deepEqual(await l.handle(start(7, { limits })), { ok: false, error: "bad_request" }, JSON.stringify(limits));
+  }
+  assert.equal(fd.calls.length, 0, "no Docker call for a refused start");
+  assert.deepEqual(keys.puts, [], "no key copy for a refused start");
+  assert.equal(l.held, 0, "a refused start holds no slot");
+  // The same run id starts normally afterwards: a refusal leaves nothing behind that makes it a duplicate.
+  const ok = l.handle(start(7));
+  await until(() => fd.waits.size === 1);
+  assert.equal((await ok).ok, true);
+  fd.exit([...fd.waits.keys()][0]);
+  await until(() => l.held === 0);
 });
