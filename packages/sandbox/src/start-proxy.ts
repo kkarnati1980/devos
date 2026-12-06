@@ -102,7 +102,7 @@ export async function startProxy(o: StartProxyOptions): Promise<StartedProxy | {
       }
     });
   const [a, b] = await Promise.all([listen(proxy, o.proxyPort), listen(model, o.modelPort)]);
-  const closeAll = async (): Promise<void> => {
+  const closeOnce = async (): Promise<void> => {
     // Stop accepting first, then end what was accepted; the close callbacks run once the last socket is gone.
     const closed = Promise.all([proxy, model].map((s) => new Promise<void>((r) => { if (s.listening) s.close(() => r()); else r(); })));
     // Pre-review (r3): close() resolves only once every socket has emitted `close`, so the routes' own client-close
@@ -123,6 +123,10 @@ export async function startProxy(o: StartProxyOptions): Promise<StartedProxy | {
     } while (accepted.size > 0 || dialled.size > 0);
     await closed;
   };
+  // Pre-review (b2-ii-b, low): one close for every caller, so a second close() waits for the same end (the listeners'
+  // close callbacks included) instead of seeing listeners that no longer report `listening` and returning early.
+  let closing: Promise<void> | null = null;
+  const closeAll = (): Promise<void> => (closing ??= closeOnce());
   if (a !== null || b !== null) {
     await closeAll();
     return { error: (a ?? b) as string };

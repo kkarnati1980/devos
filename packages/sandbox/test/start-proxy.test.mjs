@@ -265,6 +265,7 @@ test("AT6: the built entry point, started with its own constants, keeps both lis
     const c = net.connect(port, "127.0.0.1");
     c.once("connect", () => { c.destroy(); res(true); });
     c.once("error", () => res(false));
+    c.setTimeout(1_000, () => { c.destroy(); res(false); });
   });
   for (let i = 0; i < 200 && !((await up(PROXY_PORT)) && (await up(MODEL_PORT))); i++) {
     assert.equal(child.exitCode, null, `the entry point exited at start: ${err}`);
