@@ -691,3 +691,48 @@ test("AT5/AT7 (Codex PR364-r1): bytes before the 200, a half-close while drainin
     for (const s of [s1, s2, s3]) s.close();
   }
 });
+
+test("AT7 (design note \"A tunnel is idle only when both directions are\", pre-review r2): an upload the upstream holds back does not cut a download that is still moving", async () => {
+  const IDLE = 300;
+  const p = proxy({ idleTimeoutMs: IDLE });
+  let upGone = 0;
+  let iv = null;
+  p.opts.dial = () => {
+    let first = true;
+    const fake = new Duplex({
+      read() {},
+      // Takes the ClientHello, then streams 1 KiB every 20 ms and never takes another upload chunk.
+      write(_c, _e, cb) { if (first) { first = false; cb(); iv = setInterval(() => fake.push(Buffer.alloc(1024, 1)), 20); } },
+      destroy(_e, cb) { upGone = Date.now(); clearInterval(iv); cb(); },
+    });
+    fake.setTimeout = () => fake;
+    setImmediate(() => fake.emit("connect"));
+    return fake;
+  };
+  const srv = connectServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const t = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    t.socket.on("error", () => {});
+    t.socket.write(hello("listed.example"));
+    let got = 0;
+    t.socket.on("data", (d) => { got += d.length; });
+    await new Promise((r) => setTimeout(r, 100));
+    t.socket.write(Buffer.alloc(4 * 1024 * 1024, 7));
+    await new Promise((r) => setTimeout(r, IDLE * 5));
+    assert.equal(upGone, 0, "the tunnel is still open after five idle periods while the download moves");
+    const before = got;
+    await new Promise((r) => setTimeout(r, 200));
+    assert.ok(got > before, "the download is still arriving");
+    // Once the download stops too, the held upload cuts the tunnel at about one idle period.
+    clearInterval(iv);
+    const stopped = Date.now();
+    for (let i = 0; i < 100 && upGone === 0; i += 1) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(upGone - stopped >= IDLE - 50 && upGone - stopped < IDLE * 3, `cut ${upGone - stopped} ms after both directions stopped`);
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["allow listed"]);
+    t.socket.destroy();
+  } finally {
+    clearInterval(iv);
+    srv.close();
+  }
+});

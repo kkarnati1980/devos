@@ -77,22 +77,16 @@ class Relay {
   private held = 0;
   private stopped = false;
   private idle: (() => void) | null = null;
-  private stall: NodeJS.Timeout | null = null;
   /**
    * `onThrow` is the attempt's `internal()`: a throw on a relay path closes that attempt only (pre-review b1b).
-   * `onStall` (Codex PR364-r1): a held chunk whose next slice does not complete within `idleMs` is a stalled receiver,
-   * in every state, also while draining when the sockets' own idle timers are off.
+   * `onProgress` runs whenever what this relay holds changes or a slice completes; the attempt's one stall timer
+   * (design note "A tunnel is idle only when both directions are", Codex PR364-r1) is re-armed from it.
    */
-  constructor(
-    private readonly from: net.Socket, private readonly to: net.Socket, private readonly onThrow: () => void,
-    private readonly idleMs: number, private readonly onStall: () => void,
-  ) {
+  constructor(private readonly from: net.Socket, private readonly to: net.Socket, private readonly onThrow: () => void, private readonly onProgress: () => void) {
     from.on("data", (d: Buffer) => this.guard(() => this.send(d)));
   }
-  private arm(): void {
-    if (this.stall !== null) clearTimeout(this.stall);
-    this.stall = this.held > 0 && !this.stopped ? setTimeout(() => this.guard(this.onStall), this.idleMs) : null;
-  }
+  /** Whether a chunk is waiting to be written (a stopped relay holds nothing). */
+  holding(): boolean { return this.held > 0 && !this.stopped; }
   private guard(f: () => void): void {
     try { f(); } catch { this.onThrow(); }
   }
@@ -100,8 +94,8 @@ class Relay {
   stop(): void {
     this.stopped = true;
     this.idle = null;
-    this.arm();
     this.from.resume();
+    this.onProgress();
   }
   /** Whether this direction still carries data (not stopped). */
   live(): boolean { return !this.stopped; }
@@ -109,12 +103,12 @@ class Relay {
     if (d.length === 0 || this.stopped) return;
     this.held += 1;
     this.from.pause();
+    this.onProgress();
     const next = (i: number): void => {
       if (this.to.destroyed || this.stopped) return;
-      this.arm(); // each completed slice is progress
       if (i >= d.length) {
         this.held -= 1;
-        this.arm();
+        this.onProgress(); // the chunk is written (also the progress of its last slice)
         if (this.held === 0) {
           this.from.resume();
           const cb = this.idle;
@@ -123,6 +117,7 @@ class Relay {
         }
         return;
       }
+      if (i > 0) this.onProgress(); // a completed slice is progress
       this.to.write(d.subarray(i, i + RELAY_SLICE), (err) => { if (!err) this.guard(() => next(i + RELAY_SLICE)); });
     };
     next(0);
@@ -155,6 +150,7 @@ class Attempt {
   private refuseTimer: NodeJS.Timeout | null = null;
   private drainTimer: NodeJS.Timeout | null = null;
   private lookupTimer: NodeJS.Timeout | null = null;
+  private stallTimer: NodeJS.Timeout | null = null;
   private first: Buffer;
   private readonly started = Date.now();
   private toUp: Relay | null = null;
@@ -210,6 +206,8 @@ class Attempt {
     this.first = Buffer.alloc(0);
     this.toUp?.stop();
     this.toClient?.stop();
+    if (this.stallTimer !== null) clearTimeout(this.stallTimer);
+    this.stallTimer = null;
     if (this.upstream !== null) {
       this.upstream.destroy();
     }
@@ -388,6 +386,20 @@ class Attempt {
     }
   }
 
+  /**
+   * Design note "A tunnel is idle only when both directions are" (Codex PR364-r1, pre-review r2). One stall timer per
+   * attempt: armed while either relay holds a chunk, re-armed on any progress in either direction, so a held chunk
+   * cuts the tunnel only when nothing has moved either way for one idle period. It covers what the sockets' own idle
+   * timers cannot see (a socket's timer is reset by its other direction, and both are off once the client's FIN is in
+   * the kernel), without cutting a full-duplex tunnel whose other direction is still moving.
+   */
+  private progress(): void {
+    if (this.stallTimer !== null) clearTimeout(this.stallTimer);
+    this.stallTimer = null;
+    if (this.state === "done" || !(this.toUp?.holding() || this.toClient?.holding())) return;
+    this.stallTimer = setTimeout(() => this.on({ t: "idle" }), this.o.idleMs);
+  }
+
   /** Codex PR360-r1: nothing is relayed until the ClientHello names exactly the CONNECT host (`clientHelloName`, b1a). */
   private check(): void {
     const sni = clientHelloName(this.first);
@@ -400,9 +412,8 @@ class Attempt {
     this.first = Buffer.alloc(0);
     // The whole buffer is relayed, so bytes after the first record (TLS 1.3 early data) go with it. The ends are passed
     // on by the state machine, not by the relays.
-    const stalled = (): void => this.on({ t: "idle" });
-    this.toUp = new Relay(this.client, up, () => this.internal(), this.o.idleMs, stalled);
-    this.toClient = new Relay(up, this.client, () => this.internal(), this.o.idleMs, stalled);
+    this.toUp = new Relay(this.client, up, () => this.internal(), () => this.progress());
+    this.toClient = new Relay(up, this.client, () => this.internal(), () => this.progress());
     this.toUp.send(first);
   }
 }
