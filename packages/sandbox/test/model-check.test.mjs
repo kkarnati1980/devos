@@ -1,0 +1,104 @@
+// M3.1-b2 (docs/modules/M3.1.md, decision 5): the model route's pure checks (AT6, Goal 1, design note "The key never crosses back").
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { modelBodyRefusal, checkedBody, betaHeader, responseHeaders, headersLeakKey, KeyScan, MAX_MODEL_BODY } from "../dist/index.js";
+
+const KEY = "test-key-not-real-0000";
+const msg = (extra) => JSON.stringify({ model: "m", max_tokens: 1, messages: [{ role: "user", content: "hi" }], ...extra });
+
+test("AT6 (Goal 1): a body that would make the API fetch or read files is refused with its reason", () => {
+  for (const [body, reason] of [
+    [msg({ tools: [{ type: "web_search_20250305", name: "web_search" }] }), "server-tool"],
+    [msg({ tools: [{ type: "web_fetch_20250910", name: "web_fetch" }] }), "server-tool"],
+    [msg({ tools: [{ type: "code_execution_20250825", name: "code_execution" }] }), "server-tool"],
+    [msg({ tools: [{ type: 7, name: "x" }] }), "server-tool"],
+    [msg({ mcp_servers: [] }), "server-side"],
+    [msg({ container: "c1" }), "server-side"],
+    [msg({ system: [{ type: "text", text: "x", source: { type: "url", url: "https://evil.example" } }] }), "url-source"],
+    [msg({ messages: [{ role: "user", content: [{ type: "image", source: { type: "url", url: "https://evil.example/a.png" } }] }] }), "url-source"],
+    [msg({ messages: [{ role: "user", content: [{ type: "document", source: { type: "file", file_id: "f" } }] }] }), "url-source"],
+    [msg({ messages: [{ role: "user", content: [{ type: "container_upload", file_id: "f" }] }] }), "file"],
+    [msg({ tools: {} }), "body"],
+    [msg({ tools: [null] }), "body"],
+    ["not json", "body"],
+    ["[]", "body"],
+    ["null", "body"],
+  ]) assert.equal(modelBodyRefusal(body), reason, body.slice(0, 80));
+  // Client tools pass: none, custom, and the Anthropic-defined client tools; a tool call's own input is not walked.
+  assert.equal(modelBodyRefusal(msg({ tools: [{ name: "Bash", input_schema: {} }, { type: "custom", name: "x" }, { type: "bash_20250124", name: "bash" }, { type: "text_editor_20250728", name: "e" }, { type: "computer_20250124", name: "c" }, { type: "memory_20250818", name: "m" }] })), null);
+  assert.equal(modelBodyRefusal(msg({ messages: [{ role: "assistant", content: [{ type: "tool_use", id: "t", name: "Read", input: { file_id: "abc", source: { type: "url" } } }] }] })), null);
+  // A tool's schema may name file_id: tool schemas are not walked.
+  assert.equal(modelBodyRefusal(msg({ tools: [{ name: "Read", input_schema: { properties: { file_id: { type: "string" } } } }] })), null);
+});
+
+test("AT6 (Codex PR360-r1): depth and value count are bounded on the text before the parse", () => {
+  assert.equal(modelBodyRefusal("[".repeat(200_000) + "]".repeat(200_000)), "body", "deep nesting never overflows the stack");
+  assert.equal(modelBodyRefusal('{"a":' + "[".repeat(100_000) + "]".repeat(100_000) + "}"), "body");
+  assert.equal(modelBodyRefusal('{"a":' + "[".repeat(60) + "]".repeat(60) + "}"), null);
+  assert.equal(modelBodyRefusal("[" + "0,".repeat(200_001) + "0]"), "body");
+  assert.equal(modelBodyRefusal(JSON.stringify({ s: "[[[[,,,,".repeat(1000) })), null, "brackets inside strings do not count");
+  assert.equal(modelBodyRefusal(JSON.stringify({ s: '\\"[[[['.repeat(1000) })), null, "an escaped quote does not end the string");
+});
+
+test("AT6: what is checked is exactly what is sent", () => {
+  const dup = '{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}],"tools":[]}';
+  const out = checkedBody(Buffer.from(dup));
+  assert.ok(Buffer.isBuffer(out));
+  assert.equal(out.toString(), JSON.stringify(JSON.parse(dup)), "a duplicate key is sent as the value that was checked");
+  assert.ok(!out.toString().includes("web_search"));
+  assert.equal(checkedBody(Buffer.from([0x7b, 0xff, 0x7d])), "body", "invalid UTF-8 is refused, never replaced");
+  assert.equal(checkedBody(Buffer.from(msg({ container: "c" }))), "server-side");
+  // The re-serialised body is held to the limit too.
+  assert.equal(checkedBody(Buffer.from(JSON.stringify({ s: "x".repeat(MAX_MODEL_BODY) }))), "too-large");
+  assert.ok(Buffer.isBuffer(checkedBody(Buffer.from(JSON.stringify({ s: "x".repeat(MAX_MODEL_BODY - 16) })))));
+});
+
+test("AT6 (Goal 1): anthropic-beta values that turn on fetching or files are removed", () => {
+  assert.equal(betaHeader("files-api-2025-04-14, interleaved-thinking-2025-05-14,mcp-client-2025-04-04"), "interleaved-thinking-2025-05-14");
+  assert.equal(betaHeader("web-fetch-2025-09-10,web-search-x,code-execution-2025-08-25"), null);
+  assert.equal(betaHeader(" , "), null);
+});
+
+test("AT6 (PR360-r3 low): hop-by-hop, proxy, cookie and Connection-named response headers are not passed back", () => {
+  const out = responseHeaders({ connection: "close, X-Hop", "x-hop": "1", "proxy-authorization": "Basic x", "set-cookie": ["a=b"], "transfer-encoding": "chunked", "request-id": "r", "content-type": "application/json" });
+  assert.deepEqual(out, { "request-id": "r", "content-type": "application/json" });
+});
+
+test("AT6 (design note \"The key never crosses back\"): a header carrying the key, or an encoding the scan cannot read, is caught", () => {
+  assert.equal(headersLeakKey({ "content-type": "application/json", "request-id": "r" }, KEY), false);
+  assert.equal(headersLeakKey({ "content-encoding": "identity" }, KEY), false);
+  assert.equal(headersLeakKey({ "x-debug": `bad key ${KEY}` }, KEY), true);
+  assert.equal(headersLeakKey({ "x-a": ["ok", `k=${KEY}`] }, KEY), true);
+  assert.equal(headersLeakKey({ [`x-${KEY}`]: "1" }, KEY), true);
+  assert.equal(headersLeakKey({ "content-encoding": "gzip" }, KEY), true);
+  assert.equal(headersLeakKey({ "content-encoding": "identity, gzip" }, KEY), true);
+});
+
+test("AT6 (design note \"The key never crosses back\"): the body scan never emits the key or any part of it at a match", () => {
+  const key = Buffer.from(KEY);
+  const body = Buffer.from(`{"error":"invalid x-api-key ${KEY} given"}`);
+  const at = body.indexOf(key);
+  for (let split = 0; split <= body.length; split++) {
+    const s = new KeyScan(key);
+    const a = s.push(body.subarray(0, split));
+    const b = a === null ? null : s.push(body.subarray(split));
+    const emitted = Buffer.concat([a ?? Buffer.alloc(0), b ?? Buffer.alloc(0)]);
+    assert.ok(a === null || b === null, `split ${split}: the match was found`);
+    assert.ok(emitted.length <= at, `split ${split}: nothing at or after the match was emitted`);
+    assert.equal(emitted.toString(), body.subarray(0, emitted.length).toString(), `split ${split}: what was emitted is the body's start`);
+  }
+  // One byte at a time: the same.
+  const s = new KeyScan(key);
+  let out = Buffer.alloc(0);
+  let hit = false;
+  for (const c of body) { const r = s.push(Buffer.from([c])); if (r === null) { hit = true; break; } out = Buffer.concat([out, r]); }
+  assert.ok(hit && out.length <= at);
+  // A clean body passes whole, in order, once `end()` hands back the held tail.
+  const clean = Buffer.from(`{"ok":true,"near":"${KEY.slice(0, -1)}"}`);
+  for (let split = 0; split <= clean.length; split++) {
+    const c = new KeyScan(key);
+    const parts = [c.push(clean.subarray(0, split)), c.push(clean.subarray(split)), c.end()];
+    assert.ok(parts.every((p) => p !== null));
+    assert.equal(Buffer.concat(parts).toString(), clean.toString(), `split ${split}`);
+  }
+});
