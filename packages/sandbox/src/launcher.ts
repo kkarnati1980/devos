@@ -189,33 +189,41 @@ class Run {
    */
   async #confirmGone(): Promise<boolean> {
     const label = `label=io.devos.sandbox.run=${this.runId}`;
-    const ids = async (argv: string[]): Promise<string[] | null> => {
+    const ok = async (argv: string[]): Promise<DockerResult | null> => {
       const r = await Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)).catch(() => null);
-      if (r === null || r.timeout || r.code !== 0) return null;
+      return r === null || r.timeout || r.code !== 0 ? null : r;
+    };
+    const ids = async (argv: string[]): Promise<string[] | null> => {
+      const r = await ok(argv);
+      if (r === null) return null;
       const out = r.stdout.split(/\s+/).filter((x) => x !== "");
       return out.every((x) => /^[0-9a-f]{12,64}$/.test(x)) ? out : null;
     };
-    const list = async (): Promise<{ c: string[]; n: string[] } | null> => {
-      const c = await ids(["ps", "-a", "-q", "--no-trunc", "--filter", label]);
-      const n = await ids(["network", "ls", "-q", "--no-trunc", "--filter", label]);
-      return c === null || n === null ? null : { c, n };
-    };
+    // Design note "Each listing stands on its own" (Codex PR380-r2): containers and networks are listed, removed and
+    // re-checked separately, so a failed `ps` does not stop the removal of a network `network ls` found (and the other
+    // way round). Any listing or removal that fails, or a re-check that still finds something, leaves the run unconfirmed,
+    // but the remaining checks and removals still run. Containers go first: a network in use cannot be removed.
+    const kinds: Array<{ list: string[]; rm: string[] }> = [
+      { list: ["ps", "-a", "-q", "--no-trunc", "--filter", label], rm: ["rm", "-f"] },
+      { list: ["network", "ls", "-q", "--no-trunc", "--filter", label], rm: ["network", "rm", "-f"] },
+    ];
+    let confirmed = true;
     const rounds = this.#unsure ? this.l.settleChecks : 1;
     for (let i = 0; i < rounds; i++) {
       if (i > 0) await new Promise<void>((r) => { this.l.clock.setTimer(r, this.l.settleMs); });
-      const left = await list();
-      if (left === null) return false;
-      if (left.c.length === 0 && left.n.length === 0) continue;
-      const removed = async (argv: string[]): Promise<boolean> => {
-        const r = await Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)).catch(() => null);
-        return r !== null && !r.timeout && r.code === 0;
-      };
-      if (left.c.length > 0 && !(await removed(["rm", "-f", ...left.c]))) return false;
-      if (left.n.length > 0 && !(await removed(["network", "rm", "-f", ...left.n]))) return false;
-      const again = await list();
-      if (again === null || again.c.length > 0 || again.n.length > 0) return false;
+      for (const k of kinds) {
+        const found = await ids(k.list);
+        if (found === null) { confirmed = false; continue; }
+        if (found.length === 0) continue;
+        if ((await ok([...k.rm, ...found])) === null) confirmed = false;
+        const again = await ids(k.list);
+        if (again === null || again.length > 0) confirmed = false;
+      }
+      // Both kinds were tried this round; once the run is unconfirmed, further rounds cannot confirm it, so they are
+      // skipped (pre-review r3, low: a hung daemon would otherwise cost every remaining listing its full rm limit).
+      if (!confirmed) break;
     }
-    return true;
+    return confirmed;
   }
 
   end(reason: string): Promise<void> {
@@ -315,7 +323,11 @@ export class Launcher {
     });
   }
   call(argv: string[], timeoutMs = this.#callMs): Promise<DockerResult> {
-    return this.docker(argv, timeoutMs).catch(() => ({ code: null, stdout: "", timeout: false }));
+    // Design note "A driver is reached only through a promise" (Codex PR380-r2): the driver is invoked inside `then`, so
+    // a driver that throws synchronously gives the same `{code: null}` (and so the same unsure path) as one that rejects.
+    return Promise.resolve()
+      .then(() => this.docker(argv, timeoutMs))
+      .catch(() => ({ code: null, stdout: "", timeout: false }));
   }
   /**
    * Frees the run's slot. The ended run stays visible to `status` and `list`; only the newest `MAX_ENDED` ended runs are
