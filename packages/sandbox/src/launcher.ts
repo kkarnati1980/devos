@@ -34,6 +34,9 @@ export interface LauncherOptions {
   callTimeoutMs?: number;
   rmTimeoutMs?: number;
   requestIdleMs?: number;
+  /** Design note "A step's end is the daemon's, not the CLI's": the label checks after a timed-out step. */
+  settleChecks?: number;
+  settleMs?: number;
   clock?: LauncherClock;
 }
 /** `cleanup-failed`: a removal was not confirmed, so the run keeps its slot (design note "An end is confirmed, not assumed"). */
@@ -45,6 +48,11 @@ const RM_MS = 60_000;
 const REQUEST_IDLE_MS = 5_000;
 const MAX_REQUEST = 4096;
 const MAX_OUTPUT = 64 * 1024;
+/** Label checks after a timed-out step, and the wait between them (10 s in all, inside the 60 s rm limit). */
+const SETTLE_CHECKS = 3;
+const SETTLE_MS = 5_000;
+/** The model key is one short line; a larger source is refused rather than read (Codex PR376-r2). */
+const MAX_KEY = 4096;
 /** Ended runs kept for `status` and `list`. */
 const MAX_ENDED = 256;
 
@@ -59,17 +67,24 @@ export function dockerCli(bin = "docker"): DockerRun {
     let settled = false;
     const settle = (r: DockerResult): void => { if (!settled) { settled = true; clearTimeout(t); resolve(r); } };
     const child = spawn(bin, argv, { stdio: ["ignore", "pipe", "ignore"], detached: true, env: { PATH: "/usr/local/bin:/usr/bin:/bin" } });
-    let out = "";
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (d: string) => { if (out.length < MAX_OUTPUT) out += d.slice(0, MAX_OUTPUT - out.length); });
+    // Codex PR376-r2 (low): the 64 KiB cap counts bytes, not decoded characters; the kept bytes are decoded once.
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    const output = (): string => Buffer.concat(chunks).toString("utf8");
+    child.stdout.on("data", (d: Buffer) => {
+      if (bytes >= MAX_OUTPUT) return;
+      const keep = d.subarray(0, MAX_OUTPUT - bytes);
+      chunks.push(keep);
+      bytes += keep.length;
+    });
     child.stdout.on("error", () => undefined);
     const t = setTimeout(() => {
       try { if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
       child.stdout.destroy();
-      settle({ code: null, stdout: out, timeout: true });
+      settle({ code: null, stdout: output(), timeout: true });
     }, timeoutMs);
     child.on("error", () => settle({ code: null, stdout: "", timeout: false }));
-    child.on("close", (code) => settle({ code, stdout: out, timeout: false }));
+    child.on("close", (code) => settle({ code, stdout: output(), timeout: false }));
   });
 }
 
@@ -95,6 +110,11 @@ class Run {
   #keyStarted = false;
   /** The step in flight (a preflight or step call, or the key copy), never the sandbox's `docker wait`. */
   #step: Promise<unknown> | null = null;
+  /** A step timed out: the daemon may still finish what the killed CLI asked for, so cleanup re-checks by label. */
+  #unsure = false;
+  /** The key copy itself, which may outlive its timeout; cleanup removes the copy again once it settles. */
+  #keyPut: Promise<unknown> | null = null;
+  #keySettled = false;
   constructor(readonly runId: string, private readonly l: Launcher) {}
 
   /** Resolves with the start answer: once the sandbox has started, or when the run ends before that. */
@@ -116,7 +136,11 @@ class Run {
   /** Runs one step as the run's step in flight, so cleanup can wait for it. */
   async #run<T>(p: Promise<T>): Promise<T> {
     this.#step = p;
-    try { return await p; } finally { this.#step = null; }
+    try {
+      const v = await p;
+      if (typeof v === "object" && v !== null && (v as { timeout?: unknown }).timeout === true) this.#unsure = true;
+      return v;
+    } finally { this.#step = null; }
   }
 
   async #go(req: StartRequest, cat: Catalogue): Promise<void> {
@@ -149,7 +173,14 @@ class Run {
     if (this.#overdue()) return this.end("wall-clock");
     this.state = "steps";
     this.#keyStarted = true;
-    try { await this.#run(this.l.keys.put(this.runId)); } catch { return this.end("key-failed"); }
+    // Codex PR376-r2: the key copy is a step like any other, bounded by the call limit, so a source that never answers
+    // cannot hold the run (and its cleanup, which waits for the step in flight) past it.
+    const put = Promise.resolve().then(() => this.l.keys.put(this.runId));
+    this.#keyPut = put;
+    put.then(() => { this.#keySettled = true; }, () => { this.#keySettled = true; });
+    let keyed: "ok" | "failed" | "timeout";
+    try { keyed = await this.#run(this.l.bounded(put.then(() => "ok" as const))); } catch { return this.end("key-failed"); }
+    if (keyed === "timeout") return this.end("timeout");
     for (const argv of [...plan.steps, ["start", plan.names.sandbox]]) {
       if (this.#ending) return;
       if (this.#overdue()) return this.end("wall-clock");
@@ -171,6 +202,44 @@ class Run {
     if (this.#ending) return;
     if (w.timeout || this.#overdue()) return this.end("wall-clock");
     return this.end(w.code === 0 ? "exited" : "wait-failed");
+  }
+
+  /**
+   * Design note "A step's end is the daemon's, not the CLI's" (Codex PR376-r2): a killed CLI does not stop the daemon,
+   * which can still finish a `create` after the removals ran (they exit 0 for an object not there yet). So after the
+   * removals, the run's objects are listed by its label: anything found is removed by id and the list is checked again.
+   * After a timed-out step the check is repeated `settleChecks` times, `settleMs` apart. Any check that fails or still
+   * finds something leaves the run unconfirmed (`cleanup-failed`, slot held).
+   */
+  async #confirmGone(): Promise<boolean> {
+    const label = `label=io.devos.sandbox.run=${this.runId}`;
+    const ids = async (argv: string[]): Promise<string[] | null> => {
+      const r = await Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)).catch(() => null);
+      if (r === null || r.timeout || r.code !== 0) return null;
+      const out = r.stdout.split(/\s+/).filter((x) => x !== "");
+      return out.every((x) => /^[0-9a-f]{12,64}$/.test(x)) ? out : null;
+    };
+    const list = async (): Promise<{ c: string[]; n: string[] } | null> => {
+      const c = await ids(["ps", "-a", "-q", "--no-trunc", "--filter", label]);
+      const n = await ids(["network", "ls", "-q", "--no-trunc", "--filter", label]);
+      return c === null || n === null ? null : { c, n };
+    };
+    const rounds = this.#unsure ? this.l.settleChecks : 1;
+    for (let i = 0; i < rounds; i++) {
+      if (i > 0) await new Promise<void>((r) => { this.l.clock.setTimer(r, this.l.settleMs); });
+      const left = await list();
+      if (left === null) return false;
+      if (left.c.length === 0 && left.n.length === 0) continue;
+      const removed = async (argv: string[]): Promise<boolean> => {
+        const r = await Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)).catch(() => null);
+        return r !== null && !r.timeout && r.code === 0;
+      };
+      if (left.c.length > 0 && !(await removed(["rm", "-f", ...left.c]))) return false;
+      if (left.n.length > 0 && !(await removed(["network", "rm", "-f", ...left.n]))) return false;
+      const again = await list();
+      if (again === null || again.c.length > 0 || again.n.length > 0) return false;
+    }
+    return true;
   }
 
   end(reason: string): Promise<void> {
@@ -200,10 +269,13 @@ class Run {
           const r = await Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)).catch(() => null);
           if (r === null || r.timeout || r.code !== 0) confirmed = false;
         }
+        if (!(await this.#confirmGone())) confirmed = false;
       }
       if (this.#keyStarted) {
-        const ok = await Promise.resolve().then(() => this.l.keys.remove(this.runId)).then(() => true, () => false);
-        if (!ok) confirmed = false;
+        const remove = (): Promise<boolean> => Promise.resolve().then(() => this.l.keys.remove(this.runId)).then(() => true, () => false);
+        if (!(await remove())) confirmed = false;
+        // A copy that outlived its timeout is removed again when it settles, so a late write never stays behind.
+        if (this.#keyPut !== null && !this.#keySettled) void this.#keyPut.then(remove, remove);
       }
     } catch {
       confirmed = false;
@@ -227,6 +299,8 @@ export class Launcher {
   readonly log: (e: LauncherLog) => void;
   readonly rmMs: number;
   readonly clock: LauncherClock;
+  readonly settleChecks: number;
+  readonly settleMs: number;
   readonly #callMs: number;
   readonly #idleMs: number;
   readonly #cat: Catalogue;
@@ -241,6 +315,15 @@ export class Launcher {
     this.rmMs = o.rmTimeoutMs ?? RM_MS;
     this.#idleMs = o.requestIdleMs ?? REQUEST_IDLE_MS;
     this.clock = o.clock ?? realClock;
+    this.settleChecks = o.settleChecks ?? SETTLE_CHECKS;
+    this.settleMs = o.settleMs ?? SETTLE_MS;
+  }
+  /** `p`, or "timeout" once the call limit passes (`p` itself is not stopped; a call's limit is real time, not the run's clock). */
+  bounded<T>(p: Promise<T>, ms = this.#callMs): Promise<T | "timeout"> {
+    return new Promise((resolve, reject) => {
+      const h = setTimeout(() => resolve("timeout"), ms);
+      p.then((v) => { clearTimeout(h); resolve(v); }, (e: unknown) => { clearTimeout(h); reject(e); });
+    });
   }
   call(argv: string[], timeoutMs = this.#callMs): Promise<DockerResult> {
     return this.docker(argv, timeoutMs).catch(() => ({ code: null, stdout: "", timeout: false }));
@@ -327,10 +410,24 @@ export function fileKeys(source: string, root: string, owner: { uid: number; gid
   const dir = (runId: string): string => `${root}/${runId}`;
   return {
     async put(runId) {
-      const { readFile, mkdir, chmod, open, rm } = await import("node:fs/promises");
+      const { mkdir, chmod, open, rm } = await import("node:fs/promises");
+      const { constants } = await import("node:fs");
       let key: Buffer | null = null;
       try {
-        key = await readFile(source);
+        // Codex PR376-r2: the source must be a regular file of at most MAX_KEY bytes. It is opened without following a
+        // link and without blocking (a FIFO or device opens at once), checked through its descriptor, and read bounded.
+        const src = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try {
+          const st = await src.stat();
+          if (!st.isFile() || st.size > MAX_KEY) throw new Error("fileKeys: the key source is not a regular file of at most 4 KiB");
+          const buf = Buffer.alloc(MAX_KEY + 1);
+          const { bytesRead } = await src.read(buf, 0, MAX_KEY + 1, 0);
+          if (bytesRead > MAX_KEY) { buf.fill(0); throw new Error("fileKeys: the key source is larger than 4 KiB"); }
+          key = Buffer.from(buf.subarray(0, bytesRead));
+          buf.fill(0);
+        } finally {
+          await src.close();
+        }
         await mkdir(dir(runId), { mode: 0o711 });
         await chmod(dir(runId), 0o711); // the mode is exact whatever the umask
         const fh = await open(`${dir(runId)}/model-key`, "wx", 0o400);

@@ -41,9 +41,12 @@ function fakeDocker(behave = () => null) {
 function launcher(fd, extra = {}) {
   const logs = [];
   const keys = { puts: [], removes: [], async put(id) { this.puts.push(id); }, async remove(id) { this.removes.push(id); } };
-  const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: (e) => logs.push(e), ...extra });
+  // The label re-checks after a timed-out step are 10 ms apart here (5 s in production) so the cases stay fast.
+  const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: (e) => logs.push(e), settleMs: 10, ...extra });
   return { l, logs, keys };
 }
+/** Cleanup's label checks (design note "A step's end is the daemon's, not the CLI's"): `ps` and `network ls` for the run's label. */
+const labelChecksOf = (calls, n) => calls.filter((a) => (a[0] === "ps" || (a[0] === "network" && a[1] === "ls")) && a.at(-1) === `label=io.devos.sandbox.run=${run(n)}`);
 const cleanupOf = (calls, n) => calls.filter((a) => (a[0] === "rm" || (a[0] === "network" && a[1] === "rm")) && a.at(-1).includes(run(n)));
 const until = async (f) => { for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(f()); };
 
@@ -103,7 +106,7 @@ test("AT8: a run's sandbox, proxy and network are removed once after exit, failu
     // ADR-0011 (pre-review c1): every call is timed. Preflight and steps get the 30 s call limit, every cleanup call
     // the 60 s rm limit, and only `docker wait` gets the rest of the wall clock.
     fd.calls.forEach((c, i) => {
-      const isCleanup = cleanupOf([c], 0).length === 1;
+      const isCleanup = cleanupOf([c], 0).length === 1 || labelChecksOf([c], 0).length === 1;
       const want = c[0] === "wait" ? null : isCleanup ? 60_000 : 30_000;
       if (want === null) assert.ok(fd.times[i] > 44 * 60_000 && fd.times[i] <= 45 * 60_000 + 1_000, `wait timeout ${fd.times[i]}`);
       else assert.equal(fd.times[i], want, `timeout of ${c.slice(0, 2).join(" ")}`);
@@ -258,7 +261,7 @@ test("AT8 (design note \"A deadline is checked, not only timed\"): a step that r
     assert.deepEqual([a.ok, a.reason], [false, "wall-clock"], at);
     await until(() => l.runs.get(run(0)).state === "ended");
     const lateIdx = fd.calls.findIndex((c, i) => late(c) && fd.calls.slice(0, i + 1).filter(late).length === nth + 1);
-    const after = fd.calls.slice(lateIdx + 1).filter((c) => cleanupOf([c], 0).length === 0);
+    const after = fd.calls.slice(lateIdx + 1).filter((c) => cleanupOf([c], 0).length === 0 && labelChecksOf([c], 0).length === 0);
     assert.deepEqual(after, [], `${at}: nothing but cleanup runs after the late step`);
     const inPreflight = at === "preflight" || at === "last preflight";
     assert.equal(cleanupOf(fd.calls, 0).length, inPreflight ? 0 : 3, `${at}: cleanup once`);
@@ -302,6 +305,8 @@ test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its
     'case "$1" in',
     '  sleep) sleep 10 & echo $! > "$2"; wait ;;',
     "  big) head -c 200000 /dev/zero | tr '\\000' x ;;",
+    // 200 000 three-byte characters (U+4E00): the cap must count bytes, not characters (Codex PR376-r2, low).
+    "  wide) i=0; while [ $i -lt 2000 ]; do printf '\\344\\270\\200%.0s' $(seq 100); i=$((i+1)); done ;;",
     '  *) for a in "$@"; do printf "%s|" "$a"; done; exit 3 ;;',
     "esac",
   ].join("\n") + "\n");
@@ -321,6 +326,10 @@ test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its
     assert.equal(big.timeout, false);
     assert.equal(big.code, 0);
     assert.equal(big.stdout.length, 64 * 1024, "output is capped at 64 KiB");
+    const wide = await docker(["wide"], 20_000);
+    assert.equal(wide.code, 0);
+    assert.ok(Buffer.byteLength(wide.stdout, "utf8") <= 64 * 1024 + 2, `multibyte output is capped at 64 KiB of bytes (${Buffer.byteLength(wide.stdout)})`);
+    assert.ok(wide.stdout.startsWith("\u4e00\u4e00"), "the kept bytes are decoded as UTF-8");
     const echo = await docker(["inspect", "$(touch x)", "a b;c"], 10_000);
     assert.deepEqual(echo, { code: 3, stdout: "inspect|$(touch x)|a b;c|", timeout: false }, "each argv element is passed as is, no shell");
     const missing = await dockerCli(path.join(dir, "absent"))(["ps"], 1_000);
@@ -425,6 +434,117 @@ test("AT8 (decision 5): the key copy is 0400 1000:1000 in a root-owned 0711 dire
     await assert.rejects(keys.put(run(7)), "a second copy for the same run is refused");
     await keys.remove(run(7));
     assert.equal(existsSync(path.join(root, run(7))), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("AT8 (design note \"A step's end is the daemon's, not the CLI's\"): after a timed-out step, cleanup confirms by label that nothing of the run is left", async () => {
+  const timedOut = (a) => (a[0] === "network" && a[1] === "connect" ? { code: null, stdout: "", timeout: true } : null);
+  const ID = "c".repeat(64);
+  // The daemon finishes the killed create after the removals: the run's container appears at the second label check.
+  {
+    let psCalls = 0;
+    let removed = false;
+    const fd = fakeDocker((a) => {
+      if (a[0] === "ps") { psCalls += 1; return { code: 0, stdout: psCalls >= 2 && !removed ? `${ID}\n` : "", timeout: false }; }
+      if (a[0] === "rm" && a[2] === ID) { removed = true; return { code: 0, stdout: `${ID}\n`, timeout: false }; }
+      return timedOut(a);
+    });
+    const { l, logs } = launcher(fd);
+    const a = await l.handle(start(1));
+    assert.deepEqual([a.ok, a.reason], [false, "timeout"]);
+    await until(() => l.runs.get(run(1)).state === "ended");
+    assert.ok(fd.calls.some((c) => c[0] === "rm" && c[1] === "-f" && c[2] === ID), "the late container is removed by id");
+    assert.equal(labelChecksOf(fd.calls, 1).filter((c) => c[0] === "ps").length, 4, "three settle checks, plus one re-check after the removal");
+    assert.deepEqual(logs.map((e) => [e.event, e.reason]), [["ended", "timeout"]]);
+    assert.equal(l.held, 0);
+  }
+  // A network that is still there after its removal by id keeps the run unconfirmed: slot held, cancel fails.
+  {
+    const fd = fakeDocker((a) => (a[0] === "network" && a[1] === "ls" ? { code: 0, stdout: `${ID}\n`, timeout: false } : timedOut(a)));
+    const { l } = launcher(fd);
+    assert.equal((await l.handle(start(2))).ok, false);
+    await until(() => l.runs.get(run(2)).state !== "cleaning");
+    assert.equal(l.runs.get(run(2)).state, "cleanup-failed");
+    assert.ok(fd.calls.some((c) => c[0] === "network" && c[1] === "rm" && c[2] === "-f" && c[3] === ID));
+    assert.equal(l.held, 1);
+    assert.equal((await l.handle({ op: "cancel", runId: run(2) })).error, "cleanup-failed");
+  }
+  // A label check that fails (or prints something that is not an id) is unconfirmed too.
+  for (const out of [{ code: 1, stdout: "", timeout: false }, { code: 0, stdout: "Error: daemon\n", timeout: false }]) {
+    const fd = fakeDocker((a) => (a[0] === "ps" ? out : timedOut(a)));
+    const { l } = launcher(fd);
+    await l.handle(start(3));
+    await until(() => l.runs.get(run(3)).state !== "cleaning");
+    assert.equal(l.runs.get(run(3)).state, "cleanup-failed", JSON.stringify(out));
+  }
+  // Without a timed-out step, one label check follows the removals.
+  {
+    const fd = fakeDocker();
+    const { l } = launcher(fd);
+    assert.equal((await l.handle(start(4))).ok, true);
+    await l.handle({ op: "cancel", runId: run(4) });
+    assert.equal(l.runs.get(run(4)).state, "ended");
+    assert.deepEqual(labelChecksOf(fd.calls, 4).map((c) => c.slice(0, 2)), [["ps", "-a"], ["network", "ls"]]);
+  }
+});
+
+test("AT8 (Codex PR376-r2): a key copy that never returns is cut at the call limit, and a late copy is removed when it settles", async () => {
+  let finish;
+  const fd = fakeDocker();
+  const removes = [];
+  const l = new Launcher({ catalogue: CAT, docker: fd.docker, log: () => {}, callTimeoutMs: 100, settleMs: 10,
+    keys: { put: () => new Promise((r) => { finish = r; }), async remove(id) { removes.push(id); } } });
+  const t0 = Date.now();
+  const a = await l.handle(start(6));
+  assert.deepEqual([a.ok, a.reason], [false, "timeout"]);
+  assert.ok(Date.now() - t0 < 3_000, "the start answers at the call limit");
+  await until(() => l.runs.get(run(6)).state === "ended");
+  assert.equal(l.held, 0);
+  assert.equal(cleanupOf(fd.calls, 6).length, 3);
+  assert.deepEqual(removes, [run(6)]);
+  // The copy finishes after cleanup: what it wrote is removed again.
+  finish();
+  await until(() => removes.length === 2);
+  // A cancel while the copy hangs answers too.
+  const fd2 = fakeDocker();
+  const l2 = new Launcher({ catalogue: CAT, docker: fd2.docker, log: () => {}, callTimeoutMs: 200, settleMs: 10,
+    keys: { put: () => new Promise(() => {}), async remove() {} } });
+  const pending = l2.handle(start(7));
+  await until(() => l2.runs.get(run(7))?.state === "steps");
+  const c = await Promise.race([l2.handle({ op: "cancel", runId: run(7) }), new Promise((r) => setTimeout(() => r("hung"), 3_000))]);
+  assert.deepEqual(c, { ok: true, runId: run(7) });
+  assert.equal((await pending).ok, false);
+});
+
+test("AT8 (decision 5, Codex PR376-r2): the key source must be a regular file of at most 4 KiB; a FIFO, a link or a larger file is refused at once", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { symlinkSync, existsSync, mkdirSync } = await import("node:fs");
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "devos-keysrc-"));
+  const root = path.join(tmp, "keys");
+  mkdirSync(root);
+  const owner = { uid: process.getuid(), gid: process.getgid() };
+  try {
+    const fifo = path.join(tmp, "fifo");
+    execFileSync("mkfifo", [fifo]);
+    const real = path.join(tmp, "real");
+    writeFileSync(real, "not-a-real-key\n");
+    const link = path.join(tmp, "link");
+    symlinkSync(real, link);
+    const big = path.join(tmp, "big");
+    writeFileSync(big, Buffer.alloc(4097, 0x61));
+    for (const [what, src] of [["a FIFO with no writer", fifo], ["a symbolic link", link], ["a file over 4 KiB", big]]) {
+      const outcome = await Promise.race([
+        fileKeys(src, root, owner).put(run(8)).then(() => "copied", () => "refused"),
+        new Promise((r) => setTimeout(() => r("hung"), 2_000)),
+      ]);
+      assert.equal(outcome, "refused", what);
+      assert.equal(existsSync(path.join(root, run(8))), false, `${what}: nothing is left in the key root`);
+    }
+    writeFileSync(path.join(tmp, "max"), Buffer.alloc(4096, 0x61));
+    await fileKeys(path.join(tmp, "max"), root, owner).put(run(9));
+    assert.equal(readFileSync(path.join(root, run(9), "model-key")).length, 4096, "a 4 KiB key is copied whole");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
