@@ -342,9 +342,10 @@ class Run {
       // here, the same way it waits for the key copy. Whatever a late call created is then found by the label check that
       // follows (pre-review PR384 r3, high: the drain used to come after it). A call still pending at the bound (a hung
       // preflight inspection included) leaves the run `cleanup-failed`, slot and id held, so pending calls stay bounded by
-      // `caps.concurrent`. Cleanup's own calls need no tracking: one cut at its bound is already unconfirmed. The wait is
-      // skipped once the end is unconfirmed, since the slot is held either way; the label check still runs.
-      if (confirmed && this.#pending.size > 0) {
+      // `caps.concurrent`. Cleanup's own calls need no tracking: one cut at its bound is already unconfirmed. The wait runs
+      // even when the end is already unconfirmed (Codex PR385-r2): the slot is held either way, but a late object the
+      // pending call creates is still found and removed by the label check that follows, not left for the c2 sweep.
+      if (this.#pending.size > 0) {
         let stop = false;
         const drain = async (): Promise<"drained"> => {
           // `stop` ends the loop once the bound has passed (pre-review PR384 r3, low).

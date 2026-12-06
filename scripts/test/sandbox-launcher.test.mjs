@@ -323,7 +323,9 @@ test("AT8 (design note \"An end is confirmed, not assumed\"): an unconfirmed rem
     ["network rm fails", (a) => (a[0] === "network" && a[1] === "rm" ? { code: 1, stdout: "", timeout: false } : null)],
   ]) {
     const fd = fakeDocker(bad);
-    const { l, logs } = launcher(fd);
+    // Codex PR385-r2: cleanup now drains pending calls after a failed removal too, and an unremoved sandbox's `docker
+    // wait` stays pending until the call limit, so the limit is lowered here to keep the case fast.
+    const { l, logs } = launcher(fd, { callTimeoutMs: 200 });
     assert.equal((await l.handle(start(4))).ok, true, what);
     assert.deepEqual(await l.handle({ op: "cancel", runId: run(4) }), { ok: false, error: "cleanup-failed", runId: run(4) }, what);
     assert.equal(l.runs.get(run(4)).state, "cleanup-failed", what);
@@ -783,7 +785,8 @@ test("AT8 (design note \"A result is proved, not presumed\", Codex PR383-r2): on
 test("AT8 (pre-review PR383-r3, low): a driver that never settles during cleanup is cut by the launcher, so the run is cleanup-failed, not stuck cleaning", { timeout: 20_000 }, async () => {
   for (const hang of [(a) => a[0] === "ps", (a) => a[0] === "rm"]) {
     const fd = fakeDocker((a) => (hang(a) ? new Promise(() => {}) : null)); // ignores its timeout and never settles
-    const { l } = launcher(fd, { rmTimeoutMs: 200 });
+    // The drain of the still-pending `docker wait` (Codex PR385-r2) is bounded by the call limit, lowered with rmMs.
+    const { l } = launcher(fd, { rmTimeoutMs: 200, callTimeoutMs: 200 });
     assert.equal((await l.handle(start(4))).ok, true);
     const t0 = Date.now();
     assert.equal((await l.handle({ op: "cancel", runId: run(4) })).error, "cleanup-failed", String(hang));
@@ -858,6 +861,9 @@ test("AT8 (design note \"An unknown end is held, not guessed\", Codex PR384-r3):
   assert.equal(l.runs.get(run(7)).state, "cleanup-failed", "clean snapshots do not prove the daemon has finished the create");
   assert.equal(l.held, 1, "the slot stays held until the c2 sweep");
   assert.equal((await l.handle({ op: "cancel", runId: run(7) })).error, "cleanup-failed");
+  // Codex PR385-r2 (low): the network does exist after the last snapshot, so the held run is what keeps it accounted for.
+  const label = `label=io.devos.sandbox.run=${run(7)}`;
+  assert.equal((await fd.docker(["network", "ls", "-q", "--no-trunc", "--filter", label], 1_000)).stdout, `${ID}\n`);
 });
 
 /** Polls (up to 4 s) until the run has left preflight, steps and cleaning: the backstop cut comes 1 s past the limit. */
@@ -906,6 +912,31 @@ test("AT8 (design note \"No Docker work outlives cleanup\", Codex PR384-r2; pre-
   assert.ok(fd.calls.some((c) => c[0] === "rm" && c[2] === ID), "the late container is removed by id");
   // Design note "An unknown end is held, not guessed" (Codex PR384-r3): the cut create is an indeterminate end.
   assert.equal(l.runs.get(run(9)).state, "cleanup-failed");
+  assert.equal(l.held, 1);
+});
+
+test("AT8 (design note \"No Docker work outlives cleanup\", Codex PR385-r2): after a failed planned removal, cleanup still waits for a cut create, so its late container is found and removed", { timeout: 20_000 }, async () => {
+  const ID = "e".repeat(64);
+  const late = { settle: null, created: false, gone: false, atFirstPs: null };
+  const fd = fakeDocker((a) => {
+    if (a[0] === "create" && a.some((x) => String(x).endsWith("-run"))) return new Promise((r) => { late.settle = () => { late.created = true; r({ code: 0, stdout: "", timeout: false }); }; });
+    // The planned proxy removal fails, so the end is already unconfirmed before the drain.
+    if (a[0] === "rm" && String(a[2]).endsWith("-egress")) return { code: 1, stdout: "", timeout: false };
+    if (a[0] === "ps") { late.atFirstPs ??= late.created; return { code: 0, stdout: late.created && !late.gone ? `${ID}\n` : "", timeout: false }; }
+    if (a[0] === "rm" && a[2] === ID) { late.gone = true; return { code: 0, stdout: "", timeout: false }; }
+    return null;
+  });
+  const { l } = launcher(fd, { callTimeoutMs: 1_000 });
+  const started = l.handle(start("b"));
+  await until(() => late.settle !== null);
+  const t = setTimeout(() => late.settle(), 2_300);
+  await settled(l, "b");
+  clearTimeout(t);
+  assert.equal((await started).reason, "timeout");
+  assert.ok(fd.calls.some((c) => c[0] === "rm" && String(c[2]).endsWith("-egress")), "the planned proxy removal was tried and failed");
+  assert.equal(late.atFirstPs, true, "the drain still ran, so the first label check came after the cut create settled");
+  assert.ok(late.gone, "the late container is removed by id");
+  assert.equal(l.runs.get(run("b")).state, "cleanup-failed");
   assert.equal(l.held, 1);
 });
 
