@@ -326,7 +326,9 @@ export class Launcher {
     this.keys = o.keys;
     this.log = o.log;
     this.#callMs = o.callTimeoutMs ?? CALL_MS;
-    this.rmMs = o.rmTimeoutMs ?? RM_MS;
+    // Pre-review PR383-r2 (low): a non-finite or non-positive override would lose the label check's one budget.
+    const rm = o.rmTimeoutMs ?? RM_MS;
+    this.rmMs = Number.isFinite(rm) && rm > 0 ? rm : RM_MS;
     this.clock = o.clock ?? realClock;
     // Codex PR382-r1 (low): a non-finite override (NaN, Infinity) would turn pruning off, so only a finite integer ≥ 1 is taken.
     const m = o.maxEnded ?? MAX_ENDED;

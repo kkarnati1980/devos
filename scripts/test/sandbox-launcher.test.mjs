@@ -657,13 +657,28 @@ test("AT8 (pre-review c1-a-ii, lows): the waits between settle rounds stay insid
   }
 });
 
-test("AT8 (pre-review c1-a-ii r2, low): a label check that throws leaves the run cleanup-failed and the key copy is still removed", { timeout: 20_000 }, async () => {
-  const fd = fakeDocker((a) => (a[0] === "ps" ? { code: 0, stdout: 42, timeout: false } : null)); // a non-string stdout throws in the parse
-  const { l, keys } = launcher(fd);
+test("AT8 (pre-review c1-a-ii r2, low; pre-review PR383-r2): a label check that throws leaves the run cleanup-failed and the key copy is still removed", { timeout: 20_000 }, async () => {
+  // Since PR383-r1 a malformed docker result no longer throws (it is judged inside the call), so the throw comes from the
+  // injected clock, which the label check reads first; the removals before it have already run.
+  let broken = false;
+  const clock = fakeClock();
+  const now = clock.now;
+  clock.now = () => { if (broken) throw new Error("clock"); return now(); };
+  const fd = fakeDocker((a) => { if (a[0] === "network" && a[1] === "rm") broken = true; return null; });
+  const { l, keys } = launcher(fd, { clock });
   assert.equal((await l.handle(start(1))).ok, true);
   assert.equal((await l.handle({ op: "cancel", runId: run(1) })).error, "cleanup-failed");
+  assert.equal(labelChecksOf(fd.calls, 1).length, 0, "the label check threw before listing");
   assert.deepEqual(keys.removes, [run(1)]);
   assert.equal(l.held, 1);
+});
+
+test("AT8 (pre-review PR383-r2, low): a non-finite or non-positive rmTimeoutMs falls back to the default, so the one budget holds", { timeout: 20_000 }, async () => {
+  for (const rmTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1]) {
+    const fd = fakeDocker();
+    const { l } = launcher(fd, { rmTimeoutMs });
+    assert.equal(l.rmMs, 60_000, String(rmTimeoutMs));
+  }
 });
 
 test("AT8 (design note \"A call is judged where it is made\", Codex PR383-r1): a malformed listing fails only itself, so the other kind is still removed", { timeout: 20_000 }, async () => {
