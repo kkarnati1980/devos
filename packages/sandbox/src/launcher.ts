@@ -175,21 +175,25 @@ class Run {
   }
 
   async #cleanup(): Promise<void> {
-    if (this.#wallTimer !== null) this.l.clock.clearTimer(this.#wallTimer);
-    const started = this.state !== "preflight";
-    this.state = "cleaning";
-    this.#answer({ ok: false, error: this.reason === "bad_request" ? "bad_request" : "start-failed", reason: this.reason });
-    // "Cleanup follows the step in flight": wait for it to return before removing anything.
-    if (this.#step) await this.#step.catch(() => undefined);
-    if (started) {
-      for (const argv of this.#cleanupArgv) {
-        await this.l.docker(argv, this.l.rmMs).catch(() => undefined);
+    // The slot is freed in `finally` (pre-review c1 low), so even a throwing log or driver never holds a slot forever.
+    try {
+      if (this.#wallTimer !== null) this.l.clock.clearTimer(this.#wallTimer);
+      const started = this.state !== "preflight";
+      this.state = "cleaning";
+      this.#answer({ ok: false, error: this.reason === "bad_request" ? "bad_request" : "start-failed", reason: this.reason });
+      // "Cleanup follows the step in flight": wait for it to return before removing anything.
+      if (this.#step) await this.#step.catch(() => undefined);
+      if (started) {
+        for (const argv of this.#cleanupArgv) {
+          await Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)).catch(() => undefined);
+        }
       }
+      if (this.#keyStarted) await Promise.resolve().then(() => this.l.keys.remove(this.runId)).catch(() => undefined);
+    } finally {
+      this.state = "ended";
+      try { this.l.log({ runId: this.runId, event: "ended", reason: this.reason ?? "unknown" }); } catch { /* a log failure never holds the slot */ }
+      this.l.release(this);
     }
-    if (this.#keyStarted) await this.l.keys.remove(this.runId).catch(() => undefined);
-    this.state = "ended";
-    this.l.log({ runId: this.runId, event: "ended", reason: this.reason ?? "unknown" });
-    this.l.release(this);
   }
 }
 

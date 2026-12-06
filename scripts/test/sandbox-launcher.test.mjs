@@ -5,7 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
-import { mkdtempSync, writeFileSync, chmodSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync } from "node:fs";
 import { Launcher, dockerCli } from "../../packages/sandbox/dist/index.js";
 
 const D = "a".repeat(64);
@@ -29,7 +29,7 @@ function fakeDocker(behave = () => null) {
     calls.push(argv);
     times.push(timeoutMs);
     const b = behave(argv, timeoutMs);
-    if (b) return b instanceof Promise ? b : b;
+    if (b) return b;
     if (argv[0] === "image") return { code: 0, stdout: JSON.stringify({ Env: [] }), timeout: false };
     if (argv[0] === "wait") return new Promise((resolve) => waits.set(argv[1], resolve));
     return { code: 0, stdout: "", timeout: false };
@@ -290,7 +290,7 @@ test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its
   writeFileSync(bin, [
     "#!/bin/sh",
     'case "$1" in',
-    '  sleep) sleep 10 ;;',
+    '  sleep) sleep 10 & echo $! > "$2"; wait ;;',
     "  big) head -c 200000 /dev/zero | tr '\\000' x ;;",
     '  *) for a in "$@"; do printf "%s|" "$a"; done; exit 3 ;;',
     "esac",
@@ -299,9 +299,14 @@ test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its
   const docker = dockerCli(bin);
   try {
     const t0 = Date.now();
-    const slow = await docker(["sleep"], 300);
+    const pidFile = path.join(dir, "grandchild.pid");
+    const slow = await docker(["sleep", pidFile], 300);
     assert.deepEqual(slow, { code: null, stdout: "", timeout: true });
-    assert.ok(Date.now() - t0 < 5_000, "the child is killed at its timeout, not waited for");
+    assert.ok(Date.now() - t0 < 5_000, "the call settles at its timeout, not when its children exit");
+    // The whole process group is killed (pre-review c1 low): the stub's grandchild `sleep` is gone, not only the stub.
+    const gpid = Number(readFileSync(pidFile, "utf8"));
+    const alive = () => { try { return !/^\d+ \(.*\) Z/.test(readFileSync(`/proc/${gpid}/stat`, "utf8")); } catch { return false; } };
+    await until(() => !alive());
     const big = await docker(["big"], 10_000);
     assert.equal(big.timeout, false);
     assert.equal(big.code, 0);
@@ -313,4 +318,14 @@ test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("AT10: a run's slot is freed even if logging its end throws", async () => {
+  const fd = fakeDocker();
+  const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys: { async put() {}, async remove() {} },
+    log: (e) => { if (e.event === "ended") throw new Error("log down"); } });
+  assert.equal((await l.handle(start(3))).ok, true);
+  await l.handle({ op: "cancel", runId: run(3) });
+  assert.equal(l.runs.get(run(3)).state, "ended");
+  assert.equal(l.held, 0, "the slot is free");
 });
