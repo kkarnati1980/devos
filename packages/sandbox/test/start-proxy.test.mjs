@@ -190,7 +190,7 @@ test("AT6: a missing, unreadable or bad key file is a start failure with nothing
       // the worker alive.
       let r = null;
       st.after(async () => {
-        if (r !== null && !("error" in r)) await r.close();
+        await teardown(r);
         rmSync(k.dir, { recursive: true, force: true });
       });
       r = await startProxy({ env: env(), keyFile: k.file, proxyPort: port, modelPort: 0, host: "127.0.0.1", report: () => {} });
@@ -214,7 +214,7 @@ test("AT6: a busy model port is a start failure that names the port, and the CON
   const proxyPort = await freePort();
   let r = null;
   t.after(async () => {
-    if (r !== null && !("error" in r)) await r.close();
+    await teardown(r);
     // `_getActiveHandles` is Node's only way to reach a server the code under test did not return; it runs only in this
     // cleanup, so a Node without it fails the case loudly (TypeError) rather than passing it.
     for (const h of process._getActiveHandles()) {
