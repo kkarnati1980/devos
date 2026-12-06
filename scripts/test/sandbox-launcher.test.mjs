@@ -586,3 +586,21 @@ test("AT8 (pre-review r3): a late key copy whose second removal fails is logged 
   await until(() => logs.some((e) => e.event === "key-remove-failed"));
   assert.deepEqual(logs.map((e) => [e.event, e.reason]), [["ended", "timeout"], ["key-remove-failed", "timeout"]]);
 });
+
+test("AT8 (Codex PR376-r3): a timed-out key copy that settles while the first removal runs is removed again", async () => {
+  let finish;
+  let releaseFirst;
+  const removes = [];
+  const l = new Launcher({ catalogue: CAT, docker: fakeDocker().docker, log: () => {}, callTimeoutMs: 100, settleMs: 10,
+    keys: {
+      put: () => new Promise((r) => { finish = r; }),
+      remove(id) { removes.push(id); return removes.length === 1 ? new Promise((r) => { releaseFirst = r; }) : Promise.resolve(); },
+    } });
+  assert.equal((await l.handle(start(9))).ok, false);
+  await until(() => removes.length === 1);
+  finish(); // the copy writes and settles while the first removal is still running
+  await new Promise((r) => setTimeout(r, 20));
+  releaseFirst();
+  await until(() => l.runs.get(run(9)).state === "ended");
+  await until(() => removes.length === 2);
+});

@@ -275,10 +275,13 @@ class Run {
         // The removal is bounded like the copy (pre-review r3, low), so a hung filesystem cannot hold cleanup or a cancel.
         const remove = (): Promise<boolean> =>
           this.l.bounded(Promise.resolve().then(() => this.l.keys.remove(this.runId))).then((v) => v !== "timeout", () => false);
+        // Design note "A late copy's removal is decided before the first removal" (Codex PR376-r3): whether the copy is
+        // still running is read before the first removal, since the copy can write and settle while that removal runs.
+        const lateCopy = this.#keyPut !== null && !this.#keySettled;
         if (!(await remove())) confirmed = false;
         // A copy that outlived its timeout is removed again when it settles, so a late write never stays behind; a failed
         // late removal is logged (`key-remove-failed`) for the c2 sweep, since the run's end was already confirmed.
-        if (this.#keyPut !== null && !this.#keySettled) {
+        if (lateCopy && this.#keyPut !== null) {
           const late = (): void => {
             void remove().then((ok) => {
               if (!ok) try { this.l.log({ runId: this.runId, event: "key-remove-failed", reason: this.reason ?? "unknown" }); } catch { /* best effort */ }
