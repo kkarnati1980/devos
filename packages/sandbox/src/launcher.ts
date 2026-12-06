@@ -43,6 +43,10 @@ export interface LauncherOptions {
  * exactly the driver's shape, `timeout === false`, `code === 0` and a string `stdout`. A missing or non-boolean `timeout`,
  * any other code or a non-string `stdout` is unconfirmed, never success by default.
  */
+/** The result of a step the launcher cut at its backstop: the driver's call is still pending (design note "No Docker work outlives cleanup"). */
+const ABANDONED: DockerResult = Object.freeze({ code: null, stdout: "", timeout: true });
+function abandonedCall(r: unknown): boolean { return r === ABANDONED; }
+
 function proved(r: unknown): { stdout: string } | null {
   try {
     if (typeof r !== "object" || r === null) return null;
@@ -90,6 +94,8 @@ class Run {
   /** A Docker step's end is unknown (a timeout, no exit code, a non-zero exit or a throw): the daemon may still finish
    * what the CLI asked for, so cleanup re-checks by label. */
   #unsure = false;
+  /** Design note "No Docker work outlives cleanup" (Codex PR384-r1): a driver call the launcher cut is still pending. */
+  #abandoned = false;
   /** The key copy itself, which may outlive its call limit; cleanup waits for it to settle before removing the key. */
   #keyPut: Promise<unknown> | null = null;
   constructor(readonly runId: string, private readonly l: Launcher) {}
@@ -126,6 +132,7 @@ class Run {
       // Design note "Every Docker result is judged by one rule" (Codex PR383-r3): only a result `proved` accepts is a
       // known end; anything else leaves the run unsure, so cleanup runs every settle round.
       if (docker && proved(v) === null) this.#unsure = true;
+      if (docker && abandonedCall(v)) this.#abandoned = true;
       return v;
     } catch (e) {
       if (docker) this.#unsure = true;
@@ -189,6 +196,7 @@ class Run {
     // (which ends the run as `wall-clock`) normally fires first and the wait's own timeout is only a backstop.
     const left = Math.max(0, this.#deadline - this.l.clock.now());
     const w = await this.l.call(["wait", plan.names.sandbox], left + 1_000);
+    if (abandonedCall(w)) this.#abandoned = true;
     if (this.#ending) return;
     if (w.timeout || this.#overdue()) return this.end("wall-clock");
     return this.end(w.code === 0 ? "exited" : "wait-failed");
@@ -297,6 +305,12 @@ class Run {
         // A throw in the label check is unconfirmed, and never skips the key copy's removal below (pre-review c1-a-ii r2, low).
         if (!(await this.#confirmGone().catch(() => false))) confirmed = false;
       }
+      // Design note "No Docker work outlives cleanup" (Codex PR384-r1): a step the launcher cut at its backstop is a
+      // driver call still pending, which may yet create something after the label checks. The run never confirms its end
+      // then: it stays `cleanup-failed`, slot and id held, like key work that did not settle. (The checks above still run.)
+      if (this.#abandoned) {
+        confirmed = false;
+      }
       if (this.#keyStarted && this.#keyPut !== null) {
         // Design note "No key work outlives cleanup" (Codex PR381-r3, replacing the late-copy rules of PR376-r3 and
         // PR381-r1/r2): the key is removed only after its copy has settled, and both are bounded. A copy still running at
@@ -380,7 +394,7 @@ export class Launcher {
     // again (the read-once rule of Codex PR381-r1).
     return this.bounded(Promise.resolve().then(() => this.docker(argv, timeoutMs)), timeoutMs + 1_000, true)
       .then((r: unknown): DockerResult => {
-        if (r === "timeout") return { code: null, stdout: "", timeout: true };
+        if (r === "timeout") return ABANDONED;
         const p = proved(r);
         if (p !== null) return { code: 0, stdout: p.stdout, timeout: false };
         let t = false;

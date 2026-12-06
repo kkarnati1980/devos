@@ -799,7 +799,7 @@ test("AT8 (design note \"Every Docker result is judged by one rule\", Codex PR38
   }
 });
 
-test("AT8 (pre-review c1-a-ii v3, low): a step whose driver never settles is cut by the launcher, so cancel still answers", { timeout: 20_000 }, async () => {
+test("AT8 (design note \"No Docker work outlives cleanup\", Codex PR384-r1): a step whose driver never settles is cut by the launcher; cancel answers, but the run stays cleanup-failed with its slot held", { timeout: 20_000 }, async () => {
   const fd = fakeDocker((a) => (a[0] === "network" && a[1] === "connect" ? new Promise(() => {}) : null)); // ignores its limit
   const { l } = launcher(fd, { callTimeoutMs: 100 });
   const started = l.handle(start(6));
@@ -808,9 +808,21 @@ test("AT8 (pre-review c1-a-ii v3, low): a step whose driver never settles is cut
   const cancelled = l.handle({ op: "cancel", runId: run(6) });
   // The cut comes 1 s past the 100 ms limit, so this case polls for up to 4 s (the shared helper stops at about 1 s).
   for (let i = 0; i < 400 && ["steps", "cleaning"].includes(l.runs.get(run(6)).state); i++) await new Promise((r) => setTimeout(r, 10));
-  assert.ok((await cancelled).ok, "cancel answers once the cut step is cleaned up");
+  // The cut call is still pending at the driver and may yet create something, so the end is never confirmed.
+  assert.equal((await cancelled).error, "cleanup-failed", "cancel answers, unconfirmed");
+  assert.equal(l.runs.get(run(6)).state, "cleanup-failed");
+  assert.equal(l.held, 1, "the slot stays held while the driver's call may still act");
   assert.ok(Date.now() - t0 < 5_000, `bounded (${Date.now() - t0} ms)`);
   // The cut step is an unknown end, so cleanup ran the settle rounds.
   assert.equal(labelChecksOf(fd.calls, 6).filter((c) => c[0] === "ps").length, 3);
   assert.equal((await started).ok, false);
+});
+
+test("AT8 (design note \"No Docker work outlives cleanup\", Codex PR384-r1): a step the driver reports as timed out is not abandoned, so a clean label check still ends the run", { timeout: 20_000 }, async () => {
+  const fd = fakeDocker((a) => (a[0] === "network" && a[1] === "connect" ? { code: null, stdout: "", timeout: true } : null));
+  const { l } = launcher(fd);
+  assert.equal((await l.handle(start(7))).ok, false);
+  await until(() => l.runs.get(run(7)).state !== "cleaning");
+  assert.equal(l.runs.get(run(7)).state, "ended");
+  assert.equal(l.held, 0);
 });
