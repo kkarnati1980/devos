@@ -93,7 +93,7 @@ function clientHelloBody(body: Buffer): string | null {
 /**
  * The server_name of the first TLS record in `b`, which must be one whole ClientHello (RFC 8446 §5.1, §4.1.2).
  * - `"more"`: the bytes so far are a valid start of such a record, but it is not complete yet.
- * - `null`: refused. The record header is not a handshake record of version 0x0301-0x0304 with a length of 1-16384, the
+ * - `null`: refused. The record header is not a handshake record of version 0x0301-0x0304 with a length of 4-16384, the
  *   record does not hold exactly one ClientHello, a field is malformed, the server_name is missing or not one host
  *   name, an extension repeats, or the ClientHello offers Encrypted ClientHello.
  * - otherwise the host name, exactly as sent (the caller compares it with the CONNECT host).
@@ -104,6 +104,7 @@ export function clientHelloName(b: Buffer): string | null | "more" {
   if (b.length >= 1 && b[0] !== RECORD_HANDSHAKE) return null;
   if (b.length >= 2 && b[1] !== 0x03) return null;
   if (b.length >= 3 && ((b[2] as number) < 0x01 || (b[2] as number) > 0x04)) return null;
+  if (b.length >= 4 && (b[3] as number) > CLIENT_HELLO_MAX_RECORD >> 8) return null; // over 2^14 already
   if (b.length < 5) return "more";
   const recLen = b.readUInt16BE(3);
   if (recLen < 4 || recLen > CLIENT_HELLO_MAX_RECORD) return null;

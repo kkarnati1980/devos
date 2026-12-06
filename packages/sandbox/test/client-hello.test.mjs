@@ -41,6 +41,7 @@ test("AT5 (b1a): a well-formed ClientHello yields its server_name, and only afte
   for (const v of [0x0301, 0x0302, 0x0303, 0x0304]) assert.equal(clientHelloName(hello({ recVersion: v })), "a.example", `record ${v}`);
   assert.equal(clientHelloName(hello({ sid: none })), "a.example", "an empty session id");
   assert.equal(clientHelloName(hello({ comp: Buffer.from([1, 0]) })), "a.example", "null among other methods (TLS 1.2)");
+  assert.equal(clientHelloName(hello({ exts: [[0x0017, none], [0x000a, Buffer.from([0, 2, 0, 0x1d])]] })), "a.example", "an extension with empty data (extended_master_secret)");
   assert.equal(clientHelloName(hello({ sni: "A-1.Example.COM" })), "A-1.Example.COM", "the name exactly as sent");
   for (let n = 0; n < h.length; n++) assert.equal(clientHelloName(h.subarray(0, n)), "more", `prefix ${n}`);
   // Bytes after the first record (TLS 1.3 early data, or anything) are never read.
@@ -58,6 +59,8 @@ test("AT5 (b1a): the record header is checked on every byte as it arrives", () =
   assert.equal(clientHelloName(Buffer.from([0x16, 3, 1, 0, 0])), null, "an empty record");
   assert.equal(clientHelloName(Buffer.from([0x16, 3, 1, 0, 3])), null, "a record too short for a handshake header");
   assert.equal(clientHelloName(Buffer.concat([Buffer.from([0x16, 3, 1]), u16(CLIENT_HELLO_MAX_RECORD + 1)])), null, "a record over 2^14");
+  assert.equal(clientHelloName(Buffer.from([0x16, 3, 1, 0x41])), null, "a length over 2^14 is refused at its first byte");
+  assert.equal(clientHelloName(Buffer.from([0x16, 3, 1, 0x40])), "more", "a first length byte of 0x40 may still be 2^14");
   assert.equal(clientHelloName(Buffer.from([0x16, 3, 1, 0, 0x40, 0x02])), null, "a ServerHello is refused at its sixth byte");
 });
 
@@ -70,7 +73,7 @@ test("AT5 (b1a): the record holds exactly one ClientHello", () => {
 
 test("AT5 (b1a): each field before the extensions is checked for its value and shape", () => {
   for (const v of [0x0301, 0x0302, 0x0304, 0x0300, 0x7f1c]) assert.equal(clientHelloName(hello({ legacy: v })), null, `legacy_version ${v}`);
-  assert.equal(clientHelloName(hello({ random: Buffer.alloc(31), sid: none, suites: none, comp: none, sni: null, exts: [] })), null, "a short body");
+  assert.equal(clientHelloName(hello({ random: Buffer.alloc(31) })), null, "31 bytes of random");
   assert.equal(clientHelloName(hello({ sid: Buffer.alloc(33) })), null, "a 33-byte session id");
   assert.equal(clientHelloName(hello({ suites: none })), null, "no cipher suite");
   assert.equal(clientHelloName(hello({ suites: Buffer.from([0x13, 0x01, 0x13]) })), null, "half a cipher suite");
@@ -101,7 +104,10 @@ test("AT5 (b1a): server_name is exactly one host_name entry holding one host nam
   assert.equal(clientHelloName(hello({ sniRaw: short })), null, "a list length one short");
   const long = sniData([[0, n("a.example")]]);
   long.writeUInt16BE(long.length - 4, 3);
-  assert.equal(clientHelloName(hello({ sniRaw: long })), null, "a name length one short");
+  assert.equal(clientHelloName(hello({ sniRaw: long })), null, "a name length one long");
+  const nameShort = sniData([[0, n("a.example")]]);
+  nameShort.writeUInt16BE(nameShort.length - 6, 3);
+  assert.equal(clientHelloName(hello({ sniRaw: nameShort })), null, "a name length one short (a byte left in the list)");
   for (const bad of ["", "a.example.", ".a.example", "a..example", "a_b.example", "a example", "a.example\u0000", "é.example", "a".repeat(254)]) {
     assert.equal(clientHelloName(hello({ sni: bad })), null, `name ${JSON.stringify(bad.slice(0, 20))}`);
   }
