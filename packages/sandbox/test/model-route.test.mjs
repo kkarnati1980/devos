@@ -364,6 +364,51 @@ test("AT7 (Codex PR366-r2 M2): a client that stops reading keeps the slot until 
   }
 });
 
+test("AT7 (pre-review r3): a pipelined call after a refusal frees the slot when the connection closes", async () => {
+  const fake = await fakeModel();
+  const p = proxy({ modelRequest: toFake(fake.port) });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  const sock = net.connect(port, "127.0.0.1");
+  try {
+    await once(sock, "connect");
+    sock.on("error", () => {});
+    sock.resume();
+    // The refusal closes the connection while the pipelined call's response is still queued without a socket.
+    sock.write(`POST /nope HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\n\r\nPOST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}`);
+    await once(sock, "close");
+    await new Promise((r) => setTimeout(r, 100));
+    const next = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(next.status, 200, "the pipelined call released the slot when its connection closed");
+    await next.text();
+  } finally {
+    sock.destroy();
+    srv.close();
+    fake.server.close();
+  }
+});
+
+test("AT7 (design note \"A deadline is checked, not only timed\"): a lookup that answers past the deadline opens nothing", async () => {
+  let opened = 0;
+  const p = proxy({
+    connectTimeoutMs: 100,
+    // The answer comes after the deadline but before the overdue timer can run (the event loop is blocked).
+    lookup: async () => { const t = Date.now(); while (Date.now() - t < 200); return [PUBLIC]; },
+    modelRequest: (path, headers) => { opened += 1; return http.request({ host: "127.0.0.1", port: 1, method: "POST", path, headers }); },
+  });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(r.status, 504);
+    await r.text();
+    assert.equal(opened, 0, "nothing is opened past the deadline");
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
+  } finally {
+    srv.close();
+  }
+});
+
 test("AT6 (design note \"One owner per model call\"): an upstream that fails on the next tick is a 502, never a crash", async () => {
   const p = proxy({ modelRequest: (path, headers) => http.request({ host: "127.0.0.1", port: 1, method: "POST", path, headers }) });
   const srv = modelServer(p.opts);

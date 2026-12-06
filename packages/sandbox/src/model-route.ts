@@ -252,7 +252,19 @@ class ModelCall {
   constructor(private readonly c: Ctx, private readonly release: () => void, private readonly req: http.IncomingMessage, private readonly res: http.ServerResponse, private readonly apiPath: string, declared: number | null) {
     // A declared length sizes the first buffer up to 1 MiB only, so a length that is never sent holds little.
     this.buf = Buffer.allocUnsafe(Math.min(declared ?? BODY_START, 2 ** 20) || BODY_START);
-    res.on("close", () => { this.resOpen = false; this.close(); this.releaseIfDone(); });
+    // The response has ended when it emits `close`, or when the client's connection closes: a pipelined request's
+    // response is queued without a socket and never emits `close` if the connection ends first (pre-review, r3).
+    const sock = req.socket;
+    const resEnded = (): void => {
+      if (!this.resOpen) return;
+      this.resOpen = false;
+      sock.removeListener("close", resEnded);
+      this.close();
+      this.releaseIfDone();
+    };
+    res.on("close", resEnded);
+    sock.on("close", resEnded);
+    if (sock.destroyed) process.nextTick(resEnded);
     res.setTimeout(c.idleMs, this.onClientIdle); // the sandbox's side is idle-timed while its body arrives
     req.on("data", (chunk: Buffer) => this.guard(() => this.data(chunk)));
     req.on("error", () => this.fail(400, "client-failed"));
@@ -354,7 +366,9 @@ class ModelCall {
     this.headers = headers;
     this.unwait = this.c.hosts.wait((a) => {
       this.unwait = () => {};
-      if ("address" in a) this.guard(() => this.upstream(a.address)); else this.fail(502, a.reason);
+      if ("address" in a) this.guard(() => this.upstream(a.address));
+      else if (performance.now() >= this.deadline) this.fail(504, "connect-timeout"); // a late failure is a timeout too
+      else this.fail(502, a.reason);
     });
   }
 
