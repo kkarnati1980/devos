@@ -1,0 +1,419 @@
+// M3.1-b (docs/modules/M3.1.md, decisions 3 and 5): the egress proxy against local fake upstreams (AT5–AT7).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import net from "node:net";
+import { once } from "node:events";
+import { Duplex } from "node:stream";
+import { connectServer, proxyConfig, clientHelloName } from "../dist/index.js";
+
+/** A minimal TLS ClientHello record naming `sni` (or none), enough for the proxy's server_name check. */
+function hello(sni, extra = [], tail = Buffer.alloc(0), after = Buffer.alloc(0), cs = Buffer.from([0x13, 0x01]), comp = Buffer.from([0]), sid = Buffer.alloc(0)) {
+  const exts = [];
+  if (sni !== null) {
+    const n = Buffer.from(sni, "latin1");
+    const body = Buffer.concat([Buffer.from([0, n.length + 3, 0]), Buffer.from([n.length >> 8, n.length & 255]), n]);
+    body.writeUInt16BE(n.length + 3, 0);
+    exts.push(Buffer.concat([Buffer.from([0, 0, body.length >> 8, body.length & 255]), body]));
+  }
+  for (const [type, data] of extra) exts.push(Buffer.concat([Buffer.from([type >> 8, type & 255, data.length >> 8, data.length & 255]), data]));
+  const ext = Buffer.concat([...exts, tail]);
+  const ch = Buffer.concat([Buffer.from([3, 3]), Buffer.alloc(32), Buffer.from([sid.length]), sid, Buffer.from([cs.length >> 8, cs.length & 255]), cs, Buffer.from([comp.length]), comp, Buffer.from([ext.length >> 8, ext.length & 255]), ext, after]);
+  const hs = Buffer.concat([Buffer.from([1, 0, ch.length >> 8, ch.length & 255]), ch]);
+  return Buffer.concat([Buffer.from([0x16, 3, 1, hs.length >> 8, hs.length & 255]), hs]);
+}
+
+const RUN = "11111111-2222-4333-8444-555555555555";
+const TOKEN = "A".repeat(42) + "b";
+const KEY = "sk-ant-api03-FAKEKEYFORTESTS0000000000";
+const auth = (tok) => `Basic ${Buffer.from(`run:${tok}`).toString("base64")}`;
+const PUBLIC = "93.184.216.34";
+
+async function listen(server) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server.address().port;
+}
+
+/** A TCP echo upstream that counts its connections. */
+async function echoUpstream() {
+  const s = net.createServer((c) => { s.count += 1; c.on("error", () => {}); c.pipe(c); });
+  s.count = 0;
+  return { server: s, port: await listen(s) };
+}
+
+/** Send a raw CONNECT and return { status, socket } once the proxy's status line arrives. */
+function connect(port, target, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const s = net.connect(port, "127.0.0.1");
+    let buf = "";
+    s.on("error", reject);
+    s.on("data", function onData(d) {
+      buf += d.toString("latin1");
+      const end = buf.indexOf("\r\n\r\n");
+      if (end === -1) return;
+      s.off("data", onData);
+      resolve({ status: Number(buf.split(" ")[1]), head: buf.slice(0, end), socket: s });
+    });
+    s.on("end", () => { if (!buf.includes("\r\n\r\n")) resolve({ status: 0, head: buf, socket: s }); });
+    const lines = [`CONNECT ${target} HTTP/1.1`, `Host: ${target}`, ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`)];
+    s.write(lines.join("\r\n") + "\r\n\r\n");
+  });
+}
+
+function proxy(extra = {}) {
+  const logs = [];
+  const looked = [];
+  const up = extra.upstreamPort;
+  const opts = {
+    runId: RUN, token: TOKEN, hosts: ["listed.example", "internal.example", "mixed.example"], modelKey: KEY, log: (e) => logs.push(e),
+    lookup: async (h) => {
+      looked.push(h);
+      return { "listed.example": [PUBLIC], "internal.example": ["10.0.0.5"], "mixed.example": [PUBLIC, "127.0.0.1"] }[h] ?? [];
+    },
+    dial: (_addr, port) => net.connect(up, "127.0.0.1"),
+    ...extra,
+  };
+  return { opts, logs, looked };
+}
+
+test("AT5: CONNECT tunnels only to a listed host on 443 with the run's token", async () => {
+  const echo = await echoUpstream();
+  const dialled = [];
+  const p = proxy({ upstreamPort: echo.port });
+  p.opts.dial = (addr, port) => { dialled.push([addr, port]); return net.connect(echo.port, "127.0.0.1"); };
+  const srv = connectServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const ok = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(ok.status, 200);
+    const ch = hello("listed.example");
+    ok.socket.write(ch);
+    const [echoed] = await once(ok.socket, "data");
+    assert.deepEqual(echoed, ch, "a ClientHello naming the CONNECT host is relayed");
+    ok.socket.destroy();
+    // Codex PR360-r1: a tunnel to a checked address relays only a ClientHello naming the CONNECT host itself.
+    for (const bad of [hello("other.example"), hello(null), hello("listed.example", [[0xfe0d, Buffer.from([0])]]), Buffer.from("GET / HTTP/1.1\r\nHost: other.example\r\n\r\n")]) {
+      const t2 = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+      assert.equal(t2.status, 200);
+      t2.socket.write(bad);
+      await once(t2.socket, "close");
+    }
+    assert.equal(clientHelloName(hello("a.example")), "a.example");
+    assert.equal(clientHelloName(hello("a.example").subarray(0, 20)), "more");
+    // Codex PR360-r2: an extension block that stops short of the handshake's end, or leaves 1-3 bytes that cannot form an
+    // extension header, is malformed and refused even when it names the listed host.
+    for (const n of [1, 2, 3]) assert.equal(clientHelloName(hello("a.example", [], Buffer.alloc(n))), null, `tail ${n}`);
+    for (const n of [1, 4]) assert.equal(clientHelloName(hello("a.example", [], Buffer.alloc(0), Buffer.alloc(n))), null, `after ${n}`);
+    assert.equal(clientHelloName(hello("a.example", [[0x000a, Buffer.from([0, 2, 0, 0x1d])]])), "a.example");
+    // Codex PR362-r2: an extension type that repeats is malformed, whatever the type.
+    const groups = [0x000a, Buffer.from([0, 2, 0, 0x1d])];
+    assert.equal(clientHelloName(hello("a.example", [groups, groups])), null, "a repeated supported_groups");
+    // Codex PR362-r1: the vectors before the extensions are checked for shape, not only skipped by length.
+    const none = Buffer.alloc(0);
+    assert.equal(clientHelloName(hello("a.example", [], none, none, Buffer.alloc(0))), null, "an empty cipher-suite list");
+    assert.equal(clientHelloName(hello("a.example", [], none, none, Buffer.from([0x13, 0x01, 0x13]))), null, "a half cipher suite");
+    assert.equal(clientHelloName(hello("a.example", [], none, none, Buffer.from([0x13, 0x01]), Buffer.alloc(0))), null, "no compression method");
+    assert.equal(clientHelloName(hello("a.example", [], none, none, Buffer.from([0x13, 0x01]), Buffer.from([0]), Buffer.alloc(33))), null, "a 33-byte session id");
+    assert.equal(clientHelloName(hello("a.example", [], none, none, Buffer.from([0x13, 0x01, 0x13, 0x02]), Buffer.from([0]), Buffer.alloc(32))), "a.example", "a usual TLS 1.3 shape");
+    assert.ok(p.logs.some((l) => l.reason === "sni"));
+    assert.ok(dialled.length === 5 && dialled.every(([a, pt]) => a === PUBLIC && pt === 443), "the checked address is dialled, not the name");
+    for (const [target, headers, status] of [
+      ["unlisted.example:443", { "Proxy-Authorization": auth(TOKEN) }, 403],
+      ["internal.example:443", { "Proxy-Authorization": auth(TOKEN) }, 403],
+      ["mixed.example:443", { "Proxy-Authorization": auth(TOKEN) }, 403],
+      ["listed.example:80", { "Proxy-Authorization": auth(TOKEN) }, 403],
+      ["93.184.216.34:443", { "Proxy-Authorization": auth(TOKEN) }, 403],
+      ["[::1]:443", { "Proxy-Authorization": auth(TOKEN) }, 403],
+      ["listed.example:443", {}, 407],
+      ["listed.example:443", { "Proxy-Authorization": auth("B".repeat(43)) }, 407],
+      ["listed.example:443", { "Proxy-Authorization": auth(TOKEN + "x") }, 407],
+      ["listed.example:443", { "Proxy-Authorization": `Basic ${Buffer.from(`user:${TOKEN}`).toString("base64")}` }, 407],
+      ["listed.example:443", { "Proxy-Authorization": `Bearer ${TOKEN}` }, 407],
+      // Codex PR362-r2 (low): only the canonical base64 spelling of the credential (padding included) is accepted.
+      ["listed.example:443", { "Proxy-Authorization": auth(TOKEN).replace(/=+$/, "") }, 407],
+    ]) {
+      const r = await connect(port, target, headers);
+      assert.equal(r.status, status, `${target} ${JSON.stringify(headers)}`);
+      r.socket.destroy();
+    }
+    // Codex PR362-r1: a valid ClientHello arriving in one chunk with TLS 1.3 early-data records after it (more than one
+    // record's worth in all) is relayed whole; the size limit is the first record's, not the chunk's.
+    const early = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    const rec = (n) => Buffer.concat([Buffer.from([0x17, 3, 3, n >> 8, n & 255]), Buffer.alloc(n, 7)]);
+    const burst = Buffer.concat([hello("listed.example"), rec(16384), rec(4000)]);
+    early.socket.write(burst);
+    let back = 0;
+    for await (const d of early.socket) { back += d.length; if (back >= burst.length) break; }
+    assert.equal(back, burst.length);
+    early.socket.destroy();
+    assert.equal(echo.server.count, 6, "only authorised, listed CONNECTs were dialled (two relayed, four refused at the ClientHello)");
+    assert.ok(!p.looked.includes("unlisted.example"), "an unlisted name is never resolved");
+    const reasons = p.logs.map((l) => `${l.host}:${l.port} ${l.decision} ${l.reason}`);
+    assert.ok(reasons.includes("listed.example:443 allow listed"));
+    assert.ok(reasons.includes("internal.example:443 deny internal-address"));
+    assert.ok(reasons.includes("(unlisted):443 deny not-listed"));
+    assert.ok(!reasons.some((r) => r.startsWith("unlisted.example")), "a refused name is never logged as sent");
+    assert.ok(reasons.includes("listed.example:443 deny token"));
+    for (const l of p.logs) assert.deepEqual(Object.keys(l).sort(), ["decision", "host", "port", "reason", "runId"]);
+    assert.ok(!JSON.stringify(p.logs).includes(TOKEN), "no token in a log line");
+    // Pre-review: a refused CONNECT socket is closed even when the client never closes its side.
+    const held = await connect(port, "unlisted.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    held.socket.on("end", () => {}); // keep our side open (half-open)
+    const tc = Date.now();
+    await once(held.socket, "close");
+    assert.ok(Date.now() - tc < 3000);
+    // A plain HTTP request through the proxy is refused.
+    const res = await fetch(`http://127.0.0.1:${port}/`, { headers: { "proxy-authorization": auth(TOKEN) } });
+    assert.equal(res.status, 405);
+  } finally {
+    srv.close();
+    echo.server.close();
+  }
+});
+
+test("b1 settings (pre-review, not AT6): the proxy's settings are checked before it listens, and the key comes from its file", () => {
+  const env = { DEVOS_RUN_ID: RUN, DEVOS_PROXY_TOKEN: TOKEN, DEVOS_EGRESS_HOSTS: "registry.npmjs.org,api.example" };
+  const cfg = proxyConfig(env, () => `${KEY}\n`);
+  assert.deepEqual(proxyConfig({ ...env, DEVOS_EGRESS_HOSTS: "" }, () => KEY).hosts, [], "an empty variable is an empty list");
+  assert.deepEqual(cfg, { runId: RUN, token: TOKEN, hosts: ["registry.npmjs.org", "api.example"], modelKey: KEY });
+  for (const [e, read, reason] of [
+    [{ ...env, DEVOS_RUN_ID: "x" }, () => KEY, "run id"],
+    [{ ...env, DEVOS_PROXY_TOKEN: "short" }, () => KEY, "token"],
+    [{ ...env, DEVOS_EGRESS_HOSTS: "Evil.example" }, () => KEY, "hosts"],
+    [{ ...env, DEVOS_EGRESS_HOSTS: "10.0.0.1:443" }, () => KEY, "hosts"],
+    // Codex PR362-r2 (low): an empty entry, a malformed name or an IP literal fails before anything listens.
+    [{ ...env, DEVOS_EGRESS_HOSTS: "bad..example" }, () => KEY, "hosts"],
+    [{ ...env, DEVOS_EGRESS_HOSTS: "a.example,,b.example" }, () => KEY, "hosts"],
+    [{ ...env, DEVOS_EGRESS_HOSTS: "a.example," }, () => KEY, "hosts"],
+    [{ ...env, DEVOS_EGRESS_HOSTS: "10.0.0.1" }, () => KEY, "hosts"],
+    [{ ...env, DEVOS_EGRESS_HOSTS: "-a.example" }, () => KEY, "hosts"],
+    [env, () => { throw new Error("EACCES"); }, "key file unreadable"],
+    [env, () => "", "key file content"],
+    [env, () => "sk ant", "key file content"],
+    [env, () => "sk\u0000x", "key file content"],
+  ]) {
+    const r = proxyConfig(e, read);
+    assert.deepEqual(r, { error: reason }, reason);
+    assert.ok(!JSON.stringify(r).includes(TOKEN) && !JSON.stringify(r).includes(KEY));
+  }
+});
+
+test("AT7 (CONNECT): every tunnel has a connect and an idle timeout, and nothing is retried", async () => {
+  const fast = { connectTimeoutMs: 300, idleTimeoutMs: 300 };
+  // A resolver that never answers is cut at the connect timeout.
+  const p1 = proxy({ ...fast, lookup: () => new Promise(() => {}) });
+  const s1 = connectServer(p1.opts);
+  const port1 = await listen(s1);
+  // An upstream that never completes the TCP connect is cut at the connect timeout.
+  let dials = 0;
+  const p2 = proxy({ ...fast, dial: () => { dials += 1; return new net.Socket(); } });
+  const s2 = connectServer(p2.opts);
+  const port2 = await listen(s2);
+  // A tunnel whose upstream accepts and then stalls is closed at the idle timeout.
+  const silent = net.createServer((c) => { silent.count += 1; c.on("error", () => {}); });
+  silent.count = 0;
+  const silentPort = await listen(silent);
+  const p3 = proxy({ ...fast, upstreamPort: silentPort });
+  const s3 = connectServer(p3.opts);
+  const port3 = await listen(s3);
+  try {
+    let t = Date.now();
+    const r1 = await connect(port1, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(r1.status, 502);
+    assert.ok(Date.now() - t < 3000);
+    r1.socket.destroy();
+    t = Date.now();
+    const r2 = await connect(port2, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(r2.status, 502);
+    assert.ok(Date.now() - t < 3000);
+    assert.equal(dials, 1, "no retry after a connect timeout");
+    r2.socket.destroy();
+    const r3 = await connect(port3, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(r3.status, 200);
+    t = Date.now();
+    await once(r3.socket, "close");
+    assert.ok(Date.now() - t < 3000, "an idle tunnel is closed");
+    assert.equal(silent.count, 1, "no retry after an idle timeout");
+    // Codex PR362-r2: a tunnel that goes idle before any ClientHello still gets exactly one decision line.
+    assert.deepEqual(p3.logs.map((l) => `${l.decision} ${l.reason}`), ["deny sni"]);
+    // So does one whose client leaves before sending a complete ClientHello.
+    const r4 = await connect(port3, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(r4.status, 200);
+    r4.socket.write(hello("listed.example").subarray(0, 20));
+    await new Promise((r) => setTimeout(r, 50));
+    r4.socket.destroy();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(p3.logs.map((l) => `${l.decision} ${l.reason}`), ["deny sni", "deny sni"]);
+  } finally {
+    for (const s of [s1, s2, s3, silent]) s.close();
+  }
+});
+
+test("AT5 (Codex PR362-r1): a clean upstream close never truncates a response still queued for a slow client", async () => {
+  // An upstream that answers with one large chunk and closes cleanly at once: the chunk is still in the proxy's write
+  // queue towards a client that is not reading yet when the upstream's close arrives. The old handler destroyed the
+  // client there and dropped it; now the client is ended gracefully and gets every byte before the FIN.
+  const SIZE = 6 * 1024 * 1024;
+  const p = proxy();
+  p.opts.dial = () => {
+    const fake = new Duplex({
+      allowHalfOpen: false,
+      read() {},
+      write(_chunk, _enc, cb) { if (!fake.answered) { fake.answered = true; fake.push(Buffer.alloc(SIZE, 1)); fake.push(null); } cb(); },
+    });
+    fake.setTimeout = () => fake;
+    setImmediate(() => fake.emit("connect"));
+    return fake;
+  };
+  const srv = connectServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const t = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(t.status, 200);
+    t.socket.pause();
+    t.socket.write(hello("listed.example"));
+    await new Promise((r) => setTimeout(r, 300));
+    let got = 0;
+    t.socket.on("data", (d) => { got += d.length; });
+    const ended = new Promise((r) => { t.socket.once("end", r); t.socket.once("close", r); });
+    t.socket.resume();
+    await ended;
+    assert.equal(got, SIZE, "every byte the upstream sent reaches the client before the FIN");
+    t.socket.destroy();
+  } finally {
+    srv.close();
+  }
+});
+
+test("AT5 (design note \"Every dialled attempt has exactly one decision line\"): every way an attempt ends writes one line", async () => {
+  const lines = (p) => p.logs.map((l) => `${l.decision} ${l.reason}`);
+  const settle = () => new Promise((r) => setTimeout(r, 400));
+  const authd = { "Proxy-Authorization": auth(TOKEN) };
+  // A raw CONNECT whose client goes away (reset, or a half-open end) before any reply arrives.
+  const leave = async (port, how) => {
+    const s = net.connect(port, "127.0.0.1");
+    s.on("error", () => {});
+    await once(s, "connect");
+    s.write(`CONNECT listed.example:443 HTTP/1.1\r\nHost: listed.example:443\r\nProxy-Authorization: ${auth(TOKEN)}\r\n\r\n`);
+    await new Promise((r) => setTimeout(r, 50));
+    if (how === "reset") s.resetAndDestroy(); else s.end();
+  };
+  const servers = [];
+  try {
+    // 1. The client leaves during a slow lookup: one line, and nothing is dialled.
+    let dials = 0;
+    const slowLookup = proxy({ lookup: () => new Promise((r) => setTimeout(() => r([PUBLIC]), 150)), dial: () => { dials += 1; return new net.Socket(); } });
+    const s1 = connectServer(slowLookup.opts); servers.push(s1);
+    const port1 = await listen(s1);
+    await leave(port1, "reset");
+    await settle();
+    assert.deepEqual(lines(slowLookup), ["deny client-closed"]);
+    assert.equal(dials, 0, "never dial for a client that has gone");
+    // 2. The client resets while the dial is in flight; the upstream then connects, or refuses.
+    for (const outcome of ["connect", "refuse"]) {
+      const p = proxy();
+      p.opts.dial = () => {
+        const fake = new Duplex({ read() {}, write(_c, _e, cb) { cb(); } });
+        fake.setTimeout = () => fake;
+        setTimeout(() => (outcome === "connect" ? fake.emit("connect") : fake.destroy(new Error("ECONNREFUSED"))), 150);
+        return fake;
+      };
+      const srv = connectServer(p.opts); servers.push(srv);
+      const port = await listen(srv);
+      await leave(port, "reset");
+      await settle();
+      assert.deepEqual(lines(p), ["deny client-closed"], outcome);
+    }
+    // 3. A half-open end with no data, during the lookup and after the 200.
+    const halfLookup = proxy({ lookup: () => new Promise((r) => setTimeout(() => r([PUBLIC]), 150)) });
+    const s3 = connectServer(halfLookup.opts); servers.push(s3);
+    await leave(await listen(s3), "end");
+    await settle();
+    assert.deepEqual(lines(halfLookup), ["deny client-closed"]);
+    const echo = await echoUpstream(); servers.push(echo.server);
+    const halfOpen = proxy({ upstreamPort: echo.port });
+    const s4 = connectServer(halfOpen.opts); servers.push(s4);
+    const t4 = await connect(await listen(s4), "listed.example:443", authd);
+    assert.equal(t4.status, 200);
+    t4.socket.end();
+    await settle();
+    assert.deepEqual(lines(halfOpen), ["deny sni"]);
+    // 4. The upstream closes before the ClientHello is checked.
+    const closer = net.createServer((c) => { c.on("error", () => {}); c.end(); }); servers.push(closer);
+    const upClose = proxy({ upstreamPort: await listen(closer) });
+    const s5 = connectServer(upClose.opts); servers.push(s5);
+    const t5 = await connect(await listen(s5), "listed.example:443", authd);
+    assert.equal(t5.status, 200);
+    t5.socket.on("error", () => {});
+    await settle();
+    assert.deepEqual(lines(upClose), ["deny sni"]);
+    t5.socket.destroy();
+  } finally {
+    for (const s of servers) s.close();
+  }
+});
+
+test("AT7 (design note \"One attempt, one state machine\", PR362-r3): the upstream is owned from the dial, and draining resets on progress", async () => {
+  // 1. The client leaves while the dial is in flight: the pending upstream is destroyed at once, not when it connects.
+  const pending = [];
+  const p1 = proxy({ connectTimeoutMs: 5000 });
+  p1.opts.dial = () => {
+    const fake = new Duplex({ read() {}, write(_c, _e, cb) { cb(); } });
+    fake.setTimeout = () => fake;
+    pending.push(fake);
+    return fake; // never connects
+  };
+  const s1 = connectServer(p1.opts);
+  const port1 = await listen(s1);
+  // 2. A slow but steadily reading client gets every byte after a clean upstream close, although draining takes many
+  //    idle periods: the idle timer measures inactivity and is reset by each completed write.
+  const SIZE = 24 * 1024 * 1024;
+  const IDLE = 1000;
+  const p2 = proxy({ idleTimeoutMs: IDLE });
+  p2.opts.dial = () => {
+    const fake = new Duplex({
+      allowHalfOpen: true,
+      read() {},
+      write(_chunk, _enc, cb) { if (!fake.answered) { fake.answered = true; fake.push(Buffer.alloc(SIZE, 2)); fake.push(null); } cb(); },
+    });
+    fake.setTimeout = () => fake;
+    setImmediate(() => fake.emit("connect"));
+    return fake;
+  };
+  const s2 = connectServer(p2.opts);
+  const port2 = await listen(s2);
+  try {
+    const s = net.connect(port1, "127.0.0.1");
+    s.on("error", () => {});
+    await once(s, "connect");
+    s.write(`CONNECT listed.example:443 HTTP/1.1\r\nHost: listed.example:443\r\nProxy-Authorization: ${auth(TOKEN)}\r\n\r\n`);
+    while (pending.length === 0) await new Promise((r) => setTimeout(r, 10));
+    s.resetAndDestroy();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(pending[0].destroyed, true, "the pending upstream is destroyed when the client leaves during the dial");
+    assert.deepEqual(p1.logs.map((l) => `${l.decision} ${l.reason}`), ["deny client-closed"]);
+
+    const t = await connect(port2, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(t.status, 200);
+    t.socket.pause();
+    t.socket.write(hello("listed.example"));
+    let got = 0;
+    let burst = 0;
+    t.socket.on("data", (d) => { got += d.length; burst += d.length; if (burst >= 256 * 1024) t.socket.pause(); });
+    const started = Date.now();
+    const ended = new Promise((r) => { t.socket.once("end", r); t.socket.once("close", r); });
+    // About 256 KiB every 40 ms: steady progress, far slower than the proxy writes, so the answer takes several idle
+    // periods to drain (the kernel wakes a blocked writer only once about half its send buffer is free).
+    const tick = setInterval(() => { burst = 0; t.socket.resume(); }, 40);
+    await ended;
+    clearInterval(tick);
+    assert.equal(got, SIZE, "every byte reaches the slow client");
+    assert.ok(Date.now() - started > 2 * IDLE, `draining outlived two idle periods (${Date.now() - started} ms)`);
+    assert.deepEqual(p2.logs.map((l) => `${l.decision} ${l.reason}`), ["allow listed"]);
+    t.socket.destroy();
+  } finally {
+    s1.close();
+    s2.close();
+  }
+});
