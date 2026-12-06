@@ -509,39 +509,45 @@ export function modelServer(options: ModelRouteOptions): http.Server {
     res.once("close", done);
   };
   const prefix = "/anthropic/";
+  // Design note "Every answer on the port is the route's" (Codex PR372-r2): Node answers some requests itself, outside the
+  // request handler (a 417 for an `Expect` it does not know, a 400/408/431 for a request it cannot parse). Such an answer
+  // skips the route's log line and its delivery timer. So the route takes every one of those events: an unknown `Expect`
+  // is refused like any other request (logged, timed by delivery), and a request Node cannot parse is logged and its
+  // socket destroyed, as Node itself would.
+  const refuse = (req: http.IncomingMessage, res: http.ServerResponse, status: number, reason: string): void => {
+    o.log({ runId: o.runId, host: MODEL_HOST, port: 443, decision: "deny", reason });
+    res.writeHead(status, { "content-type": "text/plain", connection: "close" });
+    res.end();
+    req.resume();
+    // Design note "Every refusal is timed by delivery" (Codex PR372-r1): a refusal holds no slot, but it can queue
+    // behind an answer the client has stopped reading, and `connection: close` only takes effect once it is written.
+    // So it is timed like every other delivery: no progress on the socket in one idle period destroys the socket.
+    // A refusal queued behind an earlier answer (pipelined) is timed from when Node binds it to the socket: until
+    // then the earlier answer is the one being delivered, and its own timers bound the wait.
+    if (res.socket === null) res.once("socket", () => timeRefusal(req, res));
+    else timeRefusal(req, res);
+  };
+  const timeRefusal = (req: http.IncomingMessage, res: http.ServerResponse): void => {
+    const sock = req.socket;
+    const progress = (): number => sock.bytesWritten - sock.writableLength;
+    let seen = progress();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const check = (): void => {
+      const now = progress();
+      if (!Number.isFinite(now) || now === seen) { timer = null; res.destroy(); sock.destroy(); return; }
+      seen = now;
+      timer = setTimeout(check, c.idleMs);
+      timer.unref();
+    };
+    if (!sock.destroyed) {
+      timer = setTimeout(check, c.idleMs);
+      timer.unref();
+      sock.once("close", () => { if (timer !== null) clearTimeout(timer); timer = null; });
+    }
+  };
   const server = http.createServer((req, res) => {
     track(req, res);
-    const deny = (status: number, reason: string): void => {
-      o.log({ runId: o.runId, host: MODEL_HOST, port: 443, decision: "deny", reason });
-      res.writeHead(status, { "content-type": "text/plain", connection: "close" });
-      res.end();
-      req.resume();
-      // Design note "Every refusal is timed by delivery" (Codex PR372-r1): a refusal holds no slot, but it can queue
-      // behind an answer the client has stopped reading, and `connection: close` only takes effect once it is written.
-      // So it is timed like every other delivery: no progress on the socket in one idle period destroys the socket.
-      // A refusal queued behind an earlier answer (pipelined) is timed from when Node binds it to the socket: until
-      // then the earlier answer is the one being delivered, and its own timers bound the wait.
-      if (res.socket === null) res.once("socket", () => timeRefusal(req, res));
-      else timeRefusal(req, res);
-    };
-    const timeRefusal = (req: http.IncomingMessage, res: http.ServerResponse): void => {
-      const sock = req.socket;
-      const progress = (): number => sock.bytesWritten - sock.writableLength;
-      let seen = progress();
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      const check = (): void => {
-        const now = progress();
-        if (!Number.isFinite(now) || now === seen) { timer = null; res.destroy(); sock.destroy(); return; }
-        seen = now;
-        timer = setTimeout(check, c.idleMs);
-        timer.unref();
-      };
-      if (!sock.destroyed) {
-        timer = setTimeout(check, c.idleMs);
-        timer.unref();
-        sock.once("close", () => { if (timer !== null) clearTimeout(timer); timer = null; });
-      }
-    };
+    const deny = (status: number, reason: string): void => refuse(req, res, status, reason);
     try {
       // Design note "A call is served only on a response bound to its socket" (Codex PR371-r3): Node queues a pipelined
       // request's response without a socket until every earlier response on the connection has finished, and defers
@@ -576,6 +582,28 @@ export function modelServer(options: ModelRouteOptions): http.Server {
     } catch {
       if (!res.headersSent) deny(500, "internal");
     }
+  });
+  // Codex PR372-r2: an `Expect` other than `100-continue` would get Node's own 417; the route refuses it instead.
+  server.on("checkExpectation", (req: http.IncomingMessage, res: http.ServerResponse) => {
+    track(req, res);
+    try {
+      refuse(req, res, 417, "expectation");
+    } catch {
+      res.destroy();
+    }
+  });
+  // A request Node cannot parse (or whose head times out) would get Node's own 400/408/431 and a destroyed socket. The
+  // route logs it and destroys the socket the same way; any other socket error (a reset, EPIPE) is not a refusal and is not logged.
+  server.on("clientError", (err: NodeJS.ErrnoException, sock: net.Socket) => {
+    // Only a request Node refused is logged (a parse error or a head that timed out); a socket error is not a refusal.
+    const refused = typeof err.code === "string" && (err.code.startsWith("HPE_") || err.code === "ERR_HTTP_REQUEST_TIMEOUT");
+    if (refused && !sock.destroyed) {
+      o.log({ runId: o.runId, host: MODEL_HOST, port: 443, decision: "deny", reason: "bad-request" });
+      // Never into an answer still being sent on this socket (Node writes its own 400 only when none is).
+      const st = sockets.get(sock);
+      if (sock.writable && (st === undefined || st.open === 0)) sock.write("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    }
+    sock.destroy();
   });
   // Codex PR369-r3 (low): Node hands CONNECT to its own event, never to the request handler; it is a path refusal too.
   server.on("connect", (_req: http.IncomingMessage, sock: net.Socket) => {

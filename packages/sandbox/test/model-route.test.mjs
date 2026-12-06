@@ -1115,3 +1115,59 @@ test("AT7 (Codex PR372-r1, \"Every refusal is timed by delivery\"): a path refus
     srv.close();
   }
 });
+
+test("AT7 (Codex PR372-r2, \"Every answer on the port is the route's\"): an unknown Expect is refused by the route, logged and timed by delivery", { timeout: 10_000 }, async () => {
+  const p = proxy({ idleTimeoutMs: 300, modelRequest: () => { throw new Error("nothing is opened for a refused Expect"); } });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  // A client that reads: the route's own 417, one deny line, nothing opened.
+  const answer = await new Promise((resolve, reject) => {
+    const s = net.connect(port, "127.0.0.1");
+    let got = "";
+    s.on("data", (b) => { got += b; });
+    s.on("close", () => resolve(got));
+    s.on("error", reject);
+    s.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\nexpect: x-nope\r\ncontent-length: 2\r\n\r\n{}`);
+  });
+  assert.match(answer, /^HTTP\/1\.1 417 /);
+  assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["deny expectation"]);
+  // A client that never reads: the refusal is cut at the idle limit.
+  const d = new Duplex({ read() {}, write() { /* never calls back */ } });
+  for (const m of ["setTimeout", "setNoDelay", "setKeepAlive", "ref", "unref"]) d[m] = () => d;
+  d.bytesWritten = 0;
+  try {
+    srv.emit("connection", d);
+    d.push(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\nexpect: x-nope\r\ncontent-length: 2\r\n\r\n`);
+    for (let i = 0; i < 20 && !d.destroyed; i += 1) await new Promise((r) => setTimeout(r, 100));
+    assert.ok(d.destroyed, "the stalled socket behind the 417 is destroyed");
+    assert.equal(p.logs.filter((l) => l.reason === "expectation").length, 2, JSON.stringify(p.logs));
+  } finally {
+    d.destroy();
+    srv.close();
+  }
+});
+
+test("AT7 (Codex PR372-r2): a request Node cannot parse is logged by the route and its socket closed; a served call is unaffected", { timeout: 10_000 }, async () => {
+  const up = await fakeModel();
+  const p = proxy({ modelRequest: toFake(up.port) });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const answer = await new Promise((resolve, reject) => {
+      const s = net.connect(port, "127.0.0.1");
+      let got = "";
+      s.on("data", (b) => { got += b; });
+      s.on("close", () => resolve(got));
+      s.on("error", reject);
+      s.write("NOT A REQUEST\r\n\r\n");
+    });
+    assert.match(answer, /^HTTP\/1\.1 400 /);
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["deny bad-request"]);
+    const r = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(r.status, 200);
+    await r.arrayBuffer();
+  } finally {
+    srv.close();
+    up.server.close();
+  }
+});
