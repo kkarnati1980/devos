@@ -656,3 +656,12 @@ test("AT8 (pre-review c1-a-ii, lows): the waits between settle rounds stay insid
     assert.ok(labelChecksOf(fd.calls, 2).some((c) => c[0] === "ps"), `${settleChecks}: the containers are listed`);
   }
 });
+
+test("AT8 (pre-review c1-a-ii r2, low): a label check that throws leaves the run cleanup-failed and the key copy is still removed", { timeout: 20_000 }, async () => {
+  const fd = fakeDocker((a) => (a[0] === "ps" ? { code: 0, stdout: 42, timeout: false } : null)); // a non-string stdout throws in the parse
+  const { l, keys } = launcher(fd);
+  assert.equal((await l.handle(start(1))).ok, true);
+  assert.equal((await l.handle({ op: "cancel", runId: run(1) })).error, "cleanup-failed");
+  assert.deepEqual(keys.removes, [run(1)]);
+  assert.equal(l.held, 1);
+});

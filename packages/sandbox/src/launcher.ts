@@ -215,6 +215,9 @@ class Run {
     let confirmed = true;
     const rounds = this.#unsure ? this.l.settleChecks : 1;
     for (let i = 0; i < rounds; i++) {
+      // Once the budget is spent every remaining call would fail at once, so the result is already unconfirmed; stopping
+      // here only spares the event loop (pre-review c1-a-ii r2, low).
+      if (left() <= 0) { confirmed = false; break; }
       // The wait between rounds is part of the one budget too (pre-review c1-a-ii, low): it is cut to what is left, and
       // skipped once the budget is spent (every later call then counts as failed at once).
       if (i > 0 && left() > 0) {
@@ -260,7 +263,8 @@ class Run {
           const r = await Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)).catch(() => null);
           if (r === null || r.timeout || r.code !== 0) confirmed = false;
         }
-        if (!(await this.#confirmGone())) confirmed = false;
+        // A throw in the label check is unconfirmed, and never skips the key copy's removal below (pre-review c1-a-ii r2, low).
+        if (!(await this.#confirmGone().catch(() => false))) confirmed = false;
       }
       if (this.#keyStarted && this.#keyPut !== null) {
         // Design note "No key work outlives cleanup" (Codex PR381-r3, replacing the late-copy rules of PR376-r3 and
