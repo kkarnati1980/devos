@@ -10,7 +10,7 @@ import https from "node:https";
 import type net from "node:net";
 import { performance } from "node:perf_hooks";
 import { isBlockedAddress } from "./egress.js";
-import { MAX_MODEL_BODY, betaHeader, checkedBody, headersLeakKey, KeyScan, responseHeaders } from "./model-check.js";
+import { MAX_MODEL_BODY, MODEL_KEY_SHAPE, betaHeader, checkedBody, headersLeakKey, KeyScan, responseHeaders } from "./model-check.js";
 
 export const MODEL_HOST = "api.anthropic.com";
 /** Model requests in flight per proxy; more is 429 (each body may be 8 MiB plus its copies). */
@@ -143,6 +143,8 @@ class ModelCall {
   private deadline = Infinity;
   private unhook: () => void = () => {};
   private readonly onClientIdle = (): void => this.fail(408, "idle-timeout");
+  /** Design note "Every wait on the client is idle-timed" (pre-review b2-i-b): a response paused for a client that stopped reading. */
+  private readonly onClientStall = (): void => this.fail(504, "idle-timeout");
 
   constructor(private readonly c: Ctx, private readonly release: () => void, private readonly req: http.IncomingMessage, private readonly res: http.ServerResponse, private readonly apiPath: string, declared: number | null) {
     // A declared length sizes the first buffer up to 1 MiB only, so a length that is never sent holds little.
@@ -202,6 +204,7 @@ class ModelCall {
     this.connectTimer = null;
     this.res.setTimeout(0);
     this.res.removeListener("timeout", this.onClientIdle);
+    this.res.removeListener("timeout", this.onClientStall);
     this.unhook();
     this.unhook = () => {};
     this.buf = Buffer.alloc(0);
@@ -317,7 +320,7 @@ class ModelCall {
     if (this.connectTimer !== null) clearTimeout(this.connectTimer);
     this.connectTimer = null;
     const key = this.c.o.modelKey;
-    if (key.length === 0 || headersLeakKey(resp.headers, key)) { this.fail(502, "key-in-response"); return; }
+    if (headersLeakKey(resp.headers, key)) { this.fail(502, "key-in-response"); return; }
     const scan = new KeyScan(Buffer.from(key, "utf8"));
     this.res.writeHead(resp.statusCode ?? 502, responseHeaders(resp.headers));
     this.decide("allow", "model-route");
@@ -325,7 +328,19 @@ class ModelCall {
       if (this.closed) return;
       const out = scan.push(d);
       if (out === null) { this.fail(502, "key-in-response"); return; }
-      if (out.length > 0 && !this.res.write(out)) { resp.pause(); this.res.once("drain", () => resp.resume()); }
+      if (out.length > 0 && !this.res.write(out)) {
+        // While paused, the call waits on the client alone: the upstream may already have sent its last bytes and closed
+        // (its paused response then never emits `end`), so the client is idle-timed until it drains.
+        resp.pause();
+        this.res.setTimeout(this.c.idleMs);
+        this.res.once("timeout", this.onClientStall);
+        this.res.once("drain", () => {
+          if (this.closed) return;
+          this.res.removeListener("timeout", this.onClientStall);
+          this.res.setTimeout(0);
+          resp.resume();
+        });
+      }
     });
     resp.on("end", () => {
       if (this.closed) return;
@@ -340,6 +355,8 @@ class ModelCall {
 
 /** The model route listener (decision 5). */
 export function modelServer(o: ModelRouteOptions): http.Server {
+  // A key the scan cannot match in every echo (or none) is a misconfiguration, refused before anything listens.
+  if (!MODEL_KEY_SHAPE.test(o.modelKey)) throw new Error("modelServer: the model key must be letters, digits, - and _");
   let inflight = 0;
   const c: Ctx = {
     o,

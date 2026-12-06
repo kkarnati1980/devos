@@ -311,6 +311,102 @@ test("AT7 (Codex PR366-r2 M2): a client that stops reading keeps the slot until 
   }
 });
 
+test("AT7 (design note \"Every wait on the client is idle-timed\"): a client that stops reading while the upstream finishes and closes is cut at the idle limit", async () => {
+  // The upstream sends 32 MiB, then (once the response is paused for the stalled client) its last chunk and its close.
+  // A paused response never emits `end`, so only the client's idle timer, armed while paused, can free the slot.
+  const big = Buffer.alloc(32 * 2 ** 20, 0x61);
+  let opens = 0;
+  const upstream = () => {
+    const first = opens++ === 0;
+    let answered = false;
+    const d = new Duplex({
+      allowHalfOpen: false,
+      read() {},
+      write(_c, _e, cb) {
+        cb();
+        if (answered) return;
+        answered = true;
+        setImmediate(() => {
+          if (!first) { d.push(Buffer.from("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")); d.push(null); return; }
+          d.push(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n${big.length.toString(16)}\r\n`), big, Buffer.from("\r\n")]));
+          setTimeout(() => { d.push(Buffer.from(`400\r\n${"b".repeat(1024)}\r\n0\r\n\r\n`)); d.push(null); }, 100);
+        });
+      },
+    });
+    for (const m of ["setTimeout", "setNoDelay", "setKeepAlive", "ref", "unref"]) d[m] = () => d;
+    d.connecting = false;
+    return d;
+  };
+  const p = proxy({ idleTimeoutMs: 300, modelRequest: (path, headers) => http.request({ method: "POST", path, headers, createConnection: upstream }) });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  const sock = net.connect(port, "127.0.0.1");
+  try {
+    await once(sock, "connect");
+    sock.pause(); // never reads its response
+    sock.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}`);
+    while (opens === 0) await new Promise((r) => setTimeout(r, 10));
+    const start = Date.now();
+    let next;
+    for (;;) {
+      next = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+      if (next.status !== 429 || Date.now() - start > 4000) break;
+      await next.text();
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(next.status, 200, "the stalled client was cut and the slot freed (it was held for the rest of the run before)");
+    assert.equal(await next.text(), "{}");
+    assert.ok(p.logs.some((l) => l.reason === "busy"), "the slot was held while the client was stalled");
+  } finally {
+    sock.destroy();
+    srv.close();
+  }
+});
+
+test("AT7 (design note \"The slot is held until everything the call started has ended\"): the slot waits for the upstream request's close", async () => {
+  // The first upstream connection takes 500 ms to finish closing once destroyed; the call's slot must wait for it.
+  let opens = 0;
+  let closedAt = 0;
+  const upstream = () => {
+    const first = opens++ === 0;
+    let answered = false;
+    const d = new Duplex({
+      read() {},
+      write(_c, _e, cb) {
+        cb();
+        if (first || answered) return; // the first never answers
+        answered = true;
+        setImmediate(() => { d.push(Buffer.from("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")); d.push(null); });
+      },
+      destroy(err, cb) { if (first) setTimeout(() => { closedAt = Date.now(); cb(err); }, 500); else cb(err); },
+    });
+    for (const m of ["setTimeout", "setNoDelay", "setKeepAlive", "ref", "unref"]) d[m] = () => d;
+    d.connecting = false;
+    return d;
+  };
+  const p = proxy({ modelRequest: (path, headers) => http.request({ method: "POST", path, headers, createConnection: upstream }) });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const sock = net.connect(port, "127.0.0.1");
+    await once(sock, "connect");
+    sock.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}`);
+    while (opens === 0) await new Promise((r) => setTimeout(r, 10));
+    sock.destroy(); // the client leaves while the upstream request is open
+    await new Promise((r) => setTimeout(r, 100));
+    const busy = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(busy.status, 429, "the upstream request has not closed yet");
+    await busy.text();
+    while (closedAt === 0) await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 50));
+    const ok = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(ok.status, 200);
+    assert.equal(await ok.text(), "{}");
+  } finally {
+    srv.close();
+  }
+});
+
 test("AT7 (pre-review r3): a pipelined call after a refusal frees the slot when the connection closes", async () => {
   const fake = await fakeModel();
   const p = proxy({ modelRequest: toFake(fake.port) });
@@ -391,13 +487,18 @@ test("AT6 (Codex PR366-r3, design note \"The key never crosses back\"): an upstr
   const p = proxy({ modelRequest: toFake(up) });
   const srv = modelServer(p.opts);
   const port = await listen(srv);
+  // Pre-review b2-i-b: every byte the client received is kept, also from a response that is cut part-way.
   const call = async () => {
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
-      const text = await r.text().catch(() => "");
-      return { status: r.status, all: JSON.stringify([...r.headers]) + text };
-    } catch { return { status: "cut", all: "" }; }
+    const sock = net.connect(port, "127.0.0.1");
+    await once(sock, "connect");
+    sock.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}`);
+    const got = [];
+    sock.on("data", (d) => got.push(d));
+    await once(sock, "close");
+    const all = Buffer.concat(got).toString("latin1");
+    return { status: Number(all.slice(9, 12)) || "cut", all };
   };
+
   try {
     let r = await call();
     assert.equal(r.status, 502);
@@ -408,12 +509,18 @@ test("AT6 (Codex PR366-r3, design note \"The key never crosses back\"): an upstr
     mode = "body";
     for (split = 0; split <= KEY.length; split++) {
       r = await call();
-      assert.ok(!r.all.includes(KEY), `split ${split}: the key reached the client`);
+      if (split < KEY.length) {
+        // The key is not whole in the first chunk, so its clean start is passed back before the cut.
+        assert.equal(r.status, 400, `split ${split}: the head was passed back`);
+        assert.ok(r.all.includes('{"error'), `split ${split}: the bytes before the key were passed back`);
+      }
+      assert.ok(!r.all.includes(KEY.slice(0, 1 + KEY.indexOf("-"))), `split ${split}: part of the key reached the client`);
       if (split > 0) assert.ok(!r.all.includes(`x-api-key ${KEY.slice(0, split)}`), `split ${split}: part of the key reached the client`);
     }
     const lines = p.logs.map((l) => `${l.decision} ${l.reason}`);
     assert.equal(lines.filter((l) => l === "deny key-in-response").length, 2 + KEY.length + 1, JSON.stringify(lines));
     assert.ok(!JSON.stringify(p.logs).includes(KEY));
+    for (const bad of ["", "test-key-\"not\"-real-00"]) assert.throws(() => modelServer({ ...p.opts, modelKey: bad }), "a key the scan cannot match is refused before listening");
   } finally {
     srv.close();
     s.close();
