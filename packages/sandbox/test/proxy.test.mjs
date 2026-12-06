@@ -900,3 +900,38 @@ test("AT7 (design note \"A deadline is checked, not only timed\", Codex PR364-r3
     s2.close();
   }
 });
+
+test("AT7 (Codex PR365-r1): once the response is flushed, an upstream with no upload is released at the idle limit, not the backstop", async () => {
+  const IDLE = 300;
+  // A real upstream that answers the ClientHello, ends its side, and keeps its read side open (half-open).
+  let upClosed = 0;
+  const up = net.createServer({ allowHalfOpen: true }, (c) => {
+    c.on("error", () => {});
+    c.once("data", () => c.end(Buffer.alloc(1024, 7)));
+    c.on("close", () => { upClosed = Date.now(); });
+  });
+  const upPort = await listen(up);
+  const p = proxy({ idleTimeoutMs: IDLE, dial: () => defaultDial("127.0.0.1", upPort) });
+  const srv = connectServer(p.opts);
+  const port = await listen(srv);
+  try {
+    const t = await connect(port, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) }, { allowHalfOpen: true });
+    t.socket.on("error", () => {});
+    let got = 0;
+    t.socket.on("data", (d) => { got += d.length; });
+    const ended = once(t.socket, "end");
+    t.socket.write(hello("listed.example"));
+    await ended;
+    const flushed = Date.now();
+    // The client keeps its write side open and sends nothing more.
+    while (upClosed === 0 && Date.now() - flushed < 5000) await new Promise((r) => setTimeout(r, 25));
+    assert.equal(got, 1024, "the whole response arrived");
+    assert.ok(upClosed > 0, "the upstream was released");
+    assert.ok(upClosed - flushed < IDLE * 5, `released near the idle limit (${upClosed - flushed} ms), well before the ${IDLE * 10} ms backstop`);
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), ["allow listed"]);
+    t.socket.destroy();
+  } finally {
+    srv.close();
+    up.close();
+  }
+});

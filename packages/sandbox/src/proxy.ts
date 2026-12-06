@@ -155,6 +155,8 @@ class Attempt {
   private drainTimer: NodeJS.Timeout | null = null;
   private stallTimer: NodeJS.Timeout | null = null;
   private clientGone = false;
+  /** Draining, and the whole response and FIN are in the client's kernel buffer (`client-finish`). */
+  private clientFlushed = false;
   private first: Buffer;
   private toUp: Relay | null = null;
   private toClient: Relay | null = null;
@@ -290,10 +292,11 @@ class Attempt {
     switch (e.t) {
       case "lookup-ok": {
         if (s !== "resolving") return;
-        // A ready answer can run before an overdue timer (a delayed event loop): past the deadline it dials nothing.
-        if (this.overdue()) { this.refuse(502, "Bad Gateway", "lookup-timeout"); return; }
         const d = egressDecision(this.host, this.port, this.o.hosts, e.addresses);
         if (!d.allow) { this.refuse(403, "Forbidden", d.reason); return; }
+        // A ready answer can run before an overdue timer (a delayed event loop): past the deadline it dials nothing.
+        // Checked on the line before the dial (Codex PR365-r1, low), after the address check.
+        if (this.overdue()) { this.refuse(502, "Bad Gateway", "lookup-timeout"); return; }
         this.state = "dialling";
         // Decision 3: dial the address that was checked, so a second lookup cannot rebind the name. The upstream is
         // owned from this line: every listener is attached before it can emit anything.
@@ -384,7 +387,11 @@ class Attempt {
         // closes; its own close ends the attempt.
         if (s !== "draining") return;
         this.client.setTimeout(0);
-        this.upstream?.setTimeout(0);
+        // Codex PR365-r1 (medium): the upstream may still take uploads, so it keeps an idle timer (reset by every upload
+        // write); when it fires, the upload stops and the upstream is released, and the client is left to its own close
+        // or the backstop like any flushed client. So an upstream is never held past one idle period with nothing moving.
+        this.clientFlushed = true;
+        this.upstream?.setTimeout(this.o.idleMs);
         return;
       case "stall":
         // Pre-review r2 (medium): while draining, an upload the ended upstream no longer takes stops only the upload and
@@ -398,6 +405,13 @@ class Attempt {
         this.finish();
         return;
       case "idle":
+        if (s === "draining" && this.clientFlushed && !this.clientGone) {
+          this.toUp?.stop();
+          this.upstream?.destroy();
+          return;
+        }
+        this.finish();
+        return;
       case "drain-backstop":
         this.finish();
         return;
