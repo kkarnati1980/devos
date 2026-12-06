@@ -144,24 +144,26 @@ export class KeyScan {
     this.#key = k;
   }
   push(d: Buffer): Buffer | null {
-    // Joined and held bytes live in unpooled memory too: an echoed key, joined across chunks, never enters the pool.
-    let w = d;
-    if (this.#tail.length > 0) {
-      w = Buffer.allocUnsafeSlow(this.#tail.length + d.length);
-      this.#tail.copy(w, 0);
-      d.copy(w, this.#tail.length);
-    }
+    // Design note "The scan hands back only memory it wrote" (Codex PR368-r1): every Buffer the scan returns is a fresh,
+    // exact, unpooled allocation holding only released bytes. It is never a view of the caller's chunk (whose backing
+    // memory may hold an unchecked key outside the view) nor of the working copy (which also holds the held-back tail).
+    const w = Buffer.allocUnsafeSlow(this.#tail.length + d.length);
+    this.#tail.copy(w, 0);
+    d.copy(w, this.#tail.length);
+    this.#tail.fill(0);
     if (w.indexOf(this.#key) !== -1) {
-      if (w !== d) w.fill(0);
-      this.#tail.fill(0);
+      w.fill(0);
       this.#tail = Buffer.alloc(0);
       return null;
     }
     const keep = Math.min(w.length, Math.max(0, this.#key.length - 1));
-    const t = Buffer.allocUnsafeSlow(keep); // a copy, so a large chunk is not retained
+    const t = Buffer.allocUnsafeSlow(keep);
     w.copy(t, 0, w.length - keep);
+    const out = Buffer.allocUnsafeSlow(w.length - keep);
+    w.copy(out, 0, 0, w.length - keep);
+    w.fill(0);
     this.#tail = t;
-    return w.subarray(0, w.length - keep);
+    return out;
   }
   end(): Buffer {
     const t = this.#tail;
