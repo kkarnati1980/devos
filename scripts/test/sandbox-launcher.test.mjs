@@ -408,30 +408,23 @@ test("AT8 (decision 5): the key copy is 0400 1000:1000 in a root-owned 0711 dire
   const root = path.join(tmp, "keys");
   const { mkdirSync } = await import("node:fs");
   mkdirSync(root);
-  const keys = fileKeys(src, root);
+  // As root the real owner (1000:1000) is used; as non-root (CI) the test's own uid, so modes and ownership are checked
+  // either way (pre-review low).
+  const isRoot = process.getuid?.() === 0;
+  const owner = isRoot ? { uid: 1000, gid: 1000 } : { uid: process.getuid(), gid: process.getgid() };
+  const keys = fileKeys(src, root, isRoot ? undefined : owner);
   try {
-    if (process.getuid?.() === 0) {
-      await keys.put(run(7));
-      const d = statSync(path.join(root, run(7)));
-      assert.equal(d.mode & 0o777, 0o711, "directory mode 0711");
-      assert.deepEqual([d.uid, d.gid], [0, 0], "the directory stays root-owned");
-      const f = statSync(path.join(root, run(7), "model-key"));
-      assert.equal(f.mode & 0o777, 0o400);
-      assert.deepEqual([f.uid, f.gid], [1000, 1000]);
-      assert.equal(readFileSync(path.join(root, run(7), "model-key"), "utf8"), "not-a-real-key\n");
-      await assert.rejects(keys.put(run(7)), "a second copy for the same run is refused");
-      await keys.remove(run(7));
-      assert.equal(existsSync(path.join(root, run(7))), false);
-    } else {
-      // Not root (CI): the chown to 1000 fails and the half-written copy is removed, unless the tests run as uid 1000.
-      const ok = await keys.put(run(7)).then(() => true, () => false);
-      if (ok) {
-        assert.equal(statSync(path.join(root, run(7))).mode & 0o777, 0o711);
-        assert.equal(statSync(path.join(root, run(7), "model-key")).mode & 0o777, 0o400);
-      } else {
-        assert.equal(existsSync(path.join(root, run(7))), false, "nothing is left behind");
-      }
-    }
+    await keys.put(run(7));
+    const d = statSync(path.join(root, run(7)));
+    assert.equal(d.mode & 0o777, 0o711, "directory mode 0711");
+    assert.deepEqual([d.uid, d.gid], [process.getuid(), process.getgid()], "the directory stays the launcher's");
+    const f = statSync(path.join(root, run(7), "model-key"));
+    assert.equal(f.mode & 0o777, 0o400);
+    assert.deepEqual([f.uid, f.gid], [owner.uid, owner.gid]);
+    assert.equal(readFileSync(path.join(root, run(7), "model-key"), "utf8"), "not-a-real-key\n");
+    await assert.rejects(keys.put(run(7)), "a second copy for the same run is refused");
+    await keys.remove(run(7));
+    assert.equal(existsSync(path.join(root, run(7))), false);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

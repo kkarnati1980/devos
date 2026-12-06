@@ -76,7 +76,8 @@ export function dockerCli(bin = "docker"): DockerRun {
 /**
  * Design note "One owner per run": a run owns its state, and every way it ends (the sandbox exits, a step fails or
  * times out, the wall-clock limit, cancel) goes through one idempotent `end(reason)`. Cleanup runs exactly once, every
- * step in order, each one's exit ignored. The slot is freed only after cleanup, so a cleaning run still counts.
+ * step in order, each one's result checked (an unconfirmed removal keeps the slot, `cleanup-failed`). The slot is freed
+ * only after a confirmed cleanup, so a cleaning run still counts.
  *
  * Design note "Cleanup follows the step in flight" (pre-review c1): `end()` may come while a step is still running (a
  * `create`, the key copy). Cleanup first waits for that step to return (each is bounded by its call timeout), so it
@@ -322,7 +323,7 @@ export class Launcher {
  * The file is created exclusively, written and chowned through its own file descriptor, never by path, so nothing can
  * swap the entry in between. The run id is a checked uuid, so the path never leaves the root. The key is never logged.
  */
-export function fileKeys(source: string, root: string): RunKeys {
+export function fileKeys(source: string, root: string, owner: { uid: number; gid: number } = { uid: 1000, gid: 1000 }): RunKeys {
   const dir = (runId: string): string => `${root}/${runId}`;
   return {
     async put(runId) {
@@ -335,7 +336,7 @@ export function fileKeys(source: string, root: string): RunKeys {
         const fh = await open(`${dir(runId)}/model-key`, "wx", 0o400);
         try {
           await fh.writeFile(key);
-          await fh.chown(1000, 1000);
+          await fh.chown(owner.uid, owner.gid);
         } finally {
           await fh.close();
         }
