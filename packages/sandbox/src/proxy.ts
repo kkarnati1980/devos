@@ -79,7 +79,7 @@ class Relay {
   private idle: (() => void) | null = null;
   /**
    * `onThrow` is the attempt's `internal()`: a throw on a relay path closes that attempt only (pre-review b1b).
-   * `onProgress` runs whenever what this relay holds changes or a slice completes; the attempt's one stall timer
+   * `onProgress` runs whenever what this relay holds changes, a slice completes or the relay stops; the attempt's one stall timer
    * (design note "A tunnel is idle only when both directions are", Codex PR364-r1) is re-armed from it.
    */
   constructor(private readonly from: net.Socket, private readonly to: net.Socket, private readonly onThrow: () => void, private readonly onProgress: () => void) {

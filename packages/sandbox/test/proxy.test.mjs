@@ -724,7 +724,8 @@ test("AT7 (design note \"A tunnel is idle only when both directions are\", pre-r
     const before = got;
     await new Promise((r) => setTimeout(r, 200));
     assert.ok(got > before, "the download is still arriving");
-    // Once the download stops too, the held upload cuts the tunnel at about one idle period.
+    // Once the download stops too, the tunnel is cut at about one idle period (by the client socket's own idle timer or
+    // the stall timer, whichever fires first; while relaying they agree).
     clearInterval(iv);
     const stopped = Date.now();
     for (let i = 0; i < 100 && upGone === 0; i += 1) await new Promise((r) => setTimeout(r, 25));
