@@ -38,6 +38,21 @@ export interface LauncherOptions {
   /** Ended runs kept for `status` and `list` (tests lower it). */
   maxEnded?: number;
 }
+/**
+ * Design note "A result is proved, not presumed" (Codex PR383-r2): a cleanup call confirms anything only with a result of
+ * exactly the driver's shape, `timeout === false`, `code === 0` and a string `stdout`. A missing or non-boolean `timeout`,
+ * any other code or a non-string `stdout` is unconfirmed, never success by default.
+ */
+function proved(r: unknown): { stdout: string } | null {
+  try {
+    if (typeof r !== "object" || r === null) return null;
+    const { timeout, code, stdout } = r as { timeout?: unknown; code?: unknown; stdout?: unknown };
+    return timeout === false && code === 0 && typeof stdout === "string" ? { stdout } : null;
+  } catch {
+    return null;
+  }
+}
+
 /** `cleanup-failed`: a removal was not confirmed, so the run keeps its slot (design note "An end is confirmed, not assumed"). */
 export type RunState = "preflight" | "steps" | "running" | "cleaning" | "cleanup-failed" | "ended";
 export type Answer = Record<string, unknown> & { ok: boolean };
@@ -202,10 +217,7 @@ class Run {
       try {
         const r: unknown = await Promise.resolve().then(() => this.l.docker(argv, Math.min(this.l.rmMs, Math.ceil(ms))));
         if (left() <= 0) return null;
-        if (typeof r !== "object" || r === null) return null;
-        const { timeout, code, stdout } = r as { timeout?: unknown; code?: unknown; stdout?: unknown };
-        if (timeout || code !== 0 || typeof stdout !== "string") return null;
-        return { stdout };
+        return proved(r);
       } catch {
         return null;
       }
@@ -214,7 +226,9 @@ class Run {
       const r = await ok(argv);
       if (r === null) return null;
       const out = r.stdout.split(/\s+/).filter((x) => x !== "");
-      return out.every((x) => /^[0-9a-f]{12,64}$/.test(x)) ? out : null;
+      // Design note "A result is proved, not presumed" (Codex PR383-r2): the listings ask for full ids (`--no-trunc`), so
+      // only full 64-hex ids are taken; a shorter token would make the removal a Docker prefix lookup outside the label.
+      return out.every((x) => /^[0-9a-f]{64}$/.test(x)) ? out : null;
     };
     // Design note "Each listing stands on its own" (Codex PR380-r2): containers and networks are listed, removed and
     // re-checked separately, so a failed `ps` does not stop the removal of a network `network ls` found (and the other
@@ -273,7 +287,7 @@ class Run {
         for (const argv of this.#cleanupArgv) {
           // Every step is still tried, in order, after a failed one.
           const r = await Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)).catch(() => null);
-          if (r === null || r.timeout || r.code !== 0) confirmed = false;
+          if (proved(r) === null) confirmed = false;
         }
         // A throw in the label check is unconfirmed, and never skips the key copy's removal below (pre-review c1-a-ii r2, low).
         if (!(await this.#confirmGone().catch(() => false))) confirmed = false;

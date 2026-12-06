@@ -722,3 +722,34 @@ test("AT8 (design note \"A call is judged where it is made\", Codex PR383-r1): a
   assert.equal((await l.handle({ op: "cancel", runId: run(3) })).ok, true);
   assert.equal(l.held, 0);
 });
+
+test("AT8 (design note \"A result is proved, not presumed\", Codex PR383-r2): a cleanup result without timeout === false confirms nothing", { timeout: 20_000 }, async () => {
+  const shapes = [{ code: 0, stdout: "" }, { code: 0, stdout: "", timeout: 0 }, { code: 0, stdout: "", timeout: "no" }];
+  // A label listing (the last one made) of each shape.
+  for (const shape of shapes) {
+    const fd = fakeDocker((a) => (a[0] === "network" && a[1] === "ls" ? shape : null));
+    const { l } = launcher(fd);
+    assert.equal((await l.handle(start(1))).ok, true);
+    assert.equal((await l.handle({ op: "cancel", runId: run(1) })).error, "cleanup-failed", `listing ${JSON.stringify(shape)}`);
+    assert.equal(l.held, 1);
+  }
+  // A plan removal of each shape.
+  for (const shape of shapes) {
+    const fd = fakeDocker((a) => (a[0] === "rm" ? shape : null));
+    const { l } = launcher(fd);
+    assert.equal((await l.handle(start(2))).ok, true);
+    assert.equal((await l.handle({ op: "cancel", runId: run(2) })).error, "cleanup-failed", `removal ${JSON.stringify(shape)}`);
+    assert.equal(l.held, 1);
+  }
+});
+
+test("AT8 (design note \"A result is proved, not presumed\", Codex PR383-r2): only full 64-hex ids from a listing are removed", { timeout: 20_000 }, async () => {
+  for (const short of ["abcdef012345", "d".repeat(63)]) {
+    const fd = fakeDocker((a) => (a[0] === "ps" ? { code: 0, stdout: `${short}\n`, timeout: false } : null));
+    const { l } = launcher(fd);
+    assert.equal((await l.handle(start(3))).ok, true);
+    assert.equal((await l.handle({ op: "cancel", runId: run(3) })).error, "cleanup-failed", short);
+    assert.ok(!fd.calls.some((c) => c.includes(short)), `${short}: a short id is never passed to a removal`);
+    assert.equal(l.held, 1);
+  }
+});
