@@ -80,6 +80,8 @@ const MAX_REQUEST = 4096;
 const MAX_TIMER_MS = 2_147_483_647;
 /** The launcher's own backstop on a driver call runs this long past the limit it gives the driver. */
 const CALL_MARGIN_MS = 1_000;
+/** A limit override in whole ms: unset gives the default; anything but a number gives NaN, which the checks refuse. */
+const wholeMs = (v: unknown, d: number): number => (v === undefined ? d : typeof v === "number" ? Math.floor(v) : Number.NaN);
 /** Label checks after a timed-out step, and the wait between them (10 s in all, inside the 60 s rm limit). */
 const SETTLE_CHECKS = 3;
 const SETTLE_MS = 5_000;
@@ -427,13 +429,13 @@ export class Launcher {
     // DEVOS-290 checklist (pre-review PR385-r2, low): a non-finite or non-positive call limit falls back to the default,
     // like the other overrides, instead of failing every call at once. So does one past Node's timer limit, which
     // `setTimeout` would fire after 1 ms (pre-review c1-a-iii, low), counting the margin `call` adds (Codex PR386-r1, low).
-    const c = Math.floor(o.callTimeoutMs ?? CALL_MS);
+    const c = wholeMs(o.callTimeoutMs, CALL_MS);
     this.#callMs = Number.isFinite(c) && c > 0 && c <= MAX_TIMER_MS - CALL_MARGIN_MS ? c : CALL_MS;
     // A non-finite or non-positive idle limit would leave a silent client holding its socket (c1-a-iii).
-    const idle = Math.floor(o.requestIdleMs ?? REQUEST_IDLE_MS);
+    const idle = wholeMs(o.requestIdleMs, REQUEST_IDLE_MS);
     this.#idleMs = Number.isFinite(idle) && idle > 0 && idle <= MAX_TIMER_MS ? idle : REQUEST_IDLE_MS;
     // Pre-review PR383-r2 (low): a non-finite or non-positive override would lose the label check's one budget.
-    const rm = Math.floor(o.rmTimeoutMs ?? RM_MS);
+    const rm = wholeMs(o.rmTimeoutMs, RM_MS);
     // Codex PR386-r1 (low): past Node's timer limit, less the backstop margin, the bound would fire at once. The limits are
     // whole milliseconds (pre-review PR386-r2, nit), so a fraction cannot carry a bound past the timer limit.
     this.rmMs = Number.isFinite(rm) && rm > 0 && rm <= MAX_TIMER_MS - CALL_MARGIN_MS ? rm : RM_MS;
