@@ -431,7 +431,8 @@ test("AT6: close() also ends an upstream a draining attempt keeps writing after 
     },
   });
   assert.ok(!("error" in started), JSON.stringify(started));
-  client = net.connect(started.proxy.address().port, "127.0.0.1", { allowHalfOpen: true });
+  // Half-open, so the proxy's end after the answer does not end our side (which would end the upload and the attempt).
+  client = net.connect({ port: started.proxy.address().port, host: "127.0.0.1", allowHalfOpen: true });
   client.on("error", () => {});
   client.write(`CONNECT listed.example:443 HTTP/1.1\r\nHost: listed.example:443\r\nProxy-Authorization: ${auth(TOKEN)}\r\n\r\n`);
   let got = "";
