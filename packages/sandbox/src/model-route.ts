@@ -471,7 +471,14 @@ class ModelCall {
  * response scans look for are therefore the same value by construction, whatever later happens to the caller's object
  * (a changed property, a getter that answers differently on each read).
  */
-export function modelServer(options: ModelRouteOptions): http.Server {
+/**
+ * The model route's server. Design note "Closed means released" (Codex PR375-r3): `whenIdle()` resolves once no call
+ * holds the in-flight slot, that is once every call's upstream request and client response have closed, so a caller
+ * that closes the route waits for the route's own end, not for a socket flag.
+ */
+export type ModelServer = http.Server & { whenIdle(): Promise<void> };
+
+export function modelServer(options: ModelRouteOptions): ModelServer {
   const o: Readonly<ModelRouteOptions> = Object.freeze({
     runId: String(options.runId),
     token: String(options.token),
@@ -485,6 +492,8 @@ export function modelServer(options: ModelRouteOptions): http.Server {
   // A key the scan cannot match in every echo (or none) is a misconfiguration, refused before anything listens.
   if (!isModelKey(o.modelKey)) throw new Error("modelServer: the model key must be letters, digits, - and _");
   let inflight = 0;
+  let idleWaiters: (() => void)[] = [];
+  const whenIdle = (): Promise<void> => (inflight === 0 ? Promise.resolve() : new Promise<void>((r) => { idleWaiters.push(r); }));
   const c: Ctx = {
     o,
     hosts: new HostLookup(o.lookup ?? systemLookup),
@@ -591,7 +600,12 @@ export function modelServer(options: ModelRouteOptions): http.Server {
       inflight += 1;
       // Each call's release runs once, whoever calls it (its close(), or the catch below if the constructor throws).
       let held = true;
-      const release = (): void => { if (held) { held = false; inflight -= 1; } };
+      const release = (): void => {
+        if (!held) return;
+        held = false;
+        inflight -= 1;
+        if (inflight === 0) { const w = idleWaiters; idleWaiters = []; for (const r of w) r(); }
+      };
       try {
         new ModelCall(c, release, req, res, apiPath + query, declared === undefined ? null : Number(declared));
       } catch (e) {
@@ -649,5 +663,5 @@ export function modelServer(options: ModelRouteOptions): http.Server {
     if (st !== undefined && st.open > 0) st.refuse = refuse;
     else refuse();
   });
-  return server;
+  return Object.assign(server, { whenIdle });
 }
