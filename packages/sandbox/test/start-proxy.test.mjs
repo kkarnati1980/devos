@@ -74,12 +74,34 @@ test("AT6: the entry point pins the container's key file and ports", { timeout: 
   assert.match(src, /^import \{ KEY_FILE, startProxy \} from "\.\/start-proxy\.js";$/m);
   assert.equal((src.match(/^import /gm) ?? []).length, 2, "proxy-main.ts imports only those two");
   assert.doesNotMatch(src, /\b(const|let|var)\s+(KEY_FILE|MODEL_PORT|PROXY_PORT)\b/, "no local stand-in for the constants");
+  // Pre-review (low): every mention of startProxy is counted, so a second call in any spelling (`startProxy (`, nested
+  // braces, an alias) fails here even where the call pattern below would not match it: one import, one call.
+  const code = src.replace(/^\s*\/\/.*$/gm, "");
+  assert.equal((code.match(/startProxy/g) ?? []).length, 2, "outside comments, startProxy appears only in its import and one call");
   const calls = src.match(/startProxy\(\{[^}]*\}\)/g) ?? [];
   assert.equal(calls.length, 1, "proxy-main.ts makes exactly one startProxy call");
   // Codex PR374-r2: the call is pinned exactly (whitespace aside), so `MODEL_PORT + 1` or `KEY_FILE + ".wrong"` fails.
   assert.equal(calls[0].replace(/\s+/g, " "), "startProxy({ env: process.env, keyFile: KEY_FILE, proxyPort: PROXY_PORT, modelPort: MODEL_PORT })");
   assert.doesNotMatch(calls[0], /lookup|dial|modelRequest|host:/, "no test-only option in the container's call");
   assert.match(src, /process\.exit\(1\)/, "a start failure exits 1");
+});
+
+test("AT6: with no host given, startProxy listens on 0.0.0.0, the container's network", { timeout: 20_000 }, async () => {
+  // Pre-review (low): the entry point passes no host, so the default is what the image binds. A loopback default would
+  // leave the sandbox unable to reach either listener, so the default itself is checked.
+  const k = keyDir();
+  const modelPort = await freePort();
+  let proxyPort = await freePort();
+  while (proxyPort === modelPort) proxyPort = await freePort();
+  const started = await startProxy({ env: env(), keyFile: k.file, proxyPort, modelPort, log: () => {}, report: () => {} });
+  try {
+    assert.ok(!("error" in started), JSON.stringify(started));
+    assert.equal(started.model.address().address, "0.0.0.0");
+    assert.equal(started.proxy.address().address, "0.0.0.0");
+  } finally {
+    if (!("error" in started)) await started.close();
+    rmSync(k.dir, { recursive: true, force: true });
+  }
 });
 
 test("AT6: startProxy reads the key from its file, serves the model route on its port and the CONNECT listener on its own", { timeout: 20_000 }, async () => {
