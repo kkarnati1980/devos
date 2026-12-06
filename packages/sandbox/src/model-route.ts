@@ -237,7 +237,7 @@ class ModelCall {
     this.delivered = this.progress();
     const check = (): void => {
       const now = this.progress();
-      if (now === this.delivered) { this.deliveryTimer = null; onStall(); return; }
+      if (!Number.isFinite(now) || now === this.delivered) { this.deliveryTimer = null; onStall(); return; }
       this.delivered = now;
       this.deliveryTimer = setTimeout(check, this.c.idleMs);
     };

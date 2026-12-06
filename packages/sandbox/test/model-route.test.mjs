@@ -314,55 +314,66 @@ test("AT7 (Codex PR366-r2 M2): a client that stops reading keeps the slot until 
   }
 });
 
-test("AT7 (design note \"Every wait on the client is idle-timed\"): a client that stops reading while the upstream finishes and closes is cut at the idle limit", async () => {
+test("AT7 (design note \"Every wait on the client is idle-timed\"): a client that stops reading while the upstream finishes and closes is cut at the idle limit", { timeout: 20_000 }, async () => {
   // The upstream sends 32 MiB, then (once the response is paused for the stalled client) its last chunk and its close.
   // A paused response never emits `end`, so only the client's idle timer, armed while paused, can free the slot.
-  const big = Buffer.alloc(32 * 2 ** 20, 0x61);
-  let opens = 0;
-  const upstream = () => {
-    const first = opens++ === 0;
-    let answered = false;
-    const d = new Duplex({
-      allowHalfOpen: false,
-      read() {},
-      write(_c, _e, cb) {
-        cb();
-        if (answered) return;
-        answered = true;
-        setImmediate(() => {
-          if (!first) { d.push(Buffer.from("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")); d.push(null); return; }
-          d.push(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n${big.length.toString(16)}\r\n`), big, Buffer.from("\r\n")]));
-          setTimeout(() => { d.push(Buffer.from(`400\r\n${"b".repeat(1024)}\r\n0\r\n\r\n`)); d.push(null); }, 100);
-        });
-      },
-    });
-    for (const m of ["setTimeout", "setNoDelay", "setKeepAlive", "ref", "unref"]) d[m] = () => d;
-    d.connecting = false;
-    return d;
-  };
-  const p = proxy({ idleTimeoutMs: 300, modelRequest: (path, headers) => http.request({ method: "POST", path, headers, createConnection: upstream }) });
-  const srv = modelServer(p.opts);
-  const port = await listen(srv);
-  const sock = net.connect(port, "127.0.0.1");
-  try {
-    await once(sock, "connect");
-    sock.pause(); // never reads its response
-    sock.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}`);
-    while (opens === 0) await new Promise((r) => setTimeout(r, 10));
-    const start = Date.now();
-    let next;
-    for (;;) {
-      next = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
-      if (next.status !== 429 || Date.now() - start > 4000) break;
-      await next.text();
-      await new Promise((r) => setTimeout(r, 100));
+  // Both with and without a client that keeps sending while it reads nothing (design note "Delivery is timed by delivery").
+  for (const drip of [false, true]) {
+    const big = Buffer.alloc(32 * 2 ** 20, 0x61);
+    let opens = 0;
+    const upstream = () => {
+      const first = opens++ === 0;
+      let answered = false;
+      const d = new Duplex({
+        allowHalfOpen: false,
+        read() {},
+        write(_c, _e, cb) {
+          cb();
+          if (answered) return;
+          answered = true;
+          setImmediate(() => {
+            if (!first) { d.push(Buffer.from("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")); d.push(null); return; }
+            d.push(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n${big.length.toString(16)}\r\n`), big, Buffer.from("\r\n")]));
+            setTimeout(() => { d.push(Buffer.from(`400\r\n${"b".repeat(1024)}\r\n0\r\n\r\n`)); d.push(null); }, 100);
+          });
+        },
+      });
+      for (const m of ["setTimeout", "setNoDelay", "setKeepAlive", "ref", "unref"]) d[m] = () => d;
+      d.connecting = false;
+      return d;
+    };
+    const p = proxy({ idleTimeoutMs: 300, modelRequest: (path, headers) => http.request({ method: "POST", path, headers, createConnection: upstream }) });
+    const srv = modelServer(p.opts);
+    const port = await listen(srv);
+    const sock = net.connect(port, "127.0.0.1");
+    sock.on("error", () => {});
+    let dripTimer = null;
+    try {
+      await once(sock, "connect");
+      sock.pause(); // never reads its response
+      sock.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}`);
+      if (drip) {
+        // Codex PR369-r2 / pre-review low: inbound bytes (a pipelined body, a byte every 100 ms) must not keep the wait open.
+        sock.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 1000000\r\n\r\n`);
+        dripTimer = setInterval(() => { if (!sock.destroyed) sock.write("x"); }, 100);
+      }
+      while (opens === 0) await new Promise((r) => setTimeout(r, 10));
+      const start = Date.now();
+      let next;
+      for (;;) {
+        next = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+        if (next.status !== 429 || Date.now() - start > 4000) break;
+        await next.text();
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(next.status, 200, "the stalled client was cut and the slot freed (it was held for the rest of the run before)");
+      assert.equal(await next.text(), "{}");
+      assert.ok(p.logs.some((l) => l.reason === "busy"), "the slot was held while the client was stalled");
+    } finally {
+      if (dripTimer !== null) clearInterval(dripTimer);
+      sock.destroy();
+      srv.close();
     }
-    assert.equal(next.status, 200, "the stalled client was cut and the slot freed (it was held for the rest of the run before)");
-    assert.equal(await next.text(), "{}");
-    assert.ok(p.logs.some((l) => l.reason === "busy"), "the slot was held while the client was stalled");
-  } finally {
-    sock.destroy();
-    srv.close();
   }
 });
 
