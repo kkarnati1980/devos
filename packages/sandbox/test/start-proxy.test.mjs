@@ -27,6 +27,20 @@ function keyDir(content = `${FILE_KEY}\n`) {
   return { dir, file };
 }
 
+/**
+ * Codex PR378-r2 (design note "A test's child is the test's to end"): a case's teardown never depends on the code under
+ * test. It gives `close()` a bounded second, then closes both listeners (and their connections) itself, so a regression
+ * that leaves a listener bound fails its case without keeping the worker alive.
+ */
+async function teardown(started) {
+  if (started === null || started === undefined || "error" in started) return;
+  await Promise.race([started.close().catch(() => undefined), new Promise((r) => setTimeout(r, 1_000))]);
+  for (const s of [started.proxy, started.model]) {
+    s.closeAllConnections();
+    if (s.listening) s.close();
+  }
+}
+
 async function freePort() {
   const s = net.createServer();
   s.listen(0, "127.0.0.1");
@@ -102,7 +116,7 @@ test("AT6: with no host given, startProxy listens on 0.0.0.0, the container's ne
   while (proxyPort === modelPort) proxyPort = await freePort();
   const started = await startProxy({ env: env(), keyFile: k.file, proxyPort, modelPort, log: () => {}, report: () => {} });
   t.after(async () => {
-    if (!("error" in started)) await started.close();
+    await teardown(started);
     rmSync(k.dir, { recursive: true, force: true });
   });
   assert.ok(!("error" in started), JSON.stringify(started));
@@ -120,7 +134,7 @@ test("AT6: startProxy reads the key from its file, serves the model route on its
   // fake server keeps the worker alive. A server closed here also ends its open connections.
   let started = null;
   t.after(async () => {
-    if (started !== null && !("error" in started)) await started.close();
+    await teardown(started);
     fake.server.closeAllConnections();
     fake.server.close();
     echo.close();
@@ -294,7 +308,7 @@ test("AT6: an accept failure after start reports one line and the route keeps se
   const reports = [];
   let started = null;
   t.after(async () => {
-    if (started !== null && !("error" in started)) await started.close();
+    await teardown(started);
     fake.server.closeAllConnections();
     fake.server.close();
     rmSync(k.dir, { recursive: true, force: true });
@@ -336,7 +350,7 @@ test("AT6: close() ends open connections instead of waiting for their clients", 
   t.after(async () => {
     if (timer !== null) clearInterval(timer);
     for (const c of clients) c.destroy();
-    if (started !== null && !("error" in started)) await Promise.race([started.close(), new Promise((r) => setTimeout(r, 1_000))]);
+    await teardown(started);
     fake.server.closeAllConnections();
     fake.server.close();
     echo.close();
@@ -414,7 +428,7 @@ test("AT6: close() also ends an upstream a draining attempt keeps writing after 
   t.after(async () => {
     client?.destroy();
     fake?.destroy();
-    if (started !== null && !("error" in started)) await Promise.race([started.close(), new Promise((r) => setTimeout(r, 1_000))]);
+    await teardown(started);
     rmSync(k.dir, { recursive: true, force: true });
   });
   started = await startProxy({
@@ -468,7 +482,7 @@ test("AT6: by the time close() resolves, a forwarded model call's upstream reque
   let upClosed = 0;
   let started = null;
   t.after(async () => {
-    if (started !== null && !("error" in started)) await Promise.race([started.close(), new Promise((r) => setTimeout(r, 1_000))]);
+    await teardown(started);
     hang.closeAllConnections();
     hang.close();
     rmSync(k.dir, { recursive: true, force: true });
