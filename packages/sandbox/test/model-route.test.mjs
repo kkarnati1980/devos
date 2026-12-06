@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import { once } from "node:events";
+import { Duplex } from "node:stream";
 import { fork } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { modelServer, resolveModelHost, modelBodyRefusal } from "../dist/index.js";
@@ -265,6 +266,101 @@ test("AT6/AT7 (design note \"One owner per model call\", PR360-r3): a client tha
   } finally {
     srv.close();
     fake.server.close();
+  }
+});
+
+test("AT6/AT7 (Codex PR366-r2 M1): a stalled lookup is shared, so abandoned calls add no lookups and are not kept", async () => {
+  const fake = await fakeModel();
+  let lookups = 0;
+  let answer;
+  let opened = 0;
+  const p = proxy({
+    lookup: () => { lookups += 1; return new Promise((r) => { answer = () => r([PUBLIC]); }); },
+    modelRequest: (path, headers) => { opened += 1; return toFake(fake.port)(path, headers); },
+  });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  try {
+    // Five clients each send a body and leave while the resolver is stalled: each frees the slot for the next.
+    for (let i = 0; i < 5; i++) {
+      const rq = http.request({ host: "127.0.0.1", port, method: "POST", path: `/anthropic/${TOKEN}/v1/messages` });
+      const status = new Promise((resolve) => { rq.on("response", (r) => { r.resume(); resolve(r.statusCode); }); rq.on("error", () => resolve("left")); });
+      rq.end("{}");
+      while (lookups === 0) await new Promise((r) => setTimeout(r, 10));
+      await new Promise((r) => setTimeout(r, 50));
+      rq.destroy();
+      assert.equal(await status, "left", `call ${i} was not refused (no 429): the slot was free`);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(lookups, 1, "the abandoned calls share the one pending lookup and start no more");
+    // A live call waits on the same lookup and is served when it answers; nothing was opened for the abandoned ones.
+    const live = fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(lookups, 1);
+    answer();
+    const r = await live;
+    assert.equal(r.status, 200);
+    await r.text();
+    assert.equal(opened, 1, "only the live call opened an upstream request");
+    assert.equal(fake.seen.length, 1);
+    assert.deepEqual(p.logs.map((l) => `${l.decision} ${l.reason}`), [...Array(5).fill("deny client-closed"), "allow model-route"]);
+  } finally {
+    srv.close();
+    fake.server.close();
+  }
+});
+
+test("AT7 (Codex PR366-r2 M2): a client that stops reading keeps the slot until it is cut at the idle limit", async () => {
+  // The upstream's whole 32 MiB answer arrives in one piece, so the upstream ends while most of it is still queued
+  // behind the stalled client: only the response's close may free the slot.
+  const big = Buffer.alloc(32 * 2 ** 20, 0x61);
+  let opens = 0;
+  const upstream = () => {
+    const payload = opens++ === 0 ? big : Buffer.from("{}");
+    let answered = false;
+    const d = new Duplex({
+      read() {},
+      write(_c, _e, cb) {
+        cb();
+        if (!answered) { answered = true; setImmediate(() => { d.push(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\ncontent-length: ${payload.length}\r\nconnection: close\r\n\r\n`), payload])); d.push(null); }); }
+      },
+    });
+    for (const m of ["setTimeout", "setNoDelay", "setKeepAlive", "ref", "unref"]) d[m] = () => d;
+    d.connecting = false;
+    return d;
+  };
+  const p = proxy({ idleTimeoutMs: 400, modelRequest: (path, headers) => http.request({ method: "POST", path, headers, createConnection: upstream }) });
+  const srv = modelServer(p.opts);
+  const port = await listen(srv);
+  const sock = net.connect(port, "127.0.0.1");
+  try {
+    await once(sock, "connect");
+    sock.pause(); // never reads its response
+    sock.write(`POST /anthropic/${TOKEN}/v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}`);
+    while (opens === 0) await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 150));
+    const busy = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(busy.status, 429, "the slot is held while the stalled client's response is undelivered");
+    await busy.text();
+    // The response stays queued behind the stalled client until its idle timer (re-armed when the upstream ended) cuts
+    // it; only then is the slot free again. The timer restarts on any progress, so allow a few idle periods.
+    const start = Date.now();
+    let next;
+    for (;;) {
+      next = await fetch(`http://127.0.0.1:${port}/anthropic/${TOKEN}/v1/messages`, { method: "POST", body: "{}" });
+      if (next.status !== 429 || Date.now() - start > 5000) break;
+      await next.text();
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(next.status, 200, "the stalled client was cut at the idle limit and the slot freed");
+    assert.equal(await next.text(), "{}");
+    const lines = p.logs.map((l) => `${l.decision} ${l.reason}`);
+    assert.equal(lines[0], "allow model-route");
+    assert.equal(lines.at(-1), "allow model-route");
+    assert.ok(lines.slice(1, -1).every((l) => l === "deny busy") && lines.length >= 3, JSON.stringify(lines));
+  } finally {
+    sock.destroy();
+    srv.close();
   }
 });
 

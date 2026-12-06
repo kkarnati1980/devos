@@ -79,6 +79,38 @@ export async function resolveModelHost(lookupAll: (host: string) => Promise<stri
   return addrs[0] as string;
 }
 
+type Answer = { address: string } | { reason: string };
+const LOOKUP_REASONS = new Set(["internal-address", "no-address", "lookup-failed"]);
+/**
+ * Design note "The slot is held until everything the call started has ended" (Codex PR366-r2, M1): a system lookup
+ * cannot be cancelled, so the proxy owns the model host's lookup, not a call. At most one is in flight per proxy; calls
+ * wait on it through a waiter they remove when they close, so an abandoned call is not kept alive by a stalled
+ * resolver, and a stall never adds lookups (which share the thread pool with the CONNECT listener's).
+ */
+class HostLookup {
+  private readonly waiters = new Set<(a: Answer) => void>();
+  private pending = false;
+  constructor(private readonly lookupAll: (host: string) => Promise<string[]>) {}
+  /** Adds a waiter (starting the lookup if none is in flight); returns the function that removes it. */
+  wait(w: (a: Answer) => void): () => void {
+    this.waiters.add(w);
+    if (!this.pending) {
+      this.pending = true;
+      resolveModelHost(this.lookupAll).then(
+        (address) => this.settle({ address }),
+        (e: unknown) => this.settle({ reason: e instanceof Error && LOOKUP_REASONS.has(e.message) ? e.message : "upstream-failed" }),
+      );
+    }
+    return () => { this.waiters.delete(w); };
+  }
+  private settle(a: Answer): void {
+    this.pending = false;
+    const ws = [...this.waiters];
+    this.waiters.clear();
+    for (const w of ws) { try { w(a); } catch { /* each waiter guards itself; one cannot stop the others */ } }
+  }
+}
+
 /** The default upstream: https to the checked address, with SNI and certificate checks for api.anthropic.com. */
 const defaultModelRequest: ModelRequestOpener = (path, headers, address) =>
   https.request({ host: address, port: 443, method: "POST", path, headers: { ...headers, host: MODEL_HOST }, servername: MODEL_HOST, agent: false });
@@ -182,7 +214,7 @@ function responseHeaders(h: http.IncomingHttpHeaders): Record<string, string | s
   return out;
 }
 
-type Ctx = { o: ModelRouteOptions; lookup: (host: string) => Promise<string[]>; open: ModelRequestOpener; connectMs: number; idleMs: number };
+type Ctx = { o: ModelRouteOptions; hosts: HostLookup; open: ModelRequestOpener; connectMs: number; idleMs: number };
 
 /**
  * Design note "One owner per model call" (DEVOS-289 b2, after PR360-r3): one model request is one `ModelCall`. It owns
@@ -190,10 +222,20 @@ type Ctx = { o: ModelRouteOptions; lookup: (host: string) => Promise<string[]>; 
  * received, before it can emit, also when the call has already ended and it is destroyed at once) and the listeners it
  * adds to the upstream socket. Its one `close()` releases all of them; no other code touches them. Its one decision
  * line is written by `decide`.
+ *
+ * Design note "The slot is held until everything the call started has ended" (Codex PR366-r2): `close()` ends the
+ * call's interest, but the in-flight slot is freed only when the work it started has ended too: the upstream request
+ * (its `close`) and the client response (its `close`, after the last byte is flushed or the socket is gone). The lookup
+ * is the proxy's (`HostLookup`), so a call is never held by it. While the response is still being delivered after the
+ * upstream ended, the client is idle-timed again, so a client that stops reading is cut at the idle limit.
  */
 class ModelCall {
   private closed = false;
   private decided = false;
+  /** The upstream request is open (opened and not yet `close`d), or the client response is (not yet `close`d). */
+  private upOpen = false;
+  private resOpen = true;
+  private unwait: () => void = () => {};
   private buf: Buffer;
   /** The checked body, held by the call (never by a callback) so `close()` drops it even while a lookup is pending. */
   private body: Buffer = Buffer.alloc(0);
@@ -210,7 +252,7 @@ class ModelCall {
   constructor(private readonly c: Ctx, private readonly release: () => void, private readonly req: http.IncomingMessage, private readonly res: http.ServerResponse, private readonly apiPath: string, declared: number | null) {
     // A declared length sizes the first buffer up to 1 MiB only, so a length that is never sent holds little.
     this.buf = Buffer.allocUnsafe(Math.min(declared ?? BODY_START, 2 ** 20) || BODY_START);
-    res.on("close", () => this.close());
+    res.on("close", () => { this.resOpen = false; this.close(); this.releaseIfDone(); });
     res.setTimeout(c.idleMs, this.onClientIdle); // the sandbox's side is idle-timed while its body arrives
     req.on("data", (chunk: Buffer) => this.guard(() => this.data(chunk)));
     req.on("error", () => this.fail(400, "client-failed"));
@@ -227,13 +269,19 @@ class ModelCall {
     this.c.o.log({ runId: this.c.o.runId, host: MODEL_HOST, port: 443, decision, reason });
   }
 
-  /** The one release: slot, timers, listeners on the upstream socket, buffers, the upstream request and response. */
+  /** The slot is freed once, when the call is closed and its upstream request and client response have both ended. */
+  private releaseIfDone(): void {
+    if (this.closed && !this.upOpen && !this.resOpen) this.release();
+  }
+
+  /** The one release: the lookup waiter, timers, listeners on the upstream socket, buffers, the upstream request and response. */
   private close(): void {
     if (this.closed) return;
     this.closed = true;
     // Codex PR366-r1 (low): every call writes one line; a client that leaves before any decision is `client-closed`.
     this.decide("deny", "client-closed");
-    this.release();
+    this.unwait();
+    this.unwait = () => {};
     if (this.connectTimer !== null) clearTimeout(this.connectTimer);
     this.connectTimer = null;
     this.res.setTimeout(0);
@@ -245,6 +293,7 @@ class ModelCall {
     this.headers = {};
     this.resp?.destroy();
     this.up?.destroy();
+    this.releaseIfDone();
   }
 
   /** Refuse (before the response head) or cut (after it), log once, and close. */
@@ -299,17 +348,14 @@ class ModelCall {
     // from the monotonic clock; the timer only makes sure a check runs. No retry.
     this.deadline = performance.now() + this.c.connectMs;
     this.connectTimer = setTimeout(() => this.fail(504, "connect-timeout"), this.c.connectMs);
-    // Codex PR366-r1 (medium): the pending lookup's callbacks hold only the call, never the body; `close()` drops the
-    // body and headers, so an abandoned call whose lookup stalls keeps nothing large alive after its slot is freed.
+    // Codex PR366-r1 (medium): the body and headers are held by the call, never by a callback; `close()` drops them.
+    // Codex PR366-r2 (M1): the lookup is the proxy's; `close()` removes this call's waiter, so nothing keeps it.
     this.body = body;
     this.headers = headers;
-    resolveModelHost(this.c.lookup).then(
-      (address) => this.guard(() => this.upstream(address)),
-      (e: unknown) => {
-        const reason = e instanceof Error && ["internal-address", "no-address", "lookup-failed"].includes(e.message) ? e.message : "upstream-failed";
-        this.fail(502, reason);
-      },
-    );
+    this.unwait = this.c.hosts.wait((a) => {
+      this.unwait = () => {};
+      if ("address" in a) this.guard(() => this.upstream(a.address)); else this.fail(502, a.reason);
+    });
   }
 
   /**
@@ -322,6 +368,8 @@ class ModelCall {
     const body = this.body;
     this.body = Buffer.alloc(0);
     const r = this.c.open(this.apiPath, this.headers, address);
+    this.upOpen = true;
+    r.on("close", () => { this.upOpen = false; this.releaseIfDone(); });
     r.on("error", () => this.fail(502, "upstream-failed"));
     r.on("socket", (s: net.Socket) => this.guard(() => this.socket(s)));
     r.on("response", (resp: http.IncomingMessage) => this.guard(() => this.response(resp)));
@@ -352,7 +400,14 @@ class ModelCall {
     this.res.writeHead(resp.statusCode ?? 502, responseHeaders(resp.headers));
     this.decide("allow", "model-route");
     resp.on("data", (d: Buffer) => { if (!this.closed && !this.res.write(d)) { resp.pause(); this.res.once("drain", () => resp.resume()); } });
-    resp.on("end", () => { if (!this.closed) { this.res.end(); this.close(); } });
+    resp.on("end", () => {
+      if (this.closed) return;
+      // Codex PR366-r2 (M2): the upstream is done and released, but the slot waits for the response's `close`; the last
+      // bytes may still be queued behind a client that stopped reading, so the client is idle-timed again until then.
+      this.close();
+      this.res.setTimeout(this.c.idleMs, () => this.res.destroy());
+      this.res.end();
+    });
   }
 }
 
@@ -361,7 +416,7 @@ export function modelServer(o: ModelRouteOptions): http.Server {
   let inflight = 0;
   const c: Ctx = {
     o,
-    lookup: o.lookup ?? systemLookup,
+    hosts: new HostLookup(o.lookup ?? systemLookup),
     open: o.modelRequest ?? defaultModelRequest,
     connectMs: o.connectTimeoutMs ?? MODEL_CONNECT_MS,
     idleMs: o.idleTimeoutMs ?? MODEL_IDLE_MS,
