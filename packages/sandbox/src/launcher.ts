@@ -78,6 +78,8 @@ const REQUEST_IDLE_MS = 5_000;
 const MAX_REQUEST = 4096;
 /** Node's largest timer delay; a longer one fires at once. */
 const MAX_TIMER_MS = 2_147_483_647;
+/** The launcher's own backstop on a driver call runs this long past the limit it gives the driver. */
+const CALL_MARGIN_MS = 1_000;
 /** Label checks after a timed-out step, and the wait between them (10 s in all, inside the 60 s rm limit). */
 const SETTLE_CHECKS = 3;
 const SETTLE_MS = 5_000;
@@ -268,7 +270,7 @@ class Run {
         // Design note "A result is proved, not presumed" (pre-review PR383-r3, low): the launcher bounds the call itself,
         // 1 s past the limit it gives the driver, so a driver that never settles is unconfirmed, not a run stuck cleaning.
         const lim = Math.min(this.l.rmMs, Math.ceil(ms));
-        const r: unknown = await this.l.bounded(Promise.resolve().then(() => this.l.docker(argv, lim)), lim + 1_000);
+        const r: unknown = await this.l.bounded(Promise.resolve().then(() => this.l.docker(argv, lim)), lim + CALL_MARGIN_MS);
         if (left() <= 0) return null;
         return proved(r);
       } catch {
@@ -341,7 +343,7 @@ class Run {
       if (started) {
         for (const argv of this.#cleanupArgv) {
           // Every step is still tried, in order, after a failed one.
-          const r = await this.l.bounded(Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)), this.l.rmMs + 1_000).catch(() => null);
+          const r = await this.l.bounded(Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)), this.l.rmMs + CALL_MARGIN_MS).catch(() => null);
           if (proved(r) === null) confirmed = false;
         }
       }
@@ -422,15 +424,16 @@ export class Launcher {
     this.log = o.log;
     // DEVOS-290 checklist (pre-review PR385-r2, low): a non-finite or non-positive call limit falls back to the default,
     // like the other overrides, instead of failing every call at once. So does one past Node's timer limit, which
-    // `setTimeout` would fire after 1 ms (pre-review c1-a-iii, low).
+    // `setTimeout` would fire after 1 ms (pre-review c1-a-iii, low), counting the margin `call` adds (Codex PR386-r1, low).
     const c = o.callTimeoutMs ?? CALL_MS;
-    this.#callMs = Number.isFinite(c) && c > 0 && c <= MAX_TIMER_MS ? c : CALL_MS;
+    this.#callMs = Number.isFinite(c) && c > 0 && c <= MAX_TIMER_MS - CALL_MARGIN_MS ? c : CALL_MS;
     // A non-finite or non-positive idle limit would leave a silent client holding its socket (c1-a-iii).
     const idle = o.requestIdleMs ?? REQUEST_IDLE_MS;
     this.#idleMs = Number.isFinite(idle) && idle > 0 && idle <= MAX_TIMER_MS ? idle : REQUEST_IDLE_MS;
     // Pre-review PR383-r2 (low): a non-finite or non-positive override would lose the label check's one budget.
     const rm = o.rmTimeoutMs ?? RM_MS;
-    this.rmMs = Number.isFinite(rm) && rm > 0 ? rm : RM_MS;
+    // Codex PR386-r1 (low): past Node's timer limit, less the backstop margin, the bound would fire at once.
+    this.rmMs = Number.isFinite(rm) && rm > 0 && rm <= MAX_TIMER_MS - CALL_MARGIN_MS ? rm : RM_MS;
     this.clock = o.clock ?? realClock;
     // Codex PR382-r1 (low): a non-finite override (NaN, Infinity) would turn pruning off, so only a finite integer ≥ 1 is taken.
     const m = o.maxEnded ?? MAX_ENDED;
@@ -464,7 +467,7 @@ export class Launcher {
     // "No Docker work outlives cleanup"), so a call cut at the backstop is still known to be pending.
     const raw = Promise.resolve().then(() => this.docker(argv, timeoutMs));
     track?.(raw);
-    return this.bounded(raw, timeoutMs + 1_000, true)
+    return this.bounded(raw, timeoutMs + CALL_MARGIN_MS, true)
       .then((r: unknown): DockerResult => {
         if (r === "timeout") return { code: null, stdout: "", timeout: true };
         const j = judge(r);

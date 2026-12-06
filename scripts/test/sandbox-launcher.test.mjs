@@ -722,7 +722,7 @@ test("AT8 (pre-review c1-a-ii r2, low; pre-review PR383-r2): a label check that 
 });
 
 test("AT8 (pre-review PR383-r2, low): a non-finite or non-positive rmTimeoutMs falls back to the default, so the one budget holds", { timeout: 20_000 }, async () => {
-  for (const rmTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1]) {
+  for (const rmTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 3e9, 2_147_483_647]) {
     const fd = fakeDocker();
     const { l } = launcher(fd, { rmTimeoutMs });
     assert.equal(l.rmMs, 60_000, String(rmTimeoutMs));
@@ -730,11 +730,13 @@ test("AT8 (pre-review PR383-r2, low): a non-finite or non-positive rmTimeoutMs f
 });
 
 test("AT8 (DEVOS-290 checklist, pre-review PR385-r2): a non-finite, non-positive or over-long callTimeoutMs falls back to the default", { timeout: 20_000 }, async () => {
-  for (const callTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 3e9]) {
+  for (const callTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 3e9, 2_147_483_647]) {
     const { l } = launcher(fakeDocker(), { callTimeoutMs });
     assert.equal(l.callMs, 30_000, String(callTimeoutMs));
   }
   assert.equal(launcher(fakeDocker(), { callTimeoutMs: 250 }).l.callMs, 250);
+  // Codex PR386-r1 (low): the largest kept limit leaves room for the backstop margin.
+  assert.equal(launcher(fakeDocker(), { callTimeoutMs: 2_147_482_647 }).l.callMs, 2_147_482_647);
 });
 
 test("AT8 (design note \"A call is judged where it is made\", Codex PR383-r1): a malformed listing fails only itself, so the other kind is still removed", { timeout: 20_000 }, async () => {
@@ -1016,6 +1018,11 @@ test("AT8 (c1-a-iii): over the socket, bad JSON, an oversized line and a byte-co
   const line = (n) => `{"op":"list"}${" ".repeat(n - 13)}\n`;
   assert.equal(await ask(line(4096)), '{"ok":true,"runs":[]}\n');
   assert.equal(await ask(line(4097)), '{"ok":false,"error":"bad_request"}\n');
+  // Codex PR386-r1 (medium): a whole, in-limit JSON request that the schema refuses gets the same fixed answer over the
+  // socket, and runs nothing (the same refusals as the handle() case above).
+  for (const bad of [null, {}, { op: "start" }, { ...start(0), image: "x" }, { ...start(0), runId: "nope" }, { ...start(0), worktree: "../x" }, { op: "rm" }]) {
+    assert.equal(await ask(`${JSON.stringify(bad)}\n`), '{"ok":false,"error":"bad_request"}\n', JSON.stringify(bad));
+  }
   assert.equal(fd.calls.length, 0);
 });
 
