@@ -9,6 +9,7 @@ import { timingSafeEqual } from "node:crypto";
 import dns from "node:dns";
 import http from "node:http";
 import net from "node:net";
+import { performance } from "node:perf_hooks";
 import { CLIENT_HELLO_MAX_RECORD, clientHelloName } from "./client-hello.js";
 import { canonicalHost, egressDecision } from "./egress.js";
 import { HOST } from "./schema.js";
@@ -148,6 +149,8 @@ class Attempt {
   private upstream: net.Socket | null = null;
   private decided = false;
   private connectTimer: NodeJS.Timeout | null = null;
+  /** Design note "A deadline is checked, not only timed": the monotonic end of the lookup-and-connect budget. */
+  private deadline = Infinity;
   private refuseTimer: NodeJS.Timeout | null = null;
   private drainTimer: NodeJS.Timeout | null = null;
   private stallTimer: NodeJS.Timeout | null = null;
@@ -237,13 +240,20 @@ class Attempt {
    */
   private start(): void {
     this.state = "resolving";
-    // Codex PR364-r2: one deadline for the lookup and the dial together, armed once here and never recomputed from the
-    // wall clock, so a late lookup answer cannot start a dial past it (the timer has already ended the attempt).
+    // Codex PR364-r2/r3, design note "A deadline is checked, not only timed": one deadline for the lookup and the dial
+    // together, taken once here from the monotonic clock. Every step that would start work checks it (`overdue()`), so
+    // the order in which a ready answer and an overdue timer run cannot matter; the timer only makes sure a check runs.
+    this.deadline = performance.now() + this.o.connectMs;
     this.connectTimer = setTimeout(() => this.on({ t: "connect-timeout" }), this.o.connectMs);
     this.o.lookup(this.name).then(
       (addresses) => this.on({ t: "lookup-ok", addresses }),
       () => this.on({ t: "lookup-failed" }),
     ).catch(() => this.internal());
+  }
+
+  /** Whether the lookup-and-connect deadline has passed (checked before each step that would start work). */
+  private overdue(): boolean {
+    return performance.now() >= this.deadline;
   }
 
   /** An unexpected throw closes this attempt only, never the process. */
@@ -280,6 +290,8 @@ class Attempt {
     switch (e.t) {
       case "lookup-ok": {
         if (s !== "resolving") return;
+        // A ready answer can run before an overdue timer (a delayed event loop): past the deadline it dials nothing.
+        if (this.overdue()) { this.refuse(502, "Bad Gateway", "lookup-timeout"); return; }
         const d = egressDecision(this.host, this.port, this.o.hosts, e.addresses);
         if (!d.allow) { this.refuse(403, "Forbidden", d.reason); return; }
         this.state = "dialling";
@@ -311,6 +323,8 @@ class Attempt {
         return;
       case "up-connect": {
         if (s !== "dialling") return;
+        // Likewise a connect that is reported after the deadline sends no 200.
+        if (this.overdue()) { this.refuse(502, "Bad Gateway", "connect-timeout"); return; }
         if (this.connectTimer !== null) clearTimeout(this.connectTimer);
         this.connectTimer = null;
         this.state = "awaiting-hello";

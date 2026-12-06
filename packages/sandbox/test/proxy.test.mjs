@@ -865,3 +865,38 @@ test("AT7 (Codex PR364-r2): the lookup and the dial share one deadline, and a la
     s2.close();
   }
 });
+
+test("AT7 (design note \"A deadline is checked, not only timed\", Codex PR364-r3): a ready answer that runs before an overdue timer starts nothing", async () => {
+  const busy = (ms) => { const t = performance.now(); while (performance.now() - t < ms); };
+  // The lookup blocks the event loop past the 100 ms deadline, then answers at once: its answer runs before the overdue timer.
+  const p1 = proxy({ connectTimeoutMs: 100, idleTimeoutMs: 1000 });
+  let dials1 = 0;
+  p1.opts.lookup = () => { busy(150); return Promise.resolve([PUBLIC]); };
+  p1.opts.dial = () => { dials1 += 1; return new net.Socket(); };
+  const s1 = connectServer(p1.opts);
+  const port1 = await listen(s1);
+  // The dial blocks past the deadline and reports `connect` on the next tick, before the overdue timer.
+  const p2 = proxy({ connectTimeoutMs: 100, idleTimeoutMs: 1000 });
+  p2.opts.dial = () => {
+    const sock = new net.Socket();
+    busy(150);
+    process.nextTick(() => sock.emit("connect"));
+    return sock;
+  };
+  const s2 = connectServer(p2.opts);
+  const port2 = await listen(s2);
+  try {
+    const r1 = await connect(port1, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(r1.status, 502);
+    assert.equal(dials1, 0, "an answer past the deadline starts no dial");
+    assert.deepEqual(p1.logs.map((l) => `${l.decision} ${l.reason}`), ["deny lookup-timeout"]);
+    r1.socket.destroy();
+    const r2 = await connect(port2, "listed.example:443", { "Proxy-Authorization": auth(TOKEN) });
+    assert.equal(r2.status, 502, "a connect reported past the deadline sends no 200");
+    assert.deepEqual(p2.logs.map((l) => `${l.decision} ${l.reason}`), ["deny connect-timeout"]);
+    r2.socket.destroy();
+  } finally {
+    s1.close();
+    s2.close();
+  }
+});
