@@ -78,6 +78,8 @@ class Run {
     p.then(done, done);
     return p;
   }
+  /** True while any key copy or removal of the run is in flight. */
+  get keyBusy(): boolean { return this.#keyOps.size > 0; }
   /** Resolves once no key work of the run is in flight, including a late removal started when a late copy settles. */
   async keyIdle(): Promise<void> {
     while (this.#keyOps.size > 0) await Promise.allSettled([...this.#keyOps]);
@@ -275,13 +277,21 @@ export class Launcher {
    * kept, so the map is bounded (an id seen before and pruned would be accepted again; run ids are fresh uuids). A run
    * joins that list only once its key work has settled (design note "A run's id is held until its key work settles"),
    * so a run whose late key work never settles is never pruned and its id is never reused.
+   *
+   * Design note "Key work holds the slot" (Codex PR381-r2): the slot is freed at the same moment, never before. A run
+   * whose key work is still in flight is `ended` (its Docker objects are confirmed gone, so cancel succeeds) but keeps
+   * counting against `caps.concurrent`. A sustained key stall is then bounded by the cap: later starts answer `busy`
+   * instead of piling up retained runs and pending operations outside both the cap and `maxEnded`.
    */
   release(r: Run): void {
-    this.#held -= 1;
-    void r.keyIdle().then(() => {
+    const free = (): void => {
+      this.#held -= 1;
       this.#ended.push(r.runId);
       while (this.#ended.length > this.#maxEnded) this.runs.delete(this.#ended.shift() as string);
-    });
+    };
+    // Synchronous when no key work is in flight, so a confirmed end with nothing pending frees its slot at once.
+    if (r.keyBusy) void r.keyIdle().then(free);
+    else free();
   }
   get held(): number { return this.#held; }
 

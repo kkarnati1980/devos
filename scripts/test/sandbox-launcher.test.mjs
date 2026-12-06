@@ -333,12 +333,13 @@ test("AT8 (Codex PR376-r2): a key copy that never returns is cut at the call lim
   assert.deepEqual([a.ok, a.reason], [false, "timeout"]);
   assert.ok(Date.now() - t0 < 3_000, "the start answers at the call limit");
   await until(() => l.runs.get(run(6)).state === "ended");
-  assert.equal(l.held, 0);
+  assert.equal(l.held, 1, "the late copy still holds the slot (design note \"Key work holds the slot\")");
   assert.equal(cleanupOf(fd.calls, 6).length, 3);
   assert.deepEqual(removes, [run(6)]);
-  // The copy finishes after cleanup: what it wrote is removed again.
+  // The copy finishes after cleanup: what it wrote is removed again, and only then is the slot freed.
   finish();
   await until(() => removes.length === 2);
+  await until(() => l.held === 0);
   // A cancel while the copy hangs answers too.
   const fd2 = fakeDocker();
   const l2 = new Launcher({ catalogue: CAT, docker: fd2.docker, log: () => {}, callTimeoutMs: 200,
@@ -348,6 +349,7 @@ test("AT8 (Codex PR376-r2): a key copy that never returns is cut at the call lim
   const c = await Promise.race([l2.handle({ op: "cancel", runId: run(7) }), new Promise((r) => setTimeout(() => r("hung"), 3_000))]);
   assert.deepEqual(c, { ok: true, runId: run(7) });
   assert.equal((await pending).ok, false);
+  assert.equal(l2.held, 1, "a copy that never settles keeps the slot");
 });
 
 test("AT8 (pre-review r3): a late key copy whose second removal fails is logged as key-remove-failed", { timeout: 20_000 }, async () => {
@@ -414,7 +416,7 @@ test("AT8 (design note \"A run's id is held until its key work settles\", Codex 
   // Run 1's copy outlives its timeout; the run ends confirmed and frees its slot.
   assert.deepEqual((await l.handle(start(1))).reason, "timeout");
   await until(() => l.runs.get(run(1)).state === "ended");
-  assert.equal(l.held, 0);
+  assert.equal(l.held, 1, "run 1's late copy holds its slot");
   // Run 2 ends too; with maxEnded 1, run 1 would be pruned now if it were retired.
   assert.equal((await l.handle(start(2))).ok, true);
   await l.handle({ op: "cancel", runId: run(2) });
@@ -464,7 +466,50 @@ test("AT8 (design note \"A run's id is held until its key work settles\", pre-re
   await l.handle({ op: "cancel", runId: run(2) });
   await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(await l.handle(start(1)), { ok: false, error: "bad_request" }, "the id is held while the late removal runs");
+  assert.equal(l.held, 1, "and so is its slot (design note \"Key work holds the slot\")");
   finishLateRemove();
+  await until(() => l.held === 0);
   await until(() => !l.runs.has(run(2)));
   assert.ok(l.runs.has(run(1)), "retired once the late removal settled");
+});
+
+test("AT10 (design note \"Key work holds the slot\", Codex PR381-r2): a stalled key copy holds its slot, so a sustained stall is bounded by caps.concurrent", { timeout: 20_000 }, async () => {
+  const fd = fakeDocker();
+  const finish = [];
+  let puts = 0;
+  const keys = { put: () => { puts += 1; return new Promise((r) => finish.push(r)); }, async remove() {} };
+  const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: () => {}, callTimeoutMs: 100 });
+  // Two runs (the cap) whose copies outlive the call limit: each ends confirmed but keeps its slot.
+  for (const n of [1, 2]) {
+    assert.equal((await l.handle(start(n))).reason, "timeout");
+    await until(() => l.runs.get(run(n)).state === "ended");
+  }
+  assert.equal(l.held, 2);
+  // While the stall lasts, a fresh start is busy: no run is kept, no Docker call and no key copy is made.
+  const calls = fd.calls.length;
+  assert.deepEqual(await l.handle(start(3)), { ok: false, error: "busy" });
+  assert.equal(fd.calls.length, calls);
+  assert.equal(puts, 2);
+  assert.ok(!l.runs.has(run(3)));
+  // One copy settles: its late removal runs and its slot is freed, so the next start is admitted.
+  finish[0]();
+  await until(() => l.held === 1);
+  assert.equal((await l.handle(start(3))).reason, "timeout");
+  finish[1]();
+  finish[2]();
+  await until(() => l.held === 0);
+});
+
+test("AT8 (Codex PR381-r2): a first key removal that hangs past the call limit fails the cancel and keeps the slot", { timeout: 20_000 }, async () => {
+  const fd = fakeDocker();
+  const logs = [];
+  const l = new Launcher({ catalogue: CAT, docker: fd.docker, log: (e) => logs.push(e), callTimeoutMs: 100,
+    keys: { async put() {}, remove: () => new Promise(() => {}) } });
+  assert.equal((await l.handle(start(4))).ok, true);
+  const c = await Promise.race([l.handle({ op: "cancel", runId: run(4) }), new Promise((r) => setTimeout(() => r("hung"), 3_000))]);
+  assert.deepEqual(c, { ok: false, error: "cleanup-failed", runId: run(4) });
+  assert.equal(l.runs.get(run(4)).state, "cleanup-failed");
+  assert.equal(l.held, 1);
+  assert.equal(cleanupOf(fd.calls, 4).length, 3, "the Docker removals ran first");
+  assert.deepEqual(logs.map((e) => [e.event, e.reason]), [["started", undefined], ["cleanup-failed", "cancel"]]);
 });
