@@ -115,3 +115,16 @@ test("parseRulings is pure and refuses anything it would have to guess", () => {
     assert.throws(() => parseRulings(raw, ["F2"]), (e) => e instanceof ReviewError && e.code === "bad_verdict");
   }
 });
+
+test("the shared exchange is internal: the package index never exports it (pre-review L2)", async () => {
+  const idx = await import("../dist/index.js");
+  assert.equal(idx.callService, undefined);
+  assert.equal(idx.readExact, undefined);
+  assert.equal(typeof idx.requestReview, "function");
+  assert.equal(typeof idx.requestTieBreak, "function");
+});
+
+test("a dispute keeps any line the stored verdict can hold (pre-review L1)", () => {
+  const r = parseTieBreakRequest({ ...REQ, disputes: [{ ...D("F1"), line: 3_000_000_000 }] });
+  assert.equal(r.disputes[0].line, 3_000_000_000);
+});

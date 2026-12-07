@@ -5,7 +5,8 @@
 import { types } from "node:util";
 import { ReviewError } from "./errors.js";
 import { CAPS, SHA_PATTERN, type Severity } from "./verdict.js";
-import { CONTRACT_PATH_PATTERN, SLUG_PATTERN, callService, parseUsage, readExact, type ReviewUsage, type TransportError } from "./client.js";
+import { CONTRACT_PATH_PATTERN, SLUG_PATTERN, parseUsage, type ReviewUsage } from "./client.js";
+import { callService, readExact, type TransportError } from "./transport.js";
 
 /** A finding id as the review log numbers them (`F1` is the stored verdict's first finding; at most 100 findings). */
 export const FINDING_ID_PATTERN = "^F(?:[1-9][0-9]?|100)$";
@@ -38,7 +39,7 @@ function readDispute(raw: unknown, i: number): Dispute {
   if (typeof finding !== "string" || !FINDING_RE.test(finding)) throw new ReviewError("bad_input", `dispute ${i + 1}: bad finding id`);
   if (typeof severity !== "string" || !SEVERITIES.includes(severity)) throw new ReviewError("bad_input", `dispute ${i + 1}: bad severity`);
   if (!text(file, CAPS.file)) throw new ReviewError("bad_input", `dispute ${i + 1}: bad file`);
-  if (typeof line !== "number" || !Number.isSafeInteger(line) || line < 0 || line > 2_147_483_647) throw new ReviewError("bad_input", `dispute ${i + 1}: bad line`);
+  if (typeof line !== "number" || !Number.isSafeInteger(line) || line < 0) throw new ReviewError("bad_input", `dispute ${i + 1}: bad line`);
   if (!text(evidence, CAPS.evidence) || !text(consequence, CAPS.consequence)) throw new ReviewError("bad_input", `dispute ${i + 1}: bad evidence or consequence`);
   if (!text(reason, REASON_CAP)) throw new ReviewError("bad_input", `dispute ${i + 1}: the Builder's reason must be 1..${REASON_CAP} characters`);
   return { finding, severity: severity as Severity, file, line, evidence, consequence, reason };
