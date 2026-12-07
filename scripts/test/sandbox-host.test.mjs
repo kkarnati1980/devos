@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync } from "node:fs";
-import { dockerCli, fileKeys, listenPrivate } from "../../packages/sandbox/dist/index.js";
+import { dockerCli, fileKeys, listenPrivate, SWEEP_LISTING_OUTPUT } from "../../packages/sandbox/dist/index.js";
 
 const run = (n) => `0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f${n}`;
 const until = async (f) => { for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(f()); };
@@ -42,6 +42,14 @@ test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its
     assert.equal(big.timeout, false);
     assert.equal(big.code, 0);
     assert.equal(big.stdout.length, 64 * 1024, "output is capped at 64 KiB");
+    // The sweep's listing driver (design note "A sweep is one bounded pass that reaches every object") keeps more; a cap
+    // that is not a positive whole number up to SWEEP_LISTING_OUTPUT falls back to 64 KiB.
+    assert.equal(SWEEP_LISTING_OUTPUT, 8 * 1024 * 1024);
+    assert.equal((await dockerCli(bin, SWEEP_LISTING_OUTPUT)(["big"], 10_000)).stdout.length, 200_000);
+    assert.equal((await dockerCli(bin, 100_000)(["big"], 10_000)).stdout.length, 100_000);
+    for (const bad of [0, -1, 1.5, Number.NaN, SWEEP_LISTING_OUTPUT + 1, "9"]) {
+      assert.equal((await dockerCli(bin, bad)(["big"], 10_000)).stdout.length, 64 * 1024, `cap ${String(bad)} falls back`);
+    }
     const wide = await docker(["wide"], 20_000);
     assert.equal(wide.code, 0);
     assert.ok(Buffer.byteLength(wide.stdout, "utf8") <= 64 * 1024 + 2, `multibyte output is capped at 64 KiB of bytes (${Buffer.byteLength(wide.stdout)})`);
@@ -243,4 +251,3 @@ test("AT8 (decision 5, Codex PR376-r2): the key source must be a regular file of
     rmSync(tmp, { recursive: true, force: true });
   }
 });
-

@@ -825,7 +825,9 @@ test("AT8 (pre-review PR383-r3, low): a driver that never settles during cleanup
   // finishes: only the launcher's cut of the hung call decides the end.
   for (const hang of [(a) => a[0] === "ps", (a) => a[0] === "rm" && a[2].endsWith("-egress")]) {
     const fd = fakeDocker((a) => (hang(a) ? new Promise(() => {}) : null)); // ignores its timeout and never settles
-    const { l } = launcher(fd, { rmTimeoutMs: 200 });
+    // Cleanup's own calls are tracked since Codex PR389-r1, so the drain also waits (up to the call limit) for the cut
+    // call; both limits are lowered here so the bound below stays the sum of the configured limits.
+    const { l } = launcher(fd, { rmTimeoutMs: 200, callTimeoutMs: 200 });
     assert.equal((await l.handle(start(4))).ok, true);
     const t0 = Date.now();
     assert.equal((await l.handle({ op: "cancel", runId: run(4) })).error, "cleanup-failed", String(hang));

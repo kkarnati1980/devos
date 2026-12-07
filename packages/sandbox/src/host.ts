@@ -12,6 +12,11 @@ import { UUID as UUID_SHARED } from "./schema.js";
 const UUID = new RegExp(UUID_SHARED.source);
 
 const MAX_OUTPUT = 64 * 1024;
+/**
+ * The sweep's listings (design note "A sweep is one bounded pass that reaches every object"): 8 MiB holds about 129,000
+ * 65-byte ids, so a labelled backlog is listed whole in practice; past that, the listing is read up to its last whole line.
+ */
+export const SWEEP_LISTING_OUTPUT = 8 * 1024 * 1024;
 /** The model key is one short line; a larger source is refused rather than read (Codex PR376-r2). */
 const MAX_KEY = 4096;
 
@@ -42,7 +47,9 @@ function secretEnv(env: Readonly<Record<string, string>> | undefined): Record<st
  * whole group is killed and the call settles at once. Waiting for `close` instead would wait for any grandchild that still
  * holds the output pipe, so a timed-out call could outlive its limit.
  */
-export function dockerCli(bin = "docker"): DockerRun {
+export function dockerCli(bin = "docker", maxOutput = MAX_OUTPUT): DockerRun {
+  // The sweep's listing driver takes a larger cap (SWEEP_LISTING_OUTPUT); any other value is the default 64 KiB.
+  const cap = Number.isSafeInteger(maxOutput) && maxOutput > 0 && maxOutput <= SWEEP_LISTING_OUTPUT ? maxOutput : MAX_OUTPUT;
   return (argv, timeoutMs, secrets) => new Promise((resolve) => {
     let settled = false;
     let t: ReturnType<typeof setTimeout> | undefined;
@@ -61,8 +68,8 @@ export function dockerCli(bin = "docker"): DockerRun {
     let bytes = 0;
     const output = (): string => Buffer.concat(chunks).toString("utf8");
     child.stdout.on("data", (d: Buffer) => {
-      if (bytes >= MAX_OUTPUT) return;
-      const keep = d.subarray(0, MAX_OUTPUT - bytes);
+      if (bytes >= cap) return;
+      const keep = d.subarray(0, cap - bytes);
       chunks.push(keep);
       bytes += keep.length;
     });

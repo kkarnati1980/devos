@@ -2,7 +2,7 @@
 // catalogue the installer wrote, listens on its unix socket and logs one JSON line per run event.
 import { readFileSync } from "node:fs";
 import { Launcher } from "./launcher.js";
-import { dockerCli, fileKeys, listenPrivate } from "./host.js";
+import { dockerCli, fileKeys, listenPrivate, SWEEP_LISTING_OUTPUT } from "./host.js";
 import { KEY_RUN_ROOT } from "./plan.js";
 
 const CATALOGUE = "/root/.devos/sandbox/catalogue.json";
@@ -22,6 +22,7 @@ try {
   launcher = new Launcher({
     catalogue,
     docker: dockerCli(),
+    sweepDocker: dockerCli("docker", SWEEP_LISTING_OUTPUT),
     keys: fileKeys(typeof keyFile === "string" ? keyFile : "", KEY_RUN_ROOT),
     log: (e) => { process.stdout.write(`${JSON.stringify(e)}\n`); },
   });
@@ -37,6 +38,8 @@ listenPrivate(server, SOCKET).then(() => {
   // Pre-review c1-b (low): once listening, a server error (an accept error such as EMFILE under a connection flood) is
   // logged and the launcher keeps serving, so the runs in flight still reach their cleanup. The connection cap is c2's.
   server.on("error", () => { process.stderr.write(`${JSON.stringify({ event: "sandboxd-server-error" })}\n`); });
+  // AT9 (decision 8): the sweep runs once now and every 10 minutes while the launcher serves.
+  launcher.startSweeps();
 }, () => {
   process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "listen" })}\n`);
   process.exit(1);
