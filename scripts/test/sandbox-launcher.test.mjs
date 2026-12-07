@@ -722,7 +722,7 @@ test("AT8 (pre-review c1-a-ii r2, low; pre-review PR383-r2): a label check that 
 });
 
 test("AT8 (pre-review PR383-r2, low): a non-finite or non-positive rmTimeoutMs falls back to the default, so the one budget holds", { timeout: 20_000 }, async () => {
-  for (const rmTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1]) {
+  for (const rmTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 3e9, 2_147_483_647]) {
     const fd = fakeDocker();
     const { l } = launcher(fd, { rmTimeoutMs });
     assert.equal(l.rmMs, 60_000, String(rmTimeoutMs));
@@ -730,11 +730,13 @@ test("AT8 (pre-review PR383-r2, low): a non-finite or non-positive rmTimeoutMs f
 });
 
 test("AT8 (DEVOS-290 checklist, pre-review PR385-r2): a non-finite, non-positive or over-long callTimeoutMs falls back to the default", { timeout: 20_000 }, async () => {
-  for (const callTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 3e9]) {
+  for (const callTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 3e9, 2_147_483_647]) {
     const { l } = launcher(fakeDocker(), { callTimeoutMs });
     assert.equal(l.callMs, 30_000, String(callTimeoutMs));
   }
   assert.equal(launcher(fakeDocker(), { callTimeoutMs: 250 }).l.callMs, 250);
+  // Codex PR386-r1 (low): the largest kept limit leaves room for the backstop margin.
+  assert.equal(launcher(fakeDocker(), { callTimeoutMs: 2_147_482_647 }).l.callMs, 2_147_482_647);
 });
 
 test("AT8 (design note \"A call is judged where it is made\", Codex PR383-r1): a malformed listing fails only itself, so the other kind is still removed", { timeout: 20_000 }, async () => {
@@ -1007,15 +1009,26 @@ test("AT8 (c1-a-iii): over the socket, bad JSON, an oversized line and a byte-co
   await once(srv, "listening");
   const ask = (text) => askOn(sockPath, clients, (c) => c.write(text));
   assert.equal(await ask("{not json\n"), '{"ok":false,"error":"bad_request"}\n');
+  // 5000 bytes with no newline (the no-newline branch); the newline branch is the line(4097) case below.
   assert.equal(await ask("x".repeat(5000)), '{"ok":false,"error":"bad_request"}\n');
+  // Pre-review PR386-r2 (low): a client still writing after its refusal still gets the answer before it is cut.
+  assert.equal(await askOn(sockPath, clients, (c) => { c.write("x".repeat(4096)); c.write("y".repeat(4096)); c.on("error", () => {}); }), '{"ok":false,"error":"bad_request"}\n');
   assert.equal(await ask('{"op":"list"}\n'), '{"ok":true,"runs":[]}\n');
   // The 4 KiB cap counts bytes: 1500 three-byte characters (4500 bytes, no newline yet) are refused at once.
   assert.equal(await ask("\u20ac".repeat(1500)), '{"ok":false,"error":"bad_request"}\n');
-  // Pre-review c1-a-iii (low): a whole line arriving with its newline in one write is held to the same cap. A 4096-byte
-  // request (padded with JSON whitespace) is parsed; one byte more is refused.
-  const line = (n) => `{"op":"list"}${" ".repeat(n - 13)}\n`;
+  // Pre-review c1-a-iii (low): a whole line arriving with its newline in one write is held to the same cap. Codex
+  // PR386-r2: `line(n)` is n bytes on the wire, the newline included. A 4096-byte request (padded with JSON whitespace)
+  // is parsed; one byte more is refused; and 4096 bytes with no newline yet are refused at once, since they cannot fit.
+  const line = (n) => `{"op":"list"}${" ".repeat(n - 14)}\n`;
+  assert.equal(Buffer.byteLength(line(4096)), 4096);
+  assert.equal(await ask(`{${" ".repeat(4095)}`), '{"ok":false,"error":"bad_request"}\n');
   assert.equal(await ask(line(4096)), '{"ok":true,"runs":[]}\n');
   assert.equal(await ask(line(4097)), '{"ok":false,"error":"bad_request"}\n');
+  // Codex PR386-r1 (medium): a whole, in-limit JSON request that the schema refuses gets the same fixed answer over the
+  // socket, and runs nothing (the same refusals as the handle() case above).
+  for (const bad of [null, {}, { op: "start" }, { ...start(0), image: "x" }, { ...start(0), runId: "nope" }, { ...start(0), worktree: "../x" }, { op: "rm" }]) {
+    assert.equal(await ask(`${JSON.stringify(bad)}\n`), '{"ok":false,"error":"bad_request"}\n', JSON.stringify(bad));
+  }
   assert.equal(fd.calls.length, 0);
 });
 
@@ -1082,6 +1095,13 @@ test("AT8 (pre-review r3): after its answer, a client that never ends its side i
   for (let i = 0; i < 300 && n > 0; i++) { await new Promise((r) => setTimeout(r, 10)); n = await count(); }
   assert.equal(n, 0, "the server closes the half-open connection after the idle limit");
   assert.equal(out, '{"ok":true,"runs":[]}\n');
+});
+
+test("AT8 (pre-review PR386-r1, low): every out-of-range requestIdleMs, past Node's timer limit included, falls back to 5 s", { timeout: 20_000 }, async () => {
+  for (const requestIdleMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 3e9]) {
+    assert.equal(launcher(fakeDocker(), { requestIdleMs }).l.requestIdleMs, 5_000, String(requestIdleMs));
+  }
+  assert.equal(launcher(fakeDocker(), { requestIdleMs: 250 }).l.requestIdleMs, 250);
 });
 
 test("AT8 (c1-a-iii): a non-finite or non-positive requestIdleMs falls back to the 5 s default, so a silent client is still closed", { timeout: 20_000 }, async (t) => {
