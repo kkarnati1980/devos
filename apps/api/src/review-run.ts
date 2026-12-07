@@ -46,7 +46,7 @@ export const CALL_STARTED = "review-calling";
 /** The event a run writes once its verdict is stored (main path or a repeat delivery's store). */
 export const STORED = "review-stored";
 
-function costOf(u: ReviewUsage, prices: Readonly<Record<string, CodexPrice>>, estimateUsd: number): number {
+export function costOf(u: ReviewUsage, prices: Readonly<Record<string, CodexPrice>>, estimateUsd: number): number {
   const p = prices && typeof prices === "object" && Object.prototype.hasOwnProperty.call(prices, u.model) ? prices[u.model] : undefined;
   const ok = (n: unknown): boolean => typeof n === "number" && Number.isFinite(n) && n >= 0;
   // A missing or malformed price never makes a review free or negative: the fixed estimate is charged instead.

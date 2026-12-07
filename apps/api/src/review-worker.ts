@@ -25,8 +25,8 @@ export interface ReviewWorkerJob {
 export interface ReviewWorkerDeps {
   run: ReviewRunDeps;
   driver: DriverDeps;
-  /** The Opus tie-break call (c2-b-2b). Until it is wired, a tie-break job goes to `runReview`, which refuses it unspent. */
-  tieBreak?: (job: ReviewRunJob) => Promise<ReviewRunResult>;
+  /** The Opus tie-break port (c2-b-2b-3b's `runTieBreak`, bound to its deps). Until it is wired, a tie-break job goes to `runReview`, which refuses it unspent. */
+  tieBreak?: (job: ReviewRunJob, req: ReviewRunRequest) => Promise<ReviewRunResult>;
   /** Writes `saved` into this job's data (BullMQ `job.updateData`), so the failed job in KK's dead-letter view keeps it. */
   saveResult(saved: { unstored: Unstored }): Promise<void>;
   /** M2.4's feed (kind `info`). A failed write is counted, never thrown. */
@@ -167,7 +167,7 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown): Pro
   let result: ReviewRunResult;
   if (req.kind === "tie-break" && deps.tieBreak) {
     // A throw from the port may come after Opus was paid; the queue retries plain errors, so it is settled for good.
-    try { result = await deps.tieBreak(runJob); } catch {
+    try { result = await deps.tieBreak(runJob, req); } catch {
       await after(deps, req, [notice(req, `Review run failed for pull request ${req.prNumber}`, `Run ${runId} (tie-break) ended with review-tiebreak_threw; it is not retried automatically.`)]);
       failForGood(runId, "internal", "review-tiebreak_threw");
     }
