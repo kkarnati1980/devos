@@ -152,7 +152,12 @@ export function reviewGuidelinesSection(rulesMd: string): string {
   if (!closesEveryBlock(section)) throw new ReviewError("bad_input", "the Review guidelines section ends inside an open block (a fence or a container), which would absorb the prompt text after it");
   return section;
 }
-const CONTRACT_PATH = /^docs\/modules\/[A-Za-z0-9._-]{1,80}\.md$/;
+/**
+ * A module contract path inside the project repo: the one rule for the prompt builder and the review client (Codex
+ * PR392-r2: two copies of it disagreed, so the client refused a contract the prompt accepts).
+ */
+export const CONTRACT_PATH_PATTERN = "^docs/modules/[A-Za-z0-9._-]{1,80}\\.md$";
+const CONTRACT_PATH = new RegExp(CONTRACT_PATH_PATTERN);
 /** Inputs larger than this are refused, not cut (a cut diff could hide the change). */
 const LIMITS = Object.freeze({ contract: 200_000, diff: 2_000_000 });
 export const MAX_INPUT: { readonly contract: 200_000; readonly diff: 2_000_000 } = Object.freeze({ contract: 200_000, diff: 2_000_000 } as const);

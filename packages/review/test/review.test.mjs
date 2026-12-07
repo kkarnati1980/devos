@@ -29,6 +29,9 @@ const CLEAN = { verdict: "PASS", sha: H, summary: "Meets the spec.", findings: [
 test("AT1: parseVerdict accepts M0.3's verdicts and refuses every shape outside the schema", () => {
   assert.deepEqual(parseVerdict(BUGGY, H), BUGGY);
   assert.deepEqual(parseVerdict(JSON.stringify(CLEAN), H), CLEAN);
+  const lowText = JSON.stringify({ ...CLEAN, findings: [{ ...F, severity: "low" }] });
+  assert.match(lowText, /"line":\d+/);
+  assert.equal(parseVerdict(lowText, H).findings.length, 1, "a plain integer line in JSON text is accepted");
   assert.deepEqual(parseVerdict({ ...CLEAN, findings: [] }, H).findings, []);
   const bad = [
     { ...BUGGY, extra: 1 },
@@ -42,6 +45,7 @@ test("AT1: parseVerdict accepts M0.3's verdicts and refuses every shape outside 
     { ...BUGGY, findings: {} },
     { ...BUGGY, findings: [{ ...F, line: 1.5 }] },
     { ...BUGGY, findings: [{ ...F, line: -1 }] },
+    { ...BUGGY, findings: [{ ...F, line: -0 }] }, // Codex PR396-r1: negative zero is not a line
     { ...BUGGY, findings: [{ ...F, line: "7" }] },
     { ...BUGGY, findings: [{ ...F, severity: "critical" }] },
     { ...BUGGY, findings: [{ ...F, extra: 1 }] },
@@ -52,6 +56,11 @@ test("AT1: parseVerdict accepts M0.3's verdicts and refuses every shape outside 
     { ...BUGGY, findings: [{ ...F, severity: "low" }] },
     { ...BUGGY, findings: [] },
     null, [], "not json", 7,
+    // Codex PR396-r2: JSON text is read from its text; these lines parse to 0 and 1 but are not plain integers.
+    JSON.stringify({ ...CLEAN, findings: [{ ...F, severity: "low" }] }).replace(/"line":\d+/, '"line":1e-400'),
+    JSON.stringify({ ...CLEAN, findings: [{ ...F, severity: "low" }] }).replace(/"line":\d+/, '"line":1.00000000000000001'),
+    JSON.stringify({ ...CLEAN, findings: [{ ...F, severity: "low" }] }).replace(/"line":\d+/, '"line":-0'),
+    JSON.stringify(CLEAN).replace('"verdict":"PASS"', '"verdict":"CHANGES_REQUESTED","verdict":"PASS"'),
   ];
   for (const v of bad) assert.equal(code(() => parseVerdict(v, H)), "bad_verdict", JSON.stringify(v)?.slice(0, 80));
   assert.equal(code(() => parseVerdict(BUGGY, "x")), "bad_verdict", "a bad reviewed head");
@@ -156,7 +165,7 @@ test("AT5: the prompt carries the contract, the floor and exactly the selected i
   }
   assert.equal(code(() => buildReviewPrompt(input, fixed("short"))), "bad_input");
   // Pre-review: exported constants are frozen copies; changing one changes nothing in a later prompt.
-  for (const c of [D1_RULES, MAX_INPUT, FLOOR]) assert.ok(Object.isFrozen(c));
+  for (const c of [D1_RULES, MAX_INPUT, FLOOR, CAPS]) assert.ok(Object.isFrozen(c));
   // Recompiling an exported pattern changes no validation (verdictFor, parseChallenge and the prompt read private ones).
   try { SHA.compile("^.*$"); } catch {}
   try { MODULE_ID.compile("^.*$"); } catch {}
@@ -318,4 +327,57 @@ test("AT5: reviewGuidelinesSection takes exactly the one section, up to the next
   let i = 0;
   const p = buildReviewPrompt({ head: H, contractPath: "docs/modules/M9.1.md", contract: "c", selected: [], diff: "d", guidelines: `${GUIDE}\n- ${C1}` }, () => [C1, C2][Math.min(i++, 1)]);
   assert.ok(p.includes(`BEGIN REVIEW DATA ${C2} diff`) && !p.includes(`REVIEW DATA ${C1}`));
+});
+
+test("AT1, design note \"parseVerdict validates its own copy\" (Codex PR396-r3): the result is a copy, and accessors are refused", () => {
+  // An accessor that answers a valid value at the check and another one later never reaches the result: it is refused.
+  let n = 0;
+  const shifty = { ...F, get severity() { return n++ === 0 ? "low" : "high"; } };
+  assert.equal(code(() => parseVerdict({ ...CLEAN, findings: [shifty] }, H)), "bad_verdict");
+  let m = 0;
+  const shiftyTop = { ...CLEAN, findings: [] };
+  Object.defineProperty(shiftyTop, "verdict", { enumerable: true, get: () => (m++ === 0 ? "PASS" : "CHANGES_REQUESTED") });
+  assert.equal(code(() => parseVerdict(shiftyTop, H)), "bad_verdict");
+  // A Proxy, a non-plain object, an array subclass of findings and an extra own key holding undefined are refused.
+  assert.equal(code(() => parseVerdict(new Proxy({ ...CLEAN }, {}), H)), "bad_verdict");
+  assert.equal(code(() => parseVerdict(Object.assign(Object.create({ x: 1 }), CLEAN), H)), "bad_verdict");
+  class Arr extends Array {}
+  assert.equal(code(() => parseVerdict({ ...CLEAN, findings: Arr.from(CLEAN.findings) }, H)), "bad_verdict");
+  assert.equal(code(() => parseVerdict({ ...CLEAN, extra: undefined }, H)), "bad_verdict");
+  // The result shares nothing with the input: changing the input afterwards changes nothing in the result.
+  const input = structuredClone(BUGGY);
+  const out = parseVerdict(input, H);
+  assert.notEqual(out, input);
+  assert.notEqual(out.findings, input.findings);
+  assert.notEqual(out.findings[0], input.findings[0]);
+  input.findings[0].severity = "low";
+  input.findings.push(F);
+  input.verdict = "PASS";
+  assert.deepEqual(out, BUGGY);
+  // A null-prototype verdict (a plain record) is still accepted.
+  assert.deepEqual(parseVerdict(Object.assign(Object.create(null), BUGGY), H), BUGGY);
+});
+
+test("AT1, Codex PR397-r1: verdict text nested deeper than the schema is bad_verdict before it is parsed", () => {
+  assert.equal(code(() => parseVerdict(`{"verdict":"PASS","sha":"${H}","summary":${"[".repeat(100_000)}${"]".repeat(100_000)},"findings":[]}`, H)), "bad_verdict");
+  assert.equal(code(() => parseVerdict(`{"verdict":"PASS","sha":"${H}","summary":"x","findings":[{"a":[]}]}`, H)), "bad_verdict");
+  assert.equal(code(() => parseVerdict(`{"verdict":"PASS","sha":"${H}","summary":"unterminated`, H)), "bad_verdict");
+  assert.deepEqual(parseVerdict(JSON.stringify(CLEAN), H), CLEAN);
+  // Pre-review: refused text is never parsed. JSON.parse is counted while each bad text is read.
+  const realParse = JSON.parse;
+  let parses = 0;
+  JSON.parse = (...a) => { parses++; return realParse(...a); };
+  try {
+    for (const t of [
+      `{"verdict":"PASS","sha":"${H}","summary":${"[".repeat(1000)}${"]".repeat(1000)},"findings":[]}`,
+      `{"verdict":"PASS","sha":"${H}","summary":"x","findings":[${Array(101).fill("{}").join(",")}]}`,
+      "]".repeat(10) + "[".repeat(3),
+      `{"verdict":"PASS","sha":"${H}","summary":"x","findings":[${Array(600).fill("1").join(",")}]}`,
+      " ".repeat(4 * 1_048_576 + 1),
+    ]) assert.equal(code(() => parseVerdict(t, H)), "bad_verdict");
+    assert.equal(parses, 0, "too-deep, too-wide or unbalanced verdict text is refused before JSON.parse");
+  } finally { JSON.parse = realParse; }
+  // 100 findings (the schema's widest verdict) are still accepted.
+  const wide = { ...CLEAN, findings: Array(100).fill(CLEAN.findings[0]) };
+  assert.deepEqual(parseVerdict(JSON.stringify(wide), H), wide);
 });
