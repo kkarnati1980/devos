@@ -23,6 +23,12 @@ export interface ReviewRunDeps extends ReviewJobDeps {
   estimateUsd: number;
   /** The clock a repeat delivery reads to judge another delivery's lease (default `Date.now`; tests move it). */
   now?: () => number;
+  /**
+   * Codex PR403-r2: the verdict M3.4-b holds for (project, head, round), or null when it holds none (c2-b wires it to the
+   * verdict store). Read only after `record` answers `review-verdict-exists`: the run counts that verdict as its own
+   * only when it is the very verdict this run was paid for, so the ledger never disagrees with the store.
+   */
+  verdictAt: (projectId: string, headSha: string, round: number) => Promise<unknown>;
 }
 
 export interface ReviewRunJob { runId: string; projectId: string; round: number; kind: ReviewCallKind; request: unknown }
@@ -58,7 +64,7 @@ export type ReviewRunResult =
   | { status: "failed"; reason: string; errorType: RunErrorType; retryable: false; storeErrors: number; usage?: ReviewUsage; unstored?: Unstored };
 
 /** Reasons where the request never reached Codex, so nothing was spent. */
-const UNSPENT: ReadonlySet<string> = new Set(["refused", "bad_call", "bad_project", "lookup_failed"]);
+const UNSPENT: ReadonlySet<string> = new Set(["refused", "not_sent", "bad_call", "bad_project", "lookup_failed"]);
 /** M3.4-b's round bound, as c1's `runReviewJob` checks it. */
 const MAX_ROUND = 1000;
 
@@ -196,6 +202,30 @@ function hasWork(st: State, errorRow: boolean): boolean {
 }
 /** Run-store writes that failed after the call, and whether this delivery's verdict step stored the paid verdict. */
 interface Errs { n: number; stored?: boolean }
+/** Plain JSON values compared by content (object key order ignored). */
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) return a.length === (b as unknown[]).length && a.every((v, i) => sameJson(v, (b as unknown[])[i]));
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  return ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && sameJson((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+}
+/**
+ * Stores a paid verdict: true when the store now holds exactly it, false when it was refused, null when that could not be
+ * known (a failed read after `review-verdict-exists`; the caller retries later). `review-verdict-exists` is this run's
+ * own store only when the stored verdict is the very verdict paid for (Codex PR403-r1 (3), PR403-r2 (1): an earlier
+ * store that committed but lost its reply, or whose event failed, is recognised; another run's different verdict is not).
+ */
+async function storeVerdict(deps: ReviewRunDeps, u: Unstored): Promise<boolean | null> {
+  try { await deps.record(rowCopy(u)); return true; } catch (e) {
+    let code: unknown;
+    try { code = (e as { code?: unknown } | null)?.code; } catch { code = undefined; }
+    if (code !== "review-verdict-exists") return false;
+  }
+  try { return sameJson(await deps.verdictAt(u.projectId, u.headSha, u.round), u.verdict); } catch { return null; }
+}
 /**
  * A fresh, deeply frozen copy of a paid verdict for `record` (as c1's `rowOf`): nothing `record` does to its argument can
  * change the copy the run's events and result keep, so a later retry stores exactly the verdict that was paid for.
@@ -264,18 +294,19 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
     const unstored = unstoredOf(outcome);
     next = "error-row";
     if (unstored) {
-      let stored = false;
-      // A refused store is the outcome (the error stands), not a failed run-store write: it is not counted.
-      try { await deps.record(rowCopy(unstored)); stored = true; } catch { /* the error stands */ }
+      // A refused store is the outcome (the error stands), not a failed run-store write: it is not counted. A store whose
+      // result cannot be known yet stops here, so a later delivery asks again.
+      const stored = await storeVerdict(deps, unstored);
+      if (stored === null) { errs.n += 1; return null; }
       if (stored) {
+        // Recorded first: the verdict is stored, so an `incomplete` result never asks to keep it (Codex PR403-r2 (1)).
+        errs.stored = true;
         // The bill was paid by the error above: the stored outcome bills nothing.
         const so: Outcome = { type: "status", payload: { status: STORED, headSha: unstored.headSha, round: unstored.round, verdict: unstored.verdict.verdict, bill: { usage: null, usd: 0, tag: bill.tag } } };
         try { await store.appendEvent({ runId, seq: seq + 1, ts: Date.now(), type: "status", payload: so.payload }); } catch { errs.n += 1; return null; }
         seq += 1;
         outcome = so;
         next = "end";
-        // Recorded for an `incomplete` result: the verdict is stored, so the result no longer asks to keep it.
-        errs.stored = true;
       }
     }
   }
@@ -341,6 +372,9 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   if (kind !== "review") return refuse(store, runId, "kind_not_supported");
   let slug: string;
   try { slug = await deps.slugOf(projectId); } catch { return { status: "lookup_failed" }; }
+  // Codex PR403-r2: a pause that lands while the lookup is pending is honoured; the check is repeated right before the
+  // marker, so only the two writes before the call remain between the last check and the call (as M1.5's engine).
+  if (await store.isProjectPaused(row.projectId)) return { status: "paused" };
   let headSha: string;
   try { headSha = parseReviewRequest({ ...req, projectSlug: slug }).head; } catch (e) { return refuse(store, runId, e instanceof ReviewError ? e.code : "bad_input"); }
   // A failed marker write (another worker took seq 1, or the store is down) ends this delivery without writing or
@@ -390,7 +424,7 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     } else {
       unstored = out.reason === "store_failed" ? out.unstored : undefined;
       // AT9: the error is stored for the head that was asked for (the parsed copy, never re-read), in the run's error event.
-      outcome = { type: "error", payload: { reason: `review-${out.reason}`, errorType: out.reason === "timeout" ? "timeout" : "provider_error", ...at, ...(unstored ? { unstored } : {}), bill } };
+      outcome = { type: "error", payload: { reason: `review-${out.reason}`, errorType: out.reason === "timeout" || out.reason === "not_sent" ? "timeout" : "provider_error", ...at, ...(unstored ? { unstored } : {}), bill } };
     }
   } catch (e) {
     // runReviewJob throws only for a bad job, before any call (checked above, so not expected): a final `missing_input`.
@@ -518,7 +552,9 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
  */
 async function storeUnstored(deps: ReviewRunDeps, runId: string, seq: number, unstored: Unstored, endedAs: "failed" | "cancelled" | "limit_hit", tag: Tag): Promise<ReviewRunResult> {
   const { store } = deps;
-  try { await deps.record(rowCopy(unstored)); } catch {
+  const ok = await storeVerdict(deps, unstored);
+  if (ok === null) return { status: "incomplete", outcome: "failed", reason: "review-store_failed", storeErrors: 1, unstored };
+  if (!ok) {
     return { status: "failed", reason: "review-store_failed", errorType: "provider_error", retryable: false, storeErrors: 1, unstored };
   }
   // The bill was paid by the error: the stored event bills nothing. It is the ledger's copy only (the verdict store holds

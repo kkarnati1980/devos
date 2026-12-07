@@ -29,7 +29,7 @@ const seeded = () => {
 
 function deps(store, call, record = async () => {}) {
   // The clock is moved past the resume lease, so a repeat delivery finishes what an earlier one left (as after a crash).
-  return { store, slugOf: SLUG_OF, call, record, prices: PRICES, estimateUsd: 0.12, now: () => Date.now() + 3_600_000 };
+  return { store, slugOf: SLUG_OF, call, record, verdictAt: async () => null, prices: PRICES, estimateUsd: 0.12, now: () => Date.now() + 3_600_000 };
 }
 const job = (over = {}) => ({ runId: "run-1", projectId: PID, round: 0, kind: "review", request: REQ, ...over });
 
@@ -944,4 +944,61 @@ test("pre-review of PR403-r1: record gets its own frozen copy; what it does to i
   assert.deepEqual(await runReview(deps(store, async () => { throw new Error("no call"); }), job()), { status: "incomplete", outcome: "failed", reason: "review-run_unreadable", storeErrors: 1 });
   store.loadRun = load;
   assert.equal(store.events.length, n);
+});
+
+test("Codex PR403-r2 (1): a verdict stored whose event write failed is recognised on redelivery, never dead-lettered", async () => {
+  const store = seeded();
+  const held = [];
+  let attempts = 0;
+  const exists = () => Object.assign(new Error("exists"), { code: "review-verdict-exists" });
+  const record = async (r) => { attempts++; if (attempts === 1) throw new Error("db down"); if (held.length) throw exists(); held.push(r); };
+  const verdictAt = async (pid, sha, round) => { const r = held.find((h) => h.projectId === pid && h.headSha === sha && h.round === round); return r ? JSON.parse(JSON.stringify(r.verdict)) : null; };
+  // The verdict step's store commits, then its review-stored event fails.
+  const append = store.appendEvent.bind(store);
+  store.appendEvent = async (e) => { if (e.payload?.status === "review-stored") throw new Error("store-down"); return append(e); };
+  const first = await runReview({ ...deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), record), verdictAt }, job());
+  assert.deepEqual(first, { status: "incomplete", outcome: "succeeded", reason: "review-stored", storeErrors: 1, usage: U });
+  store.appendEvent = append;
+  // The redelivery's store is refused as existing; the stored verdict is this run's own, so the run ends succeeded.
+  const again = await runReview({ ...deps(store, async () => { throw new Error("no call"); }, record), verdictAt }, job());
+  assert.deepEqual(again, { status: "succeeded", verdict: "PASS", storeErrors: 0 });
+  assert.equal(store.runs.get("run-1").status, "succeeded");
+  assert.equal(held.length, 1);
+  // Another run's different verdict for the same commit and round is never taken as this run's.
+  const s2 = seeded();
+  const other = { ...PASS, verdict: "CHANGES_REQUESTED", summary: "no", findings: [{ severity: "medium", file: "a.ts", line: 1, evidence: "e", consequence: "c" }] };
+  const out = await runReview({ ...deps(s2, async () => ({ status: "verdict", usage: U, verdict: PASS }), async () => { throw exists(); }), verdictAt: async () => other }, job());
+  assert.equal(out.status, "failed");
+  assert.equal(out.reason, "review-store_failed");
+  assert.equal(s2.events.some((e) => e.payload.status === "review-stored"), false);
+  // A read that fails leaves the run open for a later delivery (nothing claimed, nothing ended).
+  const s3 = seeded();
+  const r3 = await runReview({ ...deps(s3, async () => ({ status: "verdict", usage: U, verdict: PASS }), async () => { throw exists(); }), verdictAt: async () => { throw new Error("down"); } }, job());
+  assert.equal(r3.status, "incomplete");
+  assert.equal(s3.runs.get("run-1").status, "running");
+});
+
+test("Codex PR403-r2 (2): a call that ended before its request was sent charges nothing", async () => {
+  const store = seeded();
+  const out = await runReview(deps(store, async () => ({ status: "error", reason: "not_sent" })), job());
+  assert.equal(out.status, "failed");
+  assert.equal(out.reason, "review-not_sent");
+  assert.equal(out.errorType, "timeout");
+  assert.equal(store.costs.length, 0);
+  // A timeout after the request was sent is still charged the estimate.
+  const s2 = seeded();
+  await runReview(deps(s2, async () => ({ status: "error", reason: "timeout" })), job());
+  assert.equal(s2.costs.length, 1);
+  assert.equal(s2.costs[0].usd, 0.12);
+});
+
+test("Codex PR403-r2 (3): a pause that lands during the project lookup stops the review before the marker", async () => {
+  const store = seeded();
+  let calls = 0;
+  const slugOf = async () => { await store.pauseProject(PID); return "acme"; };
+  const out = await runReview({ ...deps(store, async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; }), slugOf }, job());
+  assert.deepEqual(out, { status: "paused" });
+  assert.equal(calls, 0);
+  assert.equal(store.events.length, 0);
+  assert.equal(store.runs.get("run-1").status, "queued");
 });

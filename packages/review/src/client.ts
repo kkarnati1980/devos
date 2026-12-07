@@ -47,7 +47,8 @@ const MAX_ROUND = 1000;
 
 /** The fixed request (decision 8). Part c1 sends `kind: "review"` only; challenge and tie-break come with part c2. */
 export interface ReviewRequest { projectSlug: string; base: string; head: string; contract: string; kind: "review" }
-export type ReviewErrorReason = "refused" | "timeout" | "closed" | "too_large" | "bad_reply" | "bad_verdict" | "service_error";
+/** `not_sent`: the call ended before its request was written (a deadline passed, or the socket closed first): nothing was sent. */
+export type ReviewErrorReason = "refused" | "not_sent" | "timeout" | "closed" | "too_large" | "bad_reply" | "bad_verdict" | "service_error";
 /** M3.4-c2 (design note "A review is a run"): the tokens the call spent, so M1.5 telemetry can tag them (AT11). */
 /** `inputTokens` excludes cached input (as M1.5's Codex adapter); cached input is `cacheReadTokens` only. */
 export interface ReviewUsage { model: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }
@@ -142,6 +143,9 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     let buf = Buffer.alloc(0);
     let size = 0;
     let connected = false;
+    // Codex PR403-r2: whether the request was handed to the socket. Any error before that sent nothing, so it is never a
+    // paid outcome: `refused` for a refused connect, `not_sent` for everything else (a deadline, a close).
+    let sent = false;
     const started = performance.now();
     const sock = createConnection({ path: socketPath });
     // Design note "The deadline is checked when the answer is judged" (Codex PR397-r1): a timer cannot fire while the end
@@ -152,7 +156,9 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
       settled = true;
       clearTimeout(timer);
       sock.destroy();
-      resolve(performance.now() - started >= timeoutMs ? { status: "error", reason: "timeout" } : r);
+      const late = performance.now() - started >= timeoutMs;
+      if (!sent) resolve(r.status === "error" && r.reason === "refused" ? r : { status: "error", reason: "not_sent" });
+      else resolve(late ? { status: "error", reason: "timeout" } : r);
     };
     // The timer covers the whole call, connect included, so a service that accepts and then stalls still ends.
     const timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), timeoutMs);
@@ -161,6 +167,7 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     sock.on("connect", () => {
       connected = true;
       if (performance.now() - started >= timeoutMs) return finish({ status: "error", reason: "timeout" });
+      sent = true;
       sock.write(`${JSON.stringify(req)}\n`);
     });
     sock.on("error", (e: NodeJS.ErrnoException) => {
@@ -236,7 +243,7 @@ export type ReviewJobOutcome =
   | { status: "error"; reason: ReviewErrorReason | "bad_call" | "bad_project"; retry: false }
   | { status: "error"; reason: "lookup_failed"; retry: true }
   | { status: "error"; reason: "store_failed"; retry: false; usage: ReviewUsage; unstored: { projectId: string; headSha: string; round: number; verdict: Verdict } };
-const REASONS: readonly string[] = ["refused", "timeout", "closed", "too_large", "bad_reply", "bad_verdict", "service_error"];
+const REASONS: readonly string[] = ["refused", "not_sent", "timeout", "closed", "too_large", "bad_reply", "bad_verdict", "service_error"];
 
 /**
  * One review job (AT9): exactly one call with the fixed request, the verdict stored for that SHA and round. A call

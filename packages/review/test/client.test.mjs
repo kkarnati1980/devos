@@ -461,7 +461,7 @@ test("Codex PR397-r2: a connect delivered after the deadline sends nothing", asy
     const p = requestReview(svc.path, REQ, { timeoutMs: 5000 });
     // The clock passes the deadline after the call starts and before its connect is delivered.
     performance.now = () => real() + 60_000;
-    assert.deepEqual(await p, { status: "error", reason: "timeout" });
+    assert.deepEqual(await p, { status: "error", reason: "not_sent" });
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(svc.seen.length, 0, "no request reached the service");
   } finally { performance.now = real; await svc.close(); }
