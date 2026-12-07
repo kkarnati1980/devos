@@ -182,6 +182,8 @@ test("a tie-break goes to the tie-break port when wired; unwired, c2-a refuses i
   // A throw from the port may come after a paid call: settled for good, never a queue retry.
   const throws = harness({ tieBreak: async () => { throw new Error("opus"); } });
   await assert.rejects(handleReviewJob(throws.deps, makeJob({ req: tbReq })), isUnrecoverable);
+  assert.match(throws.feed[0].body, /review-tiebreak_threw/);
+  assert.equal(throws.advances.length, 1);
 });
 
 test("a blocked next step and a refused card are written to the feed; a driver error is reported, never thrown", async () => {
@@ -212,8 +214,37 @@ test("a paused project: no call, no driver, the job completes and the run stays 
   const store = seeded();
   store.isProjectPaused = async () => true;
   const h = harness({ store });
-  assert.deepEqual(await handleReviewJob(h.deps, makeJob()), { status: "paused" });
+  assert.deepEqual(await handleReviewJob(h.deps, makeJob()), { status: "paused", feedErrors: 0 });
+  assert.equal(h.feed.length, 1);
+  assert.match(h.feed[0].body, /paused/);
   assert.equal(h.calls.length, 0);
   assert.equal(h.advances.length, 0);
   assert.equal(store.runs.get("run-1").status, "queued");
+});
+
+test("a stored verdict whose run row could not be closed is retried, and the retry closes it with no call or charge", async () => {
+  const store = seeded();
+  const finish = store.finishRun.bind(store);
+  let down = true;
+  store.finishRun = async (...a) => { if (down) throw new Error("run store"); return finish(...a); };
+  const h = harness({ store });
+  await assert.rejects(handleReviewJob(h.deps, makeJob()), (e) => e instanceof RunFailure && e.retryable === true && e.message === "review-finish_failed");
+  assert.equal(store.runs.get("run-1").status, "running");
+  down = false;
+  const costs = store.costs.length;
+  const out = await handleReviewJob(h.deps, makeJob());
+  assert.equal(out.status, "already_finished");
+  assert.equal(out.runStatus, "succeeded");
+  assert.equal(store.runs.get("run-1").status, "succeeded");
+  assert.equal(h.calls.length, 1);
+  assert.equal(store.costs.length, costs);
+});
+
+test("a review request that names another head or kind than the job key is refused before any call", async () => {
+  const h = harness();
+  const C = "c".repeat(40);
+  for (const request of [{ ...REQUEST, head: C }, { bogus: true }]) {
+    await assert.rejects(handleReviewJob(h.deps, makeJob({ request })), (e) => e instanceof RunFailure && e.retryable === false && /^review-worker-(request_mismatch|bad_request)$/.test(e.message));
+  }
+  assert.equal(h.calls.length, 0);
 });

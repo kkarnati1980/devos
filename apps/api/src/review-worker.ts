@@ -2,6 +2,7 @@
 // review or tie-break run. It runs the call once through c2-a's `runReview`, keeps any paid verdict that could not be
 // stored in the job's own data, asks the step driver for the PR's next step, writes what needs a person to the feed,
 // and only then settles the job. Nothing here calls the review service a second time.
+import { parseReviewRequest } from "@devos/review";
 import { RunFailure, settleOutcome, type RunErrorType } from "@devos/run-engine";
 import { advance, jobKeyOf, type AdvanceResult, type DriverDeps, type ReviewRunRequest } from "./review-driver.js";
 import { STORED, runReview, type ReviewRunDeps, type ReviewRunJob, type ReviewRunResult } from "./review-run.js";
@@ -33,9 +34,9 @@ export interface ReviewWorkerDeps {
 
 export type WorkerOutcome =
   | { status: "recovered"; storeErrors: number; next: AdvanceResult | { error: string }; feedErrors: number }
-  | { status: "succeeded"; next: AdvanceResult | { error: string }; feedErrors: number }
+  | { status: "succeeded"; storeErrors: number; next: AdvanceResult | { error: string }; feedErrors: number }
   /** M1.5 paused the project: the run stays queued (as M1.5's engine), nothing was called. */
-  | { status: "paused" }
+  | { status: "paused"; feedErrors: number }
   | { status: "already_finished"; runStatus: string; next: AdvanceResult | { error: string }; feedErrors: number };
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -49,6 +50,13 @@ function checkJob(raw: unknown): ReviewWorkerJob {
   let key: string;
   try { key = jobKeyOf(j.req); } catch { throw new RunFailure("missing_input", "review-worker-bad_job", false); }
   if (key !== j.jobKey) throw new RunFailure("missing_input", "review-worker-key_mismatch", false);
+  // The service request reviews and stores `request.head`, so it must be the head the key names (pre-review r2, M2).
+  // A tie-break's request is the c2-b-2b port's to check; a review's is c1's shape.
+  if (j.req.kind === "review") {
+    let r: { head: string; kind: string };
+    try { r = parseReviewRequest(j.request); } catch { throw new RunFailure("missing_input", "review-worker-bad_request", false); }
+    if (r.head !== j.req.head || r.kind !== j.req.kind) throw new RunFailure("missing_input", "review-worker-request_mismatch", false);
+  }
   return j as ReviewWorkerJob;
 }
 
@@ -87,6 +95,15 @@ async function after(deps: ReviewWorkerDeps, req: ReviewRunRequest, extra: Notic
   return { next, feedErrors };
 }
 
+/** True when the run row is still queued or running (a read that fails counts as open: the retry is safe). */
+async function rowOpen(deps: ReviewWorkerDeps, runId: string): Promise<boolean> {
+  try { const row = await deps.run.store.loadRun(runId); return !!row && (row.status === "queued" || row.status === "running"); } catch { return true; }
+}
+
+async function storedEvent(deps: ReviewWorkerDeps, runId: string): Promise<boolean> {
+  try { const ev = await deps.run.store.lastEvent(runId); return ev?.type === "status" && (ev.payload as { status?: unknown } | null)?.status === STORED; } catch { return false; }
+}
+
 /** Throws BullMQ's UnrecoverableError (through M1.5's `settleOutcome`): a review is never retried by the queue. */
 function failForGood(runId: string, errorType: RunErrorType, message: string): never {
   settleOutcome({ runId, status: "failed", errorType, retryable: false, countsAsAttempt: true, costUsd: 0, costEstimated: false, turns: 0, lastSeq: 0 });
@@ -117,27 +134,43 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown): Pro
         failForGood(runId, "provider_error", "review-store_failed");
       }
     }
-    // The verdict is stored, so the run succeeded: record it as c2-a's repeat path does (event, then row), counting
-    // failures. A row that already ended is left as it ended; the stored verdict is what the history reads.
+    // The verdict is stored, so the run succeeded: recorded exactly as c2-a's repeat path does for an unstored verdict
+    // (event, then the row finished `succeeded` whatever it was), failures counted.
     let storeErrors = 0;
     const { store } = deps.run;
     try { await store.appendEvent({ runId, seq: (await store.lastEventSeq(runId)) + 1, ts: Date.now(), type: "status", payload: { status: STORED } }); } catch { storeErrors += 1; }
-    try {
-      const row = await store.loadRun(runId);
-      if (row && (row.status === "queued" || row.status === "running")) await store.finishRun(runId, "succeeded", 1);
-    } catch { storeErrors += 1; }
+    try { await store.finishRun(runId, "succeeded", 1); } catch { storeErrors += 1; }
+    // A row left open would keep the PR busy for good once the job completes: retry instead (this path never calls).
+    if (storeErrors > 0 && await rowOpen(deps, runId)) throw new RunFailure("provider_error", "review-finish_failed", true);
     return { status: "recovered", storeErrors, ...(await after(deps, req, [])) };
   }
   const runJob: ReviewRunJob = { runId, projectId: req.projectId, round: req.round, kind: req.kind, request: job.request };
   let result: ReviewRunResult;
   if (req.kind === "tie-break" && deps.tieBreak) {
     // A throw from the port may come after Opus was paid; the queue retries plain errors, so it is settled for good.
-    try { result = await deps.tieBreak(runJob); } catch { failForGood(runId, "internal", "review-tiebreak_threw"); }
+    try { result = await deps.tieBreak(runJob); } catch {
+      await after(deps, req, [notice(req, `Review run failed for pull request ${req.prNumber}`, `Run ${runId} (tie-break) ended with review-tiebreak_threw; it is not retried automatically.`)]);
+      failForGood(runId, "internal", "review-tiebreak_threw");
+    }
   } else {
     result = await runReview(deps.run, runJob);
   }
-  if (result.status === "paused") return { status: "paused" };
-  if (result.status === "succeeded") return { status: "succeeded", ...(await after(deps, req, [])) };
+  if (result.status === "paused") {
+    let feedErrors = 0;
+    try { await deps.feed(notice(req, `Review waits for pull request ${req.prNumber}`, `Run ${runId} was not started: the project is paused. It starts again when the project is resumed.`)); } catch { feedErrors = 1; }
+    return { status: "paused", feedErrors };
+  }
+  if (result.status === "succeeded") {
+    // c2-a stored the verdict but a row write failed. A completed job is never delivered again, so a row left open
+    // would keep the PR busy for good: with the `review-stored` event written, the retry's repeat path finishes it
+    // (no call, no charge); without it, a retry would end a stored verdict as interrupted, so the feed says so instead.
+    const extra: NoticeInput[] = [];
+    if (result.storeErrors > 0 && await rowOpen(deps, runId)) {
+      if (await storedEvent(deps, runId)) throw new RunFailure("provider_error", "review-finish_failed", true);
+      extra.push(notice(req, `Review run left open for pull request ${req.prNumber}`, `Run ${runId}: the verdict is stored but the run record could not be closed; the pull request shows as busy until it is.`));
+    }
+    return { status: "succeeded", storeErrors: result.storeErrors, ...(await after(deps, req, extra)) };
+  }
   if (result.status === "already_finished") return { status: "already_finished", runStatus: result.runStatus, ...(await after(deps, req, [])) };
   if (result.reason === "review-marker_failed") {
     // Before any call: nothing was spent. Whether the write failed or only its reply was lost cannot be told apart, so
@@ -147,7 +180,9 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown): Pro
   const extra: NoticeInput[] = [];
   if (result.unstored) {
     try { await deps.saveResult({ unstored: result.unstored }); } catch {
-      extra.push(notice(req, `Paid review verdict at risk for pull request ${req.prNumber}`, `Run ${runId}: the verdict could not be stored or saved to the job (verdict store, run store and queue all failed). Check the run's error event.`));
+      extra.push(notice(req, `Paid review verdict at risk for pull request ${req.prNumber}`, result.storeErrors > 0
+        ? `Run ${runId}: the verdict could not be stored, kept in the run record, or saved to the job. It may be lost.`
+        : `Run ${runId}: the verdict could not be stored or saved to the job; it is kept in the run's error event.`));
     }
   }
   extra.push(notice(req, `Review run failed for pull request ${req.prNumber}`, `Run ${runId} (${req.kind}) ended with ${result.reason}; it is not retried automatically.`));
