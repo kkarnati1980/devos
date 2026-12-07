@@ -123,6 +123,18 @@ export class PrismaRunStore implements RunStore {
     });
   }
 
+  /** Conditional UPDATEs in one transaction: applies only while the row is open; reports whether it applied. */
+  markRunningIfOpen(runId: string): Promise<boolean> {
+    return this.tx(async (tx) => {
+      const open = { in: [...OPEN_RUN_STATUSES] };
+      // The first start keeps its time: a row without `startedAt` gets one, any other open row only its status.
+      const first = await tx.run.updateMany({ where: { id: runId, status: open, startedAt: null }, data: { status: "running", startedAt: new Date() } });
+      if (first.count === 1) return true;
+      const again = await tx.run.updateMany({ where: { id: runId, status: open }, data: { status: "running" } });
+      return again.count === 1;
+    });
+  }
+
   /** One conditional UPDATE: applies only while the row is open; reports whether it applied. */
   async finishOpenRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<boolean> {
     assertEndStatus(status);
