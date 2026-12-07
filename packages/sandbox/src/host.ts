@@ -166,7 +166,7 @@ export function listenPrivate(server: Server, socketPath: string, mode = 0o660):
       server.listen(inner, () => {
         server.off("error", failed);
         try {
-          chownSync(inner, process.getuid?.() ?? 0, group);
+          chownSync(inner, -1, group); // -1: the owner stays the launcher
           chmodSync(inner, mode);
           renameSync(inner, socketPath);
         } catch (e) { server.close(); failed(e); return; }

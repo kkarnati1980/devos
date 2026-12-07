@@ -135,19 +135,23 @@ test("AT8 (decision 1, Codex PR387-r1/r3): the socket is bound in private and pu
   assert.equal(srv3.listening, false);
   assert.equal(process.umask(), 0, "the umask is untouched throughout");
   // Codex PR388-r1 (medium): the group comes from the public directory explicitly, not from setgid inheritance (the
-  // private directory's 0700 clears its setgid bit). As root (the launcher's case) the public directory gets a foreign
-  // group with setgid, as the installer sets it; as non-root (CI) only the test's own group is available.
-  if (process.getuid?.() === 0) {
+  // private directory's 0700 clears its setgid bit). The public directory gets a group other than the process's own,
+  // with setgid, as the installer sets it: as root a foreign one; otherwise (CI) a supplementary group of the test user
+  // (pre-review PR388 r2, low: with only the process's own group the check could not fail).
+  const isRoot = process.getuid?.() === 0;
+  const other = isRoot ? 4242 : (process.getgroups?.() ?? []).find((g) => g !== process.getegid());
+  if (other === undefined) t.diagnostic("no group other than the process's own: the explicit-group case is skipped");
+  else {
     const { chownSync } = await import("node:fs");
     const pub = path.join(tmp, "pub");
     mkdirSync(pub);
-    chownSync(pub, 0, 4242);
+    chownSync(pub, -1, other);
     chmodSync(pub, 0o2750);
     const srv4 = createServer();
     t.after(() => srv4.close());
     await listenPrivate(srv4, path.join(pub, "sandbox.sock"));
     const st = statSync(path.join(pub, "sandbox.sock"));
-    assert.deepEqual([st.uid, st.gid, st.mode & 0o777], [0, 4242, 0o660], "root-owned, the directory's group, 0660");
+    assert.deepEqual([st.uid, st.gid, st.mode & 0o777], [process.getuid(), other, 0o660], "the launcher's own, the directory's group, 0660");
     assert.deepEqual(readdirSync(pub), ["sandbox.sock"]);
   }
 });
