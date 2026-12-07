@@ -72,6 +72,8 @@ export const STORED = "review-stored";
 
 /** The largest USD amount M1.5's cost_entry.usd (Decimal(12,6)) holds, rounded down to a whole cent. */
 export const MAX_USD = 999_999.99;
+/** The smallest USD amount cost_entry.usd stores as non-zero (one micro-dollar): anything smaller would be written as 0. */
+export const MIN_USD = 0.000001;
 
 function costOf(u: ReviewUsage, prices: Readonly<Record<string, CodexPrice>>, estimateUsd: number): number {
   const p = prices && typeof prices === "object" && Object.prototype.hasOwnProperty.call(prices, u.model) ? prices[u.model] : undefined;
@@ -81,7 +83,7 @@ function costOf(u: ReviewUsage, prices: Readonly<Record<string, CodexPrice>>, es
   const usd = (u.inputTokens * p.input + u.cacheReadTokens * p.cachedInput + u.outputTokens * p.output) / 1_000_000;
   // Design note "Every value written is one the store holds": a priced review is never free, and a cost the
   // cost_entry.usd column (Decimal(12,6)) cannot hold is charged the estimate instead of failing the write.
-  return Number.isFinite(usd) && usd > 0 && usd <= MAX_USD ? usd : estimateUsd;
+  return Number.isFinite(usd) && usd >= MIN_USD && usd <= MAX_USD ? usd : estimateUsd;
 }
 
 /**
@@ -102,7 +104,7 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // Checked first, so the interrupted path never charges a malformed estimate either. A bad estimate is the worker's
   // configuration, not the run's: nothing is written (an ended run is never rewritten), nothing is called.
   // The estimate is charged as is, so it is never zero (a review always costs money) and always fits cost_entry.usd.
-  if (typeof deps.estimateUsd !== "number" || !Number.isFinite(deps.estimateUsd) || deps.estimateUsd <= 0 || deps.estimateUsd > MAX_USD) {
+  if (typeof deps.estimateUsd !== "number" || !Number.isFinite(deps.estimateUsd) || deps.estimateUsd < MIN_USD || deps.estimateUsd > MAX_USD) {
     return { status: "failed", reason: "review-bad_estimate", errorType: "missing_input", retryable: false, storeErrors: 0 };
   }
   if ((await store.lastEventSeq(runId)) > 0) return repeat(deps, job);

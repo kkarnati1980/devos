@@ -157,7 +157,7 @@ test("a bad job is a final missing_input before any call; c2-a refuses non-revie
     assert.equal(d.store.events.length, 0);
   }
   // A bad estimate is the worker's configuration: final, and nothing is written, so no run is rewritten.
-  for (const est of [-1, Number.NaN, 0, 1_000_000]) {
+  for (const est of [-1, Number.NaN, 0, 1e-13, 1_000_000]) {
     for (const status of ["queued", "succeeded"]) {
       const st = seeded();
       st.runs.get("run-1").status = status;
