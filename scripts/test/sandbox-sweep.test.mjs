@@ -451,3 +451,31 @@ test("AT9 (Codex PR389-r1): a held run whose cleanup removal or label check is s
     assert.deepEqual((await l.sweep()).freed, [run(1)], `${what}: freed once it settles`);
   }
 });
+
+test("AT9 (c2-b, design note \"A restart leaves no orphan\"): the start-up sweep removes every labelled object whatever its age, by id, and still proves each one", async () => {
+  const objs = new Map([
+    [id("1"), { kind: "container", run: run(1), created: NOW - 1_000 }],
+    [id("2"), { kind: "network", run: run(1), created: NOW - 1_000 }],
+    [id("3"), { kind: "container", run: run(2), created: NOW - 2 * AGE }],
+    [id("5"), { kind: "container", run: undefined, created: NOW - 1_000 }],
+    [id("6"), { kind: "network", run: undefined, created: NOW - 1_000 }],
+    [id("7"), { kind: "container", run: "not-a-uuid", created: NOW - 1_000 }],
+  ]);
+  const fd = fakeDocker(objs);
+  const { l, logs } = launcher(fd);
+  const r = await l.startupSweep();
+  assert.deepEqual(r, { removed: [id("1"), id("3"), id("2")], freed: [], failed: 1 });
+  assert.deepEqual([...objs.keys()], [id("5"), id("6"), id("7")], "unlabelled objects and an unproved label are kept");
+  assert.deepEqual(removals(fd.calls), [["rm", "-f", id("1")], ["rm", "-f", id("3")], ["network", "rm", "-f", id("2")]]);
+  for (const a of fd.calls) assert.ok(!a.includes(id("5")) && !a.includes(id("6")), `unlabelled object never touched: ${a.join(" ")}`);
+  assert.ok(logs.some((e) => e.event === "sweep-failed" && e.reason === "container-inspect"));
+  // Only once, and only on a fresh launcher: never again, and never after a request.
+  await assert.rejects(l.startupSweep());
+  const other = launcher(fakeDocker(new Map()));
+  assert.equal((await other.l.handle({ op: "list" })).ok, true);
+  await assert.rejects(other.l.startupSweep());
+  // The periodic sweep keeps its age rule: a young labelled object is kept.
+  objs.set(id("8"), { kind: "container", run: run(3), created: NOW - 1_000 });
+  assert.deepEqual((await l.sweep()).removed, []);
+  assert.ok(objs.has(id("8")));
+});

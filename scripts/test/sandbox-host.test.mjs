@@ -251,3 +251,34 @@ test("AT8 (decision 5, Codex PR376-r2): the key source must be a regular file of
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("c2-b (c1-b v4 pre-review, nit): sweepBindDirs removes only leftover .sandboxd-bind-* directories, never through a symlink", async (t) => {
+  const { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, readdirSync, existsSync, rmSync: rm } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { sweepBindDirs } = await import("../../packages/sandbox/dist/index.js");
+  const dir = mkdtempSync(join(tmpdir(), "sbd-binds-"));
+  const outside = mkdtempSync(join(tmpdir(), "sbd-outside-"));
+  t.after(() => { rm(dir, { recursive: true, force: true }); rm(outside, { recursive: true, force: true }); });
+  mkdirSync(join(dir, ".sandboxd-bind-a1"));
+  writeFileSync(join(dir, ".sandboxd-bind-a1", "sock"), "");
+  mkdirSync(join(dir, ".sandboxd-bind-b2"));
+  writeFileSync(join(dir, ".sandboxd-bind-file"), "keep");
+  writeFileSync(join(outside, "precious"), "keep");
+  symlinkSync(outside, join(dir, ".sandboxd-bind-link"));
+  mkdirSync(join(dir, "keys"));
+  writeFileSync(join(dir, "sandbox.sock"), "");
+  assert.equal(sweepBindDirs(join(dir, "sandbox.sock")), 0);
+  assert.deepEqual(readdirSync(dir).sort(), [".sandboxd-bind-file", ".sandboxd-bind-link", "keys", "sandbox.sock"]);
+  assert.ok(existsSync(join(outside, "precious")), "a symlink is never followed");
+  // An unreadable directory counts as one failure and throws nothing.
+  assert.equal(sweepBindDirs(join(dir, "missing", "sandbox.sock")), 1);
+});
+
+test("c2-b: the entry point sweeps bind directories and runs the start-up sweep before the socket listens", () => {
+  const src = readFileSync(new URL("../../packages/sandbox/src/sandboxd-main.ts", import.meta.url), "utf8");
+  const binds = src.indexOf("sweepBindDirs(SOCKET)");
+  const startup = src.indexOf("await launcher.startupSweep()");
+  const listen = src.search(/^listenPrivate\(server, SOCKET\)/m);
+  assert.ok(binds > 0 && startup > binds && listen > startup, "bind sweep, then start-up sweep, then listen");
+});

@@ -1141,3 +1141,60 @@ test("AT8 (c1-a-iii): a non-finite or non-positive requestIdleMs falls back to t
     rmSync(sockPath, { force: true });
   }
 });
+
+test("AT8 (c2-b, design note \"A request has a whole-time limit\"): a request dripped byte by byte is closed at the total limit", { timeout: 10_000 }, async (t) => {
+  // The idle limit (1 s) is never reached between bytes (every 40 ms); only the 300 ms total limit can close it.
+  const { l } = launcher(fakeDocker(), { requestIdleMs: 1_000, requestTotalMs: 300 });
+  const srv = l.server();
+  const sockPath = path.join(os.tmpdir(), `sbd-total-${process.pid}.sock`);
+  rmSync(sockPath, { force: true });
+  const clients = [];
+  const drips = [];
+  t.after(() => { for (const h of drips) clearInterval(h); for (const x of clients) x.destroy(); srv.close(); rmSync(sockPath, { force: true }); });
+  srv.listen(sockPath);
+  await once(srv, "listening");
+  const t0 = performance.now();
+  const out = await askOn(sockPath, clients, (c) => {
+    const req = `${JSON.stringify({ op: "list" })}`; // never a newline
+    let i = 0;
+    const h = setInterval(() => { if (c.destroyed) return; c.write(req[i % req.length]); i += 1; }, 40);
+    drips.push(h);
+  });
+  const took = performance.now() - t0;
+  assert.equal(out, "", "no answer: the request never arrived whole");
+  assert.ok(took >= 250 && took < 900, `closed at the total limit, not the idle limit (${Math.round(took)} ms)`);
+  // Out-of-range overrides fall back to the 10 s default; an override can only tighten it.
+  for (const requestTotalMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 20_000]) {
+    assert.equal(launcher(fakeDocker(), { requestTotalMs }).l.requestTotalMs, 10_000, String(requestTotalMs));
+  }
+  assert.equal(launcher(fakeDocker(), { requestTotalMs: 300 }).l.requestTotalMs, 300);
+});
+
+test("AT8 (c2-b, c1 pre-review low): open connections are capped; one beyond the cap is closed at once, and a freed place is reused", { timeout: 10_000 }, async (t) => {
+  const { l } = launcher(fakeDocker(), { requestIdleMs: 2_000, maxConnections: 2 });
+  const srv = l.server();
+  assert.equal(srv.maxConnections, 2);
+  for (const maxConnections of [0, -1, 1.5, Number.NaN, 17]) assert.equal(launcher(fakeDocker(), { maxConnections }).l.server().maxConnections, 16, String(maxConnections));
+  assert.equal(launcher(fakeDocker()).l.server().maxConnections, 16, "the default cap");
+  const sockPath = path.join(os.tmpdir(), `sbd-cap-${process.pid}.sock`);
+  rmSync(sockPath, { force: true });
+  const clients = [];
+  t.after(() => { for (const x of clients) x.destroy(); srv.close(); rmSync(sockPath, { force: true }); });
+  srv.listen(sockPath);
+  await once(srv, "listening");
+  // Two silent connections take both places.
+  for (let i = 0; i < 2; i++) { const c = net.connect(sockPath); clients.push(c); c.on("error", () => {}); await once(c, "connect"); }
+  const count = () => new Promise((r) => srv.getConnections((_e, n) => r(n)));
+  for (let i = 0; i < 100 && (await count()) < 2; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(await count(), 2);
+  // A third is closed by the server without an answer, well before the idle limit.
+  const t0 = performance.now();
+  const third = await askOn(sockPath, clients, (c) => { c.on("error", () => {}); c.write(`${JSON.stringify({ op: "list" })}\n`); });
+  assert.equal(third, "", "beyond the cap: closed, no answer");
+  assert.ok(performance.now() - t0 < 1_500, "closed at once, not at the idle limit");
+  // Freeing one place lets the next connection be served.
+  clients[0].destroy();
+  for (let i = 0; i < 100 && (await count()) > 1; i++) await new Promise((r) => setTimeout(r, 10));
+  const fourth = await askOn(sockPath, clients, (c) => c.end(`${JSON.stringify({ op: "list" })}\n`));
+  assert.equal(fourth, '{"ok":true,"runs":[]}\n');
+});

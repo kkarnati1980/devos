@@ -2,7 +2,7 @@
 // catalogue the installer wrote, listens on its unix socket and logs one JSON line per run event.
 import { readFileSync } from "node:fs";
 import { Launcher } from "./launcher.js";
-import { dockerCli, fileKeys, listenPrivate, SWEEP_LISTING_OUTPUT } from "./host.js";
+import { dockerCli, fileKeys, listenPrivate, sweepBindDirs, SWEEP_LISTING_OUTPUT } from "./host.js";
 import { KEY_RUN_ROOT } from "./plan.js";
 
 const CATALOGUE = "/root/.devos/sandbox/catalogue.json";
@@ -31,6 +31,19 @@ try {
   process.exit(1);
 }
 const server = launcher.server();
+const line = (e: Record<string, unknown>): void => { process.stderr.write(`${JSON.stringify(e)}\n`); };
+// DEVOS-290 c2-b: before the socket listens, leftover private bind directories of a killed start-up are removed, and the
+// start-up sweep removes every labelled container and network of the previous process, whatever its age (decision 8's
+// "launcher restart"; design note "A restart leaves no orphan"). Neither stops the start: what they cannot remove is
+// logged, and the periodic sweep removes the objects once they age out.
+const bindFailed = sweepBindDirs(SOCKET);
+if (bindFailed > 0) line({ event: "sandboxd-bind-sweep-failed", count: bindFailed });
+try {
+  const r = await launcher.startupSweep();
+  line({ event: "sandboxd-startup-sweep", removed: r.removed.length, failed: r.failed });
+} catch {
+  line({ event: "sandboxd-startup-sweep", removed: 0, failed: 1 });
+}
 // Codex PR387-r1 and r3 (medium): the socket is bound in a private directory, given mode 0660 and only then renamed onto
 // SOCKET (design note "Bind in private, publish by rename"). A failed start-up (the private directory, the listen, the
 // chmod or the rename) exits 1 with the fixed line.

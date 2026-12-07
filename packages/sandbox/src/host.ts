@@ -2,7 +2,7 @@
 // drivers behind c1-a's injected seams. `dockerCli` is the `DockerRun` that reaches the `docker` binary; `fileKeys` is the
 // `RunKeys` that writes and removes each run's model-key copy. `sandboxd-main.ts` wires both into the `Launcher`.
 import { spawn } from "node:child_process";
-import { chmodSync, chownSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, chownSync, lstatSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Server } from "node:net";
 import type { DockerResult, DockerRun, RunKeys } from "./launcher.js";
@@ -200,4 +200,26 @@ export function listenPrivate(server: Server, socketPath: string, mode = 0o660):
       failed(e);
     }
   });
+}
+
+/**
+ * DEVOS-290 c2-b (c1-b v4 pre-review, nit): a kill between `mkdtemp` and the rename in `listenPrivate` leaves a private
+ * `.sandboxd-bind-*` directory beside the socket. At start-up, before `listenPrivate`, every such entry that is a real
+ * directory (`lstat`, so a symlink is never followed) is removed; nothing else in the directory is touched. Returns the
+ * number of entries it could not remove (the directory itself unreadable counts as one).
+ */
+export function sweepBindDirs(socketPath: string): number {
+  const dir = dirname(socketPath);
+  let names: string[];
+  try { names = readdirSync(dir); } catch { return 1; }
+  let failed = 0;
+  for (const n of names) {
+    if (!n.startsWith(".sandboxd-bind-")) continue;
+    const p = join(dir, n);
+    try {
+      if (!lstatSync(p).isDirectory()) continue;
+      rmSync(p, { recursive: true, force: true });
+    } catch { failed += 1; }
+  }
+  return failed;
 }

@@ -52,6 +52,10 @@ export interface LauncherOptions {
   sweepDocker?: DockerRun;
   /** Each kind's share of a sweep on the launcher's clock (default 3 minutes, so a sweep ends inside the 10-minute interval). */
   sweepBudgetMs?: number;
+  /** A socket request must arrive whole within this many ms of the connection (default 10 s; design note "A request has a whole-time limit"). */
+  requestTotalMs?: number;
+  /** Open socket connections at most (default 16); the server drops a connection beyond it at once. */
+  maxConnections?: number;
 }
 /**
  * Design note "A result is proved, not presumed" (Codex PR383-r2): a cleanup call confirms anything only with a result of
@@ -88,6 +92,10 @@ const CALL_MS = 30_000;
 const RM_MS = 60_000;
 const REQUEST_IDLE_MS = 5_000;
 const MAX_REQUEST = 4096;
+// DEVOS-290 c2-b (c1 pre-review, low): a request must arrive whole within 10 s of the connection, however it is dripped,
+// and at most 16 connections are open at once (2 starts and their cancels, plus status and list, fit well inside).
+const REQUEST_TOTAL_MS = 10_000;
+const MAX_CONNECTIONS = 16;
 /** Node's largest timer delay; a longer one fires at once. */
 const MAX_TIMER_MS = 2_147_483_647;
 /** The launcher's own backstop on a driver call runs this long past the limit it gives the driver. */
@@ -521,7 +529,13 @@ export class Launcher {
   get callMs(): number { return this.#callMs; }
   /** The socket's idle limit in use (read by the tests). */
   get requestIdleMs(): number { return this.#idleMs; }
+  /** The socket's whole-request limit in use (read by the tests). */
+  get requestTotalMs(): number { return this.#totalMs; }
   readonly #idleMs: number;
+  readonly #totalMs: number;
+  readonly #maxConns: number;
+  /** True until the first request or the start-up sweep: only a fresh launcher may run the start-up sweep. */
+  #fresh = true;
   readonly #cat: Catalogue;
   #held = 0;
   readonly #ended: string[] = [];
@@ -545,6 +559,11 @@ export class Launcher {
     // A non-finite or non-positive idle limit would leave a silent client holding its socket (c1-a-iii).
     const idle = wholeMs(o.requestIdleMs, REQUEST_IDLE_MS);
     this.#idleMs = Number.isFinite(idle) && idle > 0 && idle <= MAX_TIMER_MS ? idle : REQUEST_IDLE_MS;
+    // Like the idle limit: only a whole, positive limit up to the default is taken, so an override can only tighten it.
+    const total = wholeMs(o.requestTotalMs, REQUEST_TOTAL_MS);
+    this.#totalMs = Number.isFinite(total) && total > 0 && total <= REQUEST_TOTAL_MS ? total : REQUEST_TOTAL_MS;
+    const mc = o.maxConnections ?? MAX_CONNECTIONS;
+    this.#maxConns = Number.isInteger(mc) && mc >= 1 && mc <= MAX_CONNECTIONS ? mc : MAX_CONNECTIONS;
     // Pre-review PR383-r2 (low): a non-finite or non-positive override would lose the label check's one budget.
     const rm = wholeMs(o.rmTimeoutMs, RM_MS);
     // Codex PR386-r1 (low): past Node's timer limit, less the backstop margin, the bound would fire at once. The limits are
@@ -624,7 +643,22 @@ export class Launcher {
     this.#sweeping = p;
     return p;
   }
-  async #sweep(): Promise<SweepResult> {
+  /**
+   * Decision 8's "launcher restart" (DEVOS-290 c2-b; design note "A restart leaves no orphan"): before the socket listens,
+   * one sweep removes every labelled container and network whatever its age. The new process holds no run (only a fresh
+   * launcher may call this: before any request and only once) and the unit runs one instance, so every labelled object
+   * is an orphan of the previous process. Every other rule of the sweep holds: listed by label only, each object removed
+   * by its full id only after its own inspection proved its id, a uuid run label and a parseable time, each kind within
+   * its share. What one pass cannot reach is removed by the periodic sweep once it is older than the cap plus 5 minutes.
+   */
+  startupSweep(): Promise<SweepResult> {
+    if (!this.#fresh || this.runs.size > 0 || this.#sweeping) return Promise.reject(new Error("startup sweep needs a fresh launcher"));
+    this.#fresh = false;
+    const p = this.#sweep(true).finally(() => { this.#sweeping = null; });
+    this.#sweeping = p;
+    return p;
+  }
+  async #sweep(anyAge = false): Promise<SweepResult> {
     const ageMs = (this.#cat.caps.wallMinutes * 60_000) + SWEEP_GRACE_MS;
     const out: SweepResult = { removed: [], freed: [], failed: 0 };
     const fail = (reason: string): void => {
@@ -670,7 +704,7 @@ export class Launcher {
         const created = m ? Date.parse(m[3] as string) : Number.NaN;
         if (!m || m[1] !== id || !UUID.test(m[2] as string) || !Number.isFinite(created)) { fail(`${k.kind}-inspect`); continue; }
         const runId = m[2] as string;
-        if (this.#wallNow() - created <= ageMs || live(runId)) continue;
+        if ((!anyAge && this.#wallNow() - created <= ageMs) || live(runId)) continue;
         if ((await ask([...k.rm, id], this.rmMs)) === null) { fail(`${k.kind}-rm`); continue; }
         out.removed.push(id);
         try { this.log({ runId, event: "swept", reason: k.kind }); } catch { /* best effort */ }
@@ -687,6 +721,7 @@ export class Launcher {
   }
 
   async handle(raw: unknown): Promise<Answer> {
+    this.#fresh = false;
     let req;
     // Codex PR381-r1 (low): the request is copied to plain data first, so an accessor read twice cannot change a value
     // between its check and its use (a socket request is already plain JSON).
@@ -716,9 +751,14 @@ export class Launcher {
   /** One JSON request per connection, newline-terminated, at most 4 KiB with its newline, idle-timed; one answer, then close. */
   server(): net.Server {
     // Codex PR376-r1: half-open allowed, so a client that sends its request and then ends its side still gets the answer.
-    return net.createServer({ allowHalfOpen: true }, (sock) => {
+    const srv = net.createServer({ allowHalfOpen: true }, (sock) => {
       let buf = Buffer.alloc(0);
       let done = false;
+      // Design note "A request has a whole-time limit" (c1 pre-review, low): the idle timer restarts on every byte, so a
+      // client could drip a request for ever; a whole request must also arrive within the total limit of the connection.
+      const whole = setTimeout(() => { if (!done) sock.destroy(); }, this.#totalMs);
+      whole.unref();
+      sock.on("close", () => clearTimeout(whole));
       let answered = false;
       let cutting = false;
       // Bytes after the answer end the connection, but never before the answer has left (pre-review PR386-r2, low):
@@ -768,5 +808,8 @@ export class Launcher {
         void this.handle(v).then(reply, () => reply({ ok: false, error: "internal" }));
       });
     });
+    // c1 pre-review (low): open connections are capped; Node closes a connection beyond the cap as it is accepted.
+    srv.maxConnections = this.#maxConns;
+    return srv;
   }
 }
