@@ -440,3 +440,27 @@ test("c1 v4 (design note \"One project identity per job\"): the slug is looked u
   assert.equal((await runReview(deps(ok, call), job())).status, "succeeded");
   assert.equal(calls, 1);
 });
+
+test("a dead-letter retry whose verdict was stored but whose row stayed failed finishes succeeded, with no call", async () => {
+  const store = seeded();
+  store.runs.get("run-1").status = "failed";
+  await store.appendEvent({ runId: "run-1", seq: 1, ts: Date.now(), type: "status", payload: { status: "review-calling", headSha: HEAD, round: 0 } });
+  await store.appendEvent({ runId: "run-1", seq: 2, ts: Date.now(), type: "error", payload: { reason: "review-store_failed", headSha: HEAD, round: 0, unstored: { projectId: PID, headSha: HEAD, round: 0, verdict: PASS } } });
+  await store.appendEvent({ runId: "run-1", seq: 3, ts: Date.now(), type: "status", payload: { status: "review-stored" } });
+  let calls = 0;
+  const out = await runReview(deps(store, async () => { calls++; return { status: "error", reason: "closed" }; }), job());
+  assert.equal(calls, 0);
+  assert.deepEqual(out, { status: "already_finished", runStatus: "succeeded" });
+  assert.equal(store.runs.get("run-1").status, "succeeded");
+  assert.equal(store.costs.length, 0);
+});
+
+test("usage the run store cannot hold (int4) is bad_reply: nothing stored, the estimate charged", async () => {
+  const store = seeded();
+  const rows = [];
+  const out = await runReview(deps(store, async () => ({ status: "verdict", usage: { ...U, inputTokens: 2_147_483_648 }, verdict: PASS }), async (r) => { rows.push(r); }), job());
+  assert.equal(out.reason, "review-bad_reply");
+  assert.equal(rows.length, 0);
+  assert.equal(store.telemetry.length, 0);
+  assert.deepEqual(store.costs.map((c) => c.usd), [0.12]);
+});

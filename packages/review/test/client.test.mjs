@@ -497,7 +497,9 @@ test("M3.4-c2-a (design note \"A review is a run\"): a verdict whose spend canno
   for (const res of [{ status: "verdict", verdict: PASS }, { status: "verdict", verdict: PASS, usage: { ...USAGE, outputTokens: -1 } },
     { status: "verdict", verdict: PASS, usage: new Proxy({ ...USAGE }, {}) }, { status: "verdict", verdict: PASS, usage: { ...USAGE, outputTokens: -0 } },
     { status: "verdict", verdict: PASS, usage: Object.defineProperty({ ...USAGE }, "model", { get: () => "m", enumerable: true }) },
-    { status: "error", reason: "timeout", usage: USAGE }, { status: "error", reason: "bad_verdict", usage: { ...USAGE, model: "" } }]) {
+    { status: "error", reason: "timeout", usage: USAGE }, { status: "error", reason: "bad_verdict", usage: { ...USAGE, model: "" } },
+    { status: "verdict", verdict: PASS, usage: { ...USAGE, inputTokens: 2_147_483_648 } },
+    { status: "verdict", verdict: PASS, usage: { ...USAGE, inputTokens: 2_000_000_000, cacheReadTokens: 200_000_000 } }]) {
     assert.deepEqual(await runReviewJob({ slugOf: SLUG_OF, call: async () => res, record }, { projectId: PID, round: 1, request: COMMIT }), { status: "error", reason: "bad_reply", retry: false });
   }
   assert.equal(rows.length, 0);

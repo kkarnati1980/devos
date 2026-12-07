@@ -63,6 +63,9 @@ const USAGE_KEYS = ["model", "inputTokens", "outputTokens", "cacheReadTokens", "
  * every count a non-negative safe integer (never -0). Anything else throws `ReviewError("bad_input")`; callers turn that
  * into `bad_reply`, because a review whose spend cannot be tagged would hide its cost.
  */
+/** The largest token count M1.5's int4 columns hold. */
+export const MAX_TOKENS = 2_147_483_647;
+
 export function parseUsage(raw: unknown): ReviewUsage {
   let vals: unknown[];
   try { vals = readExact(raw, USAGE_KEYS, "usage"); } catch (e) {
@@ -71,8 +74,11 @@ export function parseUsage(raw: unknown): ReviewUsage {
   }
   const [model, ...counts] = vals;
   if (typeof model !== "string" || model.length === 0 || model.length > 100) throw new ReviewError("bad_input", "usage.model must be 1..100 characters");
-  if (!counts.every((n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && !Object.is(n, -0))) throw new ReviewError("bad_input", "usage counts must be non-negative integers");
+  // M1.5 stores token counts as int4 (run_telemetry, cost_entry), and telemetry's contextTokens is input + cache read:
+  // a count the store would refuse is refused here, before the verdict is stored, so a paid review is never untagged.
+  if (!counts.every((n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && n <= MAX_TOKENS && !Object.is(n, -0))) throw new ReviewError("bad_input", `usage counts must be integers in 0..${MAX_TOKENS}`);
   const [inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens] = counts as number[];
+  if (inputTokens! + cacheReadTokens! > MAX_TOKENS) throw new ReviewError("bad_input", "usage inputTokens + cacheReadTokens is too large");
   return Object.freeze({ model, inputTokens: inputTokens!, outputTokens: outputTokens!, cacheReadTokens: cacheReadTokens!, cacheWriteTokens: cacheWriteTokens! });
 }
 

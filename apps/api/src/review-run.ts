@@ -183,7 +183,9 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
   const ev = await store.lastEvent(runId);
   // The verdict was stored but the row was not finished: finish it, never call, never charge again.
   if (ev?.type === "status" && (ev.payload as { status?: unknown } | null)?.status === STORED) {
-    if (run?.status === "failed" || run?.status === "cancelled" || run?.status === "limit_hit") return { status: "already_finished", runStatus: run.status };
+    // A cancelled or limit_hit run keeps its end; a `failed` row here is a dead-letter retry whose store succeeded but
+    // whose `finishRun` did not, and `review-stored` is only written after a stored verdict, so it finishes `succeeded`.
+    if (run?.status === "cancelled" || run?.status === "limit_hit") return { status: "already_finished", runStatus: run.status };
     if (!run) return { status: "already_finished", runStatus: "missing" };
     // A failed row write leaves the next delivery on this same path; nothing is spent either way.
     try { await store.finishRun(runId, "succeeded", 1); } catch { /* retried by the next delivery */ }
