@@ -1,7 +1,7 @@
 // M3.4-c2-a (docs/modules/M3.4.md, design note "A review is a run, and the run records how it ended"): one review
 // call is one M1.5 run. The run row records how the call ended: a stored verdict with its tagged tokens and cost, or a
 // final `error` the queue dead-letters. Nothing here retries a call (decision 8: a review costs money).
-import { ReviewError, runReviewJob, type ReviewJobDeps, type ReviewJobOutcome, type ReviewUsage } from "@devos/review";
+import { ReviewError, parseReviewRequest, runReviewJob, type ReviewJobDeps, type ReviewJobOutcome, type ReviewUsage } from "@devos/review";
 import type { CodexPrice, RunErrorType, RunStore } from "@devos/run-engine";
 
 /** The kinds of call the host review service answers (decision 8). c2-a sends `review`; c2-b adds the others. */
@@ -27,13 +27,16 @@ export interface ReviewRunJob { runId: string; projectId: string; round: number;
 type Unstored = Extract<ReviewJobOutcome, { reason: "store_failed" }>["unstored"];
 
 /**
- * `unstored` and `usage` travel in the result too, so a paid verdict reaches the queue's failed-job record even when the
- * run store is down; `storeErrors` counts run-store writes that failed after the call (the result stays final).
+ * `unstored` and `usage` travel in the result for the caller's log; the durable copy of an unstored verdict is the run's
+ * error event (a double outage that loses both is a known gap, carried to c2-b). `storeErrors` counts run-store writes
+ * that failed after the call (the result stays final).
  */
 export type ReviewRunResult =
   | { status: "succeeded"; verdict: "PASS" | "CHANGES_REQUESTED"; storeErrors: number }
-  /** A repeat delivery of a run that already ended: nothing was written, nothing was called. */
-  | { status: "already_finished"; runStatus: "succeeded" | "failed" }
+  /** A run that already ended (or has no run row): nothing was written, nothing was called. */
+  | { status: "already_finished"; runStatus: "succeeded" | "failed" | "cancelled" | "limit_hit" | "missing" }
+  /** M1.5 paused the project (budget): no call, nothing written; the run stays queued until KK resumes it. */
+  | { status: "paused" }
   | { status: "failed"; reason: string; errorType: RunErrorType; retryable: false; storeErrors: number; usage?: ReviewUsage; unstored?: Unstored };
 
 /** Reasons where the request never reached Codex, so nothing was spent. */
@@ -65,6 +68,13 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   const { runId, projectId, round, kind, request } = job;
   // Before the call a throw is safe (nothing was spent), but a refused job is still final, never retried.
   if ((await store.lastEventSeq(runId)) > 0) return repeat(deps, job);
+  // M1.5's pre-run checks: only a queued or running run of an unpaused project may spend.
+  const row = await store.loadRun(runId);
+  if (!row) return { status: "already_finished", runStatus: "missing" };
+  if (row.status !== "queued" && row.status !== "running") return { status: "already_finished", runStatus: row.status };
+  if (await store.isProjectPaused(projectId)) return { status: "paused" };
+  // The request is checked before the marker, so a bad job never looks like an interrupted, possibly paid call.
+  try { parseReviewRequest(request); } catch (e) { return fail(store, runId, "missing_input", e instanceof ReviewError ? e.code : "bad_input", {}); }
   await store.markRunning(runId);
   if (typeof deps.estimateUsd !== "number" || !Number.isFinite(deps.estimateUsd) || deps.estimateUsd < 0) return fail(store, runId, "missing_input", "bad_estimate", {});
   let tag: "review" | "standard_selection";
@@ -118,12 +128,13 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
   const { store } = deps;
   const { runId } = job;
   const run = await store.loadRun(runId);
-  if (run?.status === "succeeded") return { status: "already_finished", runStatus: "succeeded" };
+  if (run?.status === "succeeded" || run?.status === "cancelled" || run?.status === "limit_hit") return { status: "already_finished", runStatus: run.status };
   const ev = await store.lastEvent(runId);
   const unstored = ev?.type === "error" ? (ev.payload as { unstored?: Unstored }).unstored : undefined;
   if (unstored) {
-    try { await deps.record(unstored); } catch {
-      return { status: "failed", reason: "review-store_failed", errorType: "provider_error", retryable: false, storeErrors: 1, unstored };
+    try { await deps.record(unstored); } catch (e) {
+      // M3.4-b refuses the same (commit, round) twice: an earlier store that committed but lost its reply already holds it.
+      if ((e as { code?: unknown } | null)?.code !== "review-verdict-exists") return { status: "failed", reason: "review-store_failed", errorType: "provider_error", retryable: false, storeErrors: 1, unstored };
     }
     // The verdict is stored; the run row and the event are only its record, so their failures are counted, not thrown.
     let storeErrors = 0;
@@ -132,6 +143,11 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     return { status: "succeeded", verdict: unstored.verdict.verdict, storeErrors };
   }
   if (run?.status === "failed") return { status: "already_finished", runStatus: "failed" };
+  // The lost worker may have run Codex: charge the fixed estimate unless the run already has a cost row (over-counting
+  // a stalled worker that did write one is the safe direction, as M1.5's orphan rule).
+  try {
+    if ((await store.runCostUsd(runId)) <= 0) await store.addCost({ projectId: job.projectId, runId, provider: "openai", model: "unknown", role: "reviewer", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, usd: deps.estimateUsd });
+  } catch { /* counted by the final error below; a retry finds the run failed and leaves it */ }
   return fail(store, runId, "provider_error", "interrupted", {});
 }
 

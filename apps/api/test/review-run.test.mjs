@@ -18,6 +18,12 @@ const PASS = { verdict: "PASS", sha: HEAD, summary: "ok", findings: [] };
 const U = { model: "gpt-5-codex", inputTokens: 1_000_000, outputTokens: 100_000, cacheReadTokens: 0, cacheWriteTokens: 0 };
 const PRICES = { "gpt-5-codex": { input: 1.25, cachedInput: 0.125, output: 10 } };
 
+const seeded = () => {
+  const store = new MemoryRunStore();
+  store.runs.set("run-1", { id: "run-1", taskId: "t", projectId: "p1", role: "reviewer", model: "gpt-5-codex", attempt: 1, status: "queued", maxTurns: 1, maxSeconds: 900, maxCostUsd: 5, turns: 0 });
+  return store;
+};
+
 function deps(store, call, record = async () => {}) {
   return { store, call, record, prices: PRICES, estimateUsd: 0.12 };
 }
@@ -42,7 +48,7 @@ test("AT11: review and tie-break tokens are tagged review, a challenge's standar
 
 test("AT9/AT11: a verdict is stored once, its tokens tagged review, its cost metered, the run succeeded", async () => {
   const svc = await fake((_l, s) => s.end(`${JSON.stringify({ ok: true, usage: U, verdict: PASS })}\n`));
-  const store = new MemoryRunStore();
+  const store = seeded();
   const rows = [];
   try {
     const out = await runReview(deps(store, (r) => requestReview(svc.path, r, { timeoutMs: 2000 }), async (r) => { rows.push(r); }), job());
@@ -64,7 +70,7 @@ test("AT9/AT11: a verdict is stored once, its tokens tagged review, its cost met
 
 test("AT9: a service timeout stores error for the run, is never retryable, and the queue dead-letters it", async () => {
   const svc = await fake(() => {}); // accepts and never answers
-  const store = new MemoryRunStore();
+  const store = seeded();
   const rows = [];
   try {
     const out = await runReview(deps(store, (r) => requestReview(svc.path, r, { timeoutMs: 150 }), async (r) => { rows.push(r); }), job());
@@ -91,7 +97,7 @@ test("AT9: refused, crashed and malformed calls are final provider errors; a ref
     [{ status: "verdict", verdict: PASS }, "review-bad_reply", 1], // no usage
   ];
   for (const [res, reason, costs] of cases) {
-    const store = new MemoryRunStore();
+    const store = seeded();
     let calls = 0;
     const out = await runReview(deps(store, async () => { calls++; return res; }), job());
     assert.deepEqual(out, { status: "failed", reason, errorType: "provider_error", retryable: false, storeErrors: 0 }, reason);
@@ -105,7 +111,7 @@ test("AT9: refused, crashed and malformed calls are final provider errors; a ref
 });
 
 test("AT9: a store failure keeps the paid verdict in the run's error event and tags its tokens; no second call", async () => {
-  const store = new MemoryRunStore();
+  const store = seeded();
   let calls = 0;
   const out = await runReview(deps(store, async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; }, async () => { throw new Error("db down"); }), job());
   assert.deepEqual(out, { status: "failed", reason: "review-store_failed", errorType: "provider_error", retryable: false, storeErrors: 0, usage: U, unstored: { projectId: "p1", headSha: HEAD, round: 0, verdict: PASS } });
@@ -120,7 +126,7 @@ test("AT9: a store failure keeps the paid verdict in the run's error event and t
 });
 
 test("a bad job is a final missing_input before any call; c2-a refuses non-review kinds and a bad estimate", async () => {
-  const store = new MemoryRunStore();
+  const store = seeded();
   let calls = 0;
   const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
   const out = await runReview(deps(store, call), job({ request: { ...REQ, head: "x" } }));
@@ -129,10 +135,10 @@ test("a bad job is a final missing_input before any call; c2-a refuses non-revie
   assert.equal(store.errors[0].retryable, false);
   assert.equal(store.costs.length, 0);
   // Refused kinds and estimates are final missing_input too, never a throw the queue would retry.
-  for (const [d, j, reason] of [[deps(new MemoryRunStore(), call), job({ kind: "challenge" }), "review-kind_not_supported"],
-    [deps(new MemoryRunStore(), call), job({ kind: "other" }), "review-bad_kind"],
-    [{ ...deps(new MemoryRunStore(), call), estimateUsd: -1 }, job(), "review-bad_estimate"],
-    [{ ...deps(new MemoryRunStore(), call), estimateUsd: Number.NaN }, job(), "review-bad_estimate"]]) {
+  for (const [d, j, reason] of [[deps(seeded(), call), job({ kind: "challenge" }), "review-kind_not_supported"],
+    [deps(seeded(), call), job({ kind: "other" }), "review-bad_kind"],
+    [{ ...deps(seeded(), call), estimateUsd: -1 }, job(), "review-bad_estimate"],
+    [{ ...deps(seeded(), call), estimateUsd: Number.NaN }, job(), "review-bad_estimate"]]) {
     const r = await runReview(d, j);
     assert.equal(r.status, "failed");
     assert.equal(r.reason, reason);
@@ -143,14 +149,14 @@ test("a bad job is a final missing_input before any call; c2-a refuses non-revie
 });
 
 test("an unpriced model is charged the fixed estimate, never zero", async () => {
-  const store = new MemoryRunStore();
+  const store = seeded();
   await runReview(deps(store, async () => ({ status: "verdict", usage: { ...U, model: "other" }, verdict: PASS })), job());
   assert.equal(store.costs[0].usd, 0.12);
   assert.equal(store.costs[0].model, "other");
 });
 
 test("a paid bad verdict is priced and tagged from its reported usage, never the estimate", async () => {
-  const store = new MemoryRunStore();
+  const store = seeded();
   const out = await runReview(deps(store, async () => ({ status: "verdict", usage: U, verdict: { ...PASS, sha: BASE } })), job());
   assert.deepEqual(out, { status: "failed", reason: "review-bad_verdict", errorType: "provider_error", retryable: false, storeErrors: 0, usage: U });
   assert.equal(store.costs.length, 1);
@@ -163,7 +169,7 @@ test("a paid bad verdict is priced and tagged from its reported usage, never the
 test("a run store failing after the call never throws: one call, a final result, the paid verdict in the result", async () => {
   for (const hook of ["failTelemetryTimes", "failAddCostTimes", "failFinishTimes"]) {
     for (const recordFails of [false, true]) {
-      const store = new MemoryRunStore();
+      const store = seeded();
       store[hook] = 5;
       let calls = 0;
       const record = recordFails ? async () => { throw new Error("db down"); } : async () => {};
@@ -178,7 +184,7 @@ test("a run store failing after the call never throws: one call, a final result,
     }
   }
   // The error event write failing (store fully down after the call) still returns the unstored verdict.
-  const store = new MemoryRunStore();
+  const store = seeded();
   store.failAppendAt = 2; // the review-calling event (1st) succeeds, every later append fails
   store.failTelemetryTimes = 5; store.failAddCostTimes = 5; store.failFinishTimes = 5;
   const out = await runReview(deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), async () => { throw new Error("db down"); }), job());
@@ -187,23 +193,55 @@ test("a run store failing after the call never throws: one call, a final result,
   assert.ok(out.unstored);
 });
 
-test("a run delivered again (crashed or stalled worker, dead-letter retry) never calls the service a second time", async () => {
-  const store = new MemoryRunStore();
+test("a run delivered again after its worker died mid-call never calls again, and is charged the estimate", async () => {
+  const store = seeded();
   let calls = 0;
   const call = async () => { calls++; return { status: "error", reason: "closed" }; };
-  await runReview(deps(store, call), job());
-  // Simulate the worker dying mid-call: the review-calling event is there, the run is delivered again.
+  // The worker wrote the marker and died during the call: the run is running, its last event is review-calling.
+  store.runs.get("run-1").status = "running";
+  await store.appendEvent({ runId: "run-1", seq: 1, ts: Date.now(), type: "status", payload: { status: "review-calling" } });
   const again = await runReview(deps(store, call), job());
-  assert.equal(calls, 1);
+  assert.equal(calls, 0);
   assert.deepEqual(again, { status: "failed", reason: "review-interrupted", errorType: "provider_error", retryable: false, storeErrors: 0 });
-  assert.equal(store.events.filter((e) => e.payload.status === "review-calling").length, 1);
+  assert.equal(store.costs.length, 1);
+  assert.equal(store.costs[0].usd, 0.12);
+  assert.equal(store.runs.get("run-1").status, "failed");
 });
 
-const seeded = () => {
-  const store = new MemoryRunStore();
-  store.runs.set("run-1", { id: "run-1", taskId: "t", projectId: "p1", role: "reviewer", model: "gpt-5-codex", attempt: 1, status: "queued", maxTurns: 1, maxSeconds: 900, maxCostUsd: 5, turns: 0 });
-  return store;
-};
+test("M1.5's pre-run checks: a paused project, a run that is not queued, or no run row never spends", async () => {
+  let calls = 0;
+  const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
+  const paused = seeded();
+  paused.paused.add("p1");
+  assert.deepEqual(await runReview(deps(paused, call), job()), { status: "paused" });
+  assert.equal(paused.runs.get("run-1").status, "queued");
+  for (const st of ["cancelled", "limit_hit", "succeeded", "failed"]) {
+    const store = seeded();
+    store.runs.get("run-1").status = st;
+    assert.deepEqual(await runReview(deps(store, call), job()), { status: "already_finished", runStatus: st });
+    assert.equal(store.errors.length, 0);
+  }
+  assert.deepEqual(await runReview(deps(new MemoryRunStore(), call), job()), { status: "already_finished", runStatus: "missing" });
+  assert.equal(calls, 0);
+});
+
+test("a repeat delivery leaves cancelled and limit-hit runs as they ended; a verdict already stored counts as stored", async () => {
+  for (const st of ["cancelled", "limit_hit"]) {
+    const store = seeded();
+    store.runs.get("run-1").status = st;
+    await store.appendEvent({ runId: "run-1", seq: 1, ts: Date.now(), type: "status", payload: { status: "review-calling" } });
+    assert.deepEqual(await runReview(deps(store, async () => { throw new Error("no call"); }), job()), { status: "already_finished", runStatus: st });
+    assert.equal(store.errors.length, 0);
+  }
+  const store = seeded();
+  let calls = 0;
+  const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
+  await runReview(deps(store, call, async () => { throw new Error("reply lost"); }), job());
+  const exists = Object.assign(new Error("review-verdict-exists"), { code: "review-verdict-exists" });
+  assert.deepEqual(await runReview(deps(store, call, async () => { throw exists; }), job()), { status: "succeeded", verdict: "PASS", storeErrors: 0 });
+  assert.equal(calls, 1);
+});
+
 
 test("a repeat delivery of a run that already ended leaves it exactly as it ended", async () => {
   for (const [res, runStatus] of [[{ status: "verdict", usage: U, verdict: PASS }, "succeeded"], [{ status: "error", reason: "closed" }, "failed"]]) {
@@ -258,7 +296,7 @@ test("a marker write that fails (another worker owns the run, or the store is do
 
 test("a malformed price never makes a review free or negative", async () => {
   for (const bad of [{ input: Number.NaN, cachedInput: 0, output: 1 }, { input: -1, cachedInput: 0, output: 1 }, { input: 1, cachedInput: 0 }]) {
-    const store = new MemoryRunStore();
+    const store = seeded();
     await runReview({ ...deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS })), prices: { "gpt-5-codex": bad } }, job());
     assert.equal(store.costs[0].usd, 0.12);
   }
