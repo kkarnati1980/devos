@@ -11,6 +11,11 @@ export interface SelectionItem { module: string; level: Level }
 export interface RulePack { readonly version: string; readonly selected: readonly string[]; readonly text: string }
 
 const FLOOR_IDS: readonly string[] = Object.freeze(["F1", "F2", "F3"]);
+const ALL_MODULE_IDS: readonly string[] = Object.freeze([
+  ...FLOOR_IDS,
+  ...Array.from({ length: 18 }, (_, i) => `SM-${String(i + 1).padStart(2, "0")}`),
+  "SM-C1", "SM-C2", "SM-C3",
+]);
 const MODULE_ID_RE = /^(F[1-3]|SM-(0[1-9]|1[0-8]|C[1-3]))$/;
 const SELECTABLE_RE = /^SM-(0[1-9]|1[0-8]|C[1-3])$/;
 const CHECK_ID_RE = /^(F[1-3]|SM-(0[1-9]|1[0-8]|C[1-3]))-(L|F)?(0|[1-9][0-9]{0,8})$/; // S1 schema `[0-9]+` (Codex PR398-r3), bounded; no leading zero, so `F1-01` cannot pose as `F1-1`
@@ -127,6 +132,9 @@ export function buildRulePack(catalogue: unknown, selection: unknown): RulePack 
       if (byId.has(m.id)) return bad("the catalogue holds a module twice");
       byId.set(m.id, m);
     }
+    // Codex PR400-r1: the catalogue holds every module id (F1–F3, SM-01–SM-18, SM-C1–SM-C3), so its validity never depends on
+    // the selection and no module silently drops out of the advisory list.
+    if (byId.size !== ALL_MODULE_IDS.length || ALL_MODULE_IDS.some((id) => !byId.has(id))) return bad("the catalogue does not hold every module F1–F3, SM-01–SM-18, SM-C1–SM-C3");
     const offChecks = new Set<string>();
     const lines: string[] = [`Build-standard rule pack (catalogue v${version}). Each line is one check: its id, how it is checked, and the rule.`];
     lines.push("", "Floor (always on, blocking):");

@@ -100,7 +100,13 @@ test("AT5: a catalogue or selection outside the shape is refused, never half-rea
   const ok = [{ module: "SM-02", level: "lite" }];
   const cases = [
     ["no version", (c) => { delete c.version; }],
-    ["a module twice", (c) => { c.modules.push(structuredClone(c.modules[0])); }],
+    // Codex PR400-r1: each uniqueness case trips only its own check (distinct check ids; one list of the right shape).
+    ["a module twice", (c) => { const m = structuredClone(c.modules.find((x) => x.id === "SM-C1")); m.checks = [{ id: "SM-C1-2", how: "review", check: "A second copy of the module." }]; c.modules.push(m); }],
+    ["a module missing (SM-03)", (c) => { c.modules = c.modules.filter((m) => m.id !== "SM-03"); }],
+    ["a Mongolian variation selector", (c) => { c.modules[0].checks[0].check = "Secret scan finds nothing.\u180B"; }],
+    ["a Hangul filler U+3164", (c) => { c.modules[0].checks[0].check = "Secret scan\u3164 finds nothing."; }],
+    ["a combining grapheme joiner U+034F", (c) => { c.modules[0].checks[0].check = "Secret scan\u034F finds nothing."; }],
+    ["a Mongolian variation selector U+180F", (c) => { c.modules[0].checks[0].check = "Secret scan finds nothing.\u180F"; }],
     ["a check id of another module", (c) => { c.modules.find((m) => m.id === "SM-02").lite.checks[0].id = "SM-03-L9"; }],
     ["an unknown how", (c) => { c.modules[0].checks[0].how = "magic"; }],
     ["a control character", (c) => { c.modules[0].checks[0].check = "secret\u0007scan of the repository"; }],
@@ -127,6 +133,7 @@ test("AT5: a catalogue or selection outside the shape is refused, never half-rea
     ["a check id of 10 digits", (c) => { c.modules.find((x) => x.id === "SM-02").lite.checks[0].id = "SM-02-L1234567890"; }],
     ["a check id with a leading zero", (c) => { c.modules.find((x) => x.id === "F1").checks[0].id = "F1-01"; }],
     ["a check listed at both levels", (c) => { const m = c.modules.find((x) => x.id === "SM-02"); m.full.checks.push({ ...m.lite.checks[1] }); }],
+    ["a check listed twice in one list", (c) => { const m = c.modules.find((x) => x.id === "SM-02"); m.lite.checks.push({ ...m.lite.checks[1] }); }],
     ["an over-long check", (c) => { c.modules[0].checks[0].check = "x".repeat(1001); }],
   ];
   for (const [name, change] of cases) {
