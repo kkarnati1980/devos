@@ -26,8 +26,13 @@ const SHA_RE = new RegExp(SHA_PATTERN);
 export interface ReviewRequest { projectSlug: string; base: string; head: string; contract: string; kind: "review" }
 export type ReviewErrorReason = "refused" | "timeout" | "closed" | "too_large" | "bad_reply" | "bad_verdict" | "service_error";
 /** M3.4-c2 (design note "A review is a run"): the tokens the call spent, so M1.5 telemetry can tag them (AT11). */
+/** `inputTokens` excludes cached input (as M1.5's Codex adapter); cached input is `cacheReadTokens` only. */
 export interface ReviewUsage { model: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }
-export type ReviewCallResult = { status: "verdict"; verdict: Verdict; usage: ReviewUsage } | { status: "error"; reason: ReviewErrorReason };
+/** A `bad_verdict` answer still carries the usage the service reported: that review was paid for (c2-a pre-review). */
+export type ReviewCallResult =
+  | { status: "verdict"; verdict: Verdict; usage: ReviewUsage }
+  | { status: "error"; reason: "bad_verdict"; usage: ReviewUsage }
+  | { status: "error"; reason: ReviewErrorReason };
 const USAGE_KEYS = ["model", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const;
 
 /**
@@ -144,7 +149,7 @@ function readAnswer(line: Buffer, head: string): ReviewCallResult {
   if (a.ok !== true || keys !== "ok,usage,verdict") return { status: "error", reason: "bad_reply" };
   let usage: ReviewUsage;
   try { usage = parseUsage(a.usage); } catch { return { status: "error", reason: "bad_reply" }; }
-  try { return { status: "verdict", verdict: parseVerdict(a.verdict, head), usage }; } catch { return { status: "error", reason: "bad_verdict" }; }
+  try { return { status: "verdict", verdict: parseVerdict(a.verdict, head), usage }; } catch { return { status: "error", reason: "bad_verdict", usage }; }
 }
 
 /** What the review job needs: the call and the M3.4-b store. */
@@ -158,7 +163,7 @@ export interface ReviewJobDeps {
  */
 export type ReviewJobOutcome =
   | { status: "stored"; verdict: Verdict["verdict"]; usage: ReviewUsage }
-  | { status: "error"; reason: ReviewErrorReason | "bad_call"; retry: false }
+  | { status: "error"; reason: ReviewErrorReason | "bad_call"; retry: false; usage?: ReviewUsage }
   | { status: "error"; reason: "store_failed"; retry: false; usage: ReviewUsage; unstored: { projectId: string; headSha: string; round: number; verdict: Verdict } };
 const REASONS: readonly string[] = ["refused", "timeout", "closed", "too_large", "bad_reply", "bad_verdict", "service_error"];
 
@@ -194,6 +199,10 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
     [status, reason, rawVerdict, rawUsage] = st;
   } catch { return { status: "error", reason: "bad_reply", retry: false }; }
   if (status === "error" && rawVerdict === undefined && rawUsage === undefined) return { status: "error", reason: typeof reason === "string" && REASONS.includes(reason) ? (reason as ReviewErrorReason) : "bad_reply", retry: false };
+  // Only a `bad_verdict` error carries usage (the service ran Codex but its verdict did not parse).
+  if (status === "error" && reason === "bad_verdict" && rawVerdict === undefined) {
+    try { return { status: "error", reason: "bad_verdict", retry: false, usage: parseUsage(rawUsage) }; } catch { return { status: "error", reason: "bad_reply", retry: false }; }
+  }
   if (status !== "verdict" || reason !== undefined) return { status: "error", reason: "bad_reply", retry: false };
   // The spend is read once into its own copy before the verdict; a verdict without valid usage is `bad_reply`.
   let usage: ReviewUsage;
@@ -205,7 +214,7 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   try {
     if (types.isProxy(rawVerdict)) throw new ReviewError("bad_verdict", "verdict must not be a Proxy");
     verdict = parseVerdict(JSON.parse(JSON.stringify(rawVerdict ?? null)) as unknown, head);
-  } catch { return { status: "error", reason: "bad_verdict", retry: false }; }
+  } catch { return { status: "error", reason: "bad_verdict", retry: false, usage }; }
   const row = { projectId, headSha: head, round, verdict };
   try { await deps.record(row); } catch { return { status: "error", reason: "store_failed", retry: false, usage, unstored: row }; }
   return { status: "stored", verdict: verdict.verdict, usage };

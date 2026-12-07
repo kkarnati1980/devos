@@ -24,12 +24,20 @@ export interface ReviewRunDeps extends ReviewJobDeps {
 
 export interface ReviewRunJob { runId: string; projectId: string; round: number; kind: ReviewCallKind; request: unknown }
 
+type Unstored = Extract<ReviewJobOutcome, { reason: "store_failed" }>["unstored"];
+
+/**
+ * `unstored` and `usage` travel in the result too, so a paid verdict reaches the queue's failed-job record even when the
+ * run store is down; `storeErrors` counts run-store writes that failed after the call (the result stays final).
+ */
 export type ReviewRunResult =
-  | { status: "succeeded"; verdict: "PASS" | "CHANGES_REQUESTED" }
-  | { status: "failed"; reason: string; errorType: RunErrorType; retryable: false };
+  | { status: "succeeded"; verdict: "PASS" | "CHANGES_REQUESTED"; storeErrors: number }
+  | { status: "failed"; reason: string; errorType: RunErrorType; retryable: false; storeErrors: number; usage?: ReviewUsage; unstored?: Unstored };
 
 /** Reasons where the request never reached Codex, so nothing was spent. */
 const UNSPENT: ReadonlySet<string> = new Set(["refused", "bad_call", "bad_input"]);
+/** The event a run writes before its one call; a run that already has events never calls again (worker crash, stall). */
+export const CALL_STARTED = "review-calling";
 
 function costOf(u: ReviewUsage, prices: Readonly<Record<string, CodexPrice>>, estimateUsd: number): number {
   const p = Object.prototype.hasOwnProperty.call(prices, u.model) ? prices[u.model] : undefined;
@@ -38,57 +46,75 @@ function costOf(u: ReviewUsage, prices: Readonly<Record<string, CodexPrice>>, es
 }
 
 /**
- * Runs one review call as run `runId`. Exactly one call to `deps.call`, never a second: every way it can end other than
- * a stored verdict is recorded as a final error (`retryable = false`, so M1.5's queue dead-letters it instead of
- * retrying a timeout into a second paid review) and the run is finished `failed` with the fixed reason. The reply's
- * tokens are written to M1.5 telemetry with the kind's tag (AT11) and the run's cost row, also after a store failure:
- * that verdict was paid for, and its `unstored` copy goes into the error event so a retry stores it, never re-reviews.
+ * Runs one review call as run `runId`, with at most one call to `deps.call` over the run's whole life:
+ * - Before the call it writes the `review-calling` event; a run that already has any event (a stalled or crashed worker's
+ *   job delivered again, or a dead-letter retry) is a final `review-interrupted` error and never calls the service.
+ * - After the call nothing throws: every run-store write is caught and counted, and the result is always final, so the
+ *   queue can never retry into a second paid review. Every outcome other than a stored verdict is recorded as a final
+ *   error (`retryable = false`; M1.5's RETRYABLE would otherwise retry a timeout).
+ * - Reported usage (a verdict, a store failure, a paid bad verdict) is written to M1.5 telemetry with the kind's tag
+ *   (AT11) and priced; a call that reached the service without usage is charged `estimateUsd`.
+ * - A store failure's `unstored` verdict goes into the run's error event and the result, so it is stored, never re-reviewed.
  */
 export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRunResult> {
   const { store } = deps;
   const { runId, projectId, round, kind, request } = job;
-  if (!Number.isFinite(deps.estimateUsd) || deps.estimateUsd < 0) throw new ReviewError("bad_input", "estimateUsd must be a number >= 0");
-  const tag = reviewTag(kind);
-  if (kind !== "review") throw new ReviewError("bad_input", "c2-a sends review calls only");
+  // Before the call a throw is safe (nothing was spent), but a refused job is still final, never retried.
+  if ((await store.lastEventSeq(runId)) > 0) return fail(store, runId, "provider_error", "interrupted", {});
   await store.markRunning(runId);
+  if (typeof deps.estimateUsd !== "number" || !Number.isFinite(deps.estimateUsd) || deps.estimateUsd < 0) return fail(store, runId, "missing_input", "bad_estimate", {});
+  let tag: "review" | "standard_selection";
+  try { tag = reviewTag(kind); } catch { return fail(store, runId, "missing_input", "bad_kind", {}); }
+  if (kind !== "review") return fail(store, runId, "missing_input", "kind_not_supported", {});
+  await store.appendEvent({ runId, seq: 1, ts: Date.now(), type: "status", payload: { status: CALL_STARTED } });
   let out: ReviewJobOutcome;
   try {
     out = await runReviewJob({ call: deps.call, record: deps.record }, { projectId, round, request });
   } catch (e) {
-    // A bad job is refused before any call: a final `missing_input`, never retried.
-    const reason = e instanceof ReviewError ? e.code : "bad_input";
-    return fail(store, runId, "missing_input", reason, null);
+    // runReviewJob throws only for a bad job, before any call: a final `missing_input`.
+    return fail(store, runId, "missing_input", e instanceof ReviewError ? e.code : "bad_input", {});
   }
-  const usage = out.status === "stored" || (out.status === "error" && out.reason === "store_failed") ? out.usage : null;
+  // From here on nothing may throw: each write is caught and counted.
+  const errs = { n: 0 };
+  const safe = async (fn: () => Promise<unknown>): Promise<void> => { try { await fn(); } catch { errs.n += 1; } };
+  const usage = out.usage ?? null;
   if (usage) {
-    await store.addTelemetry(runId, {
+    await safe(() => store.addTelemetry(runId, {
       turn: 1, model: usage.model, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
-      cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens, contextTokens: usage.inputTokens, tag,
-    });
-    await store.addCost({
+      cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens, contextTokens: usage.inputTokens + usage.cacheReadTokens, tag,
+    }));
+    await safe(() => store.addCost({
       projectId, runId, provider: "openai", model: usage.model, role: "reviewer",
       inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens,
       usd: costOf(usage, deps.prices, deps.estimateUsd),
-    });
+    }));
   } else if (out.status === "error" && !UNSPENT.has(out.reason)) {
     // The call reached the service and may have run Codex, but no usage came back: charge the fixed estimate.
-    await store.addCost({ projectId, runId, provider: "openai", model: "unknown", role: "reviewer", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, usd: deps.estimateUsd });
+    await safe(() => store.addCost({ projectId, runId, provider: "openai", model: "unknown", role: "reviewer", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, usd: deps.estimateUsd }));
   }
   if (out.status === "stored") {
-    await store.finishRun(runId, "succeeded", 1);
-    return { status: "succeeded", verdict: out.verdict };
+    await safe(() => store.finishRun(runId, "succeeded", 1));
+    return { status: "succeeded", verdict: out.verdict, storeErrors: errs.n };
   }
-  const unstored = out.reason === "store_failed" ? out.unstored : null;
-  return fail(store, runId, out.reason === "timeout" ? "timeout" : "provider_error", out.reason, unstored);
+  const extra = { ...(usage ? { usage } : {}), ...(out.reason === "store_failed" ? { unstored: out.unstored } : {}) };
+  return fail(store, runId, out.reason === "timeout" ? "timeout" : "provider_error", out.reason, extra, errs, safe, 1);
 }
 
-async function fail(store: RunStore, runId: string, type: RunErrorType, reason: string, unstored: unknown): Promise<ReviewRunResult> {
+async function fail(
+  store: RunStore, runId: string, type: RunErrorType, reason: string, extra: { usage?: ReviewUsage; unstored?: Unstored },
+  errs = { n: 0 }, safe?: (fn: () => Promise<unknown>) => Promise<void>, turns = 0,
+): Promise<ReviewRunResult> {
   const message = `review-${reason}`;
-  await store.recordError(runId, type, message, false, true);
-  if (unstored !== null) {
-    const seq = (await store.lastEventSeq(runId)) + 1;
-    await store.appendEvent({ runId, seq, ts: Date.now(), type: "error", payload: { reason: message, unstored } });
+  // Before the call (no `safe`), a write failure may throw: nothing was spent, so a retry costs nothing.
+  const run = safe ?? (async (fn: () => Promise<unknown>) => { await fn(); });
+  await run(() => store.recordError(runId, type, message, false, true));
+  if (extra.unstored) {
+    const unstored = extra.unstored;
+    await run(async () => {
+      const seq = (await store.lastEventSeq(runId)) + 1;
+      await store.appendEvent({ runId, seq, ts: Date.now(), type: "error", payload: { reason: message, unstored } });
+    });
   }
-  await store.finishRun(runId, "failed", unstored !== null ? 1 : 0, message);
-  return { status: "failed", reason: message, errorType: type, retryable: false };
+  await run(() => store.finishRun(runId, "failed", turns, message));
+  return { status: "failed", reason: message, errorType: type, retryable: false, storeErrors: errs.n, ...extra };
 }

@@ -88,7 +88,7 @@ test("AT9: refused, crashed, cut, oversized and malformed answers are error, nev
   ];
   for (const [answer, reason] of cases) {
     const svc = await fake(answer);
-    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 1000, maxReplyBytes: 400 }), { status: "error", reason }, reason); }
+    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 1000, maxReplyBytes: 400 }), reason === "bad_verdict" ? { status: "error", reason, usage: U } : { status: "error", reason }, reason); }
     finally { await svc.close(); }
   }
   const svc = await fake(reply({ ok: true, usage: U, verdict: PASS }));
@@ -99,7 +99,7 @@ test("AT9: refused, crashed, cut, oversized and malformed answers are error, nev
 test("AT9: the job re-checks an injected verdict and never re-calls after a store failure", async () => {
   let calls = 0;
   const call = async () => { calls++; return { status: "verdict", usage: U, verdict: { ...PASS, sha: BASE } }; };
-  assert.deepEqual(await runReviewJob({ call, record: async () => {} }, { projectId: "p", round: 1, request: REQ }), { status: "error", reason: "bad_verdict", retry: false });
+  assert.deepEqual(await runReviewJob({ call, record: async () => {} }, { projectId: "p", round: 1, request: REQ }), { status: "error", reason: "bad_verdict", retry: false, usage: U });
   const ok = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
   // A store failure keeps the paid verdict, so the dead-letter path can retry the store, never the review.
   assert.deepEqual(await runReviewJob({ call: ok, record: async () => { throw new Error("db down"); } }, { projectId: "p", round: 1, request: REQ }),
@@ -117,6 +117,9 @@ test("AT9: the job re-checks an injected verdict and never re-calls after a stor
     assert.deepEqual(await runReviewJob({ call: async () => res, record: async (r) => { rows.push(r); } }, { projectId: "p", round: 1, request: REQ }), { status: "error", reason: "bad_reply", retry: false });
     assert.equal(rows.length, 0);
   }
+  // A paid bad verdict keeps its usage; a bad_verdict error with bad usage is bad_reply.
+  assert.deepEqual(await runReviewJob({ call: async () => ({ status: "error", reason: "bad_verdict", usage: U }), record: async () => {} }, { projectId: "p", round: 1, request: REQ }), { status: "error", reason: "bad_verdict", retry: false, usage: U });
+  assert.deepEqual(await runReviewJob({ call: async () => ({ status: "error", reason: "bad_verdict", usage: { ...U, model: "" } }), record: async () => {} }, { projectId: "p", round: 1, request: REQ }), { status: "error", reason: "bad_reply", retry: false });
   assert.deepEqual(await runReviewJob({ call: async () => { throw new Error("x"); }, record: async () => {} }, { projectId: "p", round: 1, request: REQ }), { status: "error", reason: "closed", retry: false });
 });
 
@@ -137,13 +140,13 @@ test("the injected call cannot change the head or slip in another SHA's verdict"
   const job = () => ({ projectId: "p", round: 0, request: { ...REQ } });
   // Mutating the request it was given does nothing (a frozen copy), so BASE's verdict is refused for HEAD.
   const mutate = async (r) => { try { r.head = BASE; } catch {} return { status: "verdict", usage: U, verdict: { ...PASS, sha: BASE } }; };
-  assert.deepEqual(await runReviewJob({ call: mutate, record }, job()), { status: "error", reason: "bad_verdict", retry: false });
+  assert.deepEqual(await runReviewJob({ call: mutate, record }, job()), { status: "error", reason: "bad_verdict", retry: false, usage: U });
   // A getter on sha that changes after three reads, or a Proxy verdict, never stores another SHA's verdict.
   let n = 0;
   const shifty = { verdict: "PASS", summary: "ok", findings: [], get sha() { return n++ < 3 ? HEAD : BASE; } };
   const out = await runReviewJob({ call: async () => ({ status: "verdict", usage: U, verdict: shifty }), record }, job());
   if (out.status === "stored") assert.equal(rows.at(-1).verdict.sha, HEAD);
-  assert.deepEqual(await runReviewJob({ call: async () => ({ status: "verdict", usage: U, verdict: new Proxy({ ...PASS }, {}) }), record }, job()), { status: "error", reason: "bad_verdict", retry: false });
+  assert.deepEqual(await runReviewJob({ call: async () => ({ status: "verdict", usage: U, verdict: new Proxy({ ...PASS }, {}) }), record }, job()), { status: "error", reason: "bad_verdict", retry: false, usage: U });
   for (const r of rows) { assert.equal(r.headSha, HEAD); assert.equal(r.verdict.sha, HEAD); }
   // A call that refuses its own input before sending is bad_call, not closed, and still no retry.
   assert.deepEqual(await runReviewJob({ call: (r) => requestReview("", r), record }, job()), { status: "error", reason: "bad_call", retry: false });

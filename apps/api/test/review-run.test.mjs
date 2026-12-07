@@ -46,7 +46,7 @@ test("AT9/AT11: a verdict is stored once, its tokens tagged review, its cost met
   const rows = [];
   try {
     const out = await runReview(deps(store, (r) => requestReview(svc.path, r, { timeoutMs: 2000 }), async (r) => { rows.push(r); }), job());
-    assert.deepEqual(out, { status: "succeeded", verdict: "PASS" });
+    assert.deepEqual(out, { status: "succeeded", verdict: "PASS", storeErrors: 0 });
     assert.equal(svc.calls(), 1);
     assert.equal(rows.length, 1);
     assert.equal(rows[0].headSha, HEAD);
@@ -68,7 +68,7 @@ test("AT9: a service timeout stores error for the run, is never retryable, and t
   const rows = [];
   try {
     const out = await runReview(deps(store, (r) => requestReview(svc.path, r, { timeoutMs: 150 }), async (r) => { rows.push(r); }), job());
-    assert.deepEqual(out, { status: "failed", reason: "review-timeout", errorType: "timeout", retryable: false });
+    assert.deepEqual(out, { status: "failed", reason: "review-timeout", errorType: "timeout", retryable: false, storeErrors: 0 });
     assert.equal(svc.calls(), 1);
     assert.equal(rows.length, 0);
     assert.deepEqual(store.errors, [{ runId: "run-1", type: "timeout", message: "review-timeout", retryable: false, countsAsAttempt: true }]);
@@ -89,13 +89,12 @@ test("AT9: refused, crashed and malformed calls are final provider errors; a ref
     [{ status: "error", reason: "refused" }, "review-refused", 0],
     [{ status: "error", reason: "service_error" }, "review-service_error", 1],
     [{ status: "verdict", verdict: PASS }, "review-bad_reply", 1], // no usage
-    [{ status: "verdict", usage: U, verdict: { ...PASS, sha: BASE } }, "review-bad_verdict", 1],
   ];
   for (const [res, reason, costs] of cases) {
     const store = new MemoryRunStore();
     let calls = 0;
     const out = await runReview(deps(store, async () => { calls++; return res; }), job());
-    assert.deepEqual(out, { status: "failed", reason, errorType: "provider_error", retryable: false }, reason);
+    assert.deepEqual(out, { status: "failed", reason, errorType: "provider_error", retryable: false, storeErrors: 0 }, reason);
     assert.equal(calls, 1);
     assert.equal(store.errors.length, 1);
     assert.equal(store.errors[0].type, "provider_error");
@@ -109,7 +108,7 @@ test("AT9: a store failure keeps the paid verdict in the run's error event and t
   const store = new MemoryRunStore();
   let calls = 0;
   const out = await runReview(deps(store, async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; }, async () => { throw new Error("db down"); }), job());
-  assert.deepEqual(out, { status: "failed", reason: "review-store_failed", errorType: "provider_error", retryable: false });
+  assert.deepEqual(out, { status: "failed", reason: "review-store_failed", errorType: "provider_error", retryable: false, storeErrors: 0, usage: U, unstored: { projectId: "p1", headSha: HEAD, round: 0, verdict: PASS } });
   assert.equal(calls, 1);
   assert.equal(store.telemetry.length, 1);
   assert.equal(store.telemetry[0].tag, "review");
@@ -125,13 +124,21 @@ test("a bad job is a final missing_input before any call; c2-a refuses non-revie
   let calls = 0;
   const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
   const out = await runReview(deps(store, call), job({ request: { ...REQ, head: "x" } }));
-  assert.deepEqual(out, { status: "failed", reason: "review-bad_input", errorType: "missing_input", retryable: false });
+  assert.deepEqual(out, { status: "failed", reason: "review-bad_input", errorType: "missing_input", retryable: false, storeErrors: 0 });
   assert.equal(store.errors[0].type, "missing_input");
   assert.equal(store.errors[0].retryable, false);
   assert.equal(store.costs.length, 0);
-  await assert.rejects(runReview(deps(new MemoryRunStore(), call), job({ kind: "challenge" })));
-  await assert.rejects(runReview({ ...deps(new MemoryRunStore(), call), estimateUsd: -1 }, job()));
-  await assert.rejects(runReview({ ...deps(new MemoryRunStore(), call), estimateUsd: Number.NaN }, job()));
+  // Refused kinds and estimates are final missing_input too, never a throw the queue would retry.
+  for (const [d, j, reason] of [[deps(new MemoryRunStore(), call), job({ kind: "challenge" }), "review-kind_not_supported"],
+    [deps(new MemoryRunStore(), call), job({ kind: "other" }), "review-bad_kind"],
+    [{ ...deps(new MemoryRunStore(), call), estimateUsd: -1 }, job(), "review-bad_estimate"],
+    [{ ...deps(new MemoryRunStore(), call), estimateUsd: Number.NaN }, job(), "review-bad_estimate"]]) {
+    const r = await runReview(d, j);
+    assert.equal(r.status, "failed");
+    assert.equal(r.reason, reason);
+    assert.equal(r.errorType, "missing_input");
+    assert.equal(d.store.errors[0].retryable, false);
+  }
   assert.equal(calls, 0);
 });
 
@@ -140,4 +147,54 @@ test("an unpriced model is charged the fixed estimate, never zero", async () => 
   await runReview(deps(store, async () => ({ status: "verdict", usage: { ...U, model: "other" }, verdict: PASS })), job());
   assert.equal(store.costs[0].usd, 0.12);
   assert.equal(store.costs[0].model, "other");
+});
+
+test("a paid bad verdict is priced and tagged from its reported usage, never the estimate", async () => {
+  const store = new MemoryRunStore();
+  const out = await runReview(deps(store, async () => ({ status: "verdict", usage: U, verdict: { ...PASS, sha: BASE } })), job());
+  assert.deepEqual(out, { status: "failed", reason: "review-bad_verdict", errorType: "provider_error", retryable: false, storeErrors: 0, usage: U });
+  assert.equal(store.costs.length, 1);
+  assert.equal(store.costs[0].usd, 1.25 + 1);
+  assert.equal(store.telemetry.length, 1);
+  assert.equal(store.telemetry[0].tag, "review");
+  assert.equal(store.telemetry[0].contextTokens, U.inputTokens + U.cacheReadTokens);
+});
+
+test("a run store failing after the call never throws: one call, a final result, the paid verdict in the result", async () => {
+  for (const hook of ["failTelemetryTimes", "failAddCostTimes", "failFinishTimes"]) {
+    for (const recordFails of [false, true]) {
+      const store = new MemoryRunStore();
+      store[hook] = 5;
+      let calls = 0;
+      const record = recordFails ? async () => { throw new Error("db down"); } : async () => {};
+      const out = await runReview(deps(store, async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; }, record), job());
+      assert.equal(calls, 1, hook);
+      assert.ok(out.storeErrors >= 1, hook);
+      if (recordFails) {
+        assert.equal(out.status, "failed");
+        assert.equal(out.retryable, false);
+        assert.deepEqual(out.unstored, { projectId: "p1", headSha: HEAD, round: 0, verdict: PASS });
+      } else assert.equal(out.status, "succeeded");
+    }
+  }
+  // The error event write failing (store fully down after the call) still returns the unstored verdict.
+  const store = new MemoryRunStore();
+  store.failAppendAt = 2; // the review-calling event (1st) succeeds, every later append fails
+  store.failTelemetryTimes = 5; store.failAddCostTimes = 5; store.failFinishTimes = 5;
+  const out = await runReview(deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), async () => { throw new Error("db down"); }), job());
+  assert.equal(out.status, "failed");
+  assert.equal(out.retryable, false);
+  assert.ok(out.unstored);
+});
+
+test("a run delivered again (crashed or stalled worker, dead-letter retry) never calls the service a second time", async () => {
+  const store = new MemoryRunStore();
+  let calls = 0;
+  const call = async () => { calls++; return { status: "error", reason: "closed" }; };
+  await runReview(deps(store, call), job());
+  // Simulate the worker dying mid-call: the review-calling event is there, the run is delivered again.
+  const again = await runReview(deps(store, call), job());
+  assert.equal(calls, 1);
+  assert.deepEqual(again, { status: "failed", reason: "review-interrupted", errorType: "provider_error", retryable: false, storeErrors: 0 });
+  assert.equal(store.events.filter((e) => e.payload.status === "review-calling").length, 1);
 });
