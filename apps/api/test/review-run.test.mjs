@@ -795,3 +795,43 @@ test("pre-review v3-2 (3): a verdict stored on a row another actor failed during
   assert.equal(s2.telemetry.length, 1);
   assert.equal(s2.costs.length, 1);
 });
+
+test("pre-review v3-2 r2: a store_failed verdict on a row another actor failed keeps that end, first delivery and retry", async () => {
+  for (const firstStoreWorks of [true, false]) {
+    const store = seeded();
+    const rows = [];
+    let attempts = 0;
+    const record = async (r) => { attempts++; if (attempts === 1 || !firstStoreWorks) throw new Error("db down"); rows.push(r); };
+    // Another actor ends the row `failed` (with its own error row) during the call.
+    const call = async () => { await store.recordError("run-1", "internal", "kk:stopped", false, false); store.runs.get("run-1").status = "failed"; return { status: "verdict", usage: U, verdict: PASS }; };
+    const first = await runReview(deps(store, call, record), job());
+    assert.equal(store.runs.get("run-1").status, "failed");
+    assert.equal(store.errors.length, 1, "no second error row on a row already failed");
+    assert.equal(store.events.some((e) => e.payload.status === "review-error-ended"), false);
+    if (firstStoreWorks) {
+      assert.deepEqual(first, { status: "already_finished", runStatus: "failed" });
+      assert.equal(rows.length, 1);
+    } else {
+      assert.equal(first.reason, "review-store_failed");
+      assert.ok(first.unstored);
+      // KK's dead-letter retry stores the verdict and still keeps the other actor's end.
+      const retry = await runReview(deps(store, call, async (r) => { rows.push(r); }), job());
+      assert.deepEqual(retry, { status: "already_finished", runStatus: "failed" });
+      assert.equal(rows.length, 1);
+    }
+    assert.equal(store.runs.get("run-1").status, "failed");
+    assert.equal(store.events.filter((e) => e.payload.overOwnError).length, 0);
+  }
+});
+
+test("pre-review v3-2 r2: the run's own store_failed end is proven by review-error-ended and rewritten succeeded on retry", async () => {
+  const store = seeded();
+  const call = async () => ({ status: "verdict", usage: U, verdict: PASS });
+  const first = await runReview(deps(store, call, async () => { throw new Error("db down"); }), job());
+  assert.equal(first.reason, "review-store_failed");
+  assert.equal(store.events.at(-1).payload.status, "review-error-ended");
+  const rows = [];
+  assert.deepEqual(await runReview(deps(store, call, async (r) => { rows.push(r); }), job()), { status: "succeeded", verdict: "PASS", storeErrors: 0 });
+  assert.equal(rows.length, 1);
+  assert.equal(store.runs.get("run-1").status, "succeeded");
+});
