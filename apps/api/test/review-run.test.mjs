@@ -198,3 +198,68 @@ test("a run delivered again (crashed or stalled worker, dead-letter retry) never
   assert.deepEqual(again, { status: "failed", reason: "review-interrupted", errorType: "provider_error", retryable: false, storeErrors: 0 });
   assert.equal(store.events.filter((e) => e.payload.status === "review-calling").length, 1);
 });
+
+const seeded = () => {
+  const store = new MemoryRunStore();
+  store.runs.set("run-1", { id: "run-1", taskId: "t", projectId: "p1", role: "reviewer", model: "gpt-5-codex", attempt: 1, status: "queued", maxTurns: 1, maxSeconds: 900, maxCostUsd: 5, turns: 0 });
+  return store;
+};
+
+test("a repeat delivery of a run that already ended leaves it exactly as it ended", async () => {
+  for (const [res, runStatus] of [[{ status: "verdict", usage: U, verdict: PASS }, "succeeded"], [{ status: "error", reason: "closed" }, "failed"]]) {
+    const store = seeded();
+    let calls = 0;
+    await runReview(deps(store, async () => { calls++; return res; }), job());
+    const errors = store.errors.length;
+    const events = store.events.length;
+    const again = await runReview(deps(store, async () => { calls++; return res; }), job());
+    assert.deepEqual(again, { status: "already_finished", runStatus });
+    assert.equal(calls, 1);
+    assert.equal(store.runs.get("run-1").status, runStatus);
+    assert.equal(store.errors.length, errors);
+    assert.equal(store.events.length, events);
+  }
+});
+
+test("KK's dead-letter retry of a store failure stores the paid verdict and never calls the service again", async () => {
+  const store = seeded();
+  let calls = 0;
+  const rows = [];
+  let down = true;
+  const record = async (r) => { if (down) throw new Error("db down"); rows.push(r); };
+  const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
+  const first = await runReview(deps(store, call, record), job());
+  assert.equal(first.reason, "review-store_failed");
+  // Still down on the first retry: final store_failed again, no call.
+  const second = await runReview(deps(store, call, record), job());
+  assert.equal(second.reason, "review-store_failed");
+  assert.deepEqual(second.unstored, { projectId: "p1", headSha: HEAD, round: 0, verdict: PASS });
+  down = false;
+  const third = await runReview(deps(store, call, record), job());
+  assert.deepEqual(third, { status: "succeeded", verdict: "PASS", storeErrors: 0 });
+  assert.equal(rows.length, 1);
+  assert.equal(store.runs.get("run-1").status, "succeeded");
+  // A fourth delivery stores nothing more.
+  assert.deepEqual(await runReview(deps(store, call, record), job()), { status: "already_finished", runStatus: "succeeded" });
+  assert.equal(rows.length, 1);
+  assert.equal(calls, 1);
+});
+
+test("a marker write that fails (another worker owns the run, or the store is down) ends without a call or a write", async () => {
+  const store = seeded();
+  store.failAppendAt = 1;
+  let calls = 0;
+  const out = await runReview(deps(store, async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; }), job());
+  assert.deepEqual(out, { status: "failed", reason: "review-marker_failed", errorType: "internal", retryable: false, storeErrors: 1 });
+  assert.equal(calls, 0);
+  assert.equal(store.errors.length, 0);
+  assert.equal(store.costs.length, 0);
+});
+
+test("a malformed price never makes a review free or negative", async () => {
+  for (const bad of [{ input: Number.NaN, cachedInput: 0, output: 1 }, { input: -1, cachedInput: 0, output: 1 }, { input: 1, cachedInput: 0 }]) {
+    const store = new MemoryRunStore();
+    await runReview({ ...deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS })), prices: { "gpt-5-codex": bad } }, job());
+    assert.equal(store.costs[0].usd, 0.12);
+  }
+});
