@@ -14,7 +14,8 @@ export function assertRunId(runId: unknown): asserts runId is string {
   if (typeof runId !== "string" || runId.length === 0) throw new Error("run-id-required");
 }
 /** Refuses an end status that would leave the row open. */
-export function assertEndStatus(status: RunStatus): void {
+export function assertEndStatus(status: RunStatus, turns?: unknown): void {
+  if (arguments.length > 1 && (typeof turns !== "number" || !Number.isSafeInteger(turns) || turns < 0)) throw new Error("turns-not-a-count");
   if (!["succeeded", "failed", "limit_hit", "cancelled"].includes(status)) throw new Error("finish-status-not-an-end");
 }
 
@@ -195,7 +196,7 @@ export class MemoryRunStore implements RunStore {
   }
   async finishOpenRun(runId: string, status: RunStatus, turns: number, error?: string) {
     assertRunId(runId);
-    assertEndStatus(status);
+    assertEndStatus(status, turns);
     if (this.failFinishOpenTimes > 0) {
       this.failFinishOpenTimes -= 1;
       throw new Error("store-down");

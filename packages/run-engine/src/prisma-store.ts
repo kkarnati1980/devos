@@ -141,7 +141,7 @@ export class PrismaRunStore implements RunStore {
   /** One conditional UPDATE: applies only while the row is open; reports whether it applied. */
   async finishOpenRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<boolean> {
     assertRunId(runId);
-    assertEndStatus(status);
+    assertEndStatus(status, turns);
     return this.tx(async (tx) => {
       const r = await tx.run.updateMany({ where: { id: runId, status: { in: [...OPEN_RUN_STATUSES] } }, data: { status, turns, endedAt: new Date(), error: error ?? null } });
       // The id is the primary key, so more than one row can only be a dropped predicate: the transaction rolls back.

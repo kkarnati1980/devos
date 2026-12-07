@@ -2,7 +2,7 @@
 // The Postgres twin is in test-db/prisma-store.test.mjs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { MemoryRunStore, OPEN_RUN_STATUSES } from "../dist/index.js";
+import { MemoryRunStore, OPEN_RUN_STATUSES, PrismaRunStore } from "../dist/index.js";
 
 function storeWith(status) {
   const store = new MemoryRunStore();
@@ -72,6 +72,24 @@ test("Codex PR401-r1: a run id that is not a non-empty string is refused before 
     await assert.rejects(s.finishOpenRun(bad, "succeeded", 1), /run-id-required/);
     await assert.rejects(s.markRunningIfOpen(bad), /run-id-required/);
     assert.equal(s.runs.get("r1").status, "running");
+  }
+});
+
+test("Codex PR401-r1: a conditional write that matched more than one row throws inside its transaction; turns must be a count", async () => {
+  let rolledBack = 0;
+  const fake = {
+    async $transaction(fn) {
+      const tx = { $queryRaw: async () => [], run: { updateMany: async () => ({ count: 2 }) } };
+      try { return await fn(tx); } catch (e) { rolledBack++; throw e; }
+    },
+  };
+  const store = new PrismaRunStore(fake);
+  await assert.rejects(store.finishOpenRun("r1", "succeeded", 1), /conditional-update-matched-many/);
+  await assert.rejects(store.markRunningIfOpen("r1"), /conditional-update-matched-many/);
+  assert.equal(rolledBack, 2);
+  for (const bad of [undefined, -1, 1.5, Number.NaN]) {
+    await assert.rejects(store.finishOpenRun("r1", "succeeded", bad), /turns-not-a-count/);
+    await assert.rejects(new MemoryRunStore().finishOpenRun("r1", "succeeded", bad), /turns-not-a-count/);
   }
 });
 
