@@ -117,6 +117,11 @@ test("AT2: a rule from an unselected module, or from a level not selected, is ne
     "SM-03-L1: floor F 2 SSRF",
     "SM-03-L1: floor F.2",
     "SM-03-L1: S\u200bM-02-L2 (zero-width space)",
+    "SM-03-L1: also SM-C-1",
+    "SM-03-L1: also SM C 1",
+    "SM-03-L1: also SM_C_1",
+    "SM-03-L1: seeF2-1",
+    "SM-03-L1: aSM-02-L2",
   ]) {
     const g = gateFindings(cr(finding("high", evidence), off), pack, H);
     assert.equal(g.effective, "CHANGES_REQUESTED", evidence);

@@ -165,11 +165,13 @@ const ID_EXACT = new RegExp(String.raw`(?<![\w-])${ID}(?![\w-])`, "g");
  * letters, minus signs, zero-width characters and spaced ids each slipped past a pattern of separators). A finding can be
  * advisory only when its evidence is printable ASCII (any other character keeps it blocking, so no look-alike or hidden
  * character needs listing) and, after every exact known-off id is removed, nothing reads as the start of a floor or
- * build-standard id, known or not (unknown ids count as on): F then a digit, or SM then a digit or C and a digit, in any case, with up to 3 non-alphanumeric characters between
+ * build-standard id, known or not (unknown ids count as on): F then a digit, or SM then a digit or C, up to 3 separators and a digit, in any case, with up to 3 non-alphanumeric characters between
  * and no letter or digit before. Ordinary text (UTF-8, a short SHA, a hex colour) has none.
  */
 const PLAIN = /^[\x20-\x7e\t\n\r]*$/;
-const ID_START = /(?<![a-z0-9])(?:f[^a-z0-9]{0,3}\d|sm[^a-z0-9]{0,3}c?\d)/i;
+const ID_START = /(?<![a-z0-9])(?:f[^a-z0-9]{0,3}\d|sm[^a-z0-9]{0,3}(?:c[^a-z0-9]{0,3})?\d)/i;
+/** The full id shape glued after a letter (`seeF2-1`, `aSM-02-L2`), which `ID_START`'s left boundary lets pass. */
+const GLUED = /f[1-3]-[lf]?\d|sm-(?:c-?)?\d/i;
 const STRICT = new RegExp(String.raw`^${ID}$`);
 /** The module or check ids a finding's evidence cites at its start (decision 4); [] when it cites none. */
 export function citedIds(evidence: string): string[] {
@@ -213,7 +215,7 @@ export function gateFindings(verdict: Verdict, pack: RulePack, head: string): Ga
     // Third pre-review: an on id anywhere in the evidence (`[SM-07-L1] [F2-1] ...`) keeps the finding blocking.
     const rest = f.evidence.replace(ID_EXACT, (id) => (off(id) ? " " : id));
     // Codex PR398-r1: only a high or medium finding moves; a low finding stays in `blocking` as it is.
-    if (f.severity !== "low" && cited.length > 0 && cited.every(off) && PLAIN.test(f.evidence) && !ID_START.test(rest)) advisory.push({ ...f, severity: "low" });
+    if (f.severity !== "low" && cited.length > 0 && cited.every(off) && PLAIN.test(f.evidence) && !ID_START.test(rest) && !GLUED.test(rest)) advisory.push({ ...f, severity: "low" });
     else blocking.push(f);
   }
   const effective = blocking.some((f) => f.severity !== "low") ? "CHANGES_REQUESTED" : "PASS";
