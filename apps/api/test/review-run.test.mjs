@@ -134,18 +134,81 @@ test("a bad job is a final missing_input before any call; c2-a refuses non-revie
   assert.equal(store.errors[0].type, "missing_input");
   assert.equal(store.errors[0].retryable, false);
   assert.equal(store.costs.length, 0);
-  // Refused kinds and estimates are final missing_input too, never a throw the queue would retry.
+  // The request is parsed before the marker: no review-calling event, so a retry never sees an interrupted call.
+  assert.equal(store.events.length, 0);
+  // Refused kinds, rounds and projects are final missing_input too, never a throw the queue would retry, and none
+  // writes the marker.
   for (const [d, j, reason] of [[deps(seeded(), call), job({ kind: "challenge" }), "review-kind_not_supported"],
     [deps(seeded(), call), job({ kind: "other" }), "review-bad_kind"],
-    [{ ...deps(seeded(), call), estimateUsd: -1 }, job(), "review-bad_estimate"],
-    [{ ...deps(seeded(), call), estimateUsd: Number.NaN }, job(), "review-bad_estimate"]]) {
+    [deps(seeded(), call), job({ round: -1 }), "review-bad_input"],
+    [deps(seeded(), call), job({ round: 1.5 }), "review-bad_input"],
+    [deps(seeded(), call), job({ projectId: "p2" }), "review-project_mismatch"]]) {
     const r = await runReview(d, j);
     assert.equal(r.status, "failed");
     assert.equal(r.reason, reason);
     assert.equal(r.errorType, "missing_input");
     assert.equal(d.store.errors[0].retryable, false);
+    assert.equal(d.store.events.length, 0);
+  }
+  // A bad estimate is the worker's configuration: final, and nothing is written, so no run is rewritten.
+  for (const est of [-1, Number.NaN]) {
+    for (const status of ["queued", "succeeded"]) {
+      const st = seeded();
+      st.runs.get("run-1").status = status;
+      const r = await runReview({ ...deps(st, call), estimateUsd: est }, job());
+      assert.deepEqual(r, { status: "failed", reason: "review-bad_estimate", errorType: "missing_input", retryable: false, storeErrors: 0 });
+      assert.equal(st.errors.length, 0);
+      assert.equal(st.finished.size, 0);
+      assert.equal(st.runs.get("run-1").status, status);
+    }
   }
   assert.equal(calls, 0);
+});
+
+test("a job naming another project is refused before the pause check, so a paused project's review never spends", async () => {
+  const store = seeded();
+  let calls = 0;
+  let pausedAsked = null;
+  store.isProjectPaused = async (id) => { pausedAsked = id; return id === "p1"; };
+  const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
+  const out = await runReview(deps(store, call), job({ projectId: "p2" }));
+  assert.equal(out.reason, "review-project_mismatch");
+  assert.equal(pausedAsked, null);
+  // The pause check reads the run row's project.
+  const ok = seeded();
+  ok.isProjectPaused = async (id) => { pausedAsked = id; return true; };
+  assert.deepEqual(await runReview(deps(ok, call), job()), { status: "paused" });
+  assert.equal(pausedAsked, "p1");
+  assert.equal(calls, 0);
+});
+
+test("markRunning failing after the marker never throws: the one call still runs and the verdict is stored", async () => {
+  const store = seeded();
+  let calls = 0;
+  store.markRunning = async () => { throw new Error("store blip"); };
+  const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
+  const out = await runReview(deps(store, call), job());
+  assert.deepEqual(out, { status: "succeeded", verdict: "PASS", storeErrors: 1 });
+  assert.equal(calls, 1);
+  assert.equal(store.finished.get("run-1").status, "succeeded");
+});
+
+test("a stored verdict whose finishRun failed is finished succeeded on the next delivery, never interrupted or charged again", async () => {
+  const store = seeded();
+  let calls = 0;
+  const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
+  const finish = store.finishRun.bind(store);
+  store.finishRun = async () => { throw new Error("store blip"); };
+  const first = await runReview(deps(store, call), job());
+  assert.deepEqual(first, { status: "succeeded", verdict: "PASS", storeErrors: 1 });
+  assert.equal(store.events.at(-1).payload.status, "review-stored");
+  store.finishRun = finish;
+  const again = await runReview(deps(store, call), job());
+  assert.deepEqual(again, { status: "already_finished", runStatus: "succeeded" });
+  assert.equal(calls, 1);
+  assert.equal(store.costs.length, 1);
+  assert.equal(store.errors.length, 0);
+  assert.equal(store.finished.get("run-1").status, "succeeded");
 });
 
 test("an unpriced model is charged the fixed estimate, never zero", async () => {

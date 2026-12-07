@@ -43,6 +43,8 @@ export type ReviewRunResult =
 const UNSPENT: ReadonlySet<string> = new Set(["refused", "bad_call", "bad_input"]);
 /** The event a run writes before its one call; a run that already has events never calls again (worker crash, stall). */
 export const CALL_STARTED = "review-calling";
+/** The event a run writes once its verdict is stored (main path or a repeat delivery's store). */
+export const STORED = "review-stored";
 
 function costOf(u: ReviewUsage, prices: Readonly<Record<string, CodexPrice>>, estimateUsd: number): number {
   const p = prices && typeof prices === "object" && Object.prototype.hasOwnProperty.call(prices, u.model) ? prices[u.model] : undefined;
@@ -67,15 +69,21 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   const { store } = deps;
   const { runId, projectId, round, kind, request } = job;
   // Before the call a throw is safe (nothing was spent), but a refused job is still final, never retried.
-  // Checked first, so the interrupted path never charges a malformed estimate either. Nothing was written yet.
-  if (typeof deps.estimateUsd !== "number" || !Number.isFinite(deps.estimateUsd) || deps.estimateUsd < 0) return fail(store, runId, "missing_input", "bad_estimate", {});
+  // Checked first, so the interrupted path never charges a malformed estimate either. A bad estimate is the worker's
+  // configuration, not the run's: nothing is written (an ended run is never rewritten), nothing is called.
+  if (typeof deps.estimateUsd !== "number" || !Number.isFinite(deps.estimateUsd) || deps.estimateUsd < 0) {
+    return { status: "failed", reason: "review-bad_estimate", errorType: "missing_input", retryable: false, storeErrors: 0 };
+  }
   if ((await store.lastEventSeq(runId)) > 0) return repeat(deps, job);
   // M1.5's pre-run checks: only a queued or running run of an unpaused project may spend.
   const row = await store.loadRun(runId);
   if (!row) return { status: "already_finished", runStatus: "missing" };
   if (row.status !== "queued" && row.status !== "running") return { status: "already_finished", runStatus: row.status };
-  if (await store.isProjectPaused(projectId)) return { status: "paused" };
-  // The request is checked before the marker, so a bad job never looks like an interrupted, possibly paid call.
+  // The run row owns the project (as M1.5's engine): a job naming another project is refused before any check or spend.
+  if (projectId !== row.projectId) return fail(store, runId, "missing_input", "project_mismatch", {});
+  if (await store.isProjectPaused(row.projectId)) return { status: "paused" };
+  // The whole job is checked before the marker, so a bad job never looks like an interrupted, possibly paid call.
+  if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0) return fail(store, runId, "missing_input", "bad_input", {});
   try { parseReviewRequest(request); } catch (e) { return fail(store, runId, "missing_input", e instanceof ReviewError ? e.code : "bad_input", {}); }
   let tag: "review" | "standard_selection";
   try { tag = reviewTag(kind); } catch { return fail(store, runId, "missing_input", "bad_kind", {}); }
@@ -86,16 +94,21 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   try { await store.appendEvent({ runId, seq: 1, ts: Date.now(), type: "status", payload: { status: CALL_STARTED } }); } catch {
     return { status: "failed", reason: "review-marker_failed", errorType: "internal", retryable: false, storeErrors: 1 };
   }
-  await store.markRunning(runId);
+  // After the marker nothing may throw: a throw here would make the next delivery see a call that never happened.
+  // `markRunning` is only the row's status; the call is still safe, and the write's failure is counted.
+  let markErrors = 0;
+  try { await store.markRunning(runId); } catch { markErrors = 1; }
   let out: ReviewJobOutcome;
   try {
     out = await runReviewJob({ call: deps.call, record: deps.record }, { projectId, round, request });
   } catch (e) {
-    // runReviewJob throws only for a bad job, before any call: a final `missing_input`.
-    return fail(store, runId, "missing_input", e instanceof ReviewError ? e.code : "bad_input", {});
+    // runReviewJob throws only for a bad job, before any call (checked above, so not expected): a final `missing_input`,
+    // with every write caught, since the marker is already written.
+    const e2 = { n: markErrors };
+    return fail(store, runId, "missing_input", e instanceof ReviewError ? e.code : "bad_input", {}, e2, async (fn) => { try { await fn(); } catch { e2.n += 1; } });
   }
   // From here on nothing may throw: each write is caught and counted.
-  const errs = { n: 0 };
+  const errs = { n: markErrors };
   const safe = async (fn: () => Promise<unknown>): Promise<void> => { try { await fn(); } catch { errs.n += 1; } };
   const usage = out.usage ?? null;
   if (usage) {
@@ -113,6 +126,9 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     await safe(() => store.addCost({ projectId, runId, provider: "openai", model: "unknown", role: "reviewer", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, usd: deps.estimateUsd }));
   }
   if (out.status === "stored") {
+    // The stored outcome is recorded as an event before the row, so a later delivery of a run whose `finishRun` failed
+    // finds the verdict stored and finishes it `succeeded`, never `review-interrupted`.
+    await safe(async () => store.appendEvent({ runId, seq: (await store.lastEventSeq(runId)) + 1, ts: Date.now(), type: "status", payload: { status: STORED } }));
     await safe(() => store.finishRun(runId, "succeeded", 1));
     return { status: "succeeded", verdict: out.verdict, storeErrors: errs.n };
   }
@@ -132,6 +148,14 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
   const run = await store.loadRun(runId);
   if (run?.status === "succeeded") return { status: "already_finished", runStatus: "succeeded" };
   const ev = await store.lastEvent(runId);
+  // The verdict was stored but the row was not finished: finish it, never call, never charge again.
+  if (ev?.type === "status" && (ev.payload as { status?: unknown } | null)?.status === STORED) {
+    if (run?.status === "failed" || run?.status === "cancelled" || run?.status === "limit_hit") return { status: "already_finished", runStatus: run.status };
+    if (!run) return { status: "already_finished", runStatus: "missing" };
+    // A failed row write leaves the next delivery on this same path; nothing is spent either way.
+    try { await store.finishRun(runId, "succeeded", 1); } catch { /* retried by the next delivery */ }
+    return { status: "already_finished", runStatus: "succeeded" };
+  }
   const unstored = ev?.type === "error" ? (ev.payload as { unstored?: Unstored }).unstored : undefined;
   if (unstored) {
     try { await deps.record(unstored); } catch (e) {
@@ -140,7 +164,7 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     }
     // The verdict is stored; the run row and the event are only its record, so their failures are counted, not thrown.
     let storeErrors = 0;
-    try { await store.appendEvent({ runId, seq: (await store.lastEventSeq(runId)) + 1, ts: Date.now(), type: "status", payload: { status: "review-stored" } }); } catch { storeErrors += 1; }
+    try { await store.appendEvent({ runId, seq: (await store.lastEventSeq(runId)) + 1, ts: Date.now(), type: "status", payload: { status: STORED } }); } catch { storeErrors += 1; }
     try { await store.finishRun(runId, "succeeded", 1); } catch { storeErrors += 1; }
     return { status: "succeeded", verdict: unstored.verdict.verdict, storeErrors };
   }
@@ -148,7 +172,7 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
   // The lost worker may have run Codex: charge the fixed estimate unless the run already has a cost row (over-counting
   // a stalled worker that did write one is the safe direction, as M1.5's orphan rule).
   try {
-    if ((await store.runCostUsd(runId)) <= 0) await store.addCost({ projectId: job.projectId, runId, provider: "openai", model: "unknown", role: "reviewer", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, usd: deps.estimateUsd });
+    if ((await store.runCostUsd(runId)) <= 0) await store.addCost({ projectId: run?.projectId ?? job.projectId, runId, provider: "openai", model: "unknown", role: "reviewer", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, usd: deps.estimateUsd });
   } catch { /* counted by the final error below; a retry finds the run failed and leaves it */ }
   return fail(store, runId, "provider_error", "interrupted", {});
 }
