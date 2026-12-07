@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import type { Server } from "node:net";
 import type { DockerResult, DockerRun, RunKeys } from "./launcher.js";
 import { SECRET_ENV_NAMES } from "./plan.js";
+import { UUID } from "./schema.js";
 
 const MAX_OUTPUT = 64 * 1024;
 /** The model key is one short line; a larger source is refused rather than read (Codex PR376-r2). */
@@ -82,9 +83,16 @@ export function dockerCli(bin = "docker"): DockerRun {
  * swap the entry in between. The run id is a checked uuid, so the path never leaves the root. The key is never logged.
  */
 export function fileKeys(source: string, root: string, owner: { uid: number; gid: number } = { uid: 1000, gid: 1000 }): RunKeys {
-  const dir = (runId: string): string => `${root}/${runId}`;
+  // Design note "Each host binding checks its own inputs" (Codex PR388-r2, medium): `fileKeys` is exported, so it does not
+  // rely on the launcher's schema. A run id that is not a canonical uuid (a string matching `UUID` exactly) is refused
+  // before any filesystem call, the failure clean-up included, so no id can name the key root or a path outside it.
+  const dir = (runId: unknown): string => {
+    if (typeof runId !== "string" || !UUID.test(runId)) throw new Error("fileKeys: the run id is not a uuid");
+    return `${root}/${runId}`;
+  };
   return {
     async put(runId) {
+      const runDir = dir(runId); // checked before anything is read, created or removed
       const { mkdir, chmod, open, rm } = await import("node:fs/promises");
       const { constants } = await import("node:fs");
       let key: Buffer | null = null;
@@ -108,9 +116,9 @@ export function fileKeys(source: string, root: string, owner: { uid: number; gid
         } finally {
           await src.close();
         }
-        await mkdir(dir(runId), { mode: 0o711 });
-        await chmod(dir(runId), 0o711); // the mode is exact whatever the umask
-        const fh = await open(`${dir(runId)}/model-key`, "wx", 0o400);
+        await mkdir(runDir, { mode: 0o711 });
+        await chmod(runDir, 0o711); // the mode is exact whatever the umask
+        const fh = await open(`${runDir}/model-key`, "wx", 0o400);
         try {
           await fh.writeFile(key);
           // Codex PR387-r2 (medium): the creation mode is masked by the umask, so the final mode is set on the descriptor.
@@ -121,15 +129,16 @@ export function fileKeys(source: string, root: string, owner: { uid: number; gid
         }
       } catch (e) {
         // A copy that fails half-way removes what it wrote (pre-review c1); the launcher's cleanup removes it again.
-        await rm(dir(runId), { recursive: true, force: true }).catch(() => undefined);
+        await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
         throw e;
       } finally {
         key?.fill(0);
       }
     },
     async remove(runId) {
+      const runDir = dir(runId);
       const { rm } = await import("node:fs/promises");
-      await rm(dir(runId), { recursive: true, force: true });
+      await rm(runDir, { recursive: true, force: true });
     },
   };
 }

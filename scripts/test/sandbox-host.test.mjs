@@ -220,6 +220,18 @@ test("AT8 (decision 5, Codex PR376-r2): the key source must be a regular file of
     // refuses) removes what it wrote.
     await assert.rejects(fileKeys(real, root, { uid: 1.5, gid: 1.5 }).put(run(8)));
     assert.equal(existsSync(path.join(root, run(8))), false, "a failed chown: the run's directory is removed");
+    // Codex PR388-r2 (medium; design note "Each host binding checks its own inputs"): a run id that is not a uuid is
+    // refused by put and remove before any filesystem call, so neither the key root nor anything outside it is touched.
+    writeFileSync(path.join(root, "keep"), "x");
+    writeFileSync(path.join(tmp, "outside"), "x");
+    mkdirSync(path.join(root, "sub"));
+    for (const bad of ["", ".", "..", "../outside", "sub", `${run(8)}/..`, `${run(8)}\n`, run(8).toUpperCase(), null, 7]) {
+      await assert.rejects(fileKeys(real, root, owner).put(bad), /not a uuid/, `put ${JSON.stringify(bad)}`);
+      await assert.rejects(fileKeys(real, root, owner).remove(bad), /not a uuid/, `remove ${JSON.stringify(bad)}`);
+    }
+    assert.ok(existsSync(path.join(root, "keep")) && existsSync(path.join(root, "sub")) && existsSync(path.join(tmp, "outside")), "nothing was removed");
+    rmSync(path.join(root, "keep"));
+    rmSync(path.join(root, "sub"), { recursive: true });
     writeFileSync(path.join(tmp, "max"), Buffer.alloc(4096, 0x61));
     await fileKeys(path.join(tmp, "max"), root, owner).put(run(9));
     assert.equal(readFileSync(path.join(root, run(9), "model-key")).length, 4096, "a 4 KiB key is copied whole");
