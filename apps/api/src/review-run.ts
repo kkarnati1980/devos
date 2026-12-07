@@ -478,7 +478,8 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     : { status: "incomplete", outcome: "failed", reason, storeErrors: errs.n, ...extra });
   // The outcome event is written first, at the seq after the marker: it is the record every later write is finished from.
   // If it cannot be written, nothing else is: the marker stays newest, and the next delivery records `review-interrupted`
-  // for the marker's head (a stored verdict is then still stored; its run reads as interrupted, carried to c2-b).
+  // for the marker's head. Under note (a) nothing was stored then: the paid verdict survives only in this `incomplete`
+  // result's `unstored` (the caller's log); a double run-store failure that loses it is a known gap, carried to c2-b.
   try { await store.appendEvent({ runId, seq: 2, ts: Date.now(), type: outcome.type, payload: outcome.payload }); } catch { errs.n += 1; return incomplete(); }
   const done = await settle(deps, runId, row.projectId, { outcome, next: unstored ? "verdict" : "telemetry", seq: 2 }, errs);
   if (done === null) return incomplete();
@@ -568,8 +569,10 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
   // The bill (and a paid verdict) is settled whatever the row's status (a row ended by another actor must not lose a paid
   // review's telemetry or cost); the end is written only for an open row, conditionally.
   if (run.status !== "succeeded" && (hasWork(st, run.status !== "failed") || open)) {
-    const reason = isError ? reasonOf(st.outcome) : unstored ? ANSWERED : STORED;
-    const outcome = isError ? "failed" : "succeeded";
+    // A pending answer (not yet stored) reports, as the first delivery does, the failure that keeps its verdict
+    // (`review-store_failed`) until a store accepts it; the result is then read from the outcome `settle` recorded.
+    const reason = isError ? reasonOf(st.outcome) : unstored ? "review-store_failed" : STORED;
+    const outcome = isError || unstored ? "failed" : "succeeded";
     const keep = unstored ? { unstored } : {};
     // Another delivery may still hold this event (it is within its lease): leave the run to it, write nothing.
     if (!ev || (deps.now ?? Date.now)() - ev.ts < RESUME_LEASE_MS) return { status: "incomplete", outcome, reason, storeErrors: 0, ...keep };
@@ -581,9 +584,10 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     if (done === null) return errs.stored ? { status: "incomplete", outcome: "succeeded", reason: STORED, storeErrors: errs.n } : { status: "incomplete", outcome, reason, storeErrors: errs.n, ...keep };
     // Design note "Only an open run is ended", (3): the delivery that wrote the end reports the outcome it recorded, read
     // from the event, exactly as the first delivery would have. `already_finished` only when this delivery wrote no end.
-    if (!done.ended) return unstoredOf(done.outcome) ? { status: "failed", reason, errorType: errorTypeOf(st.outcome), retryable: false, storeErrors: errs.n, ...keep } : endedElsewhere(store, runId);
+    const finalReason = done.outcome.type === "error" ? reasonOf(done.outcome) : reason;
+    if (!done.ended) return unstoredOf(done.outcome) ? { status: "failed", reason: finalReason, errorType: errorTypeOf(done.outcome), retryable: false, storeErrors: errs.n, ...keep } : endedElsewhere(store, runId);
     if (done.outcome.type === "status") return storedResult(verdictOf(done.outcome), errs.n);
-    return { status: "failed", reason, errorType: errorTypeOf(st.outcome), retryable: false, storeErrors: errs.n, ...keep };
+    return { status: "failed", reason: finalReason, errorType: errorTypeOf(done.outcome), retryable: false, storeErrors: errs.n, ...keep };
   }
   // An ended row with nothing left to settle. A paid verdict its error still carries is stored (KK's dead-letter retry).
   if (unstored && isError && run.status !== "succeeded") return storeUnstored(deps, runId, st.seq, unstored, endedAs, billOf(st.outcome).tag);
@@ -604,8 +608,10 @@ async function storeUnstored(deps: ReviewRunDeps, runId: string, seq: number, un
   const { store } = deps;
   const ok = await storeVerdict(deps, unstored);
   if (ok === null) return { status: "incomplete", outcome: "failed", reason: "review-store_failed", storeErrors: 1, unstored };
+  // A refusal is the outcome (the error stands), not a failed run-store write: it is not counted, so the replay of a
+  // refused verdict reports what the first delivery reported.
   if (!ok) {
-    return { status: "failed", reason: "review-store_failed", errorType: "provider_error", retryable: false, storeErrors: 1, unstored };
+    return { status: "failed", reason: "review-store_failed", errorType: "provider_error", retryable: false, storeErrors: 0, unstored };
   }
   // The bill was paid by the error: the stored event bills nothing. It is the ledger's copy only (the verdict store holds
   // the verdict, and a later retry is refused `review-verdict-exists`, storing nothing twice), so its failure changes

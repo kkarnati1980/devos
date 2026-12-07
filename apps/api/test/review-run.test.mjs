@@ -1101,3 +1101,39 @@ test("Codex PR403-r3 (3): two concurrent first deliveries against MemoryRunStore
   assert.equal(store.costs.length, 1);
   assert.equal(store.events.filter((e) => e.seq === 1).length, 1);
 });
+
+test("pre-review v4-2 (1): a redelivered answer whose store is refused reports review-store_failed, the same as its replay", async () => {
+  const store = seeded();
+  let calls = 0;
+  const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
+  const exists = async () => { throw Object.assign(new Error("exists"), { code: "review-verdict-exists" }); };
+  let lookup = async () => { throw new Error("db down"); };
+  const d = { ...deps(store, call, exists), verdictAt: (...a) => lookup(...a) };
+  const first = await runReview(d, job());
+  assert.equal(first.status, "incomplete");
+  assert.equal(first.outcome, "failed");
+  assert.equal(first.reason, "review-store_failed");
+  assert.equal(store.events.at(-1).payload.status, "review-answered");
+  // Another run's different verdict holds this commit and round: the store is refused.
+  lookup = async () => ({ ...PASS, verdict: "CHANGES_REQUESTED" });
+  const unstored = { projectId: PID, headSha: HEAD, round: 0, verdict: PASS };
+  const want = { status: "failed", reason: "review-store_failed", errorType: "provider_error", retryable: false, storeErrors: 0, unstored };
+  assert.deepEqual(await runReview(d, job()), want);
+  assert.equal(store.finished.get("run-1").status, "failed");
+  assert.equal(store.finished.get("run-1").error, "review-store_failed");
+  // The lost reply is replayed with the same answer; the run's end is unchanged.
+  assert.deepEqual(await runReview(d, job()), want);
+  assert.equal(calls, 1);
+  assert.equal(store.costs.length, 1);
+  // A redelivery whose telemetry write fails reports the refused verdict as a pending failure, never `succeeded`.
+  const s2 = seeded();
+  lookup = async () => { throw new Error("db down"); };
+  const d2 = { ...deps(s2, call, exists), verdictAt: (...a) => lookup(...a) };
+  await runReview(d2, job());
+  lookup = async () => ({ ...PASS, verdict: "CHANGES_REQUESTED" });
+  s2.addTelemetry = async () => { throw new Error("db down"); };
+  const mid = await runReview(d2, job());
+  assert.equal(mid.status, "incomplete");
+  assert.equal(mid.outcome, "failed");
+  assert.equal(mid.reason, "review-store_failed");
+});
