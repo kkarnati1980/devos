@@ -1,0 +1,178 @@
+// M3.4-c2-b-2a (docs/modules/M3.4.md, design note "The worker settles what the run decided"): the queue job for one
+// review run. One call at most per run, a paid unstored verdict kept in the job, the driver asked once per ended run,
+// every blocked step or refused card written to the feed, and every failure settled for good.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { MemoryRunStore, RunFailure } from "@devos/run-engine";
+import { jobKeyOf } from "../dist/review-driver.js";
+import { handleReviewJob } from "../dist/review-worker.js";
+
+const P = "11111111-1111-4111-8111-111111111111";
+const HEAD = "b".repeat(40);
+const BASE = "a".repeat(40);
+const REQUEST = { projectSlug: "acme", base: BASE, head: HEAD, contract: "docs/modules/M1.md", kind: "review" };
+const PASS = { verdict: "PASS", sha: HEAD, summary: "ok", findings: [] };
+const U = { model: "gpt-5-codex", inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 };
+
+function seeded() {
+  const store = new MemoryRunStore();
+  store.runs.set("run-1", { id: "run-1", taskId: "t", projectId: P, role: "reviewer", model: "gpt-5-codex", attempt: 1, status: "queued", maxTurns: 1, maxSeconds: 900, maxCostUsd: 5, turns: 0 });
+  return store;
+}
+
+function makeJob(over = {}) {
+  const req = { projectId: P, prNumber: 7, head: HEAD, kind: "review", round: 0, ...(over.req ?? {}) };
+  return { runId: "run-1", jobKey: jobKeyOf(req), req, request: REQUEST, ...over, ...(over.req ? { req } : {}) };
+}
+
+function harness({ store = seeded(), answer = async () => ({ status: "verdict", verdict: PASS, usage: U }), record = async () => {}, history, busy = false, tieBreak } = {}) {
+  const calls = [];
+  const advances = [];
+  const feed = [];
+  const saved = [];
+  const deps = {
+    run: { store, call: async (r) => { calls.push(r); return answer(r); }, record, prices: {}, estimateUsd: 0.12 },
+    driver: {
+      history: async (pr) => { advances.push(pr); if (history instanceof Error) throw history; return history ?? { head: HEAD, ci: null, rounds: [{ sha: HEAD, verdict: "PASS", findings: [] }] }; },
+      runState: async () => null,
+      prBusy: async () => busy,
+      enqueue: async () => {},
+      cards: { list: async () => [], raiseCard: async () => ({}) },
+    },
+    saveResult: async (s) => { saved.push(s); },
+    feed: async (n) => { feed.push(n); },
+    ...(tieBreak ? { tieBreak } : {}),
+  };
+  return { deps, store, calls, advances, feed, saved };
+}
+
+const isUnrecoverable = (e) => e?.name === "UnrecoverableError";
+
+test("a stored verdict: one call, the run succeeded, the driver asked once for the next step, nothing in the feed", async () => {
+  const h = harness();
+  const out = await handleReviewJob(h.deps, makeJob());
+  assert.equal(out.status, "succeeded");
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.advances.length, 1);
+  assert.deepEqual(h.advances[0], { projectId: P, prNumber: 7 });
+  assert.ok(!("error" in out.next));
+  assert.equal(h.feed.length, 0);
+  assert.equal(h.store.runs.get("run-1").status, "succeeded");
+});
+
+test("a failed call is settled for good (UnrecoverableError) after the driver ran and the feed says why; no second call", async () => {
+  const h = harness({ answer: async () => ({ status: "error", reason: "timeout" }) });
+  await assert.rejects(handleReviewJob(h.deps, makeJob()), isUnrecoverable);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.advances.length, 1);
+  assert.equal(h.feed.length, 1);
+  assert.match(h.feed[0].body, /review-timeout/);
+  assert.equal(h.feed[0].kind, "info");
+  assert.equal(h.feed[0].projectId, P);
+  // KK's dead-letter retry of the same job never calls again.
+  const again = await handleReviewJob(h.deps, makeJob());
+  assert.equal(again.status, "already_finished");
+  assert.equal(again.runStatus, "failed");
+  assert.equal(h.calls.length, 1);
+});
+
+test("a paid verdict that could not be stored is saved into the job; the next delivery stores it and never calls", async () => {
+  let down = true;
+  const rows = [];
+  const h = harness({ record: async (r) => { if (down) throw new Error("db down"); rows.push(r); } });
+  await assert.rejects(handleReviewJob(h.deps, makeJob()), isUnrecoverable);
+  assert.equal(h.saved.length, 1);
+  assert.equal(h.saved[0].unstored.headSha, HEAD);
+  assert.equal(h.saved[0].unstored.verdict.verdict, "PASS");
+  down = false;
+  const out = await handleReviewJob(h.deps, makeJob({ saved: h.saved[0] }));
+  assert.equal(out.status, "recovered");
+  assert.equal(rows.length, 1);
+  assert.equal(h.calls.length, 1);
+});
+
+test("a saved verdict an earlier store already committed counts as stored; a store still down fails for good, no call", async () => {
+  const unstored = { projectId: P, headSha: HEAD, round: 0, verdict: PASS };
+  const exists = harness({ record: async () => { throw Object.assign(new Error("dup"), { code: "review-verdict-exists" }); } });
+  assert.equal((await handleReviewJob(exists.deps, makeJob({ saved: { unstored } }))).status, "recovered");
+  const down = harness({ record: async () => { throw new Error("db down"); } });
+  await assert.rejects(handleReviewJob(down.deps, makeJob({ saved: { unstored } })), isUnrecoverable);
+  assert.equal(exists.calls.length + down.calls.length, 0);
+  assert.equal(down.advances.length, 0);
+});
+
+test("a marker another delivery wrote first is not mine: nothing settled; a marker the store refused is a safe retry", async () => {
+  const store = seeded();
+  const append = store.appendEvent.bind(store);
+  // Another delivery writes seq 1 between our read and our write.
+  store.appendEvent = async (ev) => { await append(ev); throw new Error("seq taken"); };
+  const h = harness({ store });
+  assert.deepEqual(await handleReviewJob(h.deps, makeJob()), { status: "not_mine" });
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.advances.length, 0);
+
+  const store2 = seeded();
+  store2.appendEvent = async () => { throw new Error("store down"); };
+  const h2 = harness({ store: store2 });
+  await assert.rejects(handleReviewJob(h2.deps, makeJob()), (e) => e instanceof RunFailure && e.retryable === true && e.message === "review-marker_failed");
+  assert.equal(h2.calls.length, 0);
+  assert.equal(store2.runs.get("run-1").status, "queued");
+});
+
+test("a job whose data names another decision than its key is refused before any call", async () => {
+  const h = harness();
+  const job = makeJob();
+  job.jobKey = "0".repeat(64);
+  await assert.rejects(handleReviewJob(h.deps, job), (e) => e instanceof RunFailure && e.retryable === false && e.message === "review-worker-key_mismatch");
+  await assert.rejects(handleReviewJob(h.deps, { ...makeJob(), jobKey: "x" }), (e) => e instanceof RunFailure && e.retryable === false);
+  await assert.rejects(handleReviewJob(h.deps, null), (e) => e instanceof RunFailure && e.retryable === false);
+  assert.equal(h.calls.length, 0);
+});
+
+test("a tie-break goes to the tie-break port when wired; unwired, c2-a refuses it unspent", async () => {
+  const tbReq = { kind: "tie-break", round: 2, tieBreak: { round: 1, findings: ["F1"] } };
+  const seen = [];
+  const wired = harness({ tieBreak: async (j) => { seen.push(j); return { status: "succeeded", verdict: "PASS", storeErrors: 0 }; } });
+  assert.equal((await handleReviewJob(wired.deps, makeJob({ req: tbReq }))).status, "succeeded");
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].kind, "tie-break");
+  assert.equal(wired.calls.length, 0);
+  const bare = harness();
+  await assert.rejects(handleReviewJob(bare.deps, makeJob({ req: tbReq })), isUnrecoverable);
+  assert.equal(bare.calls.length, 0);
+  assert.match(bare.feed[0].body, /kind_not_supported/);
+});
+
+test("a blocked next step and a refused card are written to the feed; a driver error is reported, never thrown", async () => {
+  const C = "c".repeat(40);
+  const disputed = { head: C, ci: null, rounds: [
+    { sha: BASE, verdict: "CHANGES_REQUESTED", findings: [{ id: "F1", response: "disputed" }] },
+    { sha: HEAD, verdict: "CHANGES_REQUESTED", findings: [{ id: "F2", response: "disputed" }] },
+  ] };
+  const busy = harness({ history: disputed, busy: true });
+  const out = await handleReviewJob(busy.deps, makeJob());
+  assert.equal(out.next.blocked, "pr_busy");
+  assert.equal(busy.feed.length, 1);
+  assert.match(busy.feed[0].body, /pr_busy/);
+
+  const broken = harness({ history: new Error("db down") });
+  const out2 = await handleReviewJob(broken.deps, makeJob());
+  assert.equal(out2.status, "succeeded");
+  assert.equal(out2.next.error, "review-driver_failed");
+  assert.equal(broken.feed.length, 1);
+
+  const feedDown = harness({ history: disputed, busy: true });
+  feedDown.deps.feed = async () => { throw new Error("feed down"); };
+  const out3 = await handleReviewJob(feedDown.deps, makeJob());
+  assert.equal(out3.feedErrors, 1);
+});
+
+test("a paused project: no call, no driver, the job completes and the run stays queued", async () => {
+  const store = seeded();
+  store.isProjectPaused = async () => true;
+  const h = harness({ store });
+  assert.deepEqual(await handleReviewJob(h.deps, makeJob()), { status: "paused" });
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.advances.length, 0);
+  assert.equal(store.runs.get("run-1").status, "queued");
+});
