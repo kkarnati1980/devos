@@ -109,8 +109,16 @@ async function hasMarker(deps: ReviewWorkerDeps, runId: string): Promise<boolean
   try { return (await deps.run.store.lastEventSeq(runId)) > 0; } catch { return true; }
 }
 
-async function storedEvent(deps: ReviewWorkerDeps, runId: string): Promise<boolean> {
-  try { const ev = await deps.run.store.lastEvent(runId); return ev?.type === "status" && (ev.payload as { status?: unknown } | null)?.status === STORED; } catch { return false; }
+/**
+ * The one exit rule (design note, pre-review rounds 2-4): a review job is never completed or settled while its run row
+ * is open after its marker, since a completed job is never delivered again and the open row keeps the PR busy for good.
+ * It is retried instead: after the marker every retry takes c2-a's repeat path or the saved path, and neither calls.
+ * Notices that must not be lost are written first. A tie-break job is left to c2-b-2b's port.
+ */
+async function openGuard(deps: ReviewWorkerDeps, req: ReviewRunRequest, runId: string, notices: NoticeInput[]): Promise<void> {
+  if (req.kind !== "review" || !(await hasMarker(deps, runId)) || !(await rowOpen(deps, runId))) return;
+  for (const n of notices) { try { await deps.feed(n); } catch { /* counted by the next delivery's notices */ } }
+  throw new RunFailure("provider_error", "review-finish_failed", true);
 }
 
 /** Throws BullMQ's UnrecoverableError (through M1.5's `settleOutcome`): a review is never retried by the queue. */
@@ -140,7 +148,9 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown): Pro
     try { await deps.run.record(u); } catch (e) {
       // M3.4-b refuses the same (commit, round) twice: an earlier store that committed but lost its reply holds it.
       if ((e as { code?: unknown } | null)?.code !== "review-verdict-exists") {
-        await after(deps, req, [notice(req, `Paid review verdict still not stored for pull request ${req.prNumber}`, `Run ${runId}: the saved verdict could not be stored (review-store_failed); it stays in the job for the next retry.`)]);
+        const n = notice(req, `Paid review verdict still not stored for pull request ${req.prNumber}`, `Run ${runId}: the saved verdict could not be stored (review-store_failed); it stays in the job for the next retry.`);
+        await openGuard(deps, req, runId, [n]);
+        await after(deps, req, [n]);
         failForGood(runId, "provider_error", "review-store_failed");
       }
     }
@@ -150,8 +160,7 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown): Pro
     const { store } = deps.run;
     try { await store.appendEvent({ runId, seq: (await store.lastEventSeq(runId)) + 1, ts: Date.now(), type: "status", payload: { status: STORED } }); } catch { storeErrors += 1; }
     try { await store.finishRun(runId, "succeeded", 1); } catch { storeErrors += 1; }
-    // A row left open would keep the PR busy for good once the job completes: retry instead (this path never calls).
-    if (storeErrors > 0 && await rowOpen(deps, runId)) throw new RunFailure("provider_error", "review-finish_failed", true);
+    await openGuard(deps, req, runId, []);
     return { status: "recovered", storeErrors, ...(await after(deps, req, [])) };
   }
   const runJob: ReviewRunJob = { runId, projectId: req.projectId, round: req.round, kind: req.kind, request: job.request };
@@ -171,19 +180,13 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown): Pro
     return { status: "paused", feedErrors };
   }
   if (result.status === "succeeded") {
-    // c2-a stored the verdict but a row write failed. A completed job is never delivered again, so a row left open
-    // would keep the PR busy for good: with the `review-stored` event written, the retry's repeat path finishes it
-    // (no call, no charge); without it, a retry would end a stored verdict as interrupted, so the feed says so instead.
-    const extra: NoticeInput[] = [];
-    if (result.storeErrors > 0 && await rowOpen(deps, runId)) {
-      // Retried only for a review: its retry goes through c2-a's repeat path, which never calls (a tie-break port's
-      // repeat behaviour is c2-b-2b's).
-      if (req.kind === "review" && await storedEvent(deps, runId)) throw new RunFailure("provider_error", "review-finish_failed", true);
-      extra.push(notice(req, `Review run left open for pull request ${req.prNumber}`, `Run ${runId}: the verdict is stored but the run record could not be closed; the pull request shows as busy until it is.`));
-    }
-    return { status: "succeeded", storeErrors: result.storeErrors, ...(await after(deps, req, extra)) };
+    await openGuard(deps, req, runId, []);
+    return { status: "succeeded", storeErrors: result.storeErrors, ...(await after(deps, req, [])) };
   }
-  if (result.status === "already_finished") return { status: "already_finished", runStatus: result.runStatus, ...(await after(deps, req, [])) };
+  if (result.status === "already_finished") {
+    await openGuard(deps, req, runId, []);
+    return { status: "already_finished", runStatus: result.runStatus, ...(await after(deps, req, [])) };
+  }
   if (result.reason === "review-marker_failed") {
     // Before any call: nothing was spent. Whether the write failed or only its reply was lost cannot be told apart, so
     // the job is never completed here: the retry finds the run's events and c2-a's repeat path ends it (no call).
@@ -198,12 +201,7 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown): Pro
         : `Run ${runId}: the verdict could not be stored or saved to the job; it is kept in the run's error event.`));
     }
   }
-  // A failed call whose run row could not be closed would keep the PR busy for good once settled. After the marker the
-  // retry goes through c2-a's repeat path (no call): it stores a kept verdict or ends the run; a `saved` verdict takes
-  // the saved path. Before the marker (e.g. a bad estimate) nothing is open to close, so it settles as usual.
-  if (req.kind === "review" && result.storeErrors > 0 && await rowOpen(deps, runId) && await hasMarker(deps, runId)) {
-    throw new RunFailure("provider_error", "review-finish_failed", true);
-  }
+  await openGuard(deps, req, runId, extra);
   extra.push(notice(req, `Review run failed for pull request ${req.prNumber}`, `Run ${runId} (${req.kind}) ended with ${result.reason}; it is not retried automatically.`));
   await after(deps, req, extra);
   failForGood(runId, result.errorType, result.reason);

@@ -271,15 +271,37 @@ test("a verdict that could not be stored nor saved to the job is reported in the
   assert.ok(h.feed.some((n) => /Paid review verdict at risk/.test(n.title) && /error event/.test(n.body)));
 });
 
-test("a stored verdict whose row stayed open with no review-stored event is reported, never retried into interrupted", async () => {
+test("a stored verdict whose row stays open is never completed: retried while the run store is down, closed after", async () => {
+  const store = seeded();
+  const append = store.appendEvent.bind(store);
+  const finish = store.finishRun.bind(store);
+  let down = true;
+  store.appendEvent = async (ev) => { if (down && ev.seq > 1) throw new Error("run store"); return append(ev); };
+  store.finishRun = async (...a) => { if (down) throw new Error("run store"); return finish(...a); };
+  const h = harness({ store });
+  const retryable = (e) => e instanceof RunFailure && e.retryable === true && e.message === "review-finish_failed";
+  await assert.rejects(handleReviewJob(h.deps, makeJob()), retryable);
+  // Still down on the queue's retry: the job is again retried (a plain error from c2-a's repeat path, which the queue
+  // retries, or the guard's own), never completed and never settled.
+  await assert.rejects(handleReviewJob(h.deps, makeJob()), (e) => e?.name !== "UnrecoverableError");
+  assert.equal(store.runs.get("run-1").status, "running");
+  down = false;
+  // Recovered: with no review-stored event the repeat path ends the run (the stored verdict is what the history reads).
+  await assert.rejects(handleReviewJob(h.deps, makeJob()), isUnrecoverable);
+  assert.notEqual(store.runs.get("run-1").status, "running");
+  assert.equal(h.calls.length, 1);
+});
+
+test("the at-risk notice is written even when the open-row retry fires", async () => {
   const store = seeded();
   const append = store.appendEvent.bind(store);
   store.appendEvent = async (ev) => { if (ev.seq > 1) throw new Error("run store"); return append(ev); };
   store.finishRun = async () => { throw new Error("run store"); };
-  const h = harness({ store });
-  const out = await handleReviewJob(h.deps, makeJob());
-  assert.equal(out.status, "succeeded");
-  assert.ok(h.feed.some((n) => /left open/.test(n.title)));
+  store.recordError = async () => { throw new Error("run store"); };
+  const h = harness({ store, record: async () => { throw new Error("db down"); } });
+  h.deps.saveResult = async () => { throw new Error("redis down"); };
+  await assert.rejects(handleReviewJob(h.deps, makeJob()), (e) => e instanceof RunFailure && e.retryable === true);
+  assert.ok(h.feed.some((n) => /Paid review verdict at risk/.test(n.title)));
 });
 
 test("a recovered verdict whose row stays open is retried; the saved path never calls", async () => {
@@ -307,4 +329,21 @@ test("a saved ruling on a tie-break job is refused, and a refused card's finding
   assert.equal(k.feed.length, 1);
   assert.ok(!k.feed[0].body.includes("SECRETID"));
   assert.match(k.feed[0].body, /card-contains-secret/);
+});
+
+test("a repeat delivery whose row write still fails is not completed (already_finished with the row open)", async () => {
+  const store = seeded();
+  // The verdict is stored and review-stored written, but finishRun stays down across the retry.
+  const finish = store.finishRun.bind(store);
+  let down = true;
+  store.finishRun = async (...a) => { if (down) throw new Error("run store"); return finish(...a); };
+  const h = harness({ store });
+  const retryable = (e) => e instanceof RunFailure && e.retryable === true && e.message === "review-finish_failed";
+  await assert.rejects(handleReviewJob(h.deps, makeJob()), retryable);
+  await assert.rejects(handleReviewJob(h.deps, makeJob()), retryable);
+  down = false;
+  const out = await handleReviewJob(h.deps, makeJob());
+  assert.equal(out.status, "already_finished");
+  assert.equal(store.runs.get("run-1").status, "succeeded");
+  assert.equal(h.calls.length, 1);
 });
