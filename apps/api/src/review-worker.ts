@@ -194,7 +194,7 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown): Pro
     throw new RunFailure("provider_error", "review-marker_failed", true);
   }
   const extra: NoticeInput[] = [];
-  if (result.unstored) {
+  if (result.unstored && req.kind === "review") {
     try { await deps.saveResult({ unstored: result.unstored }); } catch {
       extra.push(notice(req, `Paid review verdict at risk for pull request ${req.prNumber}`, result.storeErrors > 0
         ? `Run ${runId}: the verdict could not be stored, kept in the run record, or saved to the job. It may be lost.`
