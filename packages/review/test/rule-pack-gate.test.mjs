@@ -43,7 +43,7 @@ test("AT2: a rule from an unselected module, or from a level not selected, is ne
   assert.deepEqual(citedIds("SM-04-F1, SM-02-F1: x"), ["SM-04-F1", "SM-02-F1"]);
   assert.deepEqual(citedIds("[SM-04-F1, SM-02-F1]: x"), ["SM-04-F1", "SM-02-F1"]);
   // Codex PR398-r3: prose such as `mechanism 2` is not a glued SM id.
-  for (const e of ["SM-07: Rate limiting mechanism 2 is bypassed", "SM-07: limit of 1.5 requests per second", "SM-07: a backoff of 2-3 retries", "SM-07: if 5-10 requests arrive", "SM-07: half 1/2 of calls", "SM-07: buffer of 10, 20 bytes", "SM-07: no limit on UTF-16 input", "SM-07: UTF-32 strings", "SM-07: color #F2A900 on the button", "SM-07: color #f2a900", "SM-07: color #00AAF2", "SM-07: color #F3E5AB", "SM-07: color #F21A00", "SM-07: color #F12345", "SM-07: color #F00", "SM-07: color #f80", "SM-07: commit f12ab3c adds the route"]) {
+  for (const e of ["SM-07: Rate limiting mechanism 2 is bypassed", "SM-07: limit of 1.5 requests per second", "SM-07: a backoff of 2-3 retries", "SM-07: if 5-10 requests arrive", "SM-07: half 1/2 of calls", "SM-07: buffer of 10, 20 bytes", "SM-07: no limit on UTF-16 input", "SM-07: UTF-32 strings", "SM-07: color #F2A900 on the button", "SM-07: color #f2a900", "SM-07: color #00AAF2", "SM-07: color #F3E5AB", "SM-07: color #F21A00", "SM-07: color #F12345", "SM-07: color #F00", "SM-07: color #f80", "SM-07: commit f12ab3c adds the route", "SM-07: colours #f00/#0f0", "SM-07: colours #F00,#0F0"]) {
     assert.equal(gateFindings(cr(finding("high", e)), pack, H).effective, "PASS", e);
   }
   assert.equal(gateFindings(cr({ ...finding("high", "SM-07: x"), consequence: "a floor of 2.5 s" }), pack, H).effective, "PASS");
@@ -134,6 +134,12 @@ test("AT2: a rule from an unselected module, or from a level not selected, is ne
     "SM-03-L1: #F.2",
     "SM-03-L1: #F 2",
     "SM-03-L1: #SM 02",
+    // Codex PR405-r2: a colour-looking prefix of an id is not blanked; a lower-case glued f with separators is an id.
+    "SM-03-L1: see #F12-3",
+    "SM-03-L1: see #F12.3",
+    "SM-03-L1: seef-2-1",
+    "SM-03-L1: seef.2.1",
+    "SM-03-L1: seeF-2-1",
   ]) {
     const g = gateFindings(cr(finding("high", evidence), off), pack, H);
     assert.equal(g.effective, "CHANGES_REQUESTED", evidence);
