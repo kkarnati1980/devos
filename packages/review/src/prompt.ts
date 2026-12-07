@@ -8,6 +8,7 @@ import { Parser, type Node as CmNode } from "commonmark";
 import { MODULE_PATTERN } from "./challenge.js";
 import { ReviewError } from "./errors.js";
 import { SHA_PATTERN } from "./verdict.js";
+import { hasInvisible } from "./invisible.js";
 
 /**
  * Design note "No exported value is validation state" (M3.3, the PR289-r4 class; pre-review): every exported constant is
@@ -23,12 +24,7 @@ export interface ReviewInput { head: string; contractPath: string; contract: str
 const HEADING = "## Review guidelines";
 /** Bounds on the quoted section (ADR-0011: bounded input); it is refused, not cut. */
 export const MAX_GUIDELINES = 12_000;
-/**
- * Any control character but tab, LF and CR, any format character (Unicode Cf: BOM, zero-width, bidi marks), U+2028/U+2029,
- * and (pre-review of the #355 replacement) the variation selectors U+FE00–FE0F and U+E0100–E01EF, which are Mn, not Cf,
- * yet render as nothing and can carry hidden text after an emoji.
- */
-const INVISIBLE = /(?![\t\n\r])[\p{Cc}\p{Cf}\u2028\u2029\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u;
+// The hidden-text check is shared with S9 (`invisible.ts`), so the two can never drift apart.
 /**
  * Design note "The parse is bounded by size, not by shape" (pre-review of PR355-r2): commonmark.js has several paths that
  * are quadratic in a line's length or a line's nesting depth (an ATX closing-sequence strip over a long blank run, the
@@ -99,7 +95,7 @@ function closesEveryBlock(section: string): boolean {
 export function reviewGuidelinesSection(rulesMd: string): string {
   if (typeof rulesMd !== "string") throw new ReviewError("bad_input", "rules.md is not text");
   if (rulesMd.length > MAX_RULES) throw new ReviewError("bad_input", "rules.md is too long");
-  if (INVISIBLE.test(rulesMd)) throw new ReviewError("bad_input", "rules.md holds a control or invisible format character");
+  if (hasInvisible(rulesMd)) throw new ReviewError("bad_input", "rules.md holds a control or invisible format character");
   if (PARSER_UNSAFE.test(rulesMd)) throw new ReviewError("bad_input", "rules.md holds a `[`, U+2028 or U+2029, which the parser cannot read safely");
   const parser = new Parser();
   const doc = parser.parse(rulesMd);
@@ -118,7 +114,7 @@ export function reviewGuidelinesSection(rulesMd: string): string {
     if (e.entering && (e.node.type === "image" || e.node.type === "link")) throw new ReviewError("bad_input", "rules.md holds a link or an image");
     // Codex PR355-r1: every string the parser decoded (a literal, a fence's info string, a destination or title) is
     // checked, not only text and code literals.
-    if (e.entering && [e.node.literal, e.node.info, e.node.destination, e.node.title].some((v) => typeof v === "string" && INVISIBLE.test(v))) throw new ReviewError("bad_input", "rules.md holds an entity that renders as a control or invisible format character");
+    if (e.entering && [e.node.literal, e.node.info, e.node.destination, e.node.title].some((v) => typeof v === "string" && hasInvisible(v))) throw new ReviewError("bad_input", "rules.md holds an entity that renders as a control or invisible format character");
     if (!e.entering || e.node.type !== "heading") continue;
     headings.push(e.node);
     if (title(e.node) === "review guidelines") named.push(e.node);
