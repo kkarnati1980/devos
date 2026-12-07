@@ -12,10 +12,15 @@ User=root
 UMask=0077
 RuntimeDirectory=devos-sandbox
 RuntimeDirectoryMode=0750
+# The worker bind-mounts this directory (the socket is published by rename, so its inode changes): keep the directory
+# across restarts. The start-up sweep removes the previous process's key copies.
+RuntimeDirectoryPreserve=yes
 ExecStartPre=/bin/chgrp devos-sandbox /run/devos-sandbox
-# One instance: the lock is taken before the launcher's start-up sweep, so a second process exits at once and never
+# Decision 5: the key root, root-owned 0711, so only each per-run copy's owner can read it.
+ExecStartPre=/usr/bin/install -d -m 0711 -o root -g root /run/devos-sandbox/keys
+# One instance: the lock (in root-only /run, not world-writable /run/lock) is taken before the launcher's start-up sweep, so a second process exits at once and never
 # removes a live launcher's objects.
-ExecStart=/usr/bin/flock -n /run/lock/devos-sandboxd.lock /root/.devos/sandboxd/current/node /root/.devos/sandboxd/current/dist/sandboxd-main.js
+ExecStart=/usr/bin/flock -n /run/devos-sandboxd.lock /root/.devos/sandboxd/current/node /root/.devos/sandboxd/current/dist/sandboxd-main.js
 Restart=always
 RestartSec=5
 # A dying launcher's Docker CLI calls die with it (the default, stated).
