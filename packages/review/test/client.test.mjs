@@ -1,0 +1,109 @@
+// M3.4-c1 (docs/modules/M3.4.md, decision 8): the review call and the review job against a fake host service (AT9).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:net";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const { requestReview, runReviewJob, parseReviewRequest, ReviewError } = await import("../dist/index.js");
+
+const HEAD = "a".repeat(40);
+const BASE = "b".repeat(40);
+const REQ = { projectSlug: "demo-app", base: BASE, head: HEAD, contract: "docs/modules/M1.md", kind: "review" };
+const PASS = { verdict: "PASS", sha: HEAD, summary: "ok", findings: [] };
+const CR = { verdict: "CHANGES_REQUESTED", sha: HEAD, summary: "bug", findings: [{ severity: "high", file: "a.ts", line: 3, evidence: "x", consequence: "y" }] };
+
+/** A fake host service: records every request line, then answers with `answer(line, sock)`. */
+async function fake(answer) {
+  const dir = mkdtempSync(join(tmpdir(), "review-svc-"));
+  const path = join(dir, "s.sock");
+  const seen = [];
+  const server = createServer((sock) => {
+    let buf = "";
+    sock.on("data", (c) => {
+      buf += c;
+      const nl = buf.indexOf("\n");
+      if (nl !== -1) { seen.push(buf.slice(0, nl)); answer(buf.slice(0, nl), sock); }
+    });
+    sock.on("error", () => {});
+  });
+  await new Promise((r) => server.listen(path, r));
+  return { path, seen, close: () => new Promise((r) => server.close(() => { rmSync(dir, { recursive: true, force: true }); r(); })) };
+}
+const reply = (obj) => (_l, sock) => sock.end(`${JSON.stringify(obj)}\n`);
+
+test("AT9: a review job sends exactly the fixed request and stores the verdict for that SHA", async () => {
+  const svc = await fake(reply({ ok: true, verdict: CR }));
+  const stored = [];
+  try {
+    const out = await runReviewJob(
+      { call: (r) => requestReview(svc.path, r, { timeoutMs: 2000 }), record: async (row) => { stored.push(row); } },
+      { projectId: "p1", round: 0, request: { ...REQ } },
+    );
+    assert.deepEqual(out, { status: "stored", verdict: "CHANGES_REQUESTED" });
+    assert.equal(svc.seen.length, 1);
+    assert.deepEqual(JSON.parse(svc.seen[0]), REQ);
+    assert.deepEqual(Object.keys(JSON.parse(svc.seen[0])), ["projectSlug", "base", "head", "contract", "kind"]);
+    assert.equal(stored.length, 1);
+    assert.deepEqual(stored[0], { projectId: "p1", headSha: HEAD, round: 0, verdict: CR });
+  } finally { await svc.close(); }
+});
+
+test("AT9: a service timeout stores error without a retry", async () => {
+  const svc = await fake(() => {}); // accepts and never answers
+  let calls = 0;
+  const stored = [];
+  try {
+    const out = await runReviewJob(
+      { call: (r) => { calls++; return requestReview(svc.path, r, { timeoutMs: 150 }); }, record: async (row) => { stored.push(row); } },
+      { projectId: "p1", round: 0, request: REQ },
+    );
+    assert.deepEqual(out, { status: "error", reason: "timeout", retry: false });
+    assert.equal(calls, 1);
+    assert.equal(svc.seen.length, 1);
+    assert.equal(stored.length, 0);
+  } finally { await svc.close(); }
+});
+
+test("AT9: refused, crashed, cut, oversized and malformed answers are error, never a verdict", async () => {
+  const missing = join(tmpdir(), `review-none-${process.pid}.sock`);
+  assert.deepEqual(await requestReview(missing, REQ, { timeoutMs: 1000 }), { status: "error", reason: "refused" });
+  const cases = [
+    [(_l, s) => s.destroy(), "closed"],
+    [(_l, s) => s.end(JSON.stringify({ ok: true, verdict: PASS })), "closed"], // no newline: a cut answer
+    [(_l, s) => s.end("x".repeat(300) + "\n"), "too_large"],
+    [(_l, s) => s.end("not json\n"), "bad_reply"],
+    [reply({ ok: true, verdict: PASS, extra: 1 }), "bad_reply"],
+    [reply({ ok: false, error: "codex_failed" }), "service_error"],
+    [reply({ ok: true, verdict: { ...PASS, sha: BASE } }), "bad_verdict"], // another SHA's verdict
+    [reply({ ok: true, verdict: { ...CR, findings: [] } }), "bad_verdict"],
+  ];
+  for (const [answer, reason] of cases) {
+    const svc = await fake(answer);
+    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 1000, maxReplyBytes: 200 }), { status: "error", reason }, reason); }
+    finally { await svc.close(); }
+  }
+  const svc = await fake(reply({ ok: true, verdict: PASS }));
+  try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 1000 }), { status: "verdict", verdict: PASS }); }
+  finally { await svc.close(); }
+});
+
+test("AT9: the job re-checks an injected verdict and never re-calls after a store failure", async () => {
+  let calls = 0;
+  const call = async () => { calls++; return { status: "verdict", verdict: { ...PASS, sha: BASE } }; };
+  assert.deepEqual(await runReviewJob({ call, record: async () => {} }, { projectId: "p", round: 1, request: REQ }), { status: "error", reason: "bad_verdict", retry: false });
+  const ok = async () => { calls++; return { status: "verdict", verdict: PASS }; };
+  assert.deepEqual(await runReviewJob({ call: ok, record: async () => { throw new Error("db down"); } }, { projectId: "p", round: 1, request: REQ }), { status: "error", reason: "store_failed", retry: false });
+  assert.equal(calls, 2);
+});
+
+test("the fixed request is checked before anything is sent", () => {
+  const code = (v) => { try { parseReviewRequest(v); return "ok"; } catch (e) { assert.ok(e instanceof ReviewError); return e.code; } };
+  assert.equal(code(REQ), "ok");
+  for (const bad of [
+    null, [], { ...REQ, extra: 1 }, { ...REQ, kind: "challenge" }, { ...REQ, head: "A".repeat(40) }, { ...REQ, base: HEAD },
+    { ...REQ, projectSlug: "Bad_Slug" }, { ...REQ, contract: "../etc/passwd" }, { ...REQ, contract: "docs/modules/../x.md" },
+    Object.defineProperty({ projectSlug: "a", base: BASE, contract: REQ.contract, kind: "review" }, "head", { get: () => HEAD, enumerable: true }),
+    Object.assign(Object.create({ inherited: 1 }), REQ),
+  ]) assert.equal(code(bad), "bad_input", JSON.stringify(bad));
+});
