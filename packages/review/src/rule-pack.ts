@@ -182,9 +182,11 @@ const ONE = new RegExp(ID, "g");
  */
 const PLAIN = /^[\x20-\x7e\t\n\r]*$/;
 const ID_START = /(?<![a-z0-9])(?:f[^a-z0-9]{0,3}\d|sm[^a-z0-9]{0,3}(?:c[^a-z0-9]{0,3})?\d)/i;
-const GLUED = /f[^a-z0-9]{0,3}\d+[^a-z0-9]{1,3}[lf]?\d|sm-(?:c-?)?\d/i; // the glued SM form needs its hyphen, so `mechanism 2` is prose (Codex PR398-r3)
-/** A bare floor id glued after text in capitals (`seeF2`); capitals only, so ordinary text such as `buf1` stays clear. */
-const GLUED_FLOOR = /F[1-3]/;
+// Glued forms: F with digits right after it, a separator and a digit (`seeF4-1`; `of 2-3` and `of 1.5` stay prose);
+// SM with up to 3 separators that are not whitespace before a digit (`seeSM02`, `seeSM_02`; `mechanism 2` stays prose, Codex PR398-r3).
+const GLUED = /f\d+[^a-z0-9]{1,3}[lf]?\d|sm[^a-z0-9\s]{0,3}(?:c[^a-z0-9\s]{0,3})?\d/i;
+/** A bare floor id glued after text in capitals (`seeF2`, `seeF-2`); capitals only, so ordinary text such as `buf1` stays clear. */
+const GLUED_FLOOR = /F[^a-zA-Z0-9\s]{0,3}[1-3](?![0-9])/; // `UTF-16` and `UTF-32` stay prose
 /** True when a text holds anything that reads as an id (see above). */
 const idLike = (t: string): boolean => !PLAIN.test(t) || ID_START.test(t) || GLUED.test(t) || GLUED_FLOOR.test(t);
 const STRICT = new RegExp(String.raw`^${ID}$`);
