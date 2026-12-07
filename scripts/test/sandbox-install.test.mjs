@@ -61,17 +61,18 @@ function setup({ pin = PIN, proxyPin = PROXY_PIN, catalogue } = {}) {
   for (const f of ["catalogue.json", "devos-sandboxd.service"]) cpSync(join(ROOT, "scripts/server/sandboxd", f), join(sd, f));
   if (catalogue) writeFileSync(join(sd, "catalogue.json"), catalogue);
   writeFileSync(join(sd, "base-image"), `${pin}\n`); writeFileSync(join(sd, "proxy-base-image"), `${proxyPin}\n`);
-  mkdirSync(join(t, "units")); mkdirSync(join(t, "devos"));
+  mkdirSync(join(t, "units")); mkdirSync(join(t, "devos")); mkdirSync(join(t, "tmp"));
   return { t, src };
 }
 function run(s, sha = SHA, env = {}) {
   const r = spawnSync("bash", [INSTALL, s.src, sha], {
     encoding: "utf8",
     env: { PATH: `${join(s.t, "bin")}:${process.env.PATH}`, T: s.t, DIST, NODE: process.execPath, DEVOS_DIR: join(s.t, "devos"),
-      UNIT_DIR: join(s.t, "units"), CHOWN: "true", ...env },
+      UNIT_DIR: join(s.t, "units"), CHOWN: "true", TMPDIR: join(s.t, "tmp"), ...env },
   });
   const log = existsSync(join(s.t, "log")) ? readFileSync(join(s.t, "log"), "utf8").trim().split("\n") : [];
   rmSync(join(s.t, "log"), { force: true });
+  assert.deepEqual(readdirSync(join(s.t, "tmp")), [], "the installer leaves no temporary directory");
   return { code: r.status, out: r.stdout.trim(), err: r.stderr, log };
 }
 const cat = (s) => JSON.parse(readFileSync(join(s.t, "devos/sandbox/catalogue.json"), "utf8"));
@@ -175,13 +176,19 @@ test("c2-b-ii: a failure during or after the switch is retried in full by the ne
   }
 });
 
-test("c2-b-ii: only the current release and the newest other one are kept", () => {
+test("c2-b-ii: only the current release and the one that served before it are kept", () => {
   const s = setup();
   for (const c of ["1", "7", "8", "9"]) assert.equal(run(s, SHA, { OUT_ID: id(c) }).code, 0, c);
+  // A release copied by a run that failed later never served, so it is not the one kept.
+  assert.equal(run(s, SHA, { OUT_ID: id("f"), FAIL_ROLE: "1" }).code, 1);
+  assert.ok(existsSync(rel(s, "f")));
   mkdirSync(join(s.t, "devos/sandboxd/releases/.stage-left"));
-  assert.equal(run(s, SHA, { OUT_ID: id("9") }).code, 0);
-  assert.deepEqual(readdirSync(join(s.t, "devos/sandboxd/releases")).sort(), ["8".repeat(64), "9".repeat(64)], "a killed run's stage is removed too");
-  assert.equal(current(s), rel(s, "9"));
+  assert.equal(run(s, SHA, { OUT_ID: id("a") }).code, 0);
+  assert.deepEqual(readdirSync(join(s.t, "devos/sandboxd/releases")).sort(), ["9".repeat(64), "a".repeat(64)], "a killed run's stage and the unserved release are removed");
+  assert.equal(current(s), rel(s, "a"));
+  // A run with nothing changed keeps the previous release too.
+  assert.equal(run(s, SHA, { OUT_ID: id("a") }).out, `sandboxd-install-ok ${SHA.slice(0, 7)} changed=0`);
+  assert.deepEqual(readdirSync(join(s.t, "devos/sandboxd/releases")).sort(), ["9".repeat(64), "a".repeat(64)]);
 });
 
 test("c2-b-ii: the catalogue is written only after readCatalogue accepts it", () => {

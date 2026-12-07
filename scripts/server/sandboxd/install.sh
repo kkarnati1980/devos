@@ -36,7 +36,7 @@ PENDING="$SD/restart-pending"
 CAT_DIR="$DIR/sandbox"
 CAT="$CAT_DIR/catalogue.json"
 UNIT="devos-sandboxd.service"
-TMP="$(mktemp -d)"
+TMP=""
 CTR="devos-sandboxd-install"   # fixed name: a create that timed out after the daemon made it is still removed
 STAGE=""
 BUILD_LOG="$SD/install-build.log"
@@ -44,7 +44,7 @@ CREATED=0
 cleanup() {
   if [[ $CREATED -eq 1 ]]; then timeout -k 5 "$CALL_TIMEOUT" "$DOCKER" rm -f "$CTR" >/dev/null 2>&1 || true; fi
   if [[ -n "$STAGE" ]]; then rm -rf "$STAGE"; fi
-  rm -rf "$TMP"
+  if [[ -n "$TMP" ]]; then rm -rf "$TMP"; fi
 }
 
 LOCKED=0
@@ -58,9 +58,10 @@ exec 9>"$SD/.install.lock"
 flock -n 9 || fail busy
 LOCKED=1
 trap cleanup EXIT
+TMP="$(mktemp -d)" || fail usage
 
 # 1. The group the worker's socket access goes through (decision 1).
-"$GETENT" group devos-sandbox >/dev/null 2>&1 || "$GROUPADD" --system devos-sandbox >/dev/null || fail group
+timeout -k 5 "$CALL_TIMEOUT" "$GETENT" group devos-sandbox >/dev/null 2>&1 || timeout -k 5 "$CALL_TIMEOUT" "$GROUPADD" --system devos-sandbox >/dev/null || fail group
 
 # 2. The base images are pinned in the repo; without both pins nothing is built.
 PIN="$(tr -d '[:space:]' < "$SRC/scripts/server/sandboxd/base-image" 2>/dev/null || true)"
@@ -131,10 +132,14 @@ dk network rm -f "$MISSING" >/dev/null 2>&1 || fail docker-missing
 changed=0
 if [[ -e "$PENDING" || "$(readlink "$CUR" 2>/dev/null || true)" != "$REL" ]]; then changed=1; fi
 if ! cmp -s "$NEW" "$CAT" || ! cmp -s "$SRC/scripts/server/sandboxd/$UNIT" "$UNIT_DIR/$UNIT"; then changed=1; fi
+PREV="$(readlink "$CUR" 2>/dev/null || true)"
 if [[ $changed -eq 1 ]]; then
   : > "$PENDING" || fail switch
+  if [[ -n "$PREV" && "$PREV" != "$REL" ]]; then
+    { printf '%s\n' "${PREV##*/}" > "$SD/.previous.new" && mv -f "$SD/.previous.new" "$SD/previous"; } || fail switch
+  fi
   { ln -sfn "$REL" "$SD/.current.new" && mv -Tf "$SD/.current.new" "$CUR"; } || fail switch
-  mv -f "$NEW" "$CAT" || fail catalogue
+  mv -f "$NEW" "$CAT" || fail switch
   { install -m 0644 "$SRC/scripts/server/sandboxd/$UNIT" "$UNIT_DIR/.$UNIT.new" && mv -f "$UNIT_DIR/.$UNIT.new" "$UNIT_DIR/$UNIT"; } || fail unit
   sc daemon-reload >/dev/null 2>&1 || fail unit
 else
@@ -146,9 +151,11 @@ if [[ $changed -eq 1 ]] || ! sc is-active --quiet "$UNIT"; then
 fi
 rm -f "$PENDING"
 
-# 8. Keep the current release and the newest other one (a fast rollback); remove the rest, and any stage a killed run
+# 8. Keep the current release and the one that served before it (a fast rollback); remove the rest, and any stage a killed run
 # left. A failed removal is only logged: the install itself succeeded.
-keep_prev="$(ls -1t "$REL_ROOT" 2>/dev/null | grep -Ex '[0-9a-f]{64}' | grep -vx "${REL##*/}" | head -n 1 || true)"
+# The previous release is the one recorded in sandboxd/previous when `current` last moved away from it (not merely the
+# newest copy: a run that failed after copying leaves a release that never served).
+keep_prev="$(tr -d '[:space:]' < "$SD/previous" 2>/dev/null || true)"
 shopt -s nullglob
 for d in "$REL_ROOT"/* "$REL_ROOT"/.stage-*; do
   n="${d##*/}"
