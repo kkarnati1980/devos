@@ -654,3 +654,12 @@ test("a row ended by another actor before the bill is settled still gets its tel
     assert.equal(store.costs.length, 1);
   }
 });
+
+test("a price map that throws when read is charged the estimate after a stored verdict, never a bad_input", async () => {
+  const store = seeded();
+  const prices = { get "gpt-5-codex"() { throw new Error("bad config"); } };
+  const out = await runReview({ ...deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS })), prices }, job());
+  assert.deepEqual(out, { status: "succeeded", verdict: "PASS", storeErrors: 0 });
+  assert.equal(store.costs[0].usd, 0.12);
+  assert.equal(store.telemetry.length, 1);
+});

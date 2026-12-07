@@ -84,6 +84,12 @@ export const MAX_USD = 999_999.99;
 export const MIN_USD = 0.000001;
 
 function costOf(u: ReviewUsage, prices: Readonly<Record<string, CodexPrice>>, estimateUsd: number): number {
+  // A price map that throws when read (a getter, a Proxy) is the worker's bad configuration: charged the estimate, never
+  // a throw after the paid call.
+  try { return priceOf(u, prices, estimateUsd); } catch { return estimateUsd; }
+}
+
+function priceOf(u: ReviewUsage, prices: Readonly<Record<string, CodexPrice>>, estimateUsd: number): number {
   const p = prices && typeof prices === "object" && Object.prototype.hasOwnProperty.call(prices, u.model) ? prices[u.model] : undefined;
   const ok = (n: unknown): boolean => typeof n === "number" && Number.isFinite(n) && n >= 0;
   // A missing or malformed price never makes a review free or negative: the fixed estimate is charged instead.
@@ -351,13 +357,14 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     // Another delivery may still hold this event (it is within its lease): leave the run to it, write nothing.
     const reason = isError ? reasonOf(st.outcome) : STORED;
     const outcome = isError ? "failed" : "succeeded";
-    if (!ev || (deps.now ?? Date.now)() - ev.ts < RESUME_LEASE_MS) return { status: "incomplete", outcome, reason, storeErrors: 0 };
+    const keep = unstored ? { unstored } : {};
+    if (!ev || (deps.now ?? Date.now)() - ev.ts < RESUME_LEASE_MS) return { status: "incomplete", outcome, reason, storeErrors: 0, ...keep };
     try { await store.appendEvent({ runId, seq: st.seq + 1, ts: Date.now(), type: "status", payload: { status: RESUMED, next: st.next, outcome: st.outcome } }); } catch {
-      return { status: "incomplete", outcome, reason, storeErrors: 1 };
+      return { status: "incomplete", outcome, reason, storeErrors: 1, ...keep };
     }
     // A row already ended `failed` has its error row (whoever ended it wrote that first), so only the bill is settled.
     const done = await settle(store, runId, run.projectId, { ...st, seq: st.seq + 1 }, errs, finish, run.status !== "failed");
-    if (done === null) return { status: "incomplete", outcome, reason, storeErrors: errs.n };
+    if (done === null) return { status: "incomplete", outcome, reason, storeErrors: errs.n, ...keep };
     seq = done;
     if (!isError) return { status: "already_finished", runStatus: finish ? "succeeded" : (run.status as "cancelled" | "limit_hit") };
   }
