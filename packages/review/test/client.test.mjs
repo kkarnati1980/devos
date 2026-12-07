@@ -224,3 +224,10 @@ test("Codex PR392-r2: the client accepts every contract path the prompt builder 
     assert.throws(() => parseReviewRequest({ ...REQ, contract: bad }), (e) => e instanceof ReviewError && e.code === "bad_input");
   }
 });
+
+test("Codex PR392-r2 (pre-review): the slug rule is the database's with M2.4's first character", () => {
+  for (const ok of ["ab", "ab-", "demo-", "a".repeat(40)]) assert.equal(parseReviewRequest({ ...REQ, projectSlug: ok }).projectSlug, ok);
+  for (const bad of ["a", "a".repeat(41), "-ab", "Ab", "a_b"]) {
+    assert.throws(() => parseReviewRequest({ ...REQ, projectSlug: bad }), (e) => e instanceof ReviewError && e.code === "bad_input", bad);
+  }
+});

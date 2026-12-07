@@ -20,8 +20,13 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
  * character as at most 6 bytes (`\uXXXX`), so 2 604 000 bytes; 4 MiB leaves room for the keys, the numbers and the usage.
  */
 export const MAX_REPLY_BYTES = 4 * 1_048_576;
-/** A project slug as M2.4 creates it. */
-export const SLUG_PATTERN = "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$";
+/**
+ * A project slug that can exist (Codex PR392-r2 pre-review, medium: the client's own rule disagreed with its neighbours):
+ * the database's `project_slug_format` (`^[a-z0-9-]{2,40}$`, also the provision routes and M3.4-b's store) narrowed by
+ * M2.4's first-character rule (`^[a-z0-9]`), so every slug a project row can hold and M2.4 can provision is accepted, and
+ * a leading hyphen (which the host service would pass to git) never is.
+ */
+export const SLUG_PATTERN = "^[a-z0-9][a-z0-9-]{1,39}$";
 // Design note "No exported value is validation state": only pattern strings are exported; validation uses these
 // private RegExps, which no importer can recompile.
 const SLUG_RE = new RegExp(SLUG_PATTERN);
