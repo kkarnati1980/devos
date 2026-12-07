@@ -99,7 +99,8 @@ test("double outage after the call: the verdict lives only in the job, and the r
   const append = store.appendEvent.bind(store);
   store.appendEvent = async (ev) => { if (down && ev.seq > 1) throw new Error("run store down"); return append(ev); };
   const h = harness({ store, record: async (r) => { if (down) throw new Error("verdict store down"); rows.push(r); } });
-  await assert.rejects(handleReviewJob(h.deps, makeJob()), isUnrecoverable);
+  // The row stayed open, so the job is retried (not settled), with the verdict already saved into it.
+  await assert.rejects(handleReviewJob(h.deps, makeJob()), (e) => e instanceof RunFailure && e.retryable === true && e.message === "review-finish_failed");
   assert.equal(store.runs.get("run-1").status, "running");
   assert.equal(h.saved.length, 1);
   down = false;
@@ -247,4 +248,63 @@ test("a review request that names another head or kind than the job key is refus
     await assert.rejects(handleReviewJob(h.deps, makeJob({ request })), (e) => e instanceof RunFailure && e.retryable === false && /^review-worker-(request_mismatch|bad_request)$/.test(e.message));
   }
   assert.equal(h.calls.length, 0);
+});
+
+test("a failed call whose run row stayed open is retried, and the retry ends the run with no second call", async () => {
+  const store = seeded();
+  const finish = store.finishRun.bind(store);
+  let down = true;
+  store.finishRun = async (...a) => { if (down) throw new Error("run store"); return finish(...a); };
+  const h = harness({ store, answer: async () => ({ status: "error", reason: "timeout" }) });
+  await assert.rejects(handleReviewJob(h.deps, makeJob()), (e) => e instanceof RunFailure && e.retryable === true && e.message === "review-finish_failed");
+  down = false;
+  await assert.rejects(handleReviewJob(h.deps, makeJob()), isUnrecoverable);
+  assert.equal(store.runs.get("run-1").status, "failed");
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.advances.length, 1);
+});
+
+test("a verdict that could not be stored nor saved to the job is reported in the feed", async () => {
+  const h = harness({ record: async () => { throw new Error("db down"); } });
+  h.deps.saveResult = async () => { throw new Error("redis down"); };
+  await assert.rejects(handleReviewJob(h.deps, makeJob()), isUnrecoverable);
+  assert.ok(h.feed.some((n) => /Paid review verdict at risk/.test(n.title) && /error event/.test(n.body)));
+});
+
+test("a stored verdict whose row stayed open with no review-stored event is reported, never retried into interrupted", async () => {
+  const store = seeded();
+  const append = store.appendEvent.bind(store);
+  store.appendEvent = async (ev) => { if (ev.seq > 1) throw new Error("run store"); return append(ev); };
+  store.finishRun = async () => { throw new Error("run store"); };
+  const h = harness({ store });
+  const out = await handleReviewJob(h.deps, makeJob());
+  assert.equal(out.status, "succeeded");
+  assert.ok(h.feed.some((n) => /left open/.test(n.title)));
+});
+
+test("a recovered verdict whose row stays open is retried; the saved path never calls", async () => {
+  const store = seeded();
+  store.finishRun = async () => { throw new Error("run store"); };
+  const h = harness({ store });
+  const unstored = { projectId: P, headSha: HEAD, round: 0, verdict: PASS };
+  await assert.rejects(handleReviewJob(h.deps, makeJob({ saved: { unstored } })), (e) => e instanceof RunFailure && e.retryable === true && e.message === "review-finish_failed");
+  assert.equal(h.calls.length, 0);
+});
+
+test("a saved ruling on a tie-break job is refused, and a refused card's finding id never reaches the feed", async () => {
+  const h = harness();
+  const tbReq = { kind: "tie-break", round: 2, tieBreak: { round: 1, findings: ["F1"] } };
+  await assert.rejects(handleReviewJob(h.deps, makeJob({ req: tbReq, saved: { unstored: { projectId: P, headSha: HEAD, round: 2, verdict: PASS } } })), (e) => e instanceof RunFailure && e.message === "review-worker-bad_saved");
+  const ruled = { head: HEAD, ci: null, rounds: [
+    { sha: BASE, verdict: "CHANGES_REQUESTED", findings: [{ id: "F1", response: "disputed" }] },
+    { sha: HEAD, verdict: "CHANGES_REQUESTED", findings: [{ id: "SECRETID", response: "disputed" }] },
+  ], tieBreak: { round: 1, rulings: [{ finding: "SECRETID", outcome: "upheld", builder: "disputing" }] } };
+  const k = harness({ history: ruled });
+  k.deps.driver.cards.raiseCard = async () => { throw Object.assign(new Error("x"), { code: "card-contains-secret" }); };
+  const out = await handleReviewJob(k.deps, makeJob());
+  assert.equal(out.next.step, "kk-card");
+  assert.equal(out.next.failed.length, 1);
+  assert.equal(k.feed.length, 1);
+  assert.ok(!k.feed[0].body.includes("SECRETID"));
+  assert.match(k.feed[0].body, /card-contains-secret/);
 });

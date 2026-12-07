@@ -2,6 +2,7 @@
 // review or tie-break run. It runs the call once through c2-a's `runReview`, keeps any paid verdict that could not be
 // stored in the job's own data, asks the step driver for the PR's next step, writes what needs a person to the feed,
 // and only then settles the job. Nothing here calls the review service a second time.
+import { createHash } from "node:crypto";
 import { parseReviewRequest } from "@devos/review";
 import { RunFailure, settleOutcome, type RunErrorType } from "@devos/run-engine";
 import { advance, jobKeyOf, type AdvanceResult, type DriverDeps, type ReviewRunRequest } from "./review-driver.js";
@@ -65,6 +66,9 @@ function notice(req: ReviewRunRequest, title: string, body: string): NoticeInput
   return { kind: "info", title: title.slice(0, 120), body: body.slice(0, 2000), reasons: [], projectId: req.projectId, approvalId: null };
 }
 
+/** A refusal code is shown only when it is a plain code. */
+const code = (c: string): string => (/^[a-z0-9_.:-]{1,80}$/.test(c) ? c : "refused");
+
 /** What the driver's answer needs a person to see (c2-b-1 carries: every `blocked` result and every failed card). */
 function noticesFor(req: ReviewRunRequest, next: AdvanceResult | { error: string }): NoticeInput[] {
   const pr = `pull request ${req.prNumber}`;
@@ -73,11 +77,12 @@ function noticesFor(req: ReviewRunRequest, next: AdvanceResult | { error: string
   if ("blocked" in next) {
     out.push(notice(req, `Review ${next.step} waits for ${pr}`, `The ${next.step} for ${pr} was not started: ${next.blocked}.`));
     if (next.blocked === "run_ended" && typeof next.card === "object") {
-      out.push(notice(req, `Decision card not raised for ${pr}`, `The card asking KK about the failed second review was refused: ${next.card.failed}.`));
+      out.push(notice(req, `Decision card not raised for ${pr}`, `The card asking KK about the failed second review was refused: ${code(next.card.failed)}.`));
     }
   }
   if (next.step === "kk-card") {
-    for (const f of next.failed) out.push(notice(req, `Decision card not raised for ${pr}`, `The card for disputed finding ${f.finding} was refused: ${f.code}.`));
+    // The finding id comes from a model and may be what M2.3 refused, so the feed names it by a short hash only.
+    for (const f of next.failed) out.push(notice(req, `Decision card not raised for ${pr}`, `The card for disputed finding #${createHash("sha256").update(f.finding, "utf8").digest("hex").slice(0, 12)} was refused: ${code(f.code)}.`));
   }
   return out;
 }
@@ -98,6 +103,10 @@ async function after(deps: ReviewWorkerDeps, req: ReviewRunRequest, extra: Notic
 /** True when the run row is still queued or running (a read that fails counts as open: the retry is safe). */
 async function rowOpen(deps: ReviewWorkerDeps, runId: string): Promise<boolean> {
   try { const row = await deps.run.store.loadRun(runId); return !!row && (row.status === "queued" || row.status === "running"); } catch { return true; }
+}
+
+async function hasMarker(deps: ReviewWorkerDeps, runId: string): Promise<boolean> {
+  try { return (await deps.run.store.lastEventSeq(runId)) > 0; } catch { return true; }
 }
 
 async function storedEvent(deps: ReviewWorkerDeps, runId: string): Promise<boolean> {
@@ -124,7 +133,8 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown): Pro
   if (job.saved !== undefined) {
     const u = job.saved?.unstored;
     // The saved verdict must be this job's decision (the job id is the decision), never another head or round.
-    if (!u || typeof u !== "object" || u.projectId !== req.projectId || u.headSha !== req.head || u.round !== req.round) {
+    // Only a review's verdict is saved; where a tie-break ruling is stored is c2-b-2b's, so a saved ruling is refused.
+    if (req.kind !== "review" || !u || typeof u !== "object" || u.projectId !== req.projectId || u.headSha !== req.head || u.round !== req.round) {
       throw new RunFailure("missing_input", "review-worker-bad_saved", false);
     }
     try { await deps.run.record(u); } catch (e) {
@@ -166,7 +176,9 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown): Pro
     // (no call, no charge); without it, a retry would end a stored verdict as interrupted, so the feed says so instead.
     const extra: NoticeInput[] = [];
     if (result.storeErrors > 0 && await rowOpen(deps, runId)) {
-      if (await storedEvent(deps, runId)) throw new RunFailure("provider_error", "review-finish_failed", true);
+      // Retried only for a review: its retry goes through c2-a's repeat path, which never calls (a tie-break port's
+      // repeat behaviour is c2-b-2b's).
+      if (req.kind === "review" && await storedEvent(deps, runId)) throw new RunFailure("provider_error", "review-finish_failed", true);
       extra.push(notice(req, `Review run left open for pull request ${req.prNumber}`, `Run ${runId}: the verdict is stored but the run record could not be closed; the pull request shows as busy until it is.`));
     }
     return { status: "succeeded", storeErrors: result.storeErrors, ...(await after(deps, req, extra)) };
@@ -175,6 +187,7 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown): Pro
   if (result.reason === "review-marker_failed") {
     // Before any call: nothing was spent. Whether the write failed or only its reply was lost cannot be told apart, so
     // the job is never completed here: the retry finds the run's events and c2-a's repeat path ends it (no call).
+    if (req.kind !== "review") failForGood(runId, "internal", result.reason);
     throw new RunFailure("provider_error", "review-marker_failed", true);
   }
   const extra: NoticeInput[] = [];
@@ -184,6 +197,12 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown): Pro
         ? `Run ${runId}: the verdict could not be stored, kept in the run record, or saved to the job. It may be lost.`
         : `Run ${runId}: the verdict could not be stored or saved to the job; it is kept in the run's error event.`));
     }
+  }
+  // A failed call whose run row could not be closed would keep the PR busy for good once settled. After the marker the
+  // retry goes through c2-a's repeat path (no call): it stores a kept verdict or ends the run; a `saved` verdict takes
+  // the saved path. Before the marker (e.g. a bad estimate) nothing is open to close, so it settles as usual.
+  if (req.kind === "review" && result.storeErrors > 0 && await rowOpen(deps, runId) && await hasMarker(deps, runId)) {
+    throw new RunFailure("provider_error", "review-finish_failed", true);
   }
   extra.push(notice(req, `Review run failed for pull request ${req.prNumber}`, `Run ${runId} (${req.kind}) ended with ${result.reason}; it is not retried automatically.`));
   await after(deps, req, extra);
