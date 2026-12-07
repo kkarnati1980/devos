@@ -39,10 +39,40 @@ const bad = (m: string): never => { throw new ReviewError("bad_input", m); };
  * Object.prototype or null; a list is an array whose prototype is Array.prototype. A list is never accepted where a
  * record is needed, nor the other way round, and no inherited property can stand in for, or hide from, a shape check.
  */
+/**
+ * Design note "Every own property is plain data" (Codex PR402-r4: a selection item with an extra own getter passed,
+ * because only the fields read were checked). A record or list is accepted only when every own property, read or not,
+ * is a string-keyed data property: no accessor and no symbol key anywhere. A record holds at most 32 own properties and
+ * a list exactly its indices and `length` (no holes, no named extras). The check runs on every read, so nothing verified
+ * earlier can change unseen. Listing an object's own keys is one pass over keys already in memory (JavaScript has no
+ * bounded way to list them); the count limit applies before any key is examined.
+ */
+const MAX_RECORD_KEYS = 32;
+function allData(o: object, keys: (string | symbol)[]): boolean {
+  for (const k of keys) {
+    if (typeof k !== "string") return false;
+    const d = Object.getOwnPropertyDescriptor(o, k);
+    if (d === undefined || !("value" in d)) return false;
+  }
+  return true;
+}
 function isRecord(o: unknown): o is object {
   if (typeof o !== "object" || o === null || types.isProxy(o) || Array.isArray(o) || types.isArgumentsObject(o)) return false;
   const proto = Object.getPrototypeOf(o);
-  return proto === Object.prototype || proto === null;
+  if (proto !== Object.prototype && proto !== null) return false;
+  const keys = Reflect.ownKeys(o);
+  return keys.length <= MAX_RECORD_KEYS && allData(o, keys);
+}
+/** A list of at most `max` items whose own properties are exactly its indices and `length`, all plain data. */
+function plainList(v: unknown, max: number): v is unknown[] {
+  if (!isList(v)) return false;
+  const len = slot(v, "length");
+  if (typeof len !== "number" || len > max) return false;
+  const keys = Reflect.ownKeys(v);
+  if (keys.length !== len + 1 || !allData(v, keys)) return false;
+  // Exactly the indices 0..len-1 and `length`: no hole can be padded out by a named extra.
+  for (let i = 0; i < len; i++) if (!Object.prototype.hasOwnProperty.call(v, String(i))) return false;
+  return true;
 }
 function isList(o: unknown): o is unknown[] {
   return Array.isArray(o) && !types.isProxy(o) && Object.getPrototypeOf(o) === Array.prototype;
@@ -68,6 +98,7 @@ function list(v: unknown, max: number, what: string): unknown[] {
   if (!isList(v)) return bad(`${what} is not a plain list`);
   const len = slot(v, "length");
   if (typeof len !== "number" || len < 1 || len > max) return bad(`${what} is empty or too long`);
+  if (!plainList(v, max)) return bad(`${what} holds a hole, an accessor or a property that is not an item`);
   const out: unknown[] = [];
   for (let i = 0; i < len; i++) out.push(slot(v, String(i)));
   return out;
@@ -127,6 +158,7 @@ function readSelection(v: unknown): SelectionItem[] {
   if (!isList(v)) return bad("the selection is not a plain list");
   const len = slot(v, "length");
   if (typeof len !== "number" || len > 21) return bad("the selection is too long");
+  if (!plainList(v, 21)) return bad("the selection holds a hole, an accessor or a property that is not an item");
   const seen = new Set<string>();
   const out: SelectionItem[] = [];
   for (let i = 0; i < len; i++) {

@@ -121,6 +121,26 @@ test("AT5: a catalogue or selection outside the shape is refused, never half-rea
   arrCheck.modules[0].checks[0] = Object.assign([], arrCheck.modules[0].checks[0]);
   assert.equal(code(() => buildRulePack(arrCheck, ok)), "bad_input", "a check that is an array");
   assert.equal(code(() => buildRulePack(Object.assign([], clone()), ok)), "bad_input", "a catalogue that is an array");
+  // Codex PR402-r4: every own property must be plain data, read or not (an extra getter, a symbol key, a named extra on a list).
+  let extraCalls = 0;
+  const getterItem = { module: "SM-02", level: "lite" };
+  Object.defineProperty(getterItem, "extra", { get() { extraCalls++; return 1; }, enumerable: true });
+  assert.equal(code(() => buildRulePack(CATALOGUE, [getterItem])), "bad_input", "a selection item with an extra own getter");
+  const getterMod = clone();
+  Object.defineProperty(getterMod.modules.find((m) => m.id === "SM-05"), "extra", { get() { extraCalls++; return 1; } });
+  assert.equal(code(() => buildRulePack(getterMod, ok)), "bad_input", "an unselected module with an extra own getter");
+  assert.equal(extraCalls, 0, "no extra getter ran");
+  assert.equal(code(() => buildRulePack(CATALOGUE, [{ module: "SM-02", level: "lite", [Symbol("x")]: 1 }])), "bad_input", "a symbol key");
+  assert.equal(code(() => buildRulePack(CATALOGUE, Object.assign([{ module: "SM-02", level: "lite" }], { extra: 1 }))), "bad_input", "a selection list with a named extra");
+  const holes = clone();
+  holes.modules[0].checks.length += 1;
+  assert.equal(code(() => buildRulePack(holes, ok)), "bad_input", "a check list with a hole");
+  const padded = [{ module: "SM-02", level: "lite" }, , ];
+  padded.extra = 1;
+  assert.equal(code(() => buildRulePack(CATALOGUE, padded)), "bad_input", "a hole padded out by a named extra");
+  const wide = { module: "SM-02", level: "lite" };
+  for (let i = 0; i < 40; i++) wide[`k${i}`] = i;
+  assert.equal(code(() => buildRulePack(CATALOGUE, [wide])), "bad_input", "a record with more than 32 own properties");
   const args = (function () { return arguments; })("x");
   Object.assign(args, { module: "SM-02", level: "lite" });
   assert.equal(code(() => buildRulePack(CATALOGUE, [args])), "bad_input", "an Arguments object as a selection item");
