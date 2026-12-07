@@ -55,12 +55,20 @@ test("AT2: the sandbox carries every hardening flag and the requested limits, an
   // The env: exactly the decision-6 names; the token only inside the two proxy URLs and the model base URL.
   const env = all(sb, "-e");
   assert.deepEqual(env.map((e) => e.split("=")[0]), [...SANDBOX_ENV]);
-  const withToken = env.filter((e) => e.includes(TOKEN)).map((e) => e.split("=")[0]);
-  assert.deepEqual(withToken, ["HTTPS_PROXY", "HTTP_PROXY", "ANTHROPIC_BASE_URL", "https_proxy", "http_proxy"]);
-  assert.deepEqual(sb.filter((a) => a.includes(TOKEN)).map((e) => e.split("=")[0]), ["HTTPS_PROXY", "HTTP_PROXY", "ANTHROPIC_BASE_URL", "https_proxy", "http_proxy"], "no other sandbox argv element holds the token");
+  // Design note "Secrets reach Docker by name, never by value" (Codex PR387-r3): the five token-bearing names are passed
+  // as bare names; their values are in the step's env map, and no argv element of any step holds the token.
+  const byName = ["HTTPS_PROXY", "HTTP_PROXY", "ANTHROPIC_BASE_URL", "https_proxy", "http_proxy"];
+  assert.deepEqual(env.filter((e) => !e.includes("=")), byName);
+  assert.deepEqual(p.stepEnv[4], Object.fromEntries(byName.map((k) => [k, sandboxEnv(RUN, TOKEN)[k]])));
+  assert.deepEqual(p.stepEnv[1], { DEVOS_PROXY_TOKEN: TOKEN });
+  assert.ok(all(proxy, "-e").includes("DEVOS_PROXY_TOKEN"), "the proxy's token is passed by name");
+  assert.deepEqual([p.stepEnv[0], p.stepEnv[2], p.stepEnv[3]], [{}, {}, {}]);
+  assert.equal(p.stepEnv.length, p.steps.length);
+  assert.ok(!p.steps.flat().some((a) => a.includes(TOKEN)), "no argv element holds the token");
+  assert.ok(!JSON.stringify([p.steps, p.preflight, p.cleanup]).includes(TOKEN), "nor any other argv of the plan");
   // Codex PR342-r2: every name the Docker client config can inject is set on both containers (so none is injected).
   const proxyNames = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "FTP_PROXY", "ftp_proxy", "ALL_PROXY", "all_proxy"];
-  for (const k of proxyNames) assert.ok(env.some((e) => e.startsWith(`${k}=`)), `sandbox sets ${k}`);
+  for (const k of proxyNames) assert.ok(env.some((e) => e === k || e.startsWith(`${k}=`)), `sandbox sets ${k}`);
   for (const k of ["FTP_PROXY", "ftp_proxy", "ALL_PROXY", "all_proxy"]) assert.ok(env.includes(`${k}=`), `${k} is empty on the sandbox`);
   for (const k of proxyNames) assert.ok(proxy.includes(`${k}=`), `proxy sets ${k} empty`);
   assert.equal(sandboxEnv(RUN, TOKEN).ANTHROPIC_BASE_URL, `http://egress:8080/anthropic/${TOKEN}`);
@@ -71,6 +79,7 @@ test("AT2: the sandbox carries every hardening flag and the requested limits, an
   assert.ok(t.steps[1].includes("DEVOS_EGRESS_HOSTS="), "the architect has no extra host");
   // Every name the plan sets on the proxy is exactly PROXY_ENV (so the preflight's proxy allow-list matches the argv).
   const proxyEnv = t.steps[1].filter((x, i) => t.steps[1][i - 1] === "-e").map((e) => e.split("=")[0]);
+  assert.deepEqual(t.stepEnv[1], { DEVOS_PROXY_TOKEN: TOKEN });
   assert.deepEqual(proxyEnv, [...PROXY_ENV]);
 });
 
@@ -156,7 +165,7 @@ test("AT4: no secret from the caller's environment or the key file reaches any a
     assert.ok(!text.includes(keyFile), "the vault path is in no argv");
     assert.ok(!p.steps[4].some((a) => a.includes("model-key") || a.includes("/run/devos-sandbox")));
     // The only credential-like value is the proxy token, which the caller passed in.
-    const values = p.steps[4].filter((_, i, a) => a[i - 1] === "-e").map((e) => e.slice(e.indexOf("=") + 1));
+    const values = [...p.steps[4].filter((_, i, a) => a[i - 1] === "-e" && a[i].includes("=")).map((e) => e.slice(e.indexOf("=") + 1)), ...Object.values(p.stepEnv[4])];
     for (const v of values) assert.ok(!/key|secret|password/i.test(v.replace(TOKEN, "")), v);
   } finally {
     for (const k of NAMES) { if (k in saved) process.env[k] = saved[k]; else delete process.env[k]; }

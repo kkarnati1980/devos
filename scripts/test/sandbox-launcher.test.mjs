@@ -35,9 +35,11 @@ function fakeDocker(behave = () => null) {
     if (r.code === 0) for (const n of argv.slice(2)) waits.get(n)?.({ code: 137, stdout: "", timeout: false });
     return r;
   };
-  const docker = async (argv, timeoutMs) => {
+  const envs = [];
+  const docker = async (argv, timeoutMs, ...rest) => {
     calls.push(argv);
     times.push(timeoutMs);
+    envs.push(rest);
     const b = behave(argv, timeoutMs);
     if (b) return removed(argv, b);
     if (argv[0] === "rm") return removed(argv, { code: 0, stdout: "", timeout: false });
@@ -46,7 +48,7 @@ function fakeDocker(behave = () => null) {
     return { code: 0, stdout: "", timeout: false };
   };
   const exit = (name, code = 0) => waits.get(name)?.({ code, stdout: "", timeout: false });
-  return { docker, calls, times, exit, waits };
+  return { docker, calls, times, envs, exit, waits };
 }
 function launcher(fd, extra = {}) {
   const logs = [];
@@ -92,9 +94,15 @@ test("AT8: a run's sandbox, proxy and network are removed once after exit, failu
     const a = await l.handle(start(0));
     assert.equal(a.ok, true, JSON.stringify(a));
     // Codex PR376-r1 (low): the whole call sequence is the plan's, in order: preflight, every step, start, wait.
-    const tokenArg = fd.calls.flat().find((x) => x.startsWith("DEVOS_PROXY_TOKEN="));
-    const plan = sandboxPlan(start(0), CAT, tokenArg.slice("DEVOS_PROXY_TOKEN=".length));
+    // Design note "Secrets reach Docker by name, never by value" (Codex PR387-r3): the token reaches the driver only as
+    // the proxy create step's env value, never in any argv.
+    const token = fd.envs[3]?.[0]?.DEVOS_PROXY_TOKEN;
+    assert.equal(typeof token, "string");
+    const plan = sandboxPlan(start(0), CAT, token);
     assert.deepEqual(fd.calls, [...plan.preflight.map((p) => p.argv), ...plan.steps, ["start", plan.names.sandbox], ["wait", plan.names.sandbox]]);
+    assert.ok(!fd.calls.flat().some((a) => a.includes(token)), "no argv the driver saw holds the token");
+    // Only the two create steps get an env map (the plan's); every other call is (argv, timeoutMs) exactly.
+    assert.deepEqual(fd.envs, [[], [], [], [plan.stepEnv[1]], [], [], [plan.stepEnv[4]], [], []]);
     fd.exit(fd.calls.at(-1)[1]);
     await until(() => (l.runs.get(run(0)).state === "ended"));
     assert.deepEqual(cleanupOf(fd.calls, 0).map((c) => [c[0], c[1], c.at(-1)]), [["rm", "-f", a.names.sandbox], ["rm", "-f", a.names.proxy], ["network", "rm", a.names.network]], "cleanup in order: sandbox, proxy, network");
@@ -1024,6 +1032,10 @@ test("AT8 (c1-a-iii): over the socket, bad JSON, an oversized line and a byte-co
   assert.equal(await ask(`{${" ".repeat(4095)}`), '{"ok":false,"error":"bad_request"}\n');
   assert.equal(await ask(line(4096)), '{"ok":true,"runs":[]}\n');
   assert.equal(await ask(line(4097)), '{"ok":false,"error":"bad_request"}\n');
+  // Codex PR386-r3 (low): a request with malformed UTF-8 is refused at decoding. A regression check only: the schema's
+  // patterns are ASCII, so a U+FFFD left by a lenient decode would be refused by the schema too.
+  const malformed = Buffer.concat([Buffer.from('{"op":"status","runId":"'), Buffer.from([0xff]), Buffer.from('"}\n')]);
+  assert.equal(await askOn(sockPath, clients, (c) => c.write(malformed)), '{"ok":false,"error":"bad_request"}\n');
   // Codex PR386-r1 (medium): a whole, in-limit JSON request that the schema refuses gets the same fixed answer over the
   // socket, and runs nothing (the same refusals as the handle() case above).
   for (const bad of [null, {}, { op: "start" }, { ...start(0), image: "x" }, { ...start(0), runId: "nope" }, { ...start(0), worktree: "../x" }, { op: "rm" }]) {

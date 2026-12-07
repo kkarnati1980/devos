@@ -9,7 +9,11 @@ import { checkImageConfig, sandboxPlan, type SandboxPlan } from "./plan.js";
 
 /** One Docker call's outcome. `timeout` means the child was killed at its limit; nothing is retried. */
 export interface DockerResult { code: number | null; stdout: string; timeout: boolean }
-export type DockerRun = (argv: string[], timeoutMs: number) => Promise<DockerResult>;
+/**
+ * `env` (design note "Secrets reach Docker by name, never by value"): the values of the step's `-e NAME` arguments,
+ * which the driver puts in the Docker CLI's environment, never in its argv. Absent for every call that names none.
+ */
+export type DockerRun = (argv: string[], timeoutMs: number, env?: Readonly<Record<string, string>>) => Promise<DockerResult>;
 /** The per-run key copy (decision 5): written before the proxy is created, removed after cleanup. */
 export interface RunKeys { put(runId: string): Promise<void>; remove(runId: string): Promise<void> }
 export interface LauncherLog { runId: string; event: string; reason?: string }
@@ -19,6 +23,8 @@ export interface LauncherClock {
   setTimer(fn: () => void, ms: number): unknown;
   clearTimer(handle: unknown): void;
 }
+// Codex PR386-r3 (low): malformed UTF-8 is refused; a leading BOM is kept (so refused by JSON.parse), as before.
+const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const realClock: LauncherClock = {
   now: () => performance.now(),
   setTimer: (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; },
@@ -221,10 +227,12 @@ class Run {
     let keyed: "ok" | "timeout";
     try { keyed = await this.#run(this.l.bounded(put.then(() => "ok" as const)), false); } catch { return this.end("key-failed"); }
     if (keyed === "timeout") return this.end("timeout");
-    for (const argv of [...plan.steps, ["start", plan.names.sandbox]]) {
+    const steps = [...plan.steps, ["start", plan.names.sandbox]];
+    for (const [i, argv] of steps.entries()) {
       if (this.#ending) return;
       if (this.#overdue()) return this.end("wall-clock");
-      const r = await this.#run(this.l.call(argv, undefined, this.#track));
+      const env = plan.stepEnv[i];
+      const r = await this.#run(this.l.call(argv, undefined, this.#track, env !== undefined && Object.keys(env).length > 0 ? env : undefined));
       if (this.#ending) return;
       if (r.timeout) return this.end("timeout");
       if (r.code !== 0) return this.end("step-failed");
@@ -458,7 +466,7 @@ export class Launcher {
       p.then((v) => { clearTimeout(h); resolve(v); }, (e: unknown) => { clearTimeout(h); reject(e); });
     });
   }
-  call(argv: string[], timeoutMs = this.#callMs, track?: (p: Promise<unknown>) => void): Promise<DockerResult> {
+  call(argv: string[], timeoutMs = this.#callMs, track?: (p: Promise<unknown>) => void, env?: Readonly<Record<string, string>>): Promise<DockerResult> {
     // Design note "A driver is reached only through a promise" (Codex PR380-r2): the driver is invoked inside `then`, so
     // a driver that throws synchronously gives the same `{code: null}` (and so the same unsure path) as one that rejects.
     // Design note "Every Docker result is judged by one rule" (Codex PR383-r3): a step's result is trusted only in the
@@ -470,7 +478,8 @@ export class Launcher {
     // What is returned is a fresh object built from the one read `judge` makes, so the driver's object is never read
     // again (the read-once rule of Codex PR381-r1 and PR384-r2). `track` receives the driver's own promise (design note
     // "No Docker work outlives cleanup"), so a call cut at the backstop is still known to be pending.
-    const raw = Promise.resolve().then(() => this.docker(argv, timeoutMs));
+    // A step that names no secret calls the driver with exactly (argv, timeoutMs), as before.
+    const raw = Promise.resolve().then(() => (env === undefined ? this.docker(argv, timeoutMs) : this.docker(argv, timeoutMs, env)));
     track?.(raw);
     return this.bounded(raw, timeoutMs + CALL_MARGIN_MS, true)
       .then((r: unknown): DockerResult => {
@@ -568,7 +577,8 @@ export class Launcher {
         // Codex PR386-r2: the cap counts the whole request on the wire, the newline included (`nl` is the count before it).
         if (nl + 1 > MAX_REQUEST) return reply({ ok: false, error: "bad_request" });
         let v: unknown;
-        try { v = JSON.parse(buf.subarray(0, nl).toString("utf8")); } catch { return reply({ ok: false, error: "bad_request" }); }
+        // Codex PR386-r3 (low): malformed UTF-8 is refused, never replaced with U+FFFD and parsed.
+        try { v = JSON.parse(UTF8.decode(buf.subarray(0, nl))); } catch { return reply({ ok: false, error: "bad_request" }); }
         buf = Buffer.alloc(0);
         // The answer may wait for a whole start; the connection is not idle-timed while the launcher works on it.
         sock.setTimeout(0);
