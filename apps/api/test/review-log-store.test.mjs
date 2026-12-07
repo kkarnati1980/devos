@@ -87,7 +87,7 @@ test("checkEntry: only a dispute has a reason, 1..2000 characters, kept in the e
   const d = { kind: "response", round: 0, finding: "F1", response: "disputed" };
   assert.deepEqual(checkEntry({ ...d, reason: "why" }), { ...d, reason: "why" });
   assert.deepEqual(checkEntry(d), d);
-  for (const bad of [{ ...d, reason: "" }, { ...d, reason: "  " }, { ...d, reason: "r".repeat(2001) }, { ...d, reason: 1 }, { ...d, response: "accepted", reason: "why" }]) {
+  for (const bad of [{ ...d, reason: "a\u0000b" }, { ...d, reason: "a\ud800b" }, { ...d, reason: "" }, { ...d, reason: "  " }, { ...d, reason: "r".repeat(2001) }, { ...d, reason: 1 }, { ...d, response: "accepted", reason: "why" }]) {
     assert.throws(() => checkEntry(bad));
   }
 });

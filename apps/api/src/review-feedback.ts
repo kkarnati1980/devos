@@ -52,7 +52,10 @@ export async function recordBuilderResponses(
   deps: ReviewFeedbackDeps, pr: PrRef, inputs: readonly BuilderResponse[],
 ): Promise<{ recorded: ("inserted" | "existing")[]; advanceFailed?: string } | { refused: string }> {
   if (!Array.isArray(inputs) || inputs.length === 0 || inputs.length > RESPONSES_MAX) return { refused: "review-feedback-bad_input" };
-  const list = Array.from(inputs as unknown[]);
+  // Each entry is copied once (JSON: own enumerable data only), and the same copy is checked here and written by the
+  // store, so a check and the write never read different values (pre-review L2: one read per input value).
+  let list: unknown[];
+  try { list = JSON.parse(JSON.stringify(Array.from(inputs as unknown[]))) as unknown[]; } catch { return { refused: "review-feedback-bad_input" }; }
   for (const input of list) {
     const kind = (input as { kind?: unknown } | null)?.kind;
     // Checked before anything is written: a KK or run entry can never come through the Builder's port.

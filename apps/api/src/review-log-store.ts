@@ -56,7 +56,9 @@ export function checkEntry(e: unknown): LogEntry {
       if (!isFinding(x.finding) || (x.response !== "accepted" && x.response !== "disputed")) return bad();
       // c2-b-2b-3 decision 4: only a dispute has a reason (1..2000 characters, as the tie-break request takes it).
       if (x.reason === undefined) return { kind: "response", round: x.round, finding: x.finding, response: x.response };
-      if (x.response !== "disputed" || typeof x.reason !== "string" || x.reason.trim().length === 0 || x.reason.length > REASON_CAP) return bad();
+      if (x.response !== "disputed" || typeof x.reason !== "string" || x.reason.trim().length === 0 || x.reason.length > REASON_CAP
+        // jsonb refuses NUL and unpaired surrogates: refused here as invalid, never a raw database error (pre-review L1).
+        || x.reason.includes("\u0000") || /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(x.reason)) return bad();
       return { kind: "response", round: x.round, finding: x.finding, response: x.response, reason: x.reason };
     case "ruling_response":
       if (!isFinding(x.finding) || (x.builder !== "fixing" && x.builder !== "disputing")) return bad();
