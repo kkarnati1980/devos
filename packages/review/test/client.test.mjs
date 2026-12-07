@@ -118,7 +118,26 @@ test("AT9: an answer split byte by byte (a multi-byte character across chunks) a
   }
 });
 
+test("the injected call cannot change the head or slip in another SHA's verdict", async () => {
+  const rows = [];
+  const record = async (r) => { rows.push(r); };
+  const job = () => ({ projectId: "p", round: 0, request: { ...REQ } });
+  // Mutating the request it was given does nothing (a frozen copy), so BASE's verdict is refused for HEAD.
+  const mutate = async (r) => { try { r.head = BASE; } catch {} return { status: "verdict", verdict: { ...PASS, sha: BASE } }; };
+  assert.deepEqual(await runReviewJob({ call: mutate, record }, job()), { status: "error", reason: "bad_verdict", retry: false });
+  // A getter on sha that changes after three reads, or a Proxy verdict, never stores another SHA's verdict.
+  let n = 0;
+  const shifty = { verdict: "PASS", summary: "ok", findings: [], get sha() { return n++ < 3 ? HEAD : BASE; } };
+  const out = await runReviewJob({ call: async () => ({ status: "verdict", verdict: shifty }), record }, job());
+  if (out.status === "stored") assert.equal(rows.at(-1).verdict.sha, HEAD);
+  assert.deepEqual(await runReviewJob({ call: async () => ({ status: "verdict", verdict: new Proxy({ ...PASS }, {}) }), record }, job()), { status: "error", reason: "bad_verdict", retry: false });
+  for (const r of rows) { assert.equal(r.headSha, HEAD); assert.equal(r.verdict.sha, HEAD); }
+  // A call that refuses its own input before sending is bad_call, not closed, and still no retry.
+  assert.deepEqual(await runReviewJob({ call: (r) => requestReview("", r), record }, job()), { status: "error", reason: "bad_call", retry: false });
+});
+
 test("bad call options are refused before anything is sent", async () => {
+  assert.throws(() => requestReview("/tmp/x.sock", REQ, null), (e) => e instanceof ReviewError && e.code === "bad_input");
   for (const o of [{ timeoutMs: 2 ** 31 }, { timeoutMs: NaN }, { timeoutMs: 0 }, { maxReplyBytes: NaN }, { maxReplyBytes: 1 }]) {
     assert.throws(() => requestReview("/nonexistent.sock", REQ, o), (e) => e instanceof ReviewError && e.code === "bad_input", JSON.stringify(o));
   }

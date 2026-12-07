@@ -70,6 +70,7 @@ function readRequest(raw: unknown): ReviewRequest {
  * Bad input throws `ReviewError("bad_input")` before anything is sent.
  */
 export function requestReview(socketPath: string, raw: unknown, opts: { timeoutMs?: number; maxReplyBytes?: number } = {}): Promise<ReviewCallResult> {
+  if (typeof opts !== "object" || opts === null || types.isProxy(opts)) throw new ReviewError("bad_input", "opts must be an object");
   const req = parseReviewRequest(raw);
   // A NUL is cut by the kernel and a unix socket path holds at most 107 bytes.
   if (typeof socketPath !== "string" || socketPath.length === 0 || socketPath.includes("\0") || Buffer.byteLength(socketPath) > 107) throw new ReviewError("bad_input", "socketPath must be a non-empty string");
@@ -134,7 +135,7 @@ export interface ReviewJobDeps {
  */
 export type ReviewJobOutcome =
   | { status: "stored"; verdict: Verdict["verdict"] }
-  | { status: "error"; reason: ReviewErrorReason; retry: false }
+  | { status: "error"; reason: ReviewErrorReason | "bad_call"; retry: false }
   | { status: "error"; reason: "store_failed"; retry: false; unstored: { projectId: string; headSha: string; round: number; verdict: Verdict } };
 const REASONS: readonly string[] = ["refused", "timeout", "closed", "too_large", "bad_reply", "bad_verdict", "service_error"];
 
@@ -156,7 +157,12 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   if (typeof projectId !== "string" || projectId.length === 0) throw new ReviewError("bad_input", "projectId must be a non-empty string");
   if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0) throw new ReviewError("bad_input", "round must be an integer >= 0");
   let res: ReviewCallResult;
-  try { res = await deps.call(req); } catch { return { status: "error", reason: "closed", retry: false }; }
+  // The call gets a frozen copy; the head that is checked and stored is this const, never re-read after the call.
+  const head = req.head;
+  try { res = await deps.call(Object.freeze({ ...req })); } catch (e) {
+    // `bad_call`: the call refused its own input before sending (requestReview's `bad_input`); still no retry.
+    return { status: "error", reason: e instanceof ReviewError && e.code === "bad_input" ? "bad_call" : "closed", retry: false };
+  }
   // The injected result is read once, inside a try: an accessor, a Proxy, a throwing read or an unknown shape is
   // `bad_reply`, never a throw (a thrown job could be retried by the run engine, a second paid review).
   let status: unknown, reason: unknown, rawVerdict: unknown;
@@ -168,8 +174,13 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   if (status !== "verdict" || reason !== undefined) return { status: "error", reason: "bad_reply", retry: false };
   // The call is injected: its verdict is checked again for exactly this head before it is stored.
   let verdict: Verdict;
-  try { verdict = parseVerdict(rawVerdict, req.head); } catch { return { status: "error", reason: "bad_verdict", retry: false }; }
-  const row = { projectId, headSha: req.head, round, verdict };
+  // The verdict is turned into plain data first (each property read once by one serialisation; a Proxy is refused),
+  // and only that copy is parsed for exactly `head` and stored.
+  try {
+    if (types.isProxy(rawVerdict)) throw new ReviewError("bad_verdict", "verdict must not be a Proxy");
+    verdict = parseVerdict(JSON.parse(JSON.stringify(rawVerdict ?? null)) as unknown, head);
+  } catch { return { status: "error", reason: "bad_verdict", retry: false }; }
+  const row = { projectId, headSha: head, round, verdict };
   try { await deps.record(row); } catch { return { status: "error", reason: "store_failed", retry: false, unstored: row }; }
   return { status: "stored", verdict: verdict.verdict };
 }
