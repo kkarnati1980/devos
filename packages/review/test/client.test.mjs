@@ -329,3 +329,21 @@ test("Codex PR394-r3 (design note \"The answer is the whole stream\"): only a st
   const svc = await fake((_l, s) => { s.write(pass.slice(0, 10)); setTimeout(() => s.end(pass.slice(10)), 20); });
   try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 2000 }), { status: "verdict", verdict: PASS }); } finally { await svc.close(); }
 });
+
+test("Codex PR396-r1 (design note \"A number is read from its text, never from its value\"): a line is a plain non-negative integer on the wire", async () => {
+  const at = (lineText) => `{"ok":true,"verdict":{"verdict":"PASS","sha":"${HEAD}","summary":"ok","findings":[{"severity":"low","file":"a","line":${lineText},"evidence":"e","consequence":"c"}]}}`;
+  for (const t of ["-1e-400", "1e-400", "-0", "1.0", "1e0", "1E0", "01", "-1", "0.5"]) {
+    const svc = await fake((_l, sock) => sock.end(`${at(t)}\n`));
+    try { assert.deepEqual(await requestReview(svc.path, REQ), { status: "error", reason: "bad_reply" }, t); } finally { await svc.close(); }
+  }
+  for (const t of ["0", "7", "2147483647"]) {
+    const svc = await fake((_l, sock) => sock.end(`${at(t)}\n`));
+    try { assert.equal((await requestReview(svc.path, REQ)).status, "verdict", t); } finally { await svc.close(); }
+  }
+  // Digits inside strings are text, not numbers.
+  const svc = await fake((_l, sock) => sock.end(`${JSON.stringify({ ok: true, verdict: { ...PASS, summary: "-1e-400 01 1.5" } })}\n`));
+  try { assert.equal((await requestReview(svc.path, REQ)).status, "verdict"); } finally { await svc.close(); }
+  // An injected verdict holding -0 is refused by parseVerdict itself.
+  const bad = { ...PASS, findings: [{ severity: "low", file: "a", line: -0, evidence: "e", consequence: "c" }] };
+  assert.deepEqual(await runReviewJob({ call: async () => ({ status: "verdict", verdict: bad }), record: async () => {} }, { projectId: PID, round: 1, request: REQ }), { status: "error", reason: "bad_verdict", retry: false });
+});

@@ -42,6 +42,7 @@ test("AT1: parseVerdict accepts M0.3's verdicts and refuses every shape outside 
     { ...BUGGY, findings: {} },
     { ...BUGGY, findings: [{ ...F, line: 1.5 }] },
     { ...BUGGY, findings: [{ ...F, line: -1 }] },
+    { ...BUGGY, findings: [{ ...F, line: -0 }] }, // Codex PR396-r1: negative zero is not a line
     { ...BUGGY, findings: [{ ...F, line: "7" }] },
     { ...BUGGY, findings: [{ ...F, severity: "critical" }] },
     { ...BUGGY, findings: [{ ...F, extra: 1 }] },

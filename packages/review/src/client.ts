@@ -189,11 +189,11 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
  * twice, at any depth (the answer or the verdict inside it), makes the answer `bad_reply`. Names are compared decoded,
  * so `"ok"` and `"\u006fk"` are the same name.
  */
-function hasDuplicateKey(text: string): boolean {
+function badWireShape(text: string): boolean {
   const stack: (Set<string> | null)[] = [];
   let i = 0;
   while (i < text.length) {
-    const c = text[i];
+    const c = text.charAt(i);
     if (c === "{") { stack.push(new Set()); i++; continue; }
     if (c === "[") { stack.push(null); i++; continue; }
     if (c === "}" || c === "]") { stack.pop(); i++; continue; }
@@ -212,6 +212,17 @@ function hasDuplicateKey(text: string): boolean {
       i = j + 1;
       continue;
     }
+    // Design note "A number is read from its text, never from its value" (Codex PR396-r1): JSON.parse turns `-1e-400`
+    // into -0 and `1e-400` into 0, values that look like a valid line. The only number M3.4's answer holds is a
+    // finding's line, so every number token on the wire must be written as a plain non-negative integer: no sign,
+    // fraction, exponent or leading zero. Anything else makes the answer `bad_reply` before its value is ever read.
+    if (c === "-" || (c >= "0" && c <= "9")) {
+      let j = i;
+      while (j < text.length && /[-+.eE0-9]/.test(text.charAt(j))) j++;
+      if (!/^(?:0|[1-9][0-9]*)$/.test(text.slice(i, j))) return true;
+      i = j;
+      continue;
+    }
     i++;
   }
   return false;
@@ -222,7 +233,7 @@ function readAnswer(line: Buffer, head: string): ReviewCallResult {
   try {
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(line);
     v = JSON.parse(text);
-    if (hasDuplicateKey(text)) return { status: "error", reason: "bad_reply" };
+    if (badWireShape(text)) return { status: "error", reason: "bad_reply" };
   } catch { return { status: "error", reason: "bad_reply" }; }
   if (typeof v !== "object" || v === null || Array.isArray(v)) return { status: "error", reason: "bad_reply" };
   const a = v as Record<string, unknown>;

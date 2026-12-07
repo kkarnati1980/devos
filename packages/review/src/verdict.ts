@@ -49,7 +49,7 @@ export function parseVerdict(raw: unknown, head: string): Verdict {
     if (!isObj(f) || !exactKeys(f, ["severity", "file", "line", "evidence", "consequence"])) return bad("a finding's keys are not exact");
     if (f.severity !== "high" && f.severity !== "medium" && f.severity !== "low") return bad("a finding's severity is not high, medium or low");
     if (!text(f.file, CAPS.file)) return bad("a finding's file is empty or too long");
-    if (typeof f.line !== "number" || !Number.isSafeInteger(f.line) || f.line < 0 || f.line > PG_INT_MAX) return bad("a finding's line is not an integer in 0..2147483647");
+    if (typeof f.line !== "number" || !Number.isSafeInteger(f.line) || f.line < 0 || Object.is(f.line, -0) || f.line > PG_INT_MAX) return bad("a finding's line is not an integer in 0..2147483647");
     if (!text(f.evidence, CAPS.evidence) || !text(f.consequence, CAPS.consequence)) return bad("a finding's evidence or consequence is empty or too long");
     if (!storable(f.file) || !storable(f.evidence) || !storable(f.consequence)) return bad("a finding holds a NUL or an unpaired surrogate");
     findings.push({ severity: f.severity, file: f.file, line: f.line, evidence: f.evidence, consequence: f.consequence });
