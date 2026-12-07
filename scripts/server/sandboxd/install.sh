@@ -5,8 +5,8 @@
 # local id" and "One installer, idempotent, fail closed". Run by the server agent as root, from its checkout of a
 # D1-passed SHA:
 #   install.sh <checkout-dir> <sha>
-# In order: the devos-sandbox group; the base-image pins; the launcher build, copied to releases/<content id> (the same
-# source gives the same id, so a deploy that does not change the launcher neither copies nor restarts it); the proxy
+# In order: the devos-sandbox group; the base-image pins; the launcher build, copied to releases/<CONTENT_ID> (the same
+# files give the same CONTENT_ID, so a deploy that does not change the launcher neither copies nor restarts it); the proxy
 # and role images, pinned by local id and tagged; catalogue.json (validated by readCatalogue of the release before it
 # replaces the old one); the Docker missing-object check the sweep relies on; then the switch. A failure before the
 # switch exits 1 with one "sandboxd-install-failed <step>" line and leaves the previous release, catalogue and unit in
@@ -37,19 +37,27 @@ CAT_DIR="$DIR/sandbox"
 CAT="$CAT_DIR/catalogue.json"
 UNIT="devos-sandboxd.service"
 TMP="$(mktemp -d)"
-CTR=""
+CTR="devos-sandboxd-install"   # fixed name: a create that timed out after the daemon made it is still removed
 STAGE=""
+BUILD_LOG="$SD/install-build.log"
+CREATED=0
 cleanup() {
-  [[ -n "$CTR" ]] && timeout "$CALL_TIMEOUT" "$DOCKER" rm -f "$CTR" >/dev/null 2>&1 || true
-  [[ -n "$STAGE" ]] && rm -rf "$STAGE"
+  if [[ $CREATED -eq 1 ]]; then timeout -k 5 "$CALL_TIMEOUT" "$DOCKER" rm -f "$CTR" >/dev/null 2>&1 || true; fi
+  if [[ -n "$STAGE" ]]; then rm -rf "$STAGE"; fi
   rm -rf "$TMP"
 }
-trap cleanup EXIT
 
-fail() { rm -f "$CAT_DIR/.catalogue.json.new"; echo "sandboxd-install-failed $1"; exit 1; }
-dk() { timeout "$CALL_TIMEOUT" "$DOCKER" "$@"; }
-sc() { timeout "$SYSTEMCTL_TIMEOUT" "$SYSTEMCTL" "$@"; }
+LOCKED=0
+fail() { if [[ $LOCKED -eq 1 ]]; then rm -f "$CAT_DIR/.catalogue.json.new"; fi; echo "sandboxd-install-failed $1"; exit 1; }
+dk() { timeout -k 5 "$CALL_TIMEOUT" "$DOCKER" "$@"; }
+sc() { timeout -k 5 "$SYSTEMCTL_TIMEOUT" "$SYSTEMCTL" "$@"; }
 [[ -d "$SRC" && "$SHA" =~ ^[0-9a-f]{40}$ ]] || fail usage
+# One installer at a time (the agent's tick and a manual run share the marker and the .new files).
+mkdir -p "$SD" && chmod 0755 "$SD" || fail usage
+exec 9>"$SD/.install.lock"
+flock -n 9 || fail busy
+LOCKED=1
+trap cleanup EXIT
 
 # 1. The group the worker's socket access goes through (decision 1).
 "$GETENT" group devos-sandbox >/dev/null 2>&1 || "$GROUPADD" --system devos-sandbox >/dev/null || fail group
@@ -62,28 +70,35 @@ PROXY_PIN="$(tr -d '[:space:]' < "$SRC/scripts/server/sandboxd/proxy-base-image"
 
 image_id() {  # dockerfile pin [target] -> prints the built image's local id (sha256:<64 hex>)
   local id
-  timeout "$BUILD_TIMEOUT" "$DOCKER" build -q -f "$SRC/$1" --build-arg "NODE_IMAGE=$2" ${3:+--target "$3"} "$SRC" > "$TMP/id" 2>/dev/null || return 1
+  # The reason goes to a root-only log for the operator, never to the output.
+  timeout -k 5 "$BUILD_TIMEOUT" "$DOCKER" build -q -f "$SRC/$1" --build-arg "NODE_IMAGE=$2" ${3:+--target "$3"} "$SRC" > "$TMP/id" 2>>"$BUILD_LOG" || return 1
   id="$(tr -d '[:space:]' < "$TMP/id")"
   [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
   printf '%s' "$id"
 }
 
-# 3. The launcher build (cached by Docker), copied to the host under its content id. Only /node, /dist and
-# /package.json are copied; the release is root-owned and not group- or world-writable, written under a temporary
-# name and renamed.
+# 3. The launcher build (cached by Docker), copied to the host under the hash of its files (CONTENT_ID, computed in
+# the build). Only /node, /dist and /package.json are copied; the release is root-owned and not group- or
+# world-writable, written under a temporary name and renamed.
+: > "$BUILD_LOG" && chmod 0600 "$BUILD_LOG" || fail launcher-build
 OUT_ID="$(image_id packages/sandbox/sandboxd.Dockerfile "$PIN" out)" || fail launcher-build
-REL="$REL_ROOT/${OUT_ID#sha256:}"
+CREATED=1
+dk rm -f "$CTR" >/dev/null 2>&1 || fail launcher-copy
+dk create --name "$CTR" "$OUT_ID" /node >/dev/null 2>&1 || fail launcher-copy
+dk cp "$CTR:/CONTENT_ID" "$TMP/cid" >/dev/null 2>&1 || fail launcher-copy
+CID="$(tr -d '[:space:]' < "$TMP/cid")"
+[[ "$CID" =~ ^[0-9a-f]{64}$ ]] || fail launcher-copy
+REL="$REL_ROOT/$CID"
+mkdir -p "$REL_ROOT" && chmod 0755 "$REL_ROOT" || fail launcher-copy
 if [[ ! -d "$REL" ]]; then
-  CTR="$(dk create "$OUT_ID" /node 2>/dev/null)" || fail launcher-copy
-  [[ "$CTR" =~ ^[0-9a-f]{64}$ ]] || fail launcher-copy
-  mkdir -p "$REL_ROOT" && chmod 0755 "$SD" "$REL_ROOT" || fail launcher-copy
   STAGE="$(mktemp -d "$REL_ROOT/.stage-XXXXXX")" || fail launcher-copy
   for p in node dist package.json; do dk cp "$CTR:/$p" "$STAGE/$p" >/dev/null 2>&1 || fail launcher-copy; done
   [[ -f "$STAGE/node" && -x "$STAGE/node" && -f "$STAGE/dist/sandboxd-main.js" && -f "$STAGE/dist/index.js" ]] || fail launcher-copy
-  dk rm -f "$CTR" >/dev/null 2>&1 || true; CTR=""
   { "$CHOWN" -R 0:0 "$STAGE" && chmod -R go-w "$STAGE" && chmod 0755 "$STAGE" && mv -T "$STAGE" "$REL"; } || fail launcher-copy
   STAGE=""
 fi
+dk rm -f "$CTR" >/dev/null 2>&1 || fail launcher-copy
+CREATED=0
 
 # 4. The proxy and role images, pinned by their local id. The tag keeps a dangling-image prune from removing them.
 PROXY_ID="$(image_id packages/sandbox/proxy.Dockerfile "$PROXY_PIN")" || fail proxy-image
@@ -94,7 +109,7 @@ dk tag "$ROLE_ID" "devos/sandbox-role:${ROLE_ID:7:12}" >/dev/null 2>&1 || fail r
 # 5. The catalogue: filled from the repo's template, accepted by readCatalogue of this release, written beside the old.
 mkdir -p "$CAT_DIR" && chmod 0700 "$CAT_DIR" || fail catalogue
 NEW="$CAT_DIR/.catalogue.json.new"
-timeout "$CALL_TIMEOUT" "$REL/node" --input-type=module -e '
+timeout -k 5 "$CALL_TIMEOUT" "$REL/node" --input-type=module -e '
   const [tpl, out, role, proxy, dist] = process.argv.slice(1);
   const fs = await import("node:fs");
   const { readCatalogue } = await import(dist);
@@ -131,10 +146,14 @@ if [[ $changed -eq 1 ]] || ! sc is-active --quiet "$UNIT"; then
 fi
 rm -f "$PENDING"
 
-# 8. Keep the current release and the newest other one (a fast rollback); remove the rest.
+# 8. Keep the current release and the newest other one (a fast rollback); remove the rest, and any stage a killed run
+# left. A failed removal is only logged: the install itself succeeded.
 keep_prev="$(ls -1t "$REL_ROOT" 2>/dev/null | grep -Ex '[0-9a-f]{64}' | grep -vx "${REL##*/}" | head -n 1 || true)"
-for d in "$REL_ROOT"/*; do
+shopt -s nullglob
+for d in "$REL_ROOT"/* "$REL_ROOT"/.stage-*; do
   n="${d##*/}"
-  if [[ "$n" =~ ^[0-9a-f]{64}$ && "$n" != "${REL##*/}" && "$n" != "$keep_prev" ]]; then rm -rf "$d"; fi
+  if [[ ( "$n" =~ ^[0-9a-f]{64}$ && "$n" != "${REL##*/}" && "$n" != "$keep_prev" ) || "$n" == .stage-* ]]; then
+    rm -rf "$d" || echo "sandboxd-install-prune-failed"
+  fi
 done
 echo "sandboxd-install-ok ${SHA:0:7} changed=$changed"

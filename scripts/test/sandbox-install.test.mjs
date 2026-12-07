@@ -26,17 +26,18 @@ case "$1" in
   build) case "$*" in
       *sandboxd.Dockerfile*) [[ -n "\${FAIL_LAUNCHER:-}" ]] && exit 1; echo "\${OUT_ID:-${id("1")}}" ;;
       *proxy.Dockerfile*) [[ -n "\${FAIL_PROXY:-}" ]] && exit 1; echo "\${PROXY_ID:-${id("2")}}" ;;
-      *role.Dockerfile*) [[ -n "\${FAIL_ROLE:-}" ]] && exit 1; echo ${id("3")} ;;
+      *role.Dockerfile*) [[ -n "\${FAIL_ROLE:-}" ]] && exit 1; echo "\${ROLE_ID:-${id("3")}}" ;;
       *) exit 1 ;; esac ;;
   create) echo ${"d".repeat(64)} ;;
-  tag) [[ -n "\${FAIL_TAG:-}" ]] && exit 1; exit 0 ;;
+  tag) case "$3" in devos/sandbox-egress:*) [[ -n "\${FAIL_TAG:-}" ]] && exit 1 ;; devos/sandbox-role:*) [[ -n "\${FAIL_ROLE_TAG:-}" ]] && exit 1 ;; esac; exit 0 ;;
   cp) src="$2"; dest="$3"
       case "$src" in
+        *:/CONTENT_ID) o="\${OUT_ID:-${id("1")}}"; echo "\${o#sha256:}" > "$dest" ;;
         *:/node) printf '#!/bin/sh\\nexec "%s" "$@"\\n' "$NODE" > "$dest"; chmod 0777 "$dest" ;;
         *:/dist) [[ -n "\${FAIL_CP_DIST:-}" ]] && exit 0; cp -r "$DIST" "$dest"; chmod -R a+w "$dest" ;;
-        *:/package.json) echo '{}' > "$dest" ;;
+        *:/package.json) cp "$DIST/../package.json" "$dest" ;;
         *) exit 1 ;; esac ;;
-  rm) [[ -n "\${FAIL_RM:-}" ]] && exit 1; exit 0 ;;
+  rm) [[ -n "\${FAIL_RM:-}" && "$3" == devos-sb-install-check-* ]] && exit 1; exit 0 ;;
   network) [[ -n "\${FAIL_NET:-}" ]] && exit 1; exit 0 ;;
   *) exit 1 ;;
 esac
@@ -94,7 +95,7 @@ test("c2-b-ii: a first install builds, pins by local id, writes the catalogue, i
   assert.equal(statSync(rel(s, "1")).mode & 0o777, 0o755);
   assert.equal(unit(s), readFileSync(join(ROOT, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8"));
   const steps = r.log.map((l) => l.split(" ").slice(0, 2).join(" "));
-  assert.deepEqual(steps, ["getent group", "groupadd --system", "docker build", "docker create", "docker cp", "docker cp", "docker cp", "docker rm",
+  assert.deepEqual(steps, ["getent group", "groupadd --system", "docker build", "docker rm", "docker create", "docker cp", "docker cp", "docker cp", "docker cp", "docker rm",
     "docker build", "docker tag", "docker build", "docker tag", "docker rm", "docker network",
     "systemctl daemon-reload", "systemctl enable", "systemctl restart"]);
   const builds = r.log.filter((l) => l.startsWith("docker build"));
@@ -104,7 +105,10 @@ test("c2-b-ii: a first install builds, pins by local id, writes the catalogue, i
   assert.ok(r.log.includes(`docker tag ${id("2")} devos/sandbox-egress:${"2".repeat(12)}`) && r.log.includes(`docker tag ${id("3")} devos/sandbox-role:${"3".repeat(12)}`));
   assert.ok(r.log.includes(`docker rm -f devos-sb-install-check-${SHA}`) && r.log.includes(`docker network rm -f devos-sb-install-check-${SHA}`));
   assert.deepEqual(readdirSync(join(s.t, "devos/sandbox")), ["catalogue.json"]);
-  assert.deepEqual(readdirSync(join(s.t, "devos/sandboxd")).sort(), ["current", "releases"]);
+  assert.deepEqual(readdirSync(join(s.t, "devos/sandboxd")).sort(), [".install.lock", "current", "install-build.log", "releases"]);
+  assert.equal(statSync(join(s.t, "devos/sandboxd/install-build.log")).mode & 0o077, 0);
+  // The copy container has a fixed name, removed before it is created and after the copy.
+  assert.ok(r.log.includes("docker rm -f devos-sandboxd-install") && r.log.includes(`docker create --name devos-sandboxd-install ${id("1")} /node`));
 });
 
 test("c2-b-ii: a run with nothing changed, or a new SHA with the same launcher build, changes nothing and does not restart", () => {
@@ -114,12 +118,23 @@ test("c2-b-ii: a run with nothing changed, or a new SHA with the same launcher b
     const r = run(s, sha);
     assert.equal(r.code, 0, r.out);
     assert.equal(r.out, `sandboxd-install-ok ${sha.slice(0, 7)} changed=0`);
-    assert.ok(!r.log.some((l) => /^(systemctl (restart|daemon-reload)|groupadd|docker (create|cp))/.test(l)), r.log.join("\n"));
+    assert.ok(!r.log.some((l) => /^(systemctl (restart|daemon-reload)|groupadd|docker cp \S+:\/(node|dist))/.test(l)), r.log.join("\n"));
   }
   assert.deepEqual(readdirSync(join(s.t, "devos/sandboxd/releases")), ["1".repeat(64)]);
+  // Only the proxy image, only the role image, or only the unit changed: the new file is installed and the launcher restarts.
+  for (const [env, edit, check] of [[{ PROXY_ID: id("a") }, null, () => assert.equal(cat(s).proxyImage, id("a"))],
+    [{ PROXY_ID: id("a"), ROLE_ID: id("e") }, null, () => assert.equal(cat(s).images.tester, id("e"))],
+    [{ PROXY_ID: id("a"), ROLE_ID: id("e") }, (u) => `${u}# changed\n`, () => assert.ok(unit(s).endsWith("# changed\n"))]]) {
+    if (edit) { const f = join(s.src, "scripts/server/sandboxd/devos-sandboxd.service"); writeFileSync(f, edit(readFileSync(f, "utf8"))); }
+    const r = run(s, SHA, env);
+    assert.equal(r.out, `sandboxd-install-ok ${SHA.slice(0, 7)} changed=1`);
+    assert.ok(r.log.includes("systemctl daemon-reload") && r.log.includes("systemctl restart devos-sandboxd.service"));
+    assert.equal(current(s), rel(s, "1"));
+    check();
+  }
   // A stopped service is started even when nothing changed.
   rmSync(join(s.t, "active"));
-  assert.ok(run(s).log.includes("systemctl restart devos-sandboxd.service"));
+  assert.ok(run(s, SHA, { PROXY_ID: id("a"), ROLE_ID: id("e") }).log.includes("systemctl restart devos-sandboxd.service"));
 });
 
 test("c2-b-ii: a failure before the switch leaves the previous release, catalogue and unit in place and restarts nothing", () => {
@@ -128,7 +143,7 @@ test("c2-b-ii: a failure before the switch leaves the previous release, catalogu
   const before = { cat: readFileSync(join(s.t, "devos/sandbox/catalogue.json"), "utf8"), cur: current(s), unit: unit(s) };
   for (const [env, step] of [[{ FAIL_LAUNCHER: "1" }, "launcher-build"], [{ OUT_ID: id("4"), FAIL_CP_DIST: "1" }, "launcher-copy"],
     [{ OUT_ID: id("5"), FAIL_ROLE: "1" }, "role-image"], [{ OUT_ID: id("5"), FAIL_PROXY: "1" }, "proxy-image"],
-    [{ OUT_ID: id("5"), FAIL_TAG: "1" }, "proxy-image"], [{ OUT_ID: id("5"), FAIL_RM: "1" }, "docker-missing"],
+    [{ OUT_ID: id("5"), FAIL_TAG: "1" }, "proxy-image"], [{ OUT_ID: id("5"), FAIL_ROLE_TAG: "1" }, "role-image"], [{ OUT_ID: id("5"), FAIL_RM: "1" }, "docker-missing"],
     [{ OUT_ID: id("5"), FAIL_NET: "1" }, "docker-missing"], [{ OUT_ID: id("5"), PROXY_ID: "sha256:not-an-id" }, "proxy-image"]]) {
     const r = run(s, SHA2, env);
     assert.equal(r.code, 1, step);
@@ -163,7 +178,9 @@ test("c2-b-ii: a failure during or after the switch is retried in full by the ne
 test("c2-b-ii: only the current release and the newest other one are kept", () => {
   const s = setup();
   for (const c of ["1", "7", "8", "9"]) assert.equal(run(s, SHA, { OUT_ID: id(c) }).code, 0, c);
-  assert.deepEqual(readdirSync(join(s.t, "devos/sandboxd/releases")).sort(), ["8".repeat(64), "9".repeat(64)]);
+  mkdirSync(join(s.t, "devos/sandboxd/releases/.stage-left"));
+  assert.equal(run(s, SHA, { OUT_ID: id("9") }).code, 0);
+  assert.deepEqual(readdirSync(join(s.t, "devos/sandboxd/releases")).sort(), ["8".repeat(64), "9".repeat(64)], "a killed run's stage is removed too");
   assert.equal(current(s), rel(s, "9"));
 });
 
@@ -208,8 +225,20 @@ test("c2-b-ii: bad arguments install nothing", () => {
 
 test("c2-b-ii: every external call of the installer has a timeout (ADR-0011)", () => {
   const src = readFileSync(INSTALL, "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
-  assert.equal(/"\$(DOCKER|SYSTEMCTL)"/.test(src.replace(/timeout "\$\w+" "\$(DOCKER|SYSTEMCTL)"/g, "")), false, "a docker or systemctl call without timeout");
-  assert.ok(/timeout "\$CALL_TIMEOUT" "\$REL\/node"/.test(src));
+  assert.equal(/"\$(DOCKER|SYSTEMCTL)"/.test(src.replace(/timeout -k 5 "\$\w+" "\$(DOCKER|SYSTEMCTL)"/g, "")), false, "a docker or systemctl call without timeout");
+  assert.ok(/timeout -k 5 "\$CALL_TIMEOUT" "\$REL\/node"/.test(src));
+});
+
+test("c2-b-ii: a second installer while one runs installs nothing and touches nothing of the first", () => {
+  const s = setup();
+  assert.equal(run(s).code, 0);
+  writeFileSync(join(s.t, "devos/sandbox/.catalogue.json.new"), "first run's file");
+  // flock(1) holds the lock on its own descriptor while the second installer runs.
+  const holder = spawnSync("flock", ["-n", join(s.t, "devos/sandboxd/.install.lock"), "bash", INSTALL, s.src, SHA],
+    { encoding: "utf8", env: { PATH: `${join(s.t, "bin")}:${process.env.PATH}`, T: s.t, DIST, NODE: process.execPath, DEVOS_DIR: join(s.t, "devos"), UNIT_DIR: join(s.t, "units"), CHOWN: "true" } });
+  assert.equal(holder.status, 1);
+  assert.equal(holder.stdout.trim(), "sandboxd-install-failed busy");
+  assert.equal(readFileSync(join(s.t, "devos/sandbox/.catalogue.json.new"), "utf8"), "first run's file");
 });
 
 test("c2-b-ii: the unit restarts for ever, runs one instance, keeps its directory and makes the key root", () => {

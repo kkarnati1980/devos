@@ -12,7 +12,10 @@ COPY packages/sandbox/package.json packages/sandbox/tsconfig.json ./
 COPY tsconfig.base.json /tsconfig.base.json
 COPY packages/sandbox/src ./src
 RUN npm install --no-save --no-audit --no-fund typescript@5.6.3 @types/node@22.7.0 && npx tsc -p tsconfig.json \
- && mkdir -p /out && cp /usr/local/bin/node /out/node && cp -r dist /out/dist && cp package.json /out/package.json
+ && mkdir -p /out && cp /usr/local/bin/node /out/node && cp -r dist /out/dist && cp package.json /out/package.json \
+ && (cd /out && find node package.json dist -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-64 > /out/CONTENT_ID)
+# CONTENT_ID: the hash of the copied files only (no timestamps), so the installer keys the host release by content and
+# a rebuild after the build cache is evicted gives the same release (pre-review c2-b-ii-1 r2).
 
 FROM scratch AS out
 COPY --from=build /out/ /
