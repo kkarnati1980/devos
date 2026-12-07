@@ -593,7 +593,6 @@ export class Launcher {
   readonly #maxConns: number;
   /** Runs with a cancel waiting for their cleanup (design note "A slow answer holds few places"). */
   readonly #cancelling = new Set<string>();
-  /** True until the first request or the start-up sweep: only a fresh launcher may run the start-up sweep. */
   readonly #cat: Catalogue;
   #held = 0;
   readonly #ended: string[] = [];
