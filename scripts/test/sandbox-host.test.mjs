@@ -284,9 +284,12 @@ test("c2-b (Codex PR391-r2, PR391-r4, design note \"Restart cleanup needs nothin
   const listen = src.search(/^listenPrivate\(server, SOCKET\)/m);
   assert.ok(startup > 0 && keys > startup && binds > keys && catalogue > binds && listen > catalogue, "Docker sweep, then keys, then binds, then the catalogue, then listen");
   assert.ok(!src.includes("startupSweep"), "the restart sweep never goes through the catalogue-built launcher");
-  // An incomplete restart sweep (a throw, or any failed item) and a key directory left each fail the start closed.
-  assert.match(src, /^const swept = await restartSweep\(\{ docker: dockerCli\(\), sweepDocker: dockerCli\("docker", SWEEP_LISTING_OUTPUT\), log \}\)\.catch\(\(\) => null\);\nif \(swept === null \|\| swept\.failed > 0\) \{\n  process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason: "sweep" \}\)\}\\n`\);\n  process\.exit\(1\);\n\}$/m);
-  assert.match(src, /^if \(sweepKeyDirs\(KEY_RUN_ROOT\) > 0\) \{\n  process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason: "keys" \}\)\}\\n`\);\n  process\.exit\(1\);\n\}$/m);
+  // An incomplete restart sweep (a throw, or any failed item) and a key directory left each fail the start closed, and a
+  // failed start exits only after its lines have flushed (Codex PR393-r1, low).
+  assert.match(src, /^const swept = await restartSweep\(\{ docker: dockerCli\(\), sweepDocker: dockerCli\("docker", SWEEP_LISTING_OUTPUT\), log \}\)\.catch\(\(\) => null\);\nif \(swept === null \|\| swept\.failed > 0\) \{\n  await failStart\("sweep"\);\n\}$/m);
+  assert.match(src, /^if \(sweepKeyDirs\(KEY_RUN_ROOT\) > 0\) \{\n  await failStart\("keys"\);\n\}$/m);
+  assert.match(src, /process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason \}\)\}\\n`, \(\) => \{\n    process\.stdout\.write\("", \(\) => process\.exit\(1\)\);/);
+  assert.equal((src.match(/process\.exit\(/g) ?? []).length, 1, "the only exit is the flushed one");
 });
 
 test("c2-b (pre-review c2-b-i, medium): sweepKeyDirs removes every run's leftover key directory, and only those, never through a symlink", async (t) => {

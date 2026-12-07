@@ -802,6 +802,9 @@ export class Launcher {
       let done = false;
       // Design note "A request has a whole-time limit" (c1 pre-review, low): the idle timer restarts on every byte, so a
       // client could drip a request for ever; a whole request must also arrive within the total limit of the connection.
+      // Codex PR393-r1 (medium): the deadline is also checked when the request completes, because Node can run a data
+      // callback before an overdue timer; a request whose newline arrives at or after the deadline is never dispatched.
+      const deadline = Date.now() + this.#totalMs;
       const whole = setTimeout(() => { if (!done) sock.destroy(); }, this.#totalMs);
       whole.unref();
       sock.on("close", () => clearTimeout(whole));
@@ -843,6 +846,7 @@ export class Launcher {
           return;
         }
         done = true;
+        if (Date.now() >= deadline) { sock.destroy(); return; }
         // Codex PR386-r2: the cap counts the whole request on the wire, the newline included (`nl` is the count before it).
         if (nl + 1 > MAX_REQUEST) return reply({ ok: false, error: "bad_request" });
         let v: unknown;

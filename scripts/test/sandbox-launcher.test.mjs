@@ -1219,3 +1219,22 @@ test("AT8 (Codex PR391-r1, design note \"A slow answer holds few places\"): one 
   // Once the waiting cancel has its answer, a repeat is the plain idempotent cancel again.
   assert.deepEqual(await l.handle({ op: "cancel", runId: run(1) }), { ok: true, runId: run(1) });
 });
+
+test("Codex PR393-r1 (medium): a request whose newline arrives at or after the whole-time deadline is never dispatched, even before the timer runs", { timeout: 10_000 }, async (t) => {
+  const fd = fakeDocker();
+  const { l } = launcher(fd, { requestIdleMs: 5_000, requestTotalMs: 5_000 });
+  const srv = l.server();
+  const sockPath = path.join(os.tmpdir(), `sbd-late-${process.pid}.sock`);
+  rmSync(sockPath, { force: true });
+  const clients = [];
+  const realNow = Date.now;
+  t.after(() => { Date.now = realNow; for (const x of clients) x.destroy(); srv.close(); rmSync(sockPath, { force: true }); });
+  srv.listen(sockPath);
+  await once(srv, "listening");
+  const out = await askOn(sockPath, clients, (c) => {
+    c.write(JSON.stringify({ op: "list" }));
+    // The clock passes the deadline while the 5 s timer has not run yet; then the newline arrives.
+    setTimeout(() => { const base = realNow(); Date.now = () => base + 6_000; c.write("\n"); }, 50);
+  });
+  assert.equal(out, "", "no answer: the request completed after its deadline");
+});

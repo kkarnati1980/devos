@@ -21,28 +21,35 @@ const SOCKET = "/run/devos-sandbox/sandbox.sock";
 // Only then is the catalogue read. A cleanup that is not complete (any `sweep-failed`, a cut listing, a key directory
 // left) fails the start closed with a fixed line, so the launcher never serves beside an orphan. The unit restarts it,
 // and every restart tries every object again (c2-b-ii: `Restart=always`, no start limit).
+// Codex PR393-r1 (low): a failed start exits only after stdout and stderr have flushed, so the operator always sees which
+// object blocks the start (writes to a pipe are asynchronous on Linux).
+// Every caller then waits on a promise that never settles, so nothing after a failed step runs; the pending writes keep
+// the process alive until `exit(1)`.
+const failStart = (reason: string): Promise<never> => {
+  process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason })}\n`, () => {
+    process.stdout.write("", () => process.exit(1));
+  });
+  return new Promise<never>(() => {});
+};
 const line = (e: Record<string, unknown>): void => { process.stderr.write(`${JSON.stringify(e)}\n`); };
 const log = (e: LauncherLog): void => { process.stdout.write(`${JSON.stringify(e)}\n`); };
 const swept = await restartSweep({ docker: dockerCli(), sweepDocker: dockerCli("docker", SWEEP_LISTING_OUTPUT), log }).catch(() => null);
 if (swept === null || swept.failed > 0) {
-  process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "sweep" })}\n`);
-  process.exit(1);
+  await failStart("sweep");
 }
-line({ event: "sandboxd-startup-sweep", removed: swept.removed.length });
+line({ event: "sandboxd-startup-sweep", removed: swept?.removed.length ?? 0 });
 if (sweepKeyDirs(KEY_RUN_ROOT) > 0) {
-  process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "keys" })}\n`);
-  process.exit(1);
+  await failStart("keys");
 }
 const bindFailed = sweepBindDirs(SOCKET);
 if (bindFailed > 0) line({ event: "sandboxd-bind-sweep-failed", count: bindFailed });
-let catalogue: unknown;
+let catalogue: unknown = null;
 try {
   catalogue = JSON.parse(readFileSync(CATALOGUE, "utf8"));
 } catch {
-  process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "catalogue" })}\n`);
-  process.exit(1);
+  await failStart("catalogue");
 }
-let launcher: Launcher;
+let launcher!: Launcher;
 try {
   // Pre-review c1-b (low): the key-file read is inside the try, so a catalogue of `null` is refused with the same line.
   const keyFile = (catalogue as { modelKeyFile?: unknown } | null)?.modelKeyFile;
@@ -54,8 +61,7 @@ try {
     log,
   });
 } catch {
-  process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "catalogue" })}\n`);
-  process.exit(1);
+  await failStart("catalogue");
 }
 const server = launcher.server();
 listenPrivate(server, SOCKET).then(() => {
@@ -65,6 +71,5 @@ listenPrivate(server, SOCKET).then(() => {
   // AT9 (decision 8): the sweep runs once now and every 10 minutes while the launcher serves.
   launcher.startSweeps();
 }, () => {
-  process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "listen" })}\n`);
-  process.exit(1);
+  void failStart("listen");
 });
