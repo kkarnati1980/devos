@@ -10,6 +10,11 @@ const MAX_OUTPUT = 64 * 1024;
 /** The model key is one short line; a larger source is refused rather than read (Codex PR376-r2). */
 const MAX_KEY = 4096;
 
+/** Decision 1: the launcher drives the host's own Docker daemon, nothing else. */
+export const DOCKER_HOST = "unix:///var/run/docker.sock";
+/** An empty CLI configuration directory: no saved context, credential helper or proxy setting from root's home is read. */
+export const DOCKER_CONFIG_DIR = "/nonexistent/devos-sandbox-docker-config";
+
 /**
  * The default driver: the `docker` binary with an argv array (no shell), a per-call timeout and capped output.
  * Design note "A timeout ends the call" (pre-review c1): the child runs in its own process group, and at the timeout the
@@ -20,7 +25,10 @@ export function dockerCli(bin = "docker"): DockerRun {
   return (argv, timeoutMs) => new Promise((resolve) => {
     let settled = false;
     const settle = (r: DockerResult): void => { if (!settled) { settled = true; clearTimeout(t); resolve(r); } };
-    const child = spawn(bin, argv, { stdio: ["ignore", "pipe", "ignore"], detached: true, env: { PATH: "/usr/local/bin:/usr/bin:/bin" } });
+    const child = spawn(bin, argv, { stdio: ["ignore", "pipe", "ignore"], detached: true, // Design note "The driver names its daemon" (Codex PR387-r2, medium): the endpoint is fixed by DOCKER_HOST, which the
+    // CLI uses ahead of any context, and DOCKER_CONFIG points at an empty location, so a saved remote context in root's
+    // CLI configuration can never redirect a run's calls (and its proxy token) to another daemon.
+    env: { PATH: "/usr/local/bin:/usr/bin:/bin", DOCKER_HOST, DOCKER_CONFIG: DOCKER_CONFIG_DIR } });
     // Codex PR376-r2 (low): the 64 KiB cap counts bytes, not decoded characters; the kept bytes are decoded once.
     const chunks: Buffer[] = [];
     let bytes = 0;
@@ -81,6 +89,8 @@ export function fileKeys(source: string, root: string, owner: { uid: number; gid
         const fh = await open(`${dir(runId)}/model-key`, "wx", 0o400);
         try {
           await fh.writeFile(key);
+          // Codex PR387-r2 (medium): the creation mode is masked by the umask, so the final mode is set on the descriptor.
+          await fh.chmod(0o400);
           await fh.chown(owner.uid, owner.gid);
         } finally {
           await fh.close();

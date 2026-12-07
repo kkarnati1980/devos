@@ -20,6 +20,7 @@ test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its
     "  big) head -c 200000 /dev/zero | tr '\\000' x ;;",
     // 200 000 three-byte characters (U+4E00): the cap must count bytes, not characters (Codex PR376-r2, low).
     "  wide) i=0; while [ $i -lt 2000 ]; do printf '\\344\\270\\200%.0s' $(seq 100); i=$((i+1)); done ;;",
+    '  env) printf "%s|%s|%s" "$DOCKER_HOST" "$DOCKER_CONFIG" "${DOCKER_CONTEXT-unset}" ;;',
     '  *) for a in "$@"; do printf "%s|" "$a"; done; exit 3 ;;',
     "esac",
   ].join("\n") + "\n");
@@ -45,6 +46,13 @@ test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its
     assert.ok(wide.stdout.startsWith("\u4e00\u4e00"), "the kept bytes are decoded as UTF-8");
     const echo = await docker(["inspect", "$(touch x)", "a b;c"], 10_000);
     assert.deepEqual(echo, { code: 3, stdout: "inspect|$(touch x)|a b;c|", timeout: false }, "each argv element is passed as is, no shell");
+    // Codex PR387-r2 (medium): the daemon is fixed and root's CLI configuration (contexts) is never read.
+    process.env.DOCKER_CONTEXT = "remote";
+    try {
+      assert.deepEqual(await docker(["env"], 10_000), { code: 0, stdout: "unix:///var/run/docker.sock|/nonexistent/devos-sandbox-docker-config|unset", timeout: false });
+    } finally {
+      delete process.env.DOCKER_CONTEXT;
+    }
     const missing = await dockerCli(path.join(dir, "absent"))(["ps"], 1_000);
     assert.deepEqual(missing, { code: null, stdout: "", timeout: false });
   } finally {
@@ -109,7 +117,9 @@ test("AT8 (decision 5): the key copy is 0400 1000:1000 in a root-owned 0711 dire
   const owner = isRoot ? { uid: 1000, gid: 1000 } : { uid: process.getuid(), gid: process.getgid() };
   const keys = fileKeys(src, root, isRoot ? undefined : owner);
   try {
-    await keys.put(run(7));
+    // Codex PR387-r2 (medium): the modes are exact whatever the umask, even one that masks every bit.
+    const mask = process.umask(0o777);
+    try { await keys.put(run(7)); } finally { process.umask(mask); }
     const d = statSync(path.join(root, run(7)));
     assert.equal(d.mode & 0o777, 0o711, "directory mode 0711");
     assert.deepEqual([d.uid, d.gid], [process.getuid(), process.getgid()], "the directory stays the launcher's");
