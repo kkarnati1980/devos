@@ -220,7 +220,7 @@ function hasDuplicateKey(text: string): boolean {
 function readAnswer(line: Buffer, head: string): ReviewCallResult {
   let v: unknown;
   try {
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(line);
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(line);
     v = JSON.parse(text);
     if (hasDuplicateKey(text)) return { status: "error", reason: "bad_reply" };
   } catch { return { status: "error", reason: "bad_reply" }; }

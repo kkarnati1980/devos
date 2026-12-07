@@ -318,6 +318,7 @@ test("Codex PR394-r3 (design note \"The answer is the whole stream\"): only a st
     [(_l, s) => s.end(`\n${pass}`), "bad_reply"], // an empty first line
     [(_l, s) => s.write(pass), "timeout"], // a line the service never ends is not yet an answer
     [(_l, s) => s.end(), "closed"], // an empty stream
+    [(_l, s) => s.end(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(pass)])), "bad_reply"], // a BOM is not JSON (pre-review)
   ];
   for (const [answer, reason] of cases) {
     const svc = await fake(answer);
