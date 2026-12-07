@@ -181,6 +181,10 @@ test("AT8 (decision 5): the key copy is 0400 1000:1000 in a root-owned 0711 dire
     assert.deepEqual([f.uid, f.gid], [owner.uid, owner.gid]);
     assert.equal(readFileSync(path.join(root, run(7), "model-key"), "utf8"), "not-a-real-key\n");
     await assert.rejects(keys.put(run(7)), "a second copy for the same run is refused");
+    // Pre-review PR388 r3 (low): the refused second copy, and a copy from a missing source, leave the first copy whole.
+    assert.equal(readFileSync(path.join(root, run(7), "model-key"), "utf8"), "not-a-real-key\n", "the first copy survives a repeated put");
+    await assert.rejects(fileKeys(path.join(tmp, "absent"), root, isRoot ? undefined : owner).put(run(7)));
+    assert.equal(readFileSync(path.join(root, run(7), "model-key"), "utf8"), "not-a-real-key\n", "and a put whose source is missing");
     await keys.remove(run(7));
     assert.equal(existsSync(path.join(root, run(7))), false);
   } finally {

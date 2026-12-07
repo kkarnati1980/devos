@@ -7,7 +7,9 @@ import { dirname, join } from "node:path";
 import type { Server } from "node:net";
 import type { DockerResult, DockerRun, RunKeys } from "./launcher.js";
 import { SECRET_ENV_NAMES } from "./plan.js";
-import { UUID } from "./schema.js";
+import { UUID as UUID_SHARED } from "./schema.js";
+/** A private copy (the PR342-r2 convention): the check never uses a RegExp object another module holds. */
+const UUID = new RegExp(UUID_SHARED.source);
 
 const MAX_OUTPUT = 64 * 1024;
 /** The model key is one short line; a larger source is refused rather than read (Codex PR376-r2). */
@@ -96,6 +98,7 @@ export function fileKeys(source: string, root: string, owner: { uid: number; gid
       const { mkdir, chmod, open, rm } = await import("node:fs/promises");
       const { constants } = await import("node:fs");
       let key: Buffer | null = null;
+      let made = false;
       try {
         // Codex PR376-r2: the source must be a regular file of at most MAX_KEY bytes. It is opened without following a
         // link and without blocking (a FIFO or device opens at once), checked through its descriptor, and read bounded.
@@ -117,6 +120,7 @@ export function fileKeys(source: string, root: string, owner: { uid: number; gid
           await src.close();
         }
         await mkdir(runDir, { mode: 0o711 });
+        made = true;
         await chmod(runDir, 0o711); // the mode is exact whatever the umask
         const fh = await open(`${runDir}/model-key`, "wx", 0o400);
         try {
@@ -129,7 +133,9 @@ export function fileKeys(source: string, root: string, owner: { uid: number; gid
         }
       } catch (e) {
         // A copy that fails half-way removes what it wrote (pre-review c1); the launcher's cleanup removes it again.
-        await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
+        // Pre-review PR388 r3 (low): only a directory this call created is removed, so a repeated put or a bad source
+        // never deletes another copy's directory.
+        if (made) await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
         throw e;
       } finally {
         key?.fill(0);
