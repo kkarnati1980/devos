@@ -2,7 +2,7 @@
 // drivers behind c1-a's injected seams. `dockerCli` is the `DockerRun` that reaches the `docker` binary; `fileKeys` is the
 // `RunKeys` that writes and removes each run's model-key copy. `sandboxd-main.ts` wires both into the `Launcher`.
 import { spawn } from "node:child_process";
-import { chmodSync, chownSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, chownSync, lstatSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Server } from "node:net";
 import type { DockerResult, DockerRun, RunKeys } from "./launcher.js";
@@ -200,4 +200,59 @@ export function listenPrivate(server: Server, socketPath: string, mode = 0o660):
       failed(e);
     }
   });
+}
+
+/**
+ * DEVOS-290 c2-b (c1-b v4 pre-review, nit): a kill between `mkdtemp` and the rename in `listenPrivate` leaves a private
+ * `.sandboxd-bind-*` directory beside the socket. At start-up, before `listenPrivate`, every such entry that is a real
+ * directory (`lstat`, so a symlink is never followed) is removed; nothing else in the directory is touched. Returns the
+ * number of entries it could not remove (the directory itself unreadable counts as one; a missing one is nothing to sweep).
+ */
+export function sweepBindDirs(socketPath: string): number {
+  const dir = dirname(socketPath);
+  let names: string[];
+  // Pre-review of PR393-r2 (low): a missing directory (a first start) is nothing to sweep, as in `sweepKeyDirs`.
+  try { names = readdirSync(dir); } catch (e) { return (e as { code?: unknown }).code === "ENOENT" ? 0 : 1; }
+  let failed = 0;
+  for (const n of names) {
+    if (!n.startsWith(".sandboxd-bind-")) continue;
+    const p = join(dir, n);
+    try {
+      if (!lstatSync(p).isDirectory()) continue;
+      rmSync(p, { recursive: true, force: true });
+    } catch { failed += 1; }
+  }
+  return failed;
+}
+
+/**
+ * DEVOS-290 c2-b (pre-review, medium; design note "A restart leaves no orphan"): a launcher killed during a run leaves
+ * that run's key copy under the key root, and the new process holds no run to remove it. At start-up, before the socket
+ * listens, every entry of the key root whose name is a run id (a uuid) and that is a real directory (`lstat`, so a
+ * symlink is never followed) is removed with its contents; nothing else is touched. Returns the number of entries it
+ * could not remove (an unreadable key root counts as one; a missing one is nothing to sweep).
+ */
+export function sweepKeyDirs(keyRoot: string): number {
+  let names: string[];
+  try { names = readdirSync(keyRoot); } catch (e) { return (e as { code?: unknown }).code === "ENOENT" ? 0 : 1; }
+  let failed = 0;
+  for (const n of names) {
+    if (!UUID.test(n)) continue;
+    const p = join(keyRoot, n);
+    try {
+      if (!lstatSync(p).isDirectory()) continue;
+      rmSync(p, { recursive: true, force: true });
+    } catch { failed += 1; }
+  }
+  return failed;
+}
+
+/**
+ * DEVOS-290 c2-b, design note "Logging never stops cleanup" (Codex PR393-r3, medium): a log stream that fails (a closed
+ * stdout pipe answers EPIPE as an `error` event, which Node turns into an uncaught exception) must never end the process
+ * before every cleanup step has run. Each stream gets an `error` listener that drops the error, so a failed sink only
+ * loses log lines; the start is still judged by the cleanup results, never by whether its lines could be written.
+ */
+export function guardStdio(streams: readonly NodeJS.WritableStream[] = [process.stdout, process.stderr]): void {
+  for (const s of streams) s.on("error", () => { /* a failed log sink loses lines, never the cleanup */ });
 }

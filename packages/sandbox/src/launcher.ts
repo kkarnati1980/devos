@@ -16,7 +16,7 @@ export interface DockerResult { code: number | null; stdout: string; timeout: bo
 export type DockerRun = (argv: string[], timeoutMs: number, env?: Readonly<Record<string, string>>) => Promise<DockerResult>;
 /** The per-run key copy (decision 5): written before the proxy is created, removed after cleanup. */
 export interface RunKeys { put(runId: string): Promise<void>; remove(runId: string): Promise<void> }
-export interface LauncherLog { runId: string; event: string; reason?: string }
+export interface LauncherLog { runId: string; event: string; reason?: string; /** The restart sweep names the object that blocks a start. */ object?: string }
 /** The run's clock: a monotonic `now` and the wall timer. Injectable so the deadline and the timer are tested directly. */
 export interface LauncherClock {
   now(): number;
@@ -52,6 +52,10 @@ export interface LauncherOptions {
   sweepDocker?: DockerRun;
   /** Each kind's share of a sweep on the launcher's clock (default 3 minutes, so a sweep ends inside the 10-minute interval). */
   sweepBudgetMs?: number;
+  /** A socket request must arrive whole within this many ms of the connection (default 10 s; design note "A request has a whole-time limit"). */
+  requestTotalMs?: number;
+  /** Open socket connections at most (default 16); the server drops a connection beyond it at once. */
+  maxConnections?: number;
 }
 /**
  * Design note "A result is proved, not presumed" (Codex PR383-r2): a cleanup call confirms anything only with a result of
@@ -88,6 +92,10 @@ const CALL_MS = 30_000;
 const RM_MS = 60_000;
 const REQUEST_IDLE_MS = 5_000;
 const MAX_REQUEST = 4096;
+// DEVOS-290 c2-b (c1 pre-review, low): a request must arrive whole within 10 s of the connection, however it is dripped,
+// and at most 16 connections are open at once (2 starts and their cancels, plus status and list, fit well inside).
+const REQUEST_TOTAL_MS = 10_000;
+const MAX_CONNECTIONS = 16;
 /** Node's largest timer delay; a longer one fires at once. */
 const MAX_TIMER_MS = 2_147_483_647;
 /** The launcher's own backstop on a driver call runs this long past the limit it gives the driver. */
@@ -132,6 +140,63 @@ function listingIds(out: string): { ids: string[]; cut: boolean } | null {
   const lines = out.split("\n");
   const cut = lines.pop() !== "";
   return lines.every((x) => HEX64.test(x)) ? { ids: lines, cut } : null;
+}
+
+/** One object's inspection, proved: its own full id, a uuid run label and a parseable creation time; else null. */
+function inspected(line: string | null, id: string): { runId: string; created: number } | null {
+  const m = line === null ? null : /^([0-9a-f]{64}) (\S+) "([^"]+)"$/.exec(line.trim());
+  const created = m ? Date.parse(m[3] as string) : Number.NaN;
+  if (!m || m[1] !== id || !UUID.test(m[2] as string) || !Number.isFinite(created)) return null;
+  return { runId: m[2] as string, created };
+}
+
+/** What the restart sweep needs: the two Docker drivers and the log. Nothing from the catalogue (Codex PR391-r4). */
+export interface RestartSweepDeps {
+  docker: DockerRun;
+  /** The listing driver (a larger output cap, `SWEEP_LISTING_OUTPUT`). */
+  sweepDocker: DockerRun;
+  log: (e: LauncherLog) => void;
+  callMs?: number;
+  rmMs?: number;
+}
+
+/**
+ * Decision 8's "launcher restart" (design note "Restart cleanup needs nothing and reaches everything", Codex PR391-r4):
+ * the sweep the entry point runs before anything else, before the catalogue is read. The new process holds no run and the
+ * unit runs one instance, so every labelled container and network is an orphan of the previous process and is removed
+ * whatever its age. It needs no catalogue (a missing or broken catalogue can never keep an orphan running) and it has no
+ * time share: every listed object is inspected and removed, each call bounded by its own limit, so a failing object
+ * never stops the ones after it, on this start or any later one. Every other rule of the sweep holds: listed by label
+ * only, each object removed by its full id only after its own inspection proved it. Any failure is counted; the entry
+ * point then does not serve.
+ */
+export async function restartSweep(deps: RestartSweepDeps): Promise<{ removed: string[]; failed: number }> {
+  const limit = (v: unknown, d: number): number => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 && v <= MAX_TIMER_MS - CALL_MARGIN_MS ? v : d);
+  const callMs = limit(deps.callMs, CALL_MS);
+  const rmMs = limit(deps.rmMs, RM_MS);
+  const out = { removed: [] as string[], failed: 0 };
+  const fail = (reason: string, id = "-"): void => {
+    out.failed += 1;
+    try { deps.log({ runId: "-", event: "sweep-failed", reason, object: id }); } catch { /* best effort */ }
+  };
+  const ask = (argv: readonly string[], ms: number, driver: DockerRun): Promise<string | null> => new Promise((resolve) => {
+    const h = setTimeout(() => resolve(null), ms + CALL_MARGIN_MS);
+    Promise.resolve().then(() => driver([...argv], ms)).then((r) => { clearTimeout(h); resolve(proved(r)?.stdout ?? null); }, () => { clearTimeout(h); resolve(null); });
+  });
+  for (const k of SWEEP_KINDS) {
+    const listed = await ask(k.list, callMs, deps.sweepDocker);
+    const got = listed === null ? null : listingIds(listed);
+    if (got === null) { fail(`${k.kind}-list`); continue; }
+    if (got.cut) fail(`${k.kind}-list-cut`);
+    for (const id of [...new Set(got.ids)].sort()) {
+      const ok = inspected(await ask([...k.inspect, id], callMs, deps.docker), id);
+      if (!ok) { fail(`${k.kind}-inspect`, id); continue; }
+      if ((await ask([...k.rm, id], rmMs, deps.docker)) === null) { fail(`${k.kind}-rm`, id); continue; }
+      out.removed.push(id);
+      try { deps.log({ runId: ok.runId, event: "swept", reason: k.kind }); } catch { /* best effort */ }
+    }
+  }
+  return out;
 }
 
 /**
@@ -521,7 +586,13 @@ export class Launcher {
   get callMs(): number { return this.#callMs; }
   /** The socket's idle limit in use (read by the tests). */
   get requestIdleMs(): number { return this.#idleMs; }
+  /** The socket's whole-request limit in use (read by the tests). */
+  get requestTotalMs(): number { return this.#totalMs; }
   readonly #idleMs: number;
+  readonly #totalMs: number;
+  readonly #maxConns: number;
+  /** Runs with a cancel waiting for their cleanup (design note "A slow answer holds few places"). */
+  readonly #cancelling = new Set<string>();
   readonly #cat: Catalogue;
   #held = 0;
   readonly #ended: string[] = [];
@@ -545,6 +616,11 @@ export class Launcher {
     // A non-finite or non-positive idle limit would leave a silent client holding its socket (c1-a-iii).
     const idle = wholeMs(o.requestIdleMs, REQUEST_IDLE_MS);
     this.#idleMs = Number.isFinite(idle) && idle > 0 && idle <= MAX_TIMER_MS ? idle : REQUEST_IDLE_MS;
+    // Like the idle limit: only a whole, positive limit up to the default is taken, so an override can only tighten it.
+    const total = wholeMs(o.requestTotalMs, REQUEST_TOTAL_MS);
+    this.#totalMs = Number.isFinite(total) && total > 0 && total <= REQUEST_TOTAL_MS ? total : REQUEST_TOTAL_MS;
+    const mc = o.maxConnections ?? MAX_CONNECTIONS;
+    this.#maxConns = Number.isInteger(mc) && mc >= 1 && mc <= MAX_CONNECTIONS ? mc : MAX_CONNECTIONS;
     // Pre-review PR383-r2 (low): a non-finite or non-positive override would lose the label check's one budget.
     const rm = wholeMs(o.rmTimeoutMs, RM_MS);
     // Codex PR386-r1 (low): past Node's timer limit, less the backstop margin, the bound would fire at once. The limits are
@@ -665,11 +741,9 @@ export class Launcher {
       for (const id of order) {
         if (until - this.clock.now() < idNeeds) { fail(`${k.kind}-budget`); break; }
         this.#sweepAfter.set(k.kind, id);
-        const line = await ask([...k.inspect, id], this.#callMs);
-        const m = line === null ? null : /^([0-9a-f]{64}) (\S+) "([^"]+)"$/.exec(line.trim());
-        const created = m ? Date.parse(m[3] as string) : Number.NaN;
-        if (!m || m[1] !== id || !UUID.test(m[2] as string) || !Number.isFinite(created)) { fail(`${k.kind}-inspect`); continue; }
-        const runId = m[2] as string;
+        const ok = inspected(await ask([...k.inspect, id], this.#callMs), id);
+        if (!ok) { fail(`${k.kind}-inspect`); continue; }
+        const { runId, created } = ok;
         if (this.#wallNow() - created <= ageMs || live(runId)) continue;
         if ((await ask([...k.rm, id], this.rmMs)) === null) { fail(`${k.kind}-rm`); continue; }
         out.removed.push(id);
@@ -700,7 +774,14 @@ export class Launcher {
     }
     if (req.op === "cancel") {
       const r = this.runs.get(req.runId);
-      if (r && r.state !== "ended") await r.end("cancel");
+      if (r && r.state !== "ended") {
+        // Design note "A slow answer holds few places" (Codex PR391-r1, medium): at most one cancel per run waits for its
+        // cleanup; another cancel of that run answers `cancel_pending` at once. Starts beyond the cap answer `busy` at
+        // once, so at most 2 × caps.concurrent connections (4) ever wait on a slow answer, well inside the 16-place cap.
+        if (this.#cancelling.has(req.runId)) return { ok: false, error: "cancel_pending", runId: req.runId };
+        this.#cancelling.add(req.runId);
+        try { await r.end("cancel"); } finally { this.#cancelling.delete(req.runId); }
+      }
       // Codex PR376-r1: success only once the run's end is confirmed.
       if (r && r.state === "cleanup-failed") return { ok: false, error: "cleanup-failed", runId: req.runId };
       return { ok: true, runId: req.runId };
@@ -716,9 +797,17 @@ export class Launcher {
   /** One JSON request per connection, newline-terminated, at most 4 KiB with its newline, idle-timed; one answer, then close. */
   server(): net.Server {
     // Codex PR376-r1: half-open allowed, so a client that sends its request and then ends its side still gets the answer.
-    return net.createServer({ allowHalfOpen: true }, (sock) => {
+    const srv = net.createServer({ allowHalfOpen: true }, (sock) => {
       let buf = Buffer.alloc(0);
       let done = false;
+      // Design note "A request has a whole-time limit" (c1 pre-review, low): the idle timer restarts on every byte, so a
+      // client could drip a request for ever; a whole request must also arrive within the total limit of the connection.
+      // Codex PR393-r1 (medium): the deadline is also checked when the request completes, because Node can run a data
+      // callback before an overdue timer; a request whose newline arrives at or after the deadline is never dispatched.
+      const deadline = performance.now() + this.#totalMs;
+      const whole = setTimeout(() => { if (!done) sock.destroy(); }, this.#totalMs);
+      whole.unref();
+      sock.on("close", () => clearTimeout(whole));
       let answered = false;
       let cutting = false;
       // Bytes after the answer end the connection, but never before the answer has left (pre-review PR386-r2, low):
@@ -757,6 +846,7 @@ export class Launcher {
           return;
         }
         done = true;
+        if (performance.now() >= deadline) { sock.destroy(); return; }
         // Codex PR386-r2: the cap counts the whole request on the wire, the newline included (`nl` is the count before it).
         if (nl + 1 > MAX_REQUEST) return reply({ ok: false, error: "bad_request" });
         let v: unknown;
@@ -768,5 +858,8 @@ export class Launcher {
         void this.handle(v).then(reply, () => reply({ ok: false, error: "internal" }));
       });
     });
+    // c1 pre-review (low): open connections are capped; Node closes a connection beyond the cap as it is accepted.
+    srv.maxConnections = this.#maxConns;
+    return srv;
   }
 }

@@ -251,3 +251,103 @@ test("AT8 (decision 5, Codex PR376-r2): the key source must be a regular file of
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("c2-b (c1-b v4 pre-review, nit): sweepBindDirs removes only leftover .sandboxd-bind-* directories, never through a symlink", async (t) => {
+  const { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, readdirSync, existsSync, rmSync: rm } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { sweepBindDirs } = await import("../../packages/sandbox/dist/index.js");
+  const dir = mkdtempSync(join(tmpdir(), "sbd-binds-"));
+  const outside = mkdtempSync(join(tmpdir(), "sbd-outside-"));
+  t.after(() => { rm(dir, { recursive: true, force: true }); rm(outside, { recursive: true, force: true }); });
+  mkdirSync(join(dir, ".sandboxd-bind-a1"));
+  writeFileSync(join(dir, ".sandboxd-bind-a1", "sock"), "");
+  mkdirSync(join(dir, ".sandboxd-bind-b2"));
+  writeFileSync(join(dir, ".sandboxd-bind-file"), "keep");
+  writeFileSync(join(outside, "precious"), "keep");
+  symlinkSync(outside, join(dir, ".sandboxd-bind-link"));
+  mkdirSync(join(dir, "keys"));
+  writeFileSync(join(dir, "sandbox.sock"), "");
+  assert.equal(sweepBindDirs(join(dir, "sandbox.sock")), 0);
+  assert.deepEqual(readdirSync(dir).sort(), [".sandboxd-bind-file", ".sandboxd-bind-link", "keys", "sandbox.sock"]);
+  assert.ok(existsSync(join(outside, "precious")), "a symlink is never followed");
+  // A missing directory (a first start) is nothing to sweep; an unreadable one counts as one failure and throws nothing.
+  assert.equal(sweepBindDirs(join(dir, "missing", "sandbox.sock")), 0);
+  writeFileSync(join(dir, "not-a-dir"), "");
+  assert.equal(sweepBindDirs(join(dir, "not-a-dir", "sandbox.sock")), 1);
+});
+
+test("c2-b (Codex PR391-r2, PR391-r4, design note \"Restart cleanup needs nothing and reaches everything\"): the entry point sweeps Docker, then keys, then bind directories, before the catalogue is read, and serves only after a complete sweep", () => {
+  const src = readFileSync(new URL("../../packages/sandbox/src/sandboxd-main.ts", import.meta.url), "utf8");
+  const startup = src.indexOf("await restartSweep(");
+  const keys = src.indexOf("sweepKeyDirs(KEY_RUN_ROOT)");
+  const binds = src.indexOf("sweepBindDirs(SOCKET)");
+  const catalogue = src.indexOf("readFileSync(CATALOGUE");
+  const listen = src.search(/^listenPrivate\(server, SOCKET\)/m);
+  assert.ok(startup > 0 && keys > startup && binds > keys && catalogue > binds && listen > catalogue, "Docker sweep, then keys, then binds, then the catalogue, then listen");
+  assert.ok(!src.includes("startupSweep"), "the restart sweep never goes through the catalogue-built launcher");
+  // Every cleanup step runs before any failure is judged (Codex PR393-r2, medium): the key and bind sweeps run whatever the
+  // Docker sweep returned, and only then does an incomplete restart sweep (a throw, or any failed item) or a key
+  // directory left fail the start closed. A failed start exits after its lines have flushed (Codex PR393-r1, low), or
+  // after at most 5 s if a stream never drains (Codex PR393-r2, low).
+  assert.match(src, /^const swept = await restartSweep\(\{ docker: dockerCli\(\), sweepDocker: dockerCli\("docker", SWEEP_LISTING_OUTPUT\), log: \(e\) => \{ held\.push\(e\); \} \}\)\.catch\(\(\) => null\);$/m);
+  // The sweep's lines are held and written only after the key and bind sweeps (no blocked write keeps a key on disk).
+  assert.ok(src.indexOf("for (const e of held) log(e);") > binds, "held sweep lines are written after the key and bind sweeps");
+  assert.match(src, /^const keysFailed = sweepKeyDirs\(KEY_RUN_ROOT\);$/m);
+  assert.match(src, /^const bindFailed = sweepBindDirs\(SOCKET\);$/m);
+  const judged = src.indexOf('if (swept === null || swept.failed > 0) {\n  await failStart("sweep");\n}\nif (keysFailed > 0) {\n  await failStart("keys");\n}');
+  assert.ok(judged > binds && judged < catalogue, "the start is judged only after every cleanup step ran, and before the catalogue");
+  assert.equal(src.indexOf("await failStart("), judged + "if (swept === null || swept.failed > 0) {\n  ".length, "no failure stops the start before every cleanup step ran");
+  assert.match(src, /process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason \}\)\}\\n`, \(\) => \{\n      try \{ process\.stdout\.write\("", \(\) => process\.exit\(1\)\); \} catch \{ process\.exit\(1\); \}/);
+  // Codex PR393-r3 (medium), design note "Logging never stops cleanup": the log streams are guarded before the first
+  // cleanup step, every write is best effort, and no raw write is left outside the guarded helpers and failStart.
+  const guard = src.search(/^guardStdio\(\);$/m);
+  assert.ok(guard > 0 && guard < startup, "the log streams are guarded before the restart sweep");
+  assert.equal((src.match(/process\.(stdout|stderr)\.write\(/g) ?? []).length, 4, "only line, log and failStart's two writes");
+  assert.match(src, /^const line = \(e: Record<string, unknown>\): void => \{ try \{ process\.stderr\.write/m);
+  assert.match(src, /^const log = \(e: LauncherLog\): void => \{ try \{ process\.stdout\.write/m);
+  assert.match(src, /^const FLUSH_WAIT_MS = 5_000;$/m);
+  assert.match(src, /^const failStart = \(reason: string\): Promise<never> => \{\n  setTimeout\(\(\) => process\.exit\(1\), FLUSH_WAIT_MS\);\n/m);
+  assert.equal((src.match(/process\.exit\(1\)/g) ?? []).length, 4, "the only exits are the flushed one, its bounded fallback and the two for a write that throws");
+  assert.equal((src.match(/process\.exit\(/g) ?? []).length, 4);
+});
+
+test("c2-b (pre-review c2-b-i, medium): sweepKeyDirs removes every run's leftover key directory, and only those, never through a symlink", async (t) => {
+  const { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, readdirSync, existsSync, rmSync: rm } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { sweepKeyDirs } = await import("../../packages/sandbox/dist/index.js");
+  const root = mkdtempSync(join(tmpdir(), "sbd-keys-"));
+  const outside = mkdtempSync(join(tmpdir(), "sbd-keyout-"));
+  t.after(() => { rm(root, { recursive: true, force: true }); rm(outside, { recursive: true, force: true }); });
+  const r1 = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f1";
+  const r2 = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f2";
+  const r3 = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f3";
+  mkdirSync(join(root, r1)); writeFileSync(join(root, r1, "model-key"), "k");
+  mkdirSync(join(root, r2));
+  writeFileSync(join(outside, "model-key"), "keep");
+  symlinkSync(outside, join(root, r3));
+  mkdirSync(join(root, "not-a-run"));
+  assert.equal(sweepKeyDirs(root), 0);
+  assert.deepEqual(readdirSync(root).sort(), [r3, "not-a-run"].sort());
+  assert.ok(existsSync(join(outside, "model-key")), "a symlink is never followed");
+  assert.equal(sweepKeyDirs(join(root, "missing")), 0, "a missing key root is nothing to sweep");
+});
+
+test("c2-b (Codex PR393-r3, medium, design note \"Logging never stops cleanup\"): a closed stdout pipe never ends a guarded process", { timeout: 20_000 }, async () => {
+  const { spawn } = await import("node:child_process");
+  const dist = new URL("../../packages/sandbox/dist/index.js", import.meta.url).href;
+  // The child writes to stdout after the parent has closed its end, then keeps working; only the guard lets it reach its
+  // own exit code. Unguarded, the EPIPE error event is uncaught and ends it with code 1 first.
+  const child = (guarded) => new Promise((resolve) => {
+    const src = `const { guardStdio } = await import(${JSON.stringify(dist)});
+${guarded ? "guardStdio();" : ""}
+const t = setInterval(() => { process.stdout.write("x".repeat(65536) + "\\n"); }, 5);
+setTimeout(() => { clearInterval(t); process.exit(7); }, 400);`;
+    const p = spawn(process.execPath, ["--input-type=module", "-e", src], { stdio: ["ignore", "pipe", "ignore"] });
+    p.stdout.destroy();
+    p.on("exit", (code) => resolve(code));
+  });
+  assert.equal(await child(true), 7, "a guarded process keeps working after its log sink closed");
+  assert.notEqual(await child(false), 7, "the case proves the failure it guards against");
+});
