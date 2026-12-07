@@ -417,7 +417,14 @@ test("Codex PR397-r1, design note \"JSON text is bounded before it is parsed\": 
     `{"ok":true,"verdict":{"verdict":"PASS","sha":"${HEAD}","summary":"ok","findings":[{"a":{}}]}}`,
   ]) {
     const svc = await fake((_l, sock) => sock.end(`${body}\n`));
-    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000 }), { status: "error", reason: "bad_reply" }); } finally { await svc.close(); }
+    const realParse = JSON.parse;
+    let parses = 0;
+    try {
+      // The fake service parses nothing; every JSON.parse counted here is the client's.
+      JSON.parse = (...a) => { parses++; return realParse(...a); };
+      assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000 }), { status: "error", reason: "bad_reply" });
+      assert.equal(parses, 0, "the answer is refused before it is parsed");
+    } finally { JSON.parse = realParse; await svc.close(); }
   }
   // Brackets inside strings are text, not nesting: a summary of brackets is still a verdict.
   const v = { ...PASS, summary: "[[[[[{{{{{ \\\" ]]" };

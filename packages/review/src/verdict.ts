@@ -41,7 +41,7 @@ export function parseVerdict(raw: unknown, head: string): Verdict {
   // so `1e-400` (read as 0) or `1.00000000000000001` (read as 1) is never a line, and a name given twice is refused.
   const data = typeof raw === "string" ? (() => {
     // A verdict is at most 3 levels deep: verdict, findings, finding (design note "JSON text is bounded before it is parsed").
-    try { return readJsonText(raw, 3); } catch { return bad("verdict is not JSON within the schema's depth, or names a member twice, or holds a number that is not a plain non-negative integer"); }
+    try { return readJsonText(raw, 3, 102); } catch { return bad("verdict is not JSON within the schema's depth, or names a member twice, or holds a number that is not a plain non-negative integer"); }
   })() : raw;
   // Design note "parseVerdict validates its own copy" (Codex PR396-r3): the input, text or object, is first copied by the
   // strict reader (each own data property read once; a Proxy, an accessor, a non-plain object or an extra key is refused).

@@ -363,4 +363,19 @@ test("AT1, Codex PR397-r1: verdict text nested deeper than the schema is bad_ver
   assert.equal(code(() => parseVerdict(`{"verdict":"PASS","sha":"${H}","summary":"x","findings":[{"a":[]}]}`, H)), "bad_verdict");
   assert.equal(code(() => parseVerdict(`{"verdict":"PASS","sha":"${H}","summary":"unterminated`, H)), "bad_verdict");
   assert.deepEqual(parseVerdict(JSON.stringify(CLEAN), H), CLEAN);
+  // Pre-review: refused text is never parsed. JSON.parse is counted while each bad text is read.
+  const realParse = JSON.parse;
+  let parses = 0;
+  JSON.parse = (...a) => { parses++; return realParse(...a); };
+  try {
+    for (const t of [
+      `{"verdict":"PASS","sha":"${H}","summary":${"[".repeat(1000)}${"]".repeat(1000)},"findings":[]}`,
+      `{"verdict":"PASS","sha":"${H}","summary":"x","findings":[${Array(101).fill("{}").join(",")}]}`,
+      "]".repeat(10) + "[".repeat(3),
+    ]) assert.equal(code(() => parseVerdict(t, H)), "bad_verdict");
+    assert.equal(parses, 0, "too-deep, too-wide or unbalanced verdict text is refused before JSON.parse");
+  } finally { JSON.parse = realParse; }
+  // 100 findings (the schema's widest verdict) are still accepted.
+  const wide = { ...CLEAN, findings: Array(100).fill(CLEAN.findings[0]) };
+  assert.deepEqual(parseVerdict(JSON.stringify(wide), H), wide);
 });

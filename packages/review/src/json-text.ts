@@ -55,11 +55,14 @@ export function badWireShape(text: string): boolean {
  * value. Before `JSON.parse` runs, one linear scan that is safe on any input (an unterminated string ends it) measures the
  * nesting of objects and arrays outside strings; text nested deeper than `maxDepth` (the schema's own depth: 4 for the
  * socket answer, 3 for a verdict) is refused without being parsed, so no reply under the byte cap can build a deep tree or
- * one duplicate-name set per level. Only then is the text parsed, and `badWireShape` checks it before the value is
+ * one duplicate-name set per level. It also counts every object and array (the schema allows at most 103 in an answer: the
+ * answer, the verdict, `findings` and 100 findings; 102 in a verdict) and refuses more, and refuses text that closes more
+ * than it opens. Only then is the text parsed, and `badWireShape` checks it before the value is
  * returned. Any failure throws.
  */
-export function readJsonText(text: string, maxDepth: number): unknown {
+export function readJsonText(text: string, maxDepth: number, maxContainers: number): unknown {
   let depth = 0;
+  let containers = 0;
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i);
     if (c === 0x22) {
@@ -68,7 +71,10 @@ export function readJsonText(text: string, maxDepth: number): unknown {
       if (i >= text.length) throw new SyntaxError("unterminated string");
     } else if (c === 0x7b || c === 0x5b) {
       if (++depth > maxDepth) throw new SyntaxError("JSON nested too deep");
-    } else if (c === 0x7d || c === 0x5d) depth--;
+      if (++containers > maxContainers) throw new SyntaxError("JSON holds more objects and arrays than its schema");
+    } else if (c === 0x7d || c === 0x5d) {
+      if (--depth < 0) throw new SyntaxError("JSON closes more than it opens");
+    }
   }
   const v: unknown = JSON.parse(text);
   if (badWireShape(text)) throw new SyntaxError("JSON names a member twice or holds a number that is not a plain non-negative integer");

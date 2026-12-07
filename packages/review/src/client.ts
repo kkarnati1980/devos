@@ -143,7 +143,7 @@ function readAnswer(line: Buffer, head: string): ReviewCallResult {
   try {
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(line);
     // The answer schema is at most 4 levels deep: answer, verdict, findings, finding.
-    v = readJsonText(text, 4);
+    v = readJsonText(text, 4, 103);
   } catch { return { status: "error", reason: "bad_reply" }; }
   if (typeof v !== "object" || v === null || Array.isArray(v)) return { status: "error", reason: "bad_reply" };
   const a = v as Record<string, unknown>;
