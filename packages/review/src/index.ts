@@ -5,3 +5,4 @@ export * from "./challenge.js";
 export * from "./prompt.js";
 export * from "./rounds.js";
 export * from "./client.js";
+export * from "./tiebreak.js";
