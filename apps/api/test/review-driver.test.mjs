@@ -74,7 +74,7 @@ test("AT10: an upheld finding the Builder still disputes raises one decision car
   assert.equal(queued.length, 0);
 });
 
-test("a head not yet reviewed is one review run with the next 1-based round; fix, wait-ci, merge-ready and split call nothing", async () => {
+test("a head not yet reviewed is one review run with the 0-based round rounds.length; fix, wait-ci, merge-ready and split call nothing", async () => {
   const fresh = harness({ head: C, ci: null, rounds: [cr(A, { id: "F1", response: "accepted" })] });
   const out = await advance(fresh.deps, PR);
   assert.equal(out.step, "review");
@@ -101,7 +101,7 @@ test("a malformed history or PR is refused before anything is enqueued or raised
   assert.equal(x.queued.length, 0);
 });
 
-test("card targets are *-free, at most 200 characters, and distinct for distinct findings; job keys differ by round", () => {
+test("card targets are *-free, at most 200 characters, and distinct for distinct findings; job keys ignore the round count", () => {
   const long = "x".repeat(300);
   for (const f of ["F1", "a*b", "a b", long, `${long}y`]) {
     const t = disputeTarget(PR, A, f);
@@ -111,7 +111,10 @@ test("card targets are *-free, at most 200 characters, and distinct for distinct
   assert.notEqual(disputeTarget(PR, A, "F2"), disputeTarget(PR, B, "F2"));
   assert.notEqual(disputeTarget(PR, A, long), disputeTarget(PR, A, `${long}y`));
   const r = { projectId: "11111111-1111-4111-8111-111111111111", prNumber: 7, head: A, kind: "review", round: 1 };
-  assert.notEqual(jobKeyOf(r), jobKeyOf({ ...r, round: 2 }));
+  assert.equal(jobKeyOf(r), jobKeyOf({ ...r, round: 2 }));
+  assert.notEqual(jobKeyOf(r), jobKeyOf({ ...r, head: B }));
+  assert.notEqual(jobKeyOf(r), jobKeyOf({ ...r, reReviewOf: 1 }));
+  assert.notEqual(jobKeyOf(r), jobKeyOf({ ...r, kind: "tie-break", tieBreak: { round: 0, findings: ["F1"] } }));
   assert.ok(!jobKeyOf(r).includes(":"));
 });
 
@@ -146,6 +149,9 @@ test("a re-review after an all-dismissed tie-break carries the settled findings"
   const out = await advance(x.deps, PR);
   assert.equal(out.step, "review");
   assert.deepEqual(x.queued[0].req.settled, ["F2", "F3"]);
+  assert.equal(x.queued[0].req.reReviewOf, 1);
+  // The re-review is its own decision: the first review of B has a run already, the re-review still gets one.
+  assert.notEqual(x.queued[0].key, jobKeyOf({ projectId: PR.projectId, prNumber: 7, head: B, kind: "review", round: 2 }));
   assert.equal(x.queued[0].req.round, 2);
 });
 
@@ -160,4 +166,30 @@ test("a refused card never stops the cards after it, and is reported", async () 
   x.deps.cards.raiseCard = async (c) => { if (c.target.endsWith("F2")) throw Object.assign(new Error("no"), { code: "card-contains-secret" }); return raise(c); };
   assert.deepEqual(await advance(x.deps, PR), { step: "kk-card", raised: ["F3"], existing: [], failed: [{ finding: "F2", code: "card-contains-secret" }] });
   assert.equal(x.store.cards.size, 1);
+});
+
+test("keys never move with other rounds: a push during a queued review or a failed tie-break pays for nothing twice", async () => {
+  // Head B's review is queued; the Builder pushes C, whose review is enqueued; B's run then ends (an error round on B).
+  const before = { head: C, ci: null, rounds: [cr(A, { id: "F1", response: "accepted" })] };
+  const x = harness(before);
+  const first = await advance(x.deps, PR);
+  assert.equal(first.enqueued, true);
+  x.deps.history = async () => structuredClone({ ...before, rounds: [...before.rounds, { sha: B, verdict: "error", findings: [] }] });
+  assert.deepEqual(await advance(x.deps, PR), { step: "review", enqueued: false, jobKey: first.jobKey });
+  assert.equal(x.queued.length, 1);
+  // A tie-break on B's round, queued or failed; the Builder pushes C: the same decision, the same key, no second Opus call.
+  const tb = { head: B, ci: null, rounds: [cr(A, { id: "F1", response: "disputed" }), cr(B, { id: "F2", response: "disputed" })] };
+  const y = harness(tb);
+  const t1 = await advance(y.deps, PR);
+  assert.equal(t1.step, "tie-break");
+  assert.equal(y.queued[0].req.head, B);
+  y.deps.history = async () => structuredClone({ ...tb, head: C });
+  assert.deepEqual(await advance(y.deps, PR), { step: "tie-break", enqueued: false, jobKey: t1.jobKey });
+  assert.equal(y.queued.length, 1);
+});
+
+test("an upper-case project id is refused like M2.3 refuses it, before anything is enqueued", async () => {
+  const x = harness({ head: A, ci: null, rounds: [] });
+  await assert.rejects(() => advance(x.deps, { projectId: PR.projectId.toUpperCase().replace(/1/g, "A"), prNumber: 7 }), /review-driver-bad_pr/);
+  assert.equal(x.queued.length, 0);
 });

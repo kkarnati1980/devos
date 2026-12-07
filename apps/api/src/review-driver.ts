@@ -18,6 +18,8 @@ export interface ReviewRunRequest {
   tieBreak?: { round: number; findings: string[] };
   /** review after an all-dismissed tie-break only: the findings Opus dismissed, passed to the reviewer as settled. */
   settled?: string[];
+  /** review after an all-dismissed tie-break only: the round that tie-break ruled on (the re-review's one discriminator). */
+  reReviewOf?: number;
 }
 
 export interface DriverDeps {
@@ -61,17 +63,20 @@ export function disputeTarget(pr: PrRef, roundSha: string, finding: string): str
 }
 
 /**
- * The job key of one decision, colon-free (BullMQ ids, M1.5): a review is keyed on (project, PR, head, round); a
- * tie-break on (project, PR, head, the round it rules on), never on `rounds.length`, so an `error` round added after a
- * failed tie-break does not make a new key for the same decision.
+ * The job key of one decision, colon-free (BullMQ ids, M1.5). Nothing in a key moves when other rounds are added
+ * (`rounds.length` is never part of it), so a push, a verdict or an `error` round elsewhere never makes a new key:
+ * - a review: (project, PR, head), plus the ruled round for the one re-review after an all-dismissed tie-break;
+ * - a tie-break: (project, PR, the ruled round's head and index), whatever the PR's head is now.
  */
 export function jobKeyOf(req: ReviewRunRequest): string {
-  const which = req.kind === "tie-break" ? ["tie-break", req.tieBreak?.round ?? -1] : ["review", req.round];
-  return createHash("sha256").update(JSON.stringify([req.projectId, req.prNumber, req.head, ...which]), "utf8").digest("hex");
+  const which = req.kind === "tie-break"
+    ? ["tie-break", req.head, req.tieBreak?.round ?? -1]
+    : ["review", req.head, req.reReviewOf ?? null];
+  return createHash("sha256").update(JSON.stringify([req.projectId, req.prNumber, ...which]), "utf8").digest("hex");
 }
 
 /** M1.1 project ids are UUIDs; M2.3 refuses a card for any other id, so a bad PR fails before anything is enqueued. */
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function checkPr(pr: unknown): PrRef {
   const p = pr as Partial<PrRef> | null;
@@ -101,10 +106,12 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
     if (step === "review") {
       // After an all-dismissed tie-break on this head, the re-review is told what Opus settled (design note above).
       const settled = tieBreakOutcome(h)?.settled ?? [];
-      if (settled.length > 0) req.settled = settled;
+      if (settled.length > 0) { req.settled = settled; req.reReviewOf = (h.tieBreak as NonNullable<ReviewHistory["tieBreak"]>).round; }
     }
     if (step === "tie-break") {
       const i = tieBreakRound(h);
+      // Opus rules on that round's diff, so the run names that round's head, not a head pushed since.
+      req.head = (h.rounds[i] as Round).sha;
       req.tieBreak = { round: i, findings: (h.rounds[i] as Round).findings.filter((f) => f.response === "disputed").map((f) => f.id) };
     }
     const jobKey = jobKeyOf(req);
