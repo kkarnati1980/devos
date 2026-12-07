@@ -8,6 +8,7 @@ import { SHA, parseVerdict, type Verdict } from "./verdict.js";
 
 /** Decision 8: the review call's timeout, as the bootstrap runner (900 s). */
 export const REVIEW_TIMEOUT_MS = 900_000;
+const MAX_TIMER_MS = 2 ** 31 - 1;
 /** The longest answer read from the service, newline included; a longer answer is `error: too_large`. */
 export const MAX_REPLY_BYTES = 1_048_576;
 /** A project slug as M2.4 creates it. */
@@ -51,8 +52,12 @@ export function parseReviewRequest(raw: unknown): ReviewRequest {
  */
 export function requestReview(socketPath: string, raw: unknown, opts: { timeoutMs?: number; maxReplyBytes?: number } = {}): Promise<ReviewCallResult> {
   const req = parseReviewRequest(raw);
+  if (typeof socketPath !== "string" || socketPath.length === 0) throw new ReviewError("bad_input", "socketPath must be a non-empty string");
   const timeoutMs = opts.timeoutMs ?? REVIEW_TIMEOUT_MS;
   const maxReply = opts.maxReplyBytes ?? MAX_REPLY_BYTES;
+  // setTimeout fires at once for a delay over 2^31-1, NaN or < 1; a NaN cap would never trip.
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMER_MS) throw new ReviewError("bad_input", "timeoutMs must be an integer in 1..2^31-1");
+  if (!Number.isSafeInteger(maxReply) || maxReply < 2) throw new ReviewError("bad_input", "maxReplyBytes must be an integer >= 2");
   return new Promise((resolve) => {
     let settled = false;
     const chunks: Buffer[] = [];
@@ -102,7 +107,15 @@ export interface ReviewJobDeps {
   call: (req: ReviewRequest) => Promise<ReviewCallResult>;
   record: (row: { projectId: string; headSha: string; round: number; verdict: Verdict }) => Promise<unknown>;
 }
-export type ReviewJobOutcome = { status: "stored"; verdict: Verdict["verdict"] } | { status: "error"; reason: ReviewErrorReason | "store_failed"; retry: false };
+/**
+ * `store_failed` carries the paid verdict and its key, so the dead-letter path (part c2) retries the store, never the
+ * review: a lost verdict would leave the head unreviewed and `nextStep` would ask for a second paid review.
+ */
+export type ReviewJobOutcome =
+  | { status: "stored"; verdict: Verdict["verdict"] }
+  | { status: "error"; reason: ReviewErrorReason; retry: false }
+  | { status: "error"; reason: "store_failed"; retry: false; unstored: { projectId: string; headSha: string; round: number; verdict: Verdict } };
+const REASONS: readonly string[] = ["refused", "timeout", "closed", "too_large", "bad_reply", "bad_verdict", "service_error"];
 
 /**
  * One review job (AT9): exactly one call with the fixed request, the verdict stored for that SHA and round. A call
@@ -115,10 +128,13 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   if (!Number.isSafeInteger(job.round) || job.round < 0) throw new ReviewError("bad_input", "round must be an integer >= 0");
   let res: ReviewCallResult;
   try { res = await deps.call(req); } catch { return { status: "error", reason: "closed", retry: false }; }
-  if (res.status === "error") return { status: "error", reason: res.reason, retry: false };
+  if (typeof res !== "object" || res === null) return { status: "error", reason: "bad_reply", retry: false };
+  if (res.status === "error") return { status: "error", reason: REASONS.includes(res.reason) ? res.reason : "bad_reply", retry: false };
+  if (res.status !== "verdict") return { status: "error", reason: "bad_reply", retry: false };
   // The call is injected: its verdict is checked again for exactly this head before it is stored.
   let verdict: Verdict;
   try { verdict = parseVerdict(res.verdict, req.head); } catch { return { status: "error", reason: "bad_verdict", retry: false }; }
-  try { await deps.record({ projectId: job.projectId, headSha: req.head, round: job.round, verdict }); } catch { return { status: "error", reason: "store_failed", retry: false }; }
+  const row = { projectId: job.projectId, headSha: req.head, round: job.round, verdict };
+  try { await deps.record(row); } catch { return { status: "error", reason: "store_failed", retry: false, unstored: row }; }
   return { status: "stored", verdict: verdict.verdict };
 }
