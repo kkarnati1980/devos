@@ -1,7 +1,8 @@
 // M3.4-c2-b (docs/modules/M3.4.md, "The step driver"; AT10): one `advance` reads a PR's review history, asks
-// M3.4-a2's `nextStep` once, and acts on exactly that step. It enqueues at most one run per (project, head, kind) and
-// raises at most one M2.3 card per (project, PR, finding), so calling it again (a webhook delivered twice, a tick and a
-// webhook together) never pays for a second review and never sends KK a second card.
+// M3.4-a2's `nextStep` once, and acts on exactly that step. It enqueues at most one run per decision (job key) and
+// raises at most one M2.3 card per (project, PR, ruled round, finding), so calling it again (a webhook delivered twice,
+// the next tick) never pays for a second review and never sends KK a second card. Calls for one PR run one at a time
+// (c2-b-2's worker); M2.3's store also returns a pending twin instead of inserting a second card.
 import { createHash } from "node:crypto";
 import { nextStep, parseHistory, tieBreakOutcome, type NextStep, type ReviewHistory, type Round } from "@devos/review";
 import { ACTION_MAX, type Card, type CardInput, type ListFilter } from "./approvals.js";
@@ -10,7 +11,7 @@ import type { ReviewCallKind } from "./review-run.js";
 /** The PR the driver advances: the run row's project and the PR as the forge numbers it. */
 export interface PrRef { projectId: string; prNumber: number }
 
-/** One run to enqueue. `round` is the 1-based round number the verdict store keys on (M1.1 `review_verdict.round >= 1`). */
+/** One run to enqueue. `round` is the 0-based M3.4 round (`rounds.length`), as c2-a's job and M3.4-b's `record` take it. */
 export interface ReviewRunRequest {
   projectId: string; prNumber: number; head: string; kind: Exclude<ReviewCallKind, "challenge">; round: number;
   /** tie-break only: the disputed findings of the round it rules on (0-based index into the history's rounds). */
@@ -21,13 +22,15 @@ export interface ReviewRunRequest {
 
 export interface DriverDeps {
   /**
-   * The PR's stored rounds and tie-break in M3.4-a2's history shape (validated again here by `parseHistory`). Every run
-   * that started and did not store a verdict must appear as an `error` round on its head: that, with `activeRun`, is what
-   * keeps a dead-lettered review from being enqueued (and paid for) again (decision 8).
+   * The PR's stored rounds and tie-break in M3.4-a2's history shape (validated again here by `parseHistory`). A review
+   * run that started and stored no verdict appears as an `error` round on its head (so `nextStep` says `fix`).
    */
   history(pr: PrRef): Promise<unknown>;
-  /** True when a run for this (project, head, kind) is already queued or running. */
-  activeRun(key: { projectId: string; head: string; kind: ReviewRunRequest["kind"] }): Promise<boolean>;
+  /**
+   * True when a run with this job key exists in ANY status (queued, running, or ended: succeeded, failed, dead-lettered).
+   * One job key is one decision of `nextStep`, so a decision that already has a run is never enqueued again (decision 8).
+   */
+  runExists(jobKey: string): Promise<boolean>;
   /** Enqueues one run; the queue keys the job on `jobKey`, so a twin enqueued in a race is one job. */
   enqueue(req: ReviewRunRequest, jobKey: string): Promise<void>;
   /** M2.3: the cards with this exact action and target (any status), and the raise itself. */
@@ -37,7 +40,7 @@ export interface DriverDeps {
 export type AdvanceResult =
   | { step: Exclude<NextStep, "review" | "tie-break" | "kk-card"> }
   | { step: "review" | "tie-break"; enqueued: boolean; jobKey: string }
-  | { step: "kk-card"; raised: string[]; existing: string[] };
+  | { step: "kk-card"; raised: string[]; existing: string[]; failed: { finding: string; code: string }[] };
 
 /** The fixed card action for an upheld finding the Builder still disputes (D1: KK decides). */
 export const DISPUTE_CARD_ACTION = "review.dispute";
@@ -57,9 +60,14 @@ export function disputeTarget(pr: PrRef, roundSha: string, finding: string): str
   return `${base}${clean.slice(0, Math.max(0, ACTION_MAX - base.length - 18))}~${h}`;
 }
 
-/** The queue's job key: one job per (project, head, kind, round), colon-free (BullMQ ids, M1.5). */
+/**
+ * The job key of one decision, colon-free (BullMQ ids, M1.5): a review is keyed on (project, PR, head, round); a
+ * tie-break on (project, PR, head, the round it rules on), never on `rounds.length`, so an `error` round added after a
+ * failed tie-break does not make a new key for the same decision.
+ */
 export function jobKeyOf(req: ReviewRunRequest): string {
-  return createHash("sha256").update(JSON.stringify([req.projectId, req.prNumber, req.head, req.kind, req.round]), "utf8").digest("hex");
+  const which = req.kind === "tie-break" ? ["tie-break", req.tieBreak?.round ?? -1] : ["review", req.round];
+  return createHash("sha256").update(JSON.stringify([req.projectId, req.prNumber, req.head, ...which]), "utf8").digest("hex");
 }
 
 /** M1.1 project ids are UUIDs; M2.3 refuses a card for any other id, so a bad PR fails before anything is enqueued. */
@@ -89,7 +97,7 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
   const h = parseHistory(await deps.history(pr));
   const step = nextStep(h);
   if (step === "review" || step === "tie-break") {
-    const req: ReviewRunRequest = { projectId: pr.projectId, prNumber: pr.prNumber, head: h.head, kind: step, round: h.rounds.length + 1 };
+    const req: ReviewRunRequest = { projectId: pr.projectId, prNumber: pr.prNumber, head: h.head, kind: step, round: h.rounds.length };
     if (step === "review") {
       // After an all-dismissed tie-break on this head, the re-review is told what Opus settled (design note above).
       const settled = tieBreakOutcome(h)?.settled ?? [];
@@ -100,7 +108,9 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
       req.tieBreak = { round: i, findings: (h.rounds[i] as Round).findings.filter((f) => f.response === "disputed").map((f) => f.id) };
     }
     const jobKey = jobKeyOf(req);
-    if (await deps.activeRun({ projectId: pr.projectId, head: h.head, kind: step })) return { step, enqueued: false, jobKey };
+    // A decision that already has a run (in any status) is never enqueued again: a failed tie-break stays in KK's
+    // dead-letter view instead of being paid for twice.
+    if (await deps.runExists(jobKey)) return { step, enqueued: false, jobKey };
     await deps.enqueue(req, jobKey);
     return { step, enqueued: true, jobKey };
   }
@@ -113,20 +123,28 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
     const findings = [...new Set(tb.rulings.filter((r) => r.outcome === "upheld" && r.builder === "disputing").map((r) => r.finding))];
     const raised: string[] = [];
     const existing: string[] = [];
+    const failed: { finding: string; code: string }[] = [];
     for (const finding of findings) {
       const target = disputeTarget(pr, roundSha, finding);
       const found = await deps.cards.list({ action: DISPUTE_CARD_ACTION, target, limit: 1 });
       const items = Array.isArray(found) ? found : found.items;
       if (items.length > 0) { existing.push(finding); continue; }
-      await deps.cards.raiseCard({
-        gate: "decision", action: DISPUTE_CARD_ACTION, target, projectId: pr.projectId,
-        reason: `The reviewer and the builder disagree on review finding ${finding} of pull request ${pr.prNumber}. ` +
-          "An independent second reviewer agreed with the finding, and the builder still disputes it. Please decide: fix it, or accept the change as it is.",
-        consequence: "The pull request does not merge until this is decided; other work carries on.",
-      });
+      try {
+        await deps.cards.raiseCard({
+          gate: "decision", action: DISPUTE_CARD_ACTION, target, projectId: pr.projectId,
+          reason: `The reviewer and the builder disagree on review finding ${finding} of pull request ${pr.prNumber}. ` +
+            "An independent second reviewer agreed with the finding, and the builder still disputes it. Please decide: fix it, or accept the change as it is.",
+          consequence: "The pull request does not merge until this is decided; other work carries on.",
+        });
+      } catch (e) {
+        // One refused card (e.g. M2.3's secret check on an odd finding id) never stops the cards after it.
+        const code = (e as { code?: unknown } | null)?.code;
+        failed.push({ finding, code: typeof code === "string" ? code : "raise_failed" });
+        continue;
+      }
       raised.push(finding);
     }
-    return { step, raised, existing };
+    return { step, raised, existing, failed };
   }
   return { step };
 }
