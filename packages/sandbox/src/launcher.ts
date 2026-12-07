@@ -149,8 +149,9 @@ class Run {
   #indeterminate = false;
   /**
    * Design note "No Docker work outlives cleanup" (Codex PR384-r1/r2): every driver call the run starts through `call`
-   * (preflight, steps, `start`, `wait`), held from the moment the driver is invoked until its own promise settles, even
-   * after the launcher has cut the call at its backstop.
+   * (preflight, steps, `start`, `wait`), and (Codex PR389-r1) cleanup's planned removals and every `#confirmGone` call,
+   * held from the moment the driver is invoked until its own promise settles, even after the launcher has cut the call at
+   * its backstop. Cleanup's drain and `reclaim` both wait on this set.
    */
   readonly #pending = new Set<Promise<void>>();
   #track = (p: Promise<unknown>): void => {
