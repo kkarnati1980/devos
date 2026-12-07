@@ -23,13 +23,13 @@ export function exactKeys(o: Record<string, unknown>, keys: readonly string[]): 
 }
 const text = (v: unknown, cap: number): v is string => typeof v === "string" && v.trim() !== "" && v.length <= cap;
 
+/** The largest Postgres integer (`review_finding.line`). */
+const PG_INT_MAX = 2_147_483_647;
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 /**
  * Decision 2: parses one verdict for the reviewed `head`. Refuses any shape outside the schema, a verdict that
  * contradicts its findings, and a verdict for another SHA. The messages name the rule only, never the text.
  */
-/** The largest Postgres integer (`review_finding.line`). */
-const PG_INT_MAX = 2_147_483_647;
-const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 export function parseVerdict(raw: unknown, head: string): Verdict {
   const bad = (m: string): never => { throw new ReviewError("bad_verdict", m); };
   // Codex PR392-r1 (pre-review of the fix, medium): a verdict is accepted only if M3.4-b's store can keep it, so a paid

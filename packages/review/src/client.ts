@@ -200,7 +200,7 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   // Codex PR392-r1 (medium): the job's key is checked with M3.4-b's store rules before the paid call, so a key the store
   // would refuse never spends a review (a store failure must only ever be a store that was down).
   if (typeof projectId !== "string" || !UUID_RE.test(projectId)) throw new ReviewError("bad_input", "projectId must be a lower-case uuid");
-  if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0 || round >= MAX_ROUND) throw new ReviewError("bad_input", `round must be an integer in 0..${MAX_ROUND - 1}`);
+  if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0 || Object.is(round, -0) || round >= MAX_ROUND) throw new ReviewError("bad_input", `round must be an integer in 0..${MAX_ROUND - 1}`);
   // The slug comes from the project row with this id, read once; nothing has been sent yet.
   let slug: unknown;
   try { slug = await deps.slugOf(projectId); } catch { return { status: "error", reason: "lookup_failed", retry: true }; }
@@ -238,7 +238,18 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
     if (typeof rawVerdict === "string") throw new ReviewError("bad_verdict", "an injected verdict is an object, never JSON text");
     verdict = parseVerdict(rawVerdict, head);
   } catch { return { status: "error", reason: "bad_verdict", retry: false }; }
-  const row = { projectId, headSha: head, round, verdict };
-  try { await deps.record(row); } catch { return { status: "error", reason: "store_failed", retry: false, unstored: row }; }
+  // Pre-review of the PR396-r3 fix (medium, same class as "parseVerdict validates its own copy"): `record` is injected, so
+  // it gets a deeply frozen copy of the row, and `store_failed` carries another fresh copy built from this job's locals.
+  // Nothing `record` does to its argument can change the key or the verdict that c2's store retry writes.
+  const rowOf = (): { projectId: string; headSha: string; round: number; verdict: Verdict } => ({
+    projectId, headSha: head, round,
+    verdict: { verdict: verdict.verdict, sha: verdict.sha, summary: verdict.summary, findings: verdict.findings.map((f) => ({ ...f })) },
+  });
+  const frozen = rowOf();
+  frozen.verdict.findings.forEach((f) => Object.freeze(f));
+  Object.freeze(frozen.verdict.findings);
+  Object.freeze(frozen.verdict);
+  Object.freeze(frozen);
+  try { await deps.record(frozen); } catch { return { status: "error", reason: "store_failed", retry: false, unstored: rowOf() }; }
   return { status: "stored", verdict: verdict.verdict };
 }

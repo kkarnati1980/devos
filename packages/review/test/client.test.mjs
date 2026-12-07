@@ -378,3 +378,19 @@ test("design note \"One project identity per job\" (Codex PR396-r3): the slug se
   }
   assert.equal(sent.length, 0);
 });
+
+test("pre-review of the PR396-r3 fix: record cannot change the key or verdict that store_failed carries", async () => {
+  const C = "c".repeat(40);
+  const record = async (r) => {
+    try { r.headSha = C; } catch {}
+    try { r.round = 9; } catch {}
+    try { r.verdict.sha = C; } catch {}
+    try { r.verdict.findings[0].severity = "low"; } catch {}
+    try { r.verdict.findings.push(CR.findings[0]); } catch {}
+    throw new Error("db down");
+  };
+  const out = await runReviewJob({ slugOf: SLUG_OF, call: async () => ({ status: "verdict", verdict: structuredClone(CR) }), record }, { projectId: PID, round: 1, request: COMMIT });
+  assert.deepEqual(out, { status: "error", reason: "store_failed", retry: false, unstored: { projectId: PID, headSha: HEAD, round: 1, verdict: CR } });
+  // A round of -0 is refused before any call, like any other value outside 0..999 written differently from it.
+  await assert.rejects(runReviewJob({ slugOf: SLUG_OF, call: async () => ({ status: "verdict", verdict: PASS }), record: async () => {} }, { projectId: PID, round: -0, request: COMMIT }), (e) => e instanceof ReviewError && e.code === "bad_input");
+});
