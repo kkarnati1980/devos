@@ -1,0 +1,144 @@
+// M3.4-c2-b-2b-1 (docs/modules/M3.4.md, design note "The PR's review history is an append-only log"): the pure fold
+// from a PR's `review_log` entries and its stored verdicts to M3.4-a2's history shape, and the run-state rule. Nothing
+// here reads a database; the store (review-log-store.ts) loads the rows and calls these. Every result goes through
+// `parseHistory` before it is returned, so a log the fold cannot read is refused, never guessed.
+import { parseHistory, type ReviewHistory, type Round, type RoundFinding, type Ruling } from "@devos/review";
+
+/** One log entry as the store reads it. `round` is the 0-based M3.4 round (the ruled round for a tie-break). */
+export type LogEntry =
+  /** A review run of this PR was enqueued for (head, round) as run `runId` with decision `jobKey`. */
+  | { kind: "round"; round: number; head: string; runId: string; jobKey: string }
+  /** A tie-break run was enqueued for ruled round `round` as run `runId` with decision `jobKey`. */
+  | { kind: "tiebreak"; round: number; runId: string; jobKey: string }
+  /** The Builder's answer to one finding of one round. */
+  | { kind: "response"; round: number; finding: string; response: "accepted" | "disputed" }
+  /** Opus's rulings on the disputed findings of round `round`. */
+  | { kind: "ruling"; round: number; rulings: { finding: string; outcome: "upheld" | "dismissed" }[] }
+  /** The Builder's side on one upheld finding of a ruling. */
+  | { kind: "ruling_response"; round: number; finding: string; builder: "fixing" | "disputing" }
+  /** KK's answer on a `review.dispute` card: `fix` (the reviewer is right) or `dismiss` (the Builder is right). */
+  | { kind: "kk_decision"; round: number; finding: string; decision: "fix" | "dismiss" };
+
+/** A stored Codex verdict of one (head, stored M3.4 round): its verdict and how many findings it holds, in order. */
+export interface StoredVerdict { verdict: "PASS" | "CHANGES_REQUESTED"; findings: number }
+
+/** A run row's status as M1.5 writes it. */
+export type RunStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "limit_hit";
+
+export interface FoldInput {
+  head: string;
+  ci: { sha: string; green: boolean } | null;
+  entries: readonly LogEntry[];
+  /** `verdictKey(head, round)` → the stored Codex verdict. */
+  verdicts: ReadonlyMap<string, StoredVerdict>;
+  /** run id → status; a run with no row is read as ended (it can never store a verdict any more). */
+  runs: ReadonlyMap<string, RunStatus>;
+}
+
+export class ReviewLogError extends Error {
+  constructor(readonly code: string) { super(code); this.name = "ReviewLogError"; }
+}
+
+export const verdictKey = (head: string, round: number): string => `${head}#${round}`;
+
+/** Finding ids are positional: `F1` is the verdict's first finding. A stored verdict is immutable, so ids never move. */
+export const findingId = (index: number): string => `F${index + 1}`;
+
+const OPEN: ReadonlySet<RunStatus> = new Set(["queued", "running"]);
+export const isOpen = (s: RunStatus | undefined): boolean => s !== undefined && OPEN.has(s);
+
+/** One entry per unique key: a second entry with the same key is a store bug (the table's unique index refuses it). */
+function keyOf(e: LogEntry): string {
+  switch (e.kind) {
+    case "round": case "tiebreak": case "ruling": return `${e.kind}#${e.round}`;
+    default: return `${e.kind}#${e.round}#${e.finding}`;
+  }
+}
+
+/**
+ * The PR's history. Rules (design note):
+ * - `round` entries are rounds 0..n-1 with no gap. A round with a stored verdict is that verdict's round; one with no
+ *   verdict whose run ended is an `error` round (c2-b-1's port duty: the Builder gets `fix`, never a second paid call);
+ *   one with no verdict whose run is still open is not a round yet and must be the newest (one call per PR at a time).
+ * - A round's findings are `F1..Fn` of its verdict; a finding the Builder has not disputed counts as accepted (the
+ *   Builder fixes by default; only an explicit `disputed` response leads towards a tie-break).
+ * - The tie-break is the newest `ruling`. An upheld finding's Builder side is its `ruling_response` (default `fixing`);
+ *   KK's decision overrides it: `fix` makes it `fixing`, `dismiss` makes the ruling `dismissed`.
+ * Throws ReviewLogError `review-log-inconsistent` when the log breaks one of these rules.
+ */
+export function historyFromLog(input: FoldInput): ReviewHistory {
+  const seen = new Set<string>();
+  for (const e of input.entries) {
+    const k = keyOf(e);
+    if (seen.has(k)) throw new ReviewLogError("review-log-inconsistent");
+    seen.add(k);
+  }
+  const roundEntries = input.entries.filter((e): e is Extract<LogEntry, { kind: "round" }> => e.kind === "round").sort((a, b) => a.round - b.round);
+  const responses = new Map<string, "accepted" | "disputed">();
+  for (const e of input.entries) if (e.kind === "response") responses.set(`${e.round}#${e.finding}`, e.response);
+
+  const rounds: Round[] = [];
+  roundEntries.forEach((e, i) => {
+    if (e.round !== i) throw new ReviewLogError("review-log-inconsistent");
+    const v = input.verdicts.get(verdictKey(e.head, e.round));
+    if (v) {
+      const findings: RoundFinding[] = [];
+      for (let j = 0; j < v.findings; j++) {
+        const id = findingId(j);
+        findings.push({ id, response: responses.get(`${e.round}#${id}`) ?? "accepted" });
+      }
+      rounds.push({ sha: e.head, verdict: v.verdict, findings });
+      return;
+    }
+    if (isOpen(input.runs.get(e.runId))) {
+      // Still running: not a round yet, and nothing may follow it.
+      if (i !== roundEntries.length - 1) throw new ReviewLogError("review-log-inconsistent");
+      return;
+    }
+    rounds.push({ sha: e.head, verdict: "error", findings: [] });
+  });
+  // A response for a round or finding that does not exist is a store bug, not something to drop silently.
+  for (const e of input.entries) {
+    if (e.kind !== "response") continue;
+    const r = rounds[e.round];
+    if (!r || !r.findings.some((f) => f.id === e.finding)) throw new ReviewLogError("review-log-inconsistent");
+  }
+
+  const ruling = input.entries
+    .filter((e): e is Extract<LogEntry, { kind: "ruling" }> => e.kind === "ruling")
+    .sort((a, b) => b.round - a.round)[0];
+  let tieBreak: ReviewHistory["tieBreak"] = null;
+  if (ruling) {
+    const side = new Map<string, "fixing" | "disputing">();
+    const kk = new Map<string, "fix" | "dismiss">();
+    for (const e of input.entries) {
+      if (e.kind === "ruling_response" && e.round === ruling.round) side.set(e.finding, e.builder);
+      if (e.kind === "kk_decision" && e.round === ruling.round) kk.set(e.finding, e.decision);
+    }
+    const rulings: Ruling[] = ruling.rulings.map((r): Ruling => {
+      if (r.outcome === "dismissed" || kk.get(r.finding) === "dismiss") return { finding: r.finding, outcome: "dismissed" };
+      const builder = kk.get(r.finding) === "fix" ? "fixing" : side.get(r.finding) ?? "fixing";
+      return { finding: r.finding, outcome: "upheld", builder };
+    });
+    tieBreak = { round: ruling.round, rulings };
+  }
+  try {
+    return parseHistory({ head: input.head, ci: input.ci, rounds, tieBreak });
+  } catch {
+    throw new ReviewLogError("review-log-inconsistent");
+  }
+}
+
+/** A run's decision, as c2-b-1's `runState` port reports it. */
+export type RunState = null | "active" | "stored" | "ended";
+
+/**
+ * `stored` when the decision's verdict (review) or ruling (tie-break) is stored, whatever the run row says (c2-b-2a's
+ * carry: a stored result whose row was left open is still stored); else `active` while the row is queued or running,
+ * `ended` once it is not (or has no row); `null` when the decision was never enqueued.
+ */
+export function runStateOf(entry: Extract<LogEntry, { kind: "round" | "tiebreak" }> | null, resultStored: boolean, run: RunStatus | undefined): RunState {
+  if (entry === null) return null;
+  if (resultStored) return "stored";
+  return isOpen(run) ? "active" : "ended";
+}

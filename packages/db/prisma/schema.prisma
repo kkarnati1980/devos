@@ -374,6 +374,7 @@ model Project {
   requirements       Requirement[]
   milestones         Milestone[]
   modules            Module[]
+  reviewLog          ReviewLog[]
   tasks              Task[]
   runs               Run[]
   costEntries        CostEntry[]
@@ -679,6 +680,7 @@ model Run {
   errors             RunError[]
   telemetry          RunTelemetry[]
   artifacts          Artifact[]
+  reviewLog          ReviewLog?
   envelopes          CapabilityEnvelope[]
   budgetReservations BudgetReservation[]
   policyDecisions    PolicyDecision[]
@@ -788,6 +790,27 @@ model ReviewVerdict {
 
   @@unique([commitId, round])
   @@map("review_verdict")
+}
+
+/// M3.4-c2-b-2b-1: one PR's review history, append-only (UPDATE and TRUNCATE rejected by trigger; CHECKs in the
+/// migration). `finding` is '' for round-level kinds; `job_key` and `run_id` are set only on `round` and `tiebreak`.
+model ReviewLog {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  projectId String   @map("project_id") @db.Uuid
+  prNumber  Int      @map("pr_number")
+  kind      String
+  round     Int
+  finding   String   @default("")
+  jobKey    String?  @unique @map("job_key")
+  runId     String?  @unique @map("run_id") @db.Uuid
+  payload   Json
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  run     Run?    @relation(fields: [runId], references: [id], onDelete: Restrict)
+
+  @@unique([projectId, prNumber, kind, round, finding], map: "review_log_entry_key")
+  @@map("review_log")
 }
 
 model ReviewFinding {

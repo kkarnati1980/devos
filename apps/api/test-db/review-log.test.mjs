@@ -1,0 +1,117 @@
+// M3.4-c2-b-2b-1 (docs/modules/M3.4.md, design note "The PR's review history is an append-only log"): the
+// `review_log` table and PrismaReviewLogStore against real Postgres (api-db workflow): append-only rows, one row per
+// key, the history read back from the log and M1.1's verdicts, and the runState and prBusy ports over M1.5's run rows.
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
+import { createDb } from "@devos/db";
+import { nextStep } from "@devos/review";
+import { PrismaReviewLogStore } from "../dist/review-log-store.js";
+
+const url = process.env.DATABASE_URL;
+if (!url) throw new Error("DATABASE_URL is required for test:db");
+const db = createDb(url);
+after(() => db.$disconnect());
+
+const sha = () => randomBytes(20).toString("hex");
+const key = () => randomBytes(32).toString("hex");
+const store = new PrismaReviewLogStore(db, 3000);
+
+async function project() {
+  const slug = `m34log-${randomBytes(4).toString("hex")}`;
+  const [p] = await db.$queryRaw`INSERT INTO "project" ("slug", "name", "updated_at") VALUES (${slug}, ${slug}, now()) RETURNING "id"::text AS id`;
+  const [t] = await db.$queryRaw`INSERT INTO "task" ("project_id", "kind", "title", "updated_at") VALUES (${p.id}::uuid, 'review', 'review', now()) RETURNING "id"::text AS id`;
+  return { id: p.id, taskId: t.id };
+}
+
+async function run(p, status) {
+  const [r] = await db.$queryRaw`
+    INSERT INTO "run" ("task_id", "project_id", "role", "model", "status", "max_turns", "max_seconds", "max_cost_usd", "updated_at")
+    VALUES (${p.taskId}::uuid, ${p.id}::uuid, 'reviewer', 'gpt', ${status}::run_status, 1, 60, 1, now()) RETURNING "id"::text AS id`;
+  return r.id;
+}
+
+async function verdict(p, head, round, v, findings) {
+  const [c] = await db.$queryRaw`
+    INSERT INTO "commit" ("project_id", "sha") VALUES (${p.id}::uuid, ${head})
+    ON CONFLICT ("project_id", "sha") DO UPDATE SET "sha" = EXCLUDED."sha" RETURNING "id"::text AS id`;
+  const raw = { verdict: v, sha: head, summary: "s", findings: Array.from({ length: findings }, () => ({ severity: "high", file: "a.ts", line: 1, evidence: "e", consequence: "c" })) };
+  await db.$queryRaw`
+    INSERT INTO "review_verdict" ("commit_id", "round", "reviewer", "verdict", "summary", "raw")
+    VALUES (${c.id}::uuid, ${round + 1}, 'codex', ${v === "PASS" ? "pass" : "changes_requested"}::verdict, 's', ${JSON.stringify(raw)}::jsonb)
+    RETURNING "id"::text AS id`;
+}
+
+test("an entry written twice is one row; a different entry under the same key or run is refused; rows are append-only", async () => {
+  const p = await project();
+  const pr = { projectId: p.id, prNumber: 4 };
+  const head = sha();
+  const runId = await run(p, "queued");
+  const jobKey = key();
+  const entry = { kind: "round", round: 0, head, runId, jobKey };
+  assert.equal(await store.append(pr, entry), "inserted");
+  assert.equal(await store.append(pr, { ...entry }), "existing");
+  await assert.rejects(store.append(pr, { ...entry, head: sha() }), { code: "review-log-conflict" });
+  await assert.rejects(store.append(pr, { ...entry, round: 1 }), { code: "review-log-conflict" }); // same run and decision
+  await assert.rejects(store.append(pr, { kind: "response", round: 0, finding: "F 1", response: "accepted" }), { code: "review-log-invalid" });
+  const [{ n }] = await db.$queryRaw`SELECT count(*)::int AS n FROM "review_log" WHERE "project_id" = ${p.id}::uuid`;
+  assert.equal(n, 1);
+  await assert.rejects(db.$executeRaw`UPDATE "review_log" SET "round" = 5 WHERE "project_id" = ${p.id}::uuid`);
+});
+
+test("the history folds the log with M1.1's verdicts and M1.5's run rows; another PR's and project's rows never show", async () => {
+  const p = await project();
+  const other = await project();
+  const pr = { projectId: p.id, prNumber: 9 };
+  const [h1, h2, h3] = [sha(), sha(), sha()];
+  const r0 = await run(p, "succeeded");
+  const r1 = await run(p, "failed");
+  const r2 = await run(p, "succeeded");
+  await verdict(p, h1, 0, "CHANGES_REQUESTED", 2);
+  await verdict(p, h3, 2, "CHANGES_REQUESTED", 1);
+  await store.append(pr, { kind: "round", round: 0, head: h1, runId: r0, jobKey: key() });
+  await store.append(pr, { kind: "round", round: 1, head: h2, runId: r1, jobKey: key() }); // ended, no verdict: error
+  await store.append(pr, { kind: "round", round: 2, head: h3, runId: r2, jobKey: key() });
+  await store.append(pr, { kind: "response", round: 0, finding: "F2", response: "disputed" });
+  await store.append(pr, { kind: "response", round: 2, finding: "F1", response: "disputed" });
+  // Noise: the same PR number in another project, and another PR of this project.
+  await store.append({ projectId: other.id, prNumber: 9 }, { kind: "round", round: 0, head: h1, runId: await run(other, "running"), jobKey: key() });
+  await store.append({ projectId: p.id, prNumber: 10 }, { kind: "round", round: 0, head: sha(), runId: await run(p, "running"), jobKey: key() });
+
+  const h = await store.history(pr, h3, null);
+  assert.deepEqual(h.rounds, [
+    { sha: h1, verdict: "CHANGES_REQUESTED", findings: [{ id: "F1", response: "accepted" }, { id: "F2", response: "disputed" }] },
+    { sha: h2, verdict: "error", findings: [] },
+    { sha: h3, verdict: "CHANGES_REQUESTED", findings: [{ id: "F1", response: "disputed" }] },
+  ]);
+  assert.equal(nextStep(h), "tie-break");
+  assert.equal(await store.prBusy(pr), false);
+  assert.equal(await store.prBusy({ projectId: p.id, prNumber: 10 }), true);
+});
+
+test("runState: null before enqueue, active while open, stored once the verdict or ruling is stored (whatever the row), else ended", async () => {
+  const p = await project();
+  const pr = { projectId: p.id, prNumber: 3 };
+  const head = sha();
+  const k0 = key();
+  assert.equal(await store.runState(k0), null);
+  const r0 = await run(p, "running");
+  await store.append(pr, { kind: "round", round: 0, head, runId: r0, jobKey: k0 });
+  assert.equal(await store.runState(k0), "active");
+  assert.equal(await store.prBusy(pr), true);
+  await verdict(p, head, 0, "CHANGES_REQUESTED", 1);
+  assert.equal(await store.runState(k0), "stored"); // the row is still running: the stored verdict wins
+
+  const k1 = key();
+  const r1 = await run(p, "failed");
+  await store.append(pr, { kind: "round", round: 1, head, runId: r1, jobKey: k1 });
+  assert.equal(await store.runState(k1), "ended");
+
+  const kt = key();
+  const rt = await run(p, "cancelled");
+  await store.append(pr, { kind: "tiebreak", round: 0, runId: rt, jobKey: kt });
+  assert.equal(await store.runState(kt), "ended");
+  await store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed" });
+  await store.append(pr, { kind: "ruling", round: 0, rulings: [{ finding: "F1", outcome: "upheld" }] });
+  assert.equal(await store.runState(kt), "stored");
+});
