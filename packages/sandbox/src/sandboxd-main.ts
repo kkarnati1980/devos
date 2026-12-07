@@ -1,13 +1,40 @@
 // M3.1-c1: the host launcher's entry point (`devos-sandboxd`, a root systemd service installed by part c2). It reads the
 // catalogue the installer wrote, listens on its unix socket and logs one JSON line per run event.
 import { readFileSync } from "node:fs";
-import { Launcher } from "./launcher.js";
+import { Launcher, restartSweep, type LauncherLog } from "./launcher.js";
 import { dockerCli, fileKeys, listenPrivate, sweepBindDirs, sweepKeyDirs, SWEEP_LISTING_OUTPUT } from "./host.js";
 import { KEY_RUN_ROOT } from "./plan.js";
 
 const CATALOGUE = "/root/.devos/sandbox/catalogue.json";
 // Decision 1 (Codex PR376-r1): the one worker-facing socket, mounted into the worker only.
 const SOCKET = "/run/devos-sandbox/sandbox.sock";
+// DEVOS-290 c2-b, design note "Restart cleanup needs nothing and reaches everything" (Codex PR391-r2, PR391-r4; decision
+// 8's "launcher restart"). The new process holds no run, so nothing of the previous process may survive into serving: an
+// orphan sandbox would have no wall-clock timer, and it would not hold a slot, so the worker could start the full cap
+// beside it. So the cleanup comes first, before the catalogue is even read (a missing or broken catalogue never keeps an
+// orphan running), in order:
+// 1. the restart sweep removes every labelled container and network, whatever its age, trying every object (no time
+//    share: a failing object never stops the ones after it). Docker objects go first, so a key or bind problem never
+//    keeps the previous process's sandboxes running;
+// 2. the previous process's per-run key copies are removed (after the containers that mounted them);
+// 3. leftover private bind directories of a killed start-up are removed (log only: they hold no secret and no slot).
+// Only then is the catalogue read. A cleanup that is not complete (any `sweep-failed`, a cut listing, a key directory
+// left) fails the start closed with a fixed line, so the launcher never serves beside an orphan. The unit restarts it,
+// and every restart tries every object again (c2-b-ii: `Restart=always`, no start limit).
+const line = (e: Record<string, unknown>): void => { process.stderr.write(`${JSON.stringify(e)}\n`); };
+const log = (e: LauncherLog): void => { process.stdout.write(`${JSON.stringify(e)}\n`); };
+const swept = await restartSweep({ docker: dockerCli(), sweepDocker: dockerCli("docker", SWEEP_LISTING_OUTPUT), log }).catch(() => null);
+if (swept === null || swept.failed > 0) {
+  process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "sweep" })}\n`);
+  process.exit(1);
+}
+line({ event: "sandboxd-startup-sweep", removed: swept.removed.length });
+if (sweepKeyDirs(KEY_RUN_ROOT) > 0) {
+  process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "keys" })}\n`);
+  process.exit(1);
+}
+const bindFailed = sweepBindDirs(SOCKET);
+if (bindFailed > 0) line({ event: "sandboxd-bind-sweep-failed", count: bindFailed });
 let catalogue: unknown;
 try {
   catalogue = JSON.parse(readFileSync(CATALOGUE, "utf8"));
@@ -24,40 +51,13 @@ try {
     docker: dockerCli(),
     sweepDocker: dockerCli("docker", SWEEP_LISTING_OUTPUT),
     keys: fileKeys(typeof keyFile === "string" ? keyFile : "", KEY_RUN_ROOT),
-    log: (e) => { process.stdout.write(`${JSON.stringify(e)}\n`); },
+    log,
   });
 } catch {
   process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "catalogue" })}\n`);
   process.exit(1);
 }
 const server = launcher.server();
-const line = (e: Record<string, unknown>): void => { process.stderr.write(`${JSON.stringify(e)}\n`); };
-// DEVOS-290 c2-b, design note "A restart is clean or it does not serve" (Codex PR391-r2; decision 8's "launcher
-// restart"). The new process holds no run, so nothing of the previous process may survive into serving: an orphan
-// sandbox would have no wall-clock timer, and it would not hold a slot, so the worker could start the full cap beside
-// it. Before the socket listens, in order:
-// 1. the start-up sweep removes every labelled container and network, whatever its age. Docker objects go first, so a
-//    key or bind problem never keeps the previous process's sandboxes running;
-// 2. the previous process's per-run key copies are removed (after the containers that mounted them);
-// 3. leftover private bind directories of a killed start-up are removed (log only: they hold no secret and no slot).
-// A sweep or key removal that is not complete (any `sweep-failed`, a cut listing, a share run out, a key directory left)
-// fails the start closed with a fixed line, so the launcher never serves beside an orphan. The unit restarts it, and
-// every restart tries the Docker sweep again first (c2-b-ii: `Restart=always`, no start limit).
-const swept = await launcher.startupSweep().catch(() => null);
-if (swept === null || swept.failed > 0) {
-  process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "sweep" })}\n`);
-  process.exit(1);
-}
-line({ event: "sandboxd-startup-sweep", removed: swept.removed.length });
-if (sweepKeyDirs(KEY_RUN_ROOT) > 0) {
-  process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "keys" })}\n`);
-  process.exit(1);
-}
-const bindFailed = sweepBindDirs(SOCKET);
-if (bindFailed > 0) line({ event: "sandboxd-bind-sweep-failed", count: bindFailed });
-// Codex PR387-r1 and r3 (medium): the socket is bound in a private directory, given mode 0660 and only then renamed onto
-// SOCKET (design note "Bind in private, publish by rename"). A failed start-up (the private directory, the listen, the
-// chmod or the rename) exits 1 with the fixed line.
 listenPrivate(server, SOCKET).then(() => {
   // Pre-review c1-b (low): once listening, a server error (an accept error such as EMFILE under a connection flood) is
   // logged and the launcher keeps serving, so the runs in flight still reach their cleanup. The connection cap is c2's.

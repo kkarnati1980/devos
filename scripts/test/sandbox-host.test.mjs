@@ -275,15 +275,17 @@ test("c2-b (c1-b v4 pre-review, nit): sweepBindDirs removes only leftover .sandb
   assert.equal(sweepBindDirs(join(dir, "missing", "sandbox.sock")), 1);
 });
 
-test("c2-b (Codex PR391-r2, design note \"A restart is clean or it does not serve\"): the entry point sweeps Docker, then keys, then bind directories, and serves only after a complete sweep", () => {
+test("c2-b (Codex PR391-r2, PR391-r4, design note \"Restart cleanup needs nothing and reaches everything\"): the entry point sweeps Docker, then keys, then bind directories, before the catalogue is read, and serves only after a complete sweep", () => {
   const src = readFileSync(new URL("../../packages/sandbox/src/sandboxd-main.ts", import.meta.url), "utf8");
-  const startup = src.indexOf("await launcher.startupSweep()");
+  const startup = src.indexOf("await restartSweep(");
   const keys = src.indexOf("sweepKeyDirs(KEY_RUN_ROOT)");
   const binds = src.indexOf("sweepBindDirs(SOCKET)");
+  const catalogue = src.indexOf("readFileSync(CATALOGUE");
   const listen = src.search(/^listenPrivate\(server, SOCKET\)/m);
-  assert.ok(startup > 0 && keys > startup && binds > keys && listen > binds, "Docker sweep, then key sweep, then bind sweep, then listen");
-  // An incomplete start-up sweep (a throw, or any failed item) and a key directory left each fail the start closed.
-  assert.match(src, /^const swept = await launcher\.startupSweep\(\)\.catch\(\(\) => null\);\nif \(swept === null \|\| swept\.failed > 0\) \{\n  process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason: "sweep" \}\)\}\\n`\);\n  process\.exit\(1\);\n\}$/m);
+  assert.ok(startup > 0 && keys > startup && binds > keys && catalogue > binds && listen > catalogue, "Docker sweep, then keys, then binds, then the catalogue, then listen");
+  assert.ok(!src.includes("startupSweep"), "the restart sweep never goes through the catalogue-built launcher");
+  // An incomplete restart sweep (a throw, or any failed item) and a key directory left each fail the start closed.
+  assert.match(src, /^const swept = await restartSweep\(\{ docker: dockerCli\(\), sweepDocker: dockerCli\("docker", SWEEP_LISTING_OUTPUT\), log \}\)\.catch\(\(\) => null\);\nif \(swept === null \|\| swept\.failed > 0\) \{\n  process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason: "sweep" \}\)\}\\n`\);\n  process\.exit\(1\);\n\}$/m);
   assert.match(src, /^if \(sweepKeyDirs\(KEY_RUN_ROOT\) > 0\) \{\n  process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason: "keys" \}\)\}\\n`\);\n  process\.exit\(1\);\n\}$/m);
 });
 

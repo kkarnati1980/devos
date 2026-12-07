@@ -16,7 +16,7 @@ export interface DockerResult { code: number | null; stdout: string; timeout: bo
 export type DockerRun = (argv: string[], timeoutMs: number, env?: Readonly<Record<string, string>>) => Promise<DockerResult>;
 /** The per-run key copy (decision 5): written before the proxy is created, removed after cleanup. */
 export interface RunKeys { put(runId: string): Promise<void>; remove(runId: string): Promise<void> }
-export interface LauncherLog { runId: string; event: string; reason?: string }
+export interface LauncherLog { runId: string; event: string; reason?: string; /** The restart sweep names the object that blocks a start. */ object?: string }
 /** The run's clock: a monotonic `now` and the wall timer. Injectable so the deadline and the timer are tested directly. */
 export interface LauncherClock {
   now(): number;
@@ -140,6 +140,63 @@ function listingIds(out: string): { ids: string[]; cut: boolean } | null {
   const lines = out.split("\n");
   const cut = lines.pop() !== "";
   return lines.every((x) => HEX64.test(x)) ? { ids: lines, cut } : null;
+}
+
+/** One object's inspection, proved: its own full id, a uuid run label and a parseable creation time; else null. */
+function inspected(line: string | null, id: string): { runId: string; created: number } | null {
+  const m = line === null ? null : /^([0-9a-f]{64}) (\S+) "([^"]+)"$/.exec(line.trim());
+  const created = m ? Date.parse(m[3] as string) : Number.NaN;
+  if (!m || m[1] !== id || !UUID.test(m[2] as string) || !Number.isFinite(created)) return null;
+  return { runId: m[2] as string, created };
+}
+
+/** What the restart sweep needs: the two Docker drivers and the log. Nothing from the catalogue (Codex PR391-r4). */
+export interface RestartSweepDeps {
+  docker: DockerRun;
+  /** The listing driver (a larger output cap, `SWEEP_LISTING_OUTPUT`). */
+  sweepDocker: DockerRun;
+  log: (e: LauncherLog) => void;
+  callMs?: number;
+  rmMs?: number;
+}
+
+/**
+ * Decision 8's "launcher restart" (design note "Restart cleanup needs nothing and reaches everything", Codex PR391-r4):
+ * the sweep the entry point runs before anything else, before the catalogue is read. The new process holds no run and the
+ * unit runs one instance, so every labelled container and network is an orphan of the previous process and is removed
+ * whatever its age. It needs no catalogue (a missing or broken catalogue can never keep an orphan running) and it has no
+ * time share: every listed object is inspected and removed, each call bounded by its own limit, so a failing object
+ * never stops the ones after it, on this start or any later one. Every other rule of the sweep holds: listed by label
+ * only, each object removed by its full id only after its own inspection proved it. Any failure is counted; the entry
+ * point then does not serve.
+ */
+export async function restartSweep(deps: RestartSweepDeps): Promise<{ removed: string[]; failed: number }> {
+  const limit = (v: unknown, d: number): number => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 && v <= MAX_TIMER_MS - CALL_MARGIN_MS ? v : d);
+  const callMs = limit(deps.callMs, CALL_MS);
+  const rmMs = limit(deps.rmMs, RM_MS);
+  const out = { removed: [] as string[], failed: 0 };
+  const fail = (reason: string, id = "-"): void => {
+    out.failed += 1;
+    try { deps.log({ runId: "-", event: "sweep-failed", reason, object: id }); } catch { /* best effort */ }
+  };
+  const ask = (argv: readonly string[], ms: number, driver: DockerRun): Promise<string | null> => new Promise((resolve) => {
+    const h = setTimeout(() => resolve(null), ms + CALL_MARGIN_MS);
+    Promise.resolve().then(() => driver([...argv], ms)).then((r) => { clearTimeout(h); resolve(proved(r)?.stdout ?? null); }, () => { clearTimeout(h); resolve(null); });
+  });
+  for (const k of SWEEP_KINDS) {
+    const listed = await ask(k.list, callMs, deps.sweepDocker);
+    const got = listed === null ? null : listingIds(listed);
+    if (got === null) { fail(`${k.kind}-list`); continue; }
+    if (got.cut) fail(`${k.kind}-list-cut`);
+    for (const id of [...new Set(got.ids)].sort()) {
+      const ok = inspected(await ask([...k.inspect, id], callMs, deps.docker), id);
+      if (!ok) { fail(`${k.kind}-inspect`, id); continue; }
+      if ((await ask([...k.rm, id], rmMs, deps.docker)) === null) { fail(`${k.kind}-rm`, id); continue; }
+      out.removed.push(id);
+      try { deps.log({ runId: ok.runId, event: "swept", reason: k.kind }); } catch { /* best effort */ }
+    }
+  }
+  return out;
 }
 
 /**
@@ -537,7 +594,6 @@ export class Launcher {
   /** Runs with a cancel waiting for their cleanup (design note "A slow answer holds few places"). */
   readonly #cancelling = new Set<string>();
   /** True until the first request or the start-up sweep: only a fresh launcher may run the start-up sweep. */
-  #fresh = true;
   readonly #cat: Catalogue;
   #held = 0;
   readonly #ended: string[] = [];
@@ -645,23 +701,7 @@ export class Launcher {
     this.#sweeping = p;
     return p;
   }
-  /**
-   * Decision 8's "launcher restart" (DEVOS-290 c2-b; design note "A restart leaves no orphan"): before the socket listens,
-   * one sweep removes every labelled container and network whatever its age. The new process holds no run (only a fresh
-   * launcher may call this: before any request and only once) and the unit runs one instance, so every labelled object
-   * is an orphan of the previous process. Every other rule of the sweep holds: listed by label only, each object removed
-   * by its full id only after its own inspection proved its id, a uuid run label and a parseable time, each kind within
-   * its share. A result with any `failed` item is incomplete, and the entry point then does not serve (design note "A
-   * restart is clean or it does not serve", Codex PR391-r2).
-   */
-  startupSweep(): Promise<SweepResult> {
-    if (!this.#fresh || this.runs.size > 0 || this.#sweeping) return Promise.reject(new Error("startup sweep needs a fresh launcher"));
-    this.#fresh = false;
-    const p = this.#sweep(true).finally(() => { this.#sweeping = null; });
-    this.#sweeping = p;
-    return p;
-  }
-  async #sweep(anyAge = false): Promise<SweepResult> {
+  async #sweep(): Promise<SweepResult> {
     const ageMs = (this.#cat.caps.wallMinutes * 60_000) + SWEEP_GRACE_MS;
     const out: SweepResult = { removed: [], freed: [], failed: 0 };
     const fail = (reason: string): void => {
@@ -702,12 +742,10 @@ export class Launcher {
       for (const id of order) {
         if (until - this.clock.now() < idNeeds) { fail(`${k.kind}-budget`); break; }
         this.#sweepAfter.set(k.kind, id);
-        const line = await ask([...k.inspect, id], this.#callMs);
-        const m = line === null ? null : /^([0-9a-f]{64}) (\S+) "([^"]+)"$/.exec(line.trim());
-        const created = m ? Date.parse(m[3] as string) : Number.NaN;
-        if (!m || m[1] !== id || !UUID.test(m[2] as string) || !Number.isFinite(created)) { fail(`${k.kind}-inspect`); continue; }
-        const runId = m[2] as string;
-        if ((!anyAge && this.#wallNow() - created <= ageMs) || live(runId)) continue;
+        const ok = inspected(await ask([...k.inspect, id], this.#callMs), id);
+        if (!ok) { fail(`${k.kind}-inspect`); continue; }
+        const { runId, created } = ok;
+        if (this.#wallNow() - created <= ageMs || live(runId)) continue;
         if ((await ask([...k.rm, id], this.rmMs)) === null) { fail(`${k.kind}-rm`); continue; }
         out.removed.push(id);
         try { this.log({ runId, event: "swept", reason: k.kind }); } catch { /* best effort */ }
@@ -724,7 +762,6 @@ export class Launcher {
   }
 
   async handle(raw: unknown): Promise<Answer> {
-    this.#fresh = false;
     let req;
     // Codex PR381-r1 (low): the request is copied to plain data first, so an accessor read twice cannot change a value
     // between its check and its use (a socket request is already plain JSON).
