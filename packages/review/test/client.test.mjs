@@ -381,7 +381,9 @@ test("design note \"One project identity per job\" (Codex PR396-r3): the slug se
 
 test("pre-review of the PR396-r3 fix: record cannot change the key or verdict that store_failed carries", async () => {
   const C = "c".repeat(40);
+  const frozen = [];
   const record = async (r) => {
+    frozen.push(Object.isFrozen(r) && Object.isFrozen(r.verdict) && Object.isFrozen(r.verdict.findings) && r.verdict.findings.every(Object.isFrozen));
     try { r.headSha = C; } catch {}
     try { r.round = 9; } catch {}
     try { r.verdict.sha = C; } catch {}
@@ -391,6 +393,7 @@ test("pre-review of the PR396-r3 fix: record cannot change the key or verdict th
   };
   const out = await runReviewJob({ slugOf: SLUG_OF, call: async () => ({ status: "verdict", verdict: structuredClone(CR) }), record }, { projectId: PID, round: 1, request: COMMIT });
   assert.deepEqual(out, { status: "error", reason: "store_failed", retry: false, unstored: { projectId: PID, headSha: HEAD, round: 1, verdict: CR } });
+  assert.deepEqual(frozen, [true], "record gets a deeply frozen row");
   // A round of -0 is refused before any call, like any other value outside 0..999 written differently from it.
   await assert.rejects(runReviewJob({ slugOf: SLUG_OF, call: async () => ({ status: "verdict", verdict: PASS }), record: async () => {} }, { projectId: PID, round: -0, request: COMMIT }), (e) => e instanceof ReviewError && e.code === "bad_input");
 });

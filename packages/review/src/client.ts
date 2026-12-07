@@ -250,6 +250,8 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   Object.freeze(frozen.verdict.findings);
   Object.freeze(frozen.verdict);
   Object.freeze(frozen);
-  try { await deps.record(frozen); } catch { return { status: "error", reason: "store_failed", retry: false, unstored: rowOf() }; }
+  // Built before `record` runs, so nothing `record` changes (its argument or a shared prototype) can reach this copy.
+  const unstored = rowOf();
+  try { await deps.record(frozen); } catch { return { status: "error", reason: "store_failed", retry: false, unstored }; }
   return { status: "stored", verdict: verdict.verdict };
 }
