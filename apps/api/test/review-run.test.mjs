@@ -191,10 +191,10 @@ test("a job naming another project is refused before the pause check, so a pause
   assert.equal(calls, 0);
 });
 
-test("markRunning failing after the marker never throws: the one call still runs and the verdict is stored", async () => {
+test("markRunningIfOpen failing after the marker never throws: the one call still runs and the verdict is stored", async () => {
   const store = seeded();
   let calls = 0;
-  store.markRunning = async () => { throw new Error("store blip"); };
+  store.failMarkRunningTimes = 1;
   const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
   const out = await runReview(deps(store, call), job());
   assert.deepEqual(out, { status: "succeeded", verdict: "PASS", storeErrors: 1 });
@@ -474,7 +474,7 @@ test("a dead-letter retry whose verdict was stored but whose row stayed failed f
   store.runs.get("run-1").status = "failed";
   await store.appendEvent({ runId: "run-1", seq: 1, ts: Date.now(), type: "status", payload: { status: "review-calling", headSha: HEAD, round: 0 } });
   await store.appendEvent({ runId: "run-1", seq: 2, ts: Date.now(), type: "error", payload: { reason: "review-store_failed", headSha: HEAD, round: 0, unstored: { projectId: PID, headSha: HEAD, round: 0, verdict: PASS } } });
-  await store.appendEvent({ runId: "run-1", seq: 3, ts: Date.now(), type: "status", payload: { status: "review-stored", verdict: "PASS" } });
+  await store.appendEvent({ runId: "run-1", seq: 3, ts: Date.now(), type: "status", payload: { status: "review-stored", verdict: "PASS", overOwnError: true } });
   let calls = 0;
   const out = await runReview(deps(store, async () => { calls++; return { status: "error", reason: "closed" }; }), job());
   assert.equal(calls, 0);
@@ -735,4 +735,63 @@ test("a job refused before the marker keeps another actor's end", async () => {
   store.recordError = async (...a) => { store.runs.get("run-1").status = "cancelled"; return orig(...a); };
   assert.deepEqual(await runReview(deps(store, async () => assert.fail("no call")), job({ round: 1000 })), { status: "already_finished", runStatus: "cancelled" });
   assert.equal(store.runs.get("run-1").status, "cancelled");
+});
+
+test("pre-review v3-2 (1): a row ended during the lookup is never revived or called for", async () => {
+  for (const end of ["cancelled", "limit_hit"]) {
+    const store = seeded();
+    let calls = 0;
+    const d = { ...deps(store, async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; }), slugOf: async () => { store.runs.get("run-1").status = end; return "acme"; } };
+    assert.deepEqual(await runReview(d, job()), { status: "already_finished", runStatus: end });
+    assert.equal(calls, 0);
+    assert.equal(store.runs.get("run-1").status, end);
+    assert.equal(store.costs.length + store.telemetry.length + store.errors.length, 0);
+    assert.deepEqual(store.events.map((e) => e.payload.status), ["review-calling", "review-not-called"]);
+    // A redelivery after every lease writes nothing and charges nothing.
+    assert.deepEqual(await runReview(deps(store, async () => { calls++; return { status: "error", reason: "closed" }; }), job()), { status: "already_finished", runStatus: end });
+    assert.equal(store.events.length, 2);
+    assert.equal(store.costs.length, 0);
+  }
+});
+
+test("pre-review v3-2 (2): a store_failed verdict on a row cancelled during the call is stored on the first delivery", async () => {
+  const store = seeded();
+  const rows = [];
+  let attempts = 0;
+  const record = async (r) => { attempts++; if (attempts === 1) throw new Error("db down"); rows.push(r); };
+  const call = async () => { store.runs.get("run-1").status = "cancelled"; return { status: "verdict", usage: U, verdict: PASS }; };
+  assert.deepEqual(await runReview(deps(store, call, record), job()), { status: "already_finished", runStatus: "cancelled" });
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0], { projectId: PID, headSha: HEAD, round: 0, verdict: PASS });
+  assert.equal(store.runs.get("run-1").status, "cancelled");
+  assert.equal(store.costs.length, 1);
+  assert.equal(store.errors.length, 1);
+  // When the second store fails too, the result is a final failure carrying the paid verdict (dead-lettered, never lost).
+  const s2 = seeded();
+  const call2 = async () => { s2.runs.get("run-1").status = "cancelled"; return { status: "verdict", usage: U, verdict: PASS }; };
+  const out = await runReview(deps(s2, call2, async () => { throw new Error("db down"); }), job());
+  assert.equal(out.status, "failed");
+  assert.equal(out.reason, "review-store_failed");
+  assert.deepEqual(out.unstored, { projectId: PID, headSha: HEAD, round: 0, verdict: PASS });
+  assert.equal(s2.runs.get("run-1").status, "cancelled");
+});
+
+test("pre-review v3-2 (3): a verdict stored on a row another actor failed during the call keeps that end on redelivery", async () => {
+  const store = seeded();
+  const call = async () => { store.runs.get("run-1").status = "failed"; return { status: "verdict", usage: U, verdict: PASS }; };
+  assert.deepEqual(await runReview(deps(store, call), job()), { status: "already_finished", runStatus: "failed" });
+  // A redelivery with nothing left to settle writes nothing and keeps the end.
+  const n = store.events.length;
+  assert.deepEqual(await runReview(deps(store, call), job()), { status: "already_finished", runStatus: "failed" });
+  assert.equal(store.runs.get("run-1").status, "failed");
+  assert.equal(store.events.length, n);
+  // The same with the bill unfinished (telemetry failed on the first delivery): the redelivery settles it, keeps the end.
+  const s2 = seeded();
+  s2.failTelemetryTimes = 1;
+  const call2 = async () => { s2.runs.get("run-1").status = "failed"; return { status: "verdict", usage: U, verdict: PASS }; };
+  assert.equal((await runReview(deps(s2, call2), job())).status, "incomplete");
+  assert.deepEqual(await runReview(deps(s2, call2), job()), { status: "already_finished", runStatus: "failed" });
+  assert.equal(s2.runs.get("run-1").status, "failed");
+  assert.equal(s2.telemetry.length, 1);
+  assert.equal(s2.costs.length, 1);
 });
