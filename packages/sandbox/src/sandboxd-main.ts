@@ -2,7 +2,7 @@
 // catalogue the installer wrote, listens on its unix socket and logs one JSON line per run event.
 import { readFileSync } from "node:fs";
 import { Launcher } from "./launcher.js";
-import { dockerCli, fileKeys, listenPrivate, sweepBindDirs, SWEEP_LISTING_OUTPUT } from "./host.js";
+import { dockerCli, fileKeys, listenPrivate, sweepBindDirs, sweepKeyDirs, SWEEP_LISTING_OUTPUT } from "./host.js";
 import { KEY_RUN_ROOT } from "./plan.js";
 
 const CATALOGUE = "/root/.devos/sandbox/catalogue.json";
@@ -38,6 +38,9 @@ const line = (e: Record<string, unknown>): void => { process.stderr.write(`${JSO
 // logged, and the periodic sweep removes the objects once they age out.
 const bindFailed = sweepBindDirs(SOCKET);
 if (bindFailed > 0) line({ event: "sandboxd-bind-sweep-failed", count: bindFailed });
+// Pre-review c2-b-i (medium): the previous process's key copies go too, so no key outlives a launcher restart.
+const keyFailed = sweepKeyDirs(KEY_RUN_ROOT);
+if (keyFailed > 0) line({ event: "sandboxd-key-sweep-failed", count: keyFailed });
 try {
   const r = await launcher.startupSweep();
   line({ event: "sandboxd-startup-sweep", removed: r.removed.length, failed: r.failed });

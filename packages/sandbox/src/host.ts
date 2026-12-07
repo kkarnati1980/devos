@@ -223,3 +223,25 @@ export function sweepBindDirs(socketPath: string): number {
   }
   return failed;
 }
+
+/**
+ * DEVOS-290 c2-b (pre-review, medium; design note "A restart leaves no orphan"): a launcher killed during a run leaves
+ * that run's key copy under the key root, and the new process holds no run to remove it. At start-up, before the socket
+ * listens, every entry of the key root whose name is a run id (a uuid) and that is a real directory (`lstat`, so a
+ * symlink is never followed) is removed with its contents; nothing else is touched. Returns the number of entries it
+ * could not remove (an unreadable key root counts as one; a missing one is nothing to sweep).
+ */
+export function sweepKeyDirs(keyRoot: string): number {
+  let names: string[];
+  try { names = readdirSync(keyRoot); } catch (e) { return (e as { code?: unknown }).code === "ENOENT" ? 0 : 1; }
+  let failed = 0;
+  for (const n of names) {
+    if (!UUID_SHARED.test(n)) continue;
+    const p = join(keyRoot, n);
+    try {
+      if (!lstatSync(p).isDirectory()) continue;
+      rmSync(p, { recursive: true, force: true });
+    } catch { failed += 1; }
+  }
+  return failed;
+}

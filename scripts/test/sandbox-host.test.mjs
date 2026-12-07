@@ -278,7 +278,30 @@ test("c2-b (c1-b v4 pre-review, nit): sweepBindDirs removes only leftover .sandb
 test("c2-b: the entry point sweeps bind directories and runs the start-up sweep before the socket listens", () => {
   const src = readFileSync(new URL("../../packages/sandbox/src/sandboxd-main.ts", import.meta.url), "utf8");
   const binds = src.indexOf("sweepBindDirs(SOCKET)");
+  const keys = src.indexOf("sweepKeyDirs(KEY_RUN_ROOT)");
   const startup = src.indexOf("await launcher.startupSweep()");
   const listen = src.search(/^listenPrivate\(server, SOCKET\)/m);
-  assert.ok(binds > 0 && startup > binds && listen > startup, "bind sweep, then start-up sweep, then listen");
+  assert.ok(binds > 0 && keys > binds && startup > keys && listen > startup, "bind and key sweeps, then start-up sweep, then listen");
+});
+
+test("c2-b (pre-review c2-b-i, medium): sweepKeyDirs removes every run's leftover key directory, and only those, never through a symlink", async (t) => {
+  const { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, readdirSync, existsSync, rmSync: rm } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { sweepKeyDirs } = await import("../../packages/sandbox/dist/index.js");
+  const root = mkdtempSync(join(tmpdir(), "sbd-keys-"));
+  const outside = mkdtempSync(join(tmpdir(), "sbd-keyout-"));
+  t.after(() => { rm(root, { recursive: true, force: true }); rm(outside, { recursive: true, force: true }); });
+  const r1 = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f1";
+  const r2 = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f2";
+  const r3 = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f3";
+  mkdirSync(join(root, r1)); writeFileSync(join(root, r1, "model-key"), "k");
+  mkdirSync(join(root, r2));
+  writeFileSync(join(outside, "model-key"), "keep");
+  symlinkSync(outside, join(root, r3));
+  mkdirSync(join(root, "not-a-run"));
+  assert.equal(sweepKeyDirs(root), 0);
+  assert.deepEqual(readdirSync(root).sort(), [r3, "not-a-run"].sort());
+  assert.ok(existsSync(join(outside, "model-key")), "a symlink is never followed");
+  assert.equal(sweepKeyDirs(join(root, "missing")), 0, "a missing key root is nothing to sweep");
 });
