@@ -15,9 +15,10 @@ try {
   process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "catalogue" })}\n`);
   process.exit(1);
 }
-const keyFile = (catalogue as { modelKeyFile?: unknown }).modelKeyFile;
 let launcher: Launcher;
 try {
+  // Pre-review c1-b (low): the key-file read is inside the try, so a catalogue of `null` is refused with the same line.
+  const keyFile = (catalogue as { modelKeyFile?: unknown } | null)?.modelKeyFile;
   launcher = new Launcher({
     catalogue,
     docker: dockerCli(),
