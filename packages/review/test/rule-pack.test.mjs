@@ -69,6 +69,9 @@ test("AT2: a rule from an unselected module, or from a level not selected, is ne
     assert.equal(g.advisory.length, 1, evidence);
   }
   assert.deepEqual(citedIds("SM-04-F1 and SM-02-F1: x"), ["SM-04-F1", "SM-02-F1"]);
+  // Ordinary text does not read as an id start: an unselected-module finding stays advisory.
+  const prose = gateFindings(cr(finding("high", "SM-07: no rate limit on UTF-8 input; commit 3af1b2 adds the route, color #ff0000, see buf1, sm-screen layout")), pack, H);
+  assert.equal(prose.effective, "PASS");
   // A check id is read whole or not at all: never cut back to its module by backtracking.
   assert.deepEqual(citedIds("[SM-04-F1] x"), ["SM-04-F1"]);
   assert.deepEqual(citedIds("SM-02-L2 no owner check"), []);
@@ -106,6 +109,14 @@ test("AT2: a rule from an unselected module, or from a level not selected, is ne
     "SM-03-L1: see SM-02-L2-ish",
     "SM-03-L1: see SM\u201102\u2011L2 (non-breaking hyphens)",
     "SM-03-L1: raw fetch \uFF262-1 (fullwidth F)",
+    "SM-03-L1: IDOR, breaks SM02-L2",
+    "SM-03-L1: see SM 02 L2",
+    "SM-03-L1: see sm.02.l2",
+    "SM-03-L1: see SM\u221202\u2212L2 (minus signs)",
+    "SM-03-L1: see \u0405\u041c-02-L2 (Cyrillic look-alikes)",
+    "SM-03-L1: floor F 2 SSRF",
+    "SM-03-L1: floor F.2",
+    "SM-03-L1: S\u200bM-02-L2 (zero-width space)",
   ]) {
     const g = gateFindings(cr(finding("high", evidence), off), pack, H);
     assert.equal(g.effective, "CHANGES_REQUESTED", evidence);
