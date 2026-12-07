@@ -45,7 +45,7 @@ const UNSPENT: ReadonlySet<string> = new Set(["refused", "bad_call", "bad_input"
 export const CALL_STARTED = "review-calling";
 
 function costOf(u: ReviewUsage, prices: Readonly<Record<string, CodexPrice>>, estimateUsd: number): number {
-  const p = Object.prototype.hasOwnProperty.call(prices, u.model) ? prices[u.model] : undefined;
+  const p = prices && typeof prices === "object" && Object.prototype.hasOwnProperty.call(prices, u.model) ? prices[u.model] : undefined;
   const ok = (n: unknown): boolean => typeof n === "number" && Number.isFinite(n) && n >= 0;
   // A missing or malformed price never makes a review free or negative: the fixed estimate is charged instead.
   if (!p || !ok(p.input) || !ok(p.cachedInput) || !ok(p.output)) return estimateUsd;
@@ -67,6 +67,8 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   const { store } = deps;
   const { runId, projectId, round, kind, request } = job;
   // Before the call a throw is safe (nothing was spent), but a refused job is still final, never retried.
+  // Checked first, so the interrupted path never charges a malformed estimate either. Nothing was written yet.
+  if (typeof deps.estimateUsd !== "number" || !Number.isFinite(deps.estimateUsd) || deps.estimateUsd < 0) return fail(store, runId, "missing_input", "bad_estimate", {});
   if ((await store.lastEventSeq(runId)) > 0) return repeat(deps, job);
   // M1.5's pre-run checks: only a queued or running run of an unpaused project may spend.
   const row = await store.loadRun(runId);
@@ -75,16 +77,16 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   if (await store.isProjectPaused(projectId)) return { status: "paused" };
   // The request is checked before the marker, so a bad job never looks like an interrupted, possibly paid call.
   try { parseReviewRequest(request); } catch (e) { return fail(store, runId, "missing_input", e instanceof ReviewError ? e.code : "bad_input", {}); }
-  await store.markRunning(runId);
-  if (typeof deps.estimateUsd !== "number" || !Number.isFinite(deps.estimateUsd) || deps.estimateUsd < 0) return fail(store, runId, "missing_input", "bad_estimate", {});
   let tag: "review" | "standard_selection";
   try { tag = reviewTag(kind); } catch { return fail(store, runId, "missing_input", "bad_kind", {}); }
   if (kind !== "review") return fail(store, runId, "missing_input", "kind_not_supported", {});
   // A failed marker write (another worker took seq 1, or the store is down) ends this delivery without writing or
-  // calling: the run belongs to whoever wrote the marker, and nothing was spent.
+  // calling: the run belongs to whoever wrote the marker, and nothing was spent. The marker comes before
+  // `markRunning`, so a delivery that does not own the run leaves the row exactly as it was.
   try { await store.appendEvent({ runId, seq: 1, ts: Date.now(), type: "status", payload: { status: CALL_STARTED } }); } catch {
     return { status: "failed", reason: "review-marker_failed", errorType: "internal", retryable: false, storeErrors: 1 };
   }
+  await store.markRunning(runId);
   let out: ReviewJobOutcome;
   try {
     out = await runReviewJob({ call: deps.call, record: deps.record }, { projectId, round, request });
@@ -128,7 +130,7 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
   const { store } = deps;
   const { runId } = job;
   const run = await store.loadRun(runId);
-  if (run?.status === "succeeded" || run?.status === "cancelled" || run?.status === "limit_hit") return { status: "already_finished", runStatus: run.status };
+  if (run?.status === "succeeded") return { status: "already_finished", runStatus: "succeeded" };
   const ev = await store.lastEvent(runId);
   const unstored = ev?.type === "error" ? (ev.payload as { unstored?: Unstored }).unstored : undefined;
   if (unstored) {
@@ -142,7 +144,7 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     try { await store.finishRun(runId, "succeeded", 1); } catch { storeErrors += 1; }
     return { status: "succeeded", verdict: unstored.verdict.verdict, storeErrors };
   }
-  if (run?.status === "failed") return { status: "already_finished", runStatus: "failed" };
+  if (run?.status === "failed" || run?.status === "cancelled" || run?.status === "limit_hit") return { status: "already_finished", runStatus: run.status };
   // The lost worker may have run Codex: charge the fixed estimate unless the run already has a cost row (over-counting
   // a stalled worker that did write one is the safe direction, as M1.5's orphan rule).
   try {

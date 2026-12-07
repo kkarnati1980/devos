@@ -301,3 +301,18 @@ test("a malformed price never makes a review free or negative", async () => {
     assert.equal(store.costs[0].usd, 0.12);
   }
 });
+
+test("a cancelled run that dead-lettered as store_failed still stores its paid verdict on retry; a null price map is charged the estimate", async () => {
+  const store = seeded();
+  let calls = 0;
+  const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
+  await runReview(deps(store, call, async () => { throw new Error("db down"); }), job());
+  store.runs.get("run-1").status = "cancelled";
+  const rows = [];
+  assert.deepEqual(await runReview(deps(store, call, async (r) => { rows.push(r); }), job()), { status: "succeeded", verdict: "PASS", storeErrors: 0 });
+  assert.equal(rows.length, 1);
+  assert.equal(calls, 1);
+  const s2 = seeded();
+  await runReview({ ...deps(s2, call), prices: null }, job());
+  assert.equal(s2.costs[0].usd, 0.12);
+});
