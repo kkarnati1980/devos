@@ -13,21 +13,24 @@ import { reviewTag, runReview } from "../dist/review-run.js";
 
 const HEAD = "b".repeat(40);
 const BASE = "a".repeat(40);
-const REQ = { projectSlug: "acme", base: BASE, head: HEAD, contract: "docs/modules/M1.md", kind: "review" };
+// c1 v4 ("One project identity per job"): the job's request is the commit; the slug is looked up from the run's project.
+const PID = "11111111-1111-4111-8111-111111111111";
+const REQ = { base: BASE, head: HEAD, contract: "docs/modules/M1.md", kind: "review" };
+const SLUG_OF = async (id) => { assert.equal(id, PID); return "acme"; };
 const PASS = { verdict: "PASS", sha: HEAD, summary: "ok", findings: [] };
 const U = { model: "gpt-5-codex", inputTokens: 1_000_000, outputTokens: 100_000, cacheReadTokens: 0, cacheWriteTokens: 0 };
 const PRICES = { "gpt-5-codex": { input: 1.25, cachedInput: 0.125, output: 10 } };
 
 const seeded = () => {
   const store = new MemoryRunStore();
-  store.runs.set("run-1", { id: "run-1", taskId: "t", projectId: "p1", role: "reviewer", model: "gpt-5-codex", attempt: 1, status: "queued", maxTurns: 1, maxSeconds: 900, maxCostUsd: 5, turns: 0 });
+  store.runs.set("run-1", { id: "run-1", taskId: "t", projectId: PID, role: "reviewer", model: "gpt-5-codex", attempt: 1, status: "queued", maxTurns: 1, maxSeconds: 900, maxCostUsd: 5, turns: 0 });
   return store;
 };
 
 function deps(store, call, record = async () => {}) {
-  return { store, call, record, prices: PRICES, estimateUsd: 0.12 };
+  return { store, slugOf: SLUG_OF, call, record, prices: PRICES, estimateUsd: 0.12 };
 }
-const job = (over = {}) => ({ runId: "run-1", projectId: "p1", round: 0, kind: "review", request: REQ, ...over });
+const job = (over = {}) => ({ runId: "run-1", projectId: PID, round: 0, kind: "review", request: REQ, ...over });
 
 /** A fake host service on a unix socket: answers with `answer(line, socket)`. */
 async function fake(answer) {
@@ -114,14 +117,14 @@ test("AT9: a store failure keeps the paid verdict in the run's error event and t
   const store = seeded();
   let calls = 0;
   const out = await runReview(deps(store, async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; }, async () => { throw new Error("db down"); }), job());
-  assert.deepEqual(out, { status: "failed", reason: "review-store_failed", errorType: "provider_error", retryable: false, storeErrors: 0, usage: U, unstored: { projectId: "p1", headSha: HEAD, round: 0, verdict: PASS } });
+  assert.deepEqual(out, { status: "failed", reason: "review-store_failed", errorType: "provider_error", retryable: false, storeErrors: 0, usage: U, unstored: { projectId: PID, headSha: HEAD, round: 0, verdict: PASS } });
   assert.equal(calls, 1);
   assert.equal(store.telemetry.length, 1);
   assert.equal(store.telemetry[0].tag, "review");
   assert.equal(store.costs.length, 1);
   const ev = store.events.filter((e) => e.runId === "run-1" && e.type === "error");
   assert.equal(ev.length, 1);
-  assert.deepEqual(ev[0].payload.unstored, { projectId: "p1", headSha: HEAD, round: 0, verdict: PASS });
+  assert.deepEqual(ev[0].payload.unstored, { projectId: PID, headSha: HEAD, round: 0, verdict: PASS });
   assert.equal(store.errors[0].retryable, false);
 });
 
@@ -169,7 +172,7 @@ test("a job naming another project is refused before the pause check, so a pause
   const store = seeded();
   let calls = 0;
   let pausedAsked = null;
-  store.isProjectPaused = async (id) => { pausedAsked = id; return id === "p1"; };
+  store.isProjectPaused = async (id) => { pausedAsked = id; return id === PID; };
   const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
   const out = await runReview(deps(store, call), job({ projectId: "p2" }));
   assert.equal(out.reason, "review-project_mismatch");
@@ -178,7 +181,7 @@ test("a job naming another project is refused before the pause check, so a pause
   const ok = seeded();
   ok.isProjectPaused = async (id) => { pausedAsked = id; return true; };
   assert.deepEqual(await runReview(deps(ok, call), job()), { status: "paused" });
-  assert.equal(pausedAsked, "p1");
+  assert.equal(pausedAsked, PID);
   assert.equal(calls, 0);
 });
 
@@ -242,7 +245,7 @@ test("a run store failing after the call never throws: one call, a final result,
       if (recordFails) {
         assert.equal(out.status, "failed");
         assert.equal(out.retryable, false);
-        assert.deepEqual(out.unstored, { projectId: "p1", headSha: HEAD, round: 0, verdict: PASS });
+        assert.deepEqual(out.unstored, { projectId: PID, headSha: HEAD, round: 0, verdict: PASS });
       } else assert.equal(out.status, "succeeded");
     }
   }
@@ -275,7 +278,7 @@ test("M1.5's pre-run checks: a paused project, a run that is not queued, or no r
   let calls = 0;
   const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
   const paused = seeded();
-  paused.paused.add("p1");
+  paused.paused.add(PID);
   assert.deepEqual(await runReview(deps(paused, call), job()), { status: "paused" });
   assert.equal(paused.runs.get("run-1").status, "queued");
   for (const st of ["cancelled", "limit_hit", "succeeded", "failed"]) {
@@ -334,7 +337,7 @@ test("KK's dead-letter retry of a store failure stores the paid verdict and neve
   // Still down on the first retry: final store_failed again, no call.
   const second = await runReview(deps(store, call, record), job());
   assert.equal(second.reason, "review-store_failed");
-  assert.deepEqual(second.unstored, { projectId: "p1", headSha: HEAD, round: 0, verdict: PASS });
+  assert.deepEqual(second.unstored, { projectId: PID, headSha: HEAD, round: 0, verdict: PASS });
   down = false;
   const third = await runReview(deps(store, call, record), job());
   assert.deepEqual(third, { status: "succeeded", verdict: "PASS", storeErrors: 0 });
@@ -378,4 +381,25 @@ test("a cancelled run that dead-lettered as store_failed still stores its paid v
   const s2 = seeded();
   await runReview({ ...deps(s2, call), prices: null }, job());
   assert.equal(s2.costs[0].usd, 0.12);
+});
+
+test("c1 v4 (design note \"One project identity per job\"): the slug is looked up before the marker; a failed lookup writes nothing and calls nothing", async () => {
+  let calls = 0;
+  const call = async (r) => { calls++; assert.equal(r.projectSlug, "acme"); return { status: "verdict", verdict: PASS, usage: U }; };
+  const down = seeded();
+  const d = { ...deps(down, call), slugOf: async () => { throw new Error("db down"); } };
+  assert.deepEqual(await runReview(d, job()), { status: "lookup_failed" });
+  assert.equal(calls, 0);
+  assert.equal(await down.lastEventSeq("run-1"), 0);
+  assert.equal(down.runs.get("run-1").status, "queued");
+  // A request that names its own project is refused before the marker, and nothing is called.
+  const named = seeded();
+  const out = await runReview(deps(named, call), job({ request: { ...REQ, projectSlug: "other" } }));
+  assert.equal(out.status, "failed");
+  assert.equal(out.reason, "review-bad_input");
+  assert.equal(calls, 0);
+  // The slug sent is the one looked up for the run's project.
+  const ok = seeded();
+  assert.equal((await runReview(deps(ok, call), job())).status, "succeeded");
+  assert.equal(calls, 1);
 });

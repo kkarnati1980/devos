@@ -1,7 +1,7 @@
 // M3.4-c2-a (docs/modules/M3.4.md, design note "A review is a run, and the run records how it ended"): one review
 // call is one M1.5 run. The run row records how the call ended: a stored verdict with its tagged tokens and cost, or a
 // final `error` the queue dead-letters. Nothing here retries a call (decision 8: a review costs money).
-import { ReviewError, parseReviewRequest, runReviewJob, type ReviewJobDeps, type ReviewJobOutcome, type ReviewUsage } from "@devos/review";
+import { ReviewError, parseReviewRequest, runReviewJob, type ReviewJobCommit, type ReviewJobDeps, type ReviewJobOutcome, type ReviewUsage } from "@devos/review";
 import type { CodexPrice, RunErrorType, RunStore } from "@devos/run-engine";
 
 /** The kinds of call the host review service answers (decision 8). c2-a sends `review`; c2-b adds the others. */
@@ -37,6 +37,11 @@ export type ReviewRunResult =
   | { status: "already_finished"; runStatus: "succeeded" | "failed" | "cancelled" | "limit_hit" | "missing" }
   /** M1.5 paused the project (budget): no call, nothing written; the run stays queued until KK resumes it. */
   | { status: "paused" }
+  /**
+   * The project lookup (`deps.slugOf`) failed before the marker: nothing written, nothing sent, the run stays queued and
+   * a later delivery may try again at no cost (design note "One project identity per job", c1 v4's `lookup_failed`).
+   */
+  | { status: "lookup_failed" }
   | { status: "failed"; reason: string; errorType: RunErrorType; retryable: false; storeErrors: number; usage?: ReviewUsage; unstored?: Unstored };
 
 /** Reasons where the request never reached Codex, so nothing was spent. */
@@ -84,7 +89,12 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   if (await store.isProjectPaused(row.projectId)) return { status: "paused" };
   // The whole job is checked before the marker, so a bad job never looks like an interrupted, possibly paid call.
   if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0) return fail(store, runId, "missing_input", "bad_input", {});
-  try { parseReviewRequest(request); } catch (e) { return fail(store, runId, "missing_input", e instanceof ReviewError ? e.code : "bad_input", {}); }
+  // The job's request is the commit without a project (c1 v4): the slug is looked up from the run row's project, once,
+  // here, before the marker, so a failed lookup spends nothing and leaves no event. The request is checked with that slug.
+  if (typeof request !== "object" || request === null || Object.prototype.hasOwnProperty.call(request, "projectSlug")) return fail(store, runId, "missing_input", "bad_input", {});
+  let slug: string;
+  try { slug = await deps.slugOf(projectId); } catch { return { status: "lookup_failed" }; }
+  try { parseReviewRequest({ ...(request as object), projectSlug: slug }); } catch (e) { return fail(store, runId, "missing_input", e instanceof ReviewError ? e.code : "bad_input", {}); }
   let tag: "review" | "standard_selection";
   try { tag = reviewTag(kind); } catch { return fail(store, runId, "missing_input", "bad_kind", {}); }
   if (kind !== "review") return fail(store, runId, "missing_input", "kind_not_supported", {});
@@ -100,7 +110,8 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   try { await store.markRunning(runId); } catch { markErrors = 1; }
   let out: ReviewJobOutcome;
   try {
-    out = await runReviewJob({ call: deps.call, record: deps.record }, { projectId, round, request });
+    // The job gets the slug already looked up, so its own lookup cannot fail or answer another project after the marker.
+    out = await runReviewJob({ slugOf: async () => slug, call: deps.call, record: deps.record }, { projectId, round, request: request as ReviewJobCommit });
   } catch (e) {
     // runReviewJob throws only for a bad job, before any call (checked above, so not expected): a final `missing_input`,
     // with every write caught, since the marker is already written.
@@ -110,7 +121,7 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // From here on nothing may throw: each write is caught and counted.
   const errs = { n: markErrors };
   const safe = async (fn: () => Promise<unknown>): Promise<void> => { try { await fn(); } catch { errs.n += 1; } };
-  const usage = out.usage ?? null;
+  const usage = "usage" in out ? out.usage : null;
   if (usage) {
     await safe(() => store.addTelemetry(runId, {
       turn: 1, model: usage.model, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
