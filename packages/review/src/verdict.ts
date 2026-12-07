@@ -1,4 +1,4 @@
-// M3.4-a (docs/modules/M3.4.md, decisions 2 and 3): M0.3's verdict schema, unchanged, and the verdict-per-SHA rule.
+// M3.4-a (docs/modules/M3.4.md, decisions 2 and 3): M0.3's verdict schema (plus two storage rules, Codex PR392-r1), and the verdict-per-SHA rule.
 import { ReviewError } from "./errors.js";
 
 export type Severity = "high" | "medium" | "low";
