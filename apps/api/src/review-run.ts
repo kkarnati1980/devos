@@ -112,13 +112,14 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // here, before the marker, so a failed lookup spends nothing and leaves no event. The request is checked with that slug.
   const req = copyRequest(request);
   if (!req || Object.prototype.hasOwnProperty.call(req, "projectSlug")) return fail(store, runId, "missing_input", "bad_input", {});
+  // The kind is checked before the lookup, so a refused kind is final even while the lookup fails.
+  let tag: "review" | "standard_selection";
+  try { tag = reviewTag(kind); } catch { return fail(store, runId, "missing_input", "bad_kind", {}); }
+  if (kind !== "review") return fail(store, runId, "missing_input", "kind_not_supported", {});
   let slug: string;
   try { slug = await deps.slugOf(projectId); } catch { return { status: "lookup_failed" }; }
   let headSha: string;
   try { headSha = parseReviewRequest({ ...req, projectSlug: slug }).head; } catch (e) { return fail(store, runId, "missing_input", e instanceof ReviewError ? e.code : "bad_input", {}); }
-  let tag: "review" | "standard_selection";
-  try { tag = reviewTag(kind); } catch { return fail(store, runId, "missing_input", "bad_kind", {}); }
-  if (kind !== "review") return fail(store, runId, "missing_input", "kind_not_supported", {});
   // A failed marker write (another worker took seq 1, or the store is down) ends this delivery without writing or
   // calling: the run belongs to whoever wrote the marker, and nothing was spent. The marker comes before
   // `markRunning`, so a delivery that does not own the run leaves the row exactly as it was.
@@ -231,16 +232,21 @@ async function fail(
   const message = `review-${reason}`;
   // Before the call (no `safe`), a write failure may throw: nothing was spent, so a retry costs nothing.
   const run = safe ?? (async (fn: () => Promise<unknown>) => { await fn(); });
-  await run(() => store.recordError(runId, type, message, false, true));
   // After a call (`at` set), the error event names the head and round it is for, so c2-b's driver can read it as that
   // head's error round (`nextStep`); a paid verdict that could not be stored travels with it (`unstored`).
+  // Design note "The head's error event is written first": it is the durable record, so it comes before the error row
+  // and the row's end. If it cannot be written, nothing else is: the row stays `running` with the marker as its newest
+  // event, and the next delivery records the error for that head from the marker (`review-interrupted`), never a call.
   if (at || extra.unstored) {
     const payload = { reason: message, ...(at ? { headSha: at.headSha, round: at.round } : {}), ...(extra.unstored ? { unstored: extra.unstored } : {}) };
+    const before = errs.n;
     await run(async () => {
       const seq = (await store.lastEventSeq(runId)) + 1;
       await store.appendEvent({ runId, seq, ts: Date.now(), type: "error", payload });
     });
+    if (errs.n > before) return { status: "failed", reason: message, errorType: type, retryable: false, storeErrors: errs.n, ...extra };
   }
+  await run(() => store.recordError(runId, type, message, false, true));
   await run(() => store.finishRun(runId, "failed", turns, message));
   return { status: "failed", reason: message, errorType: type, retryable: false, storeErrors: errs.n, ...extra };
 }

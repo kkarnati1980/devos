@@ -464,3 +464,29 @@ test("usage the run store cannot hold (int4) is bad_reply: nothing stored, the e
   assert.equal(store.telemetry.length, 0);
   assert.deepEqual(store.costs.map((c) => c.usd), [0.12]);
 });
+
+test("a failed write of the head's error event ends nothing: the next delivery stores the error for that head, no call", async () => {
+  const store = seeded();
+  const append = store.appendEvent.bind(store);
+  let n = 0;
+  store.appendEvent = async (e) => { n++; if (n === 2) throw new Error("db down"); return append(e); };
+  const out = await runReview(deps(store, async () => ({ status: "error", reason: "timeout" })), job({ round: 1 }));
+  assert.equal(out.reason, "review-timeout");
+  assert.equal(out.storeErrors, 1);
+  assert.equal(store.runs.get("run-1").status, "running");
+  assert.equal(store.errors.length, 0);
+  let calls = 0;
+  const again = await runReview(deps(store, async () => { calls++; return { status: "error", reason: "closed" }; }), job({ round: 1 }));
+  assert.equal(calls, 0);
+  assert.equal(again.reason, "review-interrupted");
+  assert.deepEqual(store.events.filter((e) => e.type === "error").map((e) => e.payload), [{ reason: "review-interrupted", headSha: HEAD, round: 1 }]);
+  assert.equal(store.runs.get("run-1").status, "failed");
+});
+
+test("a refused kind is final even while the project lookup fails", async () => {
+  const store = seeded();
+  const d = { ...deps(store, async () => { throw new Error("no call"); }), slugOf: async () => { throw new Error("db down"); } };
+  const out = await runReview(d, job({ kind: "challenge" }));
+  assert.equal(out.status, "failed");
+  assert.equal(out.reason, "review-kind_not_supported");
+});
