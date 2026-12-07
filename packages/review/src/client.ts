@@ -48,7 +48,33 @@ const MAX_ROUND = 1000;
 /** The fixed request (decision 8). Part c1 sends `kind: "review"` only; challenge and tie-break come with part c2. */
 export interface ReviewRequest { projectSlug: string; base: string; head: string; contract: string; kind: "review" }
 export type ReviewErrorReason = "refused" | "timeout" | "closed" | "too_large" | "bad_reply" | "bad_verdict" | "service_error";
-export type ReviewCallResult = { status: "verdict"; verdict: Verdict } | { status: "error"; reason: ReviewErrorReason };
+/** M3.4-c2 (design note "A review is a run"): the tokens the call spent, so M1.5 telemetry can tag them (AT11). */
+/** `inputTokens` excludes cached input (as M1.5's Codex adapter); cached input is `cacheReadTokens` only. */
+export interface ReviewUsage { model: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }
+/** A `bad_verdict` answer still carries the usage the service reported: that review was paid for (c2-a pre-review). */
+export type ReviewCallResult =
+  | { status: "verdict"; verdict: Verdict; usage: ReviewUsage }
+  | { status: "error"; reason: "bad_verdict"; usage: ReviewUsage }
+  | { status: "error"; reason: ReviewErrorReason };
+const USAGE_KEYS = ["model", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const;
+
+/**
+ * Reads a usage object once into its own copy with the strict reader: exactly the five keys, `model` 1..100 characters,
+ * every count a non-negative safe integer (never -0). Anything else throws `ReviewError("bad_input")`; callers turn that
+ * into `bad_reply`, because a review whose spend cannot be tagged would hide its cost.
+ */
+export function parseUsage(raw: unknown): ReviewUsage {
+  let vals: unknown[];
+  try { vals = readExact(raw, USAGE_KEYS, "usage"); } catch (e) {
+    if (e instanceof ReviewError) throw e;
+    throw new ReviewError("bad_input", "reading usage threw");
+  }
+  const [model, ...counts] = vals;
+  if (typeof model !== "string" || model.length === 0 || model.length > 100) throw new ReviewError("bad_input", "usage.model must be 1..100 characters");
+  if (!counts.every((n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && !Object.is(n, -0))) throw new ReviewError("bad_input", "usage counts must be non-negative integers");
+  const [inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens] = counts as number[];
+  return Object.freeze({ model, inputTokens: inputTokens!, outputTokens: outputTokens!, cacheReadTokens: cacheReadTokens!, cacheWriteTokens: cacheWriteTokens! });
+}
 
 /** Reads the request once into its own copy (M3.3 design note "One read per input value") and checks every field. */
 export function parseReviewRequest(raw: unknown): ReviewRequest {
@@ -168,10 +194,12 @@ function readAnswer(line: Buffer, head: string): ReviewCallResult {
   const a = v as Record<string, unknown>;
   const keys = Object.keys(a).sort().join(",");
   if (a.ok === false && keys === "error,ok" && typeof a.error === "string") return { status: "error", reason: "service_error" };
-  if (a.ok !== true || keys !== "ok,verdict") return { status: "error", reason: "bad_reply" };
+  if (a.ok !== true || keys !== "ok,usage,verdict") return { status: "error", reason: "bad_reply" };
+  let usage: ReviewUsage;
+  try { usage = parseUsage(a.usage); } catch { return { status: "error", reason: "bad_reply" }; }
   // The verdict inside the answer is an object, never JSON text (which `parseVerdict` would decode a second time).
-  if (typeof a.verdict === "string") return { status: "error", reason: "bad_verdict" };
-  try { return { status: "verdict", verdict: parseVerdict(a.verdict, head) }; } catch { return { status: "error", reason: "bad_verdict" }; }
+  if (typeof a.verdict === "string") return { status: "error", reason: "bad_verdict", usage };
+  try { return { status: "verdict", verdict: parseVerdict(a.verdict, head), usage }; } catch { return { status: "error", reason: "bad_verdict", usage }; }
 }
 
 /**
@@ -193,10 +221,11 @@ export type ReviewJobCommit = Omit<ReviewRequest, "projectSlug">;
  * can hold) is also before the call, and a retry would get the same answer.
  */
 export type ReviewJobOutcome =
-  | { status: "stored"; verdict: Verdict["verdict"] }
+  | { status: "stored"; verdict: Verdict["verdict"]; usage: ReviewUsage }
+  | { status: "error"; reason: "bad_verdict"; retry: false; usage: ReviewUsage }
   | { status: "error"; reason: ReviewErrorReason | "bad_call" | "bad_project"; retry: false }
   | { status: "error"; reason: "lookup_failed"; retry: true }
-  | { status: "error"; reason: "store_failed"; retry: false; unstored: { projectId: string; headSha: string; round: number; verdict: Verdict } };
+  | { status: "error"; reason: "store_failed"; retry: false; usage: ReviewUsage; unstored: { projectId: string; headSha: string; round: number; verdict: Verdict } };
 const REASONS: readonly string[] = ["refused", "timeout", "closed", "too_large", "bad_reply", "bad_verdict", "service_error"];
 
 /**
@@ -246,13 +275,20 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   // exactly `status` and `reason`, a verdict result exactly `status` and `verdict`. An own `reason: undefined` beside a
   // verdict is an extra key, so `bad_reply`.
   let r: Map<string, unknown>;
-  try { r = readFields(res, ["status"], "result", ["reason", "verdict"]); } catch { return { status: "error", reason: "bad_reply", retry: false }; }
+  // M3.4-c2-a: a verdict result also has exactly `usage`; a `bad_verdict` error carries `usage` (that review was paid for).
+  try { r = readFields(res, ["status"], "result", ["reason", "verdict", "usage"]); } catch { return { status: "error", reason: "bad_reply", retry: false }; }
   const status = r.get("status");
+  if (status === "error" && r.size === 3 && r.get("reason") === "bad_verdict" && r.has("usage")) {
+    try { return { status: "error", reason: "bad_verdict", retry: false, usage: parseUsage(r.get("usage")) }; } catch { return { status: "error", reason: "bad_reply", retry: false }; }
+  }
   if (status === "error" && r.size === 2 && r.has("reason")) {
     const reason = r.get("reason");
     return { status: "error", reason: typeof reason === "string" && REASONS.includes(reason) ? (reason as ReviewErrorReason) : "bad_reply", retry: false };
   }
-  if (status !== "verdict" || r.size !== 2 || !r.has("verdict")) return { status: "error", reason: "bad_reply", retry: false };
+  if (status !== "verdict" || r.size !== 3 || !r.has("verdict") || !r.has("usage")) return { status: "error", reason: "bad_reply", retry: false };
+  // The spend is read once into its own frozen copy before the verdict; a verdict without valid usage is `bad_reply`.
+  let usage: ReviewUsage;
+  try { usage = parseUsage(r.get("usage")); } catch { return { status: "error", reason: "bad_reply", retry: false }; }
   const rawVerdict = r.get("verdict");
   // The call is injected: its verdict is checked again for exactly this head before it is stored.
   let verdict: Verdict;
@@ -261,7 +297,7 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   try {
     if (typeof rawVerdict === "string") throw new ReviewError("bad_verdict", "an injected verdict is an object, never JSON text");
     verdict = parseVerdict(rawVerdict, head);
-  } catch { return { status: "error", reason: "bad_verdict", retry: false }; }
+  } catch { return { status: "error", reason: "bad_verdict", retry: false, usage }; }
   // Pre-review of the PR396-r3 fix (medium, same class as "parseVerdict validates its own copy"): `record` is injected, so
   // it gets a deeply frozen copy of the row, and `store_failed` carries another fresh copy built from this job's locals.
   // Nothing `record` does to its argument can change the key or the verdict that c2's store retry writes.
@@ -276,6 +312,6 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   Object.freeze(frozen);
   // Built before `record` runs, so nothing `record` changes (its argument or a shared prototype) can reach this copy.
   const unstored = rowOf();
-  try { await deps.record(frozen); } catch { return { status: "error", reason: "store_failed", retry: false, unstored }; }
-  return { status: "stored", verdict: verdict.verdict };
+  try { await deps.record(frozen); } catch { return { status: "error", reason: "store_failed", retry: false, usage, unstored }; }
+  return { status: "stored", verdict: verdict.verdict, usage };
 }
