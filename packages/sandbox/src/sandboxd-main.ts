@@ -39,9 +39,13 @@ const line = (e: Record<string, unknown>): void => { process.stderr.write(`${JSO
 // logged, and the periodic sweep removes the objects once they age out.
 const bindFailed = sweepBindDirs(SOCKET);
 if (bindFailed > 0) line({ event: "sandboxd-bind-sweep-failed", count: bindFailed });
-// Pre-review c2-b-i (medium): the previous process's key copies go too, so no key outlives a launcher restart.
-const keyFailed = sweepKeyDirs(KEY_RUN_ROOT);
-if (keyFailed > 0) line({ event: "sandboxd-key-sweep-failed", count: keyFailed });
+// Pre-review c2-b-i (medium): the previous process's key copies go too, so no key outlives a launcher restart. Codex
+// PR391-r1 (medium): a key copy that cannot be removed fails the start closed (systemd restarts the unit, which retries
+// the sweep), because no later sweep of this process would know that run (design note "A restart leaves no orphan").
+if (sweepKeyDirs(KEY_RUN_ROOT) > 0) {
+  process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "keys" })}\n`);
+  process.exit(1);
+}
 try {
   const r = await launcher.startupSweep();
   line({ event: "sandboxd-startup-sweep", removed: r.removed.length, failed: r.failed });

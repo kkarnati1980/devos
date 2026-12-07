@@ -1198,3 +1198,24 @@ test("AT8 (c2-b, c1 pre-review low): open connections are capped; one beyond the
   const fourth = await askOn(sockPath, clients, (c) => c.end(`${JSON.stringify({ op: "list" })}\n`));
   assert.equal(fourth, '{"ok":true,"runs":[]}\n');
 });
+
+test("AT8 (Codex PR391-r1, design note \"A slow answer holds few places\"): one cancel per run waits for cleanup; another answers cancel_pending at once", { timeout: 20_000 }, async () => {
+  // The proxy removal hangs until released, so the first cancel waits on cleanup.
+  let release;
+  const hang = new Promise((r) => { release = r; });
+  const fd = fakeDocker((argv) => (argv[0] === "rm" && String(argv.at(-1)).endsWith("-proxy") ? hang.then(() => ({ code: 0, stdout: "", timeout: false })) : null));
+  const { l } = launcher(fd);
+  assert.equal((await l.handle(start(1))).ok, true);
+  const first = l.handle({ op: "cancel", runId: run(1) });
+  for (let i = 0; i < 200 && l.runs.get(run(1)).state !== "cleaning"; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(l.runs.get(run(1)).state, "cleaning");
+  // A second and third cancel of the same run answer at once, without waiting.
+  for (let i = 0; i < 2; i++) assert.deepEqual(await l.handle({ op: "cancel", runId: run(1) }), { ok: false, error: "cancel_pending", runId: run(1) });
+  // Status, list and a cancel of an unknown run are not held either.
+  assert.equal((await l.handle({ op: "status", runId: run(1) })).state, "cleaning");
+  assert.deepEqual(await l.handle({ op: "cancel", runId: run(2) }), { ok: true, runId: run(2) });
+  release();
+  assert.deepEqual(await first, { ok: true, runId: run(1) });
+  // Once the waiting cancel has its answer, a repeat is the plain idempotent cancel again.
+  assert.deepEqual(await l.handle({ op: "cancel", runId: run(1) }), { ok: true, runId: run(1) });
+});

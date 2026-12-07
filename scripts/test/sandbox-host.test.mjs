@@ -279,6 +279,8 @@ test("c2-b: the entry point sweeps bind directories and runs the start-up sweep 
   const src = readFileSync(new URL("../../packages/sandbox/src/sandboxd-main.ts", import.meta.url), "utf8");
   const binds = src.indexOf("sweepBindDirs(SOCKET)");
   const keys = src.indexOf("sweepKeyDirs(KEY_RUN_ROOT)");
+  // Codex PR391-r1 (medium): a key copy that cannot be removed fails the start closed, before anything else runs.
+  assert.match(src, /^if \(sweepKeyDirs\(KEY_RUN_ROOT\) > 0\) \{\n  process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason: "keys" \}\)\}\\n`\);\n  process\.exit\(1\);\n\}$/m);
   const startup = src.indexOf("await launcher.startupSweep()");
   const listen = src.search(/^listenPrivate\(server, SOCKET\)/m);
   assert.ok(binds > 0 && keys > binds && startup > keys && listen > startup, "bind and key sweeps, then start-up sweep, then listen");

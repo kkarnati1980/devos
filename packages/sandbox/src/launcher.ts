@@ -534,6 +534,8 @@ export class Launcher {
   readonly #idleMs: number;
   readonly #totalMs: number;
   readonly #maxConns: number;
+  /** Runs with a cancel waiting for their cleanup (design note "A slow answer holds few places"). */
+  readonly #cancelling = new Set<string>();
   /** True until the first request or the start-up sweep: only a fresh launcher may run the start-up sweep. */
   #fresh = true;
   readonly #cat: Catalogue;
@@ -735,7 +737,14 @@ export class Launcher {
     }
     if (req.op === "cancel") {
       const r = this.runs.get(req.runId);
-      if (r && r.state !== "ended") await r.end("cancel");
+      if (r && r.state !== "ended") {
+        // Design note "A slow answer holds few places" (Codex PR391-r1, medium): at most one cancel per run waits for its
+        // cleanup; another cancel of that run answers `cancel_pending` at once. Starts beyond the cap answer `busy` at
+        // once, so at most 2 × caps.concurrent connections (4) ever wait on a slow answer, well inside the 16-place cap.
+        if (this.#cancelling.has(req.runId)) return { ok: false, error: "cancel_pending", runId: req.runId };
+        this.#cancelling.add(req.runId);
+        try { await r.end("cancel"); } finally { this.#cancelling.delete(req.runId); }
+      }
       // Codex PR376-r1: success only once the run's end is confirmed.
       if (r && r.state === "cleanup-failed") return { ok: false, error: "cleanup-failed", runId: req.runId };
       return { ok: true, runId: req.runId };
