@@ -68,7 +68,7 @@ test("AT10: an upheld finding the Builder still disputes raises one decision car
   const cards = [...store.cards.values()];
   assert.equal(cards.length, 1);
   assert.equal(cards[0].action, DISPUTE_CARD_ACTION);
-  assert.equal(cards[0].target, disputeTarget(PR, B, "F2"));
+  assert.equal(cards[0].target, disputeTarget(PR, B, 1, "F2"));
   assert.equal(cards[0].gate, "decision");
   assert.equal(cards[0].projectId, PR.projectId);
   assert.equal(cards[0].status, "pending");
@@ -115,12 +115,13 @@ test("a malformed history or PR is refused before anything is enqueued or raised
 test("card targets are *-free, at most 200 characters, and distinct for distinct findings; job keys ignore the round count", () => {
   const long = "x".repeat(300);
   for (const f of ["F1", "a*b", "a b", long, `${long}y`]) {
-    const t = disputeTarget(PR, A, f);
+    const t = disputeTarget(PR, A, 0, f);
     assert.ok(t.length <= 200 && !t.includes("*"), t);
   }
-  assert.notEqual(disputeTarget(PR, A, "a*b"), disputeTarget(PR, A, "a_b"));
-  assert.notEqual(disputeTarget(PR, A, "F2"), disputeTarget(PR, B, "F2"));
-  assert.notEqual(disputeTarget(PR, A, long), disputeTarget(PR, A, `${long}y`));
+  assert.notEqual(disputeTarget(PR, A, 0, "a*b"), disputeTarget(PR, A, 0, "a_b"));
+  assert.notEqual(disputeTarget(PR, A, 0, "F2"), disputeTarget(PR, B, 0, "F2"));
+  assert.notEqual(disputeTarget(PR, A, 0, "F2"), disputeTarget(PR, A, 3, "F2"));
+  assert.notEqual(disputeTarget(PR, A, 0, long), disputeTarget(PR, A, 0, `${long}y`));
   const r = { projectId: "11111111-1111-4111-8111-111111111111", prNumber: 7, head: A, kind: "review", round: 1 };
   assert.equal(jobKeyOf(r), jobKeyOf({ ...r, round: 2 }));
   assert.notEqual(jobKeyOf(r), jobKeyOf({ ...r, head: B }));

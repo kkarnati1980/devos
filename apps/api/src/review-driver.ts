@@ -85,9 +85,9 @@ async function ensureCard(deps: DriverDeps, input: CardInput): Promise<CardOutco
  * A finding id is unique only within its round, so the ruled round's head SHA is part of the key: a later dispute on a
  * reused id gets its own card, and a repeated `advance` on the same dispute finds the card it raised.
  */
-export function disputeTarget(pr: PrRef, roundSha: string, finding: string): string {
+export function disputeTarget(pr: PrRef, roundSha: string, roundIndex: number, finding: string): string {
   const clean = finding.replace(/[*\s]+/g, "_");
-  const base = `project ${pr.projectId} PR ${pr.prNumber} round ${roundSha.slice(0, 12)} finding `;
+  const base = `project ${pr.projectId} PR ${pr.prNumber} round ${roundIndex}@${roundSha.slice(0, 12)} finding `;
   const full = base + clean;
   if (full.length <= ACTION_MAX && clean === finding) return full;
   // A long or rewritten id is keyed by its hash, so two different findings never share a card.
@@ -161,9 +161,9 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
       // The one tie-break ended without a ruling (and its round never changes the key): KK decides, so the PR is never
       // left at `tie-break` with nothing running.
       const card = await ensureCard(deps, {
-        gate: "decision", action: TIEBREAK_FAILED_ACTION, target: disputeTarget(pr, req.head, "tie-break"), projectId: pr.projectId,
+        gate: "decision", action: TIEBREAK_FAILED_ACTION, target: disputeTarget(pr, req.head, req.tieBreak?.round ?? -1, "tie-break"), projectId: pr.projectId,
         reason: `The second reviewer could not settle the disputed review findings of pull request ${pr.prNumber}: its one attempt ended without a ruling, and it is not retried automatically because each attempt costs money. ` +
-          "Approve to allow one more attempt by the second reviewer; reject to leave the pull request for the builder to change.",
+          "Approve to allow one more attempt by the second reviewer; reject to keep the pull request blocked until it is split or replaced.",
         consequence: "The pull request does not merge until this is decided; other work carries on.",
       });
       return { step, enqueued: false, jobKey, blocked: "run_ended", card };
@@ -190,7 +190,7 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
     const failed: { finding: string; code: string }[] = [];
     for (const finding of findings) {
       const out = await ensureCard(deps, {
-        gate: "decision", action: DISPUTE_CARD_ACTION, target: disputeTarget(pr, roundSha, finding), projectId: pr.projectId,
+        gate: "decision", action: DISPUTE_CARD_ACTION, target: disputeTarget(pr, roundSha, tb.round, finding), projectId: pr.projectId,
         reason: `The reviewer and the builder disagree on review finding ${finding} of pull request ${pr.prNumber}. ` +
           "An independent second reviewer agreed with the finding, and the builder still disputes it. Please decide: fix it, or accept the change as it is.",
         consequence: "The pull request does not merge until this is decided; other work carries on.",
