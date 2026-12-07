@@ -48,6 +48,24 @@ test("finishOpenRun: a missing row is false; an open status is refused before an
   assert.equal(s.runs.get("r1").status, "running");
 });
 
+test("markRunningIfOpen marks only an open row running and reports it", async () => {
+  for (const open of ["queued", "running"]) {
+    const s = storeWith(open);
+    assert.equal(await s.markRunningIfOpen("r1"), true);
+    assert.equal(s.runs.get("r1").status, "running");
+  }
+  for (const ended of ["succeeded", "failed", "limit_hit", "cancelled"]) {
+    const s = storeWith(ended);
+    assert.equal(await s.markRunningIfOpen("r1"), false, ended);
+    assert.equal(s.runs.get("r1").status, ended);
+  }
+  assert.equal(await storeWith("queued").markRunningIfOpen("nope"), false);
+  const s = storeWith("queued");
+  s.failMarkRunningTimes = 1;
+  await assert.rejects(s.markRunningIfOpen("r1"), /store-down/);
+  assert.equal(s.runs.get("r1").status, "queued");
+});
+
 test("finishOpenRun: a store failure throws and writes nothing", async () => {
   const s = storeWith("running");
   s.failFinishOpenTimes = 1;

@@ -69,6 +69,11 @@ export interface RunStore {
    * "Only an open run is ended").
    */
   finishOpenRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<boolean>;
+  /**
+   * Marks the run `running` only while its row is open (`queued` or `running`), atomically in one transaction (its first
+   * `startedAt` kept). Resolves true when the row is open and now running, false when it was ended (or is missing).
+   */
+  markRunningIfOpen(runId: string): Promise<boolean>;
   isProjectPaused(projectId: string): Promise<boolean>;
   pauseProject(projectId: string): Promise<void>;
   raiseCard(card: CardRow): Promise<string>;
@@ -165,6 +170,18 @@ export class MemoryRunStore implements RunStore {
   }
   /** Test hook: throw on the next n finishOpenRun calls (separate from finishRun's). */
   failFinishOpenTimes = 0;
+  /** Test hook: throw on the next n markRunningIfOpen calls. */
+  failMarkRunningTimes = 0;
+  async markRunningIfOpen(runId: string) {
+    if (this.failMarkRunningTimes > 0) {
+      this.failMarkRunningTimes -= 1;
+      throw new Error("store-down");
+    }
+    const r = this.runs.get(runId);
+    if (!r || !OPEN_RUN_STATUSES.includes(r.status)) return false;
+    r.status = "running";
+    return true;
+  }
   async finishOpenRun(runId: string, status: RunStatus, turns: number, error?: string) {
     assertEndStatus(status);
     if (this.failFinishOpenTimes > 0) {

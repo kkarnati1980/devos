@@ -103,6 +103,24 @@ test("DB: finishOpenRun ends only an open row, in one conditional write, and rep
   const end = (await db.run.findUnique({ where: { id: h.runId } })).status;
   assert.equal(end, res[0] ? "succeeded" : "limit_hit");
 
+  // markRunningIfOpen: an open row is marked running once (its first startedAt kept); an ended row is left as it is.
+  const m = await runFixture(db);
+  assert.equal(await store.markRunningIfOpen(m.runId), true);
+  const started = (await db.run.findUnique({ where: { id: m.runId } })).startedAt;
+  assert.ok(started);
+  assert.equal(await store.markRunningIfOpen(m.runId), true);
+  assert.equal((await db.run.findUnique({ where: { id: m.runId } })).startedAt.getTime(), started.getTime());
+  await store.finishRun(m.runId, "cancelled", 0, "cancelled:kk");
+  assert.equal(await store.markRunningIfOpen(m.runId), false);
+  assert.equal((await db.run.findUnique({ where: { id: m.runId } })).status, "cancelled");
+  // A resumed run (open, startedAt already set) keeps that time; a missing row is false.
+  const r = await runFixture(db);
+  const t0 = new Date("2026-01-01T00:00:00Z");
+  await db.run.update({ where: { id: r.runId }, data: { status: "queued", startedAt: t0 } });
+  assert.equal(await store.markRunningIfOpen(r.runId), true);
+  assert.equal((await db.run.findUnique({ where: { id: r.runId } })).startedAt.getTime(), t0.getTime());
+  assert.equal(await store.markRunningIfOpen("00000000-0000-0000-0000-000000000000"), false);
+
   // An open status is refused before any write; a missing row is false.
   await assert.rejects(store.finishOpenRun(f.runId, "running", 0), /finish-status-not-an-end/);
   assert.equal(await store.finishOpenRun("00000000-0000-0000-0000-000000000000", "succeeded", 0), false);
