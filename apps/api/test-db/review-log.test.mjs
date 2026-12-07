@@ -142,11 +142,12 @@ test("runState: null before enqueue, active while open, stored once the verdict 
   await store.append(pr, { kind: "round", round: 1, head, runId: r1, jobKey: k1 });
   assert.equal(await store.runState(k1), "ended");
 
+  // The Builder's answers come before the tie-break is enqueued (pre-review c2-b-2b-2 H1).
+  await store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed" });
   const kt = key();
   const rt = await run(p, "cancelled");
   await store.append(pr, { kind: "tiebreak", round: 0, attempt: 1, runId: rt, jobKey: kt });
   assert.equal(await store.runState(kt), "ended");
-  await store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed" });
   await store.append(pr, { kind: "ruling", round: 0, rulings: [{ finding: "F1", outcome: "upheld" }] });
   assert.equal(await store.runState(kt), "stored");
 });
@@ -175,6 +176,9 @@ test("c2-b-2b-2: a later tie-break attempt has its own entry and decision, and o
     VALUES (${p.id}::uuid, 11, 'tiebreak', 0, 'attempt-4', ${key()}, ${await run(p, "queued")}::uuid, '{}'::jsonb)`, /review_log_finding_check/);
   const rows = await db.$queryRaw`SELECT "finding", "payload" FROM "review_log" WHERE "project_id" = ${p.id}::uuid AND "kind" = 'tiebreak' ORDER BY "finding"`;
   assert.deepEqual(rows, [{ finding: "", payload: { attempt: 1 } }, { finding: "attempt-2", payload: { attempt: 2 } }]);
+  // Pre-review H1: once a tie-break of round 0 is enqueued, a new answer to round 0 is refused (its ruling would be
+  // unstorable); an answer already logged is still the same row.
+  await assert.rejects(store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed" }), { code: "review-log-conflict" });
   // The history still folds: tie-break run entries are not rounds.
   assert.equal((await store.history(pr, head, null)).rounds.length, 1);
 });

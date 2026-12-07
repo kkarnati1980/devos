@@ -20,7 +20,7 @@ function racingDb(kind) {
       const sql = strings.join("?");
       if (sql.includes("set_config")) return [{}];
       if (sql.includes("WHERE \"job_key\"")) {
-        return [{ project_id: PROJECT, pr_number: 1, kind, round: 0, finding: "", job_key: JOB, run_id: RUN, payload: kind === "round" ? { head: A } : { attempt: 1 } }];
+        return [{ project_id: PROJECT, pr_number: 1, kind, round: 0, finding: "", job_key: JOB, run_id: RUN, payload: kind === "round" ? { head: A } : {} }];
       }
       if (sql.includes("FROM \"run\"")) { const out = [{ id: RUN, status: committed ? "succeeded" : "running" }]; committed = true; return out; }
       if (sql.includes("review_verdict") || sql.includes("'ruling'")) { const out = committed ? [{ found: 1 }] : []; committed = true; return out; }
@@ -30,6 +30,7 @@ function racingDb(kind) {
   return { $transaction: (fn) => fn(tx) };
 }
 
+// A tie-break row written before attempts existed (payload {}) still reads as attempt 1 (pre-review c2-b-2b-2 L2).
 test("runState reads the run row before the result, so a result stored as the run ends is never read as ended", async () => {
   for (const kind of ["round", "tiebreak"]) {
     assert.equal(await new PrismaReviewLogStore(racingDb(kind)).runState(JOB), "stored", kind);

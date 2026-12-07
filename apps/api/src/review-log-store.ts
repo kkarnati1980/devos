@@ -94,7 +94,14 @@ function entryOf(r: Row): LogEntry {
   const p = (r.payload && typeof r.payload === "object" ? r.payload : {}) as Record<string, unknown>;
   const raw: Record<string, unknown> = { kind: r.kind, round: r.round };
   if (r.kind === "round") Object.assign(raw, { head: p.head, runId: r.run_id, jobKey: r.job_key });
-  else if (r.kind === "tiebreak") Object.assign(raw, { attempt: p.attempt, runId: r.run_id, jobKey: r.job_key });
+  else if (r.kind === "tiebreak") {
+    // Pre-review (c2-b-2b-2) L2: the attempt is read from the `finding` column ('' = 1, 'attempt-n' = n), so a row written
+    // before attempts existed (payload {}) still reads as attempt 1; a payload attempt that disagrees is refused.
+    const m = /^attempt-([2-9])$/.exec(r.finding);
+    const attempt = r.finding === "" ? 1 : m ? Number(m[1]) : NaN;
+    if (p.attempt !== undefined && p.attempt !== attempt) throw new ReviewLogError("review-log-inconsistent");
+    Object.assign(raw, { attempt, runId: r.run_id, jobKey: r.job_key });
+  }
   else if (r.kind === "ruling") raw.rulings = p.rulings;
   else Object.assign(raw, { finding: r.finding, response: p.response, builder: p.builder, decision: p.decision });
   try {
@@ -159,6 +166,11 @@ export class PrismaReviewLogStore {
         const loaded = await load(tx, pr);
         const lastHead = [...loaded.entries].reverse().find((e): e is Extract<LogEntry, { kind: "round" }> => e.kind === "round")?.head ?? "0".repeat(40);
         const known = loaded.entries.some((e) => same(e, entry));
+        // Pre-review (c2-b-2b-2) H1: once a tie-break of round R is enqueued, Opus rules on the disputes it was given; a
+        // new answer to round R would leave a finding without a ruling, so the paid ruling could never be stored.
+        if (!known && entry.kind === "response" && loaded.entries.some((e) => e.kind === "tiebreak" && e.round === entry.round)) {
+          throw new ReviewLogError("review-log-conflict");
+        }
         if (!known) {
           try {
             historyFromLog({ head: lastHead, ci: null, entries: [...loaded.entries, entry], verdicts: loaded.verdicts, runs: loaded.runs });

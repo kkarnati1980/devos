@@ -1,6 +1,6 @@
 // M3.4-c2-b-2b-2 (docs/modules/M3.4.md, "Decisions made while building c2-b-2b-2"): the two ways a review's history
 // gains input that is not a run's result.
-// - The Builder's answers (`recordBuilderResponse`): `accepted` / `disputed` on a finding of a round, and `fixing` /
+// - The Builder's answers (`recordBuilderResponses`, all answers of one call written before one advance): `accepted` / `disputed` on a finding of a round, and `fixing` /
 //   `disputing` on a finding Opus upheld. The Builder runs in M1.5's worker process (M3.2), so this is an in-process
 //   port, not an HTTP route: no agent holds an API credential, and KK's session routes are not for agents.
 // - KK's decisions on review cards (`syncReviewCards`): a decided `review.dispute` card becomes one `kk_decision` entry
@@ -32,30 +32,45 @@ const errCode = (e: unknown): string => {
   return typeof c === "string" && /^[a-z0-9_-]{1,64}$/.test(c) ? c : "failed";
 };
 
+/** At most this many answers in one call (a round holds at most 100 findings, each with an answer and a side). */
+export const RESPONSES_MAX = 200;
+
+export type ResponseOutcome = "inserted" | "existing" | { refused: string };
+
 /**
- * Records one Builder answer, then advances the PR once. The store checks the entry against the PR's log (a late
- * dispute after its round's ruling, a finding the verdict does not have, a side on a finding that was not upheld are all
- * `review-log-conflict`), so a refused answer changes nothing and is returned as its code. A failed advance after a
- * recorded answer is reported too; the next sync or Builder call advances the PR again.
+ * Records the Builder's answers for one PR in order, then advances the PR once (pre-review H1: the Builder sends all its
+ * answers to a round in one call, so `advance` never asks for a tie-break on half of them; the store also refuses an
+ * answer to a round whose tie-break is already enqueued). The store checks each entry against the PR's log (a late
+ * dispute, a finding the verdict does not have, a side on a finding that was not upheld are `review-log-conflict`), so a
+ * refused answer changes nothing and is returned as its code; the answers after it are still tried. The PR is advanced
+ * only when at least one answer was recorded; a failed advance is reported, and the next call or sync advances again.
  */
-export async function recordBuilderResponse(
-  deps: ReviewFeedbackDeps, pr: PrRef, input: BuilderResponse,
-): Promise<{ recorded: "inserted" | "existing" } | { refused: string } | { recorded: "inserted" | "existing"; advanceFailed: string }> {
-  const kind = (input as { kind?: unknown } | null)?.kind;
-  if (kind !== "response" && kind !== "ruling_response") return { refused: "review-feedback-bad_kind" };
-  let recorded: "inserted" | "existing";
-  try {
-    // The store copies only the entry's own fields and validates them; a KK or run entry can never come through here.
-    recorded = await deps.log.append(pr, input as LogEntry);
-  } catch (e) {
-    return { refused: errCode(e) };
+export async function recordBuilderResponses(
+  deps: ReviewFeedbackDeps, pr: PrRef, inputs: readonly BuilderResponse[],
+): Promise<{ results: ResponseOutcome[]; advanced: boolean; advanceFailed?: string } | { refused: string }> {
+  if (!Array.isArray(inputs) || inputs.length === 0 || inputs.length > RESPONSES_MAX) return { refused: "review-feedback-bad_input" };
+  const list = Array.from(inputs as unknown[]);
+  for (const input of list) {
+    const kind = (input as { kind?: unknown } | null)?.kind;
+    // Checked before anything is written: a KK or run entry can never come through the Builder's port.
+    if (kind !== "response" && kind !== "ruling_response") return { refused: "review-feedback-bad_kind" };
   }
+  const results: ResponseOutcome[] = [];
+  for (const input of list) {
+    try {
+      // The store copies only the entry's own fields and validates them.
+      results.push(await deps.log.append(pr, input as LogEntry));
+    } catch (e) {
+      results.push({ refused: errCode(e) });
+    }
+  }
+  if (!results.some((r) => r === "inserted" || r === "existing")) return { results, advanced: false };
   try {
     await deps.advance(pr);
   } catch (e) {
-    return { recorded, advanceFailed: errCode(e) };
+    return { results, advanced: false, advanceFailed: errCode(e) };
   }
-  return { recorded };
+  return { results, advanced: true };
 }
 
 /** c2-b-1's card target (`disputeTarget`) read back. Only ids M3.4 itself writes are accepted; anything else is skipped. */
@@ -69,7 +84,11 @@ export function parseReviewTarget(target: string): { pr: PrRef; round: number; f
   return { pr: { projectId: m[1] as string, prNumber }, round: Number(m[3]), finding: m[4] as string };
 }
 
-/** Cards decided this long ago or more were synced by earlier ticks (the sweep runs every few minutes). */
+/**
+ * A PR is advanced, and a refused decision reported, only for cards decided within this window (earlier ticks did it;
+ * the sweep runs every few minutes). A dispute card's decision is still written whatever its age (pre-review L3: a sweep
+ * that was down longer than the window never loses KK's answer), and a newly written one advances its PR.
+ */
 export const SYNC_WINDOW_MS = 7 * 24 * 3600 * 1000;
 /** Per (action, status), at most this many cards are read per tick; more is reported, never silently dropped. */
 export const SYNC_SCAN_MAX = 500;
@@ -78,6 +97,8 @@ const PAGE = 100;
 export interface SyncResult {
   recorded: number;
   existing: number;
+  /** Dispute decisions the log refused for cards decided before the window: reported once, in their window, not again. */
+  stale: number;
   advanced: number;
   /** Cards or PRs that could not be handled this tick, with a fixed code (ids only; never card text). */
   failed: { id: string; code: string }[];
@@ -91,7 +112,7 @@ export interface SyncResult {
  */
 export async function syncReviewCards(deps: ReviewFeedbackDeps): Promise<SyncResult> {
   const now = (deps.now ?? Date.now)();
-  const out: SyncResult = { recorded: 0, existing: 0, advanced: 0, failed: [], truncated: false };
+  const out: SyncResult = { recorded: 0, existing: 0, stale: 0, advanced: 0, failed: [], truncated: false };
   const prs = new Map<string, PrRef>();
   for (const action of [DISPUTE_CARD_ACTION, TIEBREAK_FAILED_ACTION]) {
     for (const status of ["approved", "rejected"] as const) {
@@ -108,22 +129,23 @@ export async function syncReviewCards(deps: ReviewFeedbackDeps): Promise<SyncRes
         }
         for (const card of page) {
           read++;
-          // Cards are listed newest first by creation, not by decision, so a card decided long ago is skipped and the
-          // scan goes on (an older card may have been decided recently); the scan is bounded by SYNC_SCAN_MAX instead.
-          if (!card.decidedAt || now - card.decidedAt.getTime() >= SYNC_WINDOW_MS) continue;
+          // Cards are listed newest first by creation, not by decision; the scan is bounded by SYNC_SCAN_MAX.
+          if (!card.decidedAt) continue;
+          const recent = now - card.decidedAt.getTime() < SYNC_WINDOW_MS;
           const t = parseReviewTarget(card.target);
           // The card's own project must be the target's: a target naming another project is never acted on.
-          if (!t || card.projectId !== t.pr.projectId) { out.failed.push({ id: card.id, code: "review-feedback-bad_target" }); continue; }
+          if (!t || card.projectId !== t.pr.projectId) { if (recent) out.failed.push({ id: card.id, code: "review-feedback-bad_target" }); continue; }
+          let inserted = false;
           if (action === DISPUTE_CARD_ACTION) {
             try {
               const r = await deps.log.append(t.pr, { kind: "kk_decision", round: t.round, finding: t.finding, decision: status === "approved" ? "fix" : "dismiss" });
-              if (r === "inserted") out.recorded++; else out.existing++;
+              if (r === "inserted") { out.recorded++; inserted = true; } else out.existing++;
             } catch (e) {
-              out.failed.push({ id: card.id, code: errCode(e) });
+              if (recent) out.failed.push({ id: card.id, code: errCode(e) }); else out.stale++;
               continue;
             }
           }
-          prs.set(`${t.pr.projectId}#${t.pr.prNumber}`, t.pr);
+          if (recent || inserted) prs.set(`${t.pr.projectId}#${t.pr.prNumber}`, t.pr);
         }
         if (page.length < PAGE) break;
         if (read >= SYNC_SCAN_MAX) { out.truncated = true; break; }
