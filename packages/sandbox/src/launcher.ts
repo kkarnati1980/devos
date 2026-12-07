@@ -4,7 +4,7 @@
 import net from "node:net";
 import { randomBytes } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { parseRequest, readCatalogue, type Catalogue, type StartRequest } from "./schema.js";
+import { parseRequest, readCatalogue, UUID as UUID_SHARED, type Catalogue, type StartRequest } from "./schema.js";
 import { checkImageConfig, sandboxPlan, type SandboxPlan } from "./plan.js";
 
 /** One Docker call's outcome. `timeout` means the child was killed at its limit; nothing is retried. */
@@ -46,6 +46,12 @@ export interface LauncherOptions {
   clock?: LauncherClock;
   /** Ended runs kept for `status` and `list` (tests lower it). */
   maxEnded?: number;
+  /** The host's wall clock in ms since the epoch, compared with Docker's `Created` times by the sweep (AT9). */
+  wallNow?: () => number;
+  /** The sweep's listing driver: the host gives it a larger output cap (design note "A sweep is one bounded pass…"). */
+  sweepDocker?: DockerRun;
+  /** The sweep's time budget on the launcher's clock (default 6 minutes, so a sweep ends inside the 10-minute interval). */
+  sweepBudgetMs?: number;
 }
 /**
  * Design note "A result is proved, not presumed" (Codex PR383-r2): a cleanup call confirms anything only with a result of
@@ -93,6 +99,39 @@ const SETTLE_CHECKS = 3;
 const SETTLE_MS = 5_000;
 /** Ended runs kept for `status` and `list`. */
 const MAX_ENDED = 256;
+/** Decision 8: the sweep runs on start and every 10 minutes, and removes what is older than the cap plus 5 minutes. */
+const SWEEP_EVERY_MS = 10 * 60_000;
+const SWEEP_GRACE_MS = 5 * 60_000;
+/**
+ * The sweep's budget (pre-review c2-a v2, low): it counts the held runs' reclaim too, and the last call started inside it
+ * can run one inspection plus one removal past it (about 1.5 minutes), so 6 minutes keeps a sweep under the interval.
+ */
+const SWEEP_BUDGET_MS = 6 * 60_000;
+/** A private copy (the PR342-r2 convention). */
+const UUID = new RegExp(UUID_SHARED.source);
+const LABEL = "io.devos.sandbox.run";
+/**
+ * The sweep's two kinds. `inspect` prints `<full id> <run label> <JSON created time>` for one object; `{{json .Created}}`
+ * gives RFC 3339 for both kinds (a network's `Created` is a Go time, whose plain form is not RFC 3339).
+ */
+const SWEEP_KINDS = [
+  { kind: "container", list: ["ps", "-a", "-q", "--no-trunc", "--filter", `label=${LABEL}`],
+    inspect: ["inspect", "--type", "container", "--format", `{{.Id}} {{index .Config.Labels "${LABEL}"}} {{json .Created}}`], rm: ["rm", "-f"] },
+  { kind: "network", list: ["network", "ls", "-q", "--no-trunc", "--filter", `label=${LABEL}`],
+    inspect: ["network", "inspect", "--format", `{{.Id}} {{index .Labels "${LABEL}"}} {{json .Created}}`], rm: ["network", "rm", "-f"] },
+] as const;
+const HEX64 = /^[0-9a-f]{64}$/;
+/**
+ * Design note "A listing is read up to its last whole line" (Codex PR389-r2): a listing cut at the driver's output cap can
+ * end in a cut id. Only newline-terminated lines are ids; an unterminated last line is dropped (`cut`), never read as an
+ * id and never a reason to skip the whole listing. A whole line that is not a full id still fails the listing (`null`).
+ */
+function listingIds(out: string): { ids: string[]; cut: boolean } | null {
+  if (out === "") return { ids: [], cut: false };
+  const lines = out.split("\n");
+  const cut = lines.pop() !== "";
+  return lines.every((x) => HEX64.test(x)) ? { ids: lines, cut } : null;
+}
 
 /**
  * Design note "One owner per run": a run owns its state, and every way it ends (the sandbox exits, a step fails or
@@ -130,8 +169,9 @@ class Run {
   #indeterminate = false;
   /**
    * Design note "No Docker work outlives cleanup" (Codex PR384-r1/r2): every driver call the run starts through `call`
-   * (preflight, steps, `start`, `wait`), held from the moment the driver is invoked until its own promise settles, even
-   * after the launcher has cut the call at its backstop.
+   * (preflight, steps, `start`, `wait`), and (Codex PR389-r1) cleanup's planned removals and every `#confirmGone` call,
+   * held from the moment the driver is invoked until its own promise settles, even after the launcher has cut the call at
+   * its backstop. Cleanup's drain and `reclaim` both wait on this set.
    */
   readonly #pending = new Set<Promise<void>>();
   #track = (p: Promise<unknown>): void => {
@@ -141,7 +181,20 @@ class Run {
   };
   /** The key copy itself, which may outlive its call limit; cleanup waits for it to settle before removing the key. */
   #keyPut: Promise<unknown> | null = null;
-  constructor(readonly runId: string, private readonly l: Launcher) {}
+  /** Whether the key copy has settled (the sweep frees a held run only then). */
+  #keySettled = false;
+  /** The newest key removal (cleanup's or reclaim's) until it settles, so reclaim never runs beside one (pre-review c2-a, low). */
+  #keyRemoving: Promise<void> | null = null;
+  #removeKey(): Promise<boolean> {
+    const raw = Promise.resolve().then(() => this.l.keys.remove(this.runId));
+    const settled = raw.then(() => undefined, () => undefined);
+    this.#keyRemoving = settled;
+    void settled.then(() => { if (this.#keyRemoving === settled) this.#keyRemoving = null; });
+    return this.l.bounded(raw).then((v) => v !== "timeout", () => false);
+  }
+  /** When the run was admitted, on the run's monotonic clock: the sweep frees a held run only once it is this old. */
+  readonly bornAt: number;
+  constructor(readonly runId: string, private readonly l: Launcher) { this.bornAt = l.clock.now(); }
 
   /** Resolves with the start answer: once the sandbox has started, or when the run ends before that. */
   start(req: StartRequest, cat: Catalogue): Promise<Answer> {
@@ -224,6 +277,7 @@ class Run {
     // cannot hold the run (and its cleanup, which waits for the step in flight) past it.
     const put = Promise.resolve().then(() => this.l.keys.put(this.runId));
     this.#keyPut = put;
+    void put.then(() => { this.#keySettled = true; }, () => { this.#keySettled = true; });
     let keyed: "ok" | "timeout";
     try { keyed = await this.#run(this.l.bounded(put.then(() => "ok" as const)), false); } catch { return this.end("key-failed"); }
     if (keyed === "timeout") return this.end("timeout");
@@ -261,7 +315,7 @@ class Run {
    * After a timed-out step the check is repeated `settleChecks` times, `settleMs` apart, every round running even after
    * a failed one. Any check that fails or still finds something leaves the run unconfirmed (`cleanup-failed`, slot held).
    */
-  async #confirmGone(): Promise<boolean> {
+  async #confirmGone(rounds = this.#unsure ? this.l.settleChecks : 1): Promise<boolean> {
     const label = `label=io.devos.sandbox.run=${this.runId}`;
     // Design note "Confirmation has one budget, not an early exit" (Codex PR380-r3): every settle round runs, since a
     // late object can appear in any of them; what bounds a hung daemon is one budget (`rmMs`) for the whole label
@@ -280,7 +334,11 @@ class Run {
         // Design note "A result is proved, not presumed" (pre-review PR383-r3, low): the launcher bounds the call itself,
         // 1 s past the limit it gives the driver, so a driver that never settles is unconfirmed, not a run stuck cleaning.
         const lim = Math.min(this.l.rmMs, Math.ceil(ms));
-        const r: unknown = await this.l.bounded(Promise.resolve().then(() => this.l.docker(argv, lim)), lim + CALL_MARGIN_MS);
+        // Design note "A held run is freed by age, never by a guess" (Codex PR389-r1): every Docker call the run makes,
+        // cleanup's included, is tracked until its own promise settles, so `reclaim` never frees a run beside one.
+        const raw = Promise.resolve().then(() => this.l.docker(argv, lim));
+        this.#track(raw);
+        const r: unknown = await this.l.bounded(raw, lim + CALL_MARGIN_MS);
         if (left() <= 0) return null;
         return proved(r);
       } catch {
@@ -304,7 +362,6 @@ class Run {
       { list: ["network", "ls", "-q", "--no-trunc", "--filter", label], rm: ["network", "rm", "-f"] },
     ];
     let confirmed = true;
-    const rounds = this.#unsure ? this.l.settleChecks : 1;
     for (let i = 0; i < rounds; i++) {
       // Once the budget is spent every remaining call would fail at once, so the result is already unconfirmed; stopping
       // here only spares the event loop (pre-review c1-a-ii r2, low).
@@ -328,6 +385,40 @@ class Run {
     }
     return confirmed;
   }
+
+  /**
+   * Design note "A held run is freed by age, never by a guess" (AT9, the c2 sweep): a `cleanup-failed` run is freed only
+   * when it is older than the cap plus 5 minutes (so its wall clock is long over and no step of it can still be in its
+   * call limit), no driver call it started is still pending, its key copy has settled, its key removal is confirmed, and
+   * one label check finds none of its objects (anything found is removed by id and checked again). Any other outcome keeps
+   * it held, to be tried again by the next sweep. A freed run is `ended`, logs `swept`, and its slot is released.
+   */
+  async reclaim(ageMs: number): Promise<boolean> {
+    if (this.state !== "cleanup-failed" || this.#reclaiming) return false;
+    // "Older than" the cap plus 5 minutes (pre-review c2-a, nit): the age itself is not enough.
+    if (this.l.clock.now() - this.bornAt <= ageMs) return false;
+    // A run held for good is not silent (pre-review c2-a, nit): each sweep that cannot free it logs why.
+    const held = (why: string): boolean => {
+      try { this.l.log({ runId: this.runId, event: "sweep-failed", reason: `reclaim-${why}` }); } catch { /* best effort */ }
+      return false;
+    };
+    if (this.#pending.size > 0 || this.#step !== null) return held("pending");
+    if (this.#keyStarted && (!this.#keySettled || this.#keyRemoving !== null)) return held("key-pending");
+    this.#reclaiming = true;
+    try {
+      if (this.#keyStarted) {
+        if (!(await this.#removeKey())) return held("key");
+      }
+      if (!(await this.#confirmGone(1).catch(() => false))) return held("label");
+      this.state = "ended";
+      try { this.l.log({ runId: this.runId, event: "swept", reason: this.reason ?? "unknown" }); } catch { /* best effort */ }
+      this.l.release(this);
+      return true;
+    } finally {
+      this.#reclaiming = false;
+    }
+  }
+  #reclaiming = false;
 
   end(reason: string): Promise<void> {
     if (this.#ending) return this.#ending;
@@ -353,7 +444,11 @@ class Run {
       if (started) {
         for (const argv of this.#cleanupArgv) {
           // Every step is still tried, in order, after a failed one.
-          const r = await this.l.bounded(Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)), this.l.rmMs + CALL_MARGIN_MS).catch(() => null);
+          // Tracked like every call of the run (Codex PR389-r1), so a removal cut at its backstop is still pending to
+          // the drain below and to `reclaim`.
+          const raw = Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs));
+          this.#track(raw);
+          const r = await this.l.bounded(raw, this.l.rmMs + CALL_MARGIN_MS).catch(() => null);
           if (proved(r) === null) confirmed = false;
         }
       }
@@ -363,7 +458,8 @@ class Run {
       // here, the same way it waits for the key copy. Whatever a late call created is then found by the label check that
       // follows (pre-review PR384 r3, high: the drain used to come after it). A call still pending at the bound (a hung
       // preflight inspection included) leaves the run `cleanup-failed`, slot and id held, so pending calls stay bounded by
-      // `caps.concurrent`. Cleanup's own calls need no tracking: one cut at its bound is already unconfirmed. The wait runs
+      // `caps.concurrent`. Cleanup's own removals are tracked too (Codex PR389-r1): one cut at its bound is already unconfirmed, and its
+      // pending call keeps `reclaim` from freeing the run until it settles. The wait runs
       // even when the end is already unconfirmed (Codex PR385-r2): the slot is held either way, but a late object the
       // pending call creates is still found and removed by the label check that follows, not left for the c2 sweep.
       if (this.#pending.size > 0) {
@@ -390,10 +486,7 @@ class Run {
         // write or remove `<runId>`'s key after the slot or the id is freed.
         const copied = await this.l.bounded(this.#keyPut.then(() => "settled" as const, () => "settled" as const));
         if (copied === "timeout") confirmed = false;
-        const removed = await this.l
-          .bounded(Promise.resolve().then(() => this.l.keys.remove(this.runId)))
-          .then((v) => v !== "timeout", () => false);
-        if (!removed) confirmed = false;
+        if (!(await this.#removeKey())) confirmed = false;
       }
     } catch {
       confirmed = false;
@@ -409,6 +502,9 @@ class Run {
     }
   }
 }
+
+/** What one sweep did: the ids it removed, the held runs it freed, and how many of its calls were not proved. */
+export interface SweepResult { removed: string[]; freed: string[]; failed: number }
 
 export class Launcher {
   readonly runs = new Map<string, Run>();
@@ -429,6 +525,12 @@ export class Launcher {
   #held = 0;
   readonly #ended: string[] = [];
   readonly #maxEnded: number;
+  readonly #wallNow: () => number;
+  #sweeping: Promise<SweepResult> | null = null;
+  readonly #sweepDocker: DockerRun;
+  readonly #sweepBudgetMs: number;
+  /** Per kind, the last id the sweep reached; the next sweep starts after it (design note "A sweep is one bounded pass…"). */
+  readonly #sweepAfter = new Map<string, string>();
   constructor(o: LauncherOptions) {
     this.#cat = readCatalogue(o.catalogue);
     this.docker = o.docker;
@@ -448,6 +550,10 @@ export class Launcher {
     // whole milliseconds (pre-review PR386-r2, nit), so a fraction cannot carry a bound past the timer limit.
     this.rmMs = Number.isFinite(rm) && rm > 0 && rm <= MAX_TIMER_MS - CALL_MARGIN_MS ? rm : RM_MS;
     this.clock = o.clock ?? realClock;
+    this.#wallNow = o.wallNow ?? Date.now;
+    this.#sweepDocker = o.sweepDocker ?? o.docker;
+    const b = wholeMs(o.sweepBudgetMs, SWEEP_BUDGET_MS);
+    this.#sweepBudgetMs = Number.isFinite(b) && b > 0 && b <= SWEEP_BUDGET_MS ? b : SWEEP_BUDGET_MS;
     // Codex PR382-r1 (low): a non-finite override (NaN, Infinity) would turn pruning off, so only a finite integer ≥ 1 is taken.
     const m = o.maxEnded ?? MAX_ENDED;
     this.#maxEnded = Number.isFinite(m) ? Math.max(1, Math.floor(m)) : MAX_ENDED;
@@ -502,6 +608,84 @@ export class Launcher {
     while (this.#ended.length > this.#maxEnded) this.runs.delete(this.#ended.shift() as string);
   }
   get held(): number { return this.#held; }
+
+  /**
+   * AT9 (decision 8; design note "The sweep removes by age, by label, by id"): removes every Docker container and network
+   * that carries the run label and was created more than the cap plus 5 minutes ago, unless the launcher holds that run
+   * in a live state (preflight, steps, running, cleaning). Nothing unlabelled is ever listed, and each object is removed
+   * by its full id, only after its own inspection proved its label and its age. Then each `cleanup-failed` run is offered
+   * to `reclaim`. A listing, inspection or removal that is not proved is skipped (logged `sweep-failed`), never guessed;
+   * the next sweep tries again. One sweep at a time: a call while one runs gets that one's result.
+   */
+  sweep(): Promise<SweepResult> {
+    if (this.#sweeping) return this.#sweeping;
+    const p = this.#sweep().finally(() => { this.#sweeping = null; });
+    this.#sweeping = p;
+    return p;
+  }
+  async #sweep(): Promise<SweepResult> {
+    const ageMs = (this.#cat.caps.wallMinutes * 60_000) + SWEEP_GRACE_MS;
+    const out: SweepResult = { removed: [], freed: [], failed: 0 };
+    const fail = (reason: string): void => {
+      out.failed += 1;
+      try { this.log({ runId: "-", event: "sweep-failed", reason }); } catch { /* best effort */ }
+    };
+    const ask = async (argv: readonly string[], ms: number, driver = this.docker): Promise<string | null> => {
+      try {
+        const r: unknown = await this.bounded(Promise.resolve().then(() => driver([...argv], ms)), ms + CALL_MARGIN_MS);
+        return proved(r)?.stdout ?? null;
+      } catch { return null; }
+    };
+    const live = (runId: string): boolean => {
+      const s = this.runs.get(runId)?.state;
+      return s !== undefined && s !== "ended" && s !== "cleanup-failed";
+    };
+    // Design note "A sweep is one bounded pass that reaches every object" (Codex PR389-r3): held runs are offered to
+    // `reclaim` first, so a slow scan never delays them. Each kind then scans within its share of the budget (containers
+    // up to half of what the reclaim leaves, networks the rest), starting after the id the previous sweep reached and
+    // wrapping round, so a persistent prefix of failing ids cannot hide the rest. A kind whose share runs out stops (`<kind>-budget`) and the
+    // next sweep carries on from where it stopped.
+    const t0 = this.clock.now();
+    for (const r of [...this.runs.values()]) {
+      if (r.state === "cleanup-failed" && (await r.reclaim(ageMs).catch(() => false))) out.freed.push(r.runId);
+    }
+    // The kinds share what the reclaim left of the budget (pre-review c2-a v2 r2, low), so a slow reclaim never takes one
+    // kind's whole share; the overall deadline stays t0 plus the budget.
+    const t1 = this.clock.now();
+    const left = Math.max(0, t0 + this.#sweepBudgetMs - t1);
+    for (const [n, k] of SWEEP_KINDS.entries()) {
+      const until = t1 + (left * (n + 1)) / SWEEP_KINDS.length;
+      if (this.clock.now() >= until) { fail(`${k.kind}-budget`); continue; }
+      const listed = await ask(k.list, this.#callMs, this.#sweepDocker);
+      const got = listed === null ? null : listingIds(listed);
+      if (got === null) { fail(`${k.kind}-list`); continue; }
+      if (got.cut) fail(`${k.kind}-list-cut`);
+      const after = this.#sweepAfter.get(k.kind) ?? "";
+      const sorted = [...new Set(got.ids)].sort();
+      const order = [...sorted.filter((x) => x > after), ...sorted.filter((x) => x <= after)];
+      for (const id of order) {
+        if (this.clock.now() >= until) { fail(`${k.kind}-budget`); break; }
+        this.#sweepAfter.set(k.kind, id);
+        const line = await ask([...k.inspect, id], this.#callMs);
+        const m = line === null ? null : /^([0-9a-f]{64}) (\S+) "([^"]+)"$/.exec(line.trim());
+        const created = m ? Date.parse(m[3] as string) : Number.NaN;
+        if (!m || m[1] !== id || !UUID.test(m[2] as string) || !Number.isFinite(created)) { fail(`${k.kind}-inspect`); continue; }
+        const runId = m[2] as string;
+        if (this.#wallNow() - created <= ageMs || live(runId)) continue;
+        if ((await ask([...k.rm, id], this.rmMs)) === null) { fail(`${k.kind}-rm`); continue; }
+        out.removed.push(id);
+        try { this.log({ runId, event: "swept", reason: k.kind }); } catch { /* best effort */ }
+      }
+    }
+    return out;
+  }
+  /** Runs the sweep now and every 10 minutes (decision 8); the returned function stops it. The timer never holds the process. */
+  startSweeps(everyMs = SWEEP_EVERY_MS): () => void {
+    void this.sweep().catch(() => undefined);
+    const h = setInterval(() => { void this.sweep().catch(() => undefined); }, everyMs);
+    h.unref();
+    return () => { clearInterval(h); };
+  }
 
   async handle(raw: unknown): Promise<Answer> {
     let req;
