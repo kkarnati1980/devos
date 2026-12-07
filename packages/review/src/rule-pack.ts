@@ -53,8 +53,9 @@ function list(v: unknown, max: number, what: string): unknown[] {
   for (let i = 0; i < len; i++) out.push(own(v, String(i)));
   return out;
 }
+/** Design note "Bound before work" (Codex PR400-r2): type and length first, then any scan of the text. */
 function line(v: unknown, max: number, what: string): string {
-  if (typeof v !== "string" || v.trim() === "" || v.length > max || hasInvisible(v)) return bad(`${what} is not a short plain text`);
+  if (typeof v !== "string" || v.length > max || v.trim() === "" || hasInvisible(v)) return bad(`${what} is not a short plain text`);
   return v.replace(/\s+/g, " ").trim(); // one line per check: a newline in a check cannot start a line of its own
 }
 

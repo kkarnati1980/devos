@@ -258,7 +258,8 @@ export function buildReviewPrompt(raw: ReviewInput, nextCode: () => string = ran
     if (pack.selected.length !== want.length || !pack.selected.every((m, i) => m === want[i])) return bad("rulePack is for another selection");
   }
   const readiness = input.readiness;
-  if (readiness !== undefined && (typeof readiness !== "string" || readiness.trim() === "" || readiness.length > MAX_READINESS)) return bad("readiness is empty, not text or too long");
+  // Design note "Bound before work" (Codex PR400-r2): the length is checked before any scan of the text.
+  if (readiness !== undefined && (typeof readiness !== "string" || readiness.length > MAX_READINESS || readiness.trim() === "")) return bad("readiness is empty, not text or too long");
   if (readiness !== undefined && pack === undefined) return bad("readiness needs a rulePack");
   const bodies = [input.contract, input.diff, input.guidelines, ...(pack ? [pack.text] : []), ...(readiness !== undefined ? [readiness] : [])];
   const lowered = bodies.map((t) => t.toLowerCase());

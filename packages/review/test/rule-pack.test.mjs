@@ -141,10 +141,15 @@ test("AT5: a catalogue or selection outside the shape is refused, never half-rea
     change(c);
     assert.equal(code(() => buildRulePack(c, ok)), "bad_input", name);
   }
+  // Codex PR400-r2: an accessor or a Proxy is refused without being called (counted, not only "it threw").
+  let calls = 0;
   const acc = clone();
-  Object.defineProperty(acc.modules[0], "name", { get() { throw new Error("read"); }, enumerable: true });
+  Object.defineProperty(acc.modules[0], "name", { get() { calls++; return "Secrets"; }, enumerable: true });
   assert.equal(code(() => buildRulePack(acc, ok)), "bad_input", "accessor");
-  assert.equal(code(() => buildRulePack(new Proxy(clone(), {}), ok)), "bad_input", "proxy");
+  const trap = () => { calls++; return undefined; };
+  assert.equal(code(() => buildRulePack(new Proxy(clone(), { get: trap, getOwnPropertyDescriptor: trap, has: trap, ownKeys: () => { calls++; return []; } }), ok)), "bad_input", "proxy");
+  assert.equal(calls, 0, "no getter or Proxy trap ran");
+
   for (const sel of [[{ module: "F1", level: "lite" }], [{ module: "SM-02", level: "max" }], [...ok, ...ok], "SM-02", [{ module: "SM-19", level: "lite" }]]) {
     assert.equal(code(() => buildRulePack(CATALOGUE, sel)), "bad_input", JSON.stringify(sel));
   }
