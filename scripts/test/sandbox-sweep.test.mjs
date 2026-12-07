@@ -490,3 +490,23 @@ test("Codex PR391-r4 (medium): a failing prefix never shadows a later object: ev
     assert.deepEqual([...objs.keys()].sort(), [id("1"), id("2")], `restart ${restart}: every removable object after them is gone`);
   }
 });
+
+test("Codex PR393-r2 pre-review (low): a failed inspection never stops a later object, and a failed container listing never skips the networks", async () => {
+  const objs = new Map([
+    [id("1"), { kind: "container", run: run(1), created: NOW - 1_000 }],
+    [id("2"), { kind: "container", run: run(2), created: NOW - 1_000 }],
+    [id("3"), { kind: "network", run: run(1), created: NOW - 1_000 }],
+  ]);
+  // The first container's inspection fails; the one after it is still removed.
+  const fd = fakeDocker(objs, (argv) => (argv[0] === "inspect" && argv.at(-1) === id("1") ? { code: 1, stdout: "", timeout: false } : null));
+  const logs = [];
+  const r = await restartSweep({ docker: fd.docker, sweepDocker: fd.docker, log: (e) => logs.push(e) });
+  assert.deepEqual(r, { removed: [id("2"), id("3")], failed: 1 });
+  assert.ok(logs.some((e) => e.event === "sweep-failed" && e.reason === "container-inspect" && e.object === id("1")));
+  // A failed container listing is one failure, and the network pass still runs.
+  objs.set(id("4"), { kind: "network", run: run(2), created: NOW - 1_000 });
+  const fd2 = fakeDocker(objs, (argv) => (argv[0] === "ps" ? { code: 1, stdout: "", timeout: false } : null));
+  const r2 = await restartSweep({ docker: fd2.docker, sweepDocker: fd2.docker, log: () => {} });
+  assert.deepEqual(r2, { removed: [id("4")], failed: 1 });
+  assert.deepEqual([...objs.keys()], [id("1")], "only the container whose listing failed is left");
+});

@@ -22,10 +22,17 @@ const SOCKET = "/run/devos-sandbox/sandbox.sock";
 // left) fails the start closed with a fixed line, so the launcher never serves beside an orphan. The unit restarts it,
 // and every restart tries every object again (c2-b-ii: `Restart=always`, no start limit).
 // Codex PR393-r1 (low): a failed start exits only after stdout and stderr have flushed, so the operator always sees which
-// object blocks the start (writes to a pipe are asynchronous on Linux).
+// object blocks the start (exit waits for the write callbacks, so no line is lost wherever a stream is asynchronous).
 // Every caller then waits on a promise that never settles, so nothing after a failed step runs; the pending writes keep
 // the process alive until `exit(1)`.
+// Codex PR393-r2 (low): the flush wait is bounded. Where stdio is asynchronous, a stream that never drains cannot hold a
+// failed launcher: it exits 1 after at most FLUSH_WAIT_MS, so systemd restarts it and retries cleanup. Residual: on Linux
+// Node writes stdio pipes and sockets synchronously, so a journald that stops reading with a full buffer blocks the write
+// itself, and no timer can run; the socket is then never published (fail closed), and only an operator stop (or a
+// watchdog, if c2-b-ii's unit adds one) ends such a process. c2-b-ii's checklist names the mechanism.
+const FLUSH_WAIT_MS = 5_000;
 const failStart = (reason: string): Promise<never> => {
+  setTimeout(() => process.exit(1), FLUSH_WAIT_MS);
   process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason })}\n`, () => {
     process.stdout.write("", () => process.exit(1));
   });
@@ -33,16 +40,21 @@ const failStart = (reason: string): Promise<never> => {
 };
 const line = (e: Record<string, unknown>): void => { process.stderr.write(`${JSON.stringify(e)}\n`); };
 const log = (e: LauncherLog): void => { process.stdout.write(`${JSON.stringify(e)}\n`); };
+// Codex PR393-r2 (medium), design note "Every cleanup runs, then the start is judged": each cleanup step runs whatever
+// the steps before it returned, and only then does a failure fail the start. So a network that cannot be removed never
+// leaves key copies on disk (decision 5). Removing a key copy is always safe: it only takes the key off disk; an orphan
+// proxy that still holds it open keeps no slot, and the start fails closed anyway while the Docker sweep is incomplete.
 const swept = await restartSweep({ docker: dockerCli(), sweepDocker: dockerCli("docker", SWEEP_LISTING_OUTPUT), log }).catch(() => null);
+line({ event: "sandboxd-startup-sweep", removed: swept?.removed.length ?? 0 });
+const keysFailed = sweepKeyDirs(KEY_RUN_ROOT);
+const bindFailed = sweepBindDirs(SOCKET);
+if (bindFailed > 0) line({ event: "sandboxd-bind-sweep-failed", count: bindFailed });
 if (swept === null || swept.failed > 0) {
   await failStart("sweep");
 }
-line({ event: "sandboxd-startup-sweep", removed: swept?.removed.length ?? 0 });
-if (sweepKeyDirs(KEY_RUN_ROOT) > 0) {
+if (keysFailed > 0) {
   await failStart("keys");
 }
-const bindFailed = sweepBindDirs(SOCKET);
-if (bindFailed > 0) line({ event: "sandboxd-bind-sweep-failed", count: bindFailed });
 let catalogue: unknown = null;
 try {
   catalogue = JSON.parse(readFileSync(CATALOGUE, "utf8"));

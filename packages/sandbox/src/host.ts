@@ -206,12 +206,13 @@ export function listenPrivate(server: Server, socketPath: string, mode = 0o660):
  * DEVOS-290 c2-b (c1-b v4 pre-review, nit): a kill between `mkdtemp` and the rename in `listenPrivate` leaves a private
  * `.sandboxd-bind-*` directory beside the socket. At start-up, before `listenPrivate`, every such entry that is a real
  * directory (`lstat`, so a symlink is never followed) is removed; nothing else in the directory is touched. Returns the
- * number of entries it could not remove (the directory itself unreadable counts as one).
+ * number of entries it could not remove (the directory itself unreadable counts as one; a missing one is nothing to sweep).
  */
 export function sweepBindDirs(socketPath: string): number {
   const dir = dirname(socketPath);
   let names: string[];
-  try { names = readdirSync(dir); } catch { return 1; }
+  // Pre-review of PR393-r2 (low): a missing directory (a first start) is nothing to sweep, as in `sweepKeyDirs`.
+  try { names = readdirSync(dir); } catch (e) { return (e as { code?: unknown }).code === "ENOENT" ? 0 : 1; }
   let failed = 0;
   for (const n of names) {
     if (!n.startsWith(".sandboxd-bind-")) continue;

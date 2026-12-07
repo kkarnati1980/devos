@@ -271,8 +271,10 @@ test("c2-b (c1-b v4 pre-review, nit): sweepBindDirs removes only leftover .sandb
   assert.equal(sweepBindDirs(join(dir, "sandbox.sock")), 0);
   assert.deepEqual(readdirSync(dir).sort(), [".sandboxd-bind-file", ".sandboxd-bind-link", "keys", "sandbox.sock"]);
   assert.ok(existsSync(join(outside, "precious")), "a symlink is never followed");
-  // An unreadable directory counts as one failure and throws nothing.
-  assert.equal(sweepBindDirs(join(dir, "missing", "sandbox.sock")), 1);
+  // A missing directory (a first start) is nothing to sweep; an unreadable one counts as one failure and throws nothing.
+  assert.equal(sweepBindDirs(join(dir, "missing", "sandbox.sock")), 0);
+  writeFileSync(join(dir, "not-a-dir"), "");
+  assert.equal(sweepBindDirs(join(dir, "not-a-dir", "sandbox.sock")), 1);
 });
 
 test("c2-b (Codex PR391-r2, PR391-r4, design note \"Restart cleanup needs nothing and reaches everything\"): the entry point sweeps Docker, then keys, then bind directories, before the catalogue is read, and serves only after a complete sweep", () => {
@@ -284,12 +286,20 @@ test("c2-b (Codex PR391-r2, PR391-r4, design note \"Restart cleanup needs nothin
   const listen = src.search(/^listenPrivate\(server, SOCKET\)/m);
   assert.ok(startup > 0 && keys > startup && binds > keys && catalogue > binds && listen > catalogue, "Docker sweep, then keys, then binds, then the catalogue, then listen");
   assert.ok(!src.includes("startupSweep"), "the restart sweep never goes through the catalogue-built launcher");
-  // An incomplete restart sweep (a throw, or any failed item) and a key directory left each fail the start closed, and a
-  // failed start exits only after its lines have flushed (Codex PR393-r1, low).
-  assert.match(src, /^const swept = await restartSweep\(\{ docker: dockerCli\(\), sweepDocker: dockerCli\("docker", SWEEP_LISTING_OUTPUT\), log \}\)\.catch\(\(\) => null\);\nif \(swept === null \|\| swept\.failed > 0\) \{\n  await failStart\("sweep"\);\n\}$/m);
-  assert.match(src, /^if \(sweepKeyDirs\(KEY_RUN_ROOT\) > 0\) \{\n  await failStart\("keys"\);\n\}$/m);
+  // Every cleanup step runs before any failure is judged (Codex PR393-r2, medium): the key and bind sweeps run whatever the
+  // Docker sweep returned, and only then does an incomplete restart sweep (a throw, or any failed item) or a key
+  // directory left fail the start closed. A failed start exits after its lines have flushed (Codex PR393-r1, low), or
+  // after at most 5 s if a stream never drains (Codex PR393-r2, low).
+  assert.match(src, /^const swept = await restartSweep\(\{ docker: dockerCli\(\), sweepDocker: dockerCli\("docker", SWEEP_LISTING_OUTPUT\), log \}\)\.catch\(\(\) => null\);$/m);
+  assert.match(src, /^const keysFailed = sweepKeyDirs\(KEY_RUN_ROOT\);$/m);
+  assert.match(src, /^const bindFailed = sweepBindDirs\(SOCKET\);$/m);
+  const judged = src.indexOf('if (swept === null || swept.failed > 0) {\n  await failStart("sweep");\n}\nif (keysFailed > 0) {\n  await failStart("keys");\n}');
+  assert.ok(judged > binds && judged < catalogue, "the start is judged only after every cleanup step ran, and before the catalogue");
+  assert.equal(src.indexOf("await failStart("), judged + "if (swept === null || swept.failed > 0) {\n  ".length, "no failure stops the start before every cleanup step ran");
   assert.match(src, /process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason \}\)\}\\n`, \(\) => \{\n    process\.stdout\.write\("", \(\) => process\.exit\(1\)\);/);
-  assert.equal((src.match(/process\.exit\(/g) ?? []).length, 1, "the only exit is the flushed one");
+  assert.match(src, /^const FLUSH_WAIT_MS = 5_000;$/m);
+  assert.match(src, /^const failStart = \(reason: string\): Promise<never> => \{\n  setTimeout\(\(\) => process\.exit\(1\), FLUSH_WAIT_MS\);\n/m);
+  assert.equal((src.match(/process\.exit\(/g) ?? []).length, 2, "the only exits are the flushed one and its bounded fallback");
 });
 
 test("c2-b (pre-review c2-b-i, medium): sweepKeyDirs removes every run's leftover key directory, and only those, never through a symlink", async (t) => {
