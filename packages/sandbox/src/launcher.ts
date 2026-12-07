@@ -651,7 +651,8 @@ export class Launcher {
    * launcher may call this: before any request and only once) and the unit runs one instance, so every labelled object
    * is an orphan of the previous process. Every other rule of the sweep holds: listed by label only, each object removed
    * by its full id only after its own inspection proved its id, a uuid run label and a parseable time, each kind within
-   * its share. What one pass cannot reach is removed by the periodic sweep once it is older than the cap plus 5 minutes.
+   * its share. A result with any `failed` item is incomplete, and the entry point then does not serve (design note "A
+   * restart is clean or it does not serve", Codex PR391-r2).
    */
   startupSweep(): Promise<SweepResult> {
     if (!this.#fresh || this.runs.size > 0 || this.#sweeping) return Promise.reject(new Error("startup sweep needs a fresh launcher"));
