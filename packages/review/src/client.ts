@@ -3,8 +3,9 @@
 // socket and reads one answer. A review is never retried after it started (it costs money); a refused, crashed,
 // timed-out or malformed call is an `error` for that SHA.
 import { createConnection } from "node:net";
+import { types } from "node:util";
 import { ReviewError } from "./errors.js";
-import { SHA, parseVerdict, type Verdict } from "./verdict.js";
+import { SHA_PATTERN, parseVerdict, type Verdict } from "./verdict.js";
 
 /** Decision 8: the review call's timeout, as the bootstrap runner (900 s). */
 export const REVIEW_TIMEOUT_MS = 900_000;
@@ -12,9 +13,14 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 /** The longest answer read from the service, newline included; a longer answer is `error: too_large`. */
 export const MAX_REPLY_BYTES = 1_048_576;
 /** A project slug as M2.4 creates it. */
-export const SLUG = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+export const SLUG_PATTERN = "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$";
 /** A module contract path inside the project repo. */
-export const CONTRACT_PATH = /^docs\/modules\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.md$/;
+export const CONTRACT_PATH_PATTERN = "^docs/modules/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\\.md$";
+// Design note "No exported value is validation state": only pattern strings are exported; validation uses these
+// private RegExps, which no importer can recompile.
+const SLUG_RE = new RegExp(SLUG_PATTERN);
+const CONTRACT_RE = new RegExp(CONTRACT_PATH_PATTERN);
+const SHA_RE = new RegExp(SHA_PATTERN);
 
 /** The fixed request (decision 8). Part c1 sends `kind: "review"` only; challenge and tie-break come with part c2. */
 export interface ReviewRequest { projectSlug: string; base: string; head: string; contract: string; kind: "review" }
@@ -29,6 +35,14 @@ function own(o: object, k: string): unknown {
 
 /** Reads the request once into its own copy (M3.3 design note "One read per input value") and checks every field. */
 export function parseReviewRequest(raw: unknown): ReviewRequest {
+  try { return readRequest(raw); } catch (e) {
+    if (e instanceof ReviewError) throw e;
+    throw new ReviewError("bad_input", "reading the request threw");
+  }
+}
+
+function readRequest(raw: unknown): ReviewRequest {
+  if (types.isProxy(raw)) throw new ReviewError("bad_input", "request must not be a Proxy");
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new ReviewError("bad_input", "request must be an object");
   const proto = Object.getPrototypeOf(raw);
   if (proto !== Object.prototype && proto !== null) throw new ReviewError("bad_input", "request must be a plain object");
@@ -36,11 +50,11 @@ export function parseReviewRequest(raw: unknown): ReviewRequest {
   const want = ["projectSlug", "base", "head", "contract", "kind"];
   if (keys.length !== want.length || !want.every((k) => keys.includes(k))) throw new ReviewError("bad_input", "request keys must be exactly projectSlug, base, head, contract, kind");
   const [projectSlug, base, head, contract, kind] = want.map((k) => own(raw, k));
-  if (typeof projectSlug !== "string" || !SLUG.test(projectSlug)) throw new ReviewError("bad_input", "bad projectSlug");
-  if (typeof base !== "string" || !SHA.test(base)) throw new ReviewError("bad_input", "base must be 40 lower-case hex");
-  if (typeof head !== "string" || !SHA.test(head)) throw new ReviewError("bad_input", "head must be 40 lower-case hex");
+  if (typeof projectSlug !== "string" || !SLUG_RE.test(projectSlug)) throw new ReviewError("bad_input", "bad projectSlug");
+  if (typeof base !== "string" || !SHA_RE.test(base)) throw new ReviewError("bad_input", "base must be 40 lower-case hex");
+  if (typeof head !== "string" || !SHA_RE.test(head)) throw new ReviewError("bad_input", "head must be 40 lower-case hex");
   if (base === head) throw new ReviewError("bad_input", "base and head are the same commit");
-  if (typeof contract !== "string" || !CONTRACT_PATH.test(contract)) throw new ReviewError("bad_input", "contract must be docs/modules/<id>.md");
+  if (typeof contract !== "string" || !CONTRACT_RE.test(contract)) throw new ReviewError("bad_input", "contract must be docs/modules/<id>.md");
   if (kind !== "review") throw new ReviewError("bad_input", "kind must be review");
   return { projectSlug, base, head, contract, kind };
 }
@@ -62,6 +76,7 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     let settled = false;
     const chunks: Buffer[] = [];
     let size = 0;
+    let connected = false;
     const sock = createConnection({ path: socketPath });
     const finish = (r: ReviewCallResult): void => {
       if (settled) return;
@@ -72,10 +87,10 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     };
     // The timer covers the whole call, connect included, so a service that accepts and then stalls still ends.
     const timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), timeoutMs);
-    sock.on("connect", () => { sock.write(`${JSON.stringify(req)}\n`); });
+    sock.on("connect", () => { connected = true; sock.write(`${JSON.stringify(req)}\n`); });
     sock.on("error", (e: NodeJS.ErrnoException) => {
       const refused = e.code === "ECONNREFUSED" || e.code === "ENOENT" || e.code === "EACCES";
-      finish({ status: "error", reason: refused && size === 0 ? "refused" : "closed" });
+      finish({ status: "error", reason: refused && !connected ? "refused" : "closed" });
     });
     sock.on("data", (c: Buffer) => {
       const nl = c.indexOf(0x0a);
@@ -123,9 +138,18 @@ const REASONS: readonly string[] = ["refused", "timeout", "closed", "too_large",
  * never calls the service a second time. A store failure after a verdict is also `error`, never a new review.
  */
 export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string; round: number; request: unknown }): Promise<ReviewJobOutcome> {
-  const req = parseReviewRequest(job.request);
-  if (typeof job.projectId !== "string" || job.projectId.length === 0) throw new ReviewError("bad_input", "projectId must be a non-empty string");
-  if (!Number.isSafeInteger(job.round) || job.round < 0) throw new ReviewError("bad_input", "round must be an integer >= 0");
+  // One read per input value: projectId, round and request are read once, from own data properties, into locals.
+  let projectId: unknown, round: unknown, request: unknown;
+  try {
+    if (typeof job !== "object" || job === null || types.isProxy(job)) throw new ReviewError("bad_input", "job must be a plain object");
+    [projectId, round, request] = ["projectId", "round", "request"].map((k) => own(job, k));
+  } catch (e) {
+    if (e instanceof ReviewError) throw e;
+    throw new ReviewError("bad_input", "reading the job threw");
+  }
+  const req = parseReviewRequest(request);
+  if (typeof projectId !== "string" || projectId.length === 0) throw new ReviewError("bad_input", "projectId must be a non-empty string");
+  if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0) throw new ReviewError("bad_input", "round must be an integer >= 0");
   let res: ReviewCallResult;
   try { res = await deps.call(req); } catch { return { status: "error", reason: "closed", retry: false }; }
   if (typeof res !== "object" || res === null) return { status: "error", reason: "bad_reply", retry: false };
@@ -134,7 +158,7 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   // The call is injected: its verdict is checked again for exactly this head before it is stored.
   let verdict: Verdict;
   try { verdict = parseVerdict(res.verdict, req.head); } catch { return { status: "error", reason: "bad_verdict", retry: false }; }
-  const row = { projectId: job.projectId, headSha: req.head, round: job.round, verdict };
+  const row = { projectId, headSha: req.head, round, verdict };
   try { await deps.record(row); } catch { return { status: "error", reason: "store_failed", retry: false, unstored: row }; }
   return { status: "stored", verdict: verdict.verdict };
 }
