@@ -253,3 +253,19 @@ test("recordBuilderResponses writes only the Builder's two kinds, all of one cal
   const failing = { ...deps, advance: async () => { throw Object.assign(new Error("x"), { code: "review-log-inconsistent" }); } };
   assert.deepEqual(await recordBuilderResponses(failing, PR, [both[0]]), { recorded: ["inserted"], advanceFailed: "review-log-inconsistent" });
 });
+
+test("AT10 KK step: the newest retry card decides; a tie never pays for another attempt", async () => {
+  const { deps, queued, store, keys } = harness(disputed);
+  const first = await advance(deps, PR);
+  keys.set(first.jobKey, "ended");
+  await advance(deps, PR);
+  const target = tieBreakFailedTarget(PR, B, 1, 1);
+  const [c1] = await store.list({ action: TIEBREAK_FAILED_ACTION, target, limit: 1 });
+  assert.ok(await store.decide(c1.id, { status: "approved", by: "kk:test", at: new Date(Date.now() - 60_000) }, AUDIT));
+  // A second card on the same target (a race), rejected later: KK's newer answer wins.
+  const approvals = new Approvals({ store, grants: { issueGrant: async () => "g", revokeGrant: async () => {} }, notifier: null, verifyKkSession: () => true });
+  const c2 = await approvals.raiseCard({ gate: "decision", action: TIEBREAK_FAILED_ACTION, target, projectId: PR.projectId, reason: "r" });
+  assert.ok(await store.decide(c2.id, { status: "rejected", by: "kk:test", at: new Date() }, AUDIT));
+  assert.deepEqual(await advance(deps, PR), { step: "tie-break", enqueued: false, jobKey: first.jobKey, blocked: "kk_rejected" });
+  assert.equal(queued.length, 1);
+});

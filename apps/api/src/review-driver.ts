@@ -85,9 +85,14 @@ export const MAX_TIEBREAK_ATTEMPTS = 3;
 async function cardDecision(deps: DriverDeps, action: string, target: string): Promise<"pending" | "approved" | "rejected" | null> {
   const found = await deps.cards.list({ action, target, limit: 50 });
   const items = (Array.isArray(found) ? found : found.items).filter((c) => c.status !== "expired");
-  if (items.some((c) => c.status === "approved")) return "approved";
-  if (items.some((c) => c.status === "rejected")) return "rejected";
-  return items.length > 0 ? "pending" : null;
+  if (items.length === 0) return null;
+  // Pre-review r3 L3: the newest card decides; on a tie the answer that spends nothing (rejected) wins.
+  const at = (c: Card): number => (c.decidedAt ?? c.createdAt).getTime();
+  const newest = Math.max(...items.map(at));
+  const top = items.filter((c) => at(c) === newest);
+  if (top.some((c) => c.status === "rejected")) return "rejected";
+  if (top.some((c) => c.status === "approved")) return "approved";
+  return "pending";
 }
 
 /** The `review.tiebreak-failed` card's target for one attempt; attempt 1 keeps c2-b-1's target. */

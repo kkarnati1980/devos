@@ -30,7 +30,6 @@ function racingDb(kind) {
   return { $transaction: (fn) => fn(tx) };
 }
 
-// A tie-break row written before attempts existed (payload {}) still reads as attempt 1 (pre-review c2-b-2b-2 L2).
 test("runState reads the run row before the result, so a result stored as the run ends is never read as ended", async () => {
   for (const kind of ["round", "tiebreak"]) {
     assert.equal(await new PrismaReviewLogStore(racingDb(kind)).runState(JOB), "stored", kind);
