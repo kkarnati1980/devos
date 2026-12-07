@@ -291,3 +291,18 @@ test("Codex PR394-r1: the verdict itself is read by the strict reader (no JSON t
   }
   assert.equal(stored, 2);
 });
+
+test("Codex PR394-r2: an answer that names a member twice, at any depth, is bad_reply, never a PASS", async () => {
+  const pass = JSON.stringify(PASS);
+  for (const raw of [`{"ok":false,"ok":true,"verdict":${pass}}`, `{"ok":true,"verdict":${pass},"verdict":${pass}}`,
+    `{"ok":true,"verdict":${pass.replace('"verdict":"PASS"', '"verdict":"CHANGES_REQUESTED","verdict":"PASS"')}}`,
+    `{"ok":true,"\\u006fk":true,"verdict":${pass}}`, `{ "ok" : true , "ok" : true, "verdict":${pass}}`,
+    `{"ok":true,"verdict":{"verdict":"PASS","sha":"${HEAD}","summary":"ok","findings":[{"severity":"low","file":"a","file":"b","line":1,"evidence":"e","consequence":"c"}]}}`]) {
+    const svc = await fake((_l, sock) => sock.end(`${raw}\n`));
+    try { assert.deepEqual(await requestReview(svc.path, REQ), { status: "error", reason: "bad_reply" }, raw); } finally { await svc.close(); }
+  }
+  // Equal names in different objects, and a string value that looks like a member name, are fine.
+  const ok = `{"ok":true,"verdict":{"verdict":"PASS","sha":"${HEAD}","summary":"\\"ok\\": x","findings":[{"severity":"low","file":"a","line":1,"evidence":"verdict","consequence":"c"},{"severity":"low","file":"a","line":2,"evidence":"e","consequence":"c"}]}}`;
+  const svc = await fake((_l, sock) => sock.end(`${ok}\n`));
+  try { assert.equal((await requestReview(svc.path, REQ)).status, "verdict"); } finally { await svc.close(); }
+});

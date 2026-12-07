@@ -174,9 +174,48 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
   });
 }
 
+/**
+ * Codex PR394-r2 (medium), design note "Presence is an own key, never a value", applied to the wire: `JSON.parse` keeps
+ * the last of two equal member names, so `{"ok":false,"ok":true,...}` would read as one success. The answer is first
+ * scanned (it is valid JSON by then, so the scan only tracks strings and nesting) and any object that names a member
+ * twice, at any depth (the answer or the verdict inside it), makes the answer `bad_reply`. Names are compared decoded,
+ * so `"ok"` and `"\u006fk"` are the same name.
+ */
+function hasDuplicateKey(text: string): boolean {
+  const stack: (Set<string> | null)[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "{") { stack.push(new Set()); i++; continue; }
+    if (c === "[") { stack.push(null); i++; continue; }
+    if (c === "}" || c === "]") { stack.pop(); i++; continue; }
+    if (c === "\"") {
+      let j = i + 1;
+      while (text[j] !== "\"") j += text[j] === "\\" ? 2 : 1;
+      const top = stack.at(-1);
+      // A string directly followed (after whitespace) by a colon is a member name of the innermost object.
+      let k = j + 1;
+      while (k < text.length && (text[k] === " " || text[k] === "\t" || text[k] === "\n" || text[k] === "\r")) k++;
+      if (top && text[k] === ":") {
+        const name = JSON.parse(text.slice(i, j + 1)) as string;
+        if (top.has(name)) return true;
+        top.add(name);
+      }
+      i = j + 1;
+      continue;
+    }
+    i++;
+  }
+  return false;
+}
+
 function readAnswer(line: Buffer, head: string): ReviewCallResult {
   let v: unknown;
-  try { v = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(line)); } catch { return { status: "error", reason: "bad_reply" }; }
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(line);
+    v = JSON.parse(text);
+    if (hasDuplicateKey(text)) return { status: "error", reason: "bad_reply" };
+  } catch { return { status: "error", reason: "bad_reply" }; }
   if (typeof v !== "object" || v === null || Array.isArray(v)) return { status: "error", reason: "bad_reply" };
   const a = v as Record<string, unknown>;
   const keys = Object.keys(a).sort().join(",");
