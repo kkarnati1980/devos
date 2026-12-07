@@ -309,3 +309,33 @@ test("AT9: an aged object of an ended or a held run is removed; a failed contain
   assert.ok(objs.has(id("9")));
   assert.deepEqual(logs.filter((e) => e.event === "sweep-failed"), [{ runId: "-", event: "sweep-failed", reason: "container-list" }]);
 });
+
+test("AT9 (Codex PR389-r1): a held run whose cleanup removal or label check is still pending is not freed until it settles", async (t) => {
+  const keep = setInterval(() => undefined, 1_000);
+  t.after(() => clearInterval(keep));
+  for (const what of ["planned removal", "label check"]) {
+    // `network create` fails (the run is held); then one of cleanup's own Docker calls never answers, so the launcher
+    // cuts it at its backstop while the driver's call is still pending.
+    let finish = null;
+    const hang = what === "planned removal"
+      ? (a) => a[0] === "rm" && a[2].endsWith("-egress")
+      : (a) => a[0] === "ps" && a.at(-1) === `label=${LABEL}=${run(1)}`;
+    const fd = fakeDocker(new Map(), (a) => {
+      if (a[0] === "network" && a[1] === "create") return { code: 1, stdout: "", timeout: false };
+      if (finish === null && hang(a)) return new Promise((r) => { finish = r; });
+      return null;
+    });
+    const { l, logs } = launcher(fd, { callTimeoutMs: 20, rmTimeoutMs: 20, settleChecks: 1 });
+    await l.handle(start(1));
+    const held = l.runs.get(run(1));
+    for (let i = 0; i < 600 && held.state !== "cleanup-failed"; i++) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(held.state, "cleanup-failed", what);
+    assert.notEqual(finish, null, `${what}: the call is pending`);
+    l.clock.t = held.bornAt + AGE + 1;
+    assert.deepEqual((await l.sweep()).freed, [], `${what}: a pending cleanup call keeps the run held`);
+    assert.deepEqual(logs.at(-1), { runId: run(1), event: "sweep-failed", reason: "reclaim-pending" }, what);
+    finish({ code: 0, stdout: "", timeout: false });
+    await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual((await l.sweep()).freed, [run(1)], `${what}: freed once it settles`);
+  }
+});

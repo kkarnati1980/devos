@@ -313,7 +313,11 @@ class Run {
         // Design note "A result is proved, not presumed" (pre-review PR383-r3, low): the launcher bounds the call itself,
         // 1 s past the limit it gives the driver, so a driver that never settles is unconfirmed, not a run stuck cleaning.
         const lim = Math.min(this.l.rmMs, Math.ceil(ms));
-        const r: unknown = await this.l.bounded(Promise.resolve().then(() => this.l.docker(argv, lim)), lim + CALL_MARGIN_MS);
+        // Design note "A held run is freed by age, never by a guess" (Codex PR389-r1): every Docker call the run makes,
+        // cleanup's included, is tracked until its own promise settles, so `reclaim` never frees a run beside one.
+        const raw = Promise.resolve().then(() => this.l.docker(argv, lim));
+        this.#track(raw);
+        const r: unknown = await this.l.bounded(raw, lim + CALL_MARGIN_MS);
         if (left() <= 0) return null;
         return proved(r);
       } catch {
@@ -419,7 +423,11 @@ class Run {
       if (started) {
         for (const argv of this.#cleanupArgv) {
           // Every step is still tried, in order, after a failed one.
-          const r = await this.l.bounded(Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)), this.l.rmMs + CALL_MARGIN_MS).catch(() => null);
+          // Tracked like every call of the run (Codex PR389-r1), so a removal cut at its backstop is still pending to
+          // the drain below and to `reclaim`.
+          const raw = Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs));
+          this.#track(raw);
+          const r = await this.l.bounded(raw, this.l.rmMs + CALL_MARGIN_MS).catch(() => null);
           if (proved(r) === null) confirmed = false;
         }
       }
@@ -429,7 +437,8 @@ class Run {
       // here, the same way it waits for the key copy. Whatever a late call created is then found by the label check that
       // follows (pre-review PR384 r3, high: the drain used to come after it). A call still pending at the bound (a hung
       // preflight inspection included) leaves the run `cleanup-failed`, slot and id held, so pending calls stay bounded by
-      // `caps.concurrent`. Cleanup's own calls need no tracking: one cut at its bound is already unconfirmed. The wait runs
+      // `caps.concurrent`. Cleanup's own removals are tracked too (Codex PR389-r1): one cut at its bound is already unconfirmed, and its
+      // pending call keeps `reclaim` from freeing the run until it settles. The wait runs
       // even when the end is already unconfirmed (Codex PR385-r2): the slot is held either way, but a late object the
       // pending call creates is still found and removed by the label check that follows, not left for the c2 sweep.
       if (this.#pending.size > 0) {
