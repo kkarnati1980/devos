@@ -35,8 +35,9 @@ const line = (e: Record<string, unknown>): void => { process.stderr.write(`${JSO
 // DEVOS-290 c2-b: before the socket listens, leftover private bind directories of a killed start-up and the previous
 // process's key copies are removed, and the
 // start-up sweep removes every labelled container and network of the previous process, whatever its age (decision 8's
-// "launcher restart"; design note "A restart leaves no orphan"). Neither stops the start: what they cannot remove is
-// logged, and the periodic sweep removes the objects once they age out.
+// "launcher restart"; design note "A restart leaves no orphan"). A key copy that cannot be removed fails the start
+// closed (below); a bind directory or Docker object that cannot be removed is logged, and the periodic sweep removes such
+// objects once they age out.
 const bindFailed = sweepBindDirs(SOCKET);
 if (bindFailed > 0) line({ event: "sandboxd-bind-sweep-failed", count: bindFailed });
 // Pre-review c2-b-i (medium): the previous process's key copies go too, so no key outlives a launcher restart. Codex
