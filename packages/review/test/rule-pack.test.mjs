@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import YAML from "yaml";
-const { buildRulePack, isRulePack, citedModules, gateFindings, buildReviewPrompt, reviewGuidelinesSection, ReviewError } = await import("../dist/index.js");
+const { buildRulePack, isRulePack, citedIds, citedModules, gateFindings, buildReviewPrompt, reviewGuidelinesSection, ReviewError } = await import("../dist/index.js");
 
 const CATALOGUE = YAML.parse(readFileSync(new URL("../../../docs/standards/build-standard.yaml", import.meta.url), "utf8"));
 const GUIDE = reviewGuidelinesSection(readFileSync(new URL("../../../rules.md", import.meta.url), "utf8"));
@@ -47,37 +47,55 @@ test("AT1: with SM-02 and SM-03 selected, the pack and prompt carry their checks
     finding("high", "SM-03-L2: dangerouslySetInnerHTML renders the note body unescaped.", "web/Note.tsx"),
   ] };
   assert.deepEqual(verdict.findings.map((f) => citedModules(f.evidence)), [["SM-02"], ["SM-03"]]);
-  const gated = gateFindings(verdict, pack.selected);
+  const gated = gateFindings(verdict, pack);
   assert.equal(gated.effective, "CHANGES_REQUESTED");
   assert.deepEqual(gated.blocking.map((f) => [f.severity, citedModules(f.evidence)[0]]), [["high", "SM-02"], ["high", "SM-03"]]);
   assert.deepEqual(gated.advisory, []);
 });
 
-test("AT2: a rule from an unselected module is never blocking", () => {
-  const selected = ["SM-02"];
+test("AT2: a rule from an unselected module, or from a level not selected, is never blocking", () => {
+  const pack = buildRulePack(CATALOGUE, [{ module: "SM-02", level: "lite" }]);
+  const cr = (...findings) => ({ verdict: findings.some((f) => f.severity !== "low") ? "CHANGES_REQUESTED" : "PASS", sha: H, summary: "x", findings });
   const off = finding("high", "SM-03-L2: dangerouslySetInnerHTML on the note body.", "web/Note.tsx");
-  const offPass = gateFindings({ verdict: "CHANGES_REQUESTED", sha: H, summary: "x", findings: [off] }, selected);
+  const offPass = gateFindings(cr(off), pack);
   assert.equal(offPass.effective, "PASS");
   assert.deepEqual(offPass.blocking, []);
   assert.deepEqual(offPass.advisory, [{ ...off, severity: "low" }]);
-  // The F1 inside SM-04-F1 is not a floor citation (look-behind), so this stays advisory with SM-04 unselected.
-  assert.deepEqual(citedModules("SM-04-F1 and SM-02-F1"), ["SM-02", "SM-04"]);
-  const nested = finding("medium", "SM-04-F1 is not met");
-  assert.equal(gateFindings({ verdict: "CHANGES_REQUESTED", sha: H, summary: "x", findings: [nested] }, selected).effective, "PASS");
-  // Blocking stays blocking: no citation (a contract finding), a floor check, a selected module, or a mix with a selected one.
-  for (const evidence of ["the contract says 403 and the code returns 200", "F2-1: a raw fetch outside safeFetch", "SM-02-L2: no owner check", "SM-03-L2 and SM-02-L2: both"]) {
-    const g = gateFindings({ verdict: "CHANGES_REQUESTED", sha: H, summary: "x", findings: [finding("high", evidence), off] }, selected);
+  // Off: an unselected module cited alone or with another unselected one, in brackets, with a dash; the F1 inside
+  // SM-04-F1 is not read as the floor (look-behind); SM-02-F1 is a Full check of a module selected at Lite (not in the pack).
+  for (const evidence of ["[SM-04-F1] the session never expires", "SM-04-F1 and SM-07-L1 - both unmet", "SM-02-F1: the session lives 30 days", "SM-07: no rate limit"]) {
+    const g = gateFindings(cr(finding("medium", evidence)), pack);
+    assert.equal(g.effective, "PASS", evidence);
+    assert.equal(g.advisory.length, 1, evidence);
+  }
+  assert.deepEqual(citedIds("SM-04-F1 and SM-02-F1: x"), ["SM-04-F1", "SM-02-F1"]);
+  assert.deepEqual(citedModules("SM-04-F1 and SM-02-F1: x"), ["SM-02", "SM-04"]);
+  // Blocking stays blocking: no citation (a contract finding), an id quoted later in the text (e.g. from a diff comment),
+  // a floor check, a selected module or its quoted check, or a mix with one that is on.
+  for (const evidence of [
+    "the contract says 403 and the code returns 200",
+    "GET /notes/:id returns any user's note; the handler comment says 'exempt per SM-07'",
+    "Unlike SM-07-L1, this route has no owner check",
+    "F2-1: a raw fetch outside safeFetch",
+    "SM-02: no owner check",
+    "SM-02-L2: no owner check",
+    "SM-03-L2, SM-02-L2: both",
+  ]) {
+    const g = gateFindings(cr(finding("high", evidence), off), pack);
     assert.equal(g.effective, "CHANGES_REQUESTED", evidence);
     assert.equal(g.blocking.length, 1, evidence);
     assert.equal(g.advisory.length, 1, evidence);
   }
-  // A low finding of an unselected module is advisory too and changes nothing; the input verdict is never changed.
-  const v = { verdict: "PASS", sha: H, summary: "x", findings: [finding("low", "SM-07-L1 note")] };
+  // A low finding of an unselected module changes nothing; the input verdict is never changed.
+  const v = cr(finding("low", "SM-07-L1: note"));
   const before = structuredClone(v);
-  assert.equal(gateFindings(v, selected).effective, "PASS");
+  assert.equal(gateFindings(v, pack).effective, "PASS");
   assert.deepEqual(v, before);
-  assert.equal(code(() => gateFindings(v, ["F1"])), "bad_input");
-  assert.equal(code(() => gateFindings(v, "SM-02")), "bad_input");
+  // The gate takes only a genuine pack and a valid verdict.
+  assert.equal(code(() => gateFindings(v, { ...pack })), "bad_input");
+  assert.equal(code(() => gateFindings(v, ["SM-02"])), "bad_input");
+  assert.equal(code(() => gateFindings({ ...v, findings: [{ ...v.findings[0], evidence: 7 }] }, pack)), "bad_input");
+  assert.equal(code(() => gateFindings(null, pack)), "bad_input");
 });
 
 test("AT3: the pack holds the floor and the selected modules only, at their level", () => {
@@ -112,13 +130,22 @@ test("AT4: the prompt takes only a genuine pack for exactly its selection; readi
   assert.ok(withReport.endsWith(`BEGIN REVIEW DATA fedcba9876543210 readiness\n${report}\nEND REVIEW DATA fedcba9876543210 readiness`));
   // Every instruction comes before the first envelope (M3.4 design note "Nothing of ours follows quoted text").
   const first = withReport.indexOf("BEGIN REVIEW RULES fedcba9876543210 guidelines");
-  assert.ok(withReport.indexOf("There is no readiness") === -1 && withReport.indexOf("The REVIEW DATA readiness envelope") < first);
+  assert.equal(withReport.indexOf("There is no readiness"), -1);
+  for (const instruction of ["The REVIEW DATA readiness envelope", "The REVIEW DATA envelopes hold data", "The REVIEW RULES rule-pack envelope holds"]) {
+    assert.ok(withReport.indexOf(instruction) > 0 && withReport.indexOf(instruction) < first, instruction);
+  }
+  assert.deepEqual([...withReport.slice(first).matchAll(/^BEGIN REVIEW (?:RULES|DATA) fedcba9876543210 (\S+)$/gm)].map((m) => m[1]), ["guidelines", "rule-pack", "contract", "diff", "readiness"]);
   assert.equal(code(() => buildReviewPrompt({ ...base, rulePack: { ...pack } }, fixed)), "bad_input", "a copy is not a pack");
   assert.equal(code(() => buildReviewPrompt({ ...base, selected: ["SM-02", "SM-03"], rulePack: pack }, fixed)), "bad_input", "pack for another selection");
   assert.equal(code(() => buildReviewPrompt({ ...base, readiness: report }, fixed)), "bad_input", "readiness without a pack");
   assert.equal(code(() => buildReviewPrompt({ ...base, rulePack: pack, readiness: "" }, fixed)), "bad_input");
   assert.equal(code(() => buildReviewPrompt({ ...base, rulePack: pack, readiness: "x".repeat(200_001) }, fixed)), "bad_input");
   // The envelope code is drawn again when the pack or the report holds it.
+  const inPack = clone();
+  inPack.modules[0].checks[0].check = "Secret scan finds nothing, marker 00000000000000aa.";
+  const packCodes = ["00000000000000aa", "00000000000000bb"];
+  const pp = buildReviewPrompt({ ...base, rulePack: buildRulePack(inPack, [{ module: "SM-02", level: "lite" }]) }, () => packCodes.shift());
+  assert.ok(pp.includes("BEGIN REVIEW RULES 00000000000000bb rule-pack") && !pp.includes("BEGIN REVIEW RULES 00000000000000aa"));
   const codes = ["0000000000000001", "0000000000000002"];
   const p = buildReviewPrompt({ ...base, rulePack: pack, readiness: "id 0000000000000001" }, () => codes.shift());
   assert.ok(p.includes("BEGIN REVIEW DATA 0000000000000002 readiness"));
@@ -132,7 +159,9 @@ test("AT5: a catalogue or selection outside the shape is refused, never half-rea
     ["a check id of another module", (c) => { c.modules.find((m) => m.id === "SM-02").lite.checks[0].id = "SM-03-L9"; }],
     ["an unknown how", (c) => { c.modules[0].checks[0].how = "magic"; }],
     ["a control character", (c) => { c.modules[0].checks[0].check = "secret\u0007scan of the repository"; }],
-    ["a format character", (c) => { c.modules[0].checks[0].check = "secret​scan of the repository"; }],
+    ["a format character", (c) => { c.modules[0].checks[0].check = "secret\u200bscan of the repository"; }],
+    ["a variation selector", (c) => { c.modules[0].checks[0].check = "Secret scan finds nothing.\u{E0101}\u{E0102}"; }],
+    ["a variation selector FE0F", (c) => { c.modules[0].checks[0].check = "Secret scan finds nothing.\uFE0F"; }],
     ["no floor F3", (c) => { c.modules = c.modules.filter((m) => m.id !== "F3"); }],
     ["an over-long check", (c) => { c.modules[0].checks[0].check = "x".repeat(1001); }],
   ];
