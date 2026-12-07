@@ -1002,3 +1002,28 @@ test("Codex PR403-r2 (3): a pause that lands during the project lookup stops the
   assert.equal(store.events.length, 0);
   assert.equal(store.runs.get("run-1").status, "queued");
 });
+
+test("Codex PR403-r2 (1): KK's dead-letter retry resolves review-verdict-exists by reading the stored verdict", async () => {
+  const exists = () => Object.assign(new Error("exists"), { code: "review-verdict-exists" });
+  for (const [verdictAt, want] of [
+    [async () => JSON.parse(JSON.stringify(PASS)), { status: "already_finished", runStatus: "failed" }],
+    [async () => ({ ...PASS, summary: "another run" }), "review-store_failed"],
+    [async () => { throw new Error("down"); }, "incomplete"],
+  ]) {
+    const store = seeded();
+    await runReview(deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), async () => { throw new Error("db down"); }), job());
+    assert.equal(store.runs.get("run-1").status, "failed");
+    const out = await runReview({ ...deps(store, async () => { throw new Error("no call"); }, async () => { throw exists(); }), verdictAt }, job());
+    if (typeof want === "object") {
+      assert.deepEqual(out, want);
+      assert.equal(store.events.at(-1).payload.status, "review-stored");
+    } else if (want === "incomplete") {
+      assert.equal(out.status, "incomplete");
+      assert.ok(out.unstored);
+    } else {
+      assert.equal(out.reason, want);
+      assert.equal(store.events.some((e) => e.payload.status === "review-stored"), false);
+    }
+    assert.equal(store.runs.get("run-1").status, "failed");
+  }
+});
