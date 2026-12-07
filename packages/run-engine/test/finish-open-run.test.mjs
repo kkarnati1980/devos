@@ -66,6 +66,26 @@ test("markRunningIfOpen marks only an open row running and reports it", async ()
   assert.equal(s.runs.get("r1").status, "queued");
 });
 
+test("Codex PR401-r1: a run id that is not a non-empty string is refused before any write", async () => {
+  for (const bad of [undefined, null, "", 7, {}]) {
+    const s = storeWith("running");
+    await assert.rejects(s.finishOpenRun(bad, "succeeded", 1), /run-id-required/);
+    await assert.rejects(s.markRunningIfOpen(bad), /run-id-required/);
+    assert.equal(s.runs.get("r1").status, "running");
+  }
+});
+
+test("markRunningIfOpen keeps the first start time", async () => {
+  const s = storeWith("queued");
+  assert.equal(await s.markRunningIfOpen("r1"), true);
+  const t = s.startedAt.get("r1");
+  assert.equal(typeof t, "number");
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(await s.markRunningIfOpen("r1"), true);
+  assert.equal(s.startedAt.get("r1"), t);
+  assert.equal(await storeWith("cancelled").markRunningIfOpen("r1"), false);
+});
+
 test("finishOpenRun: a store failure throws and writes nothing", async () => {
   const s = storeWith("running");
   s.failFinishOpenTimes = 1;

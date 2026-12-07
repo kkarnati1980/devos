@@ -121,6 +121,15 @@ test("DB: finishOpenRun ends only an open row, in one conditional write, and rep
   assert.equal((await db.run.findUnique({ where: { id: r.runId } })).startedAt.getTime(), t0.getTime());
   assert.equal(await store.markRunningIfOpen("00000000-0000-0000-0000-000000000000"), false);
 
+  // Codex PR401-r1: an undefined or empty id is refused before any write, so no other open run is touched.
+  const other = await runFixture(db);
+  await db.run.update({ where: { id: other.runId }, data: { status: "running" } });
+  for (const bad of [undefined, ""]) {
+    await assert.rejects(store.finishOpenRun(bad, "cancelled", 0), /run-id-required/);
+    await assert.rejects(store.markRunningIfOpen(bad), /run-id-required/);
+  }
+  assert.equal((await db.run.findUnique({ where: { id: other.runId } })).status, "running");
+
   // An open status is refused before any write; a missing row is false.
   await assert.rejects(store.finishOpenRun(f.runId, "running", 0), /finish-status-not-an-end/);
   assert.equal(await store.finishOpenRun("00000000-0000-0000-0000-000000000000", "succeeded", 0), false);

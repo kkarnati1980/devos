@@ -3,7 +3,7 @@
 // timeout/maxWait and a transaction-local statement_timeout (ADR-0011: timeouts on every call).
 // The M1.1 triggers still enforce a gapless, append-only run_event and run_error_not_an_attempt.
 import type { CapabilityEnvelope } from "@devos/policy";
-import { OPEN_RUN_STATUSES, assertEndStatus } from "./store.js";
+import { OPEN_RUN_STATUSES, assertEndStatus, assertRunId } from "./store.js";
 import type { CardRow, CostRow, RunRow, RunStore } from "./store.js";
 import type { CheckpointData, RunErrorType, RunEvent, RunStatus, TurnUsage } from "./types.js";
 
@@ -124,22 +124,28 @@ export class PrismaRunStore implements RunStore {
   }
 
   /** Conditional UPDATEs in one transaction: applies only while the row is open; reports whether it applied. */
-  markRunningIfOpen(runId: string): Promise<boolean> {
+  async markRunningIfOpen(runId: string): Promise<boolean> {
+    assertRunId(runId);
     return this.tx(async (tx) => {
       const open = { in: [...OPEN_RUN_STATUSES] };
       // The first start keeps its time: a row without `startedAt` gets one, any other open row only its status.
       const first = await tx.run.updateMany({ where: { id: runId, status: open, startedAt: null }, data: { status: "running", startedAt: new Date() } });
+      if (first.count > 1) throw new Error("conditional-update-matched-many");
       if (first.count === 1) return true;
       const again = await tx.run.updateMany({ where: { id: runId, status: open }, data: { status: "running" } });
+      if (again.count > 1) throw new Error("conditional-update-matched-many");
       return again.count === 1;
     });
   }
 
   /** One conditional UPDATE: applies only while the row is open; reports whether it applied. */
   async finishOpenRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<boolean> {
+    assertRunId(runId);
     assertEndStatus(status);
     return this.tx(async (tx) => {
       const r = await tx.run.updateMany({ where: { id: runId, status: { in: [...OPEN_RUN_STATUSES] } }, data: { status, turns, endedAt: new Date(), error: error ?? null } });
+      // The id is the primary key, so more than one row can only be a dropped predicate: the transaction rolls back.
+      if (r.count > 1) throw new Error("conditional-update-matched-many");
       return r.count === 1;
     });
   }
