@@ -63,12 +63,16 @@ test("AT2: a rule from an unselected module, or from a level not selected, is ne
   assert.deepEqual(offPass.advisory, [{ ...off, severity: "low" }]);
   // Off: an unselected module cited alone or with another unselected one, in brackets, with a dash; the F1 inside
   // SM-04-F1 is not read as the floor (look-behind); SM-02-F1 is a Full check of a module selected at Lite (not in the pack).
-  for (const evidence of ["[SM-04-F1] the session never expires", "SM-04-F1 and SM-07-L1 - both unmet", "SM-02-F1: the session lives 30 days", "SM-07: no rate limit"]) {
+  for (const evidence of ["[SM-04-F1] the session never expires", "SM-04-F1 and SM-07-L1 - both unmet", "SM-02-F1: the session lives 30 days", "[SM-02-F1] the session lives 30 days", "SM-07: no rate limit", "SM-03-L9: an unselected module's unknown check"]) {
     const g = gateFindings(cr(finding("medium", evidence)), pack);
     assert.equal(g.effective, "PASS", evidence);
     assert.equal(g.advisory.length, 1, evidence);
   }
   assert.deepEqual(citedIds("SM-04-F1 and SM-02-F1: x"), ["SM-04-F1", "SM-02-F1"]);
+  // A check id is read whole or not at all: never cut back to its module by backtracking.
+  assert.deepEqual(citedIds("[SM-04-F1] x"), ["SM-04-F1"]);
+  assert.deepEqual(citedIds("SM-02-L2 no owner check"), []);
+  assert.deepEqual(citedIds("SM-02-F1 the session lives 30 days"), []);
   assert.deepEqual(citedModules("SM-04-F1 and SM-02-F1: x"), ["SM-02", "SM-04"]);
   // Blocking stays blocking: no citation (a contract finding), an id quoted later in the text (e.g. from a diff comment),
   // a floor check, a selected module or its quoted check, or a mix with one that is on.
@@ -80,6 +84,11 @@ test("AT2: a rule from an unselected module, or from a level not selected, is ne
     "SM-02: no owner check",
     "SM-02-L2: no owner check",
     "SM-03-L2, SM-02-L2: both",
+    "F2-9: raw fetch outside safeFetch (a floor id the catalogue lacks)",
+    "F1-L1: a secret in the repository",
+    "SM-02-L9: no owner check (a selected module's id the catalogue lacks)",
+    "SM-99-L1: an id outside the catalogue",
+    "SM-02-F1 the session lives 30 days (no terminator: no citation)",
   ]) {
     const g = gateFindings(cr(finding("high", evidence), off), pack);
     assert.equal(g.effective, "CHANGES_REQUESTED", evidence);

@@ -23,8 +23,12 @@ const HOW: Readonly<Record<string, string>> = Object.freeze({ auto: "auto", revi
 const HIDDEN = /(?![\t\n\r])[\p{Cc}\p{Cf}\u2028\u2029\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u;
 /** Bounds (ADR-0011): the real catalogue has 24 modules, 2–6 checks each, and check texts under 400 characters. */
 const LIMITS = Object.freeze({ modules: 40, checks: 20, text: 1000, name: 200 });
-/** Each genuine pack and the check ids it quotes (decisions 3 and 4). */
-const PACKS = new WeakMap<object, ReadonlySet<string>>();
+/**
+ * Each genuine pack and what is known to be off for it (decisions 3 and 4): the catalogue's modules that are neither the
+ * floor nor selected, and the catalogue's checks of a selected module at a level that was not selected.
+ */
+interface Off { readonly modules: ReadonlySet<string>; readonly checks: ReadonlySet<string> }
+const PACKS = new WeakMap<object, Off>();
 
 const bad = (m: string): never => { throw new ReviewError("bad_input", m); };
 
@@ -98,14 +102,14 @@ export function buildRulePack(catalogue: unknown, selection: unknown): RulePack 
       if (byId.has(id)) return bad("the catalogue holds a module twice");
       byId.set(id, m);
     }
-    const quoted = new Set<string>();
+    const offChecks = new Set<string>();
     const lines: string[] = [`Build-standard rule pack (catalogue v${version}). Each line is one check: its id, how it is checked, and the rule.`];
     lines.push("", "Floor (always on, blocking):");
     for (const id of FLOOR_IDS) {
       const m = byId.get(id);
       if (m === undefined || own(m, "kind") !== "floor") return bad(`the catalogue has no floor module ${id}`);
       lines.push(`${id} ${line(own(m, "name"), LIMITS.name, `${id} name`)}`);
-      for (const c of checks(own(m, "checks"), id)) { quoted.add(c.id); lines.push(`- ${c.id} [${c.how}] ${c.text}`); }
+      for (const c of checks(own(m, "checks"), id)) lines.push(`- ${c.id} [${c.how}] ${c.text}`);
     }
     lines.push("", sel.length ? "Selected modules (blocking at the level shown):" : "Selected modules: none.");
     for (const { module, level } of sel) {
@@ -117,12 +121,13 @@ export function buildRulePack(catalogue: unknown, selection: unknown): RulePack 
       const flat = kind === "opt_in" ? own(m, "checks") : undefined;
       const lite = checks(flat !== undefined ? flat : own(own(m, "lite"), "checks"), module);
       const all = level === "full" && flat === undefined ? [...lite, ...checks(own(own(m, "full"), "checks"), module)] : lite;
-      for (const c of all) { quoted.add(c.id); lines.push(`- ${c.id} [${c.how}] ${c.text}`); }
+      for (const c of all) lines.push(`- ${c.id} [${c.how}] ${c.text}`);
+      if (level === "lite" && flat === undefined) for (const c of checks(own(own(m, "full"), "checks"), module)) offChecks.add(c.id);
     }
     const unselected = [...byId.keys()].filter((id) => !FLOOR_IDS.includes(id) && !levels.has(id)).sort();
     lines.push("", `Not selected (advisory only, never blocking): ${unselected.length ? unselected.join(", ") : "none"}.`);
     const pack: RulePack = Object.freeze({ version, selected: Object.freeze(sel.map((s) => s.module)), text: lines.join("\n") });
-    PACKS.set(pack, quoted);
+    PACKS.set(pack, Object.freeze({ modules: new Set(unselected), checks: offChecks }));
     return pack;
   } catch (e) {
     if (e instanceof ReviewError) throw e;
@@ -141,7 +146,8 @@ const ID = String.raw`(?:F[1-3]|SM-(?:0[1-9]|1[0-8]|C[1-3]))(?:-[LF]?[0-9]{1,3})
  * finding): only the citation the prompt asks for counts, the ids at the very start of the evidence, optionally in
  * brackets, joined by `,`, `/` or `and`, and ended by `:` or a dash. Anything else is no citation.
  */
-const LEAD = new RegExp(String.raw`^\s*\[?\s*(${ID}(?:\s*(?:,|/|\band\b)\s*${ID})*)\s*\]?\s*[:–—-]`);
+const WHOLE = String.raw`${ID}(?![\w-])`;
+const LEAD = new RegExp(String.raw`^\s*\[?\s*(${WHOLE}(?:\s*(?:,|/|\band\b)\s*${WHOLE})*)\s*(?:\]|[:–—-])`);
 const ONE = new RegExp(ID, "g");
 /** The module or check ids a finding's evidence cites at its start (decision 4); [] when it cites none. */
 export function citedIds(evidence: string): string[] {
@@ -158,18 +164,18 @@ export function citedModules(evidence: string): string[] {
 export interface GatedVerdict { effective: "PASS" | "CHANGES_REQUESTED"; blocking: Finding[]; advisory: Finding[] }
 
 /**
- * Decision 4: the gate reads the pack the prompt was built with (never a separate selection). A cited id is "on" when it
- * is a floor id, a selected module id, or a check id the pack quotes; a check of a selected module at a level that was not
- * selected (SM-02-F1 with SM-02 at Lite) is not in the pack and so is "off". A high or medium finding whose evidence
- * starts with at least one id, all of them off, is returned as low in `advisory`; every other finding (no citation, or
- * any id on) stays in `blocking`. `effective` is CHANGES_REQUESTED only while a blocking high or medium finding remains.
- * The input verdict is never changed.
+ * Decision 4 (design note "Advisory only when known to be off"): the gate reads the pack the prompt was built with. A
+ * cited id is off only when the catalogue says so: its module is a catalogue module that is neither the floor nor
+ * selected, or it is a catalogue check of a selected module at a level that was not selected (SM-02-F1 with SM-02 at
+ * Lite). Every other id is on: the floor and any id of it, a selected module and its checks, and any id the catalogue
+ * does not have (a typo or an invented id never makes a finding advisory). A high or medium finding whose evidence starts
+ * with at least one id, all off, is returned as low in `advisory`; every other finding stays in `blocking`. `effective` is
+ * CHANGES_REQUESTED only while a blocking high or medium finding remains. The input verdict is never changed.
  */
 export function gateFindings(verdict: Verdict, pack: RulePack): GatedVerdict {
-  const quoted = typeof pack === "object" && pack !== null ? PACKS.get(pack) : undefined;
-  if (quoted === undefined) return bad("pack was not made by buildRulePack");
-  const selected = new Set<string>(pack.selected);
-  const on = (id: string): boolean => FLOOR_IDS.includes(id) || selected.has(id) || quoted.has(id);
+  const known = typeof pack === "object" && pack !== null ? PACKS.get(pack) : undefined;
+  if (known === undefined) return bad("pack was not made by buildRulePack");
+  const off = (id: string): boolean => known.modules.has(moduleOf(id)) || known.checks.has(id);
   let findings: Finding[];
   try {
     findings = parseVerdict(verdict, own(verdict, "sha") as string).findings;
@@ -180,7 +186,7 @@ export function gateFindings(verdict: Verdict, pack: RulePack): GatedVerdict {
   const advisory: Finding[] = [];
   for (const f of findings) {
     const cited = citedIds(f.evidence);
-    if (cited.length > 0 && !cited.some(on)) advisory.push({ ...f, severity: "low" });
+    if (cited.length > 0 && cited.every(off)) advisory.push({ ...f, severity: "low" });
     else blocking.push(f);
   }
   const effective = blocking.some((f) => f.severity !== "low") ? "CHANGES_REQUESTED" : "PASS";
