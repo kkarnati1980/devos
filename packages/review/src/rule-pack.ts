@@ -249,15 +249,21 @@ const ONE = new RegExp(ID, "g");
  * hyphen and a digit, or F, digits, a separator and a digit (`seeF4-1`, `aSM-02-L2`). Ordinary text (UTF-8, a short SHA, a hex colour,
  * `buf1`) has none. Untrusted text can therefore only keep a finding blocking.
  */
-const PLAIN = /^[\x20-\x7e\t\n\r]*$/;
-const ID_START = /(?<![a-z0-9])(?:f[^a-z0-9]{0,3}\d|sm[^a-z0-9]{0,3}(?:c[^a-z0-9]{0,3})?\d)/i;
+const PLAIN = /^[\x20-\x7e]*$/; // printable ASCII only: a tab or line break keeps a finding blocking (Codex PR405-r1)
+const ID_START = /(?<![a-z0-9])(?:f[^a-z0-9]{0,3}\d+(?![a-z0-9])|sm[^a-z0-9]{0,3}(?:c[^a-z0-9]{0,3})?\d)/i;
 // Glued forms: F with digits right after it, a separator and a digit (`seeF4-1`; `of 2-3` and `of 1.5` stay prose);
 // SM with up to 3 separators that are not whitespace before a digit (`seeSM02`, `seeSM_02`; `mechanism 2` stays prose, Codex PR398-r3).
 const GLUED = /f\d+[^a-z0-9]{1,3}[lf]?\d|sm[^a-z0-9\s]{0,3}(?:c[^a-z0-9\s]{0,3})?\d/i;
 /** A bare floor id glued after text in capitals (`seeF2`, `seeF-2`); capitals only, so ordinary text such as `buf1` stays clear. */
-const GLUED_FLOOR = /F[^a-zA-Z0-9\s]{0,3}[1-3](?![0-9])/; // `UTF-16` and `UTF-32` stay prose
+const GLUED_FLOOR = /(?<=[a-z])F[^a-zA-Z0-9\s]{0,3}[1-3](?![0-9A-Za-z])/; // after a lower-case letter; `UTF-16` and hex colours such as `#F2A900` stay prose (Codex PR405-r1)
+/** A hex colour token (`#` and 3, 4, 6 or 8 hex digits, nothing alphanumeric after), blanked before the id checks (Codex PR405-r1). */
+const COLOUR = /#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{3,4})(?![0-9a-z])/gi;
 /** True when a text holds anything that reads as an id (see above). */
-const idLike = (t: string): boolean => !PLAIN.test(t) || ID_START.test(t) || GLUED.test(t) || GLUED_FLOOR.test(t);
+const idLike = (t: string): boolean => {
+  if (!PLAIN.test(t)) return true;
+  const u = t.replace(COLOUR, " ");
+  return ID_START.test(u) || GLUED.test(u) || GLUED_FLOOR.test(u);
+};
 const STRICT = new RegExp(String.raw`^${ID}$`);
 /** The module or check ids a finding's evidence cites at its start (decision 4); [] when it cites none. */
 export function citedIds(evidence: string): string[] {
