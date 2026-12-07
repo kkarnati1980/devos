@@ -1,6 +1,7 @@
 // M3.1-c1-a (docs/modules/M3.1.md, decisions 1, 4, 8 and 9; section "Part c split"): the run lifecycle. It answers
 // the four requests (`handle`) and runs each start's `sandboxPlan` through an injected Docker driver; the unix socket
 // that carries the requests is c1-a-iii. The request and the catalogue are checked by the part-a functions, unchanged; the launcher adds only lifecycle.
+import net from "node:net";
 import { randomBytes } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { parseRequest, readCatalogue, type Catalogue, type StartRequest } from "./schema.js";
@@ -31,6 +32,8 @@ export interface LauncherOptions {
   /** Overrides for tests; the defaults are the contract's. */
   callTimeoutMs?: number;
   rmTimeoutMs?: number;
+  /** A socket request must arrive whole within this many ms of the last byte (default 5 s). */
+  requestIdleMs?: number;
   /** Design note "A step's end is the daemon's, not the CLI's": the label checks after a timed-out step. */
   settleChecks?: number;
   settleMs?: number;
@@ -71,6 +74,14 @@ export type Answer = Record<string, unknown> & { ok: boolean };
 
 const CALL_MS = 30_000;
 const RM_MS = 60_000;
+const REQUEST_IDLE_MS = 5_000;
+const MAX_REQUEST = 4096;
+/** Node's largest timer delay; a longer one fires at once. */
+const MAX_TIMER_MS = 2_147_483_647;
+/** The launcher's own backstop on a driver call runs this long past the limit it gives the driver. */
+const CALL_MARGIN_MS = 1_000;
+/** A limit override in whole ms: unset gives the default; anything but a number gives NaN, which the checks refuse. */
+const wholeMs = (v: unknown, d: number): number => (v === undefined ? d : typeof v === "number" ? Math.floor(v) : Number.NaN);
 /** Label checks after a timed-out step, and the wait between them (10 s in all, inside the 60 s rm limit). */
 const SETTLE_CHECKS = 3;
 const SETTLE_MS = 5_000;
@@ -261,7 +272,7 @@ class Run {
         // Design note "A result is proved, not presumed" (pre-review PR383-r3, low): the launcher bounds the call itself,
         // 1 s past the limit it gives the driver, so a driver that never settles is unconfirmed, not a run stuck cleaning.
         const lim = Math.min(this.l.rmMs, Math.ceil(ms));
-        const r: unknown = await this.l.bounded(Promise.resolve().then(() => this.l.docker(argv, lim)), lim + 1_000);
+        const r: unknown = await this.l.bounded(Promise.resolve().then(() => this.l.docker(argv, lim)), lim + CALL_MARGIN_MS);
         if (left() <= 0) return null;
         return proved(r);
       } catch {
@@ -294,6 +305,8 @@ class Run {
       // skipped once the budget is spent (every later call then counts as failed at once).
       if (i > 0 && left() > 0) {
         const wait = Math.min(this.l.settleMs, Math.ceil(left()));
+        // The real clock's timer is unref'd, so this wait never keeps the process alive by itself: the launcher's socket
+        // server (`server()`) holds the event loop while it listens (DEVOS-290 checklist, pre-review PR385-r2).
         await new Promise<void>((r) => { this.l.clock.setTimer(r, wait); });
       }
       for (const k of kinds) {
@@ -332,7 +345,7 @@ class Run {
       if (started) {
         for (const argv of this.#cleanupArgv) {
           // Every step is still tried, in order, after a failed one.
-          const r = await this.l.bounded(Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)), this.l.rmMs + 1_000).catch(() => null);
+          const r = await this.l.bounded(Promise.resolve().then(() => this.l.docker(argv, this.l.rmMs)), this.l.rmMs + CALL_MARGIN_MS).catch(() => null);
           if (proved(r) === null) confirmed = false;
         }
       }
@@ -399,6 +412,11 @@ export class Launcher {
   readonly settleChecks: number;
   readonly settleMs: number;
   readonly #callMs: number;
+  /** The call limit in use (read by the tests). */
+  get callMs(): number { return this.#callMs; }
+  /** The socket's idle limit in use (read by the tests). */
+  get requestIdleMs(): number { return this.#idleMs; }
+  readonly #idleMs: number;
   readonly #cat: Catalogue;
   #held = 0;
   readonly #ended: string[] = [];
@@ -408,10 +426,19 @@ export class Launcher {
     this.docker = o.docker;
     this.keys = o.keys;
     this.log = o.log;
-    this.#callMs = o.callTimeoutMs ?? CALL_MS;
+    // DEVOS-290 checklist (pre-review PR385-r2, low): a non-finite or non-positive call limit falls back to the default,
+    // like the other overrides, instead of failing every call at once. So does one past Node's timer limit, which
+    // `setTimeout` would fire after 1 ms (pre-review c1-a-iii, low), counting the margin `call` adds (Codex PR386-r1, low).
+    const c = wholeMs(o.callTimeoutMs, CALL_MS);
+    this.#callMs = Number.isFinite(c) && c > 0 && c <= MAX_TIMER_MS - CALL_MARGIN_MS ? c : CALL_MS;
+    // A non-finite or non-positive idle limit would leave a silent client holding its socket (c1-a-iii).
+    const idle = wholeMs(o.requestIdleMs, REQUEST_IDLE_MS);
+    this.#idleMs = Number.isFinite(idle) && idle > 0 && idle <= MAX_TIMER_MS ? idle : REQUEST_IDLE_MS;
     // Pre-review PR383-r2 (low): a non-finite or non-positive override would lose the label check's one budget.
-    const rm = o.rmTimeoutMs ?? RM_MS;
-    this.rmMs = Number.isFinite(rm) && rm > 0 ? rm : RM_MS;
+    const rm = wholeMs(o.rmTimeoutMs, RM_MS);
+    // Codex PR386-r1 (low): past Node's timer limit, less the backstop margin, the bound would fire at once. The limits are
+    // whole milliseconds (pre-review PR386-r2, nit), so a fraction cannot carry a bound past the timer limit.
+    this.rmMs = Number.isFinite(rm) && rm > 0 && rm <= MAX_TIMER_MS - CALL_MARGIN_MS ? rm : RM_MS;
     this.clock = o.clock ?? realClock;
     // Codex PR382-r1 (low): a non-finite override (NaN, Infinity) would turn pruning off, so only a finite integer ≥ 1 is taken.
     const m = o.maxEnded ?? MAX_ENDED;
@@ -445,7 +472,7 @@ export class Launcher {
     // "No Docker work outlives cleanup"), so a call cut at the backstop is still known to be pending.
     const raw = Promise.resolve().then(() => this.docker(argv, timeoutMs));
     track?.(raw);
-    return this.bounded(raw, timeoutMs + 1_000, true)
+    return this.bounded(raw, timeoutMs + CALL_MARGIN_MS, true)
       .then((r: unknown): DockerResult => {
         if (r === "timeout") return { code: null, stdout: "", timeout: true };
         const j = judge(r);
@@ -492,5 +519,61 @@ export class Launcher {
     this.runs.set(req.runId, run);
     this.#held += 1;
     return run.start(req as StartRequest, this.#cat);
+  }
+
+  /** One JSON request per connection, newline-terminated, at most 4 KiB with its newline, idle-timed; one answer, then close. */
+  server(): net.Server {
+    // Codex PR376-r1: half-open allowed, so a client that sends its request and then ends its side still gets the answer.
+    return net.createServer({ allowHalfOpen: true }, (sock) => {
+      let buf = Buffer.alloc(0);
+      let done = false;
+      let answered = false;
+      let cutting = false;
+      // Bytes after the answer end the connection, but never before the answer has left (pre-review PR386-r2, low):
+      // reading stops at once, and the socket is destroyed when the answer is written out (the idle timer stays a backstop).
+      const cut = (): void => {
+        if (cutting) return;
+        cutting = true;
+        sock.pause();
+        if (sock.writableLength === 0) sock.destroy();
+        else sock.once("finish", () => sock.destroy());
+      };
+      sock.setTimeout(this.#idleMs, () => sock.destroy());
+      const reply = (a: Answer): void => {
+        if (sock.destroyed) return;
+        answered = true;
+        // The idle timer runs again once the answer is sent (pre-review r3, low): with half-open allowed, a client that
+        // never ends its side would otherwise hold the socket for good.
+        sock.setTimeout(this.#idleMs, () => sock.destroy());
+        sock.end(`${JSON.stringify(a)}\n`);
+      };
+      sock.on("error", () => sock.destroy());
+      // A client that ends its side before a whole request is refused (with half-open allowed, Node no longer ends ours).
+      sock.on("end", () => { if (!done) { done = true; reply({ ok: false, error: "bad_request" }); } });
+      // The 4 KiB cap counts bytes (pre-review c1), not UTF-16 units.
+      sock.on("data", (d: Buffer) => {
+        // One request per connection (Codex PR380-r1): bytes after the answer end the connection at once, so a peer that
+        // keeps writing cannot hold a completed socket. Bytes after the request but before the answer are ignored; the
+        // answer is bounded by the start's own steps, and then this rule applies.
+        if (answered) { cut(); return; }
+        if (done) return;
+        buf = Buffer.concat([buf, d]);
+        const nl = buf.indexOf(0x0a);
+        if (nl === -1) {
+          // A request with its newline fits in MAX_REQUEST bytes, so MAX_REQUEST bytes with no newline yet can never fit.
+          if (buf.length >= MAX_REQUEST) { done = true; reply({ ok: false, error: "bad_request" }); }
+          return;
+        }
+        done = true;
+        // Codex PR386-r2: the cap counts the whole request on the wire, the newline included (`nl` is the count before it).
+        if (nl + 1 > MAX_REQUEST) return reply({ ok: false, error: "bad_request" });
+        let v: unknown;
+        try { v = JSON.parse(buf.subarray(0, nl).toString("utf8")); } catch { return reply({ ok: false, error: "bad_request" }); }
+        buf = Buffer.alloc(0);
+        // The answer may wait for a whole start; the connection is not idle-timed while the launcher works on it.
+        sock.setTimeout(0);
+        void this.handle(v).then(reply, () => reply({ ok: false, error: "internal" }));
+      });
+    });
   }
 }
