@@ -3,6 +3,7 @@
 // final `error` the queue dead-letters. Nothing here retries a call (decision 8: a review costs money).
 import { REVIEW_TIMEOUT_MS, ReviewError, parseReviewRequest, runReviewJob, type ReviewJobCommit, type ReviewJobDeps, type ReviewJobOutcome, type ReviewUsage } from "@devos/review";
 import type { CodexPrice, RunErrorType, RunEvent, RunStore } from "@devos/run-engine";
+import { randomUUID } from "node:crypto";
 import { types } from "node:util";
 
 /** The kinds of call the host review service answers (decision 8). c2-a sends `review`; c2-b adds the others. */
@@ -414,7 +415,11 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // A failed marker write (another worker took seq 1, or the store is down) ends this delivery without writing or
   // calling: the run belongs to whoever wrote the marker, and nothing was spent. The marker comes before
   // `markRunning`, so a delivery that does not own the run leaves the row exactly as it was.
-  try { await store.appendEvent({ runId, seq: 1, ts: Date.now(), type: "status", payload: { status: CALL_STARTED, headSha, round } }); } catch {
+  // Codex PR408-r2 (1): the marker carries this delivery's own token, so a write that committed but lost its reply is
+  // recognised by reading seq 1 back (only this delivery wrote that token) and the call goes ahead; a seq 1 holding another
+  // token is another delivery's, and a failed read is a double fault (the marker may stand; its lease then bills high).
+  const marker = { status: CALL_STARTED, headSha, round, delivery: randomUUID() };
+  if (!(await ownMarker(store, runId, marker))) {
     return { status: "failed", reason: "review-marker_failed", errorType: "internal", retryable: false, storeErrors: 1 };
   }
   // After the marker nothing may throw: a throw here would make the next delivery see a call that never happened.
@@ -491,10 +496,21 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   if (done === null) return incomplete();
   // A row another actor ended during the call keeps its end (its bill, and a paid verdict, were still settled). A paid
   // verdict whose store was refused again is the final failure carrying it, so the queue dead-letters it, never lost.
-  if (!done.ended) return unstoredOf(done.outcome) ? { status: "failed", reason, errorType: errorTypeOf(done.outcome), retryable: false, storeErrors: errs.n, ...extra } : endedElsewhere(store, runId, done.outcome, errs.n);
+  // Codex PR408-r2 (2): an unstored verdict on a row another actor ended is answered by the same rule (a cancelled or
+  // limit-stopped row is `already_finished`; its paid verdict stays in the run's error event).
+  if (!done.ended) return endedElsewhere(store, runId, done.outcome, errs.n, extra);
   const v = done.outcome.type === "status" ? verdictOf(done.outcome) : null;
   if (v) return { status: "succeeded", verdict: v, storeErrors: errs.n };
   return { status: "failed", reason, errorType: errorTypeOf(done.outcome), retryable: false, storeErrors: errs.n, ...extra };
+}
+
+/** Appends this delivery's marker at seq 1; true when seq 1 holds it (written now, or committed with its reply lost). */
+async function ownMarker(store: RunStore, runId: string, marker: Record<string, unknown>): Promise<boolean> {
+  try { await store.appendEvent({ runId, seq: 1, ts: Date.now(), type: "status", payload: marker }); return true; } catch { /* read back below */ }
+  try {
+    const ev = await store.lastEvent(runId);
+    return !!ev && ev.seq === 1 && ev.type === "status" && isRecord(ev.payload) && ev.payload.delivery === marker.delivery;
+  } catch { return false; }
 }
 
 /**
@@ -511,12 +527,19 @@ async function logOutcome(store: RunStore, runId: string, outcome: Outcome, errs
   return false;
 }
 
-/** The end another actor wrote, read back for the result (a failed read reports `missing`, never a guess). */
-async function endedElsewhere(store: RunStore, runId: string, logged?: Outcome, storeErrors = 0): Promise<ReviewRunResult> {
+/**
+ * The end another actor wrote, read back for the result. Codex PR408-r2 (3): an unread row is never an answer. A failed
+ * read is `incomplete` (the queue redelivers after the lease, and the replay answers from the log and the row).
+ */
+async function endedElsewhere(store: RunStore, runId: string, logged?: Outcome, storeErrors = 0, extra: object = {}): Promise<ReviewRunResult> {
   let status: string | undefined;
-  try { status = (await store.loadRun(runId))?.status; } catch { /* reported as missing below */ }
+  try { status = (await store.loadRun(runId))?.status; } catch {
+    if (!logged) return { status: "incomplete", outcome: "failed", reason: UNREADABLE, storeErrors: storeErrors + 1 };
+    const failed = logged.type === "error" || unstoredOf(logged) !== undefined;
+    return { status: "incomplete", outcome: failed ? "failed" : "succeeded", reason: failed ? (logged.type === "error" ? reasonOf(logged) : "review-store_failed") : STORED, storeErrors: storeErrors + 1, ...extra };
+  }
   const runStatus = status === "succeeded" || status === "failed" || status === "cancelled" || status === "limit_hit" ? status : "missing";
-  return logged ? answerOf(logged, runStatus, storeErrors) : { status: "already_finished", runStatus };
+  return logged ? answerOf(logged, runStatus, storeErrors, extra) : { status: "already_finished", runStatus };
 }
 
 /**
@@ -527,9 +550,10 @@ async function endedElsewhere(store: RunStore, runId: string, logged?: Outcome, 
  * delivery whose conditional end did not apply (another actor ended the row during the call) therefore answers exactly
  * as its replay will, so the queue never acknowledges one delivery and dead-letters another of the same run.
  */
-function answerOf(o: Outcome, runStatus: "succeeded" | "failed" | "cancelled" | "limit_hit" | "missing", storeErrors = 0): ReviewRunResult {
+function answerOf(o: Outcome, runStatus: "succeeded" | "failed" | "cancelled" | "limit_hit" | "missing", storeErrors = 0, extra: object = {}): ReviewRunResult {
   if (o.type === "status" && o.payload.status === STORED && runStatus === "succeeded") return storedResult(verdictOf(o), storeErrors);
-  if (o.type === "error" && runStatus === "failed") return { status: "failed", reason: reasonOf(o), errorType: errorTypeOf(o), retryable: false, storeErrors };
+  // A failure carries its paid verdict (`unstored`) and usage for the caller's log, as the first delivery reported them.
+  if (o.type === "error" && runStatus === "failed") return { status: "failed", reason: reasonOf(o), errorType: errorTypeOf(o), retryable: false, storeErrors, ...extra };
   return { status: "already_finished", runStatus };
 }
 
@@ -619,7 +643,7 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     // Design note "Only an open run is ended", (3): the delivery that wrote the end reports the outcome it recorded, read
     // from the event, exactly as the first delivery would have. `already_finished` only when this delivery wrote no end.
     const finalReason = done.outcome.type === "error" ? reasonOf(done.outcome) : reason;
-    if (!done.ended) return unstoredOf(done.outcome) ? { status: "failed", reason: finalReason, errorType: errorTypeOf(done.outcome), retryable: false, storeErrors: errs.n, ...keep } : endedElsewhere(store, runId, done.outcome, errs.n);
+    if (!done.ended) return endedElsewhere(store, runId, done.outcome, errs.n, keep);
     if (done.outcome.type === "status") return storedResult(verdictOf(done.outcome), errs.n);
     return { status: "failed", reason: finalReason, errorType: errorTypeOf(done.outcome), retryable: false, storeErrors: errs.n, ...keep };
   }
@@ -642,9 +666,8 @@ async function storeUnstored(deps: ReviewRunDeps, runId: string, seq: number, un
   if (ok === null) return { status: "incomplete", outcome: "failed", reason: "review-store_failed", storeErrors: 1, unstored };
   // A refusal is the outcome (the error stands), not a failed run-store write: it is not counted, so the replay of a
   // refused verdict reports what the first delivery reported.
-  if (!ok) {
-    return { status: "failed", reason: "review-store_failed", errorType: "provider_error", retryable: false, storeErrors: 0, unstored };
-  }
+  // Answered by the same rule as every delivery: `failed` on a `failed` row, `already_finished` on a cancelled one.
+  if (!ok) return answerOf({ type: "error", payload: { reason: "review-store_failed", errorType: "provider_error" } }, endedAs, 0, { unstored });
   // The bill was paid by the error: the stored event bills nothing. It is the ledger's copy only (the verdict store holds
   // the verdict, and a later retry is refused `review-verdict-exists`, storing nothing twice), so its failure changes
   // nothing the result reports: the row's end, which this delivery did not write.

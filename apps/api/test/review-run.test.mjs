@@ -315,7 +315,10 @@ test("the marker names the head and round; a redelivered timeout whose end faile
   store.finishOpenRun = async (...a) => { finishCalls++; if (finishCalls === 1) throw new Error("db down"); return failingFinish(...a); };
   const out = await runReview(deps(store, async () => ({ status: "error", reason: "timeout" })), job({ round: 3 }));
   assert.equal(out.reason, "review-timeout");
-  assert.deepEqual(store.events[0].payload, { status: "review-calling", headSha: HEAD, round: 3 });
+  // Codex PR408-r2 (1): the marker also carries this delivery's own token.
+  const { delivery, ...marker } = store.events[0].payload;
+  assert.deepEqual(marker, { status: "review-calling", headSha: HEAD, round: 3 });
+  assert.match(delivery, /^[0-9a-f-]{36}$/);
   let calls = 0;
   const again = await runReview(deps(store, async () => { calls++; return { status: "error", reason: "closed" }; }), job({ round: 3 }));
   assert.equal(calls, 0);
@@ -810,13 +813,16 @@ test("pre-review v3-2 (2): a store_failed verdict on a row cancelled during the 
   assert.equal(store.costs.length, 1);
   // The verdict is stored before the error row, so the run records no error (Codex PR403-r1 design note).
   assert.equal(store.errors.length, 0);
-  // When the second store fails too, the result is a final failure carrying the paid verdict (dead-lettered, never lost).
+  // When the second store fails too, the cancelled row's end decides the answer (Codex PR408-r2 (2), design note "A run's
+  // answer is read from its log and its row"): `already_finished`, the same on the replay; the paid verdict stays in the
+  // run's log (the `review-store_failed` outcome), never lost.
   const s2 = seeded();
   const call2 = async () => { s2.runs.get("run-1").status = "cancelled"; return { status: "verdict", usage: U, verdict: PASS }; };
   const out = await runReview(deps(s2, call2, async () => { throw new Error("db down"); }), job());
-  assert.equal(out.status, "failed");
-  assert.equal(out.reason, "review-store_failed");
-  assert.deepEqual(out.unstored, { projectId: PID, headSha: HEAD, round: 0, verdict: PASS });
+  assert.deepEqual(out, { status: "already_finished", runStatus: "cancelled" });
+  assert.deepEqual(await runReview(deps(s2, call2, async () => { throw new Error("db down"); }), job()), out);
+  const refused = s2.events.find((e) => e.payload.status === "review-verdict-refused");
+  assert.deepEqual(refused.payload.outcome.payload.unstored, { projectId: PID, headSha: HEAD, round: 0, verdict: PASS });
   assert.equal(s2.runs.get("run-1").status, "cancelled");
 });
 
@@ -1218,4 +1224,43 @@ test("Codex PR408-r1 (2): a run another actor failed during its call answers the
   const f = await runReview(deps(c, cancel), job());
   assert.deepEqual(f, { status: "already_finished", runStatus: "cancelled" });
   assert.deepEqual(await runReview(deps(c, cancel), job()), f);
+});
+
+test("Codex PR408-r2 (1): a marker write that committed but lost its reply is this delivery's: the call goes ahead, nothing billed as interrupted", async () => {
+  const store = seeded();
+  const append = store.appendEvent.bind(store);
+  let lost = false;
+  store.appendEvent = async (e) => { if (e.seq === 1 && !lost) { lost = true; await append(e); throw new Error("reply lost"); } return append(e); };
+  let calls = 0;
+  const out = await runReview(deps(store, async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; }), job());
+  assert.deepEqual(out, { status: "succeeded", verdict: "PASS", storeErrors: 0 });
+  assert.equal(calls, 1);
+  assert.equal(store.costs[0].usd, 2.25);
+  assert.equal(store.errors.length, 0);
+  // Another delivery's marker at seq 1 (another token) is never taken as this one's.
+  const s2 = seeded();
+  await s2.appendEvent({ runId: "run-1", seq: 1, ts: Date.now(), type: "status", payload: { status: "review-calling", headSha: HEAD, round: 0, delivery: "other" } });
+  const orig = s2.lastEventSeq.bind(s2);
+  s2.lastEventSeq = async () => 0;
+  let c2 = 0;
+  const o2 = await runReview(deps(s2, async () => { c2++; return { status: "verdict", usage: U, verdict: PASS }; }), job());
+  s2.lastEventSeq = orig;
+  assert.equal(o2.reason, "review-marker_failed");
+  assert.equal(c2, 0);
+});
+
+test("Codex PR408-r2 (3): a failed read of a row another actor ended is incomplete, never already_finished missing", async () => {
+  const store = seeded();
+  const load = store.loadRun.bind(store);
+  // After the call: the error-row step reads the row (1st), the conditional end does not apply, and the result's read of
+  // the row (2nd) fails.
+  let after = -1;
+  const call = async () => { store.runs.get("run-1").status = "failed"; after = 0; return { status: "error", reason: "timeout" }; };
+  store.loadRun = async (id) => { if (after >= 0 && ++after === 2) throw new Error("db blip"); return load(id); };
+  const first = await runReview(deps(store, call), job());
+  assert.equal(first.status, "incomplete");
+  assert.equal(first.outcome, "failed");
+  assert.equal(first.reason, "review-timeout");
+  store.loadRun = load;
+  assert.deepEqual(await runReview(deps(store, call), job()), { status: "failed", reason: "review-timeout", errorType: "timeout", retryable: false, storeErrors: 0 });
 });
