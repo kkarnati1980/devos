@@ -91,6 +91,35 @@ test("a paid verdict that could not be stored is saved into the job; the next de
   assert.equal(h.calls.length, 1);
 });
 
+test("double outage after the call: the verdict lives only in the job, and the retry stores it and finishes the run", async () => {
+  const store = seeded();
+  let down = true;
+  const rows = [];
+  for (const m of ["recordError", "finishRun"]) { const f = store[m].bind(store); store[m] = async (...a) => { if (down) throw new Error("run store down"); return f(...a); }; }
+  const append = store.appendEvent.bind(store);
+  store.appendEvent = async (ev) => { if (down && ev.seq > 1) throw new Error("run store down"); return append(ev); };
+  const h = harness({ store, record: async (r) => { if (down) throw new Error("verdict store down"); rows.push(r); } });
+  await assert.rejects(handleReviewJob(h.deps, makeJob()), isUnrecoverable);
+  assert.equal(store.runs.get("run-1").status, "running");
+  assert.equal(h.saved.length, 1);
+  down = false;
+  const out = await handleReviewJob(h.deps, makeJob({ saved: h.saved[0] }));
+  assert.equal(out.status, "recovered");
+  assert.equal(out.storeErrors, 0);
+  assert.equal(rows.length, 1);
+  assert.equal(store.runs.get("run-1").status, "succeeded");
+  assert.equal(h.calls.length, 1);
+});
+
+test("a saved verdict for another head or round is refused before anything is stored", async () => {
+  const rows = [];
+  const h = harness({ record: async (r) => { rows.push(r); } });
+  for (const bad of [{ projectId: P, headSha: BASE, round: 0, verdict: PASS }, { projectId: P, headSha: HEAD, round: 1, verdict: PASS }, null]) {
+    await assert.rejects(handleReviewJob(h.deps, makeJob({ saved: { unstored: bad } })), (e) => e instanceof RunFailure && e.retryable === false && e.message === "review-worker-bad_saved");
+  }
+  assert.equal(rows.length, 0);
+});
+
 test("a saved verdict an earlier store already committed counts as stored; a store still down fails for good, no call", async () => {
   const unstored = { projectId: P, headSha: HEAD, round: 0, verdict: PASS };
   const exists = harness({ record: async () => { throw Object.assign(new Error("dup"), { code: "review-verdict-exists" }); } });
@@ -98,25 +127,34 @@ test("a saved verdict an earlier store already committed counts as stored; a sto
   const down = harness({ record: async () => { throw new Error("db down"); } });
   await assert.rejects(handleReviewJob(down.deps, makeJob({ saved: { unstored } })), isUnrecoverable);
   assert.equal(exists.calls.length + down.calls.length, 0);
-  assert.equal(down.advances.length, 0);
+  assert.equal(down.feed.length, 1);
+  assert.match(down.feed[0].body, /review-store_failed/);
 });
 
-test("a marker another delivery wrote first is not mine: nothing settled; a marker the store refused is a safe retry", async () => {
-  const store = seeded();
-  const append = store.appendEvent.bind(store);
-  // Another delivery writes seq 1 between our read and our write.
-  store.appendEvent = async (ev) => { await append(ev); throw new Error("seq taken"); };
-  const h = harness({ store });
-  assert.deepEqual(await handleReviewJob(h.deps, makeJob()), { status: "not_mine" });
-  assert.equal(h.calls.length, 0);
-  assert.equal(h.advances.length, 0);
-
-  const store2 = seeded();
-  store2.appendEvent = async () => { throw new Error("store down"); };
-  const h2 = harness({ store: store2 });
-  await assert.rejects(handleReviewJob(h2.deps, makeJob()), (e) => e instanceof RunFailure && e.retryable === true && e.message === "review-marker_failed");
-  assert.equal(h2.calls.length, 0);
-  assert.equal(store2.runs.get("run-1").status, "queued");
+test("a marker write that failed, or whose reply was lost, is a safe retry; the retry ends the run without a call", async () => {
+  for (const lostReply of [false, true]) {
+    const store = seeded();
+    const append = store.appendEvent.bind(store);
+    let fail = true;
+    // lostReply: the store commits seq 1 and then throws (a timeout after the commit).
+    store.appendEvent = async (ev) => { if (fail) { fail = false; if (lostReply) await append(ev); throw new Error("store"); } return append(ev); };
+    const h = harness({ store });
+    await assert.rejects(handleReviewJob(h.deps, makeJob()), (e) => e instanceof RunFailure && e.retryable === true && e.message === "review-marker_failed");
+    assert.equal(h.calls.length, 0);
+    assert.equal(h.advances.length, 0);
+    // The queue's retry: a lost reply left the marker, so c2-a's repeat path ends the run (no call) and the PR moves on;
+    // a refused write left nothing, so the retry is a normal first delivery.
+    const out = lostReply ? await handleReviewJob(h.deps, makeJob()).catch((e) => e) : await handleReviewJob(h.deps, makeJob());
+    if (lostReply) {
+      assert.equal(out.name, "UnrecoverableError");
+      assert.equal(store.runs.get("run-1").status, "failed");
+      assert.equal(h.calls.length, 0);
+      assert.equal(h.advances.length, 1);
+    } else {
+      assert.equal(out.status, "succeeded");
+      assert.equal(h.calls.length, 1);
+    }
+  }
 });
 
 test("a job whose data names another decision than its key is refused before any call", async () => {
@@ -141,6 +179,9 @@ test("a tie-break goes to the tie-break port when wired; unwired, c2-a refuses i
   await assert.rejects(handleReviewJob(bare.deps, makeJob({ req: tbReq })), isUnrecoverable);
   assert.equal(bare.calls.length, 0);
   assert.match(bare.feed[0].body, /kind_not_supported/);
+  // A throw from the port may come after a paid call: settled for good, never a queue retry.
+  const throws = harness({ tieBreak: async () => { throw new Error("opus"); } });
+  await assert.rejects(handleReviewJob(throws.deps, makeJob({ req: tbReq })), isUnrecoverable);
 });
 
 test("a blocked next step and a refused card are written to the feed; a driver error is reported, never thrown", async () => {

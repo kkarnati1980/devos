@@ -4,7 +4,7 @@
 // and only then settles the job. Nothing here calls the review service a second time.
 import { RunFailure, settleOutcome, type RunErrorType } from "@devos/run-engine";
 import { advance, jobKeyOf, type AdvanceResult, type DriverDeps, type ReviewRunRequest } from "./review-driver.js";
-import { runReview, type ReviewRunDeps, type ReviewRunJob, type ReviewRunResult } from "./review-run.js";
+import { STORED, runReview, type ReviewRunDeps, type ReviewRunJob, type ReviewRunResult } from "./review-run.js";
 import type { NoticeInput } from "./notify.js";
 
 type Unstored = NonNullable<Extract<ReviewRunResult, { status: "failed" }>["unstored"]>;
@@ -32,9 +32,8 @@ export interface ReviewWorkerDeps {
 }
 
 export type WorkerOutcome =
-  | { status: "succeeded" | "recovered"; next: AdvanceResult | { error: string }; feedErrors: number }
-  /** Another delivery of this job wrote the call marker first and owns the run: nothing written, nothing settled here. */
-  | { status: "not_mine" }
+  | { status: "recovered"; storeErrors: number; next: AdvanceResult | { error: string }; feedErrors: number }
+  | { status: "succeeded"; next: AdvanceResult | { error: string }; feedErrors: number }
   /** M1.5 paused the project: the run stays queued (as M1.5's engine), nothing was called. */
   | { status: "paused" }
   | { status: "already_finished"; runStatus: string; next: AdvanceResult | { error: string }; feedErrors: number };
@@ -96,33 +95,53 @@ function failForGood(runId: string, errorType: RunErrorType, message: string): n
 
 /**
  * Handles one delivery of a review or tie-break job. Order matters:
- * 1. a delivery carrying `saved` stores that verdict and nothing else (no call);
+ * 1. a delivery carrying `saved` stores that verdict and finishes the run, nothing else (no call);
  * 2. otherwise the run goes through `runReview` (or the tie-break port) exactly as c2-a decides;
- * 3. a marker the delivery could not write is "not mine" when another delivery holds the run, and a safe retry
- *    (nothing spent) when the store could not be read;
+ * 3. a marker the delivery could not write is a safe retry (nothing spent; the retry's repeat path never calls);
  * 4. a paid unstored verdict is saved into the job before anything else may fail;
  * 5. the driver is asked for the next step and the feed is written; then a failure is settled for good.
  */
 export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown): Promise<WorkerOutcome> {
   const job = checkJob(raw);
   const { req, runId } = job;
-  if (job.saved?.unstored) {
-    try { await deps.run.record(job.saved.unstored); } catch (e) {
-      // M3.4-b refuses the same (commit, round) twice: an earlier store that committed but lost its reply holds it.
-      if ((e as { code?: unknown } | null)?.code !== "review-verdict-exists") failForGood(runId, "provider_error", "review-store_failed");
+  if (job.saved !== undefined) {
+    const u = job.saved?.unstored;
+    // The saved verdict must be this job's decision (the job id is the decision), never another head or round.
+    if (!u || typeof u !== "object" || u.projectId !== req.projectId || u.headSha !== req.head || u.round !== req.round) {
+      throw new RunFailure("missing_input", "review-worker-bad_saved", false);
     }
-    return { status: "recovered", ...(await after(deps, req, [])) };
+    try { await deps.run.record(u); } catch (e) {
+      // M3.4-b refuses the same (commit, round) twice: an earlier store that committed but lost its reply holds it.
+      if ((e as { code?: unknown } | null)?.code !== "review-verdict-exists") {
+        await after(deps, req, [notice(req, `Paid review verdict still not stored for pull request ${req.prNumber}`, `Run ${runId}: the saved verdict could not be stored (review-store_failed); it stays in the job for the next retry.`)]);
+        failForGood(runId, "provider_error", "review-store_failed");
+      }
+    }
+    // The verdict is stored, so the run succeeded: record it as c2-a's repeat path does (event, then row), counting
+    // failures. A row that already ended is left as it ended; the stored verdict is what the history reads.
+    let storeErrors = 0;
+    const { store } = deps.run;
+    try { await store.appendEvent({ runId, seq: (await store.lastEventSeq(runId)) + 1, ts: Date.now(), type: "status", payload: { status: STORED } }); } catch { storeErrors += 1; }
+    try {
+      const row = await store.loadRun(runId);
+      if (row && (row.status === "queued" || row.status === "running")) await store.finishRun(runId, "succeeded", 1);
+    } catch { storeErrors += 1; }
+    return { status: "recovered", storeErrors, ...(await after(deps, req, [])) };
   }
   const runJob: ReviewRunJob = { runId, projectId: req.projectId, round: req.round, kind: req.kind, request: job.request };
-  const result = req.kind === "tie-break" && deps.tieBreak ? await deps.tieBreak(runJob) : await runReview(deps.run, runJob);
+  let result: ReviewRunResult;
+  if (req.kind === "tie-break" && deps.tieBreak) {
+    // A throw from the port may come after Opus was paid; the queue retries plain errors, so it is settled for good.
+    try { result = await deps.tieBreak(runJob); } catch { failForGood(runId, "internal", "review-tiebreak_threw"); }
+  } else {
+    result = await runReview(deps.run, runJob);
+  }
   if (result.status === "paused") return { status: "paused" };
   if (result.status === "succeeded") return { status: "succeeded", ...(await after(deps, req, [])) };
   if (result.status === "already_finished") return { status: "already_finished", runStatus: result.runStatus, ...(await after(deps, req, [])) };
   if (result.reason === "review-marker_failed") {
-    // Before any call: nothing was spent. Only a run that already has events belongs to another delivery.
-    let seq = 0;
-    try { seq = await deps.run.store.lastEventSeq(runId); } catch { seq = 0; }
-    if (seq > 0) return { status: "not_mine" };
+    // Before any call: nothing was spent. Whether the write failed or only its reply was lost cannot be told apart, so
+    // the job is never completed here: the retry finds the run's events and c2-a's repeat path ends it (no call).
     throw new RunFailure("provider_error", "review-marker_failed", true);
   }
   const extra: NoticeInput[] = [];
