@@ -69,6 +69,14 @@ test("AT1 (Codex PR282-r1): image references follow Docker's grammar; an unknown
     assert.equal(img(no), "bad_catalogue", no);
   }
   assert.equal(code(() => readCatalogue({ ...CAT, proxyImage: `ghcr.io//devos/egress@sha256:${D}` })), "bad_catalogue");
+  // DEVOS-290 c2-b-ii, "Images are pinned by their local id": exactly `sha256:` + 64 lower-case hex, for a role and the proxy.
+  assert.equal(img(`sha256:${D}`), "ok");
+  assert.equal(code(() => readCatalogue({ ...CAT, proxyImage: `sha256:${D}` })), "ok");
+  for (const no of [`sha256:${D.slice(1)}`, `sha256:${D}0`, `sha256:${D.toUpperCase()}`, `SHA256:${D}`, ` sha256:${D}`, `sha256:${D}\n`, `sha512:${D}`, D,
+    `sha256:${"g".repeat(64)}`, `@sha256:${D}`, `sha256:${D}@sha256:${D}`]) {
+    assert.equal(img(no), "bad_catalogue", no);
+    assert.equal(code(() => readCatalogue({ ...CAT, proxyImage: no })), "bad_catalogue", no);
+  }
   const secret = "sk-ant-api03-PLANTEDsecretVALUE";
   for (const fn of [() => parseRequest({ ...START, [secret]: 1 }), () => parseRequest({ op: "list", [secret]: 1 }), () => readCatalogue({ ...CAT, [secret]: 1 }),
     () => parseRequest({ ...START, limits: { [secret]: 1 } })]) {

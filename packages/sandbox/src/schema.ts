@@ -48,7 +48,11 @@ export const IMAGE: RegExp = Object.freeze(new RegExp(IMAGE_RE.source));
  * whole name is at most 255 characters (so the repository path, which is shorter, is too).
  */
 const REGISTRY = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+/** DEVOS-290 c2-b-ii, design note "Images are pinned by their local id": a full local image id names exactly one image by
+ * its content; Docker never normalises or pulls it. Exactly `sha256:` and 64 lower-case hex digits, nothing around it. */
+const LOCAL_ID_RE = /^sha256:[0-9a-f]{64}$/;
 export function isPinnedImage(v: unknown): v is string {
+  if (typeof v === "string" && LOCAL_ID_RE.test(v)) return true;
   if (typeof v !== "string" || !IMAGE_RE.test(v)) return false;
   const name = v.slice(0, v.indexOf("@")).replace(/:[^/]*$/, "");
   if (name.length > 255) return false;
@@ -145,11 +149,11 @@ export function readCatalogue(v: unknown): Catalogue {
   const hs = {} as Record<SandboxRole, string[]>;
   for (const r of ROLES_LIST) {
     const i = images[r];
-    if (!isPinnedImage(i)) badCat(`images.${r} must be a fully qualified image pinned by an @sha256 digest`);
+    if (!isPinnedImage(i)) badCat(`images.${r} must be a local image id or a fully qualified image pinned by an @sha256 digest`);
     img[r] = i as string;
     hs[r] = hostList(hosts[r], r);
   }
-  if (!isPinnedImage(v.proxyImage)) badCat("proxyImage must be a fully qualified image pinned by an @sha256 digest");
+  if (!isPinnedImage(v.proxyImage)) badCat("proxyImage must be a local image id or a fully qualified image pinned by an @sha256 digest");
   const c = {} as Limits & { concurrent: number };
   for (const k of [...LIMIT_KEYS, "concurrent"] as const) {
     if (!posInt(caps[k]) || (caps[k] as number) > CEILING_V[k] || (caps[k] as number) < FLOOR_V[k]) badCat(`caps.${k} must be an integer from ${FLOOR_V[k]} to ${CEILING_V[k]}`);

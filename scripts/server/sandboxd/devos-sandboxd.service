@@ -1,0 +1,25 @@
+# M3.1-c2-b-ii (docs/modules/M3.1.md, "The unit"): the host launcher, installed by scripts/server/sandboxd/install.sh.
+[Unit]
+Description=DevOS sandbox launcher (M3.1)
+After=docker.service
+Requires=docker.service
+# A restart is clean or it does not serve (Codex PR391-r2): restart for ever, never hit a start limit.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+UMask=0077
+RuntimeDirectory=devos-sandbox
+RuntimeDirectoryMode=0750
+ExecStartPre=/bin/chgrp devos-sandbox /run/devos-sandbox
+# One instance: the lock is taken before the launcher's start-up sweep, so a second process exits at once and never
+# removes a live launcher's objects.
+ExecStart=/usr/bin/flock -n /run/lock/devos-sandboxd.lock /root/.devos/sandboxd/current/node /root/.devos/sandboxd/current/dist/sandboxd-main.js
+Restart=always
+RestartSec=5
+# A dying launcher's Docker CLI calls die with it (the default, stated).
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
