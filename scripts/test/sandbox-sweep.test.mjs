@@ -179,7 +179,10 @@ test("AT9: the sweep's listings use the sweep driver; inspections and removals u
   assert.equal(fd.calls.filter((a) => a[0] === "inspect" || a[0] === "rm").length, 2);
 });
 
-/** A clock the fake docker moves: each inspection of an id in `slow` takes `ms` of the sweep's budget. */
+/**
+ * A clock the fake docker moves: each inspection of an id in `slow` takes `ms` of the sweep's budget. A real call is cut
+ * at its limit; these cases test only the budget arithmetic, so the fake may take longer than the 100 ms limit.
+ */
 function slowInspect(objs, slow, ms) {
   const c = clock();
   const fd = fakeDocker(objs, (a) => {
@@ -192,65 +195,58 @@ function slowInspect(objs, slow, ms) {
   return { fd, c };
 }
 
+/** Short call limits, so an id needs 100 + 100 + 2 × 1,000 = 2,200 ms of a kind's share and a listing 1,100 ms. */
+const FAST = { callTimeoutMs: 100, rmTimeoutMs: 100, sweepBudgetMs: 10_000 };
+
 test("AT9 (design note \"A sweep is one bounded pass that reaches every object\"): a failing prefix cannot hide the rest", async () => {
   // Ten aged containers whose inspection always fails sort ahead of one removable container. Each failed inspection takes
-  // 1 s of an 8 s budget (4 s for containers), so one sweep reaches only four of them.
+  // 3 s of the containers' 10 s share, and an id is started only with 2.2 s left, so one sweep reaches three of them.
   const objs = new Map();
   for (let i = 0; i < 10; i++) objs.set(String(i).repeat(64), { kind: "container", run: run(1), created: NOW - 2 * AGE });
   objs.set(id("f"), { kind: "container", run: run(2), created: NOW - 2 * AGE });
-  const { fd, c } = slowInspect(objs, (x) => x !== id("f"), 1_000);
-  const { l, logs } = launcher(fd, { clock: c, sweepBudgetMs: 8_000 });
+  const { fd, c } = slowInspect(objs, (x) => x !== id("f"), 3_000);
+  const { l, logs } = launcher(fd, { clock: c, ...FAST });
   const results = [];
-  for (let i = 0; i < 3; i++) results.push(await l.sweep());
-  assert.deepEqual(results.map((r) => r.removed), [[], [], [id("f")]], "each sweep starts after the id the last one reached");
+  for (let i = 0; i < 4; i++) results.push(await l.sweep());
+  assert.deepEqual(results.map((r) => r.removed), [[], [], [], [id("f")]], "each sweep starts after the id the last one reached");
   assert.ok(logs.some((e) => e.reason === "container-budget"));
   assert.equal(objs.has(id("f")), false);
 });
 
-test("AT9: slow container inspections cannot use the networks' share of the budget, and held runs are offered first", async () => {
+test("AT9 (pre-review PR390-r1, low): a share too short for one listing starts no listing", async () => {
+  const objs = new Map([[id("1"), { kind: "container", run: run(1), created: NOW - 2 * AGE }]]);
+  const fd = fakeDocker(objs);
+  const { l, logs } = launcher(fd, { clock: clock(), ...FAST, sweepBudgetMs: 1_000 });
+  const r = await l.sweep();
+  assert.deepEqual(r, { removed: [], freed: [], failed: 2 });
+  assert.deepEqual(fd.calls, [], "no listing is started that could not finish in 1 s (a listing needs 1.1 s)");
+  assert.deepEqual(logs.map((e) => e.reason), ["container-budget", "network-budget"]);
+});
+
+test("AT9 (Codex PR390-r1): a kind starts no call it cannot finish in its share, and cannot use the next kind's share", async () => {
   const objs = new Map([
     [id("1"), { kind: "container", run: run(1), created: NOW - 2 * AGE }],
     [id("2"), { kind: "container", run: run(1), created: NOW - 2 * AGE }],
     [id("3"), { kind: "network", run: run(1), created: NOW - 2 * AGE }],
   ]);
-  // Each container inspection takes the whole containers' share (4 s of 8 s).
-  const { fd, c } = slowInspect(objs, (x) => x === id("1") || x === id("2"), 4_000);
-  const { l, logs } = launcher(fd, { clock: c, sweepBudgetMs: 8_000 });
+  // A container inspection takes 8.5 s of the 10 s share, leaving 1.5 s: less than an id needs, so the second is not started.
+  const { fd, c } = slowInspect(objs, (x) => x === id("1") || x === id("2"), 8_500);
+  const { l, logs } = launcher(fd, { clock: c, ...FAST });
   const r = await l.sweep();
-  assert.deepEqual(r.removed, [id("3")], "the network is still swept");
-  assert.equal(fd.calls.filter((a) => a[0] === "inspect").length, 1, "the containers stop at their share");
+  assert.deepEqual(r.removed, [id("3")], "the networks get their own whole share");
+  assert.equal(fd.calls.filter((a) => a[0] === "inspect").length, 1, "the containers stop before a call that could overrun");
   assert.deepEqual(logs.filter((e) => e.event === "sweep-failed").map((e) => e.reason), ["container-inspect", "container-budget"]);
-  // A held run's reclaim comes before the first listing.
+  // A held run's reclaim comes before the first listing, and however long it takes, both kinds still get their shares.
   const order = [];
-  const f2 = fakeDocker(new Map());
+  const o2 = new Map([[id("4"), { kind: "container", run: run(1), created: NOW - 2 * AGE }], [id("5"), { kind: "network", run: run(1), created: NOW - 2 * AGE }]]);
+  const f2 = fakeDocker(o2);
   const d2 = async (a, ms) => { order.push(a[0]); return f2.docker(a, ms); };
-  const l2 = launcher({ docker: d2 }, { sweepDocker: d2 }).l;
-  l2.runs.set(run(5), { state: "cleanup-failed", runId: run(5), reclaim: async () => { order.push("reclaim"); return false; } });
-  await l2.sweep();
-  assert.deepEqual(order, ["reclaim", "ps", "network"]);
-});
-
-test("AT9: the budget counts the held runs' reclaim, and the kinds share what it leaves", async () => {
-  const objs = () => new Map([
-    [id("1"), { kind: "container", run: run(1), created: NOW - 2 * AGE }],
-    [id("2"), { kind: "network", run: run(1), created: NOW - 2 * AGE }],
-  ]);
-  const at = async (reclaimMs) => {
-    const o = objs();
-    const c = clock();
-    const fd = fakeDocker(o);
-    const { l, logs } = launcher(fd, { clock: c, sweepBudgetMs: 8_000 });
-    l.runs.set(run(5), { state: "cleanup-failed", runId: run(5), reclaim: async () => { c.t += reclaimMs; return false; } });
-    const r = await l.sweep();
-    return { r, reasons: logs.filter((e) => e.event === "sweep-failed").map((e) => e.reason) };
-  };
-  // A reclaim that takes 6 s of 8 leaves 2 s, shared by both kinds: both are still swept.
-  const a = await at(6_000);
-  assert.deepEqual(a.r.removed, [id("1"), id("2")]);
-  // A reclaim that takes the whole budget leaves nothing: both kinds stop at once and resume next sweep.
-  const b = await at(8_000);
-  assert.deepEqual(b.r.removed, []);
-  assert.deepEqual(b.reasons, ["container-budget", "network-budget"]);
+  const c2 = clock();
+  const l2 = launcher({ docker: d2 }, { sweepDocker: d2, clock: c2, ...FAST }).l;
+  l2.runs.set(run(5), { state: "cleanup-failed", runId: run(5), reclaim: async () => { order.push("reclaim"); c2.t += 60_000; return false; } });
+  const r2 = await l2.sweep();
+  assert.equal(order[0], "reclaim");
+  assert.deepEqual(r2.removed, [id("4"), id("5")]);
 });
 
 test("AT9 (design note \"A held run is freed by age, never by a guess\"): a cleanup-failed run is freed only once aged out", async () => {

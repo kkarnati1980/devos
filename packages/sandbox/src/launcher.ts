@@ -50,7 +50,7 @@ export interface LauncherOptions {
   wallNow?: () => number;
   /** The sweep's listing driver: the host gives it a larger output cap (design note "A sweep is one bounded pass…"). */
   sweepDocker?: DockerRun;
-  /** The sweep's time budget on the launcher's clock (default 6 minutes, so a sweep ends inside the 10-minute interval). */
+  /** Each kind's share of a sweep on the launcher's clock (default 3 minutes, so a sweep ends inside the 10-minute interval). */
   sweepBudgetMs?: number;
 }
 /**
@@ -103,10 +103,11 @@ const MAX_ENDED = 256;
 const SWEEP_EVERY_MS = 10 * 60_000;
 const SWEEP_GRACE_MS = 5 * 60_000;
 /**
- * The sweep's budget (pre-review c2-a v2, low): it counts the held runs' reclaim too, and the last call started inside it
- * can run one inspection plus one removal past it (about 1.5 minutes), so 6 minutes keeps a sweep under the interval.
+ * Each kind's share of a sweep (Codex PR390-r1). No call is started that could not finish inside it, so the containers
+ * and the networks take at most 3 minutes each; with the held runs' reclaim (at most `caps.concurrent` ≤ 2 runs of about
+ * 91 s at the defaults), a sweep ends inside the 10-minute interval.
  */
-const SWEEP_BUDGET_MS = 6 * 60_000;
+const SWEEP_BUDGET_MS = 3 * 60_000;
 /** A private copy (the PR342-r2 convention). */
 const UUID = new RegExp(UUID_SHARED.source);
 const LABEL = "io.devos.sandbox.run";
@@ -613,8 +614,8 @@ export class Launcher {
    * AT9 (decision 8; design note "The sweep removes by age, by label, by id"): removes every Docker container and network
    * that carries the run label and was created more than the cap plus 5 minutes ago, unless the launcher holds that run
    * in a live state (preflight, steps, running, cleaning). Nothing unlabelled is ever listed, and each object is removed
-   * by its full id, only after its own inspection proved its label and its age. Then each `cleanup-failed` run is offered
-   * to `reclaim`. A listing, inspection or removal that is not proved is skipped (logged `sweep-failed`), never guessed;
+   * by its full id, only after its own inspection proved its label and its age. Each `cleanup-failed` run is offered
+   * to `reclaim` first, before any listing. A listing, inspection or removal that is not proved is skipped (logged `sweep-failed`), never guessed;
    * the next sweep tries again. One sweep at a time: a call while one runs gets that one's result.
    */
   sweep(): Promise<SweepResult> {
@@ -640,22 +641,20 @@ export class Launcher {
       const s = this.runs.get(runId)?.state;
       return s !== undefined && s !== "ended" && s !== "cleanup-failed";
     };
-    // Design note "A sweep is one bounded pass that reaches every object" (Codex PR389-r3): held runs are offered to
-    // `reclaim` first, so a slow scan never delays them. Each kind then scans within its share of the budget (containers
-    // up to half of what the reclaim leaves, networks the rest), starting after the id the previous sweep reached and
-    // wrapping round, so a persistent prefix of failing ids cannot hide the rest. A kind whose share runs out stops (`<kind>-budget`) and the
-    // next sweep carries on from where it stopped.
-    const t0 = this.clock.now();
+    // Design note "A sweep is one bounded pass that reaches every object" (Codex PR389-r3, PR390-r1): held runs are
+    // offered to `reclaim` first, so a slow scan never delays them. Each kind then has its own share of time, counted from
+    // when it starts, and starts no call that could not finish inside it (a listing needs one call limit left, an id one
+    // call limit plus one rm limit), so nothing before a kind can eat into its share. Each kind starts after the id the
+    // previous sweep reached and wraps round, so a persistent prefix of failing ids cannot hide the rest. A kind whose
+    // share runs out stops (`<kind>-budget`) and the next sweep carries on from its cursor.
     for (const r of [...this.runs.values()]) {
       if (r.state === "cleanup-failed" && (await r.reclaim(ageMs).catch(() => false))) out.freed.push(r.runId);
     }
-    // The kinds share what the reclaim left of the budget (pre-review c2-a v2 r2, low), so a slow reclaim never takes one
-    // kind's whole share; the overall deadline stays t0 plus the budget.
-    const t1 = this.clock.now();
-    const left = Math.max(0, t0 + this.#sweepBudgetMs - t1);
-    for (const [n, k] of SWEEP_KINDS.entries()) {
-      const until = t1 + (left * (n + 1)) / SWEEP_KINDS.length;
-      if (this.clock.now() >= until) { fail(`${k.kind}-budget`); continue; }
+    const listNeeds = this.#callMs + CALL_MARGIN_MS;
+    const idNeeds = this.#callMs + this.rmMs + (2 * CALL_MARGIN_MS);
+    for (const k of SWEEP_KINDS) {
+      const until = this.clock.now() + this.#sweepBudgetMs;
+      if (until - this.clock.now() < listNeeds) { fail(`${k.kind}-budget`); continue; }
       const listed = await ask(k.list, this.#callMs, this.#sweepDocker);
       const got = listed === null ? null : listingIds(listed);
       if (got === null) { fail(`${k.kind}-list`); continue; }
@@ -664,7 +663,7 @@ export class Launcher {
       const sorted = [...new Set(got.ids)].sort();
       const order = [...sorted.filter((x) => x > after), ...sorted.filter((x) => x <= after)];
       for (const id of order) {
-        if (this.clock.now() >= until) { fail(`${k.kind}-budget`); break; }
+        if (until - this.clock.now() < idNeeds) { fail(`${k.kind}-budget`); break; }
         this.#sweepAfter.set(k.kind, id);
         const line = await ask([...k.inspect, id], this.#callMs);
         const m = line === null ? null : /^([0-9a-f]{64}) (\S+) "([^"]+)"$/.exec(line.trim());
