@@ -3,11 +3,11 @@
 // socket and reads one answer. A review is never retried after it started (it costs money); a refused, crashed,
 // timed-out or malformed call is an `error` for that SHA.
 import { createConnection } from "node:net";
-import { types } from "node:util";
 import { ReviewError } from "./errors.js";
 import { SHA_PATTERN, parseVerdict, type Verdict } from "./verdict.js";
 import { CONTRACT_PATH_PATTERN } from "./prompt.js";
 import { badWireShape } from "./json-text.js";
+import { readExact, readFields } from "./strict-read.js";
 
 export { CONTRACT_PATH_PATTERN };
 
@@ -43,63 +43,6 @@ export interface ReviewRequest { projectSlug: string; base: string; head: string
 export type ReviewErrorReason = "refused" | "timeout" | "closed" | "too_large" | "bad_reply" | "bad_verdict" | "service_error";
 export type ReviewCallResult = { status: "verdict"; verdict: Verdict } | { status: "error"; reason: ReviewErrorReason };
 
-function own(o: object, k: string, what = "request"): unknown {
-  const d = Object.getOwnPropertyDescriptor(o, k);
-  if (!d || !("value" in d)) throw new ReviewError("bad_input", `${what}.${k} must be an own data property`);
-  return d.value;
-}
-
-/**
- * Design note "Presence is an own key, never a value" (Codex PR392-r3, both mediums): every input object (the request,
- * the options, the job and the injected call result) is read by this one strict reader. It returns a map holding exactly
- * the keys that are own data properties of `raw`, each read once. A key is present when it is an own key, whatever its
- * value: `undefined` and `null` are present values, checked like any other, and a default applies only to a key that is
- * absent from the map. No caller ever tests presence by value (`?? default`, `=== undefined`).
- */
-function readFields(raw: unknown, required: readonly string[], what: string, optional: readonly string[] = []): Map<string, unknown> {
-  if (types.isProxy(raw)) throw new ReviewError("bad_input", `${what} must not be a Proxy`);
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new ReviewError("bad_input", `${what} must be an object`);
-  const proto = Object.getPrototypeOf(raw);
-  if (proto !== Object.prototype && proto !== null) throw new ReviewError("bad_input", `${what} must be a plain object`);
-  const have = Reflect.ownKeys(raw);
-  const allowed = [...required, ...optional];
-  if (!required.every((k) => have.includes(k)) || !have.every((k) => typeof k === "string" && allowed.includes(k))) throw new ReviewError("bad_input", `${what} keys must be exactly ${required.join(", ")}${optional.length > 0 ? ` (optional: ${optional.join(", ")})` : ""}`);
-  const out = new Map<string, unknown>();
-  for (const k of allowed) if (have.includes(k)) out.set(k, own(raw, k, what));
-  return out;
-}
-
-/** `readFields` with only required keys, in their order. */
-function readExact(raw: unknown, keys: readonly string[], what: string): unknown[] {
-  const m = readFields(raw, keys, what);
-  return keys.map((k) => m.get(k));
-}
-
-const VERDICT_KEYS = ["verdict", "sha", "summary", "findings"] as const;
-const FINDING_KEYS = ["severity", "file", "line", "evidence", "consequence"] as const;
-const MAX_FINDINGS = 100;
-/**
- * Codex PR394-r1 (both mediums), design note "Presence is an own key, never a value", applied inside the verdict: the
- * verdict from the socket or the injected call is copied by the same strict reader before `parseVerdict` sees it. It
- * must be a plain object (never JSON text, which `parseVerdict` would decode), with exactly the verdict keys as own data
- * properties (an own key holding `undefined` is an extra key, never dropped by a serialisation), `findings` a real array
- * of at most 100 own elements and nothing else, and each finding a plain object with exactly the finding keys. Any other
- * shape throws, and the caller turns that into `bad_verdict`.
- */
-function verdictData(raw: unknown): unknown {
-  const v = readFields(raw, VERDICT_KEYS, "verdict");
-  const f = v.get("findings");
-  if (!Array.isArray(f) || types.isProxy(f) || Object.getPrototypeOf(f) !== Array.prototype) throw new ReviewError("bad_verdict", "findings must be an array");
-  const n = own(f, "length", "findings");
-  if (typeof n !== "number" || n > MAX_FINDINGS || Reflect.ownKeys(f).length !== n + 1) throw new ReviewError("bad_verdict", "findings must hold at most 100 elements and nothing else");
-  const findings: unknown[] = [];
-  for (let i = 0; i < n; i++) {
-    const m = readFields(own(f, String(i), "findings"), FINDING_KEYS, "finding");
-    findings.push(Object.fromEntries(FINDING_KEYS.map((k) => [k, m.get(k)])));
-  }
-  return { verdict: v.get("verdict"), sha: v.get("sha"), summary: v.get("summary"), findings };
-}
-
 /** Reads the request once into its own copy (M3.3 design note "One read per input value") and checks every field. */
 export function parseReviewRequest(raw: unknown): ReviewRequest {
   try { return readRequest(raw); } catch (e) {
@@ -110,13 +53,20 @@ export function parseReviewRequest(raw: unknown): ReviewRequest {
 
 function readRequest(raw: unknown): ReviewRequest {
   const [projectSlug, base, head, contract, kind] = readExact(raw, ["projectSlug", "base", "head", "contract", "kind"], "request");
-  if (typeof projectSlug !== "string" || !SLUG_RE.test(projectSlug)) throw new ReviewError("bad_input", "bad projectSlug");
+  if (!isSlug(projectSlug)) throw new ReviewError("bad_input", "bad projectSlug");
+  return { projectSlug, ...checkCommit(base, head, contract, kind) };
+}
+
+const isSlug = (s: unknown): s is string => typeof s === "string" && SLUG_RE.test(s);
+
+/** The request's fields other than the project: which commit is reviewed, against which contract, for which kind. */
+function checkCommit(base: unknown, head: unknown, contract: unknown, kind: unknown): Omit<ReviewRequest, "projectSlug"> {
   if (typeof base !== "string" || !SHA_RE.test(base)) throw new ReviewError("bad_input", "base must be 40 lower-case hex");
   if (typeof head !== "string" || !SHA_RE.test(head)) throw new ReviewError("bad_input", "head must be 40 lower-case hex");
   if (base === head) throw new ReviewError("bad_input", "base and head are the same commit");
   if (typeof contract !== "string" || !CONTRACT_RE.test(contract)) throw new ReviewError("bad_input", "contract must be docs/modules/<id>.md");
   if (kind !== "review") throw new ReviewError("bad_input", "kind must be review");
-  return { projectSlug, base, head, contract, kind };
+  return { base, head, contract, kind };
 }
 
 /**
@@ -195,21 +145,33 @@ function readAnswer(line: Buffer, head: string): ReviewCallResult {
   const keys = Object.keys(a).sort().join(",");
   if (a.ok === false && keys === "error,ok" && typeof a.error === "string") return { status: "error", reason: "service_error" };
   if (a.ok !== true || keys !== "ok,verdict") return { status: "error", reason: "bad_reply" };
-  try { return { status: "verdict", verdict: parseVerdict(verdictData(a.verdict), head) }; } catch { return { status: "error", reason: "bad_verdict" }; }
+  // The verdict inside the answer is an object, never JSON text (which `parseVerdict` would decode a second time).
+  if (typeof a.verdict === "string") return { status: "error", reason: "bad_verdict" };
+  try { return { status: "verdict", verdict: parseVerdict(a.verdict, head) }; } catch { return { status: "error", reason: "bad_verdict" }; }
 }
 
-/** What the review job needs: the call and the M3.4-b store. */
+/**
+ * What the review job needs: the project lookup, the call and the M3.4-b store. `slugOf` answers the slug of the project
+ * row with that id (c2 wires it to the projects table); it is the only source of the slug the call sends.
+ */
 export interface ReviewJobDeps {
+  slugOf: (projectId: string) => Promise<string>;
   call: (req: ReviewRequest) => Promise<ReviewCallResult>;
   record: (row: { projectId: string; headSha: string; round: number; verdict: Verdict }) => Promise<unknown>;
 }
+/** The job's commit: the request without a project, which the job names once, by `projectId`. */
+export type ReviewJobCommit = Omit<ReviewRequest, "projectSlug">;
 /**
  * `store_failed` carries the paid verdict and its key, so the dead-letter path (part c2) retries the store, never the
  * review: a lost verdict would leave the head unreviewed and `nextStep` would ask for a second paid review.
+ * `lookup_failed` is the only outcome with `retry: true`: the project lookup failed before anything was sent, so no
+ * review was paid for and running the job again is safe. `bad_project` (the lookup answered a slug that no project row
+ * can hold) is also before the call, and a retry would get the same answer.
  */
 export type ReviewJobOutcome =
   | { status: "stored"; verdict: Verdict["verdict"] }
-  | { status: "error"; reason: ReviewErrorReason | "bad_call"; retry: false }
+  | { status: "error"; reason: ReviewErrorReason | "bad_call" | "bad_project"; retry: false }
+  | { status: "error"; reason: "lookup_failed"; retry: true }
   | { status: "error"; reason: "store_failed"; retry: false; unstored: { projectId: string; headSha: string; round: number; verdict: Verdict } };
 const REASONS: readonly string[] = ["refused", "timeout", "closed", "too_large", "bad_reply", "bad_verdict", "service_error"];
 
@@ -217,21 +179,33 @@ const REASONS: readonly string[] = ["refused", "timeout", "closed", "too_large",
  * One review job (AT9): exactly one call with the fixed request, the verdict stored for that SHA and round. A call
  * error is returned as `error` with `retry: false` (decision 8: the run engine's dead-letter path takes it); the job
  * never calls the service a second time. A store failure after a verdict is also `error`, never a new review.
+ *
+ * Design note "One project identity per job" (Codex PR396-r3): the job names its project once, by `projectId` (the key
+ * the verdict is stored under). The job's `request` has no `projectSlug`; the slug the call sends is resolved from that
+ * id by `deps.slugOf`, once, before the paid call, so the project reviewed and the project the verdict is stored for can
+ * never be two different projects.
  */
-export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string; round: number; request: unknown }): Promise<ReviewJobOutcome> {
+export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string; round: number; request: ReviewJobCommit }): Promise<ReviewJobOutcome> {
   // One read per input value: projectId, round and request are read once, from own data properties, into locals.
-  let projectId: unknown, round: unknown, request: unknown;
+  let projectId: unknown, round: unknown, commit: ReviewJobCommit;
   try {
-    [projectId, round, request] = readExact(job, ["projectId", "round", "request"], "job");
+    const [p, r, request] = readExact(job, ["projectId", "round", "request"], "job");
+    projectId = p;
+    round = r;
+    commit = checkCommit(...(readExact(request, ["base", "head", "contract", "kind"], "request") as [unknown, unknown, unknown, unknown]));
   } catch (e) {
     if (e instanceof ReviewError) throw e;
     throw new ReviewError("bad_input", "reading the job threw");
   }
-  const req = parseReviewRequest(request);
   // Codex PR392-r1 (medium): the job's key is checked with M3.4-b's store rules before the paid call, so a key the store
   // would refuse never spends a review (a store failure must only ever be a store that was down).
   if (typeof projectId !== "string" || !UUID_RE.test(projectId)) throw new ReviewError("bad_input", "projectId must be a lower-case uuid");
   if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0 || round >= MAX_ROUND) throw new ReviewError("bad_input", `round must be an integer in 0..${MAX_ROUND - 1}`);
+  // The slug comes from the project row with this id, read once; nothing has been sent yet.
+  let slug: unknown;
+  try { slug = await deps.slugOf(projectId); } catch { return { status: "error", reason: "lookup_failed", retry: true }; }
+  if (!isSlug(slug)) return { status: "error", reason: "bad_project", retry: false };
+  const req: ReviewRequest = { projectSlug: slug, ...commit };
   let res: ReviewCallResult;
   // The call gets a frozen copy; the head that is checked and stored is this const, never re-read after the call.
   const head = req.head;
@@ -261,7 +235,8 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   // The verdict is copied by the strict reader first (each own data property read once; a Proxy, an accessor, JSON text
   // or an extra key, even one holding `undefined`, is refused), and only that copy is parsed for exactly `head` and stored.
   try {
-    verdict = parseVerdict(verdictData(rawVerdict), head);
+    if (typeof rawVerdict === "string") throw new ReviewError("bad_verdict", "an injected verdict is an object, never JSON text");
+    verdict = parseVerdict(rawVerdict, head);
   } catch { return { status: "error", reason: "bad_verdict", retry: false }; }
   const row = { projectId, headSha: head, round, verdict };
   try { await deps.record(row); } catch { return { status: "error", reason: "store_failed", retry: false, unstored: row }; }

@@ -1,6 +1,7 @@
 // M3.4-a (docs/modules/M3.4.md, decisions 2 and 3): M0.3's verdict schema (plus two storage rules, Codex PR392-r1), and the verdict-per-SHA rule.
 import { ReviewError } from "./errors.js";
 import { badWireShape } from "./json-text.js";
+import { verdictCopy } from "./strict-read.js";
 
 export type Severity = "high" | "medium" | "low";
 export interface Finding { severity: Severity; file: string; line: number; evidence: string; consequence: string }
@@ -15,7 +16,6 @@ export const SHA: RegExp = new RegExp(SHA_PATTERN);
 export const CAPS = { summary: 4000, file: 300, evidence: 2000, consequence: 2000 } as const;
 const MAX_FINDINGS = 100;
 
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 /** Exactly these keys: none missing, none extra. */
 export function exactKeys(o: Record<string, unknown>, keys: readonly string[]): boolean {
   const k = Object.keys(o);
@@ -39,22 +39,26 @@ export function parseVerdict(raw: unknown, head: string): Verdict {
   if (typeof head !== "string" || !SHA_RE.test(head)) return bad("the reviewed head is not a 40-hex sha");
   // Codex PR396-r2 (medium): JSON text is checked by the same scan as the socket answer before its values are trusted,
   // so `1e-400` (read as 0) or `1.00000000000000001` (read as 1) is never a line, and a name given twice is refused.
-  const v = typeof raw === "string" ? (() => {
+  const data = typeof raw === "string" ? (() => {
     let parsed: unknown;
     try { parsed = JSON.parse(raw) as unknown; } catch { return bad("verdict is not JSON"); }
     if (badWireShape(raw)) return bad("verdict JSON names a member twice or holds a number that is not a plain non-negative integer");
     return parsed;
   })() : raw;
-  if (!isObj(v) || !exactKeys(v, ["verdict", "sha", "summary", "findings"])) return bad("verdict keys are not exactly verdict, sha, summary, findings");
+  // Design note "parseVerdict validates its own copy" (Codex PR396-r3): the input, text or object, is first copied by the
+  // strict reader (each own data property read once; a Proxy, an accessor, a non-plain object or an extra key is refused).
+  // Every check below reads that copy, and only values from that copy are returned, so the caller's object is never read
+  // again after a check and nothing it changes can reach the result.
+  let v: ReturnType<typeof verdictCopy>;
+  try { v = verdictCopy(data); } catch { return bad("verdict is not a plain object with exactly verdict, sha, summary, findings"); }
   if (v.verdict !== "PASS" && v.verdict !== "CHANGES_REQUESTED") return bad("verdict is not PASS or CHANGES_REQUESTED");
   if (typeof v.sha !== "string" || !SHA_RE.test(v.sha)) return bad("sha is not 40 lower-case hex");
   if (v.sha !== head) return bad("verdict is for another sha");
   if (!text(v.summary, CAPS.summary)) return bad("summary is empty or too long");
   if (!storable(v.summary)) return bad("summary holds a NUL or an unpaired surrogate");
-  if (!Array.isArray(v.findings) || v.findings.length > MAX_FINDINGS) return bad("findings is not a list of at most 100");
+  if (v.findings.length > MAX_FINDINGS) return bad("findings is not a list of at most 100");
   const findings: Finding[] = [];
   for (const f of v.findings) {
-    if (!isObj(f) || !exactKeys(f, ["severity", "file", "line", "evidence", "consequence"])) return bad("a finding's keys are not exact");
     if (f.severity !== "high" && f.severity !== "medium" && f.severity !== "low") return bad("a finding's severity is not high, medium or low");
     if (!text(f.file, CAPS.file)) return bad("a finding's file is empty or too long");
     if (typeof f.line !== "number" || !Number.isSafeInteger(f.line) || f.line < 0 || Object.is(f.line, -0) || f.line > PG_INT_MAX) return bad("a finding's line is not an integer in 0..2147483647");
@@ -65,7 +69,7 @@ export function parseVerdict(raw: unknown, head: string): Verdict {
   const blocking = findings.some((f) => f.severity !== "low");
   if (v.verdict === "PASS" && blocking) return bad("PASS with a high or medium finding");
   if (v.verdict === "CHANGES_REQUESTED" && !blocking) return bad("CHANGES_REQUESTED without a high or medium finding");
-  return { verdict: v.verdict, sha: v.sha, summary: v.summary as string, findings };
+  return { verdict: v.verdict, sha: v.sha, summary: v.summary, findings };
 }
 
 /**

@@ -328,3 +328,32 @@ test("AT5: reviewGuidelinesSection takes exactly the one section, up to the next
   const p = buildReviewPrompt({ head: H, contractPath: "docs/modules/M9.1.md", contract: "c", selected: [], diff: "d", guidelines: `${GUIDE}\n- ${C1}` }, () => [C1, C2][Math.min(i++, 1)]);
   assert.ok(p.includes(`BEGIN REVIEW DATA ${C2} diff`) && !p.includes(`REVIEW DATA ${C1}`));
 });
+
+test("AT1, design note \"parseVerdict validates its own copy\" (Codex PR396-r3): the result is a copy, and accessors are refused", () => {
+  // An accessor that answers a valid value at the check and another one later never reaches the result: it is refused.
+  let n = 0;
+  const shifty = { ...F, get severity() { return n++ === 0 ? "low" : "high"; } };
+  assert.equal(code(() => parseVerdict({ ...CLEAN, findings: [shifty] }, H)), "bad_verdict");
+  let m = 0;
+  const shiftyTop = { ...CLEAN, findings: [] };
+  Object.defineProperty(shiftyTop, "verdict", { enumerable: true, get: () => (m++ === 0 ? "PASS" : "CHANGES_REQUESTED") });
+  assert.equal(code(() => parseVerdict(shiftyTop, H)), "bad_verdict");
+  // A Proxy, a non-plain object, an array subclass of findings and an extra own key holding undefined are refused.
+  assert.equal(code(() => parseVerdict(new Proxy({ ...CLEAN }, {}), H)), "bad_verdict");
+  assert.equal(code(() => parseVerdict(Object.assign(Object.create({ x: 1 }), CLEAN), H)), "bad_verdict");
+  class Arr extends Array {}
+  assert.equal(code(() => parseVerdict({ ...CLEAN, findings: Arr.from(CLEAN.findings) }, H)), "bad_verdict");
+  assert.equal(code(() => parseVerdict({ ...CLEAN, extra: undefined }, H)), "bad_verdict");
+  // The result shares nothing with the input: changing the input afterwards changes nothing in the result.
+  const input = structuredClone(BUGGY);
+  const out = parseVerdict(input, H);
+  assert.notEqual(out, input);
+  assert.notEqual(out.findings, input.findings);
+  assert.notEqual(out.findings[0], input.findings[0]);
+  input.findings[0].severity = "low";
+  input.findings.push(F);
+  input.verdict = "PASS";
+  assert.deepEqual(out, BUGGY);
+  // A null-prototype verdict (a plain record) is still accepted.
+  assert.deepEqual(parseVerdict(Object.assign(Object.create(null), BUGGY), H), BUGGY);
+});
