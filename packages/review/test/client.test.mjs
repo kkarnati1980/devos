@@ -130,9 +130,9 @@ test("the injected call cannot change the head or slip in another SHA's verdict"
   let n = 0;
   const shifty = { verdict: "PASS", summary: "ok", findings: [], get sha() { return n++ < 3 ? HEAD : BASE; } };
   const out = await runReviewJob({ call: async () => ({ status: "verdict", verdict: shifty }), record }, job());
-  // The verdict is serialised once (one read of sha, HEAD), so it is stored, and for HEAD.
-  assert.deepEqual(out, { status: "stored", verdict: "PASS" });
-  assert.equal(rows.at(-1).verdict.sha, HEAD);
+  // Codex PR394-r1: the verdict is read by the strict reader, so an accessor is refused outright and nothing is stored.
+  assert.deepEqual(out, { status: "error", reason: "bad_verdict", retry: false });
+  assert.equal(rows.length, 0);
   assert.deepEqual(await runReviewJob({ call: async () => ({ status: "verdict", verdict: new Proxy({ ...PASS }, {}) }), record }, job()), { status: "error", reason: "bad_verdict", retry: false });
   for (const r of rows) { assert.equal(r.headSha, HEAD); assert.equal(r.verdict.sha, HEAD); }
   // A call that refuses its own input before sending is bad_call, not closed, and still no retry.
@@ -263,4 +263,31 @@ test("Codex PR392-r3 (design note \"Presence is an own key, never a value\"): an
   assert.deepEqual(await runReviewJob({ call: async () => ({ status: "verdict", verdict: PASS }), record: async () => { stored++; } }, { projectId: PID, round: 1, request: REQ }), { status: "stored", verdict: "PASS" });
   assert.deepEqual(await runReviewJob({ call: async () => ({ status: "error", reason: "timeout" }), record: async () => {} }, { projectId: PID, round: 1, request: REQ }), { status: "error", reason: "timeout", retry: false });
   assert.equal(stored, 1);
+});
+
+test("Codex PR394-r1: the verdict itself is read by the strict reader (no JSON text, no own key holding undefined)", async () => {
+  // Socket side: a double-encoded verdict (JSON text) is bad_verdict, never a PASS.
+  const svc = await fake(reply({ ok: true, verdict: JSON.stringify(PASS) }));
+  try { assert.deepEqual(await requestReview(svc.path, REQ), { status: "error", reason: "bad_verdict" }); } finally { await svc.close(); }
+  // Job side: an own extra key holding undefined, JSON text, an accessor, a Proxy finding list, an extra array key or an
+  // undefined key in a finding are all bad_verdict, and nothing is stored.
+  let stored = 0;
+  const record = async () => { stored++; };
+  const f = { ...CR.findings[0], severity: "low" };
+  const extraArr = [f]; extraArr.x = 1;
+  for (const v of [{ ...PASS, extra: undefined }, JSON.stringify(PASS), { ...PASS, findings: new Proxy([], {}) }, { ...PASS, findings: extraArr },
+    { ...PASS, findings: [{ ...f, extra: undefined }] }, { ...PASS, findings: [Object.defineProperty({ ...f }, "file", { get: () => "a.ts", enumerable: true })] },
+    { ...PASS, findings: new Array(101).fill(f) }, Object.create(PASS),
+    // Pre-review (low): a holey list balanced by an extra key, symbol keys, an accessor on an index and a Proxy finding.
+    (() => { const a = [f, f]; delete a[0]; a.x = 1; return { ...PASS, findings: a }; })(),
+    { ...PASS, [Symbol("s")]: 1 }, (() => { const a = [f]; a[Symbol("s")] = 1; return { ...PASS, findings: a }; })(),
+    { ...PASS, findings: Object.defineProperty([f], "0", { get: () => f, enumerable: true }) }, { ...PASS, findings: [new Proxy({ ...f }, {})] }]) {
+    assert.deepEqual(await runReviewJob({ call: async () => ({ status: "verdict", verdict: v }), record }, { projectId: PID, round: 1, request: REQ }), { status: "error", reason: "bad_verdict", retry: false });
+  }
+  assert.equal(stored, 0);
+  // The exact shapes still store: a PASS with a low finding, and a CHANGES_REQUESTED.
+  for (const v of [{ ...PASS, findings: [f] }, CR]) {
+    assert.equal((await runReviewJob({ call: async () => ({ status: "verdict", verdict: v }), record }, { projectId: PID, round: 1, request: REQ })).status, "stored");
+  }
+  assert.equal(stored, 2);
 });

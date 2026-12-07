@@ -74,6 +74,31 @@ function readExact(raw: unknown, keys: readonly string[], what: string): unknown
   return keys.map((k) => m.get(k));
 }
 
+const VERDICT_KEYS = ["verdict", "sha", "summary", "findings"] as const;
+const FINDING_KEYS = ["severity", "file", "line", "evidence", "consequence"] as const;
+const MAX_FINDINGS = 100;
+/**
+ * Codex PR394-r1 (both mediums), design note "Presence is an own key, never a value", applied inside the verdict: the
+ * verdict from the socket or the injected call is copied by the same strict reader before `parseVerdict` sees it. It
+ * must be a plain object (never JSON text, which `parseVerdict` would decode), with exactly the verdict keys as own data
+ * properties (an own key holding `undefined` is an extra key, never dropped by a serialisation), `findings` a real array
+ * of at most 100 own elements and nothing else, and each finding a plain object with exactly the finding keys. Any other
+ * shape throws, and the caller turns that into `bad_verdict`.
+ */
+function verdictData(raw: unknown): unknown {
+  const v = readFields(raw, VERDICT_KEYS, "verdict");
+  const f = v.get("findings");
+  if (!Array.isArray(f) || types.isProxy(f) || Object.getPrototypeOf(f) !== Array.prototype) throw new ReviewError("bad_verdict", "findings must be an array");
+  const n = own(f, "length", "findings");
+  if (typeof n !== "number" || n > MAX_FINDINGS || Reflect.ownKeys(f).length !== n + 1) throw new ReviewError("bad_verdict", "findings must hold at most 100 elements and nothing else");
+  const findings: unknown[] = [];
+  for (let i = 0; i < n; i++) {
+    const m = readFields(own(f, String(i), "findings"), FINDING_KEYS, "finding");
+    findings.push(Object.fromEntries(FINDING_KEYS.map((k) => [k, m.get(k)])));
+  }
+  return { verdict: v.get("verdict"), sha: v.get("sha"), summary: v.get("summary"), findings };
+}
+
 /** Reads the request once into its own copy (M3.3 design note "One read per input value") and checks every field. */
 export function parseReviewRequest(raw: unknown): ReviewRequest {
   try { return readRequest(raw); } catch (e) {
@@ -157,7 +182,7 @@ function readAnswer(line: Buffer, head: string): ReviewCallResult {
   const keys = Object.keys(a).sort().join(",");
   if (a.ok === false && keys === "error,ok" && typeof a.error === "string") return { status: "error", reason: "service_error" };
   if (a.ok !== true || keys !== "ok,verdict") return { status: "error", reason: "bad_reply" };
-  try { return { status: "verdict", verdict: parseVerdict(a.verdict, head) }; } catch { return { status: "error", reason: "bad_verdict" }; }
+  try { return { status: "verdict", verdict: parseVerdict(verdictData(a.verdict), head) }; } catch { return { status: "error", reason: "bad_verdict" }; }
 }
 
 /** What the review job needs: the call and the M3.4-b store. */
@@ -220,11 +245,10 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   const rawVerdict = r.get("verdict");
   // The call is injected: its verdict is checked again for exactly this head before it is stored.
   let verdict: Verdict;
-  // The verdict is turned into plain data first (each property read once by one serialisation; a Proxy is refused),
-  // and only that copy is parsed for exactly `head` and stored.
+  // The verdict is copied by the strict reader first (each own data property read once; a Proxy, an accessor, JSON text
+  // or an extra key, even one holding `undefined`, is refused), and only that copy is parsed for exactly `head` and stored.
   try {
-    if (types.isProxy(rawVerdict)) throw new ReviewError("bad_verdict", "verdict must not be a Proxy");
-    verdict = parseVerdict(JSON.parse(JSON.stringify(rawVerdict ?? null)) as unknown, head);
+    verdict = parseVerdict(verdictData(rawVerdict), head);
   } catch { return { status: "error", reason: "bad_verdict", retry: false }; }
   const row = { projectId, headSha: head, round, verdict };
   try { await deps.record(row); } catch { return { status: "error", reason: "store_failed", retry: false, unstored: row }; }
