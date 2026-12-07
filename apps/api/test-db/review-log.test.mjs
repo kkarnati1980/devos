@@ -57,6 +57,38 @@ test("an entry written twice is one row; a different entry under the same key or
   const [{ n }] = await db.$queryRaw`SELECT count(*)::int AS n FROM "review_log" WHERE "project_id" = ${p.id}::uuid`;
   assert.equal(n, 1);
   await assert.rejects(db.$executeRaw`UPDATE "review_log" SET "round" = 5 WHERE "project_id" = ${p.id}::uuid`);
+  await assert.rejects(db.$executeRaw`DELETE FROM "review_log" WHERE "project_id" = ${p.id}::uuid`);
+  await assert.rejects(db.$executeRaw`TRUNCATE "review_log"`);
+  // A new decision that reuses a logged run is refused too (one run, one decision).
+  await assert.rejects(store.append(pr, { kind: "round", round: 1, head, runId, jobKey: key() }), { code: "review-log-conflict" });
+  const [{ m }] = await db.$queryRaw`SELECT count(*)::int AS m FROM "review_log" WHERE "project_id" = ${p.id}::uuid`;
+  assert.equal(m, 1);
+});
+
+test("an entry the history could not fold is refused before it is written, so the PR's history never breaks", async () => {
+  const p = await project();
+  const pr = { projectId: p.id, prNumber: 5 };
+  const [h0, h1] = [sha(), sha()];
+  await verdict(p, h0, 0, "CHANGES_REQUESTED", 2);
+  await verdict(p, h1, 1, "CHANGES_REQUESTED", 3);
+  await store.append(pr, { kind: "round", round: 0, head: h0, runId: await run(p, "succeeded"), jobKey: key() });
+  await store.append(pr, { kind: "round", round: 1, head: h1, runId: await run(p, "succeeded"), jobKey: key() });
+  await store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed" });
+  await store.append(pr, { kind: "response", round: 1, finding: "F1", response: "disputed" });
+  await store.append(pr, { kind: "response", round: 1, finding: "F2", response: "disputed" });
+  await store.append(pr, { kind: "ruling", round: 1, rulings: [{ finding: "F1", outcome: "upheld" }, { finding: "F2", outcome: "dismissed" }] });
+  // A late dispute after the ruling, and a response to a finding the verdict does not have: refused, nothing written.
+  await assert.rejects(store.append(pr, { kind: "response", round: 1, finding: "F3", response: "disputed" }), { code: "review-log-conflict" });
+  await assert.rejects(store.append(pr, { kind: "response", round: 0, finding: "F5", response: "accepted" }), { code: "review-log-conflict" });
+  await assert.rejects(store.append(pr, { kind: "kk_decision", round: 1, finding: "F2", decision: "fix" }), { code: "review-log-conflict" });
+  // The Builder's side and KK's decision on the upheld finding round-trip through Postgres.
+  assert.equal(await store.append(pr, { kind: "ruling_response", round: 1, finding: "F1", builder: "disputing" }), "inserted");
+  assert.equal(nextStep(await store.history(pr, h1, null)), "kk-card");
+  assert.equal(await store.append(pr, { kind: "kk_decision", round: 1, finding: "F1", decision: "dismiss" }), "inserted");
+  assert.equal(await store.append(pr, { kind: "kk_decision", round: 1, finding: "F1", decision: "dismiss" }), "existing");
+  const h = await store.history(pr, h1, null);
+  assert.deepEqual(h.tieBreak, { round: 1, rulings: [{ finding: "F1", outcome: "dismissed" }, { finding: "F2", outcome: "dismissed" }] });
+  assert.equal(nextStep(h), "fix"); // F3 of round 1 counts as accepted
 });
 
 test("the history folds the log with M1.1's verdicts and M1.5's run rows; another PR's and project's rows never show", async () => {

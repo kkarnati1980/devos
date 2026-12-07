@@ -792,7 +792,7 @@ model ReviewVerdict {
   @@map("review_verdict")
 }
 
-/// M3.4-c2-b-2b-1: one PR's review history, append-only (UPDATE and TRUNCATE rejected by trigger; CHECKs in the
+/// M3.4-c2-b-2b-1: one PR's review history, append-only (UPDATE, DELETE and TRUNCATE rejected by trigger; CHECKs in the
 /// migration). `finding` is '' for round-level kinds; `job_key` and `run_id` are set only on `round` and `tiebreak`.
 model ReviewLog {
   id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid

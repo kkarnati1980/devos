@@ -125,6 +125,22 @@ export class PrismaReviewLogStore {
     const entry = checkEntry(entryIn);
     const c = columns(entry);
     return this.tx(async (tx) => {
+      // One writer per PR at a time, and the log with the new entry must still fold (pre-review M3): the table is
+      // append-only, so an entry the fold would refuse (a late response after its ruling, a finding the verdict does
+      // not have, a response to a round still running) would break the PR's history for good.
+      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${`review_log:${pr.projectId}:${pr.prNumber}`}))) AS l`;
+      if (entry.kind !== "round" && entry.kind !== "tiebreak") {
+        const loaded = await load(tx, pr);
+        const lastHead = [...loaded.entries].reverse().find((e): e is Extract<LogEntry, { kind: "round" }> => e.kind === "round")?.head ?? "0".repeat(40);
+        const known = loaded.entries.some((e) => same(e, entry));
+        if (!known) {
+          try {
+            historyFromLog({ head: lastHead, ci: null, entries: [...loaded.entries, entry], verdicts: loaded.verdicts, runs: loaded.runs });
+          } catch {
+            throw new ReviewLogError("review-log-conflict");
+          }
+        }
+      }
       const ins: { id: string }[] = await tx.$queryRaw`
         INSERT INTO "review_log" ("project_id", "pr_number", "kind", "round", "finding", "job_key", "run_id", "payload")
         VALUES (${pr.projectId}::uuid, ${pr.prNumber}, ${entry.kind}, ${entry.round}, ${c.finding}, ${c.jobKey}, ${c.runId}::uuid, ${JSON.stringify(c.payload)}::jsonb)
@@ -143,32 +159,10 @@ export class PrismaReviewLogStore {
   async history(prIn: PrRef, head: string, ci: { sha: string; green: boolean } | null): Promise<ReviewHistory> {
     const pr = checkPr(prIn);
     if (typeof head !== "string" || !SHA.test(head)) return bad();
+    checkCi(ci);
     return this.tx(async (tx) => {
-      const rows: Row[] = await tx.$queryRaw`
-        SELECT "kind", "round", "finding", "job_key", "run_id"::text AS run_id, "payload" FROM "review_log"
-        WHERE "project_id" = ${pr.projectId}::uuid AND "pr_number" = ${pr.prNumber}
-        ORDER BY "round", "kind", "finding" LIMIT ${MAX_ROWS + 1}`;
-      if (rows.length > MAX_ROWS) throw new ReviewLogError("review-log-too-large");
-      const entries = rows.map(entryOf);
-      const runEntries = entries.filter((e): e is Extract<LogEntry, { kind: "round" | "tiebreak" }> => e.kind === "round" || e.kind === "tiebreak");
-      const heads = [...new Set(entries.flatMap((e) => (e.kind === "round" ? [e.head] : [])))];
-      const verdicts = new Map<string, StoredVerdict>();
-      if (heads.length > 0) {
-        const vs: { sha: string; round: number; verdict: string; n: number | null }[] = await tx.$queryRaw`
-          SELECT c."sha", v."round", v."verdict"::text AS verdict,
-                 CASE WHEN jsonb_typeof(v."raw"->'findings') = 'array' THEN jsonb_array_length(v."raw"->'findings') END AS n
-          FROM "review_verdict" v JOIN "commit" c ON c."id" = v."commit_id"
-          WHERE c."project_id" = ${pr.projectId}::uuid AND v."reviewer" = 'codex' AND c."sha" = ANY(${heads}::text[])`;
-        for (const v of vs) {
-          const verdict = v.verdict === "pass" ? "PASS" : v.verdict === "changes_requested" ? "CHANGES_REQUESTED" : null;
-          const n = Number(v.n);
-          if (verdict === null || !Number.isSafeInteger(n) || n < 0) throw new ReviewLogError("review-log-inconsistent");
-          // M1.1 stores round + 1 (check round >= 1); the fold reads M3.4's 0-based round.
-          verdicts.set(verdictKey(v.sha, Number(v.round) - 1), { verdict, findings: n });
-        }
-      }
-      const runs = await readRuns(tx, runEntries.map((e) => e.runId));
-      return historyFromLog({ head, ci, entries, verdicts, runs });
+      const { entries, verdicts, runs } = await load(tx, pr);
+      return historyFromLog({ head, ci: checkCi(ci), entries, verdicts, runs });
     });
   }
 
@@ -183,6 +177,9 @@ export class PrismaReviewLogStore {
       if (!row) return null;
       const e = entryOf(row);
       if (e.kind !== "round" && e.kind !== "tiebreak") throw new ReviewLogError("review-log-inconsistent");
+      // The run row is read before the result (pre-review M2): writers store the result, then end the run, so under
+      // READ COMMITTED a run read as ended already has its stored result visible to the next statement.
+      const runs = await readRuns(tx, [e.runId]);
       const stored: { found: number }[] = e.kind === "round"
         ? await tx.$queryRaw`
             SELECT 1 AS found FROM "review_verdict" v JOIN "commit" c ON c."id" = v."commit_id"
@@ -190,7 +187,6 @@ export class PrismaReviewLogStore {
         : await tx.$queryRaw`
             SELECT 1 AS found FROM "review_log"
             WHERE "project_id" = ${row.project_id}::uuid AND "pr_number" = ${row.pr_number} AND "kind" = 'ruling' AND "round" = ${e.round} LIMIT 1`;
-      const runs = await readRuns(tx, [e.runId]);
       return runStateOf(e, stored.length > 0, runs.get(e.runId));
     });
   }
@@ -206,6 +202,48 @@ export class PrismaReviewLogStore {
       return rows.length > 0;
     });
   }
+}
+
+function checkCi(ci: unknown): { sha: string; green: boolean } | null {
+  if (ci === null) return null;
+  const c = ci as { sha?: unknown; green?: unknown } | undefined;
+  if (!c || typeof c !== "object" || typeof c.sha !== "string" || !SHA.test(c.sha) || typeof c.green !== "boolean") return bad();
+  return { sha: c.sha, green: c.green };
+}
+
+/**
+ * The PR's entries, the run rows of its run entries and the Codex verdicts of its round heads. Run rows are read before
+ * the verdicts (pre-review M2): a run read as ended has its verdict visible to the later statement, so a round that
+ * stored its verdict is never read as an `error` round.
+ */
+async function load(tx: any, pr: PrRef): Promise<{ entries: LogEntry[]; verdicts: Map<string, StoredVerdict>; runs: Map<string, RunStatus> }> {
+  const rows: Row[] = await tx.$queryRaw`
+    SELECT "kind", "round", "finding", "job_key", "run_id"::text AS run_id, "payload" FROM "review_log"
+    WHERE "project_id" = ${pr.projectId}::uuid AND "pr_number" = ${pr.prNumber}
+    ORDER BY "round", "kind", "finding" LIMIT ${MAX_ROWS + 1}`;
+  if (rows.length > MAX_ROWS) throw new ReviewLogError("review-log-too-large");
+  const entries = rows.map(entryOf);
+  const runEntries = entries.filter((e): e is Extract<LogEntry, { kind: "round" | "tiebreak" }> => e.kind === "round" || e.kind === "tiebreak");
+  const runs = await readRuns(tx, runEntries.map((e) => e.runId));
+  const heads = [...new Set(entries.flatMap((e) => (e.kind === "round" ? [e.head] : [])))];
+  const verdicts = new Map<string, StoredVerdict>();
+  if (heads.length > 0) {
+    const vs: { sha: string; round: number; verdict: string; n: number | null }[] = await tx.$queryRaw`
+      SELECT c."sha", v."round", v."verdict"::text AS verdict,
+             CASE WHEN jsonb_typeof(v."raw"->'findings') = 'array' THEN jsonb_array_length(v."raw"->'findings') END AS n
+      FROM "review_verdict" v JOIN "commit" c ON c."id" = v."commit_id"
+      WHERE c."project_id" = ${pr.projectId}::uuid AND v."reviewer" = 'codex' AND c."sha" = ANY(${heads}::text[])`;
+    for (const v of vs) {
+      const verdict = v.verdict === "pass" ? "PASS" : v.verdict === "changes_requested" ? "CHANGES_REQUESTED" : null;
+      // Pre-review L1: a verdict whose raw reply has no findings list is refused, never read as 0 findings.
+      if (verdict === null || v.n === null || v.n === undefined) throw new ReviewLogError("review-log-inconsistent");
+      const n = Number(v.n);
+      if (!Number.isSafeInteger(n) || n < 0) throw new ReviewLogError("review-log-inconsistent");
+      // M1.1 stores round + 1 (check round >= 1); the fold reads M3.4's 0-based round.
+      verdicts.set(verdictKey(v.sha, Number(v.round) - 1), { verdict, findings: n });
+    }
+  }
+  return { entries, verdicts, runs };
 }
 
 async function readRuns(tx: any, ids: string[]): Promise<Map<string, RunStatus>> {

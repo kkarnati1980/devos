@@ -112,3 +112,11 @@ test("runStateOf: stored wins over the row, open is active, anything else is end
   assert.equal(runStateOf(e, false, "running"), "active");
   for (const s of ["succeeded", "failed", "cancelled", "limit_hit", undefined]) assert.equal(runStateOf(e, false, s), "ended");
 });
+
+test("a Builder side or KK decision for a finding no stored ruling holds is refused, never dropped (pre-review L2)", () => {
+  const base = disputedTwice();
+  const ruling = { kind: "ruling", round: 1, rulings: [{ finding: "F1", outcome: "upheld" }, { finding: "F2", outcome: "dismissed" }] };
+  inconsistent(() => fold({ ...base, entries: [...base.entries, ruling, { kind: "kk_decision", round: 1, finding: "F7", decision: "fix" }] }));
+  inconsistent(() => fold({ ...base, entries: [...base.entries, ruling, { kind: "ruling_response", round: 0, finding: "F1", builder: "disputing" }] }));
+  inconsistent(() => fold({ ...base, entries: [...base.entries, ruling, { kind: "kk_decision", round: 1, finding: "F2", decision: "fix" }] }));
+});

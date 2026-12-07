@@ -34,8 +34,11 @@ CREATE UNIQUE INDEX "review_log_run_id_key" ON "review_log"("run_id");
 ALTER TABLE "review_log" ADD CONSTRAINT "review_log_project_id_fkey" FOREIGN KEY ("project_id") REFERENCES "project"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 ALTER TABLE "review_log" ADD CONSTRAINT "review_log_run_id_fkey" FOREIGN KEY ("run_id") REFERENCES "run"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
--- Append-only, as review_verdict and audit_event (M1.1 integrity migration's devos_reject_update).
+-- Append-only, as review_verdict (M1.1 integrity migration's devos_reject_update): UPDATE, DELETE and TRUNCATE are
+-- rejected. A deleted run entry would make its decision look never enqueued (a second paid call, decision 8).
 CREATE TRIGGER review_log_no_update BEFORE UPDATE ON "review_log"
+  FOR EACH ROW EXECUTE FUNCTION devos_reject_update();
+CREATE TRIGGER review_log_no_delete BEFORE DELETE ON "review_log"
   FOR EACH ROW EXECUTE FUNCTION devos_reject_update();
 CREATE TRIGGER review_log_no_truncate BEFORE TRUNCATE ON "review_log"
   FOR EACH STATEMENT EXECUTE FUNCTION devos_reject_update();

@@ -104,9 +104,15 @@ export function historyFromLog(input: FoldInput): ReviewHistory {
     if (!r || !r.findings.some((f) => f.id === e.finding)) throw new ReviewLogError("review-log-inconsistent");
   }
 
-  const ruling = input.entries
-    .filter((e): e is Extract<LogEntry, { kind: "ruling" }> => e.kind === "ruling")
-    .sort((a, b) => b.round - a.round)[0];
+  const allRulings = input.entries.filter((e): e is Extract<LogEntry, { kind: "ruling" }> => e.kind === "ruling");
+  // A Builder side or KK decision must name an upheld finding of a stored ruling (pre-review L2: never dropped silently).
+  for (const e of input.entries) {
+    if (e.kind !== "ruling_response" && e.kind !== "kk_decision") continue;
+    const r = allRulings.find((x) => x.round === e.round);
+    // Only an upheld finding has a Builder side, and only it can reach KK on a dispute card.
+    if (!r || !r.rulings.some((x) => x.finding === e.finding && x.outcome === "upheld")) throw new ReviewLogError("review-log-inconsistent");
+  }
+  const ruling = [...allRulings].sort((a, b) => b.round - a.round)[0];
   let tieBreak: ReviewHistory["tieBreak"] = null;
   if (ruling) {
     const side = new Map<string, "fixing" | "disputing">();
