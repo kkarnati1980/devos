@@ -10,6 +10,7 @@ const { requestReview, runReviewJob, parseReviewRequest, ReviewError } = await i
 const HEAD = "a".repeat(40);
 const BASE = "b".repeat(40);
 const REQ = { projectSlug: "demo-app", base: BASE, head: HEAD, contract: "docs/modules/M1.md", kind: "review" };
+const U = { model: "gpt-5-codex", inputTokens: 1200, outputTokens: 300, cacheReadTokens: 0, cacheWriteTokens: 0 };
 const PASS = { verdict: "PASS", sha: HEAD, summary: "ok", findings: [] };
 const CR = { verdict: "CHANGES_REQUESTED", sha: HEAD, summary: "bug", findings: [{ severity: "high", file: "a.ts", line: 3, evidence: "x", consequence: "y" }] };
 
@@ -33,14 +34,14 @@ async function fake(answer) {
 const reply = (obj) => (_l, sock) => sock.end(`${JSON.stringify(obj)}\n`);
 
 test("AT9: a review job sends exactly the fixed request and stores the verdict for that SHA", async () => {
-  const svc = await fake(reply({ ok: true, verdict: CR }));
+  const svc = await fake(reply({ ok: true, usage: U, verdict: CR }));
   const stored = [];
   try {
     const out = await runReviewJob(
       { call: (r) => requestReview(svc.path, r, { timeoutMs: 2000 }), record: async (row) => { stored.push(row); } },
       { projectId: "p1", round: 0, request: { ...REQ } },
     );
-    assert.deepEqual(out, { status: "stored", verdict: "CHANGES_REQUESTED" });
+    assert.deepEqual(out, { status: "stored", verdict: "CHANGES_REQUESTED", usage: U });
     assert.equal(svc.seen.length, 1);
     assert.deepEqual(JSON.parse(svc.seen[0]), REQ);
     assert.deepEqual(Object.keys(JSON.parse(svc.seen[0])), ["projectSlug", "base", "head", "contract", "kind"]);
@@ -70,51 +71,63 @@ test("AT9: refused, crashed, cut, oversized and malformed answers are error, nev
   assert.deepEqual(await requestReview(missing, REQ, { timeoutMs: 1000 }), { status: "error", reason: "refused" });
   const cases = [
     [(_l, s) => s.destroy(), "closed"],
-    [(_l, s) => s.end(JSON.stringify({ ok: true, verdict: PASS })), "closed"], // no newline: a cut answer
-    [(_l, s) => s.end("x".repeat(300) + "\n"), "too_large"],
+    [(_l, s) => s.end(JSON.stringify({ ok: true, usage: U, verdict: PASS })), "closed"], // no newline: a cut answer
+    [(_l, s) => s.end("x".repeat(500) + "\n"), "too_large"],
     [(_l, s) => s.end("not json\n"), "bad_reply"],
-    [reply({ ok: true, verdict: PASS, extra: 1 }), "bad_reply"],
+    [reply({ ok: true, usage: U, verdict: PASS, extra: 1 }), "bad_reply"],
     [reply({ ok: false, error: "codex_failed" }), "service_error"],
-    [reply({ ok: true, verdict: { ...PASS, sha: BASE } }), "bad_verdict"], // another SHA's verdict
-    [reply({ ok: true, verdict: { ...CR, findings: [] } }), "bad_verdict"],
+    // c2 (design note "A review is a run"): a verdict whose spend cannot be tagged is never accepted.
+    [reply({ ok: true, verdict: PASS }), "bad_reply"],
+    [reply({ ok: true, usage: { ...U, inputTokens: -1 }, verdict: PASS }), "bad_reply"],
+    [reply({ ok: true, usage: { ...U, inputTokens: 1.5 }, verdict: PASS }), "bad_reply"],
+    [reply({ ok: true, usage: { ...U, model: "" }, verdict: PASS }), "bad_reply"],
+    [reply({ ok: true, usage: { ...U, extra: 1 }, verdict: PASS }), "bad_reply"],
+    [reply({ ok: true, usage: { model: "m", inputTokens: 1 }, verdict: PASS }), "bad_reply"],
+    [reply({ ok: true, usage: U, verdict: { ...PASS, sha: BASE } }), "bad_verdict"], // another SHA's verdict
+    [reply({ ok: true, usage: U, verdict: { ...CR, findings: [] } }), "bad_verdict"],
   ];
   for (const [answer, reason] of cases) {
     const svc = await fake(answer);
-    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 1000, maxReplyBytes: 200 }), { status: "error", reason }, reason); }
+    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 1000, maxReplyBytes: 400 }), { status: "error", reason }, reason); }
     finally { await svc.close(); }
   }
-  const svc = await fake(reply({ ok: true, verdict: PASS }));
-  try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 1000 }), { status: "verdict", verdict: PASS }); }
+  const svc = await fake(reply({ ok: true, usage: U, verdict: PASS }));
+  try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 1000 }), { status: "verdict", usage: U, verdict: PASS }); }
   finally { await svc.close(); }
 });
 
 test("AT9: the job re-checks an injected verdict and never re-calls after a store failure", async () => {
   let calls = 0;
-  const call = async () => { calls++; return { status: "verdict", verdict: { ...PASS, sha: BASE } }; };
+  const call = async () => { calls++; return { status: "verdict", usage: U, verdict: { ...PASS, sha: BASE } }; };
   assert.deepEqual(await runReviewJob({ call, record: async () => {} }, { projectId: "p", round: 1, request: REQ }), { status: "error", reason: "bad_verdict", retry: false });
-  const ok = async () => { calls++; return { status: "verdict", verdict: PASS }; };
+  const ok = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
   // A store failure keeps the paid verdict, so the dead-letter path can retry the store, never the review.
   assert.deepEqual(await runReviewJob({ call: ok, record: async () => { throw new Error("db down"); } }, { projectId: "p", round: 1, request: REQ }),
-    { status: "error", reason: "store_failed", retry: false, unstored: { projectId: "p", headSha: HEAD, round: 1, verdict: PASS } });
+    { status: "error", reason: "store_failed", retry: false, usage: U, unstored: { projectId: "p", headSha: HEAD, round: 1, verdict: PASS } });
   assert.equal(calls, 2);
   // A malformed injected result is an error, never a throw or an unknown reason.
   let n = 0;
   for (const res of [undefined, null, { status: "error", reason: "whatever" }, { status: "other" },
     { get status() { throw new Error("boom"); } }, { status: "error", get reason() { return n++ === 0 ? "timeout" : "evil"; } },
-    new Proxy({ status: "verdict", verdict: PASS }, {}), { status: "verdict", verdict: PASS, extra: 1 }]) {
-    assert.deepEqual(await runReviewJob({ call: async () => res, record: async () => {} }, { projectId: "p", round: 1, request: REQ }), { status: "error", reason: "bad_reply", retry: false });
+    new Proxy({ status: "verdict", usage: U, verdict: PASS }, {}), { status: "verdict", usage: U, verdict: PASS, extra: 1 },
+    // c2: no usage, bad usage, a usage Proxy, or usage on an error result.
+    { status: "verdict", verdict: PASS }, { status: "verdict", usage: { ...U, outputTokens: -1 }, verdict: PASS },
+    { status: "verdict", usage: new Proxy({ ...U }, {}), verdict: PASS }, { status: "error", reason: "timeout", usage: U }]) {
+    const rows = [];
+    assert.deepEqual(await runReviewJob({ call: async () => res, record: async (r) => { rows.push(r); } }, { projectId: "p", round: 1, request: REQ }), { status: "error", reason: "bad_reply", retry: false });
+    assert.equal(rows.length, 0);
   }
   assert.deepEqual(await runReviewJob({ call: async () => { throw new Error("x"); }, record: async () => {} }, { projectId: "p", round: 1, request: REQ }), { status: "error", reason: "closed", retry: false });
 });
 
 test("AT9: an answer split byte by byte (a multi-byte character across chunks) and one exactly at the cap are read whole", async () => {
   const v = { ...PASS, summary: "ok \u00e9\u20ac" };
-  const line = Buffer.from(`${JSON.stringify({ ok: true, verdict: v })}\n`);
+  const line = Buffer.from(`${JSON.stringify({ ok: true, usage: U, verdict: v })}\n`);
   const slow = await fake((_l, s) => { let i = 0; const t = setInterval(() => { if (i < line.length) s.write(line.subarray(i, ++i)); else { clearInterval(t); s.end(); } }, 1); });
-  try { assert.deepEqual(await requestReview(slow.path, REQ, { timeoutMs: 5000 }), { status: "verdict", verdict: v }); } finally { await slow.close(); }
+  try { assert.deepEqual(await requestReview(slow.path, REQ, { timeoutMs: 5000 }), { status: "verdict", usage: U, verdict: v }); } finally { await slow.close(); }
   for (const [cap, want] of [[line.length, "verdict"], [line.length - 1, "too_large"]]) {
     const svc = await fake((_l, s) => s.end(line));
-    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 2000, maxReplyBytes: cap }), want === "verdict" ? { status: "verdict", verdict: v } : { status: "error", reason: "too_large" }); } finally { await svc.close(); }
+    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 2000, maxReplyBytes: cap }), want === "verdict" ? { status: "verdict", usage: U, verdict: v } : { status: "error", reason: "too_large" }); } finally { await svc.close(); }
   }
 });
 
@@ -123,14 +136,14 @@ test("the injected call cannot change the head or slip in another SHA's verdict"
   const record = async (r) => { rows.push(r); };
   const job = () => ({ projectId: "p", round: 0, request: { ...REQ } });
   // Mutating the request it was given does nothing (a frozen copy), so BASE's verdict is refused for HEAD.
-  const mutate = async (r) => { try { r.head = BASE; } catch {} return { status: "verdict", verdict: { ...PASS, sha: BASE } }; };
+  const mutate = async (r) => { try { r.head = BASE; } catch {} return { status: "verdict", usage: U, verdict: { ...PASS, sha: BASE } }; };
   assert.deepEqual(await runReviewJob({ call: mutate, record }, job()), { status: "error", reason: "bad_verdict", retry: false });
   // A getter on sha that changes after three reads, or a Proxy verdict, never stores another SHA's verdict.
   let n = 0;
   const shifty = { verdict: "PASS", summary: "ok", findings: [], get sha() { return n++ < 3 ? HEAD : BASE; } };
-  const out = await runReviewJob({ call: async () => ({ status: "verdict", verdict: shifty }), record }, job());
+  const out = await runReviewJob({ call: async () => ({ status: "verdict", usage: U, verdict: shifty }), record }, job());
   if (out.status === "stored") assert.equal(rows.at(-1).verdict.sha, HEAD);
-  assert.deepEqual(await runReviewJob({ call: async () => ({ status: "verdict", verdict: new Proxy({ ...PASS }, {}) }), record }, job()), { status: "error", reason: "bad_verdict", retry: false });
+  assert.deepEqual(await runReviewJob({ call: async () => ({ status: "verdict", usage: U, verdict: new Proxy({ ...PASS }, {}) }), record }, job()), { status: "error", reason: "bad_verdict", retry: false });
   for (const r of rows) { assert.equal(r.headSha, HEAD); assert.equal(r.verdict.sha, HEAD); }
   // A call that refuses its own input before sending is bad_call, not closed, and still no retry.
   assert.deepEqual(await runReviewJob({ call: (r) => requestReview("", r), record }, job()), { status: "error", reason: "bad_call", retry: false });
@@ -166,12 +179,12 @@ test("validation cannot be changed by an importer; the job is a plain object rea
   let reads = 0;
   const job = { round: 0, request: REQ };
   Object.defineProperty(job, "projectId", { enumerable: true, get: () => (reads++ === 0 ? "p1" : "") });
-  await assert.rejects(runReviewJob({ call: async () => ({ status: "verdict", verdict: PASS }), record: async () => {} }, job), (e) => e instanceof ReviewError && e.code === "bad_input");
+  await assert.rejects(runReviewJob({ call: async () => ({ status: "verdict", usage: U, verdict: PASS }), record: async () => {} }, job), (e) => e instanceof ReviewError && e.code === "bad_input");
   for (const bad of [Object.assign(Object.create({ x: 1 }), { projectId: "p", round: 0, request: REQ }), { projectId: "p", round: 0, request: REQ, extra: 1 }]) {
-    await assert.rejects(runReviewJob({ call: async () => ({ status: "verdict", verdict: PASS }), record: async () => {} }, bad), (e) => e instanceof ReviewError && e.code === "bad_input");
+    await assert.rejects(runReviewJob({ call: async () => ({ status: "verdict", usage: U, verdict: PASS }), record: async () => {} }, bad), (e) => e instanceof ReviewError && e.code === "bad_input");
   }
-  await assert.rejects(runReviewJob({ call: async () => ({ status: "verdict", verdict: PASS }), record: async () => {} }, null), (e) => e instanceof ReviewError && e.code === "bad_input");
+  await assert.rejects(runReviewJob({ call: async () => ({ status: "verdict", usage: U, verdict: PASS }), record: async () => {} }, null), (e) => e instanceof ReviewError && e.code === "bad_input");
   const rows = [];
-  await runReviewJob({ call: async () => ({ status: "verdict", verdict: PASS }), record: async (r) => { rows.push(r); } }, { projectId: "p1", round: 2, request: REQ });
+  await runReviewJob({ call: async () => ({ status: "verdict", usage: U, verdict: PASS }), record: async (r) => { rows.push(r); } }, { projectId: "p1", round: 2, request: REQ });
   assert.deepEqual(rows, [{ projectId: "p1", headSha: HEAD, round: 2, verdict: PASS }]);
 });
