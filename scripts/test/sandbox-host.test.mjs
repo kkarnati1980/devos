@@ -290,16 +290,26 @@ test("c2-b (Codex PR391-r2, PR391-r4, design note \"Restart cleanup needs nothin
   // Docker sweep returned, and only then does an incomplete restart sweep (a throw, or any failed item) or a key
   // directory left fail the start closed. A failed start exits after its lines have flushed (Codex PR393-r1, low), or
   // after at most 5 s if a stream never drains (Codex PR393-r2, low).
-  assert.match(src, /^const swept = await restartSweep\(\{ docker: dockerCli\(\), sweepDocker: dockerCli\("docker", SWEEP_LISTING_OUTPUT\), log \}\)\.catch\(\(\) => null\);$/m);
+  assert.match(src, /^const swept = await restartSweep\(\{ docker: dockerCli\(\), sweepDocker: dockerCli\("docker", SWEEP_LISTING_OUTPUT\), log: \(e\) => \{ held\.push\(e\); \} \}\)\.catch\(\(\) => null\);$/m);
+  // The sweep's lines are held and written only after the key and bind sweeps (no blocked write keeps a key on disk).
+  assert.ok(src.indexOf("for (const e of held) log(e);") > binds, "held sweep lines are written after the key and bind sweeps");
   assert.match(src, /^const keysFailed = sweepKeyDirs\(KEY_RUN_ROOT\);$/m);
   assert.match(src, /^const bindFailed = sweepBindDirs\(SOCKET\);$/m);
   const judged = src.indexOf('if (swept === null || swept.failed > 0) {\n  await failStart("sweep");\n}\nif (keysFailed > 0) {\n  await failStart("keys");\n}');
   assert.ok(judged > binds && judged < catalogue, "the start is judged only after every cleanup step ran, and before the catalogue");
   assert.equal(src.indexOf("await failStart("), judged + "if (swept === null || swept.failed > 0) {\n  ".length, "no failure stops the start before every cleanup step ran");
-  assert.match(src, /process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason \}\)\}\\n`, \(\) => \{\n    process\.stdout\.write\("", \(\) => process\.exit\(1\)\);/);
+  assert.match(src, /process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason \}\)\}\\n`, \(\) => \{\n      try \{ process\.stdout\.write\("", \(\) => process\.exit\(1\)\); \} catch \{ process\.exit\(1\); \}/);
+  // Codex PR393-r3 (medium), design note "Logging never stops cleanup": the log streams are guarded before the first
+  // cleanup step, every write is best effort, and no raw write is left outside the guarded helpers and failStart.
+  const guard = src.search(/^guardStdio\(\);$/m);
+  assert.ok(guard > 0 && guard < startup, "the log streams are guarded before the restart sweep");
+  assert.equal((src.match(/process\.(stdout|stderr)\.write\(/g) ?? []).length, 4, "only line, log and failStart's two writes");
+  assert.match(src, /^const line = \(e: Record<string, unknown>\): void => \{ try \{ process\.stderr\.write/m);
+  assert.match(src, /^const log = \(e: LauncherLog\): void => \{ try \{ process\.stdout\.write/m);
   assert.match(src, /^const FLUSH_WAIT_MS = 5_000;$/m);
   assert.match(src, /^const failStart = \(reason: string\): Promise<never> => \{\n  setTimeout\(\(\) => process\.exit\(1\), FLUSH_WAIT_MS\);\n/m);
-  assert.equal((src.match(/process\.exit\(/g) ?? []).length, 2, "the only exits are the flushed one and its bounded fallback");
+  assert.equal((src.match(/process\.exit\(1\)/g) ?? []).length, 4, "the only exits are the flushed one, its bounded fallback and the two for a write that throws");
+  assert.equal((src.match(/process\.exit\(/g) ?? []).length, 4);
 });
 
 test("c2-b (pre-review c2-b-i, medium): sweepKeyDirs removes every run's leftover key directory, and only those, never through a symlink", async (t) => {
@@ -322,4 +332,22 @@ test("c2-b (pre-review c2-b-i, medium): sweepKeyDirs removes every run's leftove
   assert.deepEqual(readdirSync(root).sort(), [r3, "not-a-run"].sort());
   assert.ok(existsSync(join(outside, "model-key")), "a symlink is never followed");
   assert.equal(sweepKeyDirs(join(root, "missing")), 0, "a missing key root is nothing to sweep");
+});
+
+test("c2-b (Codex PR393-r3, medium, design note \"Logging never stops cleanup\"): a closed stdout pipe never ends a guarded process", { timeout: 20_000 }, async () => {
+  const { spawn } = await import("node:child_process");
+  const dist = new URL("../../packages/sandbox/dist/index.js", import.meta.url).href;
+  // The child writes to stdout after the parent has closed its end, then keeps working; only the guard lets it reach its
+  // own exit code. Unguarded, the EPIPE error event is uncaught and ends it with code 1 first.
+  const child = (guarded) => new Promise((resolve) => {
+    const src = `const { guardStdio } = await import(${JSON.stringify(dist)});
+${guarded ? "guardStdio();" : ""}
+const t = setInterval(() => { process.stdout.write("x".repeat(65536) + "\\n"); }, 5);
+setTimeout(() => { clearInterval(t); process.exit(7); }, 400);`;
+    const p = spawn(process.execPath, ["--input-type=module", "-e", src], { stdio: ["ignore", "pipe", "ignore"] });
+    p.stdout.destroy();
+    p.on("exit", (code) => resolve(code));
+  });
+  assert.equal(await child(true), 7, "a guarded process keeps working after its log sink closed");
+  assert.notEqual(await child(false), 7, "the case proves the failure it guards against");
 });

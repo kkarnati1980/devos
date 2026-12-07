@@ -246,3 +246,13 @@ export function sweepKeyDirs(keyRoot: string): number {
   }
   return failed;
 }
+
+/**
+ * DEVOS-290 c2-b, design note "Logging never stops cleanup" (Codex PR393-r3, medium): a log stream that fails (a closed
+ * stdout pipe answers EPIPE as an `error` event, which Node turns into an uncaught exception) must never end the process
+ * before every cleanup step has run. Each stream gets an `error` listener that drops the error, so a failed sink only
+ * loses log lines; the start is still judged by the cleanup results, never by whether its lines could be written.
+ */
+export function guardStdio(streams: readonly NodeJS.WritableStream[] = [process.stdout, process.stderr]): void {
+  for (const s of streams) s.on("error", () => { /* a failed log sink loses lines, never the cleanup */ });
+}
