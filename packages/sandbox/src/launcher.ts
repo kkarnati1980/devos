@@ -112,6 +112,21 @@ const SWEEP_KINDS = [
     inspect: ["network", "inspect", "--format", `{{.Id}} {{index .Labels "${LABEL}"}} {{json .Created}}`], rm: ["network", "rm", "-f"] },
 ] as const;
 const HEX64 = /^[0-9a-f]{64}$/;
+/** At most this many listings of one kind in one sweep (design note "A listing is read up to its last whole line"). */
+const SWEEP_LIST_PASSES = 8;
+
+/**
+ * Design note "A listing is read up to its last whole line" (Codex PR389-r2): the host driver caps output at 64 KiB, so a
+ * long listing can end in a cut id. Only newline-terminated lines are ids; an unterminated last line is dropped (`cut`),
+ * never read as an id and never a reason to skip the whole listing. A whole line that is not a full id still fails the
+ * listing. `null` is a listing that is not usable at all.
+ */
+function listingIds(out: string): { ids: string[]; cut: boolean } | null {
+  if (out === "") return { ids: [], cut: false };
+  const lines = out.split("\n");
+  const cut = lines.pop() !== "";
+  return lines.every((x) => HEX64.test(x)) ? { ids: lines, cut } : null;
+}
 
 /**
  * Design note "One owner per run": a run owns its state, and every way it ends (the sandbox exits, a step fails or
@@ -614,20 +629,28 @@ export class Launcher {
       return s !== undefined && s !== "ended" && s !== "cleanup-failed";
     };
     // Containers first: a network still in use by a container cannot be removed.
+    // A cut listing (design note "A listing is read up to its last whole line") is listed again in the same sweep while
+    // the pass removed something, so a backlog past the driver's cap shrinks by a listing's worth each pass (bounded).
     for (const k of SWEEP_KINDS) {
-      const listed = await ask(k.list);
-      const ids = listed === null ? null : listed.split(/\s+/).filter((x) => x !== "");
-      if (ids === null || !ids.every((x) => HEX64.test(x))) { fail(`${k.kind}-list`); continue; }
-      for (const id of ids) {
-        const line = await ask([...k.inspect, id]);
-        const m = line === null ? null : /^([0-9a-f]{64}) (\S+) "([^"]+)"$/.exec(line.trim());
-        const created = m ? Date.parse(m[3] as string) : Number.NaN;
-        if (!m || m[1] !== id || !UUID.test(m[2] as string) || !Number.isFinite(created)) { fail(`${k.kind}-inspect`); continue; }
-        const runId = m[2] as string;
-        if (this.#wallNow() - created <= ageMs || live(runId)) continue;
-        if ((await ask([...k.rm, id])) === null) { fail(`${k.kind}-rm`); continue; }
-        out.removed.push(id);
-        try { this.log({ runId, event: "swept", reason: k.kind }); } catch { /* best effort */ }
+      for (let pass = 0; pass < SWEEP_LIST_PASSES; pass += 1) {
+        const listed = await ask(k.list);
+        const got = listed === null ? null : listingIds(listed);
+        if (got === null) { fail(`${k.kind}-list`); break; }
+        if (got.cut) fail(`${k.kind}-list-cut`);
+        let removedNow = 0;
+        for (const id of got.ids) {
+          const line = await ask([...k.inspect, id]);
+          const m = line === null ? null : /^([0-9a-f]{64}) (\S+) "([^"]+)"$/.exec(line.trim());
+          const created = m ? Date.parse(m[3] as string) : Number.NaN;
+          if (!m || m[1] !== id || !UUID.test(m[2] as string) || !Number.isFinite(created)) { fail(`${k.kind}-inspect`); continue; }
+          const runId = m[2] as string;
+          if (this.#wallNow() - created <= ageMs || live(runId)) continue;
+          if ((await ask([...k.rm, id])) === null) { fail(`${k.kind}-rm`); continue; }
+          removedNow += 1;
+          out.removed.push(id);
+          try { this.log({ runId, event: "swept", reason: k.kind }); } catch { /* best effort */ }
+        }
+        if (!got.cut || removedNow === 0) break;
       }
     }
     for (const r of [...this.runs.values()]) {

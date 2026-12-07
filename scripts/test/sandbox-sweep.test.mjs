@@ -38,7 +38,10 @@ function fakeDocker(objs, over = () => null) {
     if (argv[0] === "ps" || (argv[0] === "network" && argv[1] === "ls")) {
       const f = argv.at(-1);
       const want = f.startsWith(`label=${LABEL}=`) ? f.slice(`label=${LABEL}=`.length) : null;
-      return ok([...objs].filter(([, v]) => v.kind === kindOf && v.run !== undefined && (want === null || v.run === want)).map(([k]) => k).join("\n"));
+      // Like `docker ps -q` and `docker network ls -q`, each id ends in a newline. `cap` cuts the output at that many bytes,
+      // as the host driver does (64 KiB).
+      const out = [...objs].filter(([, v]) => v.kind === kindOf && v.run !== undefined && (want === null || v.run === want)).map(([k]) => `${k}\n`).join("");
+      return ok(fakeDocker.cap === undefined ? out : out.slice(0, fakeDocker.cap));
     }
     if (argv[0] === "inspect" || (argv[0] === "network" && argv[1] === "inspect")) {
       const v = objs.get(argv.at(-1));
@@ -135,6 +138,74 @@ test("AT9: a listing or inspection that is not proved removes nothing and logs s
     assert.deepEqual(logs, [{ runId: "-", event: "sweep-failed", reason }], what);
     if (reason !== "container-rm") assert.deepEqual(removals(fd.calls), [], `${what}: no removal`);
   }
+});
+
+test("AT9 (design note \"A listing is read up to its last whole line\"): a listing cut at the driver's 64 KiB cap still sweeps the backlog", async () => {
+  // 1,009 aged containers: 65 bytes per id, so one capped listing holds 1,008 whole ids and a cut 16-byte fragment.
+  const objs = new Map();
+  const ids = [];
+  for (let i = 0; i < 1009; i++) {
+    const x = i.toString(16).padStart(64, "0");
+    ids.push(x);
+    objs.set(x, { kind: "container", run: run(1), created: NOW - 2 * AGE });
+  }
+  // One young container among them is kept on every pass.
+  const young = "f".repeat(64);
+  objs.set(young, { kind: "container", run: run(2), created: NOW - 1_000 });
+  fakeDocker.cap = 64 * 1024;
+  try {
+    const fd = fakeDocker(objs);
+    const { l, logs } = launcher(fd);
+    const first = (await fd.docker(["ps", "-a", "-q", "--no-trunc", "--filter", `label=${LABEL}`])).stdout;
+    assert.equal(first.length, 64 * 1024);
+    assert.ok(!first.endsWith("\n"), "the first listing is cut");
+    fd.calls.length = 0;
+    const r = await l.sweep();
+    // The whole ids of the cut listing are swept, and the listing is taken again in the same sweep for the rest.
+    assert.deepEqual([...r.removed].sort(), [...ids].sort());
+    assert.deepEqual([...objs.keys()], [young]);
+    // No inspection or removal ever names a cut fragment.
+    for (const a of fd.calls) for (const x of a.slice(1)) if (/^[0-9a-f]+$/.test(x)) assert.equal(x.length, 64, `only full ids: ${a.join(" ")}`);
+    assert.equal(fd.calls.filter((a) => a[0] === "ps").length, 2, "listed again once, as the first pass removed something");
+    assert.equal(r.failed, 1);
+    assert.deepEqual(logs.filter((e) => e.event === "sweep-failed"), [{ runId: "-", event: "sweep-failed", reason: "container-list-cut" }]);
+  } finally {
+    fakeDocker.cap = undefined;
+  }
+});
+
+test("AT9: a cut listing whose pass removed nothing is not listed again in that sweep (bounded)", async () => {
+  const objs = new Map();
+  for (let i = 0; i < 1100; i++) objs.set(i.toString(16).padStart(64, "0"), { kind: "container", run: run(1), created: NOW - 1_000 });
+  fakeDocker.cap = 64 * 1024;
+  try {
+    const fd = fakeDocker(objs);
+    const { l } = launcher(fd);
+    const r = await l.sweep();
+    assert.deepEqual(r.removed, []);
+    assert.equal(objs.size, 1100, "young objects are kept");
+    assert.equal(fd.calls.filter((a) => a[0] === "ps").length, 1);
+    assert.equal(r.failed, 1);
+  } finally {
+    fakeDocker.cap = undefined;
+  }
+});
+
+test("AT9: a listing that stays cut while each pass removes something is listed at most 8 times in one sweep", async () => {
+  const objs = new Map();
+  let n = 0;
+  // Every listing shows one fresh aged container and then a cut fragment, as a backlog that never ends would.
+  const fd = fakeDocker(objs, (a) => {
+    if (a[0] !== "ps") return null;
+    const x = (n += 1).toString(16).padStart(64, "0");
+    objs.set(x, { kind: "container", run: run(1), created: NOW - 2 * AGE });
+    return { code: 0, stdout: `${x}\n${"e".repeat(16)}`, timeout: false };
+  });
+  const { l } = launcher(fd);
+  const r = await l.sweep();
+  assert.equal(fd.calls.filter((a) => a[0] === "ps").length, 8);
+  assert.equal(r.removed.length, 8);
+  assert.equal(r.failed, 8);
 });
 
 test("AT9 (design note \"A held run is freed by age, never by a guess\"): a cleanup-failed run is freed only once aged out", async () => {
