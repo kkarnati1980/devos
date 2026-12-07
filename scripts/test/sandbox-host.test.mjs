@@ -112,6 +112,7 @@ test("AT8 (decision 1, Codex PR387-r1/r3): the socket is bound in private and pu
   assert.equal(atBind.umask, 0, "the umask is never changed");
   assert.ok(statSync(sock).isSocket());
   assert.equal(statSync(sock).mode & 0o777, 0o660, "published with its final mode");
+  assert.equal(statSync(sock).gid, statSync(tmp).gid, "the socket has the public directory's group");
   assert.equal(existsSync(path.dirname(atBind.inner)), false, "the private directory is removed");
   assert.deepEqual(readdirSync(tmp), ["sandbox.sock"]);
   const c = connect(sock);
@@ -133,6 +134,22 @@ test("AT8 (decision 1, Codex PR387-r1/r3): the socket is bound in private and pu
   await assert.rejects(listenPrivate(srv3, path.join(tmp, "missing", "sandbox.sock")));
   assert.equal(srv3.listening, false);
   assert.equal(process.umask(), 0, "the umask is untouched throughout");
+  // Codex PR388-r1 (medium): the group comes from the public directory explicitly, not from setgid inheritance (the
+  // private directory's 0700 clears its setgid bit). As root (the launcher's case) the public directory gets a foreign
+  // group with setgid, as the installer sets it; as non-root (CI) only the test's own group is available.
+  if (process.getuid?.() === 0) {
+    const { chownSync } = await import("node:fs");
+    const pub = path.join(tmp, "pub");
+    mkdirSync(pub);
+    chownSync(pub, 0, 4242);
+    chmodSync(pub, 0o2750);
+    const srv4 = createServer();
+    t.after(() => srv4.close());
+    await listenPrivate(srv4, path.join(pub, "sandbox.sock"));
+    const st = statSync(path.join(pub, "sandbox.sock"));
+    assert.deepEqual([st.uid, st.gid, st.mode & 0o777], [0, 4242, 0o660], "root-owned, the directory's group, 0660");
+    assert.deepEqual(readdirSync(pub), ["sandbox.sock"]);
+  }
 });
 
 test("AT8 (decision 5): the key copy is 0400 1000:1000 in a root-owned 0711 directory, written through its descriptor", { timeout: 20_000 }, async () => {

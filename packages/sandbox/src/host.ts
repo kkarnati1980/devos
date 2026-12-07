@@ -2,7 +2,7 @@
 // drivers behind c1-a's injected seams. `dockerCli` is the `DockerRun` that reaches the `docker` binary; `fileKeys` is the
 // `RunKeys` that writes and removes each run's model-key copy. `sandboxd-main.ts` wires both into the `Launcher`.
 import { spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, chownSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Server } from "node:net";
 import type { DockerResult, DockerRun, RunKeys } from "./launcher.js";
@@ -139,7 +139,8 @@ export function fileKeys(source: string, root: string, owner: { uid: number; gid
  * 1): no client can reach the launcher's socket before it is published with its final mode, whatever the umask or a default
  * ACL on the public directory (the guarantee covers the time before publish; see the last sentence for after). The socket is bound inside a fresh directory the launcher creates next to the public path, with mode 0700
  * (`chmod` re-asserts it; with no group or other bits, an inherited ACL mask grants nobody else anything, so only root can
- * traverse it). Its mode is set there, and only then is it renamed onto the public path, which is atomic and replaces a
+ * traverse it). Its group is set to the public directory's group (the `devos-sandbox` group the installer gives it) and its
+ * mode is set there, and only then is it renamed onto the public path, which is atomic and replaces a
  * stale socket. The private directory is removed after the rename, and on any failure (mkdir, listen, chmod, rename),
  * which rejects and closes a listening server. The umask is never touched (it is process-wide). An ACL that the public
  * directory hands to a new file is the directory's configuration, which the installer sets (part c2: no default ACL; its
@@ -147,19 +148,25 @@ export function fileKeys(source: string, root: string, owner: { uid: number; gid
  */
 export function listenPrivate(server: Server, socketPath: string, mode = 0o660): Promise<void> {
   return new Promise((resolve, reject) => {
+    // Codex PR388-r1 (low): the private directory is removed on every failure, a failed chmod of it included.
     let priv: string;
-    try {
-      priv = mkdtempSync(join(dirname(socketPath), ".sandboxd-bind-"));
-      chmodSync(priv, 0o700);
-    } catch (e) { reject(e); return; }
+    try { priv = mkdtempSync(join(dirname(socketPath), ".sandboxd-bind-")); } catch (e) { reject(e); return; }
     const inner = join(priv, "sock");
     const drop = (): void => { try { rmSync(priv, { recursive: true, force: true }); } catch { /* best effort */ } };
+    // Codex PR388-r1 (medium): the socket's group is the public directory's, set explicitly, never inherited (the 0700
+    // chmod clears the private directory's setgid bit). It is read before the bind.
+    let group: number;
+    try {
+      chmodSync(priv, 0o700);
+      group = statSync(dirname(socketPath)).gid;
+    } catch (e) { drop(); reject(e); return; }
     const failed = (e: unknown): void => { drop(); reject(e); };
     server.once("error", failed);
     try {
       server.listen(inner, () => {
         server.off("error", failed);
         try {
+          chownSync(inner, process.getuid?.() ?? 0, group);
           chmodSync(inner, mode);
           renameSync(inner, socketPath);
         } catch (e) { server.close(); failed(e); return; }
