@@ -144,9 +144,37 @@ test("runState: null before enqueue, active while open, stored once the verdict 
 
   const kt = key();
   const rt = await run(p, "cancelled");
-  await store.append(pr, { kind: "tiebreak", round: 0, runId: rt, jobKey: kt });
+  await store.append(pr, { kind: "tiebreak", round: 0, attempt: 1, runId: rt, jobKey: kt });
   assert.equal(await store.runState(kt), "ended");
   await store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed" });
   await store.append(pr, { kind: "ruling", round: 0, rulings: [{ finding: "F1", outcome: "upheld" }] });
   assert.equal(await store.runState(kt), "stored");
+});
+
+test("c2-b-2b-2: a later tie-break attempt has its own entry and decision, and only follows the attempt before it", async () => {
+  const p = await project();
+  const pr = { projectId: p.id, prNumber: 11 };
+  const head = sha();
+  await store.append(pr, { kind: "round", round: 0, head, runId: await run(p, "succeeded"), jobKey: key() });
+  await verdict(p, head, 0, "CHANGES_REQUESTED", 1);
+  // Attempt 2 before attempt 1 is refused.
+  await assert.rejects(store.append(pr, { kind: "tiebreak", round: 0, attempt: 2, runId: await run(p, "queued"), jobKey: key() }), { code: "review-log-conflict" });
+  const k1 = key();
+  await store.append(pr, { kind: "tiebreak", round: 0, attempt: 1, runId: await run(p, "failed"), jobKey: k1 });
+  const k2 = key();
+  const e2 = { kind: "tiebreak", round: 0, attempt: 2, runId: await run(p, "queued"), jobKey: k2 };
+  assert.equal(await store.append(pr, e2), "inserted");
+  assert.equal(await store.append(pr, { ...e2 }), "existing");
+  assert.equal(await store.runState(k1), "ended");
+  assert.equal(await store.runState(k2), "active");
+  assert.equal(await store.prBusy(pr), true);
+  // Attempt 4 does not exist (at most 3); a row the store would never write is refused by the table too.
+  await assert.rejects(store.append(pr, { kind: "tiebreak", round: 0, attempt: 4, runId: await run(p, "queued"), jobKey: key() }), { code: "review-log-invalid" });
+  await assert.rejects(db.$queryRaw`
+    INSERT INTO "review_log" ("project_id", "pr_number", "kind", "round", "finding", "job_key", "run_id", "payload")
+    VALUES (${p.id}::uuid, 11, 'tiebreak', 0, 'attempt-4', ${key()}, ${await run(p, "queued")}::uuid, '{}'::jsonb)`, /review_log_finding_check/);
+  const rows = await db.$queryRaw`SELECT "finding", "payload" FROM "review_log" WHERE "project_id" = ${p.id}::uuid AND "kind" = 'tiebreak' ORDER BY "finding"`;
+  assert.deepEqual(rows, [{ finding: "", payload: { attempt: 1 } }, { finding: "attempt-2", payload: { attempt: 2 } }]);
+  // The history still folds: tie-break run entries are not rounds.
+  assert.equal((await store.history(pr, head, null)).rounds.length, 1);
 });

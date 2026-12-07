@@ -8,8 +8,11 @@ import { parseHistory, type ReviewHistory, type Round, type RoundFinding, type R
 export type LogEntry =
   /** A review run of this PR was enqueued for (head, round) as run `runId` with decision `jobKey`. */
   | { kind: "round"; round: number; head: string; runId: string; jobKey: string }
-  /** A tie-break run was enqueued for ruled round `round` as run `runId` with decision `jobKey`. */
-  | { kind: "tiebreak"; round: number; runId: string; jobKey: string }
+  /**
+   * Tie-break attempt `attempt` (1 = the first; each later one only after KK approved a `review.tiebreak-failed` card)
+   * was enqueued for ruled round `round` as run `runId` with decision `jobKey`.
+   */
+  | { kind: "tiebreak"; round: number; attempt: number; runId: string; jobKey: string }
   /** The Builder's answer to one finding of one round. */
   | { kind: "response"; round: number; finding: string; response: "accepted" | "disputed" }
   /** Opus's rulings on the disputed findings of round `round`. */
@@ -50,7 +53,8 @@ export const isOpen = (s: RunStatus | undefined): boolean => s !== undefined && 
 /** One entry per unique key: a second entry with the same key is a store bug (the table's unique index refuses it). */
 function keyOf(e: LogEntry): string {
   switch (e.kind) {
-    case "round": case "tiebreak": case "ruling": return `${e.kind}#${e.round}`;
+    case "round": case "ruling": return `${e.kind}#${e.round}`;
+    case "tiebreak": return `${e.kind}#${e.round}#${e.attempt}`;
     default: return `${e.kind}#${e.round}#${e.finding}`;
   }
 }

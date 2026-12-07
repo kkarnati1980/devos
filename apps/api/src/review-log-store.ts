@@ -5,7 +5,7 @@
 // (ADR-0011 §9). Entries are never updated: the table rejects UPDATE and TRUNCATE by trigger.
 import type { ReviewHistory } from "@devos/review";
 import { historyFromLog, runStateOf, verdictKey, ReviewLogError, type LogEntry, type RunState, type RunStatus, type StoredVerdict } from "./review-log.js";
-import type { PrRef } from "./review-driver.js";
+import { MAX_TIEBREAK_ATTEMPTS, type PrRef } from "./review-driver.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHA = /^[0-9a-f]{40}$/;
@@ -18,6 +18,9 @@ const PG_INT_MAX = 2_147_483_647;
 /** A PR's log is at most 200 rounds of at most 100 findings with a few entries each; more is refused, never truncated. */
 const MAX_ROWS = 50_000;
 const MAX_RULINGS = 100;
+/** A later tie-break attempt's `finding` column (the first keeps ''), so each attempt has its own entry key. */
+export const attemptColumn = (attempt: number): string => (attempt === 1 ? "" : `attempt-${attempt}`);
+const isAttempt = (a: unknown): a is number => typeof a === "number" && Number.isSafeInteger(a) && a >= 1 && a <= MAX_TIEBREAK_ATTEMPTS;
 const RUN_STATUSES: ReadonlySet<string> = new Set(["queued", "running", "succeeded", "failed", "cancelled", "limit_hit"]);
 
 export interface ReviewLogTxLike {
@@ -45,8 +48,8 @@ export function checkEntry(e: unknown): LogEntry {
       if (typeof x.head !== "string" || !SHA.test(x.head) || typeof x.runId !== "string" || !UUID.test(x.runId) || typeof x.jobKey !== "string" || !HEX64.test(x.jobKey)) return bad();
       return { kind: "round", round: x.round, head: x.head, runId: x.runId, jobKey: x.jobKey };
     case "tiebreak":
-      if (typeof x.runId !== "string" || !UUID.test(x.runId) || typeof x.jobKey !== "string" || !HEX64.test(x.jobKey)) return bad();
-      return { kind: "tiebreak", round: x.round, runId: x.runId, jobKey: x.jobKey };
+      if (!isAttempt(x.attempt) || typeof x.runId !== "string" || !UUID.test(x.runId) || typeof x.jobKey !== "string" || !HEX64.test(x.jobKey)) return bad();
+      return { kind: "tiebreak", round: x.round, attempt: x.attempt, runId: x.runId, jobKey: x.jobKey };
     case "response":
       if (!isFinding(x.finding) || (x.response !== "accepted" && x.response !== "disputed")) return bad();
       return { kind: "response", round: x.round, finding: x.finding, response: x.response };
@@ -76,7 +79,7 @@ export function checkEntry(e: unknown): LogEntry {
 function columns(e: LogEntry): { finding: string; jobKey: string | null; runId: string | null; payload: Record<string, unknown> } {
   switch (e.kind) {
     case "round": return { finding: "", jobKey: e.jobKey, runId: e.runId, payload: { head: e.head } };
-    case "tiebreak": return { finding: "", jobKey: e.jobKey, runId: e.runId, payload: {} };
+    case "tiebreak": return { finding: attemptColumn(e.attempt), jobKey: e.jobKey, runId: e.runId, payload: { attempt: e.attempt } };
     case "ruling": return { finding: "", jobKey: null, runId: null, payload: { rulings: e.rulings } };
     case "response": return { finding: e.finding, jobKey: null, runId: null, payload: { response: e.response } };
     case "ruling_response": return { finding: e.finding, jobKey: null, runId: null, payload: { builder: e.builder } };
@@ -90,7 +93,8 @@ interface Row { kind: string; round: number; finding: string; job_key: string | 
 function entryOf(r: Row): LogEntry {
   const p = (r.payload && typeof r.payload === "object" ? r.payload : {}) as Record<string, unknown>;
   const raw: Record<string, unknown> = { kind: r.kind, round: r.round };
-  if (r.kind === "round" || r.kind === "tiebreak") Object.assign(raw, { head: p.head, runId: r.run_id, jobKey: r.job_key });
+  if (r.kind === "round") Object.assign(raw, { head: p.head, runId: r.run_id, jobKey: r.job_key });
+  else if (r.kind === "tiebreak") Object.assign(raw, { attempt: p.attempt, runId: r.run_id, jobKey: r.job_key });
   else if (r.kind === "ruling") raw.rulings = p.rulings;
   else Object.assign(raw, { finding: r.finding, response: p.response, builder: p.builder, decision: p.decision });
   try {
@@ -142,7 +146,16 @@ export class PrismaReviewLogStore {
           SELECT count(*)::int AS n FROM "review_log"
           WHERE "project_id" = ${pr.projectId}::uuid AND "pr_number" = ${pr.prNumber} AND "kind" = 'round' AND "round" < ${entry.round}`;
         if (Number(n[0]?.n) !== entry.round) throw new ReviewLogError("review-log-conflict");
-      } else if (entry.kind !== "tiebreak") {
+      } else if (entry.kind === "tiebreak") {
+        // c2-b-2b-2: attempt n of a ruled round is enqueued only after attempt n-1 (each later one follows KK's approval).
+        if (entry.attempt > 1) {
+          const prev: { found: number }[] = await tx.$queryRaw`
+            SELECT 1 AS found FROM "review_log"
+            WHERE "project_id" = ${pr.projectId}::uuid AND "pr_number" = ${pr.prNumber} AND "kind" = 'tiebreak' AND "round" = ${entry.round}
+              AND "finding" = ${attemptColumn(entry.attempt - 1)}`;
+          if (prev.length === 0) throw new ReviewLogError("review-log-conflict");
+        }
+      } else {
         const loaded = await load(tx, pr);
         const lastHead = [...loaded.entries].reverse().find((e): e is Extract<LogEntry, { kind: "round" }> => e.kind === "round")?.head ?? "0".repeat(40);
         const known = loaded.entries.some((e) => same(e, entry));

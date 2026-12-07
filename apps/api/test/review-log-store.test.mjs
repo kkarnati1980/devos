@@ -20,7 +20,7 @@ function racingDb(kind) {
       const sql = strings.join("?");
       if (sql.includes("set_config")) return [{}];
       if (sql.includes("WHERE \"job_key\"")) {
-        return [{ project_id: PROJECT, pr_number: 1, kind, round: 0, finding: "", job_key: JOB, run_id: RUN, payload: kind === "round" ? { head: A } : {} }];
+        return [{ project_id: PROJECT, pr_number: 1, kind, round: 0, finding: "", job_key: JOB, run_id: RUN, payload: kind === "round" ? { head: A } : { attempt: 1 } }];
       }
       if (sql.includes("FROM \"run\"")) { const out = [{ id: RUN, status: committed ? "succeeded" : "running" }]; committed = true; return out; }
       if (sql.includes("review_verdict") || sql.includes("'ruling'")) { const out = committed ? [{ found: 1 }] : []; committed = true; return out; }
