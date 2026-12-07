@@ -204,3 +204,13 @@ test("Codex PR392-r1: the largest verdict M3.4 accepts, written with 6-byte esca
   const svc = await fake((_l, sock) => sock.end(`${line}\n`));
   try { assert.equal((await requestReview(svc.path, REQ)).status, "verdict"); } finally { await svc.close(); }
 });
+
+test("Codex PR392-r1 (pre-review): a verdict the store could not keep is bad_verdict before any store call", async () => {
+  const f = CR.findings[0];
+  for (const v of [{ ...CR, summary: "a\u0000b" }, { ...CR, findings: [{ ...f, line: 2_147_483_648 }] }, { ...CR, findings: [{ ...f, evidence: "a\ud800b" }] }]) {
+    let stored = 0;
+    const out = await runReviewJob({ call: async () => ({ status: "verdict", verdict: v }), record: async () => { stored += 1; } }, { projectId: PID, round: 0, request: REQ });
+    assert.deepEqual(out, { status: "error", reason: "bad_verdict", retry: false });
+    assert.equal(stored, 0);
+  }
+});
