@@ -3,7 +3,7 @@
 // raises at most one M2.3 card per (project, PR, finding), so calling it again (a webhook delivered twice, a tick and a
 // webhook together) never pays for a second review and never sends KK a second card.
 import { createHash } from "node:crypto";
-import { nextStep, parseHistory, type NextStep, type ReviewHistory, type Round } from "@devos/review";
+import { nextStep, parseHistory, tieBreakOutcome, type NextStep, type ReviewHistory, type Round } from "@devos/review";
 import { ACTION_MAX, type Card, type CardInput, type ListFilter } from "./approvals.js";
 import type { ReviewCallKind } from "./review-run.js";
 
@@ -15,10 +15,16 @@ export interface ReviewRunRequest {
   projectId: string; prNumber: number; head: string; kind: Exclude<ReviewCallKind, "challenge">; round: number;
   /** tie-break only: the disputed findings of the round it rules on (0-based index into the history's rounds). */
   tieBreak?: { round: number; findings: string[] };
+  /** review after an all-dismissed tie-break only: the findings Opus dismissed, passed to the reviewer as settled. */
+  settled?: string[];
 }
 
 export interface DriverDeps {
-  /** The PR's stored rounds and tie-break in M3.4-a2's history shape (validated again here by `parseHistory`). */
+  /**
+   * The PR's stored rounds and tie-break in M3.4-a2's history shape (validated again here by `parseHistory`). Every run
+   * that started and did not store a verdict must appear as an `error` round on its head: that, with `activeRun`, is what
+   * keeps a dead-lettered review from being enqueued (and paid for) again (decision 8).
+   */
   history(pr: PrRef): Promise<unknown>;
   /** True when a run for this (project, head, kind) is already queued or running. */
   activeRun(key: { projectId: string; head: string; kind: ReviewRunRequest["kind"] }): Promise<boolean>;
@@ -36,10 +42,14 @@ export type AdvanceResult =
 /** The fixed card action for an upheld finding the Builder still disputes (D1: KK decides). */
 export const DISPUTE_CARD_ACTION = "review.dispute";
 
-/** The card's target for one (project, PR, finding): readable, `*`-free, and at most ACTION_MAX characters. */
-export function disputeTarget(pr: PrRef, finding: string): string {
+/**
+ * The card's target for one (project, PR, ruled round, finding): readable, `*`-free, at most ACTION_MAX characters.
+ * A finding id is unique only within its round, so the ruled round's head SHA is part of the key: a later dispute on a
+ * reused id gets its own card, and a repeated `advance` on the same dispute finds the card it raised.
+ */
+export function disputeTarget(pr: PrRef, roundSha: string, finding: string): string {
   const clean = finding.replace(/[*\s]+/g, "_");
-  const base = `project ${pr.projectId} PR ${pr.prNumber} finding `;
+  const base = `project ${pr.projectId} PR ${pr.prNumber} round ${roundSha.slice(0, 12)} finding `;
   const full = base + clean;
   if (full.length <= ACTION_MAX && clean === finding) return full;
   // A long or rewritten id is keyed by its hash, so two different findings never share a card.
@@ -80,6 +90,11 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
   const step = nextStep(h);
   if (step === "review" || step === "tie-break") {
     const req: ReviewRunRequest = { projectId: pr.projectId, prNumber: pr.prNumber, head: h.head, kind: step, round: h.rounds.length + 1 };
+    if (step === "review") {
+      // After an all-dismissed tie-break on this head, the re-review is told what Opus settled (design note above).
+      const settled = tieBreakOutcome(h)?.settled ?? [];
+      if (settled.length > 0) req.settled = settled;
+    }
     if (step === "tie-break") {
       const i = tieBreakRound(h);
       req.tieBreak = { round: i, findings: (h.rounds[i] as Round).findings.filter((f) => f.response === "disputed").map((f) => f.id) };
@@ -91,11 +106,15 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
   }
   if (step === "kk-card") {
     // `nextStep` returns kk-card only for the window's tie-break with an upheld finding the Builder still disputes.
-    const findings = [...new Set((h.tieBreak?.rulings ?? []).filter((r) => r.outcome === "upheld" && r.builder === "disputing").map((r) => r.finding))];
+    const tb = h.tieBreak as NonNullable<ReviewHistory["tieBreak"]>;
+    const ruled = tb ? h.rounds[tb.round] : undefined;
+    if (!tb || !ruled) throw new Error("review-driver-no_ruled_round");
+    const roundSha = ruled.sha;
+    const findings = [...new Set(tb.rulings.filter((r) => r.outcome === "upheld" && r.builder === "disputing").map((r) => r.finding))];
     const raised: string[] = [];
     const existing: string[] = [];
     for (const finding of findings) {
-      const target = disputeTarget(pr, finding);
+      const target = disputeTarget(pr, roundSha, finding);
       const found = await deps.cards.list({ action: DISPUTE_CARD_ACTION, target, limit: 1 });
       const items = Array.isArray(found) ? found : found.items;
       if (items.length > 0) { existing.push(finding); continue; }

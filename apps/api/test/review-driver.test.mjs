@@ -55,7 +55,7 @@ test("AT10: an upheld finding the Builder still disputes raises one decision car
   const cards = [...store.cards.values()];
   assert.equal(cards.length, 1);
   assert.equal(cards[0].action, DISPUTE_CARD_ACTION);
-  assert.equal(cards[0].target, disputeTarget(PR, "F2"));
+  assert.equal(cards[0].target, disputeTarget(PR, B, "F2"));
   assert.equal(cards[0].gate, "decision");
   assert.equal(cards[0].projectId, PR.projectId);
   assert.equal(cards[0].status, "pending");
@@ -97,12 +97,47 @@ test("a malformed history or PR is refused before anything is enqueued or raised
 test("card targets are *-free, at most 200 characters, and distinct for distinct findings; job keys differ by round", () => {
   const long = "x".repeat(300);
   for (const f of ["F1", "a*b", "a b", long, `${long}y`]) {
-    const t = disputeTarget(PR, f);
+    const t = disputeTarget(PR, A, f);
     assert.ok(t.length <= 200 && !t.includes("*"), t);
   }
-  assert.notEqual(disputeTarget(PR, "a*b"), disputeTarget(PR, "a_b"));
-  assert.notEqual(disputeTarget(PR, long), disputeTarget(PR, `${long}y`));
+  assert.notEqual(disputeTarget(PR, A, "a*b"), disputeTarget(PR, A, "a_b"));
+  assert.notEqual(disputeTarget(PR, A, "F2"), disputeTarget(PR, B, "F2"));
+  assert.notEqual(disputeTarget(PR, A, long), disputeTarget(PR, A, `${long}y`));
   const r = { projectId: "11111111-1111-4111-8111-111111111111", prNumber: 7, head: A, kind: "review", round: 1 };
   assert.notEqual(jobKeyOf(r), jobKeyOf({ ...r, round: 2 }));
   assert.ok(!jobKeyOf(r).includes(":"));
+});
+
+test("a later dispute on a reused finding id (a new window, another ruled round) gets its own card", async () => {
+  const D = "d".repeat(40);
+  const first = {
+    head: B, ci: null,
+    rounds: [cr(A, { id: "F1", response: "disputed" }), cr(B, { id: "F2", response: "disputed" })],
+    tieBreak: { round: 1, rulings: [{ finding: "F2", outcome: "upheld", builder: "disputing" }] },
+  };
+  const x = harness(first);
+  assert.deepEqual(await advance(x.deps, PR), { step: "kk-card", raised: ["F2"], existing: [] });
+  // KK decided, the fix passed, then two more disputed rounds and a new tie-break upholding another "F2".
+  const later = {
+    head: D, ci: null,
+    rounds: [...first.rounds, { sha: C, verdict: "PASS", findings: [] }, cr("e".repeat(40), { id: "F1", response: "disputed" }), cr(D, { id: "F2", response: "disputed" })],
+    tieBreak: { round: 4, rulings: [{ finding: "F2", outcome: "upheld", builder: "disputing" }] },
+  };
+  x.deps.history = async () => structuredClone(later);
+  assert.deepEqual(await advance(x.deps, PR), { step: "kk-card", raised: ["F2"], existing: [] });
+  assert.equal(x.store.cards.size, 2);
+  assert.deepEqual(await advance(x.deps, PR), { step: "kk-card", raised: [], existing: ["F2"] });
+});
+
+test("a re-review after an all-dismissed tie-break carries the settled findings", async () => {
+  const h = {
+    head: B, ci: null,
+    rounds: [cr(A, { id: "F1", response: "disputed" }), cr(B, { id: "F2", response: "disputed" }, { id: "F3", response: "disputed" })],
+    tieBreak: { round: 1, rulings: [{ finding: "F2", outcome: "dismissed" }, { finding: "F3", outcome: "dismissed" }] },
+  };
+  const x = harness(h);
+  const out = await advance(x.deps, PR);
+  assert.equal(out.step, "review");
+  assert.deepEqual(x.queued[0].req.settled, ["F2", "F3"]);
+  assert.equal(x.queued[0].req.round, 3);
 });
