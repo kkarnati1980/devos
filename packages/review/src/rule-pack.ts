@@ -33,35 +33,43 @@ const PACKS = new WeakMap<object, Off>();
 const bad = (m: string): never => { throw new ReviewError("bad_input", m); };
 
 /**
- * Design note "Plain data only" (Codex PR402-r1: a record with a prototype carrying `lite` passed the own-property shape
- * check). Every object read from the catalogue or the selection must be plain parsed data: not a Proxy, and with the
- * prototype a parser gives it (Object.prototype or null for a record, Array.prototype for a list). So no inherited
- * property can stand in for, or hide from, a shape check.
+ * Design note "Plain data only" (Codex PR402-r1/r2: a record with a prototype carrying `lite`, then an array posing as a
+ * record, passed the own-property shape checks). Every object read from the catalogue or the selection must be plain
+ * parsed data of the one kind its position needs, never a Proxy: a record is a non-array object whose prototype is
+ * Object.prototype or null; a list is an array whose prototype is Array.prototype. A list is never accepted where a
+ * record is needed, nor the other way round, and no inherited property can stand in for, or hide from, a shape check.
  */
-function plain(o: unknown): o is object {
-  if (typeof o !== "object" || o === null || types.isProxy(o)) return false;
+function isRecord(o: unknown): o is object {
+  if (typeof o !== "object" || o === null || types.isProxy(o) || Array.isArray(o) || types.isArgumentsObject(o)) return false;
   const proto = Object.getPrototypeOf(o);
-  return Array.isArray(o) ? proto === Array.prototype : proto === Object.prototype || proto === null;
+  return proto === Object.prototype || proto === null;
 }
-/** Reads one own data property; an accessor or a Proxy is refused, never called (M3.3 "one read per input value"). */
-function own(o: unknown, k: string): unknown {
-  if (!plain(o)) return bad("the catalogue is not plain data");
+function isList(o: unknown): o is unknown[] {
+  return Array.isArray(o) && !types.isProxy(o) && Object.getPrototypeOf(o) === Array.prototype;
+}
+/** Reads one own data property; an accessor is refused, never called (M3.3 "one read per input value"). */
+function slot(o: object, k: string): unknown {
   const d = Object.getOwnPropertyDescriptor(o, k);
   if (d === undefined) return undefined;
   if (!("value" in d)) return bad("the catalogue has an accessor property");
   return d.value as unknown;
 }
-/** True when `o` has its own property `k`, whatever its value (Codex PR398-r3: `checks: undefined` is still a property). */
+/** Reads one own data property of a record. */
+function own(o: unknown, k: string): unknown {
+  if (!isRecord(o)) return bad("the catalogue holds something that is not a plain record");
+  return slot(o, k);
+}
+/** True when record `o` has its own property `k`, whatever its value (Codex PR398-r3: `checks: undefined` is still a property). */
 function has(o: unknown, k: string): boolean {
-  if (!plain(o)) return bad("the catalogue is not plain data");
+  if (!isRecord(o)) return bad("the catalogue holds something that is not a plain record");
   return Object.prototype.hasOwnProperty.call(o, k);
 }
 function list(v: unknown, max: number, what: string): unknown[] {
-  if (!Array.isArray(v) || !plain(v)) return bad(`${what} is not a list`);
-  const len = own(v, "length");
+  if (!isList(v)) return bad(`${what} is not a plain list`);
+  const len = slot(v, "length");
   if (typeof len !== "number" || len < 1 || len > max) return bad(`${what} is empty or too long`);
   const out: unknown[] = [];
-  for (let i = 0; i < len; i++) out.push(own(v, String(i)));
+  for (let i = 0; i < len; i++) out.push(slot(v, String(i)));
   return out;
 }
 /**
@@ -116,13 +124,14 @@ function readModule(m: unknown, seen: Set<string>): Module {
 
 /** Reads the selection (M2.2/S5 `selection.md`, parsed by the caller): distinct selectable ids, each at lite or full. */
 function readSelection(v: unknown): SelectionItem[] {
-  if (!Array.isArray(v) || !plain(v)) return bad("the selection is not a list");
-  const len = own(v, "length");
+  if (!isList(v)) return bad("the selection is not a plain list");
+  const len = slot(v, "length");
   if (typeof len !== "number" || len > 21) return bad("the selection is too long");
   const seen = new Set<string>();
   const out: SelectionItem[] = [];
   for (let i = 0; i < len; i++) {
-    const item = own(v, String(i));
+    const item = slot(v, String(i));
+    if (!isRecord(item)) return bad("a selection item is not a plain record");
     const module = short(own(item, "module"));
     const level = short(own(item, "level"));
     if (module === undefined || !SELECTABLE_RE.test(module)) return bad("the selection holds an id that is not a selectable module");

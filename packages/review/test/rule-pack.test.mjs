@@ -110,6 +110,20 @@ test("AT5: a catalogue or selection outside the shape is refused, never half-rea
   assert.equal(code(() => buildRulePack(inherit, ok)), "bad_input", "a floor record with an inherited lite");
   const inheritSel = [Object.setPrototypeOf({ module: "SM-02", level: "lite" }, { extra: 1 })];
   assert.equal(code(() => buildRulePack(CATALOGUE, inheritSel)), "bad_input", "a selection item with another prototype");
+  // Codex PR402-r2: a list is never a record, in the selection or the catalogue.
+  const arrItem = Object.assign([], { module: "SM-02", level: "lite" });
+  assert.equal(code(() => buildRulePack(CATALOGUE, [arrItem])), "bad_input", "a selection item that is an array");
+  const arrMod = clone();
+  const i3 = arrMod.modules.findIndex((m) => m.id === "SM-03");
+  arrMod.modules[i3] = Object.assign([], arrMod.modules[i3]);
+  assert.equal(code(() => buildRulePack(arrMod, ok)), "bad_input", "a catalogue module that is an array");
+  const arrCheck = clone();
+  arrCheck.modules[0].checks[0] = Object.assign([], arrCheck.modules[0].checks[0]);
+  assert.equal(code(() => buildRulePack(arrCheck, ok)), "bad_input", "a check that is an array");
+  assert.equal(code(() => buildRulePack(Object.assign([], clone()), ok)), "bad_input", "a catalogue that is an array");
+  const args = (function () { return arguments; })("x");
+  Object.assign(args, { module: "SM-02", level: "lite" });
+  assert.equal(code(() => buildRulePack(CATALOGUE, [args])), "bad_input", "an Arguments object as a selection item");
   class List extends Array {}
   const sub = clone();
   sub.modules = List.from(sub.modules);
