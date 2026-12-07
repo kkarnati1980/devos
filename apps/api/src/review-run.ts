@@ -170,7 +170,10 @@ function readState(ev: RunEvent | null): State | null {
   const p = ev.payload;
   if (ev.type === "error") return { outcome: { type: "error", payload: p }, next: "telemetry", seq: ev.seq };
   if (ev.type !== "status") return null;
-  if (p.status === STORED || p.status === ANSWERED) return { outcome: { type: "status", payload: p }, next: "telemetry", seq: ev.seq };
+  // An answer is stored before anything else is settled for it (its bill follows, carried by the event that records how the
+  // store went); a stored verdict's bill follows its `review-stored` event.
+  if (p.status === ANSWERED) return { outcome: { type: "status", payload: p }, next: "verdict", seq: ev.seq };
+  if (p.status === STORED) return { outcome: { type: "status", payload: p }, next: "telemetry", seq: ev.seq };
   const o = p.outcome;
   if (PROGRESS.has(p.status) && STEPS.has(p.next) && isRecord(o) && (o.type === "status" || o.type === "error") && isRecord(o.payload)) {
     return { outcome: { type: o.type, payload: o.payload }, next: p.next as Step, seq: ev.seq };
@@ -276,6 +279,27 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
     next = after;
     return true;
   };
+  // v4-2 (decision of 8 Dec 2026): an answer's verdict is stored first, right after `review-answered`, so a stored verdict
+  // stays stored whatever later write fails. Its outcome event then carries the real bill: `review-stored` (accepted) or
+  // `review-verdict-refused` with the `review-store_failed` error (refused); telemetry → cost → (error row) → end follow.
+  if (next === "verdict" && outcome.type === "status" && outcome.payload.status === ANSWERED) {
+    const unstored = unstoredOf(outcome) as Unstored;
+    const stored = await storeVerdict(deps, unstored);
+    if (stored === null) { errs.n += 1; return null; }
+    const b = { usage: bill.usage, usd: bill.usd, tag: bill.tag };
+    if (stored) {
+      errs.stored = true;
+      const so: Outcome = { type: "status", payload: { status: STORED, headSha: unstored.headSha, round: unstored.round, verdict: unstored.verdict.verdict, bill: b } };
+      try { await store.appendEvent({ runId, seq: seq + 1, ts: Date.now(), type: "status", payload: so.payload }); } catch { errs.n += 1; return null; }
+      outcome = so;
+    } else {
+      const eo: Outcome = { type: "error", payload: { reason: "review-store_failed", errorType: "provider_error", headSha: unstored.headSha, round: unstored.round, unstored, bill: b } };
+      try { await store.appendEvent({ runId, seq: seq + 1, ts: Date.now(), type: "status", payload: { status: VERDICT_REFUSED, next: "telemetry", outcome: eo } }); } catch { errs.n += 1; return null; }
+      outcome = eo;
+    }
+    seq += 1;
+    next = "telemetry";
+  }
   if (next === "telemetry") {
     const u = bill.usage;
     if (!u) next = "cost";
@@ -285,7 +309,7 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
     }), "cost", TELEMETRY_DONE))) return null;
   }
   if (next === "cost") {
-    const after: Step = outcome.type === "error" || unstoredOf(outcome) ? "verdict" : "end";
+    const after: Step = outcome.type === "error" ? "verdict" : "end";
     const u = bill.usage;
     if (bill.usd <= 0) next = after;
     else if (!(await step(async () => {
@@ -300,7 +324,8 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
     }, after, COST_DONE))) return null;
   }
   if (next === "verdict") {
-    const unstored = unstoredOf(outcome);
+    // A `store_failed` error's paid verdict is retried after its bill and before its error row (Codex PR403-r1).
+    const unstored = outcome.type === "error" ? unstoredOf(outcome) : undefined;
     next = "error-row";
     if (unstored) {
       // A refused store is the outcome (the error stands), not a failed run-store write: it is not counted. A store whose
@@ -316,12 +341,6 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
         seq += 1;
         outcome = so;
         next = "end";
-      } else if (outcome.type !== "error") {
-        // A refused answer becomes the `review-store_failed` error carrying the paid verdict, recorded before its error row.
-        const eo: Outcome = { type: "error", payload: { reason: "review-store_failed", errorType: "provider_error", headSha: unstored.headSha, round: unstored.round, unstored, bill: { usage: null, usd: 0, tag: bill.tag } } };
-        try { await store.appendEvent({ runId, seq: seq + 1, ts: Date.now(), type: "status", payload: { status: VERDICT_REFUSED, next: "error-row", outcome: eo } }); } catch { errs.n += 1; return null; }
-        seq += 1;
-        outcome = eo;
       }
     }
   }
@@ -461,7 +480,7 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // If it cannot be written, nothing else is: the marker stays newest, and the next delivery records `review-interrupted`
   // for the marker's head (a stored verdict is then still stored; its run reads as interrupted, carried to c2-b).
   try { await store.appendEvent({ runId, seq: 2, ts: Date.now(), type: outcome.type, payload: outcome.payload }); } catch { errs.n += 1; return incomplete(); }
-  const done = await settle(deps, runId, row.projectId, { outcome, next: "telemetry", seq: 2 }, errs);
+  const done = await settle(deps, runId, row.projectId, { outcome, next: unstored ? "verdict" : "telemetry", seq: 2 }, errs);
   if (done === null) return incomplete();
   // A row another actor ended during the call keeps its end (its bill, and a paid verdict, were still settled). A paid
   // verdict whose store was refused again is the final failure carrying it, so the queue dead-letters it, never lost.

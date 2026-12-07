@@ -126,9 +126,14 @@ test("AT9: a store failure keeps the paid verdict in the run's error event and t
   assert.equal(store.telemetry.length, 1);
   assert.equal(store.telemetry[0].tag, "review");
   assert.equal(store.costs.length, 1);
-  const ev = store.events.filter((e) => e.runId === "run-1" && e.type === "error");
+  // v4-2 (design note "The paid answer is logged before anything acts on it", (a)): the answer is logged first, and the
+  // refused store is recorded as `review-verdict-refused`, whose outcome is the `review-store_failed` error carrying it.
+  assert.equal(store.events[1].payload.status, "review-answered");
+  assert.deepEqual(store.events[1].payload.unstored, { projectId: PID, headSha: HEAD, round: 0, verdict: PASS });
+  const ev = store.events.filter((e) => e.runId === "run-1" && e.payload.status === "review-verdict-refused");
   assert.equal(ev.length, 1);
-  assert.deepEqual(ev[0].payload.unstored, { projectId: PID, headSha: HEAD, round: 0, verdict: PASS });
+  assert.equal(ev[0].payload.outcome.type, "error");
+  assert.deepEqual(ev[0].payload.outcome.payload.unstored, { projectId: PID, headSha: HEAD, round: 0, verdict: PASS });
   assert.equal(store.errors[0].retryable, false);
 });
 
@@ -212,7 +217,9 @@ test("a stored verdict whose finishRun failed is finished succeeded on the next 
   // Design note "The event log is the lock and the ledger": the run stays open and the result says so.
   assert.deepEqual(first, { status: "incomplete", outcome: "succeeded", reason: "review-stored", storeErrors: 1, usage: U });
   assert.equal(store.events.at(-1).payload.status, "review-cost-done");
-  assert.equal(store.events[1].payload.status, "review-stored");
+  // v4-2: the answer is logged at seq 2, then stored (seq 3) before its bill.
+  assert.equal(store.events[1].payload.status, "review-answered");
+  assert.equal(store.events[2].payload.status, "review-stored");
   store.finishOpenRun = finish;
   const again = await runReview(deps(store, call), job());
   // Design note "Only an open run is ended", (3): the delivery that writes the end reports the outcome it recorded.
@@ -314,9 +321,9 @@ test("the marker names the head and round; a redelivered timeout whose end faile
   assert.equal(calls, 0);
   assert.deepEqual(again, { status: "failed", reason: "review-timeout", errorType: "timeout", retryable: false, storeErrors: 0 });
   assert.equal(store.finished.get("run-1").error, "review-timeout");
-  // Once ended, a third delivery writes nothing and reports the end it found.
+  // Once ended, a third delivery writes nothing and replays the logged outcome (v4-2, note (b): a lost reply is replayed).
   const n = store.events.length;
-  assert.deepEqual(await runReview(deps(store, async () => { calls++; return { status: "error", reason: "closed" }; }), job({ round: 3 })), { status: "already_finished", runStatus: "failed" });
+  assert.deepEqual(await runReview(deps(store, async () => { calls++; return { status: "error", reason: "closed" }; }), job({ round: 3 })), { status: "failed", reason: "review-timeout", errorType: "timeout", retryable: false, storeErrors: 0 });
   assert.equal(store.events.length, n);
   assert.equal(store.errors.length, 1);
   assert.equal(store.events.filter((e) => e.type === "error").length, 1);
@@ -398,7 +405,12 @@ test("Codex PR403-r1 (2, 3): a cancelled or limit-hit run whose marker is newest
 });
 
 
-test("a repeat delivery of a run that already ended leaves it exactly as it ended", async () => {
+test("a repeat delivery of a run that already ended leaves it exactly as it ended and replays its logged outcome", async () => {
+  // v4-2, note (b): the repeat writes nothing and answers as the first delivery did (a lost reply is replayed exactly).
+  const replay = {
+    succeeded: { status: "succeeded", verdict: "PASS", storeErrors: 0 },
+    failed: { status: "failed", reason: "review-closed", errorType: "provider_error", retryable: false, storeErrors: 0 },
+  };
   for (const [res, runStatus] of [[{ status: "verdict", usage: U, verdict: PASS }, "succeeded"], [{ status: "error", reason: "closed" }, "failed"]]) {
     const store = seeded();
     let calls = 0;
@@ -406,7 +418,7 @@ test("a repeat delivery of a run that already ended leaves it exactly as it ende
     const errors = store.errors.length;
     const events = store.events.length;
     const again = await runReview(deps(store, async () => { calls++; return res; }), job());
-    assert.deepEqual(again, { status: "already_finished", runStatus });
+    assert.deepEqual(again, replay[runStatus]);
     assert.equal(calls, 1);
     assert.equal(store.runs.get("run-1").status, runStatus);
     assert.equal(store.errors.length, errors);
@@ -628,15 +640,16 @@ test("Codex PR399-r2 (design note \"The event log is the lock and the ledger\"):
   assert.equal(lost.costs.length, 1);
   assert.equal(lost.errors.length, 1);
   assert.equal(lost.events.filter((e) => e.type === "error").length, 1);
-  // A later delivery finds the run ended and writes nothing more.
+  // A later delivery finds the run ended, writes nothing more and replays the logged outcome (v4-2, note (b)).
   const events = lost.events.length;
-  assert.deepEqual(await runReview(deps(lost, call), job()), { status: "already_finished", runStatus: "failed" });
+  assert.deepEqual(await runReview(deps(lost, call), job()), { status: "failed", reason: "review-interrupted", errorType: "provider_error", retryable: false, storeErrors: 0 });
   assert.equal(lost.events.length, events);
   assert.equal(lost.costs.length, 1);
   // A cost row that committed but whose progress event failed is never charged twice on redelivery.
   const half = seeded();
   const append = half.appendEvent.bind(half);
-  half.appendEvent = async (e) => { if (e.payload.status === "review-cost-done" && e.seq === 4) throw new Error("db down"); return append(e); };
+  // v4-2: the verdict is stored (seq 3) before its bill, so the cost's progress event is seq 5 (telemetry-done is 4).
+  half.appendEvent = async (e) => { if (e.payload.status === "review-cost-done" && e.seq === 5) throw new Error("db down"); return append(e); };
   const first = await runReview(deps(half, call), job());
   assert.equal(first.status, "incomplete");
   assert.equal(half.costs.length, 1);
@@ -1026,4 +1039,65 @@ test("Codex PR403-r2 (1): KK's dead-letter retry resolves review-verdict-exists 
     }
     assert.equal(store.runs.get("run-1").status, "failed");
   }
+});
+
+test("Codex PR403-r3 (1): a stored verdict whose review-stored append failed is finished succeeded with its real usage, never the estimate", async () => {
+  const store = seeded();
+  let calls = 0;
+  const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
+  const held = new Map();
+  const record = async (r) => {
+    const k = `${r.projectId}/${r.headSha}/${r.round}`;
+    if (held.has(k)) throw Object.assign(new Error("exists"), { code: "review-verdict-exists" });
+    held.set(k, r.verdict);
+  };
+  const d = { ...deps(store, call, record), verdictAt: async (p, h, n) => held.get(`${p}/${h}/${n}`) ?? null };
+  const append = store.appendEvent.bind(store);
+  store.appendEvent = async (e) => { if (e.payload.status === "review-stored") throw new Error("db down"); return append(e); };
+  const first = await runReview(d, job());
+  assert.deepEqual(first, { status: "incomplete", outcome: "succeeded", reason: "review-stored", storeErrors: 1, usage: U });
+  assert.equal(held.size, 1);
+  assert.equal(store.events.at(-1).payload.status, "review-answered");
+  assert.equal(store.costs.length, 0);
+  store.appendEvent = append;
+  const again = await runReview(d, job());
+  assert.deepEqual(again, { status: "succeeded", verdict: "PASS", storeErrors: 0 });
+  assert.equal(calls, 1);
+  assert.equal(held.size, 1);
+  assert.equal(store.telemetry.length, 1);
+  assert.equal(store.telemetry[0].inputTokens, U.inputTokens);
+  assert.equal(store.costs.length, 1);
+  // Priced from the real usage (1M input at 1.25 + 0.1M output at 10 = 2.25 USD), not the 0.12 estimate.
+  assert.equal(store.costs[0].usd, 2.25);
+  assert.equal(store.errors.length, 0);
+  assert.equal(store.finished.get("run-1").status, "succeeded");
+});
+
+test("Codex PR403-r3 (2): a lost reply of a recorded timeout is replayed as that timeout, so the queue dead-letters it", async () => {
+  const store = seeded();
+  let calls = 0;
+  const call = async () => { calls++; return { status: "error", reason: "timeout" }; };
+  const first = await runReview(deps(store, call), job());
+  assert.deepEqual(first, { status: "failed", reason: "review-timeout", errorType: "timeout", retryable: false, storeErrors: 0 });
+  const events = store.events.length;
+  const errors = store.errors.length;
+  const costs = store.costs.length;
+  // The reply above was lost before the queue saw it: the redelivery answers the same, writes and charges nothing.
+  assert.deepEqual(await runReview(deps(store, call), job()), first);
+  assert.equal(calls, 1);
+  assert.equal(store.events.length, events);
+  assert.equal(store.errors.length, errors);
+  assert.equal(store.costs.length, costs);
+});
+
+test("Codex PR403-r3 (3): two concurrent first deliveries against MemoryRunStore call the service once", async () => {
+  const store = seeded();
+  let calls = 0;
+  const call = async () => { calls++; await new Promise((r) => setTimeout(r, 5)); return { status: "verdict", usage: U, verdict: PASS }; };
+  const both = await Promise.all([runReview(deps(store, call), job()), runReview(deps(store, call), job())]);
+  assert.equal(calls, 1);
+  assert.ok(both.some((r) => r.status === "succeeded"));
+  assert.ok(both.some((r) => r.status === "failed" && r.reason === "review-marker_failed"));
+  assert.equal(store.costs.length, 1);
+  assert.equal(store.events.filter((e) => e.seq === 1).length, 1);
 });
