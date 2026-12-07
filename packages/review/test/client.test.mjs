@@ -482,3 +482,29 @@ test("Codex PR397-r2: an answer with more members or entries than its schema is 
   const svc2 = await fake(reply({ ok: true, verdict: wide, usage: USAGE }));
   try { assert.deepEqual(await requestReview(svc2.path, REQ, { timeoutMs: 5000 }), { status: "verdict", verdict: wide, usage: USAGE }); } finally { await svc2.close(); }
 });
+
+test("M3.4-c2-a (design note \"A review is a run\"): a verdict whose spend cannot be tagged is never accepted; a paid bad verdict keeps its usage", async () => {
+  for (const ans of [{ ok: true, verdict: PASS }, { ok: true, verdict: PASS, usage: { ...USAGE, inputTokens: -1 } },
+    { ok: true, verdict: PASS, usage: { ...USAGE, inputTokens: 1.5 } }, { ok: true, verdict: PASS, usage: { ...USAGE, model: "" } },
+    { ok: true, verdict: PASS, usage: { ...USAGE, extra: 1 } }, { ok: true, verdict: PASS, usage: { model: "m", inputTokens: 1 } },
+    { ok: true, verdict: PASS, usage: { ...USAGE, model: "m".repeat(101) } }]) {
+    const svc = await fake(reply(ans));
+    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 2000 }), { status: "error", reason: "bad_reply" }, JSON.stringify(ans.usage)); } finally { await svc.close(); }
+  }
+  // Job side: no usage, bad usage, a usage Proxy, an accessor, or usage on a non-bad_verdict error is bad_reply, nothing stored.
+  const rows = [];
+  const record = async (r) => { rows.push(r); };
+  for (const res of [{ status: "verdict", verdict: PASS }, { status: "verdict", verdict: PASS, usage: { ...USAGE, outputTokens: -1 } },
+    { status: "verdict", verdict: PASS, usage: new Proxy({ ...USAGE }, {}) }, { status: "verdict", verdict: PASS, usage: { ...USAGE, outputTokens: -0 } },
+    { status: "verdict", verdict: PASS, usage: Object.defineProperty({ ...USAGE }, "model", { get: () => "m", enumerable: true }) },
+    { status: "error", reason: "timeout", usage: USAGE }, { status: "error", reason: "bad_verdict", usage: { ...USAGE, model: "" } }]) {
+    assert.deepEqual(await runReviewJob({ slugOf: SLUG_OF, call: async () => res, record }, { projectId: PID, round: 1, request: COMMIT }), { status: "error", reason: "bad_reply", retry: false });
+  }
+  assert.equal(rows.length, 0);
+  assert.deepEqual(await runReviewJob({ slugOf: SLUG_OF, call: async () => ({ status: "error", reason: "bad_verdict", usage: USAGE }), record }, { projectId: PID, round: 1, request: COMMIT }),
+    { status: "error", reason: "bad_verdict", retry: false, usage: USAGE });
+  // The usage returned is the job's own frozen copy.
+  const out = await runReviewJob({ slugOf: SLUG_OF, call: async () => ({ status: "verdict", verdict: PASS, usage: { ...USAGE } }), record }, { projectId: PID, round: 1, request: COMMIT });
+  assert.deepEqual(out, { status: "stored", verdict: "PASS", usage: USAGE });
+  assert.ok(Object.isFrozen(out.usage));
+});
