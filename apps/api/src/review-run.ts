@@ -500,8 +500,8 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   if (done === null) return incomplete();
   // A row another actor ended during the call keeps its end (its bill, and a paid verdict, were still settled). A paid
   // verdict whose store was refused again is the final failure carrying it, so the queue dead-letters it, never lost.
-  // Codex PR408-r2 (2): an unstored verdict on a row another actor ended is answered by the same rule (a cancelled or
-  // limit-stopped row is `already_finished`; its paid verdict stays in the run's error event).
+  // Codex PR408-r2 (2): a row another actor ended is answered by `answerOf`, the rule every delivery uses; an error that
+  // still carries its paid verdict is the final failure carrying it on any ended row (dead-lettered for KK's retry).
   if (!done.ended) return endedElsewhere(store, runId, done.outcome, errs.n, extra);
   const v = done.outcome.type === "status" ? verdictOf(done.outcome) : null;
   if (v) return { status: "succeeded", verdict: v, storeErrors: errs.n };
@@ -678,7 +678,7 @@ async function storeUnstored(deps: ReviewRunDeps, runId: string, seq: number, un
   if (ok === null) return { status: "incomplete", outcome: "failed", reason: "review-store_failed", storeErrors: 1, unstored };
   // A refusal is the outcome (the error stands), not a failed run-store write: it is not counted, so the replay of a
   // refused verdict reports what the first delivery reported.
-  // Answered by the same rule as every delivery: `failed` on a `failed` row, `already_finished` on a cancelled one.
+  // Answered by the same rule as every delivery: the final `review-store_failed` failure carrying the verdict, on any ended row.
   if (!ok) return answerOf({ type: "error", payload: { reason: "review-store_failed", errorType: "provider_error", unstored } }, endedAs, 0, { ...(usage ? { usage } : {}), unstored });
   // The bill was paid by the error: the stored event bills nothing. It is the ledger's copy only (the verdict store holds
   // the verdict, and a later retry is refused `review-verdict-exists`, storing nothing twice), so its failure changes
