@@ -60,9 +60,16 @@ export function badWireShape(text: string): boolean {
  * than it opens. Only then is the text parsed, and `badWireShape` checks it before the value is
  * returned. Any failure throws.
  */
-export function readJsonText(text: string, maxDepth: number, maxContainers: number): unknown {
+export interface JsonBounds { depth: number; containers: number; separators: number; length: number }
+export function readJsonText(text: string, b: JsonBounds): unknown {
+  // Codex PR397-r2 (medium): every size the schema bounds is checked before parsing: the length, the nesting, the
+  // objects and arrays, and every member or entry (each one after the first in its object or array is a comma).
+  if (text.length > b.length) throw new SyntaxError("JSON text is longer than its schema allows");
+  const maxDepth = b.depth;
+  const maxContainers = b.containers;
   let depth = 0;
   let containers = 0;
+  let separators = 0;
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i);
     if (c === 0x22) {
@@ -72,6 +79,8 @@ export function readJsonText(text: string, maxDepth: number, maxContainers: numb
     } else if (c === 0x7b || c === 0x5b) {
       if (++depth > maxDepth) throw new SyntaxError("JSON nested too deep");
       if (++containers > maxContainers) throw new SyntaxError("JSON holds more objects and arrays than its schema");
+    } else if (c === 0x2c) {
+      if (++separators > b.separators) throw new SyntaxError("JSON holds more members or entries than its schema");
     } else if (c === 0x7d || c === 0x5d) {
       if (--depth < 0) throw new SyntaxError("JSON closes more than it opens");
     }

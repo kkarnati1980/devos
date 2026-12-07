@@ -24,6 +24,12 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
  */
 export const MAX_REPLY_BYTES = 4 * 1_048_576;
 /**
+ * The answer's schema sizes (design note "JSON text is bounded before it is parsed"): answer, verdict, findings and a
+ * finding are 4 levels; 103 objects and arrays; at most 503 commas (1 in the answer, 3 in the verdict, 99 between 100
+ * findings and 4 in each finding).
+ */
+const ANSWER_BOUNDS = { depth: 4, containers: 103, separators: 503, length: MAX_REPLY_BYTES } as const;
+/**
  * A project slug that can exist (Codex PR392-r2 pre-review, medium: the client's own rule disagreed with its neighbours):
  * the database's `project_slug_format` (`^[a-z0-9-]{2,40}$`, also the provision routes and M3.4-b's store) narrowed by
  * M2.4's first-character rule (`^[a-z0-9]`), so every slug a project row can hold and M2.4 can provision is accepted, and
@@ -98,8 +104,8 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     const chunks: Buffer[] = [];
     let size = 0;
     let connected = false;
-    const sock = createConnection({ path: socketPath });
     const started = performance.now();
+    const sock = createConnection({ path: socketPath });
     // Design note "The deadline is checked when the answer is judged" (Codex PR397-r1): a timer cannot fire while the end
     // handler decodes and checks a reply, so every outcome is judged against the clock too. Any result settled at or
     // after the deadline, a verdict included, is `timeout`.
@@ -112,7 +118,13 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     };
     // The timer covers the whole call, connect included, so a service that accepts and then stalls still ends.
     const timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), timeoutMs);
-    sock.on("connect", () => { connected = true; sock.write(`${JSON.stringify(req)}\n`); });
+    // Codex PR397-r2 (medium): the deadline is also checked before the request is sent, so a connect delivered after the
+    // deadline (the event loop held both callbacks) never starts a paid review.
+    sock.on("connect", () => {
+      connected = true;
+      if (performance.now() - started >= timeoutMs) return finish({ status: "error", reason: "timeout" });
+      sock.write(`${JSON.stringify(req)}\n`);
+    });
     sock.on("error", (e: NodeJS.ErrnoException) => {
       const refused = e.code === "ECONNREFUSED" || e.code === "ENOENT" || e.code === "EACCES";
       finish({ status: "error", reason: refused && !connected ? "refused" : "closed" });
@@ -143,7 +155,7 @@ function readAnswer(line: Buffer, head: string): ReviewCallResult {
   try {
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(line);
     // The answer schema is at most 4 levels deep: answer, verdict, findings, finding.
-    v = readJsonText(text, 4, 103);
+    v = readJsonText(text, ANSWER_BOUNDS);
   } catch { return { status: "error", reason: "bad_reply" }; }
   if (typeof v !== "object" || v === null || Array.isArray(v)) return { status: "error", reason: "bad_reply" };
   const a = v as Record<string, unknown>;

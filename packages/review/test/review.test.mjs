@@ -372,6 +372,8 @@ test("AT1, Codex PR397-r1: verdict text nested deeper than the schema is bad_ver
       `{"verdict":"PASS","sha":"${H}","summary":${"[".repeat(1000)}${"]".repeat(1000)},"findings":[]}`,
       `{"verdict":"PASS","sha":"${H}","summary":"x","findings":[${Array(101).fill("{}").join(",")}]}`,
       "]".repeat(10) + "[".repeat(3),
+      `{"verdict":"PASS","sha":"${H}","summary":"x","findings":[${Array(600).fill("1").join(",")}]}`,
+      " ".repeat(4 * 1_048_576 + 1),
     ]) assert.equal(code(() => parseVerdict(t, H)), "bad_verdict");
     assert.equal(parses, 0, "too-deep, too-wide or unbalanced verdict text is refused before JSON.parse");
   } finally { JSON.parse = realParse; }

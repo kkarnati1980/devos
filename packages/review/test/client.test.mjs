@@ -431,3 +431,32 @@ test("Codex PR397-r1, design note \"JSON text is bounded before it is parsed\": 
   const svc = await fake(reply({ ok: true, verdict: v }));
   try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000 }), { status: "verdict", verdict: v }); } finally { await svc.close(); }
 });
+
+test("Codex PR397-r2: a connect delivered after the deadline sends nothing", async () => {
+  const svc = await fake(reply({ ok: true, verdict: PASS }));
+  const real = performance.now.bind(performance);
+  try {
+    const p = requestReview(svc.path, REQ, { timeoutMs: 5000 });
+    // The clock passes the deadline after the call starts and before its connect is delivered.
+    performance.now = () => real() + 60_000;
+    assert.deepEqual(await p, { status: "error", reason: "timeout" });
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(svc.seen.length, 0, "no request reached the service");
+  } finally { performance.now = real; await svc.close(); }
+});
+
+test("Codex PR397-r2: an answer with more members or entries than its schema is bad_reply unparsed", async () => {
+  const body = `{"ok":true,"verdict":{"verdict":"PASS","sha":"${HEAD}","summary":"ok","findings":[${Array(600).fill("1").join(",")}]}}`;
+  const svc = await fake((_l, sock) => sock.end(`${body}\n`));
+  const realParse = JSON.parse;
+  let parses = 0;
+  try {
+    JSON.parse = (...a) => { parses++; return realParse(...a); };
+    assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000 }), { status: "error", reason: "bad_reply" });
+    assert.equal(parses, 0);
+  } finally { JSON.parse = realParse; await svc.close(); }
+  // The widest valid answer (100 findings) is still a verdict.
+  const wide = { ...CR, findings: Array(100).fill(CR.findings[0]) };
+  const svc2 = await fake(reply({ ok: true, verdict: wide }));
+  try { assert.deepEqual(await requestReview(svc2.path, REQ, { timeoutMs: 5000 }), { status: "verdict", verdict: wide }); } finally { await svc2.close(); }
+});
