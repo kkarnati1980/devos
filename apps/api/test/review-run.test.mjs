@@ -83,6 +83,9 @@ test("AT9: a service timeout stores error for the run, is never retryable, and t
     assert.deepEqual(store.errors, [{ runId: "run-1", type: "timeout", message: "review-timeout", retryable: false, countsAsAttempt: true }]);
     assert.equal(store.finished.get("run-1").status, "failed");
     assert.equal(store.finished.get("run-1").error, "review-timeout");
+    // The error is stored for that SHA: the run's error event names the head and round it was asked for.
+    const errEv = store.events.filter((e) => e.runId === "run-1" && e.type === "error");
+    assert.deepEqual(errEv.map((e) => e.payload), [{ reason: "review-timeout", headSha: HEAD, round: 0 }]);
     // M1.5's RETRYABLE has `timeout`; the run's outcome says retryable false, so the queue fails it for good.
     const outcome = { runId: "run-1", status: "failed", errorType: out.errorType, retryable: out.retryable, countsAsAttempt: true, costUsd: 0.12, costEstimated: true, turns: 0, lastSeq: 0 };
     assert.throws(() => settleOutcome(outcome), (e) => e.name === "UnrecoverableError");

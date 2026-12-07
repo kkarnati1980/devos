@@ -87,14 +87,16 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // The run row owns the project (as M1.5's engine): a job naming another project is refused before any check or spend.
   if (projectId !== row.projectId) return fail(store, runId, "missing_input", "project_mismatch", {});
   if (await store.isProjectPaused(row.projectId)) return { status: "paused" };
-  // The whole job is checked before the marker, so a bad job never looks like an interrupted, possibly paid call.
+  // The round, the request and the kind are checked before the marker, so a bad job never looks like an interrupted,
+  // possibly paid call.
   if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0) return fail(store, runId, "missing_input", "bad_input", {});
   // The job's request is the commit without a project (c1 v4): the slug is looked up from the run row's project, once,
   // here, before the marker, so a failed lookup spends nothing and leaves no event. The request is checked with that slug.
   if (typeof request !== "object" || request === null || Object.prototype.hasOwnProperty.call(request, "projectSlug")) return fail(store, runId, "missing_input", "bad_input", {});
   let slug: string;
   try { slug = await deps.slugOf(projectId); } catch { return { status: "lookup_failed" }; }
-  try { parseReviewRequest({ ...(request as object), projectSlug: slug }); } catch (e) { return fail(store, runId, "missing_input", e instanceof ReviewError ? e.code : "bad_input", {}); }
+  let headSha: string;
+  try { headSha = parseReviewRequest({ ...(request as object), projectSlug: slug }).head; } catch (e) { return fail(store, runId, "missing_input", e instanceof ReviewError ? e.code : "bad_input", {}); }
   let tag: "review" | "standard_selection";
   try { tag = reviewTag(kind); } catch { return fail(store, runId, "missing_input", "bad_kind", {}); }
   if (kind !== "review") return fail(store, runId, "missing_input", "kind_not_supported", {});
@@ -144,7 +146,8 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     return { status: "succeeded", verdict: out.verdict, storeErrors: errs.n };
   }
   const extra = { ...(usage ? { usage } : {}), ...(out.reason === "store_failed" ? { unstored: out.unstored } : {}) };
-  return fail(store, runId, out.reason === "timeout" ? "timeout" : "provider_error", out.reason, extra, errs, safe, 1);
+  // AT9: the error is stored for the head that was asked for (the parsed copy, never re-read), in the run's error event.
+  return fail(store, runId, out.reason === "timeout" ? "timeout" : "provider_error", out.reason, extra, errs, safe, 1, { headSha, round });
 }
 
 /**
@@ -190,17 +193,19 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
 
 async function fail(
   store: RunStore, runId: string, type: RunErrorType, reason: string, extra: { usage?: ReviewUsage; unstored?: Unstored },
-  errs = { n: 0 }, safe?: (fn: () => Promise<unknown>) => Promise<void>, turns = 0,
+  errs = { n: 0 }, safe?: (fn: () => Promise<unknown>) => Promise<void>, turns = 0, at?: { headSha: string; round: number },
 ): Promise<ReviewRunResult> {
   const message = `review-${reason}`;
   // Before the call (no `safe`), a write failure may throw: nothing was spent, so a retry costs nothing.
   const run = safe ?? (async (fn: () => Promise<unknown>) => { await fn(); });
   await run(() => store.recordError(runId, type, message, false, true));
-  if (extra.unstored) {
-    const unstored = extra.unstored;
+  // After a call (`at` set), the error event names the head and round it is for, so c2-b's driver can read it as that
+  // head's error round (`nextStep`); a paid verdict that could not be stored travels with it (`unstored`).
+  if (at || extra.unstored) {
+    const payload = { reason: message, ...(at ? { headSha: at.headSha, round: at.round } : {}), ...(extra.unstored ? { unstored: extra.unstored } : {}) };
     await run(async () => {
       const seq = (await store.lastEventSeq(runId)) + 1;
-      await store.appendEvent({ runId, seq, ts: Date.now(), type: "error", payload: { reason: message, unstored } });
+      await store.appendEvent({ runId, seq, ts: Date.now(), type: "error", payload });
     });
   }
   await run(() => store.finishRun(runId, "failed", turns, message));
