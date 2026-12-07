@@ -46,6 +46,12 @@ export interface DriverDeps {
   prBusy(pr: PrRef): Promise<boolean>;
   /** Enqueues one run; the queue keys the job on `jobKey`, so a twin enqueued in a race is one job. */
   enqueue(req: ReviewRunRequest, jobKey: string): Promise<void>;
+  /**
+   * c2-b-2b-2 (pre-review r2 M2): writes KK's decision on a dispute card into the PR's log (`kk_decision`; approve =
+   * `fix`, reject = `dismiss`). The `kk-card` step calls it for every decided card it finds, so KK's answer is never lost
+   * to the sweep's window or scan bound; a repeated write is one row.
+   */
+  recordKkDecision(pr: PrRef, d: { round: number; finding: string; decision: "fix" | "dismiss" }): Promise<unknown>;
   /** M2.3: the cards with this exact action and target (any status), and the raise itself. */
   cards: { list(f: ListFilter): Promise<{ items: Card[] } | Card[]>; raiseCard(input: CardInput): Promise<Card> };
 }
@@ -62,7 +68,8 @@ export type AdvanceResult =
   | { step: "tie-break"; enqueued: false; jobKey: string; blocked: "kk_rejected" | "attempts_exhausted" }
   /** The tie-break's run ended without a ruling: never re-run (decision 8), so KK decides instead (D1's next step). */
   | { step: "tie-break"; enqueued: false; jobKey: string; blocked: "run_ended"; card: CardOutcome }
-  | { step: "kk-card"; raised: string[]; existing: string[]; failed: { finding: string; code: string }[] };
+  /** `decided`: KK already answered; the decision was written into the log, so the next `advance` acts on it. */
+  | { step: "kk-card"; raised: string[]; existing: string[]; decided: string[]; failed: { finding: string; code: string }[] };
 
 /** The fixed card action for an upheld finding the Builder still disputes (D1: KK decides). */
 export const DISPUTE_CARD_ACTION = "review.dispute";
@@ -225,10 +232,24 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
     const findings = [...new Set(tb.rulings.filter((r) => r.outcome === "upheld" && r.builder === "disputing").map((r) => r.finding))];
     const raised: string[] = [];
     const existing: string[] = [];
+    const decided: string[] = [];
     const failed: { finding: string; code: string }[] = [];
     for (const finding of findings) {
+      const target = disputeTarget(pr, roundSha, tb.round, finding);
+      const answer = await cardDecision(deps, DISPUTE_CARD_ACTION, target);
+      if (answer === "approved" || answer === "rejected") {
+        // KK answered but the log does not show it yet (the sweep has not run, or missed the card): write it here.
+        try {
+          await deps.recordKkDecision(pr, { round: tb.round, finding, decision: answer === "approved" ? "fix" : "dismiss" });
+          decided.push(finding);
+        } catch (e) {
+          const code = (e as { code?: unknown } | null)?.code;
+          failed.push({ finding, code: typeof code === "string" ? code : "record_failed" });
+        }
+        continue;
+      }
       const out = await ensureCard(deps, {
-        gate: "decision", action: DISPUTE_CARD_ACTION, target: disputeTarget(pr, roundSha, tb.round, finding), projectId: pr.projectId,
+        gate: "decision", action: DISPUTE_CARD_ACTION, target, projectId: pr.projectId,
         reason: `The reviewer and the builder disagree on review finding ${finding} of pull request ${pr.prNumber}. ` +
           "An independent second reviewer agreed with the finding, and the builder still disputes it. Approve to have the builder fix it; reject to accept the change as it is.",
         consequence: "The pull request does not merge until this is decided; other work carries on.",
@@ -238,7 +259,7 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
       else if (out === "existing") existing.push(finding);
       else failed.push({ finding, code: out.failed });
     }
-    return { step, raised, existing, failed };
+    return { step, raised, existing, decided, failed };
   }
   return { step };
 }

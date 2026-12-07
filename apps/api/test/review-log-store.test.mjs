@@ -49,3 +49,36 @@ test("bad inputs are refused before any query: job key, PR, head and CI result",
   await assert.rejects(s.append(pr, { kind: "round", round: 0, head: A, runId: RUN, jobKey: "short" }), { code: "review-log-invalid" });
   await assert.rejects(s.append(pr, { kind: "ruling", round: 0, rulings: [{ finding: "F1", outcome: "upheld" }, { finding: "F1", outcome: "dismissed" }] }), { code: "review-log-invalid" });
 });
+
+/** A database that returns one tie-break row for any job-key read, and nothing else the test reaches. */
+function oneTiebreakRow(finding, payload) {
+  const tx = {
+    async $queryRaw(strings) {
+      const sql = strings.join("?");
+      if (sql.includes("set_config")) return [{}];
+      if (sql.includes("WHERE \"job_key\"")) return [{ project_id: PROJECT, pr_number: 1, kind: "tiebreak", round: 0, finding, job_key: JOB, run_id: RUN, payload }];
+      if (sql.includes("FROM \"run\"")) return [{ id: RUN, status: "failed" }];
+      if (sql.includes("'ruling'")) return [];
+      throw new Error(`unexpected query ${sql}`);
+    },
+  };
+  return { $transaction: (fn) => fn(tx) };
+}
+
+test("c2-b-2b-2: a tie-break row's attempt comes from its finding column; a payload that disagrees is refused", async () => {
+  // Written before attempts existed (payload {}), or by this code: both read.
+  assert.equal(await new PrismaReviewLogStore(oneTiebreakRow("", {})).runState(JOB), "ended");
+  assert.equal(await new PrismaReviewLogStore(oneTiebreakRow("attempt-2", { attempt: 2 })).runState(JOB), "ended");
+  await assert.rejects(new PrismaReviewLogStore(oneTiebreakRow("attempt-2", { attempt: 3 })).runState(JOB), { code: "review-log-inconsistent" });
+  await assert.rejects(new PrismaReviewLogStore(oneTiebreakRow("", { attempt: 2 })).runState(JOB), { code: "review-log-inconsistent" });
+  await assert.rejects(new PrismaReviewLogStore(oneTiebreakRow("attempt-4", {})).runState(JOB), { code: "review-log-inconsistent" });
+});
+
+test("c2-b-2b-2: appendMany refuses an empty or oversized call before any query", async () => {
+  const s = new PrismaReviewLogStore({ $transaction: () => { throw new Error("no query expected"); } });
+  const pr = { projectId: PROJECT, prNumber: 1 };
+  const e = { kind: "response", round: 0, finding: "F1", response: "accepted" };
+  await assert.rejects(s.appendMany(pr, []), { code: "review-log-invalid" });
+  await assert.rejects(s.appendMany(pr, Array.from({ length: 201 }, () => e)), { code: "review-log-invalid" });
+  await assert.rejects(s.appendMany(pr, [e, { ...e, finding: "F 2" }]), { code: "review-log-invalid" });
+});

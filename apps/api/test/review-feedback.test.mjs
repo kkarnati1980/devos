@@ -25,6 +25,7 @@ function harness(history) {
     prBusy: async () => [...keys.values()].includes("active"),
     enqueue: async (req, key) => { queued.push({ req, key }); keys.set(key, "active"); },
     cards: { list: (f) => store.list(f), raiseCard: (c) => approvals.raiseCard(c) },
+    recordKkDecision: async () => {},
   };
   return { deps, queued, store, keys };
 }
@@ -168,41 +169,40 @@ test("syncReviewCards writes KK's dispute decisions once (approve = fix, reject 
   assert.equal(r2.existing, 2);
 });
 
-test("syncReviewCards writes a dispute decision whatever its age, advances only for recent or new ones, and reports failures without stopping", async () => {
+test("syncReviewCards acts only on cards decided in its window, stops at cards too old to be, and reports failures without stopping", async () => {
   const now = Date.now();
-  const card = (id, target, decidedAt, status = "approved") => ({ id, gate: "decision", action: DISPUTE_CARD_ACTION, target, reason: "r", costUsd: null, consequence: null, projectId: PR.projectId, status, decidedAt: new Date(decidedAt), decidedBy: "kk:test", confirmationHash: null, createdAt: new Date(decidedAt - 1000) });
-  const old = now - SYNC_WINDOW_MS - 1;
+  const card = (id, target, decidedAt, createdAt = decidedAt - 1000) => ({ id, gate: "decision", action: DISPUTE_CARD_ACTION, target, reason: "r", costUsd: null, consequence: null, projectId: PR.projectId, status: "approved", decidedAt: new Date(decidedAt), decidedBy: "kk:test", confirmationHash: null, createdAt: new Date(createdAt) });
   const cards = [
-    card("c-old", disputeTarget(PR, B, 1, "F1"), old), // the sweep was down: still written, and its PR advanced
-    card("c-old-seen", disputeTarget({ ...PR, prNumber: 5 }, B, 1, "F1"), old), // already written long ago: no advance
-    card("c-old-refused", disputeTarget(PR, B, 1, "F5"), old), // refused long ago: counted as stale, not reported again
     card("c-new", disputeTarget(PR, B, 1, "F2"), now - 1000),
     card("c-ok", disputeTarget({ ...PR, prNumber: 9 }, B, 1, "F1"), now - 1000),
+    // Decided before the window: left to the driver's own kk-card step (it reads decided cards itself).
+    card("c-old", disputeTarget({ ...PR, prNumber: 5 }, B, 1, "F1"), now - SYNC_WINDOW_MS - 1),
+    // Created too long ago to be decided in the window: the scan stops here and never reads the card after it.
+    card("c-ancient", disputeTarget({ ...PR, prNumber: 6 }, B, 1, "F1"), now - 1000, now - SYNC_WINDOW_MS - 8 * 24 * 3600 * 1000),
+    card("c-after", disputeTarget({ ...PR, prNumber: 6 }, B, 1, "F2"), now - 1000),
   ];
   const list = async (f) => {
     if (f.action === TIEBREAK_FAILED_ACTION && f.status === "rejected") throw Object.assign(new Error("x"), { code: "db_down" });
     return f.action === DISPUTE_CARD_ACTION && f.status === "approved" ? cards : [];
   };
   const advanced = [];
+  const appendedPrs = [];
   const { deps } = feedback(list, {
     now: () => now,
-    log: { append: async (pr, e) => {
-      if (e.finding === "F2" || e.finding === "F5") throw Object.assign(new Error("x"), { code: "review-log-conflict" });
-      return pr.prNumber === 5 ? "existing" : "inserted";
-    } },
+    log: { append: async (pr, e) => { appendedPrs.push(pr.prNumber); if (e.finding === "F2") throw Object.assign(new Error("x"), { code: "review-log-conflict" }); return "inserted"; } },
     advance: async (pr) => { advanced.push(pr.prNumber); if (pr.prNumber === 9) throw new Error("boom"); },
   });
   const r = await syncReviewCards(deps);
-  assert.equal(r.recorded, 2);
-  assert.equal(r.existing, 1);
-  assert.equal(r.stale, 1);
+  assert.equal(r.recorded, 1);
+  assert.deepEqual(appendedPrs, [7, 9]);
   assert.deepEqual(r.failed, [
     { id: "c-new", code: "review-log-conflict" },
     { id: `${TIEBREAK_FAILED_ACTION}:rejected`, code: "db_down" },
     { id: `${PR.projectId}#9`, code: "failed" },
   ]);
-  assert.deepEqual(advanced.sort(), [7, 9]);
-  assert.equal(r.advanced, 1);
+  assert.deepEqual(advanced, [9]);
+  assert.equal(r.advanced, 0);
+  assert.equal(r.truncated, false);
 });
 
 test("syncReviewCards pages by cursor and stops at its scan bound, saying so", async () => {
@@ -223,14 +223,20 @@ test("syncReviewCards pages by cursor and stops at its scan bound, saying so", a
   assert.deepEqual(r.failed, []);
 });
 
-test("recordBuilderResponses writes only the Builder's two kinds, all of one call before one advance; a refused answer changes nothing", async () => {
-  const { deps, appended, advanced } = feedback(async () => []);
+test("recordBuilderResponses writes only the Builder's two kinds, all of one call in one write before one advance", async () => {
+  const calls = [];
+  const advanced = [];
+  const deps = {
+    cards: { list: async () => [] },
+    log: { append: async () => { throw new Error("one at a time is never used"); }, appendMany: async (pr, es) => { calls.push(es); return es.map(() => "inserted"); } },
+    advance: async (pr) => { advanced.push(pr); },
+  };
   const both = [{ kind: "response", round: 0, finding: "F1", response: "disputed" }, { kind: "response", round: 0, finding: "F2", response: "disputed" }];
-  assert.deepEqual(await recordBuilderResponses(deps, PR, both), { results: ["inserted", "inserted"], advanced: true });
-  // Both answers were written before the one advance, so a tie-break is never asked for on half of them.
-  assert.equal(appended.length, 2);
+  assert.deepEqual(await recordBuilderResponses(deps, PR, both), { recorded: ["inserted", "inserted"] });
+  // Both answers went to the store as one all-or-none write, before the one advance.
+  assert.deepEqual(calls, [both]);
   assert.equal(advanced.length, 1);
-  assert.deepEqual(await recordBuilderResponses(deps, PR, [{ kind: "ruling_response", round: 0, finding: "F1", builder: "disputing" }]), { results: ["inserted"], advanced: true });
+  assert.deepEqual(await recordBuilderResponses(deps, PR, [{ kind: "ruling_response", round: 0, finding: "F1", builder: "disputing" }]), { recorded: ["inserted"] });
   for (const kind of ["kk_decision", "round", "tiebreak", "ruling", undefined]) {
     // One entry of a kind the Builder may not write refuses the whole call before anything is written.
     assert.deepEqual(await recordBuilderResponses(deps, PR, [both[0], { kind, round: 0, finding: "F1", decision: "dismiss" }]), { refused: "review-feedback-bad_kind" });
@@ -238,13 +244,12 @@ test("recordBuilderResponses writes only the Builder's two kinds, all of one cal
   for (const bad of [null, [], "x", Array.from({ length: 201 }, () => both[0])]) {
     assert.deepEqual(await recordBuilderResponses(deps, PR, bad), { refused: "review-feedback-bad_input" });
   }
-  assert.equal(appended.length, 3);
+  assert.equal(calls.length, 2);
   assert.equal(advanced.length, 2);
 
-  const refusing = feedback(async () => [], { log: { append: async () => { throw Object.assign(new Error("x"), { code: "review-log-conflict" }); } } });
-  assert.deepEqual(await recordBuilderResponses(refusing.deps, PR, [both[0]]), { results: [{ refused: "review-log-conflict" }], advanced: false });
-  assert.equal(refusing.advanced.length, 0);
+  const refusing = { ...deps, log: { appendMany: async () => { throw Object.assign(new Error("x"), { code: "review-log-conflict" }); } }, advance: async () => { throw new Error("no advance expected"); } };
+  assert.deepEqual(await recordBuilderResponses(refusing, PR, both), { refused: "review-log-conflict" });
 
-  const failing = feedback(async () => [], { advance: async () => { throw Object.assign(new Error("x"), { code: "review-log-inconsistent" }); } });
-  assert.deepEqual(await recordBuilderResponses(failing.deps, PR, [both[0]]), { results: ["inserted"], advanced: false, advanceFailed: "review-log-inconsistent" });
+  const failing = { ...deps, advance: async () => { throw Object.assign(new Error("x"), { code: "review-log-inconsistent" }); } };
+  assert.deepEqual(await recordBuilderResponses(failing, PR, [both[0]]), { recorded: ["inserted"], advanceFailed: "review-log-inconsistent" });
 });

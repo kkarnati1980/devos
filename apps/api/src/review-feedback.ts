@@ -9,14 +9,17 @@
 // Both only append to the log (idempotent: the same entry twice is one row) and then call `advance`, which adds no
 // second paid call for a decision that already has a run. Nothing here throws for one bad card or PR: each is reported.
 import { DISPUTE_CARD_ACTION, TIEBREAK_FAILED_ACTION, type PrRef } from "./review-driver.js";
-import type { Card, ListFilter } from "./approvals.js";
+import { DEFAULT_CARD_WINDOW_MS, type Card, type ListFilter } from "./approvals.js";
 import type { LogEntry } from "./review-log.js";
 
 export interface ReviewFeedbackDeps {
   /** M2.3's card list (ApprovalStore.list): exact action and status, newest first, paged by `cursor`. */
   cards: { list(f: ListFilter): Promise<{ items: Card[] } | Card[]> };
   /** c2-b-2b-1's `PrismaReviewLogStore.append`. */
-  log: { append(pr: PrRef, entry: LogEntry): Promise<"inserted" | "existing"> };
+  log: {
+    append(pr: PrRef, entry: LogEntry): Promise<"inserted" | "existing">;
+    appendMany(pr: PrRef, entries: readonly LogEntry[]): Promise<("inserted" | "existing")[]>;
+  };
   /** c2-b-1's `advance` for one PR, with its ports bound (c2-b-2b-3 wires it). */
   advance(pr: PrRef): Promise<unknown>;
   now?: () => number;
@@ -32,22 +35,21 @@ const errCode = (e: unknown): string => {
   return typeof c === "string" && /^[a-z0-9_-]{1,64}$/.test(c) ? c : "failed";
 };
 
-/** At most this many answers in one call (a round holds at most 100 findings, each with an answer and a side). */
+/** At most this many answers in one call (the store's `appendMany` bound). */
 export const RESPONSES_MAX = 200;
 
-export type ResponseOutcome = "inserted" | "existing" | { refused: string };
-
 /**
- * Records the Builder's answers for one PR in order, then advances the PR once (pre-review H1: the Builder sends all its
- * answers to a round in one call, so `advance` never asks for a tie-break on half of them; the store also refuses an
- * answer to a round whose tie-break is already enqueued). The store checks each entry against the PR's log (a late
- * dispute, a finding the verdict does not have, a side on a finding that was not upheld are `review-log-conflict`), so a
- * refused answer changes nothing and is returned as its code; the answers after it are still tried. The PR is advanced
- * only when at least one answer was recorded; a failed advance is reported, and the next call or sync advances again.
+ * Records the Builder's answers for one PR in one transaction (all or none, pre-review r2 M1), then advances the PR
+ * once. The Builder sends all its answers to a round in one call, so no `advance` (this one, the sweep's or the
+ * worker's) ever sees half of them and asks for a tie-break on part of a round's disputes; the store also refuses an
+ * answer to a round whose tie-break is already enqueued (pre-review H1). The store checks each entry against the PR's
+ * log (a late dispute, a finding the verdict does not have, a side on a finding that was not upheld are
+ * `review-log-conflict`), so a refused call changes nothing and returns its code. A failed advance is reported, and the
+ * next call or sync advances again.
  */
 export async function recordBuilderResponses(
   deps: ReviewFeedbackDeps, pr: PrRef, inputs: readonly BuilderResponse[],
-): Promise<{ results: ResponseOutcome[]; advanced: boolean; advanceFailed?: string } | { refused: string }> {
+): Promise<{ recorded: ("inserted" | "existing")[]; advanceFailed?: string } | { refused: string }> {
   if (!Array.isArray(inputs) || inputs.length === 0 || inputs.length > RESPONSES_MAX) return { refused: "review-feedback-bad_input" };
   const list = Array.from(inputs as unknown[]);
   for (const input of list) {
@@ -55,22 +57,19 @@ export async function recordBuilderResponses(
     // Checked before anything is written: a KK or run entry can never come through the Builder's port.
     if (kind !== "response" && kind !== "ruling_response") return { refused: "review-feedback-bad_kind" };
   }
-  const results: ResponseOutcome[] = [];
-  for (const input of list) {
-    try {
-      // The store copies only the entry's own fields and validates them.
-      results.push(await deps.log.append(pr, input as LogEntry));
-    } catch (e) {
-      results.push({ refused: errCode(e) });
-    }
+  let recorded: ("inserted" | "existing")[];
+  try {
+    // The store copies only each entry's own fields and validates them.
+    recorded = await deps.log.appendMany(pr, list as LogEntry[]);
+  } catch (e) {
+    return { refused: errCode(e) };
   }
-  if (!results.some((r) => r === "inserted" || r === "existing")) return { results, advanced: false };
   try {
     await deps.advance(pr);
   } catch (e) {
-    return { results, advanced: false, advanceFailed: errCode(e) };
+    return { recorded, advanceFailed: errCode(e) };
   }
-  return { results, advanced: true };
+  return { recorded };
 }
 
 /** c2-b-1's card target (`disputeTarget`) read back. Only ids M3.4 itself writes are accepted; anything else is skipped. */
@@ -85,9 +84,9 @@ export function parseReviewTarget(target: string): { pr: PrRef; round: number; f
 }
 
 /**
- * A PR is advanced, and a refused decision reported, only for cards decided within this window (earlier ticks did it;
- * the sweep runs every few minutes). A dispute card's decision is still written whatever its age (pre-review L3: a sweep
- * that was down longer than the window never loses KK's answer), and a newly written one advances its PR.
+ * Only cards decided within this window are synced (earlier ticks did the rest; the sweep runs every few minutes). The
+ * sweep only makes KK's answer act sooner: the driver's own `kk-card` step reads a decided dispute card and writes its
+ * decision (pre-review r1 L3, r2 M2), so a sweep that was down, or a card beyond the scan bound, never loses it.
  */
 export const SYNC_WINDOW_MS = 7 * 24 * 3600 * 1000;
 /** Per (action, status), at most this many cards are read per tick; more is reported, never silently dropped. */
@@ -97,12 +96,10 @@ const PAGE = 100;
 export interface SyncResult {
   recorded: number;
   existing: number;
-  /** Dispute decisions the log refused for cards decided before the window: reported once, in their window, not again. */
-  stale: number;
   advanced: number;
   /** Cards or PRs that could not be handled this tick, with a fixed code (ids only; never card text). */
   failed: { id: string; code: string }[];
-  /** True when a scan stopped at SYNC_SCAN_MAX before reaching the window's end. */
+  /** True when a scan stopped at SYNC_SCAN_MAX before reaching cards too old to be decided in the window. */
   truncated: boolean;
 }
 
@@ -112,7 +109,7 @@ export interface SyncResult {
  */
 export async function syncReviewCards(deps: ReviewFeedbackDeps): Promise<SyncResult> {
   const now = (deps.now ?? Date.now)();
-  const out: SyncResult = { recorded: 0, existing: 0, stale: 0, advanced: 0, failed: [], truncated: false };
+  const out: SyncResult = { recorded: 0, existing: 0, advanced: 0, failed: [], truncated: false };
   const prs = new Map<string, PrRef>();
   for (const action of [DISPUTE_CARD_ACTION, TIEBREAK_FAILED_ACTION]) {
     for (const status of ["approved", "rejected"] as const) {
@@ -127,27 +124,28 @@ export async function syncReviewCards(deps: ReviewFeedbackDeps): Promise<SyncRes
           out.failed.push({ id: `${action}:${status}`, code: errCode(e) });
           break;
         }
+        let tooOld = false;
         for (const card of page) {
           read++;
-          // Cards are listed newest first by creation, not by decision; the scan is bounded by SYNC_SCAN_MAX.
-          if (!card.decidedAt) continue;
-          const recent = now - card.decidedAt.getTime() < SYNC_WINDOW_MS;
+          // Cards are listed newest first by creation, not by decision. A card is decided at most M2.3's card window
+          // after it was created, so once creation is older than both windows no later card can be recent.
+          if (now - card.createdAt.getTime() >= SYNC_WINDOW_MS + DEFAULT_CARD_WINDOW_MS) { tooOld = true; break; }
+          if (!card.decidedAt || now - card.decidedAt.getTime() >= SYNC_WINDOW_MS) continue;
           const t = parseReviewTarget(card.target);
           // The card's own project must be the target's: a target naming another project is never acted on.
-          if (!t || card.projectId !== t.pr.projectId) { if (recent) out.failed.push({ id: card.id, code: "review-feedback-bad_target" }); continue; }
-          let inserted = false;
+          if (!t || card.projectId !== t.pr.projectId) { out.failed.push({ id: card.id, code: "review-feedback-bad_target" }); continue; }
           if (action === DISPUTE_CARD_ACTION) {
             try {
               const r = await deps.log.append(t.pr, { kind: "kk_decision", round: t.round, finding: t.finding, decision: status === "approved" ? "fix" : "dismiss" });
-              if (r === "inserted") { out.recorded++; inserted = true; } else out.existing++;
+              if (r === "inserted") out.recorded++; else out.existing++;
             } catch (e) {
-              if (recent) out.failed.push({ id: card.id, code: errCode(e) }); else out.stale++;
+              out.failed.push({ id: card.id, code: errCode(e) });
               continue;
             }
           }
-          if (recent || inserted) prs.set(`${t.pr.projectId}#${t.pr.prNumber}`, t.pr);
+          prs.set(`${t.pr.projectId}#${t.pr.prNumber}`, t.pr);
         }
-        if (page.length < PAGE) break;
+        if (tooOld || page.length < PAGE) break;
         if (read >= SYNC_SCAN_MAX) { out.truncated = true; break; }
         cursor = (page[page.length - 1] as Card).id;
       }

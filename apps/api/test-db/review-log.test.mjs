@@ -182,3 +182,23 @@ test("c2-b-2b-2: a later tie-break attempt has its own entry and decision, and o
   // The history still folds: tie-break run entries are not rounds.
   assert.equal((await store.history(pr, head, null)).rounds.length, 1);
 });
+
+test("c2-b-2b-2: appendMany writes the Builder's answers all or none, under one lock", async () => {
+  const p = await project();
+  const pr = { projectId: p.id, prNumber: 12 };
+  const head = sha();
+  await store.append(pr, { kind: "round", round: 0, head, runId: await run(p, "succeeded"), jobKey: key() });
+  await verdict(p, head, 0, "CHANGES_REQUESTED", 2);
+  // F3 does not exist: the whole call is refused and F1's answer is not kept.
+  await assert.rejects(store.appendMany(pr, [
+    { kind: "response", round: 0, finding: "F1", response: "disputed" },
+    { kind: "response", round: 0, finding: "F3", response: "disputed" },
+  ]), { code: "review-log-conflict" });
+  const [{ n }] = await db.$queryRaw`SELECT count(*)::int AS n FROM "review_log" WHERE "project_id" = ${p.id}::uuid AND "kind" = 'response'`;
+  assert.equal(n, 0);
+  const both = [{ kind: "response", round: 0, finding: "F1", response: "disputed" }, { kind: "response", round: 0, finding: "F2", response: "disputed" }];
+  assert.deepEqual(await store.appendMany(pr, both), ["inserted", "inserted"]);
+  assert.deepEqual(await store.appendMany(pr, both), ["existing", "existing"]);
+  const h = await store.history(pr, head, null);
+  assert.deepEqual(h.rounds[0].findings, [{ id: "F1", response: "disputed" }, { id: "F2", response: "disputed" }]);
+});

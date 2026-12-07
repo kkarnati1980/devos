@@ -18,6 +18,8 @@ const PG_INT_MAX = 2_147_483_647;
 /** A PR's log is at most 200 rounds of at most 100 findings with a few entries each; more is refused, never truncated. */
 const MAX_ROWS = 50_000;
 const MAX_RULINGS = 100;
+/** At most this many entries in one `appendMany` (the Builder's answers to one round: a finding each, plus sides). */
+const MAX_APPEND = 200;
 /** A later tie-break attempt's `finding` column (the first keeps ''), so each attempt has its own entry key. */
 export const attemptColumn = (attempt: number): string => (attempt === 1 ? "" : `attempt-${attempt}`);
 const isAttempt = (a: unknown): a is number => typeof a === "number" && Number.isSafeInteger(a) && a >= 1 && a <= MAX_TIEBREAK_ATTEMPTS;
@@ -133,14 +135,34 @@ export class PrismaReviewLogStore {
    * run or decision already logged under another key) is refused with `review-log-conflict` and changes nothing.
    */
   async append(prIn: PrRef, entryIn: LogEntry): Promise<"inserted" | "existing"> {
+    const [out] = await this.appendMany(prIn, [entryIn]);
+    return out as "inserted" | "existing";
+  }
+
+  /**
+   * c2-b-2b-2 (pre-review r2 M1): appends several entries of one PR in one transaction under the PR's lock, in order,
+   * all or none. A reader (an `advance` choosing a tie-break) sees either none of them or all of them, so the Builder's
+   * answers to a round never reach the driver half written. Any refusal rolls every entry of the call back.
+   */
+  async appendMany(prIn: PrRef, entriesIn: readonly LogEntry[]): Promise<("inserted" | "existing")[]> {
     const pr = checkPr(prIn);
-    const entry = checkEntry(entryIn);
-    const c = columns(entry);
+    if (!Array.isArray(entriesIn) || entriesIn.length === 0 || entriesIn.length > MAX_APPEND) return bad();
+    const entries = Array.from(entriesIn as unknown[], checkEntry);
     return this.tx(async (tx) => {
       // One writer per PR at a time, and the log with the new entry must still fold (pre-review M3): the table is
       // append-only, so an entry the fold would refuse (a late response after its ruling, a finding the verdict does
       // not have, a response to a round still running) would break the PR's history for good.
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${`review_log:${pr.projectId}:${pr.prNumber}`}))) AS l`;
+      const out: ("inserted" | "existing")[] = [];
+      for (const entry of entries) out.push(await this.appendIn(tx, pr, entry));
+      return out;
+    });
+  }
+
+  /** One entry inside the caller's transaction, after the PR's lock is held. */
+  private async appendIn(tx: any, pr: PrRef, entry: LogEntry): Promise<"inserted" | "existing"> {
+    const c = columns(entry);
+    {
       if (entry.kind === "round" || entry.kind === "tiebreak") {
         // Pre-review r2 L2: a run entry names a run of this PR's own project.
         const own: { found: number }[] = await tx.$queryRaw`
@@ -190,7 +212,7 @@ export class PrismaReviewLogStore {
       const found = rows[0];
       if (found && same(entryOf(found), entry)) return "existing";
       throw new ReviewLogError("review-log-conflict");
-    });
+    }
   }
 
   /** The PR's history for the forge's current head and CI result (validated by `parseHistory` inside the fold). */
