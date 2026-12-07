@@ -157,7 +157,7 @@ test("a bad job is a final missing_input before any call; c2-a refuses non-revie
     assert.equal(d.store.events.length, 0);
   }
   // A bad estimate is the worker's configuration: final, and nothing is written, so no run is rewritten.
-  for (const est of [-1, Number.NaN]) {
+  for (const est of [-1, Number.NaN, 0, 1_000_000]) {
     for (const status of ["queued", "succeeded"]) {
       const st = seeded();
       st.runs.get("run-1").status = status;
@@ -490,3 +490,39 @@ test("a refused kind is final even while the project lookup fails", async () => 
   assert.equal(out.status, "failed");
   assert.equal(out.reason, "review-kind_not_supported");
 });
+
+test("Codex PR399-r1: values written are ones the store holds; the run row owns the project on a repeat delivery", async () => {
+  // A request with an own __proto__ key is refused before the marker (never dropped unseen).
+  const st1 = seeded();
+  let calls = 0;
+  const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
+  const proto = JSON.parse(`{"base":"${BASE}","head":"${HEAD}","contract":"docs/modules/M1.md","kind":"review","__proto__":1}`);
+  const r1 = await runReview(deps(st1, call), job({ request: proto }));
+  assert.equal(r1.errorType, "missing_input");
+  assert.equal(calls, 0);
+  assert.equal(st1.events.length, 0);
+  // A model name with a NUL is bad_reply: the verdict is not stored and the estimate is charged.
+  const st2 = seeded();
+  const rows = [];
+  const r2 = await runReview(deps(st2, async () => ({ status: "verdict", usage: { ...U, model: "gpt\u0000x" }, verdict: PASS }), async (r) => { rows.push(r); }), job());
+  assert.equal(r2.reason, "review-bad_reply");
+  assert.equal(rows.length, 0);
+  assert.deepEqual(st2.costs.map((c) => c.usd), [0.12]);
+  // An all-zero price, or a cost too large for cost_entry.usd, is charged the estimate.
+  for (const price of [{ input: 0, cachedInput: 0, output: 0 }, { input: 1e12, cachedInput: 1e12, output: 1e12 }]) {
+    const st = seeded();
+    await runReview({ ...deps(st, async () => ({ status: "verdict", usage: U, verdict: PASS })), prices: { "gpt-5-codex": price } }, job());
+    assert.deepEqual(st.costs.map((c) => c.usd), [0.12]);
+  }
+  // A repeat delivery naming another project writes, charges and stores nothing.
+  const st3 = seeded();
+  st3.runs.get("run-1").status = "running";
+  await st3.appendEvent({ runId: "run-1", seq: 1, ts: Date.now(), type: "status", payload: { status: "review-calling", headSha: HEAD, round: 0 } });
+  const r3 = await runReview(deps(st3, call), job({ projectId: "22222222-2222-4222-8222-222222222222" }));
+  assert.equal(r3.reason, "review-project_mismatch");
+  assert.equal(calls, 0);
+  assert.equal(st3.costs.length, 0);
+  assert.equal(st3.errors.length, 0);
+  assert.equal(st3.runs.get("run-1").status, "running");
+});
+

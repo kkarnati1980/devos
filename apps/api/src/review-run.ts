@@ -58,8 +58,9 @@ function copyRequest(request: unknown): Record<string, unknown> | null {
   if (typeof request !== "object" || request === null || types.isProxy(request) || Object.getPrototypeOf(request) !== Object.prototype) return null;
   const out: Record<string, unknown> = {};
   for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(request))) {
-    if (!("value" in d) || !d.enumerable) return null;
-    out[k] = d.value;
+    // `__proto__` is never a request key; refusing it here also keeps an assignment from dropping it unseen.
+    if (k === "__proto__" || !("value" in d) || !d.enumerable) return null;
+    Object.defineProperty(out, k, { value: d.value, enumerable: true, writable: false, configurable: false });
   }
   if (Object.getOwnPropertySymbols(request).length > 0) return null;
   return Object.freeze(out);
@@ -69,12 +70,18 @@ export const CALL_STARTED = "review-calling";
 /** The event a run writes once its verdict is stored (main path or a repeat delivery's store). */
 export const STORED = "review-stored";
 
+/** The largest USD amount M1.5's cost_entry.usd (Decimal(12,6)) holds, rounded down to a whole cent. */
+export const MAX_USD = 999_999.99;
+
 function costOf(u: ReviewUsage, prices: Readonly<Record<string, CodexPrice>>, estimateUsd: number): number {
   const p = prices && typeof prices === "object" && Object.prototype.hasOwnProperty.call(prices, u.model) ? prices[u.model] : undefined;
   const ok = (n: unknown): boolean => typeof n === "number" && Number.isFinite(n) && n >= 0;
   // A missing or malformed price never makes a review free or negative: the fixed estimate is charged instead.
   if (!p || !ok(p.input) || !ok(p.cachedInput) || !ok(p.output)) return estimateUsd;
-  return (u.inputTokens * p.input + u.cacheReadTokens * p.cachedInput + u.outputTokens * p.output) / 1_000_000;
+  const usd = (u.inputTokens * p.input + u.cacheReadTokens * p.cachedInput + u.outputTokens * p.output) / 1_000_000;
+  // Design note "Every value written is one the store holds": a priced review is never free, and a cost the
+  // cost_entry.usd column (Decimal(12,6)) cannot hold is charged the estimate instead of failing the write.
+  return Number.isFinite(usd) && usd > 0 && usd <= MAX_USD ? usd : estimateUsd;
 }
 
 /**
@@ -94,7 +101,8 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // Before the call a throw is safe (nothing was spent), but a refused job is still final, never retried.
   // Checked first, so the interrupted path never charges a malformed estimate either. A bad estimate is the worker's
   // configuration, not the run's: nothing is written (an ended run is never rewritten), nothing is called.
-  if (typeof deps.estimateUsd !== "number" || !Number.isFinite(deps.estimateUsd) || deps.estimateUsd < 0) {
+  // The estimate is charged as is, so it is never zero (a review always costs money) and always fits cost_entry.usd.
+  if (typeof deps.estimateUsd !== "number" || !Number.isFinite(deps.estimateUsd) || deps.estimateUsd <= 0 || deps.estimateUsd > MAX_USD) {
     return { status: "failed", reason: "review-bad_estimate", errorType: "missing_input", retryable: false, storeErrors: 0 };
   }
   if ((await store.lastEventSeq(runId)) > 0) return repeat(deps, job);
@@ -180,6 +188,9 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
   const { store } = deps;
   const { runId } = job;
   const run = await store.loadRun(runId);
+  // The run row owns the project on every delivery: a job naming another project never finishes, charges or stores
+  // anything for this run (it writes nothing, since the run is not this job's to record).
+  if (run && run.projectId !== job.projectId) return { status: "failed", reason: "review-project_mismatch", errorType: "missing_input", retryable: false, storeErrors: 0 };
   if (run?.status === "succeeded") return { status: "already_finished", runStatus: "succeeded" };
   const ev = await store.lastEvent(runId);
   // The verdict was stored but the row was not finished: finish it, never call, never charge again.

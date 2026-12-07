@@ -487,7 +487,8 @@ test("M3.4-c2-a (design note \"A review is a run\"): a verdict whose spend canno
   for (const ans of [{ ok: true, verdict: PASS }, { ok: true, verdict: PASS, usage: { ...USAGE, inputTokens: -1 } },
     { ok: true, verdict: PASS, usage: { ...USAGE, inputTokens: 1.5 } }, { ok: true, verdict: PASS, usage: { ...USAGE, model: "" } },
     { ok: true, verdict: PASS, usage: { ...USAGE, extra: 1 } }, { ok: true, verdict: PASS, usage: { model: "m", inputTokens: 1 } },
-    { ok: true, verdict: PASS, usage: { ...USAGE, model: "m".repeat(101) } }]) {
+    { ok: true, verdict: PASS, usage: { ...USAGE, model: "m".repeat(101) } }, { ok: true, verdict: PASS, usage: { ...USAGE, model: "gpt\u0000x" } },
+    { ok: true, verdict: PASS, usage: { ...USAGE, model: "gpt 5" } }]) {
     const svc = await fake(reply(ans));
     try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 2000 }), { status: "error", reason: "bad_reply" }, JSON.stringify(ans.usage)); } finally { await svc.close(); }
   }

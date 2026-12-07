@@ -65,6 +65,8 @@ const USAGE_KEYS = ["model", "inputTokens", "outputTokens", "cacheReadTokens", "
  */
 /** The largest token count M1.5's int4 columns hold. */
 export const MAX_TOKENS = 2_147_483_647;
+/** A usage model name: 1–100 characters from the set provider model ids use. */
+const MODEL_RE = /^[A-Za-z0-9._:\/-]{1,100}$/;
 
 export function parseUsage(raw: unknown): ReviewUsage {
   let vals: unknown[];
@@ -73,7 +75,9 @@ export function parseUsage(raw: unknown): ReviewUsage {
     throw new ReviewError("bad_input", "reading usage threw");
   }
   const [model, ...counts] = vals;
-  if (typeof model !== "string" || model.length === 0 || model.length > 100) throw new ReviewError("bad_input", "usage.model must be 1..100 characters");
+  // A model is a name, not text: the characters provider model ids use, so it is a valid Postgres text value (no NUL)
+  // and safe in a log line (design note "Every value written is one the store holds").
+  if (typeof model !== "string" || !MODEL_RE.test(model)) throw new ReviewError("bad_input", "usage.model must be 1..100 of A-Z a-z 0-9 . _ : / -");
   // M1.5 stores token counts as int4 (run_telemetry, cost_entry), and telemetry's contextTokens is input + cache read:
   // a count the store would refuse is refused here, before the verdict is stored, so a paid review is never untagged.
   if (!counts.every((n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && n <= MAX_TOKENS && !Object.is(n, -0))) throw new ReviewError("bad_input", `usage counts must be integers in 0..${MAX_TOKENS}`);
