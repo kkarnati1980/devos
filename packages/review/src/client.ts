@@ -119,7 +119,8 @@ function readRequest(raw: unknown): ReviewRequest {
 }
 
 /**
- * Sends one request and reads one newline-terminated JSON answer: `{ok: true, verdict}` or `{ok: false, error}`.
+ * Sends one request and reads the whole answer stream until the service ends it: exactly one newline-terminated JSON
+ * line, `{ok: true, verdict}` or `{ok: false, error}`, with nothing after the newline.
  * The verdict must parse for exactly the requested head (`parseVerdict`). Never retries; every failure is an `error`.
  * Bad input throws `ReviewError("bad_input")` before anything is sent.
  */
@@ -160,16 +161,23 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
       const refused = e.code === "ECONNREFUSED" || e.code === "ENOENT" || e.code === "EACCES";
       finish({ status: "error", reason: refused && !connected ? "refused" : "closed" });
     });
+    // Design note "The answer is the whole stream" (Codex PR394-r3): every byte the service sends is kept, up to the cap,
+    // and nothing is judged until the service ends its side. Only then is the stream checked: it must be exactly one line,
+    // its only newline the last byte. A PASS line followed by anything (an error line, a stray byte) is `bad_reply`.
     sock.on("data", (c: Buffer) => {
-      const nl = c.indexOf(0x0a);
-      const take = nl === -1 ? c : c.subarray(0, nl);
-      size += take.length;
-      if (size + (nl === -1 ? 0 : 1) > maxReply) return finish({ status: "error", reason: "too_large" });
-      chunks.push(take);
-      if (nl !== -1) finish(readAnswer(Buffer.concat(chunks), req.head));
+      size += c.length;
+      if (size > maxReply) return finish({ status: "error", reason: "too_large" });
+      chunks.push(c);
     });
-    // An answer must end in a newline; a close before it is a crashed or cut answer.
-    sock.on("end", () => finish({ status: "error", reason: "closed" }));
+    // The service's end of stream is the end of the answer. A stream with a newline anywhere before its last byte holds
+    // more than one line, or bytes after the line (`bad_reply`); one with no newline at all is a crashed or cut answer (`closed`).
+    sock.on("end", () => {
+      const all = Buffer.concat(chunks, size);
+      const nl = all.indexOf(0x0a);
+      if (nl !== -1 && nl !== all.length - 1) return finish({ status: "error", reason: "bad_reply" });
+      if (nl === -1) return finish({ status: "error", reason: "closed" });
+      finish(readAnswer(all.subarray(0, nl), req.head));
+    });
     sock.on("close", () => finish({ status: "error", reason: "closed" }));
   });
 }

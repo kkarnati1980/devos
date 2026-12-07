@@ -306,3 +306,25 @@ test("Codex PR394-r2: an answer that names a member twice, at any depth, is bad_
   const svc = await fake((_l, sock) => sock.end(`${ok}\n`));
   try { assert.equal((await requestReview(svc.path, REQ)).status, "verdict"); } finally { await svc.close(); }
 });
+
+test("Codex PR394-r3 (design note \"The answer is the whole stream\"): only a stream of exactly one newline-terminated line is an answer", async () => {
+  const pass = `${JSON.stringify({ ok: true, verdict: PASS })}\n`;
+  const err = `${JSON.stringify({ ok: false, error: "codex_failed" })}\n`;
+  const cases = [
+    [(_l, s) => s.end(pass + err), "bad_reply"], // a PASS line followed by an error line, in one chunk
+    [(_l, s) => { s.write(pass); setTimeout(() => s.end(err), 20); }, "bad_reply"], // the same, in two chunks
+    [(_l, s) => s.end(`${pass}x`), "bad_reply"], // a stray byte after the newline
+    [(_l, s) => s.end(`${pass}\n`), "bad_reply"], // an empty second line
+    [(_l, s) => s.end(`\n${pass}`), "bad_reply"], // an empty first line
+    [(_l, s) => s.write(pass), "timeout"], // a line the service never ends is not yet an answer
+    [(_l, s) => s.end(), "closed"], // an empty stream
+  ];
+  for (const [answer, reason] of cases) {
+    const svc = await fake(answer);
+    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 300 }), { status: "error", reason }, reason); }
+    finally { await svc.close(); }
+  }
+  // The one valid shape: the line, then the service ends its side.
+  const svc = await fake((_l, s) => { s.write(pass.slice(0, 10)); setTimeout(() => s.end(pass.slice(10)), 20); });
+  try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 2000 }), { status: "verdict", verdict: PASS }); } finally { await svc.close(); }
+});
