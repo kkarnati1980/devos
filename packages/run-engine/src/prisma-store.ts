@@ -3,6 +3,7 @@
 // timeout/maxWait and a transaction-local statement_timeout (ADR-0011: timeouts on every call).
 // The M1.1 triggers still enforce a gapless, append-only run_event and run_error_not_an_attempt.
 import type { CapabilityEnvelope } from "@devos/policy";
+import { OPEN_RUN_STATUSES, assertEndStatus } from "./store.js";
 import type { CardRow, CostRow, RunRow, RunStore } from "./store.js";
 import type { CheckpointData, RunErrorType, RunEvent, RunStatus, TurnUsage } from "./types.js";
 
@@ -119,6 +120,15 @@ export class PrismaRunStore implements RunStore {
   finishRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<void> {
     return this.tx(async (tx) => {
       await tx.run.update({ where: { id: runId }, data: { status, turns, endedAt: new Date(), error: error ?? null } });
+    });
+  }
+
+  /** One conditional UPDATE: applies only while the row is open; reports whether it applied. */
+  async finishOpenRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<boolean> {
+    assertEndStatus(status);
+    return this.tx(async (tx) => {
+      const r = await tx.run.updateMany({ where: { id: runId, status: { in: [...OPEN_RUN_STATUSES] } }, data: { status, turns, endedAt: new Date(), error: error ?? null } });
+      return r.count === 1;
     });
   }
 

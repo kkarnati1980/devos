@@ -4,6 +4,13 @@
 import type { CapabilityEnvelope, Provider } from "@devos/policy";
 import type { CheckpointData, RunErrorType, RunEvent, RunStatus, TurnUsage } from "./types.js";
 
+/** Row statuses a run can still be ended from. */
+export const OPEN_RUN_STATUSES: readonly RunStatus[] = Object.freeze(["queued", "running"]);
+/** Refuses an end status that would leave the row open. */
+export function assertEndStatus(status: RunStatus): void {
+  if (!["succeeded", "failed", "limit_hit", "cancelled"].includes(status)) throw new Error("finish-status-not-an-end");
+}
+
 export interface RunRow {
   id: string;
   taskId: string;
@@ -55,6 +62,13 @@ export interface RunStore {
   recordError(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<void>;
   markRunning(runId: string): Promise<void>;
   finishRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<void>;
+  /**
+   * Ends the run only while its row is open (`queued` or `running`), as one conditional write.
+   * Resolves true when this call ended it, false when the row was already ended (or is missing),
+   * in which case nothing is written. `status` must be an end status (M3.4 design note
+   * "Only an open run is ended").
+   */
+  finishOpenRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<boolean>;
   isProjectPaused(projectId: string): Promise<boolean>;
   pauseProject(projectId: string): Promise<void>;
   raiseCard(card: CardRow): Promise<string>;
@@ -148,6 +162,20 @@ export class MemoryRunStore implements RunStore {
     const r = this.runs.get(runId);
     if (r) Object.assign(r, { status, turns });
     this.finished.set(runId, { status, turns, error });
+  }
+  /** Test hook: throw on the next n finishOpenRun calls (separate from finishRun's). */
+  failFinishOpenTimes = 0;
+  async finishOpenRun(runId: string, status: RunStatus, turns: number, error?: string) {
+    assertEndStatus(status);
+    if (this.failFinishOpenTimes > 0) {
+      this.failFinishOpenTimes -= 1;
+      throw new Error("store-down");
+    }
+    const r = this.runs.get(runId);
+    if (!r || !OPEN_RUN_STATUSES.includes(r.status)) return false;
+    Object.assign(r, { status, turns });
+    this.finished.set(runId, { status, turns, error });
+    return true;
   }
   async isProjectPaused(projectId: string) {
     return this.paused.has(projectId);

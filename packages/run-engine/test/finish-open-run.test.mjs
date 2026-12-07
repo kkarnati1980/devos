@@ -1,0 +1,57 @@
+// M1.5 `RunStore.finishOpenRun` on MemoryRunStore (M3.4 design note "Only an open run is ended").
+// The Postgres twin is in test-db/prisma-store.test.mjs.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { MemoryRunStore, OPEN_RUN_STATUSES } from "../dist/index.js";
+
+function storeWith(status) {
+  const store = new MemoryRunStore();
+  store.runs.set("r1", { id: "r1", taskId: "t", projectId: "p", role: "reviewer", model: "codex", attempt: 1, status, maxTurns: 1, maxSeconds: 60, maxCostUsd: 1, turns: 0 });
+  return store;
+}
+
+test("finishOpenRun ends a queued or running row and reports it", async () => {
+  assert.deepEqual([...OPEN_RUN_STATUSES], ["queued", "running"]);
+  assert.ok(Object.isFrozen(OPEN_RUN_STATUSES));
+  for (const open of ["queued", "running"]) {
+    const s = storeWith(open);
+    assert.equal(await s.finishOpenRun("r1", "failed", 1, "timeout:x"), true);
+    assert.equal(s.runs.get("r1").status, "failed");
+    assert.equal(s.runs.get("r1").turns, 1);
+    assert.deepEqual(s.finished.get("r1"), { status: "failed", turns: 1, error: "timeout:x" });
+  }
+});
+
+test("finishOpenRun leaves an ended row as it is and reports false", async () => {
+  for (const ended of ["succeeded", "failed", "limit_hit", "cancelled"]) {
+    const s = storeWith(ended);
+    assert.equal(await s.finishOpenRun("r1", "succeeded", 3), false, ended);
+    assert.equal(s.runs.get("r1").status, ended);
+    assert.equal(s.runs.get("r1").turns, 0);
+    assert.equal(s.finished.has("r1"), false);
+  }
+});
+
+test("finishOpenRun: of two ends in a row the second reports false and keeps the first (the race is proven on Postgres)", async () => {
+  const s = storeWith("running");
+  const [a, b] = await Promise.all([s.finishOpenRun("r1", "cancelled", 0), s.finishOpenRun("r1", "succeeded", 1)]);
+  assert.deepEqual([a, b], [true, false]);
+  assert.equal(s.runs.get("r1").status, "cancelled");
+});
+
+test("finishOpenRun: a missing row is false; an open status is refused before any write", async () => {
+  const s = storeWith("running");
+  assert.equal(await s.finishOpenRun("nope", "succeeded", 0), false);
+  for (const bad of ["queued", "running", "bogus"]) {
+    await assert.rejects(s.finishOpenRun("r1", bad, 0), /finish-status-not-an-end/);
+  }
+  assert.equal(s.runs.get("r1").status, "running");
+});
+
+test("finishOpenRun: a store failure throws and writes nothing", async () => {
+  const s = storeWith("running");
+  s.failFinishOpenTimes = 1;
+  await assert.rejects(s.finishOpenRun("r1", "succeeded", 1), /store-down/);
+  assert.equal(s.runs.get("r1").status, "running");
+  assert.equal(await s.finishOpenRun("r1", "succeeded", 1), true);
+});
