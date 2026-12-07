@@ -95,6 +95,9 @@ test("AT2: a rule from an unselected module, or from a level not selected, is ne
     "SM-07-L1 \u2013 F2-1 raw fetch",
     "SM-07: F2-1: raw fetch",
     "[SM-07] SM-02-L2: x",
+    "[SM-03-L1] [F2-1234] raw fetch (an id-like token the catalogue lacks)",
+    "SM-03-L1: see sm-02-l2 (an id in another case)",
+    "SM-03-L1: and SM-99 too",
   ]) {
     const g = gateFindings(cr(finding("high", evidence), off), pack, H);
     assert.equal(g.effective, "CHANGES_REQUESTED", evidence);
@@ -104,7 +107,9 @@ test("AT2: a rule from an unselected module, or from a level not selected, is ne
   // A low finding of an unselected module changes nothing; the input verdict is never changed.
   const v = cr(finding("low", "SM-07-L1: note"));
   const before = structuredClone(v);
-  assert.equal(gateFindings(v, pack, H).effective, "PASS");
+  const lowGate = gateFindings(v, pack, H);
+  assert.equal(lowGate.effective, "PASS");
+  assert.deepEqual([lowGate.blocking.length, lowGate.advisory.length], [1, 0], "a low finding is never moved (Codex PR398-r1)");
   assert.deepEqual(v, before);
   // The gate takes only a genuine pack and a valid verdict.
   assert.equal(code(() => gateFindings(v, { ...pack }, H)), "bad_input");
@@ -179,6 +184,9 @@ test("AT5: a catalogue or selection outside the shape is refused, never half-rea
     ["a variation selector", (c) => { c.modules[0].checks[0].check = "Secret scan finds nothing.\u{E0101}\u{E0102}"; }],
     ["a variation selector FE0F", (c) => { c.modules[0].checks[0].check = "Secret scan finds nothing.\uFE0F"; }],
     ["no floor F3", (c) => { c.modules = c.modules.filter((m) => m.id !== "F3"); }],
+    ["a selectable module posing as opt-in (Codex PR398-r1)", (c) => { const m = c.modules.find((x) => x.id === "SM-02"); m.kind = "opt_in"; m.checks = m.lite.checks; }],
+    ["an opt-in module posing as selectable", (c) => { c.modules.find((x) => x.id === "SM-C1").kind = "selectable"; }],
+    ["a floor module of another kind", (c) => { c.modules.find((x) => x.id === "F1").kind = "selectable"; }],
     ["an over-long check", (c) => { c.modules[0].checks[0].check = "x".repeat(1001); }],
   ];
   for (const [name, change] of cases) {

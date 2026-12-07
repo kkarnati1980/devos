@@ -98,6 +98,10 @@ export function buildRulePack(catalogue: unknown, selection: unknown): RulePack 
       const id = own(m, "id");
       if (typeof id !== "string" || !MODULE_ID_RE.test(id)) return bad("the catalogue has a module id outside F1–F3, SM-01–SM-18, SM-C1–SM-C3");
       if (byId.has(id)) return bad("the catalogue holds a module twice");
+      // Codex PR398-r1: the kind is fixed by the id, so a selectable module cannot pose as a flat opt-in list.
+      const kind = own(m, "kind");
+      const want = id.startsWith("F") ? "floor" : id.startsWith("SM-C") ? "opt_in" : "selectable";
+      if (kind !== want) return bad(`${id} is not of kind ${want}`);
       byId.set(id, m);
     }
     const offChecks = new Set<string>();
@@ -150,8 +154,13 @@ const ID = String.raw`(?:F[1-3]|SM-(?:0[1-9]|1[0-8]|C[1-3]))(?:-[LF]?[0-9]{1,3})
 const WHOLE = String.raw`${ID}(?![\w-])`;
 const LEAD = new RegExp(String.raw`^\s*\[?\s*(${WHOLE}(?:\s*(?:,|/|\band\b)\s*${WHOLE})*)\s*(?:\]|[:–—-])`);
 const ONE = new RegExp(ID, "g");
-/** Every whole id anywhere in a text (look-behind and look-ahead: never part of a longer id). */
-const ANY = new RegExp(String.raw`(?<![\w-])${WHOLE}`, "g");
+/**
+ * Codex PR398-r1 (design note "Advisory only when known to be off", widened): every id-like token anywhere in a text,
+ * in any case and of any length (`F2-1234`, `sm-02-l2`, `SM-99`), not only well-formed catalogue ids. A token is off only
+ * when it is exactly a known-off id, so any other id-like token, malformed or unknown, keeps the finding blocking.
+ */
+const ID_LIKE = /(?<![\w-])(?:F\d+|SM-[A-Za-z0-9]+)(?:-[A-Za-z]?\d+)*(?![\w-])/gi;
+const STRICT = new RegExp(String.raw`^${ID}$`);
 /** The module or check ids a finding's evidence cites at its start (decision 4); [] when it cites none. */
 export function citedIds(evidence: string): string[] {
   if (typeof evidence !== "string") return [];
@@ -180,7 +189,7 @@ export interface GatedVerdict { effective: "PASS" | "CHANGES_REQUESTED"; blockin
 export function gateFindings(verdict: Verdict, pack: RulePack, head: string): GatedVerdict {
   const known = typeof pack === "object" && pack !== null ? PACKS.get(pack) : undefined;
   if (known === undefined) return bad("pack was not made by buildRulePack");
-  const off = (id: string): boolean => known.modules.has(moduleOf(id)) || known.checks.has(id);
+  const off = (id: string): boolean => STRICT.test(id) && (known.modules.has(moduleOf(id)) || known.checks.has(id));
   let findings: Finding[];
   try {
     findings = parseVerdict(verdict, head).findings;
@@ -192,8 +201,9 @@ export function gateFindings(verdict: Verdict, pack: RulePack, head: string): Ga
   for (const f of findings) {
     const cited = citedIds(f.evidence);
     // Third pre-review: an on id anywhere in the evidence (`[SM-07-L1] [F2-1] ...`) keeps the finding blocking.
-    const anywhere = f.evidence.match(ANY) ?? [];
-    if (cited.length > 0 && cited.every(off) && anywhere.every(off)) advisory.push({ ...f, severity: "low" });
+    const anywhere = f.evidence.match(ID_LIKE) ?? [];
+    // Codex PR398-r1: only a high or medium finding moves; a low finding stays in `blocking` as it is.
+    if (f.severity !== "low" && cited.length > 0 && cited.every(off) && anywhere.every(off)) advisory.push({ ...f, severity: "low" });
     else blocking.push(f);
   }
   const effective = blocking.some((f) => f.severity !== "low") ? "CHANGES_REQUESTED" : "PASS";
