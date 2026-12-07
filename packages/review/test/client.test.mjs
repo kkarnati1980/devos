@@ -214,3 +214,13 @@ test("Codex PR392-r1 (pre-review): a verdict the store could not keep is bad_ver
     assert.equal(stored, 0);
   }
 });
+
+test("Codex PR392-r2: the client accepts every contract path the prompt builder accepts (one rule)", async () => {
+  const { CONTRACT_PATH_PATTERN } = await import("../dist/index.js");
+  assert.equal(typeof CONTRACT_PATH_PATTERN, "string");
+  const long = `docs/modules/${"M".repeat(80)}.md`;
+  assert.equal(parseReviewRequest({ ...REQ, contract: long }).contract, long);
+  for (const bad of [`docs/modules/${"M".repeat(81)}.md`, "docs/modules/a/b.md", "docs/x.md"]) {
+    assert.throws(() => parseReviewRequest({ ...REQ, contract: bad }), (e) => e instanceof ReviewError && e.code === "bad_input");
+  }
+});

@@ -6,6 +6,9 @@ import { createConnection } from "node:net";
 import { types } from "node:util";
 import { ReviewError } from "./errors.js";
 import { SHA_PATTERN, parseVerdict, type Verdict } from "./verdict.js";
+import { CONTRACT_PATH_PATTERN } from "./prompt.js";
+
+export { CONTRACT_PATH_PATTERN };
 
 /** Decision 8: the review call's timeout, as the bootstrap runner (900 s). */
 export const REVIEW_TIMEOUT_MS = 900_000;
@@ -19,8 +22,6 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 export const MAX_REPLY_BYTES = 4 * 1_048_576;
 /** A project slug as M2.4 creates it. */
 export const SLUG_PATTERN = "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$";
-/** A module contract path inside the project repo. */
-export const CONTRACT_PATH_PATTERN = "^docs/modules/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\\.md$";
 // Design note "No exported value is validation state": only pattern strings are exported; validation uses these
 // private RegExps, which no importer can recompile.
 const SLUG_RE = new RegExp(SLUG_PATTERN);
