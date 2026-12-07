@@ -162,6 +162,15 @@ class Run {
   #keyPut: Promise<unknown> | null = null;
   /** Whether the key copy has settled (the sweep frees a held run only then). */
   #keySettled = false;
+  /** The newest key removal (cleanup's or reclaim's) until it settles, so reclaim never runs beside one (pre-review c2-a, low). */
+  #keyRemoving: Promise<void> | null = null;
+  #removeKey(): Promise<boolean> {
+    const raw = Promise.resolve().then(() => this.l.keys.remove(this.runId));
+    const settled = raw.then(() => undefined, () => undefined);
+    this.#keyRemoving = settled;
+    void settled.then(() => { if (this.#keyRemoving === settled) this.#keyRemoving = null; });
+    return this.l.bounded(raw).then((v) => v !== "timeout", () => false);
+  }
   /** When the run was admitted, on the run's monotonic clock: the sweep frees a held run only once it is this old. */
   readonly bornAt: number;
   constructor(readonly runId: string, private readonly l: Launcher) { this.bornAt = l.clock.now(); }
@@ -361,18 +370,21 @@ class Run {
    */
   async reclaim(ageMs: number): Promise<boolean> {
     if (this.state !== "cleanup-failed" || this.#reclaiming) return false;
-    if (this.l.clock.now() - this.bornAt < ageMs) return false;
-    if (this.#pending.size > 0 || this.#step !== null) return false;
-    if (this.#keyStarted && !this.#keySettled) return false;
+    // "Older than" the cap plus 5 minutes (pre-review c2-a, nit): the age itself is not enough.
+    if (this.l.clock.now() - this.bornAt <= ageMs) return false;
+    // A run held for good is not silent (pre-review c2-a, nit): each sweep that cannot free it logs why.
+    const held = (why: string): boolean => {
+      try { this.l.log({ runId: this.runId, event: "sweep-failed", reason: `reclaim-${why}` }); } catch { /* best effort */ }
+      return false;
+    };
+    if (this.#pending.size > 0 || this.#step !== null) return held("pending");
+    if (this.#keyStarted && (!this.#keySettled || this.#keyRemoving !== null)) return held("key-pending");
     this.#reclaiming = true;
     try {
       if (this.#keyStarted) {
-        const removed = await this.l
-          .bounded(Promise.resolve().then(() => this.l.keys.remove(this.runId)))
-          .then((v) => v !== "timeout", () => false);
-        if (!removed) return false;
+        if (!(await this.#removeKey())) return held("key");
       }
-      if (!(await this.#confirmGone(1).catch(() => false))) return false;
+      if (!(await this.#confirmGone(1).catch(() => false))) return held("label");
       this.state = "ended";
       try { this.l.log({ runId: this.runId, event: "swept", reason: this.reason ?? "unknown" }); } catch { /* best effort */ }
       this.l.release(this);
@@ -444,10 +456,7 @@ class Run {
         // write or remove `<runId>`'s key after the slot or the id is freed.
         const copied = await this.l.bounded(this.#keyPut.then(() => "settled" as const, () => "settled" as const));
         if (copied === "timeout") confirmed = false;
-        const removed = await this.l
-          .bounded(Promise.resolve().then(() => this.l.keys.remove(this.runId)))
-          .then((v) => v !== "timeout", () => false);
-        if (!removed) confirmed = false;
+        if (!(await this.#removeKey())) confirmed = false;
       }
     } catch {
       confirmed = false;
@@ -605,7 +614,7 @@ export class Launcher {
         const created = m ? Date.parse(m[3] as string) : Number.NaN;
         if (!m || m[1] !== id || !UUID.test(m[2] as string) || !Number.isFinite(created)) { fail(`${k.kind}-inspect`); continue; }
         const runId = m[2] as string;
-        if (this.#wallNow() - created < ageMs || live(runId)) continue;
+        if (this.#wallNow() - created <= ageMs || live(runId)) continue;
         if ((await ask([...k.rm, id])) === null) { fail(`${k.kind}-rm`); continue; }
         out.removed.push(id);
         try { this.log({ runId, event: "swept", reason: k.kind }); } catch { /* best effort */ }

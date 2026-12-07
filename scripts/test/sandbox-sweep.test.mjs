@@ -79,12 +79,13 @@ test("AT9: the sweep removes labelled containers and networks older than the cap
     [id("4"), { kind: "network", run: run(2), created: NOW - 1_000 }],
     [id("5"), { kind: "container", run: undefined, created: NOW - 10 * AGE }],
     [id("6"), { kind: "network", run: undefined, created: NOW - 10 * AGE }],
+    [id("7"), { kind: "container", run: run(3), created: NOW - AGE }],
   ]);
   const fd = fakeDocker(objs);
   const { l, logs } = launcher(fd);
   const r = await l.sweep();
   assert.deepEqual(r, { removed: [id("1"), id("2")], freed: [], failed: 0 });
-  assert.deepEqual([...objs.keys()], [id("3"), id("4"), id("5"), id("6")], "young and unlabelled objects are kept");
+  assert.deepEqual([...objs.keys()], [id("3"), id("4"), id("5"), id("6"), id("7")], "young (exactly the age included) and unlabelled objects are kept");
   // Every listing carries the label filter, so nothing unlabelled is ever listed, inspected or removed.
   const lists = fd.calls.filter((a) => a[0] === "ps" || (a[0] === "network" && a[1] === "ls"));
   assert.equal(lists.length, 2);
@@ -161,14 +162,14 @@ test("AT9 (design note \"A held run is freed by age, never by a guess\"): a clea
   assert.ok(objs.has(id("c")), "the late network is there");
   const removesBefore = keys.removes.length;
   // Before the run is older than the cap plus 5 minutes, the sweep leaves it held and its young network in place.
-  l.clock.t = held.bornAt + AGE - 1;
+  l.clock.t = held.bornAt + AGE;
   assert.deepEqual(await l.sweep(), { removed: [], freed: [], failed: 0 });
   assert.equal(held.state, "cleanup-failed");
   assert.equal(l.held, 1);
   assert.ok(objs.has(id("c")));
   assert.equal(keys.removes.length, removesBefore, "no key removal before the run has aged out");
-  // Once aged out: its key removal is confirmed, its label check finds the network and removes it by id, and it is freed.
-  l.clock.t = held.bornAt + AGE;
+  // Once older than that: its key removal is confirmed, its label check finds the network and removes it by id, and it is freed.
+  l.clock.t = held.bornAt + AGE + 1;
   const r = await l.sweep();
   assert.deepEqual(r.freed, [run(1)]);
   assert.equal(held.state, "ended");
@@ -197,7 +198,7 @@ test("AT9: a held run whose key removal or label check is not proved stays held"
     assert.equal(held.state, "cleanup-failed", what);
     fail = true;
     if (what === "key removal fails") keys.remove = async () => { throw new Error("busy"); };
-    l.clock.t = held.bornAt + AGE;
+    l.clock.t = held.bornAt + AGE + 1;
     const r = await l.sweep();
     assert.deepEqual(r.freed, [], what);
     assert.equal(held.state, "cleanup-failed", what);
@@ -214,7 +215,7 @@ test("AT9: a held run whose key copy has not settled is not freed", async () => 
   const held = l.runs.get(run(1));
   for (let i = 0; i < 400 && held.state !== "cleanup-failed"; i++) await new Promise((r) => setTimeout(r, 5));
   assert.equal(held.state, "cleanup-failed");
-  l.clock.t = held.bornAt + AGE;
+  l.clock.t = held.bornAt + AGE + 1;
   assert.deepEqual((await l.sweep()).freed, []);
   assert.equal(held.state, "cleanup-failed");
   release();
@@ -241,4 +242,38 @@ test("AT9: one sweep at a time; startSweeps runs one now and on its interval unt
   const after = fd.calls.filter((c) => c[0] === "ps").length;
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(fd.calls.filter((c) => c[0] === "ps").length, after, "no sweep after stop");
+});
+
+test("AT9: a held run with a driver call still pending, or a key removal still running, is not freed until it settles", async (t) => {
+  // A `network create` that never answers: the launcher cuts it at its backstop (an indeterminate end) and cleanup's drain
+  // gives up at the call limit, so the run is held while the driver's call is still pending.
+  // The launcher's backstop timers are unref'd (the socket server holds the event loop in production), so the case holds it.
+  const keep = setInterval(() => undefined, 1_000);
+  t.after(() => clearInterval(keep));
+  let finish;
+  const fd = fakeDocker(new Map(), (a) => (a[0] === "network" && a[1] === "create" ? new Promise((r) => { finish = r; }) : null));
+  const { l, logs, keys } = launcher(fd, { callTimeoutMs: 20 });
+  await l.handle(start(1));
+  const held = l.runs.get(run(1));
+  for (let i = 0; i < 600 && held.state !== "cleanup-failed"; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(held.state, "cleanup-failed");
+  l.clock.t = held.bornAt + AGE + 1;
+  assert.deepEqual((await l.sweep()).freed, [], "a pending driver call keeps the run held");
+  assert.deepEqual(logs.at(-1), { runId: run(1), event: "sweep-failed", reason: "reclaim-pending" });
+  // The call settles; now a key removal that hangs keeps it held, and a second sweep does not start another removal.
+  finish({ code: 1, stdout: "", timeout: false });
+  await new Promise((r) => setTimeout(r, 5));
+  let unblock;
+  let started = 0;
+  keys.remove = () => { started += 1; return new Promise((r) => { unblock = r; }); };
+  assert.deepEqual((await l.sweep()).freed, [], "a key removal past its limit keeps the run held");
+  assert.deepEqual(logs.at(-1), { runId: run(1), event: "sweep-failed", reason: "reclaim-key" });
+  assert.deepEqual((await l.sweep()).freed, []);
+  assert.deepEqual(logs.at(-1), { runId: run(1), event: "sweep-failed", reason: "reclaim-key-pending" });
+  assert.equal(started, 1, "no removal runs beside one still in flight");
+  unblock();
+  await new Promise((r) => setTimeout(r, 5));
+  keys.remove = async () => undefined;
+  assert.deepEqual((await l.sweep()).freed, [run(1)]);
+  assert.equal(l.held, 0);
 });
