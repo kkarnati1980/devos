@@ -103,7 +103,7 @@ test("DB: finishOpenRun ends only an open row, in one conditional write, and rep
   const end = (await db.run.findUnique({ where: { id: h.runId } })).status;
   assert.equal(end, res[0] ? "succeeded" : "limit_hit");
 
-  // An open status is refused before any write; another project's row is untouched.
+  // An open status is refused before any write; a missing row is false.
   await assert.rejects(store.finishOpenRun(f.runId, "running", 0), /finish-status-not-an-end/);
   assert.equal(await store.finishOpenRun("00000000-0000-0000-0000-000000000000", "succeeded", 0), false);
 });

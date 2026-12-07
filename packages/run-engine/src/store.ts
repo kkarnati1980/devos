@@ -163,10 +163,12 @@ export class MemoryRunStore implements RunStore {
     if (r) Object.assign(r, { status, turns });
     this.finished.set(runId, { status, turns, error });
   }
+  /** Test hook: throw on the next n finishOpenRun calls (separate from finishRun's). */
+  failFinishOpenTimes = 0;
   async finishOpenRun(runId: string, status: RunStatus, turns: number, error?: string) {
     assertEndStatus(status);
-    if (this.failFinishTimes > 0) {
-      this.failFinishTimes -= 1;
+    if (this.failFinishOpenTimes > 0) {
+      this.failFinishOpenTimes -= 1;
       throw new Error("store-down");
     }
     const r = this.runs.get(runId);

@@ -32,7 +32,7 @@ test("finishOpenRun leaves an ended row as it is and reports false", async () =>
   }
 });
 
-test("finishOpenRun: the second of two ends reports false and keeps the first", async () => {
+test("finishOpenRun: of two ends in a row the second reports false and keeps the first (the race is proven on Postgres)", async () => {
   const s = storeWith("running");
   const [a, b] = await Promise.all([s.finishOpenRun("r1", "cancelled", 0), s.finishOpenRun("r1", "succeeded", 1)]);
   assert.deepEqual([a, b], [true, false]);
@@ -50,7 +50,7 @@ test("finishOpenRun: a missing row is false; an open status is refused before an
 
 test("finishOpenRun: a store failure throws and writes nothing", async () => {
   const s = storeWith("running");
-  s.failFinishTimes = 1;
+  s.failFinishOpenTimes = 1;
   await assert.rejects(s.finishOpenRun("r1", "succeeded", 1), /store-down/);
   assert.equal(s.runs.get("r1").status, "running");
   assert.equal(await s.finishOpenRun("r1", "succeeded", 1), true);
