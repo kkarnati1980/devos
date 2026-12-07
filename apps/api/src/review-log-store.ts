@@ -12,7 +12,8 @@ const SHA = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 /** M3.4-a2's finding id rule (`rounds.ts`). */
 const FINDING = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
-const MAX_ROUND = 1000;
+/** M3.4-a2's `parseHistory` reads at most 200 rounds; a round index the history could never hold is refused. */
+const MAX_ROUND = 200;
 const PG_INT_MAX = 2_147_483_647;
 /** A PR's log is at most 200 rounds of at most 100 findings with a few entries each; more is refused, never truncated. */
 const MAX_ROWS = 50_000;
@@ -129,7 +130,19 @@ export class PrismaReviewLogStore {
       // append-only, so an entry the fold would refuse (a late response after its ruling, a finding the verdict does
       // not have, a response to a round still running) would break the PR's history for good.
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${`review_log:${pr.projectId}:${pr.prNumber}`}))) AS l`;
-      if (entry.kind !== "round" && entry.kind !== "tiebreak") {
+      if (entry.kind === "round" || entry.kind === "tiebreak") {
+        // Pre-review r2 L2: a run entry names a run of this PR's own project.
+        const own: { found: number }[] = await tx.$queryRaw`
+          SELECT 1 AS found FROM "run" WHERE "id" = ${entry.runId}::uuid AND "project_id" = ${pr.projectId}::uuid`;
+        if (own.length === 0) throw new ReviewLogError("review-log-invalid");
+      }
+      if (entry.kind === "round") {
+        // Pre-review r2 L1: a new review round is the next round index (rounds 0..n-1 with no gap).
+        const n: { n: number }[] = await tx.$queryRaw`
+          SELECT count(*)::int AS n FROM "review_log"
+          WHERE "project_id" = ${pr.projectId}::uuid AND "pr_number" = ${pr.prNumber} AND "kind" = 'round' AND "round" < ${entry.round}`;
+        if (Number(n[0]?.n) !== entry.round) throw new ReviewLogError("review-log-conflict");
+      } else if (entry.kind !== "tiebreak") {
         const loaded = await load(tx, pr);
         const lastHead = [...loaded.entries].reverse().find((e): e is Extract<LogEntry, { kind: "round" }> => e.kind === "round")?.head ?? "0".repeat(40);
         const known = loaded.entries.some((e) => same(e, entry));

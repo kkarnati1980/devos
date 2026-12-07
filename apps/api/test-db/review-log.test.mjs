@@ -53,12 +53,15 @@ test("an entry written twice is one row; a different entry under the same key or
   assert.equal(await store.append(pr, { ...entry }), "existing");
   await assert.rejects(store.append(pr, { ...entry, head: sha() }), { code: "review-log-conflict" });
   await assert.rejects(store.append(pr, { ...entry, round: 1 }), { code: "review-log-conflict" }); // same run and decision
+  await assert.rejects(store.append(pr, { kind: "round", round: 3, head, runId: await run(p, "queued"), jobKey: key() }), { code: "review-log-conflict" }); // a gap
+  const foreign = await project();
+  await assert.rejects(store.append(pr, { kind: "round", round: 1, head, runId: await run(foreign, "queued"), jobKey: key() }), { code: "review-log-invalid" });
   await assert.rejects(store.append(pr, { kind: "response", round: 0, finding: "F 1", response: "accepted" }), { code: "review-log-invalid" });
   const [{ n }] = await db.$queryRaw`SELECT count(*)::int AS n FROM "review_log" WHERE "project_id" = ${p.id}::uuid`;
   assert.equal(n, 1);
-  await assert.rejects(db.$executeRaw`UPDATE "review_log" SET "round" = 5 WHERE "project_id" = ${p.id}::uuid`);
-  await assert.rejects(db.$executeRaw`DELETE FROM "review_log" WHERE "project_id" = ${p.id}::uuid`);
-  await assert.rejects(db.$executeRaw`TRUNCATE "review_log"`);
+  await assert.rejects(db.$executeRaw`UPDATE "review_log" SET "round" = 5 WHERE "project_id" = ${p.id}::uuid`, /append-only/);
+  await assert.rejects(db.$executeRaw`DELETE FROM "review_log" WHERE "project_id" = ${p.id}::uuid`, /append-only/);
+  await assert.rejects(db.$executeRaw`TRUNCATE "review_log"`, /append-only/);
   // A new decision that reuses a logged run is refused too (one run, one decision).
   await assert.rejects(store.append(pr, { kind: "round", round: 1, head, runId, jobKey: key() }), { code: "review-log-conflict" });
   const [{ m }] = await db.$queryRaw`SELECT count(*)::int AS m FROM "review_log" WHERE "project_id" = ${p.id}::uuid`;
