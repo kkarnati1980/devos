@@ -19,14 +19,14 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 /**
  * Codex PR392-r1 (medium): the cap is derived from the largest verdict M3.4 accepts, so a valid paid verdict is never
  * `too_large`. Its strings hold at most 4 000 + 100 × (300 + 2 000 + 2 000) = 434 000 characters, and JSON writes one
- * character as at most 6 bytes (`\uXXXX`), so 2 604 000 bytes; 4 MiB leaves room for the keys and the numbers (c1's answer is exactly `ok` and `verdict`; the usage
- * key, which M1.5's cost tags need, is added to the answer and to `readAnswer` together in c2).
+ * character as at most 6 bytes (`\uXXXX`), so 2 604 000 bytes; 4 MiB leaves room for the keys and the numbers (the answer is exactly `ok`, `usage` and `verdict`;
+ * the usage key, which M1.5's cost tags need, was added in c2-a).
  */
 export const MAX_REPLY_BYTES = 4 * 1_048_576;
 /**
  * The answer's schema sizes (design note "JSON text is bounded before it is parsed"): answer, verdict, findings and a
- * finding are 4 levels; 103 objects and arrays; at most 503 commas (1 in the answer, 3 in the verdict, 99 between 100
- * findings and 4 in each finding).
+ * finding are 4 levels; 104 objects and arrays (the usage object included); at most 508 commas (2 in the answer, 4 in
+ * the usage, 3 in the verdict, 99 between 100 findings and 4 in each finding).
  */
 const ANSWER_BOUNDS = { depth: 4, containers: 104, separators: 508, length: MAX_REPLY_BYTES } as const;
 /**
@@ -272,7 +272,7 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   // The injected result is read once, inside a try: an accessor, a Proxy, a throwing read or an unknown shape is
   // `bad_reply`, never a throw (a thrown job could be retried by the run engine, a second paid review).
   // The shape is exact per status, by own key (design note "Presence is an own key, never a value"): an error result has
-  // exactly `status` and `reason`, a verdict result exactly `status` and `verdict`. An own `reason: undefined` beside a
+  // exactly `status` and `reason` (plus `usage` for `bad_verdict`), a verdict result exactly `status`, `verdict` and `usage`. An own `reason: undefined` beside a
   // verdict is an extra key, so `bad_reply`.
   let r: Map<string, unknown>;
   // M3.4-c2-a: a verdict result also has exactly `usage`; a `bad_verdict` error carries `usage` (that review was paid for).

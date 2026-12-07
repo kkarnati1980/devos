@@ -268,13 +268,47 @@ test("a run delivered again after its worker died mid-call never calls again, an
   const call = async () => { calls++; return { status: "error", reason: "closed" }; };
   // The worker wrote the marker and died during the call: the run is running, its last event is review-calling.
   store.runs.get("run-1").status = "running";
-  await store.appendEvent({ runId: "run-1", seq: 1, ts: Date.now(), type: "status", payload: { status: "review-calling" } });
+  await store.appendEvent({ runId: "run-1", seq: 1, ts: Date.now(), type: "status", payload: { status: "review-calling", headSha: HEAD, round: 2 } });
   const again = await runReview(deps(store, call), job());
   assert.equal(calls, 0);
   assert.deepEqual(again, { status: "failed", reason: "review-interrupted", errorType: "provider_error", retryable: false, storeErrors: 0 });
   assert.equal(store.costs.length, 1);
   assert.equal(store.costs[0].usd, 0.12);
   assert.equal(store.runs.get("run-1").status, "failed");
+  // AT9: the interrupted call's error is stored for the head and round its marker named.
+  const errEv = store.events.filter((e) => e.runId === "run-1" && e.type === "error");
+  assert.deepEqual(errEv.map((e) => e.payload), [{ reason: "review-interrupted", headSha: HEAD, round: 2 }]);
+});
+
+test("the marker names the head and round; a run whose error was recorded but not finished keeps that reason", async () => {
+  const store = seeded();
+  const failingFinish = store.finishRun.bind(store);
+  let finishCalls = 0;
+  store.finishRun = async (...a) => { finishCalls++; if (finishCalls === 1) throw new Error("db down"); return failingFinish(...a); };
+  const out = await runReview(deps(store, async () => ({ status: "error", reason: "timeout" })), job({ round: 3 }));
+  assert.equal(out.reason, "review-timeout");
+  assert.deepEqual(store.events[0].payload, { status: "review-calling", headSha: HEAD, round: 3 });
+  let calls = 0;
+  const again = await runReview(deps(store, async () => { calls++; return { status: "error", reason: "closed" }; }), job({ round: 3 }));
+  assert.equal(calls, 0);
+  assert.deepEqual(again, { status: "already_finished", runStatus: "failed" });
+  assert.equal(store.finished.get("run-1").error, "review-timeout");
+  assert.equal(store.errors.length, 1);
+  assert.equal(store.events.filter((e) => e.type === "error").length, 1);
+});
+
+test("a job refused by the client is refused before the marker: round bounds and a request that is not a plain object", async () => {
+  const proto = Object.create({ base: BASE }); Object.assign(proto, { head: HEAD, contract: REQ.contract, kind: "review" });
+  const accessor = { ...REQ }; Object.defineProperty(accessor, "head", { get: () => HEAD, enumerable: true });
+  for (const over of [{ round: 1000 }, { round: -0 }, { request: proto }, { request: accessor }, { request: new Proxy({ ...REQ }, {}) }]) {
+    const store = seeded();
+    let calls = 0;
+    const out = await runReview(deps(store, async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; }), job(over));
+    assert.equal(calls, 0);
+    assert.equal(out.status, "failed");
+    assert.equal(out.errorType, "missing_input");
+    assert.equal(store.events.length, 0, JSON.stringify(Object.keys(over)));
+  }
 });
 
 test("M1.5's pre-run checks: a paused project, a run that is not queued, or no run row never spends", async () => {

@@ -3,6 +3,7 @@
 // final `error` the queue dead-letters. Nothing here retries a call (decision 8: a review costs money).
 import { ReviewError, parseReviewRequest, runReviewJob, type ReviewJobCommit, type ReviewJobDeps, type ReviewJobOutcome, type ReviewUsage } from "@devos/review";
 import type { CodexPrice, RunErrorType, RunStore } from "@devos/run-engine";
+import { types } from "node:util";
 
 /** The kinds of call the host review service answers (decision 8). c2-a sends `review`; c2-b adds the others. */
 export type ReviewCallKind = "review" | "challenge" | "tie-break";
@@ -45,7 +46,24 @@ export type ReviewRunResult =
   | { status: "failed"; reason: string; errorType: RunErrorType; retryable: false; storeErrors: number; usage?: ReviewUsage; unstored?: Unstored };
 
 /** Reasons where the request never reached Codex, so nothing was spent. */
-const UNSPENT: ReadonlySet<string> = new Set(["refused", "bad_call", "bad_input"]);
+const UNSPENT: ReadonlySet<string> = new Set(["refused", "bad_call", "bad_project", "lookup_failed"]);
+/** M3.4-b's round bound, as c1's `runReviewJob` checks it. */
+const MAX_ROUND = 1000;
+
+/**
+ * The job's request read once into a plain frozen copy (own data properties of a plain object, no Proxy), so the checks
+ * before the marker and `runReviewJob` after it see the same value and nothing is refused only after the marker.
+ */
+function copyRequest(request: unknown): Record<string, unknown> | null {
+  if (typeof request !== "object" || request === null || types.isProxy(request) || Object.getPrototypeOf(request) !== Object.prototype) return null;
+  const out: Record<string, unknown> = {};
+  for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(request))) {
+    if (!("value" in d) || !d.enumerable) return null;
+    out[k] = d.value;
+  }
+  if (Object.getOwnPropertySymbols(request).length > 0) return null;
+  return Object.freeze(out);
+}
 /** The event a run writes before its one call; a run that already has events never calls again (worker crash, stall). */
 export const CALL_STARTED = "review-calling";
 /** The event a run writes once its verdict is stored (main path or a repeat delivery's store). */
@@ -89,21 +107,22 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   if (await store.isProjectPaused(row.projectId)) return { status: "paused" };
   // The round, the request and the kind are checked before the marker, so a bad job never looks like an interrupted,
   // possibly paid call.
-  if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0) return fail(store, runId, "missing_input", "bad_input", {});
+  if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0 || Object.is(round, -0) || round >= MAX_ROUND) return fail(store, runId, "missing_input", "bad_input", {});
   // The job's request is the commit without a project (c1 v4): the slug is looked up from the run row's project, once,
   // here, before the marker, so a failed lookup spends nothing and leaves no event. The request is checked with that slug.
-  if (typeof request !== "object" || request === null || Object.prototype.hasOwnProperty.call(request, "projectSlug")) return fail(store, runId, "missing_input", "bad_input", {});
+  const req = copyRequest(request);
+  if (!req || Object.prototype.hasOwnProperty.call(req, "projectSlug")) return fail(store, runId, "missing_input", "bad_input", {});
   let slug: string;
   try { slug = await deps.slugOf(projectId); } catch { return { status: "lookup_failed" }; }
   let headSha: string;
-  try { headSha = parseReviewRequest({ ...(request as object), projectSlug: slug }).head; } catch (e) { return fail(store, runId, "missing_input", e instanceof ReviewError ? e.code : "bad_input", {}); }
+  try { headSha = parseReviewRequest({ ...req, projectSlug: slug }).head; } catch (e) { return fail(store, runId, "missing_input", e instanceof ReviewError ? e.code : "bad_input", {}); }
   let tag: "review" | "standard_selection";
   try { tag = reviewTag(kind); } catch { return fail(store, runId, "missing_input", "bad_kind", {}); }
   if (kind !== "review") return fail(store, runId, "missing_input", "kind_not_supported", {});
   // A failed marker write (another worker took seq 1, or the store is down) ends this delivery without writing or
   // calling: the run belongs to whoever wrote the marker, and nothing was spent. The marker comes before
   // `markRunning`, so a delivery that does not own the run leaves the row exactly as it was.
-  try { await store.appendEvent({ runId, seq: 1, ts: Date.now(), type: "status", payload: { status: CALL_STARTED } }); } catch {
+  try { await store.appendEvent({ runId, seq: 1, ts: Date.now(), type: "status", payload: { status: CALL_STARTED, headSha, round } }); } catch {
     return { status: "failed", reason: "review-marker_failed", errorType: "internal", retryable: false, storeErrors: 1 };
   }
   // After the marker nothing may throw: a throw here would make the next delivery see a call that never happened.
@@ -113,7 +132,7 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   let out: ReviewJobOutcome;
   try {
     // The job gets the slug already looked up, so its own lookup cannot fail or answer another project after the marker.
-    out = await runReviewJob({ slugOf: async () => slug, call: deps.call, record: deps.record }, { projectId, round, request: request as ReviewJobCommit });
+    out = await runReviewJob({ slugOf: async () => slug, call: deps.call, record: deps.record }, { projectId, round, request: req as unknown as ReviewJobCommit });
   } catch (e) {
     // runReviewJob throws only for a bad job, before any call (checked above, so not expected): a final `missing_input`,
     // with every write caught, since the marker is already written.
@@ -183,12 +202,24 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     return { status: "succeeded", verdict: unstored.verdict.verdict, storeErrors };
   }
   if (run?.status === "failed" || run?.status === "cancelled" || run?.status === "limit_hit") return { status: "already_finished", runStatus: run.status };
+  if (!run) return { status: "already_finished", runStatus: "missing" };
+  // The main path already recorded its final error (an error event) but could not finish the row: finish it with that
+  // same reason, and write nothing else, so the row and the head's error event never disagree.
+  if (ev?.type === "error") {
+    const reason = (ev.payload as { reason?: unknown } | null)?.reason;
+    try { await store.finishRun(runId, "failed", 1, typeof reason === "string" ? reason : "review-interrupted"); } catch { /* retried by the next delivery */ }
+    return { status: "already_finished", runStatus: "failed" };
+  }
+  // The marker names the head and round of the call that was lost, so the interrupted error is stored for that SHA.
+  // Only the marker precedes the call's outcome events, so here the newest event is the marker itself.
+  const marker = ev?.type === "status" ? (ev.payload as { status?: unknown; headSha?: unknown; round?: unknown } | null) : null;
+  const at = marker && marker.status === CALL_STARTED && typeof marker.headSha === "string" && typeof marker.round === "number" ? { headSha: marker.headSha, round: marker.round } : undefined;
   // The lost worker may have run Codex: charge the fixed estimate unless the run already has a cost row (over-counting
   // a stalled worker that did write one is the safe direction, as M1.5's orphan rule).
   try {
     if ((await store.runCostUsd(runId)) <= 0) await store.addCost({ projectId: run?.projectId ?? job.projectId, runId, provider: "openai", model: "unknown", role: "reviewer", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, usd: deps.estimateUsd });
   } catch { /* counted by the final error below; a retry finds the run failed and leaves it */ }
-  return fail(store, runId, "provider_error", "interrupted", {});
+  return fail(store, runId, "provider_error", "interrupted", {}, { n: 0 }, undefined, 0, at);
 }
 
 async function fail(
