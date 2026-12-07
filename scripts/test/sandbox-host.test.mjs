@@ -243,4 +243,3 @@ test("AT8 (decision 5, Codex PR376-r2): the key source must be a regular file of
     rmSync(tmp, { recursive: true, force: true });
   }
 });
-

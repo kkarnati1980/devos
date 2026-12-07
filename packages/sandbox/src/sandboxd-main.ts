@@ -37,6 +37,8 @@ listenPrivate(server, SOCKET).then(() => {
   // Pre-review c1-b (low): once listening, a server error (an accept error such as EMFILE under a connection flood) is
   // logged and the launcher keeps serving, so the runs in flight still reach their cleanup. The connection cap is c2's.
   server.on("error", () => { process.stderr.write(`${JSON.stringify({ event: "sandboxd-server-error" })}\n`); });
+  // AT9 (decision 8): the sweep runs once now and every 10 minutes while the launcher serves.
+  launcher.startSweeps();
 }, () => {
   process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "listen" })}\n`);
   process.exit(1);

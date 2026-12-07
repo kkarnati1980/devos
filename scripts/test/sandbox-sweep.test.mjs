@@ -1,0 +1,244 @@
+// M3.1-c2-a (DEVOS-290, docs/modules/M3.1.md "Part c split"): the launcher's sweep (AT9), with a fake `docker` that
+// holds a table of labelled and unlabelled objects.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { Launcher } from "../../packages/sandbox/dist/index.js";
+
+const D = "a".repeat(64);
+const CAT = {
+  images: { builder: `ghcr.io/devos/sandbox-builder@sha256:${D}`, tester: `ghcr.io/devos/sandbox-tester@sha256:${D}`, architect: `ghcr.io/devos/sandbox-architect@sha256:${D}` },
+  proxyImage: `ghcr.io/devos/sandbox-egress@sha256:${D}`,
+  hosts: { builder: ["registry.npmjs.org"], tester: ["registry.npmjs.org"], architect: [] },
+  caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 },
+  worktreeRoot: "/srv/devos/worktrees",
+  modelKeyFile: "/root/.devos/sandbox/model-key",
+};
+const run = (n) => `0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f${n}`;
+const start = (n) => ({ op: "start", runId: run(n), projectSlug: "demo-app", worktree: "demo-app-t42", role: "builder" });
+const LABEL = "io.devos.sandbox.run";
+const NOW = Date.parse("2026-12-07T12:00:00Z");
+/** The cap (45 min) plus 5 minutes. */
+const AGE = 50 * 60_000;
+const id = (c) => c.repeat(64);
+const iso = (ms) => new Date(ms).toISOString().replace("Z", "123456Z");
+
+/**
+ * A fake docker with an object table: `objs` maps a full id to `{kind, run (label or undefined), created (ms)}`. Listings
+ * honour the label filter; inspections print the format the launcher asks for; `rm -f` removes the id. `over` may answer
+ * any call first (a malformed or failed result).
+ */
+function fakeDocker(objs, over = () => null) {
+  const calls = [];
+  const docker = async (argv) => {
+    calls.push(argv);
+    const o = over(argv);
+    if (o) return o;
+    const ok = (stdout = "") => ({ code: 0, stdout, timeout: false });
+    const kindOf = argv[0] === "network" ? "network" : "container";
+    if (argv[0] === "ps" || (argv[0] === "network" && argv[1] === "ls")) {
+      const f = argv.at(-1);
+      const want = f.startsWith(`label=${LABEL}=`) ? f.slice(`label=${LABEL}=`.length) : null;
+      return ok([...objs].filter(([, v]) => v.kind === kindOf && v.run !== undefined && (want === null || v.run === want)).map(([k]) => k).join("\n"));
+    }
+    if (argv[0] === "inspect" || (argv[0] === "network" && argv[1] === "inspect")) {
+      const v = objs.get(argv.at(-1));
+      if (!v) return { code: 1, stdout: "", timeout: false };
+      return ok(`${argv.at(-1)} ${v.run ?? "<no value>"} "${iso(v.created)}"\n`);
+    }
+    if (argv[0] === "rm" || (argv[0] === "network" && argv[1] === "rm")) {
+      for (const k of argv.slice(argv[0] === "rm" ? 2 : 3)) objs.delete(k);
+      return ok();
+    }
+    if (argv[0] === "image") return ok(JSON.stringify({ Env: [] }));
+    if (argv[0] === "wait") return new Promise(() => undefined);
+    return ok();
+  };
+  return { docker, calls };
+}
+/** A clock whose `now` the test moves; its timers are real (the settle waits are 1 ms here). */
+function clock() {
+  const c = { t: 0 };
+  c.now = () => c.t;
+  c.setTimer = (fn, ms) => { const h = setTimeout(fn, ms); h.unref(); return h; };
+  c.clearTimer = (h) => clearTimeout(h);
+  return c;
+}
+function launcher(fd, extra = {}) {
+  const logs = [];
+  const keys = { removes: [], async put() {}, async remove(r) { this.removes.push(r); } };
+  const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: (e) => logs.push(e), settleMs: 1, wallNow: () => NOW, clock: clock(), ...extra });
+  return { l, logs, keys };
+}
+const removals = (calls) => calls.filter((a) => a[0] === "rm" || (a[0] === "network" && a[1] === "rm"));
+
+test("AT9: the sweep removes labelled containers and networks older than the cap plus 5 minutes, by id, and nothing else", async () => {
+  const objs = new Map([
+    [id("1"), { kind: "container", run: run(1), created: NOW - AGE - 1 }],
+    [id("2"), { kind: "network", run: run(1), created: NOW - AGE - 60_000 }],
+    [id("3"), { kind: "container", run: run(2), created: NOW - AGE + 60_000 }],
+    [id("4"), { kind: "network", run: run(2), created: NOW - 1_000 }],
+    [id("5"), { kind: "container", run: undefined, created: NOW - 10 * AGE }],
+    [id("6"), { kind: "network", run: undefined, created: NOW - 10 * AGE }],
+  ]);
+  const fd = fakeDocker(objs);
+  const { l, logs } = launcher(fd);
+  const r = await l.sweep();
+  assert.deepEqual(r, { removed: [id("1"), id("2")], freed: [], failed: 0 });
+  assert.deepEqual([...objs.keys()], [id("3"), id("4"), id("5"), id("6")], "young and unlabelled objects are kept");
+  // Every listing carries the label filter, so nothing unlabelled is ever listed, inspected or removed.
+  const lists = fd.calls.filter((a) => a[0] === "ps" || (a[0] === "network" && a[1] === "ls"));
+  assert.equal(lists.length, 2);
+  for (const a of lists) assert.equal(a.at(-1), `label=${LABEL}`);
+  for (const a of fd.calls) assert.ok(!a.includes(id("5")) && !a.includes(id("6")), `unlabelled object never touched: ${a.join(" ")}`);
+  // Each removal names one full id; the container goes before the network.
+  assert.deepEqual(removals(fd.calls), [["rm", "-f", id("1")], ["network", "rm", "-f", id("2")]]);
+  assert.deepEqual(logs, [{ runId: run(1), event: "swept", reason: "container" }, { runId: run(1), event: "swept", reason: "network" }]);
+});
+
+test("AT9: an aged object of a run the launcher holds live is kept; one of an ended run is removed", async () => {
+  const objs = new Map();
+  const fd = fakeDocker(objs);
+  const { l } = launcher(fd);
+  // Run 1 is running (its `docker wait` never returns).
+  assert.equal((await l.handle(start(1))).ok, true);
+  assert.equal(l.runs.get(run(1)).state, "running");
+  objs.set(id("a"), { kind: "container", run: run(1), created: NOW - 2 * AGE });
+  objs.set(id("b"), { kind: "container", run: run(9), created: NOW - 2 * AGE });
+  const r = await l.sweep();
+  assert.deepEqual(r.removed, [id("b")]);
+  assert.ok(objs.has(id("a")), "a live run's object is never swept");
+  assert.equal(l.runs.get(run(1)).state, "running");
+});
+
+test("AT9: a listing or inspection that is not proved removes nothing and logs sweep-failed", async () => {
+  const aged = () => new Map([[id("1"), { kind: "container", run: run(1), created: NOW - 2 * AGE }]]);
+  const cases = [
+    ["short id in the listing", (a) => (a[0] === "ps" ? { code: 0, stdout: "abc123\n", timeout: false } : null), "container-list"],
+    ["listing fails", (a) => (a[0] === "ps" ? { code: 1, stdout: "", timeout: false } : null), "container-list"],
+    ["listing times out", (a) => (a[0] === "ps" ? { code: null, stdout: "", timeout: true } : null), "container-list"],
+    ["inspection names another id", (a) => (a[0] === "inspect" ? { code: 0, stdout: `${id("2")} ${run(1)} "2020-01-01T00:00:00Z"`, timeout: false } : null), "container-inspect"],
+    ["label is not a uuid", (a) => (a[0] === "inspect" ? { code: 0, stdout: `${id("1")} <no value> "2020-01-01T00:00:00Z"`, timeout: false } : null), "container-inspect"],
+    ["created is not a time", (a) => (a[0] === "inspect" ? { code: 0, stdout: `${id("1")} ${run(1)} "yesterday"`, timeout: false } : null), "container-inspect"],
+    ["inspection fails", (a) => (a[0] === "inspect" ? { code: 1, stdout: "", timeout: false } : null), "container-inspect"],
+    ["malformed result", (a) => (a[0] === "inspect" ? { code: 0, stdout: 7, timeout: false } : null), "container-inspect"],
+    ["driver throws", (a) => { if (a[0] === "inspect") throw new Error("x"); return null; }, "container-inspect"],
+    ["removal fails", (a) => (a[0] === "rm" ? { code: 1, stdout: "", timeout: false } : null), "container-rm"],
+  ];
+  for (const [what, over, reason] of cases) {
+    const objs = aged();
+    const fd = fakeDocker(objs, over);
+    const { l, logs } = launcher(fd);
+    const r = await l.sweep();
+    assert.deepEqual(r.removed, [], what);
+    assert.equal(r.failed, 1, what);
+    assert.deepEqual(logs, [{ runId: "-", event: "sweep-failed", reason }], what);
+    if (reason !== "container-rm") assert.deepEqual(removals(fd.calls), [], `${what}: no removal`);
+  }
+});
+
+test("AT9 (design note \"A held run is freed by age, never by a guess\"): a cleanup-failed run is freed only once aged out", async () => {
+  const objs = new Map();
+  // `network create` exits 1 after the key copy: an indeterminate end, so the run is held (`cleanup-failed`). Its network
+  // appears anyway, as the daemon may still make it.
+  let made = false;
+  const fd = fakeDocker(objs, (a) => {
+    if (a[0] === "network" && a[1] === "create" && !made) {
+      made = true;
+      setTimeout(() => objs.set(id("c"), { kind: "network", run: run(1), created: NOW - 1_000 }), 50);
+      return { code: 1, stdout: "", timeout: false };
+    }
+    return null;
+  });
+  const { l, logs, keys } = launcher(fd);
+  const a = await l.handle(start(1));
+  assert.equal(a.ok, false);
+  await new Promise((r) => setTimeout(r, 30));
+  const held = l.runs.get(run(1));
+  for (let i = 0; i < 200 && held.state !== "cleanup-failed"; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(held.state, "cleanup-failed");
+  assert.equal(l.held, 1);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(objs.has(id("c")), "the late network is there");
+  const removesBefore = keys.removes.length;
+  // Before the run is older than the cap plus 5 minutes, the sweep leaves it held and its young network in place.
+  l.clock.t = held.bornAt + AGE - 1;
+  assert.deepEqual(await l.sweep(), { removed: [], freed: [], failed: 0 });
+  assert.equal(held.state, "cleanup-failed");
+  assert.equal(l.held, 1);
+  assert.ok(objs.has(id("c")));
+  assert.equal(keys.removes.length, removesBefore, "no key removal before the run has aged out");
+  // Once aged out: its key removal is confirmed, its label check finds the network and removes it by id, and it is freed.
+  l.clock.t = held.bornAt + AGE;
+  const r = await l.sweep();
+  assert.deepEqual(r.freed, [run(1)]);
+  assert.equal(held.state, "ended");
+  assert.equal(l.held, 0);
+  assert.ok(!objs.has(id("c")), "the run's late object is removed");
+  assert.deepEqual(removals(fd.calls).at(-1), ["network", "rm", "-f", id("c")]);
+  assert.equal(keys.removes.at(-1), run(1));
+  assert.deepEqual(logs.at(-1), { runId: run(1), event: "swept", reason: "step-failed" });
+  // The freed slot admits a new start.
+  assert.equal((await l.handle(start(2))).ok, true);
+});
+
+test("AT9: a held run whose key removal or label check is not proved stays held", async () => {
+  for (const what of ["key removal fails", "label check fails"]) {
+    const objs = new Map();
+    let fail = false;
+    const fd = fakeDocker(objs, (a) => {
+      if (a[0] === "network" && a[1] === "create") return { code: 1, stdout: "", timeout: false };
+      if (fail && what === "label check fails" && a[0] === "ps" && a.at(-1).startsWith(`label=${LABEL}=`)) return { code: 1, stdout: "", timeout: false };
+      return null;
+    });
+    const { l, keys } = launcher(fd);
+    await l.handle(start(1));
+    const held = l.runs.get(run(1));
+    for (let i = 0; i < 200 && held.state !== "cleanup-failed"; i++) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(held.state, "cleanup-failed", what);
+    fail = true;
+    if (what === "key removal fails") keys.remove = async () => { throw new Error("busy"); };
+    l.clock.t = held.bornAt + AGE;
+    const r = await l.sweep();
+    assert.deepEqual(r.freed, [], what);
+    assert.equal(held.state, "cleanup-failed", what);
+    assert.equal(l.held, 1, what);
+  }
+});
+
+test("AT9: a held run whose key copy has not settled is not freed", async () => {
+  const fd = fakeDocker(new Map());
+  let release;
+  const { l, keys } = launcher(fd, { callTimeoutMs: 20 });
+  keys.put = () => new Promise((r) => { release = r; });
+  await l.handle(start(1));
+  const held = l.runs.get(run(1));
+  for (let i = 0; i < 400 && held.state !== "cleanup-failed"; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(held.state, "cleanup-failed");
+  l.clock.t = held.bornAt + AGE;
+  assert.deepEqual((await l.sweep()).freed, []);
+  assert.equal(held.state, "cleanup-failed");
+  release();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual((await l.sweep()).freed, [run(1)]);
+  assert.equal(l.held, 0);
+});
+
+test("AT9: one sweep at a time; startSweeps runs one now and on its interval until stopped", async () => {
+  const fd = fakeDocker(new Map());
+  const { l } = launcher(fd);
+  const a = l.sweep();
+  assert.equal(l.sweep(), a, "a sweep while one runs gets that one");
+  await a;
+  assert.notEqual(l.sweep(), a);
+  await new Promise((r) => setTimeout(r, 5));
+  const before = fd.calls.filter((c) => c[0] === "ps").length;
+  const stop = l.startSweeps(20);
+  await new Promise((r) => setTimeout(r, 70));
+  stop();
+  const during = fd.calls.filter((c) => c[0] === "ps").length - before;
+  assert.ok(during >= 2, `swept now and on the interval (${during})`);
+  await new Promise((r) => setTimeout(r, 20));
+  const after = fd.calls.filter((c) => c[0] === "ps").length;
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(fd.calls.filter((c) => c[0] === "ps").length, after, "no sweep after stop");
+});
