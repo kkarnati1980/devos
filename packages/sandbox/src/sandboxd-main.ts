@@ -1,8 +1,8 @@
 // M3.1-c1: the host launcher's entry point (`devos-sandboxd`, a root systemd service installed by part c2). It reads the
 // catalogue the installer wrote, listens on its unix socket and logs one JSON line per run event.
-import { readFileSync, rmSync, chmodSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { Launcher } from "./launcher.js";
-import { dockerCli, fileKeys } from "./host.js";
+import { dockerCli, fileKeys, listenPrivate } from "./host.js";
 import { KEY_RUN_ROOT } from "./plan.js";
 
 const CATALOGUE = "/root/.devos/sandbox/catalogue.json";
@@ -29,17 +29,14 @@ try {
   process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "catalogue" })}\n`);
   process.exit(1);
 }
-rmSync(SOCKET, { force: true });
 const server = launcher.server();
-const failedListen = (): void => {
-  process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "listen" })}\n`);
-  process.exit(1);
-};
-server.once("error", failedListen);
-server.listen(SOCKET, () => {
+// Codex PR387-r1 (medium): the socket is bound with mode 0660 (design note "The socket is born private"). A failed
+// start-up (the stale-socket removal, the listen or the chmod) exits 1 with the fixed line.
+listenPrivate(server, SOCKET).then(() => {
   // Pre-review c1-b (low): once listening, a server error (an accept error such as EMFILE under a connection flood) is
   // logged and the launcher keeps serving, so the runs in flight still reach their cleanup. The connection cap is c2's.
-  server.off("error", failedListen);
   server.on("error", () => { process.stderr.write(`${JSON.stringify({ event: "sandboxd-server-error" })}\n`); });
-  chmodSync(SOCKET, 0o660);
+}, () => {
+  process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "listen" })}\n`);
+  process.exit(1);
 });

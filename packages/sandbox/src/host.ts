@@ -2,6 +2,8 @@
 // drivers behind c1-a's injected seams. `dockerCli` is the `DockerRun` that reaches the `docker` binary; `fileKeys` is the
 // `RunKeys` that writes and removes each run's model-key copy. `sandboxd-main.ts` wires both into the `Launcher`.
 import { spawn } from "node:child_process";
+import { chmodSync, rmSync } from "node:fs";
+import type { Server } from "node:net";
 import type { DockerResult, DockerRun, RunKeys } from "./launcher.js";
 
 const MAX_OUTPUT = 64 * 1024;
@@ -96,4 +98,29 @@ export function fileKeys(source: string, root: string, owner: { uid: number; gid
       await rm(dir(runId), { recursive: true, force: true });
     },
   };
+}
+
+/**
+ * Design note "The socket is born private" (Codex PR387-r1, medium; decision 1): the launcher's socket is bound with its
+ * final mode, never tightened after a client could connect. The umask is set to the complement of `mode` for the bind and
+ * restored once the server is listening (or the listen fails); the `chmod` after it only re-asserts the same mode. A stale
+ * socket file is removed first. Any failure (the removal, the listen or the chmod) rejects, and a listening server is closed.
+ */
+export function listenPrivate(server: Server, socketPath: string, mode = 0o660): Promise<void> {
+  return new Promise((resolve, reject) => {
+    try { rmSync(socketPath, { force: true }); } catch (e) { reject(e); return; }
+    const old = process.umask(~mode & 0o777);
+    const failed = (e: unknown): void => { process.umask(old); reject(e); };
+    server.once("error", failed);
+    try {
+      server.listen(socketPath, () => {
+        process.umask(old);
+        server.off("error", failed);
+        try { chmodSync(socketPath, mode); resolve(); } catch (e) { server.close(); reject(e); }
+      });
+    } catch (e) {
+      server.off("error", failed);
+      failed(e);
+    }
+  });
 }

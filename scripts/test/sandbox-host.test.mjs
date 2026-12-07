@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync } from "node:fs";
-import { dockerCli, fileKeys } from "../../packages/sandbox/dist/index.js";
+import { dockerCli, fileKeys, listenPrivate } from "../../packages/sandbox/dist/index.js";
 
 const run = (n) => `0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f${n}`;
 const until = async (f) => { for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(f()); };
@@ -56,6 +56,43 @@ test("AT8 (decision 1): the launcher listens on /run/devos-sandbox/sandbox.sock"
   const src = readFileSync(new URL("../../packages/sandbox/src/sandboxd-main.ts", import.meta.url), "utf8");
   assert.match(src, /^const SOCKET = "\/run\/devos-sandbox\/sandbox\.sock";$/m);
   assert.equal((src.match(/devos-sandbox\//g) ?? []).length, 1, "no other socket path");
+  // Codex PR387-r1 (medium): the entry point binds the socket only through listenPrivate.
+  assert.match(src, /^listenPrivate\(server, SOCKET\)/m);
+  assert.doesNotMatch(src, /\.listen\(/, "no other listen");
+});
+
+test("AT8 (decision 1, Codex PR387-r1): the launcher's socket is born with mode 0660, whatever the inherited umask", { timeout: 20_000 }, async (t) => {
+  const { createServer, connect } = await import("node:net");
+  const { statSync, mkdirSync } = await import("node:fs");
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "devos-sock-"));
+  const sock = path.join(tmp, "sandbox.sock");
+  const before = process.umask(0); // the most permissive umask: without the fix the socket would be born 0777
+  const srv = createServer((c) => c.end("hi"));
+  t.after(() => { process.umask(before); srv.close(); rmSync(tmp, { recursive: true, force: true }); });
+  writeFileSync(sock, "stale"); // a stale file at the path is removed first
+  // Registered before listenPrivate's own callback, so it sees the mode as bound, before any chmod.
+  let born = -1;
+  srv.once("listening", () => { born = statSync(sock).mode & 0o777; });
+  await listenPrivate(srv, sock);
+  assert.equal(born, 0o660, "the mode at bind time");
+  assert.equal(statSync(sock).mode & 0o777, 0o660);
+  assert.equal(process.umask(), 0, "the inherited umask is restored after the bind");
+  const c = connect(sock);
+  t.after(() => c.destroy());
+  const [d] = await (await import("node:events")).once(c, "data");
+  assert.equal(String(d), "hi", "the socket serves");
+  // A failed start-up rejects and restores the umask: a directory at the socket path cannot be removed or bound.
+  const dirAt = path.join(tmp, "is-a-dir");
+  mkdirSync(path.join(dirAt, "x"), { recursive: true });
+  const srv2 = createServer();
+  t.after(() => srv2.close());
+  await assert.rejects(listenPrivate(srv2, dirAt));
+  assert.equal(process.umask(), 0, "a failed removal leaves the umask untouched");
+  // Pre-review r2 (low): a bind that fails after the umask was set (here the parent directory is missing) restores it.
+  const srv3 = createServer();
+  t.after(() => srv3.close());
+  await assert.rejects(listenPrivate(srv3, path.join(tmp, "missing", "sandbox.sock")));
+  assert.equal(process.umask(), 0, "the umask is restored after a failed bind");
 });
 
 test("AT8 (decision 5): the key copy is 0400 1000:1000 in a root-owned 0711 directory, written through its descriptor", { timeout: 20_000 }, async () => {

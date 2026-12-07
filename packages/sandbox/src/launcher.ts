@@ -19,6 +19,8 @@ export interface LauncherClock {
   setTimer(fn: () => void, ms: number): unknown;
   clearTimer(handle: unknown): void;
 }
+// Codex PR386-r3 (low): malformed UTF-8 is refused; a leading BOM is kept (so refused by JSON.parse), as before.
+const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const realClock: LauncherClock = {
   now: () => performance.now(),
   setTimer: (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; },
@@ -568,7 +570,8 @@ export class Launcher {
         // Codex PR386-r2: the cap counts the whole request on the wire, the newline included (`nl` is the count before it).
         if (nl + 1 > MAX_REQUEST) return reply({ ok: false, error: "bad_request" });
         let v: unknown;
-        try { v = JSON.parse(buf.subarray(0, nl).toString("utf8")); } catch { return reply({ ok: false, error: "bad_request" }); }
+        // Codex PR386-r3 (low): malformed UTF-8 is refused, never replaced with U+FFFD and parsed.
+        try { v = JSON.parse(UTF8.decode(buf.subarray(0, nl))); } catch { return reply({ ok: false, error: "bad_request" }); }
         buf = Buffer.alloc(0);
         // The answer may wait for a whole start; the connection is not idle-timed while the launcher works on it.
         sock.setTimeout(0);
