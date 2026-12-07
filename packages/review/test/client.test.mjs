@@ -98,7 +98,10 @@ test("AT9: the job re-checks an injected verdict and never re-calls after a stor
     { status: "error", reason: "store_failed", retry: false, unstored: { projectId: "p", headSha: HEAD, round: 1, verdict: PASS } });
   assert.equal(calls, 2);
   // A malformed injected result is an error, never a throw or an unknown reason.
-  for (const res of [undefined, null, { status: "error", reason: "whatever" }, { status: "other" }]) {
+  let n = 0;
+  for (const res of [undefined, null, { status: "error", reason: "whatever" }, { status: "other" },
+    { get status() { throw new Error("boom"); } }, { status: "error", get reason() { return n++ === 0 ? "timeout" : "evil"; } },
+    new Proxy({ status: "verdict", verdict: PASS }, {}), { status: "verdict", verdict: PASS, extra: 1 }]) {
     assert.deepEqual(await runReviewJob({ call: async () => res, record: async () => {} }, { projectId: "p", round: 1, request: REQ }), { status: "error", reason: "bad_reply", retry: false });
   }
   assert.deepEqual(await runReviewJob({ call: async () => { throw new Error("x"); }, record: async () => {} }, { projectId: "p", round: 1, request: REQ }), { status: "error", reason: "closed", retry: false });
@@ -119,7 +122,8 @@ test("bad call options are refused before anything is sent", async () => {
   for (const o of [{ timeoutMs: 2 ** 31 }, { timeoutMs: NaN }, { timeoutMs: 0 }, { maxReplyBytes: NaN }, { maxReplyBytes: 1 }]) {
     assert.throws(() => requestReview("/nonexistent.sock", REQ, o), (e) => e instanceof ReviewError && e.code === "bad_input", JSON.stringify(o));
   }
-  for (const p of ["", 1, null]) assert.throws(() => requestReview(p, REQ), (e) => e instanceof ReviewError && e.code === "bad_input");
+  assert.throws(() => requestReview("/tmp/x.sock", REQ, { maxReplyBytes: 2 * 1048576 }), (e) => e instanceof ReviewError && e.code === "bad_input");
+  for (const p of ["", 1, null, "/tmp/a\0b.sock", `/tmp/${"x".repeat(120)}.sock`]) assert.throws(() => requestReview(p, REQ), (e) => e instanceof ReviewError && e.code === "bad_input");
 });
 
 test("the fixed request is checked before anything is sent", () => {
@@ -134,7 +138,7 @@ test("the fixed request is checked before anything is sent", () => {
   ]) assert.equal(code(bad), "bad_input", JSON.stringify(bad));
 });
 
-test("validation cannot be changed by an importer, and the job reads its input once", async () => {
+test("validation cannot be changed by an importer; the job is a plain object read from own data properties", async () => {
   const mod = await import("../dist/index.js");
   mod.SHA.compile(".*");
   assert.throws(() => parseReviewRequest({ ...REQ, head: "HEAD" }), (e) => e instanceof ReviewError && e.code === "bad_input");
@@ -144,6 +148,9 @@ test("validation cannot be changed by an importer, and the job reads its input o
   const job = { round: 0, request: REQ };
   Object.defineProperty(job, "projectId", { enumerable: true, get: () => (reads++ === 0 ? "p1" : "") });
   await assert.rejects(runReviewJob({ call: async () => ({ status: "verdict", verdict: PASS }), record: async () => {} }, job), (e) => e instanceof ReviewError && e.code === "bad_input");
+  for (const bad of [Object.assign(Object.create({ x: 1 }), { projectId: "p", round: 0, request: REQ }), { projectId: "p", round: 0, request: REQ, extra: 1 }]) {
+    await assert.rejects(runReviewJob({ call: async () => ({ status: "verdict", verdict: PASS }), record: async () => {} }, bad), (e) => e instanceof ReviewError && e.code === "bad_input");
+  }
   await assert.rejects(runReviewJob({ call: async () => ({ status: "verdict", verdict: PASS }), record: async () => {} }, null), (e) => e instanceof ReviewError && e.code === "bad_input");
   const rows = [];
   await runReviewJob({ call: async () => ({ status: "verdict", verdict: PASS }), record: async (r) => { rows.push(r); } }, { projectId: "p1", round: 2, request: REQ });

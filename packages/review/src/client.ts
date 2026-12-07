@@ -27,10 +27,22 @@ export interface ReviewRequest { projectSlug: string; base: string; head: string
 export type ReviewErrorReason = "refused" | "timeout" | "closed" | "too_large" | "bad_reply" | "bad_verdict" | "service_error";
 export type ReviewCallResult = { status: "verdict"; verdict: Verdict } | { status: "error"; reason: ReviewErrorReason };
 
-function own(o: object, k: string): unknown {
+function own(o: object, k: string, what = "request"): unknown {
   const d = Object.getOwnPropertyDescriptor(o, k);
-  if (!d || !("value" in d)) throw new ReviewError("bad_input", `request.${k} must be an own data property`);
+  if (!d || !("value" in d)) throw new ReviewError("bad_input", `${what}.${k} must be an own data property`);
   return d.value;
+}
+
+/** A plain object (not a Proxy) with exactly `keys`, read once from own data properties; throws on anything else. */
+function readExact(raw: unknown, keys: readonly string[], what: string, optional: readonly string[] = []): unknown[] {
+  if (types.isProxy(raw)) throw new ReviewError("bad_input", `${what} must not be a Proxy`);
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new ReviewError("bad_input", `${what} must be an object`);
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) throw new ReviewError("bad_input", `${what} must be a plain object`);
+  const have = Reflect.ownKeys(raw);
+  const allowed = [...keys, ...optional];
+  if (!keys.every((k) => have.includes(k)) || !have.every((k) => typeof k === "string" && allowed.includes(k))) throw new ReviewError("bad_input", `${what} keys must be exactly ${keys.join(", ")}`);
+  return allowed.map((k) => (have.includes(k) ? own(raw, k, what) : undefined));
 }
 
 /** Reads the request once into its own copy (M3.3 design note "One read per input value") and checks every field. */
@@ -42,14 +54,7 @@ export function parseReviewRequest(raw: unknown): ReviewRequest {
 }
 
 function readRequest(raw: unknown): ReviewRequest {
-  if (types.isProxy(raw)) throw new ReviewError("bad_input", "request must not be a Proxy");
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new ReviewError("bad_input", "request must be an object");
-  const proto = Object.getPrototypeOf(raw);
-  if (proto !== Object.prototype && proto !== null) throw new ReviewError("bad_input", "request must be a plain object");
-  const keys = Reflect.ownKeys(raw);
-  const want = ["projectSlug", "base", "head", "contract", "kind"];
-  if (keys.length !== want.length || !want.every((k) => keys.includes(k))) throw new ReviewError("bad_input", "request keys must be exactly projectSlug, base, head, contract, kind");
-  const [projectSlug, base, head, contract, kind] = want.map((k) => own(raw, k));
+  const [projectSlug, base, head, contract, kind] = readExact(raw, ["projectSlug", "base", "head", "contract", "kind"], "request");
   if (typeof projectSlug !== "string" || !SLUG_RE.test(projectSlug)) throw new ReviewError("bad_input", "bad projectSlug");
   if (typeof base !== "string" || !SHA_RE.test(base)) throw new ReviewError("bad_input", "base must be 40 lower-case hex");
   if (typeof head !== "string" || !SHA_RE.test(head)) throw new ReviewError("bad_input", "head must be 40 lower-case hex");
@@ -66,12 +71,13 @@ function readRequest(raw: unknown): ReviewRequest {
  */
 export function requestReview(socketPath: string, raw: unknown, opts: { timeoutMs?: number; maxReplyBytes?: number } = {}): Promise<ReviewCallResult> {
   const req = parseReviewRequest(raw);
-  if (typeof socketPath !== "string" || socketPath.length === 0) throw new ReviewError("bad_input", "socketPath must be a non-empty string");
+  // A NUL is cut by the kernel and a unix socket path holds at most 107 bytes.
+  if (typeof socketPath !== "string" || socketPath.length === 0 || socketPath.includes("\0") || Buffer.byteLength(socketPath) > 107) throw new ReviewError("bad_input", "socketPath must be a non-empty string");
   const timeoutMs = opts.timeoutMs ?? REVIEW_TIMEOUT_MS;
   const maxReply = opts.maxReplyBytes ?? MAX_REPLY_BYTES;
   // setTimeout fires at once for a delay over 2^31-1, NaN or < 1; a NaN cap would never trip.
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMER_MS) throw new ReviewError("bad_input", "timeoutMs must be an integer in 1..2^31-1");
-  if (!Number.isSafeInteger(maxReply) || maxReply < 2) throw new ReviewError("bad_input", "maxReplyBytes must be an integer >= 2");
+  if (!Number.isSafeInteger(maxReply) || maxReply < 2 || maxReply > MAX_REPLY_BYTES) throw new ReviewError("bad_input", "maxReplyBytes must be an integer in 2..1 MiB");
   return new Promise((resolve) => {
     let settled = false;
     const chunks: Buffer[] = [];
@@ -141,8 +147,7 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   // One read per input value: projectId, round and request are read once, from own data properties, into locals.
   let projectId: unknown, round: unknown, request: unknown;
   try {
-    if (typeof job !== "object" || job === null || types.isProxy(job)) throw new ReviewError("bad_input", "job must be a plain object");
-    [projectId, round, request] = ["projectId", "round", "request"].map((k) => own(job, k));
+    [projectId, round, request] = readExact(job, ["projectId", "round", "request"], "job");
   } catch (e) {
     if (e instanceof ReviewError) throw e;
     throw new ReviewError("bad_input", "reading the job threw");
@@ -152,12 +157,18 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0) throw new ReviewError("bad_input", "round must be an integer >= 0");
   let res: ReviewCallResult;
   try { res = await deps.call(req); } catch { return { status: "error", reason: "closed", retry: false }; }
-  if (typeof res !== "object" || res === null) return { status: "error", reason: "bad_reply", retry: false };
-  if (res.status === "error") return { status: "error", reason: REASONS.includes(res.reason) ? res.reason : "bad_reply", retry: false };
-  if (res.status !== "verdict") return { status: "error", reason: "bad_reply", retry: false };
+  // The injected result is read once, inside a try: an accessor, a Proxy, a throwing read or an unknown shape is
+  // `bad_reply`, never a throw (a thrown job could be retried by the run engine, a second paid review).
+  let status: unknown, reason: unknown, rawVerdict: unknown;
+  try {
+    const st = readExact(res, ["status"], "result", ["reason", "verdict"]);
+    [status, reason, rawVerdict] = st;
+  } catch { return { status: "error", reason: "bad_reply", retry: false }; }
+  if (status === "error" && rawVerdict === undefined) return { status: "error", reason: typeof reason === "string" && REASONS.includes(reason) ? (reason as ReviewErrorReason) : "bad_reply", retry: false };
+  if (status !== "verdict" || reason !== undefined) return { status: "error", reason: "bad_reply", retry: false };
   // The call is injected: its verdict is checked again for exactly this head before it is stored.
   let verdict: Verdict;
-  try { verdict = parseVerdict(res.verdict, req.head); } catch { return { status: "error", reason: "bad_verdict", retry: false }; }
+  try { verdict = parseVerdict(rawVerdict, req.head); } catch { return { status: "error", reason: "bad_verdict", retry: false }; }
   const row = { projectId, headSha: req.head, round, verdict };
   try { await deps.record(row); } catch { return { status: "error", reason: "store_failed", retry: false, unstored: row }; }
   return { status: "stored", verdict: verdict.verdict };
