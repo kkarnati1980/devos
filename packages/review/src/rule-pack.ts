@@ -3,6 +3,7 @@
 // that cites only unselected modules is advisory and never blocking (rules.md Review guidelines; ADR-0010).
 import { types } from "node:util";
 import { ReviewError } from "./errors.js";
+import { INVISIBLE } from "./invisible.js";
 import { parseVerdict, type Finding, type Verdict } from "./verdict.js";
 
 export type Level = "lite" | "full";
@@ -16,11 +17,8 @@ const SELECTABLE_RE = /^SM-(0[1-9]|1[0-8]|C[1-3])$/;
 const CHECK_ID_RE = /^(F[1-3]|SM-(0[1-9]|1[0-8]|C[1-3]))-(L|F)?[0-9]{1,3}$/;
 const VERSION_RE = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/;
 const HOW: Readonly<Record<string, string>> = Object.freeze({ auto: "auto", review: "review", both: "auto + review" });
-/**
- * The M3.4 hidden-text rule (prompt.ts `INVISIBLE`, the same pattern): any control character but tab, LF and CR, any
- * Unicode format character, U+2028/U+2029 and the variation selectors, which render as nothing and can carry hidden text.
- */
-const HIDDEN = /(?![\t\n\r])[\p{Cc}\p{Cf}\u2028\u2029\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u;
+/** The M3.4 hidden-text rule, one shared pattern (invisible.ts). */
+const HIDDEN = INVISIBLE;
 /** Bounds (ADR-0011): the real catalogue has 24 modules, 2–6 checks each, and check texts under 400 characters. */
 const LIMITS = Object.freeze({ modules: 40, checks: 20, text: 1000, name: 200 });
 /**
@@ -149,6 +147,8 @@ const ID = String.raw`(?:F[1-3]|SM-(?:0[1-9]|1[0-8]|C[1-3]))(?:-[LF]?[0-9]{1,3})
 const WHOLE = String.raw`${ID}(?![\w-])`;
 const LEAD = new RegExp(String.raw`^\s*\[?\s*(${WHOLE}(?:\s*(?:,|/|\band\b)\s*${WHOLE})*)\s*(?:\]|[:–—-])`);
 const ONE = new RegExp(ID, "g");
+/** Every whole id anywhere in a text (look-behind and look-ahead: never part of a longer id). */
+const ANY = new RegExp(String.raw`(?<![\w-])${WHOLE}`, "g");
 /** The module or check ids a finding's evidence cites at its start (decision 4); [] when it cites none. */
 export function citedIds(evidence: string): string[] {
   if (typeof evidence !== "string") return [];
@@ -171,14 +171,16 @@ export interface GatedVerdict { effective: "PASS" | "CHANGES_REQUESTED"; blockin
  * does not have (a typo or an invented id never makes a finding advisory). A high or medium finding whose evidence starts
  * with at least one id, all off, is returned as low in `advisory`; every other finding stays in `blocking`. `effective` is
  * CHANGES_REQUESTED only while a blocking high or medium finding remains. The input verdict is never changed.
+ * Third pre-review: advisory also needs every whole id anywhere in the evidence to be off (untrusted text can then only
+ * keep a finding blocking), and the verdict must be for `head`. M3.4-c2 passes the pack and head the prompt was built with.
  */
-export function gateFindings(verdict: Verdict, pack: RulePack): GatedVerdict {
+export function gateFindings(verdict: Verdict, pack: RulePack, head: string): GatedVerdict {
   const known = typeof pack === "object" && pack !== null ? PACKS.get(pack) : undefined;
   if (known === undefined) return bad("pack was not made by buildRulePack");
   const off = (id: string): boolean => known.modules.has(moduleOf(id)) || known.checks.has(id);
   let findings: Finding[];
   try {
-    findings = parseVerdict(verdict, own(verdict, "sha") as string).findings;
+    findings = parseVerdict(verdict, head).findings;
   } catch {
     return bad("verdict is not a valid verdict");
   }
@@ -186,7 +188,9 @@ export function gateFindings(verdict: Verdict, pack: RulePack): GatedVerdict {
   const advisory: Finding[] = [];
   for (const f of findings) {
     const cited = citedIds(f.evidence);
-    if (cited.length > 0 && cited.every(off)) advisory.push({ ...f, severity: "low" });
+    // Third pre-review: an on id anywhere in the evidence (`[SM-07-L1] [F2-1] ...`) keeps the finding blocking.
+    const anywhere = f.evidence.match(ANY) ?? [];
+    if (cited.length > 0 && cited.every(off) && anywhere.every(off)) advisory.push({ ...f, severity: "low" });
     else blocking.push(f);
   }
   const effective = blocking.some((f) => f.severity !== "low") ? "CHANGES_REQUESTED" : "PASS";

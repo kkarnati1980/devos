@@ -40,14 +40,14 @@ test("AT1: with SM-02 and SM-03 selected, the pack and prompt carry their checks
   const prompt = buildReviewPrompt({ head: H, contractPath: "docs/modules/notes.md", contract: "# Notes\nOnly the owner reads a note.", selected: ["SM-02", "SM-03"], diff: `${IDOR_DIFF}\n${HTML_DIFF}`, guidelines: GUIDE, rulePack: pack }, () => "0123456789abcdef");
   assert.ok(prompt.includes(`BEGIN REVIEW RULES 0123456789abcdef rule-pack\n${pack.text}\nEND REVIEW RULES 0123456789abcdef rule-pack`));
   assert.match(prompt, /selected build-standard modules: SM-02, SM-03\./);
-  assert.match(prompt, /Start the evidence of every finding about a build-standard rule with the id of the check it breaks \(for example SM-02-L2\)/);
+  assert.match(prompt, /Start the evidence of every finding about a build-standard rule with the ids of every check it breaks, floor and selected ids first/);
   // What the reviewer answers for the seeded diffs: each finding cites its check id, and both stay blocking.
   const verdict = { verdict: "CHANGES_REQUESTED", sha: H, summary: "IDOR and raw HTML.", findings: [
     finding("high", "SM-02-L2: GET /notes/:noteId returns any user's note; there is no owner check."),
     finding("high", "SM-03-L2: dangerouslySetInnerHTML renders the note body unescaped.", "web/Note.tsx"),
   ] };
   assert.deepEqual(verdict.findings.map((f) => citedModules(f.evidence)), [["SM-02"], ["SM-03"]]);
-  const gated = gateFindings(verdict, pack);
+  const gated = gateFindings(verdict, pack, H);
   assert.equal(gated.effective, "CHANGES_REQUESTED");
   assert.deepEqual(gated.blocking.map((f) => [f.severity, citedModules(f.evidence)[0]]), [["high", "SM-02"], ["high", "SM-03"]]);
   assert.deepEqual(gated.advisory, []);
@@ -57,14 +57,14 @@ test("AT2: a rule from an unselected module, or from a level not selected, is ne
   const pack = buildRulePack(CATALOGUE, [{ module: "SM-02", level: "lite" }]);
   const cr = (...findings) => ({ verdict: findings.some((f) => f.severity !== "low") ? "CHANGES_REQUESTED" : "PASS", sha: H, summary: "x", findings });
   const off = finding("high", "SM-03-L2: dangerouslySetInnerHTML on the note body.", "web/Note.tsx");
-  const offPass = gateFindings(cr(off), pack);
+  const offPass = gateFindings(cr(off), pack, H);
   assert.equal(offPass.effective, "PASS");
   assert.deepEqual(offPass.blocking, []);
   assert.deepEqual(offPass.advisory, [{ ...off, severity: "low" }]);
   // Off: an unselected module cited alone or with another unselected one, in brackets, with a dash; the F1 inside
   // SM-04-F1 is not read as the floor (look-behind); SM-02-F1 is a Full check of a module selected at Lite (not in the pack).
   for (const evidence of ["[SM-04-F1] the session never expires", "SM-04-F1 and SM-07-L1 - both unmet", "SM-02-F1: the session lives 30 days", "[SM-02-F1] the session lives 30 days", "SM-07: no rate limit", "SM-03-L9: an unselected module's unknown check"]) {
-    const g = gateFindings(cr(finding("medium", evidence)), pack);
+    const g = gateFindings(cr(finding("medium", evidence)), pack, H);
     assert.equal(g.effective, "PASS", evidence);
     assert.equal(g.advisory.length, 1, evidence);
   }
@@ -89,8 +89,14 @@ test("AT2: a rule from an unselected module, or from a level not selected, is ne
     "SM-02-L9: no owner check (a selected module's id the catalogue lacks)",
     "SM-99-L1: an id outside the catalogue",
     "SM-02-F1 the session lives 30 days (no terminator: no citation)",
+    "[SM-07-L1][F2-1] raw fetch",
+    "[SM-07-L1] [F2-1] raw fetch",
+    "SM-07-L1 - F2-1: raw fetch",
+    "SM-07-L1 \u2013 F2-1 raw fetch",
+    "SM-07: F2-1: raw fetch",
+    "[SM-07] SM-02-L2: x",
   ]) {
-    const g = gateFindings(cr(finding("high", evidence), off), pack);
+    const g = gateFindings(cr(finding("high", evidence), off), pack, H);
     assert.equal(g.effective, "CHANGES_REQUESTED", evidence);
     assert.equal(g.blocking.length, 1, evidence);
     assert.equal(g.advisory.length, 1, evidence);
@@ -98,13 +104,14 @@ test("AT2: a rule from an unselected module, or from a level not selected, is ne
   // A low finding of an unselected module changes nothing; the input verdict is never changed.
   const v = cr(finding("low", "SM-07-L1: note"));
   const before = structuredClone(v);
-  assert.equal(gateFindings(v, pack).effective, "PASS");
+  assert.equal(gateFindings(v, pack, H).effective, "PASS");
   assert.deepEqual(v, before);
   // The gate takes only a genuine pack and a valid verdict.
-  assert.equal(code(() => gateFindings(v, { ...pack })), "bad_input");
-  assert.equal(code(() => gateFindings(v, ["SM-02"])), "bad_input");
-  assert.equal(code(() => gateFindings({ ...v, findings: [{ ...v.findings[0], evidence: 7 }] }, pack)), "bad_input");
-  assert.equal(code(() => gateFindings(null, pack)), "bad_input");
+  assert.equal(code(() => gateFindings(v, { ...pack }, H)), "bad_input");
+  assert.equal(code(() => gateFindings(v, ["SM-02"], H)), "bad_input");
+  assert.equal(code(() => gateFindings({ ...v, findings: [{ ...v.findings[0], evidence: 7 }] }, pack, H)), "bad_input");
+  assert.equal(code(() => gateFindings(null, pack, H)), "bad_input");
+  assert.equal(code(() => gateFindings(v, pack, "d".repeat(40))), "bad_input", "a verdict for another head");
 });
 
 test("AT3: the pack holds the floor and the selected modules only, at their level", () => {
