@@ -28,7 +28,7 @@ export const MAX_REPLY_BYTES = 4 * 1_048_576;
  * finding are 4 levels; 103 objects and arrays; at most 503 commas (1 in the answer, 3 in the verdict, 99 between 100
  * findings and 4 in each finding).
  */
-const ANSWER_BOUNDS = { depth: 4, containers: 103, separators: 503, length: MAX_REPLY_BYTES } as const;
+const ANSWER_BOUNDS = { depth: 4, containers: 104, separators: 508, length: MAX_REPLY_BYTES } as const;
 /**
  * A project slug that can exist (Codex PR392-r2 pre-review, medium: the client's own rule disagreed with its neighbours):
  * the database's `project_slug_format` (`^[a-z0-9-]{2,40}$`, also the provision routes and M3.4-b's store) narrowed by
