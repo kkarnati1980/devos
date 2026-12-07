@@ -73,3 +73,37 @@ test("DB: a budget stop records budget_exceeded (not an attempt), pauses the pro
   assert.ok(await db.checkpoint.findFirst({ where: { runId: f.runId } }));
   assert.equal((await db.run.findUnique({ where: { id: f.runId } })).status, "limit_hit");
 });
+
+test("DB: finishOpenRun ends only an open row, in one conditional write, and reports whether it applied", async () => {
+  const store = new PrismaRunStore(db);
+  const f = await runFixture(db);
+  assert.equal(await store.finishOpenRun(f.runId, "failed", 1, "timeout:review"), true);
+  let run = await db.run.findUnique({ where: { id: f.runId } });
+  assert.equal(run.status, "failed");
+  assert.equal(run.turns, 1);
+  assert.equal(run.error, "timeout:review");
+  assert.ok(run.endedAt);
+  const endedAt = run.endedAt.getTime();
+  assert.equal(await store.finishOpenRun(f.runId, "succeeded", 2), false);
+  run = await db.run.findUnique({ where: { id: f.runId } });
+  assert.deepEqual([run.status, run.turns, run.error, run.endedAt.getTime()], ["failed", 1, "timeout:review", endedAt]);
+
+  // A row cancelled by another actor keeps its end.
+  const g = await runFixture(db);
+  await db.run.update({ where: { id: g.runId }, data: { status: "running" } });
+  await store.finishRun(g.runId, "cancelled", 0, "cancelled:kk");
+  assert.equal(await store.finishOpenRun(g.runId, "succeeded", 1), false);
+  assert.equal((await db.run.findUnique({ where: { id: g.runId } })).status, "cancelled");
+
+  // Two concurrent ends of one running row: exactly one applies.
+  const h = await runFixture(db);
+  await db.run.update({ where: { id: h.runId }, data: { status: "running" } });
+  const res = await Promise.all([store.finishOpenRun(h.runId, "succeeded", 1), store.finishOpenRun(h.runId, "limit_hit", 1, "limit:timeout")]);
+  assert.equal(res.filter(Boolean).length, 1);
+  const end = (await db.run.findUnique({ where: { id: h.runId } })).status;
+  assert.equal(end, res[0] ? "succeeded" : "limit_hit");
+
+  // An open status is refused before any write; another project's row is untouched.
+  await assert.rejects(store.finishOpenRun(f.runId, "running", 0), /finish-status-not-an-end/);
+  assert.equal(await store.finishOpenRun("00000000-0000-0000-0000-000000000000", "succeeded", 0), false);
+});
