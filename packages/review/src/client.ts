@@ -185,9 +185,10 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
 /**
  * Codex PR394-r2 (medium), design note "Presence is an own key, never a value", applied to the wire: `JSON.parse` keeps
  * the last of two equal member names, so `{"ok":false,"ok":true,...}` would read as one success. The answer is first
- * scanned (it is valid JSON by then, so the scan only tracks strings and nesting) and any object that names a member
+ * scanned (it is valid JSON by then, so the scan only tracks strings, nesting and number tokens) and any object that names a member
  * twice, at any depth (the answer or the verdict inside it), makes the answer `bad_reply`. Names are compared decoded,
- * so `"ok"` and `"\u006fk"` are the same name.
+ * so `"ok"` and `"\u006fk"` are the same name. The same scan also checks every number token outside strings (design
+ * note "A number is read from its text, never from its value", below).
  */
 function badWireShape(text: string): boolean {
   const stack: (Set<string> | null)[] = [];

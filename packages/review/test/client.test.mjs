@@ -340,8 +340,11 @@ test("Codex PR396-r1 (design note \"A number is read from its text, never from i
     const svc = await fake((_l, sock) => sock.end(`${at(t)}\n`));
     try { assert.equal((await requestReview(svc.path, REQ)).status, "verdict", t); } finally { await svc.close(); }
   }
-  // Digits inside strings are text, not numbers.
-  const svc = await fake((_l, sock) => sock.end(`${JSON.stringify({ ok: true, verdict: { ...PASS, summary: "-1e-400 01 1.5" } })}\n`));
+  // A plain integer past the Postgres range passes the wire and is refused by parseVerdict.
+  const big = await fake((_l, sock) => sock.end(`${at("2147483648")}\n`));
+  try { assert.deepEqual(await requestReview(big.path, REQ), { status: "error", reason: "bad_verdict" }); } finally { await big.close(); }
+  // Digits inside strings are text, not numbers, also after an escaped quote.
+  const svc = await fake((_l, sock) => sock.end(`${JSON.stringify({ ok: true, verdict: { ...PASS, summary: "\"-1e-400 01 1.5" } })}\n`));
   try { assert.equal((await requestReview(svc.path, REQ)).status, "verdict"); } finally { await svc.close(); }
   // An injected verdict holding -0 is refused by parseVerdict itself.
   const bad = { ...PASS, findings: [{ severity: "low", file: "a", line: -0, evidence: "e", consequence: "c" }] };
