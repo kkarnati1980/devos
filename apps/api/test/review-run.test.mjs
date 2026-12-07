@@ -624,3 +624,33 @@ test("a repeat delivery never resumes an event within its lease: a live holder's
   assert.equal(store.runs.get("run-1").status, "succeeded");
   assert.equal(calls, 0);
 });
+
+test("a row ended by another actor before the bill is settled still gets its telemetry and cost, and keeps its end", async () => {
+  for (const recordFails of [false, true]) {
+    const store = seeded();
+    store.failTelemetryTimes = 1;
+    let calls = 0;
+    const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
+    const first = await runReview(deps(store, call, recordFails ? async () => { throw new Error("db down"); } : async () => {}), job());
+    assert.equal(first.status, "incomplete");
+    store.runs.get("run-1").status = "cancelled";
+    const again = await runReview(deps(store, call, async () => {}), job());
+    assert.equal(calls, 1);
+    assert.equal(store.telemetry.length, 1);
+    assert.equal(store.costs.length, 1);
+    assert.equal(store.costs[0].usd, 2.25);
+    if (recordFails) {
+      // The error's bill is settled first, then its paid verdict is stored.
+      assert.equal(store.errors.length, 1);
+      assert.deepEqual(again, { status: "succeeded", verdict: "PASS", storeErrors: 0 });
+    } else {
+      assert.deepEqual(again, { status: "already_finished", runStatus: "cancelled" });
+      assert.equal(store.runs.get("run-1").status, "cancelled");
+    }
+    // A further delivery writes nothing more.
+    const events = store.events.length;
+    await runReview(deps(store, call, async () => {}), job());
+    assert.equal(store.events.length, events);
+    assert.equal(store.costs.length, 1);
+  }
+});

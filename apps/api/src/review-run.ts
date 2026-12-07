@@ -160,7 +160,7 @@ const errorTypeOf = (o: Outcome): RunErrorType => (ERROR_TYPES.has(o.payload.err
  * `errs`) and leaves the newest event naming the step to retry. Returns the seq of the newest event this delivery wrote,
  * or null if it stopped early.
  */
-async function settle(store: RunStore, runId: string, projectId: string, st: State, errs: { n: number }): Promise<number | null> {
+async function settle(store: RunStore, runId: string, projectId: string, st: State, errs: { n: number }, finish = true, errorRow = true): Promise<number | null> {
   const bill = billOf(st.outcome);
   const isError = st.outcome.type === "error";
   let { seq, next } = st;
@@ -194,7 +194,11 @@ async function settle(store: RunStore, runId: string, projectId: string, st: Sta
       });
     }, after, COST_DONE))) return null;
   }
+  if (next === "error-row" && !errorRow) next = "end";
   if (next === "error-row" && !(await step(() => store.recordError(runId, errorTypeOf(st.outcome), reasonOf(st.outcome), false, true), "end", ERROR_RECORDED))) return null;
+  // A row another actor already ended (cancelled, limit_hit, or an error row ended `failed`) keeps its end: only the bill
+  // and the error row are settled for it.
+  if (!finish) return seq;
   const reason = reasonOf(st.outcome);
   try {
     if (isError) await store.finishRun(runId, "failed", reason === INTERRUPTED ? 0 : 1, reason);
@@ -335,25 +339,31 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     return { status: "failed", reason: INTERRUPTED, errorType: "provider_error", retryable: false, storeErrors: errs.n };
   }
   const isError = st.outcome.type === "error";
-  // A cancelled or limit_hit run keeps its end, unless a paid verdict is still unstored (stored below).
   const unstored = isError && isRecord(st.outcome.payload.unstored) ? (st.outcome.payload.unstored as unknown as Unstored) : undefined;
-  if ((run.status === "cancelled" || run.status === "limit_hit") && !unstored) return { status: "already_finished", runStatus: run.status };
+  const ended = run.status === "cancelled" || run.status === "limit_hit";
+  // The row's end is written only for an open run, or for a stored verdict whose row is not `succeeded` (a dead-letter
+  // retry whose store succeeded but whose end failed). Any other ended row keeps its end.
+  const finish = open || (!isError && run.status === "failed");
   let seq = st.seq;
-  const busy = (): ReviewRunResult => ({ status: "incomplete", outcome: isError ? "failed" : "succeeded", reason: isError ? reasonOf(st.outcome) : STORED, storeErrors: 0 });
-  // An open run, or a stored verdict whose row is not `succeeded` (a dead-letter retry whose store succeeded but whose
-  // end failed): claim the newest event, then finish from it.
-  if (open || (!isError && run.status === "failed")) {
+  // The bill is settled whatever the row's status (pre-review: a row ended by another actor must not lose a paid
+  // review's telemetry or cost): an unfinished step, or an end still to write, is claimed and finished.
+  if (st.next !== "end" || finish) {
     // Another delivery may still hold this event (it is within its lease): leave the run to it, write nothing.
-    if (!ev || (deps.now ?? Date.now)() - ev.ts < RESUME_LEASE_MS) return busy();
+    const reason = isError ? reasonOf(st.outcome) : STORED;
+    const outcome = isError ? "failed" : "succeeded";
+    if (!ev || (deps.now ?? Date.now)() - ev.ts < RESUME_LEASE_MS) return { status: "incomplete", outcome, reason, storeErrors: 0 };
     try { await store.appendEvent({ runId, seq: st.seq + 1, ts: Date.now(), type: "status", payload: { status: RESUMED, next: st.next, outcome: st.outcome } }); } catch {
-      return { status: "incomplete", outcome: isError ? "failed" : "succeeded", reason: isError ? reasonOf(st.outcome) : STORED, storeErrors: 1 };
+      return { status: "incomplete", outcome, reason, storeErrors: 1 };
     }
-    const done = await settle(store, runId, run.projectId, { ...st, seq: st.seq + 1 }, errs);
-    if (done === null) return { status: "incomplete", outcome: isError ? "failed" : "succeeded", reason: isError ? reasonOf(st.outcome) : STORED, storeErrors: errs.n };
+    // A row already ended `failed` has its error row (whoever ended it wrote that first), so only the bill is settled.
+    const done = await settle(store, runId, run.projectId, { ...st, seq: st.seq + 1 }, errs, finish, run.status !== "failed");
+    if (done === null) return { status: "incomplete", outcome, reason, storeErrors: errs.n };
     seq = done;
-    if (!isError) return { status: "already_finished", runStatus: "succeeded" };
+    if (!isError) return { status: "already_finished", runStatus: finish ? "succeeded" : (run.status as "cancelled" | "limit_hit") };
   }
-  if (!unstored) return { status: "already_finished", runStatus: "failed" };
+  if (!isError && ended) return { status: "already_finished", runStatus: run.status as "cancelled" | "limit_hit" };
+  if (!unstored) return { status: "already_finished", runStatus: ended ? (run.status as "cancelled" | "limit_hit") : "failed" };
+
   // The error is fully recorded and its bill paid; now store the paid verdict, which `record` (M3.4-b) parses for its head.
   try { await deps.record(unstored); } catch (e) {
     // M3.4-b refuses the same (commit, round) twice: an earlier store that committed but lost its reply already holds it.
