@@ -167,6 +167,12 @@ export interface SandboxPlan {
   preflight: { container: "proxy" | "sandbox"; argv: string[] }[];
   /** In order: the run's internal network, the proxy (create, attach to the egress bridge, start), the sandbox (create). */
   steps: string[][];
+  /**
+   * Design note "Secrets reach Docker by name, never by value" (Codex PR387-r3): one map per step, same order as `steps`.
+   * Every `-e` value that holds the run's token is passed as `-e NAME` only; its value is here, and the driver hands it
+   * to the Docker CLI through the child's environment (owner-only in /proc), never through its argv (world-readable).
+   */
+  stepEnv: Record<string, string>[];
   /** Always run, in order, after the run ends for any reason. Each step tolerates a missing object (`rm -f`, `network rm -f`); part c treats any other non-zero exit, a timeout or a throw as an unconfirmed removal (the run keeps its slot, design note "An end is confirmed, not assumed"). */
   cleanup: string[][];
 }
@@ -203,6 +209,18 @@ export function sandboxEnv(runId: string, token: string): Record<(typeof SANDBOX
   };
 }
 
+/**
+ * Design note "Secrets reach Docker by name, never by value": `-e K=V` pairs become argv, except a pair whose value holds
+ * the token, which becomes `-e K` with `V` in the step's env map. No argv element of the plan ever holds the token.
+ */
+function envArgs(pairs: [string, string][], token: string, env: Record<string, string>): string[] {
+  return pairs.flatMap(([k, v]) => {
+    if (!v.includes(token)) return ["-e", `${k}=${v}`];
+    env[k] = v;
+    return ["-e", k];
+  });
+}
+
 export function sandboxPlan(req: StartRequest, cat: Catalogue, token: string): SandboxPlan {
   if (typeof token !== "string" || !TOKEN_RE.test(token)) throw new SandboxError("bad_plan", "the proxy token must be 32 bytes of base64url");
   // Pre-review: the types are compile-time only, so the request and the catalogue are re-validated at the argv boundary
@@ -215,14 +233,18 @@ export function sandboxPlan(req: StartRequest, cat: Catalogue, token: string): S
   const id = req.runId;
   const names = { network: `devos-sb-${id}`, proxy: `devos-sb-${id}-egress`, sandbox: `devos-sb-${id}-run` };
   const env = sandboxEnv(id, token);
+  const proxyEnv: Record<string, string> = {};
+  const sandboxSecrets: Record<string, string> = {};
   const steps: string[][] = [
     ["network", "create", "--internal", ...labels(id), names.network],
     [
       "create", "--name", names.proxy, ...labels(id), "--network", names.network, "--network-alias", PROXY_ALIAS,
       ...hardening(PROXY_LIMITS.memoryMb, PROXY_LIMITS.cpus, PROXY_LIMITS.pids),
-      "-e", `DEVOS_RUN_ID=${id}`, "-e", `DEVOS_PROXY_TOKEN=${token}`, "-e", `DEVOS_EGRESS_HOSTS=${cat.hosts[req.role].join(",")}`, "-e", `PATH=${FIXED_PATH}`,
-      // Codex PR342-r2: every Docker-injectable proxy name set empty, so the proxy relays directly over the egress bridge.
-      ...DOCKER_PROXY_NAMES.flatMap((k) => ["-e", `${k}=`]),
+      ...envArgs([
+        ["DEVOS_RUN_ID", id], ["DEVOS_PROXY_TOKEN", token], ["DEVOS_EGRESS_HOSTS", cat.hosts[req.role].join(",")], ["PATH", FIXED_PATH],
+        // Codex PR342-r2: every Docker-injectable proxy name set empty, so the proxy relays directly over the egress bridge.
+        ...DOCKER_PROXY_NAMES.map((k): [string, string] => [k, ""]),
+      ], token, proxyEnv),
       "--mount", `type=bind,source=${KEY_RUN_ROOT}/${id}/model-key,target=/run/devos/model-key,readonly`,
       cat.proxyImage,
     ],
@@ -233,12 +255,13 @@ export function sandboxPlan(req: StartRequest, cat: Catalogue, token: string): S
       ...hardening(lim.memoryMb, String(lim.cpus), lim.pids),
       "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m",
       "--mount", `type=bind,source=${cat.worktreeRoot}/${req.worktree},target=/work`, "--workdir", "/work",
-      ...SANDBOX_ENV.flatMap((k) => ["-e", `${k}=${env[k]}`]),
+      ...envArgs(SANDBOX_ENV.map((k): [string, string] => [k, env[k]]), token, sandboxSecrets),
       cat.images[req.role],
     ],
   ];
   const cleanup = [["rm", "-f", names.sandbox], ["rm", "-f", names.proxy], ["network", "rm", "-f", names.network]];
   const inspect = (img: string): string[] => ["image", "inspect", "--format", IMAGE_CONFIG_FORMAT, img];
   const preflight = [{ container: "proxy" as const, argv: inspect(cat.proxyImage) }, { container: "sandbox" as const, argv: inspect(cat.images[req.role]) }];
-  return { names, preflight, steps, cleanup };
+  const stepEnv = [{}, proxyEnv, {}, {}, sandboxSecrets];
+  return { names, preflight, steps, stepEnv, cleanup };
 }

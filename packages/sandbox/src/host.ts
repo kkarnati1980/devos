@@ -2,7 +2,8 @@
 // drivers behind c1-a's injected seams. `dockerCli` is the `DockerRun` that reaches the `docker` binary; `fileKeys` is the
 // `RunKeys` that writes and removes each run's model-key copy. `sandboxd-main.ts` wires both into the `Launcher`.
 import { spawn } from "node:child_process";
-import { chmodSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { Server } from "node:net";
 import type { DockerResult, DockerRun, RunKeys } from "./launcher.js";
 
@@ -15,6 +16,23 @@ export const DOCKER_HOST = "unix:///var/run/docker.sock";
 /** An empty CLI configuration directory: no saved context, credential helper or proxy setting from root's home is read. */
 export const DOCKER_CONFIG_DIR = "/nonexistent/devos-sandbox-docker-config";
 
+/** A name a step may pass by value in the environment: a plain variable name, never one the CLI itself reads. */
+const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/**
+ * The step's secret env, checked: plain names, string values without NUL, and nothing that steers the CLI (`PATH` or a
+ * `DOCKER_` name, whatever its case). Anything else refuses the whole call (null), so a bad map never runs a step.
+ */
+function secretEnv(env: Readonly<Record<string, string>> | undefined): Record<string, string> | null {
+  if (env === undefined) return {};
+  if (env === null || typeof env !== "object") return null;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (!SECRET_NAME.test(k) || /^(path|docker_)/i.test(k) || typeof v !== "string" || v.includes("\0")) return null;
+    out[k] = v;
+  }
+  return out;
+}
+
 /**
  * The default driver: the `docker` binary with an argv array (no shell), a per-call timeout and capped output.
  * Design note "A timeout ends the call" (pre-review c1): the child runs in its own process group, and at the timeout the
@@ -22,13 +40,19 @@ export const DOCKER_CONFIG_DIR = "/nonexistent/devos-sandbox-docker-config";
  * holds the output pipe, so a timed-out call could outlive its limit.
  */
 export function dockerCli(bin = "docker"): DockerRun {
-  return (argv, timeoutMs) => new Promise((resolve) => {
+  return (argv, timeoutMs, secrets) => new Promise((resolve) => {
     let settled = false;
+    let t: ReturnType<typeof setTimeout> | undefined;
     const settle = (r: DockerResult): void => { if (!settled) { settled = true; clearTimeout(t); resolve(r); } };
-    const child = spawn(bin, argv, { stdio: ["ignore", "pipe", "ignore"], detached: true, // Design note "The driver names its daemon" (Codex PR387-r2, medium): the endpoint is fixed by DOCKER_HOST, which the
+    const extra = secretEnv(secrets);
+    if (extra === null) { settle({ code: null, stdout: "", timeout: false }); return; }
+    // Design note "The driver names its daemon" (Codex PR387-r2, medium): the endpoint is fixed by DOCKER_HOST, which the
     // CLI uses ahead of any context, and DOCKER_CONFIG points at an empty location, so a saved remote context in root's
-    // CLI configuration can never redirect a run's calls (and its proxy token) to another daemon.
-    env: { PATH: "/usr/local/bin:/usr/bin:/bin", DOCKER_HOST, DOCKER_CONFIG: DOCKER_CONFIG_DIR } });
+    // CLI configuration can never redirect a run's calls (and its proxy token) to another daemon. Design note "Secrets
+    // reach Docker by name, never by value" (Codex PR387-r3, medium): the step's secret values travel in the child's
+    // environment, which /proc shows to its owner only; the argv, which any local user can read, holds only their names.
+    const child = spawn(bin, argv, { stdio: ["ignore", "pipe", "ignore"], detached: true,
+      env: { ...extra, PATH: "/usr/local/bin:/usr/bin:/bin", DOCKER_HOST, DOCKER_CONFIG: DOCKER_CONFIG_DIR } });
     // Codex PR376-r2 (low): the 64 KiB cap counts bytes, not decoded characters; the kept bytes are decoded once.
     const chunks: Buffer[] = [];
     let bytes = 0;
@@ -40,7 +64,7 @@ export function dockerCli(bin = "docker"): DockerRun {
       bytes += keep.length;
     });
     child.stdout.on("error", () => undefined);
-    const t = setTimeout(() => {
+    t = setTimeout(() => {
       try { if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
       child.stdout.destroy();
       settle({ code: null, stdout: output(), timeout: true });
@@ -111,22 +135,35 @@ export function fileKeys(source: string, root: string, owner: { uid: number; gid
 }
 
 /**
- * Design note "The socket is born private" (Codex PR387-r1, medium; decision 1): the launcher's socket is bound with its
- * final mode, never tightened after a client could connect. The umask is set to the complement of `mode` for the bind and
- * restored once the server is listening (or the listen fails); the `chmod` after it only re-asserts the same mode. A stale
- * socket file is removed first. Any failure (the removal, the listen or the chmod) rejects, and a listening server is closed.
+ * Design note "Bind in private, publish by rename" (Codex PR387-r3, medium; replaces "The socket is born private"; decision
+ * 1): no client can reach the launcher's socket before its mode is final, whatever the umask or a default ACL on the public
+ * directory. The socket is bound inside a fresh directory the launcher creates next to the public path, with mode 0700
+ * (`chmod` re-asserts it; with no group or other bits, an inherited ACL mask grants nobody else anything, so only root can
+ * traverse it). Its mode is set there, and only then is it renamed onto the public path, which is atomic and replaces a
+ * stale socket. The private directory is removed after the rename, and on any failure (mkdir, listen, chmod, rename),
+ * which rejects and closes a listening server. The umask is never touched (it is process-wide). An ACL that the public
+ * directory hands to a new file is the directory's configuration, which the installer sets (part c2).
  */
 export function listenPrivate(server: Server, socketPath: string, mode = 0o660): Promise<void> {
   return new Promise((resolve, reject) => {
-    try { rmSync(socketPath, { force: true }); } catch (e) { reject(e); return; }
-    const old = process.umask(~mode & 0o777);
-    const failed = (e: unknown): void => { process.umask(old); reject(e); };
+    let priv: string;
+    try {
+      priv = mkdtempSync(join(dirname(socketPath), ".sandboxd-bind-"));
+      chmodSync(priv, 0o700);
+    } catch (e) { reject(e); return; }
+    const inner = join(priv, "sock");
+    const drop = (): void => { try { rmSync(priv, { recursive: true, force: true }); } catch { /* best effort */ } };
+    const failed = (e: unknown): void => { drop(); reject(e); };
     server.once("error", failed);
     try {
-      server.listen(socketPath, () => {
-        process.umask(old);
+      server.listen(inner, () => {
         server.off("error", failed);
-        try { chmodSync(socketPath, mode); resolve(); } catch (e) { server.close(); reject(e); }
+        try {
+          chmodSync(inner, mode);
+          renameSync(inner, socketPath);
+        } catch (e) { server.close(); failed(e); return; }
+        drop();
+        resolve();
       });
     } catch (e) {
       server.off("error", failed);

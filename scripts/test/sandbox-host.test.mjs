@@ -21,6 +21,8 @@ test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its
     // 200 000 three-byte characters (U+4E00): the cap must count bytes, not characters (Codex PR376-r2, low).
     "  wide) i=0; while [ $i -lt 2000 ]; do printf '\\344\\270\\200%.0s' $(seq 100); i=$((i+1)); done ;;",
     '  env) printf "%s|%s|%s" "$DOCKER_HOST" "$DOCKER_CONFIG" "${DOCKER_CONTEXT-unset}" ;;',
+    '  secret) printf "%s|%s|%s" "${DEVOS_PROXY_TOKEN-unset}" "$DOCKER_HOST" "$PATH"; tr "\\000" " " < /proc/$$/cmdline > "$2" ;;',
+    '  touch) : > "$2" ;;',
     '  *) for a in "$@"; do printf "%s|" "$a"; done; exit 3 ;;',
     "esac",
   ].join("\n") + "\n");
@@ -53,6 +55,21 @@ test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its
     } finally {
       delete process.env.DOCKER_CONTEXT;
     }
+    // Design note "Secrets reach Docker by name, never by value" (Codex PR387-r3, medium): a step's secret values reach
+    // the child through its environment; its command line (world-readable in /proc) holds only the names.
+    const tok = "t".repeat(43);
+    const cmdline = path.join(dir, "cmdline");
+    assert.deepEqual(await docker(["secret", cmdline, "-e", "DEVOS_PROXY_TOKEN"], 10_000, { DEVOS_PROXY_TOKEN: tok }),
+      { code: 0, stdout: `${tok}|unix:///var/run/docker.sock|/usr/local/bin:/usr/bin:/bin`, timeout: false });
+    assert.ok(!readFileSync(cmdline, "utf8").includes(tok), "the token is not on the child's command line");
+    assert.ok(readFileSync(cmdline, "utf8").includes("DEVOS_PROXY_TOKEN"), "its name is");
+    assert.equal((await docker(["secret", cmdline], 10_000)).stdout.split("|")[0], "unset", "a call with no map passes no secret");
+    // A map that could steer the CLI, or is not plain names and strings, refuses the call before anything is spawned.
+    const marker = path.join(dir, "spawned");
+    for (const bad of [{ DOCKER_HOST: "tcp://elsewhere:2375" }, { docker_config: "/root/.docker" }, { PATH: "/tmp" }, { "A-B": "x" }, { X: "a\0b" }, { X: 1 }, null, "X=1"]) {
+      assert.deepEqual(await docker(["touch", marker], 10_000, bad), { code: null, stdout: "", timeout: false }, JSON.stringify(bad));
+      assert.equal((await import("node:fs")).existsSync(marker), false, `${JSON.stringify(bad)}: nothing was spawned`);
+    }
     const missing = await dockerCli(path.join(dir, "absent"))(["ps"], 1_000);
     assert.deepEqual(missing, { code: null, stdout: "", timeout: false });
   } finally {
@@ -69,38 +86,53 @@ test("AT8 (decision 1): the launcher listens on /run/devos-sandbox/sandbox.sock"
   assert.doesNotMatch(src, /\.listen\(/, "no other listen");
 });
 
-test("AT8 (decision 1, Codex PR387-r1): the launcher's socket is born with mode 0660, whatever the inherited umask", { timeout: 20_000 }, async (t) => {
+test("AT8 (decision 1, Codex PR387-r1/r3): the socket is bound in private and published at 0660 by rename", { timeout: 20_000 }, async (t) => {
   const { createServer, connect } = await import("node:net");
-  const { statSync, mkdirSync } = await import("node:fs");
+  const { statSync, mkdirSync, existsSync, readdirSync } = await import("node:fs");
+  const { once } = await import("node:events");
   const tmp = mkdtempSync(path.join(os.tmpdir(), "devos-sock-"));
   const sock = path.join(tmp, "sandbox.sock");
-  const before = process.umask(0); // the most permissive umask: without the fix the socket would be born 0777
+  const before = process.umask(0); // the most permissive umask: listenPrivate must not depend on it
   const srv = createServer((c) => c.end("hi"));
   t.after(() => { process.umask(before); srv.close(); rmSync(tmp, { recursive: true, force: true }); });
-  writeFileSync(sock, "stale"); // a stale file at the path is removed first
-  // Registered before listenPrivate's own callback, so it sees the mode as bound, before any chmod.
-  let born = -1;
-  srv.once("listening", () => { born = statSync(sock).mode & 0o777; });
+  writeFileSync(sock, "stale"); // a stale file at the public path is replaced by the rename
+  // Registered before listenPrivate's own callback, so it sees the moment of the bind, before any chmod or rename.
+  let atBind = null;
+  srv.once("listening", () => {
+    const inner = srv.address();
+    let dialled = "connected";
+    try { statSync(sock).isSocket() || (dialled = "not-a-socket"); } catch { dialled = "absent"; }
+    atBind = { inner, dir: statSync(path.dirname(inner)).mode & 0o777, dialled, umask: process.umask() };
+  });
   await listenPrivate(srv, sock);
-  assert.equal(born, 0o660, "the mode at bind time");
-  assert.equal(statSync(sock).mode & 0o777, 0o660);
-  assert.equal(process.umask(), 0, "the inherited umask is restored after the bind");
+  assert.equal(path.dirname(path.dirname(atBind.inner)), tmp, "bound next to the public path, in its own directory");
+  assert.notEqual(atBind.inner, sock, "never bound at the public path");
+  assert.equal(atBind.dir, 0o700, "the private directory is 0700 at bind time");
+  assert.equal(atBind.dialled, "not-a-socket", "at bind time the public path is still the stale file, not the socket");
+  assert.equal(atBind.umask, 0, "the umask is never changed");
+  assert.ok(statSync(sock).isSocket());
+  assert.equal(statSync(sock).mode & 0o777, 0o660, "published with its final mode");
+  assert.equal(existsSync(path.dirname(atBind.inner)), false, "the private directory is removed");
+  assert.deepEqual(readdirSync(tmp), ["sandbox.sock"]);
   const c = connect(sock);
   t.after(() => c.destroy());
-  const [d] = await (await import("node:events")).once(c, "data");
-  assert.equal(String(d), "hi", "the socket serves");
-  // A failed start-up rejects and restores the umask: a directory at the socket path cannot be removed or bound.
+  const [d] = await once(c, "data");
+  assert.equal(String(d), "hi", "the socket serves at the public path");
+  // A failed start-up rejects, closes the server and leaves no private directory: here the public path is a non-empty
+  // directory, so the rename fails after the bind.
   const dirAt = path.join(tmp, "is-a-dir");
   mkdirSync(path.join(dirAt, "x"), { recursive: true });
   const srv2 = createServer();
   t.after(() => srv2.close());
   await assert.rejects(listenPrivate(srv2, dirAt));
-  assert.equal(process.umask(), 0, "a failed removal leaves the umask untouched");
-  // Pre-review r2 (low): a bind that fails after the umask was set (here the parent directory is missing) restores it.
+  assert.equal(srv2.listening, false, "a failed publish closes the server");
+  assert.deepEqual(readdirSync(tmp).sort(), ["is-a-dir", "sandbox.sock"], "no private directory is left");
+  // A missing parent directory rejects before any bind.
   const srv3 = createServer();
   t.after(() => srv3.close());
   await assert.rejects(listenPrivate(srv3, path.join(tmp, "missing", "sandbox.sock")));
-  assert.equal(process.umask(), 0, "the umask is restored after a failed bind");
+  assert.equal(srv3.listening, false);
+  assert.equal(process.umask(), 0, "the umask is untouched throughout");
 });
 
 test("AT8 (decision 5): the key copy is 0400 1000:1000 in a root-owned 0711 directory, written through its descriptor", { timeout: 20_000 }, async () => {

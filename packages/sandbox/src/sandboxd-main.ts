@@ -30,8 +30,9 @@ try {
   process.exit(1);
 }
 const server = launcher.server();
-// Codex PR387-r1 (medium): the socket is bound with mode 0660 (design note "The socket is born private"). A failed
-// start-up (the stale-socket removal, the listen or the chmod) exits 1 with the fixed line.
+// Codex PR387-r1 and r3 (medium): the socket is bound in a private directory, given mode 0660 and only then renamed onto
+// SOCKET (design note "Bind in private, publish by rename"). A failed start-up (the private directory, the listen, the
+// chmod or the rename) exits 1 with the fixed line.
 listenPrivate(server, SOCKET).then(() => {
   // Pre-review c1-b (low): once listening, a server error (an accept error such as EMFILE under a connection flood) is
   // logged and the launcher keeps serving, so the runs in flight still reach their cleanup. The connection cap is c2's.
