@@ -20,6 +20,7 @@ function harness(history) {
   const deps = {
     history: async () => structuredClone(history),
     runState: async (key) => keys.get(key) ?? null,
+    prBusy: async () => [...keys.values()].includes("active"),
     enqueue: async (req, key) => { queued.push({ req, key }); keys.set(key, "active"); },
     cards: { list: (f) => store.list(f), raiseCard: (c) => approvals.raiseCard(c) },
   };
@@ -201,5 +202,27 @@ test("keys never move with other rounds: a push during a queued review or a fail
 test("an upper-case project id is refused like M2.3 refuses it, before anything is enqueued", async () => {
   const x = harness({ head: A, ci: null, rounds: [] });
   await assert.rejects(() => advance(x.deps, { projectId: PR.projectId.toUpperCase().replace(/1/g, "A"), prNumber: 7 }), /review-driver-bad_pr/);
+  assert.equal(x.queued.length, 0);
+});
+
+test("one call per PR at a time: a new head's review waits while another run of the PR is queued or running", async () => {
+  const x = harness({ head: C, ci: null, rounds: [cr(A, { id: "F1", response: "accepted" })] });
+  x.keys.set("someone-else", "active");
+  const out = await advance(x.deps, PR);
+  assert.equal(out.step, "review");
+  assert.equal(out.enqueued, false);
+  assert.equal(out.blocked, "pr_busy");
+  assert.equal(x.queued.length, 0);
+  x.keys.set("someone-else", "stored");
+  assert.equal((await advance(x.deps, PR)).enqueued, true);
+});
+
+test("a tie-break whose ruling could not decide (its round is not the newest that ran) is never paid for", async () => {
+  // Two heads' rounds landed out of order: [A disputed, B disputed, C accepted] on head C.
+  const h = { head: C, ci: null, rounds: [cr(A, { id: "F1", response: "disputed" }), cr(B, { id: "F2", response: "disputed" }), cr(C, { id: "F3", response: "accepted" })] };
+  const x = harness(h);
+  const out = await advance(x.deps, PR);
+  assert.equal(out.step, "tie-break");
+  assert.equal(out.blocked, "ruling_cannot_decide");
   assert.equal(x.queued.length, 0);
 });

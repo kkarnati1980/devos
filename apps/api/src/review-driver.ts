@@ -35,6 +35,12 @@ export interface DriverDeps {
    * `nextStep`, so a decision that already has a run is never enqueued again (decision 8).
    */
   runState(jobKey: string): Promise<null | "active" | "stored" | "ended">;
+  /**
+   * True when any review or tie-break run of this PR is queued or running. One PR has one review call at a time, so a
+   * history never gains rounds from two heads at once (two rounds landing in either order could leave a tie-break ruling
+   * on a round that is no longer the newest, which `nextStep` never reads).
+   */
+  prBusy(pr: PrRef): Promise<boolean>;
   /** Enqueues one run; the queue keys the job on `jobKey`, so a twin enqueued in a race is one job. */
   enqueue(req: ReviewRunRequest, jobKey: string): Promise<void>;
   /** M2.3: the cards with this exact action and target (any status), and the raise itself. */
@@ -44,6 +50,8 @@ export interface DriverDeps {
 export type AdvanceResult =
   | { step: Exclude<NextStep, "review" | "tie-break" | "kk-card"> }
   | { step: "review" | "tie-break"; enqueued: boolean; jobKey: string }
+  /** Another run of this PR is queued or running: nothing is enqueued until it ends (one call per PR at a time). */
+  | { step: "review" | "tie-break"; enqueued: false; jobKey: string; blocked: "pr_busy" | "ruling_cannot_decide" }
   /** The tie-break's run ended without a ruling: never re-run (decision 8), so KK decides instead (D1's next step). */
   | { step: "tie-break"; enqueued: false; jobKey: string; blocked: "run_ended"; card: CardOutcome }
   | { step: "kk-card"; raised: string[]; existing: string[]; failed: { finding: string; code: string }[] };
@@ -121,6 +129,13 @@ function tieBreakRound(h: ReviewHistory): number {
   throw new Error("review-driver-no_disputed_round");
 }
 
+/** True when a ruling on round `i` would decide the step (a2's `deciding`/`movedTieBreak`): `i` is the newest round that ran. */
+function tieBreakCanDecide(h: ReviewHistory, i: number): boolean {
+  let newest = h.rounds.length - 1;
+  while (newest >= 0 && (h.rounds[newest] as Round).verdict === "error") newest--;
+  return i >= 0 && i === newest;
+}
+
 export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceResult> {
   const pr = checkPr(prIn);
   // One validated copy: `nextStep` and the driver read the same history, never a second read of the store.
@@ -148,12 +163,18 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
       const card = await ensureCard(deps, {
         gate: "decision", action: TIEBREAK_FAILED_ACTION, target: disputeTarget(pr, req.head, "tie-break"), projectId: pr.projectId,
         reason: `The second reviewer could not settle the disputed review findings of pull request ${pr.prNumber}: its one attempt ended without a ruling, and it is not retried automatically because each attempt costs money. ` +
-          "Please decide: try the second review once more, or settle the disputed findings yourself.",
+          "Approve to allow one more attempt by the second reviewer; reject to leave the pull request for the builder to change.",
         consequence: "The pull request does not merge until this is decided; other work carries on.",
       });
       return { step, enqueued: false, jobKey, blocked: "run_ended", card };
     }
     if (state !== null) return { step, enqueued: false, jobKey };
+    if (await deps.prBusy(pr)) return { step, enqueued: false, jobKey, blocked: "pr_busy" };
+    if (step === "tie-break" && !tieBreakCanDecide(h, req.tieBreak?.round ?? -1)) {
+      // a2 reads a ruling only on the newest round that ran, with no newer head reviewed since: a paid call on any other
+      // round would decide nothing. Serial calls per PR keep this from happening; it is refused, never paid for.
+      return { step, enqueued: false, jobKey, blocked: "ruling_cannot_decide" };
+    }
     await deps.enqueue(req, jobKey);
     return { step, enqueued: true, jobKey };
   }
