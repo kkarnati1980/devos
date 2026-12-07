@@ -144,6 +144,74 @@ test("a paused project or an ended run is left as it is", async () => {
   assert.deepEqual(await runTieBreak(d, job(), DREQ), { status: "paused" });
   const s2 = seeded();
   s2.runs.get("run-1").status = "cancelled";
-  assert.deepEqual(await runTieBreak(deps(s2).d, job(), DREQ), { status: "already_finished", runStatus: "cancelled" });
+  const d2 = deps(s2);
+  assert.deepEqual(await runTieBreak(d2.d, job(), DREQ), { status: "already_finished", runStatus: "cancelled" });
   assert.equal(calls.length, 0);
+  assert.equal(d2.calls.length, 0);
+});
+
+test("a refusal on the repeat path is final too: no later delivery writes the entry (pre-review r1 M1)", async () => {
+  const store = seeded();
+  let n = 0;
+  const first = deps(store, { record: async () => { n += 1; throw new Error(n === 1 ? "db down" : "review-log-conflict"); } });
+  assert.equal((await runTieBreak(first.d, job(), DREQ)).reason, "review-store_failed");
+  assert.equal((await runTieBreak(first.d, job(), DREQ)).reason, "review-ruling_refused");
+  const third = deps(store);
+  assert.deepEqual(await runTieBreak(third.d, job(), DREQ), { status: "already_finished", runStatus: "failed" });
+  assert.equal(third.calls.length + third.written.length, 0);
+  assert.equal(n, 2);
+});
+
+test("a worker lost after the rulings came back: the next delivery writes them, never review-interrupted (r1 L2)", async () => {
+  const store = seeded();
+  const lost = deps(store);
+  // Simulate the crash: the ruled event is written, then the process dies before the entry and the error event.
+  const real = store.appendEvent.bind(store);
+  let dead = false;
+  store.appendEvent = async (e) => { if (dead) throw new Error("dead"); await real(e); };
+  store.recordError = async () => { throw new Error("dead"); };
+  const finish = store.finishRun.bind(store);
+  store.finishRun = async () => { throw new Error("dead"); };
+  lost.d.recordRuling = async () => { dead = true; throw new Error("worker died"); };
+  await runTieBreak(lost.d, job(), DREQ);
+  store.appendEvent = real; delete store.recordError; store.finishRun = finish;
+  assert.equal(events(store).at(-1).payload.status, RULED);
+  const again = deps(store);
+  const out = await runTieBreak(again.d, job(), DREQ);
+  assert.equal(out.status, "succeeded");
+  assert.equal(again.calls.length, 0);
+  assert.deepEqual(again.written, [[{ projectId: "p1", prNumber: 7 }, ENTRY]]);
+  assert.equal(store.costs.length, 1);
+});
+
+test("store failures after the call keep the result final and are counted (r1 L5)", async () => {
+  const store = seeded();
+  store.markRunning = async () => { throw new Error("x"); };
+  store.addCost = async () => { throw new Error("x"); };
+  const finish = store.finishRun.bind(store);
+  store.finishRun = async () => { throw new Error("x"); };
+  const { d, calls } = deps(store);
+  const out = await runTieBreak(d, job(), DREQ);
+  assert.equal(out.status, "succeeded");
+  assert.equal(out.storeErrors, 3);
+  assert.equal(calls.length, 1);
+  // STORED was written but the row never finished: the next delivery finishes it with no call and no write.
+  store.finishRun = finish;
+  const again = deps(store);
+  assert.deepEqual(await runTieBreak(again.d, job(), DREQ), { status: "already_finished", runStatus: "succeeded" });
+  assert.equal(store.runs.get("run-1").status, "succeeded");
+  assert.equal(again.calls.length + again.written.length, 0);
+});
+
+test("bad usage is bad_reply charged the estimate; a call that refused its own input is bad_call, unspent (r1 L3, L4)", async () => {
+  const s1 = seeded();
+  const out1 = await runTieBreak(deps(s1, { answer: { status: "rulings", rulings: RULINGS, usage: { ...U, inputTokens: "x" } } }).d, job(), DREQ);
+  assert.equal(out1.reason, "review-bad_reply");
+  assert.deepEqual(s1.costs.map((c) => c.usd), [0.5]);
+  assert.equal(s1.telemetry.length, 0);
+  const s2 = seeded();
+  const { ReviewError } = await import("@devos/review");
+  const out2 = await runTieBreak(deps(s2, { answer: new ReviewError("bad_input", "bad opts") }).d, job(), DREQ);
+  assert.equal(out2.reason, "review-bad_call");
+  assert.equal(s2.costs.length, 0);
 });

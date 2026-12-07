@@ -2,7 +2,7 @@
 // Opus tie-break port. One tie-break call is one M1.5 run, exactly like a review (c2-a's rules): a marker before the one
 // call, no call ever again for that run, every outcome final, and the rulings written into the PR's review log as one
 // `ruling` entry (never a `review_verdict` row, so a ruling never takes the (commit, round) of the re-review after it).
-import { ReviewError, parseTieBreakRequest, type TieBreakCallResult, type TieBreakRequest, type TieBreakRuling, type ReviewUsage } from "@devos/review";
+import { ReviewError, parseTieBreakRequest, parseUsage, type TieBreakCallResult, type TieBreakRequest, type TieBreakRuling, type ReviewUsage } from "@devos/review";
 import type { CodexPrice, RunErrorType, RunStore } from "@devos/run-engine";
 import type { ReviewRunRequest } from "./review-driver.js";
 import { CALL_STARTED, STORED, costOf, type ReviewRunJob, type ReviewRunResult } from "./review-run.js";
@@ -24,7 +24,7 @@ export interface TieBreakDeps {
 
 /** The event that holds Opus's reasons (the log keeps only outcomes): ids, outcomes and reasons, nothing else. */
 export const RULED = "review-ruled";
-const UNSPENT: ReadonlySet<string> = new Set(["refused"]);
+const UNSPENT: ReadonlySet<string> = new Set(["refused", "bad_call"]);
 const isConflict = (e: unknown): boolean => (e as { message?: unknown } | null)?.message === "review-log-conflict";
 
 /**
@@ -62,17 +62,21 @@ export async function runTieBreak(deps: TieBreakDeps, job: ReviewRunJob, req: Re
   const safe = async (fn: () => Promise<unknown>): Promise<void> => { try { await fn(); } catch { errs.n += 1; } };
   await safe(() => store.markRunning(runId));
   let out: TieBreakCallResult;
-  try { out = await deps.call(Object.freeze({ ...request })); } catch {
+  let callError: string | null = null;
+  try { out = await deps.call(Object.freeze({ ...request })); } catch (e) {
+    // `bad_call`: the call refused its own input before sending (requestTieBreak's `bad_input`): nothing was spent.
+    callError = e instanceof ReviewError && e.code === "bad_input" ? "bad_call" : "closed";
     out = { status: "error", reason: "closed" };
   }
   // The injected result is read once; a shape it should never have is `bad_reply`, never a throw (a paid call).
   let status: unknown, usage: ReviewUsage | null = null, rulings: TieBreakRuling[] | null = null, reason: unknown;
   try {
     const r = out as { status?: unknown; reason?: unknown; usage?: unknown; rulings?: unknown };
-    status = r.status; reason = r.reason;
-    if (r.usage !== undefined) usage = JSON.parse(JSON.stringify(r.usage)) as ReviewUsage;
+    status = r.status; reason = callError ?? r.reason;
+    // Usage is checked again (pre-review r1 L3): a shape `parseUsage` refuses is `bad_reply`, charged the estimate.
+    if (r.usage !== undefined) usage = parseUsage(JSON.parse(JSON.stringify(r.usage)) as unknown);
     if (status === "rulings") rulings = JSON.parse(JSON.stringify(r.rulings)) as TieBreakRuling[];
-  } catch { status = "error"; reason = "bad_reply"; }
+  } catch { status = "error"; reason = "bad_reply"; usage = null; }
   if (usage) {
     const u = usage;
     await safe(() => store.addTelemetry(runId, { turn: 1, model: u.model, inputTokens: u.inputTokens, outputTokens: u.outputTokens, cacheReadTokens: u.cacheReadTokens, cacheWriteTokens: u.cacheWriteTokens, contextTokens: u.inputTokens + u.cacheReadTokens, tag: "review" }));
@@ -86,9 +90,11 @@ export async function runTieBreak(deps: TieBreakDeps, job: ReviewRunJob, req: Re
     const why = status === "error" && typeof reason === "string" && /^[a-z_]{1,40}$/.test(reason) ? reason : "bad_reply";
     return fail(store, runId, why === "timeout" ? "timeout" : "provider_error", why, usage ? { usage } : {}, errs, safe, 1);
   }
-  // Opus's reasons are kept in the run's record (ids, outcomes and reasons only); the log keeps the outcomes.
-  await safe(async () => store.appendEvent({ runId, seq: (await store.lastEventSeq(runId)) + 1, ts: Date.now(), type: "status", payload: { status: RULED, rulings } }));
   const unstored: UnstoredRuling = { projectId: row.projectId, prNumber: req.prNumber, entry: { kind: "ruling", round: tb.round, rulings: rulings!.map((r) => ({ finding: r.finding, outcome: r.outcome })) } };
+  // Opus's reasons are kept in the run's record (ids, outcomes and reasons only); the log keeps the outcomes. The event
+  // also holds the entry, so a worker lost before the entry committed is followed by a delivery that writes it, never
+  // by `review-interrupted` (pre-review r1 L2).
+  await safe(async () => store.appendEvent({ runId, seq: (await store.lastEventSeq(runId)) + 1, ts: Date.now(), type: "status", payload: { status: RULED, rulings, unstoredRuling: unstored } }));
   return storeRuling(deps, runId, unstored, errs, usage);
 }
 
@@ -99,7 +105,8 @@ async function storeRuling(deps: TieBreakDeps, runId: string, u: UnstoredRuling,
   try { await deps.recordRuling({ projectId: u.projectId, prNumber: u.prNumber }, u.entry); } catch (e) {
     // A refused entry (the log would no longer fold) is final and is never written later; any other failure keeps the
     // paid ruling in the run's error event, so a later delivery writes it instead of asking Opus again.
-    if (isConflict(e)) return fail(store, runId, "provider_error", "ruling_refused", usage ? { usage } : {}, errs, safe, 1);
+    // The refusal is written as the run's newest event (pre-review r1 M1), so no later delivery finds an entry to write.
+    if (isConflict(e)) return fail(store, runId, "provider_error", "ruling_refused", usage ? { usage } : {}, errs, safe, 1, undefined, true);
     return fail(store, runId, "provider_error", "store_failed", usage ? { usage } : {}, errs, safe, 1, u);
   }
   await safe(async () => store.appendEvent({ runId, seq: (await store.lastEventSeq(runId)) + 1, ts: Date.now(), type: "status", payload: { status: STORED } }));
@@ -120,7 +127,10 @@ async function repeat(deps: TieBreakDeps, job: ReviewRunJob): Promise<ReviewRunR
     try { await store.finishRun(runId, "succeeded", 1); } catch { /* the next delivery takes this same path */ }
     return { status: "already_finished", runStatus: "succeeded" };
   }
-  const saved = ev?.type === "error" ? (ev.payload as { unstoredRuling?: UnstoredRuling } | null)?.unstoredRuling : undefined;
+  // A ruling is saved in an error event (its write failed) or in the `review-ruled` event (the worker was lost before
+  // the write committed); a refusal event carries none, so a refused entry is never written later.
+  const p = ev?.payload as { status?: unknown; unstoredRuling?: UnstoredRuling } | null | undefined;
+  const saved = ev?.type === "error" || (ev?.type === "status" && p?.status === RULED) ? p?.unstoredRuling : undefined;
   // Only this run's own project; the PR and round come from the run's own record.
   if (saved && saved.projectId === run.projectId && run.status !== "cancelled") return storeRuling(deps, runId, saved, { n: 0 }, null);
   if (run.status === "failed" || run.status === "cancelled" || run.status === "limit_hit") return { status: "already_finished", runStatus: run.status };
@@ -132,13 +142,13 @@ async function repeat(deps: TieBreakDeps, job: ReviewRunJob): Promise<ReviewRunR
 
 async function fail(
   store: RunStore, runId: string, type: RunErrorType, reason: string, extra: { usage?: ReviewUsage },
-  errs = { n: 0 }, safe?: (fn: () => Promise<unknown>) => Promise<void>, turns = 0, unstoredRuling?: UnstoredRuling,
+  errs = { n: 0 }, safe?: (fn: () => Promise<unknown>) => Promise<void>, turns = 0, unstoredRuling?: UnstoredRuling, refusal = false,
 ): Promise<ReviewRunResult> {
   const message = `review-${reason}`;
   const run = safe ?? (async (fn: () => Promise<unknown>) => { await fn(); });
   await run(() => store.recordError(runId, type, message, false, true));
-  if (unstoredRuling) {
-    await run(async () => store.appendEvent({ runId, seq: (await store.lastEventSeq(runId)) + 1, ts: Date.now(), type: "error", payload: { reason: message, unstoredRuling } }));
+  if (unstoredRuling || refusal) {
+    await run(async () => store.appendEvent({ runId, seq: (await store.lastEventSeq(runId)) + 1, ts: Date.now(), type: "error", payload: unstoredRuling ? { reason: message, unstoredRuling } : { reason: message } }));
   }
   await run(() => store.finishRun(runId, "failed", turns, message));
   return { status: "failed", reason: message, errorType: type, retryable: false, storeErrors: errs.n, ...extra };
