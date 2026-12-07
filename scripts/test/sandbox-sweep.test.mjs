@@ -96,7 +96,7 @@ test("AT9: the sweep removes labelled containers and networks older than the cap
   assert.deepEqual(logs, [{ runId: run(1), event: "swept", reason: "container" }, { runId: run(1), event: "swept", reason: "network" }]);
 });
 
-test("AT9: an aged object of a run the launcher holds live is kept; one of an ended run is removed", async () => {
+test("AT9: an aged object of a run the launcher holds live is kept; one of an unknown run is removed", async () => {
   const objs = new Map();
   const fd = fakeDocker(objs);
   const { l } = launcher(fd);
@@ -276,4 +276,36 @@ test("AT9: a held run with a driver call still pending, or a key removal still r
   keys.remove = async () => undefined;
   assert.deepEqual((await l.sweep()).freed, [run(1)]);
   assert.equal(l.held, 0);
+});
+
+test("AT9: an aged object of an ended or a held run is removed; a failed container listing still lets networks be swept", async () => {
+  const objs = new Map();
+  let failPs = false;
+  const fd = fakeDocker(objs, (a) => {
+    if (a[0] === "network" && a[1] === "create" && a.includes(`io.devos.sandbox.run=${run(2)}`)) return { code: 1, stdout: "", timeout: false };
+    if (failPs && a[0] === "ps" && a.at(-1) === `label=${LABEL}`) return { code: 1, stdout: "", timeout: false };
+    if (a[0] === "wait") return { code: 0, stdout: "", timeout: false };
+    return null;
+  });
+  const { l, logs } = launcher(fd);
+  // Run 1's sandbox exits at once (a confirmed end); run 2 is held (`cleanup-failed`) and stays younger than the age, so it is not reclaimed.
+  assert.equal((await l.handle(start(1))).ok, true);
+  for (let i = 0; i < 200 && l.runs.get(run(1)).state !== "ended"; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(l.runs.get(run(1)).state, "ended");
+  await l.handle(start(2));
+  for (let i = 0; i < 200 && l.runs.get(run(2)).state !== "cleanup-failed"; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(l.runs.get(run(2)).state, "cleanup-failed");
+  objs.set(id("e"), { kind: "container", run: run(1), created: NOW - 2 * AGE });
+  objs.set(id("f"), { kind: "network", run: run(2), created: NOW - 2 * AGE });
+  const r = await l.sweep();
+  assert.deepEqual(r.removed, [id("e"), id("f")]);
+  assert.equal(l.runs.get(run(2)).state, "cleanup-failed", "the held run itself is not freed before it ages out");
+  // A failed container listing is logged, and the network pass still runs.
+  objs.set(id("9"), { kind: "container", run: run(1), created: NOW - 2 * AGE });
+  objs.set(id("8"), { kind: "network", run: run(1), created: NOW - 2 * AGE });
+  failPs = true;
+  const r2 = await l.sweep();
+  assert.deepEqual(r2.removed, [id("8")]);
+  assert.ok(objs.has(id("9")));
+  assert.deepEqual(logs.filter((e) => e.event === "sweep-failed"), [{ runId: "-", event: "sweep-failed", reason: "container-list" }]);
 });
