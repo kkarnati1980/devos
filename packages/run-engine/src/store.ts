@@ -124,10 +124,21 @@ export class MemoryRunStore implements RunStore {
   }
   /** Test hook: throw on the nth finishRun call. */
   failFinishTimes = 0;
+  /**
+   * Check and insert in one synchronous step (no await between them), so two concurrent
+   * appends of one seq cannot both land: the second is refused like Postgres's (run, seq)
+   * key, with the same `P2002` code (M3.4 design note "The paid answer is logged before
+   * anything acts on it").
+   */
   async appendEvent(event: RunEvent) {
     this.appendCalls += 1;
     if (this.failAppendAt !== null && this.appendCalls >= this.failAppendAt) throw new Error("store-down");
-    const last = await this.lastEventSeq(event.runId);
+    let last = 0;
+    for (const e of this.events) {
+      if (e.runId !== event.runId) continue;
+      if (e.seq === event.seq) throw Object.assign(new Error(`run_event seq taken: ${event.seq}`), { code: "P2002" });
+      if (e.seq > last) last = e.seq;
+    }
     if (event.seq !== last + 1) throw new Error(`run_event gap: got ${event.seq}, expected ${last + 1}`);
     this.events.push(structuredClone(event));
   }
