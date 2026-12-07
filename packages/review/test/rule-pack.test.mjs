@@ -24,6 +24,18 @@ test("AT3: the pack holds the floor and the selected modules only, at their leve
   const floor = ["F1", "F2", "F3"].flatMap((id) => allChecks(id));
   assert.deepEqual(checkIds(lite.text), [...floor, ...allChecks("SM-02", "lite")]);
   assert.deepEqual(checkIds(full.text), [...floor, ...allChecks("SM-02", "full")]);
+  // Codex PR402-r1: every check line is complete, its id, how label and one-line text exactly as in the catalogue.
+  const HOW = { auto: "auto", review: "review", both: "auto + review" };
+  const linesOf = (id, level) => {
+    const m = CATALOGUE.modules.find((x) => x.id === id);
+    const cs = m.kind === "selectable" ? [...m.lite.checks, ...(level === "full" ? m.full.checks : [])] : m.checks;
+    return cs.map((c) => `- ${c.id} [${HOW[c.how]}] ${c.check.replace(/\s+/g, " ").trim()}`);
+  };
+  const packLines = (text) => text.split("\n").filter((l) => l.startsWith("- "));
+  const floorLines = ["F1", "F2", "F3"].flatMap((id) => linesOf(id));
+  assert.deepEqual(packLines(lite.text), [...floorLines, ...linesOf("SM-02", "lite")]);
+  assert.deepEqual(packLines(full.text), [...floorLines, ...linesOf("SM-02", "full")]);
+  assert.deepEqual(packLines(buildRulePack(CATALOGUE, [{ module: "SM-C1", level: "full" }]).text), [...floorLines, ...linesOf("SM-C1")]);
   assert.ok(!/SM-03-|SM-04-|SM-C1-/.test(lite.text), "no check of an unselected module");
   assert.match(lite.text, /^Not selected \(advisory only, never blocking\): SM-01, SM-03, SM-04, .*SM-C3\.$/m);
   const none = buildRulePack(CATALOGUE, []);
@@ -91,6 +103,18 @@ test("AT5: a catalogue or selection outside the shape is refused, never half-rea
   const trap = () => { calls++; return undefined; };
   assert.equal(code(() => buildRulePack(new Proxy(clone(), { get: trap, getOwnPropertyDescriptor: trap, has: trap, ownKeys: () => { calls++; return []; } }), ok)), "bad_input", "proxy");
   assert.equal(calls, 0, "no getter or Proxy trap ran");
+  // Plain data only (Codex PR402-r1): a record or list with another prototype is refused, so nothing inherited counts.
+  const inherit = clone();
+  const f1 = inherit.modules.find((m) => m.id === "F1");
+  Object.setPrototypeOf(f1, { lite: { checks: [] } });
+  assert.equal(code(() => buildRulePack(inherit, ok)), "bad_input", "a floor record with an inherited lite");
+  const inheritSel = [Object.setPrototypeOf({ module: "SM-02", level: "lite" }, { extra: 1 })];
+  assert.equal(code(() => buildRulePack(CATALOGUE, inheritSel)), "bad_input", "a selection item with another prototype");
+  class List extends Array {}
+  const sub = clone();
+  sub.modules = List.from(sub.modules);
+  assert.equal(code(() => buildRulePack(sub, ok)), "bad_input", "a list subclass");
+  assert.ok(isRulePack(buildRulePack(JSON.parse(JSON.stringify(CATALOGUE)), [Object.assign(Object.create(null), { module: "SM-02", level: "lite" })])), "null-prototype records are plain");
 
   for (const sel of [[{ module: "F1", level: "lite" }], [{ module: "SM-02", level: "max" }], [...ok, ...ok], "SM-02", [{ module: "SM-19", level: "lite" }]]) {
     assert.equal(code(() => buildRulePack(CATALOGUE, sel)), "bad_input", JSON.stringify(sel));

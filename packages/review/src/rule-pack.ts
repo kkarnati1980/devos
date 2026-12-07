@@ -32,9 +32,20 @@ const PACKS = new WeakMap<object, Off>();
 
 const bad = (m: string): never => { throw new ReviewError("bad_input", m); };
 
+/**
+ * Design note "Plain data only" (Codex PR402-r1: a record with a prototype carrying `lite` passed the own-property shape
+ * check). Every object read from the catalogue or the selection must be plain parsed data: not a Proxy, and with the
+ * prototype a parser gives it (Object.prototype or null for a record, Array.prototype for a list). So no inherited
+ * property can stand in for, or hide from, a shape check.
+ */
+function plain(o: unknown): o is object {
+  if (typeof o !== "object" || o === null || types.isProxy(o)) return false;
+  const proto = Object.getPrototypeOf(o);
+  return Array.isArray(o) ? proto === Array.prototype : proto === Object.prototype || proto === null;
+}
 /** Reads one own data property; an accessor or a Proxy is refused, never called (M3.3 "one read per input value"). */
 function own(o: unknown, k: string): unknown {
-  if (typeof o !== "object" || o === null || types.isProxy(o)) return bad("the catalogue is not plain data");
+  if (!plain(o)) return bad("the catalogue is not plain data");
   const d = Object.getOwnPropertyDescriptor(o, k);
   if (d === undefined) return undefined;
   if (!("value" in d)) return bad("the catalogue has an accessor property");
@@ -42,18 +53,17 @@ function own(o: unknown, k: string): unknown {
 }
 /** True when `o` has its own property `k`, whatever its value (Codex PR398-r3: `checks: undefined` is still a property). */
 function has(o: unknown, k: string): boolean {
-  if (typeof o !== "object" || o === null || types.isProxy(o)) return bad("the catalogue is not plain data");
+  if (!plain(o)) return bad("the catalogue is not plain data");
   return Object.prototype.hasOwnProperty.call(o, k);
 }
 function list(v: unknown, max: number, what: string): unknown[] {
-  if (!Array.isArray(v) || types.isProxy(v)) return bad(`${what} is not a list`);
+  if (!Array.isArray(v) || !plain(v)) return bad(`${what} is not a list`);
   const len = own(v, "length");
   if (typeof len !== "number" || len < 1 || len > max) return bad(`${what} is empty or too long`);
   const out: unknown[] = [];
   for (let i = 0; i < len; i++) out.push(own(v, String(i)));
   return out;
 }
-/** Design note "Bound before work" (Codex PR400-r2): type and length first, then any scan of the text. */
 /**
  * Design note "Every string is bounded before any use" (Codex PR400-r2/r3: a long string reached `trim`, then a property
  * lookup, before its bound). Every string read from the catalogue or the selection goes through `short` (or `line` for
@@ -106,7 +116,7 @@ function readModule(m: unknown, seen: Set<string>): Module {
 
 /** Reads the selection (M2.2/S5 `selection.md`, parsed by the caller): distinct selectable ids, each at lite or full. */
 function readSelection(v: unknown): SelectionItem[] {
-  if (!Array.isArray(v) || types.isProxy(v)) return bad("the selection is not a list");
+  if (!Array.isArray(v) || !plain(v)) return bad("the selection is not a list");
   const len = own(v, "length");
   if (typeof len !== "number" || len > 21) return bad("the selection is too long");
   const seen = new Set<string>();
