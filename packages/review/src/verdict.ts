@@ -1,5 +1,6 @@
 // M3.4-a (docs/modules/M3.4.md, decisions 2 and 3): M0.3's verdict schema (plus two storage rules, Codex PR392-r1), and the verdict-per-SHA rule.
 import { ReviewError } from "./errors.js";
+import { badWireShape } from "./json-text.js";
 
 export type Severity = "high" | "medium" | "low";
 export interface Finding { severity: Severity; file: string; line: number; evidence: string; consequence: string }
@@ -36,7 +37,14 @@ export function parseVerdict(raw: unknown, head: string): Verdict {
   // and jsonb refuse NUL and unpaired surrogates, and `review_finding.line` is a Postgres integer.
   const storable = (t: unknown): boolean => typeof t === "string" && !t.includes("\u0000") && !LONE_SURROGATE.test(t);
   if (typeof head !== "string" || !SHA_RE.test(head)) return bad("the reviewed head is not a 40-hex sha");
-  const v = typeof raw === "string" ? (() => { try { return JSON.parse(raw) as unknown; } catch { return bad("verdict is not JSON"); } })() : raw;
+  // Codex PR396-r2 (medium): JSON text is checked by the same scan as the socket answer before its values are trusted,
+  // so `1e-400` (read as 0) or `1.00000000000000001` (read as 1) is never a line, and a name given twice is refused.
+  const v = typeof raw === "string" ? (() => {
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw) as unknown; } catch { return bad("verdict is not JSON"); }
+    if (badWireShape(raw)) return bad("verdict JSON names a member twice or holds a number that is not a plain non-negative integer");
+    return parsed;
+  })() : raw;
   if (!isObj(v) || !exactKeys(v, ["verdict", "sha", "summary", "findings"])) return bad("verdict keys are not exactly verdict, sha, summary, findings");
   if (v.verdict !== "PASS" && v.verdict !== "CHANGES_REQUESTED") return bad("verdict is not PASS or CHANGES_REQUESTED");
   if (typeof v.sha !== "string" || !SHA_RE.test(v.sha)) return bad("sha is not 40 lower-case hex");

@@ -29,6 +29,9 @@ const CLEAN = { verdict: "PASS", sha: H, summary: "Meets the spec.", findings: [
 test("AT1: parseVerdict accepts M0.3's verdicts and refuses every shape outside the schema", () => {
   assert.deepEqual(parseVerdict(BUGGY, H), BUGGY);
   assert.deepEqual(parseVerdict(JSON.stringify(CLEAN), H), CLEAN);
+  const lowText = JSON.stringify({ ...CLEAN, findings: [{ ...F, severity: "low" }] });
+  assert.match(lowText, /"line":\d+/);
+  assert.equal(parseVerdict(lowText, H).findings.length, 1, "a plain integer line in JSON text is accepted");
   assert.deepEqual(parseVerdict({ ...CLEAN, findings: [] }, H).findings, []);
   const bad = [
     { ...BUGGY, extra: 1 },
@@ -53,6 +56,11 @@ test("AT1: parseVerdict accepts M0.3's verdicts and refuses every shape outside 
     { ...BUGGY, findings: [{ ...F, severity: "low" }] },
     { ...BUGGY, findings: [] },
     null, [], "not json", 7,
+    // Codex PR396-r2: JSON text is read from its text; these lines parse to 0 and 1 but are not plain integers.
+    JSON.stringify({ ...CLEAN, findings: [{ ...F, severity: "low" }] }).replace(/"line":\d+/, '"line":1e-400'),
+    JSON.stringify({ ...CLEAN, findings: [{ ...F, severity: "low" }] }).replace(/"line":\d+/, '"line":1.00000000000000001'),
+    JSON.stringify({ ...CLEAN, findings: [{ ...F, severity: "low" }] }).replace(/"line":\d+/, '"line":-0'),
+    JSON.stringify(CLEAN).replace('"verdict":"PASS"', '"verdict":"CHANGES_REQUESTED","verdict":"PASS"'),
   ];
   for (const v of bad) assert.equal(code(() => parseVerdict(v, H)), "bad_verdict", JSON.stringify(v)?.slice(0, 80));
   assert.equal(code(() => parseVerdict(BUGGY, "x")), "bad_verdict", "a bad reviewed head");
