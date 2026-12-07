@@ -16,13 +16,14 @@ function harness(history) {
   const store = new MemoryApprovalStore();
   const approvals = new Approvals({ store, grants: { issueGrant: async () => "g", revokeGrant: async () => {} }, notifier: null, verifyKkSession: () => true });
   const queued = [];
-  const keys = new Set();
+  const keys = new Map();
   const deps = {
     history: async () => structuredClone(history),
-    runExists: async (key) => keys.has(key),
-    enqueue: async (req, key) => { queued.push({ req, key }); keys.add(key); },
+    runState: async (key) => keys.get(key) ?? null,
+    enqueue: async (req, key) => { queued.push({ req, key }); keys.set(key, "active"); },
     cards: { list: (f) => store.list(f), raiseCard: (c) => approvals.raiseCard(c) },
   };
+  deps.__keys = keys;
   return { deps, queued, store, keys };
 }
 
@@ -43,10 +44,14 @@ test("AT10: after 2 disputed rounds the next step is one tie-break run on the di
   assert.ok(queued.every((q) => q.req.kind !== "review"));
   // The tie-break started and failed (dead-lettered, decision 8); the history now has an error round on the head. The
   // step is still tie-break, but the decision already has a run, so nothing is enqueued and nothing is paid twice.
+  // While the run is queued nothing else happens; once it ended without a ruling, KK gets one card instead of a retry.
   const failedOnce = { ...h, rounds: [...h.rounds, { sha: B, verdict: "error", findings: [] }] };
   deps.history = async () => structuredClone(failedOnce);
-  const after = await advance(deps, PR);
-  assert.deepEqual(after, { step: "tie-break", enqueued: false, jobKey: out.jobKey });
+  const harnessKeys = deps.__keys;
+  assert.deepEqual(await advance(deps, PR), { step: "tie-break", enqueued: false, jobKey: out.jobKey });
+  harnessKeys.set(out.jobKey, "ended");
+  assert.deepEqual(await advance(deps, PR), { step: "tie-break", enqueued: false, jobKey: out.jobKey, blocked: "run_ended", card: "raised" });
+  assert.deepEqual(await advance(deps, PR), { step: "tie-break", enqueued: false, jobKey: out.jobKey, blocked: "run_ended", card: "existing" });
   assert.equal(queued.length, 1);
 });
 
@@ -71,6 +76,11 @@ test("AT10: an upheld finding the Builder still disputes raises one decision car
   cards[0].status = "rejected";
   assert.deepEqual(await advance(deps, PR), { step: "kk-card", raised: [], existing: ["F2"], failed: [] });
   assert.equal(store.cards.size, 1);
+  // An expired card means KK never decided: the question is asked again, once.
+  cards[0].status = "expired";
+  assert.deepEqual(await advance(deps, PR), { step: "kk-card", raised: ["F2"], existing: [], failed: [] });
+  assert.deepEqual(await advance(deps, PR), { step: "kk-card", raised: [], existing: ["F2"], failed: [] });
+  assert.equal(store.cards.size, 2);
   assert.equal(queued.length, 0);
 });
 
