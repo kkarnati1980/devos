@@ -904,3 +904,44 @@ test("Codex PR403-r1 (1): a start that throws is read again; a row ended meanwhi
   assert.equal(ok.status, "succeeded");
   assert.equal(calls, 1);
 });
+
+test("Codex PR403-r1 design note: on an open row a refused first store is retried after the bill; accepted, the run ends succeeded with no error row", async () => {
+  const store = seeded();
+  const rows = [];
+  let attempts = 0;
+  const record = async (r) => { attempts++; if (attempts === 1) throw new Error("db down"); rows.push(r); };
+  const out = await runReview(deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), record), job());
+  assert.deepEqual(out, { status: "succeeded", verdict: "PASS", storeErrors: 0 });
+  assert.deepEqual(rows, [{ projectId: PID, headSha: HEAD, round: 0, verdict: PASS }]);
+  assert.equal(store.errors.length, 0);
+  assert.equal(store.costs.length, 1);
+  assert.equal(store.runs.get("run-1").status, "succeeded");
+  // Stored, but the end fails: the result says the verdict is stored (no `unstored` to keep); the next delivery ends it.
+  const s2 = seeded();
+  let a2 = 0;
+  s2.failFinishOpenTimes = 1;
+  const r2 = await runReview(deps(s2, async () => ({ status: "verdict", usage: U, verdict: PASS }), async () => { a2++; if (a2 === 1) throw new Error("db down"); }), job());
+  assert.deepEqual(r2, { status: "incomplete", outcome: "succeeded", reason: "review-stored", storeErrors: 1, usage: U });
+  assert.deepEqual(await runReview(deps(s2, async () => { throw new Error("no call"); }, async () => { throw new Error("no second store"); }), job()), { status: "succeeded", verdict: "PASS", storeErrors: 0 });
+  assert.equal(s2.runs.get("run-1").status, "succeeded");
+  assert.equal(a2, 2);
+});
+
+test("pre-review of PR403-r1: record gets its own frozen copy; what it does to it never changes the verdict the run keeps", async () => {
+  const store = seeded();
+  const record = async (r) => { try { r.headSha = "c".repeat(40); r.verdict.verdict = "CHANGES_REQUESTED"; } catch { /* frozen */ } throw new Error("db down"); };
+  const out = await runReview(deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), record), job());
+  assert.equal(out.reason, "review-store_failed");
+  assert.deepEqual(out.unstored, { projectId: PID, headSha: HEAD, round: 0, verdict: PASS });
+  for (const e of store.events) {
+    const u = e.payload.unstored ?? e.payload.outcome?.payload?.unstored;
+    if (u) assert.deepEqual(u, { projectId: PID, headSha: HEAD, round: 0, verdict: PASS });
+  }
+  // A repeat delivery whose run-store read fails writes nothing and does not throw.
+  const n = store.events.length;
+  const load = store.loadRun.bind(store);
+  store.loadRun = async () => { throw new Error("store-down"); };
+  assert.deepEqual(await runReview(deps(store, async () => { throw new Error("no call"); }), job()), { status: "incomplete", outcome: "failed", reason: "review-run_unreadable", storeErrors: 1 });
+  store.loadRun = load;
+  assert.equal(store.events.length, n);
+});
