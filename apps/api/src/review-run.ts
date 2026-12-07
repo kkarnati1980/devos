@@ -479,8 +479,10 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // The outcome event is written first, at the seq after the marker: it is the record every later write is finished from.
   // Design note "The paid answer survives one failed write" (Codex PR408-r1 (1)): a failed append is read back (a write
   // that committed but lost its reply is this very event) and tried once more. Only if both fail does the marker stay
-  // newest, and then a paid verdict is still stored directly, so the head never loses it: the next delivery records
-  // `review-interrupted` for the marker's head and bills the estimate (a double fault, billed high, never lost).
+  // newest. A paid verdict is then still stored directly, so the head keeps it. Known gap (double fault, carried to c2-b):
+  // the next delivery records `review-interrupted`, bills the estimate (which may be lower than the real cost; the real
+  // usage survives only in this result's `usage`), writes no telemetry, and ends the row `failed` while the verdict stays
+  // stored; c2-b's driver reads the stored verdict for the head first.
   if (!(await logOutcome(store, runId, outcome, errs))) {
     if (unstored && (await storeVerdict(deps, unstored)) === true) errs.stored = true;
     return incomplete();
@@ -489,7 +491,7 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   if (done === null) return incomplete();
   // A row another actor ended during the call keeps its end (its bill, and a paid verdict, were still settled). A paid
   // verdict whose store was refused again is the final failure carrying it, so the queue dead-letters it, never lost.
-  if (!done.ended) return unstoredOf(done.outcome) ? { status: "failed", reason, errorType: errorTypeOf(done.outcome), retryable: false, storeErrors: errs.n, ...extra } : endedElsewhere(store, runId, done.outcome);
+  if (!done.ended) return unstoredOf(done.outcome) ? { status: "failed", reason, errorType: errorTypeOf(done.outcome), retryable: false, storeErrors: errs.n, ...extra } : endedElsewhere(store, runId, done.outcome, errs.n);
   const v = done.outcome.type === "status" ? verdictOf(done.outcome) : null;
   if (v) return { status: "succeeded", verdict: v, storeErrors: errs.n };
   return { status: "failed", reason, errorType: errorTypeOf(done.outcome), retryable: false, storeErrors: errs.n, ...extra };
@@ -510,11 +512,11 @@ async function logOutcome(store: RunStore, runId: string, outcome: Outcome, errs
 }
 
 /** The end another actor wrote, read back for the result (a failed read reports `missing`, never a guess). */
-async function endedElsewhere(store: RunStore, runId: string, logged?: Outcome): Promise<ReviewRunResult> {
+async function endedElsewhere(store: RunStore, runId: string, logged?: Outcome, storeErrors = 0): Promise<ReviewRunResult> {
   let status: string | undefined;
   try { status = (await store.loadRun(runId))?.status; } catch { /* reported as missing below */ }
   const runStatus = status === "succeeded" || status === "failed" || status === "cancelled" || status === "limit_hit" ? status : "missing";
-  return logged ? answerOf(logged, runStatus) : { status: "already_finished", runStatus };
+  return logged ? answerOf(logged, runStatus, storeErrors) : { status: "already_finished", runStatus };
 }
 
 /**
@@ -593,7 +595,7 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     }
     const done = await settle(deps, runId, run.projectId, { outcome, next: "telemetry", seq: ev.seq + 1 }, errs, open, run.status !== "failed");
     if (done === null) return { status: "incomplete", outcome: "failed", reason, storeErrors: errs.n };
-    if (!done.ended) return endedElsewhere(store, runId, done.outcome);
+    if (!done.ended) return endedElsewhere(store, runId, done.outcome, errs.n);
     return { status: "failed", reason, errorType: errorTypeOf(outcome), retryable: false, storeErrors: errs.n };
   }
   const isError = st.outcome.type === "error";
@@ -617,7 +619,7 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     // Design note "Only an open run is ended", (3): the delivery that wrote the end reports the outcome it recorded, read
     // from the event, exactly as the first delivery would have. `already_finished` only when this delivery wrote no end.
     const finalReason = done.outcome.type === "error" ? reasonOf(done.outcome) : reason;
-    if (!done.ended) return unstoredOf(done.outcome) ? { status: "failed", reason: finalReason, errorType: errorTypeOf(done.outcome), retryable: false, storeErrors: errs.n, ...keep } : endedElsewhere(store, runId, done.outcome);
+    if (!done.ended) return unstoredOf(done.outcome) ? { status: "failed", reason: finalReason, errorType: errorTypeOf(done.outcome), retryable: false, storeErrors: errs.n, ...keep } : endedElsewhere(store, runId, done.outcome, errs.n);
     if (done.outcome.type === "status") return storedResult(verdictOf(done.outcome), errs.n);
     return { status: "failed", reason: finalReason, errorType: errorTypeOf(done.outcome), retryable: false, storeErrors: errs.n, ...keep };
   }

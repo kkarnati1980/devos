@@ -1170,8 +1170,36 @@ test("Codex PR408-r1 (1): if the paid answer cannot be logged at all, its verdic
   const out = await runReview(deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), async (r) => { rows.push(r); }), job());
   assert.equal(out.status, "incomplete");
   assert.equal(out.outcome, "succeeded");
+  assert.deepEqual(out.usage, U);
   assert.equal(rows.length, 1);
   assert.deepEqual(rows[0].verdict, PASS);
+  assert.equal(store.costs.length, 0);
+  // The documented double-fault gap (contract, PR408-r1 build record): the redelivery records the interruption for the
+  // head, bills the estimate once, writes no telemetry and ends the row failed, while the verdict stays stored.
+  store.appendEvent = append;
+  const again = await runReview(deps(store, async () => { throw new Error("no second call"); }, async (r) => { rows.push(r); }), job());
+  assert.deepEqual(again, { status: "failed", reason: "review-interrupted", errorType: "provider_error", retryable: false, storeErrors: 0 });
+  assert.equal(rows.length, 1);
+  assert.equal(store.costs.length, 1);
+  assert.equal(store.costs[0].usd, 0.12);
+  assert.equal(store.telemetry.length, 0);
+  assert.equal(store.runs.get("run-1").status, "failed");
+});
+
+test("PR408 pre-review: seq 2 held by another delivery's event is never taken as this delivery's answer", async () => {
+  const store = seeded();
+  const append = store.appendEvent.bind(store);
+  const interrupted = { reason: "review-interrupted", errorType: "provider_error", headSha: HEAD, round: 0, bill: { usage: null, usd: 0.12, tag: "review" } };
+  // A redelivery wins seq 2 after the marker's lease while this worker is still in its call.
+  const call = async () => { await append({ runId: "run-1", seq: 2, ts: Date.now(), type: "error", payload: interrupted }); return { status: "verdict", usage: U, verdict: PASS }; };
+  let appends2 = 0;
+  store.appendEvent = async (e) => { if (e.seq === 2) appends2++; return append(e); };
+  const rows = [];
+  const out = await runReview(deps(store, call, async (r) => { rows.push(r); }), job());
+  assert.equal(appends2, 1);
+  assert.equal(out.status, "incomplete");
+  assert.equal(rows.length, 1);
+  assert.deepEqual(store.events.find((e) => e.seq === 2).payload, interrupted);
   assert.equal(store.costs.length, 0);
 });
 
