@@ -66,7 +66,7 @@ test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its
     assert.equal((await docker(["secret", cmdline], 10_000)).stdout.split("|")[0], "unset", "a call with no map passes no secret");
     // A map that could steer the CLI, or is not plain names and strings, refuses the call before anything is spawned.
     const marker = path.join(dir, "spawned");
-    for (const bad of [{ DOCKER_HOST: "tcp://elsewhere:2375" }, { docker_config: "/root/.docker" }, { PATH: "/tmp" }, { "A-B": "x" }, { X: "a\0b" }, { X: 1 }, null, "X=1"]) {
+    for (const bad of [{ DOCKER_HOST: "tcp://elsewhere:2375" }, { docker_config: "/root/.docker" }, { PATH: "/tmp" }, { LD_PRELOAD: "/tmp/x.so" }, { HOME: "/tmp" }, { "A-B": "x" }, { DEVOS_PROXY_TOKEN: "a\0b" }, { DEVOS_PROXY_TOKEN: 1 }, null, "X=1"]) {
       assert.deepEqual(await docker(["touch", marker], 10_000, bad), { code: null, stdout: "", timeout: false }, JSON.stringify(bad));
       assert.equal((await import("node:fs")).existsSync(marker), false, `${JSON.stringify(bad)}: nothing was spawned`);
     }
@@ -100,15 +100,15 @@ test("AT8 (decision 1, Codex PR387-r1/r3): the socket is bound in private and pu
   let atBind = null;
   srv.once("listening", () => {
     const inner = srv.address();
-    let dialled = "connected";
-    try { statSync(sock).isSocket() || (dialled = "not-a-socket"); } catch { dialled = "absent"; }
-    atBind = { inner, dir: statSync(path.dirname(inner)).mode & 0o777, dialled, umask: process.umask() };
+    let publicPath = "socket";
+    try { statSync(sock).isSocket() || (publicPath = "not-a-socket"); } catch { publicPath = "absent"; }
+    atBind = { inner, dir: statSync(path.dirname(inner)).mode & 0o777, publicPath, umask: process.umask() };
   });
   await listenPrivate(srv, sock);
   assert.equal(path.dirname(path.dirname(atBind.inner)), tmp, "bound next to the public path, in its own directory");
   assert.notEqual(atBind.inner, sock, "never bound at the public path");
   assert.equal(atBind.dir, 0o700, "the private directory is 0700 at bind time");
-  assert.equal(atBind.dialled, "not-a-socket", "at bind time the public path is still the stale file, not the socket");
+  assert.equal(atBind.publicPath, "not-a-socket", "at bind time the public path is still the stale file, not the socket");
   assert.equal(atBind.umask, 0, "the umask is never changed");
   assert.ok(statSync(sock).isSocket());
   assert.equal(statSync(sock).mode & 0o777, 0o660, "published with its final mode");

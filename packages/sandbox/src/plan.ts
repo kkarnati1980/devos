@@ -213,9 +213,13 @@ export function sandboxEnv(runId: string, token: string): Record<(typeof SANDBOX
  * Design note "Secrets reach Docker by name, never by value": `-e K=V` pairs become argv, except a pair whose value holds
  * the token, which becomes `-e K` with `V` in the step's env map. No argv element of the plan ever holds the token.
  */
+/** The only names the plan ever passes by name (design note "Secrets reach Docker by name, never by value"). */
+export const SECRET_ENV_NAMES = Object.freeze(["DEVOS_PROXY_TOKEN", "HTTPS_PROXY", "HTTP_PROXY", "ANTHROPIC_BASE_URL", "https_proxy", "http_proxy"] as const);
+
 function envArgs(pairs: [string, string][], token: string, env: Record<string, string>): string[] {
   return pairs.flatMap(([k, v]) => {
     if (!v.includes(token)) return ["-e", `${k}=${v}`];
+    if (!(SECRET_ENV_NAMES as readonly string[]).includes(k)) throw new SandboxError("bad_plan", "a token-bearing name outside the secret allow-list");
     env[k] = v;
     return ["-e", k];
   });

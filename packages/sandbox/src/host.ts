@@ -6,6 +6,7 @@ import { chmodSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Server } from "node:net";
 import type { DockerResult, DockerRun, RunKeys } from "./launcher.js";
+import { SECRET_ENV_NAMES } from "./plan.js";
 
 const MAX_OUTPUT = 64 * 1024;
 /** The model key is one short line; a larger source is refused rather than read (Codex PR376-r2). */
@@ -16,18 +17,17 @@ export const DOCKER_HOST = "unix:///var/run/docker.sock";
 /** An empty CLI configuration directory: no saved context, credential helper or proxy setting from root's home is read. */
 export const DOCKER_CONFIG_DIR = "/nonexistent/devos-sandbox-docker-config";
 
-/** A name a step may pass by value in the environment: a plain variable name, never one the CLI itself reads. */
-const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /**
- * The step's secret env, checked: plain names, string values without NUL, and nothing that steers the CLI (`PATH` or a
- * `DOCKER_` name, whatever its case). Anything else refuses the whole call (null), so a bad map never runs a step.
+ * The step's secret env, checked against an allow-list (pre-review c1-b v4, low): only the names the plan passes by name
+ * (`SECRET_ENV_NAMES`), each with a string value without NUL. Any other name (`PATH`, a `DOCKER_` name, `LD_PRELOAD`,
+ * `HOME`, …) or value refuses the whole call (null), so a bad map never runs a step and never steers the CLI.
  */
 function secretEnv(env: Readonly<Record<string, string>> | undefined): Record<string, string> | null {
   if (env === undefined) return {};
   if (env === null || typeof env !== "object") return null;
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
-    if (!SECRET_NAME.test(k) || /^(path|docker_)/i.test(k) || typeof v !== "string" || v.includes("\0")) return null;
+    if (!(SECRET_ENV_NAMES as readonly string[]).includes(k) || typeof v !== "string" || v.includes("\0")) return null;
     out[k] = v;
   }
   return out;
@@ -136,13 +136,14 @@ export function fileKeys(source: string, root: string, owner: { uid: number; gid
 
 /**
  * Design note "Bind in private, publish by rename" (Codex PR387-r3, medium; replaces "The socket is born private"; decision
- * 1): no client can reach the launcher's socket before its mode is final, whatever the umask or a default ACL on the public
- * directory. The socket is bound inside a fresh directory the launcher creates next to the public path, with mode 0700
+ * 1): no client can reach the launcher's socket before it is published with its final mode, whatever the umask or a default
+ * ACL on the public directory (the guarantee covers the time before publish; see the last sentence for after). The socket is bound inside a fresh directory the launcher creates next to the public path, with mode 0700
  * (`chmod` re-asserts it; with no group or other bits, an inherited ACL mask grants nobody else anything, so only root can
  * traverse it). Its mode is set there, and only then is it renamed onto the public path, which is atomic and replaces a
  * stale socket. The private directory is removed after the rename, and on any failure (mkdir, listen, chmod, rename),
  * which rejects and closes a listening server. The umask is never touched (it is process-wide). An ACL that the public
- * directory hands to a new file is the directory's configuration, which the installer sets (part c2).
+ * directory hands to a new file is the directory's configuration, which the installer sets (part c2: no default ACL; its
+ * start-up also sweeps a `.sandboxd-bind-*` directory left by a kill mid-bind).
  */
 export function listenPrivate(server: Server, socketPath: string, mode = 0o660): Promise<void> {
   return new Promise((resolve, reject) => {
