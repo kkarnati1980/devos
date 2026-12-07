@@ -52,14 +52,42 @@ function line(v: unknown, max: number, what: string): string {
 }
 
 interface Check { id: string; how: string; text: string }
-function checks(v: unknown, moduleId: string): Check[] {
+/** Each list's check ids have one fixed shape: a flat list `<module>-<n>`, a lite list `<module>-L<n>`, a full list `<module>-F<n>`. */
+function checks(v: unknown, moduleId: string, mark: "" | "L" | "F", seen: Set<string>): Check[] {
   return list(v, LIMITS.checks, `${moduleId} checks`).map((c) => {
     const id = own(c, "id");
-    if (typeof id !== "string" || !CHECK_ID_RE.test(id) || !id.startsWith(`${moduleId}-`)) return bad(`${moduleId} has a check id that is not its own`);
+    if (typeof id !== "string" || !CHECK_ID_RE.test(id) || !new RegExp(`^${moduleId}-${mark}[0-9]{1,3}$`).test(id)) return bad(`${moduleId} has a check id that is not of its own list`);
+    if (seen.has(id)) return bad(`the catalogue holds check ${id} twice`);
+    seen.add(id);
     const how = own(c, "how");
     if (typeof how !== "string" || !Object.prototype.hasOwnProperty.call(HOW, how)) return bad(`${id} has an unknown how`);
     return { id, how: HOW[how] as string, text: line(own(c, "check"), LIMITS.text, `${id} check`) };
   });
+}
+
+/** One catalogue module, read and checked in full (design note "Every module is read in full"). */
+interface Module { id: string; kind: "floor" | "opt_in" | "selectable"; name: string; lite: Check[]; full: Check[] }
+/**
+ * Design note "Every module is read in full" (Codex PR398-r1/r2: a module of the wrong shape slipped through when it was
+ * read only if selected, or through a fallback between shapes). Every catalogue module is read completely whatever the
+ * selection, and its kind (fixed by its id) fixes its one allowed shape: a floor or opt-in module has a flat `checks` list
+ * and no `lite` or `full`; a selectable module has `lite.checks` and `full.checks` and no flat `checks`. No fallback exists.
+ */
+function readModule(m: unknown, seen: Set<string>): Module {
+  const id = own(m, "id");
+  if (typeof id !== "string" || !MODULE_ID_RE.test(id)) return bad("the catalogue has a module id outside F1–F3, SM-01–SM-18, SM-C1–SM-C3");
+  const want = id.startsWith("F") ? "floor" : id.startsWith("SM-C") ? "opt_in" : "selectable";
+  if (own(m, "kind") !== want) return bad(`${id} is not of kind ${want}`);
+  const name = line(own(m, "name"), LIMITS.name, `${id} name`);
+  const flat = own(m, "checks");
+  const lite = own(m, "lite");
+  const full = own(m, "full");
+  if (want === "selectable") {
+    if (flat !== undefined) return bad(`${id} is selectable and has a flat check list`);
+    return { id, kind: want, name, lite: checks(own(lite, "checks"), id, "L", seen), full: checks(own(full, "checks"), id, "F", seen) };
+  }
+  if (lite !== undefined || full !== undefined) return bad(`${id} is ${want} and has lite or full levels`);
+  return { id, kind: want, name, lite: checks(flat, id, "", seen), full: [] };
 }
 
 /** Reads the selection (M2.2/S5 `selection.md`, parsed by the caller): distinct selectable ids, each at lite or full. */
@@ -93,45 +121,34 @@ export function buildRulePack(catalogue: unknown, selection: unknown): RulePack 
     if (typeof version !== "string" || !VERSION_RE.test(version)) return bad("the catalogue has no version");
     const sel = readSelection(selection);
     const levels = new Map(sel.map((s) => [s.module, s.level] as const));
-    const byId = new Map<string, unknown>();
-    for (const m of list(own(catalogue, "modules"), LIMITS.modules, "the catalogue's modules")) {
-      const id = own(m, "id");
-      if (typeof id !== "string" || !MODULE_ID_RE.test(id)) return bad("the catalogue has a module id outside F1–F3, SM-01–SM-18, SM-C1–SM-C3");
-      if (byId.has(id)) return bad("the catalogue holds a module twice");
-      // Codex PR398-r1: the kind is fixed by the id, so a selectable module cannot pose as a flat opt-in list.
-      const kind = own(m, "kind");
-      const want = id.startsWith("F") ? "floor" : id.startsWith("SM-C") ? "opt_in" : "selectable";
-      if (kind !== want) return bad(`${id} is not of kind ${want}`);
-      byId.set(id, m);
+    const byId = new Map<string, Module>();
+    const seenChecks = new Set<string>();
+    for (const raw of list(own(catalogue, "modules"), LIMITS.modules, "the catalogue's modules")) {
+      const m = readModule(raw, seenChecks);
+      if (byId.has(m.id)) return bad("the catalogue holds a module twice");
+      byId.set(m.id, m);
     }
     const offChecks = new Set<string>();
-    const rendered = new Set<string>();
     const lines: string[] = [`Build-standard rule pack (catalogue v${version}). Each line is one check: its id, how it is checked, and the rule.`];
     lines.push("", "Floor (always on, blocking):");
     for (const id of FLOOR_IDS) {
       const m = byId.get(id);
-      if (m === undefined || own(m, "kind") !== "floor") return bad(`the catalogue has no floor module ${id}`);
-      lines.push(`${id} ${line(own(m, "name"), LIMITS.name, `${id} name`)}`);
-      for (const c of checks(own(m, "checks"), id)) lines.push(`- ${c.id} [${c.how}] ${c.text}`);
+      if (m === undefined) return bad(`the catalogue has no floor module ${id}`);
+      lines.push(`${id} ${m.name}`);
+      for (const c of m.lite) lines.push(`- ${c.id} [${c.how}] ${c.text}`);
     }
     lines.push("", sel.length ? "Selected modules (blocking at the level shown):" : "Selected modules: none.");
     for (const { module, level } of sel) {
       const m = byId.get(module);
-      const kind = m === undefined ? undefined : own(m, "kind");
-      if (kind !== "selectable" && kind !== "opt_in") return bad(`the catalogue has no selectable module ${module}`);
-      lines.push(`${module} ${line(own(m, "name"), LIMITS.name, `${module} name`)} (${level === "lite" ? "Lite" : "Full"})`);
+      if (m === undefined) return bad(`the catalogue has no selectable module ${module}`);
+      lines.push(`${module} ${m.name} (${level === "lite" ? "Lite" : "Full"})`);
       // An opt-in module (SM-C1–C3) has one check list and no levels; a selectable one has lite and full.
-      const flat = kind === "opt_in" ? own(m, "checks") : undefined;
-      const lite = checks(flat !== undefined ? flat : own(own(m, "lite"), "checks"), module);
-      const all = level === "full" && flat === undefined ? [...lite, ...checks(own(own(m, "full"), "checks"), module)] : lite;
-      for (const c of all) { rendered.add(c.id); lines.push(`- ${c.id} [${c.how}] ${c.text}`); }
-      if (level === "lite" && flat === undefined) for (const c of checks(own(own(m, "full"), "checks"), module)) offChecks.add(c.id);
+      for (const c of level === "full" ? [...m.lite, ...m.full] : m.lite) lines.push(`- ${c.id} [${c.how}] ${c.text}`);
+      if (level === "lite") for (const c of m.full) offChecks.add(c.id);
     }
     const unselected = [...byId.keys()].filter((id) => !FLOOR_IDS.includes(id) && !levels.has(id)).sort();
     lines.push("", `Not selected (advisory only, never blocking): ${unselected.length ? unselected.join(", ") : "none"}.`);
     const pack: RulePack = Object.freeze({ version, selected: Object.freeze(sel.map((s) => s.module)), text: lines.join("\n") });
-    // Pre-review r4: a check the pack quotes is never off, even if a malformed catalogue also lists it at the other level.
-    for (const id of rendered) offChecks.delete(id);
     PACKS.set(pack, Object.freeze({ modules: new Set(unselected), checks: offChecks }));
     return pack;
   } catch (e) {
@@ -146,38 +163,36 @@ export function isRulePack(v: unknown): v is RulePack {
 }
 
 const ID = String.raw`(?:F[1-3]|SM-(?:0[1-9]|1[0-8]|C[1-3]))(?:-[LF]?[0-9]{1,3})?`;
+const LIST = String.raw`${ID}(?:, ?${ID})*`;
 /**
- * Decision 4 (pre-review: an id quoted anywhere in the evidence, such as a code comment from the diff, must not move a
- * finding): only the citation the prompt asks for counts, the ids at the very start of the evidence, optionally in
- * brackets, joined by `,`, `/` or `and`, and ended by `:` or a dash. Anything else is no citation.
+ * Design note "One citation form, nothing id-like after it" (decision 4; Codex PR398-r1/r2: each looser pattern, with
+ * optional or unmatched brackets, `and`, `/` or a dash, or ids guessed from later text, let a malformed citation through).
+ * A citation is exactly the form the prompt asks for, at the very start of the evidence: ids joined by a comma, ended by a
+ * colon, either bare (`SM-07-L1, SM-03-L2: ...`) or in one matched pair of brackets (`[SM-07-L1, SM-03-L2]: ...`). Any
+ * other shape is no citation, so the finding stays blocking.
  */
-const WHOLE = String.raw`${ID}(?![\w-])`;
-const LEAD = new RegExp(String.raw`^\s*\[?\s*(${WHOLE}(?:\s*(?:,|/|\band\b)\s*${WHOLE})*)\s*(?:\]|[:–—-])`);
+const LEAD = new RegExp(String.raw`^\s*(?:\[(${LIST})\]|(${LIST})):`);
 const ONE = new RegExp(ID, "g");
 /**
- * Codex PR398-r1 (design note "Advisory only when known to be off", widened): every id-like token anywhere in a text,
- * in any case and of any length (`F2-1234`, `sm-02-l2`, `SM-99`), not only well-formed catalogue ids. A token is off only
- * when it is exactly a known-off id, so any other id-like token, malformed or unknown, keeps the finding blocking.
- */
-const ID_EXACT = new RegExp(String.raw`(?<![\w-])${ID}(?![\w-])`, "g");
-/**
- * Design note "Advisory text is plain ASCII with no id start" (PR398-r1 and two pre-reviews: glued ids, look-alike
- * letters, minus signs, zero-width characters and spaced ids each slipped past a pattern of separators). A finding can be
- * advisory only when its evidence is printable ASCII (any other character keeps it blocking, so no look-alike or hidden
- * character needs listing) and, after every exact known-off id is removed, nothing reads as the start of a floor or
- * build-standard id, known or not (unknown ids count as on): F then a digit, or SM then a digit or C, up to 3 separators and a digit, in any case, with up to 3 non-alphanumeric characters between
- * and no letter or digit before. Ordinary text (UTF-8, a short SHA, a hex colour) has none.
+ * After the citation, the evidence must be printable ASCII (no look-alike or hidden character needs listing) and nothing in
+ * it may read as an id, known, off or unknown: F then a digit, or SM then a digit or C and a digit, in any case, with up to
+ * 3 non-alphanumeric characters between and no letter or digit before (`F 2`, `sm.02`); or, glued after any text, SM and a
+ * digit, or F, digits, a separator and a digit (`seeF4-1`, `aSM-02-L2`). Ordinary text (UTF-8, a short SHA, a hex colour,
+ * `buf1`) has none. Untrusted text can therefore only keep a finding blocking.
  */
 const PLAIN = /^[\x20-\x7e\t\n\r]*$/;
 const ID_START = /(?<![a-z0-9])(?:f[^a-z0-9]{0,3}\d|sm[^a-z0-9]{0,3}(?:c[^a-z0-9]{0,3})?\d)/i;
-/** The full id shape glued after a letter (`seeF2-1`, `aSM-02-L2`), which `ID_START`'s left boundary lets pass. */
-const GLUED = /f[1-3]-[lf]?\d|sm-(?:c-?)?\d/i;
+const GLUED = /f[^a-z0-9]{0,3}\d+[^a-z0-9]{1,3}[lf]?\d|sm[^a-z0-9]{0,3}(?:c[^a-z0-9]{0,3})?\d/i;
+/** A bare floor id glued after text in capitals (`seeF2`); capitals only, so ordinary text such as `buf1` stays clear. */
+const GLUED_FLOOR = /F[1-3]/;
+/** True when a text holds anything that reads as an id (see above). */
+const idLike = (t: string): boolean => !PLAIN.test(t) || ID_START.test(t) || GLUED.test(t) || GLUED_FLOOR.test(t);
 const STRICT = new RegExp(String.raw`^${ID}$`);
 /** The module or check ids a finding's evidence cites at its start (decision 4); [] when it cites none. */
 export function citedIds(evidence: string): string[] {
   if (typeof evidence !== "string") return [];
   const m = LEAD.exec(evidence);
-  return m ? [...new Set((m[1] as string).match(ONE) ?? [])] : [];
+  return m ? [...new Set(((m[1] ?? m[2]) as string).match(ONE) ?? [])] : [];
 }
 const moduleOf = (id: string): string => (/^(F[1-3]|SM-(?:0[1-9]|1[0-8]|C[1-3]))/.exec(id) as RegExpExecArray)[1] as string;
 /** The modules a finding's evidence cites at its start: a check id cites its module (SM-02-L2 → SM-02). */
@@ -193,10 +208,10 @@ export interface GatedVerdict { effective: "PASS" | "CHANGES_REQUESTED"; blockin
  * selected, or it is a catalogue check of a selected module at a level that was not selected (SM-02-F1 with SM-02 at
  * Lite). Every other id is on: the floor and any id of it, a selected module and its checks, and any id the catalogue
  * does not have (a typo or an invented id never makes a finding advisory). A high or medium finding whose evidence starts
- * with at least one id, all off, is returned as low in `advisory`; every other finding stays in `blocking`. `effective` is
+ * with a citation of at least one id, all off, is returned as low in `advisory`; every other finding stays in `blocking`. `effective` is
  * CHANGES_REQUESTED only while a blocking high or medium finding remains. The input verdict is never changed.
- * Third pre-review: advisory also needs every whole id anywhere in the evidence to be off (untrusted text can then only
- * keep a finding blocking), and the verdict must be for `head`. M3.4-c2 passes the pack and head the prompt was built with.
+ * Design note "One citation form, nothing id-like after it": the citation must have the one form the prompt asks for and
+ * nothing after it may read as an id. The verdict must be for `head`; M3.4-c2 passes the pack and head the prompt was built with.
  */
 export function gateFindings(verdict: Verdict, pack: RulePack, head: string): GatedVerdict {
   const known = typeof pack === "object" && pack !== null ? PACKS.get(pack) : undefined;
@@ -211,11 +226,12 @@ export function gateFindings(verdict: Verdict, pack: RulePack, head: string): Ga
   const blocking: Finding[] = [];
   const advisory: Finding[] = [];
   for (const f of findings) {
+    const lead = LEAD.exec(f.evidence);
     const cited = citedIds(f.evidence);
-    // Third pre-review: an on id anywhere in the evidence (`[SM-07-L1] [F2-1] ...`) keeps the finding blocking.
-    const rest = f.evidence.replace(ID_EXACT, (id) => (off(id) ? " " : id));
+    const rest = lead ? f.evidence.slice(lead[0].length) : f.evidence;
     // Codex PR398-r1: only a high or medium finding moves; a low finding stays in `blocking` as it is.
-    if (f.severity !== "low" && cited.length > 0 && cited.every(off) && PLAIN.test(f.evidence) && !ID_START.test(rest) && !GLUED.test(rest)) advisory.push({ ...f, severity: "low" });
+    // Pre-review: the consequence is read the same way, so a floor id written there also keeps the finding blocking.
+    if (f.severity !== "low" && cited.length > 0 && cited.every(off) && PLAIN.test(f.evidence) && !idLike(rest) && !idLike(f.consequence)) advisory.push({ ...f, severity: "low" });
     else blocking.push(f);
   }
   const effective = blocking.some((f) => f.severity !== "low") ? "CHANGES_REQUESTED" : "PASS";

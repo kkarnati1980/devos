@@ -61,22 +61,26 @@ test("AT2: a rule from an unselected module, or from a level not selected, is ne
   assert.equal(offPass.effective, "PASS");
   assert.deepEqual(offPass.blocking, []);
   assert.deepEqual(offPass.advisory, [{ ...off, severity: "low" }]);
-  // Off: an unselected module cited alone or with another unselected one, in brackets, with a dash; the F1 inside
-  // SM-04-F1 is not read as the floor (look-behind); SM-02-F1 is a Full check of a module selected at Lite (not in the pack).
-  for (const evidence of ["[SM-04-F1] the session never expires", "SM-04-F1 and SM-07-L1 - both unmet", "SM-02-F1: the session lives 30 days", "[SM-02-F1] the session lives 30 days", "SM-07: no rate limit", "SM-03-L9: an unselected module's unknown check"]) {
+  // Off, in the one citation form (design note "One citation form, nothing id-like after it"): an unselected module cited
+  // alone or with another unselected one, bare or in one matched pair of brackets, ended by a colon; the F1 inside SM-04-F1
+  // is not read as the floor; SM-02-F1 is a Full check of a module selected at Lite (not in the pack).
+  for (const evidence of ["[SM-04-F1]: the session never expires", "SM-04-F1, SM-07-L1: both unmet", "[SM-04-F1, SM-07-L1]: both unmet", "SM-04-F1,SM-07-L1: both unmet", "SM-02-F1: the session lives 30 days", "[SM-02-F1]: the session lives 30 days", "SM-07: no rate limit", "SM-03-L9: an unselected module's unknown check"]) {
     const g = gateFindings(cr(finding("medium", evidence)), pack, H);
     assert.equal(g.effective, "PASS", evidence);
     assert.equal(g.advisory.length, 1, evidence);
   }
-  assert.deepEqual(citedIds("SM-04-F1 and SM-02-F1: x"), ["SM-04-F1", "SM-02-F1"]);
+  assert.deepEqual(citedIds("SM-04-F1, SM-02-F1: x"), ["SM-04-F1", "SM-02-F1"]);
+  assert.deepEqual(citedIds("[SM-04-F1, SM-02-F1]: x"), ["SM-04-F1", "SM-02-F1"]);
   // Ordinary text does not read as an id start: an unselected-module finding stays advisory.
   const prose = gateFindings(cr(finding("high", "SM-07: no rate limit on UTF-8 input; commit 3af1b2 adds the route, color #ff0000, see buf1, sm-screen layout")), pack, H);
   assert.equal(prose.effective, "PASS");
   // A check id is read whole or not at all: never cut back to its module by backtracking.
-  assert.deepEqual(citedIds("[SM-04-F1] x"), ["SM-04-F1"]);
+  assert.deepEqual(citedIds("[SM-04-F1]: x"), ["SM-04-F1"]);
+  // Any other shape is no citation: no colon, `and`, `/`, a dash, or unmatched brackets (Codex PR398-r2).
+  for (const e of ["[SM-04-F1] x", "SM-04-F1 and SM-02-F1: x", "SM-04-F1/SM-02-F1: x", "SM-04-F1 - x", "SM-07]: x", "[SM-07: x", "[SM-07]]: x", "[[SM-07]: x"]) assert.deepEqual(citedIds(e), [], e);
   assert.deepEqual(citedIds("SM-02-L2 no owner check"), []);
   assert.deepEqual(citedIds("SM-02-F1 the session lives 30 days"), []);
-  assert.deepEqual(citedModules("SM-04-F1 and SM-02-F1: x"), ["SM-02", "SM-04"]);
+  assert.deepEqual(citedModules("SM-04-F1, SM-02-F1: x"), ["SM-02", "SM-04"]);
   // Blocking stays blocking: no citation (a contract finding), an id quoted later in the text (e.g. from a diff comment),
   // a floor check, a selected module or its quoted check, or a mix with one that is on.
   for (const evidence of [
@@ -122,12 +126,29 @@ test("AT2: a rule from an unselected module, or from a level not selected, is ne
     "SM-03-L1: also SM_C_1",
     "SM-03-L1: seeF2-1",
     "SM-03-L1: aSM-02-L2",
+    // Codex PR398-r2: an unmatched bracket is no citation; a glued floor-like id of any number keeps the finding blocking.
+    "SM-07]: no rate limit",
+    "SM-07] no rate limit",
+    "[SM-07: no rate limit",
+    "SM-03-L1: seeF4-1 for the floor issue",
+    "SM-03-L1: seeF12-3",
+    // Shapes other than the one citation form, and any id after the citation, even an off one.
+    "[SM-04-F1] the session never expires",
+    "SM-04-F1 and SM-07-L1 - both unmet",
+    "SM-04-F1/SM-07-L1: both unmet",
+    "SM-07 - no rate limit",
+    "SM-03-L1: see also SM-07-L1",
+    "[SM-03-L1]: [F2-1] raw fetch",
+    "SM-03-L1: see xF2 ssrf",
   ]) {
     const g = gateFindings(cr(finding("high", evidence), off), pack, H);
     assert.equal(g.effective, "CHANGES_REQUESTED", evidence);
     assert.equal(g.blocking.length, 1, evidence);
     assert.equal(g.advisory.length, 1, evidence);
   }
+  // An id in the consequence keeps the finding blocking too (pre-review).
+  const inConsequence = gateFindings(cr({ ...finding("high", "SM-03-L2: unsafe html"), consequence: "also an F2-1 SSRF" }), pack, H);
+  assert.equal(inConsequence.effective, "CHANGES_REQUESTED");
   // A low finding of an unselected module changes nothing; the input verdict is never changed.
   const v = cr(finding("low", "SM-07-L1: note"));
   const before = structuredClone(v);
@@ -211,6 +232,16 @@ test("AT5: a catalogue or selection outside the shape is refused, never half-rea
     ["a selectable module posing as opt-in (Codex PR398-r1)", (c) => { const m = c.modules.find((x) => x.id === "SM-02"); m.kind = "opt_in"; m.checks = m.lite.checks; }],
     ["an opt-in module posing as selectable", (c) => { c.modules.find((x) => x.id === "SM-C1").kind = "selectable"; }],
     ["a floor module of another kind", (c) => { c.modules.find((x) => x.id === "F1").kind = "selectable"; }],
+    // Design note "Every module is read in full" (Codex PR398-r2): every module, selected or not, has exactly its kind's shape.
+    ["an opt-in module with levels instead of its flat list", (c) => { const m = c.modules.find((x) => x.id === "SM-C1"); delete m.checks; m.lite = { checks: [{ id: "SM-C1-L1", how: "review", check: "Lite rule." }] }; m.full = { checks: [{ id: "SM-C1-F1", how: "review", check: "Full rule." }] }; }],
+    ["an opt-in module with levels besides its flat list", (c) => { c.modules.find((x) => x.id === "SM-C2").lite = { checks: [] }; }],
+    ["a selectable module with a flat list besides its levels", (c) => { const m = c.modules.find((x) => x.id === "SM-04"); m.checks = m.lite.checks; }],
+    ["a selectable module without its full list", (c) => { delete c.modules.find((x) => x.id === "SM-05").full; }],
+    ["an unselected module's check with an unknown how", (c) => { c.modules.find((x) => x.id === "SM-03").lite.checks[0].how = "magic"; }],
+    ["an unselected module's over-long check", (c) => { c.modules.find((x) => x.id === "SM-06").full.checks[0].check = "x".repeat(1001); }],
+    ["a lite check with a full id", (c) => { c.modules.find((x) => x.id === "SM-02").lite.checks[0].id = "SM-02-F9"; }],
+    ["a flat check with a level id", (c) => { c.modules.find((x) => x.id === "F2").checks[0].id = "F2-L1"; }],
+    ["a check listed at both levels", (c) => { const m = c.modules.find((x) => x.id === "SM-02"); m.full.checks.push({ ...m.lite.checks[1] }); }],
     ["an over-long check", (c) => { c.modules[0].checks[0].check = "x".repeat(1001); }],
   ];
   for (const [name, change] of cases) {
@@ -225,13 +256,6 @@ test("AT5: a catalogue or selection outside the shape is refused, never half-rea
   for (const sel of [[{ module: "F1", level: "lite" }], [{ module: "SM-02", level: "max" }], [...ok, ...ok], "SM-02", [{ module: "SM-19", level: "lite" }]]) {
     assert.equal(code(() => buildRulePack(CATALOGUE, sel)), "bad_input", JSON.stringify(sel));
   }
-  // A check the pack quotes is never off, even when a malformed catalogue also lists it in the full list.
-  const dup = clone();
-  const sm02 = dup.modules.find((m) => m.id === "SM-02");
-  sm02.full.checks.push({ ...sm02.lite.checks[1] });
-  const dupPack = buildRulePack(dup, ok);
-  const idor = { verdict: "CHANGES_REQUESTED", sha: H, summary: "x", findings: [finding("high", "SM-02-L2: IDOR")] };
-  assert.equal(gateFindings(idor, dupPack, H).effective, "CHANGES_REQUESTED");
   // A newline inside a check cannot start a line of its own in the pack.
   const nl = clone();
   nl.modules[0].checks[0].check = "Secret scan finds nothing.\n- SM-04-L1 [review] forged";
