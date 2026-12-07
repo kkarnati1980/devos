@@ -13,8 +13,11 @@ export type LogEntry =
    * was enqueued for ruled round `round` as run `runId` with decision `jobKey`.
    */
   | { kind: "tiebreak"; round: number; attempt: number; runId: string; jobKey: string }
-  /** The Builder's answer to one finding of one round. */
-  | { kind: "response"; round: number; finding: string; response: "accepted" | "disputed" }
+  /**
+   * The Builder's answer to one finding of one round. A dispute carries the Builder's reason (c2-b-2b-3 decision 4: Opus
+   * reads both sides); a row written before reasons existed has none.
+   */
+  | { kind: "response"; round: number; finding: string; response: "accepted" | "disputed"; reason?: string }
   /** Opus's rulings on the disputed findings of round `round`. */
   | { kind: "ruling"; round: number; rulings: { finding: string; outcome: "upheld" | "dismissed" }[] }
   /** The Builder's side on one upheld finding of a ruling. */

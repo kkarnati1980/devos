@@ -27,7 +27,8 @@ export interface ReviewFeedbackDeps {
 
 /** What the Builder may write: an answer to a finding, or its side on an upheld finding. Nothing else. */
 export type BuilderResponse =
-  | { kind: "response"; round: number; finding: string; response: "accepted" | "disputed" }
+  /** A dispute must say why (decision 5; c2-b-2b-3 decision 4): Opus reads the Builder's reason in the tie-break. */
+  | { kind: "response"; round: number; finding: string; response: "accepted" | "disputed"; reason?: string }
   | { kind: "ruling_response"; round: number; finding: string; builder: "fixing" | "disputing" };
 
 const errCode = (e: unknown): string => {
@@ -56,6 +57,10 @@ export async function recordBuilderResponses(
     const kind = (input as { kind?: unknown } | null)?.kind;
     // Checked before anything is written: a KK or run entry can never come through the Builder's port.
     if (kind !== "response" && kind !== "ruling_response") return { refused: "review-feedback-bad_kind" };
+    // Through the Builder's port a dispute always carries its reason (the store checks its length and that only a
+    // dispute has one), so every new dispute can be put to Opus with both sides.
+    const r = input as { response?: unknown; reason?: unknown };
+    if (kind === "response" && r?.response === "disputed" && (typeof r.reason !== "string" || r.reason.trim().length === 0)) return { refused: "review-feedback-no_reason" };
   }
   let recorded: ("inserted" | "existing")[];
   try {

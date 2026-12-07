@@ -81,3 +81,13 @@ test("c2-b-2b-2: appendMany refuses an empty or oversized call before any query"
   await assert.rejects(s.appendMany(pr, Array.from({ length: 201 }, () => e)), { code: "review-log-invalid" });
   await assert.rejects(s.appendMany(pr, [e, { ...e, finding: "F 2" }]), { code: "review-log-invalid" });
 });
+
+test("checkEntry: only a dispute has a reason, 1..2000 characters, kept in the entry (c2-b-2b-3 decision 4)", async () => {
+  const { checkEntry } = await import("../dist/review-log-store.js");
+  const d = { kind: "response", round: 0, finding: "F1", response: "disputed" };
+  assert.deepEqual(checkEntry({ ...d, reason: "why" }), { ...d, reason: "why" });
+  assert.deepEqual(checkEntry(d), d);
+  for (const bad of [{ ...d, reason: "" }, { ...d, reason: "  " }, { ...d, reason: "r".repeat(2001) }, { ...d, reason: 1 }, { ...d, response: "accepted", reason: "why" }]) {
+    assert.throws(() => checkEntry(bad));
+  }
+});

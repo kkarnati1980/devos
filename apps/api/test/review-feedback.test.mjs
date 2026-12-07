@@ -231,7 +231,7 @@ test("recordBuilderResponses writes only the Builder's two kinds, all of one cal
     log: { append: async () => { throw new Error("one at a time is never used"); }, appendMany: async (pr, es) => { calls.push(es); return es.map(() => "inserted"); } },
     advance: async (pr) => { advanced.push(pr); },
   };
-  const both = [{ kind: "response", round: 0, finding: "F1", response: "disputed" }, { kind: "response", round: 0, finding: "F2", response: "disputed" }];
+  const both = [{ kind: "response", round: 0, finding: "F1", response: "disputed", reason: "the contract allows it" }, { kind: "response", round: 0, finding: "F2", response: "disputed", reason: "out of scope" }];
   assert.deepEqual(await recordBuilderResponses(deps, PR, both), { recorded: ["inserted", "inserted"] });
   // Both answers went to the store as one all-or-none write, before the one advance.
   assert.deepEqual(calls, [both]);
@@ -268,4 +268,16 @@ test("AT10 KK step: the newest retry card decides; a tie never pays for another 
   assert.ok(await store.decide(c2.id, { status: "rejected", by: "kk:test", at: new Date() }, AUDIT));
   assert.deepEqual(await advance(deps, PR), { step: "tie-break", enqueued: false, jobKey: first.jobKey, blocked: "kk_rejected" });
   assert.equal(queued.length, 1);
+});
+
+test("a dispute through the Builder's port must say why (c2-b-2b-3 decision 4)", async () => {
+  const calls = [];
+  const deps = { cards: { list: async () => [] }, log: { appendMany: async (pr, es) => { calls.push(es); return es.map(() => "inserted"); } }, advance: async () => {} };
+  for (const reason of [undefined, "", "   ", 7]) {
+    const e = { kind: "response", round: 0, finding: "F1", response: "disputed", ...(reason === undefined ? {} : { reason }) };
+    assert.deepEqual(await recordBuilderResponses(deps, PR, [e]), { refused: "review-feedback-no_reason" });
+  }
+  assert.equal(calls.length, 0);
+  // An accepted finding needs no reason.
+  assert.deepEqual(await recordBuilderResponses(deps, PR, [{ kind: "response", round: 0, finding: "F1", response: "accepted" }]), { recorded: ["inserted"] });
 });

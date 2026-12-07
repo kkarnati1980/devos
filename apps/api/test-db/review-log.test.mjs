@@ -76,7 +76,10 @@ test("an entry the history could not fold is refused before it is written, so th
   await verdict(p, h1, 1, "CHANGES_REQUESTED", 3);
   await store.append(pr, { kind: "round", round: 0, head: h0, runId: await run(p, "succeeded"), jobKey: key() });
   await store.append(pr, { kind: "round", round: 1, head: h1, runId: await run(p, "succeeded"), jobKey: key() });
-  await store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed" });
+  await store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed", reason: "the contract allows it" });
+  // The dispute reason round-trips: the same answer again is one row; another reason for it is a conflict (decision 4).
+  assert.equal(await store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed", reason: "the contract allows it" }), "existing");
+  await assert.rejects(store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed", reason: "another" }), { code: "review-log-conflict" });
   await store.append(pr, { kind: "response", round: 1, finding: "F1", response: "disputed" });
   await store.append(pr, { kind: "response", round: 1, finding: "F2", response: "disputed" });
   await store.append(pr, { kind: "ruling", round: 1, rulings: [{ finding: "F1", outcome: "upheld" }, { finding: "F2", outcome: "dismissed" }] });

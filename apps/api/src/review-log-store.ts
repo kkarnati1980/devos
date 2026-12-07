@@ -3,7 +3,7 @@
 // review-log.ts; every row it reads is checked again with the same rules as a write, so a row the fold cannot trust is
 // refused (`review-log-inconsistent`), never guessed. Each call is one transaction bounded by a statement timeout
 // (ADR-0011 §9). Entries are never updated: the table rejects UPDATE and TRUNCATE by trigger.
-import type { ReviewHistory } from "@devos/review";
+import { REASON_CAP, type ReviewHistory } from "@devos/review";
 import { historyFromLog, runStateOf, verdictKey, ReviewLogError, type LogEntry, type RunState, type RunStatus, type StoredVerdict } from "./review-log.js";
 import { MAX_TIEBREAK_ATTEMPTS, type PrRef } from "./review-driver.js";
 
@@ -54,7 +54,10 @@ export function checkEntry(e: unknown): LogEntry {
       return { kind: "tiebreak", round: x.round, attempt: x.attempt, runId: x.runId, jobKey: x.jobKey };
     case "response":
       if (!isFinding(x.finding) || (x.response !== "accepted" && x.response !== "disputed")) return bad();
-      return { kind: "response", round: x.round, finding: x.finding, response: x.response };
+      // c2-b-2b-3 decision 4: only a dispute has a reason (1..2000 characters, as the tie-break request takes it).
+      if (x.reason === undefined) return { kind: "response", round: x.round, finding: x.finding, response: x.response };
+      if (x.response !== "disputed" || typeof x.reason !== "string" || x.reason.trim().length === 0 || x.reason.length > REASON_CAP) return bad();
+      return { kind: "response", round: x.round, finding: x.finding, response: x.response, reason: x.reason };
     case "ruling_response":
       if (!isFinding(x.finding) || (x.builder !== "fixing" && x.builder !== "disputing")) return bad();
       return { kind: "ruling_response", round: x.round, finding: x.finding, builder: x.builder };
@@ -83,7 +86,7 @@ function columns(e: LogEntry): { finding: string; jobKey: string | null; runId: 
     case "round": return { finding: "", jobKey: e.jobKey, runId: e.runId, payload: { head: e.head } };
     case "tiebreak": return { finding: attemptColumn(e.attempt), jobKey: e.jobKey, runId: e.runId, payload: { attempt: e.attempt } };
     case "ruling": return { finding: "", jobKey: null, runId: null, payload: { rulings: e.rulings } };
-    case "response": return { finding: e.finding, jobKey: null, runId: null, payload: { response: e.response } };
+    case "response": return { finding: e.finding, jobKey: null, runId: null, payload: e.reason === undefined ? { response: e.response } : { response: e.response, reason: e.reason } };
     case "ruling_response": return { finding: e.finding, jobKey: null, runId: null, payload: { builder: e.builder } };
     case "kk_decision": return { finding: e.finding, jobKey: null, runId: null, payload: { decision: e.decision } };
   }
@@ -105,7 +108,7 @@ function entryOf(r: Row): LogEntry {
     Object.assign(raw, { attempt, runId: r.run_id, jobKey: r.job_key });
   }
   else if (r.kind === "ruling") raw.rulings = p.rulings;
-  else Object.assign(raw, { finding: r.finding, response: p.response, builder: p.builder, decision: p.decision });
+  else Object.assign(raw, { finding: r.finding, response: p.response, builder: p.builder, decision: p.decision, ...(p.reason === undefined ? {} : { reason: p.reason }) });
   try {
     const e = checkEntry(raw);
     if (columns(e).finding !== r.finding) throw new ReviewLogError("review-log-invalid");
