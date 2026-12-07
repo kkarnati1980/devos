@@ -509,11 +509,19 @@ test("Codex PR399-r1: values written are ones the store holds; the run row owns 
   assert.equal(rows.length, 0);
   assert.deepEqual(st2.costs.map((c) => c.usd), [0.12]);
   // An all-zero price, or a cost too large for cost_entry.usd, is charged the estimate.
-  for (const price of [{ input: 0, cachedInput: 0, output: 0 }, { input: 1e12, cachedInput: 1e12, output: 1e12 }]) {
+  for (const price of [{ input: 0, cachedInput: 0, output: 0 }, { input: 1e-12, cachedInput: 1e-12, output: 1e-12 }, { input: 1e12, cachedInput: 1e12, output: 1e12 }]) {
     const st = seeded();
     await runReview({ ...deps(st, async () => ({ status: "verdict", usage: U, verdict: PASS })), prices: { "gpt-5-codex": price } }, job());
     assert.deepEqual(st.costs.map((c) => c.usd), [0.12]);
   }
+  // The bounds themselves are accepted: an estimate of one micro-dollar is charged as is, and so is a priced cost of 1.1e-6.
+  const st4 = seeded();
+  await runReview({ ...deps(st4, async () => ({ status: "verdict", usage: { ...U, model: "unpriced" }, verdict: PASS })), estimateUsd: 0.000001 }, job());
+  assert.deepEqual(st4.costs.map((c) => c.usd), [0.000001]);
+  const st5 = seeded();
+  await runReview({ ...deps(st5, async () => ({ status: "verdict", usage: U, verdict: PASS })), prices: { "gpt-5-codex": { input: 1e-6, cachedInput: 0, output: 1e-6 } } }, job());
+  assert.equal(st5.costs.length, 1);
+  assert.ok(Math.abs(st5.costs[0].usd - 1.1e-6) < 1e-15);
   // A repeat delivery naming another project writes, charges and stores nothing.
   const st3 = seeded();
   st3.runs.get("run-1").status = "running";
