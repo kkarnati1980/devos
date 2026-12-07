@@ -4,6 +4,21 @@
 import type { CapabilityEnvelope, Provider } from "@devos/policy";
 import type { CheckpointData, RunErrorType, RunEvent, RunStatus, TurnUsage } from "./types.js";
 
+/** Row statuses a run can still be ended from. */
+export const OPEN_RUN_STATUSES: readonly RunStatus[] = Object.freeze(["queued", "running"]);
+/**
+ * Refuses a run id that is not a non-empty string before any conditional write (Codex PR401-r1: Prisma drops an
+ * `undefined` predicate, so the write would match every open run).
+ */
+export function assertRunId(runId: unknown): asserts runId is string {
+  if (typeof runId !== "string" || runId.length === 0) throw new Error("run-id-required");
+}
+/** Refuses an end status that would leave the row open. */
+export function assertEndStatus(status: RunStatus, turns?: unknown): void {
+  if (arguments.length > 1 && (typeof turns !== "number" || !Number.isSafeInteger(turns) || turns < 0)) throw new Error("turns-not-a-count");
+  if (!["succeeded", "failed", "limit_hit", "cancelled"].includes(status)) throw new Error("finish-status-not-an-end");
+}
+
 export interface RunRow {
   id: string;
   taskId: string;
@@ -55,6 +70,18 @@ export interface RunStore {
   recordError(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<void>;
   markRunning(runId: string): Promise<void>;
   finishRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<void>;
+  /**
+   * Ends the run only while its row is open (`queued` or `running`), as one conditional write.
+   * Resolves true when this call ended it, false when the row was already ended (or is missing),
+   * in which case nothing is written. `status` must be an end status (M3.4 design note
+   * "Only an open run is ended").
+   */
+  finishOpenRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<boolean>;
+  /**
+   * Marks the run `running` only while its row is open (`queued` or `running`), atomically in one transaction (its first
+   * `startedAt` kept). Resolves true when the row is open and now running, false when it was ended (or is missing).
+   */
+  markRunningIfOpen(runId: string): Promise<boolean>;
   isProjectPaused(projectId: string): Promise<boolean>;
   pauseProject(projectId: string): Promise<void>;
   raiseCard(card: CardRow): Promise<string>;
@@ -148,6 +175,37 @@ export class MemoryRunStore implements RunStore {
     const r = this.runs.get(runId);
     if (r) Object.assign(r, { status, turns });
     this.finished.set(runId, { status, turns, error });
+  }
+  /** Test hook: throw on the next n finishOpenRun calls (separate from finishRun's). */
+  failFinishOpenTimes = 0;
+  /** Test hook: throw on the next n markRunningIfOpen calls. */
+  failMarkRunningTimes = 0;
+  /** First start time per run (the Prisma store's `run.startedAt`): set once, kept on every later start. */
+  startedAt = new Map<string, number>();
+  async markRunningIfOpen(runId: string) {
+    assertRunId(runId);
+    if (this.failMarkRunningTimes > 0) {
+      this.failMarkRunningTimes -= 1;
+      throw new Error("store-down");
+    }
+    const r = this.runs.get(runId);
+    if (!r || !OPEN_RUN_STATUSES.includes(r.status)) return false;
+    r.status = "running";
+    if (!this.startedAt.has(runId)) this.startedAt.set(runId, Date.now());
+    return true;
+  }
+  async finishOpenRun(runId: string, status: RunStatus, turns: number, error?: string) {
+    assertRunId(runId);
+    assertEndStatus(status, turns);
+    if (this.failFinishOpenTimes > 0) {
+      this.failFinishOpenTimes -= 1;
+      throw new Error("store-down");
+    }
+    const r = this.runs.get(runId);
+    if (!r || !OPEN_RUN_STATUSES.includes(r.status)) return false;
+    Object.assign(r, { status, turns });
+    this.finished.set(runId, { status, turns, error });
+    return true;
   }
   async isProjectPaused(projectId: string) {
     return this.paused.has(projectId);
