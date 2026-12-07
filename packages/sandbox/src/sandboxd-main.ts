@@ -32,27 +32,29 @@ try {
 }
 const server = launcher.server();
 const line = (e: Record<string, unknown>): void => { process.stderr.write(`${JSON.stringify(e)}\n`); };
-// DEVOS-290 c2-b: before the socket listens, leftover private bind directories of a killed start-up and the previous
-// process's key copies are removed, and the
-// start-up sweep removes every labelled container and network of the previous process, whatever its age (decision 8's
-// "launcher restart"; design note "A restart leaves no orphan"). A key copy that cannot be removed fails the start
-// closed (below); a bind directory or Docker object that cannot be removed is logged, and the periodic sweep removes such
-// objects once they age out.
-const bindFailed = sweepBindDirs(SOCKET);
-if (bindFailed > 0) line({ event: "sandboxd-bind-sweep-failed", count: bindFailed });
-// Pre-review c2-b-i (medium): the previous process's key copies go too, so no key outlives a launcher restart. Codex
-// PR391-r1 (medium): a key copy that cannot be removed fails the start closed (systemd restarts the unit, which retries
-// the sweep), because no later sweep of this process would know that run (design note "A restart leaves no orphan").
+// DEVOS-290 c2-b, design note "A restart is clean or it does not serve" (Codex PR391-r2; decision 8's "launcher
+// restart"). The new process holds no run, so nothing of the previous process may survive into serving: an orphan
+// sandbox would have no wall-clock timer, and it would not hold a slot, so the worker could start the full cap beside
+// it. Before the socket listens, in order:
+// 1. the start-up sweep removes every labelled container and network, whatever its age. Docker objects go first, so a
+//    key or bind problem never keeps the previous process's sandboxes running;
+// 2. the previous process's per-run key copies are removed (after the containers that mounted them);
+// 3. leftover private bind directories of a killed start-up are removed (log only: they hold no secret and no slot).
+// A sweep or key removal that is not complete (any `sweep-failed`, a cut listing, a share run out, a key directory left)
+// fails the start closed with a fixed line, so the launcher never serves beside an orphan. The unit restarts it, and
+// every restart tries the Docker sweep again first (c2-b-ii: `Restart=always`, no start limit).
+const swept = await launcher.startupSweep().catch(() => null);
+if (swept === null || swept.failed > 0) {
+  process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "sweep" })}\n`);
+  process.exit(1);
+}
+line({ event: "sandboxd-startup-sweep", removed: swept.removed.length });
 if (sweepKeyDirs(KEY_RUN_ROOT) > 0) {
   process.stderr.write(`${JSON.stringify({ event: "sandboxd-start-failed", reason: "keys" })}\n`);
   process.exit(1);
 }
-try {
-  const r = await launcher.startupSweep();
-  line({ event: "sandboxd-startup-sweep", removed: r.removed.length, failed: r.failed });
-} catch {
-  line({ event: "sandboxd-startup-sweep", removed: 0, failed: 1 });
-}
+const bindFailed = sweepBindDirs(SOCKET);
+if (bindFailed > 0) line({ event: "sandboxd-bind-sweep-failed", count: bindFailed });
 // Codex PR387-r1 and r3 (medium): the socket is bound in a private directory, given mode 0660 and only then renamed onto
 // SOCKET (design note "Bind in private, publish by rename"). A failed start-up (the private directory, the listen, the
 // chmod or the rename) exits 1 with the fixed line.

@@ -275,15 +275,16 @@ test("c2-b (c1-b v4 pre-review, nit): sweepBindDirs removes only leftover .sandb
   assert.equal(sweepBindDirs(join(dir, "missing", "sandbox.sock")), 1);
 });
 
-test("c2-b: the entry point sweeps bind directories and runs the start-up sweep before the socket listens", () => {
+test("c2-b (Codex PR391-r2, design note \"A restart is clean or it does not serve\"): the entry point sweeps Docker, then keys, then bind directories, and serves only after a complete sweep", () => {
   const src = readFileSync(new URL("../../packages/sandbox/src/sandboxd-main.ts", import.meta.url), "utf8");
-  const binds = src.indexOf("sweepBindDirs(SOCKET)");
-  const keys = src.indexOf("sweepKeyDirs(KEY_RUN_ROOT)");
-  // Codex PR391-r1 (medium): a key copy that cannot be removed fails the start closed, before anything else runs.
-  assert.match(src, /^if \(sweepKeyDirs\(KEY_RUN_ROOT\) > 0\) \{\n  process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason: "keys" \}\)\}\\n`\);\n  process\.exit\(1\);\n\}$/m);
   const startup = src.indexOf("await launcher.startupSweep()");
+  const keys = src.indexOf("sweepKeyDirs(KEY_RUN_ROOT)");
+  const binds = src.indexOf("sweepBindDirs(SOCKET)");
   const listen = src.search(/^listenPrivate\(server, SOCKET\)/m);
-  assert.ok(binds > 0 && keys > binds && startup > keys && listen > startup, "bind and key sweeps, then start-up sweep, then listen");
+  assert.ok(startup > 0 && keys > startup && binds > keys && listen > binds, "Docker sweep, then key sweep, then bind sweep, then listen");
+  // An incomplete start-up sweep (a throw, or any failed item) and a key directory left each fail the start closed.
+  assert.match(src, /^const swept = await launcher\.startupSweep\(\)\.catch\(\(\) => null\);\nif \(swept === null \|\| swept\.failed > 0\) \{\n  process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason: "sweep" \}\)\}\\n`\);\n  process\.exit\(1\);\n\}$/m);
+  assert.match(src, /^if \(sweepKeyDirs\(KEY_RUN_ROOT\) > 0\) \{\n  process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason: "keys" \}\)\}\\n`\);\n  process\.exit\(1\);\n\}$/m);
 });
 
 test("c2-b (pre-review c2-b-i, medium): sweepKeyDirs removes every run's leftover key directory, and only those, never through a symlink", async (t) => {
