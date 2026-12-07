@@ -537,11 +537,13 @@ test("usage the run store cannot hold (int4) is bad_reply: nothing stored, the e
 test("a failed write of the head's error event ends nothing: the next delivery stores the error for that head, no call", async () => {
   const store = seeded();
   const append = store.appendEvent.bind(store);
-  let n = 0;
-  store.appendEvent = async (e) => { n++; if (n === 2) throw new Error("db down"); return append(e); };
+  // Codex PR408-r1 (1): one failed write is read back and retried, so this case now fails the seq 2 append every time
+  // (both attempts), which is the double fault the marker path covers.
+  store.appendEvent = async (e) => { if (e.seq === 2 && e.payload.status !== "review-not-called") throw new Error("db down"); return append(e); };
   const out = await runReview(deps(store, async () => ({ status: "error", reason: "timeout" })), job({ round: 1 }));
+  store.appendEvent = append;
   assert.equal(out.reason, "review-timeout");
-  assert.equal(out.storeErrors, 1);
+  assert.equal(out.storeErrors, 2);
   assert.equal(store.runs.get("run-1").status, "running");
   assert.equal(store.errors.length, 0);
   let calls = 0;
@@ -1136,4 +1138,56 @@ test("pre-review v4-2 (1): a redelivered answer whose store is refused reports r
   assert.equal(mid.status, "incomplete");
   assert.equal(mid.outcome, "failed");
   assert.equal(mid.reason, "review-store_failed");
+});
+
+test("Codex PR408-r1 (1): one failed write of the paid answer is survived: retried, or recognised when it committed", async () => {
+  for (const committed of [false, true]) {
+    const store = seeded();
+    const append = store.appendEvent.bind(store);
+    let failed = false;
+    store.appendEvent = async (e) => {
+      if (e.seq === 2 && !failed) { failed = true; if (committed) await append(e); throw new Error("reply lost"); }
+      return append(e);
+    };
+    let calls = 0;
+    const rows = [];
+    const out = await runReview(deps(store, async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; }, async (r) => { rows.push(r); }), job());
+    assert.deepEqual(out, { status: "succeeded", verdict: "PASS", storeErrors: 1 }, `committed=${committed}`);
+    assert.equal(calls, 1);
+    assert.equal(rows.length, 1);
+    assert.equal(store.events.filter((e) => e.seq === 2).length, 1);
+    assert.equal(store.costs.length, 1);
+    assert.equal(store.costs[0].usd, 2.25);
+    assert.equal(store.telemetry.length, 1);
+  }
+});
+
+test("Codex PR408-r1 (1): if the paid answer cannot be logged at all, its verdict is still stored for the head", async () => {
+  const store = seeded();
+  const append = store.appendEvent.bind(store);
+  store.appendEvent = async (e) => { if (e.seq === 2) throw new Error("db down"); return append(e); };
+  const rows = [];
+  const out = await runReview(deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), async (r) => { rows.push(r); }), job());
+  assert.equal(out.status, "incomplete");
+  assert.equal(out.outcome, "succeeded");
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0].verdict, PASS);
+  assert.equal(store.costs.length, 0);
+});
+
+test("Codex PR408-r1 (2): a run another actor failed during its call answers the same on the first delivery and its replay", async () => {
+  const store = seeded();
+  const call = async () => { store.runs.get("run-1").status = "failed"; return { status: "error", reason: "timeout" }; };
+  const first = await runReview(deps(store, call), job());
+  const again = await runReview(deps(store, async () => { throw new Error("no second call"); }), job());
+  assert.deepEqual(again, first);
+  assert.equal(first.status, "failed");
+  assert.equal(first.reason, "review-timeout");
+  assert.equal(store.costs.length, 1);
+  // A cancelled row is another actor's end on both deliveries.
+  const c = seeded();
+  const cancel = async () => { c.runs.get("run-1").status = "cancelled"; return { status: "error", reason: "timeout" }; };
+  const f = await runReview(deps(c, cancel), job());
+  assert.deepEqual(f, { status: "already_finished", runStatus: "cancelled" });
+  assert.deepEqual(await runReview(deps(c, cancel), job()), f);
 });
