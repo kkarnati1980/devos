@@ -17,7 +17,8 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 /**
  * Codex PR392-r1 (medium): the cap is derived from the largest verdict M3.4 accepts, so a valid paid verdict is never
  * `too_large`. Its strings hold at most 4 000 + 100 × (300 + 2 000 + 2 000) = 434 000 characters, and JSON writes one
- * character as at most 6 bytes (`\uXXXX`), so 2 604 000 bytes; 4 MiB leaves room for the keys, the numbers and the usage.
+ * character as at most 6 bytes (`\uXXXX`), so 2 604 000 bytes; 4 MiB leaves room for the keys and the numbers (c1's answer is exactly `ok` and `verdict`; the usage
+ * key, which M1.5's cost tags need, is added to the answer and to `readAnswer` together in c2).
  */
 export const MAX_REPLY_BYTES = 4 * 1_048_576;
 /**
@@ -47,16 +48,30 @@ function own(o: object, k: string, what = "request"): unknown {
   return d.value;
 }
 
-/** A plain object (not a Proxy) with exactly `keys`, read once from own data properties; throws on anything else. */
-function readExact(raw: unknown, keys: readonly string[], what: string, optional: readonly string[] = []): unknown[] {
+/**
+ * Design note "Presence is an own key, never a value" (Codex PR392-r3, both mediums): every input object (the request,
+ * the options, the job and the injected call result) is read by this one strict reader. It returns a map holding exactly
+ * the keys that are own data properties of `raw`, each read once. A key is present when it is an own key, whatever its
+ * value: `undefined` and `null` are present values, checked like any other, and a default applies only to a key that is
+ * absent from the map. No caller ever tests presence by value (`?? default`, `=== undefined`).
+ */
+function readFields(raw: unknown, required: readonly string[], what: string, optional: readonly string[] = []): Map<string, unknown> {
   if (types.isProxy(raw)) throw new ReviewError("bad_input", `${what} must not be a Proxy`);
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new ReviewError("bad_input", `${what} must be an object`);
   const proto = Object.getPrototypeOf(raw);
   if (proto !== Object.prototype && proto !== null) throw new ReviewError("bad_input", `${what} must be a plain object`);
   const have = Reflect.ownKeys(raw);
-  const allowed = [...keys, ...optional];
-  if (!keys.every((k) => have.includes(k)) || !have.every((k) => typeof k === "string" && allowed.includes(k))) throw new ReviewError("bad_input", `${what} keys must be exactly ${keys.join(", ")}`);
-  return allowed.map((k) => (have.includes(k) ? own(raw, k, what) : undefined));
+  const allowed = [...required, ...optional];
+  if (!required.every((k) => have.includes(k)) || !have.every((k) => typeof k === "string" && allowed.includes(k))) throw new ReviewError("bad_input", `${what} keys must be exactly ${required.join(", ")}${optional.length > 0 ? ` (optional: ${optional.join(", ")})` : ""}`);
+  const out = new Map<string, unknown>();
+  for (const k of allowed) if (have.includes(k)) out.set(k, own(raw, k, what));
+  return out;
+}
+
+/** `readFields` with only required keys, in their order. */
+function readExact(raw: unknown, keys: readonly string[], what: string): unknown[] {
+  const m = readFields(raw, keys, what);
+  return keys.map((k) => m.get(k));
 }
 
 /** Reads the request once into its own copy (M3.3 design note "One read per input value") and checks every field. */
@@ -84,15 +99,22 @@ function readRequest(raw: unknown): ReviewRequest {
  * Bad input throws `ReviewError("bad_input")` before anything is sent.
  */
 export function requestReview(socketPath: string, raw: unknown, opts: { timeoutMs?: number; maxReplyBytes?: number } = {}): Promise<ReviewCallResult> {
-  if (typeof opts !== "object" || opts === null || types.isProxy(opts)) throw new ReviewError("bad_input", "opts must be an object");
+  let o: Map<string, unknown>;
+  try { o = readFields(opts, [], "opts", ["timeoutMs", "maxReplyBytes"]); } catch (e) {
+    if (e instanceof ReviewError) throw e;
+    throw new ReviewError("bad_input", "reading opts threw");
+  }
   const req = parseReviewRequest(raw);
   // A NUL is cut by the kernel and a unix socket path holds at most 107 bytes.
   if (typeof socketPath !== "string" || socketPath.length === 0 || socketPath.includes("\0") || Buffer.byteLength(socketPath) > 107) throw new ReviewError("bad_input", "socketPath must be a non-empty string");
-  const timeoutMs = opts.timeoutMs ?? REVIEW_TIMEOUT_MS;
-  const maxReply = opts.maxReplyBytes ?? MAX_REPLY_BYTES;
+  // A default applies only to an absent key: an own `timeoutMs: null` or `undefined` is checked, and refused.
+  const rawTimeout: unknown = o.has("timeoutMs") ? o.get("timeoutMs") : REVIEW_TIMEOUT_MS;
+  const rawMax: unknown = o.has("maxReplyBytes") ? o.get("maxReplyBytes") : MAX_REPLY_BYTES;
   // setTimeout fires at once for a delay over 2^31-1, NaN or < 1; a NaN cap would never trip.
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMER_MS) throw new ReviewError("bad_input", "timeoutMs must be an integer in 1..2^31-1");
-  if (!Number.isSafeInteger(maxReply) || maxReply < 2 || maxReply > MAX_REPLY_BYTES) throw new ReviewError("bad_input", "maxReplyBytes must be an integer in 2..4 MiB");
+  if (typeof rawTimeout !== "number" || !Number.isSafeInteger(rawTimeout) || rawTimeout < 1 || rawTimeout > MAX_TIMER_MS) throw new ReviewError("bad_input", "timeoutMs must be an integer in 1..2^31-1");
+  if (typeof rawMax !== "number" || !Number.isSafeInteger(rawMax) || rawMax < 2 || rawMax > MAX_REPLY_BYTES) throw new ReviewError("bad_input", "maxReplyBytes must be an integer in 2..4 MiB");
+  const timeoutMs = rawTimeout;
+  const maxReply = rawMax;
   return new Promise((resolve) => {
     let settled = false;
     const chunks: Buffer[] = [];
@@ -184,13 +206,18 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   }
   // The injected result is read once, inside a try: an accessor, a Proxy, a throwing read or an unknown shape is
   // `bad_reply`, never a throw (a thrown job could be retried by the run engine, a second paid review).
-  let status: unknown, reason: unknown, rawVerdict: unknown;
-  try {
-    const st = readExact(res, ["status"], "result", ["reason", "verdict"]);
-    [status, reason, rawVerdict] = st;
-  } catch { return { status: "error", reason: "bad_reply", retry: false }; }
-  if (status === "error" && rawVerdict === undefined) return { status: "error", reason: typeof reason === "string" && REASONS.includes(reason) ? (reason as ReviewErrorReason) : "bad_reply", retry: false };
-  if (status !== "verdict" || reason !== undefined) return { status: "error", reason: "bad_reply", retry: false };
+  // The shape is exact per status, by own key (design note "Presence is an own key, never a value"): an error result has
+  // exactly `status` and `reason`, a verdict result exactly `status` and `verdict`. An own `reason: undefined` beside a
+  // verdict is an extra key, so `bad_reply`.
+  let r: Map<string, unknown>;
+  try { r = readFields(res, ["status"], "result", ["reason", "verdict"]); } catch { return { status: "error", reason: "bad_reply", retry: false }; }
+  const status = r.get("status");
+  if (status === "error" && r.size === 2 && r.has("reason")) {
+    const reason = r.get("reason");
+    return { status: "error", reason: typeof reason === "string" && REASONS.includes(reason) ? (reason as ReviewErrorReason) : "bad_reply", retry: false };
+  }
+  if (status !== "verdict" || r.size !== 2 || !r.has("verdict")) return { status: "error", reason: "bad_reply", retry: false };
+  const rawVerdict = r.get("verdict");
   // The call is injected: its verdict is checked again for exactly this head before it is stored.
   let verdict: Verdict;
   // The verdict is turned into plain data first (each property read once by one serialisation; a Proxy is refused),

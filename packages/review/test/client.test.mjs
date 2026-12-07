@@ -130,7 +130,9 @@ test("the injected call cannot change the head or slip in another SHA's verdict"
   let n = 0;
   const shifty = { verdict: "PASS", summary: "ok", findings: [], get sha() { return n++ < 3 ? HEAD : BASE; } };
   const out = await runReviewJob({ call: async () => ({ status: "verdict", verdict: shifty }), record }, job());
-  if (out.status === "stored") assert.equal(rows.at(-1).verdict.sha, HEAD);
+  // The verdict is serialised once (one read of sha, HEAD), so it is stored, and for HEAD.
+  assert.deepEqual(out, { status: "stored", verdict: "PASS" });
+  assert.equal(rows.at(-1).verdict.sha, HEAD);
   assert.deepEqual(await runReviewJob({ call: async () => ({ status: "verdict", verdict: new Proxy({ ...PASS }, {}) }), record }, job()), { status: "error", reason: "bad_verdict", retry: false });
   for (const r of rows) { assert.equal(r.headSha, HEAD); assert.equal(r.verdict.sha, HEAD); }
   // A call that refuses its own input before sending is bad_call, not closed, and still no retry.
@@ -152,7 +154,7 @@ test("the fixed request is checked before anything is sent", () => {
   for (const bad of [
     null, [], { ...REQ, extra: 1 }, { ...REQ, kind: "challenge" }, { ...REQ, head: "A".repeat(40) }, { ...REQ, base: HEAD },
     { ...REQ, projectSlug: "Bad_Slug" }, { ...REQ, contract: "../etc/passwd" }, { ...REQ, contract: "docs/modules/../x.md" },
-    Object.defineProperty({ projectSlug: "a", base: BASE, contract: REQ.contract, kind: "review" }, "head", { get: () => HEAD, enumerable: true }),
+    Object.defineProperty({ projectSlug: REQ.projectSlug, base: BASE, contract: REQ.contract, kind: "review" }, "head", { get: () => HEAD, enumerable: true }),
     Object.assign(Object.create({ inherited: 1 }), REQ),
     new Proxy({ ...REQ }, {}), new Proxy({}, { getPrototypeOf() { throw new Error("trap"); } }),
   ]) assert.equal(code(bad), "bad_input", JSON.stringify(bad));
@@ -166,7 +168,7 @@ test("validation cannot be changed by an importer; the job is a plain object rea
   mod.SHA.compile(mod.SHA_PATTERN);
   let reads = 0;
   const job = { round: 0, request: REQ };
-  Object.defineProperty(job, "projectId", { enumerable: true, get: () => (reads++ === 0 ? "p1" : "") });
+  Object.defineProperty(job, "projectId", { enumerable: true, get: () => (reads++ === 0 ? PID : "") });
   await assert.rejects(runReviewJob({ call: async () => ({ status: "verdict", verdict: PASS }), record: async () => {} }, job), (e) => e instanceof ReviewError && e.code === "bad_input");
   for (const bad of [Object.assign(Object.create({ x: 1 }), { projectId: PID, round: 0, request: REQ }), { projectId: PID, round: 0, request: REQ, extra: 1 }]) {
     await assert.rejects(runReviewJob({ call: async () => ({ status: "verdict", verdict: PASS }), record: async () => {} }, bad), (e) => e instanceof ReviewError && e.code === "bad_input");
@@ -230,4 +232,35 @@ test("Codex PR392-r2 (pre-review): the slug rule is the database's with M2.4's f
   for (const bad of ["a", "a".repeat(41), "-ab", "Ab", "a_b"]) {
     assert.throws(() => parseReviewRequest({ ...REQ, projectSlug: bad }), (e) => e instanceof ReviewError && e.code === "bad_input", bad);
   }
+});
+
+test("Codex PR392-r3 (design note \"Presence is an own key, never a value\"): an own key set to null or undefined is present and checked, never defaulted", async () => {
+  // Options: a default applies only to an absent key; null, undefined and an unknown key are refused before any send.
+  let sent = 0;
+  const svc = await fake((l, sock) => { sent++; reply({ ok: true, verdict: PASS })(l, sock); });
+  try {
+    for (const o of [{ timeoutMs: null }, { timeoutMs: undefined }, { maxReplyBytes: null }, { maxReplyBytes: undefined }, { timeout: 5 }, Object.create({ timeoutMs: 5 }), [], new Proxy({}, {})]) {
+      assert.throws(() => requestReview(svc.path, REQ, o), (e) => e instanceof ReviewError && e.code === "bad_input", String(Object.keys(o)));
+    }
+    assert.throws(() => requestReview(svc.path, REQ, { get timeoutMs() { return 5; } }), (e) => e instanceof ReviewError && e.code === "bad_input");
+    assert.equal(sent, 0, "no refused option reaches the service");
+    // An absent key takes its default, and the call works.
+    assert.deepEqual(await requestReview(svc.path, REQ, {}), { status: "verdict", verdict: PASS });
+    assert.deepEqual(await requestReview(svc.path, REQ), { status: "verdict", verdict: PASS });
+    assert.equal(sent, 2);
+  } finally { await svc.close(); }
+  // The injected result: an own key with an undefined value is an extra key, so bad_reply, never a stored PASS.
+  let stored = 0;
+  for (const res of [{ status: "verdict", verdict: PASS, reason: undefined }, { status: "error", reason: "timeout", verdict: undefined },
+    { status: "error", reason: undefined }, { status: "verdict" }, { status: "error" }]) {
+    assert.deepEqual(await runReviewJob({ call: async () => res, record: async () => { stored++; } }, { projectId: PID, round: 1, request: REQ }),
+      { status: "error", reason: "bad_reply", retry: false }, JSON.stringify(Object.keys(res)));
+  }
+  // The right shape with an undefined verdict is a present verdict that does not parse.
+  assert.deepEqual(await runReviewJob({ call: async () => ({ status: "verdict", verdict: undefined }), record: async () => { stored++; } }, { projectId: PID, round: 1, request: REQ }), { status: "error", reason: "bad_verdict", retry: false });
+  assert.equal(stored, 0);
+  // The exact shapes still work.
+  assert.deepEqual(await runReviewJob({ call: async () => ({ status: "verdict", verdict: PASS }), record: async () => { stored++; } }, { projectId: PID, round: 1, request: REQ }), { status: "stored", verdict: "PASS" });
+  assert.deepEqual(await runReviewJob({ call: async () => ({ status: "error", reason: "timeout" }), record: async () => {} }, { projectId: PID, round: 1, request: REQ }), { status: "error", reason: "timeout", retry: false });
+  assert.equal(stored, 1);
 });
