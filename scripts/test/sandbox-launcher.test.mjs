@@ -1227,14 +1227,14 @@ test("Codex PR393-r1 (medium): a request whose newline arrives at or after the w
   const sockPath = path.join(os.tmpdir(), `sbd-late-${process.pid}.sock`);
   rmSync(sockPath, { force: true });
   const clients = [];
-  const realNow = Date.now;
-  t.after(() => { Date.now = realNow; for (const x of clients) x.destroy(); srv.close(); rmSync(sockPath, { force: true }); });
+  const realNow = performance.now.bind(performance);
+  t.after(() => { delete performance.now; for (const x of clients) x.destroy(); srv.close(); rmSync(sockPath, { force: true }); });
   srv.listen(sockPath);
   await once(srv, "listening");
   const out = await askOn(sockPath, clients, (c) => {
     c.write(JSON.stringify({ op: "list" }));
     // The clock passes the deadline while the 5 s timer has not run yet; then the newline arrives.
-    setTimeout(() => { const base = realNow(); Date.now = () => base + 6_000; c.write("\n"); }, 50);
+    setTimeout(() => { const base = realNow(); performance.now = () => base + 6_000; c.write("\n"); }, 50);
   });
   assert.equal(out, "", "no answer: the request completed after its deadline");
 });
