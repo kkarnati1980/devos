@@ -236,7 +236,7 @@ export function sweepKeyDirs(keyRoot: string): number {
   try { names = readdirSync(keyRoot); } catch (e) { return (e as { code?: unknown }).code === "ENOENT" ? 0 : 1; }
   let failed = 0;
   for (const n of names) {
-    if (!UUID_SHARED.test(n)) continue;
+    if (!UUID.test(n)) continue;
     const p = join(keyRoot, n);
     try {
       if (!lstatSync(p).isDirectory()) continue;

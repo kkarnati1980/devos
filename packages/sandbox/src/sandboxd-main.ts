@@ -32,7 +32,8 @@ try {
 }
 const server = launcher.server();
 const line = (e: Record<string, unknown>): void => { process.stderr.write(`${JSON.stringify(e)}\n`); };
-// DEVOS-290 c2-b: before the socket listens, leftover private bind directories of a killed start-up are removed, and the
+// DEVOS-290 c2-b: before the socket listens, leftover private bind directories of a killed start-up and the previous
+// process's key copies are removed, and the
 // start-up sweep removes every labelled container and network of the previous process, whatever its age (decision 8's
 // "launcher restart"; design note "A restart leaves no orphan"). Neither stops the start: what they cannot remove is
 // logged, and the periodic sweep removes the objects once they age out.
