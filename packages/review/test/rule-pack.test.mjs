@@ -98,6 +98,14 @@ test("AT2: a rule from an unselected module, or from a level not selected, is ne
     "[SM-03-L1] [F2-1234] raw fetch (an id-like token the catalogue lacks)",
     "SM-03-L1: see sm-02-l2 (an id in another case)",
     "SM-03-L1: and SM-99 too",
+    "SM-03-L1: raw fetch F2-1x",
+    "SM-03-L1: raw fetch (F2-1-style SSRF)",
+    "SM-03-L1: raw fetch F2_1",
+    "SM-03-L1: raw fetch per_F2-1",
+    "SM-03-L1: see SM-02-L2a",
+    "SM-03-L1: see SM-02-L2-ish",
+    "SM-03-L1: see SM\u201102\u2011L2 (non-breaking hyphens)",
+    "SM-03-L1: raw fetch \uFF262-1 (fullwidth F)",
   ]) {
     const g = gateFindings(cr(finding("high", evidence), off), pack, H);
     assert.equal(g.effective, "CHANGES_REQUESTED", evidence);

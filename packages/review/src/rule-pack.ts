@@ -159,7 +159,14 @@ const ONE = new RegExp(ID, "g");
  * in any case and of any length (`F2-1234`, `sm-02-l2`, `SM-99`), not only well-formed catalogue ids. A token is off only
  * when it is exactly a known-off id, so any other id-like token, malformed or unknown, keeps the finding blocking.
  */
-const ID_LIKE = /(?<![\w-])(?:F\d+|SM-[A-Za-z0-9]+)(?:-[A-Za-z]?\d+)*(?![\w-])/gi;
+const ID_EXACT = new RegExp(String.raw`(?<![\w-])${ID}(?![\w-])`, "g");
+/**
+ * Pre-review of the PR398-r1 fix: a lookaround-bounded token skips ids glued to other text (`F2-1x`, `per_F2-1`,
+ * `SM-02-L2a`) and Unicode look-alikes. So the evidence is NFKC-folded, every exact known-off id is removed, and what
+ * remains must hold nothing that reads as an id start: an F then a digit (dashes or underscores between), or SM then a
+ * dash or underscore and a letter or digit, in any case and with any dash character.
+ */
+const ID_START = /f[\p{Pd}_]*\d|sm[\p{Pd}_]+[\p{L}\p{N}]/iu;
 const STRICT = new RegExp(String.raw`^${ID}$`);
 /** The module or check ids a finding's evidence cites at its start (decision 4); [] when it cites none. */
 export function citedIds(evidence: string): string[] {
@@ -201,9 +208,9 @@ export function gateFindings(verdict: Verdict, pack: RulePack, head: string): Ga
   for (const f of findings) {
     const cited = citedIds(f.evidence);
     // Third pre-review: an on id anywhere in the evidence (`[SM-07-L1] [F2-1] ...`) keeps the finding blocking.
-    const anywhere = f.evidence.match(ID_LIKE) ?? [];
+    const rest = f.evidence.normalize("NFKC").replace(ID_EXACT, (id) => (off(id) ? " " : id));
     // Codex PR398-r1: only a high or medium finding moves; a low finding stays in `blocking` as it is.
-    if (f.severity !== "low" && cited.length > 0 && cited.every(off) && anywhere.every(off)) advisory.push({ ...f, severity: "low" });
+    if (f.severity !== "low" && cited.length > 0 && cited.every(off) && !ID_START.test(rest)) advisory.push({ ...f, severity: "low" });
     else blocking.push(f);
   }
   const effective = blocking.some((f) => f.severity !== "low") ? "CHANGES_REQUESTED" : "PASS";
