@@ -1,7 +1,7 @@
 // M3.4-c2-a (docs/modules/M3.4.md, design note "A review is a run, and the run records how it ended"): one review
 // call is one M1.5 run. The run row records how the call ended: a stored verdict with its tagged tokens and cost, or a
 // final `error` the queue dead-letters. Nothing here retries a call (decision 8: a review costs money).
-import { ReviewError, parseReviewRequest, runReviewJob, type ReviewJobCommit, type ReviewJobDeps, type ReviewJobOutcome, type ReviewUsage } from "@devos/review";
+import { REVIEW_TIMEOUT_MS, ReviewError, parseReviewRequest, runReviewJob, type ReviewJobCommit, type ReviewJobDeps, type ReviewJobOutcome, type ReviewUsage } from "@devos/review";
 import type { CodexPrice, RunErrorType, RunEvent, RunStore } from "@devos/run-engine";
 import { types } from "node:util";
 
@@ -36,7 +36,11 @@ type Unstored = Extract<ReviewJobOutcome, { reason: "store_failed" }>["unstored"
  */
 export type ReviewRunResult =
   | { status: "succeeded"; verdict: "PASS" | "CHANGES_REQUESTED"; storeErrors: number }
-  /** A run that already ended (or has no run row): nothing was written, nothing was called. */
+  /**
+   * A run that already ended (or has no run row): nothing was called and the row's end was not written by this delivery.
+   * After a call, a row another actor ended during it (cancelled, limit_hit) is reported as that end; the call's bill
+   * (and a verdict, stored for its head) was still settled.
+   */
   | { status: "already_finished"; runStatus: "succeeded" | "failed" | "cancelled" | "limit_hit" | "missing" }
   /** M1.5 paused the project (budget): no call, nothing written; the run stays queued until KK resumes it. */
   | { status: "paused" }
@@ -130,6 +134,13 @@ const INTERRUPTED = "review-interrupted";
  * write has committed or failed by then, and the cost step's own check sees a committed charge.
  */
 export const RESUME_LEASE_MS = 120_000;
+/**
+ * Design note "Only an open run is ended, only after its call's deadline, and each result reports its own outcome" (1):
+ * the marker is held for the call's whole deadline (c1's `REVIEW_TIMEOUT_MS`, which `deps.call` must not exceed) plus
+ * the write lease. A repeat delivery records `review-interrupted` only once the marker is older than this, so it never
+ * takes the outcome's seq from a worker still inside its call (Codex PR399-r3).
+ */
+export const MARKER_LEASE_MS = REVIEW_TIMEOUT_MS + RESUME_LEASE_MS;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -156,6 +167,26 @@ function billOf(o: Outcome): Bill {
   return { usage: isRecord(b.usage) ? (b.usage as unknown as ReviewUsage) : null, usd, tag };
 }
 
+type Verdict = "PASS" | "CHANGES_REQUESTED";
+/**
+ * The verdict a `review-stored` event names (written by this module after `record` stored it); null for an event that
+ * names none, which is then reported as the end it reached (`already_finished`), never as a guessed verdict.
+ */
+const verdictOf = (o: Outcome): Verdict | null => (o.payload.verdict === "PASS" || o.payload.verdict === "CHANGES_REQUESTED" ? o.payload.verdict : null);
+/** The result for a stored verdict whose end this delivery wrote. */
+const storedResult = (v: Verdict | null, storeErrors: number): ReviewRunResult => (v ? { status: "succeeded", verdict: v, storeErrors } : { status: "already_finished", runStatus: "succeeded" });
+/**
+ * Whether `settle` still has a write to make before the row's end: telemetry for reported usage, a cost, or the error
+ * row. A run another actor ended whose outcome has nothing left to settle (a verdict stored over its own paid error, a
+ * bill already written) is left exactly as it is: no claim event is appended for it.
+ */
+function hasWork(st: State, errorRow: boolean): boolean {
+  const bill = billOf(st.outcome);
+  const isError = st.outcome.type === "error";
+  if (st.next === "telemetry" && bill.usage) return true;
+  if ((st.next === "telemetry" || st.next === "cost") && bill.usd > 0) return true;
+  return isError && errorRow && st.next !== "end";
+}
 const reasonOf = (o: Outcome): string => (typeof o.payload.reason === "string" ? o.payload.reason : INTERRUPTED);
 const ERROR_TYPES: ReadonlySet<unknown> = new Set(["timeout", "provider_error", "missing_input", "internal"]);
 const errorTypeOf = (o: Outcome): RunErrorType => (ERROR_TYPES.has(o.payload.errorType) ? (o.payload.errorType as RunErrorType) : "provider_error");
@@ -163,10 +194,12 @@ const errorTypeOf = (o: Outcome): RunErrorType => (ERROR_TYPES.has(o.payload.err
 /**
  * Finishes an outcome from `st`: every write is made only by the delivery that appended the event before it, and each is
  * followed by its progress event at the next seq. Nothing throws; a failed write or event stops here (counted in
- * `errs`) and leaves the newest event naming the step to retry. Returns the seq of the newest event this delivery wrote,
- * or null if it stopped early.
+ * `errs`) and leaves the newest event naming the step to retry. Returns the seq of the newest event this delivery wrote
+ * and whether this delivery wrote the row's end, or null if it stopped early. The end is M1.5's conditional
+ * `finishOpenRun` (design note "Only an open run is ended", (2)): a row cancelled or limit-stopped during the call keeps
+ * that end, and its bill is still settled.
  */
-async function settle(store: RunStore, runId: string, projectId: string, st: State, errs: { n: number }, finish = true, errorRow = true): Promise<number | null> {
+async function settle(store: RunStore, runId: string, projectId: string, st: State, errs: { n: number }, finish = true, errorRow = true): Promise<{ seq: number; ended: boolean } | null> {
   const bill = billOf(st.outcome);
   const isError = st.outcome.type === "error";
   let { seq, next } = st;
@@ -204,13 +237,12 @@ async function settle(store: RunStore, runId: string, projectId: string, st: Sta
   if (next === "error-row" && !(await step(() => store.recordError(runId, errorTypeOf(st.outcome), reasonOf(st.outcome), false, true), "end", ERROR_RECORDED))) return null;
   // A row another actor already ended (cancelled, limit_hit, or an error row ended `failed`) keeps its end: only the bill
   // and the error row are settled for it.
-  if (!finish) return seq;
+  if (!finish) return { seq, ended: false };
   const reason = reasonOf(st.outcome);
   try {
-    if (isError) await store.finishRun(runId, "failed", reason === INTERRUPTED ? 0 : 1, reason);
-    else await store.finishRun(runId, "succeeded", 1);
+    const ended = isError ? await store.finishOpenRun(runId, "failed", reason === INTERRUPTED ? 0 : 1, reason) : await store.finishOpenRun(runId, "succeeded", 1);
+    return { seq, ended };
   } catch { errs.n += 1; return null; }
-  return seq;
 }
 
 /**
@@ -281,7 +313,7 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     const bill = { usage, usd, tag };
     if (out.status === "stored") {
       verdict = out.verdict;
-      outcome = { type: "status", payload: { status: STORED, ...at, bill } };
+      outcome = { type: "status", payload: { status: STORED, ...at, verdict: out.verdict, bill } };
     } else {
       unstored = out.reason === "store_failed" ? out.unstored : undefined;
       // AT9: the error is stored for the head that was asked for (the parsed copy, never re-read), in the run's error event.
@@ -298,9 +330,19 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // If it cannot be written, nothing else is: the marker stays newest, and the next delivery records `review-interrupted`
   // for the marker's head (a stored verdict is then still stored; its run reads as interrupted, carried to c2-b).
   try { await store.appendEvent({ runId, seq: 2, ts: Date.now(), type: outcome.type, payload: outcome.payload }); } catch { errs.n += 1; return incomplete(); }
-  if ((await settle(store, runId, row.projectId, { outcome, next: "telemetry", seq: 2 }, errs)) === null) return incomplete();
+  const done = await settle(store, runId, row.projectId, { outcome, next: "telemetry", seq: 2 }, errs);
+  if (done === null) return incomplete();
+  if (!done.ended) return endedElsewhere(store, runId);
   if (verdict) return { status: "succeeded", verdict, storeErrors: errs.n };
   return { status: "failed", reason, errorType: errorTypeOf(outcome), retryable: false, storeErrors: errs.n, ...extra };
+}
+
+/** The end another actor wrote, read back for the result (a failed read reports `missing`, never a guess). */
+async function endedElsewhere(store: RunStore, runId: string): Promise<ReviewRunResult> {
+  let status: string | undefined;
+  try { status = (await store.loadRun(runId))?.status; } catch { /* reported as missing below */ }
+  const runStatus = status === "succeeded" || status === "failed" || status === "cancelled" || status === "limit_hit" ? status : "missing";
+  return { status: "already_finished", runStatus };
 }
 
 const MISMATCH: ReviewRunResult = Object.freeze({ status: "failed", reason: "review-project_mismatch", errorType: "missing_input", retryable: false, storeErrors: 0 });
@@ -331,6 +373,9 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     if (!ev) return { status: "already_finished", runStatus: "missing" };
     // The marker names the head and round of the call that was lost, so the interrupted error is stored for that SHA.
     const marker = ev.type === "status" && isRecord(ev.payload) ? ev.payload : null;
+    // The marker is held for the call's whole deadline: a worker may still be inside its call, and only it may write the
+    // outcome. Before then this delivery writes nothing (design note "Only an open run is ended", (1)).
+    if ((deps.now ?? Date.now)() - ev.ts < MARKER_LEASE_MS) return { status: "incomplete", outcome: "failed", reason: INTERRUPTED, storeErrors: 0 };
     const at = marker && marker.status === CALL_STARTED && typeof marker.headSha === "string" && typeof marker.round === "number" ? { headSha: marker.headSha, round: marker.round } : {};
     let tag: Tag = "review";
     try { tag = reviewTag(job.kind); } catch { /* the bill's tag only; the marker proves a call may have run */ }
@@ -341,19 +386,22 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
       return { status: "incomplete", outcome: "failed", reason: INTERRUPTED, storeErrors: 1 };
     }
     st = { outcome, next: "telemetry", seq: ev.seq + 1 };
-    if ((await settle(store, runId, run.projectId, st, errs)) === null) return { status: "incomplete", outcome: "failed", reason: INTERRUPTED, storeErrors: errs.n };
+    const done = await settle(store, runId, run.projectId, st, errs);
+    if (done === null) return { status: "incomplete", outcome: "failed", reason: INTERRUPTED, storeErrors: errs.n };
+    if (!done.ended) return endedElsewhere(store, runId);
     return { status: "failed", reason: INTERRUPTED, errorType: "provider_error", retryable: false, storeErrors: errs.n };
   }
   const isError = st.outcome.type === "error";
   const unstored = isError && isRecord(st.outcome.payload.unstored) ? (st.outcome.payload.unstored as unknown as Unstored) : undefined;
   const ended = run.status === "cancelled" || run.status === "limit_hit";
-  // The row's end is written only for an open run, or for a stored verdict whose row is not `succeeded` (a dead-letter
-  // retry whose store succeeded but whose end failed). Any other ended row keeps its end.
-  const finish = open || (!isError && run.status === "failed");
+  // The row's end is written only for an open run (conditionally), or for a stored verdict whose row its own error ended
+  // `failed` (a repeat delivery that stored an unstored verdict but whose end failed). Any other ended row keeps its end.
+  const ownFailed = !isError && run.status === "failed";
+  const finish = open || ownFailed;
   let seq = st.seq;
   // The bill is settled whatever the row's status (pre-review: a row ended by another actor must not lose a paid
   // review's telemetry or cost): an unfinished step, or an end still to write, is claimed and finished.
-  if (st.next !== "end" || finish) {
+  if (hasWork(st, run.status !== "failed") || finish) {
     // Another delivery may still hold this event (it is within its lease): leave the run to it, write nothing.
     const reason = isError ? reasonOf(st.outcome) : STORED;
     const outcome = isError ? "failed" : "succeeded";
@@ -363,10 +411,19 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
       return { status: "incomplete", outcome, reason, storeErrors: 1, ...keep };
     }
     // A row already ended `failed` has its error row (whoever ended it wrote that first), so only the bill is settled.
-    const done = await settle(store, runId, run.projectId, { ...st, seq: st.seq + 1 }, errs, finish, run.status !== "failed");
+    const done = await settle(store, runId, run.projectId, { ...st, seq: st.seq + 1 }, errs, open, run.status !== "failed");
     if (done === null) return { status: "incomplete", outcome, reason, storeErrors: errs.n, ...keep };
-    seq = done;
-    if (!isError) return { status: "already_finished", runStatus: finish ? "succeeded" : (run.status as "cancelled" | "limit_hit") };
+    seq = done.seq;
+    // Design note "Only an open run is ended", (3): the delivery that wrote the end reports the outcome it recorded, read
+    // from the event, exactly as the first delivery would have (a stored verdict as `succeeded`, an error as its own
+    // final `failed`), so M1.5's `settleOutcome` treats it the same. `already_finished` only when this delivery wrote no end.
+    if (!isError) {
+      if (ownFailed) return endOverOwnError(store, runId, verdictOf(st.outcome), errs.n);
+      if (done.ended) return storedResult(verdictOf(st.outcome), errs.n);
+      return endedElsewhere(store, runId);
+    }
+    if (done.ended && !unstored) return { status: "failed", reason, errorType: errorTypeOf(st.outcome), retryable: false, storeErrors: errs.n };
+    if (finish && !done.ended && !unstored) return endedElsewhere(store, runId);
   }
   if (!isError && ended) return { status: "already_finished", runStatus: run.status as "cancelled" | "limit_hit" };
   if (!unstored) return { status: "already_finished", runStatus: ended ? (run.status as "cancelled" | "limit_hit") : "failed" };
@@ -378,18 +435,35 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
   }
   // The verdict is stored: its event comes first (its bill was already paid by the error), then the row's end. A failure
   // leaves the run for the next delivery, which stores nothing twice (`review-verdict-exists`) and finishes it.
-  const stored: Outcome = { type: "status", payload: { status: STORED, headSha: unstored.headSha, round: unstored.round, bill: { usage: null, usd: 0, tag: "review" } } };
+  const stored: Outcome = { type: "status", payload: { status: STORED, headSha: unstored.headSha, round: unstored.round, verdict: unstored.verdict.verdict, bill: { usage: null, usd: 0, tag: "review" } } };
   try { await store.appendEvent({ runId, seq: seq + 1, ts: Date.now(), type: "status", payload: stored.payload }); } catch {
     return { status: "incomplete", outcome: "succeeded", reason: STORED, storeErrors: 1, unstored };
   }
-  try { await store.finishRun(runId, "succeeded", 1); } catch { return { status: "incomplete", outcome: "succeeded", reason: STORED, storeErrors: 1 }; }
-  return { status: "succeeded", verdict: unstored.verdict.verdict, storeErrors: 0 };
+  return endOverOwnError(store, runId, unstored.verdict.verdict, 0);
+}
+
+/**
+ * A stored verdict whose row its own `store_failed` error ended `failed`: the row is rewritten `succeeded`, the one end
+ * this module writes over an ended row. It is written only while the row is still `failed`; a row cancelled or
+ * limit-stopped by another actor keeps that end (reported as it), and a row still open is ended conditionally.
+ */
+async function endOverOwnError(store: RunStore, runId: string, verdict: Verdict | null, storeErrors: number): Promise<ReviewRunResult> {
+  const incomplete: ReviewRunResult = { status: "incomplete", outcome: "succeeded", reason: STORED, storeErrors: storeErrors + 1 };
+  try {
+    const status = (await store.loadRun(runId))?.status;
+    if (status === "failed") await store.finishRun(runId, "succeeded", 1);
+    else if (status === "queued" || status === "running") {
+      if (!(await store.finishOpenRun(runId, "succeeded", 1))) return endedElsewhere(store, runId);
+    } else return endedElsewhere(store, runId);
+  } catch { return incomplete; }
+  return storedResult(verdict, storeErrors);
 }
 
 /** A job refused before the marker: nothing was spent, so a write failure may throw (a retry costs nothing). */
 async function refuse(store: RunStore, runId: string, code: string): Promise<ReviewRunResult> {
   const message = `review-${code}`;
   await store.recordError(runId, "missing_input", message, false, true);
-  await store.finishRun(runId, "failed", 0, message);
+  // The conditional end: a row another actor ended meanwhile keeps its end.
+  if (!(await store.finishOpenRun(runId, "failed", 0, message))) return endedElsewhere(store, runId);
   return { status: "failed", reason: message, errorType: "missing_input", retryable: false, storeErrors: 0 };
 }
