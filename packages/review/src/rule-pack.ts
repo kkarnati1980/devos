@@ -101,6 +101,7 @@ export function buildRulePack(catalogue: unknown, selection: unknown): RulePack 
       byId.set(id, m);
     }
     const offChecks = new Set<string>();
+    const rendered = new Set<string>();
     const lines: string[] = [`Build-standard rule pack (catalogue v${version}). Each line is one check: its id, how it is checked, and the rule.`];
     lines.push("", "Floor (always on, blocking):");
     for (const id of FLOOR_IDS) {
@@ -119,12 +120,14 @@ export function buildRulePack(catalogue: unknown, selection: unknown): RulePack 
       const flat = kind === "opt_in" ? own(m, "checks") : undefined;
       const lite = checks(flat !== undefined ? flat : own(own(m, "lite"), "checks"), module);
       const all = level === "full" && flat === undefined ? [...lite, ...checks(own(own(m, "full"), "checks"), module)] : lite;
-      for (const c of all) lines.push(`- ${c.id} [${c.how}] ${c.text}`);
+      for (const c of all) { rendered.add(c.id); lines.push(`- ${c.id} [${c.how}] ${c.text}`); }
       if (level === "lite" && flat === undefined) for (const c of checks(own(own(m, "full"), "checks"), module)) offChecks.add(c.id);
     }
     const unselected = [...byId.keys()].filter((id) => !FLOOR_IDS.includes(id) && !levels.has(id)).sort();
     lines.push("", `Not selected (advisory only, never blocking): ${unselected.length ? unselected.join(", ") : "none"}.`);
     const pack: RulePack = Object.freeze({ version, selected: Object.freeze(sel.map((s) => s.module)), text: lines.join("\n") });
+    // Pre-review r4: a check the pack quotes is never off, even if a malformed catalogue also lists it at the other level.
+    for (const id of rendered) offChecks.delete(id);
     PACKS.set(pack, Object.freeze({ modules: new Set(unselected), checks: offChecks }));
     return pack;
   } catch (e) {

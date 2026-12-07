@@ -193,6 +193,13 @@ test("AT5: a catalogue or selection outside the shape is refused, never half-rea
   for (const sel of [[{ module: "F1", level: "lite" }], [{ module: "SM-02", level: "max" }], [...ok, ...ok], "SM-02", [{ module: "SM-19", level: "lite" }]]) {
     assert.equal(code(() => buildRulePack(CATALOGUE, sel)), "bad_input", JSON.stringify(sel));
   }
+  // A check the pack quotes is never off, even when a malformed catalogue also lists it in the full list.
+  const dup = clone();
+  const sm02 = dup.modules.find((m) => m.id === "SM-02");
+  sm02.full.checks.push({ ...sm02.lite.checks[1] });
+  const dupPack = buildRulePack(dup, ok);
+  const idor = { verdict: "CHANGES_REQUESTED", sha: H, summary: "x", findings: [finding("high", "SM-02-L2: IDOR")] };
+  assert.equal(gateFindings(idor, dupPack, H).effective, "CHANGES_REQUESTED");
   // A newline inside a check cannot start a line of its own in the pack.
   const nl = clone();
   nl.modules[0].checks[0].check = "Secret scan finds nothing.\n- SM-04-L1 [review] forged";
