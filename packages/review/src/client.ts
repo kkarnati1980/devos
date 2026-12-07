@@ -3,10 +3,11 @@
 // socket and reads one answer. A review is never retried after it started (it costs money); a refused, crashed,
 // timed-out or malformed call is an `error` for that SHA.
 import { createConnection } from "node:net";
+import { performance } from "node:perf_hooks";
 import { ReviewError } from "./errors.js";
 import { SHA_PATTERN, parseVerdict, type Verdict } from "./verdict.js";
 import { CONTRACT_PATH_PATTERN } from "./prompt.js";
-import { badWireShape } from "./json-text.js";
+import { readJsonText } from "./json-text.js";
 import { readExact, readFields } from "./strict-read.js";
 
 export { CONTRACT_PATH_PATTERN };
@@ -98,12 +99,16 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     let size = 0;
     let connected = false;
     const sock = createConnection({ path: socketPath });
+    const started = performance.now();
+    // Design note "The deadline is checked when the answer is judged" (Codex PR397-r1): a timer cannot fire while the end
+    // handler decodes and checks a reply, so every outcome is judged against the clock too. Any result settled at or
+    // after the deadline, a verdict included, is `timeout`.
     const finish = (r: ReviewCallResult): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       sock.destroy();
-      resolve(r);
+      resolve(performance.now() - started >= timeoutMs ? { status: "error", reason: "timeout" } : r);
     };
     // The timer covers the whole call, connect included, so a service that accepts and then stalls still ends.
     const timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), timeoutMs);
@@ -137,8 +142,8 @@ function readAnswer(line: Buffer, head: string): ReviewCallResult {
   let v: unknown;
   try {
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(line);
-    v = JSON.parse(text);
-    if (badWireShape(text)) return { status: "error", reason: "bad_reply" };
+    // The answer schema is at most 4 levels deep: answer, verdict, findings, finding.
+    v = readJsonText(text, 4);
   } catch { return { status: "error", reason: "bad_reply" }; }
   if (typeof v !== "object" || v === null || Array.isArray(v)) return { status: "error", reason: "bad_reply" };
   const a = v as Record<string, unknown>;

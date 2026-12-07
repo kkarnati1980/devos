@@ -397,3 +397,30 @@ test("pre-review of the PR396-r3 fix: record cannot change the key or verdict th
   // A round of -0 is refused before any call, like any other value outside 0..999 written differently from it.
   await assert.rejects(runReviewJob({ slugOf: SLUG_OF, call: async () => ({ status: "verdict", verdict: PASS }), record: async () => {} }, { projectId: PID, round: -0, request: COMMIT }), (e) => e instanceof ReviewError && e.code === "bad_input");
 });
+
+test("Codex PR397-r1, design note \"The deadline is checked when the answer is judged\": a verdict judged after the deadline is timeout", async () => {
+  const real = performance.now.bind(performance);
+  // The service answers a valid PASS, and the clock then jumps past the deadline before the client judges the answer
+  // (as if decoding and checking it took that long); the client's timer has not fired yet.
+  const svc = await fake((_l, sock) => { performance.now = () => real() + 60_000; sock.end(`${JSON.stringify({ ok: true, verdict: PASS })}\n`); });
+  try {
+    assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000 }), { status: "error", reason: "timeout" });
+  } finally { performance.now = real; await svc.close(); }
+  const svc2 = await fake(reply({ ok: true, verdict: PASS }));
+  try { assert.deepEqual(await requestReview(svc2.path, REQ, { timeoutMs: 5000 }), { status: "verdict", verdict: PASS }); } finally { await svc2.close(); }
+});
+
+test("Codex PR397-r1, design note \"JSON text is bounded before it is parsed\": an answer nested deeper than its schema is bad_reply unparsed", async () => {
+  const deep = "[".repeat(200_000) + "]".repeat(200_000);
+  for (const body of [
+    `{"ok":true,"verdict":{"verdict":"PASS","sha":"${HEAD}","summary":${deep},"findings":[]}}`,
+    `{"ok":true,"verdict":{"verdict":"PASS","sha":"${HEAD}","summary":"ok","findings":[{"a":{}}]}}`,
+  ]) {
+    const svc = await fake((_l, sock) => sock.end(`${body}\n`));
+    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000 }), { status: "error", reason: "bad_reply" }); } finally { await svc.close(); }
+  }
+  // Brackets inside strings are text, not nesting: a summary of brackets is still a verdict.
+  const v = { ...PASS, summary: "[[[[[{{{{{ \\\" ]]" };
+  const svc = await fake(reply({ ok: true, verdict: v }));
+  try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000 }), { status: "verdict", verdict: v }); } finally { await svc.close(); }
+});

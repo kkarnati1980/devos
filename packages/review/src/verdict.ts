@@ -1,6 +1,6 @@
 // M3.4-a (docs/modules/M3.4.md, decisions 2 and 3): M0.3's verdict schema (plus two storage rules, Codex PR392-r1), and the verdict-per-SHA rule.
 import { ReviewError } from "./errors.js";
-import { badWireShape } from "./json-text.js";
+import { readJsonText } from "./json-text.js";
 import { verdictCopy } from "./strict-read.js";
 
 export type Severity = "high" | "medium" | "low";
@@ -40,10 +40,8 @@ export function parseVerdict(raw: unknown, head: string): Verdict {
   // Codex PR396-r2 (medium): JSON text is checked by the same scan as the socket answer before its values are trusted,
   // so `1e-400` (read as 0) or `1.00000000000000001` (read as 1) is never a line, and a name given twice is refused.
   const data = typeof raw === "string" ? (() => {
-    let parsed: unknown;
-    try { parsed = JSON.parse(raw) as unknown; } catch { return bad("verdict is not JSON"); }
-    if (badWireShape(raw)) return bad("verdict JSON names a member twice or holds a number that is not a plain non-negative integer");
-    return parsed;
+    // A verdict is at most 3 levels deep: verdict, findings, finding (design note "JSON text is bounded before it is parsed").
+    try { return readJsonText(raw, 3); } catch { return bad("verdict is not JSON within the schema's depth, or names a member twice, or holds a number that is not a plain non-negative integer"); }
   })() : raw;
   // Design note "parseVerdict validates its own copy" (Codex PR396-r3): the input, text or object, is first copied by the
   // strict reader (each own data property read once; a Proxy, an accessor, a non-plain object or an extra key is refused).

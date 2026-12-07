@@ -357,3 +357,10 @@ test("AT1, design note \"parseVerdict validates its own copy\" (Codex PR396-r3):
   // A null-prototype verdict (a plain record) is still accepted.
   assert.deepEqual(parseVerdict(Object.assign(Object.create(null), BUGGY), H), BUGGY);
 });
+
+test("AT1, Codex PR397-r1: verdict text nested deeper than the schema is bad_verdict before it is parsed", () => {
+  assert.equal(code(() => parseVerdict(`{"verdict":"PASS","sha":"${H}","summary":${"[".repeat(100_000)}${"]".repeat(100_000)},"findings":[]}`, H)), "bad_verdict");
+  assert.equal(code(() => parseVerdict(`{"verdict":"PASS","sha":"${H}","summary":"x","findings":[{"a":[]}]}`, H)), "bad_verdict");
+  assert.equal(code(() => parseVerdict(`{"verdict":"PASS","sha":"${H}","summary":"unterminated`, H)), "bad_verdict");
+  assert.deepEqual(parseVerdict(JSON.stringify(CLEAN), H), CLEAN);
+});

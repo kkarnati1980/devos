@@ -49,3 +49,28 @@ export function badWireShape(text: string): boolean {
   }
   return false;
 }
+
+/**
+ * Design note "JSON text is bounded before it is parsed" (Codex PR397-r1): the only way any M3.4 reader turns text into a
+ * value. Before `JSON.parse` runs, one linear scan that is safe on any input (an unterminated string ends it) measures the
+ * nesting of objects and arrays outside strings; text nested deeper than `maxDepth` (the schema's own depth: 4 for the
+ * socket answer, 3 for a verdict) is refused without being parsed, so no reply under the byte cap can build a deep tree or
+ * one duplicate-name set per level. Only then is the text parsed, and `badWireShape` checks it before the value is
+ * returned. Any failure throws.
+ */
+export function readJsonText(text: string, maxDepth: number): unknown {
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 0x22) {
+      i++;
+      while (i < text.length && text.charCodeAt(i) !== 0x22) i += text.charCodeAt(i) === 0x5c ? 2 : 1;
+      if (i >= text.length) throw new SyntaxError("unterminated string");
+    } else if (c === 0x7b || c === 0x5b) {
+      if (++depth > maxDepth) throw new SyntaxError("JSON nested too deep");
+    } else if (c === 0x7d || c === 0x5d) depth--;
+  }
+  const v: unknown = JSON.parse(text);
+  if (badWireShape(text)) throw new SyntaxError("JSON names a member twice or holds a number that is not a plain non-negative integer");
+  return v;
+}
