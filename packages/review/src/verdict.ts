@@ -13,7 +13,8 @@ const SHA_RE = new RegExp(SHA_PATTERN);
 /** A copy for callers: changing or recompiling it changes no validation here. */
 export const SHA: RegExp = new RegExp(SHA_PATTERN);
 /** Decision 2: string caps (characters). */
-export const CAPS = { summary: 4000, file: 300, evidence: 2000, consequence: 2000 } as const;
+// Frozen (Codex PR397-r4, low): an importer cannot change the limits the socket and job paths check against.
+export const CAPS = Object.freeze({ summary: 4000, file: 300, evidence: 2000, consequence: 2000 } as const);
 const MAX_FINDINGS = 100;
 
 /** Exactly these keys: none missing, none extra. */

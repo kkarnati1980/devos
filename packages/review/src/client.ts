@@ -101,7 +101,9 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
   const maxReply = rawMax;
   return new Promise((resolve) => {
     let settled = false;
-    const chunks: Buffer[] = [];
+    // Design note "The reply has one buffer" (Codex PR397-r4): bytes are copied into one growing buffer, never kept as one
+    // object per data event, so a reply cut into many tiny chunks costs the same memory as one whole-reply buffer: at most twice the cap.
+    let buf = Buffer.alloc(0);
     let size = 0;
     let connected = false;
     const started = performance.now();
@@ -135,12 +137,17 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     sock.on("data", (c: Buffer) => {
       size += c.length;
       if (size > maxReply) return finish({ status: "error", reason: "too_large" });
-      chunks.push(c);
+      if (size > buf.length) {
+        const grown = Buffer.allocUnsafe(Math.min(maxReply, Math.max(size, buf.length * 2, 65536)));
+        buf.copy(grown, 0, 0, size - c.length);
+        buf = grown;
+      }
+      c.copy(buf, size - c.length);
     });
     // The service's end of stream is the end of the answer. A stream with a newline anywhere before its last byte holds
     // more than one line, or bytes after the line (`bad_reply`); one with no newline at all is a crashed or cut answer (`closed`).
     sock.on("end", () => {
-      const all = Buffer.concat(chunks, size);
+      const all = buf.subarray(0, size);
       const nl = all.indexOf(0x0a);
       if (nl !== -1 && nl !== all.length - 1) return finish({ status: "error", reason: "bad_reply" });
       if (nl === -1) return finish({ status: "error", reason: "closed" });

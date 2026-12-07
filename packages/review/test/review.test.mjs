@@ -165,7 +165,7 @@ test("AT5: the prompt carries the contract, the floor and exactly the selected i
   }
   assert.equal(code(() => buildReviewPrompt(input, fixed("short"))), "bad_input");
   // Pre-review: exported constants are frozen copies; changing one changes nothing in a later prompt.
-  for (const c of [D1_RULES, MAX_INPUT, FLOOR]) assert.ok(Object.isFrozen(c));
+  for (const c of [D1_RULES, MAX_INPUT, FLOOR, CAPS]) assert.ok(Object.isFrozen(c));
   // Recompiling an exported pattern changes no validation (verdictFor, parseChallenge and the prompt read private ones).
   try { SHA.compile("^.*$"); } catch {}
   try { MODULE_ID.compile("^.*$"); } catch {}

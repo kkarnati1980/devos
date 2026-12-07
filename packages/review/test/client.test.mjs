@@ -121,6 +121,24 @@ test("AT9: an answer split byte by byte (a multi-byte character across chunks) a
   }
 });
 
+test("design note \"The reply has one buffer\" (PR397-r4): a large answer in many small chunks crosses every growth step and is read whole; one byte over the cap is too_large", async () => {
+  const f = { severity: "low", file: "a.ts", line: 1, evidence: "e".repeat(2000), consequence: "c".repeat(2000) };
+  const v = { ...PASS, summary: "s".repeat(4000), findings: Array.from({ length: 100 }, () => f) };
+  const line = Buffer.from(`${JSON.stringify({ ok: true, verdict: v })}\n`);
+  assert.ok(line.length > 4 * 65536);
+  const chunked = (s) => { for (let i = 0; i < line.length; i += 7) s.write(line.subarray(i, i + 7)); s.end(); };
+  for (const [cap, want] of [[undefined, "verdict"], [line.length, "verdict"], [line.length - 1, "too_large"]]) {
+    const svc = await fake((_l, s) => chunked(s));
+    const opts = cap === undefined ? { timeoutMs: 10000 } : { timeoutMs: 10000, maxReplyBytes: cap };
+    // No per-chunk list is joined at the end: the client never calls Buffer.concat.
+    const concat = Buffer.concat;
+    let joins = 0;
+    Buffer.concat = (...a) => { joins++; return concat(...a); };
+    try { assert.deepEqual(await requestReview(svc.path, REQ, opts), want === "verdict" ? { status: "verdict", verdict: v } : { status: "error", reason: "too_large" }); } finally { Buffer.concat = concat; await svc.close(); }
+    assert.equal(joins, 0);
+  }
+});
+
 test("the injected call cannot change the head or slip in another SHA's verdict", async () => {
   const rows = [];
   const record = async (r) => { rows.push(r); };
