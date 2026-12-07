@@ -11,7 +11,12 @@ import { SHA_PATTERN, parseVerdict, type Verdict } from "./verdict.js";
 export const REVIEW_TIMEOUT_MS = 900_000;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 /** The longest answer read from the service, newline included; a longer answer is `error: too_large`. */
-export const MAX_REPLY_BYTES = 1_048_576;
+/**
+ * Codex PR392-r1 (medium): the cap is derived from the largest verdict M3.4 accepts, so a valid paid verdict is never
+ * `too_large`. Its strings hold at most 4 000 + 100 × (300 + 2 000 + 2 000) = 434 000 characters, and JSON writes one
+ * character as at most 6 bytes (`\uXXXX`), so 2 604 000 bytes; 4 MiB leaves room for the keys, the numbers and the usage.
+ */
+export const MAX_REPLY_BYTES = 4 * 1_048_576;
 /** A project slug as M2.4 creates it. */
 export const SLUG_PATTERN = "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$";
 /** A module contract path inside the project repo. */
@@ -21,6 +26,9 @@ export const CONTRACT_PATH_PATTERN = "^docs/modules/[A-Za-z0-9][A-Za-z0-9._-]{0,
 const SLUG_RE = new RegExp(SLUG_PATTERN);
 const CONTRACT_RE = new RegExp(CONTRACT_PATH_PATTERN);
 const SHA_RE = new RegExp(SHA_PATTERN);
+/** M3.4-b's store rules for a verdict's key (`checkVerdictInput`): a lower-case uuid project and a round below 1000. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const MAX_ROUND = 1000;
 
 /** The fixed request (decision 8). Part c1 sends `kind: "review"` only; challenge and tie-break come with part c2. */
 export interface ReviewRequest { projectSlug: string; base: string; head: string; contract: string; kind: "review" }
@@ -78,7 +86,7 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
   const maxReply = opts.maxReplyBytes ?? MAX_REPLY_BYTES;
   // setTimeout fires at once for a delay over 2^31-1, NaN or < 1; a NaN cap would never trip.
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMER_MS) throw new ReviewError("bad_input", "timeoutMs must be an integer in 1..2^31-1");
-  if (!Number.isSafeInteger(maxReply) || maxReply < 2 || maxReply > MAX_REPLY_BYTES) throw new ReviewError("bad_input", "maxReplyBytes must be an integer in 2..1 MiB");
+  if (!Number.isSafeInteger(maxReply) || maxReply < 2 || maxReply > MAX_REPLY_BYTES) throw new ReviewError("bad_input", "maxReplyBytes must be an integer in 2..4 MiB");
   return new Promise((resolve) => {
     let settled = false;
     const chunks: Buffer[] = [];
@@ -154,14 +162,19 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
     throw new ReviewError("bad_input", "reading the job threw");
   }
   const req = parseReviewRequest(request);
-  if (typeof projectId !== "string" || projectId.length === 0) throw new ReviewError("bad_input", "projectId must be a non-empty string");
-  if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0) throw new ReviewError("bad_input", "round must be an integer >= 0");
+  // Codex PR392-r1 (medium): the job's key is checked with M3.4-b's store rules before the paid call, so a key the store
+  // would refuse never spends a review (a store failure must only ever be a store that was down).
+  if (typeof projectId !== "string" || !UUID_RE.test(projectId)) throw new ReviewError("bad_input", "projectId must be a lower-case uuid");
+  if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0 || round >= MAX_ROUND) throw new ReviewError("bad_input", `round must be an integer in 0..${MAX_ROUND - 1}`);
   let res: ReviewCallResult;
   // The call gets a frozen copy; the head that is checked and stored is this const, never re-read after the call.
   const head = req.head;
   try { res = await deps.call(Object.freeze({ ...req })); } catch (e) {
     // `bad_call`: the call refused its own input before sending (requestReview's `bad_input`); still no retry.
-    return { status: "error", reason: e instanceof ReviewError && e.code === "bad_input" ? "bad_call" : "closed", retry: false };
+    // Codex PR392-r1 (medium): judging the rejection may itself throw (a Proxy, a throwing `code` getter); it never escapes.
+    let refused = false;
+    try { refused = e instanceof ReviewError && e.code === "bad_input"; } catch { refused = false; }
+    return { status: "error", reason: refused ? "bad_call" : "closed", retry: false };
   }
   // The injected result is read once, inside a try: an accessor, a Proxy, a throwing read or an unknown shape is
   // `bad_reply`, never a throw (a thrown job could be retried by the run engine, a second paid review).
