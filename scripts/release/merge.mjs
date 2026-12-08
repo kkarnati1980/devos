@@ -359,7 +359,7 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
     // A run of a pinned check from its pinned app is judged only by the pinned block below (newest run decides): GitHub's
     // `filter=latest` orders by completed_at, so a superseded run that finished cancelling after its replacement can be
     // the one listed here (Codex PR416-r1). A same-named run from another app is still judged here.
-    if (pins.has(r.name) && r.app?.id === pins.get(r.name)) continue;
+    if (pins.has(r.name) && r.app?.id === pins.get(r.name) && config.requiredCheckRuns.includes(r.name)) continue;
     if (r.status !== "completed") red.push({ check: r.name, msg: `check "${r.name}" is ${r.status}` });
     else if (!OK_CONCLUSIONS.has(r.conclusion)) red.push({ check: r.name, suite: r.check_suite?.id, completedAt: r.completed_at, failed: r.conclusion === "failure", msg: `check "${r.name}" concluded ${r.conclusion}` });
   }
