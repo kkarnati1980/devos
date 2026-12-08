@@ -580,7 +580,7 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     let held = false;
     // Pre-review 2 of the PR422-r1 fix (medium): if the outcome did commit, a redelivery takes it over once that event's
     // lease has passed, so the store is tried only while both leases hold (note (b) of "The verdict store decides").
-    try { held = Date.now() < markerTs + MARKER_LEASE_MS && (deps.now ?? Date.now)() < heldUntil; } catch { held = false; }
+    try { held = Date.now() < markerTs + MARKER_LEASE_MS && (deps.now ?? Date.now)() < heldUntil - STORE_BOUND_MS; } catch { held = false; }
     if (unstored && held && (await storeVerdict(deps, unstored)) === true) errs.stored = true;
     return incomplete();
   }
@@ -590,6 +590,9 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // verdict whose store was refused again is the final failure carrying it, so the queue dead-letters it, never lost.
   // Codex PR408-r2 (2): a row another actor ended is answered by `resultOf`, the rule every delivery uses; an error that
   // still carries its paid verdict is the final failure carrying it on any ended row (dead-lettered for KK's retry).
+  // Pre-review 4 (low 1): a refusal this delivery logged may already have been overtaken by a late commit (note (c)).
+  const held = await heldAfterSettle(deps, runId, done);
+  if (held) return held;
   if (!done.ended) return endedElsewhere(store, runId, done.outcome, errs.n);
   // This delivery wrote the end the outcome names: answered by the rule every delivery uses.
   return resultOf(done.outcome, done.outcome.type === "status" ? "succeeded" : "failed", errs.n);
@@ -770,17 +773,9 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     // from the event, exactly as the first delivery would have. `already_finished` only when this delivery wrote no end.
     // PR422-r1 (1): a refusal this delivery finished may have been overtaken by a suspended delivery's store, on a row it
     // ended or one another actor ended (pre-review 1 of the fix, medium 1).
-    if (!done.ended) {
-      let s: string | undefined;
-      try { s = (await store.loadRun(runId))?.status; } catch { s = undefined; }
-      if (s === "failed" || s === "cancelled" || s === "limit_hit") {
-        const held = await heldAnswer(deps, runId, done.seq, done.outcome, s);
-        if (held) return held;
-      }
-      return endedElsewhere(store, runId, done.outcome, errs.n);
-    }
-    const held = await heldAnswer(deps, runId, done.seq, done.outcome, "failed");
+    const held = await heldAfterSettle(deps, runId, done);
     if (held) return held;
+    if (!done.ended) return endedElsewhere(store, runId, done.outcome, errs.n);
     return resultOf(done.outcome, done.outcome.type === "status" ? "succeeded" : "failed", errs.n);
   }
   // An ended row with nothing left to settle. A paid verdict its error still carries is stored only by KK's dead-letter
@@ -829,6 +824,16 @@ async function heldAnswer(deps: ReviewRunDeps, runId: string, seq: number, logge
   try { held = await deps.verdictAt(unstored.projectId, unstored.headSha, unstored.round); } catch { return null; }
   if (!sameJson(held, unstored.verdict)) return null;
   return appendStored(deps.store, runId, seq, logged, unstored, endedAs);
+}
+
+/** `heldAnswer` after a `settle`: on the row it ended (`failed`), or on a row another actor ended, read back. */
+async function heldAfterSettle(deps: ReviewRunDeps, runId: string, done: { seq: number; ended: boolean; outcome: Outcome }): Promise<ReviewRunResult | null> {
+  // Only a logged refusal carrying its paid verdict is read for; any other outcome reads nothing here.
+  if (done.outcome.type !== "error" || reasonOf(done.outcome) !== "review-store_failed" || !unstoredOf(done.outcome)) return null;
+  if (done.ended) return heldAnswer(deps, runId, done.seq, done.outcome, "failed");
+  let s: string | undefined;
+  try { s = (await deps.store.loadRun(runId))?.status; } catch { return null; }
+  return s === "failed" || s === "cancelled" || s === "limit_hit" ? heldAnswer(deps, runId, done.seq, done.outcome, s) : null;
 }
 
 /** Appends the `review-stored` event for a verdict the store holds over an error that settled its bill. */

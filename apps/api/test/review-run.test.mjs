@@ -1619,10 +1619,11 @@ test("Codex PR422-r1 (2): a store error whose transaction committed is read back
   // `review-verdict-invalid` is refused before the transaction: the final failure, with no read.
   const s3 = seeded();
   let reads = 0;
-  const r3 = await runReview({ ...deps(s3, async () => ({ status: "verdict", usage: U, verdict: PASS }), async () => { throw Object.assign(new Error("bad"), { code: "review-verdict-invalid" }); }), verdictAt: async () => { reads++; return PASS; } }, job());
+  const r3 = await runReview({ ...deps(s3, async () => ({ status: "verdict", usage: U, verdict: PASS }), async () => { throw Object.assign(new Error("bad"), { code: "review-verdict-invalid" }); }), verdictAt: async () => { reads++; return null; } }, job());
   assert.equal(r3.status, "failed");
   assert.equal(r3.reason, "review-store_failed");
-  assert.equal(reads, 0);
+  // No read-back in the store step; the one read is note (c)'s check after the refusal was settled.
+  assert.equal(reads, 1);
 });
 
 test("Codex PR422-r1 (3): a queued request with a key runReviewJob refuses is refused before the marker", async () => {
@@ -1719,7 +1720,8 @@ test("pre-review 2 of the PR422-r1 fix (medium): an unknown outcome write stores
   // a redelivery would judge that committed event by.
   store.appendEvent = async (e) => { if (e.seq === 2) { await append(e); throw new Error("reply lost"); } return append(e); };
   let readsDown = false;
-  store.lastEvent = async (id) => { if (readsDown) { t += RESUME_LEASE_MS + 1; throw new Error("store-down"); } return last(id); };
+  // Pre-review 4 (low 2): within STORE_BOUND_MS of the lease end is already too late.
+  store.lastEvent = async (id) => { if (readsDown) { t += (RESUME_LEASE_MS - STORE_BOUND_MS + 1) / 2; throw new Error("store-down"); } return last(id); };
   const rows = [];
   const call = async () => { readsDown = true; return { status: "verdict", usage: U, verdict: PASS }; };
   const out = await runReview({ ...deps(store, call, async (r) => { rows.push(r); }), now: () => t }, job());
@@ -1738,4 +1740,19 @@ test("pre-review 3 of the PR422-r1 fix (low 1): a store is not started with less
     assert.equal(records, stores ? 1 : 0, String(late));
     assert.equal(out.status, stores ? "succeeded" : "incomplete", String(late));
   }
+});
+
+test("pre-review 4 of the PR422-r1 fix (low 1): the first delivery reads the store after settling its own refusal", async () => {
+  const store = seeded();
+  const held = [];
+  // The store error's transaction commits only after the read-back found nothing, while the bill is being written.
+  let pending = null;
+  const record = async (r) => { pending = r; throw Object.assign(new Error("lost"), { code: "review-verdict-store-error" }); };
+  const verdictAt = async () => (held.length ? JSON.parse(JSON.stringify(held[0].verdict)) : null);
+  const orig = store.addTelemetryOnce.bind(store);
+  store.addTelemetryOnce = async (...a) => { if (pending) held.push(pending); return orig(...a); };
+  const out = await runReview({ ...deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), record), verdictAt }, job());
+  assert.deepEqual(out, { status: "already_finished", runStatus: "failed" });
+  assert.equal(store.events.at(-1).payload.status, "review-stored");
+  assert.equal(store.costs.length, 1);
 });
