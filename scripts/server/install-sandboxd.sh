@@ -67,6 +67,9 @@ EXTRACT=""
 
 [ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
 # Pre-review of the PR424-r2 fix (low 2): every step has a failure handler, so every failure prints its fixed line.
+# Pre-review of the #437 replacement (low 1): no directory is made through a link either, so each existing component above
+# the install root is proved not to be a link before the `mkdir` (the real-path check below then proves the whole path).
+for c in "$P/root" "$P/root/.devos" "$ROOT"; do [ ! -L "$c" ] || fail setup; done
 mkdir -p "$(dirname "$LOCK")" "$ROOT" 2>/dev/null || fail setup
 # Same note (b): every path the installer acts on is proved with the launcher's own rule (`hostPaths` resolves the real path
 # and requires the literal `/root/.devos/sandbox/builds/` prefix). A link anywhere above the install root (a linked `/root`,

@@ -466,8 +466,7 @@ test("AT16v (Codex PR437-r3 (2)): a linked install root, `/root/.devos` or `/roo
     assert.equal(s.r.status, 1, level);
     assert.equal(s.r.stderr, "sandboxd-install-failed setup\n", level);
     assert.ok(!s.calls.some((c) => c.startsWith("docker ")), level);
-    // Nothing was made through the link: no lock, no `builds`, no build directory.
-    const found = spawnSync("find", [elsewhere, "-mindepth", "1", "-name", "builds", "-o", "-mindepth", "1", "-name", "sandboxd-install.lock"], { encoding: "utf8" }).stdout.trim();
-    assert.equal(found, "", level);
+    // Nothing at all was made through the link (pre-review low 1): no directory, no lock, no `builds`.
+    assert.deepEqual(readdir(elsewhere), [], level);
   }
 });

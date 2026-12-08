@@ -125,6 +125,10 @@ test("AT8 (decision 1; AT16v): the launcher listens on /run/devos-sandbox/sandbo
   assert.match(main, /^await startSandboxd\(hostPaths\(import\.meta\.url\)\);$/m, "the service runs with the host's fixed paths only");
   assert.doesNotMatch(main, /process\.env/, "no path from the environment");
   const src = readFileSync(new URL("../../packages/sandbox/src/sandboxd-start.ts", import.meta.url), "utf8");
+  // Pre-review of the #437 replacement (low 2): the production call passes no resolver, so the default must be fs's own
+  // realpathSync (an identity default would let a manager-wide --preserve-symlinks-main pick the build by its link path).
+  assert.match(src, /^import \{[^}]*\brealpathSync\b[^}]*\} from "node:fs";$/m);
+  assert.match(src, /^export function hostPaths\(mainUrl: string, realpath: \(p: string\) => string = realpathSync\)/m);
   // Codex PR387-r1 (medium): the entry point binds the socket only through listenPrivate.
   assert.match(src, /^  listenPrivate\(server, paths\.socket\)/m);
   assert.doesNotMatch(src, /\.listen\(/, "no other listen");
