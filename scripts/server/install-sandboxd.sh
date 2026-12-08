@@ -70,12 +70,13 @@ cleanup() {
   # Pre-review of the PR428-r2 fix (low 1): nothing in the EXIT trap decides the exit status.
   set +e
   trap '' INT TERM HUP
-  [ -z "$STAGE" ] || rm -rf "$STAGE" 2>/dev/null
   # Codex PR426-r3 (3): only a container this install created, by its own name, is removed.
   if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
   # Nothing ever runs from this install's tags in c2-b-ii-a-1b-i-s, so they are always released.
   # Pre-review of c2-b-ii-a-1b-i-s (low 2): the launcher's build image is this run's own tag too, released with the others.
   if [ -n "$BUILD" ]; then d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
+  # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
+  [ -z "$STAGE" ] || rm -rf "$STAGE" 2>/dev/null
 }
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
 STAGE=""
@@ -109,9 +110,10 @@ acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || 
 d 1800 build -q -f "$REPO/packages/sandbox/sandboxd.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t "devos-sandboxd-build:$BUILD" "$REPO" >/dev/null 2>&1 || fail build-launcher
 # Codex PR426-r3 (3) and PR428-r1 (2): the extraction container's name is this install's own (`<build>` is unique), so it is
 # recorded before `create`: a create that made the container but whose reply was lost (a timeout) still has it removed by
-# the EXIT trap, and removing that name can only ever remove this install's container.
+# the EXIT trap, and removing that name can only ever remove this install's container. Codex PR431-r1 (2): `--pull=never`,
+# so a tag removed before the create (a prune) fails the extraction instead of sending Docker to a registry.
 EXTRACT="devos-sandboxd-extract-$BUILD"
-d 120 create --name "$EXTRACT" "devos-sandboxd-build:$BUILD" /node >/dev/null 2>&1 || fail extract
+d 120 create --pull=never --name "$EXTRACT" "devos-sandboxd-build:$BUILD" /node >/dev/null 2>&1 || fail extract
 d 300 cp "$EXTRACT:/node" "$STAGE/node" >/dev/null 2>&1 || fail extract
 d 300 cp "$EXTRACT:/app" "$STAGE/app" >/dev/null 2>&1 || fail extract
 d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || fail extract
@@ -165,6 +167,13 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
     writeFileSync(process.env.OUT, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
   ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail catalogue
 
-# c2-b-ii-a-1b-i-s ends here (see the header): nothing is installed, and the EXIT trap removes what was staged.
+# c2-b-ii-a-1b-i-s ends here (see the header): nothing is installed. Codex PR431-r1 (1): success is reported only once what
+# this run staged is proved gone: this run's three tags removed by one `rmi` that exits 0 (while the empty client
+# configuration in the staging directory still exists), then the staging directory removed; otherwise the run fails
+# `cleanup` (and the EXIT trap tries again, best effort). The EXIT trap then has nothing left.
+d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || fail cleanup
+BUILD=""
+rm -rf "$STAGE" 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
+STAGE=""
 printf '%s\n' "sandboxd-install-staged agent=${AGENT#*@} egress=${EGRESS#*@}" 2>/dev/null || true
 exit 0

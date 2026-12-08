@@ -34,6 +34,8 @@ function setup(env = {}, pre = () => {}) {
 echo "docker $*" >> "${log}"
 echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG others=$(env | sed -n 's/^\\(DOCKER_[A-Z_]*\\|BUILDX_[A-Z_]*\\|BUILDKIT_[A-Z_]*\\)=.*/\\1/p' | grep -vx 'DOCKER_HOST\\|DOCKER_CONFIG' | sort | tr '\\n' ,)" >> "${log}.env"
 [ "$1" = "$FAIL" ] && exit 1
+# FAIL_RMI: \`rmi\` fails (a daemon outage at cleanup, Codex PR431-r1 (1)).
+[ "$1" = rmi ] && [ -n "$FAIL_RMI" ] && exit 1
 # KILL_AT_BUILD: SIGTERM to the installer during the first build, a call made under \`d … >/dev/null 2>&1\`.
 if [ "$1" = build ] && [ -n "$KILL_AT_BUILD" ]; then kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1; fi
 if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) exit 1 ;; esac; fi
@@ -139,7 +141,8 @@ test("c2-b-ii-a-1b-i-s: a good staging run builds from the pinned bases, pins th
   assert.equal(calls.at(-1), `docker rmi devos-sandboxd-build:${build} ghcr.io/devos/sandbox-agent:${build} ghcr.io/devos/sandbox-egress:${build}`);
   // The launcher's build is tagged under this run's own tag too, and extracted from it (pre-review low 2).
   assert.ok(calls.some((c) => new RegExp(`^docker build .*sandboxd\\.Dockerfile .* -t devos-sandboxd-build:${build} `).test(c)));
-  assert.ok(calls.some((c) => c.endsWith(` devos-sandboxd-build:${build} /node`) && c.startsWith("docker create")));
+  // Codex PR431-r1 (2): the extraction never pulls.
+  assert.ok(calls.some((c) => c.startsWith("docker create --pull=never --name ") && c.endsWith(` devos-sandboxd-build:${build} /node`)));
   assert.ok(!calls.some((c) => c.includes("devos-sandboxd-build:local")));
   // Pre-review 1 (low): the install lock is in root's own directory, not /run/lock.
   assert.ok(existsSync(path.join(s.root, "../sandboxd-install.lock")));
@@ -337,4 +340,18 @@ test("c2-b-ii-a-1b-i-s (pre-review, medium 1): the catalogue the built package c
   assert.deepEqual(seen.images, { builder: AGENT, tester: AGENT, architect: AGENT });
   assert.equal(seen.proxyImage, EGRESS);
   nothingInstalled(s, "record");
+});
+
+test("c2-b-ii-a-1b-i-s (Codex PR431-r1 (1)): success is reported only after this run's tags are proved removed", { timeout: 60_000 }, () => {
+  const s = setup({ FAIL_RMI: "1" });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stdout, "");
+  assert.equal(s.r.stderr, "sandboxd-install-failed cleanup\n");
+  // One proved removal, then the EXIT trap's best-effort retry; no staging directory is left.
+  assert.equal(s.calls.filter((c) => c.startsWith("docker rmi devos-sandboxd-build:i-")).length, 2);
+  nothingInstalled(s, "rmi");
+  // A good run's last call is that one removal: the EXIT trap has nothing left to do.
+  const ok = setup();
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+  assert.equal(ok.calls.filter((c) => c.startsWith("docker rmi")).length, 1);
 });
