@@ -43,7 +43,8 @@ test("c2-b-ii-a-1b-i-u (Codex PR432-r3 (2)): the emptiness check counts entries,
   // The command systemd runs: `$$` is a literal `$`, and the directory is a test one.
   const cmd = CHECK.slice("ExecStartPre=/bin/sh -c '".length, -1).replaceAll("$$", "$");
   const tmp = mkdtempSync(path.join(os.tmpdir(), "devos-unit-"));
-  const run = (dir) => spawnSync("/bin/sh", ["-c", cmd.replaceAll(DIR, dir)], { encoding: "utf8" }).status;
+  // PR433-r1 (low): the directory is passed as `$1`, never pasted into the shell source, so any TMPDIR works.
+  const run = (dir) => spawnSync("/bin/sh", ["-c", cmd.replaceAll(DIR, '"$1"'), "sh", dir], { encoding: "utf8" }).status;
   try {
     const d = (n) => { const p = path.join(tmp, n); mkdirSync(p); return p; };
     assert.equal(run(d("empty")), 0);
