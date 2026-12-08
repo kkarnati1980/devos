@@ -23,7 +23,7 @@ function setup(env = {}, pre = () => {}) {
   const log = path.join(dir, "calls.log");
   writeFileSync(path.join(bin, "docker"), `#!/bin/sh
 echo "docker $*" >> "${log}"
-echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG builder=$BUILDX_BUILDER bxconfig=$BUILDX_CONFIG kit=$BUILDKIT_HOST" >> "${log}.env"
+echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG others=$(env | sed -n 's/^\\(DOCKER_[A-Z_]*\\|BUILDX_[A-Z_]*\\|BUILDKIT_[A-Z_]*\\)=.*/\\1/p' | grep -vx 'DOCKER_HOST\\|DOCKER_CONFIG' | sort | tr '\\n' ,)" >> "${log}.env"
 [ "$1" = "$FAIL" ] && exit 1
 if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) exit 1 ;; esac; fi
 [ "$1" = network ] && [ -n "$FAIL_NET" ] && exit 1
@@ -254,14 +254,14 @@ test("c2-b-ii-a (Codex PR424-r2 (3)): no inherited builder or BuildKit setting r
   const { r, envs } = setup({ BUILDX_BUILDER: "remote", BUILDX_CONFIG: "/tmp/elsewhere", BUILDKIT_HOST: "tcp://remote.example:1234", DOCKER_API_VERSION: "1.24" });
   assert.equal(r.status, 0, r.stderr);
   assert.ok(envs.length > 5);
-  for (const e of envs) assert.match(e, / builder= bxconfig= kit=$/);
+  for (const e of envs) assert.match(e, / others=$/);
 });
 
 test("c2-b-ii-a (Codex PR424-r1 (3)): every Docker call names the launcher's daemon with an empty client configuration", { timeout: 60_000 }, () => {
   const { r, envs } = setup({ DOCKER_HOST: "tcp://remote.example:2375", DOCKER_CONTEXT: "remote" });
   assert.equal(r.status, 0, r.stderr);
   assert.ok(envs.length > 5);
-  for (const e of envs) assert.match(e, /^host=unix:\/\/\/var\/run\/docker\.sock context= config=\/.*\/root\/\.devos\/sandbox\/\.stage-[^/]+\/docker-config builder= bxconfig= kit=$/);
+  for (const e of envs) assert.match(e, /^host=unix:\/\/\/var\/run\/docker\.sock context= config=\/.*\/root\/\.devos\/sandbox\/\.stage-[^/]+\/docker-config others=$/);
 });
 
 test("c2-b-ii-a (Codex PR424-r1 (4)): a failed stop, or a state that is not plainly stopped, fails the install and restores the previous one", { timeout: 120_000 }, () => {
@@ -514,4 +514,26 @@ test("c2-b-ii-a (Codex PR424-r2 (1)/(2)): the backups the rollback trusts are ma
   assert.ok(!part.calls.some((c) => /^systemctl (stop|enable|start|disable|daemon-reload)/.test(c)));
   assert.equal(readFileSync(path.join(part.root, "node"), "utf8"), "old-node");
   assert.equal(readFileSync(path.join(part.root, "catalogue.json"), "utf8"), "old-catalogue");
+});
+
+test("c2-b-ii-a (pre-review of the PR424-r2 fix, medium 1): a record backup that cannot be cleared after the stop rolls back", { timeout: 60_000 }, () => {
+  const { r, calls, root, unit } = setup({}, (prefix) => {
+    const root = path.join(prefix, "root/.devos/sandbox");
+    mkdirSync(path.join(root, "app/dist"), { recursive: true });
+    writeFileSync(path.join(root, "node"), "old-node");
+    writeFileSync(path.join(root, "app/dist/sandboxd-main.js"), "old-app");
+    writeFileSync(path.join(root, "catalogue.json"), "old-catalogue");
+    writeFileSync(path.join(root, "installed-build"), "i-20261201000000-0000abcd\n");
+    // A directory where the record backup goes: `rm -f` of it fails.
+    mkdirSync(path.join(root, "installed-build.old/x"), { recursive: true });
+    mkdirSync(path.join(prefix, "etc/systemd/system"), { recursive: true });
+    writeFileSync(path.join(prefix, "etc/systemd/system/devos-sandboxd.service"), "old-unit");
+  });
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "sandboxd-install-failed record\n");
+  assert.equal(readFileSync(path.join(root, "node"), "utf8"), "old-node");
+  assert.equal(readFileSync(path.join(root, "catalogue.json"), "utf8"), "old-catalogue");
+  assert.equal(readFileSync(path.join(root, "installed-build"), "utf8"), "i-20261201000000-0000abcd\n");
+  assert.equal(readFileSync(unit, "utf8"), "old-unit");
+  assert.equal(calls.filter((c) => c.startsWith("systemctl")).at(-1), "systemctl start devos-sandboxd");
 });

@@ -84,15 +84,16 @@ HAD_PREVIOUS=0
 RECORD_SAVED=0
 
 [ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
-mkdir -p "$(dirname "$LOCK")" "$ROOT"
-exec 9>"$LOCK"
+# Pre-review of the PR424-r2 fix (low 2): every step has a failure handler, so every failure prints its fixed line.
+mkdir -p "$(dirname "$LOCK")" "$ROOT" || fail setup
+exec 9>"$LOCK" || fail setup
 flock -n 9 || fail locked
 
 # Staging lives beside the target so the final swap is a rename on one filesystem; made after the lock (a second install
 # never removes the first one's staging).
-STAGE="$(mktemp -d "$ROOT/.stage-XXXXXX")"
+STAGE="$(mktemp -d "$ROOT/.stage-XXXXXX")" || fail setup
 # PR424-r1 (3): an empty client configuration, inside the staging directory (removed on exit).
-mkdir -m 0700 "$STAGE/docker-config"
+mkdir -m 0700 "$STAGE/docker-config" || fail setup
 export DOCKER_CONFIG="$STAGE/docker-config"
 # Pre-review 3 (medium), design note "The live catalogue's names never move": each install tags its images under a tag of
 # its own (`:i-<build>`), so the names the running launcher's catalogue pins (`name@sha256:<old>`) stay resolvable through
@@ -149,7 +150,7 @@ d 300 cp "$EXTRACT:/node" "$STAGE/node" >/dev/null 2>&1 || fail extract
 d 300 cp "$EXTRACT:/app" "$STAGE/app" >/dev/null 2>&1 || fail extract
 d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || fail extract
 [ -f "$STAGE/node" ] && [ -f "$STAGE/app/dist/sandboxd-main.js" ] || fail extract
-chmod 0700 "$STAGE/node"
+chmod 0700 "$STAGE/node" || fail extract
 timeout 30 "$STAGE/node" --version >/dev/null 2>&1 || fail node-version
 
 # Decision C: the images, in their catalogue repositories under this install's own tag `:i-<build>` (local tags, never pushed
@@ -194,12 +195,12 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 # Codex PR424-r2 (1)/(2), design note "Nothing the rollback trusts is made after the stop": the stale backups are removed
 # and the unit's backup is made whole (temp file, then rename) while the previous launcher still runs, so a failure here
 # stops nothing, and the rollback never moves a partial copy over a good unit.
-rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old" "$UNIT.old.tmp" || fail backup
+rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old" "$UNIT.old.tmp" 2>/dev/null || fail backup
 mkdir -p "$(dirname "$UNIT")" || fail unit
 if [ -e "$UNIT" ]; then { cp -p "$UNIT" "$UNIT.old.tmp" && mv -f "$UNIT.old.tmp" "$UNIT.old"; } 2>/dev/null || fail backup; fi
 # Pre-review 3 (low): a previous install is one that succeeded (its build record), not merely files a failed one left.
 PREV_BUILD=""
-if [ -f "$ROOT/installed-build" ]; then PREV_BUILD="$(head -c 64 "$ROOT/installed-build" | tr -cd 'a-z0-9-')"; HAD_PREVIOUS=1; fi
+if [ -f "$ROOT/installed-build" ]; then PREV_BUILD="$(head -c 64 "$ROOT/installed-build" | tr -cd 'a-z0-9-')" || fail record; HAD_PREVIOUS=1; fi
 # Pre-review 4 (low 4): only a record in this script's own form names tags to remove.
 [[ "$PREV_BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || PREV_BUILD=""
 ROLLBACK=1
@@ -247,7 +248,8 @@ done
 # always knows the launcher it would restore.
 # Pre-review of the PR424-r1 fix (low 6): the previous record is copied whole (temp file, then rename) before the rollback
 # is told to put it back, so no signal in between can delete a good record or restore a partial copy over it.
-rm -f "$ROOT/installed-build.old" "$ROOT/installed-build.old.tmp"
+# Pre-review of the PR424-r2 fix (medium 1): this removal runs after the stop, so a failure here rolls back too.
+rm -f "$ROOT/installed-build.old" "$ROOT/installed-build.old.tmp" 2>/dev/null || fail record
 if [ -e "$ROOT/installed-build" ]; then
   { cp -p "$ROOT/installed-build" "$ROOT/installed-build.old.tmp" && mv -f "$ROOT/installed-build.old.tmp" "$ROOT/installed-build.old"; } 2>/dev/null || fail record
 fi
