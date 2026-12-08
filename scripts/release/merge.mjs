@@ -359,7 +359,13 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   // or workflow) is ever set aside: GitHub refuses the merge while it is red, so Release refuses first. ci-gate applies
   // the same Keeps itself and turns green on a re-run. Keeps set aside only the floor guard's own check and workflow.
   const aggregatorRequired = Boolean(fg) && config.requiredCheckRuns.includes(fg.aggregatorCheck);
-  const setAside = (x) => disposed && (x.check === fg.check || isWf(x, fg.workflowPath) || (!aggregatorRequired && x.failed && (x.check === fg.aggregatorCheck || isWf(x, fg.aggregatorWorkflowPath))));
+  // DEVOS-145: the same holds for the floor guard once the ruleset names it (KK, 8 Dec 2026). Its own check never
+  // turns green on Keeps, so GitHub refuses the merge while it is red; Release refuses first and says why.
+  const guardRequired = Boolean(fg) && (config.ruleset?.requiredStatusChecks ?? []).some((c) => c.context === fg.check);
+  const setAside = (x) => disposed && ((!guardRequired && (x.check === fg.check || isWf(x, fg.workflowPath))) || (!aggregatorRequired && x.failed && (x.check === fg.aggregatorCheck || isWf(x, fg.aggregatorWorkflowPath))));
+  if (disposed && guardRequired && red.some((x) => x.check === fg.check || isWf(x, fg.workflowPath))) {
+    reasons.push(`the main ruleset requires "${fg.check}" by name, so Keeps cannot clear it: remove the hits`);
+  }
   for (const x of red) if (!setAside(x)) reasons.push(x.msg);
 
   // 3. origin/main is already in the head (ADR-0013).
