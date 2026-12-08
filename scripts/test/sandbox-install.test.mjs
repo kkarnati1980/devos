@@ -16,6 +16,7 @@ const PKG = path.join(REPO, "packages/sandbox");
 const AGENT = "ghcr.io/devos/sandbox-agent@sha256:" + "a".repeat(64);
 const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
 const REAL_MKDIR = spawnSync("sh", ["-c", "command -v mkdir"], { encoding: "utf8" }).stdout.trim();
+const REAL_REALPATH = spawnSync("sh", ["-c", "command -v realpath"], { encoding: "utf8" }).stdout.trim();
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
 const SPAWN_LIMIT_MS = 45_000;
 
@@ -93,7 +94,10 @@ exit 0
   // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
   // (3): the window before STAGE names it). Every other call is the real mkdir.
   writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\nexit 0\n`);
-  for (const f of ["docker", "getfacl", "systemctl", "mkdir"]) chmodSync(path.join(bin, f), 0o755);
+  // A realpath that, with SWAP_AT=after-root-check, swaps a link in for the install root right after answering the root check
+  // (Codex PR440-r2: the window before the builds mkdir). Every call is the real realpath.
+  writeFileSync(path.join(bin, "realpath"), `#!/bin/sh\n${REAL_REALPATH} "$@"; rc=$?\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "after-root-check:-e $R") mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\nexit $rc\n`);
+  for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
@@ -472,6 +476,17 @@ test("AT16v (Codex PR437-r3 (2)): a linked install root, `/root/.devos` or `/roo
 });
 
 test("AT16v (pre-review 2, low): a link swapped in above `builds` after the component checks is refused by the real-path rule", { timeout: 60_000 }, () => {
+  // Codex PR440-r2: a swap right after the root real-path check, with no builds in the target (the run's own mkdir -p
+  // makes it there): the run is refused before anything is staged or sent to Docker, and at most an empty builds is left.
+  {
+    const s = setup({ SWAP_AT: "after-root-check" });
+    assert.ok(existsSync(s.root + ".moved"), "the swap happened after the root check passed");
+    assert.equal(s.r.status, 1);
+    assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+    assert.ok(!s.calls.some((c) => c.startsWith("docker ")));
+    assert.ok(["", "builds"].includes(readdir(s.root + ".moved").join(",")));
+    assert.deepEqual(readdir(path.join(s.root + ".moved", "builds")), []);
+  }
   for (const at of ["root", "builds"]) {
     // Codex PR440-r1 (medium): for the swap at the builds mkdir, builds already exists with a wider mode, so a chmod
     // through the link would show.
