@@ -120,7 +120,7 @@ test("AT8 failed keeps the lane; done frees it and unblocks dependents in plan o
   assert.equal(n.schedule.status.c, "pending");
 });
 
-test("AT10 only package-made, frozen state is accepted; caller data is read once; hostile values give typed errors", () => {
+test("AT10 only package-made, frozen state is accepted; caller data is read through descriptors only; hostile values give typed errors", () => {
   const hand = { plan: { order: ["a", "b"], deps: { a: [], b: ["a"] }, done: [] }, status: { a: "pending", b: "pending" }, lanes: [null, null], integrationOwner: "release" };
   assert.throws(() => nextAssignments(hand), code("bad_state"), "a hand-built schedule is refused");
   const { schedule: s } = nextAssignments(createSchedule({ modules: [mod("a"), mod("b", "a")] }));
@@ -137,9 +137,29 @@ test("AT10 only package-made, frozen state is accepted; caller data is read once
   const ended = taskEnded(n.schedule, "a", { kind: "deadlocked", cause: "non_technical", attempts: 3, reason: "r" });
   assert.ok(Object.isFrozen(ended.actions) && Object.isFrozen(ended.actions[1].data));
 
-  let modReads = 0;
-  const sneaky = { get modules() { return modReads++ === 0 ? [mod("a")] : Array.from({ length: 600 }, (_, i) => mod(`m${i}`)); } };
-  assert.deepEqual(planModules(sneaky).order, ["a"], "the input is read once");
+  // Rule 10b: caller data is read through descriptors only, so no caller code runs and bounds come first.
+  let reads = 0;
+  const getter = { get modules() { reads++; return [mod("a")]; } };
+  assert.throws(() => planModules(getter), code("bad_input"), "an accessor field is refused");
+  const big = Array.from({ length: 501 }, (_, i) => mod(`m${i}`));
+  Object.defineProperty(big, 500, { get() { reads++; return mod("late"); } });
+  assert.throws(() => planModules({ modules: big }), code("bad_input"), "an oversized list is refused before any entry is read");
+  const hidden = {};
+  Object.defineProperty(hidden, "lanes", { enumerable: false, get() { reads++; return 1; } });
+  assert.throws(() => createSchedule({ modules: [mod("a")] }, hidden), code("bad_input"), "a non-enumerable accessor is refused, not skipped");
+  assert.equal(reads, 0, "no caller getter ran");
+  const quiet = {};
+  Object.defineProperty(quiet, "lanes", { enumerable: false, value: 1 });
+  assert.equal(createSchedule({ modules: [mod("a"), mod("b")] }, quiet).lanes.length, 1, "a non-enumerable data field is read");
+  class Opts { constructor() { this.lanes = 1; } }
+  class List extends Array {}
+  assert.throws(() => createSchedule({ modules: [mod("a")] }, new Opts()), code("bad_input"), "a class instance is refused");
+  assert.throws(() => planModules({ modules: List.from([mod("a")]) }), code("bad_input"), "an array subclass is refused");
+  assert.throws(() => planModules({ modules: [new Proxy(mod("a"), {})] }), code("bad_input"), "a Proxy entry is refused");
+  assert.throws(() => taskEnded(n.schedule, "a", { get kind() { reads++; return "done"; } }), code("bad_input"));
+  assert.equal(reads, 0);
+  assert.deepEqual(planModules({ modules: [{ id: "a", dependsOn: [], title: "extra" }], extra: 1 }).order, ["a"], "unknown fields are ignored");
+  assert.deepEqual(planModules(Object.assign(Object.create(null), { modules: [mod("a")] })).order, ["a"], "a null-prototype object is plain");
   assert.throws(() => createSchedule({ modules: [mod("a")] }, null), code("bad_input"));
 
   // Rule 11: a value whose conversion runs caller code or throws natively still gives the typed error.
@@ -150,7 +170,7 @@ test("AT10 only package-made, frozen state is accepted; caller data is read once
     [() => planModules({ modules: [{ id: 7, dependsOn: [] }] }), "bad_input"],
     [() => planModules(sym), "bad_input"],
     [() => planModules({ modules: [mod("a")], done: [sym] }), "bad_input"],
-    [() => createSchedule({ modules: [mod("a")] }, { lanes: sym }), "bad_input"],
+    [() => createSchedule({ modules: [mod("a")] }, { lanes: sym }), "bad_lanes"],
     [() => createSchedule({ modules: [mod("a")] }, { lanes: 10n }), "bad_lanes"],
     [() => taskEnded(n.schedule, sym, { kind: "done" }), "unknown_module"],
     [() => taskEnded(n.schedule, boom, { kind: "done" }), "unknown_module"],
@@ -160,7 +180,9 @@ test("AT10 only package-made, frozen state is accepted; caller data is read once
     [() => nextAssignments(boom), "bad_state"],
     [() => createSchedule(sym), "bad_input"],
     [() => createSchedule(boom), "bad_input"],
-    [() => createSchedule({ modules: [mod("a")] }, boom), "bad_input"],
+    [() => createSchedule({ modules: [mod("a")] }, new Proxy({ lanes: 1 }, {})), "bad_input"],
+    [() => createSchedule({ modules: [mod("a")] }, { lanes: boom }), "bad_lanes"],
+    [() => createSchedule({ modules: [mod("a")] }, { integrationOwner: boom }), "bad_input"],
     [() => createSchedule({ modules: [mod("a")] }, { get lanes() { throw new Error("native"); } }), "bad_input"],
     [() => worktreeFor(sym), "bad_input"],
     [() => branchFor(boom), "bad_input"],

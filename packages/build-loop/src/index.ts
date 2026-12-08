@@ -1,3 +1,5 @@
+import { types } from "node:util";
+
 // M3.2-a1 build-loop core (docs/modules/M3.2.md): module planner, lane scheduler and deadlock handler.
 // Pure: no I/O, and every function returns new frozen state. Worktree rules and the handoff format are M3.2-a2.
 
@@ -29,13 +31,6 @@ export class PlanError extends BuildLoopError {
   }
 }
 
-/** Copies exactly `arr.length` items by index, so a custom iterator cannot add items past a checked length. */
-function byIndex<T, U>(arr: readonly T[], f: (v: T, i: number) => U): U[] {
-  const out: U[] = [];
-  const n = arr.length; // read once: a getter or a callback cannot grow the copy past a checked length
-  for (let i = 0; i < n; i++) out.push(f(arr[i] as T, i));
-  return out;
-}
 
 // Rule 10 (design note, Codex PR435-r1/r2): schedules and registries are accepted only when this package made
 // them. Each is frozen when made and recorded here, so no function ever reads a hand-built or caller-mutated state.
@@ -50,16 +45,41 @@ function isMinted(kind: WeakSet<object>, value: unknown): boolean {
   return value !== null && typeof value === "object" && kind.has(value);
 }
 
-/**
- * Rule 10: caller data is snapshotted to plain data once (structuredClone reads every getter once and refuses a
- * Proxy or a function), so no length, field or iterator can change between a check and its use.
+/*
+ * Rule 10b (design note, Codex PR436-r2: caller data is read through property descriptors only). A copy of the
+ * whole input (structuredClone) did work before any bound was checked and dropped non-enumerable fields. So caller
+ * data is never copied or iterated: only the named own fields are read, each from its descriptor (so no caller code
+ * runs: an accessor, enumerable or not, is refused), only from a real plain object or array (a Proxy, a class
+ * instance or an array subclass is refused), and an array's length is checked against its bound before any element
+ * is read. Unknown fields are ignored and never read.
  */
-function snapshot<T>(value: T, code: BuildLoopErrorCode, what: string): T {
-  try {
-    return structuredClone(value);
-  } catch {
-    throw new BuildLoopError(code, `${what} must be plain data`);
+function plainObject(v: unknown, fields: readonly string[], code: BuildLoopErrorCode, what: string): Record<string, unknown> {
+  if (v === null || typeof v !== "object" || types.isProxy(v) || Array.isArray(v)) throw new BuildLoopError(code, `${what} must be a plain object`);
+  const proto: unknown = Object.getPrototypeOf(v);
+  if (proto !== Object.prototype && proto !== null) throw new BuildLoopError(code, `${what} must be a plain object`);
+  const out: Record<string, unknown> = Object.create(null);
+  for (const f of fields) {
+    const d = Object.getOwnPropertyDescriptor(v, f);
+    if (d === undefined) continue;
+    if (!("value" in d)) throw new BuildLoopError(code, `${what}.${f} must be a data field, not an accessor`);
+    out[f] = d.value;
   }
+  return out;
+}
+
+function plainArray(v: unknown, max: number, code: BuildLoopErrorCode, what: string): unknown[] {
+  if (v === null || typeof v !== "object" || types.isProxy(v) || !Array.isArray(v) || Object.getPrototypeOf(v) !== Array.prototype) {
+    throw new BuildLoopError(code, `${what} must be an array`);
+  }
+  const n = v.length; // a real array's length is an own data field: no caller code, and checked before any element
+  if (n > max) throw new BuildLoopError(code, `${what} holds at most ${max} entries`);
+  const out: unknown[] = [];
+  for (let i = 0; i < n; i++) {
+    const d = Object.getOwnPropertyDescriptor(v, i);
+    if (d === undefined || !("value" in d)) throw new BuildLoopError(code, `${what}[${i}] must be a data entry (no holes or accessors)`);
+    out.push(d.value);
+  }
+  return out;
 }
 
 /**
@@ -118,40 +138,33 @@ export interface Plan {
 
 export function planModules(input: PlanInput): Plan {
   try {
-    return planInner(snapshot(input, "bad_input", "plan input"));
+    return planInner(input);
   } catch (e) {
     if (e instanceof BuildLoopError && !(e instanceof PlanError)) throw new PlanError(e.code, e.message, { ...e.detail });
     throw e;
   }
 }
 
-function planInner(input: PlanInput): Plan {
-  if (input === null || typeof input !== "object" || !Array.isArray(input.modules)) {
-    throw new PlanError("bad_input", "input.modules must be an array");
-  }
-  if (input.modules.length === 0 || input.modules.length > MAX_MODULES) {
-    throw new PlanError("bad_input", `a plan has 1–${MAX_MODULES} modules`);
-  }
-  const doneIn = input.done === undefined ? [] : input.done; // optional, but a list when given: null is refused
-  if (!Array.isArray(doneIn)) throw new PlanError("bad_input", "input.done must be an array");
-  if (doneIn.length > MAX_DONE) throw new PlanError("bad_input", `input.done holds at most ${MAX_DONE} ids`);
-  const done = new Set(byIndex(doneIn as readonly unknown[], (d) => checkId(d, "done id")));
+function planInner(raw: unknown): Plan {
+  const input = plainObject(raw, ["modules", "done"], "bad_input", "plan input");
+  const modules = plainArray(input.modules, MAX_MODULES, "bad_input", "input.modules");
+  if (modules.length === 0) throw new PlanError("bad_input", `a plan has 1–${MAX_MODULES} modules`);
+  // optional, but a list when given: null is refused
+  const doneIn = input.done === undefined ? [] : plainArray(input.done, MAX_DONE, "bad_input", "input.done");
+  const done = new Set(doneIn.map((d) => checkId(d, "done id")));
   const doneFolded = new Set([...done].map((d) => d.toLowerCase()));
 
   const ids: string[] = [];
   const deps = new Map<string, string[]>();
   const lowered = new Map<string, string>(); // worktree paths must not collide on a case-insensitive file system
-  for (const m of byIndex(input.modules, (x) => x)) {
-    if (m === null || typeof m !== "object") throw new PlanError("bad_input", "each module must be an object");
+  for (const raw of modules) {
+    const m = plainObject(raw, ["id", "dependsOn"], "bad_input", "module");
     const id = checkId(m.id, "module id");
     if (deps.has(id)) throw new PlanError("duplicate_module", `module ${id} is listed twice`, { module: id });
     const folded = id.toLowerCase();
     if (lowered.has(folded)) throw new PlanError("duplicate_module", `modules ${lowered.get(folded)} and ${id} differ only in case`, { module: id });
     lowered.set(folded, id);
-    if (!Array.isArray(m.dependsOn) || m.dependsOn.length > MAX_DEPS) {
-      throw new PlanError("bad_input", `module ${id}: dependsOn must be an array of at most ${MAX_DEPS} ids`, { module: id });
-    }
-    const list = [...new Set(byIndex(m.dependsOn as readonly unknown[], (d) => checkId(d, `module ${id} dependency`)))];
+    const list = [...new Set(plainArray(m.dependsOn, MAX_DEPS, "bad_input", `module ${id} dependsOn`).map((d) => checkId(d, `module ${id} dependency`)))];
     ids.push(id);
     deps.set(id, list);
   }
@@ -233,14 +246,13 @@ export interface Assignment {
 }
 
 export function createSchedule(input: PlanInput, rawOptions: ScheduleOptions = {}): Schedule {
-  if (rawOptions === null || typeof rawOptions !== "object") throw new BuildLoopError("bad_input", "options must be an object");
-  const options = snapshot(rawOptions, "bad_input", "options");
+  const options = plainObject(rawOptions, ["lanes", "integrationOwner"], "bad_input", "options");
   const plan = planModules(input); // rule 1: the plan fails before any state exists
   const lanes = options.lanes === undefined ? DEFAULT_LANES : options.lanes;
   if (typeof lanes !== "number" || !Number.isInteger(lanes) || lanes < 1 || lanes > MAX_LANES) {
     throw new BuildLoopError("bad_lanes", `lanes must be an integer from 1 to ${MAX_LANES}`, { value: describe(lanes) });
   }
-  const owner = checkId(options.integrationOwner ?? "release", "integration owner");
+  const owner = checkId(options.integrationOwner === undefined ? "release" : options.integrationOwner, "integration owner");
   const status: Record<string, ModuleStatus> = {};
   for (const id of plan.order) status[id] = "pending";
   return mint(SCHEDULES, { plan, status, lanes: Array.from({ length: lanes }, () => null), integrationOwner: owner });
@@ -299,8 +311,7 @@ export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOut
   if (schedule.status[moduleId] !== "running" || lane === -1) {
     throw new BuildLoopError("bad_state", `module ${moduleId} is not running`, { status: schedule.status[moduleId] });
   }
-  if (rawOutcome === null || typeof rawOutcome !== "object") throw new BuildLoopError("bad_input", "outcome must be an object");
-  const outcome = snapshot(rawOutcome, "bad_input", "outcome");
+  const outcome = plainObject(rawOutcome, ["kind", "cause", "attempts", "reason"], "bad_input", "outcome");
 
   if (outcome.kind === "failed") return deepFreeze({ schedule, actions: [] }); // rule 8: the same (package-made, frozen) schedule
 
@@ -314,10 +325,11 @@ export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOut
   }
 
   if (outcome.kind !== "deadlocked") throw new BuildLoopError("bad_input", "outcome.kind must be done, failed or deadlocked");
-  const { cause, attempts, reason } = outcome;
+  const { cause, reason } = outcome;
+  const attempts = outcome.attempts;
   if (cause !== "technical" && cause !== "non_technical") throw new BuildLoopError("bad_input", "deadlock cause must be technical or non_technical");
   // M3.6 reports every counted failure, which can exceed the configured 1–5 threshold, so only sanity-bound it.
-  if (!Number.isInteger(attempts) || attempts < 1 || attempts > 1000) throw new BuildLoopError("bad_input", "deadlock attempts must be an integer from 1 to 1000");
+  if (typeof attempts !== "number" || !Number.isInteger(attempts) || attempts < 1 || attempts > 1000) throw new BuildLoopError("bad_input", "deadlock attempts must be an integer from 1 to 1000");
   if (typeof reason !== "string" || reason.length === 0 || reason.length > MAX_REASON) {
     throw new BuildLoopError("bad_input", `deadlock reason must be 1–${MAX_REASON} characters`);
   }
