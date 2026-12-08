@@ -402,8 +402,8 @@ export interface WorktreeState {
   readonly dirty: boolean;
 }
 
-// A registry maps a folded (lower-case) path to its entry, so two spellings of one path are one worktree on a
-// case-insensitive file system (Codex PR435-r2).
+// A registry maps a folded (lower-case) path to its entry, so two spellings of one path can never become two
+// worktrees on a case-insensitive file system (Codex PR435-r2); rule 4e refuses every spelling but the registered one.
 export interface Worktrees {
   readonly entries: Readonly<Record<string, WorktreeState & { readonly path: string }>>;
 }
@@ -444,6 +444,15 @@ function entry(reg: Worktrees, p: string): WorktreeState & { path: string } {
   return Object.hasOwn(reg.entries, k) ? { ...reg.entries[k]!, readers: [...reg.entries[k]!.readers] } : { path: p, writer: null, readers: [], dirty: false };
 }
 
+// Rule 4e: the registry acts only on the exact spelling it registered. A path that folds to a registered one but is
+// spelt differently is refused, never merged: on a case-insensitive file system it is the same checkout, and on a
+// case-sensitive one it is a different checkout the registry never tracked (Codex PR439-r1).
+function sameSpelling(wt: { path: string }, p: string): void {
+  if (wt.path !== p) {
+    throw new BuildLoopError("bad_path", `path ${describe(p)} differs only in case from worktree ${describe(wt.path)}`, { path: describe(p), worktree: describe(wt.path) });
+  }
+}
+
 function put(reg: Worktrees, wt: WorktreeState & { path: string }): Worktrees {
   // Rule 4d: registered worktrees never nest. Each one is then a separate set of files, so one writer per worktree is
   // one writer per file, and cleanupPlan can judge each worktree alone (removing one never removes another).
@@ -469,6 +478,7 @@ export function assignWriter(reg: Worktrees, path: string, agent: string): Workt
   if (wt.writer !== null && wt.writer !== a) {
     throw new BuildLoopError("worktree_has_writer", `worktree ${describe(wt.path)} already has writer ${describe(wt.writer)}`, { worktree: describe(wt.path), writer: describe(wt.writer) });
   }
+  sameSpelling(wt, p);
   return put(reg, { ...wt, writer: a });
 }
 
@@ -477,6 +487,7 @@ export function addReader(reg: Worktrees, path: string, agent: string): Worktree
   const p = normalisePath(path);
   const a = checkId(agent, "agent");
   const wt = entry(reg, p);
+  sameSpelling(wt, p);
   return put(reg, { ...wt, readers: wt.readers.includes(a) ? wt.readers : [...wt.readers, a] });
 }
 
@@ -486,6 +497,7 @@ export function release(reg: Worktrees, path: string, agent: string): Worktrees 
   const a = checkId(agent, "agent");
   if (!Object.hasOwn(reg.entries, fold(p))) throw new BuildLoopError("not_holder", `worktree ${describe(p)} is not registered`);
   const wt = entry(reg, p);
+  sameSpelling(wt, p);
   if (wt.writer === a) return put(reg, { ...wt, writer: null });
   if (wt.readers.includes(a)) return put(reg, { ...wt, readers: wt.readers.filter((r) => r !== a) });
   throw new BuildLoopError("not_holder", `${describe(a)} holds no claim on worktree ${describe(wt.path)}`, { worktree: describe(wt.path) });
@@ -495,13 +507,20 @@ export function markDirty(reg: Worktrees, path: string, dirty: boolean): Worktre
   ownRegistry(reg);
   const p = normalisePath(path);
   if (typeof dirty !== "boolean") throw new BuildLoopError("bad_input", "dirty must be a boolean");
-  return put(reg, { ...entry(reg, p), dirty });
+  // Rule 4e: a status update never creates an entry, so cleanupPlan only ever lists checkouts the registry tracked.
+  if (!Object.hasOwn(reg.entries, fold(p))) throw new BuildLoopError("bad_path", `worktree ${describe(p)} is not registered`, { path: describe(p) });
+  const wt = entry(reg, p);
+  sameSpelling(wt, p);
+  return put(reg, { ...wt, dirty });
 }
 
 export function worktreeState(reg: Worktrees, path: string): WorktreeState | null {
   ownRegistry(reg);
-  const k = fold(normalisePath(path));
-  return Object.hasOwn(reg.entries, k) ? reg.entries[k]! : null;
+  const p = normalisePath(path);
+  const k = fold(p);
+  if (!Object.hasOwn(reg.entries, k)) return null;
+  sameSpelling(reg.entries[k]!, p);
+  return reg.entries[k]!;
 }
 
 export function cleanupPlan(reg: Worktrees): { remove: readonly string[]; keep: readonly string[] } {
@@ -567,9 +586,11 @@ export interface Handoff {
 const SHA_RE = /^[0-9a-f]{40}$/;
 // git check-ref-format: printable ASCII only (no control character, C1 control, Unicode separator or space, as worktree
 // paths are, rule 4b), no ~ ^ : ? * [ or \\, and --branch refuses a leading "-".
+// The 200-character bound is the handoff's own text bound (rule 9), not a git rule: a handoff is evidence and every
+// field of it is bounded (Codex PR439-r1).
 const BRANCH_RE = /^[\x21-\x7e]{1,200}$/;
 const BRANCH_BAD = /[~^:?*[\\]/;
-export const HANDOFF_LIMITS = Object.freeze({ tests: 50, command: 500, summary: 4000, openItems: 20, openItem: 500 });
+export const HANDOFF_LIMITS = Object.freeze({ branch: 200, tests: 50, command: 500, summary: 4000, openItems: 20, openItem: 500 });
 
 function text(v: unknown, max: number, what: string, allowEmpty = false): string {
   if (typeof v !== "string" || (!allowEmpty && v.length === 0) || v.length > max) {

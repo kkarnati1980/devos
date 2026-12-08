@@ -244,6 +244,12 @@ test("AT4 two writers cannot share a worktree; readers can; only the holder rele
   assert.throws(() => markDirty(release(outer, "worktrees", "w1"), "worktrees/m1", true), code("bad_path"), "a released one still counts");
   assert.doesNotThrow(() => assignWriter(outer, "worktrees-2", "w2"), "a shared prefix that is not a parent is fine");
   assert.throws(() => assignWriter(reg, "worktrees/M1", "builder-2"), code("worktree_has_writer"), "a case-only spelling is the same worktree");
+  // Rule 4e: only the registered spelling is acted on; a case-only variant is refused, never merged (Codex PR439-r1).
+  assert.throws(() => assignWriter(freed, "worktrees/M1", "builder-2"), code("bad_path"), "a case variant cannot take the free writer slot");
+  assert.throws(() => addReader(reg, "Worktrees/m1", "r9"), code("bad_path"), "nor add a reader");
+  assert.throws(() => release(reg, "worktrees/M1", "builder-1"), code("bad_path"), "nor release the registered writer");
+  assert.throws(() => worktreeState(reg, "WORKTREES/M1"), code("bad_path"), "nor read it");
+  assert.equal(worktreeState(reg, "worktrees/m1").writer, "builder-1", "the registered spelling is unaffected");
   for (const hand of [{}, { "w/a": { writer: null, readers: [], dirty: false } }, null, { entries: {} }]) {
     assert.throws(() => assignWriter(hand, "w/b", "x"), code("bad_input"), "only a package-made registry is accepted");
     assert.throws(() => cleanupPlan(hand), code("bad_input"));
@@ -281,6 +287,13 @@ test("AT5 a dirty worktree survives cleanup; a clean released one is removed", (
   reg = assignWriter(reg, "worktrees/held", "b3");
   reg = addReader(reg, "worktrees/read", "r1");
   assert.deepEqual(cleanupPlan(reg), { remove: ["worktrees/clean"], keep: ["worktrees/dirty", "worktrees/held", "worktrees/read"] });
+  // Rule 4e: a status update never creates an entry, so cleanup lists only tracked checkouts (Codex PR439-r1).
+  assert.throws(() => markDirty(reg, "worktrees/never", false), code("bad_path"), "an unregistered path is refused");
+  assert.equal(worktreeState(reg, "worktrees/never"), null);
+  // A case variant cannot clear the dirty flag of the registered checkout (separate on a case-sensitive file system).
+  assert.throws(() => markDirty(reg, "worktrees/Dirty", false), code("bad_path"));
+  assert.deepEqual(cleanupPlan(reg).keep.includes("worktrees/dirty"), true, "the dirty checkout is still kept");
+  assert.equal(cleanupPlan(markDirty(reg, "worktrees/dirty", false)).remove.includes("worktrees/dirty"), true, "the registered spelling can clear it");
 });
 
 test("AT6 only the integration owner writes lockfiles and shared manifests", () => {
