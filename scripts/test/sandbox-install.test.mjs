@@ -32,6 +32,14 @@ case "$1" in
       *:/app) mkdir -p "$3" && cp -r "${PKG}/dist" "$3/dist" && cp "${PKG}/package.json" "$3/" ;;
     esac ;;
   image)
+    if [ "$4" = "{{json .Config}}" ]; then
+      case "$5" in
+        ghcr.io/devos/sandbox-agent@*) [ "$BAD_CONFIG" = agent ] && echo '{"Env":["PATH=/usr/bin","NODE_ENV=production"]}' || echo '{"Env":["PATH=/usr/local/bin:/usr/bin","NODE_VERSION=22.11.0","YARN_VERSION=1.22.22"],"Volumes":null}' ;;
+        ghcr.io/devos/sandbox-egress@*) [ "$BAD_CONFIG" = egress ] && echo '{"Env":["PATH=/usr/bin"],"Volumes":{"/data":{}}}' || echo '{"Env":["PATH=/usr/local/bin:/usr/bin","NODE_VERSION=22.11.0"],"Volumes":null}' ;;
+        *) exit 1 ;;
+      esac
+      exit 0
+    fi
     [ "$DIGESTS" = none ] && { echo "sha256:${"c".repeat(64)}"; exit 0; }
     case "$5" in
       ghcr.io/devos/sandbox-agent) echo "${AGENT}" ;;
@@ -59,6 +67,10 @@ test("c2-b-ii-a: a good install builds from the pinned bases, pins the local dig
   // The bases are passed by digest, never by tag.
   assert.ok(calls.some((c) => /^docker build .*sandboxd\.Dockerfile --build-arg NODE_IMAGE=node:22-bookworm-slim@sha256:[0-9a-f]{64} /.test(c)));
   assert.ok(calls.some((c) => /^docker build .*proxy\.Dockerfile --build-arg NODE_IMAGE=node:22-alpine@sha256:[0-9a-f]{64} /.test(c)));
+  assert.ok(calls.some((c) => /^docker build .*sandboxd\/role\.Dockerfile --build-arg NODE_IMAGE=node:22-bookworm-slim@sha256:[0-9a-f]{64} -t ghcr\.io\/devos\/sandbox-agent /.test(c)));
+  // Each pinned image's config is checked by its digest name, before the catalogue is written.
+  assert.ok(calls.includes(`docker image inspect --format {{json .Config}} ${AGENT}`));
+  assert.ok(calls.includes(`docker image inspect --format {{json .Config}} ${EGRESS}`));
   // Decision D before any build; the stop before the swap, the start last.
   const at = (re) => calls.findIndex((c) => re.test(c));
   assert.ok(at(/^docker rm -f devos-check-/) < at(/^docker build/));
@@ -108,3 +120,22 @@ test("c2-b-ii-a: a unit that does not start is reported, and the catalogue it wa
 function readdir(dir) {
   return existsSync(dir) ? spawnSync("ls", ["-A", dir], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean).filter((n) => !n.startsWith(".stage-")) : [];
 }
+
+test("c2-b-ii-a (pre-review 1, high): an image whose config every run would refuse is never installed", { timeout: 120_000 }, () => {
+  for (const which of ["agent", "egress"]) {
+    const { r, calls, root, unit } = setup({ BAD_CONFIG: which });
+    assert.equal(r.status, 1, which);
+    assert.equal(r.stderr, "sandboxd-install-failed image-config\n", which);
+    assert.ok(!existsSync(path.join(root, "catalogue.json")), which);
+    assert.ok(!existsSync(unit), which);
+    assert.ok(!calls.some((c) => c.startsWith("systemctl")), which);
+    assert.deepEqual(readdir(root), [], which);
+  }
+});
+
+test("c2-b-ii-a (pre-review 1, high): the interim role image declares no ENV or VOLUME and builds from a pinned base", () => {
+  const df = readFileSync(path.join(REPO, "scripts/server/sandboxd/role.Dockerfile"), "utf8");
+  const lines = df.split("\n").filter((l) => l.trim() && !l.startsWith("#"));
+  assert.ok(!lines.some((l) => /^\s*(ENV|VOLUME)\b/i.test(l)));
+  assert.ok(lines.some((l) => /node:22-bookworm-slim@sha256:\*/.test(l)));
+});

@@ -3,8 +3,10 @@
 # D1-passed SHA. Run as root by the server agent (decision E) with the service stopped, or by hand the same way.
 #   1. one install at a time (flock), the devos-sandbox group, the Docker `rm -f` checks (decision D);
 #   2. builds the launcher image from a base pinned by digest and extracts /node and /app into a staging directory (A);
-#   3. builds the proxy image and the interim role image and tags them with their catalogue names (C);
-#   4. pins each name to the digest Docker reports for the local image, checks the catalogue with the built package's own
+#   3. builds the proxy image and the interim role image (role.Dockerfile, pinned base) and tags them with their catalogue
+#      names (C);
+#   4. pins each name to the digest Docker reports for the local image, checks each image's config with the launcher's
+#      checkImageConfig, checks the catalogue with the built package's own
 #      readCatalogue, and installs it 0600 by rename (C);
 #   5. installs the unit, swaps the staged files into place, and starts the service.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker.
@@ -60,7 +62,7 @@ timeout 30 "$STAGE/node" --version >/dev/null 2>&1 || fail node-version
 
 # Decision C: the images, under their catalogue names (local tags, never pushed or pulled).
 d 1800 build -q -f "$REPO/packages/sandbox/proxy.Dockerfile" --build-arg "NODE_IMAGE=$NODE_ALPINE" -t ghcr.io/devos/sandbox-egress "$REPO" >/dev/null 2>&1 || fail build-proxy
-d 1800 build -q -t ghcr.io/devos/sandbox-agent "$REPO/scripts/phase0/agent-spike" >/dev/null 2>&1 || fail build-role
+d 1800 build -q -f "$REPO/scripts/server/sandboxd/role.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t ghcr.io/devos/sandbox-agent "$REPO" >/dev/null 2>&1 || fail build-role
 digest() {
   local out
   out="$(d 60 image inspect --format '{{index .RepoDigests 0}}' "$1" 2>/dev/null)" || fail no-local-digest
@@ -68,6 +70,17 @@ digest() {
 }
 AGENT="$(digest ghcr.io/devos/sandbox-agent)"
 EGRESS="$(digest ghcr.io/devos/sandbox-egress)"
+# Pre-review 1 (high): each pinned image's own config is checked with the launcher's `checkImageConfig` (the rule every run's
+# preflight applies), so an image every run would refuse is never installed. The config is read by its digest name and
+# never printed.
+config() { d 60 image inspect --format '{{json .Config}}' "$1" 2>/dev/null || fail image-config; }
+AGENT_CFG="$(config "$AGENT")"
+EGRESS_CFG="$(config "$EGRESS")"
+AGENT_CFG="$AGENT_CFG" EGRESS_CFG="$EGRESS_CFG" timeout 30 "$STAGE/node" --input-type=module -e '
+    const { checkImageConfig } = await import(process.argv[1]);
+    checkImageConfig(process.env.AGENT_CFG, "sandbox");
+    checkImageConfig(process.env.EGRESS_CFG, "proxy");
+  ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail image-config
 
 # The catalogue, checked by the package it will be read by, then installed by rename.
 AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.json" OUT="$STAGE/catalogue.json" \
