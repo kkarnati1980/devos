@@ -276,7 +276,7 @@ function findCycle(stuck: string[], deps: Map<string, string[]>): string[] {
 
 // ---------------------------------------------------------------- scheduler (rules 3, 7, 8)
 
-export type ModuleStatus = "pending" | "running" | "done" | "deadlocked" | "blocked";
+export type ModuleStatus = "pending" | "running" | "done" | "deadlocked" | "blocked" | "held";
 export const DEFAULT_LANES = 2;
 export const MAX_LANES = 3;
 
@@ -350,15 +350,14 @@ export type Action =
   | { type: "label_deadlocked"; moduleId: string }
   | { type: "card"; moduleId: string; title: string; body: string; data: { reason: string; attempts: number } }
   | { type: "email"; moduleId: string; subject: string }
-  | { type: "runner_resolution"; moduleId: string; attempts: number; reason: string };
+  | { type: "runner_resolution"; moduleId: string; attempts: number; reason: string }
+  | { type: "cancel_run"; moduleId: string };
 
 const MAX_REASON = 4000;
 
 export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOutcome): { schedule: Schedule; actions: readonly Action[] } {
   const schedule = ownSchedule(input);
-  if (typeof moduleId !== "string" || !Object.hasOwn(schedule.status, moduleId)) {
-    throw new BuildLoopError("unknown_module", `module ${describe(moduleId)} is not in this schedule`);
-  }
+  knownModule(schedule, moduleId);
   const lane = schedule.lanes.indexOf(moduleId);
   if (schedule.status[moduleId] !== "running" || lane === -1) {
     throw new BuildLoopError("bad_state", `module ${moduleId} is not running`, { status: schedule.status[moduleId] });
@@ -389,18 +388,7 @@ export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOut
   }
 
   status[moduleId] = "deadlocked";
-  // Rule 7: every module that depends on it, directly or not, is blocked (not failed).
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const id of schedule.plan.order) {
-      if (status[id] !== "pending") continue;
-      if (schedule.plan.deps[id]!.some((d) => status[d] === "deadlocked" || status[d] === "blocked")) {
-        status[id] = "blocked";
-        changed = true;
-      }
-    }
-  }
+  propagateBlocked(schedule.plan, status);
 
   const actions: Action[] =
     cause === "non_technical"
@@ -418,6 +406,58 @@ export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOut
         ]
       : [{ type: "runner_resolution", moduleId, attempts, reason }, { type: "next_ready" }];
   return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status, lanes }), actions });
+}
+
+/** Rule 7: every pending module that depends on a deadlocked or blocked one, directly or not, is blocked (not failed). */
+function propagateBlocked(plan: Plan, status: Record<string, ModuleStatus>): void {
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const id of plan.order) {
+      if (status[id] !== "pending") continue;
+      if (plan.deps[id]!.some((d) => status[d] === "deadlocked" || status[d] === "blocked")) {
+        status[id] = "blocked";
+        changed = true;
+      }
+    }
+  }
+}
+
+function knownModule(schedule: Schedule, moduleId: unknown): string {
+  if (typeof moduleId !== "string" || !Object.hasOwn(schedule.status, moduleId)) {
+    throw new BuildLoopError("unknown_module", `module ${describe(moduleId)} is not in this schedule`);
+  }
+  return moduleId;
+}
+
+// Rule 15 (M3.2-a3): a module whose contract is re-opened is held; only it and its dependents wait.
+export function hold(input: Schedule, rawModuleId: string): { schedule: Schedule; actions: readonly Action[] } {
+  const schedule = ownSchedule(input);
+  const moduleId = knownModule(schedule, rawModuleId);
+  const was = schedule.status[moduleId];
+  if (was === "held") return deepFreeze({ schedule, actions: [] });
+  if (was !== "pending" && was !== "running" && was !== "blocked") {
+    throw new BuildLoopError("bad_state", `module ${moduleId} cannot be held`, { status: was });
+  }
+  const status = { ...schedule.status, [moduleId]: "held" as ModuleStatus };
+  if (was !== "running") return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status }), actions: [] });
+  const lanes = [...schedule.lanes];
+  lanes[lanes.indexOf(moduleId)] = null;
+  return deepFreeze({
+    schedule: mint(SCHEDULES, { ...schedule, status, lanes }),
+    actions: [{ type: "cancel_run", moduleId }, { type: "next_ready" }],
+  });
+}
+
+export function unhold(input: Schedule, rawModuleId: string): { schedule: Schedule; actions: readonly Action[] } {
+  const schedule = ownSchedule(input);
+  const moduleId = knownModule(schedule, rawModuleId);
+  if (schedule.status[moduleId] !== "held") {
+    throw new BuildLoopError("bad_state", `module ${moduleId} is not held`, { status: schedule.status[moduleId] });
+  }
+  const status = { ...schedule.status, [moduleId]: "pending" as ModuleStatus };
+  propagateBlocked(schedule.plan, status); // a dependency may have deadlocked while it was held
+  return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status }), actions: [{ type: "next_ready" }] });
 }
 
 // ---------------------------------------------------------------- worktrees (rules 4–6)
