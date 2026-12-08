@@ -16,6 +16,8 @@ const PKG = path.join(REPO, "packages/sandbox");
 const AGENT = "ghcr.io/devos/sandbox-agent@sha256:" + "a".repeat(64);
 const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
 const REAL_MKDIR = spawnSync("sh", ["-c", "command -v mkdir"], { encoding: "utf8" }).stdout.trim();
+const REAL_MV = spawnSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).stdout.trim();
+const REAL_RM = spawnSync("sh", ["-c", "command -v rm"], { encoding: "utf8" }).stdout.trim();
 const REAL_REALPATH = spawnSync("sh", ["-c", "command -v realpath"], { encoding: "utf8" }).stdout.trim();
 const REAL_DIRNAME = spawnSync("sh", ["-c", "command -v dirname"], { encoding: "utf8" }).stdout.trim();
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
@@ -233,7 +235,11 @@ if [ -n "$KILL_AT_DIRNAME" ]; then
 fi
 exec ${REAL_DIRNAME} "$@"
 `);
-  for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname"]) chmodSync(path.join(bin, f), 0o755);
+  // FAIL_PUTBACK (pre-review 2 of 1b-i-w, medium 2): the put-back of `current` fails: the second rename onto `current`
+  // (the first is the switch), and the removal of `current` itself (a first install's put-back). Every other call is real.
+  writeFileSync(path.join(bin, "mv"), `#!/bin/sh\nif [ -n "$FAIL_PUTBACK" ]; then case "$*" in *"/current.tmp "*"/current") if [ -e "${dir}/mv-current-seen" ]; then exit 1; fi; : > "${dir}/mv-current-seen" ;; esac; fi\nexec ${REAL_MV} "$@"\n`);
+  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nif [ -n "$FAIL_PUTBACK" ]; then case "$*" in *"/root/.devos/sandbox/current") exit 1 ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
+  for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname", "mv", "rm"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
@@ -777,6 +783,23 @@ test("AT16w: a failed proof or a failure before the switch halts and never switc
     else assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${PREV}`, label);
     assert.deepEqual(readdir(path.join(s.root, "builds")), first ? [] : [PREV], label);
     assert.ok(s.calls.some((c) => /^docker rmi ghcr\.io\/devos\/sandbox-agent:i-\d{14}-[0-9a-f]{8} /.test(c) && !c.includes(PREV)), label);
+  }
+});
+
+test("AT16w (pre-review 2, medium 2): a put-back of `current` that cannot be proved fails `current-unproven`, halts and keeps the build directory and its tags", { timeout: 120_000 }, () => {
+  for (const first of [false, true]) {
+    const s = setup({ RECORD_DIR_AT_START: "1", FAIL_PUTBACK: "1" }, first ? () => {} : seedPrevious);
+    const label = first ? "first install" : "previous build";
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, "sandboxd-install-failed current-unproven\nsandboxd-install-halted\n", label);
+    // `current` still names this run's build, so its directory and its pinned tags are kept.
+    const builds = readdir(path.join(s.root, "builds"));
+    const mine = builds.filter((b) => b !== PREV);
+    assert.equal(mine.length, 1, `${label}: ${builds}`);
+    assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${mine[0]}`, label);
+    assert.ok(existsSync(path.join(s.root, "builds", mine[0], "node")), label);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes(`sandbox-agent:${mine[0]}`)), label);
+    if (!first) assert.deepEqual(builds.sort(), [PREV, mine[0]].sort(), label);
   }
 });
 

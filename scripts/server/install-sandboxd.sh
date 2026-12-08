@@ -118,6 +118,7 @@ halt() {
   fi
 }
 INSTALLED=0
+KEEP=0
 EXTRACT=""
 
 [ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
@@ -157,13 +158,14 @@ cleanup() {
   if [ -n "$BUILD" ]; then
     local tags=()
     [ "$BUILD_TAG" = 1 ] && tags+=("devos-sandboxd-build:$BUILD")
-    [ "$INSTALLED" = 1 ] || tags+=("ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD")
+    [ "$INSTALLED" = 1 ] || [ "$KEEP" = 1 ] || tags+=("ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD")
     [ "${#tags[@]}" = 0 ] || d 60 rmi "${tags[@]}" >/dev/null 2>&1 || true
   fi
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
   # Pre-review of 1b-i-w (low 3): a build directory a launcher may still run from (a halt that could not prove its stop)
   # is kept, as its tags are.
-  [ -z "$STAGE" ] || [ "$INSTALLED" = 1 ] || rm -rf "$STAGE" 2>/dev/null
+  # A put-back that was not proved (KEEP) keeps them too: `current` may still name this build.
+  [ -z "$STAGE" ] || [ "$INSTALLED" = 1 ] || [ "$KEEP" = 1 ] || rm -rf "$STAGE" 2>/dev/null
 }
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
 STAGE=""
@@ -415,18 +417,27 @@ if [ -L "$CUR" ]; then
   PREV_CUR="$(readlink "$CUR" 2>/dev/null && printf x)" || fail current
   PREV_CUR="${PREV_CUR%x}"; PREV_CUR="${PREV_CUR%$'\n'}"
 fi
+# Pre-review 2 of 1b-i-w (medium 2): the put-back is checked like the switch. It runs with every step's failure caught
+# (it is only ever called on the left of `||`, where errexit does not apply), then reads `current` back: the previous
+# target byte for byte (sentinel byte), or nothing at all on a first install. Only a proved put-back hands the build
+# directory to the EXIT trap; otherwise `current` may still name this build, so the build directory and its tags are
+# kept (KEEP, set with INSTALLED above) and the failure is `current-unproven` in place of the step's own reason, before the halt.
 unswitch() {
+  local got=""
   if [ -n "$PREV_CUR" ]; then
-    { rm -f "$CUR.tmp" && ln -s "$PREV_CUR" "$CUR.tmp" && mv -fT "$CUR.tmp" "$CUR"; } 2>/dev/null
+    { rm -f "$CUR.tmp" && ln -s "$PREV_CUR" "$CUR.tmp" && mv -fT "$CUR.tmp" "$CUR"; } 2>/dev/null || true
+    got="$(readlink "$CUR" 2>/dev/null && printf x)" || got=""
+    [ "$got" = "$PREV_CUR"$'\n'x ] || { KEEP=1; return 1; }
   else
-    rm -f "$CUR" 2>/dev/null
+    rm -f "$CUR" 2>/dev/null || true
+    { [ ! -e "$CUR" ] && [ ! -L "$CUR" ]; } || { KEEP=1; return 1; }
   fi
   STAGE="$ROOT/builds/$BUILD"
 }
-{ rm -f "$CUR.tmp" && ln -s "builds/$BUILD" "$CUR.tmp" && mv -fT "$CUR.tmp" "$CUR"; } 2>/dev/null || { unswitch; fail current; }
-cur="$(readlink "$CUR" 2>/dev/null && printf x)" && [ "$cur" = "builds/$BUILD"$'\n'x ] || { unswitch; fail current; }
+{ rm -f "$CUR.tmp" && ln -s "builds/$BUILD" "$CUR.tmp" && mv -fT "$CUR.tmp" "$CUR"; } 2>/dev/null || { unswitch || fail current-unproven; fail current; }
+cur="$(readlink "$CUR" 2>/dev/null && printf x)" && [ "$cur" = "builds/$BUILD"$'\n'x ] || { unswitch || fail current-unproven; fail current; }
 STAGE=""
-{ rm -f "$REC.tmp" && printf '%s\n' "$BUILD" > "$REC.tmp" && mv -fT "$REC.tmp" "$REC" && [ -f "$REC" ] && [ ! -L "$REC" ]; } 2>/dev/null || { unswitch; fail record; }
+{ rm -f "$REC.tmp" && printf '%s\n' "$BUILD" > "$REC.tmp" && mv -fT "$REC.tmp" "$REC" && [ -f "$REC" ] && [ ! -L "$REC" ]; } 2>/dev/null || { unswitch || fail current-unproven; fail record; }
 HALT=0
 # Design note (f), best effort: every other entry under `builds` goes (an older proved build, or one a killed run left
 # unproved), a link as a link, and so do the previous install's tags.
