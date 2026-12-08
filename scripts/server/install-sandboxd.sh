@@ -275,24 +275,24 @@ sc daemon-reload || fail daemon-reload
 INSTALLED=1
 sc enable --now devos-sandboxd || fail start
 # The start is judged by its socket: the launcher publishes it only after every start-up cleanup and the catalogue passed.
-# PR424-r1 (5): while it waits, a launcher that is no longer running, or that systemd restarted (a start that failed and
-# exited), fails the install at once. That `NRestarts` counts from this explicit start is an assumption, not verified here:
-# it is checked live at the first install (M3.1 build record); if it is wrong, an upgrade fails closed, never falsely ok.
 # Codex PR430-r1 (2), design note "A start is proved by the launcher's answer, between two snapshots": state read in
-# separate calls can mix moments (a launcher that exits after the `is-active` read is in its 5 s restart delay, with
-# `NRestarts` still 0, when the counter is read), and a socket file proves no listener. So `live` reads the unit's state
-# in one `show` call and passes only `active`/`running` with a main PID and no restart; the launcher must then answer a
-# request on its socket (an empty request, which it refuses with a JSON answer and nothing else: launcher.ts `server()`);
-# and a second snapshot must show the same main PID, still running, still not restarted. A launcher that exited, or was
-# replaced, at any moment before the second snapshot fails the install (`start-exited`, `start-unanswered`).
+# separate calls can mix moments, and a socket file proves no listener. So `live` reads the unit's state in one `show`
+# call and passes only `active`/`running` with a main PID and an invocation ID; the first snapshot, taken right after the
+# start, names the launcher this install started; every later snapshot must name the same one (the same main PID, which
+# the unit's `flock --no-fork` makes node itself, Codex PR430-r2 (1), and the same invocation ID, which systemd changes on
+# every start, an automatic restart included); while it waits, any other answer (an exit, a restart delay, a restart)
+# fails the install at once; and the launcher must answer a request on its socket (an empty request, which it refuses
+# with a JSON answer: launcher.ts `server()`) between two such snapshots (`start-exited`, `start-unanswered`).
+# Codex PR430-r2 (2): the restart counter is not read at all. systemd 255 keeps `NRestarts` across a stop made during a
+# restart delay and across a reload, so a count says nothing about this start; the invocation ID does.
 live() {
-  local out k v a="" s="" pid="" n=""
-  out="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p ActiveState -p SubState -p MainPID -p NRestarts devos-sandboxd 2>/dev/null)" || return 1
+  local out k v a="" s="" pid="" inv=""
+  out="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p ActiveState -p SubState -p MainPID -p InvocationID devos-sandboxd 2>/dev/null)" || return 1
   while IFS='=' read -r k v; do
-    case "$k" in ActiveState) a="$v" ;; SubState) s="$v" ;; MainPID) pid="$v" ;; NRestarts) n="$v" ;; esac
+    case "$k" in ActiveState) a="$v" ;; SubState) s="$v" ;; MainPID) pid="$v" ;; InvocationID) inv="$v" ;; esac
   done <<<"$out"
-  [ "$a" = active ] && [ "$s" = running ] && [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$n" = 0 ] || return 1
-  printf '%s' "$pid"
+  [ "$a" = active ] && [ "$s" = running ] && [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] && [[ "$inv" =~ ^[0-9a-f]{32}$ ]] || return 1
+  printf '%s %s' "$pid" "$inv"
 }
 # The launcher's answer to an empty request: one JSON object with a boolean `ok`, read within 30 s. Nothing is printed.
 answers() {
@@ -312,15 +312,15 @@ answers() {
 }
 # Pre-review of the PR424-r1 fix (low 4): the ceiling is wall seconds (`SECONDS`), however long each state read takes.
 until_s=$((SECONDS + SOCKET_WAIT))
+FIRST="$(live)" || fail start-exited
 until [ -S "$SOCKET" ]; do
-  live >/dev/null || fail start-exited
+  [ "$(live)" = "$FIRST" ] || fail start-exited
   [ "$SECONDS" -lt "$until_s" ] || fail no-socket
   sleep 1 || fail no-socket
 done
-PID1="$(live)" || fail start-exited
+[ "$(live)" = "$FIRST" ] || fail start-exited
 answers || fail start-unanswered
-PID2="$(live)" || fail start-exited
-[ "$PID1" = "$PID2" ] || fail start-exited
+[ "$(live)" = "$FIRST" ] || fail start-exited
 # Codex PR424-r1 (6): the build record is part of the install: written (temp file, then rename) while a failure still
 # halts, so no install reports success without it.
 # Pre-review of the PR428-r1 fix (low 1): no signal lands between the record naming this build and `HALT=0`, so a halt

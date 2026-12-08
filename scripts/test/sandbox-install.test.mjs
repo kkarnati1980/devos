@@ -113,15 +113,20 @@ if [ "$1" = show ]; then
     exit 0
   fi
   # The one-call snapshot (Codex PR430-r1 (2)), in systemd's order, not the order asked. AFTER_ANSWER changes it once the
-  # launcher has answered: \`restart-delay\` (it exited; systemd waits RestartSec, NRestarts still 0), \`replaced\` (another
-  # main PID), \`restarted\` (NRestarts 1). SNAPSHOT_RC makes the call fail.
+  # launcher has answered: \`restart-delay\` (it exited; systemd waits RestartSec), \`replaced\` (another main PID),
+  # \`restarted\` (a new invocation). RESTART_AFTER_FIRST gives every snapshot after the first a new invocation (a restart
+  # while the installer waits). NRESTARTS is a counter carried over from before (Codex PR430-r2 (2)), which proves nothing.
+  # SNAPSHOT_RC makes the call fail.
   [ -n "$SNAPSHOT_RC" ] && exit "$SNAPSHOT_RC"
   if [ -e "${dir}/active" ]; then a=active; ss=running; pid=4242; else a=inactive; ss=dead; pid=0; fi
   n="\${NRESTARTS:-0}"
+  inv=${"a".repeat(32)}
+  [ -n "$RESTART_AFTER_FIRST" ] && [ -e "${dir}/snapped" ] && inv=${"b".repeat(32)}
+  touch "${dir}/snapped"
   if [ -e "${dir}/answered" ]; then
-    case "$AFTER_ANSWER" in restart-delay) a=activating; ss=auto-restart; pid=0 ;; replaced) pid=4343 ;; restarted) n=1 ;; esac
+    case "$AFTER_ANSWER" in restart-delay) a=activating; ss=auto-restart; pid=0 ;; replaced) pid=4343 ;; restarted) inv=${"c".repeat(32)} ;; esac
   fi
-  printf 'MainPID=%s\nNRestarts=%s\nActiveState=%s\nSubState=%s\n' "$pid" "$n" "$a" "$ss"
+  printf 'MainPID=%s\nNRestarts=%s\nActiveState=%s\nSubState=%s\nInvocationID=%s\n' "$pid" "$n" "$a" "$ss" "$inv"
   exit 0
 fi
 # systemctl stop of a unit that is not loaded fails (exit 5), as on a fresh host; a unit whose file is gone but that still
@@ -385,7 +390,7 @@ test("c2-b-ii-a-1 (Codex PR424-r3 (3)): the unit's one-instance lock is in root'
   const unitText = readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8");
   const exec = unitText.split("\n").filter((l) => l.startsWith("ExecStart="));
   assert.equal(exec.length, 1);
-  assert.match(exec[0], /^ExecStart=\/usr\/bin\/flock --nonblock --conflict-exit-code 75 \/root\/\.devos\/sandboxd\.lock /);
+  assert.match(exec[0], /^ExecStart=\/usr\/bin\/flock --nonblock --no-fork --conflict-exit-code 75 \/root\/\.devos\/sandboxd\.lock /);
   // Pre-review of c2-b-ii-a-1 (medium): systemd removes the RuntimeDirectory on every stop, so a lock there excludes nothing.
   assert.ok(!exec[0].includes("/run/"));
   assert.ok(!unitText.split("\n").filter((l) => !l.startsWith("#")).some((l) => l.includes("/run/lock")));
@@ -414,7 +419,7 @@ test("c2-b-ii-a-1b (Codex PR426-r3): a failure after the start halts: stopped, d
     [{ SYSTEMCTL_FAIL: "enable" }, "start", () => {}],
     [{ SYSTEMCTL_FAIL: "daemon-reload" }, "daemon-reload", () => {}],
     [{ START_EXITS: "1" }, "start-exited", () => {}],
-    [{ NRESTARTS: "1" }, "start-exited", () => {}],
+    [{ RESTART_AFTER_FIRST: "1" }, "start-exited", () => {}],
     [{}, "record", blockRecord],
   ];
   for (const previous of [false, true]) {
@@ -657,14 +662,17 @@ test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for th
 });
 
 test("c2-b-ii-a-1b-i (Codex PR430-r1 (2)): a start is proved by the launcher's answer between two one-call snapshots", { timeout: 120_000 }, () => {
-  const snap = "systemctl show -p ActiveState -p SubState -p MainPID -p NRestarts devos-sandboxd";
+  const snap = "systemctl show -p ActiveState -p SubState -p MainPID -p InvocationID devos-sandboxd";
   // A good install: the launcher answered, and the last two state reads are one-call snapshots around that answer.
   const ok = setup({}, seedPrevious);
   assert.equal(ok.r.status, 0, ok.r.stderr);
   assert.ok(existsSync(path.join(ok.root, "../../../../answered")));
   const sc = sysCalls(ok.calls);
-  assert.deepEqual(sc.slice(-2), [snap, snap]);
-  assert.ok(!sc.some((c) => /^systemctl show -p NRestarts /.test(c)));
+  assert.deepEqual(sc.slice(-3), [snap, snap, snap]);
+  assert.ok(!sc.some((c) => /NRestarts/.test(c)));
+  // A restart counter carried over from before this start (Codex PR430-r2 (2)) never fails a healthy launcher.
+  const carried = setup({ NRESTARTS: "3" }, seedPrevious);
+  assert.equal(carried.r.status, 0, carried.r.stderr);
   assert.equal(readFileSync(path.join(ok.root, "installed-build"), "utf8").trim().startsWith("i-"), true);
   // A socket with no listener, an answer that is not the launcher's, a launcher that exited (restart delay), was replaced
   // or restarted after it answered, or a snapshot that failed: never recorded, always halted.
@@ -677,6 +685,7 @@ test("c2-b-ii-a-1b-i (Codex PR430-r1 (2)): a start is proved by the launcher's a
     [{ AFTER_ANSWER: "replaced" }, "start-exited"],
     [{ AFTER_ANSWER: "restarted" }, "start-exited"],
     [{ SNAPSHOT_RC: "1" }, "start-exited"],
+    [{ RESTART_AFTER_FIRST: "1" }, "start-exited"],
   ]) {
     const tag = JSON.stringify(env);
     const { r, calls, root } = setup(env, seedPrevious);

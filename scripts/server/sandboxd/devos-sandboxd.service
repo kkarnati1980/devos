@@ -14,7 +14,9 @@ Type=simple
 # root can write there), never in the world-writable /run/lock where any account could take it, and never in the
 # RuntimeDirectory, which systemd removes on every stop, so a lock there could not exclude a launcher left behind.
 ExecStartPre=/usr/bin/chgrp devos-sandbox /run/devos-sandbox
-ExecStart=/usr/bin/flock --nonblock --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/node /root/.devos/sandbox/app/dist/sandboxd-main.js
+# Codex PR430-r2 (1): `--no-fork` makes flock exec the launcher in its own process, so systemd's MainPID is node itself
+# (with the lock fd inherited), never a flock parent that outlives it; the installer's start proof follows that PID.
+ExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/node /root/.devos/sandbox/app/dist/sandboxd-main.js
 Restart=always
 RestartSec=5
 # A start that is still cleaning is never killed by systemd (c2-b-i, PR391-r4). A start blocked on a stalled log sink is
