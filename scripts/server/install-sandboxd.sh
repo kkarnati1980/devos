@@ -25,7 +25,8 @@ SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ROOT="$P/root/.devos/sandbox"
 UNIT="$P/etc/systemd/system/devos-sandboxd.service"
-LOCK="$P/run/lock/devos-sandboxd-install.lock"
+# Pre-review 1 (low): the lock lives in root's own directory, never in the world-writable /run/lock.
+LOCK="$P/root/.devos/sandboxd-install.lock"
 EXTRACT="devos-sandboxd-extract"
 
 fail() { echo "sandboxd-install-failed $1" >&2; exit 1; }

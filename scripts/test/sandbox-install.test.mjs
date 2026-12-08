@@ -87,6 +87,9 @@ test("c2-b-ii-a: a good install builds from the pinned bases, pins the local dig
   assert.ok(existsSync(path.join(root, "app/dist/sandboxd-main.js")));
   assert.equal(readFileSync(unit, "utf8"), readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8"));
   assert.deepEqual(readdir(root), ["app", "catalogue.json", "node"]);
+  // Pre-review 1 (low): the install lock is in root's own directory, not /run/lock.
+  assert.ok(existsSync(path.join(root, "../sandboxd-install.lock")));
+  assert.ok(!existsSync(path.join(root, "../../../run/lock")));
 });
 
 test("c2-b-ii-a: a Docker that reports no local digest fails with a fixed line and installs nothing", { timeout: 60_000 }, () => {
