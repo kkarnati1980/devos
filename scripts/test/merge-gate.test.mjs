@@ -123,19 +123,32 @@ test("AT2 no Codex PASS (missing, CHANGES_REQUESTED, pending, or a PASS labelled
   }
 });
 
-test("AT3 red or unfinished CI on the head SHA: refused, no merge", async () => {
+test("AT3 red or unfinished CI on the head SHA: refused for that result, no merge", async () => {
+  // Codex PR412-r2: every fixture carries the green required checks (floor-guard, the in-suite ci-gate), and each
+  // assertion names the CI result under test, so AT3 fails if Release stops judging ordinary CI.
+  const required = fakeGitHub().state.checkRuns.filter((c) => c.name === "floor-guard" || c.name === "ci-gate");
+  const ok = { name: "build", status: "completed", conclusion: "success" };
+  assert.equal((await run(fakeGitHub({ checkRuns: [ok, ...required] }))).code, 0, "control: the required checks plus a green build merge");
   const cases = [
-    [{ name: "build", status: "completed", conclusion: "failure" }],
-    [{ name: "build", status: "completed", conclusion: "success" }, { name: "db", status: "in_progress", conclusion: null }],
-    [{ name: "build", status: "completed", conclusion: "cancelled" }],
-    [{ name: "build", status: "completed", conclusion: "timed_out" }],
-    [],
-    [{ name: "e2e", status: "completed", conclusion: "skipped" }],
+    [[{ name: "build", status: "completed", conclusion: "failure" }], /^check "build" concluded failure$/],
+    [[ok, { name: "db", status: "in_progress", conclusion: null }], /^check "db" is in_progress$/],
+    [[ok, { name: "db", status: "queued", conclusion: null }], /^check "db" is queued$/],
+    [[{ name: "build", status: "completed", conclusion: "cancelled" }], /^check "build" concluded cancelled$/],
+    [[{ name: "build", status: "completed", conclusion: "timed_out" }], /^check "build" concluded timed_out$/],
+    [[{ name: "build", status: "completed", conclusion: "action_required" }], /^check "build" concluded action_required$/],
   ];
-  for (const checkRuns of cases) {
+  for (const [extra, why] of cases) {
+    const f = fakeGitHub({ checkRuns: [...extra, ...required] });
+    const r = await run(f);
+    assert.equal(r.code, 1, JSON.stringify(extra));
+    assert.ok(r.reasons.some((x) => why.test(x)), `${why}: ${r.reasons.join("; ")}`);
+    assert.equal(merges(f).length, 0);
+  }
+  for (const [checkRuns, why] of [[[], /^no CI check runs on the head SHA$/], [[{ name: "e2e", status: "completed", conclusion: "skipped" }], /^no CI check run succeeded$/]]) {
     const f = fakeGitHub({ checkRuns });
     const r = await run(f);
     assert.equal(r.code, 1, JSON.stringify(checkRuns));
+    assert.ok(r.reasons.some((x) => why.test(x)), `${why}: ${r.reasons.join("; ")}`);
     assert.equal(merges(f).length, 0);
   }
 });
@@ -251,8 +264,10 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app (Codex PR409-r
   // A ci-gate.yml run without a suite id proves nothing either, even when the check also has none.
   f = fakeGitHub({ checkRuns: green(impostorCheck(undefined)), workflowRuns: ownRun.map((w) => (w.id === 14 ? { ...w, check_suite_id: undefined } : w)) });
   assert.equal((await run(f)).code, 1, "a missing suite id on both sides never matches");
-  // The aggregator's own check in its suite counts, even beside a same-named check from another suite.
-  f = fakeGitHub({ checkRuns: [...green(impostorCheck(777)), impostorCheck(503)] });
+  // The aggregator's own check in its suite counts, even beside a same-named check from another workflow's suite.
+  const impostorRun = { id: 22, workflow_id: 9, name: "impostor", path: ".github/workflows/impostor.yml", check_suite_id: 777, run_number: 1, status: "completed", conclusion: "success" };
+  const withImpostor = [...ownRun, impostorRun];
+  f = fakeGitHub({ checkRuns: [...green(impostorCheck(777)), impostorCheck(503)], workflowRuns: withImpostor });
   assert.equal((await run(f)).code, 0, "the ci-gate check run inside ci-gate.yml's suite proves the aggregator");
   // The check inside the suite must also come from the pinned app: an app-999 check in suite 503 beside a pinned check
   // from another suite proves nothing.
@@ -269,14 +284,14 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app (Codex PR409-r
   // of the aggregator's own, hides nothing: the aggregator's checks are read with `filter=all`.
   const genuine = { id: 100, ...impostorCheck(503) };
   const newerImpostor = { id: 200, ...impostorCheck(777) };
-  f = fakeGitHub({ latestHides: true, checkRuns: [...green(newerImpostor), genuine] });
+  f = fakeGitHub({ latestHides: true, checkRuns: [...green(newerImpostor), genuine], workflowRuns: withImpostor });
   r = await run(f);
   assert.equal(r.code, 0, `the in-suite ci-gate counts though filter=latest hides it: ${r.reasons.join("; ")}`);
   assert.ok(f.calls.some((c) => c.path.includes("check-runs?check_name=ci-gate&filter=all")), "the aggregator's check runs are read with filter=all");
   // Codex PR412-r1 (2): a skipped or neutral same-named check from another suite, listed first, does not decide the
   // required check: the in-suite one does, so the head passes.
   for (const conclusion of ["skipped", "neutral"]) {
-    f = fakeGitHub({ checkRuns: [...green({ ...impostorCheck(777), conclusion }), impostorCheck(503)] });
+    f = fakeGitHub({ checkRuns: [...green({ ...impostorCheck(777), conclusion }), impostorCheck(503)], workflowRuns: withImpostor });
     r = await run(f);
     assert.equal(r.code, 0, `a ${conclusion} impostor listed first does not refuse: ${r.reasons.join("; ")}`);
   }
@@ -322,6 +337,60 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app (Codex PR409-r
   // A red ci-gate check in the aggregator's own suite refuses, even beside a green impostor.
   f = fakeGitHub({ checkRuns: [...green(impostorCheck(777)), { ...impostorCheck(503), conclusion: "failure" }] });
   assert.equal((await run(f)).code, 1, "a red ci-gate check in ci-gate.yml's suite refuses");
+  // Codex PR412-r2 (high), design note "A check run's workflow run is read from GitHub's record of that run, never
+  // inferred from the index". The index lists ci-gate.yml run 14 (run_number 1, green); a pinned ci-gate check in a newer
+  // suite 504 is not indexed yet. Its run is read directly, and the LATEST run decides.
+  const UNRESOLVED = /check suite\(s\) 504 cannot be traced to their workflow run/;
+  const newCheck = (conclusion = "success") => ({ ...impostorCheck(504), id: 400, conclusion, details_url: `https://github.com/${REPO}/actions/runs/15/job/1` });
+  const run15 = (over = {}) => ({ id: 15, path: ".github/workflows/ci-gate.yml", head_sha: HEAD, check_suite_id: 504, run_number: 2, status: "completed", conclusion: "success", ...over });
+  for (const [over, why] of [[{ status: "in_progress", conclusion: null }, "still running"], [{ conclusion: "failure" }, "failed"], [{ conclusion: "cancelled" }, "cancelled"]]) {
+    f = fakeGitHub({ checkRuns: [...green(impostorCheck(503)), newCheck()], directRuns: { 15: run15(over) } });
+    r = await run(f);
+    assert.equal(r.code, 1, `an indexed older green run never stands in for a newer unindexed run that ${why}`);
+    assert.ok(r.reasons.some((x) => x.includes("aggregator workflow .github/workflows/ci-gate.yml has no successful latest run")), r.reasons.join("; "));
+    assert.ok(f.calls.some((c) => c.path === `/repos/${REPO}/actions/runs/15`), "the newer suite's run was read directly although the index lists a ci-gate.yml run");
+    assert.equal(merges(f).length, 0);
+  }
+  f = fakeGitHub({ checkRuns: [...green(impostorCheck(503)), newCheck()], directRuns: { 15: run15() } });
+  r = await run(f);
+  assert.equal(r.code, 0, `the newer run, green with its green in-suite check, decides: ${r.reasons.join("; ")}`);
+  f = fakeGitHub({ checkRuns: [...green(impostorCheck(503)), newCheck("failure")], directRuns: { 15: run15() } });
+  r = await run(f);
+  assert.equal(r.code, 1, "the newer run's own ci-gate check decides, not the older suite's green one");
+  assert.ok(r.reasons.some((x) => x.includes('required check "ci-gate" is failure')), r.reasons.join("; "));
+  // A newer suite that cannot be resolved (a 404, a record for another suite or SHA, no link, no suite id) refuses,
+  // even with an older green run indexed or read: it may be a newer run of ci-gate.yml.
+  for (const [checkOver, direct, why] of [
+    [{}, {}, "a 404"],
+    [{}, { 15: run15({ check_suite_id: 999 }) }, "a record naming another suite"],
+    [{}, { 15: run15({ head_sha: MAIN }) }, "a record for another SHA"],
+    [{ details_url: undefined }, { 15: run15() }, "no link"],
+    [{ details_url: `https://github.com/other/repo/actions/runs/15/job/1` }, { 15: run15() }, "a link outside this repo"],
+  ]) {
+    f = fakeGitHub({ checkRuns: [...green(impostorCheck(503)), { ...newCheck(), ...checkOver }], directRuns: direct });
+    r = await run(f);
+    assert.equal(r.code, 1, `an unresolved newer suite (${why}) refuses`);
+    assert.ok(r.reasons.some((x) => UNRESOLVED.test(x)), `${why}: ${r.reasons.join("; ")}`);
+    assert.equal(merges(f).length, 0);
+  }
+  // No index entry at all: the newer suite 404s and the older suite resolves green; the older run never stands in.
+  f = fakeGitHub({ workflowRuns: noIndex, checkRuns: [...green(linked), newCheck()], directRuns: { 14: run14 } });
+  r = await run(f);
+  assert.equal(r.code, 1, "an older directly read green run never stands in for an unresolved newer suite");
+  assert.ok(r.reasons.some((x) => UNRESOLVED.test(x)), r.reasons.join("; "));
+  // A pinned ci-gate check from an unindexed suite with no suite id is unresolved too.
+  f = fakeGitHub({ checkRuns: [...green(impostorCheck(503)), impostorCheck(undefined)] });
+  r = await run(f);
+  assert.equal(r.code, 1, "a pinned ci-gate check with no suite id refuses");
+  assert.ok(r.reasons.some((x) => x.includes("check suite(s) (no suite id) cannot be traced")), r.reasons.join("; "));
+  // At most 5 direct reads per evaluation; a sixth unindexed suite stays unresolved, so the head is refused, never guessed.
+  const many = Array.from({ length: 6 }, (_, i) => ({ ...impostorCheck(600 + i), id: 500 + i, details_url: `https://github.com/${REPO}/actions/runs/${60 + i}/job/1` }));
+  const manyRuns = Object.fromEntries(many.map((c, i) => [60 + i, { id: 60 + i, path: ".github/workflows/impostor.yml", head_sha: HEAD, check_suite_id: 600 + i, status: "completed", conclusion: "success" }]));
+  f = fakeGitHub({ checkRuns: [...green(impostorCheck(503)), ...many], directRuns: manyRuns });
+  r = await run(f);
+  assert.equal(r.code, 1, "beyond the read limit a suite is unresolved");
+  assert.equal(f.calls.filter((c) => /\/actions\/runs\/\d+$/.test(c.path)).length, 5, "exactly 5 direct reads");
+  assert.ok(r.reasons.some((x) => x.includes("cannot be traced")), r.reasons.join("; "));
 });
 
 test("AT6 a required check run (e.g. the CI aggregator or floor guard once listed) must report success", async () => {

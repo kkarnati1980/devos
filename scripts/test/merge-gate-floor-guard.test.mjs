@@ -55,6 +55,9 @@ function fake(over = {}) {
     if (p.startsWith(`/repos/${REPO}/commits/${HEAD}/statuses`)) { const pg = Number(new URL(p, "https://x").searchParams.get("page") ?? 1); return reply(200, state.statuses.slice((pg - 1) * 100, pg * 100)); }
     if (p.startsWith(`/repos/${REPO}/commits/${HEAD}/status`)) return reply(200, { total_count: state.statuses.length, statuses: state.statuses.map(({ creator, ...rest }) => rest) });
     if (p.startsWith(`/repos/${REPO}/actions/runs?head_sha=${HEAD}`)) return reply(200, { total_count: state.workflowRuns.length, workflow_runs: state.workflowRuns });
+    // GI-3b (Codex PR412-r2): GitHub's own record of one run, read when the head_sha index lags.
+    const direct = /^\/repos\/kkarnati1980\/devos\/actions\/runs\/(\d+)$/.exec(p);
+    if (direct && init.method === "GET") return state.directRuns?.[direct[1]] ? reply(200, state.directRuns[direct[1]]) : reply(404, { message: "Not Found" });
     if (p === `/repos/${REPO}/git/ref/heads/main`) return reply(200, { object: { sha: MAIN } });
     if (p === `/repos/${REPO}/compare/${MAIN}...${HEAD}`) return reply(200, { status: "ahead" });
     if (p === `/repos/${REPO}/pulls/7/merge` && init.method === "PUT") return reply(200, { merged: true, sha: "c".repeat(40) });
@@ -354,6 +357,33 @@ test("B11b GI-3b (Codex PR409-r3) a red check run is set aside only through its 
   assert.equal(r.code, 1, "a red ci-gate check outside ci-gate.yml's suite is not set aside");
   assert.ok(r.reasons.some((x) => x.includes('check "ci-gate" concluded failure')), r.reasons.join("; "));
   assert.equal(merges(f), 0);
+  // Codex PR412-r2 (medium): the index does not list floor-guard.yml's run yet. The red floor-guard check's run is read
+  // directly from its details_url; when GitHub's record is floor-guard.yml's run for this SHA in that suite, valid Keeps
+  // set it aside (an index lag no longer blocks them). Unresolved, or resolved to another file, it is never set aside.
+  const lagged = (direct, link = `https://github.com/${REPO}/actions/runs/2/job/1`) => {
+    const g = redGuard({ comments: [passComment(keeps(HITS))], directRuns: direct });
+    g.state.workflowRuns = g.state.workflowRuns.filter((w) => w.path !== ".github/workflows/floor-guard.yml");
+    g.state.checkRuns = g.state.checkRuns.map((c) => (c.name === "floor-guard" ? { ...c, details_url: link } : c));
+    return g;
+  };
+  const run2 = { id: 2, path: ".github/workflows/floor-guard.yml", head_sha: HEAD, check_suite_id: 502, status: "completed", conclusion: "failure" };
+  f = lagged({ 2: run2 });
+  r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
+  assert.equal(r.code, 0, `a lagging index is bridged for the set-aside: ${r.reasons.join("; ")}`);
+  assert.ok(f.calls.some((c) => c.path === `/repos/${REPO}/actions/runs/2`), "the floor-guard run was read directly");
+  for (const [direct, link, why] of [
+    [{}, undefined, "a 404"],
+    [{ 2: { ...run2, path: ".github/workflows/sneaky.yml" } }, undefined, "a run of another file"],
+    [{ 2: { ...run2, check_suite_id: 909 } }, undefined, "a record naming another suite"],
+    [{ 2: { ...run2, head_sha: MAIN } }, undefined, "a run for another SHA"],
+    [{ 2: run2 }, `https://github.com/other/repo/actions/runs/2/job/1`, "a link outside this repo"],
+  ]) {
+    f = lagged(direct, link);
+    r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
+    assert.equal(r.code, 1, `${why}: the red floor-guard check is not set aside`);
+    assert.ok(r.reasons.some((x) => x.includes('check "floor-guard" concluded failure')), `${why}: ${r.reasons.join("; ")}`);
+    assert.equal(merges(f), 0);
+  }
 });
 
 test("B12 (DEVOS-181) a ci-step hit with a plain stored body is cleared by a Keep, as in the gate; without a Keep, or with an unknown body, it refuses", async () => {

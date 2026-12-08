@@ -108,25 +108,31 @@ export async function allStatuses(gh, repo, sha) {
   throw new CannotRun("more than 2,000 statuses; refusing to judge a partial list");
 }
 
-// The latest GitHub Actions run of every workflow on the head SHA (as the review watcher judges CI). Jobs not created
-// yet (needs:) are invisible as check runs, but their workflow run is still queued or in progress. Older runs of the
-// same workflow (e.g. cancelled by concurrency after a reopen) are superseded and ignored.
-async function latestWorkflowRuns(gh, repo, sha) {
+// Every GitHub Actions run listed for the head SHA (the `head_sha` run index). It can lag for many minutes (CI-T-b,
+// DEVOS-197), so it is never taken as proof that a run is absent (GI-3b design note, Codex PR412-r2).
+async function workflowRunIndex(gh, repo, sha) {
   const all = [];
   for (let page = 1; page <= 20; page++) {
     const j = await gh.get(`/repos/${repo}/actions/runs?head_sha=${sha}&per_page=100&page=${page}`);
     all.push(...(j.workflow_runs ?? []));
-    if (all.length >= (j.total_count ?? 0) || (j.workflow_runs ?? []).length === 0) {
-      const latest = new Map();
-      for (const r of all) {
-        const prev = latest.get(r.workflow_id);
-        const newer = !prev || r.run_number > prev.run_number || (r.run_number === prev.run_number && (r.run_attempt ?? 1) > (prev.run_attempt ?? 1));
-        if (newer) latest.set(r.workflow_id, r);
-      }
-      return [...latest.values()];
-    }
+    if (all.length >= (j.total_count ?? 0) || (j.workflow_runs ?? []).length === 0) return all;
   }
   throw new CannotRun("more than 2,000 workflow runs; refusing to judge a partial list");
+}
+
+// True when run a is newer than run b (a higher run number, or a later attempt of the same run).
+const newerRun = (a, b) => a.run_number > b.run_number || (a.run_number === b.run_number && (a.run_attempt ?? 1) > (b.run_attempt ?? 1));
+
+// The latest run of every workflow in the index (as the review watcher judges CI). Jobs not created yet (needs:) are
+// invisible as check runs, but their workflow run is still queued or in progress. Older runs of the same workflow
+// (e.g. cancelled by concurrency after a reopen) are superseded and ignored.
+function latestPerWorkflow(all) {
+  const latest = new Map();
+  for (const r of all) {
+    const prev = latest.get(r.workflow_id);
+    if (!prev || newerRun(r, prev)) latest.set(r.workflow_id, r);
+  }
+  return [...latest.values()];
 }
 
 async function mainHead(gh, repo, config) {
@@ -324,50 +330,66 @@ export function rulesetPins(config) {
 // a missing id on either side never matches.
 // A workflow run's `path` may carry an `@ref` suffix; it is compared without it (as CI-T-b).
 const filePath = (p) => (typeof p === "string" ? p.split("@")[0] : p);
-export function latestRunOf(workflows, path) {
-  return workflows.find((w) => filePath(w.path) === path);
-}
 export function belongsTo(checkSuiteId, run) {
-  return run !== undefined && Number.isInteger(checkSuiteId) && Number.isInteger(run.check_suite_id) && checkSuiteId === run.check_suite_id;
+  return run != null && Number.isInteger(checkSuiteId) && Number.isInteger(run.check_suite_id) && checkSuiteId === run.check_suite_id;
 }
 
 const newestFirst = (a, b) => (Number.isInteger(b.id) ? b.id : -1) - (Number.isInteger(a.id) ? a.id : -1);
 
-// GI-3b (Codex PR412-r1): the `head_sha` run index can lag for many minutes (CI-T-b, DEVOS-197). When it does not list
-// the aggregator's run, the run of the newest pinned check run that resolves is read directly from the id in its
-// `details_url` (one read per check suite, at most 5 suites), and counts only when
-// GitHub's own record of it is a run of the aggregator's file, for this SHA, whose `check_suite_id` is that check run's
-// suite. A 404 leaves it unresolved (refused, never guessed); any other failed read cannot run (exit 2).
-async function directRunOf(gh, repo, sha, checks, path) {
+// GI-3b design note "A check run's workflow run is read from GitHub's record of that run, never inferred from the
+// index" (Codex PR412-r2). The run a check run belongs to is the index entry whose `check_suite_id` is the check's
+// suite; when the index has none (it lags), it is GitHub's own record of the run, read once per suite from the id in
+// the check's `details_url` (this repo only, at most MAX_DIRECT_READS reads per evaluation). The record counts only when
+// its `check_suite_id` is that suite, its `head_sha` is this SHA and it names a workflow file. Anything else (no integer
+// suite id, no usable link, a 404, a record for another suite or SHA, the read limit reached) leaves the suite
+// UNRESOLVED: null, which callers refuse on and never set aside. Any other failed read cannot run (exit 2).
+export const MAX_DIRECT_READS = 5;
+export function suiteResolver(gh, repo, sha, index) {
   const prefix = `https://github.com/${repo}/actions/runs/`;
-  const tried = new Set();
-  for (const c of checks) {
-    if (tried.size >= 5) break;
-    if (!Number.isInteger(c.check_suite?.id) || tried.has(c.check_suite.id)) continue;
-    const m = typeof c.details_url === "string" && c.details_url.startsWith(prefix) ? /^(\d+)(?:\/|$)/.exec(c.details_url.slice(prefix.length)) : null;
-    if (!m) continue;
-    tried.add(c.check_suite.id);
+  const read = new Map(); // suite id -> record or null, once a direct read was made for it
+  return async function runOfSuite(check) {
+    const suite = check?.check_suite?.id;
+    if (!Number.isInteger(suite)) return null;
+    const indexed = index.find((w) => belongsTo(suite, w));
+    if (indexed) return indexed;
+    if (read.has(suite)) return read.get(suite);
+    const m = typeof check.details_url === "string" && check.details_url.startsWith(prefix) ? /^(\d+)(?:\/|$)/.exec(check.details_url.slice(prefix.length)) : null;
+    if (!m || read.size >= MAX_DIRECT_READS) return null;
     let w;
     try {
       w = await gh.get(`/repos/${repo}/actions/runs/${m[1]}`);
     } catch (e) {
-      if (e instanceof CannotRun && / HTTP 404$/.test(e.message)) continue;
+      if (e instanceof CannotRun && / HTTP 404$/.test(e.message)) { read.set(suite, null); return null; }
       throw e;
     }
-    if (w && typeof w.path === "string" && filePath(w.path) === path && w.head_sha === sha && belongsTo(c.check_suite?.id, w)) return w;
-  }
-  return undefined;
+    const ok = w && typeof w === "object" && typeof w.path === "string" && w.head_sha === sha && belongsTo(suite, w);
+    read.set(suite, ok ? w : null);
+    return ok ? w : null;
+  };
 }
 
-// GI-3b: the aggregator is its workflow run plus the newest pinned check run of its name inside that run's check
-// suite. Its check runs are read with `filter=all` (Codex PR412-r1), so a newer same-named run in another suite can
-// never hide the aggregator's own.
-export async function aggregatorOf(gh, repo, sha, workflows, agg, pin) {
+// GI-3b: the aggregator is the LATEST run of its workflow file on this SHA plus the newest pinned check run of its name
+// inside that run's check suite. Candidates are every indexed run of the file and every run a pinned check of its name
+// resolves to (its check runs read with `filter=all`, Codex PR412-r1). A pinned check whose suite is unresolved may
+// belong to a newer run, so it is reported in `unresolved` and the caller refuses: an older green run never stands in
+// for a newer one (Codex PR412-r2).
+export async function aggregatorOf(gh, repo, sha, index, runOfSuite, agg, pin) {
   const checks = (await allCheckRuns(gh, repo, sha, `check_name=${encodeURIComponent(agg.aggregatorCheck)}&filter=all`))
     .filter((r) => r.name === agg.aggregatorCheck && (pin === undefined || r.app?.id === pin))
     .sort(newestFirst);
-  const run = latestRunOf(workflows, agg.aggregatorWorkflowPath) ?? (await directRunOf(gh, repo, sha, checks, agg.aggregatorWorkflowPath));
-  return { run, check: run ? checks.find((r) => belongsTo(r.check_suite?.id, run)) : undefined };
+  const isAgg = (w) => filePath(w.path) === agg.aggregatorWorkflowPath;
+  const candidates = new Map();
+  const add = (w) => { const prev = candidates.get(w.id); if (!prev || newerRun(w, prev)) candidates.set(w.id, w); };
+  for (const w of index) if (isAgg(w)) add(w);
+  const unresolved = new Set();
+  for (const c of checks) {
+    const w = await runOfSuite(c);
+    if (!w) unresolved.add(Number.isInteger(c.check_suite?.id) ? String(c.check_suite.id) : "(no suite id)");
+    else if (isAgg(w)) add(w);
+  }
+  let run;
+  for (const w of candidates.values()) if (!run || newerRun(w, run)) run = w;
+  return { run, check: run ? checks.find((r) => belongsTo(r.check_suite?.id, run)) : undefined, unresolved: [...unresolved] };
 }
 
 // Reads every stored result for the PR's current head and returns { ok, sha, reasons[] }. Never merges.
@@ -391,10 +413,12 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   if (runs.length === 0) reasons.push("no CI check runs on the head SHA");
   for (const r of runs) {
     if (r.status !== "completed") red.push({ check: r.name, msg: `check "${r.name}" is ${r.status}` });
-    else if (!OK_CONCLUSIONS.has(r.conclusion)) red.push({ check: r.name, suite: r.check_suite?.id, failed: r.conclusion === "failure", msg: `check "${r.name}" concluded ${r.conclusion}` });
+    else if (!OK_CONCLUSIONS.has(r.conclusion)) red.push({ check: r.name, suite: r.check_suite?.id, details: r.details_url, failed: r.conclusion === "failure", msg: `check "${r.name}" concluded ${r.conclusion}` });
   }
   if (runs.length > 0 && !runs.some((r) => r.conclusion === "success")) reasons.push("no CI check run succeeded");
-  const workflows = await latestWorkflowRuns(gh, repo, sha);
+  const index = await workflowRunIndex(gh, repo, sha);
+  const workflows = latestPerWorkflow(index);
+  const runOfSuite = suiteResolver(gh, repo, sha, index);
   for (const w of workflows) {
     if (w.status !== "completed") red.push({ workflow: w.name, path: w.path, msg: `workflow "${w.name}" (run ${w.id}) is ${w.status}` });
     else if (!OK_CONCLUSIONS.has(w.conclusion)) red.push({ workflow: w.name, path: w.path, failed: w.conclusion === "failure", msg: `workflow "${w.name}" (run ${w.id}) concluded ${w.conclusion}` });
@@ -406,13 +430,13 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   const pins = rulesetPins(config);
   const agg = config.floorGuard;
   const aggBound = !!agg && rulesetNames(config).includes(agg.aggregatorCheck);
-  const aggregator = aggBound ? await aggregatorOf(gh, repo, sha, workflows, agg, pins.get(agg.aggregatorCheck)) : undefined;
+  const aggregator = aggBound ? await aggregatorOf(gh, repo, sha, index, runOfSuite, agg, pins.get(agg.aggregatorCheck)) : undefined;
   for (const name of config.requiredCheckRuns) {
     const pin = pins.get(name);
     const own = aggBound && name === agg.aggregatorCheck;
     const r = own ? aggregator.check : runs.find((x) => x.name === name && (pin === undefined || x.app?.id === pin));
     if (!r) reasons.push(pin === undefined ? `required check "${name}" has not reported on the head SHA` : `required check "${name}" has not reported on the head SHA from app ${pin}, as the main ruleset requires${own ? `, in the check suite of ${agg.aggregatorWorkflowPath}` : ""}`);
-    else if (r.conclusion !== "success") red.push({ check: name, suite: r.check_suite?.id, required: true, failed: r.conclusion === "failure", msg: `required check "${name}" is ${r.conclusion ?? r.status}, not success` });
+    else if (r.conclusion !== "success") red.push({ check: name, suite: r.check_suite?.id, details: r.details_url, required: true, failed: r.conclusion === "failure", msg: `required check "${name}" is ${r.conclusion ?? r.status}, not success` });
   }
 
   // GI-3b (Codex PR409-r2, r3): app 15368 is shared by every Actions workflow, so a pinned `ci-gate` check run alone does
@@ -421,7 +445,10 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   // run (from the pinned app) must belong to that run's check suite. No other `ci-gate` check run counts towards this.
   // These are refusal reasons, never set aside by Keeps.
   if (aggBound) {
-    const { run: aggRun, check: aggCheck } = aggregator;
+    const { run: aggRun, check: aggCheck, unresolved } = aggregator;
+    if (unresolved.length > 0) {
+      reasons.push(`pinned "${agg.aggregatorCheck}" check run(s) in check suite(s) ${unresolved.join(", ")} cannot be traced to their workflow run, which may be a newer run of ${agg.aggregatorWorkflowPath}; refused until GitHub lists it (main ruleset)`);
+    }
     if (!aggRun || aggRun.status !== "completed" || aggRun.conclusion !== "success") {
       reasons.push(`the aggregator workflow ${agg.aggregatorWorkflowPath} has no successful latest run on the head SHA, so "${agg.aggregatorCheck}" is not proven (main ruleset)`);
     } else if (!aggCheck || aggCheck.status !== "completed" || aggCheck.conclusion !== "success") {
@@ -449,9 +476,11 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   // GI-3b (Codex PR409-r1): once the `main` ruleset requires the aggregator, GitHub refuses a red aggregator whatever
   // the Keeps say, so its failure is no longer set aside: the aggregator must be re-run green after the Keeps.
   const aggregatorBound = rulesetNames(config).includes(fg?.aggregatorCheck);
-  // GI-3b (Codex PR409-r3): a red check run is set aside only when it belongs to the latest run of the guard's (or,
-  // while unbound, the aggregator's) own workflow file, by check suite; a same-named check from another workflow never is.
-  const ownCheck = (x, name, file) => x.check === name && belongsTo(x.suite, latestRunOf(workflows, file));
+  // GI-3b (Codex PR409-r3, PR412-r2): a red check run is set aside only when runOfSuite resolves its check suite to a run
+  // of the guard's (or, while unbound, the aggregator's) own workflow file for this SHA; a same-named check from another
+  // workflow, or one whose suite is unresolved, never is. An index lag does not block valid Keeps.
+  if (disposed) for (const x of red) if (x.check !== undefined) x.run = await runOfSuite({ check_suite: { id: x.suite }, details_url: x.details });
+  const ownCheck = (x, name, file) => x.check === name && !!x.run && filePath(x.run.path) === file;
   const setAside = (x) => disposed && (ownCheck(x, fg.check, fg.workflowPath) || isWf(x, fg.workflowPath) || (!aggregatorBound && x.failed && (ownCheck(x, fg.aggregatorCheck, fg.aggregatorWorkflowPath) || isWf(x, fg.aggregatorWorkflowPath))));
   for (const x of red) if (!setAside(x)) reasons.push(x.msg);
 
