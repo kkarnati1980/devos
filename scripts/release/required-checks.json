@@ -2,14 +2,107 @@
   "baseBranch": "main",
   "codexContext": "codex-review",
   "codexCreator": "kkarnati1980",
-  "requiredCheckRuns": ["floor-guard", "ci-gate"],
+  "requiredCheckRuns": [
+    "floor-guard",
+    "ci-gate",
+    "build",
+    "db",
+    "api-db",
+    "policy-db",
+    "provision-db",
+    "run-engine-db",
+    "teardown-db",
+    "linear-sync-db",
+    "dashboard-e2e",
+    "compose-smoke",
+    "licence-check",
+    "vuln-scan",
+    "secret-scan",
+    "security-selftest",
+    "pass-rule",
+    "kk-answers"
+  ],
   "ruleset": {
     "id": 28391256,
     "name": "main-protect",
     "strict": true,
     "requiredStatusChecks": [
-      { "context": "codex-review", "integrationId": null },
-      { "context": "ci-gate", "integrationId": 15368 }
+      {
+        "context": "codex-review",
+        "integrationId": null
+      },
+      {
+        "context": "ci-gate",
+        "integrationId": 15368
+      },
+      {
+        "context": "floor-guard",
+        "integrationId": 15368
+      },
+      {
+        "context": "build",
+        "integrationId": 15368
+      },
+      {
+        "context": "db",
+        "integrationId": 15368
+      },
+      {
+        "context": "api-db",
+        "integrationId": 15368
+      },
+      {
+        "context": "policy-db",
+        "integrationId": 15368
+      },
+      {
+        "context": "provision-db",
+        "integrationId": 15368
+      },
+      {
+        "context": "run-engine-db",
+        "integrationId": 15368
+      },
+      {
+        "context": "teardown-db",
+        "integrationId": 15368
+      },
+      {
+        "context": "linear-sync-db",
+        "integrationId": 15368
+      },
+      {
+        "context": "dashboard-e2e",
+        "integrationId": 15368
+      },
+      {
+        "context": "compose-smoke",
+        "integrationId": 15368
+      },
+      {
+        "context": "licence-check",
+        "integrationId": 15368
+      },
+      {
+        "context": "vuln-scan",
+        "integrationId": 15368
+      },
+      {
+        "context": "secret-scan",
+        "integrationId": 15368
+      },
+      {
+        "context": "security-selftest",
+        "integrationId": 15368
+      },
+      {
+        "context": "pass-rule",
+        "integrationId": 15368
+      },
+      {
+        "context": "kk-answers",
+        "integrationId": 15368
+      }
     ]
   },
   "floorGuard": {

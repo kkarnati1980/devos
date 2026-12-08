@@ -9,7 +9,9 @@ import path from "node:path";
 import { DEFAULT_CONFIG, githubClient, localGuardReport, namesChange, notKeepable, passVerdictText, release as releaseShipped } from "../release/merge.mjs";
 // These tests judge the GI-1b Keep rules with the floor guard as the only required check run (the config they were
 // written for). GI-3b adds the ruleset's ci-gate to requiredCheckRuns; B15 judges Keeps with that shipped config.
-const GI1B_CONFIG = Object.freeze({ ...DEFAULT_CONFIG, requiredCheckRuns: ["floor-guard"] });
+// DEVOS-145: and its ruleset is the one from before KK named the floor guard in it (8 Dec 2026).
+const GI1B_RULESET = Object.freeze({ ...DEFAULT_CONFIG.ruleset, requiredStatusChecks: [{ context: "codex-review", integrationId: null }, { context: "ci-gate", integrationId: 15368 }] });
+const GI1B_CONFIG = Object.freeze({ ...DEFAULT_CONFIG, requiredCheckRuns: ["floor-guard"], ruleset: GI1B_RULESET });
 const release = (gh, opts) => releaseShipped(gh, { config: GI1B_CONFIG, ...opts });
 import { applyDispositions, run as guardRun } from "../floor-guard/floor-guard.mjs";
 import { floorGuardDisposition } from "../ci/ci-gate.mjs";
@@ -398,15 +400,34 @@ test("B15 (GI-3b) with the shipped config, Keeps never set aside a failed ci-gat
   const g = redGuard({ comments: [passComment(keeps(HITS))] });
   g.state.checkRuns = g.state.checkRuns.map((c) => (c.name === "ci-gate" ? { ...c, conclusion: "success" } : c));
   g.state.workflowRuns = g.state.workflowRuns.map((w) => (w.name === "ci-gate" ? { ...w, conclusion: "success" } : w));
-  r = await releaseShipped(g.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+  const ci2Config = { ...DEFAULT_CONFIG, requiredCheckRuns: ["floor-guard", "ci-gate"], ruleset: GI1B_RULESET };
+  r = await releaseShipped(g.gh, { repo: REPO, pr: 7, config: ci2Config, guardReport: stubGuard({ hits: HITS }) });
   assert.equal(r.code, 0, r.reasons.join("; "));
-  assert.equal(merges(g), 1, "the floor guard's own failure is still set aside by its Keeps");
+  assert.equal(merges(g), 1, "with the 2-check ruleset, the floor guard's own failure is still set aside by its Keeps");
   // Codex PR421-r2: a green ci-gate check does not excuse a failed latest ci-gate workflow run.
   const w = redGuard({ comments: [passComment(keeps(HITS))] });
   w.state.checkRuns = w.state.checkRuns.map((c) => (c.name === "ci-gate" ? { ...c, conclusion: "success" } : c));
-  r = await releaseShipped(w.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+  r = await releaseShipped(w.gh, { repo: REPO, pr: 7, config: ci2Config, guardReport: stubGuard({ hits: HITS }) });
   assert.equal(r.code, 1);
   assert.ok(r.reasons.some((x) => /workflow "ci-gate" \(run 3\) concluded failure/.test(x)), r.reasons.join("; "));
   assert.equal(merges(w), 0);
 });
 
+test("B16 (DEVOS-145) with the shipped 19-check ruleset, valid Keeps never set aside a failed floor guard: GitHub refuses it by name, so Release refuses first", async () => {
+  assert.ok(DEFAULT_CONFIG.ruleset.requiredStatusChecks.some((c) => c.context === "floor-guard"), "the shipped ruleset names the floor guard");
+  const green = DEFAULT_CONFIG.requiredCheckRuns.map((name) => ({ name, status: "completed", conclusion: name === "floor-guard" ? "failure" : "success" }));
+  const f = redGuard({ comments: [passComment(keeps(HITS))], checkRuns: green });
+  f.state.workflowRuns = f.state.workflowRuns.map((w) => (w.name === "ci-gate" ? { ...w, conclusion: "success" } : w));
+  const r = await releaseShipped(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+  assert.equal(r.code, 1, r.reasons.join("; "));
+  assert.equal(r.disposed, true, "the Keeps are valid");
+  assert.ok(r.reasons.some((x) => /the main ruleset requires "floor-guard" by name, so Keeps cannot clear it/.test(x)), r.reasons.join("; "));
+  assert.ok(r.reasons.some((x) => /required check "floor-guard" is failure, not success/.test(x)), r.reasons.join("; "));
+  assert.ok(r.reasons.some((x) => /workflow "floor-guard" \(run 2\) concluded failure/.test(x)), r.reasons.join("; "));
+  assert.equal(merges(f), 0);
+  // A green floor guard on the same head merges: the new reason appears only for a red one.
+  const ok = fake({ checkRuns: DEFAULT_CONFIG.requiredCheckRuns.map((name) => ({ name, status: "completed", conclusion: "success" })) });
+  const v = await releaseShipped(ok.gh, { repo: REPO, pr: 7, guardReport: stubGuard({}) });
+  assert.equal(v.code, 0, v.reasons.join("; "));
+  assert.equal(merges(ok), 1);
+});

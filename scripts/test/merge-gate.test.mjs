@@ -11,6 +11,11 @@ const OLD = "d".repeat(40);
 const TOKEN = "ghp_" + "X".repeat(36);
 const WATCHER = { login: "kkarnati1980" };
 
+// DEVOS-145: the 16 job checks KK added to the main ruleset on 8 Dec 2026 (read back from ruleset 28391256).
+const RULESET_JOBS = ["build", "db", "api-db", "policy-db", "provision-db", "run-engine-db", "teardown-db", "linear-sync-db", "dashboard-e2e", "compose-smoke", "licence-check", "vuln-scan", "secret-scan", "security-selftest", "pass-rule", "kk-answers"];
+// DEVOS-145: every check run the main ruleset requires by name (required-checks.json), green.
+const REQUIRED_RUNS = () => DEFAULT_CONFIG.requiredCheckRuns.map((name) => ({ name, status: "completed", conclusion: "success" }));
+
 // A fake GitHub. `state` is mutated per test; every request is recorded.
 function fakeGitHub(over = {}) {
   const state = {
@@ -18,9 +23,7 @@ function fakeGitHub(over = {}) {
     files: [{ filename: "apps/api/src/x.ts", status: "modified" }],
     comments: [],
     checkRuns: [
-      { name: "build", status: "completed", conclusion: "success" },
-      { name: "floor-guard", status: "completed", conclusion: "success" },
-      { name: "ci-gate", status: "completed", conclusion: "success" },
+      ...REQUIRED_RUNS(),
       { name: "e2e", status: "completed", conclusion: "skipped" },
     ],
     statuses: [{ context: "codex-review", state: "success", description: "Codex PASS (PR7-r2)", creator: WATCHER, updated_at: "2026-11-12T10:00:00Z" }],
@@ -117,10 +120,7 @@ test("AT2 no Codex PASS (missing, CHANGES_REQUESTED, pending, or a PASS labelled
 test("AT3 red or unfinished CI on the head SHA: refused, no merge", async () => {
   // Codex PR421-r4: every case carries the green required checks, so the refusal is the bad run's own reason
   // and not a missing required check.
-  const REQUIRED_GREEN = [
-    { name: "floor-guard", status: "completed", conclusion: "success" },
-    { name: "ci-gate", status: "completed", conclusion: "success" },
-  ];
+  const REQUIRED_GREEN = REQUIRED_RUNS();
   const cases = [
     [[{ name: "build", status: "completed", conclusion: "failure" }], /check "build" concluded failure/],
     [[{ name: "build", status: "completed", conclusion: "success" }, { name: "db", status: "in_progress", conclusion: null }], /check "db" is in_progress/],
@@ -204,7 +204,7 @@ test("AT5b a merge PUT that fails in flight is read back: merged → exit 0; not
 
 test("AT6 a required check run (e.g. the CI aggregator or floor guard once listed) must report success", async () => {
   const config = { ...DEFAULT_CONFIG, requiredCheckRuns: ["floor-guard"] };
-  assert.deepEqual(DEFAULT_CONFIG.requiredCheckRuns, ["floor-guard", "ci-gate"], "GI-1b: the floor guard is a required check; GI-3b: so is the ruleset's ci-gate");
+  assert.deepEqual(DEFAULT_CONFIG.requiredCheckRuns, ["floor-guard", "ci-gate", ...RULESET_JOBS], "GI-1b: the floor guard is a required check; GI-3b: so is the ruleset's ci-gate; DEVOS-145: so is every job the ruleset names");
   let f = fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }] });
   assert.equal((await run(f, { config })).code, 1, "missing required check");
   f = fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "skipped" }] });
@@ -221,7 +221,11 @@ test("AT10 GI-3b: required-checks.json records the main ruleset, and every check
   assert.deepEqual(rs.requiredStatusChecks, [
     { context: "codex-review", integrationId: null },
     { context: "ci-gate", integrationId: 15368 },
+    { context: "floor-guard", integrationId: 15368 },
+    ...RULESET_JOBS.map((context) => ({ context, integrationId: 15368 })),
   ]);
+  // DEVOS-145: and the other way round, Release requires nothing the ruleset does not, so the two never disagree.
+  for (const name of DEFAULT_CONFIG.requiredCheckRuns) assert.ok(rs.requiredStatusChecks.some((c) => c.context === name), `${name} is in the ruleset`);
   for (const { context } of rs.requiredStatusChecks) {
     assert.ok(context === DEFAULT_CONFIG.codexContext || DEFAULT_CONFIG.requiredCheckRuns.includes(context), `${context} is required by Release`);
   }
@@ -264,8 +268,7 @@ test("AT8 --dry-run never merges; paginated check runs beyond page 1 are judged"
   assert.equal((await run(f, { dryRun: true })).code, 0);
   assert.equal(merges(f).length, 0);
   const many = Array.from({ length: 150 }, (_, i) => ({ name: `job${i}`, status: "completed", conclusion: "success" }));
-  many[0] = { name: "floor-guard", status: "completed", conclusion: "success" };
-  many[1] = { name: "ci-gate", status: "completed", conclusion: "success" };
+  REQUIRED_RUNS().forEach((r, i) => { many[i] = r; });
   const ok = fakeGitHub({ checkRuns: many.slice() });
   assert.equal((await run(ok, { dryRun: true })).code, 0, "150 green runs over two pages pass");
   many[140] = { name: "job140", status: "completed", conclusion: "failure" };
