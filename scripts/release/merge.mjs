@@ -120,8 +120,13 @@ async function latestWorkflowRuns(gh, repo, sha) {
   const all = [];
   for (let page = 1; page <= 20; page++) {
     const j = await gh.get(`/repos/${repo}/actions/runs?head_sha=${sha}&per_page=100&page=${page}`);
-    all.push(...(j.workflow_runs ?? []));
-    if (all.length >= (j.total_count ?? 0) || (j.workflow_runs ?? []).length === 0) {
+    // Fail closed on a malformed or short listing, as for check runs (pre-review of PR417-r3): a queued workflow is the only
+    // sign of jobs not created yet, so a reply without a `workflow_runs` list or an integer `total_count`, or an empty page
+    // before `total_count` runs were read, is never judged as every workflow.
+    if (!Array.isArray(j?.workflow_runs) || !Number.isInteger(j?.total_count)) throw new CannotRun(`workflow runs for ${sha}: unexpected reply`);
+    all.push(...j.workflow_runs);
+    if (all.length < j.total_count && j.workflow_runs.length === 0) throw new CannotRun(`workflow runs for ${sha}: listing ended at ${all.length} of ${j.total_count}; refusing to judge a partial list`);
+    if (all.length >= j.total_count) {
       const latest = new Map();
       for (const r of all) {
         const prev = latest.get(r.workflow_id);

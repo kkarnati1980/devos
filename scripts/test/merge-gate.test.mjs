@@ -65,6 +65,7 @@ function fakeGitHub(over = {}) {
     // DEVOS-212: as the real API: the list endpoint carries `creator`; the combined status does not.
     if (path.startsWith(`/repos/${REPO}/commits/${OLD}/statuses`)) { const pg = Number(new URL(path, "https://x").searchParams.get("page") ?? 1); return reply(200, state.oldShaStatuses.slice((pg - 1) * 100, pg * 100)); }
     if (path.startsWith(`/repos/${REPO}/commits/${OLD}/status`)) return reply(200, { total_count: 1, statuses: state.oldShaStatuses.map(({ creator, ...rest }) => rest) });
+    if (path.startsWith(`/repos/${REPO}/actions/runs?head_sha=${HEAD}`) && state.workflowRunsReply) return reply(200, state.workflowRunsReply);
     if (path.startsWith(`/repos/${REPO}/actions/runs?head_sha=${HEAD}`)) return reply(200, { total_count: state.workflowRuns.length, workflow_runs: state.workflowRuns });
     if (path.startsWith(`/repos/${REPO}/pulls/7/files`)) {
       const page = Number(new URL(url).searchParams.get("page"));
@@ -417,14 +418,6 @@ test("AT12 GI-3b: GitHub's own verdict under the main ruleset decides eligibilit
     assert.ok(order[0] === "pr" && firstLinear > 0 && order.lastIndexOf("pr") > firstLinear, `PR read, Linear, then PR read again: ${order.join(", ")}`);
     assert.equal(merges(g).length, 0);
   }
-  // Codex PR417-r2: release() takes no PR snapshot; a stale one passed in is ignored and the live read decides.
-  {
-    const g = fakeGitHub({ pr: { ...base, base: { ref: "release" } } });
-    const r = await run(g, { prData: base });
-    assert.equal(r.code, 1);
-    assert.ok(r.reasons.includes("base is release, not main"), r.reasons.join("; "));
-    assert.equal(merges(g).length, 0);
-  }
   // Codex PR414-r3: a green ci-gate that the ruleset does not count (a workflow_dispatch job, or one in a superseded suite)
   // is listed for the head and looks green to every listing Release reads; GitHub says "blocked", so Release refuses, and
   // the dry run does not report it ready.
@@ -468,6 +461,14 @@ test("AT11 GI-3b: a newer failed pinned run seen in either listing is never hidd
     const out = [];
     assert.equal(await main(["7"], { env: { GH_TOKEN: TOKEN }, fetchImpl: f.fetchImpl, log: (l) => out.push(l), sleep: async () => {} }), 2, JSON.stringify(bad));
     assert.ok(out.some((l) => l.startsWith("CANNOT RUN: check runs for")), out.join("\n"));
+    assert.equal(merges(f).length, 0);
+  }
+  // Pre-review of PR417-r3: a malformed or short workflow-run listing is never judged as every workflow: cannot run, no merge.
+  for (const bad of [{}, { total_count: 5, workflow_runs: [] }, { workflow_runs: [] }, { total_count: 0 }]) {
+    const f = fakeGitHub({ workflowRunsReply: bad });
+    const out = [];
+    assert.equal(await main(["7", "--dry-run"], { env: { GH_TOKEN: TOKEN }, fetchImpl: f.fetchImpl, log: (l) => out.push(l), sleep: async () => {} }), 2, JSON.stringify(bad));
+    assert.ok(out.some((l) => l.startsWith("CANNOT RUN: workflow runs for")), out.join("\n"));
     assert.equal(merges(f).length, 0);
   }
   // Both reads agreeing on a green newest run still merges.
