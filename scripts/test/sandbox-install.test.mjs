@@ -16,6 +16,7 @@ const PKG = path.join(REPO, "packages/sandbox");
 const AGENT = "ghcr.io/devos/sandbox-agent@sha256:" + "a".repeat(64);
 const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
 const REAL_MKDIR = spawnSync("sh", ["-c", "command -v mkdir"], { encoding: "utf8" }).stdout.trim();
+const REAL_RM = spawnSync("sh", ["-c", "command -v rm"], { encoding: "utf8" }).stdout.trim();
 const REAL_REALPATH = spawnSync("sh", ["-c", "command -v realpath"], { encoding: "utf8" }).stdout.trim();
 const REAL_DIRNAME = spawnSync("sh", ["-c", "command -v dirname"], { encoding: "utf8" }).stdout.trim();
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
@@ -112,7 +113,11 @@ if [ -n "$KILL_AT_DIRNAME" ]; then
 fi
 exec ${REAL_DIRNAME} "$@"
 `);
-  for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname"]) chmodSync(path.join(bin, f), 0o755);
+  // KILL_AT_RM (Codex PR442-r3): every `rm` of a build directory first sends SIGTERM to the installer and to itself (a
+  // process-group signal reaching the removal too), then runs the real rm. An `rm` the installer runs with the signal
+  // ignored survives it; one run with the signal at its default dies before removing anything.
+  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
+  for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname", "rm"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
@@ -463,12 +468,35 @@ test("AT16v (Codex PR442-r2): a build directory `mkdir` killed after making the 
   assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
   assert.deepEqual(s.calls.filter((c) => c.startsWith("docker ")), []);
   nothingInstalled(s, "mkdir-killed");
-  // The same failure with a held signal (a signal to the whole process group): `interrupted`, and still no build directory.
+  // The same failure with the installer signalled too (a signal to the whole process group): `interrupted`, and still no
+  // build directory.
   const g = setup({ MKDIR_KILLED: "group" });
   assert.equal(g.r.status, 1, g.r.stderr);
   assert.equal(g.r.stderr, "sandboxd-install-failed interrupted\n");
   assert.deepEqual(g.calls.filter((c) => c.startsWith("docker ")), []);
   nothingInstalled(g, "mkdir-killed-group");
+});
+
+// Design note "Cleanup is named before the step that makes it, and runs where no signal can stop it" (M3.1, after the
+// review-round limit on #442).
+test("AT16v (Codex PR442-r3): a second signal that reaches the removal of the build directory never leaves it", { timeout: 120_000 }, () => {
+  // The killed `mkdir` with a process-group signal, then the same signal again at the EXIT trap's removal.
+  const g = setup({ MKDIR_KILLED: "group", KILL_AT_RM: "1" });
+  assert.equal(g.r.status, 1, g.r.stderr);
+  assert.equal(g.r.stderr, "sandboxd-install-failed interrupted\n");
+  assert.deepEqual(g.calls.filter((c) => c.startsWith("docker ")), []);
+  nothingInstalled(g, "mkdir-killed-group-rm");
+  // A good run whose own final removal is signalled: that removal runs with the signal ignored too, so it survives it,
+  // and the run, whose work is done, reports success with nothing left.
+  const ok = setup({ KILL_AT_RM: "1" });
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+  assert.equal(ok.r.stderr, "");
+  assert.match(ok.r.stdout, /^sandboxd-install-staged agent=sha256:a{64} egress=sha256:b{64}\n$/);
+  nothingInstalled(ok, "final-rm");
+  // By source: STAGE names the build directory before its `mkdir`, and no signal is ever held.
+  const src = readFileSync(SCRIPT, "utf8");
+  assert.ok(src.indexOf('STAGE="$ROOT/builds/$B"') < src.indexOf('mkdir -m 0700 "$STAGE"'));
+  assert.ok(!/trap '[A-Z]+=1' INT TERM HUP/.test(src));
 });
 
 // Design note "One boundary for signals, one rule for paths" (M3.1, after Codex PR437-r3).

@@ -41,8 +41,8 @@ say() { printf '%s\n' "$1" >&8 2>/dev/null || true; }
 fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; exit 1; }
 # Design note "One boundary for signals, one rule for paths" (a), after Codex PR437-r3 (1) and PR442-r1: the failing trap is
 # armed as the script's first action, before any path, variable or environment step and before the lock, so no step of the installer runs outside a trap that prints a
-# fixed line. The only exception is the held-signal window around the build directory's `mkdir` below, which re-arms it
-# at once.
+# fixed line. It is never held or re-armed (design note "Cleanup is named before the step that makes it, and runs where
+# no signal can stop it", below).
 trap 'fail interrupted' INT TERM HUP
 
 # Base images, resolved in CI on 8 Dec 2026 (M3.1 build record, c2-b-ii-a): multi-arch index digests.
@@ -113,15 +113,15 @@ trap cleanup EXIT
 # Pre-review 3 (medium), design note "The live catalogue's names never move": each install tags its images under a tag of
 # its own (`:i-<build>`), so the names the running launcher's catalogue pins (`name@sha256:<old>`) stay resolvable through
 # a failed install; this install removes its own tags on exit. The same id names this install's build directory.
-# The EXIT trap acts on STAGE and BUILD only once each is set: STAGE once this run's `mkdir` made the directory, BUILD once
-# DOCKER_CONFIG names its empty client configuration (no tag of this id can exist before), so a refused `builds`, a held
-# signal or a failed client configuration makes no Docker call at all.
+# The EXIT trap acts on STAGE and BUILD only once each is set: STAGE right before this run's `mkdir` of the build directory
+# (its name proved absent), BUILD once DOCKER_CONFIG names its empty client configuration (no tag of this id can exist
+# before), so a refused `builds`, a signal before that point or a failed client configuration makes no Docker call at all.
 B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
 [[ "$B" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || fail setup
 # c2-b-ii-a-1b-i-v (a): `builds` must be root's own real directory (never a link that would put a build elsewhere), and the
 # build directory is made by one plain `mkdir`, which fails on any existing entry, so no install ever writes into a live
-# build or another install's staging. STAGE is set only once that `mkdir` succeeded: the EXIT trap never removes a
-# directory this run did not make.
+# build or another install's staging. STAGE names it only once its name is proved absent under the install lock, so the
+# EXIT trap never removes a directory another run made.
 # Pre-review (nit): an existing `builds` must also be this user's own; its mode is set to 0700 by the `chmod` after the
 # real-path check below (`mkdir -p -m` sets it only when it creates the directory; ShellCheck SC2174).
 { mkdir -p -m 0700 "$ROOT/builds" && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] && [ -O "$ROOT/builds" ]; } 2>/dev/null || fail setup
@@ -135,23 +135,17 @@ B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || 
 # build staged through a link swapped in later gets no catalogue from the launcher (`hostPaths`, AT8).
 real_is "$ROOT/builds" "$P/root/.devos/sandbox/builds" || fail setup
 chmod 0700 "$ROOT/builds" 2>/dev/null || fail setup
-# Codex PR437-r1 (3): from before the build directory's `mkdir` until STAGE and BUILD name it, a signal is only recorded
-# (bash runs a trap after the current command), so a signal sent to the installer cannot end the run with the directory
-# made but not yet named. Then the failing trap is armed, and a recorded signal fails at once: the EXIT trap removes the
-# directory. A signal to the whole process group (Ctrl-C, a stop of the calling service) can also kill `mkdir` after it
-# made the directory. Codex PR442-r2: `mkdir` alone can be killed too (a signal to it, not to the installer, so nothing is
-# held), so EVERY failed `mkdir` removes the name with `rmdir` (an empty directory only), held signal or not, before its
-# fixed line (`interrupted` when a signal was held, else `setup`). The name is proved absent first (under the install
-# lock, so only this run can make it), and a failed `rmdir` (the directory was never made) never stops the fixed line
-# (`|| true`: errexit applies inside the `||` branch).
-HELD=""
-trap 'HELD=1' INT TERM HUP
+# Design note "Cleanup is named before the step that makes it, and runs where no signal can stop it" (M3.1, after the
+# review-round limit on #442: PR437-r1 (3), PR442-r2 and PR442-r3 each found a way for a signal to leave the build
+# directory, because its removal depended on which process a signal reached and when). The name is proved absent first
+# (under the install lock, with a random id, so only this run can make it) and STAGE names it BEFORE the `mkdir`: however
+# the `mkdir` ends (made, failed, killed after making the directory, or the installer signalled at any point), the EXIT
+# trap owns the path. The EXIT trap ignores INT, TERM and HUP before it removes anything, and an ignored signal stays
+# ignored in the commands it runs (`rm`), so no later signal can cut the removal short. No signal is ever held or
+# re-armed here: the failing trap armed at the top stays in force.
 [ ! -e "$ROOT/builds/$B" ] && [ ! -L "$ROOT/builds/$B" ] || fail setup
-mkdir -m 0700 "$ROOT/builds/$B" 2>/dev/null || { rmdir "$ROOT/builds/$B" 2>/dev/null || true; [ -z "$HELD" ] || fail interrupted; fail setup; }
 STAGE="$ROOT/builds/$B"
-# Pre-review 2 (low): a signal is a failure too; the failing trap armed at the top is re-armed.
-trap 'fail interrupted' INT TERM HUP
-[ -z "$HELD" ] || fail interrupted
+mkdir -m 0700 "$STAGE" 2>/dev/null || fail setup
 # PR424-r1 (3): an empty client configuration, inside the staging directory (removed on exit).
 mkdir -m 0700 "$STAGE/docker-config" 2>/dev/null || fail setup
 export DOCKER_CONFIG="$STAGE/docker-config"
@@ -238,6 +232,9 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 # `cleanup` (and the EXIT trap tries again, best effort). The EXIT trap then has nothing left.
 d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || fail cleanup
 BUILD=""
+# Same design note (Codex PR442-r3): the last removal, like the EXIT trap's, runs with INT, TERM and HUP ignored (and so
+# ignored in `rm` too), so no signal can leave half a build directory; from here the run only reports and exits 0.
+trap '' INT TERM HUP
 rm -rf "$STAGE" 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
 STAGE=""
 printf '%s\n' "sandboxd-install-staged agent=${AGENT#*@} egress=${EGRESS#*@}" 2>/dev/null || true
