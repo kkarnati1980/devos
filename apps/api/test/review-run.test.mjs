@@ -249,7 +249,9 @@ test("a paid bad verdict is priced and tagged from its reported usage, never the
 });
 
 test("a run store failing after the call never throws: one call, a final result, the paid verdict in the result", async () => {
-  for (const hook of ["failTelemetryTimes", "failAddCostTimes", "failFinishOpenTimes"]) {
+  // The cost step writes only through M1.5 `addCostOnce` (design note "Each write is done once by the store" (a)), so its
+  // failure hook is `failAddCostOnceTimes`.
+  for (const hook of ["failTelemetryTimes", "failAddCostOnceTimes", "failFinishOpenTimes"]) {
     for (const recordFails of [false, true]) {
       const store = seeded();
       store[hook] = 5;
@@ -283,7 +285,7 @@ test("a run store failing after the call never throws: one call, a final result,
   // The error event write failing (store fully down after the call) still returns the unstored verdict.
   const store = seeded();
   store.failAppendAt = 2; // the review-calling event (1st) succeeds, every later append fails
-  store.failTelemetryTimes = 5; store.failAddCostTimes = 5; store.failFinishOpenTimes = 5;
+  store.failTelemetryTimes = 5; store.failAddCostOnceTimes = 5; store.failFinishOpenTimes = 5;
   const out = await runReview(deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), async () => { throw new Error("db down"); }), job());
   assert.equal(out.status, "incomplete");
   assert.equal(out.outcome, "failed");
@@ -677,7 +679,9 @@ test("a repeat delivery never resumes an event within its lease: a live holder's
   let calls = 0;
   const call = async () => { calls++; return { status: "error", reason: "closed" }; };
   const live = await runReview({ ...deps(store, call), now: Date.now }, job());
-  assert.deepEqual(live, { status: "incomplete", outcome: "succeeded", reason: "review-stored", storeErrors: 0 });
+  // Design note (b): an answer's extra fields come only from the logged outcome, so the logged bill's usage is reported,
+  // as the first delivery's `incomplete` for a stored verdict reports it.
+  assert.deepEqual(live, { status: "incomplete", outcome: "succeeded", reason: "review-stored", storeErrors: 0, usage: U });
   assert.equal(store.events.length, 2);
   assert.equal(store.costs.length + store.telemetry.length, 0);
   // Once the lease has passed, the holder is gone: the next delivery claims the event and finishes the bill.
@@ -1269,4 +1273,47 @@ test("Codex PR408-r2 (3): a failed read of a row another actor ended is incomple
   assert.equal(first.reason, "review-timeout");
   store.loadRun = load;
   assert.deepEqual(await runReview(deps(store, call), job()), { status: "failed", reason: "review-timeout", errorType: "timeout", retryable: false, storeErrors: 0 });
+});
+
+test("Codex PR408-r3 (1): two deliveries interleaved at the cost step write one cost row", async () => {
+  // Delivery B runs to its end inside delivery A's cost step: after A's read of the run's cost (if any) and before A's
+  // insert. With a check-then-insert cost step both would insert; with M1.5 `addCostOnce` only the first does.
+  const store = seeded();
+  let calls = 0;
+  const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
+  let b = null;
+  const runB = async () => { if (b) return; b = runReview(deps(store, call), job()); await b; };
+  const cost = store.runCostUsd.bind(store);
+  store.runCostUsd = async (id) => { const v = await cost(id); await runB(); return v; };
+  const once = store.addCostOnce.bind(store);
+  store.addCostOnce = async (row) => { await runB(); return once(row); };
+  const first = await runReview(deps(store, call), job());
+  const second = await b;
+  assert.equal(calls, 1);
+  assert.equal(store.costs.length, 1);
+  assert.equal(store.costs[0].usd, 2.25);
+  assert.equal(store.telemetry.length, 1);
+  assert.equal(store.runs.get("run-1").status, "succeeded");
+  // B finished the run; A's own progress event lost its seq to B, so A reports the stored verdict as incomplete.
+  assert.deepEqual(second, { status: "succeeded", verdict: "PASS", storeErrors: 0 });
+  assert.equal(first.status, "incomplete");
+  assert.equal(first.outcome, "succeeded");
+});
+
+test("Codex PR408-r3 (2): a redelivered and a replayed paid bad_verdict failure carry the logged usage", async () => {
+  const store = seeded();
+  store.failFinishOpenTimes = 1;
+  let calls = 0;
+  const call = async () => { calls++; return { status: "verdict", usage: U, verdict: { ...PASS, sha: BASE } }; };
+  const first = await runReview(deps(store, call), job());
+  assert.deepEqual(first, { status: "incomplete", outcome: "failed", reason: "review-bad_verdict", storeErrors: 1, usage: U });
+  const want = { status: "failed", reason: "review-bad_verdict", errorType: "provider_error", retryable: false, storeErrors: 0, usage: U };
+  // The redelivery finishes the run from the log (its end), and reports the failure with the logged usage.
+  assert.deepEqual(await runReview(deps(store, call), job()), want);
+  assert.equal(store.runs.get("run-1").status, "failed");
+  // A lost reply is replayed: the same answer, with the same usage.
+  assert.deepEqual(await runReview(deps(store, call), job()), want);
+  assert.equal(calls, 1);
+  assert.equal(store.costs.length, 1);
+  assert.equal(store.telemetry.length, 1);
 });

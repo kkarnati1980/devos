@@ -318,12 +318,23 @@ test("Codex PR394-r1: the verdict itself is read by the strict reader (no JSON t
 
 test("Codex PR394-r2: an answer that names a member twice, at any depth, is bad_reply, never a PASS", async () => {
   const pass = JSON.stringify(PASS);
-  for (const raw of [`{"ok":false,"ok":true,"verdict":${pass}}`, `{"ok":true,"verdict":${pass},"verdict":${pass}}`,
-    `{"ok":true,"verdict":${pass.replace('"verdict":"PASS"', '"verdict":"CHANGES_REQUESTED","verdict":"PASS"')}}`,
-    `{"ok":true,"\\u006fk":true,"verdict":${pass}}`, `{ "ok" : true , "ok" : true, "verdict":${pass}}`,
-    `{"ok":true,"verdict":{"verdict":"PASS","sha":"${HEAD}","summary":"ok","findings":[{"severity":"low","file":"a","file":"b","line":1,"evidence":"e","consequence":"c"}]}}`]) {
+  const finding = (extra) => `{"ok":true,"verdict":{"verdict":"PASS","sha":"${HEAD}","summary":"ok","findings":[{"severity":"low","file":"a",${extra}"line":1,"evidence":"e","consequence":"c"}]},"usage":${U}}`;
+  // Codex PR408-r3 (3): each fixture is otherwise a valid answer (it carries the now-required usage), and is paired with
+  // its twin without the repeated name, which is accepted, so only the duplicate-name rule can refuse the fixture.
+  const pairs = [
+    [`{"ok":false,"ok":true,"verdict":${pass},"usage":${U}}`, `{"ok":true,"verdict":${pass},"usage":${U}}`],
+    [`{"ok":true,"verdict":${pass},"verdict":${pass},"usage":${U}}`, `{"ok":true,"verdict":${pass},"usage":${U}}`],
+    [`{"ok":true,"verdict":${pass.replace('"verdict":"PASS"', '"verdict":"CHANGES_REQUESTED","verdict":"PASS"')},"usage":${U}}`, `{"ok":true,"verdict":${pass},"usage":${U}}`],
+    [`{"ok":true,"\\u006fk":true,"verdict":${pass},"usage":${U}}`, `{"ok":true,"verdict":${pass},"usage":${U}}`],
+    [`{ "ok" : true , "ok" : true, "verdict":${pass},"usage":${U}}`, `{ "ok" : true , "verdict":${pass},"usage":${U}}`],
+    [`{"ok":true,"usage":${U},"verdict":${pass},"usage":${U}}`, `{"ok":true,"verdict":${pass},"usage":${U}}`],
+    [finding(`"file":"b",`), finding("")],
+  ];
+  for (const [raw, twin] of pairs) {
     const svc = await fake((_l, sock) => sock.end(`${raw}\n`));
     try { assert.deepEqual(await requestReview(svc.path, REQ), { status: "error", reason: "bad_reply" }, raw); } finally { await svc.close(); }
+    const ok = await fake((_l, sock) => sock.end(`${twin}\n`));
+    try { assert.equal((await requestReview(ok.path, REQ)).status, "verdict", twin); } finally { await ok.close(); }
   }
   // Equal names in different objects, and a string value that looks like a member name, are fine.
   const ok = `{"ok":true,"verdict":{"verdict":"PASS","sha":"${HEAD}","summary":"\\"ok\\": x","findings":[{"severity":"low","file":"a","line":1,"evidence":"verdict","consequence":"c"},{"severity":"low","file":"a","line":2,"evidence":"e","consequence":"c"}]},"usage":${U}}`;
