@@ -13,7 +13,8 @@
 # Decision B: a /run that carries a default ACL is refused before anything is built (when getfacl is present).
 # Decision E (the server agent running this script) is c2-b-ii-c's; until it merges, root runs it by hand from a checkout
 # of a D1-passed SHA.
-# Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker.
+# Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker;
+# a rollback that cannot prove the new launcher stopped adds a second fixed line, `sandboxd-install-rollback-unproven`.
 # SANDBOXD_PREFIX, DOCKER, SYSTEMCTL, GETFACL and SANDBOXD_SOCKET_WAIT exist only for the test (scripts/test/sandbox-install.test.mjs); the server agent
 # never sets them.
 set -euo pipefail
@@ -59,6 +60,10 @@ sc() { timeout --kill-after=10 120 "$SYSTEMCTL" "$@" >/dev/null 2>&1; }
 # Pre-review 1 (medium): `enable --now` of a Type=simple unit succeeds even when the launcher exits at once, so a failure
 # after the stop puts back what ran before: the unit, node, app and catalogue kept as `.old`, then a restart. A host with
 # no previous install is left stopped and disabled, so a broken launcher never restart-loops. Best effort: it never fails.
+# Pre-review of c2-b-ii-a-1 (lows 2, 5): an unproven rollback leaves a mark the next install refuses to run past
+# (`previous-unproven`), so it never takes the unproven files for the previous install; the operator clears the host and
+# the mark. The tags are kept only when a launcher may have run from them (`INSTALLED`, set just before the start).
+unproven() { : > "$ROOT/rollback-unproven" 2>/dev/null; echo "sandboxd-install-rollback-unproven" >&2; }
 rollback() {
   ROLLBACK=0
   # Pre-review 3 (low): a second signal never stops the rollback half-way.
@@ -72,10 +77,10 @@ rollback() {
   local f load state
   load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null | tr -cd 'a-z-')"
   if [ "$load" != not-found ] && ! sc stop devos-sandboxd; then
-    INSTALLED=1; echo "sandboxd-install-rollback-unproven" >&2; return 0
+    unproven; return 0
   fi
   state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null)"
-  case "$state" in inactive|failed) ;; *) INSTALLED=1; echo "sandboxd-install-rollback-unproven" >&2; return 0 ;; esac
+  case "$state" in inactive|failed) ;; *) unproven; return 0 ;; esac
   # Proved stopped: this install's tags are no longer pinned by anything that runs, so the EXIT trap removes them.
   INSTALLED=0
   for f in node app catalogue.json; do
@@ -97,6 +102,7 @@ RECORD_SAVED=0
 mkdir -p "$(dirname "$LOCK")" "$ROOT" || fail setup
 exec 9>"$LOCK" || fail setup
 flock -n 9 || fail locked
+[ ! -e "$ROOT/rollback-unproven" ] || fail previous-unproven
 
 # Staging lives beside the target so the final swap is a rename on one filesystem; made after the lock (a second install
 # never removes the first one's staging).

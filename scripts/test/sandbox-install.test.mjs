@@ -523,6 +523,12 @@ test("c2-b-ii-a-1 (Codex PR424-r3 (2)): a rollback that cannot prove the new lau
   // This install's tags are kept (the EXIT trap removes none), and the old launcher is not restarted.
   assert.ok(!calls.some((c) => /^docker rmi .*:i-/.test(c)));
   assert.ok(!calls.includes("systemctl start devos-sandboxd"));
+  // The next install refuses to run past an unproven rollback, before it builds or stops anything.
+  assert.ok(existsSync(path.join(root, "rollback-unproven")));
+  const next = setup({}, (prefix) => { seed(prefix); writeFileSync(path.join(prefix, "root/.devos/sandbox/rollback-unproven"), ""); });
+  assert.equal(next.r.status, 1);
+  assert.equal(next.r.stderr, "sandboxd-install-failed previous-unproven\n");
+  assert.ok(!next.calls.some((c) => c.startsWith("docker build") || c.startsWith("systemctl")));
   // A proved stop still restores the previous install and removes this install's tags.
   const ok = setup({ NO_SOCKET: "1" }, seed);
   assert.equal(ok.r.stderr, "sandboxd-install-failed no-socket\n");
@@ -530,11 +536,13 @@ test("c2-b-ii-a-1 (Codex PR424-r3 (2)): a rollback that cannot prove the new lau
   assert.ok(ok.calls.some((c) => /^docker rmi ghcr\.io\/devos\/sandbox-agent:i-[0-9]{14}-[0-9a-f]{8} /.test(c)));
 });
 
-test("c2-b-ii-a-1 (Codex PR424-r3 (3)): the unit's one-instance lock is in its own RuntimeDirectory, never in /run/lock", () => {
+test("c2-b-ii-a-1 (Codex PR424-r3 (3)): the unit's one-instance lock is in root's own directory, never in /run/lock or the RuntimeDirectory", () => {
   const unitText = readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8");
   const exec = unitText.split("\n").filter((l) => l.startsWith("ExecStart="));
   assert.equal(exec.length, 1);
-  assert.match(exec[0], /^ExecStart=\/usr\/bin\/flock --nonblock --conflict-exit-code 75 \/run\/devos-sandbox\/sandboxd\.lock /);
+  assert.match(exec[0], /^ExecStart=\/usr\/bin\/flock --nonblock --conflict-exit-code 75 \/root\/\.devos\/sandboxd\.lock /);
+  // Pre-review of c2-b-ii-a-1 (medium): systemd removes the RuntimeDirectory on every stop, so a lock there excludes nothing.
+  assert.ok(!exec[0].includes("/run/"));
   assert.ok(!unitText.split("\n").filter((l) => !l.startsWith("#")).some((l) => l.includes("/run/lock")));
   assert.ok(unitText.split("\n").includes("RuntimeDirectory=devos-sandbox"));
 });
