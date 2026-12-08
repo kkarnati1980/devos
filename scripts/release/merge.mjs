@@ -88,6 +88,20 @@ export function githubClient({ token, fetchImpl = fetch, timeoutMs = 30_000, ret
 // must report the same total; the listing ends only when exactly that many rows were read. A reply without a list in
 // `field`, a non-integer total, a changed total, an empty page before the total was reached, or more rows than the total
 // is "cannot run" (exit 2): a partial or shifting listing is never judged as the whole list.
+// A row is judged only when it has the shape its listing promises (Codex PR419-r2): a malformed row is never dropped by
+// a later filter, so it cannot leave an older green row from another listing to stand in for it.
+const ROW_SHAPES = {
+  check_runs: (r) => r !== null && typeof r === "object" && typeof r.name === "string" && typeof r.status === "string",
+  workflow_runs: (r) => r !== null && typeof r === "object" && Number.isInteger(r.id) && Number.isInteger(r.workflow_id) && typeof r.status === "string",
+};
+
+// Field order in a JSON reply carries no meaning (Codex PR419-r2 low): the two reads are compared on sorted keys.
+function canonical(v) {
+  if (Array.isArray(v)) return v.map(canonical);
+  if (v !== null && typeof v === "object") return Object.fromEntries(Object.keys(v).sort().map((k) => [k, canonical(v[k])]));
+  return v;
+}
+
 export async function readListing(gh, path, field, label) {
   const first = await readPages(gh, path, field, label);
   if (first.pages === 1) return first.rows; // one reply is one snapshot
@@ -100,7 +114,7 @@ export async function readListing(gh, path, field, label) {
   const firstIds = ids(first.rows);
   if (!firstIds.every(Number.isInteger) || new Set(firstIds).size !== firstIds.length) throw new CannotRun(`${label}: rows without a distinct id in a paged listing; refusing to judge a shifting list`);
   const second = await readPages(gh, path, field, label);
-  if (JSON.stringify(second.rows) !== JSON.stringify(first.rows)) throw new CannotRun(`${label}: the listing changed while it was read; refusing to judge a shifting list`);
+  if (JSON.stringify(canonical(second.rows)) !== JSON.stringify(canonical(first.rows))) throw new CannotRun(`${label}: the listing changed while it was read; refusing to judge a shifting list`);
   return second.rows;
 }
 
@@ -113,6 +127,8 @@ async function readPages(gh, path, field, label) {
     if (!Array.isArray(j?.[field]) || !Number.isInteger(j?.total_count) || j.total_count < 0) throw new CannotRun(`${label}: unexpected reply`);
     if (total === undefined) total = j.total_count;
     else if (j.total_count !== total) throw new CannotRun(`${label}: total changed from ${total} to ${j.total_count} while paging; refusing to judge a shifting list`);
+    const shapeOk = ROW_SHAPES[field] ?? (() => true);
+    if (!j[field].every(shapeOk)) throw new CannotRun(`${label}: a row without the expected fields; refusing to judge a malformed list`);
     rows.push(...j[field]);
     if (rows.length > total) throw new CannotRun(`${label}: ${rows.length} rows read but the listing claims ${total}; refusing to judge an inconsistent list`);
     if (rows.length === total) return { rows, pages: page };

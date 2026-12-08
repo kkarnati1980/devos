@@ -481,6 +481,20 @@ test("AT11 GI-3b: a newer failed pinned run seen in either listing is never hidd
     assert.ok(out.some((l) => l.startsWith("CANNOT RUN: check runs for")), out.join("\n"));
     assert.equal(merges(f).length, 0);
   }
+  // Codex PR419-r2: a malformed row inside a well-formed listing is never dropped by the app and name filter: cannot run.
+  for (const row of [{}, null, { name: "ci-gate" }, { status: "completed", conclusion: "success" }]) {
+    const f = fakeGitHub({ checkRuns: [...green, older], checkRunsAllReply: { total_count: 1, check_runs: [row] } });
+    const out = [];
+    assert.equal(await main(["7", "--dry-run"], { env: { GH_TOKEN: TOKEN }, fetchImpl: f.fetchImpl, log: (l) => out.push(l), sleep: async () => {} }), 2, JSON.stringify(row));
+    assert.ok(out.some((l) => l.startsWith("CANNOT RUN: check runs for")), out.join("\n"));
+    assert.equal(merges(f).length, 0);
+  }
+  for (const row of [{}, { id: 1, status: "completed" }, { workflow_id: 1, status: "completed" }]) {
+    const f = fakeGitHub({ workflowRunsReply: { total_count: 1, workflow_runs: [row] } });
+    const out = [];
+    assert.equal(await main(["7", "--dry-run"], { env: { GH_TOKEN: TOKEN }, fetchImpl: f.fetchImpl, log: (l) => out.push(l), sleep: async () => {} }), 2, JSON.stringify(row));
+    assert.ok(out.some((l) => l.startsWith("CANNOT RUN: workflow runs for")), out.join("\n"));
+  }
   // Pre-review of PR417-r3: a malformed or short workflow-run listing is never judged as every workflow: cannot run, no merge.
   for (const bad of [{}, { total_count: 5, workflow_runs: [] }, { workflow_runs: [] }, { total_count: 0 }]) {
     const f = fakeGitHub({ workflowRunsReply: bad });
@@ -542,6 +556,10 @@ test("AT8/AT11 one listing reader, one green predicate: a shifting or over-long 
     [{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [{ ...pinned, conclusion: "failure" }] }],
   ] }), "check runs for", "check runs: conclusion only");
   await cannot(fakeGitHub({ workflowRunsReads: [wfRead1, [{ total_count: 101, workflow_runs: [...wf.slice(0, 99), { ...wf[99], run_attempt: 2 }] }, wfRead1[1]]] }), "workflow runs for", "workflow runs: run_attempt only");
+  // The same rows with their fields in another order agree (Codex PR419-r2 low).
+  const reordered = page1.map((r) => Object.fromEntries(Object.entries(r).reverse()));
+  const keyOrder = fakeGitHub({ checkRuns: [...green, pinned], checkRunsAllReads: [[{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [pinned] }], [{ total_count: 101, check_runs: reordered }, { total_count: 101, check_runs: [pinned] }]] });
+  assert.equal((await run(keyOrder, { dryRun: true })).code, 0);
   const wfTwice = fakeGitHub({ workflowRunsReads: [wfRead1] });
   assert.equal((await run(wfTwice, { dryRun: true })).code, 0);
   assert.equal(wfTwice.state.wfReadN, 1, "a paged workflow listing is read exactly twice");
