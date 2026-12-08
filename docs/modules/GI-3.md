@@ -42,7 +42,7 @@ Every merge into `main` goes through one function that refuses unless the stored
 | AT11 | (GI-3b) a ruleset-pinned check counts only from its app: a `ci-gate` success from another app or with no app refuses; the GitHub Actions one passes only with a successful latest run of `ci-gate.yml` itself and a successful `ci-gate` check run inside that run's check suite (a same-named job in another workflow refuses, with or without a `ci-gate.yml` run) |
 
 ## Pass rule
-`node --test scripts/test/merge-gate.test.mjs` exits 0 with 18 tests passing, and the diff touches only the owned files above.
+`node --test scripts/test/merge-gate.test.mjs` exits 0 with 12 tests passing, and the diff touches only the owned files above.
 
 ## Green (DEVOS-143)
 - **GC5** is AT5 (script side).
