@@ -251,7 +251,7 @@ test("a paid bad verdict is priced and tagged from its reported usage, never the
 test("a run store failing after the call never throws: one call, a final result, the paid verdict in the result", async () => {
   // The cost step writes only through M1.5 `addCostOnce` (design note "Each write is done once by the store" (a)), so its
   // failure hook is `failAddCostOnceTimes`.
-  for (const hook of ["failTelemetryTimes", "failAddCostOnceTimes", "failFinishOpenTimes"]) {
+  for (const hook of ["failAddTelemetryOnceTimes", "failAddCostOnceTimes", "failFinishOpenTimes"]) {
     for (const recordFails of [false, true]) {
       const store = seeded();
       store[hook] = 5;
@@ -285,7 +285,7 @@ test("a run store failing after the call never throws: one call, a final result,
   // The error event write failing (store fully down after the call) still returns the unstored verdict.
   const store = seeded();
   store.failAppendAt = 2; // the review-calling event (1st) succeeds, every later append fails
-  store.failTelemetryTimes = 5; store.failAddCostOnceTimes = 5; store.failFinishOpenTimes = 5;
+  store.failAddTelemetryOnceTimes = 5; store.failAddCostOnceTimes = 5; store.failFinishOpenTimes = 5;
   const out = await runReview(deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), async () => { throw new Error("db down"); }), job());
   assert.equal(out.status, "incomplete");
   assert.equal(out.outcome, "failed");
@@ -697,7 +697,7 @@ test("a repeat delivery never resumes an event within its lease: a live holder's
 test("a row ended by another actor before the bill is settled still gets its telemetry and cost, and keeps its end", async () => {
   for (const recordFails of [false, true]) {
     const store = seeded();
-    store.failTelemetryTimes = 1;
+    store.failAddTelemetryOnceTimes = 1;
     let calls = 0;
     const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
     const first = await runReview(deps(store, call, recordFails ? async () => { throw new Error("db down"); } : async () => {}), job());
@@ -861,7 +861,7 @@ test("pre-review v3-2 (3): a verdict stored on a row another actor failed during
   assert.equal(store.events.length, n);
   // The same with the bill unfinished (telemetry failed on the first delivery): the redelivery settles it, keeps the end.
   const s2 = seeded();
-  s2.failTelemetryTimes = 1;
+  s2.failAddTelemetryOnceTimes = 1;
   const call2 = async () => { s2.runs.get("run-1").status = "failed"; return { status: "verdict", usage: U, verdict: PASS }; };
   assert.equal((await runReview(deps(s2, call2), job())).status, "incomplete");
   assert.deepEqual(await runReview(deps(s2, call2), job()), { status: "already_finished", runStatus: "failed" });
@@ -1169,7 +1169,7 @@ test("pre-review v4-2 (1): a redelivered answer whose store is refused reports r
   const d2 = { ...deps(s2, call, exists), verdictAt: (...a) => lookup(...a) };
   await runReview(d2, job());
   lookup = async () => ({ ...PASS, verdict: "CHANGES_REQUESTED" });
-  s2.addTelemetry = async () => { throw new Error("db down"); };
+  s2.addTelemetryOnce = async () => { throw new Error("db down"); };
   const mid = await runReview(d2, job());
   assert.equal(mid.status, "incomplete");
   assert.equal(mid.outcome, "failed");
@@ -1486,14 +1486,14 @@ test("Codex PR411-r3 (1): a row cancelled during an ordinary redelivery's bill g
   // The first store is refused and the bill's telemetry write fails, so the run is left open for a redelivery.
   const store = seeded();
   let records = 0;
-  store.failTelemetryTimes = 1;
+  store.failAddTelemetryOnceTimes = 1;
   const first = await runReview(deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), async () => { records++; throw new Error("db down"); }), job());
   assert.equal(first.status, "incomplete");
   assert.equal(records, 1);
   // The redelivery settles the bill; another actor cancels the row while it does. The store accepts now, but an ordinary
   // redelivery never stores an error's paid verdict, whatever the row's status: only KK's retry (`storeRetry`) does.
-  const add = store.addTelemetry.bind(store);
-  store.addTelemetry = async (...a) => { store.runs.get("run-1").status = "cancelled"; return add(...a); };
+  const add = store.addTelemetryOnce.bind(store);
+  store.addTelemetryOnce = async (...a) => { store.runs.get("run-1").status = "cancelled"; return add(...a); };
   const rows = [];
   const again = await runReview(deps(store, async () => { throw new Error("no call"); }, async (r) => { records++; rows.push(r); }), job());
   assert.equal(again.status, "failed");
@@ -1528,5 +1528,27 @@ test("pre-review 1 of v6-2 (low 4): an unknown outcome write stores the verdict 
     } finally { Date.now = realNow; }
     assert.ok(markerDone);
     assert.equal(rows.length, pastLease ? 0 : 1, `pastLease=${pastLease}`);
+  }
+});
+
+test("pre-review 1 of v6-2 (medium): a delivery suspended after seq 2 writes no second telemetry or error row once a redelivery finished the run", async () => {
+  for (const [method, answer] of [["addTelemetryOnce", { status: "verdict", usage: U, verdict: PASS }], ["recordErrorOnce", { status: "error", reason: "service_error" }]]) {
+    const store = seeded();
+    const orig = store[method].bind(store);
+    let redelivered = null;
+    let suspended = false;
+    // The first delivery is suspended just before this write (past every lease); a redelivery runs to the end meanwhile.
+    store[method] = async (...a) => {
+      if (!suspended) { suspended = true; redelivered = await runReview(deps(store, async () => assert.fail("no second call")), job()); }
+      return orig(...a);
+    };
+    const first = await runReview(deps(store, async () => answer), job());
+    assert.ok(redelivered, method);
+    assert.equal(redelivered.status, method === "addTelemetryOnce" ? "succeeded" : "failed", method);
+    // The suspended delivery's write finds the row already there, and its next event append loses the seq: it stops.
+    assert.equal(first.status, "incomplete", method);
+    assert.equal(store.telemetry.length, method === "addTelemetryOnce" ? 1 : 0, method);
+    assert.equal(store.errors.length, method === "recordErrorOnce" ? 1 : 0, method);
+    assert.equal(store.costs.length, 1, method);
   }
 });

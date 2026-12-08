@@ -330,7 +330,7 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
   if (next === "telemetry") {
     const u = bill.usage;
     if (!u) next = "cost";
-    else if (!(await step(() => store.addTelemetry(runId, {
+    else if (!(await step(() => store.addTelemetryOnce(runId, {
       turn: 1, model: u.model, inputTokens: u.inputTokens, outputTokens: u.outputTokens,
       cacheReadTokens: u.cacheReadTokens, cacheWriteTokens: u.cacheWriteTokens, contextTokens: u.inputTokens + u.cacheReadTokens, tag: bill.tag,
     }), "cost", TELEMETRY_DONE))) return null;
@@ -379,7 +379,7 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
   if (next === "error-row" && !(await step(async () => {
     // A row already ended `failed` has its error row (whoever ended it wrote that first): none is added to it.
     if ((await store.loadRun(runId))?.status === "failed") return;
-    await store.recordError(runId, errorTypeOf(outcome), reasonOf(outcome), false, true);
+    await store.recordErrorOnce(runId, errorTypeOf(outcome), reasonOf(outcome), false, true);
   }, "end", ERROR_RECORDED))) return null;
   // A row another actor already ended (cancelled, limit_hit, or an error row ended `failed`) keeps its end: only the bill,
   // the verdict and the error row are settled for it.
