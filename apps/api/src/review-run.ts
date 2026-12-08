@@ -287,8 +287,8 @@ const errorTypeOf = (o: Outcome): RunErrorType => (ERROR_TYPES.has(o.payload.err
  * Design note "A row is ended once, while it is open, and a verdict is this run's only when its own store accepted it"
  * (Codex PR403-r1): the end is M1.5's conditional `finishOpenRun`, the only end this module writes, so a row cancelled
  * or limit-stopped during the call keeps that end (its bill is still settled) and a `failed` row is never rewritten. An
- * error carrying a paid verdict (`store_failed`) retries that store after its bill and before its error row: only when
- * `record` accepts it does the run record `review-stored` and end `succeeded`. Any refusal, `review-verdict-exists`
+ * error carrying a paid verdict (`store_failed`) retries that store after its bill and before its error row only under KK's
+ * retry (`storeRetry`, c2-a-v6-2): only when `record` accepts it does the run record `review-stored` and end `succeeded`. Any refusal, `review-verdict-exists`
  * included (another run may hold that commit and round), leaves the error as the run's outcome.
  */
 async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st: State, errs: Errs, finish = true, errorRow = true, storeErr = false): Promise<{ seq: number; ended: boolean; outcome: Outcome } | null> {
@@ -352,9 +352,9 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
   }
   if (next === "verdict") {
     // A `store_failed` error's paid verdict is retried after its bill and before its error row (Codex PR403-r1).
-    // Codex PR411-r2 (1): an error's paid verdict is stored here only by the delivery that logged it, by any delivery
-    // while the row is open (the job continuing), or by KK's retry (`storeRetry`); an ordinary redelivery of an ended row
-    // settles only the bill and replays the logged failure, so the queue dead-letters it again.
+    // c2-a-v6-2 (note (a) of "A side effect is gated only by what cannot change before it happens"): an error's paid
+    // verdict is stored here only under KK's retry (`storeRetry`); every other delivery settles only the bill and replays
+    // the logged failure, so the queue dead-letters it again.
     const unstored = outcome.type === "error" && storeErr ? unstoredOf(outcome) : undefined;
     next = "error-row";
     if (unstored) {
@@ -451,7 +451,8 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   const marker = { status: CALL_STARTED, headSha, round, delivery: randomUUID() };
   // Design note "A call is sent only inside its marker's deadline" (Codex PR411-r1 (1)): the deadline is timed on this
   // delivery's own clock from just before the marker's `ts` is taken, so it never ends later than `ts + REVIEW_TIMEOUT_MS`.
-  // A repeat delivery takes over only after `ts + MARKER_LEASE_MS` (the deadline plus `RESUME_LEASE_MS`), so a worker that
+  // A repeat delivery takes over only after `ts + MARKER_LEASE_MS` (the deadline, the answer window, the drain and
+  // `RESUME_LEASE_MS`), so a worker that
   // stalls anywhere between the marker and its send (the start, the lookup's await) sends nothing once a redelivery may
   // have written `review-interrupted`.
   const clock = deps.clock ?? (() => performance.now());
