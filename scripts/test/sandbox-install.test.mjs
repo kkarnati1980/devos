@@ -1,7 +1,7 @@
 // M3.1 c2-b-ii-a (docs/modules/M3.1.md, decisions A–D): scripts/server/install-sandboxd.sh against a recording fake
 // `docker` and `systemctl` under a temporary prefix. The fake `docker cp` copies the real node binary and the real built
 // package, so the catalogue step runs the package's own readCatalogue.
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
@@ -18,8 +18,12 @@ const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
 const SPAWN_LIMIT_MS = 45_000;
 
 /** A fake docker: every call is logged; `FAIL` names a subcommand that exits 1, `FAIL_NET` fails `network …`, and `DIGESTS=none` reports an image ID only. */
+/** Every run's temporary directory (each holds a copy of node) is removed when the suite ends. */
+const made = [];
+after(() => { for (const d of made) rmSync(d, { recursive: true, force: true }); });
 function setup(env = {}, pre = () => {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "devos-install-"));
+  made.push(dir);
   const bin = path.join(dir, "bin");
   mkdirSync(bin);
   const log = path.join(dir, "calls.log");
@@ -27,6 +31,12 @@ function setup(env = {}, pre = () => {}) {
 echo "docker $*" >> "${log}"
 echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG others=$(env | sed -n 's/^\\(DOCKER_[A-Z_]*\\|BUILDX_[A-Z_]*\\|BUILDKIT_[A-Z_]*\\)=.*/\\1/p' | grep -vx 'DOCKER_HOST\\|DOCKER_CONFIG' | sort | tr '\\n' ,)" >> "${log}.env"
 [ "$1" = "$FAIL" ] && exit 1
+# The restart sweep a halt runs (Codex PR428-r2 (1)). The launcher's Docker driver passes no environment, so the case is
+# read from files setup writes: sweep-id names one labelled container, sweep-fail fails its listing.
+if [ "$1" = ps ]; then [ -e "${dir}/sweep-fail" ] && exit 1; [ -e "${dir}/sweep-id" ] && cat "${dir}/sweep-id"; exit 0; fi
+if [ "$1" = inspect ] && [ "$3" = container ]; then printf '%s 11111111-2222-4333-8444-555555555555 "2026-12-08T10:00:00Z"\n' "$(cat "${dir}/sweep-id")"; exit 0; fi
+# KILL_AT_OLD_RMI: the installer is sent SIGTERM while it releases the previous install's tags (after the record).
+if [ "$1" = rmi ] && [ -n "$KILL_AT_OLD_RMI" ]; then case "$*" in *i-20261201000000-0000abcd*) kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1 ;; esac; fi
 if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) exit 1 ;; esac; fi
 [ "$1" = network ] && [ -n "$FAIL_NET" ] && exit 1
 if [ "$1" = network ] && [ "$5" = devos-sb-egress ]; then
@@ -100,13 +110,16 @@ exit 0
   // With -s (the RuntimeDirectory's extended entries, Codex PR426-r2 (1)) it prints RUNDIR_ACL_OUT instead.
   writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
   for (const f of ["docker", "systemctl", "getfacl"]) chmodSync(path.join(bin, f), 0o755);
+  if (env.SWEEP_ID) writeFileSync(path.join(dir, "sweep-id"), `${env.SWEEP_ID}\n`);
+  if (env.SWEEP_FAIL) writeFileSync(path.join(dir, "sweep-fail"), "");
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails
   // its case by name instead of holding the worker (node:test's own limit cannot interrupt a synchronous body, so this one
   // is the real bound). STDERR (PR428-r1 (5)) runs the installer with stderr closed
   // (`closed`) or a pipe whose reader has gone (`broken`, so a write raises SIGPIPE).
-  const { STDERR, ...rest } = env;
-  const wrap = { closed: 'exec 2>&-; exec bash "$0"', broken: 'exec 2> >(exec true); wait $!; exec bash "$0"' }[STDERR];
+  // STDOUT does the same for stdout (Codex PR428-r2 (2)).
+  const { STDERR, STDOUT, ...rest } = env;
+  const wrap = { closed: 'exec 2>&-; exec bash "$0"', broken: 'exec 2> >(exec true); wait $!; exec bash "$0"', "out-closed": 'exec 1>&-; exec bash "$0"', "out-broken": 'exec 1> >(exec true); wait $!; exec bash "$0"' }[STDERR ?? (STDOUT && `out-${STDOUT}`)];
   const r = spawnSync("bash", wrap ? ["-c", wrap, SCRIPT] : [SCRIPT], {
     encoding: "utf8",
     timeout: SPAWN_LIMIT_MS,
@@ -528,4 +541,47 @@ test("c2-b-ii-a-1b (Codex PR428-r1 (5)): a closed or broken stderr never skips t
     assert.ok(!sysCalls(calls).some((c) => c.startsWith("systemctl start")), STDERR);
     assert.ok(releasedOwnTags(calls), STDERR);
   }
+});
+
+test("c2-b-ii-a-1b (Codex PR428-r2 (1)): a halt after a proved stop reaps the stopped launcher's runs with its restart sweep", { timeout: 60_000 }, () => {
+  const ID = "d".repeat(64);
+  const { r, calls, unit } = setup({ NO_SOCKET: "1", SWEEP_ID: ID }, seedPrevious);
+  assert.equal(r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halted\n");
+  const at = (re) => calls.findIndex((c) => re.test(c));
+  const lastStop = calls.lastIndexOf("systemctl stop devos-sandboxd");
+  assert.ok(at(/^docker ps -a -q --no-trunc --filter label=io\.devos\.sandbox\.run$/) > lastStop);
+  // The unit is already disabled and removed when the sweep starts (a reboot during it starts nothing).
+  assert.ok(at(/^docker ps -a -q /) > calls.lastIndexOf("systemctl daemon-reload"));
+  assert.ok(calls.includes(`docker rm -f ${ID}`), calls.filter((c) => c.startsWith("docker")).slice(-6).join("\n"));
+  assert.ok(calls.some((c) => /^docker network ls -q --no-trunc --filter label=io\.devos\.sandbox\.run$/.test(c)));
+  assert.ok(!existsSync(unit));
+  // A sweep that is not complete says so with its own fixed line, and the halt still finishes.
+  const bad = setup({ NO_SOCKET: "1", SWEEP_FAIL: "1" }, seedPrevious);
+  assert.equal(bad.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-unswept\nsandboxd-install-halted\n");
+  assert.deepEqual(sysCalls(bad.calls).slice(-2), ["systemctl disable devos-sandboxd", "systemctl daemon-reload"]);
+  // A halt before the swap sweeps with the staged build, and a stop that was never proved sweeps nothing: that launcher
+  // may still run its runs.
+  const early = setup({ RUNDIR_ACL_OUT: "user:nobody:rwx\n", SWEEP_ID: ID }, (prefix) => { seedPrevious(prefix); mkdirSync(path.join(prefix, "run/devos-sandbox"), { recursive: true }); });
+  assert.equal(early.r.stderr, "sandboxd-install-failed run-dir-acl\nsandboxd-install-halted\n");
+  assert.ok(early.calls.includes(`docker rm -f ${ID}`));
+  for (const env of [{ SYSTEMCTL_FAIL: "stop", SWEEP_ID: ID }, { NO_SOCKET: "1", FAIL_SECOND_STOP: "1", SWEEP_ID: ID }]) {
+    const u = setup(env, seedPrevious);
+    assert.equal(u.r.status, 1, JSON.stringify(env));
+    assert.ok(!u.calls.some((c) => c.startsWith("docker ps")), JSON.stringify(env));
+    assert.ok(!u.calls.includes(`docker rm -f ${ID}`), JSON.stringify(env));
+  }
+});
+
+test("c2-b-ii-a-1b (Codex PR428-r2 (2)): once the record is written the install succeeds, whatever happens to stdout or a signal", { timeout: 60_000 }, () => {
+  for (const STDOUT of ["closed", "broken"]) {
+    const { r, unit } = setup({ STDOUT }, seedPrevious);
+    assert.equal(r.status, 0, `${STDOUT}: ${r.stderr}`);
+    assert.equal(r.stderr, "", STDOUT);
+    assert.ok(existsSync(unit), STDOUT);
+  }
+  const killed = setup({ KILL_AT_OLD_RMI: "1" }, seedPrevious);
+  assert.equal(killed.r.status, 0, killed.r.stderr);
+  assert.match(killed.r.stdout, /^sandboxd-install-ok /);
+  assert.ok(existsSync(killed.unit));
+  assert.ok(!sysCalls(killed.calls).some((c) => c.startsWith("systemctl disable")));
 });

@@ -89,11 +89,34 @@ halt() {
   trap '' INT TERM HUP
   HALT=0
   set +e
-  if stopped; then INSTALLED=0; fi
+  # Codex PR428-r2 (1), design note "A launcher this install stopped has its runs reaped by this install": only a running
+  # launcher owns its runs' timers and cleanup, and the next launcher's restart sweep is what reaps them after a stop
+  # (decision 8). A halt leaves no next launcher, so after a proved stop it runs that same restart sweep itself (the built
+  # package's `restartSweep`, every labelled container and network at any age, every Docker call bounded), and a sweep that
+  # is not complete adds the fixed line `sandboxd-install-unswept`. A stop not proved sweeps nothing: that launcher may still
+  # run, and it still owns its runs.
+  # Pre-review of the PR428-r2 fix (low 2): the unit is disabled and removed before the sweep, so a reboot during it
+  # starts nothing.
+  local reap_after=0
+  if stopped; then INSTALLED=0; reap_after=1; fi
   sc disable devos-sandboxd
   rm -f "$UNIT" "$UNIT.tmp"
   sc daemon-reload
+  if [ "$reap_after" = 1 ]; then reap || say "sandboxd-install-unswept"; fi
   say "sandboxd-install-halted"
+}
+# The restart sweep of the build this install extracted, wherever the swap left its node and package (staged, or already
+# moved under $ROOT). Exits 0 only when every labelled object was listed and removed.
+reap() {
+  local node app
+  for node in "$STAGE/node" "$ROOT/node"; do [ -f "$node" ] && break; done
+  for app in "$STAGE/app" "$ROOT/app"; do [ -f "$app/dist/index.js" ] && break; done
+  [ -f "$node" ] && [ -f "$app/dist/index.js" ] || return 1
+  SWEEP_DOCKER="$DOCKER" timeout --kill-after=10 600 "$node" --input-type=module -e '
+    const { restartSweep, dockerCli, SWEEP_LISTING_OUTPUT } = await import(process.argv[1]);
+    const r = await restartSweep({ docker: dockerCli(process.env.SWEEP_DOCKER), sweepDocker: dockerCli(process.env.SWEEP_DOCKER, SWEEP_LISTING_OUTPUT), log: () => {} });
+    process.exit(r.failed === 0 ? 0 : 3);
+  ' "$app/dist/index.js" >/dev/null 2>&1
 }
 INSTALLED=0
 EXTRACT=""
@@ -118,6 +141,8 @@ export DOCKER_CONFIG="$STAGE/docker-config"
 # removes its own tags here.
 BUILD="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 cleanup() {
+  # Pre-review of the PR428-r2 fix (low 1): nothing in the EXIT trap decides the exit status.
+  set +e
   rm -rf "$STAGE"
   # Codex PR426-r3 (3): only a container this install created, by its own name, is removed.
   if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
@@ -254,8 +279,11 @@ trap '' INT TERM HUP
 # removed first, so the write never follows what was left there.
 { rm -f "$REC.tmp" && printf '%s\n' "$BUILD" > "$REC.tmp" && mv -fT "$REC.tmp" "$REC" && [ -f "$REC" ] && [ ! -L "$REC" ]; } 2>/dev/null || fail record
 HALT=0
-trap 'fail interrupted' INT TERM HUP
+# Codex PR428-r2 (2): from the record on, the install has succeeded and the launcher serves, so nothing may turn it into a
+# failure: signals stay ignored to the end (the old-tag release is bounded by `d 60`), and the success line is best effort
+# (a closed or broken stdout never makes the exit status 1). The exit status is the result; the line only reports it.
 if [ -n "$PREV_BUILD" ] && [ "$PREV_BUILD" != "$BUILD" ]; then
   d 60 rmi "ghcr.io/devos/sandbox-agent:$PREV_BUILD" "ghcr.io/devos/sandbox-egress:$PREV_BUILD" >/dev/null 2>&1 || true
 fi
-echo "sandboxd-install-ok agent=${AGENT#*@} egress=${EGRESS#*@}"
+printf '%s\n' "sandboxd-install-ok agent=${AGENT#*@} egress=${EGRESS#*@}" 2>/dev/null || true
+exit 0
