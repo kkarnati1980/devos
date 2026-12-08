@@ -395,7 +395,8 @@ test("DB: gateRead returns the run's status and its project's pause from one sta
   await assert.rejects(store.gateRead(""), /run-id-required/);
   // One statement: the gate's transaction runs the timeout setting and exactly one read.
   const seen = [];
-  const spy = new PrismaRunStore({ $transaction: (fn, o) => db.$transaction((tx) => fn(new Proxy(tx, { get: (t, k) => { if (k === "$queryRaw" || k === "$executeRaw") return (...a) => { seen.push(a[0].join("?")); return t[k](...a); }; if (k === "run" || k === "project") seen.push(String(k)); return t[k]; } })), o) });
+  // The transaction client handed to the store exposes only the raw query: any model call would throw.
+  const spy = new PrismaRunStore({ $transaction: (fn, o) => db.$transaction((tx) => fn({ $queryRaw: (q, ...v) => { seen.push(q.join("?")); return tx.$queryRaw(q, ...v); } }), o) });
   await spy.gateRead(f.runId);
   assert.equal(seen.length, 2);
   assert.match(seen[1], /FROM run r JOIN project p/);
