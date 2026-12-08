@@ -302,7 +302,7 @@ test("c2-b (Codex PR391-r2, PR391-r4, design note \"Restart cleanup needs nothin
   assert.ok(src.indexOf("for (const e of held) log(e);") > binds, "held sweep lines are written after the key and bind sweeps");
   assert.match(src, /^  const keysFailed = sweepKeyDirs\(paths\.keyRoot\);$/m);
   assert.match(src, /^  const bindFailed = sweepBindDirs\(paths\.socket\);$/m);
-  const judged = src.indexOf('  if (swept === null || swept.failed > 0) {\n    await failStart("sweep");\n  }\n  if (keysFailed > 0) {\n    await failStart("keys");\n  }');
+  const judged = src.indexOf('  if (swept === null || swept.failed > 0) {\n    await failStart("sweep");\n  }\n  if (keysFailed > 0 || !ensureKeyRoot(paths.keyRoot)) {\n    await failStart("keys");\n  }');
   assert.ok(judged > binds && judged < catalogue, "the start is judged only after every cleanup step ran, and before the catalogue");
   assert.equal(src.indexOf("await failStart("), judged + "  if (swept === null || swept.failed > 0) {\n    ".length, "no failure stops the start before every cleanup step ran");
   assert.match(src, /process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason \}\)\}\\n`, \(\) => \{\n      try \{ process\.stdout\.write\("", \(\) => process\.exit\(1\)\); \} catch \{ process\.exit\(1\); \}/);
@@ -422,6 +422,10 @@ test("c2-b-ii: the real start-up with a good catalogue publishes the socket at m
   await until(() => existsSync(s.paths.socket));
   assert.equal(statSync(s.paths.socket).mode & 0o777, 0o660);
   assert.ok(statSync(s.paths.socket).isSocket());
+  // The key root is made at start, the launcher's own, mode exactly 0711 (no setgid, no group bits).
+  const kr = statSync(s.paths.keyRoot);
+  assert.ok(kr.isDirectory());
+  assert.deepEqual([kr.uid, kr.mode & 0o7777], [process.getuid(), 0o711]);
   const answer = await new Promise((resolve, reject) => {
     const c = connect(s.paths.socket);
     let buf = "";

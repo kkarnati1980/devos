@@ -1,7 +1,7 @@
 // M3.1-c1/c2-b: the host launcher's start-up (`devos-sandboxd`), run by `sandboxd-main.ts` with the host's paths. It is a
 // function of its paths only so that c2-b-ii's real entry-point start (sandbox-host.test.mjs) runs exactly this code
 // against a temporary directory and a fake `docker`; the service never takes a path from its environment.
-import { readFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { Launcher, restartSweep, type LauncherLog } from "./launcher.js";
 import { dockerCli, fileKeys, listenPrivate, sweepBindDirs, sweepKeyDirs, SWEEP_LISTING_OUTPUT } from "./host.js";
 import { KEY_RUN_ROOT } from "./plan.js";
@@ -56,6 +56,20 @@ const log = (e: LauncherLog): void => { try { process.stdout.write(`${JSON.strin
 // Pre-review of the #393 replacement (low): Linux writes stdio pipes synchronously, so a log sink that stops reading
 // would block a write. The restart sweep's lines are therefore held in memory and written only after the key and bind
 // sweeps ran, so no blocked write can keep a key copy on disk.
+/**
+ * Pre-review 1 of c2-b-ii-a (high): the key root is made at every start (`/run` is tmpfs and `RuntimeDirectory` makes only
+ * its parent), owned by the launcher, mode exactly 0711: no group bits, and `chmod` clears the setgid bit a directory
+ * made under the 2750 parent inherits. A key root that is not a real directory of this uid fails the start (`keys`).
+ */
+export function ensureKeyRoot(keyRoot: string): boolean {
+  try {
+    try { mkdirSync(keyRoot, { mode: 0o700 }); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") return false; }
+    const st = lstatSync(keyRoot);
+    if (!st.isDirectory() || st.uid !== process.getuid?.()) return false;
+    chmodSync(keyRoot, 0o711);
+    return (lstatSync(keyRoot).mode & 0o7777) === 0o711;
+  } catch { return false; }
+}
 /** Runs the start-up: every cleanup, then the judged start, then the catalogue, then listen (see the notes above). */
 export async function startSandboxd(paths: SandboxdPaths): Promise<void> {
   const held: LauncherLog[] = [];
@@ -68,7 +82,7 @@ export async function startSandboxd(paths: SandboxdPaths): Promise<void> {
   if (swept === null || swept.failed > 0) {
     await failStart("sweep");
   }
-  if (keysFailed > 0) {
+  if (keysFailed > 0 || !ensureKeyRoot(paths.keyRoot)) {
     await failStart("keys");
   }
   let catalogue: unknown = null;
