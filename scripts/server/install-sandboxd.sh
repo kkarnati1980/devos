@@ -49,6 +49,8 @@ sc() { timeout --kill-after=10 120 "$SYSTEMCTL" "$@" >/dev/null 2>&1; }
 # no previous install is left stopped and disabled, so a broken launcher never restart-loops. Best effort: it never fails.
 rollback() {
   ROLLBACK=0
+  # Pre-review 2 (low): best effort means no step may end it, so `set -e` is off for the rest of the script (it exits next).
+  set +e
   sc stop devos-sandboxd || true
   local f
   for f in node app catalogue.json; do
@@ -70,6 +72,8 @@ flock -n 9 || fail locked
 STAGE="$(mktemp -d "$ROOT/.stage-XXXXXX")"
 cleanup() { rm -rf "$STAGE"; d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
+# Pre-review 2 (low): a signal is a failure too, so after the stop it rolls back like any other.
+trap 'fail interrupted' INT TERM HUP
 
 # Decision D: the group, then the CLI's answer for a missing object.
 if [ -z "$P" ]; then getent group devos-sandbox >/dev/null || groupadd --system devos-sandbox || fail group; fi
@@ -97,7 +101,7 @@ timeout 30 "$STAGE/node" --version >/dev/null 2>&1 || fail node-version
 
 # Decision C: the images, under their catalogue names (local tags, never pushed or pulled).
 d 1800 build -q -f "$REPO/packages/sandbox/proxy.Dockerfile" --build-arg "NODE_IMAGE=$NODE_ALPINE" -t ghcr.io/devos/sandbox-egress "$REPO" >/dev/null 2>&1 || fail build-proxy
-d 1800 build -q -f "$REPO/scripts/server/sandboxd/role.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t ghcr.io/devos/sandbox-agent "$REPO" >/dev/null 2>&1 || fail build-role
+d 1800 build -q -f "$REPO/scripts/server/sandboxd/role.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t ghcr.io/devos/sandbox-agent "$REPO/scripts/phase0/agent-spike" >/dev/null 2>&1 || fail build-role
 digest() {
   local out
   out="$(d 60 image inspect --format '{{index .RepoDigests 0}}' "$1" 2>/dev/null)" || fail no-local-digest
@@ -135,6 +139,10 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 [ ! -e "$ROOT/node" ] || HAD_PREVIOUS=1
 ROLLBACK=1
 sc stop devos-sandboxd || true
+# Pre-review 2 (low): a stop that failed (a hung stop job cut by its timeout) leaves the old launcher serving, and its socket
+# would pass the check below; an unknown unit (a fresh host) reports inactive, which is fine.
+state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null || true)"
+case "$state" in active|activating|deactivating|reloading) fail stop ;; esac
 rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old"
 mkdir -p "$(dirname "$UNIT")" || fail unit
 [ ! -e "$UNIT" ] || cp -p "$UNIT" "$UNIT.old" || fail unit

@@ -55,6 +55,7 @@ exit 0
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
 echo "systemctl $*" >> "${log}"
 [ "$1" = "$SYSTEMCTL_FAIL" ] && exit 1
+[ "$1" = is-active ] && { printf '%s\n' "\${IS_ACTIVE:-inactive}"; [ "\${IS_ACTIVE:-inactive}" = active ] && exit 0; exit 3; }
 if [ "$1" = enable ] && [ -z "$NO_SOCKET" ]; then
   mkdir -p "${path.dirname(sock)}" && python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${sock}"
 fi
@@ -205,4 +206,51 @@ test("c2-b-ii-a (pre-review 1, medium): a failed upgrade restores the previous u
   assert.notEqual(readFileSync(path.join(ok.root, "catalogue.json"), "utf8"), "old-catalogue");
   assert.deepEqual(readdir(ok.root), ["app", "catalogue.json", "node"]);
   assert.ok(!existsSync(`${ok.unit}.old`));
+});
+
+test("c2-b-ii-a (pre-review 2, low): a launcher still running after the stop fails the install and restores the previous one", { timeout: 60_000 }, () => {
+  const seed = (prefix) => {
+    const root = path.join(prefix, "root/.devos/sandbox");
+    mkdirSync(path.join(root, "app"), { recursive: true });
+    writeFileSync(path.join(root, "node"), "old-node");
+    writeFileSync(path.join(root, "catalogue.json"), "old-catalogue");
+  };
+  const { r, calls, root } = setup({ IS_ACTIVE: "active" }, seed);
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "sandboxd-install-failed stop\n");
+  assert.equal(readFileSync(path.join(root, "node"), "utf8"), "old-node");
+  assert.equal(readFileSync(path.join(root, "catalogue.json"), "utf8"), "old-catalogue");
+  assert.ok(!calls.includes("systemctl enable --now devos-sandboxd"));
+});
+
+/** The paths a .dockerignore excludes (its `!` lines re-include exact paths only), enough for this repo's file. */
+function ignored(rel, patterns) {
+  let out = false;
+  for (const raw of patterns) {
+    const neg = raw.startsWith("!");
+    const pat = neg ? raw.slice(1) : raw;
+    const segs = rel.split("/");
+    const hit = pat.startsWith("**/") ? segs.includes(pat.slice(3)) : rel === pat || rel.startsWith(`${pat}/`);
+    if (hit) out = !neg;
+  }
+  return out;
+}
+
+test("c2-b-ii-a (pre-review 2, high): every COPY source of the three images is in the build context the installer passes", () => {
+  const script = readFileSync(SCRIPT, "utf8");
+  const builds = [...script.matchAll(/build -q -f "\$REPO\/([^"]+)" .* -t \S+ "\$REPO(\/[^"]*)?"/g)];
+  assert.equal(builds.length, 3);
+  for (const [, dockerfile, ctxRel] of builds) {
+    const ctx = path.join(REPO, ctxRel ?? "");
+    const own = path.join(ctx, ".dockerignore");
+    const patterns = existsSync(own) ? readFileSync(own, "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#")) : [];
+    const df = readFileSync(path.join(REPO, dockerfile), "utf8");
+    for (const m of df.matchAll(/^COPY (?!--from)(.+)$/gm)) {
+      const srcs = m[1].trim().split(/\s+/).slice(0, -1);
+      for (const src of srcs) {
+        assert.ok(existsSync(path.join(ctx, src)), `${dockerfile}: ${src} is not in its context`);
+        assert.ok(!ignored(src, patterns), `${dockerfile}: ${src} is excluded by ${own}`);
+      }
+    }
+  }
 });
