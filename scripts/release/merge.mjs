@@ -339,7 +339,7 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   if (runs.length === 0) reasons.push("no CI check runs on the head SHA");
   for (const r of runs) {
     if (r.status !== "completed") red.push({ check: r.name, msg: `check "${r.name}" is ${r.status}` });
-    else if (!OK_CONCLUSIONS.has(r.conclusion)) red.push({ check: r.name, suite: r.check_suite?.id, failed: r.conclusion === "failure", msg: `check "${r.name}" concluded ${r.conclusion}` });
+    else if (!OK_CONCLUSIONS.has(r.conclusion)) red.push({ check: r.name, suite: r.check_suite?.id, completedAt: r.completed_at, failed: r.conclusion === "failure", msg: `check "${r.name}" concluded ${r.conclusion}` });
   }
   if (runs.length > 0 && !runs.some((r) => r.conclusion === "success")) reasons.push("no CI check run succeeded");
   const workflows = await latestWorkflowRuns(gh, repo, sha);
@@ -350,24 +350,22 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   // GI-3b (Codex PR409-r1): a check the `main` ruleset pins to an app counts only when that app posted it, as GitHub
   // judges it; a same-named run from any other app is ignored here.
   const pins = rulesetPins(config);
-  // Every same-named run from the pinned app must be a success, so the order GitHub lists them in never decides. A pinned
-  // check is read on its own with `filter=all` (Codex PR414-r1), since `filter=latest` can hide a same-named run in another
-  // check suite; inside one suite only its newest run counts (a re-run attempt supersedes the earlier one).
+  // A pinned check is judged as the ruleset judges it (Codex PR414-r2): the newest run (highest id) from the pinned app
+  // must be a success. A superseded run in an older suite (a cancelled job of a re-opened PR's earlier run) no longer
+  // counts, and only the newest run is needed, so GitHub's 1,000-suite window on the listing cannot hide what decides.
+  // It is read on its own with `filter=all` (Codex PR414-r1), so `filter=latest` cannot choose for us. Runs whose ids
+  // tie for newest (or carry no id) must all succeed (fail closed).
   for (const name of config.requiredCheckRuns) {
     const pin = pins.get(name);
     let found = runs.filter((x) => x.name === name && (pin === undefined || x.app?.id === pin));
     if (pin !== undefined) {
-      const newest = new Map();
-      for (const x of await allCheckRuns(gh, repo, sha, `check_name=${encodeURIComponent(name)}&filter=all`)) {
-        if (x.name !== name || x.app?.id !== pin) continue;
-        const key = Number.isInteger(x.check_suite?.id) ? x.check_suite.id : `no-suite-${x.id}`;
-        const prev = newest.get(key);
-        if (!prev || (Number.isInteger(x.id) ? x.id : -1) > (Number.isInteger(prev.id) ? prev.id : -1)) newest.set(key, x);
-      }
-      found = [...newest.values()];
+      const own = (await allCheckRuns(gh, repo, sha, `check_name=${encodeURIComponent(name)}&filter=all`)).filter((x) => x.name === name && x.app?.id === pin);
+      const idOf = (x) => (Number.isInteger(x.id) ? x.id : -1);
+      const top = Math.max(-1, ...own.map(idOf));
+      found = own.filter((x) => idOf(x) === top);
     }
     if (found.length === 0) reasons.push(pin === undefined ? `required check "${name}" has not reported on the head SHA` : `required check "${name}" has not reported on the head SHA from app ${pin}, as the main ruleset requires`);
-    for (const r of found) if (r.conclusion !== "success") red.push({ check: name, suite: r.check_suite?.id, required: true, failed: r.conclusion === "failure", msg: `required check "${name}" is ${r.conclusion ?? r.status}, not success` });
+    for (const r of found) if (r.conclusion !== "success") red.push({ check: name, suite: r.check_suite?.id, completedAt: r.completed_at, required: true, failed: r.conclusion === "failure", msg: `required check "${name}" is ${r.conclusion ?? r.status}, not success` });
   }
 
   // 2. Codex PASS on this SHA (the review watcher's `codex-review` status, for this PR), and no other red status.
@@ -396,10 +394,16 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   // A red check run is set aside only when its check suite is the suite of the latest indexed run of the guard's (or,
   // while unbound, the aggregator's) own workflow file. A same-named check from another workflow, or one whose run the
   // index does not list yet, is never set aside (fail closed: an index lag refuses until it catches up).
+  // A re-run attempt reuses its suite (Codex PR414-r2), so the indexed run must also be completed and the check must have
+  // finished no later than that run was last updated: a check finished by a newer attempt than the index row shows refuses.
   const ownRun = (file) => workflows.find((w) => filePath(w.path) === file);
   const ownCheck = (x, name, file) => {
     const w = ownRun(file);
-    return x.check === name && w !== undefined && Number.isInteger(x.suite) && Number.isInteger(w.check_suite_id) && x.suite === w.check_suite_id;
+    if (x.check !== name || w === undefined || w.status !== "completed") return false;
+    if (!Number.isInteger(x.suite) || !Number.isInteger(w.check_suite_id) || x.suite !== w.check_suite_id) return false;
+    const done = typeof x.completedAt === "string" ? Date.parse(x.completedAt) : NaN;
+    const updated = typeof w.updated_at === "string" ? Date.parse(w.updated_at) : NaN;
+    return Number.isFinite(done) && Number.isFinite(updated) && done <= updated;
   };
   const setAside = (x) => disposed && (ownCheck(x, fg.check, fg.workflowPath) || isWf(x, fg.workflowPath) || (!aggregatorBound && x.failed && (ownCheck(x, fg.aggregatorCheck, fg.aggregatorWorkflowPath) || isWf(x, fg.aggregatorWorkflowPath))));
   for (const x of red) if (!setAside(x)) reasons.push(x.msg);

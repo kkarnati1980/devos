@@ -30,13 +30,13 @@ function fake(over = {}) {
     comments: [passComment()],
     checkRuns: [
       { name: "build", status: "completed", conclusion: "success" },
-      { name: "floor-guard", check_suite: { id: 502 }, status: "completed", conclusion: "success" },
-      { name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" },
+      { name: "floor-guard", check_suite: { id: 502 }, completed_at: "2026-11-13T09:00:00Z", status: "completed", conclusion: "success" },
+      { name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, completed_at: "2026-11-13T09:00:00Z", status: "completed", conclusion: "success" },
     ],
     workflowRuns: [
       { id: 1, workflow_id: 1, name: "ci", path: ".github/workflows/ci.yml", run_number: 1, status: "completed", conclusion: "success" },
-      { id: 2, workflow_id: 2, name: "floor-guard", path: ".github/workflows/floor-guard.yml", check_suite_id: 502, run_number: 1, status: "completed", conclusion: "success" },
-      { id: 3, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", check_suite_id: 503, run_number: 1, status: "completed", conclusion: "success" },
+      { id: 2, workflow_id: 2, name: "floor-guard", path: ".github/workflows/floor-guard.yml", check_suite_id: 502, updated_at: "2026-11-13T09:05:00Z", run_number: 1, status: "completed", conclusion: "success" },
+      { id: 3, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", check_suite_id: 503, updated_at: "2026-11-13T09:05:00Z", run_number: 1, status: "completed", conclusion: "success" },
     ],
     statuses: [{ context: "codex-review", state: "success", description: "Codex PASS (PR7-r2)", creator: WATCHER, updated_at: "2026-11-13T10:00:00Z" }],
     ...over,
@@ -76,13 +76,13 @@ const stubGuard = (report) => async ({ mainSha, sha }) => {
 const redGuard = (over = {}) => fake({
   checkRuns: [
     { name: "build", status: "completed", conclusion: "success" },
-    { name: "floor-guard", check_suite: { id: 502 }, status: "completed", conclusion: "failure" },
-    { name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "failure" },
+    { name: "floor-guard", check_suite: { id: 502 }, completed_at: "2026-11-13T09:00:00Z", status: "completed", conclusion: "failure" },
+    { name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, completed_at: "2026-11-13T09:00:00Z", status: "completed", conclusion: "failure" },
   ],
   workflowRuns: [
     { id: 1, workflow_id: 1, name: "ci", path: ".github/workflows/ci.yml", run_number: 1, status: "completed", conclusion: "success" },
-    { id: 2, workflow_id: 2, name: "floor-guard", path: ".github/workflows/floor-guard.yml", check_suite_id: 502, run_number: 1, status: "completed", conclusion: "failure" },
-    { id: 3, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", check_suite_id: 503, run_number: 1, status: "completed", conclusion: "failure" },
+    { id: 2, workflow_id: 2, name: "floor-guard", path: ".github/workflows/floor-guard.yml", check_suite_id: 502, updated_at: "2026-11-13T09:05:00Z", run_number: 1, status: "completed", conclusion: "failure" },
+    { id: 3, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", check_suite_id: 503, updated_at: "2026-11-13T09:05:00Z", run_number: 1, status: "completed", conclusion: "failure" },
   ],
   ...over,
 });
@@ -122,13 +122,13 @@ test("B2b GI-3b (Codex PR409-r1): once the ruleset requires ci-gate, Keeps set a
   // red run, both refuse despite the Keeps, each for its own reason.
   const runsWith = (gate) => [
     { id: 1, workflow_id: 1, name: "ci", path: ".github/workflows/ci.yml", run_number: 1, status: "completed", conclusion: "success" },
-    { id: 2, workflow_id: 2, name: "floor-guard", path: ".github/workflows/floor-guard.yml", check_suite_id: 502, run_number: 1, status: "completed", conclusion: "failure" },
-    { id: 3, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", check_suite_id: 503, run_number: 1, status: "completed", conclusion: gate },
+    { id: 2, workflow_id: 2, name: "floor-guard", path: ".github/workflows/floor-guard.yml", check_suite_id: 502, updated_at: "2026-11-13T09:05:00Z", run_number: 1, status: "completed", conclusion: "failure" },
+    { id: 3, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", check_suite_id: 503, updated_at: "2026-11-13T09:05:00Z", run_number: 1, status: "completed", conclusion: gate },
   ];
   const checksWith = (gate) => [
     { name: "build", status: "completed", conclusion: "success" },
-    { name: "floor-guard", check_suite: { id: 502 }, status: "completed", conclusion: "failure" },
-    { name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: gate },
+    { name: "floor-guard", check_suite: { id: 502 }, completed_at: "2026-11-13T09:00:00Z", status: "completed", conclusion: "failure" },
+    { name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, completed_at: "2026-11-13T09:00:00Z", status: "completed", conclusion: gate },
   ];
   f = redGuard({ comments: [passComment(keeps(HITS))], checkRuns: checksWith("failure"), workflowRuns: runsWith("success") });
   r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
@@ -145,13 +145,13 @@ test("B2b GI-3b (Codex PR409-r1): once the ruleset requires ci-gate, Keeps set a
     comments: [passComment(keeps(HITS))],
     checkRuns: [
       { name: "build", status: "completed", conclusion: "success" },
-      { name: "floor-guard", check_suite: { id: 502 }, status: "completed", conclusion: "failure" },
-      { name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" },
+      { name: "floor-guard", check_suite: { id: 502 }, completed_at: "2026-11-13T09:00:00Z", status: "completed", conclusion: "failure" },
+      { name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, completed_at: "2026-11-13T09:00:00Z", status: "completed", conclusion: "success" },
     ],
     workflowRuns: [
       { id: 1, workflow_id: 1, name: "ci", path: ".github/workflows/ci.yml", run_number: 1, status: "completed", conclusion: "success" },
-      { id: 2, workflow_id: 2, name: "floor-guard", path: ".github/workflows/floor-guard.yml", check_suite_id: 502, run_number: 1, status: "completed", conclusion: "failure" },
-      { id: 3, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", check_suite_id: 503, run_number: 1, status: "completed", conclusion: "success" },
+      { id: 2, workflow_id: 2, name: "floor-guard", path: ".github/workflows/floor-guard.yml", check_suite_id: 502, updated_at: "2026-11-13T09:05:00Z", run_number: 1, status: "completed", conclusion: "failure" },
+      { id: 3, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", check_suite_id: 503, updated_at: "2026-11-13T09:05:00Z", run_number: 1, status: "completed", conclusion: "success" },
     ],
   });
   r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
@@ -389,6 +389,27 @@ test("B11b GI-3b (Codex PR409-r3) a red check run is set aside only through its 
   r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
   assert.equal(r.code, 1, "no suite id on either side: not set aside");
   assert.ok(r.reasons.some((x) => x.includes('check "floor-guard" concluded failure')), r.reasons.join("; "));
+  // Codex PR414-r2: a re-run attempt reuses its suite. A stale index row (attempt 1 completed, even green) beside a red
+  // floor-guard check that attempt 2 finished after that row was last updated refuses; so does a check with no completed_at.
+  for (const [row, check, why] of [
+    [{ conclusion: "success", run_attempt: 1 }, { completed_at: "2026-11-13T09:10:00Z" }, "attempt 2's red check finished after the green attempt-1 row"],
+    [{ conclusion: "failure", run_attempt: 1 }, { completed_at: "2026-11-13T09:10:00Z" }, "attempt 2's red check finished after the red attempt-1 row"],
+    [{}, { completed_at: undefined }, "a red check with no completed_at"],
+    [{ updated_at: undefined }, {}, "an indexed row with no updated_at"],
+  ]) {
+    f = redGuard({ comments: [passComment(keeps(HITS))] });
+    f.state.workflowRuns = f.state.workflowRuns.map((w) => (w.path === ".github/workflows/floor-guard.yml" ? { ...w, ...row } : w));
+    f.state.checkRuns = f.state.checkRuns.map((c) => (c.name === "floor-guard" ? { ...c, ...check } : c));
+    r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
+    assert.equal(r.code, 1, `${why}: not set aside`);
+    assert.ok(r.reasons.some((x) => x.includes('check "floor-guard" concluded failure')), r.reasons.join("; "));
+    assert.equal(merges(f), 0);
+  }
+  // The boundary: a check that finished exactly when the indexed run was last updated belongs to that attempt.
+  f = redGuard({ comments: [passComment(keeps(HITS))] });
+  f.state.checkRuns = f.state.checkRuns.map((c) => (c.name === "floor-guard" ? { ...c, completed_at: "2026-11-13T09:05:00Z" } : c));
+  r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
+  assert.equal(r.code, 0, `completed_at equal to the row's updated_at is set aside: ${r.reasons.join("; ")}`);
 });
 
 test("B12 (DEVOS-181) a ci-step hit with a plain stored body is cleared by a Keep, as in the gate; without a Keep, or with an unknown body, it refuses", async () => {

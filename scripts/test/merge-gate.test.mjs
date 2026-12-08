@@ -162,6 +162,13 @@ test("AT3b the latest run of a workflow still queued, running or failed refuses;
     { id: 11, workflow_id: 1, name: "ci", run_number: 6, run_attempt: 2, status: "completed", conclusion: "success" },
     { id: 14, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", check_suite_id: 503, run_number: 1, status: "completed", conclusion: "success" }]; // GI-3b: the aggregator's own run
   assert.equal((await run(fakeGitHub({ workflowRuns: rerun }))).code, 0, "a successful re-run attempt supersedes the failed attempt");
+  // Codex PR414-r2: a re-opened PR's superseded run left a cancelled pinned ci-gate in its old suite; the newer green
+  // ci-gate decides, as the ruleset judges it.
+  const reopened = [{ name: "build", status: "completed", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "success" },
+    { id: 100, name: "ci-gate", app: { id: 15368 }, check_suite: { id: 400 }, status: "completed", conclusion: "cancelled" },
+    { id: 200, name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" }];
+  const ro = await run(fakeGitHub({ latestHides: true, checkRuns: reopened }));
+  assert.equal(ro.code, 0, `a superseded cancelled pinned ci-gate does not block: ${ro.reasons.join("; ")}`);
 });
 
 test("AT4 main not an ancestor of the head (behind or diverged): refused, no merge", async () => {
@@ -216,7 +223,7 @@ test("AT10 GI-3b: required-checks.json mirrors the main ruleset exactly, and the
   assert.deepEqual([...rulesetPins(DEFAULT_CONFIG)], [["ci-gate", 15368]], "only ci-gate is pinned to an app");
 });
 
-test("AT11 GI-3b: a ruleset-pinned check counts only from its app, and every pinned run of it must succeed (Codex PR409-r1, PR412-r1)", async () => {
+test("AT11 GI-3b: a ruleset-pinned check counts only from its app, and its newest run decides, as the ruleset judges it (Codex PR409-r1, PR414-r1, PR414-r2)", async () => {
   const green = (...over) => [
     { name: "build", status: "completed", conclusion: "success" },
     { name: "floor-guard", status: "completed", conclusion: "success" },
@@ -236,36 +243,35 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app, and every pin
   f = fakeGitHub({ checkRuns: green(pinned({ app: { id: 999 } }), pinned()) });
   r = await run(f);
   assert.equal(r.code, 0, `the GitHub Actions ci-gate counts; another app's run is ignored: ${r.reasons.join("; ")}`);
-  // Every pinned run must be a success, in any order: a skipped, neutral, failed or unfinished one beside a green one
-  // refuses, so the order GitHub lists them in never decides.
-  for (const bad of [{ conclusion: "skipped" }, { conclusion: "neutral" }, { conclusion: "failure" }, { status: "in_progress", conclusion: null }]) {
+  // Codex PR414-r2: the newest pinned run (highest id) decides, in any listing order and in any suite. A bad newest run
+  // refuses; a bad older run, in this suite or another, is superseded. Read with `filter=all`, so `filter=latest` never chooses.
+  for (const bad of [{ conclusion: "skipped" }, { conclusion: "neutral" }, { conclusion: "failure" }, { conclusion: "cancelled" }, { status: "in_progress", conclusion: null }]) {
     for (const order of ["first", "last"]) {
-      const other = pinned({ check_suite: { id: 777 }, ...bad });
-      f = fakeGitHub({ checkRuns: order === "first" ? green(other, pinned()) : green(pinned(), other) });
-      r = await run(f);
-      assert.equal(r.code, 1, `${JSON.stringify(bad)} listed ${order}`);
-      assert.ok(r.reasons.some((x) => x.startsWith('required check "ci-gate" is ')), r.reasons.join("; "));
-      assert.equal(merges(f).length, 0);
+      for (const suite of [503, 777]) {
+        const newer = pinned({ id: 300, check_suite: { id: suite }, ...bad });
+        f = fakeGitHub({ latestHides: true, checkRuns: order === "first" ? green(newer, pinned({ id: 200 })) : green(pinned({ id: 200 }), newer) });
+        r = await run(f);
+        assert.equal(r.code, 1, `newest ${JSON.stringify(bad)} in suite ${suite}, listed ${order}`);
+        assert.ok(r.reasons.includes(`required check "ci-gate" is ${bad.conclusion ?? "in_progress"}, not success`), r.reasons.join("; "));
+        assert.equal(merges(f).length, 0);
+        const older = pinned({ id: 100, check_suite: { id: suite }, ...bad });
+        f = fakeGitHub({ latestHides: true, checkRuns: order === "first" ? green(older, pinned({ id: 200 })) : green(pinned({ id: 200 }), older) });
+        r = await run(f);
+        assert.equal(r.code, 0, `older ${JSON.stringify(bad)} in suite ${suite}, listed ${order}, is superseded: ${r.reasons.join("; ")}`);
+        assert.ok(f.calls.some((c) => c.path.includes("check-runs?check_name=ci-gate&filter=all")), "read with filter=all");
+      }
     }
   }
-  // Codex PR414-r1: `filter=latest` hides an older skipped (or failed) pinned ci-gate in another suite behind a newer green
-  // one; the pinned check is read with `filter=all`, so it still refuses.
-  for (const conclusion of ["skipped", "neutral", "failure"]) {
-    f = fakeGitHub({ latestHides: true, checkRuns: green(pinned({ id: 100, check_suite: { id: 777 }, conclusion }), pinned({ id: 200 })) });
-    r = await run(f);
-    assert.equal(r.code, 1, `a hidden ${conclusion} pinned ci-gate in another suite refuses`);
-    assert.ok(r.reasons.some((x) => x === `required check "ci-gate" is ${conclusion}, not success`), r.reasons.join("; "));
-    assert.ok(f.calls.some((c) => c.path.includes("check-runs?check_name=ci-gate&filter=all")), "read with filter=all");
-  }
-  // Inside one suite the newest run decides: a green re-run attempt supersedes an earlier failed one, and a newer failure
-  // under an older success refuses.
-  f = fakeGitHub({ latestHides: true, checkRuns: green(pinned({ id: 100, conclusion: "failure" }), pinned({ id: 200 })) });
+  // Runs that tie for newest (no ids) must all succeed: fail closed when the order cannot be known.
+  f = fakeGitHub({ checkRuns: green(pinned(), pinned({ check_suite: { id: 777 }, conclusion: "skipped" })) });
   r = await run(f);
-  assert.equal(r.code, 0, `a green re-run in the same suite supersedes the failed attempt: ${r.reasons.join("; ")}`);
-  f = fakeGitHub({ checkRuns: green(pinned({ id: 100 }), pinned({ id: 200, conclusion: "failure" })) });
+  assert.equal(r.code, 1, "two pinned runs with no id: both must succeed");
+  assert.ok(r.reasons.includes('required check "ci-gate" is skipped, not success'), r.reasons.join("; "));
+  // Another app's newer run never decides: the newest run *from the pinned app* does.
+  f = fakeGitHub({ checkRuns: green(pinned({ id: 200, conclusion: "skipped" }), pinned({ id: 900, app: { id: 999 } })) });
   r = await run(f);
-  assert.equal(r.code, 1, "a newer failure in the same suite refuses");
-  assert.ok(r.reasons.includes('required check "ci-gate" is failure, not success'), r.reasons.join("; "));
+  assert.equal(r.code, 1, "another app's newer green ci-gate does not replace the pinned app's skipped one");
+  assert.ok(r.reasons.includes('required check "ci-gate" is skipped, not success'), r.reasons.join("; "));
   // A realistic green head of GitHub Actions jobs merges, and Release reads no workflow run by id (it judges listings only).
   const actions = (name, suite) => ({ name, app: { id: 15368 }, check_suite: { id: suite }, status: "completed", conclusion: "success", details_url: `https://github.com/${REPO}/actions/runs/${suite}/job/1` });
   f = fakeGitHub({ checkRuns: [actions("build", 701), actions("floor-guard", 702), actions("kk-answers", 503), actions("ci-gate", 503)] });
