@@ -4,11 +4,15 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync, mkdirSync, existsSync, statSync, symlinkSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { connect } from "node:net";
+import { pathToFileURL } from "node:url";
 import { dockerCli, fileKeys, listenPrivate, SWEEP_LISTING_OUTPUT } from "../../packages/sandbox/dist/index.js";
 
 const run = (n) => `0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f${n}`;
-const until = async (f) => { for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(f()); };
+// Pre-review of the PR427-r1 fix (low): a wall-clock deadline of 10 s, so a loaded CI runner never cuts a healthy start.
+const until = async (f, ms = 10_000) => { const end = Date.now() + ms; while (!f() && Date.now() < end) await new Promise((r) => setTimeout(r, 5)); assert.ok(f()); };
 
 test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its timeout and caps its output", { timeout: 20_000 }, async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "devos-fake-docker-"));
@@ -85,12 +89,16 @@ test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its
   }
 });
 
-test("AT8 (decision 1): the launcher listens on /run/devos-sandbox/sandbox.sock", { timeout: 20_000 }, () => {
-  const src = readFileSync(new URL("../../packages/sandbox/src/sandboxd-main.ts", import.meta.url), "utf8");
-  assert.match(src, /^const SOCKET = "\/run\/devos-sandbox\/sandbox\.sock";$/m);
-  assert.equal((src.match(/devos-sandbox\//g) ?? []).length, 1, "no other socket path");
+test("AT8 (decision 1): the launcher listens on /run/devos-sandbox/sandbox.sock", { timeout: 20_000 }, async () => {
+  const { HOST_PATHS } = await import("../../packages/sandbox/dist/sandboxd-start.js");
+  assert.deepEqual({ ...HOST_PATHS }, { catalogue: "/root/.devos/sandbox/catalogue.json", socket: "/run/devos-sandbox/sandbox.sock", keyRoot: "/run/devos-sandbox/keys", docker: "docker" });
+  assert.ok(Object.isFrozen(HOST_PATHS));
+  const main = readFileSync(new URL("../../packages/sandbox/src/sandboxd-main.ts", import.meta.url), "utf8");
+  assert.match(main, /^await startSandboxd\(HOST_PATHS\);$/m, "the service runs with the host's fixed paths only");
+  assert.doesNotMatch(main, /process\.env/, "no path from the environment");
+  const src = readFileSync(new URL("../../packages/sandbox/src/sandboxd-start.ts", import.meta.url), "utf8");
   // Codex PR387-r1 (medium): the entry point binds the socket only through listenPrivate.
-  assert.match(src, /^listenPrivate\(server, SOCKET\)/m);
+  assert.match(src, /^  listenPrivate\(server, paths\.socket\)/m);
   assert.doesNotMatch(src, /\.listen\(/, "no other listen");
 });
 
@@ -278,31 +286,33 @@ test("c2-b (c1-b v4 pre-review, nit): sweepBindDirs removes only leftover .sandb
 });
 
 test("c2-b (Codex PR391-r2, PR391-r4, design note \"Restart cleanup needs nothing and reaches everything\"): the entry point sweeps Docker, then keys, then bind directories, before the catalogue is read, and serves only after a complete sweep", () => {
-  const src = readFileSync(new URL("../../packages/sandbox/src/sandboxd-main.ts", import.meta.url), "utf8");
+  const src = readFileSync(new URL("../../packages/sandbox/src/sandboxd-start.ts", import.meta.url), "utf8");
+  const main = readFileSync(new URL("../../packages/sandbox/src/sandboxd-main.ts", import.meta.url), "utf8");
   const startup = src.indexOf("await restartSweep(");
-  const keys = src.indexOf("sweepKeyDirs(KEY_RUN_ROOT)");
-  const binds = src.indexOf("sweepBindDirs(SOCKET)");
-  const catalogue = src.indexOf("readFileSync(CATALOGUE");
-  const listen = src.search(/^listenPrivate\(server, SOCKET\)/m);
+  const keys = src.indexOf("sweepKeyDirs(paths.keyRoot)");
+  const binds = src.indexOf("sweepBindDirs(paths.socket)");
+  const catalogue = src.indexOf("readFileSync(paths.catalogue");
+  const listen = src.search(/^  listenPrivate\(server, paths\.socket\)/m);
   assert.ok(startup > 0 && keys > startup && binds > keys && catalogue > binds && listen > catalogue, "Docker sweep, then keys, then binds, then the catalogue, then listen");
   assert.ok(!src.includes("startupSweep"), "the restart sweep never goes through the catalogue-built launcher");
   // Every cleanup step runs before any failure is judged (Codex PR393-r2, medium): the key and bind sweeps run whatever the
   // Docker sweep returned, and only then does an incomplete restart sweep (a throw, or any failed item) or a key
   // directory left fail the start closed. A failed start exits after its lines have flushed (Codex PR393-r1, low), or
   // after at most 5 s if a stream never drains (Codex PR393-r2, low).
-  assert.match(src, /^const swept = await restartSweep\(\{ docker: dockerCli\(\), sweepDocker: dockerCli\("docker", SWEEP_LISTING_OUTPUT\), log: \(e\) => \{ held\.push\(e\); \} \}\)\.catch\(\(\) => null\);$/m);
+  assert.match(src, /^  const swept = await restartSweep\(\{ docker: dockerCli\(paths\.docker\), sweepDocker: dockerCli\(paths\.docker, SWEEP_LISTING_OUTPUT\), log: \(e\) => \{ held\.push\(e\); \} \}\)\.catch\(\(\) => null\);$/m);
   // The sweep's lines are held and written only after the key and bind sweeps (no blocked write keeps a key on disk).
   assert.ok(src.indexOf("for (const e of held) log(e);") > binds, "held sweep lines are written after the key and bind sweeps");
-  assert.match(src, /^const keysFailed = sweepKeyDirs\(KEY_RUN_ROOT\);$/m);
-  assert.match(src, /^const bindFailed = sweepBindDirs\(SOCKET\);$/m);
-  const judged = src.indexOf('if (swept === null || swept.failed > 0) {\n  await failStart("sweep");\n}\nif (keysFailed > 0) {\n  await failStart("keys");\n}');
+  // Codex PR426-r1 (3): the key root is proved (ensureKeyRoot, lstat, never followed) before the key sweep may run.
+  assert.match(src, /^  const keyRootOk = ensureKeyRoot\(paths\.keyRoot\);\n  const keysFailed = keyRootOk \? sweepKeyDirs\(paths\.keyRoot\) : 1;$/m);
+  assert.match(src, /^  const bindFailed = sweepBindDirs\(paths\.socket\);$/m);
+  const judged = src.indexOf('  if (swept === null || swept.failed > 0) {\n    await failStart("sweep");\n  }\n  if (keysFailed > 0 || !keyRootOk) {\n    await failStart("keys");\n  }');
   assert.ok(judged > binds && judged < catalogue, "the start is judged only after every cleanup step ran, and before the catalogue");
-  assert.equal(src.indexOf("await failStart("), judged + "if (swept === null || swept.failed > 0) {\n  ".length, "no failure stops the start before every cleanup step ran");
+  assert.equal(src.indexOf("await failStart("), judged + "  if (swept === null || swept.failed > 0) {\n    ".length, "no failure stops the start before every cleanup step ran");
   assert.match(src, /process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason \}\)\}\\n`, \(\) => \{\n      try \{ process\.stdout\.write\("", \(\) => process\.exit\(1\)\); \} catch \{ process\.exit\(1\); \}/);
   // Codex PR393-r3 (medium), design note "Logging never stops cleanup": the log streams are guarded before the first
   // cleanup step, every write is best effort, and no raw write is left outside the guarded helpers and failStart.
-  const guard = src.search(/^guardStdio\(\);$/m);
-  assert.ok(guard > 0 && guard < startup, "the log streams are guarded before the restart sweep");
+  const guard = main.search(/^guardStdio\(\);$/m);
+  assert.ok(guard > 0 && guard < main.search(/^await startSandboxd\(/m), "the log streams are guarded before the start-up runs");
   assert.equal((src.match(/process\.(stdout|stderr)\.write\(/g) ?? []).length, 4, "only line, log and failStart's two writes");
   assert.match(src, /^const line = \(e: Record<string, unknown>\): void => \{ try \{ process\.stderr\.write/m);
   assert.match(src, /^const log = \(e: LauncherLog\): void => \{ try \{ process\.stdout\.write/m);
@@ -350,4 +360,162 @@ setTimeout(() => { clearInterval(t); process.exit(7); }, 400);`;
   });
   assert.equal(await child(true), 7, "a guarded process keeps working after its log sink closed");
   assert.notEqual(await child(false), 7, "the case proves the failure it guards against");
+});
+
+// c2-b-ii (DEVOS-290 checklist; replaces the source stand-in as the proof of the start order): the real start-up,
+// `startSandboxd` run in a child process exactly as `sandboxd-main` runs it, against a temporary directory and a fake
+// `docker` on PATH that records every call. Nothing here touches the host's paths.
+// Codex PR427-r1: every fixture is made by `prepare(paths)` before the child is spawned (no race with its start), the
+// result waits for `close` (all piped output delivered), and the fake docker proves the order at run time: each call
+// records whether the leftover key copy and bind directory still exist, and the first call installs the catalogue from
+// `catalogue.src`, so a catalogue read before the Docker sweep finds no file and the start fails.
+const realStart = (dir, prepare = () => {}, extraEnv = {}) => {
+  const bin = path.join(dir, "bin");
+  mkdirSync(bin);
+  const calls = path.join(dir, "docker-calls");
+  // Codex PR427-r2 (1): one run-time trace of the whole start-up, in order. The fake docker appends its calls; a preload
+  // (`--import`) wraps the child's own `rmSync` and `readFileSync` (every import of node:fs sees the wrapper, through
+  // `syncBuiltinESMExports`) and appends each one under this directory, so the trace shows the Docker sweep, the key
+  // sweep, the bind sweep and the catalogue read in the order the launcher really ran them.
+  const trace = path.join(dir, "trace");
+  const preload = path.join(dir, "trace.mjs");
+  writeFileSync(preload, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const append = fs.appendFileSync;
+for (const name of ["rmSync", "readFileSync"]) {
+  const real = fs[name];
+  fs[name] = function (p, ...rest) {
+    if (typeof p === "string" && p.startsWith(${JSON.stringify(dir)}) && p !== ${JSON.stringify(trace)}) append(${JSON.stringify(trace)}, name + " " + p + "\\n");
+    return real.call(this, p, ...rest);
+  };
+}
+syncBuiltinESMExports();
+`);
+  const paths = { catalogue: path.join(dir, "catalogue.json"), socket: path.join(dir, "run", "sandbox.sock"), keyRoot: path.join(dir, "run", "keys"), docker: path.join(bin, "docker") };
+  const src = path.join(dir, "catalogue.src");
+  const key = path.join(paths.keyRoot, run(1));
+  const bind = path.join(dir, "run", ".sandboxd-bind-x1");
+  // Empty listings: the restart sweep finds nothing and is complete.
+  writeFileSync(path.join(bin, "docker"), `#!/bin/sh
+k=gone; [ -e '${key}' ] && k=present
+b=gone; [ -e '${bind}' ] && b=present
+printf '%s key=%s bind=%s\\n' "$*" "$k" "$b" >> '${calls}'
+printf 'docker %s\\n' "$*" >> '${trace}'
+[ -e '${src}' ] && [ ! -e '${paths.catalogue}' ] && cp '${src}' '${paths.catalogue}'
+exit 0
+`, { mode: 0o755 });
+  mkdirSync(path.join(dir, "run"), { mode: 0o750 });
+  prepare(paths, { src, key, bind });
+  const entry = path.join(dir, "start.mjs");
+  const mod = new URL("../../packages/sandbox/dist/sandboxd-start.js", import.meta.url).href;
+  const host = new URL("../../packages/sandbox/dist/host.js", import.meta.url).href;
+  writeFileSync(entry, `import { guardStdio } from ${JSON.stringify(host)};\nimport { startSandboxd } from ${JSON.stringify(mod)};\nguardStdio();\nawait startSandboxd(${JSON.stringify(paths)});\n`);
+  const child = spawn(process.execPath, ["--import", pathToFileURL(preload).href, entry], { env: { ...process.env, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  let err = "";
+  child.stdout.on("data", (c) => { out += c; });
+  child.stderr.on("data", (c) => { err += c; });
+  const exited = new Promise((r) => child.on("close", (code) => r(code)));
+  const listed = () => readFileSync(calls, "utf8").trim().split("\n");
+  const traced = () => readFileSync(trace, "utf8").trim().split("\n");
+  return { child, paths, calls, listed, traced, key, bind, exited, out: () => out, err: () => err };
+};
+
+/** Codex PR427-r2 (1): the trace shows every Docker call, then the key copy removed, then the bind directory, then the catalogue read. */
+const assertOrder = (s) => {
+  const t = s.traced();
+  const key = t.indexOf(`rmSync ${s.key}`);
+  const bind = t.indexOf(`rmSync ${s.bind}`);
+  const cat = t.indexOf(`readFileSync ${s.paths.catalogue}`);
+  assert.ok(key > 0 && bind > key && cat > bind, t.join("\n"));
+  // Everything before the key sweep is the Docker restart sweep (a serving launcher's later calls come after the read).
+  assert.ok(t.slice(0, key).every((l) => l.startsWith("docker ")), t.join("\n"));
+  assert.ok(t.slice(0, key).some((l) => l.startsWith("docker ps ")) && t.slice(0, key).some((l) => l.startsWith("docker network ls ")), t.join("\n"));
+};
+const leftovers = (f) => {
+  mkdirSync(f.key, { recursive: true });
+  writeFileSync(path.join(f.key, "model-key"), "test-key-not-real");
+  mkdirSync(f.bind);
+};
+
+test("c2-b-ii: the real start-up cleans up in order, and a bad catalogue exits 1 with the fixed line", { timeout: 20_000 }, async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-start-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const s = realStart(dir, (paths, f) => {
+    // A previous process's key copy and a killed bind directory are left behind before the start.
+    leftovers(f);
+    writeFileSync(f.src, "{ not json");
+  });
+  // Codex PR427-r2 (2): a start-up that never exits is killed at the end, so it cannot hold the test worker.
+  t.after(() => s.child.kill("SIGKILL"));
+  assert.equal(await s.exited, 1);
+  const lines = s.err().trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(lines.at(-1), { event: "sandboxd-start-failed", reason: "catalogue" });
+  assert.deepEqual(lines.find((l) => l.event === "sandboxd-startup-sweep"), { event: "sandboxd-startup-sweep", removed: 0, failed: 0 });
+  // The Docker sweep listed both kinds (and only listed: nothing to remove), the key copy and the bind directory are gone.
+  const calls = s.listed();
+  assert.ok(calls.some((c) => c.startsWith("ps -a -q --no-trunc --filter label=")), "containers listed");
+  assert.ok(calls.some((c) => c.startsWith("network ls -q --no-trunc --filter label=")), "networks listed");
+  assert.ok(calls.every((c) => / -q --no-trunc --filter label=/.test(c)), "only the listings ran");
+  // Codex PR427-r1 (1): the Docker sweep ran while the key copy and the bind directory were still there (both sweeps
+  // come after it), and the catalogue it installed was the one read (a read before the sweep would have found none).
+  assert.ok(calls.every((c) => c.endsWith(" key=present bind=present")), calls.join("\n"));
+  assert.ok(existsSync(s.paths.catalogue), "the catalogue appeared only at the Docker sweep");
+  assertOrder(s);
+  assert.equal(existsSync(path.join(s.paths.keyRoot, run(1))), false, "the key copy was swept");
+  assert.equal(existsSync(path.join(dir, "run", ".sandboxd-bind-x1")), false, "the bind directory was swept");
+  assert.equal(existsSync(s.paths.socket), false, "nothing was published");
+});
+
+test("c2-b-ii: the real start-up with a good catalogue publishes the socket at mode 0660 and answers on it", { timeout: 20_000 }, async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-start-"));
+  const D = "a".repeat(64);
+  const s = realStart(dir, (paths, f) => { leftovers(f); writeFileSync(f.src, JSON.stringify({
+    images: { builder: `ghcr.io/devos/sandbox-builder@sha256:${D}`, tester: `ghcr.io/devos/sandbox-tester@sha256:${D}`, architect: `ghcr.io/devos/sandbox-architect@sha256:${D}` },
+    proxyImage: `ghcr.io/devos/sandbox-egress@sha256:${D}`,
+    hosts: { builder: ["registry.npmjs.org"], tester: ["registry.npmjs.org"], architect: [] },
+    caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 },
+    worktreeRoot: "/srv/devos/worktrees",
+    modelKeyFile: path.join(dir, "model-key"),
+  })); });
+  t.after(() => { s.child.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); });
+  await until(() => existsSync(s.paths.socket));
+  // Codex PR427-r1 (1): the good catalogue exists only from the Docker sweep on, so the start read it after that sweep.
+  assert.ok(s.listed().length > 0);
+  assertOrder(s);
+  assert.equal(statSync(s.paths.socket).mode & 0o777, 0o660);
+  assert.ok(statSync(s.paths.socket).isSocket());
+  // The key root is made at start, the launcher's own, mode exactly 0711 (no setgid, no group bits).
+  const kr = statSync(s.paths.keyRoot);
+  assert.ok(kr.isDirectory());
+  assert.deepEqual([kr.uid, kr.mode & 0o7777], [process.getuid(), 0o711]);
+  const answer = await new Promise((resolve, reject) => {
+    const c = connect(s.paths.socket);
+    let buf = "";
+    c.on("data", (d) => { buf += d; });
+    c.on("end", () => resolve(buf));
+    c.on("error", reject);
+    c.end(`${JSON.stringify({ op: "list" })}\n`);
+  });
+  assert.equal(JSON.parse(answer).ok, true);
+  assert.ok(!s.err().includes("sandboxd-start-failed"));
+});
+
+test("c2-b-ii-a-1 (Codex PR426-r1 (3)): a symlinked key root is never swept or followed; the start fails keys", { timeout: 20_000 }, async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-start-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // The key root is a symlink to a directory outside, which holds a run-shaped directory.
+  const outside = path.join(dir, "outside");
+  const s = realStart(dir, (paths, f) => {
+    mkdirSync(path.join(outside, run(2)), { recursive: true });
+    writeFileSync(path.join(outside, run(2), "precious"), "x");
+    symlinkSync(outside, paths.keyRoot);
+    writeFileSync(f.src, "{ not json");
+  });
+  t.after(() => s.child.kill("SIGKILL"));
+  assert.equal(await s.exited, 1);
+  const lines = s.err().trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(lines.at(-1), { event: "sandboxd-start-failed", reason: "keys" });
+  assert.ok(existsSync(path.join(outside, run(2), "precious")), "nothing under the link's target was removed");
+  assert.equal(existsSync(s.paths.socket), false);
 });
