@@ -1,0 +1,357 @@
+// M3.1 c2-b-ii-a-1b-i-s (docs/modules/M3.1.md, decisions A–D, AT16s): scripts/server/install-sandboxd.sh, the staging half
+// of the installer, against a recording fake `docker` and `getfacl` under a temporary prefix. The fake `docker cp` copies the
+// real node binary and the real built package, so the catalogue step runs the package's own readCatalogue. The stop, the
+// unit, the swap, the start and the halt (AT16, AT16b) are c2-b-ii-a-1b-i-t's.
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const SCRIPT = path.join(REPO, "scripts/server/install-sandboxd.sh");
+const PKG = path.join(REPO, "packages/sandbox");
+const AGENT = "ghcr.io/devos/sandbox-agent@sha256:" + "a".repeat(64);
+const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
+/** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
+const SPAWN_LIMIT_MS = 45_000;
+
+/** Every run's temporary directory (each holds a copy of node) is removed when the suite ends. */
+const made = [];
+after(() => {
+  for (const d of made) rmSync(d, { recursive: true, force: true });
+});
+/** A fake docker: every call is logged; `FAIL` names a subcommand that exits 1, `FAIL_BUILD` a Dockerfile whose build fails, `FAIL_NET` fails `network …`, `BAD_CONFIG` an image whose config every run refuses, `DIGESTS` the RepoDigests answer. */
+function setup(env = {}, pre = () => {}) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "devos-install-"));
+  made.push(dir);
+  const bin = path.join(dir, "bin");
+  mkdirSync(bin);
+  const log = path.join(dir, "calls.log");
+  writeFileSync(path.join(bin, "docker"), `#!/bin/sh
+echo "docker $*" >> "${log}"
+echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG others=$(env | sed -n 's/^\\(DOCKER_[A-Z_]*\\|BUILDX_[A-Z_]*\\|BUILDKIT_[A-Z_]*\\)=.*/\\1/p' | grep -vx 'DOCKER_HOST\\|DOCKER_CONFIG' | sort | tr '\\n' ,)" >> "${log}.env"
+[ "$1" = "$FAIL" ] && exit 1
+# FAIL_RMI: \`rmi\` fails (a daemon outage at cleanup, Codex PR431-r1 (1)).
+[ "$1" = rmi ] && [ -n "$FAIL_RMI" ] && exit 1
+# KILL_AT_BUILD: SIGTERM to the installer during the first build, a call made under \`d … >/dev/null 2>&1\`.
+if [ "$1" = build ] && [ -n "$KILL_AT_BUILD" ]; then kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1; fi
+if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) exit 1 ;; esac; fi
+[ "$1" = network ] && [ -n "$FAIL_NET" ] && exit 1
+case "$1" in
+  cp)
+    case "$2" in
+      # BAD_NODE: the extracted /node does not run. NO_MAIN: /app has no launcher entry point. STUB_APP: /app's index.js is a
+      # stub whose readCatalogue refuses (\`refuse\`) or records the catalogue it was given (\`record\`).
+      *:/node) if [ -n "$BAD_NODE" ]; then printf '#!/bin/sh\nexit 1\n' > "$3"; else cp "${process.execPath}" "$3"; fi ;;
+      *:/app) mkdir -p "$3" && cp -r "${PKG}/dist" "$3/dist" && cp "${PKG}/package.json" "$3/"
+        [ -n "$NO_MAIN" ] && rm -f "$3/dist/sandboxd-main.js"
+        case "$STUB_APP" in
+          refuse) printf 'export function checkImageConfig() {}\nexport function readCatalogue() { throw new Error("refused"); }\n' > "$3/dist/index.js" ;;
+          record) printf 'import { writeFileSync } from "node:fs";\nexport function checkImageConfig() {}\nexport function readCatalogue(c) { writeFileSync("${dir}/catalogue-seen.json", JSON.stringify(c)); }\n' > "$3/dist/index.js" ;;
+        esac ;;
+    esac ;;
+  image)
+    if [ "$4" = "{{json .Config}}" ]; then
+      case "$5" in
+        ghcr.io/devos/sandbox-agent@*) [ "$BAD_CONFIG" = agent ] && echo '{"Env":["PATH=/usr/bin","NODE_ENV=production"]}' || echo '{"Env":["PATH=/usr/local/bin:/usr/bin","NODE_VERSION=22.11.0","YARN_VERSION=1.22.22"],"Volumes":null}' ;;
+        ghcr.io/devos/sandbox-egress@*) [ "$BAD_CONFIG" = egress ] && echo '{"Env":["PATH=/usr/bin"],"Volumes":{"/data":{}}}' || echo '{"Env":["PATH=/usr/local/bin:/usr/bin","NODE_VERSION=22.11.0"],"Volumes":null}' ;;
+        *) exit 1 ;;
+      esac
+      exit 0
+    fi
+    # RepoDigests, one per line (the installer's \`{{range .RepoDigests}}{{println .}}{{end}}\`). DIGESTS: \`none\` (an image
+    # ID only, no repository digest), \`alias\` (an alias in another repository first, Codex PR430-r3 (1)), \`two\` (two
+    # digests in this repository), \`short\` (not 64 hex digits), \`prefix\` (a repository whose name only starts with this one).
+    case "$5" in
+      ghcr.io/devos/sandbox-agent:i-*) own="${AGENT}"; repo=ghcr.io/devos/sandbox-agent ;;
+      ghcr.io/devos/sandbox-egress:i-*) own="${EGRESS}"; repo=ghcr.io/devos/sandbox-egress ;;
+      *) exit 1 ;;
+    esac
+    case "$DIGESTS" in
+      none) printf '\n' ;;
+      alias) printf 'example.org/mirror/other@sha256:%s\n%s\n' "${"d".repeat(64)}" "$own" ;;
+      two) printf '%s\n%s@sha256:%s\n' "$own" "$repo" "${"e".repeat(64)}" ;;
+      short) printf '%s@sha256:abc\n' "$repo" ;;
+      prefix) printf '%s-x@sha256:%s\n' "$repo" "${"f".repeat(64)}" ;;
+      *) printf '%s\n' "$own" ;;
+    esac ;;
+esac
+exit 0
+`);
+  const prefix = path.join(dir, "root");
+  mkdirSync(path.join(prefix, "run"), { recursive: true });
+  // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default); ACL_RC makes it fail.
+  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\nprintf '%s' "$ACL_OUT"\n`);
+  // A fake systemctl that only logs: the staging half never calls it (every case checks the log has none).
+  writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\nexit 1\n`);
+  for (const f of ["docker", "getfacl", "systemctl"]) chmodSync(path.join(bin, f), 0o755);
+  pre(prefix);
+  // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
+  // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
+  const r = spawnSync("bash", [SCRIPT], {
+    encoding: "utf8",
+    timeout: SPAWN_LIMIT_MS,
+    killSignal: "SIGKILL",
+    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl"), ...env },
+  });
+  if (r.error) throw new Error(`installer run did not finish within ${SPAWN_LIMIT_MS} ms (${r.error.code ?? r.error.message}): ${JSON.stringify(env)}`);
+  const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
+  const envs = existsSync(`${log}.env`) ? readFileSync(`${log}.env`, "utf8").trim().split("\n") : [];
+  return { r, calls, envs, prefix, root: path.join(prefix, "root/.devos/sandbox") };
+}
+
+/** Every entry under the install root (staging directories included: none may be left). */
+function readdir(dir) {
+  return existsSync(dir) ? spawnSync("ls", ["-A", dir], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean) : [];
+}
+/** Nothing outside the install's own lock and (empty) root was made under the prefix: no unit, no socket directory. */
+function nothingInstalled(s, label) {
+  assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
+  assert.deepEqual(readdir(s.root), [], label);
+  assert.ok(!existsSync(path.join(s.prefix, "etc")), label);
+  assert.deepEqual(readdir(path.join(s.prefix, "run")), [], label);
+}
+
+test("c2-b-ii-a-1b-i-s: a good staging run builds from the pinned bases, pins the local digests, checks the catalogue and installs nothing", { timeout: 60_000 }, () => {
+  const s = setup();
+  const { r, calls } = s;
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, "");
+  assert.match(r.stdout, /^sandboxd-install-staged agent=sha256:a{64} egress=sha256:b{64}\n$/);
+  // The bases are passed by digest, never by tag.
+  assert.ok(calls.some((c) => /^docker build .*sandboxd\.Dockerfile --build-arg NODE_IMAGE=node:22-bookworm-slim@sha256:[0-9a-f]{64} /.test(c)));
+  assert.ok(calls.some((c) => /^docker build .*proxy\.Dockerfile --build-arg NODE_IMAGE=node:22-alpine@sha256:[0-9a-f]{64} /.test(c)));
+  assert.ok(calls.some((c) => /^docker build .*sandboxd\/role\.Dockerfile --build-arg NODE_IMAGE=node:22-bookworm-slim@sha256:[0-9a-f]{64} -t ghcr\.io\/devos\/sandbox-agent:i-[0-9]{14}-[0-9a-f]{8} /.test(c)));
+  // Every repository digest is read, and each pinned image's config is checked by its digest name.
+  assert.ok(calls.some((c) => /^docker image inspect --format \{\{range \.RepoDigests\}\}\{\{println \.\}\}\{\{end\}\} ghcr\.io\/devos\/sandbox-agent:i-/.test(c)));
+  assert.ok(calls.includes(`docker image inspect --format {{json .Config}} ${AGENT}`));
+  assert.ok(calls.includes(`docker image inspect --format {{json .Config}} ${EGRESS}`));
+  // Decision D before any build.
+  const at = (re) => calls.findIndex((c) => re.test(c));
+  assert.ok(at(/^docker rm -f devos-check-/) < at(/^docker build/));
+  assert.ok(at(/^docker network rm -f devos-check-/) < at(/^docker build/));
+  assert.ok(!calls.some((c) => /^docker (push|pull)/.test(c)));
+  // Nothing is installed or started, and nothing staged is left: the staging directory, the extraction container and this
+  // run's own tags are removed on exit.
+  nothingInstalled(s, "good");
+  const build = /:(i-[0-9]{14}-[0-9a-f]{8}) /.exec(calls.find((c) => c.includes("role.Dockerfile")))[1];
+  assert.equal(calls.at(-1), `docker rmi devos-sandboxd-build:${build} ghcr.io/devos/sandbox-agent:${build} ghcr.io/devos/sandbox-egress:${build}`);
+  // The launcher's build is tagged under this run's own tag too, and extracted from it (pre-review low 2).
+  assert.ok(calls.some((c) => new RegExp(`^docker build .*sandboxd\\.Dockerfile .* -t devos-sandboxd-build:${build} `).test(c)));
+  // Codex PR431-r1 (2): the extraction never pulls.
+  assert.ok(calls.some((c) => c.startsWith("docker create --pull=never --name ") && c.endsWith(` devos-sandboxd-build:${build} /node`)));
+  assert.ok(!calls.some((c) => c.includes("devos-sandboxd-build:local")));
+  // Pre-review 1 (low): the install lock is in root's own directory, not /run/lock.
+  assert.ok(existsSync(path.join(s.root, "../sandboxd-install.lock")));
+  assert.ok(!existsSync(path.join(s.prefix, "run/lock")));
+});
+
+test("c2-b-ii-a-1b-i-s (Codex PR430-r3 (1)): the digest is chosen by its repository, never by its position", { timeout: 120_000 }, () => {
+  // An alias in another repository listed first: the catalogue repository's own digest is still the pin.
+  const alias = setup({ DIGESTS: "alias" });
+  assert.equal(alias.r.status, 0, alias.r.stderr);
+  assert.match(alias.r.stdout, /^sandboxd-install-staged agent=sha256:a{64} egress=sha256:b{64}\n$/);
+  assert.ok(alias.calls.includes(`docker image inspect --format {{json .Config}} ${AGENT}`));
+  assert.ok(!alias.calls.some((c) => c.includes("example.org/mirror")));
+  // No digest, two digests in the repository, a malformed one, or one only in a repository whose name starts with this one:
+  // refused, nothing installed.
+  for (const which of ["none", "two", "short", "prefix"]) {
+    const s = setup({ DIGESTS: which });
+    assert.equal(s.r.status, 1, which);
+    assert.equal(s.r.stderr, "sandboxd-install-failed no-local-digest\n", which);
+    assert.equal(s.r.stdout, "", which);
+    assert.ok(!s.calls.some((c) => c.includes("{{json .Config}}")), which);
+    nothingInstalled(s, which);
+  }
+});
+
+test("c2-b-ii-a: each failing step stops the install with its own fixed reason and installs nothing", { timeout: 120_000 }, () => {
+  for (const [env, reason] of [[{ ACL_RC: "1" }, "run-acl-unreadable"], [{ NO_MAIN: "1" }, "extract"], [{ BAD_NODE: "1" }, "node-version"], [{ STUB_APP: "refuse" }, "catalogue"], [{ FAIL: "rm" }, "rm-missing"], [{ FAIL_NET: "1" }, "network-rm-missing"], [{ FAIL: "build" }, "build-launcher"], [{ FAIL: "create" }, "extract"], [{ FAIL: "cp" }, "extract"], [{ FAIL_BUILD: "proxy.Dockerfile" }, "build-proxy"], [{ FAIL_BUILD: "role.Dockerfile" }, "build-role"]]) {
+    const s = setup(env);
+    assert.equal(s.r.status, 1, reason);
+    assert.equal(s.r.stderr, `sandboxd-install-failed ${reason}\n`);
+    nothingInstalled(s, reason);
+  }
+});
+
+test("c2-b-ii-a (pre-review 1, high): an image whose config every run would refuse is never staged", { timeout: 120_000 }, () => {
+  for (const which of ["agent", "egress"]) {
+    const s = setup({ BAD_CONFIG: which });
+    assert.equal(s.r.status, 1, which);
+    assert.equal(s.r.stderr, "sandboxd-install-failed image-config\n", which);
+    nothingInstalled(s, which);
+  }
+});
+
+test("c2-b-ii-a (pre-review 1, high): the interim role image declares no ENV or VOLUME and builds from a pinned base", () => {
+  const df = readFileSync(path.join(REPO, "scripts/server/sandboxd/role.Dockerfile"), "utf8");
+  const lines = df.split("\n").filter((l) => l.trim() && !l.startsWith("#"));
+  assert.ok(!lines.some((l) => /^\s*(ENV|VOLUME)\b/i.test(l)));
+  assert.ok(lines.some((l) => /node:22-bookworm-slim@sha256:\*/.test(l)));
+});
+
+test("c2-b-ii-a (Codex PR424-r1 (1), high): the interim role image fails closed: its entry point exits 78 with one fixed line", () => {
+  const df = readFileSync(path.join(REPO, "scripts/server/sandboxd/role.Dockerfile"), "utf8");
+  const lines = df.split("\n").filter((l) => l.trim() && !l.startsWith("#"));
+  // Nothing of M0.5's runner (which reads a key from /run/secrets) is in the image.
+  assert.ok(!lines.some((l) => /^\s*(COPY|ADD)\b/i.test(l)));
+  const ep = lines.filter((l) => /^ENTRYPOINT /.test(l));
+  assert.equal(ep.length, 1);
+  const argv = JSON.parse(ep[0].slice("ENTRYPOINT ".length));
+  assert.equal(argv[0], "node");
+  // The entry point itself is run (with this node, as the image's node would run it), with the sandbox env a run gets.
+  const r = spawnSync(process.execPath, argv.slice(1), { encoding: "utf8", env: { HOME: "/tmp", ANTHROPIC_BASE_URL: "http://egress:8080/anthropic/t" } });
+  assert.equal(r.status, 78);
+  assert.equal(r.stderr, "sandbox-role-not-installed\n");
+  assert.equal(r.stdout, "");
+});
+
+test("c2-b-ii-a (Codex PR424-r2 (3)): no inherited builder or BuildKit setting reaches the Docker client", { timeout: 60_000 }, () => {
+  const { r, envs } = setup({ BUILDX_BUILDER: "remote", BUILDX_CONFIG: "/tmp/elsewhere", BUILDKIT_HOST: "tcp://remote.example:1234", DOCKER_API_VERSION: "1.24" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(envs.length > 5);
+  for (const e of envs) assert.match(e, / others=$/);
+});
+
+test("c2-b-ii-a (Codex PR424-r1 (3)): every Docker call names the launcher's daemon with an empty client configuration", { timeout: 60_000 }, () => {
+  const { r, envs } = setup({ DOCKER_HOST: "tcp://remote.example:2375", DOCKER_CONTEXT: "remote" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(envs.length > 5);
+  for (const e of envs) assert.match(e, /^host=unix:\/\/\/var\/run\/docker\.sock context= config=\/.*\/root\/\.devos\/sandbox\/\.stage-[^/]+\/docker-config others=$/);
+});
+
+test("c2-b-ii-a (pre-review 1, medium): a /run with a default ACL is refused before anything is built", { timeout: 60_000 }, () => {
+  const s = setup({ ACL_OUT: "user::rwx\ngroup:staff:rwx\nmask::rwx\nother::---\n" });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed run-default-acl\n");
+  assert.ok(s.calls.some((c) => /^getfacl -d -c -p .*\/run$/.test(c)));
+  assert.ok(!s.calls.some((c) => c.startsWith("docker build")));
+  nothingInstalled(s, "acl");
+  // Codex PR426-r1 (2): no getfacl on the host means the absence of an ACL cannot be proved: refused before anything runs.
+  const none = setup({ GETFACL: "/nonexistent/getfacl" });
+  assert.equal(none.r.status, 1);
+  assert.equal(none.r.stderr, "sandboxd-install-failed getfacl-missing\n");
+  assert.ok(!none.calls.some((c) => c.startsWith("docker ")));
+  nothingInstalled(none, "no getfacl");
+});
+
+/** The paths a .dockerignore excludes (its `!` lines re-include exact paths only), enough for this repo's file. */
+function ignored(rel, patterns) {
+  let out = false;
+  for (const raw of patterns) {
+    const neg = raw.startsWith("!");
+    const pat = neg ? raw.slice(1) : raw;
+    const segs = rel.split("/");
+    const hit = pat.startsWith("**/") ? segs.includes(pat.slice(3)) : rel === pat || rel.startsWith(`${pat}/`);
+    if (hit) out = !neg;
+  }
+  return out;
+}
+
+test("c2-b-ii-a (pre-review 2, high): every COPY source of the three images is in the build context the installer passes", () => {
+  const script = readFileSync(SCRIPT, "utf8");
+  const builds = [...script.matchAll(/build -q -f "\$REPO\/([^"]+)" .* -t \S+ "\$REPO(\/[^"]*)?"/g)];
+  assert.equal(builds.length, 3);
+  for (const [, dockerfile, ctxRel] of builds) {
+    const ctx = path.join(REPO, ctxRel ?? "");
+    const own = path.join(ctx, ".dockerignore");
+    const patterns = existsSync(own) ? readFileSync(own, "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#")) : [];
+    const df = readFileSync(path.join(REPO, dockerfile), "utf8");
+    for (const m of df.matchAll(/^COPY (?!--from)(.+)$/gm)) {
+      const srcs = m[1].trim().split(/\s+/).slice(0, -1);
+      for (const src of srcs) {
+        assert.ok(existsSync(path.join(ctx, src)), `${dockerfile}: ${src} is not in its context`);
+        assert.ok(!ignored(src, patterns), `${dockerfile}: ${src} is excluded by ${own}`);
+      }
+    }
+  }
+});
+
+test("c2-b-ii-a-1b-i-s (pre-review 3, medium): a staging run never moves the names a live catalogue pins, and leaves what is installed alone", { timeout: 120_000 }, () => {
+  const OLD = "i-20261201000000-0000abcd";
+  const seed = (prefix) => {
+    const root = path.join(prefix, "root/.devos/sandbox");
+    mkdirSync(path.join(root, "app"), { recursive: true });
+    writeFileSync(path.join(root, "node"), "old-node");
+    writeFileSync(path.join(root, "catalogue.json"), "old-catalogue");
+    writeFileSync(path.join(root, "installed-build"), `${OLD}\n`);
+  };
+  for (const env of [{}, { BAD_CONFIG: "agent" }, { DIGESTS: "two" }]) {
+    const s = setup(env, seed);
+    const label = JSON.stringify(env);
+    // Every build is tagged under this run's own tag, never the bare names; only this run's own tags are removed.
+    const builds = s.calls.filter((c) => c.startsWith("docker build"));
+    assert.ok(builds.every((c) => !/ -t ghcr\.io\/devos\/sandbox-(agent|egress) /.test(c)), label);
+    const rmi = s.calls.filter((c) => c.startsWith("docker rmi"));
+    assert.equal(rmi.length, 1, label);
+    assert.ok(!rmi[0].includes(OLD), label);
+    assert.match(rmi[0], /^docker rmi devos-sandboxd-build:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-agent:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-egress:i-[0-9]{14}-[0-9a-f]{8}$/, label);
+    // The installed files and the build record are untouched.
+    assert.equal(readFileSync(path.join(s.root, "node"), "utf8"), "old-node", label);
+    assert.equal(readFileSync(path.join(s.root, "catalogue.json"), "utf8"), "old-catalogue", label);
+    assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8"), `${OLD}\n`, label);
+    assert.deepEqual(readdir(s.root), ["app", "catalogue.json", "installed-build", "node"], label);
+    assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
+  }
+});
+
+test("c2-b-ii-a-1b (Codex PR426-r3 (3)): only the extraction container this install created is removed", { timeout: 120_000 }, () => {
+  const extractRm = (calls) => calls.filter((c) => /^docker rm -f devos-sandboxd-extract/.test(c));
+  // A failure before the create removes no container by that name.
+  const early = setup({ FAIL_BUILD: "sandboxd.Dockerfile" });
+  assert.equal(early.r.status, 1);
+  assert.deepEqual(extractRm(early.calls), []);
+  // Codex PR428-r1 (2): a create that fails (its reply lost, or a timeout after Docker made the container) still has this
+  // install's own name removed by the EXIT trap: exactly the name the create used.
+  const lost = setup({ FAIL: "create" });
+  assert.equal(lost.r.stderr, "sandboxd-install-failed extract\n");
+  const lostName = /--name (devos-sandboxd-extract-i-\d{14}-[0-9a-f]{8}) /.exec(lost.calls.find((c) => c.startsWith("docker create")))?.[1];
+  assert.ok(lostName);
+  assert.deepEqual(extractRm(lost.calls), [`docker rm -f ${lostName}`]);
+  // A good install names the container after its own build and removes exactly that one, once.
+  const ok = setup();
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+  const create = ok.calls.find((c) => c.startsWith("docker create"));
+  const name = /--name (devos-sandboxd-extract-i-\d{14}-[0-9a-f]{8}) /.exec(create)?.[1];
+  assert.ok(name, create);
+  assert.deepEqual(extractRm(ok.calls), [`docker rm -f ${name}`]);
+  // A failed copy removes it from the EXIT trap.
+  const cp = setup({ FAIL: "cp" });
+  assert.equal(cp.r.stderr, "sandboxd-install-failed extract\n");
+  assert.equal(extractRm(cp.calls).length, 1);
+  assert.match(extractRm(cp.calls)[0], /^docker rm -f devos-sandboxd-extract-i-\d{14}-[0-9a-f]{8}$/);
+});
+
+test("c2-b-ii-a-1b-i (pre-review 3): a signal inside a redirected call still prints its fixed line; nothing is left", { timeout: 60_000 }, () => {
+  // A build runs under `d … >/dev/null 2>&1`.
+  const s = setup({ KILL_AT_BUILD: "1" });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed interrupted\n");
+  nothingInstalled(s, "signal");
+});
+
+test("c2-b-ii-a-1b-i-s (pre-review, medium 1): the catalogue the built package checks names the pinned digests", { timeout: 60_000 }, () => {
+  const s = setup({ STUB_APP: "record" });
+  assert.equal(s.r.status, 0, s.r.stderr);
+  const seen = JSON.parse(readFileSync(path.join(s.root, "../../../../catalogue-seen.json"), "utf8"));
+  assert.deepEqual(seen.images, { builder: AGENT, tester: AGENT, architect: AGENT });
+  assert.equal(seen.proxyImage, EGRESS);
+  nothingInstalled(s, "record");
+});
+
+test("c2-b-ii-a-1b-i-s (Codex PR431-r1 (1)): success is reported only after this run's tags are proved removed", { timeout: 60_000 }, () => {
+  const s = setup({ FAIL_RMI: "1" });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stdout, "");
+  assert.equal(s.r.stderr, "sandboxd-install-failed cleanup\n");
+  // One proved removal, then the EXIT trap's best-effort retry; no staging directory is left.
+  assert.equal(s.calls.filter((c) => c.startsWith("docker rmi devos-sandboxd-build:i-")).length, 2);
+  nothingInstalled(s, "rmi");
+  // A good run's last call is that one removal: the EXIT trap has nothing left to do.
+  const ok = setup();
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+  assert.equal(ok.calls.filter((c) => c.startsWith("docker rmi")).length, 1);
+});
