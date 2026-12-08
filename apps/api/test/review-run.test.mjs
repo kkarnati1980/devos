@@ -94,7 +94,9 @@ test("AT9: a service timeout stores error for the run, is never retryable, and t
     assert.equal(store.finished.get("run-1").error, "review-timeout");
     // The error is stored for that SHA: the run's error event names the head and round it was asked for.
     const errEv = store.events.filter((e) => e.runId === "run-1" && e.type === "error");
-    assert.deepEqual(errEv.map((e) => e.payload), [{ reason: "review-timeout", errorType: "timeout", headSha: HEAD, round: 0, bill: { usage: null, usd: 0.12, tag: "review" } }]);
+    // PR423-r1 (3): the outcome carries its writer's token (`by`), never part of the outcome it records.
+    assert.ok(errEv.every((e) => UUID.test(e.payload.by)));
+    assert.deepEqual(errEv.map(({ payload: { by, ...p } }) => p), [{ reason: "review-timeout", errorType: "timeout", headSha: HEAD, round: 0, bill: { usage: null, usd: 0.12, tag: "review" } }]);
     // M1.5's RETRYABLE has `timeout`; the run's outcome says retryable false, so the queue fails it for good.
     const outcome = { runId: "run-1", status: "failed", errorType: out.errorType, retryable: out.retryable, countsAsAttempt: true, costUsd: 0.12, costEstimated: true, turns: 0, lastSeq: 0 };
     assert.throws(() => settleOutcome(outcome), (e) => e.name === "UnrecoverableError");
@@ -1520,18 +1522,20 @@ test("Codex PR411-r3 (1): a row cancelled during an ordinary redelivery's bill g
 
 test("pre-review 1 of v6-2 (low 4): an unknown outcome write stores the verdict directly only inside the marker's lease", async () => {
   // Codex PR422-r2 (1): "bound" starts the store with less than STORE_BOUND_MS of the marker's lease left.
-  for (const pastLease of [false, true, "bound"]) {
+  // PR423-r1 (3): `forever` keeps reads down after the outcome write too, so ownership cannot be proved and nothing is stored.
+  for (const [pastLease, forever] of [[false, false], [true, false], ["bound", false], [false, true]]) {
     const store = seeded();
     const append = store.appendEvent.bind(store);
     const last = store.lastEvent.bind(store);
     const realNow = Date.now;
     let markerDone = false;
     store.appendEvent = async (e) => { if (e.seq === 2) throw new Error("store-down"); if (e.seq === 1) markerDone = true; return append(e); };
-    // Reads work until the call, then fail, so the outcome write is "unknown" (neither ours nor another delivery's).
-    let readsDown = false;
-    store.lastEvent = async (id) => { if (readsDown) throw new Error("store-down"); return last(id); };
+    // The two read-backs of the outcome write fail, so it is "unknown" (neither ours nor another delivery's); the
+    // ownership read before the store then works (unless `forever`) and finds this delivery's own marker newest.
+    let readsDown = 0;
+    store.lastEvent = async (id) => { if (forever && readsDown) throw new Error("store-down"); if (readsDown > 0) { readsDown -= 1; throw new Error("store-down"); } return last(id); };
     const call = async () => {
-      readsDown = true;
+      readsDown = 2;
       if (pastLease) { const base = realNow(); const jump = pastLease === "bound" ? MARKER_LEASE_MS - STORE_BOUND_MS + 1_000 : MARKER_LEASE_MS + 1; Date.now = () => base + jump; }
       return { status: "verdict", usage: U, verdict: PASS };
     };
@@ -1541,7 +1545,7 @@ test("pre-review 1 of v6-2 (low 4): an unknown outcome write stores the verdict 
       assert.equal(out.status, "incomplete");
     } finally { Date.now = realNow; }
     assert.ok(markerDone);
-    assert.equal(rows.length, pastLease ? 0 : 1, `pastLease=${pastLease}`);
+    assert.equal(rows.length, pastLease || forever ? 0 : 1, `pastLease=${pastLease} forever=${forever}`);
   }
 });
 
@@ -1907,4 +1911,48 @@ test("PR422-r3 (c): a progress event whose reply is lost is read back as its own
     assert.equal(store.costs.length, 1);
     assert.equal(store.finished.get("run-1").status, "succeeded");
   } finally { await svc.close(); }
+});
+
+// Design note "A delivery proves what it owns before it acts" (a), (b) and the store re-read (Codex PR422-r3, PR423-r1).
+test("PR423-r1 (1): a wall clock stepped past the lease during the start, with a redelivery in between, sends nothing", async () => {
+  const store = seeded();
+  const start = store.markRunningIfOpen.bind(store);
+  store.markRunningIfOpen = async (id) => {
+    // A redelivery whose clock saw the marker's lease pass has recorded `review-interrupted` and is still settling it.
+    await store.appendEvent({ runId: "run-1", seq: 2, ts: Date.now(), type: "error", payload: { reason: "review-interrupted", errorType: "provider_error", headSha: HEAD, round: 0, bill: { usage: null, usd: 0.12, tag: "review" }, by: "00000000-0000-4000-8000-000000000000" } });
+    return start(id);
+  };
+  let calls = 0;
+  const out = await runReview(deps(store, async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; }), job());
+  assert.equal(calls, 0);
+  assert.deepEqual(out, { status: "incomplete", outcome: "failed", reason: "review-interrupted", storeErrors: 1 });
+  assert.deepEqual(store.events.map((e) => e.seq), [1, 2]);
+});
+
+test("PR423-r1 (2): a cancelled start whose review-not-called append fails once still records it, and no redelivery bills", async () => {
+  const store = seeded();
+  store.markRunningIfOpen = async () => { store.runs.get("run-1").status = "cancelled"; return false; };
+  const append = store.appendEvent.bind(store);
+  let failed = 0;
+  store.appendEvent = async (e) => { if (e.payload.status === "review-not-called" && failed++ === 0) throw new Error("db down"); return append(e); };
+  const out = await runReview(deps(store, async () => assert.fail("no call")), job());
+  assert.equal(out.status, "already_finished");
+  assert.equal(store.events.at(-1).payload.status, "review-not-called");
+  const again = await runReview(deps(store, async () => assert.fail("no call")), job());
+  assert.deepEqual(again, { status: "already_finished", runStatus: "cancelled" });
+  assert.equal(store.costs.length, 0);
+});
+
+test("PR423-r1 (3): a delivery whose logged answer was claimed by a redelivery never starts the verdict store", async () => {
+  const store = seeded();
+  const append = store.appendEvent.bind(store);
+  store.appendEvent = async (e) => {
+    await append(e);
+    // A redelivery (its clock saw the lease pass) claims the seq after the answer before this delivery stores.
+    if (e.seq === 2 && e.payload.status === "review-answered") await append({ runId: "run-1", seq: 3, ts: Date.now(), type: "status", payload: { status: "review-resumed", next: "verdict", outcome: { type: "status", payload: e.payload }, by: "00000000-0000-4000-8000-000000000000" } });
+  };
+  const rows = [];
+  const out = await runReview(deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), async (r) => { rows.push(r); }), job());
+  assert.equal(rows.length, 0);
+  assert.equal(out.status, "incomplete");
 });

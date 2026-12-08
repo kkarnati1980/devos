@@ -320,6 +320,9 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
   // judge it by). Past it the store is not tried: the run stays open and a redelivery that took over stores it.
   // Pre-review 3 (low 1): the store must also finish inside the lease, so `STORE_BOUND_MS` of it is left for `record`.
   const holds = (): boolean => { try { return (deps.now ?? Date.now)() < heldUntil - STORE_BOUND_MS; } catch { return false; } };
+  // Codex PR423-r1 (3), design note "A delivery proves what it owns before it acts": the lease is judged on a clock that can
+  // step, so every verdict store also re-reads the newest event first and stores only while it is still this delivery's
+  // own (its seq and token). A redelivery that claimed the next seq (its clock saw the lease pass) stops this one.
   const bill = billOf(st.outcome);
   let outcome = st.outcome;
   let { seq, next } = st;
@@ -338,7 +341,7 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
     // elsewhere) stops here as a failed write, so nothing throws after the marker (pre-review of c2-a-v5-2, low 3).
     const unstored = unstoredOf(outcome);
     if (!unstored) { errs.n += 1; return null; }
-    if (!holds()) { errs.n += 1; return null; }
+    if (!holds() || !(await owns(store, runId, seq, errs.by))) { errs.n += 1; return null; }
     const stored = await storeVerdict(deps, unstored);
     if (stored === null) { errs.n += 1; return null; }
     const b = { usage: bill.usage, usd: bill.usd, tag: bill.tag };
@@ -388,7 +391,7 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
     if (unstored) {
       // A refused store is the outcome (the error stands), not a failed run-store write: it is not counted. A store whose
       // result cannot be known yet stops here, so a later delivery asks again.
-      if (!holds()) { errs.n += 1; return null; }
+      if (!holds() || !(await owns(store, runId, seq, errs.by))) { errs.n += 1; return null; }
       const stored = await storeVerdict(deps, unstored);
       if (stored === null) { errs.n += 1; return null; }
       if (stored) {
@@ -518,7 +521,18 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     // Nothing was sent. `review-not-called` says so: a repeat delivery ends an open row `failed` with nothing charged, and
     // leaves an ended row as it is. If it cannot be written, the marker stays newest and a repeat delivery treats the
     // call as possibly made (it bills the estimate after the marker's lease: a double fault, billed high, never low).
-    try { await store.appendEvent({ runId, seq: 2, ts: Date.now(), type: "status", payload: { status: NOT_CALLED, headSha, round } }); } catch { errs.n += 1; }
+    // Design note "A delivery proves what it owns before it acts" (b), Codex PR422-r3 (2)/PR423-r1 (2): the event is
+    // appended through `appendOwn` (read back by token) and tried once more, so one lost write or reply never leaves the
+    // marker newest. If both fail, an open row is still ended here through the conditional end (`review-not_called`, 0
+    // turns). Known gap (double fault, decision of 8 Dec 2026): the row carries no reason a redelivery could read, so with
+    // the marker still newest a redelivery bills the estimate after the marker lease (billed high, never low).
+    const nc = { runId, seq: 2, ts: Date.now(), type: "status" as const, payload: { status: NOT_CALLED, headSha, round } };
+    let noted = await appendOwn(store, nc, errs.by);
+    if (!noted) { errs.n += 1; noted = await appendOwn(store, { ...nc, ts: Date.now() }, errs.by); }
+    if (!noted) {
+      errs.n += 1;
+      try { await store.finishOpenRun(runId, "failed", 0, NOT_CALLED_REASON); } catch { errs.n += 1; }
+    }
     if (started === "unknown") return { status: "incomplete", outcome: "failed", reason: NOT_CALLED_REASON, storeErrors: errs.n };
     return endedElsewhere(store, runId);
   }
@@ -532,12 +546,17 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     // Design note "The paid answer is logged before anything acts on it" (a): the job's `record` stores nothing. It always
     // refuses, so a verdict comes back as c1's `store_failed` with a fresh frozen copy (`unstored`), and is stored only
     // by `settle`, after the `review-answered` event that carries it is in the log.
-    const call = (r: ReviewRequest): Promise<ReviewCallResult> => {
+    const call = async (r: ReviewRequest): Promise<ReviewCallResult> => {
+      // Design note "A delivery proves what it owns before it acts" (a), Codex PR422-r3 (1)/PR423-r1 (1): immediately before
+      // the send the newest event is read again; only this delivery's own marker (by its `delivery` token) sends. A
+      // redelivery that recorded `review-interrupted` (a wall clock stepped past the lease during the start) or a failed
+      // read sends nothing (`not_sent`, unspent). The deadline is judged after the read, so the read's time counts.
+      if (!(await owns(store, runId, 1, marker.delivery))) return { status: "error", reason: "not_sent" };
       // The time left is read when the call is made: past the deadline nothing is sent (`not_sent`, unspent).
       // A clock that throws sends nothing (low 2): never a spent `closed` for a call that was not made.
       let left: number;
       try { left = Math.floor(Math.min(deadline - clock(), markerTs + REVIEW_TIMEOUT_MS - Date.now())); } catch { left = Number.NaN; }
-      if (!(left >= 1)) return Promise.resolve({ status: "error", reason: "not_sent" });
+      if (!(left >= 1)) return { status: "error", reason: "not_sent" };
       // Design note "A side effect is gated only by what cannot change before it happens" (b): the absolute wall-clock send
       // deadline travels with the call, so the client (and the service, on the wire) refuse a send after it.
       // PR413-r3 (a): the answer timer is never derived from the deadline; the deadline bounds only the send.
@@ -590,6 +609,8 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     // lease has passed, so the store is tried only while both leases hold (note (b) of "The verdict store decides").
     // Codex PR422-r2 (1): both leases keep `STORE_BOUND_MS` for `record`, the marker's as much as the outcome's.
     try { held = Date.now() < markerTs + MARKER_LEASE_MS - STORE_BOUND_MS && (deps.now ?? Date.now)() < heldUntil - STORE_BOUND_MS; } catch { held = false; }
+    // PR423-r1 (3): and only while the newest event is still this delivery's own marker or outcome.
+    if (held) held = (await owns(store, runId, 2, errs.by)) || (await owns(store, runId, 1, marker.delivery));
     if (unstored && held && (await storeVerdict(deps, unstored)) === true) errs.stored = true;
     return incomplete();
   }
@@ -624,6 +645,18 @@ async function appendOwn(store: RunStore, ev: RunEvent, by: string): Promise<boo
   } catch { return false; }
 }
 
+/**
+ * Design note "A delivery proves what it owns before it acts": true only when the newest event is at `seq` and was written
+ * by this delivery (`by` on its own appends, `delivery` on its marker). A failed read proves nothing: false.
+ */
+async function owns(store: RunStore, runId: string, seq: number, by: string): Promise<boolean> {
+  try {
+    const ev = await store.lastEvent(runId);
+    if (!ev || ev.seq !== seq || !isRecord(ev.payload)) return false;
+    return (seq === 1 ? ev.payload.delivery ?? ev.payload.by : ev.payload.by) === by;
+  } catch { return false; }
+}
+
 /** The end of the lease of an event this delivery is about to append, on the clock redeliveries judge it by. */
 function leaseEnd(deps: ReviewRunDeps): number {
   try { return (deps.now ?? Date.now)() + RESUME_LEASE_MS; } catch { return Number.NEGATIVE_INFINITY; }
@@ -644,11 +677,13 @@ async function ownMarker(store: RunStore, runId: string, marker: Record<string, 
  * means the write committed and only its reply was lost; seq 2 holding anything else means it is not this delivery's.
  */
 async function logOutcome(store: RunStore, runId: string, outcome: Outcome, errs: Errs): Promise<"ours" | "theirs" | "unknown"> {
+  // PR423-r1 (3): the outcome carries this delivery's token like every own append, so every later store can prove it.
+  const payload = { ...outcome.payload, by: errs.by };
   for (let attempt = 0; attempt < 2; attempt++) {
-    try { await store.appendEvent({ runId, seq: 2, ts: Date.now(), type: outcome.type, payload: outcome.payload }); return "ours"; } catch { errs.n += 1; }
+    try { await store.appendEvent({ runId, seq: 2, ts: Date.now(), type: outcome.type, payload }); return "ours"; } catch { errs.n += 1; }
     let ev: RunEvent | null = null;
     try { ev = await store.lastEvent(runId); } catch { continue; }
-    if (ev && ev.seq >= 2) return ev.seq === 2 && ev.type === outcome.type && sameJson(ev.payload, outcome.payload) ? "ours" : "theirs";
+    if (ev && ev.seq >= 2) return ev.seq === 2 && ev.type === outcome.type && sameJson(ev.payload, payload) ? "ours" : "theirs";
   }
   return "unknown";
 }
