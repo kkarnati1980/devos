@@ -55,3 +55,26 @@ test("recordErrorOnce: a row from recordError counts; other runs are not blocked
   assert.deepEqual(s.errors.map((e) => e.runId), ["r1", "r2"]);
   assert.equal(await s.recordErrorOnce("r4", "timeout", "z", false, true), true);
 });
+
+test("Codex PR420-r2: addTelemetryOnce reads the caller's value once, and no key of it can change the row's run", async () => {
+  const s = new MemoryRunStore();
+  await s.addTelemetry("r1", usage(2));
+  let reads = 0;
+  const shifting = { ...usage(1) };
+  Object.defineProperty(shifting, "turn", { enumerable: true, get: () => (++reads === 1 ? 1 : 2) });
+  assert.equal(await s.addTelemetryOnce("r1", shifting), true);
+  assert.equal(reads, 1);
+  assert.deepEqual(s.telemetry.map((t) => [t.runId, t.turn]), [["r1", 2], ["r1", 1]]);
+  // A value carrying a runId (a telemetry row, say) still writes to the checked run.
+  assert.equal(await s.addTelemetryOnce("r2", { ...usage(1), runId: "r9" }), true);
+  assert.equal(await s.addTelemetryOnce("r2", { ...usage(1), runId: "r9" }), false);
+  assert.deepEqual(s.telemetry.filter((t) => t.runId !== "r1").map((t) => [t.runId, t.turn]), [["r2", 1]]);
+});
+
+test("Codex PR420-r1/r2: recordErrorOnce refuses every non-attempt type counted as an attempt, cancelled included", async () => {
+  const s = new MemoryRunStore();
+  for (const type of ["policy_denied", "budget_exceeded", "cancelled"]) await assert.rejects(s.recordErrorOnce("r1", type, "x", false, true), /run_error_not_an_attempt/, type);
+  assert.equal(await s.recordErrorOnce("r1", "cancelled", "x", false, false), true);
+  await assert.rejects(s.recordErrorOnce("r1", "cancelled", "x", false, true), /run_error_not_an_attempt/);
+  assert.deepEqual(s.errors.map((e) => [e.runId, e.type, e.countsAsAttempt]), [["r1", "cancelled", false]]);
+});

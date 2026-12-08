@@ -3,6 +3,7 @@
 // (gapless run_event seq, run_error_not_an_attempt).
 import type { CapabilityEnvelope, Provider } from "@devos/policy";
 import type { CheckpointData, RunErrorType, RunEvent, RunStatus, TurnUsage } from "./types.js";
+import { NOT_AN_ATTEMPT } from "./types.js";
 
 /** Row statuses a run can still be ended from. */
 export const OPEN_RUN_STATUSES: readonly RunStatus[] = Object.freeze(["queued", "running"]);
@@ -17,9 +18,30 @@ export function assertRunId(runId: unknown): asserts runId is string {
 export function assertTurn(turn: unknown): asserts turn is number {
   if (typeof turn !== "number" || !Number.isSafeInteger(turn) || turn < 0) throw new Error("turn-not-a-count");
 }
-/** Refuses a non-attempt error type counted as an attempt, as the M1.1 `run_error_not_an_attempt` check does on insert. */
+/**
+ * Refuses a non-attempt error type (M1.5 behaviour 13: `policy_denied`, `budget_exceeded`, `cancelled`; the engine's own
+ * `NOT_AN_ATTEMPT`) counted as an attempt (Codex PR420-r1/r2: the once-only write uses the engine's rule, not a copy).
+ */
 export function assertAttemptType(type: RunErrorType, countsAsAttempt: boolean): void {
-  if ((type === "policy_denied" || type === "budget_exceeded") && countsAsAttempt) throw new Error("run_error_not_an_attempt");
+  if (NOT_AN_ATTEMPT.has(type) && countsAsAttempt !== false) throw new Error("run_error_not_an_attempt");
+}
+/**
+ * Design note "A once-only write checks and writes one snapshot" (Codex PR420-r2): every field is read from the caller's
+ * value exactly once, into a fresh frozen row, before the turn is checked, so the lookup, the lock key and the insert all
+ * use the same values, and no key of the caller's value (a `runId`, say) can reach the row.
+ */
+export function telemetrySnapshot(usage: TurnUsage): Readonly<TurnUsage> {
+  const u = usage as unknown as Record<string, unknown>;
+  const snap: TurnUsage = {
+    turn: u.turn as number, model: u.model as string, inputTokens: u.inputTokens as number, outputTokens: u.outputTokens as number,
+    cacheReadTokens: u.cacheReadTokens as number, cacheWriteTokens: u.cacheWriteTokens as number, contextTokens: u.contextTokens as number,
+  };
+  const toolName = u.toolName, toolResultBytes = u.toolResultBytes, tag = u.tag;
+  if (toolName !== undefined) snap.toolName = toolName as string;
+  if (toolResultBytes !== undefined) snap.toolResultBytes = toolResultBytes as number;
+  if (tag !== undefined) snap.tag = tag as string;
+  assertTurn(snap.turn);
+  return Object.freeze(snap);
 }
 /** Refuses an end status that would leave the row open. */
 export function assertEndStatus(status: RunStatus, turns?: unknown): void {
@@ -222,13 +244,13 @@ export class MemoryRunStore implements RunStore {
   /** Check and insert in one synchronous step (no await between them), like the Postgres per-run lock. */
   async addTelemetryOnce(runId: string, usage: TurnUsage) {
     assertRunId(runId);
-    assertTurn(usage.turn);
+    const u = telemetrySnapshot(usage);
     if (this.failAddTelemetryOnceTimes > 0) {
       this.failAddTelemetryOnceTimes -= 1;
       throw new Error("store-down");
     }
-    if (this.telemetry.some((t) => t.runId === runId && t.turn === usage.turn)) return false;
-    this.telemetry.push({ runId, ...usage });
+    if (this.telemetry.some((t) => t.runId === runId && t.turn === u.turn)) return false;
+    this.telemetry.push({ ...u, runId });
     return true;
   }
   /** Test hook: throw on the next n recordErrorOnce calls (separate from recordError's). */
