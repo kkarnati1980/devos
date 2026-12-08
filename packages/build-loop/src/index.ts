@@ -14,7 +14,8 @@ export type BuildLoopErrorCode =
   | "worktree_has_writer"
   | "not_holder"
   | "bad_path"
-  | "bad_handoff";
+  | "bad_handoff"
+  | "stale_status";
 
 export class BuildLoopError extends Error {
   readonly code: BuildLoopErrorCode;
@@ -99,7 +100,25 @@ function plainArray(v: unknown, max: number, code: BuildLoopErrorCode, what: str
  * string is quoted (bounded and JSON-escaped); anything else is described by its type.
  */
 export function describe(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value.length > 80 ? `${value.slice(0, 80)}…` : value);
+  // Rule 11c (Codex PR439-r3): the quoted text is ASCII only; every other character, U+0085 and U+2028 included, is a
+  // \u escape, so no line separator or control character of any kind reaches a log line.
+  if (typeof value === "string") {
+    // At most 81 characters are read; the body is cut at a whole escape, so the result is at most 83 characters.
+    const tokens: string[] = [];
+    for (let i = 0; i < Math.min(value.length, 81); i++) {
+      const c = value[i]!;
+      const code = c.charCodeAt(0);
+      tokens.push(c === '"' ? '\\"' : c === "\\" ? "\\\\" : code >= 0x20 && code <= 0x7e ? c : `\\u${code.toString(16).padStart(4, "0")}`);
+    }
+    const whole = tokens.join("");
+    if (value.length <= 80 && whole.length <= 80) return `"${whole}"`;
+    let body = "";
+    for (const t of tokens) {
+      if (body.length + t.length > 78) break;
+      body += t;
+    }
+    return `"${body}"...`;
+  }
   return value === null ? "null" : typeof value; // the type only: no caller value, and no unbounded output
 }
 
@@ -405,6 +424,9 @@ export interface WorktreeState {
   readonly readers: readonly string[];
   // Rule 5a: null means no status was reported since a writer last held the worktree; such a worktree is kept.
   readonly dirty: boolean | null;
+  // Rule 5b: the writer lifecycle this state belongs to. It goes up by one whenever a writer takes or releases the
+  // worktree, so a status observed in an earlier lifecycle can be recognised and refused.
+  readonly epoch: number;
 }
 
 // A registry maps a folded (lower-case) path to its entry, so two spellings of one path can never become two
@@ -446,7 +468,7 @@ const fold = (p: string): string => p.toLowerCase();
 
 function entry(reg: Worktrees, p: string): WorktreeState & { path: string } {
   const k = fold(p);
-  return Object.hasOwn(reg.entries, k) ? { ...reg.entries[k]!, readers: [...reg.entries[k]!.readers] } : { path: p, writer: null, readers: [], dirty: null };
+  return Object.hasOwn(reg.entries, k) ? { ...reg.entries[k]!, readers: [...reg.entries[k]!.readers] } : { path: p, writer: null, readers: [], dirty: null, epoch: 0 };
 }
 
 // Rule 4e: the registry acts only on the exact spelling it registered. A path that folds to a registered one but is
@@ -471,7 +493,7 @@ function put(reg: Worktrees, wt: WorktreeState & { path: string }): Worktrees {
   }
   const entries = Object.create(null) as Record<string, WorktreeState & { path: string }>;
   for (const k of Object.keys(reg.entries)) entries[k] = reg.entries[k]!; // package-made and frozen: safe to share
-  entries[fold(wt.path)] = { path: wt.path, writer: wt.writer, readers: [...wt.readers], dirty: wt.dirty };
+  entries[fold(wt.path)] = { path: wt.path, writer: wt.writer, readers: [...wt.readers], dirty: wt.dirty, epoch: wt.epoch };
   return mint(REGISTRIES, { entries });
 }
 
@@ -485,7 +507,8 @@ export function assignWriter(reg: Worktrees, path: string, agent: string): Workt
   }
   sameSpelling(wt, p);
   // Rule 5a: a writer can change files, so any status reported before it took the worktree no longer holds.
-  return put(reg, { ...wt, writer: a, dirty: wt.writer === a ? wt.dirty : null });
+  if (wt.writer === a) return put(reg, wt);
+  return put(reg, { ...wt, writer: a, dirty: null, epoch: wt.epoch + 1 });
 }
 
 export function addReader(reg: Worktrees, path: string, agent: string): Worktrees {
@@ -505,12 +528,14 @@ export function release(reg: Worktrees, path: string, agent: string): Worktrees 
   const wt = entry(reg, p);
   sameSpelling(wt, p);
   // Rule 5a: the writer may have changed files since the last status, so its release makes the status unknown again.
-  if (wt.writer === a) return put(reg, { ...wt, writer: null, dirty: null });
+  if (wt.writer === a) return put(reg, { ...wt, writer: null, dirty: null, epoch: wt.epoch + 1 });
   if (wt.readers.includes(a)) return put(reg, { ...wt, readers: wt.readers.filter((r) => r !== a) });
   throw new BuildLoopError("not_holder", `${describe(a)} holds no claim on worktree ${describe(wt.path)}`, { worktree: describe(wt.path) });
 }
 
-export function markDirty(reg: Worktrees, path: string, dirty: boolean): Worktrees {
+// Rule 5b: a status is applied only to the writer lifecycle it was observed in. The caller reads `epoch` from
+// worktreeState before running git status and passes it back; a report from an earlier lifecycle is refused.
+export function markDirty(reg: Worktrees, path: string, dirty: boolean, epoch: number): Worktrees {
   ownRegistry(reg);
   const p = normalisePath(path);
   if (typeof dirty !== "boolean") throw new BuildLoopError("bad_input", "dirty must be a boolean");
@@ -518,6 +543,10 @@ export function markDirty(reg: Worktrees, path: string, dirty: boolean): Worktre
   if (!Object.hasOwn(reg.entries, fold(p))) throw new BuildLoopError("bad_path", `worktree ${describe(p)} is not registered`, { path: describe(p) });
   const wt = entry(reg, p);
   sameSpelling(wt, p);
+  if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) throw new BuildLoopError("bad_input", "epoch must be the worktree's epoch from worktreeState");
+  if (epoch !== wt.epoch) {
+    throw new BuildLoopError("stale_status", `the status for worktree ${describe(wt.path)} was observed in an earlier writer lifecycle`, { worktree: describe(wt.path) });
+  }
   return put(reg, { ...wt, dirty });
 }
 

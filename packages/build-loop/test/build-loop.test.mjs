@@ -222,6 +222,9 @@ test("AT10 only package-made, frozen state is accepted; caller data is read thro
   assert.equal(describe("x".repeat(100)).length, 83);
 });
 
+// Rule 5b: a status carries the epoch read before it was observed; this helper observes "now".
+const mark = (reg, p, dirty) => markDirty(reg, p, dirty, worktreeState(reg, p)?.epoch);
+
 test("AT4 two writers cannot share a worktree; readers can; only the holder releases", () => {
   let reg = assignWriter(emptyRegistry(), "worktrees/m1", "builder-1");
   assert.throws(() => assignWriter(reg, "worktrees/m1", "builder-2"), code("worktree_has_writer"));
@@ -241,7 +244,7 @@ test("AT4 two writers cannot share a worktree; readers can; only the holder rele
   assert.throws(() => assignWriter(outer, "worktrees/m1", "w2"), code("bad_path"), "a nested worktree is refused");
   assert.throws(() => assignWriter(outer, "worktrees/m1", "w1"), code("bad_path"), "even for the same writer");
   assert.throws(() => addReader(assignWriter(emptyRegistry(), "Worktrees/m1", "w1"), "worktrees", "r1"), code("bad_path"), "a worktree holding another");
-  assert.throws(() => markDirty(release(outer, "worktrees", "w1"), "worktrees/m1", true), code("bad_path"), "a released one still counts");
+  assert.throws(() => mark(release(outer, "worktrees", "w1"), "worktrees/m1", true), code("bad_path"), "a released one still counts");
   assert.doesNotThrow(() => assignWriter(outer, "worktrees-2", "w2"), "a shared prefix that is not a parent is fine");
   assert.throws(() => assignWriter(reg, "worktrees/M1", "builder-2"), code("worktree_has_writer"), "a case-only spelling is the same worktree");
   // Rule 4e: only the registered spelling is acted on; a case-only variant is refused, never merged (Codex PR439-r1).
@@ -258,6 +261,15 @@ test("AT4 two writers cannot share a worktree; readers can; only the holder rele
   assert.throws(() => release(freed, "worktrees/m1", null), code("bad_input"));
   assert.throws(() => release(emptyRegistry(), "worktrees/toString", "builder-1"), code("not_holder"));
   // Rule 4b and rule 11(a): only safe ASCII segments, and an error names a path only through describe().
+  for (const sep of ["w/a\u2028b", "w/a\u0085b", "w/a\u2029b", "w/\u00e9\u0000"]) {
+    try {
+      normalisePath(sep);
+      assert.fail("refused");
+    } catch (e) {
+      assert.equal(e.code, "bad_path");
+      assert.match(e.detail.path, /^[\x20-\x7e]*$/, "rule 11c: the description is printable ASCII only (Codex PR439-r3)");
+    }
+  }
   for (const bad of ["w/a\n## injected", "w/a b", "w/a:b", "w/a.", "w/\u03c2", "w/e\u0301", "w/\u00e9"]) {
     assert.throws(() => assignWriter(emptyRegistry(), bad, "b1"), code("bad_path"), JSON.stringify(bad));
   }
@@ -280,35 +292,46 @@ test("AT4 two writers cannot share a worktree; readers can; only the holder rele
 
 test("AT5 a dirty worktree survives cleanup; a clean released one is removed", () => {
   let reg = assignWriter(emptyRegistry(), "worktrees/dirty", "b1");
-  reg = markDirty(reg, "worktrees/dirty", true);
+  reg = mark(reg, "worktrees/dirty", true);
   reg = release(reg, "worktrees/dirty", "b1");
   reg = assignWriter(reg, "worktrees/clean", "b2");
   reg = release(reg, "worktrees/clean", "b2");
-  reg = markDirty(reg, "worktrees/clean", false); // rule 5a: reported clean after the writer left
+  reg = mark(reg, "worktrees/clean", false); // rule 5a: reported clean after the writer left
   reg = assignWriter(reg, "worktrees/held", "b3");
   reg = addReader(reg, "worktrees/read", "r1");
   assert.deepEqual(cleanupPlan(reg), { remove: ["worktrees/clean"], keep: ["worktrees/dirty", "worktrees/held", "worktrees/read"] });
   // Rule 4e: a status update never creates an entry, so cleanup lists only tracked checkouts (Codex PR439-r1).
-  assert.throws(() => markDirty(reg, "worktrees/never", false), code("bad_path"), "an unregistered path is refused");
+  assert.throws(() => mark(reg, "worktrees/never", false), code("bad_path"), "an unregistered path is refused");
   assert.equal(worktreeState(reg, "worktrees/never"), null);
   // A case variant cannot clear the dirty flag of the registered checkout (separate on a case-sensitive file system).
-  assert.throws(() => markDirty(reg, "worktrees/Dirty", false), code("bad_path"));
+  assert.throws(() => mark(reg, "worktrees/Dirty", false), code("bad_path"));
   assert.deepEqual(cleanupPlan(reg).keep.includes("worktrees/dirty"), true, "the dirty checkout is still kept");
-  assert.equal(cleanupPlan(markDirty(reg, "worktrees/dirty", false)).remove.includes("worktrees/dirty"), true, "the registered spelling can clear it");
+  assert.equal(cleanupPlan(mark(reg, "worktrees/dirty", false)).remove.includes("worktrees/dirty"), true, "the registered spelling can clear it");
   // Rule 5a: no status since the last writer means kept (Codex PR439-r2). A reader-only checkout never reported is kept;
   // a clean report made before a writer takes, or while it holds, the worktree does not survive the writer's release.
   let r = addReader(emptyRegistry(), "w/ro", "r1");
   r = release(r, "w/ro", "r1");
   assert.deepEqual(cleanupPlan(r), { remove: [], keep: ["w/ro"] }, "never reported: kept");
   assert.equal(worktreeState(r, "w/ro").dirty, null);
-  r = markDirty(r, "w/ro", false);
+  r = mark(r, "w/ro", false);
   assert.deepEqual(cleanupPlan(r).remove, ["w/ro"], "reported clean and unheld: removed");
   r = assignWriter(r, "w/ro", "b9");
   assert.equal(worktreeState(r, "w/ro").dirty, null, "a new writer makes the status unknown");
-  r = markDirty(r, "w/ro", false);
+  r = mark(r, "w/ro", false);
   r = release(r, "w/ro", "b9");
   assert.deepEqual(cleanupPlan(r), { remove: [], keep: ["w/ro"] }, "a clean report made while the writer held it does not survive its release");
-  assert.deepEqual(cleanupPlan(markDirty(r, "w/ro", false)).remove, ["w/ro"]);
+  assert.deepEqual(cleanupPlan(mark(r, "w/ro", false)).remove, ["w/ro"]);
+  // Rule 5b: a status observed in an earlier writer lifecycle is refused, however late it arrives (Codex PR439-r3).
+  let s = release(assignWriter(emptyRegistry(), "w/s", "a1"), "w/s", "a1");
+  const seen = worktreeState(s, "w/s").epoch; // git status runs now and sees a clean checkout ...
+  s = release(assignWriter(s, "w/s", "b1"), "w/s", "b1"); // ... while writer b1 takes it, edits and releases
+  assert.throws(() => markDirty(s, "w/s", false, seen), code("stale_status"), "the late clean result is refused");
+  assert.deepEqual(cleanupPlan(s), { remove: [], keep: ["w/s"] }, "so the checkout is kept");
+  assert.throws(() => markDirty(s, "w/s", true, seen), code("stale_status"), "a stale dirty result is refused too");
+  for (const bad of [undefined, -1, 1.5, "1", Number.MAX_SAFE_INTEGER + 1]) assert.throws(() => markDirty(s, "w/s", false, bad), code("bad_input"));
+  assert.equal(worktreeState(assignWriter(s, "w/s", "c1"), "w/s").epoch, seen + 3, "each writer take and release starts a new lifecycle");
+  const same = assignWriter(s, "w/s", "c1");
+  assert.equal(worktreeState(assignWriter(same, "w/s", "c1"), "w/s").epoch, worktreeState(same, "w/s").epoch, "re-taking by the same writer does not");
 });
 
 test("AT6 only the integration owner writes lockfiles and shared manifests", () => {
