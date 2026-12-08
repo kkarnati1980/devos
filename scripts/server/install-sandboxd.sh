@@ -63,7 +63,7 @@ sc() { timeout --kill-after=10 120 "$SYSTEMCTL" "$@" >/dev/null 2>&1; }
 # Pre-review of c2-b-ii-a-1 (lows 2, 5): an unproven rollback leaves a mark the next install refuses to run past
 # (`previous-unproven`), so it never takes the unproven files for the previous install; the operator clears the host and
 # the mark. The tags are kept only when a launcher may have run from them (`INSTALLED`, set just before the start).
-unproven() { : > "$ROOT/rollback-unproven" 2>/dev/null; echo "sandboxd-install-rollback-unproven" >&2; }
+unproven() { { : > "$ROOT/rollback-unproven"; } 2>/dev/null; echo "sandboxd-install-rollback-unproven" >&2; }
 rollback() {
   ROLLBACK=0
   # Pre-review 3 (low): a second signal never stops the rollback half-way.
