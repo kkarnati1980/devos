@@ -240,7 +240,7 @@ test("AT10 GI-3b: required-checks.json mirrors the main ruleset exactly, and the
   assert.deepEqual([...rulesetPins(DEFAULT_CONFIG)], [["ci-gate", 15368]], "only ci-gate is pinned to an app");
 });
 
-test("AT11 GI-3b: a ruleset-pinned check counts only from its app, and and its newest run must succeed; eligibility is GitHub's, AT12 (Codex PR409-r1, PR414-r1, PR414-r2)", async () => {
+test("AT11 GI-3b: a ruleset-pinned check counts only from its app, and its newest run must succeed; eligibility is GitHub's, AT12 (Codex PR409-r1, PR414-r1, PR414-r2)", async () => {
   const green = (...over) => [
     { name: "build", status: "completed", conclusion: "success" },
     { name: "floor-guard", status: "completed", conclusion: "success" },
@@ -351,6 +351,17 @@ test("AT12 GI-3b: GitHub's own verdict under the main ruleset decides eligibilit
       assert.ok(!out.some((l) => l.startsWith("KK answers")), "Linear is not consulted before step 0 passes");
       assert.equal(merges(g).length, 0);
     }
+  }
+  // evaluate()'s own early return (Codex PR416-r1), for a library caller of release() without prData: one read, exit code 1.
+  {
+    const g = fakeGitHub({ pr: { ...base, mergeable_state: "blocked" } });
+    const calls = [];
+    const gh = { get: async (path) => { calls.push(path); if (calls.length === 1) return g.state.pr; throw new Error("later read fails"); },
+      put: async () => { throw new Error("no merge"); } };
+    const r = await release(gh, { repo: REPO, pr: 7 });
+    assert.equal(r.code, 1);
+    assert.deepEqual(r.reasons, ['GitHub reports the PR as "blocked" under the main ruleset (mergeable_state), not mergeable']);
+    assert.equal(calls.length, 1, calls.join(", "));
   }
   // Codex PR414-r3: a green ci-gate that the ruleset does not count (a workflow_dispatch job, or one in a superseded suite)
   // is listed for the head and looks green to every listing Release reads; GitHub says "blocked", so Release refuses, and
