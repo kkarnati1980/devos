@@ -743,6 +743,11 @@ const MODULE_RE = /^(?:F[1-3]|SM-(?:0[1-9]|1[0-8]|C[1-3]))$/;
 // opt-in list) and a number, as S1 writes them (F1-1, SM-01-L1, SM-01-F1, SM-C1-1).
 const CHECK_NUM_RE = /^[0-9]{1,6}$/;
 const MAX_SELECTED = 21; // SM-01–SM-18 and SM-C1–SM-C3
+const ALL_STANDARD_IDS: readonly string[] = Object.freeze([
+  ...FLOOR_IDS,
+  ...Array.from({ length: 18 }, (_, i) => `SM-${String(i + 1).padStart(2, "0")}`),
+  "SM-C1", "SM-C2", "SM-C3",
+]);
 export const CATALOGUE_LIMITS = Object.freeze({ modules: 40, checksPerList: 20, check: 1000 });
 export const STANDARD_FILES = Object.freeze({ index: "docs/standards/index.md", selection: "docs/standards/selection.md", moduleDir: "docs/standards/modules" });
 
@@ -827,7 +832,8 @@ function readChecks(raw: unknown, module: string, letter: "" | "L" | "F", what: 
     if (seen.has(id)) throw new BuildLoopError("bad_catalogue", `check ${id} appears twice`);
     seen.add(id);
     if (how !== "auto" && how !== "review" && how !== "both") throw new BuildLoopError("bad_catalogue", `check ${id}: how must be auto, review or both`);
-    if (typeof check !== "string" || check.trim().length === 0 || check.length > CATALOGUE_LIMITS.check) {
+    // The length bound is checked before any scan of the text (Codex PR443-r1).
+    if (typeof check !== "string" || check.length === 0 || check.length > CATALOGUE_LIMITS.check || check.trim().length === 0) {
       throw new BuildLoopError("bad_catalogue", `check ${id}: the check text must be 1–${CATALOGUE_LIMITS.check} characters`);
     }
     return { id, how, check };
@@ -862,6 +868,10 @@ export function contractTests(catalogue: unknown, selection: Selection): readonl
       byId.set(id, { kind: expected, lists: { one: readChecks(checks, id, "", `${id}.checks`, seenChecks) } });
     }
   });
+  // S1: the catalogue holds every module, so its validity never depends on the selection (Codex PR443-r1).
+  if (byId.size !== ALL_STANDARD_IDS.length || ALL_STANDARD_IDS.some((id) => !byId.has(id))) {
+    throw new BuildLoopError("bad_catalogue", "the catalogue must hold every module F1-F3, SM-01-SM-18 and SM-C1-SM-C3");
+  }
   const out: ContractTest[] = [];
   for (const id of FLOOR_IDS) {
     const m = byId.get(id);

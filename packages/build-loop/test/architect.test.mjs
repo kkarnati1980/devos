@@ -83,6 +83,9 @@ test("AT12 contract tests come only from the floor and the selected modules, at 
   const noFloor = clone(CATALOGUE);
   noFloor.modules = noFloor.modules.filter((m) => m.id !== "F2");
   assert.throws(() => contractTests(noFloor, app([])), code("bad_catalogue"));
+  const noUnselected = clone(CATALOGUE);
+  noUnselected.modules = noUnselected.modules.filter((m) => m.id !== "SM-09");
+  assert.throws(() => contractTests(noUnselected, app([])), code("bad_catalogue"), "a catalogue missing an unselected module is refused (Codex PR443-r1)");
   const noModule = clone(CATALOGUE);
   noModule.modules = noModule.modules.filter((m) => m.id !== "SM-17");
   assert.throws(() => contractTests(noModule, app([{ module: "SM-17", level: "lite" }])), code("bad_catalogue"));
@@ -92,6 +95,8 @@ test("AT12 contract tests come only from the floor and the selected modules, at 
     (c) => { c.modules[0].checks.push(clone(c.modules[0].checks[0])); },
     (c) => { c.modules[0].checks[0].check = ""; },
     (c) => { c.modules[0].checks[0].check = "x".repeat(CATALOGUE_LIMITS.check + 1); },
+    (c) => { c.modules[0].checks[0].check = " ".repeat(CATALOGUE_LIMITS.check + 1); },
+    (c) => { c.modules[0].checks[0].check = "   "; },
     (c) => { c.modules.push(clone(c.modules[0])); },
     (c) => { c.modules.find((m) => m.id === "SM-01").checks = []; },
     (c) => { c.modules.find((m) => m.id === "SM-C1").lite = { checks: [] }; },
