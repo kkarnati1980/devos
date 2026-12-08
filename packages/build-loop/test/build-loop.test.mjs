@@ -236,9 +236,12 @@ test("AT4 two writers cannot share a worktree; readers can; only the holder rele
   assert.throws(() => assignWriter(emptyRegistry(), "../m1", "builder-1"), code("bad_path"));
   assert.throws(() => assignWriter(emptyRegistry(), "__proto__", "builder-1"), code("bad_path"));
   assert.throws(() => assignWriter(emptyRegistry(), "w/__PROTO__", "builder-1"), code("bad_path"));
+  // Rule 4d: registered worktrees never nest, whoever holds them and in any state.
   const outer = assignWriter(emptyRegistry(), "worktrees", "w1");
-  assert.throws(() => assignWriter(outer, "worktrees/m1", "w2"), code("worktree_has_writer"), "a nested worktree overlaps a writer's");
-  assert.throws(() => assignWriter(assignWriter(emptyRegistry(), "Worktrees/m1", "w1"), "worktrees", "w2"), code("worktree_has_writer"), "a worktree holding another writer's");
+  assert.throws(() => assignWriter(outer, "worktrees/m1", "w2"), code("bad_path"), "a nested worktree is refused");
+  assert.throws(() => assignWriter(outer, "worktrees/m1", "w1"), code("bad_path"), "even for the same writer");
+  assert.throws(() => addReader(assignWriter(emptyRegistry(), "Worktrees/m1", "w1"), "worktrees", "r1"), code("bad_path"), "a worktree holding another");
+  assert.throws(() => markDirty(release(outer, "worktrees", "w1"), "worktrees/m1", true), code("bad_path"), "a released one still counts");
   assert.doesNotThrow(() => assignWriter(outer, "worktrees-2", "w2"), "a shared prefix that is not a parent is fine");
   assert.throws(() => assignWriter(reg, "worktrees/M1", "builder-2"), code("worktree_has_writer"), "a case-only spelling is the same worktree");
   for (const hand of [{}, { "w/a": { writer: null, readers: [], dirty: false } }, null, { entries: {} }]) {

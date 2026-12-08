@@ -445,6 +445,16 @@ function entry(reg: Worktrees, p: string): WorktreeState & { path: string } {
 }
 
 function put(reg: Worktrees, wt: WorktreeState & { path: string }): Worktrees {
+  // Rule 4d: registered worktrees never nest. Each one is then a separate set of files, so one writer per worktree is
+  // one writer per file, and cleanupPlan can judge each worktree alone (removing one never removes another).
+  const k = fold(wt.path);
+  if (!Object.hasOwn(reg.entries, k)) {
+    for (const ok of Object.keys(reg.entries)) {
+      if (ok.startsWith(`${k}/`) || k.startsWith(`${ok}/`)) {
+        throw new BuildLoopError("bad_path", `worktree ${describe(wt.path)} would nest with worktree ${describe(reg.entries[ok]!.path)}`, { worktree: describe(wt.path), overlaps: describe(reg.entries[ok]!.path) });
+      }
+    }
+  }
   const entries = Object.create(null) as Record<string, WorktreeState & { path: string }>;
   for (const k of Object.keys(reg.entries)) entries[k] = reg.entries[k]!; // package-made and frozen: safe to share
   entries[fold(wt.path)] = { path: wt.path, writer: wt.writer, readers: [...wt.readers], dirty: wt.dirty };
@@ -456,14 +466,6 @@ export function assignWriter(reg: Worktrees, path: string, agent: string): Workt
   const p = normalisePath(path);
   const a = checkId(agent, "agent");
   const wt = entry(reg, p);
-  // Rule 4: one writer over any file. A worktree nested in, or holding, another writer's worktree is refused.
-  const k = fold(p);
-  for (const other of Object.values(reg.entries)) {
-    const ok = fold(other.path);
-    if (other.writer !== null && other.writer !== a && ok !== k && (ok.startsWith(`${k}/`) || k.startsWith(`${ok}/`))) {
-      throw new BuildLoopError("worktree_has_writer", `worktree ${describe(p)} overlaps worktree ${describe(other.path)}, which has another writer`, { worktree: describe(p), overlaps: describe(other.path) });
-    }
-  }
   if (wt.writer !== null && wt.writer !== a) {
     throw new BuildLoopError("worktree_has_writer", `worktree ${describe(wt.path)} already has writer ${describe(wt.writer)}`, { worktree: describe(wt.path), writer: describe(wt.writer) });
   }
