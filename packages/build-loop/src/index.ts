@@ -69,7 +69,7 @@ export function planModules(input: PlanInput): Plan {
   }
   const doneIn = input.done ?? [];
   if (!Array.isArray(doneIn)) throw new BuildLoopError("bad_input", "input.done must be an array");
-  const done = new Set(doneIn.map((d) => checkId(d, "done id")));
+  const done = new Set(Array.from(doneIn as readonly unknown[], (d) => checkId(d, "done id")));
 
   const ids: string[] = [];
   const deps = new Map<string, string[]>();
@@ -80,12 +80,15 @@ export function planModules(input: PlanInput): Plan {
     if (!Array.isArray(m.dependsOn) || m.dependsOn.length > MAX_DEPS) {
       throw new BuildLoopError("bad_input", `module ${id}: dependsOn must be an array of at most ${MAX_DEPS} ids`, { module: id });
     }
-    const list = [...new Set((m.dependsOn as readonly unknown[]).map((d) => checkId(d, `module ${id} dependency`)))];
+    const list = [...new Set(Array.from(m.dependsOn as readonly unknown[], (d) => checkId(d, `module ${id} dependency`)))];
     ids.push(id);
     deps.set(id, list);
   }
 
   const inPlan = new Set(ids);
+  for (const id of ids) {
+    if (done.has(id)) throw new BuildLoopError("bad_input", `module ${id} is both planned and done`, { module: id });
+  }
   for (const id of ids) {
     for (const d of deps.get(id)!) {
       if (d === id) throw new BuildLoopError("dependency_cycle", `module ${id} depends on itself`, { cycle: [id, id] });
@@ -208,7 +211,7 @@ export type Action =
 const MAX_REASON = 4000;
 
 export function taskEnded(schedule: Schedule, moduleId: string, outcome: TaskOutcome): { schedule: Schedule; actions: readonly Action[] } {
-  if (typeof moduleId !== "string" || !(moduleId in schedule.status)) {
+  if (typeof moduleId !== "string" || !Object.hasOwn(schedule.status, moduleId)) {
     throw new BuildLoopError("unknown_module", `module ${String(moduleId)} is not in this schedule`);
   }
   const lane = schedule.lanes.indexOf(moduleId);
@@ -298,7 +301,7 @@ function put(reg: Worktrees, path: string, wt: WorktreeState): Worktrees {
 export function assignWriter(reg: Worktrees, path: string, agent: string): Worktrees {
   const p = normalisePath(path);
   const a = checkId(agent, "agent");
-  const wt = reg[p] ?? EMPTY_WT;
+  const wt = (Object.hasOwn(reg, p) ? reg[p]! : EMPTY_WT);
   if (wt.writer !== null && wt.writer !== a) {
     throw new BuildLoopError("worktree_has_writer", `worktree ${p} already has writer ${wt.writer}`, { worktree: p, writer: wt.writer });
   }
@@ -308,23 +311,24 @@ export function assignWriter(reg: Worktrees, path: string, agent: string): Workt
 export function addReader(reg: Worktrees, path: string, agent: string): Worktrees {
   const p = normalisePath(path);
   const a = checkId(agent, "agent");
-  const wt = reg[p] ?? EMPTY_WT;
+  const wt = (Object.hasOwn(reg, p) ? reg[p]! : EMPTY_WT);
   return put(reg, p, { ...wt, readers: wt.readers.includes(a) ? wt.readers : [...wt.readers, a] });
 }
 
 export function release(reg: Worktrees, path: string, agent: string): Worktrees {
   const p = normalisePath(path);
-  const wt = reg[p];
+  const a = checkId(agent, "agent");
+  const wt = Object.hasOwn(reg, p) ? reg[p] : undefined;
   if (wt === undefined) throw new BuildLoopError("not_holder", `worktree ${p} is not registered`);
-  if (wt.writer === agent) return put(reg, p, { ...wt, writer: null });
-  if (wt.readers.includes(agent)) return put(reg, p, { ...wt, readers: wt.readers.filter((r) => r !== agent) });
-  throw new BuildLoopError("not_holder", `${String(agent)} holds no claim on worktree ${p}`, { worktree: p });
+  if (wt.writer === a) return put(reg, p, { ...wt, writer: null });
+  if (wt.readers.includes(a)) return put(reg, p, { ...wt, readers: wt.readers.filter((r) => r !== a) });
+  throw new BuildLoopError("not_holder", `${a} holds no claim on worktree ${p}`, { worktree: p });
 }
 
 export function markDirty(reg: Worktrees, path: string, dirty: boolean): Worktrees {
   const p = normalisePath(path);
   if (typeof dirty !== "boolean") throw new BuildLoopError("bad_input", "dirty must be a boolean");
-  return put(reg, p, { ...(reg[p] ?? EMPTY_WT), dirty });
+  return put(reg, p, { ...((Object.hasOwn(reg, p) ? reg[p]! : EMPTY_WT)), dirty });
 }
 
 export function cleanupPlan(reg: Worktrees): { remove: readonly string[]; keep: readonly string[] } {
@@ -332,7 +336,7 @@ export function cleanupPlan(reg: Worktrees): { remove: readonly string[]; keep: 
   const keep: string[] = [];
   for (const [path, wt] of Object.entries(reg).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     // Rule 5: a worktree is removed only when it is clean (an unknown dirty flag counts as dirty) and unheld.
-    if (wt.dirty === false && wt.writer === null && wt.readers.length === 0) remove.push(path);
+    if (wt !== null && typeof wt === "object" && wt.dirty === false && wt.writer === null && Array.isArray(wt.readers) && wt.readers.length === 0) remove.push(path);
     else keep.push(path);
   }
   return deepFreeze({ remove, keep });
@@ -406,7 +410,7 @@ export function makeHandoff(fields: Handoff): Handoff {
   if (!Array.isArray(fields.tests) || fields.tests.length === 0 || fields.tests.length > HANDOFF_LIMITS.tests) {
     throw new BuildLoopError("bad_handoff", `tests must hold 1–${HANDOFF_LIMITS.tests} entries`);
   }
-  const tests = fields.tests.map((t, i) => {
+  const tests = Array.from(fields.tests as readonly HandoffTest[], (t, i) => {
     if (t === null || typeof t !== "object") throw new BuildLoopError("bad_handoff", `tests[${i}] must be an object`);
     if (!Number.isInteger(t.exitCode) || t.exitCode < 0 || t.exitCode > 255) throw new BuildLoopError("bad_handoff", `tests[${i}].exitCode must be an integer 0–255`);
     return { command: text(t.command, HANDOFF_LIMITS.command, `tests[${i}].command`), exitCode: t.exitCode };
@@ -415,7 +419,7 @@ export function makeHandoff(fields: Handoff): Handoff {
   if (!Array.isArray(fields.openItems) || fields.openItems.length > HANDOFF_LIMITS.openItems) {
     throw new BuildLoopError("bad_handoff", `openItems must hold 0–${HANDOFF_LIMITS.openItems} entries`);
   }
-  const openItems = fields.openItems.map((o, i) => text(o, HANDOFF_LIMITS.openItem, `openItems[${i}]`));
+  const openItems = Array.from(fields.openItems as readonly unknown[], (o, i) => text(o, HANDOFF_LIMITS.openItem, `openItems[${i}]`));
   if (typeof fields.deadlocked !== "boolean") throw new BuildLoopError("bad_handoff", "deadlocked must be a boolean");
   return deepFreeze({ moduleId, branch, headSha: fields.headSha, tests, summary, openItems, deadlocked: fields.deadlocked });
 }

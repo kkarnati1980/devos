@@ -29,6 +29,7 @@ test("AT2 a cycle, self-dependency, missing dependency or duplicate fails before
     [{ modules: [mod("a"), mod("a")] }, "duplicate_module"],
     [{ modules: [] }, "bad_input"],
     [{ modules: [mod("../etc")] }, "bad_input"],
+    [{ modules: [mod("a")], done: ["a"] }, "bad_input"],
   ];
   for (const [input, c] of cases) {
     let launched = 0;
@@ -71,6 +72,8 @@ test("AT4 two writers cannot share a worktree; readers can; only the holder rele
   assert.equal(assignWriter(freed, "worktrees/m1", "builder-2")["worktrees/m1"].writer, "builder-2");
   assert.equal(reg["worktrees/m1"].writer, "builder-1", "the earlier state is unchanged");
   assert.throws(() => assignWriter({}, "../m1", "builder-1"), code("bad_path"));
+  assert.throws(() => release(freed, "worktrees/m1", null), code("bad_input"));
+  assert.throws(() => release({}, "worktrees/toString", "builder-1"), code("not_holder"));
 });
 
 test("AT5 a dirty worktree survives cleanup; a clean released one is removed", () => {
@@ -84,6 +87,7 @@ test("AT5 a dirty worktree survives cleanup; a clean released one is removed", (
   assert.deepEqual(cleanupPlan(reg), { remove: ["worktrees/clean"], keep: ["worktrees/dirty", "worktrees/held", "worktrees/read"] });
   const handBuilt = { "worktrees/x": { writer: null, readers: [] } };
   assert.deepEqual(cleanupPlan(handBuilt).keep, ["worktrees/x"], "an unknown dirty flag counts as dirty");
+  assert.deepEqual(cleanupPlan({ "worktrees/y": { writer: null, dirty: false } }).keep, ["worktrees/y"], "unknown readers count as held");
 });
 
 test("AT6 only the integration owner writes lockfiles and shared manifests", () => {
@@ -127,6 +131,7 @@ test("AT7 a forced deadlock moves the lane on, blocks dependents and raises the 
   }
   assert.throws(() => taskEnded(s, "c", { kind: "done" }), code("bad_state"));
   assert.throws(() => taskEnded(s, "zz", { kind: "done" }), code("unknown_module"));
+  assert.throws(() => taskEnded(s, "toString", { kind: "done" }), code("unknown_module"));
 });
 
 test("AT8 failed keeps the lane; done frees it and unblocks dependents in plan order", () => {
@@ -164,7 +169,7 @@ test("AT9 handoff format: valid fields render; bad fields are refused; text cann
   const bads = [
     { headSha: SHA.toUpperCase() }, { headSha: "abc" }, { tests: [] }, { tests: [{ command: "x", exitCode: 1.5 }] },
     { tests: [{ command: "x", exitCode: "0" }] }, { summary: "x".repeat(4001) }, { summary: "" },
-    { openItems: Array(21).fill("x") }, { branch: "a/../b" }, { moduleId: "../x" }, { deadlocked: "no" },
+    { openItems: Array(21).fill("x") }, { tests: new Array(3) }, { openItems: new Array(2) }, { branch: "a/../b" }, { moduleId: "../x" }, { deadlocked: "no" },
   ];
   for (const b of bads) assert.throws(() => makeHandoff({ ...fields, ...b }), code("bad_handoff"), JSON.stringify(b).slice(0, 60));
   assert.throws(() => renderHandoff({ ...fields, headSha: "nope" }), code("bad_handoff"));
