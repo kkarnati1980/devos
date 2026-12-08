@@ -355,10 +355,11 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   // Workflow runs are matched by their file, not their name, so a PR-added workflow named "floor-guard" is never
   // set aside (pre-review finding 4).
   const isWf = (x, file) => x.workflow !== undefined && x.path === file;
-  // GI-3b: a check in requiredCheckRuns that the ruleset also requires (ci-gate) is never set aside: GitHub refuses the
-  // merge while it is red, so Release refuses first. ci-gate applies the same Keeps itself and turns green (re-run it).
-  // Only the floor guard's own required check is set aside by its Keeps.
-  const setAside = (x) => disposed && !(x.required && x.check !== fg.check) && (x.check === fg.check || isWf(x, fg.workflowPath) || (x.failed && (x.check === fg.aggregatorCheck || isWf(x, fg.aggregatorWorkflowPath))));
+  // GI-3b: once the aggregator (ci-gate) is a required check run, as the ruleset makes it, none of its results (check
+  // or workflow) is ever set aside: GitHub refuses the merge while it is red, so Release refuses first. ci-gate applies
+  // the same Keeps itself and turns green on a re-run. Keeps set aside only the floor guard's own check and workflow.
+  const aggregatorRequired = config.requiredCheckRuns.includes(fg.aggregatorCheck);
+  const setAside = (x) => disposed && (x.check === fg.check || isWf(x, fg.workflowPath) || (!aggregatorRequired && x.failed && (x.check === fg.aggregatorCheck || isWf(x, fg.aggregatorWorkflowPath))));
   for (const x of red) if (!setAside(x)) reasons.push(x.msg);
 
   // 3. origin/main is already in the head (ADR-0013).

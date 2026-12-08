@@ -401,5 +401,12 @@ test("B15 (GI-3b) with the shipped config, Keeps never set aside a failed ci-gat
   r = await releaseShipped(g.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
   assert.equal(r.code, 0, r.reasons.join("; "));
   assert.equal(merges(g), 1, "the floor guard's own failure is still set aside by its Keeps");
+  // Codex PR421-r2: a green ci-gate check does not excuse a failed latest ci-gate workflow run.
+  const w = redGuard({ comments: [passComment(keeps(HITS))] });
+  w.state.checkRuns = w.state.checkRuns.map((c) => (c.name === "ci-gate" ? { ...c, conclusion: "success" } : c));
+  r = await releaseShipped(w.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+  assert.equal(r.code, 1);
+  assert.ok(r.reasons.some((x) => /workflow "ci-gate" \(run 3\) concluded failure/.test(x)), r.reasons.join("; "));
+  assert.equal(merges(w), 0);
 });
 
