@@ -319,11 +319,11 @@ export function rulesetPins(config) {
   return new Map((config.rulesetRequiredChecks ?? []).filter((c) => Number.isInteger(c.integrationId)).map((c) => [c.context, c.integrationId]));
 }
 
-// Reads every stored result for the PR's current head and returns { ok, sha, reasons[] }. Never merges.
-export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardReport = localGuardReport, kkAnswers = [], prData }) {
+// Step 0, a pure function of the one PR read (GI-3b design note "Step 0 is decided from the first read alone", after the
+// review-round limit on PR416): nothing else is read before it, by evaluate() or by the CLI (Linear included), so an
+// already determined refusal can never wait on, or be lost to, another read. Returns { sha, reasons[], final }.
+export function prStepZero(p, { repo, pr, config = DEFAULT_CONFIG }) {
   const reasons = [];
-  // The CLI passes the PR it already read, so a step-0 refusal needs no second read that could fail (Codex PR416-r2).
-  const p = prData ?? await gh.get(`/repos/${repo}/pulls/${pr}`);
   const sha = p?.head?.sha;
   if (!sha) throw new CannotRun(`PR #${pr}: no head SHA in the response`);
   if (p.state !== "open") reasons.push(`PR is ${p.merged ? "already merged" : p.state}, not open`);
@@ -341,10 +341,22 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
     reasons.push(p.mergeable_state === "unknown" || p.mergeable_state == null
       ? "GitHub has not computed whether the PR is mergeable yet (mergeable_state unknown); run again shortly"
       : `GitHub reports the PR as "${p.mergeable_state}" under the main ruleset (mergeable_state), not mergeable`);
-    // GitHub's refusal is definitive: return it now, before any further read can fail and turn it into "cannot run"
-    // (Codex PR416-r1).
-    return { ok: false, sha, mainSha: undefined, reasons, disposed: false };
+    return { sha, reasons, final: true };
   }
+  return { sha, reasons, final: false };
+}
+
+// Reads every stored result for the PR's current head and returns { ok, sha, reasons[] }. Never merges.
+export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardReport = localGuardReport, kkAnswers = [], prData }) {
+  const reasons = [];
+  // The CLI passes the PR it already read, so a step-0 refusal needs no second read that could fail (Codex PR416-r2).
+  const p = prData ?? await gh.get(`/repos/${repo}/pulls/${pr}`);
+  const step0 = prStepZero(p, { repo, pr, config });
+  const { sha } = step0;
+  reasons.push(...step0.reasons);
+  // GitHub's refusal is definitive: return it now, before any further read can fail and turn it into "cannot run"
+  // (Codex PR416-r1).
+  if (step0.final) return { ok: false, sha, mainSha: undefined, reasons, disposed: false };
 
   // 1. Green CI on this SHA: at least one check run, all completed, none failed, every required one present.
   //    Red results are collected with the check or workflow they belong to, so a floor guard disposed of by
@@ -507,6 +519,13 @@ export async function main(argv, { env = process.env, fetchImpl = fetch, log = c
     // DEVOS-239 part b: KK's answers from his Linear comment on the PR's issue; none (no key, Linear down) keeps
     // every KK-only hit refused.
     const p = await gh.get(`/repos/${args.repo}/pulls/${args.pr}`);
+    // Step 0 is decided from this read alone, before Linear or any other read (Codex PR416-r3).
+    const step0 = prStepZero(p, { repo: args.repo, pr: args.pr });
+    if (step0.final) {
+      log(`REFUSED PR #${args.pr} at ${step0.sha.slice(0, 7)}:`);
+      for (const r of step0.reasons) log(`  - ${r}`);
+      return 1;
+    }
     const kk = await kkAnswersForPr({ branch: p?.head?.ref, body: p?.body, key: env[KK_KEY_ENV], fetchImpl, sleep });
     log(`KK answers: ${kk.records.length} from ${kk.issues.join(", ") || "no issue"}${kk.error ? ` (none read: ${kk.error})` : ""}`);
     return (await release(gh, { ...args, log, kkAnswers: kk.records, prData: p })).code;

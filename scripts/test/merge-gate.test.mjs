@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { BACKOFF_CAP_MS, CannotRun, DEFAULT_CONFIG, allStatuses, codexPass, backoffMs, githubClient, main, release, rulesetNames, rulesetPins } from "../release/merge.mjs";
+import { KEY_ENV as KK_KEY_ENV } from "../release/kk-source.mjs";
 
 const REPO = "kkarnati1980/devos";
 const HEAD = "a".repeat(40);
@@ -330,20 +331,26 @@ test("AT12 GI-3b: GitHub's own verdict under the main ruleset decides eligibilit
   }
   // Codex PR416-r1: GitHub's refusal is returned before any further read, so a failing later endpoint cannot turn it into
   // "cannot run" (exit 2): blocked with a persistent 502 on check-runs is still exit 1 with the exact reason, dry run or not.
+  // Codex PR416-r3: step 0 is decided from the first read alone, so with a Linear key set and a PR naming a DEVOS issue
+  // the CLI still sends exactly one request (the PR read) to any host before it refuses; every other request fails.
   for (const extra of [["--dry-run"], []]) {
-    const g = fakeGitHub({ pr: { ...base, mergeable_state: "blocked" } });
-    // Only the first PR read answers; a second PR read, check-runs and every later endpoint fail (Codex PR416-r2).
-    let prReads = 0;
-    const broken = async (url, init) => {
-      const u = String(url);
-      if (/\/pulls\/7$/.test(u) && init.method === "GET" && prReads++ === 0) return g.fetchImpl(url, init);
-      if (u.includes("api.github.com")) return { status: 502, text: async () => "{}" };
-      return g.fetchImpl(url, init);
-    };
-    const out = [];
-    assert.equal(await main(["7", ...extra], { env: { GH_TOKEN: TOKEN }, fetchImpl: broken, log: (l) => out.push(l), sleep: async () => {} }), 1, `blocked, args ${extra}`);
-    assert.ok(out.some((l) => l.includes('GitHub reports the PR as "blocked" under the main ruleset (mergeable_state), not mergeable')), out.join("\n"));
-    assert.equal(merges(g).length, 0);
+    for (const withLinear of [false, true]) {
+      const pr = { ...base, mergeable_state: "blocked", ...(withLinear ? { body: "Fixes DEVOS-7", head: { ...base.head, ref: "kishore/devos-7-x" } } : {}) };
+      const g = fakeGitHub({ pr });
+      const requests = [];
+      const broken = async (url, init) => {
+        requests.push(`${init?.method ?? "GET"} ${String(url)}`);
+        if (requests.length === 1 && /api\.github\.com\/repos\/[^/]+\/[^/]+\/pulls\/7$/.test(String(url))) return g.fetchImpl(url, init);
+        return { status: 502, text: async () => "{}", json: async () => ({}) };
+      };
+      const out = [];
+      const env = { GH_TOKEN: TOKEN, ...(withLinear ? { [KK_KEY_ENV]: "lin_test_key" } : {}) };
+      assert.equal(await main(["7", ...extra], { env, fetchImpl: broken, log: (l) => out.push(l), sleep: async () => {} }), 1, `blocked, args ${extra}, linear ${withLinear}`);
+      assert.ok(out.some((l) => l.includes('GitHub reports the PR as "blocked" under the main ruleset (mergeable_state), not mergeable')), out.join("\n"));
+      assert.deepEqual(requests.length, 1, `exactly one request before the refusal: ${requests.join(", ")}`);
+      assert.ok(!out.some((l) => l.startsWith("KK answers")), "Linear is not consulted before step 0 passes");
+      assert.equal(merges(g).length, 0);
+    }
   }
   // Codex PR414-r3: a green ci-gate that the ruleset does not count (a workflow_dispatch job, or one in a superseded suite)
   // is listed for the head and looks green to every listing Release reads; GitHub says "blocked", so Release refuses, and
