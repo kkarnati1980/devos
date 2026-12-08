@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   planModules, createSchedule, nextAssignments, taskEnded, assignWriter, addReader, release, markDirty, cleanupPlan,
-  canWritePath, isIntegrationPath, makeHandoff, renderHandoff, BuildLoopError, PlanError, DEFAULT_LANES, MAX_LANES,
+  canWritePath, isIntegrationPath, emptyRegistry, worktreeState, makeHandoff, renderHandoff, BuildLoopError, PlanError, DEFAULT_LANES, MAX_LANES,
 } from "../dist/index.js";
 
 const mod = (id, ...dependsOn) => ({ id, dependsOn });
@@ -69,34 +69,30 @@ test("AT3 lanes default to 2, accept 1–3, and each assignment has its own work
 });
 
 test("AT4 two writers cannot share a worktree; readers can; only the holder releases", () => {
-  let reg = assignWriter({}, "worktrees/m1", "builder-1");
+  let reg = assignWriter(emptyRegistry(), "worktrees/m1", "builder-1");
   assert.throws(() => assignWriter(reg, "worktrees/m1", "builder-2"), code("worktree_has_writer"));
   reg = addReader(reg, "worktrees/m1", "reviewer-1");
   reg = addReader(reg, "worktrees/m1", "tester-1");
-  assert.deepEqual(reg["worktrees/m1"].readers, ["reviewer-1", "tester-1"]);
+  assert.deepEqual(worktreeState(reg, "worktrees/m1").readers, ["reviewer-1", "tester-1"]);
   assert.throws(() => release(reg, "worktrees/m1", "builder-2"), code("not_holder"));
   const freed = release(reg, "worktrees/m1", "builder-1");
-  assert.equal(freed["worktrees/m1"].writer, null);
-  assert.equal(assignWriter(freed, "worktrees/m1", "builder-2")["worktrees/m1"].writer, "builder-2");
-  assert.equal(reg["worktrees/m1"].writer, "builder-1", "the earlier state is unchanged");
-  assert.throws(() => assignWriter({}, "../m1", "builder-1"), code("bad_path"));
-  assert.throws(() => assignWriter({}, "__proto__", "builder-1"), code("bad_path"));
-  const callers = { "worktrees/a": { writer: "b1", readers: ["r1"], dirty: false } };
-  const next = assignWriter(callers, "worktrees/b", "b2");
-  assert.ok(!Object.isFrozen(callers["worktrees/a"]) && !Object.isFrozen(callers["worktrees/a"].readers), "the caller's entries are not frozen");
-  callers["worktrees/a"].readers.push("r2");
-  assert.deepEqual(next["worktrees/a"].readers, ["r1"], "the result shares no object with the caller");
-  assert.ok(Object.isFrozen(next["worktrees/a"]));
-  assert.throws(() => assignWriter({ "w/a": { writer: null, readers: { length: 0 }, dirty: false } }, "w/b", "x"), code("bad_input"));
-  assert.throws(() => assignWriter({ "w/a": null }, "w/b", "x"), code("bad_input"));
-  assert.throws(() => cleanupPlan(null), code("bad_input"));
-  assert.throws(() => cleanupPlan(JSON.parse('{"__proto__": {"writer": null, "readers": [], "dirty": false}}')), code("bad_path"));
+  assert.equal(worktreeState(freed, "worktrees/m1").writer, null);
+  assert.equal(worktreeState(assignWriter(freed, "worktrees/m1", "builder-2"), "worktrees/m1").writer, "builder-2");
+  assert.equal(worktreeState(reg, "worktrees/m1").writer, "builder-1", "the earlier state is unchanged");
+  assert.throws(() => assignWriter(emptyRegistry(), "../m1", "builder-1"), code("bad_path"));
+  assert.throws(() => assignWriter(emptyRegistry(), "__proto__", "builder-1"), code("bad_path"));
+  assert.throws(() => assignWriter(reg, "worktrees/M1", "builder-2"), code("worktree_has_writer"), "a case-only spelling is the same worktree");
+  for (const hand of [{}, { "w/a": { writer: null, readers: [], dirty: false } }, null, { entries: {} }]) {
+    assert.throws(() => assignWriter(hand, "w/b", "x"), code("bad_input"), "only a package-made registry is accepted");
+    assert.throws(() => cleanupPlan(hand), code("bad_input"));
+  }
+  assert.ok(Object.isFrozen(reg) && Object.isFrozen(worktreeState(reg, "worktrees/m1").readers));
   assert.throws(() => release(freed, "worktrees/m1", null), code("bad_input"));
-  assert.throws(() => release({}, "worktrees/toString", "builder-1"), code("not_holder"));
+  assert.throws(() => release(emptyRegistry(), "worktrees/toString", "builder-1"), code("not_holder"));
 });
 
 test("AT5 a dirty worktree survives cleanup; a clean released one is removed", () => {
-  let reg = assignWriter({}, "worktrees/dirty", "b1");
+  let reg = assignWriter(emptyRegistry(), "worktrees/dirty", "b1");
   reg = markDirty(reg, "worktrees/dirty", true);
   reg = release(reg, "worktrees/dirty", "b1");
   reg = assignWriter(reg, "worktrees/clean", "b2");
@@ -104,9 +100,6 @@ test("AT5 a dirty worktree survives cleanup; a clean released one is removed", (
   reg = assignWriter(reg, "worktrees/held", "b3");
   reg = addReader(reg, "worktrees/read", "r1");
   assert.deepEqual(cleanupPlan(reg), { remove: ["worktrees/clean"], keep: ["worktrees/dirty", "worktrees/held", "worktrees/read"] });
-  const handBuilt = { "worktrees/x": { writer: null, readers: [] } };
-  assert.deepEqual(cleanupPlan(handBuilt).keep, ["worktrees/x"], "an unknown dirty flag counts as dirty");
-  assert.deepEqual(cleanupPlan({ "worktrees/y": { writer: null, dirty: false } }).keep, ["worktrees/y"], "unknown readers count as held");
 });
 
 test("AT6 only the integration owner writes lockfiles and shared manifests", () => {
@@ -142,10 +135,10 @@ test("AT7 a forced deadlock moves the lane on, blocks dependents and raises the 
   const next = nextAssignments(r.schedule);
   assert.deepEqual(next.assignments.map((x) => [x.lane, x.moduleId]), [[1, "e"]]);
   s = nextAssignments(createSchedule(input)).schedule;
-  const t = taskEnded(s, "b", { kind: "deadlocked", cause: "technical", attempts: 3, reason: "type error persists" });
+  const t = taskEnded(s, "b", { kind: "deadlocked", cause: "technical", attempts: 6, reason: "type error persists" });
   assert.deepEqual(t.actions.map((x) => x.type), ["runner_resolution", "next_ready"]);
   assert.ok(!t.actions.some((x) => x.type === "card" || x.type === "email"));
-  for (const bad of [{ cause: "other", attempts: 3, reason: "x" }, { cause: "technical", attempts: 0, reason: "x" }, { cause: "technical", attempts: 3, reason: "" }]) {
+  for (const bad of [{ cause: "other", attempts: 3, reason: "x" }, { cause: "technical", attempts: 0, reason: "x" }, { cause: "technical", attempts: 2.5, reason: "x" }, { cause: "technical", attempts: 3, reason: "" }]) {
     assert.throws(() => taskEnded(s, "b", { kind: "deadlocked", ...bad }), code("bad_input"));
   }
   assert.throws(() => taskEnded(s, "c", { kind: "done" }), code("bad_state"));
@@ -158,14 +151,13 @@ test("AT8 failed keeps the lane; done frees it and unblocks dependents in plan o
   let { schedule: s } = nextAssignments(createSchedule(input));
   assert.deepEqual(s.lanes, ["a", "d"]);
   const f = taskEnded(s, "a", { kind: "failed" });
-  assert.deepEqual(f.schedule, s);
-  assert.notEqual(f.schedule.plan, s.plan, "a result never shares an object with its input");
-  const hand = { plan: { order: ["a"], deps: { a: [] }, done: [] }, status: { a: "running" }, lanes: ["a", null], integrationOwner: "release" };
-  taskEnded(hand, "a", { kind: "failed" });
-  nextAssignments({ ...hand, status: { a: "pending" }, lanes: [null, null] });
-  assert.ok(!Object.isFrozen(hand) && !Object.isFrozen(hand.status) && !Object.isFrozen(hand.plan), "the caller's schedule is not frozen");
-  assert.throws(() => nextAssignments({ ...hand, lanes: [null, null] }), code("bad_state"), "a running module outside a lane is refused");
-  assert.throws(() => nextAssignments({ ...hand, status: { a: "weird" } }), code("bad_state"));
+  assert.equal(f.schedule, s, "failed returns the same package-made, frozen schedule");
+  const hand = { plan: { order: ["a", "b"], deps: { a: [], b: ["a"] }, done: [] }, status: { a: "pending", b: "pending" }, lanes: [null, null], integrationOwner: "release" };
+  assert.throws(() => nextAssignments(hand), code("bad_state"), "a hand-built schedule is refused");
+  assert.throws(() => nextAssignments({ ...s }), code("bad_state"), "a copy of a real schedule is refused");
+  assert.throws(() => taskEnded({ ...hand, status: { a: "running", b: "pending" }, lanes: ["a", null] }, "a", { kind: "done" }), code("bad_state"));
+  assert.ok(!Object.isFrozen(hand) && !Object.isFrozen(hand.plan), "the caller's object is not frozen");
+
   assert.deepEqual(f.actions, []);
   assert.deepEqual(nextAssignments(f.schedule).assignments, []);
   const d = taskEnded(s, "a", { kind: "done" });
@@ -187,6 +179,10 @@ test("AT9 handoff format: valid fields render; bad fields are refused; text cann
   const out = renderHandoff(h);
   assert.ok(out.startsWith("## Handoff: M9.1\n"));
   for (const id of ["a", "M3.2", "m-1_x"]) assert.doesNotThrow(() => makeHandoff({ ...fields, moduleId: id, branch: `build/${id}` }));
+  for (const branch of ["_release", "feature/try+fix", "kishore/devos-8-m32"]) assert.doesNotThrow(() => makeHandoff({ ...fields, branch }), branch);
+  const growing = [{ command: "x", exitCode: 0 }];
+  Object.defineProperty(growing, 0, { get() { for (let i = 0; i < 50; i++) growing.push({ command: "x", exitCode: 0 }); return { command: "x", exitCode: 0 }; } });
+  assert.equal(makeHandoff({ ...fields, tests: growing }).tests.length, 1, "growing the array while it is read cannot pass the limit");
   assert.ok(out.includes(`- Head: \`${SHA}\``));
   assert.ok(out.includes("- Tests: 2 run, 1 exited 0"));
   assert.equal(out.split("</handoff-data>").length, 2, "only the real closing tag");
@@ -196,7 +192,7 @@ test("AT9 handoff format: valid fields render; bad fields are refused; text cann
   const bads = [
     { headSha: SHA.toUpperCase() }, { headSha: "abc" }, { tests: [] }, { tests: [{ command: "x", exitCode: 1.5 }] },
     { tests: [{ command: "x", exitCode: "0" }] }, { summary: "x".repeat(4001) }, { summary: "" },
-    { openItems: Array(21).fill("x") }, { tests: new Array(3) }, { openItems: new Array(2) }, { branch: "a/../b" }, { branch: "build/x.lock" }, { branch: "build/x." }, { branch: "build/.x" }, { branch: "a@{b" }, { branch: "HEAD" }, { moduleId: "../x" }, { deadlocked: "no" },
+    { openItems: Array(21).fill("x") }, { tests: new Array(3) }, { openItems: new Array(2) }, { branch: "a/../b" }, { branch: "build/x.lock" }, { branch: "build/x." }, { branch: "build/.x" }, { branch: "a@{b" }, { branch: "HEAD" }, { branch: "-x" }, { branch: "a b" }, { branch: "a:b" }, { branch: "@" }, { moduleId: "../x" }, { deadlocked: "no" },
   ];
   for (const b of bads) assert.throws(() => makeHandoff({ ...fields, ...b }), code("bad_handoff"), JSON.stringify(b).slice(0, 60));
   assert.throws(() => renderHandoff({ ...fields, headSha: "nope" }), code("bad_handoff"));

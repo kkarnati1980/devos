@@ -36,8 +36,21 @@ export class PlanError extends BuildLoopError {
 /** Copies exactly `arr.length` items by index, so a custom iterator cannot add items past a checked length. */
 function byIndex<T, U>(arr: readonly T[], f: (v: T, i: number) => U): U[] {
   const out: U[] = [];
-  for (let i = 0; i < arr.length; i++) out.push(f(arr[i] as T, i));
+  const n = arr.length; // read once: a getter or a callback cannot grow the copy past a checked length
+  for (let i = 0; i < n; i++) out.push(f(arr[i] as T, i));
   return out;
+}
+
+// Rule 10 (design note, Codex PR435-r1/r2): schedules and registries are accepted only when this package made
+// them. Each is frozen when made and recorded here, so no function ever reads a hand-built or caller-mutated state.
+const MINTED = new WeakSet<object>();
+function mint<T extends object>(value: T): T {
+  deepFreeze(value);
+  MINTED.add(value);
+  return value;
+}
+function isMinted(value: unknown): boolean {
+  return value !== null && typeof value === "object" && MINTED.has(value);
 }
 
 function deepFreeze<T>(value: T): T {
@@ -69,7 +82,7 @@ function checkId(id: unknown, what: string): string {
 
 /** git check-ref-format --branch rules for the names this package builds or accepts. */
 function validBranch(b: unknown): b is string {
-  if (typeof b !== "string" || b === "HEAD" || !BRANCH_RE.test(b) || b.includes("..") || b.includes("@{") || b.endsWith(".") || b.endsWith("/")) return false;
+  if (typeof b !== "string" || b === "HEAD" || b === "@" || !BRANCH_RE.test(b) || b.includes("..") || b.includes("@{") || b.endsWith(".") || b.endsWith("/")) return false;
   return b.split("/").every((c) => c.length > 0 && !c.startsWith(".") && !c.endsWith(".lock"));
 }
 
@@ -211,7 +224,7 @@ export function createSchedule(input: PlanInput, options: ScheduleOptions = {}):
   const owner = checkId(options.integrationOwner ?? "release", "integration owner");
   const status: Record<string, ModuleStatus> = {};
   for (const id of plan.order) status[id] = "pending";
-  return deepFreeze({ plan, status, lanes: Array.from({ length: lanes }, () => null), integrationOwner: owner });
+  return mint({ plan, status, lanes: Array.from({ length: lanes }, () => null), integrationOwner: owner });
 }
 
 export const worktreeFor = (moduleId: string): string => `worktrees/${checkId(moduleId, "module id")}`;
@@ -221,38 +234,13 @@ function isReady(s: Schedule, id: string): boolean {
   return s.status[id] === "pending" && s.plan.deps[id]!.every((d) => s.status[d] === "done");
 }
 
-const STATUSES: ReadonlySet<string> = new Set(["pending", "running", "done", "deadlocked", "blocked"]);
-
-/**
- * Rule 10: a schedule passed in is re-checked and copied in full, so a result never shares an object with (or
- * freezes) the caller's input, and a hand-built schedule cannot carry state the planner would not produce.
- */
-function copySchedule(input: Schedule): Schedule {
-  if (input === null || typeof input !== "object" || input.plan === null || typeof input.plan !== "object") {
-    throw new BuildLoopError("bad_state", "schedule must come from createSchedule");
-  }
-  if (!Array.isArray(input.plan.order)) throw new BuildLoopError("bad_state", "schedule plan order must be an array");
-  const plan = planModules({
-    modules: byIndex(input.plan.order, (id) => ({ id, dependsOn: Object.hasOwn(input.plan.deps ?? {}, id) ? input.plan.deps[id]! : [] })),
-    done: input.plan.done,
-  });
-  const status: Record<string, ModuleStatus> = {};
-  for (const id of plan.order) {
-    const st = input.status !== null && typeof input.status === "object" && Object.hasOwn(input.status, id) ? input.status[id] : undefined;
-    if (typeof st !== "string" || !STATUSES.has(st)) throw new BuildLoopError("bad_state", `module ${id} has no valid status`);
-    status[id] = st as ModuleStatus;
-  }
-  if (!Array.isArray(input.lanes) || input.lanes.length < 1 || input.lanes.length > MAX_LANES) throw new BuildLoopError("bad_state", "schedule lanes are invalid");
-  const lanes = byIndex(input.lanes, (l) => (l === null ? null : l));
-  const inLane = lanes.filter((l): l is string => l !== null);
-  if (new Set(inLane).size !== inLane.length || inLane.some((l) => status[l] !== "running") || plan.order.some((id) => status[id] === "running" && !inLane.includes(id))) {
-    throw new BuildLoopError("bad_state", "schedule lanes and running modules disagree");
-  }
-  return { plan, status, lanes, integrationOwner: checkId(input.integrationOwner, "integration owner") };
+function ownSchedule(input: Schedule): Schedule {
+  if (!isMinted(input)) throw new BuildLoopError("bad_state", "a schedule must come from createSchedule, nextAssignments or taskEnded");
+  return input;
 }
 
 export function nextAssignments(input: Schedule): { schedule: Schedule; assignments: readonly Assignment[] } {
-  const schedule = copySchedule(input);
+  const schedule = ownSchedule(input);
   const status = { ...schedule.status };
   const lanes = [...schedule.lanes];
   const assignments: Assignment[] = [];
@@ -266,7 +254,7 @@ export function nextAssignments(input: Schedule): { schedule: Schedule; assignme
     assignments.push({ lane: free + 1, moduleId: id, worktree: worktreeFor(id), branch: branchFor(id) });
   }
   assignments.sort((a, b) => a.lane - b.lane);
-  return deepFreeze({ schedule: { ...schedule, status, lanes }, assignments });
+  return deepFreeze({ schedule: mint({ ...schedule, status, lanes }), assignments });
 }
 
 export type TaskOutcome =
@@ -284,7 +272,7 @@ export type Action =
 const MAX_REASON = 4000;
 
 export function taskEnded(input: Schedule, moduleId: string, outcome: TaskOutcome): { schedule: Schedule; actions: readonly Action[] } {
-  const schedule = copySchedule(input);
+  const schedule = ownSchedule(input);
   if (typeof moduleId !== "string" || !Object.hasOwn(schedule.status, moduleId)) {
     throw new BuildLoopError("unknown_module", `module ${String(moduleId)} is not in this schedule`);
   }
@@ -294,7 +282,7 @@ export function taskEnded(input: Schedule, moduleId: string, outcome: TaskOutcom
   }
   if (outcome === null || typeof outcome !== "object") throw new BuildLoopError("bad_input", "outcome must be an object");
 
-  if (outcome.kind === "failed") return deepFreeze({ schedule, actions: [] }); // rule 8
+  if (outcome.kind === "failed") return deepFreeze({ schedule, actions: [] }); // rule 8: the same (package-made, frozen) schedule
 
   const status = { ...schedule.status };
   const lanes = [...schedule.lanes];
@@ -302,13 +290,14 @@ export function taskEnded(input: Schedule, moduleId: string, outcome: TaskOutcom
 
   if (outcome.kind === "done") {
     status[moduleId] = "done";
-    return deepFreeze({ schedule: { ...schedule, status, lanes }, actions: [{ type: "next_ready" }] });
+    return deepFreeze({ schedule: mint({ ...schedule, status, lanes }), actions: [{ type: "next_ready" }] });
   }
 
   if (outcome.kind !== "deadlocked") throw new BuildLoopError("bad_input", "outcome.kind must be done, failed or deadlocked");
   const { cause, attempts, reason } = outcome;
   if (cause !== "technical" && cause !== "non_technical") throw new BuildLoopError("bad_input", "deadlock cause must be technical or non_technical");
-  if (!Number.isInteger(attempts) || attempts < 1 || attempts > 5) throw new BuildLoopError("bad_input", "deadlock attempts must be an integer from 1 to 5");
+  // M3.6 reports every counted failure, which can exceed the configured 1–5 threshold, so only sanity-bound it.
+  if (!Number.isInteger(attempts) || attempts < 1 || attempts > 1000) throw new BuildLoopError("bad_input", "deadlock attempts must be an integer from 1 to 1000");
   if (typeof reason !== "string" || reason.length === 0 || reason.length > MAX_REASON) {
     throw new BuildLoopError("bad_input", `deadlock reason must be 1–${MAX_REASON} characters`);
   }
@@ -342,7 +331,7 @@ export function taskEnded(input: Schedule, moduleId: string, outcome: TaskOutcom
           { type: "next_ready" },
         ]
       : [{ type: "runner_resolution", moduleId, attempts, reason }, { type: "next_ready" }];
-  return deepFreeze({ schedule: { ...schedule, status, lanes }, actions });
+  return deepFreeze({ schedule: mint({ ...schedule, status, lanes }), actions });
 }
 
 // ---------------------------------------------------------------- worktrees (rules 4–6)
@@ -352,9 +341,16 @@ export interface WorktreeState {
   readonly readers: readonly string[];
   readonly dirty: boolean;
 }
-export type Worktrees = Readonly<Record<string, WorktreeState>>;
 
-const EMPTY_WT: WorktreeState = Object.freeze({ writer: null, readers: Object.freeze([]), dirty: false });
+// A registry maps a folded (lower-case) path to its entry, so two spellings of one path are one worktree on a
+// case-insensitive file system (Codex PR435-r2).
+export interface Worktrees {
+  readonly entries: Readonly<Record<string, WorktreeState & { readonly path: string }>>;
+}
+
+export function emptyRegistry(): Worktrees {
+  return mint({ entries: Object.create(null) as Record<string, WorktreeState & { path: string }> });
+}
 
 export function normalisePath(path: unknown): string {
   if (typeof path !== "string" || path.length === 0 || path.length > 1000) throw new BuildLoopError("bad_path", "a path is 1–1000 characters");
@@ -368,73 +364,77 @@ export function normalisePath(path: unknown): string {
   return segments.join("/");
 }
 
-// Rule 10: every entry is copied, so freezing the result never freezes (or shares) the caller's objects.
-function copyEntry(wt: unknown, path: string): WorktreeState {
-  const e = wt as WorktreeState | null;
-  if (e === null || typeof e !== "object" || !(e.writer === null || validId(e.writer)) || !Array.isArray(e.readers) || !e.readers.every(validId) || typeof e.dirty !== "boolean") {
-    throw new BuildLoopError("bad_input", `worktree ${path} has a malformed entry`, { worktree: path });
-  }
-  return { writer: e.writer, readers: [...e.readers], dirty: e.dirty };
+function ownRegistry(reg: Worktrees): Worktrees {
+  if (!isMinted(reg)) throw new BuildLoopError("bad_input", "a worktree registry must come from emptyRegistry or a registry function");
+  return reg;
 }
 
-function checkRegistry(reg: Worktrees): void {
-  if (reg === null || typeof reg !== "object" || Array.isArray(reg)) throw new BuildLoopError("bad_input", "a worktree registry must be an object");
+const fold = (p: string): string => p.toLowerCase();
+
+function entry(reg: Worktrees, p: string): WorktreeState & { path: string } {
+  const k = fold(p);
+  return Object.hasOwn(reg.entries, k) ? { ...reg.entries[k]!, readers: [...reg.entries[k]!.readers] } : { path: p, writer: null, readers: [], dirty: false };
 }
 
-function entry(reg: Worktrees, p: string): WorktreeState {
-  checkRegistry(reg);
-  return Object.hasOwn(reg, p) ? copyEntry(reg[p], p) : EMPTY_WT;
-}
-
-function put(reg: Worktrees, path: string, wt: WorktreeState): Worktrees {
-  const out: Record<string, WorktreeState> = {};
-  for (const k of Object.keys(reg)) if (k !== path) out[normalisePath(k)] = copyEntry(reg[k], k);
-  out[path] = copyEntry(wt, path);
-  return deepFreeze(out);
+function put(reg: Worktrees, wt: WorktreeState & { path: string }): Worktrees {
+  const entries = Object.create(null) as Record<string, WorktreeState & { path: string }>;
+  for (const k of Object.keys(reg.entries)) entries[k] = reg.entries[k]!; // package-made and frozen: safe to share
+  entries[fold(wt.path)] = { path: wt.path, writer: wt.writer, readers: [...wt.readers], dirty: wt.dirty };
+  return mint({ entries });
 }
 
 export function assignWriter(reg: Worktrees, path: string, agent: string): Worktrees {
+  ownRegistry(reg);
   const p = normalisePath(path);
   const a = checkId(agent, "agent");
   const wt = entry(reg, p);
   if (wt.writer !== null && wt.writer !== a) {
-    throw new BuildLoopError("worktree_has_writer", `worktree ${p} already has writer ${wt.writer}`, { worktree: p, writer: wt.writer });
+    throw new BuildLoopError("worktree_has_writer", `worktree ${wt.path} already has writer ${wt.writer}`, { worktree: wt.path, writer: wt.writer });
   }
-  return put(reg, p, { ...wt, writer: a });
+  return put(reg, { ...wt, writer: a });
 }
 
 export function addReader(reg: Worktrees, path: string, agent: string): Worktrees {
+  ownRegistry(reg);
   const p = normalisePath(path);
   const a = checkId(agent, "agent");
   const wt = entry(reg, p);
-  return put(reg, p, { ...wt, readers: wt.readers.includes(a) ? wt.readers : [...wt.readers, a] });
+  return put(reg, { ...wt, readers: wt.readers.includes(a) ? wt.readers : [...wt.readers, a] });
 }
 
 export function release(reg: Worktrees, path: string, agent: string): Worktrees {
+  ownRegistry(reg);
   const p = normalisePath(path);
   const a = checkId(agent, "agent");
-  checkRegistry(reg);
-  const wt = Object.hasOwn(reg, p) ? copyEntry(reg[p], p) : undefined;
-  if (wt === undefined) throw new BuildLoopError("not_holder", `worktree ${p} is not registered`);
-  if (wt.writer === a) return put(reg, p, { ...wt, writer: null });
-  if (wt.readers.includes(a)) return put(reg, p, { ...wt, readers: wt.readers.filter((r) => r !== a) });
-  throw new BuildLoopError("not_holder", `${a} holds no claim on worktree ${p}`, { worktree: p });
+  if (!Object.hasOwn(reg.entries, fold(p))) throw new BuildLoopError("not_holder", `worktree ${p} is not registered`);
+  const wt = entry(reg, p);
+  if (wt.writer === a) return put(reg, { ...wt, writer: null });
+  if (wt.readers.includes(a)) return put(reg, { ...wt, readers: wt.readers.filter((r) => r !== a) });
+  throw new BuildLoopError("not_holder", `${a} holds no claim on worktree ${wt.path}`, { worktree: wt.path });
 }
 
 export function markDirty(reg: Worktrees, path: string, dirty: boolean): Worktrees {
+  ownRegistry(reg);
   const p = normalisePath(path);
   if (typeof dirty !== "boolean") throw new BuildLoopError("bad_input", "dirty must be a boolean");
-  return put(reg, p, { ...(entry(reg, p)), dirty });
+  return put(reg, { ...entry(reg, p), dirty });
+}
+
+export function worktreeState(reg: Worktrees, path: string): WorktreeState | null {
+  ownRegistry(reg);
+  const k = fold(normalisePath(path));
+  return Object.hasOwn(reg.entries, k) ? reg.entries[k]! : null;
 }
 
 export function cleanupPlan(reg: Worktrees): { remove: readonly string[]; keep: readonly string[] } {
-  checkRegistry(reg);
+  ownRegistry(reg);
   const remove: string[] = [];
   const keep: string[] = [];
-  for (const [path, wt] of Object.entries(reg).map(([k, v]) => [normalisePath(k), v] as const).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-    // Rule 5: a worktree is removed only when it is clean (an unknown dirty flag counts as dirty) and unheld.
-    if (wt !== null && typeof wt === "object" && wt.dirty === false && wt.writer === null && Array.isArray(wt.readers) && wt.readers.length === 0) remove.push(path);
-    else keep.push(path);
+  const all = Object.values(reg.entries).sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  for (const wt of all) {
+    // Rule 5: a worktree is removed only when it is clean and unheld; a dirty one is always kept.
+    if (!wt.dirty && wt.writer === null && wt.readers.length === 0) remove.push(wt.path);
+    else keep.push(wt.path);
   }
   return deepFreeze({ remove, keep });
 }
@@ -481,7 +481,8 @@ export interface Handoff {
 }
 
 const SHA_RE = /^[0-9a-f]{40}$/;
-const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
+// git check-ref-format: no control characters, space, ~ ^ : ? * [ \\ or DEL; --branch also refuses a leading "-".
+const BRANCH_RE = /^[^\x00-\x20~^:?*[\\\x7f-][^\x00-\x20~^:?*[\\\x7f]{0,199}$/;
 export const HANDOFF_LIMITS = Object.freeze({ tests: 50, command: 500, summary: 4000, openItems: 20, openItem: 500 });
 
 function text(v: unknown, max: number, what: string, allowEmpty = false): string {
