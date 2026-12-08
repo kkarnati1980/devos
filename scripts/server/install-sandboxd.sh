@@ -52,7 +52,11 @@ readonly NODE_ALPINE='node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e
 P="${SANDBOXD_PREFIX:-}"
 DOCKER="${DOCKER:-docker}"
 GETFACL="${GETFACL:-getfacl}"
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# Pre-review of the #442 replacement (nit 5): a killed `dirname` must not turn the repository into `/`; every command
+# substitution here is checked by the installer itself (a substitution's subshell does not inherit the failing trap).
+SELF_DIR="$(dirname "${BASH_SOURCE[0]}")" || fail setup
+REPO="$(cd "$SELF_DIR/../.." && pwd)" || fail setup
+[[ "$REPO" == /* ]] || fail setup
 ROOT="$P/root/.devos/sandbox"
 # Pre-review 1 (low): the lock lives in root's own directory, never in the world-writable /run/lock.
 LOCK="$P/root/.devos/sandboxd-install.lock"
@@ -63,7 +67,8 @@ LOCK="$P/root/.devos/sandboxd-install.lock"
 # Codex PR424-r2 (3), same note: the client takes nothing from the caller's environment. Every inherited `DOCKER_*`,
 # `BUILDX_*` and `BUILDKIT_*` variable is dropped (a `BUILDX_BUILDER` or `BUILDX_CONFIG` would send `docker build` to
 # another builder), so buildx reads its builder from the empty client configuration below: the daemon's own default.
-for v in $(compgen -e); do case "$v" in DOCKER_*|BUILDX_*|BUILDKIT_*) unset "$v" ;; esac; done
+ENVS="$(compgen -e)" || fail setup
+for v in $ENVS; do case "$v" in DOCKER_*|BUILDX_*|BUILDKIT_*) unset "$v" ;; esac; done
 export DOCKER_HOST="unix:///var/run/docker.sock"
 
 # Runs a Docker call with a time limit; its output is never printed (it could quote image config).
@@ -95,9 +100,10 @@ command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 # Staging is this install's own build directory under `$ROOT/builds` (c2-b-ii-a-1b-i-v); made after the lock (a second
 # install never removes the first one's staging).
 cleanup() {
+  # Pre-review of the #442 replacement (low 2): signals are ignored first, before anything else the EXIT trap does.
+  trap '' INT TERM HUP
   # Pre-review of the PR428-r2 fix (low 1): nothing in the EXIT trap decides the exit status.
   set +e
-  trap '' INT TERM HUP
   # Codex PR426-r3 (3): only a container this install created, by its own name, is removed.
   if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
   # Nothing ever runs from this install's tags in c2-b-ii-a-1b-i-s, so they are always released.
@@ -155,7 +161,8 @@ BUILD="$B"
 
 # Decision D: the group, then the CLI's answer for a missing object.
 if [ -z "$P" ]; then getent group devos-sandbox >/dev/null || groupadd --system devos-sandbox >/dev/null 2>&1 || fail group; fi
-probe="devos-check-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+probe="devos-check-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
+[[ "$probe" =~ ^devos-check-[0-9a-f]{16}$ ]] || fail setup
 d 60 rm -f "$probe" >/dev/null 2>&1 || fail rm-missing
 d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
 # M3.1 decision 2's shared egress bridge is c2-b-ii-a-2's (Codex PR424-r3 split); the interim role image serves no run.
@@ -163,7 +170,9 @@ d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
 # by it and hand the new socket to whoever it names. Codex PR426-r1 (2), "Nothing is acted on until it is proved": the
 # absence of a default ACL must be read, so a host without getfacl is refused (`getfacl-missing`, install the `acl` package).
 acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
-[ -z "$(printf '%s' "$acl" | tr -d '[:space:]')" ] || fail run-default-acl
+# Pre-review of the #442 replacement (low 4): the whitespace is stripped in the shell itself, so no killed child can make
+# a default ACL read as empty.
+[ -z "${acl//[[:space:]]/}" ] || fail run-default-acl
 
 # Decision A: the launcher's build, under this run's own tag, extracted.
 d 1800 build -q -f "$REPO/packages/sandbox/sandboxd.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t "devos-sandboxd-build:$BUILD" "$REPO" >/dev/null 2>&1 || fail build-launcher
@@ -192,21 +201,24 @@ d 1800 build -q -f "$REPO/scripts/server/sandboxd/role.Dockerfile" --build-arg "
 # or one that is not `sha256:` and 64 hex digits is `no-local-digest`.
 digest() {
   local out line pick="" n=0
-  out="$(d 60 image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$1:$BUILD" 2>/dev/null)" || fail no-local-digest
+  out="$(d 60 image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$1:$BUILD" 2>/dev/null)" || return 1
   while IFS= read -r line; do
     case "$line" in "$1"@*) n=$((n + 1)); pick="$line" ;; esac
   done <<<"$out"
-  [ "$n" = 1 ] && [[ "$pick" == "$1@sha256:"* ]] && [[ "${pick#"$1@sha256:"}" =~ ^[0-9a-f]{64}$ ]] || fail no-local-digest
+  [ "$n" = 1 ] && [[ "$pick" == "$1@sha256:"* ]] && [[ "${pick#"$1@sha256:"}" =~ ^[0-9a-f]{64}$ ]] || return 1
   printf '%s' "$pick"
 }
-AGENT="$(digest ghcr.io/devos/sandbox-agent)"
-EGRESS="$(digest ghcr.io/devos/sandbox-egress)"
+# Pre-review of the #442 replacement (medium 1): `digest` and `config` run in a command substitution, whose subshell
+# has the default action for a signal; they only return a status, and the installer itself prints the fixed line, so a
+# signal that reaches only the subshell is still one fixed line and exit 1, never a `set -e` exit.
+AGENT="$(digest ghcr.io/devos/sandbox-agent)" || fail no-local-digest
+EGRESS="$(digest ghcr.io/devos/sandbox-egress)" || fail no-local-digest
 # Pre-review 1 (high): each pinned image's own config is checked with the launcher's `checkImageConfig` (the rule every run's
 # preflight applies), so an image every run would refuse is never installed. The config is read by its digest name and
 # never printed.
-config() { d 60 image inspect --format '{{json .Config}}' "$1" 2>/dev/null || fail image-config; }
-AGENT_CFG="$(config "$AGENT")"
-EGRESS_CFG="$(config "$EGRESS")"
+config() { d 60 image inspect --format '{{json .Config}}' "$1" 2>/dev/null; }
+AGENT_CFG="$(config "$AGENT")" || fail image-config
+EGRESS_CFG="$(config "$EGRESS")" || fail image-config
 AGENT_CFG="$AGENT_CFG" EGRESS_CFG="$EGRESS_CFG" timeout --kill-after=10 30 "$STAGE/node" --input-type=module -e '
     const { checkImageConfig } = await import(process.argv[1]);
     checkImageConfig(process.env.AGENT_CFG, "sandbox");

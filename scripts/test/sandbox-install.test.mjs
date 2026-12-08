@@ -42,6 +42,9 @@ echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG others=$(e
 [ "$1" = "$FAIL" ] && exit 1
 # FAIL_RMI: \`rmi\` fails (a daemon outage at cleanup, Codex PR431-r1 (1)).
 [ "$1" = rmi ] && [ -n "$FAIL_RMI" ] && exit 1
+# KILL_SUBSHELL (pre-review of the #442 replacement, medium 1): SIGTERM only to the command-substitution subshell that runs
+# \`digest\` (\`digest\`) or \`config\` (\`config\`): the parent of this call's \`timeout\`, never the installer itself.
+if [ "$1" = image ] && [ -n "$KILL_SUBSHELL" ]; then case "$KILL_SUBSHELL:$4" in "digest:{{range"*|"config:{{json"*) kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1 ;; esac; fi
 # KILL_AT_BUILD: SIGTERM to the installer during the first build, a call made under \`d … >/dev/null 2>&1\`.
 if [ "$1" = build ] && [ -n "$KILL_AT_BUILD" ]; then kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1; fi
 if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) exit 1 ;; esac; fi
@@ -493,10 +496,28 @@ test("AT16v (Codex PR442-r3): a second signal that reaches the removal of the bu
   assert.equal(ok.r.stderr, "");
   assert.match(ok.r.stdout, /^sandboxd-install-staged agent=sha256:a{64} egress=sha256:b{64}\n$/);
   nothingInstalled(ok, "final-rm");
+  // A failure that ends through `fail` from a check (no local digest) while the same signal reaches the EXIT trap's
+  // removal: one fixed line, exit 1, nothing left (the EXIT trap's own ignore, pre-review of the #442 replacement, low 3).
+  const nd = setup({ DIGESTS: "none", KILL_AT_RM: "1" });
+  assert.equal(nd.r.status, 1, nd.r.stderr);
+  assert.equal(nd.r.stderr, "sandboxd-install-failed no-local-digest\n");
+  nothingInstalled(nd, "no-digest-rm");
   // By source: STAGE names the build directory before its `mkdir`, and no signal is ever held.
   const src = readFileSync(SCRIPT, "utf8");
   assert.ok(src.indexOf('STAGE="$ROOT/builds/$B"') < src.indexOf('mkdir -m 0700 "$STAGE"'));
   assert.ok(!/trap '[A-Z]+=1' INT TERM HUP/.test(src));
+});
+
+test("AT16s (pre-review of the #442 replacement, medium 1): a signal that reaches only a command substitution's subshell is one fixed line and exit 1", { timeout: 60_000 }, () => {
+  for (const [kill, reason] of [["digest", "no-local-digest"], ["config", "image-config"]]) {
+    const s = setup({ KILL_SUBSHELL: kill });
+    assert.equal(s.r.status, 1, `${kill}: ${s.r.stderr}`);
+    assert.equal(s.r.stderr, `sandboxd-install-failed ${reason}\n`, kill);
+    nothingInstalled(s, kill);
+  }
+  // By source: no command substitution assigns a value without its own fixed failure.
+  const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  for (const l of src) if (/^[A-Za-z_]+="\$\(/.test(l.trim())) assert.match(l, /\|\| (fail [a-z-]+|return 1)/, l);
 });
 
 // Design note "One boundary for signals, one rule for paths" (M3.1, after Codex PR437-r3).
