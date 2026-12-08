@@ -9,10 +9,12 @@ import type { CheckpointData, RunErrorType, RunEvent, RunStatus, TurnUsage } fro
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export interface PrismaLike {
-  $transaction<T>(fn: (tx: any) => Promise<T>, options?: { timeout?: number; maxWait?: number }): Promise<T>;
+  $transaction<T>(fn: (tx: any) => Promise<T>, options?: { timeout?: number; maxWait?: number; isolationLevel?: "ReadCommitted" }): Promise<T>;
 }
 
 const TX = { timeout: 10_000, maxWait: 10_000 };
+/** Pinned where a statement after a lock must see rows committed while it waited (whatever the session default). */
+const READ_COMMITTED = { isolationLevel: "ReadCommitted" as const };
 const num = (v: unknown): number => (v === null || v === undefined ? 0 : Number(String(v)));
 
 function usd6(v: number): string {
@@ -24,11 +26,11 @@ function usd6(v: number): string {
 export class PrismaRunStore implements RunStore {
   constructor(private readonly db: PrismaLike, private readonly statementTimeoutMs = 5_000) {}
 
-  private tx<T>(fn: (tx: any) => Promise<T>): Promise<T> {
+  private tx<T>(fn: (tx: any) => Promise<T>, extra: { isolationLevel?: "ReadCommitted" } = {}): Promise<T> {
     return this.db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT set_config('statement_timeout', ${String(Math.floor(this.statementTimeoutMs))}, true) AS statement_timeout`;
       return fn(tx);
-    }, TX);
+    }, { ...TX, ...extra });
   }
 
   loadRun(runId: string): Promise<RunRow | null> {
@@ -105,22 +107,25 @@ export class PrismaRunStore implements RunStore {
   }
 
   /**
-   * One transaction holding a per-run advisory lock: concurrent calls for the same run queue on the
-   * lock, so the check for an existing cost_entry and the insert cannot interleave (the lock is
-   * released at commit, after which the next caller's check sees the row). No schema change.
+   * One READ COMMITTED transaction holding a per-run advisory lock: concurrent calls for the same run queue on the lock,
+   * so the check for an existing cost_entry and the insert cannot interleave (the lock is released at commit, after which
+   * the next caller's check sees the row). Codex PR410-r1: the key is the run id as Postgres spells the uuid (`::uuid::text`),
+   * so every spelling of one run takes one lock; and the isolation level is set on the transaction, because under a
+   * REPEATABLE READ or SERIALIZABLE default the snapshot would be taken before the lock is granted and miss the row. No
+   * schema change.
    */
   async addCostOnce(c: CostRow): Promise<boolean> {
     assertRunId(c.runId);
     const usd = usd6(c.usd);
     return this.tx(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`devos:cost_entry_once:${c.runId}`}, 0))`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('devos:cost_entry_once:' || (${c.runId}::uuid)::text, 0))`;
       const existing = await tx.costEntry.findFirst({ where: { runId: c.runId }, select: { id: true } });
       if (existing) return false;
       await tx.costEntry.create({
         data: { projectId: c.projectId, runId: c.runId, provider: c.provider, model: c.model, role: c.role, inputTokens: c.inputTokens, outputTokens: c.outputTokens, cacheReadTokens: c.cacheReadTokens, cacheWriteTokens: c.cacheWriteTokens, usd },
       });
       return true;
-    });
+    }, READ_COMMITTED);
   }
 
   recordError(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<void> {

@@ -138,29 +138,89 @@ test("DB: finishOpenRun ends only an open row, in one conditional write, and rep
 test("DB: addCostOnce inserts a run's cost_entry once; concurrent calls for one run write one row (AT13)", async () => {
   const store = new PrismaRunStore(db);
   const f = await runFixture(db);
-  const row = (usd) => ({ projectId: f.projectId, runId: f.runId, provider: "openai", model: "codex", role: "reviewer", inputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0, usd });
+  const row = (fx, usd) => ({ projectId: fx.projectId, runId: fx.runId, provider: "openai", model: "codex", role: "reviewer", inputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0, usd });
   // Five concurrent calls, each in its own transaction: the per-run lock lets exactly one insert.
   // Repeated over fresh runs, so a lock-less regression is caught on almost every CI run.
   for (let i = 0; i < 5; i++) {
     const fr = i === 0 ? f : await runFixture(db);
-    const res = await Promise.all([0.12, 0.2, 0.3, 0.4, 0.5].map((usd) => store.addCostOnce({ ...row(usd), projectId: fr.projectId, runId: fr.runId })));
+    const res = await Promise.all([0.12, 0.2, 0.3, 0.4, 0.5].map((usd) => store.addCostOnce(row(fr, usd))));
     assert.equal(res.filter(Boolean).length, 1);
     assert.equal((await db.costEntry.findMany({ where: { runId: fr.runId } })).length, 1);
   }
-  assert.equal(await store.addCostOnce(row(0.9)), false);
+  assert.equal(await store.addCostOnce(row(f, 0.9)), false);
   assert.equal((await db.costEntry.findMany({ where: { runId: f.runId } })).length, 1);
 
-  // A run with a cost_entry from addCost gets no second row; another run is not blocked.
+  // A run with a cost_entry from addCost gets no second row.
   const g = await runFixture(db);
-  await store.addCost({ ...row(0.3), projectId: g.projectId, runId: g.runId });
-  assert.equal(await store.addCostOnce({ ...row(0.12), projectId: g.projectId, runId: g.runId }), false);
+  await store.addCost(row(g, 0.3));
+  assert.equal(await store.addCostOnce(row(g, 0.12)), false);
   assert.equal((await db.costEntry.findMany({ where: { runId: g.runId } })).length, 1);
+
+  // A failed insert writes nothing, and the next call inserts.
   const h = await runFixture(db);
-  assert.equal(await store.addCostOnce({ ...row(0.12), projectId: h.projectId, runId: h.runId }), true);
+  await assert.rejects(store.addCostOnce({ ...row(h, 0.12), projectId: "not-a-uuid" }));
+  assert.equal(await db.costEntry.count({ where: { runId: h.runId } }), 0);
+  assert.equal(await store.addCostOnce(row(h, 0.12)), true);
   assert.equal(String((await db.costEntry.findFirst({ where: { runId: h.runId } })).usd), "0.12");
 
   // A missing run id is refused before any write.
   const before = await db.costEntry.count();
-  for (const bad of [undefined, ""]) await assert.rejects(store.addCostOnce({ ...row(0.1), runId: bad }), /run-id-required/);
+  for (const bad of [undefined, ""]) await assert.rejects(store.addCostOnce({ ...row(h, 0.1), runId: bad }), /run-id-required/);
   assert.equal(await db.costEntry.count(), before);
+});
+
+/**
+ * Holds run `runId`'s addCostOnce lock (lower-case spelling) in its own transaction until `release()`; `commitRow`, if
+ * given, is inserted by the holder just before it commits. Resolves once the lock is held.
+ */
+async function holdCostLock(runId, commitRow) {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let locked;
+  const held = new Promise((r) => { locked = r; });
+  const done = db.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('devos:cost_entry_once:' || (${runId.toLowerCase()}::uuid)::text, 0))`;
+    locked();
+    await gate;
+    if (commitRow) await tx.costEntry.create({ data: commitRow });
+  }, { timeout: 10_000, maxWait: 10_000 });
+  await held;
+  return { release: () => { release(); return done; } };
+}
+const pending = (p, ms = 400) => Promise.race([p.then(() => "settled", () => "settled"), new Promise((r) => setTimeout(() => r("pending"), ms))]);
+
+test("DB: addCostOnce waits on one lock per run, whatever the id's spelling, and sees the holder's committed row (Codex PR410-r1)", async () => {
+  const store = new PrismaRunStore(db);
+  const f = await runFixture(db);
+  const other = await runFixture(db);
+  const row = (fx, usd) => ({ projectId: fx.projectId, runId: fx.runId, provider: "openai", model: "codex", role: "reviewer", inputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0, usd });
+  const holder = await holdCostLock(f.runId, { projectId: f.projectId, runId: f.runId, provider: "openai", model: "codex", role: "reviewer", usd: "0.30" });
+  // The same run spelt in upper case waits for the lock; another run does not.
+  const waiting = store.addCostOnce({ ...row(f, 0.12), runId: f.runId.toUpperCase() });
+  assert.equal(await store.addCostOnce(row(other, 0.12)), true);
+  assert.equal(await pending(waiting), "pending");
+  await holder.release();
+  // Once the holder commits its row, the waiter's check sees it: no second row.
+  assert.equal(await waiting, false);
+  assert.equal(await db.costEntry.count({ where: { runId: f.runId } }), 1);
+});
+
+test("DB: addCostOnce reads committed rows after the lock even when the session default is SERIALIZABLE (Codex PR410-r1)", async () => {
+  const u = new URL(url);
+  u.searchParams.set("options", "-c default_transaction_isolation=serializable");
+  const strict = createDb(u.toString());
+  try {
+    const [{ v }] = await strict.$queryRaw`SELECT current_setting('default_transaction_isolation') AS v`;
+    assert.equal(v, "serializable");
+    const store = new PrismaRunStore(strict);
+    const f = await runFixture(db);
+    const holder = await holdCostLock(f.runId, { projectId: f.projectId, runId: f.runId, provider: "openai", model: "codex", role: "reviewer", usd: "0.30" });
+    const waiting = store.addCostOnce({ projectId: f.projectId, runId: f.runId, provider: "openai", model: "codex", role: "reviewer", inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, usd: 0.12 });
+    assert.equal(await pending(waiting), "pending");
+    await holder.release();
+    assert.equal(await waiting, false);
+    assert.equal(await db.costEntry.count({ where: { runId: f.runId } }), 1);
+  } finally {
+    await strict.$disconnect();
+  }
 });
