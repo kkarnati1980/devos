@@ -43,7 +43,7 @@ Every merge into `main` goes through one function that refuses unless the stored
 | AT12 | (GI-3b) Release refuses unless GitHub reports the PR mergeable under the `main` ruleset now (`mergeable_state` `clean`, `has_hooks` or `unstable`): `blocked`, `behind`, `dirty`, any other value, and `unknown` or a missing value refuse with an exact reason and exit 1, in a dry run too, before any further read to any host, Linear included (exactly one request, the PR read; a later endpoint failing cannot turn it into exit 2), and so do a closed, draft, wrong-base or fork-headed PR reported `clean`; the CLI judges step 0 again on a live PR read taken after its Linear lookup (Release takes no PR snapshot from a caller), so a PR retargeted meanwhile refuses; `unstable` beside a red non-required check still refuses through step 1, and a floor guard disposed of by Keeps (a red non-required check, so `unstable`) is still set aside; a green `ci-gate` the ruleset does not count (a `workflow_dispatch` job, a superseded suite) with GitHub reporting `blocked` refuses, and no merge is sent |
 
 ## Pass rule
-`node --test scripts/test/merge-gate.test.mjs` exits 0 with 12 tests passing, and the diff touches only the owned files above.
+`node --test scripts/test/merge-gate.test.mjs` exits 0 with 21 tests passing, and the diff touches only the owned files above.
 
 ## Green (DEVOS-143)
 - **GC5** is AT5 (script side).

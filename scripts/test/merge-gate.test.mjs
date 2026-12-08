@@ -53,6 +53,9 @@ function fakeGitHub(over = {}) {
       let list = state.checkRunsAll && q.get("filter") === "all" ? state.checkRunsAll : state.checkRuns;
       // Codex PR417-r2: `checkRunsAllReply`, when set, is the raw reply of the `filter=all` listing (malformed or short).
       if (state.checkRunsAllReply && q.get("filter") === "all") return reply(200, state.checkRunsAllReply);
+      // Design note "One listing reader" (Codex PR417-r3): `checkRunsAllPages[page - 1]`, when set, is the raw reply of
+      // that page of the `filter=all` listing (a total that changes between pages, or more rows than the total).
+      if (state.checkRunsAllPages && q.get("filter") === "all") return reply(200, state.checkRunsAllPages[page - 1] ?? { total_count: 0, check_runs: [] });
       if (state.latestHides && q.get("filter") === "latest") list = list.filter((c) => !list.some((o) => o.name === c.name && o.id > c.id));
       // Codex PR416-r2: as GitHub documents it, `filter=latest` by completed_at: a run that finished later hides the other.
       if (state.latestByCompleted && q.get("filter") === "latest") list = list.filter((c) => !list.some((o) => o.name === c.name && (o.completed_at ?? "") > (c.completed_at ?? "")));
@@ -66,6 +69,7 @@ function fakeGitHub(over = {}) {
     if (path.startsWith(`/repos/${REPO}/commits/${OLD}/statuses`)) { const pg = Number(new URL(path, "https://x").searchParams.get("page") ?? 1); return reply(200, state.oldShaStatuses.slice((pg - 1) * 100, pg * 100)); }
     if (path.startsWith(`/repos/${REPO}/commits/${OLD}/status`)) return reply(200, { total_count: 1, statuses: state.oldShaStatuses.map(({ creator, ...rest }) => rest) });
     if (path.startsWith(`/repos/${REPO}/actions/runs?head_sha=${HEAD}`) && state.workflowRunsReply) return reply(200, state.workflowRunsReply);
+    if (path.startsWith(`/repos/${REPO}/actions/runs?head_sha=${HEAD}`) && state.workflowRunsPages) { const pg = Number(new URL(url).searchParams.get("page")); return reply(200, state.workflowRunsPages[pg - 1] ?? { total_count: 0, workflow_runs: [] }); }
     if (path.startsWith(`/repos/${REPO}/actions/runs?head_sha=${HEAD}`)) return reply(200, { total_count: state.workflowRuns.length, workflow_runs: state.workflowRuns });
     if (path.startsWith(`/repos/${REPO}/pulls/7/files`)) {
       const page = Number(new URL(url).searchParams.get("page"));
@@ -474,6 +478,53 @@ test("AT11 GI-3b: a newer failed pinned run seen in either listing is never hidd
   // Both reads agreeing on a green newest run still merges.
   const ok = fakeGitHub({ checkRuns: [...green, older], checkRunsAll: [...green, older] });
   assert.equal((await run(ok)).code, 0);
+});
+
+test("AT8/AT11 one listing reader, one green predicate: a shifting or over-long listing cannot run; an unfinished pinned run is never green (Codex PR417-r3)", async () => {
+  const green = [{ name: "build", status: "completed", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "success" }];
+  const pinned = { id: 901, name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" };
+  const filler = Array.from({ length: 98 }, (_, i) => ({ id: 1000 + i, name: `job${i}`, status: "completed", conclusion: "success" }));
+  const page1 = [...green, ...filler]; // 100 rows
+  const cannot = async (f, prefix, label) => {
+    const out = [];
+    assert.equal(await main(["7", "--dry-run"], { env: { GH_TOKEN: TOKEN }, fetchImpl: f.fetchImpl, log: (l) => out.push(l), sleep: async () => {} }), 2, label);
+    assert.ok(out.some((l) => l.startsWith(`CANNOT RUN: ${prefix}`)), `${label}: ${out.join("\n")}`);
+    assert.equal(merges(f).length, 0);
+  };
+  // A total that shrinks between pages: page 1 claims 101 and returns 100; an empty page 2 claims 100.
+  await cannot(fakeGitHub({ checkRuns: [...green, pinned], checkRunsAllPages: [{ total_count: 101, check_runs: page1 }, { total_count: 100, check_runs: [] }] }), "check runs for", "check runs: shrinking total");
+  // A total that grows between pages, and more rows than the total claims.
+  await cannot(fakeGitHub({ checkRuns: [...green, pinned], checkRunsAllPages: [{ total_count: 101, check_runs: page1 }, { total_count: 102, check_runs: [pinned] }] }), "check runs for", "check runs: growing total");
+  await cannot(fakeGitHub({ checkRuns: [...green, pinned], checkRunsAllPages: [{ total_count: 1, check_runs: [pinned, { ...pinned, id: 902, conclusion: "failure" }] }] }), "check runs for", "check runs: over-long");
+  await cannot(fakeGitHub({ checkRuns: [...green, pinned], checkRunsAllPages: [{ total_count: -1, check_runs: [] }] }), "check runs for", "check runs: negative total");
+  // The workflow-run listing is read by the same reader.
+  const wf = Array.from({ length: 100 }, (_, i) => ({ id: 2000 + i, workflow_id: 100 + i, name: `w${i}`, run_number: 1, status: "completed", conclusion: "success" }));
+  await cannot(fakeGitHub({ workflowRunsPages: [{ total_count: 101, workflow_runs: wf }, { total_count: 100, workflow_runs: [] }] }), "workflow runs for", "workflow runs: shrinking total");
+  await cannot(fakeGitHub({ workflowRunsPages: [{ total_count: 1, workflow_runs: wf.slice(0, 2) }] }), "workflow runs for", "workflow runs: over-long");
+  // A listing whose total holds steady across two pages is still read whole and judged.
+  const steady = fakeGitHub({ checkRuns: [...green, pinned], checkRunsAllPages: [{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [pinned] }] });
+  assert.equal((await run(steady, { dryRun: true })).code, 0);
+  const steadyWf = fakeGitHub({ workflowRunsPages: [{ total_count: 101, workflow_runs: wf }, { total_count: 101, workflow_runs: [{ id: 3000, workflow_id: 999, name: "late", run_number: 1, status: "queued", conclusion: null }] }] });
+  const rw = await run(steadyWf, { dryRun: true });
+  assert.equal(rw.code, 1);
+  assert.ok(rw.reasons.includes('workflow "late" (run 3000) is queued'), rw.reasons.join("; "));
+  // The newest pinned run in_progress with conclusion success is not green, whichever listing shows it.
+  const running = { ...pinned, id: 902, check_suite: { id: 504 }, status: "in_progress", conclusion: "success" };
+  for (const [label, over] of [["general", { checkRuns: [...green, running], checkRunsAll: [...green, pinned] }], ["filter=all", { checkRuns: [...green, pinned], checkRunsAll: [...green, pinned, running] }]]) {
+    for (const dryRun of [true, false]) {
+      const f = fakeGitHub(over);
+      const r = await run(f, { dryRun });
+      assert.equal(r.code, 1, `${label} dryRun=${dryRun}`);
+      assert.ok(r.reasons.includes('required check "ci-gate" is in_progress, not success'), r.reasons.join("; "));
+      assert.equal(merges(f).length, 0);
+    }
+  }
+  // A non-pinned run still in_progress with conclusion success is red, and cannot be the run that "succeeded".
+  const lone = fakeGitHub({ checkRuns: [{ name: "build", status: "in_progress", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "skipped" }] });
+  const rl = await run(lone, { dryRun: true });
+  assert.equal(rl.code, 1);
+  assert.ok(rl.reasons.includes('check "build" is in_progress'), rl.reasons.join("; "));
+  assert.ok(rl.reasons.includes("no CI check run succeeded"), rl.reasons.join("; "));
 });
 
 test("AT6 a required check run (e.g. the CI aggregator or floor guard once listed) must report success", async () => {

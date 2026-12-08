@@ -83,18 +83,37 @@ export function githubClient({ token, fetchImpl = fetch, timeoutMs = 30_000, ret
   return { call, get };
 }
 
-async function allCheckRuns(gh, repo, sha, query = "filter=latest") {
-  const runs = [];
+// GI-3b design note "One listing reader, one green predicate" (Codex PR417-r3): the single reader for every paged
+// GitHub listing that carries a `total_count`. Page 1's integer total is fixed for the whole listing; every later page
+// must report the same total; the listing ends only when exactly that many rows were read. A reply without a list in
+// `field`, a non-integer total, a changed total, an empty page before the total was reached, or more rows than the total
+// is "cannot run" (exit 2): a partial or shifting listing is never judged as the whole list.
+export async function readListing(gh, path, field, label) {
+  const rows = [];
+  let total;
   for (let page = 1; page <= 20; page++) {
-    const j = await gh.get(`/repos/${repo}/commits/${sha}/check-runs?${query}&per_page=100&page=${page}`);
-    // Fail closed on a malformed or short listing (Codex PR417-r2): a reply without a `check_runs` list or an integer
-    // `total_count`, or an empty page before `total_count` rows were read, is never judged as the whole list.
-    if (!Array.isArray(j?.check_runs) || !Number.isInteger(j?.total_count)) throw new CannotRun(`check runs for ${sha} (${query}): unexpected reply`);
-    runs.push(...j.check_runs);
-    if (runs.length >= j.total_count) return runs;
-    if (j.check_runs.length === 0) throw new CannotRun(`check runs for ${sha} (${query}): listing ended at ${runs.length} of ${j.total_count}; refusing to judge a partial list`);
+    const sep = path.includes("?") ? "&" : "?";
+    const j = await gh.get(`${path}${sep}per_page=100&page=${page}`);
+    if (!Array.isArray(j?.[field]) || !Number.isInteger(j?.total_count) || j.total_count < 0) throw new CannotRun(`${label}: unexpected reply`);
+    if (total === undefined) total = j.total_count;
+    else if (j.total_count !== total) throw new CannotRun(`${label}: total changed from ${total} to ${j.total_count} while paging; refusing to judge a shifting list`);
+    rows.push(...j[field]);
+    if (rows.length > total) throw new CannotRun(`${label}: ${rows.length} rows read but the listing claims ${total}; refusing to judge an inconsistent list`);
+    if (rows.length === total) return rows;
+    if (j[field].length === 0) throw new CannotRun(`${label}: listing ended at ${rows.length} of ${total}; refusing to judge a partial list`);
   }
-  throw new CannotRun("more than 2,000 check runs; refusing to judge a partial list");
+  throw new CannotRun(`${label}: more than 2,000 rows; refusing to judge a partial list`);
+}
+
+// The one green predicate (same design note): a run counts as passed only when it has finished and its conclusion is
+// allowed. `exact` (required and pinned checks) allows only `success`. No caller reads `conclusion` alone.
+export function isGreen(run, exact = false) {
+  if (run?.status !== "completed") return false;
+  return exact ? run.conclusion === "success" : OK_CONCLUSIONS.has(run.conclusion);
+}
+
+function allCheckRuns(gh, repo, sha, query = "filter=latest") {
+  return readListing(gh, `/repos/${repo}/commits/${sha}/check-runs?${query}`, "check_runs", `check runs for ${sha} (${query})`);
 }
 
 // DEVOS-212: the list endpoint (/statuses), not the combined status (/status): only the list carries `creator`, which
@@ -117,26 +136,15 @@ export async function allStatuses(gh, repo, sha) {
 // yet (needs:) are invisible as check runs, but their workflow run is still queued or in progress. Older runs of the
 // same workflow (e.g. cancelled by concurrency after a reopen) are superseded and ignored.
 async function latestWorkflowRuns(gh, repo, sha) {
-  const all = [];
-  for (let page = 1; page <= 20; page++) {
-    const j = await gh.get(`/repos/${repo}/actions/runs?head_sha=${sha}&per_page=100&page=${page}`);
-    // Fail closed on a malformed or short listing, as for check runs (pre-review of PR417-r3): a queued workflow is the only
-    // sign of jobs not created yet, so a reply without a `workflow_runs` list or an integer `total_count`, or an empty page
-    // before `total_count` runs were read, is never judged as every workflow.
-    if (!Array.isArray(j?.workflow_runs) || !Number.isInteger(j?.total_count)) throw new CannotRun(`workflow runs for ${sha}: unexpected reply`);
-    all.push(...j.workflow_runs);
-    if (all.length < j.total_count && j.workflow_runs.length === 0) throw new CannotRun(`workflow runs for ${sha}: listing ended at ${all.length} of ${j.total_count}; refusing to judge a partial list`);
-    if (all.length >= j.total_count) {
-      const latest = new Map();
-      for (const r of all) {
-        const prev = latest.get(r.workflow_id);
-        const newer = !prev || r.run_number > prev.run_number || (r.run_number === prev.run_number && (r.run_attempt ?? 1) > (prev.run_attempt ?? 1));
-        if (newer) latest.set(r.workflow_id, r);
-      }
-      return [...latest.values()];
-    }
+  // A queued workflow is the only sign of jobs not created yet, so this listing is held to the same reader (AT8).
+  const all = await readListing(gh, `/repos/${repo}/actions/runs?head_sha=${sha}`, "workflow_runs", `workflow runs for ${sha}`);
+  const latest = new Map();
+  for (const r of all) {
+    const prev = latest.get(r.workflow_id);
+    const newer = !prev || r.run_number > prev.run_number || (r.run_number === prev.run_number && (r.run_attempt ?? 1) > (prev.run_attempt ?? 1));
+    if (newer) latest.set(r.workflow_id, r);
   }
-  throw new CannotRun("more than 2,000 workflow runs; refusing to judge a partial list");
+  return [...latest.values()];
 }
 
 async function mainHead(gh, repo, config) {
@@ -385,12 +393,12 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
     // the one listed here (Codex PR416-r1). A same-named run from another app is still judged here.
     if (pins.has(r.name) && r.app?.id === pins.get(r.name) && config.requiredCheckRuns.includes(r.name)) continue;
     if (r.status !== "completed") red.push({ check: r.name, msg: `check "${r.name}" is ${r.status}` });
-    else if (!OK_CONCLUSIONS.has(r.conclusion)) red.push({ check: r.name, suite: r.check_suite?.id, completedAt: r.completed_at, failed: r.conclusion === "failure", msg: `check "${r.name}" concluded ${r.conclusion}` });
+    else if (!isGreen(r)) red.push({ check: r.name, suite: r.check_suite?.id, completedAt: r.completed_at, failed: r.conclusion === "failure", msg: `check "${r.name}" concluded ${r.conclusion}` });
   }
   const workflows = await latestWorkflowRuns(gh, repo, sha);
   for (const w of workflows) {
     if (w.status !== "completed") red.push({ workflow: w.name, path: w.path, msg: `workflow "${w.name}" (run ${w.id}) is ${w.status}` });
-    else if (!OK_CONCLUSIONS.has(w.conclusion)) red.push({ workflow: w.name, path: w.path, failed: w.conclusion === "failure", msg: `workflow "${w.name}" (run ${w.id}) concluded ${w.conclusion}` });
+    else if (!isGreen(w)) red.push({ workflow: w.name, path: w.path, failed: w.conclusion === "failure", msg: `workflow "${w.name}" (run ${w.id}) concluded ${w.conclusion}` });
   }
   const pinnedOk = [];
   // A pinned check is judged as the ruleset judges it (Codex PR414-r2): the newest run (highest id) from the pinned app
@@ -411,14 +419,22 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
       found = own.filter((x) => idOf(x) === top || !Number.isInteger(x.id));
     }
     if (found.length === 0) reasons.push(pin === undefined ? `required check "${name}" has not reported on the head SHA` : `required check "${name}" has not reported on the head SHA from app ${pin}, as the main ruleset requires`);
-    if (pin !== undefined && found.length > 0) pinnedOk.push(found.every((r) => r.conclusion === "success"));
+    if (pin !== undefined && found.length > 0) pinnedOk.push(found.every((r) => isGreen(r, true)));
     const said = new Set(); // a run both listings return is reported once
-    for (const r of found) if (r.conclusion !== "success" && !said.has(`${r.id}:${r.conclusion ?? r.status}`) && said.add(`${r.id}:${r.conclusion ?? r.status}`)) red.push({ check: name, suite: r.check_suite?.id, completedAt: r.completed_at, required: true, failed: r.conclusion === "failure", msg: `required check "${name}" is ${r.conclusion ?? r.status}, not success` });
+    for (const r of found) {
+      if (isGreen(r, true)) continue;
+      // An unfinished run is reported by its status, whatever conclusion it carries (Codex PR417-r3).
+      const state = r.status === "completed" ? r.conclusion : r.status;
+      const key = `${r.id}:${state}`;
+      if (said.has(key)) continue;
+      said.add(key);
+      red.push({ check: name, suite: r.check_suite?.id, completedAt: r.completed_at, required: true, failed: r.status === "completed" && r.conclusion === "failure", msg: `required check "${name}" is ${state}, not success` });
+    }
   }
 
   // Judged after the pinned block (Codex PR416-r2): a pinned run that block accepts counts as a success even when the
   // general `filter=latest` listing shows a superseded run in its place.
-  if (runs.length > 0 && !runs.some((r) => r.conclusion === "success") && !pinnedOk.some(Boolean)) reasons.push("no CI check run succeeded");
+  if (runs.length > 0 && !runs.some((r) => isGreen(r, true)) && !pinnedOk.some(Boolean)) reasons.push("no CI check run succeeded");
 
   // 2. Codex PASS on this SHA (the review watcher's `codex-review` status, for this PR), and no other red status.
   const statuses = await allStatuses(gh, repo, sha);
@@ -451,7 +467,7 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   const ownRun = (file) => workflows.find((w) => filePath(w.path) === file);
   const ownCheck = (x, name, file) => {
     const w = ownRun(file);
-    if (x.check !== name || w === undefined || w.status !== "completed") return false;
+    if (x.check !== name || w === undefined || w.status !== "completed") return false; // the run, not only its check, has finished
     if (!Number.isInteger(x.suite) || !Number.isInteger(w.check_suite_id) || x.suite !== w.check_suite_id) return false;
     const done = typeof x.completedAt === "string" ? Date.parse(x.completedAt) : NaN;
     const updated = typeof w.updated_at === "string" ? Date.parse(w.updated_at) : NaN;
