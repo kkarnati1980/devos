@@ -31,7 +31,10 @@ export interface ReviewRunDeps extends Omit<ReviewJobDeps, "call"> {
   prices: Readonly<Record<string, CodexPrice>>;
   /** Charged when the reply has no price for its model, or when a call that reached the service ended without usage. */
   estimateUsd: number;
-  /** The clock a repeat delivery reads to judge another delivery's lease (default `Date.now`; tests move it). */
+  /**
+   * The clock a repeat delivery reads to judge another delivery's lease, and a delivery reads to judge its own (default
+   * `Date.now`; tests move it). It must be the wall clock: event `ts` values are written with `Date.now()` (pre-review 5).
+   */
   now?: () => number;
   /**
    * Codex PR403-r2: the verdict M3.4-b holds for (project, head, round), or null when it holds none (c2-b wires it to the
@@ -176,8 +179,8 @@ const INTERRUPTED = "review-interrupted";
  */
 export const RESUME_LEASE_MS = 120_000;
 /**
- * Pre-review 3 of the PR422-r1 fix (low 1): the longest a verdict store takes (M3.4-b's transaction timeout of 10 s plus
- * its 10 s pool wait, and the read-back), with room to spare. A delivery starts `record` only while at least this much of
+ * Pre-review 3 of the PR422-r1 fix (low 1): the longest `record` takes (M3.4-b's transaction timeout of 10 s plus its
+ * 10 s pool wait), with room to spare. The read-back that may follow writes nothing, so it needs no share of the lease. A delivery starts `record` only while at least this much of
  * its event's lease is left.
  */
 export const STORE_BOUND_MS = 30_000;
