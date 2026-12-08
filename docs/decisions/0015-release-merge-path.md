@@ -35,4 +35,5 @@ KK applied the ruleset on 30 Nov 2026 and added `ci-gate` on 2 Dec 2026 (19:15 I
 - Item 5 is met for `codex-review` and the DEVOS-139 aggregator (`ci-gate`); the floor guard is still to come. The bypass list is empty.
 - Item 7 is met: `strict_required_status_checks_policy` is true.
 - `required-checks.json` records this ruleset and requires `ci-gate` by name (item 3). GitHub enforces the ruleset at the merge `PUT`; Release does not re-derive it (GI-3 design note "GitHub enforces the ruleset at the merge; Release fails early by name").
+- **Open residual, "stale green" (CI-T-b, Codex PR421-r1):** `ci-gate` is the only required CI check, but it does not re-run when a watched job is re-run later. A direct GitHub merge could therefore pass on an old green `ci-gate`. CI-T-b's condition (keep the watched jobs without path filters as required checks, or add a re-trigger) is not met yet. Release is not affected, because it judges every check run. Closing the gap needs a ruleset change by KK. It is tracked on DEVOS-145 and carded with the `floor-guard` addition.
 

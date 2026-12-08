@@ -6,7 +6,11 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { githubClient, localGuardReport, namesChange, notKeepable, passVerdictText, release } from "../release/merge.mjs";
+import { DEFAULT_CONFIG, githubClient, localGuardReport, namesChange, notKeepable, passVerdictText, release as releaseShipped } from "../release/merge.mjs";
+// These tests judge the GI-1b Keep rules with the floor guard as the only required check run (the config they were
+// written for). GI-3b adds the ruleset's ci-gate to requiredCheckRuns; B15 judges Keeps with that shipped config.
+const GI1B_CONFIG = Object.freeze({ ...DEFAULT_CONFIG, requiredCheckRuns: ["floor-guard"] });
+const release = (gh, opts) => releaseShipped(gh, { config: GI1B_CONFIG, ...opts });
 import { applyDispositions, run as guardRun } from "../floor-guard/floor-guard.mjs";
 import { floorGuardDisposition } from "../ci/ci-gate.mjs";
 import { parseKkAnswers } from "../release/kk-answers.mjs";
@@ -382,3 +386,20 @@ test("B15 (DEVOS-239) ci-gate judges KK answers with the same rule: one keep for
   assert.equal((await run([])).disposed, false);
   assert.equal((await run(undefined)).disposed, false);
 });
+
+test("B15 (GI-3b) with the shipped config, Keeps never set aside a failed ci-gate: GitHub's ruleset requires it, so Release refuses until ci-gate (which applies the same Keeps) is green", async () => {
+  assert.ok(DEFAULT_CONFIG.requiredCheckRuns.includes("ci-gate"));
+  const f = redGuard({ comments: [passComment(keeps(HITS))] });
+  let r = await releaseShipped(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+  assert.equal(r.code, 1);
+  assert.equal(r.disposed, true, "the Keeps are valid");
+  assert.ok(r.reasons.some((x) => /required check "ci-gate" is failure, not success/.test(x)), r.reasons.join("; "));
+  assert.equal(merges(f), 0);
+  const g = redGuard({ comments: [passComment(keeps(HITS))] });
+  g.state.checkRuns = g.state.checkRuns.map((c) => (c.name === "ci-gate" ? { ...c, conclusion: "success" } : c));
+  g.state.workflowRuns = g.state.workflowRuns.map((w) => (w.name === "ci-gate" ? { ...w, conclusion: "success" } : w));
+  r = await releaseShipped(g.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+  assert.equal(r.code, 0, r.reasons.join("; "));
+  assert.equal(merges(g), 1, "the floor guard's own failure is still set aside by its Keeps");
+});
+
