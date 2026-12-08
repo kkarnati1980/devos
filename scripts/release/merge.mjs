@@ -1,5 +1,9 @@
 #!/usr/bin/env node
-// Release merge path v1.2.0 (DEVOS-143, gate integrity Part 3; contract docs/modules/GI-3.md).
+// Release merge path v1.3.0 (DEVOS-143, gate integrity Part 3; contract docs/modules/GI-3.md).
+// v1.3.0 (DEVOS-145, GI-3b): the main ruleset's required checks are mirrored in rulesetRequiredChecks; a pinned check
+// counts only from its app, a ruleset-required aggregator is never set aside, and a red check is set aside only through the
+// check suite of the latest indexed run of its own workflow file. Release judges what GitHub lists for the head; it never
+// reconstructs which workflow run produced a check (design note after Codex PR412-r3, GI-3.md; residual in ADR-0015).
 // v1.1.0 (DEVOS-149, GI-1b; contract docs/modules/GI-1b.md): floor guard required; a failing floor guard is
 // accepted only with valid Codex Keeps for that SHA; a PR touching a guard path needs a PASS naming the change.
 // v1.2.0 (DEVOS-239, GI-1e): a KK-only hit is accepted with exactly one KK "keep" record for that occurrence and SHA.
@@ -306,6 +310,15 @@ export async function judgeFloorGuard(gh, { repo, pr, sha, passLabel, changedFil
   return { reasons, disposed, mainSha };
 }
 
+// GI-3b: `rulesetRequiredChecks` mirrors the `main` ruleset's required checks as { context, integrationId }
+// (integrationId null = any source). These read it.
+export function rulesetNames(config) {
+  return (config.rulesetRequiredChecks ?? []).map((c) => c.context);
+}
+export function rulesetPins(config) {
+  return new Map((config.rulesetRequiredChecks ?? []).filter((c) => Number.isInteger(c.integrationId)).map((c) => [c.context, c.integrationId]));
+}
+
 // Reads every stored result for the PR's current head and returns { ok, sha, reasons[] }. Never merges.
 export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardReport = localGuardReport, kkAnswers = [] }) {
   const reasons = [];
@@ -319,23 +332,30 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
 
   // 1. Green CI on this SHA: at least one check run, all completed, none failed, every required one present.
   //    Red results are collected with the check or workflow they belong to, so a floor guard disposed of by
-  //    Codex Keeps (step 2b) can set aside exactly its own failure and the aggregator's (GI-1b).
+  //    Codex Keeps (step 2b) can set aside exactly its own failure, and the aggregator's only while the main ruleset
+  //    does not require it (GI-1b, amended by GI-3b).
   const red = [];
   const runs = await allCheckRuns(gh, repo, sha);
   if (runs.length === 0) reasons.push("no CI check runs on the head SHA");
   for (const r of runs) {
     if (r.status !== "completed") red.push({ check: r.name, msg: `check "${r.name}" is ${r.status}` });
-    else if (!OK_CONCLUSIONS.has(r.conclusion)) red.push({ check: r.name, failed: r.conclusion === "failure", msg: `check "${r.name}" concluded ${r.conclusion}` });
+    else if (!OK_CONCLUSIONS.has(r.conclusion)) red.push({ check: r.name, suite: r.check_suite?.id, failed: r.conclusion === "failure", msg: `check "${r.name}" concluded ${r.conclusion}` });
   }
   if (runs.length > 0 && !runs.some((r) => r.conclusion === "success")) reasons.push("no CI check run succeeded");
-  for (const w of await latestWorkflowRuns(gh, repo, sha)) {
+  const workflows = await latestWorkflowRuns(gh, repo, sha);
+  for (const w of workflows) {
     if (w.status !== "completed") red.push({ workflow: w.name, path: w.path, msg: `workflow "${w.name}" (run ${w.id}) is ${w.status}` });
     else if (!OK_CONCLUSIONS.has(w.conclusion)) red.push({ workflow: w.name, path: w.path, failed: w.conclusion === "failure", msg: `workflow "${w.name}" (run ${w.id}) concluded ${w.conclusion}` });
   }
+  // GI-3b (Codex PR409-r1): a check the `main` ruleset pins to an app counts only when that app posted it, as GitHub
+  // judges it; a same-named run from any other app is ignored here.
+  const pins = rulesetPins(config);
+  // Every same-named run from the pinned app must be a success, so the order GitHub lists them in never decides.
   for (const name of config.requiredCheckRuns) {
-    const r = runs.find((x) => x.name === name);
-    if (!r) reasons.push(`required check "${name}" has not reported on the head SHA`);
-    else if (r.conclusion !== "success") red.push({ check: name, required: true, failed: r.conclusion === "failure", msg: `required check "${name}" is ${r.conclusion ?? r.status}, not success` });
+    const pin = pins.get(name);
+    const found = runs.filter((x) => x.name === name && (pin === undefined || x.app?.id === pin));
+    if (found.length === 0) reasons.push(pin === undefined ? `required check "${name}" has not reported on the head SHA` : `required check "${name}" has not reported on the head SHA from app ${pin}, as the main ruleset requires`);
+    for (const r of found) if (r.conclusion !== "success") red.push({ check: name, suite: r.check_suite?.id, required: true, failed: r.conclusion === "failure", msg: `required check "${name}" is ${r.conclusion ?? r.status}, not success` });
   }
 
   // 2. Codex PASS on this SHA (the review watcher's `codex-review` status, for this PR), and no other red status.
@@ -354,8 +374,22 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   let mainSha = judged.mainSha; // read once: the guard re-run and the compare in step 3 judge the same main
   // Workflow runs are matched by their file, not their name, so a PR-added workflow named "floor-guard" is never
   // set aside (pre-review finding 4).
-  const isWf = (x, file) => x.workflow !== undefined && x.path === file;
-  const setAside = (x) => disposed && (x.check === fg.check || isWf(x, fg.workflowPath) || (x.failed && (x.check === fg.aggregatorCheck || isWf(x, fg.aggregatorWorkflowPath))));
+  // A run's `path` may carry an `@refs/...` suffix (CI-T-b); only that suffix is dropped, so "floor-guard.yml@x.yml" is
+  // another file.
+  const filePath = (p) => (typeof p === "string" ? p.replace(/@refs\/.*$/, "") : p);
+  const isWf = (x, file) => x.workflow !== undefined && filePath(x.path) === file;
+  // GI-3b (Codex PR409-r1): once the `main` ruleset requires the aggregator, GitHub refuses a red aggregator whatever
+  // the Keeps say, so its failure is no longer set aside: the aggregator must be re-run green after the Keeps.
+  const aggregatorBound = rulesetNames(config).includes(fg?.aggregatorCheck);
+  // A red check run is set aside only when its check suite is the suite of the latest indexed run of the guard's (or,
+  // while unbound, the aggregator's) own workflow file. A same-named check from another workflow, or one whose run the
+  // index does not list yet, is never set aside (fail closed: an index lag refuses until it catches up).
+  const ownRun = (file) => workflows.find((w) => filePath(w.path) === file);
+  const ownCheck = (x, name, file) => {
+    const w = ownRun(file);
+    return x.check === name && w !== undefined && Number.isInteger(x.suite) && Number.isInteger(w.check_suite_id) && x.suite === w.check_suite_id;
+  };
+  const setAside = (x) => disposed && (ownCheck(x, fg.check, fg.workflowPath) || isWf(x, fg.workflowPath) || (!aggregatorBound && x.failed && (ownCheck(x, fg.aggregatorCheck, fg.aggregatorWorkflowPath) || isWf(x, fg.aggregatorWorkflowPath))));
   for (const x of red) if (!setAside(x)) reasons.push(x.msg);
 
   // 3. origin/main is already in the head (ADR-0013).

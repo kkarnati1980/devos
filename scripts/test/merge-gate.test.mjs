@@ -1,8 +1,8 @@
 // GI-3 (DEVOS-143): the Release merge path refuses unless CI is green, Codex PASSed and main is in the head,
-// all on the PR's current head SHA, and merges pinned to that SHA (docs/modules/GI-3.md, AT1–AT9).
+// all on the PR's current head SHA, and merges pinned to that SHA (docs/modules/GI-3.md, AT1–AT11).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { BACKOFF_CAP_MS, CannotRun, DEFAULT_CONFIG, allStatuses, codexPass, backoffMs, githubClient, main, release } from "../release/merge.mjs";
+import { BACKOFF_CAP_MS, CannotRun, DEFAULT_CONFIG, allStatuses, codexPass, backoffMs, githubClient, main, release, rulesetNames, rulesetPins } from "../release/merge.mjs";
 
 const REPO = "kkarnati1980/devos";
 const HEAD = "a".repeat(40);
@@ -20,6 +20,7 @@ function fakeGitHub(over = {}) {
     checkRuns: [
       { name: "build", status: "completed", conclusion: "success" },
       { name: "floor-guard", status: "completed", conclusion: "success" },
+      { name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" },
       { name: "e2e", status: "completed", conclusion: "skipped" },
     ],
     statuses: [{ context: "codex-review", state: "success", description: "Codex PASS (PR7-r2)", creator: WATCHER, updated_at: "2026-11-12T10:00:00Z" }],
@@ -27,6 +28,7 @@ function fakeGitHub(over = {}) {
       { id: 11, workflow_id: 1, name: "ci", run_number: 5, status: "completed", conclusion: "cancelled" },
       { id: 12, workflow_id: 1, name: "ci", run_number: 6, status: "completed", conclusion: "success" },
       { id: 13, workflow_id: 2, name: "db", run_number: 3, status: "completed", conclusion: "success" },
+      { id: 14, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", check_suite_id: 503, run_number: 1, status: "completed", conclusion: "success" },
     ],
     oldShaStatuses: [{ context: "codex-review", state: "success", description: "Codex PASS (PR7-r1)", creator: WATCHER }],
     mainSha: MAIN,
@@ -42,9 +44,11 @@ function fakeGitHub(over = {}) {
     if (state.fail5xx && init.method === "GET" && state.fail5xx-- > 0) return reply(502, {});
     if (path === `/repos/${REPO}/pulls/7` && init.method === "GET") return reply(200, state.pr);
     if (path.startsWith(`/repos/${REPO}/commits/${HEAD}/check-runs`)) {
-      const page = Number(new URL(url).searchParams.get("page"));
-      const slice = state.checkRuns.slice((page - 1) * 100, page * 100);
-      return reply(200, { total_count: state.checkRuns.length, check_runs: slice });
+      const q = new URL(url).searchParams;
+      const page = Number(q.get("page"));
+      const list = state.checkRuns;
+      const slice = list.slice((page - 1) * 100, page * 100);
+      return reply(200, { total_count: list.length, check_runs: slice });
     }
     // DEVOS-212: as the real API: the list endpoint carries `creator`; the combined status does not.
     if (path.startsWith(`/repos/${REPO}/commits/${HEAD}/statuses`)) { const pg = Number(new URL(path, "https://x").searchParams.get("page") ?? 1); return reply(200, state.statuses.slice((pg - 1) * 100, pg * 100)); }
@@ -113,19 +117,32 @@ test("AT2 no Codex PASS (missing, CHANGES_REQUESTED, pending, or a PASS labelled
   }
 });
 
-test("AT3 red or unfinished CI on the head SHA: refused, no merge", async () => {
+test("AT3 red or unfinished CI on the head SHA: refused for that result, no merge", async () => {
+  // Codex PR412-r2: every fixture carries the green required checks (floor-guard, the in-suite ci-gate), and each
+  // assertion names the CI result under test, so AT3 fails if Release stops judging ordinary CI.
+  const required = fakeGitHub().state.checkRuns.filter((c) => c.name === "floor-guard" || c.name === "ci-gate");
+  const ok = { name: "build", status: "completed", conclusion: "success" };
+  assert.equal((await run(fakeGitHub({ checkRuns: [ok, ...required] }))).code, 0, "control: the required checks plus a green build merge");
   const cases = [
-    [{ name: "build", status: "completed", conclusion: "failure" }],
-    [{ name: "build", status: "completed", conclusion: "success" }, { name: "db", status: "in_progress", conclusion: null }],
-    [{ name: "build", status: "completed", conclusion: "cancelled" }],
-    [{ name: "build", status: "completed", conclusion: "timed_out" }],
-    [],
-    [{ name: "e2e", status: "completed", conclusion: "skipped" }],
+    [[{ name: "build", status: "completed", conclusion: "failure" }], /^check "build" concluded failure$/],
+    [[ok, { name: "db", status: "in_progress", conclusion: null }], /^check "db" is in_progress$/],
+    [[ok, { name: "db", status: "queued", conclusion: null }], /^check "db" is queued$/],
+    [[{ name: "build", status: "completed", conclusion: "cancelled" }], /^check "build" concluded cancelled$/],
+    [[{ name: "build", status: "completed", conclusion: "timed_out" }], /^check "build" concluded timed_out$/],
+    [[{ name: "build", status: "completed", conclusion: "action_required" }], /^check "build" concluded action_required$/],
   ];
-  for (const checkRuns of cases) {
+  for (const [extra, why] of cases) {
+    const f = fakeGitHub({ checkRuns: [...extra, ...required] });
+    const r = await run(f);
+    assert.equal(r.code, 1, JSON.stringify(extra));
+    assert.ok(r.reasons.some((x) => why.test(x)), `${why}: ${r.reasons.join("; ")}`);
+    assert.equal(merges(f).length, 0);
+  }
+  for (const [checkRuns, why] of [[[], /^no CI check runs on the head SHA$/], [[{ name: "e2e", status: "completed", conclusion: "skipped" }], /^no CI check run succeeded$/]]) {
     const f = fakeGitHub({ checkRuns });
     const r = await run(f);
     assert.equal(r.code, 1, JSON.stringify(checkRuns));
+    assert.ok(r.reasons.some((x) => why.test(x)), `${why}: ${r.reasons.join("; ")}`);
     assert.equal(merges(f).length, 0);
   }
 });
@@ -139,7 +156,8 @@ test("AT3b the latest run of a workflow still queued, running or failed refuses;
   }
   assert.equal((await run(fakeGitHub())).code, 0, "ci run 5 (cancelled) is superseded by run 6 (success)");
   const rerun = [{ id: 11, workflow_id: 1, name: "ci", run_number: 6, run_attempt: 1, status: "completed", conclusion: "failure" },
-    { id: 11, workflow_id: 1, name: "ci", run_number: 6, run_attempt: 2, status: "completed", conclusion: "success" }];
+    { id: 11, workflow_id: 1, name: "ci", run_number: 6, run_attempt: 2, status: "completed", conclusion: "success" },
+    { id: 14, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", check_suite_id: 503, run_number: 1, status: "completed", conclusion: "success" }]; // GI-3b: the aggregator's own run
   assert.equal((await run(fakeGitHub({ workflowRuns: rerun }))).code, 0, "a successful re-run attempt supersedes the failed attempt");
 });
 
@@ -182,9 +200,67 @@ test("AT5b a merge PUT that fails in flight is read back: merged → exit 0; not
   assert.match(out.join("\n"), /not merged/);
 });
 
+test("AT10 GI-3b: required-checks.json mirrors the main ruleset exactly, and the Release script enforces every entry", () => {
+  const listed = DEFAULT_CONFIG.rulesetRequiredChecks;
+  assert.ok(Array.isArray(listed), "required-checks.json records the ruleset's required checks");
+  // Ruleset 28391256 as read on 2026-12-07 (ADR-0015): codex-review from any source, ci-gate from GitHub Actions (15368).
+  assert.deepEqual(listed, [{ context: "codex-review", integrationId: null }, { context: "ci-gate", integrationId: 15368 }], "the recorded list is the ruleset's list, nothing dropped");
+  const names = rulesetNames(DEFAULT_CONFIG);
+  assert.equal(new Set(names).size, names.length, "no duplicates");
+  for (const name of names) {
+    assert.ok(name === DEFAULT_CONFIG.codexContext || DEFAULT_CONFIG.requiredCheckRuns.includes(name), `${name} is required by the ruleset but not enforced by merge.mjs`);
+  }
+  assert.deepEqual([...rulesetPins(DEFAULT_CONFIG)], [["ci-gate", 15368]], "only ci-gate is pinned to an app");
+});
+
+test("AT11 GI-3b: a ruleset-pinned check counts only from its app, and every pinned run of it must succeed (Codex PR409-r1, PR412-r1)", async () => {
+  const green = (...over) => [
+    { name: "build", status: "completed", conclusion: "success" },
+    { name: "floor-guard", status: "completed", conclusion: "success" },
+    ...over,
+  ];
+  const pinned = (over = {}) => ({ name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success", ...over });
+  const PIN_MISSING = 'required check "ci-gate" has not reported on the head SHA from app 15368';
+  let f = fakeGitHub({ checkRuns: green(pinned({ app: { id: 999 } })) });
+  let r = await run(f);
+  assert.equal(r.code, 1, "a ci-gate success from another app does not count");
+  assert.ok(r.reasons.some((x) => x.includes(PIN_MISSING)), r.reasons.join("; "));
+  assert.equal(merges(f).length, 0);
+  f = fakeGitHub({ checkRuns: green(pinned({ app: undefined })) });
+  r = await run(f);
+  assert.equal(r.code, 1, "a ci-gate success with no app does not count");
+  assert.ok(r.reasons.some((x) => x.includes(PIN_MISSING)), r.reasons.join("; "));
+  f = fakeGitHub({ checkRuns: green(pinned({ app: { id: 999 } }), pinned()) });
+  r = await run(f);
+  assert.equal(r.code, 0, `the GitHub Actions ci-gate counts; another app's run is ignored: ${r.reasons.join("; ")}`);
+  // Every pinned run must be a success, in any order: a skipped, neutral, failed or unfinished one beside a green one
+  // refuses, so the order GitHub lists them in never decides.
+  for (const bad of [{ conclusion: "skipped" }, { conclusion: "neutral" }, { conclusion: "failure" }, { status: "in_progress", conclusion: null }]) {
+    for (const order of ["first", "last"]) {
+      const other = pinned({ check_suite: { id: 777 }, ...bad });
+      f = fakeGitHub({ checkRuns: order === "first" ? green(other, pinned()) : green(pinned(), other) });
+      r = await run(f);
+      assert.equal(r.code, 1, `${JSON.stringify(bad)} listed ${order}`);
+      assert.ok(r.reasons.some((x) => x.startsWith('required check "ci-gate" is ')), r.reasons.join("; "));
+      assert.equal(merges(f).length, 0);
+    }
+  }
+  // A realistic green head of GitHub Actions jobs merges, and Release reads no workflow run by id (it judges listings only).
+  const actions = (name, suite) => ({ name, app: { id: 15368 }, check_suite: { id: suite }, status: "completed", conclusion: "success", details_url: `https://github.com/${REPO}/actions/runs/${suite}/job/1` });
+  f = fakeGitHub({ checkRuns: [actions("build", 701), actions("floor-guard", 702), actions("kk-answers", 503), actions("ci-gate", 503)] });
+  r = await run(f);
+  assert.equal(r.code, 0, r.reasons.join("; "));
+  assert.equal(f.calls.filter((c) => /\/actions\/runs\/\d+$/.test(c.path)).length, 0, "no direct run read");
+});
+
 test("AT6 a required check run (e.g. the CI aggregator or floor guard once listed) must report success", async () => {
-  const config = { ...DEFAULT_CONFIG, requiredCheckRuns: ["floor-guard"] };
-  assert.deepEqual(DEFAULT_CONFIG.requiredCheckRuns, ["floor-guard"], "GI-1b: the floor guard is a required check");
+  // A config requiring only the floor guard; its ruleset mirror drops ci-gate too, as AT10 keeps the two in step.
+  const config = { ...DEFAULT_CONFIG, requiredCheckRuns: ["floor-guard"], rulesetRequiredChecks: [{ context: "codex-review", integrationId: null }] };
+  assert.deepEqual(DEFAULT_CONFIG.requiredCheckRuns, ["floor-guard", "ci-gate"], "GI-1b: the floor guard is a required check; GI-3b: so is the ci-gate aggregator (ruleset 28391256)");
+  const noGate = fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "success" }] });
+  const noGateR = await run(noGate);
+  assert.equal(noGateR.code, 1, "GI-3b: a head without a ci-gate check run is refused under the default config");
+  assert.ok(noGateR.reasons.some((x) => x.includes('required check "ci-gate" has not reported on the head SHA from app 15368')), noGateR.reasons.join("; "));
   let f = fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }] });
   assert.equal((await run(f, { config })).code, 1, "missing required check");
   f = fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "skipped" }] });
@@ -219,6 +295,7 @@ test("AT8 --dry-run never merges; paginated check runs beyond page 1 are judged"
   assert.equal(merges(f).length, 0);
   const many = Array.from({ length: 150 }, (_, i) => ({ name: `job${i}`, status: "completed", conclusion: "success" }));
   many[0] = { name: "floor-guard", status: "completed", conclusion: "success" };
+  many[1] = { name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" };
   const ok = fakeGitHub({ checkRuns: many.slice() });
   assert.equal((await run(ok, { dryRun: true })).code, 0, "150 green runs over two pages pass");
   many[140] = { name: "job140", status: "completed", conclusion: "failure" };
