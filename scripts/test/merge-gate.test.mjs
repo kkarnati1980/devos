@@ -536,6 +536,12 @@ test("AT8/AT11 one listing reader, one green predicate: a shifting or over-long 
     [{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [pinned] }],
     [{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [{ ...pinned, status: "in_progress", conclusion: null }] }],
   ] }), "check runs for", "check runs: same ids, other content");
+  // Every field counts, not only the status: rows that differ only in conclusion, or only in run_attempt, cannot run.
+  await cannot(fakeGitHub({ checkRuns: [...green, pinned], checkRunsAllReads: [
+    [{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [pinned] }],
+    [{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [{ ...pinned, conclusion: "failure" }] }],
+  ] }), "check runs for", "check runs: conclusion only");
+  await cannot(fakeGitHub({ workflowRunsReads: [wfRead1, [{ total_count: 101, workflow_runs: [...wf.slice(0, 99), { ...wf[99], run_attempt: 2 }] }, wfRead1[1]]] }), "workflow runs for", "workflow runs: run_attempt only");
   const wfTwice = fakeGitHub({ workflowRunsReads: [wfRead1] });
   assert.equal((await run(wfTwice, { dryRun: true })).code, 0);
   assert.equal(wfTwice.state.wfReadN, 1, "a paged workflow listing is read exactly twice");
