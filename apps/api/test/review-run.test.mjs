@@ -1308,7 +1308,6 @@ test("PR423-r1 (3): a delivery whose logged answer was claimed by a redelivery n
   assert.equal(out.status, "incomplete");
 });
 
-const RIVAL = "00000000-0000-4000-8000-000000000000";
 
 test("Codex PR423-r2 (1): the verdict store's lease is judged after its ownership read, so a read that uses it up never reaches record", async () => {
   // Design note "Every guard is evaluated after the last await before its act".
