@@ -1,0 +1,34 @@
+# DevOS sandbox launcher (M3.1 decision 1; contract docs/modules/M3.1.md, c2-b-ii decision B). Installed by
+# scripts/server/install-sandboxd.sh from a D1-passed SHA; never edited on the host.
+[Unit]
+Description=DevOS sandbox launcher (devos-sandboxd)
+After=docker.service
+Requires=docker.service
+# c2-b-i (Codex PR391-r2): a restart retries cleanup until it completes, so there is no start limit.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# One instance (c2-b-i low): the lock is taken before the process starts, so before any sweep. A second start fails at
+# once and never removes a live launcher's objects. Codex PR424-r3 (3): the lock is in root's own directory (only
+# root can write there), never in the world-writable /run/lock where any account could take it, and never in the
+# RuntimeDirectory, which systemd removes on every stop, so a lock there could not exclude a launcher left behind.
+ExecStartPre=/usr/bin/chgrp devos-sandbox /run/devos-sandbox
+ExecStart=/usr/bin/flock --nonblock --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/node /root/.devos/sandbox/app/dist/sandboxd-main.js
+Restart=always
+RestartSec=5
+# A start that is still cleaning is never killed by systemd (c2-b-i, PR391-r4). A start blocked on a stalled log sink is
+# stopped by the operator (c2-b-ii decision B). With Type=simple a stuck start shows `active`, never `activating`, so the
+# c4 check reports a launcher that is active with no socket at /run/devos-sandbox/sandbox.sock for more than 30 minutes.
+TimeoutStartSec=infinity
+# A dying launcher's Docker CLI calls die with it (c2-b-i, PR391-r4 pre-review).
+KillMode=control-group
+# /run/devos-sandbox is created fresh at every start (tmpfs, no default ACL; PR387-r3), setgid so the socket is created
+# with the devos-sandbox group (DEVOS-290 c1 checklist), and removed when the service stops.
+RuntimeDirectory=devos-sandbox
+RuntimeDirectoryMode=2750
+RuntimeDirectoryPreserve=no
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
