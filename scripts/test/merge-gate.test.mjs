@@ -50,6 +50,8 @@ function fakeGitHub(over = {}) {
       // name; `filter=all` returns every run. Without `latestHides` every request sees every run.
       let list = state.checkRuns;
       if (state.latestHides && q.get("filter") === "latest") list = list.filter((c) => !list.some((o) => o.name === c.name && o.id > c.id));
+      // Codex PR416-r2: as GitHub documents it, `filter=latest` by completed_at: a run that finished later hides the other.
+      if (state.latestByCompleted && q.get("filter") === "latest") list = list.filter((c) => !list.some((o) => o.name === c.name && (o.completed_at ?? "") > (c.completed_at ?? "")));
       const slice = list.slice((page - 1) * 100, page * 100);
       return reply(200, { total_count: list.length, check_runs: slice });
     }
@@ -175,6 +177,12 @@ test("AT3b the latest run of a workflow still queued, running or failed refuses;
   assert.equal(late.code, 0, `a superseded run listed by filter=latest does not block: ${late.reasons.join("; ")}`);
   // A same-named red ci-gate from another app is still judged by the general loop.
   const foreign = await run(fakeGitHub({ checkRuns: [...reopened.slice(0, 2), reopened[3], { id: 300, name: "ci-gate", app: { id: 999 }, status: "completed", conclusion: "failure" }] }));
+  // Codex PR416-r2: when the accepted pinned replacement is the only success, "no CI check run succeeded" does not fire.
+  const only = await run(fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "skipped" }, { name: "floor-guard", status: "completed", conclusion: "neutral" },
+    { id: 100, name: "ci-gate", app: { id: 15368 }, check_suite: { id: 400 }, completed_at: "2026-11-13T10:00:00Z", status: "completed", conclusion: "cancelled" },
+    { id: 200, name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, completed_at: "2026-11-13T09:00:00Z", status: "completed", conclusion: "success" }], latestByCompleted: true }));
+  assert.ok(!only.reasons.includes("no CI check run succeeded"), only.reasons.join("; "));
+  assert.ok(!only.reasons.some((x) => x.includes('"ci-gate"')), `the accepted replacement decides: ${only.reasons.join("; ")}`);
   assert.equal(foreign.code, 1, "another app's red ci-gate refuses");
   assert.ok(foreign.reasons.includes('check "ci-gate" concluded failure'), foreign.reasons.join("; "));
 });
@@ -324,7 +332,14 @@ test("AT12 GI-3b: GitHub's own verdict under the main ruleset decides eligibilit
   // "cannot run" (exit 2): blocked with a persistent 502 on check-runs is still exit 1 with the exact reason, dry run or not.
   for (const extra of [["--dry-run"], []]) {
     const g = fakeGitHub({ pr: { ...base, mergeable_state: "blocked" } });
-    const broken = async (url, init) => (String(url).includes("/check-runs") ? { status: 502, text: async () => "{}" } : g.fetchImpl(url, init));
+    // Only the first PR read answers; a second PR read, check-runs and every later endpoint fail (Codex PR416-r2).
+    let prReads = 0;
+    const broken = async (url, init) => {
+      const u = String(url);
+      if (/\/pulls\/7$/.test(u) && init.method === "GET" && prReads++ === 0) return g.fetchImpl(url, init);
+      if (u.includes("api.github.com")) return { status: 502, text: async () => "{}" };
+      return g.fetchImpl(url, init);
+    };
     const out = [];
     assert.equal(await main(["7", ...extra], { env: { GH_TOKEN: TOKEN }, fetchImpl: broken, log: (l) => out.push(l), sleep: async () => {} }), 1, `blocked, args ${extra}`);
     assert.ok(out.some((l) => l.includes('GitHub reports the PR as "blocked" under the main ruleset (mergeable_state), not mergeable')), out.join("\n"));

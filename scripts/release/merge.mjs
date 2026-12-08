@@ -320,9 +320,10 @@ export function rulesetPins(config) {
 }
 
 // Reads every stored result for the PR's current head and returns { ok, sha, reasons[] }. Never merges.
-export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardReport = localGuardReport, kkAnswers = [] }) {
+export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardReport = localGuardReport, kkAnswers = [], prData }) {
   const reasons = [];
-  const p = await gh.get(`/repos/${repo}/pulls/${pr}`);
+  // The CLI passes the PR it already read, so a step-0 refusal needs no second read that could fail (Codex PR416-r2).
+  const p = prData ?? await gh.get(`/repos/${repo}/pulls/${pr}`);
   const sha = p?.head?.sha;
   if (!sha) throw new CannotRun(`PR #${pr}: no head SHA in the response`);
   if (p.state !== "open") reasons.push(`PR is ${p.merged ? "already merged" : p.state}, not open`);
@@ -363,12 +364,12 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
     if (r.status !== "completed") red.push({ check: r.name, msg: `check "${r.name}" is ${r.status}` });
     else if (!OK_CONCLUSIONS.has(r.conclusion)) red.push({ check: r.name, suite: r.check_suite?.id, completedAt: r.completed_at, failed: r.conclusion === "failure", msg: `check "${r.name}" concluded ${r.conclusion}` });
   }
-  if (runs.length > 0 && !runs.some((r) => r.conclusion === "success")) reasons.push("no CI check run succeeded");
   const workflows = await latestWorkflowRuns(gh, repo, sha);
   for (const w of workflows) {
     if (w.status !== "completed") red.push({ workflow: w.name, path: w.path, msg: `workflow "${w.name}" (run ${w.id}) is ${w.status}` });
     else if (!OK_CONCLUSIONS.has(w.conclusion)) red.push({ workflow: w.name, path: w.path, failed: w.conclusion === "failure", msg: `workflow "${w.name}" (run ${w.id}) concluded ${w.conclusion}` });
   }
+  const pinnedOk = [];
   // A pinned check is judged as the ruleset judges it (Codex PR414-r2): the newest run (highest id) from the pinned app
   // must be a success. A superseded run in an older suite (a cancelled job of a re-opened PR's earlier run) no longer
   // counts, and only the newest run is needed, so GitHub's 1,000-suite window on the listing cannot hide what decides.
@@ -384,8 +385,13 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
       found = own.filter((x) => idOf(x) === top || !Number.isInteger(x.id));
     }
     if (found.length === 0) reasons.push(pin === undefined ? `required check "${name}" has not reported on the head SHA` : `required check "${name}" has not reported on the head SHA from app ${pin}, as the main ruleset requires`);
+    if (pin !== undefined && found.length > 0) pinnedOk.push(found.every((r) => r.conclusion === "success"));
     for (const r of found) if (r.conclusion !== "success") red.push({ check: name, suite: r.check_suite?.id, completedAt: r.completed_at, required: true, failed: r.conclusion === "failure", msg: `required check "${name}" is ${r.conclusion ?? r.status}, not success` });
   }
+
+  // Judged after the pinned block (Codex PR416-r2): a pinned run that block accepts counts as a success even when the
+  // general `filter=latest` listing shows a superseded run in its place.
+  if (runs.length > 0 && !runs.some((r) => r.conclusion === "success") && !pinnedOk.some(Boolean)) reasons.push("no CI check run succeeded");
 
   // 2. Codex PASS on this SHA (the review watcher's `codex-review` status, for this PR), and no other red status.
   const statuses = await allStatuses(gh, repo, sha);
@@ -438,8 +444,8 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
 }
 
 // The Release path: evaluate, then merge pinned to the evaluated SHA. GitHub refuses (409) if the head moved.
-export async function release(gh, { repo, pr, dryRun = false, config = DEFAULT_CONFIG, log = () => {}, guardReport, kkAnswers = [] }) {
-  const v = await evaluate(gh, { repo, pr, config, kkAnswers, ...(guardReport ? { guardReport } : {}) });
+export async function release(gh, { repo, pr, dryRun = false, config = DEFAULT_CONFIG, log = () => {}, guardReport, kkAnswers = [], prData }) {
+  const v = await evaluate(gh, { repo, pr, config, kkAnswers, prData, ...(guardReport ? { guardReport } : {}) });
   if (!v.ok) {
     log(`REFUSED PR #${pr} at ${v.sha.slice(0, 7)}:`);
     for (const r of v.reasons) log(`  - ${r}`);
@@ -503,7 +509,7 @@ export async function main(argv, { env = process.env, fetchImpl = fetch, log = c
     const p = await gh.get(`/repos/${args.repo}/pulls/${args.pr}`);
     const kk = await kkAnswersForPr({ branch: p?.head?.ref, body: p?.body, key: env[KK_KEY_ENV], fetchImpl, sleep });
     log(`KK answers: ${kk.records.length} from ${kk.issues.join(", ") || "no issue"}${kk.error ? ` (none read: ${kk.error})` : ""}`);
-    return (await release(gh, { ...args, log, kkAnswers: kk.records })).code;
+    return (await release(gh, { ...args, log, kkAnswers: kk.records, prData: p })).code;
   } catch (err) {
     log(`CANNOT RUN: ${err instanceof CannotRun ? err.message : `unexpected error: ${String(err?.message ?? err).slice(0, 200)}`}`);
     return 2;
