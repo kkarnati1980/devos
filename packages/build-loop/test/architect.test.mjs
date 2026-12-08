@@ -57,6 +57,12 @@ test("AT12 contract tests come only from the floor and the selected modules, at 
   const floor = contractTests(CATALOGUE, app([]));
   assert.ok(floor.length > 0 && floor.every((t) => ["F1", "F2", "F3"].includes(t.module) && t.level === "floor"));
   assert.deepEqual([...new Set(floor.map((t) => t.module))], ["F1", "F2", "F3"]);
+  // Exactly the floor and the selected levels, in order: nothing leaks in and nothing drops out (pre-review).
+  const listed = (id, key) => { const m = CATALOGUE.modules.find((x) => x.id === id); return (key ? m[key].checks : m.checks).map((c) => c.id); };
+  const floorIds = ["F1", "F2", "F3"].flatMap((id) => listed(id));
+  assert.deepEqual(ids(floor), floorIds);
+  assert.deepEqual(ids(contractTests(CATALOGUE, app([{ module: "SM-16", level: "full" }, { module: "SM-01", level: "lite" }, { module: "SM-C1", level: "full" }]))),
+    [...floorIds, ...listed("SM-01", "lite"), ...listed("SM-16", "lite"), ...listed("SM-16", "full"), ...listed("SM-C1")]);
   // Phase PS §7: a contract for a project without SM-17 contains no upload tests.
   const noUploads = contractTests(CATALOGUE, app([{ module: "SM-15", level: "full" }, { module: "SM-16", level: "lite" }]));
   assert.ok(!noUploads.some((t) => t.module === "SM-17" || t.id.startsWith("SM-17-")), "no SM-17 test without SM-17");
@@ -90,6 +96,12 @@ test("AT12 contract tests come only from the floor and the selected modules, at 
     (c) => { c.modules.find((m) => m.id === "SM-01").checks = []; },
     (c) => { c.modules.find((m) => m.id === "SM-C1").lite = { checks: [] }; },
     (c) => { c.modules[3].id = "SM-99"; },
+    (c) => { c.modules[0].checks = []; },
+    (c) => { c.modules.find((m) => m.id === "SM-01").full.checks = []; },
+    (c) => { c.modules.find((m) => m.id === "SM-01").lite.checks[0].id = "SM-01-F9"; },
+    (c) => { c.modules.find((m) => m.id === "SM-01").full.checks[0].id = "SM-01-L9"; },
+    (c) => { c.modules[0].checks[0].id = "F1-L1"; },
+    (c) => { c.modules[0].checks[0].id = "F1-1a"; },
     (c) => { c.modules[0].checks = Array.from({ length: CATALOGUE_LIMITS.checksPerList + 1 }, (_, i) => ({ id: `F1-${i + 100}`, how: "auto", check: "c" })); },
   ]) {
     const c = clone(CATALOGUE);
@@ -121,7 +133,7 @@ test("AT13 the Builder's standards context is the index, the selection, the floo
   assert.ok(Object.isFrozen(t) && Object.isFrozen(t.files));
   assert.ok(!t.files.includes("docs/standards/modules/SM-17.md"), "an unselected module's text is not loaded");
   assert.equal(contextAllowed(sel, "docs/standards/modules/SM-15.md"), true);
-  for (const p of ["docs/standards/modules/SM-17.md", "docs/standards/build-standard.yaml", "docs/Standards/modules/SM-17.md", "DOCS/STANDARDS/index.md"]) {
+  for (const p of ["docs/standards", "docs/standards/modules", "docs/standards/modules/SM-17.md", "docs/standards/build-standard.yaml", "docs/Standards/modules/SM-17.md", "DOCS/STANDARDS/index.md"]) {
     assert.equal(contextAllowed(sel, p), false, p);
   }
   assert.equal(contextAllowed(sel, "src/app.ts"), true, "code outside docs/standards is not this rule's business");

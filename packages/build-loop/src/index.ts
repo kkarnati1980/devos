@@ -739,7 +739,9 @@ const FLOOR_IDS: readonly string[] = Object.freeze(["F1", "F2", "F3"]);
 // Rule 12: a selectable or opt-in module id, exactly as the catalogue spells it (S1).
 const SELECTABLE_RE = /^SM-(?:0[1-9]|1[0-8]|C[1-3])$/;
 const MODULE_RE = /^(?:F[1-3]|SM-(?:0[1-9]|1[0-8]|C[1-3]))$/;
-const CHECK_ID_RE = /^(?:F[1-3]|SM-(?:0[1-9]|1[0-8]|C[1-3]))-[A-Z0-9]{1,8}$/;
+// A check id is its module id, "-", then the list's letter (L in a lite list, F in a full list, none in a floor or
+// opt-in list) and a number, as S1 writes them (F1-1, SM-01-L1, SM-01-F1, SM-C1-1).
+const CHECK_NUM_RE = /^[0-9]{1,6}$/;
 const MAX_SELECTED = 21; // SM-01–SM-18 and SM-C1–SM-C3
 export const CATALOGUE_LIMITS = Object.freeze({ modules: 40, checksPerList: 20, check: 1000 });
 export const STANDARD_FILES = Object.freeze({ index: "docs/standards/index.md", selection: "docs/standards/selection.md", moduleDir: "docs/standards/modules" });
@@ -800,7 +802,9 @@ export function contextAllowed(selection: Selection, path: unknown): boolean {
     return false;
   }
   // Rule 4b paths are ASCII, so folding finds docs/Standards/... on a case-insensitive file system too.
-  if (!fold(p).startsWith("docs/standards/")) return true;
+  const f = fold(p);
+  if (f === "docs/standards") return false; // the directory itself is never a context file (pre-review)
+  if (!f.startsWith("docs/standards/")) return true;
   return builderContext(sel).includes(p);
 }
 
@@ -810,10 +814,14 @@ export function contextTelemetry(selection: Selection): { readonly tag: "builder
   return deepFreeze({ tag: "builder_context" as const, modules: [...FLOOR_IDS, ...sel.modules.map((m) => m.module)], files: [...builderContext(sel)] });
 }
 
-function readChecks(raw: unknown, module: string, what: string, seen: Set<string>): { id: string; how: ContractTest["how"]; check: string }[] {
-  return plainArray(raw, CATALOGUE_LIMITS.checksPerList, "bad_catalogue", what).map((c, i) => {
+function readChecks(raw: unknown, module: string, letter: "" | "L" | "F", what: string, seen: Set<string>): { id: string; how: ContractTest["how"]; check: string }[] {
+  const list = plainArray(raw, CATALOGUE_LIMITS.checksPerList, "bad_catalogue", what);
+  // S1 schema minItems 1: an empty list would silently drop a floor or level's tests from every contract (pre-review).
+  if (list.length === 0) throw new BuildLoopError("bad_catalogue", `${what} must hold at least one check`);
+  const prefix = `${module}-${letter}`;
+  return list.map((c, i) => {
     const { id, how, check } = plainObject(c, ["id", "how", "check"], "bad_catalogue", `${what}[${i}]`);
-    if (typeof id !== "string" || id.length > 16 || !CHECK_ID_RE.test(id) || !id.startsWith(`${module}-`)) {
+    if (typeof id !== "string" || id.length > 20 || !id.startsWith(prefix) || !CHECK_NUM_RE.test(id.slice(prefix.length))) {
       throw new BuildLoopError("bad_catalogue", `${what}[${i}].id must be a check id of module ${module}`, { id: describe(id) });
     }
     if (seen.has(id)) throw new BuildLoopError("bad_catalogue", `check ${id} appears twice`);
@@ -848,10 +856,10 @@ export function contractTests(catalogue: unknown, selection: Selection): readonl
       if (checks !== undefined) throw new BuildLoopError("bad_catalogue", `module ${id} has levels, not a flat check list`);
       const l = plainObject(lite, ["checks"], "bad_catalogue", `${id}.lite`);
       const f = plainObject(full, ["checks"], "bad_catalogue", `${id}.full`);
-      byId.set(id, { kind: expected, lists: { lite: readChecks(l.checks, id, `${id}.lite.checks`, seenChecks), full: readChecks(f.checks, id, `${id}.full.checks`, seenChecks) } });
+      byId.set(id, { kind: expected, lists: { lite: readChecks(l.checks, id, "L", `${id}.lite.checks`, seenChecks), full: readChecks(f.checks, id, "F", `${id}.full.checks`, seenChecks) } });
     } else {
       if (lite !== undefined || full !== undefined) throw new BuildLoopError("bad_catalogue", `module ${id} has one check list, not levels`);
-      byId.set(id, { kind: expected, lists: { one: readChecks(checks, id, `${id}.checks`, seenChecks) } });
+      byId.set(id, { kind: expected, lists: { one: readChecks(checks, id, "", `${id}.checks`, seenChecks) } });
     }
   });
   const out: ContractTest[] = [];
