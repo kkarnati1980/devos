@@ -361,7 +361,7 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   // The injected result is read once, inside a try: an accessor, a Proxy, a throwing read or an unknown shape is
   // `bad_reply`, never a throw (a thrown job could be retried by the run engine, a second paid review).
   // The shape is exact per status, by own key (design note "Presence is an own key, never a value"): an error result has
-  // exactly `status` and `reason` (plus `usage` for `bad_verdict`), a verdict result exactly `status`, `verdict` and `usage`. An own `reason: undefined` beside a
+  // exactly `status` and `reason` (plus `usage` for `bad_verdict`, and for a late paid `timeout`), a verdict result exactly `status`, `verdict` and `usage`. An own `reason: undefined` beside a
   // verdict is an extra key, so `bad_reply`.
   let r: Map<string, unknown>;
   // M3.4-c2-a: a verdict result also has exactly `usage`; a `bad_verdict` error carries `usage` (that review was paid for).

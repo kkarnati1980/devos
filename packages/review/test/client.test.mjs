@@ -678,6 +678,9 @@ test("Codex PR415-r1 (1): when the answer timer fires first, a refusal or a paid
     const svc = await fake(after(answer));
     try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 200, deadlineAt: Date.now() + 600_000 }), want, JSON.stringify(answer)); } finally { await svc.close(); }
   }
+  // Rule (b) on the late path: a late deadline_passed to a request that carried no deadlineAt is bad_reply, so plain timeout (charged).
+  const noDeadline = await fake(after({ ok: false, error: DEADLINE_PASSED }));
+  try { assert.deepEqual(await requestReview(noDeadline.path, REQ, { timeoutMs: 200 }), { status: "error", reason: "timeout" }); } finally { await noDeadline.close(); }
   // The drain is bounded: a service silent after the write ends as plain `timeout` after timeoutMs + DRAIN_MS.
   const stall = await fake(() => {});
   try {
