@@ -545,7 +545,12 @@ test("M3.4-c2-a-v6-1: nothing is written after the wall-clock deadlineAt, even w
     assert.equal(svc.seen.length, 1);
   } finally { await svc.close(); }
   // A malformed deadlineAt is bad input, refused before anything is sent.
-  for (const bad of [Number.NaN, 1.5, "1", null, 2 ** 60]) {
+  for (const bad of [Number.NaN, 1.5, "1", null, 2 ** 60, Number.POSITIVE_INFINITY, undefined]) {
     assert.throws(() => requestReview("/tmp/none.sock", REQ, { timeoutMs: 1000, deadlineAt: bad }), (e) => e instanceof ReviewError && e.code === "bad_input", String(bad));
   }
+});
+
+test("v6-1 pre-review: an injected bad_verdict without its usage is bad_reply, never a paid error without its spend", async () => {
+  const out = await runReviewJob({ slugOf: SLUG_OF, call: async () => ({ status: "error", reason: "bad_verdict" }), record: async () => { throw new Error("no store"); } }, { projectId: PID, round: 0, request: COMMIT });
+  assert.deepEqual(out, { status: "error", reason: "bad_reply", retry: false });
 });

@@ -56,7 +56,7 @@ export interface ReviewUsage { model: string; inputTokens: number; outputTokens:
 export type ReviewCallResult =
   | { status: "verdict"; verdict: Verdict; usage: ReviewUsage }
   | { status: "error"; reason: "bad_verdict"; usage: ReviewUsage }
-  | { status: "error"; reason: ReviewErrorReason };
+  | { status: "error"; reason: Exclude<ReviewErrorReason, "bad_verdict"> };
 const USAGE_KEYS = ["model", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const;
 
 /**
@@ -137,9 +137,10 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
   // M3.4-c2-a-v6-1 (design note "A side effect is gated only by what cannot change before it happens" (b)): an optional
   // absolute wall-clock send deadline (epoch ms, the run marker's `ts + REVIEW_TIMEOUT_MS`). A monotonic clock stops while
   // the host is suspended, so the request is written only while both the timer and `Date.now() < deadlineAt` allow it.
+  // Infinity is only the default for an absent key: a present `deadlineAt` must be a safe integer (v6-1 pre-review, low).
   const rawDeadline: unknown = o.has("deadlineAt") ? o.get("deadlineAt") : Number.POSITIVE_INFINITY;
-  if (typeof rawDeadline !== "number" || Number.isNaN(rawDeadline) || (rawDeadline !== Number.POSITIVE_INFINITY && !Number.isSafeInteger(rawDeadline))) throw new ReviewError("bad_input", "deadlineAt must be an integer epoch ms");
-  const deadlineAt = rawDeadline;
+  if (o.has("deadlineAt") && !Number.isSafeInteger(rawDeadline)) throw new ReviewError("bad_input", "deadlineAt must be an integer epoch ms");
+  const deadlineAt = rawDeadline as number;
   const timeoutMs = rawTimeout;
   const maxReply = rawMax;
   return new Promise((resolve) => {
@@ -172,7 +173,7 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     // deadline (the event loop held both callbacks) never starts a paid review.
     sock.on("connect", () => {
       connected = true;
-      if (performance.now() - started >= timeoutMs || !(Date.now() < deadlineAt)) return finish({ status: "error", reason: "timeout" });
+      if (performance.now() - started >= timeoutMs || !(Date.now() < deadlineAt)) return finish({ status: "error", reason: "not_sent" });
       sent = true;
       sock.write(`${JSON.stringify(req)}\n`);
     });
@@ -246,10 +247,12 @@ export type ReviewJobCommit = Omit<ReviewRequest, "projectSlug">;
 export type ReviewJobOutcome =
   | { status: "stored"; verdict: Verdict["verdict"]; usage: ReviewUsage }
   | { status: "error"; reason: "bad_verdict"; retry: false; usage: ReviewUsage }
-  | { status: "error"; reason: ReviewErrorReason | "bad_call" | "bad_project"; retry: false }
+  | { status: "error"; reason: Exclude<ReviewErrorReason, "bad_verdict"> | "bad_call" | "bad_project"; retry: false }
   | { status: "error"; reason: "lookup_failed"; retry: true }
   | { status: "error"; reason: "store_failed"; retry: false; usage: ReviewUsage; unstored: { projectId: string; headSha: string; round: number; verdict: Verdict } };
-const REASONS: readonly string[] = ["refused", "not_sent", "timeout", "closed", "too_large", "bad_reply", "bad_verdict", "service_error"];
+// v6-1 pre-review (medium): `bad_verdict` is a paid outcome and always carries its usage (the three-key path above), so a
+// two-key `bad_verdict` with no usage is `bad_reply`, never a paid error without its spend.
+const REASONS: readonly string[] = ["refused", "not_sent", "timeout", "closed", "too_large", "bad_reply", "service_error"];
 
 /**
  * One review job (AT9): exactly one call with the fixed request, the verdict stored for that SHA and round. A call
@@ -306,7 +309,7 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   }
   if (status === "error" && r.size === 2 && r.has("reason")) {
     const reason = r.get("reason");
-    return { status: "error", reason: typeof reason === "string" && REASONS.includes(reason) ? (reason as ReviewErrorReason) : "bad_reply", retry: false };
+    return { status: "error", reason: typeof reason === "string" && REASONS.includes(reason) ? (reason as Exclude<ReviewErrorReason, "bad_verdict">) : "bad_reply", retry: false };
   }
   if (status !== "verdict" || r.size !== 3 || !r.has("verdict") || !r.has("usage")) return { status: "error", reason: "bad_reply", retry: false };
   // The spend is read once into its own frozen copy before the verdict; a verdict without valid usage is `bad_reply`.
