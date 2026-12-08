@@ -1449,22 +1449,55 @@ test("Codex PR425-r1: a project paused after the start sends no request line thr
   const svc = await fake((_l, s) => s.end(`${JSON.stringify({ ok: true, usage: U, verdict: PASS })}\n`));
   try {
     const store = seeded();
-    const paused = store.isProjectPaused.bind(store);
-    let pause = false;
-    store.isProjectPaused = async (id) => pause || paused(id);
     // The pause commits after the run started and before the client's connect.
-    const out = await runReview(deps(store, async (r, opts) => { pause = true; return requestReview(svc.path, r, opts); }), job());
+    const out = await runReview(deps(store, async (r, opts) => { store.paused.add(PID); return requestReview(svc.path, r, opts); }), job());
     assert.equal(svc.lines().length, 0);
     assert.equal(out.reason, "review-not_sent");
     assert.equal(store.costs.length, 0);
     // A pause read that fails sends nothing either.
     const s2 = seeded();
-    const orig2 = s2.isProjectPaused.bind(s2);
+    const orig2 = s2.gateRead.bind(s2);
     let broken = false;
-    s2.isProjectPaused = async (id) => { if (broken) throw new Error("db down"); return orig2(id); };
+    s2.gateRead = async (id) => { if (broken) throw new Error("db down"); return orig2(id); };
     const out2 = await runReview(deps(s2, async (r, opts) => { broken = true; return requestReview(svc.path, r, opts); }), job());
     assert.equal(svc.lines().length, 0);
     assert.equal(out2.reason, "review-not_sent");
   } finally { await svc.close(); }
 });
 
+test("Codex PR425-r2 (1): a cancel, limit stop or pause that commits during the gate's last store read sends nothing", async () => {
+  // Every store read the send gate makes is counted from the client's start to the send. A stop is then committed while
+  // the last of those reads is pending (before it reads): one snapshot read sees it; a row read followed by a separate
+  // pause read (the r2 bug) would not.
+  const READS = ["lastEvent", "lastEventSeq", "loadRun", "isProjectPaused", "gateRead"];
+  const instrument = (store, onRead) => {
+    for (const m of READS) {
+      const orig = store[m].bind(store);
+      store[m] = async (...a) => { await onRead(m); return orig(...a); };
+    }
+  };
+  // Dry run: how many reads does the gate make before it lets the send through?
+  const dry = seeded();
+  let inGate = false;
+  let reads = 0;
+  let atSend = -1;
+  instrument(dry, () => { if (inGate) reads++; });
+  const ok = await runReview(deps(dry, async (r, opts) => { inGate = true; return gated(async () => { atSend = reads; inGate = false; return { status: "verdict", usage: U, verdict: PASS }; })(r, opts); }), job());
+  assert.equal(ok.status, "succeeded");
+  assert.ok(atSend >= 1);
+  for (const stop of ["cancelled", "limit_hit", "paused"]) {
+    const store = seeded();
+    let n = 0;
+    let gate = false;
+    instrument(store, () => {
+      if (!gate || ++n !== atSend) return;
+      if (stop === "paused") store.paused.add(PID);
+      else store.runs.set("run-1", { ...store.runs.get("run-1"), status: stop });
+    });
+    let sent = 0;
+    const out = await runReview(deps(store, async (r, opts) => { gate = true; return gated(async () => { sent++; return { status: "verdict", usage: U, verdict: PASS }; })(r, opts); }), job());
+    assert.equal(sent, 0, stop);
+    assert.equal(store.costs.length, 0, stop);
+    assert.notEqual(out.status, "succeeded", stop);
+  }
+});

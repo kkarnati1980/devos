@@ -216,6 +216,17 @@ export class PrismaRunStore implements RunStore {
     });
   }
 
+  /** One SELECT joining the run to its project: the status and the pause come from the same statement snapshot. */
+  gateRead(runId: string): Promise<{ status: RunStatus; paused: boolean } | null> {
+    assertRunId(runId);
+    return this.tx(async (tx) => {
+      const rows: { status: RunStatus; paused: boolean }[] = await tx.$queryRaw`SELECT r.status::text AS status, (p.paused_at IS NOT NULL) AS paused FROM run r JOIN project p ON p.id = r.project_id WHERE r.id = ${runId}::uuid`;
+      if (rows.length > 1) throw new Error("gate-read-matched-many");
+      const g = rows[0];
+      return g ? { status: g.status, paused: g.paused === true } : null;
+    });
+  }
+
   pauseProject(projectId: string): Promise<void> {
     return this.tx(async (tx) => {
       await tx.project.updateMany({ where: { id: projectId, pausedAt: null }, data: { pausedAt: new Date() } });

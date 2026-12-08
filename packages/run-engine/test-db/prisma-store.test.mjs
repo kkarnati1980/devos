@@ -380,3 +380,23 @@ test("DB: an insert that fails after the lock writes nothing, and a later valid 
   await assert.rejects(store.recordErrorOnce(g.runId, "cancelled", "x", false, true), /run_error_not_an_attempt/);
   assert.equal(await db.runError.count({ where: { runId: g.runId } }), 0);
 });
+
+test("DB: gateRead returns the run's status and its project's pause from one statement (M3.4, Codex PR425-r2)", async () => {
+  const store = new PrismaRunStore(db);
+  const f = await runFixture(db);
+  const st = (await db.run.findUnique({ where: { id: f.runId } })).status;
+  assert.deepEqual(await store.gateRead(f.runId), { status: st, paused: false });
+  await store.pauseProject(f.projectId);
+  assert.deepEqual(await store.gateRead(f.runId), { status: st, paused: true });
+  assert.equal(await store.finishOpenRun(f.runId, "cancelled", 0), true);
+  assert.deepEqual(await store.gateRead(f.runId), { status: "cancelled", paused: true });
+  // A missing row answers null; an empty id is refused before any query.
+  assert.equal(await store.gateRead("00000000-0000-4000-8000-000000000000"), null);
+  await assert.rejects(store.gateRead(""), /run-id-required/);
+  // One statement: the gate's transaction runs the timeout setting and exactly one read.
+  const seen = [];
+  const spy = new PrismaRunStore({ $transaction: (fn, o) => db.$transaction((tx) => fn(new Proxy(tx, { get: (t, k) => { if (k === "$queryRaw" || k === "$executeRaw") return (...a) => { seen.push(a[0].join("?")); return t[k](...a); }; if (k === "run" || k === "project") seen.push(String(k)); return t[k]; } })), o) });
+  await spy.gateRead(f.runId);
+  assert.equal(seen.length, 2);
+  assert.match(seen[1], /FROM run r JOIN project p/);
+});

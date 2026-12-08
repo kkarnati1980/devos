@@ -142,6 +142,12 @@ export interface RunStore {
    */
   markRunningIfOpen(runId: string): Promise<boolean>;
   isProjectPaused(projectId: string): Promise<boolean>;
+  /**
+   * The send gate's snapshot (M3.4 design note "Every stop a send obeys is read in one snapshot, last"): the run row's
+   * status and whether its project is paused, read by one statement, so a cancel, limit stop or pause that commits during
+   * the read is either seen or wholly after it. Null when the row is missing. A missing or empty run id is refused.
+   */
+  gateRead(runId: string): Promise<{ status: RunStatus; paused: boolean } | null>;
   pauseProject(projectId: string): Promise<void>;
   raiseCard(card: CardRow): Promise<string>;
 }
@@ -320,6 +326,11 @@ export class MemoryRunStore implements RunStore {
   }
   async isProjectPaused(projectId: string) {
     return this.paused.has(projectId);
+  }
+  async gateRead(runId: string) {
+    assertRunId(runId);
+    const r = this.runs.get(runId);
+    return r ? { status: r.status, paused: this.paused.has(r.projectId) } : null;
   }
   async pauseProject(projectId: string) {
     this.paused.add(projectId);

@@ -650,3 +650,13 @@ test("r7-1 a resumed run that already used max_turns ends limit_hit without star
   assert.equal(s.pstore.reservations[0].status, "reconciled", "the orphan was still charged");
   assert.equal(assertGapless(s.store, s.runId).at(-1).type, "error");
 });
+
+test("MemoryRunStore.gateRead: the row's status and its project's pause together; null for a missing row (M3.4)", async () => {
+  const s = new MemoryRunStore();
+  s.runs.set("r1", { id: "r1", taskId: "t", projectId: "p1", role: "builder", model: "m", attempt: 1, status: "running", maxTurns: 1, maxSeconds: 60, maxCostUsd: 1, turns: 0 });
+  assert.deepEqual(await s.gateRead("r1"), { status: "running", paused: false });
+  await s.pauseProject("p1");
+  assert.deepEqual(await s.gateRead("r1"), { status: "running", paused: true });
+  assert.equal(await s.gateRead("nope"), null);
+  await assert.rejects(s.gateRead(""), /run-id-required/);
+});
