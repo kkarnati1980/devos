@@ -97,17 +97,23 @@ B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || 
 # build directory is made by one plain `mkdir`, which fails on any existing entry, so no install ever writes into a live
 # build or another install's staging. STAGE is set only once that `mkdir` succeeded: the EXIT trap never removes a
 # directory this run did not make.
-# Pre-review (nit): an existing `builds` must also be this user's own, and its mode is set to 0700 (`mkdir -p -m` sets it
-# only when it creates the directory).
+# Pre-review (nit): an existing `builds` must also be this user's own, and its mode is set to 0700 by `chmod` after the
+# checks (`mkdir -p -m` sets it only when it creates the directory; ShellCheck SC2174).
 { mkdir -p -m 0700 "$ROOT/builds" && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] && [ -O "$ROOT/builds" ] && chmod 0700 "$ROOT/builds"; } 2>/dev/null || fail setup
-mkdir -m 0700 "$ROOT/builds/$B" 2>/dev/null || fail setup
+# Codex PR437-r1 (3): from before the build directory's `mkdir` until STAGE and BUILD name it, a signal is only recorded
+# (bash runs a trap after the current command), so no signal can end the run with the directory made but not yet named.
+# Then the failing trap is armed, and a recorded signal fails at once: the EXIT trap removes the directory.
+HELD=""
+trap 'HELD=1' INT TERM HUP
+mkdir -m 0700 "$ROOT/builds/$B" 2>/dev/null || { [ -z "$HELD" ] || fail interrupted; fail setup; }
 STAGE="$ROOT/builds/$B"
 BUILD="$B"
+# Pre-review 2 (low): a signal is a failure too.
+trap 'fail interrupted' INT TERM HUP
+[ -z "$HELD" ] || fail interrupted
 # PR424-r1 (3): an empty client configuration, inside the staging directory (removed on exit).
 mkdir -m 0700 "$STAGE/docker-config" 2>/dev/null || fail setup
 export DOCKER_CONFIG="$STAGE/docker-config"
-# Pre-review 2 (low): a signal is a failure too.
-trap 'fail interrupted' INT TERM HUP
 
 # Decision D: the group, then the CLI's answer for a missing object.
 if [ -z "$P" ]; then getent group devos-sandbox >/dev/null || groupadd --system devos-sandbox >/dev/null 2>&1 || fail group; fi

@@ -81,9 +81,8 @@ test("AT16v: the launcher runs from the `current` build link, through the one-in
   }
 });
 
-test("AT16v: nothing in the unit can make node keep the link path (the catalogue is read from the build's real path)", () => {
-  // `--preserve-symlinks-main` (directly, or through NODE_OPTIONS from the unit's environment) would make the entry point's
-  // own URL the `current/...` path, which names no build (hostPaths refuses it).
+test("AT16v: the unit adds no node option or environment of its own (hostPaths resolves the real path itself, PR437-r1)", () => {
+  // A manager-wide NODE_OPTIONS is answered by hostPaths' own realpath (sandbox-host.test.mjs); the unit itself sets none.
   assert.ok(!live.some((l) => /preserve-symlinks/.test(l)));
   assert.ok(!live.some((l) => /^(Environment|EnvironmentFile|PassEnvironment|ImportCredential)=/.test(l)));
 });

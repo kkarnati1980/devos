@@ -35,8 +35,9 @@ ExecStartPre=/bin/sh -c 'n=$$(/usr/bin/find /run/devos-sandbox -mindepth 1 -maxd
 # c2-b-ii-a-1b-i-v, design note "A start is proved to run the files it installs, and boot runs only the last proved build"
 # (M3.1, PR434-r3): the launcher runs from `current`, the installer's link to the last proved build
 # (/root/.devos/sandbox/builds/<build>), so a boot, a dependency start or a restart at any moment runs a proved build, and
-# the unit needs no installer condition. node resolves its entry point through the link, so a started launcher reads the
-# catalogue of its own build (sandboxd-start.ts hostPaths), even when `current` moves on while it runs.
+# the unit needs no installer condition. The launcher resolves its entry point's real path through the link at start-up
+# (sandboxd-start.ts hostPaths, Codex PR437-r1 (1)), so it reads the catalogue of its own build, even when `current`
+# moves on while it runs.
 ExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/current/node /root/.devos/sandbox/current/app/dist/sandboxd-main.js
 Restart=always
 RestartSec=5

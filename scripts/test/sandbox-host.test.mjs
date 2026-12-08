@@ -93,9 +93,22 @@ test("AT8 (decision 1; AT16v): the launcher listens on /run/devos-sandbox/sandbo
   const { hostPaths } = await import("../../packages/sandbox/dist/sandboxd-start.js");
   const b = "i-20261209014800-0123abcd";
   const fixed = { socket: "/run/devos-sandbox/sandbox.sock", keyRoot: "/run/devos-sandbox/keys", docker: "docker" };
-  const good = hostPaths(`file:///root/.devos/sandbox/builds/${b}/app/dist/sandboxd-main.js`);
+  const real = `/root/.devos/sandbox/builds/${b}/app/dist/sandboxd-main.js`;
+  const id = (p) => p;
+  const good = hostPaths(`file://${real}`, id);
   assert.deepEqual({ ...good }, { catalogue: `/root/.devos/sandbox/builds/${b}/catalogue.json`, ...fixed });
   assert.ok(Object.isFrozen(good));
+  // Codex PR437-r1 (1): the link path (node kept it under --preserve-symlinks-main) is resolved by hostPaths' own realpath.
+  const link = "/root/.devos/sandbox/current/app/dist/sandboxd-main.js";
+  const seen = [];
+  const viaLink = hostPaths(`file://${link}`, (p) => { seen.push(p); return p === link ? real : p; });
+  assert.deepEqual(seen, [link]);
+  assert.equal(viaLink.catalogue, `/root/.devos/sandbox/builds/${b}/catalogue.json`);
+  // A real path that is not an installed build's, or one that cannot be resolved, has no catalogue.
+  assert.equal(hostPaths(`file://${link}`, () => "/tmp/elsewhere/app/dist/sandboxd-main.js").catalogue, "");
+  assert.equal(hostPaths(`file://${real}`, () => { throw Object.assign(new Error("gone"), { code: "ENOENT" }); }).catalogue, "");
+  // The default is the real realpath (here the path does not exist, so: no catalogue).
+  assert.equal(hostPaths(`file:///nonexistent-devos/root/.devos/sandbox/builds/${b}/app/dist/sandboxd-main.js`).catalogue, "");
   // An entry point that is not an installed build's own has no catalogue (an empty path, which no read finds).
   for (const bad of [
     "file:///root/.devos/sandbox/current/app/dist/sandboxd-main.js",
@@ -106,7 +119,7 @@ test("AT8 (decision 1; AT16v): the launcher listens on /run/devos-sandbox/sandbo
     `file:///tmp/root/.devos/sandbox/builds/${b}/app/dist/sandboxd-main.js`,
     `https://example.org/root/.devos/sandbox/builds/${b}/app/dist/sandboxd-main.js`,
     "not a url",
-  ]) assert.deepEqual({ ...hostPaths(bad) }, { catalogue: "", ...fixed }, bad);
+  ]) assert.deepEqual({ ...hostPaths(bad, id) }, { catalogue: "", ...fixed }, bad);
   assert.throws(() => readFileSync(""), { code: "ENOENT" });
   const main = readFileSync(new URL("../../packages/sandbox/src/sandboxd-main.ts", import.meta.url), "utf8");
   assert.match(main, /^await startSandboxd\(hostPaths\(import\.meta\.url\)\);$/m, "the service runs with the host's fixed paths only");
@@ -130,6 +143,11 @@ test("AT16v: node resolves the entry point through the `current` link to the bui
     const run = () => spawnSync(process.execPath, [path.join(tmp, "current", "app", "dist", "main.mjs")], { encoding: "utf8", env: {} });
     const real = realpathSync(tmp);
     assert.equal(run().stdout, pathToFileURL(path.join(real, "builds", "b1", "app", "dist", "main.mjs")).href);
+    // Codex PR437-r1 (1): under --preserve-symlinks-main (a manager-wide NODE_OPTIONS) node keeps the link path, which is
+    // why hostPaths resolves the real path itself.
+    const kept = spawnSync(process.execPath, [path.join(tmp, "current", "app", "dist", "main.mjs")], { encoding: "utf8", env: { NODE_OPTIONS: "--preserve-symlinks-main" } }).stdout;
+    assert.equal(kept, pathToFileURL(path.join(tmp, "current", "app", "dist", "main.mjs")).href);
+    assert.equal(realpathSync(new URL(kept)), path.join(real, "builds", "b1", "app", "dist", "main.mjs"));
     // The installer's switch: one rename of a new link over `current`.
     symlinkSync(path.join(tmp, "builds", "b2"), path.join(tmp, "current.tmp"));
     renameSync(path.join(tmp, "current.tmp"), path.join(tmp, "current"));

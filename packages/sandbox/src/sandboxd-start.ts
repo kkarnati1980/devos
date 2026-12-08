@@ -1,7 +1,7 @@
 // M3.1-c1/c2-b: the host launcher's start-up (`devos-sandboxd`), run by `sandboxd-main.ts` with the host's paths. It is a
 // function of its paths only so that c2-b-ii's real entry-point start (sandbox-host.test.mjs) runs exactly this code
 // against a temporary directory and a fake `docker`; the service never takes a path from its environment.
-import { chmodSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Launcher, restartSweep, type LauncherLog } from "./launcher.js";
 import { dockerCli, fileKeys, listenPrivate, sweepBindDirs, sweepKeyDirs, SWEEP_LISTING_OUTPUT } from "./host.js";
@@ -11,8 +11,7 @@ import { KEY_RUN_ROOT } from "./plan.js";
 export interface SandboxdPaths { catalogue: string; socket: string; keyRoot: string; docker: string }
 /**
  * c2-b-ii-a-1b-i-v, design note "A start is proved to run the files it installs, and boot runs only the last proved build"
- * (M3.1, PR434-r3): an installed entry point, `/root/.devos/sandbox/builds/<build>/app/dist/sandboxd-main.js`. node resolves
- * its main module through links, so the unit's `current/...` path arrives here as the build's own real path.
+ * (M3.1, PR434-r3): an installed entry point's real path, `/root/.devos/sandbox/builds/<build>/app/dist/sandboxd-main.js`.
  */
 export const BUILD_MAIN = /^\/root\/\.devos\/sandbox\/builds\/(i-[0-9]{14}-[0-9a-f]{8})\/app\/dist\/sandboxd-main\.js$/;
 /**
@@ -21,11 +20,14 @@ export const BUILD_MAIN = /^\/root\/\.devos\/sandbox\/builds\/(i-[0-9]{14}-[0-9a
  * directory, so each started launcher reads the catalogue its installer checked with that build's package, never another
  * build's (a `current` link that moves while it runs changes nothing). An entry point anywhere else has no catalogue: the
  * path is empty, which no read finds, so the start still runs every cleanup and then fails `catalogue`.
+ * Codex PR437-r1 (1): the real path is resolved here (`realpath`), never taken from node's own resolution of the main
+ * module, which a manager-wide `NODE_OPTIONS=--preserve-symlinks-main` (systemd `DefaultEnvironment=`) would leave at the
+ * unit's `current/...` path. `realpath` is a parameter only for the test.
  */
-export function hostPaths(mainUrl: string): Readonly<SandboxdPaths> {
+export function hostPaths(mainUrl: string, realpath: (p: string) => string = realpathSync): Readonly<SandboxdPaths> {
   let build: string | undefined;
   try {
-    build = BUILD_MAIN.exec(fileURLToPath(mainUrl))?.[1];
+    build = BUILD_MAIN.exec(realpath(fileURLToPath(mainUrl)))?.[1];
   } catch {
     build = undefined;
   }

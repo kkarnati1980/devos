@@ -15,6 +15,7 @@ const SCRIPT = path.join(REPO, "scripts/server/install-sandboxd.sh");
 const PKG = path.join(REPO, "packages/sandbox");
 const AGENT = "ghcr.io/devos/sandbox-agent@sha256:" + "a".repeat(64);
 const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
+const REAL_MKDIR = spawnSync("sh", ["-c", "command -v mkdir"], { encoding: "utf8" }).stdout.trim();
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
 const SPAWN_LIMIT_MS = 45_000;
 
@@ -87,7 +88,10 @@ exit 0
   writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\nprintf '%s' "$ACL_OUT"\n`);
   // A fake systemctl that only logs: the staging half never calls it (every case checks the log has none).
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\nexit 1\n`);
-  for (const f of ["docker", "getfacl", "systemctl"]) chmodSync(path.join(bin, f), 0o755);
+  // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
+  // (3): the window before STAGE names it). Every other call is the real mkdir.
+  writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\n${REAL_MKDIR} "$@" || exit $?\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\nexit 0\n`);
+  for (const f of ["docker", "getfacl", "systemctl", "mkdir"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
@@ -416,4 +420,12 @@ test("AT16v: another build directory and the `current` link are never touched, b
     assert.equal(readlinkSync(path.join(s.root, "current")), path.join(s.root, "builds", OLD), label);
     assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
   }
+});
+
+test("AT16v (Codex PR437-r1 (3)): a signal right after the build directory is made fails `interrupted` and leaves no build directory", { timeout: 60_000 }, () => {
+  const s = setup({ KILL_AT_MKDIR: "1" });
+  assert.equal(s.r.status, 1, s.r.stderr);
+  assert.equal(s.r.stderr, "sandboxd-install-failed interrupted\n");
+  assert.ok(!s.calls.some((c) => c.startsWith("docker build")));
+  nothingInstalled(s, "mkdir-window");
 });
