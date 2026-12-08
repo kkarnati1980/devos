@@ -3,6 +3,8 @@
 // v1.3.0 (DEVOS-145, GI-3b): the main ruleset's required checks are mirrored in rulesetRequiredChecks; a pinned check
 // counts only from its app, the aggregator is proven by a successful check run inside its own workflow run's check suite,
 // a ruleset-required aggregator is never set aside, and a check run is set aside only through its own workflow run.
+// A check run's workflow run is the index entry for its suite, else GitHub's own record of that run (runOfSuite); an
+// unresolved pinned aggregator suite refuses, and the latest aggregator run decides (Codex PR412-r2).
 // v1.1.0 (DEVOS-149, GI-1b; contract docs/modules/GI-1b.md): floor guard required; a failing floor guard is
 // accepted only with valid Codex Keeps for that SHA; a PR touching a guard path needs a PASS naming the change.
 // v1.2.0 (DEVOS-239, GI-1e): a KK-only hit is accepted with exactly one KK "keep" record for that occurrence and SHA.
