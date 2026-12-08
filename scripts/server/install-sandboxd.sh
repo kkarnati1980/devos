@@ -63,6 +63,8 @@ sc() { timeout --kill-after=10 120 "$SYSTEMCTL" "$@" >/dev/null 2>&1; }
 # Pre-review of c2-b-ii-a-1 (lows 2, 5): an unproven rollback leaves a mark the next install refuses to run past
 # (`previous-unproven`), so it never takes the unproven files for the previous install; the operator clears the host and
 # the mark. The tags are kept only when a launcher may have run from them (`INSTALLED`, set just before the start).
+# Codex PR426-r2 (2): the mark is written before the stop (see `ROLLBACK=1`) and removed only by a good install or a fully
+# proved rollback, so a mark that cannot be written here never leaves an unproven host unmarked; this write only repeats it.
 unproven() { { : > "$ROOT/rollback-unproven"; } 2>/dev/null; echo "sandboxd-install-rollback-unproven" >&2; }
 rollback() {
   ROLLBACK=0
@@ -99,10 +101,17 @@ rollback() {
   # Proved stopped and every restore done: no launcher runs from this install's tags, so the EXIT trap removes them (on a
   # first install the new files stay on disk with the unit disabled; c2-b-ii-a-2 removes them).
   INSTALLED=0
-  if [ -e "$ROOT/node" ] && [ "$HAD_PREVIOUS" = 1 ]; then sc start devos-sandboxd || true; else sc disable devos-sandboxd || true; fi
+  # Pre-review of the PR426-r2 fix (medium): the old launcher is never restarted into a RuntimeDirectory the check refused
+  # (`RUNDIR_BAD`, set only by a refusal): the files are restored and the service stays stopped until the operator clears
+  # the directory. A rollback that never reached the check restarts as before.
+  if [ -e "$ROOT/node" ] && [ "$HAD_PREVIOUS" = 1 ] && [ "$RUNDIR_BAD" = 0 ]; then sc start devos-sandboxd || true
+  elif [ "$RUNDIR_BAD" = 0 ] || [ "$HAD_PREVIOUS" != 1 ]; then sc disable devos-sandboxd || true; fi
+  # Fully proved: the mark written before the stop goes (if it cannot be removed, the next install refuses: fail closed).
+  rm -f "$ROOT/rollback-unproven" 2>/dev/null || true
 }
 HAD_PREVIOUS=0
 RECORD_SAVED=0
+RUNDIR_BAD=0
 
 [ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
 # Pre-review of the PR424-r2 fix (low 2): every step has a failure handler, so every failure prints its fixed line.
@@ -206,6 +215,10 @@ PREV_BUILD=""
 if [ -f "$ROOT/installed-build" ]; then PREV_BUILD="$(head -c 64 "$ROOT/installed-build" | tr -cd 'a-z0-9-')" || fail record; HAD_PREVIOUS=1; fi
 # Pre-review 4 (low 4): only a record in this script's own form names tags to remove.
 [[ "$PREV_BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || PREV_BUILD=""
+# Codex PR426-r2 (2), design note "Nothing is acted on until it is proved": the recovery mark is written and read back
+# before the stop, so every later failure (a restore that fails, a crash, a mark write that would fail by then) leaves the
+# host marked, and the next install refuses (`previous-unproven`) instead of deleting the backups it would need.
+{ : > "$ROOT/rollback-unproven"; } 2>/dev/null && [ -f "$ROOT/rollback-unproven" ] || fail mark
 ROLLBACK=1
 # Pre-review 2 (low) and Codex PR424-r1 (4): a stop that failed (a hung stop job cut by its timeout) may leave the old
 # launcher serving, and its socket would pass the check below. So a failed stop fails the install, and the state must then
@@ -217,7 +230,18 @@ load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-
 [ "$load" = not-found ] || sc stop devos-sandboxd || fail stop
 state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null || true)"
 case "$state" in inactive|failed) ;; *) fail stop ;; esac
-# A socket the stopped launcher left is never taken for the new one's (systemd removes the directory on stop).
+# Codex PR426-r2 (1), decision B: systemd removes its RuntimeDirectory on stop (`RuntimeDirectoryPreserve=no`) but reuses
+# one that is still there, ACL entries included. So after the proved stop that directory is either absent, or a real
+# directory with no extended ACL entry (access or default; `getfacl -s` prints nothing for a base-only ACL); else refused.
+RUNDIR="$P/run/devos-sandbox"
+if [ -e "$RUNDIR" ] || [ -L "$RUNDIR" ]; then
+  RUNDIR_BAD=1
+  [ -d "$RUNDIR" ] && [ ! -L "$RUNDIR" ] || fail run-dir
+  ext="$(timeout 30 "$GETFACL" -s -c -p "$RUNDIR" 2>/dev/null)" || fail run-dir-acl-unreadable
+  [ -z "$(printf '%s' "$ext" | tr -d '[:space:]')" ] || fail run-dir-acl
+  RUNDIR_BAD=0
+fi
+# A socket the stopped launcher left is never taken for the new one's (removed only once its directory is proved).
 rm -f "$SOCKET" || fail stop
 { install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" && mv -f "$UNIT.tmp" "$UNIT"; } || fail unit
 # Pre-review 1 (low): one guarded swap step; every move in it is undone by the rollback.
@@ -262,6 +286,8 @@ fi
 RECORD_SAVED=1
 { printf '%s\n' "$BUILD" > "$ROOT/installed-build.tmp" && mv -f "$ROOT/installed-build.tmp" "$ROOT/installed-build"; } 2>/dev/null || fail record
 ROLLBACK=0
+# A good install removes the recovery mark (if it cannot, the next install refuses: fail closed).
+rm -f "$ROOT/rollback-unproven" 2>/dev/null || true
 rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old" "$ROOT/installed-build.old" || true
 if [ -n "$PREV_BUILD" ] && [ "$PREV_BUILD" != "$BUILD" ]; then
   d 60 rmi "ghcr.io/devos/sandbox-agent:$PREV_BUILD" "ghcr.io/devos/sandbox-egress:$PREV_BUILD" >/dev/null 2>&1 || true

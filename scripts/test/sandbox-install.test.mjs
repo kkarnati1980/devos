@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, statSync, mkdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, statSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -65,6 +65,7 @@ exit 0
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
 echo "systemctl $*" >> "${log}"
 [ "$1" = "$SYSTEMCTL_FAIL" ] && exit 1
+if [ "$1" = stop ] && [ -n "$MARK_AT_STOP" ] && [ -e "${path.join(prefix, "root/.devos/sandbox/rollback-unproven")}" ]; then echo "mark-present-at-stop" >> "${log}"; fi
 if [ "$1" = is-active ]; then
   if [ -e "${dir}/active" ]; then st=active; else [ "$IS_ACTIVE" = none ] && exit 1; st="\${IS_ACTIVE:-inactive}"; fi
   printf '%s\n' "$st"; [ "$st" = active ] && exit 0; exit 3
@@ -102,7 +103,8 @@ exec /bin/mv "$@"
 `);
   chmodSync(path.join(bin, "mv"), 0o755);
   // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default).
-  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\nprintf '%s' "$ACL_OUT"\n`);
+  // With -s (the RuntimeDirectory's extended entries, Codex PR426-r2 (1)) it prints RUNDIR_ACL_OUT instead.
+  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
   for (const f of ["docker", "systemctl", "getfacl"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   const r = spawnSync("bash", [SCRIPT], {
@@ -578,4 +580,59 @@ test("c2-b-ii-a-1 (Codex PR426-r1 (1)): a rollback whose restore fails releases 
     assert.ok(!calls.some((c) => /^docker rmi .*:i-/.test(c)), fail);
     assert.ok(!calls.includes("systemctl start devos-sandboxd"), fail);
   }
+});
+
+test("c2-b-ii-a-1 (Codex PR426-r2 (1)): a RuntimeDirectory left with extended ACL entries is refused after the stop, and rolled back", { timeout: 120_000 }, () => {
+  const seed = (prefix) => {
+    const root = path.join(prefix, "root/.devos/sandbox");
+    mkdirSync(path.join(root, "app/dist"), { recursive: true });
+    writeFileSync(path.join(root, "node"), "old-node");
+    writeFileSync(path.join(root, "app/dist/sandboxd-main.js"), "old-app");
+    writeFileSync(path.join(root, "catalogue.json"), "old-catalogue");
+    writeFileSync(path.join(root, "installed-build"), "i-20261201000000-0000abcd\n");
+    mkdirSync(path.join(prefix, "etc/systemd/system"), { recursive: true });
+    writeFileSync(path.join(prefix, "etc/systemd/system/devos-sandboxd.service"), "old-unit");
+    // systemd would reuse this directory: it survived the stop.
+    mkdirSync(path.join(prefix, "run/devos-sandbox"), { recursive: true });
+  };
+  const bad = setup({ RUNDIR_ACL_OUT: "user::rwx\nuser:mallory:--x\ngroup::r-x\nmask::r-x\nother::---\ndefault:user:mallory:rw-\n" }, seed);
+  assert.equal(bad.r.status, 1);
+  assert.equal(bad.r.stderr, "sandboxd-install-failed run-dir-acl\n");
+  assert.ok(bad.calls.some((c) => /^getfacl -s -c -p .*\/run\/devos-sandbox$/.test(c)));
+  assert.ok(!bad.calls.some((c) => c.startsWith("systemctl enable")));
+  // Pre-review of the fix (medium): the old launcher is never restarted into the refused directory.
+  assert.ok(!bad.calls.includes("systemctl start devos-sandboxd"));
+  // The proved rollback restores the previous install and removes the mark written before the stop.
+  assert.equal(readFileSync(path.join(bad.root, "catalogue.json"), "utf8"), "old-catalogue");
+  assert.ok(!existsSync(path.join(bad.root, "rollback-unproven")));
+  // A symlink in its place is refused (and nothing is removed through it).
+  const link = setup({}, (prefix) => { seed(prefix); rmSync(path.join(prefix, "run/devos-sandbox"), { recursive: true }); mkdirSync(path.join(prefix, "elsewhere")); writeFileSync(path.join(prefix, "elsewhere/sandbox.sock"), "x"); symlinkSync(path.join(prefix, "elsewhere"), path.join(prefix, "run/devos-sandbox")); });
+  assert.equal(link.r.stderr, "sandboxd-install-failed run-dir\n");
+  assert.ok(existsSync(path.join(link.root, "../../../elsewhere/sandbox.sock")));
+  assert.ok(!link.calls.includes("systemctl start devos-sandboxd"));
+  // A surviving directory with base entries only is accepted.
+  const ok = setup({}, seed);
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+});
+
+test("c2-b-ii-a-1 (Codex PR426-r2 (2)): the recovery mark is written before the stop, so a failed restore leaves the host marked whatever a late mark write does", { timeout: 120_000 }, () => {
+  const seed = (prefix) => {
+    const root = path.join(prefix, "root/.devos/sandbox");
+    mkdirSync(path.join(root, "app/dist"), { recursive: true });
+    writeFileSync(path.join(root, "node"), "old-node");
+    writeFileSync(path.join(root, "app/dist/sandboxd-main.js"), "old-app");
+    writeFileSync(path.join(root, "catalogue.json"), "old-catalogue");
+    writeFileSync(path.join(root, "installed-build"), "i-20261201000000-0000abcd\n");
+    mkdirSync(path.join(prefix, "etc/systemd/system"), { recursive: true });
+    writeFileSync(path.join(prefix, "etc/systemd/system/devos-sandboxd.service"), "old-unit");
+  };
+  // The mark exists when the stop runs.
+  const seen = setup({ NO_SOCKET: "1", FAIL_RESTORE: "catalogue.json.old", MARK_AT_STOP: "1" }, seed);
+  assert.equal(seen.r.status, 1);
+  assert.ok(existsSync(path.join(seen.root, "rollback-unproven")));
+  assert.ok(seen.calls.includes("mark-present-at-stop"), "the mark was on disk before the stop");
+  // A good install leaves no mark.
+  const good = setup({}, seed);
+  assert.equal(good.r.status, 0, good.r.stderr);
+  assert.ok(!existsSync(path.join(good.root, "rollback-unproven")));
 });
