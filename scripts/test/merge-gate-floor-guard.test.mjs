@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { githubClient, localGuardReport, namesChange, notKeepable, passVerdictText, release } from "../release/merge.mjs";
+import { DEFAULT_CONFIG, githubClient, localGuardReport, namesChange, notKeepable, passVerdictText, release } from "../release/merge.mjs";
 import { applyDispositions, run as guardRun } from "../floor-guard/floor-guard.mjs";
 import { floorGuardDisposition } from "../ci/ci-gate.mjs";
 import { parseKkAnswers } from "../release/kk-answers.mjs";
@@ -31,7 +31,7 @@ function fake(over = {}) {
     checkRuns: [
       { name: "build", status: "completed", conclusion: "success" },
       { name: "floor-guard", status: "completed", conclusion: "success" },
-      { name: "ci-gate", status: "completed", conclusion: "success" },
+      { name: "ci-gate", app: { id: 15368 }, status: "completed", conclusion: "success" },
     ],
     workflowRuns: [
       { id: 1, workflow_id: 1, name: "ci", path: ".github/workflows/ci.yml", run_number: 1, status: "completed", conclusion: "success" },
@@ -77,7 +77,7 @@ const redGuard = (over = {}) => fake({
   checkRuns: [
     { name: "build", status: "completed", conclusion: "success" },
     { name: "floor-guard", status: "completed", conclusion: "failure" },
-    { name: "ci-gate", status: "completed", conclusion: "failure" },
+    { name: "ci-gate", app: { id: 15368 }, status: "completed", conclusion: "failure" },
   ],
   workflowRuns: [
     { id: 1, workflow_id: 1, name: "ci", path: ".github/workflows/ci.yml", run_number: 1, status: "completed", conclusion: "success" },
@@ -86,6 +86,9 @@ const redGuard = (over = {}) => fake({
   ],
   ...over,
 });
+// GI-3b (Codex PR409-r1): the GI-1b disposition tests (B2, B12–B14) judge the floor guard under a config whose ruleset
+// does not require the aggregator, so its failure is still set aside as GI-1b specifies; B2b covers the default config.
+const UNBOUND = { ...DEFAULT_CONFIG, requiredCheckRuns: ["floor-guard"], rulesetRequiredChecks: [{ context: "codex-review", integrationId: null }] };
 const keeps = (hits) => hits.map((h) => ` FLOOR-GUARD KEEP ${h.id} ${h.file}:${h.line} the fixture is intentional`).join("");
 
 test("B1 the floor guard is a required check: missing or failed without Keeps refuses, no merge", async () => {
@@ -102,9 +105,35 @@ test("B1 the floor guard is a required check: missing or failed without Keeps re
 
 test("B2 valid Keeps for every hit, from the watcher's PASS comment for this SHA, set aside the floor guard and the aggregator", async () => {
   const f = redGuard({ comments: [passComment(keeps(HITS))] });
-  const r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+  const r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
   assert.equal(r.code, 0, r.reasons.join("; "));
   assert.equal(r.disposed, true);
+  assert.equal(merges(f), 1);
+});
+
+test("B2b GI-3b (Codex PR409-r1): once the ruleset requires ci-gate, Keeps set aside the floor guard but never a red ci-gate", async () => {
+  let f = redGuard({ comments: [passComment(keeps(HITS))] });
+  let r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+  assert.equal(r.code, 1, "a red ci-gate refuses under the default config, Keeps or not");
+  assert.equal(r.disposed, true);
+  assert.ok(r.reasons.some((x) => x.includes('"ci-gate"')), r.reasons.join("; "));
+  assert.equal(merges(f), 0);
+  // After the Keeps, ci-gate re-run green (GI-1d reads them): the floor guard's own failure is set aside; one merge.
+  f = redGuard({
+    comments: [passComment(keeps(HITS))],
+    checkRuns: [
+      { name: "build", status: "completed", conclusion: "success" },
+      { name: "floor-guard", status: "completed", conclusion: "failure" },
+      { name: "ci-gate", app: { id: 15368 }, status: "completed", conclusion: "success" },
+    ],
+    workflowRuns: [
+      { id: 1, workflow_id: 1, name: "ci", path: ".github/workflows/ci.yml", run_number: 1, status: "completed", conclusion: "success" },
+      { id: 2, workflow_id: 2, name: "floor-guard", path: ".github/workflows/floor-guard.yml", run_number: 1, status: "completed", conclusion: "failure" },
+      { id: 3, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", run_number: 1, status: "completed", conclusion: "success" },
+    ],
+  });
+  r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+  assert.equal(r.code, 0, r.reasons.join("; "));
   assert.equal(merges(f), 1);
 });
 
@@ -284,19 +313,19 @@ test("B12 (DEVOS-181) a ci-step hit with a plain stored body is cleared by a Kee
   // The guard's own text for a removed step (GI-4c): "job <id>: step <name> removed; ran: <body>".
   const plain = { id: "fg-7777777777", rule: "ci-step-removed", file: ".github/workflows/ci.yml", line: 12, text: "job ci: step Build removed; ran: run: pnpm build" };
   const kept = redGuard({ comments: [passComment(keeps([plain]))] });
-  const r1 = await release(kept.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: [plain] }) });
+  const r1 = await release(kept.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: [plain] }) });
   assert.equal(r1.code, 0, r1.reasons.join("; "));
   assert.equal(r1.disposed, true);
   assert.equal(merges(kept), 1);
 
   const none = redGuard({ comments: [passComment()] });
-  const r2 = await release(none.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: [plain] }) });
+  const r2 = await release(none.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: [plain] }) });
   assert.equal(r2.code, 1);
   assert.equal(merges(none), 0);
 
   const script = { ...plain, id: "fg-8888888888", text: "job ci: step Checks removed; ran: run: bash scripts/check.sh" };
   const unknown = redGuard({ comments: [passComment(keeps([script]))] });
-  const r3 = await release(unknown.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: [script] }) });
+  const r3 = await release(unknown.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: [script] }) });
   assert.equal(r3.code, 1);
   assert.ok(r3.reasons.some((x) => x.includes(script.id) && x.includes("escalate to KK")), r3.reasons.join("; "));
   assert.equal(merges(unknown), 0);
@@ -309,14 +338,14 @@ const kkRec = (over = {}) => ({ hit: KKH.id, file: KKH.file, line: KKH.line, sha
 test("B13 (DEVOS-239) a KK-only hit merges with exactly one KK keep for that occurrence and SHA; any other answer refuses", async () => {
   assert.equal(notKeepable(KKH), true);
   const ok = redGuard({ comments: [passComment()] });
-  const r = await release(ok.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: [KKH] }), kkAnswers: [kkRec()] });
+  const r = await release(ok.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: [KKH] }), kkAnswers: [kkRec()] });
   assert.equal(r.code, 0, r.reasons.join("; "));
   assert.equal(r.disposed, true);
   assert.equal(merges(ok), 1);
   // The same answer as KK writes it (line 0, as every ci-step hit), through the parser.
   const parsed = parseKkAnswers([{ body: `Keep it.\nFLOOR-GUARD KK KEEP ${KKH.id} ${KKH.file}:${KKH.line} ${HEAD}`, link: "https://linear.app/kishoremb/issue/DEVOS-200#comment-2" }]).records;
   const viaText = redGuard({ comments: [passComment()] });
-  const rp = await release(viaText.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: [KKH] }), kkAnswers: parsed });
+  const rp = await release(viaText.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: [KKH] }), kkAnswers: parsed });
   assert.equal(rp.code, 0, rp.reasons.join("; "));
   assert.equal(merges(viaText), 1);
   const refused = [
@@ -334,14 +363,14 @@ test("B13 (DEVOS-239) a KK-only hit merges with exactly one KK keep for that occ
   ];
   for (const [answers, re] of refused) {
     const f = redGuard({ comments: [passComment()] });
-    const v = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: [KKH] }), kkAnswers: answers });
+    const v = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: [KKH] }), kkAnswers: answers });
     assert.equal(v.code, 1, JSON.stringify(answers));
     assert.ok(v.reasons.some((x) => x.includes(KKH.id) && re.test(x) && x.includes("escalate to KK")), `${re}: ${v.reasons.join("; ")}`);
     assert.equal(merges(f), 0);
   }
   // A Codex Keep for a KK-only hit is still void, with or without a KK record for another SHA.
   const codex = redGuard({ comments: [passComment(keeps([KKH]))] });
-  const c = await release(codex.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: [KKH] }), kkAnswers: [kkRec({ sha: OTHER })] });
+  const c = await release(codex.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: [KKH] }), kkAnswers: [kkRec({ sha: OTHER })] });
   assert.equal(c.code, 1);
   assert.equal(merges(codex), 0);
 });
@@ -349,24 +378,24 @@ test("B13 (DEVOS-239) a KK-only hit merges with exactly one KK keep for that occ
 test("B14 (DEVOS-239) KK answers never stand in for other gate conditions: a mixed report needs a Codex Keep for each ordinary hit, a KK restore overrides one, and no PASS still refuses", async () => {
   const [ordinary] = HITS;
   const both = redGuard({ comments: [passComment(keeps([ordinary]))] });
-  const r1 = await release(both.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: [ordinary, KKH] }), kkAnswers: [kkRec()] });
+  const r1 = await release(both.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: [ordinary, KKH] }), kkAnswers: [kkRec()] });
   assert.equal(r1.code, 0, r1.reasons.join("; "));
   assert.equal(merges(both), 1);
   const noCodex = redGuard({ comments: [passComment()] });
-  const r2 = await release(noCodex.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: [ordinary, KKH] }), kkAnswers: [kkRec()] });
+  const r2 = await release(noCodex.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: [ordinary, KKH] }), kkAnswers: [kkRec()] });
   assert.equal(r2.code, 1);
   assert.ok(r2.reasons.some((x) => x.includes(ordinary.id) && x.includes("has no \"FLOOR-GUARD KEEP")), r2.reasons.join("; "));
   // A KK keep does not clear an ordinary hit (only Codex does, as in the gate evaluator); a KK restore voids a Codex Keep.
   const kkOnly = redGuard({ comments: [passComment()] });
-  const r3 = await release(kkOnly.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: [ordinary] }), kkAnswers: [kkRec({ hit: ordinary.id, file: ordinary.file, line: ordinary.line })] });
+  const r3 = await release(kkOnly.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: [ordinary] }), kkAnswers: [kkRec({ hit: ordinary.id, file: ordinary.file, line: ordinary.line })] });
   assert.equal(r3.code, 1);
   const restore = redGuard({ comments: [passComment(keeps([ordinary]))] });
-  const r4 = await release(restore.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: [ordinary] }), kkAnswers: [kkRec({ hit: ordinary.id, file: ordinary.file, line: ordinary.line, decision: "restore" })] });
+  const r4 = await release(restore.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: [ordinary] }), kkAnswers: [kkRec({ hit: ordinary.id, file: ordinary.file, line: ordinary.line, decision: "restore" })] });
   assert.equal(r4.code, 1);
   assert.ok(r4.reasons.some((x) => x.includes(ordinary.id) && x.includes("overrides a Codex Keep")), r4.reasons.join("; "));
   // No Codex PASS comment at all: a KK keep alone never merges (the PASS is still required, D1).
   const noPass = redGuard({ comments: [] });
-  const r5 = await release(noPass.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: [KKH] }), kkAnswers: [kkRec()] });
+  const r5 = await release(noPass.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: [KKH] }), kkAnswers: [kkRec()] });
   assert.equal(r5.code, 1);
   assert.equal(merges(noPass), 0);
 });

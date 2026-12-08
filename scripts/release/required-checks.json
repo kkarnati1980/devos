@@ -3,7 +3,10 @@
   "codexContext": "codex-review",
   "codexCreator": "kkarnati1980",
   "requiredCheckRuns": ["floor-guard", "ci-gate"],
-  "rulesetRequiredChecks": ["codex-review", "ci-gate"],
+  "rulesetRequiredChecks": [
+    { "context": "codex-review", "integrationId": null },
+    { "context": "ci-gate", "integrationId": 15368 }
+  ],
   "floorGuard": {
     "check": "floor-guard",
     "workflowPath": ".github/workflows/floor-guard.yml",

@@ -3,7 +3,7 @@
 - **Linear:** DEVOS-143 (High) · Lane C · parent DEVOS-140
 - **Spec:** KK, `claude/devos-gate-integrity-spec-v1.0.0.md` §6 (claude.ai Project), with the 12 Nov correction in DEVOS-143 (the cloud runners have no PreToolUse hook).
 - **Depends on:** the review watcher's `codex-review` commit status (docs/modules/review-watch.md, step 6). Coordinates with DEVOS-139 (CI aggregator) and DEVOS-141 (floor guard).
-- **Owned files:** `scripts/release/merge.mjs`, `scripts/release/required-checks.json`, `scripts/test/merge-gate.test.mjs`, this contract, `docs/decisions/0015-release-merge-path.md`.
+- **Owned files:** `scripts/release/merge.mjs`, `scripts/release/required-checks.json`, `scripts/test/merge-gate.test.mjs`, this contract, `docs/decisions/0015-release-merge-path.md`. GI-3b also touches `scripts/test/merge-gate-floor-guard.test.mjs` (GI-1b's tests of `merge.mjs`; B2b and the `UNBOUND` config, see "Codex PR409-r1" below).
 - **Decision record:** `docs/decisions/0015-release-merge-path.md`.
 
 ## Goal
@@ -38,7 +38,8 @@ Every merge into `main` goes through one function that refuses unless the stored
 | AT7 | A closed, draft, wrong-base or fork-headed PR, or another status that is failure, error or pending, refuses |
 | AT8 | `--dry-run` never merges; a failure among check runs on page 2 is seen |
 | AT9 | Bad arguments (including a `--repo` segment of dots), a network failure or persistent 5xx exit 2 with no merge; two 5xx on GET are retried; every call carries a timeout; the token never appears in output |
-| AT10 | (GI-3b) `rulesetRequiredChecks` in `required-checks.json` lists `codex-review`, has no duplicates, and every name in it is enforced by the script (it is `codexContext` or is in `requiredCheckRuns`) |
+| AT10 | (GI-3b) `rulesetRequiredChecks` in `required-checks.json` is exactly the ruleset's list (`codex-review` from any source, `ci-gate` pinned to app 15368), has no duplicates, and every name in it is enforced by the script (it is `codexContext` or is in `requiredCheckRuns`) |
+| AT11 | (GI-3b) a ruleset-pinned check counts only from its app: a `ci-gate` success from another app or with no app refuses; the GitHub Actions one passes |
 
 ## Pass rule
 `node --test scripts/test/merge-gate.test.mjs` exits 0 with 12 tests passing, and the diff touches only the owned files above.
@@ -59,3 +60,7 @@ Every merge into `main` goes through one function that refuses unless the stored
 - **AT10** keeps the two in step: a check the ruleset requires but the script does not enforce fails the test. When KK adds the next check (`floor-guard`), the PR that records it adds it to `rulesetRequiredChecks` and, if not already there, to `requiredCheckRuns`.
 - **Design note — "GI-3b records; it does not complete GC4"** (7 Dec 2026, after the review-round limit on #299). #299 ran 3 Codex rounds, each with the same high finding: the ruleset accepts a `codex-review` success from any source, so a merge through GitHub rather than `merge.mjs` can use a forged or wrong-PR PASS. That gap is real and is not closed here. What kept the finding coming back was that #299 also edited the GC4 wording and moved GC4b, so each round judged it as the PR that completes GC4. This replacement removes that class: it makes no claim that GC4 is met, leaves the GC4 line's wording and every existing acceptance criterion unchanged, and only strengthens test bodies (AT6 refuses a head without `ci-gate`; AT8 adds a green `ci-gate` to its fixture) and adds AT10. Its whole deliverable is the mirror (the field, AT10, the `ci-gate` entry in `requiredCheckRuns`) and the recorded ruleset in ADR-0015. GC4 stays open under DEVOS-143. Its remaining half, acceptance test GC4b (a direct merge whose `codex-review` success was not posted by the watcher, or names another PR, is refused by GitHub), is owned by GI-3c (DEVOS-276), which is paused for budget (KK, 5 Dec 2026). Until it lands, the Release script (AT2) remains the only control on the watcher's identity, as ADR-0015 item 6 states.
 - Pass rule for this section: `node --test scripts/test/merge-gate.test.mjs` exits 0 with AT10 passing.
+- **Codex PR409-r1 (2 mediums, 1 low, all accepted; runner decision, ADR-0013):**
+  - *The ruleset is the authority on its own checks.* `rulesetRequiredChecks` entries are now `{ context, integrationId }`, exactly as the ruleset stores them. In step 2, a required check that the ruleset pins to an app counts only when that app posted it (`app.id`), so a `ci-gate` success from another app no longer passes the Release preflight while GitHub would refuse the merge (AT11).
+  - *No set-aside of a ruleset-required aggregator.* GI-1b let valid Keeps set aside a failed `ci-gate` as well as the floor guard. GitHub now refuses a red `ci-gate` whatever the Keeps say, so `merge.mjs` sets aside the aggregator's failure only while the ruleset does not require it; under the default config a red `ci-gate` refuses, and the aggregator must be re-run green after the Keeps (it reads them since GI-1d). The floor guard's own failure is still set aside. GI-1b's B2 and B12–B14 keep their exact assertions under an `UNBOUND` config (the ruleset without `ci-gate`), and B2b covers the default config both ways.
+  - AT10 now compares the whole list, so dropping `ci-gate` from it fails the test.

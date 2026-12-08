@@ -306,6 +306,15 @@ export async function judgeFloorGuard(gh, { repo, pr, sha, passLabel, changedFil
   return { reasons, disposed, mainSha };
 }
 
+// GI-3b: `rulesetRequiredChecks` mirrors the `main` ruleset's required checks as { context, integrationId }
+// (integrationId null = any source). These read it.
+export function rulesetNames(config) {
+  return (config.rulesetRequiredChecks ?? []).map((c) => c.context);
+}
+export function rulesetPins(config) {
+  return new Map((config.rulesetRequiredChecks ?? []).filter((c) => Number.isInteger(c.integrationId)).map((c) => [c.context, c.integrationId]));
+}
+
 // Reads every stored result for the PR's current head and returns { ok, sha, reasons[] }. Never merges.
 export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardReport = localGuardReport, kkAnswers = [] }) {
   const reasons = [];
@@ -332,9 +341,13 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
     if (w.status !== "completed") red.push({ workflow: w.name, path: w.path, msg: `workflow "${w.name}" (run ${w.id}) is ${w.status}` });
     else if (!OK_CONCLUSIONS.has(w.conclusion)) red.push({ workflow: w.name, path: w.path, failed: w.conclusion === "failure", msg: `workflow "${w.name}" (run ${w.id}) concluded ${w.conclusion}` });
   }
+  // GI-3b (Codex PR409-r1): a check the `main` ruleset pins to an app counts only when that app posted it, as GitHub
+  // judges it; a same-named run from any other app is ignored here.
+  const pins = rulesetPins(config);
   for (const name of config.requiredCheckRuns) {
-    const r = runs.find((x) => x.name === name);
-    if (!r) reasons.push(`required check "${name}" has not reported on the head SHA`);
+    const pin = pins.get(name);
+    const r = runs.find((x) => x.name === name && (pin === undefined || x.app?.id === pin));
+    if (!r) reasons.push(pin === undefined ? `required check "${name}" has not reported on the head SHA` : `required check "${name}" has not reported on the head SHA from app ${pin}, as the main ruleset requires`);
     else if (r.conclusion !== "success") red.push({ check: name, required: true, failed: r.conclusion === "failure", msg: `required check "${name}" is ${r.conclusion ?? r.status}, not success` });
   }
 
@@ -355,7 +368,10 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   // Workflow runs are matched by their file, not their name, so a PR-added workflow named "floor-guard" is never
   // set aside (pre-review finding 4).
   const isWf = (x, file) => x.workflow !== undefined && x.path === file;
-  const setAside = (x) => disposed && (x.check === fg.check || isWf(x, fg.workflowPath) || (x.failed && (x.check === fg.aggregatorCheck || isWf(x, fg.aggregatorWorkflowPath))));
+  // GI-3b (Codex PR409-r1): once the `main` ruleset requires the aggregator, GitHub refuses a red aggregator whatever
+  // the Keeps say, so its failure is no longer set aside: the aggregator must be re-run green after the Keeps.
+  const aggregatorBound = rulesetNames(config).includes(fg?.aggregatorCheck);
+  const setAside = (x) => disposed && (x.check === fg.check || isWf(x, fg.workflowPath) || (!aggregatorBound && x.failed && (x.check === fg.aggregatorCheck || isWf(x, fg.aggregatorWorkflowPath))));
   for (const x of red) if (!setAside(x)) reasons.push(x.msg);
 
   // 3. origin/main is already in the head (ADR-0013).

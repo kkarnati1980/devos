@@ -2,7 +2,7 @@
 // all on the PR's current head SHA, and merges pinned to that SHA (docs/modules/GI-3.md, AT1–AT9).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { BACKOFF_CAP_MS, CannotRun, DEFAULT_CONFIG, allStatuses, codexPass, backoffMs, githubClient, main, release } from "../release/merge.mjs";
+import { BACKOFF_CAP_MS, CannotRun, DEFAULT_CONFIG, allStatuses, codexPass, backoffMs, githubClient, main, release, rulesetNames, rulesetPins } from "../release/merge.mjs";
 
 const REPO = "kkarnati1980/devos";
 const HEAD = "a".repeat(40);
@@ -20,7 +20,7 @@ function fakeGitHub(over = {}) {
     checkRuns: [
       { name: "build", status: "completed", conclusion: "success" },
       { name: "floor-guard", status: "completed", conclusion: "success" },
-      { name: "ci-gate", status: "completed", conclusion: "success" },
+      { name: "ci-gate", app: { id: 15368 }, status: "completed", conclusion: "success" },
       { name: "e2e", status: "completed", conclusion: "skipped" },
     ],
     statuses: [{ context: "codex-review", state: "success", description: "Codex PASS (PR7-r2)", creator: WATCHER, updated_at: "2026-11-12T10:00:00Z" }],
@@ -183,14 +183,33 @@ test("AT5b a merge PUT that fails in flight is read back: merged → exit 0; not
   assert.match(out.join("\n"), /not merged/);
 });
 
-test("AT10 GI-3b: every check the main ruleset requires is also enforced by the Release script", () => {
+test("AT10 GI-3b: required-checks.json mirrors the main ruleset exactly, and the Release script enforces every entry", () => {
   const listed = DEFAULT_CONFIG.rulesetRequiredChecks;
   assert.ok(Array.isArray(listed), "required-checks.json records the ruleset's required checks");
-  assert.ok(listed.includes("codex-review"), "codex-review is the ruleset's first required check (ruleset 28391256)");
-  assert.equal(new Set(listed).size, listed.length, "no duplicates");
-  for (const name of listed) {
+  // Ruleset 28391256 as read on 2026-12-07 (ADR-0015): codex-review from any source, ci-gate from GitHub Actions (15368).
+  assert.deepEqual(listed, [{ context: "codex-review", integrationId: null }, { context: "ci-gate", integrationId: 15368 }], "the recorded list is the ruleset's list, nothing dropped");
+  const names = rulesetNames(DEFAULT_CONFIG);
+  assert.equal(new Set(names).size, names.length, "no duplicates");
+  for (const name of names) {
     assert.ok(name === DEFAULT_CONFIG.codexContext || DEFAULT_CONFIG.requiredCheckRuns.includes(name), `${name} is required by the ruleset but not enforced by merge.mjs`);
   }
+  assert.deepEqual([...rulesetPins(DEFAULT_CONFIG)], [["ci-gate", 15368]], "only ci-gate is pinned to an app");
+});
+
+test("AT11 GI-3b: a ruleset-pinned check counts only from its app (Codex PR409-r1)", async () => {
+  const green = (over) => [
+    { name: "build", status: "completed", conclusion: "success" },
+    { name: "floor-guard", status: "completed", conclusion: "success" },
+    over,
+  ];
+  let f = fakeGitHub({ checkRuns: green({ name: "ci-gate", app: { id: 999 }, status: "completed", conclusion: "success" }) });
+  let r = await run(f);
+  assert.equal(r.code, 1, "a ci-gate success from another app does not count");
+  assert.equal(merges(f).length, 0);
+  f = fakeGitHub({ checkRuns: green({ name: "ci-gate", status: "completed", conclusion: "success" }) });
+  assert.equal((await run(f)).code, 1, "a ci-gate success with no app does not count");
+  f = fakeGitHub({ checkRuns: [...green({ name: "ci-gate", app: { id: 999 }, status: "completed", conclusion: "success" }), { name: "ci-gate", app: { id: 15368 }, status: "completed", conclusion: "success" }] });
+  assert.equal((await run(f)).code, 0, "the GitHub Actions ci-gate counts");
 });
 
 test("AT6 a required check run (e.g. the CI aggregator or floor guard once listed) must report success", async () => {
@@ -232,7 +251,7 @@ test("AT8 --dry-run never merges; paginated check runs beyond page 1 are judged"
   assert.equal(merges(f).length, 0);
   const many = Array.from({ length: 150 }, (_, i) => ({ name: `job${i}`, status: "completed", conclusion: "success" }));
   many[0] = { name: "floor-guard", status: "completed", conclusion: "success" };
-  many[1] = { name: "ci-gate", status: "completed", conclusion: "success" };
+  many[1] = { name: "ci-gate", app: { id: 15368 }, status: "completed", conclusion: "success" };
   const ok = fakeGitHub({ checkRuns: many.slice() });
   assert.equal((await run(ok, { dryRun: true })).code, 0, "150 green runs over two pages pass");
   many[140] = { name: "job140", status: "completed", conclusion: "failure" };
