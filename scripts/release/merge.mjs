@@ -358,7 +358,7 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   // GI-3b: once the aggregator (ci-gate) is a required check run, as the ruleset makes it, none of its results (check
   // or workflow) is ever set aside: GitHub refuses the merge while it is red, so Release refuses first. ci-gate applies
   // the same Keeps itself and turns green on a re-run. Keeps set aside only the floor guard's own check and workflow.
-  const aggregatorRequired = config.requiredCheckRuns.includes(fg.aggregatorCheck);
+  const aggregatorRequired = Boolean(fg) && config.requiredCheckRuns.includes(fg.aggregatorCheck);
   const setAside = (x) => disposed && (x.check === fg.check || isWf(x, fg.workflowPath) || (!aggregatorRequired && x.failed && (x.check === fg.aggregatorCheck || isWf(x, fg.aggregatorWorkflowPath))));
   for (const x of red) if (!setAside(x)) reasons.push(x.msg);
 
