@@ -104,6 +104,25 @@ export class PrismaRunStore implements RunStore {
     });
   }
 
+  /**
+   * One transaction holding a per-run advisory lock: concurrent calls for the same run queue on the
+   * lock, so the check for an existing cost_entry and the insert cannot interleave (the lock is
+   * released at commit, after which the next caller's check sees the row). No schema change.
+   */
+  async addCostOnce(c: CostRow): Promise<boolean> {
+    assertRunId(c.runId);
+    const usd = usd6(c.usd);
+    return this.tx(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`devos:cost_entry_once:${c.runId}`}, 0))`;
+      const existing = await tx.costEntry.findFirst({ where: { runId: c.runId }, select: { id: true } });
+      if (existing) return false;
+      await tx.costEntry.create({
+        data: { projectId: c.projectId, runId: c.runId, provider: c.provider, model: c.model, role: c.role, inputTokens: c.inputTokens, outputTokens: c.outputTokens, cacheReadTokens: c.cacheReadTokens, cacheWriteTokens: c.cacheWriteTokens, usd },
+      });
+      return true;
+    });
+  }
+
   recordError(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<void> {
     return this.tx(async (tx) => {
       await tx.runError.create({ data: { runId, type, message: message.slice(0, 500), retryable, countsAsAttempt } });

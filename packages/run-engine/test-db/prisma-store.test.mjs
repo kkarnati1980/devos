@@ -134,3 +134,30 @@ test("DB: finishOpenRun ends only an open row, in one conditional write, and rep
   await assert.rejects(store.finishOpenRun(f.runId, "running", 0), /finish-status-not-an-end/);
   assert.equal(await store.finishOpenRun("00000000-0000-0000-0000-000000000000", "succeeded", 0), false);
 });
+
+test("DB: addCostOnce inserts a run's cost_entry once; concurrent calls for one run write one row (AT13)", async () => {
+  const store = new PrismaRunStore(db);
+  const f = await runFixture(db);
+  const row = (usd) => ({ projectId: f.projectId, runId: f.runId, provider: "openai", model: "codex", role: "reviewer", inputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0, usd });
+  // Five concurrent calls, each in its own transaction: the per-run lock lets exactly one insert.
+  const res = await Promise.all([0.12, 0.2, 0.3, 0.4, 0.5].map((usd) => store.addCostOnce(row(usd))));
+  assert.equal(res.filter(Boolean).length, 1);
+  const rows = await db.costEntry.findMany({ where: { runId: f.runId } });
+  assert.equal(rows.length, 1);
+  assert.equal(await store.addCostOnce(row(0.9)), false);
+  assert.equal((await db.costEntry.findMany({ where: { runId: f.runId } })).length, 1);
+
+  // A run with a cost_entry from addCost gets no second row; another run is not blocked.
+  const g = await runFixture(db);
+  await store.addCost({ ...row(0.3), projectId: g.projectId, runId: g.runId });
+  assert.equal(await store.addCostOnce({ ...row(0.12), projectId: g.projectId, runId: g.runId }), false);
+  assert.equal((await db.costEntry.findMany({ where: { runId: g.runId } })).length, 1);
+  const h = await runFixture(db);
+  assert.equal(await store.addCostOnce({ ...row(0.12), projectId: h.projectId, runId: h.runId }), true);
+  assert.equal(String((await db.costEntry.findFirst({ where: { runId: h.runId } })).usd), "0.12");
+
+  // A missing run id is refused before any write.
+  const before = await db.costEntry.count();
+  for (const bad of [undefined, ""]) await assert.rejects(store.addCostOnce({ ...row(0.1), runId: bad }), /run-id-required/);
+  assert.equal(await db.costEntry.count(), before);
+});
