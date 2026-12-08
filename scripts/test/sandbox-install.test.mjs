@@ -439,7 +439,7 @@ test("AT16v (Codex PR437-r1 (3)): a signal right after the build directory is ma
 });
 
 // Design note "One boundary for signals, one rule for paths" (M3.1, after Codex PR437-r3).
-test("AT16s (Codex PR437-r3 (1)): a signal before the lock or during the `builds` checks fails `interrupted` with nothing left", { timeout: 60_000 }, () => {
+test("AT16v (Codex PR437-r3 (1)): a signal before the lock or during the `builds` checks fails `interrupted` with nothing left", { timeout: 60_000 }, () => {
   for (const env of [{ KILL_AT_ROOT: "1" }, { KILL_AT_BUILDS: "1" }]) {
     const label = JSON.stringify(env);
     const s = setup(env);
