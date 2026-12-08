@@ -54,12 +54,19 @@ function isMinted(kind: WeakSet<object>, value: unknown): boolean {
  * is read. Unknown fields are ignored and never read.
  */
 function plainObject(v: unknown, fields: readonly string[], code: BuildLoopErrorCode, what: string): Record<string, unknown> {
-  if (v === null || typeof v !== "object" || types.isProxy(v) || Array.isArray(v)) throw new BuildLoopError(code, `${what} must be a plain object`);
+  if (v === null || typeof v !== "object" || types.isProxy(v) || types.isModuleNamespaceObject(v) || Array.isArray(v)) {
+    throw new BuildLoopError(code, `${what} must be a plain object`);
+  }
   const proto: unknown = Object.getPrototypeOf(v);
   if (proto !== Object.prototype && proto !== null) throw new BuildLoopError(code, `${what} must be a plain object`);
   const out: Record<string, unknown> = Object.create(null);
   for (const f of fields) {
-    const d = Object.getOwnPropertyDescriptor(v, f);
+    let d: PropertyDescriptor | undefined;
+    try {
+      d = Object.getOwnPropertyDescriptor(v, f);
+    } catch {
+      throw new BuildLoopError(code, `${what}.${f} cannot be read`); // rule 11: never a native error
+    }
     if (d === undefined) continue;
     if (!("value" in d)) throw new BuildLoopError(code, `${what}.${f} must be a data field, not an accessor`);
     out[f] = d.value;
@@ -311,7 +318,9 @@ export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOut
   if (schedule.status[moduleId] !== "running" || lane === -1) {
     throw new BuildLoopError("bad_state", `module ${moduleId} is not running`, { status: schedule.status[moduleId] });
   }
-  const outcome = plainObject(rawOutcome, ["kind", "cause", "attempts", "reason"], "bad_input", "outcome");
+  // Rule 10b: only the fields of the given kind are read; a deadlock's fields are read only for a deadlock.
+  const { kind } = plainObject(rawOutcome, ["kind"], "bad_input", "outcome");
+  const outcome = kind === "deadlocked" ? plainObject(rawOutcome, ["kind", "cause", "attempts", "reason"], "bad_input", "outcome") : { kind };
 
   if (outcome.kind === "failed") return deepFreeze({ schedule, actions: [] }); // rule 8: the same (package-made, frozen) schedule
 

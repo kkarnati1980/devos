@@ -143,7 +143,10 @@ test("AT10 only package-made, frozen state is accepted; caller data is read thro
   assert.throws(() => planModules(getter), code("bad_input"), "an accessor field is refused");
   const big = Array.from({ length: 501 }, (_, i) => mod(`m${i}`));
   Object.defineProperty(big, 500, { get() { reads++; return mod("late"); } });
-  assert.throws(() => planModules({ modules: big }), code("bad_input"), "an oversized list is refused before any entry is read");
+  assert.throws(() => planModules({ modules: big }), (e) => code("bad_input")(e) && e.message.includes("holds at most 500 entries"), "an oversized list is refused by its bound, before any entry is read");
+  const holey = Array.from({ length: 501 }, (_, i) => mod(`m${i}`));
+  delete holey[0];
+  assert.throws(() => planModules({ modules: holey }), (e) => e.message.includes("holds at most 500 entries"), "the bound is checked before entry 0");
   const hidden = {};
   Object.defineProperty(hidden, "lanes", { enumerable: false, get() { reads++; return 1; } });
   assert.throws(() => createSchedule({ modules: [mod("a")] }, hidden), code("bad_input"), "a non-enumerable accessor is refused, not skipped");
@@ -160,6 +163,12 @@ test("AT10 only package-made, frozen state is accepted; caller data is read thro
   assert.equal(reads, 0);
   assert.deepEqual(planModules({ modules: [{ id: "a", dependsOn: [], title: "extra" }], extra: 1 }).order, ["a"], "unknown fields are ignored");
   assert.deepEqual(planModules(Object.assign(Object.create(null), { modules: [mod("a")] })).order, ["a"], "a null-prototype object is plain");
+  const kept = { modules: [mod("a", "x"), mod("b", "a")], done: ["x"] };
+  const keptOpts = { lanes: 1 };
+  nextAssignments(createSchedule(kept, keptOpts));
+  assert.ok(![kept, kept.modules, kept.modules[0], kept.modules[0].dependsOn, kept.done, keptOpts].some(Object.isFrozen), "no caller object is frozen by a successful run");
+  assert.deepEqual(taskEnded(n.schedule, "a", { kind: "failed", get reason() { reads++; return "x"; } }).actions, [], "fields outside the kind are never read");
+  assert.equal(reads, 0);
   assert.throws(() => createSchedule({ modules: [mod("a")] }, null), code("bad_input"));
 
   // Rule 11: a value whose conversion runs caller code or throws natively still gives the typed error.
