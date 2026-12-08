@@ -20,7 +20,7 @@ function fakeGitHub(over = {}) {
     checkRuns: [
       { name: "build", status: "completed", conclusion: "success" },
       { name: "floor-guard", status: "completed", conclusion: "success" },
-      { name: "ci-gate", app: { id: 15368 }, status: "completed", conclusion: "success" },
+      { name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" },
       { name: "e2e", status: "completed", conclusion: "skipped" },
     ],
     statuses: [{ context: "codex-review", state: "success", description: "Codex PASS (PR7-r2)", creator: WATCHER, updated_at: "2026-11-12T10:00:00Z" }],
@@ -28,7 +28,7 @@ function fakeGitHub(over = {}) {
       { id: 11, workflow_id: 1, name: "ci", run_number: 5, status: "completed", conclusion: "cancelled" },
       { id: 12, workflow_id: 1, name: "ci", run_number: 6, status: "completed", conclusion: "success" },
       { id: 13, workflow_id: 2, name: "db", run_number: 3, status: "completed", conclusion: "success" },
-      { id: 14, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", run_number: 1, status: "completed", conclusion: "success" },
+      { id: 14, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", check_suite_id: 503, run_number: 1, status: "completed", conclusion: "success" },
     ],
     oldShaStatuses: [{ context: "codex-review", state: "success", description: "Codex PASS (PR7-r1)", creator: WATCHER }],
     mainSha: MAIN,
@@ -142,7 +142,7 @@ test("AT3b the latest run of a workflow still queued, running or failed refuses;
   assert.equal((await run(fakeGitHub())).code, 0, "ci run 5 (cancelled) is superseded by run 6 (success)");
   const rerun = [{ id: 11, workflow_id: 1, name: "ci", run_number: 6, run_attempt: 1, status: "completed", conclusion: "failure" },
     { id: 11, workflow_id: 1, name: "ci", run_number: 6, run_attempt: 2, status: "completed", conclusion: "success" },
-    { id: 14, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", run_number: 1, status: "completed", conclusion: "success" }]; // GI-3b: the aggregator's own run
+    { id: 14, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", check_suite_id: 503, run_number: 1, status: "completed", conclusion: "success" }]; // GI-3b: the aggregator's own run
   assert.equal((await run(fakeGitHub({ workflowRuns: rerun }))).code, 0, "a successful re-run attempt supersedes the failed attempt");
 });
 
@@ -210,7 +210,7 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app (Codex PR409-r
   assert.equal(merges(f).length, 0);
   f = fakeGitHub({ checkRuns: green({ name: "ci-gate", status: "completed", conclusion: "success" }) });
   assert.equal((await run(f)).code, 1, "a ci-gate success with no app does not count");
-  f = fakeGitHub({ checkRuns: [...green({ name: "ci-gate", app: { id: 999 }, status: "completed", conclusion: "success" }), { name: "ci-gate", app: { id: 15368 }, status: "completed", conclusion: "success" }] });
+  f = fakeGitHub({ checkRuns: [...green({ name: "ci-gate", app: { id: 999 }, status: "completed", conclusion: "success" }), { name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" }] });
   assert.equal((await run(f)).code, 0, "the GitHub Actions ci-gate counts");
   // Codex PR409-r2: app 15368 is every Actions workflow, so the aggregator's own workflow run must exist and be green.
   const others = fakeGitHub().state.workflowRuns.filter((w) => w.path !== ".github/workflows/ci-gate.yml");
@@ -220,15 +220,40 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app (Codex PR409-r
   assert.ok(r.reasons.some((x) => x.includes("aggregator workflow .github/workflows/ci-gate.yml has no successful latest run")), r.reasons.join("; "));
   assert.equal(merges(f).length, 0);
   for (const conclusion of ["neutral", "skipped"]) {
-    f = fakeGitHub({ workflowRuns: [...others, { id: 21, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", run_number: 1, status: "completed", conclusion }] });
+    f = fakeGitHub({ workflowRuns: [...others, { id: 21, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", check_suite_id: 503, run_number: 1, status: "completed", conclusion }] });
     r = await run(f);
     assert.equal(r.code, 1, `a ci-gate.yml run that concluded ${conclusion} does not prove the aggregator`);
     assert.ok(r.reasons.some((x) => x.includes("aggregator workflow .github/workflows/ci-gate.yml has no successful latest run")), r.reasons.join("; "));
   }
+  // Codex PR409-r3: the check and the run are bound by check suite. ci-gate.yml succeeds, but the only successful pinned
+  // ci-gate check run belongs to another workflow's suite (or carries no suite): refused, whatever its app.
+  const ownRun = fakeGitHub().state.workflowRuns;
+  const impostorCheck = (suite) => ({ name: "ci-gate", app: { id: 15368 }, ...(suite === undefined ? {} : { check_suite: { id: suite } }), status: "completed", conclusion: "success" });
+  for (const [suite, why] of [[777, "from another workflow's check suite"], [undefined, "with no check suite"], ["503", "with a non-integer suite id"]]) {
+    f = fakeGitHub({ checkRuns: green(impostorCheck(suite)), workflowRuns: [...ownRun, { id: 22, workflow_id: 9, name: "impostor", path: ".github/workflows/impostor.yml", check_suite_id: 777, run_number: 1, status: "completed", conclusion: "success" }] });
+    r = await run(f);
+    assert.equal(r.code, 1, `a green ci-gate.yml run and a pinned ci-gate check ${why} refuse`);
+    assert.ok(r.reasons.some((x) => x.includes('no successful "ci-gate" check run belongs to .github/workflows/ci-gate.yml run 14')), r.reasons.join("; "));
+    assert.equal(merges(f).length, 0);
+  }
+  // A ci-gate.yml run without a suite id proves nothing either, even when the check also has none.
+  f = fakeGitHub({ checkRuns: green(impostorCheck(undefined)), workflowRuns: ownRun.map((w) => (w.id === 14 ? { ...w, check_suite_id: undefined } : w)) });
+  assert.equal((await run(f)).code, 1, "a missing suite id on both sides never matches");
+  // The aggregator's own check in its suite counts, even beside a same-named check from another suite.
+  f = fakeGitHub({ checkRuns: [...green(impostorCheck(777)), impostorCheck(503)] });
+  assert.equal((await run(f)).code, 0, "the ci-gate check run inside ci-gate.yml's suite proves the aggregator");
+  // The check inside the suite must also come from the pinned app: an app-999 check in suite 503 beside a pinned check
+  // from another suite proves nothing.
+  f = fakeGitHub({ checkRuns: [...green(impostorCheck(777)), { ...impostorCheck(503), app: { id: 999 } }] });
+  assert.equal((await run(f)).code, 1, "the in-suite ci-gate check must come from the pinned app");
+  // A red ci-gate check in the aggregator's own suite refuses, even beside a green impostor.
+  f = fakeGitHub({ checkRuns: [...green(impostorCheck(777)), { ...impostorCheck(503), conclusion: "failure" }] });
+  assert.equal((await run(f)).code, 1, "a red ci-gate check in ci-gate.yml's suite refuses");
 });
 
 test("AT6 a required check run (e.g. the CI aggregator or floor guard once listed) must report success", async () => {
-  const config = { ...DEFAULT_CONFIG, requiredCheckRuns: ["floor-guard"] };
+  // A config requiring only the floor guard; its ruleset mirror drops ci-gate too, as AT10 keeps the two in step.
+  const config = { ...DEFAULT_CONFIG, requiredCheckRuns: ["floor-guard"], rulesetRequiredChecks: [{ context: "codex-review", integrationId: null }] };
   assert.deepEqual(DEFAULT_CONFIG.requiredCheckRuns, ["floor-guard", "ci-gate"], "GI-1b: the floor guard is a required check; GI-3b: so is the ci-gate aggregator (ruleset 28391256)");
   const noGate = fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "success" }] });
   assert.equal((await run(noGate)).code, 1, "GI-3b: a head without a ci-gate check run is refused under the default config");
@@ -266,7 +291,7 @@ test("AT8 --dry-run never merges; paginated check runs beyond page 1 are judged"
   assert.equal(merges(f).length, 0);
   const many = Array.from({ length: 150 }, (_, i) => ({ name: `job${i}`, status: "completed", conclusion: "success" }));
   many[0] = { name: "floor-guard", status: "completed", conclusion: "success" };
-  many[1] = { name: "ci-gate", app: { id: 15368 }, status: "completed", conclusion: "success" };
+  many[1] = { name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" };
   const ok = fakeGitHub({ checkRuns: many.slice() });
   assert.equal((await run(ok, { dryRun: true })).code, 0, "150 green runs over two pages pass");
   many[140] = { name: "job140", status: "completed", conclusion: "failure" };
