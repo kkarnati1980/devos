@@ -10,13 +10,14 @@
 #      readCatalogue, and installs it 0600 by rename (C);
 #   5. stops the service, installs the unit, swaps the staged files into place, starts the service, and waits a bounded
 #      time for its socket. Design note "A failed install never starts anything" (Codex PR426-r3, M3.1): any failure after
-#      the stop stops and disables the unit, removes it, prints `sandboxd-install-halted` and exits 1; nothing is restored
-#      or restarted, and the next install of a D1-passed SHA is the recovery.
+#      the stop stops and disables the unit, removes it, prints `sandboxd-install-halted` (or, when it cannot prove that
+#      state, `sandboxd-install-halt-unproven`) and exits 1; nothing is restored or restarted, and the next install of a
+#      D1-passed SHA is the recovery.
 # Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
 # Decision E (the server agent running this script) is c2-b-ii-c's; until it merges, root runs it by hand from a checkout
 # of a D1-passed SHA.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker;
-# a failure after the stop adds a second fixed line, `sandboxd-install-halted`.
+# a failure after the stop adds a second fixed line, `sandboxd-install-halted` or `sandboxd-install-halt-unproven`.
 # SANDBOXD_PREFIX, DOCKER, SYSTEMCTL, GETFACL and SANDBOXD_SOCKET_WAIT exist only for the test (scripts/test/sandbox-install.test.mjs); the server agent
 # never sets them.
 set -euo pipefail
@@ -39,6 +40,8 @@ SOCKET="$P/run/devos-sandbox/sandbox.sock"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ROOT="$P/root/.devos/sandbox"
 UNIT="$P/etc/systemd/system/devos-sandboxd.service"
+# The link `systemctl enable` makes for the unit's `WantedBy=multi-user.target`; the halt proves it gone.
+WANTS="$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"
 # Pre-review 1 (low): the lock lives in root's own directory, never in the world-writable /run/lock.
 LOCK="$P/root/.devos/sandboxd-install.lock"
 # Codex PR424-r1 (3), design note "The installer and the launcher name one daemon": every Docker call here uses the
@@ -89,34 +92,28 @@ halt() {
   trap '' INT TERM HUP
   HALT=0
   set +e
-  # Codex PR428-r2 (1), design note "A launcher this install stopped has its runs reaped by this install": only a running
-  # launcher owns its runs' timers and cleanup, and the next launcher's restart sweep is what reaps them after a stop
-  # (decision 8). A halt leaves no next launcher, so after a proved stop it runs that same restart sweep itself (the built
-  # package's `restartSweep`, every labelled container and network at any age, every Docker call bounded), and a sweep that
-  # is not complete adds the fixed line `sandboxd-install-unswept`. A stop not proved sweeps nothing: that launcher may still
-  # run, and it still owns its runs.
-  # Pre-review of the PR428-r2 fix (low 2): the unit is disabled and removed before the sweep, so a reboot during it
-  # starts nothing.
-  local reap_after=0
-  if stopped; then INSTALLED=0; reap_after=1; fi
+  # Design note "The halt proves what it leaves" (Codex PR428-r3 (1), M3.1): the halt never reports what it only tried.
+  # It acts (stop, disable, remove the unit file and its `multi-user.target.wants` link, reload), then reads back the
+  # state it leaves: the stop proved (`stopped`), no unit file and no wants link at their paths (not even a dangling
+  # link), and `is-enabled` not reporting the unit enabled in any form. Only then is the second fixed line
+  # `sandboxd-install-halted`; otherwise it is `sandboxd-install-halt-unproven` (the host needs the operator before the
+  # next install, and the c4 health check reports it). The wants link is this unit's own (WantedBy=multi-user.target), so
+  # the halt removes it itself when `disable` fails.
+  # No restart sweep runs here (c2-b-ii-a-1b-i, M3.1 build record): decision C's interim role image serves no run, so a
+  # stopped launcher leaves no live run; the halt's sweep, and the bound on everything it starts, are c2-b-ii-a-1b-ii's,
+  # which lands before M3.2 makes runs servable.
+  local stop_ok=0 en
+  if stopped; then INSTALLED=0; stop_ok=1; fi
   sc disable devos-sandboxd
-  rm -f "$UNIT" "$UNIT.tmp"
+  rm -f "$UNIT" "$UNIT.tmp" "$WANTS" 2>/dev/null
   sc daemon-reload
-  if [ "$reap_after" = 1 ]; then reap || say "sandboxd-install-unswept"; fi
-  say "sandboxd-install-halted"
-}
-# The restart sweep of the build this install extracted, wherever the swap left its node and package (staged, or already
-# moved under $ROOT). Exits 0 only when every labelled object was listed and removed.
-reap() {
-  local node app
-  for node in "$STAGE/node" "$ROOT/node"; do [ -f "$node" ] && break; done
-  for app in "$STAGE/app" "$ROOT/app"; do [ -f "$app/dist/index.js" ] && break; done
-  [ -f "$node" ] && [ -f "$app/dist/index.js" ] || return 1
-  SWEEP_DOCKER="$DOCKER" timeout --kill-after=10 600 "$node" --input-type=module -e '
-    const { restartSweep, dockerCli, SWEEP_LISTING_OUTPUT } = await import(process.argv[1]);
-    const r = await restartSweep({ docker: dockerCli(process.env.SWEEP_DOCKER), sweepDocker: dockerCli(process.env.SWEEP_DOCKER, SWEEP_LISTING_OUTPUT), log: () => {} });
-    process.exit(r.failed === 0 ? 0 : 3);
-  ' "$app/dist/index.js" >/dev/null 2>&1
+  en="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-enabled devos-sandboxd 2>/dev/null | tr -cd 'a-z-' || true)"
+  if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
+     && { [ -z "$en" ] || [ "$en" = disabled ] || [ "$en" = not-found ]; }; then
+    say "sandboxd-install-halted"
+  else
+    say "sandboxd-install-halt-unproven"
+  fi
 }
 INSTALLED=0
 EXTRACT=""
