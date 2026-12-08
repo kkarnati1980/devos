@@ -56,6 +56,13 @@ function fakeGitHub(over = {}) {
       // Design note "One listing reader" (Codex PR417-r3): `checkRunsAllPages[page - 1]`, when set, is the raw reply of
       // that page of the `filter=all` listing (a total that changes between pages, or more rows than the total).
       if (state.checkRunsAllPages && q.get("filter") === "all") return reply(200, state.checkRunsAllPages[page - 1] ?? { total_count: 0, check_runs: [] });
+      // `checkRunsAllReads[n][page - 1]`, when set, is that page of the n-th whole read of the `filter=all` listing (the
+      // listing shifts between two reads; the last read repeats).
+      if (state.checkRunsAllReads && q.get("filter") === "all") {
+        if (page === 1) state.allReadN = (state.allReadN ?? -1) + 1;
+        const pages = state.checkRunsAllReads[Math.min(state.allReadN, state.checkRunsAllReads.length - 1)];
+        return reply(200, pages[page - 1] ?? { total_count: 0, check_runs: [] });
+      }
       if (state.latestHides && q.get("filter") === "latest") list = list.filter((c) => !list.some((o) => o.name === c.name && o.id > c.id));
       // Codex PR416-r2: as GitHub documents it, `filter=latest` by completed_at: a run that finished later hides the other.
       if (state.latestByCompleted && q.get("filter") === "latest") list = list.filter((c) => !list.some((o) => o.name === c.name && (o.completed_at ?? "") > (c.completed_at ?? "")));
@@ -481,7 +488,7 @@ test("AT11 GI-3b: a newer failed pinned run seen in either listing is never hidd
 });
 
 test("AT8/AT11 one listing reader, one green predicate: a shifting or over-long listing cannot run; an unfinished pinned run is never green (Codex PR417-r3)", async () => {
-  const green = [{ name: "build", status: "completed", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "success" }];
+  const green = [{ id: 801, name: "build", status: "completed", conclusion: "success" }, { id: 802, name: "floor-guard", status: "completed", conclusion: "success" }];
   const pinned = { id: 901, name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" };
   const filler = Array.from({ length: 98 }, (_, i) => ({ id: 1000 + i, name: `job${i}`, status: "completed", conclusion: "success" }));
   const page1 = [...green, ...filler]; // 100 rows
@@ -501,6 +508,19 @@ test("AT8/AT11 one listing reader, one green predicate: a shifting or over-long 
   const wf = Array.from({ length: 100 }, (_, i) => ({ id: 2000 + i, workflow_id: 100 + i, name: `w${i}`, run_number: 1, status: "completed", conclusion: "success" }));
   await cannot(fakeGitHub({ workflowRunsPages: [{ total_count: 101, workflow_runs: wf }, { total_count: 100, workflow_runs: [] }] }), "workflow runs for", "workflow runs: shrinking total");
   await cannot(fakeGitHub({ workflowRunsPages: [{ total_count: 1, workflow_runs: wf.slice(0, 2) }] }), "workflow runs for", "workflow runs: over-long");
+  // A paged listing is read twice and must not shift (pre-review): a row repeated across pages, a paged row without an
+  // id, or a second read with other ids (a re-run replaced a row and it sorted later, so another row was never seen).
+  const shifted = page1.slice();
+  const moved = shifted.splice(50, 1)[0];
+  await cannot(fakeGitHub({ checkRuns: [...green, pinned], checkRunsAllPages: [{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [page1[99]] }] }), "check runs for", "check runs: repeated row");
+  await cannot(fakeGitHub({ checkRuns: [...green, pinned], checkRunsAllPages: [{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [{ ...pinned, id: undefined }] }] }), "check runs for", "check runs: paged row without id");
+  await cannot(fakeGitHub({ checkRuns: [...green, pinned], checkRunsAllReads: [
+    [{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [{ ...moved, id: 5000, status: "in_progress", conclusion: null }] }],
+    [{ total_count: 101, check_runs: [...shifted, pinned] }, { total_count: 101, check_runs: [{ ...moved, id: 5000, status: "in_progress", conclusion: null }] }],
+  ] }), "check runs for", "check runs: changed between reads");
+  const twice = fakeGitHub({ checkRuns: [...green, pinned], checkRunsAllReads: [[{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [pinned] }]] });
+  assert.equal((await run(twice, { dryRun: true })).code, 0);
+  assert.equal(twice.state.allReadN, 1, "a paged listing is read exactly twice");
   // A listing whose total holds steady across two pages is still read whole and judged.
   const steady = fakeGitHub({ checkRuns: [...green, pinned], checkRunsAllPages: [{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [pinned] }] });
   assert.equal((await run(steady, { dryRun: true })).code, 0);
@@ -567,12 +587,13 @@ test("AT8 --dry-run never merges; paginated check runs beyond page 1 are judged"
   const f = fakeGitHub();
   assert.equal((await run(f, { dryRun: true })).code, 0);
   assert.equal(merges(f).length, 0);
-  const many = Array.from({ length: 150 }, (_, i) => ({ name: `job${i}`, status: "completed", conclusion: "success" }));
-  many[0] = { name: "floor-guard", status: "completed", conclusion: "success" };
-  many[1] = { name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" };
+  // A paged listing needs a distinct id on every row (GitHub always sends one), as the reader requires.
+  const many = Array.from({ length: 150 }, (_, i) => ({ id: 7000 + i, name: `job${i}`, status: "completed", conclusion: "success" }));
+  many[0] = { id: 7000, name: "floor-guard", status: "completed", conclusion: "success" };
+  many[1] = { id: 7001, name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" };
   const ok = fakeGitHub({ checkRuns: many.slice() });
   assert.equal((await run(ok, { dryRun: true })).code, 0, "150 green runs over two pages pass");
-  many[140] = { name: "job140", status: "completed", conclusion: "failure" };
+  many[140] = { id: 7140, name: "job140", status: "completed", conclusion: "failure" };
   const g = fakeGitHub({ checkRuns: many });
   assert.equal((await run(g)).code, 1, "a failure on page 2 is seen");
 });

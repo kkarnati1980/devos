@@ -89,6 +89,22 @@ export function githubClient({ token, fetchImpl = fetch, timeoutMs = 30_000, ret
 // `field`, a non-integer total, a changed total, an empty page before the total was reached, or more rows than the total
 // is "cannot run" (exit 2): a partial or shifting listing is never judged as the whole list.
 export async function readListing(gh, path, field, label) {
+  const first = await readPages(gh, path, field, label);
+  if (first.pages === 1) return first.rows; // one reply is one snapshot
+  // A listing read over several pages is not a snapshot: a re-run replaces a row under `filter=latest` without changing
+  // the total, so a row can move onto a page already read and another is never seen (pre-review of the replacement for
+  // PR417). Every row must carry a distinct integer id, and a second whole read must return the same ids in the same
+  // order; otherwise the listing changed while it was read and is "cannot run".
+  const ids = (rows) => rows.map((r) => r?.id);
+  const firstIds = ids(first.rows);
+  if (!firstIds.every(Number.isInteger) || new Set(firstIds).size !== firstIds.length) throw new CannotRun(`${label}: rows without a distinct id in a paged listing; refusing to judge a shifting list`);
+  const second = await readPages(gh, path, field, label);
+  const secondIds = ids(second.rows);
+  if (secondIds.length !== firstIds.length || secondIds.some((id, i) => id !== firstIds[i])) throw new CannotRun(`${label}: the listing changed while it was read; refusing to judge a shifting list`);
+  return first.rows;
+}
+
+async function readPages(gh, path, field, label) {
   const rows = [];
   let total;
   for (let page = 1; page <= 20; page++) {
@@ -99,7 +115,7 @@ export async function readListing(gh, path, field, label) {
     else if (j.total_count !== total) throw new CannotRun(`${label}: total changed from ${total} to ${j.total_count} while paging; refusing to judge a shifting list`);
     rows.push(...j[field]);
     if (rows.length > total) throw new CannotRun(`${label}: ${rows.length} rows read but the listing claims ${total}; refusing to judge an inconsistent list`);
-    if (rows.length === total) return rows;
+    if (rows.length === total) return { rows, pages: page };
     if (j[field].length === 0) throw new CannotRun(`${label}: listing ended at ${rows.length} of ${total}; refusing to judge a partial list`);
   }
   throw new CannotRun(`${label}: more than 2,000 rows; refusing to judge a partial list`);
