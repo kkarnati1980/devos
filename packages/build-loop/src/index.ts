@@ -142,7 +142,8 @@ function checkId(id: unknown, what: string): string {
 /** git check-ref-format --branch rules for the names this package builds or accepts. */
 function validBranch(b: unknown): b is string {
   if (typeof b !== "string" || b === "HEAD" || b === "@" || !BRANCH_RE.test(b) || b.includes("..") || b.includes("@{") || b.endsWith(".") || b.endsWith("/")) return false;
-  return b.split("/").every((c) => c.length > 0 && !c.startsWith(".") && !c.endsWith(".lock"));
+  // Rule 4c: the ".lock" rule is checked on the lower-cased component (a loose ref on a case-insensitive file system).
+  return b.split("/").every((c) => c.length > 0 && !c.startsWith(".") && !c.toLowerCase().endsWith(".lock"));
 }
 
 // ---------------------------------------------------------------- planner (rules 1–2)
@@ -411,7 +412,7 @@ export function emptyRegistry(): Worktrees {
   return mint(REGISTRIES, { entries: Object.create(null) as Record<string, WorktreeState & { path: string }> });
 }
 
-// Rule 6a: a path segment is ASCII letters, digits, ".", "_", "-", "+" and "@" only, and does not end in "." (no
+// Rule 4b: a path segment is ASCII letters, digits, ".", "_", "-", "+" and "@" only, and does not end in "." (no
 // space, ":", control character or non-ASCII letter), so every file system names one file by one key and an error
 // can never carry control text.
 const SEGMENT_RE = /^[A-Za-z0-9._@+-]{1,255}$/;
@@ -422,8 +423,8 @@ export function normalisePath(path: unknown): string {
     throw new BuildLoopError("bad_path", "a path must be relative, with forward slashes only", { path: describe(path) });
   }
   const segments = path.split("/");
-  if (segments.some((s) => s === "." || s === ".." || s === "__proto__")) {
-    throw new BuildLoopError("bad_path", "a path may not have . or .. segments", { path: describe(path) });
+  if (segments.some((s) => s === "." || s === ".." || s.toLowerCase() === "__proto__")) {
+    throw new BuildLoopError("bad_path", "a path may not have ., .. or __proto__ segments", { path: describe(path) });
   }
   if (segments.some((s) => !SEGMENT_RE.test(s) || s.endsWith("."))) {
     throw new BuildLoopError("bad_path", "each path segment is 1–255 of A–Z a–z 0–9 . _ - + @ and does not end in .", { path: describe(path) });
