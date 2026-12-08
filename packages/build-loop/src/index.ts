@@ -69,9 +69,7 @@ function snapshot<T>(value: T, code: BuildLoopErrorCode, what: string): T {
  */
 export function describe(value: unknown): string {
   if (typeof value === "string") return JSON.stringify(value.length > 80 ? `${value.slice(0, 80)}…` : value);
-  // These primitives have no caller code behind their conversion; a symbol, function or object does.
-  if (typeof value === "number" || typeof value === "boolean" || typeof value === "undefined" || typeof value === "bigint") return `${typeof value} ${value}`;
-  return value === null ? "null" : typeof value;
+  return value === null ? "null" : typeof value; // the type only: no caller value, and no unbounded output
 }
 
 function deepFreeze<T>(value: T): T {
@@ -133,7 +131,7 @@ function planInner(input: PlanInput): Plan {
   if (input.modules.length === 0 || input.modules.length > MAX_MODULES) {
     throw new PlanError("bad_input", `a plan has 1–${MAX_MODULES} modules`);
   }
-  const doneIn = input.done ?? [];
+  const doneIn = input.done === undefined ? [] : input.done; // optional, but a list when given: null is refused
   if (!Array.isArray(doneIn)) throw new PlanError("bad_input", "input.done must be an array");
   if (doneIn.length > MAX_MODULES * 10) throw new PlanError("bad_input", `input.done holds at most ${MAX_MODULES * 10} ids`);
   const done = new Set(byIndex(doneIn as readonly unknown[], (d) => checkId(d, "done id")));

@@ -27,6 +27,9 @@ test("AT2 a cycle, self-dependency, missing dependency or duplicate fails before
     [{ modules: [] }, "bad_input"],
     [{ modules: [mod("../etc")] }, "bad_input"],
     [{ modules: [mod("a")], done: ["a"] }, "bad_input"],
+    [{ modules: [mod("a")], done: null }, "bad_input"],
+    [{ modules: Array.from({ length: 501 }, (_, i) => mod(`m${i}`)) }, "bad_input"],
+    [{ modules: [mod("a", ...Array.from({ length: 101 }, (_, i) => `d${i}`))], done: Array.from({ length: 101 }, (_, i) => `d${i}`) }, "bad_input"],
     [{ modules: [mod("A"), mod("b", "a")], done: ["a"] }, "bad_input"],
     [{ modules: [mod("__proto__")] }, "bad_input"],
     [{ modules: [mod("constructor")] }, "bad_input"],
@@ -90,10 +93,11 @@ test("AT7 a forced deadlock moves the lane on, blocks dependents and raises the 
   const t = taskEnded(s, "b", { kind: "deadlocked", cause: "technical", attempts: 6, reason: "type error persists" });
   assert.deepEqual(t.actions.map((x) => x.type), ["runner_resolution", "next_ready"]);
   assert.ok(!t.actions.some((x) => x.type === "card" || x.type === "email"));
-  for (const bad of [{ cause: "other", attempts: 3, reason: "x" }, { cause: "technical", attempts: 0, reason: "x" }, { cause: "technical", attempts: 2.5, reason: "x" }, { cause: "technical", attempts: 1001, reason: "x" }, { cause: "technical", attempts: 3, reason: "" }]) {
+  for (const bad of [{ cause: "other", attempts: 3, reason: "x" }, { cause: "technical", attempts: 0, reason: "x" }, { cause: "technical", attempts: 2.5, reason: "x" }, { cause: "technical", attempts: 1001, reason: "x" }, { cause: "technical", attempts: 3, reason: "" }, { cause: "technical", attempts: 3, reason: "x".repeat(4001) }]) {
     assert.throws(() => taskEnded(s, "b", { kind: "deadlocked", ...bad }), code("bad_input"));
   }
-  assert.doesNotThrow(() => taskEnded(s, "b", { kind: "deadlocked", cause: "technical", attempts: 1000, reason: "x" }));
+  assert.doesNotThrow(() => taskEnded(s, "b", { kind: "deadlocked", cause: "technical", attempts: 1000, reason: "x".repeat(4000) }));
+  assert.equal(s.lanes[1], "b", "a refused outcome leaves the schedule as it was");
   assert.throws(() => taskEnded(s, "c", { kind: "done" }), code("bad_state"));
   assert.throws(() => taskEnded(s, "zz", { kind: "done" }), code("unknown_module"));
   assert.throws(() => taskEnded(s, "toString", { kind: "done" }), code("unknown_module"));
@@ -169,6 +173,7 @@ test("AT10 only package-made, frozen state is accepted; caller data is read once
   assert.equal(describe(sym), "symbol");
   assert.equal(describe(boom), "object");
   assert.equal(describe(null), "null");
-  assert.equal(describe(1.5), "number 1.5");
+  assert.equal(describe(1.5), "number");
+  assert.equal(describe(10n ** 400n), "bigint");
   assert.equal(describe("x".repeat(100)).length, 83);
 });
