@@ -154,6 +154,9 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     // paid outcome: `refused` for a refused connect, `not_sent` for everything else (a deadline, a close).
     let sent = false;
     const started = performance.now();
+    // Codex PR413-r1: the request line is built before the connect, so at connect the deadline check is the last
+    // statement before the write (no serialization, nothing that can stall, between the check and the send).
+    const line = `${JSON.stringify(req)}\n`;
     const sock = createConnection({ path: socketPath });
     // Design note "The deadline is checked when the answer is judged" (Codex PR397-r1): a timer cannot fire while the end
     // handler decodes and checks a reply, so every outcome is judged against the clock too. Any result settled at or
@@ -175,7 +178,7 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
       connected = true;
       if (performance.now() - started >= timeoutMs || !(Date.now() < deadlineAt)) return finish({ status: "error", reason: "not_sent" });
       sent = true;
-      sock.write(`${JSON.stringify(req)}\n`);
+      sock.write(line);
     });
     sock.on("error", (e: NodeJS.ErrnoException) => {
       const refused = e.code === "ECONNREFUSED" || e.code === "ENOENT" || e.code === "EACCES";

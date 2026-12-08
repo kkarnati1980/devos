@@ -554,3 +554,19 @@ test("v6-1 pre-review: an injected bad_verdict without its usage is bad_reply, n
   const out = await runReviewJob({ slugOf: SLUG_OF, call: async () => ({ status: "error", reason: "bad_verdict" }), record: async () => { throw new Error("no store"); } }, { projectId: PID, round: 0, request: COMMIT });
   assert.deepEqual(out, { status: "error", reason: "bad_reply", retry: false });
 });
+
+test("Codex PR413-r1: nothing that can stall runs between the deadline check and the write", async () => {
+  const svc = await fake(reply({ ok: true, usage: USAGE, verdict: PASS }));
+  const realNow = Date.now;
+  const realStringify = JSON.stringify;
+  const at = realNow() + 60_000;
+  try {
+    // Serializing the request moves the wall clock past the deadline (a host suspended while it serializes). The request
+    // is built before the connect, so the check at connect sees the expiry and nothing is written.
+    JSON.stringify = (v, ...rest) => { if (v && v.head === HEAD && v.projectSlug) Date.now = () => at; return realStringify(v, ...rest); };
+    const r = await requestReview(svc.path, REQ, { timeoutMs: 5000, deadlineAt: at });
+    JSON.stringify = realStringify;
+    assert.deepEqual(r, { status: "error", reason: "not_sent" });
+    assert.equal(svc.seen.length, 0);
+  } finally { JSON.stringify = realStringify; Date.now = realNow; await svc.close(); }
+});
