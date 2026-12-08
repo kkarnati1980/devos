@@ -1,0 +1,110 @@
+// M3.1 c2-b-ii-a (docs/modules/M3.1.md, decisions A–D): scripts/server/install-sandboxd.sh against a recording fake
+// `docker` and `systemctl` under a temporary prefix. The fake `docker cp` copies the real node binary and the real built
+// package, so the catalogue step runs the package's own readCatalogue.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, statSync, mkdirSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const SCRIPT = path.join(REPO, "scripts/server/install-sandboxd.sh");
+const PKG = path.join(REPO, "packages/sandbox");
+const AGENT = "ghcr.io/devos/sandbox-agent@sha256:" + "a".repeat(64);
+const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
+
+/** A fake docker: every call is logged; `FAIL` names a subcommand that exits 1, `FAIL_NET` fails `network …`, and `DIGESTS=none` reports an image ID only. */
+function setup(env = {}) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "devos-install-"));
+  const bin = path.join(dir, "bin");
+  mkdirSync(bin);
+  const log = path.join(dir, "calls.log");
+  writeFileSync(path.join(bin, "docker"), `#!/bin/sh
+echo "docker $*" >> "${log}"
+[ "$1" = "$FAIL" ] && exit 1
+[ "$1" = network ] && [ -n "$FAIL_NET" ] && exit 1
+case "$1" in
+  cp)
+    case "$2" in
+      *:/node) cp "${process.execPath}" "$3" ;;
+      *:/app) mkdir -p "$3" && cp -r "${PKG}/dist" "$3/dist" && cp "${PKG}/package.json" "$3/" ;;
+    esac ;;
+  image)
+    [ "$DIGESTS" = none ] && { echo "sha256:${"c".repeat(64)}"; exit 0; }
+    case "$5" in
+      ghcr.io/devos/sandbox-agent) echo "${AGENT}" ;;
+      ghcr.io/devos/sandbox-egress) echo "${EGRESS}" ;;
+    esac ;;
+esac
+exit 0
+`);
+  writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\n[ "$1" = "$SYSTEMCTL_FAIL" ] && exit 1\nexit 0\n`);
+  chmodSync(path.join(bin, "docker"), 0o755);
+  chmodSync(path.join(bin, "systemctl"), 0o755);
+  const prefix = path.join(dir, "root");
+  const r = spawnSync("bash", [SCRIPT], {
+    encoding: "utf8",
+    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), SYSTEMCTL: path.join(bin, "systemctl"), ...env },
+  });
+  const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
+  return { r, calls, root: path.join(prefix, "root/.devos/sandbox"), unit: path.join(prefix, "etc/systemd/system/devos-sandboxd.service") };
+}
+
+test("c2-b-ii-a: a good install builds from the pinned bases, pins the local digests and starts the unit last", { timeout: 60_000 }, () => {
+  const { r, calls, root, unit } = setup();
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^sandboxd-install-ok agent=sha256:a{64} egress=sha256:b{64}\n$/);
+  // The bases are passed by digest, never by tag.
+  assert.ok(calls.some((c) => /^docker build .*sandboxd\.Dockerfile --build-arg NODE_IMAGE=node:22-bookworm-slim@sha256:[0-9a-f]{64} /.test(c)));
+  assert.ok(calls.some((c) => /^docker build .*proxy\.Dockerfile --build-arg NODE_IMAGE=node:22-alpine@sha256:[0-9a-f]{64} /.test(c)));
+  // Decision D before any build; the stop before the swap, the start last.
+  const at = (re) => calls.findIndex((c) => re.test(c));
+  assert.ok(at(/^docker rm -f devos-check-/) < at(/^docker build/));
+  assert.ok(at(/^docker network rm -f devos-check-/) < at(/^docker build/));
+  assert.ok(at(/^systemctl stop devos-sandboxd/) > at(/^docker image inspect/));
+  assert.equal(calls.filter((c) => c.startsWith("systemctl")).at(-1), "systemctl enable --now devos-sandboxd");
+  assert.ok(at(/^systemctl enable/) > at(/^systemctl daemon-reload/));
+  assert.ok(!calls.some((c) => /^docker (push|pull)/.test(c)));
+  const cat = JSON.parse(readFileSync(path.join(root, "catalogue.json"), "utf8"));
+  assert.deepEqual(cat.images, { builder: AGENT, tester: AGENT, architect: AGENT });
+  assert.equal(cat.proxyImage, EGRESS);
+  assert.equal(statSync(path.join(root, "catalogue.json")).mode & 0o777, 0o600);
+  assert.equal(statSync(root).mode & 0o777, 0o700);
+  assert.ok(existsSync(path.join(root, "app/dist/sandboxd-main.js")));
+  assert.equal(readFileSync(unit, "utf8"), readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8"));
+  assert.deepEqual(readdir(root), ["app", "catalogue.json", "node"]);
+});
+
+test("c2-b-ii-a: a Docker that reports no local digest fails with a fixed line and installs nothing", { timeout: 60_000 }, () => {
+  const { r, calls, root, unit } = setup({ DIGESTS: "none" });
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "sandboxd-install-failed no-local-digest\n");
+  assert.ok(!existsSync(path.join(root, "catalogue.json")));
+  assert.ok(!existsSync(unit));
+  assert.ok(!calls.some((c) => c.startsWith("systemctl")));
+  assert.deepEqual(readdir(root), []);
+});
+
+test("c2-b-ii-a: each failing step stops the install with its own fixed reason, before the service is touched", { timeout: 120_000 }, () => {
+  for (const [env, reason] of [[{ FAIL: "rm" }, "rm-missing"], [{ FAIL_NET: "1" }, "network-rm-missing"], [{ FAIL: "build" }, "build-launcher"], [{ FAIL: "create" }, "extract"], [{ FAIL: "cp" }, "extract"]]) {
+    const { r, calls, root } = setup(env);
+    assert.equal(r.status, 1, reason);
+    assert.equal(r.stderr, `sandboxd-install-failed ${reason}\n`);
+    assert.ok(!calls.some((c) => c.startsWith("systemctl")), reason);
+    assert.ok(!existsSync(path.join(root, "catalogue.json")), reason);
+    assert.deepEqual(readdir(root), [], reason);
+  }
+});
+
+test("c2-b-ii-a: a unit that does not start is reported, and the catalogue it was given stays checked", { timeout: 60_000 }, () => {
+  const { r, root } = setup({ SYSTEMCTL_FAIL: "enable" });
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "sandboxd-install-failed start\n");
+  assert.ok(existsSync(path.join(root, "catalogue.json")));
+});
+
+function readdir(dir) {
+  return existsSync(dir) ? spawnSync("ls", ["-A", dir], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean).filter((n) => !n.startsWith(".stage-")) : [];
+}
