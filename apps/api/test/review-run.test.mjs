@@ -289,7 +289,6 @@ test("a run store failing after the call never throws: one call, a final result,
   assert.ok(out.unstored);
 });
 
-
 test("the marker names the head and round; a redelivered timeout whose end failed finishes and reports that timeout (Codex PR399-r3)", async () => {
   const store = seeded();
   const failingFinish = store.finishOpenRun.bind(store);
@@ -335,8 +334,6 @@ test("M1.5's pre-run checks: a paused project, a run that is not queued, or no r
   assert.deepEqual(await runReview(deps(new MemoryRunStore(), call), job()), { status: "already_finished", runStatus: "missing" });
   assert.equal(calls, 0);
 });
-
-
 
 test("KK's dead-letter retry of a store failure stores the paid verdict and never calls the service again", async () => {
   const store = seeded();
@@ -402,7 +399,6 @@ test("c1 v4 (design note \"One project identity per job\"): the slug is looked u
   assert.equal((await runReview(deps(ok, call), job())).status, "succeeded");
   assert.equal(calls, 1);
 });
-
 
 test("usage the run store cannot hold (int4) is bad_reply: nothing stored, the estimate charged", async () => {
   const store = seeded();
@@ -476,7 +472,6 @@ test("Codex PR399-r1: values written are ones the store holds; the run row owns 
   // v6-2-i-a: the redelivery part of this test returns with `repeat` in v6-2-i-b.
 });
 
-
 test("Codex PR399-r2 (design note \"The event log is the lock and the ledger\"): a mismatch never ends another project's run; concurrent redeliveries charge once", async () => {
   // A first delivery naming another project writes nothing: the run stays queued and its own job still reviews it.
   const store = seeded();
@@ -489,20 +484,8 @@ test("Codex PR399-r2 (design note \"The event log is the lock and the ledger\"):
   assert.equal(store.errors.length + store.events.length + store.finished.size, 0);
   assert.equal((await runReview(deps(store, call), job())).status, "succeeded");
   assert.equal(calls, 1);
-  // Two redeliveries of a run whose worker died mid-call: only the one whose error event wins the seq charges.
-  const lost = seeded();
-  // As Postgres's unique (run_id, seq): the check and the insert are one step (MemoryRunStore awaits between them).
-  const taken = new Set();
-  const appendOnce = lost.appendEvent.bind(lost);
-  lost.appendEvent = (e) => { const k = `${e.runId}:${e.seq}`; if (taken.has(k)) return Promise.reject(new Error("run_event seq taken")); taken.add(k); return appendOnce(e); };
-  lost.runs.get("run-1").status = "running";
-  await lost.appendEvent({ runId: "run-1", seq: 1, ts: Date.now(), type: "status", payload: { status: "review-calling", headSha: HEAD, round: 0 } });
-  // Codex PR399-r3: deliveries that read the real clock are inside the marker's lease (the call's deadline plus the
-  // write lease): a worker may still be in its call, so neither writes anything.
-  const live = () => ({ ...deps(lost, call), now: Date.now });
   // v6-2-i-a: the redelivery part of this test returns with `repeat` in v6-2-i-b.
 });
-
 
 test("a row ended by another actor before the bill is settled still gets its telemetry and cost, and keeps its end", async () => {
   for (const recordFails of [false, true]) {
@@ -548,7 +531,6 @@ test("Codex PR399-r3 (2): a run cancelled or limit-stopped during its call keeps
     }
   }
 });
-
 
 test("a job refused before the marker keeps another actor's end", async () => {
   const store = seeded();
@@ -930,7 +912,6 @@ test("Codex PR408-r3 (2): a redelivered and a replayed paid bad_verdict failure 
   const call = async () => { calls++; return { status: "verdict", usage: U, verdict: { ...PASS, sha: BASE } }; };
   const first = await runReview(deps(store, call), job());
   assert.deepEqual(first, { status: "incomplete", outcome: "failed", reason: "review-bad_verdict", storeErrors: 1, usage: U });
-  const want = { status: "failed", reason: "review-bad_verdict", errorType: "provider_error", retryable: false, storeErrors: 0, usage: U };
   // v6-2-i-a: the redelivery part of this test returns with `repeat` in v6-2-i-b.
 });
 
@@ -946,20 +927,6 @@ test("Codex PR411-r1 (1): a call is sent only inside its marker's deadline (PR41
   // PR413-r3 (a): the answer timer is the full REVIEW_TIMEOUT_MS, never the time left; the deadline bounds only the send.
   assert.equal(seen.timeoutMs, REVIEW_TIMEOUT_MS);
   assert.ok(Number.isSafeInteger(seen.deadlineAt) && seen.deadlineAt <= Date.now() + REVIEW_TIMEOUT_MS, String(seen.deadlineAt));
-  // A worker stalls after its marker (in its start) past its deadline, while a redelivery past the marker's lease records
-  // `review-interrupted`, charges the estimate and ends the run. When the worker resumes it sends nothing.
-  const store = seeded();
-  let clock = 0;
-  let calls = 0;
-  const call = gated(async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; });
-  const start = store.markRunningIfOpen.bind(store);
-  store.markRunningIfOpen = async (id) => {
-    const r = await start(id);
-    const takeover = await runReview({ ...deps(store, call), now: () => Date.now() + MARKER_LEASE_MS + 1 }, job());
-    assert.equal(takeover.reason, "review-interrupted");
-    clock = REVIEW_TIMEOUT_MS;
-    return r;
-  };
   // v6-2-i-a: the redelivery part of this test returns with `repeat` in v6-2-i-b.
 });
 
@@ -1259,8 +1226,6 @@ test("Codex PR422-r2 (3): a refusal whose end committed with its reply lost is r
 // content and token, so a lost reply is the delivery's own write, and the same outcome at the same seq from another
 // delivery is never taken for it.
 
-
-
 test("PR422-r3 (c): a refusal that loses seq 1 to another delivery's refusal answers incomplete, never a throw; the replay is final", async () => {
   const store = seeded();
   const append = store.appendEvent.bind(store);
@@ -1343,24 +1308,6 @@ test("PR423-r1 (3): a delivery whose logged answer was claimed by a redelivery n
   assert.equal(out.status, "incomplete");
 });
 
-test("PR423-r1 (3): KK's retry whose claim is overtaken by another delivery's claim never starts the verdict store", async () => {
-  const store = seeded();
-  const rows = [];
-  let down = true;
-  const record = async (r) => { if (down) throw new Error("db down"); rows.push(r); };
-  const call = async () => ({ status: "verdict", usage: U, verdict: PASS });
-  const first = await runReview(deps(store, call, record), job());
-  assert.equal(first.reason, "review-store_failed");
-  down = false;
-  const append = store.appendEvent.bind(store);
-  store.appendEvent = async (e) => {
-    await append(e);
-    if (e.payload.status === "review-resumed" && e.payload.by !== RIVAL) await append({ ...e, seq: e.seq + 1, payload: { ...e.payload, by: RIVAL } });
-  };
-  const out = await runReview(deps(store, call, record), job({ storeRetry: true }));
-  assert.equal(rows.length, 0);
-  assert.equal(out.status, "incomplete");
-});
 const RIVAL = "00000000-0000-4000-8000-000000000000";
 
 test("Codex PR423-r2 (1): the verdict store's lease is judged after its ownership read, so a read that uses it up never reaches record", async () => {
@@ -1434,25 +1381,6 @@ test("Codex PR423-r2 (1): on an unknown outcome write the leases are judged afte
     assert.equal(out.status, "incomplete");
   } finally { Date.now = realNow; }
   assert.equal(rows.length, 0);
-});
-
-test("Codex PR423-r2 (1): KK's retry judges its lease after its ownership read, so a read that uses it up never reaches record", async () => {
-  const store = seeded();
-  const rows = [];
-  let down = true;
-  const record = async (r) => { if (down) throw new Error("db down"); rows.push(r); };
-  const call = async () => ({ status: "verdict", usage: U, verdict: PASS });
-  const first = await runReview(deps(store, call, record), job());
-  assert.equal(first.reason, "review-store_failed");
-  down = false;
-  // The retry runs past the earlier events' leases (as `deps` does), so it may take the run over.
-  let t = Date.now() + 3_600_000;
-  const last = store.lastEvent.bind(store);
-  // The ownership read of this retry's own claim takes the whole lease on the clock redeliveries judge it by.
-  store.lastEvent = async (id) => { const ev = await last(id); if (ev && ev.payload && ev.payload.status === "review-resumed") t += RESUME_LEASE_MS; return ev; };
-  const out = await runReview({ ...deps(store, call, record), now: () => t }, job({ storeRetry: true }));
-  assert.equal(rows.length, 0);
-  assert.equal(out.status, "incomplete");
 });
 
 test("Codex PR423-r3 (1): a row cancelled or limit-stopped after the start sends no request line through the real client", async () => {

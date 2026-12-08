@@ -280,6 +280,9 @@ const errorTypeOf = (o: Outcome): RunErrorType => (ERROR_TYPES.has(o.payload.err
  * failure but `review-verdict-invalid`, PR422-r1) does the run record `review-stored`. Any other answer (another run's
  * verdict for that commit and round, or `review-verdict-invalid`) leaves the error as the run's outcome.
  */
+// v6-2-i-a (pre-review low 3): `settle`'s `finish`, `errorRow` and `storeErr` parameters, its error-verdict branch,
+// `ReviewRunJob.storeRetry` and `RESUMED` are used only by the redelivery path; they are kept for v6-2-i-b, which restores
+// their callers, and are unreachable from the first delivery in this part.
 async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st: State, errs: Errs, finish = true, errorRow = true, storeErr = false, heldUntil = Number.POSITIVE_INFINITY): Promise<{ seq: number; ended: boolean; outcome: Outcome } | null> {
   const { store } = deps;
   // Pre-review 1 of the PR422-r1 fix (medium 2): the verdict store has no fence of its own, so it is written only while
