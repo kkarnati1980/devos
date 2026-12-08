@@ -14,9 +14,12 @@ export const OPEN_RUN_STATUSES: readonly RunStatus[] = Object.freeze(["queued", 
 export function assertRunId(runId: unknown): asserts runId is string {
   if (typeof runId !== "string" || runId.length === 0) throw new Error("run-id-required");
 }
-/** Refuses a telemetry turn that is not a non-negative safe integer before a once-only write (an `undefined` turn would drop the turn predicate). */
+/** The largest value of a Postgres int4 column (run_telemetry's turn and token counts). */
+const INT4_MAX = 2_147_483_647;
+const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= INT4_MAX;
+/** Refuses a telemetry turn that is not an int4 count before a once-only write (an `undefined` turn would drop the turn predicate). */
 export function assertTurn(turn: unknown): asserts turn is number {
-  if (typeof turn !== "number" || !Number.isSafeInteger(turn) || turn < 0) throw new Error("turn-not-a-count");
+  if (!isCount(turn)) throw new Error("turn-not-a-count");
 }
 /**
  * Refuses a non-attempt error type (M1.5 behaviour 13: `policy_denied`, `budget_exceeded`, `cancelled`; the engine's own
@@ -41,6 +44,10 @@ export function telemetrySnapshot(usage: TurnUsage): Readonly<TurnUsage> {
   if (toolResultBytes !== undefined) snap.toolResultBytes = toolResultBytes as number;
   if (tag !== undefined) snap.tag = tag as string;
   assertTurn(snap.turn);
+  // The counts fit run_telemetry's int4 columns and its non-negative check in both stores, so a bad count is refused
+  // before the lock, never by the database inside the transaction (pre-review low).
+  for (const n of [snap.inputTokens, snap.outputTokens, snap.cacheReadTokens, snap.cacheWriteTokens, snap.contextTokens]) if (!isCount(n)) throw new Error("usage-not-a-count");
+  if (snap.toolResultBytes !== undefined && !isCount(snap.toolResultBytes)) throw new Error("usage-not-a-count");
   return Object.freeze(snap);
 }
 /** Refuses an end status that would leave the row open. */
@@ -108,9 +115,9 @@ export interface RunStore {
   recordError(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<void>;
   /**
    * Inserts the run's telemetry row for `usage.turn` only while the run has none for that turn, checked and inserted as one
-   * step that concurrent calls for the same run cannot interleave. Resolves true when this call inserted the row, false
-   * when one existed (nothing is written). A missing or empty run id, or a turn that is not a non-negative integer, is
-   * refused before any write (M3.4-c2-a-v6-2a).
+   * step that concurrent calls for the same run and turn cannot interleave. Resolves true when this call inserted the row, false
+   * when one existed (nothing is written). The caller's value is read once (`telemetrySnapshot`). A missing or empty run
+   * id, or a turn or count that is not an int4 count, is refused before any write (M3.4-c2-a-v6-2a).
    */
   addTelemetryOnce(runId: string, usage: TurnUsage): Promise<boolean>;
   /**

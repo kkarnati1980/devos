@@ -157,7 +157,8 @@ export class PrismaRunStore implements RunStore {
   /** As `addCostOnce`: a per-run advisory lock (its own key), then the check and the insert in one READ COMMITTED transaction. */
   async recordErrorOnce(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<boolean> {
     assertRunId(runId);
-    // Checked before the lock, so a run that already has a row refuses it as the insert's database check would (pre-review).
+    // Checked before the lock with the engine's NOT_AN_ATTEMPT (stricter than the database check, which omits `cancelled`),
+    // so a run that already has a row refuses it too.
     assertAttemptType(type, countsAsAttempt);
     return this.tx(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('devos:run_error_once:' || (${runId}::uuid)::text, 0))`;

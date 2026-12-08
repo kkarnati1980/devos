@@ -310,6 +310,8 @@ test("DB: addTelemetryOnce and recordErrorOnce wait on their per-run lock, whate
   u.searchParams.set("options", "-c default_transaction_isolation=serializable");
   const strict = createDb(u.toString());
   try {
+    const [{ v }] = await strict.$queryRaw`SELECT current_setting('default_transaction_isolation') AS v`;
+    assert.equal(v, "serializable");
     const store = new PrismaRunStore(strict);
     const usage = { turn: 1, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, contextTokens: 1, tag: "review" };
     const cases = [
@@ -366,6 +368,10 @@ test("DB: an insert that fails after the lock writes nothing, and a later valid 
   await assert.rejects(store.addTelemetryOnce(missing, u));
   await assert.rejects(store.recordErrorOnce(missing, "timeout", "x", false, true));
   assert.deepEqual([await db.runTelemetry.count(), await db.runError.count()], before);
+  // The same run after a failure inside its own lock: a tag the database's format check refuses fails the insert after the
+  // lock and the check, rolls back and releases that run's lock, and the next valid call for the same run and turn inserts.
+  await assert.rejects(store.addTelemetryOnce(f.runId, { ...u, tag: "Bad Tag" }));
+  assert.equal(await db.runTelemetry.count({ where: { runId: f.runId } }), 0);
   assert.equal(await store.addTelemetryOnce(f.runId, u), true);
   assert.equal(await store.recordErrorOnce(f.runId, "timeout", "x", false, true), true);
   // `cancelled` counted as an attempt is refused before the lock, whether or not the run has a row.

@@ -21,7 +21,8 @@ test("addTelemetryOnce: a row from addTelemetry counts; another turn or run is i
   assert.equal(await s.addTelemetryOnce("r1", usage(2)), true);
   assert.equal(await s.addTelemetryOnce("r2", usage(1)), true);
   for (const bad of [undefined, ""]) await assert.rejects(s.addTelemetryOnce(bad, usage(1)), /run-id-required/);
-  for (const turn of [undefined, -1, 1.5, "1"]) await assert.rejects(s.addTelemetryOnce("r3", { ...usage(1), turn }), /turn-not-a-count/);
+  for (const turn of [undefined, -1, 1.5, "1", 2 ** 31]) await assert.rejects(s.addTelemetryOnce("r3", { ...usage(1), turn }), /turn-not-a-count/);
+  for (const bad of [{ inputTokens: -1 }, { outputTokens: Number.NaN }, { contextTokens: 2 ** 31 }, { toolResultBytes: -5 }]) await assert.rejects(s.addTelemetryOnce("r3", { ...usage(1), ...bad }), /usage-not-a-count/);
   assert.deepEqual(s.telemetry.map((t) => [t.runId, t.turn]), [["r1", 1], ["r1", 2], ["r2", 1]]);
 });
 
