@@ -1709,3 +1709,20 @@ test("pre-review 1 of the PR422-r1 fix (medium 1): a refusal overtaken on a row 
   assert.equal(store.runs.get("run-1").status, "cancelled");
   assert.equal(store.costs.length, 1);
 });
+
+test("pre-review 2 of the PR422-r1 fix (medium): an unknown outcome write stores nothing once that outcome's own lease has passed", async () => {
+  const store = seeded();
+  const append = store.appendEvent.bind(store);
+  const last = store.lastEvent.bind(store);
+  let t = Date.now() + 3_600_000;
+  // The outcome append commits but its reply is lost; the read-backs fail while the delivery is suspended past the lease
+  // a redelivery would judge that committed event by.
+  store.appendEvent = async (e) => { if (e.seq === 2) { await append(e); throw new Error("reply lost"); } return append(e); };
+  let readsDown = false;
+  store.lastEvent = async (id) => { if (readsDown) { t += RESUME_LEASE_MS + 1; throw new Error("store-down"); } return last(id); };
+  const rows = [];
+  const call = async () => { readsDown = true; return { status: "verdict", usage: U, verdict: PASS }; };
+  const out = await runReview({ ...deps(store, call, async (r) => { rows.push(r); }), now: () => t }, job());
+  assert.equal(out.status, "incomplete");
+  assert.equal(rows.length, 0);
+});

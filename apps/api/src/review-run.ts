@@ -18,10 +18,10 @@ export function reviewTag(kind: ReviewCallKind): "review" | "standard_selection"
 
 export interface ReviewRunDeps extends Omit<ReviewJobDeps, "call"> {
   /**
-   * Design note "A call is sent only inside its marker's deadline" (Codex PR411-r1 (1)): the one review call, given the
-   * time left before the marker's deadline (`timeoutMs`, at most c1's `REVIEW_TIMEOUT_MS`, at least 1). It must never send
-   * the request after that many milliseconds from its own start (c2-b wires `requestReview(socket, req, { timeoutMs })`,
-   * whose deadline is also checked before the request is written, so a late connect answers `not_sent`).
+   * Design note "A call is sent only inside its marker's deadline" (Codex PR411-r1 (1)) and PR413-r3 (a): the one review
+   * call, with `timeoutMs = REVIEW_TIMEOUT_MS` (the answer window, counted from the write) and `deadlineAt`, the marker's
+   * `ts + REVIEW_TIMEOUT_MS`, which bounds only the send (c2-b wires `requestReview(socket, req, { timeoutMs, deadlineAt })`,
+   * which checks it before the request is written, so a late connect answers `not_sent`).
    */
   call: (req: ReviewRequest, opts: { timeoutMs: number; deadlineAt: number }) => Promise<ReviewCallResult>;
   /** The delivery's own monotonic clock in milliseconds, which times the marker's deadline (default `performance.now`; tests move it). */
@@ -295,8 +295,9 @@ const errorTypeOf = (o: Outcome): RunErrorType => (ERROR_TYPES.has(o.payload.err
  * (Codex PR403-r1): the end is M1.5's conditional `finishOpenRun`, the only end this module writes, so a row cancelled
  * or limit-stopped during the call keeps that end (its bill is still settled) and a `failed` row is never rewritten. An
  * error carrying a paid verdict (`store_failed`) retries that store after its bill and before its error row only under KK's
- * retry (`storeRetry`, c2-a-v6-2): only when `record` accepts it does the run record `review-stored` and end `succeeded`. Any refusal, `review-verdict-exists`
- * included (another run may hold that commit and round), leaves the error as the run's outcome.
+ * retry (`storeRetry`, c2-a-v6-2): only when the store then holds this very verdict (accepted, or read back after any
+ * failure but `review-verdict-invalid`, PR422-r1) does the run record `review-stored`. Any other answer (another run's
+ * verdict for that commit and round, or `review-verdict-invalid`) leaves the error as the run's outcome.
  */
 async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st: State, errs: Errs, finish = true, errorRow = true, storeErr = false, heldUntil = Number.POSITIVE_INFINITY): Promise<{ seq: number; ended: boolean; outcome: Outcome } | null> {
   const { store } = deps;
@@ -570,7 +571,9 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     // Pre-review 1 of v6-2 (low 4): a delivery that cannot tell whether it still holds the marker stores the verdict
     // directly only while the marker's lease, on the wall clock, still covers it.
     let held = false;
-    try { held = Date.now() < markerTs + MARKER_LEASE_MS; } catch { held = false; }
+    // Pre-review 2 of the PR422-r1 fix (medium): if the outcome did commit, a redelivery takes it over once that event's
+    // lease has passed, so the store is tried only while both leases hold (note (b) of "The verdict store decides").
+    try { held = Date.now() < markerTs + MARKER_LEASE_MS && (deps.now ?? Date.now)() < heldUntil; } catch { held = false; }
     if (unstored && held && (await storeVerdict(deps, unstored)) === true) errs.stored = true;
     return incomplete();
   }
@@ -791,7 +794,8 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
 /**
  * KK's retry of an ended run whose error still carries its paid verdict: store it (`record`, M3.4-b, parses it for its
  * head), then its `review-stored` event. The row keeps its end (design note "A row is ended once, while it is open"); a
- * refusal, `review-verdict-exists` included, is the final `review-store_failed` failure carrying the verdict.
+ * store that does not hold this very verdict afterwards (another run's verdict, or `review-verdict-invalid`) is the final
+ * `review-store_failed` failure carrying the verdict.
  */
 async function storeUnstored(deps: ReviewRunDeps, runId: string, seq: number, logged: Outcome, unstored: Unstored, endedAs: "succeeded" | "failed" | "cancelled" | "limit_hit"): Promise<ReviewRunResult> {
   const { store } = deps;
