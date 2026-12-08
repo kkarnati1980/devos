@@ -1,0 +1,8 @@
+{
+  "images": { "builder": "ghcr.io/devos/sandbox-agent", "tester": "ghcr.io/devos/sandbox-agent", "architect": "ghcr.io/devos/sandbox-agent" },
+  "proxyImage": "ghcr.io/devos/sandbox-egress",
+  "hosts": { "builder": ["registry.npmjs.org"], "tester": ["registry.npmjs.org"], "architect": [] },
+  "caps": { "wallMinutes": 45, "memoryMb": 2048, "cpus": 2, "pids": 512, "concurrent": 2 },
+  "worktreeRoot": "/srv/devos/worktrees",
+  "modelKeyFile": "/root/.devos/sandbox/model-key"
+}
