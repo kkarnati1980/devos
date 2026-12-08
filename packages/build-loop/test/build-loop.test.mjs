@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   planModules, createSchedule, nextAssignments, taskEnded, assignWriter, addReader, release, markDirty, cleanupPlan,
-  canWritePath, isIntegrationPath, makeHandoff, renderHandoff, BuildLoopError, DEFAULT_LANES, MAX_LANES,
+  canWritePath, isIntegrationPath, makeHandoff, renderHandoff, BuildLoopError, PlanError, DEFAULT_LANES, MAX_LANES,
 } from "../dist/index.js";
 
 const mod = (id, ...dependsOn) => ({ id, dependsOn });
@@ -30,6 +30,11 @@ test("AT2 a cycle, self-dependency, missing dependency or duplicate fails before
     [{ modules: [] }, "bad_input"],
     [{ modules: [mod("../etc")] }, "bad_input"],
     [{ modules: [mod("a")], done: ["a"] }, "bad_input"],
+    [{ modules: [mod("__proto__")] }, "bad_input"],
+    [{ modules: [mod("constructor")] }, "bad_input"],
+    [{ modules: [mod("a", "__proto__")] }, "bad_input"],
+    [{ modules: [mod("task.lock")] }, "bad_input"],
+    [{ modules: [mod("task.")] }, "bad_input"],
   ];
   for (const [input, c] of cases) {
     let launched = 0;
@@ -38,6 +43,7 @@ test("AT2 a cycle, self-dependency, missing dependency or duplicate fails before
       for (const _ of nextAssignments(s).assignments) launched++;
     }, code(c));
     assert.equal(launched, 0, `no launch for ${c}`);
+    assert.throws(() => planModules(input), (e) => e instanceof PlanError && e instanceof BuildLoopError && e.code === c);
   }
   assert.throws(() => planModules({ modules: [mod("a", "c"), mod("b", "a"), mod("c", "b")] }),
     (e) => code("dependency_cycle")(e) && JSON.stringify(e.detail.cycle) === JSON.stringify(["a", "c", "b", "a"]));
@@ -72,6 +78,13 @@ test("AT4 two writers cannot share a worktree; readers can; only the holder rele
   assert.equal(assignWriter(freed, "worktrees/m1", "builder-2")["worktrees/m1"].writer, "builder-2");
   assert.equal(reg["worktrees/m1"].writer, "builder-1", "the earlier state is unchanged");
   assert.throws(() => assignWriter({}, "../m1", "builder-1"), code("bad_path"));
+  assert.throws(() => assignWriter({}, "__proto__", "builder-1"), code("bad_path"));
+  const callers = { "worktrees/a": { writer: "b1", readers: ["r1"], dirty: false } };
+  const next = assignWriter(callers, "worktrees/b", "b2");
+  assert.ok(!Object.isFrozen(callers["worktrees/a"]) && !Object.isFrozen(callers["worktrees/a"].readers), "the caller's entries are not frozen");
+  callers["worktrees/a"].readers.push("r2");
+  assert.deepEqual(next["worktrees/a"].readers, ["r1"], "the result shares no object with the caller");
+  assert.ok(Object.isFrozen(next["worktrees/a"]));
   assert.throws(() => release(freed, "worktrees/m1", null), code("bad_input"));
   assert.throws(() => release({}, "worktrees/toString", "builder-1"), code("not_holder"));
 });
@@ -160,6 +173,7 @@ test("AT9 handoff format: valid fields render; bad fields are refused; text cann
   assert.ok(Object.isFrozen(h) && Object.isFrozen(h.tests) && Object.isFrozen(h.tests[0]));
   const out = renderHandoff(h);
   assert.ok(out.startsWith("## Handoff: M9.1\n"));
+  for (const id of ["a", "M3.2", "m-1_x"]) assert.doesNotThrow(() => makeHandoff({ ...fields, moduleId: id, branch: `build/${id}` }));
   assert.ok(out.includes(`- Head: \`${SHA}\``));
   assert.ok(out.includes("- Tests: 2 run, 1 exited 0"));
   assert.equal(out.split("</handoff-data>").length, 2, "only the real closing tag");
@@ -169,7 +183,7 @@ test("AT9 handoff format: valid fields render; bad fields are refused; text cann
   const bads = [
     { headSha: SHA.toUpperCase() }, { headSha: "abc" }, { tests: [] }, { tests: [{ command: "x", exitCode: 1.5 }] },
     { tests: [{ command: "x", exitCode: "0" }] }, { summary: "x".repeat(4001) }, { summary: "" },
-    { openItems: Array(21).fill("x") }, { tests: new Array(3) }, { openItems: new Array(2) }, { branch: "a/../b" }, { moduleId: "../x" }, { deadlocked: "no" },
+    { openItems: Array(21).fill("x") }, { tests: new Array(3) }, { openItems: new Array(2) }, { branch: "a/../b" }, { branch: "build/x.lock" }, { branch: "build/x." }, { branch: "build/.x" }, { branch: "a@{b" }, { moduleId: "../x" }, { deadlocked: "no" },
   ];
   for (const b of bads) assert.throws(() => makeHandoff({ ...fields, ...b }), code("bad_handoff"), JSON.stringify(b).slice(0, 60));
   assert.throws(() => renderHandoff({ ...fields, headSha: "nope" }), code("bad_handoff"));

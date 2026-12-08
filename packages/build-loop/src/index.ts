@@ -25,6 +25,14 @@ export class BuildLoopError extends Error {
   }
 }
 
+/** The planner's typed failure (contract: `PlanError`); every planner error is one, with the same codes. */
+export class PlanError extends BuildLoopError {
+  constructor(code: BuildLoopErrorCode, message: string, detail: Record<string, unknown> = {}) {
+    super(code, message, detail);
+    this.name = "PlanError";
+  }
+}
+
 function deepFreeze<T>(value: T): T {
   if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
     Object.freeze(value);
@@ -37,11 +45,25 @@ const MAX_MODULES = 500;
 const MAX_DEPS = 100;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
+// Names that would hit an inherited accessor or method when used as a plain-object key.
+const RESERVED_IDS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype", "hasOwnProperty", "toString", "valueOf"]);
+
+/** Rule 4a: an id is used as an object key, a path segment and a git branch component, so it must be valid as all three. */
+function validId(id: unknown): id is string {
+  return typeof id === "string" && ID_RE.test(id) && !id.includes("..") && !id.endsWith(".") && !id.endsWith(".lock") && !RESERVED_IDS.has(id);
+}
+
 function checkId(id: unknown, what: string): string {
-  if (typeof id !== "string" || !ID_RE.test(id) || id.includes("..")) {
-    throw new BuildLoopError("bad_input", `${what} must be a module id (letters, digits, . _ -; max 64; no "..")`, { value: String(id) });
+  if (!validId(id)) {
+    throw new BuildLoopError("bad_input", `${what} must be an id (letters, digits, . _ -; max 64; no "..", no trailing "." or ".lock")`, { value: String(id) });
   }
   return id;
+}
+
+/** git check-ref-format --branch rules for the names this package builds or accepts. */
+function validBranch(b: unknown): b is string {
+  if (typeof b !== "string" || !BRANCH_RE.test(b) || b.includes("..") || b.includes("@{") || b.endsWith(".") || b.endsWith("/")) return false;
+  return b.split("/").every((c) => c.length > 0 && !c.startsWith(".") && !c.endsWith(".lock"));
 }
 
 // ---------------------------------------------------------------- planner (rules 1–2)
@@ -61,24 +83,33 @@ export interface Plan {
 }
 
 export function planModules(input: PlanInput): Plan {
+  try {
+    return planInner(input);
+  } catch (e) {
+    if (e instanceof BuildLoopError && !(e instanceof PlanError)) throw new PlanError(e.code, e.message, { ...e.detail });
+    throw e;
+  }
+}
+
+function planInner(input: PlanInput): Plan {
   if (input === null || typeof input !== "object" || !Array.isArray(input.modules)) {
-    throw new BuildLoopError("bad_input", "input.modules must be an array");
+    throw new PlanError("bad_input", "input.modules must be an array");
   }
   if (input.modules.length === 0 || input.modules.length > MAX_MODULES) {
-    throw new BuildLoopError("bad_input", `a plan has 1–${MAX_MODULES} modules`);
+    throw new PlanError("bad_input", `a plan has 1–${MAX_MODULES} modules`);
   }
   const doneIn = input.done ?? [];
-  if (!Array.isArray(doneIn)) throw new BuildLoopError("bad_input", "input.done must be an array");
+  if (!Array.isArray(doneIn)) throw new PlanError("bad_input", "input.done must be an array");
   const done = new Set(Array.from(doneIn as readonly unknown[], (d) => checkId(d, "done id")));
 
   const ids: string[] = [];
   const deps = new Map<string, string[]>();
   for (const m of input.modules) {
-    if (m === null || typeof m !== "object") throw new BuildLoopError("bad_input", "each module must be an object");
+    if (m === null || typeof m !== "object") throw new PlanError("bad_input", "each module must be an object");
     const id = checkId(m.id, "module id");
-    if (deps.has(id)) throw new BuildLoopError("duplicate_module", `module ${id} is listed twice`, { module: id });
+    if (deps.has(id)) throw new PlanError("duplicate_module", `module ${id} is listed twice`, { module: id });
     if (!Array.isArray(m.dependsOn) || m.dependsOn.length > MAX_DEPS) {
-      throw new BuildLoopError("bad_input", `module ${id}: dependsOn must be an array of at most ${MAX_DEPS} ids`, { module: id });
+      throw new PlanError("bad_input", `module ${id}: dependsOn must be an array of at most ${MAX_DEPS} ids`, { module: id });
     }
     const list = [...new Set(Array.from(m.dependsOn as readonly unknown[], (d) => checkId(d, `module ${id} dependency`)))];
     ids.push(id);
@@ -87,13 +118,13 @@ export function planModules(input: PlanInput): Plan {
 
   const inPlan = new Set(ids);
   for (const id of ids) {
-    if (done.has(id)) throw new BuildLoopError("bad_input", `module ${id} is both planned and done`, { module: id });
+    if (done.has(id)) throw new PlanError("bad_input", `module ${id} is both planned and done`, { module: id });
   }
   for (const id of ids) {
     for (const d of deps.get(id)!) {
-      if (d === id) throw new BuildLoopError("dependency_cycle", `module ${id} depends on itself`, { cycle: [id, id] });
+      if (d === id) throw new PlanError("dependency_cycle", `module ${id} depends on itself`, { cycle: [id, id] });
       if (!inPlan.has(d) && !done.has(d)) {
-        throw new BuildLoopError("missing_dependency", `module ${id} depends on ${d}, which is neither planned nor done`, { module: id, dependency: d });
+        throw new PlanError("missing_dependency", `module ${id} depends on ${d}, which is neither planned nor done`, { module: id, dependency: d });
       }
     }
   }
@@ -118,7 +149,7 @@ export function planModules(input: PlanInput): Plan {
   }
 
   if (order.length !== ids.length) {
-    throw new BuildLoopError("dependency_cycle", "the modules' dependencies form a cycle", { cycle: findCycle(ids.filter((id) => remaining.get(id)! > 0).sort(), planDeps) });
+    throw new PlanError("dependency_cycle", "the modules' dependencies form a cycle", { cycle: findCycle(ids.filter((id) => remaining.get(id)! > 0).sort(), planDeps) });
   }
   return deepFreeze({ order, deps: Object.fromEntries(planDeps), done: [...done].sort() });
 }
@@ -288,14 +319,22 @@ export function normalisePath(path: unknown): string {
     throw new BuildLoopError("bad_path", "a path must be relative, with forward slashes only", { path });
   }
   const segments = path.split("/");
-  if (segments.some((s) => s === "" || s === "." || s === "..")) {
+  if (segments.some((s) => s === "" || s === "." || s === ".." || s === "__proto__")) {
     throw new BuildLoopError("bad_path", "a path may not have empty, . or .. segments", { path });
   }
   return segments.join("/");
 }
 
+// Rule 10: every entry is copied, so freezing the result never freezes (or shares) the caller's objects.
+function copyEntry(wt: WorktreeState): WorktreeState {
+  return { writer: wt.writer, readers: Array.isArray(wt.readers) ? [...wt.readers] : (wt.readers as never), dirty: wt.dirty };
+}
+
 function put(reg: Worktrees, path: string, wt: WorktreeState): Worktrees {
-  return deepFreeze({ ...reg, [path]: { writer: wt.writer, readers: [...wt.readers], dirty: wt.dirty } });
+  const out: Record<string, WorktreeState> = {};
+  for (const k of Object.keys(reg)) if (k !== path) out[k] = copyEntry(reg[k]!);
+  out[path] = copyEntry(wt);
+  return deepFreeze(out);
 }
 
 export function assignWriter(reg: Worktrees, path: string, agent: string): Worktrees {
@@ -363,7 +402,7 @@ export function canWritePath(path: unknown, actor: unknown, integrationOwner: st
   } catch {
     return false; // rule 6: refused for everyone
   }
-  if (typeof actor !== "string" || !ID_RE.test(actor)) return false;
+  if (!validId(actor)) return false;
   return !isIntegrationPath(p) || actor === integrationOwner;
 }
 
@@ -403,7 +442,7 @@ export function makeHandoff(fields: Handoff): Handoff {
     throw new BuildLoopError("bad_handoff", "moduleId must be a module id");
   }
   const branch = fields.branch;
-  if (typeof branch !== "string" || !BRANCH_RE.test(branch) || branch.includes("..") || branch.includes("//") || branch.endsWith("/")) {
+  if (!validBranch(branch)) {
     throw new BuildLoopError("bad_handoff", "branch must be a plain branch name");
   }
   if (typeof fields.headSha !== "string" || !SHA_RE.test(fields.headSha)) throw new BuildLoopError("bad_handoff", "headSha must be 40 lowercase hex characters");
