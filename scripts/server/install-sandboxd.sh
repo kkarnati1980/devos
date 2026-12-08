@@ -61,7 +61,12 @@ HALT=0
 # Pre-review of c2-b-ii-a-1b (medium 2): a write to a closed or dead stderr never decides whether the halt runs: SIGPIPE
 # is ignored for the whole script, and every fixed line is best effort.
 trap '' PIPE
-say() { printf '%s\n' "$1" >&2 2>/dev/null || true; }
+# Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
+# has applied (`d … >/dev/null 2>&1`, `swap 2>/dev/null`), so the fixed lines never go to fd 2 there: the script's own
+# stderr is duplicated once, here, as fd 8, and `say` writes only to it (best effort: a closed stderr leaves no fd 8).
+# (Bash, not in POSIX mode, keeps running when this redirection fails: a closed stderr leaves fd 8 unset.)
+exec 8>&2 || true
+say() { printf '%s\n' "$1" >&8 2>/dev/null || true; }
 # Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
 fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; [ "$HALT" = 0 ] || halt; exit 1; }
 # Runs a Docker call with a time limit; its output is never printed (it could quote image config).
@@ -135,6 +140,21 @@ command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 
 # Staging lives beside the target so the final swap is a rename on one filesystem; made after the lock (a second install
 # never removes the first one's staging).
+cleanup() {
+  # Pre-review of the PR428-r2 fix (low 1): nothing in the EXIT trap decides the exit status.
+  set +e
+  trap '' INT TERM HUP
+  # Pre-review 3 (low 4): an exit after the stop that did not go through `fail` still halts.
+  if [ "$HALT" = 1 ]; then say "sandboxd-install-failed unexpected-exit"; halt; fi
+  [ -z "$STAGE" ] || rm -rf "$STAGE" 2>/dev/null
+  # Codex PR426-r3 (3): only a container this install created, by its own name, is removed.
+  if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
+  if [ "$INSTALLED" = 0 ] && [ -n "$BUILD" ]; then d 60 rmi "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
+}
+# Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
+STAGE=""
+BUILD=""
+trap cleanup EXIT
 STAGE="$(mktemp -d "$ROOT/.stage-XXXXXX" 2>/dev/null)" || fail setup
 # PR424-r1 (3): an empty client configuration, inside the staging directory (removed on exit).
 mkdir -m 0700 "$STAGE/docker-config" 2>/dev/null || fail setup
@@ -143,17 +163,8 @@ export DOCKER_CONFIG="$STAGE/docker-config"
 # its own (`:i-<build>`), so the names the running launcher's catalogue pins (`name@sha256:<old>`) stay resolvable through
 # a failed install. The previous install's tags are removed only after a good install; a failed install
 # removes its own tags here.
-BUILD="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
-cleanup() {
-  # Pre-review of the PR428-r2 fix (low 1): nothing in the EXIT trap decides the exit status.
-  set +e
-  trap '' INT TERM HUP
-  rm -rf "$STAGE" 2>/dev/null
-  # Codex PR426-r3 (3): only a container this install created, by its own name, is removed.
-  if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
-  if [ "$INSTALLED" = 0 ]; then d 60 rmi "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
-}
-trap cleanup EXIT
+BUILD="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
+[[ "$BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || fail setup
 # Pre-review 2 (low): a signal is a failure too, so after the stop it halts like any other.
 trap 'fail interrupted' INT TERM HUP
 

@@ -33,6 +33,8 @@ echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG others=$(e
 [ "$1" = "$FAIL" ] && exit 1
 # KILL_AT_OLD_RMI: the installer is sent SIGTERM while it releases the previous install's tags (after the record).
 if [ "$1" = rmi ] && [ -n "$KILL_AT_OLD_RMI" ]; then case "$*" in *i-20261201000000-0000abcd*) kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1 ;; esac; fi
+# KILL_AT_BUILD: SIGTERM to the installer during the first build, a call made under \`d … >/dev/null 2>&1\`.
+if [ "$1" = build ] && [ -n "$KILL_AT_BUILD" ]; then kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1; fi
 if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) exit 1 ;; esac; fi
 [ "$1" = network ] && [ -n "$FAIL_NET" ] && exit 1
 if [ "$1" = network ] && [ "$5" = devos-sb-egress ]; then
@@ -118,7 +120,10 @@ exit 0
   // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default).
   // With -s (the RuntimeDirectory's extended entries, Codex PR426-r2 (1)) it prints RUNDIR_ACL_OUT instead.
   writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
-  for (const f of ["docker", "systemctl", "getfacl"]) chmodSync(path.join(bin, f), 0o755);
+  // A fake install(1): KILL_AT_INSTALL sends SIGTERM to the installer while it installs the unit inside a group whose
+  // stderr goes to /dev/null (pre-review 3 of c2-b-ii-a-1b-i, medium); otherwise it is the real install.
+  writeFileSync(path.join(bin, "install"), `#!/bin/sh\n[ -n "$KILL_AT_INSTALL" ] && kill -TERM "$PPID" && sleep 1\nexec /usr/bin/install "$@"\n`);
+  for (const f of ["docker", "systemctl", "getfacl", "install"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails
   // its case by name instead of holding the worker (node:test's own limit cannot interrupt a synchronous body, so this one
@@ -610,4 +615,27 @@ test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for th
   }
   // The halt runs no restart sweep in this part (c2-b-ii-a-1b-ii adds it): no listing of labelled objects.
   assert.ok(!ok.calls.some((c) => c.startsWith("docker ps") || c.startsWith("docker network ls")));
+});
+
+test("c2-b-ii-a-1b-i (pre-review 3): a signal inside a redirected call still prints its fixed lines; no staging is left", { timeout: 120_000 }, () => {
+  const stages = (root) => (existsSync(root) ? spawnSync("ls", ["-A", root], { encoding: "utf8" }).stdout.split("\n").filter((n) => n.startsWith(".stage-")) : []);
+  // After the stop: the unit is installed inside `{ … } 2>/dev/null`.
+  const late = setup({ KILL_AT_INSTALL: "1" }, seedPrevious);
+  assert.equal(late.r.status, 1);
+  assert.equal(late.r.stderr, "sandboxd-install-failed interrupted\nsandboxd-install-halted\n");
+  assert.ok(!existsSync(late.unit));
+  assert.deepEqual(stages(late.root), []);
+  // Before the stop: a build runs under `d … >/dev/null 2>&1`; nothing is stopped.
+  const early = setup({ KILL_AT_BUILD: "1" }, seedPrevious);
+  assert.equal(early.r.status, 1);
+  assert.equal(early.r.stderr, "sandboxd-install-failed interrupted\n");
+  assert.ok(!sysCalls(early.calls).length);
+  assert.deepEqual(stages(early.root), []);
+  // A good install and an early failure leave no staging directory either.
+  const good = setup({}, seedPrevious);
+  assert.equal(good.r.status, 0, good.r.stderr);
+  assert.deepEqual(stages(good.root), []);
+  const noDigest = setup({ DIGESTS: "none" });
+  assert.equal(noDigest.r.status, 1);
+  assert.deepEqual(stages(noDigest.root), []);
 });
