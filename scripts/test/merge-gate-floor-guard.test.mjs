@@ -332,11 +332,19 @@ test("B11 (pre-review) a red workflow named floor-guard from another file is nev
 });
 
 test("B11b GI-3b (Codex PR409-r3) a red check run is set aside only through its own workflow run's check suite", async () => {
-  // A second red "floor-guard" check from another workflow's suite is never set aside by valid Keeps.
+  // A second red "floor-guard" check from another real workflow's suite (ci.yml, suite 909) is never set aside.
   let f = redGuard({ comments: [passComment(keeps(HITS))] });
+  f.state.workflowRuns = f.state.workflowRuns.map((w) => (w.path === ".github/workflows/ci.yml" ? { ...w, check_suite_id: 909 } : w));
   f.state.checkRuns.push({ name: "floor-guard", check_suite: { id: 909 }, status: "completed", conclusion: "failure" });
   let r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
   assert.equal(r.code, 1, "a same-named red check from another suite refuses");
+  assert.ok(r.reasons.some((x) => x.includes('check "floor-guard" concluded failure')), r.reasons.join("; "));
+  assert.equal(merges(f), 0);
+  // With no floor-guard.yml run on the head at all, a red floor-guard check has no run to belong to: not set aside.
+  f = redGuard({ comments: [passComment(keeps(HITS))] });
+  f.state.workflowRuns = f.state.workflowRuns.filter((w) => w.path !== ".github/workflows/floor-guard.yml");
+  r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
+  assert.equal(r.code, 1, "no floor-guard.yml run: the red floor-guard check is not set aside");
   assert.ok(r.reasons.some((x) => x.includes('check "floor-guard" concluded failure')), r.reasons.join("; "));
   assert.equal(merges(f), 0);
   // While unbound, a red ci-gate check with no suite id is not the aggregator's own and is never set aside.

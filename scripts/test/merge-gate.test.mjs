@@ -204,12 +204,16 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app (Codex PR409-r
     { name: "floor-guard", status: "completed", conclusion: "success" },
     over,
   ];
-  let f = fakeGitHub({ checkRuns: green({ name: "ci-gate", app: { id: 999 }, status: "completed", conclusion: "success" }) });
+  // The impostors sit in ci-gate.yml's own suite (503), so the pin in the required-check loop is what refuses them.
+  let f = fakeGitHub({ checkRuns: green({ name: "ci-gate", app: { id: 999 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" }) });
   let r = await run(f);
   assert.equal(r.code, 1, "a ci-gate success from another app does not count");
+  assert.ok(r.reasons.some((x) => x.includes('required check "ci-gate" has not reported on the head SHA from app 15368')), r.reasons.join("; "));
   assert.equal(merges(f).length, 0);
-  f = fakeGitHub({ checkRuns: green({ name: "ci-gate", status: "completed", conclusion: "success" }) });
-  assert.equal((await run(f)).code, 1, "a ci-gate success with no app does not count");
+  f = fakeGitHub({ checkRuns: green({ name: "ci-gate", check_suite: { id: 503 }, status: "completed", conclusion: "success" }) });
+  r = await run(f);
+  assert.equal(r.code, 1, "a ci-gate success with no app does not count");
+  assert.ok(r.reasons.some((x) => x.includes('required check "ci-gate" has not reported on the head SHA from app 15368')), r.reasons.join("; "));
   f = fakeGitHub({ checkRuns: [...green({ name: "ci-gate", app: { id: 999 }, status: "completed", conclusion: "success" }), { name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" }] });
   assert.equal((await run(f)).code, 0, "the GitHub Actions ci-gate counts");
   // Codex PR409-r2: app 15368 is every Actions workflow, so the aggregator's own workflow run must exist and be green.
@@ -246,6 +250,13 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app (Codex PR409-r
   // from another suite proves nothing.
   f = fakeGitHub({ checkRuns: [...green(impostorCheck(777)), { ...impostorCheck(503), app: { id: 999 } }] });
   assert.equal((await run(f)).code, 1, "the in-suite ci-gate check must come from the pinned app");
+  // The in-suite check must be a success: a skipped (or neutral) one, listed after a green pinned impostor, refuses.
+  for (const conclusion of ["skipped", "neutral"]) {
+    f = fakeGitHub({ checkRuns: [...green(impostorCheck(777)), { ...impostorCheck(503), conclusion }] });
+    r = await run(f);
+    assert.equal(r.code, 1, `a ${conclusion} ci-gate check in ci-gate.yml's suite does not prove the aggregator`);
+    assert.ok(r.reasons.some((x) => x.includes('no successful "ci-gate" check run belongs to .github/workflows/ci-gate.yml run 14')), r.reasons.join("; "));
+  }
   // A red ci-gate check in the aggregator's own suite refuses, even beside a green impostor.
   f = fakeGitHub({ checkRuns: [...green(impostorCheck(777)), { ...impostorCheck(503), conclusion: "failure" }] });
   assert.equal((await run(f)).code, 1, "a red ci-gate check in ci-gate.yml's suite refuses");
