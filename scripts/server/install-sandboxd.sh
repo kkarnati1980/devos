@@ -112,10 +112,13 @@ B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || 
 # directory this run did not make.
 # Pre-review (nit): an existing `builds` must also be this user's own, and its mode is set to 0700 by `chmod` after the
 # checks (`mkdir -p -m` sets it only when it creates the directory; ShellCheck SC2174).
-{ mkdir -p -m 0700 "$ROOT/builds" && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] && [ -O "$ROOT/builds" ] && chmod 0700 "$ROOT/builds"; } 2>/dev/null || fail setup
+{ mkdir -p -m 0700 "$ROOT/builds" && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] && [ -O "$ROOT/builds" ]; } 2>/dev/null || fail setup
 # Same note (b): the build directory's parent has the real path the launcher requires, byte for byte, so any build this
 # installer stages is one `hostPaths` accepts (a link swapped in above it since the first check is refused too).
+# Codex PR440-r1 (medium): this check comes before the only change to an existing directory (the `chmod`), so a rejected
+# linked path is never modified, its mode included.
 real="$(realpath -e "$ROOT/builds" 2>/dev/null)" && [ "$real" = "$P/root/.devos/sandbox/builds" ] || fail setup
+chmod 0700 "$ROOT/builds" 2>/dev/null || fail setup
 # Codex PR437-r1 (3): from before the build directory's `mkdir` until STAGE and BUILD name it, a signal is only recorded
 # (bash runs a trap after the current command), so a signal sent to the installer cannot end the run with the directory
 # made but not yet named. Then the failing trap is armed, and a recorded signal fails at once: the EXIT trap removes the

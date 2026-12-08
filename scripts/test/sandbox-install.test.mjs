@@ -473,12 +473,17 @@ test("AT16v (Codex PR437-r3 (2)): a linked install root, `/root/.devos` or `/roo
 
 test("AT16v (pre-review 2, low): a link swapped in above `builds` after the component checks is refused by the real-path rule", { timeout: 60_000 }, () => {
   for (const at of ["root", "builds"]) {
-    const s = setup({ SWAP_AT: at });
+    // Codex PR440-r1 (medium): for the swap at the builds mkdir, builds already exists with a wider mode, so a chmod
+    // through the link would show.
+    const s = setup({ SWAP_AT: at }, (prefix) => { if (at === "builds") mkdirSync(path.join(prefix, "root/.devos/sandbox/builds"), { recursive: true, mode: 0o755 }); });
     assert.equal(s.r.status, 1, at);
     assert.equal(s.r.stderr, "sandboxd-install-failed setup\n", at);
     assert.ok(!s.calls.some((c) => c.startsWith("docker ")), at);
     // A swap at the first mkdir is refused before the lock: nothing at all is made through the link.
     if (at === "root") assert.deepEqual(readdir(s.root + ".moved"), [], at);
-    else assert.deepEqual(readdir(path.join(s.root + ".moved", "builds")), [], at);
+    else {
+      assert.deepEqual(readdir(path.join(s.root + ".moved", "builds")), [], at);
+      assert.equal(statSync(path.join(s.root + ".moved", "builds")).mode & 0o777, 0o755, "a rejected path is never modified");
+    }
   }
 });
