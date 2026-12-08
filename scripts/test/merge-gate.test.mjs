@@ -263,7 +263,9 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app, and every pin
   r = await run(f);
   assert.equal(r.code, 0, `a green re-run in the same suite supersedes the failed attempt: ${r.reasons.join("; ")}`);
   f = fakeGitHub({ checkRuns: green(pinned({ id: 100 }), pinned({ id: 200, conclusion: "failure" })) });
-  assert.equal((await run(f)).code, 1, "a newer failure in the same suite refuses");
+  r = await run(f);
+  assert.equal(r.code, 1, "a newer failure in the same suite refuses");
+  assert.ok(r.reasons.includes('required check "ci-gate" is failure, not success'), r.reasons.join("; "));
   // A realistic green head of GitHub Actions jobs merges, and Release reads no workflow run by id (it judges listings only).
   const actions = (name, suite) => ({ name, app: { id: 15368 }, check_suite: { id: suite }, status: "completed", conclusion: "success", details_url: `https://github.com/${REPO}/actions/runs/${suite}/job/1` });
   f = fakeGitHub({ checkRuns: [actions("build", 701), actions("floor-guard", 702), actions("kk-answers", 503), actions("ci-gate", 503)] });
