@@ -184,10 +184,21 @@ async function holdCostLock(runId, commitRow) {
     await gate;
     if (commitRow) await tx.costEntry.create({ data: commitRow });
   }, { timeout: 10_000, maxWait: 10_000 });
-  await held;
-  return { release: () => { release(); return done; } };
+  // A holder that fails before it holds the lock fails the test instead of hanging it.
+  await Promise.race([held, done.then(() => { throw new Error("holder-ended-before-lock"); })]);
+  let released = null;
+  return { release: () => { if (!released) { release(); released = done; } return released; } };
 }
-const pending = (p, ms = 400) => Promise.race([p.then(() => "settled", () => "settled"), new Promise((r) => setTimeout(() => r("pending"), ms))]);
+/** True once some call is waiting (ungranted) on an advisory lock, polled from pg_locks; false after `ms`. */
+async function waitingOnLock(ms = 5_000) {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    const [{ n }] = await db.$queryRaw`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`;
+    if (n > 0) return true;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return false;
+}
 
 test("DB: addCostOnce waits on one lock per run, whatever the id's spelling, and sees the holder's committed row (Codex PR410-r1)", async () => {
   const store = new PrismaRunStore(db);
@@ -196,13 +207,18 @@ test("DB: addCostOnce waits on one lock per run, whatever the id's spelling, and
   const row = (fx, usd) => ({ projectId: fx.projectId, runId: fx.runId, provider: "openai", model: "codex", role: "reviewer", inputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0, usd });
   const holder = await holdCostLock(f.runId, { projectId: f.projectId, runId: f.runId, provider: "openai", model: "codex", role: "reviewer", usd: "0.30" });
   // The same run spelt in upper case waits for the lock; another run does not.
-  const waiting = store.addCostOnce({ ...row(f, 0.12), runId: f.runId.toUpperCase() });
-  assert.equal(await store.addCostOnce(row(other, 0.12)), true);
-  assert.equal(await pending(waiting), "pending");
-  await holder.release();
-  // Once the holder commits its row, the waiter's check sees it: no second row.
-  assert.equal(await waiting, false);
-  assert.equal(await db.costEntry.count({ where: { runId: f.runId } }), 1);
+  try {
+    const waiting = store.addCostOnce({ ...row(f, 0.12), runId: f.runId.toUpperCase() });
+    waiting.catch(() => {});
+    assert.equal(await store.addCostOnce(row(other, 0.12)), true);
+    assert.equal(await waitingOnLock(), true);
+    await holder.release();
+    // Once the holder commits its row, the waiter's check sees it: no second row.
+    assert.equal(await waiting, false);
+    assert.equal(await db.costEntry.count({ where: { runId: f.runId } }), 1);
+  } finally {
+    await holder.release().catch(() => {});
+  }
 });
 
 test("DB: addCostOnce reads committed rows after the lock even when the session default is SERIALIZABLE (Codex PR410-r1)", async () => {
@@ -215,11 +231,17 @@ test("DB: addCostOnce reads committed rows after the lock even when the session 
     const store = new PrismaRunStore(strict);
     const f = await runFixture(db);
     const holder = await holdCostLock(f.runId, { projectId: f.projectId, runId: f.runId, provider: "openai", model: "codex", role: "reviewer", usd: "0.30" });
-    const waiting = store.addCostOnce({ projectId: f.projectId, runId: f.runId, provider: "openai", model: "codex", role: "reviewer", inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, usd: 0.12 });
-    assert.equal(await pending(waiting), "pending");
-    await holder.release();
-    assert.equal(await waiting, false);
-    assert.equal(await db.costEntry.count({ where: { runId: f.runId } }), 1);
+    try {
+      const waiting = store.addCostOnce({ projectId: f.projectId, runId: f.runId, provider: "openai", model: "codex", role: "reviewer", inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, usd: 0.12 });
+      waiting.catch(() => {});
+      // The waiter's snapshot (were it taken at its first statement) predates the holder's commit.
+      assert.equal(await waitingOnLock(), true);
+      await holder.release();
+      assert.equal(await waiting, false);
+      assert.equal(await db.costEntry.count({ where: { runId: f.runId } }), 1);
+    } finally {
+      await holder.release().catch(() => {});
+    }
   } finally {
     await strict.$disconnect();
   }
