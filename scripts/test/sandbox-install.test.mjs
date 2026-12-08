@@ -43,6 +43,8 @@ echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG others=$(e
 [ "$1" = "$FAIL" ] && exit 1
 # FAIL_RMI: \`rmi\` fails (a daemon outage at cleanup, Codex PR431-r1 (1)).
 [ "$1" = rmi ] && [ -n "$FAIL_RMI" ] && exit 1
+# KILL_AT_OLD_RMI: the installer is sent SIGTERM while it releases the previous install's tags (after the record).
+if [ "$1" = rmi ] && [ -n "$KILL_AT_OLD_RMI" ]; then case "$*" in *i-20261201000000-0000abcd*) kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1 ;; esac; fi
 # KILL_AT_BUILD: SIGTERM to the installer during the first build, a call made under \`d … >/dev/null 2>&1\`.
 if [ "$1" = build ] && [ -n "$KILL_AT_BUILD" ]; then kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1; fi
 if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) exit 1 ;; esac; fi
@@ -243,11 +245,17 @@ exec ${REAL_DIRNAME} "$@"
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
-  const r = spawnSync("bash", [SCRIPT], {
+  // Ported from 1b-i-t (pre-review 2 of 1b-i-w, medium 1): STDERR (Codex PR428-r1 (5)) runs the installer with stderr
+  // closed (`closed`) or a pipe whose reader has gone (`broken`, so a write raises SIGPIPE); STDOUT does the same for stdout
+  // (Codex PR428-r2 (2)), and `full` (Codex PR432-r2 (2)) is a stdout pipe whose reader stays open but never reads, filled
+  // before the installer runs.
+  const { STDERR, STDOUT, ...rest } = env;
+  const wrap = { "out-full": 'exec 1> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero 2>/dev/null & sleep 1; exec bash "$0"', closed: 'exec 2>&-; exec bash "$0"', broken: 'exec 2> >(exec true); wait $!; exec bash "$0"', "out-closed": 'exec 1>&-; exec bash "$0"', "out-broken": 'exec 1> >(exec true); wait $!; exec bash "$0"' }[STDERR ?? (STDOUT && `out-${STDOUT}`)];
+  const r = spawnSync("bash", wrap ? ["-c", wrap, SCRIPT] : [SCRIPT], {
     encoding: "utf8",
     timeout: SPAWN_LIMIT_MS,
     killSignal: "SIGKILL",
-    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), SYSTEMCTL: path.join(bin, "systemctl"), GETFACL: path.join(bin, "getfacl"), SANDBOXD_SOCKET_WAIT: "2", ...env },
+    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), SYSTEMCTL: path.join(bin, "systemctl"), GETFACL: path.join(bin, "getfacl"), SANDBOXD_SOCKET_WAIT: "2", ...rest },
   });
   if (r.error) throw new Error(`installer run did not finish within ${SPAWN_LIMIT_MS} ms (${r.error.code ?? r.error.message}): ${JSON.stringify(env)}`);
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
@@ -1070,4 +1078,82 @@ test("c2-b-ii-a-1b-i-t (Codex PR434-r1 (2)): boot starts only a proved install: 
   assert.ok(!stuck.calls.some((c) => c.startsWith("systemctl start") || c.startsWith("systemctl enable")));
   // Refused before the start: `current` still names the previous build.
   assert.equal(readlinkSync(path.join(stuck.root, "current")), `builds/${PREV}`);
+});
+
+// Ported from 1b-i-t (`5b34e97f`) onto the builds/current layout (pre-review 2 of 1b-i-w, medium 1): AT16b's halt
+// read-back, a dead stderr, the outcome after the record, and a full stdout pipe.
+
+test("c2-b-ii-a-1b (Codex PR428-r1 (5)): a closed or broken stderr never skips the halt", { timeout: 60_000 }, () => {
+  for (const STDERR of ["closed", "broken"]) {
+    const { r, calls, unit, root } = setup({ NO_SOCKET: "1", STDERR }, seedPrevious);
+    assert.equal(r.status, 1, STDERR);
+    assert.ok(!existsSync(unit), STDERR);
+    assert.deepEqual(sysCalls(calls).slice(-3), ["systemctl disable devos-sandboxd", "systemctl daemon-reload", "systemctl show -p LoadState --value devos-sandboxd"], STDERR);
+    assert.ok(noRestart(calls), STDERR);
+    assert.ok(releasedOwnTags(calls), STDERR);
+    assert.equal(readlinkSync(path.join(root, "current")), `builds/${PREV}`, STDERR);
+  }
+});
+
+test("c2-b-ii-a-1b (Codex PR428-r2 (2)): once the record is written the install succeeds, whatever happens to stdout or a signal", { timeout: 60_000 }, () => {
+  for (const STDOUT of ["closed", "broken"]) {
+    const s = setup({ STDOUT }, seedPrevious);
+    assert.equal(s.r.status, 0, `${STDOUT}: ${s.r.stderr}`);
+    assert.equal(s.r.stderr, "", STDOUT);
+    assert.ok(existsSync(s.unit), STDOUT);
+    assert.match(readlinkSync(path.join(s.root, "current")), /^builds\/i-\d{14}-[0-9a-f]{8}$/, STDOUT);
+  }
+  const killed = setup({ KILL_AT_OLD_RMI: "1" }, seedPrevious);
+  assert.ok(killed.calls.some((c) => c.startsWith("docker rmi") && c.includes(PREV)), "the hook ran");
+  installed(killed, "killed at the old rmi");
+  assert.ok(!sysCalls(killed.calls).some((c) => c.startsWith("systemctl disable")));
+});
+
+test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for the state it read back", { timeout: 180_000 }, () => {
+  const wants = (unit) => path.join(path.dirname(unit), "multi-user.target.wants/devos-sandboxd.service");
+  const gone = (p) => { try { lstatSync(p); return false; } catch { return true; } };
+  // A proved halt leaves no unit file and no wants link, and reads back `LoadState` after its acts.
+  const ok = setup({ NO_SOCKET: "1" }, seedPrevious);
+  assert.equal(ok.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halted\n");
+  assert.ok(gone(ok.unit) && gone(wants(ok.unit)));
+  assert.equal(sysCalls(ok.calls).at(-1), "systemctl show -p LoadState --value devos-sandboxd");
+  // `disable` failed: the halt removes the unit's own wants link itself, and the read-back proves it.
+  const noDisable = setup({ NO_SOCKET: "1", SYSTEMCTL_FAIL: "disable" }, seedPrevious);
+  assert.equal(noDisable.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halted\n");
+  assert.ok(gone(noDisable.unit) && gone(wants(noDisable.unit)));
+  // Anything the halt could not remove, or a read-back that is not a positive `not-found` (Codex PR430-r1 (1): an empty
+  // answer, a failed or killed call, a unit still loadable from another path, a masked unit), is never `halted`.
+  for (const env of [
+    { NO_SOCKET: "1", SYSTEMCTL_FAIL: "disable", UNIT_STUCK: "1" },
+    { NO_SOCKET: "1", UNIT_STUCK: "1" },
+    { NO_SOCKET: "1", WANTS_STUCK: "1" },
+    { NO_SOCKET: "1", LOAD_STATE: "" },
+    { NO_SOCKET: "1", LOAD_STATE_RC: "1" },
+    { NO_SOCKET: "1", LOAD_STATE: "loaded" },
+    { NO_SOCKET: "1", LOAD_STATE: "masked" },
+    { NO_SOCKET: "1", LOAD_STATE: "not-found-x" },
+    { NO_SOCKET: "1", LOAD_STATE: "not-found " },
+    { NO_SOCKET: "1", LOAD_STATE: "Not-found" },
+    { NO_SOCKET: "1", FAIL_LATE_RELOAD: "1" },
+    { NO_SOCKET: "1", LOAD_STATE_RC: "124" },
+    { NO_SOCKET: "1", LOAD_STATE_RC: "137" },
+  ]) {
+    const tag = JSON.stringify(env);
+    const { r, calls, root } = setup(env, seedPrevious);
+    assert.equal(r.status, 1, tag);
+    assert.equal(r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halt-unproven\n", tag);
+    assert.equal(sysCalls(calls).at(-1), "systemctl show -p LoadState --value devos-sandboxd", tag);
+    assert.ok(noRestart(calls), tag);
+    assert.equal(readlinkSync(path.join(root, "current")), `builds/${PREV}`, tag);
+  }
+});
+
+test("c2-b-ii-a-1b-i-t (Codex PR432-r2 (2)): a full stdout pipe whose reader stays open never holds a good install", { timeout: 60_000 }, () => {
+  const t0 = Date.now();
+  const s = setup({ STDOUT: "full" }, seedPrevious);
+  assert.equal(s.r.status, 0, s.r.stderr);
+  assert.equal(s.r.stderr, "");
+  // The reader holds the pipe for 30 s; a blocked builtin write would last that long.
+  assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
+  assert.match(readFileSync(path.join(s.root, "installed-build"), "utf8"), /^i-\d{14}-[0-9a-f]{8}\n$/);
 });
