@@ -53,32 +53,47 @@ export DOCKER_HOST="unix:///var/run/docker.sock"
 
 # Set once the stop begins: from then on every failure halts the launcher before it exits.
 HALT=0
-fail() { echo "sandboxd-install-failed $1" >&2; [ "$HALT" = 0 ] || halt; exit 1; }
+# Pre-review of c2-b-ii-a-1b (medium 2): a write to a closed or dead stderr never decides whether the halt runs: SIGPIPE
+# is ignored for the whole script, and every fixed line is best effort.
+trap '' PIPE
+say() { printf '%s\n' "$1" >&2 2>/dev/null || true; }
+fail() { say "sandboxd-install-failed $1"; [ "$HALT" = 0 ] || halt; exit 1; }
 # Runs a Docker call with a time limit; its output is never printed (it could quote image config).
 d() { local t="$1"; shift; timeout --kill-after=10 "$t" "$DOCKER" "$@"; }
 # Pre-review 1 (low): every systemctl call has a time limit too.
 sc() { timeout --kill-after=10 120 "$SYSTEMCTL" "$@" >/dev/null 2>&1; }
+# The launcher is proved stopped: a state of exactly `inactive` or `failed` after a stop that succeeded. Pre-review of
+# c2-b-ii-a-1b (medium 1): systemd keeps a running unit loaded after its file is gone (`not-found` and `active`, the state a
+# halt with an unproved stop leaves), so the stop is skipped only for a unit that is `not-found` and already stopped (a
+# fresh host, where `systemctl stop` of an unloaded unit fails).
+stopped() {
+  local load state
+  load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null | tr -cd 'a-z-' || true)"
+  state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null || true)"
+  if [ "$load" = not-found ]; then case "$state" in inactive|failed) return 0 ;; esac; fi
+  sc stop devos-sandboxd || return 1
+  state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null || true)"
+  case "$state" in inactive|failed) return 0 ;; *) return 1 ;; esac
+}
 # Design note "A failed install never starts anything" (Codex PR426-r3; replaces the rollback of #424 and #426, whose every
 # added proof opened a new path). After the stop, a failure is never repaired here: the unit is stopped, disabled and
 # removed (so neither this script nor a reboot starts a launcher from files or a directory nobody proved), one more fixed
 # line says so, and the next install of a D1-passed SHA is the recovery. The launcher holds no run across a restart
 # (decision 8), so nothing on disk is worth restoring. Best effort: no step may end it (`set -e` is off; it exits next).
-# This install's tags are released only when the stop is proved (a stop that succeeded, skipped only for a unit systemd
-# reads as `not-found`, then a state of exactly `inactive` or `failed`); otherwise a launcher may run from them.
+# Once a launcher may have run from this install's tags (`INSTALLED`, set just before the start), they are released only
+# when the halt proves it stopped (`stopped`); otherwise they are kept. Before that point nothing ever ran from them (the
+# only launcher is the previous one, on the previous install's tags, which a failure never releases), so the EXIT trap
+# releases them whatever the halt proved (pre-review of c2-b-ii-a-1b, nit 5).
 halt() {
-  HALT=0
+  # Pre-review of c2-b-ii-a-1b (low 3): signals are ignored before HALT is cleared, so none can end the halt half-way.
   trap '' INT TERM HUP
+  HALT=0
   set +e
-  local load state
-  load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null | tr -cd 'a-z-')"
-  if [ "$load" = not-found ] || sc stop devos-sandboxd; then
-    state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null)"
-    case "$state" in inactive|failed) INSTALLED=0 ;; esac
-  fi
+  if stopped; then INSTALLED=0; fi
   sc disable devos-sandboxd
   rm -f "$UNIT" "$UNIT.tmp"
   sc daemon-reload
-  echo "sandboxd-install-halted" >&2
+  say "sandboxd-install-halted"
 }
 INSTALLED=0
 EXTRACT=""
@@ -184,11 +199,8 @@ if [ -f "$ROOT/installed-build" ]; then PREV_BUILD="$(head -c 64 "$ROOT/installe
 HALT=1
 # Pre-review 2 (low) and Codex PR424-r1 (4): a stop that failed may leave the old launcher serving, and its socket would
 # pass the check below; so a failed stop fails the install, and the state must then read exactly `inactive` or `failed`.
-# A fresh host has no unit loaded and its stop fails, so the stop is skipped only when systemd reads `not-found`.
-load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null | tr -cd 'a-z-' || true)"
-[ "$load" = not-found ] || sc stop devos-sandboxd || fail stop
-state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null || true)"
-case "$state" in inactive|failed) ;; *) fail stop ;; esac
+# See `stopped` for the one case the stop is skipped.
+stopped || fail stop
 # Codex PR426-r2 (1), decision B: systemd removes its RuntimeDirectory on stop but reuses one that is still there, ACL
 # entries included. So after the proved stop that directory is either absent, or a real directory with no extended ACL
 # entry (access or default; `getfacl -s` prints nothing for a base-only ACL); else the install halts.
