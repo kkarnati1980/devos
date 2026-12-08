@@ -183,7 +183,7 @@ exit 0
 `);
   // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default).
   // With -s (the RuntimeDirectory's extended entries, Codex PR426-r2 (1)) it prints RUNDIR_ACL_OUT instead.
-  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
+  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\nif [ -n "$ACL_LATE" ] && [ "$1" = -d ]; then n=$(cat "${log}.acl" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${log}.acl"; [ $n -ge 2 ] && { printf 'default:user:nobody:rwx\\n'; exit 0; }; fi\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
   // A fake install(1): KILL_AT_INSTALL sends SIGTERM to the installer while it installs the unit inside a group whose
   // stderr goes to /dev/null (pre-review 3 of c2-b-ii-a-1b-i, medium); otherwise it is the real install.
   writeFileSync(path.join(bin, "install"), `#!/bin/sh\n[ -n "$KILL_AT_INSTALL" ] && kill -TERM "$PPID" && sleep 1\nexec /usr/bin/install "$@"\n`);
@@ -830,4 +830,26 @@ test("c2-b-ii-a-1b-i-t: stale staging a killed install left is swept before this
   for (const n of [".stage-AAAAAA", ".stage-BBBBBB"]) assert.throws(() => lstatSync(path.join(s.root, n)), { code: "ENOENT" });
   assert.deepEqual(readdir(s.root), ["app", "catalogue.json", "installed-build", "node"]);
   assert.equal(readFileSync(path.join(s.root, "../keep/y"), "utf8"), "y");
+});
+
+test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (2)): a default ACL on /run that appears during staging halts after the stop", { timeout: 60_000 }, () => {
+  const s = setup({ ACL_LATE: "1" });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed run-default-acl\nsandboxd-install-halted\n");
+  assert.equal(s.calls.filter((c) => /^getfacl -d -c -p .*\/run$/.test(c)).length, 2);
+  const at = (re) => s.calls.findIndex((c) => re.test(c));
+  assert.ok(at(/^systemctl stop /) < s.calls.findLastIndex((c) => /^getfacl -d /.test(c)));
+  assert.ok(!s.calls.some((c) => c.startsWith("systemctl enable")));
+});
+
+test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (4)): a malformed build record names no build, so no tag is released by it", { timeout: 120_000 }, () => {
+  for (const body of [`${OLD}!\n`, `x${OLD}\n`, `${OLD}`, `${OLD}\n\n`, `${OLD.toUpperCase()}\n`]) {
+    const s = setup({}, (prefix) => { seedPrevious(prefix); writeFileSync(path.join(prefix, "root/.devos/sandbox/installed-build"), body); });
+    assert.equal(s.r.status, 0, s.r.stderr);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes(OLD)), JSON.stringify(body));
+  }
+  // The well-formed record still releases the previous install's tags after a good install.
+  const ok = setup({}, seedPrevious);
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+  assert.ok(ok.calls.includes(`docker rmi ghcr.io/devos/sandbox-agent:${OLD} ghcr.io/devos/sandbox-egress:${OLD}`));
 });

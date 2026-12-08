@@ -67,7 +67,9 @@ trap '' PIPE
 # stderr is duplicated once, here, as fd 8, and `say` writes only to it (best effort: a closed stderr leaves no fd 8).
 # (Bash, not in POSIX mode, keeps running when this redirection fails: a closed stderr leaves fd 8 unset.)
 exec 8>&2 || true
-say() { printf '%s\n' "$1" >&8 2>/dev/null || true; }
+# Codex PR432-r1 (3): a write to a full stderr pipe whose reader stays open would block a builtin `printf` for ever, before
+# the halt; so each fixed line is written by an external printf under a time limit (best effort, as before).
+say() { timeout --kill-after=1 5 printf '%s\n' "$1" >&8 2>/dev/null || true; }
 # Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
 fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; [ "$HALT" = 0 ] || halt; exit 1; }
 # Runs a Docker call with a time limit; its output is never printed (it could quote image config).
@@ -274,7 +276,12 @@ mkdir -p "$(dirname "$UNIT")" 2>/dev/null || fail unit
 REC="$ROOT/installed-build"
 if [ -e "$REC" ] || [ -L "$REC" ]; then [ -f "$REC" ] && [ ! -L "$REC" ] || fail record; fi
 PREV_BUILD=""
-if [ -f "$REC" ]; then PREV_BUILD="$(head -c 64 "$REC" 2>/dev/null | tr -cd 'a-z0-9-')" || fail record; fi
+# Codex PR432-r1 (4): the record names a build only when its whole content is exactly one build id and a newline (26
+# bytes); nothing is stripped or cut to make it fit, so a malformed record names no build and no tag is released by it.
+if [ -f "$REC" ]; then
+  recsize="$(wc -c <"$REC" 2>/dev/null)" || fail record
+  if [ "$recsize" = 26 ]; then PREV_BUILD="$(head -c 26 "$REC" 2>/dev/null)" || fail record; fi
+fi
 [[ "$PREV_BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || PREV_BUILD=""
 HALT=1
 # Pre-review 2 (low) and Codex PR424-r1 (4): a stop that failed may leave the old launcher serving, and its socket would
@@ -291,6 +298,10 @@ if [ -e "$RUNDIR" ] || [ -L "$RUNDIR" ]; then
   [ -z "$(printf '%s' "$ext" | tr -d '[:space:]')" ] || fail run-dir-acl
 fi
 # A socket the stopped launcher left is never taken for the new one's.
+# Codex PR432-r1 (2), decision B: `/run`'s default ACL is read again after the stop, right before systemd makes the
+# RuntimeDirectory afresh from it (the check before the builds may be minutes old); a default ACL now halts.
+acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
+[ -z "$(printf '%s' "$acl" | tr -d '[:space:]')" ] || fail run-default-acl
 rm -f "$SOCKET" 2>/dev/null || fail stop
 { install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" && mv -f "$UNIT.tmp" "$UNIT"; } 2>/dev/null || fail unit
 swap() {
