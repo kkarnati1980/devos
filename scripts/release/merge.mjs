@@ -357,7 +357,7 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   // tie for newest (or carry no id) must all succeed (fail closed).
   for (const name of config.requiredCheckRuns) {
     const pin = pins.get(name);
-    let found = runs.filter((x) => x.name === name && (pin === undefined || x.app?.id === pin));
+    let found = runs.filter((x) => x.name === name);
     if (pin !== undefined) {
       const own = (await allCheckRuns(gh, repo, sha, `check_name=${encodeURIComponent(name)}&filter=all`)).filter((x) => x.name === name && x.app?.id === pin);
       const idOf = (x) => (Number.isInteger(x.id) ? x.id : -1);
