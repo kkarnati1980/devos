@@ -19,10 +19,12 @@ Type=simple
 # directory, sets its mode again (a removed ACL mask can leave wider group bits), and refuses a directory that is not empty
 # (an entry made through an inherited ACL before the strip). getfacl, which the installer requires, ships with setfacl
 # (the `acl` package). Any failure fails the start, which the installer's start proof halts and a restart retries.
+# Pre-review of the PR432-r2 fix (low 2): the mode is set straight after the strip (the group bits can fall back to an
+# inherited `group::rwx`), before the group changes, so no group but root's ever has write access; (low 3) an `ls` that fails refuses.
 ExecStartPre=/usr/bin/setfacl -b /run/devos-sandbox
-ExecStartPre=/usr/bin/chgrp devos-sandbox /run/devos-sandbox
 ExecStartPre=/usr/bin/chmod 2750 /run/devos-sandbox
-ExecStartPre=/bin/sh -c 'test -z "$$(ls -A /run/devos-sandbox)"'
+ExecStartPre=/usr/bin/chgrp devos-sandbox /run/devos-sandbox
+ExecStartPre=/bin/sh -c 'out=$$(ls -A /run/devos-sandbox) && test -z "$$out"'
 # Codex PR430-r2 (1): `--no-fork` makes flock exec the launcher in its own process, so systemd's MainPID is node itself
 # (with the lock fd inherited), never a flock parent that outlives it; the installer's start proof follows that PID.
 ExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/node /root/.devos/sandbox/app/dist/sandboxd-main.js

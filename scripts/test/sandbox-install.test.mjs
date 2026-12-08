@@ -929,9 +929,9 @@ test("c2-b-ii-a-1b-i-t (Codex PR432-r2 (1)): the unit makes its socket directory
   const lines = readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8").split("\n");
   assert.deepEqual(lines.filter((l) => l.startsWith("ExecStartPre=")), [
     "ExecStartPre=/usr/bin/setfacl -b /run/devos-sandbox",
-    "ExecStartPre=/usr/bin/chgrp devos-sandbox /run/devos-sandbox",
     "ExecStartPre=/usr/bin/chmod 2750 /run/devos-sandbox",
-    `ExecStartPre=/bin/sh -c 'test -z "$$(ls -A /run/devos-sandbox)"'`,
+    "ExecStartPre=/usr/bin/chgrp devos-sandbox /run/devos-sandbox",
+    `ExecStartPre=/bin/sh -c 'out=$$(ls -A /run/devos-sandbox) && test -z "$$out"'`,
   ]);
   // Every ExecStartPre comes before ExecStart, and there is no ExecStartPost (nothing runs after the bind).
   const last = lines.findLastIndex((l) => l.startsWith("ExecStartPre="));
