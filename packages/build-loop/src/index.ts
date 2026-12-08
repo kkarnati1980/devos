@@ -82,6 +82,7 @@ function deepFreeze<T>(value: T): T {
 
 const MAX_MODULES = 500;
 const MAX_DEPS = 100;
+const MAX_DONE = 5000;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 // Names that would hit an inherited accessor or method when used as a plain-object key.
@@ -133,7 +134,7 @@ function planInner(input: PlanInput): Plan {
   }
   const doneIn = input.done === undefined ? [] : input.done; // optional, but a list when given: null is refused
   if (!Array.isArray(doneIn)) throw new PlanError("bad_input", "input.done must be an array");
-  if (doneIn.length > MAX_MODULES * 10) throw new PlanError("bad_input", `input.done holds at most ${MAX_MODULES * 10} ids`);
+  if (doneIn.length > MAX_DONE) throw new PlanError("bad_input", `input.done holds at most ${MAX_DONE} ids`);
   const done = new Set(byIndex(doneIn as readonly unknown[], (d) => checkId(d, "done id")));
   const doneFolded = new Set([...done].map((d) => d.toLowerCase()));
 

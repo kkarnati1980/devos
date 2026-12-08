@@ -97,7 +97,7 @@ test("AT7 a forced deadlock moves the lane on, blocks dependents and raises the 
     assert.throws(() => taskEnded(s, "b", { kind: "deadlocked", ...bad }), code("bad_input"));
   }
   assert.doesNotThrow(() => taskEnded(s, "b", { kind: "deadlocked", cause: "technical", attempts: 1000, reason: "x".repeat(4000) }));
-  assert.equal(s.lanes[1], "b", "a refused outcome leaves the schedule as it was");
+  assert.deepEqual(taskEnded(s, "b", { kind: "done" }).actions, [{ type: "next_ready" }], "after a refused outcome the module can still be ended");
   assert.throws(() => taskEnded(s, "c", { kind: "done" }), code("bad_state"));
   assert.throws(() => taskEnded(s, "zz", { kind: "done" }), code("unknown_module"));
   assert.throws(() => taskEnded(s, "toString", { kind: "done" }), code("unknown_module"));
