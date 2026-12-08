@@ -42,7 +42,7 @@ Every merge into `main` goes through one function that refuses unless the stored
 | AT11 | (GI-3b) a ruleset-pinned check counts only from its app: a `ci-gate` success from another app or with no app refuses; the GitHub Actions one passes only with a successful latest run of `ci-gate.yml` itself and a successful `ci-gate` check run inside that run's check suite (a same-named job in another workflow refuses, with or without a `ci-gate.yml` run) |
 
 ## Pass rule
-`node --test scripts/test/merge-gate.test.mjs` exits 0 with 12 tests passing, and the diff touches only the owned files above.
+`node --test scripts/test/merge-gate.test.mjs` exits 0 with 18 tests passing, and the diff touches only the owned files above.
 
 ## Green (DEVOS-143)
 - **GC5** is AT5 (script side).
@@ -84,3 +84,5 @@ Every merge into `main` goes through one function that refuses unless the stored
   - **AT3:** every fixture gets the green required checks (`floor-guard`, in-suite `ci-gate`) and each assertion names the CI result under test, so AT3 fails if Release stops judging ordinary CI.
   - **Read limit:** at most 5 direct reads per evaluation (`MAX_DIRECT_READS`), shared by the aggregator and the set-aside; a suite beyond it is unresolved, so the head is refused, never guessed.
   - Tests (AT11, B11b, AT3): an indexed older green run with a newer unindexed suite whose run is running, failed or cancelled refuses, and passes only when that newer run and its own in-suite check are green; a newer suite unresolved by a 404, another suite, another SHA, no link or a foreign link refuses, with or without an indexed or read older green run; a pinned check with no suite id refuses; the sixth unindexed suite is unresolved; a lagging floor-guard run is bridged for the set-aside and every unresolved or foreign record is never set aside; AT3's fixtures carry the green required checks and assert the exact CI reason.
+  - **Pre-review lows folded in (r3):** every suite holding a step-1 check run from the pinned app (not only `ci-gate`) is traced, so a newer `ci-gate.yml` run whose `ci-gate` job has not posted yet is seen through its earlier jobs (`kk-answers`); only an `@refs/...` path suffix is dropped (a file named `ci-gate.yml@x.yml` is another file); the set-aside resolves only floor-guard (and, while unbound, aggregator) checks, so ordinary red checks never spend the read budget.
+  - *Residual:* a newer `ci-gate.yml` run on the same SHA that is neither in the index nor has posted any check run yet (queued, no job started) is not seen. `merge.mjs` still judges every check run, the Codex PASS, the Keeps and KK's answers itself at merge time, so that window can only admit a head whose own results are all green.

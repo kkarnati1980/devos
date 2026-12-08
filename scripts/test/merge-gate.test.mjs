@@ -382,7 +382,7 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app (Codex PR409-r
   f = fakeGitHub({ checkRuns: [...green(impostorCheck(503)), impostorCheck(undefined)] });
   r = await run(f);
   assert.equal(r.code, 1, "a pinned ci-gate check with no suite id refuses");
-  assert.ok(r.reasons.some((x) => x.includes("check suite(s) (no suite id) cannot be traced")), r.reasons.join("; "));
+  assert.ok(r.reasons.some((x) => x.includes('check suite(s) (no suite id, "ci-gate") cannot be traced')), r.reasons.join("; "));
   // At most 5 direct reads per evaluation; a sixth unindexed suite stays unresolved, so the head is refused, never guessed.
   const many = Array.from({ length: 6 }, (_, i) => ({ ...impostorCheck(600 + i), id: 500 + i, details_url: `https://github.com/${REPO}/actions/runs/${60 + i}/job/1` }));
   const manyRuns = Object.fromEntries(many.map((c, i) => [60 + i, { id: 60 + i, path: ".github/workflows/impostor.yml", head_sha: HEAD, check_suite_id: 600 + i, status: "completed", conclusion: "success" }]));
@@ -391,6 +391,22 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app (Codex PR409-r
   assert.equal(r.code, 1, "beyond the read limit a suite is unresolved");
   assert.equal(f.calls.filter((c) => /\/actions\/runs\/\d+$/.test(c.path)).length, 5, "exactly 5 direct reads");
   assert.ok(r.reasons.some((x) => x.includes("cannot be traced")), r.reasons.join("; "));
+  // Pre-review (PR412 r3): a newer ci-gate.yml run whose ci-gate job has not posted yet is seen through its earlier job
+  // (kk-answers, from the same app): it is the latest run, still running, so the older green run never decides.
+  const kkAnswers = { name: "kk-answers", app: { id: 15368 }, check_suite: { id: 504 }, id: 401, status: "completed", conclusion: "success", details_url: `https://github.com/${REPO}/actions/runs/15/job/2` };
+  f = fakeGitHub({ checkRuns: [...green(impostorCheck(503)), kkAnswers], directRuns: { 15: run15({ status: "in_progress", conclusion: null }) } });
+  r = await run(f);
+  assert.equal(r.code, 1, "a newer ci-gate.yml run seen only through its kk-answers check refuses while it runs");
+  assert.ok(r.reasons.some((x) => x.includes("aggregator workflow .github/workflows/ci-gate.yml has no successful latest run")), r.reasons.join("; "));
+  f = fakeGitHub({ checkRuns: [...green(impostorCheck(503)), kkAnswers] });
+  r = await run(f);
+  assert.equal(r.code, 1, "an unresolved suite holding only another job of the pinned app refuses");
+  assert.ok(r.reasons.some((x) => UNRESOLVED.test(x)), r.reasons.join("; "));
+  // Only an @refs suffix is dropped: a run of a file named ci-gate.yml@x.yml is not the aggregator.
+  f = fakeGitHub({ workflowRuns: [...noIndex, { id: 30, workflow_id: 9, name: "ci-gate", path: ".github/workflows/ci-gate.yml@x.yml", check_suite_id: 503, run_number: 1, status: "completed", conclusion: "success" }] });
+  r = await run(f);
+  assert.equal(r.code, 1, "ci-gate.yml@x.yml is another file");
+  assert.ok(r.reasons.some((x) => x.includes("aggregator workflow .github/workflows/ci-gate.yml has no successful latest run")), r.reasons.join("; "));
 });
 
 test("AT6 a required check run (e.g. the CI aggregator or floor guard once listed) must report success", async () => {
@@ -398,7 +414,9 @@ test("AT6 a required check run (e.g. the CI aggregator or floor guard once liste
   const config = { ...DEFAULT_CONFIG, requiredCheckRuns: ["floor-guard"], rulesetRequiredChecks: [{ context: "codex-review", integrationId: null }] };
   assert.deepEqual(DEFAULT_CONFIG.requiredCheckRuns, ["floor-guard", "ci-gate"], "GI-1b: the floor guard is a required check; GI-3b: so is the ci-gate aggregator (ruleset 28391256)");
   const noGate = fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "success" }] });
-  assert.equal((await run(noGate)).code, 1, "GI-3b: a head without a ci-gate check run is refused under the default config");
+  const noGateR = await run(noGate);
+  assert.equal(noGateR.code, 1, "GI-3b: a head without a ci-gate check run is refused under the default config");
+  assert.ok(noGateR.reasons.some((x) => x.includes('required check "ci-gate" has not reported on the head SHA from app 15368')), noGateR.reasons.join("; "));
   let f = fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }] });
   assert.equal((await run(f, { config })).code, 1, "missing required check");
   f = fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "skipped" }] });
