@@ -309,6 +309,11 @@ acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || 
 [ -z "$(printf '%s' "$acl" | tr -d '[:space:]')" ] || fail run-default-acl
 # A socket the stopped launcher left is never taken for the new one's.
 rm -f "$SOCKET" 2>/dev/null || fail stop
+# Codex PR434-r1 (2), design note "Boot starts only a proved install": the unit stays disabled from the stop until the
+# start proof passes, so a reboot in between boots no launcher (the `Restart=no` drop-in is under /run and a reboot drops
+# it). The wants link is this unit's own (WantedBy=multi-user.target); it is removed here and proved gone, and `enable`
+# makes it again only after the proof.
+{ rm -f "$WANTS" && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ]; } 2>/dev/null || fail unit
 { install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" && mv -f "$UNIT.tmp" "$UNIT"; } 2>/dev/null || fail unit
 swap() {
   local f
@@ -332,7 +337,9 @@ done <<<"$policy"
 # PR424-r3 (2): from here a launcher may run from this install's tags, so the EXIT trap keeps them unless the halt proves
 # that launcher stopped.
 INSTALLED=1
-sc enable --now devos-sandboxd || fail start
+# Codex PR434-r1 (1): `start` waits for the start job and exits non-zero when it fails (an `ExecStartPre` that refuses the
+# directory, say); systemd 255's `enable --now` ignores that result, so the start and the enable are separate calls.
+sc start devos-sandboxd || fail start
 # The start is judged by the launcher's answer, between snapshots that name one invocation (it publishes its socket only
 # after every start-up cleanup and the catalogue passed). Codex PR430-r1 (2), design note "A start is proved by the launcher's answer, between two snapshots": state read in
 # separate calls can mix moments, and a socket file proves no listener. So `live` reads the unit's state in one `show`
@@ -353,7 +360,7 @@ live() {
   [ "$a" = active ] && [ "$s" = running ] && [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] && [[ "$inv" =~ ^[0-9a-f]{32}$ ]] || return 1
   printf '%s %s' "$pid" "$inv"
 }
-# The launcher's answer to an empty request: one JSON object with a boolean `ok`, read within 30 s. Nothing is printed.
+# The launcher's answer to an empty request: exactly one line, one JSON object with a boolean `ok`, read within 30 s. Nothing is printed.
 answers() {
   SOCK="$SOCKET" timeout --kill-after=10 30 "$ROOT/node" --input-type=module -e '
     import net from "node:net";
@@ -364,8 +371,10 @@ answers() {
     s.on("data", (d) => { buf += d; if (buf.length > 4096) process.exit(1); });
     s.on("error", () => process.exit(1));
     s.on("close", () => {
+      // Codex PR434-r1 (3): exactly one line, the whole answer: nothing may follow its newline.
       const nl = buf.indexOf("\n");
-      try { const v = JSON.parse(nl === -1 ? "" : buf.slice(0, nl)); process.exit(v && typeof v.ok === "boolean" ? 0 : 1); } catch { process.exit(1); }
+      if (nl === -1 || nl !== buf.length - 1) process.exit(1);
+      try { const v = JSON.parse(buf.slice(0, nl)); process.exit(v !== null && typeof v === "object" && !Array.isArray(v) && typeof v.ok === "boolean" ? 0 : 1); } catch { process.exit(1); }
     });
   ' >/dev/null 2>&1
 }
@@ -385,6 +394,9 @@ answers || fail start-unanswered
 { rm -f "$DROPIN" && [ ! -e "$DROPIN" ]; } 2>/dev/null || fail restart-policy
 sc daemon-reload || fail restart-policy
 [ "$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Restart --value devos-sandboxd 2>/dev/null)" = always ] || fail restart-policy
+[ "$(live)" = "$FIRST" ] || fail start-exited
+# Only now is the install enabled for boot (Codex PR434-r1 (2)); a failure halts, which disables it again.
+{ sc enable devos-sandboxd && [ -L "$WANTS" ]; } || fail enable
 [ "$(live)" = "$FIRST" ] || fail start-exited
 # Codex PR424-r1 (6): the build record is part of the install: written (temp file, then rename) while a failure still
 # halts, so no install reports success without it.

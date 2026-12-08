@@ -112,7 +112,7 @@ net.createServer({ allowHalfOpen: true }, (s) => {
   s.on("end", () => { writeFileSync(dir + "/answered", ""); s.end(process.env.SOCKET_GARBLED ? process.env.SOCKET_GARBLED + "\\n" : '{"ok":false,"error":"bad_request"}\\n'); });
 }).listen(sock);
 `);
-  // The fake service publishes its socket on `enable` unless NO_SOCKET is set (a launcher that exits at once).
+  // The fake service publishes its socket on `start` unless NO_SOCKET is set (a launcher that exits at once).
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
 echo "systemctl $*" >> "${log}"
 [ "$1" = "$SYSTEMCTL_FAIL" ] && exit 1
@@ -170,31 +170,34 @@ fi
 # systemctl stop of a unit that is not loaded fails (exit 5), as on a fresh host; a unit whose file is gone but that still
 # runs stays loaded in systemd, and its stop works.
 [ "$1" = stop ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && [ ! -e "${dir}/active" ] && exit 5
-# KILL_AT_ENABLE: the installer is sent SIGTERM while it starts the unit (its caller went away).
-if [ "$1" = enable ] && [ -n "$KILL_AT_ENABLE" ]; then kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; fi
+# KILL_AT_START: the installer is sent SIGTERM while it starts the unit (its caller went away).
+if [ "$1" = start ] && [ -n "$KILL_AT_START" ]; then kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; fi
 # FAIL_SECOND_STOP: every stop after the first fails, and the launcher keeps running.
 if [ "$1" = stop ] && [ -n "$FAIL_SECOND_STOP" ]; then [ -e "${dir}/stopped-once" ] && exit 1; touch "${dir}/stopped-once"; fi
 # STICKY_SECOND_STOP: every stop after the first reports success, and the launcher keeps running.
 if [ "$1" = stop ] && [ -n "$STICKY_SECOND_STOP" ]; then [ -e "${dir}/stopped-once" ] && exit 0; touch "${dir}/stopped-once"; fi
 if [ "$1" = stop ]; then rm -f "${dir}/active"; [ -f "${dir}/server.pid" ] && kill "$(cat "${dir}/server.pid")" 2>/dev/null; rm -f "${dir}/server.pid"; fi
-# RECORD_DIR_AT_ENABLE: a directory appears at the build record's path after the installer's early check (Codex PR428-r1 (1)).
-if [ "$1" = enable ] && [ -n "$RECORD_DIR_AT_ENABLE" ]; then mkdir -p "${path.join(prefix, "root/.devos/sandbox/installed-build")}"; fi
+# RECORD_DIR_AT_START: a directory appears at the build record's path after the installer's early check (Codex PR428-r1 (1)).
+if [ "$1" = start ] && [ -n "$RECORD_DIR_AT_START" ]; then mkdir -p "${path.join(prefix, "root/.devos/sandbox/installed-build")}"; fi
+# ENABLE_NO_LINK: \`enable\` exits 0 and makes no wants link.
+[ "$1" = enable ] && [ -n "$ENABLE_NO_LINK" ] && exit 0
 if [ "$1" = enable ]; then mkdir -p "$(dirname "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}")" && ln -sfn "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"; fi
-# UNIT_STUCK / WANTS_STUCK: a non-empty directory replaces the unit file / the wants link at enable, so \`rm -f\` fails there.
-if [ "$1" = enable ] && [ -n "$UNIT_STUCK" ]; then rm -f "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}"; mkdir -p "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}/x"; fi
-if [ "$1" = enable ] && [ -n "$WANTS_STUCK" ]; then rm -f "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"; mkdir -p "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}/x"; fi
-[ "$1" = enable ] && touch "${dir}/enabled"
-[ "$1" = enable ] && [ -f "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ] && cp "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" "${dir}/dropin-at-enable"
+# UNIT_STUCK / WANTS_STUCK: a non-empty directory replaces the unit file / the wants link at start, so \`rm -f\` fails there.
+if [ "$1" = start ] && [ -n "$UNIT_STUCK" ]; then rm -f "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}"; mkdir -p "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}/x"; fi
+if [ "$1" = start ] && [ -n "$WANTS_STUCK" ]; then rm -f "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"; mkdir -p "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}/x"; fi
+# \`enabled\` marks the unit loaded in systemd (started or enabled): its LoadState then outlives its file until a reload.
+{ [ "$1" = enable ] || [ "$1" = start ]; } && touch "${dir}/enabled"
+[ "$1" = start ] && [ -f "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ] && cp "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" "${dir}/dropin-at-start"
 # The fake launcher (Codex PR430-r1 (2)) listens on the socket and answers an empty request as launcher.ts does;
 # SOCKET_SILENT binds the socket and closes it (a socket file with no listener), SOCKET_GARBLED is the answer line instead.
-if [ "$1" = enable ] && [ -z "$START_EXITS" ]; then
+if [ "$1" = start ] && [ -z "$START_EXITS" ]; then
   touch "${dir}/active"
   if [ -n "$SOCKET_SILENT" ]; then
     mkdir -p "${path.dirname(sock)}" && python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${sock}"
   elif [ -z "$NO_SOCKET" ]; then
     mkdir -p "${path.dirname(sock)}"
     setsid sh -c 'sleep "\${SOCKET_DELAY:-0}"; exec "$0" "$@"' "${process.execPath}" "${path.join(dir, "launcher.mjs")}" "${sock}" "${dir}" </dev/null >/dev/null 2>&1 8>&- 9>&- &
-    # SOCKET_DELAY: the listener comes up after \`enable\` returns, so the installer's wait loop runs.
+    # SOCKET_DELAY: the listener comes up after \`start\` returns, so the installer's wait loop runs.
     [ -n "$SOCKET_DELAY" ] || { i=0; while [ ! -S "${sock}" ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done; }
   fi
 fi
@@ -251,8 +254,11 @@ test("c2-b-ii-a: a good install builds from the pinned bases, pins the local dig
   assert.ok(at(/^systemctl /) > at(/^docker image inspect/));
   // The start is the last call that changes the service; only state reads (`is-active`, `show`) follow it (PR424-r1 (4)/(5)).
   // Codex PR432-r1 (1): only the reload that drops the install's `Restart=no` follows it.
-  assert.deepEqual(calls.filter((c) => c.startsWith("systemctl") && !/^systemctl (is-active|show) /.test(c)).slice(-2), ["systemctl enable --now devos-sandboxd", "systemctl daemon-reload"]);
-  assert.ok(at(/^systemctl enable/) > at(/^systemctl daemon-reload/));
+  assert.deepEqual(calls.filter((c) => c.startsWith("systemctl") && !/^systemctl (is-active|show) /.test(c)).slice(-2), ["systemctl enable devos-sandboxd", "systemctl daemon-reload"]);
+  assert.ok(at(/^systemctl start/) > at(/^systemctl daemon-reload/));
+  // Codex PR434-r1 (1)/(2): a plain `start` (its job result counts), and `enable` only after the start proof.
+  assert.ok(!calls.includes("systemctl enable --now devos-sandboxd"));
+  assert.ok(at(/^systemctl enable devos-sandboxd$/) > at(/^systemctl start devos-sandboxd$/));
   assert.ok(!calls.some((c) => /^docker (push|pull)/.test(c)));
   const cat = JSON.parse(readFileSync(path.join(root, "catalogue.json"), "utf8"));
   assert.deepEqual(cat.images, { builder: AGENT, tester: AGENT, architect: AGENT });
@@ -454,7 +460,9 @@ test("c2-b-ii-a-1b (Codex PR426-r3): a failure after the start halts: stopped, d
   const blockRecord = (prefix) => mkdirSync(path.join(prefix, "root/.devos/sandbox/installed-build.tmp"), { recursive: true });
   const cases = [
     [{ NO_SOCKET: "1" }, "no-socket", () => {}],
-    [{ SYSTEMCTL_FAIL: "enable" }, "start", () => {}],
+    [{ SYSTEMCTL_FAIL: "start" }, "start", () => {}],
+    [{ SYSTEMCTL_FAIL: "enable" }, "enable", () => {}],
+    [{ ENABLE_NO_LINK: "1" }, "enable", () => {}],
     [{ SYSTEMCTL_FAIL: "daemon-reload" }, "daemon-reload", () => {}],
     [{ START_EXITS: "1" }, "start-exited", () => {}],
     [{ RESTART_AFTER_FIRST: "1" }, "start-exited", () => {}],
@@ -467,8 +475,9 @@ test("c2-b-ii-a-1b (Codex PR426-r3): a failure after the start halts: stopped, d
       assert.equal(r.status, 1, tag);
       assert.equal(r.stderr, `sandboxd-install-failed ${reason}\nsandboxd-install-halted\n`, tag);
       const sc = sysCalls(calls);
-      assert.ok(!sc.some((c) => c.startsWith("systemctl start")), tag);
-      assert.equal(sc.filter((c) => c.startsWith("systemctl enable")).length, reason === "daemon-reload" ? 0 : 1, tag);
+      // One start (none before a failed reload); \`enable\` only once the start proof passed (Codex PR434-r1 (2)).
+      assert.equal(sc.filter((c) => c.startsWith("systemctl start")).length, reason === "daemon-reload" ? 0 : 1, tag);
+      assert.equal(sc.filter((c) => c.startsWith("systemctl enable")).length, ["enable", "record"].includes(reason) ? 1 : 0, tag);
       assert.deepEqual(sc.slice(-3), ["systemctl disable devos-sandboxd", "systemctl daemon-reload", "systemctl show -p LoadState --value devos-sandboxd"], tag);
       assert.ok(!existsSync(unit), tag);
       // Nothing is restored and no backup is kept.
@@ -489,7 +498,7 @@ test("c2-b-ii-a-1b (Codex PR426-r3): a failure after the start halts: stopped, d
     assert.ok(!sysCalls(calls).some((c) => c.startsWith("systemctl start")), verb);
   }
   // A signal during the start (the caller went away) halts like any other failure.
-  const killed = setup({ NO_SOCKET: "1", KILL_AT_ENABLE: "1", SANDBOXD_SOCKET_WAIT: "30" }, seedPrevious);
+  const killed = setup({ NO_SOCKET: "1", KILL_AT_START: "1", SANDBOXD_SOCKET_WAIT: "30" }, seedPrevious);
   assert.equal(killed.r.status, 1);
   assert.equal(killed.r.stderr, "sandboxd-install-failed interrupted\nsandboxd-install-halted\n");
   assert.ok(!existsSync(killed.unit));
@@ -612,7 +621,7 @@ test("c2-b-ii-a-1b (Codex PR428-r1 (1)): a build record path that is not a regul
     assert.ok(!calls.some((c) => c.startsWith("docker rmi") && c.includes(OLD)), kind);
   }
   // A directory that appears at the record's path after that check is never written into: the install halts.
-  const late = setup({ RECORD_DIR_AT_ENABLE: "1" });
+  const late = setup({ RECORD_DIR_AT_START: "1" });
   assert.equal(late.r.stderr, "sandboxd-install-failed record\nsandboxd-install-halted\n");
   assert.deepEqual(readdir(path.join(late.root, "installed-build")), []);
   assert.ok(!existsSync(late.unit));
@@ -716,7 +725,7 @@ test("c2-b-ii-a-1b-i (Codex PR430-r1 (2)): a start is proved by the launcher's a
   assert.notEqual(readFileSync(path.join(carried.root, "installed-build"), "utf8").trim(), OLD);
   // The first snapshot follows the start at once, and a restart while the installer still waits for the socket fails it
   // there, before any socket exists (pre-review of the PR430-r2 fix, low 1).
-  assert.equal(sc[sc.indexOf("systemctl enable --now devos-sandboxd") + 1], snap);
+  assert.equal(sc[sc.indexOf("systemctl start devos-sandboxd") + 1], snap);
   const waitRestart = setup({ SOCKET_DELAY: "3", RESTART_AFTER_FIRST: "1", SANDBOXD_SOCKET_WAIT: "20" }, seedPrevious);
   assert.equal(waitRestart.r.stderr, "sandboxd-install-failed start-exited\nsandboxd-install-halted\n");
   assert.ok(!existsSync(path.join(waitRestart.root, "../../../../answered")));
@@ -867,7 +876,7 @@ test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (1)): no restart can pass for the first s
   const s = setup();
   assert.equal(s.r.status, 0, s.r.stderr);
   const dir = path.join(s.root, "../../../..");
-  assert.equal(readFileSync(path.join(dir, "dropin-at-enable"), "utf8"), "[Service]\nRestart=no\nRestartForceExitStatus=\n");
+  assert.equal(readFileSync(path.join(dir, "dropin-at-start"), "utf8"), "[Service]\nRestart=no\nRestartForceExitStatus=\n");
   // Every snapshot of the proof saw the drop-in; only the one after its removal did not.
   const snaps = readFileSync(path.join(dir, "dropin-snaps"), "utf8").trim().split("\n");
   assert.ok(snaps.length >= 4);
