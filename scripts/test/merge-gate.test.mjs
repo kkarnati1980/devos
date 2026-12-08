@@ -407,6 +407,21 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app (Codex PR409-r
   r = await run(f);
   assert.equal(r.code, 1, "ci-gate.yml@x.yml is another file");
   assert.ok(r.reasons.some((x) => x.includes("aggregator workflow .github/workflows/ci-gate.yml has no successful latest run")), r.reasons.join("; "));
+  // A realistic green head: every job is a GitHub Actions check (app 15368) in an indexed suite. All are traced through
+  // the index, with no direct read; and an ordinary red job (build) never spends a direct read, even when its suite lags.
+  const actions = (name, suite, conclusion = "success") => ({ name, app: { id: 15368 }, check_suite: { id: suite }, status: "completed", conclusion, details_url: `https://github.com/${REPO}/actions/runs/${suite}/job/1` });
+  const realChecks = [actions("build", 701), actions("floor-guard", 702), actions("kk-answers", 503), impostorCheck(503)];
+  const realRuns = [...ownRun, { id: 701, workflow_id: 7, name: "ci", path: ".github/workflows/ci.yml", check_suite_id: 701, run_number: 1, status: "completed", conclusion: "success" },
+    { id: 702, workflow_id: 8, name: "floor-guard", path: ".github/workflows/floor-guard.yml", check_suite_id: 702, run_number: 1, status: "completed", conclusion: "success" }];
+  f = fakeGitHub({ checkRuns: realChecks, workflowRuns: realRuns });
+  r = await run(f);
+  assert.equal(r.code, 0, `a green head of Actions jobs passes: ${r.reasons.join("; ")}`);
+  assert.equal(f.calls.filter((c) => /\/actions\/runs\/\d+$/.test(c.path)).length, 0, "an up-to-date index needs no direct read");
+  f = fakeGitHub({ checkRuns: [actions("build", 701, "failure"), ...realChecks.slice(1)], workflowRuns: realRuns });
+  r = await run(f);
+  assert.equal(r.code, 1, "a red build refuses");
+  assert.ok(r.reasons.some((x) => /^check "build" concluded failure$/.test(x)), r.reasons.join("; "));
+  assert.equal(f.calls.filter((c) => /\/actions\/runs\/\d+$/.test(c.path)).length, 0, "no direct read for an indexed red build");
 });
 
 test("AT6 a required check run (e.g. the CI aggregator or floor guard once listed) must report success", async () => {

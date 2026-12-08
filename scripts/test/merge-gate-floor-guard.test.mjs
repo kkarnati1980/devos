@@ -371,6 +371,12 @@ test("B11b GI-3b (Codex PR409-r3) a red check run is set aside only through its 
   r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
   assert.equal(r.code, 0, `a lagging index is bridged for the set-aside: ${r.reasons.join("; ")}`);
   assert.ok(f.calls.some((c) => c.path === `/repos/${REPO}/actions/runs/2`), "the floor-guard run was read directly");
+  // Only the guard's own red check is resolved: a red build with a lagging suite never spends a direct read.
+  f = lagged({ 2: run2 });
+  f.state.checkRuns.push({ name: "build", check_suite: { id: 808 }, status: "completed", conclusion: "failure", details_url: `https://github.com/${REPO}/actions/runs/88/job/1` });
+  r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
+  assert.equal(r.code, 1, "the red build refuses");
+  assert.ok(!f.calls.some((c) => c.path === `/repos/${REPO}/actions/runs/88`), "an ordinary red check is never resolved");
   for (const [direct, link, why] of [
     [{}, undefined, "a 404"],
     [{ 2: { ...run2, path: ".github/workflows/sneaky.yml" } }, undefined, "a run of another file"],
