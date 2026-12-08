@@ -19,16 +19,16 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 /**
  * Codex PR392-r1 (medium): the cap is derived from the largest verdict M3.4 accepts, so a valid paid verdict is never
  * `too_large`. Its strings hold at most 4 000 + 100 × (300 + 2 000 + 2 000) = 434 000 characters, and JSON writes one
- * character as at most 6 bytes (`\uXXXX`), so 2 604 000 bytes; 4 MiB leaves room for the keys and the numbers (c1's answer is exactly `ok` and `verdict`; the usage
- * key, which M1.5's cost tags need, is added to the answer and to `readAnswer` together in c2).
+ * character as at most 6 bytes (`\uXXXX`), so 2 604 000 bytes; 4 MiB leaves room for the keys and the numbers (the answer is exactly `ok`, `usage` and `verdict`;
+ * the usage key, which M1.5's cost tags need, was added in c2-a).
  */
 export const MAX_REPLY_BYTES = 4 * 1_048_576;
 /**
  * The answer's schema sizes (design note "JSON text is bounded before it is parsed"): answer, verdict, findings and a
- * finding are 4 levels; 103 objects and arrays; at most 503 commas (1 in the answer, 3 in the verdict, 99 between 100
- * findings and 4 in each finding).
+ * finding are 4 levels; 104 objects and arrays (the usage object included); at most 508 commas (2 in the answer, 4 in
+ * the usage, 3 in the verdict, 99 between 100 findings and 4 in each finding).
  */
-const ANSWER_BOUNDS = { depth: 4, containers: 103, separators: 503, length: MAX_REPLY_BYTES } as const;
+const ANSWER_BOUNDS = { depth: 4, containers: 104, separators: 508, length: MAX_REPLY_BYTES } as const;
 /**
  * A project slug that can exist (Codex PR392-r2 pre-review, medium: the client's own rule disagreed with its neighbours):
  * the database's `project_slug_format` (`^[a-z0-9-]{2,40}$`, also the provision routes and M3.4-b's store) narrowed by
@@ -47,8 +47,45 @@ const MAX_ROUND = 1000;
 
 /** The fixed request (decision 8). Part c1 sends `kind: "review"` only; challenge and tie-break come with part c2. */
 export interface ReviewRequest { projectSlug: string; base: string; head: string; contract: string; kind: "review" }
-export type ReviewErrorReason = "refused" | "timeout" | "closed" | "too_large" | "bad_reply" | "bad_verdict" | "service_error";
-export type ReviewCallResult = { status: "verdict"; verdict: Verdict } | { status: "error"; reason: ReviewErrorReason };
+/** `not_sent`: the call ended before its request was written (a deadline passed, or the socket closed first): nothing was sent. */
+export type ReviewErrorReason = "refused" | "not_sent" | "timeout" | "closed" | "too_large" | "bad_reply" | "bad_verdict" | "service_error";
+/** M3.4-c2 (design note "A review is a run"): the tokens the call spent, so M1.5 telemetry can tag them (AT11). */
+/** `inputTokens` excludes cached input (as M1.5's Codex adapter); cached input is `cacheReadTokens` only. */
+export interface ReviewUsage { model: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }
+/** A `bad_verdict` answer still carries the usage the service reported: that review was paid for (c2-a pre-review). */
+export type ReviewCallResult =
+  | { status: "verdict"; verdict: Verdict; usage: ReviewUsage }
+  | { status: "error"; reason: "bad_verdict"; usage: ReviewUsage }
+  | { status: "error"; reason: ReviewErrorReason };
+const USAGE_KEYS = ["model", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const;
+
+/**
+ * Reads a usage object once into its own copy with the strict reader: exactly the five keys, `model` 1..100 characters,
+ * every count a non-negative safe integer (never -0). Anything else throws `ReviewError("bad_input")`; callers turn that
+ * into `bad_reply`, because a review whose spend cannot be tagged would hide its cost.
+ */
+/** The largest token count M1.5's int4 columns hold. */
+export const MAX_TOKENS = 2_147_483_647;
+/** A usage model name: 1–100 characters from the set provider model ids use. */
+const MODEL_RE = /^[A-Za-z0-9._:\/-]{1,100}$/;
+
+export function parseUsage(raw: unknown): ReviewUsage {
+  let vals: unknown[];
+  try { vals = readExact(raw, USAGE_KEYS, "usage"); } catch (e) {
+    if (e instanceof ReviewError) throw e;
+    throw new ReviewError("bad_input", "reading usage threw");
+  }
+  const [model, ...counts] = vals;
+  // A model is a name, not text: the characters provider model ids use, so it is a valid Postgres text value (no NUL)
+  // and safe in a log line (design note "Every value written is one the store holds").
+  if (typeof model !== "string" || !MODEL_RE.test(model)) throw new ReviewError("bad_input", "usage.model must be 1..100 of A-Z a-z 0-9 . _ : / -");
+  // M1.5 stores token counts as int4 (run_telemetry, cost_entry), and telemetry's contextTokens is input + cache read:
+  // a count the store would refuse is refused here, before the verdict is stored, so a paid review is never untagged.
+  if (!counts.every((n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && n <= MAX_TOKENS && !Object.is(n, -0))) throw new ReviewError("bad_input", `usage counts must be integers in 0..${MAX_TOKENS}`);
+  const [inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens] = counts as number[];
+  if (inputTokens! + cacheReadTokens! > MAX_TOKENS) throw new ReviewError("bad_input", "usage inputTokens + cacheReadTokens is too large");
+  return Object.freeze({ model, inputTokens: inputTokens!, outputTokens: outputTokens!, cacheReadTokens: cacheReadTokens!, cacheWriteTokens: cacheWriteTokens! });
+}
 
 /** Reads the request once into its own copy (M3.3 design note "One read per input value") and checks every field. */
 export function parseReviewRequest(raw: unknown): ReviewRequest {
@@ -106,6 +143,9 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     let buf = Buffer.alloc(0);
     let size = 0;
     let connected = false;
+    // Codex PR403-r2: whether the request was handed to the socket. Any error before that sent nothing, so it is never a
+    // paid outcome: `refused` for a refused connect, `not_sent` for everything else (a deadline, a close).
+    let sent = false;
     const started = performance.now();
     const sock = createConnection({ path: socketPath });
     // Design note "The deadline is checked when the answer is judged" (Codex PR397-r1): a timer cannot fire while the end
@@ -116,7 +156,9 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
       settled = true;
       clearTimeout(timer);
       sock.destroy();
-      resolve(performance.now() - started >= timeoutMs ? { status: "error", reason: "timeout" } : r);
+      const late = performance.now() - started >= timeoutMs;
+      if (!sent) resolve(r.status === "error" && r.reason === "refused" ? r : { status: "error", reason: "not_sent" });
+      else resolve(late ? { status: "error", reason: "timeout" } : r);
     };
     // The timer covers the whole call, connect included, so a service that accepts and then stalls still ends.
     const timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), timeoutMs);
@@ -125,6 +167,7 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     sock.on("connect", () => {
       connected = true;
       if (performance.now() - started >= timeoutMs) return finish({ status: "error", reason: "timeout" });
+      sent = true;
       sock.write(`${JSON.stringify(req)}\n`);
     });
     sock.on("error", (e: NodeJS.ErrnoException) => {
@@ -168,10 +211,12 @@ function readAnswer(line: Buffer, head: string): ReviewCallResult {
   const a = v as Record<string, unknown>;
   const keys = Object.keys(a).sort().join(",");
   if (a.ok === false && keys === "error,ok" && typeof a.error === "string") return { status: "error", reason: "service_error" };
-  if (a.ok !== true || keys !== "ok,verdict") return { status: "error", reason: "bad_reply" };
+  if (a.ok !== true || keys !== "ok,usage,verdict") return { status: "error", reason: "bad_reply" };
+  let usage: ReviewUsage;
+  try { usage = parseUsage(a.usage); } catch { return { status: "error", reason: "bad_reply" }; }
   // The verdict inside the answer is an object, never JSON text (which `parseVerdict` would decode a second time).
-  if (typeof a.verdict === "string") return { status: "error", reason: "bad_verdict" };
-  try { return { status: "verdict", verdict: parseVerdict(a.verdict, head) }; } catch { return { status: "error", reason: "bad_verdict" }; }
+  if (typeof a.verdict === "string") return { status: "error", reason: "bad_verdict", usage };
+  try { return { status: "verdict", verdict: parseVerdict(a.verdict, head), usage }; } catch { return { status: "error", reason: "bad_verdict", usage }; }
 }
 
 /**
@@ -193,11 +238,12 @@ export type ReviewJobCommit = Omit<ReviewRequest, "projectSlug">;
  * can hold) is also before the call, and a retry would get the same answer.
  */
 export type ReviewJobOutcome =
-  | { status: "stored"; verdict: Verdict["verdict"] }
+  | { status: "stored"; verdict: Verdict["verdict"]; usage: ReviewUsage }
+  | { status: "error"; reason: "bad_verdict"; retry: false; usage: ReviewUsage }
   | { status: "error"; reason: ReviewErrorReason | "bad_call" | "bad_project"; retry: false }
   | { status: "error"; reason: "lookup_failed"; retry: true }
-  | { status: "error"; reason: "store_failed"; retry: false; unstored: { projectId: string; headSha: string; round: number; verdict: Verdict } };
-const REASONS: readonly string[] = ["refused", "timeout", "closed", "too_large", "bad_reply", "bad_verdict", "service_error"];
+  | { status: "error"; reason: "store_failed"; retry: false; usage: ReviewUsage; unstored: { projectId: string; headSha: string; round: number; verdict: Verdict } };
+const REASONS: readonly string[] = ["refused", "not_sent", "timeout", "closed", "too_large", "bad_reply", "bad_verdict", "service_error"];
 
 /**
  * One review job (AT9): exactly one call with the fixed request, the verdict stored for that SHA and round. A call
@@ -243,16 +289,23 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   // The injected result is read once, inside a try: an accessor, a Proxy, a throwing read or an unknown shape is
   // `bad_reply`, never a throw (a thrown job could be retried by the run engine, a second paid review).
   // The shape is exact per status, by own key (design note "Presence is an own key, never a value"): an error result has
-  // exactly `status` and `reason`, a verdict result exactly `status` and `verdict`. An own `reason: undefined` beside a
+  // exactly `status` and `reason` (plus `usage` for `bad_verdict`), a verdict result exactly `status`, `verdict` and `usage`. An own `reason: undefined` beside a
   // verdict is an extra key, so `bad_reply`.
   let r: Map<string, unknown>;
-  try { r = readFields(res, ["status"], "result", ["reason", "verdict"]); } catch { return { status: "error", reason: "bad_reply", retry: false }; }
+  // M3.4-c2-a: a verdict result also has exactly `usage`; a `bad_verdict` error carries `usage` (that review was paid for).
+  try { r = readFields(res, ["status"], "result", ["reason", "verdict", "usage"]); } catch { return { status: "error", reason: "bad_reply", retry: false }; }
   const status = r.get("status");
+  if (status === "error" && r.size === 3 && r.get("reason") === "bad_verdict" && r.has("usage")) {
+    try { return { status: "error", reason: "bad_verdict", retry: false, usage: parseUsage(r.get("usage")) }; } catch { return { status: "error", reason: "bad_reply", retry: false }; }
+  }
   if (status === "error" && r.size === 2 && r.has("reason")) {
     const reason = r.get("reason");
     return { status: "error", reason: typeof reason === "string" && REASONS.includes(reason) ? (reason as ReviewErrorReason) : "bad_reply", retry: false };
   }
-  if (status !== "verdict" || r.size !== 2 || !r.has("verdict")) return { status: "error", reason: "bad_reply", retry: false };
+  if (status !== "verdict" || r.size !== 3 || !r.has("verdict") || !r.has("usage")) return { status: "error", reason: "bad_reply", retry: false };
+  // The spend is read once into its own frozen copy before the verdict; a verdict without valid usage is `bad_reply`.
+  let usage: ReviewUsage;
+  try { usage = parseUsage(r.get("usage")); } catch { return { status: "error", reason: "bad_reply", retry: false }; }
   const rawVerdict = r.get("verdict");
   // The call is injected: its verdict is checked again for exactly this head before it is stored.
   let verdict: Verdict;
@@ -261,7 +314,7 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   try {
     if (typeof rawVerdict === "string") throw new ReviewError("bad_verdict", "an injected verdict is an object, never JSON text");
     verdict = parseVerdict(rawVerdict, head);
-  } catch { return { status: "error", reason: "bad_verdict", retry: false }; }
+  } catch { return { status: "error", reason: "bad_verdict", retry: false, usage }; }
   // Pre-review of the PR396-r3 fix (medium, same class as "parseVerdict validates its own copy"): `record` is injected, so
   // it gets a deeply frozen copy of the row, and `store_failed` carries another fresh copy built from this job's locals.
   // Nothing `record` does to its argument can change the key or the verdict that c2's store retry writes.
@@ -276,6 +329,6 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   Object.freeze(frozen);
   // Built before `record` runs, so nothing `record` changes (its argument or a shared prototype) can reach this copy.
   const unstored = rowOf();
-  try { await deps.record(frozen); } catch { return { status: "error", reason: "store_failed", retry: false, unstored }; }
-  return { status: "stored", verdict: verdict.verdict };
+  try { await deps.record(frozen); } catch { return { status: "error", reason: "store_failed", retry: false, usage, unstored }; }
+  return { status: "stored", verdict: verdict.verdict, usage };
 }
