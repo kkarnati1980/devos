@@ -7,6 +7,7 @@ import path from "node:path";
 import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync, mkdirSync, existsSync, statSync, symlinkSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { connect } from "node:net";
+import { pathToFileURL } from "node:url";
 import { dockerCli, fileKeys, listenPrivate, SWEEP_LISTING_OUTPUT } from "../../packages/sandbox/dist/index.js";
 
 const run = (n) => `0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f${n}`;
@@ -372,6 +373,24 @@ const realStart = (dir, prepare = () => {}, extraEnv = {}) => {
   const bin = path.join(dir, "bin");
   mkdirSync(bin);
   const calls = path.join(dir, "docker-calls");
+  // Codex PR427-r2 (1): one run-time trace of the whole start-up, in order. The fake docker appends its calls; a preload
+  // (`--import`) wraps the child's own `rmSync` and `readFileSync` (every import of node:fs sees the wrapper, through
+  // `syncBuiltinESMExports`) and appends each one under this directory, so the trace shows the Docker sweep, the key
+  // sweep, the bind sweep and the catalogue read in the order the launcher really ran them.
+  const trace = path.join(dir, "trace");
+  const preload = path.join(dir, "trace.mjs");
+  writeFileSync(preload, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const append = fs.appendFileSync;
+for (const name of ["rmSync", "readFileSync"]) {
+  const real = fs[name];
+  fs[name] = function (p, ...rest) {
+    if (typeof p === "string" && p.startsWith(${JSON.stringify(dir)}) && p !== ${JSON.stringify(trace)}) append(${JSON.stringify(trace)}, name + " " + p + "\\n");
+    return real.call(this, p, ...rest);
+  };
+}
+syncBuiltinESMExports();
+`);
   const paths = { catalogue: path.join(dir, "catalogue.json"), socket: path.join(dir, "run", "sandbox.sock"), keyRoot: path.join(dir, "run", "keys"), docker: path.join(bin, "docker") };
   const src = path.join(dir, "catalogue.src");
   const key = path.join(paths.keyRoot, run(1));
@@ -381,6 +400,7 @@ const realStart = (dir, prepare = () => {}, extraEnv = {}) => {
 k=gone; [ -e '${key}' ] && k=present
 b=gone; [ -e '${bind}' ] && b=present
 printf '%s key=%s bind=%s\\n' "$*" "$k" "$b" >> '${calls}'
+printf 'docker %s\\n' "$*" >> '${trace}'
 [ -e '${src}' ] && [ ! -e '${paths.catalogue}' ] && cp '${src}' '${paths.catalogue}'
 exit 0
 `, { mode: 0o755 });
@@ -390,14 +410,32 @@ exit 0
   const mod = new URL("../../packages/sandbox/dist/sandboxd-start.js", import.meta.url).href;
   const host = new URL("../../packages/sandbox/dist/host.js", import.meta.url).href;
   writeFileSync(entry, `import { guardStdio } from ${JSON.stringify(host)};\nimport { startSandboxd } from ${JSON.stringify(mod)};\nguardStdio();\nawait startSandboxd(${JSON.stringify(paths)});\n`);
-  const child = spawn(process.execPath, [entry], { env: { ...process.env, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, ["--import", pathToFileURL(preload).href, entry], { env: { ...process.env, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   let err = "";
   child.stdout.on("data", (c) => { out += c; });
   child.stderr.on("data", (c) => { err += c; });
   const exited = new Promise((r) => child.on("close", (code) => r(code)));
   const listed = () => readFileSync(calls, "utf8").trim().split("\n");
-  return { child, paths, calls, listed, exited, out: () => out, err: () => err };
+  const traced = () => readFileSync(trace, "utf8").trim().split("\n");
+  return { child, paths, calls, listed, traced, key, bind, exited, out: () => out, err: () => err };
+};
+
+/** Codex PR427-r2 (1): the trace shows every Docker call, then the key copy removed, then the bind directory, then the catalogue read. */
+const assertOrder = (s) => {
+  const t = s.traced();
+  const key = t.indexOf(`rmSync ${s.key}`);
+  const bind = t.indexOf(`rmSync ${s.bind}`);
+  const cat = t.indexOf(`readFileSync ${s.paths.catalogue}`);
+  assert.ok(key > 0 && bind > key && cat > bind, t.join("\n"));
+  // Everything before the key sweep is the Docker restart sweep (a serving launcher's later calls come after the read).
+  assert.ok(t.slice(0, key).every((l) => l.startsWith("docker ")), t.join("\n"));
+  assert.ok(t.slice(0, key).some((l) => l.startsWith("docker ps ")) && t.slice(0, key).some((l) => l.startsWith("docker network ls ")), t.join("\n"));
+};
+const leftovers = (f) => {
+  mkdirSync(f.key, { recursive: true });
+  writeFileSync(path.join(f.key, "model-key"), "test-key-not-real");
+  mkdirSync(f.bind);
 };
 
 test("c2-b-ii: the real start-up cleans up in order, and a bad catalogue exits 1 with the fixed line", { timeout: 20_000 }, async (t) => {
@@ -405,11 +443,11 @@ test("c2-b-ii: the real start-up cleans up in order, and a bad catalogue exits 1
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const s = realStart(dir, (paths, f) => {
     // A previous process's key copy and a killed bind directory are left behind before the start.
-    mkdirSync(f.key, { recursive: true });
-    writeFileSync(path.join(f.key, "model-key"), "test-key-not-real");
-    mkdirSync(f.bind);
+    leftovers(f);
     writeFileSync(f.src, "{ not json");
   });
+  // Codex PR427-r2 (2): a start-up that never exits is killed at the end, so it cannot hold the test worker.
+  t.after(() => s.child.kill("SIGKILL"));
   assert.equal(await s.exited, 1);
   const lines = s.err().trim().split("\n").map((l) => JSON.parse(l));
   assert.deepEqual(lines.at(-1), { event: "sandboxd-start-failed", reason: "catalogue" });
@@ -423,6 +461,7 @@ test("c2-b-ii: the real start-up cleans up in order, and a bad catalogue exits 1
   // come after it), and the catalogue it installed was the one read (a read before the sweep would have found none).
   assert.ok(calls.every((c) => c.endsWith(" key=present bind=present")), calls.join("\n"));
   assert.ok(existsSync(s.paths.catalogue), "the catalogue appeared only at the Docker sweep");
+  assertOrder(s);
   assert.equal(existsSync(path.join(s.paths.keyRoot, run(1))), false, "the key copy was swept");
   assert.equal(existsSync(path.join(dir, "run", ".sandboxd-bind-x1")), false, "the bind directory was swept");
   assert.equal(existsSync(s.paths.socket), false, "nothing was published");
@@ -431,18 +470,19 @@ test("c2-b-ii: the real start-up cleans up in order, and a bad catalogue exits 1
 test("c2-b-ii: the real start-up with a good catalogue publishes the socket at mode 0660 and answers on it", { timeout: 20_000 }, async (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-start-"));
   const D = "a".repeat(64);
-  const s = realStart(dir, (paths, f) => writeFileSync(f.src, JSON.stringify({
+  const s = realStart(dir, (paths, f) => { leftovers(f); writeFileSync(f.src, JSON.stringify({
     images: { builder: `ghcr.io/devos/sandbox-builder@sha256:${D}`, tester: `ghcr.io/devos/sandbox-tester@sha256:${D}`, architect: `ghcr.io/devos/sandbox-architect@sha256:${D}` },
     proxyImage: `ghcr.io/devos/sandbox-egress@sha256:${D}`,
     hosts: { builder: ["registry.npmjs.org"], tester: ["registry.npmjs.org"], architect: [] },
     caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 },
     worktreeRoot: "/srv/devos/worktrees",
     modelKeyFile: path.join(dir, "model-key"),
-  })));
+  })); });
   t.after(() => { s.child.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); });
   await until(() => existsSync(s.paths.socket));
   // Codex PR427-r1 (1): the good catalogue exists only from the Docker sweep on, so the start read it after that sweep.
   assert.ok(s.listed().length > 0);
+  assertOrder(s);
   assert.equal(statSync(s.paths.socket).mode & 0o777, 0o660);
   assert.ok(statSync(s.paths.socket).isSocket());
   // The key root is made at start, the launcher's own, mode exactly 0711 (no setgid, no group bits).
@@ -472,6 +512,7 @@ test("c2-b-ii-a-1 (Codex PR426-r1 (3)): a symlinked key root is never swept or f
     symlinkSync(outside, paths.keyRoot);
     writeFileSync(f.src, "{ not json");
   });
+  t.after(() => s.child.kill("SIGKILL"));
   assert.equal(await s.exited, 1);
   const lines = s.err().trim().split("\n").map((l) => JSON.parse(l));
   assert.deepEqual(lines.at(-1), { event: "sandboxd-start-failed", reason: "keys" });
