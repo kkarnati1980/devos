@@ -284,7 +284,10 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
   // stays stored whatever later write fails. Its outcome event then carries the real bill: `review-stored` (accepted) or
   // `review-verdict-refused` with the `review-store_failed` error (refused); telemetry → cost → (error row) → end follow.
   if (next === "verdict" && outcome.type === "status" && outcome.payload.status === ANSWERED) {
-    const unstored = unstoredOf(outcome) as Unstored;
+    // An answer event always carries its paid verdict when this module wrote it. One that does not (a log written
+    // elsewhere) stops here as a failed write, so nothing throws after the marker (pre-review of c2-a-v5-2, low 3).
+    const unstored = unstoredOf(outcome);
+    if (!unstored) { errs.n += 1; return null; }
     const stored = await storeVerdict(deps, unstored);
     if (stored === null) { errs.n += 1; return null; }
     const b = { usage: bill.usage, usd: bill.usd, tag: bill.tag };
