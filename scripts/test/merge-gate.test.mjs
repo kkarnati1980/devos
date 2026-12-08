@@ -169,6 +169,14 @@ test("AT3b the latest run of a workflow still queued, running or failed refuses;
     { id: 200, name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" }];
   const ro = await run(fakeGitHub({ latestHides: true, checkRuns: reopened }));
   assert.equal(ro.code, 0, `a superseded cancelled pinned ci-gate does not block: ${ro.reasons.join("; ")}`);
+  // Codex PR416-r1: `filter=latest` orders by completed_at, so the superseded run that finished cancelling after its
+  // replacement can be the one it lists. The fake without `latestHides` lists both on every read; the newest by id decides.
+  const late = await run(fakeGitHub({ checkRuns: reopened.map((c) => (c.id === 100 ? { ...c, completed_at: "2026-11-13T10:00:00Z" } : c.id === 200 ? { ...c, completed_at: "2026-11-13T09:00:00Z" } : c)) }));
+  assert.equal(late.code, 0, `a superseded run listed by filter=latest does not block: ${late.reasons.join("; ")}`);
+  // A same-named red ci-gate from another app is still judged by the general loop.
+  const foreign = await run(fakeGitHub({ checkRuns: [...reopened.slice(0, 2), reopened[3], { id: 300, name: "ci-gate", app: { id: 999 }, status: "completed", conclusion: "failure" }] }));
+  assert.equal(foreign.code, 1, "another app's red ci-gate refuses");
+  assert.ok(foreign.reasons.includes('check "ci-gate" concluded failure'), foreign.reasons.join("; "));
 });
 
 test("AT4 main not an ancestor of the head (behind or diverged): refused, no merge", async () => {
@@ -311,6 +319,16 @@ test("AT12 GI-3b: GitHub's own verdict under the main ruleset decides eligibilit
     assert.equal(r.code, 1, String(state));
     assert.ok(r.reasons.includes("GitHub has not computed whether the PR is mergeable yet (mergeable_state unknown); run again shortly"), r.reasons.join("; "));
     assert.equal(merges(f).length, 0);
+  }
+  // Codex PR416-r1: GitHub's refusal is returned before any further read, so a failing later endpoint cannot turn it into
+  // "cannot run" (exit 2): blocked with a persistent 502 on check-runs is still exit 1 with the exact reason, dry run or not.
+  for (const extra of [["--dry-run"], []]) {
+    const g = fakeGitHub({ pr: { ...base, mergeable_state: "blocked" } });
+    const broken = async (url, init) => (String(url).includes("/check-runs") ? { status: 502, text: async () => "{}" } : g.fetchImpl(url, init));
+    const out = [];
+    assert.equal(await main(["7", ...extra], { env: { GH_TOKEN: TOKEN }, fetchImpl: broken, log: (l) => out.push(l), sleep: async () => {} }), 1, `blocked, args ${extra}`);
+    assert.ok(out.some((l) => l.includes('GitHub reports the PR as "blocked" under the main ruleset (mergeable_state), not mergeable')), out.join("\n"));
+    assert.equal(merges(g).length, 0);
   }
   // Codex PR414-r3: a green ci-gate that the ruleset does not count (a workflow_dispatch job, or one in a superseded suite)
   // is listed for the head and looks green to every listing Release reads; GitHub says "blocked", so Release refuses, and

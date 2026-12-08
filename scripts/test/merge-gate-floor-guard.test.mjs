@@ -135,7 +135,8 @@ test("B2b GI-3b (Codex PR409-r1): once the ruleset requires ci-gate, Keeps set a
   f = redGuard({ comments: [passComment(keeps(HITS))], checkRuns: checksWith("failure"), workflowRuns: runsWith("success") });
   r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
   assert.equal(r.code, 1, "red ci-gate check, green ci-gate.yml run");
-  assert.ok(r.reasons.some((x) => x.includes('check "ci-gate" concluded failure')), r.reasons.join("; "));
+  // The pinned ci-gate run is judged by the pinned block only (Codex PR416-r1), so its reason is the required-check one.
+  assert.ok(r.reasons.includes('required check "ci-gate" is failure, not success'), r.reasons.join("; "));
   assert.equal(merges(f), 0);
   f = redGuard({ comments: [passComment(keeps(HITS))], checkRuns: checksWith("success"), workflowRuns: runsWith("failure") });
   r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });

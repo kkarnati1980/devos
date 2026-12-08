@@ -340,6 +340,9 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
     reasons.push(p.mergeable_state === "unknown" || p.mergeable_state == null
       ? "GitHub has not computed whether the PR is mergeable yet (mergeable_state unknown); run again shortly"
       : `GitHub reports the PR as "${p.mergeable_state}" under the main ruleset (mergeable_state), not mergeable`);
+    // GitHub's refusal is definitive: return it now, before any further read can fail and turn it into "cannot run"
+    // (Codex PR416-r1).
+    return { ok: false, sha, mainSha: undefined, reasons, disposed: false };
   }
 
   // 1. Green CI on this SHA: at least one check run, all completed, none failed, every required one present.
@@ -349,7 +352,14 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   const red = [];
   const runs = await allCheckRuns(gh, repo, sha);
   if (runs.length === 0) reasons.push("no CI check runs on the head SHA");
+  // GI-3b (Codex PR409-r1): a check the `main` ruleset pins to an app counts only when that app posted it, as GitHub
+  // judges it; a same-named run from any other app is ignored here.
+  const pins = rulesetPins(config);
   for (const r of runs) {
+    // A run of a pinned check from its pinned app is judged only by the pinned block below (newest run decides): GitHub's
+    // `filter=latest` orders by completed_at, so a superseded run that finished cancelling after its replacement can be
+    // the one listed here (Codex PR416-r1). A same-named run from another app is still judged here.
+    if (pins.has(r.name) && r.app?.id === pins.get(r.name)) continue;
     if (r.status !== "completed") red.push({ check: r.name, msg: `check "${r.name}" is ${r.status}` });
     else if (!OK_CONCLUSIONS.has(r.conclusion)) red.push({ check: r.name, suite: r.check_suite?.id, completedAt: r.completed_at, failed: r.conclusion === "failure", msg: `check "${r.name}" concluded ${r.conclusion}` });
   }
@@ -359,9 +369,6 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
     if (w.status !== "completed") red.push({ workflow: w.name, path: w.path, msg: `workflow "${w.name}" (run ${w.id}) is ${w.status}` });
     else if (!OK_CONCLUSIONS.has(w.conclusion)) red.push({ workflow: w.name, path: w.path, failed: w.conclusion === "failure", msg: `workflow "${w.name}" (run ${w.id}) concluded ${w.conclusion}` });
   }
-  // GI-3b (Codex PR409-r1): a check the `main` ruleset pins to an app counts only when that app posted it, as GitHub
-  // judges it; a same-named run from any other app is ignored here.
-  const pins = rulesetPins(config);
   // A pinned check is judged as the ruleset judges it (Codex PR414-r2): the newest run (highest id) from the pinned app
   // must be a success. A superseded run in an older suite (a cancelled job of a re-opened PR's earlier run) no longer
   // counts, and only the newest run is needed, so GitHub's 1,000-suite window on the listing cannot hide what decides.
