@@ -552,25 +552,25 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     // Design note "The paid answer is logged before anything acts on it" (a): the job's `record` stores nothing. It always
     // refuses, so a verdict comes back as c1's `store_failed` with a fresh frozen copy (`unstored`), and is stored only
     // by `settle`, after the `review-answered` event that carries it is in the log.
-    const call = async (r: ReviewRequest): Promise<ReviewCallResult> => {
-      // Design note "A delivery proves what it owns before it acts" (a), Codex PR422-r3 (1)/PR423-r1 (1): immediately before
-      // the send the newest event is read again; only this delivery's own marker (by its `delivery` token) sends. A
-      // redelivery that recorded `review-interrupted` (a wall clock stepped past the lease during the start) or a failed
-      // read sends nothing (`not_sent`, unspent). The deadline is judged after the read, so the read's time counts.
-      if (!(await owns(store, runId, 1, marker.delivery))) return { status: "error", reason: "not_sent" };
-      // The time left is read when the call is made: past the deadline nothing is sent (`not_sent`, unspent).
-      // A clock that throws sends nothing (low 2): never a spent `closed` for a call that was not made.
-      let left: number;
-      try { left = Math.floor(Math.min(deadline - clock(), markerTs + REVIEW_TIMEOUT_MS - Date.now())); } catch { left = Number.NaN; }
-      if (!(left >= 1)) return { status: "error", reason: "not_sent" };
-      // Design note "A side effect is gated only by what cannot change before it happens" (b): the absolute wall-clock send
-      // deadline travels with the call, so the client (and the service, on the wire) refuse a send after it.
-      // PR413-r3 (a): the answer timer is never derived from the deadline; the deadline bounds only the send.
-      // Codex PR423-r2 (2), design note "Every guard is evaluated after the last await before its act": the check above is
-      // stale once the client's asynchronous connect completes, so the client repeats it (`beforeSend`) as its last await
-      // before the write, and judges both deadlines again after it.
-      return deps.call(r, { timeoutMs: REVIEW_TIMEOUT_MS, deadlineAt: markerTs + REVIEW_TIMEOUT_MS, beforeSend: () => owns(store, runId, 1, marker.delivery) });
+    // Design note "The send gate is one function, owned by the run, evaluated last" (Codex PR423-r3 (1)/(2)): everything
+    // that may forbid a send is checked by `mayStill`, and that function is the client's `beforeSend`, the last await
+    // before the write. In order: this delivery's own marker is still the newest event (by its `delivery` token); the row,
+    // read then, is still open (a cancel or limit stop after the start sends nothing); and, after both reads, the marker's
+    // monotonic deadline on this delivery's own clock and its wall-clock deadline (`ts + REVIEW_TIMEOUT_MS`) both still
+    // leave time. A failed read or a clock that throws answers false. The runner keeps no separate pre-call check that
+    // could be the only one to hold a condition; the client's own timer and `deadlineAt` stay as extra bounds only.
+    const mayStill = async (): Promise<boolean> => {
+      if (!(await owns(store, runId, 1, marker.delivery))) return false;
+      let status: string | undefined;
+      try { status = (await store.loadRun(runId))?.status; } catch { return false; }
+      if (status !== "queued" && status !== "running") return false;
+      try { return Math.floor(Math.min(deadline - clock(), markerTs + REVIEW_TIMEOUT_MS - Date.now())) >= 1; } catch { return false; }
     };
+    // Design note "A side effect is gated only by what cannot change before it happens" (b): the absolute wall-clock send
+    // deadline travels with the call, so the client (and the service, on the wire) refuse a send after it.
+    // PR413-r3 (a): the answer timer is never derived from the deadline; the deadline bounds only the send.
+    const call = (r: ReviewRequest): Promise<ReviewCallResult> =>
+      deps.call(r, { timeoutMs: REVIEW_TIMEOUT_MS, deadlineAt: markerTs + REVIEW_TIMEOUT_MS, beforeSend: mayStill });
     const out = await runReviewJob({ slugOf: async () => slug, call, record: async () => { throw DEFERRED; } }, { projectId, round, request: req as unknown as ReviewJobCommit });
     usage = "usage" in out && out.usage ? out.usage : null;
     // The bill: reported usage is priced; a call that reached the service without usage is charged the fixed estimate.

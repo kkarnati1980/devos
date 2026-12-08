@@ -32,6 +32,12 @@ function deps(store, call, record = async () => {}) {
   // The clock is moved past the resume lease, so a repeat delivery finishes what an earlier one left (as after a crash).
   return { store, slugOf: SLUG_OF, call, record, verdictAt: async () => null, prices: PRICES, estimateUsd: 0.12, now: () => Date.now() + 3_600_000 };
 }
+/**
+ * Design note "The send gate is one function, owned by the run, evaluated last" (Codex PR423-r3): the runner's only send
+ * check is the `beforeSend` it passes to the client. A fake call that stands in for the client therefore awaits it first,
+ * as `requestReview` does after its connect, and sends (runs `send`) only on `true`.
+ */
+const gated = (send) => async (r, opts) => ((await opts.beforeSend()) === true ? send(r, opts) : { status: "error", reason: "not_sent" });
 /** Codex PR422-r2 (3): a refused job logs only its refusal (seq 1, billed nothing) and its settle, never a marker. */
 const refusedOnly = (s) => {
   assert.equal(s.events[0]?.seq, 1);
@@ -1376,7 +1382,7 @@ test("Codex PR411-r1 (1): a call is sent only inside its marker's deadline (PR41
   const store = seeded();
   let clock = 0;
   let calls = 0;
-  const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
+  const call = gated(async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; });
   const start = store.markRunningIfOpen.bind(store);
   store.markRunningIfOpen = async (id) => {
     const r = await start(id);
@@ -1449,7 +1455,7 @@ test("Codex PR411-r1 (3): a verdict stored after its error keeps the logged usag
 });
 
 test("pre-review of the PR411-r1 fix: a stopped monotonic clock is bounded by the wall clock, and a throwing clock sends nothing", async () => {
-  const call = async () => { throw new Error("must not be called"); };
+  const call = gated(async () => { throw new Error("must not be called"); });
   // The monotonic clock stands still (a suspended host) while the wall clock passes the deadline.
   const s1 = seeded();
   const realNow = Date.now;
@@ -1924,7 +1930,7 @@ test("PR423-r1 (1): a wall clock stepped past the lease during the start, with a
     return start(id);
   };
   let calls = 0;
-  const out = await runReview(deps(store, async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; }), job());
+  const out = await runReview(deps(store, gated(async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; })), job());
   assert.equal(calls, 0);
   assert.deepEqual(out, { status: "incomplete", outcome: "failed", reason: "review-interrupted", storeErrors: 1 });
   assert.deepEqual(store.events.map((e) => e.seq), [1, 2]);
@@ -2068,4 +2074,52 @@ test("Codex PR423-r2 (1): KK's retry judges its lease after its ownership read, 
   const out = await runReview({ ...deps(store, call, record), now: () => t }, job({ storeRetry: true }));
   assert.equal(rows.length, 0);
   assert.equal(out.status, "incomplete");
+});
+
+test("Codex PR423-r3 (1): a row cancelled or limit-stopped after the start sends no request line through the real client", async () => {
+  const svc = await fake((_l, s) => s.end(`${JSON.stringify({ ok: true, usage: U, verdict: PASS })}\n`));
+  try {
+    for (const status of ["cancelled", "limit_hit"]) {
+      const store = seeded();
+      // The row is ended after the start (markRunningIfOpen) and before the client's connect.
+      const out = await runReview(deps(store, async (r, opts) => {
+        store.runs.set("run-1", { ...store.runs.get("run-1"), status });
+        return requestReview(svc.path, r, opts);
+      }), job());
+      assert.equal(svc.lines().length, 0, status);
+      assert.equal(store.costs.length, 0, status);
+      assert.notEqual(out.status, "succeeded", status);
+      assert.ok(!store.events.some((e) => e.payload.status === "review-answered"), status);
+    }
+  } finally { await svc.close(); }
+});
+
+test("Codex PR423-r3 (2): a monotonic window spent before the client, with the wall clock moved back, sends no request line", async () => {
+  const svc = await fake((_l, s) => s.end(`${JSON.stringify({ ok: true, usage: U, verdict: PASS })}\n`));
+  const realNow = Date.now;
+  try {
+    const store = seeded();
+    let t = 0;
+    let out;
+    try {
+      out = await runReview({
+        ...deps(store, async (r, opts) => {
+          // The delivery's own clock passes the deadline before the call; the wall clock is stepped back an hour.
+          t = REVIEW_TIMEOUT_MS + 1;
+          const back = realNow() - 3_600_000;
+          Date.now = () => back;
+          return requestReview(svc.path, r, opts);
+        }),
+        clock: () => t,
+      }, job());
+    } finally { Date.now = realNow; }
+    assert.equal(svc.lines().length, 0);
+    assert.equal(out.reason, "review-not_sent");
+    assert.equal(store.costs.length, 0);
+    // The same path with time left sends once.
+    const s2 = seeded();
+    const ok = await runReview({ ...deps(s2, (r, opts) => requestReview(svc.path, r, opts)), clock: () => 0 }, job());
+    assert.equal(ok.status, "succeeded");
+    assert.equal(svc.lines().length, 1);
+  } finally { await svc.close(); }
 });
