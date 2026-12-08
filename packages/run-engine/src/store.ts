@@ -76,6 +76,18 @@ export interface RunStore {
    */
   addCostOnce(row: CostRow): Promise<boolean>;
   recordError(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<void>;
+  /**
+   * Inserts the run's telemetry row for `usage.turn` only while the run has none for that turn, checked and inserted as one
+   * step that concurrent calls for the same run cannot interleave. Resolves true when this call inserted the row, false
+   * when one existed (nothing is written). A missing or empty run id is refused before any write (M3.4-c2-a-v6-2a).
+   */
+  addTelemetryOnce(runId: string, usage: TurnUsage): Promise<boolean>;
+  /**
+   * Inserts a run_error row only while the run has none, checked and inserted as one step that concurrent calls for the
+   * same run cannot interleave. Resolves true when this call inserted the row, false when the run already had one (from
+   * `recordError` or this method; nothing is written). A missing or empty run id is refused before any write.
+   */
+  recordErrorOnce(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<boolean>;
   markRunning(runId: string): Promise<void>;
   finishRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<void>;
   /**
@@ -194,6 +206,33 @@ export class MemoryRunStore implements RunStore {
   async recordError(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean) {
     if ((type === "policy_denied" || type === "budget_exceeded") && countsAsAttempt) throw new Error("run_error_not_an_attempt");
     this.errors.push({ runId, type, message, retryable, countsAsAttempt });
+  }
+  /** Test hook: throw on the next n addTelemetryOnce calls (separate from addTelemetry's). */
+  failAddTelemetryOnceTimes = 0;
+  /** Check and insert in one synchronous step (no await between them), like the Postgres per-run lock. */
+  async addTelemetryOnce(runId: string, usage: TurnUsage) {
+    assertRunId(runId);
+    if (this.failAddTelemetryOnceTimes > 0) {
+      this.failAddTelemetryOnceTimes -= 1;
+      throw new Error("store-down");
+    }
+    if (this.telemetry.some((t) => t.runId === runId && t.turn === usage.turn)) return false;
+    this.telemetry.push({ runId, ...usage });
+    return true;
+  }
+  /** Test hook: throw on the next n recordErrorOnce calls (separate from recordError's). */
+  failRecordErrorOnceTimes = 0;
+  /** Check and insert in one synchronous step (no await between them), like the Postgres per-run lock. */
+  async recordErrorOnce(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean) {
+    assertRunId(runId);
+    if ((type === "policy_denied" || type === "budget_exceeded") && countsAsAttempt) throw new Error("run_error_not_an_attempt");
+    if (this.failRecordErrorOnceTimes > 0) {
+      this.failRecordErrorOnceTimes -= 1;
+      throw new Error("store-down");
+    }
+    if (this.errors.some((e) => e.runId === runId)) return false;
+    this.errors.push({ runId, type, message, retryable, countsAsAttempt });
+    return true;
   }
   async markRunning(runId: string) {
     const r = this.runs.get(runId);

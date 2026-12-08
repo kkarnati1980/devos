@@ -246,3 +246,39 @@ test("DB: addCostOnce reads committed rows after the lock even when the session 
     await strict.$disconnect();
   }
 });
+
+test("DB: addTelemetryOnce and recordErrorOnce insert once per run (telemetry per turn); concurrent calls write one row (AT14)", async () => {
+  const store = new PrismaRunStore(db);
+  const f = await runFixture(db);
+  const u = (turn, inputTokens) => ({ turn, inputTokens, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0, contextTokens: inputTokens, tag: "review" });
+  // Five concurrent calls each, in separate transactions: the per-run locks let exactly one of each insert.
+  const t = await Promise.all([10, 11, 12, 13, 14].map((n) => store.addTelemetryOnce(f.runId, u(1, n))));
+  assert.equal(t.filter(Boolean).length, 1);
+  assert.equal((await db.runTelemetry.findMany({ where: { runId: f.runId } })).length, 1);
+  assert.equal(await store.addTelemetryOnce(f.runId, u(2, 5)), true);
+  assert.equal(await store.addTelemetryOnce(f.runId, u(1, 5)), false);
+  assert.equal((await db.runTelemetry.findMany({ where: { runId: f.runId } })).length, 2);
+  const e = await Promise.all(["a", "b", "c", "d", "e"].map((m) => store.recordErrorOnce(f.runId, "timeout", m, false, true)));
+  assert.equal(e.filter(Boolean).length, 1);
+  assert.equal((await db.runError.findMany({ where: { runId: f.runId } })).length, 1);
+
+  // A row from the plain writes counts; another run is not blocked.
+  const g = await runFixture(db);
+  await store.addTelemetry(g.runId, u(1, 3));
+  await store.recordError(g.runId, "internal", "x", false, true);
+  assert.equal(await store.addTelemetryOnce(g.runId, u(1, 4)), false);
+  assert.equal(await store.recordErrorOnce(g.runId, "timeout", "y", false, true), false);
+  assert.equal((await db.runTelemetry.findMany({ where: { runId: g.runId } })).length, 1);
+  assert.equal((await db.runError.findMany({ where: { runId: g.runId } })).length, 1);
+  const h = await runFixture(db);
+  assert.equal(await store.addTelemetryOnce(h.runId, u(1, 4)), true);
+  assert.equal(await store.recordErrorOnce(h.runId, "timeout", "y", false, true), true);
+
+  // A missing run id is refused before any write.
+  const before = [await db.runTelemetry.count(), await db.runError.count()];
+  for (const bad of [undefined, ""]) {
+    await assert.rejects(store.addTelemetryOnce(bad, u(1, 1)), /run-id-required/);
+    await assert.rejects(store.recordErrorOnce(bad, "timeout", "z", false, true), /run-id-required/);
+  }
+  assert.deepEqual([await db.runTelemetry.count(), await db.runError.count()], before);
+});

@@ -134,6 +134,32 @@ export class PrismaRunStore implements RunStore {
     });
   }
 
+  /** As `addCostOnce`: a per-run advisory lock (its own key), then the check and the insert in one READ COMMITTED transaction. */
+  async addTelemetryOnce(runId: string, u: TurnUsage): Promise<boolean> {
+    assertRunId(runId);
+    return this.tx(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('devos:run_telemetry_once:' || (${runId}::uuid)::text, 0))`;
+      const existing = await tx.runTelemetry.findFirst({ where: { runId, turn: u.turn }, select: { id: true } });
+      if (existing) return false;
+      await tx.runTelemetry.create({
+        data: { runId, turn: u.turn, inputTokens: u.inputTokens, outputTokens: u.outputTokens, cacheReadTokens: u.cacheReadTokens, cacheWriteTokens: u.cacheWriteTokens, contextTokens: u.contextTokens, toolName: u.toolName ?? null, toolResultBytes: u.toolResultBytes ?? null, tag: u.tag ?? null },
+      });
+      return true;
+    }, READ_COMMITTED);
+  }
+
+  /** As `addCostOnce`: a per-run advisory lock (its own key), then the check and the insert in one READ COMMITTED transaction. */
+  async recordErrorOnce(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<boolean> {
+    assertRunId(runId);
+    return this.tx(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('devos:run_error_once:' || (${runId}::uuid)::text, 0))`;
+      const existing = await tx.runError.findFirst({ where: { runId }, select: { id: true } });
+      if (existing) return false;
+      await tx.runError.create({ data: { runId, type, message: message.slice(0, 500), retryable, countsAsAttempt } });
+      return true;
+    }, READ_COMMITTED);
+  }
+
   markRunning(runId: string): Promise<void> {
     return this.tx(async (tx) => {
       const r = await tx.run.findUnique({ where: { id: runId }, select: { startedAt: true } });
