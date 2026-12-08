@@ -1,0 +1,54 @@
+# DevOS sandbox launcher (M3.1 decision 1; contract docs/modules/M3.1.md, c2-b-ii decision B). Installed by
+# scripts/server/install-sandboxd.sh from a D1-passed SHA; never edited on the host.
+[Unit]
+Description=DevOS sandbox launcher (devos-sandboxd)
+After=docker.service
+Requires=docker.service
+# c2-b-i (Codex PR391-r2): a restart retries cleanup until it completes, so there is no start limit.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# One instance (c2-b-i low): the lock is taken before the process starts, so before any sweep. A second start fails at
+# once and never removes a live launcher's objects. Codex PR424-r3 (3): the lock is in root's own directory (only
+# root can write there), never in the world-writable /run/lock where any account could take it, and never in the
+# RuntimeDirectory, which systemd removes on every stop, so a lock there could not exclude a launcher left behind.
+# Design note "The directory's owner and mode are systemd's, set once in the unit" (Codex PR432-r3, M3.1): systemd
+# applies the RuntimeDirectory's owner (User=/Group=) and RuntimeDirectoryMode before every service command, so a
+# chgrp or chmod in ExecStartPre is undone before node runs. The group is therefore systemd's own: `Group=devos-sandbox`
+# (User= stays root), applied with mode 2750 before each command. The socket gets that group from the launcher's own `chown` to the
+# directory's group (host.ts listenPrivate), and setgid gives it to anything else made there.
+# The launcher process runs with that primary group; it is still root, and its files keep their own modes (UMask=0077).
+Group=devos-sandbox
+# Codex PR432-r2 (1), design note "The unit makes its own socket directory private at every start": the installer's reads
+# of /run's default ACL are only as good as the moment they ran, and an automatic restart reads nothing. So at every start,
+# before the launcher binds its socket, the unit removes every extended ACL entry (access and default) from the new
+# directory (systemd's reapply sets owner and mode, never ACLs) and refuses a directory that holds any entry (one made
+# through an inherited ACL before the strip). The check counts entries, one `x` each, so no file name can hide one
+# (Codex PR432-r3 (2): a command substitution of `ls` drops a name made of newlines); a `find` that fails refuses too.
+# getfacl, which the installer requires, ships with setfacl (the `acl` package). Any failure fails the start, which the
+# installer's start proof halts and a restart retries.
+ExecStartPre=/usr/bin/setfacl -b /run/devos-sandbox
+ExecStartPre=/bin/sh -c 'n=$$(/usr/bin/find /run/devos-sandbox -mindepth 1 -maxdepth 1 -printf x) && test -z "$$n"'
+# Codex PR430-r2 (1): `--no-fork` makes flock exec the launcher in its own process, so systemd's MainPID is node itself
+# (with the lock fd inherited), never a flock parent that outlives it; the installer's start proof follows that PID.
+ExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/node /root/.devos/sandbox/app/dist/sandboxd-main.js
+Restart=always
+RestartSec=5
+# A start that is still cleaning is never killed by systemd (c2-b-i, PR391-r4). A start blocked on a stalled log sink is
+# stopped by the operator (c2-b-ii decision B). With Type=simple a stuck start shows `active`, never `activating`, so the
+# c4 check reports a launcher that is active with no socket at /run/devos-sandbox/sandbox.sock for more than 30 minutes.
+TimeoutStartSec=infinity
+# A dying launcher's Docker CLI calls die with it (c2-b-i, PR391-r4 pre-review).
+KillMode=control-group
+# /run/devos-sandbox is created fresh at every start (tmpfs; any inherited ACL is removed above, PR432-r2), owned
+# root:devos-sandbox by `Group=` and setgid (DEVOS-290 c1 checklist; PR432-r3), and removed when the service stops.
+# systemd re-chowns this tree before every service command, so the unit has no ExecStartPost, ExecReload or ExecStop:
+# one would hand the per-run key files (1000:1000) back to root.
+RuntimeDirectory=devos-sandbox
+RuntimeDirectoryMode=2750
+RuntimeDirectoryPreserve=no
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
