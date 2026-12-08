@@ -187,6 +187,8 @@ if [ "$1" = start ] && [ -n "$UNIT_STUCK" ]; then rm -f "${path.join(prefix, "et
 if [ "$1" = start ] && [ -n "$WANTS_STUCK" ]; then rm -f "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"; mkdir -p "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}/x"; fi
 # \`enabled\` marks the unit loaded in systemd (started or enabled): its LoadState then outlives its file until a reload.
 { [ "$1" = enable ] || [ "$1" = start ]; } && touch "${dir}/enabled"
+# Whether the unit's wants link was there when the start ran (Codex PR434-r1 (2)).
+if [ "$1" = start ]; then { [ -e "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}" ] || [ -L "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}" ]; } && echo 1 >> "${dir}/wants-at-start" || echo 0 >> "${dir}/wants-at-start"; fi
 [ "$1" = start ] && [ -f "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ] && cp "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" "${dir}/dropin-at-start"
 # The fake launcher (Codex PR430-r1 (2)) listens on the socket and answers an empty request as launcher.ts does;
 # SOCKET_SILENT binds the socket and closes it (a socket file with no listener), SOCKET_GARBLED is the answer line instead.
@@ -941,6 +943,8 @@ test("c2-b-ii-a-1b-i-t (Codex PR434-r1 (2)): boot starts only a proved install: 
   assert.equal(bad.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halted\n");
   assert.throws(() => lstatSync(wantsOf(bad)));
   assert.ok(!bad.calls.some((c) => c.startsWith("systemctl enable")));
+  // The link was already gone when the start ran (pre-review of the PR434-r1 fix, low 1).
+  assert.equal(readFileSync(path.join(bad.root, "../../../../wants-at-start"), "utf8"), "0\n");
   const good = setup({}, seedEnabled);
   assert.equal(good.r.status, 0, good.r.stderr);
   assert.ok(lstatSync(wantsOf(good)).isSymbolicLink());
@@ -950,4 +954,6 @@ test("c2-b-ii-a-1b-i-t (Codex PR434-r1 (2)): boot starts only a proved install: 
   const stuck = setup({}, (prefix) => { seedPrevious(prefix); mkdirSync(path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service/x"), { recursive: true }); });
   assert.match(stuck.r.stderr, /^sandboxd-install-failed unit\n/);
   assert.ok(!stuck.calls.some((c) => c.startsWith("systemctl start") || c.startsWith("systemctl enable")));
+  // Refused before the swap: the previous install's files are still in place.
+  assert.equal(readFileSync(path.join(stuck.root, "node"), "utf8"), "old-node");
 });
