@@ -89,17 +89,54 @@ test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its
   }
 });
 
-test("AT8 (decision 1): the launcher listens on /run/devos-sandbox/sandbox.sock", { timeout: 20_000 }, async () => {
-  const { HOST_PATHS } = await import("../../packages/sandbox/dist/sandboxd-start.js");
-  assert.deepEqual({ ...HOST_PATHS }, { catalogue: "/root/.devos/sandbox/catalogue.json", socket: "/run/devos-sandbox/sandbox.sock", keyRoot: "/run/devos-sandbox/keys", docker: "docker" });
-  assert.ok(Object.isFrozen(HOST_PATHS));
+test("AT8 (decision 1; AT16v): the launcher listens on /run/devos-sandbox/sandbox.sock and reads its own build's catalogue", { timeout: 20_000 }, async () => {
+  const { hostPaths } = await import("../../packages/sandbox/dist/sandboxd-start.js");
+  const b = "i-20261209014800-0123abcd";
+  const fixed = { socket: "/run/devos-sandbox/sandbox.sock", keyRoot: "/run/devos-sandbox/keys", docker: "docker" };
+  const good = hostPaths(`file:///root/.devos/sandbox/builds/${b}/app/dist/sandboxd-main.js`);
+  assert.deepEqual({ ...good }, { catalogue: `/root/.devos/sandbox/builds/${b}/catalogue.json`, ...fixed });
+  assert.ok(Object.isFrozen(good));
+  // An entry point that is not an installed build's own has no catalogue (an empty path, which no read finds).
+  for (const bad of [
+    "file:///root/.devos/sandbox/current/app/dist/sandboxd-main.js",
+    "file:///root/.devos/sandbox/app/dist/sandboxd-main.js",
+    "file:///root/.devos/sandbox/builds/i-1/app/dist/sandboxd-main.js",
+    `file:///root/.devos/sandbox/builds/${b}/app/dist/index.js`,
+    `file:///root/.devos/sandbox/builds/${b}/x/app/dist/sandboxd-main.js`,
+    `file:///tmp/root/.devos/sandbox/builds/${b}/app/dist/sandboxd-main.js`,
+    `https://example.org/root/.devos/sandbox/builds/${b}/app/dist/sandboxd-main.js`,
+    "not a url",
+  ]) assert.deepEqual({ ...hostPaths(bad) }, { catalogue: "", ...fixed }, bad);
+  assert.throws(() => readFileSync(""), { code: "ENOENT" });
   const main = readFileSync(new URL("../../packages/sandbox/src/sandboxd-main.ts", import.meta.url), "utf8");
-  assert.match(main, /^await startSandboxd\(HOST_PATHS\);$/m, "the service runs with the host's fixed paths only");
+  assert.match(main, /^await startSandboxd\(hostPaths\(import\.meta\.url\)\);$/m, "the service runs with the host's fixed paths only");
   assert.doesNotMatch(main, /process\.env/, "no path from the environment");
   const src = readFileSync(new URL("../../packages/sandbox/src/sandboxd-start.ts", import.meta.url), "utf8");
   // Codex PR387-r1 (medium): the entry point binds the socket only through listenPrivate.
   assert.match(src, /^  listenPrivate\(server, paths\.socket\)/m);
   assert.doesNotMatch(src, /\.listen\(/, "no other listen");
+});
+
+test("AT16v: node resolves the entry point through the `current` link to the build's real path, before and after the link is switched", { timeout: 20_000 }, async () => {
+  const { renameSync, realpathSync } = await import("node:fs");
+  const { spawnSync } = await import("node:child_process");
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "devos-current-"));
+  try {
+    for (const b of ["b1", "b2"]) {
+      mkdirSync(path.join(tmp, "builds", b, "app", "dist"), { recursive: true });
+      writeFileSync(path.join(tmp, "builds", b, "app", "dist", "main.mjs"), "process.stdout.write(import.meta.url);\n");
+    }
+    symlinkSync(path.join(tmp, "builds", "b1"), path.join(tmp, "current"));
+    const run = () => spawnSync(process.execPath, [path.join(tmp, "current", "app", "dist", "main.mjs")], { encoding: "utf8", env: {} });
+    const real = realpathSync(tmp);
+    assert.equal(run().stdout, pathToFileURL(path.join(real, "builds", "b1", "app", "dist", "main.mjs")).href);
+    // The installer's switch: one rename of a new link over `current`.
+    symlinkSync(path.join(tmp, "builds", "b2"), path.join(tmp, "current.tmp"));
+    renameSync(path.join(tmp, "current.tmp"), path.join(tmp, "current"));
+    assert.equal(run().stdout, pathToFileURL(path.join(real, "builds", "b2", "app", "dist", "main.mjs")).href);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("AT8 (decision 1, Codex PR387-r1/r3): the socket is bound in private and published at 0660 by rename", { timeout: 20_000 }, async (t) => {

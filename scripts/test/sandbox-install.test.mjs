@@ -6,7 +6,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, readlinkSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -107,10 +107,12 @@ exit 0
 function readdir(dir) {
   return existsSync(dir) ? spawnSync("ls", ["-A", dir], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean) : [];
 }
-/** Nothing outside the install's own lock and (empty) root was made under the prefix: no unit, no socket directory. */
+/** Nothing outside the install's own lock and root was made under the prefix: no unit, no socket directory, no `current`
+ * link, and no build directory left (c2-b-ii-a-1b-i-v: at most the empty `builds` directory). */
 function nothingInstalled(s, label) {
   assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
-  assert.deepEqual(readdir(s.root), [], label);
+  assert.ok(["", "builds"].includes(readdir(s.root).join(",")), `${label}: ${readdir(s.root)}`);
+  assert.deepEqual(readdir(path.join(s.root, "builds")), [], label);
   assert.ok(!existsSync(path.join(s.prefix, "etc")), label);
   assert.deepEqual(readdir(path.join(s.prefix, "run")), [], label);
 }
@@ -220,7 +222,7 @@ test("c2-b-ii-a (Codex PR424-r1 (3)): every Docker call names the launcher's dae
   const { r, envs } = setup({ DOCKER_HOST: "tcp://remote.example:2375", DOCKER_CONTEXT: "remote" });
   assert.equal(r.status, 0, r.stderr);
   assert.ok(envs.length > 5);
-  for (const e of envs) assert.match(e, /^host=unix:\/\/\/var\/run\/docker\.sock context= config=\/.*\/root\/\.devos\/sandbox\/\.stage-[^/]+\/docker-config others=$/);
+  for (const e of envs) assert.match(e, /^host=unix:\/\/\/var\/run\/docker\.sock context= config=\/.*\/root\/\.devos\/sandbox\/builds\/i-[0-9]{14}-[0-9a-f]{8}\/docker-config others=$/);
 });
 
 test("c2-b-ii-a (pre-review 1, medium): a /run with a default ACL is refused before anything is built", { timeout: 60_000 }, () => {
@@ -293,7 +295,8 @@ test("c2-b-ii-a-1b-i-s (pre-review 3, medium): a staging run never moves the nam
     assert.equal(readFileSync(path.join(s.root, "node"), "utf8"), "old-node", label);
     assert.equal(readFileSync(path.join(s.root, "catalogue.json"), "utf8"), "old-catalogue", label);
     assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8"), `${OLD}\n`, label);
-    assert.deepEqual(readdir(s.root), ["app", "catalogue.json", "installed-build", "node"], label);
+    assert.deepEqual(readdir(s.root), ["app", "builds", "catalogue.json", "installed-build", "node"], label);
+    assert.deepEqual(readdir(path.join(s.root, "builds")), [], label);
     assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
   }
 });
@@ -354,4 +357,59 @@ test("c2-b-ii-a-1b-i-s (Codex PR431-r1 (1)): success is reported only after this
   const ok = setup();
   assert.equal(ok.r.status, 0, ok.r.stderr);
   assert.equal(ok.calls.filter((c) => c.startsWith("docker rmi")).length, 1);
+});
+
+// AT16v (c2-b-ii-a-1b-i-v, design note "A start is proved to run the files it installs, and boot runs only the last proved
+// build", M3.1 after PR434-r3): each install stages into its own build directory, never over a live one.
+test("AT16v: a run stages into its own build directory, named by its own build id, and leaves no build and no `current` link", { timeout: 60_000 }, () => {
+  const s = setup();
+  assert.equal(s.r.status, 0, s.r.stderr);
+  const tag = /:(i-[0-9]{14}-[0-9a-f]{8}) /.exec(s.calls.find((c) => c.includes("role.Dockerfile")))[1];
+  const dirs = new Set(s.envs.map((e) => /\/root\/\.devos\/sandbox\/builds\/(i-[0-9]{14}-[0-9a-f]{8})\/docker-config /.exec(e)?.[1]));
+  assert.deepEqual([...dirs], [tag]);
+  // The copy went into that directory (the fake `docker cp` writes where it is told).
+  assert.ok(s.calls.some((c) => c.endsWith(`/root/.devos/sandbox/builds/${tag}/node`) && c.startsWith("docker cp ")));
+  assert.ok(s.calls.some((c) => c.endsWith(`/root/.devos/sandbox/builds/${tag}/app`) && c.startsWith("docker cp ")));
+  assert.ok(!existsSync(path.join(s.root, "current")));
+  nothingInstalled(s, "good");
+});
+
+test("AT16v: a `builds` that is a link or not a directory is refused before anything is built, and nothing is written through it", { timeout: 120_000 }, () => {
+  for (const kind of ["link", "file", "dangling"]) {
+    let elsewhere = "";
+    const s = setup({}, (prefix) => {
+      const root = path.join(prefix, "root/.devos/sandbox");
+      mkdirSync(root, { recursive: true });
+      elsewhere = path.join(prefix, "elsewhere");
+      if (kind === "link") { mkdirSync(elsewhere); symlinkSync(elsewhere, path.join(root, "builds")); }
+      if (kind === "dangling") symlinkSync(elsewhere, path.join(root, "builds"));
+      if (kind === "file") writeFileSync(path.join(root, "builds"), "x");
+    });
+    assert.equal(s.r.status, 1, kind);
+    assert.equal(s.r.stderr, "sandboxd-install-failed setup\n", kind);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker ")), kind);
+    if (kind === "link") assert.deepEqual(readdir(elsewhere), [], kind);
+    if (kind === "dangling") assert.ok(!existsSync(elsewhere), kind);
+  }
+});
+
+test("AT16v: another build directory and the `current` link are never touched, by a good run or a failed one", { timeout: 120_000 }, () => {
+  const OLD = "i-20261201000000-00000000";
+  const seed = (prefix) => {
+    const old = path.join(prefix, "root/.devos/sandbox/builds", OLD);
+    mkdirSync(path.join(old, "app"), { recursive: true });
+    writeFileSync(path.join(old, "node"), "old-node");
+    writeFileSync(path.join(old, "catalogue.json"), "old-catalogue");
+    symlinkSync(old, path.join(prefix, "root/.devos/sandbox/current"));
+  };
+  for (const env of [{}, { FAIL: "cp" }, { BAD_CONFIG: "agent" }, { KILL_AT_BUILD: "1" }]) {
+    const s = setup(env, seed);
+    const label = JSON.stringify(env);
+    assert.equal(s.r.status, Object.keys(env).length ? 1 : 0, `${label}: ${s.r.stderr}`);
+    assert.deepEqual(readdir(path.join(s.root, "builds")), [OLD], label);
+    assert.deepEqual(readdir(path.join(s.root, "builds", OLD)), ["app", "catalogue.json", "node"], label);
+    assert.equal(readFileSync(path.join(s.root, "builds", OLD, "node"), "utf8"), "old-node", label);
+    assert.equal(readlinkSync(path.join(s.root, "current")), path.join(s.root, "builds", OLD), label);
+    assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
+  }
 });

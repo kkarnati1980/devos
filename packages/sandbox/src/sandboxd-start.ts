@@ -2,19 +2,40 @@
 // function of its paths only so that c2-b-ii's real entry-point start (sandbox-host.test.mjs) runs exactly this code
 // against a temporary directory and a fake `docker`; the service never takes a path from its environment.
 import { chmodSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { Launcher, restartSweep, type LauncherLog } from "./launcher.js";
 import { dockerCli, fileKeys, listenPrivate, sweepBindDirs, sweepKeyDirs, SWEEP_LISTING_OUTPUT } from "./host.js";
 import { KEY_RUN_ROOT } from "./plan.js";
 
 /** The paths the start-up uses. `docker` is the CLI the driver runs (the host's is `docker`, found on the driver's fixed PATH). */
 export interface SandboxdPaths { catalogue: string; socket: string; keyRoot: string; docker: string }
-/** The host's paths. Decision 1 (Codex PR376-r1): the one worker-facing socket, mounted into the worker only. */
-export const HOST_PATHS: Readonly<SandboxdPaths> = Object.freeze({
-  catalogue: "/root/.devos/sandbox/catalogue.json",
-  socket: "/run/devos-sandbox/sandbox.sock",
-  keyRoot: KEY_RUN_ROOT,
-  docker: "docker",
-});
+/**
+ * c2-b-ii-a-1b-i-v, design note "A start is proved to run the files it installs, and boot runs only the last proved build"
+ * (M3.1, PR434-r3): an installed entry point, `/root/.devos/sandbox/builds/<build>/app/dist/sandboxd-main.js`. node resolves
+ * its main module through links, so the unit's `current/...` path arrives here as the build's own real path.
+ */
+export const BUILD_MAIN = /^\/root\/\.devos\/sandbox\/builds\/(i-[0-9]{14}-[0-9a-f]{8})\/app\/dist\/sandboxd-main\.js$/;
+/**
+ * The host's paths for the entry point at `mainUrl` (sandboxd-main's own `import.meta.url`). Decision 1 (Codex PR376-r1):
+ * the one worker-facing socket, mounted into the worker only. The catalogue is the one in the entry point's own build
+ * directory, so each started launcher reads the catalogue its installer checked with that build's package, never another
+ * build's (a `current` link that moves while it runs changes nothing). An entry point anywhere else has no catalogue: the
+ * path is empty, which no read finds, so the start still runs every cleanup and then fails `catalogue`.
+ */
+export function hostPaths(mainUrl: string): Readonly<SandboxdPaths> {
+  let build: string | undefined;
+  try {
+    build = BUILD_MAIN.exec(fileURLToPath(mainUrl))?.[1];
+  } catch {
+    build = undefined;
+  }
+  return Object.freeze({
+    catalogue: build === undefined ? "" : `/root/.devos/sandbox/builds/${build}/catalogue.json`,
+    socket: "/run/devos-sandbox/sandbox.sock",
+    keyRoot: KEY_RUN_ROOT,
+    docker: "docker",
+  });
+}
 // DEVOS-290 c2-b, design note "Restart cleanup needs nothing and reaches everything" (Codex PR391-r2, PR391-r4; decision
 // 8's "launcher restart"). The new process holds no run, so nothing of the previous process may survive into serving: an
 // orphan sandbox would have no wall-clock timer, and it would not hold a slot, so the worker could start the full cap

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # M3.1 c2-b-ii-a (docs/modules/M3.1.md, decisions A–D): the staging half of the sandbox launcher's installer on the DevOS
 # host, from the checked-out, D1-passed SHA (c2-b-ii-a-1b-i-s; the stop, the unit, the swap, the start and the halt are
-# c2-b-ii-a-1b-i-t's, split after the review-round limit on #430). Run as root, or by hand the same way:
+# c2-b-ii-a-1b-i-w's, split after the review-round limits on #430 and #434). Run as root, or by hand the same way:
 #   1. one install at a time (flock), the devos-sandbox group, the Docker `rm -f` checks (decision D);
 #   2. builds the launcher image from a base pinned by digest and extracts /node and /app into a staging directory (A);
 #   3. builds the proxy image and the interim role image (role.Dockerfile, pinned base) and tags them in their catalogue
@@ -9,9 +9,13 @@
 #   4. pins each name to the digest Docker reports for the local image in that name's own repository (design note "A digest
 #      is chosen by its repository, never by its position", Codex PR430-r3), checks each image's config with the
 #      launcher's checkImageConfig and the catalogue with the built package's own readCatalogue (C).
-# Until c2-b-ii-a-1b-i-t merges, the script stops there: it touches no systemd unit and no installed file, prints
-# `sandboxd-install-staged agent=<digest> egress=<digest>` and exits 0, and its EXIT trap removes the staging directory,
-# the extraction container and this install's own tags (nothing ever ran from them).
+# c2-b-ii-a-1b-i-v, design note "A start is proved to run the files it installs, and boot runs only the last proved build"
+# (M3.1, after PR434-r3): the staging directory is this install's own build directory, `/root/.devos/sandbox/builds/<build>`
+# (node, app, catalogue.json), made new and never over a live one; the unit runs `/root/.devos/sandbox/current`, the link
+# c2-b-ii-a-1b-i-w switches to a build only after its start proof.
+# Until c2-b-ii-a-1b-i-w merges, the script stops there: it touches no systemd unit, no installed file and no `current`
+# link, prints `sandboxd-install-staged agent=<digest> egress=<digest>` and exits 0, and its EXIT trap removes the build
+# directory, the extraction container and this install's own tags (nothing ever ran from them).
 # Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker.
 # SANDBOXD_PREFIX, DOCKER and GETFACL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
@@ -64,7 +68,7 @@ flock -n 9 || fail locked
 # Codex PR426-r1 (2): decision B needs getfacl; a host without it is refused before anything is created or probed.
 command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 
-# Staging lives beside the target (so c2-b-ii-a-1b-i-t's swap is a rename on one filesystem); made after the lock (a second
+# Staging is this install's own build directory under `$ROOT/builds` (c2-b-ii-a-1b-i-v); made after the lock (a second
 # install never removes the first one's staging).
 cleanup() {
   # Pre-review of the PR428-r2 fix (low 1): nothing in the EXIT trap decides the exit status.
@@ -82,15 +86,24 @@ cleanup() {
 STAGE=""
 BUILD=""
 trap cleanup EXIT
-STAGE="$(mktemp -d "$ROOT/.stage-XXXXXX" 2>/dev/null)" || fail setup
+# Pre-review 3 (medium), design note "The live catalogue's names never move": each install tags its images under a tag of
+# its own (`:i-<build>`), so the names the running launcher's catalogue pins (`name@sha256:<old>`) stay resolvable through
+# a failed install; this install removes its own tags on exit. The same id names this install's build directory.
+# The EXIT trap acts on STAGE and BUILD only once each is set: STAGE once this run's `mkdir` made the directory, BUILD right
+# after (no tag of this id can exist before), so a refused `builds` makes no Docker call at all.
+B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
+[[ "$B" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || fail setup
+# c2-b-ii-a-1b-i-v (a): `builds` must be root's own real directory (never a link that would put a build elsewhere), and the
+# build directory is made by one plain `mkdir`, which fails on any existing entry, so no install ever writes into a live
+# build or another install's staging. STAGE is set only once that `mkdir` succeeded: the EXIT trap never removes a
+# directory this run did not make.
+mkdir -p -m 0700 "$ROOT/builds" 2>/dev/null && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] || fail setup
+mkdir -m 0700 "$ROOT/builds/$B" 2>/dev/null || fail setup
+STAGE="$ROOT/builds/$B"
+BUILD="$B"
 # PR424-r1 (3): an empty client configuration, inside the staging directory (removed on exit).
 mkdir -m 0700 "$STAGE/docker-config" 2>/dev/null || fail setup
 export DOCKER_CONFIG="$STAGE/docker-config"
-# Pre-review 3 (medium), design note "The live catalogue's names never move": each install tags its images under a tag of
-# its own (`:i-<build>`), so the names the running launcher's catalogue pins (`name@sha256:<old>`) stay resolvable through
-# a failed install; this install removes its own tags on exit.
-BUILD="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
-[[ "$BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || fail setup
 # Pre-review 2 (low): a signal is a failure too.
 trap 'fail interrupted' INT TERM HUP
 
@@ -154,7 +167,7 @@ AGENT_CFG="$AGENT_CFG" EGRESS_CFG="$EGRESS_CFG" timeout --kill-after=10 30 "$STA
     checkImageConfig(process.env.EGRESS_CFG, "proxy");
   ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail image-config
 
-# The catalogue, checked by the package it will be read by and written to staging (c2-b-ii-a-1b-i-t installs it).
+# The catalogue, checked by the package it will be read by and written to staging (c2-b-ii-a-1b-i-w installs it).
 AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.json" OUT="$STAGE/catalogue.json" \
   timeout --kill-after=10 30 "$STAGE/node" --input-type=module -e '
     import { readFileSync, writeFileSync } from "node:fs";
