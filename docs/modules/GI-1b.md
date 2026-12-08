@@ -59,3 +59,6 @@ From DEVOS-181: `node --test scripts/test/merge-gate-floor-guard.test.mjs` exits
 
 ## Green
 - **GC1 end to end** (stored on DEVOS-140): a throwaway PR adding `.skip` to an existing test gets `floor-guard` exit 1, and `node scripts/release/merge.mjs <pr> --dry-run` exits 1 naming the `test-skipped` hit.
+
+## GI-3b amendment (DEVOS-145, runner-b, 8 Dec 2026, ADR-0013)
+The `main` ruleset now requires `ci-gate` (pinned to GitHub Actions). From then on, `merge.mjs` sets aside a failed aggregator (`ci-gate` check and workflow) only while the ruleset does not require it; under the default config a red `ci-gate` refuses even with valid Keeps, and the aggregator is re-run green after them (it reads the Keeps since GI-1d). The floor guard's own failure is still set aside as in step 19 above. B2 and B12–B14 keep their assertions under a config without `ci-gate` in the ruleset; B2b covers the default. Reason and tests: `docs/modules/GI-3.md`, "Codex PR409-r1".
