@@ -212,8 +212,13 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
       settled = true;
       clearTimeout(timer);
       sock.destroy();
-      const late = expired || performance.now() - started >= timeoutMs;
+      const elapsed = performance.now() - started;
+      const late = expired || elapsed >= timeoutMs;
       if (!sent) return resolve(r.status === "error" && r.reason === "refused" ? r : { status: "error", reason: "not_sent" });
+      // Codex PR415-r2 (design note "A late answer keeps what the service said" (d)): the drain is a fixed window,
+      // `timeoutMs + DRAIN_MS` from the write's clock sample. An answer judged at or after its end is the plain `timeout`,
+      // whatever it says, however late the timers ran.
+      if (elapsed >= timeoutMs + DRAIN_MS) return resolve({ status: "error", reason: "timeout" });
       // Design note "A late answer keeps what the service said": the service's `deadline_passed` started nothing, so it
       // stays `not_sent` (never charged) even when judged late; a late answer that carried usage is `timeout` with it.
       if (!late || (r.status === "error" && r.reason === "not_sent")) return resolve(r);
@@ -231,9 +236,12 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
       clearTimeout(timer);
       started = performance.now();
       // PR415-r1 (1): the answer timer does not end the call; it marks it late and drains what is already queued.
+      // PR415-r2: the drain timer is armed for what is left of the fixed window, never a fresh DRAIN_MS, so a late
+      // callback cannot stretch the drain.
       timer = setTimeout(() => {
         expired = true;
-        timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), DRAIN_MS);
+        const left = started + timeoutMs + DRAIN_MS - performance.now();
+        timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), Math.max(0, Math.ceil(left)));
       }, timeoutMs);
       sock.write(line);
     });

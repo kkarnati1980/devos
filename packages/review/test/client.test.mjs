@@ -440,7 +440,8 @@ test("Codex PR397-r1, design note \"The deadline is checked when the answer is j
   const svc = await fake((_l, sock) => { performance.now = () => real() + 60_000; sock.end(`${JSON.stringify({ ok: true, verdict: PASS, usage: USAGE })}\n`); });
   try {
     // Codex PR415-r1 (2): the late answer is still `timeout`, and it keeps the usage the service reported.
-    assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000 }), { status: "error", reason: "timeout", usage: USAGE });
+    // The jump (60 s) lands inside the drain window (timeoutMs 59 s + DRAIN_MS); beyond it the answer would be plain timeout.
+    assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 59_000 }), { status: "error", reason: "timeout", usage: USAGE });
   } finally { performance.now = real; await svc.close(); }
   const svc2 = await fake(reply({ ok: true, verdict: PASS, usage: USAGE }));
   try { assert.deepEqual(await requestReview(svc2.path, REQ, { timeoutMs: 5000 }), { status: "verdict", verdict: PASS, usage: USAGE }); } finally { await svc2.close(); }
@@ -642,9 +643,15 @@ test("Codex PR413-r2: requestExpired, the wire deadlineAt's checks, and the dead
 test("v6-1 pre-review: a deadline_passed answer judged after the timer is still not_sent; a late verdict is timeout", async () => {
   const realPerf = performance.now;
   // The monotonic clock jumps past timeoutMs while the answer is in flight, so the end handler judges it late.
-  const late = (answer) => (_l, sock) => { const base = realPerf.call(performance); performance.now = () => base + 10_000_000; sock.end(`${JSON.stringify(answer)}\n`); };
-  for (const [answer, want] of [[{ ok: false, error: DEADLINE_PASSED }, { status: "error", reason: "not_sent" }], [{ ok: true, usage: USAGE, verdict: PASS }, { status: "error", reason: "timeout", usage: USAGE }]]) {
-    const svc = await fake(late(answer));
+  // PR415-r2: a jump of 61 s (timeoutMs 60 s) is late but inside the drain; one past timeoutMs + DRAIN_MS is plain timeout.
+  const late = (answer, jump) => (_l, sock) => { const base = realPerf.call(performance); performance.now = () => base + jump; sock.end(`${JSON.stringify(answer)}\n`); };
+  for (const [answer, jump, want] of [
+    [{ ok: false, error: DEADLINE_PASSED }, 61_000, { status: "error", reason: "not_sent" }],
+    [{ ok: true, usage: USAGE, verdict: PASS }, 61_000, { status: "error", reason: "timeout", usage: USAGE }],
+    [{ ok: false, error: DEADLINE_PASSED }, 60_000 + DRAIN_MS + 1_000, { status: "error", reason: "timeout" }],
+    [{ ok: true, usage: USAGE, verdict: PASS }, 60_000 + DRAIN_MS + 1_000, { status: "error", reason: "timeout" }],
+  ]) {
+    const svc = await fake(late(answer, jump));
     try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 60_000, deadlineAt: Date.now() + 600_000 }), want); } finally { performance.now = realPerf; await svc.close(); }
   }
 });
@@ -661,6 +668,15 @@ test("Codex PR413-r3 (a): the answer timer counts from the write, so a refusal i
     assert.deepEqual(await p, { status: "error", reason: "not_sent" });
     assert.equal(svc.seen.length, 1);
   } finally { await svc.close(); }
+  // Codex PR415-r2 (low): the same timing with a verdict. A clock anchored at the call's start would judge it late
+  // (about 800 ms > 600) and return `timeout`; anchored at the write it is a timely verdict.
+  const svcV = await fake((_l, sock) => setTimeout(() => sock.end(`${JSON.stringify({ ok: true, usage: USAGE, verdict: PASS })}\n`), 400));
+  try {
+    const p = requestReview(svcV.path, REQ, { timeoutMs: 600, deadlineAt: Date.now() + 600_000 });
+    const until = Date.now() + 400;
+    while (Date.now() < until) { /* hold the event loop */ }
+    assert.deepEqual(await p, { status: "verdict", usage: USAGE, verdict: PASS });
+  } finally { await svcV.close(); }
   // A service that stalls after the write still ends the call: `timeout` once timeoutMs has passed since the write.
   const stall = await fake(() => {});
   try { assert.deepEqual(await requestReview(stall.path, REQ, { timeoutMs: 300, deadlineAt: Date.now() + 600_000 }), { status: "error", reason: "timeout" }); } finally { await stall.close(); }
@@ -698,9 +714,23 @@ test("Codex PR415-r1 (3): the answer clock starts before the write, so a stall a
   try {
     // Writing the request line moves the monotonic clock past timeoutMs (a worker paused in or right after the write).
     Socket.prototype.write = function (chunk, ...rest) {
-      if (typeof chunk === "string" && chunk.includes("\"projectSlug\"")) { const base = realPerf.call(performance); performance.now = () => base + 10_000_000; }
+      if (typeof chunk === "string" && chunk.includes("\"projectSlug\"")) { const base = realPerf.call(performance); performance.now = () => base + 61_000; }
       return realWrite.call(this, chunk, ...rest);
     };
     assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 60_000 }), { status: "error", reason: "timeout", usage: USAGE });
   } finally { Socket.prototype.write = realWrite; performance.now = realPerf; await svc.close(); }
+});
+
+test("Codex PR415-r2: the drain is a fixed window from the write; a late timer callback does not stretch it", async () => {
+  // timeoutMs 300. The event loop is held from 250 ms to 1750 ms after the call, so the answer timer's callback runs
+  // about 1.45 s late. The service's refusal comes 2.7 s after the write: after the fixed window (300 + 2000 ms), but
+  // inside a fresh 2 s drain started by the late callback. It must not be read: the call is the plain `timeout`.
+  const svc = await fake((_l, sock) => setTimeout(() => { if (!sock.destroyed) sock.end(`${JSON.stringify({ ok: false, error: DEADLINE_PASSED })}\n`); }, 2700));
+  try {
+    const t0 = performance.now();
+    const p = requestReview(svc.path, REQ, { timeoutMs: 300, deadlineAt: Date.now() + 600_000 });
+    setTimeout(() => { const until = Date.now() + 1500; while (Date.now() < until) { /* hold the event loop */ } }, 250);
+    assert.deepEqual(await p, { status: "error", reason: "timeout" });
+    assert.ok(performance.now() - t0 < 2600, "the call ends at the fixed window, before the refusal arrives");
+  } finally { await svc.close(); }
 });
