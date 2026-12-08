@@ -5,8 +5,9 @@ import { createServer } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Socket } from "node:net";
 import { performance } from "node:perf_hooks";
-const { requestReview, runReviewJob, parseReviewRequest, requestExpired, DEADLINE_PASSED, ReviewError } = await import("../dist/index.js");
+const { requestReview, runReviewJob, parseReviewRequest, requestExpired, DEADLINE_PASSED, DRAIN_MS, ReviewError } = await import("../dist/index.js");
 
 const HEAD = "a".repeat(40);
 const PID = "11111111-1111-4111-8111-111111111111";
@@ -438,7 +439,8 @@ test("Codex PR397-r1, design note \"The deadline is checked when the answer is j
   // (as if decoding and checking it took that long); the client's timer has not fired yet.
   const svc = await fake((_l, sock) => { performance.now = () => real() + 60_000; sock.end(`${JSON.stringify({ ok: true, verdict: PASS, usage: USAGE })}\n`); });
   try {
-    assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000 }), { status: "error", reason: "timeout" });
+    // Codex PR415-r1 (2): the late answer is still `timeout`, and it keeps the usage the service reported.
+    assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000 }), { status: "error", reason: "timeout", usage: USAGE });
   } finally { performance.now = real; await svc.close(); }
   const svc2 = await fake(reply({ ok: true, verdict: PASS, usage: USAGE }));
   try { assert.deepEqual(await requestReview(svc2.path, REQ, { timeoutMs: 5000 }), { status: "verdict", verdict: PASS, usage: USAGE }); } finally { await svc2.close(); }
@@ -510,7 +512,8 @@ test("M3.4-c2-a (design note \"A review is a run\"): a verdict whose spend canno
   for (const res of [{ status: "verdict", verdict: PASS }, { status: "verdict", verdict: PASS, usage: { ...USAGE, outputTokens: -1 } },
     { status: "verdict", verdict: PASS, usage: new Proxy({ ...USAGE }, {}) }, { status: "verdict", verdict: PASS, usage: { ...USAGE, outputTokens: -0 } },
     { status: "verdict", verdict: PASS, usage: Object.defineProperty({ ...USAGE }, "model", { get: () => "m", enumerable: true }) },
-    { status: "error", reason: "timeout", usage: USAGE }, { status: "error", reason: "bad_verdict", usage: { ...USAGE, model: "" } },
+    { status: "error", reason: "refused", usage: USAGE }, { status: "error", reason: "timeout", usage: { ...USAGE, model: "" } },
+    { status: "error", reason: "bad_verdict", usage: { ...USAGE, model: "" } },
     { status: "verdict", verdict: PASS, usage: { ...USAGE, inputTokens: 2_147_483_648 } },
     { status: "verdict", verdict: PASS, usage: { ...USAGE, inputTokens: 2_000_000_000, cacheReadTokens: 200_000_000 } }]) {
     assert.deepEqual(await runReviewJob({ slugOf: SLUG_OF, call: async () => res, record }, { projectId: PID, round: 1, request: COMMIT }), { status: "error", reason: "bad_reply", retry: false });
@@ -518,6 +521,9 @@ test("M3.4-c2-a (design note \"A review is a run\"): a verdict whose spend canno
   assert.equal(rows.length, 0);
   assert.deepEqual(await runReviewJob({ slugOf: SLUG_OF, call: async () => ({ status: "error", reason: "bad_verdict", usage: USAGE }), record }, { projectId: PID, round: 1, request: COMMIT }),
     { status: "error", reason: "bad_verdict", retry: false, usage: USAGE });
+  // Codex PR415-r1 (2): a late paid answer keeps its usage through the job, as bad_verdict does.
+  assert.deepEqual(await runReviewJob({ slugOf: SLUG_OF, call: async () => ({ status: "error", reason: "timeout", usage: USAGE }), record }, { projectId: PID, round: 1, request: COMMIT }),
+    { status: "error", reason: "timeout", retry: false, usage: USAGE });
   // The usage returned is the job's own frozen copy.
   const out = await runReviewJob({ slugOf: SLUG_OF, call: async () => ({ status: "verdict", verdict: PASS, usage: { ...USAGE } }), record }, { projectId: PID, round: 1, request: COMMIT });
   assert.deepEqual(out, { status: "stored", verdict: "PASS", usage: USAGE });
@@ -637,7 +643,7 @@ test("v6-1 pre-review: a deadline_passed answer judged after the timer is still 
   const realPerf = performance.now;
   // The monotonic clock jumps past timeoutMs while the answer is in flight, so the end handler judges it late.
   const late = (answer) => (_l, sock) => { const base = realPerf.call(performance); performance.now = () => base + 10_000_000; sock.end(`${JSON.stringify(answer)}\n`); };
-  for (const [answer, want] of [[{ ok: false, error: DEADLINE_PASSED }, { status: "error", reason: "not_sent" }], [{ ok: true, usage: USAGE, verdict: PASS }, { status: "error", reason: "timeout" }]]) {
+  for (const [answer, want] of [[{ ok: false, error: DEADLINE_PASSED }, { status: "error", reason: "not_sent" }], [{ ok: true, usage: USAGE, verdict: PASS }, { status: "error", reason: "timeout", usage: USAGE }]]) {
     const svc = await fake(late(answer));
     try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 60_000, deadlineAt: Date.now() + 600_000 }), want); } finally { performance.now = realPerf; await svc.close(); }
   }
@@ -658,4 +664,40 @@ test("Codex PR413-r3 (a): the answer timer counts from the write, so a refusal i
   // A service that stalls after the write still ends the call: `timeout` once timeoutMs has passed since the write.
   const stall = await fake(() => {});
   try { assert.deepEqual(await requestReview(stall.path, REQ, { timeoutMs: 300, deadlineAt: Date.now() + 600_000 }), { status: "error", reason: "timeout" }); } finally { await stall.close(); }
+});
+
+test("Codex PR415-r1 (1): when the answer timer fires first, a refusal or a paid answer already queued is read during the drain", async () => {
+  // The service answers 150 ms after the timer (timeoutMs 200) fired: inside the drain, so it is read and judged.
+  const after = (answer) => (_l, sock) => setTimeout(() => sock.end(`${JSON.stringify(answer)}\n`), 350);
+  for (const [answer, want] of [
+    [{ ok: false, error: DEADLINE_PASSED }, { status: "error", reason: "not_sent" }],
+    [{ ok: true, usage: USAGE, verdict: PASS }, { status: "error", reason: "timeout", usage: USAGE }],
+    [{ ok: true, usage: USAGE, verdict: "PASS" }, { status: "error", reason: "timeout", usage: USAGE }],
+    [{ ok: false, error: "boom" }, { status: "error", reason: "timeout" }],
+  ]) {
+    const svc = await fake(after(answer));
+    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 200, deadlineAt: Date.now() + 600_000 }), want, JSON.stringify(answer)); } finally { await svc.close(); }
+  }
+  // The drain is bounded: a service silent after the write ends as plain `timeout` after timeoutMs + DRAIN_MS.
+  const stall = await fake(() => {});
+  try {
+    const t0 = performance.now();
+    assert.deepEqual(await requestReview(stall.path, REQ, { timeoutMs: 200 }), { status: "error", reason: "timeout" });
+    const took = performance.now() - t0;
+    assert.ok(took >= 200 + DRAIN_MS - 50 && took < 200 + DRAIN_MS + 2000, `took ${took}`);
+  } finally { await stall.close(); }
+});
+
+test("Codex PR415-r1 (3): the answer clock starts before the write, so a stall after the write gives no fresh window", async () => {
+  const svc = await fake(reply({ ok: true, usage: USAGE, verdict: PASS }));
+  const realPerf = performance.now;
+  const realWrite = Socket.prototype.write;
+  try {
+    // Writing the request line moves the monotonic clock past timeoutMs (a worker paused in or right after the write).
+    Socket.prototype.write = function (chunk, ...rest) {
+      if (typeof chunk === "string" && chunk.includes("\"projectSlug\"")) { const base = realPerf.call(performance); performance.now = () => base + 10_000_000; }
+      return realWrite.call(this, chunk, ...rest);
+    };
+    assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 60_000 }), { status: "error", reason: "timeout", usage: USAGE });
+  } finally { Socket.prototype.write = realWrite; performance.now = realPerf; await svc.close(); }
 });

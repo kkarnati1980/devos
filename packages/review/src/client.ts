@@ -15,6 +15,12 @@ export { CONTRACT_PATH_PATTERN };
 /** Decision 8: the review call's timeout, as the bootstrap runner (900 s). */
 export const REVIEW_TIMEOUT_MS = 900_000;
 const MAX_TIMER_MS = 2 ** 31 - 1;
+/**
+ * Design note "A late answer keeps what the service said" (Codex PR415-r1): when the answer timer fires after the write,
+ * the call stops waiting for new work but reads the socket for this long more, so a refusal or a usage the service has
+ * already queued is still read and judged (as `not_sent`, or as `timeout` carrying that usage), never dropped.
+ */
+export const DRAIN_MS = 2_000;
 /** The longest answer read from the service, newline included; a longer answer is `error: too_large`. */
 /**
  * Codex PR392-r1 (medium): the cap is derived from the largest verdict M3.4 accepts, so a valid paid verdict is never
@@ -60,9 +66,13 @@ export type ReviewErrorReason = "refused" | "not_sent" | "timeout" | "closed" | 
 /** `inputTokens` excludes cached input (as M1.5's Codex adapter); cached input is `cacheReadTokens` only. */
 export interface ReviewUsage { model: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }
 /** A `bad_verdict` answer still carries the usage the service reported: that review was paid for (c2-a pre-review). */
+/**
+ * Codex PR415-r1: a paid answer judged late is `timeout` with the usage it carried (the spend is real and is tagged), so
+ * `timeout` may carry `usage`; without one (nothing was read) it is the plain `timeout`.
+ */
 export type ReviewCallResult =
   | { status: "verdict"; verdict: Verdict; usage: ReviewUsage }
-  | { status: "error"; reason: "bad_verdict"; usage: ReviewUsage }
+  | { status: "error"; reason: "bad_verdict" | "timeout"; usage: ReviewUsage }
   | { status: "error"; reason: Exclude<ReviewErrorReason, "bad_verdict"> };
 const USAGE_KEYS = ["model", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const;
 
@@ -185,7 +195,11 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     // Design note "After the write, only the service's answer to that request decides spend" (a), Codex PR413-r3: the
     // connect is bounded from the call's start; once the request is written, the answer gets a fresh `timeoutMs` counted
     // from the write, so the service's immediate refusal of an expired request is always read before the timer ends the call.
+    // Codex PR415-r1 (3): the clock is sampled, and the answer timer set, before the write, so nothing that stalls after
+    // the write can give the answer a fresh window.
     let started = performance.now();
+    // Set when the answer timer fires after the write: the call is late, and only the drain (DRAIN_MS) remains.
+    let expired = false;
     // Codex PR413-r1: the request line is built before the connect, so at connect the deadline check is the last
     // statement before the write (no serialization, nothing that can stall, between the check and the send).
     const line = `${JSON.stringify(req)}\n`;
@@ -198,10 +212,12 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
       settled = true;
       clearTimeout(timer);
       sock.destroy();
-      const late = performance.now() - started >= timeoutMs;
-      if (!sent) resolve(r.status === "error" && r.reason === "refused" ? r : { status: "error", reason: "not_sent" });
-      // The service's `deadline_passed` started nothing, so it stays `not_sent` (never charged) even when judged late.
-      else resolve(late && !(r.status === "error" && r.reason === "not_sent") ? { status: "error", reason: "timeout" } : r);
+      const late = expired || performance.now() - started >= timeoutMs;
+      if (!sent) return resolve(r.status === "error" && r.reason === "refused" ? r : { status: "error", reason: "not_sent" });
+      // Design note "A late answer keeps what the service said": the service's `deadline_passed` started nothing, so it
+      // stays `not_sent` (never charged) even when judged late; a late answer that carried usage is `timeout` with it.
+      if (!late || (r.status === "error" && r.reason === "not_sent")) return resolve(r);
+      resolve("usage" in r ? { status: "error", reason: "timeout", usage: r.usage } : { status: "error", reason: "timeout" });
     };
     // The first timer bounds the connect; at the write it is replaced by one counted from the write (note (a)), so a
     // service that accepts and then stalls still ends.
@@ -212,10 +228,14 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
       connected = true;
       if (performance.now() - started >= timeoutMs || !(Date.now() < deadlineAt)) return finish({ status: "error", reason: "not_sent" });
       sent = true;
-      sock.write(line);
       clearTimeout(timer);
       started = performance.now();
-      timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), timeoutMs);
+      // PR415-r1 (1): the answer timer does not end the call; it marks it late and drains what is already queued.
+      timer = setTimeout(() => {
+        expired = true;
+        timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), DRAIN_MS);
+      }, timeoutMs);
+      sock.write(line);
     });
     sock.on("error", (e: NodeJS.ErrnoException) => {
       const refused = e.code === "ECONNREFUSED" || e.code === "ENOENT" || e.code === "EACCES";
@@ -289,7 +309,7 @@ export type ReviewJobCommit = Omit<ReviewRequest, "projectSlug" | "deadlineAt">;
  */
 export type ReviewJobOutcome =
   | { status: "stored"; verdict: Verdict["verdict"]; usage: ReviewUsage }
-  | { status: "error"; reason: "bad_verdict"; retry: false; usage: ReviewUsage }
+  | { status: "error"; reason: "bad_verdict" | "timeout"; retry: false; usage: ReviewUsage }
   | { status: "error"; reason: Exclude<ReviewErrorReason, "bad_verdict"> | "bad_call" | "bad_project"; retry: false }
   | { status: "error"; reason: "lookup_failed"; retry: true }
   | { status: "error"; reason: "store_failed"; retry: false; usage: ReviewUsage; unstored: { projectId: string; headSha: string; round: number; verdict: Verdict } };
@@ -347,8 +367,10 @@ export async function runReviewJob(deps: ReviewJobDeps, job: { projectId: string
   // M3.4-c2-a: a verdict result also has exactly `usage`; a `bad_verdict` error carries `usage` (that review was paid for).
   try { r = readFields(res, ["status"], "result", ["reason", "verdict", "usage"]); } catch { return { status: "error", reason: "bad_reply", retry: false }; }
   const status = r.get("status");
-  if (status === "error" && r.size === 3 && r.get("reason") === "bad_verdict" && r.has("usage")) {
-    try { return { status: "error", reason: "bad_verdict", retry: false, usage: parseUsage(r.get("usage")) }; } catch { return { status: "error", reason: "bad_reply", retry: false }; }
+  // Codex PR415-r1 (2): a late paid answer (`timeout` with usage) keeps its spend, like `bad_verdict`.
+  const paidReason = r.get("reason");
+  if (status === "error" && r.size === 3 && (paidReason === "bad_verdict" || paidReason === "timeout") && r.has("usage")) {
+    try { return { status: "error", reason: paidReason, retry: false, usage: parseUsage(r.get("usage")) }; } catch { return { status: "error", reason: "bad_reply", retry: false }; }
   }
   if (status === "error" && r.size === 2 && r.has("reason")) {
     const reason = r.get("reason");
