@@ -21,6 +21,7 @@ test("addTelemetryOnce: a row from addTelemetry counts; another turn or run is i
   assert.equal(await s.addTelemetryOnce("r1", usage(2)), true);
   assert.equal(await s.addTelemetryOnce("r2", usage(1)), true);
   for (const bad of [undefined, ""]) await assert.rejects(s.addTelemetryOnce(bad, usage(1)), /run-id-required/);
+  for (const turn of [undefined, -1, 1.5, "1"]) await assert.rejects(s.addTelemetryOnce("r3", { ...usage(1), turn }), /turn-not-a-count/);
   assert.deepEqual(s.telemetry.map((t) => [t.runId, t.turn]), [["r1", 1], ["r1", 2], ["r2", 1]]);
 });
 
@@ -47,6 +48,8 @@ test("recordErrorOnce: a row from recordError counts; other runs are not blocked
   assert.equal(await s.recordErrorOnce("r2", "timeout", "y", false, true), true);
   for (const bad of [undefined, ""]) await assert.rejects(s.recordErrorOnce(bad, "timeout", "z", false, true), /run-id-required/);
   await assert.rejects(s.recordErrorOnce("r3", "policy_denied", "z", false, true), /run_error_not_an_attempt/);
+  // Refused even for a run that already has a row (the check comes before the existence check).
+  await assert.rejects(s.recordErrorOnce("r1", "budget_exceeded", "z", false, true), /run_error_not_an_attempt/);
   s.failRecordErrorOnceTimes = 1;
   await assert.rejects(s.recordErrorOnce("r4", "timeout", "z", false, true), /store-down/);
   assert.deepEqual(s.errors.map((e) => e.runId), ["r1", "r2"]);

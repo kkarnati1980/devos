@@ -3,7 +3,7 @@
 // timeout/maxWait and a transaction-local statement_timeout (ADR-0011: timeouts on every call).
 // The M1.1 triggers still enforce a gapless, append-only run_event and run_error_not_an_attempt.
 import type { CapabilityEnvelope } from "@devos/policy";
-import { OPEN_RUN_STATUSES, assertEndStatus, assertRunId } from "./store.js";
+import { OPEN_RUN_STATUSES, assertAttemptType, assertEndStatus, assertRunId, assertTurn } from "./store.js";
 import type { CardRow, CostRow, RunRow, RunStore } from "./store.js";
 import type { CheckpointData, RunErrorType, RunEvent, RunStatus, TurnUsage } from "./types.js";
 
@@ -137,6 +137,7 @@ export class PrismaRunStore implements RunStore {
   /** As `addCostOnce`: a per-run advisory lock (its own key), then the check and the insert in one READ COMMITTED transaction. */
   async addTelemetryOnce(runId: string, u: TurnUsage): Promise<boolean> {
     assertRunId(runId);
+    assertTurn(u.turn);
     return this.tx(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('devos:run_telemetry_once:' || (${runId}::uuid)::text, 0))`;
       const existing = await tx.runTelemetry.findFirst({ where: { runId, turn: u.turn }, select: { id: true } });
@@ -151,6 +152,8 @@ export class PrismaRunStore implements RunStore {
   /** As `addCostOnce`: a per-run advisory lock (its own key), then the check and the insert in one READ COMMITTED transaction. */
   async recordErrorOnce(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<boolean> {
     assertRunId(runId);
+    // Checked before the lock, so a run that already has a row refuses it as the insert's database check would (pre-review).
+    assertAttemptType(type, countsAsAttempt);
     return this.tx(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('devos:run_error_once:' || (${runId}::uuid)::text, 0))`;
       const existing = await tx.runError.findFirst({ where: { runId }, select: { id: true } });
