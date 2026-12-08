@@ -74,7 +74,8 @@ cleanup() {
   # Codex PR426-r3 (3): only a container this install created, by its own name, is removed.
   if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
   # Nothing ever runs from this install's tags in c2-b-ii-a-1b-i-s, so they are always released.
-  if [ -n "$BUILD" ]; then d 60 rmi "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
+  # Pre-review of c2-b-ii-a-1b-i-s (low 2): the launcher's build image is this run's own tag too, released with the others.
+  if [ -n "$BUILD" ]; then d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
 }
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
 STAGE=""
@@ -104,13 +105,13 @@ d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
 acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
 [ -z "$(printf '%s' "$acl" | tr -d '[:space:]')" ] || fail run-default-acl
 
-# Decision A: the launcher's build, extracted.
-d 1800 build -q -f "$REPO/packages/sandbox/sandboxd.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t devos-sandboxd-build:local "$REPO" >/dev/null 2>&1 || fail build-launcher
+# Decision A: the launcher's build, under this run's own tag, extracted.
+d 1800 build -q -f "$REPO/packages/sandbox/sandboxd.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t "devos-sandboxd-build:$BUILD" "$REPO" >/dev/null 2>&1 || fail build-launcher
 # Codex PR426-r3 (3) and PR428-r1 (2): the extraction container's name is this install's own (`<build>` is unique), so it is
 # recorded before `create`: a create that made the container but whose reply was lost (a timeout) still has it removed by
 # the EXIT trap, and removing that name can only ever remove this install's container.
 EXTRACT="devos-sandboxd-extract-$BUILD"
-d 120 create --name "$EXTRACT" devos-sandboxd-build:local /node >/dev/null 2>&1 || fail extract
+d 120 create --name "$EXTRACT" "devos-sandboxd-build:$BUILD" /node >/dev/null 2>&1 || fail extract
 d 300 cp "$EXTRACT:/node" "$STAGE/node" >/dev/null 2>&1 || fail extract
 d 300 cp "$EXTRACT:/app" "$STAGE/app" >/dev/null 2>&1 || fail extract
 d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || fail extract

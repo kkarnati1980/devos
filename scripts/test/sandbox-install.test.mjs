@@ -41,8 +41,15 @@ if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) 
 case "$1" in
   cp)
     case "$2" in
-      *:/node) cp "${process.execPath}" "$3" ;;
-      *:/app) mkdir -p "$3" && cp -r "${PKG}/dist" "$3/dist" && cp "${PKG}/package.json" "$3/" ;;
+      # BAD_NODE: the extracted /node does not run. NO_MAIN: /app has no launcher entry point. STUB_APP: /app's index.js is a
+      # stub whose readCatalogue refuses (\`refuse\`) or records the catalogue it was given (\`record\`).
+      *:/node) if [ -n "$BAD_NODE" ]; then printf '#!/bin/sh\nexit 1\n' > "$3"; else cp "${process.execPath}" "$3"; fi ;;
+      *:/app) mkdir -p "$3" && cp -r "${PKG}/dist" "$3/dist" && cp "${PKG}/package.json" "$3/"
+        [ -n "$NO_MAIN" ] && rm -f "$3/dist/sandboxd-main.js"
+        case "$STUB_APP" in
+          refuse) printf 'export function checkImageConfig() {}\nexport function readCatalogue() { throw new Error("refused"); }\n' > "$3/dist/index.js" ;;
+          record) printf 'import { writeFileSync } from "node:fs";\nexport function checkImageConfig() {}\nexport function readCatalogue(c) { writeFileSync("${dir}/catalogue-seen.json", JSON.stringify(c)); }\n' > "$3/dist/index.js" ;;
+        esac ;;
     esac ;;
   image)
     if [ "$4" = "{{json .Config}}" ]; then
@@ -74,8 +81,8 @@ exit 0
 `);
   const prefix = path.join(dir, "root");
   mkdirSync(path.join(prefix, "run"), { recursive: true });
-  // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default).
-  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\nprintf '%s' "$ACL_OUT"\n`);
+  // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default); ACL_RC makes it fail.
+  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\nprintf '%s' "$ACL_OUT"\n`);
   // A fake systemctl that only logs: the staging half never calls it (every case checks the log has none).
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\nexit 1\n`);
   for (const f of ["docker", "getfacl", "systemctl"]) chmodSync(path.join(bin, f), 0o755);
@@ -129,7 +136,11 @@ test("c2-b-ii-a-1b-i-s: a good staging run builds from the pinned bases, pins th
   // run's own tags are removed on exit.
   nothingInstalled(s, "good");
   const build = /:(i-[0-9]{14}-[0-9a-f]{8}) /.exec(calls.find((c) => c.includes("role.Dockerfile")))[1];
-  assert.equal(calls.at(-1), `docker rmi ghcr.io/devos/sandbox-agent:${build} ghcr.io/devos/sandbox-egress:${build}`);
+  assert.equal(calls.at(-1), `docker rmi devos-sandboxd-build:${build} ghcr.io/devos/sandbox-agent:${build} ghcr.io/devos/sandbox-egress:${build}`);
+  // The launcher's build is tagged under this run's own tag too, and extracted from it (pre-review low 2).
+  assert.ok(calls.some((c) => new RegExp(`^docker build .*sandboxd\\.Dockerfile .* -t devos-sandboxd-build:${build} `).test(c)));
+  assert.ok(calls.some((c) => c.endsWith(` devos-sandboxd-build:${build} /node`) && c.startsWith("docker create")));
+  assert.ok(!calls.some((c) => c.includes("devos-sandboxd-build:local")));
   // Pre-review 1 (low): the install lock is in root's own directory, not /run/lock.
   assert.ok(existsSync(path.join(s.root, "../sandboxd-install.lock")));
   assert.ok(!existsSync(path.join(s.prefix, "run/lock")));
@@ -155,7 +166,7 @@ test("c2-b-ii-a-1b-i-s (Codex PR430-r3 (1)): the digest is chosen by its reposit
 });
 
 test("c2-b-ii-a: each failing step stops the install with its own fixed reason and installs nothing", { timeout: 120_000 }, () => {
-  for (const [env, reason] of [[{ FAIL: "rm" }, "rm-missing"], [{ FAIL_NET: "1" }, "network-rm-missing"], [{ FAIL: "build" }, "build-launcher"], [{ FAIL: "create" }, "extract"], [{ FAIL: "cp" }, "extract"], [{ FAIL_BUILD: "proxy.Dockerfile" }, "build-proxy"], [{ FAIL_BUILD: "role.Dockerfile" }, "build-role"]]) {
+  for (const [env, reason] of [[{ ACL_RC: "1" }, "run-acl-unreadable"], [{ NO_MAIN: "1" }, "extract"], [{ BAD_NODE: "1" }, "node-version"], [{ STUB_APP: "refuse" }, "catalogue"], [{ FAIL: "rm" }, "rm-missing"], [{ FAIL_NET: "1" }, "network-rm-missing"], [{ FAIL: "build" }, "build-launcher"], [{ FAIL: "create" }, "extract"], [{ FAIL: "cp" }, "extract"], [{ FAIL_BUILD: "proxy.Dockerfile" }, "build-proxy"], [{ FAIL_BUILD: "role.Dockerfile" }, "build-role"]]) {
     const s = setup(env);
     assert.equal(s.r.status, 1, reason);
     assert.equal(s.r.stderr, `sandboxd-install-failed ${reason}\n`);
@@ -274,7 +285,7 @@ test("c2-b-ii-a-1b-i-s (pre-review 3, medium): a staging run never moves the nam
     const rmi = s.calls.filter((c) => c.startsWith("docker rmi"));
     assert.equal(rmi.length, 1, label);
     assert.ok(!rmi[0].includes(OLD), label);
-    assert.match(rmi[0], /^docker rmi ghcr\.io\/devos\/sandbox-agent:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-egress:i-[0-9]{14}-[0-9a-f]{8}$/, label);
+    assert.match(rmi[0], /^docker rmi devos-sandboxd-build:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-agent:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-egress:i-[0-9]{14}-[0-9a-f]{8}$/, label);
     // The installed files and the build record are untouched.
     assert.equal(readFileSync(path.join(s.root, "node"), "utf8"), "old-node", label);
     assert.equal(readFileSync(path.join(s.root, "catalogue.json"), "utf8"), "old-catalogue", label);
@@ -317,4 +328,13 @@ test("c2-b-ii-a-1b-i (pre-review 3): a signal inside a redirected call still pri
   assert.equal(s.r.status, 1);
   assert.equal(s.r.stderr, "sandboxd-install-failed interrupted\n");
   nothingInstalled(s, "signal");
+});
+
+test("c2-b-ii-a-1b-i-s (pre-review, medium 1): the catalogue the built package checks names the pinned digests", { timeout: 60_000 }, () => {
+  const s = setup({ STUB_APP: "record" });
+  assert.equal(s.r.status, 0, s.r.stderr);
+  const seen = JSON.parse(readFileSync(path.join(s.root, "../../../../catalogue-seen.json"), "utf8"));
+  assert.deepEqual(seen.images, { builder: AGENT, tester: AGENT, architect: AGENT });
+  assert.equal(seen.proxyImage, EGRESS);
+  nothingInstalled(s, "record");
 });
