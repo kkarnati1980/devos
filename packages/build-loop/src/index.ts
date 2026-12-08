@@ -127,7 +127,7 @@ const RESERVED_IDS: ReadonlySet<string> = new Set([...Object.getOwnPropertyNames
  * on the spelling given. Ids are ASCII (ID_RE), so toLowerCase() is the whole fold.
  */
 function validId(id: unknown): id is string {
-  if (typeof id !== "string" || !ID_RE.test(id)) return false;
+  if (typeof id !== "string" || id.length === 0 || id.length > 64 || !ID_RE.test(id)) return false; // bound first (rule 9)
   const f = id.toLowerCase();
   return !f.includes("..") && !f.endsWith(".") && !f.endsWith(".lock") && !RESERVED_IDS.has(f);
 }
@@ -619,7 +619,7 @@ export function makeHandoff(raw: Handoff): Handoff {
     throw new BuildLoopError("bad_handoff", "moduleId must be a module id");
   }
   if (!validBranch(branch)) throw new BuildLoopError("bad_handoff", "branch must be a plain branch name");
-  if (typeof headSha !== "string" || !SHA_RE.test(headSha)) throw new BuildLoopError("bad_handoff", "headSha must be 40 lowercase hex characters");
+  if (typeof headSha !== "string" || headSha.length !== 40 || !SHA_RE.test(headSha)) throw new BuildLoopError("bad_handoff", "headSha must be 40 lowercase hex characters");
   const testList = plainArray(rawTests, HANDOFF_LIMITS.tests, "bad_handoff", "tests");
   if (testList.length === 0) throw new BuildLoopError("bad_handoff", `tests must hold 1–${HANDOFF_LIMITS.tests} entries`);
   const tests = testList.map((t, i) => {

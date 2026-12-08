@@ -257,7 +257,7 @@ test("AT4 two writers cannot share a worktree; readers can; only the holder rele
   assert.ok(Object.isFrozen(reg) && Object.isFrozen(worktreeState(reg, "worktrees/m1").readers));
   assert.throws(() => release(freed, "worktrees/m1", null), code("bad_input"));
   assert.throws(() => release(emptyRegistry(), "worktrees/toString", "builder-1"), code("not_holder"));
-  // Rule 6a and rule 11(a): only safe ASCII segments, and an error names a path only through describe().
+  // Rule 4b and rule 11(a): only safe ASCII segments, and an error names a path only through describe().
   for (const bad of ["w/a\n## injected", "w/a b", "w/a:b", "w/a.", "w/\u03c2", "w/e\u0301", "w/\u00e9"]) {
     assert.throws(() => assignWriter(emptyRegistry(), bad, "b1"), code("bad_path"), JSON.stringify(bad));
   }
