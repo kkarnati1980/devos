@@ -618,14 +618,18 @@ test("Codex PR413-r2: requestExpired, the wire deadlineAt's checks, and the dead
   }
   // One source: a deadline in both the opts and the request is bad input, refused before anything is sent.
   assert.throws(() => requestReview("/tmp/none.sock", { ...REQ, deadlineAt: d }, { deadlineAt: d }), (e) => e instanceof ReviewError && e.code === "bad_input");
-  // Only the exact two-key answer is `not_sent`; another error string is still `service_error`, an extra key `bad_reply`.
-  for (const [answer, want] of [
-    [{ ok: false, error: DEADLINE_PASSED }, "not_sent"],
-    [{ ok: false, error: "deadline_passed!" }, "service_error"],
-    [{ ok: false, error: DEADLINE_PASSED, usage: USAGE }, "bad_reply"],
+  // Only the exact two-key answer to a request that carried `deadlineAt` is `not_sent`; another error string is still
+  // `service_error`, an extra key `bad_reply`. Codex PR413-r3 (b): `deadline_passed` to a request without `deadlineAt`
+  // does not answer that request, so it is `bad_reply` (charged), never an unspent outcome.
+  const far = Date.now() + 600_000;
+  for (const [answer, opts, want] of [
+    [{ ok: false, error: DEADLINE_PASSED }, { deadlineAt: far }, "not_sent"],
+    [{ ok: false, error: DEADLINE_PASSED }, {}, "bad_reply"],
+    [{ ok: false, error: "deadline_passed!" }, { deadlineAt: far }, "service_error"],
+    [{ ok: false, error: DEADLINE_PASSED, usage: USAGE }, { deadlineAt: far }, "bad_reply"],
   ]) {
     const svc = await fake(reply(answer));
-    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000 }), { status: "error", reason: want }, JSON.stringify(answer)); } finally { await svc.close(); }
+    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000, ...opts }), { status: "error", reason: want }, JSON.stringify([answer, opts])); } finally { await svc.close(); }
   }
 });
 
@@ -635,6 +639,23 @@ test("v6-1 pre-review: a deadline_passed answer judged after the timer is still 
   const late = (answer) => (_l, sock) => { const base = realPerf.call(performance); performance.now = () => base + 10_000_000; sock.end(`${JSON.stringify(answer)}\n`); };
   for (const [answer, want] of [[{ ok: false, error: DEADLINE_PASSED }, { status: "error", reason: "not_sent" }], [{ ok: true, usage: USAGE, verdict: PASS }, { status: "error", reason: "timeout" }]]) {
     const svc = await fake(late(answer));
-    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 60_000 }), want); } finally { performance.now = realPerf; await svc.close(); }
+    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 60_000, deadlineAt: Date.now() + 600_000 }), want); } finally { performance.now = realPerf; await svc.close(); }
   }
+});
+
+test("Codex PR413-r3 (a): the answer timer counts from the write, so a refusal is read even after a timer from the start would have fired", async () => {
+  // The event loop is held for 200 ms between the call and the connect, then the service refuses 200 ms after the
+  // write: about 400 ms after the call's start, but only 200 ms after the write. With timeoutMs 300 a timer counted
+  // from the start would end the call as `timeout` (charged) before the refusal is read.
+  const svc = await fake((_l, sock) => setTimeout(() => sock.end(`${JSON.stringify({ ok: false, error: DEADLINE_PASSED })}\n`), 200));
+  try {
+    const p = requestReview(svc.path, REQ, { timeoutMs: 300, deadlineAt: Date.now() + 600_000 });
+    const until = Date.now() + 200;
+    while (Date.now() < until) { /* hold the event loop */ }
+    assert.deepEqual(await p, { status: "error", reason: "not_sent" });
+    assert.equal(svc.seen.length, 1);
+  } finally { await svc.close(); }
+  // A service that stalls after the write still ends the call: `timeout` once timeoutMs has passed since the write.
+  const stall = await fake(() => {});
+  try { assert.deepEqual(await requestReview(stall.path, REQ, { timeoutMs: 300, deadlineAt: Date.now() + 600_000 }), { status: "error", reason: "timeout" }); } finally { await stall.close(); }
 });

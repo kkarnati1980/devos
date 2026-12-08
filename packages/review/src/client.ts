@@ -182,7 +182,10 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     // Codex PR403-r2: whether the request was handed to the socket. Any error before that sent nothing, so it is never a
     // paid outcome: `refused` for a refused connect, `not_sent` for everything else (a deadline, a close).
     let sent = false;
-    const started = performance.now();
+    // Design note "After the write, only the service's answer to that request decides spend" (a), Codex PR413-r3: the
+    // connect is bounded from the call's start; once the request is written, the answer gets a fresh `timeoutMs` counted
+    // from the write, so the service's immediate refusal of an expired request is always read before the timer ends the call.
+    let started = performance.now();
     // Codex PR413-r1: the request line is built before the connect, so at connect the deadline check is the last
     // statement before the write (no serialization, nothing that can stall, between the check and the send).
     const line = `${JSON.stringify(req)}\n`;
@@ -200,8 +203,9 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
       // The service's `deadline_passed` started nothing, so it stays `not_sent` (never charged) even when judged late.
       else resolve(late && !(r.status === "error" && r.reason === "not_sent") ? { status: "error", reason: "timeout" } : r);
     };
-    // The timer covers the whole call, connect included, so a service that accepts and then stalls still ends.
-    const timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), timeoutMs);
+    // The first timer bounds the connect; at the write it is replaced by one counted from the write (note (a)), so a
+    // service that accepts and then stalls still ends.
+    let timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), timeoutMs);
     // Codex PR397-r2 (medium): the deadline is also checked before the request is sent, so a connect delivered after the
     // deadline (the event loop held both callbacks) never starts a paid review.
     sock.on("connect", () => {
@@ -209,6 +213,9 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
       if (performance.now() - started >= timeoutMs || !(Date.now() < deadlineAt)) return finish({ status: "error", reason: "not_sent" });
       sent = true;
       sock.write(line);
+      clearTimeout(timer);
+      started = performance.now();
+      timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), timeoutMs);
     });
     sock.on("error", (e: NodeJS.ErrnoException) => {
       const refused = e.code === "ECONNREFUSED" || e.code === "ENOENT" || e.code === "EACCES";
@@ -234,13 +241,14 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
       const nl = all.indexOf(0x0a);
       if (nl !== -1 && nl !== all.length - 1) return finish({ status: "error", reason: "bad_reply" });
       if (nl === -1) return finish({ status: "error", reason: "closed" });
-      finish(readAnswer(all.subarray(0, nl), req.head));
+      finish(readAnswer(all.subarray(0, nl), req.head, req.deadlineAt !== undefined));
     });
     sock.on("close", () => finish({ status: "error", reason: "closed" }));
   });
 }
 
-function readAnswer(line: Buffer, head: string): ReviewCallResult {
+/** (b): an answer is checked against the request that was sent; `deadline_passed` fits only a request that carried `deadlineAt`. */
+function readAnswer(line: Buffer, head: string, hadDeadline: boolean): ReviewCallResult {
   let v: unknown;
   try {
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(line);
@@ -250,7 +258,7 @@ function readAnswer(line: Buffer, head: string): ReviewCallResult {
   if (typeof v !== "object" || v === null || Array.isArray(v)) return { status: "error", reason: "bad_reply" };
   const a = v as Record<string, unknown>;
   const keys = Object.keys(a).sort().join(",");
-  if (a.ok === false && keys === "error,ok" && a.error === DEADLINE_PASSED) return { status: "error", reason: "not_sent" };
+  if (a.ok === false && keys === "error,ok" && a.error === DEADLINE_PASSED) return hadDeadline ? { status: "error", reason: "not_sent" } : { status: "error", reason: "bad_reply" };
   if (a.ok === false && keys === "error,ok" && typeof a.error === "string") return { status: "error", reason: "service_error" };
   if (a.ok !== true || keys !== "ok,usage,verdict") return { status: "error", reason: "bad_reply" };
   let usage: ReviewUsage;
