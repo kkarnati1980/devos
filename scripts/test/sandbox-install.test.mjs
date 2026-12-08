@@ -1,7 +1,7 @@
-// M3.1 c2-b-ii-a-1b-i-s (docs/modules/M3.1.md, decisions A–D, AT16s): scripts/server/install-sandboxd.sh, the staging half
-// of the installer, against a recording fake `docker` and `getfacl` under a temporary prefix. The fake `docker cp` copies the
-// real node binary and the real built package, so the catalogue step runs the package's own readCatalogue. The stop, the
-// unit, the swap, the start and the halt (AT16, AT16b) are c2-b-ii-a-1b-i-t's.
+// M3.1 c2-b-ii-a (docs/modules/M3.1.md, decisions A–D, AT16, AT16b, AT16s, AT16v, AT16w): scripts/server/install-sandboxd.sh
+// against a recording fake `docker`, `systemctl` and `getfacl` and a fake /proc under a temporary prefix. The fake `docker cp`
+// copies the real node binary and the real built package, so the catalogue step runs the package's own readCatalogue; the
+// fake `systemctl start` runs a fake launcher on the socket and writes the started process's identity from the drop-in.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
@@ -86,11 +86,132 @@ esac
 exit 0
 `);
   const prefix = path.join(dir, "root");
+  const sock = path.join(prefix, "run/devos-sandbox/sandbox.sock");
   mkdirSync(path.join(prefix, "run"), { recursive: true });
   // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default); ACL_RC makes it fail.
-  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\nprintf '%s' "$ACL_OUT"\n`);
-  // A fake systemctl that only logs: the staging half never calls it (every case checks the log has none).
-  writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\nexit 1\n`);
+  // With -s (the RuntimeDirectory's extended entries, Codex PR426-r2 (1)) it prints RUNDIR_ACL_OUT instead.
+  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
+  // The fake launcher: answers each connection's empty request with launcher.ts's refusal, then marks `answered`.
+  // It records its PID for the fake stop and exits on its own after 30 s, so no run of the suite leaves it behind.
+  writeFileSync(path.join(dir, "launcher.mjs"), `import net from "node:net";
+import { writeFileSync } from "node:fs";
+const [sock, dir] = process.argv.slice(2);
+writeFileSync(dir + "/server.pid", String(process.pid));
+setTimeout(() => process.exit(0), 30_000).unref();
+net.createServer({ allowHalfOpen: true }, (s) => {
+  s.on("error", () => {});
+  // SOCKET_HEX (Codex PR434-r2 (2)): the answer's raw bytes, so bytes that are not UTF-8 can be sent.
+  s.on("end", () => { writeFileSync(dir + "/answered", ""); s.end(process.env.SOCKET_HEX ? Buffer.from(process.env.SOCKET_HEX, "hex") : process.env.SOCKET_GARBLED ? process.env.SOCKET_GARBLED + "\\n" : '{"ok":false,"error":"bad_request"}\\n'); });
+}).listen(sock);
+`);
+  // The fake service publishes its socket on `start` unless NO_SOCKET is set (a launcher that exits at once).
+  writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
+echo "systemctl $*" >> "${log}"
+[ "$1" = "$SYSTEMCTL_FAIL" ] && exit 1
+if [ "$1" = is-active ]; then
+  if [ -e "${dir}/active" ]; then st=active; else [ "$IS_ACTIVE" = none ] && exit 1; st="\${IS_ACTIVE:-inactive}"; fi
+  printf '%s\n' "$st"; [ "$st" = active ] && exit 0; exit 3
+fi
+# FAIL_LATE_RELOAD: a reload after the unit file is gone fails; a reload that works then marks the unit unloadable.
+if [ "$1" = daemon-reload ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && [ -e "${dir}/enabled" ]; then [ -n "$FAIL_LATE_RELOAD" ] && exit 1; touch "${dir}/reloaded"; fi
+[ "$1" = disable ] && rm -f "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"
+if [ "$1" = show ]; then
+  # Restart (Codex PR432-r1 (1)): \`no\` while the install's runtime drop-in is there; RESTART_POLICY forces the answer.
+  # The read before the start asks for both properties (not \`--value\`); PRE_POLICY replaces that answer (an operator's
+  # later-sorting drop-in), in systemd's own order.
+  if [ "$3" = Restart ] && [ "$4" = -p ]; then
+    [ -n "$PRE_POLICY" ] && { printf '%b' "$PRE_POLICY"; exit 0; }
+    if [ -e "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ]; then printf 'RestartForceExitStatus=\nRestart=no\n'; else printf 'RestartForceExitStatus=\nRestart=always\n'; fi
+    exit 0
+  fi
+  if [ "$3" = Restart ]; then
+    [ -n "$RESTART_POLICY" ] && { printf '%s\n' "$RESTART_POLICY"; exit 0; }
+    [ -e "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ] && echo no || echo always
+    exit 0
+  fi
+  # LoadState (Codex PR430-r1 (1)): \`not-found\` while the unit has no file. LOAD_STATE / LOAD_STATE_RC force the answer the
+  # halt reads back once its removal is done (the unit was enabled and its file is gone).
+  if [ "$3" = LoadState ]; then
+    if [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && [ -e "${dir}/enabled" ]; then
+      [ -n "$LOAD_STATE_RC" ] && exit "$LOAD_STATE_RC"
+      [ -n "\${LOAD_STATE+x}" ] && { printf '%s\n' "$LOAD_STATE"; exit 0; }
+    fi
+    # An enabled unit whose file is gone stays loaded until a reload succeeds (pre-review of the PR430-r1 fix, low 1).
+    [ -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] || { [ -e "${dir}/enabled" ] && [ ! -e "${dir}/reloaded" ]; } && echo loaded || echo not-found
+    exit 0
+  fi
+  # The one-call snapshot (Codex PR430-r1 (2)), in systemd's order, not the order asked. AFTER_ANSWER changes it once the
+  # launcher has answered: \`restart-delay\` (it exited; systemd waits RestartSec), \`replaced\` (another main PID),
+  # \`restarted\` (a new invocation). RESTART_AFTER_FIRST gives every snapshot after the first a new invocation (a restart
+  # while the installer waits). NRESTARTS is a counter carried over from before (Codex PR430-r2 (2)), which proves nothing.
+  # SNAPSHOT_RC makes the call fail.
+  [ -n "$SNAPSHOT_RC" ] && exit "$SNAPSHOT_RC"
+  # Whether the install's drop-in was in place at each snapshot (pre-review of the PR432-r1 fix, low 3).
+  [ -e "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ] && echo 1 >> "${dir}/dropin-snaps" || echo 0 >> "${dir}/dropin-snaps"
+  if [ -e "${dir}/active" ]; then a=active; ss=running; pid=4242; else a=inactive; ss=dead; pid=0; fi
+  n="\${NRESTARTS:-0}"
+  inv=${"a".repeat(32)}
+  [ -n "$RESTART_AFTER_FIRST" ] && [ -e "${dir}/snapped" ] && inv=${"b".repeat(32)}
+  touch "${dir}/snapped"
+  if [ -e "${dir}/answered" ]; then
+    case "$AFTER_ANSWER" in restart-delay) a=activating; ss=auto-restart; pid=0 ;; replaced) pid=4343 ;; restarted) inv=${"c".repeat(32)} ;; esac
+  fi
+  printf 'MainPID=%s\nNRestarts=%s\nActiveState=%s\nSubState=%s\nInvocationID=%s\n' "$pid" "$n" "$a" "$ss" "$inv"
+  exit 0
+fi
+# systemctl stop of a unit that is not loaded fails (exit 5), as on a fresh host; a unit whose file is gone but that still
+# runs stays loaded in systemd, and its stop works.
+[ "$1" = stop ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && [ ! -e "${dir}/active" ] && exit 5
+# KILL_AT_START: the installer is sent SIGTERM while it starts the unit (its caller went away).
+if [ "$1" = start ] && [ -n "$KILL_AT_START" ]; then kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; fi
+# FAIL_SECOND_STOP: every stop after the first fails, and the launcher keeps running.
+if [ "$1" = stop ] && [ -n "$FAIL_SECOND_STOP" ]; then [ -e "${dir}/stopped-once" ] && exit 1; touch "${dir}/stopped-once"; fi
+# STICKY_SECOND_STOP: every stop after the first reports success, and the launcher keeps running.
+if [ "$1" = stop ] && [ -n "$STICKY_SECOND_STOP" ]; then [ -e "${dir}/stopped-once" ] && exit 0; touch "${dir}/stopped-once"; fi
+if [ "$1" = stop ]; then rm -f "${dir}/active"; [ -f "${dir}/server.pid" ] && kill "$(cat "${dir}/server.pid")" 2>/dev/null; rm -f "${dir}/server.pid"; fi
+# RECORD_DIR_AT_START: a directory appears at the build record's path after the installer's early check (Codex PR428-r1 (1)).
+if [ "$1" = start ] && [ -n "$RECORD_DIR_AT_START" ]; then mkdir -p "${path.join(prefix, "root/.devos/sandbox/installed-build")}"; fi
+# ENABLE_NO_LINK: \`enable\` exits 0 and makes no wants link.
+[ "$1" = enable ] && [ -n "$ENABLE_NO_LINK" ] && exit 0
+if [ "$1" = enable ]; then mkdir -p "$(dirname "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}")" && ln -sfn "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"; fi
+# UNIT_STUCK / WANTS_STUCK: a non-empty directory replaces the unit file / the wants link at start, so \`rm -f\` fails there.
+if [ "$1" = start ] && [ -n "$UNIT_STUCK" ]; then rm -f "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}"; mkdir -p "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}/x"; fi
+if [ "$1" = start ] && [ -n "$WANTS_STUCK" ]; then rm -f "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"; mkdir -p "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}/x"; fi
+# \`enabled\` marks the unit loaded in systemd (started or enabled): its LoadState then outlives its file until a reload.
+{ [ "$1" = enable ] || [ "$1" = start ]; } && touch "${dir}/enabled"
+# Whether the unit's wants link was there when the start ran (Codex PR434-r1 (2)).
+if [ "$1" = start ]; then { [ -e "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}" ] || [ -L "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}" ]; } && echo 1 >> "${dir}/wants-at-start" || echo 0 >> "${dir}/wants-at-start"; fi
+# at the marker's temp path then, so the marker write after the proof fails.
+[ "$1" = start ] && [ -f "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ] && cp "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" "${dir}/dropin-at-start"
+# The started launcher's identity (1b-i-w, design note (d)): /proc/4242/exe and cmdline under the prefix, read from the
+# drop-in's ExecStart (the new build's node and entry point, as \`flock --no-fork\` execs them). FOREIGN=current gives the
+# previous launcher's files (\`current\`'s), FOREIGN=argv another command line, FOREIGN=exe-nl an exe name ending in a newline (the
+# command line stays the new build's own, so only the exe check refuses it).
+if [ "$1" = start ] && [ -z "$START_EXITS" ]; then
+  B=$(grep -o 'builds/i-[0-9]*-[0-9a-f]*/node' "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" 2>/dev/null | head -n 1); B="\${B%/node}"
+  E="/root/.devos/sandbox/$B/node"; M="/root/.devos/sandbox/$B/app/dist/sandboxd-main.js"
+  case "$FOREIGN" in current) E=/root/.devos/sandbox/current/node; M=/root/.devos/sandbox/current/app/dist/sandboxd-main.js ;; exe-nl) E="$E
+" ;; esac
+  mkdir -p "${path.join(prefix, "proc/4242")}" && rm -f "${path.join(prefix, "proc/4242/exe")}" && ln -s "$E" "${path.join(prefix, "proc/4242/exe")}"
+  C="\${E%
+}"
+  if [ "$FOREIGN" = argv ]; then printf '%s\\0%s\\0--x\\0' "$C" "$M"; else printf '%s\\0%s\\0' "$C" "$M"; fi > "${path.join(prefix, "proc/4242/cmdline")}"
+fi
+# The fake launcher (Codex PR430-r1 (2)) listens on the socket and answers an empty request as launcher.ts does;
+# SOCKET_SILENT binds the socket and closes it (a socket file with no listener), SOCKET_GARBLED is the answer line instead.
+if [ "$1" = start ] && [ -z "$START_EXITS" ]; then
+  touch "${dir}/active"
+  if [ -n "$SOCKET_SILENT" ]; then
+    mkdir -p "${path.dirname(sock)}" && python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${sock}"
+  elif [ -z "$NO_SOCKET" ]; then
+    mkdir -p "${path.dirname(sock)}"
+    setsid sh -c 'sleep "\${SOCKET_DELAY:-0}"; exec "$0" "$@"' "${process.execPath}" "${path.join(dir, "launcher.mjs")}" "${sock}" "${dir}" </dev/null >/dev/null 2>&1 8>&- 9>&- &
+    # SOCKET_DELAY: the listener comes up after \`start\` returns, so the installer's wait loop runs.
+    [ -n "$SOCKET_DELAY" ] || { i=0; while [ ! -S "${sock}" ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done; }
+  fi
+fi
+exit 0
+`);
   // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
   // (3): the window before STAGE names it). Every other call is the real mkdir.
   writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\n# SWAP_AT=root-nl (Codex PR440-r3): the same swap, to a target whose name ends in a newline.\ncase "$SWAP_AT:$*" in "root-nl:-p "*/root/.devos/sandbox) mv "$R" "$R\n" && ln -s "$R\n" "$R" ;; esac\nexit 0\n`);
@@ -105,12 +226,12 @@ exit 0
     encoding: "utf8",
     timeout: SPAWN_LIMIT_MS,
     killSignal: "SIGKILL",
-    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl"), ...env },
+    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), SYSTEMCTL: path.join(bin, "systemctl"), GETFACL: path.join(bin, "getfacl"), SANDBOXD_SOCKET_WAIT: "2", ...env },
   });
   if (r.error) throw new Error(`installer run did not finish within ${SPAWN_LIMIT_MS} ms (${r.error.code ?? r.error.message}): ${JSON.stringify(env)}`);
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
   const envs = existsSync(`${log}.env`) ? readFileSync(`${log}.env`, "utf8").trim().split("\n") : [];
-  return { r, calls, envs, prefix, root: path.join(prefix, "root/.devos/sandbox") };
+  return { r, calls, envs, dir, prefix, root: path.join(prefix, "root/.devos/sandbox"), unit: path.join(prefix, "etc/systemd/system/devos-sandboxd.service") };
 }
 
 /** Every entry under the install root (staging directories included: none may be left). */
@@ -127,12 +248,29 @@ function nothingInstalled(s, label) {
   assert.deepEqual(readdir(path.join(s.prefix, "run")), [], label);
 }
 
-test("c2-b-ii-a-1b-i-s: a good staging run builds from the pinned bases, pins the local digests, checks the catalogue and installs nothing", { timeout: 60_000 }, () => {
+/** AT16w (c2-b-ii-a-1b-i-w): a good run installed its own build and nothing else. `current` is a relative link to its build
+ * directory, the only entry under `builds`; the record names it; the unit is installed and enabled, the proof drop-in is
+ * gone, and this run's image tags are kept (the launcher serves them). Returns the build id. */
+function installed(s, label) {
+  assert.equal(s.r.status, 0, `${label}: ${s.r.stderr}`);
+  assert.match(s.r.stdout, /^sandboxd-install-ok agent=sha256:a{64} egress=sha256:b{64}\n$/, label);
+  const build = /:(i-[0-9]{14}-[0-9a-f]{8}) /.exec(s.calls.find((c) => c.includes("role.Dockerfile")))[1];
+  assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${build}`, label);
+  assert.deepEqual(readdir(path.join(s.root, "builds")), [build], label);
+  assert.deepEqual(readdir(path.join(s.root, "builds", build)), ["app", "catalogue.json", "docker-config", "node"], label);
+  assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8"), `${build}\n`, label);
+  assert.ok(existsSync(s.unit), label);
+  assert.ok(existsSync(path.join(s.prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")), label);
+  assert.ok(!existsSync(path.join(s.prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")), label);
+  assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes(`sandbox-agent:${build}`)), label);
+  return build;
+}
+
+test("c2-b-ii-a-1b-i-w: a good run builds from the pinned bases, pins the local digests, checks the catalogue and installs its own build", { timeout: 60_000 }, () => {
   const s = setup();
   const { r, calls } = s;
-  assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stderr, "");
-  assert.match(r.stdout, /^sandboxd-install-staged agent=sha256:a{64} egress=sha256:b{64}\n$/);
+  const build = installed(s, "good");
   // The bases are passed by digest, never by tag.
   assert.ok(calls.some((c) => /^docker build .*sandboxd\.Dockerfile --build-arg NODE_IMAGE=node:22-bookworm-slim@sha256:[0-9a-f]{64} /.test(c)));
   assert.ok(calls.some((c) => /^docker build .*proxy\.Dockerfile --build-arg NODE_IMAGE=node:22-alpine@sha256:[0-9a-f]{64} /.test(c)));
@@ -146,11 +284,9 @@ test("c2-b-ii-a-1b-i-s: a good staging run builds from the pinned bases, pins th
   assert.ok(at(/^docker rm -f devos-check-/) < at(/^docker build/));
   assert.ok(at(/^docker network rm -f devos-check-/) < at(/^docker build/));
   assert.ok(!calls.some((c) => /^docker (push|pull)/.test(c)));
-  // Nothing is installed or started, and nothing staged is left: the staging directory, the extraction container and this
-  // run's own tags are removed on exit.
-  nothingInstalled(s, "good");
-  const build = /:(i-[0-9]{14}-[0-9a-f]{8}) /.exec(calls.find((c) => c.includes("role.Dockerfile")))[1];
-  assert.equal(calls.at(-1), `docker rmi devos-sandboxd-build:${build} ghcr.io/devos/sandbox-agent:${build} ghcr.io/devos/sandbox-egress:${build}`);
+  // 1b-i-w: only the launcher's build tag is released, by one `rmi` before the first systemctl call; the pinned tags stay.
+  assert.deepEqual(calls.filter((c) => c.startsWith("docker rmi")), [`docker rmi devos-sandboxd-build:${build}`]);
+  assert.ok(at(/^docker rmi devos-sandboxd-build:/) < at(/^systemctl /));
   // The launcher's build is tagged under this run's own tag too, and extracted from it (pre-review low 2).
   assert.ok(calls.some((c) => new RegExp(`^docker build .*sandboxd\\.Dockerfile .* -t devos-sandboxd-build:${build} `).test(c)));
   // Codex PR431-r1 (2): the extraction never pulls.
@@ -164,8 +300,7 @@ test("c2-b-ii-a-1b-i-s: a good staging run builds from the pinned bases, pins th
 test("c2-b-ii-a-1b-i-s (Codex PR430-r3 (1)): the digest is chosen by its repository, never by its position", { timeout: 120_000 }, () => {
   // An alias in another repository listed first: the catalogue repository's own digest is still the pin.
   const alias = setup({ DIGESTS: "alias" });
-  assert.equal(alias.r.status, 0, alias.r.stderr);
-  assert.match(alias.r.stdout, /^sandboxd-install-staged agent=sha256:a{64} egress=sha256:b{64}\n$/);
+  installed(alias, "alias");
   assert.ok(alias.calls.includes(`docker image inspect --format {{json .Config}} ${AGENT}`));
   assert.ok(!alias.calls.some((c) => c.includes("example.org/mirror")));
   // No digest, two digests in the repository, a malformed one, or one only in a repository whose name starts with this one:
@@ -282,7 +417,7 @@ test("c2-b-ii-a (pre-review 2, high): every COPY source of the three images is i
   }
 });
 
-test("c2-b-ii-a-1b-i-s (pre-review 3, medium): a staging run never moves the names a live catalogue pins, and leaves what is installed alone", { timeout: 120_000 }, () => {
+test("c2-b-ii-a-1b-i-s (pre-review 3, medium): a run never moves the names a live catalogue pins; the flat files are never touched; old tags go only after a good install", { timeout: 120_000 }, () => {
   const OLD = "i-20261201000000-0000abcd";
   const seed = (prefix) => {
     const root = path.join(prefix, "root/.devos/sandbox");
@@ -298,12 +433,20 @@ test("c2-b-ii-a-1b-i-s (pre-review 3, medium): a staging run never moves the nam
     const builds = s.calls.filter((c) => c.startsWith("docker build"));
     assert.ok(builds.every((c) => !/ -t ghcr\.io\/devos\/sandbox-(agent|egress) /.test(c)), label);
     const rmi = s.calls.filter((c) => c.startsWith("docker rmi"));
+    // The previous flat files (no merged installer writes them) are never touched by a good or a failed run.
+    assert.equal(readFileSync(path.join(s.root, "node"), "utf8"), "old-node", label);
+    assert.equal(readFileSync(path.join(s.root, "catalogue.json"), "utf8"), "old-catalogue", label);
+    if (!Object.keys(env).length) {
+      // 1b-i-w: a good run releases its launcher build tag, then, after its record, the previous build's pinned tags.
+      const build = installed(s, label);
+      assert.deepEqual(rmi, [`docker rmi devos-sandboxd-build:${build}`, `docker rmi ghcr.io/devos/sandbox-agent:${OLD} ghcr.io/devos/sandbox-egress:${OLD}`], label);
+      assert.deepEqual(readdir(s.root), ["app", "builds", "catalogue.json", "current", "installed-build", "node"], label);
+      continue;
+    }
     assert.equal(rmi.length, 1, label);
     assert.ok(!rmi[0].includes(OLD), label);
     assert.match(rmi[0], /^docker rmi devos-sandboxd-build:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-agent:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-egress:i-[0-9]{14}-[0-9a-f]{8}$/, label);
-    // The installed files and the build record are untouched.
-    assert.equal(readFileSync(path.join(s.root, "node"), "utf8"), "old-node", label);
-    assert.equal(readFileSync(path.join(s.root, "catalogue.json"), "utf8"), "old-catalogue", label);
+    // A failed staging run leaves the build record untouched and installs nothing.
     assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8"), `${OLD}\n`, label);
     assert.deepEqual(readdir(s.root), ["app", "builds", "catalogue.json", "installed-build", "node"], label);
     assert.deepEqual(readdir(path.join(s.root, "builds")), [], label);
@@ -352,7 +495,7 @@ test("c2-b-ii-a-1b-i-s (pre-review, medium 1): the catalogue the built package c
   const seen = JSON.parse(readFileSync(path.join(s.root, "../../../../catalogue-seen.json"), "utf8"));
   assert.deepEqual(seen.images, { builder: AGENT, tester: AGENT, architect: AGENT });
   assert.equal(seen.proxyImage, EGRESS);
-  nothingInstalled(s, "record");
+  installed(s, "record");
 });
 
 test("c2-b-ii-a-1b-i-s (Codex PR431-r1 (1)): success is reported only after this run's tags are proved removed", { timeout: 60_000 }, () => {
@@ -371,7 +514,7 @@ test("c2-b-ii-a-1b-i-s (Codex PR431-r1 (1)): success is reported only after this
 
 // AT16v (c2-b-ii-a-1b-i-v, design note "A start is proved to run the files it installs, and boot runs only the last proved
 // build", M3.1 after PR434-r3): each install stages into its own build directory, never over a live one.
-test("AT16v: a run stages into its own build directory, named by its own build id, and leaves no build and no `current` link", { timeout: 60_000 }, () => {
+test("AT16v/AT16w: a run stages into its own build directory, named by its own build id, which `current` names once the start is proved", { timeout: 60_000 }, () => {
   const s = setup();
   assert.equal(s.r.status, 0, s.r.stderr);
   const tag = /:(i-[0-9]{14}-[0-9a-f]{8}) /.exec(s.calls.find((c) => c.includes("role.Dockerfile")))[1];
@@ -380,8 +523,7 @@ test("AT16v: a run stages into its own build directory, named by its own build i
   // The copy went into that directory (the fake `docker cp` writes where it is told).
   assert.ok(s.calls.some((c) => c.endsWith(`/root/.devos/sandbox/builds/${tag}/node`) && c.startsWith("docker cp ")));
   assert.ok(s.calls.some((c) => c.endsWith(`/root/.devos/sandbox/builds/${tag}/app`) && c.startsWith("docker cp ")));
-  assert.ok(!existsSync(path.join(s.root, "current")));
-  nothingInstalled(s, "good");
+  assert.equal(installed(s, "good"), tag);
 });
 
 test("AT16v: a `builds` that is a link or not a directory is refused before anything is built, and nothing is written through it", { timeout: 120_000 }, () => {
@@ -407,7 +549,7 @@ test("AT16v: a `builds` that is a link or not a directory is refused before anyt
   assert.equal(statSync(path.join(wide.root, "builds")).mode & 0o777, 0o700);
 });
 
-test("AT16v: another build directory and the `current` link are never touched, by a good run or a failed one", { timeout: 120_000 }, () => {
+test("AT16v/AT16w: a failed run never touches another build directory or `current`; a good run switches `current` and sweeps the rest", { timeout: 120_000 }, () => {
   const OLD = "i-20261201000000-00000000";
   const seed = (prefix) => {
     const old = path.join(prefix, "root/.devos/sandbox/builds", OLD);
@@ -419,7 +561,8 @@ test("AT16v: another build directory and the `current` link are never touched, b
   for (const env of [{}, { FAIL: "cp" }, { BAD_CONFIG: "agent" }, { KILL_AT_BUILD: "1" }]) {
     const s = setup(env, seed);
     const label = JSON.stringify(env);
-    assert.equal(s.r.status, Object.keys(env).length ? 1 : 0, `${label}: ${s.r.stderr}`);
+    if (!Object.keys(env).length) { installed(s, label); continue; }
+    assert.equal(s.r.status, 1, `${label}: ${s.r.stderr}`);
     assert.deepEqual(readdir(path.join(s.root, "builds")), [OLD], label);
     assert.deepEqual(readdir(path.join(s.root, "builds", OLD)), ["app", "catalogue.json", "node"], label);
     assert.equal(readFileSync(path.join(s.root, "builds", OLD, "node"), "utf8"), "old-node", label);
@@ -533,4 +676,82 @@ test("AT16v (pre-review of the PR440-r1 fix, low): a linked install lock is refu
   assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
   assert.ok(!s.calls.some((c) => c.startsWith("docker ")));
   assert.equal(readFileSync(target, "utf8"), "keep");
+});
+
+const PREV = "i-20261201000000-0000abcd";
+/** A previous proved install: its build directory, `current` naming it (relative, as the installer makes it), its record. */
+function seedPrevious(prefix) {
+  const root = path.join(prefix, "root/.devos/sandbox");
+  mkdirSync(path.join(root, "builds", PREV, "app"), { recursive: true });
+  writeFileSync(path.join(root, "builds", PREV, "node"), "old-node");
+  symlinkSync(`builds/${PREV}`, path.join(root, "current"));
+  writeFileSync(path.join(root, "installed-build"), `${PREV}\n`);
+}
+const DROPIN_REL = "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf";
+
+test("AT16w: the proof start runs this install's build through a drop-in that overrides only ExecStart= and the restart policy", { timeout: 60_000 }, () => {
+  const s = setup({}, seedPrevious);
+  const build = installed(s, "good");
+  const b = `/root/.devos/sandbox/builds/${build}`;
+  assert.equal(readFileSync(path.join(s.dir, "dropin-at-start"), "utf8"),
+    `[Service]\nExecStart=\nExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock ${b}/node ${b}/app/dist/sandboxd-main.js\nRestart=no\nRestartForceExitStatus=\n`);
+  // The drop-in was in place for every snapshot up to the switch, and gone after it.
+  const snaps = readFileSync(path.join(s.dir, "dropin-snaps"), "utf8").trim().split("\n");
+  assert.ok(snaps.length >= 4 && snaps[0] === "1" && snaps.at(-1) === "0", snaps.join(","));
+  // The previous build is swept, and its pinned tags released, only after the record.
+  assert.ok(!existsSync(path.join(s.root, "builds", PREV)));
+  assert.equal(s.calls.at(-1), `docker rmi ghcr.io/devos/sandbox-agent:${PREV} ghcr.io/devos/sandbox-egress:${PREV}`);
+});
+
+test("AT16w: a start that is not this install's own (a previous launcher, another command line, a newline-named exe) fails `start-foreign` and halts; `current` keeps the previous build", { timeout: 120_000 }, () => {
+  for (const foreign of ["current", "argv", "exe-nl"]) {
+    const s = setup({ FOREIGN: foreign }, seedPrevious);
+    assert.equal(s.r.status, 1, foreign);
+    assert.equal(s.r.stderr, "sandboxd-install-failed start-foreign\nsandboxd-install-halted\n", foreign);
+    assert.equal(s.r.stdout, "", foreign);
+    assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${PREV}`, foreign);
+    assert.deepEqual(readdir(path.join(s.root, "builds")), [PREV], foreign);
+    assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8"), `${PREV}\n`, foreign);
+    assert.ok(!existsSync(s.unit), foreign);
+    assert.ok(!existsSync(path.join(s.prefix, DROPIN_REL)), foreign);
+    // No enable, and this run's tags are released once its stop is proved; the previous build's are kept.
+    assert.ok(!s.calls.some((c) => c.startsWith("systemctl enable")), foreign);
+    assert.ok(s.calls.some((c) => /^docker rmi ghcr\.io\/devos\/sandbox-agent:i-\d{14}-[0-9a-f]{8} /.test(c) && !c.includes(PREV)), foreign);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes(PREV)), foreign);
+  }
+});
+
+test("AT16w: a failed proof halts and never switches `current`; a failure after the switch halts and leaves `current` on the proved build", { timeout: 120_000 }, () => {
+  for (const env of [{ SOCKET_GARBLED: "not json" }, { START_EXITS: "1" }, { KILL_AT_START: "1" }]) {
+    const s = setup(env, seedPrevious);
+    const label = JSON.stringify(env);
+    assert.equal(s.r.status, 1, label);
+    assert.match(s.r.stderr, /^sandboxd-install-failed (start-unanswered|start-exited|interrupted)\nsandboxd-install-halted\n$/, label);
+    assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${PREV}`, label);
+    assert.deepEqual(readdir(path.join(s.root, "builds")), [PREV], label);
+  }
+  // `enable` makes no wants link: the proof passed, so `current` names the new build, which is kept; the halt still runs.
+  const late = setup({ ENABLE_NO_LINK: "1" }, seedPrevious);
+  assert.equal(late.r.status, 1);
+  assert.equal(late.r.stderr, "sandboxd-install-failed enable\nsandboxd-install-halted\n");
+  const build = /:(i-[0-9]{14}-[0-9a-f]{8}) /.exec(late.calls.find((c) => c.includes("role.Dockerfile")))[1];
+  assert.equal(readlinkSync(path.join(late.root, "current")), `builds/${build}`);
+  assert.deepEqual(readdir(path.join(late.root, "builds")).sort(), [PREV, build].sort());
+  assert.equal(readFileSync(path.join(late.root, "installed-build"), "utf8"), `${PREV}\n`);
+});
+
+test("AT16w: a good install sweeps every other entry under `builds` (an unproved build, a stray file, a link as a link)", { timeout: 60_000 }, () => {
+  let outside = "";
+  const s = setup({}, (prefix) => {
+    seedPrevious(prefix);
+    const builds = path.join(prefix, "root/.devos/sandbox/builds");
+    mkdirSync(path.join(builds, "i-20261202000000-0000beef", "app"), { recursive: true });
+    writeFileSync(path.join(builds, ".hidden"), "x");
+    outside = path.join(prefix, "outside");
+    mkdirSync(outside);
+    writeFileSync(path.join(outside, "keep"), "keep");
+    symlinkSync(outside, path.join(builds, "i-20261203000000-0000cafe"));
+  });
+  installed(s, "sweep");
+  assert.equal(readFileSync(path.join(outside, "keep"), "utf8"), "keep");
 });

@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
-# M3.1 c2-b-ii-a (docs/modules/M3.1.md, decisions A–D): the staging half of the sandbox launcher's installer on the DevOS
-# host, from the checked-out, D1-passed SHA (c2-b-ii-a-1b-i-s; the stop, the unit, the swap, the start and the halt are
-# c2-b-ii-a-1b-i-w's, split after the review-round limits on #430 and #434). Run as root, or by hand the same way:
+# M3.1 c2-b-ii-a (docs/modules/M3.1.md, decisions A–D, AT16, AT16b, AT16s, AT16v, AT16w): the sandbox launcher's installer
+# on the DevOS host, from the checked-out, D1-passed SHA. Run as root, or by hand the same way:
 #   1. one install at a time (flock), the devos-sandbox group, the Docker `rm -f` checks (decision D);
-#   2. builds the launcher image from a base pinned by digest and extracts /node and /app into a staging directory (A);
+#   2. builds the launcher image from a base pinned by digest and extracts /node and /app into this install's own build
+#      directory, `/root/.devos/sandbox/builds/<build>`, made new and never over a live one (A, AT16v);
 #   3. builds the proxy image and the interim role image (role.Dockerfile, pinned base) and tags them in their catalogue
 #      repositories under this install's own tag `:i-<build>` (C);
 #   4. pins each name to the digest Docker reports for the local image in that name's own repository (design note "A digest
 #      is chosen by its repository, never by its position", Codex PR430-r3), checks each image's config with the
-#      launcher's checkImageConfig and the catalogue with the built package's own readCatalogue (C).
-# c2-b-ii-a-1b-i-v, design note "A start is proved to run the files it installs, and boot runs only the last proved build"
-# (M3.1, after PR434-r3): the staging directory is this install's own build directory, `/root/.devos/sandbox/builds/<build>`
-# (node, app, catalogue.json), made new and never over a live one; the unit runs `/root/.devos/sandbox/current`, the link
-# c2-b-ii-a-1b-i-w switches to a build only after its start proof.
-# Until c2-b-ii-a-1b-i-w merges, the script stops there: it touches no systemd unit, no installed file and no `current`
-# link, prints `sandboxd-install-staged agent=<digest> egress=<digest>` and exits 0, and its EXIT trap removes the build
-# directory, the extraction container and this install's own tags (nothing ever ran from them).
+#      launcher's checkImageConfig and the catalogue with the built package's own readCatalogue (C);
+#   5. c2-b-ii-a-1b-i-w, design note "A start is proved to run the files it installs, and boot runs only the last proved
+#      build" (M3.1, after PR434-r3): proves the stop, installs the unit (which runs `/root/.devos/sandbox/current`), starts
+#      this build through a runtime drop-in that overrides only `ExecStart=` and the restart policy, proves the serving
+#      launcher is this build's own by `/proc/<pid>/exe` and `cmdline`, then switches `current` to it by one rename,
+#      removes the drop-in, enables the unit, writes the record, and sweeps every other build directory (AT16w).
+# Every failure after the stop halts (AT16b): the unit is stopped, disabled and removed; `current` is never switched by a
+# failed proof, so it keeps naming the last proved build. Success prints `sandboxd-install-ok agent=<digest> egress=<digest>`.
 # Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker.
-# SANDBOXD_PREFIX, DOCKER and GETFACL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
+# SANDBOXD_PREFIX (which also prefixes /proc), DOCKER, SYSTEMCTL, GETFACL and SANDBOXD_SOCKET_WAIT exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
 set -euo pipefail
@@ -30,9 +30,22 @@ readonly NODE_ALPINE='node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e
 
 P="${SANDBOXD_PREFIX:-}"
 DOCKER="${DOCKER:-docker}"
+SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 GETFACL="${GETFACL:-getfacl}"
+SOCKET_WAIT="${SANDBOXD_SOCKET_WAIT:-1800}"
+[[ "$SOCKET_WAIT" =~ ^(0|[1-9][0-9]{0,5})$ ]] || { printf '%s\n' "sandboxd-install-failed setup" >&2 2>/dev/null; exit 1; }
+SOCKET="$P/run/devos-sandbox/sandbox.sock"
+UNIT="$P/etc/systemd/system/devos-sandboxd.service"
+WANTS="$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"
+# c2-b-ii-a-1b-i-w (design note "A start is proved to run the files it installs, and boot runs only the last proved build",
+# (c)): the proof start's runtime drop-in. It overrides only `ExecStart=` and the restart policy; the unit's own conditions
+# stay as the operator has them.
+DROPIN="$P/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf"
+# Same note (d): the proof reads the started launcher's identity from /proc (under the test prefix in tests).
+PROC="$P/proc"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ROOT="$P/root/.devos/sandbox"
+CUR="$ROOT/current"
 # Pre-review 1 (low): the lock lives in root's own directory, never in the world-writable /run/lock.
 LOCK="$P/root/.devos/sandboxd-install.lock"
 # Codex PR424-r1 (3), design note "The installer and the launcher name one daemon": every Docker call here uses the
@@ -53,9 +66,12 @@ trap '' PIPE
 # stderr is duplicated once, here, as fd 8, and `say` writes only to it (best effort: a closed stderr leaves no fd 8).
 # (Bash, not in POSIX mode, keeps running when this redirection fails: a closed stderr leaves fd 8 unset.)
 exec 8>&2 || true
-say() { printf '%s\n' "$1" >&8 2>/dev/null || true; }
+# Codex PR432-r1 (3), carried into 1b-i-w: a fixed line is written by a time-limited external `printf`, so a stalled stderr
+# cannot hold the installer (or its halt) forever.
+say() { timeout --kill-after=1 5 printf '%s\n' "$1" >&8 2>/dev/null || true; }
+HALT=0
 # Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
-fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; exit 1; }
+fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; [ "$HALT" = 0 ] || halt; exit 1; }
 # Design note "One boundary for signals, one rule for paths" (a), after Codex PR437-r3 (1): the failing trap is armed as the
 # script's first action once `fail` exists, before the lock, so no step of the installer runs outside a trap that prints a
 # fixed line. The only exception is the held-signal window around the build directory's `mkdir` below, which re-arms it
@@ -63,6 +79,40 @@ fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; exit 1; }
 trap 'fail interrupted' INT TERM HUP
 # Runs a Docker call with a time limit; its output is never printed (it could quote image config).
 d() { local t="$1"; shift; timeout --kill-after=10 "$t" "$DOCKER" "$@"; }
+sc() { timeout --kill-after=10 120 "$SYSTEMCTL" "$@" >/dev/null 2>&1; }
+# The stop is proved: a unit that is not loaded and not running needs none; otherwise `stop` must leave it inactive or failed.
+stopped() {
+  local load state
+  load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null | tr -cd 'a-z-' || true)"
+  state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null || true)"
+  if [ "$load" = not-found ]; then case "$state" in inactive|failed) return 0 ;; esac; fi
+  sc stop devos-sandboxd || return 1
+  state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null || true)"
+  case "$state" in inactive|failed) return 0 ;; *) return 1 ;; esac
+}
+# Design note "A failed install never starts anything" (AT16b), as 1b-i-w keeps it: every failure after the stop stops the
+# unit, disables it and removes the unit, its wants link and the proof drop-in, then reports whether that was proved.
+# As 1b-i-w amends it ("boot runs only the last proved build"): the halt never touches `current`, so it keeps naming the
+# previous proved build (or nothing, on a first install).
+halt() {
+  trap '' INT TERM HUP
+  HALT=0
+  set +e
+  local stop_ok=0 load rc
+  if stopped; then INSTALLED=0; stop_ok=1; fi
+  sc disable devos-sandboxd
+  rm -f "$UNIT" "$UNIT.tmp" "$WANTS" "$DROPIN" "$DROPIN.tmp" 2>/dev/null
+  sc daemon-reload
+  load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)"; rc=$?
+  [ "$rc" = 0 ] || load=unanswered
+  if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
+     && [ "$load" = not-found ]; then
+    say "sandboxd-install-halted"
+  else
+    say "sandboxd-install-halt-unproven"
+  fi
+}
+INSTALLED=0
 EXTRACT=""
 
 [ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
@@ -93,17 +143,25 @@ cleanup() {
   # Pre-review of the PR428-r2 fix (low 1): nothing in the EXIT trap decides the exit status.
   set +e
   trap '' INT TERM HUP
+  if [ "$HALT" = 1 ]; then say "sandboxd-install-failed unexpected-exit"; halt; fi
   # Codex PR426-r3 (3): only a container this install created, by its own name, is removed.
   if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
-  # Nothing ever runs from this install's tags in c2-b-ii-a-1b-i-s, so they are always released.
-  # Pre-review of c2-b-ii-a-1b-i-s (low 2): the launcher's build image is this run's own tag too, released with the others.
-  if [ -n "$BUILD" ]; then d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
+  # Pre-review of c2-b-ii-a-1b-i-s (low 2): the launcher's build image is this run's own tag, released unless already proved gone.
+  # 1b-i-w: the run's pinned tags stay only while its launcher may be serving them (from the start until a proved stop).
+  # What is left goes in one `rmi`.
+  if [ -n "$BUILD" ]; then
+    local tags=()
+    [ "$BUILD_TAG" = 1 ] && tags+=("devos-sandboxd-build:$BUILD")
+    [ "$INSTALLED" = 1 ] || tags+=("ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD")
+    [ "${#tags[@]}" = 0 ] || d 60 rmi "${tags[@]}" >/dev/null 2>&1 || true
+  fi
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
   [ -z "$STAGE" ] || rm -rf "$STAGE" 2>/dev/null
 }
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
 STAGE=""
 BUILD=""
+BUILD_TAG=1
 trap cleanup EXIT
 # Pre-review 3 (medium), design note "The live catalogue's names never move": each install tags its images under a tag of
 # its own (`:i-<build>`), so the names the running launcher's catalogue pins (`name@sha256:<old>`) stay resolvable through
@@ -225,13 +283,138 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
     writeFileSync(process.env.OUT, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
   ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail catalogue
 
-# c2-b-ii-a-1b-i-s ends here (see the header): nothing is installed. Codex PR431-r1 (1): success is reported only once what
-# this run staged is proved gone: this run's three tags removed by one `rmi` that exits 0 (while the empty client
-# configuration in the staging directory still exists), then the staging directory removed; otherwise the run fails
-# `cleanup` (and the EXIT trap tries again, best effort). The EXIT trap then has nothing left.
-d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || fail cleanup
-BUILD=""
-rm -rf "$STAGE" 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
+# c2-b-ii-a-1b-i-w: the launcher's build image has served its purpose; its tag is released before the stop, so a failed
+# `rmi` (a daemon outage) stops nothing (PR431-r1 (1), as 1b-i-t had it).
+d 60 rmi "devos-sandboxd-build:$BUILD" >/dev/null 2>&1 || fail cleanup
+BUILD_TAG=0
+
+mkdir -p "$(dirname "$UNIT")" 2>/dev/null || fail unit
+# The previous install's record names the build whose tags this install releases once its own start is proved. A record
+# names a build only when it is exactly the 26 bytes of one id and its newline (Codex PR432-r1 (4)); anything else is
+# ignored, and a record that is not a plain file fails `record` before the stop.
+REC="$ROOT/installed-build"
+if [ -e "$REC" ] || [ -L "$REC" ]; then [ -f "$REC" ] && [ ! -L "$REC" ] || fail record; fi
+PREV_BUILD=""
+if [ -f "$REC" ]; then
+  recsize="$(wc -c <"$REC" 2>/dev/null)" || fail record
+  if [ "$recsize" = 26 ]; then PREV_BUILD="$(head -c 26 "$REC" 2>/dev/null | tr -d '\000')" || fail record; fi
+fi
+[[ "$PREV_BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] && printf '%s\n' "$PREV_BUILD" | cmp -s - "$REC" || PREV_BUILD=""
+
+# From the stop on, every failure halts (AT16b).
+HALT=1
+stopped || fail stop
+# Decision B (AT16b): the RuntimeDirectory, if it is left, carries no extended ACL entry, and `/run` still has no default ACL.
+RUNDIR="$P/run/devos-sandbox"
+if [ -e "$RUNDIR" ] || [ -L "$RUNDIR" ]; then
+  [ -d "$RUNDIR" ] && [ ! -L "$RUNDIR" ] || fail run-dir
+  ext="$(timeout --kill-after=10 30 "$GETFACL" -s -c -p "$RUNDIR" 2>/dev/null)" || fail run-dir-acl-unreadable
+  [ -z "$(printf '%s' "$ext" | tr -d '[:space:]')" ] || fail run-dir-acl
+fi
+acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
+[ -z "$(printf '%s' "$acl" | tr -d '[:space:]')" ] || fail run-default-acl
+rm -f "$SOCKET" 2>/dev/null || fail stop
+# "Boot starts only a proved install" (PR434-r1 (2)): the wants link is gone, and proved gone, until the proof; `enable` runs
+# after it.
+{ rm -f "$WANTS" && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ]; } 2>/dev/null || fail unit
+{ install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" && mv -f "$UNIT.tmp" "$UNIT"; } 2>/dev/null || fail unit
+# Design note (c): the proof start runs this install's build, not `current`: the runtime drop-in empties `ExecStart=` and
+# names the new build's paths (the same lock and flags as the unit), with `Restart=no` and an empty `RestartForceExitStatus=`
+# ("No restart can pass for the first start", PR432-r1 (1)). It names no condition, so an operator's own conditions hold.
+NEWB="/root/.devos/sandbox/builds/$BUILD"
+{ mkdir -p "$(dirname "$DROPIN")" \
+  && printf '[Service]\nExecStart=\nExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock %s/node %s/app/dist/sandboxd-main.js\nRestart=no\nRestartForceExitStatus=\n' "$NEWB" "$NEWB" > "$DROPIN.tmp" \
+  && mv -fT "$DROPIN.tmp" "$DROPIN"; } 2>/dev/null || fail unit
+sc daemon-reload || fail daemon-reload
+# The restart policy is read back by name before the start (PR432-r1 (1)): exactly one `Restart=no` and an empty
+# `RestartForceExitStatus=`.
+policy="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Restart -p RestartForceExitStatus devos-sandboxd 2>/dev/null)" || fail restart-policy
+pr="" pf="" nr=0 nf=0
+while IFS= read -r line; do
+  case "$line" in Restart=*) pr="${line#Restart=}"; nr=$((nr + 1)) ;; RestartForceExitStatus=*) pf="${line#*=}"; nf=$((nf + 1)) ;; esac
+done <<<"$policy"
+[ "$nr" = 1 ] && [ "$nf" = 1 ] && [ "$pr" = no ] && [ -z "$pf" ] || fail restart-policy
+INSTALLED=1
+sc start devos-sandboxd || fail start
+# One snapshot of the running invocation: active and running, a main PID and an invocation id.
+live() {
+  local out k v a="" s="" pid="" inv=""
+  out="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p ActiveState -p SubState -p MainPID -p InvocationID devos-sandboxd 2>/dev/null)" || return 1
+  while IFS='=' read -r k v; do
+    case "$k" in ActiveState) a="$v" ;; SubState) s="$v" ;; MainPID) pid="$v" ;; InvocationID) inv="$v" ;; esac
+  done <<<"$out"
+  [ "$a" = active ] && [ "$s" = running ] && [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] && [[ "$inv" =~ ^[0-9a-f]{32}$ ]] || return 1
+  printf '%s %s' "$pid" "$inv"
+}
+# The launcher serves when it answers an empty request on its socket with exactly one line holding one JSON object with a
+# boolean `ok` (PR434-r1 (3)), decoded strictly (PR434-r2 (2)). The new build's own node asks.
+answers() {
+  SOCK="$SOCKET" timeout --kill-after=10 30 "$STAGE/node" --input-type=module -e '
+    import net from "node:net";
+    const s = net.connect(process.env.SOCK);
+    const parts = [];
+    let n = 0;
+    s.on("connect", () => s.end());
+    s.on("data", (d) => { parts.push(d); n += d.length; if (n > 4096) process.exit(1); });
+    s.on("error", () => process.exit(1));
+    s.on("close", () => {
+      let buf;
+      try { buf = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(parts)); } catch { process.exit(1); }
+      const nl = buf.indexOf("\n");
+      if (nl === -1 || nl !== buf.length - 1) process.exit(1);
+      try { const v = JSON.parse(buf.slice(0, nl)); process.exit(v !== null && typeof v === "object" && !Array.isArray(v) && typeof v.ok === "boolean" ? 0 : 1); } catch { process.exit(1); }
+    });
+  ' >/dev/null 2>&1
+}
+# Design note (d): the serving launcher is this install's own by identity, not state. Its main PID's executable is the new
+# build's node and its command line is exactly that node and the new build's entry point (`flock --no-fork` execs the
+# command in place). A previous launcher adopted by `start` runs `current`'s files and fails `start-foreign`. Both are read
+# with a sentinel byte after them and compared byte for byte (design note "A path read back from a command keeps its last
+# byte").
+own() {
+  local pid="${1%% *}" exe
+  exe="$(readlink "$PROC/$pid/exe" 2>/dev/null && printf x)" || return 1
+  [ "$exe" = "$NEWB/node"$'\n'x ] || return 1
+  printf '%s\0%s\0' "$NEWB/node" "$NEWB/app/dist/sandboxd-main.js" | cmp -s - "$PROC/$pid/cmdline"
+}
+until_s=$((SECONDS + SOCKET_WAIT))
+FIRST="$(live)" || fail start-exited
+until [ -S "$SOCKET" ]; do
+  [ "$(live)" = "$FIRST" ] || fail start-exited
+  [ "$SECONDS" -lt "$until_s" ] || fail no-socket
+  sleep 1 || fail no-socket
+done
+[ "$(live)" = "$FIRST" ] || fail start-exited
+answers || fail start-unanswered
+[ "$(live)" = "$FIRST" ] || fail start-exited
+own "$FIRST" || fail start-foreign
+[ "$(live)" = "$FIRST" ] || fail start-exited
+# Design note (e): `current` is switched to the proved build by one rename of a fresh relative link; a signal cannot split
+# it. From here the build directory is `current`'s, so the EXIT trap never removes it. A halt after this leaves `current`
+# on this build, which was proved.
+trap '' INT TERM HUP
+{ rm -f "$CUR.tmp" && ln -s "builds/$BUILD" "$CUR.tmp" && mv -fT "$CUR.tmp" "$CUR"; } 2>/dev/null || fail current
+cur="$(readlink "$CUR" 2>/dev/null && printf x)" && [ "$cur" = "builds/$BUILD"$'\n'x ] || fail current
 STAGE=""
-printf '%s\n' "sandboxd-install-staged agent=${AGENT#*@} egress=${EGRESS#*@}" 2>/dev/null || true
+trap 'fail interrupted' INT TERM HUP
+{ rm -f "$DROPIN" && [ ! -e "$DROPIN" ]; } 2>/dev/null || fail restart-policy
+sc daemon-reload || fail restart-policy
+[ "$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Restart --value devos-sandboxd 2>/dev/null)" = always ] || fail restart-policy
+[ "$(live)" = "$FIRST" ] || fail start-exited
+{ sc enable devos-sandboxd && [ -L "$WANTS" ]; } || fail enable
+[ "$(live)" = "$FIRST" ] || fail start-exited
+trap '' INT TERM HUP
+{ rm -f "$REC.tmp" && printf '%s\n' "$BUILD" > "$REC.tmp" && mv -fT "$REC.tmp" "$REC" && [ -f "$REC" ] && [ ! -L "$REC" ]; } 2>/dev/null || fail record
+HALT=0
+# Design note (f), best effort: every other entry under `builds` goes (an older proved build, or one a killed run left
+# unproved), a link as a link, and so do the previous install's tags.
+for old in "$ROOT/builds"/* "$ROOT/builds"/.[!.]*; do
+  [ "$old" = "$ROOT/builds/$BUILD" ] && continue
+  [ -e "$old" ] || [ -L "$old" ] || continue
+  if [ -d "$old" ] && [ ! -L "$old" ]; then rm -rf "$old" 2>/dev/null || true; else rm -f "$old" 2>/dev/null || true; fi
+done
+if [ -n "$PREV_BUILD" ] && [ "$PREV_BUILD" != "$BUILD" ]; then
+  d 60 rmi "ghcr.io/devos/sandbox-agent:$PREV_BUILD" "ghcr.io/devos/sandbox-egress:$PREV_BUILD" >/dev/null 2>&1 || true
+fi
+timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-ok agent=${AGENT#*@} egress=${EGRESS#*@}" 2>/dev/null || true
 exit 0
