@@ -20,10 +20,11 @@ export interface ReviewRunDeps extends Omit<ReviewJobDeps, "call"> {
   /**
    * Design note "A call is sent only inside its marker's deadline" (Codex PR411-r1 (1)) and PR413-r3 (a): the one review
    * call, with `timeoutMs = REVIEW_TIMEOUT_MS` (the answer window, counted from the write) and `deadlineAt`, the marker's
-   * `ts + REVIEW_TIMEOUT_MS`, which bounds only the send (c2-b wires `requestReview(socket, req, { timeoutMs, deadlineAt })`,
-   * which checks it before the request is written, so a late connect answers `not_sent`).
+   * `ts + REVIEW_TIMEOUT_MS`, which bounds only the send, and `beforeSend`, the ownership re-read (Codex PR423-r2 (2)). c2-b
+   * wires `requestReview(socket, req, { timeoutMs, deadlineAt, beforeSend })`, which awaits `beforeSend` after the connect and
+   * checks the deadline after it, before the request is written, so a late connect or a lost marker answers `not_sent`.
    */
-  call: (req: ReviewRequest, opts: { timeoutMs: number; deadlineAt: number }) => Promise<ReviewCallResult>;
+  call: (req: ReviewRequest, opts: { timeoutMs: number; deadlineAt: number; beforeSend: () => Promise<boolean> }) => Promise<ReviewCallResult>;
   /** The delivery's own monotonic clock in milliseconds, which times the marker's deadline (default `performance.now`; tests move it). */
   clock?: () => number;
   store: RunStore;
@@ -341,7 +342,9 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
     // elsewhere) stops here as a failed write, so nothing throws after the marker (pre-review of c2-a-v5-2, low 3).
     const unstored = unstoredOf(outcome);
     if (!unstored) { errs.n += 1; return null; }
-    if (!holds() || !(await owns(store, runId, seq, errs.by))) { errs.n += 1; return null; }
+    // Codex PR423-r2 (1), design note "Every guard is evaluated after the last await before its act": the ownership read
+    // comes first and the lease is judged after it, so the read's own time counts and `record` starts with STORE_BOUND_MS left.
+    if (!(await owns(store, runId, seq, errs.by)) || !holds()) { errs.n += 1; return null; }
     const stored = await storeVerdict(deps, unstored);
     if (stored === null) { errs.n += 1; return null; }
     const b = { usage: bill.usage, usd: bill.usd, tag: bill.tag };
@@ -391,7 +394,8 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
     if (unstored) {
       // A refused store is the outcome (the error stands), not a failed run-store write: it is not counted. A store whose
       // result cannot be known yet stops here, so a later delivery asks again.
-      if (!holds() || !(await owns(store, runId, seq, errs.by))) { errs.n += 1; return null; }
+      // PR423-r2 (1): ownership read first, lease judged after it (the last await before `record`).
+      if (!(await owns(store, runId, seq, errs.by)) || !holds()) { errs.n += 1; return null; }
       const stored = await storeVerdict(deps, unstored);
       if (stored === null) { errs.n += 1; return null; }
       if (stored) {
@@ -450,8 +454,12 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   if ((await store.lastEventSeq(runId)) > 0) return repeat(deps, job);
   // M1.5's pre-run checks: only a queued or running run of an unpaused project may spend.
   const row = await store.loadRun(runId);
-  if (!row) return { status: "already_finished", runStatus: "missing" };
-  if (row.status !== "queued" && row.status !== "running") return { status: "already_finished", runStatus: row.status };
+  // Codex PR423-r2 (3), design note "Every guard is evaluated after the last await before its act": the event check above
+  // and this row read are two reads, so another delivery may have logged an outcome (a final refusal) and ended the row in
+  // between. An ended or missing row is answered only after the log is read again: any event means the run is answered from
+  // its log (`repeat`), the same answer every delivery gives.
+  if (!row) return (await store.lastEventSeq(runId)) > 0 ? repeat(deps, job) : { status: "already_finished", runStatus: "missing" };
+  if (row.status !== "queued" && row.status !== "running") return (await store.lastEventSeq(runId)) > 0 ? repeat(deps, job) : { status: "already_finished", runStatus: row.status };
   // The run row owns the project on every delivery (as M1.5's engine): a job naming another project writes, charges and
   // stores nothing for this run, so a misrouted job can never end another project's review (Codex PR399-r2).
   if (projectId !== row.projectId) return MISMATCH;
@@ -558,7 +566,10 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
       // Design note "A side effect is gated only by what cannot change before it happens" (b): the absolute wall-clock send
       // deadline travels with the call, so the client (and the service, on the wire) refuse a send after it.
       // PR413-r3 (a): the answer timer is never derived from the deadline; the deadline bounds only the send.
-      return deps.call(r, { timeoutMs: REVIEW_TIMEOUT_MS, deadlineAt: markerTs + REVIEW_TIMEOUT_MS });
+      // Codex PR423-r2 (2), design note "Every guard is evaluated after the last await before its act": the check above is
+      // stale once the client's asynchronous connect completes, so the client repeats it (`beforeSend`) as its last await
+      // before the write, and judges both deadlines again after it.
+      return deps.call(r, { timeoutMs: REVIEW_TIMEOUT_MS, deadlineAt: markerTs + REVIEW_TIMEOUT_MS, beforeSend: () => owns(store, runId, 1, marker.delivery) });
     };
     const out = await runReviewJob({ slugOf: async () => slug, call, record: async () => { throw DEFERRED; } }, { projectId, round, request: req as unknown as ReviewJobCommit });
     usage = "usage" in out && out.usage ? out.usage : null;
@@ -602,13 +613,13 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   if (logged === "unknown") {
     // Pre-review 1 of v6-2 (low 4): a delivery that cannot tell whether it still holds the marker stores the verdict
     // directly only while the marker's lease, on the wall clock, still covers it.
-    let held = false;
+    // PR423-r1 (3): only while the newest event is still this delivery's own marker or outcome.
+    let held = !!unstored && ((await owns(store, runId, 2, errs.by)) || (await owns(store, runId, 1, marker.delivery)));
     // Pre-review 2 of the PR422-r1 fix (medium): if the outcome did commit, a redelivery takes it over once that event's
     // lease has passed, so the store is tried only while both leases hold (note (b) of "The verdict store decides").
     // Codex PR422-r2 (1): both leases keep `STORE_BOUND_MS` for `record`, the marker's as much as the outcome's.
-    try { held = Date.now() < markerTs + MARKER_LEASE_MS - STORE_BOUND_MS && (deps.now ?? Date.now)() < heldUntil - STORE_BOUND_MS; } catch { held = false; }
-    // PR423-r1 (3): and only while the newest event is still this delivery's own marker or outcome.
-    if (held) held = (await owns(store, runId, 2, errs.by)) || (await owns(store, runId, 1, marker.delivery));
+    // Codex PR423-r2 (1): the leases are judged after the ownership reads, the last awaits before `record`.
+    if (held) { try { held = Date.now() < markerTs + MARKER_LEASE_MS - STORE_BOUND_MS && (deps.now ?? Date.now)() < heldUntil - STORE_BOUND_MS; } catch { held = false; } }
     if (unstored && held && (await storeVerdict(deps, unstored)) === true) errs.stored = true;
     return incomplete();
   }

@@ -46,9 +46,10 @@ async function fake(answer) {
   const dir = mkdtempSync(join(tmpdir(), "rv-"));
   const path = join(dir, "s.sock");
   let calls = 0;
-  const srv = createServer((s) => { calls++; let buf = ""; s.on("data", (c) => { buf += c; if (buf.includes("\n")) answer(buf, s); }); });
+  const lines = [];
+  const srv = createServer((s) => { calls++; let buf = ""; s.on("data", (c) => { buf += c; if (buf.includes("\n")) { lines.push(buf); answer(buf, s); } }); });
   await new Promise((r) => srv.listen(path, r));
-  return { path, calls: () => calls, close: () => new Promise((r) => srv.close(() => { rmSync(dir, { recursive: true, force: true }); r(); })) };
+  return { path, calls: () => calls, lines: () => lines, close: () => new Promise((r) => srv.close(() => { rmSync(dir, { recursive: true, force: true }); r(); })) };
 }
 
 test("AT11: review and tie-break tokens are tagged review, a challenge's standard_selection", () => {
@@ -1976,3 +1977,95 @@ test("PR423-r1 (3): KK's retry whose claim is overtaken by another delivery's cl
   assert.equal(out.status, "incomplete");
 });
 const RIVAL = "00000000-0000-4000-8000-000000000000";
+
+test("Codex PR423-r2 (1): the verdict store's lease is judged after its ownership read, so a read that uses it up never reaches record", async () => {
+  // Design note "Every guard is evaluated after the last await before its act".
+  const store = seeded();
+  let t = Date.now();
+  const last = store.lastEvent.bind(store);
+  // The ownership read of the logged answer (seq 2) takes the whole lease on the clock redeliveries judge it by.
+  store.lastEvent = async (id) => { const ev = await last(id); if (ev && ev.seq === 2) t += RESUME_LEASE_MS; return ev; };
+  let records = 0;
+  const out = await runReview({ ...deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), async () => { records++; }), now: () => t }, job());
+  assert.equal(records, 0);
+  assert.equal(out.status, "incomplete");
+  assert.equal(out.reason, "review-store_failed");
+});
+
+test("Codex PR423-r2 (2): the send's ownership re-read is passed to the client, which checks it after its connect", async () => {
+  const svc = await fake((_l, s) => s.end(`${JSON.stringify({ ok: true, usage: U, verdict: PASS })}\n`));
+  try {
+    const store = seeded();
+    // A redelivery takes over (seq 2, another token) after this delivery's own check and before the client's connect.
+    const out = await runReview(deps(store, async (r, opts) => {
+      await store.appendEvent({ runId: "run-1", seq: 2, ts: Date.now(), type: "error", payload: { reason: "review-interrupted", by: "other" } });
+      return requestReview(svc.path, r, opts);
+    }), job());
+    assert.equal(svc.calls(), 1);
+    assert.equal(svc.lines().length, 0);
+    assert.equal(out.status, "incomplete");
+    assert.equal(out.reason, "review-interrupted");
+    // Untouched, the same path sends.
+    const s2 = seeded();
+    const ok = await runReview(deps(s2, (r, opts) => requestReview(svc.path, r, opts)), job());
+    assert.equal(ok.status, "succeeded");
+    assert.equal(svc.lines().length, 1);
+  } finally { await svc.close(); }
+});
+
+test("Codex PR423-r2 (3): an ended row read after an empty log is answered from the log when an outcome landed in between", async () => {
+  const store = seeded();
+  const first = await runReview(deps(store, async () => assert.fail("no call")), job({ round: -1 }));
+  assert.equal(first.status, "failed");
+  const replay = await runReview(deps(store, async () => assert.fail("no call")), job({ round: -1 }));
+  // The event check runs before the other delivery's refusal; the row read after it sees the row it ended.
+  const seq = store.lastEventSeq.bind(store);
+  let n = 0;
+  store.lastEventSeq = async (id) => (n++ === 0 ? 0 : seq(id));
+  const raced = await runReview(deps(store, async () => assert.fail("no call")), job({ round: -1 }));
+  assert.notEqual(raced.status, "already_finished");
+  assert.deepEqual(raced, replay);
+});
+
+test("Codex PR423-r2 (1): on an unknown outcome write the leases are judged after the ownership reads, never before", async () => {
+  const store = seeded();
+  const append = store.appendEvent.bind(store);
+  const last = store.lastEvent.bind(store);
+  const realNow = Date.now;
+  store.appendEvent = async (e) => { if (e.seq === 2) throw new Error("store-down"); return append(e); };
+  // The outcome's two read-backs fail ("unknown"); the ownership read after them works, but the marker's lease (on the
+  // wall clock) runs out while it is pending.
+  let readsDown = 0;
+  let crossOnRead = false;
+  store.lastEvent = async (id) => {
+    if (readsDown > 0) { readsDown -= 1; if (readsDown === 0) crossOnRead = true; throw new Error("store-down"); }
+    const ev = await last(id);
+    if (crossOnRead) { crossOnRead = false; const base = realNow(); Date.now = () => base + MARKER_LEASE_MS + 1; }
+    return ev;
+  };
+  const rows = [];
+  try {
+    const out = await runReview(deps(store, async () => { readsDown = 2; return { status: "verdict", usage: U, verdict: PASS }; }, async (r) => { rows.push(r); }), job());
+    assert.equal(out.status, "incomplete");
+  } finally { Date.now = realNow; }
+  assert.equal(rows.length, 0);
+});
+
+test("Codex PR423-r2 (1): KK's retry judges its lease after its ownership read, so a read that uses it up never reaches record", async () => {
+  const store = seeded();
+  const rows = [];
+  let down = true;
+  const record = async (r) => { if (down) throw new Error("db down"); rows.push(r); };
+  const call = async () => ({ status: "verdict", usage: U, verdict: PASS });
+  const first = await runReview(deps(store, call, record), job());
+  assert.equal(first.reason, "review-store_failed");
+  down = false;
+  // The retry runs past the earlier events' leases (as `deps` does), so it may take the run over.
+  let t = Date.now() + 3_600_000;
+  const last = store.lastEvent.bind(store);
+  // The ownership read of this retry's own claim takes the whole lease on the clock redeliveries judge it by.
+  store.lastEvent = async (id) => { const ev = await last(id); if (ev && ev.payload && ev.payload.status === "review-resumed") t += RESUME_LEASE_MS; return ev; };
+  const out = await runReview({ ...deps(store, call, record), now: () => t }, job({ storeRetry: true }));
+  assert.equal(rows.length, 0);
+  assert.equal(out.status, "incomplete");
+});
