@@ -28,6 +28,7 @@ function fakeGitHub(over = {}) {
       { id: 11, workflow_id: 1, name: "ci", run_number: 5, status: "completed", conclusion: "cancelled" },
       { id: 12, workflow_id: 1, name: "ci", run_number: 6, status: "completed", conclusion: "success" },
       { id: 13, workflow_id: 2, name: "db", run_number: 3, status: "completed", conclusion: "success" },
+      { id: 14, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", run_number: 1, status: "completed", conclusion: "success" },
     ],
     oldShaStatuses: [{ context: "codex-review", state: "success", description: "Codex PASS (PR7-r1)", creator: WATCHER }],
     mainSha: MAIN,
@@ -140,7 +141,8 @@ test("AT3b the latest run of a workflow still queued, running or failed refuses;
   }
   assert.equal((await run(fakeGitHub())).code, 0, "ci run 5 (cancelled) is superseded by run 6 (success)");
   const rerun = [{ id: 11, workflow_id: 1, name: "ci", run_number: 6, run_attempt: 1, status: "completed", conclusion: "failure" },
-    { id: 11, workflow_id: 1, name: "ci", run_number: 6, run_attempt: 2, status: "completed", conclusion: "success" }];
+    { id: 11, workflow_id: 1, name: "ci", run_number: 6, run_attempt: 2, status: "completed", conclusion: "success" },
+    { id: 14, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", run_number: 1, status: "completed", conclusion: "success" }]; // GI-3b: the aggregator's own run
   assert.equal((await run(fakeGitHub({ workflowRuns: rerun }))).code, 0, "a successful re-run attempt supersedes the failed attempt");
 });
 
@@ -210,6 +212,13 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app (Codex PR409-r
   assert.equal((await run(f)).code, 1, "a ci-gate success with no app does not count");
   f = fakeGitHub({ checkRuns: [...green({ name: "ci-gate", app: { id: 999 }, status: "completed", conclusion: "success" }), { name: "ci-gate", app: { id: 15368 }, status: "completed", conclusion: "success" }] });
   assert.equal((await run(f)).code, 0, "the GitHub Actions ci-gate counts");
+  // Codex PR409-r2: app 15368 is every Actions workflow, so the aggregator's own workflow run must exist and be green.
+  const others = fakeGitHub().state.workflowRuns.filter((w) => w.path !== ".github/workflows/ci-gate.yml");
+  f = fakeGitHub({ workflowRuns: [...others, { id: 20, workflow_id: 9, name: "ci-gate", path: ".github/workflows/impostor.yml", run_number: 1, status: "completed", conclusion: "success" }] });
+  r = await run(f);
+  assert.equal(r.code, 1, "a pinned ci-gate check with no run of ci-gate.yml refuses (a same-named job in another workflow)");
+  assert.ok(r.reasons.some((x) => x.includes("aggregator workflow .github/workflows/ci-gate.yml has no successful latest run")), r.reasons.join("; "));
+  assert.equal(merges(f).length, 0);
 });
 
 test("AT6 a required check run (e.g. the CI aggregator or floor guard once listed) must report success", async () => {

@@ -337,7 +337,8 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
     else if (!OK_CONCLUSIONS.has(r.conclusion)) red.push({ check: r.name, failed: r.conclusion === "failure", msg: `check "${r.name}" concluded ${r.conclusion}` });
   }
   if (runs.length > 0 && !runs.some((r) => r.conclusion === "success")) reasons.push("no CI check run succeeded");
-  for (const w of await latestWorkflowRuns(gh, repo, sha)) {
+  const workflows = await latestWorkflowRuns(gh, repo, sha);
+  for (const w of workflows) {
     if (w.status !== "completed") red.push({ workflow: w.name, path: w.path, msg: `workflow "${w.name}" (run ${w.id}) is ${w.status}` });
     else if (!OK_CONCLUSIONS.has(w.conclusion)) red.push({ workflow: w.name, path: w.path, failed: w.conclusion === "failure", msg: `workflow "${w.name}" (run ${w.id}) concluded ${w.conclusion}` });
   }
@@ -349,6 +350,14 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
     const r = runs.find((x) => x.name === name && (pin === undefined || x.app?.id === pin));
     if (!r) reasons.push(pin === undefined ? `required check "${name}" has not reported on the head SHA` : `required check "${name}" has not reported on the head SHA from app ${pin}, as the main ruleset requires`);
     else if (r.conclusion !== "success") red.push({ check: name, required: true, failed: r.conclusion === "failure", msg: `required check "${name}" is ${r.conclusion ?? r.status}, not success` });
+  }
+
+  // GI-3b (Codex PR409-r2): app 15368 is shared by every Actions workflow, so a pinned `ci-gate` check run alone does not
+  // prove the aggregator ran. While the ruleset requires it, the latest run of the aggregator's own workflow file must
+  // exist and have succeeded. This is a refusal reason, never set aside by Keeps.
+  const agg = config.floorGuard;
+  if (agg && rulesetNames(config).includes(agg.aggregatorCheck) && !workflows.some((w) => w.path === agg.aggregatorWorkflowPath && w.status === "completed" && w.conclusion === "success")) {
+    reasons.push(`the aggregator workflow ${agg.aggregatorWorkflowPath} has no successful latest run on the head SHA, so "${agg.aggregatorCheck}" is not proven (main ruleset)`);
   }
 
   // 2. Codex PASS on this SHA (the review watcher's `codex-review` status, for this PR), and no other red status.

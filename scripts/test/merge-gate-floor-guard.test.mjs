@@ -116,7 +116,29 @@ test("B2b GI-3b (Codex PR409-r1): once the ruleset requires ci-gate, Keeps set a
   let r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
   assert.equal(r.code, 1, "a red ci-gate refuses under the default config, Keeps or not");
   assert.equal(r.disposed, true);
-  assert.ok(r.reasons.some((x) => x.includes('"ci-gate"')), r.reasons.join("; "));
+  assert.ok(r.reasons.some((x) => x.includes('required check "ci-gate" is failure')), r.reasons.join("; "));
+  assert.equal(merges(f), 0);
+  // Codex PR409-r2: each half on its own. A red ci-gate check with a green ci-gate.yml run, and a green check with a
+  // red run, both refuse despite the Keeps, each for its own reason.
+  const runsWith = (gate) => [
+    { id: 1, workflow_id: 1, name: "ci", path: ".github/workflows/ci.yml", run_number: 1, status: "completed", conclusion: "success" },
+    { id: 2, workflow_id: 2, name: "floor-guard", path: ".github/workflows/floor-guard.yml", run_number: 1, status: "completed", conclusion: "failure" },
+    { id: 3, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", run_number: 1, status: "completed", conclusion: gate },
+  ];
+  const checksWith = (gate) => [
+    { name: "build", status: "completed", conclusion: "success" },
+    { name: "floor-guard", status: "completed", conclusion: "failure" },
+    { name: "ci-gate", app: { id: 15368 }, status: "completed", conclusion: gate },
+  ];
+  f = redGuard({ comments: [passComment(keeps(HITS))], checkRuns: checksWith("failure"), workflowRuns: runsWith("success") });
+  r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+  assert.equal(r.code, 1, "red ci-gate check, green ci-gate.yml run");
+  assert.ok(r.reasons.some((x) => x.includes('check "ci-gate" concluded failure')), r.reasons.join("; "));
+  assert.equal(merges(f), 0);
+  f = redGuard({ comments: [passComment(keeps(HITS))], checkRuns: checksWith("success"), workflowRuns: runsWith("failure") });
+  r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+  assert.equal(r.code, 1, "green ci-gate check, red ci-gate.yml run");
+  assert.ok(r.reasons.some((x) => x.includes('workflow "ci-gate" (run 3) concluded failure')), r.reasons.join("; "));
   assert.equal(merges(f), 0);
   // After the Keeps, ci-gate re-run green (GI-1d reads them): the floor guard's own failure is set aside; one merge.
   f = redGuard({
