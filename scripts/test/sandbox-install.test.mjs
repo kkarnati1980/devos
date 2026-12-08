@@ -79,6 +79,7 @@ if [ "$1" = is-active ]; then
 fi
 # is-enabled (Codex PR428-r3 (1)): IS_ENABLED forces an answer; otherwise the unit is enabled while its wants link exists.
 if [ "$1" = is-enabled ]; then
+  [ -n "$IS_ENABLED_RC" ] && exit "$IS_ENABLED_RC"
   [ -n "$IS_ENABLED" ] && { printf '%s\n' "$IS_ENABLED"; exit 0; }
   [ -L "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}" ] && { echo enabled; exit 0; }
   [ -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && { echo disabled; exit 1; }
@@ -580,10 +581,12 @@ test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for th
     assert.equal(u.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halted\n", IS_ENABLED);
   }
   // A malformed socket wait is refused before anything runs (low 4).
-  const badWait = setup({ SANDBOXD_SOCKET_WAIT: "1x" }, seedPrevious);
-  assert.equal(badWait.r.status, 1);
-  assert.equal(badWait.r.stderr, "sandboxd-install-failed setup\n");
-  assert.deepEqual(badWait.calls, []);
+  for (const SANDBOXD_SOCKET_WAIT of ["1x", "08"]) {
+    const badWait = setup({ SANDBOXD_SOCKET_WAIT }, seedPrevious);
+    assert.equal(badWait.r.status, 1, SANDBOXD_SOCKET_WAIT);
+    assert.equal(badWait.r.stderr, "sandboxd-install-failed setup\n", SANDBOXD_SOCKET_WAIT);
+    assert.deepEqual(badWait.calls, [], SANDBOXD_SOCKET_WAIT);
+  }
   // A socket path the halt cannot clear prints only fixed lines (low 2).
   const sockDir = setup({}, (prefix) => { seedPrevious(prefix); mkdirSync(path.join(prefix, "run/devos-sandbox/sandbox.sock/x"), { recursive: true }); });
   assert.equal(sockDir.r.stderr, "sandboxd-install-failed stop\nsandboxd-install-halted\n");
@@ -595,6 +598,8 @@ test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for th
     { NO_SOCKET: "1", IS_ENABLED: "enabled" },
     { NO_SOCKET: "1", IS_ENABLED: "enabled-runtime" },
     { NO_SOCKET: "1", IS_ENABLED: "linked" },
+    { NO_SOCKET: "1", IS_ENABLED_RC: "124" },
+    { NO_SOCKET: "1", IS_ENABLED_RC: "137" },
   ]) {
     const tag = JSON.stringify(env);
     const { r, calls } = setup(env, seedPrevious);

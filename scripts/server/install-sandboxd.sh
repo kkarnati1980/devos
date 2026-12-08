@@ -37,7 +37,7 @@ GETFACL="${GETFACL:-getfacl}"
 # "active with no socket" limit) only bounds a start that neither exits nor serves.
 SOCKET_WAIT="${SANDBOXD_SOCKET_WAIT:-1800}"
 # Pre-review of c2-b-ii-a-1b-i (low 4): a malformed wait is refused before anything runs, never an arithmetic error later.
-[[ "$SOCKET_WAIT" =~ ^[0-9]{1,6}$ ]] || { printf '%s\n' "sandboxd-install-failed setup" >&2 2>/dev/null; exit 1; }
+[[ "$SOCKET_WAIT" =~ ^(0|[1-9][0-9]{0,5})$ ]] || { printf '%s\n' "sandboxd-install-failed setup" >&2 2>/dev/null; exit 1; }
 SOCKET="$P/run/devos-sandbox/sandbox.sock"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ROOT="$P/root/.devos/sandbox"
@@ -62,7 +62,8 @@ HALT=0
 # is ignored for the whole script, and every fixed line is best effort.
 trap '' PIPE
 say() { printf '%s\n' "$1" >&2 2>/dev/null || true; }
-fail() { say "sandboxd-install-failed $1"; [ "$HALT" = 0 ] || halt; exit 1; }
+# Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
+fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; [ "$HALT" = 0 ] || halt; exit 1; }
 # Runs a Docker call with a time limit; its output is never printed (it could quote image config).
 d() { local t="$1"; shift; timeout --kill-after=10 "$t" "$DOCKER" "$@"; }
 # Pre-review 1 (low): every systemctl call has a time limit too.
@@ -109,7 +110,11 @@ halt() {
   sc disable devos-sandboxd
   rm -f "$UNIT" "$UNIT.tmp" "$WANTS" 2>/dev/null
   sc daemon-reload
-  en="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-enabled devos-sandboxd 2>/dev/null | tr -cd 'a-z-' || true)"
+  # An `is-enabled` that timed out or was killed (status 124 or above) answered nothing, so it proves nothing.
+  local rc
+  en="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-enabled devos-sandboxd 2>/dev/null)"; rc=$?
+  en="$(printf '%s' "$en" | tr -cd 'a-z-')"
+  [ "$rc" -lt 124 ] || en=unanswered
   if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
      && { [ -z "$en" ] || [ "$en" = disabled ] || [ "$en" = not-found ]; }; then
     say "sandboxd-install-halted"
@@ -142,7 +147,8 @@ BUILD="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 cleanup() {
   # Pre-review of the PR428-r2 fix (low 1): nothing in the EXIT trap decides the exit status.
   set +e
-  rm -rf "$STAGE"
+  trap '' INT TERM HUP
+  rm -rf "$STAGE" 2>/dev/null
   # Codex PR426-r3 (3): only a container this install created, by its own name, is removed.
   if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
   if [ "$INSTALLED" = 0 ]; then d 60 rmi "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
@@ -224,7 +230,7 @@ mkdir -p "$(dirname "$UNIT")" 2>/dev/null || fail unit
 REC="$ROOT/installed-build"
 if [ -e "$REC" ] || [ -L "$REC" ]; then [ -f "$REC" ] && [ ! -L "$REC" ] || fail record; fi
 PREV_BUILD=""
-if [ -f "$REC" ]; then PREV_BUILD="$(head -c 64 "$REC" | tr -cd 'a-z0-9-')" || fail record; fi
+if [ -f "$REC" ]; then PREV_BUILD="$(head -c 64 "$REC" 2>/dev/null | tr -cd 'a-z0-9-')" || fail record; fi
 [[ "$PREV_BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || PREV_BUILD=""
 HALT=1
 # Pre-review 2 (low) and Codex PR424-r1 (4): a stop that failed may leave the old launcher serving, and its socket would
