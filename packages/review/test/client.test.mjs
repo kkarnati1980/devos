@@ -644,13 +644,13 @@ test("v6-1 pre-review: a deadline_passed answer judged after the timer is still 
 });
 
 test("Codex PR413-r3 (a): the answer timer counts from the write, so a refusal is read even after a timer from the start would have fired", async () => {
-  // The event loop is held for 200 ms between the call and the connect, then the service refuses 200 ms after the
-  // write: about 400 ms after the call's start, but only 200 ms after the write. With timeoutMs 300 a timer counted
+  // The event loop is held for 400 ms between the call and the connect, then the service refuses 400 ms after the
+  // write: about 800 ms after the call's start, but only 400 ms after the write. With timeoutMs 600 a timer counted
   // from the start would end the call as `timeout` (charged) before the refusal is read.
-  const svc = await fake((_l, sock) => setTimeout(() => sock.end(`${JSON.stringify({ ok: false, error: DEADLINE_PASSED })}\n`), 200));
+  const svc = await fake((_l, sock) => setTimeout(() => sock.end(`${JSON.stringify({ ok: false, error: DEADLINE_PASSED })}\n`), 400));
   try {
-    const p = requestReview(svc.path, REQ, { timeoutMs: 300, deadlineAt: Date.now() + 600_000 });
-    const until = Date.now() + 200;
+    const p = requestReview(svc.path, REQ, { timeoutMs: 600, deadlineAt: Date.now() + 600_000 });
+    const until = Date.now() + 400;
     while (Date.now() < until) { /* hold the event loop */ }
     assert.deepEqual(await p, { status: "error", reason: "not_sent" });
     assert.equal(svc.seen.length, 1);
