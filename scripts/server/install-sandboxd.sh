@@ -103,25 +103,28 @@ halt() {
   # Design note "The halt proves what it leaves" (Codex PR428-r3 (1), M3.1): the halt never reports what it only tried.
   # It acts (stop, disable, remove the unit file and its `multi-user.target.wants` link, reload), then reads back the
   # state it leaves: the stop proved (`stopped`), no unit file and no wants link at their paths (not even a dangling
-  # link), and `is-enabled` not reporting the unit enabled in any form. Only then is the second fixed line
-  # `sandboxd-install-halted`; otherwise it is `sandboxd-install-halt-unproven` (the host needs the operator before the
-  # next install, and the c4 health check reports it). The wants link is this unit's own (WantedBy=multi-user.target), so
-  # the halt removes it itself when `disable` fails.
+  # link), and systemd itself answering, after the reload, that no unit of this name can be loaded. Only then is the
+  # second fixed line `sandboxd-install-halted`; otherwise it is `sandboxd-install-halt-unproven` (the host needs the
+  # operator before the next install, and the c4 health check reports it). The wants link is this unit's own
+  # (WantedBy=multi-user.target), so the halt removes it itself when `disable` fails.
+  # Codex PR430-r1 (1), design note "Only a positive answer is proof": `is-enabled` prints nothing on stdout both for a
+  # unit with no file and for a lookup that failed (D-Bus, timeout), so its silence proves nothing. The read-back is
+  # `show -p LoadState`, which must exit 0 and answer exactly `not-found`: systemd found no file for this name on any unit
+  # path (/etc, /run, /usr/lib, a `link`ed file), so no enablement link anywhere can start it. Any other answer, an empty
+  # one, a failed call, `loaded` or `masked`, is `halt-unproven`.
   # No restart sweep runs here (c2-b-ii-a-1b-i, M3.1 build record): decision C's interim role image serves no run, so a
   # stopped launcher leaves no live run; the halt's sweep, and the bound on everything it starts, are c2-b-ii-a-1b-ii's,
   # which lands before M3.2 makes runs servable.
-  local stop_ok=0 en
+  local stop_ok=0 load rc
   if stopped; then INSTALLED=0; stop_ok=1; fi
   sc disable devos-sandboxd
   rm -f "$UNIT" "$UNIT.tmp" "$WANTS" 2>/dev/null
   sc daemon-reload
-  # An `is-enabled` that timed out or was killed (status 124 or above) answered nothing, so it proves nothing.
-  local rc
-  en="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-enabled devos-sandboxd 2>/dev/null)"; rc=$?
-  en="$(printf '%s' "$en" | tr -cd 'a-z-')"
-  [ "$rc" -lt 124 ] || en=unanswered
+  load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)"; rc=$?
+  load="$(printf '%s' "$load" | tr -cd 'a-z-')"
+  [ "$rc" = 0 ] || load=unanswered
   if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
-     && { [ -z "$en" ] || [ "$en" = disabled ] || [ "$en" = not-found ]; }; then
+     && [ "$load" = not-found ]; then
     say "sandboxd-install-halted"
   else
     say "sandboxd-install-halt-unproven"
@@ -272,20 +275,52 @@ sc daemon-reload || fail daemon-reload
 INSTALLED=1
 sc enable --now devos-sandboxd || fail start
 # The start is judged by its socket: the launcher publishes it only after every start-up cleanup and the catalogue passed.
-# PR424-r1 (5): while it waits, a launcher that is no longer active, or that systemd restarted (a start that failed and
+# PR424-r1 (5): while it waits, a launcher that is no longer running, or that systemd restarted (a start that failed and
 # exited), fails the install at once. That `NRestarts` counts from this explicit start is an assumption, not verified here:
 # it is checked live at the first install (M3.1 build record); if it is wrong, an upgrade fails closed, never falsely ok.
-restarts() { timeout --kill-after=10 30 "$SYSTEMCTL" show -p NRestarts --value devos-sandboxd 2>/dev/null | tr -cd '0-9'; }
+# Codex PR430-r1 (2), design note "A start is proved by the launcher's answer, between two snapshots": state read in
+# separate calls can mix moments (a launcher that exits after the `is-active` read is in its 5 s restart delay, with
+# `NRestarts` still 0, when the counter is read), and a socket file proves no listener. So `live` reads the unit's state
+# in one `show` call and passes only `active`/`running` with a main PID and no restart; the launcher must then answer a
+# request on its socket (an empty request, which it refuses with a JSON answer and nothing else: launcher.ts `server()`);
+# and a second snapshot must show the same main PID, still running, still not restarted. A launcher that exited, or was
+# replaced, at any moment before the second snapshot fails the install (`start-exited`, `start-unanswered`).
+live() {
+  local out k v a="" s="" pid="" n=""
+  out="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p ActiveState -p SubState -p MainPID -p NRestarts devos-sandboxd 2>/dev/null)" || return 1
+  while IFS='=' read -r k v; do
+    case "$k" in ActiveState) a="$v" ;; SubState) s="$v" ;; MainPID) pid="$v" ;; NRestarts) n="$v" ;; esac
+  done <<<"$out"
+  [ "$a" = active ] && [ "$s" = running ] && [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$n" = 0 ] || return 1
+  printf '%s' "$pid"
+}
+# The launcher's answer to an empty request: one JSON object with a boolean `ok`, read within 30 s. Nothing is printed.
+answers() {
+  SOCK="$SOCKET" timeout --kill-after=10 30 "$ROOT/node" --input-type=module -e '
+    import net from "node:net";
+    const s = net.connect(process.env.SOCK);
+    let buf = "";
+    s.setEncoding("utf8");
+    s.on("connect", () => s.end());
+    s.on("data", (d) => { buf += d; if (buf.length > 4096) process.exit(1); });
+    s.on("error", () => process.exit(1));
+    s.on("close", () => {
+      const nl = buf.indexOf("\n");
+      try { const v = JSON.parse(nl === -1 ? "" : buf.slice(0, nl)); process.exit(v && typeof v.ok === "boolean" ? 0 : 1); } catch { process.exit(1); }
+    });
+  ' >/dev/null 2>&1
+}
 # Pre-review of the PR424-r1 fix (low 4): the ceiling is wall seconds (`SECONDS`), however long each state read takes.
 until_s=$((SECONDS + SOCKET_WAIT))
 until [ -S "$SOCKET" ]; do
-  [ "$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null || true)" = active ] || fail start-exited
-  [ "$(restarts)" = 0 ] || fail start-exited
+  live >/dev/null || fail start-exited
   [ "$SECONDS" -lt "$until_s" ] || fail no-socket
   sleep 1 || fail no-socket
 done
-# The socket is the new launcher's only while that launcher is still the one running.
-[ "$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null || true)" = active ] && [ "$(restarts)" = 0 ] || fail start-exited
+PID1="$(live)" || fail start-exited
+answers || fail start-unanswered
+PID2="$(live)" || fail start-exited
+[ "$PID1" = "$PID2" ] || fail start-exited
 # Codex PR424-r1 (6): the build record is part of the install: written (temp file, then rename) while a failure still
 # halts, so no install reports success without it.
 # Pre-review of the PR428-r1 fix (low 1): no signal lands between the record naming this build and `HALT=0`, so a halt
