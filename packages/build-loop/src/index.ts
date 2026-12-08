@@ -1,7 +1,7 @@
 import { types } from "node:util";
 
 // M3.2-a build-loop core (docs/modules/M3.2.md): module planner, lane scheduler, deadlock handler (a1), worktree
-// rules and handoff format (a2). No I/O; every function returns new frozen state (the only shared state is the lifecycle-token counter, rule 5b).
+// rules and handoff format (a2); M3.2-b adds the Architect side (selection, contract tests, Builder context). No I/O; every function returns new frozen state (the only shared state is the lifecycle-token counter, rule 5b).
 
 export type BuildLoopErrorCode =
   | "bad_input"
@@ -15,7 +15,10 @@ export type BuildLoopErrorCode =
   | "not_holder"
   | "bad_path"
   | "bad_handoff"
-  | "stale_status";
+  | "stale_status"
+  | "no_selection"
+  | "bad_selection"
+  | "bad_catalogue";
 
 export class BuildLoopError extends Error {
   readonly code: BuildLoopErrorCode;
@@ -711,4 +714,160 @@ export function renderHandoff(handoff: Handoff): string {
     "</handoff-data>",
     "",
   ].join("\n");
+}
+
+// ---------------------------------------------------------------- Architect side (M3.2-b, rules 12–14)
+
+export type Level = "lite" | "full";
+export interface SelectedModule {
+  readonly module: string;
+  readonly level: Level;
+}
+export interface Selection {
+  readonly modules: readonly SelectedModule[];
+}
+export interface ContractTest {
+  readonly id: string;
+  readonly module: string;
+  readonly level: "floor" | "opt_in" | Level;
+  readonly how: "auto" | "review" | "both";
+  readonly check: string;
+}
+
+const SELECTIONS = new WeakSet<object>();
+const FLOOR_IDS: readonly string[] = Object.freeze(["F1", "F2", "F3"]);
+// Rule 12: a selectable or opt-in module id, exactly as the catalogue spells it (S1).
+const SELECTABLE_RE = /^SM-(?:0[1-9]|1[0-8]|C[1-3])$/;
+const MODULE_RE = /^(?:F[1-3]|SM-(?:0[1-9]|1[0-8]|C[1-3]))$/;
+const CHECK_ID_RE = /^(?:F[1-3]|SM-(?:0[1-9]|1[0-8]|C[1-3]))-[A-Z0-9]{1,8}$/;
+const MAX_SELECTED = 21; // SM-01–SM-18 and SM-C1–SM-C3
+export const CATALOGUE_LIMITS = Object.freeze({ modules: 40, checksPerList: 20, check: 1000 });
+export const STANDARD_FILES = Object.freeze({ index: "docs/standards/index.md", selection: "docs/standards/selection.md", moduleDir: "docs/standards/modules" });
+
+function ownSelection(sel: Selection): Selection {
+  if (!isMinted(SELECTIONS, sel)) throw new BuildLoopError("bad_input", "a selection must come from requireSelection");
+  return sel;
+}
+
+/**
+ * Rule 12 (Phase PS v1.1.0 §4.1, ADR-0010 §2): an app build cannot start without `docs/standards/selection.md`. The
+ * wiring reads and parses the file (S5 writes it) and passes its module list, or `null` when the file is absent.
+ * DevOS's own modules follow ADR-0011 instead and take no selection.
+ */
+export function requireSelection(raw: { kind: "app" | "devos"; selection?: unknown }): Selection | null {
+  const { kind, selection } = plainObject(raw, ["kind", "selection"], "bad_input", "build");
+  if (kind === "devos") {
+    if (selection !== undefined) throw new BuildLoopError("bad_input", "a DevOS build follows ADR-0011 and takes no selection");
+    return null;
+  }
+  if (kind !== "app") throw new BuildLoopError("bad_input", "build.kind must be app or devos");
+  if (selection === undefined || selection === null) {
+    throw new BuildLoopError("no_selection", `an app build needs ${STANDARD_FILES.selection}; run the standard selection (S5) first`);
+  }
+  const seen = new Set<string>();
+  const modules = plainArray(selection, MAX_SELECTED, "bad_selection", "selection").map((item, i) => {
+    const { module, level } = plainObject(item, ["module", "level"], "bad_selection", `selection[${i}]`);
+    if (typeof module !== "string" || module.length > 8 || !SELECTABLE_RE.test(module)) {
+      throw new BuildLoopError("bad_selection", `selection[${i}].module must be a selectable module id (SM-01 to SM-18, SM-C1 to SM-C3)`, { module: describe(module) });
+    }
+    if (level !== "lite" && level !== "full") throw new BuildLoopError("bad_selection", `selection[${i}].level must be lite or full`);
+    if (seen.has(module)) throw new BuildLoopError("bad_selection", `module ${module} is selected twice`);
+    seen.add(module);
+    return { module, level: level as Level };
+  });
+  modules.sort((a, b) => (a.module < b.module ? -1 : 1));
+  return mint(SELECTIONS, { modules });
+}
+
+const fileFor = (id: string): string => `${STANDARD_FILES.moduleDir}/${id}.md`;
+
+/**
+ * Rule 13 (Phase PS v1.1.0 §4.5): the Builder's standards context is the index, the selection and the full text of
+ * the floor and the selected modules only. The list is fixed and sorted, so telemetry can record it as it is.
+ */
+export function builderContext(selection: Selection): readonly string[] {
+  const sel = ownSelection(selection);
+  return Object.freeze([STANDARD_FILES.index, STANDARD_FILES.selection, ...FLOOR_IDS.map(fileFor), ...sel.modules.map((m) => fileFor(m.module))]);
+}
+
+/** Rule 13: a standards file outside `builderContext` is never loaded; any path outside `docs/standards/` is not this rule's business. */
+export function contextAllowed(selection: Selection, path: unknown): boolean {
+  const sel = ownSelection(selection);
+  let p: string;
+  try {
+    p = normalisePath(path);
+  } catch {
+    return false;
+  }
+  // Rule 4b paths are ASCII, so folding finds docs/Standards/... on a case-insensitive file system too.
+  if (!fold(p).startsWith("docs/standards/")) return true;
+  return builderContext(sel).includes(p);
+}
+
+/** Rule 13: the telemetry record for one Builder run's standards context (M1.5 tag `builder_context`). */
+export function contextTelemetry(selection: Selection): { readonly tag: "builder_context"; readonly modules: readonly string[]; readonly files: readonly string[] } {
+  const sel = ownSelection(selection);
+  return deepFreeze({ tag: "builder_context" as const, modules: [...FLOOR_IDS, ...sel.modules.map((m) => m.module)], files: [...builderContext(sel)] });
+}
+
+function readChecks(raw: unknown, module: string, what: string, seen: Set<string>): { id: string; how: ContractTest["how"]; check: string }[] {
+  return plainArray(raw, CATALOGUE_LIMITS.checksPerList, "bad_catalogue", what).map((c, i) => {
+    const { id, how, check } = plainObject(c, ["id", "how", "check"], "bad_catalogue", `${what}[${i}]`);
+    if (typeof id !== "string" || id.length > 16 || !CHECK_ID_RE.test(id) || !id.startsWith(`${module}-`)) {
+      throw new BuildLoopError("bad_catalogue", `${what}[${i}].id must be a check id of module ${module}`, { id: describe(id) });
+    }
+    if (seen.has(id)) throw new BuildLoopError("bad_catalogue", `check ${id} appears twice`);
+    seen.add(id);
+    if (how !== "auto" && how !== "review" && how !== "both") throw new BuildLoopError("bad_catalogue", `check ${id}: how must be auto, review or both`);
+    if (typeof check !== "string" || check.trim().length === 0 || check.length > CATALOGUE_LIMITS.check) {
+      throw new BuildLoopError("bad_catalogue", `check ${id}: the check text must be 1–${CATALOGUE_LIMITS.check} characters`);
+    }
+    return { id, how, check };
+  });
+}
+
+/**
+ * Rule 14 (Phase PS v1.1.0 §4.5 and §7, M3.2 amendment): the acceptance tests a module contract carries from the
+ * build standard are the floor's checks and each selected module's checks at its level (lite: lite; full: lite then
+ * full; an opt-in module: its one list). An unselected module contributes nothing. `catalogue` is the parsed
+ * `build-standard.yaml`; every module in it is read and checked, so a broken catalogue fails whatever is selected.
+ */
+export function contractTests(catalogue: unknown, selection: Selection): readonly ContractTest[] {
+  const sel = ownSelection(selection);
+  const { modules: rawModules } = plainObject(catalogue, ["modules"], "bad_catalogue", "catalogue");
+  const seenChecks = new Set<string>();
+  const byId = new Map<string, { kind: string; lists: Record<string, ReturnType<typeof readChecks>> }>();
+  plainArray(rawModules, CATALOGUE_LIMITS.modules, "bad_catalogue", "catalogue.modules").forEach((m, i) => {
+    const { id, kind, checks, lite, full } = plainObject(m, ["id", "kind", "checks", "lite", "full"], "bad_catalogue", `catalogue.modules[${i}]`);
+    if (typeof id !== "string" || id.length > 8 || !MODULE_RE.test(id)) throw new BuildLoopError("bad_catalogue", `catalogue.modules[${i}].id is not a module id`, { id: describe(id) });
+    if (byId.has(id)) throw new BuildLoopError("bad_catalogue", `module ${id} appears twice`);
+    // The id fixes the kind, and the kind fixes the one allowed shape (S1 schema).
+    const expected = id.startsWith("F") ? "floor" : id.startsWith("SM-C") ? "opt_in" : "selectable";
+    if (kind !== expected) throw new BuildLoopError("bad_catalogue", `module ${id} must be of kind ${expected}`);
+    if (expected === "selectable") {
+      if (checks !== undefined) throw new BuildLoopError("bad_catalogue", `module ${id} has levels, not a flat check list`);
+      const l = plainObject(lite, ["checks"], "bad_catalogue", `${id}.lite`);
+      const f = plainObject(full, ["checks"], "bad_catalogue", `${id}.full`);
+      byId.set(id, { kind: expected, lists: { lite: readChecks(l.checks, id, `${id}.lite.checks`, seenChecks), full: readChecks(f.checks, id, `${id}.full.checks`, seenChecks) } });
+    } else {
+      if (lite !== undefined || full !== undefined) throw new BuildLoopError("bad_catalogue", `module ${id} has one check list, not levels`);
+      byId.set(id, { kind: expected, lists: { one: readChecks(checks, id, `${id}.checks`, seenChecks) } });
+    }
+  });
+  const out: ContractTest[] = [];
+  for (const id of FLOOR_IDS) {
+    const m = byId.get(id);
+    if (m === undefined) throw new BuildLoopError("bad_catalogue", `the catalogue has no floor module ${id}`);
+    for (const c of m.lists.one!) out.push({ ...c, module: id, level: "floor" });
+  }
+  for (const { module, level } of sel.modules) {
+    const m = byId.get(module);
+    if (m === undefined) throw new BuildLoopError("bad_catalogue", `the catalogue has no module ${module}`);
+    if (m.kind === "opt_in") for (const c of m.lists.one!) out.push({ ...c, module, level: "opt_in" });
+    else {
+      for (const c of m.lists.lite!) out.push({ ...c, module, level: "lite" });
+      if (level === "full") for (const c of m.lists.full!) out.push({ ...c, module, level: "full" });
+    }
+  }
+  return deepFreeze(out);
 }
