@@ -27,8 +27,11 @@ P="${SANDBOXD_PREFIX:-}"
 DOCKER="${DOCKER:-docker}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 GETFACL="${GETFACL:-getfacl}"
-# Seconds the started service has to publish its socket (its start-up sweep runs first; 120 s covers a full sweep pass).
-SOCKET_WAIT="${SANDBOXD_SOCKET_WAIT:-120}"
+# Codex PR424-r1 (5), design note "A start is judged by what the launcher did, not by a timer": the restart sweep has no
+# fixed length (each Docker call has its own limit, and a failed sweep restarts the launcher), so a slow but healthy sweep
+# is never cut. A launcher that exits or restarts fails the install at once; this ceiling (30 minutes, the c4 check's
+# "active with no socket" limit) only bounds a start that neither exits nor serves.
+SOCKET_WAIT="${SANDBOXD_SOCKET_WAIT:-1800}"
 SOCKET="$P/run/devos-sandbox/sandbox.sock"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ROOT="$P/root/.devos/sandbox"
@@ -36,6 +39,14 @@ UNIT="$P/etc/systemd/system/devos-sandboxd.service"
 # Pre-review 1 (low): the lock lives in root's own directory, never in the world-writable /run/lock.
 LOCK="$P/root/.devos/sandboxd-install.lock"
 EXTRACT="devos-sandboxd-extract"
+# Codex PR424-r1 (2), M3.1 decision 2: the shared egress bridge every run's proxy joins.
+EGRESS_NET="devos-sb-egress"
+# Codex PR424-r1 (3), design note "The installer and the launcher name one daemon": every Docker call here uses the
+# endpoint the launcher's driver pins (host.ts `DOCKER_HOST`), with an empty client configuration (no saved context, no
+# injected proxies), so the images are built, inspected and tagged on the daemon the launcher runs them from. The test's
+# fake docker ignores them.
+export DOCKER_HOST="unix:///var/run/docker.sock"
+unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 
 # Set once the service is stopped: from then on every failure restores the previous install before it exits.
 ROLLBACK=0
@@ -56,13 +67,18 @@ rollback() {
   sc stop devos-sandboxd || true
   local f
   for f in node app catalogue.json; do
-    if [ -e "$ROOT/$f.old" ]; then rm -rf "$ROOT/$f"; mv "$ROOT/$f.old" "$ROOT/$f" || true; fi
+    if [ -e "$ROOT/$f.old" ]; then rm -rf "${ROOT:?}/$f"; mv "$ROOT/$f.old" "$ROOT/$f" || true; fi
   done
+  # Codex PR424-r1 (6): the build record goes back with the files it describes.
+  if [ "$RECORD_SAVED" = 1 ]; then
+    if [ -e "$ROOT/installed-build.old" ]; then mv -f "$ROOT/installed-build.old" "$ROOT/installed-build" || true; else rm -f "$ROOT/installed-build"; fi
+  fi
   if [ -e "$UNIT.old" ]; then mv -f "$UNIT.old" "$UNIT" || true; fi
   sc daemon-reload || true
   if [ -e "$ROOT/node" ] && [ "$HAD_PREVIOUS" = 1 ]; then sc start devos-sandboxd || true; else sc disable devos-sandboxd || true; fi
 }
 HAD_PREVIOUS=0
+RECORD_SAVED=0
 
 [ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
 mkdir -p "$(dirname "$LOCK")" "$ROOT"
@@ -72,6 +88,9 @@ flock -n 9 || fail locked
 # Staging lives beside the target so the final swap is a rename on one filesystem; made after the lock (a second install
 # never removes the first one's staging).
 STAGE="$(mktemp -d "$ROOT/.stage-XXXXXX")"
+# PR424-r1 (3): an empty client configuration, inside the staging directory (removed on exit).
+mkdir -m 0700 "$STAGE/docker-config"
+export DOCKER_CONFIG="$STAGE/docker-config"
 # Pre-review 3 (medium), design note "The live catalogue's names never move": each install tags its images under a tag of
 # its own (`:i-<build>`), so the names the running launcher's catalogue pins (`name@sha256:<old>`) stay resolvable through
 # a failed install and a rollback. The previous install's tags are removed only after a good install; a failed install
@@ -91,6 +110,15 @@ if [ -z "$P" ]; then getent group devos-sandbox >/dev/null || groupadd --system 
 probe="devos-check-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 d 60 rm -f "$probe" >/dev/null 2>&1 || fail rm-missing
 d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
+# Codex PR424-r1 (2): the egress bridge is made here when it is missing, and an existing one is used only when it is a
+# plain bridge with a route out (`--internal` would leave every proxy without one). It carries its own label, never the
+# run label the sweep removes by, and inter-container traffic on it is off (each proxy talks only to the outside).
+# Pre-review of the PR424-r1 fix (low 3): an existing one must also have inter-container traffic off.
+egress_ok() { [ "$(d 60 network inspect --format '{{.Driver}} {{.Internal}} {{index .Options "com.docker.network.bridge.enable_icc"}}' "$EGRESS_NET" 2>/dev/null)" = "bridge false false" ]; }
+if ! d 60 network inspect --format '{{.Name}}' "$EGRESS_NET" >/dev/null 2>&1; then
+  d 60 network create --driver bridge --label io.devos.sandbox.egress=1 --opt com.docker.network.bridge.enable_icc=false "$EGRESS_NET" >/dev/null 2>&1 || fail egress-network
+fi
+egress_ok || fail egress-network
 # Decision B (pre-review 1, medium): the socket directory is made fresh on /run, so a default ACL on /run would be inherited
 # by it and hand the new socket to whoever it names. Such a /run is refused while getfacl is present (no getfacl, no ACLs
 # to read: the tools that set them ship together).
@@ -113,7 +141,7 @@ timeout 30 "$STAGE/node" --version >/dev/null 2>&1 || fail node-version
 # Decision C: the images, in their catalogue repositories under this install's own tag `:i-<build>` (local tags, never pushed
 # or pulled; pre-review 3, "The live catalogue's names never move").
 d 1800 build -q -f "$REPO/packages/sandbox/proxy.Dockerfile" --build-arg "NODE_IMAGE=$NODE_ALPINE" -t "ghcr.io/devos/sandbox-egress:$BUILD" "$REPO" >/dev/null 2>&1 || fail build-proxy
-d 1800 build -q -f "$REPO/scripts/server/sandboxd/role.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t "ghcr.io/devos/sandbox-agent:$BUILD" "$REPO/scripts/phase0/agent-spike" >/dev/null 2>&1 || fail build-role
+d 1800 build -q -f "$REPO/scripts/server/sandboxd/role.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t "ghcr.io/devos/sandbox-agent:$BUILD" "$REPO/scripts/server/sandboxd" >/dev/null 2>&1 || fail build-role
 # The digest of this install's own tag, in the catalogue's form `name@sha256:<digest>`.
 digest() {
   local out
@@ -155,11 +183,18 @@ if [ -f "$ROOT/installed-build" ]; then PREV_BUILD="$(head -c 64 "$ROOT/installe
 # Pre-review 4 (low 4): only a record in this script's own form names tags to remove.
 [[ "$PREV_BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || PREV_BUILD=""
 ROLLBACK=1
-sc stop devos-sandboxd || true
-# Pre-review 2 (low): a stop that failed (a hung stop job cut by its timeout) leaves the old launcher serving, and its socket
-# would pass the check below; an unknown unit (a fresh host) reports inactive, which is fine.
+# Pre-review 2 (low) and Codex PR424-r1 (4): a stop that failed (a hung stop job cut by its timeout) may leave the old
+# launcher serving, and its socket would pass the check below. So a failed stop fails the install, and the state must then
+# read exactly `inactive` or `failed` (an unknown unit, a fresh host, reads `inactive`); no answer, or any other, fails it.
+# Pre-review of the PR424-r1 fix (high): a fresh host has no unit loaded, and `systemctl stop` of a unit that is not
+# loaded fails; so the stop is skipped only when systemd reads the unit as `not-found`. Any other answer, none included,
+# needs a stop that succeeds.
+load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null | tr -cd 'a-z-' || true)"
+[ "$load" = not-found ] || sc stop devos-sandboxd || fail stop
 state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null || true)"
-case "$state" in active|activating|deactivating|reloading) fail stop ;; esac
+case "$state" in inactive|failed) ;; *) fail stop ;; esac
+# A socket the stopped launcher left is never taken for the new one's (systemd removes the directory on stop).
+rm -f "$SOCKET" || fail stop
 rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old"
 mkdir -p "$(dirname "$UNIT")" || fail unit
 [ ! -e "$UNIT" ] || cp -p "$UNIT" "$UNIT.old" || fail unit
@@ -176,19 +211,35 @@ swap || fail swap
 sc daemon-reload || fail daemon-reload
 sc enable --now devos-sandboxd || fail start
 # The start is judged by its socket: the launcher publishes it only after every start-up cleanup and the catalogue passed.
-waited=0
+# PR424-r1 (5): while it waits, a launcher that is no longer active, or that systemd restarted (a start that failed and
+# exited: `NRestarts` counts from this explicit start), fails the install at once.
+restarts() { timeout --kill-after=10 30 "$SYSTEMCTL" show -p NRestarts --value devos-sandboxd 2>/dev/null | tr -cd '0-9'; }
+# Pre-review of the PR424-r1 fix (low 4): the ceiling is wall seconds (`SECONDS`), however long each state read takes.
+until_s=$((SECONDS + SOCKET_WAIT))
 until [ -S "$SOCKET" ]; do
-  [ "$waited" -lt "$SOCKET_WAIT" ] || fail no-socket
-  sleep 1; waited=$((waited + 1))
+  [ "$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null || true)" = active ] || fail start-exited
+  [ "$(restarts)" = 0 ] || fail start-exited
+  [ "$SECONDS" -lt "$until_s" ] || fail no-socket
+  sleep 1
 done
+# The socket is the new launcher's only while that launcher is still the one running.
+[ "$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null || true)" = active ] && [ "$(restarts)" = 0 ] || fail start-exited
+# Codex PR424-r1 (6): the build record is part of the install. It is written while a failure still rolls back (the previous
+# record kept as `.old` and put back by the rollback), so no install reports success without it, and a later upgrade
+# always knows the launcher it would restore.
+# Pre-review of the PR424-r1 fix (low 6): the previous record is copied whole (temp file, then rename) before the rollback
+# is told to put it back, so no signal in between can delete a good record or restore a partial copy over it.
+rm -f "$ROOT/installed-build.old" "$ROOT/installed-build.old.tmp"
+if [ -e "$ROOT/installed-build" ]; then
+  { cp -p "$ROOT/installed-build" "$ROOT/installed-build.old.tmp" && mv -f "$ROOT/installed-build.old.tmp" "$ROOT/installed-build.old"; } 2>/dev/null || fail record
+fi
+RECORD_SAVED=1
+{ printf '%s\n' "$BUILD" > "$ROOT/installed-build.tmp" && mv -f "$ROOT/installed-build.tmp" "$ROOT/installed-build"; } 2>/dev/null || fail record
 # Pre-review 4 (low 1): the new tags are kept before the rollback is disarmed, so no signal between the two removes the
 # tags the serving launcher pins.
 INSTALLED=1
 ROLLBACK=0
-# Pre-review 4 (low 2): a record that cannot be written is reported (the launcher is serving; the next install would not
-# know it), never skipped silently.
-printf '%s\n' "$BUILD" > "$ROOT/installed-build.tmp" && mv -f "$ROOT/installed-build.tmp" "$ROOT/installed-build" || echo "sandboxd-install-warning record" >&2
-rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old"
+rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old" "$ROOT/installed-build.old"
 if [ -n "$PREV_BUILD" ] && [ "$PREV_BUILD" != "$BUILD" ]; then
   d 60 rmi "ghcr.io/devos/sandbox-agent:$PREV_BUILD" "ghcr.io/devos/sandbox-egress:$PREV_BUILD" >/dev/null 2>&1 || true
 fi

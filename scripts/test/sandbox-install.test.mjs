@@ -23,9 +23,17 @@ function setup(env = {}, pre = () => {}) {
   const log = path.join(dir, "calls.log");
   writeFileSync(path.join(bin, "docker"), `#!/bin/sh
 echo "docker $*" >> "${log}"
+echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG" >> "${log}.env"
 [ "$1" = "$FAIL" ] && exit 1
 if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) exit 1 ;; esac; fi
 [ "$1" = network ] && [ -n "$FAIL_NET" ] && exit 1
+if [ "$1" = network ] && [ "$5" = devos-sb-egress ]; then
+  case "$4" in
+    "{{.Name}}") { [ "$FAKE_EGRESS" != missing ] || [ -e "${dir}/egress" ]; } && echo devos-sb-egress && exit 0; exit 1 ;;
+    *) [ "$EGRESS_SHAPE" = none ] && exit 0; printf '%s\n' "\${EGRESS_SHAPE:-bridge false false}"; exit 0 ;;
+  esac
+fi
+[ "$1" = network ] && [ "$2" = create ] && touch "${dir}/egress"
 case "$1" in
   cp)
     case "$2" in
@@ -56,9 +64,23 @@ exit 0
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
 echo "systemctl $*" >> "${log}"
 [ "$1" = "$SYSTEMCTL_FAIL" ] && exit 1
-[ "$1" = is-active ] && { printf '%s\n' "\${IS_ACTIVE:-inactive}"; [ "\${IS_ACTIVE:-inactive}" = active ] && exit 0; exit 3; }
-if [ "$1" = enable ] && [ -z "$NO_SOCKET" ]; then
-  mkdir -p "${path.dirname(sock)}" && python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${sock}"
+if [ "$1" = is-active ]; then
+  if [ -e "${dir}/active" ]; then st=active; else [ "$IS_ACTIVE" = none ] && exit 1; st="\${IS_ACTIVE:-inactive}"; fi
+  printf '%s\n' "$st"; [ "$st" = active ] && exit 0; exit 3
+fi
+if [ "$1" = show ]; then
+  case "$3" in
+    LoadState) [ -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && echo loaded || echo not-found ;;
+    *) printf '%s\n' "\${NRESTARTS:-0}" ;;
+  esac
+  exit 0
+fi
+# systemctl stop of a unit that is not loaded fails (exit 5), as on a fresh host.
+[ "$1" = stop ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && exit 5
+[ "$1" = stop ] && rm -f "${dir}/active"
+if [ "$1" = enable ] && [ -z "$START_EXITS" ]; then
+  touch "${dir}/active"
+  [ -n "$NO_SOCKET" ] || { mkdir -p "${path.dirname(sock)}" && python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${sock}"; }
 fi
 exit 0
 `);
@@ -71,7 +93,8 @@ exit 0
     env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), SYSTEMCTL: path.join(bin, "systemctl"), GETFACL: path.join(bin, "getfacl"), SANDBOXD_SOCKET_WAIT: "2", ...env },
   });
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
-  return { r, calls, root: path.join(prefix, "root/.devos/sandbox"), unit: path.join(prefix, "etc/systemd/system/devos-sandboxd.service") };
+  const envs = existsSync(`${log}.env`) ? readFileSync(`${log}.env`, "utf8").trim().split("\n") : [];
+  return { r, calls, envs, root: path.join(prefix, "root/.devos/sandbox"), unit: path.join(prefix, "etc/systemd/system/devos-sandboxd.service") };
 }
 
 test("c2-b-ii-a: a good install builds from the pinned bases, pins the local digests and starts the unit last", { timeout: 60_000 }, () => {
@@ -89,8 +112,11 @@ test("c2-b-ii-a: a good install builds from the pinned bases, pins the local dig
   const at = (re) => calls.findIndex((c) => re.test(c));
   assert.ok(at(/^docker rm -f devos-check-/) < at(/^docker build/));
   assert.ok(at(/^docker network rm -f devos-check-/) < at(/^docker build/));
-  assert.ok(at(/^systemctl stop devos-sandboxd/) > at(/^docker image inspect/));
-  assert.equal(calls.filter((c) => c.startsWith("systemctl")).at(-1), "systemctl enable --now devos-sandboxd");
+  // No systemctl call (the unit's load-state read, then its stop when loaded: a fresh host has none, pre-review of the
+  // PR424-r1 fix, high) comes before the images are checked.
+  assert.ok(at(/^systemctl /) > at(/^docker image inspect/));
+  // The start is the last call that changes the service; only state reads (`is-active`, `show`) follow it (PR424-r1 (4)/(5)).
+  assert.equal(calls.filter((c) => c.startsWith("systemctl") && !/^systemctl (is-active|show) /.test(c)).at(-1), "systemctl enable --now devos-sandboxd");
   assert.ok(at(/^systemctl enable/) > at(/^systemctl daemon-reload/));
   assert.ok(!calls.some((c) => /^docker (push|pull)/.test(c)));
   const cat = JSON.parse(readFileSync(path.join(root, "catalogue.json"), "utf8"));
@@ -157,6 +183,132 @@ test("c2-b-ii-a (pre-review 1, high): the interim role image declares no ENV or 
   const lines = df.split("\n").filter((l) => l.trim() && !l.startsWith("#"));
   assert.ok(!lines.some((l) => /^\s*(ENV|VOLUME)\b/i.test(l)));
   assert.ok(lines.some((l) => /node:22-bookworm-slim@sha256:\*/.test(l)));
+});
+
+test("c2-b-ii-a (Codex PR424-r1 (1), high): the interim role image fails closed: its entry point exits 78 with one fixed line", () => {
+  const df = readFileSync(path.join(REPO, "scripts/server/sandboxd/role.Dockerfile"), "utf8");
+  const lines = df.split("\n").filter((l) => l.trim() && !l.startsWith("#"));
+  // Nothing of M0.5's runner (which reads a key from /run/secrets) is in the image.
+  assert.ok(!lines.some((l) => /^\s*(COPY|ADD)\b/i.test(l)));
+  const ep = lines.filter((l) => /^ENTRYPOINT /.test(l));
+  assert.equal(ep.length, 1);
+  const argv = JSON.parse(ep[0].slice("ENTRYPOINT ".length));
+  assert.equal(argv[0], "node");
+  // The entry point itself is run (with this node, as the image's node would run it), with the sandbox env a run gets.
+  const r = spawnSync(process.execPath, argv.slice(1), { encoding: "utf8", env: { HOME: "/tmp", ANTHROPIC_BASE_URL: "http://egress:8080/anthropic/t" } });
+  assert.equal(r.status, 78);
+  assert.equal(r.stderr, "sandbox-role-not-installed\n");
+  assert.equal(r.stdout, "");
+});
+
+test("c2-b-ii-a (Codex PR424-r1 (2), high): the shared egress bridge is created when missing and refused when it has no route out", { timeout: 120_000 }, () => {
+  const fresh = setup({ FAKE_EGRESS: "missing" });
+  assert.equal(fresh.r.status, 0, fresh.r.stderr);
+  const at = (re) => fresh.calls.findIndex((c) => re.test(c));
+  assert.ok(fresh.calls.includes("docker network create --driver bridge --label io.devos.sandbox.egress=1 --opt com.docker.network.bridge.enable_icc=false devos-sb-egress"));
+  assert.ok(at(/^docker network inspect --format \{\{\.Driver\}\} \{\{\.Internal\}\} \{\{index \.Options "com\.docker\.network\.bridge\.enable_icc"\}\} devos-sb-egress$/) > at(/^docker network create /));
+  assert.ok(at(/^docker network create /) < at(/^systemctl/));
+  // An existing bridge is used as it is (no second create).
+  const existing = setup();
+  assert.equal(existing.r.status, 0, existing.r.stderr);
+  assert.ok(!existing.calls.some((c) => c.startsWith("docker network create")));
+  // An internal network, or another driver, under that name: refused before anything is built or stopped.
+  for (const shape of ["bridge true false", "overlay false false", "bridge false true", "bridge false <no value>", "none"]) {
+    const bad = setup({ EGRESS_SHAPE: shape });
+    assert.equal(bad.r.status, 1, shape);
+    assert.equal(bad.r.stderr, "sandboxd-install-failed egress-network\n", shape);
+    assert.ok(!bad.calls.some((c) => c.startsWith("docker build") || c.startsWith("systemctl")), shape);
+  }
+});
+
+test("c2-b-ii-a (Codex PR424-r1 (3)): every Docker call names the launcher's daemon with an empty client configuration", { timeout: 60_000 }, () => {
+  const { r, envs } = setup({ DOCKER_HOST: "tcp://remote.example:2375", DOCKER_CONTEXT: "remote" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(envs.length > 5);
+  for (const e of envs) assert.match(e, /^host=unix:\/\/\/var\/run\/docker\.sock context= config=\/.*\/root\/\.devos\/sandbox\/\.stage-[^/]+\/docker-config$/);
+});
+
+test("c2-b-ii-a (Codex PR424-r1 (4)): a failed stop, or a state that is not plainly stopped, fails the install and restores the previous one", { timeout: 120_000 }, () => {
+  const seed = (prefix) => {
+    const root = path.join(prefix, "root/.devos/sandbox");
+    mkdirSync(path.join(root, "app"), { recursive: true });
+    writeFileSync(path.join(root, "node"), "old-node");
+    writeFileSync(path.join(root, "catalogue.json"), "old-catalogue");
+    writeFileSync(path.join(root, "installed-build"), "i-20261201000000-0000abcd\n");
+    // A loaded unit: its stop must succeed.
+    mkdirSync(path.join(prefix, "etc/systemd/system"), { recursive: true });
+    writeFileSync(path.join(prefix, "etc/systemd/system/devos-sandboxd.service"), "old-unit");
+  };
+  for (const env of [{ SYSTEMCTL_FAIL: "stop" }, { IS_ACTIVE: "none" }, { IS_ACTIVE: "unknown-state" }, { IS_ACTIVE: "deactivating" }]) {
+    const { r, calls, root } = setup(env, seed);
+    assert.equal(r.status, 1, JSON.stringify(env));
+    assert.equal(r.stderr, "sandboxd-install-failed stop\n", JSON.stringify(env));
+    assert.equal(readFileSync(path.join(root, "node"), "utf8"), "old-node");
+    assert.equal(readFileSync(path.join(root, "catalogue.json"), "utf8"), "old-catalogue");
+    assert.ok(!calls.includes("systemctl enable --now devos-sandboxd"), JSON.stringify(env));
+  }
+  // `failed` and `inactive` are stopped: the install goes ahead, after a stop of the loaded unit.
+  for (const st of ["failed", "inactive"]) {
+    const ok = setup({ IS_ACTIVE: st }, seed);
+    assert.equal(ok.r.status, 0, ok.r.stderr);
+    assert.ok(ok.calls.includes("systemctl stop devos-sandboxd"), st);
+  }
+  // Pre-review of this fix (high): a fresh host has no unit loaded; its stop would fail, so it is skipped (only then).
+  const fresh = setup();
+  assert.equal(fresh.r.status, 0, fresh.r.stderr);
+  assert.ok(fresh.calls.includes("systemctl show -p LoadState --value devos-sandboxd"));
+  assert.ok(!fresh.calls.includes("systemctl stop devos-sandboxd"));
+  // A socket the stopped launcher left is never taken for the new launcher's.
+  const stale = setup({ NO_SOCKET: "1" }, (prefix) => {
+    seed(prefix);
+    const sock = path.join(prefix, "run/devos-sandbox/sandbox.sock");
+    mkdirSync(path.dirname(sock), { recursive: true });
+    spawnSync("python3", ["-c", "import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])", sock]);
+    assert.ok(statSync(sock).isSocket());
+  });
+  assert.equal(stale.r.status, 1);
+  assert.equal(stale.r.stderr, "sandboxd-install-failed no-socket\n");
+});
+
+test("c2-b-ii-a (Codex PR424-r1 (5)): a launcher that exits or restarts fails at once; a healthy start is not cut by a short timer", { timeout: 120_000 }, () => {
+  const t0 = Date.now();
+  const exited = setup({ START_EXITS: "1", SANDBOXD_SOCKET_WAIT: "60" });
+  assert.equal(exited.r.status, 1);
+  assert.equal(exited.r.stderr, "sandboxd-install-failed start-exited\n");
+  assert.ok(Date.now() - t0 < 30_000);
+  const restarted = setup({ NRESTARTS: "1" });
+  assert.equal(restarted.r.status, 1);
+  assert.equal(restarted.r.stderr, "sandboxd-install-failed start-exited\n");
+  assert.ok(restarted.calls.includes("systemctl show -p NRestarts --value devos-sandboxd"));
+  // The ceiling covers a restart sweep: 30 minutes, the c4 check's limit.
+  assert.match(readFileSync(SCRIPT, "utf8"), /^SOCKET_WAIT="\$\{SANDBOXD_SOCKET_WAIT:-1800\}"$/m);
+});
+
+test("c2-b-ii-a (Codex PR424-r1 (6)): a build record that cannot be written fails the install, and the rollback keeps the previous record", { timeout: 120_000 }, () => {
+  const blockRecord = (prefix) => mkdirSync(path.join(prefix, "root/.devos/sandbox/installed-build.tmp"), { recursive: true });
+  // A first install: no success without the record; left stopped and disabled.
+  const first = setup({}, blockRecord);
+  assert.equal(first.r.status, 1);
+  assert.equal(first.r.stderr, "sandboxd-install-failed record\n");
+  assert.ok(!existsSync(path.join(first.root, "installed-build")));
+  assert.equal(first.calls.filter((c) => c.startsWith("systemctl")).at(-1), "systemctl disable devos-sandboxd");
+  // An upgrade: the previous files and record come back and the previous launcher is restarted.
+  const OLD = "i-20261201000000-0000abcd";
+  const up = setup({}, (prefix) => {
+    const root = path.join(prefix, "root/.devos/sandbox");
+    mkdirSync(path.join(root, "app"), { recursive: true });
+    writeFileSync(path.join(root, "node"), "old-node");
+    writeFileSync(path.join(root, "catalogue.json"), "old-catalogue");
+    writeFileSync(path.join(root, "installed-build"), `${OLD}\n`);
+    blockRecord(prefix);
+  });
+  assert.equal(up.r.status, 1);
+  assert.equal(up.r.stderr, "sandboxd-install-failed record\n");
+  assert.equal(readFileSync(path.join(up.root, "installed-build"), "utf8").trim(), OLD);
+  assert.equal(readFileSync(path.join(up.root, "node"), "utf8"), "old-node");
+  assert.ok(!existsSync(path.join(up.root, "installed-build.old")));
+  assert.equal(up.calls.filter((c) => c.startsWith("systemctl")).at(-1), "systemctl start devos-sandboxd");
+  assert.ok(!up.calls.some((c) => c.startsWith("docker rmi") && c.includes(OLD)));
 });
 
 test("c2-b-ii-a (pre-review 1, medium): a /run with a default ACL is refused before anything is built", { timeout: 60_000 }, () => {
