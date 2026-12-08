@@ -49,7 +49,8 @@ function fakeGitHub(over = {}) {
       const page = Number(q.get("page"));
       // Codex PR414-r1: as GitHub's default `filter=latest`, `latestHides` keeps only the newest run (highest id) of each
       // name; `filter=all` returns every run. Without `latestHides` every request sees every run.
-      let list = state.checkRuns;
+      // Codex PR417-r1: `checkRunsAll`, when set, is what the `filter=all` listing returns (the two reads disagree).
+      let list = state.checkRunsAll && q.get("filter") === "all" ? state.checkRunsAll : state.checkRuns;
       if (state.latestHides && q.get("filter") === "latest") list = list.filter((c) => !list.some((o) => o.name === c.name && o.id > c.id));
       // Codex PR416-r2: as GitHub documents it, `filter=latest` by completed_at: a run that finished later hides the other.
       if (state.latestByCompleted && q.get("filter") === "latest") list = list.filter((c) => !list.some((o) => o.name === c.name && (o.completed_at ?? "") > (c.completed_at ?? "")));
@@ -363,6 +364,48 @@ test("AT12 GI-3b: GitHub's own verdict under the main ruleset decides eligibilit
     assert.deepEqual(r.reasons, ['GitHub reports the PR as "blocked" under the main ruleset (mergeable_state), not mergeable']);
     assert.equal(calls.length, 1, calls.join(", "));
   }
+  // Codex PR417-r1: every step-0 reason is final. A closed, draft, wrong-base or fork-headed PR that GitHub reports "clean"
+  // is refused from the first read alone: one request through the CLI (Linear key set), one read through release().
+  const cleanRefusals = [
+    [{ ...base, base: { ref: "dev" } }, "base is dev, not main"],
+    [{ ...base, draft: true }, "PR is a draft"],
+    [{ ...base, state: "closed" }, "PR is closed, not open"],
+    [{ ...base, head: { ...base.head, repo: { full_name: "someone/fork" } } }, "head is in someone/fork, not kkarnati1980/devos"],
+  ];
+  for (const [pr, reason] of cleanRefusals) {
+    const g = fakeGitHub({ pr: { ...pr, mergeable_state: "clean", body: "Fixes DEVOS-7" } });
+    const requests = [];
+    const broken = async (url, init) => {
+      requests.push(String(url));
+      if (requests.length === 1) return g.fetchImpl(url, init);
+      return { status: 502, text: async () => "{}", json: async () => ({}) };
+    };
+    const out = [];
+    assert.equal(await main(["7"], { env: { GH_TOKEN: TOKEN, [KK_KEY_ENV]: "lin_test_key" }, fetchImpl: broken, log: (l) => out.push(l), sleep: async () => {} }), 1, reason);
+    assert.ok(out.some((l) => l.includes(reason)), out.join("\n"));
+    assert.equal(requests.length, 1, `${reason}: ${requests.join(", ")}`);
+    const calls = [];
+    const gh = { get: async (path) => { calls.push(path); if (calls.length === 1) return g.state.pr; throw new Error("later read fails"); }, put: async () => { throw new Error("no merge"); } };
+    const r = await release(gh, { repo: REPO, pr: 7 });
+    assert.equal(r.code, 1, reason);
+    assert.ok(r.reasons.includes(reason), r.reasons.join("; "));
+    assert.equal(calls.length, 1, calls.join(", "));
+  }
+  // Codex PR417-r1: the CLI judges step 0 again on a PR read taken after its Linear lookup, so a PR retargeted during the
+  // lookup (same head SHA) is refused and no merge is sent.
+  {
+    const g = fakeGitHub();
+    let prReads = 0;
+    const retarget = async (url, init) => {
+      if (/\/pulls\/7$/.test(String(url)) && init.method === "GET" && prReads++ === 1) g.state.pr = { ...g.state.pr, base: { ref: "release" } };
+      return g.fetchImpl(url, init);
+    };
+    const out = [];
+    assert.equal(await main(["7"], { env: { GH_TOKEN: TOKEN }, fetchImpl: retarget, log: (l) => out.push(l), sleep: async () => {} }), 1);
+    assert.ok(out.some((l) => l.includes("base is release, not main")), out.join("\n"));
+    assert.equal(prReads, 2, "the PR is read again after the Linear lookup");
+    assert.equal(merges(g).length, 0);
+  }
   // Codex PR414-r3: a green ci-gate that the ruleset does not count (a workflow_dispatch job, or one in a superseded suite)
   // is listed for the head and looks green to every listing Release reads; GitHub says "blocked", so Release refuses, and
   // the dry run does not report it ready.
@@ -375,6 +418,33 @@ test("AT12 GI-3b: GitHub's own verdict under the main ruleset decides eligibilit
     assert.deepEqual(r.reasons, ['GitHub reports the PR as "blocked" under the main ruleset (mergeable_state), not mergeable']);
     assert.equal(merges(f).length, 0);
   }
+});
+
+test("AT11 GI-3b: a newer failed pinned run seen in either listing is never hidden by the other (Codex PR417-r1)", async () => {
+  const green = [{ name: "build", status: "completed", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "success" }];
+  const older = { id: 901, name: "ci-gate", app: { id: 15368 }, check_suite: { id: 503 }, status: "completed", conclusion: "success" };
+  const newer = { id: 902, name: "ci-gate", app: { id: 15368 }, check_suite: { id: 504 }, status: "completed", conclusion: "failure" };
+  for (const dryRun of [true, false]) {
+    // The general listing shows the newer failed run; the filter=all listing returns only the older success.
+    const f = fakeGitHub({ checkRuns: [...green, newer], checkRunsAll: [...green, older] });
+    const r = await run(f, { dryRun });
+    assert.equal(r.code, 1, `dryRun=${dryRun}`);
+    assert.ok(r.reasons.includes('required check "ci-gate" is failure, not success'), r.reasons.join("; "));
+    assert.equal(merges(f).length, 0);
+    // The other way round, too.
+    const g = fakeGitHub({ checkRuns: [...green, older], checkRunsAll: [...green, older, newer] });
+    const rg = await run(g, { dryRun });
+    assert.equal(rg.code, 1);
+    assert.equal(merges(g).length, 0);
+    // The same run reported differently by the two reads must succeed in both.
+    const h = fakeGitHub({ checkRuns: [...green, { ...older, conclusion: "cancelled" }], checkRunsAll: [...green, older] });
+    const rh = await run(h, { dryRun });
+    assert.equal(rh.code, 1);
+    assert.equal(merges(h).length, 0);
+  }
+  // Both reads agreeing on a green newest run still merges.
+  const ok = fakeGitHub({ checkRuns: [...green, older], checkRunsAll: [...green, older] });
+  assert.equal((await run(ok)).code, 0);
 });
 
 test("AT6 a required check run (e.g. the CI aggregator or floor guard once listed) must report success", async () => {

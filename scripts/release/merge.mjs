@@ -341,15 +341,16 @@ export function prStepZero(p, { repo, pr, config = DEFAULT_CONFIG }) {
     reasons.push(p.mergeable_state === "unknown" || p.mergeable_state == null
       ? "GitHub has not computed whether the PR is mergeable yet (mergeable_state unknown); run again shortly"
       : `GitHub reports the PR as "${p.mergeable_state}" under the main ruleset (mergeable_state), not mergeable`);
-    return { sha, reasons, final: true };
   }
-  return { sha, reasons, final: false };
+  // Every step-0 reason is definitive, so any of them ends the evaluation here (Codex PR417-r1): a closed, draft,
+  // wrong-base or fork-headed PR that GitHub reports "clean" is refused before any further read too.
+  return { sha, reasons, final: reasons.length > 0 };
 }
 
 // Reads every stored result for the PR's current head and returns { ok, sha, reasons[] }. Never merges.
 export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardReport = localGuardReport, kkAnswers = [], prData }) {
   const reasons = [];
-  // The CLI passes the PR it already read, so a step-0 refusal needs no second read that could fail (Codex PR416-r2).
+  // A caller may pass a PR it has just read; the CLI does not, so step 0 is judged on a read taken after its Linear lookup.
   const p = prData ?? await gh.get(`/repos/${repo}/pulls/${pr}`);
   const step0 = prStepZero(p, { repo, pr, config });
   const { sha } = step0;
@@ -391,7 +392,10 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
     const pin = pins.get(name);
     let found = runs.filter((x) => x.name === name);
     if (pin !== undefined) {
-      const own = (await allCheckRuns(gh, repo, sha, `check_name=${encodeURIComponent(name)}&filter=all`)).filter((x) => x.name === name && x.app?.id === pin);
+      // Both listings are judged together (Codex PR417-r1): the pinned app's runs from the general listing and from the
+      // `filter=all` listing, both kept. A newer failed run seen in either read is never hidden by the other, and a run
+      // the two reads report differently must succeed in both (fail closed).
+      const own = [...(await allCheckRuns(gh, repo, sha, `check_name=${encodeURIComponent(name)}&filter=all`)), ...runs].filter((x) => x.name === name && x.app?.id === pin);
       const idOf = (x) => (Number.isInteger(x.id) ? x.id : -1);
       const top = Math.max(-1, ...own.map(idOf));
       found = own.filter((x) => idOf(x) === top || !Number.isInteger(x.id));
@@ -528,7 +532,10 @@ export async function main(argv, { env = process.env, fetchImpl = fetch, log = c
     }
     const kk = await kkAnswersForPr({ branch: p?.head?.ref, body: p?.body, key: env[KK_KEY_ENV], fetchImpl, sleep });
     log(`KK answers: ${kk.records.length} from ${kk.issues.join(", ") || "no issue"}${kk.error ? ` (none read: ${kk.error})` : ""}`);
-    return (await release(gh, { ...args, log, kkAnswers: kk.records, prData: p })).code;
+    // release() reads the PR again after the Linear lookup and judges step 0 on that fresh read, so a PR retargeted or
+    // changed during the lookup is judged as it is now (Codex PR417-r1). Only a read whose step 0 already passed precedes it,
+    // so no determined refusal can be lost to that second read.
+    return (await release(gh, { ...args, log, kkAnswers: kk.records })).code;
   } catch (err) {
     log(`CANNOT RUN: ${err instanceof CannotRun ? err.message : `unexpected error: ${String(err?.message ?? err).slice(0, 200)}`}`);
     return 2;
