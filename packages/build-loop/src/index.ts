@@ -113,11 +113,19 @@ const MAX_DONE = 5000;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 // Names that would hit an inherited accessor or method when used as a plain-object key.
-const RESERVED_IDS: ReadonlySet<string> = new Set([...Object.getOwnPropertyNames(Object.prototype), "__proto__", "prototype"]);
+// Kept lower-cased: rule 4c checks every name rule on the case-folded id.
+const RESERVED_IDS: ReadonlySet<string> = new Set([...Object.getOwnPropertyNames(Object.prototype), "__proto__", "prototype"].map((n) => n.toLowerCase()));
 
-/** Rule 4a: an id is used as an object key, a path segment and a git branch component, so it must be valid as all three. */
+/**
+ * Rule 4a: an id is used as an object key, a path segment and a git branch component, so it must be valid as all three.
+ * Rule 4c (design note, Codex PR436-r3): a worktree path and a loose git ref live on a file system that may ignore
+ * case, so every name rule (the ".lock" and "." suffixes, "..", reserved names) is checked on the lower-cased id, never
+ * on the spelling given. Ids are ASCII (ID_RE), so toLowerCase() is the whole fold.
+ */
 function validId(id: unknown): id is string {
-  return typeof id === "string" && ID_RE.test(id) && !id.includes("..") && !id.endsWith(".") && !id.endsWith(".lock") && !RESERVED_IDS.has(id);
+  if (typeof id !== "string" || !ID_RE.test(id)) return false;
+  const f = id.toLowerCase();
+  return !f.includes("..") && !f.endsWith(".") && !f.endsWith(".lock") && !RESERVED_IDS.has(f);
 }
 
 function checkId(id: unknown, what: string): string {
