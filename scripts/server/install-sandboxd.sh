@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# M3.1 c2-b-ii-a (docs/modules/M3.1.md, decisions A–D): the staging half of the sandbox launcher's installer on the DevOS
+# host, from the checked-out, D1-passed SHA (c2-b-ii-a-1b-i-s; the stop, the unit, the swap, the start and the halt are
+# c2-b-ii-a-1b-i-t's, split after the review-round limit on #430). Run as root, or by hand the same way:
+#   1. one install at a time (flock), the devos-sandbox group, the Docker `rm -f` checks (decision D);
+#   2. builds the launcher image from a base pinned by digest and extracts /node and /app into a staging directory (A);
+#   3. builds the proxy image and the interim role image (role.Dockerfile, pinned base) and tags them in their catalogue
+#      repositories under this install's own tag `:i-<build>` (C);
+#   4. pins each name to the digest Docker reports for the local image in that name's own repository (design note "A digest
+#      is chosen by its repository, never by its position", Codex PR430-r3), checks each image's config with the
+#      launcher's checkImageConfig and the catalogue with the built package's own readCatalogue (C).
+# Until c2-b-ii-a-1b-i-t merges, the script stops there: it touches no systemd unit and no installed file, prints
+# `sandboxd-install-staged agent=<digest> egress=<digest>` and exits 0, and its EXIT trap removes the staging directory,
+# the extraction container and this install's own tags (nothing ever ran from them).
+# Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
+# Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker.
+# SANDBOXD_PREFIX, DOCKER and GETFACL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
+# them.
+
+set -euo pipefail
+umask 077
+
+# Base images, resolved in CI on 8 Dec 2026 (M3.1 build record, c2-b-ii-a): multi-arch index digests.
+readonly NODE_SLIM='node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb'
+readonly NODE_ALPINE='node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694'
+
+P="${SANDBOXD_PREFIX:-}"
+DOCKER="${DOCKER:-docker}"
+GETFACL="${GETFACL:-getfacl}"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT="$P/root/.devos/sandbox"
+# Pre-review 1 (low): the lock lives in root's own directory, never in the world-writable /run/lock.
+LOCK="$P/root/.devos/sandboxd-install.lock"
+# Codex PR424-r1 (3), design note "The installer and the launcher name one daemon": every Docker call here uses the
+# endpoint the launcher's driver pins (host.ts `DOCKER_HOST`), with an empty client configuration (no saved context, no
+# injected proxies), so the images are built, inspected and tagged on the daemon the launcher runs them from. The test's
+# fake docker ignores them.
+# Codex PR424-r2 (3), same note: the client takes nothing from the caller's environment. Every inherited `DOCKER_*`,
+# `BUILDX_*` and `BUILDKIT_*` variable is dropped (a `BUILDX_BUILDER` or `BUILDX_CONFIG` would send `docker build` to
+# another builder), so buildx reads its builder from the empty client configuration below: the daemon's own default.
+for v in $(compgen -e); do case "$v" in DOCKER_*|BUILDX_*|BUILDKIT_*) unset "$v" ;; esac; done
+export DOCKER_HOST="unix:///var/run/docker.sock"
+
+# Pre-review of c2-b-ii-a-1b (medium 2): a write to a closed or dead stderr never changes the outcome: SIGPIPE is ignored
+# for the whole script, and every fixed line is best effort.
+trap '' PIPE
+# Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
+# has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own
+# stderr is duplicated once, here, as fd 8, and `say` writes only to it (best effort: a closed stderr leaves no fd 8).
+# (Bash, not in POSIX mode, keeps running when this redirection fails: a closed stderr leaves fd 8 unset.)
+exec 8>&2 || true
+say() { printf '%s\n' "$1" >&8 2>/dev/null || true; }
+# Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
+fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; exit 1; }
+# Runs a Docker call with a time limit; its output is never printed (it could quote image config).
+d() { local t="$1"; shift; timeout --kill-after=10 "$t" "$DOCKER" "$@"; }
+EXTRACT=""
+
+[ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
+# Pre-review of the PR424-r2 fix (low 2): every step has a failure handler, so every failure prints its fixed line.
+mkdir -p "$(dirname "$LOCK")" "$ROOT" 2>/dev/null || fail setup
+{ exec 9>"$LOCK"; } 2>/dev/null || fail setup
+flock -n 9 || fail locked
+# Codex PR426-r1 (2): decision B needs getfacl; a host without it is refused before anything is created or probed.
+command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
+
+# Staging lives beside the target (so c2-b-ii-a-1b-i-t's swap is a rename on one filesystem); made after the lock (a second
+# install never removes the first one's staging).
+cleanup() {
+  # Pre-review of the PR428-r2 fix (low 1): nothing in the EXIT trap decides the exit status.
+  set +e
+  trap '' INT TERM HUP
+  [ -z "$STAGE" ] || rm -rf "$STAGE" 2>/dev/null
+  # Codex PR426-r3 (3): only a container this install created, by its own name, is removed.
+  if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
+  # Nothing ever runs from this install's tags in c2-b-ii-a-1b-i-s, so they are always released.
+  if [ -n "$BUILD" ]; then d 60 rmi "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
+}
+# Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
+STAGE=""
+BUILD=""
+trap cleanup EXIT
+STAGE="$(mktemp -d "$ROOT/.stage-XXXXXX" 2>/dev/null)" || fail setup
+# PR424-r1 (3): an empty client configuration, inside the staging directory (removed on exit).
+mkdir -m 0700 "$STAGE/docker-config" 2>/dev/null || fail setup
+export DOCKER_CONFIG="$STAGE/docker-config"
+# Pre-review 3 (medium), design note "The live catalogue's names never move": each install tags its images under a tag of
+# its own (`:i-<build>`), so the names the running launcher's catalogue pins (`name@sha256:<old>`) stay resolvable through
+# a failed install; this install removes its own tags on exit.
+BUILD="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
+[[ "$BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || fail setup
+# Pre-review 2 (low): a signal is a failure too.
+trap 'fail interrupted' INT TERM HUP
+
+# Decision D: the group, then the CLI's answer for a missing object.
+if [ -z "$P" ]; then getent group devos-sandbox >/dev/null || groupadd --system devos-sandbox >/dev/null 2>&1 || fail group; fi
+probe="devos-check-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+d 60 rm -f "$probe" >/dev/null 2>&1 || fail rm-missing
+d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
+# M3.1 decision 2's shared egress bridge is c2-b-ii-a-2's (Codex PR424-r3 split); the interim role image serves no run.
+# Decision B (pre-review 1, medium): the socket directory is made fresh on /run, so a default ACL on /run would be inherited
+# by it and hand the new socket to whoever it names. Codex PR426-r1 (2), "Nothing is acted on until it is proved": the
+# absence of a default ACL must be read, so a host without getfacl is refused (`getfacl-missing`, install the `acl` package).
+acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
+[ -z "$(printf '%s' "$acl" | tr -d '[:space:]')" ] || fail run-default-acl
+
+# Decision A: the launcher's build, extracted.
+d 1800 build -q -f "$REPO/packages/sandbox/sandboxd.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t devos-sandboxd-build:local "$REPO" >/dev/null 2>&1 || fail build-launcher
+# Codex PR426-r3 (3) and PR428-r1 (2): the extraction container's name is this install's own (`<build>` is unique), so it is
+# recorded before `create`: a create that made the container but whose reply was lost (a timeout) still has it removed by
+# the EXIT trap, and removing that name can only ever remove this install's container.
+EXTRACT="devos-sandboxd-extract-$BUILD"
+d 120 create --name "$EXTRACT" devos-sandboxd-build:local /node >/dev/null 2>&1 || fail extract
+d 300 cp "$EXTRACT:/node" "$STAGE/node" >/dev/null 2>&1 || fail extract
+d 300 cp "$EXTRACT:/app" "$STAGE/app" >/dev/null 2>&1 || fail extract
+d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || fail extract
+EXTRACT=""
+[ -f "$STAGE/node" ] && [ -f "$STAGE/app/dist/sandboxd-main.js" ] || fail extract
+chmod 0700 "$STAGE/node" 2>/dev/null || fail extract
+timeout --kill-after=10 30 "$STAGE/node" --version >/dev/null 2>&1 || fail node-version
+
+# Decision C: the images, in their catalogue repositories under this install's own tag `:i-<build>` (local tags, never pushed
+# or pulled; pre-review 3, "The live catalogue's names never move").
+d 1800 build -q -f "$REPO/packages/sandbox/proxy.Dockerfile" --build-arg "NODE_IMAGE=$NODE_ALPINE" -t "ghcr.io/devos/sandbox-egress:$BUILD" "$REPO" >/dev/null 2>&1 || fail build-proxy
+d 1800 build -q -f "$REPO/scripts/server/sandboxd/role.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t "ghcr.io/devos/sandbox-agent:$BUILD" "$REPO/scripts/server/sandboxd" >/dev/null 2>&1 || fail build-role
+# The digest of this install's own tag, in the catalogue's form `name@sha256:<digest>`.
+# Codex PR430-r3 (1), design note "A digest is chosen by its repository, never by its position": an image tagged in more
+# than one repository (an alias another repository holds) has one RepoDigests entry per repository, in no promised order,
+# so every entry is read (one per line) and the one entry in this name's own repository is the pin. None, more than one,
+# or one that is not `sha256:` and 64 hex digits is `no-local-digest`.
+digest() {
+  local out line pick="" n=0
+  out="$(d 60 image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$1:$BUILD" 2>/dev/null)" || fail no-local-digest
+  while IFS= read -r line; do
+    case "$line" in "$1"@*) n=$((n + 1)); pick="$line" ;; esac
+  done <<<"$out"
+  [ "$n" = 1 ] && [[ "$pick" == "$1@sha256:"* ]] && [[ "${pick#"$1@sha256:"}" =~ ^[0-9a-f]{64}$ ]] || fail no-local-digest
+  printf '%s' "$pick"
+}
+AGENT="$(digest ghcr.io/devos/sandbox-agent)"
+EGRESS="$(digest ghcr.io/devos/sandbox-egress)"
+# Pre-review 1 (high): each pinned image's own config is checked with the launcher's `checkImageConfig` (the rule every run's
+# preflight applies), so an image every run would refuse is never installed. The config is read by its digest name and
+# never printed.
+config() { d 60 image inspect --format '{{json .Config}}' "$1" 2>/dev/null || fail image-config; }
+AGENT_CFG="$(config "$AGENT")"
+EGRESS_CFG="$(config "$EGRESS")"
+AGENT_CFG="$AGENT_CFG" EGRESS_CFG="$EGRESS_CFG" timeout --kill-after=10 30 "$STAGE/node" --input-type=module -e '
+    const { checkImageConfig } = await import(process.argv[1]);
+    checkImageConfig(process.env.AGENT_CFG, "sandbox");
+    checkImageConfig(process.env.EGRESS_CFG, "proxy");
+  ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail image-config
+
+# The catalogue, checked by the package it will be read by and written to staging (c2-b-ii-a-1b-i-t installs it).
+AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.json" OUT="$STAGE/catalogue.json" \
+  timeout --kill-after=10 30 "$STAGE/node" --input-type=module -e '
+    import { readFileSync, writeFileSync } from "node:fs";
+    const { readCatalogue } = await import(process.argv[1]);
+    const c = JSON.parse(readFileSync(process.env.SRC, "utf8"));
+    for (const r of Object.keys(c.images)) { if (c.images[r] !== "ghcr.io/devos/sandbox-agent") process.exit(2); c.images[r] = process.env.AGENT; }
+    if (c.proxyImage !== "ghcr.io/devos/sandbox-egress") process.exit(2);
+    c.proxyImage = process.env.EGRESS;
+    readCatalogue(c);
+    writeFileSync(process.env.OUT, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
+  ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail catalogue
+
+# c2-b-ii-a-1b-i-s ends here (see the header): nothing is installed, and the EXIT trap removes what was staged.
+printf '%s\n' "sandboxd-install-staged agent=${AGENT#*@} egress=${EGRESS#*@}" 2>/dev/null || true
+exit 0
