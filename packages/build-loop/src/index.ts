@@ -135,7 +135,9 @@ function planInner(input: PlanInput): Plan {
   }
   const doneIn = input.done ?? [];
   if (!Array.isArray(doneIn)) throw new PlanError("bad_input", "input.done must be an array");
+  if (doneIn.length > MAX_MODULES * 10) throw new PlanError("bad_input", `input.done holds at most ${MAX_MODULES * 10} ids`);
   const done = new Set(byIndex(doneIn as readonly unknown[], (d) => checkId(d, "done id")));
+  const doneFolded = new Set([...done].map((d) => d.toLowerCase()));
 
   const ids: string[] = [];
   const deps = new Map<string, string[]>();
@@ -157,7 +159,8 @@ function planInner(input: PlanInput): Plan {
 
   const inPlan = new Set(ids);
   for (const id of ids) {
-    if (done.has(id)) throw new PlanError("bad_input", `module ${id} is both planned and done`, { module: id });
+    // Case-folded, like worktree paths (rule 4a): "A" planned and "a" done would share a worktree and branch.
+    if (doneFolded.has(id.toLowerCase())) throw new PlanError("bad_input", `module ${id} is both planned and done`, { module: id });
   }
   for (const id of ids) {
     for (const d of deps.get(id)!) {
@@ -342,7 +345,7 @@ export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOut
             type: "card",
             moduleId,
             title: `Module ${moduleId} is stuck and needs your decision`,
-            body: `The build of module ${moduleId} stopped after ${attempts} attempts because it needs a decision only you can make. The details are attached. The other modules keep building.`,
+            body: `The build of module ${moduleId} stopped after ${attempts} attempt${attempts === 1 ? "" : "s"} because it needs a decision only you can make. The details are attached. The other modules keep building.`,
             data: { reason, attempts },
           },
           { type: "email", moduleId, subject: `[DevOS] Module ${moduleId} needs your decision` },

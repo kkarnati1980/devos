@@ -2,7 +2,7 @@
 // scheduler and the deadlock handler. AT4–AT6 and AT9 (worktree rules, handoff) belong to M3.2-a2.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { planModules, createSchedule, nextAssignments, taskEnded, describe, BuildLoopError, PlanError, DEFAULT_LANES, MAX_LANES } from "../dist/index.js";
+import { planModules, createSchedule, nextAssignments, taskEnded, describe, worktreeFor, branchFor, BuildLoopError, PlanError, DEFAULT_LANES, MAX_LANES } from "../dist/index.js";
 
 const mod = (id, ...dependsOn) => ({ id, dependsOn });
 const code = (c) => (e) => e instanceof BuildLoopError && e.code === c;
@@ -27,6 +27,7 @@ test("AT2 a cycle, self-dependency, missing dependency or duplicate fails before
     [{ modules: [] }, "bad_input"],
     [{ modules: [mod("../etc")] }, "bad_input"],
     [{ modules: [mod("a")], done: ["a"] }, "bad_input"],
+    [{ modules: [mod("A"), mod("b", "a")], done: ["a"] }, "bad_input"],
     [{ modules: [mod("__proto__")] }, "bad_input"],
     [{ modules: [mod("constructor")] }, "bad_input"],
     [{ modules: [mod("a", "__proto__")] }, "bad_input"],
@@ -151,7 +152,20 @@ test("AT10 only package-made, frozen state is accepted; caller data is read once
     [() => taskEnded(n.schedule, boom, { kind: "done" }), "unknown_module"],
     [() => taskEnded(n.schedule, "a", { kind: "deadlocked", cause: "technical", attempts: 3, reason: sym }), "bad_input"],
     [() => taskEnded(n.schedule, "a", boom), "bad_input"],
+    [() => nextAssignments(sym), "bad_state"],
+    [() => nextAssignments(boom), "bad_state"],
+    [() => createSchedule(sym), "bad_input"],
+    [() => createSchedule(boom), "bad_input"],
+    [() => createSchedule({ modules: [mod("a")] }, boom), "bad_input"],
+    [() => createSchedule({ modules: [mod("a")] }, { get lanes() { throw new Error("native"); } }), "bad_input"],
+    [() => worktreeFor(sym), "bad_input"],
+    [() => branchFor(boom), "bad_input"],
+    [() => planModules({ modules: [mod("a")], done: Array(5001).fill("x") }), "bad_input"],
   ]) assert.throws(f, code(c));
+  assert.equal(worktreeFor("m1"), "worktrees/m1");
+  assert.equal(branchFor("m1"), "build/m1");
+  const one = taskEnded(nextAssignments(createSchedule({ modules: [mod("a")] })).schedule, "a", { kind: "deadlocked", cause: "non_technical", attempts: 1, reason: "r" });
+  assert.ok(one.actions[1].body.includes("after 1 attempt because"));
   assert.equal(describe(sym), "symbol");
   assert.equal(describe(boom), "object");
   assert.equal(describe(null), "null");
