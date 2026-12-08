@@ -17,7 +17,6 @@ const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
 const SPAWN_LIMIT_MS = 45_000;
 
-/** A fake docker: every call is logged; `FAIL` names a subcommand that exits 1, `FAIL_NET` fails `network …`, and `DIGESTS=none` reports an image ID only. */
 /** Every run's temporary directory (each holds a copy of node) is removed when the suite ends. */
 const made = [];
 after(() => {
@@ -27,6 +26,10 @@ after(() => {
     rmSync(d, { recursive: true, force: true });
   }
 });
+/** One installer run under a fake docker and a fake systemctl. Every call is logged. Each switch is described where the fake
+ * reads it: `FAIL` names a docker subcommand that exits 1, `FAIL_NET` fails `network …`, `FAIL_BUILD`, `FAIL_RMI` and the
+ * `KILL_AT_*` switches fail or interrupt one call, `DIGESTS` shapes the repository digests (`none`, `alias`, …), and
+ * `BAD_CONFIG`, `BAD_NODE`, `NO_MAIN` and `STUB_APP` shape the built image; the systemctl switches follow it. */
 function setup(env = {}, pre = () => {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "devos-install-"));
   made.push(dir);
@@ -225,7 +228,7 @@ exit 0
   if (r.error) throw new Error(`installer run did not finish within ${SPAWN_LIMIT_MS} ms (${r.error.code ?? r.error.message}): ${JSON.stringify(env)}`);
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
   const envs = existsSync(`${log}.env`) ? readFileSync(`${log}.env`, "utf8").trim().split("\n") : [];
-  return { r, calls, envs, root: path.join(prefix, "root/.devos/sandbox"), unit: path.join(prefix, "etc/systemd/system/devos-sandboxd.service") };
+  return { r, calls, envs, prefix, root: path.join(prefix, "root/.devos/sandbox"), unit: path.join(prefix, "etc/systemd/system/devos-sandboxd.service") };
 }
 
 test("c2-b-ii-a: a good install builds from the pinned bases, pins the local digests and starts the unit last", { timeout: 60_000 }, () => {
@@ -294,9 +297,9 @@ test("c2-b-ii-a: each failing step stops the install with its own fixed reason, 
   }
 });
 
-
+/** Every entry under the install root (staging directories included: none may be left). */
 function readdir(dir) {
-  return existsSync(dir) ? spawnSync("ls", ["-A", dir], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean).filter((n) => !n.startsWith(".stage-")) : [];
+  return existsSync(dir) ? spawnSync("ls", ["-A", dir], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean) : [];
 }
 
 test("c2-b-ii-a (pre-review 1, high): an image whose config every run would refuse is never installed", { timeout: 120_000 }, () => {
@@ -348,9 +351,6 @@ test("c2-b-ii-a (Codex PR424-r1 (3)): every Docker call names the launcher's dae
   for (const e of envs) assert.match(e, /^host=unix:\/\/\/var\/run\/docker\.sock context= config=\/.*\/root\/\.devos\/sandbox\/\.stage-[^/]+\/docker-config others=$/);
 });
 
-
-
-
 test("c2-b-ii-a (pre-review 1, medium): a /run with a default ACL is refused before anything is built", { timeout: 60_000 }, () => {
   const { r, calls, root, unit } = setup({ ACL_OUT: "user::rwx\ngroup:staff:rwx\nmask::rwx\nother::---\n" });
   assert.equal(r.status, 1);
@@ -366,9 +366,6 @@ test("c2-b-ii-a (pre-review 1, medium): a /run with a default ACL is refused bef
   assert.ok(!none.calls.some((c) => c.startsWith("docker build") || c.startsWith("systemctl")));
   assert.deepEqual(readdir(none.root), []);
 });
-
-
-
 
 /** The paths a .dockerignore excludes (its `!` lines re-include exact paths only), enough for this repo's file. */
 function ignored(rel, patterns) {
@@ -437,9 +434,6 @@ test("c2-b-ii-a (pre-review 3, medium): an install never moves the names the liv
     assert.equal(readFileSync(path.join(bad.root, "installed-build"), "utf8").trim(), OLD);
   }
 });
-
-
-
 
 // Design note "A failed install never starts anything" (Codex PR426-r3, M3.1): every failure after the stop halts.
 const OLD = "i-20261201000000-0000abcd";
@@ -779,10 +773,13 @@ test("c2-b-ii-a-1b-i (pre-review 3): a signal inside a redirected call still pri
   assert.deepEqual(stages(noDigest.root), []);
 });
 
-/** Nothing was stopped, installed or started: no systemctl call and no unit file (the staging failures of c2-b-ii-a-1b-i-s). */
+/** Nothing was stopped, installed or started (the staging failures of c2-b-ii-a-1b-i-s): no systemctl call, no unit file,
+ * an empty install root (staging directories included) and nothing under the prefix's `run`. */
 function nothingInstalled(s, label) {
   assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
   assert.ok(!existsSync(s.unit), label);
+  assert.deepEqual(readdir(s.root), [], label);
+  assert.deepEqual(readdir(path.join(s.prefix, "run")), [], label);
 }
 
 test("c2-b-ii-a-1b-i-s (Codex PR430-r3 (1)): the digest is chosen by its repository, never by its position", { timeout: 120_000 }, () => {
