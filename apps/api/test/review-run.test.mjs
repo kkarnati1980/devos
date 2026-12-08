@@ -441,18 +441,19 @@ test("KK's dead-letter retry of a store failure stores the paid verdict and neve
   const first = await runReview(deps(store, call, record), job());
   assert.equal(first.reason, "review-store_failed");
   // Still down on the first retry: final store_failed again, no call.
-  const second = await runReview(deps(store, call, record), job());
+  // Codex PR411-r1 (2): only KK's dead-letter retry (`storeRetry`) stores the verdict an ended run's error carries.
+  const second = await runReview(deps(store, call, record), job({ storeRetry: true }));
   assert.equal(second.reason, "review-store_failed");
   assert.deepEqual(second.unstored, { projectId: PID, headSha: HEAD, round: 0, verdict: PASS });
   down = false;
   // The verdict is stored; the row keeps the `failed` end its own error wrote (a row is ended once, Codex PR403-r1).
-  const third = await runReview(deps(store, call, record), job());
+  const third = await runReview(deps(store, call, record), job({ storeRetry: true }));
   assert.deepEqual(third, { status: "already_finished", runStatus: "failed" });
   assert.equal(rows.length, 1);
   assert.equal(store.runs.get("run-1").status, "failed");
   assert.equal(store.events.at(-1).payload.status, "review-stored");
   // A fourth delivery stores nothing more.
-  assert.deepEqual(await runReview(deps(store, call, record), job()), { status: "already_finished", runStatus: "failed" });
+  assert.deepEqual(await runReview(deps(store, call, record), job({ storeRetry: true })), { status: "already_finished", runStatus: "failed" });
   assert.equal(rows.length, 1);
   assert.equal(calls, 1);
 });
@@ -487,7 +488,7 @@ test("a cancelled run that dead-lettered as store_failed still stores its paid v
   store.runs.get("run-1").status = "cancelled";
   const rows = [];
   // Design note "Only an open run is ended": the paid verdict is stored for its head, and the cancel keeps its end.
-  assert.deepEqual(await runReview(deps(store, call, async (r) => { rows.push(r); }), job()), { status: "already_finished", runStatus: "cancelled" });
+  assert.deepEqual(await runReview(deps(store, call, async (r) => { rows.push(r); }), job({ storeRetry: true })), { status: "already_finished", runStatus: "cancelled" });
   assert.equal(rows.length, 1);
   assert.equal(store.runs.get("run-1").status, "cancelled");
   assert.equal(store.events.at(-1).payload.status, "review-stored");
@@ -874,7 +875,7 @@ test("pre-review v3-2 r2: a store_failed verdict on a row another actor failed k
       assert.equal(first.reason, "review-store_failed");
       assert.ok(first.unstored);
       // KK's dead-letter retry stores the verdict and still keeps the other actor's end.
-      const retry = await runReview(deps(store, call, async (r) => { rows.push(r); }), job());
+      const retry = await runReview(deps(store, call, async (r) => { rows.push(r); }), job({ storeRetry: true }));
       assert.deepEqual(retry, { status: "already_finished", runStatus: "failed" });
       assert.equal(rows.length, 1);
     }
@@ -893,7 +894,7 @@ test("Codex PR403-r1 (4): the run's own store_failed end is never rewritten; a r
   const orig = store.finishRun.bind(store);
   store.finishRun = async (...a) => { finishRuns++; return orig(...a); };
   const rows = [];
-  assert.deepEqual(await runReview(deps(store, call, async (r) => { rows.push(r); }), job()), { status: "already_finished", runStatus: "failed" });
+  assert.deepEqual(await runReview(deps(store, call, async (r) => { rows.push(r); }), job({ storeRetry: true })), { status: "already_finished", runStatus: "failed" });
   assert.equal(rows.length, 1);
   assert.equal(store.runs.get("run-1").status, "failed");
   assert.equal(finishRuns, 0, "no unconditional end is ever written");
@@ -1043,7 +1044,7 @@ test("Codex PR403-r2 (1): KK's dead-letter retry resolves review-verdict-exists 
     const store = seeded();
     await runReview(deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), async () => { throw new Error("db down"); }), job());
     assert.equal(store.runs.get("run-1").status, "failed");
-    const out = await runReview({ ...deps(store, async () => { throw new Error("no call"); }, async () => { throw exists(); }), verdictAt }, job());
+    const out = await runReview({ ...deps(store, async () => { throw new Error("no call"); }, async () => { throw exists(); }), verdictAt }, job({ storeRetry: true }));
     if (typeof want === "object") {
       assert.deepEqual(out, want);
       assert.equal(store.events.at(-1).payload.status, "review-stored");
@@ -1316,4 +1317,87 @@ test("Codex PR408-r3 (2): a redelivered and a replayed paid bad_verdict failure 
   assert.equal(calls, 1);
   assert.equal(store.costs.length, 1);
   assert.equal(store.telemetry.length, 1);
+});
+
+test("Codex PR411-r1 (1): a call is sent only inside its marker's deadline, and is given only the time left", async () => {
+  // The call gets the time left on the delivery's own clock, never more than REVIEW_TIMEOUT_MS.
+  const s1 = seeded();
+  let t = 0;
+  let seen = null;
+  const slow = s1.markRunningIfOpen.bind(s1);
+  s1.markRunningIfOpen = async (id) => { t += 1000; return slow(id); };
+  const ok = await runReview({ ...deps(s1, async (_r, opts) => { seen = opts; return { status: "verdict", usage: U, verdict: PASS }; }), clock: () => t }, job());
+  assert.equal(ok.status, "succeeded");
+  assert.deepEqual(seen, { timeoutMs: REVIEW_TIMEOUT_MS - 1000 });
+  // A worker stalls after its marker (in its start) past its deadline, while a redelivery past the marker's lease records
+  // `review-interrupted`, charges the estimate and ends the run. When the worker resumes it sends nothing.
+  const store = seeded();
+  let clock = 0;
+  let calls = 0;
+  const call = async () => { calls++; return { status: "verdict", usage: U, verdict: PASS }; };
+  const start = store.markRunningIfOpen.bind(store);
+  store.markRunningIfOpen = async (id) => {
+    const r = await start(id);
+    const takeover = await runReview({ ...deps(store, call), now: () => Date.now() + MARKER_LEASE_MS + 1 }, job());
+    assert.equal(takeover.reason, "review-interrupted");
+    clock = REVIEW_TIMEOUT_MS;
+    return r;
+  };
+  const out = await runReview({ ...deps(store, call), clock: () => clock }, job());
+  assert.equal(calls, 0, "no paid review is sent after the deadline");
+  assert.equal(out.status, "incomplete");
+  assert.equal(out.reason, "review-not_sent");
+  assert.equal(store.costs.length, 1);
+  assert.equal(store.costs[0].usd, 0.12);
+  assert.equal(store.events[1].payload.reason, "review-interrupted");
+  // Alone, a worker past its deadline records the unspent `not_sent` and charges nothing.
+  const s3 = seeded();
+  let c3 = 0;
+  const st3 = s3.markRunningIfOpen.bind(s3);
+  s3.markRunningIfOpen = async (id) => { c3 = REVIEW_TIMEOUT_MS + 1; return st3(id); };
+  const alone = await runReview({ ...deps(s3, call), clock: () => c3 }, job());
+  assert.deepEqual(alone, { status: "failed", reason: "review-not_sent", errorType: "timeout", retryable: false, storeErrors: 0 });
+  assert.equal(calls, 0);
+  assert.equal(s3.costs.length, 0);
+});
+
+test("Codex PR411-r1 (2): an ordinary redelivery of a dead-lettered store failure replays it; only KK's retry stores the verdict", async () => {
+  const store = seeded();
+  const rows = [];
+  let down = true;
+  const record = async (r) => { if (down) throw new Error("db down"); rows.push(r); };
+  const call = async () => ({ status: "verdict", usage: U, verdict: PASS });
+  const first = await runReview(deps(store, call, record), job());
+  assert.equal(first.reason, "review-store_failed");
+  down = false;
+  // The store has recovered, but this is the queue's redelivery (a lost reply): the logged failure is answered again.
+  const again = await runReview(deps(store, call, record), job());
+  assert.deepEqual(again, first);
+  assert.equal(rows.length, 0);
+  // A storeRetry that is not exactly true is an ordinary redelivery.
+  assert.deepEqual(await runReview(deps(store, call, record), job({ storeRetry: "yes" })), first);
+  assert.equal(rows.length, 0);
+  assert.deepEqual(await runReview(deps(store, call, record), job({ storeRetry: true })), { status: "already_finished", runStatus: "failed" });
+  assert.equal(rows.length, 1);
+});
+
+test("Codex PR411-r1 (3): a verdict stored after its error keeps the logged usage, and is never billed twice", async () => {
+  const store = seeded();
+  let n = 0;
+  // The first store is refused; the retry after the bill accepts it; the row's end then fails once.
+  const record = async () => { n++; if (n === 1) throw new Error("db down"); };
+  store.failFinishOpenTimes = 1;
+  const d = { ...deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), record), now: () => Date.now() };
+  const first = await runReview(d, job());
+  assert.deepEqual(first, { status: "incomplete", outcome: "succeeded", reason: "review-stored", storeErrors: 1, usage: U });
+  const ev = store.events.at(-1).payload;
+  assert.equal(ev.status, "review-stored");
+  assert.deepEqual(ev.bill, { usage: U, usd: 0, tag: "review" });
+  // A redelivery within the lease answers the same, usage included.
+  assert.deepEqual(await runReview(d, job()), { status: "incomplete", outcome: "succeeded", reason: "review-stored", storeErrors: 0, usage: U });
+  // After the lease it ends the row with no second telemetry row or cost row.
+  assert.deepEqual(await runReview(deps(store, async () => { throw new Error("no call"); }, record), job()), { status: "succeeded", verdict: "PASS", storeErrors: 0 });
+  assert.equal(store.telemetry.length, 1);
+  assert.equal(store.costs.length, 1);
+  assert.equal(store.runs.get("run-1").status, "succeeded");
 });

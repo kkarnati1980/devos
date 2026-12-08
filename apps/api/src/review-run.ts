@@ -1,7 +1,7 @@
 // M3.4-c2-a (docs/modules/M3.4.md, design note "A review is a run, and the run records how it ended"): one review
 // call is one M1.5 run. The run row records how the call ended: a stored verdict with its tagged tokens and cost, or a
 // final `error` the queue dead-letters. Nothing here retries a call (decision 8: a review costs money).
-import { REVIEW_TIMEOUT_MS, ReviewError, parseReviewRequest, runReviewJob, type ReviewJobCommit, type ReviewJobDeps, type ReviewJobOutcome, type ReviewUsage } from "@devos/review";
+import { REVIEW_TIMEOUT_MS, ReviewError, parseReviewRequest, runReviewJob, type ReviewCallResult, type ReviewJobCommit, type ReviewJobDeps, type ReviewJobOutcome, type ReviewRequest, type ReviewUsage } from "@devos/review";
 import type { CodexPrice, RunErrorType, RunEvent, RunStore } from "@devos/run-engine";
 import { randomUUID } from "node:crypto";
 import { types } from "node:util";
@@ -16,7 +16,16 @@ export function reviewTag(kind: ReviewCallKind): "review" | "standard_selection"
   throw new ReviewError("bad_input", "unknown review kind");
 }
 
-export interface ReviewRunDeps extends ReviewJobDeps {
+export interface ReviewRunDeps extends Omit<ReviewJobDeps, "call"> {
+  /**
+   * Design note "A call is sent only inside its marker's deadline" (Codex PR411-r1 (1)): the one review call, given the
+   * time left before the marker's deadline (`timeoutMs`, at most c1's `REVIEW_TIMEOUT_MS`, at least 1). It must never send
+   * the request after that many milliseconds from its own start (c2-b wires `requestReview(socket, req, { timeoutMs })`,
+   * whose deadline is also checked before the request is written, so a late connect answers `not_sent`).
+   */
+  call: (req: ReviewRequest, opts: { timeoutMs: number }) => Promise<ReviewCallResult>;
+  /** The delivery's own monotonic clock in milliseconds, which times the marker's deadline (default `performance.now`; tests move it). */
+  clock?: () => number;
   store: RunStore;
   /** Price per model (USD per million tokens), as M1.5's Codex adapter. */
   prices: Readonly<Record<string, CodexPrice>>;
@@ -32,7 +41,15 @@ export interface ReviewRunDeps extends ReviewJobDeps {
   verdictAt: (projectId: string, headSha: string, round: number) => Promise<unknown>;
 }
 
-export interface ReviewRunJob { runId: string; projectId: string; round: number; kind: ReviewCallKind; request: unknown }
+export interface ReviewRunJob {
+  runId: string; projectId: string; round: number; kind: ReviewCallKind; request: unknown;
+  /**
+   * Codex PR411-r1 (2): set only by KK's dead-letter retry. Only such a job stores a paid verdict that an ended run's error
+   * still carries; an ordinary redelivery of that run replays the logged failure, so the queue dead-letters it again
+   * whenever the verdict store happens to be back. Read as `=== true`.
+   */
+  storeRetry?: boolean;
+}
 
 type Unstored = Extract<ReviewJobOutcome, { reason: "store_failed" }>["unstored"];
 
@@ -174,7 +191,9 @@ function readState(ev: RunEvent | null): State | null {
   // An answer is stored before anything else is settled for it (its bill follows, carried by the event that records how the
   // store went); a stored verdict's bill follows its `review-stored` event.
   if (p.status === ANSWERED) return { outcome: { type: "status", payload: p }, next: "verdict", seq: ev.seq };
-  if (p.status === STORED) return { outcome: { type: "status", payload: p }, next: "telemetry", seq: ev.seq };
+  // A verdict stored after its error had already settled the bill (`billed: true`) has nothing left but the end: its
+  // usage is kept for the answer only (Codex PR411-r1 (3)), never telemetered or charged again.
+  if (p.status === STORED) return { outcome: { type: "status", payload: p }, next: p.billed === true ? "end" : "telemetry", seq: ev.seq };
   const o = p.outcome;
   if (PROGRESS.has(p.status) && STEPS.has(p.next) && isRecord(o) && (o.type === "status" || o.type === "error") && isRecord(o.payload)) {
     return { outcome: { type: o.type, payload: o.payload }, next: p.next as Step, seq: ev.seq };
@@ -339,8 +358,9 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
       if (stored) {
         // Recorded first: the verdict is stored, so an `incomplete` result never asks to keep it (Codex PR403-r2 (1)).
         errs.stored = true;
-        // The bill was paid by the error above: the stored outcome bills nothing.
-        const so: Outcome = { type: "status", payload: { status: STORED, headSha: unstored.headSha, round: unstored.round, verdict: unstored.verdict.verdict, bill: { usage: null, usd: 0, tag: bill.tag } } };
+        // The bill was paid by the error above: the stored outcome charges nothing more (`usd: 0`, `billed: true`), and it
+        // keeps the logged usage so every answer read from it reports the same tokens (Codex PR411-r1 (3)).
+        const so: Outcome = { type: "status", payload: { status: STORED, headSha: unstored.headSha, round: unstored.round, verdict: unstored.verdict.verdict, bill: { usage: bill.usage, usd: 0, tag: bill.tag }, billed: true } };
         try { await store.appendEvent({ runId, seq: seq + 1, ts: Date.now(), type: "status", payload: so.payload }); } catch { errs.n += 1; return null; }
         seq += 1;
         outcome = so;
@@ -422,6 +442,13 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // recognised by reading seq 1 back (only this delivery wrote that token) and the call goes ahead; a seq 1 holding another
   // token is another delivery's, and a failed read is a double fault (the marker may stand; its lease then bills high).
   const marker = { status: CALL_STARTED, headSha, round, delivery: randomUUID() };
+  // Design note "A call is sent only inside its marker's deadline" (Codex PR411-r1 (1)): the deadline is timed on this
+  // delivery's own clock from just before the marker's `ts` is taken, so it never ends later than `ts + REVIEW_TIMEOUT_MS`.
+  // A repeat delivery takes over only after `ts + MARKER_LEASE_MS` (the deadline plus `RESUME_LEASE_MS`), so a worker that
+  // stalls anywhere between the marker and its send (the start, the lookup's await) sends nothing once a redelivery may
+  // have written `review-interrupted`.
+  const clock = deps.clock ?? (() => performance.now());
+  const deadline = clock() + REVIEW_TIMEOUT_MS;
   const own = await ownMarker(store, runId, marker);
   // No marker at seq 1 (or an unread one): nothing was sent; the run is left for a later delivery at no cost. Known gap: a
   // timed-out append that commits after the read-back leaves a marker its lease later bills as interrupted (carried to c2-b).
@@ -462,7 +489,13 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     // Design note "The paid answer is logged before anything acts on it" (a): the job's `record` stores nothing. It always
     // refuses, so a verdict comes back as c1's `store_failed` with a fresh frozen copy (`unstored`), and is stored only
     // by `settle`, after the `review-answered` event that carries it is in the log.
-    const out = await runReviewJob({ slugOf: async () => slug, call: deps.call, record: async () => { throw DEFERRED; } }, { projectId, round, request: req as unknown as ReviewJobCommit });
+    const call = (r: ReviewRequest): Promise<ReviewCallResult> => {
+      // The time left is read when the call is made: past the deadline nothing is sent (`not_sent`, unspent).
+      const left = Math.floor(deadline - clock());
+      if (!(left >= 1)) return Promise.resolve({ status: "error", reason: "not_sent" });
+      return deps.call(r, { timeoutMs: Math.min(left, REVIEW_TIMEOUT_MS) });
+    };
+    const out = await runReviewJob({ slugOf: async () => slug, call, record: async () => { throw DEFERRED; } }, { projectId, round, request: req as unknown as ReviewJobCommit });
     usage = "usage" in out && out.usage ? out.usage : null;
     // The bill: reported usage is priced; a call that reached the service without usage is charged the fixed estimate.
     const usd = usage ? costOf(usage, deps.prices, deps.estimateUsd) : out.status === "error" && !UNSPENT.has(out.reason) ? deps.estimateUsd : 0;
@@ -603,6 +636,9 @@ const MISMATCH: ReviewRunResult = Object.freeze({ status: "failed", reason: "rev
 async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRunResult> {
   const { store } = deps;
   const { runId } = job;
+  // Read once, before any await: only an own `true` is KK's retry.
+  let storeRetry = false;
+  try { storeRetry = job.storeRetry === true; } catch { storeRetry = false; }
   // A failed read writes nothing and calls nothing: the redelivery is left for later (Codex pre-review of PR403-r1).
   let run: Awaited<ReturnType<RunStore["loadRun"]>>;
   try { run = await store.loadRun(runId); } catch { return { status: "incomplete", outcome: "failed", reason: UNREADABLE, storeErrors: 1 }; }
@@ -669,8 +705,10 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     if (!done.ended) return endedElsewhere(store, runId, done.outcome, errs.n);
     return resultOf(done.outcome, done.outcome.type === "status" ? "succeeded" : "failed", errs.n);
   }
-  // An ended row with nothing left to settle. A paid verdict its error still carries is stored (KK's dead-letter retry).
-  if (unstored && isError && run.status !== "succeeded") return storeUnstored(deps, runId, st.seq, st.outcome, unstored, endedAs);
+  // An ended row with nothing left to settle. A paid verdict its error still carries is stored only by KK's dead-letter
+  // retry (`job.storeRetry === true`, Codex PR411-r1 (2)); an ordinary redelivery replays the logged failure below, so the
+  // queue's answer never depends on whether the verdict store has recovered by then.
+  if (unstored && isError && run.status !== "succeeded" && storeRetry) return storeUnstored(deps, runId, st.seq, st.outcome, unstored, endedAs);
   // Design note "... every delivery answers from the log" (b): a lost reply is replayed. A row whose end matches its logged
   // outcome (`succeeded` for a stored verdict, `failed` for an error) was ended by this module, so the delivery answers as
   // the first one did; a row ended otherwise (cancelled, limit_hit, or an end that does not match) was another actor's end.
@@ -684,7 +722,7 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
  */
 async function storeUnstored(deps: ReviewRunDeps, runId: string, seq: number, logged: Outcome, unstored: Unstored, endedAs: "succeeded" | "failed" | "cancelled" | "limit_hit"): Promise<ReviewRunResult> {
   const { store } = deps;
-  const { tag } = billOf(logged);
+  const { tag, usage } = billOf(logged);
   const ok = await storeVerdict(deps, unstored);
   if (ok === null) return incompleteOf(logged, "failed", reasonOf(logged), 1);
   // A refusal is the outcome (the error stands), not a failed run-store write: it is not counted, so the replay of a
@@ -694,7 +732,7 @@ async function storeUnstored(deps: ReviewRunDeps, runId: string, seq: number, lo
   // The bill was paid by the error: the stored event bills nothing. It is the ledger's copy only (the verdict store holds
   // the verdict, and a later retry is refused `review-verdict-exists`, storing nothing twice), so its failure changes
   // nothing the result reports: the row's end, which this delivery did not write.
-  const stored = { status: STORED, headSha: unstored.headSha, round: unstored.round, verdict: unstored.verdict.verdict, bill: { usage: null, usd: 0, tag } };
+  const stored = { status: STORED, headSha: unstored.headSha, round: unstored.round, verdict: unstored.verdict.verdict, bill: { usage, usd: 0, tag }, billed: true };
   try { await store.appendEvent({ runId, seq: seq + 1, ts: Date.now(), type: "status", payload: stored }); } catch { /* see above */ }
   return { status: "already_finished", runStatus: endedAs };
 }
