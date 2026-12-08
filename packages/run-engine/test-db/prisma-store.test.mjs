@@ -246,3 +246,137 @@ test("DB: addCostOnce reads committed rows after the lock even when the session 
     await strict.$disconnect();
   }
 });
+
+test("DB: addTelemetryOnce and recordErrorOnce insert once per run (telemetry per turn); concurrent calls write one row (AT14)", async () => {
+  const store = new PrismaRunStore(db);
+  const f = await runFixture(db);
+  const u = (turn, inputTokens) => ({ turn, inputTokens, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0, contextTokens: inputTokens, tag: "review" });
+  // Five concurrent calls each, in separate transactions: the per-run locks let exactly one of each insert.
+  const t = await Promise.all([10, 11, 12, 13, 14].map((n) => store.addTelemetryOnce(f.runId, u(1, n))));
+  assert.equal(t.filter(Boolean).length, 1);
+  assert.equal((await db.runTelemetry.findMany({ where: { runId: f.runId } })).length, 1);
+  assert.equal(await store.addTelemetryOnce(f.runId, u(2, 5)), true);
+  assert.equal(await store.addTelemetryOnce(f.runId, u(1, 5)), false);
+  assert.equal((await db.runTelemetry.findMany({ where: { runId: f.runId } })).length, 2);
+  const e = await Promise.all(["a", "b", "c", "d", "e"].map((m) => store.recordErrorOnce(f.runId, "timeout", m, false, true)));
+  assert.equal(e.filter(Boolean).length, 1);
+  assert.equal((await db.runError.findMany({ where: { runId: f.runId } })).length, 1);
+
+  // A row from the plain writes counts; another run is not blocked.
+  const g = await runFixture(db);
+  await store.addTelemetry(g.runId, u(1, 3));
+  await store.recordError(g.runId, "internal", "x", false, true);
+  assert.equal(await store.addTelemetryOnce(g.runId, u(1, 4)), false);
+  assert.equal(await store.recordErrorOnce(g.runId, "timeout", "y", false, true), false);
+  assert.equal((await db.runTelemetry.findMany({ where: { runId: g.runId } })).length, 1);
+  assert.equal((await db.runError.findMany({ where: { runId: g.runId } })).length, 1);
+  const h = await runFixture(db);
+  assert.equal(await store.addTelemetryOnce(h.runId, u(1, 4)), true);
+  assert.equal(await store.recordErrorOnce(h.runId, "timeout", "y", false, true), true);
+
+  // A missing run id, a bad turn and a non-attempt counted as an attempt are refused before any write, the last one also
+  // for a run that already has an error row (h).
+  const before = [await db.runTelemetry.count(), await db.runError.count()];
+  for (const bad of [undefined, ""]) {
+    await assert.rejects(store.addTelemetryOnce(bad, u(1, 1)), /run-id-required/);
+    await assert.rejects(store.recordErrorOnce(bad, "timeout", "z", false, true), /run-id-required/);
+  }
+  for (const turn of [undefined, -1]) await assert.rejects(store.addTelemetryOnce(h.runId, { ...u(1, 1), turn }), /turn-not-a-count/);
+  await assert.rejects(store.recordErrorOnce(h.runId, "policy_denied", "z", false, true), /run_error_not_an_attempt/);
+  const k = await runFixture(db);
+  await assert.rejects(store.recordErrorOnce(k.runId, "budget_exceeded", "z", false, true), /run_error_not_an_attempt/);
+  assert.deepEqual([await db.runTelemetry.count(), await db.runError.count()], before);
+});
+
+/** Holds advisory lock `key` for run `runId` (lower-case spelling) in its own transaction until `release()`; `commit(tx)` runs just before it commits. */
+async function holdOnceLock(key, runId, commit, suffix = "") {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let locked;
+  const held = new Promise((r) => { locked = r; });
+  const done = db.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key} || (${runId.toLowerCase()}::uuid)::text || ${suffix}, 0))`;
+    locked();
+    await gate;
+    await commit(tx);
+  }, { timeout: 10_000, maxWait: 10_000 });
+  await Promise.race([held, done.then(() => { throw new Error("holder-ended-before-lock"); })]);
+  let released = null;
+  return { release: () => { if (!released) { release(); released = done; } return released; } };
+}
+
+test("DB: addTelemetryOnce and recordErrorOnce wait on their per-run lock, whatever the id's spelling, and see the holder's row under a SERIALIZABLE default (AT14)", async () => {
+  const u = new URL(url);
+  u.searchParams.set("options", "-c default_transaction_isolation=serializable");
+  const strict = createDb(u.toString());
+  try {
+    const [{ v }] = await strict.$queryRaw`SELECT current_setting('default_transaction_isolation') AS v`;
+    assert.equal(v, "serializable");
+    const store = new PrismaRunStore(strict);
+    const usage = { turn: 1, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, contextTokens: 1, tag: "review" };
+    const cases = [
+      ["devos:run_telemetry_once:", ":1", (id) => store.addTelemetryOnce(id, usage), (tx, id) => tx.runTelemetry.create({ data: { runId: id, turn: 1, inputTokens: 2, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0, contextTokens: 2 } }), (id) => db.runTelemetry.count({ where: { runId: id } })],
+      ["devos:run_error_once:", "", (id) => store.recordErrorOnce(id, "timeout", "w", false, true), (tx, id) => tx.runError.create({ data: { runId: id, type: "timeout", message: "h", retryable: false, countsAsAttempt: true } }), (id) => db.runError.count({ where: { runId: id } })],
+    ];
+    for (const [key, suffix, call, insert, count] of cases) {
+      const f = await runFixture(db);
+      const other = await runFixture(db);
+      const holder = await holdOnceLock(key, f.runId, (tx) => insert(tx, f.runId), suffix);
+      try {
+        // The same run spelt in upper case waits for the lock; another run does not.
+        const waiting = call(f.runId.toUpperCase());
+        waiting.catch(() => {});
+        assert.equal(await call(other.runId), true);
+        assert.equal(await waitingOnLock(), true);
+        await holder.release();
+        assert.equal(await waiting, false, key);
+        assert.equal(await count(f.runId), 1, key);
+      } finally {
+        await holder.release().catch(() => {});
+      }
+    }
+  } finally {
+    await strict.$disconnect();
+  }
+});
+
+test("DB: a held telemetry lock for one turn never blocks another turn of the same run (Codex PR420-r1/r2, AT14)", async () => {
+  const store = new PrismaRunStore(db);
+  const f = await runFixture(db);
+  const u = (turn) => ({ turn, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, contextTokens: 1, tag: "review" });
+  const holder = await holdOnceLock("devos:run_telemetry_once:", f.runId, async () => {}, ":1");
+  try {
+    assert.equal(await store.addTelemetryOnce(f.runId, u(2)), true);
+    const waiting = store.addTelemetryOnce(f.runId, u(1));
+    waiting.catch(() => {});
+    assert.equal(await waitingOnLock(), true);
+    await holder.release();
+    assert.equal(await waiting, true);
+  } finally {
+    await holder.release().catch(() => {});
+  }
+  assert.equal(await db.runTelemetry.count({ where: { runId: f.runId } }), 2);
+});
+
+test("DB: an insert that fails after the lock writes nothing, and a later valid call inserts (Codex PR420-r2 low, AT14)", async () => {
+  const store = new PrismaRunStore(db);
+  const f = await runFixture(db);
+  const missing = "00000000-0000-4000-8000-000000000001";
+  const u = { turn: 1, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, contextTokens: 1, tag: "review" };
+  // No run row: the lock is taken and the check passes, then the insert fails on the foreign key and rolls back.
+  const before = [await db.runTelemetry.count(), await db.runError.count()];
+  await assert.rejects(store.addTelemetryOnce(missing, u));
+  await assert.rejects(store.recordErrorOnce(missing, "timeout", "x", false, true));
+  assert.deepEqual([await db.runTelemetry.count(), await db.runError.count()], before);
+  // The same run after a failure inside its own lock: a tag the database's format check refuses fails the insert after the
+  // lock and the check, rolls back and releases that run's lock, and the next valid call for the same run and turn inserts.
+  await assert.rejects(store.addTelemetryOnce(f.runId, { ...u, tag: "Bad Tag" }));
+  assert.equal(await db.runTelemetry.count({ where: { runId: f.runId } }), 0);
+  assert.equal(await store.addTelemetryOnce(f.runId, u), true);
+  assert.equal(await store.recordErrorOnce(f.runId, "timeout", "x", false, true), true);
+  // `cancelled` counted as an attempt is refused before the lock, whether or not the run has a row.
+  await assert.rejects(store.recordErrorOnce(f.runId, "cancelled", "x", false, true), /run_error_not_an_attempt/);
+  const g = await runFixture(db);
+  await assert.rejects(store.recordErrorOnce(g.runId, "cancelled", "x", false, true), /run_error_not_an_attempt/);
+  assert.equal(await db.runError.count({ where: { runId: g.runId } }), 0);
+});
