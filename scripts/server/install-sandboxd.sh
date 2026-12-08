@@ -156,7 +156,9 @@ cleanup() {
     [ "${#tags[@]}" = 0 ] || d 60 rmi "${tags[@]}" >/dev/null 2>&1 || true
   fi
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
-  [ -z "$STAGE" ] || rm -rf "$STAGE" 2>/dev/null
+  # Pre-review of 1b-i-w (low 3): a build directory a launcher may still run from (a halt that could not prove its stop)
+  # is kept, as its tags are.
+  [ -z "$STAGE" ] || [ "$INSTALLED" = 1 ] || rm -rf "$STAGE" 2>/dev/null
 }
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
 STAGE=""
@@ -389,26 +391,41 @@ answers || fail start-unanswered
 [ "$(live)" = "$FIRST" ] || fail start-exited
 own "$FIRST" || fail start-foreign
 [ "$(live)" = "$FIRST" ] || fail start-exited
-# Design note (e): `current` is switched to the proved build by one rename of a fresh relative link; a signal cannot split
-# it. From here the build directory is `current`'s, so the EXIT trap never removes it. A halt after this leaves `current`
-# on this build, which was proved.
-trap '' INT TERM HUP
-{ rm -f "$CUR.tmp" && ln -s "builds/$BUILD" "$CUR.tmp" && mv -fT "$CUR.tmp" "$CUR"; } 2>/dev/null || fail current
-cur="$(readlink "$CUR" 2>/dev/null && printf x)" && [ "$cur" = "builds/$BUILD"$'\n'x ] || fail current
-STAGE=""
-trap 'fail interrupted' INT TERM HUP
-{ rm -f "$DROPIN" && [ ! -e "$DROPIN" ]; } 2>/dev/null || fail restart-policy
+# AT16b, as amended by Codex PR437-r2 (binding on 1b-i-w): every step that can still fail and needs no switch runs before
+# it: the drop-in removed (and proved gone, a link included), `Restart=always` read back, `enable`.
+{ rm -f "$DROPIN" && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ]; } 2>/dev/null || fail restart-policy
 sc daemon-reload || fail restart-policy
 [ "$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Restart --value devos-sandboxd 2>/dev/null)" = always ] || fail restart-policy
 [ "$(live)" = "$FIRST" ] || fail start-exited
 { sc enable devos-sandboxd && [ -L "$WANTS" ]; } || fail enable
 [ "$(live)" = "$FIRST" ] || fail start-exited
+# Design note (e): `current` is switched to the proved build by one rename of a fresh relative link, with signals held
+# from here to the end, so a signal cannot split the switch and the record. The previous target is read first (with a
+# sentinel byte; empty on a first install). The record is the only step after the switch; if it fails, `current` is put
+# back (removed on a first install) before the halt, so whatever fails, the halt leaves `current` naming the previous
+# proved build. Only once the switch holds is the build directory `current`'s, never removed by the EXIT trap.
 trap '' INT TERM HUP
-{ rm -f "$REC.tmp" && printf '%s\n' "$BUILD" > "$REC.tmp" && mv -fT "$REC.tmp" "$REC" && [ -f "$REC" ] && [ ! -L "$REC" ]; } 2>/dev/null || fail record
+PREV_CUR=""
+if [ -L "$CUR" ]; then
+  PREV_CUR="$(readlink "$CUR" 2>/dev/null && printf x)" || fail current
+  PREV_CUR="${PREV_CUR%x}"; PREV_CUR="${PREV_CUR%$'\n'}"
+fi
+unswitch() {
+  if [ -n "$PREV_CUR" ]; then
+    { rm -f "$CUR.tmp" && ln -s "$PREV_CUR" "$CUR.tmp" && mv -fT "$CUR.tmp" "$CUR"; } 2>/dev/null
+  else
+    rm -f "$CUR" 2>/dev/null
+  fi
+  STAGE="$ROOT/builds/$BUILD"
+}
+{ rm -f "$CUR.tmp" && ln -s "builds/$BUILD" "$CUR.tmp" && mv -fT "$CUR.tmp" "$CUR"; } 2>/dev/null || { unswitch; fail current; }
+cur="$(readlink "$CUR" 2>/dev/null && printf x)" && [ "$cur" = "builds/$BUILD"$'\n'x ] || { unswitch; fail current; }
+STAGE=""
+{ rm -f "$REC.tmp" && printf '%s\n' "$BUILD" > "$REC.tmp" && mv -fT "$REC.tmp" "$REC" && [ -f "$REC" ] && [ ! -L "$REC" ]; } 2>/dev/null || { unswitch; fail record; }
 HALT=0
 # Design note (f), best effort: every other entry under `builds` goes (an older proved build, or one a killed run left
 # unproved), a link as a link, and so do the previous install's tags.
-for old in "$ROOT/builds"/* "$ROOT/builds"/.[!.]*; do
+for old in "$ROOT/builds"/* "$ROOT/builds"/.[!.]* "$ROOT/builds"/..?*; do
   [ "$old" = "$ROOT/builds/$BUILD" ] && continue
   [ -e "$old" ] || [ -L "$old" ] || continue
   if [ -d "$old" ] && [ ! -L "$old" ]; then rm -rf "$old" 2>/dev/null || true; else rm -f "$old" 2>/dev/null || true; fi
