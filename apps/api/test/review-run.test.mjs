@@ -1401,3 +1401,22 @@ test("Codex PR411-r1 (3): a verdict stored after its error keeps the logged usag
   assert.equal(store.costs.length, 1);
   assert.equal(store.runs.get("run-1").status, "succeeded");
 });
+
+test("pre-review of the PR411-r1 fix: a stopped monotonic clock is bounded by the wall clock, and a throwing clock sends nothing", async () => {
+  const call = async () => { throw new Error("must not be called"); };
+  // The monotonic clock stands still (a suspended host) while the wall clock passes the deadline.
+  const s1 = seeded();
+  const realNow = Date.now;
+  const start = s1.markRunningIfOpen.bind(s1);
+  s1.markRunningIfOpen = async (id) => { const r = await start(id); const t = realNow() + REVIEW_TIMEOUT_MS; Date.now = () => t; return r; };
+  let out;
+  try { out = await runReview({ ...deps(s1, call), clock: () => 0 }, job()); } finally { Date.now = realNow; }
+  assert.equal(out.reason, "review-not_sent");
+  assert.equal(s1.costs.length, 0);
+  // A clock that throws is never billed as a call that may have been made.
+  const s2 = seeded();
+  let reads = 0;
+  const out2 = await runReview({ ...deps(s2, call), clock: () => { reads++; if (reads > 1) throw new Error("clock"); return 0; } }, job());
+  assert.deepEqual(out2, { status: "failed", reason: "review-not_sent", errorType: "timeout", retryable: false, storeErrors: 0 });
+  assert.equal(s2.costs.length, 0);
+});

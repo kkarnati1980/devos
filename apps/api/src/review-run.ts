@@ -448,8 +448,12 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // stalls anywhere between the marker and its send (the start, the lookup's await) sends nothing once a redelivery may
   // have written `review-interrupted`.
   const clock = deps.clock ?? (() => performance.now());
-  const deadline = clock() + REVIEW_TIMEOUT_MS;
-  const own = await ownMarker(store, runId, marker);
+  // Pre-review of the PR411-r1 fix (low 1): the wall clock bounds it too, against the marker's own `ts`, so a host
+  // suspended or paused after the marker (a monotonic clock that stopped) still sends nothing after `ts + REVIEW_TIMEOUT_MS`.
+  let deadline: number;
+  try { deadline = clock() + REVIEW_TIMEOUT_MS; } catch { deadline = Number.NaN; }
+  const markerTs = Date.now();
+  const own = await ownMarker(store, runId, marker, markerTs);
   // No marker at seq 1 (or an unread one): nothing was sent; the run is left for a later delivery at no cost. Known gap: a
   // timed-out append that commits after the read-back leaves a marker its lease later bills as interrupted (carried to c2-b).
   if (own === "absent") return { status: "incomplete", outcome: "failed", reason: "review-marker_failed", storeErrors: 1 };
@@ -491,7 +495,9 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     // by `settle`, after the `review-answered` event that carries it is in the log.
     const call = (r: ReviewRequest): Promise<ReviewCallResult> => {
       // The time left is read when the call is made: past the deadline nothing is sent (`not_sent`, unspent).
-      const left = Math.floor(deadline - clock());
+      // A clock that throws sends nothing (low 2): never a spent `closed` for a call that was not made.
+      let left: number;
+      try { left = Math.floor(Math.min(deadline - clock(), markerTs + REVIEW_TIMEOUT_MS - Date.now())); } catch { left = Number.NaN; }
       if (!(left >= 1)) return Promise.resolve({ status: "error", reason: "not_sent" });
       return deps.call(r, { timeoutMs: Math.min(left, REVIEW_TIMEOUT_MS) });
     };
@@ -541,8 +547,8 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
 }
 
 /** Appends this delivery's marker at seq 1; true when seq 1 holds it (written now, or committed with its reply lost). */
-async function ownMarker(store: RunStore, runId: string, marker: Record<string, unknown>): Promise<boolean | "absent"> {
-  try { await store.appendEvent({ runId, seq: 1, ts: Date.now(), type: "status", payload: marker }); return true; } catch { /* read back below */ }
+async function ownMarker(store: RunStore, runId: string, marker: Record<string, unknown>, ts: number): Promise<boolean | "absent"> {
+  try { await store.appendEvent({ runId, seq: 1, ts, type: "status", payload: marker }); return true; } catch { /* read back below */ }
   try {
     const ev = await store.lastEvent(runId);
     if (!ev) return "absent";
