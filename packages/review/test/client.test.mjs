@@ -5,7 +5,7 @@ import { createServer } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-const { requestReview, runReviewJob, parseReviewRequest, ReviewError } = await import("../dist/index.js");
+const { requestReview, runReviewJob, parseReviewRequest, requestExpired, DEADLINE_PASSED, ReviewError } = await import("../dist/index.js");
 
 const HEAD = "a".repeat(40);
 const PID = "11111111-1111-4111-8111-111111111111";
@@ -569,4 +569,61 @@ test("Codex PR413-r1: nothing that can stall runs between the deadline check and
     assert.deepEqual(r, { status: "error", reason: "not_sent" });
     assert.equal(svc.seen.length, 0);
   } finally { JSON.stringify = realStringify; Date.now = realNow; await svc.close(); }
+});
+
+test("Codex PR413-r2: the request carries deadlineAt, and the service refuses an expired request before any Codex call", async () => {
+  // The fake host service follows M3.4-c3's rule: parse the line, check `requestExpired` with its own clock, and start
+  // Codex only when the request has not expired. Its clock is set past the deadline, as when the client was suspended
+  // after its own check and wrote the request late.
+  let serviceNow = 0;
+  let codexCalls = 0;
+  const svc = await fake((line, sock) => {
+    const req = parseReviewRequest(JSON.parse(line));
+    if (requestExpired(req, serviceNow)) return sock.end(`${JSON.stringify({ ok: false, error: DEADLINE_PASSED })}\n`);
+    codexCalls += 1;
+    sock.end(`${JSON.stringify({ ok: true, usage: USAGE, verdict: PASS })}\n`);
+  });
+  try {
+    const at = Date.now() + 60_000;
+    serviceNow = at; // the request reaches the service at its deadline
+    assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000, deadlineAt: at }), { status: "error", reason: "not_sent" });
+    assert.equal(svc.seen.length, 1);
+    assert.deepEqual(Object.keys(JSON.parse(svc.seen[0])), ["projectSlug", "base", "head", "contract", "kind", "deadlineAt"]);
+    assert.equal(JSON.parse(svc.seen[0]).deadlineAt, at);
+    assert.equal(codexCalls, 0);
+    // In time by the service's clock, the same request is reviewed once.
+    serviceNow = at - 1;
+    assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000, deadlineAt: at }), { status: "verdict", usage: USAGE, verdict: PASS });
+    assert.equal(codexCalls, 1);
+    // The deadline may come in the request instead of the opts; it goes on the wire the same way.
+    serviceNow = at;
+    assert.deepEqual(await requestReview(svc.path, { ...REQ, deadlineAt: at }, { timeoutMs: 5000 }), { status: "error", reason: "not_sent" });
+    assert.equal(JSON.parse(svc.seen[2]).deadlineAt, at);
+    assert.equal(codexCalls, 1);
+    // With no deadline the request stays exactly the five fixed keys, and it never expires.
+    assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000 }), { status: "verdict", usage: USAGE, verdict: PASS });
+    assert.deepEqual(Object.keys(JSON.parse(svc.seen[3])), ["projectSlug", "base", "head", "contract", "kind"]);
+  } finally { await svc.close(); }
+});
+
+test("Codex PR413-r2: requestExpired, the wire deadlineAt's checks, and the deadline_passed answer's exact shape", async () => {
+  const d = 1_000_000;
+  assert.equal(requestExpired(parseReviewRequest(REQ), Number.MAX_SAFE_INTEGER), false);
+  assert.equal(requestExpired(parseReviewRequest({ ...REQ, deadlineAt: d }), d - 1), false);
+  assert.equal(requestExpired(parseReviewRequest({ ...REQ, deadlineAt: d }), d), true);
+  assert.equal(requestExpired(parseReviewRequest({ ...REQ, deadlineAt: d }), Number.NaN), true);
+  for (const bad of [Number.NaN, 1.5, "1", null, undefined, -1, -0, 2 ** 60, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => parseReviewRequest({ ...REQ, deadlineAt: bad }), (e) => e instanceof ReviewError && e.code === "bad_input", String(bad));
+  }
+  // One source: a deadline in both the opts and the request is bad input, refused before anything is sent.
+  assert.throws(() => requestReview("/tmp/none.sock", { ...REQ, deadlineAt: d }, { deadlineAt: d }), (e) => e instanceof ReviewError && e.code === "bad_input");
+  // Only the exact two-key answer is `not_sent`; another error string is still `service_error`, an extra key `bad_reply`.
+  for (const [answer, want] of [
+    [{ ok: false, error: DEADLINE_PASSED }, "not_sent"],
+    [{ ok: false, error: "deadline_passed!" }, "service_error"],
+    [{ ok: false, error: DEADLINE_PASSED, usage: USAGE }, "bad_reply"],
+  ]) {
+    const svc = await fake(reply(answer));
+    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000 }), { status: "error", reason: want }, JSON.stringify(answer)); } finally { await svc.close(); }
+  }
 });

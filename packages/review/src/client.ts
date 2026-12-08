@@ -45,8 +45,15 @@ const SHA_RE = new RegExp(SHA_PATTERN);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const MAX_ROUND = 1000;
 
-/** The fixed request (decision 8). Part c1 sends `kind: "review"` only; challenge and tie-break come with part c2. */
-export interface ReviewRequest { projectSlug: string; base: string; head: string; contract: string; kind: "review" }
+/**
+ * The fixed request (decision 8). Part c1 sends `kind: "review"` only; challenge and tie-break come with part c2.
+ * Codex PR413-r2 (design note "A side effect is gated only by what cannot change before it happens" (c)): an optional
+ * `deadlineAt` (epoch ms) travels on the wire, so the host service, the last actor before the paid Codex call, refuses a
+ * request that arrives after it (`requestExpired`), whatever stalled the client between its own check and its write.
+ */
+export interface ReviewRequest { projectSlug: string; base: string; head: string; contract: string; kind: "review"; deadlineAt?: number }
+/** The one answer the host service gives to an expired request; it started nothing, so the client reports `not_sent`. */
+export const DEADLINE_PASSED = "deadline_passed";
 /** `not_sent`: the call ended before its request was written (a deadline passed, or the socket closed first): nothing was sent. */
 export type ReviewErrorReason = "refused" | "not_sent" | "timeout" | "closed" | "too_large" | "bad_reply" | "bad_verdict" | "service_error";
 /** M3.4-c2 (design note "A review is a run"): the tokens the call spent, so M1.5 telemetry can tag them (AT11). */
@@ -95,10 +102,30 @@ export function parseReviewRequest(raw: unknown): ReviewRequest {
   }
 }
 
+const REQUEST_KEYS = ["projectSlug", "base", "head", "contract", "kind"] as const;
+
 function readRequest(raw: unknown): ReviewRequest {
-  const [projectSlug, base, head, contract, kind] = readExact(raw, ["projectSlug", "base", "head", "contract", "kind"], "request");
+  const f = readFields(raw, REQUEST_KEYS, "request", ["deadlineAt"]);
+  const [projectSlug, base, head, contract, kind] = REQUEST_KEYS.map((k) => f.get(k));
   if (!isSlug(projectSlug)) throw new ReviewError("bad_input", "bad projectSlug");
-  return { projectSlug, ...checkCommit(base, head, contract, kind) };
+  const req: ReviewRequest = { projectSlug, ...checkCommit(base, head, contract, kind) };
+  // Presence is an own key: a present `deadlineAt` is a safe-integer epoch ms (never -0); `undefined` or null is refused.
+  if (f.has("deadlineAt")) req.deadlineAt = checkDeadline(f.get("deadlineAt"));
+  return req;
+}
+
+function checkDeadline(d: unknown): number {
+  if (typeof d !== "number" || !Number.isSafeInteger(d) || d < 0 || Object.is(d, -0)) throw new ReviewError("bad_input", "deadlineAt must be a non-negative integer epoch ms");
+  return d;
+}
+
+/**
+ * Codex PR413-r2: the host service's gate, called on the parsed request with its own clock immediately before it starts
+ * Codex (M3.4-c3). True when the request carries a `deadlineAt` that is not in the future; the service then answers exactly
+ * `{"ok":false,"error":"deadline_passed"}` and starts nothing. A request with no `deadlineAt` never expires.
+ */
+export function requestExpired(req: ReviewRequest, now: number): boolean {
+  return req.deadlineAt !== undefined && !(now < req.deadlineAt);
 }
 
 const isSlug = (s: unknown): s is string => typeof s === "string" && SLUG_RE.test(s);
@@ -138,9 +165,11 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
   // absolute wall-clock send deadline (epoch ms, the run marker's `ts + REVIEW_TIMEOUT_MS`). A monotonic clock stops while
   // the host is suspended, so the request is written only while both the timer and `Date.now() < deadlineAt` allow it.
   // Infinity is only the default for an absent key: a present `deadlineAt` must be a safe integer (v6-1 pre-review, low).
-  const rawDeadline: unknown = o.has("deadlineAt") ? o.get("deadlineAt") : Number.POSITIVE_INFINITY;
-  if (o.has("deadlineAt") && !Number.isSafeInteger(rawDeadline)) throw new ReviewError("bad_input", "deadlineAt must be an integer epoch ms");
-  const deadlineAt = rawDeadline as number;
+  // Codex PR413-r2: the deadline has one source, the opts or the request, and the request line carries it, so the service
+  // checks the same instant (`requestExpired`) after the write, where no stall on this side can reach.
+  if (o.has("deadlineAt") && req.deadlineAt !== undefined) throw new ReviewError("bad_input", "deadlineAt is given in opts or in the request, not both");
+  if (o.has("deadlineAt")) req.deadlineAt = checkDeadline(o.get("deadlineAt"));
+  const deadlineAt = req.deadlineAt ?? Number.POSITIVE_INFINITY;
   const timeoutMs = rawTimeout;
   const maxReply = rawMax;
   return new Promise((resolve) => {
@@ -168,7 +197,8 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
       sock.destroy();
       const late = performance.now() - started >= timeoutMs;
       if (!sent) resolve(r.status === "error" && r.reason === "refused" ? r : { status: "error", reason: "not_sent" });
-      else resolve(late ? { status: "error", reason: "timeout" } : r);
+      // The service's `deadline_passed` started nothing, so it stays `not_sent` (never charged) even when judged late.
+      else resolve(late && !(r.status === "error" && r.reason === "not_sent") ? { status: "error", reason: "timeout" } : r);
     };
     // The timer covers the whole call, connect included, so a service that accepts and then stalls still ends.
     const timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), timeoutMs);
@@ -220,6 +250,7 @@ function readAnswer(line: Buffer, head: string): ReviewCallResult {
   if (typeof v !== "object" || v === null || Array.isArray(v)) return { status: "error", reason: "bad_reply" };
   const a = v as Record<string, unknown>;
   const keys = Object.keys(a).sort().join(",");
+  if (a.ok === false && keys === "error,ok" && a.error === DEADLINE_PASSED) return { status: "error", reason: "not_sent" };
   if (a.ok === false && keys === "error,ok" && typeof a.error === "string") return { status: "error", reason: "service_error" };
   if (a.ok !== true || keys !== "ok,usage,verdict") return { status: "error", reason: "bad_reply" };
   let usage: ReviewUsage;
