@@ -322,8 +322,10 @@ export function rulesetPins(config) {
 // name and app say nothing about which workflow produced it (every Actions workflow is app 15368). Its
 // `check_suite.id` does: it equals the `check_suite_id` of the workflow run that created it. Both must be integers;
 // a missing id on either side never matches.
+// A workflow run's `path` may carry an `@ref` suffix; it is compared without it (as CI-T-b).
+const filePath = (p) => (typeof p === "string" ? p.split("@")[0] : p);
 export function latestRunOf(workflows, path) {
-  return workflows.find((w) => w.path === path);
+  return workflows.find((w) => filePath(w.path) === path);
 }
 export function belongsTo(checkSuiteId, run) {
   return run !== undefined && Number.isInteger(checkSuiteId) && Number.isInteger(run.check_suite_id) && checkSuiteId === run.check_suite_id;
@@ -332,14 +334,19 @@ export function belongsTo(checkSuiteId, run) {
 const newestFirst = (a, b) => (Number.isInteger(b.id) ? b.id : -1) - (Number.isInteger(a.id) ? a.id : -1);
 
 // GI-3b (Codex PR412-r1): the `head_sha` run index can lag for many minutes (CI-T-b, DEVOS-197). When it does not list
-// the aggregator's run, the run is read directly from the id in a check run's `details_url`, and counts only when
+// the aggregator's run, the run of the newest pinned check run that resolves is read directly from the id in its
+// `details_url` (one read per check suite, at most 5 suites), and counts only when
 // GitHub's own record of it is a run of the aggregator's file, for this SHA, whose `check_suite_id` is that check run's
 // suite. A 404 leaves it unresolved (refused, never guessed); any other failed read cannot run (exit 2).
 async function directRunOf(gh, repo, sha, checks, path) {
   const prefix = `https://github.com/${repo}/actions/runs/`;
-  for (const c of checks.slice(0, 5)) {
+  const tried = new Set();
+  for (const c of checks) {
+    if (tried.size >= 5) break;
+    if (!Number.isInteger(c.check_suite?.id) || tried.has(c.check_suite.id)) continue;
     const m = typeof c.details_url === "string" && c.details_url.startsWith(prefix) ? /^(\d+)(?:\/|$)/.exec(c.details_url.slice(prefix.length)) : null;
     if (!m) continue;
+    tried.add(c.check_suite.id);
     let w;
     try {
       w = await gh.get(`/repos/${repo}/actions/runs/${m[1]}`);
@@ -347,7 +354,7 @@ async function directRunOf(gh, repo, sha, checks, path) {
       if (e instanceof CannotRun && / HTTP 404$/.test(e.message)) continue;
       throw e;
     }
-    if (w && typeof w.path === "string" && w.path.split("@")[0] === path && w.head_sha === sha && belongsTo(c.check_suite?.id, w)) return w;
+    if (w && typeof w.path === "string" && filePath(w.path) === path && w.head_sha === sha && belongsTo(c.check_suite?.id, w)) return w;
   }
   return undefined;
 }

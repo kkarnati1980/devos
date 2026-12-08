@@ -54,6 +54,7 @@ function fakeGitHub(over = {}) {
       return reply(200, { total_count: list.length, check_runs: slice });
     }
     const direct = /^\/repos\/kkarnati1980\/devos\/actions\/runs\/(\d+)$/.exec(path);
+    if (direct && init.method === "GET" && state.directStatus) return reply(state.directStatus, { message: "no" });
     if (direct && init.method === "GET") return state.directRuns?.[direct[1]] ? reply(200, state.directRuns[direct[1]]) : reply(404, { message: "Not Found" });
     // DEVOS-212: as the real API: the list endpoint carries `creator`; the combined status does not.
     if (path.startsWith(`/repos/${REPO}/commits/${HEAD}/statuses`)) { const pg = Number(new URL(path, "https://x").searchParams.get("page") ?? 1); return reply(200, state.statuses.slice((pg - 1) * 100, pg * 100)); }
@@ -296,6 +297,21 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app (Codex PR409-r
   r = await run(f);
   assert.equal(r.code, 1, "a 404 on the direct read leaves the run unresolved: refused, not guessed");
   assert.ok(r.reasons.some((x) => x.includes("aggregator workflow .github/workflows/ci-gate.yml has no successful latest run")), r.reasons.join("; "));
+  // Any other failed direct read cannot run: exit 2, never a merge.
+  for (const directStatus of [403, 502]) {
+    f = fakeGitHub({ workflowRuns: noIndex, checkRuns: green(linked), directStatus });
+    await assert.rejects(run(f), (e) => e instanceof CannotRun && e.message.includes(`HTTP ${directStatus}`), `a direct read answered ${directStatus} cannot run (main exits 2)`);
+    assert.equal(merges(f).length, 0);
+  }
+  // An index path with an @ref suffix is the same file.
+  f = fakeGitHub({ workflowRuns: ownRun.map((w) => (w.id === 14 ? { ...w, path: ".github/workflows/ci-gate.yml@refs/pull/7/merge" } : w)) });
+  assert.equal((await run(f)).code, 0, "an @ref suffix on the indexed run's path is ignored");
+  // Re-run attempts in one suite cost one direct read, so other suites' checks still fit in the 5-read limit.
+  const attempts = Array.from({ length: 6 }, (_, i) => ({ ...impostorCheck(777), id: 300 + i, details_url: `https://github.com/${REPO}/actions/runs/22/job/${i}` }));
+  f = fakeGitHub({ workflowRuns: noIndex, checkRuns: [...green(linked), ...attempts], directRuns: { 14: run14, 22: { id: 22, path: ".github/workflows/impostor.yml", head_sha: HEAD, check_suite_id: 777, status: "completed", conclusion: "success" } } });
+  r = await run(f);
+  assert.equal(r.code, 0, `one read per suite: ${r.reasons.join("; ")}`);
+  assert.equal(f.calls.filter((c) => c.path === `/repos/${REPO}/actions/runs/22`).length, 1, "suite 777 is read once");
   f = fakeGitHub({ workflowRuns: noIndex, checkRuns: green({ ...linked, details_url: `https://github.com/other/repo/actions/runs/14/job/9` }), directRuns: { 14: run14 } });
   assert.equal((await run(f)).code, 1, "a details_url outside this repo is never read");
   // The newest in-suite check decides (a re-run in the same suite): an older success under a newer failure refuses.
