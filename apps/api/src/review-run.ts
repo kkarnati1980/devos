@@ -524,7 +524,8 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     // Design note "The send gate is one function, owned by the run, evaluated last" (Codex PR423-r3 (1)/(2)): everything
     // that may forbid a send is checked by `mayStill`, and that function is the client's `beforeSend`, the last await
     // before the write. In order: this delivery's own marker is still the newest event (by its `delivery` token); the row,
-    // read then, is still open (a cancel or limit stop after the start sends nothing); and, after both reads, the marker's
+    // read then, is still open (a cancel or limit stop after the start sends nothing); the project, read then, is not
+    // paused (Codex PR425-r1); and, after those reads, the marker's
     // monotonic deadline on this delivery's own clock and its wall-clock deadline (`ts + REVIEW_TIMEOUT_MS`) both still
     // leave time. A failed read or a clock that throws answers false. The runner keeps no separate pre-call check that
     // could be the only one to hold a condition; the client's own timer and `deadlineAt` stay as extra bounds only.
@@ -533,6 +534,9 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
       let status: string | undefined;
       try { status = (await store.loadRun(runId))?.status; } catch { return false; }
       if (status !== "queued" && status !== "running") return false;
+      // Codex PR425-r1: a pause only updates the project row, so the gate reads it too; a pause committed after the start
+      // sends nothing. A failed read sends nothing.
+      try { if (await store.isProjectPaused(row.projectId)) return false; } catch { return false; }
       try { return Math.floor(Math.min(deadline - clock(), markerTs + REVIEW_TIMEOUT_MS - Date.now())) >= 1; } catch { return false; }
     };
     // Design note "A side effect is gated only by what cannot change before it happens" (b): the absolute wall-clock send

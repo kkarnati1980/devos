@@ -1444,3 +1444,27 @@ test("v6-2-i-a: a redelivery sends nothing, writes nothing and answers incomplet
     assert.equal(JSON.stringify([store.events, [...store.runs.values()], store.costs, store.telemetry, store.errors]), before, status);
   }
 });
+
+test("Codex PR425-r1: a project paused after the start sends no request line through the real client", async () => {
+  const svc = await fake((_l, s) => s.end(`${JSON.stringify({ ok: true, usage: U, verdict: PASS })}\n`));
+  try {
+    const store = seeded();
+    const paused = store.isProjectPaused.bind(store);
+    let pause = false;
+    store.isProjectPaused = async (id) => pause || paused(id);
+    // The pause commits after the run started and before the client's connect.
+    const out = await runReview(deps(store, async (r, opts) => { pause = true; return requestReview(svc.path, r, opts); }), job());
+    assert.equal(svc.lines().length, 0);
+    assert.equal(out.reason, "review-not_sent");
+    assert.equal(store.costs.length, 0);
+    // A pause read that fails sends nothing either.
+    const s2 = seeded();
+    const orig2 = s2.isProjectPaused.bind(s2);
+    let broken = false;
+    s2.isProjectPaused = async (id) => { if (broken) throw new Error("db down"); return orig2(id); };
+    const out2 = await runReview(deps(s2, async (r, opts) => { broken = true; return requestReview(svc.path, r, opts); }), job());
+    assert.equal(svc.lines().length, 0);
+    assert.equal(out2.reason, "review-not_sent");
+  } finally { await svc.close(); }
+});
+
