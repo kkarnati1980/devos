@@ -3,8 +3,8 @@
 # D1-passed SHA. Run as root by the server agent (decision E) with the service stopped, or by hand the same way.
 #   1. one install at a time (flock), the devos-sandbox group, the Docker `rm -f` checks (decision D);
 #   2. builds the launcher image from a base pinned by digest and extracts /node and /app into a staging directory (A);
-#   3. builds the proxy image and the interim role image (role.Dockerfile, pinned base) and tags them with their catalogue
-#      names (C);
+#   3. builds the proxy image and the interim role image (role.Dockerfile, pinned base) and tags them in their catalogue
+#      repositories under this install's own tag `:i-<build>` (C);
 #   4. pins each name to the digest Docker reports for the local image, checks each image's config with the launcher's
 #      checkImageConfig, checks the catalogue with the built package's own
 #      readCatalogue, and installs it 0600 by rename (C);
@@ -110,7 +110,8 @@ d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || fail extract
 chmod 0700 "$STAGE/node"
 timeout 30 "$STAGE/node" --version >/dev/null 2>&1 || fail node-version
 
-# Decision C: the images, under their catalogue names (local tags, never pushed or pulled).
+# Decision C: the images, in their catalogue repositories under this install's own tag `:i-<build>` (local tags, never pushed
+# or pulled; pre-review 3, "The live catalogue's names never move").
 d 1800 build -q -f "$REPO/packages/sandbox/proxy.Dockerfile" --build-arg "NODE_IMAGE=$NODE_ALPINE" -t "ghcr.io/devos/sandbox-egress:$BUILD" "$REPO" >/dev/null 2>&1 || fail build-proxy
 d 1800 build -q -f "$REPO/scripts/server/sandboxd/role.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t "ghcr.io/devos/sandbox-agent:$BUILD" "$REPO/scripts/phase0/agent-spike" >/dev/null 2>&1 || fail build-role
 # The digest of this install's own tag, in the catalogue's form `name@sha256:<digest>`.
@@ -151,6 +152,8 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 # Pre-review 3 (low): a previous install is one that succeeded (its build record), not merely files a failed one left.
 PREV_BUILD=""
 if [ -f "$ROOT/installed-build" ]; then PREV_BUILD="$(head -c 64 "$ROOT/installed-build" | tr -cd 'a-z0-9-')"; HAD_PREVIOUS=1; fi
+# Pre-review 4 (low 4): only a record in this script's own form names tags to remove.
+[[ "$PREV_BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || PREV_BUILD=""
 ROLLBACK=1
 sc stop devos-sandboxd || true
 # Pre-review 2 (low): a stop that failed (a hung stop job cut by its timeout) leaves the old launcher serving, and its socket
@@ -178,9 +181,13 @@ until [ -S "$SOCKET" ]; do
   [ "$waited" -lt "$SOCKET_WAIT" ] || fail no-socket
   sleep 1; waited=$((waited + 1))
 done
-ROLLBACK=0
+# Pre-review 4 (low 1): the new tags are kept before the rollback is disarmed, so no signal between the two removes the
+# tags the serving launcher pins.
 INSTALLED=1
-printf '%s\n' "$BUILD" > "$ROOT/installed-build.tmp" && mv -f "$ROOT/installed-build.tmp" "$ROOT/installed-build" || true
+ROLLBACK=0
+# Pre-review 4 (low 2): a record that cannot be written is reported (the launcher is serving; the next install would not
+# know it), never skipped silently.
+printf '%s\n' "$BUILD" > "$ROOT/installed-build.tmp" && mv -f "$ROOT/installed-build.tmp" "$ROOT/installed-build" || echo "sandboxd-install-warning record" >&2
 rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old"
 if [ -n "$PREV_BUILD" ] && [ "$PREV_BUILD" != "$BUILD" ]; then
   d 60 rmi "ghcr.io/devos/sandbox-agent:$PREV_BUILD" "ghcr.io/devos/sandbox-egress:$PREV_BUILD" >/dev/null 2>&1 || true
