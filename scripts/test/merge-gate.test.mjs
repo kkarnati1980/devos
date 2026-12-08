@@ -115,18 +115,37 @@ test("AT2 no Codex PASS (missing, CHANGES_REQUESTED, pending, or a PASS labelled
 });
 
 test("AT3 red or unfinished CI on the head SHA: refused, no merge", async () => {
-  const cases = [
-    [{ name: "build", status: "completed", conclusion: "failure" }],
-    [{ name: "build", status: "completed", conclusion: "success" }, { name: "db", status: "in_progress", conclusion: null }],
-    [{ name: "build", status: "completed", conclusion: "cancelled" }],
-    [{ name: "build", status: "completed", conclusion: "timed_out" }],
-    [],
-    [{ name: "e2e", status: "completed", conclusion: "skipped" }],
+  // Codex PR421-r4: every case carries the green required checks, so the refusal is the bad run's own reason
+  // and not a missing required check.
+  const REQUIRED_GREEN = [
+    { name: "floor-guard", status: "completed", conclusion: "success" },
+    { name: "ci-gate", status: "completed", conclusion: "success" },
   ];
-  for (const checkRuns of cases) {
+  const cases = [
+    [[{ name: "build", status: "completed", conclusion: "failure" }], /check "build" concluded failure/],
+    [[{ name: "build", status: "completed", conclusion: "success" }, { name: "db", status: "in_progress", conclusion: null }], /check "db" is in_progress/],
+    [[{ name: "build", status: "completed", conclusion: "cancelled" }], /check "build" concluded cancelled/],
+    [[{ name: "build", status: "completed", conclusion: "timed_out" }], /check "build" concluded timed_out/],
+  ];
+  for (const [bad, reason] of cases) {
+    const checkRuns = [...REQUIRED_GREEN, ...bad];
     const f = fakeGitHub({ checkRuns });
     const r = await run(f);
     assert.equal(r.code, 1, JSON.stringify(checkRuns));
+    const text = r.reasons.join("\n");
+    assert.match(text, reason, JSON.stringify(checkRuns));
+    assert.doesNotMatch(text, /required check/, "the required checks are green, so they explain nothing");
+    assert.equal(merges(f).length, 0);
+  }
+  // No check runs at all, or only skipped ones, have no required checks to carry: assert their own reason.
+  for (const [checkRuns, reason] of [
+    [[], /no CI check runs on the head SHA/],
+    [[{ name: "e2e", status: "completed", conclusion: "skipped" }], /no CI check run succeeded/],
+  ]) {
+    const f = fakeGitHub({ checkRuns });
+    const r = await run(f);
+    assert.equal(r.code, 1, JSON.stringify(checkRuns));
+    assert.match(r.reasons.join("\n"), reason, JSON.stringify(checkRuns));
     assert.equal(merges(f).length, 0);
   }
 });
