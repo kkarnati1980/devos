@@ -8,9 +8,13 @@
 #   4. pins each name to the digest Docker reports for the local image, checks each image's config with the launcher's
 #      checkImageConfig, checks the catalogue with the built package's own
 #      readCatalogue, and installs it 0600 by rename (C);
-#   5. installs the unit, swaps the staged files into place, and starts the service.
+#   5. installs the unit, swaps the staged files into place, starts the service, and waits a bounded time for its socket;
+#      any failure after the stop restores the previous unit, files and catalogue and restarts them (pre-review 1, medium).
+# Decision B: a /run that carries a default ACL is refused before anything is built (when getfacl is present).
+# Decision E (the server agent running this script) is c2-b-ii-c's; until it merges, root runs it by hand from a checkout
+# of a D1-passed SHA.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker.
-# SANDBOXD_PREFIX, DOCKER and SYSTEMCTL exist only for the test (scripts/test/sandbox-install.test.mjs); the server agent
+# SANDBOXD_PREFIX, DOCKER, SYSTEMCTL, GETFACL and SANDBOXD_SOCKET_WAIT exist only for the test (scripts/test/sandbox-install.test.mjs); the server agent
 # never sets them.
 set -euo pipefail
 umask 077
@@ -22,6 +26,10 @@ readonly NODE_ALPINE='node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e
 P="${SANDBOXD_PREFIX:-}"
 DOCKER="${DOCKER:-docker}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
+GETFACL="${GETFACL:-getfacl}"
+# Seconds the started service has to publish its socket (its start-up sweep runs first; 120 s covers a full sweep pass).
+SOCKET_WAIT="${SANDBOXD_SOCKET_WAIT:-120}"
+SOCKET="$P/run/devos-sandbox/sandbox.sock"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ROOT="$P/root/.devos/sandbox"
 UNIT="$P/etc/systemd/system/devos-sandboxd.service"
@@ -29,9 +37,28 @@ UNIT="$P/etc/systemd/system/devos-sandboxd.service"
 LOCK="$P/root/.devos/sandboxd-install.lock"
 EXTRACT="devos-sandboxd-extract"
 
-fail() { echo "sandboxd-install-failed $1" >&2; exit 1; }
+# Set once the service is stopped: from then on every failure restores the previous install before it exits.
+ROLLBACK=0
+fail() { echo "sandboxd-install-failed $1" >&2; [ "$ROLLBACK" = 0 ] || rollback; exit 1; }
 # Runs a Docker call with a time limit; its output is never printed (it could quote image config).
 d() { local t="$1"; shift; timeout --kill-after=10 "$t" "$DOCKER" "$@"; }
+# Pre-review 1 (low): every systemctl call has a time limit too.
+sc() { timeout --kill-after=10 120 "$SYSTEMCTL" "$@" >/dev/null 2>&1; }
+# Pre-review 1 (medium): `enable --now` of a Type=simple unit succeeds even when the launcher exits at once, so a failure
+# after the stop puts back what ran before: the unit, node, app and catalogue kept as `.old`, then a restart. A host with
+# no previous install is left stopped and disabled, so a broken launcher never restart-loops. Best effort: it never fails.
+rollback() {
+  ROLLBACK=0
+  sc stop devos-sandboxd || true
+  local f
+  for f in node app catalogue.json; do
+    if [ -e "$ROOT/$f.old" ]; then rm -rf "$ROOT/$f"; mv "$ROOT/$f.old" "$ROOT/$f" || true; fi
+  done
+  if [ -e "$UNIT.old" ]; then mv -f "$UNIT.old" "$UNIT" || true; fi
+  sc daemon-reload || true
+  if [ -e "$ROOT/node" ] && [ "$HAD_PREVIOUS" = 1 ]; then sc start devos-sandboxd || true; else sc disable devos-sandboxd || true; fi
+}
+HAD_PREVIOUS=0
 
 [ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
 mkdir -p "$(dirname "$LOCK")" "$ROOT"
@@ -49,6 +76,13 @@ if [ -z "$P" ]; then getent group devos-sandbox >/dev/null || groupadd --system 
 probe="devos-check-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 d 60 rm -f "$probe" >/dev/null 2>&1 || fail rm-missing
 d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
+# Decision B (pre-review 1, medium): the socket directory is made fresh on /run, so a default ACL on /run would be inherited
+# by it and hand the new socket to whoever it names. Such a /run is refused while getfacl is present (no getfacl, no ACLs
+# to read: the tools that set them ship together).
+if command -v "$GETFACL" >/dev/null 2>&1; then
+  acl="$(timeout 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
+  [ -z "$(printf '%s' "$acl" | tr -d '[:space:]')" ] || fail run-default-acl
+fi
 
 # Decision A: the launcher's build, extracted.
 d 1800 build -q -f "$REPO/packages/sandbox/sandboxd.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t devos-sandboxd-build:local "$REPO" >/dev/null 2>&1 || fail build-launcher
@@ -96,16 +130,32 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
     writeFileSync(process.env.OUT, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
   ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail catalogue
 
-# The unit, then the swap (the service is stopped first: the real entry point never runs beside a live launcher).
-"$SYSTEMCTL" stop devos-sandboxd >/dev/null 2>&1 || true
-mkdir -p "$(dirname "$UNIT")"
+# The unit, then the swap (the service is stopped first: the real entry point never runs beside a live launcher). From the
+# stop on, a failure rolls back (see `rollback`).
+[ ! -e "$ROOT/node" ] || HAD_PREVIOUS=1
+ROLLBACK=1
+sc stop devos-sandboxd || true
+rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old"
+mkdir -p "$(dirname "$UNIT")" || fail unit
+[ ! -e "$UNIT" ] || cp -p "$UNIT" "$UNIT.old" || fail unit
 install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" && mv -f "$UNIT.tmp" "$UNIT" || fail unit
-rm -rf "$ROOT/node.old" "$ROOT/app.old"
-[ ! -e "$ROOT/node" ] || mv "$ROOT/node" "$ROOT/node.old"
-[ ! -e "$ROOT/app" ] || mv "$ROOT/app" "$ROOT/app.old"
-mv "$STAGE/node" "$ROOT/node" && mv "$STAGE/app" "$ROOT/app" && mv -f "$STAGE/catalogue.json" "$ROOT/catalogue.json" || fail swap
-chmod 0700 "$ROOT"
-"$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || fail daemon-reload
-"$SYSTEMCTL" enable --now devos-sandboxd >/dev/null 2>&1 || fail start
-rm -rf "$ROOT/node.old" "$ROOT/app.old"
+# Pre-review 1 (low): one guarded swap step; every move in it is undone by the rollback.
+swap() {
+  local f
+  for f in node app catalogue.json; do
+    if [ -e "$ROOT/$f" ]; then mv "$ROOT/$f" "$ROOT/$f.old" || return 1; fi
+  done
+  mv "$STAGE/node" "$ROOT/node" && mv "$STAGE/app" "$ROOT/app" && mv "$STAGE/catalogue.json" "$ROOT/catalogue.json" && chmod 0700 "$ROOT"
+}
+swap || fail swap
+sc daemon-reload || fail daemon-reload
+sc enable --now devos-sandboxd || fail start
+# The start is judged by its socket: the launcher publishes it only after every start-up cleanup and the catalogue passed.
+waited=0
+until [ -S "$SOCKET" ]; do
+  [ "$waited" -lt "$SOCKET_WAIT" ] || fail no-socket
+  sleep 1; waited=$((waited + 1))
+done
+ROLLBACK=0
+rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old"
 echo "sandboxd-install-ok agent=${AGENT#*@} egress=${EGRESS#*@}"

@@ -16,7 +16,8 @@ ExecStart=/usr/bin/flock --nonblock --conflict-exit-code 75 /run/lock/devos-sand
 Restart=always
 RestartSec=5
 # A start that is still cleaning is never killed by systemd (c2-b-i, PR391-r4). A start blocked on a stalled log sink is
-# stopped by the operator (c2-b-ii decision B); the c4 check reports a launcher activating for more than 30 minutes.
+# stopped by the operator (c2-b-ii decision B). With Type=simple a stuck start shows `active`, never `activating`, so the
+# c4 check reports a launcher that is active with no socket at /run/devos-sandbox/sandbox.sock for more than 30 minutes.
 TimeoutStartSec=infinity
 # A dying launcher's Docker CLI calls die with it (c2-b-i, PR391-r4 pre-review).
 KillMode=control-group

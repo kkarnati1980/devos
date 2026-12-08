@@ -16,7 +16,7 @@ const AGENT = "ghcr.io/devos/sandbox-agent@sha256:" + "a".repeat(64);
 const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
 
 /** A fake docker: every call is logged; `FAIL` names a subcommand that exits 1, `FAIL_NET` fails `network …`, and `DIGESTS=none` reports an image ID only. */
-function setup(env = {}) {
+function setup(env = {}, pre = () => {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "devos-install-"));
   const bin = path.join(dir, "bin");
   mkdirSync(bin);
@@ -48,13 +48,25 @@ case "$1" in
 esac
 exit 0
 `);
-  writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\n[ "$1" = "$SYSTEMCTL_FAIL" ] && exit 1\nexit 0\n`);
-  chmodSync(path.join(bin, "docker"), 0o755);
-  chmodSync(path.join(bin, "systemctl"), 0o755);
   const prefix = path.join(dir, "root");
+  const sock = path.join(prefix, "run/devos-sandbox/sandbox.sock");
+  mkdirSync(path.join(prefix, "run"), { recursive: true });
+  // The fake service publishes its socket on `enable` unless NO_SOCKET is set (a launcher that exits at once).
+  writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
+echo "systemctl $*" >> "${log}"
+[ "$1" = "$SYSTEMCTL_FAIL" ] && exit 1
+if [ "$1" = enable ] && [ -z "$NO_SOCKET" ]; then
+  mkdir -p "${path.dirname(sock)}" && python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${sock}"
+fi
+exit 0
+`);
+  // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default).
+  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\nprintf '%s' "$ACL_OUT"\n`);
+  for (const f of ["docker", "systemctl", "getfacl"]) chmodSync(path.join(bin, f), 0o755);
+  pre(prefix);
   const r = spawnSync("bash", [SCRIPT], {
     encoding: "utf8",
-    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), SYSTEMCTL: path.join(bin, "systemctl"), ...env },
+    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), SYSTEMCTL: path.join(bin, "systemctl"), GETFACL: path.join(bin, "getfacl"), SANDBOXD_SOCKET_WAIT: "2", ...env },
   });
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
   return { r, calls, root: path.join(prefix, "root/.devos/sandbox"), unit: path.join(prefix, "etc/systemd/system/devos-sandboxd.service") };
@@ -114,10 +126,12 @@ test("c2-b-ii-a: each failing step stops the install with its own fixed reason, 
 });
 
 test("c2-b-ii-a: a unit that does not start is reported, and the catalogue it was given stays checked", { timeout: 60_000 }, () => {
-  const { r, root } = setup({ SYSTEMCTL_FAIL: "enable" });
+  const { r, calls, root } = setup({ SYSTEMCTL_FAIL: "enable" });
   assert.equal(r.status, 1);
   assert.equal(r.stderr, "sandboxd-install-failed start\n");
   assert.ok(existsSync(path.join(root, "catalogue.json")));
+  // Pre-review 1 (medium): a fresh install that does not start is left stopped and disabled, never restart-looping.
+  assert.equal(calls.filter((c) => c.startsWith("systemctl")).at(-1), "systemctl disable devos-sandboxd");
 });
 
 function readdir(dir) {
@@ -141,4 +155,54 @@ test("c2-b-ii-a (pre-review 1, high): the interim role image declares no ENV or 
   const lines = df.split("\n").filter((l) => l.trim() && !l.startsWith("#"));
   assert.ok(!lines.some((l) => /^\s*(ENV|VOLUME)\b/i.test(l)));
   assert.ok(lines.some((l) => /node:22-bookworm-slim@sha256:\*/.test(l)));
+});
+
+test("c2-b-ii-a (pre-review 1, medium): a /run with a default ACL is refused before anything is built", { timeout: 60_000 }, () => {
+  const { r, calls, root, unit } = setup({ ACL_OUT: "user::rwx\ngroup:staff:rwx\nmask::rwx\nother::---\n" });
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "sandboxd-install-failed run-default-acl\n");
+  assert.ok(calls.some((c) => /^getfacl -d -c -p .*\/run$/.test(c)));
+  assert.ok(!calls.some((c) => c.startsWith("docker build") || c.startsWith("systemctl")));
+  assert.ok(!existsSync(unit));
+  assert.deepEqual(readdir(root), []);
+  // No getfacl on the host: nothing to read, the install goes ahead.
+  const none = setup({ GETFACL: "/nonexistent/getfacl" });
+  assert.equal(none.r.status, 0, none.r.stderr);
+});
+
+test("c2-b-ii-a (pre-review 1, medium): a started service that never publishes its socket fails the install", { timeout: 60_000 }, () => {
+  const { r, calls } = setup({ NO_SOCKET: "1" });
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "sandboxd-install-failed no-socket\n");
+  const sc = calls.filter((c) => c.startsWith("systemctl"));
+  assert.deepEqual(sc.slice(-2), ["systemctl daemon-reload", "systemctl disable devos-sandboxd"]);
+});
+
+test("c2-b-ii-a (pre-review 1, medium): a failed upgrade restores the previous unit, files and catalogue and restarts them", { timeout: 60_000 }, () => {
+  const seed = (prefix) => {
+    const root = path.join(prefix, "root/.devos/sandbox");
+    mkdirSync(path.join(root, "app/dist"), { recursive: true });
+    writeFileSync(path.join(root, "node"), "old-node");
+    writeFileSync(path.join(root, "app/dist/sandboxd-main.js"), "old-app");
+    writeFileSync(path.join(root, "catalogue.json"), "old-catalogue");
+    mkdirSync(path.join(prefix, "etc/systemd/system"), { recursive: true });
+    writeFileSync(path.join(prefix, "etc/systemd/system/devos-sandboxd.service"), "old-unit");
+  };
+  for (const env of [{ NO_SOCKET: "1" }, { SYSTEMCTL_FAIL: "enable" }, { SYSTEMCTL_FAIL: "daemon-reload" }]) {
+    const { r, calls, root, unit } = setup(env, seed);
+    assert.equal(r.status, 1, JSON.stringify(env));
+    assert.equal(readFileSync(path.join(root, "node"), "utf8"), "old-node");
+    assert.equal(readFileSync(path.join(root, "app/dist/sandboxd-main.js"), "utf8"), "old-app");
+    assert.equal(readFileSync(path.join(root, "catalogue.json"), "utf8"), "old-catalogue");
+    assert.equal(readFileSync(unit, "utf8"), "old-unit");
+    assert.equal(calls.filter((c) => c.startsWith("systemctl")).at(-1), "systemctl start devos-sandboxd");
+    assert.deepEqual(readdir(root), ["app", "catalogue.json", "node"]);
+    assert.ok(!existsSync(`${unit}.old`));
+  }
+  // A good upgrade replaces all three and keeps no `.old` copy.
+  const ok = setup({}, seed);
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+  assert.notEqual(readFileSync(path.join(ok.root, "catalogue.json"), "utf8"), "old-catalogue");
+  assert.deepEqual(readdir(ok.root), ["app", "catalogue.json", "node"]);
+  assert.ok(!existsSync(`${ok.unit}.old`));
 });
