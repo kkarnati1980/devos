@@ -31,6 +31,13 @@ function deps(store, call, record = async () => {}) {
   // The clock is moved past the resume lease, so a repeat delivery finishes what an earlier one left (as after a crash).
   return { store, slugOf: SLUG_OF, call, record, verdictAt: async () => null, prices: PRICES, estimateUsd: 0.12, now: () => Date.now() + 3_600_000 };
 }
+/** Codex PR422-r2 (3): a refused job logs only its refusal (seq 1, billed nothing) and its settle, never a marker. */
+const refusedOnly = (s) => {
+  assert.equal(s.events[0]?.seq, 1);
+  assert.equal(s.events[0]?.payload.refused, true);
+  assert.ok(!s.events.some((e) => e.payload.status === "review-calling"));
+  assert.equal(s.costs.length + s.telemetry.length, 0);
+};
 const job = (over = {}) => ({ runId: "run-1", projectId: PID, round: 0, kind: "review", request: REQ, ...over });
 
 /** A fake host service on a unix socket: answers with `answer(line, socket)`. */
@@ -147,7 +154,7 @@ test("a bad job is a final missing_input before any call; c2-a refuses non-revie
   assert.equal(store.errors[0].retryable, false);
   assert.equal(store.costs.length, 0);
   // The request is parsed before the marker: no review-calling event, so a retry never sees an interrupted call.
-  assert.equal(store.events.length, 0);
+  refusedOnly(store);
   // Refused kinds, rounds and projects are final missing_input too, never a throw the queue would retry, and none
   // writes the marker.
   for (const [d, j, reason] of [[deps(seeded(), call), job({ kind: "challenge" }), "review-kind_not_supported"],
@@ -162,7 +169,8 @@ test("a bad job is a final missing_input before any call; c2-a refuses non-revie
     // Codex PR399-r2: a job naming another project writes nothing for this run, so it can never end it.
     if (reason === "review-project_mismatch") assert.equal(d.store.errors.length, 0);
     else assert.equal(d.store.errors[0].retryable, false);
-    assert.equal(d.store.events.length, 0);
+    if (reason === "review-project_mismatch") assert.equal(d.store.events.length, 0);
+    else refusedOnly(d.store);
   }
   // A bad estimate is the worker's configuration: final, and nothing is written, so no run is rewritten.
   for (const est of [-1, Number.NaN, 0, 1e-13, 1_000_000]) {
@@ -344,7 +352,7 @@ test("a job refused by the client is refused before the marker: round bounds and
     assert.equal(calls, 0);
     assert.equal(out.status, "failed");
     assert.equal(out.errorType, "missing_input");
-    assert.equal(store.events.length, 0, JSON.stringify(Object.keys(over)));
+    refusedOnly(store);
   }
 });
 
@@ -580,7 +588,7 @@ test("Codex PR399-r1: values written are ones the store holds; the run row owns 
   const r1 = await runReview(deps(st1, call), job({ request: proto }));
   assert.equal(r1.errorType, "missing_input");
   assert.equal(calls, 0);
-  assert.equal(st1.events.length, 0);
+  refusedOnly(st1);
   // A model name with a NUL is bad_reply: the verdict is not stored and the estimate is charged.
   const st2 = seeded();
   const rows = [];
@@ -791,8 +799,9 @@ test("Codex PR399-r3 (1): the marker is held for the call's deadline plus the wr
 
 test("a job refused before the marker keeps another actor's end", async () => {
   const store = seeded();
-  const orig = store.recordError.bind(store);
-  store.recordError = async (...a) => { store.runs.get("run-1").status = "cancelled"; return orig(...a); };
+  // Codex PR422-r2 (3): the refusal's error row is written by settle's once-only write.
+  const orig = store.recordErrorOnce.bind(store);
+  store.recordErrorOnce = async (...a) => { store.runs.get("run-1").status = "cancelled"; return orig(...a); };
   assert.deepEqual(await runReview(deps(store, async () => assert.fail("no call")), job({ round: 1000 })), { status: "already_finished", runStatus: "cancelled" });
   assert.equal(store.runs.get("run-1").status, "cancelled");
 });
@@ -1506,7 +1515,8 @@ test("Codex PR411-r3 (1): a row cancelled during an ordinary redelivery's bill g
 });
 
 test("pre-review 1 of v6-2 (low 4): an unknown outcome write stores the verdict directly only inside the marker's lease", async () => {
-  for (const pastLease of [false, true]) {
+  // Codex PR422-r2 (1): "bound" starts the store with less than STORE_BOUND_MS of the marker's lease left.
+  for (const pastLease of [false, true, "bound"]) {
     const store = seeded();
     const append = store.appendEvent.bind(store);
     const last = store.lastEvent.bind(store);
@@ -1518,7 +1528,7 @@ test("pre-review 1 of v6-2 (low 4): an unknown outcome write stores the verdict 
     store.lastEvent = async (id) => { if (readsDown) throw new Error("store-down"); return last(id); };
     const call = async () => {
       readsDown = true;
-      if (pastLease) { const base = realNow(); Date.now = () => base + MARKER_LEASE_MS + 1; }
+      if (pastLease) { const base = realNow(); const jump = pastLease === "bound" ? MARKER_LEASE_MS - STORE_BOUND_MS + 1_000 : MARKER_LEASE_MS + 1; Date.now = () => base + jump; }
       return { status: "verdict", usage: U, verdict: PASS };
     };
     const rows = [];
@@ -1634,7 +1644,7 @@ test("Codex PR422-r1 (3): a queued request with a key runReviewJob refuses is re
     assert.equal(out.status, "failed", JSON.stringify(extra));
     assert.equal(out.reason, "review-bad_input", JSON.stringify(extra));
     assert.equal(calls, 0);
-    assert.equal(store.events.length, 0);
+    refusedOnly(store);
     assert.equal(store.costs.length, 0);
   }
   // A request missing a key is refused the same way.
@@ -1642,7 +1652,7 @@ test("Codex PR422-r1 (3): a queued request with a key runReviewJob refuses is re
   const { contract: _c, ...short } = REQ;
   const out = await runReview(deps(s2, async () => assert.fail("no call")), job({ request: short }));
   assert.equal(out.reason, "review-bad_input");
-  assert.equal(s2.events.length, 0);
+  refusedOnly(s2);
 });
 
 test("Codex PR422-r1 (1): a redelivery whose refusal is overtaken during its own settle answers from the store", async () => {
@@ -1755,4 +1765,45 @@ test("pre-review 4 of the PR422-r1 fix (low 1): the first delivery reads the sto
   assert.deepEqual(out, { status: "already_finished", runStatus: "failed" });
   assert.equal(store.events.at(-1).payload.status, "review-stored");
   assert.equal(store.costs.length, 1);
+});
+
+test("Codex PR422-r2 (2): two deliveries of KK's retry never both reach the verdict store", async () => {
+  const store = seeded();
+  const held = new Map();
+  let down = true;
+  let records = 0;
+  const record = async (r) => {
+    records++;
+    if (down) throw new Error("db down");
+    await new Promise((res) => setTimeout(res, 20));
+    held.set(`${r.projectId}/${r.headSha}/${r.round}`, r.verdict);
+  };
+  const d = { ...deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), record), verdictAt: async (p, h, n) => held.get(`${p}/${h}/${n}`) ?? null };
+  assert.equal((await runReview(d, job())).reason, "review-store_failed");
+  down = false;
+  records = 0;
+  const [a, b] = await Promise.all([runReview(d, job({ storeRetry: true })), runReview(d, job({ storeRetry: true }))]);
+  // Only the delivery whose claim won the seq stores; the other writes nothing and is delivered again.
+  assert.equal(records, 1);
+  assert.deepEqual([a.status, b.status].sort(), ["already_finished", "incomplete"]);
+  assert.equal(store.events.at(-1).payload.status, "review-stored");
+  assert.equal(store.costs.length, 1);
+  // The losing retry, delivered again, answers from the log.
+  assert.deepEqual(await runReview(d, job({ storeRetry: true })), { status: "already_finished", runStatus: "failed" });
+  assert.equal(records, 1);
+});
+
+test("Codex PR422-r2 (3): a refusal whose end committed with its reply lost is replayed as the same final failure", async () => {
+  const store = seeded();
+  const finish = store.finishOpenRun.bind(store);
+  let lose = 1;
+  store.finishOpenRun = async (...a) => { const r = await finish(...a); if (lose-- > 0) throw new Error("reply lost"); return r; };
+  const first = await runReview(deps(store, async () => assert.fail("no call")), job({ round: 1000 }));
+  assert.equal(first.status, "incomplete");
+  assert.equal(store.runs.get("run-1").status, "failed");
+  // The redelivery replays the logged refusal: the final failure the queue dead-letters, never already_finished.
+  const again = await runReview(deps(store, async () => assert.fail("no call")), job({ round: 1000 }));
+  assert.deepEqual(again, { status: "failed", reason: "review-bad_input", errorType: "missing_input", retryable: false, storeErrors: 0 });
+  assert.equal(store.errors.length, 1);
+  assert.equal(store.runs.get("run-1").turns, 0);
 });
