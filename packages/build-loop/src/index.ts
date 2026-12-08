@@ -33,6 +33,13 @@ export class PlanError extends BuildLoopError {
   }
 }
 
+/** Copies exactly `arr.length` items by index, so a custom iterator cannot add items past a checked length. */
+function byIndex<T, U>(arr: readonly T[], f: (v: T, i: number) => U): U[] {
+  const out: U[] = [];
+  for (let i = 0; i < arr.length; i++) out.push(f(arr[i] as T, i));
+  return out;
+}
+
 function deepFreeze<T>(value: T): T {
   if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
     Object.freeze(value);
@@ -100,12 +107,12 @@ function planInner(input: PlanInput): Plan {
   }
   const doneIn = input.done ?? [];
   if (!Array.isArray(doneIn)) throw new PlanError("bad_input", "input.done must be an array");
-  const done = new Set(Array.from(doneIn as readonly unknown[], (d) => checkId(d, "done id")));
+  const done = new Set(byIndex(doneIn as readonly unknown[], (d) => checkId(d, "done id")));
 
   const ids: string[] = [];
   const deps = new Map<string, string[]>();
   const lowered = new Map<string, string>(); // worktree paths must not collide on a case-insensitive file system
-  for (const m of input.modules) {
+  for (const m of byIndex(input.modules, (x) => x)) {
     if (m === null || typeof m !== "object") throw new PlanError("bad_input", "each module must be an object");
     const id = checkId(m.id, "module id");
     if (deps.has(id)) throw new PlanError("duplicate_module", `module ${id} is listed twice`, { module: id });
@@ -115,7 +122,7 @@ function planInner(input: PlanInput): Plan {
     if (!Array.isArray(m.dependsOn) || m.dependsOn.length > MAX_DEPS) {
       throw new PlanError("bad_input", `module ${id}: dependsOn must be an array of at most ${MAX_DEPS} ids`, { module: id });
     }
-    const list = [...new Set(Array.from(m.dependsOn as readonly unknown[], (d) => checkId(d, `module ${id} dependency`)))];
+    const list = [...new Set(byIndex(m.dependsOn as readonly unknown[], (d) => checkId(d, `module ${id} dependency`)))];
     ids.push(id);
     deps.set(id, list);
   }
@@ -224,8 +231,9 @@ function copySchedule(input: Schedule): Schedule {
   if (input === null || typeof input !== "object" || input.plan === null || typeof input.plan !== "object") {
     throw new BuildLoopError("bad_state", "schedule must come from createSchedule");
   }
+  if (!Array.isArray(input.plan.order)) throw new BuildLoopError("bad_state", "schedule plan order must be an array");
   const plan = planModules({
-    modules: Array.from(input.plan.order ?? [], (id) => ({ id, dependsOn: Object.hasOwn(input.plan.deps ?? {}, id) ? input.plan.deps[id]! : [] })),
+    modules: byIndex(input.plan.order, (id) => ({ id, dependsOn: Object.hasOwn(input.plan.deps ?? {}, id) ? input.plan.deps[id]! : [] })),
     done: input.plan.done,
   });
   const status: Record<string, ModuleStatus> = {};
@@ -235,7 +243,7 @@ function copySchedule(input: Schedule): Schedule {
     status[id] = st as ModuleStatus;
   }
   if (!Array.isArray(input.lanes) || input.lanes.length < 1 || input.lanes.length > MAX_LANES) throw new BuildLoopError("bad_state", "schedule lanes are invalid");
-  const lanes = Array.from(input.lanes, (l) => (l === null ? null : l));
+  const lanes = byIndex(input.lanes, (l) => (l === null ? null : l));
   const inLane = lanes.filter((l): l is string => l !== null);
   if (new Set(inLane).size !== inLane.length || inLane.some((l) => status[l] !== "running") || plan.order.some((id) => status[id] === "running" && !inLane.includes(id))) {
     throw new BuildLoopError("bad_state", "schedule lanes and running modules disagree");
@@ -423,7 +431,7 @@ export function cleanupPlan(reg: Worktrees): { remove: readonly string[]; keep: 
   checkRegistry(reg);
   const remove: string[] = [];
   const keep: string[] = [];
-  for (const [path, wt] of Object.entries(reg).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+  for (const [path, wt] of Object.entries(reg).map(([k, v]) => [normalisePath(k), v] as const).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     // Rule 5: a worktree is removed only when it is clean (an unknown dirty flag counts as dirty) and unheld.
     if (wt !== null && typeof wt === "object" && wt.dirty === false && wt.writer === null && Array.isArray(wt.readers) && wt.readers.length === 0) remove.push(path);
     else keep.push(path);
@@ -498,7 +506,7 @@ export function makeHandoff(input: Handoff): Handoff {
   if (!Array.isArray(rawTests) || rawTests.length === 0 || rawTests.length > HANDOFF_LIMITS.tests) {
     throw new BuildLoopError("bad_handoff", `tests must hold 1–${HANDOFF_LIMITS.tests} entries`);
   }
-  const tests = Array.from(rawTests as readonly HandoffTest[], (t, i) => {
+  const tests = byIndex(rawTests as readonly HandoffTest[], (t, i) => {
     if (t === null || typeof t !== "object") throw new BuildLoopError("bad_handoff", `tests[${i}] must be an object`);
     const { command, exitCode } = t;
     if (typeof exitCode !== "number" || !Number.isInteger(exitCode) || exitCode < 0 || exitCode > 255) throw new BuildLoopError("bad_handoff", `tests[${i}].exitCode must be an integer 0–255`);
@@ -508,7 +516,7 @@ export function makeHandoff(input: Handoff): Handoff {
   if (!Array.isArray(rawItems) || rawItems.length > HANDOFF_LIMITS.openItems) {
     throw new BuildLoopError("bad_handoff", `openItems must hold 0–${HANDOFF_LIMITS.openItems} entries`);
   }
-  const openItems = Array.from(rawItems as readonly unknown[], (o, i) => text(o, HANDOFF_LIMITS.openItem, `openItems[${i}]`));
+  const openItems = byIndex(rawItems as readonly unknown[], (o, i) => text(o, HANDOFF_LIMITS.openItem, `openItems[${i}]`));
   if (typeof deadlocked !== "boolean") throw new BuildLoopError("bad_handoff", "deadlocked must be a boolean");
   return deepFreeze({ moduleId, branch, headSha, tests, summary, openItems, deadlocked });
 }

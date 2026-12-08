@@ -90,6 +90,7 @@ test("AT4 two writers cannot share a worktree; readers can; only the holder rele
   assert.throws(() => assignWriter({ "w/a": { writer: null, readers: { length: 0 }, dirty: false } }, "w/b", "x"), code("bad_input"));
   assert.throws(() => assignWriter({ "w/a": null }, "w/b", "x"), code("bad_input"));
   assert.throws(() => cleanupPlan(null), code("bad_input"));
+  assert.throws(() => cleanupPlan(JSON.parse('{"__proto__": {"writer": null, "readers": [], "dirty": false}}')), code("bad_path"));
   assert.throws(() => release(freed, "worktrees/m1", null), code("bad_input"));
   assert.throws(() => release({}, "worktrees/toString", "builder-1"), code("not_holder"));
 });
@@ -202,6 +203,10 @@ test("AT9 handoff format: valid fields render; bad fields are refused; text cann
   let reads = 0;
   const tricky = { ...fields, get headSha() { return reads++ === 0 ? SHA : "x`\n## injected"; } };
   assert.equal(makeHandoff(tricky).headSha, SHA, "each field is read once");
+  const many = Array(200).fill({ command: "x", exitCode: 0 });
+  const short = [{ command: "x", exitCode: 0 }];
+  short[Symbol.iterator] = function* () { yield* many; };
+  assert.equal(makeHandoff({ ...fields, tests: short }).tests.length, 1, "a custom iterator cannot pass the length limit");
   const s = createSchedule({ modules: [mod("a")] });
   assert.ok(Object.isFrozen(s) && Object.isFrozen(s.status) && Object.isFrozen(s.lanes) && Object.isFrozen(s.plan.order));
   const n = nextAssignments(s);
