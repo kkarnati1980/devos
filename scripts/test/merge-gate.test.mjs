@@ -44,10 +44,17 @@ function fakeGitHub(over = {}) {
     if (state.fail5xx && init.method === "GET" && state.fail5xx-- > 0) return reply(502, {});
     if (path === `/repos/${REPO}/pulls/7` && init.method === "GET") return reply(200, state.pr);
     if (path.startsWith(`/repos/${REPO}/commits/${HEAD}/check-runs`)) {
-      const page = Number(new URL(url).searchParams.get("page"));
-      const slice = state.checkRuns.slice((page - 1) * 100, page * 100);
-      return reply(200, { total_count: state.checkRuns.length, check_runs: slice });
+      const q = new URL(url).searchParams;
+      const page = Number(q.get("page"));
+      // GI-3b (Codex PR412-r1): as GitHub's default `filter=latest`, `latestHides` keeps only the newest run (highest id)
+      // of each name; `filter=all` returns every run. Without `latestHides` every request sees every run.
+      let list = state.checkRuns;
+      if (state.latestHides && q.get("filter") === "latest") list = list.filter((c) => !list.some((o) => o.name === c.name && o.id > c.id));
+      const slice = list.slice((page - 1) * 100, page * 100);
+      return reply(200, { total_count: list.length, check_runs: slice });
     }
+    const direct = /^\/repos\/kkarnati1980\/devos\/actions\/runs\/(\d+)$/.exec(path);
+    if (direct && init.method === "GET") return state.directRuns?.[direct[1]] ? reply(200, state.directRuns[direct[1]]) : reply(404, { message: "Not Found" });
     // DEVOS-212: as the real API: the list endpoint carries `creator`; the combined status does not.
     if (path.startsWith(`/repos/${REPO}/commits/${HEAD}/statuses`)) { const pg = Number(new URL(path, "https://x").searchParams.get("page") ?? 1); return reply(200, state.statuses.slice((pg - 1) * 100, pg * 100)); }
     if (path.startsWith(`/repos/${REPO}/commits/${HEAD}/status`)) return reply(200, { total_count: state.statuses.length, statuses: state.statuses.map(({ creator, ...rest }) => rest) });
@@ -257,6 +264,45 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app (Codex PR409-r
     assert.equal(r.code, 1, `a ${conclusion} ci-gate check in ci-gate.yml's suite does not prove the aggregator`);
     assert.ok(r.reasons.some((x) => x.includes('no successful "ci-gate" check run belongs to .github/workflows/ci-gate.yml run 14')), r.reasons.join("; "));
   }
+  // Codex PR412-r1 (1): a newer same-named check in another suite, which GitHub's default `filter=latest` returns instead
+  // of the aggregator's own, hides nothing: the aggregator's checks are read with `filter=all`.
+  const genuine = { id: 100, ...impostorCheck(503) };
+  const newerImpostor = { id: 200, ...impostorCheck(777) };
+  f = fakeGitHub({ latestHides: true, checkRuns: [...green(newerImpostor), genuine] });
+  r = await run(f);
+  assert.equal(r.code, 0, `the in-suite ci-gate counts though filter=latest hides it: ${r.reasons.join("; ")}`);
+  assert.ok(f.calls.some((c) => c.path.includes("check-runs?check_name=ci-gate&filter=all")), "the aggregator's check runs are read with filter=all");
+  // Codex PR412-r1 (2): a skipped or neutral same-named check from another suite, listed first, does not decide the
+  // required check: the in-suite one does, so the head passes.
+  for (const conclusion of ["skipped", "neutral"]) {
+    f = fakeGitHub({ checkRuns: [...green({ ...impostorCheck(777), conclusion }), impostorCheck(503)] });
+    r = await run(f);
+    assert.equal(r.code, 0, `a ${conclusion} impostor listed first does not refuse: ${r.reasons.join("; ")}`);
+  }
+  // Codex PR412-r1 (3): the head_sha index does not list ci-gate.yml's run yet. The run is read directly from the
+  // check run's details_url and counts only when it is ci-gate.yml's run for this SHA in the check's suite.
+  const noIndex = ownRun.filter((w) => w.path !== ".github/workflows/ci-gate.yml");
+  const linked = { ...impostorCheck(503), id: 101, details_url: `https://github.com/${REPO}/actions/runs/14/job/9` };
+  const run14 = { id: 14, path: ".github/workflows/ci-gate.yml", head_sha: HEAD, check_suite_id: 503, status: "completed", conclusion: "success" };
+  f = fakeGitHub({ workflowRuns: noIndex, checkRuns: green(linked), directRuns: { 14: run14 } });
+  r = await run(f);
+  assert.equal(r.code, 0, `a lagging index is bridged by a direct read: ${r.reasons.join("; ")}`);
+  assert.ok(f.calls.some((c) => c.path === `/repos/${REPO}/actions/runs/14`), "the run was read directly");
+  for (const [bad, why] of [[{ check_suite_id: 777 }, "another suite"], [{ head_sha: MAIN }, "another SHA"], [{ path: ".github/workflows/impostor.yml" }, "another workflow file"], [{ conclusion: "failure" }, "a failed run"]]) {
+    f = fakeGitHub({ workflowRuns: noIndex, checkRuns: green(linked), directRuns: { 14: { ...run14, ...bad } } });
+    assert.equal((await run(f)).code, 1, `a directly read run of ${why} does not prove the aggregator`);
+  }
+  f = fakeGitHub({ workflowRuns: noIndex, checkRuns: green(linked) });
+  r = await run(f);
+  assert.equal(r.code, 1, "a 404 on the direct read leaves the run unresolved: refused, not guessed");
+  assert.ok(r.reasons.some((x) => x.includes("aggregator workflow .github/workflows/ci-gate.yml has no successful latest run")), r.reasons.join("; "));
+  f = fakeGitHub({ workflowRuns: noIndex, checkRuns: green({ ...linked, details_url: `https://github.com/other/repo/actions/runs/14/job/9` }), directRuns: { 14: run14 } });
+  assert.equal((await run(f)).code, 1, "a details_url outside this repo is never read");
+  // The newest in-suite check decides (a re-run in the same suite): an older success under a newer failure refuses.
+  f = fakeGitHub({ checkRuns: [...green({ ...impostorCheck(503), id: 100 }), { ...impostorCheck(503), id: 101, conclusion: "failure" }] });
+  r = await run(f);
+  assert.equal(r.code, 1, "the newest ci-gate in the aggregator's suite decides");
+  assert.ok(r.reasons.some((x) => x.includes('required check "ci-gate" is failure')), r.reasons.join("; "));
   // A red ci-gate check in the aggregator's own suite refuses, even beside a green impostor.
   f = fakeGitHub({ checkRuns: [...green(impostorCheck(777)), { ...impostorCheck(503), conclusion: "failure" }] });
   assert.equal((await run(f)).code, 1, "a red ci-gate check in ci-gate.yml's suite refuses");

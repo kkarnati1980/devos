@@ -82,10 +82,10 @@ export function githubClient({ token, fetchImpl = fetch, timeoutMs = 30_000, ret
   return { call, get };
 }
 
-async function allCheckRuns(gh, repo, sha) {
+async function allCheckRuns(gh, repo, sha, query = "filter=latest") {
   const runs = [];
   for (let page = 1; page <= 20; page++) {
-    const j = await gh.get(`/repos/${repo}/commits/${sha}/check-runs?filter=latest&per_page=100&page=${page}`);
+    const j = await gh.get(`/repos/${repo}/commits/${sha}/check-runs?${query}&per_page=100&page=${page}`);
     runs.push(...(j.check_runs ?? []));
     if (runs.length >= (j.total_count ?? 0) || (j.check_runs ?? []).length === 0) return runs;
   }
@@ -329,6 +329,40 @@ export function belongsTo(checkSuiteId, run) {
   return run !== undefined && Number.isInteger(checkSuiteId) && Number.isInteger(run.check_suite_id) && checkSuiteId === run.check_suite_id;
 }
 
+const newestFirst = (a, b) => (Number.isInteger(b.id) ? b.id : -1) - (Number.isInteger(a.id) ? a.id : -1);
+
+// GI-3b (Codex PR412-r1): the `head_sha` run index can lag for many minutes (CI-T-b, DEVOS-197). When it does not list
+// the aggregator's run, the run is read directly from the id in a check run's `details_url`, and counts only when
+// GitHub's own record of it is a run of the aggregator's file, for this SHA, whose `check_suite_id` is that check run's
+// suite. A 404 leaves it unresolved (refused, never guessed); any other failed read cannot run (exit 2).
+async function directRunOf(gh, repo, sha, checks, path) {
+  const prefix = `https://github.com/${repo}/actions/runs/`;
+  for (const c of checks.slice(0, 5)) {
+    const m = typeof c.details_url === "string" && c.details_url.startsWith(prefix) ? /^(\d+)(?:\/|$)/.exec(c.details_url.slice(prefix.length)) : null;
+    if (!m) continue;
+    let w;
+    try {
+      w = await gh.get(`/repos/${repo}/actions/runs/${m[1]}`);
+    } catch (e) {
+      if (e instanceof CannotRun && / HTTP 404$/.test(e.message)) continue;
+      throw e;
+    }
+    if (w && typeof w.path === "string" && w.path.split("@")[0] === path && w.head_sha === sha && belongsTo(c.check_suite?.id, w)) return w;
+  }
+  return undefined;
+}
+
+// GI-3b: the aggregator is its workflow run plus the newest pinned check run of its name inside that run's check
+// suite. Its check runs are read with `filter=all` (Codex PR412-r1), so a newer same-named run in another suite can
+// never hide the aggregator's own.
+export async function aggregatorOf(gh, repo, sha, workflows, agg, pin) {
+  const checks = (await allCheckRuns(gh, repo, sha, `check_name=${encodeURIComponent(agg.aggregatorCheck)}&filter=all`))
+    .filter((r) => r.name === agg.aggregatorCheck && (pin === undefined || r.app?.id === pin))
+    .sort(newestFirst);
+  const run = latestRunOf(workflows, agg.aggregatorWorkflowPath) ?? (await directRunOf(gh, repo, sha, checks, agg.aggregatorWorkflowPath));
+  return { run, check: run ? checks.find((r) => belongsTo(r.check_suite?.id, run)) : undefined };
+}
+
 // Reads every stored result for the PR's current head and returns { ok, sha, reasons[] }. Never merges.
 export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardReport = localGuardReport, kkAnswers = [] }) {
   const reasons = [];
@@ -360,11 +394,17 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   }
   // GI-3b (Codex PR409-r1): a check the `main` ruleset pins to an app counts only when that app posted it, as GitHub
   // judges it; a same-named run from any other app is ignored here.
+  // GI-3b (Codex PR412-r1): while the ruleset requires the aggregator, its required check is the one inside its own
+  // workflow run's check suite (aggregatorOf), never the first same-named run in the list.
   const pins = rulesetPins(config);
+  const agg = config.floorGuard;
+  const aggBound = !!agg && rulesetNames(config).includes(agg.aggregatorCheck);
+  const aggregator = aggBound ? await aggregatorOf(gh, repo, sha, workflows, agg, pins.get(agg.aggregatorCheck)) : undefined;
   for (const name of config.requiredCheckRuns) {
     const pin = pins.get(name);
-    const r = runs.find((x) => x.name === name && (pin === undefined || x.app?.id === pin));
-    if (!r) reasons.push(pin === undefined ? `required check "${name}" has not reported on the head SHA` : `required check "${name}" has not reported on the head SHA from app ${pin}, as the main ruleset requires`);
+    const own = aggBound && name === agg.aggregatorCheck;
+    const r = own ? aggregator.check : runs.find((x) => x.name === name && (pin === undefined || x.app?.id === pin));
+    if (!r) reasons.push(pin === undefined ? `required check "${name}" has not reported on the head SHA` : `required check "${name}" has not reported on the head SHA from app ${pin}, as the main ruleset requires${own ? `, in the check suite of ${agg.aggregatorWorkflowPath}` : ""}`);
     else if (r.conclusion !== "success") red.push({ check: name, suite: r.check_suite?.id, required: true, failed: r.conclusion === "failure", msg: `required check "${name}" is ${r.conclusion ?? r.status}, not success` });
   }
 
@@ -373,13 +413,11 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   // by name: the latest run of the aggregator's own workflow file must have succeeded, and a successful `ci-gate` check
   // run (from the pinned app) must belong to that run's check suite. No other `ci-gate` check run counts towards this.
   // These are refusal reasons, never set aside by Keeps.
-  const agg = config.floorGuard;
-  if (agg && rulesetNames(config).includes(agg.aggregatorCheck)) {
-    const aggRun = latestRunOf(workflows, agg.aggregatorWorkflowPath);
-    const aggPin = pins.get(agg.aggregatorCheck);
+  if (aggBound) {
+    const { run: aggRun, check: aggCheck } = aggregator;
     if (!aggRun || aggRun.status !== "completed" || aggRun.conclusion !== "success") {
       reasons.push(`the aggregator workflow ${agg.aggregatorWorkflowPath} has no successful latest run on the head SHA, so "${agg.aggregatorCheck}" is not proven (main ruleset)`);
-    } else if (!runs.some((r) => r.name === agg.aggregatorCheck && (aggPin === undefined || r.app?.id === aggPin) && r.status === "completed" && r.conclusion === "success" && belongsTo(r.check_suite?.id, aggRun))) {
+    } else if (!aggCheck || aggCheck.status !== "completed" || aggCheck.conclusion !== "success") {
       reasons.push(`no successful "${agg.aggregatorCheck}" check run belongs to ${agg.aggregatorWorkflowPath} run ${aggRun.id} (its check suite), so the aggregator is not proven (main ruleset)`);
     }
   }
