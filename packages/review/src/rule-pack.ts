@@ -3,6 +3,7 @@
 // that cites only unselected modules is advisory and never blocking (rules.md Review guidelines; ADR-0010).
 import { types } from "node:util";
 import { ReviewError } from "./errors.js";
+import { parseVerdict, type Finding, type Verdict } from "./verdict.js";
 import { hasInvisible } from "./invisible.js";
 
 export type Level = "lite" | "full";
@@ -228,4 +229,120 @@ export function buildRulePack(catalogue: unknown, selection: unknown): RulePack 
 /** True only for a pack `buildRulePack` returned (decision 3). */
 export function isRulePack(v: unknown): v is RulePack {
   return typeof v === "object" && v !== null && PACKS.has(v);
+}
+
+const ID = String.raw`(?:F[1-3]|SM-(?:0[1-9]|1[0-8]|C[1-3]))(?:-[LF]?(?:0|[1-9][0-9]{0,8}))?`;
+const LIST = String.raw`${ID}(?:, ?${ID})*`;
+/**
+ * Design note "One citation form, nothing id-like after it" (decision 4; Codex PR398-r1/r2: each looser pattern, with
+ * optional or unmatched brackets, `and`, `/` or a dash, or ids guessed from later text, let a malformed citation through).
+ * A citation is exactly the form the prompt asks for, at the very start of the evidence: ids joined by a comma, ended by a
+ * colon, either bare (`SM-07-L1, SM-03-L2: ...`) or in one matched pair of brackets (`[SM-07-L1, SM-03-L2]: ...`). Any
+ * other shape is no citation, so the finding stays blocking.
+ */
+const LEAD = new RegExp(String.raw`^(?:\[(${LIST})\]|(${LIST})):`); // offset 0, no leading space or newline (Codex PR398-r3)
+const ONE = new RegExp(ID, "g");
+/**
+ * After the citation, the evidence must be printable ASCII (no look-alike or hidden character needs listing) and nothing in
+ * it may read as an id, known, off or unknown: F then a digit, or SM then a digit or C and a digit, in any case, with up to
+ * 3 non-alphanumeric characters between and no letter or digit before (`F 2`, `sm.02`); or, glued after any text, SM, up
+ * to 3 separators that are not whitespace and a digit, or F, digits, a separator and a digit (`seeF4-1`, `aSM-02-L2`). Ordinary text (UTF-8, a short SHA, a hex colour,
+ * `buf1`) has none. Untrusted text can therefore only keep a finding blocking.
+ */
+const PLAIN = /^[\x20-\x7e]*$/; // printable ASCII only: a tab or line break keeps a finding blocking (Codex PR405-r1)
+const ID_START = /(?<![a-z0-9])(?:f[^a-z0-9]{0,3}\d+(?![a-z0-9])|sm[^a-z0-9]{0,3}(?:c[^a-z0-9]{0,3})?\d)/i;
+// Glued forms: F, up to 3 separators that are not whitespace, digits, a separator and a digit (`seeF4-1`, `seef-2-1`, Codex PR405-r2;
+// `of 2-3` and `of 1.5` stay prose because a space follows the f);
+// SM with up to 3 separators that are not whitespace before a digit (`seeSM02`, `seeSM_02`; `mechanism 2` stays prose, Codex PR398-r3).
+const GLUED = /f[^a-z0-9\s]{0,3}\d+[^a-z0-9]{1,3}[lf]?\d|sm[^a-z0-9\s]{0,3}(?:c[^a-z0-9\s]{0,3})?\d/i;
+/**
+ * A bare floor id glued after any letter: a capital F with up to 3 separators that are not whitespace (`seeF2`, `SSRF-2`,
+ * `XF2`), or a lower-case f with 1 to 3 such separators (`seef-2`); pre-review of the PR405 replacement. A lower-case f glued
+ * straight onto the digit (`buf1`, `seef2`) stays prose (residual), and `UTF-16` stays prose because a digit follows.
+ */
+const GLUED_FLOOR = /(?<=[A-Za-z])(?:F[^a-zA-Z0-9\s]{0,3}|f[^a-zA-Z0-9\s]{1,3})[1-3](?![0-9A-Za-z])/;
+/**
+ * Design note "The colour exemption is decided on the original text" (Codex PR405-r1 to r3: blanking colours before the id
+ * checks let each allowed separator hide an id behind a colour, `#F12-3`, `#F12 -3`, `#F12#3`). Nothing is ever blanked. The
+ * id checks run on the unmodified text, at every start position, and an id-like match is excused only when it lies wholly
+ * inside a hex colour token (`#` and 3, 4, 6 or 8 hex digits, nothing alphanumeric directly after) and no digit follows that
+ * token within 3 characters of any kind, spaces and `#` included. So `#F2A900` and `#F00` stay prose, while a colour
+ * followed closely by a digit (`#F00 2px`, `#f00/#0f0`) keeps the finding blocking: blocking is the safe side.
+ */
+const COLOUR = /#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{3,4})(?![0-9a-z])/gi;
+const sticky = (r: RegExp): RegExp => new RegExp(r.source, `${r.flags.replace(/[gy]/g, "")}y`);
+const ID_CHECKS: readonly RegExp[] = Object.freeze([ID_START, GLUED, GLUED_FLOOR].map(sticky));
+/** The spans of the colour tokens that may excuse a match: no digit within 3 characters after the token. */
+function colourSpans(t: string): [number, number][] {
+  const spans: [number, number][] = [];
+  for (const m of t.matchAll(COLOUR)) {
+    const end = m.index + m[0].length;
+    if (!/\d/.test(t.slice(end, end + 3))) spans.push([m.index, end]);
+  }
+  return spans;
+}
+/** True when a text holds anything that reads as an id (see above). Evidence and consequence are bounded by M3.4's caps. */
+const idLike = (t: string): boolean => {
+  if (!PLAIN.test(t)) return true;
+  const spans = colourSpans(t);
+  for (const r of ID_CHECKS) {
+    for (let i = 0; i < t.length; i++) {
+      r.lastIndex = i;
+      const m = r.exec(t);
+      if (m === null) continue;
+      const end = i + m[0].length;
+      if (!spans.some(([s, e]) => i > s && end <= e)) return true;
+    }
+  }
+  return false;
+};
+const STRICT = new RegExp(String.raw`^${ID}$`);
+/** The module or check ids a finding's evidence cites at its start (decision 4); [] when it cites none. */
+export function citedIds(evidence: string): string[] {
+  if (typeof evidence !== "string") return [];
+  const m = LEAD.exec(evidence);
+  return m ? [...new Set(((m[1] ?? m[2]) as string).match(ONE) ?? [])] : [];
+}
+const moduleOf = (id: string): string => (/^(F[1-3]|SM-(?:0[1-9]|1[0-8]|C[1-3]))/.exec(id) as RegExpExecArray)[1] as string;
+/** The modules a finding's evidence cites at its start: a check id cites its module (SM-02-L2 → SM-02). */
+export function citedModules(evidence: string): string[] {
+  return [...new Set(citedIds(evidence).map(moduleOf))].sort();
+}
+
+export interface GatedVerdict { effective: "PASS" | "CHANGES_REQUESTED"; blocking: Finding[]; advisory: Finding[] }
+
+/**
+ * Decision 4 (design note "Advisory only when known to be off"): the gate reads the pack the prompt was built with. A
+ * cited id is off only when the catalogue says so: its module is a catalogue module that is neither the floor nor
+ * selected, or it is a catalogue check of a selected module at a level that was not selected (SM-02-F1 with SM-02 at
+ * Lite). Every other id is on: the floor and any id of it, a selected module and its checks, and any id the catalogue
+ * does not have (a typo or an invented id never makes a finding advisory). A high or medium finding whose evidence starts
+ * with a citation of at least one id, all off, is returned as low in `advisory`; every other finding stays in `blocking`. `effective` is
+ * CHANGES_REQUESTED only while a blocking high or medium finding remains. The input verdict is never changed.
+ * Design note "One citation form, nothing id-like after it": the citation must have the one form the prompt asks for and
+ * nothing after it may read as an id. The verdict must be for `head`; M3.4-c2 passes the pack and head the prompt was built with.
+ */
+export function gateFindings(verdict: Verdict, pack: RulePack, head: string): GatedVerdict {
+  const known = typeof pack === "object" && pack !== null ? PACKS.get(pack) : undefined;
+  if (known === undefined) return bad("pack was not made by buildRulePack");
+  const off = (id: string): boolean => STRICT.test(id) && (known.modules.has(moduleOf(id)) || known.checks.has(id));
+  let findings: Finding[];
+  try {
+    findings = parseVerdict(verdict, head).findings;
+  } catch {
+    return bad("verdict is not a valid verdict");
+  }
+  const blocking: Finding[] = [];
+  const advisory: Finding[] = [];
+  for (const f of findings) {
+    const lead = LEAD.exec(f.evidence);
+    const cited = citedIds(f.evidence);
+    const rest = lead ? f.evidence.slice(lead[0].length) : f.evidence;
+    // Codex PR398-r1: only a high or medium finding moves; a low finding stays in `blocking` as it is.
+    // Pre-review: the consequence is read the same way, so a floor id written there also keeps the finding blocking.
+    if (f.severity !== "low" && cited.length > 0 && cited.every(off) && PLAIN.test(f.evidence) && !idLike(rest) && !idLike(f.consequence)) advisory.push({ ...f, severity: "low" });
+    else blocking.push(f);
+  }
+  const effective = blocking.some((f) => f.severity !== "low") ? "CHANGES_REQUESTED" : "PASS";
+  return { effective, blocking, advisory };
 }

@@ -20,6 +20,7 @@ function fakeGitHub(over = {}) {
     checkRuns: [
       { name: "build", status: "completed", conclusion: "success" },
       { name: "floor-guard", status: "completed", conclusion: "success" },
+      { name: "ci-gate", status: "completed", conclusion: "success" },
       { name: "e2e", status: "completed", conclusion: "skipped" },
     ],
     statuses: [{ context: "codex-review", state: "success", description: "Codex PASS (PR7-r2)", creator: WATCHER, updated_at: "2026-11-12T10:00:00Z" }],
@@ -114,18 +115,37 @@ test("AT2 no Codex PASS (missing, CHANGES_REQUESTED, pending, or a PASS labelled
 });
 
 test("AT3 red or unfinished CI on the head SHA: refused, no merge", async () => {
-  const cases = [
-    [{ name: "build", status: "completed", conclusion: "failure" }],
-    [{ name: "build", status: "completed", conclusion: "success" }, { name: "db", status: "in_progress", conclusion: null }],
-    [{ name: "build", status: "completed", conclusion: "cancelled" }],
-    [{ name: "build", status: "completed", conclusion: "timed_out" }],
-    [],
-    [{ name: "e2e", status: "completed", conclusion: "skipped" }],
+  // Codex PR421-r4: every case carries the green required checks, so the refusal is the bad run's own reason
+  // and not a missing required check.
+  const REQUIRED_GREEN = [
+    { name: "floor-guard", status: "completed", conclusion: "success" },
+    { name: "ci-gate", status: "completed", conclusion: "success" },
   ];
-  for (const checkRuns of cases) {
+  const cases = [
+    [[{ name: "build", status: "completed", conclusion: "failure" }], /check "build" concluded failure/],
+    [[{ name: "build", status: "completed", conclusion: "success" }, { name: "db", status: "in_progress", conclusion: null }], /check "db" is in_progress/],
+    [[{ name: "build", status: "completed", conclusion: "cancelled" }], /check "build" concluded cancelled/],
+    [[{ name: "build", status: "completed", conclusion: "timed_out" }], /check "build" concluded timed_out/],
+  ];
+  for (const [bad, reason] of cases) {
+    const checkRuns = [...REQUIRED_GREEN, ...bad];
     const f = fakeGitHub({ checkRuns });
     const r = await run(f);
     assert.equal(r.code, 1, JSON.stringify(checkRuns));
+    const text = r.reasons.join("\n");
+    assert.match(text, reason, JSON.stringify(checkRuns));
+    assert.doesNotMatch(text, /required check/, "the required checks are green, so they explain nothing");
+    assert.equal(merges(f).length, 0);
+  }
+  // No check runs at all, or only skipped ones, have no required checks to carry: assert their own reason.
+  for (const [checkRuns, reason] of [
+    [[], /no CI check runs on the head SHA/],
+    [[{ name: "e2e", status: "completed", conclusion: "skipped" }], /no CI check run succeeded/],
+  ]) {
+    const f = fakeGitHub({ checkRuns });
+    const r = await run(f);
+    assert.equal(r.code, 1, JSON.stringify(checkRuns));
+    assert.match(r.reasons.join("\n"), reason, JSON.stringify(checkRuns));
     assert.equal(merges(f).length, 0);
   }
 });
@@ -184,13 +204,39 @@ test("AT5b a merge PUT that fails in flight is read back: merged → exit 0; not
 
 test("AT6 a required check run (e.g. the CI aggregator or floor guard once listed) must report success", async () => {
   const config = { ...DEFAULT_CONFIG, requiredCheckRuns: ["floor-guard"] };
-  assert.deepEqual(DEFAULT_CONFIG.requiredCheckRuns, ["floor-guard"], "GI-1b: the floor guard is a required check");
+  assert.deepEqual(DEFAULT_CONFIG.requiredCheckRuns, ["floor-guard", "ci-gate"], "GI-1b: the floor guard is a required check; GI-3b: so is the ruleset's ci-gate");
   let f = fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }] });
   assert.equal((await run(f, { config })).code, 1, "missing required check");
   f = fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "skipped" }] });
   assert.equal((await run(f, { config })).code, 1, "a skipped required check is not success");
   f = fakeGitHub({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "success" }] });
   assert.equal((await run(f, { config })).code, 0);
+});
+
+test("AT10 GI-3b: required-checks.json records the main ruleset, and every check it requires is required by Release too", async () => {
+  const rs = DEFAULT_CONFIG.ruleset;
+  assert.equal(rs.id, 28391256);
+  assert.equal(rs.name, "main-protect");
+  assert.equal(rs.strict, true, "branches must be up to date (ADR-0015 item 7)");
+  assert.deepEqual(rs.requiredStatusChecks, [
+    { context: "codex-review", integrationId: null },
+    { context: "ci-gate", integrationId: 15368 },
+  ]);
+  for (const { context } of rs.requiredStatusChecks) {
+    assert.ok(context === DEFAULT_CONFIG.codexContext || DEFAULT_CONFIG.requiredCheckRuns.includes(context), `${context} is required by Release`);
+  }
+  // With the shipped config, a head on which ci-gate has not reported, or did not succeed, is refused.
+  const without = fakeGitHub().state.checkRuns.filter((r) => r.name !== "ci-gate");
+  let f = fakeGitHub({ checkRuns: without });
+  let v = await run(f);
+  assert.equal(v.code, 1);
+  assert.ok(v.reasons.some((r) => /required check "ci-gate" has not reported/.test(r)), v.reasons.join("; "));
+  assert.equal(merges(f).length, 0);
+  f = fakeGitHub({ checkRuns: [...without, { name: "ci-gate", status: "completed", conclusion: "skipped" }] });
+  v = await run(f);
+  assert.equal(v.code, 1, "a skipped ci-gate is not success");
+  assert.ok(v.reasons.some((r) => /required check "ci-gate" is skipped, not success/.test(r)), v.reasons.join("; "));
+  assert.equal(merges(f).length, 0);
 });
 
 test("AT7 not open, draft, wrong base, fork head, or another failing status: refused", async () => {
@@ -219,6 +265,7 @@ test("AT8 --dry-run never merges; paginated check runs beyond page 1 are judged"
   assert.equal(merges(f).length, 0);
   const many = Array.from({ length: 150 }, (_, i) => ({ name: `job${i}`, status: "completed", conclusion: "success" }));
   many[0] = { name: "floor-guard", status: "completed", conclusion: "success" };
+  many[1] = { name: "ci-gate", status: "completed", conclusion: "success" };
   const ok = fakeGitHub({ checkRuns: many.slice() });
   assert.equal((await run(ok, { dryRun: true })).code, 0, "150 green runs over two pages pass");
   many[140] = { name: "job140", status: "completed", conclusion: "failure" };

@@ -19,3 +19,21 @@ Until now, D1 ("green CI and a Codex PASS on the same SHA") was applied by instr
 - A commit after a PASS voids it: statuses are read per head SHA, and GitHub's 409 on a moved head is reported, never retried.
 - Until GI-3b is applied, a runner that ignores its instructions could still merge directly; the ruleset closes that.
 - The cloud runner sessions authenticate to GitHub through the MCP connector, not a local token. Until they hold a token the script can use, they run the same checks by hand in the script's order and merge pinned to the SHA; the coordinator's prompt update sets which.
+
+## GI-3b applied (DEVOS-145)
+KK applied the ruleset on 30 Nov 2026 and added `ci-gate` on 2 Dec 2026 (19:15 IST); GC4 (a direct push to `main` rejected) was verified on 30 Nov. Read back on 8 Dec 2026, 11:30 IST, with `gh api repos/kkarnati1980/devos/rulesets/28391256`:
+
+```
+{"id":28391256,"name":"main-protect","target":"branch","enforcement":"active","bypass_actors":[],
+ "conditions":{"ref_name":{"include":["~DEFAULT_BRANCH"],"exclude":[]}},
+ "rules":[{"type":"deletion"},{"type":"non_fast_forward"},
+  {"type":"pull_request","parameters":{"required_approving_review_count":0,"allowed_merge_methods":["merge","squash","rebase"],...}},
+  {"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"do_not_enforce_on_create":false,
+   "required_status_checks":[{"context":"codex-review","integration_id":null},{"context":"ci-gate","integration_id":15368}]}}]}
+```
+
+- Item 5 is met for `codex-review` and the DEVOS-139 aggregator (`ci-gate`); the floor guard is still to come. The bypass list is empty.
+- Item 7 is met: `strict_required_status_checks_policy` is true.
+- `required-checks.json` records this ruleset and requires `ci-gate` by name (item 3). GitHub enforces the ruleset at the merge `PUT`; Release does not re-derive it (GI-3 design note "GitHub enforces the ruleset at the merge; Release fails early by name").
+- **Open residual, "stale green" (CI-T-b, Codex PR421-r1):** `ci-gate` is the only required CI check, but it does not re-run when a watched job is re-run later. A direct GitHub merge could therefore pass on an old green `ci-gate`. CI-T-b's condition (keep the watched jobs without path filters as required checks, or add a re-trigger) is not met yet. Release is not affected, because it judges every check run. Closing the gap needs a ruleset change by KK. It is tracked on DEVOS-145 and carded with the `floor-guard` addition.
+

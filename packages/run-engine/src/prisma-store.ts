@@ -3,16 +3,18 @@
 // timeout/maxWait and a transaction-local statement_timeout (ADR-0011: timeouts on every call).
 // The M1.1 triggers still enforce a gapless, append-only run_event and run_error_not_an_attempt.
 import type { CapabilityEnvelope } from "@devos/policy";
-import { OPEN_RUN_STATUSES, assertEndStatus, assertRunId } from "./store.js";
+import { OPEN_RUN_STATUSES, assertAttemptType, assertEndStatus, assertRunId, telemetrySnapshot } from "./store.js";
 import type { CardRow, CostRow, RunRow, RunStore } from "./store.js";
 import type { CheckpointData, RunErrorType, RunEvent, RunStatus, TurnUsage } from "./types.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export interface PrismaLike {
-  $transaction<T>(fn: (tx: any) => Promise<T>, options?: { timeout?: number; maxWait?: number }): Promise<T>;
+  $transaction<T>(fn: (tx: any) => Promise<T>, options?: { timeout?: number; maxWait?: number; isolationLevel?: "ReadCommitted" }): Promise<T>;
 }
 
 const TX = { timeout: 10_000, maxWait: 10_000 };
+/** Pinned where a statement after a lock must see rows committed while it waited (whatever the session default). */
+const READ_COMMITTED = { isolationLevel: "ReadCommitted" as const };
 const num = (v: unknown): number => (v === null || v === undefined ? 0 : Number(String(v)));
 
 function usd6(v: number): string {
@@ -24,11 +26,11 @@ function usd6(v: number): string {
 export class PrismaRunStore implements RunStore {
   constructor(private readonly db: PrismaLike, private readonly statementTimeoutMs = 5_000) {}
 
-  private tx<T>(fn: (tx: any) => Promise<T>): Promise<T> {
+  private tx<T>(fn: (tx: any) => Promise<T>, extra: { isolationLevel?: "ReadCommitted" } = {}): Promise<T> {
     return this.db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT set_config('statement_timeout', ${String(Math.floor(this.statementTimeoutMs))}, true) AS statement_timeout`;
       return fn(tx);
-    }, TX);
+    }, { ...TX, ...extra });
   }
 
   loadRun(runId: string): Promise<RunRow | null> {
@@ -104,10 +106,67 @@ export class PrismaRunStore implements RunStore {
     });
   }
 
+  /**
+   * One READ COMMITTED transaction holding a per-run advisory lock: concurrent calls for the same run queue on the lock,
+   * so the check for an existing cost_entry and the insert cannot interleave (the lock is released at commit, after which
+   * the next caller's check sees the row). Codex PR410-r1: the key is the run id as Postgres spells the uuid (`::uuid::text`),
+   * so every spelling of one run takes one lock; and the isolation level is set on the transaction, because under a
+   * REPEATABLE READ or SERIALIZABLE default the snapshot would be taken before the lock is granted and miss the row. No
+   * schema change.
+   */
+  async addCostOnce(c: CostRow): Promise<boolean> {
+    assertRunId(c.runId);
+    const usd = usd6(c.usd);
+    return this.tx(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('devos:cost_entry_once:' || (${c.runId}::uuid)::text, 0))`;
+      const existing = await tx.costEntry.findFirst({ where: { runId: c.runId }, select: { id: true } });
+      if (existing) return false;
+      await tx.costEntry.create({
+        data: { projectId: c.projectId, runId: c.runId, provider: c.provider, model: c.model, role: c.role, inputTokens: c.inputTokens, outputTokens: c.outputTokens, cacheReadTokens: c.cacheReadTokens, cacheWriteTokens: c.cacheWriteTokens, usd },
+      });
+      return true;
+    }, READ_COMMITTED);
+  }
+
   recordError(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<void> {
     return this.tx(async (tx) => {
       await tx.runError.create({ data: { runId, type, message: message.slice(0, 500), retryable, countsAsAttempt } });
     });
+  }
+
+  /**
+   * As `addCostOnce`, on one snapshot of `usage` (design note "A once-only write checks and writes one snapshot", Codex
+   * PR420-r2): an advisory lock keyed on the run and the turn (another turn of the same run never waits on it), then the
+   * check and the insert of that snapshot in one READ COMMITTED transaction.
+   */
+  async addTelemetryOnce(runId: string, usage: TurnUsage): Promise<boolean> {
+    assertRunId(runId);
+    const u = telemetrySnapshot(usage);
+    const turn = u.turn;
+    return this.tx(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('devos:run_telemetry_once:' || (${runId}::uuid)::text || ':' || ${turn}::int::text, 0))`;
+      const existing = await tx.runTelemetry.findFirst({ where: { runId, turn }, select: { id: true } });
+      if (existing) return false;
+      await tx.runTelemetry.create({
+        data: { runId, turn, inputTokens: u.inputTokens, outputTokens: u.outputTokens, cacheReadTokens: u.cacheReadTokens, cacheWriteTokens: u.cacheWriteTokens, contextTokens: u.contextTokens, toolName: u.toolName ?? null, toolResultBytes: u.toolResultBytes ?? null, tag: u.tag ?? null },
+      });
+      return true;
+    }, READ_COMMITTED);
+  }
+
+  /** As `addCostOnce`: a per-run advisory lock (its own key), then the check and the insert in one READ COMMITTED transaction. */
+  async recordErrorOnce(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<boolean> {
+    assertRunId(runId);
+    // Checked before the lock with the engine's NOT_AN_ATTEMPT (stricter than the database check, which omits `cancelled`),
+    // so a run that already has a row refuses it too.
+    assertAttemptType(type, countsAsAttempt);
+    return this.tx(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('devos:run_error_once:' || (${runId}::uuid)::text, 0))`;
+      const existing = await tx.runError.findFirst({ where: { runId }, select: { id: true } });
+      if (existing) return false;
+      await tx.runError.create({ data: { runId, type, message: message.slice(0, 500), retryable, countsAsAttempt } });
+      return true;
+    }, READ_COMMITTED);
   }
 
   markRunning(runId: string): Promise<void> {
