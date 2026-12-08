@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryRunStore, settleOutcome } from "@devos/run-engine";
 import { DRAIN_MS, REVIEW_TIMEOUT_MS, requestReview } from "@devos/review";
-import { MARKER_LEASE_MS, RESUME_LEASE_MS, reviewTag, runReview } from "../dist/review-run.js";
+import { MARKER_LEASE_MS, RESUME_LEASE_MS, STORE_BOUND_MS, reviewTag, runReview } from "../dist/review-run.js";
 
 const HEAD = "b".repeat(40);
 const BASE = "a".repeat(40);
@@ -1725,4 +1725,17 @@ test("pre-review 2 of the PR422-r1 fix (medium): an unknown outcome write stores
   const out = await runReview({ ...deps(store, call, async (r) => { rows.push(r); }), now: () => t }, job());
   assert.equal(out.status, "incomplete");
   assert.equal(rows.length, 0);
+});
+
+test("pre-review 3 of the PR422-r1 fix (low 1): a store is not started with less than STORE_BOUND_MS of the lease left", async () => {
+  for (const [late, stores] of [[RESUME_LEASE_MS - STORE_BOUND_MS + 1, false], [RESUME_LEASE_MS - STORE_BOUND_MS - 1_000, true]]) {
+    const store = seeded();
+    let records = 0;
+    let t = Date.now();
+    const append = store.appendEvent.bind(store);
+    store.appendEvent = async (e) => { const r = await append(e); if (e.payload?.status === "review-answered") t += late; return r; };
+    const out = await runReview({ ...deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), async () => { records++; }), now: () => t }, job());
+    assert.equal(records, stores ? 1 : 0, String(late));
+    assert.equal(out.status, stores ? "succeeded" : "incomplete", String(late));
+  }
 });

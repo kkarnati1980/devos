@@ -176,6 +176,12 @@ const INTERRUPTED = "review-interrupted";
  */
 export const RESUME_LEASE_MS = 120_000;
 /**
+ * Pre-review 3 of the PR422-r1 fix (low 1): the longest a verdict store takes (M3.4-b's transaction timeout of 10 s plus
+ * its 10 s pool wait, and the read-back), with room to spare. A delivery starts `record` only while at least this much of
+ * its event's lease is left.
+ */
+export const STORE_BOUND_MS = 30_000;
+/**
  * Design note "Only an open run is ended, only after its call's deadline, and each result reports its own outcome" (1):
  * the marker is held for the call's whole deadline (c1's `REVIEW_TIMEOUT_MS`, which `deps.call` must not exceed) plus
  * the write lease. A repeat delivery records `review-interrupted` only once the marker is older than this, so it never
@@ -304,7 +310,8 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
   // Pre-review 1 of the PR422-r1 fix (medium 2): the verdict store has no fence of its own, so it is written only while
   // this delivery still holds the event it claimed or logged (`heldUntil`, that event's lease on the clock redeliveries
   // judge it by). Past it the store is not tried: the run stays open and a redelivery that took over stores it.
-  const holds = (): boolean => { try { return (deps.now ?? Date.now)() < heldUntil; } catch { return false; } };
+  // Pre-review 3 (low 1): the store must also finish inside the lease, so `STORE_BOUND_MS` of it is left for `record`.
+  const holds = (): boolean => { try { return (deps.now ?? Date.now)() < heldUntil - STORE_BOUND_MS; } catch { return false; } };
   const bill = billOf(st.outcome);
   let outcome = st.outcome;
   let { seq, next } = st;
