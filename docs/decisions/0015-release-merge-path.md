@@ -48,7 +48,7 @@ origin/main stayed at `bae4fe35`.
 - **Still to add, one at a time, each only after it reports on every PR:** the `ci-gate` aggregator (DEVOS-139), then `floor-guard` (DEVOS-141). KK adds each in the GitHub UI (Settings → Rules → main-protect); the PR that records it updates `rulesetRequiredChecks`.
 
 ### `ci-gate` added (DEVOS-145, runner-b, 2 Dec 2026, 19:16 IST)
-Before adding it, `ci-gate` reported `success` on the head of every open PR (#276, #282, #288, #289, #292, #298 and #299). KK added it in the GitHub UI on 2 Dec 2026 at 19:15 IST, pinned to **GitHub Actions**, so a status or check named `ci-gate` from any other source does not satisfy it. That answers Codex PR299-r1's "no green CI on a direct merge": `ci-gate` is the aggregator, and it fails unless every other check on the SHA, floor-guard included, has passed or been disposed of.
+Before adding it, `ci-gate` reported `success` on the head of every open PR (#276, #282, #288, #289, #292, #298 and #299). KK added it in the GitHub UI on 2 Dec 2026 at 19:15 IST, pinned to **GitHub Actions**, so a status or check named `ci-gate` from any other source does not satisfy it. (Residual: any GitHub Actions job named `ci-gate`, including one in a workflow a PR adds, also posts as app 15368; GitHub does not tell them apart. `merge.mjs` still refuses unless the latest run of `ci-gate.yml` itself succeeded, and the GitHub-side gap belongs with DEVOS-276.) That answers Codex PR299-r1's "no green CI on a direct merge": `ci-gate` is the aggregator, and it fails unless every other check on the SHA, floor-guard included, has passed or been disposed of.
 
 `gh api repos/kkarnati1980/devos/rulesets/28391256` → exit 0 (read 2026-12-02T13:46Z, 19:16 IST):
 ```json

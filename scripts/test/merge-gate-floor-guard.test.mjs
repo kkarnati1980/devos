@@ -86,18 +86,18 @@ const redGuard = (over = {}) => fake({
   ],
   ...over,
 });
-// GI-3b (Codex PR409-r1): the GI-1b disposition tests (B2, B12–B14) judge the floor guard under a config whose ruleset
+// GI-3b (Codex PR409-r1): every GI-1b test except B2b judges the floor guard under a config whose ruleset
 // does not require the aggregator, so its failure is still set aside as GI-1b specifies; B2b covers the default config.
 const UNBOUND = { ...DEFAULT_CONFIG, requiredCheckRuns: ["floor-guard"], rulesetRequiredChecks: [{ context: "codex-review", integrationId: null }] };
 const keeps = (hits) => hits.map((h) => ` FLOOR-GUARD KEEP ${h.id} ${h.file}:${h.line} the fixture is intentional`).join("");
 
 test("B1 the floor guard is a required check: missing or failed without Keeps refuses, no merge", async () => {
   let f = fake({ checkRuns: [{ name: "build", status: "completed", conclusion: "success" }] });
-  let r = await release(f.gh, { repo: REPO, pr: 7 });
+  let r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND });
   assert.equal(r.code, 1);
   assert.ok(r.reasons.some((x) => x.includes('required check "floor-guard" has not reported')));
   f = redGuard();
-  r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+  r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
   assert.equal(r.code, 1);
   assert.equal(merges(f), 0);
   for (const h of HITS) assert.ok(r.reasons.some((x) => x.includes(h.id) && x.includes(`${h.file}:${h.line}`)), `open hit ${h.id} is named`);
@@ -148,7 +148,7 @@ test("B3 a Keep is void when one hit lacks it, or it comes from another account,
   ];
   for (const comments of variants) {
     const f = redGuard({ comments });
-    const r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+    const r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
     assert.equal(r.code, 1, comments[0].body.slice(0, 60));
     assert.equal(merges(f), 0);
   }
@@ -162,7 +162,7 @@ test("B4 exit 2, a clean re-run, a report for another SHA, or another red check 
   ];
   for (const [guardReport, why] of cases) {
     const f = redGuard({ comments: [passComment(keeps(HITS))] });
-    const r = await release(f.gh, { repo: REPO, pr: 7, guardReport });
+    const r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport });
     assert.equal(r.code, 1);
     assert.ok(r.reasons.some((x) => why.test(x)), r.reasons.join("; "));
     assert.equal(merges(f), 0);
@@ -170,13 +170,13 @@ test("B4 exit 2, a clean re-run, a report for another SHA, or another red check 
   // Keeps clear the floor guard but not a failing build, nor a cancelled floor guard.
   let f = redGuard({ comments: [passComment(keeps(HITS))] });
   f.state.checkRuns[0].conclusion = "failure";
-  let r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+  let r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
   assert.equal(r.code, 1);
   assert.ok(r.reasons.some((x) => x.includes('check "build" concluded failure')));
   f = redGuard({ comments: [passComment(keeps(HITS))] });
   f.state.checkRuns[1].conclusion = "cancelled";
   let called = false;
-  r = await release(f.gh, { repo: REPO, pr: 7, guardReport: async () => { called = true; return {}; } });
+  r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: async () => { called = true; return {}; } });
   assert.equal(r.code, 1);
   assert.equal(called, false, "a cancelled floor guard is not a stored result to dispose of");
 });
@@ -193,20 +193,20 @@ test("B5 a PR touching a guard path needs a PASS naming each path and a decision
   ];
   for (const [files, comments, why] of cases) {
     const f = fake({ files, comments, pr: { ...fake().state.pr, changed_files: files.length } });
-    const r = await release(f.gh, { repo: REPO, pr: 7 });
+    const r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND });
     assert.equal(r.code, 1);
     assert.ok(r.reasons.some((x) => why.test(x)), r.reasons.join("; "));
     assert.equal(merges(f), 0);
   }
   const f = fake({ files: [{ filename: guardFile, status: "modified" }, note], comments: [passComment(` FLOOR-GUARD CHANGE ${guardFile}`)], pr: { ...fake().state.pr, changed_files: 2 } });
-  assert.equal((await release(f.gh, { repo: REPO, pr: 7 })).code, 0);
+  assert.equal((await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND })).code, 0);
 });
 
 test("B6 a file list GitHub cannot give in full is never judged (exit 2)", async () => {
   let f = fake({ pr: { ...fake().state.pr, changed_files: 3001 } });
-  await assert.rejects(release(f.gh, { repo: REPO, pr: 7 }), /at most 3,000/);
+  await assert.rejects(release(f.gh, { repo: REPO, pr: 7, config: UNBOUND }), /at most 3,000/);
   f = fake({ pr: { ...fake().state.pr, changed_files: 2 } });
-  await assert.rejects(release(f.gh, { repo: REPO, pr: 7 }), /listed 1 of 2/);
+  await assert.rejects(release(f.gh, { repo: REPO, pr: 7, config: UNBOUND }), /listed 1 of 2/);
 });
 
 test("B7 marker parsing: KEEP and CHANGE markers inline in the one-line summary are matched exactly", async () => {
@@ -257,7 +257,7 @@ test("B8 GC1 (local): a real .skip added to a test is a floor-guard hit the Rele
   assert.deepEqual(report.hits.map((h) => h.rule), ["test-skipped"]);
   const f = redGuard();
   f.state.pr.head.sha = HEAD;
-  const r = await release(f.gh, { repo: REPO, pr: 7, guardReport: async () => ({ report: { ...report, sha: HEAD }, applyDispositions }) });
+  const r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: async () => ({ report: { ...report, sha: HEAD }, applyDispositions }) });
   assert.equal(r.code, 1);
   assert.ok(r.reasons.some((x) => x.includes("test-skipped") && x.includes(T)));
   assert.equal(merges(f), 0);
@@ -275,7 +275,7 @@ test("B9 (pre-review) markers count only on the Summary line of the earliest une
   ];
   for (const comments of cases) {
     const f = redGuard({ comments });
-    const r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+    const r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
     assert.equal(r.code, 1, JSON.stringify(comments).slice(0, 80));
     assert.equal(merges(f), 0);
   }
@@ -293,7 +293,7 @@ test("B10 (pre-review) hits spec §4.4/§4.5 keep from Codex are never set aside
   for (const h of kkHits) {
     assert.equal(notKeepable(h), true, h.rule);
     const f = redGuard({ comments: [passComment(keeps([h]))] });
-    const r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: [h] }) });
+    const r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: [h] }) });
     assert.equal(r.code, 1, h.rule);
     assert.ok(r.reasons.some((x) => x.includes(h.id) && x.includes("escalate to KK")), r.reasons.join("; "));
     assert.equal(merges(f), 0);
@@ -304,7 +304,7 @@ test("B10 (pre-review) hits spec §4.4/§4.5 keep from Codex are never set aside
 test("B11 (pre-review) a red workflow named floor-guard from another file is never set aside", async () => {
   const f = redGuard({ comments: [passComment(keeps(HITS))] });
   f.state.workflowRuns.push({ id: 9, workflow_id: 9, name: "floor-guard", path: ".github/workflows/sneaky.yml", run_number: 1, status: "completed", conclusion: "failure" });
-  const r = await release(f.gh, { repo: REPO, pr: 7, guardReport: stubGuard({ hits: HITS }) });
+  const r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
   assert.equal(r.code, 1);
   assert.ok(r.reasons.some((x) => x.includes("run 9")));
 });
