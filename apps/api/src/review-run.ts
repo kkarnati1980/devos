@@ -539,7 +539,13 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // the next delivery records `review-interrupted`, bills the estimate (which may be lower than the real cost; the real
   // usage survives only in this result's `usage`), writes no telemetry, and ends the row `failed` while the verdict stays
   // stored; c2-b's driver reads the stored verdict for the head first.
-  if (!(await logOutcome(store, runId, outcome, errs))) {
+  const logged = await logOutcome(store, runId, outcome, errs);
+  // Design note "Every time limit is judged on every clock that bounds it" (b), Codex PR415-r3: seq 2 holding another
+  // event means this delivery no longer holds the marker (a redelivery took over after its lease, e.g. while this worker
+  // was suspended). The seq is the fence: this delivery writes and stores nothing more, and the queue's redelivery answers
+  // from the log (the run is the other delivery's, billed and ended by it).
+  if (logged === "theirs") return { status: "incomplete", outcome: "failed", reason: INTERRUPTED, storeErrors: errs.n };
+  if (logged === "unknown") {
     if (unstored && (await storeVerdict(deps, unstored)) === true) errs.stored = true;
     return incomplete();
   }
@@ -568,14 +574,14 @@ async function ownMarker(store: RunStore, runId: string, marker: Record<string, 
  * Appends the call's outcome at seq 2, at most twice. A failed append is read back first: seq 2 holding this very outcome
  * means the write committed and only its reply was lost; seq 2 holding anything else means it is not this delivery's.
  */
-async function logOutcome(store: RunStore, runId: string, outcome: Outcome, errs: Errs): Promise<boolean> {
+async function logOutcome(store: RunStore, runId: string, outcome: Outcome, errs: Errs): Promise<"ours" | "theirs" | "unknown"> {
   for (let attempt = 0; attempt < 2; attempt++) {
-    try { await store.appendEvent({ runId, seq: 2, ts: Date.now(), type: outcome.type, payload: outcome.payload }); return true; } catch { errs.n += 1; }
+    try { await store.appendEvent({ runId, seq: 2, ts: Date.now(), type: outcome.type, payload: outcome.payload }); return "ours"; } catch { errs.n += 1; }
     let ev: RunEvent | null = null;
     try { ev = await store.lastEvent(runId); } catch { continue; }
-    if (ev && ev.seq >= 2) return ev.seq === 2 && ev.type === outcome.type && sameJson(ev.payload, outcome.payload);
+    if (ev && ev.seq >= 2) return ev.seq === 2 && ev.type === outcome.type && sameJson(ev.payload, outcome.payload) ? "ours" : "theirs";
   }
-  return false;
+  return "unknown";
 }
 
 /**
