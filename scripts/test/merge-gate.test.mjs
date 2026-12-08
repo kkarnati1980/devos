@@ -76,6 +76,13 @@ function fakeGitHub(over = {}) {
     if (path.startsWith(`/repos/${REPO}/commits/${OLD}/statuses`)) { const pg = Number(new URL(path, "https://x").searchParams.get("page") ?? 1); return reply(200, state.oldShaStatuses.slice((pg - 1) * 100, pg * 100)); }
     if (path.startsWith(`/repos/${REPO}/commits/${OLD}/status`)) return reply(200, { total_count: 1, statuses: state.oldShaStatuses.map(({ creator, ...rest }) => rest) });
     if (path.startsWith(`/repos/${REPO}/actions/runs?head_sha=${HEAD}`) && state.workflowRunsReply) return reply(200, state.workflowRunsReply);
+    // `workflowRunsReads[n][page - 1]`, when set, is that page of the n-th whole read of the workflow-run listing.
+    if (path.startsWith(`/repos/${REPO}/actions/runs?head_sha=${HEAD}`) && state.workflowRunsReads) {
+      const pg = Number(new URL(url).searchParams.get("page"));
+      if (pg === 1) state.wfReadN = (state.wfReadN ?? -1) + 1;
+      const pages = state.workflowRunsReads[Math.min(state.wfReadN, state.workflowRunsReads.length - 1)];
+      return reply(200, pages[pg - 1] ?? { total_count: 0, workflow_runs: [] });
+    }
     if (path.startsWith(`/repos/${REPO}/actions/runs?head_sha=${HEAD}`) && state.workflowRunsPages) { const pg = Number(new URL(url).searchParams.get("page")); return reply(200, state.workflowRunsPages[pg - 1] ?? { total_count: 0, workflow_runs: [] }); }
     if (path.startsWith(`/repos/${REPO}/actions/runs?head_sha=${HEAD}`)) return reply(200, { total_count: state.workflowRuns.length, workflow_runs: state.workflowRuns });
     if (path.startsWith(`/repos/${REPO}/pulls/7/files`)) {
@@ -518,6 +525,20 @@ test("AT8/AT11 one listing reader, one green predicate: a shifting or over-long 
     [{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [{ ...moved, id: 5000, status: "in_progress", conclusion: null }] }],
     [{ total_count: 101, check_runs: [...shifted, pinned] }, { total_count: 101, check_runs: [{ ...moved, id: 5000, status: "in_progress", conclusion: null }] }],
   ] }), "check runs for", "check runs: changed between reads");
+  // Codex PR419-r1: a re-run keeps the workflow run's id; only its attempt and status change. Two reads with the same ids
+  // in the same order but another row content cannot run, whichever read saw the queued attempt; the same for a check run.
+  const rerun = { ...wf[99], run_attempt: 2, status: "queued", conclusion: null };
+  const wfRead1 = [{ total_count: 101, workflow_runs: wf }, { total_count: 101, workflow_runs: [{ id: 3000, workflow_id: 999, name: "x", run_number: 1, status: "completed", conclusion: "success" }] }];
+  const wfRead2 = [{ total_count: 101, workflow_runs: [...wf.slice(0, 99), rerun] }, wfRead1[1]];
+  await cannot(fakeGitHub({ workflowRunsReads: [wfRead1, wfRead2] }), "workflow runs for", "workflow runs: re-run attempt between reads");
+  await cannot(fakeGitHub({ workflowRunsReads: [wfRead2, wfRead1] }), "workflow runs for", "workflow runs: re-run attempt seen first");
+  await cannot(fakeGitHub({ checkRuns: [...green, pinned], checkRunsAllReads: [
+    [{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [pinned] }],
+    [{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [{ ...pinned, status: "in_progress", conclusion: null }] }],
+  ] }), "check runs for", "check runs: same ids, other content");
+  const wfTwice = fakeGitHub({ workflowRunsReads: [wfRead1] });
+  assert.equal((await run(wfTwice, { dryRun: true })).code, 0);
+  assert.equal(wfTwice.state.wfReadN, 1, "a paged workflow listing is read exactly twice");
   const twice = fakeGitHub({ checkRuns: [...green, pinned], checkRunsAllReads: [[{ total_count: 101, check_runs: page1 }, { total_count: 101, check_runs: [pinned] }]] });
   assert.equal((await run(twice, { dryRun: true })).code, 0);
   assert.equal(twice.state.allReadN, 1, "a paged listing is read exactly twice");

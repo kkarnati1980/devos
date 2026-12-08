@@ -93,15 +93,15 @@ export async function readListing(gh, path, field, label) {
   if (first.pages === 1) return first.rows; // one reply is one snapshot
   // A listing read over several pages is not a snapshot: a re-run replaces a row under `filter=latest` without changing
   // the total, so a row can move onto a page already read and another is never seen (pre-review of the replacement for
-  // PR417). Every row must carry a distinct integer id, and a second whole read must return the same ids in the same
-  // order; otherwise the listing changed while it was read and is "cannot run".
+  // PR417). Every row must carry a distinct integer id, and a second whole read must return exactly the same rows, every
+  // field included (Codex PR419-r1: a re-run attempt keeps the workflow run's id and only its status and attempt
+  // change); otherwise the listing changed while it was read and is "cannot run". The rows judged are the agreed ones.
   const ids = (rows) => rows.map((r) => r?.id);
   const firstIds = ids(first.rows);
   if (!firstIds.every(Number.isInteger) || new Set(firstIds).size !== firstIds.length) throw new CannotRun(`${label}: rows without a distinct id in a paged listing; refusing to judge a shifting list`);
   const second = await readPages(gh, path, field, label);
-  const secondIds = ids(second.rows);
-  if (secondIds.length !== firstIds.length || secondIds.some((id, i) => id !== firstIds[i])) throw new CannotRun(`${label}: the listing changed while it was read; refusing to judge a shifting list`);
-  return first.rows;
+  if (JSON.stringify(second.rows) !== JSON.stringify(first.rows)) throw new CannotRun(`${label}: the listing changed while it was read; refusing to judge a shifting list`);
+  return second.rows;
 }
 
 async function readPages(gh, path, field, label) {
