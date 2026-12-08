@@ -2,6 +2,8 @@
 // scheduler and the deadlock handler. AT4–AT6 and AT9 (worktree rules, handoff) belong to M3.2-a2.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import vm from "node:vm";
+import * as utilNs from "node:util";
 import { planModules, createSchedule, nextAssignments, taskEnded, describe, worktreeFor, branchFor, BuildLoopError, PlanError, DEFAULT_LANES, MAX_LANES } from "../dist/index.js";
 
 const mod = (id, ...dependsOn) => ({ id, dependsOn });
@@ -161,6 +163,9 @@ test("AT10 only package-made, frozen state is accepted; caller data is read thro
   assert.throws(() => planModules({ modules: [new Proxy(mod("a"), {})] }), code("bad_input"), "a Proxy entry is refused");
   assert.throws(() => taskEnded(n.schedule, "a", { get kind() { reads++; return "done"; } }), code("bad_input"));
   assert.equal(reads, 0);
+  assert.throws(() => planModules({ modules: vm.runInNewContext('[{ id: "a", dependsOn: [] }]') }), code("bad_input"), "another realm's array is refused");
+  assert.throws(() => planModules(utilNs), code("bad_input"), "a module namespace is not a plain object");
+  assert.throws(() => createSchedule({ modules: [mod("a")] }, utilNs), code("bad_input"));
   assert.deepEqual(planModules({ modules: [{ id: "a", dependsOn: [], title: "extra" }], extra: 1 }).order, ["a"], "unknown fields are ignored");
   assert.deepEqual(planModules(Object.assign(Object.create(null), { modules: [mod("a")] })).order, ["a"], "a null-prototype object is plain");
   const kept = { modules: [mod("a", "x"), mod("b", "a")], done: ["x"] };

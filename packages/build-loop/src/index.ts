@@ -340,7 +340,7 @@ export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOut
   // M3.6 reports every counted failure, which can exceed the configured 1–5 threshold, so only sanity-bound it.
   if (typeof attempts !== "number" || !Number.isInteger(attempts) || attempts < 1 || attempts > 1000) throw new BuildLoopError("bad_input", "deadlock attempts must be an integer from 1 to 1000");
   if (typeof reason !== "string" || reason.length === 0 || reason.length > MAX_REASON) {
-    throw new BuildLoopError("bad_input", `deadlock reason must be 1–${MAX_REASON} characters`);
+    throw new BuildLoopError("bad_input", `deadlock reason must be 1–${MAX_REASON} UTF-16 code units`);
   }
 
   status[moduleId] = "deadlocked";
