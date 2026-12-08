@@ -367,16 +367,16 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   //     only when every hit it finds on this SHA has a valid Codex Keep (spec §4.4, GI-1 Dispositions).
   const fg = config.floorGuard;
   const fgFailed = fg ? red.filter((x) => x.check === fg.check && x.failed) : [];
-  const otherFgRed = fg ? red.filter((x) => (x.check === fg.check || x.path === fg.workflowPath) && !x.failed) : [];
+  // A run's `path` may carry an `@refs/...` suffix (CI-T-b); only that suffix is dropped, so "floor-guard.yml@x.yml" is
+  // another file. The same comparison is used here and in the set-aside below, so an unfinished guard run is never missed.
+  const filePath = (p) => (typeof p === "string" ? p.replace(/@refs\/.*$/, "") : p);
+  const otherFgRed = fg ? red.filter((x) => (x.check === fg.check || filePath(x.path) === fg.workflowPath) && !x.failed) : [];
   const judged = await judgeFloorGuard(gh, { repo, pr, sha, passLabel, changedFiles: p.changed_files, floorGuardFailed: fgFailed.length > 0, otherFloorGuardRed: otherFgRed.length > 0, mainSha: () => mainHead(gh, repo, config), guardReport, config, kkAnswers });
   reasons.push(...judged.reasons);
   const disposed = judged.disposed;
   let mainSha = judged.mainSha; // read once: the guard re-run and the compare in step 3 judge the same main
   // Workflow runs are matched by their file, not their name, so a PR-added workflow named "floor-guard" is never
   // set aside (pre-review finding 4).
-  // A run's `path` may carry an `@refs/...` suffix (CI-T-b); only that suffix is dropped, so "floor-guard.yml@x.yml" is
-  // another file.
-  const filePath = (p) => (typeof p === "string" ? p.replace(/@refs\/.*$/, "") : p);
   const isWf = (x, file) => x.workflow !== undefined && filePath(x.path) === file;
   // GI-3b (Codex PR409-r1): once the `main` ruleset requires the aggregator, GitHub refuses a red aggregator whatever
   // the Keeps say, so its failure is no longer set aside: the aggregator must be re-run green after the Keeps.

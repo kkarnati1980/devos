@@ -373,6 +373,22 @@ test("B11b GI-3b (Codex PR409-r3) a red check run is set aside only through its 
   f.state.workflowRuns = f.state.workflowRuns.map((w) => (w.path === ".github/workflows/floor-guard.yml" ? { ...w, path: `${w.path}@x.yml` } : w));
   r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
   assert.equal(r.code, 1, "floor-guard.yml@x.yml is another file");
+  // Pre-review: an unfinished floor-guard.yml run with an @refs suffix blocks the disposal, as without the suffix.
+  for (const [status, conclusion] of [["in_progress", null], ["queued", null], ["completed", "cancelled"], ["completed", "timed_out"]]) {
+    f = redGuard({ comments: [passComment(keeps(HITS))] });
+    f.state.workflowRuns = f.state.workflowRuns.map((w) => (w.path === ".github/workflows/floor-guard.yml" ? { ...w, path: `${w.path}@refs/pull/7/merge`, status, conclusion } : w));
+    r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
+    assert.equal(r.code, 1, `a suffixed floor-guard.yml run ${status}/${conclusion} is never set aside`);
+    assert.equal(r.disposed, false, `${status}/${conclusion}: no disposal while the guard's own run is unfinished`);
+    assert.equal(merges(f), 0);
+  }
+  // A missing suite id on both sides never matches: the red floor-guard check is not set aside.
+  f = redGuard({ comments: [passComment(keeps(HITS))] });
+  f.state.checkRuns = f.state.checkRuns.map((c) => (c.name === "floor-guard" ? { name: c.name, status: c.status, conclusion: c.conclusion } : c));
+  f.state.workflowRuns = f.state.workflowRuns.map((w) => (w.path === ".github/workflows/floor-guard.yml" ? { ...w, check_suite_id: undefined } : w));
+  r = await release(f.gh, { repo: REPO, pr: 7, config: UNBOUND, guardReport: stubGuard({ hits: HITS }) });
+  assert.equal(r.code, 1, "no suite id on either side: not set aside");
+  assert.ok(r.reasons.some((x) => x.includes('check "floor-guard" concluded failure')), r.reasons.join("; "));
 });
 
 test("B12 (DEVOS-181) a ci-step hit with a plain stored body is cleared by a Keep, as in the gate; without a Keep, or with an unknown body, it refuses", async () => {
