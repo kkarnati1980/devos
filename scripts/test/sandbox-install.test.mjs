@@ -93,10 +93,10 @@ exit 0
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\nexit 1\n`);
   // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
   // (3): the window before STAGE names it). Every other call is the real mkdir.
-  writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\nexit 0\n`);
+  writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\n# SWAP_AT=root-nl (Codex PR440-r3): the same swap, to a target whose name ends in a newline.\ncase "$SWAP_AT:$*" in "root-nl:-p "*/root/.devos/sandbox) mv "$R" "$R\n" && ln -s "$R\n" "$R" ;; esac\nexit 0\n`);
   // A realpath that, with SWAP_AT=after-root-check, swaps a link in for the install root right after answering the root check
   // (Codex PR440-r2: the window before the builds mkdir). Every call is the real realpath.
-  writeFileSync(path.join(bin, "realpath"), `#!/bin/sh\n${REAL_REALPATH} "$@"; rc=$?\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "after-root-check:-e $R") mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\nexit $rc\n`);
+  writeFileSync(path.join(bin, "realpath"), `#!/bin/sh\nR="${dir}/root/root/.devos/sandbox"\n# SWAP_AT=builds-nl (Codex PR440-r3): just before the builds real-path check (after its link checks), builds is moved to a\n# name ending in a newline and a link to it put in its place.\ncase "$SWAP_AT:$*" in "builds-nl:-e $R/builds") mv "$R/builds" "$R/builds\n" && ln -s "$R/builds\n" "$R/builds" ;; esac\n${REAL_REALPATH} "$@"; rc=$?\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "after-root-check:-e $R") mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\nexit $rc\n`);
   for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
@@ -499,6 +499,24 @@ test("AT16v (pre-review 2, low): a link swapped in above `builds` after the comp
     else {
       assert.deepEqual(readdir(path.join(s.root + ".moved", "builds")), [], at);
       assert.equal(statSync(path.join(s.root + ".moved", "builds")).mode & 0o777, 0o755, "a rejected path is never modified");
+    }
+  }
+});
+
+test("AT16v (Codex PR440-r3): a link to a target whose name ends in a newline is refused by the real-path rule", { timeout: 60_000 }, () => {
+  // A command substitution strips trailing newlines; the real path is read with a sentinel, so `sandbox\n` or `builds\n`
+  // never passes for the literal path.
+  for (const at of ["root-nl", "builds-nl"]) {
+    const s = setup({ SWAP_AT: at }, (prefix) => { if (at === "builds-nl") mkdirSync(path.join(prefix, "root/.devos/sandbox/builds"), { recursive: true, mode: 0o755 }); });
+    const target = at === "root-nl" ? s.root + "\n" : path.join(s.root, "builds\n");
+    assert.ok(existsSync(target), `${at}: the swap happened`);
+    assert.equal(s.r.status, 1, at);
+    assert.equal(s.r.stderr, "sandboxd-install-failed setup\n", at);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker ")), at);
+    if (at === "root-nl") assert.deepEqual(readdir(target), [], at);
+    else {
+      assert.deepEqual(readdir(target), [], at);
+      assert.equal(statSync(target).mode & 0o777, 0o755, "a rejected path is never modified");
     }
   }
 });

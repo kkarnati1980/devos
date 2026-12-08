@@ -74,7 +74,12 @@ mkdir -p "$(dirname "$LOCK")" "$ROOT" 2>/dev/null || fail setup
 # Same note (b): every path the installer acts on is proved with the launcher's own rule (`hostPaths` resolves the real path
 # and requires the literal `/root/.devos/sandbox/builds/` prefix). A link anywhere above the install root (a linked `/root`,
 # `/root/.devos` or install root) is refused here, before the lock is taken or anything is made through it.
-real="$(realpath -e "$ROOT" 2>/dev/null)" && [ "$real" = "$ROOT" ] || fail setup
+# Codex PR440-r3, design note "A path read back from a command keeps its last byte" (M3.1): a command substitution strips
+# every trailing newline, including newlines that belong to a name, so `realpath`'s answer is read with a sentinel byte
+# after it and compared with the literal path, its one newline and the sentinel, byte for byte. A target named with a
+# trailing newline then never matches the literal path.
+real_is() { local r; r="$(realpath -e "$1" 2>/dev/null && printf x)" || return 1; [ "$r" = "$2"$'\n'x ]; }
+real_is "$ROOT" "$ROOT" || fail setup
 # Pre-review of the PR440-r1 fix (low): the lock is never opened through a link, and opening it truncates nothing.
 [ ! -L "$LOCK" ] || fail setup
 { exec 9>>"$LOCK"; } 2>/dev/null || fail setup
@@ -123,7 +128,7 @@ B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || 
 # shell has no openat, so a link root swaps in above `builds` during the run can still get an empty `builds` (or lock file)
 # made through it; a link present here is refused before the `chmod`, the build directory and every Docker call, and a
 # build staged through a link swapped in later gets no catalogue from the launcher (`hostPaths`, AT8).
-real="$(realpath -e "$ROOT/builds" 2>/dev/null)" && [ "$real" = "$P/root/.devos/sandbox/builds" ] || fail setup
+real_is "$ROOT/builds" "$P/root/.devos/sandbox/builds" || fail setup
 chmod 0700 "$ROOT/builds" 2>/dev/null || fail setup
 # Codex PR437-r1 (3): from before the build directory's `mkdir` until STAGE and BUILD name it, a signal is only recorded
 # (bash runs a trap after the current command), so a signal sent to the installer cannot end the run with the directory
