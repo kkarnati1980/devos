@@ -331,7 +331,7 @@ function seedPrevious(prefix) {
 const sysCalls = (calls) => calls.filter((c) => c.startsWith("systemctl"));
 const releasedOwnTags = (calls) => calls.some((c) => /^docker rmi ghcr\.io\/devos\/sandbox-agent:i-\d{14}-[0-9a-f]{8} /.test(c) && !c.includes(OLD));
 
-test("c2-b-ii-a-1b (Codex PR426-r3): a failure after the start halts: stopped, disabled, unit removed, nothing restarted", { timeout: 300_000 }, () => {
+test("c2-b-ii-a-1b (Codex PR426-r3): a failure after the start halts: stopped, disabled, unit removed, nothing restarted", { timeout: 120_000 }, () => {
   const blockRecord = (prefix) => mkdirSync(path.join(prefix, "root/.devos/sandbox/installed-build.tmp"), { recursive: true });
   const cases = [
     [{ NO_SOCKET: "1" }, "no-socket", () => {}],
@@ -383,7 +383,7 @@ test("c2-b-ii-a-1b (Codex PR426-r3): a failure after the start halts: stopped, d
   assert.ok(Date.now() - t0 < 30_000);
 });
 
-test("c2-b-ii-a-1b (Codex PR424-r1 (4)): a stop that is not proved halts before the swap; a halt that cannot prove its stop keeps every tag", { timeout: 300_000 }, () => {
+test("c2-b-ii-a-1b (Codex PR424-r1 (4)): a stop that is not proved halts before the swap; a halt that cannot prove its stop keeps every tag", { timeout: 120_000 }, () => {
   for (const env of [{ SYSTEMCTL_FAIL: "stop" }, { IS_ACTIVE: "none" }, { IS_ACTIVE: "unknown-state" }, { IS_ACTIVE: "deactivating" }, { IS_ACTIVE: "active" }]) {
     const tag = JSON.stringify(env);
     const { r, calls, root, unit } = setup(env, seedPrevious);
