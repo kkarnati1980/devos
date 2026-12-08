@@ -141,9 +141,11 @@ acl="$(timeout 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unr
 
 # Decision A: the launcher's build, extracted.
 d 1800 build -q -f "$REPO/packages/sandbox/sandboxd.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t devos-sandboxd-build:local "$REPO" >/dev/null 2>&1 || fail build-launcher
-# Codex PR426-r3 (3): the extraction container's name is this install's own, and is recorded only once `create` made it.
-d 120 create --name "devos-sandboxd-extract-$BUILD" devos-sandboxd-build:local /node >/dev/null 2>&1 || fail extract
+# Codex PR426-r3 (3) and PR428-r1 (2): the extraction container's name is this install's own (`<build>` is unique), so it is
+# recorded before `create`: a create that made the container but whose reply was lost (a timeout) still has it removed by
+# the EXIT trap, and removing that name can only ever remove this install's container.
 EXTRACT="devos-sandboxd-extract-$BUILD"
+d 120 create --name "$EXTRACT" devos-sandboxd-build:local /node >/dev/null 2>&1 || fail extract
 d 300 cp "$EXTRACT:/node" "$STAGE/node" >/dev/null 2>&1 || fail extract
 d 300 cp "$EXTRACT:/app" "$STAGE/app" >/dev/null 2>&1 || fail extract
 d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || fail extract
@@ -193,8 +195,12 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 # halts (see `halt`).
 mkdir -p "$(dirname "$UNIT")" || fail unit
 # Only a record in this script's own form names the previous install's tags (removed after a good install).
+# Codex PR428-r1 (1): a record path that exists but is not a regular file (a directory, a symlink, anything else) is
+# refused here, before the stop, so the record written at the end can only replace a file.
+REC="$ROOT/installed-build"
+if [ -e "$REC" ] || [ -L "$REC" ]; then [ -f "$REC" ] && [ ! -L "$REC" ] || fail record; fi
 PREV_BUILD=""
-if [ -f "$ROOT/installed-build" ]; then PREV_BUILD="$(head -c 64 "$ROOT/installed-build" | tr -cd 'a-z0-9-')" || fail record; fi
+if [ -f "$REC" ]; then PREV_BUILD="$(head -c 64 "$REC" | tr -cd 'a-z0-9-')" || fail record; fi
 [[ "$PREV_BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || PREV_BUILD=""
 HALT=1
 # Pre-review 2 (low) and Codex PR424-r1 (4): a stop that failed may leave the old launcher serving, and its socket would
@@ -241,8 +247,14 @@ done
 [ "$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null || true)" = active ] && [ "$(restarts)" = 0 ] || fail start-exited
 # Codex PR424-r1 (6): the build record is part of the install: written (temp file, then rename) while a failure still
 # halts, so no install reports success without it.
-{ printf '%s\n' "$BUILD" > "$ROOT/installed-build.tmp" && mv -f "$ROOT/installed-build.tmp" "$ROOT/installed-build"; } 2>/dev/null || fail record
+# Pre-review of the PR428-r1 fix (low 1): no signal lands between the record naming this build and `HALT=0`, so a halt
+# never releases the tags the record names; a failure of the write itself still halts.
+trap '' INT TERM HUP
+# PR428-r1 (1): `mv -T` never moves the file into a directory at the record's path (it fails instead), and the temp path is
+# removed first, so the write never follows what was left there.
+{ rm -f "$REC.tmp" && printf '%s\n' "$BUILD" > "$REC.tmp" && mv -fT "$REC.tmp" "$REC" && [ -f "$REC" ] && [ ! -L "$REC" ]; } 2>/dev/null || fail record
 HALT=0
+trap 'fail interrupted' INT TERM HUP
 if [ -n "$PREV_BUILD" ] && [ "$PREV_BUILD" != "$BUILD" ]; then
   d 60 rmi "ghcr.io/devos/sandbox-agent:$PREV_BUILD" "ghcr.io/devos/sandbox-egress:$PREV_BUILD" >/dev/null 2>&1 || true
 fi

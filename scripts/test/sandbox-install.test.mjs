@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, statSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, statSync, mkdirSync, rmSync, symlinkSync, lstatSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -14,6 +14,8 @@ const SCRIPT = path.join(REPO, "scripts/server/install-sandboxd.sh");
 const PKG = path.join(REPO, "packages/sandbox");
 const AGENT = "ghcr.io/devos/sandbox-agent@sha256:" + "a".repeat(64);
 const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
+/** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
+const SPAWN_LIMIT_MS = 45_000;
 
 /** A fake docker: every call is logged; `FAIL` names a subcommand that exits 1, `FAIL_NET` fails `network …`, and `DIGESTS=none` reports an image ID only. */
 function setup(env = {}, pre = () => {}) {
@@ -86,6 +88,8 @@ if [ "$1" = stop ] && [ -n "$FAIL_SECOND_STOP" ]; then [ -e "${dir}/stopped-once
 # STICKY_SECOND_STOP: every stop after the first reports success, and the launcher keeps running.
 if [ "$1" = stop ] && [ -n "$STICKY_SECOND_STOP" ]; then [ -e "${dir}/stopped-once" ] && exit 0; touch "${dir}/stopped-once"; fi
 [ "$1" = stop ] && rm -f "${dir}/active"
+# RECORD_DIR_AT_ENABLE: a directory appears at the build record's path after the installer's early check (Codex PR428-r1 (1)).
+if [ "$1" = enable ] && [ -n "$RECORD_DIR_AT_ENABLE" ]; then mkdir -p "${path.join(prefix, "root/.devos/sandbox/installed-build")}"; fi
 if [ "$1" = enable ] && [ -z "$START_EXITS" ]; then
   touch "${dir}/active"
   [ -n "$NO_SOCKET" ] || { mkdir -p "${path.dirname(sock)}" && python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${sock}"; }
@@ -97,10 +101,19 @@ exit 0
   writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
   for (const f of ["docker", "systemctl", "getfacl"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
-  const r = spawnSync("bash", [SCRIPT], {
+  // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails
+  // its case by name instead of holding the worker (node:test's own limit cannot interrupt a synchronous body, so this one
+  // is the real bound). STDERR (PR428-r1 (5)) runs the installer with stderr closed
+  // (`closed`) or a pipe whose reader has gone (`broken`, so a write raises SIGPIPE).
+  const { STDERR, ...rest } = env;
+  const wrap = { closed: 'exec 2>&-; exec bash "$0"', broken: 'exec 2> >(exec true); wait $!; exec bash "$0"' }[STDERR];
+  const r = spawnSync("bash", wrap ? ["-c", wrap, SCRIPT] : [SCRIPT], {
     encoding: "utf8",
-    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), SYSTEMCTL: path.join(bin, "systemctl"), GETFACL: path.join(bin, "getfacl"), SANDBOXD_SOCKET_WAIT: "2", ...env },
+    timeout: SPAWN_LIMIT_MS,
+    killSignal: "SIGKILL",
+    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), SYSTEMCTL: path.join(bin, "systemctl"), GETFACL: path.join(bin, "getfacl"), SANDBOXD_SOCKET_WAIT: "2", ...rest },
   });
+  if (r.error) throw new Error(`installer run did not finish within ${SPAWN_LIMIT_MS} ms (${r.error.code ?? r.error.message}): ${JSON.stringify(env)}`);
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
   const envs = existsSync(`${log}.env`) ? readFileSync(`${log}.env`, "utf8").trim().split("\n") : [];
   return { r, calls, envs, root: path.join(prefix, "root/.devos/sandbox"), unit: path.join(prefix, "etc/systemd/system/devos-sandboxd.service") };
@@ -453,11 +466,16 @@ test("c2-b-ii-a-1b (Codex PR426-r2 (1)): a RuntimeDirectory left with extended A
 test("c2-b-ii-a-1b (Codex PR426-r3 (3)): only the extraction container this install created is removed", { timeout: 120_000 }, () => {
   const extractRm = (calls) => calls.filter((c) => /^docker rm -f devos-sandboxd-extract/.test(c));
   // A failure before the create removes no container by that name.
-  for (const env of [{ FAIL_BUILD: "sandboxd.Dockerfile" }, { FAIL: "create" }]) {
-    const { r, calls } = setup(env);
-    assert.equal(r.status, 1, JSON.stringify(env));
-    assert.deepEqual(extractRm(calls), [], JSON.stringify(env));
-  }
+  const early = setup({ FAIL_BUILD: "sandboxd.Dockerfile" });
+  assert.equal(early.r.status, 1);
+  assert.deepEqual(extractRm(early.calls), []);
+  // Codex PR428-r1 (2): a create that fails (its reply lost, or a timeout after Docker made the container) still has this
+  // install's own name removed by the EXIT trap: exactly the name the create used.
+  const lost = setup({ FAIL: "create" });
+  assert.equal(lost.r.stderr, "sandboxd-install-failed extract\n");
+  const lostName = /--name (devos-sandboxd-extract-i-\d{14}-[0-9a-f]{8}) /.exec(lost.calls.find((c) => c.startsWith("docker create")))?.[1];
+  assert.ok(lostName);
+  assert.deepEqual(extractRm(lost.calls), [`docker rm -f ${lostName}`]);
   // A good install names the container after its own build and removes exactly that one, once.
   const ok = setup();
   assert.equal(ok.r.status, 0, ok.r.stderr);
@@ -470,4 +488,44 @@ test("c2-b-ii-a-1b (Codex PR426-r3 (3)): only the extraction container this inst
   assert.equal(cp.r.stderr, "sandboxd-install-failed extract\n");
   assert.equal(extractRm(cp.calls).length, 1);
   assert.match(extractRm(cp.calls)[0], /^docker rm -f devos-sandboxd-extract-i-\d{14}-[0-9a-f]{8}$/);
+});
+
+test("c2-b-ii-a-1b (Codex PR428-r1 (1)): a build record path that is not a regular file is refused before the stop", { timeout: 60_000 }, () => {
+  const cases = {
+    directory: (prefix) => { seedPrevious(prefix); const rec = path.join(prefix, "root/.devos/sandbox/installed-build"); rmSync(rec); mkdirSync(rec); },
+    symlink: (prefix) => { seedPrevious(prefix); const rec = path.join(prefix, "root/.devos/sandbox/installed-build"); rmSync(rec); writeFileSync(path.join(prefix, "elsewhere"), `${OLD}\n`); symlinkSync(path.join(prefix, "elsewhere"), rec); },
+  };
+  for (const [kind, pre] of Object.entries(cases)) {
+    const { r, calls, root, unit } = setup({}, pre);
+    assert.equal(r.status, 1, kind);
+    // Refused before the stop: one fixed line, no halt, the service untouched, the previous files in place.
+    assert.equal(r.stderr, "sandboxd-install-failed record\n", kind);
+    assert.ok(!sysCalls(calls).some((c) => !/^systemctl (is-active|show) /.test(c)), kind);
+    assert.equal(readFileSync(unit, "utf8"), "old-unit", kind);
+    assert.equal(readFileSync(path.join(root, "catalogue.json"), "utf8"), "old-catalogue", kind);
+    assert.ok(!calls.some((c) => c.startsWith("docker rmi") && c.includes(OLD)), kind);
+  }
+  // A directory that appears at the record's path after that check is never written into: the install halts.
+  const late = setup({ RECORD_DIR_AT_ENABLE: "1" });
+  assert.equal(late.r.stderr, "sandboxd-install-failed record\nsandboxd-install-halted\n");
+  assert.deepEqual(readdir(path.join(late.root, "installed-build")), []);
+  assert.ok(!existsSync(late.unit));
+  // The record a good install writes is a regular file holding its build, never a link.
+  const ok = setup({}, seedPrevious);
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+  const rec = path.join(ok.root, "installed-build");
+  assert.ok(statSync(rec).isFile() && !lstatSync(rec).isSymbolicLink());
+  assert.match(readFileSync(rec, "utf8"), /^i-\d{14}-[0-9a-f]{8}\n$/);
+  assert.ok(!existsSync(`${rec}.tmp`));
+});
+
+test("c2-b-ii-a-1b (Codex PR428-r1 (5)): a closed or broken stderr never skips the halt", { timeout: 60_000 }, () => {
+  for (const STDERR of ["closed", "broken"]) {
+    const { r, calls, unit } = setup({ NO_SOCKET: "1", STDERR }, seedPrevious);
+    assert.equal(r.status, 1, STDERR);
+    assert.ok(!existsSync(unit), STDERR);
+    assert.deepEqual(sysCalls(calls).slice(-2), ["systemctl disable devos-sandboxd", "systemctl daemon-reload"], STDERR);
+    assert.ok(!sysCalls(calls).some((c) => c.startsWith("systemctl start")), STDERR);
+    assert.ok(releasedOwnTags(calls), STDERR);
+  }
 });
