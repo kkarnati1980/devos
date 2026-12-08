@@ -121,7 +121,7 @@ halt() {
   rm -f "$UNIT" "$UNIT.tmp" "$WANTS" 2>/dev/null
   sc daemon-reload
   load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)"; rc=$?
-  load="$(printf '%s' "$load" | tr -cd 'a-z-')"
+  # Compared raw (pre-review of the PR430-r1 fix, low 2): only the exact answer counts, never one that normalises to it.
   [ "$rc" = 0 ] || load=unanswered
   if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
      && [ "$load" = not-found ]; then

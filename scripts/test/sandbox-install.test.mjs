@@ -97,6 +97,8 @@ if [ "$1" = is-active ]; then
   if [ -e "${dir}/active" ]; then st=active; else [ "$IS_ACTIVE" = none ] && exit 1; st="\${IS_ACTIVE:-inactive}"; fi
   printf '%s\n' "$st"; [ "$st" = active ] && exit 0; exit 3
 fi
+# FAIL_LATE_RELOAD: a reload after the unit file is gone fails; a reload that works then marks the unit unloadable.
+if [ "$1" = daemon-reload ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && [ -e "${dir}/enabled" ]; then [ -n "$FAIL_LATE_RELOAD" ] && exit 1; touch "${dir}/reloaded"; fi
 [ "$1" = disable ] && rm -f "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"
 if [ "$1" = show ]; then
   # LoadState (Codex PR430-r1 (1)): \`not-found\` while the unit has no file. LOAD_STATE / LOAD_STATE_RC force the answer the
@@ -106,7 +108,8 @@ if [ "$1" = show ]; then
       [ -n "$LOAD_STATE_RC" ] && exit "$LOAD_STATE_RC"
       [ -n "\${LOAD_STATE+x}" ] && { printf '%s\n' "$LOAD_STATE"; exit 0; }
     fi
-    [ -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && echo loaded || echo not-found
+    # An enabled unit whose file is gone stays loaded until a reload succeeds (pre-review of the PR430-r1 fix, low 1).
+    [ -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] || { [ -e "${dir}/enabled" ] && [ ! -e "${dir}/reloaded" ]; } && echo loaded || echo not-found
     exit 0
   fi
   # The one-call snapshot (Codex PR430-r1 (2)), in systemd's order, not the order asked. AFTER_ANSWER changes it once the
@@ -147,7 +150,7 @@ if [ "$1" = enable ] && [ -z "$START_EXITS" ]; then
   elif [ -z "$NO_SOCKET" ]; then
     mkdir -p "${path.dirname(sock)}"
     setsid "${process.execPath}" "${path.join(dir, "launcher.mjs")}" "${sock}" "${dir}" </dev/null >/dev/null 2>&1 8>&- 9>&- &
-    i=0; while [ ! -S "${sock}" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+    i=0; while [ ! -S "${sock}" ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done
   fi
 fi
 exit 0
@@ -636,6 +639,9 @@ test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for th
     { NO_SOCKET: "1", LOAD_STATE: "loaded" },
     { NO_SOCKET: "1", LOAD_STATE: "masked" },
     { NO_SOCKET: "1", LOAD_STATE: "not-found-x" },
+    { NO_SOCKET: "1", LOAD_STATE: "not-found " },
+    { NO_SOCKET: "1", LOAD_STATE: "Not-found" },
+    { NO_SOCKET: "1", FAIL_LATE_RELOAD: "1" },
     { NO_SOCKET: "1", LOAD_STATE_RC: "124" },
     { NO_SOCKET: "1", LOAD_STATE_RC: "137" },
   ]) {
