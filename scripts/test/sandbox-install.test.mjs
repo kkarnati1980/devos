@@ -6,7 +6,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, readlinkSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, readlinkSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -391,6 +391,10 @@ test("AT16v: a `builds` that is a link or not a directory is refused before anyt
     if (kind === "link") assert.deepEqual(readdir(elsewhere), [], kind);
     if (kind === "dangling") assert.ok(!existsSync(elsewhere), kind);
   }
+  // An existing `builds` with a wider mode is narrowed to 0700 before anything is staged in it.
+  const wide = setup({}, (prefix) => mkdirSync(path.join(prefix, "root/.devos/sandbox/builds"), { recursive: true, mode: 0o777 }));
+  assert.equal(wide.r.status, 0, wide.r.stderr);
+  assert.equal(statSync(path.join(wide.root, "builds")).mode & 0o777, 0o700);
 });
 
 test("AT16v: another build directory and the `current` link are never touched, by a good run or a failed one", { timeout: 120_000 }, () => {

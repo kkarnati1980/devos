@@ -97,7 +97,9 @@ B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || 
 # build directory is made by one plain `mkdir`, which fails on any existing entry, so no install ever writes into a live
 # build or another install's staging. STAGE is set only once that `mkdir` succeeded: the EXIT trap never removes a
 # directory this run did not make.
-mkdir -p -m 0700 "$ROOT/builds" 2>/dev/null && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] || fail setup
+# Pre-review (nit): an existing `builds` must also be this user's own, and its mode is set to 0700 (`mkdir -p -m` sets it
+# only when it creates the directory).
+{ mkdir -p -m 0700 "$ROOT/builds" && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] && [ -O "$ROOT/builds" ] && chmod 0700 "$ROOT/builds"; } 2>/dev/null || fail setup
 mkdir -m 0700 "$ROOT/builds/$B" 2>/dev/null || fail setup
 STAGE="$ROOT/builds/$B"
 BUILD="$B"
