@@ -45,8 +45,11 @@ EGRESS_NET="devos-sb-egress"
 # endpoint the launcher's driver pins (host.ts `DOCKER_HOST`), with an empty client configuration (no saved context, no
 # injected proxies), so the images are built, inspected and tagged on the daemon the launcher runs them from. The test's
 # fake docker ignores them.
+# Codex PR424-r2 (3), same note: the client takes nothing from the caller's environment. Every inherited `DOCKER_*`,
+# `BUILDX_*` and `BUILDKIT_*` variable is dropped (a `BUILDX_BUILDER` or `BUILDX_CONFIG` would send `docker build` to
+# another builder), so buildx reads its builder from the empty client configuration below: the daemon's own default.
+for v in $(compgen -e); do case "$v" in DOCKER_*|BUILDX_*|BUILDKIT_*) unset "$v" ;; esac; done
 export DOCKER_HOST="unix:///var/run/docker.sock"
-unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 
 # Set once the service is stopped: from then on every failure restores the previous install before it exits.
 ROLLBACK=0
@@ -114,7 +117,18 @@ d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
 # plain bridge with a route out (`--internal` would leave every proxy without one). It carries its own label, never the
 # run label the sweep removes by, and inter-container traffic on it is off (each proxy talks only to the outside).
 # Pre-review of the PR424-r1 fix (low 3): an existing one must also have inter-container traffic off.
-egress_ok() { [ "$(d 60 network inspect --format '{{.Driver}} {{.Internal}} {{index .Options "com.docker.network.bridge.enable_icc"}}' "$EGRESS_NET" 2>/dev/null)" = "bridge false false" ]; }
+# Codex PR424-r2 (4), design note "The bridge is accepted by what it is, never by what it lacks": a bridge is used only
+# when its options are exactly the ones this script creates it with (so no `inhibit_ipv4`, no isolated or routed gateway
+# mode and no daemon-wide default option can take its route out away), it has an IPv4 subnet, and IPv4 is not turned off
+# on it. Anything else fails closed (`egress-network`); the operator removes that bridge and the next install makes it.
+egress_ok() {
+  local shape json
+  shape="$(d 60 network inspect --format '{{.Driver}} {{.Internal}} {{json .Options}} {{range .IPAM.Config}}{{.Subnet}},{{end}}' "$EGRESS_NET" 2>/dev/null)" || return 1
+  [[ "$shape" =~ ^bridge\ false\ \{\"com\.docker\.network\.bridge\.enable_icc\":\"false\"\}\ ([^\ ]*,)?[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2},([^\ ]*,)?$ ]] || return 1
+  json="$(d 60 network inspect --format '{{json .}}' "$EGRESS_NET" 2>/dev/null)" || return 1
+  [ -n "$json" ] || return 1
+  case "$json" in *'"EnableIPv4":false'*) return 1 ;; esac
+}
 if ! d 60 network inspect --format '{{.Name}}' "$EGRESS_NET" >/dev/null 2>&1; then
   d 60 network create --driver bridge --label io.devos.sandbox.egress=1 --opt com.docker.network.bridge.enable_icc=false "$EGRESS_NET" >/dev/null 2>&1 || fail egress-network
 fi
@@ -177,6 +191,12 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 
 # The unit, then the swap (the service is stopped first: the real entry point never runs beside a live launcher). From the
 # stop on, a failure rolls back (see `rollback`).
+# Codex PR424-r2 (1)/(2), design note "Nothing the rollback trusts is made after the stop": the stale backups are removed
+# and the unit's backup is made whole (temp file, then rename) while the previous launcher still runs, so a failure here
+# stops nothing, and the rollback never moves a partial copy over a good unit.
+rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old" "$UNIT.old.tmp" || fail backup
+mkdir -p "$(dirname "$UNIT")" || fail unit
+if [ -e "$UNIT" ]; then { cp -p "$UNIT" "$UNIT.old.tmp" && mv -f "$UNIT.old.tmp" "$UNIT.old"; } 2>/dev/null || fail backup; fi
 # Pre-review 3 (low): a previous install is one that succeeded (its build record), not merely files a failed one left.
 PREV_BUILD=""
 if [ -f "$ROOT/installed-build" ]; then PREV_BUILD="$(head -c 64 "$ROOT/installed-build" | tr -cd 'a-z0-9-')"; HAD_PREVIOUS=1; fi
@@ -195,10 +215,7 @@ state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev
 case "$state" in inactive|failed) ;; *) fail stop ;; esac
 # A socket the stopped launcher left is never taken for the new one's (systemd removes the directory on stop).
 rm -f "$SOCKET" || fail stop
-rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old"
-mkdir -p "$(dirname "$UNIT")" || fail unit
-[ ! -e "$UNIT" ] || cp -p "$UNIT" "$UNIT.old" || fail unit
-install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" && mv -f "$UNIT.tmp" "$UNIT" || fail unit
+{ install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" && mv -f "$UNIT.tmp" "$UNIT"; } || fail unit
 # Pre-review 1 (low): one guarded swap step; every move in it is undone by the rollback.
 swap() {
   local f
@@ -212,7 +229,8 @@ sc daemon-reload || fail daemon-reload
 sc enable --now devos-sandboxd || fail start
 # The start is judged by its socket: the launcher publishes it only after every start-up cleanup and the catalogue passed.
 # PR424-r1 (5): while it waits, a launcher that is no longer active, or that systemd restarted (a start that failed and
-# exited: `NRestarts` counts from this explicit start), fails the install at once.
+# exited), fails the install at once. That `NRestarts` counts from this explicit start is an assumption, not verified here:
+# it is checked live at the first install (M3.1 build record); if it is wrong, an upgrade fails closed, never falsely ok.
 restarts() { timeout --kill-after=10 30 "$SYSTEMCTL" show -p NRestarts --value devos-sandboxd 2>/dev/null | tr -cd '0-9'; }
 # Pre-review of the PR424-r1 fix (low 4): the ceiling is wall seconds (`SECONDS`), however long each state read takes.
 until_s=$((SECONDS + SOCKET_WAIT))
@@ -220,7 +238,7 @@ until [ -S "$SOCKET" ]; do
   [ "$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null || true)" = active ] || fail start-exited
   [ "$(restarts)" = 0 ] || fail start-exited
   [ "$SECONDS" -lt "$until_s" ] || fail no-socket
-  sleep 1
+  sleep 1 || fail no-socket
 done
 # The socket is the new launcher's only while that launcher is still the one running.
 [ "$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null || true)" = active ] && [ "$(restarts)" = 0 ] || fail start-exited
@@ -239,7 +257,7 @@ RECORD_SAVED=1
 # tags the serving launcher pins.
 INSTALLED=1
 ROLLBACK=0
-rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old" "$ROOT/installed-build.old"
+rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old" "$ROOT/installed-build.old" || true
 if [ -n "$PREV_BUILD" ] && [ "$PREV_BUILD" != "$BUILD" ]; then
   d 60 rmi "ghcr.io/devos/sandbox-agent:$PREV_BUILD" "ghcr.io/devos/sandbox-egress:$PREV_BUILD" >/dev/null 2>&1 || true
 fi

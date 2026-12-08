@@ -23,14 +23,15 @@ function setup(env = {}, pre = () => {}) {
   const log = path.join(dir, "calls.log");
   writeFileSync(path.join(bin, "docker"), `#!/bin/sh
 echo "docker $*" >> "${log}"
-echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG" >> "${log}.env"
+echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG builder=$BUILDX_BUILDER bxconfig=$BUILDX_CONFIG kit=$BUILDKIT_HOST" >> "${log}.env"
 [ "$1" = "$FAIL" ] && exit 1
 if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) exit 1 ;; esac; fi
 [ "$1" = network ] && [ -n "$FAIL_NET" ] && exit 1
 if [ "$1" = network ] && [ "$5" = devos-sb-egress ]; then
   case "$4" in
     "{{.Name}}") { [ "$FAKE_EGRESS" != missing ] || [ -e "${dir}/egress" ]; } && echo devos-sb-egress && exit 0; exit 1 ;;
-    *) [ "$EGRESS_SHAPE" = none ] && exit 0; printf '%s\n' "\${EGRESS_SHAPE:-bridge false false}"; exit 0 ;;
+    "{{json .}}") [ "$EGRESS_JSON" = none ] && exit 0; def='{"Name":"devos-sb-egress","EnableIPv4":true}'; printf '%s\n' "\${EGRESS_JSON:-$def}"; exit 0 ;;
+    *) [ "$EGRESS_SHAPE" = none ] && exit 0; def='bridge false {"com.docker.network.bridge.enable_icc":"false"} 172.18.0.0/16,'; printf '%s\n' "\${EGRESS_SHAPE:-$def}"; exit 0 ;;
   esac
 fi
 [ "$1" = network ] && [ "$2" = create ] && touch "${dir}/egress"
@@ -84,6 +85,13 @@ if [ "$1" = enable ] && [ -z "$START_EXITS" ]; then
 fi
 exit 0
 `);
+  // A fake cp (Codex PR424-r2 (2)): with FAIL_BACKUP set, a copy to a `.old.tmp` path writes part of the file and fails.
+  writeFileSync(path.join(bin, "cp"), `#!/bin/sh
+for a; do last="$a"; done
+if [ -n "$FAIL_BACKUP" ]; then case "$last" in *.old.tmp) printf 'part' > "$last"; exit 1 ;; esac; fi
+exec /bin/cp "$@"
+`);
+  chmodSync(path.join(bin, "cp"), 0o755);
   // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default).
   writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\nprintf '%s' "$ACL_OUT"\n`);
   for (const f of ["docker", "systemctl", "getfacl"]) chmodSync(path.join(bin, f), 0o755);
@@ -206,14 +214,15 @@ test("c2-b-ii-a (Codex PR424-r1 (2), high): the shared egress bridge is created 
   assert.equal(fresh.r.status, 0, fresh.r.stderr);
   const at = (re) => fresh.calls.findIndex((c) => re.test(c));
   assert.ok(fresh.calls.includes("docker network create --driver bridge --label io.devos.sandbox.egress=1 --opt com.docker.network.bridge.enable_icc=false devos-sb-egress"));
-  assert.ok(at(/^docker network inspect --format \{\{\.Driver\}\} \{\{\.Internal\}\} \{\{index \.Options "com\.docker\.network\.bridge\.enable_icc"\}\} devos-sb-egress$/) > at(/^docker network create /));
+  assert.ok(at(/^docker network inspect --format \{\{\.Driver\}\} \{\{\.Internal\}\} \{\{json \.Options\}\} \{\{range \.IPAM\.Config\}\}\{\{\.Subnet\}\},\{\{end\}\} devos-sb-egress$/) > at(/^docker network create /));
   assert.ok(at(/^docker network create /) < at(/^systemctl/));
   // An existing bridge is used as it is (no second create).
   const existing = setup();
   assert.equal(existing.r.status, 0, existing.r.stderr);
   assert.ok(!existing.calls.some((c) => c.startsWith("docker network create")));
   // An internal network, or another driver, under that name: refused before anything is built or stopped.
-  for (const shape of ["bridge true false", "overlay false false", "bridge false true", "bridge false <no value>", "none"]) {
+  const icc = '{"com.docker.network.bridge.enable_icc":"false"}';
+  for (const shape of [`bridge true ${icc} 172.18.0.0/16,`, `overlay false ${icc} 10.0.1.0/24,`, 'bridge false {"com.docker.network.bridge.enable_icc":"true"} 172.18.0.0/16,', "bridge false {} 172.18.0.0/16,", "bridge false null 172.18.0.0/16,", "none"]) {
     const bad = setup({ EGRESS_SHAPE: shape });
     assert.equal(bad.r.status, 1, shape);
     assert.equal(bad.r.stderr, "sandboxd-install-failed egress-network\n", shape);
@@ -221,11 +230,38 @@ test("c2-b-ii-a (Codex PR424-r1 (2), high): the shared egress bridge is created 
   }
 });
 
+test("c2-b-ii-a (Codex PR424-r2 (4)): a bridge whose options or addressing could take its IPv4 route out away is refused", { timeout: 120_000 }, () => {
+  const icc = '"com.docker.network.bridge.enable_icc":"false"';
+  // Dual stack, in either order, is a bridge with a route out.
+  const dual = setup({ EGRESS_SHAPE: `bridge false {${icc}} fd00:1::/64,172.18.0.0/16,` });
+  assert.equal(dual.r.status, 0, dual.r.stderr);
+  for (const env of [
+    { EGRESS_SHAPE: `bridge false {${icc},"com.docker.network.bridge.inhibit_ipv4":"true"} 172.18.0.0/16,` },
+    { EGRESS_SHAPE: `bridge false {${icc},"com.docker.network.bridge.gateway_mode_ipv4":"isolated"} 172.18.0.0/16,` },
+    { EGRESS_SHAPE: `bridge false {${icc}} fd00:1::/64,` },
+    { EGRESS_SHAPE: `bridge false {${icc}} ` },
+    { EGRESS_JSON: '{"Name":"devos-sb-egress","EnableIPv4":false,"EnableIPv6":true}' },
+    { EGRESS_JSON: "none" },
+  ]) {
+    const bad = setup(env);
+    assert.equal(bad.r.status, 1, JSON.stringify(env));
+    assert.equal(bad.r.stderr, "sandboxd-install-failed egress-network\n", JSON.stringify(env));
+    assert.ok(!bad.calls.some((c) => c.startsWith("docker build") || c.startsWith("systemctl")), JSON.stringify(env));
+  }
+});
+
+test("c2-b-ii-a (Codex PR424-r2 (3)): no inherited builder or BuildKit setting reaches the Docker client", { timeout: 60_000 }, () => {
+  const { r, envs } = setup({ BUILDX_BUILDER: "remote", BUILDX_CONFIG: "/tmp/elsewhere", BUILDKIT_HOST: "tcp://remote.example:1234", DOCKER_API_VERSION: "1.24" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(envs.length > 5);
+  for (const e of envs) assert.match(e, / builder= bxconfig= kit=$/);
+});
+
 test("c2-b-ii-a (Codex PR424-r1 (3)): every Docker call names the launcher's daemon with an empty client configuration", { timeout: 60_000 }, () => {
   const { r, envs } = setup({ DOCKER_HOST: "tcp://remote.example:2375", DOCKER_CONTEXT: "remote" });
   assert.equal(r.status, 0, r.stderr);
   assert.ok(envs.length > 5);
-  for (const e of envs) assert.match(e, /^host=unix:\/\/\/var\/run\/docker\.sock context= config=\/.*\/root\/\.devos\/sandbox\/\.stage-[^/]+\/docker-config$/);
+  for (const e of envs) assert.match(e, /^host=unix:\/\/\/var\/run\/docker\.sock context= config=\/.*\/root\/\.devos\/sandbox\/\.stage-[^/]+\/docker-config builder= bxconfig= kit=$/);
 });
 
 test("c2-b-ii-a (Codex PR424-r1 (4)): a failed stop, or a state that is not plainly stopped, fails the install and restores the previous one", { timeout: 120_000 }, () => {
@@ -440,4 +476,42 @@ test("c2-b-ii-a (pre-review 3, medium): an install never moves the names the liv
     assert.match(rmi[0], /^docker rmi ghcr\.io\/devos\/sandbox-agent:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-egress:i-/);
     assert.equal(readFileSync(path.join(bad.root, "installed-build"), "utf8").trim(), OLD);
   }
+});
+
+test("c2-b-ii-a (Codex PR424-r2 (1)/(2)): the backups the rollback trusts are made whole before the stop", { timeout: 120_000 }, () => {
+  const seed = (prefix) => {
+    const root = path.join(prefix, "root/.devos/sandbox");
+    mkdirSync(path.join(root, "app/dist"), { recursive: true });
+    writeFileSync(path.join(root, "node"), "old-node");
+    writeFileSync(path.join(root, "app/dist/sandboxd-main.js"), "old-app");
+    writeFileSync(path.join(root, "catalogue.json"), "old-catalogue");
+    writeFileSync(path.join(root, "installed-build"), "i-20261201000000-0000abcd\n");
+    mkdirSync(path.join(prefix, "etc/systemd/system"), { recursive: true });
+    writeFileSync(path.join(prefix, "etc/systemd/system/devos-sandboxd.service"), "old-unit");
+    // A stale backup a crashed earlier install left behind.
+    writeFileSync(path.join(prefix, "etc/systemd/system/devos-sandboxd.service.old"), "stale-unit");
+  };
+  // (1) A stale backup is gone before the stop, so a failed stop restores the unit that ran, never the stale one.
+  const stop = setup({ SYSTEMCTL_FAIL: "stop" }, seed);
+  assert.equal(stop.r.status, 1);
+  assert.equal(stop.r.stderr, "sandboxd-install-failed stop\n");
+  assert.equal(readFileSync(stop.unit, "utf8"), "old-unit");
+  assert.ok(!existsSync(`${stop.unit}.old`));
+  // (1) With no unit installed, a stale backup is removed too: a failed start never puts it in place of the new unit.
+  const fresh = setup({ NO_SOCKET: "1" }, (prefix) => {
+    mkdirSync(path.join(prefix, "etc/systemd/system"), { recursive: true });
+    writeFileSync(path.join(prefix, "etc/systemd/system/devos-sandboxd.service.old"), "stale-unit");
+  });
+  assert.equal(fresh.r.status, 1);
+  assert.equal(fresh.r.stderr, "sandboxd-install-failed no-socket\n");
+  assert.notEqual(readFileSync(fresh.unit, "utf8"), "stale-unit");
+  assert.ok(!existsSync(`${fresh.unit}.old`));
+  // (2) A backup that cannot be written whole fails before anything is stopped, and the unit is never replaced by it.
+  const part = setup({ FAIL_BACKUP: "1" }, seed);
+  assert.equal(part.r.status, 1);
+  assert.equal(part.r.stderr, "sandboxd-install-failed backup\n");
+  assert.equal(readFileSync(part.unit, "utf8"), "old-unit");
+  assert.ok(!part.calls.some((c) => /^systemctl (stop|enable|start|disable|daemon-reload)/.test(c)));
+  assert.equal(readFileSync(path.join(part.root, "node"), "utf8"), "old-node");
+  assert.equal(readFileSync(path.join(part.root, "catalogue.json"), "utf8"), "old-catalogue");
 });
