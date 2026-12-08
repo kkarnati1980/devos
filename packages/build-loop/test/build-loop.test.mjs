@@ -284,6 +284,7 @@ test("AT5 a dirty worktree survives cleanup; a clean released one is removed", (
   reg = release(reg, "worktrees/dirty", "b1");
   reg = assignWriter(reg, "worktrees/clean", "b2");
   reg = release(reg, "worktrees/clean", "b2");
+  reg = markDirty(reg, "worktrees/clean", false); // rule 5a: reported clean after the writer left
   reg = assignWriter(reg, "worktrees/held", "b3");
   reg = addReader(reg, "worktrees/read", "r1");
   assert.deepEqual(cleanupPlan(reg), { remove: ["worktrees/clean"], keep: ["worktrees/dirty", "worktrees/held", "worktrees/read"] });
@@ -294,6 +295,20 @@ test("AT5 a dirty worktree survives cleanup; a clean released one is removed", (
   assert.throws(() => markDirty(reg, "worktrees/Dirty", false), code("bad_path"));
   assert.deepEqual(cleanupPlan(reg).keep.includes("worktrees/dirty"), true, "the dirty checkout is still kept");
   assert.equal(cleanupPlan(markDirty(reg, "worktrees/dirty", false)).remove.includes("worktrees/dirty"), true, "the registered spelling can clear it");
+  // Rule 5a: no status since the last writer means kept (Codex PR439-r2). A reader-only checkout never reported is kept;
+  // a clean report made before a writer takes, or while it holds, the worktree does not survive the writer's release.
+  let r = addReader(emptyRegistry(), "w/ro", "r1");
+  r = release(r, "w/ro", "r1");
+  assert.deepEqual(cleanupPlan(r), { remove: [], keep: ["w/ro"] }, "never reported: kept");
+  assert.equal(worktreeState(r, "w/ro").dirty, null);
+  r = markDirty(r, "w/ro", false);
+  assert.deepEqual(cleanupPlan(r).remove, ["w/ro"], "reported clean and unheld: removed");
+  r = assignWriter(r, "w/ro", "b9");
+  assert.equal(worktreeState(r, "w/ro").dirty, null, "a new writer makes the status unknown");
+  r = markDirty(r, "w/ro", false);
+  r = release(r, "w/ro", "b9");
+  assert.deepEqual(cleanupPlan(r), { remove: [], keep: ["w/ro"] }, "a clean report made while the writer held it does not survive its release");
+  assert.deepEqual(cleanupPlan(markDirty(r, "w/ro", false)).remove, ["w/ro"]);
 });
 
 test("AT6 only the integration owner writes lockfiles and shared manifests", () => {
@@ -372,6 +387,10 @@ test("AT9 handoff format: valid fields render; bad fields are refused; text cann
   const short = [{ command: "x", exitCode: 0 }];
   short[Symbol.iterator] = function* () { yield* many; };
   assert.equal(makeHandoff({ ...fields, tests: short }).tests.length, 1, "a custom iterator cannot pass the length limit");
+  // Rule 9: the branch bound is checked before any other work on it (Codex PR439-r2).
+  assert.throws(() => makeHandoff({ ...fields, branch: "B".repeat(2_000_000) }), code("bad_handoff"));
+  assert.throws(() => makeHandoff({ ...fields, branch: "b".repeat(201) }), code("bad_handoff"));
+  assert.equal(makeHandoff({ ...fields, branch: "b".repeat(200) }).branch.length, 200);
 
   // Rule 11 for the a2 entry points: hostile values give the typed error, never a native one.
   const boom = { toString() { throw new Error("native"); }, [Symbol.toPrimitive]() { throw new Error("native"); } };

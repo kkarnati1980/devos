@@ -140,8 +140,12 @@ function checkId(id: unknown, what: string): string {
 }
 
 /** git check-ref-format --branch rules for the names this package builds or accepts. */
+const BRANCH_MAX = 200; // a handoff bound (rule 9), not a git rule
+
 function validBranch(b: unknown): b is string {
-  if (typeof b !== "string" || b.toLowerCase() === "head" || b === "@" || !BRANCH_RE.test(b) || BRANCH_BAD.test(b) || b.startsWith("-") || b.includes("..") || b.includes("@{") || b.endsWith(".") || b.endsWith("/")) return false;
+  // Rule 9: the length bound is checked first, so no work is done on an oversized string (Codex PR439-r2).
+  if (typeof b !== "string" || b.length === 0 || b.length > BRANCH_MAX) return false;
+  if (b.toLowerCase() === "head" || b === "@" || !BRANCH_RE.test(b) || BRANCH_BAD.test(b) || b.startsWith("-") || b.includes("..") || b.includes("@{") || b.endsWith(".") || b.endsWith("/")) return false;
   // Rule 4c: the ".lock" rule is checked on the lower-cased component (a loose ref on a case-insensitive file system).
   return b.split("/").every((c) => c.length > 0 && !c.startsWith(".") && !c.toLowerCase().endsWith(".lock"));
 }
@@ -399,7 +403,8 @@ export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOut
 export interface WorktreeState {
   readonly writer: string | null;
   readonly readers: readonly string[];
-  readonly dirty: boolean;
+  // Rule 5a: null means no status was reported since a writer last held the worktree; such a worktree is kept.
+  readonly dirty: boolean | null;
 }
 
 // A registry maps a folded (lower-case) path to its entry, so two spellings of one path can never become two
@@ -441,7 +446,7 @@ const fold = (p: string): string => p.toLowerCase();
 
 function entry(reg: Worktrees, p: string): WorktreeState & { path: string } {
   const k = fold(p);
-  return Object.hasOwn(reg.entries, k) ? { ...reg.entries[k]!, readers: [...reg.entries[k]!.readers] } : { path: p, writer: null, readers: [], dirty: false };
+  return Object.hasOwn(reg.entries, k) ? { ...reg.entries[k]!, readers: [...reg.entries[k]!.readers] } : { path: p, writer: null, readers: [], dirty: null };
 }
 
 // Rule 4e: the registry acts only on the exact spelling it registered. A path that folds to a registered one but is
@@ -479,7 +484,8 @@ export function assignWriter(reg: Worktrees, path: string, agent: string): Workt
     throw new BuildLoopError("worktree_has_writer", `worktree ${describe(wt.path)} already has writer ${describe(wt.writer)}`, { worktree: describe(wt.path), writer: describe(wt.writer) });
   }
   sameSpelling(wt, p);
-  return put(reg, { ...wt, writer: a });
+  // Rule 5a: a writer can change files, so any status reported before it took the worktree no longer holds.
+  return put(reg, { ...wt, writer: a, dirty: wt.writer === a ? wt.dirty : null });
 }
 
 export function addReader(reg: Worktrees, path: string, agent: string): Worktrees {
@@ -498,7 +504,8 @@ export function release(reg: Worktrees, path: string, agent: string): Worktrees 
   if (!Object.hasOwn(reg.entries, fold(p))) throw new BuildLoopError("not_holder", `worktree ${describe(p)} is not registered`);
   const wt = entry(reg, p);
   sameSpelling(wt, p);
-  if (wt.writer === a) return put(reg, { ...wt, writer: null });
+  // Rule 5a: the writer may have changed files since the last status, so its release makes the status unknown again.
+  if (wt.writer === a) return put(reg, { ...wt, writer: null, dirty: null });
   if (wt.readers.includes(a)) return put(reg, { ...wt, readers: wt.readers.filter((r) => r !== a) });
   throw new BuildLoopError("not_holder", `${describe(a)} holds no claim on worktree ${describe(wt.path)}`, { worktree: describe(wt.path) });
 }
@@ -530,7 +537,8 @@ export function cleanupPlan(reg: Worktrees): { remove: readonly string[]; keep: 
   const all = Object.values(reg.entries).sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   for (const wt of all) {
     // Rule 5: a worktree is removed only when it is clean and unheld; a dirty one is always kept.
-    if (!wt.dirty && wt.writer === null && wt.readers.length === 0) remove.push(wt.path);
+    // Rule 5a: only a worktree reported clean (dirty === false) since its last writer left can be removed.
+    if (wt.dirty === false && wt.writer === null && wt.readers.length === 0) remove.push(wt.path);
     else keep.push(wt.path);
   }
   return deepFreeze({ remove, keep });
@@ -588,9 +596,9 @@ const SHA_RE = /^[0-9a-f]{40}$/;
 // paths are, rule 4b), no ~ ^ : ? * [ or \\, and --branch refuses a leading "-".
 // The 200-character bound is the handoff's own text bound (rule 9), not a git rule: a handoff is evidence and every
 // field of it is bounded (Codex PR439-r1).
-const BRANCH_RE = /^[\x21-\x7e]{1,200}$/;
+const BRANCH_RE = /^[\x21-\x7e]+$/; // length is checked first, against BRANCH_MAX
 const BRANCH_BAD = /[~^:?*[\\]/;
-export const HANDOFF_LIMITS = Object.freeze({ branch: 200, tests: 50, command: 500, summary: 4000, openItems: 20, openItem: 500 });
+export const HANDOFF_LIMITS = Object.freeze({ branch: BRANCH_MAX, tests: 50, command: 500, summary: 4000, openItems: 20, openItem: 500 });
 
 function text(v: unknown, max: number, what: string, allowEmpty = false): string {
   if (typeof v !== "string" || (!allowEmpty && v.length === 0) || v.length > max) {
