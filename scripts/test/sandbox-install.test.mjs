@@ -109,7 +109,8 @@ writeFileSync(dir + "/server.pid", String(process.pid));
 setTimeout(() => process.exit(0), 30_000).unref();
 net.createServer({ allowHalfOpen: true }, (s) => {
   s.on("error", () => {});
-  s.on("end", () => { writeFileSync(dir + "/answered", ""); s.end(process.env.SOCKET_GARBLED ? process.env.SOCKET_GARBLED + "\\n" : '{"ok":false,"error":"bad_request"}\\n'); });
+  // SOCKET_HEX (Codex PR434-r2 (2)): the answer's raw bytes, so bytes that are not UTF-8 can be sent.
+  s.on("end", () => { writeFileSync(dir + "/answered", ""); s.end(process.env.SOCKET_HEX ? Buffer.from(process.env.SOCKET_HEX, "hex") : process.env.SOCKET_GARBLED ? process.env.SOCKET_GARBLED + "\\n" : '{"ok":false,"error":"bad_request"}\\n'); });
 }).listen(sock);
 `);
   // The fake service publishes its socket on `start` unless NO_SOCKET is set (a launcher that exits at once).
@@ -120,6 +121,8 @@ if [ "$1" = is-active ]; then
   if [ -e "${dir}/active" ]; then st=active; else [ "$IS_ACTIVE" = none ] && exit 1; st="\${IS_ACTIVE:-inactive}"; fi
   printf '%s\n' "$st"; [ "$st" = active ] && exit 0; exit 3
 fi
+# Whether the proof marker exists at each reload made with no install drop-in (pre-review of the PR434-r2 fix, nit 3).
+[ "$1" = daemon-reload ] && [ ! -e "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ] && [ -e "${dir}/active" ] && { [ -f "${path.join(prefix, "root/.devos/sandbox/start-proved")}" ] && echo 1 || echo 0; } >> "${dir}/mark-at-dropin-reload"
 # FAIL_LATE_RELOAD: a reload after the unit file is gone fails; a reload that works then marks the unit unloadable.
 if [ "$1" = daemon-reload ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && [ -e "${dir}/enabled" ]; then [ -n "$FAIL_LATE_RELOAD" ] && exit 1; touch "${dir}/reloaded"; fi
 [ "$1" = disable ] && rm -f "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"
@@ -189,6 +192,10 @@ if [ "$1" = start ] && [ -n "$WANTS_STUCK" ]; then rm -f "${path.join(prefix, "e
 { [ "$1" = enable ] || [ "$1" = start ]; } && touch "${dir}/enabled"
 # Whether the unit's wants link was there when the start ran (Codex PR434-r1 (2)).
 if [ "$1" = start ]; then { [ -e "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}" ] || [ -L "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}" ]; } && echo 1 >> "${dir}/wants-at-start" || echo 0 >> "${dir}/wants-at-start"; fi
+# Whether the proof marker was there when the start ran (Codex PR434-r2 (1)); MARK_TMP_AT_START puts a non-empty directory
+# at the marker's temp path then, so the marker write after the proof fails.
+if [ "$1" = start ]; then { [ -e "${path.join(prefix, "root/.devos/sandbox/start-proved")}" ] || [ -L "${path.join(prefix, "root/.devos/sandbox/start-proved")}" ]; } && echo 1 >> "${dir}/mark-at-start" || echo 0 >> "${dir}/mark-at-start"; fi
+if [ "$1" = start ] && [ -n "$MARK_TMP_AT_START" ]; then mkdir -p "${path.join(prefix, "root/.devos/sandbox/start-proved.tmp/x")}"; fi
 [ "$1" = start ] && [ -f "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ] && cp "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" "${dir}/dropin-at-start"
 # The fake launcher (Codex PR430-r1 (2)) listens on the socket and answers an empty request as launcher.ts does;
 # SOCKET_SILENT binds the socket and closes it (a socket file with no listener), SOCKET_GARBLED is the answer line instead.
@@ -210,7 +217,8 @@ exit 0
   writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\nif [ -n "$ACL_LATE" ] && [ "$1" = -d ]; then n=$(cat "${log}.acl" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${log}.acl"; [ $n -ge 2 ] && { printf 'default:user:nobody:rwx\\n'; exit 0; }; fi\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
   // A fake install(1): KILL_AT_INSTALL sends SIGTERM to the installer while it installs the unit inside a group whose
   // stderr goes to /dev/null (pre-review 3 of c2-b-ii-a-1b-i, medium); otherwise it is the real install.
-  writeFileSync(path.join(bin, "install"), `#!/bin/sh\n[ -n "$KILL_AT_INSTALL" ] && kill -TERM "$PPID" && sleep 1\nexec /usr/bin/install "$@"\n`);
+  // It also records whether the proof marker was still there when the unit was installed (pre-review of the PR434-r2 fix, low 1).
+  writeFileSync(path.join(bin, "install"), `#!/bin/sh\n[ -n "$KILL_AT_INSTALL" ] && kill -TERM "$PPID" && sleep 1\n{ [ -e "${path.join(prefix, "root/.devos/sandbox/start-proved")}" ] || [ -L "${path.join(prefix, "root/.devos/sandbox/start-proved")}" ]; } && echo 1 >> "${dir}/mark-at-unit-install" || echo 0 >> "${dir}/mark-at-unit-install"\nexec /usr/bin/install "$@"\n`);
   // A fake rm (Codex PR432-r2 (3)): STALE_STUCK makes the removal of the stale entry `.stage-STUCK0` fail, as an immutable
   // entry would; every other call is the real rm.
   writeFileSync(path.join(bin, "rm"), `#!/bin/sh\ncase "$*" in *.stage-STUCK0*) [ -n "$STALE_STUCK" ] && exit 1 ;; esac\nexec /usr/bin/rm "$@"\n`);
@@ -269,7 +277,7 @@ test("c2-b-ii-a: a good install builds from the pinned bases, pins the local dig
   assert.equal(statSync(root).mode & 0o777, 0o700);
   assert.ok(existsSync(path.join(root, "app/dist/sandboxd-main.js")));
   assert.equal(readFileSync(unit, "utf8"), readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8"));
-  assert.deepEqual(readdir(root), ["app", "catalogue.json", "installed-build", "node"]);
+  assert.deepEqual(readdir(root), ["app", "catalogue.json", "installed-build", "node", "start-proved"]);
   const build = /:(i-[0-9]{14}-[0-9a-f]{8}) /.exec(calls.find((c) => c.includes("role.Dockerfile")))[1];
   // The launcher's build is tagged under this run's own tag, extracted from it without a pull (Codex PR431-r1 (2)), and
   // released by one proved `rmi` before the stop (Codex PR431-r1 (1), kept for the full install); the image tags stay.
@@ -452,6 +460,8 @@ function seedPrevious(prefix) {
   writeFileSync(path.join(root, "app/dist/sandboxd-main.js"), "old-app");
   writeFileSync(path.join(root, "catalogue.json"), "old-catalogue");
   writeFileSync(path.join(root, "installed-build"), `${OLD}\n`);
+  // The previous install's proof marker (Codex PR434-r2 (1)).
+  writeFileSync(path.join(root, "start-proved"), `${OLD}\n`);
   mkdirSync(path.join(prefix, "etc/systemd/system"), { recursive: true });
   writeFileSync(path.join(prefix, "etc/systemd/system/devos-sandboxd.service"), "old-unit");
 }
@@ -752,6 +762,9 @@ test("c2-b-ii-a-1b-i (Codex PR430-r1 (2)): a start is proved by the launcher's a
     [{ SOCKET_GARBLED: '{"ok":false}\n{"ok":false}' }, "start-unanswered"],
     [{ SOCKET_GARBLED: '{"ok":false}\nx' }, "start-unanswered"],
     [{ SOCKET_GARBLED: '[{"ok":false}]' }, "start-unanswered"],
+    // Codex PR434-r2 (2): bytes that are not UTF-8 inside a JSON string, and a leading byte-order mark, fail it.
+    [{ SOCKET_HEX: Buffer.concat([Buffer.from('{"ok":false,"e":"'), Buffer.from([0xff]), Buffer.from('"}\n')]).toString("hex") }, "start-unanswered"],
+    [{ SOCKET_HEX: Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"ok":false}\n')]).toString("hex") }, "start-unanswered"],
     [{ AFTER_ANSWER: "restart-delay" }, "start-exited"],
     [{ AFTER_ANSWER: "replaced" }, "start-exited"],
     [{ AFTER_ANSWER: "restarted" }, "start-exited"],
@@ -854,7 +867,7 @@ test("c2-b-ii-a-1b-i-t: stale staging a killed install left is swept before this
   assert.equal(s.r.status, 0, s.r.stderr);
   // \`readdir\` hides staging names, so the two are checked by path (lstat: a link counts even if dangling).
   for (const n of [".stage-AAAAAA", ".stage-BBBBBB"]) assert.throws(() => lstatSync(path.join(s.root, n)), { code: "ENOENT" });
-  assert.deepEqual(readdir(s.root), ["app", "catalogue.json", "installed-build", "node"]);
+  assert.deepEqual(readdir(s.root), ["app", "catalogue.json", "installed-build", "node", "start-proved"]);
   assert.equal(readFileSync(path.join(s.root, "../keep/y"), "utf8"), "y");
 });
 
@@ -885,7 +898,7 @@ test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (1)): no restart can pass for the first s
   const s = setup();
   assert.equal(s.r.status, 0, s.r.stderr);
   const dir = path.join(s.root, "../../../..");
-  assert.equal(readFileSync(path.join(dir, "dropin-at-start"), "utf8"), "[Service]\nRestart=no\nRestartForceExitStatus=\n");
+  assert.equal(readFileSync(path.join(dir, "dropin-at-start"), "utf8"), "[Unit]\nConditionPathExists=\n\n[Service]\nRestart=no\nRestartForceExitStatus=\n");
   // Every snapshot of the proof saw the drop-in; only the two after its removal (around the enable) did not.
   const snaps = readFileSync(path.join(dir, "dropin-snaps"), "utf8").trim().split("\n");
   assert.ok(snaps.length >= 5);
@@ -956,4 +969,41 @@ test("c2-b-ii-a-1b-i-t (Codex PR434-r1 (2)): boot starts only a proved install: 
   assert.ok(!stuck.calls.some((c) => c.startsWith("systemctl start") || c.startsWith("systemctl enable")));
   // Refused before the swap: the previous install's files are still in place.
   assert.equal(readFileSync(path.join(stuck.root, "node"), "utf8"), "old-node");
+});
+
+test("c2-b-ii-a-1b-i-t (Codex PR434-r2 (1)): boot starts only a proved install, by the unit's own condition, whatever links exist", { timeout: 120_000 }, () => {
+  const mark = (s) => path.join(s.root, "start-proved");
+  const dirOf = (s) => path.join(s.root, "../../../..");
+  // The unit is started only while the marker exists, and the installer names the same path.
+  const unitText = readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8");
+  assert.deepEqual(unitText.split("\n").filter((l) => /^Condition/.test(l)), ["ConditionPathExists=/root/.devos/sandbox/start-proved"]);
+  assert.match(readFileSync(SCRIPT, "utf8"), /^MARK="\$ROOT\/start-proved"$/m);
+  // An upgrade: the previous install's marker is gone before the start (only the /run drop-in's reset lets the proof start
+  // run), and written for this build only after the proof.
+  const good = setup({}, seedPrevious);
+  assert.equal(good.r.status, 0, good.r.stderr);
+  assert.equal(readFileSync(path.join(dirOf(good), "mark-at-start"), "utf8"), "0\n");
+  assert.equal(readFileSync(mark(good), "utf8"), readFileSync(path.join(good.root, "installed-build"), "utf8"));
+  assert.ok(lstatSync(mark(good)).isFile());
+  // The marker was already gone when the unit was replaced (before any file of the old install is replaced).
+  assert.equal(readFileSync(path.join(dirOf(good), "mark-at-unit-install"), "utf8"), "0\n");
+  // The marker is there before the drop-in goes (the reload that drops it already sees the marker).
+  assert.equal(readFileSync(path.join(dirOf(good), "mark-at-dropin-reload"), "utf8"), "1\n");
+  // A start proof that fails, or a failure after the marker is written, leaves no marker (the halt removes it).
+  for (const env of [{ NO_SOCKET: "1" }, { SOCKET_GARBLED: "nope" }, { RESTART_POLICY: "no" }, { SYSTEMCTL_FAIL: "enable" }]) {
+    const bad = setup(env, seedPrevious);
+    assert.equal(bad.r.status, 1, JSON.stringify(env));
+    assert.match(bad.r.stderr, /\nsandboxd-install-halted\n$/, JSON.stringify(env));
+    assert.throws(() => lstatSync(mark(bad)), JSON.stringify(env));
+  }
+  // A marker that cannot be removed (a directory there) fails `unit` before the swap; nothing starts.
+  const stuck = setup({}, (prefix) => { seedPrevious(prefix); rmSync(path.join(prefix, "root/.devos/sandbox/start-proved")); mkdirSync(path.join(prefix, "root/.devos/sandbox/start-proved/x"), { recursive: true }); });
+  assert.match(stuck.r.stderr, /^sandboxd-install-failed unit\n/);
+  assert.ok(!stuck.calls.some((c) => c.startsWith("systemctl start") || c.startsWith("systemctl enable")));
+  assert.equal(readFileSync(path.join(stuck.root, "node"), "utf8"), "old-node");
+  // A marker that cannot be written after the proof fails `proof-marker` and halts; nothing is enabled or recorded.
+  const unwritable = setup({ MARK_TMP_AT_START: "1" }, seedPrevious);
+  assert.equal(unwritable.r.stderr, "sandboxd-install-failed proof-marker\nsandboxd-install-halted\n");
+  assert.ok(!unwritable.calls.some((c) => c.startsWith("systemctl enable")));
+  assert.equal(readFileSync(path.join(unwritable.root, "installed-build"), "utf8").trim(), OLD);
 });

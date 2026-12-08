@@ -69,3 +69,11 @@ test("c2-b-ii-a-1 (Codex PR424-r3 (3)): the unit's one-instance lock is in root'
   assert.ok(!exec[0].includes("/run/"));
   assert.ok(!live.some((l) => l.includes("/run/lock")));
 });
+
+test("c2-b-ii-a-1b-i-t (Codex PR434-r2 (1)): the unit starts only while the installer's proof marker exists, its only condition, in [Unit]", () => {
+  const u = lines.indexOf("[Unit]");
+  assert.ok(u !== -1 && u < at);
+  const unit = lines.slice(u + 1, at).filter((l) => l && !l.startsWith("#"));
+  assert.deepEqual(live.filter((l) => /^Condition|^Assert/.test(l)), ["ConditionPathExists=/root/.devos/sandbox/start-proved"]);
+  assert.ok(unit.includes("ConditionPathExists=/root/.devos/sandbox/start-proved"));
+});

@@ -48,6 +48,11 @@ WANTS="$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"
 # Codex PR432-r1 (1), design note "No restart can pass for the first start": a runtime drop-in (`Restart=no`) holds for the
 # whole start proof, so the launcher this install starts is the only one there can be until the proof ends.
 DROPIN="$P/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf"
+# Codex PR434-r2 (1), design note "Boot starts only a proved install": the unit's `ConditionPathExists=` names this file
+# (unprefixed, /root/.devos/sandbox/start-proved), so systemd starts the unit, however it was pulled in (a wants link, a
+# `requires/` link, another unit's dependency), only while it exists. It is removed before anything of the old install is
+# replaced and written only after this install's start proof passed.
+MARK="$ROOT/start-proved"
 # Pre-review 1 (low): the lock lives in root's own directory, never in the world-writable /run/lock.
 LOCK="$P/root/.devos/sandboxd-install.lock"
 # Codex PR424-r1 (3), design note "The installer and the launcher name one daemon": every Docker call here uses the
@@ -124,7 +129,7 @@ halt() {
   local stop_ok=0 load rc
   if stopped; then INSTALLED=0; stop_ok=1; fi
   sc disable devos-sandboxd
-  rm -f "$UNIT" "$UNIT.tmp" "$WANTS" "$DROPIN" "$DROPIN.tmp" 2>/dev/null
+  rm -f "$UNIT" "$UNIT.tmp" "$WANTS" "$DROPIN" "$DROPIN.tmp" "$MARK" "$MARK.tmp" 2>/dev/null
   sc daemon-reload
   load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)"; rc=$?
   # Compared raw (pre-review of the PR430-r1 fix, low 2): only the exact answer counts, never one that normalises to it.
@@ -309,10 +314,14 @@ acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || 
 [ -z "$(printf '%s' "$acl" | tr -d '[:space:]')" ] || fail run-default-acl
 # A socket the stopped launcher left is never taken for the new one's.
 rm -f "$SOCKET" 2>/dev/null || fail stop
-# Codex PR434-r1 (2), design note "Boot starts only a proved install": the unit stays disabled from the stop until the
-# start proof passes, so a reboot in between boots no launcher (the `Restart=no` drop-in is under /run and a reboot drops
-# it). The wants link is this unit's own (WantedBy=multi-user.target); it is removed here and proved gone, and `enable`
-# makes it again only after the proof.
+# Codex PR434-r2 (1), design note "Boot starts only a proved install": a link is only one of the ways a boot pulls a unit
+# in (a `multi-user.target.requires/` link, or any other unit's `Wants=`/`Requires=`, would still start it), so the guard is
+# the unit's own condition, not its links. The proof marker goes first, before the unit or a file of the old install is
+# replaced, and is proved gone: from here until the proof passes, a boot that pulls the unit in by any path skips it (the
+# `/run` drop-in that lets the proof start through the condition is dropped by the reboot).
+{ rm -f "$MARK" "$MARK.tmp" && [ ! -e "$MARK" ] && [ ! -L "$MARK" ]; } 2>/dev/null || fail unit
+# Codex PR434-r1 (2), kept: the wants link is this unit's own (WantedBy=multi-user.target); it is removed here and proved
+# gone, and `enable` makes it again only after the proof.
 { rm -f "$WANTS" && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ]; } 2>/dev/null || fail unit
 { install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" && mv -f "$UNIT.tmp" "$UNIT"; } 2>/dev/null || fail unit
 swap() {
@@ -321,8 +330,10 @@ swap() {
   chmod 0700 "$ROOT"
 }
 swap 2>/dev/null || fail swap
-# `RestartForceExitStatus=` (empty) too, since it restarts whatever `Restart=` says.
-{ mkdir -p "$(dirname "$DROPIN")" && printf '[Service]\nRestart=no\nRestartForceExitStatus=\n' > "$DROPIN.tmp" && mv -fT "$DROPIN.tmp" "$DROPIN"; } 2>/dev/null || fail unit
+# `RestartForceExitStatus=` (empty) too, since it restarts whatever `Restart=` says. Codex PR434-r2 (1): the empty
+# `ConditionPathExists=` resets the unit's conditions for this start only (the drop-in is under /run, so no boot sees it):
+# the proof start is the one start allowed before the marker exists.
+{ mkdir -p "$(dirname "$DROPIN")" && printf '[Unit]\nConditionPathExists=\n\n[Service]\nRestart=no\nRestartForceExitStatus=\n' > "$DROPIN.tmp" && mv -fT "$DROPIN.tmp" "$DROPIN"; } 2>/dev/null || fail unit
 sc daemon-reload || fail daemon-reload
 # Pre-review of the PR432-r1 fix (medium): another drop-in that sorts later (an operator's `override.conf` in /etc, a
 # type-wide `service.d/`) would win over this one, so the policy systemd will use is read back before the start: exactly
@@ -365,12 +376,16 @@ answers() {
   SOCK="$SOCKET" timeout --kill-after=10 30 "$ROOT/node" --input-type=module -e '
     import net from "node:net";
     const s = net.connect(process.env.SOCK);
-    let buf = "";
-    s.setEncoding("utf8");
+    const parts = [];
+    let n = 0;
     s.on("connect", () => s.end());
-    s.on("data", (d) => { buf += d; if (buf.length > 4096) process.exit(1); });
+    s.on("data", (d) => { parts.push(d); n += d.length; if (n > 4096) process.exit(1); });
     s.on("error", () => process.exit(1));
     s.on("close", () => {
+      // Codex PR434-r2 (2): the bytes are decoded strictly, so invalid UTF-8 refuses the answer instead of becoming U+FFFD
+      // (and a byte-order mark is kept, so JSON.parse refuses it too).
+      let buf;
+      try { buf = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(parts)); } catch { process.exit(1); }
       // Codex PR434-r1 (3): exactly one line, the whole answer: nothing may follow its newline.
       const nl = buf.indexOf("\n");
       if (nl === -1 || nl !== buf.length - 1) process.exit(1);
@@ -389,6 +404,9 @@ done
 [ "$(live)" = "$FIRST" ] || fail start-exited
 answers || fail start-unanswered
 [ "$(live)" = "$FIRST" ] || fail start-exited
+# Codex PR434-r2 (1): the proof passed, so the marker is written (temp file, then rename, proved a regular file). From here
+# a boot, or a restart once the drop-in is gone, starts this proved install; a failure from here halts, which removes it.
+{ rm -f "$MARK.tmp" && printf '%s\n' "$BUILD" > "$MARK.tmp" && mv -fT "$MARK.tmp" "$MARK" && [ -f "$MARK" ] && [ ! -L "$MARK" ]; } 2>/dev/null || fail proof-marker
 # The proof is over: the drop-in goes, and after the reload systemd must answer `Restart=always` for the same launcher
 # (a reload changes neither the main PID nor the invocation ID).
 { rm -f "$DROPIN" && [ ! -e "$DROPIN" ]; } 2>/dev/null || fail restart-policy

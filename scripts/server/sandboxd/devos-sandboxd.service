@@ -6,6 +6,11 @@ After=docker.service
 Requires=docker.service
 # c2-b-i (Codex PR391-r2): a restart retries cleanup until it completes, so there is no start limit.
 StartLimitIntervalSec=0
+# Codex PR434-r2 (1), design note "Boot starts only a proved install" (M3.1): systemd starts this unit, however it is pulled
+# in (a wants or requires link, another unit's dependency, a boot), only while the installer's proof marker exists. The
+# installer removes it before it replaces anything and writes it only after its start proof passed; that one proof start
+# runs through a /run drop-in that resets this condition, and a reboot drops the drop-in.
+ConditionPathExists=/root/.devos/sandbox/start-proved
 
 [Service]
 Type=simple
