@@ -246,10 +246,16 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
       // PR415-r2: the drain timer is armed for what is left of the fixed window, never a fresh DRAIN_MS, so a late
       // callback cannot stretch the drain.
       // PR415-r3: each callback re-checks both clocks, so the call ends at the earlier of the two windows.
+      // Codex PR418-r1: the drain callback re-checks them too, and ends the call only when the window has passed on the
+      // clocks as they read then; a wall clock corrected back after the answer timer re-arms the drain for what is left.
+      const drain = (): void => {
+        const left = timeoutMs + DRAIN_MS - elapsedNow();
+        if (left <= 0) return finish({ status: "error", reason: "timeout" });
+        timer = setTimeout(drain, Math.ceil(left));
+      };
       timer = setTimeout(() => {
         expired = true;
-        const left = timeoutMs + DRAIN_MS - elapsedNow();
-        timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), Math.max(0, Math.ceil(left)));
+        drain();
       }, timeoutMs);
       sock.write(line);
     });

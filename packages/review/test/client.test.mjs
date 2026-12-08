@@ -786,3 +786,34 @@ test("Codex PR415-r3 (a): the answer timer re-checks the wall clock, so the call
     assert.ok(took < 300 + DRAIN_MS / 2, `took ${took}`);
   } finally { Socket.prototype.write = realWrite; Date.now = realNow; await stall.close(); }
 });
+
+test("Codex PR418-r1: a wall clock corrected back after the answer timer re-arms the drain; a refusal inside the window is read", async () => {
+  // timeoutMs 300. At the write the wall clock jumps 1.5 s ahead, so when the answer timer fires (300 ms) the wall clock
+  // shows 1.8 s and only 500 ms of the window seem left (the drain would end at about 800 ms). 350 ms after the write the wall clock is corrected back; the
+  // refusal comes 1 s after the write (after the one-shot drain would have ended), inside the window on both clocks as they read then: it is read (`not_sent`).
+  const realNow = Date.now;
+  const realWrite = Socket.prototype.write;
+  const svc = await fake((_l, sock) => {
+    setTimeout(() => { Date.now = realNow; }, 350);
+    setTimeout(() => { if (!sock.destroyed) sock.end(`${JSON.stringify({ ok: false, error: DEADLINE_PASSED })}\n`); }, 1000);
+  });
+  try {
+    Socket.prototype.write = function (chunk, ...rest) {
+      if (typeof chunk === "string" && chunk.includes("\"projectSlug\"")) { const base = realNow(); Date.now = () => base + 1_500 + (realNow() - base); }
+      return realWrite.call(this, chunk, ...rest);
+    };
+    assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 300, deadlineAt: realNow() + 600_000 }), { status: "error", reason: "not_sent" });
+  } finally { Socket.prototype.write = realWrite; Date.now = realNow; await svc.close(); }
+  // The same with a paid answer: a verdict at 1 s is late, so `timeout` with its usage (never the plain timeout).
+  const svcV = await fake((_l, sock) => {
+    setTimeout(() => { Date.now = realNow; }, 350);
+    setTimeout(() => { if (!sock.destroyed) sock.end(`${JSON.stringify({ ok: true, usage: USAGE, verdict: PASS })}\n`); }, 1000);
+  });
+  try {
+    Socket.prototype.write = function (chunk, ...rest) {
+      if (typeof chunk === "string" && chunk.includes("\"projectSlug\"")) { const base = realNow(); Date.now = () => base + 1_500 + (realNow() - base); }
+      return realWrite.call(this, chunk, ...rest);
+    };
+    assert.deepEqual(await requestReview(svcV.path, REQ, { timeoutMs: 300, deadlineAt: realNow() + 600_000 }), { status: "error", reason: "timeout", usage: USAGE });
+  } finally { Socket.prototype.write = realWrite; Date.now = realNow; await svcV.close(); }
+});
