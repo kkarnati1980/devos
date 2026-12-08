@@ -89,8 +89,9 @@ trap cleanup EXIT
 # Pre-review 3 (medium), design note "The live catalogue's names never move": each install tags its images under a tag of
 # its own (`:i-<build>`), so the names the running launcher's catalogue pins (`name@sha256:<old>`) stay resolvable through
 # a failed install; this install removes its own tags on exit. The same id names this install's build directory.
-# The EXIT trap acts on STAGE and BUILD only once each is set: STAGE once this run's `mkdir` made the directory, BUILD right
-# after (no tag of this id can exist before), so a refused `builds` makes no Docker call at all.
+# The EXIT trap acts on STAGE and BUILD only once each is set: STAGE once this run's `mkdir` made the directory, BUILD once
+# DOCKER_CONFIG names its empty client configuration (no tag of this id can exist before), so a refused `builds`, a held
+# signal or a failed client configuration makes no Docker call at all.
 B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
 [[ "$B" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || fail setup
 # c2-b-ii-a-1b-i-v (a): `builds` must be root's own real directory (never a link that would put a build elsewhere), and the
@@ -112,13 +113,15 @@ trap 'HELD=1' INT TERM HUP
 [ ! -e "$ROOT/builds/$B" ] && [ ! -L "$ROOT/builds/$B" ] || fail setup
 mkdir -m 0700 "$ROOT/builds/$B" 2>/dev/null || { [ -z "$HELD" ] || { rmdir "$ROOT/builds/$B" 2>/dev/null || true; fail interrupted; }; fail setup; }
 STAGE="$ROOT/builds/$B"
-BUILD="$B"
 # Pre-review 2 (low): a signal is a failure too.
 trap 'fail interrupted' INT TERM HUP
 [ -z "$HELD" ] || fail interrupted
 # PR424-r1 (3): an empty client configuration, inside the staging directory (removed on exit).
 mkdir -m 0700 "$STAGE/docker-config" 2>/dev/null || fail setup
 export DOCKER_CONFIG="$STAGE/docker-config"
+# Codex PR437-r2 (1): BUILD, which arms the EXIT trap's `rmi`, is set only once the empty client configuration is in place
+# (no tag of this id exists before the builds below), so no Docker call of this run ever uses a default configuration.
+BUILD="$B"
 
 # Decision D: the group, then the CLI's answer for a missing object.
 if [ -z "$P" ]; then getent group devos-sandbox >/dev/null || groupadd --system devos-sandbox >/dev/null 2>&1 || fail group; fi

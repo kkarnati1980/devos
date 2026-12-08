@@ -90,7 +90,7 @@ exit 0
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\nexit 1\n`);
   // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
   // (3): the window before STAGE names it). Every other call is the real mkdir.
-  writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\n${REAL_MKDIR} "$@" || exit $?\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\nexit 0\n`);
+  writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\nexit 0\n`);
   for (const f of ["docker", "getfacl", "systemctl", "mkdir"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
@@ -426,6 +426,12 @@ test("AT16v (Codex PR437-r1 (3)): a signal right after the build directory is ma
   const s = setup({ KILL_AT_MKDIR: "1" });
   assert.equal(s.r.status, 1, s.r.stderr);
   assert.equal(s.r.stderr, "sandboxd-install-failed interrupted\n");
-  assert.ok(!s.calls.some((c) => c.startsWith("docker build")));
+  // Codex PR437-r2 (1): no Docker call at all (the EXIT trap's `rmi` is armed only once DOCKER_CONFIG is set).
+  assert.deepEqual(s.calls.filter((c) => c.startsWith("docker ")), []);
   nothingInstalled(s, "mkdir-window");
+  // A failed client configuration (the fake mkdir fails its docker-config call) makes no Docker call either.
+  const cfg = setup({ FAIL_MKDIR_CONFIG: "1" });
+  assert.equal(cfg.r.stderr, "sandboxd-install-failed setup\n");
+  assert.deepEqual(cfg.calls.filter((c) => c.startsWith("docker ")), []);
+  nothingInstalled(cfg, "docker-config");
 });
