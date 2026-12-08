@@ -274,8 +274,8 @@ sc daemon-reload || fail daemon-reload
 # that launcher stopped.
 INSTALLED=1
 sc enable --now devos-sandboxd || fail start
-# The start is judged by its socket: the launcher publishes it only after every start-up cleanup and the catalogue passed.
-# Codex PR430-r1 (2), design note "A start is proved by the launcher's answer, between two snapshots": state read in
+# The start is judged by the launcher's answer, between snapshots that name one invocation (it publishes its socket only
+# after every start-up cleanup and the catalogue passed). Codex PR430-r1 (2), design note "A start is proved by the launcher's answer, between two snapshots": state read in
 # separate calls can mix moments, and a socket file proves no listener. So `live` reads the unit's state in one `show`
 # call and passes only `active`/`running` with a main PID and an invocation ID; the first snapshot, taken right after the
 # start, names the launcher this install started; every later snapshot must name the same one (the same main PID, which

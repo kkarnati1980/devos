@@ -154,8 +154,9 @@ if [ "$1" = enable ] && [ -z "$START_EXITS" ]; then
     mkdir -p "${path.dirname(sock)}" && python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${sock}"
   elif [ -z "$NO_SOCKET" ]; then
     mkdir -p "${path.dirname(sock)}"
-    setsid "${process.execPath}" "${path.join(dir, "launcher.mjs")}" "${sock}" "${dir}" </dev/null >/dev/null 2>&1 8>&- 9>&- &
-    i=0; while [ ! -S "${sock}" ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done
+    setsid sh -c 'sleep "\${SOCKET_DELAY:-0}"; exec "$0" "$@"' "${process.execPath}" "${path.join(dir, "launcher.mjs")}" "${sock}" "${dir}" </dev/null >/dev/null 2>&1 8>&- 9>&- &
+    # SOCKET_DELAY: the listener comes up after \`enable\` returns, so the installer's wait loop runs.
+    [ -n "$SOCKET_DELAY" ] || { i=0; while [ ! -S "${sock}" ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done; }
   fi
 fi
 exit 0
@@ -673,6 +674,18 @@ test("c2-b-ii-a-1b-i (Codex PR430-r1 (2)): a start is proved by the launcher's a
   // A restart counter carried over from before this start (Codex PR430-r2 (2)) never fails a healthy launcher.
   const carried = setup({ NRESTARTS: "3" }, seedPrevious);
   assert.equal(carried.r.status, 0, carried.r.stderr);
+  assert.match(readFileSync(path.join(carried.root, "installed-build"), "utf8").trim(), /^i-\d{14}-[0-9a-f]{8}$/);
+  assert.notEqual(readFileSync(path.join(carried.root, "installed-build"), "utf8").trim(), OLD);
+  // The first snapshot follows the start at once, and a restart while the installer still waits for the socket fails it
+  // there, before any socket exists (pre-review of the PR430-r2 fix, low 1).
+  assert.equal(sc[sc.indexOf("systemctl enable --now devos-sandboxd") + 1], snap);
+  const waitRestart = setup({ SOCKET_DELAY: "3", RESTART_AFTER_FIRST: "1", SANDBOXD_SOCKET_WAIT: "20" }, seedPrevious);
+  assert.equal(waitRestart.r.stderr, "sandboxd-install-failed start-exited\nsandboxd-install-halted\n");
+  assert.ok(!existsSync(path.join(waitRestart.root, "../../../../answered")));
+  // Caught by the loop's first poll: the first snapshot, then one more, and nothing waited for the socket.
+  assert.equal(sysCalls(waitRestart.calls).filter((c) => c === snap).length, 2);
+  const slow = setup({ SOCKET_DELAY: "2", SANDBOXD_SOCKET_WAIT: "20" }, seedPrevious);
+  assert.equal(slow.r.status, 0, slow.r.stderr);
   assert.equal(readFileSync(path.join(ok.root, "installed-build"), "utf8").trim().startsWith("i-"), true);
   // A socket with no listener, an answer that is not the launcher's, a launcher that exited (restart delay), was replaced
   // or restarted after it answered, or a snapshot that failed: never recorded, always halted.
