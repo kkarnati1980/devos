@@ -87,8 +87,12 @@ async function allCheckRuns(gh, repo, sha, query = "filter=latest") {
   const runs = [];
   for (let page = 1; page <= 20; page++) {
     const j = await gh.get(`/repos/${repo}/commits/${sha}/check-runs?${query}&per_page=100&page=${page}`);
-    runs.push(...(j.check_runs ?? []));
-    if (runs.length >= (j.total_count ?? 0) || (j.check_runs ?? []).length === 0) return runs;
+    // Fail closed on a malformed or short listing (Codex PR417-r2): a reply without a `check_runs` list or an integer
+    // `total_count`, or an empty page before `total_count` rows were read, is never judged as the whole list.
+    if (!Array.isArray(j?.check_runs) || !Number.isInteger(j?.total_count)) throw new CannotRun(`check runs for ${sha} (${query}): unexpected reply`);
+    runs.push(...j.check_runs);
+    if (runs.length >= j.total_count) return runs;
+    if (j.check_runs.length === 0) throw new CannotRun(`check runs for ${sha} (${query}): listing ended at ${runs.length} of ${j.total_count}; refusing to judge a partial list`);
   }
   throw new CannotRun("more than 2,000 check runs; refusing to judge a partial list");
 }
@@ -348,10 +352,11 @@ export function prStepZero(p, { repo, pr, config = DEFAULT_CONFIG }) {
 }
 
 // Reads every stored result for the PR's current head and returns { ok, sha, reasons[] }. Never merges.
-export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardReport = localGuardReport, kkAnswers = [], prData }) {
+export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardReport = localGuardReport, kkAnswers = [] }) {
   const reasons = [];
-  // A caller may pass a PR it has just read; the CLI does not, so step 0 is judged on a read taken after its Linear lookup.
-  const p = prData ?? await gh.get(`/repos/${repo}/pulls/${pr}`);
+  // Always a live read, never a caller's snapshot (Codex PR417-r2): step 0 is judged on a PR read taken here, after the
+  // CLI's Linear lookup, immediately before the CI reads.
+  const p = await gh.get(`/repos/${repo}/pulls/${pr}`);
   const step0 = prStepZero(p, { repo, pr, config });
   const { sha } = step0;
   reasons.push(...step0.reasons);
@@ -402,7 +407,8 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
     }
     if (found.length === 0) reasons.push(pin === undefined ? `required check "${name}" has not reported on the head SHA` : `required check "${name}" has not reported on the head SHA from app ${pin}, as the main ruleset requires`);
     if (pin !== undefined && found.length > 0) pinnedOk.push(found.every((r) => r.conclusion === "success"));
-    for (const r of found) if (r.conclusion !== "success") red.push({ check: name, suite: r.check_suite?.id, completedAt: r.completed_at, required: true, failed: r.conclusion === "failure", msg: `required check "${name}" is ${r.conclusion ?? r.status}, not success` });
+    const said = new Set(); // a run both listings return is reported once
+    for (const r of found) if (r.conclusion !== "success" && !said.has(`${r.id}:${r.conclusion ?? r.status}`) && said.add(`${r.id}:${r.conclusion ?? r.status}`)) red.push({ check: name, suite: r.check_suite?.id, completedAt: r.completed_at, required: true, failed: r.conclusion === "failure", msg: `required check "${name}" is ${r.conclusion ?? r.status}, not success` });
   }
 
   // Judged after the pinned block (Codex PR416-r2): a pinned run that block accepts counts as a success even when the
@@ -460,8 +466,8 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
 }
 
 // The Release path: evaluate, then merge pinned to the evaluated SHA. GitHub refuses (409) if the head moved.
-export async function release(gh, { repo, pr, dryRun = false, config = DEFAULT_CONFIG, log = () => {}, guardReport, kkAnswers = [], prData }) {
-  const v = await evaluate(gh, { repo, pr, config, kkAnswers, prData, ...(guardReport ? { guardReport } : {}) });
+export async function release(gh, { repo, pr, dryRun = false, config = DEFAULT_CONFIG, log = () => {}, guardReport, kkAnswers = [] }) {
+  const v = await evaluate(gh, { repo, pr, config, kkAnswers, ...(guardReport ? { guardReport } : {}) });
   if (!v.ok) {
     log(`REFUSED PR #${pr} at ${v.sha.slice(0, 7)}:`);
     for (const r of v.reasons) log(`  - ${r}`);

@@ -51,6 +51,8 @@ function fakeGitHub(over = {}) {
       // name; `filter=all` returns every run. Without `latestHides` every request sees every run.
       // Codex PR417-r1: `checkRunsAll`, when set, is what the `filter=all` listing returns (the two reads disagree).
       let list = state.checkRunsAll && q.get("filter") === "all" ? state.checkRunsAll : state.checkRuns;
+      // Codex PR417-r2: `checkRunsAllReply`, when set, is the raw reply of the `filter=all` listing (malformed or short).
+      if (state.checkRunsAllReply && q.get("filter") === "all") return reply(200, state.checkRunsAllReply);
       if (state.latestHides && q.get("filter") === "latest") list = list.filter((c) => !list.some((o) => o.name === c.name && o.id > c.id));
       // Codex PR416-r2: as GitHub documents it, `filter=latest` by completed_at: a run that finished later hides the other.
       if (state.latestByCompleted && q.get("filter") === "latest") list = list.filter((c) => !list.some((o) => o.name === c.name && (o.completed_at ?? "") > (c.completed_at ?? "")));
@@ -393,17 +395,34 @@ test("AT12 GI-3b: GitHub's own verdict under the main ruleset decides eligibilit
   }
   // Codex PR417-r1: the CLI judges step 0 again on a PR read taken after its Linear lookup, so a PR retargeted during the
   // lookup (same head SHA) is refused and no merge is sent.
+  // Codex PR417-r2: with a Linear key and a linked issue, the order is pinned: PR read, Linear, PR read; the PR is
+  // retargeted while the Linear lookup is answered.
   {
-    const g = fakeGitHub();
-    let prReads = 0;
+    const g = fakeGitHub({ pr: { ...base, body: "Fixes DEVOS-7", head: { ...base.head, ref: "kishore/devos-7-x" } } });
+    const order = [];
     const retarget = async (url, init) => {
-      if (/\/pulls\/7$/.test(String(url)) && init.method === "GET" && prReads++ === 1) g.state.pr = { ...g.state.pr, base: { ref: "release" } };
+      const u = String(url);
+      if (u.startsWith("https://api.linear.app/")) {
+        order.push("linear");
+        g.state.pr = { ...g.state.pr, base: { ref: "release" } };
+        return { status: 200, text: async () => JSON.stringify({ data: { issue: null } }), json: async () => ({ data: { issue: null } }) };
+      }
+      if (/\/pulls\/7$/.test(u) && init.method === "GET") order.push("pr");
       return g.fetchImpl(url, init);
     };
     const out = [];
-    assert.equal(await main(["7"], { env: { GH_TOKEN: TOKEN }, fetchImpl: retarget, log: (l) => out.push(l), sleep: async () => {} }), 1);
+    assert.equal(await main(["7"], { env: { GH_TOKEN: TOKEN, [KK_KEY_ENV]: "lin_test_key" }, fetchImpl: retarget, log: (l) => out.push(l), sleep: async () => {} }), 1);
     assert.ok(out.some((l) => l.includes("base is release, not main")), out.join("\n"));
-    assert.equal(prReads, 2, "the PR is read again after the Linear lookup");
+    const firstLinear = order.indexOf("linear");
+    assert.ok(order[0] === "pr" && firstLinear > 0 && order.lastIndexOf("pr") > firstLinear, `PR read, Linear, then PR read again: ${order.join(", ")}`);
+    assert.equal(merges(g).length, 0);
+  }
+  // Codex PR417-r2: release() takes no PR snapshot; a stale one passed in is ignored and the live read decides.
+  {
+    const g = fakeGitHub({ pr: { ...base, base: { ref: "release" } } });
+    const r = await run(g, { prData: base });
+    assert.equal(r.code, 1);
+    assert.ok(r.reasons.includes("base is release, not main"), r.reasons.join("; "));
     assert.equal(merges(g).length, 0);
   }
   // Codex PR414-r3: a green ci-gate that the ruleset does not count (a workflow_dispatch job, or one in a superseded suite)
@@ -441,6 +460,15 @@ test("AT11 GI-3b: a newer failed pinned run seen in either listing is never hidd
     const rh = await run(h, { dryRun });
     assert.equal(rh.code, 1);
     assert.equal(merges(h).length, 0);
+  }
+  // Codex PR417-r2: a malformed or short pinned listing is never judged as complete, so an older green ci-gate in the
+  // general listing cannot stand in for it: cannot run (exit 2), no merge.
+  for (const bad of [{ total_count: 1 }, { check_runs: [] }, { total_count: 3, check_runs: [] }, { total_count: "1", check_runs: [older] }]) {
+    const f = fakeGitHub({ checkRuns: [...green, older], checkRunsAllReply: bad });
+    const out = [];
+    assert.equal(await main(["7"], { env: { GH_TOKEN: TOKEN }, fetchImpl: f.fetchImpl, log: (l) => out.push(l), sleep: async () => {} }), 2, JSON.stringify(bad));
+    assert.ok(out.some((l) => l.startsWith("CANNOT RUN: check runs for")), out.join("\n"));
+    assert.equal(merges(f).length, 0);
   }
   // Both reads agreeing on a green newest run still merges.
   const ok = fakeGitHub({ checkRuns: [...green, older], checkRunsAll: [...green, older] });
