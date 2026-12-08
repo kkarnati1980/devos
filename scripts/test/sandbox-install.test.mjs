@@ -24,6 +24,7 @@ function setup(env = {}, pre = () => {}) {
   writeFileSync(path.join(bin, "docker"), `#!/bin/sh
 echo "docker $*" >> "${log}"
 [ "$1" = "$FAIL" ] && exit 1
+if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) exit 1 ;; esac; fi
 [ "$1" = network ] && [ -n "$FAIL_NET" ] && exit 1
 case "$1" in
   cp)
@@ -42,8 +43,8 @@ case "$1" in
     fi
     [ "$DIGESTS" = none ] && { echo "sha256:${"c".repeat(64)}"; exit 0; }
     case "$5" in
-      ghcr.io/devos/sandbox-agent) echo "${AGENT}" ;;
-      ghcr.io/devos/sandbox-egress) echo "${EGRESS}" ;;
+      ghcr.io/devos/sandbox-agent:i-*) echo "${AGENT}" ;;
+      ghcr.io/devos/sandbox-egress:i-*) echo "${EGRESS}" ;;
     esac ;;
 esac
 exit 0
@@ -80,7 +81,7 @@ test("c2-b-ii-a: a good install builds from the pinned bases, pins the local dig
   // The bases are passed by digest, never by tag.
   assert.ok(calls.some((c) => /^docker build .*sandboxd\.Dockerfile --build-arg NODE_IMAGE=node:22-bookworm-slim@sha256:[0-9a-f]{64} /.test(c)));
   assert.ok(calls.some((c) => /^docker build .*proxy\.Dockerfile --build-arg NODE_IMAGE=node:22-alpine@sha256:[0-9a-f]{64} /.test(c)));
-  assert.ok(calls.some((c) => /^docker build .*sandboxd\/role\.Dockerfile --build-arg NODE_IMAGE=node:22-bookworm-slim@sha256:[0-9a-f]{64} -t ghcr\.io\/devos\/sandbox-agent /.test(c)));
+  assert.ok(calls.some((c) => /^docker build .*sandboxd\/role\.Dockerfile --build-arg NODE_IMAGE=node:22-bookworm-slim@sha256:[0-9a-f]{64} -t ghcr\.io\/devos\/sandbox-agent:i-[0-9]{14}-[0-9a-f]{8} /.test(c)));
   // Each pinned image's config is checked by its digest name, before the catalogue is written.
   assert.ok(calls.includes(`docker image inspect --format {{json .Config}} ${AGENT}`));
   assert.ok(calls.includes(`docker image inspect --format {{json .Config}} ${EGRESS}`));
@@ -99,7 +100,7 @@ test("c2-b-ii-a: a good install builds from the pinned bases, pins the local dig
   assert.equal(statSync(root).mode & 0o777, 0o700);
   assert.ok(existsSync(path.join(root, "app/dist/sandboxd-main.js")));
   assert.equal(readFileSync(unit, "utf8"), readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8"));
-  assert.deepEqual(readdir(root), ["app", "catalogue.json", "node"]);
+  assert.deepEqual(readdir(root), ["app", "catalogue.json", "installed-build", "node"]);
   // Pre-review 1 (low): the install lock is in root's own directory, not /run/lock.
   assert.ok(existsSync(path.join(root, "../sandboxd-install.lock")));
   assert.ok(!existsSync(path.join(root, "../../../run/lock")));
@@ -116,7 +117,7 @@ test("c2-b-ii-a: a Docker that reports no local digest fails with a fixed line a
 });
 
 test("c2-b-ii-a: each failing step stops the install with its own fixed reason, before the service is touched", { timeout: 120_000 }, () => {
-  for (const [env, reason] of [[{ FAIL: "rm" }, "rm-missing"], [{ FAIL_NET: "1" }, "network-rm-missing"], [{ FAIL: "build" }, "build-launcher"], [{ FAIL: "create" }, "extract"], [{ FAIL: "cp" }, "extract"]]) {
+  for (const [env, reason] of [[{ FAIL: "rm" }, "rm-missing"], [{ FAIL_NET: "1" }, "network-rm-missing"], [{ FAIL: "build" }, "build-launcher"], [{ FAIL: "create" }, "extract"], [{ FAIL: "cp" }, "extract"], [{ FAIL_BUILD: "proxy.Dockerfile" }, "build-proxy"], [{ FAIL_BUILD: "role.Dockerfile" }, "build-role"]]) {
     const { r, calls, root } = setup(env);
     assert.equal(r.status, 1, reason);
     assert.equal(r.stderr, `sandboxd-install-failed ${reason}\n`);
@@ -186,6 +187,7 @@ test("c2-b-ii-a (pre-review 1, medium): a failed upgrade restores the previous u
     writeFileSync(path.join(root, "node"), "old-node");
     writeFileSync(path.join(root, "app/dist/sandboxd-main.js"), "old-app");
     writeFileSync(path.join(root, "catalogue.json"), "old-catalogue");
+    writeFileSync(path.join(root, "installed-build"), "i-20261201000000-0000abcd\n");
     mkdirSync(path.join(prefix, "etc/systemd/system"), { recursive: true });
     writeFileSync(path.join(prefix, "etc/systemd/system/devos-sandboxd.service"), "old-unit");
   };
@@ -197,14 +199,14 @@ test("c2-b-ii-a (pre-review 1, medium): a failed upgrade restores the previous u
     assert.equal(readFileSync(path.join(root, "catalogue.json"), "utf8"), "old-catalogue");
     assert.equal(readFileSync(unit, "utf8"), "old-unit");
     assert.equal(calls.filter((c) => c.startsWith("systemctl")).at(-1), "systemctl start devos-sandboxd");
-    assert.deepEqual(readdir(root), ["app", "catalogue.json", "node"]);
+    assert.deepEqual(readdir(root), ["app", "catalogue.json", "installed-build", "node"]);
     assert.ok(!existsSync(`${unit}.old`));
   }
   // A good upgrade replaces all three and keeps no `.old` copy.
   const ok = setup({}, seed);
   assert.equal(ok.r.status, 0, ok.r.stderr);
   assert.notEqual(readFileSync(path.join(ok.root, "catalogue.json"), "utf8"), "old-catalogue");
-  assert.deepEqual(readdir(ok.root), ["app", "catalogue.json", "node"]);
+  assert.deepEqual(readdir(ok.root), ["app", "catalogue.json", "installed-build", "node"]);
   assert.ok(!existsSync(`${ok.unit}.old`));
 });
 
@@ -214,6 +216,7 @@ test("c2-b-ii-a (pre-review 2, low): a launcher still running after the stop fai
     mkdirSync(path.join(root, "app"), { recursive: true });
     writeFileSync(path.join(root, "node"), "old-node");
     writeFileSync(path.join(root, "catalogue.json"), "old-catalogue");
+    writeFileSync(path.join(root, "installed-build"), "i-20261201000000-0000abcd\n");
   };
   const { r, calls, root } = setup({ IS_ACTIVE: "active" }, seed);
   assert.equal(r.status, 1);
@@ -252,5 +255,37 @@ test("c2-b-ii-a (pre-review 2, high): every COPY source of the three images is i
         assert.ok(!ignored(src, patterns), `${dockerfile}: ${src} is excluded by ${own}`);
       }
     }
+  }
+});
+
+test("c2-b-ii-a (pre-review 3, medium): an install never moves the names the live catalogue pins; old tags go only after a good install", { timeout: 120_000 }, () => {
+  const OLD = "i-20261201000000-0000abcd";
+  const seed = (prefix) => {
+    const root = path.join(prefix, "root/.devos/sandbox");
+    mkdirSync(path.join(root, "app"), { recursive: true });
+    writeFileSync(path.join(root, "node"), "old-node");
+    writeFileSync(path.join(root, "catalogue.json"), "old-catalogue");
+    writeFileSync(path.join(root, "installed-build"), `${OLD}\n`);
+  };
+  // Every build is tagged under its own install tag, never the bare names.
+  const ok = setup({}, seed);
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+  const builds = ok.calls.filter((c) => c.startsWith("docker build"));
+  assert.ok(builds.every((c) => !/ -t ghcr\.io\/devos\/sandbox-(agent|egress) /.test(c)));
+  const build = readFileSync(path.join(ok.root, "installed-build"), "utf8").trim();
+  assert.match(build, /^i-[0-9]{14}-[0-9a-f]{8}$/);
+  assert.ok(builds.filter((c) => c.includes(`:${build} `)).length === 2);
+  // The previous install's tags are removed after the good install, and this install's kept.
+  assert.ok(ok.calls.includes(`docker rmi ghcr.io/devos/sandbox-agent:${OLD} ghcr.io/devos/sandbox-egress:${OLD}`));
+  assert.ok(!ok.calls.some((c) => c.startsWith("docker rmi") && c.includes(build)));
+  // A failed install (before or after the stop) removes only its own tags; the old ones and the record stay.
+  for (const env of [{ BAD_CONFIG: "agent" }, { NO_SOCKET: "1" }]) {
+    const bad = setup(env, seed);
+    assert.equal(bad.r.status, 1);
+    const rmi = bad.calls.filter((c) => c.startsWith("docker rmi"));
+    assert.equal(rmi.length, 1, JSON.stringify(env));
+    assert.ok(!rmi[0].includes(OLD));
+    assert.match(rmi[0], /^docker rmi ghcr\.io\/devos\/sandbox-agent:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-egress:i-/);
+    assert.equal(readFileSync(path.join(bad.root, "installed-build"), "utf8").trim(), OLD);
   }
 });

@@ -49,6 +49,8 @@ sc() { timeout --kill-after=10 120 "$SYSTEMCTL" "$@" >/dev/null 2>&1; }
 # no previous install is left stopped and disabled, so a broken launcher never restart-loops. Best effort: it never fails.
 rollback() {
   ROLLBACK=0
+  # Pre-review 3 (low): a second signal never stops the rollback half-way.
+  trap '' INT TERM HUP
   # Pre-review 2 (low): best effort means no step may end it, so `set -e` is off for the rest of the script (it exits next).
   set +e
   sc stop devos-sandboxd || true
@@ -70,7 +72,16 @@ flock -n 9 || fail locked
 # Staging lives beside the target so the final swap is a rename on one filesystem; made after the lock (a second install
 # never removes the first one's staging).
 STAGE="$(mktemp -d "$ROOT/.stage-XXXXXX")"
-cleanup() { rm -rf "$STAGE"; d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; }
+# Pre-review 3 (medium), design note "The live catalogue's names never move": each install tags its images under a tag of
+# its own (`:i-<build>`), so the names the running launcher's catalogue pins (`name@sha256:<old>`) stay resolvable through
+# a failed install and a rollback. The previous install's tags are removed only after a good install; a failed install
+# removes its own tags here.
+BUILD="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+INSTALLED=0
+cleanup() {
+  rm -rf "$STAGE"; d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true
+  if [ "$INSTALLED" = 0 ]; then d 60 rmi "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
+}
 trap cleanup EXIT
 # Pre-review 2 (low): a signal is a failure too, so after the stop it rolls back like any other.
 trap 'fail interrupted' INT TERM HUP
@@ -100,11 +111,12 @@ chmod 0700 "$STAGE/node"
 timeout 30 "$STAGE/node" --version >/dev/null 2>&1 || fail node-version
 
 # Decision C: the images, under their catalogue names (local tags, never pushed or pulled).
-d 1800 build -q -f "$REPO/packages/sandbox/proxy.Dockerfile" --build-arg "NODE_IMAGE=$NODE_ALPINE" -t ghcr.io/devos/sandbox-egress "$REPO" >/dev/null 2>&1 || fail build-proxy
-d 1800 build -q -f "$REPO/scripts/server/sandboxd/role.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t ghcr.io/devos/sandbox-agent "$REPO/scripts/phase0/agent-spike" >/dev/null 2>&1 || fail build-role
+d 1800 build -q -f "$REPO/packages/sandbox/proxy.Dockerfile" --build-arg "NODE_IMAGE=$NODE_ALPINE" -t "ghcr.io/devos/sandbox-egress:$BUILD" "$REPO" >/dev/null 2>&1 || fail build-proxy
+d 1800 build -q -f "$REPO/scripts/server/sandboxd/role.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t "ghcr.io/devos/sandbox-agent:$BUILD" "$REPO/scripts/phase0/agent-spike" >/dev/null 2>&1 || fail build-role
+# The digest of this install's own tag, in the catalogue's form `name@sha256:<digest>`.
 digest() {
   local out
-  out="$(d 60 image inspect --format '{{index .RepoDigests 0}}' "$1" 2>/dev/null)" || fail no-local-digest
+  out="$(d 60 image inspect --format '{{index .RepoDigests 0}}' "$1:$BUILD" 2>/dev/null)" || fail no-local-digest
   case "$out" in "$1"@sha256:*) printf '%s' "$out" ;; *) fail no-local-digest ;; esac
 }
 AGENT="$(digest ghcr.io/devos/sandbox-agent)"
@@ -136,7 +148,9 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 
 # The unit, then the swap (the service is stopped first: the real entry point never runs beside a live launcher). From the
 # stop on, a failure rolls back (see `rollback`).
-[ ! -e "$ROOT/node" ] || HAD_PREVIOUS=1
+# Pre-review 3 (low): a previous install is one that succeeded (its build record), not merely files a failed one left.
+PREV_BUILD=""
+if [ -f "$ROOT/installed-build" ]; then PREV_BUILD="$(head -c 64 "$ROOT/installed-build" | tr -cd 'a-z0-9-')"; HAD_PREVIOUS=1; fi
 ROLLBACK=1
 sc stop devos-sandboxd || true
 # Pre-review 2 (low): a stop that failed (a hung stop job cut by its timeout) leaves the old launcher serving, and its socket
@@ -165,5 +179,10 @@ until [ -S "$SOCKET" ]; do
   sleep 1; waited=$((waited + 1))
 done
 ROLLBACK=0
+INSTALLED=1
+printf '%s\n' "$BUILD" > "$ROOT/installed-build.tmp" && mv -f "$ROOT/installed-build.tmp" "$ROOT/installed-build" || true
 rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old"
+if [ -n "$PREV_BUILD" ] && [ "$PREV_BUILD" != "$BUILD" ]; then
+  d 60 rmi "ghcr.io/devos/sandbox-agent:$PREV_BUILD" "ghcr.io/devos/sandbox-egress:$PREV_BUILD" >/dev/null 2>&1 || true
+fi
 echo "sandboxd-install-ok agent=${AGENT#*@} egress=${EGRESS#*@}"
