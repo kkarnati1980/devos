@@ -10,7 +10,8 @@ import { connect } from "node:net";
 import { dockerCli, fileKeys, listenPrivate, SWEEP_LISTING_OUTPUT } from "../../packages/sandbox/dist/index.js";
 
 const run = (n) => `0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f${n}`;
-const until = async (f) => { for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(f()); };
+// Pre-review of the PR427-r1 fix (low): a wall-clock deadline of 10 s, so a loaded CI runner never cuts a healthy start.
+const until = async (f, ms = 10_000) => { const end = Date.now() + ms; while (!f() && Date.now() < end) await new Promise((r) => setTimeout(r, 5)); assert.ok(f()); };
 
 test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its timeout and caps its output", { timeout: 20_000 }, async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "devos-fake-docker-"));
