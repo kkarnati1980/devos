@@ -101,11 +101,16 @@ B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || 
 # checks (`mkdir -p -m` sets it only when it creates the directory; ShellCheck SC2174).
 { mkdir -p -m 0700 "$ROOT/builds" && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] && [ -O "$ROOT/builds" ] && chmod 0700 "$ROOT/builds"; } 2>/dev/null || fail setup
 # Codex PR437-r1 (3): from before the build directory's `mkdir` until STAGE and BUILD name it, a signal is only recorded
-# (bash runs a trap after the current command), so no signal can end the run with the directory made but not yet named.
-# Then the failing trap is armed, and a recorded signal fails at once: the EXIT trap removes the directory.
+# (bash runs a trap after the current command), so a signal sent to the installer cannot end the run with the directory
+# made but not yet named. Then the failing trap is armed, and a recorded signal fails at once: the EXIT trap removes the
+# directory. A signal to the whole process group (Ctrl-C, a stop of the calling service) can also kill `mkdir` after it
+# made the directory: that failure removes it with `rmdir` (an empty directory only). The name is proved absent first
+# (under the install lock, so only this run can make it), and a failed `rmdir` (the directory was never made) never
+# stops the fixed line (`|| true`: errexit applies inside the `||` branch).
 HELD=""
 trap 'HELD=1' INT TERM HUP
-mkdir -m 0700 "$ROOT/builds/$B" 2>/dev/null || { [ -z "$HELD" ] || fail interrupted; fail setup; }
+[ ! -e "$ROOT/builds/$B" ] && [ ! -L "$ROOT/builds/$B" ] || fail setup
+mkdir -m 0700 "$ROOT/builds/$B" 2>/dev/null || { [ -z "$HELD" ] || { rmdir "$ROOT/builds/$B" 2>/dev/null || true; fail interrupted; }; fail setup; }
 STAGE="$ROOT/builds/$B"
 BUILD="$B"
 # Pre-review 2 (low): a signal is a failure too.
