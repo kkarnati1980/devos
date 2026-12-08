@@ -94,7 +94,7 @@ exit 0
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\nexit 1\n`);
   // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
   // (3): the window before STAGE names it). Every other call is the real mkdir.
-  writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\n# SWAP_AT=root-nl (Codex PR440-r3): the same swap, to a target whose name ends in a newline.\ncase "$SWAP_AT:$*" in "root-nl:-p "*/root/.devos/sandbox) mv "$R" "$R\n" && ln -s "$R\n" "$R" ;; esac\nexit 0\n`);
+  writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\n# MKDIR_KILLED (Codex PR442-r2): the build directory's mkdir is killed after it made the directory (exit 143, no signal to the installer).\ncase "$*" in *"/builds/i-"*) [ -n "$MKDIR_KILLED" ] && case "$*" in *docker-config*) ;; *) exit 143 ;; esac ;; esac\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\n# SWAP_AT=root-nl (Codex PR440-r3): the same swap, to a target whose name ends in a newline.\ncase "$SWAP_AT:$*" in "root-nl:-p "*/root/.devos/sandbox) mv "$R" "$R\n" && ln -s "$R\n" "$R" ;; esac\nexit 0\n`);
   // A realpath that, with SWAP_AT=after-root-check, swaps a link in for the install root right after answering the root check
   // (Codex PR440-r2: the window before the builds mkdir). Every call is the real realpath.
   writeFileSync(path.join(bin, "realpath"), `#!/bin/sh\nR="${dir}/root/root/.devos/sandbox"\n# SWAP_AT=builds-nl (Codex PR440-r3): just before the builds real-path check (after its link checks), builds is moved to a\n# name ending in a newline and a link to it put in its place.\ncase "$SWAP_AT:$*" in "builds-nl:-e $R/builds") mv "$R/builds" "$R/builds\n" && ln -s "$R/builds\n" "$R/builds" ;; esac\n${REAL_REALPATH} "$@"; rc=$?\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "after-root-check:-e $R") mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\nexit $rc\n`);
@@ -455,6 +455,14 @@ test("AT16v (Codex PR437-r1 (3)): a signal right after the build directory is ma
   assert.equal(cfg.r.stderr, "sandboxd-install-failed setup\n");
   assert.deepEqual(cfg.calls.filter((c) => c.startsWith("docker ")), []);
   nothingInstalled(cfg, "docker-config");
+});
+
+test("AT16v (Codex PR442-r2): a build directory `mkdir` killed after making the directory fails `setup` and leaves no build directory", { timeout: 60_000 }, () => {
+  const s = setup({ MKDIR_KILLED: "1" });
+  assert.equal(s.r.status, 1, s.r.stderr);
+  assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+  assert.deepEqual(s.calls.filter((c) => c.startsWith("docker ")), []);
+  nothingInstalled(s, "mkdir-killed");
 });
 
 // Design note "One boundary for signals, one rule for paths" (M3.1, after Codex PR437-r3).

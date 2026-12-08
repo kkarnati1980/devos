@@ -139,13 +139,15 @@ chmod 0700 "$ROOT/builds" 2>/dev/null || fail setup
 # (bash runs a trap after the current command), so a signal sent to the installer cannot end the run with the directory
 # made but not yet named. Then the failing trap is armed, and a recorded signal fails at once: the EXIT trap removes the
 # directory. A signal to the whole process group (Ctrl-C, a stop of the calling service) can also kill `mkdir` after it
-# made the directory: that failure removes it with `rmdir` (an empty directory only). The name is proved absent first
-# (under the install lock, so only this run can make it), and a failed `rmdir` (the directory was never made) never
-# stops the fixed line (`|| true`: errexit applies inside the `||` branch).
+# made the directory. Codex PR442-r2: `mkdir` alone can be killed too (a signal to it, not to the installer, so nothing is
+# held), so EVERY failed `mkdir` removes the name with `rmdir` (an empty directory only), held signal or not, before its
+# fixed line (`interrupted` when a signal was held, else `setup`). The name is proved absent first (under the install
+# lock, so only this run can make it), and a failed `rmdir` (the directory was never made) never stops the fixed line
+# (`|| true`: errexit applies inside the `||` branch).
 HELD=""
 trap 'HELD=1' INT TERM HUP
 [ ! -e "$ROOT/builds/$B" ] && [ ! -L "$ROOT/builds/$B" ] || fail setup
-mkdir -m 0700 "$ROOT/builds/$B" 2>/dev/null || { [ -z "$HELD" ] || { rmdir "$ROOT/builds/$B" 2>/dev/null || true; fail interrupted; }; fail setup; }
+mkdir -m 0700 "$ROOT/builds/$B" 2>/dev/null || { rmdir "$ROOT/builds/$B" 2>/dev/null || true; [ -z "$HELD" ] || fail interrupted; fail setup; }
 STAGE="$ROOT/builds/$B"
 # Pre-review 2 (low): a signal is a failure too; the failing trap armed at the top is re-armed.
 trap 'fail interrupted' INT TERM HUP
