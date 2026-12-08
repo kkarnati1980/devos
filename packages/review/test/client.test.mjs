@@ -5,6 +5,7 @@ import { createServer } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 const { requestReview, runReviewJob, parseReviewRequest, requestExpired, DEADLINE_PASSED, ReviewError } = await import("../dist/index.js");
 
 const HEAD = "a".repeat(40);
@@ -625,5 +626,15 @@ test("Codex PR413-r2: requestExpired, the wire deadlineAt's checks, and the dead
   ]) {
     const svc = await fake(reply(answer));
     try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000 }), { status: "error", reason: want }, JSON.stringify(answer)); } finally { await svc.close(); }
+  }
+});
+
+test("v6-1 pre-review: a deadline_passed answer judged after the timer is still not_sent; a late verdict is timeout", async () => {
+  const realPerf = performance.now;
+  // The monotonic clock jumps past timeoutMs while the answer is in flight, so the end handler judges it late.
+  const late = (answer) => (_l, sock) => { const base = realPerf.call(performance); performance.now = () => base + 10_000_000; sock.end(`${JSON.stringify(answer)}\n`); };
+  for (const [answer, want] of [[{ ok: false, error: DEADLINE_PASSED }, { status: "error", reason: "not_sent" }], [{ ok: true, usage: USAGE, verdict: PASS }, { status: "error", reason: "timeout" }]]) {
+    const svc = await fake(late(answer));
+    try { assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 60_000 }), want); } finally { performance.now = realPerf; await svc.close(); }
   }
 });

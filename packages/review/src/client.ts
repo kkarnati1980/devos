@@ -270,7 +270,8 @@ export interface ReviewJobDeps {
   record: (row: { projectId: string; headSha: string; round: number; verdict: Verdict }) => Promise<unknown>;
 }
 /** The job's commit: the request without a project, which the job names once, by `projectId`. */
-export type ReviewJobCommit = Omit<ReviewRequest, "projectSlug">;
+/** No `deadlineAt`: a job's deadline travels only through `deps.call`'s opts (v6-1 pre-review, low). */
+export type ReviewJobCommit = Omit<ReviewRequest, "projectSlug" | "deadlineAt">;
 /**
  * `store_failed` carries the paid verdict and its key, so the dead-letter path (part c2) retries the store, never the
  * review: a lost verdict would leave the head unreviewed and `nextStep` would ask for a second paid review.
