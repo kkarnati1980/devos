@@ -546,9 +546,15 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // event means this delivery no longer holds the marker (a redelivery took over after its lease, e.g. while this worker
   // was suspended). The seq is the fence: this delivery writes and stores nothing more, and the queue's redelivery answers
   // from the log (the run is the other delivery's, billed and ended by it).
-  if (logged === "theirs") return { status: "incomplete", outcome: "failed", reason: INTERRUPTED, storeErrors: errs.n };
+  // Pre-review 1 of v6-2 (low 5): the answer still carries the paid usage and verdict (written nowhere), so the caller's
+  // log keeps them.
+  if (logged === "theirs") return incompleteOf(outcome, "failed", INTERRUPTED, errs.n);
   if (logged === "unknown") {
-    if (unstored && (await storeVerdict(deps, unstored)) === true) errs.stored = true;
+    // Pre-review 1 of v6-2 (low 4): a delivery that cannot tell whether it still holds the marker stores the verdict
+    // directly only while the marker's lease, on the wall clock, still covers it.
+    let held = false;
+    try { held = Date.now() < markerTs + MARKER_LEASE_MS; } catch { held = false; }
+    if (unstored && held && (await storeVerdict(deps, unstored)) === true) errs.stored = true;
     return incomplete();
   }
   const done = await settle(deps, runId, row.projectId, { outcome, next: unstored ? "verdict" : "telemetry", seq: 2 }, errs);

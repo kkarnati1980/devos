@@ -1235,7 +1235,8 @@ test("PR408 pre-review: seq 2 held by another delivery's event is never taken as
   assert.equal(appends2, 1);
   // Note (b) of "Every time limit is judged on every clock that bounds it" (PR415-r3): seq 2 is the fence. This delivery
   // no longer holds the marker, so it stores nothing (previously it stored the verdict directly) and writes nothing more.
-  assert.deepEqual(out, { status: "incomplete", outcome: "failed", reason: "review-interrupted", storeErrors: 1 });
+  // Pre-review 1 of v6-2 (low 5): the answer carries the paid usage and verdict, written nowhere.
+  assert.deepEqual(out, { status: "incomplete", outcome: "failed", reason: "review-interrupted", storeErrors: 1, usage: U, unstored: { projectId: PID, headSha: HEAD, round: 0, verdict: PASS } });
   assert.equal(rows.length, 0);
   assert.equal(store.telemetry.length, 0);
   assert.equal(store.errors.length, 0);
@@ -1502,4 +1503,30 @@ test("Codex PR411-r3 (1): a row cancelled during an ordinary redelivery's bill g
   assert.equal(records, 1);
   assert.equal(store.runs.get("run-1").status, "cancelled");
   assert.equal(store.costs.length, 1);
+});
+
+test("pre-review 1 of v6-2 (low 4): an unknown outcome write stores the verdict directly only inside the marker's lease", async () => {
+  for (const pastLease of [false, true]) {
+    const store = seeded();
+    const append = store.appendEvent.bind(store);
+    const last = store.lastEvent.bind(store);
+    const realNow = Date.now;
+    let markerDone = false;
+    store.appendEvent = async (e) => { if (e.seq === 2) throw new Error("store-down"); if (e.seq === 1) markerDone = true; return append(e); };
+    // Reads work until the call, then fail, so the outcome write is "unknown" (neither ours nor another delivery's).
+    let readsDown = false;
+    store.lastEvent = async (id) => { if (readsDown) throw new Error("store-down"); return last(id); };
+    const call = async () => {
+      readsDown = true;
+      if (pastLease) { const base = realNow(); Date.now = () => base + MARKER_LEASE_MS + 1; }
+      return { status: "verdict", usage: U, verdict: PASS };
+    };
+    const rows = [];
+    try {
+      const out = await runReview(deps(store, call, async (r) => { rows.push(r); }), job());
+      assert.equal(out.status, "incomplete");
+    } finally { Date.now = realNow; }
+    assert.ok(markerDone);
+    assert.equal(rows.length, pastLease ? 0 : 1, `pastLease=${pastLease}`);
+  }
 });
