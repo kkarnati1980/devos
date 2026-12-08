@@ -13,7 +13,6 @@ export const OPEN_RUN_STATUSES: readonly RunStatus[] = Object.freeze(["queued", 
 export function assertRunId(runId: unknown): asserts runId is string {
   if (typeof runId !== "string" || runId.length === 0) throw new Error("run-id-required");
 }
-/** Refuses an end status that would leave the row open. */
 /** Refuses a telemetry turn that is not a non-negative safe integer before a once-only write (an `undefined` turn would drop the turn predicate). */
 export function assertTurn(turn: unknown): asserts turn is number {
   if (typeof turn !== "number" || !Number.isSafeInteger(turn) || turn < 0) throw new Error("turn-not-a-count");
@@ -22,6 +21,7 @@ export function assertTurn(turn: unknown): asserts turn is number {
 export function assertAttemptType(type: RunErrorType, countsAsAttempt: boolean): void {
   if ((type === "policy_denied" || type === "budget_exceeded") && countsAsAttempt) throw new Error("run_error_not_an_attempt");
 }
+/** Refuses an end status that would leave the row open. */
 export function assertEndStatus(status: RunStatus, turns?: unknown): void {
   if (arguments.length > 1 && (typeof turns !== "number" || !Number.isSafeInteger(turns) || turns < 0)) throw new Error("turns-not-a-count");
   if (!["succeeded", "failed", "limit_hit", "cancelled"].includes(status)) throw new Error("finish-status-not-an-end");
