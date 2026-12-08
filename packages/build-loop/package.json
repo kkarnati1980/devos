@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "DevOS build loop core: module planner, lane scheduler and deadlock handler (M3.2-a1, D10).",
+  "description": "DevOS build loop core: module planner, lane scheduler, deadlock handler, worktree rules and handoff format (M3.2-a, D10).",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
