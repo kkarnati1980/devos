@@ -12,6 +12,7 @@ import { DRAIN_MS, REVIEW_TIMEOUT_MS, requestReview } from "@devos/review";
 import { MARKER_LEASE_MS, RESUME_LEASE_MS, STORE_BOUND_MS, reviewTag, runReview } from "../dist/review-run.js";
 
 const HEAD = "b".repeat(40);
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const BASE = "a".repeat(40);
 // c1 v4 ("One project identity per job"): the job's request is the commit; the slug is looked up from the run's project.
 const PID = "11111111-1111-4111-8111-111111111111";
@@ -315,7 +316,9 @@ test("a run delivered again after its worker died mid-call never calls again, an
   assert.equal(store.runs.get("run-1").status, "failed");
   // AT9: the interrupted call's error is stored for the head and round its marker named.
   const errEv = store.events.filter((e) => e.runId === "run-1" && e.type === "error");
-  assert.deepEqual(errEv.map((e) => e.payload), [{ reason: "review-interrupted", errorType: "provider_error", headSha: HEAD, round: 2, bill: { usage: null, usd: 0.12, tag: "review" } }]);
+  // PR422-r3 (c): the claim carries its writer's token (`by`), never part of the outcome it records.
+  assert.ok(errEv.every((e) => UUID.test(e.payload.by)));
+  assert.deepEqual(errEv.map(({ payload: { by, ...p } }) => p), [{ reason: "review-interrupted", errorType: "provider_error", headSha: HEAD, round: 2, bill: { usage: null, usd: 0.12, tag: "review" } }]);
 });
 
 test("the marker names the head and round; a redelivered timeout whose end failed finishes and reports that timeout (Codex PR399-r3)", async () => {
@@ -567,7 +570,8 @@ test("a failed write of the head's error event ends nothing: the next delivery s
   const again = await runReview(deps(store, async () => { calls++; return { status: "error", reason: "closed" }; }), job({ round: 1 }));
   assert.equal(calls, 0);
   assert.equal(again.reason, "review-interrupted");
-  assert.deepEqual(store.events.filter((e) => e.type === "error").map((e) => e.payload), [{ reason: "review-interrupted", errorType: "provider_error", headSha: HEAD, round: 1, bill: { usage: null, usd: 0.12, tag: "review" } }]);
+  assert.ok(store.events.filter((e) => e.type === "error").every((e) => UUID.test(e.payload.by)));
+  assert.deepEqual(store.events.filter((e) => e.type === "error").map(({ payload: { by, ...p } }) => p), [{ reason: "review-interrupted", errorType: "provider_error", headSha: HEAD, round: 1, bill: { usage: null, usd: 0.12, tag: "review" } }]);
   assert.equal(store.runs.get("run-1").status, "failed");
 });
 
@@ -1806,4 +1810,101 @@ test("Codex PR422-r2 (3): a refusal whose end committed with its reply lost is r
   assert.deepEqual(again, { status: "failed", reason: "review-bad_input", errorType: "missing_input", retryable: false, storeErrors: 0 });
   assert.equal(store.errors.length, 1);
   assert.equal(store.runs.get("run-1").turns, 0);
+});
+
+// Design note "A delivery proves what it owns before it acts" (c), Codex PR422-r3 (3): every own append reads back by
+// content and token, so a lost reply is the delivery's own write, and the same outcome at the same seq from another
+// delivery is never taken for it.
+test("PR422-r3 (c): a claim whose reply is lost is read back by its token and settled by the delivery that wrote it", async () => {
+  const store = seeded();
+  await store.appendEvent({ runId: "run-1", seq: 1, ts: Date.now() - MARKER_LEASE_MS - 1000, type: "status", payload: { status: "review-calling", headSha: HEAD, round: 0 } });
+  const append = store.appendEvent.bind(store);
+  // The interrupted claim at seq 2 commits, and its reply is lost.
+  store.appendEvent = async (e) => { await append(e); if (e.seq === 2) throw new Error("reply lost"); };
+  const out = await runReview(deps(store, async () => assert.fail("no call")), job());
+  assert.deepEqual(out, { status: "failed", reason: "review-interrupted", errorType: "provider_error", retryable: false, storeErrors: 0 });
+  assert.equal(store.costs.length, 1);
+  assert.equal(store.runs.get("run-1").status, "failed");
+  // Every event this delivery wrote after the claim carries the claim's token.
+  const own = store.events.filter((e) => e.seq >= 2);
+  assert.ok(own.length >= 3);
+  assert.equal(new Set(own.map((e) => e.payload.by)).size, 1);
+});
+
+test("PR422-r3 (c): the same claim at the same seq from another delivery is not this delivery's: it writes and charges nothing", async () => {
+  const store = seeded();
+  await store.appendEvent({ runId: "run-1", seq: 1, ts: Date.now() - MARKER_LEASE_MS - 1000, type: "status", payload: { status: "review-calling", headSha: HEAD, round: 0 } });
+  const append = store.appendEvent.bind(store);
+  let rival = null;
+  // Another delivery's identical interrupted claim wins seq 2 first; this delivery's append then fails on the seq.
+  store.appendEvent = async (e) => {
+    if (e.seq === 2 && !rival) { rival = { ...e, payload: { ...e.payload, by: "00000000-0000-4000-8000-000000000000" } }; await append(rival); throw new Error("run_event seq taken"); }
+    return append(e);
+  };
+  const out = await runReview(deps(store, async () => assert.fail("no call")), job());
+  assert.deepEqual(out, { status: "incomplete", outcome: "failed", reason: "review-interrupted", storeErrors: 1 });
+  assert.deepEqual(store.events.map((e) => e.seq), [1, 2]);
+  assert.equal(store.costs.length + store.telemetry.length + store.errors.length, 0);
+  assert.equal(store.runs.get("run-1").status, "queued");
+});
+
+test("PR422-r3 (c): a resumed claim that loses its seq to another delivery's identical claim writes nothing more", async () => {
+  const store = seeded();
+  const bill = { usage: U, usd: 2.25, tag: "review" };
+  const old = Date.now() - RESUME_LEASE_MS - 1000;
+  await store.appendEvent({ runId: "run-1", seq: 1, ts: old, type: "status", payload: { status: "review-calling", headSha: HEAD, round: 0 } });
+  await store.appendEvent({ runId: "run-1", seq: 2, ts: old, type: "status", payload: { status: "review-stored", headSha: HEAD, round: 0, verdict: "PASS", bill } });
+  const append = store.appendEvent.bind(store);
+  let rival = null;
+  store.appendEvent = async (e) => {
+    if (e.seq === 3 && !rival) { rival = { ...e, payload: { ...e.payload, by: "00000000-0000-4000-8000-000000000000" } }; await append(rival); throw new Error("run_event seq taken"); }
+    return append(e);
+  };
+  const out = await runReview(deps(store, async () => assert.fail("no call")), job());
+  assert.equal(out.status, "incomplete");
+  assert.equal(out.storeErrors, 1);
+  assert.deepEqual(store.events.map((e) => e.seq), [1, 2, 3]);
+  assert.equal(store.costs.length + store.telemetry.length, 0);
+});
+
+test("PR422-r3 (c): a refusal that loses seq 1 to another delivery's refusal answers incomplete, never a throw; the replay is final", async () => {
+  const store = seeded();
+  const append = store.appendEvent.bind(store);
+  let rival = null;
+  store.appendEvent = async (e) => {
+    if (e.seq === 1 && !rival) { rival = { ...e, payload: { ...e.payload, by: "00000000-0000-4000-8000-000000000000" } }; await append(rival); throw new Error("run_event seq taken"); }
+    return append(e);
+  };
+  const out = await runReview(deps(store, async () => assert.fail("no call")), job({ round: -1 }));
+  assert.deepEqual(out, { status: "incomplete", outcome: "failed", reason: "review-bad_input", storeErrors: 1 });
+  assert.deepEqual(store.events.map((e) => e.seq), [1]);
+  // The redelivery finishes the logged refusal and answers the final failure.
+  store.appendEvent = append;
+  const again = await runReview(deps(store, async () => assert.fail("no call")), job({ round: -1 }));
+  assert.deepEqual(again, { status: "failed", reason: "review-bad_input", errorType: "missing_input", retryable: false, storeErrors: 0 });
+  assert.equal(store.runs.get("run-1").status, "failed");
+});
+
+test("PR422-r3 (c): a refusal whose reply is lost is read back as its own and settled to the final failure", async () => {
+  const store = seeded();
+  const append = store.appendEvent.bind(store);
+  store.appendEvent = async (e) => { await append(e); if (e.seq === 1) throw new Error("reply lost"); };
+  const out = await runReview(deps(store, async () => assert.fail("no call")), job({ round: -1 }));
+  assert.deepEqual(out, { status: "failed", reason: "review-bad_input", errorType: "missing_input", retryable: false, storeErrors: 0 });
+  refusedOnly(store);
+  assert.equal(store.runs.get("run-1").status, "failed");
+});
+
+test("PR422-r3 (c): a progress event whose reply is lost is read back as its own, so the run settles in one delivery", async () => {
+  const svc = await fake((_l, s) => s.end(`${JSON.stringify({ ok: true, usage: U, verdict: PASS })}\n`));
+  const store = seeded();
+  const append = store.appendEvent.bind(store);
+  store.appendEvent = async (e) => { await append(e); if (e.payload.status === "review-telemetry-done") throw new Error("reply lost"); };
+  try {
+    const out = await runReview(deps(store, (r) => requestReview(svc.path, r, { timeoutMs: 2000 }), async () => {}), job());
+    assert.deepEqual(out, { status: "succeeded", verdict: "PASS", storeErrors: 0, usage: U });
+    assert.equal(store.telemetry.length, 1);
+    assert.equal(store.costs.length, 1);
+    assert.equal(store.finished.get("run-1").status, "succeeded");
+  } finally { await svc.close(); }
 });
