@@ -140,10 +140,13 @@ test("DB: addCostOnce inserts a run's cost_entry once; concurrent calls for one 
   const f = await runFixture(db);
   const row = (usd) => ({ projectId: f.projectId, runId: f.runId, provider: "openai", model: "codex", role: "reviewer", inputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0, usd });
   // Five concurrent calls, each in its own transaction: the per-run lock lets exactly one insert.
-  const res = await Promise.all([0.12, 0.2, 0.3, 0.4, 0.5].map((usd) => store.addCostOnce(row(usd))));
-  assert.equal(res.filter(Boolean).length, 1);
-  const rows = await db.costEntry.findMany({ where: { runId: f.runId } });
-  assert.equal(rows.length, 1);
+  // Repeated over fresh runs, so a lock-less regression is caught on almost every CI run.
+  for (let i = 0; i < 5; i++) {
+    const fr = i === 0 ? f : await runFixture(db);
+    const res = await Promise.all([0.12, 0.2, 0.3, 0.4, 0.5].map((usd) => store.addCostOnce({ ...row(usd), projectId: fr.projectId, runId: fr.runId })));
+    assert.equal(res.filter(Boolean).length, 1);
+    assert.equal((await db.costEntry.findMany({ where: { runId: fr.runId } })).length, 1);
+  }
   assert.equal(await store.addCostOnce(row(0.9)), false);
   assert.equal((await db.costEntry.findMany({ where: { runId: f.runId } })).length, 1);
 

@@ -71,8 +71,8 @@ export interface RunStore {
    * Inserts `row` only while its run has no cost_entry yet, checked and inserted as one step that
    * concurrent `addCostOnce` calls for the same run cannot interleave. Resolves true when this call
    * inserted the row, false when the run already had a cost_entry (nothing is written). `row.runId`
-   * is required (M3.4 design note "Each write is done once by the store, and each answer is built
-   * once from the log").
+   * is required (Codex PR408-r3 finding 1; the M3.4 design note that uses it lands with
+   * c2-a-v5-2).
    */
   addCostOnce(row: CostRow): Promise<boolean>;
   recordError(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<void>;

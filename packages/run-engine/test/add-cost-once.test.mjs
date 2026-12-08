@@ -1,6 +1,6 @@
 // M1.5 AT13: RunStore.addCostOnce inserts a run's cost_entry only while the run has none, as one
-// step that concurrent calls cannot interleave (M3.4 design note "Each write is done once by the
-// store, and each answer is built once from the log"). The Postgres twin is in
+// step that concurrent calls cannot interleave (Codex PR408-r3 finding 1; the M3.4 design note that
+// uses it lands with c2-a-v5-2). The Postgres twin is in
 // test-db/prisma-store.test.mjs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
