@@ -203,7 +203,10 @@ exit 0
   // A fake install(1): KILL_AT_INSTALL sends SIGTERM to the installer while it installs the unit inside a group whose
   // stderr goes to /dev/null (pre-review 3 of c2-b-ii-a-1b-i, medium); otherwise it is the real install.
   writeFileSync(path.join(bin, "install"), `#!/bin/sh\n[ -n "$KILL_AT_INSTALL" ] && kill -TERM "$PPID" && sleep 1\nexec /usr/bin/install "$@"\n`);
-  for (const f of ["docker", "systemctl", "getfacl", "install"]) chmodSync(path.join(bin, f), 0o755);
+  // A fake rm (Codex PR432-r2 (3)): STALE_STUCK makes the removal of the stale entry `.stage-STUCK0` fail, as an immutable
+  // entry would; every other call is the real rm.
+  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\ncase "$*" in *.stage-STUCK0*) [ -n "$STALE_STUCK" ] && exit 1 ;; esac\nexec /usr/bin/rm "$@"\n`);
+  for (const f of ["docker", "systemctl", "getfacl", "install", "rm"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails
   // its case by name instead of holding the worker (node:test's own limit cannot interrupt a synchronous body, so this one
@@ -211,7 +214,8 @@ exit 0
   // (`closed`) or a pipe whose reader has gone (`broken`, so a write raises SIGPIPE).
   // STDOUT does the same for stdout (Codex PR428-r2 (2)).
   const { STDERR, STDOUT, ...rest } = env;
-  const wrap = { closed: 'exec 2>&-; exec bash "$0"', broken: 'exec 2> >(exec true); wait $!; exec bash "$0"', "out-closed": 'exec 1>&-; exec bash "$0"', "out-broken": 'exec 1> >(exec true); wait $!; exec bash "$0"' }[STDERR ?? (STDOUT && `out-${STDOUT}`)];
+  // `out-full` (Codex PR432-r2 (2)): stdout is a pipe whose reader stays open but never reads, filled before the installer runs.
+  const wrap = { "out-full": 'exec 1> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero 2>/dev/null & sleep 1; exec bash "$0"', closed: 'exec 2>&-; exec bash "$0"', broken: 'exec 2> >(exec true); wait $!; exec bash "$0"', "out-closed": 'exec 1>&-; exec bash "$0"', "out-broken": 'exec 1> >(exec true); wait $!; exec bash "$0"' }[STDERR ?? (STDOUT && `out-${STDOUT}`)];
   const r = spawnSync("bash", wrap ? ["-c", wrap, SCRIPT] : [SCRIPT], {
     encoding: "utf8",
     timeout: SPAWN_LIMIT_MS,
@@ -902,4 +906,35 @@ test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (1)): no restart can pass for the first s
   assert.equal(stuck.r.stderr, "sandboxd-install-failed restart-policy\nsandboxd-install-halted\n");
   assert.ok(!existsSync(path.join(stuck.root, "installed-build")));
   assert.ok(!existsSync(path.join(stuck.root, "../../../run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")));
+});
+
+test("c2-b-ii-a-1b-i-t (Codex PR432-r2 (3)): a stale staging entry that cannot be removed fails setup with its fixed line", { timeout: 60_000 }, () => {
+  const s = setup({ STALE_STUCK: "1" }, (prefix) => mkdirSync(path.join(prefix, "root/.devos/sandbox/.stage-STUCK0"), { recursive: true }));
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+  assert.ok(!s.calls.some((c) => c.startsWith("systemctl ") || c.startsWith("docker build")));
+});
+
+test("c2-b-ii-a-1b-i-t (Codex PR432-r2 (2)): a full stdout pipe whose reader stays open never holds a good install", { timeout: 60_000 }, () => {
+  const t0 = Date.now();
+  const s = setup({ STDOUT: "full" });
+  assert.equal(s.r.status, 0, s.r.stderr);
+  assert.equal(s.r.stderr, "");
+  // The reader holds the pipe for 30 s; a blocked builtin write would last that long.
+  assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
+  assert.ok(existsSync(path.join(s.root, "installed-build")));
+});
+
+test("c2-b-ii-a-1b-i-t (Codex PR432-r2 (1)): the unit makes its socket directory private at every start, before the launcher", () => {
+  const lines = readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8").split("\n");
+  assert.deepEqual(lines.filter((l) => l.startsWith("ExecStartPre=")), [
+    "ExecStartPre=/usr/bin/setfacl -b /run/devos-sandbox",
+    "ExecStartPre=/usr/bin/chgrp devos-sandbox /run/devos-sandbox",
+    "ExecStartPre=/usr/bin/chmod 2750 /run/devos-sandbox",
+    `ExecStartPre=/bin/sh -c 'test -z "$$(ls -A /run/devos-sandbox)"'`,
+  ]);
+  // Every ExecStartPre comes before ExecStart, and there is no ExecStartPost (nothing runs after the bind).
+  const last = lines.findLastIndex((l) => l.startsWith("ExecStartPre="));
+  assert.ok(last < lines.findIndex((l) => l.startsWith("ExecStart=")));
+  assert.ok(!lines.some((l) => l.startsWith("ExecStartPost=")));
 });

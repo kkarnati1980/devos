@@ -13,7 +13,16 @@ Type=simple
 # once and never removes a live launcher's objects. Codex PR424-r3 (3): the lock is in root's own directory (only
 # root can write there), never in the world-writable /run/lock where any account could take it, and never in the
 # RuntimeDirectory, which systemd removes on every stop, so a lock there could not exclude a launcher left behind.
+# Codex PR432-r2 (1), design note "The unit makes its own socket directory private at every start": the installer's reads
+# of /run's default ACL are only as good as the moment they ran, and an automatic restart reads nothing. So at every start,
+# before the launcher binds its socket, the unit itself removes every extended ACL entry (access and default) from the new
+# directory, sets its mode again (a removed ACL mask can leave wider group bits), and refuses a directory that is not empty
+# (an entry made through an inherited ACL before the strip). getfacl, which the installer requires, ships with setfacl
+# (the `acl` package). Any failure fails the start, which the installer's start proof halts and a restart retries.
+ExecStartPre=/usr/bin/setfacl -b /run/devos-sandbox
 ExecStartPre=/usr/bin/chgrp devos-sandbox /run/devos-sandbox
+ExecStartPre=/usr/bin/chmod 2750 /run/devos-sandbox
+ExecStartPre=/bin/sh -c 'test -z "$$(ls -A /run/devos-sandbox)"'
 # Codex PR430-r2 (1): `--no-fork` makes flock exec the launcher in its own process, so systemd's MainPID is node itself
 # (with the lock fd inherited), never a flock parent that outlives it; the installer's start proof follows that PID.
 ExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/node /root/.devos/sandbox/app/dist/sandboxd-main.js
@@ -25,7 +34,7 @@ RestartSec=5
 TimeoutStartSec=infinity
 # A dying launcher's Docker CLI calls die with it (c2-b-i, PR391-r4 pre-review).
 KillMode=control-group
-# /run/devos-sandbox is created fresh at every start (tmpfs, no default ACL; PR387-r3), setgid so the socket is created
+# /run/devos-sandbox is created fresh at every start (tmpfs; any inherited ACL is removed above, PR432-r2), setgid so the socket is created
 # with the devos-sandbox group (DEVOS-290 c1 checklist), and removed when the service stops.
 RuntimeDirectory=devos-sandbox
 RuntimeDirectoryMode=2750

@@ -175,7 +175,8 @@ trap cleanup EXIT
 # removed before this run makes its own; one that cannot be removed fails `setup` before anything is built or stopped.
 for old in "$ROOT"/.stage-*; do
   [ -e "$old" ] || [ -L "$old" ] || continue
-  if [ -d "$old" ] && [ ! -L "$old" ]; then rm -rf "$old" 2>/dev/null; else rm -f "$old" 2>/dev/null; fi
+  # Codex PR432-r2 (3): a failed removal never ends the script under errexit; the check below reports it as `setup`.
+  if [ -d "$old" ] && [ ! -L "$old" ]; then rm -rf "$old" 2>/dev/null || true; else rm -f "$old" 2>/dev/null || true; fi
   [ ! -e "$old" ] && [ ! -L "$old" ] || fail setup
 done
 STAGE="$(mktemp -d "$ROOT/.stage-XXXXXX" 2>/dev/null)" || fail setup
@@ -400,5 +401,7 @@ HALT=0
 if [ -n "$PREV_BUILD" ] && [ "$PREV_BUILD" != "$BUILD" ]; then
   d 60 rmi "ghcr.io/devos/sandbox-agent:$PREV_BUILD" "ghcr.io/devos/sandbox-egress:$PREV_BUILD" >/dev/null 2>&1 || true
 fi
-printf '%s\n' "sandboxd-install-ok agent=${AGENT#*@} egress=${EGRESS#*@}" 2>/dev/null || true
+# Codex PR432-r2 (2): the builtin `printf` would block for ever on a full stdout pipe whose reader stays open, with the
+# install lock held; so the success line is written like the fixed lines, by an external printf under a time limit.
+timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-ok agent=${AGENT#*@} egress=${EGRESS#*@}" 2>/dev/null || true
 exit 0
