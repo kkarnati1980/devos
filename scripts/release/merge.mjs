@@ -92,7 +92,7 @@ export function githubClient({ token, fetchImpl = fetch, timeoutMs = 30_000, ret
 // a later filter, so it cannot leave an older green row from another listing to stand in for it.
 const ROW_SHAPES = {
   check_runs: (r) => r !== null && typeof r === "object" && typeof r.name === "string" && typeof r.status === "string",
-  workflow_runs: (r) => r !== null && typeof r === "object" && Number.isInteger(r.id) && Number.isInteger(r.workflow_id) && typeof r.status === "string",
+  workflow_runs: (r) => r !== null && typeof r === "object" && Number.isInteger(r.id) && Number.isInteger(r.workflow_id) && typeof r.status === "string" && Number.isInteger(r.run_number) && (r.run_attempt === undefined || Number.isInteger(r.run_attempt)),
 };
 
 // Field order in a JSON reply carries no meaning (Codex PR419-r2 low): the two reads are compared on sorted keys.
@@ -445,7 +445,11 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
       // Both listings are judged together (Codex PR417-r1): the pinned app's runs from the general listing and from the
       // `filter=all` listing, both kept. A newer failed run seen in either read is never hidden by the other, and a run
       // the two reads report differently must succeed in both (fail closed).
-      const own = [...(await allCheckRuns(gh, repo, sha, `check_name=${encodeURIComponent(name)}&filter=all`)), ...runs].filter((x) => x.name === name && x.app?.id === pin);
+      const both = [...(await allCheckRuns(gh, repo, sha, `check_name=${encodeURIComponent(name)}&filter=all`)), ...runs].filter((x) => x.name === name);
+      // A run of the pinned check whose app id is missing or not an integer is never dropped by the app filter (pre-review
+      // of the PR419-r3 head): it refuses, so an older green run cannot decide in its place.
+      if (both.some((x) => !Number.isInteger(x.app?.id))) reasons.push(`required check "${name}" has a run with no app id; refusing to judge it`);
+      const own = both.filter((x) => x.app?.id === pin);
       const idOf = (x) => (Number.isInteger(x.id) ? x.id : -1);
       const top = Math.max(-1, ...own.map(idOf));
       found = own.filter((x) => idOf(x) === top || !Number.isInteger(x.id));

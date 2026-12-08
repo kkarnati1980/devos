@@ -489,11 +489,21 @@ test("AT11 GI-3b: a newer failed pinned run seen in either listing is never hidd
     assert.ok(out.some((l) => l.startsWith("CANNOT RUN: check runs for")), out.join("\n"));
     assert.equal(merges(f).length, 0);
   }
-  for (const row of [{}, { id: 1, status: "completed" }, { workflow_id: 1, status: "completed" }]) {
+  for (const row of [{}, { id: 1, status: "completed" }, { workflow_id: 1, status: "completed" }, { id: 10, workflow_id: 1, status: "completed", conclusion: "success" }, { id: 10, workflow_id: 1, run_number: 6, run_attempt: "2", status: "completed", conclusion: "success" }]) {
     const f = fakeGitHub({ workflowRunsReply: { total_count: 1, workflow_runs: [row] } });
     const out = [];
     assert.equal(await main(["7", "--dry-run"], { env: { GH_TOKEN: TOKEN }, fetchImpl: f.fetchImpl, log: (l) => out.push(l), sleep: async () => {} }), 2, JSON.stringify(row));
     assert.ok(out.some((l) => l.startsWith("CANNOT RUN: workflow runs for")), out.join("\n"));
+  }
+  // A newer ci-gate run with no app, or a string app id, in either listing refuses: it is never dropped by the app filter.
+  for (const app of [undefined, { id: "15368" }, {}]) {
+    const bad = { id: 950, name: "ci-gate", app, check_suite: { id: 505 }, status: "completed", conclusion: "failure" };
+    for (const over of [{ checkRuns: [...green, older], checkRunsAll: [...green, older, bad] }, { checkRuns: [...green, older, bad], checkRunsAll: [...green, older] }]) {
+      const f = fakeGitHub(over);
+      const r = await run(f, { dryRun: true });
+      assert.equal(r.code, 1, JSON.stringify(app));
+      assert.ok(r.reasons.includes('required check "ci-gate" has a run with no app id; refusing to judge it'), r.reasons.join("; "));
+    }
   }
   // Pre-review of PR417-r3: a malformed or short workflow-run listing is never judged as every workflow: cannot run, no merge.
   for (const bad of [{}, { total_count: 5, workflow_runs: [] }, { workflow_runs: [] }, { total_count: 0 }]) {
