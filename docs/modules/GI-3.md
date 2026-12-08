@@ -3,7 +3,7 @@
 - **Linear:** DEVOS-143 (High) · Lane C · parent DEVOS-140
 - **Spec:** KK, `claude/devos-gate-integrity-spec-v1.0.0.md` §6 (claude.ai Project), with the 12 Nov correction in DEVOS-143 (the cloud runners have no PreToolUse hook).
 - **Depends on:** the review watcher's `codex-review` commit status (docs/modules/review-watch.md, step 6). Coordinates with DEVOS-139 (CI aggregator) and DEVOS-141 (floor guard).
-- **Owned files:** `scripts/release/merge.mjs`, `scripts/release/required-checks.json`, `scripts/test/merge-gate.test.mjs`, this contract, `docs/decisions/0015-release-merge-path.md`.
+- **Owned files:** `scripts/release/merge.mjs`, `scripts/release/required-checks.json`, `scripts/test/merge-gate.test.mjs`, `scripts/test/merge-gate-floor-guard.test.mjs` (shared with GI-1b; GI-3b adds B15 and pins its config), this contract, `docs/decisions/0015-release-merge-path.md`.
 - **Decision record:** `docs/decisions/0015-release-merge-path.md`.
 
 ## Goal
