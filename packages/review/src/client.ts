@@ -198,6 +198,12 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     // Codex PR415-r1 (3): the clock is sampled, and the answer timer set, before the write, so nothing that stalls after
     // the write can give the answer a fresh window.
     let started = performance.now();
+    // Design note "Every time limit is judged on every clock that bounds it" (a), Codex PR415-r3: a wall-clock sample is
+    // taken beside the monotonic one. The monotonic clock stops while the host is suspended, but the marker lease that
+    // lets a redelivery take over is sized on the wall clock, so the answer window is judged on both: the elapsed time is
+    // the larger of the two (a wall clock stepped backwards never shortens it below the monotonic one).
+    let startedWall = Date.now();
+    const elapsedNow = (): number => Math.max(performance.now() - started, Date.now() - startedWall);
     // Set when the answer timer fires after the write: the call is late, and only the drain (DRAIN_MS) remains.
     let expired = false;
     // Codex PR413-r1: the request line is built before the connect, so at connect the deadline check is the last
@@ -212,7 +218,7 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
       settled = true;
       clearTimeout(timer);
       sock.destroy();
-      const elapsed = performance.now() - started;
+      const elapsed = elapsedNow();
       const late = expired || elapsed >= timeoutMs;
       if (!sent) return resolve(r.status === "error" && r.reason === "refused" ? r : { status: "error", reason: "not_sent" });
       // Codex PR415-r2 (design note "A late answer keeps what the service said" (d)): the drain is a fixed window,
@@ -231,16 +237,18 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     // deadline (the event loop held both callbacks) never starts a paid review.
     sock.on("connect", () => {
       connected = true;
-      if (performance.now() - started >= timeoutMs || !(Date.now() < deadlineAt)) return finish({ status: "error", reason: "not_sent" });
+      if (elapsedNow() >= timeoutMs || !(Date.now() < deadlineAt)) return finish({ status: "error", reason: "not_sent" });
       sent = true;
       clearTimeout(timer);
       started = performance.now();
+      startedWall = Date.now();
       // PR415-r1 (1): the answer timer does not end the call; it marks it late and drains what is already queued.
       // PR415-r2: the drain timer is armed for what is left of the fixed window, never a fresh DRAIN_MS, so a late
       // callback cannot stretch the drain.
+      // PR415-r3: each callback re-checks both clocks, so the call ends at the earlier of the two windows.
       timer = setTimeout(() => {
         expired = true;
-        const left = started + timeoutMs + DRAIN_MS - performance.now();
+        const left = timeoutMs + DRAIN_MS - elapsedNow();
         timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), Math.max(0, Math.ceil(left)));
       }, timeoutMs);
       sock.write(line);

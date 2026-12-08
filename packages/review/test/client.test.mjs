@@ -739,3 +739,50 @@ test("Codex PR415-r2: the drain is a fixed window from the write; a late timer c
     assert.ok(performance.now() - wroteAt < 2750, "the call ends at the fixed window, before the refusal arrives");
   } finally { await svc.close(); }
 });
+
+test("Codex PR415-r3 (a): a wall-clock jump after the write is judged like a monotonic one", async () => {
+  // A host suspended in or right after the write: the monotonic clock stops, the wall clock (which sizes the marker
+  // lease) moves on. Writing the request line moves only Date.now.
+  const realNow = Date.now;
+  const realWrite = Socket.prototype.write;
+  const jumpAtWrite = (jump) => {
+    Socket.prototype.write = function (chunk, ...rest) {
+      if (typeof chunk === "string" && chunk.includes("\"projectSlug\"")) { const base = realNow(); Date.now = () => base + jump; }
+      return realWrite.call(this, chunk, ...rest);
+    };
+  };
+  const restore = () => { Socket.prototype.write = realWrite; Date.now = realNow; };
+  // Inside the drain (61 s, timeoutMs 60 s): a verdict is `timeout` with its usage; a refusal stays `not_sent`.
+  for (const [answer, jump, want] of [
+    [{ ok: true, usage: USAGE, verdict: PASS }, 61_000, { status: "error", reason: "timeout", usage: USAGE }],
+    [{ ok: false, error: DEADLINE_PASSED }, 61_000, { status: "error", reason: "not_sent" }],
+    // Past timeoutMs + DRAIN_MS on the wall clock: any answer is the plain `timeout`.
+    [{ ok: true, usage: USAGE, verdict: PASS }, 60_000 + DRAIN_MS + 1_000, { status: "error", reason: "timeout" }],
+    [{ ok: false, error: DEADLINE_PASSED }, 60_000 + DRAIN_MS + 1_000, { status: "error", reason: "timeout" }],
+  ]) {
+    const svc = await fake(reply(answer));
+    const deadlineAt = realNow() + 600_000;
+    try { jumpAtWrite(jump); assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 60_000, deadlineAt }), want, `${JSON.stringify(answer)} ${jump}`); } finally { restore(); await svc.close(); }
+  }
+  // A wall clock stepped backwards never shortens the window: the monotonic clock still bounds it.
+  const svcB = await fake(reply({ ok: true, usage: USAGE, verdict: PASS }));
+  try { jumpAtWrite(-3_600_000); assert.deepEqual(await requestReview(svcB.path, REQ, { timeoutMs: 60_000 }), { status: "verdict", usage: USAGE, verdict: PASS }); } finally { restore(); await svcB.close(); }
+});
+
+test("Codex PR415-r3 (a): the answer timer re-checks the wall clock, so the call ends at the earlier window", async () => {
+  // timeoutMs 300, a silent service. At the write the wall clock jumps past timeoutMs + DRAIN_MS, so when the answer
+  // timer fires (300 ms monotonic) nothing is left of the window: the call ends then, not 2 s later.
+  const realNow = Date.now;
+  const realWrite = Socket.prototype.write;
+  const stall = await fake(() => {});
+  try {
+    Socket.prototype.write = function (chunk, ...rest) {
+      if (typeof chunk === "string" && chunk.includes("\"projectSlug\"")) { const base = realNow(); Date.now = () => base + 300 + DRAIN_MS + 1_000; }
+      return realWrite.call(this, chunk, ...rest);
+    };
+    const t0 = performance.now();
+    assert.deepEqual(await requestReview(stall.path, REQ, { timeoutMs: 300 }), { status: "error", reason: "timeout" });
+    const took = performance.now() - t0;
+    assert.ok(took < 300 + DRAIN_MS / 2, `took ${took}`);
+  } finally { Socket.prototype.write = realWrite; Date.now = realNow; await stall.close(); }
+});
