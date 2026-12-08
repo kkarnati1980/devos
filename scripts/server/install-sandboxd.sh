@@ -75,7 +75,9 @@ mkdir -p "$(dirname "$LOCK")" "$ROOT" 2>/dev/null || fail setup
 # and requires the literal `/root/.devos/sandbox/builds/` prefix). A link anywhere above the install root (a linked `/root`,
 # `/root/.devos` or install root) is refused here, before the lock is taken or anything is made through it.
 real="$(realpath -e "$ROOT" 2>/dev/null)" && [ "$real" = "$ROOT" ] || fail setup
-{ exec 9>"$LOCK"; } 2>/dev/null || fail setup
+# Pre-review of the PR440-r1 fix (low): the lock is never opened through a link, and opening it truncates nothing.
+[ ! -L "$LOCK" ] || fail setup
+{ exec 9>>"$LOCK"; } 2>/dev/null || fail setup
 flock -n 9 || fail locked
 # Codex PR426-r1 (2): decision B needs getfacl; a host without it is refused before anything is created or probed.
 command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
@@ -110,8 +112,8 @@ B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || 
 # build directory is made by one plain `mkdir`, which fails on any existing entry, so no install ever writes into a live
 # build or another install's staging. STAGE is set only once that `mkdir` succeeded: the EXIT trap never removes a
 # directory this run did not make.
-# Pre-review (nit): an existing `builds` must also be this user's own, and its mode is set to 0700 by `chmod` after the
-# checks (`mkdir -p -m` sets it only when it creates the directory; ShellCheck SC2174).
+# Pre-review (nit): an existing `builds` must also be this user's own; its mode is set to 0700 by the `chmod` after the
+# real-path check below (`mkdir -p -m` sets it only when it creates the directory; ShellCheck SC2174).
 { mkdir -p -m 0700 "$ROOT/builds" && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] && [ -O "$ROOT/builds" ]; } 2>/dev/null || fail setup
 # Same note (b): the build directory's parent has the real path the launcher requires, byte for byte, so any build this
 # installer stages is one `hostPaths` accepts (a link swapped in above it since the first check is refused too).

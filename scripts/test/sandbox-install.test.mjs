@@ -487,3 +487,17 @@ test("AT16v (pre-review 2, low): a link swapped in above `builds` after the comp
     }
   }
 });
+
+test("AT16v (pre-review of the PR440-r1 fix, low): a linked install lock is refused and its target is left as it was", { timeout: 60_000 }, () => {
+  let target = "";
+  const s = setup({}, (prefix) => {
+    target = path.join(prefix, "lock-target");
+    writeFileSync(target, "keep");
+    mkdirSync(path.join(prefix, "root/.devos"), { recursive: true });
+    symlinkSync(target, path.join(prefix, "root/.devos/sandboxd-install.lock"));
+  });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+  assert.ok(!s.calls.some((c) => c.startsWith("docker ")));
+  assert.equal(readFileSync(target, "utf8"), "keep");
+});
