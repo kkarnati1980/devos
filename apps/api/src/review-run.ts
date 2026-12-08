@@ -85,6 +85,8 @@ export type ReviewRunResult =
 const UNSPENT: ReadonlySet<string> = new Set(["refused", "not_sent", "bad_call", "bad_project", "lookup_failed"]);
 /** M3.4-b's round bound, as c1's `runReviewJob` checks it. */
 const MAX_ROUND = 1000;
+/** The keys c1's `runReviewJob` accepts on a queued request (`readExact`), and no others. */
+const JOB_REQUEST_KEYS: readonly string[] = Object.freeze(["base", "head", "contract", "kind"]);
 
 /**
  * The job's request read once into a plain frozen copy (own data properties of a plain object, no Proxy), so the checks
@@ -254,11 +256,15 @@ function sameJson(a: unknown, b: unknown): boolean {
  * store that committed but lost its reply, or whose event failed, is recognised; another run's different verdict is not).
  */
 async function storeVerdict(deps: ReviewRunDeps, u: Unstored): Promise<boolean | null> {
+  let code: unknown;
   try { await deps.record(rowCopy(u)); return true; } catch (e) {
-    let code: unknown;
     try { code = (e as { code?: unknown } | null)?.code; } catch { code = undefined; }
-    if (code !== "review-verdict-exists") return false;
   }
+  // `review-verdict-invalid` is refused before the transaction, on every attempt for this verdict: nothing was written.
+  if (code === "review-verdict-invalid") return false;
+  // Codex PR422-r1 (2), design note "The verdict store decides, the log follows" (a): any other failure (a store error
+  // whose transaction committed and lost its reply included) is judged by reading the store back. A store that holds this
+  // very verdict stored it; one that answers with anything else refused it; an unreadable store leaves it unknown.
   try { return sameJson(await deps.verdictAt(u.projectId, u.headSha, u.round), u.verdict); } catch { return null; }
 }
 /**
@@ -430,7 +436,9 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // The job's request is the commit without a project (c1 v4): the slug is looked up from the run row's project, once,
   // here, before the marker, so a failed lookup spends nothing and leaves no event. The request is checked with that slug.
   const req = copyRequest(request);
-  if (!req || Object.prototype.hasOwnProperty.call(req, "projectSlug")) return refuse(store, runId, "bad_input");
+  // Codex PR422-r1 (3): exactly the keys `runReviewJob` reads from a queued request, so a request it would refuse (a
+  // `projectSlug`, a `deadlineAt`, any extra key) is refused here, before the marker, never after it.
+  if (!req || Object.keys(req).length !== JOB_REQUEST_KEYS.length || !JOB_REQUEST_KEYS.every((k) => Object.prototype.hasOwnProperty.call(req, k))) return refuse(store, runId, "bad_input");
   // The kind is checked before the lookup, so a refused kind is final even while the lookup fails.
   let tag: Tag;
   try { tag = reviewTag(kind); } catch { return refuse(store, runId, "bad_kind"); }
@@ -736,12 +744,20 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     // Design note "Only an open run is ended", (3): the delivery that wrote the end reports the outcome it recorded, read
     // from the event, exactly as the first delivery would have. `already_finished` only when this delivery wrote no end.
     if (!done.ended) return endedElsewhere(store, runId, done.outcome, errs.n);
+    // PR422-r1 (1): a refusal this delivery finished may have been overtaken by a suspended delivery's store.
+    const held = await heldAnswer(deps, runId, done.seq, done.outcome, "failed");
+    if (held) return held;
     return resultOf(done.outcome, done.outcome.type === "status" ? "succeeded" : "failed", errs.n);
   }
   // An ended row with nothing left to settle. A paid verdict its error still carries is stored only by KK's dead-letter
   // retry (`job.storeRetry === true`, Codex PR411-r1 (2)); an ordinary redelivery replays the logged failure below, so the
   // queue's answer never depends on whether the verdict store has recovered by then.
   if (unstored && isError && run.status !== "succeeded" && storeRetry) return storeUnstored(deps, runId, st.seq, st.outcome, unstored, endedAs);
+  // PR422-r1 (1): an ordinary redelivery stores nothing, but a verdict the store already holds is brought into the log.
+  if (unstored && isError && run.status !== "succeeded") {
+    const held = await heldAnswer(deps, runId, st.seq, st.outcome, endedAs);
+    if (held) return held;
+  }
   // Design note "... every delivery answers from the log" (b): a lost reply is replayed. A row whose end matches its logged
   // outcome (`succeeded` for a stored verdict, `failed` for an error) was ended by this module, so the delivery answers as
   // the first one did; a row ended otherwise (cancelled, limit_hit, or an end that does not match) was another actor's end.
@@ -755,13 +771,34 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
  */
 async function storeUnstored(deps: ReviewRunDeps, runId: string, seq: number, logged: Outcome, unstored: Unstored, endedAs: "succeeded" | "failed" | "cancelled" | "limit_hit"): Promise<ReviewRunResult> {
   const { store } = deps;
-  const { tag, usage } = billOf(logged);
   const ok = await storeVerdict(deps, unstored);
   if (ok === null) return incompleteOf(logged, "failed", reasonOf(logged), 1);
   // A refusal is the outcome (the error stands), not a failed run-store write: it is not counted, so the replay of a
   // refused verdict reports what the first delivery reported.
   // Answered by the same rule as every delivery: the final `review-store_failed` failure carrying the verdict, on any ended row.
   if (!ok) return resultOf(logged, endedAs, 0);
+  return appendStored(store, runId, seq, logged, unstored, endedAs);
+}
+
+/**
+ * Codex PR422-r1 (1), design note "The verdict store decides, the log follows" (b): the verdict store is written with no
+ * fence a suspended delivery cannot outlive, so a verdict can land after another delivery logged its refusal. Every later
+ * delivery that reads a logged `review-store_failed` therefore asks the store (a read only, nothing is stored): when it
+ * holds this very verdict, the log is brought in line (`review-stored`, billed nothing) and the run answers as stored;
+ * otherwise, or when the store cannot be read, null, and the logged failure is replayed as before.
+ */
+async function heldAnswer(deps: ReviewRunDeps, runId: string, seq: number, logged: Outcome, endedAs: "succeeded" | "failed" | "cancelled" | "limit_hit"): Promise<ReviewRunResult | null> {
+  const unstored = logged.type === "error" && reasonOf(logged) === "review-store_failed" ? unstoredOf(logged) : undefined;
+  if (!unstored) return null;
+  let held: unknown;
+  try { held = await deps.verdictAt(unstored.projectId, unstored.headSha, unstored.round); } catch { return null; }
+  if (!sameJson(held, unstored.verdict)) return null;
+  return appendStored(deps.store, runId, seq, logged, unstored, endedAs);
+}
+
+/** Appends the `review-stored` event for a verdict the store holds over an error that settled its bill. */
+async function appendStored(store: RunStore, runId: string, seq: number, logged: Outcome, unstored: Unstored, endedAs: "succeeded" | "failed" | "cancelled" | "limit_hit"): Promise<ReviewRunResult> {
+  const { tag, usage } = billOf(logged);
   // The bill was paid by the error: the stored event bills nothing. It is the ledger's copy only (the verdict store holds
   // the verdict, and a later retry is refused `review-verdict-exists`, storing nothing twice), so its failure changes
   // nothing the result reports: the row's end, which this delivery did not write.
