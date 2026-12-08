@@ -2,7 +2,16 @@
   "baseBranch": "main",
   "codexContext": "codex-review",
   "codexCreator": "kkarnati1980",
-  "requiredCheckRuns": ["floor-guard"],
+  "requiredCheckRuns": ["floor-guard", "ci-gate"],
+  "ruleset": {
+    "id": 28391256,
+    "name": "main-protect",
+    "strict": true,
+    "requiredStatusChecks": [
+      { "context": "codex-review", "integrationId": null },
+      { "context": "ci-gate", "integrationId": 15368 }
+    ]
+  },
   "floorGuard": {
     "check": "floor-guard",
     "workflowPath": ".github/workflows/floor-guard.yml",
