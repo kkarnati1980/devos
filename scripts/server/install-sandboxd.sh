@@ -36,6 +36,8 @@ GETFACL="${GETFACL:-getfacl}"
 # is never cut. A launcher that exits or restarts fails the install at once; this ceiling (30 minutes, the c4 check's
 # "active with no socket" limit) only bounds a start that neither exits nor serves.
 SOCKET_WAIT="${SANDBOXD_SOCKET_WAIT:-1800}"
+# Pre-review of c2-b-ii-a-1b-i (low 4): a malformed wait is refused before anything runs, never an arithmetic error later.
+[[ "$SOCKET_WAIT" =~ ^[0-9]{1,6}$ ]] || { printf '%s\n' "sandboxd-install-failed setup" >&2 2>/dev/null; exit 1; }
 SOCKET="$P/run/devos-sandbox/sandbox.sock"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ROOT="$P/root/.devos/sandbox"
@@ -120,17 +122,17 @@ EXTRACT=""
 
 [ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
 # Pre-review of the PR424-r2 fix (low 2): every step has a failure handler, so every failure prints its fixed line.
-mkdir -p "$(dirname "$LOCK")" "$ROOT" || fail setup
-exec 9>"$LOCK" || fail setup
+mkdir -p "$(dirname "$LOCK")" "$ROOT" 2>/dev/null || fail setup
+{ exec 9>"$LOCK"; } 2>/dev/null || fail setup
 flock -n 9 || fail locked
 # Codex PR426-r1 (2): decision B needs getfacl; a host without it is refused before anything is created or probed.
 command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 
 # Staging lives beside the target so the final swap is a rename on one filesystem; made after the lock (a second install
 # never removes the first one's staging).
-STAGE="$(mktemp -d "$ROOT/.stage-XXXXXX")" || fail setup
+STAGE="$(mktemp -d "$ROOT/.stage-XXXXXX" 2>/dev/null)" || fail setup
 # PR424-r1 (3): an empty client configuration, inside the staging directory (removed on exit).
-mkdir -m 0700 "$STAGE/docker-config" || fail setup
+mkdir -m 0700 "$STAGE/docker-config" 2>/dev/null || fail setup
 export DOCKER_CONFIG="$STAGE/docker-config"
 # Pre-review 3 (medium), design note "The live catalogue's names never move": each install tags its images under a tag of
 # its own (`:i-<build>`), so the names the running launcher's catalogue pins (`name@sha256:<old>`) stay resolvable through
@@ -150,7 +152,7 @@ trap cleanup EXIT
 trap 'fail interrupted' INT TERM HUP
 
 # Decision D: the group, then the CLI's answer for a missing object.
-if [ -z "$P" ]; then getent group devos-sandbox >/dev/null || groupadd --system devos-sandbox || fail group; fi
+if [ -z "$P" ]; then getent group devos-sandbox >/dev/null || groupadd --system devos-sandbox >/dev/null 2>&1 || fail group; fi
 probe="devos-check-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 d 60 rm -f "$probe" >/dev/null 2>&1 || fail rm-missing
 d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
@@ -158,7 +160,7 @@ d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
 # Decision B (pre-review 1, medium): the socket directory is made fresh on /run, so a default ACL on /run would be inherited
 # by it and hand the new socket to whoever it names. Codex PR426-r1 (2), "Nothing is acted on until it is proved": the
 # absence of a default ACL must be read, so a host without getfacl is refused (`getfacl-missing`, install the `acl` package).
-acl="$(timeout 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
+acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
 [ -z "$(printf '%s' "$acl" | tr -d '[:space:]')" ] || fail run-default-acl
 
 # Decision A: the launcher's build, extracted.
@@ -173,8 +175,8 @@ d 300 cp "$EXTRACT:/app" "$STAGE/app" >/dev/null 2>&1 || fail extract
 d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || fail extract
 EXTRACT=""
 [ -f "$STAGE/node" ] && [ -f "$STAGE/app/dist/sandboxd-main.js" ] || fail extract
-chmod 0700 "$STAGE/node" || fail extract
-timeout 30 "$STAGE/node" --version >/dev/null 2>&1 || fail node-version
+chmod 0700 "$STAGE/node" 2>/dev/null || fail extract
+timeout --kill-after=10 30 "$STAGE/node" --version >/dev/null 2>&1 || fail node-version
 
 # Decision C: the images, in their catalogue repositories under this install's own tag `:i-<build>` (local tags, never pushed
 # or pulled; pre-review 3, "The live catalogue's names never move").
@@ -194,7 +196,7 @@ EGRESS="$(digest ghcr.io/devos/sandbox-egress)"
 config() { d 60 image inspect --format '{{json .Config}}' "$1" 2>/dev/null || fail image-config; }
 AGENT_CFG="$(config "$AGENT")"
 EGRESS_CFG="$(config "$EGRESS")"
-AGENT_CFG="$AGENT_CFG" EGRESS_CFG="$EGRESS_CFG" timeout 30 "$STAGE/node" --input-type=module -e '
+AGENT_CFG="$AGENT_CFG" EGRESS_CFG="$EGRESS_CFG" timeout --kill-after=10 30 "$STAGE/node" --input-type=module -e '
     const { checkImageConfig } = await import(process.argv[1]);
     checkImageConfig(process.env.AGENT_CFG, "sandbox");
     checkImageConfig(process.env.EGRESS_CFG, "proxy");
@@ -202,7 +204,7 @@ AGENT_CFG="$AGENT_CFG" EGRESS_CFG="$EGRESS_CFG" timeout 30 "$STAGE/node" --input
 
 # The catalogue, checked by the package it will be read by, then installed by rename.
 AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.json" OUT="$STAGE/catalogue.json" \
-  timeout 30 "$STAGE/node" --input-type=module -e '
+  timeout --kill-after=10 30 "$STAGE/node" --input-type=module -e '
     import { readFileSync, writeFileSync } from "node:fs";
     const { readCatalogue } = await import(process.argv[1]);
     const c = JSON.parse(readFileSync(process.env.SRC, "utf8"));
@@ -215,7 +217,7 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 
 # The stop, then the unit and the swap: the real entry point never runs beside a live launcher. From the stop on, a failure
 # halts (see `halt`).
-mkdir -p "$(dirname "$UNIT")" || fail unit
+mkdir -p "$(dirname "$UNIT")" 2>/dev/null || fail unit
 # Only a record in this script's own form names the previous install's tags (removed after a good install).
 # Codex PR428-r1 (1): a record path that exists but is not a regular file (a directory, a symlink, anything else) is
 # refused here, before the stop, so the record written at the end can only replace a file.
@@ -235,18 +237,18 @@ stopped || fail stop
 RUNDIR="$P/run/devos-sandbox"
 if [ -e "$RUNDIR" ] || [ -L "$RUNDIR" ]; then
   [ -d "$RUNDIR" ] && [ ! -L "$RUNDIR" ] || fail run-dir
-  ext="$(timeout 30 "$GETFACL" -s -c -p "$RUNDIR" 2>/dev/null)" || fail run-dir-acl-unreadable
+  ext="$(timeout --kill-after=10 30 "$GETFACL" -s -c -p "$RUNDIR" 2>/dev/null)" || fail run-dir-acl-unreadable
   [ -z "$(printf '%s' "$ext" | tr -d '[:space:]')" ] || fail run-dir-acl
 fi
 # A socket the stopped launcher left is never taken for the new one's.
-rm -f "$SOCKET" || fail stop
-{ install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" && mv -f "$UNIT.tmp" "$UNIT"; } || fail unit
+rm -f "$SOCKET" 2>/dev/null || fail stop
+{ install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" && mv -f "$UNIT.tmp" "$UNIT"; } 2>/dev/null || fail unit
 swap() {
   local f
   for f in node app catalogue.json; do rm -rf "${ROOT:?}/$f" && mv "$STAGE/$f" "$ROOT/$f" || return 1; done
   chmod 0700 "$ROOT"
 }
-swap || fail swap
+swap 2>/dev/null || fail swap
 sc daemon-reload || fail daemon-reload
 # PR424-r3 (2): from here a launcher may run from this install's tags, so the EXIT trap keeps them unless the halt proves
 # that launcher stopped.

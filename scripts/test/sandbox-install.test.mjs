@@ -574,6 +574,19 @@ test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for th
   const noDisable = setup({ NO_SOCKET: "1", SYSTEMCTL_FAIL: "disable" }, seedPrevious);
   assert.equal(noDisable.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halted\n");
   assert.ok(gone(noDisable.unit) && gone(wants(noDisable.unit)));
+  // `is-enabled` answering `not-found` or `disabled` after the removal is proof too (pre-review of c2-b-ii-a-1b-i, low 3).
+  for (const IS_ENABLED of ["not-found", "disabled"]) {
+    const u = setup({ NO_SOCKET: "1", IS_ENABLED }, seedPrevious);
+    assert.equal(u.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halted\n", IS_ENABLED);
+  }
+  // A malformed socket wait is refused before anything runs (low 4).
+  const badWait = setup({ SANDBOXD_SOCKET_WAIT: "1x" }, seedPrevious);
+  assert.equal(badWait.r.status, 1);
+  assert.equal(badWait.r.stderr, "sandboxd-install-failed setup\n");
+  assert.deepEqual(badWait.calls, []);
+  // A socket path the halt cannot clear prints only fixed lines (low 2).
+  const sockDir = setup({}, (prefix) => { seedPrevious(prefix); mkdirSync(path.join(prefix, "run/devos-sandbox/sandbox.sock/x"), { recursive: true }); });
+  assert.equal(sockDir.r.stderr, "sandboxd-install-failed stop\nsandboxd-install-halted\n");
   // Anything the halt could not remove, or an `is-enabled` that still reports the unit enabled, is never `halted`.
   for (const env of [
     { NO_SOCKET: "1", SYSTEMCTL_FAIL: "disable", UNIT_STUCK: "1" },
