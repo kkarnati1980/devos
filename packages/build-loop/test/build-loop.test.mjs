@@ -6,7 +6,7 @@ import vm from "node:vm";
 import * as utilNs from "node:util";
 import {
   planModules, createSchedule, nextAssignments, taskEnded, describe, worktreeFor, branchFor, BuildLoopError, PlanError, DEFAULT_LANES, MAX_LANES,
-  assignWriter, addReader, release, markDirty, cleanupPlan, canWritePath, isIntegrationPath, emptyRegistry, worktreeState, makeHandoff, renderHandoff, normalisePath,
+  assignWriter, addReader, release, markDirty, retire, cleanupPlan, canWritePath, isIntegrationPath, emptyRegistry, worktreeState, makeHandoff, renderHandoff, normalisePath,
 } from "../dist/index.js";
 
 const mod = (id, ...dependsOn) => ({ id, dependsOn });
@@ -336,6 +336,31 @@ test("AT5 a dirty worktree survives cleanup; a clean released one is removed", (
   assert.throws(() => markDirty(fa, "w/s", false, worktreeState(fb, "w/s").epoch), code("stale_status"));
   const same = assignWriter(s, "w/s", "c1");
   assert.equal(worktreeState(assignWriter(same, "w/s", "c1"), "w/s").epoch, worktreeState(same, "w/s").epoch, "re-taking by the same writer does not");
+  // A released checkout whose current status is dirty is kept (Codex PR441-r1): the dirty report is made after the
+  // writer left, under the current lifecycle, so the release cannot reset it.
+  let d = release(assignWriter(emptyRegistry(), "w/d", "b1"), "w/d", "b1");
+  d = mark(d, "w/d", true);
+  assert.equal(worktreeState(d, "w/d").dirty, true);
+  assert.deepEqual(cleanupPlan(d), { remove: [], keep: ["w/d"] }, "unheld and currently dirty: kept");
+  assert.throws(() => retire(d, "w/d", worktreeState(d, "w/d").epoch), code("bad_state"), "a dirty checkout cannot be retired");
+  // Rule 5c: a removed checkout is retired, so one recreated at the same path starts unknown (Codex PR441-r1).
+  let g = mark(release(assignWriter(emptyRegistry(), "w/g", "b1"), "w/g", "b1"), "w/g", false);
+  const gone = worktreeState(g, "w/g").epoch;
+  assert.deepEqual(cleanupPlan(g).remove, ["w/g"]);
+  assert.throws(() => retire(g, "w/G", gone), code("bad_path"), "only the registered spelling");
+  assert.throws(() => retire(g, "w/none", gone), code("bad_path"), "only a registered path");
+  assert.throws(() => retire(g, "w/g", gone + 1), code("stale_status"), "only the observed lifecycle");
+  assert.throws(() => retire(g, "w/g", "1"), code("bad_input"));
+  assert.throws(() => retire(addReader(g, "w/g", "r1"), "w/g", gone), code("bad_state"), "a held checkout cannot be retired");
+  g = retire(g, "w/g", gone); // the host removed the checkout
+  assert.equal(worktreeState(g, "w/g"), null);
+  assert.ok(Object.isFrozen(g));
+  g = addReader(g, "w/g", "r1"); // a new checkout at the same path
+  assert.equal(worktreeState(g, "w/g").dirty, null, "the new checkout starts unknown");
+  assert.notEqual(worktreeState(g, "w/g").epoch, gone, "with a fresh lifecycle token");
+  assert.throws(() => markDirty(g, "w/g", false, gone), code("stale_status"), "the removed checkout's status cannot apply");
+  g = release(g, "w/g", "r1");
+  assert.deepEqual(cleanupPlan(g), { remove: [], keep: ["w/g"] }, "so the recreated checkout is kept until reported clean");
 });
 
 test("AT6 only the integration owner writes lockfiles and shared manifests", () => {

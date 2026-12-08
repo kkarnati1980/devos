@@ -555,6 +555,28 @@ export function markDirty(reg: Worktrees, path: string, dirty: boolean, epoch: n
   return put(reg, { ...wt, dirty });
 }
 
+// Rule 5c: after the host removes a checkout that cleanupPlan listed, it retires the entry. Only an entry that is
+// unheld, reported clean and still in the lifecycle the caller observed is dropped, so a path registered again later
+// starts unknown with a fresh lifecycle token and never inherits the removed checkout's clean status (Codex PR441-r1).
+export function retire(reg: Worktrees, path: string, epoch: number): Worktrees {
+  ownRegistry(reg);
+  const p = normalisePath(path);
+  const k = fold(p);
+  if (!Object.hasOwn(reg.entries, k)) throw new BuildLoopError("bad_path", `worktree ${describe(p)} is not registered`, { path: describe(p) });
+  const wt = reg.entries[k]!;
+  sameSpelling(wt, p);
+  if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) throw new BuildLoopError("bad_input", "epoch must be the worktree's epoch from worktreeState");
+  if (epoch !== wt.epoch) {
+    throw new BuildLoopError("stale_status", `worktree ${describe(wt.path)} changed lifecycle since it was observed`, { worktree: describe(wt.path) });
+  }
+  if (wt.writer !== null || wt.readers.length > 0 || wt.dirty !== false) {
+    throw new BuildLoopError("bad_state", `worktree ${describe(wt.path)} is held or not reported clean, so it is not removable`, { worktree: describe(wt.path) });
+  }
+  const entries = Object.create(null) as Record<string, WorktreeState & { path: string }>;
+  for (const ok of Object.keys(reg.entries)) if (ok !== k) entries[ok] = reg.entries[ok]!; // package-made and frozen
+  return mint(REGISTRIES, { entries });
+}
+
 export function worktreeState(reg: Worktrees, path: string): WorktreeState | null {
   ownRegistry(reg);
   const p = normalisePath(path);
