@@ -1571,10 +1571,12 @@ test("Codex PR422-r1 (1): a verdict stored by a suspended delivery after a redel
   assert.equal(store.runs.get("run-1").status, "failed");
   release();
   const first = await firstP;
-  // Its store committed after the refusal was logged; its review-stored append loses the seq, so the queue delivers again.
+  // The known gap (a suspension inside `record`, past every lease): its store committed after the refusal was logged, and
+  // its review-stored append loses the seq. The redelivery's final failure is dead-lettered, so the repair is any later
+  // delivery of the job (KK's retry, or a duplicate), which finds this very verdict in the store.
   assert.equal(first.status, "incomplete");
   assert.equal(held.length, 1);
-  // The next ordinary delivery stores nothing, reads the store, finds this very verdict and records it in the log.
+  // An ordinary delivery stores nothing: it reads the store, finds this very verdict and records it in the log.
   const again = await runReview(d(async () => assert.fail("no second call")), job());
   assert.deepEqual(again, { status: "already_finished", runStatus: "failed" });
   const last = store.events.at(-1);
@@ -1661,5 +1663,49 @@ test("Codex PR422-r1 (1): a redelivery whose refusal is overtaken during its own
   assert.equal(first.status, "incomplete");
   assert.deepEqual(redelivered, { status: "already_finished", runStatus: "failed" });
   assert.equal(store.events.at(-1).payload.status, "review-stored");
+  assert.equal(store.costs.length, 1);
+});
+
+test("pre-review 1 of the PR422-r1 fix (medium 2): a delivery past its event's lease never tries the verdict store", async () => {
+  const store = seeded();
+  const held = [];
+  let records = 0;
+  const record = async (r) => { records++; held.push(r); };
+  const verdictAt = async () => (held.length ? JSON.parse(JSON.stringify(held[0].verdict)) : null);
+  // The first delivery is suspended right after its review-answered append, past that event's lease.
+  let t = Date.now();
+  const append = store.appendEvent.bind(store);
+  store.appendEvent = async (e) => { const r = await append(e); if (e.payload?.status === "review-answered") t += RESUME_LEASE_MS + 1; return r; };
+  const first = await runReview({ ...deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), record), verdictAt, now: () => t }, job());
+  assert.equal(first.status, "incomplete");
+  assert.equal(records, 0);
+  store.appendEvent = append;
+  // The redelivery that takes over stores it, once.
+  const again = await runReview({ ...deps(store, async () => assert.fail("no second call"), record), verdictAt, now: () => t }, job());
+  assert.deepEqual(again, { status: "succeeded", verdict: "PASS", storeErrors: 0, usage: U });
+  assert.equal(records, 1);
+  assert.equal(store.costs.length, 1);
+});
+
+test("pre-review 1 of the PR422-r1 fix (medium 1): a refusal overtaken on a row another actor ended answers from the store too", async () => {
+  const store = seeded();
+  const held = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let records = 0;
+  const record = async (r) => { if (records++ === 0) { await gate; held.push(r); return; } throw new Error("db down"); };
+  const verdictAt = async (pid, sha, round) => { const r = held.find((h) => h.projectId === pid && h.headSha === sha && h.round === round); return r ? JSON.parse(JSON.stringify(r.verdict)) : null; };
+  const d = (call) => ({ ...deps(store, call, record), verdictAt });
+  const firstP = runReview(d(async () => ({ status: "verdict", usage: U, verdict: PASS })), job());
+  while (records === 0) await new Promise((r) => setImmediate(r));
+  store.runs.get("run-1").status = "cancelled";
+  const orig = store.addTelemetryOnce.bind(store);
+  let first;
+  store.addTelemetryOnce = async (...a) => { release(); first = await firstP; return orig(...a); };
+  const redelivered = await runReview(d(async () => assert.fail("no second call")), job());
+  assert.equal(first.status, "incomplete");
+  assert.deepEqual(redelivered, { status: "already_finished", runStatus: "cancelled" });
+  assert.equal(store.events.at(-1).payload.status, "review-stored");
+  assert.equal(store.runs.get("run-1").status, "cancelled");
   assert.equal(store.costs.length, 1);
 });

@@ -35,7 +35,8 @@ export interface ReviewRunDeps extends Omit<ReviewJobDeps, "call"> {
   now?: () => number;
   /**
    * Codex PR403-r2: the verdict M3.4-b holds for (project, head, round), or null when it holds none (c2-b wires it to the
-   * verdict store). Read only after `record` answers `review-verdict-exists`: the run counts that verdict as its own
+   * verdict store). Read after any `record` failure other than `review-verdict-invalid`, and by a later delivery that meets
+   * a logged `review-store_failed` (PR422-r1); c2-b gives it a timeout (ADR-0011). The run counts that verdict as its own
    * only when it is the very verdict this run was paid for, so the ledger never disagrees with the store.
    */
   verdictAt: (projectId: string, headSha: string, round: number) => Promise<unknown>;
@@ -251,7 +252,7 @@ function sameJson(a: unknown, b: unknown): boolean {
 }
 /**
  * Stores a paid verdict: true when the store now holds exactly it, false when it was refused, null when that could not be
- * known (a failed read after `review-verdict-exists`; the caller retries later). `review-verdict-exists` is this run's
+ * known (a failed read-back after any failure other than `review-verdict-invalid`; the caller retries later). `review-verdict-exists` is this run's
  * own store only when the stored verdict is the very verdict paid for (Codex PR403-r1 (3), PR403-r2 (1): an earlier
  * store that committed but lost its reply, or whose event failed, is recognised; another run's different verdict is not).
  */
@@ -297,8 +298,12 @@ const errorTypeOf = (o: Outcome): RunErrorType => (ERROR_TYPES.has(o.payload.err
  * retry (`storeRetry`, c2-a-v6-2): only when `record` accepts it does the run record `review-stored` and end `succeeded`. Any refusal, `review-verdict-exists`
  * included (another run may hold that commit and round), leaves the error as the run's outcome.
  */
-async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st: State, errs: Errs, finish = true, errorRow = true, storeErr = false): Promise<{ seq: number; ended: boolean; outcome: Outcome } | null> {
+async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st: State, errs: Errs, finish = true, errorRow = true, storeErr = false, heldUntil = Number.POSITIVE_INFINITY): Promise<{ seq: number; ended: boolean; outcome: Outcome } | null> {
   const { store } = deps;
+  // Pre-review 1 of the PR422-r1 fix (medium 2): the verdict store has no fence of its own, so it is written only while
+  // this delivery still holds the event it claimed or logged (`heldUntil`, that event's lease on the clock redeliveries
+  // judge it by). Past it the store is not tried: the run stays open and a redelivery that took over stores it.
+  const holds = (): boolean => { try { return (deps.now ?? Date.now)() < heldUntil; } catch { return false; } };
   const bill = billOf(st.outcome);
   let outcome = st.outcome;
   let { seq, next } = st;
@@ -317,6 +322,7 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
     // elsewhere) stops here as a failed write, so nothing throws after the marker (pre-review of c2-a-v5-2, low 3).
     const unstored = unstoredOf(outcome);
     if (!unstored) { errs.n += 1; return null; }
+    if (!holds()) { errs.n += 1; return null; }
     const stored = await storeVerdict(deps, unstored);
     if (stored === null) { errs.n += 1; return null; }
     const b = { usage: bill.usage, usd: bill.usd, tag: bill.tag };
@@ -366,6 +372,7 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
     if (unstored) {
       // A refused store is the outcome (the error stands), not a failed run-store write: it is not counted. A store whose
       // result cannot be known yet stops here, so a later delivery asks again.
+      if (!holds()) { errs.n += 1; return null; }
       const stored = await storeVerdict(deps, unstored);
       if (stored === null) { errs.n += 1; return null; }
       if (stored) {
@@ -550,6 +557,7 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // the next delivery records `review-interrupted`, bills the estimate (which may be lower than the real cost; the real
   // usage survives only in this result's `usage`), writes no telemetry, and ends the row `failed` while the verdict stays
   // stored; c2-b's driver reads the stored verdict for the head first.
+  const heldUntil = leaseEnd(deps);
   const logged = await logOutcome(store, runId, outcome, errs);
   // Design note "Every time limit is judged on every clock that bounds it" (b), Codex PR415-r3: seq 2 holding another
   // event means this delivery no longer holds the marker (a redelivery took over after its lease, e.g. while this worker
@@ -566,7 +574,7 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     if (unstored && held && (await storeVerdict(deps, unstored)) === true) errs.stored = true;
     return incomplete();
   }
-  const done = await settle(deps, runId, row.projectId, { outcome, next: unstored ? "verdict" : "telemetry", seq: 2 }, errs);
+  const done = await settle(deps, runId, row.projectId, { outcome, next: unstored ? "verdict" : "telemetry", seq: 2 }, errs, true, true, false, heldUntil);
   if (done === null) return incomplete();
   // A row another actor ended during the call keeps its end (its bill, and a paid verdict, were still settled). A paid
   // verdict whose store was refused again is the final failure carrying it, so the queue dead-letters it, never lost.
@@ -575,6 +583,11 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   if (!done.ended) return endedElsewhere(store, runId, done.outcome, errs.n);
   // This delivery wrote the end the outcome names: answered by the rule every delivery uses.
   return resultOf(done.outcome, done.outcome.type === "status" ? "succeeded" : "failed", errs.n);
+}
+
+/** The end of the lease of an event this delivery is about to append, on the clock redeliveries judge it by. */
+function leaseEnd(deps: ReviewRunDeps): number {
+  try { return (deps.now ?? Date.now)() + RESUME_LEASE_MS; } catch { return Number.NEGATIVE_INFINITY; }
 }
 
 /** Appends this delivery's marker at seq 1; true when seq 1 holds it (written now, or committed with its reply lost). */
@@ -713,10 +726,11 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     }
     const reason = reasonOf(outcome);
     // The error event is appended before anything is charged: two redeliveries cannot both win this seq (Codex PR399-r2).
+    const heldUntil = leaseEnd(deps);
     try { await store.appendEvent({ runId, seq: ev.seq + 1, ts: Date.now(), type: "error", payload: outcome.payload }); } catch {
       return { status: "incomplete", outcome: "failed", reason, storeErrors: 1 };
     }
-    const done = await settle(deps, runId, run.projectId, { outcome, next: "telemetry", seq: ev.seq + 1 }, errs, open, run.status !== "failed", storeRetry);
+    const done = await settle(deps, runId, run.projectId, { outcome, next: "telemetry", seq: ev.seq + 1 }, errs, open, run.status !== "failed", storeRetry, heldUntil);
     if (done === null) return incompleteOf(outcome, "failed", reason, errs.n);
     if (!done.ended) return endedElsewhere(store, runId, done.outcome, errs.n);
     return resultOf(done.outcome, "failed", errs.n);
@@ -735,16 +749,26 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     const outcome = isError || unstored ? "failed" : "succeeded";
     // Another delivery may still hold this event (it is within its lease): leave the run to it, write nothing.
     if (!ev || (deps.now ?? Date.now)() - ev.ts < RESUME_LEASE_MS) return incompleteOf(st.outcome, outcome, reason, 0);
+    const heldUntil = leaseEnd(deps);
     try { await store.appendEvent({ runId, seq: st.seq + 1, ts: Date.now(), type: "status", payload: { status: RESUMED, next: st.next, outcome: st.outcome } }); } catch {
       return incompleteOf(st.outcome, outcome, reason, 1);
     }
     // A row already ended `failed` has its error row (whoever ended it wrote that first), so only the bill is settled.
-    const done = await settle(deps, runId, run.projectId, { ...st, seq: st.seq + 1 }, errs, open, run.status !== "failed", storeErr);
+    const done = await settle(deps, runId, run.projectId, { ...st, seq: st.seq + 1 }, errs, open, run.status !== "failed", storeErr, heldUntil);
     if (done === null) return errs.stored ? incompleteOf(st.outcome, "succeeded", STORED, errs.n) : incompleteOf(st.outcome, outcome, reason, errs.n);
     // Design note "Only an open run is ended", (3): the delivery that wrote the end reports the outcome it recorded, read
     // from the event, exactly as the first delivery would have. `already_finished` only when this delivery wrote no end.
-    if (!done.ended) return endedElsewhere(store, runId, done.outcome, errs.n);
-    // PR422-r1 (1): a refusal this delivery finished may have been overtaken by a suspended delivery's store.
+    // PR422-r1 (1): a refusal this delivery finished may have been overtaken by a suspended delivery's store, on a row it
+    // ended or one another actor ended (pre-review 1 of the fix, medium 1).
+    if (!done.ended) {
+      let s: string | undefined;
+      try { s = (await store.loadRun(runId))?.status; } catch { s = undefined; }
+      if (s === "failed" || s === "cancelled" || s === "limit_hit") {
+        const held = await heldAnswer(deps, runId, done.seq, done.outcome, s);
+        if (held) return held;
+      }
+      return endedElsewhere(store, runId, done.outcome, errs.n);
+    }
     const held = await heldAnswer(deps, runId, done.seq, done.outcome, "failed");
     if (held) return held;
     return resultOf(done.outcome, done.outcome.type === "status" ? "succeeded" : "failed", errs.n);
