@@ -411,14 +411,22 @@ export function emptyRegistry(): Worktrees {
   return mint(REGISTRIES, { entries: Object.create(null) as Record<string, WorktreeState & { path: string }> });
 }
 
+// Rule 6a: a path segment is ASCII letters, digits, ".", "_", "-", "+" and "@" only, and does not end in "." (no
+// space, ":", control character or non-ASCII letter), so every file system names one file by one key and an error
+// can never carry control text.
+const SEGMENT_RE = /^[A-Za-z0-9._@+-]{1,255}$/;
+
 export function normalisePath(path: unknown): string {
   if (typeof path !== "string" || path.length === 0 || path.length > 1000) throw new BuildLoopError("bad_path", "a path is 1–1000 characters");
-  if (path.includes("\\") || path.includes("\0") || path.startsWith("/") || /^[A-Za-z]:/.test(path)) {
-    throw new BuildLoopError("bad_path", "a path must be relative, with forward slashes only", { path });
+  if (path.startsWith("/") || /^[A-Za-z]:/.test(path)) {
+    throw new BuildLoopError("bad_path", "a path must be relative, with forward slashes only", { path: describe(path) });
   }
   const segments = path.split("/");
-  if (segments.some((s) => s === "" || s === "." || s === ".." || s === "__proto__")) {
-    throw new BuildLoopError("bad_path", "a path may not have empty, . or .. segments", { path });
+  if (segments.some((s) => s === "." || s === ".." || s === "__proto__")) {
+    throw new BuildLoopError("bad_path", "a path may not have . or .. segments", { path: describe(path) });
+  }
+  if (segments.some((s) => !SEGMENT_RE.test(s) || s.endsWith("."))) {
+    throw new BuildLoopError("bad_path", "each path segment is 1–255 of A–Z a–z 0–9 . _ - + @ and does not end in .", { path: describe(path) });
   }
   return segments.join("/");
 }
@@ -448,7 +456,7 @@ export function assignWriter(reg: Worktrees, path: string, agent: string): Workt
   const a = checkId(agent, "agent");
   const wt = entry(reg, p);
   if (wt.writer !== null && wt.writer !== a) {
-    throw new BuildLoopError("worktree_has_writer", `worktree ${wt.path} already has writer ${wt.writer}`, { worktree: wt.path, writer: wt.writer });
+    throw new BuildLoopError("worktree_has_writer", `worktree ${describe(wt.path)} already has writer ${describe(wt.writer)}`, { worktree: describe(wt.path), writer: describe(wt.writer) });
   }
   return put(reg, { ...wt, writer: a });
 }
@@ -465,11 +473,11 @@ export function release(reg: Worktrees, path: string, agent: string): Worktrees 
   ownRegistry(reg);
   const p = normalisePath(path);
   const a = checkId(agent, "agent");
-  if (!Object.hasOwn(reg.entries, fold(p))) throw new BuildLoopError("not_holder", `worktree ${p} is not registered`);
+  if (!Object.hasOwn(reg.entries, fold(p))) throw new BuildLoopError("not_holder", `worktree ${describe(p)} is not registered`);
   const wt = entry(reg, p);
   if (wt.writer === a) return put(reg, { ...wt, writer: null });
   if (wt.readers.includes(a)) return put(reg, { ...wt, readers: wt.readers.filter((r) => r !== a) });
-  throw new BuildLoopError("not_holder", `${a} holds no claim on worktree ${wt.path}`, { worktree: wt.path });
+  throw new BuildLoopError("not_holder", `${describe(a)} holds no claim on worktree ${describe(wt.path)}`, { worktree: describe(wt.path) });
 }
 
 export function markDirty(reg: Worktrees, path: string, dirty: boolean): Worktrees {
@@ -516,7 +524,9 @@ export function isIntegrationPath(path: string): boolean {
   return LOCKFILES_LC.has(base) || (!lower.includes("/") && ROOT_MANIFESTS_LC.has(lower));
 }
 
-export function canWritePath(path: unknown, actor: unknown, integrationOwner: string): boolean {
+export function canWritePath(path: unknown, actor: unknown, integrationOwner: unknown): boolean {
+  // Rule 6: the owner is a checked id (rule 4a), as createSchedule stores it; any other value lets no one write.
+  if (!validId(integrationOwner)) return false;
   let p: string;
   try {
     p = normalisePath(path);
@@ -572,7 +582,7 @@ export function makeHandoff(raw: Handoff): Handoff {
   if (testList.length === 0) throw new BuildLoopError("bad_handoff", `tests must hold 1–${HANDOFF_LIMITS.tests} entries`);
   const tests = testList.map((t, i) => {
     const { command, exitCode } = plainObject(t, ["command", "exitCode"], "bad_handoff", `tests[${i}]`);
-    if (typeof exitCode !== "number" || !Number.isInteger(exitCode) || exitCode < 0 || exitCode > 255) throw new BuildLoopError("bad_handoff", `tests[${i}].exitCode must be an integer 0–255`);
+    if (typeof exitCode !== "number" || !Number.isInteger(exitCode) || exitCode < -2147483648 || exitCode > 4294967295) throw new BuildLoopError("bad_handoff", `tests[${i}].exitCode must be an integer from -2^31 to 2^32-1`);
     return { command: text(command, HANDOFF_LIMITS.command, `tests[${i}].command`), exitCode };
   });
   const summary = text(rawSummary, HANDOFF_LIMITS.summary, "summary");
