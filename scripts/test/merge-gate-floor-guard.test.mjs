@@ -73,7 +73,9 @@ const stubGuard = (report) => async ({ mainSha, sha }) => {
   assert.equal(mainSha, MAIN, "the guard runs against main");
   return { report: { sha, base: MAIN, exit: report.hits?.length ? 1 : report.exit ?? 0, hits: [], ...report }, applyDispositions };
 };
+// A disposed floor guard stays a red non-required check, so GitHub reports the PR "unstable" (GI-3 AT12).
 const redGuard = (over = {}) => fake({
+  pr: { number: 7, state: "open", draft: false, merged: false, mergeable_state: "unstable", changed_files: 1, base: { ref: "main" }, head: { sha: HEAD, repo: { full_name: REPO } } },
   checkRuns: [
     { name: "build", status: "completed", conclusion: "success" },
     { name: "floor-guard", check_suite: { id: 502 }, completed_at: "2026-11-13T09:00:00Z", status: "completed", conclusion: "failure" },

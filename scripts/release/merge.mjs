@@ -332,11 +332,14 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   // 0. GitHub's own verdict under the `main` ruleset (GI-3b design note "GitHub decides eligibility", after the review-round
   //    limit on PR414). Which check runs the ruleset counts (event, superseded suites, the app) is GitHub's rule, never
   //    rebuilt here: Release refuses unless GitHub reports the PR mergeable now. Steps 1-3 stay as Release's own, stricter checks.
-  const MERGEABLE = new Set(["clean", "has_hooks"]);
+  // `unstable` means the ruleset's requirements are met but a non-required check or status is not passing (GitHub reports
+  // `blocked`, `behind` or `dirty` ahead of it); a floor guard disposed of by Keeps (GI-1b) stays such a red check, and
+  // step 1 still judges every non-required check and status itself.
+  const MERGEABLE = new Set(["clean", "has_hooks", "unstable"]);
   if (!MERGEABLE.has(p.mergeable_state)) {
     reasons.push(p.mergeable_state === "unknown" || p.mergeable_state == null
       ? "GitHub has not computed whether the PR is mergeable yet (mergeable_state unknown); run again shortly"
-      : `GitHub reports the PR as "${p.mergeable_state}" under the main ruleset (mergeable_state), not clean`);
+      : `GitHub reports the PR as "${p.mergeable_state}" under the main ruleset (mergeable_state), not mergeable`);
   }
 
   // 1. Green CI on this SHA: at least one check run, all completed, none failed, every required one present.
@@ -363,7 +366,7 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   // must be a success. A superseded run in an older suite (a cancelled job of a re-opened PR's earlier run) no longer
   // counts, and only the newest run is needed, so GitHub's 1,000-suite window on the listing cannot hide what decides.
   // It is read on its own with `filter=all` (Codex PR414-r1), so `filter=latest` cannot choose for us. Runs whose ids
-  // tie for newest (or carry no id) must all succeed (fail closed).
+  // tie for newest, and every run that carries no id, must all succeed (fail closed).
   for (const name of config.requiredCheckRuns) {
     const pin = pins.get(name);
     let found = runs.filter((x) => x.name === name);
@@ -371,7 +374,7 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
       const own = (await allCheckRuns(gh, repo, sha, `check_name=${encodeURIComponent(name)}&filter=all`)).filter((x) => x.name === name && x.app?.id === pin);
       const idOf = (x) => (Number.isInteger(x.id) ? x.id : -1);
       const top = Math.max(-1, ...own.map(idOf));
-      found = own.filter((x) => idOf(x) === top);
+      found = own.filter((x) => idOf(x) === top || !Number.isInteger(x.id));
     }
     if (found.length === 0) reasons.push(pin === undefined ? `required check "${name}" has not reported on the head SHA` : `required check "${name}" has not reported on the head SHA from app ${pin}, as the main ruleset requires`);
     for (const r of found) if (r.conclusion !== "success") red.push({ check: name, suite: r.check_suite?.id, completedAt: r.completed_at, required: true, failed: r.conclusion === "failure", msg: `required check "${name}" is ${r.conclusion ?? r.status}, not success` });

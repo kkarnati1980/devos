@@ -267,6 +267,11 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app, and and its n
   r = await run(f);
   assert.equal(r.code, 1, "two pinned runs with no id: both must succeed");
   assert.ok(r.reasons.includes('required check "ci-gate" is skipped, not success'), r.reasons.join("; "));
+  // A pinned run with no id is never outranked by one with an id: it must succeed too.
+  f = fakeGitHub({ checkRuns: green(pinned({ id: 200 }), pinned({ check_suite: { id: 777 }, conclusion: "neutral" })) });
+  r = await run(f);
+  assert.equal(r.code, 1, "a pinned run with no id beside a newer-id green one");
+  assert.ok(r.reasons.includes('required check "ci-gate" is neutral, not success'), r.reasons.join("; "));
   // Another app's newer run never decides: the newest run *from the pinned app* does.
   f = fakeGitHub({ checkRuns: green(pinned({ id: 200, conclusion: "skipped" }), pinned({ id: 900, app: { id: 999 } })) });
   r = await run(f);
@@ -282,15 +287,22 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app, and and its n
 
 test("AT12 GI-3b: GitHub's own verdict under the main ruleset decides eligibility; Release never rebuilds it (Codex PR414-r3)", async () => {
   const base = fakeGitHub().state.pr;
-  for (const state of ["clean", "has_hooks"]) {
+  for (const state of ["clean", "has_hooks", "unstable"]) {
     const r = await run(fakeGitHub({ pr: { ...base, mergeable_state: state } }));
     assert.equal(r.code, 0, `${state}: ${r.reasons.join("; ")}`);
   }
-  for (const state of ["blocked", "behind", "dirty", "unstable", "draft", "something-new"]) {
+  // "unstable" (a non-required check or status not passing) is GitHub's verdict only on the ruleset: step 1 still refuses
+  // the red non-required check itself.
+  const unstable = fakeGitHub({ pr: { ...base, mergeable_state: "unstable" }, checkRuns: [...fakeGitHub().state.checkRuns, { name: "e2e", status: "completed", conclusion: "failure" }] });
+  const ur = await run(unstable);
+  assert.equal(ur.code, 1, "unstable with a red non-required check");
+  assert.ok(ur.reasons.includes('check "e2e" concluded failure'), ur.reasons.join("; "));
+  assert.equal(merges(unstable).length, 0);
+  for (const state of ["blocked", "behind", "dirty", "draft", "something-new"]) {
     const f = fakeGitHub({ pr: { ...base, mergeable_state: state } });
     const r = await run(f);
     assert.equal(r.code, 1, state);
-    assert.ok(r.reasons.includes(`GitHub reports the PR as "${state}" under the main ruleset (mergeable_state), not clean`), r.reasons.join("; "));
+    assert.ok(r.reasons.includes(`GitHub reports the PR as "${state}" under the main ruleset (mergeable_state), not mergeable`), r.reasons.join("; "));
     assert.equal(merges(f).length, 0);
   }
   for (const state of ["unknown", null, undefined]) {
@@ -309,7 +321,7 @@ test("AT12 GI-3b: GitHub's own verdict under the main ruleset decides eligibilit
     const f = fakeGitHub({ checkRuns: ineligible, pr: { ...base, mergeable_state: "blocked" } });
     const r = await run(f, { dryRun });
     assert.equal(r.code, 1, `dryRun=${dryRun}`);
-    assert.deepEqual(r.reasons, ['GitHub reports the PR as "blocked" under the main ruleset (mergeable_state), not clean']);
+    assert.deepEqual(r.reasons, ['GitHub reports the PR as "blocked" under the main ruleset (mergeable_state), not mergeable']);
     assert.equal(merges(f).length, 0);
   }
 });
