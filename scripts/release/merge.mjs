@@ -83,10 +83,10 @@ export function githubClient({ token, fetchImpl = fetch, timeoutMs = 30_000, ret
   return { call, get };
 }
 
-async function allCheckRuns(gh, repo, sha) {
+async function allCheckRuns(gh, repo, sha, query = "filter=latest") {
   const runs = [];
   for (let page = 1; page <= 20; page++) {
-    const j = await gh.get(`/repos/${repo}/commits/${sha}/check-runs?filter=latest&per_page=100&page=${page}`);
+    const j = await gh.get(`/repos/${repo}/commits/${sha}/check-runs?${query}&per_page=100&page=${page}`);
     runs.push(...(j.check_runs ?? []));
     if (runs.length >= (j.total_count ?? 0) || (j.check_runs ?? []).length === 0) return runs;
   }
@@ -350,10 +350,22 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   // GI-3b (Codex PR409-r1): a check the `main` ruleset pins to an app counts only when that app posted it, as GitHub
   // judges it; a same-named run from any other app is ignored here.
   const pins = rulesetPins(config);
-  // Every same-named run from the pinned app must be a success, so the order GitHub lists them in never decides.
+  // Every same-named run from the pinned app must be a success, so the order GitHub lists them in never decides. A pinned
+  // check is read on its own with `filter=all` (Codex PR414-r1), since `filter=latest` can hide a same-named run in another
+  // check suite; inside one suite only its newest run counts (a re-run attempt supersedes the earlier one).
   for (const name of config.requiredCheckRuns) {
     const pin = pins.get(name);
-    const found = runs.filter((x) => x.name === name && (pin === undefined || x.app?.id === pin));
+    let found = runs.filter((x) => x.name === name && (pin === undefined || x.app?.id === pin));
+    if (pin !== undefined) {
+      const newest = new Map();
+      for (const x of await allCheckRuns(gh, repo, sha, `check_name=${encodeURIComponent(name)}&filter=all`)) {
+        if (x.name !== name || x.app?.id !== pin) continue;
+        const key = Number.isInteger(x.check_suite?.id) ? x.check_suite.id : `no-suite-${x.id}`;
+        const prev = newest.get(key);
+        if (!prev || (Number.isInteger(x.id) ? x.id : -1) > (Number.isInteger(prev.id) ? prev.id : -1)) newest.set(key, x);
+      }
+      found = [...newest.values()];
+    }
     if (found.length === 0) reasons.push(pin === undefined ? `required check "${name}" has not reported on the head SHA` : `required check "${name}" has not reported on the head SHA from app ${pin}, as the main ruleset requires`);
     for (const r of found) if (r.conclusion !== "success") red.push({ check: name, suite: r.check_suite?.id, required: true, failed: r.conclusion === "failure", msg: `required check "${name}" is ${r.conclusion ?? r.status}, not success` });
   }

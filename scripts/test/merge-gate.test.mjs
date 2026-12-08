@@ -46,7 +46,10 @@ function fakeGitHub(over = {}) {
     if (path.startsWith(`/repos/${REPO}/commits/${HEAD}/check-runs`)) {
       const q = new URL(url).searchParams;
       const page = Number(q.get("page"));
-      const list = state.checkRuns;
+      // Codex PR414-r1: as GitHub's default `filter=latest`, `latestHides` keeps only the newest run (highest id) of each
+      // name; `filter=all` returns every run. Without `latestHides` every request sees every run.
+      let list = state.checkRuns;
+      if (state.latestHides && q.get("filter") === "latest") list = list.filter((c) => !list.some((o) => o.name === c.name && o.id > c.id));
       const slice = list.slice((page - 1) * 100, page * 100);
       return reply(200, { total_count: list.length, check_runs: slice });
     }
@@ -245,6 +248,22 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app, and every pin
       assert.equal(merges(f).length, 0);
     }
   }
+  // Codex PR414-r1: `filter=latest` hides an older skipped (or failed) pinned ci-gate in another suite behind a newer green
+  // one; the pinned check is read with `filter=all`, so it still refuses.
+  for (const conclusion of ["skipped", "neutral", "failure"]) {
+    f = fakeGitHub({ latestHides: true, checkRuns: green(pinned({ id: 100, check_suite: { id: 777 }, conclusion }), pinned({ id: 200 })) });
+    r = await run(f);
+    assert.equal(r.code, 1, `a hidden ${conclusion} pinned ci-gate in another suite refuses`);
+    assert.ok(r.reasons.some((x) => x === `required check "ci-gate" is ${conclusion}, not success`), r.reasons.join("; "));
+    assert.ok(f.calls.some((c) => c.path.includes("check-runs?check_name=ci-gate&filter=all")), "read with filter=all");
+  }
+  // Inside one suite the newest run decides: a green re-run attempt supersedes an earlier failed one, and a newer failure
+  // under an older success refuses.
+  f = fakeGitHub({ latestHides: true, checkRuns: green(pinned({ id: 100, conclusion: "failure" }), pinned({ id: 200 })) });
+  r = await run(f);
+  assert.equal(r.code, 0, `a green re-run in the same suite supersedes the failed attempt: ${r.reasons.join("; ")}`);
+  f = fakeGitHub({ checkRuns: green(pinned({ id: 100 }), pinned({ id: 200, conclusion: "failure" })) });
+  assert.equal((await run(f)).code, 1, "a newer failure in the same suite refuses");
   // A realistic green head of GitHub Actions jobs merges, and Release reads no workflow run by id (it judges listings only).
   const actions = (name, suite) => ({ name, app: { id: 15368 }, check_suite: { id: suite }, status: "completed", conclusion: "success", details_url: `https://github.com/${REPO}/actions/runs/${suite}/job/1` });
   f = fakeGitHub({ checkRuns: [actions("build", 701), actions("floor-guard", 702), actions("kk-answers", 503), actions("ci-gate", 503)] });
