@@ -119,9 +119,10 @@ B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || 
 # installer stages is one `hostPaths` accepts (a link swapped in above it since the first check is refused too).
 # Codex PR440-r1 (medium): this check comes before the only change to an existing directory (the `chmod`), so a rejected
 # linked path is never modified, its mode included.
-# Codex PR440-r2, decision "A run is checked against links that exist, and never stages through one that appears" (M3.1): a
-# shell has no openat, so a link root swaps in above `builds` during the run can still get an empty `builds` made through it
-# by the `mkdir -p` above; this check then refuses the run before anything is staged, changed or sent to Docker.
+# Codex PR440-r2, decision "A run is checked against the links each check can see; the launcher refuses the rest" (M3.1): a
+# shell has no openat, so a link root swaps in above `builds` during the run can still get an empty `builds` (or lock file)
+# made through it; a link present here is refused before the `chmod`, the build directory and every Docker call, and a
+# build staged through a link swapped in later gets no catalogue from the launcher (`hostPaths`, AT8).
 real="$(realpath -e "$ROOT/builds" 2>/dev/null)" && [ "$real" = "$P/root/.devos/sandbox/builds" ] || fail setup
 chmod 0700 "$ROOT/builds" 2>/dev/null || fail setup
 # Codex PR437-r1 (3): from before the build directory's `mkdir` until STAGE and BUILD name it, a signal is only recorded
