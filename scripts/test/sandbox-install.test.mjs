@@ -497,7 +497,8 @@ test("AT16v (Codex PR442-r3): a second signal that reaches the removal of the bu
   assert.match(ok.r.stdout, /^sandboxd-install-staged agent=sha256:a{64} egress=sha256:b{64}\n$/);
   nothingInstalled(ok, "final-rm");
   // A failure that ends through `fail` from a check (no local digest) while the same signal reaches the EXIT trap's
-  // removal: one fixed line, exit 1, nothing left (the EXIT trap's own ignore, pre-review of the #442 replacement, low 3).
+  // removal: one fixed line, exit 1, nothing left (a `fail` exit whose removal is signalled; pre-review of the #442
+  // replacement, low 3).
   const nd = setup({ DIGESTS: "none", KILL_AT_RM: "1" });
   assert.equal(nd.r.status, 1, nd.r.stderr);
   assert.equal(nd.r.stderr, "sandboxd-install-failed no-local-digest\n");
@@ -517,7 +518,9 @@ test("AT16s (pre-review of the #442 replacement, medium 1): a signal that reache
   }
   // By source: no command substitution assigns a value without its own fixed failure.
   const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
-  for (const l of src) if (/^[A-Za-z_]+="\$\(/.test(l.trim())) assert.match(l, /\|\| (fail [a-z-]+|return 1)/, l);
+  const assigns = src.filter((l) => /(^|[\s;])[A-Za-z_]+="[^"]*\$\(/.test(l));
+  assert.ok(assigns.length >= 8, `${assigns.length}`);
+  for (const l of assigns) assert.match(l, /\|\| (fail [a-z-]+|return 1)/, l);
 });
 
 // Design note "One boundary for signals, one rule for paths" (M3.1, after Codex PR437-r3).
