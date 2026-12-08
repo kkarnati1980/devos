@@ -59,7 +59,7 @@ type Unstored = Extract<ReviewJobOutcome, { reason: "store_failed" }>["unstored"
  * that failed after the call (the result stays final).
  */
 export type ReviewRunResult =
-  | { status: "succeeded"; verdict: "PASS" | "CHANGES_REQUESTED"; storeErrors: number }
+  | { status: "succeeded"; verdict: "PASS" | "CHANGES_REQUESTED"; storeErrors: number; usage?: ReviewUsage }
   /**
    * A run that already ended (or has no run row): nothing was called and the row's end was not written by this delivery.
    * After a call, a row another actor ended during it (cancelled, limit_hit) is reported as that end; the call's bill
@@ -217,18 +217,19 @@ type Verdict = "PASS" | "CHANGES_REQUESTED";
  */
 const verdictOf = (o: Outcome): Verdict | null => (o.payload.verdict === "PASS" || o.payload.verdict === "CHANGES_REQUESTED" ? o.payload.verdict : null);
 /** The result for a stored verdict whose end this delivery wrote. */
-const storedResult = (v: Verdict | null, storeErrors: number): ReviewRunResult => (v ? { status: "succeeded", verdict: v, storeErrors } : { status: "already_finished", runStatus: "succeeded" });
+const storedResult = (v: Verdict | null, storeErrors: number, usage: ReviewUsage | null): ReviewRunResult => (v ? { status: "succeeded", verdict: v, storeErrors, ...(usage ? { usage } : {}) } : { status: "already_finished", runStatus: "succeeded" });
 /**
  * Whether `settle` still has a write to make before the row's end: telemetry for reported usage, a cost, or the error
  * row. A run another actor ended whose outcome has nothing left to settle (a verdict stored over its own paid error, a
  * bill already written) is left exactly as it is: no claim event is appended for it.
  */
-function hasWork(st: State, errorRow: boolean): boolean {
+function hasWork(st: State, errorRow: boolean, storeErr: boolean): boolean {
   const bill = billOf(st.outcome);
   const isError = st.outcome.type === "error";
   if (st.next === "telemetry" && bill.usage) return true;
   if ((st.next === "telemetry" || st.next === "cost") && bill.usd > 0) return true;
-  if (unstoredOf(st.outcome) && st.next !== "error-row" && st.next !== "end") return true;
+  // An error's paid verdict is work only for a delivery allowed to store it (Codex PR411-r2 (1)); an answer's always is.
+  if (unstoredOf(st.outcome) && (storeErr || !isError) && st.next !== "error-row" && st.next !== "end") return true;
   return isError && errorRow && st.next !== "end";
 }
 /** Run-store writes that failed after the call, and whether this delivery's verdict step stored the paid verdict. */
@@ -287,7 +288,7 @@ const errorTypeOf = (o: Outcome): RunErrorType => (ERROR_TYPES.has(o.payload.err
  * `record` accepts it does the run record `review-stored` and end `succeeded`. Any refusal, `review-verdict-exists`
  * included (another run may hold that commit and round), leaves the error as the run's outcome.
  */
-async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st: State, errs: Errs, finish = true, errorRow = true): Promise<{ seq: number; ended: boolean; outcome: Outcome } | null> {
+async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st: State, errs: Errs, finish = true, errorRow = true, storeErr = true): Promise<{ seq: number; ended: boolean; outcome: Outcome } | null> {
   const { store } = deps;
   const bill = billOf(st.outcome);
   let outcome = st.outcome;
@@ -348,7 +349,10 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
   }
   if (next === "verdict") {
     // A `store_failed` error's paid verdict is retried after its bill and before its error row (Codex PR403-r1).
-    const unstored = outcome.type === "error" ? unstoredOf(outcome) : undefined;
+    // Codex PR411-r2 (1): an error's paid verdict is stored here only by the delivery that logged it, by any delivery
+    // while the row is open (the job continuing), or by KK's retry (`storeRetry`); an ordinary redelivery of an ended row
+    // settles only the bill and replays the logged failure, so the queue dead-letters it again.
+    const unstored = outcome.type === "error" && storeErr ? unstoredOf(outcome) : undefined;
     next = "error-row";
     if (unstored) {
       // A refused store is the outcome (the error stands), not a failed run-store write: it is not counted. A store whose
@@ -595,7 +599,8 @@ async function endedElsewhere(store: RunStore, runId: string, logged?: Outcome, 
  * as its replay will, so the queue never acknowledges one delivery and dead-letters another of the same run.
  */
 function resultOf(o: Outcome, runStatus: "succeeded" | "failed" | "cancelled" | "limit_hit" | "missing", storeErrors = 0): ReviewRunResult {
-  if (o.type === "status" && o.payload.status === STORED && runStatus === "succeeded") return storedResult(verdictOf(o), storeErrors);
+  // Codex PR411-r2 (3): a stored verdict's answer carries the logged usage too, on the first delivery and every replay.
+  if (o.type === "status" && o.payload.status === STORED && runStatus === "succeeded") return storedResult(verdictOf(o), storeErrors, billOf(o).usage);
   const extra = extraOf(o, true);
   // An error that still carries its paid verdict (`unstored`) is the final failure on any ended row (pre-review of the
   // PR408-r2 fix): the queue dead-letters it, so KK's retry can store the verdict and the head never needs a second paid
@@ -693,7 +698,8 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
   const unstored = unstoredOf(st.outcome);
   // The bill (and a paid verdict) is settled whatever the row's status (a row ended by another actor must not lose a paid
   // review's telemetry or cost); the end is written only for an open row, conditionally.
-  if (run.status !== "succeeded" && (hasWork(st, run.status !== "failed") || open)) {
+  const storeErr = open || storeRetry;
+  if (run.status !== "succeeded" && (hasWork(st, run.status !== "failed", storeErr) || open)) {
     // A pending answer (not yet stored) reports, as the first delivery does, the failure that keeps its verdict
     // (`review-store_failed`) until a store accepts it; the result is then read from the outcome `settle` recorded.
     const reason = isError ? reasonOf(st.outcome) : unstored ? "review-store_failed" : STORED;
@@ -704,7 +710,7 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
       return incompleteOf(st.outcome, outcome, reason, 1);
     }
     // A row already ended `failed` has its error row (whoever ended it wrote that first), so only the bill is settled.
-    const done = await settle(deps, runId, run.projectId, { ...st, seq: st.seq + 1 }, errs, open, run.status !== "failed");
+    const done = await settle(deps, runId, run.projectId, { ...st, seq: st.seq + 1 }, errs, open, run.status !== "failed", storeErr);
     if (done === null) return errs.stored ? incompleteOf(st.outcome, "succeeded", STORED, errs.n) : incompleteOf(st.outcome, outcome, reason, errs.n);
     // Design note "Only an open run is ended", (3): the delivery that wrote the end reports the outcome it recorded, read
     // from the event, exactly as the first delivery would have. `already_finished` only when this delivery wrote no end.
@@ -739,7 +745,15 @@ async function storeUnstored(deps: ReviewRunDeps, runId: string, seq: number, lo
   // the verdict, and a later retry is refused `review-verdict-exists`, storing nothing twice), so its failure changes
   // nothing the result reports: the row's end, which this delivery did not write.
   const stored = { status: STORED, headSha: unstored.headSha, round: unstored.round, verdict: unstored.verdict.verdict, bill: { usage, usd: 0, tag }, billed: true };
-  try { await store.appendEvent({ runId, seq: seq + 1, ts: Date.now(), type: "status", payload: stored }); } catch { /* see above */ }
+  // Codex PR411-r2 (2): the retry is acknowledged only once the log says the verdict is stored. A failed append is read
+  // back (a commit with its reply lost is this very event); otherwise the answer is `incomplete`, so the queue delivers
+  // the same retry job again: its store is then refused `review-verdict-exists`, read back by content as this run's own,
+  // and the event is appended again. The log never keeps reporting a failure whose verdict the store holds.
+  try { await store.appendEvent({ runId, seq: seq + 1, ts: Date.now(), type: "status", payload: stored }); } catch {
+    let ev: RunEvent | null = null;
+    try { ev = await store.lastEvent(runId); } catch { ev = null; }
+    if (!(ev && ev.seq === seq + 1 && ev.type === "status" && sameJson(ev.payload, stored))) return { status: "incomplete", outcome: "succeeded", reason: STORED, storeErrors: 1, ...(usage ? { usage } : {}) };
+  }
   return { status: "already_finished", runStatus: endedAs };
 }
 
