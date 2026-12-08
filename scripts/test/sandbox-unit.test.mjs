@@ -13,23 +13,30 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 const text = readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8");
 const lines = text.split("\n");
 const live = lines.filter((l) => l && !l.startsWith("#"));
+// Pre-review (low 3): keys systemd reads only in [Service] are checked there, never anywhere in the file.
+const at = lines.indexOf("[Service]");
+const end = lines.findIndex((l, k) => k > at && /^\[.*\]$/.test(l));
+const service = lines.slice(at + 1, end === -1 ? undefined : end).filter((l) => l && !l.startsWith("#"));
 const DIR = "/run/devos-sandbox";
 const CHECK = `ExecStartPre=/bin/sh -c 'n=$$(/usr/bin/find ${DIR} -mindepth 1 -maxdepth 1 -printf x) && test -z "$$n"'`;
 
 test("c2-b-ii-a-1b-i-u (Codex PR432-r3 (1)): the directory's owner and mode are systemd's, never set by a start command", () => {
   // systemd applies Group= and RuntimeDirectoryMode= to the RuntimeDirectory before every service command.
+  assert.ok(at !== -1);
   assert.deepEqual(live.filter((l) => /^(User|Group)=/.test(l)), ["Group=devos-sandbox"]);
-  for (const l of ["RuntimeDirectory=devos-sandbox", "RuntimeDirectoryMode=2750", "RuntimeDirectoryPreserve=no", "UMask=0077"]) assert.ok(live.includes(l), l);
+  assert.ok(service.includes("Group=devos-sandbox"));
+  for (const l of ["RuntimeDirectory=devos-sandbox", "RuntimeDirectoryMode=2750", "RuntimeDirectoryPreserve=no", "UMask=0077"]) assert.ok(service.includes(l), l);
   // No command of the unit changes an owner or a mode (systemd would undo it before the next command anyway).
   assert.ok(!live.some((l) => /^Exec/.test(l) && /\b(chgrp|chown|chmod)\b/.test(l)));
 });
 
 test("c2-b-ii-a-1b-i-u (Codex PR432-r2 (1)): every start strips the directory's ACLs and refuses any entry, before the launcher", () => {
-  assert.deepEqual(live.filter((l) => l.startsWith("ExecStartPre=")), [`ExecStartPre=/usr/bin/setfacl -b ${DIR}`, CHECK]);
+  assert.deepEqual(service.filter((l) => l.startsWith("ExecStartPre=")), [`ExecStartPre=/usr/bin/setfacl -b ${DIR}`, CHECK]);
   const exec = live.filter((l) => l.startsWith("ExecStart="));
   assert.equal(exec.length, 1);
   assert.ok(lines.findLastIndex((l) => l.startsWith("ExecStartPre=")) < lines.indexOf(exec[0]));
-  assert.ok(!live.some((l) => l.startsWith("ExecStartPost=")));
+  // Pre-review (nit 5): systemd re-chowns the directory tree before every command, so no command runs after the start.
+  assert.ok(!live.some((l) => /^Exec(StartPost|Reload|Stop|StopPost)=/.test(l)));
 });
 
 test("c2-b-ii-a-1b-i-u (Codex PR432-r3 (2)): the emptiness check counts entries, so no name hides one, and fails closed", () => {
