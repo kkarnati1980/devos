@@ -45,6 +45,9 @@ ROOT="$P/root/.devos/sandbox"
 UNIT="$P/etc/systemd/system/devos-sandboxd.service"
 # The link `systemctl enable` makes for the unit's `WantedBy=multi-user.target`; the halt proves it gone.
 WANTS="$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"
+# Codex PR432-r1 (1), design note "No restart can pass for the first start": a runtime drop-in (`Restart=no`) holds for the
+# whole start proof, so the launcher this install starts is the only one there can be until the proof ends.
+DROPIN="$P/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf"
 # Pre-review 1 (low): the lock lives in root's own directory, never in the world-writable /run/lock.
 LOCK="$P/root/.devos/sandboxd-install.lock"
 # Codex PR424-r1 (3), design note "The installer and the launcher name one daemon": every Docker call here uses the
@@ -67,7 +70,9 @@ trap '' PIPE
 # stderr is duplicated once, here, as fd 8, and `say` writes only to it (best effort: a closed stderr leaves no fd 8).
 # (Bash, not in POSIX mode, keeps running when this redirection fails: a closed stderr leaves fd 8 unset.)
 exec 8>&2 || true
-say() { printf '%s\n' "$1" >&8 2>/dev/null || true; }
+# Codex PR432-r1 (3): a write to a full stderr pipe whose reader stays open would block a builtin `printf` for ever, before
+# the halt; so each fixed line is written by an external printf under a time limit (best effort, as before).
+say() { timeout --kill-after=1 5 printf '%s\n' "$1" >&8 2>/dev/null || true; }
 # Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
 fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; [ "$HALT" = 0 ] || halt; exit 1; }
 # Runs a Docker call with a time limit; its output is never printed (it could quote image config).
@@ -119,7 +124,7 @@ halt() {
   local stop_ok=0 load rc
   if stopped; then INSTALLED=0; stop_ok=1; fi
   sc disable devos-sandboxd
-  rm -f "$UNIT" "$UNIT.tmp" "$WANTS" 2>/dev/null
+  rm -f "$UNIT" "$UNIT.tmp" "$WANTS" "$DROPIN" "$DROPIN.tmp" 2>/dev/null
   sc daemon-reload
   load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)"; rc=$?
   # Compared raw (pre-review of the PR430-r1 fix, low 2): only the exact answer counts, never one that normalises to it.
@@ -274,8 +279,15 @@ mkdir -p "$(dirname "$UNIT")" 2>/dev/null || fail unit
 REC="$ROOT/installed-build"
 if [ -e "$REC" ] || [ -L "$REC" ]; then [ -f "$REC" ] && [ ! -L "$REC" ] || fail record; fi
 PREV_BUILD=""
-if [ -f "$REC" ]; then PREV_BUILD="$(head -c 64 "$REC" 2>/dev/null | tr -cd 'a-z0-9-')" || fail record; fi
-[[ "$PREV_BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || PREV_BUILD=""
+# Codex PR432-r1 (4): the record names a build only when its whole content is exactly one build id and a newline (26
+# bytes); nothing is stripped or cut to make it fit, so a malformed record names no build and no tag is released by it.
+if [ -f "$REC" ]; then
+  recsize="$(wc -c <"$REC" 2>/dev/null)" || fail record
+  if [ "$recsize" = 26 ]; then PREV_BUILD="$(head -c 26 "$REC" 2>/dev/null | tr -d '\000')" || fail record; fi
+fi
+# Pre-review of the PR432-r1 fix (low 2): a command substitution drops NUL bytes, so the file is also compared byte for
+# byte with the id it would name and a newline.
+[[ "$PREV_BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] && printf '%s\n' "$PREV_BUILD" | cmp -s - "$REC" || PREV_BUILD=""
 HALT=1
 # Pre-review 2 (low) and Codex PR424-r1 (4): a stop that failed may leave the old launcher serving, and its socket would
 # pass the check below; so a failed stop fails the install, and the state must then read exactly `inactive` or `failed`.
@@ -290,6 +302,10 @@ if [ -e "$RUNDIR" ] || [ -L "$RUNDIR" ]; then
   ext="$(timeout --kill-after=10 30 "$GETFACL" -s -c -p "$RUNDIR" 2>/dev/null)" || fail run-dir-acl-unreadable
   [ -z "$(printf '%s' "$ext" | tr -d '[:space:]')" ] || fail run-dir-acl
 fi
+# Codex PR432-r1 (2), decision B: `/run`'s default ACL is read again after the stop, right before systemd makes the
+# RuntimeDirectory afresh from it (the check before the builds may be minutes old); a default ACL now halts.
+acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
+[ -z "$(printf '%s' "$acl" | tr -d '[:space:]')" ] || fail run-default-acl
 # A socket the stopped launcher left is never taken for the new one's.
 rm -f "$SOCKET" 2>/dev/null || fail stop
 { install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" && mv -f "$UNIT.tmp" "$UNIT"; } 2>/dev/null || fail unit
@@ -299,7 +315,19 @@ swap() {
   chmod 0700 "$ROOT"
 }
 swap 2>/dev/null || fail swap
+# `RestartForceExitStatus=` (empty) too, since it restarts whatever `Restart=` says.
+{ mkdir -p "$(dirname "$DROPIN")" && printf '[Service]\nRestart=no\nRestartForceExitStatus=\n' > "$DROPIN.tmp" && mv -fT "$DROPIN.tmp" "$DROPIN"; } 2>/dev/null || fail unit
 sc daemon-reload || fail daemon-reload
+# Pre-review of the PR432-r1 fix (medium): another drop-in that sorts later (an operator's `override.conf` in /etc, a
+# type-wide `service.d/`) would win over this one, so the policy systemd will use is read back before the start: exactly
+# `Restart=no` and an empty `RestartForceExitStatus`, else the install halts (nothing has started yet).
+policy="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Restart -p RestartForceExitStatus devos-sandboxd 2>/dev/null)" || fail restart-policy
+# Read by name (systemd prints properties in its own order, not the order asked); each must appear exactly once.
+pr="" pf="" nr=0 nf=0
+while IFS= read -r line; do
+  case "$line" in Restart=*) pr="${line#Restart=}"; nr=$((nr + 1)) ;; RestartForceExitStatus=*) pf="${line#*=}"; nf=$((nf + 1)) ;; esac
+done <<<"$policy"
+[ "$nr" = 1 ] && [ "$nf" = 1 ] && [ "$pr" = no ] && [ -z "$pf" ] || fail restart-policy
 # PR424-r3 (2): from here a launcher may run from this install's tags, so the EXIT trap keeps them unless the halt proves
 # that launcher stopped.
 INSTALLED=1
@@ -350,6 +378,12 @@ until [ -S "$SOCKET" ]; do
 done
 [ "$(live)" = "$FIRST" ] || fail start-exited
 answers || fail start-unanswered
+[ "$(live)" = "$FIRST" ] || fail start-exited
+# The proof is over: the drop-in goes, and after the reload systemd must answer `Restart=always` for the same launcher
+# (a reload changes neither the main PID nor the invocation ID).
+{ rm -f "$DROPIN" && [ ! -e "$DROPIN" ]; } 2>/dev/null || fail restart-policy
+sc daemon-reload || fail restart-policy
+[ "$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Restart --value devos-sandboxd 2>/dev/null)" = always ] || fail restart-policy
 [ "$(live)" = "$FIRST" ] || fail start-exited
 # Codex PR424-r1 (6): the build record is part of the install: written (temp file, then rename) while a failure still
 # halts, so no install reports success without it.

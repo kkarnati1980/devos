@@ -121,6 +121,19 @@ fi
 if [ "$1" = daemon-reload ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && [ -e "${dir}/enabled" ]; then [ -n "$FAIL_LATE_RELOAD" ] && exit 1; touch "${dir}/reloaded"; fi
 [ "$1" = disable ] && rm -f "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"
 if [ "$1" = show ]; then
+  # Restart (Codex PR432-r1 (1)): \`no\` while the install's runtime drop-in is there; RESTART_POLICY forces the answer.
+  # The read before the start asks for both properties (not \`--value\`); PRE_POLICY replaces that answer (an operator's
+  # later-sorting drop-in), in systemd's own order.
+  if [ "$3" = Restart ] && [ "$4" = -p ]; then
+    [ -n "$PRE_POLICY" ] && { printf '%b' "$PRE_POLICY"; exit 0; }
+    if [ -e "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ]; then printf 'RestartForceExitStatus=\nRestart=no\n'; else printf 'RestartForceExitStatus=\nRestart=always\n'; fi
+    exit 0
+  fi
+  if [ "$3" = Restart ]; then
+    [ -n "$RESTART_POLICY" ] && { printf '%s\n' "$RESTART_POLICY"; exit 0; }
+    [ -e "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ] && echo no || echo always
+    exit 0
+  fi
   # LoadState (Codex PR430-r1 (1)): \`not-found\` while the unit has no file. LOAD_STATE / LOAD_STATE_RC force the answer the
   # halt reads back once its removal is done (the unit was enabled and its file is gone).
   if [ "$3" = LoadState ]; then
@@ -138,6 +151,8 @@ if [ "$1" = show ]; then
   # while the installer waits). NRESTARTS is a counter carried over from before (Codex PR430-r2 (2)), which proves nothing.
   # SNAPSHOT_RC makes the call fail.
   [ -n "$SNAPSHOT_RC" ] && exit "$SNAPSHOT_RC"
+  # Whether the install's drop-in was in place at each snapshot (pre-review of the PR432-r1 fix, low 3).
+  [ -e "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ] && echo 1 >> "${dir}/dropin-snaps" || echo 0 >> "${dir}/dropin-snaps"
   if [ -e "${dir}/active" ]; then a=active; ss=running; pid=4242; else a=inactive; ss=dead; pid=0; fi
   n="\${NRESTARTS:-0}"
   inv=${"a".repeat(32)}
@@ -166,6 +181,7 @@ if [ "$1" = enable ]; then mkdir -p "$(dirname "${path.join(prefix, "etc/systemd
 if [ "$1" = enable ] && [ -n "$UNIT_STUCK" ]; then rm -f "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}"; mkdir -p "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}/x"; fi
 if [ "$1" = enable ] && [ -n "$WANTS_STUCK" ]; then rm -f "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"; mkdir -p "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}/x"; fi
 [ "$1" = enable ] && touch "${dir}/enabled"
+[ "$1" = enable ] && [ -f "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ] && cp "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" "${dir}/dropin-at-enable"
 # The fake launcher (Codex PR430-r1 (2)) listens on the socket and answers an empty request as launcher.ts does;
 # SOCKET_SILENT binds the socket and closes it (a socket file with no listener), SOCKET_GARBLED is the answer line instead.
 if [ "$1" = enable ] && [ -z "$START_EXITS" ]; then
@@ -183,7 +199,7 @@ exit 0
 `);
   // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default).
   // With -s (the RuntimeDirectory's extended entries, Codex PR426-r2 (1)) it prints RUNDIR_ACL_OUT instead.
-  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
+  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\nif [ -n "$ACL_LATE" ] && [ "$1" = -d ]; then n=$(cat "${log}.acl" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${log}.acl"; [ $n -ge 2 ] && { printf 'default:user:nobody:rwx\\n'; exit 0; }; fi\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
   // A fake install(1): KILL_AT_INSTALL sends SIGTERM to the installer while it installs the unit inside a group whose
   // stderr goes to /dev/null (pre-review 3 of c2-b-ii-a-1b-i, medium); otherwise it is the real install.
   writeFileSync(path.join(bin, "install"), `#!/bin/sh\n[ -n "$KILL_AT_INSTALL" ] && kill -TERM "$PPID" && sleep 1\nexec /usr/bin/install "$@"\n`);
@@ -227,7 +243,8 @@ test("c2-b-ii-a: a good install builds from the pinned bases, pins the local dig
   // PR424-r1 fix, high) comes before the images are checked.
   assert.ok(at(/^systemctl /) > at(/^docker image inspect/));
   // The start is the last call that changes the service; only state reads (`is-active`, `show`) follow it (PR424-r1 (4)/(5)).
-  assert.equal(calls.filter((c) => c.startsWith("systemctl") && !/^systemctl (is-active|show) /.test(c)).at(-1), "systemctl enable --now devos-sandboxd");
+  // Codex PR432-r1 (1): only the reload that drops the install's `Restart=no` follows it.
+  assert.deepEqual(calls.filter((c) => c.startsWith("systemctl") && !/^systemctl (is-active|show) /.test(c)).slice(-2), ["systemctl enable --now devos-sandboxd", "systemctl daemon-reload"]);
   assert.ok(at(/^systemctl enable/) > at(/^systemctl daemon-reload/));
   assert.ok(!calls.some((c) => /^docker (push|pull)/.test(c)));
   const cat = JSON.parse(readFileSync(path.join(root, "catalogue.json"), "utf8"));
@@ -702,7 +719,8 @@ test("c2-b-ii-a-1b-i (Codex PR430-r1 (2)): a start is proved by the launcher's a
   assert.equal(ok.r.status, 0, ok.r.stderr);
   assert.ok(existsSync(path.join(ok.root, "../../../../answered")));
   const sc = sysCalls(ok.calls);
-  assert.deepEqual(sc.slice(-3), [snap, snap, snap]);
+  // The two snapshots around the answer, then the drop-in's reload, its read-back and one more snapshot (Codex PR432-r1 (1)).
+  assert.deepEqual(sc.slice(-5), [snap, snap, "systemctl daemon-reload", "systemctl show -p Restart --value devos-sandboxd", snap]);
   assert.ok(!sc.some((c) => /NRestarts/.test(c)));
   // A restart counter carried over from before this start (Codex PR430-r2 (2)) never fails a healthy launcher.
   const carried = setup({ NRESTARTS: "3" }, seedPrevious);
@@ -830,4 +848,58 @@ test("c2-b-ii-a-1b-i-t: stale staging a killed install left is swept before this
   for (const n of [".stage-AAAAAA", ".stage-BBBBBB"]) assert.throws(() => lstatSync(path.join(s.root, n)), { code: "ENOENT" });
   assert.deepEqual(readdir(s.root), ["app", "catalogue.json", "installed-build", "node"]);
   assert.equal(readFileSync(path.join(s.root, "../keep/y"), "utf8"), "y");
+});
+
+test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (2)): a default ACL on /run that appears during staging halts after the stop", { timeout: 60_000 }, () => {
+  const s = setup({ ACL_LATE: "1" });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed run-default-acl\nsandboxd-install-halted\n");
+  assert.equal(s.calls.filter((c) => /^getfacl -d -c -p .*\/run$/.test(c)).length, 2);
+  const at = (re) => s.calls.findIndex((c) => re.test(c));
+  assert.ok(at(/^systemctl stop /) < s.calls.findLastIndex((c) => /^getfacl -d /.test(c)));
+  assert.ok(!s.calls.some((c) => c.startsWith("systemctl enable")));
+});
+
+test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (4)): a malformed build record names no build, so no tag is released by it", { timeout: 120_000 }, () => {
+  for (const body of [`${OLD}\0`, `${OLD.slice(0, 5)}\0${OLD.slice(5)}`, `${OLD}!\n`, `x${OLD}\n`, `${OLD}`, `${OLD}\n\n`, `${OLD.toUpperCase()}\n`]) {
+    const s = setup({}, (prefix) => { seedPrevious(prefix); writeFileSync(path.join(prefix, "root/.devos/sandbox/installed-build"), body); });
+    assert.equal(s.r.stderr, "", JSON.stringify(body));
+    assert.equal(s.r.status, 0, s.r.stderr);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes(OLD)), JSON.stringify(body));
+  }
+  // The well-formed record still releases the previous install's tags after a good install.
+  const ok = setup({}, seedPrevious);
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+  assert.ok(ok.calls.includes(`docker rmi ghcr.io/devos/sandbox-agent:${OLD} ghcr.io/devos/sandbox-egress:${OLD}`));
+});
+
+test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (1)): no restart can pass for the first start: Restart=no holds for the whole proof", { timeout: 120_000 }, () => {
+  const s = setup();
+  assert.equal(s.r.status, 0, s.r.stderr);
+  const dir = path.join(s.root, "../../../..");
+  assert.equal(readFileSync(path.join(dir, "dropin-at-enable"), "utf8"), "[Service]\nRestart=no\nRestartForceExitStatus=\n");
+  // Every snapshot of the proof saw the drop-in; only the one after its removal did not.
+  const snaps = readFileSync(path.join(dir, "dropin-snaps"), "utf8").trim().split("\n");
+  assert.ok(snaps.length >= 4);
+  assert.deepEqual(snaps, [...Array(snaps.length - 1).fill("1"), "0"]);
+  // The policy is read back as `Restart=no` with no forced exit status before the start.
+  assert.ok(s.calls.findIndex((c) => c === "systemctl show -p Restart -p RestartForceExitStatus devos-sandboxd") < s.calls.findIndex((c) => c.startsWith("systemctl enable")));
+  // A later-sorting drop-in that wins (Restart=always), or a forced exit status, halts before anything starts.
+  for (const pre of ["Restart=always\\nRestartForceExitStatus=\\n", "RestartForceExitStatus=1\\nRestart=no\\n", "Restart=no\\n", ""]) {
+    const won = setup({ PRE_POLICY: pre || "\\c" });
+    assert.equal(won.r.status, 1, pre);
+    assert.equal(won.r.stderr, "sandboxd-install-failed restart-policy\nsandboxd-install-halted\n", pre);
+    assert.ok(!won.calls.some((c) => c.startsWith("systemctl enable")), pre);
+  }
+  assert.ok(!existsSync(path.join(s.root, "../../../run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")));
+  const at = (re) => s.calls.findLastIndex((c) => re.test(c));
+  // The drop-in goes only after the launcher answered, and the policy is read back as `always` before the record.
+  assert.ok(at(/^systemctl show -p Restart --value /) > at(/^systemctl daemon-reload/));
+  assert.ok(s.calls.findIndex((c) => /^systemctl show -p Restart --value /.test(c)) > s.calls.findIndex((c) => c.startsWith("systemctl enable")));
+  // A policy that does not read back as `always` halts and writes no record.
+  const stuck = setup({ RESTART_POLICY: "no" });
+  assert.equal(stuck.r.status, 1);
+  assert.equal(stuck.r.stderr, "sandboxd-install-failed restart-policy\nsandboxd-install-halted\n");
+  assert.ok(!existsSync(path.join(stuck.root, "installed-build")));
+  assert.ok(!existsSync(path.join(stuck.root, "../../../run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")));
 });
