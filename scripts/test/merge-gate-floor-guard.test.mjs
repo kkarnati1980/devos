@@ -25,7 +25,7 @@ const passComment = (extraSummary = "", { sha = HEAD, label = "PR7-r2", user = W
 
 function fake(over = {}) {
   const state = {
-    pr: { number: 7, state: "open", draft: false, merged: false, changed_files: 1, base: { ref: "main" }, head: { sha: HEAD, repo: { full_name: REPO } } },
+    pr: { number: 7, state: "open", draft: false, merged: false, mergeable_state: "clean", changed_files: 1, base: { ref: "main" }, head: { sha: HEAD, repo: { full_name: REPO } } },
     files: [{ filename: "apps/api/src/x.ts", status: "modified" }],
     comments: [passComment()],
     checkRuns: [

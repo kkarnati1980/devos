@@ -14,7 +14,7 @@ const WATCHER = { login: "kkarnati1980" };
 // A fake GitHub. `state` is mutated per test; every request is recorded.
 function fakeGitHub(over = {}) {
   const state = {
-    pr: { number: 7, state: "open", draft: false, merged: false, changed_files: 1, base: { ref: "main" }, head: { sha: HEAD, repo: { full_name: REPO } } },
+    pr: { number: 7, state: "open", draft: false, merged: false, mergeable_state: "clean", changed_files: 1, base: { ref: "main" }, head: { sha: HEAD, repo: { full_name: REPO } } },
     files: [{ filename: "apps/api/src/x.ts", status: "modified" }],
     comments: [],
     checkRuns: [
@@ -223,7 +223,7 @@ test("AT10 GI-3b: required-checks.json mirrors the main ruleset exactly, and the
   assert.deepEqual([...rulesetPins(DEFAULT_CONFIG)], [["ci-gate", 15368]], "only ci-gate is pinned to an app");
 });
 
-test("AT11 GI-3b: a ruleset-pinned check counts only from its app, and its newest run decides, as the ruleset judges it (Codex PR409-r1, PR414-r1, PR414-r2)", async () => {
+test("AT11 GI-3b: a ruleset-pinned check counts only from its app, and and its newest run must succeed; eligibility is GitHub's, AT12 (Codex PR409-r1, PR414-r1, PR414-r2)", async () => {
   const green = (...over) => [
     { name: "build", status: "completed", conclusion: "success" },
     { name: "floor-guard", status: "completed", conclusion: "success" },
@@ -278,6 +278,40 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app, and its newes
   r = await run(f);
   assert.equal(r.code, 0, r.reasons.join("; "));
   assert.equal(f.calls.filter((c) => /\/actions\/runs\/\d+$/.test(c.path)).length, 0, "no direct run read");
+});
+
+test("AT12 GI-3b: GitHub's own verdict under the main ruleset decides eligibility; Release never rebuilds it (Codex PR414-r3)", async () => {
+  const base = fakeGitHub().state.pr;
+  for (const state of ["clean", "has_hooks"]) {
+    const r = await run(fakeGitHub({ pr: { ...base, mergeable_state: state } }));
+    assert.equal(r.code, 0, `${state}: ${r.reasons.join("; ")}`);
+  }
+  for (const state of ["blocked", "behind", "dirty", "unstable", "draft", "something-new"]) {
+    const f = fakeGitHub({ pr: { ...base, mergeable_state: state } });
+    const r = await run(f);
+    assert.equal(r.code, 1, state);
+    assert.ok(r.reasons.includes(`GitHub reports the PR as "${state}" under the main ruleset (mergeable_state), not clean`), r.reasons.join("; "));
+    assert.equal(merges(f).length, 0);
+  }
+  for (const state of ["unknown", null, undefined]) {
+    const f = fakeGitHub({ pr: { ...base, mergeable_state: state } });
+    const r = await run(f);
+    assert.equal(r.code, 1, String(state));
+    assert.ok(r.reasons.includes("GitHub has not computed whether the PR is mergeable yet (mergeable_state unknown); run again shortly"), r.reasons.join("; "));
+    assert.equal(merges(f).length, 0);
+  }
+  // Codex PR414-r3: a green ci-gate that the ruleset does not count (a workflow_dispatch job, or one in a superseded suite)
+  // is listed for the head and looks green to every listing Release reads; GitHub says "blocked", so Release refuses, and
+  // the dry run does not report it ready.
+  const ineligible = [{ name: "build", status: "completed", conclusion: "success" }, { name: "floor-guard", status: "completed", conclusion: "success" },
+    { id: 900, name: "ci-gate", app: { id: 15368 }, check_suite: { id: 990 }, status: "completed", conclusion: "success" }];
+  for (const dryRun of [true, false]) {
+    const f = fakeGitHub({ checkRuns: ineligible, pr: { ...base, mergeable_state: "blocked" } });
+    const r = await run(f, { dryRun });
+    assert.equal(r.code, 1, `dryRun=${dryRun}`);
+    assert.deepEqual(r.reasons, ['GitHub reports the PR as "blocked" under the main ruleset (mergeable_state), not clean']);
+    assert.equal(merges(f).length, 0);
+  }
 });
 
 test("AT6 a required check run (e.g. the CI aggregator or floor guard once listed) must report success", async () => {
@@ -421,7 +455,7 @@ test("DEVOS-212: allStatuses pages the /statuses list and keeps creator; codexPa
 test("K11 (DEVOS-239 part b) the CLI reads KK's answers from Linear with LINEAR_READ_KEY for the PR's issue; without the key it reads none and still judges", async () => {
   const LKEY = "test-linear-key-not-real";
   const SHA40 = HEAD;
-  const g = fakeGitHub({ pr: { number: 7, state: "open", draft: false, merged: false, changed_files: 1, base: { ref: "main" }, body: "Fixes DEVOS-7", head: { sha: HEAD, ref: "kishore/devos-7-x", repo: { full_name: REPO } } } });
+  const g = fakeGitHub({ pr: { number: 7, state: "open", draft: false, merged: false, mergeable_state: "clean", changed_files: 1, base: { ref: "main" }, body: "Fixes DEVOS-7", head: { sha: HEAD, ref: "kishore/devos-7-x", repo: { full_name: REPO } } } });
   const linear = [];
   const fetchImpl = async (url, init) => {
     if (url === "https://api.linear.app/graphql") {

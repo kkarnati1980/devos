@@ -329,6 +329,15 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
   if (p.draft) reasons.push("PR is a draft");
   if (p.base?.ref !== config.baseBranch) reasons.push(`base is ${p.base?.ref}, not ${config.baseBranch}`);
   if (p.head?.repo?.full_name !== repo) reasons.push(`head is in ${p.head?.repo?.full_name ?? "a deleted repo"}, not ${repo}`);
+  // 0. GitHub's own verdict under the `main` ruleset (GI-3b design note "GitHub decides eligibility", after the review-round
+  //    limit on PR414). Which check runs the ruleset counts (event, superseded suites, the app) is GitHub's rule, never
+  //    rebuilt here: Release refuses unless GitHub reports the PR mergeable now. Steps 1-3 stay as Release's own, stricter checks.
+  const MERGEABLE = new Set(["clean", "has_hooks"]);
+  if (!MERGEABLE.has(p.mergeable_state)) {
+    reasons.push(p.mergeable_state === "unknown" || p.mergeable_state == null
+      ? "GitHub has not computed whether the PR is mergeable yet (mergeable_state unknown); run again shortly"
+      : `GitHub reports the PR as "${p.mergeable_state}" under the main ruleset (mergeable_state), not clean`);
+  }
 
   // 1. Green CI on this SHA: at least one check run, all completed, none failed, every required one present.
   //    Red results are collected with the check or workflow they belong to, so a floor guard disposed of by
