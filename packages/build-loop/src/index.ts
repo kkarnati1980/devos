@@ -43,14 +43,27 @@ function byIndex<T, U>(arr: readonly T[], f: (v: T, i: number) => U): U[] {
 
 // Rule 10 (design note, Codex PR435-r1/r2): schedules and registries are accepted only when this package made
 // them. Each is frozen when made and recorded here, so no function ever reads a hand-built or caller-mutated state.
-const MINTED = new WeakSet<object>();
-function mint<T extends object>(value: T): T {
+const SCHEDULES = new WeakSet<object>();
+const REGISTRIES = new WeakSet<object>();
+function mint<T extends object>(kind: WeakSet<object>, value: T): T {
   deepFreeze(value);
-  MINTED.add(value);
+  kind.add(value);
   return value;
 }
-function isMinted(value: unknown): boolean {
-  return value !== null && typeof value === "object" && MINTED.has(value);
+function isMinted(kind: WeakSet<object>, value: unknown): boolean {
+  return value !== null && typeof value === "object" && kind.has(value);
+}
+
+/**
+ * Rule 10: caller data is snapshotted to plain data once (structuredClone reads every getter once and refuses a
+ * Proxy or a function), so no length, field or iterator can change between a check and its use.
+ */
+function snapshot<T>(value: T, code: BuildLoopErrorCode, what: string): T {
+  try {
+    return structuredClone(value);
+  } catch {
+    throw new BuildLoopError(code, `${what} must be plain data`);
+  }
 }
 
 function deepFreeze<T>(value: T): T {
@@ -104,7 +117,7 @@ export interface Plan {
 
 export function planModules(input: PlanInput): Plan {
   try {
-    return planInner(input);
+    return planInner(snapshot(input, "bad_input", "plan input"));
   } catch (e) {
     if (e instanceof BuildLoopError && !(e instanceof PlanError)) throw new PlanError(e.code, e.message, { ...e.detail });
     throw e;
@@ -215,7 +228,9 @@ export interface Assignment {
   readonly branch: string;
 }
 
-export function createSchedule(input: PlanInput, options: ScheduleOptions = {}): Schedule {
+export function createSchedule(input: PlanInput, rawOptions: ScheduleOptions = {}): Schedule {
+  if (rawOptions === null || typeof rawOptions !== "object") throw new BuildLoopError("bad_input", "options must be an object");
+  const options = snapshot(rawOptions, "bad_input", "options");
   const plan = planModules(input); // rule 1: the plan fails before any state exists
   const lanes = options.lanes === undefined ? DEFAULT_LANES : options.lanes;
   if (typeof lanes !== "number" || !Number.isInteger(lanes) || lanes < 1 || lanes > MAX_LANES) {
@@ -224,7 +239,7 @@ export function createSchedule(input: PlanInput, options: ScheduleOptions = {}):
   const owner = checkId(options.integrationOwner ?? "release", "integration owner");
   const status: Record<string, ModuleStatus> = {};
   for (const id of plan.order) status[id] = "pending";
-  return mint({ plan, status, lanes: Array.from({ length: lanes }, () => null), integrationOwner: owner });
+  return mint(SCHEDULES, { plan, status, lanes: Array.from({ length: lanes }, () => null), integrationOwner: owner });
 }
 
 export const worktreeFor = (moduleId: string): string => `worktrees/${checkId(moduleId, "module id")}`;
@@ -235,7 +250,7 @@ function isReady(s: Schedule, id: string): boolean {
 }
 
 function ownSchedule(input: Schedule): Schedule {
-  if (!isMinted(input)) throw new BuildLoopError("bad_state", "a schedule must come from createSchedule, nextAssignments or taskEnded");
+  if (!isMinted(SCHEDULES, input)) throw new BuildLoopError("bad_state", "a schedule must come from createSchedule, nextAssignments or taskEnded");
   return input;
 }
 
@@ -254,7 +269,7 @@ export function nextAssignments(input: Schedule): { schedule: Schedule; assignme
     assignments.push({ lane: free + 1, moduleId: id, worktree: worktreeFor(id), branch: branchFor(id) });
   }
   assignments.sort((a, b) => a.lane - b.lane);
-  return deepFreeze({ schedule: mint({ ...schedule, status, lanes }), assignments });
+  return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status, lanes }), assignments });
 }
 
 export type TaskOutcome =
@@ -271,7 +286,7 @@ export type Action =
 
 const MAX_REASON = 4000;
 
-export function taskEnded(input: Schedule, moduleId: string, outcome: TaskOutcome): { schedule: Schedule; actions: readonly Action[] } {
+export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOutcome): { schedule: Schedule; actions: readonly Action[] } {
   const schedule = ownSchedule(input);
   if (typeof moduleId !== "string" || !Object.hasOwn(schedule.status, moduleId)) {
     throw new BuildLoopError("unknown_module", `module ${String(moduleId)} is not in this schedule`);
@@ -280,7 +295,8 @@ export function taskEnded(input: Schedule, moduleId: string, outcome: TaskOutcom
   if (schedule.status[moduleId] !== "running" || lane === -1) {
     throw new BuildLoopError("bad_state", `module ${moduleId} is not running`, { status: schedule.status[moduleId] });
   }
-  if (outcome === null || typeof outcome !== "object") throw new BuildLoopError("bad_input", "outcome must be an object");
+  if (rawOutcome === null || typeof rawOutcome !== "object") throw new BuildLoopError("bad_input", "outcome must be an object");
+  const outcome = snapshot(rawOutcome, "bad_input", "outcome");
 
   if (outcome.kind === "failed") return deepFreeze({ schedule, actions: [] }); // rule 8: the same (package-made, frozen) schedule
 
@@ -290,7 +306,7 @@ export function taskEnded(input: Schedule, moduleId: string, outcome: TaskOutcom
 
   if (outcome.kind === "done") {
     status[moduleId] = "done";
-    return deepFreeze({ schedule: mint({ ...schedule, status, lanes }), actions: [{ type: "next_ready" }] });
+    return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status, lanes }), actions: [{ type: "next_ready" }] });
   }
 
   if (outcome.kind !== "deadlocked") throw new BuildLoopError("bad_input", "outcome.kind must be done, failed or deadlocked");
@@ -331,7 +347,7 @@ export function taskEnded(input: Schedule, moduleId: string, outcome: TaskOutcom
           { type: "next_ready" },
         ]
       : [{ type: "runner_resolution", moduleId, attempts, reason }, { type: "next_ready" }];
-  return deepFreeze({ schedule: mint({ ...schedule, status, lanes }), actions });
+  return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status, lanes }), actions });
 }
 
 // ---------------------------------------------------------------- worktrees (rules 4–6)
@@ -349,7 +365,7 @@ export interface Worktrees {
 }
 
 export function emptyRegistry(): Worktrees {
-  return mint({ entries: Object.create(null) as Record<string, WorktreeState & { path: string }> });
+  return mint(REGISTRIES, { entries: Object.create(null) as Record<string, WorktreeState & { path: string }> });
 }
 
 export function normalisePath(path: unknown): string {
@@ -365,7 +381,7 @@ export function normalisePath(path: unknown): string {
 }
 
 function ownRegistry(reg: Worktrees): Worktrees {
-  if (!isMinted(reg)) throw new BuildLoopError("bad_input", "a worktree registry must come from emptyRegistry or a registry function");
+  if (!isMinted(REGISTRIES, reg)) throw new BuildLoopError("bad_input", "a worktree registry must come from emptyRegistry or a registry function");
   return reg;
 }
 
@@ -380,7 +396,7 @@ function put(reg: Worktrees, wt: WorktreeState & { path: string }): Worktrees {
   const entries = Object.create(null) as Record<string, WorktreeState & { path: string }>;
   for (const k of Object.keys(reg.entries)) entries[k] = reg.entries[k]!; // package-made and frozen: safe to share
   entries[fold(wt.path)] = { path: wt.path, writer: wt.writer, readers: [...wt.readers], dirty: wt.dirty };
-  return mint({ entries });
+  return mint(REGISTRIES, { entries });
 }
 
 export function assignWriter(reg: Worktrees, path: string, agent: string): Worktrees {
@@ -447,10 +463,14 @@ const ROOT_MANIFESTS: ReadonlySet<string> = new Set([
   "package.json", "pnpm-workspace.yaml", "turbo.json", "nx.json", "go.work", "Cargo.toml",
 ]);
 
+const LOCKFILES_LC: ReadonlySet<string> = new Set([...LOCKFILES].map((n) => n.toLowerCase()));
+const ROOT_MANIFESTS_LC: ReadonlySet<string> = new Set([...ROOT_MANIFESTS].map((n) => n.toLowerCase()));
+
 export function isIntegrationPath(path: string): boolean {
   const p = normalisePath(path);
-  const base = p.slice(p.lastIndexOf("/") + 1);
-  return LOCKFILES.has(base) || (!p.includes("/") && ROOT_MANIFESTS.has(p));
+  const lower = p.toLowerCase(); // a case-insensitive file system treats PNPM-LOCK.YAML as pnpm-lock.yaml
+  const base = lower.slice(lower.lastIndexOf("/") + 1);
+  return LOCKFILES_LC.has(base) || (!lower.includes("/") && ROOT_MANIFESTS_LC.has(lower));
 }
 
 export function canWritePath(path: unknown, actor: unknown, integrationOwner: string): boolean {
@@ -492,8 +512,9 @@ function text(v: unknown, max: number, what: string, allowEmpty = false): string
   return v;
 }
 
-export function makeHandoff(input: Handoff): Handoff {
-  if (input === null || typeof input !== "object") throw new BuildLoopError("bad_handoff", "handoff must be an object");
+export function makeHandoff(raw: Handoff): Handoff {
+  if (raw === null || typeof raw !== "object") throw new BuildLoopError("bad_handoff", "handoff must be an object");
+  const input = snapshot(raw, "bad_handoff", "handoff");
   // Each field is read exactly once, so a getter cannot return one value to the check and another to the result.
   const { moduleId: rawId, branch, headSha, tests: rawTests, summary: rawSummary, openItems: rawItems, deadlocked } = input;
   let moduleId: string;

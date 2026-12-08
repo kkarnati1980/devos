@@ -37,6 +37,7 @@ test("AT2 a cycle, self-dependency, missing dependency or duplicate fails before
     [{ modules: [mod("task.")] }, "bad_input"],
     [{ modules: [mod("isPrototypeOf")] }, "bad_input"],
     [{ modules: [mod("M1"), mod("m1")] }, "duplicate_module"],
+    [{ modules: new Proxy([mod("a")], {}) }, "bad_input"],
   ];
   for (const [input, c] of cases) {
     let launched = 0;
@@ -114,6 +115,13 @@ test("AT6 only the integration owner writes lockfiles and shared manifests", () 
     assert.equal(canWritePath(bad, "release", "release"), false, String(bad));
     assert.equal(canWritePath(bad, "builder-1", "release"), false, String(bad));
   }
+  for (const p of ["Package.json", "x/PNPM-LOCK.YAML"]) assert.equal(canWritePath(p, "builder-1", "release"), false, p);
+  let modReads = 0;
+  const sneaky = { get modules() { return modReads++ === 0 ? [mod("a")] : Array.from({ length: 600 }, (_, i) => mod(`m${i}`)); } };
+  assert.deepEqual(planModules(sneaky).order, ["a"], "the input is read once");
+  assert.throws(() => createSchedule({ modules: [mod("a")] }, null), code("bad_input"));
+  assert.throws(() => nextAssignments(emptyRegistry()), code("bad_state"));
+  assert.throws(() => cleanupPlan(createSchedule({ modules: [mod("a")] })), code("bad_input"));
   const s = createSchedule({ modules: [mod("a")] }, { integrationOwner: "integrator" });
   assert.equal(s.integrationOwner, "integrator");
 });
@@ -183,6 +191,14 @@ test("AT9 handoff format: valid fields render; bad fields are refused; text cann
   const growing = [{ command: "x", exitCode: 0 }];
   Object.defineProperty(growing, 0, { get() { for (let i = 0; i < 50; i++) growing.push({ command: "x", exitCode: 0 }); return { command: "x", exitCode: 0 }; } });
   assert.equal(makeHandoff({ ...fields, tests: growing }).tests.length, 1, "growing the array while it is read cannot pass the limit");
+  const big = Array(300).fill({ command: "x", exitCode: 0 });
+  let lenReads = 0;
+  const liar = new Proxy([{ command: "x", exitCode: 0 }], { get(t, k) { if (k === "length") return lenReads++ === 0 ? 1 : 300; return k in t ? t[k] : big[k]; } });
+  assert.throws(() => makeHandoff({ ...fields, tests: liar }), code("bad_handoff"), "a Proxy list is refused");
+  let itemReads = 0;
+  const swap = { ...fields };
+  Object.defineProperty(swap, "openItems", { enumerable: true, get() { return itemReads++ < 2 ? [] : Array(30).fill("x"); } });
+  assert.equal(makeHandoff(swap).openItems.length, 0, "a field getter is read once");
   assert.ok(out.includes(`- Head: \`${SHA}\``));
   assert.ok(out.includes("- Tests: 2 run, 1 exited 0"));
   assert.equal(out.split("</handoff-data>").length, 2, "only the real closing tag");
