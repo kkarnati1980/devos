@@ -941,26 +941,31 @@ test("Codex PR403-r1 (1): a start that throws is read again; a row ended meanwhi
   assert.equal(calls, 1);
 });
 
-test("Codex PR403-r1 design note: on an open row a refused first store is retried after the bill; accepted, the run ends succeeded with no error row", async () => {
+test("Codex PR411-r3 (a), replacing the PR403-r1 store-after-bill retry: a refused first store is the final failure; only KK's retry stores it", async () => {
+  // Design note "A side effect is gated only by what cannot change before it happens" (a): the first delivery stores an
+  // answer once. A refusal is the final `review-store_failed` outcome (billed, error row, row ended `failed`); no later
+  // step of the same or an ordinary delivery retries the store.
   const store = seeded();
   const rows = [];
   let attempts = 0;
   const record = async (r) => { attempts++; if (attempts === 1) throw new Error("db down"); rows.push(r); };
   const out = await runReview(deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), record), job());
-  assert.deepEqual(out, { status: "succeeded", verdict: "PASS", storeErrors: 0, usage: U });
-  assert.deepEqual(rows, [{ projectId: PID, headSha: HEAD, round: 0, verdict: PASS }]);
-  assert.equal(store.errors.length, 0);
+  assert.deepEqual(out, { status: "failed", reason: "review-store_failed", errorType: "provider_error", retryable: false, storeErrors: 0, usage: U, unstored: { projectId: PID, headSha: HEAD, round: 0, verdict: PASS } });
+  assert.equal(rows.length, 0);
+  assert.equal(attempts, 1);
+  assert.equal(store.errors.length, 1);
   assert.equal(store.costs.length, 1);
-  assert.equal(store.runs.get("run-1").status, "succeeded");
-  // Stored, but the end fails: the result says the verdict is stored (no `unstored` to keep); the next delivery ends it.
-  const s2 = seeded();
-  let a2 = 0;
-  s2.failFinishOpenTimes = 1;
-  const r2 = await runReview(deps(s2, async () => ({ status: "verdict", usage: U, verdict: PASS }), async () => { a2++; if (a2 === 1) throw new Error("db down"); }), job());
-  assert.deepEqual(r2, { status: "incomplete", outcome: "succeeded", reason: "review-stored", storeErrors: 1, usage: U });
-  assert.deepEqual(await runReview(deps(s2, async () => { throw new Error("no call"); }, async () => { throw new Error("no second store"); }), job()), { status: "succeeded", verdict: "PASS", storeErrors: 0, usage: U });
-  assert.equal(s2.runs.get("run-1").status, "succeeded");
-  assert.equal(a2, 2);
+  assert.equal(store.runs.get("run-1").status, "failed");
+  // An ordinary redelivery replays the same failure and stores nothing.
+  assert.deepEqual(await runReview(deps(store, async () => { throw new Error("no call"); }, record), job()), out);
+  assert.equal(attempts, 1);
+  // KK's retry stores the verdict once; the row keeps its `failed` end, and nothing is billed again.
+  assert.deepEqual(await runReview(deps(store, async () => { throw new Error("no call"); }, record), job({ storeRetry: true })), { status: "already_finished", runStatus: "failed" });
+  assert.deepEqual(rows, [{ projectId: PID, headSha: HEAD, round: 0, verdict: PASS }]);
+  assert.equal(store.events.at(-1).payload.status, "review-stored");
+  assert.equal(store.runs.get("run-1").status, "failed");
+  assert.equal(store.costs.length, 1);
+  assert.equal(store.telemetry.length, 1);
 });
 
 test("pre-review of PR403-r1: record gets its own frozen copy; what it does to it never changes the verdict the run keeps", async () => {
