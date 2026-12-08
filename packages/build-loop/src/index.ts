@@ -466,9 +466,14 @@ function ownRegistry(reg: Worktrees): Worktrees {
 
 const fold = (p: string): string => p.toLowerCase();
 
+// Rule 5b: lifecycle tokens are unique in the process (registries are package-made, so never loaded from outside), so
+// two registry snapshots built from one base never share a token for different writer lifecycles (pre-review).
+let lifecycleSeq = 0;
+const nextEpoch = (): number => ++lifecycleSeq;
+
 function entry(reg: Worktrees, p: string): WorktreeState & { path: string } {
   const k = fold(p);
-  return Object.hasOwn(reg.entries, k) ? { ...reg.entries[k]!, readers: [...reg.entries[k]!.readers] } : { path: p, writer: null, readers: [], dirty: null, epoch: 0 };
+  return Object.hasOwn(reg.entries, k) ? { ...reg.entries[k]!, readers: [...reg.entries[k]!.readers] } : { path: p, writer: null, readers: [], dirty: null, epoch: nextEpoch() };
 }
 
 // Rule 4e: the registry acts only on the exact spelling it registered. A path that folds to a registered one but is
@@ -508,7 +513,7 @@ export function assignWriter(reg: Worktrees, path: string, agent: string): Workt
   sameSpelling(wt, p);
   // Rule 5a: a writer can change files, so any status reported before it took the worktree no longer holds.
   if (wt.writer === a) return put(reg, wt);
-  return put(reg, { ...wt, writer: a, dirty: null, epoch: wt.epoch + 1 });
+  return put(reg, { ...wt, writer: a, dirty: null, epoch: nextEpoch() });
 }
 
 export function addReader(reg: Worktrees, path: string, agent: string): Worktrees {
@@ -528,7 +533,7 @@ export function release(reg: Worktrees, path: string, agent: string): Worktrees 
   const wt = entry(reg, p);
   sameSpelling(wt, p);
   // Rule 5a: the writer may have changed files since the last status, so its release makes the status unknown again.
-  if (wt.writer === a) return put(reg, { ...wt, writer: null, dirty: null, epoch: wt.epoch + 1 });
+  if (wt.writer === a) return put(reg, { ...wt, writer: null, dirty: null, epoch: nextEpoch() });
   if (wt.readers.includes(a)) return put(reg, { ...wt, readers: wt.readers.filter((r) => r !== a) });
   throw new BuildLoopError("not_holder", `${describe(a)} holds no claim on worktree ${describe(wt.path)}`, { worktree: describe(wt.path) });
 }
@@ -667,7 +672,9 @@ export function renderHandoff(handoff: Handoff): string {
   const passed = h.tests.filter((t) => t.exitCode === 0).length;
   // Rule 11b: the fixed layout holds only the module id and the SHA (strict patterns); every other caller text,
   // the branch included, goes inside the data block.
-  const data = JSON.stringify({ branch: h.branch, tests: h.tests, summary: h.summary, openItems: h.openItems }, null, 2).replace(/</g, "\\u003c");
+  // Rule 11c: besides "<", every character outside printable ASCII and newline layout (C1 controls, U+0085, U+2028,
+  // U+2029, any non-ASCII) is a JSON \u escape, so the block is ASCII and no text splits a log line.
+  const data = JSON.stringify({ branch: h.branch, tests: h.tests, summary: h.summary, openItems: h.openItems }, null, 2).replace(/[<\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
   return [
     `## Handoff: ${h.moduleId}`,
     "",

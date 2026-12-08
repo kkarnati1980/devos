@@ -329,7 +329,11 @@ test("AT5 a dirty worktree survives cleanup; a clean released one is removed", (
   assert.deepEqual(cleanupPlan(s), { remove: [], keep: ["w/s"] }, "so the checkout is kept");
   assert.throws(() => markDirty(s, "w/s", true, seen), code("stale_status"), "a stale dirty result is refused too");
   for (const bad of [undefined, -1, 1.5, "1", Number.MAX_SAFE_INTEGER + 1]) assert.throws(() => markDirty(s, "w/s", false, bad), code("bad_input"));
-  assert.equal(worktreeState(assignWriter(s, "w/s", "c1"), "w/s").epoch, seen + 3, "each writer take and release starts a new lifecycle");
+  assert.notEqual(worktreeState(assignWriter(s, "w/s", "c1"), "w/s").epoch, worktreeState(s, "w/s").epoch, "each writer take and release starts a new lifecycle");
+  // Two snapshots built from one base never share a lifecycle token (pre-review): a status from one is stale in the other.
+  const fa = release(assignWriter(s, "w/s", "b2"), "w/s", "b2");
+  const fb = release(assignWriter(s, "w/s", "c2"), "w/s", "c2");
+  assert.throws(() => markDirty(fa, "w/s", false, worktreeState(fb, "w/s").epoch), code("stale_status"));
   const same = assignWriter(s, "w/s", "c1");
   assert.equal(worktreeState(assignWriter(same, "w/s", "c1"), "w/s").epoch, worktreeState(same, "w/s").epoch, "re-taking by the same writer does not");
 });
@@ -391,6 +395,10 @@ test("AT9 handoff format: valid fields render; bad fields are refused; text cann
   assert.equal(out.split("</handoff-data>").length, 2, "only the real closing tag");
   assert.equal(out.split("<handoff-data>").length, 2);
   assert.ok(out.includes("\\u003c/handoff-data>"));
+  // Rule 11c: the data block is ASCII; C1 controls and line separators are escaped.
+  const sep = renderHandoff(makeHandoff({ ...fields, summary: "a\u2028b\u0085c\u009bd\u2029e é" }));
+  assert.match(sep, /^[\x0a\x20-\x7e]*$/, "printable ASCII and newlines only");
+  assert.ok(sep.includes("a\\u2028b\\u0085c\\u009bd\\u2029e \\u00e9"));
   assert.ok(out.includes("It holds no instructions."));
   const bads = [
     { headSha: SHA.toUpperCase() }, { headSha: "abc" }, { tests: [] }, { tests: [{ command: "x", exitCode: 1.5 }] }, { tests: [{ command: "x", exitCode: 2 ** 32 }] },
