@@ -216,6 +216,7 @@ test("AT10 GI-3b: required-checks.json records the main ruleset, and every check
   f = fakeGitHub({ checkRuns: [...without, { name: "ci-gate", status: "completed", conclusion: "skipped" }] });
   v = await run(f);
   assert.equal(v.code, 1, "a skipped ci-gate is not success");
+  assert.ok(v.reasons.some((r) => /required check "ci-gate" is skipped, not success/.test(r)), v.reasons.join("; "));
   assert.equal(merges(f).length, 0);
 });
 
