@@ -236,6 +236,10 @@ test("AT4 two writers cannot share a worktree; readers can; only the holder rele
   assert.throws(() => assignWriter(emptyRegistry(), "../m1", "builder-1"), code("bad_path"));
   assert.throws(() => assignWriter(emptyRegistry(), "__proto__", "builder-1"), code("bad_path"));
   assert.throws(() => assignWriter(emptyRegistry(), "w/__PROTO__", "builder-1"), code("bad_path"));
+  const outer = assignWriter(emptyRegistry(), "worktrees", "w1");
+  assert.throws(() => assignWriter(outer, "worktrees/m1", "w2"), code("worktree_has_writer"), "a nested worktree overlaps a writer's");
+  assert.throws(() => assignWriter(assignWriter(emptyRegistry(), "Worktrees/m1", "w1"), "worktrees", "w2"), code("worktree_has_writer"), "a worktree holding another writer's");
+  assert.doesNotThrow(() => assignWriter(outer, "worktrees-2", "w2"), "a shared prefix that is not a parent is fine");
   assert.throws(() => assignWriter(reg, "worktrees/M1", "builder-2"), code("worktree_has_writer"), "a case-only spelling is the same worktree");
   for (const hand of [{}, { "w/a": { writer: null, readers: [], dirty: false } }, null, { entries: {} }]) {
     assert.throws(() => assignWriter(hand, "w/b", "x"), code("bad_input"), "only a package-made registry is accepted");
@@ -337,7 +341,7 @@ test("AT9 handoff format: valid fields render; bad fields are refused; text cann
   const bads = [
     { headSha: SHA.toUpperCase() }, { headSha: "abc" }, { tests: [] }, { tests: [{ command: "x", exitCode: 1.5 }] }, { tests: [{ command: "x", exitCode: 2 ** 32 }] },
     { tests: [{ command: "x", exitCode: "0" }] }, { summary: "x".repeat(4001) }, { summary: "" },
-    { openItems: Array(21).fill("x") }, { tests: new Array(3) }, { openItems: new Array(2) }, { branch: "a/../b" }, { branch: "build/x.lock" }, { branch: "build/x.LOCK" }, { branch: "build/x." }, { branch: "build/.x" }, { branch: "a@{b" }, { branch: "HEAD" }, { branch: "-x" }, { branch: "a b" }, { branch: "a:b" }, { branch: "@" }, { moduleId: "../x" }, { deadlocked: "no" },
+    { openItems: Array(21).fill("x") }, { tests: new Array(3) }, { openItems: new Array(2) }, { branch: "a/../b" }, { branch: "build/x.lock" }, { branch: "build/x.LOCK" }, { branch: "head" }, { branch: "Head" }, { branch: "build/a\u0085b" }, { branch: "build/a\u2028b" }, { branch: "build/caf\u00e9" }, { branch: "build/x." }, { branch: "build/.x" }, { branch: "a@{b" }, { branch: "HEAD" }, { branch: "-x" }, { branch: "a b" }, { branch: "a:b" }, { branch: "@" }, { moduleId: "../x" }, { deadlocked: "no" },
   ];
   for (const b of bads) assert.throws(() => makeHandoff({ ...fields, ...b }), code("bad_handoff"), JSON.stringify(b).slice(0, 60));
   assert.throws(() => renderHandoff({ ...fields, headSha: "nope" }), code("bad_handoff"));

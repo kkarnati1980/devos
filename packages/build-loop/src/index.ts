@@ -141,7 +141,7 @@ function checkId(id: unknown, what: string): string {
 
 /** git check-ref-format --branch rules for the names this package builds or accepts. */
 function validBranch(b: unknown): b is string {
-  if (typeof b !== "string" || b === "HEAD" || b === "@" || !BRANCH_RE.test(b) || b.includes("..") || b.includes("@{") || b.endsWith(".") || b.endsWith("/")) return false;
+  if (typeof b !== "string" || b.toLowerCase() === "head" || b === "@" || !BRANCH_RE.test(b) || BRANCH_BAD.test(b) || b.startsWith("-") || b.includes("..") || b.includes("@{") || b.endsWith(".") || b.endsWith("/")) return false;
   // Rule 4c: the ".lock" rule is checked on the lower-cased component (a loose ref on a case-insensitive file system).
   return b.split("/").every((c) => c.length > 0 && !c.startsWith(".") && !c.toLowerCase().endsWith(".lock"));
 }
@@ -456,6 +456,14 @@ export function assignWriter(reg: Worktrees, path: string, agent: string): Workt
   const p = normalisePath(path);
   const a = checkId(agent, "agent");
   const wt = entry(reg, p);
+  // Rule 4: one writer over any file. A worktree nested in, or holding, another writer's worktree is refused.
+  const k = fold(p);
+  for (const other of Object.values(reg.entries)) {
+    const ok = fold(other.path);
+    if (other.writer !== null && other.writer !== a && ok !== k && (ok.startsWith(`${k}/`) || k.startsWith(`${ok}/`))) {
+      throw new BuildLoopError("worktree_has_writer", `worktree ${describe(p)} overlaps worktree ${describe(other.path)}, which has another writer`, { worktree: describe(p), overlaps: describe(other.path) });
+    }
+  }
   if (wt.writer !== null && wt.writer !== a) {
     throw new BuildLoopError("worktree_has_writer", `worktree ${describe(wt.path)} already has writer ${describe(wt.writer)}`, { worktree: describe(wt.path), writer: describe(wt.writer) });
   }
@@ -555,8 +563,10 @@ export interface Handoff {
 }
 
 const SHA_RE = /^[0-9a-f]{40}$/;
-// git check-ref-format: no control characters, space, ~ ^ : ? * [ \\ or DEL; --branch also refuses a leading "-".
-const BRANCH_RE = /^[^\x00-\x20~^:?*[\\\x7f-][^\x00-\x20~^:?*[\\\x7f]{0,199}$/;
+// git check-ref-format: printable ASCII only (no control character, C1 control, Unicode separator or space, as worktree
+// paths are, rule 4b), no ~ ^ : ? * [ or \\, and --branch refuses a leading "-".
+const BRANCH_RE = /^[\x21-\x7e]{1,200}$/;
+const BRANCH_BAD = /[~^:?*[\\]/;
 export const HANDOFF_LIMITS = Object.freeze({ tests: 50, command: 500, summary: 4000, openItems: 20, openItem: 500 });
 
 function text(v: unknown, max: number, what: string, allowEmpty = false): string {
