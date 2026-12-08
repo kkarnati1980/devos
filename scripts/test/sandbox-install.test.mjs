@@ -76,8 +76,11 @@ if [ "$1" = show ]; then
   esac
   exit 0
 fi
-# systemctl stop of a unit that is not loaded fails (exit 5), as on a fresh host.
-[ "$1" = stop ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && exit 5
+# systemctl stop of a unit that is not loaded fails (exit 5), as on a fresh host; a unit whose file is gone but that still
+# runs stays loaded in systemd, and its stop works.
+[ "$1" = stop ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && [ ! -e "${dir}/active" ] && exit 5
+# KILL_AT_ENABLE: the installer is sent SIGTERM while it starts the unit (its caller went away).
+if [ "$1" = enable ] && [ -n "$KILL_AT_ENABLE" ]; then kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; fi
 # FAIL_SECOND_STOP: every stop after the first fails, and the launcher keeps running.
 if [ "$1" = stop ] && [ -n "$FAIL_SECOND_STOP" ]; then [ -e "${dir}/stopped-once" ] && exit 1; touch "${dir}/stopped-once"; fi
 # STICKY_SECOND_STOP: every stop after the first reports success, and the launcher keeps running.
@@ -359,6 +362,19 @@ test("c2-b-ii-a-1b (Codex PR426-r3): a failure after the start halts: stopped, d
       else assert.ok(!existsSync(path.join(root, "installed-build")), tag);
     }
   }
+  // Pre-review of c2-b-ii-a-1b (low 4): a halt whose disable or reload fails still removes the unit, and starts nothing.
+  for (const verb of ["disable", "daemon-reload"]) {
+    const { r, calls, unit } = setup({ NO_SOCKET: "1", SYSTEMCTL_FAIL: verb }, seedPrevious);
+    assert.equal(r.stderr, `sandboxd-install-failed ${verb === "disable" ? "no-socket" : "daemon-reload"}\nsandboxd-install-halted\n`, verb);
+    assert.ok(!existsSync(unit), verb);
+    assert.ok(!sysCalls(calls).some((c) => c.startsWith("systemctl start")), verb);
+  }
+  // A signal during the start (the caller went away) halts like any other failure.
+  const killed = setup({ NO_SOCKET: "1", KILL_AT_ENABLE: "1", SANDBOXD_SOCKET_WAIT: "30" }, seedPrevious);
+  assert.equal(killed.r.status, 1);
+  assert.equal(killed.r.stderr, "sandboxd-install-failed interrupted\nsandboxd-install-halted\n");
+  assert.ok(!existsSync(killed.unit));
+  assert.deepEqual(sysCalls(killed.calls).slice(-2), ["systemctl disable devos-sandboxd", "systemctl daemon-reload"]);
   // The ceiling covers a restart sweep: 30 minutes, the c4 check's limit; a launcher that exits fails at once.
   assert.match(readFileSync(SCRIPT, "utf8"), /^SOCKET_WAIT="\$\{SANDBOXD_SOCKET_WAIT:-1800\}"$/m);
   const t0 = Date.now();
@@ -400,6 +416,14 @@ test("c2-b-ii-a-1b (Codex PR424-r1 (4)): a stop that is not proved halts before 
     assert.ok(!readdir(ok.root).some((n) => n.endsWith(".old")), st);
     assert.ok(ok.calls.some((c) => c.startsWith("docker rmi") && c.includes(OLD)), st);
   }
+  // Pre-review of c2-b-ii-a-1b (medium 1): a launcher still running with its unit file gone (what a halt with an unproved
+  // stop leaves) is stopped by the next install, never skipped as `not-found`.
+  const orphan = setup({}, (prefix) => writeFileSync(path.join(path.dirname(prefix), "active"), ""));
+  assert.equal(orphan.r.status, 0, orphan.r.stderr);
+  assert.ok(orphan.calls.includes("systemctl stop devos-sandboxd"));
+  const orphanHalt = setup({ SYSTEMCTL_FAIL: "stop" }, (prefix) => writeFileSync(path.join(path.dirname(prefix), "active"), ""));
+  assert.equal(orphanHalt.r.stderr, "sandboxd-install-failed stop\nsandboxd-install-halted\n");
+  assert.equal(orphanHalt.calls.filter((c) => c === "systemctl stop devos-sandboxd").length, 2, "the halt tries the stop too");
   // A fresh host has no unit loaded; its stop would fail, so it is skipped (only then).
   const fresh = setup();
   assert.equal(fresh.r.status, 0, fresh.r.stderr);
