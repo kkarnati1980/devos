@@ -1,0 +1,18 @@
+# Scratch (never merged): prints the multi-arch index digests of the base images M3.1 c2-b-ii pins by digest.
+name: scratch-digests
+on:
+  push:
+    branches: [scratch/devos-290-digests]
+permissions: {}
+jobs:
+  digests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          for ref in node:22-alpine node:22-bookworm-slim; do
+            d=$(docker buildx imagetools inspect "docker.io/library/$ref" --format '{{json .Manifest}}' | jq -r .digest)
+            echo "DIGEST $ref $d"
+            docker buildx imagetools inspect "docker.io/library/$ref@$d" --format '{{json .Manifest}}' | jq -c '[.manifests[]?|{p:(.platform.os+"/"+.platform.architecture+(.platform.variant//"")),d:.digest}]'
+            docker pull -q "docker.io/library/$ref@$d" >/dev/null && docker image inspect "docker.io/library/$ref@$d" --format 'NODE_VERSION {{range .Config.Env}}{{println .}}{{end}}' | grep -E 'NODE_VERSION|^NODE'
+          done
