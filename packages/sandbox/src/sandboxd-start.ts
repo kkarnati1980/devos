@@ -74,7 +74,11 @@ export function ensureKeyRoot(keyRoot: string): boolean {
 export async function startSandboxd(paths: SandboxdPaths): Promise<void> {
   const held: LauncherLog[] = [];
   const swept = await restartSweep({ docker: dockerCli(paths.docker), sweepDocker: dockerCli(paths.docker, SWEEP_LISTING_OUTPUT), log: (e) => { held.push(e); } }).catch(() => null);
-  const keysFailed = sweepKeyDirs(paths.keyRoot);
+  // Codex PR426-r1 (3), design note "Nothing is acted on until it is proved": the key root is proved a real directory of
+  // this uid (lstat, never followed) before anything under it is removed; a symlinked or foreign root is never swept, and
+  // the start fails `keys`.
+  const keyRootOk = ensureKeyRoot(paths.keyRoot);
+  const keysFailed = keyRootOk ? sweepKeyDirs(paths.keyRoot) : 1;
   const bindFailed = sweepBindDirs(paths.socket);
   for (const e of held) log(e);
   line({ event: "sandboxd-startup-sweep", removed: swept === null ? null : swept.removed.length, failed: swept === null ? null : swept.failed });
@@ -82,7 +86,7 @@ export async function startSandboxd(paths: SandboxdPaths): Promise<void> {
   if (swept === null || swept.failed > 0) {
     await failStart("sweep");
   }
-  if (keysFailed > 0 || !ensureKeyRoot(paths.keyRoot)) {
+  if (keysFailed > 0 || !keyRootOk) {
     await failStart("keys");
   }
   let catalogue: unknown = null;

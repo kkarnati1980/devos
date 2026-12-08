@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync, mkdirSync, existsSync, statSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync, mkdirSync, existsSync, statSync, symlinkSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { connect } from "node:net";
 import { dockerCli, fileKeys, listenPrivate, SWEEP_LISTING_OUTPUT } from "../../packages/sandbox/dist/index.js";
@@ -300,9 +300,10 @@ test("c2-b (Codex PR391-r2, PR391-r4, design note \"Restart cleanup needs nothin
   assert.match(src, /^  const swept = await restartSweep\(\{ docker: dockerCli\(paths\.docker\), sweepDocker: dockerCli\(paths\.docker, SWEEP_LISTING_OUTPUT\), log: \(e\) => \{ held\.push\(e\); \} \}\)\.catch\(\(\) => null\);$/m);
   // The sweep's lines are held and written only after the key and bind sweeps (no blocked write keeps a key on disk).
   assert.ok(src.indexOf("for (const e of held) log(e);") > binds, "held sweep lines are written after the key and bind sweeps");
-  assert.match(src, /^  const keysFailed = sweepKeyDirs\(paths\.keyRoot\);$/m);
+  // Codex PR426-r1 (3): the key root is proved (ensureKeyRoot, lstat, never followed) before the key sweep may run.
+  assert.match(src, /^  const keyRootOk = ensureKeyRoot\(paths\.keyRoot\);\n  const keysFailed = keyRootOk \? sweepKeyDirs\(paths\.keyRoot\) : 1;$/m);
   assert.match(src, /^  const bindFailed = sweepBindDirs\(paths\.socket\);$/m);
-  const judged = src.indexOf('  if (swept === null || swept.failed > 0) {\n    await failStart("sweep");\n  }\n  if (keysFailed > 0 || !ensureKeyRoot(paths.keyRoot)) {\n    await failStart("keys");\n  }');
+  const judged = src.indexOf('  if (swept === null || swept.failed > 0) {\n    await failStart("sweep");\n  }\n  if (keysFailed > 0 || !keyRootOk) {\n    await failStart("keys");\n  }');
   assert.ok(judged > binds && judged < catalogue, "the start is judged only after every cleanup step ran, and before the catalogue");
   assert.equal(src.indexOf("await failStart("), judged + "  if (swept === null || swept.failed > 0) {\n    ".length, "no failure stops the start before every cleanup step ran");
   assert.match(src, /process\.stderr\.write\(`\$\{JSON\.stringify\(\{ event: "sandboxd-start-failed", reason \}\)\}\\n`, \(\) => \{\n      try \{ process\.stdout\.write\("", \(\) => process\.exit\(1\)\); \} catch \{ process\.exit\(1\); \}/);
@@ -436,4 +437,21 @@ test("c2-b-ii: the real start-up with a good catalogue publishes the socket at m
   });
   assert.equal(JSON.parse(answer).ok, true);
   assert.ok(!s.err().includes("sandboxd-start-failed"));
+});
+
+test("c2-b-ii-a-1 (Codex PR426-r1 (3)): a symlinked key root is never swept or followed; the start fails keys", { timeout: 20_000 }, async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-start-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const s = realStart(dir);
+  // The key root is a symlink to a directory outside, which holds a run-shaped directory.
+  const outside = path.join(dir, "outside");
+  mkdirSync(path.join(outside, run(2)), { recursive: true });
+  writeFileSync(path.join(outside, run(2), "precious"), "x");
+  symlinkSync(outside, s.paths.keyRoot);
+  writeFileSync(s.paths.catalogue, "{ not json");
+  assert.equal(await s.exited, 1);
+  const lines = s.err().trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(lines.at(-1), { event: "sandboxd-start-failed", reason: "keys" });
+  assert.ok(existsSync(path.join(outside, run(2), "precious")), "nothing under the link's target was removed");
+  assert.equal(existsSync(s.paths.socket), false);
 });

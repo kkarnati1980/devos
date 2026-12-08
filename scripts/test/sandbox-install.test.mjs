@@ -94,6 +94,13 @@ if [ -n "$FAIL_BACKUP" ]; then case "$last" in *.old.tmp) printf 'part' > "$last
 exec /bin/cp "$@"
 `);
   chmodSync(path.join(bin, "cp"), 0o755);
+  // A fake mv (Codex PR426-r1 (1)): with FAIL_RESTORE set, moving FROM a file whose name ends in FAIL_RESTORE (a restore
+  // of a backup) fails; making the backup (a move TO that name) still works.
+  writeFileSync(path.join(bin, "mv"), `#!/bin/sh
+if [ -n "$FAIL_RESTORE" ]; then src=""; for a; do case "$a" in -*) ;; *) src="$a"; break ;; esac; done; case "$src" in *"$FAIL_RESTORE") exit 1 ;; esac; fi
+exec /bin/mv "$@"
+`);
+  chmodSync(path.join(bin, "mv"), 0o755);
   // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default).
   writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\nprintf '%s' "$ACL_OUT"\n`);
   for (const f of ["docker", "systemctl", "getfacl"]) chmodSync(path.join(bin, f), 0o755);
@@ -317,9 +324,12 @@ test("c2-b-ii-a (pre-review 1, medium): a /run with a default ACL is refused bef
   assert.ok(!calls.some((c) => c.startsWith("docker build") || c.startsWith("systemctl")));
   assert.ok(!existsSync(unit));
   assert.deepEqual(readdir(root), []);
-  // No getfacl on the host: nothing to read, the install goes ahead.
+  // Codex PR426-r1 (2): no getfacl on the host means the absence of an ACL cannot be proved: refused before anything runs.
   const none = setup({ GETFACL: "/nonexistent/getfacl" });
-  assert.equal(none.r.status, 0, none.r.stderr);
+  assert.equal(none.r.status, 1);
+  assert.equal(none.r.stderr, "sandboxd-install-failed getfacl-missing\n");
+  assert.ok(!none.calls.some((c) => c.startsWith("docker build") || c.startsWith("systemctl")));
+  assert.deepEqual(readdir(none.root), []);
 });
 
 test("c2-b-ii-a (pre-review 1, medium): a started service that never publishes its socket fails the install", { timeout: 60_000 }, () => {
@@ -545,4 +555,27 @@ test("c2-b-ii-a-1 (Codex PR424-r3 (3)): the unit's one-instance lock is in root'
   assert.ok(!exec[0].includes("/run/"));
   assert.ok(!unitText.split("\n").filter((l) => !l.startsWith("#")).some((l) => l.includes("/run/lock")));
   assert.ok(unitText.split("\n").includes("RuntimeDirectory=devos-sandbox"));
+});
+
+test("c2-b-ii-a-1 (Codex PR426-r1 (1)): a rollback whose restore fails releases no tag and restarts nothing", { timeout: 120_000 }, () => {
+  const seed = (prefix) => {
+    const root = path.join(prefix, "root/.devos/sandbox");
+    mkdirSync(path.join(root, "app/dist"), { recursive: true });
+    writeFileSync(path.join(root, "node"), "old-node");
+    writeFileSync(path.join(root, "app/dist/sandboxd-main.js"), "old-app");
+    writeFileSync(path.join(root, "catalogue.json"), "old-catalogue");
+    writeFileSync(path.join(root, "installed-build"), "i-20261201000000-0000abcd\n");
+    mkdirSync(path.join(prefix, "etc/systemd/system"), { recursive: true });
+    writeFileSync(path.join(prefix, "etc/systemd/system/devos-sandboxd.service"), "old-unit");
+  };
+  // The stop is proved, then one restore fails: the catalogue, the launcher binary or the unit.
+  for (const fail of ["catalogue.json.old", "node.old", "devos-sandboxd.service.old"]) {
+    const { r, calls, root } = setup({ NO_SOCKET: "1", FAIL_RESTORE: fail }, seed);
+    assert.equal(r.status, 1, fail);
+    assert.equal(r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-rollback-unproven\n", fail);
+    assert.ok(existsSync(path.join(root, "rollback-unproven")), fail);
+    // The tags stay (the files on disk may pin them) and the old launcher is not started.
+    assert.ok(!calls.some((c) => /^docker rmi .*:i-/.test(c)), fail);
+    assert.ok(!calls.includes("systemctl start devos-sandboxd"), fail);
+  }
 });

@@ -10,7 +10,7 @@
 #      readCatalogue, and installs it 0600 by rename (C);
 #   5. installs the unit, swaps the staged files into place, starts the service, and waits a bounded time for its socket;
 #      any failure after the stop restores the previous unit, files and catalogue and restarts them (pre-review 1, medium).
-# Decision B: a /run that carries a default ACL is refused before anything is built (when getfacl is present).
+# Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
 # Decision E (the server agent running this script) is c2-b-ii-c's; until it merges, root runs it by hand from a checkout
 # of a D1-passed SHA.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker;
@@ -81,17 +81,24 @@ rollback() {
   fi
   state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null)"
   case "$state" in inactive|failed) ;; *) unproven; return 0 ;; esac
-  # Proved stopped: this install's tags are no longer pinned by anything that runs, so the EXIT trap removes them.
-  INSTALLED=0
+  # Codex PR426-r1 (1), design note "Nothing is acted on until it is proved": every restore must succeed before this
+  # install's tags are released or anything is started. A failed restore (catalogue, app, node, build record or unit) is
+  # unproven: the host is marked, nothing restarts, and the tags are kept whenever a launcher may have run from them
+  # (`INSTALLED`, set just before the start).
+  local ok=1
   for f in node app catalogue.json; do
-    if [ -e "$ROOT/$f.old" ]; then rm -rf "${ROOT:?}/$f"; mv "$ROOT/$f.old" "$ROOT/$f" || true; fi
+    if [ -e "$ROOT/$f.old" ]; then { rm -rf "${ROOT:?}/$f" && mv "$ROOT/$f.old" "$ROOT/$f"; } || ok=0; fi
   done
   # Codex PR424-r1 (6): the build record goes back with the files it describes.
   if [ "$RECORD_SAVED" = 1 ]; then
-    if [ -e "$ROOT/installed-build.old" ]; then mv -f "$ROOT/installed-build.old" "$ROOT/installed-build" || true; else rm -f "$ROOT/installed-build"; fi
+    if [ -e "$ROOT/installed-build.old" ]; then mv -f "$ROOT/installed-build.old" "$ROOT/installed-build" || ok=0; else rm -f "$ROOT/installed-build" || ok=0; fi
   fi
-  if [ -e "$UNIT.old" ]; then mv -f "$UNIT.old" "$UNIT" || true; fi
+  if [ -e "$UNIT.old" ]; then mv -f "$UNIT.old" "$UNIT" || ok=0; fi
+  if [ "$ok" != 1 ]; then unproven; return 0; fi
   sc daemon-reload || true
+  # Proved stopped and every restore done: no launcher runs from this install's tags, so the EXIT trap removes them (on a
+  # first install the new files stay on disk with the unit disabled; c2-b-ii-a-2 removes them).
+  INSTALLED=0
   if [ -e "$ROOT/node" ] && [ "$HAD_PREVIOUS" = 1 ]; then sc start devos-sandboxd || true; else sc disable devos-sandboxd || true; fi
 }
 HAD_PREVIOUS=0
@@ -103,6 +110,8 @@ mkdir -p "$(dirname "$LOCK")" "$ROOT" || fail setup
 exec 9>"$LOCK" || fail setup
 flock -n 9 || fail locked
 [ ! -e "$ROOT/rollback-unproven" ] || fail previous-unproven
+# Codex PR426-r1 (2): decision B needs getfacl; a host without it is refused before anything is created or probed.
+command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 
 # Staging lives beside the target so the final swap is a rename on one filesystem; made after the lock (a second install
 # never removes the first one's staging).
@@ -131,12 +140,10 @@ d 60 rm -f "$probe" >/dev/null 2>&1 || fail rm-missing
 d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
 # M3.1 decision 2's shared egress bridge is c2-b-ii-a-2's (Codex PR424-r3 split); the interim role image serves no run.
 # Decision B (pre-review 1, medium): the socket directory is made fresh on /run, so a default ACL on /run would be inherited
-# by it and hand the new socket to whoever it names. Such a /run is refused while getfacl is present (no getfacl, no ACLs
-# to read: the tools that set them ship together).
-if command -v "$GETFACL" >/dev/null 2>&1; then
-  acl="$(timeout 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
-  [ -z "$(printf '%s' "$acl" | tr -d '[:space:]')" ] || fail run-default-acl
-fi
+# by it and hand the new socket to whoever it names. Codex PR426-r1 (2), "Nothing is acted on until it is proved": the
+# absence of a default ACL must be read, so a host without getfacl is refused (`getfacl-missing`, install the `acl` package).
+acl="$(timeout 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
+[ -z "$(printf '%s' "$acl" | tr -d '[:space:]')" ] || fail run-default-acl
 
 # Decision A: the launcher's build, extracted.
 d 1800 build -q -f "$REPO/packages/sandbox/sandboxd.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t devos-sandboxd-build:local "$REPO" >/dev/null 2>&1 || fail build-launcher
