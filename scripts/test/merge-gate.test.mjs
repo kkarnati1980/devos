@@ -1,5 +1,5 @@
 // GI-3 (DEVOS-143): the Release merge path refuses unless CI is green, Codex PASSed and main is in the head,
-// all on the PR's current head SHA, and merges pinned to that SHA (docs/modules/GI-3.md, AT1–AT9).
+// all on the PR's current head SHA, and merges pinned to that SHA (docs/modules/GI-3.md, AT1–AT11).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { BACKOFF_CAP_MS, CannotRun, DEFAULT_CONFIG, allStatuses, codexPass, backoffMs, githubClient, main, release, rulesetNames, rulesetPins } from "../release/merge.mjs";
@@ -219,6 +219,12 @@ test("AT11 GI-3b: a ruleset-pinned check counts only from its app (Codex PR409-r
   assert.equal(r.code, 1, "a pinned ci-gate check with no run of ci-gate.yml refuses (a same-named job in another workflow)");
   assert.ok(r.reasons.some((x) => x.includes("aggregator workflow .github/workflows/ci-gate.yml has no successful latest run")), r.reasons.join("; "));
   assert.equal(merges(f).length, 0);
+  for (const conclusion of ["neutral", "skipped"]) {
+    f = fakeGitHub({ workflowRuns: [...others, { id: 21, workflow_id: 3, name: "ci-gate", path: ".github/workflows/ci-gate.yml", run_number: 1, status: "completed", conclusion }] });
+    r = await run(f);
+    assert.equal(r.code, 1, `a ci-gate.yml run that concluded ${conclusion} does not prove the aggregator`);
+    assert.ok(r.reasons.some((x) => x.includes("aggregator workflow .github/workflows/ci-gate.yml has no successful latest run")), r.reasons.join("; "));
+  }
 });
 
 test("AT6 a required check run (e.g. the CI aggregator or floor guard once listed) must report success", async () => {

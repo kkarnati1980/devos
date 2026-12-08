@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Release merge path v1.2.0 (DEVOS-143, gate integrity Part 3; contract docs/modules/GI-3.md).
+// Release merge path v1.3.0 (DEVOS-143, gate integrity Part 3; contract docs/modules/GI-3.md).
+// v1.3.0 (DEVOS-145, GI-3b): the main ruleset's required checks are mirrored in rulesetRequiredChecks; a pinned check
+// counts only from its app, the aggregator's own workflow run must succeed, and a ruleset-required aggregator is never set aside.
 // v1.1.0 (DEVOS-149, GI-1b; contract docs/modules/GI-1b.md): floor guard required; a failing floor guard is
 // accepted only with valid Codex Keeps for that SHA; a PR touching a guard path needs a PASS naming the change.
 // v1.2.0 (DEVOS-239, GI-1e): a KK-only hit is accepted with exactly one KK "keep" record for that occurrence and SHA.
@@ -328,7 +330,8 @@ export async function evaluate(gh, { repo, pr, config = DEFAULT_CONFIG, guardRep
 
   // 1. Green CI on this SHA: at least one check run, all completed, none failed, every required one present.
   //    Red results are collected with the check or workflow they belong to, so a floor guard disposed of by
-  //    Codex Keeps (step 2b) can set aside exactly its own failure and the aggregator's (GI-1b).
+  //    Codex Keeps (step 2b) can set aside exactly its own failure, and the aggregator's only while the main ruleset
+//    does not require it (GI-1b, amended by GI-3b).
   const red = [];
   const runs = await allCheckRuns(gh, repo, sha);
   if (runs.length === 0) reasons.push("no CI check runs on the head SHA");
