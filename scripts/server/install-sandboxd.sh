@@ -56,6 +56,11 @@ exec 8>&2 || true
 say() { printf '%s\n' "$1" >&8 2>/dev/null || true; }
 # Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
 fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; exit 1; }
+# Design note "One boundary for signals, one rule for paths" (a), after Codex PR437-r3 (1): the failing trap is armed as the
+# script's first action once `fail` exists, before the lock, so no step of the installer runs outside a trap that prints a
+# fixed line. The only exception is the held-signal window around the build directory's `mkdir` below, which re-arms it
+# at once.
+trap 'fail interrupted' INT TERM HUP
 # Runs a Docker call with a time limit; its output is never printed (it could quote image config).
 d() { local t="$1"; shift; timeout --kill-after=10 "$t" "$DOCKER" "$@"; }
 EXTRACT=""
@@ -63,6 +68,10 @@ EXTRACT=""
 [ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
 # Pre-review of the PR424-r2 fix (low 2): every step has a failure handler, so every failure prints its fixed line.
 mkdir -p "$(dirname "$LOCK")" "$ROOT" 2>/dev/null || fail setup
+# Same note (b): every path the installer acts on is proved with the launcher's own rule (`hostPaths` resolves the real path
+# and requires the literal `/root/.devos/sandbox/builds/` prefix). A link anywhere above the install root (a linked `/root`,
+# `/root/.devos` or install root) is refused here, before the lock is taken or anything is made through it.
+real="$(realpath -e "$ROOT" 2>/dev/null)" && [ "$real" = "$ROOT" ] || fail setup
 { exec 9>"$LOCK"; } 2>/dev/null || fail setup
 flock -n 9 || fail locked
 # Codex PR426-r1 (2): decision B needs getfacl; a host without it is refused before anything is created or probed.
@@ -101,6 +110,9 @@ B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || 
 # Pre-review (nit): an existing `builds` must also be this user's own, and its mode is set to 0700 by `chmod` after the
 # checks (`mkdir -p -m` sets it only when it creates the directory; ShellCheck SC2174).
 { mkdir -p -m 0700 "$ROOT/builds" && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] && [ -O "$ROOT/builds" ] && chmod 0700 "$ROOT/builds"; } 2>/dev/null || fail setup
+# Same note (b): the build directory's parent has the real path the launcher requires, byte for byte, so any build this
+# installer stages is one `hostPaths` accepts (a link swapped in above it since the first check is refused too).
+real="$(realpath -e "$ROOT/builds" 2>/dev/null)" && [ "$real" = "$P/root/.devos/sandbox/builds" ] || fail setup
 # Codex PR437-r1 (3): from before the build directory's `mkdir` until STAGE and BUILD name it, a signal is only recorded
 # (bash runs a trap after the current command), so a signal sent to the installer cannot end the run with the directory
 # made but not yet named. Then the failing trap is armed, and a recorded signal fails at once: the EXIT trap removes the
@@ -113,7 +125,7 @@ trap 'HELD=1' INT TERM HUP
 [ ! -e "$ROOT/builds/$B" ] && [ ! -L "$ROOT/builds/$B" ] || fail setup
 mkdir -m 0700 "$ROOT/builds/$B" 2>/dev/null || { [ -z "$HELD" ] || { rmdir "$ROOT/builds/$B" 2>/dev/null || true; fail interrupted; }; fail setup; }
 STAGE="$ROOT/builds/$B"
-# Pre-review 2 (low): a signal is a failure too.
+# Pre-review 2 (low): a signal is a failure too; the failing trap armed at the top is re-armed.
 trap 'fail interrupted' INT TERM HUP
 [ -z "$HELD" ] || fail interrupted
 # PR424-r1 (3): an empty client configuration, inside the staging directory (removed on exit).

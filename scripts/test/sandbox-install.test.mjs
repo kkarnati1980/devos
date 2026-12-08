@@ -6,7 +6,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, readlinkSync, statSync } from "node:fs";
+import { realpathSync, mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, readlinkSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -26,7 +26,9 @@ after(() => {
 });
 /** A fake docker: every call is logged; `FAIL` names a subcommand that exits 1, `FAIL_BUILD` a Dockerfile whose build fails, `FAIL_NET` fails `network …`, `BAD_CONFIG` an image whose config every run refuses, `DIGESTS` the RepoDigests answer. */
 function setup(env = {}, pre = () => {}) {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "devos-install-"));
+  // Design note "One boundary for signals, one rule for paths" (b): the installer requires its install root's real path to
+  // be the literal one, so the prefix itself is a real path (a linked temporary directory would fail every run).
+  const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-install-")));
   made.push(dir);
   const bin = path.join(dir, "bin");
   mkdirSync(bin);
@@ -90,7 +92,7 @@ exit 0
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\nexit 1\n`);
   // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
   // (3): the window before STAGE names it). Every other call is the real mkdir.
-  writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\nexit 0\n`);
+  writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\nexit 0\n`);
   for (const f of ["docker", "getfacl", "systemctl", "mkdir"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
@@ -434,4 +436,38 @@ test("AT16v (Codex PR437-r1 (3)): a signal right after the build directory is ma
   assert.equal(cfg.r.stderr, "sandboxd-install-failed setup\n");
   assert.deepEqual(cfg.calls.filter((c) => c.startsWith("docker ")), []);
   nothingInstalled(cfg, "docker-config");
+});
+
+// Design note "One boundary for signals, one rule for paths" (M3.1, after Codex PR437-r3).
+test("AT16s (Codex PR437-r3 (1)): a signal before the lock or during the `builds` checks fails `interrupted` with nothing left", { timeout: 60_000 }, () => {
+  for (const env of [{ KILL_AT_ROOT: "1" }, { KILL_AT_BUILDS: "1" }]) {
+    const label = JSON.stringify(env);
+    const s = setup(env);
+    assert.equal(s.r.signal, null, label);
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stdout, "", label);
+    assert.equal(s.r.stderr, "sandboxd-install-failed interrupted\n", label);
+    assert.deepEqual(s.calls.filter((c) => c.startsWith("docker ")), [], label);
+    nothingInstalled(s, label);
+  }
+});
+
+test("AT16v (Codex PR437-r3 (2)): a linked install root, `/root/.devos` or `/root` is refused before anything is built or written through it", { timeout: 120_000 }, () => {
+  for (const level of ["root/.devos/sandbox", "root/.devos", "root"]) {
+    let elsewhere = "";
+    const s = setup({}, (prefix) => {
+      elsewhere = path.join(prefix, "elsewhere");
+      mkdirSync(elsewhere);
+      const at = path.join(prefix, level);
+      mkdirSync(path.dirname(at), { recursive: true });
+      rmSync(at, { recursive: true, force: true });
+      symlinkSync(elsewhere, at);
+    });
+    assert.equal(s.r.status, 1, level);
+    assert.equal(s.r.stderr, "sandboxd-install-failed setup\n", level);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker ")), level);
+    // Nothing was made through the link: no lock, no `builds`, no build directory.
+    const found = spawnSync("find", [elsewhere, "-mindepth", "1", "-name", "builds", "-o", "-mindepth", "1", "-name", "sandboxd-install.lock"], { encoding: "utf8" }).stdout.trim();
+    assert.equal(found, "", level);
+  }
 });
