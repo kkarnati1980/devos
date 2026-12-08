@@ -523,16 +523,14 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     // call as possibly made (it bills the estimate after the marker's lease: a double fault, billed high, never low).
     // Design note "A delivery proves what it owns before it acts" (b), Codex PR422-r3 (2)/PR423-r1 (2): the event is
     // appended through `appendOwn` (read back by token) and tried once more, so one lost write or reply never leaves the
-    // marker newest. If both fail, an open row is still ended here through the conditional end (`review-not_called`, 0
-    // turns). Known gap (double fault, decision of 8 Dec 2026): the row carries no reason a redelivery could read, so with
-    // the marker still newest a redelivery bills the estimate after the marker lease (billed high, never low).
+    // marker newest. Known gap (double fault, decision of 8 Dec 2026): if both fail, the marker stays newest and a
+    // redelivery bills the estimate after the marker lease (billed high, never low) and writes the run's error row. The row
+    // is not ended here: it carries no reason a redelivery could read, so ending it would stop nothing and only skip the
+    // error row (pre-review of the PR423-r1 fix, low 1).
     const nc = { runId, seq: 2, ts: Date.now(), type: "status" as const, payload: { status: NOT_CALLED, headSha, round } };
     let noted = await appendOwn(store, nc, errs.by);
     if (!noted) { errs.n += 1; noted = await appendOwn(store, { ...nc, ts: Date.now() }, errs.by); }
-    if (!noted) {
-      errs.n += 1;
-      try { await store.finishOpenRun(runId, "failed", 0, NOT_CALLED_REASON); } catch { errs.n += 1; }
-    }
+    if (!noted) errs.n += 1;
     if (started === "unknown") return { status: "incomplete", outcome: "failed", reason: NOT_CALLED_REASON, storeErrors: errs.n };
     return endedElsewhere(store, runId);
   }

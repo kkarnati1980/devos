@@ -1956,3 +1956,23 @@ test("PR423-r1 (3): a delivery whose logged answer was claimed by a redelivery n
   assert.equal(rows.length, 0);
   assert.equal(out.status, "incomplete");
 });
+
+test("PR423-r1 (3): KK's retry whose claim is overtaken by another delivery's claim never starts the verdict store", async () => {
+  const store = seeded();
+  const rows = [];
+  let down = true;
+  const record = async (r) => { if (down) throw new Error("db down"); rows.push(r); };
+  const call = async () => ({ status: "verdict", usage: U, verdict: PASS });
+  const first = await runReview(deps(store, call, record), job());
+  assert.equal(first.reason, "review-store_failed");
+  down = false;
+  const append = store.appendEvent.bind(store);
+  store.appendEvent = async (e) => {
+    await append(e);
+    if (e.payload.status === "review-resumed" && e.payload.by !== RIVAL) await append({ ...e, seq: e.seq + 1, payload: { ...e.payload, by: RIVAL } });
+  };
+  const out = await runReview(deps(store, call, record), job({ storeRetry: true }));
+  assert.equal(rows.length, 0);
+  assert.equal(out.status, "incomplete");
+});
+const RIVAL = "00000000-0000-4000-8000-000000000000";
