@@ -67,6 +67,14 @@ export interface RunStore {
   saveCheckpoint(runId: string, seq: number, data: CheckpointData): Promise<void>;
   addTelemetry(runId: string, usage: TurnUsage): Promise<void>;
   addCost(row: CostRow): Promise<void>;
+  /**
+   * Inserts `row` only while its run has no cost_entry yet, checked and inserted as one step that
+   * concurrent `addCostOnce` calls for the same run cannot interleave. Resolves true when this call
+   * inserted the row, false when the run already had a cost_entry (nothing is written). `row.runId`
+   * is required (Codex PR408-r3 finding 1; the M3.4 design note that uses it lands with
+   * c2-a-v5-2).
+   */
+  addCostOnce(row: CostRow): Promise<boolean>;
   recordError(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<void>;
   markRunning(runId: string): Promise<void>;
   finishRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<void>;
@@ -169,6 +177,19 @@ export class MemoryRunStore implements RunStore {
       throw new Error("store-down");
     }
     this.costs.push({ ...row });
+  }
+  /** Test hook: throw on the next n addCostOnce calls (separate from addCost's). */
+  failAddCostOnceTimes = 0;
+  /** Check and insert in one synchronous step (no await between them), like the Postgres per-run lock. */
+  async addCostOnce(row: CostRow) {
+    assertRunId(row.runId);
+    if (this.failAddCostOnceTimes > 0) {
+      this.failAddCostOnceTimes -= 1;
+      throw new Error("store-down");
+    }
+    if (this.costs.some((c) => c.runId === row.runId)) return false;
+    this.costs.push({ ...row });
+    return true;
   }
   async recordError(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean) {
     if ((type === "policy_denied" || type === "budget_exceeded") && countsAsAttempt) throw new Error("run_error_not_an_attempt");
