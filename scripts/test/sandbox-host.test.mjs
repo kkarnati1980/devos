@@ -107,7 +107,7 @@ test("AT8 (decision 1; AT16v): the launcher listens on /run/devos-sandbox/sandbo
   // A real path that is not an installed build's, or one that cannot be resolved, has no catalogue.
   assert.equal(hostPaths(`file://${link}`, () => "/tmp/elsewhere/app/dist/sandboxd-main.js").catalogue, "");
   assert.equal(hostPaths(`file://${real}`, () => { throw Object.assign(new Error("gone"), { code: "ENOENT" }); }).catalogue, "");
-  // The default is the real realpath (here the path does not exist, so: no catalogue).
+  // A path that does not exist gives no catalogue (the default resolver itself is pinned by the source check below).
   assert.equal(hostPaths(`file:///nonexistent-devos/root/.devos/sandbox/builds/${b}/app/dist/sandboxd-main.js`).catalogue, "");
   // An entry point that is not an installed build's own has no catalogue (an empty path, which no read finds).
   for (const bad of [
