@@ -15,7 +15,7 @@ test("AT14 a held module and its dependents wait; every other module keeps runni
   // Holding a running module frees its lane, cancels its run, and the next ready module takes the lane.
   const h = hold(s, "a");
   assert.deepEqual(h.actions, [{ type: "cancel_run", moduleId: "a" }, { type: "next_ready" }]);
-  assert.equal(h.schedule.status.a, "held");
+  assert.equal(h.schedule.status.a, "cancelling", "held, waiting for its cancelled run to end");
   assert.deepEqual(h.schedule.lanes, [null, "c"]);
   assert.ok(Object.isFrozen(h.schedule) && Object.isFrozen(h.actions));
   const n = nextAssignments(h.schedule);
@@ -23,16 +23,24 @@ test("AT14 a held module and its dependents wait; every other module keeps runni
   assert.equal(n.schedule.status.b, "pending", "a dependent of a held module waits, it is not blocked");
   assert.equal(n.schedule.status.c, "running", "the unrelated running module is untouched");
 
-  // A late run end for the held module is refused; holding again is a no-op.
-  assert.throws(() => taskEnded(n.schedule, "a", { kind: "done" }), code("bad_state"));
+  // Until the cancelled run ends, the module cannot be unheld; holding again is a no-op.
+  assert.throws(() => unhold(n.schedule, "a"), code("bad_state"));
   const again = hold(n.schedule, "a");
   assert.equal(again.schedule, n.schedule);
   assert.deepEqual(again.actions, []);
+  // The cancelled run's end, whatever it reports, only completes the hold: "done" does not mark it done.
+  assert.throws(() => taskEnded(n.schedule, "a", { kind: "maybe" }), code("bad_input"));
+  const ended = taskEnded(n.schedule, "a", { kind: "done" });
+  assert.equal(ended.schedule.status.a, "held");
+  assert.deepEqual(ended.actions, []);
+  assert.deepEqual(ended.schedule.lanes, n.schedule.lanes, "no lane changes");
+  // A second late end is refused, and so is any end while held.
+  assert.throws(() => taskEnded(ended.schedule, "a", { kind: "done" }), code("bad_state"));
 
   // Holding a pending module keeps every lane; a held module is never assigned.
-  const hb = hold(n.schedule, "b");
+  const hb = hold(ended.schedule, "b");
   assert.deepEqual(hb.actions, []);
-  assert.deepEqual(hb.schedule.lanes, n.schedule.lanes);
+  assert.deepEqual(hb.schedule.lanes, ended.schedule.lanes);
   const done = taskEnded(taskEnded(hb.schedule, "c", { kind: "done" }).schedule, "d", { kind: "done" }).schedule;
   assert.deepEqual(nextAssignments(done).assignments, [], "held modules are not assigned even with free lanes");
 
@@ -43,11 +51,30 @@ test("AT14 a held module and its dependents wait; every other module keeps runni
   assert.deepEqual(nextAssignments(u.schedule).assignments.map((x) => x.moduleId), ["a"]);
 
   // Only pending, running or blocked modules can be held; only a held one can be unheld; unknown ids are refused.
+  assert.ok(Object.isFrozen(u.schedule) && Object.isFrozen(u.actions));
   assert.throws(() => hold(done, "c"), code("bad_state"));
   assert.throws(() => unhold(done, "c"), code("bad_state"));
   assert.throws(() => hold(done, "zz"), code("unknown_module"));
   assert.throws(() => unhold(done, Symbol("x")), code("unknown_module"));
   assert.throws(() => hold({ ...done }, "a"), code("bad_state"), "only package-made schedules");
+  assert.throws(() => unhold({ ...done }, "a"), code("bad_state"), "only package-made schedules");
+  const throwing = { get kind() { throw new Error("boom"); }, toString() { throw new Error("boom"); } };
+  for (const fn of [hold, unhold]) {
+    for (const id of [Symbol("x"), throwing, 1n, null]) assert.throws(() => fn(done, id), code("unknown_module"));
+    for (const bad of [throwing, null, Symbol("s")]) assert.throws(() => fn(bad, "a"), code("bad_state"));
+  }
+});
+
+test("AT14 a cancelled run's late end can never be read as a later assignment's end", () => {
+  const { schedule: s } = nextAssignments(createSchedule({ modules: [mod("a")] }, { lanes: 1 }));
+  const h = hold(s, "a").schedule;
+  assert.throws(() => unhold(h, "a"), code("bad_state"), "no unhold, so no reassignment, before run 1 ends");
+  const u = unhold(taskEnded(h, "a", { kind: "done" }).schedule, "a").schedule;
+  const r2 = nextAssignments(u).schedule; // run 2 starts
+  assert.equal(r2.status.a, "running");
+  // Run 1 already ended, so the next end is run 2's own.
+  const d = taskEnded(r2, "a", { kind: "done" }).schedule;
+  assert.equal(d.status.a, "done");
 });
 
 test("AT14 a module unheld after its dependency deadlocked is blocked, and so are its dependents", () => {
@@ -59,6 +86,8 @@ test("AT14 a module unheld after its dependency deadlocked is blocked, and so ar
   const u = unhold(d, "b").schedule;
   assert.equal(u.status.b, "blocked");
   assert.equal(u.status.c, "blocked");
+  // A deadlocked module cannot be held.
+  assert.throws(() => hold(u, "a"), code("bad_state"));
   // A blocked module can be held, and unholding it blocks it again.
   const hb = hold(u, "c").schedule;
   assert.equal(hb.status.c, "held");

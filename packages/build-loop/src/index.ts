@@ -276,7 +276,7 @@ function findCycle(stuck: string[], deps: Map<string, string[]>): string[] {
 
 // ---------------------------------------------------------------- scheduler (rules 3, 7, 8)
 
-export type ModuleStatus = "pending" | "running" | "done" | "deadlocked" | "blocked" | "held";
+export type ModuleStatus = "pending" | "running" | "done" | "deadlocked" | "blocked" | "held" | "cancelling";
 export const DEFAULT_LANES = 2;
 export const MAX_LANES = 3;
 
@@ -318,7 +318,7 @@ function isReady(s: Schedule, id: string): boolean {
 }
 
 function ownSchedule(input: Schedule): Schedule {
-  if (!isMinted(SCHEDULES, input)) throw new BuildLoopError("bad_state", "a schedule must come from createSchedule, nextAssignments or taskEnded");
+  if (!isMinted(SCHEDULES, input)) throw new BuildLoopError("bad_state", "a schedule must come from createSchedule, nextAssignments, taskEnded, hold or unhold");
   return input;
 }
 
@@ -358,6 +358,13 @@ const MAX_REASON = 4000;
 export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOutcome): { schedule: Schedule; actions: readonly Action[] } {
   const schedule = ownSchedule(input);
   knownModule(schedule, moduleId);
+  if (schedule.status[moduleId] === "cancelling") {
+    // Rule 15: the cancelled run's own end, whatever it reports, only completes the hold; it never moves the module.
+    const { kind } = plainObject(rawOutcome, ["kind"], "bad_input", "outcome");
+    if (kind !== "done" && kind !== "failed" && kind !== "deadlocked") throw new BuildLoopError("bad_input", "outcome.kind must be done, failed or deadlocked");
+    const status = { ...schedule.status, [moduleId]: "held" as ModuleStatus };
+    return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status }), actions: [] });
+  }
   const lane = schedule.lanes.indexOf(moduleId);
   if (schedule.status[moduleId] !== "running" || lane === -1) {
     throw new BuildLoopError("bad_state", `module ${moduleId} is not running`, { status: schedule.status[moduleId] });
@@ -435,14 +442,21 @@ export function hold(input: Schedule, rawModuleId: string): { schedule: Schedule
   const schedule = ownSchedule(input);
   const moduleId = knownModule(schedule, rawModuleId);
   const was = schedule.status[moduleId];
-  if (was === "held") return deepFreeze({ schedule, actions: [] });
+  if (was === "held" || was === "cancelling") return deepFreeze({ schedule, actions: [] });
   if (was !== "pending" && was !== "running" && was !== "blocked") {
     throw new BuildLoopError("bad_state", `module ${moduleId} cannot be held`, { status: was });
   }
-  const status = { ...schedule.status, [moduleId]: "held" as ModuleStatus };
-  if (was !== "running") return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status }), actions: [] });
+  if (was !== "running") {
+    const status = { ...schedule.status, [moduleId]: "held" as ModuleStatus };
+    return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status }), actions: [] });
+  }
+  // A running module waits for its cancelled run's end ("cancelling") before it can be unheld, so that run's late
+  // end can never be read as the end of a later assignment (pre-review: the scheduler has no run identity).
+  const lane = schedule.lanes.indexOf(moduleId);
+  if (lane === -1) throw new BuildLoopError("bad_state", `module ${moduleId} has no lane`);
+  const status = { ...schedule.status, [moduleId]: "cancelling" as ModuleStatus };
   const lanes = [...schedule.lanes];
-  lanes[lanes.indexOf(moduleId)] = null;
+  lanes[lane] = null;
   return deepFreeze({
     schedule: mint(SCHEDULES, { ...schedule, status, lanes }),
     actions: [{ type: "cancel_run", moduleId }, { type: "next_ready" }],
@@ -453,7 +467,8 @@ export function unhold(input: Schedule, rawModuleId: string): { schedule: Schedu
   const schedule = ownSchedule(input);
   const moduleId = knownModule(schedule, rawModuleId);
   if (schedule.status[moduleId] !== "held") {
-    throw new BuildLoopError("bad_state", `module ${moduleId} is not held`, { status: schedule.status[moduleId] });
+    // "cancelling" too: its cancelled run has not reported its end yet.
+    throw new BuildLoopError("bad_state", `module ${moduleId} is not held, or its cancelled run has not ended`, { status: schedule.status[moduleId] });
   }
   const status = { ...schedule.status, [moduleId]: "pending" as ModuleStatus };
   propagateBlocked(schedule.plan, status); // a dependency may have deadlocked while it was held
