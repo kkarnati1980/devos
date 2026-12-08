@@ -21,8 +21,32 @@
 # SANDBOXD_PREFIX (which also prefixes /proc), DOCKER, SYSTEMCTL, GETFACL and SANDBOXD_SOCKET_WAIT exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
+# Codex PR442-r1: the very first command arms a self-contained trap (no function needed), so a signal before `fail` exists
+# still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a dead stderr changes nothing; pre-review low); the
+# `fail` trap below replaces it.
+trap 'trap "" PIPE; printf "%s\n" "sandboxd-install-failed interrupted" >&2 2>/dev/null; exit 1' INT TERM HUP
 set -euo pipefail
 umask 077
+
+# Pre-review of c2-b-ii-a-1b (medium 2): a write to a closed or dead stderr never changes the outcome: SIGPIPE is ignored
+# for the whole script, and every fixed line is best effort.
+trap '' PIPE
+# Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
+# has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own
+# stderr is duplicated once, here, as fd 8, and `say` writes only to it (best effort: a closed stderr leaves no fd 8).
+# (Bash, not in POSIX mode, keeps running when this redirection fails: a closed stderr leaves fd 8 unset.)
+exec 8>&2 || true
+# Codex PR432-r1 (3), carried into 1b-i-w: a fixed line is written by a time-limited external `printf`, so a stalled stderr
+# cannot hold the installer (or its halt) forever.
+say() { timeout --kill-after=1 5 printf '%s\n' "$1" >&8 2>/dev/null || true; }
+HALT=0
+# Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
+fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; [ "$HALT" = 0 ] || halt; exit 1; }
+# Design note "One boundary for signals, one rule for paths" (a), after Codex PR437-r3 (1) and PR442-r1: the failing trap is
+# armed as the script's first action, before any path, variable or environment step and before the lock, so no step of the installer runs outside a trap that prints a
+# fixed line. The only exception is the held-signal window around the build directory's `mkdir` below, which re-arms it
+# at once.
+trap 'fail interrupted' INT TERM HUP
 
 # Base images, resolved in CI on 8 Dec 2026 (M3.1 build record, c2-b-ii-a): multi-arch index digests.
 readonly NODE_SLIM='node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb'
@@ -58,25 +82,6 @@ LOCK="$P/root/.devos/sandboxd-install.lock"
 for v in $(compgen -e); do case "$v" in DOCKER_*|BUILDX_*|BUILDKIT_*) unset "$v" ;; esac; done
 export DOCKER_HOST="unix:///var/run/docker.sock"
 
-# Pre-review of c2-b-ii-a-1b (medium 2): a write to a closed or dead stderr never changes the outcome: SIGPIPE is ignored
-# for the whole script, and every fixed line is best effort.
-trap '' PIPE
-# Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
-# has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own
-# stderr is duplicated once, here, as fd 8, and `say` writes only to it (best effort: a closed stderr leaves no fd 8).
-# (Bash, not in POSIX mode, keeps running when this redirection fails: a closed stderr leaves fd 8 unset.)
-exec 8>&2 || true
-# Codex PR432-r1 (3), carried into 1b-i-w: a fixed line is written by a time-limited external `printf`, so a stalled stderr
-# cannot hold the installer (or its halt) forever.
-say() { timeout --kill-after=1 5 printf '%s\n' "$1" >&8 2>/dev/null || true; }
-HALT=0
-# Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
-fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; [ "$HALT" = 0 ] || halt; exit 1; }
-# Design note "One boundary for signals, one rule for paths" (a), after Codex PR437-r3 (1): the failing trap is armed as the
-# script's first action once `fail` exists, before the lock, so no step of the installer runs outside a trap that prints a
-# fixed line. The only exception is the held-signal window around the build directory's `mkdir` below, which re-arms it
-# at once.
-trap 'fail interrupted' INT TERM HUP
 # Runs a Docker call with a time limit; its output is never printed (it could quote image config).
 d() { local t="$1"; shift; timeout --kill-after=10 "$t" "$DOCKER" "$@"; }
 sc() { timeout --kill-after=10 120 "$SYSTEMCTL" "$@" >/dev/null 2>&1; }

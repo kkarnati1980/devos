@@ -17,6 +17,7 @@ const AGENT = "ghcr.io/devos/sandbox-agent@sha256:" + "a".repeat(64);
 const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
 const REAL_MKDIR = spawnSync("sh", ["-c", "command -v mkdir"], { encoding: "utf8" }).stdout.trim();
 const REAL_REALPATH = spawnSync("sh", ["-c", "command -v realpath"], { encoding: "utf8" }).stdout.trim();
+const REAL_DIRNAME = spawnSync("sh", ["-c", "command -v dirname"], { encoding: "utf8" }).stdout.trim();
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
 const SPAWN_LIMIT_MS = 45_000;
 
@@ -218,7 +219,21 @@ exit 0
   // A realpath that, with SWAP_AT=after-root-check, swaps a link in for the install root right after answering the root check
   // (Codex PR440-r2: the window before the builds mkdir). Every call is the real realpath.
   writeFileSync(path.join(bin, "realpath"), `#!/bin/sh\nR="${dir}/root/root/.devos/sandbox"\n# SWAP_AT=builds-nl (Codex PR440-r3): just before the builds real-path check (after its link checks), builds is moved to a\n# name ending in a newline and a link to it put in its place.\ncase "$SWAP_AT:$*" in "builds-nl:-e $R/builds") mv "$R/builds" "$R/builds\n" && ln -s "$R/builds\n" "$R/builds" ;; esac\n${REAL_REALPATH} "$@"; rc=$?\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "after-root-check:-e $R") mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\nexit $rc\n`);
-  for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath"]) chmodSync(path.join(bin, f), 0o755);
+  // A dirname that, with KILL_AT_DIRNAME, sends SIGTERM to the installer while it resolves its repository path (its first
+  // step, inside a command substitution; Codex PR442-r1): the installer is the
+  // topmost of the unbroken chain of processes running this script directly above it.
+  writeFileSync(path.join(bin, "dirname"), `#!/bin/sh
+if [ -n "$KILL_AT_DIRNAME" ]; then
+  p=$PPID; top=""
+  while [ "$p" -gt 1 ]; do
+    case "$(tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in "bash ${SCRIPT}"*) top=$p ;; *) break ;; esac
+    p=$(cut -d' ' -f4 /proc/$p/stat)
+  done
+  [ -n "$top" ] && kill -TERM "$top"
+fi
+exec ${REAL_DIRNAME} "$@"
+`);
+  for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
@@ -662,6 +677,18 @@ test("AT16v (Codex PR440-r3): a link to a target whose name ends in a newline is
       assert.equal(statSync(target).mode & 0o777, 0o755, "a rejected path is never modified");
     }
   }
+});
+
+test("AT16v (Codex PR442-r1): a signal during the first steps (the repository path) fails `interrupted` with nothing made", { timeout: 60_000 }, () => {
+  const s = setup({ KILL_AT_DIRNAME: "1" });
+  assert.equal(s.r.signal, null);
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed interrupted\n");
+  assert.deepEqual(s.calls, []);
+  assert.ok(!existsSync(s.root));
+  // The first command of the script is the trap that needs no function (a signal before `fail` exists).
+  const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
+  assert.match(code[0], /^trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP$/);
 });
 
 test("AT16v (pre-review of the PR440-r1 fix, low): a linked install lock is refused and its target is left as it was", { timeout: 60_000 }, () => {
