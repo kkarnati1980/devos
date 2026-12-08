@@ -709,8 +709,9 @@ const MISMATCH: ReviewRunResult = Object.freeze({ status: "failed", reason: "rev
  *   event is appended first; only the delivery whose append wins charges the estimate, and only an open row is ended;
  * - newest event is an outcome or a progress event: claim it (`review-resumed`), then finish it (bill, verdict, error
  *   row, and the end only while the row is open);
- * - a paid verdict left in an error event (`store_failed`) whose run already ended is stored now, and only that (c1:
- *   retry the store, not the review); the row keeps its end;
+ * - a paid verdict left in an error event (`store_failed`) whose run already ended is stored only under KK's retry
+ *   (`storeRetry`), after its `review-resumed` claim wins the seq (PR422-r2 (2); c1: retry the store, not the review);
+ *   the row keeps its end;
  * - a run that already ended with nothing left to settle is left exactly as it ended.
  */
 async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRunResult> {
@@ -798,7 +799,8 @@ async function repeat(deps: ReviewRunDeps, job: ReviewRunJob): Promise<ReviewRun
     return resultOf(done.outcome, done.outcome.type === "status" ? "succeeded" : "failed", errs.n);
   }
   // An ended row with nothing left to settle. A paid verdict its error still carries is stored only by KK's dead-letter
-  // retry (`job.storeRetry === true`, Codex PR411-r1 (2)); an ordinary redelivery replays the logged failure below, so the
+  // retry (`job.storeRetry === true`, Codex PR411-r1 (2)), through the claim above (PR422-r2 (2), the rewrite to `verdict`);
+  // an ordinary redelivery replays the logged failure below, so the
   // queue's answer never depends on whether the verdict store has recovered by then.
   // PR422-r1 (1): an ordinary redelivery stores nothing, but a verdict the store already holds is brought into the log.
   if (unstored && isError && run.status !== "succeeded") {
@@ -865,6 +867,7 @@ async function appendStored(store: RunStore, runId: string, seq: number, logged:
 async function refuse(deps: ReviewRunDeps, runId: string, projectId: string, code: string): Promise<ReviewRunResult> {
   const { store } = deps;
   const message = `review-${code}`;
+  // The tag is unused (no usage, no cost); c2-b derives it from the kind when it adds `challenge` (pre-review, low 4).
   const outcome: Outcome = { type: "error", payload: { reason: message, errorType: "missing_input", refused: true, bill: { usage: null, usd: 0, tag: "review" } } };
   await store.appendEvent({ runId, seq: 1, ts: Date.now(), type: "error", payload: outcome.payload });
   const errs: Errs = { n: 0 };
