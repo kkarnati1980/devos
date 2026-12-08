@@ -178,9 +178,10 @@ export const RESUME_LEASE_MS = 120_000;
  * the write lease. A repeat delivery records `review-interrupted` only once the marker is older than this, so it never
  * takes the outcome's seq from a worker still inside its call (Codex PR399-r3).
  */
-// Codex PR415-r1/r2 (c2-a-v8-1): after its timeout the client keeps reading for at most `DRAIN_MS`, so the call's whole
-// window is `REVIEW_TIMEOUT_MS + DRAIN_MS` from the send deadline's base, and the lease covers it.
-export const MARKER_LEASE_MS = REVIEW_TIMEOUT_MS + DRAIN_MS + RESUME_LEASE_MS;
+// PR413-r3 (a) and PR415-r1/r2 (c2-a-v8-1): the request may be written up to the send deadline (`deadlineAt`, the marker's
+// ts + REVIEW_TIMEOUT_MS), and its answer then has `REVIEW_TIMEOUT_MS + DRAIN_MS` from the write. The lease covers that
+// whole window: `deadlineAt + REVIEW_TIMEOUT_MS + DRAIN_MS + RESUME_LEASE_MS` from the marker's ts.
+export const MARKER_LEASE_MS = 2 * REVIEW_TIMEOUT_MS + DRAIN_MS + RESUME_LEASE_MS;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -507,7 +508,8 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
       if (!(left >= 1)) return Promise.resolve({ status: "error", reason: "not_sent" });
       // Design note "A side effect is gated only by what cannot change before it happens" (b): the absolute wall-clock send
       // deadline travels with the call, so the client (and the service, on the wire) refuse a send after it.
-      return deps.call(r, { timeoutMs: Math.min(left, REVIEW_TIMEOUT_MS), deadlineAt: markerTs + REVIEW_TIMEOUT_MS });
+      // PR413-r3 (a): the answer timer is never derived from the deadline; the deadline bounds only the send.
+      return deps.call(r, { timeoutMs: REVIEW_TIMEOUT_MS, deadlineAt: markerTs + REVIEW_TIMEOUT_MS });
     };
     const out = await runReviewJob({ slugOf: async () => slug, call, record: async () => { throw DEFERRED; } }, { projectId, round, request: req as unknown as ReviewJobCommit });
     usage = "usage" in out && out.usage ? out.usage : null;

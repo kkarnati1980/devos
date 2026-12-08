@@ -767,8 +767,9 @@ test("Codex PR399-r3 (2): a run cancelled or limit-stopped during its call keeps
 });
 
 test("Codex PR399-r3 (1): the marker is held for the call's deadline plus the write lease", async () => {
-  // c2-a-v8-1: the client may read for DRAIN_MS after its timeout, so the lease covers that window too.
-  assert.equal(MARKER_LEASE_MS, REVIEW_TIMEOUT_MS + DRAIN_MS + RESUME_LEASE_MS);
+  // PR413-r3 (a), c2-a-v8-1: a send up to the deadline (ts + REVIEW_TIMEOUT_MS) has REVIEW_TIMEOUT_MS + DRAIN_MS for its
+  // answer, so the lease covers deadline + REVIEW_TIMEOUT_MS + DRAIN_MS + the write lease.
+  assert.equal(MARKER_LEASE_MS, 2 * REVIEW_TIMEOUT_MS + DRAIN_MS + RESUME_LEASE_MS);
   const t0 = 1_000_000_000_000;
   for (const [age, interrupted] of [[MARKER_LEASE_MS - 1, false], [MARKER_LEASE_MS, true]]) {
     const store = seeded();
@@ -1341,7 +1342,7 @@ test("Codex PR408-r3 (2): a redelivered and a replayed paid bad_verdict failure 
   assert.equal(store.telemetry.length, 1);
 });
 
-test("Codex PR411-r1 (1): a call is sent only inside its marker's deadline, and is given only the time left", async () => {
+test("Codex PR411-r1 (1): a call is sent only inside its marker's deadline (PR413-r3 (a): with the full answer timer)", async () => {
   // The call gets the time left on the delivery's own clock, never more than REVIEW_TIMEOUT_MS.
   const s1 = seeded();
   let t = 0;
@@ -1350,8 +1351,9 @@ test("Codex PR411-r1 (1): a call is sent only inside its marker's deadline, and 
   s1.markRunningIfOpen = async (id) => { t += 1000; return slow(id); };
   const ok = await runReview({ ...deps(s1, async (_r, opts) => { seen = opts; return { status: "verdict", usage: U, verdict: PASS }; }), clock: () => t }, job());
   assert.equal(ok.status, "succeeded");
-  // At most the time left on the delivery's clock; the wall-clock bound may take a few ms more on a slow box.
-  assert.ok(seen.timeoutMs <= REVIEW_TIMEOUT_MS - 1000 && seen.timeoutMs > REVIEW_TIMEOUT_MS - 61_000, String(seen.timeoutMs));
+  // PR413-r3 (a): the answer timer is the full REVIEW_TIMEOUT_MS, never the time left; the deadline bounds only the send.
+  assert.equal(seen.timeoutMs, REVIEW_TIMEOUT_MS);
+  assert.ok(Number.isSafeInteger(seen.deadlineAt) && seen.deadlineAt <= Date.now() + REVIEW_TIMEOUT_MS, String(seen.deadlineAt));
   // A worker stalls after its marker (in its start) past its deadline, while a redelivery past the marker's lease records
   // `review-interrupted`, charges the estimate and ends the run. When the worker resumes it sends nothing.
   const store = seeded();
