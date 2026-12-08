@@ -22,8 +22,9 @@
 # them.
 
 # Codex PR442-r1: the very first command arms a self-contained trap (no function needed), so a signal before `fail` exists
-# still prints the fixed line and exits 1; the `fail` trap below replaces it.
-trap 'printf "%s\n" "sandboxd-install-failed interrupted" >&2 2>/dev/null; exit 1' INT TERM HUP
+# still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a dead stderr changes nothing; pre-review low); the
+# `fail` trap below replaces it.
+trap 'trap "" PIPE; printf "%s\n" "sandboxd-install-failed interrupted" >&2 2>/dev/null; exit 1' INT TERM HUP
 set -euo pipefail
 umask 077
 
