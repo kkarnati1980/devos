@@ -131,6 +131,19 @@ test("AT8 failed keeps the lane; done frees it and unblocks dependents in plan o
 });
 
 test("AT10 only package-made, frozen state is accepted; caller data is read through descriptors only; hostile values give typed errors", () => {
+  // The worktree entry points also give typed errors for hostile values (a2 pre-review low).
+  const hostile = [Symbol("h"), { toString() { throw new Error("ran"); } }, { [Symbol.toPrimitive]() { throw new Error("ran"); } }];
+  const wreg = mark(release(assignWriter(emptyRegistry(), "w/h", "b1"), "w/h", "b1"), "w/h", false);
+  for (const h of hostile) {
+    assert.throws(() => retire(wreg, h, 1), code("bad_path"));
+    assert.throws(() => retire(wreg, "w/h", h), code("bad_input"));
+    assert.throws(() => retire(h, "w/h", 1), code("bad_input"));
+    assert.throws(() => cleanupPlan(h), code("bad_input"));
+    assert.throws(() => normalisePath(h), code("bad_path"));
+    assert.equal(canWritePath("x", "b1", h), false);
+    assert.equal(canWritePath(h, "b1", "release"), false);
+    assert.equal(canWritePath("x", h, "release"), false);
+  }
   const hand = { plan: { order: ["a", "b"], deps: { a: [], b: ["a"] }, done: [] }, status: { a: "pending", b: "pending" }, lanes: [null, null], integrationOwner: "release" };
   assert.throws(() => nextAssignments(hand), code("bad_state"), "a hand-built schedule is refused");
   const { schedule: s } = nextAssignments(createSchedule({ modules: [mod("a"), mod("b", "a")] }));
@@ -428,6 +441,9 @@ test("AT9 handoff format: valid fields render; bad fields are refused; text cann
   const bads = [
     { headSha: SHA.toUpperCase() }, { headSha: "abc" }, { tests: [] }, { tests: [{ command: "x", exitCode: 1.5 }] }, { tests: [{ command: "x", exitCode: 2 ** 32 }] },
     { tests: [{ command: "x", exitCode: "0" }] }, { summary: "x".repeat(4001) }, { summary: "" },
+    // Every bound with a real, plain value (a2 pre-review low): command, open item, test count, lowest exit code.
+    { tests: [{ command: "x".repeat(501), exitCode: 0 }] }, { openItems: ["x".repeat(501)] }, { tests: Array.from({ length: 51 }, () => ({ command: "x", exitCode: 0 })) },
+    { tests: [{ command: "x", exitCode: -(2 ** 31) - 1 }] },
     { openItems: Array(21).fill("x") }, { tests: new Array(3) }, { openItems: new Array(2) }, { branch: "a/../b" }, { branch: "build/x.lock" }, { branch: "build/x.LOCK" }, { branch: "head" }, { branch: "Head" }, { branch: "build/a\u0085b" }, { branch: "build/a\u2028b" }, { branch: "build/caf\u00e9" }, { branch: "build/x." }, { branch: "build/.x" }, { branch: "a@{b" }, { branch: "HEAD" }, { branch: "-x" }, { branch: "a b" }, { branch: "a:b" }, { branch: "@" }, { moduleId: "../x" }, { deadlocked: "no" },
   ];
   for (const b of bads) assert.throws(() => makeHandoff({ ...fields, ...b }), code("bad_handoff"), JSON.stringify(b).slice(0, 60));
