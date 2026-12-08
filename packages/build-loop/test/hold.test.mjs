@@ -36,6 +36,9 @@ test("AT14 a held module and its dependents wait; every other module keeps runni
   assert.deepEqual(ended.schedule.lanes, n.schedule.lanes, "no lane changes");
   // A second late end is refused, and so is any end while held.
   assert.throws(() => taskEnded(ended.schedule, "a", { kind: "done" }), code("bad_state"));
+  const heldAgain = hold(ended.schedule, "a");
+  assert.equal(heldAgain.schedule, ended.schedule, "holding a held module is a no-op");
+  assert.deepEqual(heldAgain.actions, []);
 
   // Holding a pending module keeps every lane; a held module is never assigned.
   const hb = hold(ended.schedule, "b");
