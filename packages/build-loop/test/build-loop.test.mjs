@@ -35,6 +35,8 @@ test("AT2 a cycle, self-dependency, missing dependency or duplicate fails before
     [{ modules: [mod("a", "__proto__")] }, "bad_input"],
     [{ modules: [mod("task.lock")] }, "bad_input"],
     [{ modules: [mod("task.")] }, "bad_input"],
+    [{ modules: [mod("isPrototypeOf")] }, "bad_input"],
+    [{ modules: [mod("M1"), mod("m1")] }, "duplicate_module"],
   ];
   for (const [input, c] of cases) {
     let launched = 0;
@@ -85,6 +87,9 @@ test("AT4 two writers cannot share a worktree; readers can; only the holder rele
   callers["worktrees/a"].readers.push("r2");
   assert.deepEqual(next["worktrees/a"].readers, ["r1"], "the result shares no object with the caller");
   assert.ok(Object.isFrozen(next["worktrees/a"]));
+  assert.throws(() => assignWriter({ "w/a": { writer: null, readers: { length: 0 }, dirty: false } }, "w/b", "x"), code("bad_input"));
+  assert.throws(() => assignWriter({ "w/a": null }, "w/b", "x"), code("bad_input"));
+  assert.throws(() => cleanupPlan(null), code("bad_input"));
   assert.throws(() => release(freed, "worktrees/m1", null), code("bad_input"));
   assert.throws(() => release({}, "worktrees/toString", "builder-1"), code("not_holder"));
 });
@@ -152,7 +157,14 @@ test("AT8 failed keeps the lane; done frees it and unblocks dependents in plan o
   let { schedule: s } = nextAssignments(createSchedule(input));
   assert.deepEqual(s.lanes, ["a", "d"]);
   const f = taskEnded(s, "a", { kind: "failed" });
-  assert.equal(f.schedule, s);
+  assert.deepEqual(f.schedule, s);
+  assert.notEqual(f.schedule.plan, s.plan, "a result never shares an object with its input");
+  const hand = { plan: { order: ["a"], deps: { a: [] }, done: [] }, status: { a: "running" }, lanes: ["a", null], integrationOwner: "release" };
+  taskEnded(hand, "a", { kind: "failed" });
+  nextAssignments({ ...hand, status: { a: "pending" }, lanes: [null, null] });
+  assert.ok(!Object.isFrozen(hand) && !Object.isFrozen(hand.status) && !Object.isFrozen(hand.plan), "the caller's schedule is not frozen");
+  assert.throws(() => nextAssignments({ ...hand, lanes: [null, null] }), code("bad_state"), "a running module outside a lane is refused");
+  assert.throws(() => nextAssignments({ ...hand, status: { a: "weird" } }), code("bad_state"));
   assert.deepEqual(f.actions, []);
   assert.deepEqual(nextAssignments(f.schedule).assignments, []);
   const d = taskEnded(s, "a", { kind: "done" });
@@ -183,10 +195,13 @@ test("AT9 handoff format: valid fields render; bad fields are refused; text cann
   const bads = [
     { headSha: SHA.toUpperCase() }, { headSha: "abc" }, { tests: [] }, { tests: [{ command: "x", exitCode: 1.5 }] },
     { tests: [{ command: "x", exitCode: "0" }] }, { summary: "x".repeat(4001) }, { summary: "" },
-    { openItems: Array(21).fill("x") }, { tests: new Array(3) }, { openItems: new Array(2) }, { branch: "a/../b" }, { branch: "build/x.lock" }, { branch: "build/x." }, { branch: "build/.x" }, { branch: "a@{b" }, { moduleId: "../x" }, { deadlocked: "no" },
+    { openItems: Array(21).fill("x") }, { tests: new Array(3) }, { openItems: new Array(2) }, { branch: "a/../b" }, { branch: "build/x.lock" }, { branch: "build/x." }, { branch: "build/.x" }, { branch: "a@{b" }, { branch: "HEAD" }, { moduleId: "../x" }, { deadlocked: "no" },
   ];
   for (const b of bads) assert.throws(() => makeHandoff({ ...fields, ...b }), code("bad_handoff"), JSON.stringify(b).slice(0, 60));
   assert.throws(() => renderHandoff({ ...fields, headSha: "nope" }), code("bad_handoff"));
+  let reads = 0;
+  const tricky = { ...fields, get headSha() { return reads++ === 0 ? SHA : "x`\n## injected"; } };
+  assert.equal(makeHandoff(tricky).headSha, SHA, "each field is read once");
   const s = createSchedule({ modules: [mod("a")] });
   assert.ok(Object.isFrozen(s) && Object.isFrozen(s.status) && Object.isFrozen(s.lanes) && Object.isFrozen(s.plan.order));
   const n = nextAssignments(s);

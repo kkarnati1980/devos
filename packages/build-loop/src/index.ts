@@ -46,7 +46,7 @@ const MAX_DEPS = 100;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 // Names that would hit an inherited accessor or method when used as a plain-object key.
-const RESERVED_IDS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype", "hasOwnProperty", "toString", "valueOf"]);
+const RESERVED_IDS: ReadonlySet<string> = new Set([...Object.getOwnPropertyNames(Object.prototype), "__proto__", "prototype"]);
 
 /** Rule 4a: an id is used as an object key, a path segment and a git branch component, so it must be valid as all three. */
 function validId(id: unknown): id is string {
@@ -62,7 +62,7 @@ function checkId(id: unknown, what: string): string {
 
 /** git check-ref-format --branch rules for the names this package builds or accepts. */
 function validBranch(b: unknown): b is string {
-  if (typeof b !== "string" || !BRANCH_RE.test(b) || b.includes("..") || b.includes("@{") || b.endsWith(".") || b.endsWith("/")) return false;
+  if (typeof b !== "string" || b === "HEAD" || !BRANCH_RE.test(b) || b.includes("..") || b.includes("@{") || b.endsWith(".") || b.endsWith("/")) return false;
   return b.split("/").every((c) => c.length > 0 && !c.startsWith(".") && !c.endsWith(".lock"));
 }
 
@@ -104,10 +104,14 @@ function planInner(input: PlanInput): Plan {
 
   const ids: string[] = [];
   const deps = new Map<string, string[]>();
+  const lowered = new Map<string, string>(); // worktree paths must not collide on a case-insensitive file system
   for (const m of input.modules) {
     if (m === null || typeof m !== "object") throw new PlanError("bad_input", "each module must be an object");
     const id = checkId(m.id, "module id");
     if (deps.has(id)) throw new PlanError("duplicate_module", `module ${id} is listed twice`, { module: id });
+    const folded = id.toLowerCase();
+    if (lowered.has(folded)) throw new PlanError("duplicate_module", `modules ${lowered.get(folded)} and ${id} differ only in case`, { module: id });
+    lowered.set(folded, id);
     if (!Array.isArray(m.dependsOn) || m.dependsOn.length > MAX_DEPS) {
       throw new PlanError("bad_input", `module ${id}: dependsOn must be an array of at most ${MAX_DEPS} ids`, { module: id });
     }
@@ -210,7 +214,37 @@ function isReady(s: Schedule, id: string): boolean {
   return s.status[id] === "pending" && s.plan.deps[id]!.every((d) => s.status[d] === "done");
 }
 
-export function nextAssignments(schedule: Schedule): { schedule: Schedule; assignments: readonly Assignment[] } {
+const STATUSES: ReadonlySet<string> = new Set(["pending", "running", "done", "deadlocked", "blocked"]);
+
+/**
+ * Rule 10: a schedule passed in is re-checked and copied in full, so a result never shares an object with (or
+ * freezes) the caller's input, and a hand-built schedule cannot carry state the planner would not produce.
+ */
+function copySchedule(input: Schedule): Schedule {
+  if (input === null || typeof input !== "object" || input.plan === null || typeof input.plan !== "object") {
+    throw new BuildLoopError("bad_state", "schedule must come from createSchedule");
+  }
+  const plan = planModules({
+    modules: Array.from(input.plan.order ?? [], (id) => ({ id, dependsOn: Object.hasOwn(input.plan.deps ?? {}, id) ? input.plan.deps[id]! : [] })),
+    done: input.plan.done,
+  });
+  const status: Record<string, ModuleStatus> = {};
+  for (const id of plan.order) {
+    const st = input.status !== null && typeof input.status === "object" && Object.hasOwn(input.status, id) ? input.status[id] : undefined;
+    if (typeof st !== "string" || !STATUSES.has(st)) throw new BuildLoopError("bad_state", `module ${id} has no valid status`);
+    status[id] = st as ModuleStatus;
+  }
+  if (!Array.isArray(input.lanes) || input.lanes.length < 1 || input.lanes.length > MAX_LANES) throw new BuildLoopError("bad_state", "schedule lanes are invalid");
+  const lanes = Array.from(input.lanes, (l) => (l === null ? null : l));
+  const inLane = lanes.filter((l): l is string => l !== null);
+  if (new Set(inLane).size !== inLane.length || inLane.some((l) => status[l] !== "running") || plan.order.some((id) => status[id] === "running" && !inLane.includes(id))) {
+    throw new BuildLoopError("bad_state", "schedule lanes and running modules disagree");
+  }
+  return { plan, status, lanes, integrationOwner: checkId(input.integrationOwner, "integration owner") };
+}
+
+export function nextAssignments(input: Schedule): { schedule: Schedule; assignments: readonly Assignment[] } {
+  const schedule = copySchedule(input);
   const status = { ...schedule.status };
   const lanes = [...schedule.lanes];
   const assignments: Assignment[] = [];
@@ -241,7 +275,8 @@ export type Action =
 
 const MAX_REASON = 4000;
 
-export function taskEnded(schedule: Schedule, moduleId: string, outcome: TaskOutcome): { schedule: Schedule; actions: readonly Action[] } {
+export function taskEnded(input: Schedule, moduleId: string, outcome: TaskOutcome): { schedule: Schedule; actions: readonly Action[] } {
+  const schedule = copySchedule(input);
   if (typeof moduleId !== "string" || !Object.hasOwn(schedule.status, moduleId)) {
     throw new BuildLoopError("unknown_module", `module ${String(moduleId)} is not in this schedule`);
   }
@@ -326,21 +361,34 @@ export function normalisePath(path: unknown): string {
 }
 
 // Rule 10: every entry is copied, so freezing the result never freezes (or shares) the caller's objects.
-function copyEntry(wt: WorktreeState): WorktreeState {
-  return { writer: wt.writer, readers: Array.isArray(wt.readers) ? [...wt.readers] : (wt.readers as never), dirty: wt.dirty };
+function copyEntry(wt: unknown, path: string): WorktreeState {
+  const e = wt as WorktreeState | null;
+  if (e === null || typeof e !== "object" || !(e.writer === null || validId(e.writer)) || !Array.isArray(e.readers) || !e.readers.every(validId) || typeof e.dirty !== "boolean") {
+    throw new BuildLoopError("bad_input", `worktree ${path} has a malformed entry`, { worktree: path });
+  }
+  return { writer: e.writer, readers: [...e.readers], dirty: e.dirty };
+}
+
+function checkRegistry(reg: Worktrees): void {
+  if (reg === null || typeof reg !== "object" || Array.isArray(reg)) throw new BuildLoopError("bad_input", "a worktree registry must be an object");
+}
+
+function entry(reg: Worktrees, p: string): WorktreeState {
+  checkRegistry(reg);
+  return Object.hasOwn(reg, p) ? copyEntry(reg[p], p) : EMPTY_WT;
 }
 
 function put(reg: Worktrees, path: string, wt: WorktreeState): Worktrees {
   const out: Record<string, WorktreeState> = {};
-  for (const k of Object.keys(reg)) if (k !== path) out[k] = copyEntry(reg[k]!);
-  out[path] = copyEntry(wt);
+  for (const k of Object.keys(reg)) if (k !== path) out[normalisePath(k)] = copyEntry(reg[k], k);
+  out[path] = copyEntry(wt, path);
   return deepFreeze(out);
 }
 
 export function assignWriter(reg: Worktrees, path: string, agent: string): Worktrees {
   const p = normalisePath(path);
   const a = checkId(agent, "agent");
-  const wt = (Object.hasOwn(reg, p) ? reg[p]! : EMPTY_WT);
+  const wt = entry(reg, p);
   if (wt.writer !== null && wt.writer !== a) {
     throw new BuildLoopError("worktree_has_writer", `worktree ${p} already has writer ${wt.writer}`, { worktree: p, writer: wt.writer });
   }
@@ -350,14 +398,15 @@ export function assignWriter(reg: Worktrees, path: string, agent: string): Workt
 export function addReader(reg: Worktrees, path: string, agent: string): Worktrees {
   const p = normalisePath(path);
   const a = checkId(agent, "agent");
-  const wt = (Object.hasOwn(reg, p) ? reg[p]! : EMPTY_WT);
+  const wt = entry(reg, p);
   return put(reg, p, { ...wt, readers: wt.readers.includes(a) ? wt.readers : [...wt.readers, a] });
 }
 
 export function release(reg: Worktrees, path: string, agent: string): Worktrees {
   const p = normalisePath(path);
   const a = checkId(agent, "agent");
-  const wt = Object.hasOwn(reg, p) ? reg[p] : undefined;
+  checkRegistry(reg);
+  const wt = Object.hasOwn(reg, p) ? copyEntry(reg[p], p) : undefined;
   if (wt === undefined) throw new BuildLoopError("not_holder", `worktree ${p} is not registered`);
   if (wt.writer === a) return put(reg, p, { ...wt, writer: null });
   if (wt.readers.includes(a)) return put(reg, p, { ...wt, readers: wt.readers.filter((r) => r !== a) });
@@ -367,10 +416,11 @@ export function release(reg: Worktrees, path: string, agent: string): Worktrees 
 export function markDirty(reg: Worktrees, path: string, dirty: boolean): Worktrees {
   const p = normalisePath(path);
   if (typeof dirty !== "boolean") throw new BuildLoopError("bad_input", "dirty must be a boolean");
-  return put(reg, p, { ...((Object.hasOwn(reg, p) ? reg[p]! : EMPTY_WT)), dirty });
+  return put(reg, p, { ...(entry(reg, p)), dirty });
 }
 
 export function cleanupPlan(reg: Worktrees): { remove: readonly string[]; keep: readonly string[] } {
+  checkRegistry(reg);
   const remove: string[] = [];
   const keep: string[] = [];
   for (const [path, wt] of Object.entries(reg).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
@@ -433,34 +483,34 @@ function text(v: unknown, max: number, what: string, allowEmpty = false): string
   return v;
 }
 
-export function makeHandoff(fields: Handoff): Handoff {
-  if (fields === null || typeof fields !== "object") throw new BuildLoopError("bad_handoff", "handoff must be an object");
+export function makeHandoff(input: Handoff): Handoff {
+  if (input === null || typeof input !== "object") throw new BuildLoopError("bad_handoff", "handoff must be an object");
+  // Each field is read exactly once, so a getter cannot return one value to the check and another to the result.
+  const { moduleId: rawId, branch, headSha, tests: rawTests, summary: rawSummary, openItems: rawItems, deadlocked } = input;
   let moduleId: string;
   try {
-    moduleId = checkId(fields.moduleId, "moduleId");
+    moduleId = checkId(rawId, "moduleId");
   } catch {
     throw new BuildLoopError("bad_handoff", "moduleId must be a module id");
   }
-  const branch = fields.branch;
-  if (!validBranch(branch)) {
-    throw new BuildLoopError("bad_handoff", "branch must be a plain branch name");
-  }
-  if (typeof fields.headSha !== "string" || !SHA_RE.test(fields.headSha)) throw new BuildLoopError("bad_handoff", "headSha must be 40 lowercase hex characters");
-  if (!Array.isArray(fields.tests) || fields.tests.length === 0 || fields.tests.length > HANDOFF_LIMITS.tests) {
+  if (!validBranch(branch)) throw new BuildLoopError("bad_handoff", "branch must be a plain branch name");
+  if (typeof headSha !== "string" || !SHA_RE.test(headSha)) throw new BuildLoopError("bad_handoff", "headSha must be 40 lowercase hex characters");
+  if (!Array.isArray(rawTests) || rawTests.length === 0 || rawTests.length > HANDOFF_LIMITS.tests) {
     throw new BuildLoopError("bad_handoff", `tests must hold 1–${HANDOFF_LIMITS.tests} entries`);
   }
-  const tests = Array.from(fields.tests as readonly HandoffTest[], (t, i) => {
+  const tests = Array.from(rawTests as readonly HandoffTest[], (t, i) => {
     if (t === null || typeof t !== "object") throw new BuildLoopError("bad_handoff", `tests[${i}] must be an object`);
-    if (!Number.isInteger(t.exitCode) || t.exitCode < 0 || t.exitCode > 255) throw new BuildLoopError("bad_handoff", `tests[${i}].exitCode must be an integer 0–255`);
-    return { command: text(t.command, HANDOFF_LIMITS.command, `tests[${i}].command`), exitCode: t.exitCode };
+    const { command, exitCode } = t;
+    if (typeof exitCode !== "number" || !Number.isInteger(exitCode) || exitCode < 0 || exitCode > 255) throw new BuildLoopError("bad_handoff", `tests[${i}].exitCode must be an integer 0–255`);
+    return { command: text(command, HANDOFF_LIMITS.command, `tests[${i}].command`), exitCode };
   });
-  const summary = text(fields.summary, HANDOFF_LIMITS.summary, "summary");
-  if (!Array.isArray(fields.openItems) || fields.openItems.length > HANDOFF_LIMITS.openItems) {
+  const summary = text(rawSummary, HANDOFF_LIMITS.summary, "summary");
+  if (!Array.isArray(rawItems) || rawItems.length > HANDOFF_LIMITS.openItems) {
     throw new BuildLoopError("bad_handoff", `openItems must hold 0–${HANDOFF_LIMITS.openItems} entries`);
   }
-  const openItems = Array.from(fields.openItems as readonly unknown[], (o, i) => text(o, HANDOFF_LIMITS.openItem, `openItems[${i}]`));
-  if (typeof fields.deadlocked !== "boolean") throw new BuildLoopError("bad_handoff", "deadlocked must be a boolean");
-  return deepFreeze({ moduleId, branch, headSha: fields.headSha, tests, summary, openItems, deadlocked: fields.deadlocked });
+  const openItems = Array.from(rawItems as readonly unknown[], (o, i) => text(o, HANDOFF_LIMITS.openItem, `openItems[${i}]`));
+  if (typeof deadlocked !== "boolean") throw new BuildLoopError("bad_handoff", "deadlocked must be a boolean");
+  return deepFreeze({ moduleId, branch, headSha, tests, summary, openItems, deadlocked });
 }
 
 export function renderHandoff(handoff: Handoff): string {
