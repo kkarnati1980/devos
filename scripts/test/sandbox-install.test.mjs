@@ -78,6 +78,8 @@ if [ "$1" = show ]; then
 fi
 # systemctl stop of a unit that is not loaded fails (exit 5), as on a fresh host.
 [ "$1" = stop ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && exit 5
+# FAIL_SECOND_STOP: every stop after the first reports failure (though the launcher did stop: only the answer is lost).
+if [ "$1" = stop ] && [ -n "$FAIL_SECOND_STOP" ]; then [ -e "${dir}/stopped-once" ] && { rm -f "${dir}/active"; exit 1; }; touch "${dir}/stopped-once"; fi
 [ "$1" = stop ] && rm -f "${dir}/active"
 if [ "$1" = enable ] && [ -z "$START_EXITS" ]; then
   touch "${dir}/active"
@@ -209,47 +211,6 @@ test("c2-b-ii-a (Codex PR424-r1 (1), high): the interim role image fails closed:
   assert.equal(r.stdout, "");
 });
 
-test("c2-b-ii-a (Codex PR424-r1 (2), high): the shared egress bridge is created when missing and refused when it has no route out", { timeout: 120_000 }, () => {
-  const fresh = setup({ FAKE_EGRESS: "missing" });
-  assert.equal(fresh.r.status, 0, fresh.r.stderr);
-  const at = (re) => fresh.calls.findIndex((c) => re.test(c));
-  assert.ok(fresh.calls.includes("docker network create --driver bridge --label io.devos.sandbox.egress=1 --opt com.docker.network.bridge.enable_icc=false devos-sb-egress"));
-  assert.ok(at(/^docker network inspect --format \{\{\.Driver\}\} \{\{\.Internal\}\} \{\{json \.Options\}\} \{\{range \.IPAM\.Config\}\}\{\{\.Subnet\}\},\{\{end\}\} devos-sb-egress$/) > at(/^docker network create /));
-  assert.ok(at(/^docker network create /) < at(/^systemctl/));
-  // An existing bridge is used as it is (no second create).
-  const existing = setup();
-  assert.equal(existing.r.status, 0, existing.r.stderr);
-  assert.ok(!existing.calls.some((c) => c.startsWith("docker network create")));
-  // An internal network, or another driver, under that name: refused before anything is built or stopped.
-  const icc = '{"com.docker.network.bridge.enable_icc":"false"}';
-  for (const shape of [`bridge true ${icc} 172.18.0.0/16,`, `overlay false ${icc} 10.0.1.0/24,`, 'bridge false {"com.docker.network.bridge.enable_icc":"true"} 172.18.0.0/16,', "bridge false {} 172.18.0.0/16,", "bridge false null 172.18.0.0/16,", "none"]) {
-    const bad = setup({ EGRESS_SHAPE: shape });
-    assert.equal(bad.r.status, 1, shape);
-    assert.equal(bad.r.stderr, "sandboxd-install-failed egress-network\n", shape);
-    assert.ok(!bad.calls.some((c) => c.startsWith("docker build") || c.startsWith("systemctl")), shape);
-  }
-});
-
-test("c2-b-ii-a (Codex PR424-r2 (4)): a bridge whose options or addressing could take its IPv4 route out away is refused", { timeout: 120_000 }, () => {
-  const icc = '"com.docker.network.bridge.enable_icc":"false"';
-  // Dual stack, in either order, is a bridge with a route out.
-  const dual = setup({ EGRESS_SHAPE: `bridge false {${icc}} fd00:1::/64,172.18.0.0/16,` });
-  assert.equal(dual.r.status, 0, dual.r.stderr);
-  for (const env of [
-    { EGRESS_SHAPE: `bridge false {${icc},"com.docker.network.bridge.inhibit_ipv4":"true"} 172.18.0.0/16,` },
-    { EGRESS_SHAPE: `bridge false {${icc},"com.docker.network.bridge.gateway_mode_ipv4":"isolated"} 172.18.0.0/16,` },
-    { EGRESS_SHAPE: `bridge false {${icc}} fd00:1::/64,` },
-    { EGRESS_SHAPE: `bridge false {${icc}} ` },
-    { EGRESS_JSON: '{"Name":"devos-sb-egress","EnableIPv4":false,"EnableIPv6":true}' },
-    { EGRESS_JSON: "none" },
-  ]) {
-    const bad = setup(env);
-    assert.equal(bad.r.status, 1, JSON.stringify(env));
-    assert.equal(bad.r.stderr, "sandboxd-install-failed egress-network\n", JSON.stringify(env));
-    assert.ok(!bad.calls.some((c) => c.startsWith("docker build") || c.startsWith("systemctl")), JSON.stringify(env));
-  }
-});
-
 test("c2-b-ii-a (Codex PR424-r2 (3)): no inherited builder or BuildKit setting reaches the Docker client", { timeout: 60_000 }, () => {
   const { r, envs } = setup({ BUILDX_BUILDER: "remote", BUILDX_CONFIG: "/tmp/elsewhere", BUILDKIT_HOST: "tcp://remote.example:1234", DOCKER_API_VERSION: "1.24" });
   assert.equal(r.status, 0, r.stderr);
@@ -278,7 +239,8 @@ test("c2-b-ii-a (Codex PR424-r1 (4)): a failed stop, or a state that is not plai
   for (const env of [{ SYSTEMCTL_FAIL: "stop" }, { IS_ACTIVE: "none" }, { IS_ACTIVE: "unknown-state" }, { IS_ACTIVE: "deactivating" }]) {
     const { r, calls, root } = setup(env, seed);
     assert.equal(r.status, 1, JSON.stringify(env));
-    assert.equal(r.stderr, "sandboxd-install-failed stop\n", JSON.stringify(env));
+    // Codex PR424-r3 (2): the launcher is not proved stopped, so the rollback moves nothing and says so on a second line.
+    assert.equal(r.stderr, "sandboxd-install-failed stop\nsandboxd-install-rollback-unproven\n", JSON.stringify(env));
     assert.equal(readFileSync(path.join(root, "node"), "utf8"), "old-node");
     assert.equal(readFileSync(path.join(root, "catalogue.json"), "utf8"), "old-catalogue");
     assert.ok(!calls.includes("systemctl enable --now devos-sandboxd"), JSON.stringify(env));
@@ -408,7 +370,7 @@ test("c2-b-ii-a (pre-review 2, low): a launcher still running after the stop fai
   };
   const { r, calls, root } = setup({ IS_ACTIVE: "active" }, seed);
   assert.equal(r.status, 1);
-  assert.equal(r.stderr, "sandboxd-install-failed stop\n");
+  assert.equal(r.stderr, "sandboxd-install-failed stop\nsandboxd-install-rollback-unproven\n");
   assert.equal(readFileSync(path.join(root, "node"), "utf8"), "old-node");
   assert.equal(readFileSync(path.join(root, "catalogue.json"), "utf8"), "old-catalogue");
   assert.ok(!calls.includes("systemctl enable --now devos-sandboxd"));
@@ -491,10 +453,11 @@ test("c2-b-ii-a (Codex PR424-r2 (1)/(2)): the backups the rollback trusts are ma
     // A stale backup a crashed earlier install left behind.
     writeFileSync(path.join(prefix, "etc/systemd/system/devos-sandboxd.service.old"), "stale-unit");
   };
-  // (1) A stale backup is gone before the stop, so a failed stop restores the unit that ran, never the stale one.
-  const stop = setup({ SYSTEMCTL_FAIL: "stop" }, seed);
+  // (1) A stale backup is replaced before the stop, so a failed start restores the unit that ran, never the stale one.
+  // (A failed stop now moves nothing at all: PR424-r3 (2), tested below.)
+  const stop = setup({ NO_SOCKET: "1" }, seed);
   assert.equal(stop.r.status, 1);
-  assert.equal(stop.r.stderr, "sandboxd-install-failed stop\n");
+  assert.equal(stop.r.stderr, "sandboxd-install-failed no-socket\n");
   assert.equal(readFileSync(stop.unit, "utf8"), "old-unit");
   assert.ok(!existsSync(`${stop.unit}.old`));
   // (1) With no unit installed, a stale backup is removed too: a failed start never puts it in place of the new unit.
@@ -536,4 +499,42 @@ test("c2-b-ii-a (pre-review of the PR424-r2 fix, medium 1): a record backup that
   assert.equal(readFileSync(path.join(root, "installed-build"), "utf8"), "i-20261201000000-0000abcd\n");
   assert.equal(readFileSync(unit, "utf8"), "old-unit");
   assert.equal(calls.filter((c) => c.startsWith("systemctl")).at(-1), "systemctl start devos-sandboxd");
+});
+
+test("c2-b-ii-a-1 (Codex PR424-r3 (2)): a rollback that cannot prove the new launcher stopped moves nothing and keeps its tags", { timeout: 60_000 }, () => {
+  const seed = (prefix) => {
+    const root = path.join(prefix, "root/.devos/sandbox");
+    mkdirSync(path.join(root, "app/dist"), { recursive: true });
+    writeFileSync(path.join(root, "node"), "old-node");
+    writeFileSync(path.join(root, "app/dist/sandboxd-main.js"), "old-app");
+    writeFileSync(path.join(root, "catalogue.json"), "old-catalogue");
+    writeFileSync(path.join(root, "installed-build"), "i-20261201000000-0000abcd\n");
+    mkdirSync(path.join(prefix, "etc/systemd/system"), { recursive: true });
+    writeFileSync(path.join(prefix, "etc/systemd/system/devos-sandboxd.service"), "old-unit");
+  };
+  // The new launcher starts and never serves; the rollback's stop then fails (the fake fails every stop after the first).
+  const { r, calls, root, unit } = setup({ NO_SOCKET: "1", FAIL_SECOND_STOP: "1" }, seed);
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-rollback-unproven\n");
+  // The new files stay in place under the launcher that may run from them; nothing old is moved over them.
+  assert.notEqual(readFileSync(path.join(root, "catalogue.json"), "utf8"), "old-catalogue");
+  assert.notEqual(readFileSync(unit, "utf8"), "old-unit");
+  assert.ok(existsSync(path.join(root, "catalogue.json.old")));
+  // This install's tags are kept (the EXIT trap removes none), and the old launcher is not restarted.
+  assert.ok(!calls.some((c) => /^docker rmi .*:i-/.test(c)));
+  assert.ok(!calls.includes("systemctl start devos-sandboxd"));
+  // A proved stop still restores the previous install and removes this install's tags.
+  const ok = setup({ NO_SOCKET: "1" }, seed);
+  assert.equal(ok.r.stderr, "sandboxd-install-failed no-socket\n");
+  assert.equal(readFileSync(path.join(ok.root, "catalogue.json"), "utf8"), "old-catalogue");
+  assert.ok(ok.calls.some((c) => /^docker rmi ghcr\.io\/devos\/sandbox-agent:i-[0-9]{14}-[0-9a-f]{8} /.test(c)));
+});
+
+test("c2-b-ii-a-1 (Codex PR424-r3 (3)): the unit's one-instance lock is in its own RuntimeDirectory, never in /run/lock", () => {
+  const unitText = readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8");
+  const exec = unitText.split("\n").filter((l) => l.startsWith("ExecStart="));
+  assert.equal(exec.length, 1);
+  assert.match(exec[0], /^ExecStart=\/usr\/bin\/flock --nonblock --conflict-exit-code 75 \/run\/devos-sandbox\/sandboxd\.lock /);
+  assert.ok(!unitText.split("\n").filter((l) => !l.startsWith("#")).some((l) => l.includes("/run/lock")));
+  assert.ok(unitText.split("\n").includes("RuntimeDirectory=devos-sandbox"));
 });

@@ -10,9 +10,10 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 # One instance (c2-b-i low): the lock is taken before the process starts, so before any sweep. A second start fails at
-# once and never removes a live launcher's objects.
+# once and never removes a live launcher's objects. Codex PR424-r3 (3): the lock is in the unit's own RuntimeDirectory
+# (root-owned, made by systemd before ExecStartPre), never in the world-writable /run/lock where any account could take it.
 ExecStartPre=/usr/bin/chgrp devos-sandbox /run/devos-sandbox
-ExecStart=/usr/bin/flock --nonblock --conflict-exit-code 75 /run/lock/devos-sandboxd.lock /root/.devos/sandbox/node /root/.devos/sandbox/app/dist/sandboxd-main.js
+ExecStart=/usr/bin/flock --nonblock --conflict-exit-code 75 /run/devos-sandbox/sandboxd.lock /root/.devos/sandbox/node /root/.devos/sandbox/app/dist/sandboxd-main.js
 Restart=always
 RestartSec=5
 # A start that is still cleaning is never killed by systemd (c2-b-i, PR391-r4). A start blocked on a stalled log sink is

@@ -39,8 +39,6 @@ UNIT="$P/etc/systemd/system/devos-sandboxd.service"
 # Pre-review 1 (low): the lock lives in root's own directory, never in the world-writable /run/lock.
 LOCK="$P/root/.devos/sandboxd-install.lock"
 EXTRACT="devos-sandboxd-extract"
-# Codex PR424-r1 (2), M3.1 decision 2: the shared egress bridge every run's proxy joins.
-EGRESS_NET="devos-sb-egress"
 # Codex PR424-r1 (3), design note "The installer and the launcher name one daemon": every Docker call here uses the
 # endpoint the launcher's driver pins (host.ts `DOCKER_HOST`), with an empty client configuration (no saved context, no
 # injected proxies), so the images are built, inspected and tagged on the daemon the launcher runs them from. The test's
@@ -67,8 +65,19 @@ rollback() {
   trap '' INT TERM HUP
   # Pre-review 2 (low): best effort means no step may end it, so `set -e` is off for the rest of the script (it exits next).
   set +e
-  sc stop devos-sandboxd || true
-  local f
+  # Codex PR424-r3 (2), design note "The installer trusts only what it owns and has proved after its last act": files are
+  # moved back only once the replacement launcher is proved stopped: a stop that succeeded (skipped only for a unit systemd
+  # reads as `not-found`) and a state read as exactly `inactive` or `failed`. Without that proof nothing is moved, this
+  # install's tags are kept (a launcher may run from them), and one more fixed line says so; the operator takes over.
+  local f load state
+  load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null | tr -cd 'a-z-')"
+  if [ "$load" != not-found ] && ! sc stop devos-sandboxd; then
+    INSTALLED=1; echo "sandboxd-install-rollback-unproven" >&2; return 0
+  fi
+  state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null)"
+  case "$state" in inactive|failed) ;; *) INSTALLED=1; echo "sandboxd-install-rollback-unproven" >&2; return 0 ;; esac
+  # Proved stopped: this install's tags are no longer pinned by anything that runs, so the EXIT trap removes them.
+  INSTALLED=0
   for f in node app catalogue.json; do
     if [ -e "$ROOT/$f.old" ]; then rm -rf "${ROOT:?}/$f"; mv "$ROOT/$f.old" "$ROOT/$f" || true; fi
   done
@@ -114,26 +123,7 @@ if [ -z "$P" ]; then getent group devos-sandbox >/dev/null || groupadd --system 
 probe="devos-check-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 d 60 rm -f "$probe" >/dev/null 2>&1 || fail rm-missing
 d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
-# Codex PR424-r1 (2): the egress bridge is made here when it is missing, and an existing one is used only when it is a
-# plain bridge with a route out (`--internal` would leave every proxy without one). It carries its own label, never the
-# run label the sweep removes by, and inter-container traffic on it is off (each proxy talks only to the outside).
-# Pre-review of the PR424-r1 fix (low 3): an existing one must also have inter-container traffic off.
-# Codex PR424-r2 (4), design note "The bridge is accepted by what it is, never by what it lacks": a bridge is used only
-# when its options are exactly the ones this script creates it with (so no `inhibit_ipv4`, no isolated or routed gateway
-# mode and no daemon-wide default option can take its route out away), it has an IPv4 subnet, and IPv4 is not turned off
-# on it. Anything else fails closed (`egress-network`); the operator removes that bridge and the next install makes it.
-egress_ok() {
-  local shape json
-  shape="$(d 60 network inspect --format '{{.Driver}} {{.Internal}} {{json .Options}} {{range .IPAM.Config}}{{.Subnet}},{{end}}' "$EGRESS_NET" 2>/dev/null)" || return 1
-  [[ "$shape" =~ ^bridge\ false\ \{\"com\.docker\.network\.bridge\.enable_icc\":\"false\"\}\ ([^\ ]*,)?[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2},([^\ ]*,)?$ ]] || return 1
-  json="$(d 60 network inspect --format '{{json .}}' "$EGRESS_NET" 2>/dev/null)" || return 1
-  [ -n "$json" ] || return 1
-  case "$json" in *'"EnableIPv4":false'*) return 1 ;; esac
-}
-if ! d 60 network inspect --format '{{.Name}}' "$EGRESS_NET" >/dev/null 2>&1; then
-  d 60 network create --driver bridge --label io.devos.sandbox.egress=1 --opt com.docker.network.bridge.enable_icc=false "$EGRESS_NET" >/dev/null 2>&1 || fail egress-network
-fi
-egress_ok || fail egress-network
+# M3.1 decision 2's shared egress bridge is c2-b-ii-a-2's (Codex PR424-r3 split); the interim role image serves no run.
 # Decision B (pre-review 1, medium): the socket directory is made fresh on /run, so a default ACL on /run would be inherited
 # by it and hand the new socket to whoever it names. Such a /run is refused while getfacl is present (no getfacl, no ACLs
 # to read: the tools that set them ship together).
@@ -227,6 +217,9 @@ swap() {
 }
 swap || fail swap
 sc daemon-reload || fail daemon-reload
+# PR424-r3 (2): from here a launcher may run from this install's tags, so the EXIT trap keeps them unless a rollback proves
+# that launcher stopped.
+INSTALLED=1
 sc enable --now devos-sandboxd || fail start
 # The start is judged by its socket: the launcher publishes it only after every start-up cleanup and the catalogue passed.
 # PR424-r1 (5): while it waits, a launcher that is no longer active, or that systemd restarted (a start that failed and
@@ -255,9 +248,6 @@ if [ -e "$ROOT/installed-build" ]; then
 fi
 RECORD_SAVED=1
 { printf '%s\n' "$BUILD" > "$ROOT/installed-build.tmp" && mv -f "$ROOT/installed-build.tmp" "$ROOT/installed-build"; } 2>/dev/null || fail record
-# Pre-review 4 (low 1): the new tags are kept before the rollback is disarmed, so no signal between the two removes the
-# tags the serving launcher pins.
-INSTALLED=1
 ROLLBACK=0
 rm -rf "$ROOT/node.old" "$ROOT/app.old" "$ROOT/catalogue.json.old" "$UNIT.old" "$ROOT/installed-build.old" || true
 if [ -n "$PREV_BUILD" ] && [ "$PREV_BUILD" != "$BUILD" ]; then
