@@ -309,6 +309,7 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   const fine = runEnded(started, task("a"), [failed("c1")], { models: { sonnet: "sonnet-x" }, deadlockAttempts: 3 });
   assert.equal(fine.actions[0].route.model, "sonnet-x");
   assert.throws(() => runEnded(started, task("a"), [failed("c1")], { models: { sonnet: "" } }), (e) => e.name === "RouterConfigError");
+  assert.throws(() => runEnded(started, task("a"), [failed("c1")], { deadlockAttempts: new Proxy({}, { get() { calls++; return 3; } }) }), code("bad_input"));
 
   // An end of the module's earlier task, or of a task it is not running, is ignored once a later task runs (pre-review).
   let m = startNext(openPhase(project("p7"), plan)).lane;

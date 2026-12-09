@@ -244,7 +244,11 @@ function readConfig(raw: unknown): RouterConfig {
   const fresh: Record<string, unknown> = {};
   if (top.models !== undefined) fresh.models = scalars(copyPlain(top.models, "config.models"), "config.models", true);
   if (top.roles !== undefined) fresh.roles = scalars(copyPlain(top.roles, "config.roles"), "config.roles", false);
-  if (Object.hasOwn(top, "deadlockAttempts")) fresh.deadlockAttempts = top.deadlockAttempts;
+  if (Object.hasOwn(top, "deadlockAttempts")) {
+    // A number only, so no caller object (a Proxy included) reaches makeConfig; its range stays makeConfig's check.
+    if (typeof top.deadlockAttempts !== "number") throw new LaneError("bad_input", "config.deadlockAttempts must be a number");
+    fresh.deadlockAttempts = top.deadlockAttempts;
+  }
   try {
     return makeConfig(fresh as Parameters<typeof makeConfig>[0]);
   } catch (e) {
