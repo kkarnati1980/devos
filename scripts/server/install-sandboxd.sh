@@ -20,7 +20,7 @@
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker,
 # with one exception: a caller's SHELLOPTS, BASH_XTRACEFD or BASH_ENV that is still exported after the drop below ends the
 # run with exit 1, no line and no child (design note "No child runs before the caller's settings are verified gone", M3.1).
-# A caller's exported SHELLOPTS or BASH_ENV is dropped from the environment before any child runs (AT16v).
+# A caller's exported SHELLOPTS, BASH_XTRACEFD or BASH_ENV is dropped from the environment before any child runs (AT16v).
 # SANDBOXD_PREFIX, DOCKER and GETFACL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
@@ -56,7 +56,7 @@ exec 8>&2 || exec 8>&-
 # unset closes the fd it names). A readonly BASH_ENV cannot stop the group (errexit is off, `|| true`, Codex PR456-r1,
 # low 2) and is still un-exported (`export -n` works on a readonly name), so no child sees it. Codex PR456-r2: the check
 # that none of the three is still exported reads their attributes by parameter expansion (`${name@a}`, bash 4.4 or
-# later), which runs no command and so has no exit status to lose; any `x` fails `setup` before any child runs. The
+# later), which runs no command and so has no exit status to lose; any `x` ends the run (exit 1, no line) before any child runs. The
 # first trap also un-exports all three before its own `timeout` child, so a signal before this group leaks none of them
 # either (Codex PR456-r2, medium). Codex PR456-r3 (medium), design note "No child runs before the caller's settings are
 # verified gone" (M3.1): the drop itself can fail (an exported function can shadow `export`), so both the first trap and the

@@ -724,7 +724,6 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // Codex PR456-r3 (medium): a name still exported after the drop ends the run with exit 1 and no child, not even a line.
   assert.equal(code[3], 'case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac');
   assert.equal(code[4], "set -euo pipefail");
-  // The first trap un-exports all three before its own child.
   // The first trap un-exports all three, then re-reads them, before its own child (Codex PR456-r3, medium).
   assert.match(code[0], /^\{ trap 'trap "" PIPE; set \+u; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
   // Nothing before `set -euo pipefail` arms another trap.
@@ -829,7 +828,11 @@ test("AT16v (Codex PR456-r3, medium): settings still exported after the start-up
   const bin = recordingTimeout();
   const prefix = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-dropfail-prefix-")));
   made.push(prefix);
-  const r = spawnSync("bash", ["-c", `exec env PATH="${bin}:$PATH" SANDBOXD_PREFIX="${prefix}" DOCKER="${bin}/docker" SHELLOPTS=xtrace '${FAILING_EXPORT}' bash "$0"`, SCRIPT], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+  // PATH holds only the recording `timeout` (pre-review of w3-a2, low): if the run went on past the check, its first child
+  // (`dirname`) would not be found and `fail setup` would start `timeout`, so any child at all is recorded.
+  const bash = spawnSync("sh", ["-c", "command -v bash"], { encoding: "utf8" }).stdout.trim();
+  const envBin = spawnSync("sh", ["-c", "command -v env"], { encoding: "utf8" }).stdout.trim();
+  const r = spawnSync(envBin, ["-i", `PATH=${bin}`, `SANDBOXD_PREFIX=${prefix}`, `DOCKER=${bin}/docker`, "SHELLOPTS=xtrace", FAILING_EXPORT, bash, SCRIPT], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
   assert.equal(r.error, undefined);
   assert.equal(r.status, 1);
   assert.equal(r.stderr, "");
