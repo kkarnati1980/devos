@@ -430,6 +430,26 @@ test("AT12 a run has one end: a decided run reported again with another end is r
   const f1 = runEnded(raised.lane, task("a"), [limit("l1"), failed("f1")]);
   assert.deepEqual(f1.actions.map((x) => [x.type, x.attempt]), [["queue_run", 2]]);
   assert.throws(() => runEnded(f1.lane, task("a"), [limit("l1"), { ...failed("f1"), status: "succeeded", errorType: undefined }, failed("f2")]), code("bad_input"));
+  // A history that leaves out, reorders or inserts a processed run could change the count: refused (pre-review).
+  let lad = startNext(openPhase(project("p22"), plan)).lane;
+  lad = runEnded(lad, task("a"), [failed("g1")]).lane;
+  lad = runEnded(lad, task("a"), [failed("g1"), failed("g2")]).lane; // attempt 3 on Opus is queued
+  assert.throws(() => runEnded(lad, task("a"), [failed("g2"), failed("g3")]), code("bad_input"), "a dropped run never resets the ladder");
+  assert.throws(() => runEnded(lad, task("a"), [failed("g2"), failed("g1"), failed("g3")]), code("bad_input"));
+  assert.deepEqual(runEnded(lad, task("a"), [failed("g1"), failed("g2"), failed("g3")]).actions.map((x) => x.type), ["runner_resolution", "next_ready"]);
+  const bud = (id) => ({ runId: id, status: "limit_hit", model: "claude-sonnet-5-5", errorType: "budget_exceeded" });
+  const st = runEnded(lad, task("a"), [failed("g1"), failed("g2"), bud("g3")]).lane;
+  const rs = resume(st, "budget_exceeded", undefined, "g3").lane;
+  assert.throws(() => runEnded(rs, task("a"), [bud("g3")]), code("bad_input"), "a truncated redecision is refused");
+  assert.throws(() => runEnded(rs, task("a"), [failed("gx"), failed("g1"), failed("g2"), bud("g3")]), code("bad_input"), "an inserted run is refused");
+  const ok3 = runEnded(rs, task("a"), [failed("g1"), failed("g2"), bud("g3")]);
+  assert.deepEqual(ok3.actions.map((x) => [x.type, x.attempt, x.route.tier]), [["queue_run", 3, "opus"]]);
+  // A held module has no run in flight: an end for it is ignored, never an error.
+  const held = runEnded(startNext(openPhase(project("p23"), plan)).lane, task("a"), [{ runId: "k1", status: "cancelled", model: "claude-sonnet-5-5", errorType: "cancelled" }]).lane;
+  assert.equal(held.schedule.status.a, "held");
+  const hl = runEnded(held, task("a"), [failed("k2")]);
+  assert.deepEqual(hl.actions, []);
+  assert.equal(hl.lane, held);
   // Codex PR452-r3 (low): at 10 000 seen runs, the redecision of an unanswered denial is still a no-op, not an error.
   const many = Array.from({ length: 9_999 }, (_, i) => limit(`h${i}`));
   let full = startNext(openPhase(project("p21"), plan)).lane;

@@ -51,7 +51,8 @@ export interface LaneState {
 /** A module's processed runs: run id → `status/errorType` (rule 17f). */
 export type Seen = Readonly<Record<string, string>>;
 
-export interface RunRef { readonly taskId: string; readonly runId: string }
+/** A module's task binding (rule 17b): its task, its last processed run, and that task's processed runs in order (rule 17f). */
+export interface RunRef { readonly taskId: string; readonly runId: string; readonly runs: readonly string[] }
 
 export type LaneAction =
   | ScheduleAction
@@ -239,14 +240,18 @@ export function runEnded(
       throw new LaneError("bad_input", `run ${h.runId} was already reported with another end`);
     }
   }
-  if (!isNewEnd(lane, moduleId, taskId, history, prior !== undefined)) return freeze({ lane, actions: [] });
-  // A redecision is an idle module decided again on its own stopped run; only there can a stop be resolved (rule 17b).
-  const redecision = prior !== undefined && Object.hasOwn(seenFor, lastId);
+  // A held module has no run in flight, so no end can be for it (rules 17b, 17e): ignored, never an error (pre-review).
+  if (lane.schedule.status[moduleId] === "held") return freeze({ lane, actions: [] });
+  const bound = Object.hasOwn(lane.lastRun, moduleId) ? lane.lastRun[moduleId]! : null;
   const stopped = prior !== undefined && (prior.cause === "policy_denied" || prior.cause === "budget_exceeded");
-  // Rule 17e: a module still stopped on a pause reason has one result, the stop itself, so a redecision of its stopped
-  // run is ignored; only resume (or a re-open) clears it. Rule 17f: every no-op is decided before any bound is checked
-  // (Codex PR452-r3), so an unanswered stop's redecision is the same state and no actions, never an error.
-  if (redecision && stopped) return freeze({ lane, actions: [] });
+  // Rule 17e: a module still stopped on a pause reason has one result, the stop itself, so a report of its stopped run
+  // is ignored; only resume (or a re-open) clears it. Rule 17f: every no-op is decided before any other check (Codex
+  // PR452-r3), so an unanswered stop's redecision is the same state and no actions, never an error.
+  if (stopped && bound !== null && bound.runId === lastId && bound.taskId === taskId) return freeze({ lane, actions: [] });
+  const kind = endKind(lane, moduleId, taskId, history, prior !== undefined);
+  if (kind === "ignore") return freeze({ lane, actions: [] });
+  // A redecision is an idle module decided again on its own stopped run; only there can a stop be resolved (rule 17b).
+  const redecision = kind === "redecision";
   // Rule 17b: every run in a processed history is seen, so no older end of this task can be decided later.
   const fresh = history.filter((h) => !Object.hasOwn(seenFor, h.runId));
   const seenCount = Object.keys(seenFor).length + fresh.length;
@@ -254,7 +259,7 @@ export function runEnded(
   const seen = fresh.length === 0
     ? lane.seen
     : { ...lane.seen, [moduleId]: Object.fromEntries([...Object.entries(seenFor), ...fresh.map((h) => [h.runId, endOf(h)])]) };
-  const lastRun = { ...lane.lastRun, [moduleId]: { taskId, runId: lastId } };
+  const lastRun = { ...lane.lastRun, [moduleId]: { taskId, runId: lastId, runs: history.map((h) => h.runId) } };
   if (lane.schedule.status[moduleId] !== "running") throw new LaneError("bad_state", `module ${moduleId} is not running`);
 
   // Every accepted end decides the module afresh. A stop already resolved for it stays resolved, so a duplicate of its
@@ -298,8 +303,7 @@ export function runEnded(
       return settle(lane, { lastRun, seen, schedule: r.schedule, idle }, r.actions);
     }
     case "paused":
-      // The same stop on the same run again (a duplicate while it is still stopped) raises no second card.
-      if (prior !== undefined && prior.cause === d.reason && lane.lastRun[moduleId]?.runId === lastId) return freeze({ lane, actions: [] });
+      // A duplicate of a still-stopped run never reaches here: rule 17e returned it as a no-op above.
       return settle(lane, { lastRun, seen, idle: [...idle, { moduleId, cause: d.reason, pauseCleared: false }], budgetStops: d.reason === "budget_exceeded" ? withStop(lane.budgetStops, lastId) : lane.budgetStops }, [{ type: "pause_project", projectId: lane.projectId, moduleId, runId: lastId, reason: d.reason }]);
     case "limit_hit":
       // The same run limit on the same run again, while still waiting on it, reports nothing new (pre-review).
@@ -334,24 +338,30 @@ function release(lastRun: Readonly<Record<string, RunRef>>, moduleId: string): R
 }
 
 /**
- * Rule 17b (design note, Codex PR446-r1: one class of bug, stale ends, removed): an end is decided only when it is
- * newer than everything already processed for its module.
- * - Its last run was already seen: it is a redecision only while the module is idle and that run is the module's
- *   last processed run of the same task; any other seen run (a duplicate or a replay of an older end) is ignored.
- * - Its last run is unseen: while the module is bound to a task (its last processed run), an end for another task is
- *   ignored, and an end of the same task must hold that run before its last entry (a task's history is append-only).
- *   A completed hold releases the binding, so the task the module runs once unheld is accepted.
+ * Rules 17b and 17f (design notes, Codex PR446-r1 and #452): an end is decided only when it is newer than everything
+ * already processed for its module, and its history agrees with the runs processed for its task.
+ * - The module is bound to this task (`lastRun.runs`, that task's processed runs in order): a history equal to them is
+ *   a redecision while the module is idle and a duplicate otherwise; a strict prefix of them is an older end that
+ *   arrived late; a history that extends them is a new end, ignored while the module is idle (rule 17e: it has no run
+ *   in flight). Any other history leaves out, reorders or inserts a processed run, so it could change a decided count:
+ *   it is refused (`bad_input`).
+ * - The module is bound to another task: the end is ignored.
+ * - The module is unbound (new, or its hold completed): only a history of runs it has never seen is new; any other is
+ *   an end of an old task and is ignored.
  */
-function isNewEnd(lane: LaneState, moduleId: string, taskId: string, history: readonly AttemptRecord[], idle: boolean): boolean {
-  const lastId = history[history.length - 1]!.runId;
-  const last = Object.hasOwn(lane.lastRun, moduleId) ? lane.lastRun[moduleId]! : null;
-  const seenFor: Seen = Object.hasOwn(lane.seen, moduleId) ? lane.seen[moduleId]! : {};
-  if (Object.hasOwn(seenFor, lastId)) return idle && last !== null && last.runId === lastId && last.taskId === taskId;
-  // Rule 17e (Codex PR452-r2): an idle module has no run in flight (the lanes queued none), so the only end that can
-  // reach it is the redecision on its own stopped run; any unseen end is ignored and can never replace a stop.
-  if (idle) return false;
-  if (last === null) return true;
-  return last.taskId === taskId && history.slice(0, -1).some((h) => h.runId === last.runId);
+function endKind(lane: LaneState, moduleId: string, taskId: string, history: readonly AttemptRecord[], idle: boolean): "new" | "redecision" | "ignore" {
+  const ids = history.map((h) => h.runId);
+  const bound = Object.hasOwn(lane.lastRun, moduleId) ? lane.lastRun[moduleId]! : null;
+  if (bound === null) {
+    const seenFor: Seen = Object.hasOwn(lane.seen, moduleId) ? lane.seen[moduleId]! : {};
+    return !idle && ids.every((x) => !Object.hasOwn(seenFor, x)) ? "new" : "ignore";
+  }
+  if (bound.taskId !== taskId) return "ignore";
+  const runs = bound.runs;
+  const prefix = (a: readonly string[], b: readonly string[]): boolean => a.length <= b.length && a.every((x, i) => x === b[i]);
+  if (prefix(ids, runs)) return ids.length === runs.length && idle ? "redecision" : "ignore";
+  if (prefix(runs, ids)) return idle ? "ignore" : "new";
+  throw new LaneError("bad_input", `the history of task ${taskId} disagrees with the runs already processed for it`);
 }
 
 /**
