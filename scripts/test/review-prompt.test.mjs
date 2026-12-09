@@ -28,3 +28,27 @@ test("AT11 (DEVOS-249): a KK-only hit gets no Codex Keep and is not a finding fo
   assert.match(src, /^\$\{fgrules\}\n\$\{fgblock\}$/m);
   assert.equal(src.replace(/\s+/g, " ").split("An unjustified hit is a finding").length - 1, 1); // one copy only, anywhere in the script
 });
+
+test("AT17 (DEVOS-294): the prompt carries the severity calibration, and rules.md carries the same five kinds", () => {
+  const out = execFileSync("bash", ["-c", 'source "$1"; severity_calibration', "x", SCRIPT], { encoding: "utf8" });
+  const flat = out.replace(/\s+/g, " ");
+  assert.match(flat, /Mark a finding high or medium only when it is one of these:/);
+  for (const k of [
+    "a failure of the module contract or one of its acceptance tests",
+    "F1 secret exposure, F2 internal-URL fetch, F3 network or resource isolation\\) or an ADR-0011 rule",
+    "sandboxed project code, web or repo content, provider API responses, or the dashboard's and API's HTTP inputs",
+    "loss or corruption of data, or an irreversible action taken without its approval",
+    "a regression of existing behaviour or tests",
+  ]) assert.match(flat, new RegExp(k));
+  assert.match(flat, /Everything else is low: report it, but it never blocks a PASS, and it becomes a checklist follow-up\./);
+  // The prompt uses this text, next to the existing CHANGES_REQUESTED rule, which stays.
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  assert.match(src, /^calrules="\$\(severity_calibration\)"$/m);
+  assert.match(src, /CHANGES_REQUESTED needs at least one high or medium finding \(a verdict that breaks this is rejected\)\.\n\$\{calrules\}\n\$\{fgrules\}/);
+  // rules.md (and so CLAUDE.md and AGENTS.md) carries the same five kinds.
+  for (const f of ["rules.md", "CLAUDE.md", "AGENTS.md"]) {
+    const t = fs.readFileSync(path.join(ROOT, f), "utf8").replace(/\s+/g, " ");
+    assert.match(t, /Severity calibration \(KK, 9 Dec 2026\)/);
+    for (const k of ["a failure of the module contract or one of its acceptance tests", "loss or corruption of data, or an irreversible action taken without its approval", "a regression of existing behaviour or tests", "it never blocks a PASS, and it becomes a checklist follow-up"]) assert.ok(t.includes(k), `${f}: ${k}`);
+  }
+});
