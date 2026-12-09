@@ -36,9 +36,13 @@ trap '' PIPE
 # stderr is duplicated once, here, as fd 8, and `say` writes only to it (best effort: a closed stderr leaves no fd 8).
 # (Bash, not in POSIX mode, keeps running when this redirection fails: a closed stderr leaves fd 8 unset.)
 exec 8>&2 || true
-# Codex PR432-r1 (3), carried into 1b-i-w: a fixed line is written by a time-limited external `printf`, so a stalled stderr
-# cannot hold the installer (or its halt) forever.
-say() { timeout --kill-after=1 5 printf '%s\n' "$1" >&8 2>/dev/null || true; }
+# Codex PR444-r1, same class (pre-review of its fix): `fail` calls `say` with INT, TERM and HUP ignored and, after the lock,
+# with the install lock held, so a builtin `printf` to a full stderr pipe whose reader never reads could hold the run and
+# the lock for ever. Every fixed line is therefore written by a time-limited external `printf` (`timeout` resets the
+# child's TERM to default; `--kill-after` is the backstop). The group's `2>/dev/null` also covers the shell's own
+# job-status line if the kill-after fires, which would otherwise be a blocking write to the same full stderr (pre-review
+# low). Fixed lines stay best effort.
+say() { { timeout --kill-after=1 5 printf '%s\n' "$1" >&8; } 2>/dev/null || true; }
 HALT=0
 # Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
 fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; [ "$HALT" = 0 ] || halt; exit 1; }
@@ -458,5 +462,8 @@ done
 if [ -n "$PREV_BUILD" ] && [ "$PREV_BUILD" != "$BUILD" ]; then
   d 60 rmi "ghcr.io/devos/sandbox-agent:$PREV_BUILD" "ghcr.io/devos/sandbox-egress:$PREV_BUILD" >/dev/null 2>&1 || true
 fi
-timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-ok agent=${AGENT#*@} egress=${EGRESS#*@}" 2>/dev/null || true
+# Codex PR444-r1: nothing that can block runs while the install lock is held. The lock is released first (the run's work
+# is done), and the success line is a time-limited external `printf` whose shell job-status line is covered too.
+exec 9>&- || true
+{ timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-ok agent=${AGENT#*@} egress=${EGRESS#*@}"; } 2>/dev/null || true
 exit 0

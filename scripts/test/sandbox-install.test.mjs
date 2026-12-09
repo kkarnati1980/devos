@@ -253,9 +253,9 @@ exec ${REAL_DIRNAME} "$@"
   // Ported from 1b-i-t (pre-review 2 of 1b-i-w, medium 1): STDERR (Codex PR428-r1 (5)) runs the installer with stderr
   // closed (`closed`) or a pipe whose reader has gone (`broken`, so a write raises SIGPIPE); STDOUT does the same for stdout
   // (Codex PR428-r2 (2)), and `full` (Codex PR432-r2 (2)) is a stdout pipe whose reader stays open but never reads, filled
-  // before the installer runs.
+  // before the installer runs; `full-stderr` (Codex PR444-r1, same class in `fail`) is the same for stderr, and so for fd 8.
   const { STDERR, STDOUT, ...rest } = env;
-  const wrap = { "out-full": 'exec 1> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero 2>/dev/null & sleep 1; exec bash "$0"', closed: 'exec 2>&-; exec bash "$0"', broken: 'exec 2> >(exec true); wait $!; exec bash "$0"', "out-closed": 'exec 1>&-; exec bash "$0"', "out-broken": 'exec 1> >(exec true); wait $!; exec bash "$0"' }[STDERR ?? (STDOUT && `out-${STDOUT}`)];
+  const wrap = { "out-full": 'exec 1> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero 2>/dev/null & sleep 1; exec bash "$0"', "out-full-stderr": 'exec 2> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero >&2 2>/dev/null & sleep 1; exec bash "$0"', closed: 'exec 2>&-; exec bash "$0"', broken: 'exec 2> >(exec true); wait $!; exec bash "$0"', "out-closed": 'exec 1>&-; exec bash "$0"', "out-broken": 'exec 1> >(exec true); wait $!; exec bash "$0"' }[STDERR ?? (STDOUT && `out-${STDOUT}`)];
   const r = spawnSync("bash", wrap ? ["-c", wrap, SCRIPT] : [SCRIPT], {
     encoding: "utf8",
     timeout: SPAWN_LIMIT_MS,
@@ -674,6 +674,32 @@ test("AT16s (pre-review of the #442 replacement, medium 1): a signal that reache
   // 1b-i-w: a read whose failure is itself an answer says so on its own line (`|| load=unanswered`, `|| true` for an
   // `is-active` whose non-zero status is an answer, or its status kept as `rc`); none can end the run through `set -e`.
   for (const l of assigns) assert.match(l, /\|\| (fail [a-z-]+|return 1|true$|[a-z_]+=[a-z"]+$)|; rc=\$\?$/, l);
+});
+
+test("AT16v (Codex PR444-r1): a full stdout pipe whose reader stays open never holds a good run or its install lock", { timeout: 60_000 }, () => {
+  const t0 = Date.now();
+  const s = setup({ STDOUT: "full" });
+  assert.equal(s.r.status, 0, s.r.stderr);
+  assert.equal(s.r.stderr, "");
+  // The reader holds the pipe for 30 s; a blocked write would last that long.
+  assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
+  // 1b-i-w: a good run installs (the staging-only check of 1b-i-v becomes the installed record).
+  assert.match(readFileSync(path.join(s.root, "installed-build"), "utf8"), /^i-\d{14}-[0-9a-f]{8}\n$/);
+  // By source: the lock is released before the success line, which a time-limited external printf writes.
+  const src = readFileSync(SCRIPT, "utf8");
+  const ok = src.indexOf("{ timeout --kill-after=1 5 printf '%s\\n' \"sandboxd-install-ok");
+  assert.ok(ok > -1 && src.lastIndexOf("exec 9>&-", ok) > -1);
+});
+
+test("AT16v (Codex PR444-r1, same class in `fail`): a full stderr pipe whose reader stays open never holds a failing run or its install lock", { timeout: 60_000 }, () => {
+  const t0 = Date.now();
+  const s = setup({ STDOUT: "full-stderr", FAIL_BUILD: "proxy.Dockerfile" });
+  assert.equal(s.r.status, 1);
+  // The reader holds the pipe for 30 s; a blocked fixed line would last that long (5 s limit, 1 s kill-after).
+  assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
+  nothingInstalled(s, "stderr-full");
+  // By source: `say` writes through a time-limited external printf.
+  assert.match(readFileSync(SCRIPT, "utf8"), /^say\(\) \{ \{ timeout --kill-after=1 5 printf '%s\\n' "\$1" >&8; \} 2>\/dev\/null \|\| true; \}$/m);
 });
 
 // Design note "One boundary for signals, one rule for paths" (M3.1, after Codex PR437-r3).
