@@ -810,8 +810,7 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
   // Codex PR453-r4: the startup trap is armed by the script's first line (its group with `set +x`), and `exec 8>&2` follows.
   const first = src.split("\n").find((l) => l.startsWith("{ trap "));
   assert.ok(first);
-  // The startup trap, run exactly as the script has it, then signalled: plain, full and closed stderr, both before fd 8
-  // is made (inside the first group's own fd 8, and with none) and after.
+  // The startup trap, run exactly as the script has it, then signalled after `exec 8>&2`: plain, full and closed stderr.
   const body = `${first}\nexec 8>&2 || true\nset -euo pipefail\ntrap '' PIPE\nkill -TERM $$\nsleep 30\nexit 0\n`;
   const run = (pre) => {
     const t0 = Date.now();
@@ -963,7 +962,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // (medium): it runs before the start-up group that drops SHELLOPTS and BASH_ENV, and before the re-exec; it shares its
   // one-line group only with `set +x` (fd 2 on /dev/null, fd 8 the real stderr for the group).
   const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
-  assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+x; \} 8>&2 2>\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+x; \} 2>\/dev\/null$/);
+  assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+xv; \} 8>&2 2>\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+xv; \} 2>\/dev\/null$/);
   // Its line goes to fd 8 when fd 8 is open, and otherwise to the fd 2 of the moment.
   assert.match(code[0], /if \[ -e \/dev\/fd\/8 \]; then .*>&8 8>&- 9>&-.* else .*>&3 3>&- 8>&- 9>&-.*3>&2 2>\/dev\/null/);
   // fd 8 is made permanent on the very next line; the start-up group follows it.

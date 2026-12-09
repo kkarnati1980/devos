@@ -25,7 +25,7 @@
 # Codex PR442-r1 and PR453-r4 (medium), design note "A guard is armed, and a read is checked, before the step it guards"
 # (M3.1): the script's first command arms a self-contained trap (no function needed), so a signal before `fail` exists,
 # during the start-up steps below or the re-exec, still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a
-# dead stderr changes nothing; pre-review low). The trap shares its group with `set +x` only: the group's own fd 2 is
+# dead stderr changes nothing; pre-review low). The trap shares its group with `set +xv` only (an exported `verbose` echoes only the lines read before it): the group's own fd 2 is
 # /dev/null, so a caller's exported xtrace traces neither command to the real stderr (pre-review of #447, low 3), and its
 # fd 8 is the real stderr for the length of the group. The trap writes its line to fd 8 whenever fd 8 is open (in the
 # group, and from the `exec 8>&2` just after it for the rest of the run), and otherwise to the fd 2 of the moment, so no
@@ -34,7 +34,7 @@
 # run either. No line the installer prints is a builtin write. The `fail` trap below replaces it. A closed stderr makes
 # the group's own `8>&2` fail, so the group never runs; the second group then arms the same trap without a line (there is
 # no stderr to write it to): exit 1 holds either way.
-{ trap 'trap "" PIPE; if [ -e /dev/fd/8 ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&8 8>&- 9>&-; } 2>/dev/null || true; else { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&3 3>&- 8>&- 9>&-; } 3>&2 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +x; } 8>&2 2>/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +x; } 2>/dev/null
+{ trap 'trap "" PIPE; if [ -e /dev/fd/8 ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&8 8>&- 9>&-; } 2>/dev/null || true; else { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&3 3>&- 8>&- 9>&-; } 3>&2 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +xv; } 8>&2 2>/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +xv; } 2>/dev/null
 # Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
 # has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own stderr is duplicated
 # once, here, as fd 8, and `say` and the first trap write only to it (best effort: a closed stderr leaves no fd 8).
@@ -51,7 +51,7 @@ exec 8>&2 || true
   if [ "$r" = 1 ]; then
     command -v env >/dev/null && { shopt -s execfail; exec env -u SHELLOPTS -u BASH_ENV "$BASH" "${BASH_SOURCE[0]}" "$@"; }
     # Only a host without `env`, or a failed exec, gets here.
-    timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-failed setup" >&8 8>&- 9>&- 2>/dev/null
+    { timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-failed setup" >&8 8>&- 9>&-; } 2>/dev/null
     exit 1
   fi; unset r; }
 # Pre-review of #447 (low 1), same note: no child inherits the lock (fd 9) or the stderr copy (fd 8): every external command
