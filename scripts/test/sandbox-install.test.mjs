@@ -148,6 +148,18 @@ if [ "$1" = show ]; then
     [ -e "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ] && echo no || echo always
     exit 0
   fi
+  # ExecStart (Codex PR450-r1 (1)): systemd's form, one line per command, the drop-in's while it is there, else the unit
+  # file's last \`ExecStart=\`; EXEC_START replaces the answer (printf %b: an operator's drop-in, two commands, nothing),
+  # EXEC_START_RC fails the call.
+  if [ "$3" = ExecStart ]; then
+    [ -n "$EXEC_START_RC" ] && exit "$EXEC_START_RC"
+    [ -n "\${EXEC_START+x}" ] && { printf '%b' "$EXEC_START"; exit 0; }
+    f="${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}"
+    [ -e "$f" ] || f="${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}"
+    v=$(grep '^ExecStart=.' "$f" | tail -n 1); v="\${v#ExecStart=}"
+    printf 'ExecStart={ path=%s ; argv[]=%s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\\n' "\${v%% *}" "$v"
+    exit 0
+  fi
   # LoadState (Codex PR430-r1 (1)): \`not-found\` while the unit has no file. LOAD_STATE / LOAD_STATE_RC force the answer the
   # halt reads back once its removal is done (the unit was enabled and its file is gone).
   if [ "$3" = LoadState ]; then
@@ -171,6 +183,10 @@ if [ "$1" = show ]; then
   n="\${NRESTARTS:-0}"
   inv=${"a".repeat(32)}
   [ -n "$RESTART_AFTER_FIRST" ] && [ -e "${dir}/snapped" ] && inv=${"b".repeat(32)}
+  # RESTART_AT_SWITCH (Codex PR450-r1 (2)): systemd restarted the unit just before the switch (\`Restart=always\` was back),
+  # so every snapshot from the switch's rename on shows a new invocation.
+  # RESTART_AT_SWITCH=exe keeps the invocation and changes only the main PID's executable (the identity check alone).
+  [ "$RESTART_AT_SWITCH" = 1 ] && [ -e "${dir}/mv-cur-n" ] && inv=${"d".repeat(32)}
   touch "${dir}/snapped"
   if [ -e "${dir}/answered" ]; then
     case "$AFTER_ANSWER" in restart-delay) a=activating; ss=auto-restart; pid=0 ;; replaced) pid=4343 ;; restarted) inv=${"c".repeat(32)} ;; esac
@@ -301,6 +317,7 @@ function MV_FAULTS(dir) {
     if [ "$n" = 1 ]; then
       [ -n "$KILL_AT_SWITCH" ] && { echo switch >> "${dir}/signalled"; kill -"$KILL_AT_SWITCH" "$PPID"; }
       [ -n "$FAIL_SWITCH" ] && exit 1
+      [ "$RESTART_AT_SWITCH" = exe ] && ln -sfn /root/.devos/sandbox/current/node "${dir}/root/proc/4242/exe"
       if [ -n "$SWITCH_LIES" ]; then ${REAL_MV} "$@" || exit $?; ln -sfn builds/not-this-build "$3"; exit 0; fi
     fi ;;
   *"/installed-build.tmp "*"/installed-build") [ -n "$KILL_AT_RECORD" ] && { echo record >> "${dir}/signalled"; kill -"$KILL_AT_RECORD" "$PPID"; } ;;
@@ -957,6 +974,77 @@ test("AT16w: the proof start runs this install's build through a drop-in that ov
   assert.equal(s.calls.at(-1), `docker rmi ghcr.io/devos/sandbox-agent:${PREV} ghcr.io/devos/sandbox-egress:${PREV}`);
 });
 
+test("AT16w (Codex PR450-r1 (1)): once the proof drop-in is gone, the effective ExecStart must be the unit's own through `current`, else `exec-start` halts before the switch", { timeout: 180_000 }, () => {
+  const tail = " ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\\n";
+  const cmd = "/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/current/node /root/.devos/sandbox/current/app/dist/sandboxd-main.js";
+  const line = (argv, p = "/usr/bin/flock") => `ExecStart={ path=${p} ; argv[]=${argv}${tail}`;
+  const bad = [
+    line("/usr/local/bin/other-launcher", "/usr/local/bin/other-launcher"), // an operator's drop-in reset ExecStart
+    line(cmd.replace(/current/g, "builds/i-20261201000000-0000abcd")), // a pinned build, not `current`
+    line(`${cmd} --x`), // another command line
+    line(cmd, "/bin/flock"), // another executable
+    line(cmd.replace(" --nonblock", "")), // the unit's flags changed
+    line(cmd) + line(cmd), // two commands
+    "", // no command at all
+  ];
+  for (const [i, EXEC_START] of bad.entries()) {
+    for (const previous of [true, false]) {
+      const tag = `${i} previous=${previous}`;
+      const s = setup({ EXEC_START }, previous ? seedPrevious : () => {});
+      assert.equal(s.r.status, 1, tag);
+      assert.equal(s.r.stderr, "sandboxd-install-failed exec-start\nsandboxd-install-halted\n", tag);
+      assert.ok(noRestart(s.calls), tag);
+      assert.ok(!s.calls.some((c) => c.startsWith("systemctl enable")), tag);
+      if (previous) {
+        assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${PREV}`, tag);
+        assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8").trim(), PREV, tag);
+      } else {
+        assert.ok(!readdir(s.root).includes("current"), tag);
+        assert.ok(!existsSync(path.join(s.root, "installed-build")), tag);
+      }
+      assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes(PREV)), tag);
+    }
+  }
+  const rc = setup({ EXEC_START_RC: "1" }, seedPrevious);
+  assert.equal(rc.r.stderr, "sandboxd-install-failed exec-start\nsandboxd-install-halted\n");
+  assert.equal(readlinkSync(path.join(rc.root, "current")), `builds/${PREV}`);
+  // The exact answer, with whatever run-time state follows argv[], passes.
+  const ok = setup({ EXEC_START: `ExecStart={ path=/usr/bin/flock ; argv[]=${cmd} ; ignore_errors=no ; start_time=[Wed 2026-12-09 03:20:00 UTC] ; stop_time=[n/a] ; pid=4242 ; code=(null) ; status=0/0 }\\n` }, seedPrevious);
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+  // The read runs after the drop-in's removal and before `enable` and the switch.
+  const at = (re) => ok.calls.findIndex((c) => re.test(c));
+  assert.ok(at(/^systemctl show -p ExecStart /) > at(/^systemctl show -p Restart --value /));
+  assert.ok(at(/^systemctl show -p ExecStart /) < at(/^systemctl enable /));
+  // The fake's own answer follows the unit file, so the merged unit's ExecStart is exactly the one required.
+  const plain = setup({}, seedPrevious);
+  assert.equal(plain.r.status, 0, plain.r.stderr);
+  assert.match(readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8"), new RegExp(`^ExecStart=${cmd.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`, "m"));
+});
+
+test("AT16w (Codex PR450-r1 (2)): the proved invocation is proved still serving after the switch; a restart before it puts `current` back and halts", { timeout: 120_000 }, () => {
+  for (const mode of ["1", "exe"]) {
+    for (const previous of [true, false]) {
+      const tag = `${mode} previous=${previous}`;
+      const s = setup({ RESTART_AT_SWITCH: mode }, previous ? seedPrevious : () => {});
+      assert.equal(s.r.status, 1, tag);
+      assert.equal(s.r.stderr, "sandboxd-install-failed start-exited\nsandboxd-install-halted\n", tag);
+      // The switch happened (one rename onto `current`) and was put back before the halt; the record is untouched.
+      if (previous) {
+        assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${PREV}`, tag);
+        assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8").trim(), PREV, tag);
+        assert.deepEqual(readdir(path.join(s.root, "builds")), [PREV], tag);
+      } else {
+        assert.ok(!readdir(s.root).includes("current"), tag);
+        assert.ok(!existsSync(path.join(s.root, "installed-build")), tag);
+        assert.deepEqual(readdir(path.join(s.root, "builds")), [], tag);
+      }
+      assert.ok(existsSync(path.join(s.dir, "mv-cur-n")), tag);
+      assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes(PREV)), tag);
+      assert.deepEqual(sysCalls(s.calls).slice(-3), ["systemctl disable devos-sandboxd", "systemctl daemon-reload", "systemctl show -p LoadState --value devos-sandboxd"], tag);
+    }
+  }
+});
+
 test("AT16w: a start that is not this install's own (a previous launcher, another command line, a newline-named exe) fails `start-foreign` and halts; `current` keeps the previous build", { timeout: 120_000 }, () => {
   for (const foreign of ["current", "argv", "exe-nl"]) {
     const s = setup({ FOREIGN: foreign }, seedPrevious);
@@ -1179,7 +1267,8 @@ test("c2-b-ii-a-1b-i (Codex PR430-r1 (2)): a start is proved by the launcher's a
   const sc = sysCalls(ok.calls);
   // The two snapshots around the answer, then the drop-in's reload, its read-back and one more snapshot (Codex PR432-r1 (1)),
   // then the enable for boot and a last snapshot (Codex PR434-r1 (2)).
-  assert.deepEqual(sc.slice(-7), [snap, snap, "systemctl daemon-reload", "systemctl show -p Restart --value devos-sandboxd", snap, "systemctl enable devos-sandboxd", snap]);
+  // Codex PR450-r1: then the effective ExecStart read back, and one more snapshot after the switch.
+  assert.deepEqual(sc.slice(-9), [snap, snap, "systemctl daemon-reload", "systemctl show -p Restart --value devos-sandboxd", "systemctl show -p ExecStart devos-sandboxd", snap, "systemctl enable devos-sandboxd", snap, snap]);
   assert.ok(!sc.some((c) => /NRestarts/.test(c)));
   // A restart counter carried over from before this start (Codex PR430-r2 (2)) never fails a healthy launcher.
   const carried = setup({ NRESTARTS: "3" }, seedPrevious);
@@ -1235,10 +1324,11 @@ test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (1)): no restart can pass for the first s
   const dir = path.join(s.root, "../../../..");
   // The drop-in's whole text is pinned by AT16w; here, that it sets Restart=no with no forced exit status.
   assert.match(readFileSync(path.join(dir, "dropin-at-start"), "utf8"), /\nRestart=no\nRestartForceExitStatus=\n$/);
-  // Every snapshot of the proof saw the drop-in; only the two after its removal (around the enable) did not.
+  // Every snapshot of the proof saw the drop-in; only the three after its removal (around the enable, and after the
+  // switch, Codex PR450-r1 (2)) did not.
   const snaps = readFileSync(path.join(dir, "dropin-snaps"), "utf8").trim().split("\n");
-  assert.ok(snaps.length >= 5);
-  assert.deepEqual(snaps, [...Array(snaps.length - 2).fill("1"), "0", "0"]);
+  assert.ok(snaps.length >= 6);
+  assert.deepEqual(snaps, [...Array(snaps.length - 3).fill("1"), "0", "0", "0"]);
   // The policy is read back as `Restart=no` with no forced exit status before the start.
   assert.ok(s.calls.findIndex((c) => c === "systemctl show -p Restart -p RestartForceExitStatus devos-sandboxd") < s.calls.findIndex((c) => c.startsWith("systemctl start")));
   // A later-sorting drop-in that wins (Restart=always), or a forced exit status, halts before anything starts.

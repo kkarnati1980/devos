@@ -449,6 +449,18 @@ own "$FIRST" || fail start-foreign
 { rm -f "$DROPIN" 8>&- 9>&- && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ]; } 2>/dev/null || fail restart-policy
 sc daemon-reload || fail restart-policy
 [ "$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Restart --value devos-sandboxd 2>/dev/null 8>&- 9>&-)" = always ] || fail restart-policy
+# Codex PR450-r1 (1): with the proof drop-in gone, an operator's own drop-in that resets `ExecStart=` (one the proof's
+# `50-devos-install.conf` outranked) is in force again, so the effective command is read back by name: exactly one
+# `ExecStart=` line, and it runs the unit's own command through `current` (the unit's lock and flags; the fields after
+# `argv[]` are run-time state and vary). Anything else fails `exec-start`, before the switch, and halts.
+WANT_EXEC="ExecStart={ path=/usr/bin/flock ; argv[]=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/current/node /root/.devos/sandbox/current/app/dist/sandboxd-main.js ; "
+execs="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p ExecStart devos-sandboxd 2>/dev/null 8>&- 9>&-)" || fail exec-start
+ne=0 good=0
+while IFS= read -r line; do
+  ne=$((ne + 1))
+  [ "${line:0:${#WANT_EXEC}}" = "$WANT_EXEC" ] && good=1
+done <<<"$execs"
+[ "$ne" = 1 ] && [ "$good" = 1 ] || fail exec-start
 [ "$(live)" = "$FIRST" ] || fail start-exited
 { sc enable devos-sandboxd && [ -L "$WANTS" ]; } || fail enable
 [ "$(live)" = "$FIRST" ] || fail start-exited
@@ -507,6 +519,12 @@ unswitch() {
 }
 { rm -f "$CUR.tmp" 8>&- 9>&- && ln -s "builds/$BUILD" "$CUR.tmp" 8>&- 9>&- && mv -fT "$CUR.tmp" "$CUR" 8>&- 9>&-; } 2>/dev/null || { unswitch || fail current-unproven; fail current; }
 cur="$(readlink "$CUR" 2>/dev/null 8>&- 9>&- && printf x)" && [ "$cur" = "builds/$BUILD"$'\n'x ] || { unswitch || fail current-unproven; fail current; }
+# Codex PR450-r1 (2): `Restart=always` is back before the switch, so a restart between the last check above and the switch
+# would run the previous `current`. The proved invocation is therefore proved still serving after the switch, by state
+# (the first snapshot's main PID and invocation id) and by identity (this build's node and entry point); a restart before
+# the switch changes the invocation id and fails `start-exited` here, `current` put back, before the record. A restart
+# after this check runs `current`, which is now this build.
+{ [ "$(live)" = "$FIRST" ] && own "$FIRST"; } || { unswitch || fail current-unproven; fail start-exited; }
 STAGE=""
 { rm -f "$REC.tmp" 8>&- 9>&- && printf '%s\n' "$BUILD" > "$REC.tmp" && mv -fT "$REC.tmp" "$REC" 8>&- 9>&- && [ -f "$REC" ] && [ ! -L "$REC" ]; } 2>/dev/null || { unswitch || fail current-unproven; fail record; }
 HALT=0
