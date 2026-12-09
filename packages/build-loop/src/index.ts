@@ -276,7 +276,7 @@ function findCycle(stuck: string[], deps: Map<string, string[]>): string[] {
 
 // ---------------------------------------------------------------- scheduler (rules 3, 7, 8)
 
-export type ModuleStatus = "pending" | "running" | "done" | "deadlocked" | "blocked";
+export type ModuleStatus = "pending" | "running" | "done" | "deadlocked" | "blocked" | "held" | "cancelling";
 export const DEFAULT_LANES = 2;
 export const MAX_LANES = 3;
 
@@ -318,7 +318,7 @@ function isReady(s: Schedule, id: string): boolean {
 }
 
 function ownSchedule(input: Schedule): Schedule {
-  if (!isMinted(SCHEDULES, input)) throw new BuildLoopError("bad_state", "a schedule must come from createSchedule, nextAssignments or taskEnded");
+  if (!isMinted(SCHEDULES, input)) throw new BuildLoopError("bad_state", "a schedule must come from createSchedule, nextAssignments, taskEnded, hold or unhold");
   return input;
 }
 
@@ -350,22 +350,40 @@ export type Action =
   | { type: "label_deadlocked"; moduleId: string }
   | { type: "card"; moduleId: string; title: string; body: string; data: { reason: string; attempts: number } }
   | { type: "email"; moduleId: string; subject: string }
-  | { type: "runner_resolution"; moduleId: string; attempts: number; reason: string };
+  | { type: "runner_resolution"; moduleId: string; attempts: number; reason: string }
+  | { type: "cancel_run"; moduleId: string };
 
 const MAX_REASON = 4000;
 
+/** Rule 10b: only the fields of the given kind are read; a deadlock's fields are read and checked only for a deadlock. */
+function readOutcome(rawOutcome: unknown): TaskOutcome {
+  const { kind } = plainObject(rawOutcome, ["kind"], "bad_input", "outcome");
+  if (kind === "done" || kind === "failed") return { kind };
+  if (kind !== "deadlocked") throw new BuildLoopError("bad_input", "outcome.kind must be done, failed or deadlocked");
+  const { cause, attempts, reason } = plainObject(rawOutcome, ["kind", "cause", "attempts", "reason"], "bad_input", "outcome");
+  if (cause !== "technical" && cause !== "non_technical") throw new BuildLoopError("bad_input", "deadlock cause must be technical or non_technical");
+  // M3.6 reports every counted failure, which can exceed the configured 1–5 threshold, so only sanity-bound it.
+  if (typeof attempts !== "number" || !Number.isInteger(attempts) || attempts < 1 || attempts > 1000) throw new BuildLoopError("bad_input", "deadlock attempts must be an integer from 1 to 1000");
+  if (typeof reason !== "string" || reason.length === 0 || reason.length > MAX_REASON) {
+    throw new BuildLoopError("bad_input", `deadlock reason must be 1–${MAX_REASON} UTF-16 code units`);
+  }
+  return { kind, cause, attempts, reason };
+}
+
 export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOutcome): { schedule: Schedule; actions: readonly Action[] } {
   const schedule = ownSchedule(input);
-  if (typeof moduleId !== "string" || !Object.hasOwn(schedule.status, moduleId)) {
-    throw new BuildLoopError("unknown_module", `module ${describe(moduleId)} is not in this schedule`);
+  knownModule(schedule, moduleId);
+  if (schedule.status[moduleId] === "cancelling") {
+    // Rule 15: the cancelled run's own end, whatever it reports, only completes the hold; it never moves the module.
+    readOutcome(rawOutcome); // checked exactly as for a running module, so a malformed end cannot complete the hold
+    const status = { ...schedule.status, [moduleId]: "held" as ModuleStatus };
+    return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status }), actions: [] });
   }
   const lane = schedule.lanes.indexOf(moduleId);
   if (schedule.status[moduleId] !== "running" || lane === -1) {
     throw new BuildLoopError("bad_state", `module ${moduleId} is not running`, { status: schedule.status[moduleId] });
   }
-  // Rule 10b: only the fields of the given kind are read; a deadlock's fields are read only for a deadlock.
-  const { kind } = plainObject(rawOutcome, ["kind"], "bad_input", "outcome");
-  const outcome = kind === "deadlocked" ? plainObject(rawOutcome, ["kind", "cause", "attempts", "reason"], "bad_input", "outcome") : { kind };
+  const outcome = readOutcome(rawOutcome);
 
   if (outcome.kind === "failed") return deepFreeze({ schedule, actions: [] }); // rule 8: the same (package-made, frozen) schedule
 
@@ -378,29 +396,10 @@ export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOut
     return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status, lanes }), actions: [{ type: "next_ready" }] });
   }
 
-  if (outcome.kind !== "deadlocked") throw new BuildLoopError("bad_input", "outcome.kind must be done, failed or deadlocked");
-  const { cause, reason } = outcome;
-  const attempts = outcome.attempts;
-  if (cause !== "technical" && cause !== "non_technical") throw new BuildLoopError("bad_input", "deadlock cause must be technical or non_technical");
-  // M3.6 reports every counted failure, which can exceed the configured 1–5 threshold, so only sanity-bound it.
-  if (typeof attempts !== "number" || !Number.isInteger(attempts) || attempts < 1 || attempts > 1000) throw new BuildLoopError("bad_input", "deadlock attempts must be an integer from 1 to 1000");
-  if (typeof reason !== "string" || reason.length === 0 || reason.length > MAX_REASON) {
-    throw new BuildLoopError("bad_input", `deadlock reason must be 1–${MAX_REASON} UTF-16 code units`);
-  }
+  const { cause, reason, attempts } = outcome;
 
   status[moduleId] = "deadlocked";
-  // Rule 7: every module that depends on it, directly or not, is blocked (not failed).
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const id of schedule.plan.order) {
-      if (status[id] !== "pending") continue;
-      if (schedule.plan.deps[id]!.some((d) => status[d] === "deadlocked" || status[d] === "blocked")) {
-        status[id] = "blocked";
-        changed = true;
-      }
-    }
-  }
+  propagateBlocked(schedule.plan, status);
 
   const actions: Action[] =
     cause === "non_technical"
@@ -418,6 +417,73 @@ export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOut
         ]
       : [{ type: "runner_resolution", moduleId, attempts, reason }, { type: "next_ready" }];
   return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status, lanes }), actions });
+}
+
+/** Rule 7: every pending module that depends on a deadlocked or blocked one, directly or not, is blocked (not failed). */
+function propagateBlocked(plan: Plan, status: Record<string, ModuleStatus>): void {
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const id of plan.order) {
+      if (status[id] !== "pending") continue;
+      if (plan.deps[id]!.some((d) => status[d] === "deadlocked" || status[d] === "blocked")) {
+        status[id] = "blocked";
+        changed = true;
+      }
+    }
+  }
+}
+
+/** Rule 15: blocked is recomputed from the deadlocks alone, so the order of a hold and a deadlock never matters. */
+function reblock(plan: Plan, status: Record<string, ModuleStatus>): void {
+  for (const id of plan.order) if (status[id] === "blocked") status[id] = "pending";
+  propagateBlocked(plan, status);
+}
+
+function knownModule(schedule: Schedule, moduleId: unknown): string {
+  if (typeof moduleId !== "string" || !Object.hasOwn(schedule.status, moduleId)) {
+    throw new BuildLoopError("unknown_module", `module ${describe(moduleId)} is not in this schedule`);
+  }
+  return moduleId;
+}
+
+// Rule 15 (M3.2-a3): a module whose contract is re-opened is held; only it and its dependents wait.
+export function hold(input: Schedule, rawModuleId: string): { schedule: Schedule; actions: readonly Action[] } {
+  const schedule = ownSchedule(input);
+  const moduleId = knownModule(schedule, rawModuleId);
+  const was = schedule.status[moduleId];
+  if (was === "held" || was === "cancelling") return deepFreeze({ schedule, actions: [] });
+  if (was !== "pending" && was !== "running" && was !== "blocked") {
+    throw new BuildLoopError("bad_state", `module ${moduleId} cannot be held`, { status: was });
+  }
+  if (was !== "running") {
+    const status = { ...schedule.status, [moduleId]: "held" as ModuleStatus };
+    reblock(schedule.plan, status); // a module blocked only through it now waits pending
+    return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status }), actions: [] });
+  }
+  // A running module waits for its cancelled run's end ("cancelling") before it can be unheld, so that run's late
+  // end can never be read as the end of a later assignment (pre-review: the scheduler has no run identity).
+  const lane = schedule.lanes.indexOf(moduleId);
+  if (lane === -1) throw new BuildLoopError("bad_state", `module ${moduleId} has no lane`);
+  const status = { ...schedule.status, [moduleId]: "cancelling" as ModuleStatus };
+  const lanes = [...schedule.lanes];
+  lanes[lane] = null;
+  return deepFreeze({
+    schedule: mint(SCHEDULES, { ...schedule, status, lanes }),
+    actions: [{ type: "cancel_run", moduleId }, { type: "next_ready" }],
+  });
+}
+
+export function unhold(input: Schedule, rawModuleId: string): { schedule: Schedule; actions: readonly Action[] } {
+  const schedule = ownSchedule(input);
+  const moduleId = knownModule(schedule, rawModuleId);
+  if (schedule.status[moduleId] !== "held") {
+    // "cancelling" too: its cancelled run has not reported its end yet.
+    throw new BuildLoopError("bad_state", `module ${moduleId} is not held, or its cancelled run has not ended`, { status: schedule.status[moduleId] });
+  }
+  const status = { ...schedule.status, [moduleId]: "pending" as ModuleStatus };
+  reblock(schedule.plan, status); // a dependency may have deadlocked while it was held
+  return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status }), actions: [{ type: "next_ready" }] });
 }
 
 // ---------------------------------------------------------------- worktrees (rules 4–6)
