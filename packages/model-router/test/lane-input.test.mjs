@@ -26,6 +26,18 @@ test("AT13 (b1-i) bad input is refused with typed errors before any caller value
   for (const bad of [null, [], "s", { c: 1 }, { [Symbol("s")]: 1 }, getter, Object.create({ a: 1 }), new Proxy({}, { ownKeys() { calls++; return []; } })]) {
     assert.throws(() => fields(bad, ["a"], "x"), code("bad_input"));
   }
+  // Codex PR449-r1: every value returned is a primitive; an object, array, function or Proxy value is refused, and a
+  // field named as an array comes back as a fresh array of primitives.
+  for (const value of [{}, [], () => 1, new Proxy({}, { get: trap, ownKeys: trap, getOwnPropertyDescriptor: trap }), new Proxy([], { get: trap })]) {
+    assert.throws(() => fields({ a: value }, ["a"], "x"), code("bad_input"));
+  }
+  const arr = ["e"];
+  const copied = fields({ a: arr }, ["a"], "x", ["a"]);
+  assert.deepEqual(copied.a, ["e"]);
+  assert.notEqual(copied.a, arr, "a list field is a fresh copy");
+  for (const value of [[{}], [["e"]], new Proxy(["e"], { get: trap }), "e", {}]) {
+    assert.throws(() => fields({ a: value }, ["a"], "x", ["a"]), code("bad_input"));
+  }
 
   // History: fresh, unfrozen copies of checked values.
   const raw = [rec("r1", { errors: ["boom"], diff: "d", artifacts: ["a1"] }), rec("r2", { status: "succeeded", errorType: undefined })];
@@ -48,6 +60,7 @@ test("AT13 (b1-i) bad input is refused with typed errors before any caller value
     [rec("r1", { status: "maybe" })], [rec("r1", { errorType: "oops" })], [rec("../x")], [rec("r1", { model: "m".repeat(201) })],
     [rec("r1", { extra: 1 })], [{ ...rec("r1"), get model() { calls++; return "m"; } }],
     [rec("r1", { errors: "boom" })], [rec("r1", { errors: [1] })], [rec("r1", { artifacts: [null] })],
+    [rec("r1", { errors: [{}] })], [rec("r1", { diff: new Proxy({}, { get: trap }) })], [rec("r1", { errors: new Proxy(["e"], { get: trap }) })],
     [], // every end carries its run (rule 16e, Codex PR448-r1)
     new Array(10_001).fill(0).map((_, i) => rec(`r${i}`)), // past the boundary's 10 000-run limit (rule 16e)
   ]) {
