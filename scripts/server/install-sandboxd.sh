@@ -113,6 +113,8 @@ ROOT="$P/root/.devos/sandbox"
 CUR="$ROOT/current"
 # Pre-review 1 (low): the lock lives in root's own directory, never in the world-writable /run/lock.
 LOCK="$P/root/.devos/sandboxd-install.lock"
+# The launcher's own lock (the unit's `flock`), which the halt's restart sweep holds for its whole run (1b-ii low 1).
+RUNLOCK="$P/root/.devos/sandboxd.lock"
 # Codex PR424-r1 (3), design note "The installer and the launcher name one daemon": every Docker call here uses the
 # endpoint the launcher's driver pins (host.ts `DOCKER_HOST`), with an empty client configuration (no saved context, no
 # injected proxies), so the images are built, inspected and tagged on the daemon the launcher runs them from. The test's
@@ -161,7 +163,13 @@ reap() {
   # OWN is this install's build directory, set once with STAGE; STAGE is cleared after the switch (the EXIT trap no longer
   # removes the directory), OWN never is.
   [ -n "$OWN" ] && [ -f "$OWN/node" ] && [ -f "$OWN/app/dist/index.js" ] || return 1
-  SWEEP_DOCKER="$DOCKER" setsid "$OWN/node" --input-type=module -e '
+  # Pre-review of 1b-ii (low 1), design note "Nothing the halt starts outlives it": the sweep holds the launcher's own lock
+  # (the unit's `flock --nonblock` on /root/.devos/sandboxd.lock) for its whole run, so no launcher can start and take runs
+  # while the sweep removes labelled objects, and a launcher that still holds the lock (one this halt could not see) makes
+  # the sweep refuse (exit 75, an incomplete sweep) rather than reap that launcher's runs. `--no-fork` execs node in place,
+  # so node keeps leading its own group and session, and the lock dies with the group. The lock is never opened via a link.
+  [ ! -L "$RUNLOCK" ] || return 1
+  SWEEP_DOCKER="$DOCKER" setsid flock --nonblock --no-fork --conflict-exit-code 75 "$RUNLOCK" "$OWN/node" --input-type=module -e '
     // Pre-review of 1b-ii (low 2): the sweep runs only as the leader of its own group and session (setsid did not fork),
     // else the installer could not kill what it starts; any other layout is an incomplete sweep.
     const st = (await import("node:fs")).readFileSync("/proc/self/stat", "utf8").replace(/^.*\) /, "").split(" ");

@@ -65,6 +65,8 @@ if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) 
 # listing hang (its sleep pid in hang.pid). Each listing records its process group and its parent (the sweep's node).
 if [ "$1" = ps ]; then
   echo "$(cut -d' ' -f5 /proc/$$/stat) $PPID" >> "${dir}/sweep-pgid"
+  # sweep-lockcheck: record whether the launcher's lock is held while the sweep lists (1b-ii low 1).
+  if [ -e "${dir}/sweep-lockcheck" ]; then flock -n "${dir}/root/root/.devos/sandboxd.lock" true 2>/dev/null && echo free >> "${dir}/sweep-lock" || echo held >> "${dir}/sweep-lock"; fi
   [ -e "${dir}/sweep-fail" ] && exit 1
   if [ -e "${dir}/sweep-hang" ]; then sleep 300 & echo $! > "${dir}/hang.pid"; wait; fi
   # sweep-stray: the listing leaves a background child behind and exits (only the group kill at the sweep's end reaches it).
@@ -322,6 +324,7 @@ exec ${REAL_DIRNAME} "$@"
   if (env.SWEEP_FAIL) writeFileSync(path.join(dir, "sweep-fail"), "");
   if (env.SWEEP_HANG) writeFileSync(path.join(dir, "sweep-hang"), "");
   if (env.SWEEP_STRAY) writeFileSync(path.join(dir, "sweep-stray"), "");
+  if (env.SWEEP_LOCKCHECK) writeFileSync(path.join(dir, "sweep-lockcheck"), "");
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
@@ -1853,6 +1856,39 @@ test("AT16r (c2-b-ii-a-1b-ii): a halt after a proved stop reaps the stopped laun
     assert.ok(!u.calls.some((c) => c.startsWith("docker ps")), JSON.stringify(env));
     assert.ok(!u.calls.includes(`docker rm -f ${ID}`), JSON.stringify(env));
   }
+});
+
+test("AT16r (c2-b-ii-a-1b-ii, pre-review low 1): the sweep holds the launcher's lock for its whole run, and refuses while another holder has it", { timeout: 120_000 }, () => {
+  const ID = "d".repeat(64);
+  // While the sweep runs, the launcher's lock is held: a launcher started then (the unit's `flock --nonblock`) exits 75.
+  const { r, dir } = setup({ NO_SOCKET: "1", SWEEP_ID: ID, SWEEP_LOCKCHECK: "1" }, seedPrevious);
+  assert.equal(r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halted\n");
+  const seen = readFileSync(path.join(dir, "sweep-lock"), "utf8").trim().split("\n");
+  assert.ok(seen.length >= 1 && seen.every((l) => l === "held"), seen.join(","));
+  // A launcher that still holds the lock (one the halt could not see): the sweep reaps nothing and says it is incomplete.
+  let holder = 0;
+  const held = setup({ NO_SOCKET: "1", SWEEP_ID: ID }, (prefix) => {
+    seedPrevious(prefix);
+    const lock = path.join(prefix, "root/.devos/sandboxd.lock");
+    holder = Number(spawnSync("bash", ["-c", 'flock -n "$1" sleep 120 </dev/null >/dev/null 2>&1 & echo $!', "h", lock], { encoding: "utf8" }).stdout.trim());
+    const until = Date.now() + 5_000;
+    while (spawnSync("flock", ["-n", lock, "true"]).status === 0 && Date.now() < until) spawnSync("sleep", ["0.05"]);
+  });
+  try {
+    assert.equal(held.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-unswept\nsandboxd-install-halted\n");
+    assert.ok(!held.calls.some((c) => c.startsWith("docker ps")), "nothing is listed while another holder has the lock");
+    assert.ok(!held.calls.includes(`docker rm -f ${ID}`));
+  } finally {
+    if (holder) try { process.kill(holder, "SIGKILL"); } catch {}
+  }
+  // The lock is never opened through a link: a linked lock path is an incomplete sweep, and nothing is listed.
+  const linked = setup({ NO_SOCKET: "1", SWEEP_ID: ID }, (prefix) => {
+    seedPrevious(prefix);
+    symlinkSync(path.join(prefix, "elsewhere"), path.join(prefix, "root/.devos/sandboxd.lock"));
+  });
+  assert.equal(linked.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-unswept\nsandboxd-install-halted\n");
+  assert.ok(!linked.calls.some((c) => c.startsWith("docker ps")));
+  assert.ok(!existsSync(path.join(linked.dir, "elsewhere")), "nothing is created through the link");
 });
 
 test("AT16r (c2-b-ii-a-1b-ii): a sweep that hangs is ended at its limit with its whole group, and nothing it started outlives the installer", { timeout: 120_000 }, () => {
