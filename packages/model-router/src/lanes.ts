@@ -87,8 +87,8 @@ function moduleOf(lane: LaneState, value: unknown): string {
 }
 
 /**
- * Rule 13/17: `paused` is derived from the idle entries, never set on its own, so a cause is open exactly while some
- * module is stopped by it. When the last open cause closes, every module waiting on the pause is decided again
+ * Rule 13/17c: `paused` is derived, never set on its own: `budget_exceeded` is open while `budgetStops` is not empty
+ * (project state, rule 17c), `policy_denied` while some module's idle entry is stopped on a denial (rule 17). When the last open cause closes, every module waiting on the pause is decided again
  * (`redecide`, in plan order) and free lanes are filled (`next_ready`), whichever function closed it.
  */
 function settle(
@@ -130,7 +130,7 @@ const sortedCauses = (causes: Iterable<PauseReason>): PauseReason[] => [...new S
 
 /**
  * Rule 12/17c: a phase's lane state. `project` is JSON text `{ projectId, phase, preflightOpen, previousGateOpen }`;
- * `previousGateOpen` is true when the phase before it has no gate or its milestone is closed (`milestone.closed_at`
+ * `previousGateOpen` is true exactly when the previous phase's milestone is closed (`milestone.closed_at`
  * not null, read by b2); while it is false no task of this phase can start (`gate_pending`). `preflightOpen` is
  * ADR-0012 CR-c's effective result, never the raw intake state (rule 17c). `plan` and `options` are JSON text of M3.2's
  * `PlanInput` and `ScheduleOptions`; M3.2 checks their shape (its `PlanError` or `BuildLoopError` passes through).

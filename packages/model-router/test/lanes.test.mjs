@@ -57,7 +57,7 @@ test("AT12 a budget stop pauses only that project; a KK comment on one contract 
   r = runEnded(p1, task("b"), [failed("q1")]);
   assert.deepEqual(r.actions, [{ type: "wait_resume", moduleId: "b" }]);
   p1 = r.lane;
-  p1 = runEnded(p1, task("b"), [failed("q1")]).lane; // the same end reported twice waits once
+  p1 = runEnded(p1, task("b"), [failed("q1")]).lane; // the same end reported twice keeps one idle entry for b
   assert.deepEqual(p1.idle, [{ moduleId: "a", cause: "budget_exceeded", pauseCleared: false }, { moduleId: "b", cause: "pause", pauseCleared: false }]);
   const done = runEnded(p2, task("a"), [{ runId: "s1", status: "succeeded", model: "claude-sonnet-5-5" }]);
   assert.deepEqual(startNext(done.lane).assignments.map((x) => x.moduleId), ["c"], "p2 still starts tasks");
@@ -121,17 +121,17 @@ test("AT14 no next-phase task starts while the previous milestone is open; prefl
   assert.throws(() => resume(null, "budget_exceeded"), code("bad_state"));
   assert.throws(() => resume(open, "maybe"), code("bad_input"));
   const started = startNext(open).lane;
-  assert.throws(() => runEnded(started, { ...task("a"), moduleId: "zz" }, []), code("bad_input"));
+  assert.throws(() => runEnded(started, { ...task("a"), moduleId: "zz" }, [failed("n0")]), code("bad_input"));
   assert.throws(() => runEnded(started, { ...task("a"), taskId: 7 }, [failed("n0")]), code("bad_input"));
-  assert.throws(() => runEnded(started, task("a"), [], undefined, { pauseCleared: "yes" }), code("bad_input"));
+  assert.throws(() => runEnded(started, task("a"), [failed("n0")], undefined, { pauseCleared: "yes" }), code("bad_input"));
   assert.throws(() => runEnded(open, task("a"), [failed("n1")]), code("bad_state"), "a module that is not running");
   assert.throws(() => contractReopened(open, Symbol("m")), code("bad_input"));
   // Bad histories give typed errors.
   for (const h of [null, {}, [null], [{ runId: "r1", status: "failed", model: "m", errorType: { x: 1 } }], [{ runId: { x: 1 }, status: "failed", model: "m" }], [{ runId: "r1", status: "failed", model: "m", errors: [{ x: 1 }] }], [{ runId: "r1", status: "weird", model: "m" }]]) {
     assert.throws(() => runEnded(started, task("a"), h), code("bad_input"));
   }
-  assert.throws(() => runEnded(started, task("a"), [], null), (e) => e instanceof LaneError || e.name === "RouterConfigError");
-  assert.throws(() => runEnded(started, { ...task("a"), role: "boss" }, []), code("bad_input"));
+  assert.throws(() => runEnded(started, task("a"), [failed("n0")], null), code("bad_input"));
+  assert.throws(() => runEnded(started, { ...task("a"), role: "boss" }, [failed("n0")]), code("bad_input"));
   const errs = ["e1"];
   const rec = { runId: "r1", status: "failed", model: "claude-sonnet-5-5", errorType: "internal", errors: errs };
   const q = runEnded(started, task("a"), [rec]);
@@ -382,7 +382,7 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   const fresh2 = runEnded(fc, task("a"), [budgetStop("fa"), budgetStop("fb")]);
   assert.deepEqual(fresh2.actions, [{ type: "pause_project", projectId: "p15", moduleId: "a", runId: "fb", reason: "budget_exceeded" }]);
   assert.deepEqual(fresh2.lane.budgetStops, ["fb"]);
-  // Rule 17 (Codex PR446-r3): a budget resume names its stop. Stop A is resumed; a later stop B is not cleared by a replay of A's resume.
+  // Rule 17c (Codex PR446-r3): a budget resume names its stop. Stop A is resumed; a later stop B is not cleared by a replay of A's resume.
   let bs = startNext(openPhase(project("p16"), plan, { lanes: 2 })).lane;
   bs = runEnded(bs, task("a"), [budgetStop("ba")]).lane;
   assert.deepEqual(bs.budgetStops, ["ba"]);
@@ -397,7 +397,7 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   const answerB = resume(stopB.lane, "budget_exceeded", undefined, "bb");
   assert.deepEqual(answerB.lane.paused, []);
   assert.deepEqual(answerB.actions, [{ type: "redecide", moduleId: "b", pauseCleared: true }, { type: "next_ready" }]);
-  // Rule 16f (Codex PR448-r3): a second budget stop joins the open one with its own card; any card of the stop
+  // Rule 17c (Codex PR448-r3): a second budget stop joins the open one with its own card; any card of the stop
   // resolves the whole stop, and every card of it answered afterwards (or replayed) matches nothing.
   let jn = startNext(openPhase(project("p18"), plan, { lanes: 2 })).lane;
   jn = runEnded(jn, task("a"), [budgetStop("ja")]).lane;
@@ -415,7 +415,7 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   later = runEnded(later, task("a"), [budgetStop("ja"), budgetStop("jc")]).lane;
   assert.deepEqual(later.budgetStops, ["jc"]);
   for (const stale of ["ja", "jb"]) assert.deepEqual(resume(later, "budget_exceeded", undefined, stale).actions, [], "a stale card clears no later stop");
-  // Rule 17: the lane takes ADR-0012 CR-c's effective preflightOpen, never the raw intake state.
+  // Rule 17c(b): the lane takes ADR-0012 CR-c's effective preflightOpen, never the raw intake state.
   assert.throws(() => openPhase(project("p17", { preflightOpen: undefined, preflight: "approved" }), plan), code("bad_input"));
   assert.throws(() => setPreflight(bs, "approved"), code("bad_input"));
   // A configured model longer than a run record's model bound is refused, so a queued run's end is never refused.
