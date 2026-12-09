@@ -240,8 +240,10 @@ export function runEnded(
       throw new LaneError("bad_input", `run ${h.runId} was already reported with another end`);
     }
   }
-  // A held module has no run in flight, so no end can be for it (rules 17b, 17e): ignored, never an error (pre-review).
-  if (lane.schedule.status[moduleId] === "held") return freeze({ lane, actions: [] });
+  // A held, done or deadlocked module has no run in flight, so no end can be for it (rules 17b, 17e): ignored, never an
+  // error (pre-review). A module that never started (pending, blocked) stays bad_state below: no end can name it.
+  const status = lane.schedule.status[moduleId];
+  if (status === "held" || status === "done" || status === "deadlocked") return freeze({ lane, actions: [] });
   const bound = Object.hasOwn(lane.lastRun, moduleId) ? lane.lastRun[moduleId]! : null;
   const stopped = prior !== undefined && (prior.cause === "policy_denied" || prior.cause === "budget_exceeded");
   // Rule 17e: a module still stopped on a pause reason has one result, the stop itself, so a report of its stopped run
