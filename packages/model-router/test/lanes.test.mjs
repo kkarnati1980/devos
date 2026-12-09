@@ -268,8 +268,20 @@ test("AT12 pause causes are kept apart, a raised run limit survives a pause, and
   assert.deepEqual(k2.actions, [{ type: "next_ready" }]);
   assert.deepEqual(k2.lane.paused, ["budget_exceeded"]);
   assert.deepEqual(startNext(k2.lane).assignments, [], "the project stays paused");
+  // Rule 17e: an idle module has no run in flight, so a later end for it (a cancel included) is ignored and the stop stays.
   const cx = runEnded(lane, task("a"), [budget("u9"), { runId: "x9", status: "cancelled", model: "claude-sonnet-5-5", errorType: "cancelled" }]);
+  assert.equal(cx.lane, lane);
   assert.deepEqual(cx.lane.paused, ["budget_exceeded"]);
+  // A redecision of a still-stopped module is ignored whatever record it carries under the stopped run's id.
+  for (const changed of [failed("u9"), { runId: "u9", status: "succeeded", model: "claude-sonnet-5-5" }, { runId: "u9", status: "cancelled", model: "claude-sonnet-5-5", errorType: "cancelled" }]) {
+    const ch = runEnded(lane, task("a"), [changed]);
+    assert.deepEqual(ch.actions, []);
+    assert.equal(ch.lane, lane);
+  }
+  let pd = runEnded(startNext(openPhase(project("p20"), plan)).lane, task("a"), [deny("pd1")]).lane;
+  const pdc = runEnded(pd, task("a"), [failed("pd1")]);
+  assert.deepEqual(pdc.actions, []);
+  assert.deepEqual(pdc.lane.paused, ["policy_denied"], "a changed record never clears an unanswered denial");
   // Only resolving the budget lifts it: b is decided again and free lanes are filled.
   const rb = resume(k2.lane, "budget_exceeded", undefined, "u9");
   assert.deepEqual(rb.actions, [{ type: "redecide", moduleId: "b", pauseCleared: false }, { type: "next_ready" }]);

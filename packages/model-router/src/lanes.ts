@@ -250,11 +250,14 @@ export function runEnded(
   }
   if (lane.schedule.status[moduleId] !== "running") throw new LaneError("bad_state", `module ${moduleId} is not running`);
 
-  // Every call decides the module afresh. A stop already resolved for it stays resolved, so a duplicate of its
+  // Every accepted end decides the module afresh. A stop already resolved for it stays resolved, so a duplicate of its
   // stopped run's end cannot re-open the cause (pre-review).
   // Only resume resolves a stop (rule 13): the caller's option counts only on a redecision of a module that is not
   // stopped on a pause reason (a raised run limit); a fresh end is always decided as reported (pre-review).
   const stopped = prior !== undefined && (prior.cause === "policy_denied" || prior.cause === "budget_exceeded");
+  // Rule 17e (pre-review of PR452-r2's fix): a module still stopped on a pause reason has one result, the stop itself,
+  // so a redecision of its stopped run is ignored whatever record it carries; only resume (or a re-open) clears it.
+  if (redecision && stopped) return freeze({ lane, actions: [] });
   // A stored clearance belongs to the stopped run it was given for, so it too counts only on a redecision (Codex PR446-r2).
   const cleared = stopped || !redecision ? false : pauseCleared || (prior?.pauseCleared ?? false);
   const idle = without(lane.idle, moduleId);
