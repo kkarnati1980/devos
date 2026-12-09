@@ -1,9 +1,9 @@
-// M3.6-b1-ii lane policy (docs/modules/M3.6.md rules 11–17f; ADR-0012 CR-c). Pure: no I/O, same input, same answer.
+// M3.6-b1-ii-a lane policy, the run-end core (docs/modules/M3.6.md rules 11–13c, 15, 17–17c, 17d, 17e, 17f; contract re-open is b1-ii-b, rule 17g; ADR-0012 CR-c). Pure: no I/O, same input, same answer.
 // A task's run end goes through decideNext (the one attempt counter) and then M3.2's lane scheduler. Every caller
 // object (project, plan, options, task, history, config) arrives as JSON text (rule 16h); every other argument is a
 // primitive or a lane state this package made.
 import {
-  createSchedule, nextAssignments, taskEnded, hold, unhold,
+  createSchedule, nextAssignments, taskEnded, hold,
   type Schedule, type Action as ScheduleAction, type Assignment, type PlanInput, type ScheduleOptions,
 } from "@devos/build-loop";
 import {
@@ -255,21 +255,6 @@ export function runEnded(
     ? lane.seen
     : { ...lane.seen, [moduleId]: Object.fromEntries([...Object.entries(seenFor), ...fresh.map((h) => [h.runId, endOf(h)])]) };
   const lastRun = { ...lane.lastRun, [moduleId]: { taskId, runId: lastId } };
-  // A run cancelled because its contract was re-opened: its end only completes the hold (M3.2 rule 15), and the
-  // module's task binding is released, so the task it runs once unheld is accepted (rule 17b).
-  if (lane.schedule.status[moduleId] === "cancelling") {
-    const r = taskEnded(lane.schedule, moduleId, { kind: "failed" });
-    const change = { schedule: r.schedule, lastRun: release(lane.lastRun, moduleId), seen };
-    // A budget stop is project state whatever happens to the module that hit it (rule 13): a cancelled run that ended
-    // on the budget still stops the project (pre-review), joining an open stop (rule 17c). A policy denial needs no
-    // card: the module is held.
-    // A cancel wins over any other error on the same record (rule 4, Codex PR452-r1): a cancelled status never stops the budget.
-    const last = history[history.length - 1]!;
-    if (last.status !== "cancelled" && last.errorType === "budget_exceeded") {
-      return settle(lane, { ...change, budgetStops: withStop(lane.budgetStops, lastId) }, [...r.actions, { type: "pause_project", projectId: lane.projectId, moduleId, runId: lastId, reason: "budget_exceeded" }]);
-    }
-    return settle(lane, change, [...r.actions]);
-  }
   if (lane.schedule.status[moduleId] !== "running") throw new LaneError("bad_state", `module ${moduleId} is not running`);
 
   // Every accepted end decides the module afresh. A stop already resolved for it stays resolved, so a duplicate of its
@@ -399,32 +384,4 @@ export function resume(rawLane: LaneState, cause: PauseReason, rawModuleId?: str
   if (!lane.idle.some(hits)) return freeze({ lane, actions: [] });
   const idle = lane.idle.map((w): Idle => (hits(w) ? { moduleId: w.moduleId, cause: "pause", pauseCleared: true } : w));
   return settle(lane, { idle }, []);
-}
-
-/**
- * Rule 14: a KK comment on one contract holds only that module. A run in flight is cancelled and its lane freed; an
- * idle module (rule 17) has no run, so its hold completes at once and no `cancel_run` is sent.
- */
-export function contractReopened(rawLane: LaneState, rawModuleId: string): { lane: LaneState; actions: readonly LaneAction[] } {
-  const lane = own(rawLane);
-  const moduleId = moduleOf(lane, rawModuleId);
-  const isIdle = lane.idle.some((w) => w.moduleId === moduleId);
-  const h = hold(lane.schedule, moduleId);
-  if (!isIdle) return freeze({ lane: next(lane, { schedule: h.schedule }), actions: [...h.actions] });
-  const r = taskEnded(h.schedule, moduleId, { kind: "failed" });
-  const actions = h.actions.filter((a) => a.type !== "cancel_run");
-  return settle(lane, { schedule: r.schedule, idle: without(lane.idle, moduleId), lastRun: release(lane.lastRun, moduleId) }, actions); // its stop no longer holds the project
-}
-
-/** Rule 14: the re-opened contract is approved again; the module is pending (or blocked, M3.2 rule 7). */
-export function contractApproved(rawLane: LaneState, rawModuleId: string): { lane: LaneState; actions: readonly LaneAction[] } {
-  const lane = own(rawLane);
-  const moduleId = moduleOf(lane, rawModuleId);
-  // Rule 17d (pre-review): a module whose seen runs are at the bound could take a new task whose first end the lanes
-  // would refuse, so it stays held (bad_state) instead of holding a lane it can never free.
-  if (Object.hasOwn(lane.seen, moduleId) && Object.keys(lane.seen[moduleId]!).length >= MAX_SEEN) {
-    throw new LaneError("bad_state", `module ${moduleId} has ${MAX_SEEN} runs and cannot run again`);
-  }
-  const u = unhold(lane.schedule, moduleId);
-  return freeze({ lane: next(lane, { schedule: u.schedule }), actions: [...u.actions] });
 }
