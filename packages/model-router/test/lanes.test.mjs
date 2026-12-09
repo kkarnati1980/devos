@@ -224,7 +224,8 @@ test("AT12 pause causes are kept apart and a raised run limit survives a pause (
   assert.deepEqual(r.lane.idle, [{ moduleId: "b", cause: "pause", pauseCleared: true }, { moduleId: "c", cause: "policy_denied", pauseCleared: false }]);
   // A duplicate of b's stopped run's end after its card was approved does not re-open the stop.
   const dup = runEnded(r.lane, task("b"), [deny("b1")]);
-  assert.deepEqual(dup.actions, [{ type: "wait_resume", moduleId: "b" }]);
+  assert.deepEqual(dup.actions, [], "it waits on the open denial with its clearance kept, same state");
+  assert.equal(dup.lane, r.lane);
   assert.deepEqual(dup.lane.idle.find((w) => w.moduleId === "b"), { moduleId: "b", cause: "pause", pauseCleared: true });
   // A budget stop is project state: a later end of the module that hit it does not lift it.
   lane = startNext(openPhase(project("p10"), { modules: [mod("a"), mod("b"), mod("c"), mod("d")] }, { lanes: 3 })).lane;
@@ -299,6 +300,9 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   const w = runEnded(pend.lane, task("a"), [failed("y1")]);
   assert.deepEqual(w.actions, [{ type: "wait_resume", moduleId: "a" }]);
   assert.deepEqual(w.lane.idle, [{ moduleId: "a", cause: "pause", pauseCleared: false }]);
+  const wDup = runEnded(w.lane, task("a"), [failed("y1")]);
+  assert.deepEqual(wDup.actions, [], "the same end again while still waiting changes nothing");
+  assert.equal(wDup.lane, w.lane);
   assert.deepEqual(startNext(w.lane).assignments, []);
   const ap = setPreflight(w.lane, true);
   assert.deepEqual(ap.actions, [{ type: "redecide", moduleId: "a", pauseCleared: false }, { type: "next_ready" }]);

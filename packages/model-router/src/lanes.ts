@@ -252,6 +252,11 @@ export function runEnded(
   if (kind === "ignore") return freeze({ lane, actions: [] });
   // A redecision is an idle module decided again on its own stopped run; only there can a stop be resolved (rule 17b).
   const redecision = kind === "redecision";
+  // A module waiting on the pause, reported again while the project still cannot start and with no new clearance, has
+  // nothing new to decide: same state, no actions (rule 17, pre-review).
+  if (redecision && prior!.cause === "pause" && !startable(lane.paused, lane.preflightOpen) && (!pauseCleared || prior!.pauseCleared)) {
+    return freeze({ lane, actions: [] });
+  }
   // Rule 17b: every run in a processed history is seen, so no older end of this task can be decided later.
   const fresh = history.filter((h) => !Object.hasOwn(seenFor, h.runId));
   const seenCount = Object.keys(seenFor).length + fresh.length;
