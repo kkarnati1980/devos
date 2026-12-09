@@ -1,4 +1,4 @@
-// M3.6-b1-ii lane policy (docs/modules/M3.6.md rules 11–17d; ADR-0012 CR-c). Pure: no I/O, same input, same answer.
+// M3.6-b1-ii lane policy (docs/modules/M3.6.md rules 11–17e; ADR-0012 CR-c). Pure: no I/O, same input, same answer.
 // A task's run end goes through decideNext (the one attempt counter) and then M3.2's lane scheduler. Every caller
 // object (project, plan, options, task, history, config) arrives as JSON text (rule 16h); every other argument is a
 // primitive or a lane state this package made.
@@ -338,6 +338,9 @@ function isNewEnd(lane: LaneState, moduleId: string, taskId: string, history: re
   const last = Object.hasOwn(lane.lastRun, moduleId) ? lane.lastRun[moduleId]! : null;
   const seenFor = Object.hasOwn(lane.seen, moduleId) ? lane.seen[moduleId]! : [];
   if (seenFor.includes(lastId)) return idle && last !== null && last.runId === lastId && last.taskId === taskId;
+  // Rule 17e (Codex PR452-r2): an idle module has no run in flight (the lanes queued none), so the only end that can
+  // reach it is the redecision on its own stopped run; any unseen end is ignored and can never replace a stop.
+  if (idle) return false;
   if (last === null) return true;
   return last.taskId === taskId && history.slice(0, -1).some((h) => h.runId === last.runId);
 }

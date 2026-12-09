@@ -1,4 +1,4 @@
-// M3.6-b1-ii acceptance tests (docs/modules/M3.6.md rules 11–17d): AT11, AT12, AT14, ADR-0012 AT12 (CR-c) offline.
+// M3.6-b1-ii acceptance tests (docs/modules/M3.6.md rules 11–17e): AT11, AT12, AT14, ADR-0012 AT12 (CR-c) offline.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as L from "../dist/lanes.js";
@@ -426,9 +426,18 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   fc = setPreflight(resume(fc, "budget_exceeded", undefined, "fa").lane, false).lane;
   fc = runEnded(fc, task("a"), [budgetStop("fa")]).lane; // redecision while preflight is pending: waits, cleared
   assert.deepEqual(fc.idle, [{ moduleId: "a", cause: "pause", pauseCleared: true }]);
+  // Rule 17e (Codex PR452-r2): an idle module has no run in flight, so an unseen end for it is ignored.
   const fresh2 = runEnded(fc, task("a"), [budgetStop("fa"), budgetStop("fb")]);
-  assert.deepEqual(fresh2.actions, [{ type: "pause_project", projectId: "p15", moduleId: "a", runId: "fb", reason: "budget_exceeded" }]);
-  assert.deepEqual(fresh2.lane.budgetStops, ["fb"]);
+  assert.deepEqual(fresh2.actions, []);
+  assert.equal(fresh2.lane, fc);
+  // An unanswered denial is never cleared by a later end of the same task: only its card's resume clears it.
+  let dn = startNext(openPhase(project("p19"), plan)).lane;
+  dn = runEnded(dn, task("a"), [deny("dr1")]).lane;
+  const later2 = runEnded(dn, task("a"), [deny("dr1"), failed("dr2")]);
+  assert.deepEqual(later2.actions, []);
+  assert.equal(later2.lane, dn);
+  assert.deepEqual(later2.lane.paused, ["policy_denied"]);
+  assert.deepEqual(startNext(later2.lane).assignments, []);
   // Rule 17c (Codex PR446-r3): a budget resume names its stop. Stop A is resumed; a later stop B is not cleared by a replay of A's resume.
   let bs = startNext(openPhase(project("p16"), plan, { lanes: 2 })).lane;
   bs = runEnded(bs, task("a"), [budgetStop("ba")]).lane;
