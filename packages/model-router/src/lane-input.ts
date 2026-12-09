@@ -32,7 +32,7 @@ type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type JsonObject = { [key: string]: Json };
 
 /** Rule 16h: the only way in is one string of JSON text, parsed with no reviver, so no caller code can run. */
-function parse(text: unknown, what: string): Json {
+export function parse(text: unknown, what: string): Json {
   if (typeof text !== "string") throw new LaneError("bad_input", `${what} must be JSON text`);
   try {
     return JSON.parse(text) as Json;

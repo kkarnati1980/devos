@@ -10,12 +10,19 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./lanes": {
+      "types": "./dist/lanes.d.ts",
+      "default": "./dist/lanes.js"
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json && node --test \"test/*.test.mjs\""
+    "build": "pnpm --filter @devos/build-loop run build && tsc -p tsconfig.json",
+    "typecheck": "pnpm --filter @devos/build-loop run build && tsc -p tsconfig.json --noEmit",
+    "test": "pnpm --filter @devos/build-loop run build && tsc -p tsconfig.json && node --test \"test/*.test.mjs\""
+  },
+  "dependencies": {
+    "@devos/build-loop": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.7.0",
