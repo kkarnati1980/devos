@@ -22,45 +22,48 @@
 # SANDBOXD_PREFIX (which also prefixes /proc), DOCKER, SYSTEMCTL, GETFACL, BUSCTL and SANDBOXD_SOCKET_WAIT exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
+# Codex PR442-r1 and PR453-r4 (medium), design note "A guard is armed, and a read is checked, before the step it guards"
+# (M3.1): the script's first command arms a self-contained trap (no function needed), so a signal before `fail` exists,
+# during the start-up steps below or the re-exec, still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a
+# dead stderr changes nothing; pre-review low). The trap shares its group with `set +x` only: the group's own fd 2 is
+# /dev/null, so a caller's exported xtrace traces neither command to the real stderr (pre-review of #447, low 3), and its
+# fd 8 is the real stderr for the length of the group. The trap writes its line to fd 8 whenever fd 8 is open (in the
+# group, and from the `exec 8>&2` just after it for the rest of the run), and otherwise to the fd 2 of the moment, so no
+# window loses it. Codex PR444-r2: the line is written like every other one, by a time-limited external `printf` (the
+# inner group's own fd 2, and so the shell's job-status line, is /dev/null), so a full stderr pipe cannot hold a signalled
+# run either. No line the installer prints is a builtin write. The `fail` trap below replaces it. A closed stderr makes
+# the group's own `8>&2` fail, so the group never runs; the second group then arms the same trap without a line (there is
+# no stderr to write it to): exit 1 holds either way.
+{ trap 'trap "" PIPE; if [ -e /dev/fd/8 ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&8 8>&- 9>&-; } 2>/dev/null || true; else { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&3 3>&- 8>&- 9>&-; } 3>&2 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +x; } 8>&2 2>/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +x; } 2>/dev/null
+# Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
+# has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own stderr is duplicated
+# once, here, as fd 8, and `say` and the first trap write only to it (best effort: a closed stderr leaves no fd 8).
+# (Bash, not in POSIX mode, keeps running when this redirection fails: a closed stderr leaves fd 8 unset.)
+exec 8>&2 || true
 # Pre-review of #447 (low 3), design note "The shell never writes to stderr": a caller's exported SHELLOPTS (`xtrace` writes a
 # trace line for every command to the shell's own stderr, which can block on a full pipe) or BASH_ENV (sourced by every
-# non-interactive bash) is dropped before anything else: the script re-execs itself once without them. The group's own fd 2 is
-# /dev/null, so no trace line of the group (nor the shell's) reaches the real stderr, and the real stderr is carried to the
-# new shell as fd 2 again (fd 3 is closed in it). A host without `env`, or an exec that fails, prints the fixed line by a
-# time-limited external `printf` and exits 1. After the exec SHELLOPTS is no longer exported, so it cannot loop.
+# non-interactive bash) is dropped before any child runs: the script re-execs itself once without them. xtrace is already
+# off (the first group), so nothing here is traced. The exec carries no redirection (a failed exec keeps it, and fd 8
+# must stay open for the line below); the new shell is the installer itself, whose first group remakes fd 8. A host without
+# `env`, or an exec that fails, prints the fixed line by a time-limited external `printf` and exits 1. After the exec
+# SHELLOPTS is no longer exported, so it cannot loop.
 { r=0; case "$(declare -p SHELLOPTS)" in "declare -"*x*" SHELLOPTS="*) r=1 ;; esac; [ -z "${BASH_ENV+x}" ] || r=1
   if [ "$r" = 1 ]; then
-    if command -v env >/dev/null; then
-      shopt -s execfail
-      exec env -u SHELLOPTS -u BASH_ENV "$BASH" "${BASH_SOURCE[0]}" "$@" 2>&3 3>&-
-      # Only a failed exec gets here, with the exec's redirections left in place (fd 2 the real stderr, fd 3 closed).
-      { set +x; } 2>/dev/null
-      timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-failed setup" >&2
-    else
-      timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-failed setup" >&3
-    fi
+    command -v env >/dev/null && { shopt -s execfail; exec env -u SHELLOPTS -u BASH_ENV "$BASH" "${BASH_SOURCE[0]}" "$@"; }
+    # Only a host without `env`, or a failed exec, gets here.
+    timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-failed setup" >&8 8>&- 9>&- 2>/dev/null
     exit 1
-  fi; unset r; } 3>&2 2>/dev/null
+  fi; unset r; }
 # Pre-review of #447 (low 1), same note: no child inherits the lock (fd 9) or the stderr copy (fd 8): every external command
 # carries `8>&- 9>&-` on itself (the `flock` itself needs fd 9; `say`'s `printf` closes fd 8 after duplicating it). A group
 # never closes them as a whole: a trap runs inside the group it interrupts, with its redirections, and `say` needs fd 8 there.
-# Codex PR442-r1: the first command after that group arms a self-contained trap (no function needed), so a signal before `fail` exists
-# still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a dead stderr changes nothing; pre-review low); the
-# `fail` trap below replaces it. Codex PR444-r2: its line is written like every other one, by a time-limited external
-# `printf` (fd 3 carries stderr into the group, whose own fd 2, and so the shell's job-status line, is /dev/null), so a
-# full stderr pipe cannot hold a signalled run either. No line the installer prints is a builtin write.
-trap 'trap "" PIPE; { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&3 3>&- 8>&- 9>&-; } 3>&2 2>/dev/null || true; exit 1' INT TERM HUP
 set -euo pipefail
 umask 077
 
 # Pre-review of c2-b-ii-a-1b (medium 2): a write to a closed or dead stderr never changes the outcome: SIGPIPE is ignored
 # for the whole script, and every fixed line is best effort.
 trap '' PIPE
-# Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
-# has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own
-# stderr is duplicated once, here, as fd 8, and `say` writes only to it (best effort: a closed stderr leaves no fd 8).
-# (Bash, not in POSIX mode, keeps running when this redirection fails: a closed stderr leaves fd 8 unset.)
-exec 8>&2 || true
+# fd 8, the script's own stderr copy, is made at the top (just after the first trap).
 # Codex PR444-r1, same class (pre-review of its fix): `fail` calls `say` with INT, TERM and HUP ignored and, after the lock,
 # with the install lock held, so a builtin `printf` to a full stderr pipe whose reader never reads could hold the run and
 # the lock for ever. Every fixed line is therefore written by a time-limited external `printf` (`timeout` resets the
@@ -484,7 +487,10 @@ own "$FIRST" || fail start-foreign
 # it: the drop-in removed (and proved gone, a link included), `Restart=always` read back, `enable`.
 { rm -f "$DROPIN" 8>&- 9>&- && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ]; } 2>/dev/null || fail restart-policy
 sc daemon-reload || fail restart-policy
-[ "$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Restart --value devos-sandboxd 2>/dev/null 8>&- 9>&-)" = always ] || fail restart-policy
+# Codex PR453-r4 (low), the same design note: the read's own exit status is checked first, so an answer of `always` from
+# a query that then fails or times out proves nothing.
+policy="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Restart --value devos-sandboxd 2>/dev/null 8>&- 9>&-)" || fail restart-policy
+[ "$policy" = always ] || fail restart-policy
 # Codex PR450-r1 (1): with the proof drop-in gone, an operator's own drop-in that resets `ExecStart=` (one the proof's
 # `50-devos-install.conf` outranked) is in force again, so the effective command is read back before the switch.
 # Design note "The effective command is read as data, never as display text" (Codex PR450-r2): `systemctl show` joins

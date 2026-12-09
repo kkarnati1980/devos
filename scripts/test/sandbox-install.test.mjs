@@ -170,7 +170,8 @@ if [ "$1" = show ]; then
     exit 0
   fi
   if [ "$3" = Restart ]; then
-    [ -n "$RESTART_POLICY" ] && { printf '%s\n' "$RESTART_POLICY"; exit 0; }
+    # RESTART_RC (Codex PR453-r4, low): the answer is printed and the query then fails with this status.
+    [ -n "$RESTART_POLICY" ] && { printf '%s\n' "$RESTART_POLICY"; exit "\${RESTART_RC:-0}"; }
     [ -e "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ] && echo no || echo always
     exit 0
   fi
@@ -806,10 +807,12 @@ test("AT16v (Codex PR444-r1, same class in `fail`): a full stderr pipe whose rea
 
 test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a signal with a full stderr still exits 1 quickly", { timeout: 60_000 }, () => {
   const src = readFileSync(SCRIPT, "utf8");
-  const first = src.split("\n").find((l) => l.startsWith("trap "));
-  // The startup trap, run exactly as the script has it, then signalled: plain, full and closed stderr.
-  // Its only window in the script is after `set -euo pipefail` and `trap '' PIPE`, so the body has both (pre-review nit).
-  const body = `${first}\nset -euo pipefail\ntrap '' PIPE\nkill -TERM $$\nsleep 30\nexit 0\n`;
+  // Codex PR453-r4: the startup trap is armed by the script's first line (its group with `set +x`), and `exec 8>&2` follows.
+  const first = src.split("\n").find((l) => l.startsWith("{ trap "));
+  assert.ok(first);
+  // The startup trap, run exactly as the script has it, then signalled: plain, full and closed stderr, both before fd 8
+  // is made (inside the first group's own fd 8, and with none) and after.
+  const body = `${first}\nexec 8>&2 || true\nset -euo pipefail\ntrap '' PIPE\nkill -TERM $$\nsleep 30\nexit 0\n`;
   const run = (pre) => {
     const t0 = Date.now();
     const r = spawnSync("bash", ["-c", `${pre}exec bash -c "$0"`, body], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
@@ -956,15 +959,36 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   assert.equal(s.r.stderr, "sandboxd-install-failed interrupted\n");
   assert.deepEqual(s.calls, []);
   assert.ok(!existsSync(s.root));
-  // The first command of the script is the trap that needs no function (a signal before `fail` exists).
+  // The first command of the script is the trap that needs no function (a signal before `fail` exists). Codex PR453-r4
+  // (medium): it runs before the start-up group that drops SHELLOPTS and BASH_ENV, and before the re-exec; it shares its
+  // one-line group only with `set +x` (fd 2 on /dev/null, fd 8 the real stderr for the group).
   const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
-  // Pre-review of #447 (low 3): the re-exec group that drops SHELLOPTS and BASH_ENV comes before it (its own trace and errors
-  // go to /dev/null), and nothing else does.
-  const trap = code.findIndex((l) => l.startsWith("trap "));
-  assert.match(code[trap], /^trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP$/);
-  // The group is the script's first command and ends, with its own fd 2 on /dev/null, on the line just before the trap.
-  assert.ok(code[0].startsWith("{ r=0;") && trap > 0 && code[trap - 1].endsWith("} 3>&2 2>/dev/null"));
-  assert.ok(code.slice(0, trap).every((l) => l === code[0] || /^ /.test(l) || l === code[trap - 1]));
+  assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+x; \} 8>&2 2>\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+x; \} 2>\/dev\/null$/);
+  // Its line goes to fd 8 when fd 8 is open, and otherwise to the fd 2 of the moment.
+  assert.match(code[0], /if \[ -e \/dev\/fd\/8 \]; then .*>&8 8>&- 9>&-.* else .*>&3 3>&- 8>&- 9>&-.*3>&2 2>\/dev\/null/);
+  // fd 8 is made permanent on the very next line; the start-up group follows it.
+  assert.equal(code[1], "exec 8>&2 || true");
+  assert.ok(code[2].startsWith("{ r=0;"));
+  // Nothing before `set -euo pipefail` arms another trap.
+  assert.ok(!code.slice(1, code.indexOf("set -euo pipefail")).some((l) => /^\s*\{?\s*trap /.test(l)));
+});
+
+test("AT16v (Codex PR453-r4, medium): a signal during the start-up group, with xtrace exported, still fails `interrupted`", { timeout: 60_000 }, () => {
+  // A real bash with SHELLOPTS=xtrace exported and no `env` on PATH, so the start-up group takes its no-`env` path. Its
+  // `timeout` is a stub that, the first time, sends SIGTERM to the installer's shell and exits 0 without printing. The trap
+  // armed by the first command catches it: exactly the fixed line, and no trace line.
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), "devos-at16v-r4-"));
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, "bin");
+  mkdirSync(bin);
+  const which = (t) => spawnSync("bash", ["-c", `type -P ${t}`], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(path.join(bin, "timeout"), `#!/bin/sh\nif [ ! -e "${dir}/killed" ]; then : > "${dir}/killed"; kill -TERM "$PPID"; exit 0; fi\nexec ${which("timeout")} "$@"\n`, { mode: 0o755 });
+  symlinkSync(which("printf"), path.join(bin, "printf"));
+  const r = spawnSync(which("bash"), [SCRIPT], { encoding: "utf8", env: { PATH: bin, SHELLOPTS: "xtrace" }, timeout: 30_000 });
+  assert.ok(existsSync(path.join(dir, "killed")));
+  assert.equal(r.signal, null);
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "sandboxd-install-failed interrupted\n");
 });
 
 test("AT16v (pre-review of the PR440-r1 fix, low): a linked install lock is refused and its target is left as it was", { timeout: 60_000 }, () => {
@@ -1421,6 +1445,12 @@ test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (1)): no restart can pass for the first s
   assert.equal(stuck.r.stderr, "sandboxd-install-failed restart-policy\nsandboxd-install-halted\n");
   assert.ok(!existsSync(path.join(stuck.root, "installed-build")));
   assert.ok(!existsSync(path.join(stuck.root, "../../../run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")));
+  // Codex PR453-r4 (low): `always` from a query that then fails proves nothing: it halts, with no enable and no record.
+  const failed = setup({ RESTART_POLICY: "always", RESTART_RC: "1" });
+  assert.equal(failed.r.status, 1);
+  assert.equal(failed.r.stderr, "sandboxd-install-failed restart-policy\nsandboxd-install-halted\n");
+  assert.ok(!failed.calls.some((c) => c.startsWith("systemctl enable")));
+  assert.ok(!existsSync(path.join(failed.root, "installed-build")));
 });
 
 test("c2-b-ii-a-1b-i-t (Codex PR434-r1 (2)): boot starts only a proved install: the wants link is gone from the stop to the proof", { timeout: 120_000 }, () => {
