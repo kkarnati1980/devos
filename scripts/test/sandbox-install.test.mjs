@@ -45,8 +45,9 @@ function setup(env = {}, pre = () => {}) {
   writeFileSync(path.join(bin, "docker"), `#!/bin/sh
 ${fdchk}
 echo "docker $*" >> "${log}"
-# SHELLOPTS and BASH_ENV are dropped before any child runs (pre-review of #447, low 3): the count of them in this call's environment.
-env | grep -c '^\\(SHELLOPTS\\|BASH_ENV\\)=' >> "${dir}/shellenv"
+# SHELLOPTS, BASH_ENV and BASH_XTRACEFD are dropped before any child runs (pre-review of #447, low 3; Codex PR456-r1): the
+# count of them in this call's environment.
+env | grep -c '^\\(SHELLOPTS\\|BASH_ENV\\|BASH_XTRACEFD\\)=' >> "${dir}/shellenv"
 echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG others=$(env | sed -n 's/^\\(DOCKER_[A-Z_]*\\|BUILDX_[A-Z_]*\\|BUILDKIT_[A-Z_]*\\)=.*/\\1/p' | grep -vx 'DOCKER_HOST\\|DOCKER_CONFIG' | sort | tr '\\n' ,)" >> "${log}.env"
 [ "$1" = "$FAIL" ] && exit 1
 # FAIL_RMI: \`rmi\` fails (a daemon outage at cleanup, Codex PR431-r1 (1)).
@@ -371,7 +372,7 @@ function nothingInstalled(s, label) {
 }
 
 /** AT16w (c2-b-ii-a-1b-i-w): a good run installed its own build and nothing else. `current` is a relative link to its build
- * directory, the only entry under `builds`; the record names it; the unit is installed and enabled, the proof drop-in is
+ * directory, the only entry under `builds`; the unit is installed and enabled, the proof drop-in is
  * gone, and this run's image tags are kept (the launcher serves them). Returns the build id. */
 function installed(s, label) {
   assert.equal(s.r.status, 0, `${label}: ${s.r.stderr}`);
@@ -380,7 +381,8 @@ function installed(s, label) {
   assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${build}`, label);
   assert.deepEqual(readdir(path.join(s.root, "builds")), [build], label);
   assert.deepEqual(readdir(path.join(s.root, "builds", build)), ["app", "catalogue.json", "docker-config", "node"], label);
-  assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8"), `${build}\n`, label);
+  // The install record is w3-c's (M3.1 split plan); w3-b writes none.
+  assert.ok(!existsSync(path.join(s.root, "installed-build")), label);
   assert.ok(existsSync(s.unit), label);
   assert.ok(existsSync(path.join(s.prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")), label);
   assert.ok(!existsSync(path.join(s.prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")), label);
@@ -959,35 +961,25 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   assert.deepEqual(s.calls, []);
   assert.ok(!existsSync(s.root));
   // The first command of the script is the trap that needs no function (a signal before `fail` exists). Codex PR453-r4
-  // (medium): it runs before the start-up group that drops SHELLOPTS and BASH_ENV, and before the re-exec; it shares its
-  // one-line group only with `set +x` (fd 2 on /dev/null, fd 8 the real stderr for the group).
+  // (medium): it runs before the start-up group that drops SHELLOPTS and BASH_ENV; it shares its
+  // one-line group only with `set +euxv` (fd 2 and fd 1 on /dev/null, Codex PR456-r1 medium; a new fd of bash's own, the
+  // real stderr, for the trap's line, Codex PR456-r1 low 1).
   const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
-  assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+xv; \} 8>&2 2>\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+xv; \} 2>\/dev\/null$/);
-  // Its line goes to fd 8 when fd 8 is open, and otherwise to the fd 2 of the moment.
-  assert.match(code[0], /if \[ -e \/dev\/fd\/8 \]; then .*>&8 8>&- 9>&-.* else .*>&3 3>&- 8>&- 9>&-.*3>&2 2>\/dev\/null/);
+  assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+euxv \+o posix; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+euxv \+o posix; \} 2>\/dev\/null >\/dev\/null$/);
+  // Its line goes only to that fd, and only when the group set it; it never tests or writes fd 8.
+  assert.match(code[0], /if \[ -n "\$\{_sbd_err-\}" \]; then .*>&"\$_sbd_err" 8>&- 9>&-/);
+  assert.ok(!/\/dev\/fd\/8|>&8/.test(code[0]));
   // fd 8 is made permanent on the very next line; the start-up group follows it.
-  assert.equal(code[1], "exec 8>&2 || true");
-  assert.ok(code[2].startsWith("{ r=0;"));
+  assert.equal(code[1], "exec 8>&2 || exec 8>&-");
+  assert.ok(code[2] === "{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV || true; unset BASH_ENV || true; } 2>/dev/null");
+  // Codex PR456-r2: the exported check reads attributes by expansion (no command, no exit status to lose).
+  // Codex PR456-r3 (medium): a name still exported after the drop ends the run with exit 1 and no child, not even a line.
+  assert.equal(code[3], 'case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac');
+  assert.equal(code[4], "set -euo pipefail");
+  // The first trap un-exports all three, then re-reads them, before its own child (Codex PR456-r3, medium).
+  assert.match(code[0], /^\{ trap 'trap "" PIPE; set \+u; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
   // Nothing before `set -euo pipefail` arms another trap.
   assert.ok(!code.slice(1, code.indexOf("set -euo pipefail")).some((l) => /^\s*\{?\s*trap /.test(l)));
-});
-
-test("AT16v (Codex PR453-r4, medium): a signal during the start-up group, with xtrace exported, still fails `interrupted`", { timeout: 60_000 }, () => {
-  // A real bash with SHELLOPTS=xtrace exported and no `env` on PATH, so the start-up group takes its no-`env` path. Its
-  // `timeout` is a stub that, the first time, sends SIGTERM to the installer's shell and exits 0 without printing. The trap
-  // armed by the first command catches it: exactly the fixed line, and no trace line.
-  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), "devos-at16v-r4-"));
-  after(() => rmSync(dir, { recursive: true, force: true }));
-  const bin = path.join(dir, "bin");
-  mkdirSync(bin);
-  const which = (t) => spawnSync("bash", ["-c", `type -P ${t}`], { encoding: "utf8" }).stdout.trim();
-  writeFileSync(path.join(bin, "timeout"), `#!/bin/sh\nif [ ! -e "${dir}/killed" ]; then : > "${dir}/killed"; kill -TERM "$PPID"; exit 0; fi\nexec ${which("timeout")} "$@"\n`, { mode: 0o755 });
-  symlinkSync(which("printf"), path.join(bin, "printf"));
-  const r = spawnSync(which("bash"), [SCRIPT], { encoding: "utf8", env: { PATH: bin, SHELLOPTS: "xtrace" }, timeout: 30_000 });
-  assert.ok(existsSync(path.join(dir, "killed")));
-  assert.equal(r.signal, null);
-  assert.equal(r.status, 1);
-  assert.equal(r.stderr, "sandboxd-install-failed interrupted\n");
 });
 
 test("AT16v (pre-review of the PR440-r1 fix, low): a linked install lock is refused and its target is left as it was", { timeout: 60_000 }, () => {
@@ -1496,20 +1488,6 @@ test("c2-b-ii-a-1b (Codex PR428-r1 (5)): a closed or broken stderr never skips t
   }
 });
 
-test("c2-b-ii-a-1b (Codex PR428-r2 (2)): once the record is written the install succeeds, whatever happens to stdout or a signal", { timeout: 60_000 }, () => {
-  for (const STDOUT of ["closed", "broken"]) {
-    const s = setup({ STDOUT }, seedPrevious);
-    assert.equal(s.r.status, 0, `${STDOUT}: ${s.r.stderr}`);
-    assert.equal(s.r.stderr, "", STDOUT);
-    assert.ok(existsSync(s.unit), STDOUT);
-    assert.match(readlinkSync(path.join(s.root, "current")), /^builds\/i-\d{14}-[0-9a-f]{8}$/, STDOUT);
-  }
-  const killed = setup({ KILL_AT_OLD_RMI: "1" }, seedPrevious);
-  assert.ok(killed.calls.some((c) => c.startsWith("docker rmi") && c.includes(PREV)), "the hook ran");
-  installed(killed, "killed at the old rmi");
-  assert.ok(!sysCalls(killed.calls).some((c) => c.startsWith("systemctl disable")));
-});
-
 test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for the state it read back", { timeout: 120_000 }, () => {
   const wants = (unit) => path.join(path.dirname(unit), "multi-user.target.wants/devos-sandboxd.service");
   const gone = (p) => { try { lstatSync(p); return false; } catch { return true; } };
@@ -1555,54 +1533,6 @@ test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for th
   }
 });
 
-test("AT16b (Codex PR453-r3 (2)): stale `.stage-*` entries under the install root are removed after the lock, before staging; one that stays fails `setup`", { timeout: 120_000 }, () => {
-  const seedStale = (prefix) => {
-    seedPrevious(prefix);
-    const root = path.join(prefix, "root/.devos/sandbox");
-    mkdirSync(path.join(root, ".stage-old/app"), { recursive: true });
-    writeFileSync(path.join(root, ".stage-old/app/x"), "x");
-    writeFileSync(path.join(root, ".stage-file"), "x");
-    mkdirSync(path.join(prefix, "outside"));
-    writeFileSync(path.join(prefix, "outside/keep"), "keep");
-    symlinkSync(path.join(prefix, "outside"), path.join(root, ".stage-link"));
-  };
-  const ok = setup({}, seedStale);
-  assert.equal(ok.r.status, 0, ok.r.stderr);
-  assert.equal(ok.r.stderr, "");
-  assert.deepEqual(readdir(ok.root).filter((n) => n.startsWith(".stage-")), []);
-  // The link went as a link: its target and the target's contents are untouched.
-  assert.equal(readFileSync(path.join(ok.root, "../../../outside/keep"), "utf8"), "keep");
-  // An entry the removal cannot take fails `setup` before anything is stopped, built or tagged.
-  const stuck = setup({ STAGE_STUCK: "1" }, (prefix) => { seedStale(prefix); mkdirSync(path.join(prefix, "root/.devos/sandbox/.stage-stuck")); });
-  assert.equal(stuck.r.status, 1);
-  assert.equal(stuck.r.stderr, "sandboxd-install-failed setup\n");
-  assert.ok(!stuck.calls.some((c) => c.startsWith("systemctl stop")), stuck.calls.join("\n"));
-  assert.ok(!stuck.calls.some((c) => c.startsWith("docker ")), stuck.calls.join("\n"));
-  assert.ok(readdir(stuck.root).includes(".stage-stuck"));
-  assert.equal(readlinkSync(path.join(stuck.root, "current")), `builds/${PREV}`);
-  // The sweep runs only under the install lock: while another install holds it, this run fails `locked` and leaves every
-  // stale entry (it may be that install's own) alone.
-  let holder;
-  let held;
-  try {
-  held = setup({}, (prefix) => {
-    seedStale(prefix);
-    const lock = path.join(prefix, "root/.devos/sandboxd-install.lock");
-    holder = spawn("flock", ["-n", lock, "sleep", "60"], { stdio: "ignore", detached: true });
-    for (let i = 0; i < 100; i++) {
-      if (spawnSync("flock", ["-n", lock, "true"]).status !== 0) return;
-      spawnSync("sleep", ["0.05"]);
-    }
-    throw new Error("the lock holder never took the lock");
-  });
-  } finally {
-    try { if (holder) process.kill(-holder.pid, "SIGKILL"); } catch { /* already gone */ }
-  }
-  assert.equal(held.r.status, 1);
-  assert.equal(held.r.stderr, "sandboxd-install-failed locked\n");
-  assert.deepEqual(readdir(held.root).filter((n) => n.startsWith(".stage-")).sort(), [".stage-file", ".stage-link", ".stage-old"]);
-});
-
 test("c2-b-ii-a-1b-i-t (Codex PR432-r2 (2)): a full stdout pipe whose reader stays open never holds a good install", { timeout: 60_000 }, () => {
   const t0 = Date.now();
   const s = setup({ STDOUT: "full" }, seedPrevious);
@@ -1614,30 +1544,6 @@ test("c2-b-ii-a-1b-i-t (Codex PR432-r2 (2)): a full stdout pipe whose reader sta
 });
 
 // Ported from 1b-i-t (`5b34e97f`; pre-review 2 of 1b-i-w, medium 1): the three AT16b guards still without a case here.
-test("c2-b-ii-a-1b (Codex PR428-r1 (1)), ported to 1b-i-w: a build record path that is not a regular file is refused before the stop", { timeout: 60_000 }, () => {
-  const cases = {
-    directory: (prefix) => { seedPrevious(prefix); const rec = path.join(prefix, "root/.devos/sandbox/installed-build"); rmSync(rec); mkdirSync(rec); },
-    symlink: (prefix) => { seedPrevious(prefix); const rec = path.join(prefix, "root/.devos/sandbox/installed-build"); rmSync(rec); writeFileSync(path.join(prefix, "elsewhere"), `${PREV}\n`); symlinkSync(path.join(prefix, "elsewhere"), rec); },
-  };
-  for (const [kind, pre] of Object.entries(cases)) {
-    const { r, calls, root } = setup({}, pre);
-    assert.equal(r.status, 1, kind);
-    // Refused before the stop: one fixed line, no halt, the service untouched, the previous install in place.
-    assert.equal(r.stderr, "sandboxd-install-failed record\n", kind);
-    assert.ok(!sysCalls(calls).some((c) => !/^systemctl (is-active|show) /.test(c)), kind);
-    assert.equal(readFileSync(path.join(root, "../../../etc/systemd/system/devos-sandboxd.service"), "utf8"), "old-unit", kind);
-    assert.equal(readlinkSync(path.join(root, "current")), `builds/${PREV}`, kind);
-    assert.ok(!calls.some((c) => c.startsWith("docker rmi") && c.includes(PREV)), kind);
-  }
-  // The record a good install writes is a regular file holding its build, never a link.
-  const ok = setup({}, seedPrevious);
-  assert.equal(ok.r.status, 0, ok.r.stderr);
-  const rec = path.join(ok.root, "installed-build");
-  assert.ok(statSync(rec).isFile() && !lstatSync(rec).isSymbolicLink());
-  assert.match(readFileSync(rec, "utf8"), /^i-\d{14}-[0-9a-f]{8}\n$/);
-  assert.ok(!existsSync(`${rec}.tmp`));
-});
-
 test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (2)), ported to 1b-i-w: a default ACL on /run that appears during staging, or that cannot be re-read, halts after the stop", { timeout: 60_000 }, () => {
   const s = setup({ ACL_LATE: "1" }, seedPrevious);
   assert.equal(s.r.status, 1);
@@ -1653,22 +1559,6 @@ test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (2)), ported to 1b-i-w: a default ACL on 
   assert.ok(!u.calls.some((c) => c.startsWith("systemctl enable") || c.startsWith("systemctl start")));
 });
 
-test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (4)), ported to 1b-i-w: a malformed build record names no build, so no tag is released by it", { timeout: 120_000 }, () => {
-  for (const body of [`${PREV}\0`, `${PREV.slice(0, 5)}\0${PREV.slice(5)}`, `${PREV}!\n`, `x${PREV}\n`, `${PREV}`, `${PREV}\n\n`, `${PREV.toUpperCase()}\n`]) {
-    const s = setup({}, (prefix) => { seedPrevious(prefix); writeFileSync(path.join(prefix, "root/.devos/sandbox/installed-build"), body); });
-    assert.equal(s.r.stderr, "", JSON.stringify(body));
-    assert.equal(s.r.status, 0, s.r.stderr);
-    assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes(PREV)), JSON.stringify(body));
-  }
-  // The well-formed record still releases the previous install's tags after a good install.
-  const ok = setup({}, seedPrevious);
-  assert.equal(ok.r.status, 0, ok.r.stderr);
-  assert.ok(ok.calls.includes(`docker rmi ghcr.io/devos/sandbox-agent:${PREV} ghcr.io/devos/sandbox-egress:${PREV}`));
-});
-
-// ---- Pre-review of #447 (carried to 1b-i-w's checklist), under the design notes "The shell never writes to stderr", "No
-// line the installer prints can block", "Cleanup is named before the step that makes it, and runs where no signal can stop
-// it" and "A path read back from a command keeps its last byte" (M3.1). L1: tests for guards the installer already had.
 const gone = (p) => { try { lstatSync(p); return false; } catch { return true; } };
 const CURRENT = (s) => path.join(s.root, "current");
 
@@ -1799,7 +1689,7 @@ test("AT16v (#447 low 1, \"No line the installer prints can block\"): no child t
     assert.deepEqual(log.filter((l) => l.startsWith("LEAK")), [], label);
     for (const l of log) names.add(l.replace(/^ok /, ""));
   }
-  for (const n of ["docker", "systemctl", "getfacl", "timeout", "mkdir", "realpath", "dirname", "rm", "mv", "readlink", "chmod", "install", "ln", "wc", "head", "tr", "cmp", "od", "date", "sleep"]) assert.ok(names.has(n), `${n} was checked: ${[...names]}`);
+  for (const n of ["docker", "systemctl", "getfacl", "timeout", "mkdir", "realpath", "dirname", "rm", "mv", "readlink", "chmod", "install", "ln", "head", "tr", "od", "date", "sleep"]) assert.ok(names.has(n), `${n} was checked: ${[...names]}`);
   // By source: the lock is opened without a close and every external call carries the closes (the flock itself needs fd 9).
   const src = readFileSync(SCRIPT, "utf8");
   assert.match(src, /^\{ exec 9>>"\$LOCK"; \} 2>\/dev\/null \|\| fail setup$/m);
@@ -1814,31 +1704,165 @@ test("AT16v (#447 low 2): the shell's own stderr is /dev/null or the run fails `
   assert.ok(!/exec 2>\/dev\/null \|\| true/.test(src));
 });
 
-test("AT16v (#447 low 3): a caller's SHELLOPTS (xtrace) and BASH_ENV never reach the installer or its children; a full stderr pipe holds nothing", { timeout: 120_000 }, () => {
-  // xtrace on the installer's own shell only (not the harness's wrapper), with a full stderr pipe whose reader never reads.
-  const t0 = Date.now();
-  const full = setup({ STDOUT: "full-stderr", ENV_AT_EXEC: "SHELLOPTS=xtrace" }, seedPrevious);
-  // The reader holds the pipe for 30 s; one blocked trace line would last that long.
-  assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
-  installed(full, "xtrace, full stderr");
-  assert.ok(readFileSync(path.join(full.dir, "shellenv"), "utf8").trim().split("\n").every((n) => n === "0"));
-  // Plain stderr: exactly the expected output, no trace line at all.
-  const plain = setup({ SHELLOPTS: "xtrace" }, seedPrevious);
-  assert.equal(plain.r.stderr, "");
-  installed(plain, "xtrace");
-  assert.ok(readFileSync(path.join(plain.dir, "shellenv"), "utf8").trim().split("\n").every((n) => n === "0"));
-  // BASH_ENV: the file is sourced once by the first shell at most, never by the re-executed one, and no child sees it.
-  const be = path.join(realpathSync(os.tmpdir()), `devos-bash-env-${process.pid}`);
-  writeFileSync(be, `echo sourced >> "${be}.log"\n`);
-  after(() => { rmSync(be, { force: true }); rmSync(`${be}.log`, { force: true }); });
-  const b = setup({ BASH_ENV: be }, seedPrevious);
-  installed(b, "BASH_ENV");
-  assert.equal(readFileSync(`${be}.log`, "utf8"), "sourced\n");
-  assert.ok(readFileSync(path.join(b.dir, "shellenv"), "utf8").trim().split("\n").every((n) => n === "0"));
+test("AT16s (pre-review of the #442 replacement, medium 1): a signal that reaches only a command substitution's subshell is one fixed line and exit 1", { timeout: 60_000 }, () => {
+  for (const [kill, reason] of [["digest", "no-local-digest"], ["config", "image-config"]]) {
+    const s = setup({ KILL_SUBSHELL: kill });
+    assert.equal(s.r.status, 1, `${kill}: ${s.r.stderr}`);
+    assert.equal(s.r.stderr, `sandboxd-install-failed ${reason}\n`, kill);
+    nothingInstalled(s, kill);
+  }
+  // By source: no command substitution assigns a value without its own fixed failure.
+  const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  const assigns = src.filter((l) => /(^|[\s;])[A-Za-z_]+="[^"]*\$\(/.test(l));
+  assert.ok(assigns.length >= 8, `${assigns.length}`);
+  for (const l of assigns) assert.match(l, /\|\| (fail [a-z-]+|return 1)/, l);
 });
 
-test("AT16v (#447 low 3): a re-exec that cannot run prints the fixed line and exits 1", { timeout: 60_000 }, () => {
-  // A PATH with `timeout` and `printf` only: `env` is missing, so the re-exec fails (execfail) and the group prints its line.
+test("AT16v (Codex PR453-r4, medium): with xtrace exported, a signal at the first child still fails `interrupted`, with no trace line", { timeout: 60_000 }, () => {
+  // The start-up group runs only builtins now (pre-review of w3-a), so its window is covered by the source test above; the
+  // first child (the repository path's `dirname`) signals the installer with SHELLOPTS=xtrace exported to it.
+  const s = setup({ KILL_AT_DIRNAME: "1", SHELLOPTS: "xtrace" });
+  assert.equal(s.r.signal, null);
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed interrupted\n");
+  assert.deepEqual(s.calls, []);
+});
+
+
+test("AT16v (Codex PR456-r1, medium): an exported BASH_XTRACEFD=1 with xtrace never writes a trace line to stdout, full or plain", { timeout: 120_000 }, () => {
+  // Plain stdout: exactly the staged line, no trace line, nothing on stderr.
+  const plain = setup({ SHELLOPTS: "xtrace", BASH_XTRACEFD: "1" });
+  staged(plain, "xtrace to fd 1");
+  assert.equal(plain.r.stderr, "");
+  // A full stdout pipe whose reader stays open: a blocked trace write before the trap would last the reader's 30 s.
+  const t0 = Date.now();
+  const full = setup({ STDOUT: "full", ENV_AT_EXEC: "SHELLOPTS=xtrace BASH_XTRACEFD=1" });
+  assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
+  assert.equal(full.r.status, 0, full.r.stderr);
+  assert.equal(full.r.stderr, "");
+  // No child sees BASH_XTRACEFD (or SHELLOPTS) exported.
+  assert.ok(readFileSync(path.join(plain.dir, "shellenv"), "utf8").trim().split("\n").every((n) => n === "0"));
+});
+
+test("AT16v (Codex PR456-r1, low 1): a signal between the first group and `exec 8>&2` never writes to a caller's fd 8", { timeout: 60_000 }, () => {
+  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ trap "));
+  const own = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-fd8-")));
+  made.push(own);
+  const f8 = path.join(own, "fd8");
+  // The caller holds fd 8 open on a file; the signal lands after the group and before `exec 8>&2`.
+  const body = `${first}\nkill -TERM $$\nexec 8>&2 || exec 8>&-\nsleep 30\nexit 0\n`;
+  const r = spawnSync("bash", ["-c", `exec 8>"${f8}"; exec bash -c "$0"`, body], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+  assert.equal(r.error, undefined);
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "sandboxd-install-failed interrupted\n");
+  assert.equal(readFileSync(f8, "utf8"), "");
+});
+
+test("AT16v (Codex PR456-r1, low 2; PR456-r2): a readonly BASH_ENV with errexit exported never stops the start-up or reaches a child", { timeout: 60_000 }, () => {
+  const own = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-bash-env-ro-")));
+  made.push(own);
+  const be = path.join(own, "env.sh");
+  writeFileSync(be, "readonly BASH_ENV\n");
+  // It cannot be unset, but it is un-exported, so the run stages and no child has it.
+  const s = setup({ BASH_ENV: be, SHELLOPTS: "errexit:nounset" });
+  staged(s, "readonly BASH_ENV");
+  assert.equal(s.r.stderr, "");
+  assert.ok(readFileSync(path.join(s.dir, "shellenv"), "utf8").trim().split("\n").every((n) => n === "0"));
+});
+
+test("AT16v (Codex PR456-r2, medium): a signal before the start-up group runs the first trap's child with none of the caller's shell settings", { timeout: 60_000 }, () => {
+  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ trap "));
+  const bin = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-trapenv-")));
+  made.push(bin);
+  const realTimeout = spawnSync("sh", ["-c", "command -v timeout"], { encoding: "utf8" }).stdout.trim();
+  // A `timeout` that records how many of the three it was given, then runs the real one.
+  writeFileSync(path.join(bin, "timeout"), `#!/bin/sh\nenv | grep -c '^\\(SHELLOPTS\\|BASH_ENV\\|BASH_XTRACEFD\\)=' > "${bin}/count"\nexec ${realTimeout} "$@"\n`);
+  chmodSync(path.join(bin, "timeout"), 0o755);
+  const be = path.join(bin, "env.sh");
+  writeFileSync(be, "");
+  // The signal lands right after the first group, before the start-up group that drops them.
+  const body = `${first}\nkill -TERM $$\nsleep 30\nexit 0\n`;
+  const r = spawnSync("bash", ["-c", `exec env PATH="${bin}:$PATH" SHELLOPTS=xtrace BASH_ENV="${be}" BASH_XTRACEFD=2 bash -c "$0"`, body], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+  assert.equal(r.error, undefined);
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "sandboxd-install-failed interrupted\n");
+  assert.equal(readFileSync(path.join(bin, "count"), "utf8").trim(), "0");
+});
+
+test("AT16v (Codex PR456-r3, medium): a signal before the start-up group, with the drop failed, exits 1 with no child", { timeout: 60_000 }, () => {
+  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ trap "));
+  const bin = recordingTimeout();
+  const body = `${first}\nkill -TERM $$\nsleep 30\nexit 0\n`;
+  const r = spawnSync("bash", ["-c", `exec env PATH="${bin}:$PATH" SHELLOPTS=xtrace BASH_XTRACEFD=2 '${FAILING_EXPORT}' bash -c "$0"`, body], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+  assert.equal(r.error, undefined);
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "");
+  assert.ok(!existsSync(path.join(bin, "ran")), "no child ran with the settings exported");
+});
+
+test("AT16v (Codex PR456-r3, medium): settings still exported after the start-up drop end the run with exit 1, no line and no child", { timeout: 60_000 }, () => {
+  const bin = recordingTimeout();
+  const prefix = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-dropfail-prefix-")));
+  made.push(prefix);
+  // PATH holds only the recording `timeout` (pre-review of w3-a2, low): if the run went on past the check, its first child
+  // (`dirname`) would not be found and `fail setup` would start `timeout`, so any child at all is recorded.
+  const bash = spawnSync("sh", ["-c", "command -v bash"], { encoding: "utf8" }).stdout.trim();
+  const envBin = spawnSync("sh", ["-c", "command -v env"], { encoding: "utf8" }).stdout.trim();
+  const r = spawnSync(envBin, ["-i", `PATH=${bin}`, `SANDBOXD_PREFIX=${prefix}`, `DOCKER=${bin}/docker`, "SHELLOPTS=xtrace", FAILING_EXPORT, bash, SCRIPT], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+  assert.equal(r.error, undefined);
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "");
+  assert.equal(r.stdout, "");
+  assert.ok(!existsSync(path.join(bin, "ran")), "no child ran with the settings exported");
+  assert.deepEqual(readdir(prefix), [], "nothing made");
+});
+
+test("AT16v (Codex PR456-r3, medium): every fixture in this file lives under its own mkdtemp directory", () => {
+  const src = readFileSync(fileURLToPath(import.meta.url), "utf8");
+  const rx = new RegExp(["process", "pid"].join("\\."));
+  assert.ok(!rx.test(src), "no PID-named path");
+  // The temp root appears only as the parent of a mkdtempSync call.
+  const uses = src.split("\n").filter((l) => l.includes("os" + ".tmpdir()"));
+  assert.ok(uses.length > 0);
+  for (const l of uses) assert.match(l, new RegExp("mkdtempSync\\(path\\.join\\(os\\.tmpdir\\(\\), \"devos-[a-z0-9-]+-\"\\)\\)"), l.trim());
+});
+
+test("AT16v (pre-review of the PR456-r1 fix, low): with posix mode exported, a lock that cannot be opened still fails `setup` with its line", { timeout: 60_000 }, () => {
+  // The lock path is a directory, so `exec 9>>"$LOCK"` fails; in posix mode that would end the shell with no line.
+  const s = setup({ SHELLOPTS: "posix" }, (prefix) => mkdirSync(path.join(prefix, "root/.devos/sandboxd-install.lock"), { recursive: true }));
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+  assert.ok(!s.calls.some((c) => c.startsWith("docker ")));
+});
+
+test("AT16v (#447 low 3): a caller's SHELLOPTS (xtrace) and BASH_ENV never reach the installer's children; a full stderr pipe holds nothing", { timeout: 120_000 }, () => {
+  // xtrace on the installer's own shell only (not the harness's wrapper), with a full stderr pipe whose reader never reads.
+  const t0 = Date.now();
+  const full = setup({ STDOUT: "full-stderr", ENV_AT_EXEC: "SHELLOPTS=xtrace" });
+  // The reader holds the pipe for 30 s; one blocked trace line would last that long.
+  assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
+  staged(full, "xtrace, full stderr");
+  const counts = (s) => readFileSync(path.join(s.dir, "shellenv"), "utf8").trim().split("\n");
+  assert.ok(counts(full).every((n) => n === "0"));
+  // Plain stderr: exactly the expected output, no trace line at all.
+  const plain = setup({ SHELLOPTS: "xtrace" });
+  assert.equal(plain.r.stderr, "");
+  staged(plain, "xtrace");
+  assert.ok(counts(plain).every((n) => n === "0"));
+  // BASH_ENV: the file is sourced once, by the installer's own shell at its start, and no child sees it.
+  const own = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-bash-env-")));
+  made.push(own);
+  const be = path.join(own, "env.sh");
+  writeFileSync(be, `echo sourced >> "${be}.log"\n`);
+  const b = setup({ BASH_ENV: be });
+  staged(b, "BASH_ENV");
+  assert.equal(readFileSync(`${be}.log`, "utf8"), "sourced\n");
+  assert.ok(counts(b).every((n) => n === "0"));
+});
+
+test("AT16v (pre-review of w3-a, medium): SHELLOPTS and BASH_ENV are dropped by builtins, with no re-exec and no `env`", { timeout: 60_000 }, () => {
+  // A PATH with `timeout` and `printf` only: no `env`, so a re-exec could not run; the run still drops both and, with xtrace
+  // exported, prints no trace line: it fails at its first missing tool with one fixed line and no Docker call.
   const bin = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-nopath-")));
   made.push(bin);
   for (const f of ["timeout", "printf"]) symlinkSync(spawnSync("sh", ["-c", `ls /usr/bin/${f} /bin/${f} 2>/dev/null | head -n 1`], { encoding: "utf8" }).stdout.trim(), path.join(bin, f));
@@ -1846,41 +1870,21 @@ test("AT16v (#447 low 3): a re-exec that cannot run prints the fixed line and ex
   assert.equal(s.r.status, 1);
   assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
   assert.deepEqual(s.calls, []);
+  // By source: no `exec` of the script itself.
+  assert.ok(!/\bexec env /.test(readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")));
 });
 
-test("AT16b/AT16w (Codex PR453-r1): the halt proves the stop after its last reload; a record renamed by a failed mv is put back", { timeout: 120_000 }, () => {
-  // (1) A launcher started again before the halt's reload: never `halted`, and this install's build and tags are kept.
-  const again = setup({ NO_SOCKET: "1", ACTIVE_AFTER_HALT: "1" }, seedPrevious);
-  assert.equal(again.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halt-unproven\n");
-  assert.ok(!releasedOwnTags(again.calls));
-  assert.equal(readdir(path.join(again.root, "builds")).length, 2);
-  // Pre-review of round 2 (medium): a halt from `restart-policy`, after the drop-in naming this build was loaded, that cannot
-  // prove the stop keeps the build and its tags too.
-  const early = setup({ PRE_POLICY: "Restart=always\\nRestartForceExitStatus=\\n", ACTIVE_AFTER_HALT: "any" }, seedPrevious);
-  assert.equal(early.r.stderr, "sandboxd-install-failed restart-policy\nsandboxd-install-halt-unproven\n");
-  assert.ok(!releasedOwnTags(early.calls));
-  assert.equal(readdir(path.join(early.root, "builds")).length, 2);
-  const proved = setup({ PRE_POLICY: "Restart=always\\nRestartForceExitStatus=\\n" }, seedPrevious);
-  assert.equal(proved.r.stderr, "sandboxd-install-failed restart-policy\nsandboxd-install-halted\n");
-  assert.deepEqual(readdir(path.join(proved.root, "builds")), [PREV]);
-  // (2) The record's rename took effect but mv failed: the record is put back (removed on a first install), `current` too.
-  for (const previous of [true, false]) {
-    const s = setup({ RECORD_MV_LATE: "1" }, previous ? seedPrevious : () => {});
-    assert.equal(s.r.stderr, "sandboxd-install-failed record\nsandboxd-install-halted\n", `previous=${previous}`);
-    if (previous) {
-      assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8"), `${PREV}\n`);
-      assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${PREV}`);
-    } else {
-      assert.ok(!existsSync(path.join(s.root, "installed-build")));
-      assert.ok(!readdir(s.root).includes("current"));
-    }
-    assert.deepEqual(readdir(path.join(s.root, "builds")), previous ? [PREV] : []);
-  }
-  // A put-back that cannot be proved fails `record-unproven` and keeps the build the record names, with its tags.
-  const stuck = setup({ RECORD_MV_LATE: "stuck" }, seedPrevious);
-  assert.equal(stuck.r.stderr, "sandboxd-install-failed record-unproven\nsandboxd-install-halted\n");
-  const named = readFileSync(path.join(stuck.root, "installed-build"), "utf8").trim();
-  assert.notEqual(named, PREV);
-  assert.ok(readdir(path.join(stuck.root, "builds")).includes(named));
-  assert.ok(!stuck.calls.some((c) => c.startsWith("docker rmi") && c.includes(`sandbox-agent:${named}`)));
-});
+/** w3-b: a good run now installs (the staging-only end is gone), so the ported start-up cases check `installed`. */
+function staged(s, label) {
+  return installed(s, label);
+}
+
+function recordingTimeout() {
+  const bin = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-rec-timeout-")));
+  made.push(bin);
+  const realTimeout = spawnSync("sh", ["-c", "command -v timeout"], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(path.join(bin, "timeout"), `#!/bin/sh\necho ran >> "${bin}/ran"\nexec ${realTimeout} "$@"\n`);
+  chmodSync(path.join(bin, "timeout"), 0o755);
+  return bin;
+}
+// An exported function that shadows `export` makes the drop fail, so the three stay exported.

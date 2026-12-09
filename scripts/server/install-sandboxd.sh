@@ -89,6 +89,9 @@ fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; [ "$HALT" = 0 ]
 # fixed line. It is never held or re-armed (design note "Cleanup is named before the step that makes it, and runs where
 # no signal can stop it", below).
 trap 'fail interrupted' INT TERM HUP
+# w3-b: the first trap's own stderr copy (`_sbd_err`, fd 10 or above) has no use once `fail` replaces that trap, and it is
+# closed here, so no child (above all one that outlives the run, as a test's fake launcher does) holds the caller's stderr.
+[ -z "${_sbd_err-}" ] || { exec {_sbd_err}>&-; } 2>/dev/null || true
 # Design note "The shell never writes to stderr" (Codex PR444-r3, after PR444-r1, its pre-review and PR444-r2): from here
 # on the shell's own fd 2 is /dev/null, so nothing bash writes by itself (a job-status line for a signalled child, an
 # errexit or redirection diagnostic) can block on a full stderr pipe. The real stderr lives only as fd 8, and only `say`
