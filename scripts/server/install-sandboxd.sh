@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # M3.1 c2-b-ii-a (docs/modules/M3.1.md, decisions A–D): the staging half of the sandbox launcher's installer on the DevOS
 # host, from the checked-out, D1-passed SHA (c2-b-ii-a-1b-i-s; the stop, the unit, the swap, the start and the halt are
-# c2-b-ii-a-1b-i-t's, split after the review-round limit on #430). Run as root, or by hand the same way:
+# c2-b-ii-a-1b-i-w's, split after the review-round limits on #430 and #434). Run as root, or by hand the same way:
 #   1. one install at a time (flock), the devos-sandbox group, the Docker `rm -f` checks (decision D);
 #   2. builds the launcher image from a base pinned by digest and extracts /node and /app into a staging directory (A);
 #   3. builds the proxy image and the interim role image (role.Dockerfile, pinned base) and tags them in their catalogue
@@ -9,16 +9,55 @@
 #   4. pins each name to the digest Docker reports for the local image in that name's own repository (design note "A digest
 #      is chosen by its repository, never by its position", Codex PR430-r3), checks each image's config with the
 #      launcher's checkImageConfig and the catalogue with the built package's own readCatalogue (C).
-# Until c2-b-ii-a-1b-i-t merges, the script stops there: it touches no systemd unit and no installed file, prints
-# `sandboxd-install-staged agent=<digest> egress=<digest>` and exits 0, and its EXIT trap removes the staging directory,
-# the extraction container and this install's own tags (nothing ever ran from them).
+# c2-b-ii-a-1b-i-v, design note "A start is proved to run the files it installs, and boot runs only the last proved build"
+# (M3.1, after PR434-r3): the staging directory is this install's own build directory, `/root/.devos/sandbox/builds/<build>`
+# (node, app, catalogue.json), made new and never over a live one; the unit runs `/root/.devos/sandbox/current`, the link
+# c2-b-ii-a-1b-i-w switches to a build only after its start proof.
+# Until c2-b-ii-a-1b-i-w merges, the script stops there: it touches no systemd unit, no installed file and no `current`
+# link, prints `sandboxd-install-staged agent=<digest> egress=<digest>` and exits 0, and its EXIT trap removes the build
+# directory, the extraction container and this install's own tags (nothing ever ran from them).
 # Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker.
 # SANDBOXD_PREFIX, DOCKER and GETFACL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
+# Codex PR442-r1: the very first command arms a self-contained trap (no function needed), so a signal before `fail` exists
+# still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a dead stderr changes nothing; pre-review low); the
+# `fail` trap below replaces it. Codex PR444-r2: its line is written like every other one, by a time-limited external
+# `printf` (fd 3 carries stderr into the group, whose own fd 2, and so the shell's job-status line, is /dev/null), so a
+# full stderr pipe cannot hold a signalled run either. No line the installer prints is a builtin write.
+trap 'trap "" PIPE; { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&3; } 3>&2 2>/dev/null || true; exit 1' INT TERM HUP
 set -euo pipefail
 umask 077
+
+# Pre-review of c2-b-ii-a-1b (medium 2): a write to a closed or dead stderr never changes the outcome: SIGPIPE is ignored
+# for the whole script, and every fixed line is best effort.
+trap '' PIPE
+# Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
+# has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own
+# stderr is duplicated once, here, as fd 8, and `say` writes only to it (best effort: a closed stderr leaves no fd 8).
+# (Bash, not in POSIX mode, keeps running when this redirection fails: a closed stderr leaves fd 8 unset.)
+exec 8>&2 || true
+# Codex PR444-r1, same class (pre-review of its fix): `fail` calls `say` with INT, TERM and HUP ignored and, after the lock,
+# with the install lock held, so a builtin `printf` to a full stderr pipe whose reader never reads could hold the run and
+# the lock for ever. Every fixed line is therefore written by a time-limited external `printf` (`timeout` resets the
+# child's TERM to default; `--kill-after` is the backstop). The group's `2>/dev/null` also covers the shell's own
+# job-status line if the kill-after fires, which would otherwise be a blocking write to the same full stderr (pre-review
+# low). Fixed lines stay best effort.
+say() { { timeout --kill-after=1 5 printf '%s\n' "$1" >&8; } 2>/dev/null || true; }
+# Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
+fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; exit 1; }
+# Design note "One boundary for signals, one rule for paths" (a), after Codex PR437-r3 (1) and PR442-r1: the failing trap is
+# armed as the script's first action, before any path, variable or environment step and before the lock, so no step of the installer runs outside a trap that prints a
+# fixed line. It is never held or re-armed (design note "Cleanup is named before the step that makes it, and runs where
+# no signal can stop it", below).
+trap 'fail interrupted' INT TERM HUP
+# Design note "The shell never writes to stderr" (Codex PR444-r3, after PR444-r1, its pre-review and PR444-r2): from here
+# on the shell's own fd 2 is /dev/null, so nothing bash writes by itself (a job-status line for a signalled child, an
+# errexit or redirection diagnostic) can block on a full stderr pipe. The real stderr lives only as fd 8, and only `say`
+# (a time-limited external `printf`) writes there. `say`, `fail` and the failing trap are armed above, before this line, so
+# no signal finds a trap whose line would go to /dev/null.
+exec 2>/dev/null || true
 
 # Base images, resolved in CI on 8 Dec 2026 (M3.1 build record, c2-b-ii-a): multi-arch index digests.
 readonly NODE_SLIM='node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb'
@@ -27,7 +66,11 @@ readonly NODE_ALPINE='node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e
 P="${SANDBOXD_PREFIX:-}"
 DOCKER="${DOCKER:-docker}"
 GETFACL="${GETFACL:-getfacl}"
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# Pre-review of the #442 replacement (nit 5): a killed `dirname` must not turn the repository into `/`; every command
+# substitution here is checked by the installer itself (a substitution's subshell does not inherit the failing trap).
+SELF_DIR="$(dirname "${BASH_SOURCE[0]}")" || fail setup
+REPO="$(cd "$SELF_DIR/../.." && pwd)" || fail setup
+[[ "$REPO" == /* ]] || fail setup
 ROOT="$P/root/.devos/sandbox"
 # Pre-review 1 (low): the lock lives in root's own directory, never in the world-writable /run/lock.
 LOCK="$P/root/.devos/sandboxd-install.lock"
@@ -38,65 +81,104 @@ LOCK="$P/root/.devos/sandboxd-install.lock"
 # Codex PR424-r2 (3), same note: the client takes nothing from the caller's environment. Every inherited `DOCKER_*`,
 # `BUILDX_*` and `BUILDKIT_*` variable is dropped (a `BUILDX_BUILDER` or `BUILDX_CONFIG` would send `docker build` to
 # another builder), so buildx reads its builder from the empty client configuration below: the daemon's own default.
-for v in $(compgen -e); do case "$v" in DOCKER_*|BUILDX_*|BUILDKIT_*) unset "$v" ;; esac; done
+ENVS="$(compgen -e)" || fail setup
+for v in $ENVS; do case "$v" in DOCKER_*|BUILDX_*|BUILDKIT_*) unset "$v" ;; esac; done
 export DOCKER_HOST="unix:///var/run/docker.sock"
 
-# Pre-review of c2-b-ii-a-1b (medium 2): a write to a closed or dead stderr never changes the outcome: SIGPIPE is ignored
-# for the whole script, and every fixed line is best effort.
-trap '' PIPE
-# Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
-# has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own
-# stderr is duplicated once, here, as fd 8, and `say` writes only to it (best effort: a closed stderr leaves no fd 8).
-# (Bash, not in POSIX mode, keeps running when this redirection fails: a closed stderr leaves fd 8 unset.)
-exec 8>&2 || true
-say() { printf '%s\n' "$1" >&8 2>/dev/null || true; }
-# Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
-fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; exit 1; }
 # Runs a Docker call with a time limit; its output is never printed (it could quote image config).
 d() { local t="$1"; shift; timeout --kill-after=10 "$t" "$DOCKER" "$@"; }
 EXTRACT=""
 
 [ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
 # Pre-review of the PR424-r2 fix (low 2): every step has a failure handler, so every failure prints its fixed line.
+# Pre-review of the #437 replacement (low 1): no directory is made through a link either, so each existing component above
+# the install root is proved not to be a link before the `mkdir` (the real-path check below then proves the whole path).
+for c in "$P/root" "$P/root/.devos" "$ROOT"; do [ ! -L "$c" ] || fail setup; done
 mkdir -p "$(dirname "$LOCK")" "$ROOT" 2>/dev/null || fail setup
-{ exec 9>"$LOCK"; } 2>/dev/null || fail setup
+# Same note (b): every path the installer acts on is proved with the launcher's own rule (`hostPaths` resolves the real path
+# and requires the literal `/root/.devos/sandbox/builds/` prefix). A link anywhere above the install root (a linked `/root`,
+# `/root/.devos` or install root) is refused here, before the lock is taken or anything is made through it.
+# Codex PR440-r3, design note "A path read back from a command keeps its last byte" (M3.1): a command substitution strips
+# every trailing newline, including newlines that belong to a name, so `realpath`'s answer is read with a sentinel byte
+# after it and compared with the literal path, its one newline and the sentinel, byte for byte. A target named with a
+# trailing newline then never matches the literal path.
+real_is() { local r; r="$(realpath -e "$1" 2>/dev/null && printf x)" || return 1; [ "$r" = "$2"$'\n'x ]; }
+real_is "$ROOT" "$ROOT" || fail setup
+# Pre-review of the PR440-r1 fix (low): the lock is never opened through a link, and opening it truncates nothing.
+[ ! -L "$LOCK" ] || fail setup
+{ exec 9>>"$LOCK"; } 2>/dev/null || fail setup
 flock -n 9 || fail locked
 # Codex PR426-r1 (2): decision B needs getfacl; a host without it is refused before anything is created or probed.
 command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 
-# Staging lives beside the target (so c2-b-ii-a-1b-i-t's swap is a rename on one filesystem); made after the lock (a second
+# Staging is this install's own build directory under `$ROOT/builds` (c2-b-ii-a-1b-i-v); made after the lock (a second
 # install never removes the first one's staging).
 cleanup() {
+  # Pre-review of the #442 replacement (low 2): signals are ignored first, before anything else the EXIT trap does.
+  trap '' INT TERM HUP
   # Pre-review of the PR428-r2 fix (low 1): nothing in the EXIT trap decides the exit status.
   set +e
-  trap '' INT TERM HUP
   # Codex PR426-r3 (3): only a container this install created, by its own name, is removed.
   if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
   # Nothing ever runs from this install's tags in c2-b-ii-a-1b-i-s, so they are always released.
   # Pre-review of c2-b-ii-a-1b-i-s (low 2): the launcher's build image is this run's own tag too, released with the others.
   if [ -n "$BUILD" ]; then d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
-  [ -z "$STAGE" ] || rm -rf "$STAGE" 2>/dev/null
+  # Design note "No line the installer prints can block" (pre-review low): the group's fd 2 also takes the shell's own
+  # job-status line if `rm` alone is killed, which would otherwise be a blocking write with the signals ignored.
+  [ -z "$STAGE" ] || { rm -rf "$STAGE"; } 2>/dev/null
 }
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
 STAGE=""
 BUILD=""
 trap cleanup EXIT
-STAGE="$(mktemp -d "$ROOT/.stage-XXXXXX" 2>/dev/null)" || fail setup
+# Pre-review 3 (medium), design note "The live catalogue's names never move": each install tags its images under a tag of
+# its own (`:i-<build>`), so the names the running launcher's catalogue pins (`name@sha256:<old>`) stay resolvable through
+# a failed install; this install removes its own tags on exit. The same id names this install's build directory.
+# The EXIT trap acts on STAGE and BUILD only once each is set: STAGE right before this run's `mkdir` of the build directory
+# (its name proved absent), BUILD once DOCKER_CONFIG names its empty client configuration (no tag of this id can exist
+# before), so a refused `builds`, a signal before that point or a failed client configuration makes no Docker call at all.
+B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
+[[ "$B" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || fail setup
+# c2-b-ii-a-1b-i-v (a): `builds` must be root's own real directory (never a link that would put a build elsewhere), and the
+# build directory is made by one plain `mkdir`, which fails on any existing entry, so no install ever writes into a live
+# build or another install's staging. STAGE names it only once its name is proved absent under the install lock, so the
+# EXIT trap never removes a directory another run made.
+# Pre-review (nit): an existing `builds` must also be this user's own; its mode is set to 0700 by the `chmod` after the
+# real-path check below (`mkdir -p -m` sets it only when it creates the directory; ShellCheck SC2174).
+{ mkdir -p -m 0700 "$ROOT/builds" && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] && [ -O "$ROOT/builds" ]; } 2>/dev/null || fail setup
+# Same note (b): the build directory's parent has the real path the launcher requires, byte for byte, so any build this
+# installer stages is one `hostPaths` accepts (a link swapped in above it since the first check is refused too).
+# Codex PR440-r1 (medium): this check comes before the only change to an existing directory (the `chmod`), so a rejected
+# linked path is never modified, its mode included.
+# Codex PR440-r2, decision "A run is checked against the links each check can see; the launcher refuses the rest" (M3.1): a
+# shell has no openat, so a link root swaps in above `builds` during the run can still get an empty `builds` (or lock file)
+# made through it; a link present here is refused before the `chmod`, the build directory and every Docker call, and a
+# build staged through a link swapped in later gets no catalogue from the launcher (`hostPaths`, AT8).
+real_is "$ROOT/builds" "$P/root/.devos/sandbox/builds" || fail setup
+chmod 0700 "$ROOT/builds" 2>/dev/null || fail setup
+# Design note "Cleanup is named before the step that makes it, and runs where no signal can stop it" (M3.1, after the
+# review-round limit on #442: PR437-r1 (3), PR442-r2 and PR442-r3 each found a way for a signal to leave the build
+# directory, because its removal depended on which process a signal reached and when). The name is proved absent first
+# (under the install lock, with a random id, so only this run can make it) and STAGE names it BEFORE the `mkdir`: however
+# the `mkdir` ends (made, failed, killed after making the directory, or the installer signalled at any point), the EXIT
+# trap owns the path. The EXIT trap ignores INT, TERM and HUP before it removes anything, and an ignored signal stays
+# ignored in the commands it runs (`rm`), so no later signal can cut the removal short. No signal is ever held or
+# re-armed here: the failing trap armed at the top stays in force.
+[ ! -e "$ROOT/builds/$B" ] && [ ! -L "$ROOT/builds/$B" ] || fail setup
+STAGE="$ROOT/builds/$B"
+mkdir -m 0700 "$STAGE" 2>/dev/null || fail setup
 # PR424-r1 (3): an empty client configuration, inside the staging directory (removed on exit).
 mkdir -m 0700 "$STAGE/docker-config" 2>/dev/null || fail setup
 export DOCKER_CONFIG="$STAGE/docker-config"
-# Pre-review 3 (medium), design note "The live catalogue's names never move": each install tags its images under a tag of
-# its own (`:i-<build>`), so the names the running launcher's catalogue pins (`name@sha256:<old>`) stay resolvable through
-# a failed install; this install removes its own tags on exit.
-BUILD="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
-[[ "$BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || fail setup
-# Pre-review 2 (low): a signal is a failure too.
-trap 'fail interrupted' INT TERM HUP
+# Codex PR437-r2 (1): BUILD, which arms the EXIT trap's `rmi`, is set only once the empty client configuration is in place
+# (no tag of this id exists before the builds below), so no Docker call of this run ever uses a default configuration.
+BUILD="$B"
 
 # Decision D: the group, then the CLI's answer for a missing object.
 if [ -z "$P" ]; then getent group devos-sandbox >/dev/null || groupadd --system devos-sandbox >/dev/null 2>&1 || fail group; fi
-probe="devos-check-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+probe="devos-check-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
+[[ "$probe" =~ ^devos-check-[0-9a-f]{16}$ ]] || fail setup
 d 60 rm -f "$probe" >/dev/null 2>&1 || fail rm-missing
 d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
 # M3.1 decision 2's shared egress bridge is c2-b-ii-a-2's (Codex PR424-r3 split); the interim role image serves no run.
@@ -104,7 +186,9 @@ d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
 # by it and hand the new socket to whoever it names. Codex PR426-r1 (2), "Nothing is acted on until it is proved": the
 # absence of a default ACL must be read, so a host without getfacl is refused (`getfacl-missing`, install the `acl` package).
 acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
-[ -z "$(printf '%s' "$acl" | tr -d '[:space:]')" ] || fail run-default-acl
+# Pre-review of the #442 replacement (low 4): the whitespace is stripped in the shell itself, so no killed child can make
+# a default ACL read as empty.
+[ -z "${acl//[[:space:]]/}" ] || fail run-default-acl
 
 # Decision A: the launcher's build, under this run's own tag, extracted.
 d 1800 build -q -f "$REPO/packages/sandbox/sandboxd.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t "devos-sandboxd-build:$BUILD" "$REPO" >/dev/null 2>&1 || fail build-launcher
@@ -133,28 +217,31 @@ d 1800 build -q -f "$REPO/scripts/server/sandboxd/role.Dockerfile" --build-arg "
 # or one that is not `sha256:` and 64 hex digits is `no-local-digest`.
 digest() {
   local out line pick="" n=0
-  out="$(d 60 image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$1:$BUILD" 2>/dev/null)" || fail no-local-digest
+  out="$(d 60 image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$1:$BUILD" 2>/dev/null)" || return 1
   while IFS= read -r line; do
     case "$line" in "$1"@*) n=$((n + 1)); pick="$line" ;; esac
   done <<<"$out"
-  [ "$n" = 1 ] && [[ "$pick" == "$1@sha256:"* ]] && [[ "${pick#"$1@sha256:"}" =~ ^[0-9a-f]{64}$ ]] || fail no-local-digest
+  [ "$n" = 1 ] && [[ "$pick" == "$1@sha256:"* ]] && [[ "${pick#"$1@sha256:"}" =~ ^[0-9a-f]{64}$ ]] || return 1
   printf '%s' "$pick"
 }
-AGENT="$(digest ghcr.io/devos/sandbox-agent)"
-EGRESS="$(digest ghcr.io/devos/sandbox-egress)"
+# Pre-review of the #442 replacement (medium 1): `digest` and `config` run in a command substitution, whose subshell
+# has the default action for a signal; they only return a status, and the installer itself prints the fixed line, so a
+# signal that reaches only the subshell is still one fixed line and exit 1, never a `set -e` exit.
+AGENT="$(digest ghcr.io/devos/sandbox-agent)" || fail no-local-digest
+EGRESS="$(digest ghcr.io/devos/sandbox-egress)" || fail no-local-digest
 # Pre-review 1 (high): each pinned image's own config is checked with the launcher's `checkImageConfig` (the rule every run's
 # preflight applies), so an image every run would refuse is never installed. The config is read by its digest name and
 # never printed.
-config() { d 60 image inspect --format '{{json .Config}}' "$1" 2>/dev/null || fail image-config; }
-AGENT_CFG="$(config "$AGENT")"
-EGRESS_CFG="$(config "$EGRESS")"
+config() { d 60 image inspect --format '{{json .Config}}' "$1" 2>/dev/null; }
+AGENT_CFG="$(config "$AGENT")" || fail image-config
+EGRESS_CFG="$(config "$EGRESS")" || fail image-config
 AGENT_CFG="$AGENT_CFG" EGRESS_CFG="$EGRESS_CFG" timeout --kill-after=10 30 "$STAGE/node" --input-type=module -e '
     const { checkImageConfig } = await import(process.argv[1]);
     checkImageConfig(process.env.AGENT_CFG, "sandbox");
     checkImageConfig(process.env.EGRESS_CFG, "proxy");
   ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail image-config
 
-# The catalogue, checked by the package it will be read by and written to staging (c2-b-ii-a-1b-i-t installs it).
+# The catalogue, checked by the package it will be read by and written to staging (c2-b-ii-a-1b-i-w installs it).
 AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.json" OUT="$STAGE/catalogue.json" \
   timeout --kill-after=10 30 "$STAGE/node" --input-type=module -e '
     import { readFileSync, writeFileSync } from "node:fs";
@@ -173,7 +260,14 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 # `cleanup` (and the EXIT trap tries again, best effort). The EXIT trap then has nothing left.
 d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || fail cleanup
 BUILD=""
-rm -rf "$STAGE" 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
+# Same design note (Codex PR442-r3): the last removal, like the EXIT trap's, runs with INT, TERM and HUP ignored (and so
+# ignored in `rm` too), so no signal can leave half a build directory; from here the run only reports and exits 0.
+trap '' INT TERM HUP
+{ rm -rf "$STAGE"; } 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
 STAGE=""
-printf '%s\n' "sandboxd-install-staged agent=${AGENT#*@} egress=${EGRESS#*@}" 2>/dev/null || true
+# Codex PR444-r1: nothing that can block runs with the signals ignored while the install lock is held. The lock is released
+# first (the run's work is done), and the success line is written by a time-limited external `printf` (as 1b-i-t had it,
+# PR432-r2 (2)), so a full stdout pipe whose reader never reads cannot hold the run or the lock.
+exec 9>&- || true
+{ timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-staged agent=${AGENT#*@} egress=${EGRESS#*@}"; } 2>/dev/null || true
 exit 0

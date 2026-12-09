@@ -68,3 +68,25 @@ test("c2-b-ii-a-1 (Codex PR424-r3 (3)): the unit's one-instance lock is in root'
   assert.ok(!exec[0].includes("/run/"));
   assert.ok(!live.some((l) => l.includes("/run/lock")));
 });
+
+// AT16v (c2-b-ii-a-1b-i-v, design note "A start is proved to run the files it installs, and boot runs only the last proved
+// build", M3.1 after PR434-r3): the unit runs the build `current` links to, and carries no installer condition.
+const CURRENT = "/root/.devos/sandbox/current";
+test("AT16v: the launcher runs from the `current` build link, through the one-instance lock, and from nowhere else", () => {
+  const exec = service.filter((l) => l.startsWith("ExecStart="));
+  assert.deepEqual(exec, [`ExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock ${CURRENT}/node ${CURRENT}/app/dist/sandboxd-main.js`]);
+  // No command of the unit names an install file outside `current` (the old flat layout, or a build directory by name).
+  for (const l of live.filter((x) => /^Exec/.test(x))) {
+    assert.ok(!/\/root\/\.devos\/sandbox\/(node|app|catalogue\.json|builds)\b/.test(l), l);
+  }
+});
+
+test("AT16v: the unit adds no node option or environment of its own (hostPaths resolves the real path itself, PR437-r1)", () => {
+  // A manager-wide NODE_OPTIONS is answered by hostPaths' own realpath (sandbox-host.test.mjs); the unit itself sets none.
+  assert.ok(!live.some((l) => /preserve-symlinks/.test(l)));
+  assert.ok(!live.some((l) => /^(Environment|EnvironmentFile|PassEnvironment|ImportCredential)=/.test(l)));
+});
+
+test("AT16v: the unit carries no installer condition or assertion (an operator's own drop-ins are never reset by the installer)", () => {
+  assert.deepEqual(live.filter((l) => /^(Condition|Assert)/.test(l)), []);
+});

@@ -6,7 +6,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { realpathSync, mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, readlinkSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -15,6 +15,10 @@ const SCRIPT = path.join(REPO, "scripts/server/install-sandboxd.sh");
 const PKG = path.join(REPO, "packages/sandbox");
 const AGENT = "ghcr.io/devos/sandbox-agent@sha256:" + "a".repeat(64);
 const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
+const REAL_MKDIR = spawnSync("sh", ["-c", "command -v mkdir"], { encoding: "utf8" }).stdout.trim();
+const REAL_RM = spawnSync("sh", ["-c", "command -v rm"], { encoding: "utf8" }).stdout.trim();
+const REAL_REALPATH = spawnSync("sh", ["-c", "command -v realpath"], { encoding: "utf8" }).stdout.trim();
+const REAL_DIRNAME = spawnSync("sh", ["-c", "command -v dirname"], { encoding: "utf8" }).stdout.trim();
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
 const SPAWN_LIMIT_MS = 45_000;
 
@@ -25,7 +29,9 @@ after(() => {
 });
 /** A fake docker: every call is logged; `FAIL` names a subcommand that exits 1, `FAIL_BUILD` a Dockerfile whose build fails, `FAIL_NET` fails `network …`, `BAD_CONFIG` an image whose config every run refuses, `DIGESTS` the RepoDigests answer. */
 function setup(env = {}, pre = () => {}) {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "devos-install-"));
+  // Design note "One boundary for signals, one rule for paths" (b): the installer requires its install root's real path to
+  // be the literal one, so the prefix itself is a real path (a linked temporary directory would fail every run).
+  const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-install-")));
   made.push(dir);
   const bin = path.join(dir, "bin");
   mkdirSync(bin);
@@ -36,6 +42,9 @@ echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG others=$(e
 [ "$1" = "$FAIL" ] && exit 1
 # FAIL_RMI: \`rmi\` fails (a daemon outage at cleanup, Codex PR431-r1 (1)).
 [ "$1" = rmi ] && [ -n "$FAIL_RMI" ] && exit 1
+# KILL_SUBSHELL (pre-review of the #442 replacement, medium 1): SIGTERM only to the command-substitution subshell that runs
+# \`digest\` (\`digest\`) or \`config\` (\`config\`): the parent of this call's \`timeout\`, never the installer itself.
+if [ "$1" = image ] && [ -n "$KILL_SUBSHELL" ]; then case "$KILL_SUBSHELL:$4" in "digest:{{range"*|"config:{{json"*) kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1 ;; esac; fi
 # KILL_AT_BUILD: SIGTERM to the installer during the first build, a call made under \`d … >/dev/null 2>&1\`.
 if [ "$1" = build ] && [ -n "$KILL_AT_BUILD" ]; then kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1; fi
 if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) exit 1 ;; esac; fi
@@ -87,15 +96,48 @@ exit 0
   writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\nprintf '%s' "$ACL_OUT"\n`);
   // A fake systemctl that only logs: the staging half never calls it (every case checks the log has none).
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\nexit 1\n`);
-  for (const f of ["docker", "getfacl", "systemctl"]) chmodSync(path.join(bin, f), 0o755);
+  // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
+  // (3): the window before STAGE names it). Every other call is the real mkdir.
+  writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\n# MKDIR_KILLED (Codex PR442-r2): the build directory's mkdir is killed after it made the directory (exit 143, no signal to the installer; MKDIR_KILLED=group: the installer gets SIGTERM too, as from a process-group signal).\ncase "$*" in *"/builds/i-"*) [ -n "$MKDIR_KILLED" ] && case "$*" in *docker-config*) ;; *) [ "$MKDIR_KILLED" = group ] && kill -TERM "$PPID"; [ "$MKDIR_KILLED" = signal ] && kill -TERM $$; exit 143 ;; esac ;; esac\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\n# SWAP_AT=root-nl (Codex PR440-r3): the same swap, to a target whose name ends in a newline.\ncase "$SWAP_AT:$*" in "root-nl:-p "*/root/.devos/sandbox) mv "$R" "$R\n" && ln -s "$R\n" "$R" ;; esac\nexit 0\n`);
+  // A realpath that, with SWAP_AT=after-root-check, swaps a link in for the install root right after answering the root check
+  // (Codex PR440-r2: the window before the builds mkdir). Every call is the real realpath.
+  writeFileSync(path.join(bin, "realpath"), `#!/bin/sh\nR="${dir}/root/root/.devos/sandbox"\n# SWAP_AT=builds-nl (Codex PR440-r3): just before the builds real-path check (after its link checks), builds is moved to a\n# name ending in a newline and a link to it put in its place.\ncase "$SWAP_AT:$*" in "builds-nl:-e $R/builds") mv "$R/builds" "$R/builds\n" && ln -s "$R/builds\n" "$R/builds" ;; esac\n${REAL_REALPATH} "$@"; rc=$?\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "after-root-check:-e $R") mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\nexit $rc\n`);
+  // A dirname that, with KILL_AT_DIRNAME, sends SIGTERM to the installer while it resolves its repository path (its first
+  // step, inside a command substitution; Codex PR442-r1): the installer is the
+  // topmost of the unbroken chain of processes running this script directly above it.
+  writeFileSync(path.join(bin, "dirname"), `#!/bin/sh
+if [ -n "$KILL_AT_DIRNAME" ]; then
+  p=$PPID; top=""
+  while [ "$p" -gt 1 ]; do
+    case "$(tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in "bash ${SCRIPT}"*) top=$p ;; *) break ;; esac
+    p=$(cut -d' ' -f4 /proc/$p/stat)
+  done
+  [ -n "$top" ] && kill -TERM "$top"
+fi
+exec ${REAL_DIRNAME} "$@"
+`);
+  // KILL_AT_RM (Codex PR442-r3): every `rm` of a build directory first sends SIGTERM to the installer and to itself (a
+  // process-group signal reaching the removal too), then runs the real rm. An `rm` the installer runs with the signal
+  // ignored survives it; one run with the signal at its default dies before removing anything.
+  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
+  for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname", "rm"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
-  const r = spawnSync("bash", [SCRIPT], {
+  // STDOUT=full (Codex PR444-r1): stdout is a pipe whose reader stays open but never reads, filled before the installer runs.
+  const { STDOUT, ...rest } = env;
+  // STDOUT=full-stderr: the same for stderr (and so for fd 8, which the installer duplicates from it).
+  const wrap =
+    STDOUT === "full"
+      ? 'exec 1> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero 2>/dev/null & sleep 1; exec bash "$0"'
+      : STDOUT === "full-stderr"
+        ? 'exec 2> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero >&2 2>/dev/null & sleep 1; exec bash "$0"'
+        : null;
+  const r = spawnSync("bash", wrap ? ["-c", wrap, SCRIPT] : [SCRIPT], {
     encoding: "utf8",
     timeout: SPAWN_LIMIT_MS,
     killSignal: "SIGKILL",
-    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl"), ...env },
+    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl"), ...rest },
   });
   if (r.error) throw new Error(`installer run did not finish within ${SPAWN_LIMIT_MS} ms (${r.error.code ?? r.error.message}): ${JSON.stringify(env)}`);
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
@@ -107,10 +149,12 @@ exit 0
 function readdir(dir) {
   return existsSync(dir) ? spawnSync("ls", ["-A", dir], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean) : [];
 }
-/** Nothing outside the install's own lock and (empty) root was made under the prefix: no unit, no socket directory. */
+/** Nothing outside the install's own lock and root was made under the prefix: no unit, no socket directory, no `current`
+ * link, and no build directory left (c2-b-ii-a-1b-i-v: at most the empty `builds` directory). */
 function nothingInstalled(s, label) {
   assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
-  assert.deepEqual(readdir(s.root), [], label);
+  assert.ok(["", "builds"].includes(readdir(s.root).join(",")), `${label}: ${readdir(s.root)}`);
+  assert.deepEqual(readdir(path.join(s.root, "builds")), [], label);
   assert.ok(!existsSync(path.join(s.prefix, "etc")), label);
   assert.deepEqual(readdir(path.join(s.prefix, "run")), [], label);
 }
@@ -220,7 +264,7 @@ test("c2-b-ii-a (Codex PR424-r1 (3)): every Docker call names the launcher's dae
   const { r, envs } = setup({ DOCKER_HOST: "tcp://remote.example:2375", DOCKER_CONTEXT: "remote" });
   assert.equal(r.status, 0, r.stderr);
   assert.ok(envs.length > 5);
-  for (const e of envs) assert.match(e, /^host=unix:\/\/\/var\/run\/docker\.sock context= config=\/.*\/root\/\.devos\/sandbox\/\.stage-[^/]+\/docker-config others=$/);
+  for (const e of envs) assert.match(e, /^host=unix:\/\/\/var\/run\/docker\.sock context= config=\/.*\/root\/\.devos\/sandbox\/builds\/i-[0-9]{14}-[0-9a-f]{8}\/docker-config others=$/);
 });
 
 test("c2-b-ii-a (pre-review 1, medium): a /run with a default ACL is refused before anything is built", { timeout: 60_000 }, () => {
@@ -293,7 +337,8 @@ test("c2-b-ii-a-1b-i-s (pre-review 3, medium): a staging run never moves the nam
     assert.equal(readFileSync(path.join(s.root, "node"), "utf8"), "old-node", label);
     assert.equal(readFileSync(path.join(s.root, "catalogue.json"), "utf8"), "old-catalogue", label);
     assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8"), `${OLD}\n`, label);
-    assert.deepEqual(readdir(s.root), ["app", "catalogue.json", "installed-build", "node"], label);
+    assert.deepEqual(readdir(s.root), ["app", "builds", "catalogue.json", "installed-build", "node"], label);
+    assert.deepEqual(readdir(path.join(s.root, "builds")), [], label);
     assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
   }
 });
@@ -354,4 +399,321 @@ test("c2-b-ii-a-1b-i-s (Codex PR431-r1 (1)): success is reported only after this
   const ok = setup();
   assert.equal(ok.r.status, 0, ok.r.stderr);
   assert.equal(ok.calls.filter((c) => c.startsWith("docker rmi")).length, 1);
+});
+
+// AT16v (c2-b-ii-a-1b-i-v, design note "A start is proved to run the files it installs, and boot runs only the last proved
+// build", M3.1 after PR434-r3): each install stages into its own build directory, never over a live one.
+test("AT16v: a run stages into its own build directory, named by its own build id, and leaves no build and no `current` link", { timeout: 60_000 }, () => {
+  const s = setup();
+  assert.equal(s.r.status, 0, s.r.stderr);
+  const tag = /:(i-[0-9]{14}-[0-9a-f]{8}) /.exec(s.calls.find((c) => c.includes("role.Dockerfile")))[1];
+  const dirs = new Set(s.envs.map((e) => /\/root\/\.devos\/sandbox\/builds\/(i-[0-9]{14}-[0-9a-f]{8})\/docker-config /.exec(e)?.[1]));
+  assert.deepEqual([...dirs], [tag]);
+  // The copy went into that directory (the fake `docker cp` writes where it is told).
+  assert.ok(s.calls.some((c) => c.endsWith(`/root/.devos/sandbox/builds/${tag}/node`) && c.startsWith("docker cp ")));
+  assert.ok(s.calls.some((c) => c.endsWith(`/root/.devos/sandbox/builds/${tag}/app`) && c.startsWith("docker cp ")));
+  assert.ok(!existsSync(path.join(s.root, "current")));
+  nothingInstalled(s, "good");
+});
+
+test("AT16v: a `builds` that is a link or not a directory is refused before anything is built, and nothing is written through it", { timeout: 120_000 }, () => {
+  for (const kind of ["link", "file", "dangling"]) {
+    let elsewhere = "";
+    const s = setup({}, (prefix) => {
+      const root = path.join(prefix, "root/.devos/sandbox");
+      mkdirSync(root, { recursive: true });
+      elsewhere = path.join(prefix, "elsewhere");
+      if (kind === "link") { mkdirSync(elsewhere); symlinkSync(elsewhere, path.join(root, "builds")); }
+      if (kind === "dangling") symlinkSync(elsewhere, path.join(root, "builds"));
+      if (kind === "file") writeFileSync(path.join(root, "builds"), "x");
+    });
+    assert.equal(s.r.status, 1, kind);
+    assert.equal(s.r.stderr, "sandboxd-install-failed setup\n", kind);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker ")), kind);
+    if (kind === "link") assert.deepEqual(readdir(elsewhere), [], kind);
+    if (kind === "dangling") assert.ok(!existsSync(elsewhere), kind);
+  }
+  // An existing `builds` with a wider mode is narrowed to 0700 before anything is staged in it.
+  const wide = setup({}, (prefix) => mkdirSync(path.join(prefix, "root/.devos/sandbox/builds"), { recursive: true, mode: 0o777 }));
+  assert.equal(wide.r.status, 0, wide.r.stderr);
+  assert.equal(statSync(path.join(wide.root, "builds")).mode & 0o777, 0o700);
+});
+
+test("AT16v: another build directory and the `current` link are never touched, by a good run or a failed one", { timeout: 120_000 }, () => {
+  const OLD = "i-20261201000000-00000000";
+  const seed = (prefix) => {
+    const old = path.join(prefix, "root/.devos/sandbox/builds", OLD);
+    mkdirSync(path.join(old, "app"), { recursive: true });
+    writeFileSync(path.join(old, "node"), "old-node");
+    writeFileSync(path.join(old, "catalogue.json"), "old-catalogue");
+    symlinkSync(old, path.join(prefix, "root/.devos/sandbox/current"));
+  };
+  for (const env of [{}, { FAIL: "cp" }, { BAD_CONFIG: "agent" }, { KILL_AT_BUILD: "1" }]) {
+    const s = setup(env, seed);
+    const label = JSON.stringify(env);
+    assert.equal(s.r.status, Object.keys(env).length ? 1 : 0, `${label}: ${s.r.stderr}`);
+    assert.deepEqual(readdir(path.join(s.root, "builds")), [OLD], label);
+    assert.deepEqual(readdir(path.join(s.root, "builds", OLD)), ["app", "catalogue.json", "node"], label);
+    assert.equal(readFileSync(path.join(s.root, "builds", OLD, "node"), "utf8"), "old-node", label);
+    assert.equal(readlinkSync(path.join(s.root, "current")), path.join(s.root, "builds", OLD), label);
+    assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
+  }
+});
+
+test("AT16v (Codex PR437-r1 (3)): a signal right after the build directory is made fails `interrupted` and leaves no build directory", { timeout: 60_000 }, () => {
+  const s = setup({ KILL_AT_MKDIR: "1" });
+  assert.equal(s.r.status, 1, s.r.stderr);
+  assert.equal(s.r.stderr, "sandboxd-install-failed interrupted\n");
+  // Codex PR437-r2 (1): no Docker call at all (the EXIT trap's `rmi` is armed only once DOCKER_CONFIG is set).
+  assert.deepEqual(s.calls.filter((c) => c.startsWith("docker ")), []);
+  nothingInstalled(s, "mkdir-window");
+  // A failed client configuration (the fake mkdir fails its docker-config call) makes no Docker call either.
+  const cfg = setup({ FAIL_MKDIR_CONFIG: "1" });
+  assert.equal(cfg.r.stderr, "sandboxd-install-failed setup\n");
+  assert.deepEqual(cfg.calls.filter((c) => c.startsWith("docker ")), []);
+  nothingInstalled(cfg, "docker-config");
+});
+
+test("AT16v (Codex PR442-r2): a build directory `mkdir` killed after making the directory fails `setup` and leaves no build directory", { timeout: 60_000 }, () => {
+  const s = setup({ MKDIR_KILLED: "1" });
+  assert.equal(s.r.status, 1, s.r.stderr);
+  assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+  assert.deepEqual(s.calls.filter((c) => c.startsWith("docker ")), []);
+  nothingInstalled(s, "mkdir-killed");
+  // The same failure with the installer signalled too (a signal to the whole process group): `interrupted`, and still no
+  // build directory.
+  const g = setup({ MKDIR_KILLED: "group" });
+  assert.equal(g.r.status, 1, g.r.stderr);
+  assert.equal(g.r.stderr, "sandboxd-install-failed interrupted\n");
+  assert.deepEqual(g.calls.filter((c) => c.startsWith("docker ")), []);
+  nothingInstalled(g, "mkdir-killed-group");
+});
+
+// Design note "Cleanup is named before the step that makes it, and runs where no signal can stop it" (M3.1, after the
+// review-round limit on #442).
+test("AT16v (Codex PR442-r3): a second signal that reaches the removal of the build directory never leaves it", { timeout: 120_000 }, () => {
+  // The killed `mkdir` with a process-group signal, then the same signal again at the EXIT trap's removal.
+  const g = setup({ MKDIR_KILLED: "group", KILL_AT_RM: "1" });
+  assert.equal(g.r.status, 1, g.r.stderr);
+  assert.equal(g.r.stderr, "sandboxd-install-failed interrupted\n");
+  assert.deepEqual(g.calls.filter((c) => c.startsWith("docker ")), []);
+  nothingInstalled(g, "mkdir-killed-group-rm");
+  // A good run whose own final removal is signalled: that removal runs with the signal ignored too, so it survives it,
+  // and the run, whose work is done, reports success with nothing left.
+  const ok = setup({ KILL_AT_RM: "1" });
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+  assert.equal(ok.r.stderr, "");
+  assert.match(ok.r.stdout, /^sandboxd-install-staged agent=sha256:a{64} egress=sha256:b{64}\n$/);
+  nothingInstalled(ok, "final-rm");
+  // A failure that ends through `fail` from a check (no local digest) while the same signal reaches the EXIT trap's
+  // removal: one fixed line, exit 1, nothing left (a `fail` exit whose removal is signalled; pre-review of the #442
+  // replacement, low 3).
+  const nd = setup({ DIGESTS: "none", KILL_AT_RM: "1" });
+  assert.equal(nd.r.status, 1, nd.r.stderr);
+  assert.equal(nd.r.stderr, "sandboxd-install-failed no-local-digest\n");
+  nothingInstalled(nd, "no-digest-rm");
+  // By source: STAGE names the build directory before its `mkdir`, and no signal is ever held.
+  const src = readFileSync(SCRIPT, "utf8");
+  assert.ok(src.indexOf('STAGE="$ROOT/builds/$B"') < src.indexOf('mkdir -m 0700 "$STAGE"'));
+  assert.ok(!/trap '[A-Z]+=1' INT TERM HUP/.test(src));
+});
+
+test("AT16s (pre-review of the #442 replacement, medium 1): a signal that reaches only a command substitution's subshell is one fixed line and exit 1", { timeout: 60_000 }, () => {
+  for (const [kill, reason] of [["digest", "no-local-digest"], ["config", "image-config"]]) {
+    const s = setup({ KILL_SUBSHELL: kill });
+    assert.equal(s.r.status, 1, `${kill}: ${s.r.stderr}`);
+    assert.equal(s.r.stderr, `sandboxd-install-failed ${reason}\n`, kill);
+    nothingInstalled(s, kill);
+  }
+  // By source: no command substitution assigns a value without its own fixed failure.
+  const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  const assigns = src.filter((l) => /(^|[\s;])[A-Za-z_]+="[^"]*\$\(/.test(l));
+  assert.ok(assigns.length >= 8, `${assigns.length}`);
+  for (const l of assigns) assert.match(l, /\|\| (fail [a-z-]+|return 1)/, l);
+});
+
+test("AT16v (Codex PR444-r1): a full stdout pipe whose reader stays open never holds a good run or its install lock", { timeout: 60_000 }, () => {
+  const t0 = Date.now();
+  const s = setup({ STDOUT: "full" });
+  assert.equal(s.r.status, 0, s.r.stderr);
+  assert.equal(s.r.stderr, "");
+  // The reader holds the pipe for 30 s; a blocked write would last that long.
+  assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
+  nothingInstalled(s, "stdout-full");
+  // By source: the lock is released before the success line, which a time-limited external printf writes.
+  const src = readFileSync(SCRIPT, "utf8");
+  assert.ok(src.indexOf("exec 9>&-") > -1 && src.indexOf("exec 9>&-") < src.indexOf("{ timeout --kill-after=1 5 printf '%s\\n' \"sandboxd-install-staged"));
+});
+
+test("AT16v (Codex PR444-r1, same class in `fail`): a full stderr pipe whose reader stays open never holds a failing run or its install lock", { timeout: 60_000 }, () => {
+  const t0 = Date.now();
+  const s = setup({ STDOUT: "full-stderr", FAIL_BUILD: "proxy.Dockerfile" });
+  assert.equal(s.r.status, 1);
+  // The reader holds the pipe for 30 s; a blocked fixed line would last that long (5 s limit, 1 s kill-after).
+  assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
+  nothingInstalled(s, "stderr-full");
+  // By source: `say` writes through a time-limited external printf.
+  assert.match(readFileSync(SCRIPT, "utf8"), /^say\(\) \{ \{ timeout --kill-after=1 5 printf '%s\\n' "\$1" >&8; \} 2>\/dev\/null \|\| true; \}$/m);
+});
+
+test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a signal with a full stderr still exits 1 quickly", { timeout: 60_000 }, () => {
+  const src = readFileSync(SCRIPT, "utf8");
+  const first = src.split("\n").find((l) => l.startsWith("trap "));
+  // The startup trap, run exactly as the script has it, then signalled: plain, full and closed stderr.
+  // Its only window in the script is after `set -euo pipefail` and `trap '' PIPE`, so the body has both (pre-review nit).
+  const body = `${first}\nset -euo pipefail\ntrap '' PIPE\nkill -TERM $$\nsleep 30\nexit 0\n`;
+  const run = (pre) => {
+    const t0 = Date.now();
+    const r = spawnSync("bash", ["-c", `${pre}exec bash -c "$0"`, body], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+    if (r.error) throw new Error(`startup-trap run did not finish: ${r.error.code ?? r.error.message}`);
+    return { r, ms: Date.now() - t0 };
+  };
+  const plain = run("");
+  assert.equal(plain.r.status, 1);
+  assert.equal(plain.r.stderr, "sandboxd-install-failed interrupted\n");
+  const full = run("exec 2> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero >&2 2>/dev/null & sleep 1; ");
+  assert.equal(full.r.status, 1);
+  // The reader holds the pipe for 30 s; a blocked builtin write would last that long (5 s limit, 1 s kill-after).
+  assert.ok(full.ms < 20_000, `took ${full.ms} ms`);
+  const closed = run("exec 2>&-; ");
+  assert.equal(closed.r.status, 1);
+  // By source, the whole class: every `printf` outside a command substitution the installer reads itself is a
+  // time-limited external one (the two exceptions write only into `$(…)`: `real_is`'s sentinel and `pick`'s answer).
+  const lines = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\bprintf\b/.test(l));
+  for (const l of lines) {
+    const bare = l.replace(/timeout --kill-after=1 5 printf/g, "");
+    if (!/\bprintf\b/.test(bare)) continue;
+    assert.ok(/\$\(realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"`, l);
+  }
+  // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
+  const calls = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\bdigest ghcr/.test(l));
+  assert.equal(calls.length, 2);
+  // Every removal of the build directory runs in a group whose fd 2 is /dev/null (the shell's job-status line included).
+  const rms = src.split("\n").filter((l) => !/^\s*#/.test(l) && /rm -rf "\$STAGE"/.test(l));
+  assert.equal(rms.length, 2);
+  for (const l of rms) assert.match(l, /\{ rm -rf "\$STAGE"; \} 2>\/dev\/null/, l);
+  for (const l of calls) assert.match(l, /^[A-Z]+="\$\(digest ghcr\.io\/devos\/sandbox-(agent|egress)\)" \|\| fail no-local-digest$/);
+});
+
+test("AT16v (Codex PR444-r3, design note \"The shell never writes to stderr\"): a child killed by a real signal, with a full stderr, never holds the run", { timeout: 60_000 }, () => {
+  // MKDIR_KILLED=signal: the build directory's mkdir makes the directory, then dies of SIGTERM, so bash has a job-status line.
+  const plain = setup({ MKDIR_KILLED: "signal" });
+  assert.equal(plain.r.status, 1);
+  assert.equal(plain.r.stderr, "sandboxd-install-failed setup\n");
+  nothingInstalled(plain, "mkdir-signal");
+  const t0 = Date.now();
+  const full = setup({ MKDIR_KILLED: "signal", STDOUT: "full-stderr" });
+  assert.equal(full.r.status, 1);
+  // The reader holds the pipe for 30 s; a blocked job-status line would last that long.
+  assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
+  nothingInstalled(full, "mkdir-signal-full");
+  // By source: fd 2 goes to /dev/null right after fd 8, `say`, `fail` and the failing trap, and before any other step.
+  const src = readFileSync(SCRIPT, "utf8");
+  const at = (x) => src.indexOf(x);
+  assert.ok(at("exec 8>&2 || true") < at("say() {") && at("say() {") < at("fail() {") && at("fail() {") < at("trap 'fail interrupted' INT TERM HUP") && at("trap 'fail interrupted' INT TERM HUP") < at("exec 2>/dev/null || true") && at("exec 2>/dev/null || true") < at("P=\"${SANDBOXD_PREFIX"));
+});
+
+// Design note "One boundary for signals, one rule for paths" (M3.1, after Codex PR437-r3).
+test("AT16v (Codex PR437-r3 (1)): a signal before the lock or during the `builds` checks fails `interrupted` with nothing left", { timeout: 60_000 }, () => {
+  for (const env of [{ KILL_AT_ROOT: "1" }, { KILL_AT_BUILDS: "1" }]) {
+    const label = JSON.stringify(env);
+    const s = setup(env);
+    assert.equal(s.r.signal, null, label);
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stdout, "", label);
+    assert.equal(s.r.stderr, "sandboxd-install-failed interrupted\n", label);
+    assert.deepEqual(s.calls.filter((c) => c.startsWith("docker ")), [], label);
+    nothingInstalled(s, label);
+  }
+});
+
+test("AT16v (Codex PR437-r3 (2)): a linked install root, `/root/.devos` or `/root` is refused before anything is built or written through it", { timeout: 120_000 }, () => {
+  for (const level of ["root/.devos/sandbox", "root/.devos", "root"]) {
+    let elsewhere = "";
+    const s = setup({}, (prefix) => {
+      elsewhere = path.join(prefix, "elsewhere");
+      mkdirSync(elsewhere);
+      const at = path.join(prefix, level);
+      mkdirSync(path.dirname(at), { recursive: true });
+      rmSync(at, { recursive: true, force: true });
+      symlinkSync(elsewhere, at);
+    });
+    assert.equal(s.r.status, 1, level);
+    assert.equal(s.r.stderr, "sandboxd-install-failed setup\n", level);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker ")), level);
+    // Nothing at all was made through the link (pre-review low 1): no directory, no lock, no `builds`.
+    assert.deepEqual(readdir(elsewhere), [], level);
+  }
+});
+
+test("AT16v (pre-review 2, low): a link swapped in above `builds` after the component checks is refused by the real-path rule", { timeout: 60_000 }, () => {
+  // Codex PR440-r2: a swap right after the root real-path check, with no builds in the target (the run's own mkdir -p
+  // makes it there): the run is refused before anything is staged or sent to Docker, and at most an empty builds is left.
+  {
+    const s = setup({ SWAP_AT: "after-root-check" });
+    assert.ok(existsSync(s.root + ".moved"), "the swap happened after the root check passed");
+    assert.equal(s.r.status, 1);
+    assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+    assert.ok(!s.calls.some((c) => c.startsWith("docker ")));
+    assert.ok(["", "builds"].includes(readdir(s.root + ".moved").join(",")));
+    assert.deepEqual(readdir(path.join(s.root + ".moved", "builds")), []);
+  }
+  for (const at of ["root", "builds"]) {
+    // Codex PR440-r1 (medium): for the swap at the builds mkdir, builds already exists with a wider mode, so a chmod
+    // through the link would show.
+    const s = setup({ SWAP_AT: at }, (prefix) => { if (at === "builds") mkdirSync(path.join(prefix, "root/.devos/sandbox/builds"), { recursive: true, mode: 0o755 }); });
+    assert.equal(s.r.status, 1, at);
+    assert.equal(s.r.stderr, "sandboxd-install-failed setup\n", at);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker ")), at);
+    // A swap at the first mkdir is refused before the lock: nothing at all is made through the link.
+    if (at === "root") assert.deepEqual(readdir(s.root + ".moved"), [], at);
+    else {
+      assert.deepEqual(readdir(path.join(s.root + ".moved", "builds")), [], at);
+      assert.equal(statSync(path.join(s.root + ".moved", "builds")).mode & 0o777, 0o755, "a rejected path is never modified");
+    }
+  }
+});
+
+test("AT16v (Codex PR440-r3): a link to a target whose name ends in a newline is refused by the real-path rule", { timeout: 60_000 }, () => {
+  // A command substitution strips trailing newlines; the real path is read with a sentinel, so `sandbox\n` or `builds\n`
+  // never passes for the literal path.
+  for (const at of ["root-nl", "builds-nl"]) {
+    const s = setup({ SWAP_AT: at }, (prefix) => { if (at === "builds-nl") mkdirSync(path.join(prefix, "root/.devos/sandbox/builds"), { recursive: true, mode: 0o755 }); });
+    const target = at === "root-nl" ? s.root + "\n" : path.join(s.root, "builds\n");
+    assert.ok(existsSync(target), `${at}: the swap happened`);
+    assert.equal(s.r.status, 1, at);
+    assert.equal(s.r.stderr, "sandboxd-install-failed setup\n", at);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker ")), at);
+    if (at === "root-nl") assert.deepEqual(readdir(target), [], at);
+    else {
+      assert.deepEqual(readdir(target), [], at);
+      assert.equal(statSync(target).mode & 0o777, 0o755, "a rejected path is never modified");
+    }
+  }
+});
+
+test("AT16v (Codex PR442-r1): a signal during the first steps (the repository path) fails `interrupted` with nothing made", { timeout: 60_000 }, () => {
+  const s = setup({ KILL_AT_DIRNAME: "1" });
+  assert.equal(s.r.signal, null);
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed interrupted\n");
+  assert.deepEqual(s.calls, []);
+  assert.ok(!existsSync(s.root));
+  // The first command of the script is the trap that needs no function (a signal before `fail` exists).
+  const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
+  assert.match(code[0], /^trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP$/);
+});
+
+test("AT16v (pre-review of the PR440-r1 fix, low): a linked install lock is refused and its target is left as it was", { timeout: 60_000 }, () => {
+  let target = "";
+  const s = setup({}, (prefix) => {
+    target = path.join(prefix, "lock-target");
+    writeFileSync(target, "keep");
+    mkdirSync(path.join(prefix, "root/.devos"), { recursive: true });
+    symlinkSync(target, path.join(prefix, "root/.devos/sandboxd-install.lock"));
+  });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+  assert.ok(!s.calls.some((c) => c.startsWith("docker ")));
+  assert.equal(readFileSync(target, "utf8"), "keep");
 });
