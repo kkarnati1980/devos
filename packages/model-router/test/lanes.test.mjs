@@ -1,4 +1,4 @@
-// M3.6-b1-ii acceptance tests (docs/modules/M3.6.md rules 11–17c): AT11–AT13, ADR-0012 AT12 (CR-c) offline.
+// M3.6-b1-ii acceptance tests (docs/modules/M3.6.md rules 11–17c): AT11, AT12, AT14, ADR-0012 AT12 (CR-c) offline.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as L from "../dist/lanes.js";
@@ -97,7 +97,7 @@ test("AT12 a budget stop pauses only that project; a KK comment on one contract 
   assert.deepEqual(l.lane.schedule.lanes, q.schedule.lanes, "the lane is kept");
 });
 
-test("AT13 no next-phase task starts while the phase's gate card is pending; preflight gates every start", () => {
+test("AT14 no next-phase task starts while the previous milestone is open; preflight gates every start; caller objects are never read", () => {
   const plan = { modules: [mod("a")] };
   assert.throws(() => openPhase(project("p1", { phase: 4, previousGateOpen: false }), plan), code("gate_pending"));
   const open = openPhase(project("p1", { phase: 4, previousGateOpen: true }), plan);
