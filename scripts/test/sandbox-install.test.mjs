@@ -713,7 +713,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // one-line group only with `set +euxv` (fd 2 and fd 1 on /dev/null, Codex PR456-r1 medium; a new fd of bash's own, the
   // real stderr, for the trap's line, Codex PR456-r1 low 1).
   const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
-  assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
+  assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+euxv \+o posix; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+euxv \+o posix; \} 2>\/dev\/null >\/dev\/null$/);
   // Its line goes only to that fd, and only when the group set it; it never tests or writes fd 8.
   assert.match(code[0], /if \[ -n "\$\{_sbd_err-\}" \]; then .*>&"\$_sbd_err" 8>&- 9>&-/);
   assert.ok(!/\/dev\/fd\/8|>&8/.test(code[0]));
@@ -771,6 +771,14 @@ test("AT16v (Codex PR456-r1, low 2): a readonly BASH_ENV with errexit exported f
   assert.equal(s.r.status, 1);
   assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
   assert.deepEqual(s.calls, []);
+});
+
+test("AT16v (pre-review of the PR456-r1 fix, low): with posix mode exported, a lock that cannot be opened still fails `setup` with its line", { timeout: 60_000 }, () => {
+  // The lock path is a directory, so `exec 9>>"$LOCK"` fails; in posix mode that would end the shell with no line.
+  const s = setup({ SHELLOPTS: "posix" }, (prefix) => mkdirSync(path.join(prefix, "root/.devos/sandboxd-install.lock"), { recursive: true }));
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+  assert.ok(!s.calls.some((c) => c.startsWith("docker ")));
 });
 
 test("AT16v (pre-review of the PR440-r1 fix, low): a linked install lock is refused and its target is left as it was", { timeout: 60_000 }, () => {

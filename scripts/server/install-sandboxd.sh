@@ -34,10 +34,12 @@
 # that stays open after it, the real stderr, so no window (in the group, or before `exec 8>&2`) writes to a caller's fd 8;
 # the trap writes nothing when that dup failed (closed stderr). Codex PR444-r2: the line is written like every other one, by a time-limited external `printf` (the
 # inner group's own fd 2, and so the shell's job-status line, is /dev/null), so a full stderr pipe cannot hold a signalled
-# run either. No line the installer prints is a builtin write. The `fail` trap below replaces it. A closed stderr makes
-# the group's own `8>&2` fail, so the group never runs; the second group then arms the same trap without a line (there is
-# no stderr to write it to): exit 1 holds either way.
-{ trap 'trap "" PIPE; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +euxv; } {_sbd_err}>&2 2>/dev/null >/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +euxv; } 2>/dev/null >/dev/null
+# run either. No line the installer prints is a builtin write. The `fail` trap below replaces it. With a closed stderr
+# bash itself opens the script read-only as fd 2, so the group's dup succeeds and the trap's write simply fails (no line,
+# there is no stderr); if the dup ever fails, the second group arms the same trap without a line: exit 1 holds either
+# way. `+o posix` (pre-review of the PR456-r1 fix, low): an exported posix mode would make a failed `exec` redirection
+# (the lock) end the shell with no fixed line.
+{ trap 'trap "" PIPE; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +euxv +o posix; } {_sbd_err}>&2 2>/dev/null >/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +euxv +o posix; } 2>/dev/null >/dev/null
 # Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
 # has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own stderr is duplicated
 # once, here, as fd 8, and `say` and the first trap write only to it (best effort: a closed stderr leaves no fd 8).
