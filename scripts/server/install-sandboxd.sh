@@ -187,6 +187,11 @@ command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 # Codex PR450-r2: the effective command is read back over D-Bus with busctl (systemd's own tool); a host without it is
 # refused here, before anything is built.
 command -v "$BUSCTL" >/dev/null 2>&1 || fail busctl-missing
+# Pre-review of the PR450-r2 fix (low 1): busctl needs the system bus (systemctl does not), so the bus is proved reachable,
+# and its JSON layout is proved to be the one the read-back expects, here, before anything is built or stopped: systemd's
+# `Version` in short JSON. `DBUS_SYSTEM_BUS_ADDRESS` is dropped (nit 3), so both reads go to the real system bus.
+bv="$(timeout --kill-after=10 30 env -u DBUS_SYSTEM_BUS_ADDRESS "$BUSCTL" --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager Version 2>/dev/null 8>&- 9>&-)" || fail busctl-missing
+[ "${bv:0:20}" = '{"type":"s","data":"' ] || fail busctl-missing
 
 # Staging is this install's own build directory under `$ROOT/builds` (c2-b-ii-a-1b-i-v); made after the lock (a second
 # install never removes the first one's staging).
@@ -464,7 +469,7 @@ sc daemon-reload || fail restart-policy
 # `exec-start`, before the switch, and halts: an unexpected form fails closed.
 WANT_EXEC='{"type":"a(sasasttttuii)","data":[["/usr/bin/flock",["/usr/bin/flock","--nonblock","--no-fork","--conflict-exit-code","75","/root/.devos/sandboxd.lock","/root/.devos/sandbox/current/node","/root/.devos/sandbox/current/app/dist/sandboxd-main.js"],[],'
 EXEC_TAIL_RE='^-?[0-9]{1,20}(,-?[0-9]{1,20}){6}\]\]\}$'
-execs="$(timeout --kill-after=10 30 "$BUSCTL" --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/devos_2dsandboxd_2eservice org.freedesktop.systemd1.Service ExecStartEx 2>/dev/null 8>&- 9>&-)" || fail exec-start
+execs="$(timeout --kill-after=10 30 env -u DBUS_SYSTEM_BUS_ADDRESS "$BUSCTL" --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/devos_2dsandboxd_2eservice org.freedesktop.systemd1.Service ExecStartEx 2>/dev/null 8>&- 9>&-)" || fail exec-start
 [ "${execs:0:${#WANT_EXEC}}" = "$WANT_EXEC" ] && [[ "${execs:${#WANT_EXEC}}" =~ $EXEC_TAIL_RE ]] || fail exec-start
 [ "$(live)" = "$FIRST" ] || fail start-exited
 { sc enable devos-sandboxd && [ -L "$WANTS" ]; } || fail enable

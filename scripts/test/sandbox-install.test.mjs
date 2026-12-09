@@ -128,6 +128,12 @@ net.createServer({ allowHalfOpen: true }, (s) => {
   writeFileSync(path.join(bin, "busctl"), `#!/bin/sh
 ${fdchk}
 echo "busctl $*" >> "${log}"
+# The preflight's bus probe (systemd's Version): BUS_RC fails it, BUS_OUT replaces its answer.
+if [ "$4" = /org/freedesktop/systemd1 ]; then
+  [ -n "$BUS_RC" ] && exit "$BUS_RC"
+  [ -n "\${BUS_OUT+x}" ] && { printf '%s\\n' "$BUS_OUT"; exit 0; }
+  printf '{"type":"s","data":"255.4-1ubuntu8.19"}\\n'; exit 0
+fi
 [ -n "$BUSCTL_RC" ] && exit "$BUSCTL_RC"
 [ -n "\${BUSCTL_OUT+x}" ] && { printf '%s\\n' "$BUSCTL_OUT"; exit 0; }
 f="${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}"
@@ -493,6 +499,15 @@ test("c2-b-ii-a (pre-review 1, medium): a /run with a default ACL is refused bef
   assert.equal(noBus.r.stderr, "sandboxd-install-failed busctl-missing\n");
   assert.ok(!noBus.calls.some((c) => c.startsWith("docker ")));
   nothingInstalled(noBus, "no busctl");
+  // Pre-review of the PR450-r2 fix (low 1): a busctl that cannot reach the system bus, or answers in another layout, is
+  // refused the same way, before anything is built or stopped.
+  for (const env of [{ BUS_RC: "1" }, { BUS_OUT: "" }, { BUS_OUT: 's "255.4-1ubuntu8.19"' }, { BUS_OUT: '{ "type": "s", "data": "255" }' }]) {
+    const t = setup(env);
+    assert.equal(t.r.status, 1, JSON.stringify(env));
+    assert.equal(t.r.stderr, "sandboxd-install-failed busctl-missing\n", JSON.stringify(env));
+    assert.ok(!t.calls.some((c) => c.startsWith("docker ") || c.startsWith("systemctl ")), JSON.stringify(env));
+    nothingInstalled(t, `bus ${JSON.stringify(env)}`);
+  }
 });
 
 /** The paths a .dockerignore excludes (its `!` lines re-include exact paths only), enough for this repo's file. */
@@ -985,6 +1000,7 @@ test("AT16w: the proof start runs this install's build through a drop-in that ov
 
 const EXEC_ARGV = ["/usr/bin/flock", "--nonblock", "--no-fork", "--conflict-exit-code", "75", "/root/.devos/sandboxd.lock", "/root/.devos/sandbox/current/node", "/root/.devos/sandbox/current/app/dist/sandboxd-main.js"];
 const EXEC_CMD = EXEC_ARGV.join(" ");
+const BUSCTL_PROBE = "--json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager Version";
 const BUSCTL_ARGS = "--json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/devos_2dsandboxd_2eservice org.freedesktop.systemd1.Service ExecStartEx";
 /** One ExecStartEx entry as busctl's JSON gives it: [path, argv, flags, 7 run-time numbers]. */
 const execEntry = (argv = EXEC_ARGV, p = argv[0], flags = [], tail = [0, 0, 0, 0, 0, 0, 0]) => [p, argv, flags, ...tail];
@@ -1042,10 +1058,11 @@ test("AT16w (Codex PR450-r1 (1)): once the proof drop-in is gone, the effective 
   // The read is one busctl call of the unit's ExecStartEx in short JSON, after the drop-in's removal and its reload, and
   // before `enable` and the switch.
   const at = (re) => ok.calls.findIndex((c) => re.test(c));
-  assert.deepEqual(ok.calls.filter((c) => c.startsWith("busctl ")), [`busctl ${BUSCTL_ARGS}`]);
+  assert.deepEqual(ok.calls.filter((c) => c.startsWith("busctl ")), [`busctl ${BUSCTL_PROBE}`, `busctl ${BUSCTL_ARGS}`]);
+  assert.ok(at(/^busctl .* Version$/) < at(/^docker /));
   assert.ok(!ok.calls.some((c) => /^systemctl show -p ExecStart/.test(c)));
-  assert.ok(at(/^busctl /) > at(/^systemctl show -p Restart --value /));
-  assert.ok(at(/^busctl /) < at(/^systemctl enable /));
+  assert.ok(at(/^busctl .* ExecStartEx$/) > at(/^systemctl show -p Restart --value /));
+  assert.ok(at(/^busctl .* ExecStartEx$/) < at(/^systemctl enable /));
   // The fake's own answer follows the unit file, so the merged unit's ExecStart is exactly the one required.
   const plain = setup({}, seedPrevious);
   assert.equal(plain.r.status, 0, plain.r.stderr);
