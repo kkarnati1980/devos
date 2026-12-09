@@ -126,7 +126,13 @@ exec ${REAL_DIRNAME} "$@"
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
   // STDOUT=full (Codex PR444-r1): stdout is a pipe whose reader stays open but never reads, filled before the installer runs.
   const { STDOUT, ...rest } = env;
-  const wrap = STDOUT === "full" ? 'exec 1> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero 2>/dev/null & sleep 1; exec bash "$0"' : null;
+  // STDOUT=full-stderr: the same for stderr (and so for fd 8, which the installer duplicates from it).
+  const wrap =
+    STDOUT === "full"
+      ? 'exec 1> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero 2>/dev/null & sleep 1; exec bash "$0"'
+      : STDOUT === "full-stderr"
+        ? 'exec 2> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero >&2 2>/dev/null & sleep 1; exec bash "$0"'
+        : null;
   const r = spawnSync("bash", wrap ? ["-c", wrap, SCRIPT] : [SCRIPT], {
     encoding: "utf8",
     timeout: SPAWN_LIMIT_MS,
@@ -537,6 +543,17 @@ test("AT16v (Codex PR444-r1): a full stdout pipe whose reader stays open never h
   // By source: the lock is released before the success line, which a time-limited external printf writes.
   const src = readFileSync(SCRIPT, "utf8");
   assert.ok(src.indexOf("exec 9>&-") > -1 && src.indexOf("exec 9>&-") < src.indexOf("timeout --kill-after=1 5 printf '%s\\n' \"sandboxd-install-staged"));
+});
+
+test("AT16v (Codex PR444-r1, same class in `fail`): a full stderr pipe whose reader stays open never holds a failing run or its install lock", { timeout: 60_000 }, () => {
+  const t0 = Date.now();
+  const s = setup({ STDOUT: "full-stderr", FAIL_BUILD: "proxy.Dockerfile" });
+  assert.equal(s.r.status, 1);
+  // The reader holds the pipe for 30 s; a blocked fixed line would last that long (5 s limit, 1 s kill-after).
+  assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
+  nothingInstalled(s, "stderr-full");
+  // By source: `say` writes through a time-limited external printf.
+  assert.match(readFileSync(SCRIPT, "utf8"), /^say\(\) \{ timeout --kill-after=1 5 printf '%s\\n' "\$1" >&8 2>\/dev\/null \|\| true; \}$/m);
 });
 
 // Design note "One boundary for signals, one rule for paths" (M3.1, after Codex PR437-r3).

@@ -36,7 +36,11 @@ trap '' PIPE
 # stderr is duplicated once, here, as fd 8, and `say` writes only to it (best effort: a closed stderr leaves no fd 8).
 # (Bash, not in POSIX mode, keeps running when this redirection fails: a closed stderr leaves fd 8 unset.)
 exec 8>&2 || true
-say() { printf '%s\n' "$1" >&8 2>/dev/null || true; }
+# Codex PR444-r1, same class (pre-review of its fix): `fail` calls `say` with INT, TERM and HUP ignored and, after the lock,
+# with the install lock held, so a builtin `printf` to a full stderr pipe whose reader never reads could hold the run and
+# the lock for ever. Every fixed line is therefore written by a time-limited external `printf`; `--kill-after` matters
+# because an ignored SIGTERM stays ignored in the child. Fixed lines stay best effort.
+say() { timeout --kill-after=1 5 printf '%s\n' "$1" >&8 2>/dev/null || true; }
 # Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
 fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; exit 1; }
 # Design note "One boundary for signals, one rule for paths" (a), after Codex PR437-r3 (1) and PR442-r1: the failing trap is
