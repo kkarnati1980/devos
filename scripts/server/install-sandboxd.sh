@@ -467,6 +467,9 @@ elif [ -e "$CUR" ]; then
   # Pre-review of #447 (nit): a `current` that is a regular file (not a link) is not lost by the put-back: it is kept as a hard
   # link, `current.keep`, until the record holds, and the put-back renames it back. Any other kind of entry (a directory)
   # is refused here, before the switch, with nothing changed.
+  # Pre-review 3 of 1b-i-w (nit 6): a `current.keep` that is the same file as `current` (left by a run killed between this
+  # link and the switch) is only a second name of it, so it is dropped first; any other `current.keep` still fails `current`.
+  if [ "$CUR" -ef "$CUR.keep" ] && [ ! -L "$CUR.keep" ]; then { rm -f "$CUR.keep" 8>&- 9>&-; } 2>/dev/null || fail current; fi
   { [ -f "$CUR" ] && ln "$CUR" "$CUR.keep" 8>&- 9>&-; } 2>/dev/null || fail current
   SAVED=1
 fi
@@ -478,7 +481,13 @@ fi
 unswitch() {
   local got=""
   if [ "$SAVED" = 1 ]; then
-    { mv -fT "$CUR.keep" "$CUR" 8>&- 9>&-; } 2>/dev/null || true
+    # Pre-review 3 of 1b-i-w (low 1): when the switch never happened, `current` and `current.keep` are the same file, and GNU
+    # mv refuses to rename a file onto itself; the put-back is then only the removal of the second name.
+    if [ "$CUR" -ef "$CUR.keep" ] && [ ! -L "$CUR" ] && [ ! -L "$CUR.keep" ]; then
+      { rm -f "$CUR.keep" 8>&- 9>&-; } 2>/dev/null || true
+    else
+      { mv -fT "$CUR.keep" "$CUR" 8>&- 9>&-; } 2>/dev/null || true
+    fi
     { [ -f "$CUR" ] && [ ! -L "$CUR" ] && [ ! -e "$CUR.keep" ]; } || { KEEP=1; return 1; }
   elif [ -n "$PREV_CUR" ]; then
     { rm -f "$CUR.tmp" 8>&- 9>&- && ln -s "$PREV_CUR" "$CUR.tmp" 8>&- 9>&- && mv -fT "$CUR.tmp" "$CUR" 8>&- 9>&-; } 2>/dev/null || true

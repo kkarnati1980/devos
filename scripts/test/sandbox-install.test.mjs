@@ -6,7 +6,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { realpathSync, mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, readlinkSync, statSync, lstatSync } from "node:fs";
+import { realpathSync, mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, readlinkSync, statSync, lstatSync, linkSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -1497,6 +1497,25 @@ test("AT16w (#447 nit): a `current` that is a regular file is not lost by the pu
   const g = setup({}, seedFile);
   installed(g, "good over a file");
   assert.ok(!readdir(g.root).includes("current.keep"));
+  // Pre-review 3 (low 1): the switch itself fails over a file: the put-back is proved (not `current-unproven`), the file is
+  // intact with no second name left, and the next run installs.
+  const f = setup({ FAIL_SWITCH: "1" }, seedFile);
+  assert.equal(f.r.status, 1);
+  assert.equal(f.r.stderr, "sandboxd-install-failed current\nsandboxd-install-halted\n");
+  assert.ok(lstatSync(CURRENT(f)).isFile());
+  assert.equal(readFileSync(CURRENT(f), "utf8"), "operator file\n");
+  assert.ok(!readdir(f.root).includes("current.keep"), readdir(f.root).join(","));
+  assert.deepEqual(readdir(path.join(f.root, "builds")), []);
+  // Nit 6: a `current.keep` that is a second name of the file `current` (a run killed before its switch) does not block a run.
+  const k = setup({}, (prefix) => { seedFile(prefix); linkSync(path.join(prefix, rel), path.join(prefix, rel + ".keep")); });
+  installed(k, "good over a file with a stale second name");
+  assert.ok(!readdir(k.root).includes("current.keep"));
+  // A `current.keep` that is another file still fails `current`, with `current` left alone.
+  const o = setup({}, (prefix) => { seedFile(prefix); writeFileSync(path.join(prefix, rel + ".keep"), "other\n"); });
+  assert.equal(o.r.status, 1);
+  assert.equal(o.r.stderr, "sandboxd-install-failed current\nsandboxd-install-halted\n");
+  assert.equal(readFileSync(CURRENT(o), "utf8"), "operator file\n");
+  assert.equal(readFileSync(path.join(o.root, "current.keep"), "utf8"), "other\n");
   // A directory at `current` is refused before the switch and left alone.
   const d = setup({}, (prefix) => { mkdirSync(path.join(prefix, rel, "x"), { recursive: true }); });
   assert.equal(d.r.status, 1);
