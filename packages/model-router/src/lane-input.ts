@@ -66,14 +66,15 @@ function primitive(value: Json | undefined, what: string): null | boolean | numb
 }
 
 /**
- * The named keys of a parsed JSON object (rule 16): any other key, `__proto__` included (JSON.parse makes it an own
- * key), is refused. Each value is a JSON primitive, or for a name in `arrays` an array of JSON primitives copied into a
+ * The named keys of a parsed JSON object (rule 16): any other key is refused, and a `__proto__` key (JSON.parse makes it
+ * an own key) always, even when named. Each value is a JSON primitive, or for a name in `arrays` an array of JSON primitives copied into a
  * fresh array; an absent key reads as `undefined`.
  */
 function fieldsOf(value: Json, names: readonly string[], what: string, arrays: readonly string[]): Record<string, unknown> {
   if (!isObject(value)) throw new LaneError("bad_input", `${what} must be a JSON object`);
   for (const key of Object.keys(value)) {
-    if (!names.includes(key)) throw new LaneError("bad_input", `${what} has a key that is not one of ${names.join(", ")}`);
+    // A `__proto__` key is always refused (AT13, Codex PR451-r1), even if a caller names it.
+    if (key === "__proto__" || !names.includes(key)) throw new LaneError("bad_input", `${what} has a key that is not one of ${names.join(", ")}`);
   }
   const out: Record<string, unknown> = {};
   for (const name of names) {
@@ -134,12 +135,13 @@ function configMap(value: Json, what: string, nullable: boolean): Record<string,
   if (keys.length > 100) throw new LaneError("bad_input", `${what} has too many keys`);
   const out: Record<string, string | null> = {};
   for (const k of keys) {
+    // A `__proto__` key is bad_input everywhere (AT13, Codex PR451-r1).
+    if (k === "__proto__") throw new LaneError("bad_input", `${what} has a __proto__ key`);
     const v = value[k];
     if (typeof v !== "string" && !(nullable && v === null)) throw new LaneError("bad_input", `${what}[${keyName(k)}] must be a string${nullable ? " or null" : ""}`);
     // A model id is at most 200 characters, the bound a finished run's model is read with (Codex PR446-r2).
     if (nullable && typeof v === "string" && v.length > 200) throw new LaneError("bad_input", `${what}[${keyName(k)}] must be at most 200 characters`);
-    // A key such as `__proto__` is defined as an own data key, never set through the prototype chain, so makeConfig
-    // sees it and refuses it as an unknown tier or role.
+    // Defined as an own data key, never set through the prototype chain, so makeConfig sees every key it is given.
     define(out, k, v);
   }
   return out;

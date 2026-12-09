@@ -88,14 +88,16 @@ test("AT13 (b1-i) bad input is refused with typed errors, only JSON text is read
     assert.throws(() => readConfig(J(bad)), code("bad_input"), J(bad).slice(0, 80));
   }
   assert.throws(() => readConfig('{"__proto__":{"roles":{"builder":"opus"}}}'), code("bad_input"), "a top-level __proto__ key is an unknown key");
-  // A config makeConfig refuses keeps its own error, a __proto__ key inside a map included (an unknown role or tier).
+  // A config makeConfig refuses keeps its own error.
   assert.throws(() => readConfig(J({ deadlockAttempts: 9 })), (e) => e instanceof RouterConfigError);
   assert.throws(() => readConfig('{"deadlockAttempts":1e400}'), (e) => e instanceof RouterConfigError);
   assert.throws(() => readConfig(J({ roles: { nobody: "opus" } })), (e) => e instanceof RouterConfigError);
-  assert.throws(() => readConfig('{"roles":{"__proto__":"opus"}}'), (e) => e instanceof RouterConfigError);
+  assert.throws(() => readConfig('{"roles":{"__proto__":"opus"}}'), code("bad_input"), "a __proto__ key is bad_input everywhere");
+  assert.throws(() => readConfig('{"models":{"__proto__":"m"}}'), code("bad_input"));
 
-  // Pre-review lows: a `__proto__` name stays a key; a caller key in an error message is cut.
-  assert.deepEqual(Object.keys(fields('{"__proto__":[1]}', ["__proto__"], "x", ["__proto__"])), ["__proto__"]);
+  // A `__proto__` key is bad_input even when a caller names it (AT13, Codex PR451-r1); a caller key in an error message is cut.
+  assert.throws(() => fields('{"__proto__":[1]}', ["__proto__"], "x", ["__proto__"]), code("bad_input"));
+  assert.throws(() => fields('{"__proto__":1}', ["__proto__", "a"], "x"), code("bad_input"));
   assert.throws(() => readConfig(J({ ["k".repeat(100_000)]: 1 })), (e) => e instanceof LaneError && e.message.length < 200);
   assert.throws(() => readConfig(J({ models: { ["k".repeat(100_000)]: 1 } })), (e) => e instanceof LaneError && e.message.length < 200);
   assert.throws(() => readHistory(undefined), code("bad_input"));
