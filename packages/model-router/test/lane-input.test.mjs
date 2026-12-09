@@ -118,5 +118,21 @@ test("AT13 (b1-i) bad input is refused with typed errors before any caller value
   assert.throws(() => readConfig({ deadlockAttempts: 9 }), (e) => e instanceof RouterConfigError);
   assert.throws(() => readConfig({ roles: { nobody: "opus" } }), (e) => e instanceof RouterConfigError);
 
+  // Pre-review r3: the kind checks run only after every key and value is checked, so util.inspect never reads a caller
+  // Symbol.toStringTag getter, error fields, or an own constructor's name or Symbol.hasInstance.
+  const tagged = () => ({ get [Symbol.toStringTag]() { calls++; return "T"; } });
+  class Tagged { get [Symbol.toStringTag]() { calls++; return "T"; } }
+  const errGetters = Object.defineProperties(new Error("e"), { message: { get: trap }, stack: { get: trap }, name: { get: trap } });
+  const ctor = Object.defineProperty(function f() {}, "name", { get: () => { calls++; return "f"; } });
+  Object.defineProperty(ctor, Symbol.hasInstance, { value: () => { calls++; return false; } });
+  const roleMap = new Map();
+  Object.defineProperty(roleMap, Symbol.toStringTag, { get: () => { calls++; return "M"; } });
+  for (const run of [
+    () => fields(Object.defineProperty({ a: 1 }, Symbol.toStringTag, { get: trap }), ["a"], "x"), () => fields(tagged(), ["a"], "x"), () => readConfig(tagged()),
+    () => fields({ a: tagged() }, ["a"], "x"), () => readConfig({ models: tagged() }), () => readConfig({ roles: roleMap }),
+    () => readHistory([rec("r1", { errors: new Tagged() })]), () => fields({ a: errGetters }, ["a"], "x"),
+    () => fields(Object.setPrototypeOf(errGetters, null), ["a"], "x"), () => fields({ constructor: ctor }, ["a"], "x"),
+    () => readConfig({ constructor: ctor }), () => readHistory([{ constructor: ctor, ...rec("r1") }]),
+  ]) assert.throws(run, code("bad_input"));
   assert.equal(calls, 0, "no caller getter or Proxy trap ran");
 });

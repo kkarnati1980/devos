@@ -41,11 +41,11 @@ function ordinary(raw: object, proto: unknown): boolean {
   return proto === null ? shown.startsWith("[Object: null prototype] {") : shown.startsWith("{");
 }
 
-/** A plain object: no Proxy, no array, Object.prototype or null as its prototype, and an ordinary object (no internal state). */
+/** First half of a plain object: no Proxy, no array, Object.prototype or null as its prototype. Its kind is proved by `ordinaryKind` once every key and value is checked (rule 16g). */
 function plainObject(raw: unknown, what: string): asserts raw is object {
   if (typeof raw !== "object" || raw === null || types.isProxy(raw) || Array.isArray(raw)) throw new LaneError("bad_input", `${what} must be a plain object`);
   const proto = protoOf(raw, what);
-  if ((proto !== Object.prototype && proto !== null) || !ordinary(raw, proto)) throw new LaneError("bad_input", `${what} must be a plain object`);
+  if (proto !== Object.prototype && proto !== null) throw new LaneError("bad_input", `${what} must be a plain object`);
 }
 
 function protoOf(raw: object, what: string): unknown {
@@ -108,6 +108,10 @@ function cloneKind(raw: object, what: string): void {
   if (typeof back !== "object" || back === null || Array.isArray(back) || Object.getPrototypeOf(back) !== Object.prototype) {
     throw new LaneError("bad_input", `${what} must be a plain object`);
   }
+  // The class-name check, also only now (pre-review r3): util.inspect reads Symbol.toStringTag, an own `constructor`
+  // and error fields, so on an unchecked object it could run a caller getter or Symbol.hasInstance. Every own key is
+  // now a string-keyed data property holding a checked value, so it reads only data and Object.prototype.
+  if (!ordinary(raw, Object.getPrototypeOf(raw))) throw new LaneError("bad_input", `${what} must be a plain object`);
 }
 
 /** A primitive only: an object, array, function or Proxy value is refused (Codex PR449-r1). */
