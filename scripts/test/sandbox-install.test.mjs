@@ -122,6 +122,21 @@ net.createServer({ allowHalfOpen: true }, (s) => {
   s.on("end", () => { writeFileSync(dir + "/answered", ""); s.end(process.env.SOCKET_HEX ? Buffer.from(process.env.SOCKET_HEX, "hex") : process.env.SOCKET_GARBLED ? process.env.SOCKET_GARBLED + "\\n" : '{"ok":false,"error":"bad_request"}\\n'); });
 }).listen(sock);
 `);
+  // A fake busctl (Codex PR450-r2): the unit's effective `ExecStartEx` in busctl's JSON, built from the drop-in while it is
+  // there, else the unit file's last `ExecStart=`, one JSON string per argv word. BUSCTL_OUT replaces the answer (an
+  // operator's drop-in: a joined argument, two commands, a flag, another output form); BUSCTL_RC fails the call.
+  writeFileSync(path.join(bin, "busctl"), `#!/bin/sh
+${fdchk}
+echo "busctl $*" >> "${log}"
+[ -n "$BUSCTL_RC" ] && exit "$BUSCTL_RC"
+[ -n "\${BUSCTL_OUT+x}" ] && { printf '%s\\n' "$BUSCTL_OUT"; exit 0; }
+f="${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}"
+[ -e "$f" ] || f="${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}"
+v=$(grep '^ExecStart=.' "$f" | tail -n 1); v="\${v#ExecStart=}"
+set -f; set -- $v; a=""
+for w; do a="$a\${a:+,}\\"$w\\""; done
+printf '{"type":"a(sasasttttuii)","data":[["%s",[%s],[],0,0,0,0,0,0,0]]}\\n' "$1" "$a"
+`);
   // The fake service publishes its socket on `start` unless NO_SOCKET is set (a launcher that exits at once).
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
 ${fdchk}
@@ -146,18 +161,6 @@ if [ "$1" = show ]; then
   if [ "$3" = Restart ]; then
     [ -n "$RESTART_POLICY" ] && { printf '%s\n' "$RESTART_POLICY"; exit 0; }
     [ -e "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}" ] && echo no || echo always
-    exit 0
-  fi
-  # ExecStart (Codex PR450-r1 (1)): systemd's form, one line per command, the drop-in's while it is there, else the unit
-  # file's last \`ExecStart=\`; EXEC_START replaces the answer (printf %b: an operator's drop-in, two commands, nothing),
-  # EXEC_START_RC fails the call.
-  if [ "$3" = ExecStart ]; then
-    [ -n "$EXEC_START_RC" ] && exit "$EXEC_START_RC"
-    [ -n "\${EXEC_START+x}" ] && { printf '%b' "$EXEC_START"; exit 0; }
-    f="${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}"
-    [ -e "$f" ] || f="${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}"
-    v=$(grep '^ExecStart=.' "$f" | tail -n 1); v="\${v#ExecStart=}"
-    printf 'ExecStart={ path=%s ; argv[]=%s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\\n' "\${v%% *}" "$v"
     exit 0
   fi
   # LoadState (Codex PR430-r1 (1)): \`not-found\` while the unit has no file. LOAD_STATE / LOAD_STATE_RC force the answer the
@@ -282,7 +285,7 @@ exec ${REAL_DIRNAME} "$@"
     writeFileSync(path.join(bin, f), `#!/bin/sh\n${fdchk}\nexec ${real} "$@"\n`);
     chmodSync(path.join(bin, f), 0o755);
   }
-  for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname", "mv", "rm"]) chmodSync(path.join(bin, f), 0o755);
+  for (const f of ["docker", "getfacl", "busctl", "systemctl", "mkdir", "realpath", "dirname", "mv", "rm"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
@@ -299,7 +302,7 @@ exec ${REAL_DIRNAME} "$@"
     encoding: "utf8",
     timeout: SPAWN_LIMIT_MS,
     killSignal: "SIGKILL",
-    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), SYSTEMCTL: path.join(bin, "systemctl"), GETFACL: path.join(bin, "getfacl"), SANDBOXD_SOCKET_WAIT: "2", ...rest },
+    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), SYSTEMCTL: path.join(bin, "systemctl"), GETFACL: path.join(bin, "getfacl"), BUSCTL: path.join(bin, "busctl"), SANDBOXD_SOCKET_WAIT: "2", ...rest },
   });
   if (r.error) throw new Error(`installer run did not finish within ${SPAWN_LIMIT_MS} ms (${r.error.code ?? r.error.message}): ${JSON.stringify(env)}`);
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
@@ -484,6 +487,12 @@ test("c2-b-ii-a (pre-review 1, medium): a /run with a default ACL is refused bef
   assert.equal(none.r.stderr, "sandboxd-install-failed getfacl-missing\n");
   assert.ok(!none.calls.some((c) => c.startsWith("docker ")));
   nothingInstalled(none, "no getfacl");
+  // Codex PR450-r2: no busctl means the effective command cannot be read as data: refused before anything runs.
+  const noBus = setup({ BUSCTL: "/nonexistent/busctl" });
+  assert.equal(noBus.r.status, 1);
+  assert.equal(noBus.r.stderr, "sandboxd-install-failed busctl-missing\n");
+  assert.ok(!noBus.calls.some((c) => c.startsWith("docker ")));
+  nothingInstalled(noBus, "no busctl");
 });
 
 /** The paths a .dockerignore excludes (its `!` lines re-include exact paths only), enough for this repo's file. */
@@ -974,24 +983,40 @@ test("AT16w: the proof start runs this install's build through a drop-in that ov
   assert.equal(s.calls.at(-1), `docker rmi ghcr.io/devos/sandbox-agent:${PREV} ghcr.io/devos/sandbox-egress:${PREV}`);
 });
 
-const EXEC_TAIL = " ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\\n";
-const EXEC_CMD = "/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/current/node /root/.devos/sandbox/current/app/dist/sandboxd-main.js";
-const execLine = (argv, p = "/usr/bin/flock") => `ExecStart={ path=${p} ; argv[]=${argv}${EXEC_TAIL}`;
+const EXEC_ARGV = ["/usr/bin/flock", "--nonblock", "--no-fork", "--conflict-exit-code", "75", "/root/.devos/sandboxd.lock", "/root/.devos/sandbox/current/node", "/root/.devos/sandbox/current/app/dist/sandboxd-main.js"];
+const EXEC_CMD = EXEC_ARGV.join(" ");
+const BUSCTL_ARGS = "--json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/devos_2dsandboxd_2eservice org.freedesktop.systemd1.Service ExecStartEx";
+/** One ExecStartEx entry as busctl's JSON gives it: [path, argv, flags, 7 run-time numbers]. */
+const execEntry = (argv = EXEC_ARGV, p = argv[0], flags = [], tail = [0, 0, 0, 0, 0, 0, 0]) => [p, argv, flags, ...tail];
+const execJson = (...entries) => JSON.stringify({ type: "a(sasasttttuii)", data: entries });
 const BAD_EXEC = [
-  execLine("/usr/local/bin/other-launcher", "/usr/local/bin/other-launcher"), // an operator's drop-in reset ExecStart
-  execLine(EXEC_CMD.replace(/current/g, "builds/i-20261201000000-0000abcd")), // a pinned build, not `current`
-  execLine(`${EXEC_CMD} --x`), // another command line
-  execLine(`${EXEC_CMD} ; --x`), // pre-review of PR450-r2 (low 1): an extra argument that looks like a field separator
-  execLine(EXEC_CMD, "/bin/flock"), // another executable
-  execLine(EXEC_CMD.replace(" --nonblock", "")), // the unit's flags changed
-  execLine(EXEC_CMD) + execLine(EXEC_CMD), // two commands
-  "", // no command at all
+  execJson(execEntry(["/usr/local/bin/other-launcher"])), // an operator's drop-in reset ExecStart
+  execJson(execEntry(EXEC_ARGV.map((a) => a.replace("current", "builds/i-20261201000000-0000abcd")))), // a pinned build, not `current`
+  execJson(execEntry([...EXEC_ARGV, "--x"])), // another command line
+  // Codex PR450-r2: `--nonblock --no-fork` quoted as one argument (`systemctl show` printed it as the two).
+  execJson(execEntry(["/usr/bin/flock", "--nonblock --no-fork", ...EXEC_ARGV.slice(3)])),
+  execJson(execEntry([EXEC_ARGV.slice(0, 2).join(" "), ...EXEC_ARGV.slice(2)], "/usr/bin/flock")), // argv[0] joined with an argument
+  execJson(execEntry([...EXEC_ARGV.slice(0, 7), `${EXEC_ARGV[7]} --x`])), // an extra argument inside the last element
+  execJson(execEntry(EXEC_ARGV, "/bin/flock")), // another executable
+  execJson(execEntry(EXEC_ARGV.filter((a) => a !== "--nonblock"))), // the unit's flags changed
+  execJson(execEntry(), execEntry()), // two commands
+  execJson(), // no command at all
+  execJson(execEntry(EXEC_ARGV, EXEC_ARGV[0], ["ignore-failure"])), // a `-` prefix
+  execJson(execEntry(EXEC_ARGV, EXEC_ARGV[0], ["privileged"])), // a `+` prefix
+  execJson(execEntry(EXEC_ARGV, EXEC_ARGV[0], [], [0, 0, 0, 0, 0, 0])), // six run-time fields, not seven
+  execJson(execEntry(EXEC_ARGV, EXEC_ARGV[0], [], [0, 0, 0, 0, 0, 0, 0, 0])), // eight
+  execJson(execEntry(EXEC_ARGV, EXEC_ARGV[0], [], [0, 0, 0, 0, 0, 0, "x"])), // a field that is not a number
+  JSON.stringify({ type: "a(sasbttttuii)", data: [[EXEC_ARGV[0], EXEC_ARGV, false, 0, 0, 0, 0, 0, 0, 0]] }), // the ExecStart form
+  JSON.stringify({ type: "a(sasasttttuii)", data: [execEntry()] }, null, 1), // pretty, not short, JSON
+  `${execJson(execEntry())}\n${execJson(execEntry())}`, // two answers
+  `ExecStart={ path=/usr/bin/flock ; argv[]=${EXEC_CMD} ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }`, // display text
+  "", // nothing
 ];
 /** Each wrong ExecStart answer halts with `exec-start`, before `enable` and the switch, and keeps what was there. */
 function badExecStart(previous) {
-  for (const [i, EXEC_START] of BAD_EXEC.entries()) {
+  for (const [i, BUSCTL_OUT] of BAD_EXEC.entries()) {
     const tag = `${i} previous=${previous}`;
-    const s = setup({ EXEC_START }, previous ? seedPrevious : () => {});
+    const s = setup({ BUSCTL_OUT }, previous ? seedPrevious : () => {});
     assert.equal(s.r.status, 1, tag);
     assert.equal(s.r.stderr, "sandboxd-install-failed exec-start\nsandboxd-install-halted\n", tag);
     assert.ok(noRestart(s.calls), tag);
@@ -1008,16 +1033,19 @@ function badExecStart(previous) {
 }
 test("AT16w (Codex PR450-r1 (1)): once the proof drop-in is gone, the effective ExecStart must be the unit's own through `current`, else `exec-start` halts before the switch", { timeout: 120_000 }, () => {
   badExecStart(true);
-  const rc = setup({ EXEC_START_RC: "1" }, seedPrevious);
+  const rc = setup({ BUSCTL_RC: "1" }, seedPrevious);
   assert.equal(rc.r.stderr, "sandboxd-install-failed exec-start\nsandboxd-install-halted\n");
   assert.equal(readlinkSync(path.join(rc.root, "current")), `builds/${PREV}`);
-  // The exact answer, with whatever run-time state follows argv[], passes.
-  const ok = setup({ EXEC_START: `ExecStart={ path=/usr/bin/flock ; argv[]=${EXEC_CMD} ; ignore_errors=no ; start_time=[Wed 2026-12-09 03:20:00 UTC] ; stop_time=[n/a] ; pid=4242 ; code=(null) ; status=0/0 }\\n` }, seedPrevious);
+  // The exact answer, with whatever run-time numbers follow the flags (a running process, uint64 timestamps), passes.
+  const ok = setup({ BUSCTL_OUT: execJson(execEntry(EXEC_ARGV, EXEC_ARGV[0], [], [1765250400000000, 123456789, 0, 0, 4242, 0, 0])) }, seedPrevious);
   assert.equal(ok.r.status, 0, ok.r.stderr);
-  // The read runs after the drop-in's removal and before `enable` and the switch.
+  // The read is one busctl call of the unit's ExecStartEx in short JSON, after the drop-in's removal and its reload, and
+  // before `enable` and the switch.
   const at = (re) => ok.calls.findIndex((c) => re.test(c));
-  assert.ok(at(/^systemctl show -p ExecStart /) > at(/^systemctl show -p Restart --value /));
-  assert.ok(at(/^systemctl show -p ExecStart /) < at(/^systemctl enable /));
+  assert.deepEqual(ok.calls.filter((c) => c.startsWith("busctl ")), [`busctl ${BUSCTL_ARGS}`]);
+  assert.ok(!ok.calls.some((c) => /^systemctl show -p ExecStart/.test(c)));
+  assert.ok(at(/^busctl /) > at(/^systemctl show -p Restart --value /));
+  assert.ok(at(/^busctl /) < at(/^systemctl enable /));
   // The fake's own answer follows the unit file, so the merged unit's ExecStart is exactly the one required.
   const plain = setup({}, seedPrevious);
   assert.equal(plain.r.status, 0, plain.r.stderr);
@@ -1274,8 +1302,9 @@ test("c2-b-ii-a-1b-i (Codex PR430-r1 (2)): a start is proved by the launcher's a
   const sc = sysCalls(ok.calls);
   // The two snapshots around the answer, then the drop-in's reload, its read-back and one more snapshot (Codex PR432-r1 (1)),
   // then the enable for boot and a last snapshot (Codex PR434-r1 (2)).
-  // Codex PR450-r1: then the effective ExecStart read back, and one more snapshot after the switch.
-  assert.deepEqual(sc.slice(-9), [snap, snap, "systemctl daemon-reload", "systemctl show -p Restart --value devos-sandboxd", "systemctl show -p ExecStart devos-sandboxd", snap, "systemctl enable devos-sandboxd", snap, snap]);
+  // Codex PR450-r1: then the effective ExecStart read back (over busctl since PR450-r2, so not a systemctl call), and one
+  // more snapshot after the switch.
+  assert.deepEqual(sc.slice(-8), [snap, snap, "systemctl daemon-reload", "systemctl show -p Restart --value devos-sandboxd", snap, "systemctl enable devos-sandboxd", snap, snap]);
   assert.ok(!sc.some((c) => /NRestarts/.test(c)));
   // A restart counter carried over from before this start (Codex PR430-r2 (2)) never fails a healthy launcher.
   const carried = setup({ NRESTARTS: "3" }, seedPrevious);

@@ -90,6 +90,7 @@ P="${SANDBOXD_PREFIX:-}"
 DOCKER="${DOCKER:-docker}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 GETFACL="${GETFACL:-getfacl}"
+BUSCTL="${BUSCTL:-busctl}"
 SOCKET_WAIT="${SANDBOXD_SOCKET_WAIT:-1800}"
 # Design note "No line the installer prints can block": the fixed line goes through `fail` (and so `say`), not a builtin write.
 [[ "$SOCKET_WAIT" =~ ^(0|[1-9][0-9]{0,5})$ ]] || fail setup
@@ -183,6 +184,9 @@ real_is "$ROOT" "$ROOT" || fail setup
 flock -n 9 8>&- || fail locked
 # Codex PR426-r1 (2): decision B needs getfacl; a host without it is refused before anything is created or probed.
 command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
+# Codex PR450-r2: the effective command is read back over D-Bus with busctl (systemd's own tool); a host without it is
+# refused here, before anything is built.
+command -v "$BUSCTL" >/dev/null 2>&1 || fail busctl-missing
 
 # Staging is this install's own build directory under `$ROOT/builds` (c2-b-ii-a-1b-i-v); made after the lock (a second
 # install never removes the first one's staging).
@@ -450,17 +454,18 @@ own "$FIRST" || fail start-foreign
 sc daemon-reload || fail restart-policy
 [ "$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Restart --value devos-sandboxd 2>/dev/null 8>&- 9>&-)" = always ] || fail restart-policy
 # Codex PR450-r1 (1): with the proof drop-in gone, an operator's own drop-in that resets `ExecStart=` (one the proof's
-# `50-devos-install.conf` outranked) is in force again, so the effective command is read back by name: exactly one
-# `ExecStart=` line, and it runs the unit's own command through `current` (the unit's lock and flags; the fields after
-# `argv[]` are run-time state and vary, so the match runs to the next field's name, `ignore_errors=`: an extra argument shows before it). Anything else fails `exec-start`, before the switch, and halts.
-WANT_EXEC="ExecStart={ path=/usr/bin/flock ; argv[]=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/current/node /root/.devos/sandbox/current/app/dist/sandboxd-main.js ; ignore_errors="
-execs="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p ExecStart devos-sandboxd 2>/dev/null 8>&- 9>&-)" || fail exec-start
-ne=0 good=0
-while IFS= read -r line; do
-  ne=$((ne + 1))
-  [ "${line:0:${#WANT_EXEC}}" = "$WANT_EXEC" ] && good=1
-done <<<"$execs"
-[ "$ne" = 1 ] && [ "$good" = 1 ] || fail exec-start
+# `50-devos-install.conf` outranked) is in force again, so the effective command is read back before the switch.
+# Design note "The effective command is read as data, never as display text" (Codex PR450-r2): `systemctl show` joins
+# argv with spaces, so it cannot tell `--nonblock --no-fork` as one argument from two. The command is read instead as
+# the unit's `ExecStartEx` property over D-Bus, in busctl's JSON, where every argv element is its own JSON string. The
+# answer must be, byte for byte, one entry: path `/usr/bin/flock`, argv exactly the unit's 8 elements through `current`,
+# and no flags (no `-`, `+`, `!`, `:` or `@` prefix), followed only by the entry's 7 run-time numbers. Any other answer
+# (a second command, a split or joined argument, a flag, another form of output, a failed or slow call) fails
+# `exec-start`, before the switch, and halts: an unexpected form fails closed.
+WANT_EXEC='{"type":"a(sasasttttuii)","data":[["/usr/bin/flock",["/usr/bin/flock","--nonblock","--no-fork","--conflict-exit-code","75","/root/.devos/sandboxd.lock","/root/.devos/sandbox/current/node","/root/.devos/sandbox/current/app/dist/sandboxd-main.js"],[],'
+EXEC_TAIL_RE='^-?[0-9]{1,20}(,-?[0-9]{1,20}){6}\]\]\}$'
+execs="$(timeout --kill-after=10 30 "$BUSCTL" --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/devos_2dsandboxd_2eservice org.freedesktop.systemd1.Service ExecStartEx 2>/dev/null 8>&- 9>&-)" || fail exec-start
+[ "${execs:0:${#WANT_EXEC}}" = "$WANT_EXEC" ] && [[ "${execs:${#WANT_EXEC}}" =~ $EXEC_TAIL_RE ]] || fail exec-start
 [ "$(live)" = "$FIRST" ] || fail start-exited
 { sc enable devos-sandboxd && [ -L "$WANTS" ]; } || fail enable
 [ "$(live)" = "$FIRST" ] || fail start-exited
