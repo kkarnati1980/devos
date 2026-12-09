@@ -153,7 +153,7 @@ test("AT12 pause causes are kept apart, a raised run limit survives a pause, and
   lane = r.lane;
 
   // Only the policy card is approved: nothing is decided again while the budget is still exceeded.
-  r = resume(lane, "policy_denied", "b");
+  r = resume(lane, "policy_denied", "b", "d1");
   assert.deepEqual(r.actions, []);
   assert.deepEqual(r.lane.paused, ["budget_exceeded"]);
   assert.deepEqual(startNext(r.lane).assignments, []);
@@ -175,7 +175,7 @@ test("AT12 pause causes are kept apart, a raised run limit survives a pause, and
   lane = startNext(openPhase(project("p9"), plan, { lanes: 3 })).lane;
   lane = runEnded(lane, task("b"), [deny("b1")]).lane;
   lane = runEnded(lane, task("c"), [deny("c1")]).lane;
-  r = resume(lane, "policy_denied", "b");
+  r = resume(lane, "policy_denied", "b", "b1");
   assert.deepEqual(r.actions, []);
   assert.deepEqual(r.lane.paused, ["policy_denied"]);
   assert.deepEqual(r.lane.idle, [{ moduleId: "b", cause: "pause", pauseCleared: true }, { moduleId: "c", cause: "policy_denied", pauseCleared: false }]);
@@ -235,6 +235,7 @@ test("AT12 pause causes are kept apart, a raised run limit survives a pause, and
 test("AT12 a stale or replayed end never clears a stop; preflight gates a retry; a cancelled run's end needs its record; config is read through descriptors (Codex PR446-r1)", () => {
   const plan = { modules: [mod("a"), mod("b"), mod("c")] };
   const deny = (id) => ({ runId: id, status: "failed", model: "claude-sonnet-5-5", errorType: "policy_denied" });
+  const budgetStop = (id) => ({ runId: id, status: "limit_hit", model: "claude-sonnet-5-5", errorType: "budget_exceeded" });
 
   // r1 fails, r2 stops on a policy denial; replaying r1's end with its original history is ignored.
   let lane = startNext(openPhase(project("p1"), plan)).lane;
@@ -253,7 +254,7 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   assert.equal(older.lane, newer.lane);
   assert.deepEqual(older.lane.paused, ["policy_denied"]);
   // The stopped run's own end is still a redecision once its card is answered.
-  const ans = resume(newer.lane, "policy_denied", "a");
+  const ans = resume(newer.lane, "policy_denied", "a", "x2");
   const re = runEnded(ans.lane, task("a"), [failed("x1"), deny("x2")]);
   assert.deepEqual(re.actions.map((x) => [x.type, x.attempt]), [["queue_run", 2]]);
 
@@ -343,4 +344,29 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   assert.throws(() => runEnded(freshLane, task("a"), [failed("g1"), failed("g1")]), code("bad_input"));
   const dl = runEnded(freshLane, task("a"), [failed("h1"), failed("h2", "timeout"), failed("h3", "sandbox_error"), { runId: "h4", status: "failed", model: "claude-sonnet-5-5" }]);
   assert.match(dl.actions[0].reason, /last error type sandbox_error$/);
+
+  // Codex PR446-r2: a policy approval is for one card (its run); a replayed approval of an earlier card clears nothing.
+  let pc = startNext(openPhase(project("p14"), plan)).lane;
+  pc = runEnded(pc, task("a"), [deny("pa")]).lane;
+  assert.throws(() => resume(pc, "policy_denied", "a"), code("bad_input"), "the card's run id is required");
+  pc = resume(pc, "policy_denied", "a", "pa").lane;
+  pc = runEnded(pc, task("a"), [deny("pa")]).lane; // redecision: queues attempt 1 again
+  const second = runEnded(pc, task("a"), [deny("pa"), deny("pb")]);
+  assert.deepEqual(second.actions.map((x) => x.type), ["pause_project"]);
+  const replayed = resume(second.lane, "policy_denied", "a", "pa");
+  assert.deepEqual(replayed.actions, []);
+  assert.equal(replayed.lane, second.lane);
+  assert.deepEqual(resume(second.lane, "policy_denied", "a", "pb").lane.paused, []);
+  // A fresh end never inherits a stored clearance: a cleared module waiting on pending preflight that then reports a budget stop stops the project.
+  let fc = startNext(openPhase(project("p15"), plan)).lane;
+  fc = runEnded(fc, task("a"), [budgetStop("fa")]).lane;
+  fc = setPreflight(resume(fc, "budget_exceeded").lane, "pending").lane;
+  fc = runEnded(fc, task("a"), [budgetStop("fa")]).lane; // redecision while preflight is pending: waits, cleared
+  assert.deepEqual(fc.idle, [{ moduleId: "a", cause: "pause", pauseCleared: true }]);
+  const fresh2 = runEnded(fc, task("a"), [budgetStop("fa"), budgetStop("fb")]);
+  assert.deepEqual(fresh2.actions, [{ type: "pause_project", projectId: "p15", moduleId: "a", reason: "budget_exceeded" }]);
+  assert.equal(fresh2.lane.budgetStopped, true);
+  // A configured model longer than a run record's model bound is refused, so a queued run's end is never refused.
+  assert.throws(() => runEnded(started, task("a"), [failed("c1")], { models: { sonnet: "s".repeat(201) } }), code("bad_input"));
+  assert.equal(runEnded(started, task("a"), [failed("c1")], { models: { sonnet: "s".repeat(200) } }).actions[0].route.model, "s".repeat(200));
 });

@@ -207,10 +207,15 @@ function copyPlain(raw: unknown, what: string): Record<string, unknown> {
   return out;
 }
 
-/** Every value is a string (or null, for a model), so makeConfig never converts a caller object (pre-review). */
+/**
+ * Every value is a string (or null, for a model), so makeConfig never converts a caller object (pre-review). A model
+ * id is at most 200 characters, the bound a finished run's model is read with, so a queued model's end is never refused
+ * (Codex PR446-r2).
+ */
 function scalars(obj: Record<string, unknown>, what: string, nullable: boolean): Record<string, unknown> {
   for (const [k, v] of Object.entries(obj)) {
     if (typeof v !== "string" && !(nullable && v === null)) throw new LaneError("bad_input", `${what}.${k} must be a string${nullable ? " or null" : ""}`);
+    if (nullable && typeof v === "string" && v.length > 200) throw new LaneError("bad_input", `${what}.${k} must be at most 200 characters`);
   }
   return obj;
 }
@@ -371,7 +376,8 @@ export function runEnded(
   // Only resume resolves a stop (rule 13): the caller's option counts only on a redecision of a module that is not
   // stopped on a pause reason (a raised run limit); a fresh end is always decided as reported (pre-review).
   const stopped = prior !== undefined && (prior.cause === "policy_denied" || prior.cause === "budget_exceeded");
-  const cleared = stopped ? false : (redecision && pauseCleared) || (prior?.pauseCleared ?? false);
+  // A stored clearance belongs to the stopped run it was given for, so it too counts only on a redecision (Codex PR446-r2).
+  const cleared = stopped || !redecision ? false : pauseCleared || (prior?.pauseCleared ?? false);
   const idle = without(lane.idle, moduleId);
   const d = decideNext({ taskId, role: t.role as Role }, history, config, { pauseCleared: cleared });
   switch (d.kind) {
@@ -443,17 +449,24 @@ function isNewEnd(lane: LaneState, moduleId: string, taskId: string, history: re
 
 /**
  * Rule 13: a stop is resolved. A budget stop is project-wide, so `resume(lane, "budget_exceeded")` resolves every
- * module stopped on the budget. A policy denial is one run's card (M1.7), so `resume(lane, "policy_denied", moduleId)`
- * resolves only that module. Resolved modules wait on the pause with `pauseCleared`; the cause closes when no module
+ * module stopped on the budget. A policy denial is one run's card (M1.7), so `resume(lane, "policy_denied", moduleId,
+ * runId)` resolves only that module's stop on that run: a replayed approval of an earlier card matches nothing (rule 13c). Resolved modules wait on the pause with `pauseCleared`; the cause closes when no module
  * is stopped by it any more (rule 16), and then the waiting modules are decided again.
  */
-export function resume(rawLane: LaneState, cause: PauseReason, rawModuleId?: string): { lane: LaneState; actions: readonly LaneAction[] } {
+export function resume(rawLane: LaneState, cause: PauseReason, rawModuleId?: string, rawRunId?: string): { lane: LaneState; actions: readonly LaneAction[] } {
   const lane = own(rawLane);
   if (typeof cause !== "string" || !PAUSES.includes(cause)) throw new LaneError("bad_input", "cause must be policy_denied or budget_exceeded");
   let target: string | null = null;
-  if (cause === "policy_denied") target = moduleOf(lane, rawModuleId);
-  else if (rawModuleId !== undefined) throw new LaneError("bad_input", "a budget stop is resolved for the whole project, with no module id");
-  const hits = (w: Idle) => w.cause === cause && (target === null || w.moduleId === target);
+  let runId: string | null = null;
+  if (cause === "policy_denied") {
+    target = moduleOf(lane, rawModuleId);
+    runId = id(rawRunId, "denied run id");
+  } else if (rawModuleId !== undefined || rawRunId !== undefined) {
+    throw new LaneError("bad_input", "a budget stop is resolved for the whole project, with no module or run id");
+  }
+  // An idle module's last processed run is the run it stopped on (rule 16), so the card's run id names its stop.
+  const stoppedOn = (m: string): string | null => (Object.hasOwn(lane.lastRun, m) ? lane.lastRun[m]!.runId : null);
+  const hits = (w: Idle) => w.cause === cause && (target === null || (w.moduleId === target && stoppedOn(w.moduleId) === runId));
   if (!lane.idle.some(hits) && !(cause === "budget_exceeded" && lane.budgetStopped)) return freeze({ lane, actions: [] });
   const idle = lane.idle.map((w): Idle => (hits(w) ? { moduleId: w.moduleId, cause: "pause", pauseCleared: true } : w));
   return settle(lane, cause === "budget_exceeded" ? { idle, budgetStopped: false } : { idle }, []);
