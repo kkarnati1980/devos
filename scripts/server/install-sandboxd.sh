@@ -38,9 +38,11 @@ trap '' PIPE
 exec 8>&2 || true
 # Codex PR444-r1, same class (pre-review of its fix): `fail` calls `say` with INT, TERM and HUP ignored and, after the lock,
 # with the install lock held, so a builtin `printf` to a full stderr pipe whose reader never reads could hold the run and
-# the lock for ever. Every fixed line is therefore written by a time-limited external `printf`; `--kill-after` matters
-# because an ignored SIGTERM stays ignored in the child. Fixed lines stay best effort.
-say() { timeout --kill-after=1 5 printf '%s\n' "$1" >&8 2>/dev/null || true; }
+# the lock for ever. Every fixed line is therefore written by a time-limited external `printf` (`timeout` resets the
+# child's TERM to default; `--kill-after` is the backstop). The group's `2>/dev/null` also covers the shell's own
+# job-status line if the kill-after fires, which would otherwise be a blocking write to the same full stderr (pre-review
+# low). Fixed lines stay best effort.
+say() { { timeout --kill-after=1 5 printf '%s\n' "$1" >&8; } 2>/dev/null || true; }
 # Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
 fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; exit 1; }
 # Design note "One boundary for signals, one rule for paths" (a), after Codex PR437-r3 (1) and PR442-r1: the failing trap is
@@ -257,5 +259,5 @@ STAGE=""
 # first (the run's work is done), and the success line is written by a time-limited external `printf` (as 1b-i-t had it,
 # PR432-r2 (2)), so a full stdout pipe whose reader never reads cannot hold the run or the lock.
 exec 9>&- || true
-timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-staged agent=${AGENT#*@} egress=${EGRESS#*@}" 2>/dev/null || true
+{ timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-staged agent=${AGENT#*@} egress=${EGRESS#*@}"; } 2>/dev/null || true
 exit 0
