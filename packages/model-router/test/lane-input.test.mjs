@@ -92,6 +92,19 @@ test("AT13 (b1-i) bad input is refused with typed errors, only JSON text is read
   assert.throws(() => readConfig(J({ deadlockAttempts: 9 })), (e) => e instanceof RouterConfigError);
   assert.throws(() => readConfig('{"deadlockAttempts":1e400}'), (e) => e instanceof RouterConfigError);
   assert.throws(() => readConfig(J({ roles: { nobody: "opus" } })), (e) => e instanceof RouterConfigError);
+  assert.throws(() => readConfig(J({ models: { foo: "x" } })), (e) => e instanceof RouterConfigError, "an unknown tier key reaches makeConfig");
+  assert.throws(() => readConfig(J({ models: { constructor: "x" } })), (e) => e instanceof RouterConfigError, "an inherited name is an own key makeConfig sees");
+  assert.throws(() => readConfig(J({ roles: { constructor: "opus" } })), (e) => e instanceof RouterConfigError);
+  // Fresh values: two reads of the same text never share a list, and a config read from text is newly built.
+  const text = J([rec("r1", { errors: ["e"], artifacts: ["a"] })]);
+  const [h1, h2] = [readHistory(text), readHistory(text)];
+  assert.notEqual(h1[0], h2[0]);
+  assert.notEqual(h1[0].errors, h2[0].errors);
+  assert.notEqual(h1[0].artifacts, h2[0].artifacts);
+  const f1 = fields(J({ a: ["e"] }), ["a"], "x", ["a"]);
+  assert.notEqual(f1.a, fields(J({ a: ["e"] }), ["a"], "x", ["a"]).a);
+  assert.notEqual(readConfig("{}"), DEFAULT_CONFIG);
+  assert.notEqual(readConfig("{}"), readConfig("{}"));
   assert.throws(() => readConfig('{"roles":{"__proto__":"opus"}}'), code("bad_input"), "a __proto__ key is bad_input everywhere");
   assert.throws(() => readConfig('{"models":{"__proto__":"m"}}'), code("bad_input"));
 
