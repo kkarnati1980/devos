@@ -1,4 +1,4 @@
-// M3.6-b1-ii acceptance tests (docs/modules/M3.6.md rules 11–17c): AT11, AT12, AT14, ADR-0012 AT12 (CR-c) offline.
+// M3.6-b1-ii acceptance tests (docs/modules/M3.6.md rules 11–17d): AT11, AT12, AT14, ADR-0012 AT12 (CR-c) offline.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as L from "../dist/lanes.js";
@@ -38,6 +38,23 @@ test("AT11 a forced deadlock on one task frees its lane, the next ready task sta
   const n = startNext(r.lane);
   assert.deepEqual(n.assignments.map((x) => [x.lane, x.moduleId]), [[1, "d"]], "the freed lane starts the next ready task");
   assert.ok(Object.isFrozen(n.lane) && Object.isFrozen(n.assignments));
+
+  // Rule 17d (Codex PR452-r1): 1 001 counted failures still deadlock (M3.2 takes at most 1 000; the reason keeps the count).
+  const fresh = () => startNext(openPhase(project("p2"), { modules: [mod("a"), mod("b")] }, { lanes: 1 })).lane;
+  const many = Array.from({ length: 1001 }, (_, i) => failed(`f${i}`));
+  const big = runEnded(fresh(), task("a"), many);
+  assert.deepEqual(big.actions.map((x) => x.type), ["runner_resolution", "next_ready"]);
+  assert.equal(big.actions[0].attempts, 1000);
+  assert.match(big.actions[0].reason, /^1001 counted failed attempts/);
+  // A run whose end could not be accepted is never queued: at 10 000 runs the task deadlocks and frees its lane.
+  const lim = (i) => ({ runId: `l${i}`, status: "limit_hit", model: "claude-sonnet-5-5", errorType: "timeout" });
+  const stops = (n) => Array.from({ length: n }, (_, i) => lim(i));
+  const under = runEnded(fresh(), task("a"), [...stops(9998), failed("x1")]);
+  assert.deepEqual(under.actions.map((x) => [x.type, x.attempt]), [["queue_run", 2]], "9 999 runs: the next end still fits");
+  const at = runEnded(fresh(), task("a"), [...stops(9999), failed("x1")]);
+  assert.deepEqual(at.actions.map((x) => x.type), ["runner_resolution", "next_ready"]);
+  assert.match(at.actions[0].reason, /rule 17d/);
+  assert.equal(at.lane.schedule.status.a, "deadlocked");
 });
 
 test("AT12 a budget stop pauses only that project; a KK comment on one contract leaves the unrelated tasks running", () => {
@@ -116,6 +133,17 @@ test("AT14 no next-phase task starts while the previous milestone is open; prefl
     assert.throws(() => openPhase(bad, plan), code("bad_input"));
   }
   assert.throws(() => L.openPhase(text(project("p1")), "{not json"), code("bad_input"), "the plan is JSON text");
+  // Rule 16 for the plan and options (Codex PR452-r1): any key M3.2 would ignore, a `__proto__` key included, is refused.
+  for (const [pl, op] of [
+    [{ ...plan, extra: 1 }, undefined],
+    [{ modules: [{ ...mod("a"), extra: 1 }] }, undefined],
+    [plan, { lanes: 2, extra: 1 }],
+  ]) assert.throws(() => openPhase(project("p1"), pl, op), code("bad_input"));
+  for (const [pt, ot] of [
+    ['{"modules":[{"id":"a","dependsOn":[]}],"__proto__":{}}', undefined],
+    ['{"modules":[{"id":"a","dependsOn":[],"__proto__":{}}]}', undefined],
+    [text(plan), '{"lanes":2,"__proto__":{}}'],
+  ]) assert.throws(() => L.openPhase(text(project("p1")), pt, ot), code("bad_input"));
   assert.throws(() => openPhase(project("p1"), { modules: [] }), (e) => e.name === "PlanError" && e.code === "bad_input", "M3.2 checks the plan's shape (its error passes through)");
   assert.throws(() => startNext({ ...open }), code("bad_state"));
   assert.throws(() => resume(null, "budget_exceeded"), code("bad_state"));
@@ -356,6 +384,12 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   assert.equal(cb.lane.schedule.status.a, "held");
   assert.deepEqual(cb.lane.paused, ["budget_exceeded"]);
   assert.deepEqual(startNext(cb.lane).assignments, [], "nothing starts while the budget is exceeded");
+  // A cancel wins over any other error on the same record (rule 4, Codex PR452-r1): a cancelled budget record only completes the hold.
+  const cc = runEnded(contractReopened(freshLane, "a").lane, task("a"), [{ runId: "e4", status: "cancelled", model: "claude-sonnet-5-5", errorType: "budget_exceeded" }]);
+  assert.deepEqual(cc.actions.map((x) => x.type), []);
+  assert.equal(cc.lane.schedule.status.a, "held");
+  assert.deepEqual(cc.lane.paused, []);
+  assert.deepEqual(cc.lane.budgetStops, []);
   // A repeated run id in one history is refused; the deadlock reason names the last counted failure's type.
   assert.throws(() => runEnded(freshLane, task("a"), [failed("g1"), failed("g1")]), code("bad_input"));
   const dl = runEnded(freshLane, task("a"), [failed("h1"), failed("h2", "timeout"), failed("h3", "sandbox_error"), { runId: "h4", status: "failed", model: "claude-sonnet-5-5" }]);

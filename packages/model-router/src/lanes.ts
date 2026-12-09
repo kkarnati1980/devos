@@ -1,4 +1,4 @@
-// M3.6-b1-ii lane policy (docs/modules/M3.6.md rules 11–17c; ADR-0012 CR-c). Pure: no I/O, same input, same answer.
+// M3.6-b1-ii lane policy (docs/modules/M3.6.md rules 11–17d; ADR-0012 CR-c). Pure: no I/O, same input, same answer.
 // A task's run end goes through decideNext (the one attempt counter) and then M3.2's lane scheduler. Every caller
 // object (project, plan, options, task, history, config) arrives as JSON text (rule 16h); every other argument is a
 // primitive or a lane state this package made.
@@ -10,7 +10,7 @@ import {
   decideNext, countsAsAttempt,
   type AttemptRecord, type Handoff, type Role, type Route, type RunErrorType,
 } from "./index.js";
-import { LaneError, ROLES, fields, id, parse, readHistory, readConfig } from "./lane-input.js";
+import { LaneError, MAX_HISTORY, ROLES, fields, id, parse, readHistory, readConfig } from "./lane-input.js";
 
 export { LaneError, type LaneErrorCode } from "./lane-input.js";
 
@@ -58,6 +58,37 @@ export type LaneAction =
 
 const LANES = new WeakSet<object>();
 const MAX_SEEN = 10_000;
+/** M3.2's bound on a deadlock's attempt count (`taskEnded`); the reason text keeps the full count (rule 17d). */
+const MAX_DEADLOCK_ATTEMPTS = 1000;
+const PLAN_KEYS: readonly string[] = ["modules", "done"];
+const MODULE_KEYS: readonly string[] = ["id", "dependsOn"];
+const OPTION_KEYS: readonly string[] = ["lanes", "integrationOwner"];
+
+/**
+ * Rule 16 for the plan and options (Codex PR452-r1): M3.2 checks their types but ignores keys it does not read, so the
+ * lanes refuse any other key first, a `__proto__` key included (it is never a named key).
+ */
+function onlyKeys(value: unknown, names: readonly string[], what: string): void {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return; // the wrong type stays M3.2's error
+  for (const key of Object.keys(value)) {
+    if (!names.includes(key)) throw new LaneError("bad_input", `${what} has a key that is not one of ${names.join(", ")}`);
+  }
+}
+
+function readPlan(text: string): PlanInput {
+  const plan = parse(text, "plan");
+  onlyKeys(plan, PLAN_KEYS, "plan");
+  const modules = typeof plan === "object" && plan !== null && !Array.isArray(plan) && Object.hasOwn(plan, "modules") ? plan.modules : undefined;
+  if (Array.isArray(modules)) modules.forEach((m, i) => onlyKeys(m, MODULE_KEYS, `plan.modules[${i}]`));
+  // JSON.parse builds only plain data, so M3.2 reads no caller object.
+  return plan as unknown as PlanInput;
+}
+
+function readOptions(text: string): ScheduleOptions {
+  const options = parse(text, "options");
+  onlyKeys(options, OPTION_KEYS, "options");
+  return options as unknown as ScheduleOptions;
+}
 
 function freeze<T>(value: T): T {
   if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
@@ -143,9 +174,8 @@ export function openPhase(projectText: string, planText: string, optionsText?: s
   if (typeof p.preflightOpen !== "boolean") throw new LaneError("bad_input", "preflightOpen must be a boolean (ADR-0012 CR-c preflightOpen)");
   if (typeof p.previousGateOpen !== "boolean") throw new LaneError("bad_input", "previousGateOpen must be a boolean");
   if (!p.previousGateOpen) throw new LaneError("gate_pending", `phase ${phase} cannot start while the previous phase's gate is not closed`);
-  // JSON.parse builds only plain data, so M3.2 reads no caller object.
-  const plan = parse(planText, "plan") as unknown as PlanInput;
-  const schedule = optionsText === undefined ? createSchedule(plan) : createSchedule(plan, parse(optionsText, "options") as unknown as ScheduleOptions);
+  const plan = readPlan(planText);
+  const schedule = optionsText === undefined ? createSchedule(plan) : createSchedule(plan, readOptions(optionsText));
   return mint({ projectId, phase, preflightOpen: p.preflightOpen, schedule, paused: [], idle: [], budgetStops: [], lastRun: {}, seen: {} });
 }
 
@@ -211,7 +241,9 @@ export function runEnded(
     // A budget stop is project state whatever happens to the module that hit it (rule 13): a cancelled run that ended
     // on the budget still stops the project (pre-review), joining an open stop (rule 17c). A policy denial needs no
     // card: the module is held.
-    if (history[history.length - 1]!.errorType === "budget_exceeded") {
+    // A cancel wins over any other error on the same record (rule 4, Codex PR452-r1): a cancelled status never stops the budget.
+    const last = history[history.length - 1]!;
+    if (last.status !== "cancelled" && last.errorType === "budget_exceeded") {
       return settle(lane, { ...change, budgetStops: withStop(lane.budgetStops, lastId) }, [...r.actions, { type: "pause_project", projectId: lane.projectId, moduleId, runId: lastId, reason: "budget_exceeded" }]);
     }
     return settle(lane, change, [...r.actions]);
@@ -229,6 +261,14 @@ export function runEnded(
   const d = decideNext({ taskId, role: t.role as Role }, history, config, { pauseCleared: cleared });
   switch (d.kind) {
     case "run": {
+      // Rule 17d (Codex PR452-r1): the lanes never queue a run whose end they could not accept. Its end adds at least
+      // one run to the task's history and to the module's seen runs, so at either limit the task is deadlocked instead.
+      if (history.length >= MAX_HISTORY || seenFor.length + fresh.length >= MAX_SEEN) {
+        const reason = `run limit of the task's history reached (${MAX_HISTORY} runs per task or module, M3.6 rule 17d)`;
+        const attempts = Math.min(Math.max(d.attempt - 1, 1), MAX_DEADLOCK_ATTEMPTS);
+        const r = taskEnded(lane.schedule, moduleId, { kind: "deadlocked", cause: "technical", attempts, reason });
+        return settle(lane, { lastRun, seen, schedule: r.schedule, idle }, r.actions);
+      }
       const r = taskEnded(lane.schedule, moduleId, { kind: "failed" }); // the lane is kept (M3.2 rule 8)
       if (!startable(lane.paused, lane.preflightOpen)) {
         // Ready for its next run, but the project cannot start work (a pause, or the preflight is not open, Codex
@@ -247,7 +287,8 @@ export function runEnded(
       const counted = [...history].reverse().find(countsAsAttempt);
       const lastType = counted?.errorType ?? "none";
       const reason = `${d.attempts} counted failed attempt${d.attempts === 1 ? "" : "s"} (M3.6 ladder); last error type ${lastType}`;
-      const r = taskEnded(lane.schedule, moduleId, { kind: "deadlocked", cause: "technical", attempts: d.attempts, reason });
+      // M3.2 takes at most 1000 attempts; the reason keeps the full count (rule 17d, Codex PR452-r1).
+      const r = taskEnded(lane.schedule, moduleId, { kind: "deadlocked", cause: "technical", attempts: Math.min(d.attempts, MAX_DEADLOCK_ATTEMPTS), reason });
       return settle(lane, { lastRun, seen, schedule: r.schedule, idle }, r.actions);
     }
     case "paused":
