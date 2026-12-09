@@ -396,6 +396,9 @@ acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null 8>&- 
 # names the new build's paths (the same lock and flags as the unit), with `Restart=no` and an empty `RestartForceExitStatus=`
 # ("No restart can pass for the first start", PR432-r1 (1)). It names no condition, so an operator's own conditions hold.
 NEWB="/root/.devos/sandbox/builds/$BUILD"
+# Pre-review of PR453 round 2 (medium): once the drop-in may be written, a dependency, timer or operator start runs this
+# build, so its directory and tags are kept (INSTALLED) from here on unless the halt proves the stop after its last reload.
+INSTALLED=1
 { mkdir -p "$(dirname "$DROPIN" 8>&- 9>&-)" 8>&- 9>&- \
   && printf '[Service]\nExecStart=\nExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock %s/node %s/app/dist/sandboxd-main.js\nRestart=no\nRestartForceExitStatus=\n' "$NEWB" "$NEWB" > "$DROPIN.tmp" \
   && mv -fT "$DROPIN.tmp" "$DROPIN" 8>&- 9>&-; } 2>/dev/null || fail unit
@@ -408,7 +411,6 @@ while IFS= read -r line; do
   case "$line" in Restart=*) pr="${line#Restart=}"; nr=$((nr + 1)) ;; RestartForceExitStatus=*) pf="${line#*=}"; nf=$((nf + 1)) ;; esac
 done <<<"$policy"
 [ "$nr" = 1 ] && [ "$nf" = 1 ] && [ "$pr" = no ] && [ -z "$pf" ] || fail restart-policy
-INSTALLED=1
 sc start devos-sandboxd || fail start
 # One snapshot of the running invocation: active and running, a main PID and an invocation id.
 live() {
@@ -554,7 +556,14 @@ STAGE=""
 # there was none) and proved; one that does not name this build was not changed. A put-back that cannot be proved keeps
 # this build's directory and tags (KEEP) and fails `record-unproven`, so a build a record may name is never removed.
 unrecord() {
-  printf '%s\n' "$BUILD" | cmp -s - "$REC" 8>&- 9>&- || return 0
+  # Only a positive answer is proof. Our rename only ever leaves a regular file (never a link), so anything else at the
+  # path (nothing, a link, a directory) was not renamed onto, nor is a regular file `cmp` answers "differs" (1) for; a read
+  # error (2, or a killed `cmp`) proves nothing, so the build is kept.
+  local c
+  { [ ! -f "$REC" ] || [ -L "$REC" ]; } && return 0
+  printf '%s\n' "$BUILD" | cmp -s - "$REC" 8>&- 9>&-; c=$?
+  [ "$c" = 1 ] && return 0
+  [ "$c" = 0 ] || { KEEP=1; STAGE="$ROOT/builds/$BUILD"; return 1; }
   if [ -n "$PREV_BUILD" ]; then
     { rm -f "$REC.tmp" 8>&- 9>&- && printf '%s\n' "$PREV_BUILD" > "$REC.tmp" && mv -fT "$REC.tmp" "$REC" 8>&- 9>&-; } 2>/dev/null || true
     { [ -f "$REC" ] && [ ! -L "$REC" ] && printf '%s\n' "$PREV_BUILD" | cmp -s - "$REC" 8>&- 9>&-; } && return 0

@@ -156,7 +156,9 @@ if [ "$1" = is-active ]; then
 fi
 # FAIL_LATE_RELOAD: a reload after the unit file is gone fails; a reload that works then marks the unit unloadable.
 if [ "$1" = daemon-reload ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && [ -e "${dir}/enabled" ]; then [ -n "$FAIL_LATE_RELOAD" ] && exit 1; touch "${dir}/reloaded"; [ -n "$ACTIVE_AFTER_HALT" ] && touch "${dir}/active"; fi
-# ACTIVE_AFTER_HALT (Codex PR453-r1 (1)): a dependency starts the launcher again between the halt's stop and its reload.
+# ACTIVE_AFTER_HALT (Codex PR453-r1 (1)): a dependency starts the launcher again by the halt's reload (after its first stop proof).
+# ACTIVE_AFTER_HALT=any: the same at a halt before anything started (the drop-in naming this build was already loaded).
+if [ "$1" = daemon-reload ] && [ "$ACTIVE_AFTER_HALT" = any ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ]; then touch "${dir}/active"; fi
 [ "$1" = disable ] && rm -f "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"
 if [ "$1" = show ]; then
   # Restart (Codex PR432-r1 (1)): \`no\` while the install's runtime drop-in is there; RESTART_POLICY forces the answer.
@@ -1771,6 +1773,15 @@ test("AT16b/AT16w (Codex PR453-r1): the halt proves the stop after its last relo
   assert.equal(again.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halt-unproven\n");
   assert.ok(!releasedOwnTags(again.calls));
   assert.equal(readdir(path.join(again.root, "builds")).length, 2);
+  // Pre-review of round 2 (medium): a halt from `restart-policy`, after the drop-in naming this build was loaded, that cannot
+  // prove the stop keeps the build and its tags too.
+  const early = setup({ PRE_POLICY: "Restart=always\\nRestartForceExitStatus=\\n", ACTIVE_AFTER_HALT: "any" }, seedPrevious);
+  assert.equal(early.r.stderr, "sandboxd-install-failed restart-policy\nsandboxd-install-halt-unproven\n");
+  assert.ok(!releasedOwnTags(early.calls));
+  assert.equal(readdir(path.join(early.root, "builds")).length, 2);
+  const proved = setup({ PRE_POLICY: "Restart=always\\nRestartForceExitStatus=\\n" }, seedPrevious);
+  assert.equal(proved.r.stderr, "sandboxd-install-failed restart-policy\nsandboxd-install-halted\n");
+  assert.deepEqual(readdir(path.join(proved.root, "builds")), [PREV]);
   // (2) The record's rename took effect but mv failed: the record is put back (removed on a first install), `current` too.
   for (const previous of [true, false]) {
     const s = setup({ RECORD_MV_LATE: "1" }, previous ? seedPrevious : () => {});
