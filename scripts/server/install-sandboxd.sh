@@ -118,7 +118,9 @@ cleanup() {
   # Pre-review of c2-b-ii-a-1b-i-s (low 2): the launcher's build image is this run's own tag too, released with the others.
   if [ -n "$BUILD" ]; then d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
-  [ -z "$STAGE" ] || rm -rf "$STAGE" 2>/dev/null
+  # Design note "No line the installer prints can block" (pre-review low): the group's fd 2 also takes the shell's own
+  # job-status line if `rm` alone is killed, which would otherwise be a blocking write with the signals ignored.
+  [ -z "$STAGE" ] || { rm -rf "$STAGE"; } 2>/dev/null
 }
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
 STAGE=""
@@ -255,7 +257,7 @@ BUILD=""
 # Same design note (Codex PR442-r3): the last removal, like the EXIT trap's, runs with INT, TERM and HUP ignored (and so
 # ignored in `rm` too), so no signal can leave half a build directory; from here the run only reports and exits 0.
 trap '' INT TERM HUP
-rm -rf "$STAGE" 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
+{ rm -rf "$STAGE"; } 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
 STAGE=""
 # Codex PR444-r1: nothing that can block runs with the signals ignored while the install lock is held. The lock is released
 # first (the run's work is done), and the success line is written by a time-limited external `printf` (as 1b-i-t had it,

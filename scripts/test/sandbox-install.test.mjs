@@ -560,7 +560,8 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
   const src = readFileSync(SCRIPT, "utf8");
   const first = src.split("\n").find((l) => l.startsWith("trap "));
   // The startup trap, run exactly as the script has it, then signalled: plain, full and closed stderr.
-  const body = `${first}\nkill -TERM $$\nsleep 30\nexit 0\n`;
+  // Its only window in the script is after `set -euo pipefail` and `trap '' PIPE`, so the body has both (pre-review nit).
+  const body = `${first}\nset -euo pipefail\ntrap '' PIPE\nkill -TERM $$\nsleep 30\nexit 0\n`;
   const run = (pre) => {
     const t0 = Date.now();
     const r = spawnSync("bash", ["-c", `${pre}exec bash -c "$0"`, body], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
@@ -587,6 +588,10 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
   // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
   const calls = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\bdigest ghcr/.test(l));
   assert.equal(calls.length, 2);
+  // Every removal of the build directory runs in a group whose fd 2 is /dev/null (the shell's job-status line included).
+  const rms = src.split("\n").filter((l) => !/^\s*#/.test(l) && /rm -rf "\$STAGE"/.test(l));
+  assert.equal(rms.length, 2);
+  for (const l of rms) assert.match(l, /\{ rm -rf "\$STAGE"; \} 2>\/dev\/null/, l);
   for (const l of calls) assert.match(l, /^[A-Z]+="\$\(digest ghcr\.io\/devos\/sandbox-(agent|egress)\)" \|\| fail no-local-digest$/);
 });
 
