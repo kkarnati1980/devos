@@ -53,6 +53,12 @@ fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; [ "$HALT" = 0 ]
 # fixed line. It is never held or re-armed (design note "Cleanup is named before the step that makes it, and runs where
 # no signal can stop it", below).
 trap 'fail interrupted' INT TERM HUP
+# Design note "The shell never writes to stderr" (Codex PR444-r3, after PR444-r1, its pre-review and PR444-r2): from here
+# on the shell's own fd 2 is /dev/null, so nothing bash writes by itself (a job-status line for a signalled child, an
+# errexit or redirection diagnostic) can block on a full stderr pipe. The real stderr lives only as fd 8, and only `say`
+# (a time-limited external `printf`) writes there. `say`, `fail` and the failing trap are armed above, before this line, so
+# no signal finds a trap whose line would go to /dev/null.
+exec 2>/dev/null || true
 
 # Base images, resolved in CI on 8 Dec 2026 (M3.1 build record, c2-b-ii-a): multi-arch index digests.
 readonly NODE_SLIM='node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb'
