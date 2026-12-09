@@ -14,6 +14,7 @@ test("AT13 (b1-i) bad input is refused with typed errors before any caller value
 
   // The lane role list equals the router's (the M1.1 enum, AT8).
   assert.deepEqual([...LANE_ROLES], [...ROLES]);
+  assert.equal(Object.isFrozen(LANE_ROLES), true, "an exported list is frozen (AT10)");
 
   // Ids: letters, digits, . _ -, at most 200, never starting with a separator.
   assert.equal(id("p-1.a_b", "id"), "p-1.a_b");
