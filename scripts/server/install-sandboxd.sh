@@ -23,8 +23,10 @@
 
 # Codex PR442-r1: the very first command arms a self-contained trap (no function needed), so a signal before `fail` exists
 # still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a dead stderr changes nothing; pre-review low); the
-# `fail` trap below replaces it.
-trap 'trap "" PIPE; printf "%s\n" "sandboxd-install-failed interrupted" >&2 2>/dev/null; exit 1' INT TERM HUP
+# `fail` trap below replaces it. Codex PR444-r2: its line is written like every other one, by a time-limited external
+# `printf` (fd 3 carries stderr into the group, whose own fd 2, and so the shell's job-status line, is /dev/null), so a
+# full stderr pipe cannot hold a signalled run either. No line the installer prints is a builtin write.
+trap 'trap "" PIPE; { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&3; } 3>&2 2>/dev/null || true; exit 1' INT TERM HUP
 set -euo pipefail
 umask 077
 
@@ -61,7 +63,8 @@ DOCKER="${DOCKER:-docker}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 GETFACL="${GETFACL:-getfacl}"
 SOCKET_WAIT="${SANDBOXD_SOCKET_WAIT:-1800}"
-[[ "$SOCKET_WAIT" =~ ^(0|[1-9][0-9]{0,5})$ ]] || { printf '%s\n' "sandboxd-install-failed setup" >&2 2>/dev/null; exit 1; }
+# Design note "No line the installer prints can block": the fixed line goes through `fail` (and so `say`), not a builtin write.
+[[ "$SOCKET_WAIT" =~ ^(0|[1-9][0-9]{0,5})$ ]] || fail setup
 SOCKET="$P/run/devos-sandbox/sandbox.sock"
 UNIT="$P/etc/systemd/system/devos-sandboxd.service"
 WANTS="$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"
@@ -116,7 +119,7 @@ halt() {
   local stop_ok=0 load rc
   if stopped; then INSTALLED=0; stop_ok=1; fi
   sc disable devos-sandboxd
-  rm -f "$UNIT" "$UNIT.tmp" "$WANTS" "$DROPIN" "$DROPIN.tmp" 2>/dev/null
+  { rm -f "$UNIT" "$UNIT.tmp" "$WANTS" "$DROPIN" "$DROPIN.tmp"; } 2>/dev/null
   sc daemon-reload
   load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)"; rc=$?
   [ "$rc" = 0 ] || load=unanswered
@@ -173,10 +176,12 @@ cleanup() {
     [ "${#tags[@]}" = 0 ] || d 60 rmi "${tags[@]}" >/dev/null 2>&1 || true
   fi
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
+  # Design note "No line the installer prints can block" (pre-review low): the group's fd 2 also takes the shell's own
+  # job-status line if `rm` alone is killed, which would otherwise be a blocking write with the signals ignored.
   # Pre-review of 1b-i-w (low 3): a build directory a launcher may still run from (a halt that could not prove its stop)
   # is kept, as its tags are.
   # A put-back that was not proved (KEEP) keeps them too: `current` may still name this build.
-  [ -z "$STAGE" ] || [ "$INSTALLED" = 1 ] || [ "$KEEP" = 1 ] || rm -rf "$STAGE" 2>/dev/null
+  [ -z "$STAGE" ] || [ "$INSTALLED" = 1 ] || [ "$KEEP" = 1 ] || { rm -rf "$STAGE"; } 2>/dev/null
 }
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
 STAGE=""
@@ -335,7 +340,7 @@ if [ -e "$RUNDIR" ] || [ -L "$RUNDIR" ]; then
 fi
 acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
 [ -z "${acl//[[:space:]]/}" ] || fail run-default-acl
-rm -f "$SOCKET" 2>/dev/null || fail stop
+{ rm -f "$SOCKET"; } 2>/dev/null || fail stop
 # "Boot starts only a proved install" (PR434-r1 (2)): the wants link is gone, and proved gone, until the proof; `enable` runs
 # after it.
 { rm -f "$WANTS" && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ]; } 2>/dev/null || fail unit
@@ -442,7 +447,7 @@ unswitch() {
     got="$(readlink "$CUR" 2>/dev/null && printf x)" || got=""
     [ "$got" = "$PREV_CUR"$'\n'x ] || { KEEP=1; return 1; }
   else
-    rm -f "$CUR" 2>/dev/null || true
+    { rm -f "$CUR"; } 2>/dev/null || true
     { [ ! -e "$CUR" ] && [ ! -L "$CUR" ]; } || { KEEP=1; return 1; }
   fi
   STAGE="$ROOT/builds/$BUILD"
@@ -457,7 +462,7 @@ HALT=0
 for old in "$ROOT/builds"/* "$ROOT/builds"/.[!.]* "$ROOT/builds"/..?*; do
   [ "$old" = "$ROOT/builds/$BUILD" ] && continue
   [ -e "$old" ] || [ -L "$old" ] || continue
-  if [ -d "$old" ] && [ ! -L "$old" ]; then rm -rf "$old" 2>/dev/null || true; else rm -f "$old" 2>/dev/null || true; fi
+  if [ -d "$old" ] && [ ! -L "$old" ]; then { rm -rf "$old"; } 2>/dev/null || true; else { rm -f "$old"; } 2>/dev/null || true; fi
 done
 if [ -n "$PREV_BUILD" ] && [ "$PREV_BUILD" != "$BUILD" ]; then
   d 60 rmi "ghcr.io/devos/sandbox-agent:$PREV_BUILD" "ghcr.io/devos/sandbox-egress:$PREV_BUILD" >/dev/null 2>&1 || true

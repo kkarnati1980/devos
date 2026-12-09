@@ -704,6 +704,54 @@ test("AT16v (Codex PR444-r1, same class in `fail`): a full stderr pipe whose rea
   assert.match(readFileSync(SCRIPT, "utf8"), /^say\(\) \{ \{ timeout --kill-after=1 5 printf '%s\\n' "\$1" >&8; \} 2>\/dev\/null \|\| true; \}$/m);
 });
 
+test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a signal with a full stderr still exits 1 quickly", { timeout: 60_000 }, () => {
+  const src = readFileSync(SCRIPT, "utf8");
+  const first = src.split("\n").find((l) => l.startsWith("trap "));
+  // The startup trap, run exactly as the script has it, then signalled: plain, full and closed stderr.
+  // Its only window in the script is after `set -euo pipefail` and `trap '' PIPE`, so the body has both (pre-review nit).
+  const body = `${first}\nset -euo pipefail\ntrap '' PIPE\nkill -TERM $$\nsleep 30\nexit 0\n`;
+  const run = (pre) => {
+    const t0 = Date.now();
+    const r = spawnSync("bash", ["-c", `${pre}exec bash -c "$0"`, body], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+    if (r.error) throw new Error(`startup-trap run did not finish: ${r.error.code ?? r.error.message}`);
+    return { r, ms: Date.now() - t0 };
+  };
+  const plain = run("");
+  assert.equal(plain.r.status, 1);
+  assert.equal(plain.r.stderr, "sandboxd-install-failed interrupted\n");
+  const full = run("exec 2> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero >&2 2>/dev/null & sleep 1; ");
+  assert.equal(full.r.status, 1);
+  // The reader holds the pipe for 30 s; a blocked builtin write would last that long (5 s limit, 1 s kill-after).
+  assert.ok(full.ms < 20_000, `took ${full.ms} ms`);
+  const closed = run("exec 2>&-; ");
+  assert.equal(closed.r.status, 1);
+  // By source, the whole class: every `printf` outside a command substitution the installer reads itself is a
+  // time-limited external one (the two exceptions write only into `$(…)`: `real_is`'s sentinel and `pick`'s answer).
+  const lines = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\bprintf\b/.test(l));
+  for (const l of lines) {
+    const bare = l.replace(/timeout --kill-after=1 5 printf/g, "");
+    if (!/\bprintf\b/.test(bare)) continue;
+    // 1b-i-w: the safe forms, none of which can block: a sentinel `printf x` inside `$(…)` (`realpath`/`readlink`); a short
+    // `printf` piped into the installer's own `cmp -s -`; a `printf` into a regular `.tmp` file; and a function's answer
+    // (`digest`, `live`) whose function is only ever called inside `$(…)` (checked below).
+    const safe = [/\$\((realpath -e|readlink) "[^"]+" 2>\/dev\/null && printf x\)/, /printf '[^']*' [^|>]*\| cmp -s - /, /printf '[^']*'( "\$[A-Z_]+")+ > "\$[A-Z_]+\.tmp"/, /^  printf '%s' "\$pick"$/, /^  printf '%s %s' "\$pid" "\$inv"$/];
+    assert.ok(safe.some((re) => re.test(l)), l);
+  }
+  // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
+  const calls = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\bdigest ghcr/.test(l));
+  assert.equal(calls.length, 2);
+  // Every removal of the build directory runs in a group whose fd 2 is /dev/null (the shell's job-status line included).
+  // 1b-i-w: every `rm` the installer runs itself (not a Docker `d … rm`) is the first command of such a group.
+  const rms = src.split("\n").filter((l) => !/^\s*#/.test(l) && /(^|[^a-z-])rm -/.test(l.replace(/\bd \d+ (network )?rm -f/g, "")));
+  assert.ok(rms.some((l) => /\{ rm -rf "\$STAGE"; \} 2>\/dev\/null/.test(l)));
+  for (const l of rms) for (const m of l.replace(/\bd \d+ (network )?rm -f/g, "").matchAll(/(.)?\s*rm -/g)) assert.equal(m[1], "{", l);
+  for (const l of calls) assert.match(l, /^[A-Z]+="\$\(digest ghcr\.io\/devos\/sandbox-(agent|egress)\)" \|\| fail no-local-digest$/);
+  // 1b-i-w: `live` too is only ever called inside a command substitution.
+  const lives = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\blive\b/.test(l) && !/^live\(\) \{/.test(l));
+  assert.ok(lives.length > 0);
+  for (const l of lives) assert.ok(!/\blive\b/.test(l.replace(/\$\(live\)/g, "")), l);
+});
+
 // Design note "One boundary for signals, one rule for paths" (M3.1, after Codex PR437-r3).
 test("AT16v (Codex PR437-r3 (1)): a signal before the lock or during the `builds` checks fails `interrupted` with nothing left", { timeout: 60_000 }, () => {
   for (const env of [{ KILL_AT_ROOT: "1" }, { KILL_AT_BUILDS: "1" }]) {
