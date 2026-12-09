@@ -49,7 +49,7 @@ test("AT13 (b1-i) bad input is refused with typed errors before any caller value
     [rec("r1", { extra: 1 })], [{ ...rec("r1"), get model() { calls++; return "m"; } }],
     [rec("r1", { errors: "boom" })], [rec("r1", { errors: [1] })], [rec("r1", { artifacts: [null] })],
     [], // every end carries its run (rule 16e, Codex PR448-r1)
-    new Array(10_001).fill(0).map((_, i) => rec(`r${i}`)), // past the per-module run ids the lanes keep (rule 16e)
+    new Array(10_001).fill(0).map((_, i) => rec(`r${i}`)), // past the boundary's 10 000-run limit (rule 16e)
   ]) {
     assert.throws(() => readHistory(bad), code("bad_input"));
   }

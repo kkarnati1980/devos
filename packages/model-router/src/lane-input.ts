@@ -18,7 +18,7 @@ const STATUSES: readonly string[] = ["succeeded", "failed", "limit_hit", "cancel
 export const ROLES: readonly string[] = Object.freeze(["chief", "analyst", "architect", "builder", "tester", "reviewer", "release", "maintainer"]);
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
-/** A task's history: at most the run ids the lanes keep per module (rule 16e), so a task the lanes accept is never refused here. */
+/** A task's history: at most 10 000 runs, this boundary's own limit (rule 16e); b1-ii keeps at least this many run ids per module. */
 const MAX_HISTORY = 10_000;
 /** Rule 16e: the boundary checks types, never content size; errors, diffs and artifacts are bounded by the router (rule 6). */
 const UNBOUNDED = Number.MAX_SAFE_INTEGER;
