@@ -189,6 +189,32 @@ test("AT12 pause causes are kept apart, a raised run limit survives a pause, and
   assert.deepEqual(ro.lane.paused, []);
   assert.deepEqual(startNext(ro.lane).assignments, [], "no ready module is left unassigned");
 
+  // A budget stop is project state: re-opening or cancelling the module that hit it does not lift it.
+  lane = startNext(openPhase(project("p10"), { modules: [mod("a"), mod("b"), mod("c"), mod("d")] }, { lanes: 3 })).lane;
+  lane = runEnded(lane, task("a"), [budget("u9")]).lane;
+  lane = runEnded(lane, task("b"), [failed("f9")]).lane; // waits on the pause
+  let k2 = contractReopened(lane, "a");
+  assert.deepEqual(k2.actions, [{ type: "next_ready" }]);
+  assert.deepEqual(k2.lane.paused, ["budget_exceeded"]);
+  assert.deepEqual(startNext(k2.lane).assignments, [], "the project stays paused");
+  const cx = runEnded(lane, task("a"), [budget("u9"), { runId: "x9", status: "cancelled", model: "claude-sonnet-5-5", errorType: "cancelled" }]);
+  assert.deepEqual(cx.lane.paused, ["budget_exceeded"]);
+  // Only resolving the budget lifts it: b is decided again and free lanes are filled.
+  const rb = resume(k2.lane, "budget_exceeded");
+  assert.deepEqual(rb.actions, [{ type: "redecide", moduleId: "b", pauseCleared: false }, { type: "next_ready" }]);
+  assert.deepEqual(rb.lane.paused, []);
+
+  // A late duplicate of a stopped end, after the module's next run was queued, is ignored.
+  lane = startNext(openPhase(project("p11"), plan)).lane;
+  lane = runEnded(lane, task("a"), [budget("u7")]).lane;
+  const rr = resume(lane, "budget_exceeded");
+  const q2 = runEnded(rr.lane, task("a"), [budget("u7")], undefined, { pauseCleared: true });
+  assert.deepEqual(q2.actions.map((x) => [x.type, x.attempt]), [["queue_run", 1]]);
+  const late = runEnded(q2.lane, task("a"), [budget("u7")]);
+  assert.deepEqual(late.actions, []);
+  assert.equal(late.lane, q2.lane, "the duplicate neither re-opens the stop nor marks the running module idle");
+  assert.deepEqual(contractReopened(q2.lane, "a").actions, [{ type: "cancel_run", moduleId: "a" }, { type: "next_ready" }], "its run in flight is still cancelled");
+
   // A KK comment on an idle (paused) module: no run is in flight, so it is held at once, with no cancel_run.
   lane = runEnded(startNext(openPhase(project("p2"), plan)).lane, task("a"), [budget("u2")]).lane;
   const k = contractReopened(lane, "a");
