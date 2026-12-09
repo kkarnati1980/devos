@@ -60,6 +60,21 @@ if [ "$1" = image ] && [ -n "$KILL_SUBSHELL" ]; then case "$KILL_SUBSHELL:$4" in
 if [ "$1" = build ] && [ -n "$KILL_AT_BUILD" ]; then kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1; fi
 if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) exit 1 ;; esac; fi
 [ "$1" = network ] && [ -n "$FAIL_NET" ] && exit 1
+# The restart sweep a halt runs (c2-b-ii-a-1b-ii). The launcher's Docker driver passes no environment, so the case is read
+# from files setup writes: sweep-id names one labelled container, sweep-fail fails its listing, sweep-hang makes the
+# listing hang (its sleep pid in hang.pid). Each listing records its process group and its parent (the sweep's node).
+if [ "$1" = ps ]; then
+  echo "$(cut -d' ' -f5 /proc/$$/stat) $PPID" >> "${dir}/sweep-pgid"
+  [ -e "${dir}/sweep-fail" ] && exit 1
+  if [ -e "${dir}/sweep-hang" ]; then sleep 300 & echo $! > "${dir}/hang.pid"; wait; fi
+  # sweep-stray: the listing leaves a background child behind and exits (only the group kill at the sweep's end reaches it).
+  if [ -e "${dir}/sweep-stray" ]; then sleep 300 >/dev/null 2>&1 & echo $! > "${dir}/stray.pid"; fi
+  [ -e "${dir}/sweep-id" ] && cat "${dir}/sweep-id"
+  exit 0
+fi
+if [ "$1" = rm ] && [ -e "${dir}/sweep-id" ] && [ "$3" = "$(cat "${dir}/sweep-id")" ]; then echo "$(cut -d' ' -f5 /proc/$$/stat) $PPID" >> "${dir}/sweep-pgid"; exit 0; fi
+if [ "$1" = network ] && [ "$2" = ls ]; then exit 0; fi
+if [ "$1" = inspect ] && [ "$3" = container ]; then echo "$(cut -d' ' -f5 /proc/$$/stat) $PPID" >> "${dir}/sweep-pgid"; printf '%s 11111111-2222-4333-8444-555555555555 "2026-12-08T10:00:00Z"\n' "$(cat "${dir}/sweep-id")"; exit 0; fi
 case "$1" in
   cp)
     case "$2" in
@@ -303,6 +318,10 @@ exec ${REAL_DIRNAME} "$@"
     chmodSync(path.join(bin, f), 0o755);
   }
   for (const f of ["docker", "getfacl", "busctl", "systemctl", "mkdir", "realpath", "dirname", "mv", "rm"]) chmodSync(path.join(bin, f), 0o755);
+  if (env.SWEEP_ID) writeFileSync(path.join(dir, "sweep-id"), `${env.SWEEP_ID}\n`);
+  if (env.SWEEP_FAIL) writeFileSync(path.join(dir, "sweep-fail"), "");
+  if (env.SWEEP_HANG) writeFileSync(path.join(dir, "sweep-hang"), "");
+  if (env.SWEEP_STRAY) writeFileSync(path.join(dir, "sweep-stray"), "");
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
@@ -1802,4 +1821,66 @@ test("AT16b/AT16w (Codex PR453-r1): the halt proves the stop after its last relo
   assert.notEqual(named, PREV);
   assert.ok(readdir(path.join(stuck.root, "builds")).includes(named));
   assert.ok(!stuck.calls.some((c) => c.startsWith("docker rmi") && c.includes(`sandbox-agent:${named}`)));
+});
+
+test("AT16r (c2-b-ii-a-1b-ii): a halt after a proved stop reaps the stopped launcher's runs with its restart sweep, in a process group of its own", { timeout: 120_000 }, () => {
+  const ID = "d".repeat(64);
+  const { r, calls, unit, dir } = setup({ NO_SOCKET: "1", SWEEP_ID: ID, SANDBOXD_REAP_LIMIT: "97" }, seedPrevious);
+  assert.equal(r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halted\n");
+  // The watchdog of a sweep that ended by itself is killed with it, not left to sleep out its limit.
+  assert.equal(spawnSync("pgrep", ["-f", "reap-watchdog [0-9]+ 97$"], { encoding: "utf8" }).stdout.trim(), "", "no watchdog is left");
+  const at = (re) => calls.findIndex((c) => re.test(c));
+  // The sweep runs after the second stop proof, which follows the halt's last reload (the unit is already gone).
+  assert.ok(at(/^docker ps -a -q --no-trunc --filter label=io\.devos\.sandbox\.run$/) > calls.lastIndexOf("systemctl daemon-reload"));
+  assert.ok(at(/^docker ps -a -q /) > calls.lastIndexOf("systemctl is-active devos-sandboxd"));
+  assert.ok(calls.includes(`docker inspect --type container --format {{.Id}} {{index .Config.Labels "io.devos.sandbox.run"}} {{json .Created}} ${ID}`));
+  assert.ok(calls.includes(`docker rm -f ${ID}`), calls.filter((c) => c.startsWith("docker")).slice(-6).join("\n"));
+  assert.ok(calls.some((c) => /^docker network ls -q --no-trunc --filter label=io\.devos\.sandbox\.run$/.test(c)));
+  assert.ok(!existsSync(unit));
+  // Design note "Nothing the halt starts outlives it": each sweep Docker call runs in the group its node leads (setsid did
+  // not fork, and the driver did not detach the call into a group of its own).
+  const groups = readFileSync(path.join(dir, "sweep-pgid"), "utf8").trim().split("\n").map((l) => l.split(" "));
+  assert.ok(groups.length >= 3, "the listing, the inspection and the removal each record their group");
+  for (const [pgid, ppid] of groups) assert.equal(pgid, ppid, "the Docker call is in the group its node leads");
+  // A sweep that is not complete says so with its own fixed line, and the halt still finishes.
+  const bad = setup({ NO_SOCKET: "1", SWEEP_FAIL: "1" }, seedPrevious);
+  assert.equal(bad.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-unswept\nsandboxd-install-halted\n");
+  assert.equal(bad.r.status, 1);
+  // A stop that was never proved sweeps nothing: that launcher may still run, and it still owns its runs.
+  for (const env of [{ SYSTEMCTL_FAIL: "stop", SWEEP_ID: ID }, { NO_SOCKET: "1", FAIL_SECOND_STOP: "1", SWEEP_ID: ID }]) {
+    const u = setup(env, seedPrevious);
+    assert.equal(u.r.status, 1, JSON.stringify(env));
+    assert.ok(!u.calls.some((c) => c.startsWith("docker ps")), JSON.stringify(env));
+    assert.ok(!u.calls.includes(`docker rm -f ${ID}`), JSON.stringify(env));
+  }
+});
+
+test("AT16r (c2-b-ii-a-1b-ii): a sweep that hangs is ended at its limit with its whole group, and nothing it started outlives the installer", { timeout: 120_000 }, () => {
+  const t0 = Date.now();
+  const { r, dir } = setup({ NO_SOCKET: "1", SWEEP_HANG: "1", SANDBOXD_REAP_LIMIT: "3" }, seedPrevious);
+  assert.equal(r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-unswept\nsandboxd-install-halted\n");
+  assert.ok(Date.now() - t0 < 30_000, "the hung Docker call (300 s) did not hold the halt");
+  const pid = Number(readFileSync(path.join(dir, "hang.pid"), "utf8"));
+  const alive = (p) => { try { return !/^\d+ \(.*\) Z/.test(readFileSync(`/proc/${p}/stat`, "utf8")); } catch { return false; } };
+  // The hung call's own child (a grandchild of the sweep's node) is killed with the group, not left to finish later.
+  const until = Date.now() + 5_000;
+  while (alive(pid) && Date.now() < until) spawnSync("sleep", ["0.1"]);
+  assert.ok(!alive(pid), "the hung Docker call's child is gone");
+  // The watchdog is killed when the sweep ends.
+  const left = spawnSync("pgrep", ["-f", `reap-watchdog [0-9]+ 3$`], { encoding: "utf8" }).stdout.trim();
+  assert.equal(left, "", "no watchdog is left");
+  // A listing that exits but leaves a child behind: the group kill when the sweep ends reaches it at once (not the
+  // watchdog, whose limit here is 97 s).
+  const stray = setup({ NO_SOCKET: "1", SWEEP_STRAY: "1", SANDBOXD_REAP_LIMIT: "97" }, seedPrevious);
+  assert.equal(stray.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halted\n");
+  const spid = Number(readFileSync(path.join(stray.dir, "stray.pid"), "utf8"));
+  const until2 = Date.now() + 5_000;
+  while (alive(spid) && Date.now() < until2) spawnSync("sleep", ["0.1"]);
+  assert.ok(!alive(spid), "the listing's stray child is killed with the sweep's group");
+  // A limit that is not a whole number of seconds is refused before anything is stopped.
+  for (const bad of ["0", "x", "-1", "05"]) {
+    const s = setup({ SANDBOXD_REAP_LIMIT: bad }, seedPrevious);
+    assert.equal(s.r.stderr, "sandboxd-install-failed setup\n", bad);
+    assert.ok(!s.calls.includes("systemctl stop devos-sandboxd"), bad);
+  }
 });

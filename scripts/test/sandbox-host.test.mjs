@@ -583,3 +583,19 @@ test("c2-b-ii-a-1 (Codex PR426-r1 (3)): a symlinked key root is never swept or f
   assert.ok(existsSync(path.join(outside, run(2), "precious")), "nothing under the link's target was removed");
   assert.equal(existsSync(s.paths.socket), false);
 });
+
+test("AT16r (c2-b-ii-a-1b-ii): dockerCli with inGroup runs the call in the caller's own process group and still ends it at its timeout", { timeout: 20_000 }, async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "devos-ingroup-"));
+  try {
+    const bin = path.join(dir, "docker");
+    writeFileSync(bin, '#!/bin/sh\ncase "$1" in\n  pgid) cut -d" " -f5 /proc/$$/stat ;;\n  sleep) exec sleep 30 ;;\nesac\n');
+    chmodSync(bin, 0o755);
+    const own = readFileSync("/proc/self/stat", "utf8").replace(/^.*\) /, "").split(" ")[2];
+    const inGroup = dockerCli(bin, undefined, { inGroup: true });
+    assert.equal((await inGroup(["pgid"], 5_000)).stdout.trim(), own, "the call is in the caller's group");
+    assert.notEqual((await dockerCli(bin)(["pgid"], 5_000)).stdout.trim(), own, "the default call is detached into a group of its own");
+    const t0 = Date.now();
+    assert.deepEqual(await inGroup(["sleep"], 300), { code: null, stdout: "", timeout: true });
+    assert.ok(Date.now() - t0 < 5_000);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

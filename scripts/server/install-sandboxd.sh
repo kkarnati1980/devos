@@ -15,10 +15,11 @@
 #      launcher is this build's own by `/proc/<pid>/exe` and `cmdline`, then switches `current` to it by one rename,
 #      removes the drop-in, enables the unit, writes the record, and sweeps every other build directory (AT16w).
 # Every failure after the stop halts (AT16b): the unit is stopped, disabled and removed; `current` is never switched by a
-# failed proof, so it keeps naming the last proved build. Success prints `sandboxd-install-ok agent=<digest> egress=<digest>`.
+# failed proof, so it keeps naming the last proved build. After a proved stop the halt runs this build's restart sweep in a
+# process group of its own, killed as a whole when it ends (AT16r, c2-b-ii-a-1b-ii). Success prints `sandboxd-install-ok agent=<digest> egress=<digest>`.
 # Decision B: a /run that carries a default ACL, or a host without getfacl (or without busctl and its system bus), is refused before anything is built.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker.
-# SANDBOXD_PREFIX (which also prefixes /proc), DOCKER, SYSTEMCTL, GETFACL, BUSCTL and SANDBOXD_SOCKET_WAIT exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
+# SANDBOXD_PREFIX (which also prefixes /proc), DOCKER, SYSTEMCTL, GETFACL, BUSCTL, SANDBOXD_SOCKET_WAIT and SANDBOXD_REAP_LIMIT exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
 # Pre-review of #447 (low 3), design note "The shell never writes to stderr": a caller's exported SHELLOPTS (`xtrace` writes a
@@ -137,6 +138,46 @@ stopped() {
   state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null 8>&- 9>&-)" || true
   case "$state" in inactive|failed) return 0 ;; *) return 1 ;; esac
 }
+# c2-b-ii-a-1b-ii (Codex PR428-r2 (1) and PR428-r3 (2)), design note "A launcher this install stopped has its runs reaped by
+# this install" as amended by "Nothing the halt starts outlives it" (M3.1): after a proved stop the halt runs this build's own
+# restart sweep (every labelled container and network, at any age). The sweep's node runs in a process group made for it
+# (`setsid`, which does not fork here: a background child of this non-interactive shell never leads a group), and its Docker
+# calls stay in that group (`dockerCli`'s `inGroup`), so the whole group is killed when the sweep ends, whatever it left, and
+# by a watchdog in a session of its own at REAP_LIMIT seconds, which also holds if this shell is killed outright. Exits 0
+# only when every labelled object was listed and removed.
+REAP_PG=""
+REAP_W=""
+# Pre-review of 1b-ii (low 2): job control stays off, so `setsid` never forks and `$!` names the sweep's own group.
+set +m
+REAP_LIMIT="${SANDBOXD_REAP_LIMIT:-600}"
+reapkill() {
+  [ -z "$REAP_PG" ] || kill -KILL -- "-$REAP_PG" 2>/dev/null 8>&- 9>&-
+  [ -z "$REAP_W" ] || kill -KILL -- "-$REAP_W" 2>/dev/null 8>&- 9>&-
+  [ -z "$REAP_W" ] || wait "$REAP_W" 2>/dev/null
+  REAP_PG=""; REAP_W=""
+}
+reap() {
+  local rc
+  # OWN is this install's build directory, set once with STAGE; STAGE is cleared after the switch (the EXIT trap no longer
+  # removes the directory), OWN never is.
+  [ -n "$OWN" ] && [ -f "$OWN/node" ] && [ -f "$OWN/app/dist/index.js" ] || return 1
+  SWEEP_DOCKER="$DOCKER" setsid "$OWN/node" --input-type=module -e '
+    // Pre-review of 1b-ii (low 2): the sweep runs only as the leader of its own group and session (setsid did not fork),
+    // else the installer could not kill what it starts; any other layout is an incomplete sweep.
+    const st = (await import("node:fs")).readFileSync("/proc/self/stat", "utf8").replace(/^.*\) /, "").split(" ");
+    if (Number(st[2]) !== process.pid || Number(st[3]) !== process.pid) process.exit(4);
+    const { restartSweep, dockerCli, SWEEP_LISTING_OUTPUT } = await import(process.argv[1]);
+    const bin = process.env.SWEEP_DOCKER;
+    const r = await restartSweep({ docker: dockerCli(bin, undefined, { inGroup: true }), sweepDocker: dockerCli(bin, SWEEP_LISTING_OUTPUT, { inGroup: true }), log: () => {} });
+    process.exit(r.failed === 0 ? 0 : 3);
+  ' "$OWN/app/dist/index.js" </dev/null >/dev/null 2>&1 8>&- 9>&- &
+  REAP_PG=$!
+  setsid bash -c 'sleep "$2"; kill -KILL -- "-$1"' reap-watchdog "$REAP_PG" "$REAP_LIMIT" </dev/null >/dev/null 2>&1 8>&- 9>&- &
+  REAP_W=$!
+  wait "$REAP_PG"; rc=$?
+  reapkill
+  [ "$rc" = 0 ]
+}
 # Design note "A failed install never starts anything" (AT16b), as 1b-i-w keeps it: every failure after the stop stops the
 # unit, disables it and removes the unit, its wants link and the proof drop-in, then reports whether that was proved.
 # As 1b-i-w amends it ("boot runs only the last proved build"): the halt never touches `current`, so it keeps naming the
@@ -160,6 +201,9 @@ halt() {
     state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null 8>&- 9>&-)" || true
     case "$state" in inactive|failed) INSTALLED=0 ;; *) stop_ok=0 ;; esac
   fi
+  # 1b-ii: the restart sweep runs only after the stop is proved after the last reload; a stop that is not proved sweeps
+  # nothing, because that launcher may still run and still owns its runs.
+  if [ "$stop_ok" = 1 ]; then reap || say "sandboxd-install-unswept"; fi
   # Same note (Codex PR450-r3 (2)): `halted` also needs the proof drop-in proved gone (a link included), so a drop-in the
   # removal could not take (a directory at its path) is never reported as a clean halt.
   if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
@@ -202,6 +246,10 @@ command -v "$BUSCTL" >/dev/null 2>&1 || fail busctl-missing
 # `Version` in short JSON. `DBUS_SYSTEM_BUS_ADDRESS` is dropped (nit 3), so both reads go to the real system bus.
 bv="$(timeout --kill-after=10 30 env -u DBUS_SYSTEM_BUS_ADDRESS "$BUSCTL" --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager Version 2>/dev/null 8>&- 9>&-)" || fail busctl-missing
 [ "${bv:0:20}" = '{"type":"s","data":"' ] || fail busctl-missing
+# 1b-ii: the halt's sweep runs in a process group of its own (`setsid`), so a host without it is refused here, before
+# anything is built or stopped; the limit (a test-only override) must be a whole number of seconds.
+command -v setsid >/dev/null 2>&1 || fail setsid-missing
+case "$REAP_LIMIT" in ""|*[!0-9]*|0*) fail setup ;; esac
 
 # Staging is this install's own build directory under `$ROOT/builds` (c2-b-ii-a-1b-i-v); made after the lock (a second
 # install never removes the first one's staging).
@@ -211,6 +259,8 @@ cleanup() {
   # Pre-review of the PR428-r2 fix (low 1): nothing in the EXIT trap decides the exit status.
   set +e
   if [ "$HALT" = 1 ]; then say "sandboxd-install-failed unexpected-exit"; halt; fi
+  # 1b-ii: nothing the halt started outlives the installer (its sweep group and watchdog are killed here too).
+  reapkill
   # Codex PR426-r3 (3): only a container this install created, by its own name, is removed.
   if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
   # Pre-review of c2-b-ii-a-1b-i-s (low 2): the launcher's build image is this run's own tag, released unless already proved gone.
@@ -232,6 +282,7 @@ cleanup() {
 }
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
 STAGE=""
+OWN=""
 BUILD=""
 BUILD_TAG=1
 trap cleanup EXIT
@@ -270,6 +321,7 @@ chmod 0700 "$ROOT/builds" 2>/dev/null 8>&- 9>&- || fail setup
 # re-armed here: the failing trap armed at the top stays in force.
 [ ! -e "$ROOT/builds/$B" ] && [ ! -L "$ROOT/builds/$B" ] || fail setup
 STAGE="$ROOT/builds/$B"
+OWN="$STAGE"
 mkdir -m 0700 "$STAGE" 2>/dev/null 8>&- 9>&- || fail setup
 # PR424-r1 (3): an empty client configuration, inside the staging directory (removed on exit).
 mkdir -m 0700 "$STAGE/docker-config" 2>/dev/null 8>&- 9>&- || fail setup

@@ -46,8 +46,14 @@ function secretEnv(env: Readonly<Record<string, string>> | undefined): Record<st
  * Design note "A timeout ends the call" (pre-review c1): the child runs in its own process group, and at the timeout the
  * whole group is killed and the call settles at once. Waiting for `close` instead would wait for any grandchild that still
  * holds the output pipe, so a timed-out call could outlive its limit.
+ *
+ * `inGroup` (c2-b-ii-a-1b-ii, design note "Nothing the halt starts outlives it"): the CLI is spawned in the caller's own
+ * process group instead of a detached group of its own, so a caller that runs in a group made for it (the installer's
+ * halt sweep) can kill every Docker call with that group, even after this process has been killed and its timer is gone.
+ * The per-call limit then kills the CLI process itself. The launcher keeps the default (detached, the group killed).
  */
-export function dockerCli(bin = "docker", maxOutput = MAX_OUTPUT): DockerRun {
+export function dockerCli(bin = "docker", maxOutput = MAX_OUTPUT, opts: { inGroup?: boolean } = {}): DockerRun {
+  const inGroup = opts.inGroup === true;
   // The sweep's listing driver takes a larger cap (SWEEP_LISTING_OUTPUT); any other value is the default 64 KiB.
   const cap = Number.isSafeInteger(maxOutput) && maxOutput > 0 && maxOutput <= SWEEP_LISTING_OUTPUT ? maxOutput : MAX_OUTPUT;
   return (argv, timeoutMs, secrets) => new Promise((resolve) => {
@@ -61,7 +67,7 @@ export function dockerCli(bin = "docker", maxOutput = MAX_OUTPUT): DockerRun {
     // CLI configuration can never redirect a run's calls (and its proxy token) to another daemon. Design note "Secrets
     // reach Docker by name, never by value" (Codex PR387-r3, medium): the step's secret values travel in the child's
     // environment, which /proc shows to its owner only; the argv, which any local user can read, holds only their names.
-    const child = spawn(bin, argv, { stdio: ["ignore", "pipe", "ignore"], detached: true,
+    const child = spawn(bin, argv, { stdio: ["ignore", "pipe", "ignore"], detached: !inGroup,
       env: { ...extra, PATH: "/usr/local/bin:/usr/bin:/bin", DOCKER_HOST, DOCKER_CONFIG: DOCKER_CONFIG_DIR } });
     // Codex PR376-r2 (low): the 64 KiB cap counts bytes, not decoded characters; the kept bytes are decoded once.
     const chunks: Buffer[] = [];
@@ -75,7 +81,8 @@ export function dockerCli(bin = "docker", maxOutput = MAX_OUTPUT): DockerRun {
     });
     child.stdout.on("error", () => undefined);
     t = setTimeout(() => {
-      try { if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+      if (inGroup) child.kill("SIGKILL");
+      else { try { if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); } }
       child.stdout.destroy();
       settle({ code: null, stdout: output(), timeout: true });
     }, timeoutMs);
