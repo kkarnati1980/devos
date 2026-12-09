@@ -295,4 +295,36 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   const fine = runEnded(started, task("a"), [failed("c1")], { models: { sonnet: "sonnet-x" }, deadlockAttempts: 3 });
   assert.equal(fine.actions[0].route.model, "sonnet-x");
   assert.throws(() => runEnded(started, task("a"), [failed("c1")], { models: { sonnet: "" } }), (e) => e.name === "RouterConfigError");
+
+  // An end of the module's earlier task, or of a task it is not running, is ignored once a later task runs (pre-review).
+  let m = startNext(openPhase(project("p7"), plan)).lane;
+  m = runEnded(m, task("a"), [failed("r1"), failed("r2")]).lane; // the end of [r1] alone was lost
+  m = contractReopened(m, "a").lane;
+  m = runEnded(m, task("a"), [failed("r1"), failed("r2"), { runId: "r3", status: "cancelled", model: "claude-sonnet-5-5", errorType: "cancelled" }]).lane;
+  m = startNext(contractApproved(m, "a").lane).lane;
+  const t2 = { taskId: "t2-a", moduleId: "a", role: "builder" };
+  const s1 = runEnded(m, t2, [failed("s1")]);
+  assert.deepEqual(s1.actions.map((x) => [x.type, x.attempt]), [["queue_run", 2]], "the unheld module's new task is accepted");
+  for (const late of [runEnded(s1.lane, task("a"), [failed("r1")]), runEnded(s1.lane, { ...t2, taskId: "t9-a" }, [failed("v1")])]) {
+    assert.deepEqual(late.actions, []);
+    assert.equal(late.lane, s1.lane);
+  }
+  // pauseCleared from the caller never lifts a policy stop; only its card's resume does. A repeated run limit reports once.
+  const den = runEnded(startNext(openPhase(project("p8"), plan)).lane, task("a"), [deny("d1")]).lane;
+  const forced = runEnded(den, task("a"), [deny("d1")], undefined, { pauseCleared: true });
+  assert.deepEqual(forced.actions, []);
+  assert.deepEqual(forced.lane.paused, ["policy_denied"]);
+  const lim = { runId: "m1", status: "limit_hit", model: "claude-sonnet-5-5", errorType: "timeout" };
+  const l1 = runEnded(startNext(openPhase(project("p12"), plan)).lane, task("a"), [lim]);
+  assert.deepEqual(l1.actions, [{ type: "report_limit", moduleId: "a", errorType: "timeout" }]);
+  assert.deepEqual(runEnded(l1.lane, task("a"), [lim]).actions, []);
+  // A Proxy as a config value, and a revoked Proxy anywhere, are refused with typed errors and run no trap.
+  const roleProxy = { roles: { builder: new Proxy({}, { get() { calls++; return "x"; } }) } };
+  const rev = Proxy.revocable({}, {});
+  rev.revoke();
+  for (const cfg of [roleProxy, rev.proxy, { models: rev.proxy }]) assert.throws(() => runEnded(started, task("a"), [failed("c1")], cfg), code("bad_input"));
+  assert.throws(() => runEnded(started, rev.proxy, [failed("c1")]), code("bad_input"));
+  assert.throws(() => runEnded(started, task("a"), rev.proxy), code("bad_input"));
+  assert.throws(() => openPhase(rev.proxy, plan), code("bad_input"));
+  assert.equal(calls, 0, "no Proxy trap ran");
 });
