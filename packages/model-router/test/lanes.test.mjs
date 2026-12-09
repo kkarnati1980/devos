@@ -115,7 +115,7 @@ test("AT13 no next-phase task starts while the phase's gate card is pending; pre
   assert.throws(() => runEnded(started, { ...task("a"), moduleId: "zz" }, []), code("bad_input"));
   assert.throws(() => runEnded(started, { ...task("a"), taskId: Symbol("t") }, []), code("bad_input"));
   assert.throws(() => runEnded(started, task("a"), [], undefined, { pauseCleared: "yes" }), code("bad_input"));
-  assert.throws(() => runEnded(open, task("a"), []), code("bad_state"), "a module that is not running");
+  assert.throws(() => runEnded(open, task("a"), [failed("n1")]), code("bad_state"), "a module that is not running");
   assert.throws(() => contractReopened(open, Symbol("m")), code("bad_input"));
   // Hostile history and config give typed errors; no caller object is frozen or passed on.
   const throwing = { get status() { throw new Error("boom"); } };
@@ -214,6 +214,11 @@ test("AT12 pause causes are kept apart, a raised run limit survives a pause, and
   assert.deepEqual(late.actions, []);
   assert.equal(late.lane, q2.lane, "the duplicate neither re-opens the stop nor marks the running module idle");
   assert.deepEqual(contractReopened(q2.lane, "a").actions, [{ type: "cancel_run", moduleId: "a" }, { type: "next_ready" }], "its run in flight is still cancelled");
+  // The same stop again while still stopped raises no second card; an empty history for a running module is refused.
+  const again = runEnded(lane, task("a"), [budget("u7")]);
+  assert.deepEqual(again.actions, []);
+  assert.equal(again.lane, lane);
+  assert.throws(() => runEnded(q2.lane, task("a"), []), code("bad_input"));
 
   // A KK comment on an idle (paused) module: no run is in flight, so it is held at once, with no cancel_run.
   lane = runEnded(startNext(openPhase(project("p2"), plan)).lane, task("a"), [budget("u2")]).lane;

@@ -282,6 +282,8 @@ export function runEnded(
     return freeze({ lane: mint({ ...lane, schedule: r.schedule, lastRun }), actions: [...r.actions] });
   }
   if (lane.schedule.status[moduleId] !== "running") throw new LaneError("bad_state", `module ${moduleId} is not running`);
+  // A running module's end always carries its run (M1.1 inserts the queued run row first), so an empty history is a caller error.
+  if (lastId === null) throw new LaneError("bad_input", "history must hold the ended run");
 
   // Every call decides the module afresh. A stop already resolved for it stays resolved, so a duplicate of its
   // stopped run's end cannot re-open the cause (pre-review).
@@ -309,6 +311,8 @@ export function runEnded(
       return settle(lane, { lastRun, schedule: r.schedule, idle }, r.actions);
     }
     case "paused":
+      // The same stop on the same run again (a duplicate while it is still stopped) raises no second card.
+      if (prior !== undefined && prior.cause === d.reason && lane.lastRun[moduleId] === lastId) return freeze({ lane, actions: [] });
       return settle(lane, { lastRun, idle: [...idle, { moduleId, cause: d.reason, pauseCleared: false }], budgetStopped: lane.budgetStopped || d.reason === "budget_exceeded" }, [{ type: "pause_project", projectId: lane.projectId, moduleId, reason: d.reason }]);
     case "limit_hit":
       // The module keeps its lane; once the limit is raised the wiring calls runEnded again with pauseCleared.
