@@ -1,4 +1,4 @@
-// M3.6-b1-ii acceptance tests (docs/modules/M3.6.md rules 11–17e): AT11, AT12, AT14, ADR-0012 AT12 (CR-c) offline.
+// M3.6-b1-ii acceptance tests (docs/modules/M3.6.md rules 11–17f): AT11, AT12, AT14, ADR-0012 AT12 (CR-c) offline.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as L from "../dist/lanes.js";
@@ -272,16 +272,16 @@ test("AT12 pause causes are kept apart, a raised run limit survives a pause, and
   const cx = runEnded(lane, task("a"), [budget("u9"), { runId: "x9", status: "cancelled", model: "claude-sonnet-5-5", errorType: "cancelled" }]);
   assert.equal(cx.lane, lane);
   assert.deepEqual(cx.lane.paused, ["budget_exceeded"]);
-  // A redecision of a still-stopped module is ignored whatever record it carries under the stopped run's id.
+  // Rule 17f: the stopped run reported again with another end is refused, so it can never clear the stop; the same end is ignored (rule 17e).
   for (const changed of [failed("u9"), { runId: "u9", status: "succeeded", model: "claude-sonnet-5-5" }, { runId: "u9", status: "cancelled", model: "claude-sonnet-5-5", errorType: "cancelled" }]) {
-    const ch = runEnded(lane, task("a"), [changed]);
-    assert.deepEqual(ch.actions, []);
-    assert.equal(ch.lane, lane);
+    assert.throws(() => runEnded(lane, task("a"), [changed]), code("bad_input"));
   }
+  const same = runEnded(lane, task("a"), [budget("u9")]);
+  assert.deepEqual(same.actions, []);
+  assert.equal(same.lane, lane);
   let pd = runEnded(startNext(openPhase(project("p20"), plan)).lane, task("a"), [deny("pd1")]).lane;
-  const pdc = runEnded(pd, task("a"), [failed("pd1")]);
-  assert.deepEqual(pdc.actions, []);
-  assert.deepEqual(pdc.lane.paused, ["policy_denied"], "a changed record never clears an unanswered denial");
+  assert.throws(() => runEnded(pd, task("a"), [failed("pd1")]), code("bad_input"), "a changed record never clears an unanswered denial");
+  assert.deepEqual(pd.paused, ["policy_denied"]);
   // Only resolving the budget lifts it: b is decided again and free lanes are filled.
   const rb = resume(k2.lane, "budget_exceeded", undefined, "u9");
   assert.deepEqual(rb.actions, [{ type: "redecide", moduleId: "b", pauseCleared: false }, { type: "next_ready" }]);
@@ -489,4 +489,36 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   // A configured model longer than a run record's model bound is refused, so a queued run's end is never refused.
   assert.throws(() => runEnded(started, task("a"), [failed("c1")], { models: { sonnet: "s".repeat(201) } }), code("bad_input"));
   assert.equal(runEnded(started, task("a"), [failed("c1")], { models: { sonnet: "s".repeat(200) } }).actions[0].route.model, "s".repeat(200));
+});
+
+test("AT12 a run has one end: a decided run reported again with another end is refused, and every no-op comes before a bound (rule 17f, Codex PR452-r3)", () => {
+  const plan = { modules: [mod("a")] };
+  const limit = (id) => ({ runId: id, status: "limit_hit", model: "claude-sonnet-5-5", errorType: "timeout" });
+  const deny = (id) => ({ runId: id, status: "failed", model: "claude-sonnet-5-5", errorType: "policy_denied" });
+  // A run limit waits for its redecision with pauseCleared; the same run reported as a technical failure is refused,
+  // so no run is queued before the limit is raised and the ladder does not move.
+  let lane = startNext(openPhase(project("p20"), plan)).lane;
+  const hit = runEnded(lane, task("a"), [limit("l1")]);
+  assert.deepEqual(hit.actions, [{ type: "report_limit", moduleId: "a", errorType: "timeout" }]);
+  lane = hit.lane;
+  assert.throws(() => runEnded(lane, task("a"), [failed("l1")]), code("bad_input"), "a changed end of a decided run is refused");
+  assert.throws(() => runEnded(lane, task("a"), [failed("l1")], undefined, { pauseCleared: true }), code("bad_input"));
+  const again = runEnded(lane, task("a"), [limit("l1")]);
+  assert.deepEqual(again.actions, [], "the same limit on the same run reports nothing new");
+  assert.equal(again.lane, lane);
+  const raised = runEnded(lane, task("a"), [limit("l1")], undefined, { pauseCleared: true });
+  assert.deepEqual(raised.actions.map((x) => [x.type, x.attempt]), [["queue_run", 1]], "once raised, attempt 1 runs again");
+  // An earlier run of the history is held to its decided end too, so a changed count can never move the ladder.
+  const f1 = runEnded(raised.lane, task("a"), [limit("l1"), failed("f1")]);
+  assert.deepEqual(f1.actions.map((x) => [x.type, x.attempt]), [["queue_run", 2]]);
+  assert.throws(() => runEnded(f1.lane, task("a"), [limit("l1"), { ...failed("f1"), status: "succeeded", errorType: undefined }, failed("f2")]), code("bad_input"));
+  // Codex PR452-r3 (low): at 10 000 seen runs, the redecision of an unanswered denial is still a no-op, not an error.
+  const many = Array.from({ length: 9_999 }, (_, i) => limit(`h${i}`));
+  let full = startNext(openPhase(project("p21"), plan)).lane;
+  full = runEnded(full, task("a"), [...many, deny("dz")]).lane;
+  assert.equal(Object.keys(full.seen.a).length, 10_000);
+  assert.deepEqual(full.paused, ["policy_denied"]);
+  const redo = runEnded(full, task("a"), [limit("hx"), ...many.slice(1), deny("dz")]);
+  assert.deepEqual(redo.actions, []);
+  assert.equal(redo.lane, full);
 });
