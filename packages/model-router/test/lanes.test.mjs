@@ -371,6 +371,10 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   assert.deepEqual(later2.actions, []);
   assert.equal(later2.lane, dn);
   assert.deepEqual(later2.lane.paused, ["policy_denied"]);
+  // Rule 17e (Codex PR454-r1): an unseen end that does not extend the processed runs is ignored too, never an error.
+  const alone = runEnded(dn, task("a"), [failed("dr3")]);
+  assert.deepEqual(alone.actions, []);
+  assert.equal(alone.lane, dn);
   assert.deepEqual(startNext(later2.lane).assignments, []);
   // Rule 17c (Codex PR446-r3): a budget resume names its stop. Stop A is resumed; a later stop B is not cleared by a replay of A's resume.
   let bs = startNext(openPhase(project("p16"), plan, { lanes: 2 })).lane;
@@ -454,6 +458,9 @@ test("AT12 a run has one end: a decided run reported again with another end is r
   const hl = runEnded(held, task("a"), [failed("k2")]);
   assert.deepEqual(hl.actions, []);
   assert.equal(hl.lane, held);
+  const dl = runEnded(startNext(openPhase(project("p24"), plan)).lane, task("a"), [{ runId: "s1", status: "succeeded", model: "claude-sonnet-5-5" }]).lane;
+  assert.equal(dl.schedule.status.a, "done");
+  assert.equal(runEnded(dl, task("a"), [{ runId: "s1", status: "succeeded", model: "claude-sonnet-5-5" }, failed("s2")]).lane, dl, "a done module ignores a later end");
   // Codex PR452-r3 (low): at 10 000 seen runs, the redecision of an unanswered denial is still a no-op, not an error.
   const many = Array.from({ length: 9_999 }, (_, i) => limit(`h${i}`));
   let full = startNext(openPhase(project("p21"), plan)).lane;
