@@ -355,13 +355,27 @@ export type Action =
 
 const MAX_REASON = 4000;
 
+/** Rule 10b: only the fields of the given kind are read; a deadlock's fields are read and checked only for a deadlock. */
+function readOutcome(rawOutcome: unknown): TaskOutcome {
+  const { kind } = plainObject(rawOutcome, ["kind"], "bad_input", "outcome");
+  if (kind === "done" || kind === "failed") return { kind };
+  if (kind !== "deadlocked") throw new BuildLoopError("bad_input", "outcome.kind must be done, failed or deadlocked");
+  const { cause, attempts, reason } = plainObject(rawOutcome, ["kind", "cause", "attempts", "reason"], "bad_input", "outcome");
+  if (cause !== "technical" && cause !== "non_technical") throw new BuildLoopError("bad_input", "deadlock cause must be technical or non_technical");
+  // M3.6 reports every counted failure, which can exceed the configured 1–5 threshold, so only sanity-bound it.
+  if (typeof attempts !== "number" || !Number.isInteger(attempts) || attempts < 1 || attempts > 1000) throw new BuildLoopError("bad_input", "deadlock attempts must be an integer from 1 to 1000");
+  if (typeof reason !== "string" || reason.length === 0 || reason.length > MAX_REASON) {
+    throw new BuildLoopError("bad_input", `deadlock reason must be 1–${MAX_REASON} UTF-16 code units`);
+  }
+  return { kind, cause, attempts, reason };
+}
+
 export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOutcome): { schedule: Schedule; actions: readonly Action[] } {
   const schedule = ownSchedule(input);
   knownModule(schedule, moduleId);
   if (schedule.status[moduleId] === "cancelling") {
     // Rule 15: the cancelled run's own end, whatever it reports, only completes the hold; it never moves the module.
-    const { kind } = plainObject(rawOutcome, ["kind"], "bad_input", "outcome");
-    if (kind !== "done" && kind !== "failed" && kind !== "deadlocked") throw new BuildLoopError("bad_input", "outcome.kind must be done, failed or deadlocked");
+    readOutcome(rawOutcome); // checked exactly as for a running module, so a malformed end cannot complete the hold
     const status = { ...schedule.status, [moduleId]: "held" as ModuleStatus };
     return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status }), actions: [] });
   }
@@ -369,9 +383,7 @@ export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOut
   if (schedule.status[moduleId] !== "running" || lane === -1) {
     throw new BuildLoopError("bad_state", `module ${moduleId} is not running`, { status: schedule.status[moduleId] });
   }
-  // Rule 10b: only the fields of the given kind are read; a deadlock's fields are read only for a deadlock.
-  const { kind } = plainObject(rawOutcome, ["kind"], "bad_input", "outcome");
-  const outcome = kind === "deadlocked" ? plainObject(rawOutcome, ["kind", "cause", "attempts", "reason"], "bad_input", "outcome") : { kind };
+  const outcome = readOutcome(rawOutcome);
 
   if (outcome.kind === "failed") return deepFreeze({ schedule, actions: [] }); // rule 8: the same (package-made, frozen) schedule
 
@@ -384,15 +396,7 @@ export function taskEnded(input: Schedule, moduleId: string, rawOutcome: TaskOut
     return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status, lanes }), actions: [{ type: "next_ready" }] });
   }
 
-  if (outcome.kind !== "deadlocked") throw new BuildLoopError("bad_input", "outcome.kind must be done, failed or deadlocked");
-  const { cause, reason } = outcome;
-  const attempts = outcome.attempts;
-  if (cause !== "technical" && cause !== "non_technical") throw new BuildLoopError("bad_input", "deadlock cause must be technical or non_technical");
-  // M3.6 reports every counted failure, which can exceed the configured 1–5 threshold, so only sanity-bound it.
-  if (typeof attempts !== "number" || !Number.isInteger(attempts) || attempts < 1 || attempts > 1000) throw new BuildLoopError("bad_input", "deadlock attempts must be an integer from 1 to 1000");
-  if (typeof reason !== "string" || reason.length === 0 || reason.length > MAX_REASON) {
-    throw new BuildLoopError("bad_input", `deadlock reason must be 1–${MAX_REASON} UTF-16 code units`);
-  }
+  const { cause, reason, attempts } = outcome;
 
   status[moduleId] = "deadlocked";
   propagateBlocked(schedule.plan, status);
@@ -430,6 +434,12 @@ function propagateBlocked(plan: Plan, status: Record<string, ModuleStatus>): voi
   }
 }
 
+/** Rule 15: blocked is recomputed from the deadlocks alone, so the order of a hold and a deadlock never matters. */
+function reblock(plan: Plan, status: Record<string, ModuleStatus>): void {
+  for (const id of plan.order) if (status[id] === "blocked") status[id] = "pending";
+  propagateBlocked(plan, status);
+}
+
 function knownModule(schedule: Schedule, moduleId: unknown): string {
   if (typeof moduleId !== "string" || !Object.hasOwn(schedule.status, moduleId)) {
     throw new BuildLoopError("unknown_module", `module ${describe(moduleId)} is not in this schedule`);
@@ -448,6 +458,7 @@ export function hold(input: Schedule, rawModuleId: string): { schedule: Schedule
   }
   if (was !== "running") {
     const status = { ...schedule.status, [moduleId]: "held" as ModuleStatus };
+    reblock(schedule.plan, status); // a module blocked only through it now waits pending
     return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status }), actions: [] });
   }
   // A running module waits for its cancelled run's end ("cancelling") before it can be unheld, so that run's late
@@ -471,7 +482,7 @@ export function unhold(input: Schedule, rawModuleId: string): { schedule: Schedu
     throw new BuildLoopError("bad_state", `module ${moduleId} is not held, or its cancelled run has not ended`, { status: schedule.status[moduleId] });
   }
   const status = { ...schedule.status, [moduleId]: "pending" as ModuleStatus };
-  propagateBlocked(schedule.plan, status); // a dependency may have deadlocked while it was held
+  reblock(schedule.plan, status); // a dependency may have deadlocked while it was held
   return deepFreeze({ schedule: mint(SCHEDULES, { ...schedule, status }), actions: [{ type: "next_ready" }] });
 }
 

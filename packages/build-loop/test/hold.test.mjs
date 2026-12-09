@@ -30,6 +30,8 @@ test("AT14 a held module and its dependents wait; every other module keeps runni
   assert.deepEqual(again.actions, []);
   // The cancelled run's end, whatever it reports, only completes the hold: "done" does not mark it done.
   assert.throws(() => taskEnded(n.schedule, "a", { kind: "maybe" }), code("bad_input"));
+  assert.throws(() => taskEnded(n.schedule, "a", { kind: "deadlocked" }), code("bad_input"), "a malformed end cannot complete the hold");
+  assert.throws(() => taskEnded(n.schedule, "a", { kind: "deadlocked", cause: "technical", attempts: 0, reason: "x" }), code("bad_input"));
   const ended = taskEnded(n.schedule, "a", { kind: "done" });
   assert.equal(ended.schedule.status.a, "held");
   assert.deepEqual(ended.actions, []);
@@ -95,4 +97,22 @@ test("AT14 a module unheld after its dependency deadlocked is blocked, and so ar
   const hb = hold(u, "c").schedule;
   assert.equal(hb.status.c, "held");
   assert.equal(unhold(hb, "c").schedule.status.c, "blocked");
+});
+
+test("AT14 the order of a hold and a deadlock never changes what is blocked (Codex PR445-r1)", () => {
+  // a -> b -> c, one lane: a runs.
+  const input = { modules: [mod("a"), mod("b", "a"), mod("c", "b")] };
+  const dead = { kind: "deadlocked", cause: "technical", attempts: 3, reason: "3 counted failures" };
+  const { schedule: s } = nextAssignments(createSchedule(input, { lanes: 1 }));
+  // Deadlock first, then hold b: b is held and c, whose only dependency is held, waits pending.
+  const first = hold(taskEnded(s, "a", dead).schedule, "b").schedule;
+  // Hold b first, then deadlock: the same result.
+  const second = taskEnded(hold(s, "b").schedule, "a", dead).schedule;
+  for (const x of [first, second]) {
+    assert.equal(x.status.b, "held");
+    assert.equal(x.status.c, "pending");
+  }
+  assert.deepEqual(first.status, second.status);
+  // Unholding b blocks it and c again.
+  assert.equal(unhold(first, "b").schedule.status.c, "blocked");
 });
