@@ -974,43 +974,45 @@ test("AT16w: the proof start runs this install's build through a drop-in that ov
   assert.equal(s.calls.at(-1), `docker rmi ghcr.io/devos/sandbox-agent:${PREV} ghcr.io/devos/sandbox-egress:${PREV}`);
 });
 
-test("AT16w (Codex PR450-r1 (1)): once the proof drop-in is gone, the effective ExecStart must be the unit's own through `current`, else `exec-start` halts before the switch", { timeout: 180_000 }, () => {
-  const tail = " ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\\n";
-  const cmd = "/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/current/node /root/.devos/sandbox/current/app/dist/sandboxd-main.js";
-  const line = (argv, p = "/usr/bin/flock") => `ExecStart={ path=${p} ; argv[]=${argv}${tail}`;
-  const bad = [
-    line("/usr/local/bin/other-launcher", "/usr/local/bin/other-launcher"), // an operator's drop-in reset ExecStart
-    line(cmd.replace(/current/g, "builds/i-20261201000000-0000abcd")), // a pinned build, not `current`
-    line(`${cmd} --x`), // another command line
-    line(`${cmd} ; --x`), // pre-review of PR450-r2 (low 1): an extra argument that looks like a field separator
-    line(cmd, "/bin/flock"), // another executable
-    line(cmd.replace(" --nonblock", "")), // the unit's flags changed
-    line(cmd) + line(cmd), // two commands
-    "", // no command at all
-  ];
-  for (const [i, EXEC_START] of bad.entries()) {
-    for (const previous of [true, false]) {
-      const tag = `${i} previous=${previous}`;
-      const s = setup({ EXEC_START }, previous ? seedPrevious : () => {});
-      assert.equal(s.r.status, 1, tag);
-      assert.equal(s.r.stderr, "sandboxd-install-failed exec-start\nsandboxd-install-halted\n", tag);
-      assert.ok(noRestart(s.calls), tag);
-      assert.ok(!s.calls.some((c) => c.startsWith("systemctl enable")), tag);
-      if (previous) {
-        assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${PREV}`, tag);
-        assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8").trim(), PREV, tag);
-      } else {
-        assert.ok(!readdir(s.root).includes("current"), tag);
-        assert.ok(!existsSync(path.join(s.root, "installed-build")), tag);
-      }
-      assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes(PREV)), tag);
+const EXEC_TAIL = " ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\\n";
+const EXEC_CMD = "/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/current/node /root/.devos/sandbox/current/app/dist/sandboxd-main.js";
+const execLine = (argv, p = "/usr/bin/flock") => `ExecStart={ path=${p} ; argv[]=${argv}${EXEC_TAIL}`;
+const BAD_EXEC = [
+  execLine("/usr/local/bin/other-launcher", "/usr/local/bin/other-launcher"), // an operator's drop-in reset ExecStart
+  execLine(EXEC_CMD.replace(/current/g, "builds/i-20261201000000-0000abcd")), // a pinned build, not `current`
+  execLine(`${EXEC_CMD} --x`), // another command line
+  execLine(`${EXEC_CMD} ; --x`), // pre-review of PR450-r2 (low 1): an extra argument that looks like a field separator
+  execLine(EXEC_CMD, "/bin/flock"), // another executable
+  execLine(EXEC_CMD.replace(" --nonblock", "")), // the unit's flags changed
+  execLine(EXEC_CMD) + execLine(EXEC_CMD), // two commands
+  "", // no command at all
+];
+/** Each wrong ExecStart answer halts with `exec-start`, before `enable` and the switch, and keeps what was there. */
+function badExecStart(previous) {
+  for (const [i, EXEC_START] of BAD_EXEC.entries()) {
+    const tag = `${i} previous=${previous}`;
+    const s = setup({ EXEC_START }, previous ? seedPrevious : () => {});
+    assert.equal(s.r.status, 1, tag);
+    assert.equal(s.r.stderr, "sandboxd-install-failed exec-start\nsandboxd-install-halted\n", tag);
+    assert.ok(noRestart(s.calls), tag);
+    assert.ok(!s.calls.some((c) => c.startsWith("systemctl enable")), tag);
+    if (previous) {
+      assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${PREV}`, tag);
+      assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8").trim(), PREV, tag);
+    } else {
+      assert.ok(!readdir(s.root).includes("current"), tag);
+      assert.ok(!existsSync(path.join(s.root, "installed-build")), tag);
     }
+    assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes(PREV)), tag);
   }
+}
+test("AT16w (Codex PR450-r1 (1)): once the proof drop-in is gone, the effective ExecStart must be the unit's own through `current`, else `exec-start` halts before the switch", { timeout: 120_000 }, () => {
+  badExecStart(true);
   const rc = setup({ EXEC_START_RC: "1" }, seedPrevious);
   assert.equal(rc.r.stderr, "sandboxd-install-failed exec-start\nsandboxd-install-halted\n");
   assert.equal(readlinkSync(path.join(rc.root, "current")), `builds/${PREV}`);
   // The exact answer, with whatever run-time state follows argv[], passes.
-  const ok = setup({ EXEC_START: `ExecStart={ path=/usr/bin/flock ; argv[]=${cmd} ; ignore_errors=no ; start_time=[Wed 2026-12-09 03:20:00 UTC] ; stop_time=[n/a] ; pid=4242 ; code=(null) ; status=0/0 }\\n` }, seedPrevious);
+  const ok = setup({ EXEC_START: `ExecStart={ path=/usr/bin/flock ; argv[]=${EXEC_CMD} ; ignore_errors=no ; start_time=[Wed 2026-12-09 03:20:00 UTC] ; stop_time=[n/a] ; pid=4242 ; code=(null) ; status=0/0 }\\n` }, seedPrevious);
   assert.equal(ok.r.status, 0, ok.r.stderr);
   // The read runs after the drop-in's removal and before `enable` and the switch.
   const at = (re) => ok.calls.findIndex((c) => re.test(c));
@@ -1019,7 +1021,11 @@ test("AT16w (Codex PR450-r1 (1)): once the proof drop-in is gone, the effective 
   // The fake's own answer follows the unit file, so the merged unit's ExecStart is exactly the one required.
   const plain = setup({}, seedPrevious);
   assert.equal(plain.r.status, 0, plain.r.stderr);
-  assert.match(readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8"), new RegExp(`^ExecStart=${cmd.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`, "m"));
+  assert.match(readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8"), new RegExp(`^ExecStart=${EXEC_CMD.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`, "m"));
+});
+
+test("AT16w (Codex PR450-r1 (1)), first install: a wrong effective ExecStart halts with `exec-start` and leaves no `current` and no record", { timeout: 120_000 }, () => {
+  badExecStart(false);
 });
 
 test("AT16w (Codex PR450-r1 (2)): the proved invocation is proved still serving after the switch; a restart before it puts `current` back and halts", { timeout: 120_000 }, () => {
