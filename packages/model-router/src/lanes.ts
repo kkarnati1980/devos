@@ -1,10 +1,13 @@
-// M3.6-b1 lane policy (docs/modules/M3.6.md rules 11–15; ADR-0012 CR-c). Pure: no I/O, same input, same answer.
+// M3.6-b1 lane policy (docs/modules/M3.6.md rules 11–16; ADR-0012 CR-c). Pure: no I/O, same input, same answer.
 // A task's run end goes through decideNext (the one attempt counter) and then M3.2's lane scheduler.
 import {
   createSchedule, nextAssignments, taskEnded, hold, unhold,
   type Schedule, type Action as ScheduleAction, type Assignment, type PlanInput, type ScheduleOptions,
 } from "@devos/build-loop";
-import { decideNext, type AttemptRecord, type Handoff, type Role, type Route, type RouterConfig, type RunErrorType, DEFAULT_CONFIG } from "./index.js";
+import {
+  decideNext, makeConfig, RouterConfigError, DEFAULT_CONFIG,
+  type AttemptRecord, type Handoff, type Role, type Route, type RouterConfig, type RunErrorType,
+} from "./index.js";
 
 export type LaneErrorCode = "bad_input" | "bad_state" | "gate_pending";
 export class LaneError extends Error {
@@ -17,9 +20,21 @@ export class LaneError extends Error {
 export type PreflightState = "pending" | "approved" | "rejected";
 const PREFLIGHT: readonly string[] = ["pending", "approved", "rejected"];
 export type PauseReason = "policy_denied" | "budget_exceeded";
+const PAUSES: readonly string[] = ["policy_denied", "budget_exceeded"];
+const ERROR_TYPES: readonly string[] = [
+  "provider_error", "rate_limited", "policy_denied", "budget_exceeded", "timeout", "cancelled", "missing_input", "sandbox_error", "internal",
+];
+const STATUSES: readonly string[] = ["succeeded", "failed", "limit_hit", "cancelled"];
+const ROLES: readonly string[] = ["chief", "analyst", "architect", "builder", "tester", "reviewer", "release", "maintainer"];
 
-/** A module whose next run waits for the project's pause to clear; `pauseCleared` is true for the run that stopped it. */
-export interface Waiting { readonly moduleId: string; readonly pauseCleared: boolean }
+/**
+ * Rule 16: a module that is running in the schedule but has no run in flight, and why.
+ * - `cause` a pause reason: its own run stopped on that cause; it is decided again once that cause is resolved.
+ * - `cause` "pause": it is ready for its next run but the project is paused; decided again once no cause is open.
+ * - `cause` "run_limit": its run stopped at a run limit; the wiring calls runEnded again with pauseCleared once raised.
+ * `pauseCleared` is what the next decision for it must pass to decideNext.
+ */
+export interface Idle { readonly moduleId: string; readonly cause: PauseReason | "pause" | "run_limit"; readonly pauseCleared: boolean }
 
 /** One project's one phase (rule 12). Package-made and frozen; any other object is refused. */
 export interface LaneState {
@@ -27,8 +42,9 @@ export interface LaneState {
   readonly phase: number;
   readonly preflight: PreflightState;
   readonly schedule: Schedule;
-  readonly paused: PauseReason | null;
-  readonly waiting: readonly Waiting[];
+  /** Open pause causes, sorted; the project starts nothing while any is open (rule 13). */
+  readonly paused: readonly PauseReason[];
+  readonly idle: readonly Idle[];
 }
 
 export type LaneAction =
@@ -42,6 +58,9 @@ export type LaneAction =
 
 const LANES = new WeakSet<object>();
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
+const MAX_HISTORY = 1000;
+const MAX_TEXTS = 1000;
+const MAX_TEXT = 1_000_000;
 
 function freeze<T>(value: T): T {
   if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
@@ -64,15 +83,18 @@ function own(lane: unknown): LaneState {
   return lane as LaneState;
 }
 
+function protoOf(raw: object, what: string): unknown {
+  try {
+    return Object.getPrototypeOf(raw);
+  } catch {
+    throw new LaneError("bad_input", `${what} must be a plain value`);
+  }
+}
+
 /** Reads only own data properties of a plain object; anything else is refused before a value is used. */
 function fields(raw: unknown, names: readonly string[], what: string): Record<string, unknown> {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new LaneError("bad_input", `${what} must be a plain object`);
-  let proto: unknown;
-  try {
-    proto = Object.getPrototypeOf(raw);
-  } catch {
-    throw new LaneError("bad_input", `${what} must be a plain object`);
-  }
+  const proto = protoOf(raw, what);
   if (proto !== Object.prototype && proto !== null) throw new LaneError("bad_input", `${what} must be a plain object`);
   const out: Record<string, unknown> = {};
   for (const name of names) {
@@ -88,9 +110,64 @@ function fields(raw: unknown, names: readonly string[], what: string): Record<st
   return out;
 }
 
+/** A plain array read by index through descriptors, bounded before any entry is read. */
+function list(raw: unknown, max: number, what: string): unknown[] {
+  if (!Array.isArray(raw) || protoOf(raw, what) !== Array.prototype) throw new LaneError("bad_input", `${what} must be a plain array`);
+  const len = (Object.getOwnPropertyDescriptor(raw, "length") as PropertyDescriptor).value as number; // an array's own data property
+  if (len > max) throw new LaneError("bad_input", `${what} holds at most ${max} entries`);
+  const out: unknown[] = [];
+  for (let i = 0; i < len; i++) {
+    const d = Object.getOwnPropertyDescriptor(raw, i);
+    if (!d || !("value" in d)) throw new LaneError("bad_input", `${what} must have a data entry at every index`);
+    out.push(d.value);
+  }
+  return out;
+}
+
+function text(value: unknown, max: number, what: string): string {
+  if (typeof value !== "string" || value.length > max) throw new LaneError("bad_input", `${what} must be a string of at most ${max} characters`);
+  return value;
+}
+
 function id(value: unknown, what: string): string {
   if (typeof value !== "string" || !ID.test(value)) throw new LaneError("bad_input", `${what} must be an id (letters, digits, . _ -, at most 200)`);
   return value;
+}
+
+/** Rule 16: the history is copied into fresh records of checked values, so no caller object reaches decideNext or an action. */
+function readHistory(raw: unknown): AttemptRecord[] {
+  try {
+    return readHistoryInner(raw);
+  } catch (e) {
+    if (e instanceof LaneError) throw e;
+    throw new LaneError("bad_input", "history must be a plain array of plain run records"); // a Proxy trap or accessor threw
+  }
+}
+
+function readHistoryInner(raw: unknown): AttemptRecord[] {
+  return list(raw, MAX_HISTORY, "history").map((entry, i) => {
+    const r = fields(entry, ["runId", "status", "model", "errorType", "errors", "diff", "artifacts"], `history[${i}]`);
+    if (typeof r.status !== "string" || !STATUSES.includes(r.status)) throw new LaneError("bad_input", `history[${i}].status must be succeeded, failed, limit_hit or cancelled`);
+    if (r.errorType !== undefined && (typeof r.errorType !== "string" || !ERROR_TYPES.includes(r.errorType))) {
+      throw new LaneError("bad_input", `history[${i}].errorType must be a run error type`);
+    }
+    const rec: AttemptRecord = { runId: id(r.runId, `history[${i}].runId`), status: r.status as AttemptRecord["status"], model: text(r.model, 200, `history[${i}].model`) };
+    if (r.errorType !== undefined) rec.errorType = r.errorType as RunErrorType;
+    if (r.errors !== undefined) rec.errors = list(r.errors, MAX_TEXTS, `history[${i}].errors`).map((e) => text(e, MAX_TEXT, `history[${i}].errors[]`));
+    if (r.diff !== undefined) rec.diff = text(r.diff, 10 * MAX_TEXT, `history[${i}].diff`);
+    if (r.artifacts !== undefined) rec.artifacts = list(r.artifacts, MAX_TEXTS, `history[${i}].artifacts`).map((e) => text(e, MAX_TEXT, `history[${i}].artifacts[]`));
+    return rec;
+  });
+}
+
+function readConfig(raw: unknown): RouterConfig {
+  if (raw === undefined) return DEFAULT_CONFIG;
+  try {
+    return makeConfig(raw as RouterConfig);
+  } catch (e) {
+    if (e instanceof RouterConfigError) throw e;
+    throw new LaneError("bad_input", "config must be a router config");
+  }
 }
 
 function moduleOf(lane: LaneState, value: unknown): string {
@@ -103,11 +180,8 @@ function next(lane: LaneState, change: Partial<Omit<LaneState, "projectId" | "ph
   return mint({ ...lane, ...change });
 }
 
-function addWaiting(waiting: readonly Waiting[], moduleId: string, pauseCleared: boolean): readonly Waiting[] {
-  const rest = waiting.filter((w) => w.moduleId !== moduleId);
-  const was = waiting.find((w) => w.moduleId === moduleId);
-  return [...rest, { moduleId, pauseCleared: pauseCleared || (was?.pauseCleared ?? false) }];
-}
+const without = (idle: readonly Idle[], moduleId: string): Idle[] => idle.filter((w) => w.moduleId !== moduleId);
+const sortedCauses = (causes: Iterable<PauseReason>): PauseReason[] => [...new Set(causes)].sort();
 
 /**
  * Rule 12: a phase's lane state. `previousGateOpen` is true when the phase before it has no gate or its gate card is
@@ -122,38 +196,45 @@ export function openPhase(rawProject: unknown, plan: PlanInput, options?: Schedu
   if (typeof p.previousGateOpen !== "boolean") throw new LaneError("bad_input", "previousGateOpen must be a boolean");
   if (!p.previousGateOpen) throw new LaneError("gate_pending", `phase ${phase} cannot start while the previous phase's gate card is pending`);
   const schedule = options === undefined ? createSchedule(plan) : createSchedule(plan, options);
-  return mint({ projectId, phase, preflight: p.preflight as PreflightState, schedule, paused: null, waiting: [] });
+  return mint({ projectId, phase, preflight: p.preflight as PreflightState, schedule, paused: [], idle: [] });
 }
 
-/** The project's preflight answer changed (ADR-0012 CR-a); `startNext` reads it. */
-export function setPreflight(rawLane: LaneState, preflight: PreflightState): LaneState {
+/** The project's preflight answer changed (ADR-0012 CR-a); approving it asks for `startNext` (`next_ready`). */
+export function setPreflight(rawLane: LaneState, preflight: PreflightState): { lane: LaneState; actions: readonly LaneAction[] } {
   const lane = own(rawLane);
   if (typeof preflight !== "string" || !PREFLIGHT.includes(preflight)) throw new LaneError("bad_input", "preflight must be pending, approved or rejected");
-  return next(lane, { preflight });
+  const actions: LaneAction[] = preflight === "approved" && lane.preflight !== "approved" ? [{ type: "next_ready" }] : [];
+  return freeze({ lane: next(lane, { preflight }), actions });
 }
 
-/** Rule 13: free lanes take ready modules only while the project is not paused and its preflight is approved. */
+/** Rule 13: free lanes take ready modules only while no pause cause is open and the preflight is approved. */
 export function startNext(rawLane: LaneState): { lane: LaneState; assignments: readonly Assignment[] } {
   const lane = own(rawLane);
-  if (lane.paused !== null || lane.preflight !== "approved") return freeze({ lane, assignments: [] });
+  if (lane.paused.length > 0 || lane.preflight !== "approved") return freeze({ lane, assignments: [] });
   const { schedule, assignments } = nextAssignments(lane.schedule);
   return freeze({ lane: next(lane, { schedule }), assignments });
 }
 
-/** Rule 11: the only way a finished run reaches the lanes. `history` is the task's finished runs, oldest first. */
+/**
+ * Rule 11: the only way a finished run (or a redecision of an idle module, rule 16) reaches the lanes.
+ * `history` is the task's finished runs, oldest first.
+ */
 export function runEnded(
   rawLane: LaneState,
   rawTask: { taskId: string; moduleId: string; role: Role },
-  history: readonly AttemptRecord[],
-  config: RouterConfig = DEFAULT_CONFIG,
+  rawHistory: readonly AttemptRecord[],
+  rawConfig?: RouterConfig,
   rawOpts: { pauseCleared?: boolean } = {},
 ): { lane: LaneState; actions: readonly LaneAction[] } {
   const lane = own(rawLane);
   const t = fields(rawTask, ["taskId", "moduleId", "role"], "task");
   const moduleId = moduleOf(lane, t.moduleId);
   const taskId = id(t.taskId, "task id");
+  if (typeof t.role !== "string" || !ROLES.includes(t.role)) throw new LaneError("bad_input", "role must be an M1.1 role");
   const o = fields(rawOpts, ["pauseCleared"], "options");
   if (o.pauseCleared !== undefined && typeof o.pauseCleared !== "boolean") throw new LaneError("bad_input", "pauseCleared must be a boolean");
+  const history = readHistory(rawHistory);
+  const config = readConfig(rawConfig);
   const pauseCleared = o.pauseCleared === true;
 
   // A run cancelled because its contract was re-opened: its end only completes the hold (M3.2 rule 15).
@@ -163,60 +244,76 @@ export function runEnded(
   }
   if (lane.schedule.status[moduleId] !== "running") throw new LaneError("bad_state", `module ${moduleId} is not running`);
 
+  const idle = without(lane.idle, moduleId); // every call decides the module afresh
   const d = decideNext({ taskId, role: t.role as Role }, history, config, { pauseCleared });
   switch (d.kind) {
     case "run": {
       const r = taskEnded(lane.schedule, moduleId, { kind: "failed" }); // the lane is kept (M3.2 rule 8)
-      if (lane.paused !== null) {
-        return freeze({ lane: next(lane, { schedule: r.schedule, waiting: addWaiting(lane.waiting, moduleId, false) }), actions: [{ type: "wait_resume", moduleId }] });
+      if (lane.paused.length > 0) {
+        // Ready for its next run, but the project is paused: it keeps the pauseCleared it was given (finding: a raised limit is not forgotten).
+        return freeze({ lane: next(lane, { schedule: r.schedule, idle: [...idle, { moduleId, cause: "pause", pauseCleared }] }), actions: [{ type: "wait_resume", moduleId }] });
       }
-      return freeze({ lane: next(lane, { schedule: r.schedule }), actions: [{ type: "queue_run", moduleId, attempt: d.attempt, route: d.route, handoff: d.handoff }] });
+      return freeze({ lane: next(lane, { schedule: r.schedule, idle }), actions: [{ type: "queue_run", moduleId, attempt: d.attempt, route: d.route, handoff: d.handoff }] });
     }
     case "done": {
       const r = taskEnded(lane.schedule, moduleId, { kind: "done" });
-      return freeze({ lane: next(lane, { schedule: r.schedule }), actions: [...r.actions] });
+      return freeze({ lane: next(lane, { schedule: r.schedule, idle }), actions: [...r.actions] });
     }
     case "deadlocked": {
-      // The router counts only technical failures; the reason is fixed wording, never a model's text.
-      const reason = `${d.attempts} counted failed attempt${d.attempts === 1 ? "" : "s"} (M3.6 ladder)`;
+      // The router counts only technical failures; the reason is fixed wording, the count and a checked error type, never a model's text.
+      const lastType = history[history.length - 1]?.errorType ?? "none";
+      const reason = `${d.attempts} counted failed attempt${d.attempts === 1 ? "" : "s"} (M3.6 ladder); last error type ${lastType}`;
       const r = taskEnded(lane.schedule, moduleId, { kind: "deadlocked", cause: "technical", attempts: d.attempts, reason });
-      return freeze({ lane: next(lane, { schedule: r.schedule }), actions: [...r.actions] });
+      return freeze({ lane: next(lane, { schedule: r.schedule, idle }), actions: [...r.actions] });
     }
-    case "paused": {
-      const waiting = addWaiting(lane.waiting, moduleId, true);
+    case "paused":
       return freeze({
-        lane: next(lane, { paused: lane.paused ?? d.reason, waiting }),
+        lane: next(lane, { paused: sortedCauses([...lane.paused, d.reason]), idle: [...idle, { moduleId, cause: d.reason, pauseCleared: false }] }),
         actions: [{ type: "pause_project", projectId: lane.projectId, moduleId, reason: d.reason }],
       });
-    }
     case "limit_hit":
       // The module keeps its lane; once the limit is raised the wiring calls runEnded again with pauseCleared.
-      return freeze({ lane, actions: [{ type: "report_limit", moduleId, errorType: d.errorType }] });
+      return freeze({ lane: next(lane, { idle: [...idle, { moduleId, cause: "run_limit", pauseCleared: false }] }), actions: [{ type: "report_limit", moduleId, errorType: d.errorType }] });
     case "cancelled": {
       // Neither retried nor counted: the module is held until KK or the runner unholds it. The run has already ended.
       const h = hold(lane.schedule, moduleId);
       const r = taskEnded(h.schedule, moduleId, { kind: "failed" });
       const actions: LaneAction[] = [{ type: "cancelled", moduleId }, ...h.actions.filter((a) => a.type !== "cancel_run")];
-      return freeze({ lane: next(lane, { schedule: r.schedule, waiting: lane.waiting.filter((w) => w.moduleId !== moduleId) }), actions });
+      return freeze({ lane: next(lane, { schedule: r.schedule, idle }), actions });
     }
   }
 }
 
-/** Rule 13: the pause's cause is resolved. Every waiting module is decided again (`redecide`). */
-export function resume(rawLane: LaneState): { lane: LaneState; actions: readonly LaneAction[] } {
+/**
+ * Rule 13: one pause cause is resolved. Modules stopped by that cause will rerun the stopped attempt (`pauseCleared`);
+ * once no cause is open, every module waiting on the pause is decided again (`redecide`) and free lanes are filled (`next_ready`).
+ */
+export function resume(rawLane: LaneState, cause: PauseReason): { lane: LaneState; actions: readonly LaneAction[] } {
   const lane = own(rawLane);
-  if (lane.paused === null && lane.waiting.length === 0) return freeze({ lane, actions: [] });
-  const actions: LaneAction[] = lane.waiting.map((w) => ({ type: "redecide", moduleId: w.moduleId, pauseCleared: w.pauseCleared }));
-  return freeze({ lane: next(lane, { paused: null, waiting: [] }), actions });
+  if (typeof cause !== "string" || !PAUSES.includes(cause)) throw new LaneError("bad_input", "cause must be policy_denied or budget_exceeded");
+  if (!lane.paused.includes(cause)) return freeze({ lane, actions: [] });
+  const paused = lane.paused.filter((c) => c !== cause);
+  const idle: Idle[] = lane.idle.map((w) => (w.cause === cause ? { moduleId: w.moduleId, cause: "pause", pauseCleared: true } : w));
+  if (paused.length > 0) return freeze({ lane: next(lane, { paused, idle }), actions: [] });
+  const order = lane.schedule.plan.order;
+  const waiting = idle.filter((w) => w.cause === "pause").sort((x, y) => order.indexOf(x.moduleId) - order.indexOf(y.moduleId)); // plan order: same input, same answer
+  const actions: LaneAction[] = [...waiting.map((w): LaneAction => ({ type: "redecide", moduleId: w.moduleId, pauseCleared: w.pauseCleared })), { type: "next_ready" }];
+  return freeze({ lane: next(lane, { paused, idle }), actions });
 }
 
-/** Rule 14: a KK comment on one contract holds only that module; a running one is cancelled and its lane freed. */
+/**
+ * Rule 14: a KK comment on one contract holds only that module. A run in flight is cancelled and its lane freed; an
+ * idle module (rule 16) has no run, so its hold completes at once and no `cancel_run` is sent.
+ */
 export function contractReopened(rawLane: LaneState, rawModuleId: string): { lane: LaneState; actions: readonly LaneAction[] } {
   const lane = own(rawLane);
   const moduleId = moduleOf(lane, rawModuleId);
+  const isIdle = lane.idle.some((w) => w.moduleId === moduleId);
   const h = hold(lane.schedule, moduleId);
-  const waiting = lane.waiting.filter((w) => w.moduleId !== moduleId);
-  return freeze({ lane: next(lane, { schedule: h.schedule, waiting }), actions: [...h.actions] });
+  if (!isIdle) return freeze({ lane: next(lane, { schedule: h.schedule }), actions: [...h.actions] });
+  const r = taskEnded(h.schedule, moduleId, { kind: "failed" });
+  const actions = h.actions.filter((a) => a.type !== "cancel_run");
+  return freeze({ lane: next(lane, { schedule: r.schedule, idle: without(lane.idle, moduleId) }), actions });
 }
 
 /** Rule 14: the re-opened contract is approved again; the module is pending (or blocked, M3.2 rule 7). */

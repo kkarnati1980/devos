@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "DevOS model router: role models and the Sonnet, Sonnet, Opus escalation ladder with handoff (M3.6, D6, ADR-0006, ADR-0009 \u00a75).",
+  "description": "DevOS model router: role models and the Sonnet, Sonnet, Opus escalation ladder with handoff (M3.6, D6, ADR-0006, ADR-0009 §5).",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
