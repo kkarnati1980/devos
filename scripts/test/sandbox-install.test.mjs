@@ -721,10 +721,12 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   assert.equal(code[1], "exec 8>&2 || exec 8>&-");
   assert.ok(code[2] === "{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV || true; unset BASH_ENV || true; } 2>/dev/null");
   // Codex PR456-r2: the exported check reads attributes by expansion (no command, no exit status to lose).
-  assert.match(code[3], /^case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) .*sandboxd-install-failed setup.* exit 1 ;; esac$/);
+  // Codex PR456-r3 (medium): a name still exported after the drop ends the run with exit 1 and no child, not even a line.
+  assert.equal(code[3], 'case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac');
   assert.equal(code[4], "set -euo pipefail");
   // The first trap un-exports all three before its own child.
-  assert.match(code[0], /^\{ trap 'trap "" PIPE; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; \} 2>\/dev\/null \|\| true; if /);
+  // The first trap un-exports all three, then re-reads them, before its own child (Codex PR456-r3, medium).
+  assert.match(code[0], /^\{ trap 'trap "" PIPE; set \+u; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
   // Nothing before `set -euo pipefail` arms another trap.
   assert.ok(!code.slice(1, code.indexOf("set -euo pipefail")).some((l) => /^\s*\{?\s*trap /.test(l)));
 });
@@ -757,8 +759,9 @@ test("AT16v (Codex PR456-r1, medium): an exported BASH_XTRACEFD=1 with xtrace ne
 
 test("AT16v (Codex PR456-r1, low 1): a signal between the first group and `exec 8>&2` never writes to a caller's fd 8", { timeout: 60_000 }, () => {
   const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ trap "));
-  const f8 = path.join(realpathSync(os.tmpdir()), `devos-fd8-${process.pid}`);
-  after(() => rmSync(f8, { force: true }));
+  const own = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-fd8-")));
+  made.push(own);
+  const f8 = path.join(own, "fd8");
   // The caller holds fd 8 open on a file; the signal lands after the group and before `exec 8>&2`.
   const body = `${first}\nkill -TERM $$\nexec 8>&2 || exec 8>&-\nsleep 30\nexit 0\n`;
   const r = spawnSync("bash", ["-c", `exec 8>"${f8}"; exec bash -c "$0"`, body], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
@@ -769,9 +772,10 @@ test("AT16v (Codex PR456-r1, low 1): a signal between the first group and `exec 
 });
 
 test("AT16v (Codex PR456-r1, low 2; PR456-r2): a readonly BASH_ENV with errexit exported never stops the start-up or reaches a child", { timeout: 60_000 }, () => {
-  const be = path.join(realpathSync(os.tmpdir()), `devos-bash-env-ro-${process.pid}`);
+  const own = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-bash-env-ro-")));
+  made.push(own);
+  const be = path.join(own, "env.sh");
   writeFileSync(be, "readonly BASH_ENV\n");
-  after(() => rmSync(be, { force: true }));
   // It cannot be unset, but it is un-exported, so the run stages and no child has it.
   const s = setup({ BASH_ENV: be, SHELLOPTS: "errexit:nounset" });
   staged(s, "readonly BASH_ENV");
@@ -796,6 +800,52 @@ test("AT16v (Codex PR456-r2, medium): a signal before the start-up group runs th
   assert.equal(r.status, 1);
   assert.equal(r.stderr, "sandboxd-install-failed interrupted\n");
   assert.equal(readFileSync(path.join(bin, "count"), "utf8").trim(), "0");
+});
+
+/** A bin directory of its own whose `timeout` records that it ran, then runs the real one. */
+function recordingTimeout() {
+  const bin = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-rec-timeout-")));
+  made.push(bin);
+  const realTimeout = spawnSync("sh", ["-c", "command -v timeout"], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(path.join(bin, "timeout"), `#!/bin/sh\necho ran >> "${bin}/ran"\nexec ${realTimeout} "$@"\n`);
+  chmodSync(path.join(bin, "timeout"), 0o755);
+  return bin;
+}
+// An exported function that shadows `export` makes the drop fail, so the three stay exported.
+const FAILING_EXPORT = "BASH_FUNC_export%%=() { return 1; }";
+
+test("AT16v (Codex PR456-r3, medium): a signal before the start-up group, with the drop failed, exits 1 with no child", { timeout: 60_000 }, () => {
+  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ trap "));
+  const bin = recordingTimeout();
+  const body = `${first}\nkill -TERM $$\nsleep 30\nexit 0\n`;
+  const r = spawnSync("bash", ["-c", `exec env PATH="${bin}:$PATH" SHELLOPTS=xtrace BASH_XTRACEFD=2 '${FAILING_EXPORT}' bash -c "$0"`, body], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+  assert.equal(r.error, undefined);
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "");
+  assert.ok(!existsSync(path.join(bin, "ran")), "no child ran with the settings exported");
+});
+
+test("AT16v (Codex PR456-r3, medium): settings still exported after the start-up drop end the run with exit 1, no line and no child", { timeout: 60_000 }, () => {
+  const bin = recordingTimeout();
+  const prefix = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-dropfail-prefix-")));
+  made.push(prefix);
+  const r = spawnSync("bash", ["-c", `exec env PATH="${bin}:$PATH" SANDBOXD_PREFIX="${prefix}" DOCKER="${bin}/docker" SHELLOPTS=xtrace '${FAILING_EXPORT}' bash "$0"`, SCRIPT], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+  assert.equal(r.error, undefined);
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "");
+  assert.equal(r.stdout, "");
+  assert.ok(!existsSync(path.join(bin, "ran")), "no child ran with the settings exported");
+  assert.deepEqual(readdir(prefix), [], "nothing made");
+});
+
+test("AT16v (Codex PR456-r3, medium): every fixture in this file lives under its own mkdtemp directory", () => {
+  const src = readFileSync(fileURLToPath(import.meta.url), "utf8");
+  const rx = new RegExp(["process", "pid"].join("\\."));
+  assert.ok(!rx.test(src), "no PID-named path");
+  // The temp root appears only as the parent of a mkdtempSync call.
+  const uses = src.split("\n").filter((l) => l.includes("os" + ".tmpdir()"));
+  assert.ok(uses.length > 0);
+  for (const l of uses) assert.match(l, new RegExp("mkdtempSync\\(path\\.join\\(os\\.tmpdir\\(\\), \"devos-[a-z0-9-]+-\"\\)\\)"), l.trim());
 });
 
 test("AT16v (pre-review of the PR456-r1 fix, low): with posix mode exported, a lock that cannot be opened still fails `setup` with its line", { timeout: 60_000 }, () => {
@@ -841,9 +891,10 @@ test("AT16v (#447 low 3): a caller's SHELLOPTS (xtrace) and BASH_ENV never reach
   staged(plain, "xtrace");
   assert.ok(counts(plain).every((n) => n === "0"));
   // BASH_ENV: the file is sourced once, by the installer's own shell at its start, and no child sees it.
-  const be = path.join(realpathSync(os.tmpdir()), `devos-bash-env-${process.pid}`);
+  const own = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-bash-env-")));
+  made.push(own);
+  const be = path.join(own, "env.sh");
   writeFileSync(be, `echo sourced >> "${be}.log"\n`);
-  after(() => { rmSync(be, { force: true }); rmSync(`${be}.log`, { force: true }); });
   const b = setup({ BASH_ENV: be });
   staged(b, "BASH_ENV");
   assert.equal(readFileSync(`${be}.log`, "utf8"), "sourced\n");
