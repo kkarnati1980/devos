@@ -157,7 +157,7 @@ halt() {
   load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null 8>&- 9>&-)"; rc=$?
   [ "$rc" = 0 ] || load=unanswered
   if [ "$stop_ok" = 1 ]; then
-    state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null 8>&- 9>&-)"
+    state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null 8>&- 9>&-)" || true
     case "$state" in inactive|failed) INSTALLED=0 ;; *) stop_ok=0 ;; esac
   fi
   # Same note (Codex PR450-r3 (2)): `halted` also needs the proof drop-in proved gone (a link included), so a drop-in the

@@ -155,7 +155,8 @@ if [ "$1" = is-active ]; then
   printf '%s\n' "$st"; [ "$st" = active ] && exit 0; exit 3
 fi
 # FAIL_LATE_RELOAD: a reload after the unit file is gone fails; a reload that works then marks the unit unloadable.
-if [ "$1" = daemon-reload ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && [ -e "${dir}/enabled" ]; then [ -n "$FAIL_LATE_RELOAD" ] && exit 1; touch "${dir}/reloaded"; fi
+if [ "$1" = daemon-reload ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && [ -e "${dir}/enabled" ]; then [ -n "$FAIL_LATE_RELOAD" ] && exit 1; touch "${dir}/reloaded"; [ -n "$ACTIVE_AFTER_HALT" ] && touch "${dir}/active"; fi
+# ACTIVE_AFTER_HALT (Codex PR453-r1 (1)): a dependency starts the launcher again between the halt's stop and its reload.
 [ "$1" = disable ] && rm -f "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"
 if [ "$1" = show ]; then
   # Restart (Codex PR432-r1 (1)): \`no\` while the install's runtime drop-in is there; RESTART_POLICY forces the answer.
@@ -291,7 +292,7 @@ exec ${REAL_DIRNAME} "$@"
   // (the first is the switch), and the removal of `current` itself (a first install's put-back).
   // KILL_AT_RM (Codex PR442-r3): every `rm` of a build directory first sends SIGTERM to the installer and to itself (a
   // process-group signal reaching the removal too), then runs the real rm. Every other call is real.
-  writeFileSync(path.join(bin, "mv"), `#!/bin/sh\n${fdchk}\n${MV_FAULTS(dir)}\nif [ -n "$FAIL_PUTBACK" ]; then case "$*" in *"/current.tmp "*"/current") if [ -e "${dir}/mv-current-seen" ]; then exit 1; fi; : > "${dir}/mv-current-seen" ;; esac; fi\nexec ${REAL_MV} "$@"\n`);
+  writeFileSync(path.join(bin, "mv"), `#!/bin/sh\n${fdchk}\n${MV_FAULTS(dir)}\nif [ -n "$FAIL_PUTBACK" ]; then case "$*" in *"/current.tmp "*"/current") if [ -e "${dir}/mv-current-seen" ]; then exit 1; fi; : > "${dir}/mv-current-seen" ;; esac; fi\n# RECORD_MV_LATE (Codex PR453-r1 (2)): the record's rename takes effect and mv still fails (killed after the rename); =stuck: every later rename onto the record fails and changes nothing.\nif [ -n "$RECORD_MV_LATE" ]; then case "$*" in *"/installed-build.tmp "*"/installed-build") if [ -e "${dir}/rec-mv-seen" ]; then [ "$RECORD_MV_LATE" = stuck ] && exit 1; else : > "${dir}/rec-mv-seen"; ${REAL_MV} "$@"; exit 1; fi ;; esac; fi\nexec ${REAL_MV} "$@"\n`);
   writeFileSync(path.join(bin, "rm"), `#!/bin/sh\n${fdchk}\n${RM_FAULTS(dir, REAL_RM)}\nif [ -n "$FAIL_PUTBACK" ]; then case "$*" in *"/root/.devos/sandbox/current") exit 1 ;; esac; fi\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
   // The other external commands the installer runs by name each check their descriptors, then run the real one.
   for (const f of ["timeout", "readlink", "chmod", "install", "ln", "wc", "head", "tr", "cmp", "od", "date", "sleep"]) {
@@ -1108,7 +1109,7 @@ test("AT16w (Codex PR450-r1 (2)): the proved invocation is proved still serving 
       }
       assert.ok(existsSync(path.join(s.dir, "mv-cur-n")), tag);
       assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes(PREV)), tag);
-      assert.deepEqual(sysCalls(s.calls).slice(-3), ["systemctl disable devos-sandboxd", "systemctl daemon-reload", "systemctl show -p LoadState --value devos-sandboxd"], tag);
+      assert.deepEqual(sysCalls(s.calls).slice(-4), ["systemctl disable devos-sandboxd", "systemctl daemon-reload", "systemctl show -p LoadState --value devos-sandboxd", "systemctl is-active devos-sandboxd"], tag);
     }
   }
 });
@@ -1222,7 +1223,7 @@ test("c2-b-ii-a-1b (Codex PR426-r3): a failure after the start halts: stopped, d
       // One start (none before a failed reload); `enable` only once the start proof passed (Codex PR434-r1 (2)).
       assert.equal(sc.filter((c) => c.startsWith("systemctl start")).length, reason === "daemon-reload" ? 0 : 1, tag);
       assert.equal(sc.filter((c) => c.startsWith("systemctl enable")).length, ["enable", "record"].includes(reason) ? 1 : 0, tag);
-      assert.deepEqual(sc.slice(-3), ["systemctl disable devos-sandboxd", "systemctl daemon-reload", "systemctl show -p LoadState --value devos-sandboxd"], tag);
+      assert.deepEqual(sc.slice(-4), ["systemctl disable devos-sandboxd", "systemctl daemon-reload", "systemctl show -p LoadState --value devos-sandboxd", "systemctl is-active devos-sandboxd"], tag);
       assert.ok(!existsSync(unit), tag);
       // 1b-i-w: `current` names the previous proved build (none on a first install), and the new build directory is gone.
       if (previous) assert.equal(readlinkSync(path.join(root, "current")), `builds/${PREV}`, tag);
@@ -1247,7 +1248,7 @@ test("c2-b-ii-a-1b (Codex PR426-r3): a failure after the start halts: stopped, d
   assert.equal(killed.r.status, 1);
   assert.equal(killed.r.stderr, "sandboxd-install-failed interrupted\nsandboxd-install-halted\n");
   assert.ok(!existsSync(killed.unit));
-  assert.deepEqual(sysCalls(killed.calls).slice(-3), ["systemctl disable devos-sandboxd", "systemctl daemon-reload", "systemctl show -p LoadState --value devos-sandboxd"]);
+  assert.deepEqual(sysCalls(killed.calls).slice(-4), ["systemctl disable devos-sandboxd", "systemctl daemon-reload", "systemctl show -p LoadState --value devos-sandboxd", "systemctl is-active devos-sandboxd"]);
   // The ceiling covers a restart sweep: 30 minutes, the c4 check's limit; a launcher that exits fails at once.
   assert.match(readFileSync(SCRIPT, "utf8"), /^SOCKET_WAIT="\$\{SANDBOXD_SOCKET_WAIT:-1800\}"$/m);
   const t0 = Date.now();
@@ -1457,7 +1458,7 @@ test("c2-b-ii-a-1b (Codex PR428-r1 (5)): a closed or broken stderr never skips t
     const { r, calls, unit, root } = setup({ NO_SOCKET: "1", STDERR }, seedPrevious);
     assert.equal(r.status, 1, STDERR);
     assert.ok(!existsSync(unit), STDERR);
-    assert.deepEqual(sysCalls(calls).slice(-3), ["systemctl disable devos-sandboxd", "systemctl daemon-reload", "systemctl show -p LoadState --value devos-sandboxd"], STDERR);
+    assert.deepEqual(sysCalls(calls).slice(-4), ["systemctl disable devos-sandboxd", "systemctl daemon-reload", "systemctl show -p LoadState --value devos-sandboxd", "systemctl is-active devos-sandboxd"], STDERR);
     assert.ok(noRestart(calls), STDERR);
     assert.ok(releasedOwnTags(calls), STDERR);
     assert.equal(readlinkSync(path.join(root, "current")), `builds/${PREV}`, STDERR);
@@ -1485,7 +1486,7 @@ test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for th
   const ok = setup({ NO_SOCKET: "1" }, seedPrevious);
   assert.equal(ok.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halted\n");
   assert.ok(gone(ok.unit) && gone(wants(ok.unit)));
-  assert.equal(sysCalls(ok.calls).at(-1), "systemctl show -p LoadState --value devos-sandboxd");
+  assert.deepEqual(sysCalls(ok.calls).slice(-2), ["systemctl show -p LoadState --value devos-sandboxd", "systemctl is-active devos-sandboxd"]);
   // `disable` failed: the halt removes the unit's own wants link itself, and the read-back proves it.
   const noDisable = setup({ NO_SOCKET: "1", SYSTEMCTL_FAIL: "disable" }, seedPrevious);
   assert.equal(noDisable.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halted\n");
@@ -1497,6 +1498,7 @@ test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for th
     { NO_SOCKET: "1", UNIT_STUCK: "1" },
     { NO_SOCKET: "1", WANTS_STUCK: "1" },
     { NO_SOCKET: "1", DROPIN_STUCK: "1" },
+    { NO_SOCKET: "1", ACTIVE_AFTER_HALT: "1" },
     { NO_SOCKET: "1", LOAD_STATE: "" },
     { NO_SOCKET: "1", LOAD_STATE_RC: "1" },
     { NO_SOCKET: "1", LOAD_STATE: "loaded" },
@@ -1512,7 +1514,7 @@ test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for th
     const { r, calls, root } = setup(env, seedPrevious);
     assert.equal(r.status, 1, tag);
     assert.equal(r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halt-unproven\n", tag);
-    assert.equal(sysCalls(calls).at(-1), "systemctl show -p LoadState --value devos-sandboxd", tag);
+    assert.deepEqual(sysCalls(calls).slice(-2), ["systemctl show -p LoadState --value devos-sandboxd", "systemctl is-active devos-sandboxd"], tag);
     assert.ok(noRestart(calls), tag);
     assert.equal(readlinkSync(path.join(root, "current")), `builds/${PREV}`, tag);
   }
@@ -1761,4 +1763,32 @@ test("AT16v (#447 low 3): a re-exec that cannot run prints the fixed line and ex
   assert.equal(s.r.status, 1);
   assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
   assert.deepEqual(s.calls, []);
+});
+
+test("AT16b/AT16w (Codex PR453-r1): the halt proves the stop after its last reload; a record renamed by a failed mv is put back", { timeout: 120_000 }, () => {
+  // (1) A launcher started again before the halt's reload: never `halted`, and this install's build and tags are kept.
+  const again = setup({ NO_SOCKET: "1", ACTIVE_AFTER_HALT: "1" }, seedPrevious);
+  assert.equal(again.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halt-unproven\n");
+  assert.ok(!releasedOwnTags(again.calls));
+  assert.equal(readdir(path.join(again.root, "builds")).length, 2);
+  // (2) The record's rename took effect but mv failed: the record is put back (removed on a first install), `current` too.
+  for (const previous of [true, false]) {
+    const s = setup({ RECORD_MV_LATE: "1" }, previous ? seedPrevious : () => {});
+    assert.equal(s.r.stderr, "sandboxd-install-failed record\nsandboxd-install-halted\n", `previous=${previous}`);
+    if (previous) {
+      assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8"), `${PREV}\n`);
+      assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${PREV}`);
+    } else {
+      assert.ok(!existsSync(path.join(s.root, "installed-build")));
+      assert.ok(!readdir(s.root).includes("current"));
+    }
+    assert.deepEqual(readdir(path.join(s.root, "builds")), previous ? [PREV] : []);
+  }
+  // A put-back that cannot be proved fails `record-unproven` and keeps the build the record names, with its tags.
+  const stuck = setup({ RECORD_MV_LATE: "stuck" }, seedPrevious);
+  assert.equal(stuck.r.stderr, "sandboxd-install-failed record-unproven\nsandboxd-install-halted\n");
+  const named = readFileSync(path.join(stuck.root, "installed-build"), "utf8").trim();
+  assert.notEqual(named, PREV);
+  assert.ok(readdir(path.join(stuck.root, "builds")).includes(named));
+  assert.ok(!stuck.calls.some((c) => c.startsWith("docker rmi") && c.includes(`sandbox-agent:${named}`)));
 });
