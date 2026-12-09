@@ -45,6 +45,16 @@ function isObject(value: Json | undefined): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** An own data key, never set through the prototype chain, so even a name such as `__proto__` stays a key. */
+function define(obj: object, key: string, value: unknown): void {
+  Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+/** A caller key in an error message, cut to 40 characters, so a huge key never makes a huge message. */
+function keyName(key: string): string {
+  return JSON.stringify(key.length > 40 ? `${key.slice(0, 40)}…` : key);
+}
+
 /** An own value only: a key JSON.parse did not create (an inherited name) reads as absent. */
 function own(obj: JsonObject, key: string): Json | undefined {
   return Object.hasOwn(obj, key) ? obj[key] : undefined;
@@ -70,8 +80,8 @@ function fieldsOf(value: Json, names: readonly string[], what: string, arrays: r
     const v = own(value, name);
     if (arrays.includes(name) && v !== undefined) {
       if (!Array.isArray(v)) throw new LaneError("bad_input", `${what}.${name} must be a JSON array`);
-      out[name] = v.map((e, i) => primitive(e, `${what}.${name}[${i}]`));
-    } else out[name] = primitive(v, `${what}.${name}`);
+      define(out, name, v.map((e, i) => primitive(e, `${what}.${name}[${i}]`)));
+    } else define(out, name, primitive(v, `${what}.${name}`));
   }
   return out;
 }
@@ -125,12 +135,12 @@ function configMap(value: Json, what: string, nullable: boolean): Record<string,
   const out: Record<string, string | null> = {};
   for (const k of keys) {
     const v = value[k];
-    if (typeof v !== "string" && !(nullable && v === null)) throw new LaneError("bad_input", `${what}.${k} must be a string${nullable ? " or null" : ""}`);
+    if (typeof v !== "string" && !(nullable && v === null)) throw new LaneError("bad_input", `${what}[${keyName(k)}] must be a string${nullable ? " or null" : ""}`);
     // A model id is at most 200 characters, the bound a finished run's model is read with (Codex PR446-r2).
-    if (nullable && typeof v === "string" && v.length > 200) throw new LaneError("bad_input", `${what}.${k} must be at most 200 characters`);
+    if (nullable && typeof v === "string" && v.length > 200) throw new LaneError("bad_input", `${what}[${keyName(k)}] must be at most 200 characters`);
     // A key such as `__proto__` is defined as an own data key, never set through the prototype chain, so makeConfig
     // sees it and refuses it as an unknown tier or role.
-    Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+    define(out, k, v);
   }
   return out;
 }
@@ -141,7 +151,7 @@ export function readConfig(text: unknown): RouterConfig {
   const top = parse(text, "config");
   if (!isObject(top)) throw new LaneError("bad_input", "config must be a JSON object");
   for (const key of Object.keys(top)) {
-    if (!CONFIG_KEYS.includes(key)) throw new LaneError("bad_input", `config.${key} is not a router config key`);
+    if (!CONFIG_KEYS.includes(key)) throw new LaneError("bad_input", `config key ${keyName(key)} is not a router config key`);
   }
   const fresh: Record<string, unknown> = {};
   const models = own(top, "models");

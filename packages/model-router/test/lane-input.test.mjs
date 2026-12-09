@@ -94,5 +94,11 @@ test("AT13 (b1-i) bad input is refused with typed errors, only JSON text is read
   assert.throws(() => readConfig(J({ roles: { nobody: "opus" } })), (e) => e instanceof RouterConfigError);
   assert.throws(() => readConfig('{"roles":{"__proto__":"opus"}}'), (e) => e instanceof RouterConfigError);
 
+  // Pre-review lows: a `__proto__` name stays a key; a caller key in an error message is cut.
+  assert.deepEqual(Object.keys(fields('{"__proto__":[1]}', ["__proto__"], "x", ["__proto__"])), ["__proto__"]);
+  assert.throws(() => readConfig(J({ ["k".repeat(100_000)]: 1 })), (e) => e instanceof LaneError && e.message.length < 200);
+  assert.throws(() => readConfig(J({ models: { ["k".repeat(100_000)]: 1 } })), (e) => e instanceof LaneError && e.message.length < 200);
+  assert.throws(() => readHistory(undefined), code("bad_input"));
+
   assert.equal(calls, 0, "no caller getter, method or Proxy trap ran");
 });
