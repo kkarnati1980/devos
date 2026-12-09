@@ -362,6 +362,9 @@ function endKind(lane: LaneState, moduleId: string, taskId: string, history: rea
     return !idle && ids.every((x) => !Object.hasOwn(seenFor, x)) ? "new" : "ignore";
   }
   if (bound.taskId !== taskId) return "ignore";
+  // Rule 17e (Codex PR454-r1): an idle module has no run in flight, so an end whose last run is unseen cannot be for it
+  // and is ignored before the agreement check, whatever runs precede it (rule 17f has already refused a changed end).
+  if (idle && !bound.runs.includes(ids[ids.length - 1]!)) return "ignore";
   const runs = bound.runs;
   const prefix = (a: readonly string[], b: readonly string[]): boolean => a.length <= b.length && a.every((x, i) => x === b[i]);
   if (prefix(ids, runs)) return ids.length === runs.length && idle ? "redecision" : "ignore";

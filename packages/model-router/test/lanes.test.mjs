@@ -371,6 +371,10 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   assert.deepEqual(later2.actions, []);
   assert.equal(later2.lane, dn);
   assert.deepEqual(later2.lane.paused, ["policy_denied"]);
+  // Rule 17e (Codex PR454-r1): an unseen end that does not extend the processed runs is ignored too, never an error.
+  const alone = runEnded(dn, task("a"), [failed("dr3")]);
+  assert.deepEqual(alone.actions, []);
+  assert.equal(alone.lane, dn);
   assert.deepEqual(startNext(later2.lane).assignments, []);
   // Rule 17c (Codex PR446-r3): a budget resume names its stop. Stop A is resumed; a later stop B is not cleared by a replay of A's resume.
   let bs = startNext(openPhase(project("p16"), plan, { lanes: 2 })).lane;
