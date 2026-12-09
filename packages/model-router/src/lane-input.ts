@@ -1,6 +1,6 @@
 // M3.6-b1-i lane input boundary (docs/modules/M3.6.md rules 16, 16e). Pure: every caller value is read through
 // descriptors into fresh, checked values, so no caller getter, setter or Proxy trap runs and no caller object is kept.
-import { types } from "node:util";
+import { inspect, types } from "node:util";
 import { makeConfig, RouterConfigError, DEFAULT_CONFIG, type AttemptRecord, type RouterConfig, type RunErrorType } from "./index.js";
 
 export type LaneErrorCode = "bad_input" | "bad_state" | "gate_pending";
@@ -29,23 +29,22 @@ const UNBOUNDED = Number.MAX_SAFE_INTEGER;
 const CONFIG_KEYS: readonly string[] = ["models", "roles", "deadlockAttempts"];
 
 /**
- * Built-in objects with internal state (a Date, Map, boxed primitive, typed array, error and the like) are not plain
- * data even with their prototype set to null or Object.prototype (Codex PR449-r2): their state is not in own
- * properties, so reading them as plain objects would see an empty value. Each is detected by its internal slots.
+ * An ordinary object only (Codex PR449-r2, as an allowlist): V8 names the kind of every object from its internal
+ * class, whatever its prototype, and util.inspect reports that name without calling a getter, a custom inspector or a
+ * Proxy trap (Proxies are refused before this). A plain object is named `Object`; a Date, Map, WeakRef, Intl object,
+ * iterator, class instance or any other built-in or exotic kind is not, so it is never read as plain data.
  */
-const EXOTIC: readonly ((v: object) => boolean)[] = [
-  types.isDate, types.isRegExp, types.isMap, types.isSet, types.isWeakMap, types.isWeakSet, types.isBoxedPrimitive,
-  types.isAnyArrayBuffer, types.isArrayBufferView, types.isPromise, types.isNativeError, types.isGeneratorObject,
-  types.isMapIterator, types.isSetIterator, types.isModuleNamespaceObject, types.isExternal, types.isArgumentsObject,
-];
+const INSPECT = { depth: 0, customInspect: false, showProxy: true, getters: false, maxStringLength: 0, maxArrayLength: 0, breakLength: Infinity } as const;
+function ordinary(raw: object, proto: unknown): boolean {
+  const shown = inspect(raw, INSPECT);
+  return proto === null ? shown.startsWith("[Object: null prototype] {") : shown.startsWith("{");
+}
 
-/** A plain object: no Proxy, no array, no built-in internal state, and Object.prototype or null as its prototype. */
+/** A plain object: no Proxy, no array, Object.prototype or null as its prototype, and an ordinary object (no internal state). */
 function plainObject(raw: unknown, what: string): asserts raw is object {
-  if (typeof raw !== "object" || raw === null || types.isProxy(raw) || Array.isArray(raw) || EXOTIC.some((is) => is(raw))) {
-    throw new LaneError("bad_input", `${what} must be a plain object`);
-  }
+  if (typeof raw !== "object" || raw === null || types.isProxy(raw) || Array.isArray(raw)) throw new LaneError("bad_input", `${what} must be a plain object`);
   const proto = protoOf(raw, what);
-  if (proto !== Object.prototype && proto !== null) throw new LaneError("bad_input", `${what} must be a plain object`);
+  if ((proto !== Object.prototype && proto !== null) || !ordinary(raw, proto)) throw new LaneError("bad_input", `${what} must be a plain object`);
 }
 
 function protoOf(raw: object, what: string): unknown {
