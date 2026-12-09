@@ -569,7 +569,7 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
   const first = src.split("\n").find((l) => l.startsWith("{ trap "));
   assert.ok(first);
   // The startup trap, run exactly as the script has it, then signalled after `exec 8>&2`: plain, full and closed stderr.
-  const body = `${first}\nexec 8>&2 || true\nset -euo pipefail\ntrap '' PIPE\nkill -TERM $$\nsleep 30\nexit 0\n`;
+  const body = `${first}\nexec 8>&2 || exec 8>&-\nset -euo pipefail\ntrap '' PIPE\nkill -TERM $$\nsleep 30\nexit 0\n`;
   const run = (pre) => {
     const t0 = Date.now();
     const r = spawnSync("bash", ["-c", `${pre}exec bash -c "$0"`, body], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
@@ -618,7 +618,7 @@ test("AT16v (Codex PR444-r3, design note \"The shell never writes to stderr\"): 
   // By source: fd 2 goes to /dev/null right after fd 8, `say`, `fail` and the failing trap, and before any other step.
   const src = readFileSync(SCRIPT, "utf8");
   const at = (x) => src.indexOf(x);
-  assert.ok(at("exec 8>&2 || true") < at("say() {") && at("say() {") < at("fail() {") && at("fail() {") < at("trap 'fail interrupted' INT TERM HUP") && at("trap 'fail interrupted' INT TERM HUP") < at("exec 2>/dev/null || true") && at("exec 2>/dev/null || true") < at("P=\"${SANDBOXD_PREFIX"));
+  assert.ok(at("exec 8>&2 || exec 8>&-") < at("say() {") && at("say() {") < at("fail() {") && at("fail() {") < at("trap 'fail interrupted' INT TERM HUP") && at("trap 'fail interrupted' INT TERM HUP") < at("exec 2>/dev/null || true") && at("exec 2>/dev/null || true") < at("P=\"${SANDBOXD_PREFIX"));
 });
 
 // Design note "One boundary for signals, one rule for paths" (M3.1, after Codex PR437-r3).
@@ -708,35 +708,27 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   assert.deepEqual(s.calls, []);
   assert.ok(!existsSync(s.root));
   // The first command of the script is the trap that needs no function (a signal before `fail` exists). Codex PR453-r4
-  // (medium): it runs before the start-up group that drops SHELLOPTS and BASH_ENV, and before the re-exec; it shares its
+  // (medium): it runs before the start-up group that drops SHELLOPTS and BASH_ENV; it shares its
   // one-line group only with `set +x` (fd 2 on /dev/null, fd 8 the real stderr for the group).
   const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
   assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+xv; \} 8>&2 2>\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+xv; \} 2>\/dev\/null$/);
   // Its line goes to fd 8 when fd 8 is open, and otherwise to the fd 2 of the moment.
   assert.match(code[0], /if \[ -e \/dev\/fd\/8 \]; then .*>&8 8>&- 9>&-.* else .*>&3 3>&- 8>&- 9>&-.*3>&2 2>\/dev\/null/);
   // fd 8 is made permanent on the very next line; the start-up group follows it.
-  assert.equal(code[1], "exec 8>&2 || true");
-  assert.ok(code[2].startsWith("{ r=0;"));
+  assert.equal(code[1], "exec 8>&2 || exec 8>&-");
+  assert.ok(code[2] === "{ export -n SHELLOPTS; unset BASH_ENV; } 2>/dev/null");
   // Nothing before `set -euo pipefail` arms another trap.
   assert.ok(!code.slice(1, code.indexOf("set -euo pipefail")).some((l) => /^\s*\{?\s*trap /.test(l)));
 });
 
-test("AT16v (Codex PR453-r4, medium): a signal during the start-up group, with xtrace exported, still fails `interrupted`", { timeout: 60_000 }, () => {
-  // A real bash with SHELLOPTS=xtrace exported and no `env` on PATH, so the start-up group takes its no-`env` path. Its
-  // `timeout` is a stub that, the first time, sends SIGTERM to the installer's shell and exits 0 without printing. The trap
-  // armed by the first command catches it: exactly the fixed line, and no trace line.
-  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), "devos-at16v-r4-"));
-  after(() => rmSync(dir, { recursive: true, force: true }));
-  const bin = path.join(dir, "bin");
-  mkdirSync(bin);
-  const which = (t) => spawnSync("bash", ["-c", `type -P ${t}`], { encoding: "utf8" }).stdout.trim();
-  writeFileSync(path.join(bin, "timeout"), `#!/bin/sh\nif [ ! -e "${dir}/killed" ]; then : > "${dir}/killed"; kill -TERM "$PPID"; exit 0; fi\nexec ${which("timeout")} "$@"\n`, { mode: 0o755 });
-  symlinkSync(which("printf"), path.join(bin, "printf"));
-  const r = spawnSync(which("bash"), [SCRIPT], { encoding: "utf8", env: { PATH: bin, SHELLOPTS: "xtrace" }, timeout: 30_000 });
-  assert.ok(existsSync(path.join(dir, "killed")));
-  assert.equal(r.signal, null);
-  assert.equal(r.status, 1);
-  assert.equal(r.stderr, "sandboxd-install-failed interrupted\n");
+test("AT16v (Codex PR453-r4, medium): with xtrace exported, a signal at the first child still fails `interrupted`, with no trace line", { timeout: 60_000 }, () => {
+  // The start-up group runs only builtins now (pre-review of w3-a), so its window is covered by the source test above; the
+  // first child (the repository path's `dirname`) signals the installer with SHELLOPTS=xtrace exported to it.
+  const s = setup({ KILL_AT_DIRNAME: "1", SHELLOPTS: "xtrace" });
+  assert.equal(s.r.signal, null);
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed interrupted\n");
+  assert.deepEqual(s.calls, []);
 });
 
 
@@ -774,7 +766,7 @@ test("AT16v (#447 low 3): a caller's SHELLOPTS (xtrace) and BASH_ENV never reach
   assert.equal(plain.r.stderr, "");
   staged(plain, "xtrace");
   assert.ok(counts(plain).every((n) => n === "0"));
-  // BASH_ENV: the file is sourced once by the first shell at most, never by the re-executed one, and no child sees it.
+  // BASH_ENV: the file is sourced once, by the installer's own shell at its start, and no child sees it.
   const be = path.join(realpathSync(os.tmpdir()), `devos-bash-env-${process.pid}`);
   writeFileSync(be, `echo sourced >> "${be}.log"\n`);
   after(() => { rmSync(be, { force: true }); rmSync(`${be}.log`, { force: true }); });
@@ -784,13 +776,16 @@ test("AT16v (#447 low 3): a caller's SHELLOPTS (xtrace) and BASH_ENV never reach
   assert.ok(counts(b).every((n) => n === "0"));
 });
 
-test("AT16v (#447 low 3): a re-exec that cannot run prints the fixed line and exits 1", { timeout: 60_000 }, () => {
-  // A PATH with `timeout` and `printf` only: `env` is missing, so the group prints its line.
+test("AT16v (pre-review of w3-a, medium): SHELLOPTS and BASH_ENV are dropped by builtins, with no re-exec and no `env`", { timeout: 60_000 }, () => {
+  // A PATH with `timeout` and `printf` only: no `env`, so a re-exec could not run; the run still drops both and, with xtrace
+  // exported, prints no trace line: it fails at its first missing tool with one fixed line and no Docker call.
   const bin = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-nopath-")));
   made.push(bin);
   for (const f of ["timeout", "printf"]) symlinkSync(spawnSync("sh", ["-c", `ls /usr/bin/${f} /bin/${f} 2>/dev/null | head -n 1`], { encoding: "utf8" }).stdout.trim(), path.join(bin, f));
   const s = setup({ SHELLOPTS: "xtrace", PATH: bin });
   assert.equal(s.r.status, 1);
-  assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+  assert.match(s.r.stderr, /^sandboxd-install-failed [a-z-]+\n$/);
   assert.deepEqual(s.calls, []);
+  // By source: no `exec` of the script itself.
+  assert.ok(!/\bexec env /.test(readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")));
 });
