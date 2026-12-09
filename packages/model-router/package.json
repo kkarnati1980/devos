@@ -3,19 +3,26 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "DevOS model router: role models and the Sonnet, Sonnet, Opus escalation ladder with handoff (M3.6, D6, ADR-0006, ADR-0009 §5).",
+  "description": "DevOS model router: role models and the Sonnet, Sonnet, Opus escalation ladder with handoff (M3.6, D6, ADR-0006, ADR-0009 \u00a75).",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./lanes": {
+      "types": "./dist/lanes.d.ts",
+      "default": "./dist/lanes.js"
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json && node --test \"test/*.test.mjs\""
+    "build": "pnpm --filter @devos/build-loop run build && tsc -p tsconfig.json",
+    "typecheck": "pnpm --filter @devos/build-loop run build && tsc -p tsconfig.json --noEmit",
+    "test": "pnpm --filter @devos/build-loop run build && tsc -p tsconfig.json && node --test \"test/*.test.mjs\""
+  },
+  "dependencies": {
+    "@devos/build-loop": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.7.0",
