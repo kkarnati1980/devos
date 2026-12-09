@@ -21,12 +21,34 @@
 # SANDBOXD_PREFIX (which also prefixes /proc), DOCKER, SYSTEMCTL, GETFACL and SANDBOXD_SOCKET_WAIT exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
-# Codex PR442-r1: the very first command arms a self-contained trap (no function needed), so a signal before `fail` exists
+# Pre-review of #447 (low 3), design note "The shell never writes to stderr": a caller's exported SHELLOPTS (`xtrace` writes a
+# trace line for every command to the shell's own stderr, which can block on a full pipe) or BASH_ENV (sourced by every
+# non-interactive bash) is dropped before anything else: the script re-execs itself once without them. The group's own fd 2 is
+# /dev/null, so no trace line of the group (nor the shell's) reaches the real stderr, and the real stderr is carried to the
+# new shell as fd 2 again (fd 3 is closed in it). A host without `env`, or an exec that fails, prints the fixed line by a
+# time-limited external `printf` and exits 1. After the exec SHELLOPTS is no longer exported, so it cannot loop.
+{ r=0; case "$(declare -p SHELLOPTS)" in "declare -"*x*" SHELLOPTS="*) r=1 ;; esac; [ -z "${BASH_ENV+x}" ] || r=1
+  if [ "$r" = 1 ]; then
+    if command -v env >/dev/null; then
+      shopt -s execfail
+      exec env -u SHELLOPTS -u BASH_ENV "$BASH" "${BASH_SOURCE[0]}" "$@" 2>&3 3>&-
+      # Only a failed exec gets here, with the exec's redirections left in place (fd 2 the real stderr, fd 3 closed).
+      { set +x; } 2>/dev/null
+      timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-failed setup" >&2
+    else
+      timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-failed setup" >&3
+    fi
+    exit 1
+  fi; unset r; } 3>&2 2>/dev/null
+# Pre-review of #447 (low 1), same note: no child inherits the lock (fd 9) or the stderr copy (fd 8): every external command
+# carries `8>&- 9>&-` on itself (the `flock` itself needs fd 9; `say`'s `printf` closes fd 8 after duplicating it). A group
+# never closes them as a whole: a trap runs inside the group it interrupts, with its redirections, and `say` needs fd 8 there.
+# Codex PR442-r1: the first command after that group arms a self-contained trap (no function needed), so a signal before `fail` exists
 # still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a dead stderr changes nothing; pre-review low); the
 # `fail` trap below replaces it. Codex PR444-r2: its line is written like every other one, by a time-limited external
 # `printf` (fd 3 carries stderr into the group, whose own fd 2, and so the shell's job-status line, is /dev/null), so a
 # full stderr pipe cannot hold a signalled run either. No line the installer prints is a builtin write.
-trap 'trap "" PIPE; { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&3; } 3>&2 2>/dev/null || true; exit 1' INT TERM HUP
+trap 'trap "" PIPE; { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&3 3>&- 8>&- 9>&-; } 3>&2 2>/dev/null || true; exit 1' INT TERM HUP
 set -euo pipefail
 umask 077
 
@@ -44,7 +66,7 @@ exec 8>&2 || true
 # child's TERM to default; `--kill-after` is the backstop). The group's `2>/dev/null` also covers the shell's own
 # job-status line if the kill-after fires, which would otherwise be a blocking write to the same full stderr (pre-review
 # low). Fixed lines stay best effort.
-say() { { timeout --kill-after=1 5 printf '%s\n' "$1" >&8; } 2>/dev/null || true; }
+say() { { timeout --kill-after=1 5 printf '%s\n' "$1" >&8 8>&- 9>&-; } 2>/dev/null || true; }
 HALT=0
 # Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
 fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; [ "$HALT" = 0 ] || halt; exit 1; }
@@ -58,7 +80,7 @@ trap 'fail interrupted' INT TERM HUP
 # errexit or redirection diagnostic) can block on a full stderr pipe. The real stderr lives only as fd 8, and only `say`
 # (a time-limited external `printf`) writes there. `say`, `fail` and the failing trap are armed above, before this line, so
 # no signal finds a trap whose line would go to /dev/null.
-exec 2>/dev/null || true
+exec 2>/dev/null || fail setup
 
 # Base images, resolved in CI on 8 Dec 2026 (M3.1 build record, c2-b-ii-a): multi-arch index digests.
 readonly NODE_SLIM='node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb'
@@ -82,7 +104,7 @@ DROPIN="$P/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf"
 PROC="$P/proc"
 # Pre-review of the #442 replacement (nit 5): a killed `dirname` must not turn the repository into `/`; every command
 # substitution here is checked by the installer itself (a substitution's subshell does not inherit the failing trap).
-SELF_DIR="$(dirname "${BASH_SOURCE[0]}")" || fail setup
+SELF_DIR="$(dirname "${BASH_SOURCE[0]}" 8>&- 9>&-)" || fail setup
 REPO="$(cd "$SELF_DIR/../.." && pwd)" || fail setup
 [[ "$REPO" == /* ]] || fail setup
 ROOT="$P/root/.devos/sandbox"
@@ -101,17 +123,17 @@ for v in $ENVS; do case "$v" in DOCKER_*|BUILDX_*|BUILDKIT_*) unset "$v" ;; esac
 export DOCKER_HOST="unix:///var/run/docker.sock"
 
 # Runs a Docker call with a time limit; its output is never printed (it could quote image config).
-d() { local t="$1"; shift; timeout --kill-after=10 "$t" "$DOCKER" "$@"; }
-sc() { timeout --kill-after=10 120 "$SYSTEMCTL" "$@" >/dev/null 2>&1; }
+d() { local t="$1"; shift; timeout --kill-after=10 "$t" "$DOCKER" "$@" 8>&- 9>&-; }
+sc() { timeout --kill-after=10 120 "$SYSTEMCTL" "$@" >/dev/null 2>&1 8>&- 9>&-; }
 # The stop is proved: a unit that is not loaded and not running needs none; otherwise `stop` must leave it inactive or failed.
 stopped() {
   local load state
-  load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)" || load=unanswered
+  load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null 8>&- 9>&-)" || load=unanswered
   load="${load//[^a-z-]/}"
-  state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null)" || true
+  state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null 8>&- 9>&-)" || true
   if [ "$load" = not-found ]; then case "$state" in inactive|failed) return 0 ;; esac; fi
   sc stop devos-sandboxd || return 1
-  state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null)" || true
+  state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null 8>&- 9>&-)" || true
   case "$state" in inactive|failed) return 0 ;; *) return 1 ;; esac
 }
 # Design note "A failed install never starts anything" (AT16b), as 1b-i-w keeps it: every failure after the stop stops the
@@ -125,9 +147,9 @@ halt() {
   local stop_ok=0 load rc
   if stopped; then INSTALLED=0; stop_ok=1; fi
   sc disable devos-sandboxd
-  { rm -f "$UNIT" "$UNIT.tmp" "$WANTS" "$DROPIN" "$DROPIN.tmp"; } 2>/dev/null
+  { rm -f "$UNIT" "$UNIT.tmp" "$WANTS" "$DROPIN" "$DROPIN.tmp" 8>&- 9>&-; } 2>/dev/null
   sc daemon-reload
-  load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)"; rc=$?
+  load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null 8>&- 9>&-)"; rc=$?
   [ "$rc" = 0 ] || load=unanswered
   if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
      && [ "$load" = not-found ]; then
@@ -140,12 +162,12 @@ INSTALLED=0
 KEEP=0
 EXTRACT=""
 
-[ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
+[ -n "$P" ] || [ "$(id -u 8>&- 9>&-)" -eq 0 ] || fail not-root
 # Pre-review of the PR424-r2 fix (low 2): every step has a failure handler, so every failure prints its fixed line.
 # Pre-review of the #437 replacement (low 1): no directory is made through a link either, so each existing component above
 # the install root is proved not to be a link before the `mkdir` (the real-path check below then proves the whole path).
 for c in "$P/root" "$P/root/.devos" "$ROOT"; do [ ! -L "$c" ] || fail setup; done
-mkdir -p "$(dirname "$LOCK")" "$ROOT" 2>/dev/null || fail setup
+mkdir -p "$(dirname "$LOCK" 8>&- 9>&-)" "$ROOT" 2>/dev/null 8>&- 9>&- || fail setup
 # Same note (b): every path the installer acts on is proved with the launcher's own rule (`hostPaths` resolves the real path
 # and requires the literal `/root/.devos/sandbox/builds/` prefix). A link anywhere above the install root (a linked `/root`,
 # `/root/.devos` or install root) is refused here, before the lock is taken or anything is made through it.
@@ -153,12 +175,12 @@ mkdir -p "$(dirname "$LOCK")" "$ROOT" 2>/dev/null || fail setup
 # every trailing newline, including newlines that belong to a name, so `realpath`'s answer is read with a sentinel byte
 # after it and compared with the literal path, its one newline and the sentinel, byte for byte. A target named with a
 # trailing newline then never matches the literal path.
-real_is() { local r; r="$(realpath -e "$1" 2>/dev/null && printf x)" || return 1; [ "$r" = "$2"$'\n'x ]; }
+real_is() { local r; r="$(realpath -e "$1" 2>/dev/null 8>&- 9>&- && printf x)" || return 1; [ "$r" = "$2"$'\n'x ]; }
 real_is "$ROOT" "$ROOT" || fail setup
 # Pre-review of the PR440-r1 fix (low): the lock is never opened through a link, and opening it truncates nothing.
 [ ! -L "$LOCK" ] || fail setup
 { exec 9>>"$LOCK"; } 2>/dev/null || fail setup
-flock -n 9 || fail locked
+flock -n 9 8>&- || fail locked
 # Codex PR426-r1 (2): decision B needs getfacl; a host without it is refused before anything is created or probed.
 command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 
@@ -187,7 +209,7 @@ cleanup() {
   # Pre-review of 1b-i-w (low 3): a build directory a launcher may still run from (a halt that could not prove its stop)
   # is kept, as its tags are.
   # A put-back that was not proved (KEEP) keeps them too: `current` may still name this build.
-  [ -z "$STAGE" ] || [ "$INSTALLED" = 1 ] || [ "$KEEP" = 1 ] || { rm -rf "$STAGE"; } 2>/dev/null
+  [ -z "$STAGE" ] || [ "$INSTALLED" = 1 ] || [ "$KEEP" = 1 ] || { rm -rf "$STAGE" 8>&- 9>&-; } 2>/dev/null
 }
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
 STAGE=""
@@ -200,7 +222,7 @@ trap cleanup EXIT
 # The EXIT trap acts on STAGE and BUILD only once each is set: STAGE right before this run's `mkdir` of the build directory
 # (its name proved absent), BUILD once DOCKER_CONFIG names its empty client configuration (no tag of this id can exist
 # before), so a refused `builds`, a signal before that point or a failed client configuration makes no Docker call at all.
-B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
+B="i-$(date -u +%Y%m%d%H%M%S 8>&- 9>&-)-$(od -An -N4 -tx1 /dev/urandom 8>&- 9>&- | tr -d ' \n' 8>&- 9>&-)" || fail setup
 [[ "$B" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || fail setup
 # c2-b-ii-a-1b-i-v (a): `builds` must be root's own real directory (never a link that would put a build elsewhere), and the
 # build directory is made by one plain `mkdir`, which fails on any existing entry, so no install ever writes into a live
@@ -208,7 +230,7 @@ B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || 
 # EXIT trap never removes a directory another run made.
 # Pre-review (nit): an existing `builds` must also be this user's own; its mode is set to 0700 by the `chmod` after the
 # real-path check below (`mkdir -p -m` sets it only when it creates the directory; ShellCheck SC2174).
-{ mkdir -p -m 0700 "$ROOT/builds" && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] && [ -O "$ROOT/builds" ]; } 2>/dev/null || fail setup
+{ mkdir -p -m 0700 "$ROOT/builds" 8>&- 9>&- && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] && [ -O "$ROOT/builds" ]; } 2>/dev/null || fail setup
 # Same note (b): the build directory's parent has the real path the launcher requires, byte for byte, so any build this
 # installer stages is one `hostPaths` accepts (a link swapped in above it since the first check is refused too).
 # Codex PR440-r1 (medium): this check comes before the only change to an existing directory (the `chmod`), so a rejected
@@ -218,7 +240,7 @@ B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || 
 # made through it; a link present here is refused before the `chmod`, the build directory and every Docker call, and a
 # build staged through a link swapped in later gets no catalogue from the launcher (`hostPaths`, AT8).
 real_is "$ROOT/builds" "$P/root/.devos/sandbox/builds" || fail setup
-chmod 0700 "$ROOT/builds" 2>/dev/null || fail setup
+chmod 0700 "$ROOT/builds" 2>/dev/null 8>&- 9>&- || fail setup
 # Design note "Cleanup is named before the step that makes it, and runs where no signal can stop it" (M3.1, after the
 # review-round limit on #442: PR437-r1 (3), PR442-r2 and PR442-r3 each found a way for a signal to leave the build
 # directory, because its removal depended on which process a signal reached and when). The name is proved absent first
@@ -229,17 +251,17 @@ chmod 0700 "$ROOT/builds" 2>/dev/null || fail setup
 # re-armed here: the failing trap armed at the top stays in force.
 [ ! -e "$ROOT/builds/$B" ] && [ ! -L "$ROOT/builds/$B" ] || fail setup
 STAGE="$ROOT/builds/$B"
-mkdir -m 0700 "$STAGE" 2>/dev/null || fail setup
+mkdir -m 0700 "$STAGE" 2>/dev/null 8>&- 9>&- || fail setup
 # PR424-r1 (3): an empty client configuration, inside the staging directory (removed on exit).
-mkdir -m 0700 "$STAGE/docker-config" 2>/dev/null || fail setup
+mkdir -m 0700 "$STAGE/docker-config" 2>/dev/null 8>&- 9>&- || fail setup
 export DOCKER_CONFIG="$STAGE/docker-config"
 # Codex PR437-r2 (1): BUILD, which arms the EXIT trap's `rmi`, is set only once the empty client configuration is in place
 # (no tag of this id exists before the builds below), so no Docker call of this run ever uses a default configuration.
 BUILD="$B"
 
 # Decision D: the group, then the CLI's answer for a missing object.
-if [ -z "$P" ]; then getent group devos-sandbox >/dev/null || groupadd --system devos-sandbox >/dev/null 2>&1 || fail group; fi
-probe="devos-check-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
+if [ -z "$P" ]; then getent group devos-sandbox >/dev/null 8>&- 9>&- || groupadd --system devos-sandbox >/dev/null 2>&1 8>&- 9>&- || fail group; fi
+probe="devos-check-$(od -An -N8 -tx1 /dev/urandom 8>&- 9>&- | tr -d ' \n' 8>&- 9>&-)" || fail setup
 [[ "$probe" =~ ^devos-check-[0-9a-f]{16}$ ]] || fail setup
 d 60 rm -f "$probe" >/dev/null 2>&1 || fail rm-missing
 d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
@@ -247,7 +269,7 @@ d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
 # Decision B (pre-review 1, medium): the socket directory is made fresh on /run, so a default ACL on /run would be inherited
 # by it and hand the new socket to whoever it names. Codex PR426-r1 (2), "Nothing is acted on until it is proved": the
 # absence of a default ACL must be read, so a host without getfacl is refused (`getfacl-missing`, install the `acl` package).
-acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
+acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null 8>&- 9>&-)" || fail run-acl-unreadable
 # Pre-review of the #442 replacement (low 4): the whitespace is stripped in the shell itself, so no killed child can make
 # a default ACL read as empty.
 [ -z "${acl//[[:space:]]/}" ] || fail run-default-acl
@@ -265,8 +287,8 @@ d 300 cp "$EXTRACT:/app" "$STAGE/app" >/dev/null 2>&1 || fail extract
 d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || fail extract
 EXTRACT=""
 [ -f "$STAGE/node" ] && [ -f "$STAGE/app/dist/sandboxd-main.js" ] || fail extract
-chmod 0700 "$STAGE/node" 2>/dev/null || fail extract
-timeout --kill-after=10 30 "$STAGE/node" --version >/dev/null 2>&1 || fail node-version
+chmod 0700 "$STAGE/node" 2>/dev/null 8>&- 9>&- || fail extract
+timeout --kill-after=10 30 "$STAGE/node" --version >/dev/null 2>&1 8>&- 9>&- || fail node-version
 
 # Decision C: the images, in their catalogue repositories under this install's own tag `:i-<build>` (local tags, never pushed
 # or pulled; pre-review 3, "The live catalogue's names never move").
@@ -301,7 +323,7 @@ AGENT_CFG="$AGENT_CFG" EGRESS_CFG="$EGRESS_CFG" timeout --kill-after=10 30 "$STA
     const { checkImageConfig } = await import(process.argv[1]);
     checkImageConfig(process.env.AGENT_CFG, "sandbox");
     checkImageConfig(process.env.EGRESS_CFG, "proxy");
-  ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail image-config
+  ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 8>&- 9>&- || fail image-config
 
 # The catalogue, checked by the package it will be read by and written to staging (c2-b-ii-a-1b-i-w installs it).
 AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.json" OUT="$STAGE/catalogue.json" \
@@ -314,14 +336,14 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
     c.proxyImage = process.env.EGRESS;
     readCatalogue(c);
     writeFileSync(process.env.OUT, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
-  ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail catalogue
+  ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 8>&- 9>&- || fail catalogue
 
 # c2-b-ii-a-1b-i-w: the launcher's build image has served its purpose; its tag is released before the stop, so a failed
 # `rmi` (a daemon outage) stops nothing (PR431-r1 (1), as 1b-i-t had it).
 d 60 rmi "devos-sandboxd-build:$BUILD" >/dev/null 2>&1 || fail cleanup
 BUILD_TAG=0
 
-mkdir -p "$(dirname "$UNIT")" 2>/dev/null || fail unit
+mkdir -p "$(dirname "$UNIT" 8>&- 9>&-)" 2>/dev/null 8>&- 9>&- || fail unit
 # The previous install's record names the build whose tags this install releases once its own start is proved. A record
 # names a build only when it is exactly the 26 bytes of one id and its newline (Codex PR432-r1 (4)); anything else is
 # ignored, and a record that is not a plain file fails `record` before the stop.
@@ -329,10 +351,10 @@ REC="$ROOT/installed-build"
 if [ -e "$REC" ] || [ -L "$REC" ]; then [ -f "$REC" ] && [ ! -L "$REC" ] || fail record; fi
 PREV_BUILD=""
 if [ -f "$REC" ]; then
-  recsize="$(wc -c <"$REC" 2>/dev/null)" || fail record
-  if [ "$recsize" = 26 ]; then PREV_BUILD="$(head -c 26 "$REC" 2>/dev/null | tr -d '\000')" || fail record; fi
+  recsize="$(wc -c <"$REC" 2>/dev/null 8>&- 9>&-)" || fail record
+  if [ "$recsize" = 26 ]; then PREV_BUILD="$(head -c 26 "$REC" 2>/dev/null 8>&- 9>&- | tr -d '\000' 8>&- 9>&-)" || fail record; fi
 fi
-[[ "$PREV_BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] && printf '%s\n' "$PREV_BUILD" | cmp -s - "$REC" || PREV_BUILD=""
+[[ "$PREV_BUILD" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] && printf '%s\n' "$PREV_BUILD" | cmp -s - "$REC" 8>&- 9>&- || PREV_BUILD=""
 
 # From the stop on, every failure halts (AT16b).
 HALT=1
@@ -341,27 +363,27 @@ stopped || fail stop
 RUNDIR="$P/run/devos-sandbox"
 if [ -e "$RUNDIR" ] || [ -L "$RUNDIR" ]; then
   [ -d "$RUNDIR" ] && [ ! -L "$RUNDIR" ] || fail run-dir
-  ext="$(timeout --kill-after=10 30 "$GETFACL" -s -c -p "$RUNDIR" 2>/dev/null)" || fail run-dir-acl-unreadable
+  ext="$(timeout --kill-after=10 30 "$GETFACL" -s -c -p "$RUNDIR" 2>/dev/null 8>&- 9>&-)" || fail run-dir-acl-unreadable
   [ -z "${ext//[[:space:]]/}" ] || fail run-dir-acl
 fi
-acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
+acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null 8>&- 9>&-)" || fail run-acl-unreadable
 [ -z "${acl//[[:space:]]/}" ] || fail run-default-acl
-{ rm -f "$SOCKET"; } 2>/dev/null || fail stop
+{ rm -f "$SOCKET" 8>&- 9>&-; } 2>/dev/null || fail stop
 # "Boot starts only a proved install" (PR434-r1 (2)): the wants link is gone, and proved gone, until the proof; `enable` runs
 # after it.
-{ rm -f "$WANTS" && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ]; } 2>/dev/null || fail unit
-{ install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" && mv -f "$UNIT.tmp" "$UNIT"; } 2>/dev/null || fail unit
+{ rm -f "$WANTS" 8>&- 9>&- && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ]; } 2>/dev/null || fail unit
+{ install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" 8>&- 9>&- && mv -f "$UNIT.tmp" "$UNIT" 8>&- 9>&-; } 2>/dev/null || fail unit
 # Design note (c): the proof start runs this install's build, not `current`: the runtime drop-in empties `ExecStart=` and
 # names the new build's paths (the same lock and flags as the unit), with `Restart=no` and an empty `RestartForceExitStatus=`
 # ("No restart can pass for the first start", PR432-r1 (1)). It names no condition, so an operator's own conditions hold.
 NEWB="/root/.devos/sandbox/builds/$BUILD"
-{ mkdir -p "$(dirname "$DROPIN")" \
+{ mkdir -p "$(dirname "$DROPIN" 8>&- 9>&-)" 8>&- 9>&- \
   && printf '[Service]\nExecStart=\nExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock %s/node %s/app/dist/sandboxd-main.js\nRestart=no\nRestartForceExitStatus=\n' "$NEWB" "$NEWB" > "$DROPIN.tmp" \
-  && mv -fT "$DROPIN.tmp" "$DROPIN"; } 2>/dev/null || fail unit
+  && mv -fT "$DROPIN.tmp" "$DROPIN" 8>&- 9>&-; } 2>/dev/null || fail unit
 sc daemon-reload || fail daemon-reload
 # The restart policy is read back by name before the start (PR432-r1 (1)): exactly one `Restart=no` and an empty
 # `RestartForceExitStatus=`.
-policy="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Restart -p RestartForceExitStatus devos-sandboxd 2>/dev/null)" || fail restart-policy
+policy="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Restart -p RestartForceExitStatus devos-sandboxd 2>/dev/null 8>&- 9>&-)" || fail restart-policy
 pr="" pf="" nr=0 nf=0
 while IFS= read -r line; do
   case "$line" in Restart=*) pr="${line#Restart=}"; nr=$((nr + 1)) ;; RestartForceExitStatus=*) pf="${line#*=}"; nf=$((nf + 1)) ;; esac
@@ -372,7 +394,7 @@ sc start devos-sandboxd || fail start
 # One snapshot of the running invocation: active and running, a main PID and an invocation id.
 live() {
   local out k v a="" s="" pid="" inv=""
-  out="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p ActiveState -p SubState -p MainPID -p InvocationID devos-sandboxd 2>/dev/null)" || return 1
+  out="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p ActiveState -p SubState -p MainPID -p InvocationID devos-sandboxd 2>/dev/null 8>&- 9>&-)" || return 1
   while IFS='=' read -r k v; do
     case "$k" in ActiveState) a="$v" ;; SubState) s="$v" ;; MainPID) pid="$v" ;; InvocationID) inv="$v" ;; esac
   done <<<"$out"
@@ -397,7 +419,7 @@ answers() {
       if (nl === -1 || nl !== buf.length - 1) process.exit(1);
       try { const v = JSON.parse(buf.slice(0, nl)); process.exit(v !== null && typeof v === "object" && !Array.isArray(v) && typeof v.ok === "boolean" ? 0 : 1); } catch { process.exit(1); }
     });
-  ' >/dev/null 2>&1
+  ' >/dev/null 2>&1 8>&- 9>&-
 }
 # Design note (d): the serving launcher is this install's own by identity, not state. Its main PID's executable is the new
 # build's node and its command line is exactly that node and the new build's entry point (`flock --no-fork` execs the
@@ -406,16 +428,16 @@ answers() {
 # byte").
 own() {
   local pid="${1%% *}" exe
-  exe="$(readlink "$PROC/$pid/exe" 2>/dev/null && printf x)" || return 1
+  exe="$(readlink "$PROC/$pid/exe" 2>/dev/null 8>&- 9>&- && printf x)" || return 1
   [ "$exe" = "$NEWB/node"$'\n'x ] || return 1
-  printf '%s\0%s\0' "$NEWB/node" "$NEWB/app/dist/sandboxd-main.js" | cmp -s - "$PROC/$pid/cmdline"
+  printf '%s\0%s\0' "$NEWB/node" "$NEWB/app/dist/sandboxd-main.js" | cmp -s - "$PROC/$pid/cmdline" 8>&- 9>&-
 }
 until_s=$((SECONDS + SOCKET_WAIT))
 FIRST="$(live)" || fail start-exited
 until [ -S "$SOCKET" ]; do
   [ "$(live)" = "$FIRST" ] || fail start-exited
   [ "$SECONDS" -lt "$until_s" ] || fail no-socket
-  sleep 1 || fail no-socket
+  sleep 1 8>&- 9>&- || fail no-socket
 done
 [ "$(live)" = "$FIRST" ] || fail start-exited
 answers || fail start-unanswered
@@ -424,9 +446,9 @@ own "$FIRST" || fail start-foreign
 [ "$(live)" = "$FIRST" ] || fail start-exited
 # AT16b, as amended by Codex PR437-r2 (binding on 1b-i-w): every step that can still fail and needs no switch runs before
 # it: the drop-in removed (and proved gone, a link included), `Restart=always` read back, `enable`.
-{ rm -f "$DROPIN" && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ]; } 2>/dev/null || fail restart-policy
+{ rm -f "$DROPIN" 8>&- 9>&- && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ]; } 2>/dev/null || fail restart-policy
 sc daemon-reload || fail restart-policy
-[ "$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Restart --value devos-sandboxd 2>/dev/null)" = always ] || fail restart-policy
+[ "$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Restart --value devos-sandboxd 2>/dev/null 8>&- 9>&-)" = always ] || fail restart-policy
 [ "$(live)" = "$FIRST" ] || fail start-exited
 { sc enable devos-sandboxd && [ -L "$WANTS" ]; } || fail enable
 [ "$(live)" = "$FIRST" ] || fail start-exited
@@ -437,9 +459,16 @@ sc daemon-reload || fail restart-policy
 # proved build. Only once the switch holds is the build directory `current`'s, never removed by the EXIT trap.
 trap '' INT TERM HUP
 PREV_CUR=""
+SAVED=0
 if [ -L "$CUR" ]; then
-  PREV_CUR="$(readlink "$CUR" 2>/dev/null && printf x)" || fail current
+  PREV_CUR="$(readlink "$CUR" 2>/dev/null 8>&- 9>&- && printf x)" || fail current
   PREV_CUR="${PREV_CUR%x}"; PREV_CUR="${PREV_CUR%$'\n'}"
+elif [ -e "$CUR" ]; then
+  # Pre-review of #447 (nit): a `current` that is a regular file (not a link) is not lost by the put-back: it is kept as a hard
+  # link, `current.keep`, until the record holds, and the put-back renames it back. Any other kind of entry (a directory)
+  # is refused here, before the switch, with nothing changed.
+  { [ -f "$CUR" ] && ln "$CUR" "$CUR.keep" 8>&- 9>&-; } 2>/dev/null || fail current
+  SAVED=1
 fi
 # Pre-review 2 of 1b-i-w (medium 2): the put-back is checked like the switch. It runs with every step's failure caught
 # (it is only ever called on the left of `||`, where errexit does not apply), then reads `current` back: the previous
@@ -448,33 +477,37 @@ fi
 # kept (KEEP, set with INSTALLED above) and the failure is `current-unproven` in place of the step's own reason, before the halt.
 unswitch() {
   local got=""
-  if [ -n "$PREV_CUR" ]; then
-    { rm -f "$CUR.tmp" && ln -s "$PREV_CUR" "$CUR.tmp" && mv -fT "$CUR.tmp" "$CUR"; } 2>/dev/null || true
-    got="$(readlink "$CUR" 2>/dev/null && printf x)" || got=""
+  if [ "$SAVED" = 1 ]; then
+    { mv -fT "$CUR.keep" "$CUR" 8>&- 9>&-; } 2>/dev/null || true
+    { [ -f "$CUR" ] && [ ! -L "$CUR" ] && [ ! -e "$CUR.keep" ]; } || { KEEP=1; return 1; }
+  elif [ -n "$PREV_CUR" ]; then
+    { rm -f "$CUR.tmp" 8>&- 9>&- && ln -s "$PREV_CUR" "$CUR.tmp" 8>&- 9>&- && mv -fT "$CUR.tmp" "$CUR" 8>&- 9>&-; } 2>/dev/null || true
+    got="$(readlink "$CUR" 2>/dev/null 8>&- 9>&- && printf x)" || got=""
     [ "$got" = "$PREV_CUR"$'\n'x ] || { KEEP=1; return 1; }
   else
-    { rm -f "$CUR"; } 2>/dev/null || true
+    { rm -f "$CUR" 8>&- 9>&-; } 2>/dev/null || true
     { [ ! -e "$CUR" ] && [ ! -L "$CUR" ]; } || { KEEP=1; return 1; }
   fi
   STAGE="$ROOT/builds/$BUILD"
 }
-{ rm -f "$CUR.tmp" && ln -s "builds/$BUILD" "$CUR.tmp" && mv -fT "$CUR.tmp" "$CUR"; } 2>/dev/null || { unswitch || fail current-unproven; fail current; }
-cur="$(readlink "$CUR" 2>/dev/null && printf x)" && [ "$cur" = "builds/$BUILD"$'\n'x ] || { unswitch || fail current-unproven; fail current; }
+{ rm -f "$CUR.tmp" 8>&- 9>&- && ln -s "builds/$BUILD" "$CUR.tmp" 8>&- 9>&- && mv -fT "$CUR.tmp" "$CUR" 8>&- 9>&-; } 2>/dev/null || { unswitch || fail current-unproven; fail current; }
+cur="$(readlink "$CUR" 2>/dev/null 8>&- 9>&- && printf x)" && [ "$cur" = "builds/$BUILD"$'\n'x ] || { unswitch || fail current-unproven; fail current; }
 STAGE=""
-{ rm -f "$REC.tmp" && printf '%s\n' "$BUILD" > "$REC.tmp" && mv -fT "$REC.tmp" "$REC" && [ -f "$REC" ] && [ ! -L "$REC" ]; } 2>/dev/null || { unswitch || fail current-unproven; fail record; }
+{ rm -f "$REC.tmp" 8>&- 9>&- && printf '%s\n' "$BUILD" > "$REC.tmp" && mv -fT "$REC.tmp" "$REC" 8>&- 9>&- && [ -f "$REC" ] && [ ! -L "$REC" ]; } 2>/dev/null || { unswitch || fail current-unproven; fail record; }
 HALT=0
 # Design note (f), best effort: every other entry under `builds` goes (an older proved build, or one a killed run left
 # unproved), a link as a link, and so do the previous install's tags.
 for old in "$ROOT/builds"/* "$ROOT/builds"/.[!.]* "$ROOT/builds"/..?*; do
   [ "$old" = "$ROOT/builds/$BUILD" ] && continue
   [ -e "$old" ] || [ -L "$old" ] || continue
-  if [ -d "$old" ] && [ ! -L "$old" ]; then { rm -rf "$old"; } 2>/dev/null || true; else { rm -f "$old"; } 2>/dev/null || true; fi
+  if [ -d "$old" ] && [ ! -L "$old" ]; then { rm -rf "$old" 8>&- 9>&-; } 2>/dev/null || true; else { rm -f "$old" 8>&- 9>&-; } 2>/dev/null || true; fi
 done
+{ rm -f "$CUR.keep" 8>&- 9>&-; } 2>/dev/null || true
 if [ -n "$PREV_BUILD" ] && [ "$PREV_BUILD" != "$BUILD" ]; then
   d 60 rmi "ghcr.io/devos/sandbox-agent:$PREV_BUILD" "ghcr.io/devos/sandbox-egress:$PREV_BUILD" >/dev/null 2>&1 || true
 fi
 # Codex PR444-r1: nothing that can block runs while the install lock is held. The lock is released first (the run's work
 # is done), and the success line is a time-limited external `printf` whose shell job-status line is covered too.
 exec 9>&- || true
-{ timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-ok agent=${AGENT#*@} egress=${EGRESS#*@}"; } 2>/dev/null || true
+{ timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-ok agent=${AGENT#*@} egress=${EGRESS#*@}" 8>&- 9>&-; } 2>/dev/null || true
 exit 0

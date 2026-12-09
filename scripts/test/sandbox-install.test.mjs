@@ -20,6 +20,8 @@ const REAL_MV = spawnSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).s
 const REAL_RM = spawnSync("sh", ["-c", "command -v rm"], { encoding: "utf8" }).stdout.trim();
 const REAL_REALPATH = spawnSync("sh", ["-c", "command -v realpath"], { encoding: "utf8" }).stdout.trim();
 const REAL_DIRNAME = spawnSync("sh", ["-c", "command -v dirname"], { encoding: "utf8" }).stdout.trim();
+/** The shell is named by its path, so a case may run the installer with a PATH that has no `env`. */
+const REAL_BASH = spawnSync("sh", ["-c", "command -v bash"], { encoding: "utf8" }).stdout.trim();
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
 const SPAWN_LIMIT_MS = 45_000;
 
@@ -37,8 +39,14 @@ function setup(env = {}, pre = () => {}) {
   const bin = path.join(dir, "bin");
   mkdirSync(bin);
   const log = path.join(dir, "calls.log");
+  // Pre-review of #447 (low 1): every child the installer runs logs whether it inherited the install lock (fd 9) or the
+  // stderr copy (fd 8); `fdlog` holds one `ok <name>` or `LEAK <name>` line per child.
+  const fdchk = `{ [ -e /proc/$$/fd/8 ] || [ -e /proc/$$/fd/9 ]; } && echo "LEAK \${0##*/}" >> "${dir}/fdlog" || echo "ok \${0##*/}" >> "${dir}/fdlog"`;
   writeFileSync(path.join(bin, "docker"), `#!/bin/sh
+${fdchk}
 echo "docker $*" >> "${log}"
+# SHELLOPTS and BASH_ENV are dropped before any child runs (pre-review of #447, low 3): the count of them in this call's environment.
+env | grep -c '^\\(SHELLOPTS\\|BASH_ENV\\)=' >> "${dir}/shellenv"
 echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG others=$(env | sed -n 's/^\\(DOCKER_[A-Z_]*\\|BUILDX_[A-Z_]*\\|BUILDKIT_[A-Z_]*\\)=.*/\\1/p' | grep -vx 'DOCKER_HOST\\|DOCKER_CONFIG' | sort | tr '\\n' ,)" >> "${log}.env"
 [ "$1" = "$FAIL" ] && exit 1
 # FAIL_RMI: \`rmi\` fails (a daemon outage at cleanup, Codex PR431-r1 (1)).
@@ -100,7 +108,7 @@ exit 0
   // ACL_LATE (Codex PR432-r1 (2)): a default ACL from the second `-d` read on (the re-read after the stop); ACL_RC_LATE: that
   // second read fails.
   // With -s (the RuntimeDirectory's extended entries, Codex PR426-r2 (1)) it prints RUNDIR_ACL_OUT instead.
-  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\nif [ "$1" = -d ] && { [ -n "$ACL_LATE" ] || [ -n "$ACL_RC_LATE" ]; }; then n=$(cat "${log}.acl" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${log}.acl"; if [ $n -ge 2 ]; then [ -n "$ACL_RC_LATE" ] && exit 1; printf 'default:user:nobody:rwx\\n'; exit 0; fi; fi\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
+  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\n${fdchk}\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\nif [ "$1" = -d ] && { [ -n "$ACL_LATE" ] || [ -n "$ACL_RC_LATE" ]; }; then n=$(cat "${log}.acl" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${log}.acl"; if [ $n -ge 2 ]; then [ -n "$ACL_RC_LATE" ] && exit 1; printf 'default:user:nobody:rwx\\n'; exit 0; fi; fi\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
   // The fake launcher: answers each connection's empty request with launcher.ts's refusal, then marks `answered`.
   // It records its PID for the fake stop and exits on its own after 30 s, so no run of the suite leaves it behind.
   writeFileSync(path.join(dir, "launcher.mjs"), `import net from "node:net";
@@ -116,6 +124,7 @@ net.createServer({ allowHalfOpen: true }, (s) => {
 `);
   // The fake service publishes its socket on `start` unless NO_SOCKET is set (a launcher that exits at once).
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
+${fdchk}
 echo "systemctl $*" >> "${log}"
 [ "$1" = "$SYSTEMCTL_FAIL" ] && exit 1
 if [ "$1" = is-active ]; then
@@ -174,6 +183,8 @@ fi
 [ "$1" = stop ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && [ ! -e "${dir}/active" ] && exit 5
 # KILL_AT_START: the installer is sent SIGTERM while it starts the unit (its caller went away).
 if [ "$1" = start ] && [ -n "$KILL_AT_START" ]; then kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; fi
+# KILL_AT_ENABLE (pre-review of #447, L1 c): the installer is sent SIGTERM at the last step before the switch.
+if [ "$1" = enable ] && [ -n "$KILL_AT_ENABLE" ]; then kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; fi
 # FAIL_SECOND_STOP: every stop after the first fails, and the launcher keeps running.
 if [ "$1" = stop ] && [ -n "$FAIL_SECOND_STOP" ]; then [ -e "${dir}/stopped-once" ] && exit 1; touch "${dir}/stopped-once"; fi
 # STICKY_SECOND_STOP: every stop after the first reports success, and the launcher keeps running.
@@ -224,18 +235,19 @@ exit 0
 `);
   // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
   // (3): the window before STAGE names it). Every other call is the real mkdir.
-  writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\n# MKDIR_KILLED (Codex PR442-r2): the build directory's mkdir is killed after it made the directory (exit 143, no signal to the installer; MKDIR_KILLED=group: the installer gets SIGTERM too, as from a process-group signal).\ncase "$*" in *"/builds/i-"*) [ -n "$MKDIR_KILLED" ] && case "$*" in *docker-config*) ;; *) [ "$MKDIR_KILLED" = group ] && kill -TERM "$PPID"; [ "$MKDIR_KILLED" = signal ] && kill -TERM $$; exit 143 ;; esac ;; esac\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\n# SWAP_AT=root-nl (Codex PR440-r3): the same swap, to a target whose name ends in a newline.\ncase "$SWAP_AT:$*" in "root-nl:-p "*/root/.devos/sandbox) mv "$R" "$R\n" && ln -s "$R\n" "$R" ;; esac\nexit 0\n`);
+  writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\n${fdchk}\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\n# MKDIR_KILLED (Codex PR442-r2): the build directory's mkdir is killed after it made the directory (exit 143, no signal to the installer; MKDIR_KILLED=group: the installer gets SIGTERM too, as from a process-group signal).\ncase "$*" in *"/builds/i-"*) [ -n "$MKDIR_KILLED" ] && case "$*" in *docker-config*) ;; *) [ "$MKDIR_KILLED" = group ] && kill -TERM "$PPID"; [ "$MKDIR_KILLED" = signal ] && kill -TERM $$; exit 143 ;; esac ;; esac\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\n# SWAP_AT=root-nl (Codex PR440-r3): the same swap, to a target whose name ends in a newline.\ncase "$SWAP_AT:$*" in "root-nl:-p "*/root/.devos/sandbox) mv "$R" "$R\n" && ln -s "$R\n" "$R" ;; esac\nexit 0\n`);
   // A realpath that, with SWAP_AT=after-root-check, swaps a link in for the install root right after answering the root check
   // (Codex PR440-r2: the window before the builds mkdir). Every call is the real realpath.
-  writeFileSync(path.join(bin, "realpath"), `#!/bin/sh\nR="${dir}/root/root/.devos/sandbox"\n# SWAP_AT=builds-nl (Codex PR440-r3): just before the builds real-path check (after its link checks), builds is moved to a\n# name ending in a newline and a link to it put in its place.\ncase "$SWAP_AT:$*" in "builds-nl:-e $R/builds") mv "$R/builds" "$R/builds\n" && ln -s "$R/builds\n" "$R/builds" ;; esac\n${REAL_REALPATH} "$@"; rc=$?\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "after-root-check:-e $R") mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\nexit $rc\n`);
+  writeFileSync(path.join(bin, "realpath"), `#!/bin/sh\n${fdchk}\nR="${dir}/root/root/.devos/sandbox"\n# SWAP_AT=builds-nl (Codex PR440-r3): just before the builds real-path check (after its link checks), builds is moved to a\n# name ending in a newline and a link to it put in its place.\ncase "$SWAP_AT:$*" in "builds-nl:-e $R/builds") mv "$R/builds" "$R/builds\n" && ln -s "$R/builds\n" "$R/builds" ;; esac\n${REAL_REALPATH} "$@"; rc=$?\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "after-root-check:-e $R") mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\nexit $rc\n`);
   // A dirname that, with KILL_AT_DIRNAME, sends SIGTERM to the installer while it resolves its repository path (its first
   // step, inside a command substitution; Codex PR442-r1): the installer is the
   // topmost of the unbroken chain of processes running this script directly above it.
   writeFileSync(path.join(bin, "dirname"), `#!/bin/sh
+${fdchk}
 if [ -n "$KILL_AT_DIRNAME" ]; then
   p=$PPID; top=""
   while [ "$p" -gt 1 ]; do
-    case "$(tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in "bash ${SCRIPT}"*) top=$p ;; *) break ;; esac
+    case "$(tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in *"bash ${SCRIPT}"*) top=$p ;; *) break ;; esac
     p=$(cut -d' ' -f4 /proc/$p/stat)
   done
   [ -n "$top" ] && kill -TERM "$top"
@@ -246,8 +258,14 @@ exec ${REAL_DIRNAME} "$@"
   // (the first is the switch), and the removal of `current` itself (a first install's put-back).
   // KILL_AT_RM (Codex PR442-r3): every `rm` of a build directory first sends SIGTERM to the installer and to itself (a
   // process-group signal reaching the removal too), then runs the real rm. Every other call is real.
-  writeFileSync(path.join(bin, "mv"), `#!/bin/sh\nif [ -n "$FAIL_PUTBACK" ]; then case "$*" in *"/current.tmp "*"/current") if [ -e "${dir}/mv-current-seen" ]; then exit 1; fi; : > "${dir}/mv-current-seen" ;; esac; fi\nexec ${REAL_MV} "$@"\n`);
-  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nif [ -n "$FAIL_PUTBACK" ]; then case "$*" in *"/root/.devos/sandbox/current") exit 1 ;; esac; fi\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
+  writeFileSync(path.join(bin, "mv"), `#!/bin/sh\n${fdchk}\n${MV_FAULTS(dir)}\nif [ -n "$FAIL_PUTBACK" ]; then case "$*" in *"/current.tmp "*"/current") if [ -e "${dir}/mv-current-seen" ]; then exit 1; fi; : > "${dir}/mv-current-seen" ;; esac; fi\nexec ${REAL_MV} "$@"\n`);
+  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\n${fdchk}\n${RM_FAULTS(dir, REAL_RM)}\nif [ -n "$FAIL_PUTBACK" ]; then case "$*" in *"/root/.devos/sandbox/current") exit 1 ;; esac; fi\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
+  // The other external commands the installer runs by name each check their descriptors, then run the real one.
+  for (const f of ["timeout", "readlink", "chmod", "install", "ln", "wc", "head", "tr", "cmp", "od", "date", "sleep"]) {
+    const real = spawnSync("sh", ["-c", `command -v ${f}`], { encoding: "utf8" }).stdout.trim();
+    writeFileSync(path.join(bin, f), `#!/bin/sh\n${fdchk}\nexec ${real} "$@"\n`);
+    chmodSync(path.join(bin, f), 0o755);
+  }
   for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname", "mv", "rm"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
@@ -256,9 +274,12 @@ exec ${REAL_DIRNAME} "$@"
   // closed (`closed`) or a pipe whose reader has gone (`broken`, so a write raises SIGPIPE); STDOUT does the same for stdout
   // (Codex PR428-r2 (2)), and `full` (Codex PR432-r2 (2)) is a stdout pipe whose reader stays open but never reads, filled
   // before the installer runs; `full-stderr` (Codex PR444-r1, same class in `fail`) is the same for stderr, and so for fd 8.
-  const { STDERR, STDOUT, ...rest } = env;
+  const { STDERR, STDOUT, ENV_AT_EXEC, ...rest } = env;
   const wrap = { "out-full": 'exec 1> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero 2>/dev/null & sleep 1; exec bash "$0"', "out-full-stderr": 'exec 2> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero >&2 2>/dev/null & sleep 1; exec bash "$0"', closed: 'exec 2>&-; exec bash "$0"', broken: 'exec 2> >(exec true); wait $!; exec bash "$0"', "out-closed": 'exec 1>&-; exec bash "$0"', "out-broken": 'exec 1> >(exec true); wait $!; exec bash "$0"' }[STDERR ?? (STDOUT && `out-${STDOUT}`)];
-  const r = spawnSync("bash", wrap ? ["-c", wrap, SCRIPT] : [SCRIPT], {
+  // ENV_AT_EXEC (pre-review of #447, low 3): variables given only to the installer's own shell (the harness's wrapper shell
+  // must not trace its own commands onto a full pipe): `NAME=value ...`.
+  const execWrap = ENV_AT_EXEC && wrap ? wrap.replace('exec bash "$0"', `exec env ${ENV_AT_EXEC} bash "$0"`) : wrap;
+  const r = spawnSync(REAL_BASH, execWrap ? ["-c", execWrap, SCRIPT] : [SCRIPT], {
     encoding: "utf8",
     timeout: SPAWN_LIMIT_MS,
     killSignal: "SIGKILL",
@@ -268,6 +289,33 @@ exec ${REAL_DIRNAME} "$@"
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
   const envs = existsSync(`${log}.env`) ? readFileSync(`${log}.env`, "utf8").trim().split("\n") : [];
   return { r, calls, envs, dir, prefix, root: path.join(prefix, "root/.devos/sandbox"), unit: path.join(prefix, "etc/systemd/system/devos-sandboxd.service") };
+}
+
+/** The `mv` fake's faults (pre-review of #447, L1): the first rename onto `current` is the switch (later ones are put-backs),
+ * the one onto the build record is the record. SWITCH_LIES: the rename works and a link to another build is put in its place;
+ * FAIL_SWITCH: it fails; KILL_AT_SWITCH / KILL_AT_RECORD: the named signal goes to the installer (this call's parent) first. */
+function MV_FAULTS(dir) {
+  return `case "$*" in
+  *"/current.tmp "*"/current")
+    n=$(cat "${dir}/mv-cur-n" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "${dir}/mv-cur-n"
+    if [ "$n" = 1 ]; then
+      [ -n "$KILL_AT_SWITCH" ] && { echo switch >> "${dir}/signalled"; kill -"$KILL_AT_SWITCH" "$PPID"; }
+      [ -n "$FAIL_SWITCH" ] && exit 1
+      if [ -n "$SWITCH_LIES" ]; then ${REAL_MV} "$@" || exit $?; ln -sfn builds/not-this-build "$3"; exit 0; fi
+    fi ;;
+  *"/installed-build.tmp "*"/installed-build") [ -n "$KILL_AT_RECORD" ] && { echo record >> "${dir}/signalled"; kill -"$KILL_AT_RECORD" "$PPID"; } ;;
+esac`;
+}
+/** The rm fake's fault: DROPIN_RELINK=dangling|live puts a link at the proof drop-in's path right after its first removal. */
+function RM_FAULTS(dir, realRm) {
+  return `case "$*" in
+  "-f "*"/50-devos-install.conf")
+    if [ -n "$DROPIN_RELINK" ] && [ ! -e "${dir}/relinked" ]; then
+      : > "${dir}/relinked"; ${realRm} "$@"
+      if [ "$DROPIN_RELINK" = dangling ]; then ln -s "${dir}/no-such-target" "$2"; else ln -s "${dir}/launcher.mjs" "$2"; fi
+      exit 0
+    fi ;;
+esac`;
 }
 
 /** Every entry under the install root (staging directories included: none may be left). */
@@ -701,7 +749,7 @@ test("AT16v (Codex PR444-r1, same class in `fail`): a full stderr pipe whose rea
   assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
   nothingInstalled(s, "stderr-full");
   // By source: `say` writes through a time-limited external printf.
-  assert.match(readFileSync(SCRIPT, "utf8"), /^say\(\) \{ \{ timeout --kill-after=1 5 printf '%s\\n' "\$1" >&8; \} 2>\/dev\/null \|\| true; \}$/m);
+  assert.match(readFileSync(SCRIPT, "utf8"), /^say\(\) \{ \{ timeout --kill-after=1 5 printf '%s\\n' "\$1" >&8 8>&- 9>&-; \} 2>\/dev\/null \|\| true; \}$/m);
 });
 
 test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a signal with a full stderr still exits 1 quickly", { timeout: 60_000 }, () => {
@@ -734,7 +782,7 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
     // 1b-i-w: the safe forms, none of which can block: a sentinel `printf x` inside `$(…)` (`realpath`/`readlink`); a short
     // `printf` piped into the installer's own `cmp -s -`; a `printf` into a regular `.tmp` file; and a function's answer
     // (`digest`, `live`) whose function is only ever called inside `$(…)` (checked below).
-    const safe = [/\$\((realpath -e|readlink) "[^"]+" 2>\/dev\/null && printf x\)/, /printf '[^']*' [^|>]*\| cmp -s - /, /printf '[^']*'( "\$[A-Z_]+")+ > "\$[A-Z_]+\.tmp"/, /^  printf '%s' "\$pick"$/, /^  printf '%s %s' "\$pid" "\$inv"$/];
+    const safe = [/\$\((realpath -e|readlink) "[^"]+" 2>\/dev\/null 8>&- 9>&- && printf x\)/, /printf '[^']*' [^|>]*\| cmp -s - /, /printf '[^']*'( "\$[A-Z_]+")+ > "\$[A-Z_]+\.tmp"/, /^  printf '%s' "\$pick"$/, /^  printf '%s %s' "\$pid" "\$inv"$/];
     assert.ok(safe.some((re) => re.test(l)), l);
   }
   // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
@@ -743,7 +791,7 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
   // Every removal of the build directory runs in a group whose fd 2 is /dev/null (the shell's job-status line included).
   // 1b-i-w: every `rm` the installer runs itself (not a Docker `d … rm`) is the first command of such a group.
   const rms = src.split("\n").filter((l) => !/^\s*#/.test(l) && /(^|[^a-z-])rm -/.test(l.replace(/\bd \d+ (network )?rm -f/g, "")));
-  assert.ok(rms.some((l) => /\{ rm -rf "\$STAGE"; \} 2>\/dev\/null/.test(l)));
+  assert.ok(rms.some((l) => /\{ rm -rf "\$STAGE" 8>&- 9>&-; \} 2>\/dev\/null/.test(l)));
   for (const l of rms) for (const m of l.replace(/\bd \d+ (network )?rm -f/g, "").matchAll(/(.)?\s*rm -/g)) assert.equal(m[1], "{", l);
   for (const l of calls) assert.match(l, /^[A-Z]+="\$\(digest ghcr\.io\/devos\/sandbox-(agent|egress)\)" \|\| fail no-local-digest$/);
   // 1b-i-w: `live` too is only ever called inside a command substitution.
@@ -767,7 +815,7 @@ test("AT16v (Codex PR444-r3, design note \"The shell never writes to stderr\"): 
   // By source: fd 2 goes to /dev/null right after fd 8, `say`, `fail` and the failing trap, and before any other step.
   const src = readFileSync(SCRIPT, "utf8");
   const at = (x) => src.indexOf(x);
-  assert.ok(at("exec 8>&2 || true") < at("say() {") && at("say() {") < at("fail() {") && at("fail() {") < at("trap 'fail interrupted' INT TERM HUP") && at("trap 'fail interrupted' INT TERM HUP") < at("exec 2>/dev/null || true") && at("exec 2>/dev/null || true") < at("P=\"${SANDBOXD_PREFIX"));
+  assert.ok(at("exec 8>&2 || true") < at("say() {") && at("say() {") < at("fail() {") && at("fail() {") < at("trap 'fail interrupted' INT TERM HUP") && at("trap 'fail interrupted' INT TERM HUP") < at("exec 2>/dev/null || fail setup") && at("exec 2>/dev/null || fail setup") < at("P=\"${SANDBOXD_PREFIX"));
 });
 
 // Design note "One boundary for signals, one rule for paths" (M3.1, after Codex PR437-r3).
@@ -858,7 +906,13 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   assert.ok(!existsSync(s.root));
   // The first command of the script is the trap that needs no function (a signal before `fail` exists).
   const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
-  assert.match(code[0], /^trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP$/);
+  // Pre-review of #447 (low 3): the re-exec group that drops SHELLOPTS and BASH_ENV comes before it (its own trace and errors
+  // go to /dev/null), and nothing else does.
+  const trap = code.findIndex((l) => l.startsWith("trap "));
+  assert.match(code[trap], /^trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP$/);
+  // The group is the script's first command and ends, with its own fd 2 on /dev/null, on the line just before the trap.
+  assert.ok(code[0].startsWith("{ r=0;") && trap > 0 && code[trap - 1].endsWith("} 3>&2 2>/dev/null"));
+  assert.ok(code.slice(0, trap).every((l) => l === code[0] || /^ /.test(l) || l === code[trap - 1]));
 });
 
 test("AT16v (pre-review of the PR440-r1 fix, low): a linked install lock is refused and its target is left as it was", { timeout: 60_000 }, () => {
@@ -1265,7 +1319,7 @@ test("c2-b-ii-a-1b (Codex PR428-r2 (2)): once the record is written the install 
   assert.ok(!sysCalls(killed.calls).some((c) => c.startsWith("systemctl disable")));
 });
 
-test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for the state it read back", { timeout: 180_000 }, () => {
+test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for the state it read back", { timeout: 120_000 }, () => {
   const wants = (unit) => path.join(path.dirname(unit), "multi-user.target.wants/devos-sandboxd.service");
   const gone = (p) => { try { lstatSync(p); return false; } catch { return true; } };
   // A proved halt leaves no unit file and no wants link, and reads back `LoadState` after its acts.
@@ -1365,4 +1419,148 @@ test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (4)), ported to 1b-i-w: a malformed build
   const ok = setup({}, seedPrevious);
   assert.equal(ok.r.status, 0, ok.r.stderr);
   assert.ok(ok.calls.includes(`docker rmi ghcr.io/devos/sandbox-agent:${PREV} ghcr.io/devos/sandbox-egress:${PREV}`));
+});
+
+// ---- Pre-review of #447 (carried to 1b-i-w's checklist), under the design notes "The shell never writes to stderr", "No
+// line the installer prints can block", "Cleanup is named before the step that makes it, and runs where no signal can stop
+// it" and "A path read back from a command keeps its last byte" (M3.1). L1: tests for guards the installer already had.
+const gone = (p) => { try { lstatSync(p); return false; } catch { return true; } };
+const CURRENT = (s) => path.join(s.root, "current");
+
+test("AT16w (#447 L1 a): `current` is read back after the switch; a rename that leaves another target, or fails, is put back and halts", { timeout: 120_000 }, () => {
+  for (const env of [{ SWITCH_LIES: "1" }, { FAIL_SWITCH: "1" }]) {
+    for (const first of [false, true]) {
+      const s = setup(env, first ? () => {} : seedPrevious);
+      const label = `${JSON.stringify(env)} ${first ? "first install" : "previous build"}`;
+      assert.equal(s.r.status, 1, label);
+      assert.equal(s.r.stderr, "sandboxd-install-failed current\nsandboxd-install-halted\n", label);
+      assert.equal(s.r.stdout, "", label);
+      // `current` names the previous proved build, or nothing on a first install; never the new or the lied-about one.
+      if (first) assert.ok(gone(CURRENT(s)), label);
+      else assert.equal(readlinkSync(CURRENT(s)), `builds/${PREV}`, label);
+      assert.deepEqual(readdir(path.join(s.root, "builds")), first ? [] : [PREV], label);
+      assert.ok(first ? !existsSync(path.join(s.root, "installed-build")) : readFileSync(path.join(s.root, "installed-build"), "utf8") === `${PREV}\n`, label);
+      assert.ok(!existsSync(s.unit), label);
+      assert.ok(releasedOwnTags(s.calls), label);
+    }
+  }
+});
+
+test("AT16w (#447 L1 b): the drop-in is proved gone as a link too; a link left at its path halts before the switch", { timeout: 120_000 }, () => {
+  // `dangling`: no target, so only the link test sees it; `live`: a link to a file that exists.
+  for (const kind of ["dangling", "live"]) {
+    const s = setup({ DROPIN_RELINK: kind }, seedPrevious);
+    assert.equal(s.r.status, 1, kind);
+    assert.equal(s.r.stderr, "sandboxd-install-failed restart-policy\nsandboxd-install-halted\n", kind);
+    assert.ok(existsSync(path.join(s.dir, "relinked")), `${kind}: the link was placed`);
+    assert.equal(readlinkSync(CURRENT(s)), `builds/${PREV}`, kind);
+    assert.deepEqual(readdir(path.join(s.root, "builds")), [PREV], kind);
+    assert.ok(gone(path.join(s.prefix, DROPIN_REL)), `${kind}: the halt removes the link`);
+    assert.ok(!sysCalls(s.calls).some((c) => c.startsWith("systemctl enable")), kind);
+  }
+});
+
+test("AT16w (#447 L1 c): a signal during the switch or the record is held and the run ends consistent; one just before the hold fails `interrupted` with `current` kept", { timeout: 120_000 }, () => {
+  for (const at of ["KILL_AT_SWITCH", "KILL_AT_RECORD"]) {
+    for (const sig of ["TERM", "INT", "HUP"]) {
+      const s = setup({ [at]: sig }, seedPrevious);
+      const label = `${at} ${sig}`;
+      assert.ok(existsSync(path.join(s.dir, "signalled")), `${label}: the signal was sent`);
+      // The held signal changes nothing: the install completes, `current` names the new build, the record names it too.
+      assert.equal(s.r.stderr, "", label);
+      installed(s, label);
+    }
+  }
+  // Just before the hold (the `enable` before the switch) the failing trap is still armed: `interrupted`, halted, `current`
+  // keeps the previous build and the new build directory is gone.
+  const s = setup({ KILL_AT_ENABLE: "1" }, seedPrevious);
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed interrupted\nsandboxd-install-halted\n");
+  assert.equal(readlinkSync(CURRENT(s)), `builds/${PREV}`);
+  assert.deepEqual(readdir(path.join(s.root, "builds")), [PREV]);
+  assert.ok(!existsSync(s.unit));
+});
+
+test("AT16w (#447 nit): a `current` that is a regular file is not lost by the put-back; a directory there is refused before the switch", { timeout: 120_000 }, () => {
+  const rel = "root/.devos/sandbox/current";
+  const seedFile = (prefix) => { mkdirSync(path.join(prefix, "root/.devos/sandbox"), { recursive: true }); writeFileSync(path.join(prefix, rel), "operator file\n"); };
+  // The record fails after the switch: the file is back, byte for byte, and nothing of the put-back is left.
+  const s = setup({ RECORD_DIR_AT_START: "1" }, seedFile);
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed record\nsandboxd-install-halted\n");
+  assert.ok(lstatSync(CURRENT(s)).isFile());
+  assert.equal(readFileSync(CURRENT(s), "utf8"), "operator file\n");
+  assert.ok(!readdir(s.root).includes("current.keep"), readdir(s.root).join(","));
+  assert.deepEqual(readdir(path.join(s.root, "builds")), []);
+  assert.ok(releasedOwnTags(s.calls));
+  // A good run replaces it with the link and leaves no copy.
+  const g = setup({}, seedFile);
+  installed(g, "good over a file");
+  assert.ok(!readdir(g.root).includes("current.keep"));
+  // A directory at `current` is refused before the switch and left alone.
+  const d = setup({}, (prefix) => { mkdirSync(path.join(prefix, rel, "x"), { recursive: true }); });
+  assert.equal(d.r.status, 1);
+  assert.equal(d.r.stderr, "sandboxd-install-failed current\nsandboxd-install-halted\n");
+  assert.ok(lstatSync(CURRENT(d)).isDirectory() && existsSync(path.join(CURRENT(d), "x")));
+  assert.deepEqual(readdir(path.join(d.root, "builds")), []);
+  assert.ok(!existsSync(path.join(d.root, "installed-build")));
+});
+
+test("AT16v (#447 low 1, \"No line the installer prints can block\"): no child the installer runs inherits the install lock or the stderr copy", { timeout: 120_000 }, () => {
+  const names = new Set();
+  // A good run (with a previous build and a delayed socket, so every command runs), a halt after the start, and the put-back.
+  for (const [env, pre] of [[{ SOCKET_DELAY: "1" }, seedPrevious], [{ ENABLE_NO_LINK: "1" }, seedPrevious], [{ RECORD_DIR_AT_START: "1" }, seedPrevious], [{ FAIL_BUILD: "proxy.Dockerfile" }, () => {}]]) {
+    const s = setup(env, pre);
+    const log = readFileSync(path.join(s.dir, "fdlog"), "utf8").trim().split("\n");
+    const label = JSON.stringify(env);
+    assert.deepEqual(log.filter((l) => l.startsWith("LEAK")), [], label);
+    for (const l of log) names.add(l.replace(/^ok /, ""));
+  }
+  for (const n of ["docker", "systemctl", "getfacl", "timeout", "mkdir", "realpath", "dirname", "rm", "mv", "readlink", "chmod", "install", "ln", "wc", "head", "tr", "cmp", "od", "date", "sleep"]) assert.ok(names.has(n), `${n} was checked: ${[...names]}`);
+  // By source: the lock is opened without a close and every external call carries the closes (the flock itself needs fd 9).
+  const src = readFileSync(SCRIPT, "utf8");
+  assert.match(src, /^\{ exec 9>>"\$LOCK"; \} 2>\/dev\/null \|\| fail setup$/m);
+  assert.match(src, /^flock -n 9 8>&- \|\| fail locked$/m);
+  assert.match(src, /^d\(\) \{ local t="\$1"; shift; timeout --kill-after=10 "\$t" "\$DOCKER" "\$@" 8>&- 9>&-; \}$/m);
+});
+
+test("AT16v (#447 low 2): the shell's own stderr is /dev/null or the run fails `setup`; the line is `exec 2>/dev/null || fail setup`", () => {
+  const src = readFileSync(SCRIPT, "utf8");
+  const lines = src.split("\n").filter((l) => /^exec 2>/.test(l));
+  assert.deepEqual(lines, ["exec 2>/dev/null || fail setup"]);
+  assert.ok(!/exec 2>\/dev\/null \|\| true/.test(src));
+});
+
+test("AT16v (#447 low 3): a caller's SHELLOPTS (xtrace) and BASH_ENV never reach the installer or its children; a full stderr pipe holds nothing", { timeout: 120_000 }, () => {
+  // xtrace on the installer's own shell only (not the harness's wrapper), with a full stderr pipe whose reader never reads.
+  const t0 = Date.now();
+  const full = setup({ STDOUT: "full-stderr", ENV_AT_EXEC: "SHELLOPTS=xtrace" }, seedPrevious);
+  // The reader holds the pipe for 30 s; one blocked trace line would last that long.
+  assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
+  installed(full, "xtrace, full stderr");
+  assert.ok(readFileSync(path.join(full.dir, "shellenv"), "utf8").trim().split("\n").every((n) => n === "0"));
+  // Plain stderr: exactly the expected output, no trace line at all.
+  const plain = setup({ SHELLOPTS: "xtrace" }, seedPrevious);
+  assert.equal(plain.r.stderr, "");
+  installed(plain, "xtrace");
+  assert.ok(readFileSync(path.join(plain.dir, "shellenv"), "utf8").trim().split("\n").every((n) => n === "0"));
+  // BASH_ENV: the file is sourced once by the first shell at most, never by the re-executed one, and no child sees it.
+  const be = path.join(realpathSync(os.tmpdir()), `devos-bash-env-${process.pid}`);
+  writeFileSync(be, `echo sourced >> "${be}.log"\n`);
+  after(() => { rmSync(be, { force: true }); rmSync(`${be}.log`, { force: true }); });
+  const b = setup({ BASH_ENV: be }, seedPrevious);
+  installed(b, "BASH_ENV");
+  assert.equal(readFileSync(`${be}.log`, "utf8"), "sourced\n");
+  assert.ok(readFileSync(path.join(b.dir, "shellenv"), "utf8").trim().split("\n").every((n) => n === "0"));
+});
+
+test("AT16v (#447 low 3): a re-exec that cannot run prints the fixed line and exits 1", { timeout: 60_000 }, () => {
+  // A PATH with `timeout` and `printf` only: `env` is missing, so the re-exec fails (execfail) and the group prints its line.
+  const bin = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-nopath-")));
+  made.push(bin);
+  for (const f of ["timeout", "printf"]) symlinkSync(spawnSync("sh", ["-c", `ls /usr/bin/${f} /bin/${f} 2>/dev/null | head -n 1`], { encoding: "utf8" }).stdout.trim(), path.join(bin, f));
+  const s = setup({ SHELLOPTS: "xtrace", PATH: bin });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+  assert.deepEqual(s.calls, []);
 });
