@@ -393,6 +393,11 @@ export function contractReopened(rawLane: LaneState, rawModuleId: string): { lan
 export function contractApproved(rawLane: LaneState, rawModuleId: string): { lane: LaneState; actions: readonly LaneAction[] } {
   const lane = own(rawLane);
   const moduleId = moduleOf(lane, rawModuleId);
+  // Rule 17d (pre-review): a module whose seen runs are at the bound could take a new task whose first end the lanes
+  // would refuse, so it stays held (bad_state) instead of holding a lane it can never free.
+  if (Object.hasOwn(lane.seen, moduleId) && lane.seen[moduleId]!.length >= MAX_SEEN) {
+    throw new LaneError("bad_state", `module ${moduleId} has ${MAX_SEEN} runs and cannot run again`);
+  }
   const u = unhold(lane.schedule, moduleId);
   return freeze({ lane: next(lane, { schedule: u.schedule }), actions: [...u.actions] });
 }

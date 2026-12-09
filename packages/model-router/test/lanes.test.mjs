@@ -55,6 +55,19 @@ test("AT11 a forced deadlock on one task frees its lane, the next ready task sta
   assert.deepEqual(at.actions.map((x) => x.type), ["runner_resolution", "next_ready"]);
   assert.match(at.actions[0].reason, /rule 17d/);
   assert.equal(at.lane.schedule.status.a, "deadlocked");
+  // The seen bound counts runs across tasks: a held and unheld module's second task deadlocks when its end would pass it.
+  const cancel = (id) => ({ runId: id, status: "cancelled", model: "claude-sonnet-5-5", errorType: "cancelled" });
+  const t1 = runEnded(fresh(), task("a"), [...stops(5000), cancel("c1")]);
+  assert.equal(t1.lane.schedule.status.a, "held");
+  const t2lane = startNext(contractApproved(t1.lane, "a").lane).lane;
+  const t2 = { taskId: "t2-a", moduleId: "a", role: "builder" };
+  const more = (n) => Array.from({ length: n }, (_, i) => lim(`b${i}`));
+  const s2 = runEnded(t2lane, t2, [...more(4998), failed("y1")]);
+  assert.deepEqual(s2.actions.map((x) => x.type), ["runner_resolution", "next_ready"], "the module's 10 000th seen run deadlocks it");
+  assert.equal(runEnded(t2lane, t2, [...more(4997), failed("y1")]).actions[0].type, "queue_run");
+  // A held module already at the bound stays held: it is never given a task whose first end would be refused.
+  const full = runEnded(fresh(), task("a"), [...stops(9999), cancel("c2")]);
+  assert.throws(() => contractApproved(full.lane, "a"), code("bad_state"));
 });
 
 test("AT12 a budget stop pauses only that project; a KK comment on one contract leaves the unrelated tasks running", () => {
