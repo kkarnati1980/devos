@@ -1,0 +1,186 @@
+// M3.6-b1-i lane input boundary (docs/modules/M3.6.md rules 16, 16d). Pure: every caller value is read through
+// descriptors into fresh, checked values, so no caller getter, setter or Proxy trap runs and no caller object is kept.
+import { types } from "node:util";
+import { makeConfig, RouterConfigError, DEFAULT_CONFIG, type AttemptRecord, type RouterConfig, type RunErrorType } from "./index.js";
+
+export type LaneErrorCode = "bad_input" | "bad_state" | "gate_pending";
+export class LaneError extends Error {
+  constructor(readonly code: LaneErrorCode, message: string) {
+    super(message);
+    this.name = "LaneError";
+  }
+}
+
+const ERROR_TYPES: readonly string[] = [
+  "provider_error", "rate_limited", "policy_denied", "budget_exceeded", "timeout", "cancelled", "missing_input", "sandbox_error", "internal",
+];
+const STATUSES: readonly string[] = ["succeeded", "failed", "limit_hit", "cancelled"];
+export const ROLES: readonly string[] = ["chief", "analyst", "architect", "builder", "tester", "reviewer", "release", "maintainer"];
+
+const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
+const MAX_HISTORY = 1000;
+const MAX_TEXTS = 1000;
+const MAX_TEXT = 1_000_000;
+const CONFIG_KEYS: readonly string[] = ["models", "roles", "deadlockAttempts"];
+
+function protoOf(raw: object, what: string): unknown {
+  try {
+    return Object.getPrototypeOf(raw);
+  } catch {
+    throw new LaneError("bad_input", `${what} must be a plain value`);
+  }
+}
+
+/** Reads only own data properties of a plain object (never a Proxy, so no trap runs); anything else is refused before a value is used. */
+export function fields(raw: unknown, names: readonly string[], what: string): Record<string, unknown> {
+  if (typeof raw !== "object" || raw === null || types.isProxy(raw) || Array.isArray(raw)) throw new LaneError("bad_input", `${what} must be a plain object`);
+  const proto = protoOf(raw, what);
+  if (proto !== Object.prototype && proto !== null) throw new LaneError("bad_input", `${what} must be a plain object`);
+  // Rule 16: every own key is a named, string-keyed data property; a symbol key, accessor or extra key is refused (Codex pre-review r4).
+  let keys: (string | symbol)[];
+  try {
+    keys = Reflect.ownKeys(raw);
+  } catch {
+    throw new LaneError("bad_input", `${what} must be a plain object`);
+  }
+  for (const key of keys) {
+    if (typeof key !== "string" || !names.includes(key)) throw new LaneError("bad_input", `${what} has a key that is not one of ${names.join(", ")}`);
+  }
+  const out: Record<string, unknown> = {};
+  for (const name of names) {
+    let d: PropertyDescriptor | undefined;
+    try {
+      d = Object.getOwnPropertyDescriptor(raw, name);
+    } catch {
+      throw new LaneError("bad_input", `${what} must be a plain object`);
+    }
+    if (d && !("value" in d)) throw new LaneError("bad_input", `${what}.${name} must be a data property`);
+    out[name] = d?.value;
+  }
+  return out;
+}
+
+/** A plain array read by index through descriptors, bounded before any entry is read. */
+export function list(raw: unknown, max: number, what: string): unknown[] {
+  if (types.isProxy(raw) || !Array.isArray(raw) || protoOf(raw, what) !== Array.prototype) throw new LaneError("bad_input", `${what} must be a plain array`);
+  const len = (Object.getOwnPropertyDescriptor(raw, "length") as PropertyDescriptor).value as number; // an array's own data property
+  if (len > max) throw new LaneError("bad_input", `${what} holds at most ${max} entries`);
+  // Only the indexes and length: a symbol key or any other own property (an accessor included) is refused.
+  for (const key of Reflect.ownKeys(raw)) {
+    if (key !== "length" && !(typeof key === "string" && /^(0|[1-9][0-9]*)$/.test(key) && Number(key) < len)) throw new LaneError("bad_input", `${what} must hold only its entries`);
+  }
+  const out: unknown[] = [];
+  for (let i = 0; i < len; i++) {
+    const d = Object.getOwnPropertyDescriptor(raw, i);
+    if (!d || !("value" in d)) throw new LaneError("bad_input", `${what} must have a data entry at every index`);
+    out.push(d.value);
+  }
+  return out;
+}
+
+export function text(value: unknown, max: number, what: string): string {
+  if (typeof value !== "string" || value.length > max) throw new LaneError("bad_input", `${what} must be a string of at most ${max} characters`);
+  return value;
+}
+
+export function id(value: unknown, what: string): string {
+  if (typeof value !== "string" || !ID.test(value)) throw new LaneError("bad_input", `${what} must be an id (letters, digits, . _ -, at most 200)`);
+  return value;
+}
+
+/** Rule 16: the history is copied into fresh records of checked values, so no caller object reaches decideNext or an action. */
+export function readHistory(raw: unknown): AttemptRecord[] {
+  try {
+    return readHistoryInner(raw);
+  } catch (e) {
+    if (e instanceof LaneError) throw e;
+    throw new LaneError("bad_input", "history must be a plain array of plain run records"); // a Proxy trap or accessor threw
+  }
+}
+
+function readHistoryInner(raw: unknown): AttemptRecord[] {
+  const ids = new Set<string>();
+  return list(raw, MAX_HISTORY, "history").map((entry, i) => {
+    const r = fields(entry, ["runId", "status", "model", "errorType", "errors", "diff", "artifacts"], `history[${i}]`);
+    if (typeof r.status !== "string" || !STATUSES.includes(r.status)) throw new LaneError("bad_input", `history[${i}].status must be succeeded, failed, limit_hit or cancelled`);
+    if (r.errorType !== undefined && (typeof r.errorType !== "string" || !ERROR_TYPES.includes(r.errorType))) {
+      throw new LaneError("bad_input", `history[${i}].errorType must be a run error type`);
+    }
+    const rec: AttemptRecord = { runId: id(r.runId, `history[${i}].runId`), status: r.status as AttemptRecord["status"], model: text(r.model, 200, `history[${i}].model`) };
+    // A task's history is append-only with one record per run (rule 16b), so a repeated run id is refused (pre-review).
+    if (ids.has(rec.runId)) throw new LaneError("bad_input", `history[${i}].runId repeats an earlier run`);
+    ids.add(rec.runId);
+    if (r.errorType !== undefined) rec.errorType = r.errorType as RunErrorType;
+    if (r.errors !== undefined) rec.errors = list(r.errors, MAX_TEXTS, `history[${i}].errors`).map((e) => text(e, MAX_TEXT, `history[${i}].errors[]`));
+    if (r.diff !== undefined) rec.diff = text(r.diff, 10 * MAX_TEXT, `history[${i}].diff`);
+    if (r.artifacts !== undefined) rec.artifacts = list(r.artifacts, MAX_TEXTS, `history[${i}].artifacts`).map((e) => text(e, MAX_TEXT, `history[${i}].artifacts[]`));
+    return rec;
+  });
+}
+
+/**
+ * One level of a plain object copied through descriptors into a fresh object: every own key must be a string-named
+ * data property, so no getter, setter or Proxy trap of the caller runs once a value is used (rule 16).
+ */
+function copyPlain(raw: unknown, what: string): Record<string, unknown> {
+  if (typeof raw !== "object" || raw === null || types.isProxy(raw) || Array.isArray(raw)) throw new LaneError("bad_input", `${what} must be a plain object`);
+  const proto = protoOf(raw, what);
+  if (proto !== Object.prototype && proto !== null) throw new LaneError("bad_input", `${what} must be a plain object`);
+  let keys: (string | symbol)[];
+  try {
+    keys = Reflect.ownKeys(raw);
+  } catch {
+    throw new LaneError("bad_input", `${what} must be a plain object`);
+  }
+  if (keys.length > 100) throw new LaneError("bad_input", `${what} has too many keys`);
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    if (typeof key !== "string") throw new LaneError("bad_input", `${what} must have only string keys`);
+    let d: PropertyDescriptor | undefined;
+    try {
+      d = Object.getOwnPropertyDescriptor(raw, key);
+    } catch {
+      throw new LaneError("bad_input", `${what} must be a plain object`);
+    }
+    if (!d) continue;
+    if (!("value" in d)) throw new LaneError("bad_input", `${what}.${key} must be a data property`);
+    Object.defineProperty(out, key, { value: d.value, enumerable: true, writable: true, configurable: true });
+  }
+  return out;
+}
+
+/**
+ * Every value is a string (or null, for a model), so makeConfig never converts a caller object (pre-review). A model
+ * id is at most 200 characters, the bound a finished run's model is read with, so a queued model's end is never refused
+ * (Codex PR446-r2).
+ */
+function scalars(obj: Record<string, unknown>, what: string, nullable: boolean): Record<string, unknown> {
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v !== "string" && !(nullable && v === null)) throw new LaneError("bad_input", `${what}.${k} must be a string${nullable ? " or null" : ""}`);
+    if (nullable && typeof v === "string" && v.length > 200) throw new LaneError("bad_input", `${what}.${k} must be at most 200 characters`);
+  }
+  return obj;
+}
+
+/** Rule 16: the config is copied through descriptors (top level, models, roles) before makeConfig sees it (Codex PR446-r1). */
+export function readConfig(raw: unknown): RouterConfig {
+  if (raw === undefined) return DEFAULT_CONFIG;
+  const top = copyPlain(raw, "config");
+  for (const key of Object.keys(top)) {
+    if (!CONFIG_KEYS.includes(key)) throw new LaneError("bad_input", `config.${key} is not a router config key`);
+  }
+  const fresh: Record<string, unknown> = {};
+  if (top.models !== undefined) fresh.models = scalars(copyPlain(top.models, "config.models"), "config.models", true);
+  if (top.roles !== undefined) fresh.roles = scalars(copyPlain(top.roles, "config.roles"), "config.roles", false);
+  if (Object.hasOwn(top, "deadlockAttempts")) {
+    // A number only, so no caller object (a Proxy included) reaches makeConfig; its range stays makeConfig's check.
+    if (typeof top.deadlockAttempts !== "number") throw new LaneError("bad_input", "config.deadlockAttempts must be a number");
+    fresh.deadlockAttempts = top.deadlockAttempts;
+  }
+  try {
+    return makeConfig(fresh as Parameters<typeof makeConfig>[0]);
+  } catch (e) {
+    if (e instanceof RouterConfigError) throw e;
+    throw new LaneError("bad_input", "config must be a router config");
+  }
+}

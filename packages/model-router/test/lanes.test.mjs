@@ -5,7 +5,7 @@ import { openPhase, startNext, runEnded, resume, contractReopened, contractAppro
 
 const mod = (id, ...dependsOn) => ({ id, dependsOn });
 const code = (c) => (e) => e instanceof LaneError && e.code === c;
-const project = (projectId, extra = {}) => ({ projectId, phase: 3, preflight: "approved", previousGateOpen: true, ...extra });
+const project = (projectId, extra = {}) => ({ projectId, phase: 3, preflightOpen: true, previousGateOpen: true, ...extra });
 const failed = (runId, errorType = "internal") => ({ runId, status: "failed", model: "claude-sonnet-5-5", errorType, errors: [`${runId} failed`] });
 const task = (moduleId) => ({ taskId: `t-${moduleId}`, moduleId, role: "builder" });
 
@@ -41,7 +41,7 @@ test("AT12 a budget stop pauses only that project; a KK comment on one contract 
   // A budget stop on p1's module a: p1 is paused, p2 is untouched.
   const stop = { runId: "r1", status: "limit_hit", model: "claude-sonnet-5-5", errorType: "budget_exceeded" };
   let r = runEnded(p1, task("a"), [stop]);
-  assert.deepEqual(r.actions, [{ type: "pause_project", projectId: "p1", moduleId: "a", reason: "budget_exceeded" }]);
+  assert.deepEqual(r.actions, [{ type: "pause_project", projectId: "p1", moduleId: "a", runId: "r1", reason: "budget_exceeded" }]);
   p1 = r.lane;
   assert.deepEqual(p1.paused, ["budget_exceeded"]);
   assert.deepEqual(p2.paused, []);
@@ -56,7 +56,7 @@ test("AT12 a budget stop pauses only that project; a KK comment on one contract 
   assert.deepEqual(startNext(done.lane).assignments.map((x) => x.moduleId), ["c"], "p2 still starts tasks");
 
   // Once the budget is raised, both waiting modules are decided again; the stopped one runs attempt 1 again.
-  const res = resume(p1, "budget_exceeded");
+  const res = resume(p1, "budget_exceeded", undefined, "r1");
   assert.deepEqual(res.actions, [{ type: "redecide", moduleId: "a", pauseCleared: true }, { type: "redecide", moduleId: "b", pauseCleared: false }, { type: "next_ready" }]);
   assert.deepEqual(res.lane.paused, []);
   const again = runEnded(res.lane, task("a"), [stop], undefined, { pauseCleared: true });
@@ -97,15 +97,15 @@ test("AT13 no next-phase task starts while the phase's gate card is pending; pre
   assert.equal(open.phase, 4);
 
   // Preflight not approved: nothing starts until it is.
-  const pending = openPhase(project("p1", { preflight: "pending" }), plan);
+  const pending = openPhase(project("p1", { preflightOpen: false }), plan);
   assert.deepEqual(startNext(pending).assignments, []);
-  const ok = setPreflight(pending, "approved");
+  const ok = setPreflight(pending, true);
   assert.deepEqual(ok.actions, [{ type: "next_ready" }]);
   assert.deepEqual(startNext(ok.lane).assignments.map((x) => x.moduleId), ["a"]);
-  assert.deepEqual(startNext(setPreflight(pending, "rejected").lane).assignments, []);
+  assert.deepEqual(startNext(setPreflight(pending, false).lane).assignments, []);
 
   // Bad input and hand-built state are refused with typed errors.
-  for (const bad of [project("p1", { phase: -1 }), project("p1", { phase: 1.5 }), project("p1", { preflight: "maybe" }), project("p1", { previousGateOpen: "yes" }), project("../x"), null, [], { get projectId() { throw new Error("boom"); } }]) {
+  for (const bad of [project("p1", { phase: -1 }), project("p1", { phase: 1.5 }), project("p1", { preflightOpen: "approved" }), project("p1", { previousGateOpen: "yes" }), project("../x"), null, [], { get projectId() { throw new Error("boom"); } }]) {
     assert.throws(() => openPhase(bad, plan), code("bad_input"));
   }
   assert.throws(() => startNext({ ...open }), code("bad_state"));
@@ -131,7 +131,7 @@ test("AT13 no next-phase task starts while the phase's gate card is pending; pre
   assert.equal(q.actions[0].type, "queue_run");
   assert.ok(!Object.isFrozen(errs) && !Object.isFrozen(rec), "caller objects are never frozen");
   assert.notEqual(q.actions[0].handoff.failedAttempts[0].errors, errs);
-  assert.throws(() => setPreflight(open, "maybe"), code("bad_input"));
+  assert.throws(() => setPreflight(open, "approved"), code("bad_input"));
   // Extra keys, symbol keys and accessors anywhere in the task, options or history are refused, and no getter runs.
   let got = 0;
   const arr = [rec];
@@ -171,7 +171,7 @@ test("AT12 pause causes are kept apart, a raised run limit survives a pause, and
   assert.deepEqual(r.lane.paused, ["budget_exceeded"]);
   assert.deepEqual(startNext(r.lane).assignments, []);
   // Then the budget is raised: all three are decided again, each with the pauseCleared its own stop needs.
-  r = resume(r.lane, "budget_exceeded");
+  r = resume(r.lane, "budget_exceeded", undefined, "u1");
   assert.deepEqual(r.actions, [
     { type: "redecide", moduleId: "a", pauseCleared: true },
     { type: "redecide", moduleId: "b", pauseCleared: true },
@@ -180,9 +180,10 @@ test("AT12 pause causes are kept apart, a raised run limit survives a pause, and
   ]);
   const a = runEnded(r.lane, task("a"), [limit], undefined, { pauseCleared: true });
   assert.deepEqual(a.actions.map((x) => [x.type, x.attempt]), [["queue_run", 1]], "the raised limit was not forgotten");
-  assert.deepEqual(resume(r.lane, "budget_exceeded").actions, [], "resuming a cause that is not open does nothing");
+  assert.deepEqual(resume(r.lane, "budget_exceeded", undefined, "u1").actions, [], "resuming a cause that is not open does nothing");
   assert.throws(() => resume(r.lane, "policy_denied"), code("bad_input"), "a policy denial is resolved per module");
-  assert.throws(() => resume(r.lane, "budget_exceeded", "a"), code("bad_input"), "a budget stop is resolved for the project");
+  assert.throws(() => resume(r.lane, "budget_exceeded", "a", "u1"), code("bad_input"), "a budget stop is resolved for the project");
+  assert.throws(() => resume(r.lane, "budget_exceeded"), code("bad_input"), "the stop's run id is required (rule 17)");
 
   // Two denials, two cards: approving b's card leaves c stopped and the project paused.
   lane = startNext(openPhase(project("p9"), plan, { lanes: 3 })).lane;
@@ -213,14 +214,14 @@ test("AT12 pause causes are kept apart, a raised run limit survives a pause, and
   const cx = runEnded(lane, task("a"), [budget("u9"), { runId: "x9", status: "cancelled", model: "claude-sonnet-5-5", errorType: "cancelled" }]);
   assert.deepEqual(cx.lane.paused, ["budget_exceeded"]);
   // Only resolving the budget lifts it: b is decided again and free lanes are filled.
-  const rb = resume(k2.lane, "budget_exceeded");
+  const rb = resume(k2.lane, "budget_exceeded", undefined, "u9");
   assert.deepEqual(rb.actions, [{ type: "redecide", moduleId: "b", pauseCleared: false }, { type: "next_ready" }]);
   assert.deepEqual(rb.lane.paused, []);
 
   // A late duplicate of a stopped end, after the module's next run was queued, is ignored.
   lane = startNext(openPhase(project("p11"), plan)).lane;
   lane = runEnded(lane, task("a"), [budget("u7")]).lane;
-  const rr = resume(lane, "budget_exceeded");
+  const rr = resume(lane, "budget_exceeded", undefined, "u7");
   const q2 = runEnded(rr.lane, task("a"), [budget("u7")], undefined, { pauseCleared: true });
   assert.deepEqual(q2.actions.map((x) => [x.type, x.attempt]), [["queue_run", 1]]);
   const late = runEnded(q2.lane, task("a"), [budget("u7")]);
@@ -254,7 +255,7 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   let lane = startNext(openPhase(project("p1"), plan)).lane;
   lane = runEnded(lane, task("a"), [failed("r1")]).lane;
   const stop = runEnded(lane, task("a"), [failed("r1"), deny("r2")]);
-  assert.deepEqual(stop.actions, [{ type: "pause_project", projectId: "p1", moduleId: "a", reason: "policy_denied" }]);
+  assert.deepEqual(stop.actions, [{ type: "pause_project", projectId: "p1", moduleId: "a", runId: "r2", reason: "policy_denied" }]);
   const replay = runEnded(stop.lane, task("a"), [failed("r1")]);
   assert.deepEqual(replay.actions, []);
   assert.equal(replay.lane, stop.lane, "the replay neither replaces the denial nor clears the pause");
@@ -273,19 +274,19 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
 
   // Preflight returns to pending while a runs: its failed run waits instead of queueing; approval decides it again.
   lane = startNext(openPhase(project("p3"), plan)).lane;
-  const pend = setPreflight(lane, "pending");
+  const pend = setPreflight(lane, false);
   assert.deepEqual(pend.actions, []);
   const w = runEnded(pend.lane, task("a"), [failed("y1")]);
   assert.deepEqual(w.actions, [{ type: "wait_resume", moduleId: "a" }]);
   assert.deepEqual(w.lane.idle, [{ moduleId: "a", cause: "pause", pauseCleared: false }]);
   assert.deepEqual(startNext(w.lane).assignments, []);
-  const ap = setPreflight(w.lane, "approved");
+  const ap = setPreflight(w.lane, true);
   assert.deepEqual(ap.actions, [{ type: "redecide", moduleId: "a", pauseCleared: false }, { type: "next_ready" }]);
   const go = runEnded(ap.lane, task("a"), [failed("y1")]);
   assert.deepEqual(go.actions.map((x) => [x.type, x.attempt]), [["queue_run", 2]]);
   // Approving the preflight while a pause cause is open decides nothing yet.
   const paused = runEnded(startNext(openPhase(project("p4"), plan)).lane, task("a"), [deny("z1")]).lane;
-  const pp = setPreflight(setPreflight(paused, "pending").lane, "approved");
+  const pp = setPreflight(setPreflight(paused, false).lane, true);
   assert.deepEqual(pp.actions, []);
 
   // A cancelling module's end with an empty history is refused; the hold stays open until the run's record arrives.
@@ -345,7 +346,7 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
 
   // A fresh stop is never resolved by the caller's pauseCleared; only a redecision after resume can be.
   const freshLane = startNext(openPhase(project("p13"), plan)).lane;
-  assert.deepEqual(runEnded(freshLane, task("a"), [deny("e1")], undefined, { pauseCleared: true }).actions, [{ type: "pause_project", projectId: "p13", moduleId: "a", reason: "policy_denied" }]);
+  assert.deepEqual(runEnded(freshLane, task("a"), [deny("e1")], undefined, { pauseCleared: true }).actions, [{ type: "pause_project", projectId: "p13", moduleId: "a", runId: "e1", reason: "policy_denied" }]);
   const fb = runEnded(freshLane, task("a"), [{ runId: "e2", status: "limit_hit", model: "claude-sonnet-5-5", errorType: "budget_exceeded" }], undefined, { pauseCleared: true });
   assert.deepEqual(fb.lane.paused, ["budget_exceeded"]);
   // A run being cancelled that ended on the budget still stops the project; its hold completes.
@@ -374,12 +375,30 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   // A fresh end never inherits a stored clearance: a cleared module waiting on pending preflight that then reports a budget stop stops the project.
   let fc = startNext(openPhase(project("p15"), plan)).lane;
   fc = runEnded(fc, task("a"), [budgetStop("fa")]).lane;
-  fc = setPreflight(resume(fc, "budget_exceeded").lane, "pending").lane;
+  fc = setPreflight(resume(fc, "budget_exceeded", undefined, "fa").lane, false).lane;
   fc = runEnded(fc, task("a"), [budgetStop("fa")]).lane; // redecision while preflight is pending: waits, cleared
   assert.deepEqual(fc.idle, [{ moduleId: "a", cause: "pause", pauseCleared: true }]);
   const fresh2 = runEnded(fc, task("a"), [budgetStop("fa"), budgetStop("fb")]);
-  assert.deepEqual(fresh2.actions, [{ type: "pause_project", projectId: "p15", moduleId: "a", reason: "budget_exceeded" }]);
-  assert.equal(fresh2.lane.budgetStopped, true);
+  assert.deepEqual(fresh2.actions, [{ type: "pause_project", projectId: "p15", moduleId: "a", runId: "fb", reason: "budget_exceeded" }]);
+  assert.equal(fresh2.lane.budgetStop, "fb");
+  // Rule 17 (Codex PR446-r3): a budget resume names its stop. Stop A is resumed; a later stop B is not cleared by a replay of A's resume.
+  let bs = startNext(openPhase(project("p16"), plan, { lanes: 2 })).lane;
+  bs = runEnded(bs, task("a"), [budgetStop("ba")]).lane;
+  assert.equal(bs.budgetStop, "ba");
+  bs = resume(bs, "budget_exceeded", undefined, "ba").lane;
+  bs = runEnded(bs, task("a"), [budgetStop("ba")], undefined, { pauseCleared: true }).lane; // queued again
+  const stopB = runEnded(bs, task("b"), [budgetStop("bb")]);
+  assert.deepEqual(stopB.actions, [{ type: "pause_project", projectId: "p16", moduleId: "b", runId: "bb", reason: "budget_exceeded" }]);
+  const replayA = resume(stopB.lane, "budget_exceeded", undefined, "ba");
+  assert.deepEqual(replayA.actions, [], "a replayed resume of an earlier stop clears nothing");
+  assert.equal(replayA.lane, stopB.lane);
+  assert.deepEqual(startNext(replayA.lane).assignments, [], "the project stays paused");
+  const answerB = resume(stopB.lane, "budget_exceeded", undefined, "bb");
+  assert.deepEqual(answerB.lane.paused, []);
+  assert.deepEqual(answerB.actions, [{ type: "redecide", moduleId: "b", pauseCleared: true }, { type: "next_ready" }]);
+  // Rule 17: the lane takes ADR-0012 CR-c's effective preflightOpen, never the raw intake state.
+  assert.throws(() => openPhase(project("p17", { preflightOpen: undefined, preflight: "approved" }), plan), code("bad_input"));
+  assert.throws(() => setPreflight(bs, "approved"), code("bad_input"));
   // A configured model longer than a run record's model bound is refused, so a queued run's end is never refused.
   assert.throws(() => runEnded(started, task("a"), [failed("c1")], { models: { sonnet: "s".repeat(201) } }), code("bad_input"));
   assert.equal(runEnded(started, task("a"), [failed("c1")], { models: { sonnet: "s".repeat(200) } }).actions[0].route.model, "s".repeat(200));
