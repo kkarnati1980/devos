@@ -784,7 +784,7 @@ test("AT16v (pre-review of w3-a, medium): SHELLOPTS and BASH_ENV are dropped by 
   for (const f of ["timeout", "printf"]) symlinkSync(spawnSync("sh", ["-c", `ls /usr/bin/${f} /bin/${f} 2>/dev/null | head -n 1`], { encoding: "utf8" }).stdout.trim(), path.join(bin, f));
   const s = setup({ SHELLOPTS: "xtrace", PATH: bin });
   assert.equal(s.r.status, 1);
-  assert.match(s.r.stderr, /^sandboxd-install-failed [a-z-]+\n$/);
+  assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
   assert.deepEqual(s.calls, []);
   // By source: no `exec` of the script itself.
   assert.ok(!/\bexec env /.test(readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")));
