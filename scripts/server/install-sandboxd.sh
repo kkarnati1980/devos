@@ -16,9 +16,9 @@
 #      removes the drop-in, enables the unit, writes the record, and sweeps every other build directory (AT16w).
 # Every failure after the stop halts (AT16b): the unit is stopped, disabled and removed; `current` is never switched by a
 # failed proof, so it keeps naming the last proved build. Success prints `sandboxd-install-ok agent=<digest> egress=<digest>`.
-# Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
+# Decision B: a /run that carries a default ACL, or a host without getfacl (or without busctl and its system bus), is refused before anything is built.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker.
-# SANDBOXD_PREFIX (which also prefixes /proc), DOCKER, SYSTEMCTL, GETFACL and SANDBOXD_SOCKET_WAIT exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
+# SANDBOXD_PREFIX (which also prefixes /proc), DOCKER, SYSTEMCTL, GETFACL, BUSCTL and SANDBOXD_SOCKET_WAIT exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
 # Pre-review of #447 (low 3), design note "The shell never writes to stderr": a caller's exported SHELLOPTS (`xtrace` writes a

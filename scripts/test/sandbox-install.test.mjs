@@ -128,6 +128,8 @@ net.createServer({ allowHalfOpen: true }, (s) => {
   writeFileSync(path.join(bin, "busctl"), `#!/bin/sh
 ${fdchk}
 echo "busctl $*" >> "${log}"
+# Pre-review of the PR450-r2 fix (low 1): busctl must never see DBUS_SYSTEM_BUS_ADDRESS (it would read another bus).
+[ -z "\${DBUS_SYSTEM_BUS_ADDRESS+x}" ] || exit 9
 # The preflight's bus probe (systemd's Version): BUS_RC fails it, BUS_OUT replaces its answer.
 if [ "$4" = /org/freedesktop/systemd1 ]; then
   [ -n "$BUS_RC" ] && exit "$BUS_RC"
@@ -1063,6 +1065,10 @@ test("AT16w (Codex PR450-r1 (1)): once the proof drop-in is gone, the effective 
   assert.ok(!ok.calls.some((c) => /^systemctl show -p ExecStart/.test(c)));
   assert.ok(at(/^busctl .* ExecStartEx$/) > at(/^systemctl show -p Restart --value /));
   assert.ok(at(/^busctl .* ExecStartEx$/) < at(/^systemctl enable /));
+  // Both busctl calls drop DBUS_SYSTEM_BUS_ADDRESS (the fake fails if it sees it), so a set variable changes nothing.
+  const envBus = setup({ DBUS_SYSTEM_BUS_ADDRESS: "unix:path=/nonexistent" }, seedPrevious);
+  assert.equal(envBus.r.status, 0, envBus.r.stderr);
+  assert.equal(envBus.calls.filter((c) => c.startsWith("busctl ")).length, 2);
   // The fake's own answer follows the unit file, so the merged unit's ExecStart is exactly the one required.
   const plain = setup({}, seedPrevious);
   assert.equal(plain.r.status, 0, plain.r.stderr);
