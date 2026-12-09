@@ -40,8 +40,9 @@ function setup(env = {}, pre = () => {}) {
   const log = path.join(dir, "calls.log");
   writeFileSync(path.join(bin, "docker"), `#!/bin/sh
 echo "docker $*" >> "${log}"
-# SHELLOPTS and BASH_ENV are dropped before any child runs (pre-review of #447, low 3): the count of them in this call's environment.
-env | grep -c '^\\(SHELLOPTS\\|BASH_ENV\\)=' >> "${dir}/shellenv"
+# SHELLOPTS, BASH_ENV and BASH_XTRACEFD are dropped before any child runs (pre-review of #447, low 3; Codex PR456-r1): the
+# count of them in this call's environment.
+env | grep -c '^\\(SHELLOPTS\\|BASH_ENV\\|BASH_XTRACEFD\\)=' >> "${dir}/shellenv"
 echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG others=$(env | sed -n 's/^\\(DOCKER_[A-Z_]*\\|BUILDX_[A-Z_]*\\|BUILDKIT_[A-Z_]*\\)=.*/\\1/p' | grep -vx 'DOCKER_HOST\\|DOCKER_CONFIG' | sort | tr '\\n' ,)" >> "${log}.env"
 [ "$1" = "$FAIL" ] && exit 1
 # FAIL_RMI: \`rmi\` fails (a daemon outage at cleanup, Codex PR431-r1 (1)).
@@ -709,14 +710,16 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   assert.ok(!existsSync(s.root));
   // The first command of the script is the trap that needs no function (a signal before `fail` exists). Codex PR453-r4
   // (medium): it runs before the start-up group that drops SHELLOPTS and BASH_ENV; it shares its
-  // one-line group only with `set +x` (fd 2 on /dev/null, fd 8 the real stderr for the group).
+  // one-line group only with `set +euxv` (fd 2 and fd 1 on /dev/null, Codex PR456-r1 medium; a new fd of bash's own, the
+  // real stderr, for the trap's line, Codex PR456-r1 low 1).
   const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
-  assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+xv; \} 8>&2 2>\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+xv; \} 2>\/dev\/null$/);
-  // Its line goes to fd 8 when fd 8 is open, and otherwise to the fd 2 of the moment.
-  assert.match(code[0], /if \[ -e \/dev\/fd\/8 \]; then .*>&8 8>&- 9>&-.* else .*>&3 3>&- 8>&- 9>&-.*3>&2 2>\/dev\/null/);
+  assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
+  // Its line goes only to that fd, and only when the group set it; it never tests or writes fd 8.
+  assert.match(code[0], /if \[ -n "\$\{_sbd_err-\}" \]; then .*>&"\$_sbd_err" 8>&- 9>&-/);
+  assert.ok(!/\/dev\/fd\/8|>&8/.test(code[0]));
   // fd 8 is made permanent on the very next line; the start-up group follows it.
   assert.equal(code[1], "exec 8>&2 || exec 8>&-");
-  assert.ok(code[2] === "{ export -n SHELLOPTS; unset BASH_ENV; } 2>/dev/null");
+  assert.ok(code[2] === "{ export -n SHELLOPTS BASH_XTRACEFD || true; unset BASH_ENV || true; } 2>/dev/null");
   // Nothing before `set -euo pipefail` arms another trap.
   assert.ok(!code.slice(1, code.indexOf("set -euo pipefail")).some((l) => /^\s*\{?\s*trap /.test(l)));
 });
@@ -731,6 +734,44 @@ test("AT16v (Codex PR453-r4, medium): with xtrace exported, a signal at the firs
   assert.deepEqual(s.calls, []);
 });
 
+
+test("AT16v (Codex PR456-r1, medium): an exported BASH_XTRACEFD=1 with xtrace never writes a trace line to stdout, full or plain", { timeout: 120_000 }, () => {
+  // Plain stdout: exactly the staged line, no trace line, nothing on stderr.
+  const plain = setup({ SHELLOPTS: "xtrace", BASH_XTRACEFD: "1" });
+  staged(plain, "xtrace to fd 1");
+  assert.equal(plain.r.stderr, "");
+  // A full stdout pipe whose reader stays open: a blocked trace write before the trap would last the reader's 30 s.
+  const t0 = Date.now();
+  const full = setup({ STDOUT: "full", ENV_AT_EXEC: "SHELLOPTS=xtrace BASH_XTRACEFD=1" });
+  assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
+  assert.equal(full.r.status, 0, full.r.stderr);
+  assert.equal(full.r.stderr, "");
+  // No child sees BASH_XTRACEFD (or SHELLOPTS) exported.
+  assert.ok(readFileSync(path.join(plain.dir, "shellenv"), "utf8").trim().split("\n").every((n) => n === "0"));
+});
+
+test("AT16v (Codex PR456-r1, low 1): a signal between the first group and `exec 8>&2` never writes to a caller's fd 8", { timeout: 60_000 }, () => {
+  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ trap "));
+  const f8 = path.join(realpathSync(os.tmpdir()), `devos-fd8-${process.pid}`);
+  after(() => rmSync(f8, { force: true }));
+  // The caller holds fd 8 open on a file; the signal lands after the group and before `exec 8>&2`.
+  const body = `${first}\nkill -TERM $$\nexec 8>&2 || exec 8>&-\nsleep 30\nexit 0\n`;
+  const r = spawnSync("bash", ["-c", `exec 8>"${f8}"; exec bash -c "$0"`, body], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+  assert.equal(r.error, undefined);
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "sandboxd-install-failed interrupted\n");
+  assert.equal(readFileSync(f8, "utf8"), "");
+});
+
+test("AT16v (Codex PR456-r1, low 2): a readonly BASH_ENV with errexit exported fails `setup` with its fixed line", { timeout: 60_000 }, () => {
+  const be = path.join(realpathSync(os.tmpdir()), `devos-bash-env-ro-${process.pid}`);
+  writeFileSync(be, "readonly BASH_ENV\n");
+  after(() => rmSync(be, { force: true }));
+  const s = setup({ BASH_ENV: be, SHELLOPTS: "errexit:nounset" });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+  assert.deepEqual(s.calls, []);
+});
 
 test("AT16v (pre-review of the PR440-r1 fix, low): a linked install lock is refused and its target is left as it was", { timeout: 60_000 }, () => {
   let target = "";

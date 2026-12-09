@@ -26,15 +26,18 @@
 # (M3.1): the script's first command arms a self-contained trap (no function needed), so a signal before `fail` exists,
 # during the start-up steps below, still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a
 # dead stderr changes nothing; pre-review low). The trap shares its group with `set +xv` only (an exported `verbose` echoes only the
-# lines read before it): the group's own fd 2 is /dev/null, so a caller's exported xtrace traces neither command to the real stderr (pre-review of #447, low 3), and its
-# fd 8 is the real stderr for the length of the group. The trap writes its line to fd 8 whenever fd 8 is open (in the
-# group, and from the `exec 8>&2` just after it for the rest of the run), and otherwise to the fd 2 of the moment, so no
-# window loses it. Codex PR444-r2: the line is written like every other one, by a time-limited external `printf` (the
+# lines read before it): the group's own fd 2 and fd 1 are /dev/null, so a caller's exported xtrace traces neither command
+# to the real stderr (pre-review of #447, low 3), nor to stdout when an exported BASH_XTRACEFD names fd 1 (Codex PR456-r1,
+# medium: bash writes its trace to that fd number, which the group points at /dev/null). Its `set +euxv` also drops an
+# exported errexit and nounset until `set -euo pipefail` below (Codex PR456-r1, low 2). Codex PR456-r1 (low 1): the trap's
+# line goes to a new fd that bash allocates for the group (`{_sbd_err}>&2`, 10 or above, never one the caller holds) and
+# that stays open after it, the real stderr, so no window (in the group, or before `exec 8>&2`) writes to a caller's fd 8;
+# the trap writes nothing when that dup failed (closed stderr). Codex PR444-r2: the line is written like every other one, by a time-limited external `printf` (the
 # inner group's own fd 2, and so the shell's job-status line, is /dev/null), so a full stderr pipe cannot hold a signalled
 # run either. No line the installer prints is a builtin write. The `fail` trap below replaces it. A closed stderr makes
 # the group's own `8>&2` fail, so the group never runs; the second group then arms the same trap without a line (there is
 # no stderr to write it to): exit 1 holds either way.
-{ trap 'trap "" PIPE; if [ -e /dev/fd/8 ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&8 8>&- 9>&-; } 2>/dev/null || true; else { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&3 3>&- 8>&- 9>&-; } 3>&2 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +xv; } 8>&2 2>/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +xv; } 2>/dev/null
+{ trap 'trap "" PIPE; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +euxv; } {_sbd_err}>&2 2>/dev/null >/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +euxv; } 2>/dev/null >/dev/null
 # Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
 # has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own stderr is duplicated
 # once, here, as fd 8, and `say` and the first trap write only to it (best effort: a closed stderr leaves no fd 8).
@@ -45,9 +48,11 @@ exec 8>&2 || exec 8>&-
 # trace line for every command to the shell's own stderr, which can block on a full pipe) or BASH_ENV (sourced by every
 # non-interactive bash) never reaches a child: both are dropped from the environment here, by builtins, with no re-exec
 # (pre-review of w3-a, medium: a re-exec resets every caught signal, so a signal before the new shell's first command
-# would end the run with no line). xtrace is already off (the first group). If either is somehow still exported, the run
-# fails `setup` before any child runs.
-{ export -n SHELLOPTS; unset BASH_ENV; } 2>/dev/null
+# would end the run with no line). xtrace is already off (the first group). BASH_XTRACEFD is un-exported, never unset (an
+# unset closes the fd it names). A readonly BASH_ENV cannot stop the group (errexit is off, `|| true`): the check below
+# then fails `setup`, the fixed line (Codex PR456-r1, low 2). If either is somehow still exported, the run fails `setup`
+# before any child runs.
+{ export -n SHELLOPTS BASH_XTRACEFD || true; unset BASH_ENV || true; } 2>/dev/null
 case "$(declare -p SHELLOPTS 2>/dev/null)" in "declare -"*x*" SHELLOPTS="*) { timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-failed setup" >&8 8>&- 9>&-; } 2>/dev/null; exit 1 ;; esac
 [ -z "${BASH_ENV+x}" ] || { { timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-failed setup" >&8 8>&- 9>&-; } 2>/dev/null; exit 1; }
 set -euo pipefail
