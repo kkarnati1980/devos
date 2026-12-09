@@ -396,6 +396,14 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   const answerB = resume(stopB.lane, "budget_exceeded", undefined, "bb");
   assert.deepEqual(answerB.lane.paused, []);
   assert.deepEqual(answerB.actions, [{ type: "redecide", moduleId: "b", pauseCleared: true }, { type: "next_ready" }]);
+  // Rule 16c (Codex PR448-r2): a second budget stop joins the open one; only the opening run's card resolves it.
+  let jn = startNext(openPhase(project("p18"), plan, { lanes: 2 })).lane;
+  jn = runEnded(jn, task("a"), [budgetStop("ja")]).lane;
+  const join = runEnded(jn, task("b"), [budgetStop("jb")]);
+  assert.deepEqual(join.actions, [{ type: "pause_project", projectId: "p18", moduleId: "b", runId: "ja", reason: "budget_exceeded" }]);
+  assert.equal(join.lane.budgetStop, "ja");
+  assert.deepEqual(resume(join.lane, "budget_exceeded", undefined, "jb").actions, [], "a joined module's run does not resolve the stop");
+  assert.deepEqual(resume(join.lane, "budget_exceeded", undefined, "ja").lane.paused, []);
   // Rule 17: the lane takes ADR-0012 CR-c's effective preflightOpen, never the raw intake state.
   assert.throws(() => openPhase(project("p17", { preflightOpen: undefined, preflight: "approved" }), plan), code("bad_input"));
   assert.throws(() => setPreflight(bs, "approved"), code("bad_input"));

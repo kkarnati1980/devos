@@ -247,7 +247,7 @@ export function runEnded(
     case "paused":
       // The same stop on the same run again (a duplicate while it is still stopped) raises no second card.
       if (prior !== undefined && prior.cause === d.reason && lane.lastRun[moduleId]?.runId === lastId) return freeze({ lane, actions: [] });
-      return settle(lane, { lastRun, seen, idle: [...idle, { moduleId, cause: d.reason, pauseCleared: false }], budgetStop: lane.budgetStop ?? (d.reason === "budget_exceeded" ? lastId : null) }, [{ type: "pause_project", projectId: lane.projectId, moduleId, runId: lastId, reason: d.reason }]);
+      return settle(lane, { lastRun, seen, idle: [...idle, { moduleId, cause: d.reason, pauseCleared: false }], budgetStop: lane.budgetStop ?? (d.reason === "budget_exceeded" ? lastId : null) }, [{ type: "pause_project", projectId: lane.projectId, moduleId, runId: d.reason === "budget_exceeded" ? (lane.budgetStop ?? lastId) : lastId, reason: d.reason }]);
     case "limit_hit":
       // The same run limit on the same run again, while still waiting on it, reports nothing new (pre-review).
       if (prior !== undefined && prior.cause === "run_limit" && lane.lastRun[moduleId]?.runId === lastId) return freeze({ lane, actions: [] });
@@ -308,7 +308,8 @@ export function resume(rawLane: LaneState, cause: PauseReason, rawModuleId?: str
   // An idle module's last processed run is the run it stopped on (rule 16), so the card's run id names its stop.
   const stoppedOn = (m: string): string | null => (Object.hasOwn(lane.lastRun, m) ? lane.lastRun[m]!.runId : null);
   if (cause === "budget_exceeded") {
-    const open = lane.budgetStop !== null && (lane.budgetStop === runId || lane.idle.some((w) => w.cause === "budget_exceeded" && stoppedOn(w.moduleId) === runId));
+    // Only the run that opened the stop resolves it (rule 16c, Codex PR448-r2); a later budget stop joined it.
+    const open = lane.budgetStop !== null && lane.budgetStop === runId;
     if (!open) return freeze({ lane, actions: [] });
     const idle = lane.idle.map((w): Idle => (w.cause === "budget_exceeded" ? { moduleId: w.moduleId, cause: "pause", pauseCleared: true } : w));
     return settle(lane, { idle, budgetStop: null }, []);
