@@ -249,5 +249,9 @@ BUILD=""
 trap '' INT TERM HUP
 rm -rf "$STAGE" 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
 STAGE=""
-printf '%s\n' "sandboxd-install-staged agent=${AGENT#*@} egress=${EGRESS#*@}" 2>/dev/null || true
+# Codex PR444-r1: nothing that can block runs with the signals ignored while the install lock is held. The lock is released
+# first (the run's work is done), and the success line is written by a time-limited external `printf` (as 1b-i-t had it,
+# PR432-r2 (2)), so a full stdout pipe whose reader never reads cannot hold the run or the lock.
+exec 9>&- || true
+timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-staged agent=${AGENT#*@} egress=${EGRESS#*@}" 2>/dev/null || true
 exit 0

@@ -124,11 +124,14 @@ exec ${REAL_DIRNAME} "$@"
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
-  const r = spawnSync("bash", [SCRIPT], {
+  // STDOUT=full (Codex PR444-r1): stdout is a pipe whose reader stays open but never reads, filled before the installer runs.
+  const { STDOUT, ...rest } = env;
+  const wrap = STDOUT === "full" ? 'exec 1> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero 2>/dev/null & sleep 1; exec bash "$0"' : null;
+  const r = spawnSync("bash", wrap ? ["-c", wrap, SCRIPT] : [SCRIPT], {
     encoding: "utf8",
     timeout: SPAWN_LIMIT_MS,
     killSignal: "SIGKILL",
-    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl"), ...env },
+    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl"), ...rest },
   });
   if (r.error) throw new Error(`installer run did not finish within ${SPAWN_LIMIT_MS} ms (${r.error.code ?? r.error.message}): ${JSON.stringify(env)}`);
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
@@ -521,6 +524,19 @@ test("AT16s (pre-review of the #442 replacement, medium 1): a signal that reache
   const assigns = src.filter((l) => /(^|[\s;])[A-Za-z_]+="[^"]*\$\(/.test(l));
   assert.ok(assigns.length >= 8, `${assigns.length}`);
   for (const l of assigns) assert.match(l, /\|\| (fail [a-z-]+|return 1)/, l);
+});
+
+test("AT16v (Codex PR444-r1): a full stdout pipe whose reader stays open never holds a good run or its install lock", { timeout: 60_000 }, () => {
+  const t0 = Date.now();
+  const s = setup({ STDOUT: "full" });
+  assert.equal(s.r.status, 0, s.r.stderr);
+  assert.equal(s.r.stderr, "");
+  // The reader holds the pipe for 30 s; a blocked write would last that long.
+  assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
+  nothingInstalled(s, "stdout-full");
+  // By source: the lock is released before the success line, which a time-limited external printf writes.
+  const src = readFileSync(SCRIPT, "utf8");
+  assert.ok(src.indexOf("exec 9>&-") > -1 && src.indexOf("exec 9>&-") < src.indexOf("timeout --kill-after=1 5 printf '%s\\n' \"sandboxd-install-staged"));
 });
 
 // Design note "One boundary for signals, one rule for paths" (M3.1, after Codex PR437-r3).
