@@ -28,6 +28,26 @@ const MAX_HISTORY = 10_000;
 const UNBOUNDED = Number.MAX_SAFE_INTEGER;
 const CONFIG_KEYS: readonly string[] = ["models", "roles", "deadlockAttempts"];
 
+/**
+ * Built-in objects with internal state (a Date, Map, boxed primitive, typed array, error and the like) are not plain
+ * data even with their prototype set to null or Object.prototype (Codex PR449-r2): their state is not in own
+ * properties, so reading them as plain objects would see an empty value. Each is detected by its internal slots.
+ */
+const EXOTIC: readonly ((v: object) => boolean)[] = [
+  types.isDate, types.isRegExp, types.isMap, types.isSet, types.isWeakMap, types.isWeakSet, types.isBoxedPrimitive,
+  types.isAnyArrayBuffer, types.isArrayBufferView, types.isPromise, types.isNativeError, types.isGeneratorObject,
+  types.isMapIterator, types.isSetIterator, types.isModuleNamespaceObject, types.isExternal, types.isArgumentsObject,
+];
+
+/** A plain object: no Proxy, no array, no built-in internal state, and Object.prototype or null as its prototype. */
+function plainObject(raw: unknown, what: string): asserts raw is object {
+  if (typeof raw !== "object" || raw === null || types.isProxy(raw) || Array.isArray(raw) || EXOTIC.some((is) => is(raw))) {
+    throw new LaneError("bad_input", `${what} must be a plain object`);
+  }
+  const proto = protoOf(raw, what);
+  if (proto !== Object.prototype && proto !== null) throw new LaneError("bad_input", `${what} must be a plain object`);
+}
+
 function protoOf(raw: object, what: string): unknown {
   try {
     return Object.getPrototypeOf(raw);
@@ -43,9 +63,7 @@ function protoOf(raw: object, what: string): unknown {
  * ever crosses the boundary.
  */
 export function fields(raw: unknown, names: readonly string[], what: string, arrays: readonly string[] = []): Record<string, unknown> {
-  if (typeof raw !== "object" || raw === null || types.isProxy(raw) || Array.isArray(raw)) throw new LaneError("bad_input", `${what} must be a plain object`);
-  const proto = protoOf(raw, what);
-  if (proto !== Object.prototype && proto !== null) throw new LaneError("bad_input", `${what} must be a plain object`);
+  plainObject(raw, what);
   // Rule 16: every own key is a named, string-keyed data property; a symbol key, accessor or extra key is refused (Codex pre-review r4).
   let keys: (string | symbol)[];
   try {
@@ -80,7 +98,7 @@ function primitive(value: unknown, what: string): unknown {
 
 /** A plain array read by index through descriptors, bounded before any entry is read. */
 function list(raw: unknown, max: number, what: string): unknown[] {
-  if (types.isProxy(raw) || !Array.isArray(raw) || protoOf(raw, what) !== Array.prototype) throw new LaneError("bad_input", `${what} must be a plain array`);
+  if (types.isProxy(raw) || !Array.isArray(raw) || protoOf(raw as object, what) !== Array.prototype) throw new LaneError("bad_input", `${what} must be a plain array`);
   const len = (Object.getOwnPropertyDescriptor(raw, "length") as PropertyDescriptor).value as number; // an array's own data property
   if (len > max) throw new LaneError("bad_input", `${what} holds at most ${max} entries`);
   // Only the indexes and length: a symbol key or any other own property (an accessor included) is refused.
@@ -145,9 +163,7 @@ function readHistoryInner(raw: unknown): AttemptRecord[] {
  * data property, so no getter, setter or Proxy trap of the caller runs once a value is used (rule 16).
  */
 function copyPlain(raw: unknown, what: string): Record<string, unknown> {
-  if (typeof raw !== "object" || raw === null || types.isProxy(raw) || Array.isArray(raw)) throw new LaneError("bad_input", `${what} must be a plain object`);
-  const proto = protoOf(raw, what);
-  if (proto !== Object.prototype && proto !== null) throw new LaneError("bad_input", `${what} must be a plain object`);
+  plainObject(raw, what);
   let keys: (string | symbol)[];
   try {
     keys = Reflect.ownKeys(raw);

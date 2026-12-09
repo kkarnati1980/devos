@@ -26,6 +26,20 @@ test("AT13 (b1-i) bad input is refused with typed errors before any caller value
   for (const bad of [null, [], "s", { c: 1 }, { [Symbol("s")]: 1 }, getter, Object.create({ a: 1 }), new Proxy({}, { ownKeys() { calls++; return []; } })]) {
     assert.throws(() => fields(bad, ["a"], "x"), code("bad_input"));
   }
+  // Codex PR449-r2: a built-in object with internal state is not a plain object, whatever its prototype.
+  const nullProto = (v) => Object.setPrototypeOf(v, null);
+  const exotic = () => [
+    nullProto(new Date(0)), nullProto(new Map()), Object.setPrototypeOf(new Set(), Object.prototype), nullProto(Object(1)),
+    nullProto(/x/), nullProto(new Error("e")), nullProto(new Uint8Array(1)), nullProto(new ArrayBuffer(1)),
+    nullProto(Promise.resolve()), nullProto(new WeakMap()),
+  ];
+  for (const bad of exotic()) {
+    assert.throws(() => fields(bad, ["a"], "x"), code("bad_input"));
+    assert.throws(() => readConfig(bad), code("bad_input"));
+    assert.throws(() => readConfig({ models: bad }), code("bad_input"));
+    assert.throws(() => readHistory([bad]), code("bad_input"));
+  }
+  assert.deepEqual(fields(nullProto({ a: 1 }), ["a"], "x"), { a: 1 }, "a null-prototype plain object is still plain");
   // Codex PR449-r1: every value returned is a primitive; an object, array, function or Proxy value is refused, and a
   // field named as an array comes back as a fresh array of primitives.
   for (const value of [{}, [], () => 1, new Proxy({}, { get: trap, ownKeys: trap, getOwnPropertyDescriptor: trap }), new Proxy([], { get: trap })]) {
