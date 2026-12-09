@@ -132,6 +132,19 @@ test("AT13 no next-phase task starts while the phase's gate card is pending; pre
   assert.ok(!Object.isFrozen(errs) && !Object.isFrozen(rec), "caller objects are never frozen");
   assert.notEqual(q.actions[0].handoff.failedAttempts[0].errors, errs);
   assert.throws(() => setPreflight(open, "maybe"), code("bad_input"));
+  // Extra keys, symbol keys and accessors anywhere in the task, options or history are refused, and no getter runs.
+  let got = 0;
+  const arr = [rec];
+  Object.defineProperty(arr, "foo", { get() { got++; return 1; } });
+  for (const [tk, h, o] of [
+    [{ ...task("a"), extra: 1 }, [rec], {}],
+    [{ ...task("a"), [Symbol("s")]: 1 }, [rec], {}],
+    [{ ...task("a"), get x() { got++; return 1; } }, [rec], {}],
+    [task("a"), [{ ...rec, get sessionId() { got++; return "s"; } }], {}],
+    [task("a"), arr, {}],
+    [task("a"), [rec], { pauseCleared: false, zz: 1 }],
+  ]) assert.throws(() => runEnded(started, tk, h, undefined, o), code("bad_input"));
+  assert.equal(got, 0);
 });
 
 test("AT12 pause causes are kept apart, a raised run limit survives a pause, and a re-opened idle module is held at once (pre-review)", () => {

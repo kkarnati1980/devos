@@ -108,6 +108,16 @@ function fields(raw: unknown, names: readonly string[], what: string): Record<st
   if (typeof raw !== "object" || raw === null || types.isProxy(raw) || Array.isArray(raw)) throw new LaneError("bad_input", `${what} must be a plain object`);
   const proto = protoOf(raw, what);
   if (proto !== Object.prototype && proto !== null) throw new LaneError("bad_input", `${what} must be a plain object`);
+  // Rule 16: every own key is a named, string-keyed data property; a symbol key, accessor or extra key is refused (Codex pre-review r4).
+  let keys: (string | symbol)[];
+  try {
+    keys = Reflect.ownKeys(raw);
+  } catch {
+    throw new LaneError("bad_input", `${what} must be a plain object`);
+  }
+  for (const key of keys) {
+    if (typeof key !== "string" || !names.includes(key)) throw new LaneError("bad_input", `${what} has a key that is not one of ${names.join(", ")}`);
+  }
   const out: Record<string, unknown> = {};
   for (const name of names) {
     let d: PropertyDescriptor | undefined;
@@ -127,6 +137,10 @@ function list(raw: unknown, max: number, what: string): unknown[] {
   if (types.isProxy(raw) || !Array.isArray(raw) || protoOf(raw, what) !== Array.prototype) throw new LaneError("bad_input", `${what} must be a plain array`);
   const len = (Object.getOwnPropertyDescriptor(raw, "length") as PropertyDescriptor).value as number; // an array's own data property
   if (len > max) throw new LaneError("bad_input", `${what} holds at most ${max} entries`);
+  // Only the indexes and length: a symbol key or any other own property (an accessor included) is refused.
+  for (const key of Reflect.ownKeys(raw)) {
+    if (key !== "length" && !(typeof key === "string" && /^(0|[1-9][0-9]*)$/.test(key) && Number(key) < len)) throw new LaneError("bad_input", `${what} must hold only its entries`);
+  }
   const out: unknown[] = [];
   for (let i = 0; i < len; i++) {
     const d = Object.getOwnPropertyDescriptor(raw, i);
