@@ -39,7 +39,7 @@
 # there is no stderr); if the dup ever fails, the second group arms the same trap without a line: exit 1 holds either
 # way. `+o posix` (pre-review of the PR456-r1 fix, low): an exported posix mode would make a failed `exec` redirection
 # (the lock) end the shell with no fixed line.
-{ trap 'trap "" PIPE; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +euxv +o posix; } {_sbd_err}>&2 2>/dev/null >/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +euxv +o posix; } 2>/dev/null >/dev/null
+{ trap 'trap "" PIPE; { export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; } 2>/dev/null || true; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +euxv +o posix; } {_sbd_err}>&2 2>/dev/null >/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +euxv +o posix; } 2>/dev/null >/dev/null
 # Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
 # has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own stderr is duplicated
 # once, here, as fd 8, and `say` and the first trap write only to it (best effort: a closed stderr leaves no fd 8).
@@ -51,12 +51,14 @@ exec 8>&2 || exec 8>&-
 # non-interactive bash) never reaches a child: both are dropped from the environment here, by builtins, with no re-exec
 # (pre-review of w3-a, medium: a re-exec resets every caught signal, so a signal before the new shell's first command
 # would end the run with no line). xtrace is already off (the first group). BASH_XTRACEFD is un-exported, never unset (an
-# unset closes the fd it names). A readonly BASH_ENV cannot stop the group (errexit is off, `|| true`): the check below
-# then fails `setup`, the fixed line (Codex PR456-r1, low 2). If either is somehow still exported, the run fails `setup`
-# before any child runs.
-{ export -n SHELLOPTS BASH_XTRACEFD || true; unset BASH_ENV || true; } 2>/dev/null
-case "$(declare -p SHELLOPTS 2>/dev/null)" in "declare -"*x*" SHELLOPTS="*) { timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-failed setup" >&8 8>&- 9>&-; } 2>/dev/null; exit 1 ;; esac
-[ -z "${BASH_ENV+x}" ] || { { timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-failed setup" >&8 8>&- 9>&-; } 2>/dev/null; exit 1; }
+# unset closes the fd it names). A readonly BASH_ENV cannot stop the group (errexit is off, `|| true`, Codex PR456-r1,
+# low 2) and is still un-exported (`export -n` works on a readonly name), so no child sees it. Codex PR456-r2: the check
+# that none of the three is still exported reads their attributes by parameter expansion (`${name@a}`, bash 4.4 or
+# later), which runs no command and so has no exit status to lose; any `x` fails `setup` before any child runs. The
+# first trap also un-exports all three before its own `timeout` child, so a signal before this group leaks none of them
+# either (Codex PR456-r2, medium).
+{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV || true; unset BASH_ENV || true; } 2>/dev/null
+case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) { timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-failed setup" >&8 8>&- 9>&-; } 2>/dev/null; exit 1 ;; esac
 set -euo pipefail
 umask 077
 
