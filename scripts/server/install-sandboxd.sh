@@ -145,13 +145,21 @@ halt() {
   trap '' INT TERM HUP
   HALT=0
   set +e
-  local stop_ok=0 load rc
-  if stopped; then INSTALLED=0; stop_ok=1; fi
+  local stop_ok=0 load rc state
+  # Codex PR453-r1 (1), design note "Every proof is read after the last change it depends on": the first stop is proved
+  # while the unit and the proof drop-in are still loadable, so a dependency could start the launcher again before their
+  # removal and reload. The stop is therefore proved a second time, after the last reload, and only then are this
+  # install's build and tags released (INSTALLED=0) or the halt reported as clean.
+  stopped && stop_ok=1
   sc disable devos-sandboxd
   { rm -f "$UNIT" "$UNIT.tmp" "$WANTS" "$DROPIN" "$DROPIN.tmp" 8>&- 9>&-; } 2>/dev/null
   sc daemon-reload
   load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null 8>&- 9>&-)"; rc=$?
   [ "$rc" = 0 ] || load=unanswered
+  if [ "$stop_ok" = 1 ]; then
+    state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null 8>&- 9>&-)"
+    case "$state" in inactive|failed) INSTALLED=0 ;; *) stop_ok=0 ;; esac
+  fi
   # Same note (Codex PR450-r3 (2)): `halted` also needs the proof drop-in proved gone (a link included), so a drop-in the
   # removal could not take (a directory at its path) is never reported as a clean halt.
   if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
@@ -541,7 +549,22 @@ cur="$(readlink "$CUR" 2>/dev/null 8>&- 9>&- && printf x)" && [ "$cur" = "builds
 # after this check runs `current`, which is now this build.
 { [ "$(live)" = "$FIRST" ] && own "$FIRST"; } || { unswitch || fail current-unproven; fail start-exited; }
 STAGE=""
-{ rm -f "$REC.tmp" 8>&- 9>&- && printf '%s\n' "$BUILD" > "$REC.tmp" && mv -fT "$REC.tmp" "$REC" 8>&- 9>&- && [ -f "$REC" ] && [ ! -L "$REC" ]; } 2>/dev/null || { unswitch || fail current-unproven; fail record; }
+# Codex PR453-r1 (2): a failed record step does not prove the rename did not happen (an `mv` killed after the rename took
+# effect). The put-back reads the record: one that names this build is put back to the previous install's (removed when
+# there was none) and proved; one that does not name this build was not changed. A put-back that cannot be proved keeps
+# this build's directory and tags (KEEP) and fails `record-unproven`, so a build a record may name is never removed.
+unrecord() {
+  printf '%s\n' "$BUILD" | cmp -s - "$REC" 8>&- 9>&- || return 0
+  if [ -n "$PREV_BUILD" ]; then
+    { rm -f "$REC.tmp" 8>&- 9>&- && printf '%s\n' "$PREV_BUILD" > "$REC.tmp" && mv -fT "$REC.tmp" "$REC" 8>&- 9>&-; } 2>/dev/null || true
+    { [ -f "$REC" ] && [ ! -L "$REC" ] && printf '%s\n' "$PREV_BUILD" | cmp -s - "$REC" 8>&- 9>&-; } && return 0
+  else
+    { rm -f "$REC" 8>&- 9>&-; } 2>/dev/null || true
+    { [ ! -e "$REC" ] && [ ! -L "$REC" ]; } && return 0
+  fi
+  KEEP=1; STAGE="$ROOT/builds/$BUILD"; return 1
+}
+{ rm -f "$REC.tmp" 8>&- 9>&- && printf '%s\n' "$BUILD" > "$REC.tmp" && mv -fT "$REC.tmp" "$REC" 8>&- 9>&- && [ -f "$REC" ] && [ ! -L "$REC" ]; } 2>/dev/null || { unswitch || fail current-unproven; unrecord || fail record-unproven; fail record; }
 HALT=0
 # Design note (f), best effort: every other entry under `builds` goes (an older proved build, or one a killed run left
 # unproved), a link as a link, and so do the previous install's tags.
