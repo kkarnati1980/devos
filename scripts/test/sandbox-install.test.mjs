@@ -97,8 +97,10 @@ exit 0
   const sock = path.join(prefix, "run/devos-sandbox/sandbox.sock");
   mkdirSync(path.join(prefix, "run"), { recursive: true });
   // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default); ACL_RC makes it fail.
+  // ACL_LATE (Codex PR432-r1 (2)): a default ACL from the second `-d` read on (the re-read after the stop); ACL_RC_LATE: that
+  // second read fails.
   // With -s (the RuntimeDirectory's extended entries, Codex PR426-r2 (1)) it prints RUNDIR_ACL_OUT instead.
-  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
+  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\nif [ "$1" = -d ] && { [ -n "$ACL_LATE" ] || [ -n "$ACL_RC_LATE" ]; }; then n=$(cat "${log}.acl" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${log}.acl"; if [ $n -ge 2 ]; then [ -n "$ACL_RC_LATE" ] && exit 1; printf 'default:user:nobody:rwx\\n'; exit 0; fi; fi\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
   // The fake launcher: answers each connection's empty request with launcher.ts's refusal, then marks `answered`.
   // It records its PID for the fake stop and exits on its own after 30 s, so no run of the suite leaves it behind.
   writeFileSync(path.join(dir, "launcher.mjs"), `import net from "node:net";
@@ -1244,4 +1246,57 @@ test("c2-b-ii-a-1b-i-t (Codex PR432-r2 (2)): a full stdout pipe whose reader sta
   // The reader holds the pipe for 30 s; a blocked builtin write would last that long.
   assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
   assert.match(readFileSync(path.join(s.root, "installed-build"), "utf8"), /^i-\d{14}-[0-9a-f]{8}\n$/);
+});
+
+// Ported from 1b-i-t (`5b34e97f`; pre-review 2 of 1b-i-w, medium 1): the three AT16b guards still without a case here.
+test("c2-b-ii-a-1b (Codex PR428-r1 (1)), ported to 1b-i-w: a build record path that is not a regular file is refused before the stop", { timeout: 60_000 }, () => {
+  const cases = {
+    directory: (prefix) => { seedPrevious(prefix); const rec = path.join(prefix, "root/.devos/sandbox/installed-build"); rmSync(rec); mkdirSync(rec); },
+    symlink: (prefix) => { seedPrevious(prefix); const rec = path.join(prefix, "root/.devos/sandbox/installed-build"); rmSync(rec); writeFileSync(path.join(prefix, "elsewhere"), `${PREV}\n`); symlinkSync(path.join(prefix, "elsewhere"), rec); },
+  };
+  for (const [kind, pre] of Object.entries(cases)) {
+    const { r, calls, root } = setup({}, pre);
+    assert.equal(r.status, 1, kind);
+    // Refused before the stop: one fixed line, no halt, the service untouched, the previous install in place.
+    assert.equal(r.stderr, "sandboxd-install-failed record\n", kind);
+    assert.ok(!sysCalls(calls).some((c) => !/^systemctl (is-active|show) /.test(c)), kind);
+    assert.equal(readFileSync(path.join(root, "../../../etc/systemd/system/devos-sandboxd.service"), "utf8"), "old-unit", kind);
+    assert.equal(readlinkSync(path.join(root, "current")), `builds/${PREV}`, kind);
+    assert.ok(!calls.some((c) => c.startsWith("docker rmi") && c.includes(PREV)), kind);
+  }
+  // The record a good install writes is a regular file holding its build, never a link.
+  const ok = setup({}, seedPrevious);
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+  const rec = path.join(ok.root, "installed-build");
+  assert.ok(statSync(rec).isFile() && !lstatSync(rec).isSymbolicLink());
+  assert.match(readFileSync(rec, "utf8"), /^i-\d{14}-[0-9a-f]{8}\n$/);
+  assert.ok(!existsSync(`${rec}.tmp`));
+});
+
+test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (2)), ported to 1b-i-w: a default ACL on /run that appears during staging, or that cannot be re-read, halts after the stop", { timeout: 60_000 }, () => {
+  const s = setup({ ACL_LATE: "1" }, seedPrevious);
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed run-default-acl\nsandboxd-install-halted\n");
+  assert.equal(s.calls.filter((c) => /^getfacl -d -c -p .*\/run$/.test(c)).length, 2);
+  assert.ok(s.calls.findIndex((c) => /^systemctl stop /.test(c)) < s.calls.findLastIndex((c) => /^getfacl -d /.test(c)));
+  assert.ok(!s.calls.some((c) => c.startsWith("systemctl enable") || c.startsWith("systemctl start")));
+  assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${PREV}`);
+  // Pre-review lows of #432 round 2: the re-read after the stop failing is its own reason, and halts too.
+  const u = setup({ ACL_RC_LATE: "1" }, seedPrevious);
+  assert.equal(u.r.status, 1);
+  assert.equal(u.r.stderr, "sandboxd-install-failed run-acl-unreadable\nsandboxd-install-halted\n");
+  assert.ok(!u.calls.some((c) => c.startsWith("systemctl enable") || c.startsWith("systemctl start")));
+});
+
+test("c2-b-ii-a-1b-i-t (Codex PR432-r1 (4)), ported to 1b-i-w: a malformed build record names no build, so no tag is released by it", { timeout: 120_000 }, () => {
+  for (const body of [`${PREV}\0`, `${PREV.slice(0, 5)}\0${PREV.slice(5)}`, `${PREV}!\n`, `x${PREV}\n`, `${PREV}`, `${PREV}\n\n`, `${PREV.toUpperCase()}\n`]) {
+    const s = setup({}, (prefix) => { seedPrevious(prefix); writeFileSync(path.join(prefix, "root/.devos/sandbox/installed-build"), body); });
+    assert.equal(s.r.stderr, "", JSON.stringify(body));
+    assert.equal(s.r.status, 0, s.r.stderr);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes(PREV)), JSON.stringify(body));
+  }
+  // The well-formed record still releases the previous install's tags after a good install.
+  const ok = setup({}, seedPrevious);
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+  assert.ok(ok.calls.includes(`docker rmi ghcr.io/devos/sandbox-agent:${PREV} ghcr.io/devos/sandbox-egress:${PREV}`));
 });
