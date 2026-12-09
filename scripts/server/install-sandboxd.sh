@@ -460,6 +460,15 @@ sc daemon-reload || fail restart-policy
 trap '' INT TERM HUP
 PREV_CUR=""
 SAVED=0
+# Pre-review 3 of 1b-i-w (nit 6) and pre-review 4 (medium 1, low 2): `current.keep` may hold an operator's only copy of a
+# regular-file `current` (a put-back that failed, or a run killed after its switch), so nothing ever writes into it or
+# deletes it unproved. A `current.keep` that is the same file as a regular-file `current` (a run killed between the
+# link below and the switch) is only a second name of it and is dropped; any other entry at `current.keep` (a file, a
+# directory, a link of any kind, whatever `current` is) fails `current` here, before the switch, with nothing changed.
+if [ -f "$CUR" ] && [ ! -L "$CUR" ] && [ "$CUR" -ef "$CUR.keep" ] && [ ! -L "$CUR.keep" ]; then
+  { rm -f "$CUR.keep" 8>&- 9>&-; } 2>/dev/null || fail current
+fi
+{ [ ! -e "$CUR.keep" ] && [ ! -L "$CUR.keep" ]; } || fail current
 if [ -L "$CUR" ]; then
   PREV_CUR="$(readlink "$CUR" 2>/dev/null 8>&- 9>&- && printf x)" || fail current
   PREV_CUR="${PREV_CUR%x}"; PREV_CUR="${PREV_CUR%$'\n'}"
@@ -467,10 +476,7 @@ elif [ -e "$CUR" ]; then
   # Pre-review of #447 (nit): a `current` that is a regular file (not a link) is not lost by the put-back: it is kept as a hard
   # link, `current.keep`, until the record holds, and the put-back renames it back. Any other kind of entry (a directory)
   # is refused here, before the switch, with nothing changed.
-  # Pre-review 3 of 1b-i-w (nit 6): a `current.keep` that is the same file as `current` (left by a run killed between this
-  # link and the switch) is only a second name of it, so it is dropped first; any other `current.keep` still fails `current`.
-  if [ "$CUR" -ef "$CUR.keep" ] && [ ! -L "$CUR.keep" ]; then { rm -f "$CUR.keep" 8>&- 9>&-; } 2>/dev/null || fail current; fi
-  { [ -f "$CUR" ] && ln "$CUR" "$CUR.keep" 8>&- 9>&-; } 2>/dev/null || fail current
+  { [ -f "$CUR" ] && ln -T "$CUR" "$CUR.keep" 8>&- 9>&-; } 2>/dev/null || fail current
   SAVED=1
 fi
 # Pre-review 2 of 1b-i-w (medium 2): the put-back is checked like the switch. It runs with every step's failure caught
