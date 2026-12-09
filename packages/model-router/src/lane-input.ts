@@ -15,7 +15,7 @@ const ERROR_TYPES: readonly string[] = [
   "provider_error", "rate_limited", "policy_denied", "budget_exceeded", "timeout", "cancelled", "missing_input", "sandbox_error", "internal",
 ];
 const STATUSES: readonly string[] = ["succeeded", "failed", "limit_hit", "cancelled"];
-export const ROLES: readonly string[] = ["chief", "analyst", "architect", "builder", "tester", "reviewer", "release", "maintainer"];
+export const ROLES: readonly string[] = Object.freeze(["chief", "analyst", "architect", "builder", "tester", "reviewer", "release", "maintainer"]);
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 const MAX_HISTORY = 1000;
@@ -61,7 +61,7 @@ export function fields(raw: unknown, names: readonly string[], what: string): Re
 }
 
 /** A plain array read by index through descriptors, bounded before any entry is read. */
-export function list(raw: unknown, max: number, what: string): unknown[] {
+function list(raw: unknown, max: number, what: string): unknown[] {
   if (types.isProxy(raw) || !Array.isArray(raw) || protoOf(raw, what) !== Array.prototype) throw new LaneError("bad_input", `${what} must be a plain array`);
   const len = (Object.getOwnPropertyDescriptor(raw, "length") as PropertyDescriptor).value as number; // an array's own data property
   if (len > max) throw new LaneError("bad_input", `${what} holds at most ${max} entries`);
@@ -78,7 +78,7 @@ export function list(raw: unknown, max: number, what: string): unknown[] {
   return out;
 }
 
-export function text(value: unknown, max: number, what: string): string {
+function text(value: unknown, max: number, what: string): string {
   if (typeof value !== "string" || value.length > max) throw new LaneError("bad_input", `${what} must be a string of at most ${max} characters`);
   return value;
 }
