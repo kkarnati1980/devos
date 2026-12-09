@@ -220,6 +220,9 @@ if [ "$1" = stop ]; then rm -f "${dir}/active"; [ -f "${dir}/server.pid" ] && ki
 # RECORD_DIR_AT_START: a directory appears at the build record's path after the installer's early check (Codex PR428-r1 (1)).
 if [ "$1" = start ] && [ -n "$RECORD_DIR_AT_START" ]; then rm -f "${path.join(prefix, "root/.devos/sandbox/installed-build")}"; mkdir -p "${path.join(prefix, "root/.devos/sandbox/installed-build/x")}"; fi
 # ENABLE_NO_LINK: \`enable\` exits 0 and makes no wants link.
+# A plain \`enable\` reloads systemd, as the real one does (Codex PR450-r3 (1)); only \`--no-reload\` skips it. The implicit
+# reload is logged as its own line, so a case can prove no reload follows the ExecStartEx read-back.
+if [ "$1" = enable ]; then case " $* " in *" --no-reload "*) ;; *) echo "systemctl daemon-reload (implicit, from enable)" >> "${log}" ;; esac; fi
 [ "$1" = enable ] && [ -n "$ENABLE_NO_LINK" ] && exit 0
 if [ "$1" = enable ]; then mkdir -p "$(dirname "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}")" && ln -sfn "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" "${path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"; fi
 # UNIT_STUCK / WANTS_STUCK: a non-empty directory replaces the unit file / the wants link at start, so \`rm -f\` fails there.
@@ -245,6 +248,9 @@ if [ "$1" = start ] && [ -z "$START_EXITS" ]; then
 }"
   if [ "$FOREIGN" = argv ]; then printf '%s\\0%s\\0--x\\0' "$C" "$M"; else printf '%s\\0%s\\0' "$C" "$M"; fi > "${path.join(prefix, "proc/4242/cmdline")}"
 fi
+# DROPIN_STUCK (Codex PR450-r3 (2)): once the start has read it, a non-empty directory replaces the proof drop-in, so
+# \`rm -f\` fails there.
+if [ "$1" = start ] && [ -n "$DROPIN_STUCK" ]; then rm -f "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}"; mkdir -p "${path.join(prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")}/x"; fi
 # The fake launcher (Codex PR430-r1 (2)) listens on the socket and answers an empty request as launcher.ts does;
 # SOCKET_SILENT binds the socket and closes it (a socket file with no listener), SOCKET_GARBLED is the answer line instead.
 if [ "$1" = start ] && [ -z "$START_EXITS" ]; then
@@ -1065,6 +1071,10 @@ test("AT16w (Codex PR450-r1 (1)): once the proof drop-in is gone, the effective 
   assert.ok(!ok.calls.some((c) => /^systemctl show -p ExecStart/.test(c)));
   assert.ok(at(/^busctl .* ExecStartEx$/) > at(/^systemctl show -p Restart --value /));
   assert.ok(at(/^busctl .* ExecStartEx$/) < at(/^systemctl enable /));
+  // Codex PR450-r3 (1): `enable` runs with `--no-reload`, and no reload of any kind (an explicit one, or a plain
+  // `enable`'s own) follows the read-back on a good install.
+  assert.ok(ok.calls.includes("systemctl enable --no-reload devos-sandboxd"));
+  assert.ok(!ok.calls.slice(at(/^busctl .* ExecStartEx$/)).some((c) => c.startsWith("systemctl daemon-reload")));
   // Both busctl calls drop DBUS_SYSTEM_BUS_ADDRESS (the fake fails if it sees it), so a set variable changes nothing.
   const envBus = setup({ DBUS_SYSTEM_BUS_ADDRESS: "unix:path=/nonexistent" }, seedPrevious);
   assert.equal(envBus.r.status, 0, envBus.r.stderr);
@@ -1327,7 +1337,7 @@ test("c2-b-ii-a-1b-i (Codex PR430-r1 (2)): a start is proved by the launcher's a
   // then the enable for boot and a last snapshot (Codex PR434-r1 (2)).
   // Codex PR450-r1: then the effective ExecStart read back (over busctl since PR450-r2, so not a systemctl call), and one
   // more snapshot after the switch.
-  assert.deepEqual(sc.slice(-8), [snap, snap, "systemctl daemon-reload", "systemctl show -p Restart --value devos-sandboxd", snap, "systemctl enable devos-sandboxd", snap, snap]);
+  assert.deepEqual(sc.slice(-8), [snap, snap, "systemctl daemon-reload", "systemctl show -p Restart --value devos-sandboxd", snap, "systemctl enable --no-reload devos-sandboxd", snap, snap]);
   assert.ok(!sc.some((c) => /NRestarts/.test(c)));
   // A restart counter carried over from before this start (Codex PR430-r2 (2)) never fails a healthy launcher.
   const carried = setup({ NRESTARTS: "3" }, seedPrevious);
@@ -1430,7 +1440,7 @@ test("c2-b-ii-a-1b-i-t (Codex PR434-r1 (2)): boot starts only a proved install: 
   assert.equal(good.r.status, 0, good.r.stderr);
   assert.ok(lstatSync(wantsOf(good)).isSymbolicLink());
   const at = (re) => good.calls.findIndex((c) => re.test(c));
-  assert.ok(at(/^systemctl enable devos-sandboxd$/) > at(/^systemctl show -p Restart --value /));
+  assert.ok(at(/^systemctl enable --no-reload devos-sandboxd$/) > at(/^systemctl show -p Restart --value /));
   // A link that cannot be removed (a directory there) fails `unit` before the swap, and the halt then reports it.
   const stuck = setup({}, (prefix) => { seedPrevious(prefix); mkdirSync(path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service/x"), { recursive: true }); });
   assert.match(stuck.r.stderr, /^sandboxd-install-failed unit\n/);
@@ -1486,6 +1496,7 @@ test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for th
     { NO_SOCKET: "1", SYSTEMCTL_FAIL: "disable", UNIT_STUCK: "1" },
     { NO_SOCKET: "1", UNIT_STUCK: "1" },
     { NO_SOCKET: "1", WANTS_STUCK: "1" },
+    { NO_SOCKET: "1", DROPIN_STUCK: "1" },
     { NO_SOCKET: "1", LOAD_STATE: "" },
     { NO_SOCKET: "1", LOAD_STATE_RC: "1" },
     { NO_SOCKET: "1", LOAD_STATE: "loaded" },
@@ -1607,6 +1618,14 @@ test("AT16w (#447 L1 b): the drop-in is proved gone as a link too; a link left a
     assert.ok(gone(path.join(s.prefix, DROPIN_REL)), `${kind}: the halt removes the link`);
     assert.ok(!sysCalls(s.calls).some((c) => c.startsWith("systemctl enable")), kind);
   }
+  // Codex PR450-r3 (2): a non-empty directory at the drop-in's path cannot be removed, by the step or by the halt, so the
+  // halt is never reported as clean; nothing is enabled and `current` keeps the previous build.
+  const stuck = setup({ DROPIN_STUCK: "1" }, seedPrevious);
+  assert.equal(stuck.r.status, 1);
+  assert.equal(stuck.r.stderr, "sandboxd-install-failed restart-policy\nsandboxd-install-halt-unproven\n");
+  assert.ok(existsSync(path.join(stuck.prefix, DROPIN_REL, "x")));
+  assert.equal(readlinkSync(CURRENT(stuck)), `builds/${PREV}`);
+  assert.ok(!sysCalls(stuck.calls).some((c) => c.startsWith("systemctl enable")));
 });
 
 test("AT16w (#447 L1 c): a signal during the switch or the record is held and the run ends consistent; one just before the hold fails `interrupted` with `current` kept", { timeout: 120_000 }, () => {

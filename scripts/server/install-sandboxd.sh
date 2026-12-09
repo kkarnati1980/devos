@@ -152,8 +152,10 @@ halt() {
   sc daemon-reload
   load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null 8>&- 9>&-)"; rc=$?
   [ "$rc" = 0 ] || load=unanswered
+  # Same note (Codex PR450-r3 (2)): `halted` also needs the proof drop-in proved gone (a link included), so a drop-in the
+  # removal could not take (a directory at its path) is never reported as a clean halt.
   if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
-     && [ "$load" = not-found ]; then
+     && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] && [ "$load" = not-found ]; then
     say "sandboxd-install-halted"
   else
     say "sandboxd-install-halt-unproven"
@@ -472,7 +474,10 @@ EXEC_TAIL_RE='^-?[0-9]{1,20}(,-?[0-9]{1,20}){6}\]\]\}$'
 execs="$(timeout --kill-after=10 30 env -u DBUS_SYSTEM_BUS_ADDRESS "$BUSCTL" --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/devos_2dsandboxd_2eservice org.freedesktop.systemd1.Service ExecStartEx 2>/dev/null 8>&- 9>&-)" || fail exec-start
 [ "${execs:0:${#WANT_EXEC}}" = "$WANT_EXEC" ] && [[ "${execs:${#WANT_EXEC}}" =~ $EXEC_TAIL_RE ]] || fail exec-start
 [ "$(live)" = "$FIRST" ] || fail start-exited
-{ sc enable devos-sandboxd && [ -L "$WANTS" ]; } || fail enable
+# Design note "Every proof is read after the last change it depends on" (Codex PR450-r3 (1)): a plain `enable` reloads
+# systemd, after the read-back above, so a drop-in written in between would take effect unread. `--no-reload` makes
+# `enable` change only the wants link; nothing reloads systemd between the read-back and the switch.
+{ sc enable --no-reload devos-sandboxd && [ -L "$WANTS" ]; } || fail enable
 [ "$(live)" = "$FIRST" ] || fail start-exited
 # Design note (e): `current` is switched to the proved build by one rename of a fresh relative link, with signals held
 # from here to the end, so a signal cannot split the switch and the record. The previous target is read first (with a
