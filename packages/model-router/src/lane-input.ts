@@ -1,6 +1,7 @@
-// M3.6-b1-i lane input boundary (docs/modules/M3.6.md rules 16, 16e). Pure: every caller value is read through
+// M3.6-b1-i lane input boundary (docs/modules/M3.6.md rules 16, 16e, 16g). Pure: every caller value is read through
 // descriptors into fresh, checked values, so no caller getter, setter or Proxy trap runs and no caller object is kept.
 import { inspect, types } from "node:util";
+import { deserialize, serialize } from "node:v8";
 import { makeConfig, RouterConfigError, DEFAULT_CONFIG, type AttemptRecord, type RouterConfig, type RunErrorType } from "./index.js";
 
 export type LaneErrorCode = "bad_input" | "bad_state" | "gate_pending";
@@ -86,7 +87,27 @@ export function fields(raw: unknown, names: readonly string[], what: string, arr
     if (arrays.includes(name) && value !== undefined) out[name] = list(value, UNBOUNDED, `${what}.${name}`).map((v, i) => primitive(v, `${what}.${name}[${i}]`));
     else out[name] = primitive(value, `${what}.${name}`);
   }
+  cloneKind(raw, what); // every value is now checked: a primitive or a plain array of primitives
   return out;
+}
+
+/**
+ * Rule 16g (Codex PR449-r2): an ordinary object, proved by V8's own structured clone. It runs only after every own key
+ * of the object (and of every object inside it) is checked as a string-keyed data property holding a checked value, so
+ * the clone reads data and runs no caller code. A WeakRef, Intl object, iterator, Promise or any other kind V8 cannot
+ * clone throws; a Date, Map, Set, boxed primitive, RegExp, error or buffer comes back as its own kind. Only a plain
+ * object (null prototype included) comes back with Object.prototype, whatever prototype the caller gave it.
+ */
+function cloneKind(raw: object, what: string): void {
+  let back: unknown;
+  try {
+    back = deserialize(serialize(raw));
+  } catch {
+    throw new LaneError("bad_input", `${what} must be a plain object`);
+  }
+  if (typeof back !== "object" || back === null || Array.isArray(back) || Object.getPrototypeOf(back) !== Object.prototype) {
+    throw new LaneError("bad_input", `${what} must be a plain object`);
+  }
 }
 
 /** A primitive only: an object, array, function or Proxy value is refused (Codex PR449-r1). */
@@ -214,6 +235,11 @@ export function readConfig(raw: unknown): RouterConfig {
     if (typeof top.deadlockAttempts !== "number") throw new LaneError("bad_input", "config.deadlockAttempts must be a number");
     fresh.deadlockAttempts = top.deadlockAttempts;
   }
+  // Rule 16g, innermost first: models and roles hold only checked strings (or null), so each clone reads data only;
+  // then the top level, whose values are now all checked.
+  if (top.models !== undefined) cloneKind(top.models as object, "config.models");
+  if (top.roles !== undefined) cloneKind(top.roles as object, "config.roles");
+  cloneKind(raw as object, "config");
   try {
     return makeConfig(fresh as Parameters<typeof makeConfig>[0]);
   } catch (e) {
