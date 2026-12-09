@@ -45,6 +45,9 @@ echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG others=$(e
 [ "$1" = rmi ] && [ -n "$FAIL_RMI" ] && exit 1
 # KILL_AT_OLD_RMI: the installer is sent SIGTERM while it releases the previous install's tags (after the record).
 if [ "$1" = rmi ] && [ -n "$KILL_AT_OLD_RMI" ]; then case "$*" in *i-20261201000000-0000abcd*) kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1 ;; esac; fi
+# KILL_SUBSHELL (pre-review of the #442 replacement, medium 1): SIGTERM only to the command-substitution subshell that runs
+# \`digest\` (\`digest\`) or \`config\` (\`config\`): the parent of this call's \`timeout\`, never the installer itself.
+if [ "$1" = image ] && [ -n "$KILL_SUBSHELL" ]; then case "$KILL_SUBSHELL:$4" in "digest:{{range"*|"config:{{json"*) kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1 ;; esac; fi
 # KILL_AT_BUILD: SIGTERM to the installer during the first build, a call made under \`d … >/dev/null 2>&1\`.
 if [ "$1" = build ] && [ -n "$KILL_AT_BUILD" ]; then kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1; fi
 if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) exit 1 ;; esac; fi
@@ -219,7 +222,7 @@ exit 0
 `);
   // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
   // (3): the window before STAGE names it). Every other call is the real mkdir.
-  writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\n# SWAP_AT=root-nl (Codex PR440-r3): the same swap, to a target whose name ends in a newline.\ncase "$SWAP_AT:$*" in "root-nl:-p "*/root/.devos/sandbox) mv "$R" "$R\n" && ln -s "$R\n" "$R" ;; esac\nexit 0\n`);
+  writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\n# MKDIR_KILLED (Codex PR442-r2): the build directory's mkdir is killed after it made the directory (exit 143, no signal to the installer; MKDIR_KILLED=group: the installer gets SIGTERM too, as from a process-group signal).\ncase "$*" in *"/builds/i-"*) [ -n "$MKDIR_KILLED" ] && case "$*" in *docker-config*) ;; *) [ "$MKDIR_KILLED" = group ] && kill -TERM "$PPID"; exit 143 ;; esac ;; esac\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\n# SWAP_AT=root-nl (Codex PR440-r3): the same swap, to a target whose name ends in a newline.\ncase "$SWAP_AT:$*" in "root-nl:-p "*/root/.devos/sandbox) mv "$R" "$R\n" && ln -s "$R\n" "$R" ;; esac\nexit 0\n`);
   // A realpath that, with SWAP_AT=after-root-check, swaps a link in for the install root right after answering the root check
   // (Codex PR440-r2: the window before the builds mkdir). Every call is the real realpath.
   writeFileSync(path.join(bin, "realpath"), `#!/bin/sh\nR="${dir}/root/root/.devos/sandbox"\n# SWAP_AT=builds-nl (Codex PR440-r3): just before the builds real-path check (after its link checks), builds is moved to a\n# name ending in a newline and a link to it put in its place.\ncase "$SWAP_AT:$*" in "builds-nl:-e $R/builds") mv "$R/builds" "$R/builds\n" && ln -s "$R/builds\n" "$R/builds" ;; esac\n${REAL_REALPATH} "$@"; rc=$?\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "after-root-check:-e $R") mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\nexit $rc\n`);
@@ -238,9 +241,11 @@ fi
 exec ${REAL_DIRNAME} "$@"
 `);
   // FAIL_PUTBACK (pre-review 2 of 1b-i-w, medium 2): the put-back of `current` fails: the second rename onto `current`
-  // (the first is the switch), and the removal of `current` itself (a first install's put-back). Every other call is real.
+  // (the first is the switch), and the removal of `current` itself (a first install's put-back).
+  // KILL_AT_RM (Codex PR442-r3): every `rm` of a build directory first sends SIGTERM to the installer and to itself (a
+  // process-group signal reaching the removal too), then runs the real rm. Every other call is real.
   writeFileSync(path.join(bin, "mv"), `#!/bin/sh\nif [ -n "$FAIL_PUTBACK" ]; then case "$*" in *"/current.tmp "*"/current") if [ -e "${dir}/mv-current-seen" ]; then exit 1; fi; : > "${dir}/mv-current-seen" ;; esac; fi\nexec ${REAL_MV} "$@"\n`);
-  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nif [ -n "$FAIL_PUTBACK" ]; then case "$*" in *"/root/.devos/sandbox/current") exit 1 ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
+  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nif [ -n "$FAIL_PUTBACK" ]; then case "$*" in *"/root/.devos/sandbox/current") exit 1 ;; esac; fi\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
   for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname", "mv", "rm"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
@@ -612,6 +617,63 @@ test("AT16v (Codex PR437-r1 (3)): a signal right after the build directory is ma
   assert.equal(cfg.r.stderr, "sandboxd-install-failed setup\n");
   assert.deepEqual(cfg.calls.filter((c) => c.startsWith("docker ")), []);
   nothingInstalled(cfg, "docker-config");
+});
+
+test("AT16v (Codex PR442-r2): a build directory `mkdir` killed after making the directory fails `setup` and leaves no build directory", { timeout: 60_000 }, () => {
+  const s = setup({ MKDIR_KILLED: "1" });
+  assert.equal(s.r.status, 1, s.r.stderr);
+  assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+  assert.deepEqual(s.calls.filter((c) => c.startsWith("docker ")), []);
+  nothingInstalled(s, "mkdir-killed");
+  // The same failure with the installer signalled too (a signal to the whole process group): `interrupted`, and still no
+  // build directory.
+  const g = setup({ MKDIR_KILLED: "group" });
+  assert.equal(g.r.status, 1, g.r.stderr);
+  assert.equal(g.r.stderr, "sandboxd-install-failed interrupted\n");
+  assert.deepEqual(g.calls.filter((c) => c.startsWith("docker ")), []);
+  nothingInstalled(g, "mkdir-killed-group");
+});
+
+// Design note "Cleanup is named before the step that makes it, and runs where no signal can stop it" (M3.1, after the
+// review-round limit on #442).
+test("AT16v (Codex PR442-r3): a second signal that reaches the removal of the build directory never leaves it", { timeout: 120_000 }, () => {
+  // The killed `mkdir` with a process-group signal, then the same signal again at the EXIT trap's removal.
+  const g = setup({ MKDIR_KILLED: "group", KILL_AT_RM: "1" });
+  assert.equal(g.r.status, 1, g.r.stderr);
+  assert.equal(g.r.stderr, "sandboxd-install-failed interrupted\n");
+  assert.deepEqual(g.calls.filter((c) => c.startsWith("docker ")), []);
+  nothingInstalled(g, "mkdir-killed-group-rm");
+  // 1b-i-w: a good run keeps its build directory (`current` names it); the sweep's removals, after the record, run with
+  // the signals ignored, so a signalled removal changes nothing: the install succeeds.
+  const ok = setup({ KILL_AT_RM: "1" }, seedPrevious);
+  installed(ok, "sweep-rm");
+  // A failure that ends through `fail` from a check (no local digest) while the same signal reaches the EXIT trap's
+  // removal: one fixed line, exit 1, nothing left (a `fail` exit whose removal is signalled; pre-review of the #442
+  // replacement, low 3).
+  const nd = setup({ DIGESTS: "none", KILL_AT_RM: "1" });
+  assert.equal(nd.r.status, 1, nd.r.stderr);
+  assert.equal(nd.r.stderr, "sandboxd-install-failed no-local-digest\n");
+  nothingInstalled(nd, "no-digest-rm");
+  // By source: STAGE names the build directory before its `mkdir`, and no signal is ever held.
+  const src = readFileSync(SCRIPT, "utf8");
+  assert.ok(src.indexOf('STAGE="$ROOT/builds/$B"') < src.indexOf('mkdir -m 0700 "$STAGE"'));
+  assert.ok(!/trap '[A-Z]+=1' INT TERM HUP/.test(src));
+});
+
+test("AT16s (pre-review of the #442 replacement, medium 1): a signal that reaches only a command substitution's subshell is one fixed line and exit 1", { timeout: 60_000 }, () => {
+  for (const [kill, reason] of [["digest", "no-local-digest"], ["config", "image-config"]]) {
+    const s = setup({ KILL_SUBSHELL: kill });
+    assert.equal(s.r.status, 1, `${kill}: ${s.r.stderr}`);
+    assert.equal(s.r.stderr, `sandboxd-install-failed ${reason}\n`, kill);
+    nothingInstalled(s, kill);
+  }
+  // By source: no command substitution assigns a value without its own fixed failure.
+  const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  const assigns = src.filter((l) => /(^|[\s;])[A-Za-z_]+="[^"]*\$\(/.test(l));
+  assert.ok(assigns.length >= 8, `${assigns.length}`);
+  // 1b-i-w: a read whose failure is itself an answer says so on its own line (`|| load=unanswered`, `|| true` for an
+  // `is-active` whose non-zero status is an answer, or its status kept as `rc`); none can end the run through `set -e`.
+  for (const l of assigns) assert.match(l, /\|\| (fail [a-z-]+|return 1|true$|[a-z_]+=[a-z"]+$)|; rc=\$\?$/, l);
 });
 
 // Design note "One boundary for signals, one rule for paths" (M3.1, after Codex PR437-r3).
