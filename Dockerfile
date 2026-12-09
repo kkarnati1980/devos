@@ -21,6 +21,7 @@ COPY packages/intake/package.json packages/intake/
 COPY packages/isolation/package.json packages/isolation/
 COPY packages/sandbox/package.json packages/sandbox/
 COPY packages/linear-sync/package.json packages/linear-sync/
+COPY packages/model-router/package.json packages/model-router/
 COPY packages/policy/package.json packages/policy/
 COPY packages/provision/package.json packages/provision/
 COPY packages/review/package.json packages/review/
