@@ -327,4 +327,20 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   assert.throws(() => runEnded(started, task("a"), rev.proxy), code("bad_input"));
   assert.throws(() => openPhase(rev.proxy, plan), code("bad_input"));
   assert.equal(calls, 0, "no Proxy trap ran");
+
+  // A fresh stop is never resolved by the caller's pauseCleared; only a redecision after resume can be.
+  const freshLane = startNext(openPhase(project("p13"), plan)).lane;
+  assert.deepEqual(runEnded(freshLane, task("a"), [deny("e1")], undefined, { pauseCleared: true }).actions, [{ type: "pause_project", projectId: "p13", moduleId: "a", reason: "policy_denied" }]);
+  const fb = runEnded(freshLane, task("a"), [{ runId: "e2", status: "limit_hit", model: "claude-sonnet-5-5", errorType: "budget_exceeded" }], undefined, { pauseCleared: true });
+  assert.deepEqual(fb.lane.paused, ["budget_exceeded"]);
+  // A run being cancelled that ended on the budget still stops the project; its hold completes.
+  const cb = runEnded(contractReopened(freshLane, "a").lane, task("a"), [{ runId: "e3", status: "limit_hit", model: "claude-sonnet-5-5", errorType: "budget_exceeded" }]);
+  assert.deepEqual(cb.actions.map((x) => x.type), ["pause_project"]);
+  assert.equal(cb.lane.schedule.status.a, "held");
+  assert.deepEqual(cb.lane.paused, ["budget_exceeded"]);
+  assert.deepEqual(startNext(cb.lane).assignments, [], "nothing starts while the budget is exceeded");
+  // A repeated run id in one history is refused; the deadlock reason names the last counted failure's type.
+  assert.throws(() => runEnded(freshLane, task("a"), [failed("g1"), failed("g1")]), code("bad_input"));
+  const dl = runEnded(freshLane, task("a"), [failed("h1"), failed("h2", "timeout"), failed("h3", "sandbox_error"), { runId: "h4", status: "failed", model: "claude-sonnet-5-5" }]);
+  assert.match(dl.actions[0].reason, /last error type sandbox_error$/);
 });

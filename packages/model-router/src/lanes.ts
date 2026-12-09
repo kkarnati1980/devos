@@ -6,7 +6,7 @@ import {
   type Schedule, type Action as ScheduleAction, type Assignment, type PlanInput, type ScheduleOptions,
 } from "@devos/build-loop";
 import {
-  decideNext, makeConfig, RouterConfigError, DEFAULT_CONFIG,
+  decideNext, makeConfig, countsAsAttempt, RouterConfigError, DEFAULT_CONFIG,
   type AttemptRecord, type Handoff, type Role, type Route, type RouterConfig, type RunErrorType,
 } from "./index.js";
 
@@ -157,6 +157,7 @@ function readHistory(raw: unknown): AttemptRecord[] {
 }
 
 function readHistoryInner(raw: unknown): AttemptRecord[] {
+  const ids = new Set<string>();
   return list(raw, MAX_HISTORY, "history").map((entry, i) => {
     const r = fields(entry, ["runId", "status", "model", "errorType", "errors", "diff", "artifacts"], `history[${i}]`);
     if (typeof r.status !== "string" || !STATUSES.includes(r.status)) throw new LaneError("bad_input", `history[${i}].status must be succeeded, failed, limit_hit or cancelled`);
@@ -164,6 +165,9 @@ function readHistoryInner(raw: unknown): AttemptRecord[] {
       throw new LaneError("bad_input", `history[${i}].errorType must be a run error type`);
     }
     const rec: AttemptRecord = { runId: id(r.runId, `history[${i}].runId`), status: r.status as AttemptRecord["status"], model: text(r.model, 200, `history[${i}].model`) };
+    // A task's history is append-only with one record per run (rule 16b), so a repeated run id is refused (pre-review).
+    if (ids.has(rec.runId)) throw new LaneError("bad_input", `history[${i}].runId repeats an earlier run`);
+    ids.add(rec.runId);
     if (r.errorType !== undefined) rec.errorType = r.errorType as RunErrorType;
     if (r.errors !== undefined) rec.errors = list(r.errors, MAX_TEXTS, `history[${i}].errors`).map((e) => text(e, MAX_TEXT, `history[${i}].errors[]`));
     if (r.diff !== undefined) rec.diff = text(r.diff, 10 * MAX_TEXT, `history[${i}].diff`);
@@ -342,6 +346,8 @@ export function runEnded(
   if (!isNewEnd(lane, moduleId, taskId, history, prior !== undefined)) return freeze({ lane, actions: [] });
   // Rule 16b: every run id in a processed history is seen, so no older end of this task can be decided later.
   const seenFor = Object.hasOwn(lane.seen, moduleId) ? lane.seen[moduleId]! : [];
+  // A redecision is an idle module decided again on its own stopped run; only there can a stop be resolved (rule 16b).
+  const redecision = prior !== undefined && seenFor.includes(lastId);
   const fresh = [...new Set(history.map((h) => h.runId))].filter((x) => !seenFor.includes(x));
   if (seenFor.length + fresh.length > MAX_SEEN) throw new LaneError("bad_state", `module ${moduleId} has more than ${MAX_SEEN} runs`);
   const seen = fresh.length === 0 ? lane.seen : { ...lane.seen, [moduleId]: [...seenFor, ...fresh] };
@@ -350,15 +356,22 @@ export function runEnded(
   // module's task binding is released, so the task it runs once unheld is accepted (rule 16b).
   if (lane.schedule.status[moduleId] === "cancelling") {
     const r = taskEnded(lane.schedule, moduleId, { kind: "failed" });
-    return freeze({ lane: mint({ ...lane, schedule: r.schedule, lastRun: release(lane.lastRun, moduleId), seen }), actions: [...r.actions] });
+    const change = { schedule: r.schedule, lastRun: release(lane.lastRun, moduleId), seen };
+    // A budget stop is project state whatever happens to the module that hit it (rule 13): a cancelled run that ended
+    // on the budget still stops the project (pre-review). A policy denial needs no card: the module is held.
+    if (history[history.length - 1]!.errorType === "budget_exceeded" && !lane.budgetStopped) {
+      return settle(lane, { ...change, budgetStopped: true }, [...r.actions, { type: "pause_project", projectId: lane.projectId, moduleId, reason: "budget_exceeded" }]);
+    }
+    return settle(lane, change, [...r.actions]);
   }
   if (lane.schedule.status[moduleId] !== "running") throw new LaneError("bad_state", `module ${moduleId} is not running`);
 
   // Every call decides the module afresh. A stop already resolved for it stays resolved, so a duplicate of its
   // stopped run's end cannot re-open the cause (pre-review).
-  // Only resume resolves a stop (rule 13): while the module is stopped on a pause reason, the option is ignored (pre-review).
+  // Only resume resolves a stop (rule 13): the caller's option counts only on a redecision of a module that is not
+  // stopped on a pause reason (a raised run limit); a fresh end is always decided as reported (pre-review).
   const stopped = prior !== undefined && (prior.cause === "policy_denied" || prior.cause === "budget_exceeded");
-  const cleared = stopped ? false : pauseCleared || (prior?.pauseCleared ?? false);
+  const cleared = stopped ? false : (redecision && pauseCleared) || (prior?.pauseCleared ?? false);
   const idle = without(lane.idle, moduleId);
   const d = decideNext({ taskId, role: t.role as Role }, history, config, { pauseCleared: cleared });
   switch (d.kind) {
@@ -378,7 +391,7 @@ export function runEnded(
     case "deadlocked": {
       // The router counts only technical failures; the reason is fixed wording, the count and a checked error type, never a model's text.
       // The last counted failure's type: a skipped pause stop is not what deadlocked the task (pre-review).
-      const counted = [...history].reverse().find((h) => h.status === "failed" && h.errorType !== "policy_denied" && h.errorType !== "budget_exceeded" && h.errorType !== "cancelled");
+      const counted = [...history].reverse().find(countsAsAttempt);
       const lastType = counted?.errorType ?? "none";
       const reason = `${d.attempts} counted failed attempt${d.attempts === 1 ? "" : "s"} (M3.6 ladder); last error type ${lastType}`;
       const r = taskEnded(lane.schedule, moduleId, { kind: "deadlocked", cause: "technical", attempts: d.attempts, reason });
