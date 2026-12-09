@@ -1870,9 +1870,10 @@ test("AT16r (c2-b-ii-a-1b-ii, pre-review low 1): the sweep holds the launcher's 
   const held = setup({ NO_SOCKET: "1", SWEEP_ID: ID }, (prefix) => {
     seedPrevious(prefix);
     const lock = path.join(prefix, "root/.devos/sandboxd.lock");
-    holder = Number(spawnSync("bash", ["-c", 'flock -n "$1" sleep 120 </dev/null >/dev/null 2>&1 & echo $!', "h", lock], { encoding: "utf8" }).stdout.trim());
+    holder = Number(spawnSync("bash", ["-c", 'flock -n --no-fork "$1" sleep 120 </dev/null >/dev/null 2>&1 & echo $!', "h", lock], { encoding: "utf8" }).stdout.trim());
     const until = Date.now() + 5_000;
     while (spawnSync("flock", ["-n", lock, "true"]).status === 0 && Date.now() < until) spawnSync("sleep", ["0.05"]);
+    assert.notEqual(spawnSync("flock", ["-n", lock, "true"]).status, 0, "the holder has the launcher's lock before the run");
   });
   try {
     assert.equal(held.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-unswept\nsandboxd-install-halted\n");
