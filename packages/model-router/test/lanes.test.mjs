@@ -231,3 +231,68 @@ test("AT12 pause causes are kept apart, a raised run limit survives a pause, and
   lane = runEnded(startNext(openPhase(project("p3"), plan)).lane, task("a"), [limit]).lane;
   assert.equal(contractReopened(lane, "a").lane.schedule.status.a, "held");
 });
+
+test("AT12 a stale or replayed end never clears a stop; preflight gates a retry; a cancelled run's end needs its record; config is read through descriptors (Codex PR446-r1)", () => {
+  const plan = { modules: [mod("a"), mod("b"), mod("c")] };
+  const deny = (id) => ({ runId: id, status: "failed", model: "claude-sonnet-5-5", errorType: "policy_denied" });
+
+  // r1 fails, r2 stops on a policy denial; replaying r1's end with its original history is ignored.
+  let lane = startNext(openPhase(project("p1"), plan)).lane;
+  lane = runEnded(lane, task("a"), [failed("r1")]).lane;
+  const stop = runEnded(lane, task("a"), [failed("r1"), deny("r2")]);
+  assert.deepEqual(stop.actions, [{ type: "pause_project", projectId: "p1", moduleId: "a", reason: "policy_denied" }]);
+  const replay = runEnded(stop.lane, task("a"), [failed("r1")]);
+  assert.deepEqual(replay.actions, []);
+  assert.equal(replay.lane, stop.lane, "the replay neither replaces the denial nor clears the pause");
+  assert.deepEqual(startNext(replay.lane).assignments, []);
+  // An older end that was never processed (its newer end was) is ignored too: its history lacks the newer run.
+  lane = startNext(openPhase(project("p2"), plan)).lane;
+  const newer = runEnded(lane, task("a"), [failed("x1"), deny("x2")]);
+  const older = runEnded(newer.lane, task("a"), [failed("x1")]);
+  assert.deepEqual(older.actions, []);
+  assert.equal(older.lane, newer.lane);
+  assert.deepEqual(older.lane.paused, ["policy_denied"]);
+  // The stopped run's own end is still a redecision once its card is answered.
+  const ans = resume(newer.lane, "policy_denied", "a");
+  const re = runEnded(ans.lane, task("a"), [failed("x1"), deny("x2")]);
+  assert.deepEqual(re.actions.map((x) => [x.type, x.attempt]), [["queue_run", 2]]);
+
+  // Preflight returns to pending while a runs: its failed run waits instead of queueing; approval decides it again.
+  lane = startNext(openPhase(project("p3"), plan)).lane;
+  const pend = setPreflight(lane, "pending");
+  assert.deepEqual(pend.actions, []);
+  const w = runEnded(pend.lane, task("a"), [failed("y1")]);
+  assert.deepEqual(w.actions, [{ type: "wait_resume", moduleId: "a" }]);
+  assert.deepEqual(w.lane.idle, [{ moduleId: "a", cause: "pause", pauseCleared: false }]);
+  assert.deepEqual(startNext(w.lane).assignments, []);
+  const ap = setPreflight(w.lane, "approved");
+  assert.deepEqual(ap.actions, [{ type: "redecide", moduleId: "a", pauseCleared: false }, { type: "next_ready" }]);
+  const go = runEnded(ap.lane, task("a"), [failed("y1")]);
+  assert.deepEqual(go.actions.map((x) => [x.type, x.attempt]), [["queue_run", 2]]);
+  // Approving the preflight while a pause cause is open decides nothing yet.
+  const paused = runEnded(startNext(openPhase(project("p4"), plan)).lane, task("a"), [deny("z1")]).lane;
+  const pp = setPreflight(setPreflight(paused, "pending").lane, "approved");
+  assert.deepEqual(pp.actions, []);
+
+  // A cancelling module's end with an empty history is refused; the hold stays open until the run's record arrives.
+  lane = startNext(openPhase(project("p5"), plan)).lane;
+  const ro = contractReopened(lane, "a");
+  assert.equal(ro.lane.schedule.status.a, "cancelling");
+  assert.throws(() => runEnded(ro.lane, task("a"), []), code("bad_input"));
+  const cancelled = runEnded(ro.lane, task("a"), [{ runId: "k1", status: "cancelled", model: "claude-sonnet-5-5", errorType: "cancelled" }]);
+  assert.equal(cancelled.lane.schedule.status.a, "held");
+
+  // Config: accessors, Proxy traps, symbol keys and unknown keys are refused before any value is used.
+  const started = startNext(openPhase(project("p6"), plan)).lane;
+  let calls = 0;
+  const getterModels = { models: { get sonnet() { calls++; return "claude-sonnet-5-5"; } } };
+  const getterTop = { get models() { calls++; return {}; } };
+  const proxied = new Proxy({}, { ownKeys() { calls++; return []; } });
+  for (const cfg of [getterModels, getterTop, proxied, { [Symbol("x")]: 1 }, { extra: 1 }, { models: [] }, { roles: Object.create({ builder: "opus" }) }]) {
+    assert.throws(() => runEnded(started, task("a"), [failed("c1")], cfg), code("bad_input"));
+  }
+  assert.equal(calls, 0, "no caller getter or Proxy trap ran");
+  const fine = runEnded(started, task("a"), [failed("c1")], { models: { sonnet: "sonnet-x" }, deadlockAttempts: 3 });
+  assert.equal(fine.actions[0].route.model, "sonnet-x");
+  assert.throws(() => runEnded(started, task("a"), [failed("c1")], { models: { sonnet: "" } }), (e) => e.name === "RouterConfigError");
+});
