@@ -452,8 +452,8 @@ sc daemon-reload || fail restart-policy
 # Codex PR450-r1 (1): with the proof drop-in gone, an operator's own drop-in that resets `ExecStart=` (one the proof's
 # `50-devos-install.conf` outranked) is in force again, so the effective command is read back by name: exactly one
 # `ExecStart=` line, and it runs the unit's own command through `current` (the unit's lock and flags; the fields after
-# `argv[]` are run-time state and vary). Anything else fails `exec-start`, before the switch, and halts.
-WANT_EXEC="ExecStart={ path=/usr/bin/flock ; argv[]=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/current/node /root/.devos/sandbox/current/app/dist/sandboxd-main.js ; "
+# `argv[]` are run-time state and vary, so the match runs to the next field's name, `ignore_errors=`: an extra argument shows before it). Anything else fails `exec-start`, before the switch, and halts.
+WANT_EXEC="ExecStart={ path=/usr/bin/flock ; argv[]=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/current/node /root/.devos/sandbox/current/app/dist/sandboxd-main.js ; ignore_errors="
 execs="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p ExecStart devos-sandboxd 2>/dev/null 8>&- 9>&-)" || fail exec-start
 ne=0 good=0
 while IFS= read -r line; do

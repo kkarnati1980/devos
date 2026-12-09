@@ -982,6 +982,7 @@ test("AT16w (Codex PR450-r1 (1)): once the proof drop-in is gone, the effective 
     line("/usr/local/bin/other-launcher", "/usr/local/bin/other-launcher"), // an operator's drop-in reset ExecStart
     line(cmd.replace(/current/g, "builds/i-20261201000000-0000abcd")), // a pinned build, not `current`
     line(`${cmd} --x`), // another command line
+    line(`${cmd} ; --x`), // pre-review of PR450-r2 (low 1): an extra argument that looks like a field separator
     line(cmd, "/bin/flock"), // another executable
     line(cmd.replace(" --nonblock", "")), // the unit's flags changed
     line(cmd) + line(cmd), // two commands
