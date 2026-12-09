@@ -11,10 +11,14 @@ export class LaneError extends Error {
   }
 }
 
-const ERROR_TYPES: readonly string[] = [
-  "provider_error", "rate_limited", "policy_denied", "budget_exceeded", "timeout", "cancelled", "missing_input", "sandbox_error", "internal",
-];
-const STATUSES: readonly string[] = ["succeeded", "failed", "limit_hit", "cancelled"];
+// The enums are keyed by the router's own types, so the compiler refuses a list that misses or adds a value (the
+// router's RunErrorType equals run-engine's, AT8): a new error type can never be refused here (pre-review).
+const ERROR_TYPE_SET: Readonly<Record<RunErrorType, true>> = {
+  provider_error: true, rate_limited: true, policy_denied: true, budget_exceeded: true, timeout: true, cancelled: true, missing_input: true, sandbox_error: true, internal: true,
+};
+const STATUS_SET: Readonly<Record<AttemptRecord["status"], true>> = { succeeded: true, failed: true, limit_hit: true, cancelled: true };
+const ERROR_TYPES: readonly string[] = Object.keys(ERROR_TYPE_SET);
+const STATUSES: readonly string[] = Object.keys(STATUS_SET);
 export const ROLES: readonly string[] = Object.freeze(["chief", "analyst", "architect", "builder", "tester", "reviewer", "release", "maintainer"]);
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
