@@ -380,11 +380,11 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   assert.deepEqual(fc.idle, [{ moduleId: "a", cause: "pause", pauseCleared: true }]);
   const fresh2 = runEnded(fc, task("a"), [budgetStop("fa"), budgetStop("fb")]);
   assert.deepEqual(fresh2.actions, [{ type: "pause_project", projectId: "p15", moduleId: "a", runId: "fb", reason: "budget_exceeded" }]);
-  assert.equal(fresh2.lane.budgetStop, "fb");
+  assert.deepEqual(fresh2.lane.budgetStops, ["fb"]);
   // Rule 17 (Codex PR446-r3): a budget resume names its stop. Stop A is resumed; a later stop B is not cleared by a replay of A's resume.
   let bs = startNext(openPhase(project("p16"), plan, { lanes: 2 })).lane;
   bs = runEnded(bs, task("a"), [budgetStop("ba")]).lane;
-  assert.equal(bs.budgetStop, "ba");
+  assert.deepEqual(bs.budgetStops, ["ba"]);
   bs = resume(bs, "budget_exceeded", undefined, "ba").lane;
   bs = runEnded(bs, task("a"), [budgetStop("ba")], undefined, { pauseCleared: true }).lane; // queued again
   const stopB = runEnded(bs, task("b"), [budgetStop("bb")]);
@@ -396,14 +396,24 @@ test("AT12 a stale or replayed end never clears a stop; preflight gates a retry;
   const answerB = resume(stopB.lane, "budget_exceeded", undefined, "bb");
   assert.deepEqual(answerB.lane.paused, []);
   assert.deepEqual(answerB.actions, [{ type: "redecide", moduleId: "b", pauseCleared: true }, { type: "next_ready" }]);
-  // Rule 16c (Codex PR448-r2): a second budget stop joins the open one; only the opening run's card resolves it.
+  // Rule 16f (Codex PR448-r3): a second budget stop joins the open one with its own card; any card of the stop
+  // resolves the whole stop, and every card of it answered afterwards (or replayed) matches nothing.
   let jn = startNext(openPhase(project("p18"), plan, { lanes: 2 })).lane;
   jn = runEnded(jn, task("a"), [budgetStop("ja")]).lane;
   const join = runEnded(jn, task("b"), [budgetStop("jb")]);
-  assert.deepEqual(join.actions, [{ type: "pause_project", projectId: "p18", moduleId: "b", runId: "ja", reason: "budget_exceeded" }]);
-  assert.equal(join.lane.budgetStop, "ja");
-  assert.deepEqual(resume(join.lane, "budget_exceeded", undefined, "jb").actions, [], "a joined module's run does not resolve the stop");
-  assert.deepEqual(resume(join.lane, "budget_exceeded", undefined, "ja").lane.paused, []);
+  assert.deepEqual(join.actions, [{ type: "pause_project", projectId: "p18", moduleId: "b", runId: "jb", reason: "budget_exceeded" }]);
+  assert.deepEqual(join.lane.budgetStops, ["ja", "jb"]);
+  assert.deepEqual(resume(join.lane, "budget_exceeded", undefined, "zz").actions, [], "a run outside the stop resolves nothing");
+  const viaB = resume(join.lane, "budget_exceeded", undefined, "jb");
+  assert.deepEqual(viaB.lane.paused, []);
+  assert.deepEqual(viaB.lane.budgetStops, []);
+  assert.deepEqual(viaB.actions, [{ type: "redecide", moduleId: "a", pauseCleared: true }, { type: "redecide", moduleId: "b", pauseCleared: true }, { type: "next_ready" }]);
+  assert.deepEqual(resume(join.lane, "budget_exceeded", undefined, "ja").lane.paused, [], "the opening run's card resolves it too");
+  // After the stop is resolved, a later stop C is not cleared by the stale card of A or B.
+  let later = runEnded(viaB.lane, task("a"), [budgetStop("ja")], undefined, { pauseCleared: true }).lane;
+  later = runEnded(later, task("a"), [budgetStop("ja"), budgetStop("jc")]).lane;
+  assert.deepEqual(later.budgetStops, ["jc"]);
+  for (const stale of ["ja", "jb"]) assert.deepEqual(resume(later, "budget_exceeded", undefined, stale).actions, [], "a stale card clears no later stop");
   // Rule 17: the lane takes ADR-0012 CR-c's effective preflightOpen, never the raw intake state.
   assert.throws(() => openPhase(project("p17", { preflightOpen: undefined, preflight: "approved" }), plan), code("bad_input"));
   assert.throws(() => setPreflight(bs, "approved"), code("bad_input"));

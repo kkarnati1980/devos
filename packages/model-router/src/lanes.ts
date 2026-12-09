@@ -35,8 +35,8 @@ export interface LaneState {
   /** Open pause causes, sorted; the project starts nothing while any is open (rule 13). */
   readonly paused: readonly PauseReason[];
   readonly idle: readonly Idle[];
-  /** The open budget stop, named by the run that raised it, or null. Project state: only `resume(lane, "budget_exceeded", undefined, thatRunId)` clears it (rules 13, 17). */
-  readonly budgetStop: string | null;
+  /** The open budget stop: the runs stopped on the budget since it opened (rule 16f). Project state: `resume(lane, "budget_exceeded", undefined, runId)` for any of them clears it. */
+  readonly budgetStops: readonly string[];
   /** The last run processed per module, with its task (rule 16). */
   readonly lastRun: Readonly<Record<string, RunRef>>;
   /** Every run id processed per module (rule 16b): an end whose last run was already seen is never decided as new. */
@@ -92,16 +92,16 @@ function moduleOf(lane: LaneState, value: unknown): string {
 function settle(
   lane: LaneState,
   change: {
-    schedule?: Schedule; idle?: readonly Idle[]; budgetStop?: string | null; preflightOpen?: boolean;
+    schedule?: Schedule; idle?: readonly Idle[]; budgetStops?: readonly string[]; preflightOpen?: boolean;
     lastRun?: Readonly<Record<string, RunRef>>; seen?: Readonly<Record<string, readonly string[]>>;
   },
   actions: readonly LaneAction[],
 ): { lane: LaneState; actions: readonly LaneAction[] } {
   const idle = change.idle ?? lane.idle;
-  const budgetStop = change.budgetStop !== undefined ? change.budgetStop : lane.budgetStop;
+  const budgetStops = change.budgetStops ?? lane.budgetStops;
   const preflightOpen = change.preflightOpen ?? lane.preflightOpen;
   const policy = idle.some((w) => w.cause === "policy_denied");
-  const paused = sortedCauses([...(budgetStop !== null ? ["budget_exceeded" as const] : []), ...(policy ? ["policy_denied" as const] : [])]);
+  const paused = sortedCauses([...(budgetStops.length > 0 ? ["budget_exceeded" as const] : []), ...(policy ? ["policy_denied" as const] : [])]);
   const out = [...actions];
   // Rule 13b: the project can start work only while no cause is open and the preflight is open. When it becomes
   // able to again, whichever function made it so, the modules waiting on it are decided again and lanes are filled.
@@ -114,7 +114,7 @@ function settle(
   // A module asked to wait and decided again in the same result only needs the redecision.
   const redecided = new Set(out.flatMap((a) => (a.type === "redecide" ? [a.moduleId] : [])));
   const final = out.filter((a) => !(a.type === "wait_resume" && redecided.has(a.moduleId)));
-  return freeze({ lane: mint({ ...lane, ...change, idle, budgetStop, preflightOpen, paused }), actions: final });
+  return freeze({ lane: mint({ ...lane, ...change, idle, budgetStops, preflightOpen, paused }), actions: final });
 }
 
 const startable = (paused: readonly PauseReason[], preflightOpen: boolean): boolean => paused.length === 0 && preflightOpen;
@@ -127,8 +127,8 @@ const without = (idle: readonly Idle[], moduleId: string): Idle[] => idle.filter
 const sortedCauses = (causes: Iterable<PauseReason>): PauseReason[] => [...new Set(causes)].sort();
 
 /**
- * Rule 12: a phase's lane state. `previousGateOpen` is true when the phase before it has no gate or its gate card is
- * approved (b2 reads it from `milestone`); while it is false no task of this phase can start (`gate_pending`).
+ * Rule 12/16f: a phase's lane state. `previousGateOpen` is true when the phase before it has no gate or its milestone
+ * is closed (`milestone.closed_at` not null, read by b2); while it is false no task of this phase can start (`gate_pending`).
  * `preflightOpen` is ADR-0012 CR-c's effective result, never the raw intake state (rule 17).
  */
 export function openPhase(rawProject: unknown, plan: PlanInput, options?: ScheduleOptions): LaneState {
@@ -140,7 +140,7 @@ export function openPhase(rawProject: unknown, plan: PlanInput, options?: Schedu
   if (typeof p.previousGateOpen !== "boolean") throw new LaneError("bad_input", "previousGateOpen must be a boolean");
   if (!p.previousGateOpen) throw new LaneError("gate_pending", `phase ${phase} cannot start while the previous phase's gate card is pending`);
   const schedule = options === undefined ? createSchedule(plan) : createSchedule(plan, options);
-  return mint({ projectId, phase, preflightOpen: p.preflightOpen, schedule, paused: [], idle: [], budgetStop: null, lastRun: {}, seen: {} });
+  return mint({ projectId, phase, preflightOpen: p.preflightOpen, schedule, paused: [], idle: [], budgetStops: [], lastRun: {}, seen: {} });
 }
 
 /**
@@ -204,9 +204,10 @@ export function runEnded(
     const r = taskEnded(lane.schedule, moduleId, { kind: "failed" });
     const change = { schedule: r.schedule, lastRun: release(lane.lastRun, moduleId), seen };
     // A budget stop is project state whatever happens to the module that hit it (rule 13): a cancelled run that ended
-    // on the budget still stops the project (pre-review). A policy denial needs no card: the module is held.
-    if (history[history.length - 1]!.errorType === "budget_exceeded" && lane.budgetStop === null) {
-      return settle(lane, { ...change, budgetStop: lastId }, [...r.actions, { type: "pause_project", projectId: lane.projectId, moduleId, runId: lastId, reason: "budget_exceeded" }]);
+    // on the budget still stops the project (pre-review), joining an open stop (rule 16f). A policy denial needs no
+    // card: the module is held.
+    if (history[history.length - 1]!.errorType === "budget_exceeded") {
+      return settle(lane, { ...change, budgetStops: withStop(lane.budgetStops, lastId) }, [...r.actions, { type: "pause_project", projectId: lane.projectId, moduleId, runId: lastId, reason: "budget_exceeded" }]);
     }
     return settle(lane, change, [...r.actions]);
   }
@@ -247,7 +248,7 @@ export function runEnded(
     case "paused":
       // The same stop on the same run again (a duplicate while it is still stopped) raises no second card.
       if (prior !== undefined && prior.cause === d.reason && lane.lastRun[moduleId]?.runId === lastId) return freeze({ lane, actions: [] });
-      return settle(lane, { lastRun, seen, idle: [...idle, { moduleId, cause: d.reason, pauseCleared: false }], budgetStop: lane.budgetStop ?? (d.reason === "budget_exceeded" ? lastId : null) }, [{ type: "pause_project", projectId: lane.projectId, moduleId, runId: d.reason === "budget_exceeded" ? (lane.budgetStop ?? lastId) : lastId, reason: d.reason }]);
+      return settle(lane, { lastRun, seen, idle: [...idle, { moduleId, cause: d.reason, pauseCleared: false }], budgetStops: d.reason === "budget_exceeded" ? withStop(lane.budgetStops, lastId) : lane.budgetStops }, [{ type: "pause_project", projectId: lane.projectId, moduleId, runId: lastId, reason: d.reason }]);
     case "limit_hit":
       // The same run limit on the same run again, while still waiting on it, reports nothing new (pre-review).
       if (prior !== undefined && prior.cause === "run_limit" && lane.lastRun[moduleId]?.runId === lastId) return freeze({ lane, actions: [] });
@@ -261,6 +262,13 @@ export function runEnded(
       return settle(lane, { lastRun: release(lastRun, moduleId), seen, schedule: r.schedule, idle }, actions);
     }
   }
+}
+
+/** Rule 16f: a run stopped on the budget joins the open stop (or opens it); each stopped run raises its own card. */
+function withStop(stops: readonly string[], runId: string): readonly string[] {
+  if (stops.includes(runId)) return stops;
+  if (stops.length >= MAX_SEEN) throw new LaneError("bad_state", `the budget stop holds more than ${MAX_SEEN} runs`);
+  return [...stops, runId];
 }
 
 /** Rule 16b: a completed hold releases the module's task binding; its seen run ids stay. */
@@ -292,7 +300,8 @@ function isNewEnd(lane: LaneState, moduleId: string, taskId: string, history: re
  * Rule 13/17: a stop is resolved, always naming the run its card is for (`runId`, required), so a replayed or late
  * approval of an earlier stop matches nothing (rule 17).
  * - A budget stop is project-wide: `resume(lane, "budget_exceeded", undefined, runId)` resolves every module stopped on
- *   the budget, but only while `runId` names the open stop (`budgetStop`) or a module stopped on the budget now.
+ *   the budget, but only while `runId` is one of the runs in the open stop (`budgetStops`, rule 16f). The set is then
+ *   emptied, so an approval of any of its cards answered later, or replayed, matches nothing (run ids are never reused).
  * - A policy denial is one run's M1.7 card: `resume(lane, "policy_denied", moduleId, runId)` resolves only that module's
  *   stop on that run (rule 13c).
  * Resolved modules wait on the pause with `pauseCleared`; the cause closes when no module is stopped by it any more
@@ -308,11 +317,10 @@ export function resume(rawLane: LaneState, cause: PauseReason, rawModuleId?: str
   // An idle module's last processed run is the run it stopped on (rule 16), so the card's run id names its stop.
   const stoppedOn = (m: string): string | null => (Object.hasOwn(lane.lastRun, m) ? lane.lastRun[m]!.runId : null);
   if (cause === "budget_exceeded") {
-    // Only the run that opened the stop resolves it (rule 16c, Codex PR448-r2); a later budget stop joined it.
-    const open = lane.budgetStop !== null && lane.budgetStop === runId;
-    if (!open) return freeze({ lane, actions: [] });
+    // Any run in the open stop resolves the whole stop (rule 16f, Codex PR448-r3): b3 raises one card per stopped run.
+    if (!lane.budgetStops.includes(runId)) return freeze({ lane, actions: [] });
     const idle = lane.idle.map((w): Idle => (w.cause === "budget_exceeded" ? { moduleId: w.moduleId, cause: "pause", pauseCleared: true } : w));
-    return settle(lane, { idle, budgetStop: null }, []);
+    return settle(lane, { idle, budgetStops: [] }, []);
   }
   const hits = (w: Idle) => w.cause === cause && w.moduleId === target && stoppedOn(w.moduleId) === runId;
   if (!lane.idle.some(hits)) return freeze({ lane, actions: [] });
