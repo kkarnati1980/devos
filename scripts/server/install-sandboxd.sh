@@ -23,8 +23,10 @@
 
 # Codex PR442-r1: the very first command arms a self-contained trap (no function needed), so a signal before `fail` exists
 # still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a dead stderr changes nothing; pre-review low); the
-# `fail` trap below replaces it.
-trap 'trap "" PIPE; printf "%s\n" "sandboxd-install-failed interrupted" >&2 2>/dev/null; exit 1' INT TERM HUP
+# `fail` trap below replaces it. Codex PR444-r2: its line is written like every other one, by a time-limited external
+# `printf` (fd 3 carries stderr into the group, whose own fd 2, and so the shell's job-status line, is /dev/null), so a
+# full stderr pipe cannot hold a signalled run either. No line the installer prints is a builtin write.
+trap 'trap "" PIPE; { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&3; } 3>&2 2>/dev/null || true; exit 1' INT TERM HUP
 set -euo pipefail
 umask 077
 
