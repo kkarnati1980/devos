@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import { realpathSync, mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, readlinkSync, statSync, lstatSync, linkSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -295,7 +295,7 @@ exec ${REAL_DIRNAME} "$@"
   // KILL_AT_RM (Codex PR442-r3): every `rm` of a build directory first sends SIGTERM to the installer and to itself (a
   // process-group signal reaching the removal too), then runs the real rm. Every other call is real.
   writeFileSync(path.join(bin, "mv"), `#!/bin/sh\n${fdchk}\n${MV_FAULTS(dir)}\nif [ -n "$FAIL_PUTBACK" ]; then case "$*" in *"/current.tmp "*"/current") if [ -e "${dir}/mv-current-seen" ]; then exit 1; fi; : > "${dir}/mv-current-seen" ;; esac; fi\n# RECORD_MV_LATE (Codex PR453-r1 (2)): the record's rename takes effect and mv still fails (killed after the rename); =stuck: every later rename onto the record fails and changes nothing.\nif [ -n "$RECORD_MV_LATE" ]; then case "$*" in *"/installed-build.tmp "*"/installed-build") if [ -e "${dir}/rec-mv-seen" ]; then [ "$RECORD_MV_LATE" = stuck ] && exit 1; else : > "${dir}/rec-mv-seen"; ${REAL_MV} "$@"; exit 1; fi ;; esac; fi\nexec ${REAL_MV} "$@"\n`);
-  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\n${fdchk}\n${RM_FAULTS(dir, REAL_RM)}\nif [ -n "$FAIL_PUTBACK" ]; then case "$*" in *"/root/.devos/sandbox/current") exit 1 ;; esac; fi\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
+  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\n${fdchk}\n${RM_FAULTS(dir, REAL_RM)}\nif [ -n "$FAIL_PUTBACK" ]; then case "$*" in *"/root/.devos/sandbox/current") exit 1 ;; esac; fi\n# STAGE_STUCK (Codex PR453-r3 (2)): the removal of a stale \`.stage-stuck\` entry fails and leaves it.\nif [ -n "$STAGE_STUCK" ]; then case "$*" in *"/.stage-stuck") exit 1 ;; esac; fi\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
   // The other external commands the installer runs by name each check their descriptors, then run the real one.
   for (const f of ["timeout", "readlink", "chmod", "install", "ln", "wc", "head", "tr", "cmp", "od", "date", "sleep"]) {
     const real = spawnSync("sh", ["-c", `command -v ${f}`], { encoding: "utf8" }).stdout.trim();
@@ -1519,7 +1519,59 @@ test("c2-b-ii-a-1b-i (Codex PR428-r3 (1)): the halt reports `halted` only for th
     assert.deepEqual(sysCalls(calls).slice(-2), ["systemctl show -p LoadState --value devos-sandboxd", "systemctl is-active devos-sandboxd"], tag);
     assert.ok(noRestart(calls), tag);
     assert.equal(readlinkSync(path.join(root, "current")), `builds/${PREV}`, tag);
+    // Codex PR453-r3 (1): a halt that is not proved keeps this install's build and its tags, since systemd may still hold
+    // a command naming them (a failed reload or removal, a unit still loadable).
+    assert.ok(!releasedOwnTags(calls), tag);
+    assert.equal(readdir(path.join(root, "builds")).length, 2, tag);
   }
+});
+
+test("AT16b (Codex PR453-r3 (2)): stale `.stage-*` entries under the install root are removed after the lock, before staging; one that stays fails `setup`", { timeout: 120_000 }, () => {
+  const seedStale = (prefix) => {
+    seedPrevious(prefix);
+    const root = path.join(prefix, "root/.devos/sandbox");
+    mkdirSync(path.join(root, ".stage-old/app"), { recursive: true });
+    writeFileSync(path.join(root, ".stage-old/app/x"), "x");
+    writeFileSync(path.join(root, ".stage-file"), "x");
+    mkdirSync(path.join(prefix, "outside"));
+    writeFileSync(path.join(prefix, "outside/keep"), "keep");
+    symlinkSync(path.join(prefix, "outside"), path.join(root, ".stage-link"));
+  };
+  const ok = setup({}, seedStale);
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+  assert.equal(ok.r.stderr, "");
+  assert.deepEqual(readdir(ok.root).filter((n) => n.startsWith(".stage-")), []);
+  // The link went as a link: its target and the target's contents are untouched.
+  assert.equal(readFileSync(path.join(ok.root, "../../../outside/keep"), "utf8"), "keep");
+  // An entry the removal cannot take fails `setup` before anything is stopped, built or tagged.
+  const stuck = setup({ STAGE_STUCK: "1" }, (prefix) => { seedStale(prefix); mkdirSync(path.join(prefix, "root/.devos/sandbox/.stage-stuck")); });
+  assert.equal(stuck.r.status, 1);
+  assert.equal(stuck.r.stderr, "sandboxd-install-failed setup\n");
+  assert.ok(!stuck.calls.some((c) => c.startsWith("systemctl stop")), stuck.calls.join("\n"));
+  assert.ok(!stuck.calls.some((c) => c.startsWith("docker ")), stuck.calls.join("\n"));
+  assert.ok(readdir(stuck.root).includes(".stage-stuck"));
+  assert.equal(readlinkSync(path.join(stuck.root, "current")), `builds/${PREV}`);
+  // The sweep runs only under the install lock: while another install holds it, this run fails `locked` and leaves every
+  // stale entry (it may be that install's own) alone.
+  let holder;
+  let held;
+  try {
+  held = setup({}, (prefix) => {
+    seedStale(prefix);
+    const lock = path.join(prefix, "root/.devos/sandboxd-install.lock");
+    holder = spawn("flock", ["-n", lock, "sleep", "60"], { stdio: "ignore", detached: true });
+    for (let i = 0; i < 100; i++) {
+      if (spawnSync("flock", ["-n", lock, "true"]).status !== 0) return;
+      spawnSync("sleep", ["0.05"]);
+    }
+    throw new Error("the lock holder never took the lock");
+  });
+  } finally {
+    try { if (holder) process.kill(-holder.pid, "SIGKILL"); } catch { /* already gone */ }
+  }
+  assert.equal(held.r.status, 1);
+  assert.equal(held.r.stderr, "sandboxd-install-failed locked\n");
+  assert.deepEqual(readdir(held.root).filter((n) => n.startsWith(".stage-")).sort(), [".stage-file", ".stage-link", ".stage-old"]);
 });
 
 test("c2-b-ii-a-1b-i-t (Codex PR432-r2 (2)): a full stdout pipe whose reader stays open never holds a good install", { timeout: 60_000 }, () => {

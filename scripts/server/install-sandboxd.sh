@@ -12,8 +12,9 @@
 #   5. c2-b-ii-a-1b-i-w, design note "A start is proved to run the files it installs, and boot runs only the last proved
 #      build" (M3.1, after PR434-r3): proves the stop, installs the unit (which runs `/root/.devos/sandbox/current`), starts
 #      this build through a runtime drop-in that overrides only `ExecStart=` and the restart policy, proves the serving
-#      launcher is this build's own by `/proc/<pid>/exe` and `cmdline`, then switches `current` to it by one rename,
-#      removes the drop-in, enables the unit, writes the record, and sweeps every other build directory (AT16w).
+#      launcher is this build's own by `/proc/<pid>/exe` and `cmdline`, removes the drop-in, reads the effective command
+#      back, enables the unit, then switches `current` to it by one rename, writes the record, and sweeps every other
+#      build directory (AT16w).
 # Every failure after the stop halts (AT16b): the unit is stopped, disabled and removed; `current` is never switched by a
 # failed proof, so it keeps naming the last proved build. Success prints `sandboxd-install-ok agent=<digest> egress=<digest>`.
 # Decision B: a /run that carries a default ACL, or a host without getfacl (or without busctl and its system bus), is refused before anything is built.
@@ -158,12 +159,18 @@ halt() {
   [ "$rc" = 0 ] || load=unanswered
   if [ "$stop_ok" = 1 ]; then
     state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null 8>&- 9>&-)" || true
-    case "$state" in inactive|failed) INSTALLED=0 ;; *) stop_ok=0 ;; esac
+    case "$state" in inactive|failed) ;; *) stop_ok=0 ;; esac
   fi
   # Same note (Codex PR450-r3 (2)): `halted` also needs the proof drop-in proved gone (a link included), so a drop-in the
   # removal could not take (a directory at its path) is never reported as a clean halt.
+  # Codex PR453-r3 (1): this install's build and tags are released (INSTALLED=0) only on that same whole proof. A removal
+  # that did not take, or a `LoadState` other than a positive `not-found` read after the halt's reload (a failed reload
+  # keeps the cached unit `loaded`), can leave systemd's cached `ExecStart` naming this build, so a later dependency start
+  # could run it: the build and its tags are then kept with the `halt-unproven` line. A `not-found` read is itself the
+  # proof that no command is cached, so a reload that failed on a unit that was never loaded still proves the halt.
   if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
      && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] && [ "$load" = not-found ]; then
+    INSTALLED=0
     say "sandboxd-install-halted"
   else
     say "sandboxd-install-halt-unproven"
@@ -192,6 +199,14 @@ real_is "$ROOT" "$ROOT" || fail setup
 [ ! -L "$LOCK" ] || fail setup
 { exec 9>>"$LOCK"; } 2>/dev/null || fail setup
 flock -n 9 8>&- || fail locked
+# AT16b (Codex PR453-r3 (2)): every stale `.stage-*` entry directly under the install root (an older installer staged
+# there; a SIGKILLed one leaves its entry behind) is removed after the lock and before this run stages. `rm -rf` on the
+# name removes a link as a link, never its target. An entry that is still there afterwards fails `setup`, before the stop.
+for e in "$ROOT"/.stage-*; do
+  [ -e "$e" ] || [ -L "$e" ] || continue
+  { rm -rf -- "$e" 8>&- 9>&-; } 2>/dev/null || true
+  [ ! -e "$e" ] && [ ! -L "$e" ] || fail setup
+done
 # Codex PR426-r1 (2): decision B needs getfacl; a host without it is refused before anything is created or probed.
 command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 # Codex PR450-r2: the effective command is read back over D-Bus with busctl (systemd's own tool); a host without it is
