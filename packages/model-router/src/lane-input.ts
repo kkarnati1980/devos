@@ -18,9 +18,10 @@ const STATUSES: readonly string[] = ["succeeded", "failed", "limit_hit", "cancel
 export const ROLES: readonly string[] = Object.freeze(["chief", "analyst", "architect", "builder", "tester", "reviewer", "release", "maintainer"]);
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
-const MAX_HISTORY = 1000;
-const MAX_TEXTS = 1000;
-const MAX_TEXT = 1_000_000;
+/** A task's history: at most the run ids the lanes keep per module (rule 16b), so a task the lanes accept is never refused here. */
+const MAX_HISTORY = 10_000;
+/** Rule 16e: the boundary checks types, never content size; errors, diffs and artifacts are bounded by the router (rule 6). */
+const UNBOUNDED = Number.MAX_SAFE_INTEGER;
 const CONFIG_KEYS: readonly string[] = ["models", "roles", "deadlockAttempts"];
 
 function protoOf(raw: object, what: string): unknown {
@@ -79,7 +80,7 @@ function list(raw: unknown, max: number, what: string): unknown[] {
 }
 
 function text(value: unknown, max: number, what: string): string {
-  if (typeof value !== "string" || value.length > max) throw new LaneError("bad_input", `${what} must be a string of at most ${max} characters`);
+  if (typeof value !== "string" || value.length > max) throw new LaneError("bad_input", max === UNBOUNDED ? `${what} must be a string` : `${what} must be a string of at most ${max} characters`);
   return value;
 }
 
@@ -100,7 +101,10 @@ export function readHistory(raw: unknown): AttemptRecord[] {
 
 function readHistoryInner(raw: unknown): AttemptRecord[] {
   const ids = new Set<string>();
-  return list(raw, MAX_HISTORY, "history").map((entry, i) => {
+  const entries = list(raw, MAX_HISTORY, "history");
+  // Every run end carries its run (rule 16, Codex PR448-r1): an empty history is refused at the boundary.
+  if (entries.length === 0) throw new LaneError("bad_input", "history must hold the ended run");
+  return entries.map((entry, i) => {
     const r = fields(entry, ["runId", "status", "model", "errorType", "errors", "diff", "artifacts"], `history[${i}]`);
     if (typeof r.status !== "string" || !STATUSES.includes(r.status)) throw new LaneError("bad_input", `history[${i}].status must be succeeded, failed, limit_hit or cancelled`);
     if (r.errorType !== undefined && (typeof r.errorType !== "string" || !ERROR_TYPES.includes(r.errorType))) {
@@ -111,9 +115,9 @@ function readHistoryInner(raw: unknown): AttemptRecord[] {
     if (ids.has(rec.runId)) throw new LaneError("bad_input", `history[${i}].runId repeats an earlier run`);
     ids.add(rec.runId);
     if (r.errorType !== undefined) rec.errorType = r.errorType as RunErrorType;
-    if (r.errors !== undefined) rec.errors = list(r.errors, MAX_TEXTS, `history[${i}].errors`).map((e) => text(e, MAX_TEXT, `history[${i}].errors[]`));
-    if (r.diff !== undefined) rec.diff = text(r.diff, 10 * MAX_TEXT, `history[${i}].diff`);
-    if (r.artifacts !== undefined) rec.artifacts = list(r.artifacts, MAX_TEXTS, `history[${i}].artifacts`).map((e) => text(e, MAX_TEXT, `history[${i}].artifacts[]`));
+    if (r.errors !== undefined) rec.errors = list(r.errors, UNBOUNDED, `history[${i}].errors`).map((e) => text(e, UNBOUNDED, `history[${i}].errors[]`));
+    if (r.diff !== undefined) rec.diff = text(r.diff, UNBOUNDED, `history[${i}].diff`);
+    if (r.artifacts !== undefined) rec.artifacts = list(r.artifacts, UNBOUNDED, `history[${i}].artifacts`).map((e) => text(e, UNBOUNDED, `history[${i}].artifacts[]`));
     return rec;
   });
 }

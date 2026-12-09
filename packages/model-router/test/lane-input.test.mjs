@@ -47,11 +47,20 @@ test("AT13 (b1-i) bad input is refused with typed errors before any caller value
     [rec("r1"), rec("r1")], // a repeated run id
     [rec("r1", { status: "maybe" })], [rec("r1", { errorType: "oops" })], [rec("../x")], [rec("r1", { model: "m".repeat(201) })],
     [rec("r1", { extra: 1 })], [{ ...rec("r1"), get model() { calls++; return "m"; } }],
-    [rec("r1", { errors: "boom" })], [rec("r1", { errors: [1] })], [rec("r1", { artifacts: new Array(1001).fill("a") })],
-    new Array(1001).fill(0).map((_, i) => rec(`r${i}`)),
+    [rec("r1", { errors: "boom" })], [rec("r1", { errors: [1] })], [rec("r1", { artifacts: [null] })],
+    [], // every end carries its run (rule 16, Codex PR448-r1)
+    new Array(10_001).fill(0).map((_, i) => rec(`r${i}`)), // past the per-module run ids the lanes keep (rule 16b)
   ]) {
     assert.throws(() => readHistory(bad), code("bad_input"));
   }
+
+  // Rule 16e (Codex PR448-r1): the boundary checks types, never content size. A 10 000-run history, a diff past
+  // 10 million characters and long error and artifact lists are accepted whole; the router bounds the handoff (rule 6).
+  assert.equal(readHistory(new Array(10_000).fill(0).map((_, i) => rec(`r${i}`))).length, 10_000);
+  const big = readHistory([rec("r1", { diff: "d".repeat(10_000_001), errors: new Array(1001).fill("e"), artifacts: new Array(1001).fill("a") })]);
+  assert.equal(big[0].diff.length, 10_000_001);
+  assert.equal(big[0].errors.length, 1001);
+  assert.equal(big[0].artifacts.length, 1001);
 
   // Config: undefined is the default; a valid one is copied into a fresh, validated config.
   assert.equal(readConfig(undefined), DEFAULT_CONFIG);
