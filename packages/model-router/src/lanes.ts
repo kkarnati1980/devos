@@ -176,7 +176,29 @@ function moduleOf(lane: LaneState, value: unknown): string {
   return moduleId;
 }
 
-function next(lane: LaneState, change: Partial<Omit<LaneState, "projectId" | "phase">>): LaneState {
+/**
+ * Rule 13/16: `paused` is derived from the idle entries, never set on its own, so a cause is open exactly while some
+ * module is stopped by it. When the last open cause closes, every module waiting on the pause is decided again
+ * (`redecide`, in plan order) and free lanes are filled (`next_ready`), whichever function closed it.
+ */
+function settle(
+  lane: LaneState,
+  change: { schedule?: Schedule; preflight?: PreflightState; idle?: readonly Idle[] },
+  actions: readonly LaneAction[],
+): { lane: LaneState; actions: readonly LaneAction[] } {
+  const idle = change.idle ?? lane.idle;
+  const paused = sortedCauses(idle.flatMap((w) => (w.cause === "policy_denied" || w.cause === "budget_exceeded" ? [w.cause] : [])));
+  const out = [...actions];
+  if (lane.paused.length > 0 && paused.length === 0) {
+    const order = lane.schedule.plan.order;
+    const waiting = idle.filter((w) => w.cause === "pause").sort((x, y) => order.indexOf(x.moduleId) - order.indexOf(y.moduleId));
+    out.push(...waiting.map((w): LaneAction => ({ type: "redecide", moduleId: w.moduleId, pauseCleared: w.pauseCleared })));
+    if (!out.some((a) => a.type === "next_ready")) out.push({ type: "next_ready" });
+  }
+  return freeze({ lane: mint({ ...lane, ...change, idle, paused }), actions: out });
+}
+
+function next(lane: LaneState, change: { schedule?: Schedule; preflight?: PreflightState }): LaneState {
   return mint({ ...lane, ...change });
 }
 
@@ -244,61 +266,63 @@ export function runEnded(
   }
   if (lane.schedule.status[moduleId] !== "running") throw new LaneError("bad_state", `module ${moduleId} is not running`);
 
-  const idle = without(lane.idle, moduleId); // every call decides the module afresh
-  const d = decideNext({ taskId, role: t.role as Role }, history, config, { pauseCleared });
+  // Every call decides the module afresh. A stop already resolved for it stays resolved, so a duplicate of its
+  // stopped run's end cannot re-open the cause (pre-review).
+  const prior = lane.idle.find((w) => w.moduleId === moduleId);
+  const cleared = pauseCleared || (prior?.pauseCleared ?? false);
+  const idle = without(lane.idle, moduleId);
+  const d = decideNext({ taskId, role: t.role as Role }, history, config, { pauseCleared: cleared });
   switch (d.kind) {
     case "run": {
       const r = taskEnded(lane.schedule, moduleId, { kind: "failed" }); // the lane is kept (M3.2 rule 8)
       if (lane.paused.length > 0) {
         // Ready for its next run, but the project is paused: it keeps the pauseCleared it was given (finding: a raised limit is not forgotten).
-        return freeze({ lane: next(lane, { schedule: r.schedule, idle: [...idle, { moduleId, cause: "pause", pauseCleared }] }), actions: [{ type: "wait_resume", moduleId }] });
+        return settle(lane, { schedule: r.schedule, idle: [...idle, { moduleId, cause: "pause", pauseCleared: cleared }] }, [{ type: "wait_resume", moduleId }]);
       }
-      return freeze({ lane: next(lane, { schedule: r.schedule, idle }), actions: [{ type: "queue_run", moduleId, attempt: d.attempt, route: d.route, handoff: d.handoff }] });
+      return settle(lane, { schedule: r.schedule, idle }, [{ type: "queue_run", moduleId, attempt: d.attempt, route: d.route, handoff: d.handoff }]);
     }
     case "done": {
       const r = taskEnded(lane.schedule, moduleId, { kind: "done" });
-      return freeze({ lane: next(lane, { schedule: r.schedule, idle }), actions: [...r.actions] });
+      return settle(lane, { schedule: r.schedule, idle }, r.actions);
     }
     case "deadlocked": {
       // The router counts only technical failures; the reason is fixed wording, the count and a checked error type, never a model's text.
       const lastType = history[history.length - 1]?.errorType ?? "none";
       const reason = `${d.attempts} counted failed attempt${d.attempts === 1 ? "" : "s"} (M3.6 ladder); last error type ${lastType}`;
       const r = taskEnded(lane.schedule, moduleId, { kind: "deadlocked", cause: "technical", attempts: d.attempts, reason });
-      return freeze({ lane: next(lane, { schedule: r.schedule, idle }), actions: [...r.actions] });
+      return settle(lane, { schedule: r.schedule, idle }, r.actions);
     }
     case "paused":
-      return freeze({
-        lane: next(lane, { paused: sortedCauses([...lane.paused, d.reason]), idle: [...idle, { moduleId, cause: d.reason, pauseCleared: false }] }),
-        actions: [{ type: "pause_project", projectId: lane.projectId, moduleId, reason: d.reason }],
-      });
+      return settle(lane, { idle: [...idle, { moduleId, cause: d.reason, pauseCleared: false }] }, [{ type: "pause_project", projectId: lane.projectId, moduleId, reason: d.reason }]);
     case "limit_hit":
       // The module keeps its lane; once the limit is raised the wiring calls runEnded again with pauseCleared.
-      return freeze({ lane: next(lane, { idle: [...idle, { moduleId, cause: "run_limit", pauseCleared: false }] }), actions: [{ type: "report_limit", moduleId, errorType: d.errorType }] });
+      return settle(lane, { idle: [...idle, { moduleId, cause: "run_limit", pauseCleared: false }] }, [{ type: "report_limit", moduleId, errorType: d.errorType }]);
     case "cancelled": {
       // Neither retried nor counted: the module is held until KK or the runner unholds it. The run has already ended.
       const h = hold(lane.schedule, moduleId);
       const r = taskEnded(h.schedule, moduleId, { kind: "failed" });
       const actions: LaneAction[] = [{ type: "cancelled", moduleId }, ...h.actions.filter((a) => a.type !== "cancel_run")];
-      return freeze({ lane: next(lane, { schedule: r.schedule, idle }), actions });
+      return settle(lane, { schedule: r.schedule, idle }, actions);
     }
   }
 }
 
 /**
- * Rule 13: one pause cause is resolved. Modules stopped by that cause will rerun the stopped attempt (`pauseCleared`);
- * once no cause is open, every module waiting on the pause is decided again (`redecide`) and free lanes are filled (`next_ready`).
+ * Rule 13: a stop is resolved. A budget stop is project-wide, so `resume(lane, "budget_exceeded")` resolves every
+ * module stopped on the budget. A policy denial is one run's card (M1.7), so `resume(lane, "policy_denied", moduleId)`
+ * resolves only that module. Resolved modules wait on the pause with `pauseCleared`; the cause closes when no module
+ * is stopped by it any more (rule 16), and then the waiting modules are decided again.
  */
-export function resume(rawLane: LaneState, cause: PauseReason): { lane: LaneState; actions: readonly LaneAction[] } {
+export function resume(rawLane: LaneState, cause: PauseReason, rawModuleId?: string): { lane: LaneState; actions: readonly LaneAction[] } {
   const lane = own(rawLane);
   if (typeof cause !== "string" || !PAUSES.includes(cause)) throw new LaneError("bad_input", "cause must be policy_denied or budget_exceeded");
-  if (!lane.paused.includes(cause)) return freeze({ lane, actions: [] });
-  const paused = lane.paused.filter((c) => c !== cause);
-  const idle: Idle[] = lane.idle.map((w) => (w.cause === cause ? { moduleId: w.moduleId, cause: "pause", pauseCleared: true } : w));
-  if (paused.length > 0) return freeze({ lane: next(lane, { paused, idle }), actions: [] });
-  const order = lane.schedule.plan.order;
-  const waiting = idle.filter((w) => w.cause === "pause").sort((x, y) => order.indexOf(x.moduleId) - order.indexOf(y.moduleId)); // plan order: same input, same answer
-  const actions: LaneAction[] = [...waiting.map((w): LaneAction => ({ type: "redecide", moduleId: w.moduleId, pauseCleared: w.pauseCleared })), { type: "next_ready" }];
-  return freeze({ lane: next(lane, { paused, idle }), actions });
+  let target: string | null = null;
+  if (cause === "policy_denied") target = moduleOf(lane, rawModuleId);
+  else if (rawModuleId !== undefined) throw new LaneError("bad_input", "a budget stop is resolved for the whole project, with no module id");
+  const hits = (w: Idle) => w.cause === cause && (target === null || w.moduleId === target);
+  if (!lane.idle.some(hits)) return freeze({ lane, actions: [] });
+  const idle = lane.idle.map((w): Idle => (hits(w) ? { moduleId: w.moduleId, cause: "pause", pauseCleared: true } : w));
+  return settle(lane, { idle }, []);
 }
 
 /**
@@ -313,7 +337,7 @@ export function contractReopened(rawLane: LaneState, rawModuleId: string): { lan
   if (!isIdle) return freeze({ lane: next(lane, { schedule: h.schedule }), actions: [...h.actions] });
   const r = taskEnded(h.schedule, moduleId, { kind: "failed" });
   const actions = h.actions.filter((a) => a.type !== "cancel_run");
-  return freeze({ lane: next(lane, { schedule: r.schedule, idle: without(lane.idle, moduleId) }), actions });
+  return settle(lane, { schedule: r.schedule, idle: without(lane.idle, moduleId) }, actions); // its stop no longer holds the project
 }
 
 /** Rule 14: the re-opened contract is approved again; the module is pending (or blocked, M3.2 rule 7). */

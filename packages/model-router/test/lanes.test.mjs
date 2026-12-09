@@ -153,7 +153,7 @@ test("AT12 pause causes are kept apart, a raised run limit survives a pause, and
   lane = r.lane;
 
   // Only the policy card is approved: nothing is decided again while the budget is still exceeded.
-  r = resume(lane, "policy_denied");
+  r = resume(lane, "policy_denied", "b");
   assert.deepEqual(r.actions, []);
   assert.deepEqual(r.lane.paused, ["budget_exceeded"]);
   assert.deepEqual(startNext(r.lane).assignments, []);
@@ -168,6 +168,26 @@ test("AT12 pause causes are kept apart, a raised run limit survives a pause, and
   const a = runEnded(r.lane, task("a"), [limit], undefined, { pauseCleared: true });
   assert.deepEqual(a.actions.map((x) => [x.type, x.attempt]), [["queue_run", 1]], "the raised limit was not forgotten");
   assert.deepEqual(resume(r.lane, "budget_exceeded").actions, [], "resuming a cause that is not open does nothing");
+  assert.throws(() => resume(r.lane, "policy_denied"), code("bad_input"), "a policy denial is resolved per module");
+  assert.throws(() => resume(r.lane, "budget_exceeded", "a"), code("bad_input"), "a budget stop is resolved for the project");
+
+  // Two denials, two cards: approving b's card leaves c stopped and the project paused.
+  lane = startNext(openPhase(project("p9"), plan, { lanes: 3 })).lane;
+  lane = runEnded(lane, task("b"), [deny("b1")]).lane;
+  lane = runEnded(lane, task("c"), [deny("c1")]).lane;
+  r = resume(lane, "policy_denied", "b");
+  assert.deepEqual(r.actions, []);
+  assert.deepEqual(r.lane.paused, ["policy_denied"]);
+  assert.deepEqual(r.lane.idle, [{ moduleId: "b", cause: "pause", pauseCleared: true }, { moduleId: "c", cause: "policy_denied", pauseCleared: false }]);
+  // A duplicate of b's stopped run's end after its card was approved does not re-open the stop.
+  const dup = runEnded(r.lane, task("b"), [deny("b1")]);
+  assert.deepEqual(dup.actions, [{ type: "wait_resume", moduleId: "b" }]);
+  assert.deepEqual(dup.lane.idle.find((w) => w.moduleId === "b"), { moduleId: "b", cause: "pause", pauseCleared: true });
+  // c's contract is re-opened: its stop no longer holds the project, so the cause closes and b is decided again.
+  const ro = contractReopened(dup.lane, "c");
+  assert.deepEqual(ro.actions, [{ type: "next_ready" }, { type: "redecide", moduleId: "b", pauseCleared: true }]);
+  assert.deepEqual(ro.lane.paused, []);
+  assert.deepEqual(startNext(ro.lane).assignments, [], "no ready module is left unassigned");
 
   // A KK comment on an idle (paused) module: no run is in flight, so it is held at once, with no cancel_run.
   lane = runEnded(startNext(openPhase(project("p2"), plan)).lane, task("a"), [budget("u2")]).lane;
