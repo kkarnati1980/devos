@@ -850,6 +850,32 @@ test("AT16v (Codex PR456-r3, medium): settings still exported after the start-up
   assert.deepEqual(readdir(prefix), [], "nothing made");
 });
 
+// Codex PR461-r1 (medium): the two PR456-r3 cases above shadow `export` by an imported function, which the w3-b1 refusal
+// now ends first, so they no longer reach the drop's verification. A BASH_ENV file can define the same function without
+// exporting it (no `BASH_FUNC_` entry, no readonly name), so the run reaches the drop, the drop fails, and the verification
+// alone must end the run with exit 1, no line, no child and nothing made.
+test("AT16v (Codex PR461-r1, medium): a drop that a BASH_ENV function defeats is still caught by the verification, with no child", { timeout: 60_000 }, () => {
+  const bin = recordingTimeout();
+  const prefix = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-dropfail-be-prefix-")));
+  made.push(prefix);
+  const be = path.join(bin, "env.sh");
+  writeFileSync(be, "export() { return 1; }\n");
+  const bash = spawnSync("sh", ["-c", "command -v bash"], { encoding: "utf8" }).stdout.trim();
+  const envBin = spawnSync("sh", ["-c", "command -v env"], { encoding: "utf8" }).stdout.trim();
+  for (const extra of [["SHELLOPTS=xtrace"], ["SHELLOPTS=xtrace", "BASH_XTRACEFD=2"]]) {
+    const r = spawnSync(envBin, ["-i", `PATH=${bin}`, `SANDBOXD_PREFIX=${prefix}`, `DOCKER=${bin}/docker`, `BASH_ENV=${be}`, ...extra, bash, SCRIPT], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+    assert.equal(r.error, undefined);
+    assert.equal(r.status, 1, extra.join(" "));
+    assert.equal(r.stderr, "", extra.join(" "));
+    assert.equal(r.stdout, "", extra.join(" "));
+    assert.ok(!existsSync(path.join(bin, "ran")), `${extra.join(" ")}: no child ran with the settings exported`);
+    assert.deepEqual(readdir(prefix), [], "nothing made");
+  }
+  // The case reaches the verification: it is the drop group and the check line that the script holds.
+  const code = readFileSync(SCRIPT, "utf8").split("\n");
+  assert.ok(code.includes('case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac'));
+});
+
 test("AT16v (Codex PR456-r3, medium): every fixture in this file lives under its own mkdtemp directory", () => {
   const src = readFileSync(fileURLToPath(import.meta.url), "utf8");
   const rx = new RegExp(["process", "pid"].join("\\."));
