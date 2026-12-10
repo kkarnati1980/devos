@@ -567,7 +567,7 @@ test("AT16v (Codex PR444-r1, same class in `fail`): a full stderr pipe whose rea
 test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a signal with a full stderr still exits 1 quickly", { timeout: 60_000 }, () => {
   const src = readFileSync(SCRIPT, "utf8");
   // Codex PR453-r4: the startup trap is armed by the script's first line (its group with `set +x`), and `exec 8>&2` follows.
-  const first = src.split("\n").find((l) => l.startsWith("{ trap "));
+  const first = src.split("\n").find((l) => l.startsWith("{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap "));
   assert.ok(first);
   // The startup trap, run exactly as the script has it, then signalled after `exec 8>&2`: plain, full and closed stderr.
   const body = `${first}\nexec 8>&2 || exec 8>&-\nset -euo pipefail\ntrap '' PIPE\nkill -TERM $$\nsleep 30\nexit 0\n`;
@@ -712,8 +712,15 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // (medium): it runs before the start-up group that drops SHELLOPTS and BASH_ENV; it shares its
   // one-line group only with `set +euxv` (fd 2 and fd 1 on /dev/null, Codex PR456-r1 medium; a new fd of bash's own, the
   // real stderr, for the trap's line, Codex PR456-r1 low 1).
-  const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
-  assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+euxv \+o posix; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+euxv \+o posix; \} 2>\/dev\/null >\/dev\/null$/);
+  const all = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
+  // Codex PR459-r2 (2 mediums), design note "Special builtins before any caller's function": the first line arms the trap
+  // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
+  // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
+  // POSIX mode ends on the third.
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${SELF_DIR@a}${SRC@a}${STAGE@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
+  const code = [all[0], ...all.slice(3)];
+  assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
   // Its line goes only to that fd, and only when the group set it; it never tests or writes fd 8.
   assert.match(code[0], /if \[ -n "\$\{_sbd_err-\}" \]; then .*>&"\$_sbd_err" 8>&- 9>&-/);
   assert.ok(!/\/dev\/fd\/8|>&8/.test(code[0]));
@@ -725,7 +732,9 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   assert.equal(code[3], 'case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac');
   assert.equal(code[4], "set -euo pipefail");
   // The first trap un-exports all three, then re-reads them, before its own child (Codex PR456-r3, medium).
-  assert.match(code[0], /^\{ trap 'trap "" PIPE; set \+u; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
+  // Codex PR459-r2: before anything else the trap turns xtrace off and, while a function may still be imported, ends with
+  // exit 1 and no child (a failed read included).
+  assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'set \+xu; LC_ALL=C; trap "" PIPE INT TERM HUP; \{ _sbd_t=\$\(<\/proc\/self\/environ\); \} 2>\/dev\/null \|\| exit 1; case "\$_sbd_t" in \*BASH_FUNC_\*\) exit 1 ;; esac; _sbd_t=; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV POSIXLY_CORRECT _sbd_bo _sbd_t _sbd_env; \} 2>\/dev\/null \|\| true; \{ unset -v _sbd_t _sbd_env; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
   // Nothing before `set -euo pipefail` arms another trap.
   assert.ok(!code.slice(1, code.indexOf("set -euo pipefail")).some((l) => /^\s*\{?\s*trap /.test(l)));
 });
@@ -757,7 +766,7 @@ test("AT16v (Codex PR456-r1, medium): an exported BASH_XTRACEFD=1 with xtrace ne
 });
 
 test("AT16v (Codex PR456-r1, low 1): a signal between the first group and `exec 8>&2` never writes to a caller's fd 8", { timeout: 60_000 }, () => {
-  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ trap "));
+  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap "));
   const own = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-fd8-")));
   made.push(own);
   const f8 = path.join(own, "fd8");
@@ -783,7 +792,7 @@ test("AT16v (Codex PR456-r1, low 2; PR456-r2): a readonly BASH_ENV with errexit 
 });
 
 test("AT16v (Codex PR456-r2, medium): a signal before the start-up group runs the first trap's child with none of the caller's shell settings", { timeout: 60_000 }, () => {
-  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ trap "));
+  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap "));
   const bin = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-trapenv-")));
   made.push(bin);
   const realTimeout = spawnSync("sh", ["-c", "command -v timeout"], { encoding: "utf8" }).stdout.trim();
@@ -814,7 +823,7 @@ function recordingTimeout() {
 const FAILING_EXPORT = "BASH_FUNC_export%%=() { return 1; }";
 
 test("AT16v (Codex PR456-r3, medium): a signal before the start-up group, with the drop failed, exits 1 with no child", { timeout: 60_000 }, () => {
-  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ trap "));
+  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap "));
   const bin = recordingTimeout();
   const body = `${first}\nkill -TERM $$\nsleep 30\nexit 0\n`;
   const r = spawnSync("bash", ["-c", `exec env PATH="${bin}:$PATH" SHELLOPTS=xtrace BASH_XTRACEFD=2 '${FAILING_EXPORT}' bash -c "$0"`, body], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
@@ -839,6 +848,57 @@ test("AT16v (Codex PR456-r3, medium): settings still exported after the start-up
   assert.equal(r.stdout, "");
   assert.ok(!existsSync(path.join(bin, "ran")), "no child ran with the settings exported");
   assert.deepEqual(readdir(prefix), [], "nothing made");
+});
+
+// Codex PR461-r1 (medium): the two PR456-r3 cases above shadow `export` by an imported function, which the w3-b1 refusal
+// now ends first, so they no longer reach the drop's verification. A BASH_ENV file can define the same function without
+// exporting it (no `BASH_FUNC_` entry, no readonly name), so the run reaches the drop, the drop fails, and the verification
+// alone must end the run with exit 1, no line, no child and nothing made.
+test("AT16v (Codex PR461-r1, medium): a drop that a BASH_ENV function defeats is still caught by the verification, with no child", { timeout: 60_000 }, () => {
+  const bin = recordingTimeout();
+  const prefix = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-dropfail-be-prefix-")));
+  made.push(prefix);
+  const be = path.join(bin, "env.sh");
+  writeFileSync(be, "export() { return 1; }\n");
+  const bash = spawnSync("sh", ["-c", "command -v bash"], { encoding: "utf8" }).stdout.trim();
+  const envBin = spawnSync("sh", ["-c", "command -v env"], { encoding: "utf8" }).stdout.trim();
+  for (const extra of [["SHELLOPTS=xtrace"], ["SHELLOPTS=xtrace", "BASH_XTRACEFD=2"]]) {
+    const r = spawnSync(envBin, ["-i", `PATH=${bin}`, `SANDBOXD_PREFIX=${prefix}`, `DOCKER=${bin}/docker`, `BASH_ENV=${be}`, ...extra, bash, SCRIPT], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+    assert.equal(r.error, undefined);
+    assert.equal(r.status, 1, extra.join(" "));
+    assert.equal(r.stderr, "", extra.join(" "));
+    assert.equal(r.stdout, "", extra.join(" "));
+    assert.ok(!existsSync(path.join(bin, "ran")), `${extra.join(" ")}: no child ran with the settings exported`);
+    assert.deepEqual(readdir(prefix), [], "nothing made");
+  }
+  // The case reaches the verification: it is the drop group and the check line that the script holds.
+  const code = readFileSync(SCRIPT, "utf8").split("\n");
+  assert.ok(code.includes('case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac'));
+});
+
+// Pre-review of the PR461-r1 fix (medium): the PR456-r3 signal case above also ends at the first trap's own
+// `BASH_FUNC_` check now, so the trap's re-check after a failed `export -n` needs a BASH_ENV case of its own. After line 3
+// turns POSIX mode off, a non-exported `export` function defeats the trap's drop; a signal then must still end the run with
+// exit 1, no line and no child.
+test("AT16v (pre-review of the PR461-r1 fix, medium): a signal after a BASH_ENV function defeats the first trap's drop exits 1 with no child", { timeout: 60_000 }, () => {
+  const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#"));
+  const upTo = code.indexOf("exec 8>&2 || exec 8>&-");
+  assert.ok(upTo > 2, "the start-up lines end at the fd 8 copy");
+  const bin = recordingTimeout();
+  const be = path.join(bin, "env.sh");
+  writeFileSync(be, "export() { return 1; }\n");
+  const body = path.join(bin, "startup.sh");
+  writeFileSync(body, `${code.slice(0, upTo + 1).join("\n")}\nkill -TERM $$\nsleep 30\nexit 0\n`);
+  const bash = spawnSync("sh", ["-c", "command -v bash"], { encoding: "utf8" }).stdout.trim();
+  const envBin = spawnSync("sh", ["-c", "command -v env"], { encoding: "utf8" }).stdout.trim();
+  for (const extra of [["SHELLOPTS=xtrace"], ["SHELLOPTS=xtrace", "BASH_XTRACEFD=2"]]) {
+    const r = spawnSync(envBin, ["-i", `PATH=${bin}:${process.env.PATH}`, `BASH_ENV=${be}`, ...extra, bash, body], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+    assert.equal(r.error, undefined);
+    assert.equal(r.status, 1, extra.join(" "));
+    assert.equal(r.stderr, "", extra.join(" "));
+    assert.equal(r.stdout, "", extra.join(" "));
+    assert.ok(!existsSync(path.join(bin, "ran")), `${extra.join(" ")}: no child ran with the settings exported`);
+  }
 });
 
 test("AT16v (Codex PR456-r3, medium): every fixture in this file lives under its own mkdtemp directory", () => {
@@ -916,4 +976,428 @@ test("AT16v (pre-review of w3-a, medium): SHELLOPTS and BASH_ENV are dropped by 
   assert.deepEqual(s.calls, []);
   // By source: no `exec` of the script itself.
   assert.ok(!/\bexec env /.test(readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")));
+});
+
+// M3.1 w3-b1, design note "A caller's function never runs in place of the installer's own command" (pre-reviews 2 and 3 of
+// the PR458-r2 fix): any function the caller exports refuses the run before any child, with no line and nothing made.
+test("AT16v (w3-b1, pre-review 2 of the PR458-r2 fix, high): any function the caller exports refuses the run before any child", { timeout: 120_000 }, () => {
+  const OLD = "i-20261201000000-00000000";
+  const seed = (prefix) => {
+    const old = path.join(prefix, "root/.devos/sandbox/builds", OLD);
+    mkdirSync(path.join(old, "app"), { recursive: true });
+    writeFileSync(path.join(old, "node"), "old-node");
+    symlinkSync(old, path.join(prefix, "root/.devos/sandbox/current"));
+  };
+  // `exit` shadowed would carry a failed step on; `timeout` would drop every fixed line; `trap` would leave a signal
+  // unhandled; `exec` would leave fd 8 and the lock unopened; `shopt`/`unset` would skip a reset.
+  for (const name of ["exit", "timeout", "trap", "exec", "say", "shopt", "unset"]) {
+    for (const extra of [{}, { FAIL: "build" }, { KILL_AT_BUILD: "1" }]) {
+      const env = { [`BASH_FUNC_${name}%%`]: "() { return 0; }", ...extra };
+      const tag = JSON.stringify(env);
+      const s = setup(env, seed);
+      assert.equal(s.r.status, 1, `${tag}: ${s.r.stderr}`);
+      assert.equal(s.r.stderr, "", tag);
+      assert.equal(s.r.stdout, "", tag);
+      assert.deepEqual(s.calls, [], tag);
+      assert.deepEqual(readdir(s.root), ["builds", "current"], tag);
+      assert.deepEqual(readdir(path.join(s.root, "builds")), [OLD], tag);
+      assert.equal(readlinkSync(path.join(s.root, "current")), path.join(s.root, "builds", OLD), tag);
+      assert.ok(!existsSync(path.join(s.prefix, "root/.devos/sandboxd-install.lock")), tag);
+    }
+  }
+  // w3-b1 pre-review (high): a caller's `trap` or `set` function that makes variables readonly and leaves a no-op `exit`
+  // behind, or turns on aliases, never gets to run before the refusal.
+  for (const env of [
+    { "BASH_FUNC_trap%%": '() { builtin trap "$@"; readonly _sbd_env=clean _sbd_refuse=1 _sbd_r=1; eval "exit() { return 0; }"; }', FAIL: "build" },
+    { "BASH_FUNC_set%%": '() { readonly _sbd_refuse=1; eval "exit() { return 0; }"; builtin set "$@"; }', FAIL: "build" },
+    { "BASH_FUNC_set%%": '() { builtin shopt -s expand_aliases; alias "{"="false && {"; eval "exit() { return 0; }"; case "$*" in -euo*) builtin shopt -u expand_aliases; builtin unalias "{";; esac; builtin set "$@"; }', FAIL: "build" },
+  ]) {
+    const s = setup(env, seed);
+    const tag = Object.keys(env)[0];
+    assert.equal(s.r.status, 1, `${tag}: ${s.r.stderr}`);
+    assert.equal(s.r.stderr, "", tag);
+    assert.equal(s.r.stdout, "", tag);
+    assert.deepEqual(s.calls, [], tag);
+  }
+  // w3-b1 pre-review (low): a truly empty environment is not refused (it reaches the installer's own checks).
+  const prefix = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-emptyenv-")));
+  made.push(prefix);
+  const envBin = spawnSync("sh", ["-c", "command -v env"], { encoding: "utf8" }).stdout.trim();
+  const r = spawnSync(envBin, ["-i", REAL_BASH, "-c", `${refusalLine()}\necho reached`], { encoding: "utf8", timeout: SPAWN_LIMIT_MS });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "reached\n");
+});
+
+// The script's own first command line (the imported-function refusal), read from the script so no test copies it by hand.
+function refusalLine() {
+  // Codex PR459-r2: the refusal is the second code line, after the first trap line (run under POSIX mode).
+  const line = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#"))[1];
+  assert.ok(line.startsWith("{ case $- in *x*) "), line);
+  return line;
+}
+
+// Codex PR459-r1 (medium): a read of the environment that fails (an LSM rule that denies `environ` only) refuses the run;
+// it is judged by the read's own status, never by the empty text it leaves. The script's line is run with its environment
+// path pointed at a stand-in: a path whose open fails, an unreadable file, a clean file and one holding a function.
+test("AT16v-b1 (Codex PR459-r1, medium): a failed read of the environment refuses the run; a clean one does not", { timeout: 60_000 }, () => {
+  const line = refusalLine();
+  assert.equal(line.split("/proc/self/environ").length, 2, "one environment read");
+  const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-environ-")));
+  made.push(dir);
+  const clean = path.join(dir, "clean");
+  writeFileSync(clean, "PATH=/usr/bin\0HOME=/root\0");
+  const withFn = path.join(dir, "fn");
+  writeFileSync(withFn, "PATH=/usr/bin\0BASH_FUNC_exit%%=() { return 0; }\0");
+  const envBin = spawnSync("sh", ["-c", "command -v env"], { encoding: "utf8" }).stdout.trim();
+  // Run as a script file, as the installer is (`bash -c` ends a failed expansion with another status).
+  let k = 0;
+  const run = (stand) => {
+    const file = path.join(dir, `line-${k++}.sh`);
+    writeFileSync(file, `${line.replace("/proc/self/environ", stand)}\necho reached\n`);
+    chmodSync(file, 0o755);
+    return spawnSync(envBin, ["-i", REAL_BASH, file], { encoding: "utf8", timeout: SPAWN_LIMIT_MS });
+  };
+  // A missing path fails at open, as a denied `environ` does (EACCES); an unreadable file is also tried when not root.
+  const denied = path.join(dir, "denied");
+  writeFileSync(denied, "PATH=/usr/bin\0");
+  chmodSync(denied, 0o000);
+  const cases = [[path.join(dir, "missing"), false], [clean, true], [withFn, false]];
+  if (process.getuid() !== 0) cases.push([denied, false]);
+  for (const [stand, ok] of cases) {
+    const r = run(stand);
+    assert.equal(r.error, undefined, stand);
+    assert.equal(r.status, ok ? 0 : 1, `${stand}: ${r.stderr}`);
+    assert.equal(r.stdout, ok ? "reached\n" : "", stand);
+  }
+  // The copy of the environment is never left behind for a later step or a child.
+  const r = spawnSync(envBin, ["-i", "_sbd_env=caller", REAL_BASH, "-c", `${line}\necho "[\${_sbd_env-unset}]"; env | grep -c '^_sbd_env=' || true`], { encoding: "utf8", timeout: SPAWN_LIMIT_MS });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "[unset]\n0\n");
+});
+
+// Design note "The shell's options are a fixed set, read back whole, never a list of known-bad ones" (M3.1, w3-b1; Codex
+// PR458-r2 (1), the pre-reviews of its fix and PR458-r3): any option a clean run would not have fails `setup`, before any
+// child and before anything is made.
+test("AT16v (w3-b1, Codex PR458-r3 and its class): any shell option a clean run would not have fails `setup` with nothing made", { timeout: 120_000 }, () => {
+  const refused = [
+    { SHELLOPTS: "noclobber" }, { SHELLOPTS: "noglob" }, { SHELLOPTS: "notify:physical" }, { SHELLOPTS: "keyword" },
+    { SHELLOPTS: "allexport" }, { SHELLOPTS: "privileged" }, { SHELLOPTS: "posix" }, { SHELLOPTS: "noclobber:xtrace" },
+    { BASHOPTS: "failglob" }, { BASHOPTS: "nullglob:dotglob" }, { BASHOPTS: "nocasematch" }, { BASHOPTS: "nocaseglob" },
+    { BASHOPTS: "extglob" }, { BASHOPTS: "globstar" }, { BASHOPTS: "lastpipe" }, { BASHOPTS: "inherit_errexit" },
+    { BASHOPTS: "expand_aliases" }, { BASHOPTS: "checkwinsize:failglob:sourcepath" }, { GLOBIGNORE: "*" }, { GLOBIGNORE: "" },
+    // w3-b1 pre-review (medium): FUNCNEST=1 made every `fail` carry on to a success line; BASH_COMPAT is not in BASHOPTS.
+    { FUNCNEST: "1" }, { FUNCNEST: "1", FAIL: "build" }, { FUNCNEST: "1", SHELLOPTS: "noclobber" }, { FUNCNEST: "5" }, { BASH_COMPAT: "51" },
+  ];
+  for (const env of refused) {
+    const tag = JSON.stringify(env);
+    const s = setup(env);
+    assert.equal(s.r.status, 1, tag);
+    assert.equal(s.r.stderr, "sandboxd-install-failed setup\n", tag);
+    assert.equal(s.r.stdout, "", tag);
+    assert.deepEqual(s.calls, [], tag);
+    assert.ok(!existsSync(s.root), tag);
+    assert.ok(!existsSync(path.join(s.prefix, "root")), tag);
+  }
+  // What a clean run already has, and the settings the start-up turns off itself, still install.
+  for (const env of [{ BASHOPTS: "checkwinsize:sourcepath:promptvars" }, { SHELLOPTS: "xtrace:errexit:nounset:verbose" }, { SHELLOPTS: "braceexpand:hashall" }]) {
+    const s = setup(env);
+    assert.equal(s.r.status, 0, `${JSON.stringify(env)}: ${s.r.stderr}`);
+    assert.match(s.r.stdout, /^sandboxd-install-staged agent=sha256:[0-9a-f]{64} egress=sha256:[0-9a-f]{64}\n$/);
+  }
+  // By source: the whole-set check runs before the first child (`dirname`) and reads by expansion and `case` only.
+  const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#"));
+  const at = (x) => code.findIndex((l) => l.startsWith(x));
+  // Codex PR459-r1 (medium): FUNCNEST is checked after `fail` exists and just before the trap that calls `fail` is armed.
+  const nest = at('case "${FUNCNEST+x}${BASH_COMPAT+x}" in "") ;; *) unset -v FUNCNEST; fail setup ;; esac');
+  assert.ok(nest > at("fail() {"), "after fail is defined");
+  assert.equal(code[nest + 1], "trap 'fail interrupted' INT TERM HUP");
+  assert.equal(code.filter((l) => l.includes("${FUNCNEST+x}")).length, 1, "one FUNCNEST check (the refusal reads only its readonly attribute)");
+  const first = at('case "$SHELLOPTS" in braceexpand:errexit:hashall:interactive-comments:nounset:pipefail) ;; *) fail setup ;; esac');
+  assert.equal(code[first - 1], "exec 2>/dev/null || true");
+  assert.ok(first > at("exec 2>/dev/null || true") && first > at("trap 'fail interrupted' INT TERM HUP"), "after fail and its trap");
+  assert.ok(first < at('SELF_DIR="$(dirname'), "before the first child");
+  // Pre-review of the PR459-r2 fix: the string judged is `$BASHOPTS` as bash started, saved on the first line.
+  assert.equal(code[first + 1], '_sbd_b=":$_sbd_bo:"');
+  assert.match(code[first + 2], /^for _sbd_o in checkwinsize cmdhist complete_fullquote extquote force_fignore globasciiranges globskipdots hostcomplete interactive_comments patsub_replacement progcomp promptvars sourcepath; do _sbd_b="\$\{_sbd_b\/\/:\$_sbd_o:\/:\}"; done$/);
+  assert.equal(code[first + 3], 'case "$_sbd_b" in :|::) ;; *) fail setup ;; esac');
+  assert.equal(code[first + 4], 'case "${GLOBIGNORE+x}" in x) fail setup ;; esac');
+  for (const l of code.slice(at("exec 2>/dev/null || true"), first)) assert.ok(!/\$\(|`/.test(l), `no child before the check: ${l}`);
+});
+
+// Codex PR459-r2 (2 mediums), design note "Special builtins before any caller's function" (M3.1).
+test("AT16v-b1 (Codex PR459-r2 (1)): an inherited xtrace with its own trace fd never traces an environment value", { timeout: 60_000 }, () => {
+  const all = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
+  const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-xtracefd-")));
+  made.push(dir);
+  const file = path.join(dir, "first.sh");
+  writeFileSync(file, `${all.slice(0, 3).join("\n")}\necho reached\n`);
+  const trace = path.join(dir, "trace");
+  const marker = "devos-trace-marker-7f3a";
+  for (const fns of [[], ["BASH_FUNC_set%%=() { builtin set \"$@\"; builtin set -x; }"]]) {
+    const r = spawnSync("bash", ["-c", `exec 5>"${trace}"; exec env SHELLOPTS=xtrace BASH_XTRACEFD=5 DEVOS_MARK=${marker} "$@" bash "$0"`, file, ...fns], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+    assert.equal(r.error, undefined);
+    assert.ok(!readFileSync(trace, "utf8").includes(marker), `${fns}: ${readFileSync(trace, "utf8")}`);
+    // A clean run reaches the next line; an imported `set` function is never run in place of `set` and is refused.
+    assert.equal(r.stdout, fns.length ? "" : "reached\n", String(fns));
+    assert.equal(r.status, fns.length ? 1 : 0, `${fns}: ${r.stderr}`);
+  }
+});
+
+test("AT16v-b1 (Codex PR459-r2 (2)): a signal right after the first line, before the refusal, fails `interrupted`; with an imported function it is exit 1 and no child", { timeout: 60_000 }, () => {
+  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
+  assert.ok(first.startsWith("{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap "), first);
+  // Clean: the fixed line and exit 1, even though the refusal has not run yet.
+  const clean = spawnSync("bash", ["-c", `${first}\nkill -TERM $$\nsleep 30\nexit 0\n`], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+  assert.equal(clean.error, undefined);
+  assert.equal(clean.status, 1);
+  assert.equal(clean.stderr, "sandboxd-install-failed interrupted\n");
+  // With imported `trap`, `set`, `exit` or `timeout` functions: under POSIX mode the special builtins are the ones run,
+  // and the trap ends with exit 1 before its child (no line, no `timeout`).
+  for (const name of ["trap", "set", "exit", "timeout"]) {
+    const bin = recordingTimeout();
+    const r = spawnSync("bash", ["-c", `exec env PATH="${bin}:$PATH" 'BASH_FUNC_${name}%%=() { echo fn-${name}; return 0; }' bash -c "$0"`, `${first}\nkill -TERM $$\nsleep 30\nexit 0\n`], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+    assert.equal(r.error, undefined, name);
+    assert.equal(r.status, 1, `${name}: ${r.stderr}`);
+    assert.equal(r.stderr, "", name);
+    assert.equal(r.stdout, "", name);
+    assert.ok(!existsSync(path.join(bin, "ran")), `${name}: no child`);
+  }
+});
+
+// Pre-review of the PR459-r2 fix (medium): POSIX mode on the first line leaves no option behind; after the start-up lines a
+// clean run's `shopt -p` and `set +o` are a clean bash's, and a caller's `inherit_errexit` still reaches the option check.
+test("AT16v-b1 (pre-review of the PR459-r2 fix, medium): the start-up lines leave the shell's options as a clean run has them", { timeout: 60_000 }, () => {
+  const all = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
+  const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-opts-")));
+  made.push(dir);
+  const file = path.join(dir, "first.sh");
+  writeFileSync(file, `${all.slice(0, 3).join("\n")}\nshopt -p; set +o; echo "[$BASHOPTS]"; echo "[\${POSIXLY_CORRECT-unset}]"\n`);
+  const want = spawnSync("bash", ["-c", 'shopt -p; set +o; echo "[$BASHOPTS]"; echo "[${POSIXLY_CORRECT-unset}]"', file], { encoding: "utf8" });
+  const got = spawnSync("bash", [file], { encoding: "utf8", timeout: SPAWN_LIMIT_MS });
+  assert.equal(got.status, 0, got.stderr);
+  // `bash -c` and `bash file` differ only in `set +o` lines that the start-up sets itself (errexit, nounset, xtrace, verbose are off in both).
+  assert.equal(got.stdout, want.stdout);
+  const caller = spawnSync("bash", [file], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, env: { ...process.env, BASHOPTS: "inherit_errexit" } });
+  assert.match(caller.stdout, /shopt -s inherit_errexit/);
+  assert.match(caller.stdout, /\[.*inherit_errexit.*\]/);
+  const s = setup({ BASHOPTS: "inherit_errexit" });
+  assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+});
+
+// Codex PR459-r3 (medium), design note "The first command is the trap; POSIX mode comes in its own prefix": nothing runs
+// before the first command, and the first command is `trap` itself. The POSIX-mode assignment and the `$BASHOPTS` copy
+// are its own prefix assignments, so no statement precedes it in either group; under imported `trap` and `set` functions
+// the builtin's trap is the one set; neither prefix variable reaches a child after the start-up lines.
+// Codex PR460-r2 (medium), design note "Nothing is read before the first command but the shebang": an exported `verbose`
+// echoes every line bash reads until the first line's `set +euxv`, so the trap group is line 2 and every comment follows it.
+// Pre-review of the PR459-r3 fix (low): the first trap ignores INT, TERM and HUP before anything else, so a second signal
+// while its `timeout` child writes the line cannot run the trap again (two `interrupted` lines before).
+test("AT16v-b1 (pre-review of the PR459-r3 fix): a second signal during the first trap's line prints `interrupted` once", { timeout: 60_000 }, () => {
+  const first = readFileSync(SCRIPT, "utf8").split("\n")[1];
+  const bin = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-2sig-")));
+  made.push(bin);
+  // A `timeout` that sends HUP to the shell running the trap, then does the real work.
+  writeFileSync(path.join(bin, "timeout"), `#!/bin/sh\nkill -HUP $PPID\nsleep 0.3\nexec "${spawnSync("bash", ["-c", "command -v timeout"], { encoding: "utf8" }).stdout.trim()}" "$@"\n`, { mode: 0o755 });
+  const r = spawnSync("bash", ["-c", `exec env PATH="${bin}:$PATH" bash -c "$0"`, `${first}\nkill -TERM $$\nsleep 30\nexit 0\n`], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+  assert.equal(r.error, undefined);
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "sandboxd-install-failed interrupted\n");
+});
+
+test("AT16v-b1 (Codex PR460-r2): with `verbose` exported, only the shebang and the first command are echoed before the trap", { timeout: 60_000 }, () => {
+  const lines = readFileSync(SCRIPT, "utf8").split("\n");
+  assert.equal(lines[0], "#!/usr/bin/env bash");
+  assert.ok(lines[1].startsWith("{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap "), lines[1]);
+  const s = setup({ SHELLOPTS: "verbose" });
+  assert.equal(s.r.status, 0, s.r.stderr);
+  assert.match(s.r.stdout, /^sandboxd-install-staged agent=sha256:[0-9a-f]{64} egress=sha256:[0-9a-f]{64}\n$/);
+  // Exactly the two lines read before verbose goes off, well under a small pipe buffer (main echoed about 5 KiB).
+  assert.equal(s.r.stderr, `${lines[0]}\n${lines[1]}\n`);
+  assert.ok(Buffer.byteLength(s.r.stderr) < 2048, `${Buffer.byteLength(s.r.stderr)} bytes`);
+});
+
+test("AT16v-b1 (Codex PR459-r3): the first command is the trap, with POSIX mode in its own prefix; nothing leaks to a child", { timeout: 60_000 }, () => {
+  const all = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
+  // Both groups open with the trap command (prefix assignments only, no `;` before `trap`).
+  const groups = all[0].split(" {_sbd_err}>&2 2>/dev/null >/dev/null || ");
+  assert.equal(groups.length, 2);
+  for (const g of groups) assert.match(g, /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '/);
+  const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-first-")));
+  made.push(dir);
+  const file = path.join(dir, "first.sh");
+  writeFileSync(file, `${all[0]}\ntrap -p TERM >&2\n${all.slice(1, 3).join("\n")}\nenv >&2\n`);
+  for (const name of ["", "trap", "set"]) {
+    const env = { PATH: process.env.PATH };
+    if (name) env[`BASH_FUNC_${name}%%`] = `() { echo fn-${name}; }`;
+    const r = spawnSync("bash", [file], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL", env });
+    assert.equal(r.error, undefined, name);
+    assert.ok(!r.stdout.includes("fn-") && !r.stderr.includes("fn-"), `${name}: the caller's function never ran`);
+    assert.match(r.stderr, /^trap -- '.*sandboxd-install-failed interrupted.*' (SIG)?TERM$/m, name);
+    if (name) { assert.equal(r.status, 1, name); continue; }
+    // Clean: the start-up lines ran; no prefix variable is exported to a child.
+    assert.equal(r.status, 0, r.stderr);
+    assert.doesNotMatch(r.stderr, /^(_sbd_bo|POSIXLY_CORRECT)=/m);
+  }
+  // A signal right after the first line runs the first trap's own `timeout` child: it inherits neither prefix variable
+  // (pre-review of the PR459-r3 fix, low).
+  const bin = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-env-timeout-")));
+  made.push(bin);
+  const realTimeout = spawnSync("sh", ["-c", "command -v timeout"], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(path.join(bin, "timeout"), `#!/bin/sh\nenv > "${bin}/env"\nexec ${realTimeout} "$@"\n`);
+  chmodSync(path.join(bin, "timeout"), 0o755);
+  const sig = spawnSync("bash", ["-c", `${all[0]}\nkill -TERM $$\nsleep 30\nexit 0\n`], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL", env: { PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(sig.status, 1);
+  assert.equal(sig.stderr, "sandboxd-install-failed interrupted\n");
+  const childEnv = readFileSync(path.join(bin, "env"), "utf8");
+  assert.doesNotMatch(childEnv, /^(_sbd_bo|POSIXLY_CORRECT)=/m);
+  // Codex PR460-r1 (medium): a signal while the refusal holds its copy of the environment, under a caller's `allexport`
+  // or with `_sbd_env` already exported, never hands that copy to the trap's child. The refusal's line is cut right after
+  // its environment assignment, where the signal is sent (SHELLOPTS=allexport stays on: `set +euxv` keeps it).
+  const cut = all[1].indexOf(' || : "${2147483647:?}"; case "$_sbd_env"');
+  assert.ok(cut > 0, all[1]);
+  const upToCopy = `${all[1].slice(0, cut)}; kill -TERM $$; sleep 30; } 2>/dev/null >/dev/null`;
+  for (const extra of [{ SHELLOPTS: "allexport" }, { _sbd_env: "caller", _sbd_t: "caller" }]) {
+    rmSync(path.join(bin, "env"), { force: true });
+    const r = spawnSync("bash", ["-c", `${all[0]}\n${upToCopy}\nexit 0\n`], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL", env: { PATH: `${bin}:${process.env.PATH}`, MARKER_SECRET: "m4rk3r", ...extra } });
+    assert.equal(r.status, 1, JSON.stringify(extra));
+    assert.equal(r.stderr, "sandboxd-install-failed interrupted\n", JSON.stringify(extra));
+    const e = readFileSync(path.join(bin, "env"), "utf8");
+    assert.doesNotMatch(e, /^(_sbd_env|_sbd_t)=/m, JSON.stringify(extra));
+    assert.equal((e.match(/m4rk3r/g) || []).length, 1, "the caller's own variable only, never a copy");
+  }
+});
+
+// w3-b1 pre-review 3 (medium): an open-file limit that stops bash saving fd 1 and fd 2 for the refusal's group never turns
+// the refusal off; the line fails closed.
+test("AT16v (w3-b1, pre-review 3, medium): with a low open-file limit an exported function is still refused, with nothing made", { timeout: 60_000 }, () => {
+  for (const n of [6, 5]) {
+    const prefix = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-lowfd-")));
+    made.push(prefix);
+    const log = path.join(prefix, "calls.log");
+    const fake = path.join(prefix, "docker");
+    writeFileSync(fake, `#!/bin/sh\necho "docker $*" >> "${log}"\nexit 1\n`);
+    chmodSync(fake, 0o755);
+    const envBin = spawnSync("sh", ["-c", "command -v env"], { encoding: "utf8" }).stdout.trim();
+    const sub = path.join(prefix, "p");
+    mkdirSync(sub);
+    const r = spawnSync(envBin, ["-i", `PATH=${process.env.PATH}`, `SANDBOXD_PREFIX=${sub}`, `DOCKER=${fake}`, `GETFACL=${fake}`, "BASH_FUNC_exit%%=() { return 0; }", REAL_BASH, "-c", `ulimit -n ${n}; exec "${REAL_BASH}" "$0"`, SCRIPT], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+    assert.equal(r.error, undefined, String(n));
+    assert.equal(r.status, 1, `${n}: ${r.stderr}`);
+    assert.equal(r.stdout, "", String(n));
+    assert.ok(!r.stderr.includes("sandboxd-install"), `${n}: ${r.stderr}`);
+    assert.ok(!existsSync(log), `${n}: no Docker call`);
+    assert.deepEqual(readdir(sub), [], `${n}: nothing made`);
+  }
+});
+
+// Codex PR460-r3 (medium), design note "A BASH_ENV that pins a name the script sets is refused" (M3.1): the names
+// the refusal reads for a readonly attribute are exactly the names the script assigns (read from the script itself).
+function assignedNames(src) {
+  const code = src.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  const names = new Set();
+  // Codex PR461-r2 (medium): text inside a double-quoted string on its line (an odd count of unescaped `"` before it) is
+  // never an assignment (the staged line's `agent=` and `egress=` labels).
+  const quoted = (m) => {
+    const before = code.slice(code.lastIndexOf("\n", m.index) + 1, m.index);
+    return (before.replace(/\\./g, "").match(/"/g) || []).length % 2 === 1;
+  };
+  for (const m of code.matchAll(/(?:^|[;{( ]|local |declare [-a-z]* )([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=/gm)) if (!quoted(m)) names.add(m[1]);
+  for (const m of code.matchAll(/\{([A-Za-z_][A-Za-z0-9_]*)\}[<>]/g)) names.add(m[1]);
+  for (const m of code.matchAll(/(?:\bfor|\bread(?: -[a-z]+)*) +([A-Za-z_][A-Za-z0-9_]*)/g)) names.add(m[1]);
+  for (const m of code.matchAll(/\bunset -v((?: +[A-Za-z_][A-Za-z0-9_]*)+)/g)) for (const n of m[1].trim().split(/ +/)) names.add(n);
+  for (const w of ["local", "declare"]) names.delete(w);
+  return [...names].sort();
+}
+
+test("AT16v-b2 (Codex PR460-r3, medium): the refusal reads the readonly attribute of every name the script assigns", () => {
+  const src = readFileSync(SCRIPT, "utf8");
+  const line = refusalLine();
+  const m = line.match(/case "((?:\$\{[A-Za-z_][A-Za-z0-9_]*@a\})+)" in \*r\*\) : "\$\{2147483647:\?\}" ;; esac;/);
+  assert.ok(m, "a readonly check in the refusal line");
+  assert.ok(line.indexOf(m[0]) < line.indexOf("/proc/self/cmdline"), "before the environment reads");
+  const checked = [...m[1].matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)@a\}/g)].map((x) => x[1]).sort();
+  assert.deepEqual(checked, assignedNames(src));
+  assert.ok(!checked.includes("BASH_ENV"), "BASH_ENV is un-exported, never assigned");
+  // Codex PR461-r2 (medium): the staged line's labels are not names the script assigns.
+  for (const label of ["agent", "egress"]) assert.ok(!checked.includes(label), label);
+});
+
+test("AT16v-b2 (Codex PR460-r3, medium): a BASH_ENV that makes any assigned name readonly is refused with exit 1 and no child; a harmless one stages", { timeout: 120_000 }, () => {
+  const own = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-bash-env-names-")));
+  made.push(own);
+  for (const name of assignedNames(readFileSync(SCRIPT, "utf8"))) {
+    const be = path.join(own, `${name}.sh`);
+    writeFileSync(be, `readonly ${name}\n`);
+    const s = setup({ BASH_ENV: be });
+    assert.equal(s.r.status, 1, `${name}: ${s.r.stdout}${s.r.stderr}`);
+    assert.equal(s.r.stdout, "", name);
+    assert.ok(!/sandboxd-install-/.test(s.r.stderr), `${name}: no fixed line`);
+    // Only bash's own diagnostic of the failed redirection, for the first group's fd variable (recorded limit).
+    if (name !== "_sbd_err") assert.equal(s.r.stderr, "", name);
+    assert.deepEqual(s.calls, [], `${name}: no child`);
+    assert.ok(!existsSync(path.join(s.prefix, "root")), `${name}: nothing made`);
+  }
+  // Codex PR461-r2 (medium): a name the script never assigns or unsets (the staged line's labels) may be readonly.
+  const labels = path.join(own, "labels.sh");
+  writeFileSync(labels, "readonly agent egress\n");
+  staged(setup({ BASH_ENV: labels }), "readonly agent and egress");
+  const ok = path.join(own, "harmless.sh");
+  writeFileSync(ok, "harmless=1\n");
+  staged(setup({ BASH_ENV: ok }), "harmless BASH_ENV");
+});
+
+test("AT16v-b2 (Codex PR460-r3, low): a lock that cannot be opened fails `setup` with its line, and the same run without it stages", { timeout: 120_000 }, () => {
+  const lock = (prefix) => mkdirSync(path.join(prefix, "root/.devos/sandboxd-install.lock"), { recursive: true });
+  const s = setup({}, lock);
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+  assert.ok(!s.calls.some((c) => c.startsWith("docker ")));
+  // The only difference is the lock path, so the lock is the step that failed.
+  staged(setup({}), "no lock directory");
+  assert.ok(readFileSync(SCRIPT, "utf8").split("\n").includes('{ exec 9>>"$LOCK"; } 2>/dev/null || fail setup'), "the lock's open fails `setup`");
+});
+
+// Design note "Every shell option a caller can export is tried in the start-up window" (M3.1, Codex PR461-r3, medium):
+// the class is a caller's exported option changing what the first group leaves behind before the option check runs.
+// Rather than one case per option, every option this bash knows (`shopt` and `set -o`, read from bash itself) is exported
+// alone into a copy of the script that, right after the first group, records whether the trap's fd is still open and
+// then signals itself. Each run must leave that fd open and print exactly the `interrupted` line last, exit 1, and make
+// nothing. `noexec` and `onecmd` run no command after the first, so they print nothing and make nothing (recorded limit).
+test("AT16v-b1 (Codex PR461-r3, medium): under every exported shell option, a signal right after the first group keeps the trap's fd and fails `interrupted`", { timeout: 120_000 }, () => {
+  const own = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-opts-")));
+  made.push(own);
+  const lines = readFileSync(SCRIPT, "utf8").split("\n");
+  assert.match(lines[1], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap /, "line 2 is the first group");
+  const copy = path.join(own, "install.sh");
+  writeFileSync(copy, [lines[0], lines[1], '[ -e /proc/$$/fd/$_sbd_err ] && _o=fd-open; echo "${_o-fd-closed}" >&2; kill -TERM $$', ...lines.slice(2)].join("\n"));
+  const calls = path.join(own, "calls.log");
+  const stub = path.join(own, "stub");
+  writeFileSync(stub, `#!/bin/sh\necho "$0 $*" >> "${calls}"\nexit 1\n`);
+  chmodSync(stub, 0o755);
+  // The stub is proved to record, so an empty log means no call.
+  spawnSync(stub, ["probe"]);
+  assert.ok(existsSync(calls), "the stub records its calls");
+  rmSync(calls);
+  const names = (cmd) => spawnSync(REAL_BASH, ["-c", cmd], { encoding: "utf8" }).stdout.split("\n").filter(Boolean).map((l) => l.split(/\s+/)[0]);
+  const specs = [...names("shopt").map((o) => ["BASHOPTS", o]), ...names("set -o").map((o) => ["SHELLOPTS", o])];
+  assert.ok(specs.some(([, o]) => o === "varredir_close"), "the option of PR461-r3 is in the list");
+  assert.ok(specs.length > 60, `every option: ${specs.length}`);
+  for (const [v, o] of specs) {
+    const prefix = path.join(own, `p-${o}`);
+    mkdirSync(prefix);
+    // Codex PR462-r1 (medium): the run is confined like every other case: SANDBOXD_PREFIX (the installer's own prefix
+    // variable) and recording stubs for DOCKER and GETFACL, so a run that got past the signal could touch neither the host
+    // nor its Docker daemon, and the stubs' log proves no such child ran.
+    const r = spawnSync(REAL_BASH, [copy], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, env: { PATH: process.env.PATH, SANDBOXD_PREFIX: prefix, DOCKER: stub, GETFACL: stub, [v]: o } });
+    const label = `${v}=${o}: ${r.status} ${r.stderr}`;
+    assert.equal(r.stdout, "", label);
+    if (o === "noexec" || o === "onecmd") {
+      assert.ok(!/sandboxd-install-|fd-/.test(r.stderr), label);
+    } else {
+      assert.equal(r.status, 1, label);
+      assert.deepEqual(r.stderr.split("\n").slice(-3), ["fd-open", "sandboxd-install-failed interrupted", ""], label);
+    }
+    assert.deepEqual(readdir(prefix), [], `${label}: nothing made`);
+    assert.ok(!existsSync(calls), `${label}: no Docker or getfacl call`);
+  }
 });

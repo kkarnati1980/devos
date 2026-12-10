@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap 'set +xu; LC_ALL=C; trap "" PIPE INT TERM HUP; { _sbd_t=$(</proc/self/environ); } 2>/dev/null || exit 1; case "$_sbd_t" in *BASH_FUNC_*) exit 1 ;; esac; _sbd_t=; { export -n SHELLOPTS BASH_XTRACEFD BASH_ENV POSIXLY_CORRECT _sbd_bo _sbd_t _sbd_env; } 2>/dev/null || true; { unset -v _sbd_t _sbd_env; } 2>/dev/null || true; case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; exec {_sbd_err}>&"$_sbd_err"; LC_ALL=C; set +euxv; } {_sbd_err}>&2 2>/dev/null >/dev/null || { _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set +euxv; } 2>/dev/null >/dev/null
+# Design note "Nothing is read before the first command but the shebang" (M3.1, Codex PR460-r2, medium): the first
+# command (the trap group above) is line 2, and every comment, the header included, comes after it. An exported `verbose`
+# echoes each line bash reads to the caller's stderr until that group's `set +euxv`; with the notes first, 10 KiB of
+# comments were echoed before the trap was armed, so a stderr pipe whose reader never drains could stall the run with no
+# trap. Now only the shebang and the trap line itself (under 1 KiB) can be echoed, less than main's 5 KiB.
+# Pre-review of the PR459-r3 fix (low): the first trap's action ignores INT, TERM and HUP before anything else it does, so
+# a second signal during its `timeout` child cannot print `interrupted` twice.
 # M3.1 c2-b-ii-a (docs/modules/M3.1.md, decisions A–D): the staging half of the sandbox launcher's installer on the DevOS
 # host, from the checked-out, D1-passed SHA (c2-b-ii-a-1b-i-s; the stop, the unit, the swap, the start and the halt are
 # c2-b-ii-a-1b-i-w's, split after the review-round limits on #430 and #434). Run as root, or by hand the same way:
@@ -21,11 +29,95 @@
 # with one exception: a caller's SHELLOPTS, BASH_XTRACEFD or BASH_ENV that is still exported after the drop below ends the
 # run with exit 1, no line and no child (design note "No child runs before the caller's settings are verified gone", M3.1).
 # A caller's exported SHELLOPTS, BASH_XTRACEFD or BASH_ENV is dropped from the environment before any child runs (AT16v).
+# Two more refusals of an unclean caller (M3.1 w3-b1, after the review-round limit on #458): any function the caller exports
+# (`BASH_FUNC_<name>%%`) ends the run like a still-exported SHELLOPTS (exit 1, no line, no child), and any shell option that a
+# clean `bash` run would not have (`$SHELLOPTS` other than the one clean string, a `$BASHOPTS` entry outside the allow-list,
+# or GLOBIGNORE set) fails `setup` before any child runs. Nothing is reset: the run refuses and names `setup`.
 # SANDBOXD_PREFIX, DOCKER and GETFACL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
+# Pre-review 2 of the PR458-r2 fix (high), design note "A caller's function never runs in place of the installer's own
+# command" (M3.1): bash imports every exported function (`BASH_FUNC_<name>%%`) before the first line, and a function named
+# `exit`, `timeout`, `trap`, `exec`, `set` or any other command takes that command's place. Shadowing cannot be closed one
+# command at a time (`builtin`, `command`, `unset` and `enable` can be shadowed too), so any imported function refuses the
+# run by constructs no function can replace: the environment is read by `$(<file)` (no command) and the run ends by a
+# failed `${…:?}` expansion (it fails while the arguments of `:` are expanded, before `:` itself, shadowed or not, could
+# run), which ends a non-interactive shell whatever `exit` and `set` are. w3-b1 pre-review (high): this was the script's
+# FIRST line (Codex PR459-r2: now second, after the first trap line run under POSIX mode), before the first trap group, because that group's `trap` and `set` are commands too, and a caller's `trap`
+# function run there could make the refusal's own variables readonly, or define aliases, and so switch the refusal off
+# (reproduced: a failed build carried on to `sandboxd-install-staged`, exit 0). The refusal's end uses no variable: the
+# expansion is of positional parameter 2147483647, which no caller and no function can set (the one variable, the
+# environment's copy, is explained below). The group's fd 2 and fd 1 are
+# /dev/null (the expansion's message, the null-byte warning, a caller's xtrace): exit 1, no line, no child. Before the
+# environment is judged, `/proc/self/cmdline` (never empty while /proc is mounted; `self`, never `$$`: in a PID namespace
+# without its own /proc, `$$` names another process whose environ cannot be read, which read back empty and passed, w3-b1
+# pre-review 2, medium; a process can always read its own) must read back non-empty, so a missing
+# /proc refuses (fail closed) while a truly empty environment (`env -i bash install-sandboxd.sh`) runs (w3-b1 pre-review,
+# low). w3-b1 pre-review 3 (medium): with an open-file limit of 6 or less bash cannot save fd 1 and fd 2 for the group and
+# skips it whole; the `||` arm then ends the run by the same failed expansion (bash's own diagnostic is the one line written),
+# so the refusal fails closed (a clean group always ends with status 0). w3-b1 pre-review 4 (high): `case` matches in the
+# locale bash took from the caller (LC_ALL, LC_CTYPE, LANG, LOCPATH); in a double-byte locale such as GBK a lead byte at the
+# end of the previous entry joins the `B` of `BASH_FUNC_` (the NULs between entries are dropped) and the match failed, so
+# the first line sets `LC_ALL=C` just after the trap (an assignment, not a command: no function can stand in; bash re-runs setlocale on it).
+# It stays C for the whole shell (children inherit it only if the caller exported LC_ALL); every fixed line and match here is ASCII. (Codex PR459-r2: the trade-off once recorded here, a signal during the reads with no trap, is gone: the trap
+# line now comes first, under POSIX mode; see its note below.)
+# Codex PR459-r1 (medium): the environment's read is checked by its own status, not by what it printed: a denied open of
+# `/proc/self/environ` alone (an LSM rule) made the substitution empty and the match passed. It is now a plain assignment
+# (a substitution's failure is the assignment's status; no command runs, and no function exists yet to stand in, since
+# nothing has run before this line) whose failure ends the run by the same failed expansion. The variable is assigned
+# here, never read from the caller (an imported value is overwritten; bash imports no `readonly` attribute), and is
+# emptied and unset before the group ends (`unset` is the builtin there: an imported function would already have ended
+# the run). `$(<file)` reports only a failed open: a file that reads back empty without error (/dev/null bind-mounted
+# over it), or a read refused after a good open, stays the recorded limit.
+# Codex PR459-r2 (2 mediums), design note "Special builtins before any caller's function" (M3.1): the trap is armed
+# first again, as AT16v requires, and the refusal below runs after it. Codex PR459-r3 (medium), design note "The first
+# command is the trap; POSIX mode comes in its own prefix" (M3.1): `_sbd_bo=$BASHOPTS` and `POSIXLY_CORRECT=y` are prefix
+# assignments of the `trap` command itself, not statements before it, so no assignment runs before the first command and
+# a signal can find no window with no trap (PR459-r3: three statement assignments ran first). Bash performs a simple
+# command's prefix assignments before it looks the command up, so the second turns on POSIX mode in time, and in POSIX
+# mode bash finds a special builtin (`trap`, `set`, `exit`, `export`, `unset`, `:`) before any function: an imported
+# `trap` or `set` function cannot stand in for them here (checked on bash 5.2 with imported `trap` and `set` functions:
+# neither runs, and the builtin's trap is set). In POSIX mode a special builtin's prefix assignments persist and are
+# exported: POSIXLY_CORRECT is unset and `_sbd_bo` un-exported on the line after the refusal, and the first trap un-exports
+# both before its own `timeout` child (pre-review of the PR459-r3 fix, low), so no child inherits either. Codex PR460-r1
+# (medium): the environment copies (`_sbd_t`, the refusal's `_sbd_env`) are exported under a caller's `allexport` (or an
+# exported name), so a signal during the refusal handed the whole environment to that child in one variable; the trap
+# now un-exports and unsets both before it, whatever line the signal interrupted.
+# `LC_ALL=C` is a plain assignment just after the trap (and the trap's action sets it first), so the refusal and the
+# trap's match run in the C locale. An inherited xtrace traces the trap line to the group's /dev/null, or, with
+# BASH_XTRACEFD above 2, to the caller's own fd: the trap's text and the caller's own `$BASHOPTS`, never an environment
+# value. `set +euxv` therefore really turns xtrace off before the environment is read (PR459-r2 (1): the read's assignment
+# was traced, values included, to a caller's BASH_XTRACEFD). A signal in the window before the refusal runs this trap:
+# it turns xtrace off, reads the environment by its own status, and ends with exit 1, no line and no external command, if the read
+# fails or any function was imported (`timeout` and `[` are not special builtins); otherwise it writes the fixed line.
+# POSIX mode is turned off just after the refusal (an exported posix mode would make a failed `exec` redirection end
+# the shell with no line), and POSIXLY_CORRECT is unset so no child inherits it.
+# Codex PR460-r3 (medium), design note "A BASH_ENV that pins a name the script sets is refused" (M3.1): a BASH_ENV file runs before line 1 and can mark readonly a name this script assigns, which turned a run that
+# staged into a silent end. The run now refuses that caller on purpose: the refusal below first reads the readonly attribute of every name the script assigns or
+# unsets by name (`${name@a}`, parameter expansion, no command; the list is checked against the script by the test) and refuses the run
+# (exit 1, no line, no child) if any is readonly. Before it, a readonly `_sbd_bo` or `LC_ALL` already ends the shell at the
+# first line (a failed assignment in POSIX mode, exit 1, no line, no child), a readonly `_sbd_err` skips the first group
+# (its second arm runs), and a readonly POSIXLY_CORRECT leaves POSIX mode off; each of those ends here too. BASH_ENV itself
+# is not on the list (it is only un-exported, never assigned, so a readonly BASH_ENV still stages, AT16v PR456-r1).
+# Recorded limits (pre-review of this fix): a signal between the first line and this check runs the first trap, which
+# prints its true `interrupted` line; a readonly `_` or a readonly DOCKER_*/BUILDX_*/BUILDKIT_* name ends the run with
+# bash's own diagnostic and nothing made; and a BASH_ENV file can still define functions or aliases, disable builtins
+# (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
+# The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
+# xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${SELF_DIR@a}${SRC@a}${STAGE@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+# POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
+# Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
+# not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
+# bash started (`_sbd_bo`, an assignment; an imported value is overwritten), `inherit_errexit` is turned off here unless
+# that saved string names it, and the option check below judges the saved string, so every option the caller set still
+# fails `setup` as before. (low, recorded limit) A
+# caller's BASH_ENV file runs before line 1 and can define aliases, which POSIX mode expands on the lines up to here; an
+# alias that keeps POSIX mode on is still caught by the `$SHELLOPTS` check below (`setup`), and BASH_ENV is the caller's
+# own code anyway (it can also define functions no environment read sees; not new here).
+{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null
 # Codex PR442-r1 and PR453-r4 (medium), design note "A guard is armed, and a read is checked, before the step it guards"
-# (M3.1): the script's first command arms a self-contained trap (no function needed), so a signal before `fail` exists,
+# (M3.1): the script's first line (Codex PR459-r2, under POSIX mode, before the refusal) arms a self-contained trap (no function needed), so a signal before `fail` exists,
 # during the start-up steps below, still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a
 # dead stderr changes nothing; pre-review low). The trap shares its group with `set +xv` only (an exported `verbose` echoes only the
 # lines read before it): the group's own fd 2 and fd 1 are /dev/null, so a caller's exported xtrace traces neither command
@@ -34,14 +126,14 @@
 # exported errexit and nounset until `set -euo pipefail` below (Codex PR456-r1, low 2). Codex PR456-r1 (low 1): the trap's
 # line goes to a new fd that bash allocates for the group (`{_sbd_err}>&2`, 10 or above, never one the caller holds) and
 # that stays open after it, the real stderr, so no window (in the group, or before `exec 8>&2`) writes to a caller's fd 8;
-# the trap writes nothing when that dup failed (closed stderr). Codex PR444-r2: the line is written like every other one, by a time-limited external `printf` (the
+# the trap writes nothing when that dup failed (closed stderr). Codex PR461-r3 (medium): inside the group, `exec {_sbd_err}>&"$_sbd_err"` remakes that fd with `exec`, because an
+# exported `varredir_close` closes a group's `{var}` fd when the group ends; the AT16v-b1 option case tries every option. Codex PR444-r2: the line is written like every other one, by a time-limited external `printf` (the
 # inner group's own fd 2, and so the shell's job-status line, is /dev/null), so a full stderr pipe cannot hold a signalled
 # run either. No line the installer prints is a builtin write. The `fail` trap below replaces it. With a closed stderr
 # bash itself opens the script read-only as fd 2, so the group's dup succeeds and the trap's write simply fails (no line,
 # there is no stderr); if the dup ever fails, the second group arms the same trap without a line: exit 1 holds either
-# way. `+o posix` (pre-review of the PR456-r1 fix, low): an exported posix mode would make a failed `exec` redirection
+# way. `+o posix` (pre-review of the PR456-r1 fix, low; now the line just after the refusal): an exported posix mode would make a failed `exec` redirection
 # (the lock) end the shell with no fixed line.
-{ trap 'trap "" PIPE; set +u; { export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; } 2>/dev/null || true; case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +euxv +o posix; } {_sbd_err}>&2 2>/dev/null >/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +euxv +o posix; } 2>/dev/null >/dev/null
 # Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
 # has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own stderr is duplicated
 # once, here, as fd 8, and `say` and the first trap write only to it (best effort: a closed stderr leaves no fd 8).
@@ -82,9 +174,14 @@ say() { { timeout --kill-after=1 5 printf '%s\n' "$1" >&8; } 2>/dev/null || true
 # Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
 fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; exit 1; }
 # Design note "One boundary for signals, one rule for paths" (a), after Codex PR437-r3 (1) and PR442-r1: the failing trap is
-# armed as the script's first action, before any path, variable or environment step and before the lock, so no step of the installer runs outside a trap that prints a
+# armed as the script's first action after the imported-function refusal, before any path, variable or environment step and before the lock, so no step of the installer runs outside a trap that prints a
 # fixed line. It is never held or re-armed (design note "Cleanup is named before the step that makes it, and runs where
 # no signal can stop it", below).
+# Codex PR459-r1 (medium): FUNCNEST (and BASH_COMPAT) is checked here, after `fail` is defined and before the trap that
+# calls it is armed, so no signal ever runs `fail` under a caller's nesting limit (with FUNCNEST=1 the trap's `fail` lost
+# its `say` call and its `exit 1`, and the run reached the later refusal). Until this line a signal runs the first,
+# self-contained trap, which calls no function. See the option check below for why each is refused.
+case "${FUNCNEST+x}${BASH_COMPAT+x}" in "") ;; *) unset -v FUNCNEST; fail setup ;; esac
 trap 'fail interrupted' INT TERM HUP
 # Design note "The shell never writes to stderr" (Codex PR444-r3, after PR444-r1, its pre-review and PR444-r2): from here
 # on the shell's own fd 2 is /dev/null, so nothing bash writes by itself (a job-status line for a signalled child, an
@@ -92,6 +189,33 @@ trap 'fail interrupted' INT TERM HUP
 # (a time-limited external `printf`) writes there. `say`, `fail` and the failing trap are armed above, before this line, so
 # no signal finds a trap whose line would go to /dev/null.
 exec 2>/dev/null || true
+
+# Design note "The shell's options are a fixed set, read back whole, never a list of known-bad ones" (M3.1, w3-b1; removes the
+# class that Codex PR458-r2 (1), the pre-reviews of its fix and PR458-r3 each hit one member of: `failglob`, `noglob`,
+# `nocasematch`, a shadowed `shopt`, `noclobber`). A caller can export SHELLOPTS (every `set -o` option) and BASHOPTS (every
+# `shopt` option); bash turns each named option on before the first line, and un-exporting the name later leaves it on.
+# Here, before any child and before any path is used, the whole option state is compared with a clean run's, by parameter
+# expansion and `case` only (no command, so no caller's function can stand in for a check; the imported-function refusal
+# above is first anyway). (a) `$SHELLOPTS` must be exactly the string bash gives a clean `bash script` after the start-up
+# above (`set +euxv +o posix`, then `set -euo pipefail`): any other `set -o` option (`noclobber`, `noglob`,
+# `notify`, `physical`, `privileged`, `keyword`, `allexport`, …;
+# `noexec` and `onecmd` act before any line can check them and stay the recorded limits of the PR456 pre-reviews) fails `setup`, with no list to keep. (b) Every
+# `$BASHOPTS` entry must be one a clean non-interactive bash 4.4–5.2 has on by default; each allowed name is removed from
+# the colon-framed string and anything left (`failglob`, `nullglob`, `dotglob`, `extglob`, `globstar`, `nocaseglob`,
+# `nocasematch`, `extdebug`, `lastpipe`, `inherit_errexit`, …) fails `setup`. (c) GLOBIGNORE set fails `setup`.
+# Limit: a bash release that turns a new `shopt` option on by default is refused (`setup`, nothing made) until it is added
+# to the allow-list; the refusal is fail-closed and names its step.
+# w3-b1 pre-review (medium): bash also imports FUNCNEST (a function nesting limit: with FUNCNEST=1 the call from `fail` to
+# `say` aborts `fail` before its `exit 1`, so every failure carried on to a success line) and BASH_COMPAT (a compatibility
+# level that `$BASHOPTS` does not show above 4.4). Either set fails `setup`; FUNCNEST is dropped first (a builtin, no
+# function runs before it) so that `fail` itself can run. That check sits just before `trap 'fail interrupted'` above
+# (Codex PR459-r1), so neither the trap nor any refusal here ever calls `fail` under it.
+case "$SHELLOPTS" in braceexpand:errexit:hashall:interactive-comments:nounset:pipefail) ;; *) fail setup ;; esac
+_sbd_b=":$_sbd_bo:"
+for _sbd_o in checkwinsize cmdhist complete_fullquote extquote force_fignore globasciiranges globskipdots hostcomplete interactive_comments patsub_replacement progcomp promptvars sourcepath; do _sbd_b="${_sbd_b//:$_sbd_o:/:}"; done
+case "$_sbd_b" in :|::) ;; *) fail setup ;; esac
+case "${GLOBIGNORE+x}" in x) fail setup ;; esac
+unset -v _sbd_b _sbd_o _sbd_bo
 
 # Base images, resolved in CI on 8 Dec 2026 (M3.1 build record, c2-b-ii-a): multi-arch index digests.
 readonly NODE_SLIM='node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb'
