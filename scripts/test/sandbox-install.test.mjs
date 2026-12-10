@@ -734,7 +734,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // The first trap un-exports all three, then re-reads them, before its own child (Codex PR456-r3, medium).
   // Codex PR459-r2: before anything else the trap turns xtrace off and, while a function may still be imported, ends with
   // exit 1 and no child (a failed read included).
-  assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'set \+xu; LC_ALL=C; trap "" PIPE; \{ _sbd_t=\$\(<\/proc\/self\/environ\); \} 2>\/dev\/null \|\| exit 1; case "\$_sbd_t" in \*BASH_FUNC_\*\) exit 1 ;; esac; _sbd_t=; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV POSIXLY_CORRECT _sbd_bo; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
+  assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'set \+xu; LC_ALL=C; trap "" PIPE; \{ _sbd_t=\$\(<\/proc\/self\/environ\); \} 2>\/dev\/null \|\| exit 1; case "\$_sbd_t" in \*BASH_FUNC_\*\) exit 1 ;; esac; _sbd_t=; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV POSIXLY_CORRECT _sbd_bo _sbd_t _sbd_env; \} 2>\/dev\/null \|\| true; \{ unset -v _sbd_t _sbd_env; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
   // Nothing before `set -euo pipefail` arms another trap.
   assert.ok(!code.slice(1, code.indexOf("set -euo pipefail")).some((l) => /^\s*\{?\s*trap /.test(l)));
 });
@@ -1171,6 +1171,21 @@ test("AT16v-b1 (Codex PR459-r3): the first command is the trap, with POSIX mode 
   assert.equal(sig.stderr, "sandboxd-install-failed interrupted\n");
   const childEnv = readFileSync(path.join(bin, "env"), "utf8");
   assert.doesNotMatch(childEnv, /^(_sbd_bo|POSIXLY_CORRECT)=/m);
+  // Codex PR460-r1 (medium): a signal while the refusal holds its copy of the environment, under a caller's `allexport`
+  // or with `_sbd_env` already exported, never hands that copy to the trap's child. The refusal's line is cut right after
+  // its environment assignment, where the signal is sent (SHELLOPTS=allexport stays on: `set +euxv` keeps it).
+  const cut = all[1].indexOf(' || : "${2147483647:?}"; case "$_sbd_env"');
+  assert.ok(cut > 0, all[1]);
+  const upToCopy = `${all[1].slice(0, cut)}; kill -TERM $$; sleep 30; } 2>/dev/null >/dev/null`;
+  for (const extra of [{ SHELLOPTS: "allexport" }, { _sbd_env: "caller", _sbd_t: "caller" }]) {
+    rmSync(path.join(bin, "env"), { force: true });
+    const r = spawnSync("bash", ["-c", `${all[0]}\n${upToCopy}\nexit 0\n`], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL", env: { PATH: `${bin}:${process.env.PATH}`, MARKER_SECRET: "m4rk3r", ...extra } });
+    assert.equal(r.status, 1, JSON.stringify(extra));
+    assert.equal(r.stderr, "sandboxd-install-failed interrupted\n", JSON.stringify(extra));
+    const e = readFileSync(path.join(bin, "env"), "utf8");
+    assert.doesNotMatch(e, /^(_sbd_env|_sbd_t)=/m, JSON.stringify(extra));
+    assert.equal((e.match(/m4rk3r/g) || []).length, 1, "the caller's own variable only, never a copy");
+  }
 });
 
 // w3-b1 pre-review 3 (medium): an open-file limit that stops bash saving fd 1 and fd 2 for the refusal's group never turns
