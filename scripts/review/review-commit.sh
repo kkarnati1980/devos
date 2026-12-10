@@ -28,6 +28,7 @@
 # M0.3 verdict schema; stores /root/.devos/verdicts/<sha>.json. Exit 0 = PASS, 2 = CHANGES_REQUESTED.
 # Repo access: read-only deploy key /root/.ssh/devos_ro. Run from a copy outside the work tree
 # (it checks out other commits): /root/.devos/bin/review-commit.sh
+# v1.0.7 (DEVOS-294, KK, 9 Dec 2026): the prompt carries the severity calibration (function `severity_calibration`); see decision 0041.
 set -euo pipefail
 
 DIR=/root/.devos
