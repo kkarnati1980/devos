@@ -156,7 +156,8 @@ echo "systemctl $*" >> "${log}"
 [ "$1" = "$SYSTEMCTL_FAIL" ] && exit 1
 if [ "$1" = is-active ]; then
   if [ -e "${dir}/active" ]; then st=active; else [ "$IS_ACTIVE" = none ] && exit 1; st="\${IS_ACTIVE:-inactive}"; fi
-  printf '%s\n' "$st"; [ "$st" = active ] && exit 0; exit 3
+  # IS_ACTIVE_RC (Codex PR458-r1 (1)): the query prints its word and then ends with this status (124: timed out).
+  printf '%s\n' "$st"; [ -n "$IS_ACTIVE_RC" ] && exit "$IS_ACTIVE_RC"; [ "$st" = active ] && exit 0; exit 3
 fi
 # FAIL_LATE_RELOAD: a reload after the unit file is gone fails; a reload that works then marks the unit unloadable.
 if [ "$1" = daemon-reload ] && [ ! -e "${path.join(prefix, "etc/systemd/system/devos-sandboxd.service")}" ] && [ -e "${dir}/enabled" ]; then [ -n "$FAIL_LATE_RELOAD" ] && exit 1; touch "${dir}/reloaded"; [ -n "$ACTIVE_AFTER_HALT" ] && touch "${dir}/active"; fi
@@ -783,10 +784,11 @@ test("AT16s (pre-review of the #442 replacement, medium 1): a signal that reache
   assert.ok(assigns.length >= 8, `${assigns.length}`);
   // 1b-i-w: a read whose failure is itself an answer says so on its own line (`|| load=unanswered`, `|| true` for an
   // `is-active` whose non-zero status is an answer, or its status kept as `rc`); none can end the run through `set -e`.
+  // Codex PR458-r1 (1): an `is-active` read is never `|| true` any more: its status is kept as `rc` and checked with it.
   // Pre-review of w3-b (low): only the stop proof's and the put-back's named reads may treat a failure as an answer.
   for (const l of assigns) {
     if (/\|\| (fail [a-z-]+|return 1)/.test(l)) continue;
-    assert.match(l, /^\s*(state="\$\(.*\|\| true|load="\$\(.*\|\| load=unanswered|got="\$\(.*\|\| got=""|.*; rc=\$\?)$/, l);
+    assert.match(l, /^\s*(load="\$\(.*\|\| load=unanswered|got="\$\(.*\|\| got=""|.*; rc=\$\?)$/, l);
   }
 });
 
@@ -849,9 +851,9 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
     const bare = l.replace(/timeout --kill-after=1 5 printf/g, "");
     if (!/\bprintf\b/.test(bare)) continue;
     // 1b-i-w: the safe forms, none of which can block: a sentinel `printf x` inside `$(…)` (`realpath`/`readlink`); a short
-    // `printf` piped into the installer's own `cmp -s -`; a `printf` into a regular `.tmp` file; and a function's answer
+    // `printf` piped into the installer's own `cmp -s -`; a `printf` into the drop-in's `mktemp` file (Codex PR458-r1 (2)); and a function's answer
     // (`digest`, `live`) whose function is only ever called inside `$(…)` (checked below).
-    const safe = [/\$\((realpath -e|readlink) "[^"]+" 2>\/dev\/null 8>&- 9>&- && printf x\)/, /printf '[^']*' [^|>]*\| cmp -s - /, /printf '[^']*'( "\$[A-Z_]+")+ > "\$[A-Z_]+\.tmp"/, /^  printf '%s' "\$pick"$/, /^  printf '%s %s' "\$pid" "\$inv"$/];
+    const safe = [/\$\((realpath -e|readlink) "[^"]+" 2>\/dev\/null 8>&- 9>&- && printf x\)/, /printf '[^']*' [^|>]*\| cmp -s - /, /printf '[^']*'( "\$[A-Z_]+")+ > "\$DROPIN_TMP" /, /^  printf '%s' "\$pick"$/, /^  printf '%s %s' "\$pid" "\$inv"$/];
     assert.ok(safe.some((re) => re.test(l)), l);
   }
   // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
@@ -1290,7 +1292,9 @@ test("c2-b-ii-a-1b (Codex PR426-r3): a failure after the start halts: stopped, d
 });
 
 test("c2-b-ii-a-1b (Codex PR424-r1 (4)): a stop that is not proved halts before the swap; a halt that cannot prove its stop keeps every tag and says so", { timeout: 120_000 }, () => {
-  for (const env of [{ SYSTEMCTL_FAIL: "stop" }, { IS_ACTIVE: "none" }, { IS_ACTIVE: "unknown-state" }, { IS_ACTIVE: "deactivating" }, { IS_ACTIVE: "active" }]) {
+  // Codex PR458-r1 (1): an `inactive` or `failed` answer whose query timed out (124), was killed (137) or failed (1) is unproved.
+  for (const env of [{ SYSTEMCTL_FAIL: "stop" }, { IS_ACTIVE: "none" }, { IS_ACTIVE: "unknown-state" }, { IS_ACTIVE: "deactivating" }, { IS_ACTIVE: "active" },
+    { IS_ACTIVE_RC: "124" }, { IS_ACTIVE: "failed", IS_ACTIVE_RC: "137" }, { IS_ACTIVE_RC: "1" }, { IS_ACTIVE_RC: "0" }]) {
     const tag = JSON.stringify(env);
     const { r, calls, root, unit } = setup(env, seedPrevious);
     assert.equal(r.status, 1, tag);
@@ -1889,3 +1893,58 @@ function recordingTimeout() {
   return bin;
 }
 // An exported function that shadows `export` makes the drop fail, so the three stay exported.
+
+test("AT16w (Codex PR458-r1 (2)): a link or FIFO at the drop-in's old fixed `.tmp` path is never followed or opened; no temp file is left", { timeout: 120_000 }, () => {
+  const plant = (prefix) => {
+    seedPrevious(prefix);
+    const d = path.dirname(path.join(prefix, DROPIN_REL));
+    mkdirSync(d, { recursive: true });
+    writeFileSync(path.join(prefix, "victim"), "untouched");
+    symlinkSync(path.join(prefix, "victim"), path.join(d, "50-devos-install.conf.tmp"));
+    assert.equal(spawnSync("mkfifo", [path.join(d, "fifo.tmp")]).status, 0);
+  };
+  const left = (s) => readdir(path.dirname(path.join(s.prefix, DROPIN_REL))).filter((n) => n.startsWith("50-devos-install.conf.") && n !== "50-devos-install.conf.tmp");
+  const t0 = Date.now();
+  const ok = setup({}, plant);
+  assert.equal(ok.r.status, 0, ok.r.stderr);
+  assert.ok(Date.now() - t0 < 30_000);
+  assert.equal(readFileSync(path.join(ok.prefix, "victim"), "utf8"), "untouched");
+  const b = `/root/.devos/sandbox/builds/${installed(ok, "planted")}`;
+  assert.equal(readFileSync(path.join(ok.dir, "dropin-at-start"), "utf8"),
+    `[Service]\nExecStart=\nExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock ${b}/node ${b}/app/dist/sandboxd-main.js\nRestart=no\nRestartForceExitStatus=\n`);
+  assert.deepEqual(left(ok), []);
+  // A halt after the drop-in was written leaves no temp file either, and still never writes through the link.
+  const halted = setup({ START_EXITS: "1" }, plant);
+  assert.equal(halted.r.stderr, "sandboxd-install-failed start-exited\nsandboxd-install-halted\n");
+  assert.equal(readFileSync(path.join(halted.prefix, "victim"), "utf8"), "untouched");
+  assert.deepEqual(left(halted), []);
+  // By source: the drop-in is written only into the `mktemp` file, and no redirection writes to a fixed `.tmp` path.
+  const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  assert.ok(src.some((l) => /^DROPIN_TMP="\$\(mktemp "\$DROPIN\.XXXXXXXX" 2>\/dev\/null 8>&- 9>&-\)" \|\| fail unit$/.test(l)));
+  for (const l of src) assert.ok(!/>\s*"[^"]*\.tmp"/.test(l), l);
+});
+
+test("AT16w (Codex PR458-r1 (3)): a previous `current` whose target starts with `-` is put back as that target, never read as an option", { timeout: 120_000 }, () => {
+  const s = setup({ RESTART_AT_SWITCH: "1" }, (prefix) => {
+    seedPrevious(prefix);
+    const cur = path.join(prefix, "root/.devos/sandbox/current");
+    rmSync(cur);
+    symlinkSync(`-n${PREV}`, cur);
+  });
+  assert.equal(s.r.status, 1, s.r.stderr);
+  assert.equal(s.r.stderr, "sandboxd-install-failed start-exited\nsandboxd-install-halted\n");
+  assert.equal(readlinkSync(path.join(s.root, "current")), `-n${PREV}`);
+  // By source: every `ln` takes `--`, and the prefix every other path is built from is empty or absolute.
+  const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  const lns = src.filter((l) => /(^|[\s{&])ln -/.test(l));
+  assert.equal(lns.length, 3);
+  for (const l of lns) for (const m of l.matchAll(/\bln (-[a-zA-Z]+ )+(\S+)/g)) assert.equal(m[2], "--", l);
+  assert.ok(src.includes('case "$P" in ""|/*) ;; *) fail setup ;; esac'));
+  // A relative prefix (one that could start with `-`) is refused with `setup` before anything is made or run.
+  for (const bad of ["-rel", "rel/x"]) {
+    const r = setup({ SANDBOXD_PREFIX: bad });
+    assert.equal(r.r.status, 1, bad);
+    assert.equal(r.r.stderr, "sandboxd-install-failed setup\n", bad);
+    assert.deepEqual(r.calls, [], bad);
+  }
+});

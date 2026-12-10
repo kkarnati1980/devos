@@ -111,6 +111,10 @@ BUSCTL="${BUSCTL:-busctl}"
 SOCKET_WAIT="${SANDBOXD_SOCKET_WAIT:-1800}"
 # Design note "No line the installer prints can block": the fixed line goes through `fail` (and so `say`), not a builtin write.
 [[ "$SOCKET_WAIT" =~ ^(0|[1-9][0-9]{0,5})$ ]] || fail setup
+# Codex PR458-r1 (3), design note "No path operand can be read as an option": every path the installer passes to `rm`,
+# `mv` or `ln` is built from `$P`, which is empty or absolute, so it starts with `/`. The one operand read from disk (the
+# previous `current` link's target) and every `ln` take `--` before their operands.
+case "$P" in ""|/*) ;; *) fail setup ;; esac
 SOCKET="$P/run/devos-sandbox/sandbox.sock"
 UNIT="$P/etc/systemd/system/devos-sandboxd.service"
 WANTS="$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"
@@ -144,15 +148,21 @@ export DOCKER_HOST="unix:///var/run/docker.sock"
 d() { local t="$1"; shift; timeout --kill-after=10 "$t" "$DOCKER" "$@" 8>&- 9>&-; }
 sc() { timeout --kill-after=10 120 "$SYSTEMCTL" "$@" >/dev/null 2>&1 8>&- 9>&-; }
 # The stop is proved: a unit that is not loaded and not running needs none; otherwise `stop` must leave it inactive or failed.
+# Codex PR458-r1 (1), design note "A guard is armed, and a read is checked, before the step it guards": an `is-active`
+# answer counts only with its own exit status (3, or 4 for a unit systemd does not know, with `inactive` or `failed`). A
+# query that timed out or was killed (124, 137) or failed in any other way is unproved, even when it printed a word first.
+down() {
+  local s rc
+  s="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null 8>&- 9>&-)"; rc=$?
+  case "$rc:$s" in 3:inactive|3:failed|4:inactive|4:failed) return 0 ;; *) return 1 ;; esac
+}
 stopped() {
-  local load state
+  local load
   load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null 8>&- 9>&-)" || load=unanswered
   load="${load//[^a-z-]/}"
-  state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null 8>&- 9>&-)" || true
-  if [ "$load" = not-found ]; then case "$state" in inactive|failed) return 0 ;; esac; fi
+  if [ "$load" = not-found ] && down; then return 0; fi
   sc stop devos-sandboxd || return 1
-  state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null 8>&- 9>&-)" || true
-  case "$state" in inactive|failed) return 0 ;; *) return 1 ;; esac
+  down
 }
 # Design note "A failed install never starts anything" (AT16b), as 1b-i-w keeps it: every failure after the stop stops the
 # unit, disables it and removes the unit, its wants link and the proof drop-in, then reports whether that was proved.
@@ -162,21 +172,18 @@ halt() {
   trap '' INT TERM HUP
   HALT=0
   set +e
-  local stop_ok=0 load rc state
+  local stop_ok=0 load rc
   # Codex PR453-r1 (1), design note "Every proof is read after the last change it depends on": the first stop is proved
   # while the unit and the proof drop-in are still loadable, so a dependency could start the launcher again before their
   # removal and reload. The stop is therefore proved a second time, after the last reload, and only then are this
   # install's build and tags released (INSTALLED=0) or the halt reported as clean.
   stopped && stop_ok=1
   sc disable devos-sandboxd
-  { rm -f "$UNIT" "$UNIT.tmp" "$WANTS" "$DROPIN" "$DROPIN.tmp" 8>&- 9>&-; } 2>/dev/null
+  { rm -f "$UNIT" "$UNIT.tmp" "$WANTS" "$DROPIN" ${DROPIN_TMP:+"$DROPIN_TMP"} 8>&- 9>&-; } 2>/dev/null
   sc daemon-reload
   load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null 8>&- 9>&-)"; rc=$?
   [ "$rc" = 0 ] || load=unanswered
-  if [ "$stop_ok" = 1 ]; then
-    state="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null 8>&- 9>&-)" || true
-    case "$state" in inactive|failed) ;; *) stop_ok=0 ;; esac
-  fi
+  if [ "$stop_ok" = 1 ]; then down || stop_ok=0; fi
   # Same note (Codex PR450-r3 (2)): `halted` also needs the proof drop-in proved gone (a link included), so a drop-in the
   # removal could not take (a directory at its path) is never reported as a clean halt.
   # Codex PR453-r3 (1): this install's build and tags are released (INSTALLED=0) only on that same whole proof. A removal
@@ -195,6 +202,7 @@ halt() {
 INSTALLED=0
 KEEP=0
 EXTRACT=""
+DROPIN_TMP=""
 
 [ -n "$P" ] || [ "$(id -u 8>&- 9>&-)" -eq 0 ] || fail not-root
 # Pre-review of the PR424-r2 fix (low 2): every step has a failure handler, so every failure prints its fixed line.
@@ -412,9 +420,14 @@ NEWB="/root/.devos/sandbox/builds/$BUILD"
 # Pre-review of PR453 round 2 (medium): once the drop-in may be written, a dependency, timer or operator start runs this
 # build, so its directory and tags are kept (INSTALLED) from here on unless the halt proves the stop after its last reload.
 INSTALLED=1
-{ mkdir -p "$(dirname "$DROPIN" 8>&- 9>&-)" 8>&- 9>&- \
-  && printf '[Service]\nExecStart=\nExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock %s/node %s/app/dist/sandboxd-main.js\nRestart=no\nRestartForceExitStatus=\n' "$NEWB" "$NEWB" > "$DROPIN.tmp" \
-  && mv -fT "$DROPIN.tmp" "$DROPIN" 8>&- 9>&-; } 2>/dev/null || fail unit
+# Codex PR458-r1 (2): the drop-in's temp file is made by `mktemp` (a new regular file, created exclusively, with a name
+# systemd never loads because it does not end in `.conf`), so a link or FIFO planted at a fixed `.tmp` path is never
+# followed or opened. It is filled, given mode 0644 and only then renamed over the drop-in; the halt removes it too.
+{ mkdir -p "$(dirname "$DROPIN" 8>&- 9>&-)" 8>&- 9>&-; } 2>/dev/null || fail unit
+DROPIN_TMP="$(mktemp "$DROPIN.XXXXXXXX" 2>/dev/null 8>&- 9>&-)" || fail unit
+{ [ -f "$DROPIN_TMP" ] && [ ! -L "$DROPIN_TMP" ] \
+  && printf '[Service]\nExecStart=\nExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock %s/node %s/app/dist/sandboxd-main.js\nRestart=no\nRestartForceExitStatus=\n' "$NEWB" "$NEWB" > "$DROPIN_TMP" \
+  && chmod 0644 "$DROPIN_TMP" 8>&- 9>&- && mv -fT "$DROPIN_TMP" "$DROPIN" 8>&- 9>&-; } 2>/dev/null || fail unit
 sc daemon-reload || fail daemon-reload
 # The restart policy is read back by name before the start (PR432-r1 (1)): exactly one `Restart=no` and an empty
 # `RestartForceExitStatus=`.
@@ -528,7 +541,7 @@ elif [ -e "$CUR" ]; then
   # Pre-review of #447 (nit): a `current` that is a regular file (not a link) is not lost by the put-back: it is kept as a hard
   # link, `current.keep`, until the switch is proved, and the put-back renames it back. Any other kind of entry (a directory)
   # is refused here, before the switch, with nothing changed.
-  { [ -f "$CUR" ] && ln -T "$CUR" "$CUR.keep" 8>&- 9>&-; } 2>/dev/null || fail current
+  { [ -f "$CUR" ] && ln -T -- "$CUR" "$CUR.keep" 8>&- 9>&-; } 2>/dev/null || fail current
   SAVED=1
 fi
 # Pre-review 2 of 1b-i-w (medium 2): the put-back is checked like the switch. It runs with every step's failure caught
@@ -548,7 +561,7 @@ unswitch() {
     fi
     { [ -f "$CUR" ] && [ ! -L "$CUR" ] && [ ! -e "$CUR.keep" ]; } || { KEEP=1; return 1; }
   elif [ -n "$PREV_CUR" ]; then
-    { rm -f "$CUR.tmp" 8>&- 9>&- && ln -s "$PREV_CUR" "$CUR.tmp" 8>&- 9>&- && mv -fT "$CUR.tmp" "$CUR" 8>&- 9>&-; } 2>/dev/null || true
+    { rm -f "$CUR.tmp" 8>&- 9>&- && ln -s -- "$PREV_CUR" "$CUR.tmp" 8>&- 9>&- && mv -fT "$CUR.tmp" "$CUR" 8>&- 9>&-; } 2>/dev/null || true
     got="$(readlink "$CUR" 2>/dev/null 8>&- 9>&- && printf x)" || got=""
     [ "$got" = "$PREV_CUR"$'\n'x ] || { KEEP=1; return 1; }
   else
@@ -557,7 +570,7 @@ unswitch() {
   fi
   STAGE="$ROOT/builds/$BUILD"
 }
-{ rm -f "$CUR.tmp" 8>&- 9>&- && ln -s "builds/$BUILD" "$CUR.tmp" 8>&- 9>&- && mv -fT "$CUR.tmp" "$CUR" 8>&- 9>&-; } 2>/dev/null || { unswitch || fail current-unproven; fail current; }
+{ rm -f "$CUR.tmp" 8>&- 9>&- && ln -s -- "builds/$BUILD" "$CUR.tmp" 8>&- 9>&- && mv -fT "$CUR.tmp" "$CUR" 8>&- 9>&-; } 2>/dev/null || { unswitch || fail current-unproven; fail current; }
 cur="$(readlink "$CUR" 2>/dev/null 8>&- 9>&- && printf x)" && [ "$cur" = "builds/$BUILD"$'\n'x ] || { unswitch || fail current-unproven; fail current; }
 # Codex PR450-r1 (2): `Restart=always` is back before the switch, so a restart between the last check above and the switch
 # would run the previous `current`. The proved invocation is therefore proved still serving after the switch, by state
