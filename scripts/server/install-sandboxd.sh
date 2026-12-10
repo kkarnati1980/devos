@@ -17,27 +17,61 @@
 # link, prints `sandboxd-install-staged agent=<digest> egress=<digest>` and exits 0, and its EXIT trap removes the build
 # directory, the extraction container and this install's own tags (nothing ever ran from them).
 # Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
-# Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker.
+# Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker,
+# with one exception: a caller's SHELLOPTS, BASH_XTRACEFD or BASH_ENV that is still exported after the drop below ends the
+# run with exit 1, no line and no child (design note "No child runs before the caller's settings are verified gone", M3.1).
+# A caller's exported SHELLOPTS, BASH_XTRACEFD or BASH_ENV is dropped from the environment before any child runs (AT16v).
 # SANDBOXD_PREFIX, DOCKER and GETFACL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
-# Codex PR442-r1: the very first command arms a self-contained trap (no function needed), so a signal before `fail` exists
-# still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a dead stderr changes nothing; pre-review low); the
-# `fail` trap below replaces it. Codex PR444-r2: its line is written like every other one, by a time-limited external
-# `printf` (fd 3 carries stderr into the group, whose own fd 2, and so the shell's job-status line, is /dev/null), so a
-# full stderr pipe cannot hold a signalled run either. No line the installer prints is a builtin write.
-trap 'trap "" PIPE; { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&3; } 3>&2 2>/dev/null || true; exit 1' INT TERM HUP
+# Codex PR442-r1 and PR453-r4 (medium), design note "A guard is armed, and a read is checked, before the step it guards"
+# (M3.1): the script's first command arms a self-contained trap (no function needed), so a signal before `fail` exists,
+# during the start-up steps below, still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a
+# dead stderr changes nothing; pre-review low). The trap shares its group with `set +xv` only (an exported `verbose` echoes only the
+# lines read before it): the group's own fd 2 and fd 1 are /dev/null, so a caller's exported xtrace traces neither command
+# to the real stderr (pre-review of #447, low 3), nor to stdout when an exported BASH_XTRACEFD names fd 1 (Codex PR456-r1,
+# medium: bash writes its trace to that fd number, which the group points at /dev/null). Its `set +euxv` also drops an
+# exported errexit and nounset until `set -euo pipefail` below (Codex PR456-r1, low 2). Codex PR456-r1 (low 1): the trap's
+# line goes to a new fd that bash allocates for the group (`{_sbd_err}>&2`, 10 or above, never one the caller holds) and
+# that stays open after it, the real stderr, so no window (in the group, or before `exec 8>&2`) writes to a caller's fd 8;
+# the trap writes nothing when that dup failed (closed stderr). Codex PR444-r2: the line is written like every other one, by a time-limited external `printf` (the
+# inner group's own fd 2, and so the shell's job-status line, is /dev/null), so a full stderr pipe cannot hold a signalled
+# run either. No line the installer prints is a builtin write. The `fail` trap below replaces it. With a closed stderr
+# bash itself opens the script read-only as fd 2, so the group's dup succeeds and the trap's write simply fails (no line,
+# there is no stderr); if the dup ever fails, the second group arms the same trap without a line: exit 1 holds either
+# way. `+o posix` (pre-review of the PR456-r1 fix, low): an exported posix mode would make a failed `exec` redirection
+# (the lock) end the shell with no fixed line.
+{ trap 'trap "" PIPE; set +u; { export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; } 2>/dev/null || true; case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +euxv +o posix; } {_sbd_err}>&2 2>/dev/null >/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +euxv +o posix; } 2>/dev/null >/dev/null
+# Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
+# has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own stderr is duplicated
+# once, here, as fd 8, and `say` and the first trap write only to it (best effort: a closed stderr leaves no fd 8).
+# (Bash, not in POSIX mode, keeps running when this redirection fails: a closed stderr leaves fd 8 unset.)
+# A failed dup closes fd 8, so an fd 8 inherited from the caller is never written to (pre-review of w3-a, nit).
+exec 8>&2 || exec 8>&-
+# Pre-review of #447 (low 3), design note "The shell never writes to stderr": a caller's exported SHELLOPTS (`xtrace` writes a
+# trace line for every command to the shell's own stderr, which can block on a full pipe) or BASH_ENV (sourced by every
+# non-interactive bash) never reaches a child: both are dropped from the environment here, by builtins, with no re-exec
+# (pre-review of w3-a, medium: a re-exec resets every caught signal, so a signal before the new shell's first command
+# would end the run with no line). xtrace is already off (the first group). BASH_XTRACEFD is un-exported, never unset (an
+# unset closes the fd it names). A readonly BASH_ENV cannot stop the group (errexit is off, `|| true`, Codex PR456-r1,
+# low 2) and is still un-exported (`export -n` works on a readonly name), so no child sees it. Codex PR456-r2: the check
+# that none of the three is still exported reads their attributes by parameter expansion (`${name@a}`, bash 4.4 or
+# later), which runs no command and so has no exit status to lose; any `x` ends the run (exit 1, no line) before any child runs. The
+# first trap also un-exports all three before its own `timeout` child, so a signal before this group leaks none of them
+# either (Codex PR456-r2, medium). Codex PR456-r3 (medium), design note "No child runs before the caller's settings are
+# verified gone" (M3.1): the drop itself can fail (an exported function can shadow `export`), so both the first trap and the
+# check below read the attributes again after it, and if any of the three is still exported they exit 1 with no child at
+# all, not even the time-limited `printf` (the only way to write a line without a builtin write). The trap's `set +u`
+# lets it read an unset BASH_ENV after `set -euo pipefail`.
+{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV || true; unset BASH_ENV || true; } 2>/dev/null
+case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac
 set -euo pipefail
 umask 077
 
 # Pre-review of c2-b-ii-a-1b (medium 2): a write to a closed or dead stderr never changes the outcome: SIGPIPE is ignored
 # for the whole script, and every fixed line is best effort.
 trap '' PIPE
-# Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
-# has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own
-# stderr is duplicated once, here, as fd 8, and `say` writes only to it (best effort: a closed stderr leaves no fd 8).
-# (Bash, not in POSIX mode, keeps running when this redirection fails: a closed stderr leaves fd 8 unset.)
-exec 8>&2 || true
+# fd 8, the script's own stderr copy, is made at the top (just after the first trap).
 # Codex PR444-r1, same class (pre-review of its fix): `fail` calls `say` with INT, TERM and HUP ignored and, after the lock,
 # with the install lock held, so a builtin `printf` to a full stderr pipe whose reader never reads could hold the run and
 # the lock for ever. Every fixed line is therefore written by a time-limited external `printf` (`timeout` resets the
