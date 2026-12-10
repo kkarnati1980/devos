@@ -734,7 +734,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // The first trap un-exports all three, then re-reads them, before its own child (Codex PR456-r3, medium).
   // Codex PR459-r2: before anything else the trap turns xtrace off and, while a function may still be imported, ends with
   // exit 1 and no child (a failed read included).
-  assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'set \+xu; LC_ALL=C; trap "" PIPE; \{ _sbd_t=\$\(<\/proc\/self\/environ\); \} 2>\/dev\/null \|\| exit 1; case "\$_sbd_t" in \*BASH_FUNC_\*\) exit 1 ;; esac; _sbd_t=; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
+  assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'set \+xu; LC_ALL=C; trap "" PIPE; \{ _sbd_t=\$\(<\/proc\/self\/environ\); \} 2>\/dev\/null \|\| exit 1; case "\$_sbd_t" in \*BASH_FUNC_\*\) exit 1 ;; esac; _sbd_t=; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV POSIXLY_CORRECT _sbd_bo; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
   // Nothing before `set -euo pipefail` arms another trap.
   assert.ok(!code.slice(1, code.indexOf("set -euo pipefail")).some((l) => /^\s*\{?\s*trap /.test(l)));
 });
@@ -1159,6 +1159,18 @@ test("AT16v-b1 (Codex PR459-r3): the first command is the trap, with POSIX mode 
     assert.equal(r.status, 0, r.stderr);
     assert.doesNotMatch(r.stderr, /^(_sbd_bo|POSIXLY_CORRECT)=/m);
   }
+  // A signal right after the first line runs the first trap's own `timeout` child: it inherits neither prefix variable
+  // (pre-review of the PR459-r3 fix, low).
+  const bin = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-env-timeout-")));
+  made.push(bin);
+  const realTimeout = spawnSync("sh", ["-c", "command -v timeout"], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(path.join(bin, "timeout"), `#!/bin/sh\nenv > "${bin}/env"\nexec ${realTimeout} "$@"\n`);
+  chmodSync(path.join(bin, "timeout"), 0o755);
+  const sig = spawnSync("bash", ["-c", `${all[0]}\nkill -TERM $$\nsleep 30\nexit 0\n`], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL", env: { PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(sig.status, 1);
+  assert.equal(sig.stderr, "sandboxd-install-failed interrupted\n");
+  const childEnv = readFileSync(path.join(bin, "env"), "utf8");
+  assert.doesNotMatch(childEnv, /^(_sbd_bo|POSIXLY_CORRECT)=/m);
 });
 
 // w3-b1 pre-review 3 (medium): an open-file limit that stops bash saving fd 1 and fd 2 for the refusal's group never turns
