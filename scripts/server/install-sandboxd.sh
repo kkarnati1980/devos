@@ -53,13 +53,14 @@
 # the group first sets `LC_ALL=C` (an assignment, not a command: no function can stand in; bash re-runs setlocale on it).
 # It stays C for the whole shell (children inherit it only if the caller exported LC_ALL); every fixed line and match here is ASCII. Trade-off, recorded against "the first command arms the trap": a signal during this line's two reads ends the run
 # by the signal's default action, with no fixed line; nothing has been made or started at that point.
-# Codex PR459-r1 (medium): the environment's read is checked by its own status, not by what it printed: a denied read of
+# Codex PR459-r1 (medium): the environment's read is checked by its own status, not by what it printed: a denied open of
 # `/proc/self/environ` alone (an LSM rule) made the substitution empty and the match passed. It is now a plain assignment
 # (a substitution's failure is the assignment's status; no command runs, and no function exists yet to stand in, since
 # nothing has run before this line) whose failure ends the run by the same failed expansion. The variable is assigned
 # here, never read from the caller (an imported value is overwritten; bash imports no `readonly` attribute), and is
 # emptied and unset before the group ends (`unset` is the builtin there: an imported function would already have ended
-# the run). A file that reads back empty without error (/dev/null bind-mounted over it) stays the recorded limit.
+# the run). `$(<file)` reports only a failed open: a file that reads back empty without error (/dev/null bind-mounted
+# over it), or a read refused after a good open, stays the recorded limit.
 { LC_ALL=C; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # Codex PR442-r1 and PR453-r4 (medium), design note "A guard is armed, and a read is checked, before the step it guards"
 # (M3.1): the script's first command after the imported-function refusal above arms a self-contained trap (no function needed), so a signal before `fail` exists,
