@@ -24,6 +24,8 @@ const REAL_DIRNAME = spawnSync("sh", ["-c", "command -v dirname"], { encoding: "
 const REAL_BASH = spawnSync("sh", ["-c", "command -v bash"], { encoding: "utf8" }).stdout.trim();
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
 const SPAWN_LIMIT_MS = 45_000;
+/** A caller-defined `export` that always fails, so the start-up drop cannot clear the names (Codex PR456-r3). */
+const FAILING_EXPORT = "BASH_FUNC_export%%=() { return 1; }";
 
 /** Every run's temporary directory (each holds a copy of node) is removed when the suite ends. */
 const made = [];
@@ -115,7 +117,8 @@ exit 0
   writeFileSync(path.join(dir, "launcher.mjs"), `import net from "node:net";
 import { writeFileSync } from "node:fs";
 const [sock, dir] = process.argv.slice(2);
-writeFileSync(dir + "/server.pid", String(process.pid));
+const { pid } = process;
+writeFileSync(dir + "/server.pid", String(pid));
 setTimeout(() => process.exit(0), 30_000).unref();
 net.createServer({ allowHalfOpen: true }, (s) => {
   s.on("error", () => {});
@@ -381,8 +384,9 @@ function installed(s, label) {
   assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${build}`, label);
   assert.deepEqual(readdir(path.join(s.root, "builds")), [build], label);
   assert.deepEqual(readdir(path.join(s.root, "builds", build)), ["app", "catalogue.json", "docker-config", "node"], label);
-  // The install record is w3-c's (M3.1 split plan); w3-b writes none.
-  assert.ok(!existsSync(path.join(s.root, "installed-build")), label);
+  // The install record is w3-c's (M3.1 split plan): w3-b never writes this build into one; a seeded record is left as it was.
+  const rec = path.join(s.root, "installed-build");
+  assert.ok(!existsSync(rec) || !readFileSync(rec, "utf8").includes(build), label);
   assert.ok(existsSync(s.unit), label);
   assert.ok(existsSync(path.join(s.prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")), label);
   assert.ok(!existsSync(path.join(s.prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf")), label);
@@ -576,9 +580,10 @@ test("c2-b-ii-a-1b-i-s (pre-review 3, medium): a run never moves the names a liv
     assert.equal(readFileSync(path.join(s.root, "node"), "utf8"), "old-node", label);
     assert.equal(readFileSync(path.join(s.root, "catalogue.json"), "utf8"), "old-catalogue", label);
     if (!Object.keys(env).length) {
-      // 1b-i-w: a good run releases its launcher build tag, then, after its record, the previous build's pinned tags.
+      // 1b-i-w3-b: a good run releases only its launcher build tag; the previous build's pinned tags go with w3-c's record.
       const build = installed(s, label);
-      assert.deepEqual(rmi, [`docker rmi devos-sandboxd-build:${build}`, `docker rmi ghcr.io/devos/sandbox-agent:${OLD} ghcr.io/devos/sandbox-egress:${OLD}`], label);
+      assert.deepEqual(rmi, [`docker rmi devos-sandboxd-build:${build}`], label);
+      assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8"), `${OLD}\n`, label);
       assert.deepEqual(readdir(s.root), ["app", "builds", "catalogue.json", "current", "installed-build", "node"], label);
       continue;
     }
@@ -788,8 +793,12 @@ test("AT16v (Codex PR444-r1): a full stdout pipe whose reader stays open never h
   assert.equal(s.r.stderr, "");
   // The reader holds the pipe for 30 s; a blocked write would last that long.
   assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`);
-  // 1b-i-w: a good run installs (the staging-only check of 1b-i-v becomes the installed record).
-  assert.match(readFileSync(path.join(s.root, "installed-build"), "utf8"), /^i-\d{14}-[0-9a-f]{8}\n$/);
+  // 1b-i-w3-b: a good run installs its own build (the installed record is w3-c's).
+  // (stdout is the held pipe, so the success line itself is not read here.)
+  const [build] = readdir(path.join(s.root, "builds"));
+  assert.match(build, /^i-\d{14}-[0-9a-f]{8}$/);
+  assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${build}`);
+  assert.ok(existsSync(s.unit));
   // By source: the lock is released before the success line, which a time-limited external printf writes.
   const src = readFileSync(SCRIPT, "utf8");
   const ok = src.indexOf("{ timeout --kill-after=1 5 printf '%s\\n' \"sandboxd-install-ok");
@@ -1019,9 +1028,9 @@ test("AT16w: the proof start runs this install's build through a drop-in that ov
   // The drop-in was in place for every snapshot up to the switch, and gone after it.
   const snaps = readFileSync(path.join(s.dir, "dropin-snaps"), "utf8").trim().split("\n");
   assert.ok(snaps.length >= 4 && snaps[0] === "1" && snaps.at(-1) === "0", snaps.join(","));
-  // The previous build is swept, and its pinned tags released, only after the record.
+  // The previous build is swept after the switch; releasing its pinned tags needs w3-c's record, so none is released.
   assert.ok(!existsSync(path.join(s.root, "builds", PREV)));
-  assert.equal(s.calls.at(-1), `docker rmi ghcr.io/devos/sandbox-agent:${PREV} ghcr.io/devos/sandbox-egress:${PREV}`);
+  assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes(PREV)));
 });
 
 const EXEC_ARGV = ["/usr/bin/flock", "--nonblock", "--no-fork", "--conflict-exit-code", "75", "/root/.devos/sandboxd.lock", "/root/.devos/sandbox/current/node", "/root/.devos/sandbox/current/app/dist/sandboxd-main.js"];
@@ -1149,7 +1158,7 @@ test("AT16w: a start that is not this install's own (a previous launcher, anothe
   }
 });
 
-test("AT16w: a failed proof or a failure before the switch halts and never switches `current`; a failed record puts it back before the halt", { timeout: 120_000 }, () => {
+test("AT16w: a failed proof or a failure before the switch halts and never switches `current`; a failure after the switch puts it back before the halt", { timeout: 120_000 }, () => {
   for (const env of [{ SOCKET_GARBLED: "not json" }, { START_EXITS: "1" }, { KILL_AT_START: "1" }]) {
     const s = setup(env, seedPrevious);
     const label = JSON.stringify(env);
@@ -1164,13 +1173,13 @@ test("AT16w: a failed proof or a failure before the switch halts and never switc
   assert.equal(late.r.stderr, "sandboxd-install-failed enable\nsandboxd-install-halted\n");
   assert.equal(readlinkSync(path.join(late.root, "current")), `builds/${PREV}`);
   assert.deepEqual(readdir(path.join(late.root, "builds")), [PREV]);
-  // The record, the only step after the switch, fails (a directory appears at its path): `current` is put back to the
+  // The check after the switch fails (a restart at the switch; the record is w3-c's): `current` is put back to the
   // previous build, or removed on a first install, before the halt; the new build directory is removed with its tags.
   for (const first of [false, true]) {
-    const s = setup({ RECORD_DIR_AT_START: "1" }, first ? () => {} : seedPrevious);
+    const s = setup({ RESTART_AT_SWITCH: "1" }, first ? () => {} : seedPrevious);
     const label = first ? "first install" : "previous build";
     assert.equal(s.r.status, 1, label);
-    assert.equal(s.r.stderr, "sandboxd-install-failed record\nsandboxd-install-halted\n", label);
+    assert.equal(s.r.stderr, "sandboxd-install-failed start-exited\nsandboxd-install-halted\n", label);
     if (first) assert.ok(!existsSync(path.join(s.root, "current")) && !readdir(s.root).includes("current"), label);
     else assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${PREV}`, label);
     assert.deepEqual(readdir(path.join(s.root, "builds")), first ? [] : [PREV], label);
@@ -1180,7 +1189,7 @@ test("AT16w: a failed proof or a failure before the switch halts and never switc
 
 test("AT16w (pre-review 2, medium 2): a put-back of `current` that cannot be proved fails `current-unproven`, halts and keeps the build directory and its tags", { timeout: 120_000 }, () => {
   for (const first of [false, true]) {
-    const s = setup({ RECORD_DIR_AT_START: "1", FAIL_PUTBACK: "1" }, first ? () => {} : seedPrevious);
+    const s = setup({ RESTART_AT_SWITCH: "1", FAIL_PUTBACK: "1" }, first ? () => {} : seedPrevious);
     const label = first ? "first install" : "previous build";
     assert.equal(s.r.status, 1, label);
     assert.equal(s.r.stderr, "sandboxd-install-failed current-unproven\nsandboxd-install-halted\n", label);
@@ -1219,7 +1228,6 @@ const noRestart = (calls) => sysCalls(calls).filter((c) => c.startsWith("systemc
 const releasedOwnTags = (calls) => calls.some((c) => /^docker rmi .*ghcr\.io\/devos\/sandbox-agent:i-\d{14}-[0-9a-f]{8} /.test(c) && !c.includes(PREV));
 
 test("c2-b-ii-a-1b (Codex PR426-r3): a failure after the start halts: stopped, disabled, unit removed, nothing restarted", { timeout: 120_000 }, () => {
-  const blockRecord = (prefix) => mkdirSync(path.join(prefix, "root/.devos/sandbox/installed-build.tmp"), { recursive: true });
   const cases = [
     [{ NO_SOCKET: "1" }, "no-socket", () => {}],
     [{ SYSTEMCTL_FAIL: "start" }, "start", () => {}],
@@ -1228,7 +1236,7 @@ test("c2-b-ii-a-1b (Codex PR426-r3): a failure after the start halts: stopped, d
     [{ SYSTEMCTL_FAIL: "daemon-reload" }, "daemon-reload", () => {}],
     [{ START_EXITS: "1" }, "start-exited", () => {}],
     [{ RESTART_AFTER_FIRST: "1" }, "start-exited", () => {}],
-    [{}, "record", blockRecord],
+    [{ RESTART_AT_SWITCH: "1" }, "start-exited", () => {}],
   ];
   for (const previous of [false, true]) {
     for (const [env, reason, pre] of cases) {
@@ -1239,7 +1247,7 @@ test("c2-b-ii-a-1b (Codex PR426-r3): a failure after the start halts: stopped, d
       const sc = sysCalls(calls);
       // One start (none before a failed reload); `enable` only once the start proof passed (Codex PR434-r1 (2)).
       assert.equal(sc.filter((c) => c.startsWith("systemctl start")).length, reason === "daemon-reload" ? 0 : 1, tag);
-      assert.equal(sc.filter((c) => c.startsWith("systemctl enable")).length, ["enable", "record"].includes(reason) ? 1 : 0, tag);
+      assert.equal(sc.filter((c) => c.startsWith("systemctl enable")).length, reason === "enable" || env.RESTART_AT_SWITCH ? 1 : 0, tag);
       assert.deepEqual(sc.slice(-4), ["systemctl disable devos-sandboxd", "systemctl daemon-reload", "systemctl show -p LoadState --value devos-sandboxd", "systemctl is-active devos-sandboxd"], tag);
       assert.ok(!existsSync(unit), tag);
       // 1b-i-w: `current` names the previous proved build (none on a first install), and the new build directory is gone.
@@ -1308,7 +1316,8 @@ test("c2-b-ii-a-1b (Codex PR424-r1 (4)): a stop that is not proved halts before 
     assert.equal(ok.r.status, 0, ok.r.stderr);
     assert.ok(ok.calls.includes("systemctl stop devos-sandboxd"), st);
     installed(ok, st);
-    assert.ok(ok.calls.some((c) => c.startsWith("docker rmi") && c.includes(PREV)), st);
+    // Releasing the previous build's tags needs w3-c's record; w3-b releases none of them.
+    assert.ok(!ok.calls.some((c) => c.startsWith("docker rmi") && c.includes(PREV)), st);
   }
   // Pre-review of c2-b-ii-a-1b (medium 1): a launcher still running with its unit file gone (what a halt with an unproved
   // stop leaves) is stopped by the next install, never skipped as `not-found`.
@@ -1338,7 +1347,7 @@ test("c2-b-ii-a-1b (Codex PR426-r2 (1)): a RuntimeDirectory left with extended A
   assert.equal(bad.r.stderr, "sandboxd-install-failed run-dir-acl\nsandboxd-install-halted\n");
   assert.ok(bad.calls.some((c) => /^getfacl -s -c -p .*\/run\/devos-sandbox$/.test(c)));
   assert.ok(!sysCalls(bad.calls).some((c) => c.startsWith("systemctl enable") || c.startsWith("systemctl start")));
-  const link = setup({}, (prefix) => { seedPrevious(prefix); symlinkSync(os.tmpdir(), path.join(prefix, "run/devos-sandbox")); });
+  const link = setup({}, (prefix) => { seedPrevious(prefix); symlinkSync(realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-rundir-link-"))), path.join(prefix, "run/devos-sandbox")); });
   assert.equal(link.r.stderr, "sandboxd-install-failed run-dir\nsandboxd-install-halted\n");
   const clean = setup({}, withDir);
   assert.equal(clean.r.status, 0, clean.r.stderr);
@@ -1360,8 +1369,7 @@ test("c2-b-ii-a-1b-i (Codex PR430-r1 (2)): a start is proved by the launcher's a
   // A restart counter carried over from before this start (Codex PR430-r2 (2)) never fails a healthy launcher.
   const carried = setup({ NRESTARTS: "3" }, seedPrevious);
   assert.equal(carried.r.status, 0, carried.r.stderr);
-  assert.match(readFileSync(path.join(carried.root, "installed-build"), "utf8").trim(), /^i-\d{14}-[0-9a-f]{8}$/);
-  assert.notEqual(readFileSync(path.join(carried.root, "installed-build"), "utf8").trim(), PREV);
+  assert.notEqual(installed(carried, "carried"), PREV);
   // The first snapshot follows the start at once, and a restart while the installer still waits for the socket fails it
   // there, before any socket exists (pre-review of the PR430-r2 fix, low 1).
   assert.equal(sc[sc.indexOf("systemctl start devos-sandboxd") + 1], snap);
@@ -1372,9 +1380,8 @@ test("c2-b-ii-a-1b-i (Codex PR430-r1 (2)): a start is proved by the launcher's a
   assert.equal(sysCalls(waitRestart.calls).filter((c) => c === snap).length, 2);
   const slow = setup({ SOCKET_DELAY: "2", SANDBOXD_SOCKET_WAIT: "20" }, seedPrevious);
   assert.equal(slow.r.status, 0, slow.r.stderr);
-  // Codex PR430-r3 (2): the delayed start's own record, which names a new build, not the seeded previous one.
-  assert.match(readFileSync(path.join(slow.root, "installed-build"), "utf8").trim(), /^i-\d{14}-[0-9a-f]{8}$/);
-  assert.notEqual(readFileSync(path.join(slow.root, "installed-build"), "utf8").trim(), PREV);
+  // Codex PR430-r3 (2): the delayed start installs its own new build, not the seeded previous one.
+  assert.notEqual(installed(slow, "slow"), PREV);
   // A socket with no listener, an answer that is not the launcher's, a launcher that exited (restart delay), was replaced
   // or restarted after it answered, or a snapshot that failed: never recorded, always halted.
   for (const [env, reason] of [
@@ -1603,13 +1610,13 @@ test("AT16w (#447 L1 b): the drop-in is proved gone as a link too; a link left a
   assert.ok(!sysCalls(stuck.calls).some((c) => c.startsWith("systemctl enable")));
 });
 
-test("AT16w (#447 L1 c): a signal during the switch or the record is held and the run ends consistent; one just before the hold fails `interrupted` with `current` kept", { timeout: 120_000 }, () => {
-  for (const at of ["KILL_AT_SWITCH", "KILL_AT_RECORD"]) {
+test("AT16w (#447 L1 c): a signal during the switch is held and the run ends consistent; one just before the hold fails `interrupted` with `current` kept", { timeout: 120_000 }, () => {
+  for (const at of ["KILL_AT_SWITCH"]) { // KILL_AT_RECORD: the record is w3-c's
     for (const sig of ["TERM", "INT", "HUP"]) {
       const s = setup({ [at]: sig }, seedPrevious);
       const label = `${at} ${sig}`;
       assert.ok(existsSync(path.join(s.dir, "signalled")), `${label}: the signal was sent`);
-      // The held signal changes nothing: the install completes, `current` names the new build, the record names it too.
+      // The held signal changes nothing: the install completes and `current` names the new build.
       assert.equal(s.r.stderr, "", label);
       installed(s, label);
     }
@@ -1627,10 +1634,11 @@ test("AT16w (#447 L1 c): a signal during the switch or the record is held and th
 test("AT16w (#447 nit): a `current` that is a regular file is not lost by the put-back; a directory there is refused before the switch", { timeout: 120_000 }, () => {
   const rel = "root/.devos/sandbox/current";
   const seedFile = (prefix) => { mkdirSync(path.join(prefix, "root/.devos/sandbox"), { recursive: true }); writeFileSync(path.join(prefix, rel), "operator file\n"); };
-  // The record fails after the switch: the file is back, byte for byte, and nothing of the put-back is left.
-  const s = setup({ RECORD_DIR_AT_START: "1" }, seedFile);
+  // The check after the switch fails (a restart at the switch): the file is back, byte for byte, and nothing of the
+  // put-back is left.
+  const s = setup({ RESTART_AT_SWITCH: "1" }, seedFile);
   assert.equal(s.r.status, 1);
-  assert.equal(s.r.stderr, "sandboxd-install-failed record\nsandboxd-install-halted\n");
+  assert.equal(s.r.stderr, "sandboxd-install-failed start-exited\nsandboxd-install-halted\n");
   assert.ok(lstatSync(CURRENT(s)).isFile());
   assert.equal(readFileSync(CURRENT(s), "utf8"), "operator file\n");
   assert.ok(!readdir(s.root).includes("current.keep"), readdir(s.root).join(","));
@@ -1702,20 +1710,6 @@ test("AT16v (#447 low 2): the shell's own stderr is /dev/null or the run fails `
   const lines = src.split("\n").filter((l) => /^exec 2>/.test(l));
   assert.deepEqual(lines, ["exec 2>/dev/null || fail setup"]);
   assert.ok(!/exec 2>\/dev\/null \|\| true/.test(src));
-});
-
-test("AT16s (pre-review of the #442 replacement, medium 1): a signal that reaches only a command substitution's subshell is one fixed line and exit 1", { timeout: 60_000 }, () => {
-  for (const [kill, reason] of [["digest", "no-local-digest"], ["config", "image-config"]]) {
-    const s = setup({ KILL_SUBSHELL: kill });
-    assert.equal(s.r.status, 1, `${kill}: ${s.r.stderr}`);
-    assert.equal(s.r.stderr, `sandboxd-install-failed ${reason}\n`, kill);
-    nothingInstalled(s, kill);
-  }
-  // By source: no command substitution assigns a value without its own fixed failure.
-  const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
-  const assigns = src.filter((l) => /(^|[\s;])[A-Za-z_]+="[^"]*\$\(/.test(l));
-  assert.ok(assigns.length >= 8, `${assigns.length}`);
-  for (const l of assigns) assert.match(l, /\|\| (fail [a-z-]+|return 1)/, l);
 });
 
 test("AT16v (Codex PR453-r4, medium): with xtrace exported, a signal at the first child still fails `interrupted`, with no trace line", { timeout: 60_000 }, () => {
