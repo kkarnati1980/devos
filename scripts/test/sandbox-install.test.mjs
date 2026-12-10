@@ -714,14 +714,13 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // real stderr, for the trap's line, Codex PR456-r1 low 1).
   const all = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
   // w3-b1 pre-review (high): the imported-function refusal is the first line, before the first trap group, and uses no variable.
-  assert.equal(all[0], '{ case "$(</proc/$$/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/$$/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; } 2>/dev/null >/dev/null');
+  assert.equal(all[0], '{ case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/self/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; } 2>/dev/null >/dev/null');
   const code = all.slice(1);
   assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+euxv \+o posix; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+euxv \+o posix; \} 2>\/dev\/null >\/dev\/null$/);
   // Its line goes only to that fd, and only when the group set it; it never tests or writes fd 8.
   assert.match(code[0], /if \[ -n "\$\{_sbd_err-\}" \]; then .*>&"\$_sbd_err" 8>&- 9>&-/);
   assert.ok(!/\/dev\/fd\/8|>&8/.test(code[0]));
   // fd 8 is made permanent on the very next line; the start-up group follows it.
-
   assert.equal(code[1], "exec 8>&2 || exec 8>&-");
   assert.ok(code[2] === "{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV || true; unset BASH_ENV || true; } 2>/dev/null");
   // Codex PR456-r2: the exported check reads attributes by expansion (no command, no exit status to lose).
@@ -967,7 +966,7 @@ test("AT16v (w3-b1, pre-review 2 of the PR458-r2 fix, high): any function the ca
   const prefix = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-emptyenv-")));
   made.push(prefix);
   const envBin = spawnSync("sh", ["-c", "command -v env"], { encoding: "utf8" }).stdout.trim();
-  const r = spawnSync(envBin, ["-i", REAL_BASH, "-c", 'case "$(</proc/$$/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/$$/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; echo reached'], { encoding: "utf8", timeout: SPAWN_LIMIT_MS });
+  const r = spawnSync(envBin, ["-i", REAL_BASH, "-c", 'case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/self/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; echo reached'], { encoding: "utf8", timeout: SPAWN_LIMIT_MS });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, "reached\n");
 });
