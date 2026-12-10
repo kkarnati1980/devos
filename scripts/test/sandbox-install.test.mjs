@@ -714,7 +714,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // real stderr, for the trap's line, Codex PR456-r1 low 1).
   const all = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
   // w3-b1 pre-review (high): the imported-function refusal is the first line, before the first trap group, and uses no variable.
-  assert.equal(all[0], '{ case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/self/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[0], '{ LC_ALL=C; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/self/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   const code = all.slice(1);
   assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+euxv \+o posix; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+euxv \+o posix; \} 2>\/dev\/null >\/dev\/null$/);
   // Its line goes only to that fd, and only when the group set it; it never tests or writes fd 8.

@@ -46,9 +46,13 @@
 # /proc refuses (fail closed) while a truly empty environment (`env -i bash install-sandboxd.sh`) runs (w3-b1 pre-review,
 # low). w3-b1 pre-review 3 (medium): with an open-file limit of 6 or less bash cannot save fd 1 and fd 2 for the group and
 # skips it whole; the `||` arm then ends the run by the same failed expansion (bash's own diagnostic is the one line written),
-# so the refusal fails closed (a clean group always ends with status 0). Trade-off, recorded against "the first command arms the trap": a signal during this line's two reads ends the run
+# so the refusal fails closed (a clean group always ends with status 0). w3-b1 pre-review 4 (high): `case` matches in the
+# locale bash took from the caller (LC_ALL, LC_CTYPE, LANG, LOCPATH); in a double-byte locale such as GBK a lead byte at the
+# end of the previous entry joins the `B` of `BASH_FUNC_` (the NULs between entries are dropped) and the match failed, so
+# the group first sets `LC_ALL=C` (an assignment, not a command: no function can stand in; bash re-runs setlocale on it).
+# It stays C for the whole run and its children; every fixed line and every match here is ASCII. Trade-off, recorded against "the first command arms the trap": a signal during this line's two reads ends the run
 # by the signal's default action, with no fixed line; nothing has been made or started at that point.
-{ case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/self/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ LC_ALL=C; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/self/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # Codex PR442-r1 and PR453-r4 (medium), design note "A guard is armed, and a read is checked, before the step it guards"
 # (M3.1): the script's first command after the imported-function refusal above arms a self-contained trap (no function needed), so a signal before `fail` exists,
 # during the start-up steps below, still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a
