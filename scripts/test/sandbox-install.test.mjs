@@ -989,7 +989,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   assert.ok(!/\/dev\/fd\/8|>&8/.test(code[0]));
   // fd 8 is made permanent on the very next line; the start-up group follows it.
   // Pre-review 2 of the PR458-r2 fix (high): the refusal of any imported function comes straight after the first trap.
-  assert.equal(code[1], '{ _sbd_env=$(</proc/$$/environ); case "$_sbd_env" in *BASH_FUNC_*) _sbd_r=${_sbd_refuse_imported_function:?} ;; esac; unset -v _sbd_env; } 2>/dev/null >/dev/null');
+  assert.equal(code[1], '{ _sbd_env=$(</proc/$$/environ); case "$_sbd_env" in ""|*BASH_FUNC_*) _sbd_refuse=; _sbd_r=${_sbd_refuse:?} ;; esac; unset -v _sbd_env; } 2>/dev/null >/dev/null');
   assert.equal(code[2], "exec 8>&2 || exec 8>&-");
   assert.ok(code[3] === "{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV || true; unset BASH_ENV || true; } 2>/dev/null");
   // Codex PR456-r2: the exported check reads attributes by expansion (no command, no exit status to lose).
@@ -2019,6 +2019,13 @@ test("AT16v/AT16b (pre-review 2 of the PR458-r2 fix, high): any function the cal
       assert.ok(existsSync(path.join(s.root, "builds", PREV)), tag);
     }
   }
+  // Pre-review 3 (medium): an exported value for the refusal's own variable never turns the refusal off.
+  const s = setup({ "BASH_FUNC_exit%%": "() { return 0; }", _sbd_refuse: "1", _sbd_refuse_imported_function: "1", FAIL: "build" }, seedPrevious);
+  assert.equal(s.r.status, 1, s.r.stderr);
+  assert.equal(s.r.stderr, "");
+  assert.equal(s.r.stdout, "");
+  assert.deepEqual(s.calls, []);
+  assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${PREV}`);
 });
 
 test("AT16w (Codex PR458-r2 (2)): a directory at the unit's old fixed `.tmp` path never takes the unit's copy or the unit's place", { timeout: 120_000 }, () => {

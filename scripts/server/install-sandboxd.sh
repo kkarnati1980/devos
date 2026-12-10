@@ -56,8 +56,9 @@
 # ends by a failed `${…:?}` expansion, which ends a non-interactive shell whatever `exit` and `set` are. The group's fd 2 and
 # fd 1 are /dev/null (the expansion's message, a caller's xtrace): exit 1, no line, no child. The first group's own
 # commands (`trap`, `set`) may run a caller's function once, with its output on /dev/null and nothing the caller could not
-# run itself.
-{ _sbd_env=$(</proc/$$/environ); case "$_sbd_env" in *BASH_FUNC_*) _sbd_r=${_sbd_refuse_imported_function:?} ;; esac; unset -v _sbd_env; } 2>/dev/null >/dev/null
+# run itself. The refusal's variable is emptied by assignment first (an exported `_sbd_refuse` cannot turn it off,
+# pre-review 3, medium), and an environment that reads back empty (no /proc) is refused too (pre-review 3, low).
+{ _sbd_env=$(</proc/$$/environ); case "$_sbd_env" in ""|*BASH_FUNC_*) _sbd_refuse=; _sbd_r=${_sbd_refuse:?} ;; esac; unset -v _sbd_env; } 2>/dev/null >/dev/null
 # Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
 # has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own stderr is duplicated
 # once, here, as fd 8, and `say` and the first trap write only to it (best effort: a closed stderr leaves no fd 8).
