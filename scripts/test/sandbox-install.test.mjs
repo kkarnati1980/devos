@@ -1370,6 +1370,14 @@ test("AT16v-b1 (Codex PR461-r3, medium): under every exported shell option, a si
   assert.match(lines[1], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap /, "line 2 is the first group");
   const copy = path.join(own, "install.sh");
   writeFileSync(copy, [lines[0], lines[1], '[ -e /proc/$$/fd/$_sbd_err ] && _o=fd-open; echo "${_o-fd-closed}" >&2; kill -TERM $$', ...lines.slice(2)].join("\n"));
+  const calls = path.join(own, "calls.log");
+  const stub = path.join(own, "stub");
+  writeFileSync(stub, `#!/bin/sh\necho "$0 $*" >> "${calls}"\nexit 1\n`);
+  chmodSync(stub, 0o755);
+  // The stub is proved to record, so an empty log means no call.
+  spawnSync(stub, ["probe"]);
+  assert.ok(existsSync(calls), "the stub records its calls");
+  rmSync(calls);
   const names = (cmd) => spawnSync(REAL_BASH, ["-c", cmd], { encoding: "utf8" }).stdout.split("\n").filter(Boolean).map((l) => l.split(/\s+/)[0]);
   const specs = [...names("shopt").map((o) => ["BASHOPTS", o]), ...names("set -o").map((o) => ["SHELLOPTS", o])];
   assert.ok(specs.some(([, o]) => o === "varredir_close"), "the option of PR461-r3 is in the list");
@@ -1377,7 +1385,10 @@ test("AT16v-b1 (Codex PR461-r3, medium): under every exported shell option, a si
   for (const [v, o] of specs) {
     const prefix = path.join(own, `p-${o}`);
     mkdirSync(prefix);
-    const r = spawnSync(REAL_BASH, [copy], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, env: { PATH: process.env.PATH, P: prefix, [v]: o } });
+    // Codex PR462-r1 (medium): the run is confined like every other case: SANDBOXD_PREFIX (the installer's own prefix
+    // variable) and recording stubs for DOCKER and GETFACL, so a run that got past the signal could touch neither the host
+    // nor its Docker daemon, and the stubs' log proves no such child ran.
+    const r = spawnSync(REAL_BASH, [copy], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, env: { PATH: process.env.PATH, SANDBOXD_PREFIX: prefix, DOCKER: stub, GETFACL: stub, [v]: o } });
     const label = `${v}=${o}: ${r.status} ${r.stderr}`;
     assert.equal(r.stdout, "", label);
     if (o === "noexec" || o === "onecmd") {
@@ -1387,5 +1398,6 @@ test("AT16v-b1 (Codex PR461-r3, medium): under every exported shell option, a si
       assert.deepEqual(r.stderr.split("\n").slice(-3), ["fd-open", "sandboxd-install-failed interrupted", ""], label);
     }
     assert.deepEqual(readdir(prefix), [], `${label}: nothing made`);
+    assert.ok(!existsSync(calls), `${label}: no Docker or getfacl call`);
   }
 });
