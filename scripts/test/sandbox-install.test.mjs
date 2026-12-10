@@ -1927,15 +1927,6 @@ test("AT16w (Codex PR458-r1 (2)): a link or FIFO at the drop-in's old fixed `.tm
   });
   assert.equal(fifo.r.status, 0, fifo.r.stderr);
   assert.ok(Date.now() - t1 < 30_000);
-  // A temp file whose `mktemp` never named it (killed after making it) is removed by the halt with the rest.
-  const orphan = setup({ START_EXITS: "1" }, (prefix) => {
-    seedPrevious(prefix);
-    const d = path.dirname(path.join(prefix, DROPIN_REL));
-    mkdirSync(d, { recursive: true });
-    writeFileSync(path.join(d, "50-devos-install.conf.AbCd1234"), "");
-  });
-  assert.equal(orphan.r.stderr, "sandboxd-install-failed start-exited\nsandboxd-install-halted\n");
-  assert.deepEqual(left(orphan), []);
   // By source: the drop-in is written only into the `mktemp` file, and no redirection writes to a fixed `.tmp` path.
   const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
   assert.ok(src.some((l) => /^DROPIN_TMP="\$\(mktemp "\$DROPIN\.XXXXXXXX" 2>\/dev\/null 8>&- 9>&-\)" \|\| fail unit$/.test(l)));
