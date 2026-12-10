@@ -34,8 +34,8 @@
 # command at a time (`builtin`, `command`, `unset` and `enable` can be shadowed too), so any imported function refuses the
 # run by constructs no function can replace: the environment is read by `$(<file)` (no command) and the run ends by a
 # failed `${…:?}` expansion (it fails while the arguments of `:` are expanded, before `:` itself, shadowed or not, could
-# run), which ends a non-interactive shell whatever `exit` and `set` are. w3-b1 pre-review (high): this is the script's
-# FIRST line, before the first trap group, because that group's `trap` and `set` are commands too, and a caller's `trap`
+# run), which ends a non-interactive shell whatever `exit` and `set` are. w3-b1 pre-review (high): this was the script's
+# FIRST line (Codex PR459-r2: now second, after the first trap line run under POSIX mode), before the first trap group, because that group's `trap` and `set` are commands too, and a caller's `trap`
 # function run there could make the refusal's own variables readonly, or define aliases, and so switch the refusal off
 # (reproduced: a failed build carried on to `sandboxd-install-staged`, exit 0). The refusal's end uses no variable: the
 # expansion is of positional parameter 2147483647, which no caller and no function can set (the one variable, the
@@ -51,8 +51,8 @@
 # locale bash took from the caller (LC_ALL, LC_CTYPE, LANG, LOCPATH); in a double-byte locale such as GBK a lead byte at the
 # end of the previous entry joins the `B` of `BASH_FUNC_` (the NULs between entries are dropped) and the match failed, so
 # the group first sets `LC_ALL=C` (an assignment, not a command: no function can stand in; bash re-runs setlocale on it).
-# It stays C for the whole shell (children inherit it only if the caller exported LC_ALL); every fixed line and match here is ASCII. Trade-off, recorded against "the first command arms the trap": a signal during this line's two reads ends the run
-# by the signal's default action, with no fixed line; nothing has been made or started at that point.
+# It stays C for the whole shell (children inherit it only if the caller exported LC_ALL); every fixed line and match here is ASCII. (Codex PR459-r2: the trade-off once recorded here, a signal during the reads with no trap, is gone: the trap
+# line now comes first, under POSIX mode; see its note below.)
 # Codex PR459-r1 (medium): the environment's read is checked by its own status, not by what it printed: a denied open of
 # `/proc/self/environ` alone (an LSM rule) made the substitution empty and the match passed. It is now a plain assignment
 # (a substitution's failure is the assignment's status; no command runs, and no function exists yet to stand in, since
@@ -61,9 +61,24 @@
 # emptied and unset before the group ends (`unset` is the builtin there: an imported function would already have ended
 # the run). `$(<file)` reports only a failed open: a file that reads back empty without error (/dev/null bind-mounted
 # over it), or a read refused after a good open, stays the recorded limit.
-{ LC_ALL=C; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+# Codex PR459-r2 (2 mediums), design note "Special builtins before any caller's function" (M3.1): the trap is armed
+# first again, as AT16v requires, and the refusal below runs after it. `LC_ALL=C` and `POSIXLY_CORRECT=y` are assignments
+# (no command): the second turns on POSIX mode at once, and in POSIX mode bash finds a special builtin (`trap`, `set`,
+# `exit`, `export`, `unset`, `:`) before any function, so an imported `trap` or `set` function cannot stand in for them
+# here. `set +euxv` therefore really turns xtrace off before the environment is read (PR459-r2 (1): the read's assignment
+# was traced, values included, to a caller's BASH_XTRACEFD). A signal in the window before the refusal runs this trap:
+# it turns xtrace off, reads the environment by its own status, and ends with exit 1 and no line, no child, if the read
+# fails or any function was imported (`timeout` and `[` are not special builtins); otherwise it writes the fixed line.
+# POSIX mode is turned off just after the refusal (an exported posix mode would make a failed `exec` redirection end
+# the shell with no line), and POSIXLY_CORRECT is unset so no child inherits it.
+LC_ALL=C; POSIXLY_CORRECT=y; { trap 'set +xu; trap "" PIPE; { _sbd_t=$(</proc/self/environ); } 2>/dev/null || exit 1; case "$_sbd_t" in *BASH_FUNC_*) exit 1 ;; esac; _sbd_t=; { export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; } 2>/dev/null || true; case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +euxv; } {_sbd_err}>&2 2>/dev/null >/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +euxv; } 2>/dev/null >/dev/null
+# The imported-function refusal (its notes are above the first line). Codex PR459-r2 (1): it also refuses a run whose
+# xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+# POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
+{ unset -v POSIXLY_CORRECT; set +o posix; } 2>/dev/null >/dev/null
 # Codex PR442-r1 and PR453-r4 (medium), design note "A guard is armed, and a read is checked, before the step it guards"
-# (M3.1): the script's first command after the imported-function refusal above arms a self-contained trap (no function needed), so a signal before `fail` exists,
+# (M3.1): the script's first line (Codex PR459-r2, under POSIX mode, before the refusal) arms a self-contained trap (no function needed), so a signal before `fail` exists,
 # during the start-up steps below, still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a
 # dead stderr changes nothing; pre-review low). The trap shares its group with `set +xv` only (an exported `verbose` echoes only the
 # lines read before it): the group's own fd 2 and fd 1 are /dev/null, so a caller's exported xtrace traces neither command
@@ -77,9 +92,8 @@
 # run either. No line the installer prints is a builtin write. The `fail` trap below replaces it. With a closed stderr
 # bash itself opens the script read-only as fd 2, so the group's dup succeeds and the trap's write simply fails (no line,
 # there is no stderr); if the dup ever fails, the second group arms the same trap without a line: exit 1 holds either
-# way. `+o posix` (pre-review of the PR456-r1 fix, low): an exported posix mode would make a failed `exec` redirection
+# way. `+o posix` (pre-review of the PR456-r1 fix, low; now the line just after the refusal): an exported posix mode would make a failed `exec` redirection
 # (the lock) end the shell with no fixed line.
-{ trap 'trap "" PIPE; set +u; { export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; } 2>/dev/null || true; case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +euxv +o posix; } {_sbd_err}>&2 2>/dev/null >/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +euxv +o posix; } 2>/dev/null >/dev/null
 # Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
 # has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own stderr is duplicated
 # once, here, as fd 8, and `say` and the first trap write only to it (best effort: a closed stderr leaves no fd 8).
