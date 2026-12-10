@@ -50,7 +50,7 @@
 # so the refusal fails closed (a clean group always ends with status 0). w3-b1 pre-review 4 (high): `case` matches in the
 # locale bash took from the caller (LC_ALL, LC_CTYPE, LANG, LOCPATH); in a double-byte locale such as GBK a lead byte at the
 # end of the previous entry joins the `B` of `BASH_FUNC_` (the NULs between entries are dropped) and the match failed, so
-# the group first sets `LC_ALL=C` (an assignment, not a command: no function can stand in; bash re-runs setlocale on it).
+# the first line sets `LC_ALL=C` just after the trap (an assignment, not a command: no function can stand in; bash re-runs setlocale on it).
 # It stays C for the whole shell (children inherit it only if the caller exported LC_ALL); every fixed line and match here is ASCII. (Codex PR459-r2: the trade-off once recorded here, a signal during the reads with no trap, is gone: the trap
 # line now comes first, under POSIX mode; see its note below.)
 # Codex PR459-r1 (medium): the environment's read is checked by its own status, not by what it printed: a denied open of
@@ -62,17 +62,25 @@
 # the run). `$(<file)` reports only a failed open: a file that reads back empty without error (/dev/null bind-mounted
 # over it), or a read refused after a good open, stays the recorded limit.
 # Codex PR459-r2 (2 mediums), design note "Special builtins before any caller's function" (M3.1): the trap is armed
-# first again, as AT16v requires, and the refusal below runs after it. `LC_ALL=C` and `POSIXLY_CORRECT=y` are assignments
-# (no command; inside each group, so an inherited xtrace traces them to the group's /dev/null, or, with BASH_XTRACEFD above
-# 2, to the caller's fd: names only, never a value): the second turns on POSIX mode at once, and in POSIX mode bash finds a special builtin (`trap`, `set`,
-# `exit`, `export`, `unset`, `:`) before any function, so an imported `trap` or `set` function cannot stand in for them
-# here. `set +euxv` therefore really turns xtrace off before the environment is read (PR459-r2 (1): the read's assignment
+# first again, as AT16v requires, and the refusal below runs after it. Codex PR459-r3 (medium), design note "The first
+# command is the trap; POSIX mode comes in its own prefix" (M3.1): `_sbd_bo=$BASHOPTS` and `POSIXLY_CORRECT=y` are prefix
+# assignments of the `trap` command itself, not statements before it, so no assignment runs before the first command and
+# a signal can find no window with no trap (PR459-r3: three statement assignments ran first). Bash performs a simple
+# command's prefix assignments before it looks the command up, so the second turns on POSIX mode in time, and in POSIX
+# mode bash finds a special builtin (`trap`, `set`, `exit`, `export`, `unset`, `:`) before any function: an imported
+# `trap` or `set` function cannot stand in for them here (checked on bash 5.2 with imported `trap` and `set` functions:
+# neither runs, and the builtin's trap is set). In POSIX mode a special builtin's prefix assignments persist and are
+# exported: POSIXLY_CORRECT is unset and `_sbd_bo` un-exported on the line after the refusal, so no child inherits either.
+# `LC_ALL=C` is a plain assignment just after the trap (and the trap's action sets it first), so the refusal and the
+# trap's match run in the C locale. An inherited xtrace traces the trap line to the group's /dev/null, or, with
+# BASH_XTRACEFD above 2, to the caller's own fd: the trap's text and the caller's own `$BASHOPTS`, never an environment
+# value. `set +euxv` therefore really turns xtrace off before the environment is read (PR459-r2 (1): the read's assignment
 # was traced, values included, to a caller's BASH_XTRACEFD). A signal in the window before the refusal runs this trap:
 # it turns xtrace off, reads the environment by its own status, and ends with exit 1, no line and no external command, if the read
 # fails or any function was imported (`timeout` and `[` are not special builtins); otherwise it writes the fixed line.
 # POSIX mode is turned off just after the refusal (an exported posix mode would make a failed `exec` redirection end
 # the shell with no line), and POSIXLY_CORRECT is unset so no child inherits it.
-{ LC_ALL=C; _sbd_bo=$BASHOPTS; POSIXLY_CORRECT=y; trap 'set +xu; trap "" PIPE; { _sbd_t=$(</proc/self/environ); } 2>/dev/null || exit 1; case "$_sbd_t" in *BASH_FUNC_*) exit 1 ;; esac; _sbd_t=; { export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; } 2>/dev/null || true; case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +euxv; } {_sbd_err}>&2 2>/dev/null >/dev/null || { LC_ALL=C; _sbd_bo=$BASHOPTS; POSIXLY_CORRECT=y; trap 'trap "" PIPE; exit 1' INT TERM HUP; set +euxv; } 2>/dev/null >/dev/null
+{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap 'set +xu; LC_ALL=C; trap "" PIPE; { _sbd_t=$(</proc/self/environ); } 2>/dev/null || exit 1; case "$_sbd_t" in *BASH_FUNC_*) exit 1 ;; esac; _sbd_t=; { export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; } 2>/dev/null || true; case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; LC_ALL=C; set +euxv; } {_sbd_err}>&2 2>/dev/null >/dev/null || { _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set +euxv; } 2>/dev/null >/dev/null
 # The imported-function refusal (its notes are above the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
 { case $- in *x*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
@@ -85,7 +93,7 @@
 # caller's BASH_ENV file runs before line 1 and can define aliases, which POSIX mode expands on the lines up to here; an
 # alias that keeps POSIX mode on is still caught by the `$SHELLOPTS` check below (`setup`), and BASH_ENV is the caller's
 # own code anyway (it can also define functions no environment read sees; not new here).
-{ unset -v POSIXLY_CORRECT; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null
+{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null
 # Codex PR442-r1 and PR453-r4 (medium), design note "A guard is armed, and a read is checked, before the step it guards"
 # (M3.1): the script's first line (Codex PR459-r2, under POSIX mode, before the refusal) arms a self-contained trap (no function needed), so a signal before `fail` exists,
 # during the start-up steps below, still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a

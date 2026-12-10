@@ -567,7 +567,7 @@ test("AT16v (Codex PR444-r1, same class in `fail`): a full stderr pipe whose rea
 test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a signal with a full stderr still exits 1 quickly", { timeout: 60_000 }, () => {
   const src = readFileSync(SCRIPT, "utf8");
   // Codex PR453-r4: the startup trap is armed by the script's first line (its group with `set +x`), and `exec 8>&2` follows.
-  const first = src.split("\n").find((l) => l.startsWith("{ LC_ALL=C; _sbd_bo=$BASHOPTS; POSIXLY_CORRECT=y; trap "));
+  const first = src.split("\n").find((l) => l.startsWith("{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap "));
   assert.ok(first);
   // The startup trap, run exactly as the script has it, then signalled after `exec 8>&2`: plain, full and closed stderr.
   const body = `${first}\nexec 8>&2 || exec 8>&-\nset -euo pipefail\ntrap '' PIPE\nkill -TERM $$\nsleep 30\nexit 0\n`;
@@ -718,9 +718,9 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
   assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
-  assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
+  assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
-  assert.match(code[0], /^\{ LC_ALL=C; _sbd_bo=\$BASHOPTS; POSIXLY_CORRECT=y; trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ LC_ALL=C; _sbd_bo=\$BASHOPTS; POSIXLY_CORRECT=y; trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
+  assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
   // Its line goes only to that fd, and only when the group set it; it never tests or writes fd 8.
   assert.match(code[0], /if \[ -n "\$\{_sbd_err-\}" \]; then .*>&"\$_sbd_err" 8>&- 9>&-/);
   assert.ok(!/\/dev\/fd\/8|>&8/.test(code[0]));
@@ -734,7 +734,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // The first trap un-exports all three, then re-reads them, before its own child (Codex PR456-r3, medium).
   // Codex PR459-r2: before anything else the trap turns xtrace off and, while a function may still be imported, ends with
   // exit 1 and no child (a failed read included).
-  assert.match(code[0], /^\{ LC_ALL=C; _sbd_bo=\$BASHOPTS; POSIXLY_CORRECT=y; trap 'set \+xu; trap "" PIPE; \{ _sbd_t=\$\(<\/proc\/self\/environ\); \} 2>\/dev\/null \|\| exit 1; case "\$_sbd_t" in \*BASH_FUNC_\*\) exit 1 ;; esac; _sbd_t=; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
+  assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'set \+xu; LC_ALL=C; trap "" PIPE; \{ _sbd_t=\$\(<\/proc\/self\/environ\); \} 2>\/dev\/null \|\| exit 1; case "\$_sbd_t" in \*BASH_FUNC_\*\) exit 1 ;; esac; _sbd_t=; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
   // Nothing before `set -euo pipefail` arms another trap.
   assert.ok(!code.slice(1, code.indexOf("set -euo pipefail")).some((l) => /^\s*\{?\s*trap /.test(l)));
 });
@@ -766,7 +766,7 @@ test("AT16v (Codex PR456-r1, medium): an exported BASH_XTRACEFD=1 with xtrace ne
 });
 
 test("AT16v (Codex PR456-r1, low 1): a signal between the first group and `exec 8>&2` never writes to a caller's fd 8", { timeout: 60_000 }, () => {
-  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ LC_ALL=C; _sbd_bo=$BASHOPTS; POSIXLY_CORRECT=y; trap "));
+  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap "));
   const own = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-fd8-")));
   made.push(own);
   const f8 = path.join(own, "fd8");
@@ -792,7 +792,7 @@ test("AT16v (Codex PR456-r1, low 2; PR456-r2): a readonly BASH_ENV with errexit 
 });
 
 test("AT16v (Codex PR456-r2, medium): a signal before the start-up group runs the first trap's child with none of the caller's shell settings", { timeout: 60_000 }, () => {
-  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ LC_ALL=C; _sbd_bo=$BASHOPTS; POSIXLY_CORRECT=y; trap "));
+  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap "));
   const bin = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-trapenv-")));
   made.push(bin);
   const realTimeout = spawnSync("sh", ["-c", "command -v timeout"], { encoding: "utf8" }).stdout.trim();
@@ -823,7 +823,7 @@ function recordingTimeout() {
 const FAILING_EXPORT = "BASH_FUNC_export%%=() { return 1; }";
 
 test("AT16v (Codex PR456-r3, medium): a signal before the start-up group, with the drop failed, exits 1 with no child", { timeout: 60_000 }, () => {
-  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ LC_ALL=C; _sbd_bo=$BASHOPTS; POSIXLY_CORRECT=y; trap "));
+  const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l.startsWith("{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap "));
   const bin = recordingTimeout();
   const body = `${first}\nkill -TERM $$\nsleep 30\nexit 0\n`;
   const r = spawnSync("bash", ["-c", `exec env PATH="${bin}:$PATH" SHELLOPTS=xtrace BASH_XTRACEFD=2 '${FAILING_EXPORT}' bash -c "$0"`, body], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
@@ -1094,7 +1094,7 @@ test("AT16v-b1 (Codex PR459-r2 (1)): an inherited xtrace with its own trace fd n
 
 test("AT16v-b1 (Codex PR459-r2 (2)): a signal right after the first line, before the refusal, fails `interrupted`; with an imported function it is exit 1 and no child", { timeout: 60_000 }, () => {
   const first = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
-  assert.ok(first.startsWith("{ LC_ALL=C; _sbd_bo=$BASHOPTS; POSIXLY_CORRECT=y; trap "), first);
+  assert.ok(first.startsWith("{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap "), first);
   // Clean: the fixed line and exit 1, even though the refusal has not run yet.
   const clean = spawnSync("bash", ["-c", `${first}\nkill -TERM $$\nsleep 30\nexit 0\n`], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
   assert.equal(clean.error, undefined);
@@ -1131,6 +1131,34 @@ test("AT16v-b1 (pre-review of the PR459-r2 fix, medium): the start-up lines leav
   assert.match(caller.stdout, /\[.*inherit_errexit.*\]/);
   const s = setup({ BASHOPTS: "inherit_errexit" });
   assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+});
+
+// Codex PR459-r3 (medium), design note "The first command is the trap; POSIX mode comes in its own prefix": nothing runs
+// before the first command, and the first command is `trap` itself. The POSIX-mode assignment and the `$BASHOPTS` copy
+// are its own prefix assignments, so no statement precedes it in either group; under imported `trap` and `set` functions
+// the builtin's trap is the one set; neither prefix variable reaches a child after the start-up lines.
+test("AT16v-b1 (Codex PR459-r3): the first command is the trap, with POSIX mode in its own prefix; nothing leaks to a child", { timeout: 60_000 }, () => {
+  const all = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
+  // Both groups open with the trap command (prefix assignments only, no `;` before `trap`).
+  const groups = all[0].split(" {_sbd_err}>&2 2>/dev/null >/dev/null || ");
+  assert.equal(groups.length, 2);
+  for (const g of groups) assert.match(g, /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '/);
+  const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-first-")));
+  made.push(dir);
+  const file = path.join(dir, "first.sh");
+  writeFileSync(file, `${all[0]}\ntrap -p TERM >&2\n${all.slice(1, 3).join("\n")}\nenv >&2\n`);
+  for (const name of ["", "trap", "set"]) {
+    const env = { PATH: process.env.PATH };
+    if (name) env[`BASH_FUNC_${name}%%`] = `() { echo fn-${name}; }`;
+    const r = spawnSync("bash", [file], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL", env });
+    assert.equal(r.error, undefined, name);
+    assert.ok(!r.stdout.includes("fn-") && !r.stderr.includes("fn-"), `${name}: the caller's function never ran`);
+    assert.match(r.stderr, /^trap -- '.*sandboxd-install-failed interrupted.*' (SIG)?TERM$/m, name);
+    if (name) { assert.equal(r.status, 1, name); continue; }
+    // Clean: the start-up lines ran; no prefix variable is exported to a child.
+    assert.equal(r.status, 0, r.stderr);
+    assert.doesNotMatch(r.stderr, /^(_sbd_bo|POSIXLY_CORRECT)=/m);
+  }
 });
 
 // w3-b1 pre-review 3 (medium): an open-file limit that stops bash saving fd 1 and fd 2 for the refusal's group never turns
