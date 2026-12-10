@@ -988,12 +988,14 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   assert.match(code[0], /if \[ -n "\$\{_sbd_err-\}" \]; then .*>&"\$_sbd_err" 8>&- 9>&-/);
   assert.ok(!/\/dev\/fd\/8|>&8/.test(code[0]));
   // fd 8 is made permanent on the very next line; the start-up group follows it.
-  assert.equal(code[1], "exec 8>&2 || exec 8>&-");
-  assert.ok(code[2] === "{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV || true; unset BASH_ENV || true; } 2>/dev/null");
+  // Pre-review 2 of the PR458-r2 fix (high): the refusal of any imported function comes straight after the first trap.
+  assert.equal(code[1], '{ _sbd_env=$(</proc/$$/environ); case "$_sbd_env" in *BASH_FUNC_*) _sbd_r=${_sbd_refuse_imported_function:?} ;; esac; unset -v _sbd_env; } 2>/dev/null >/dev/null');
+  assert.equal(code[2], "exec 8>&2 || exec 8>&-");
+  assert.ok(code[3] === "{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV || true; unset BASH_ENV || true; } 2>/dev/null");
   // Codex PR456-r2: the exported check reads attributes by expansion (no command, no exit status to lose).
   // Codex PR456-r3 (medium): a name still exported after the drop ends the run with exit 1 and no child, not even a line.
-  assert.equal(code[3], 'case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac');
-  assert.equal(code[4], "set -euo pipefail");
+  assert.equal(code[4], 'case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac');
+  assert.equal(code[5], "set -euo pipefail");
   // The first trap un-exports all three, then re-reads them, before its own child (Codex PR456-r3, medium).
   assert.match(code[0], /^\{ trap 'trap "" PIPE; set \+u; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
   // Nothing before `set -euo pipefail` arms another trap.
@@ -1976,21 +1978,21 @@ test("AT16v/AT16w (Codex PR458-r2 (1)): a caller's glob settings never cut the s
   assert.ok(reset > 0 && sweep > reset, `${reset} ${sweep}`);
 });
 
-test("AT16v (pre-review of the PR458-r2 fix, medium): a glob reset skipped by a shadowing function fails `setup` with no call", { timeout: 120_000 }, () => {
-  // An exported function shadows `shopt` (or `unset`), so the reset group succeeds without resetting anything; only the
-  // read-back by parameter expansion can see it.
-  const SHOPT = "BASH_FUNC_shopt%%";
-  const UNSET = "BASH_FUNC_unset%%";
+test("AT16v (pre-review of the PR458-r2 fix): a glob reset skipped by a shadowing function never runs, and the reset is read back", { timeout: 120_000 }, () => {
+  // An exported function that shadows `shopt` (or `unset`) would make the reset group succeed without resetting anything:
+  // the run is refused at the top, exit 1, no line and no call.
   for (const env of [
-    { [SHOPT]: "() { return 0; }", BASHOPTS: "failglob" },
-    { [SHOPT]: "() { return 0; }", BASHOPTS: "nocasematch" },
-    { [UNSET]: "() { return 0; }", GLOBIGNORE: "*" },
+    { "BASH_FUNC_shopt%%": "() { return 0; }", BASHOPTS: "failglob" },
+    { "BASH_FUNC_shopt%%": "() { return 0; }", BASHOPTS: "nocasematch" },
+    { "BASH_FUNC_unset%%": "() { return 0; }", GLOBIGNORE: "*" },
   ]) {
     const tag = JSON.stringify(env);
     const s = setup(env, seedPrevious);
     assert.equal(s.r.status, 1, `${tag}: ${s.r.stderr}`);
-    assert.equal(s.r.stderr, "sandboxd-install-failed setup\n", tag);
+    assert.equal(s.r.stderr, "", tag);
+    assert.equal(s.r.stdout, "", tag);
     assert.deepEqual(s.calls, [], tag);
+    assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${PREV}`, tag);
   }
   // By source: the three read-backs run no command, and come straight after the reset.
   const src = readFileSync(SCRIPT, "utf8").split("\n");
@@ -1999,6 +2001,24 @@ test("AT16v (pre-review of the PR458-r2 fix, medium): a glob reset skipped by a 
   assert.equal(src[reset + 1], 'case ":$BASHOPTS:" in *:failglob:*|*:nullglob:*|*:nocaseglob:*|*:dotglob:*|*:globstar:*|*:extglob:*|*:nocasematch:*) fail setup ;; esac');
   assert.equal(src[reset + 2], "case $- in *f*) fail setup ;; esac");
   assert.equal(src[reset + 3], "case ${GLOBIGNORE+x} in x) fail setup ;; esac");
+});
+
+test("AT16v/AT16b (pre-review 2 of the PR458-r2 fix, high): any function the caller exports refuses the run before any child", { timeout: 120_000 }, () => {
+  // `exit` shadowed let a failed build carry on to a switch; `timeout` dropped every fixed line; `trap` left a signal
+  // unhandled; `exec` left fd 8 and the lock unopened. Each is refused at the top, with and without a failure to come.
+  for (const name of ["exit", "timeout", "trap", "exec", "say"]) {
+    for (const extra of [{}, { FAIL: "build" }, { KILL_AT_BUILD: "1" }]) {
+      const env = { [`BASH_FUNC_${name}%%`]: "() { return 0; }", ...extra };
+      const tag = JSON.stringify(env);
+      const s = setup(env, seedPrevious);
+      assert.equal(s.r.status, 1, `${tag}: ${s.r.stderr}`);
+      assert.equal(s.r.stderr, "", tag);
+      assert.equal(s.r.stdout, "", tag);
+      assert.deepEqual(s.calls, [], tag);
+      assert.equal(readlinkSync(path.join(s.root, "current")), `builds/${PREV}`, tag);
+      assert.ok(existsSync(path.join(s.root, "builds", PREV)), tag);
+    }
+  }
 });
 
 test("AT16w (Codex PR458-r2 (2)): a directory at the unit's old fixed `.tmp` path never takes the unit's copy or the unit's place", { timeout: 120_000 }, () => {

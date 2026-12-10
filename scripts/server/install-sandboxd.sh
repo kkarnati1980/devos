@@ -20,9 +20,11 @@
 # failed proof, so it keeps naming the last proved build. Success prints `sandboxd-install-ok agent=<digest> egress=<digest>`.
 # Decision B: a /run that carries a default ACL, or a host without getfacl (or without busctl and its system bus), is refused before anything is built.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker,
-# with one exception: a caller's SHELLOPTS, BASH_XTRACEFD or BASH_ENV that is still exported after the drop below ends the
-# run with exit 1, no line and no child (design note "No child runs before the caller's settings are verified gone", M3.1).
-# A caller's glob settings (BASHOPTS, `noglob`, GLOBIGNORE) are reset at start-up and read back; any still on fails `setup`.
+# with two exceptions: a caller's SHELLOPTS, BASH_XTRACEFD or BASH_ENV that is still exported after the drop below, and any
+# function the caller exported, end the run with exit 1, no line and no child (design notes "No child runs before the
+# caller's settings are verified gone" and "A caller's function never runs in place of the installer's own command", M3.1).
+# A caller's glob settings (BASHOPTS, `noglob`, GLOBIGNORE) are reset at start-up and the seven options it names, `noglob`
+# and GLOBIGNORE are read back; any still on fails `setup`.
 # A caller's exported SHELLOPTS, BASH_XTRACEFD or BASH_ENV is dropped from the environment before any child runs (AT16v).
 # SANDBOXD_PREFIX (which also prefixes /proc), DOCKER, SYSTEMCTL, GETFACL, BUSCTL and SANDBOXD_SOCKET_WAIT exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
@@ -45,6 +47,17 @@
 # way. `+o posix` (pre-review of the PR456-r1 fix, low): an exported posix mode would make a failed `exec` redirection
 # (the lock) end the shell with no fixed line.
 { trap 'trap "" PIPE; set +u; { export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; } 2>/dev/null || true; case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +euxv +o posix; } {_sbd_err}>&2 2>/dev/null >/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +euxv +o posix; } 2>/dev/null >/dev/null
+# Pre-review 2 of the PR458-r2 fix (high), design note "A caller's function never runs in place of the installer's own
+# command" (M3.1): bash imports every exported function (`BASH_FUNC_<name>%%`) before the first line, and a function named
+# `exit`, `timeout`, `trap`, `exec`, `shopt` or any other command takes that command's place, so one failure could carry on
+# to a switch, or a fixed line never be written. Shadowing cannot be closed one command at a time (`builtin`, `command`,
+# `unset` and `enable` can be shadowed too), so any imported function refuses the run here, right after the first trap and
+# before any child, by constructs no function can replace: the environment is read by `$(<file)` (no command) and the run
+# ends by a failed `${…:?}` expansion, which ends a non-interactive shell whatever `exit` and `set` are. The group's fd 2 and
+# fd 1 are /dev/null (the expansion's message, a caller's xtrace): exit 1, no line, no child. The first group's own
+# commands (`trap`, `set`) may run a caller's function once, with its output on /dev/null and nothing the caller could not
+# run itself.
+{ _sbd_env=$(</proc/$$/environ); case "$_sbd_env" in *BASH_FUNC_*) _sbd_r=${_sbd_refuse_imported_function:?} ;; esac; unset -v _sbd_env; } 2>/dev/null >/dev/null
 # Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
 # has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own stderr is duplicated
 # once, here, as fd 8, and `say` and the first trap write only to it (best effort: a closed stderr leaves no fd 8).
@@ -118,10 +131,9 @@ SOCKET_WAIT="${SANDBOXD_SOCKET_WAIT:-1800}"
 case "$P" in ""|/*) ;; *) fail setup ;; esac
 # Codex PR458-r2 (1), same design note: a caller's glob settings (an exported BASHOPTS with `failglob`, `nullglob` or
 # `dotglob`, `nocasematch`, an exported `noglob`, a GLOBIGNORE) never reach the installer's own globs (the sweep of `builds`)
-# or its children. Pre-review of the PR458-r2 fix (medium), design note "No child runs before the caller's settings are
-# verified gone": the reset can be skipped by an exported function that shadows `shopt`, `set` or `unset`, so its result is
-# read back by parameter expansion only (`$BASHOPTS`, `$-`, `${GLOBIGNORE+x}`, no command to shadow) and any setting still
-# on fails `setup` before any child runs.
+# or its children. Pre-review of the PR458-r2 fix (medium): the reset's result is read back by parameter expansion only
+# (`$BASHOPTS` for the seven options it turns off, `$-` for `noglob`, `${GLOBIGNORE+x}`), and any of them still on fails
+# `setup` before any child runs. (A shadowing function is refused at the top, above; the read-back is the second line.)
 { export -n BASHOPTS || true; shopt -u failglob nullglob nocaseglob dotglob globstar extglob nocasematch; set +f; unset GLOBIGNORE; } 2>/dev/null || fail setup
 case ":$BASHOPTS:" in *:failglob:*|*:nullglob:*|*:nocaseglob:*|*:dotglob:*|*:globstar:*|*:extglob:*|*:nocasematch:*) fail setup ;; esac
 case $- in *f*) fail setup ;; esac
