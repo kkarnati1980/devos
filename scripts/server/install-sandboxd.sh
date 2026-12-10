@@ -63,7 +63,7 @@
 # over it), or a read refused after a good open, stays the recorded limit.
 # Codex PR459-r2 (2 mediums), design note "Special builtins before any caller's function" (M3.1): the trap is armed
 # first again, as AT16v requires, and the refusal below runs after it. `LC_ALL=C` and `POSIXLY_CORRECT=y` are assignments
-# (no command): the second turns on POSIX mode at once, and in POSIX mode bash finds a special builtin (`trap`, `set`,
+# (no command; inside each group, so an inherited xtrace traces them to the group's /dev/null): the second turns on POSIX mode at once, and in POSIX mode bash finds a special builtin (`trap`, `set`,
 # `exit`, `export`, `unset`, `:`) before any function, so an imported `trap` or `set` function cannot stand in for them
 # here. `set +euxv` therefore really turns xtrace off before the environment is read (PR459-r2 (1): the read's assignment
 # was traced, values included, to a caller's BASH_XTRACEFD). A signal in the window before the refusal runs this trap:
@@ -71,7 +71,7 @@
 # fails or any function was imported (`timeout` and `[` are not special builtins); otherwise it writes the fixed line.
 # POSIX mode is turned off just after the refusal (an exported posix mode would make a failed `exec` redirection end
 # the shell with no line), and POSIXLY_CORRECT is unset so no child inherits it.
-LC_ALL=C; POSIXLY_CORRECT=y; { trap 'set +xu; trap "" PIPE; { _sbd_t=$(</proc/self/environ); } 2>/dev/null || exit 1; case "$_sbd_t" in *BASH_FUNC_*) exit 1 ;; esac; _sbd_t=; { export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; } 2>/dev/null || true; case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +euxv; } {_sbd_err}>&2 2>/dev/null >/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +euxv; } 2>/dev/null >/dev/null
+{ LC_ALL=C; POSIXLY_CORRECT=y; trap 'set +xu; trap "" PIPE; { _sbd_t=$(</proc/self/environ); } 2>/dev/null || exit 1; case "$_sbd_t" in *BASH_FUNC_*) exit 1 ;; esac; _sbd_t=; { export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; } 2>/dev/null || true; case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +euxv; } {_sbd_err}>&2 2>/dev/null >/dev/null || { LC_ALL=C; POSIXLY_CORRECT=y; trap 'trap "" PIPE; exit 1' INT TERM HUP; set +euxv; } 2>/dev/null >/dev/null
 # The imported-function refusal (its notes are above the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
 { case $- in *x*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
