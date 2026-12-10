@@ -714,7 +714,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // real stderr, for the trap's line, Codex PR456-r1 low 1).
   const all = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
   // w3-b1 pre-review (high): the imported-function refusal is the first line, before the first trap group, and uses no variable.
-  assert.equal(all[0], '{ case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/self/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; } 2>/dev/null >/dev/null');
+  assert.equal(all[0], '{ case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/self/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   const code = all.slice(1);
   assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+euxv \+o posix; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+euxv \+o posix; \} 2>\/dev\/null >\/dev\/null$/);
   // Its line goes only to that fd, and only when the group set it; it never tests or writes fd 8.
@@ -1013,4 +1013,27 @@ test("AT16v (w3-b1, Codex PR458-r3 and its class): any shell option a clean run 
   assert.equal(code[first + 3], 'case "$_sbd_b" in :|::) ;; *) fail setup ;; esac');
   assert.equal(code[first + 4], 'case "${GLOBIGNORE+x}" in x) fail setup ;; esac');
   for (const l of code.slice(at("exec 2>/dev/null || true"), first)) assert.ok(!/\$\(|`/.test(l), `no child before the check: ${l}`);
+});
+
+// w3-b1 pre-review 3 (medium): an open-file limit that stops bash saving fd 1 and fd 2 for the refusal's group never turns
+// the refusal off; the line fails closed.
+test("AT16v (w3-b1, pre-review 3, medium): with a low open-file limit an exported function is still refused, with nothing made", { timeout: 60_000 }, () => {
+  for (const n of [6, 5]) {
+    const prefix = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-lowfd-")));
+    made.push(prefix);
+    const log = path.join(prefix, "calls.log");
+    const fake = path.join(prefix, "docker");
+    writeFileSync(fake, `#!/bin/sh\necho "docker $*" >> "${log}"\nexit 1\n`);
+    chmodSync(fake, 0o755);
+    const envBin = spawnSync("sh", ["-c", "command -v env"], { encoding: "utf8" }).stdout.trim();
+    const sub = path.join(prefix, "p");
+    mkdirSync(sub);
+    const r = spawnSync(envBin, ["-i", `PATH=${process.env.PATH}`, `SANDBOXD_PREFIX=${sub}`, `DOCKER=${fake}`, `GETFACL=${fake}`, "BASH_FUNC_exit%%=() { return 0; }", REAL_BASH, "-c", `ulimit -n ${n}; exec "${REAL_BASH}" "$0"`, SCRIPT], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+    assert.equal(r.error, undefined, String(n));
+    assert.equal(r.status, 1, `${n}: ${r.stderr}`);
+    assert.equal(r.stdout, "", String(n));
+    assert.ok(!r.stderr.includes("sandboxd-install"), `${n}: ${r.stderr}`);
+    assert.ok(!existsSync(log), `${n}: no Docker call`);
+    assert.deepEqual(readdir(sub), [], `${n}: nothing made`);
+  }
 });
