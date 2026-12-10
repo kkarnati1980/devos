@@ -1969,11 +1969,36 @@ test("AT16v/AT16w (Codex PR458-r2 (1)): a caller's glob settings never cut the s
     assert.ok(!existsSync(path.join(s.root, "builds", PREV)), tag);
   }
   const src = readFileSync(SCRIPT, "utf8").split("\n");
-  assert.ok(src.includes('{ export -n BASHOPTS || true; shopt -u failglob nullglob nocaseglob dotglob globstar extglob; set +f; unset GLOBIGNORE; } 2>/dev/null || fail setup'));
+  assert.ok(src.includes('{ export -n BASHOPTS || true; shopt -u failglob nullglob nocaseglob dotglob globstar extglob nocasematch; set +f; unset GLOBIGNORE; } 2>/dev/null || fail setup'));
   // The reset comes before the first glob the installer expands.
   const reset = src.findIndex((l) => l.startsWith("{ export -n BASHOPTS"));
   const sweep = src.findIndex((l) => /^for old in "\$ROOT\/builds"\/\*/.test(l));
   assert.ok(reset > 0 && sweep > reset, `${reset} ${sweep}`);
+});
+
+test("AT16v (pre-review of the PR458-r2 fix, medium): a glob reset skipped by a shadowing function fails `setup` with no call", { timeout: 120_000 }, () => {
+  // An exported function shadows `shopt` (or `unset`), so the reset group succeeds without resetting anything; only the
+  // read-back by parameter expansion can see it.
+  const SHOPT = "BASH_FUNC_shopt%%";
+  const UNSET = "BASH_FUNC_unset%%";
+  for (const env of [
+    { [SHOPT]: "() { return 0; }", BASHOPTS: "failglob" },
+    { [SHOPT]: "() { return 0; }", BASHOPTS: "nocasematch" },
+    { [UNSET]: "() { return 0; }", GLOBIGNORE: "*" },
+  ]) {
+    const tag = JSON.stringify(env);
+    const s = setup(env, seedPrevious);
+    assert.equal(s.r.status, 1, `${tag}: ${s.r.stderr}`);
+    assert.equal(s.r.stderr, "sandboxd-install-failed setup\n", tag);
+    assert.deepEqual(s.calls, [], tag);
+  }
+  // By source: the three read-backs run no command, and come straight after the reset.
+  const src = readFileSync(SCRIPT, "utf8").split("\n");
+  const reset = src.findIndex((l) => l.startsWith("{ export -n BASHOPTS"));
+  assert.ok(reset > 0);
+  assert.equal(src[reset + 1], 'case ":$BASHOPTS:" in *:failglob:*|*:nullglob:*|*:nocaseglob:*|*:dotglob:*|*:globstar:*|*:extglob:*|*:nocasematch:*) fail setup ;; esac');
+  assert.equal(src[reset + 2], "case $- in *f*) fail setup ;; esac");
+  assert.equal(src[reset + 3], "case ${GLOBIGNORE+x} in x) fail setup ;; esac");
 });
 
 test("AT16w (Codex PR458-r2 (2)): a directory at the unit's old fixed `.tmp` path never takes the unit's copy or the unit's place", { timeout: 120_000 }, () => {

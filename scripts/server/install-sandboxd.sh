@@ -22,6 +22,7 @@
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker,
 # with one exception: a caller's SHELLOPTS, BASH_XTRACEFD or BASH_ENV that is still exported after the drop below ends the
 # run with exit 1, no line and no child (design note "No child runs before the caller's settings are verified gone", M3.1).
+# A caller's glob settings (BASHOPTS, `noglob`, GLOBIGNORE) are reset at start-up and read back; any still on fails `setup`.
 # A caller's exported SHELLOPTS, BASH_XTRACEFD or BASH_ENV is dropped from the environment before any child runs (AT16v).
 # SANDBOXD_PREFIX (which also prefixes /proc), DOCKER, SYSTEMCTL, GETFACL, BUSCTL and SANDBOXD_SOCKET_WAIT exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
@@ -116,8 +117,15 @@ SOCKET_WAIT="${SANDBOXD_SOCKET_WAIT:-1800}"
 # previous `current` link's target) and every `ln` take `--` before their operands.
 case "$P" in ""|/*) ;; *) fail setup ;; esac
 # Codex PR458-r2 (1), same design note: a caller's glob settings (an exported BASHOPTS with `failglob`, `nullglob` or
-# `dotglob`, an exported `noglob`, a GLOBIGNORE) never reach the installer's own globs (the sweep of `builds`) or its children.
-{ export -n BASHOPTS || true; shopt -u failglob nullglob nocaseglob dotglob globstar extglob; set +f; unset GLOBIGNORE; } 2>/dev/null || fail setup
+# `dotglob`, `nocasematch`, an exported `noglob`, a GLOBIGNORE) never reach the installer's own globs (the sweep of `builds`)
+# or its children. Pre-review of the PR458-r2 fix (medium), design note "No child runs before the caller's settings are
+# verified gone": the reset can be skipped by an exported function that shadows `shopt`, `set` or `unset`, so its result is
+# read back by parameter expansion only (`$BASHOPTS`, `$-`, `${GLOBIGNORE+x}`, no command to shadow) and any setting still
+# on fails `setup` before any child runs.
+{ export -n BASHOPTS || true; shopt -u failglob nullglob nocaseglob dotglob globstar extglob nocasematch; set +f; unset GLOBIGNORE; } 2>/dev/null || fail setup
+case ":$BASHOPTS:" in *:failglob:*|*:nullglob:*|*:nocaseglob:*|*:dotglob:*|*:globstar:*|*:extglob:*|*:nocasematch:*) fail setup ;; esac
+case $- in *f*) fail setup ;; esac
+case ${GLOBIGNORE+x} in x) fail setup ;; esac
 SOCKET="$P/run/devos-sandbox/sandbox.sock"
 UNIT="$P/etc/systemd/system/devos-sandboxd.service"
 WANTS="$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"
