@@ -712,20 +712,22 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // (medium): it runs before the start-up group that drops SHELLOPTS and BASH_ENV; it shares its
   // one-line group only with `set +euxv` (fd 2 and fd 1 on /dev/null, Codex PR456-r1 medium; a new fd of bash's own, the
   // real stderr, for the trap's line, Codex PR456-r1 low 1).
-  const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
+  const all = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
+  // w3-b1 pre-review (high): the imported-function refusal is the first line, before the first trap group, and uses no variable.
+  assert.equal(all[0], '{ case "$(</proc/$$/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/$$/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; } 2>/dev/null >/dev/null');
+  const code = all.slice(1);
   assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+euxv \+o posix; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+euxv \+o posix; \} 2>\/dev\/null >\/dev\/null$/);
   // Its line goes only to that fd, and only when the group set it; it never tests or writes fd 8.
   assert.match(code[0], /if \[ -n "\$\{_sbd_err-\}" \]; then .*>&"\$_sbd_err" 8>&- 9>&-/);
   assert.ok(!/\/dev\/fd\/8|>&8/.test(code[0]));
-  // w3-b1 (pre-review 2 of the PR458-r2 fix, high): the refusal of any imported function comes straight after the first
-  // trap; fd 8 is made permanent on the next line; the start-up group follows it.
-  assert.equal(code[1], '{ _sbd_env=$(</proc/$$/environ); case "$_sbd_env" in ""|*BASH_FUNC_*) _sbd_refuse=; _sbd_r=${_sbd_refuse:?} ;; esac; unset -v _sbd_env; } 2>/dev/null >/dev/null');
-  assert.equal(code[2], "exec 8>&2 || exec 8>&-");
-  assert.ok(code[3] === "{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV || true; unset BASH_ENV || true; } 2>/dev/null");
+  // fd 8 is made permanent on the very next line; the start-up group follows it.
+
+  assert.equal(code[1], "exec 8>&2 || exec 8>&-");
+  assert.ok(code[2] === "{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV || true; unset BASH_ENV || true; } 2>/dev/null");
   // Codex PR456-r2: the exported check reads attributes by expansion (no command, no exit status to lose).
   // Codex PR456-r3 (medium): a name still exported after the drop ends the run with exit 1 and no child, not even a line.
-  assert.equal(code[4], 'case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac');
-  assert.equal(code[5], "set -euo pipefail");
+  assert.equal(code[3], 'case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac');
+  assert.equal(code[4], "set -euo pipefail");
   // The first trap un-exports all three, then re-reads them, before its own child (Codex PR456-r3, medium).
   assert.match(code[0], /^\{ trap 'trap "" PIPE; set \+u; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
   // Nothing before `set -euo pipefail` arms another trap.
@@ -947,11 +949,27 @@ test("AT16v (w3-b1, pre-review 2 of the PR458-r2 fix, high): any function the ca
       assert.ok(!existsSync(path.join(s.prefix, "root/.devos/sandboxd-install.lock")), tag);
     }
   }
-  // Pre-review 3 (medium): an exported value for the refusal's own variable never turns the refusal off.
-  const s = setup({ "BASH_FUNC_exit%%": "() { return 0; }", _sbd_refuse: "1", _sbd_r: "1", FAIL: "build" }, seed);
-  assert.equal(s.r.status, 1, s.r.stderr);
-  assert.equal(s.r.stderr, "");
-  assert.deepEqual(s.calls, []);
+  // w3-b1 pre-review (high): a caller's `trap` or `set` function that makes variables readonly and leaves a no-op `exit`
+  // behind, or turns on aliases, never gets to run before the refusal.
+  for (const env of [
+    { "BASH_FUNC_trap%%": '() { builtin trap "$@"; readonly _sbd_env=clean _sbd_refuse=1 _sbd_r=1; eval "exit() { return 0; }"; }', FAIL: "build" },
+    { "BASH_FUNC_set%%": '() { readonly _sbd_refuse=1; eval "exit() { return 0; }"; builtin set "$@"; }', FAIL: "build" },
+    { "BASH_FUNC_set%%": '() { builtin shopt -s expand_aliases; alias "{"="false && {"; eval "exit() { return 0; }"; case "$*" in -euo*) builtin shopt -u expand_aliases; builtin unalias "{";; esac; builtin set "$@"; }', FAIL: "build" },
+  ]) {
+    const s = setup(env, seed);
+    const tag = Object.keys(env)[0];
+    assert.equal(s.r.status, 1, `${tag}: ${s.r.stderr}`);
+    assert.equal(s.r.stderr, "", tag);
+    assert.equal(s.r.stdout, "", tag);
+    assert.deepEqual(s.calls, [], tag);
+  }
+  // w3-b1 pre-review (low): a truly empty environment is not refused (it reaches the installer's own checks).
+  const prefix = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-emptyenv-")));
+  made.push(prefix);
+  const envBin = spawnSync("sh", ["-c", "command -v env"], { encoding: "utf8" }).stdout.trim();
+  const r = spawnSync(envBin, ["-i", REAL_BASH, "-c", 'case "$(</proc/$$/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/$$/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; echo reached'], { encoding: "utf8", timeout: SPAWN_LIMIT_MS });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "reached\n");
 });
 
 // Design note "The shell's options are a fixed set, read back whole, never a list of known-bad ones" (M3.1, w3-b1; Codex
@@ -964,6 +982,8 @@ test("AT16v (w3-b1, Codex PR458-r3 and its class): any shell option a clean run 
     { BASHOPTS: "failglob" }, { BASHOPTS: "nullglob:dotglob" }, { BASHOPTS: "nocasematch" }, { BASHOPTS: "nocaseglob" },
     { BASHOPTS: "extglob" }, { BASHOPTS: "globstar" }, { BASHOPTS: "lastpipe" }, { BASHOPTS: "inherit_errexit" },
     { BASHOPTS: "expand_aliases" }, { BASHOPTS: "checkwinsize:failglob:sourcepath" }, { GLOBIGNORE: "*" }, { GLOBIGNORE: "" },
+    // w3-b1 pre-review (medium): FUNCNEST=1 made every `fail` carry on to a success line; BASH_COMPAT is not in BASHOPTS.
+    { FUNCNEST: "1" }, { FUNCNEST: "1", FAIL: "build" }, { FUNCNEST: "1", SHELLOPTS: "noclobber" }, { FUNCNEST: "5" }, { BASH_COMPAT: "51" },
   ];
   for (const env of refused) {
     const tag = JSON.stringify(env);
@@ -984,7 +1004,9 @@ test("AT16v (w3-b1, Codex PR458-r3 and its class): any shell option a clean run 
   // By source: the whole-set check runs before the first child (`dirname`) and reads by expansion and `case` only.
   const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#"));
   const at = (x) => code.findIndex((l) => l.startsWith(x));
-  const first = at('case "$SHELLOPTS" in braceexpand:errexit:hashall:interactive-comments:nounset:pipefail) ;; *) fail setup ;; esac');
+  assert.equal(at('case "${FUNCNEST+x}${BASH_COMPAT+x}" in "") ;; *) unset -v FUNCNEST; fail setup ;; esac') + 1, at('case "$SHELLOPTS" in'));
+  const first = at('case "${FUNCNEST+x}') + 1;
+  assert.ok(at('case "$SHELLOPTS" in braceexpand:errexit:hashall:interactive-comments:nounset:pipefail) ;; *) fail setup ;; esac') === first);
   assert.ok(first > at("exec 2>/dev/null || true") && first > at("trap 'fail interrupted' INT TERM HUP"), "after fail and its trap");
   assert.ok(first < at('SELF_DIR="$(dirname'), "before the first child");
   assert.equal(code[first + 1], '_sbd_b=":$BASHOPTS:"');
