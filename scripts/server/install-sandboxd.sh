@@ -115,6 +115,9 @@ SOCKET_WAIT="${SANDBOXD_SOCKET_WAIT:-1800}"
 # `mv` or `ln` is built from `$P`, which is empty or absolute, so it starts with `/`. The one operand read from disk (the
 # previous `current` link's target) and every `ln` take `--` before their operands.
 case "$P" in ""|/*) ;; *) fail setup ;; esac
+# Codex PR458-r2 (1), same design note: a caller's glob settings (an exported BASHOPTS with `failglob`, `nullglob` or
+# `dotglob`, an exported `noglob`, a GLOBIGNORE) never reach the installer's own globs (the sweep of `builds`) or its children.
+{ export -n BASHOPTS || true; shopt -u failglob nullglob nocaseglob dotglob globstar extglob; set +f; unset GLOBIGNORE; } 2>/dev/null || fail setup
 SOCKET="$P/run/devos-sandbox/sandbox.sock"
 UNIT="$P/etc/systemd/system/devos-sandboxd.service"
 WANTS="$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"
@@ -181,7 +184,7 @@ halt() {
   sc disable devos-sandboxd
   # Pre-review of the PR458-r1 fix (nit 1): an older version's fixed `.tmp` file goes too. No glob is used here: a caller's
   # exported `failglob` would abandon the halt on a glob that matches nothing (pre-review 2 of that fix, medium).
-  { rm -f "$UNIT" "$UNIT.tmp" "$WANTS" "$DROPIN" "$DROPIN.tmp" ${DROPIN_TMP:+"$DROPIN_TMP"} 8>&- 9>&-; } 2>/dev/null
+  { rm -f "$UNIT" "$UNIT.tmp" "$WANTS" "$DROPIN" "$DROPIN.tmp" ${DROPIN_TMP:+"$DROPIN_TMP"} ${UNIT_TMP:+"$UNIT_TMP"} 8>&- 9>&-; } 2>/dev/null
   sc daemon-reload
   load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null 8>&- 9>&-)"; rc=$?
   [ "$rc" = 0 ] || load=unanswered
@@ -205,6 +208,7 @@ INSTALLED=0
 KEEP=0
 EXTRACT=""
 DROPIN_TMP=""
+UNIT_TMP=""
 
 [ -n "$P" ] || [ "$(id -u 8>&- 9>&-)" -eq 0 ] || fail not-root
 # Pre-review of the PR424-r2 fix (low 2): every step has a failure handler, so every failure prints its fixed line.
@@ -414,7 +418,11 @@ acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null 8>&- 
 # "Boot starts only a proved install" (PR434-r1 (2)): the wants link is gone, and proved gone, until the proof; `enable` runs
 # after it.
 { rm -f "$WANTS" 8>&- 9>&- && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ]; } 2>/dev/null || fail unit
-{ install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" 8>&- 9>&- && mv -fT "$UNIT.tmp" "$UNIT" 8>&- 9>&-; } 2>/dev/null || fail unit
+# Codex PR458-r2 (2): the unit's temp file is made by `mktemp` as the drop-in's is (PR458-r1 (2)); a directory planted at
+# a fixed `.tmp` path would take `install`'s copy and then be renamed into the unit's place. `install -T` writes only that file.
+UNIT_TMP="$(mktemp "$UNIT.XXXXXXXX" 2>/dev/null 8>&- 9>&-)" || fail unit
+{ [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ] && install -T -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT_TMP" 8>&- 9>&- \
+  && [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ] && mv -fT "$UNIT_TMP" "$UNIT" 8>&- 9>&-; } 2>/dev/null || fail unit
 # Design note (c): the proof start runs this install's build, not `current`: the runtime drop-in empties `ExecStart=` and
 # names the new build's paths (the same lock and flags as the unit), with `Restart=no` and an empty `RestartForceExitStatus=`
 # ("No restart can pass for the first start", PR432-r1 (1)). It names no condition, so an operator's own conditions hold.

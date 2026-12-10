@@ -1957,3 +1957,42 @@ test("AT16w (Codex PR458-r1 (3)): a previous `current` whose target starts with 
     assert.deepEqual(r.calls, [], bad);
   }
 });
+
+test("AT16v/AT16w (Codex PR458-r2 (1)): a caller's glob settings never cut the sweep short or end a good run", { timeout: 120_000 }, () => {
+  for (const env of [{ BASHOPTS: "failglob" }, { BASHOPTS: "nullglob:dotglob" }, { SHELLOPTS: "noglob" }, { GLOBIGNORE: "*" }]) {
+    const tag = JSON.stringify(env);
+    const s = setup(env, seedPrevious);
+    assert.equal(s.r.status, 0, `${tag}: ${s.r.stderr}`);
+    assert.equal(s.r.stderr, "", tag);
+    installed(s, tag);
+    // The sweep ran: the previous build directory is gone.
+    assert.ok(!existsSync(path.join(s.root, "builds", PREV)), tag);
+  }
+  const src = readFileSync(SCRIPT, "utf8").split("\n");
+  assert.ok(src.includes('{ export -n BASHOPTS || true; shopt -u failglob nullglob nocaseglob dotglob globstar extglob; set +f; unset GLOBIGNORE; } 2>/dev/null || fail setup'));
+  // The reset comes before the first glob the installer expands.
+  const reset = src.findIndex((l) => l.startsWith("{ export -n BASHOPTS"));
+  const sweep = src.findIndex((l) => /^for old in "\$ROOT\/builds"\/\*/.test(l));
+  assert.ok(reset > 0 && sweep > reset, `${reset} ${sweep}`);
+});
+
+test("AT16w (Codex PR458-r2 (2)): a directory at the unit's old fixed `.tmp` path never takes the unit's copy or the unit's place", { timeout: 120_000 }, () => {
+  for (const first of [true, false]) {
+    const tag = first ? "first install" : "previous build";
+    const s = setup({}, (prefix) => {
+      if (!first) seedPrevious(prefix);
+      const d = path.join(prefix, "etc/systemd/system/devos-sandboxd.service.tmp");
+      mkdirSync(d, { recursive: true });
+    });
+    assert.equal(s.r.status, 0, `${tag}: ${s.r.stderr}`);
+    installed(s, tag);
+    assert.ok(statSync(s.unit).isFile() && !lstatSync(s.unit).isSymbolicLink(), tag);
+    assert.equal((statSync(s.unit).mode & 0o777), 0o644, tag);
+    assert.deepEqual(readdir(path.join(s.prefix, "etc/systemd/system/devos-sandboxd.service.tmp")), [], tag);
+    const temps = readdir(path.join(s.prefix, "etc/systemd/system")).filter((n) => /^devos-sandboxd\.service\.(?!tmp$)/.test(n));
+    assert.deepEqual(temps, [], tag);
+  }
+  const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  assert.ok(src.some((l) => /^UNIT_TMP="\$\(mktemp "\$UNIT\.XXXXXXXX" 2>\/dev\/null 8>&- 9>&-\)" \|\| fail unit$/.test(l)));
+  for (const l of src) assert.ok(!/install [^|]*"\$UNIT\.tmp"/.test(l), l);
+});
