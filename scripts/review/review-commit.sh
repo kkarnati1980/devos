@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # DevOS — Codex review of one change (D1 Reviewer; bootstrap tool for Phases 0–4, superseded by M3.4)
-# Version: 1.0.6
+# Version: 1.0.7
 # v1.0.1 (Codex review 55ee78d): pristine checkout — reset + clean the work tree, verify
 # HEAD == head SHA and an empty `git status` before AND after the review, else no verdict
 # is stored; strict schema validation; diff is base...head (merge-base), so a stacked
@@ -28,6 +28,7 @@
 # M0.3 verdict schema; stores /root/.devos/verdicts/<sha>.json. Exit 0 = PASS, 2 = CHANGES_REQUESTED.
 # Repo access: read-only deploy key /root/.ssh/devos_ro. Run from a copy outside the work tree
 # (it checks out other commits): /root/.devos/bin/review-commit.sh
+# v1.0.7 (DEVOS-294, KK, 9 Dec 2026): the prompt carries the severity calibration (function `severity_calibration`); see decision 0041.
 set -euo pipefail
 
 DIR=/root/.devos
@@ -39,6 +40,24 @@ export GIT_SSH_COMMAND="ssh -i /root/.ssh/devos_ro -o IdentitiesOnly=yes -o Stri
 
 fail() { printf '  \033[1;31mFAIL\033[0m %s\n' "$*" >&2; exit 1; }
 redact() { sed -E 's/sk-[A-Za-z0-9_*.-]+/sk-[redacted]/g'; }
+
+# Severity calibration (KK, 9 Dec 2026, DEVOS-294; same text as rules.md 'Review guidelines'). Only these five kinds of
+# finding may be high or medium; everything else is low and never blocks a PASS. D1, the floor guard, the schema and the
+# acceptance tests are unchanged.
+severity_calibration() {
+  cat <<'CAL'
+Severity calibration (KK, 9 Dec 2026): DevOS is a private tool with one owner, reachable only over his tailnet.
+Most inputs come from DevOS's own code. Mark a finding high or medium only when it is one of these:
+1. a failure of the module contract or one of its acceptance tests;
+2. a build-standard floor issue (F1 secret exposure, F2 internal-URL fetch, F3 network or resource isolation) or an ADR-0011 rule;
+3. a real security hole where untrusted input crosses a boundary: sandboxed project code, web or repo content, provider API responses, or the dashboard's and API's HTTP inputs;
+4. loss or corruption of data, or an irreversible action taken without its approval;
+5. a regression of existing behaviour or tests.
+Everything else is low: report it, but it never blocks a PASS, and it becomes a checklist follow-up. That includes
+hypothetical edge cases on internal or package-made inputs (unusual Unicode, Windows device names, extreme lengths,
+exotic number ranges), style, naming, and extra hardening beyond the contract.
+CAL
+}
 
 # floor_guard_block <main-sha> <head-sha>: run in the review clone. Runs MAIN's copy of the floor guard (as CI
 # does; the head's copy is PR-controlled) on main...head and prints the prompt block for Codex. Hit text is
@@ -254,6 +273,7 @@ pristine "$H"
 MB="$(git merge-base "$B" "$H")"
 fgblock="$(floor_guard_block "$B" "$H")"
 fgrules="$(floor_guard_rules)"
+calrules="$(severity_calibration)"
 pristine "$H"   # the guard only reads; prove it
 
 prompt="You are the independent Reviewer (Codex, read-only) for the DevOS repository.
@@ -268,6 +288,7 @@ commits no secret, and stays within the module's owned files (plus cited ADRs).
 Otherwise CHANGES_REQUESTED with one finding per concrete defect: severity (high/medium/low), file,
 line (in the head version), evidence, consequence. Low-severity notes alone must not block PASS:
 CHANGES_REQUESTED needs at least one high or medium finding (a verdict that breaks this is rejected).
+${calrules}
 ${fgrules}
 ${fgblock}
 Set \"sha\" to ${H}. Respond only with the JSON object."
