@@ -717,7 +717,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${SELF_DIR@a}${SRC@a}${STAGE@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${agent@a}${c@a}${egress@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${SELF_DIR@a}${SRC@a}${STAGE@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1295,7 +1295,13 @@ test("AT16v (w3-b1, pre-review 3, medium): with a low open-file limit an exporte
 function assignedNames(src) {
   const code = src.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
   const names = new Set();
-  for (const m of code.matchAll(/(?:^|[;{( ]|local |declare [-a-z]* )([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=/gm)) names.add(m[1]);
+  // Codex PR461-r2 (medium): text inside a double-quoted string on its line (an odd count of unescaped `"` before it) is
+  // never an assignment (the staged line's `agent=` and `egress=` labels).
+  const quoted = (m) => {
+    const before = code.slice(code.lastIndexOf("\n", m.index) + 1, m.index);
+    return (before.replace(/\\./g, "").match(/"/g) || []).length % 2 === 1;
+  };
+  for (const m of code.matchAll(/(?:^|[;{( ]|local |declare [-a-z]* )([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=/gm)) if (!quoted(m)) names.add(m[1]);
   for (const m of code.matchAll(/\{([A-Za-z_][A-Za-z0-9_]*)\}[<>]/g)) names.add(m[1]);
   for (const m of code.matchAll(/(?:\bfor|\bread(?: -[a-z]+)*) +([A-Za-z_][A-Za-z0-9_]*)/g)) names.add(m[1]);
   for (const m of code.matchAll(/\bunset -v((?: +[A-Za-z_][A-Za-z0-9_]*)+)/g)) for (const n of m[1].trim().split(/ +/)) names.add(n);
@@ -1312,6 +1318,8 @@ test("AT16v-b2 (Codex PR460-r3, medium): the refusal reads the readonly attribut
   const checked = [...m[1].matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)@a\}/g)].map((x) => x[1]).sort();
   assert.deepEqual(checked, assignedNames(src));
   assert.ok(!checked.includes("BASH_ENV"), "BASH_ENV is un-exported, never assigned");
+  // Codex PR461-r2 (medium): the staged line's labels are not names the script assigns.
+  for (const label of ["agent", "egress"]) assert.ok(!checked.includes(label), label);
 });
 
 test("AT16v-b2 (Codex PR460-r3, medium): a BASH_ENV that makes any assigned name readonly is refused with exit 1 and no child; a harmless one stages", { timeout: 120_000 }, () => {
@@ -1329,6 +1337,10 @@ test("AT16v-b2 (Codex PR460-r3, medium): a BASH_ENV that makes any assigned name
     assert.deepEqual(s.calls, [], `${name}: no child`);
     assert.ok(!existsSync(path.join(s.prefix, "root")), `${name}: nothing made`);
   }
+  // Codex PR461-r2 (medium): a name the script never assigns or unsets (the staged line's labels) may be readonly.
+  const labels = path.join(own, "labels.sh");
+  writeFileSync(labels, "readonly agent egress\n");
+  staged(setup({ BASH_ENV: labels }), "readonly agent and egress");
   const ok = path.join(own, "harmless.sh");
   writeFileSync(ok, "harmless=1\n");
   staged(setup({ BASH_ENV: ok }), "harmless BASH_ENV");
