@@ -50,7 +50,7 @@
 # locale bash took from the caller (LC_ALL, LC_CTYPE, LANG, LOCPATH); in a double-byte locale such as GBK a lead byte at the
 # end of the previous entry joins the `B` of `BASH_FUNC_` (the NULs between entries are dropped) and the match failed, so
 # the group first sets `LC_ALL=C` (an assignment, not a command: no function can stand in; bash re-runs setlocale on it).
-# It stays C for the whole run and its children; every fixed line and every match here is ASCII. Trade-off, recorded against "the first command arms the trap": a signal during this line's two reads ends the run
+# It stays C for the whole shell (children inherit it only if the caller exported LC_ALL); every fixed line and match here is ASCII. Trade-off, recorded against "the first command arms the trap": a signal during this line's two reads ends the run
 # by the signal's default action, with no fixed line; nothing has been made or started at that point.
 { LC_ALL=C; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/self/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # Codex PR442-r1 and PR453-r4 (medium), design note "A guard is armed, and a read is checked, before the step it guards"
