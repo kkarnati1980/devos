@@ -1239,7 +1239,7 @@ test("AT16v (w3-b1, pre-review 3, medium): with a low open-file limit an exporte
   }
 });
 
-// Codex PR460-r3 (medium), design note "A caller's BASH_ENV is the caller's code, and the run refuses it" (M3.1): the names
+// Codex PR460-r3 (medium), design note "A BASH_ENV that pins a name the script sets is refused" (M3.1): the names
 // the refusal reads for a readonly attribute are exactly the names the script assigns (read from the script itself).
 function assignedNames(src) {
   const code = src.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
