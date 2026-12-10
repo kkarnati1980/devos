@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap 'set +xu; LC_ALL=C; trap "" PIPE INT TERM HUP; { _sbd_t=$(</proc/self/environ); } 2>/dev/null || exit 1; case "$_sbd_t" in *BASH_FUNC_*) exit 1 ;; esac; _sbd_t=; { export -n SHELLOPTS BASH_XTRACEFD BASH_ENV POSIXLY_CORRECT _sbd_bo _sbd_t _sbd_env; } 2>/dev/null || true; { unset -v _sbd_t _sbd_env; } 2>/dev/null || true; case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; LC_ALL=C; set +euxv; } {_sbd_err}>&2 2>/dev/null >/dev/null || { _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set +euxv; } 2>/dev/null >/dev/null
+{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap 'set +xu; LC_ALL=C; trap "" PIPE INT TERM HUP; { _sbd_t=$(</proc/self/environ); } 2>/dev/null || exit 1; case "$_sbd_t" in *BASH_FUNC_*) exit 1 ;; esac; _sbd_t=; { export -n SHELLOPTS BASH_XTRACEFD BASH_ENV POSIXLY_CORRECT _sbd_bo _sbd_t _sbd_env; } 2>/dev/null || true; { unset -v _sbd_t _sbd_env; } 2>/dev/null || true; case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; exec {_sbd_err}>&"$_sbd_err"; LC_ALL=C; set +euxv; } {_sbd_err}>&2 2>/dev/null >/dev/null || { _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set +euxv; } 2>/dev/null >/dev/null
 # Design note "Nothing is read before the first command but the shebang" (M3.1, Codex PR460-r2, medium): the first
 # command (the trap group above) is line 2, and every comment, the header included, comes after it. An exported `verbose`
 # echoes each line bash reads to the caller's stderr until that group's `set +euxv`; with the notes first, 10 KiB of
@@ -126,7 +126,8 @@
 # exported errexit and nounset until `set -euo pipefail` below (Codex PR456-r1, low 2). Codex PR456-r1 (low 1): the trap's
 # line goes to a new fd that bash allocates for the group (`{_sbd_err}>&2`, 10 or above, never one the caller holds) and
 # that stays open after it, the real stderr, so no window (in the group, or before `exec 8>&2`) writes to a caller's fd 8;
-# the trap writes nothing when that dup failed (closed stderr). Codex PR444-r2: the line is written like every other one, by a time-limited external `printf` (the
+# the trap writes nothing when that dup failed (closed stderr). Codex PR461-r3 (medium): inside the group, `exec {_sbd_err}>&"$_sbd_err"` remakes that fd with `exec`, because an
+# exported `varredir_close` closes a group's `{var}` fd when the group ends; the AT16v-b1 option case tries every option. Codex PR444-r2: the line is written like every other one, by a time-limited external `printf` (the
 # inner group's own fd 2, and so the shell's job-status line, is /dev/null), so a full stderr pipe cannot hold a signalled
 # run either. No line the installer prints is a builtin write. The `fail` trap below replaces it. With a closed stderr
 # bash itself opens the script read-only as fd 2, so the group's dup succeeds and the trap's write simply fails (no line,

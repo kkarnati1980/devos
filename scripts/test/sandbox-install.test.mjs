@@ -720,7 +720,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${SELF_DIR@a}${SRC@a}${STAGE@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
-  assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
+  assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
   // Its line goes only to that fd, and only when the group set it; it never tests or writes fd 8.
   assert.match(code[0], /if \[ -n "\$\{_sbd_err-\}" \]; then .*>&"\$_sbd_err" 8>&- 9>&-/);
   assert.ok(!/\/dev\/fd\/8|>&8/.test(code[0]));
@@ -1355,4 +1355,37 @@ test("AT16v-b2 (Codex PR460-r3, low): a lock that cannot be opened fails `setup`
   // The only difference is the lock path, so the lock is the step that failed.
   staged(setup({}), "no lock directory");
   assert.ok(readFileSync(SCRIPT, "utf8").split("\n").includes('{ exec 9>>"$LOCK"; } 2>/dev/null || fail setup'), "the lock's open fails `setup`");
+});
+
+// Design note "Every shell option a caller can export is tried in the start-up window" (M3.1, Codex PR461-r3, medium):
+// the class is a caller's exported option changing what the first group leaves behind before the option check runs.
+// Rather than one case per option, every option this bash knows (`shopt` and `set -o`, read from bash itself) is exported
+// alone into a copy of the script that, right after the first group, records whether the trap's fd is still open and
+// then signals itself. Each run must leave that fd open and print exactly the `interrupted` line last, exit 1, and make
+// nothing. `noexec` and `onecmd` run no command after the first, so they print nothing and make nothing (recorded limit).
+test("AT16v-b1 (Codex PR461-r3, medium): under every exported shell option, a signal right after the first group keeps the trap's fd and fails `interrupted`", { timeout: 120_000 }, () => {
+  const own = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-opts-")));
+  made.push(own);
+  const lines = readFileSync(SCRIPT, "utf8").split("\n");
+  assert.match(lines[1], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap /, "line 2 is the first group");
+  const copy = path.join(own, "install.sh");
+  writeFileSync(copy, [lines[0], lines[1], '[ -e /proc/$$/fd/$_sbd_err ] && _o=fd-open; echo "${_o-fd-closed}" >&2; kill -TERM $$', ...lines.slice(2)].join("\n"));
+  const names = (cmd) => spawnSync(REAL_BASH, ["-c", cmd], { encoding: "utf8" }).stdout.split("\n").filter(Boolean).map((l) => l.split(/\s+/)[0]);
+  const specs = [...names("shopt").map((o) => ["BASHOPTS", o]), ...names("set -o").map((o) => ["SHELLOPTS", o])];
+  assert.ok(specs.some(([, o]) => o === "varredir_close"), "the option of PR461-r3 is in the list");
+  assert.ok(specs.length > 60, `every option: ${specs.length}`);
+  for (const [v, o] of specs) {
+    const prefix = path.join(own, `p-${o}`);
+    mkdirSync(prefix);
+    const r = spawnSync(REAL_BASH, [copy], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, env: { PATH: process.env.PATH, P: prefix, [v]: o } });
+    const label = `${v}=${o}: ${r.status} ${r.stderr}`;
+    assert.equal(r.stdout, "", label);
+    if (o === "noexec" || o === "onecmd") {
+      assert.ok(!/sandboxd-install-|fd-/.test(r.stderr), label);
+    } else {
+      assert.equal(r.status, 1, label);
+      assert.deepEqual(r.stderr.split("\n").slice(-3), ["fd-open", "sandboxd-install-failed interrupted", ""], label);
+    }
+    assert.deepEqual(readdir(prefix), [], `${label}: nothing made`);
+  }
 });
