@@ -734,7 +734,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // The first trap un-exports all three, then re-reads them, before its own child (Codex PR456-r3, medium).
   // Codex PR459-r2: before anything else the trap turns xtrace off and, while a function may still be imported, ends with
   // exit 1 and no child (a failed read included).
-  assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'set \+xu; LC_ALL=C; trap "" PIPE; \{ _sbd_t=\$\(<\/proc\/self\/environ\); \} 2>\/dev\/null \|\| exit 1; case "\$_sbd_t" in \*BASH_FUNC_\*\) exit 1 ;; esac; _sbd_t=; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV POSIXLY_CORRECT _sbd_bo _sbd_t _sbd_env; \} 2>\/dev\/null \|\| true; \{ unset -v _sbd_t _sbd_env; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
+  assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'set \+xu; LC_ALL=C; trap "" PIPE INT TERM HUP; \{ _sbd_t=\$\(<\/proc\/self\/environ\); \} 2>\/dev\/null \|\| exit 1; case "\$_sbd_t" in \*BASH_FUNC_\*\) exit 1 ;; esac; _sbd_t=; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV POSIXLY_CORRECT _sbd_bo _sbd_t _sbd_env; \} 2>\/dev\/null \|\| true; \{ unset -v _sbd_t _sbd_env; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
   // Nothing before `set -euo pipefail` arms another trap.
   assert.ok(!code.slice(1, code.indexOf("set -euo pipefail")).some((l) => /^\s*\{?\s*trap /.test(l)));
 });
@@ -1137,6 +1137,34 @@ test("AT16v-b1 (pre-review of the PR459-r2 fix, medium): the start-up lines leav
 // before the first command, and the first command is `trap` itself. The POSIX-mode assignment and the `$BASHOPTS` copy
 // are its own prefix assignments, so no statement precedes it in either group; under imported `trap` and `set` functions
 // the builtin's trap is the one set; neither prefix variable reaches a child after the start-up lines.
+// Codex PR460-r2 (medium), design note "Nothing is read before the first command but the shebang": an exported `verbose`
+// echoes every line bash reads until the first line's `set +euxv`, so the trap group is line 2 and every comment follows it.
+// Pre-review of the PR459-r3 fix (low): the first trap ignores INT, TERM and HUP before anything else, so a second signal
+// while its `timeout` child writes the line cannot run the trap again (two `interrupted` lines before).
+test("AT16v-b1 (pre-review of the PR459-r3 fix): a second signal during the first trap's line prints `interrupted` once", { timeout: 60_000 }, () => {
+  const first = readFileSync(SCRIPT, "utf8").split("\n")[1];
+  const bin = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-2sig-")));
+  made.push(bin);
+  // A `timeout` that sends HUP to the shell running the trap, then does the real work.
+  writeFileSync(path.join(bin, "timeout"), `#!/bin/sh\nkill -HUP $PPID\nsleep 0.3\nexec "${spawnSync("bash", ["-c", "command -v timeout"], { encoding: "utf8" }).stdout.trim()}" "$@"\n`, { mode: 0o755 });
+  const r = spawnSync("bash", ["-c", `exec env PATH="${bin}:$PATH" bash -c "$0"`, `${first}\nkill -TERM $$\nsleep 30\nexit 0\n`], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" });
+  assert.equal(r.error, undefined);
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr, "sandboxd-install-failed interrupted\n");
+});
+
+test("AT16v-b1 (Codex PR460-r2): with `verbose` exported, only the shebang and the first command are echoed before the trap", { timeout: 60_000 }, () => {
+  const lines = readFileSync(SCRIPT, "utf8").split("\n");
+  assert.equal(lines[0], "#!/usr/bin/env bash");
+  assert.ok(lines[1].startsWith("{ _sbd_bo=$BASHOPTS POSIXLY_CORRECT=y trap "), lines[1]);
+  const s = setup({ SHELLOPTS: "verbose" });
+  assert.equal(s.r.status, 0, s.r.stderr);
+  assert.match(s.r.stdout, /^sandboxd-install-staged agent=sha256:[0-9a-f]{64} egress=sha256:[0-9a-f]{64}\n$/);
+  // Exactly the two lines read before verbose goes off, well under a small pipe buffer (main echoed about 5 KiB).
+  assert.equal(s.r.stderr, `${lines[0]}\n${lines[1]}\n`);
+  assert.ok(Buffer.byteLength(s.r.stderr) < 2048, `${Buffer.byteLength(s.r.stderr)} bytes`);
+});
+
 test("AT16v-b1 (Codex PR459-r3): the first command is the trap, with POSIX mode in its own prefix; nothing leaks to a child", { timeout: 60_000 }, () => {
   const all = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
   // Both groups open with the trap command (prefix assignments only, no `;` before `trap`).
