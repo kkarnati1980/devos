@@ -92,17 +92,20 @@
 # fails or any function was imported (`timeout` and `[` are not special builtins); otherwise it writes the fixed line.
 # POSIX mode is turned off just after the refusal (an exported posix mode would make a failed `exec` redirection end
 # the shell with no line), and POSIXLY_CORRECT is unset so no child inherits it.
-# Codex PR460-r3 (medium), design note "A caller's BASH_ENV is the caller's code, and the run refuses it" (M3.1, option (a),
-# narrowed): a BASH_ENV file runs before line 1 and can mark readonly a name this script assigns, which turned a run that
-# staged into a silent end. The run now refuses that caller on purpose: the refusal below first reads the readonly attribute of every name the script assigns
-# (`${name@a}`, parameter expansion, no command; the list is checked against the script by the test) and refuses the run
+# Codex PR460-r3 (medium), design note "A BASH_ENV that pins a name the script sets is refused" (M3.1): a BASH_ENV file runs before line 1 and can mark readonly a name this script assigns, which turned a run that
+# staged into a silent end. The run now refuses that caller on purpose: the refusal below first reads the readonly attribute of every name the script assigns or
+# unsets by name (`${name@a}`, parameter expansion, no command; the list is checked against the script by the test) and refuses the run
 # (exit 1, no line, no child) if any is readonly. Before it, a readonly `_sbd_bo` or `LC_ALL` already ends the shell at the
 # first line (a failed assignment in POSIX mode, exit 1, no line, no child), a readonly `_sbd_err` skips the first group
 # (its second arm runs), and a readonly POSIXLY_CORRECT leaves POSIX mode off; each of those ends here too. BASH_ENV itself
 # is not on the list (it is only un-exported, never assigned, so a readonly BASH_ENV still stages, AT16v PR456-r1).
+# Recorded limits (pre-review of this fix): a signal between the first line and this check runs the first trap, which
+# prints its true `interrupted` line; a readonly `_` or a readonly DOCKER_*/BUILDX_*/BUILDKIT_* name ends the run with
+# bash's own diagnostic and nothing made; and a BASH_ENV file can still define functions or aliases, disable builtins
+# (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${SELF_DIR@a}${SRC@a}${STAGE@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${agent@a}${c@a}${egress@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${SELF_DIR@a}${SRC@a}${STAGE@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${agent@a}${c@a}${egress@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
