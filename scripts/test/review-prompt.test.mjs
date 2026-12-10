@@ -40,6 +40,8 @@ test("AT17 (DEVOS-294): the prompt carries the severity calibration, and rules.m
     "loss or corruption of data, or an irreversible action taken without its approval",
     "a regression of existing behaviour or tests",
   ]) assert.match(flat, new RegExp(k));
+  assert.match(flat, /a real security hole where untrusted input crosses a boundary: /);
+  assert.match(flat, /a build-standard floor issue \(F1 secret exposure/);
   assert.match(flat, /Everything else is low: report it, but it never blocks a PASS, and it becomes a checklist follow-up\./);
   // The prompt uses this text, next to the existing CHANGES_REQUESTED rule, which stays.
   const src = fs.readFileSync(SCRIPT, "utf8");
@@ -49,6 +51,13 @@ test("AT17 (DEVOS-294): the prompt carries the severity calibration, and rules.m
   for (const f of ["rules.md", "CLAUDE.md", "AGENTS.md"]) {
     const t = fs.readFileSync(path.join(ROOT, f), "utf8").replace(/\s+/g, " ");
     assert.match(t, /Severity calibration \(KK, 9 Dec 2026\)/);
-    for (const k of ["a failure of the module contract or one of its acceptance tests", "loss or corruption of data, or an irreversible action taken without its approval", "a regression of existing behaviour or tests", "it never blocks a PASS, and it becomes a checklist follow-up"]) assert.ok(t.includes(k), `${f}: ${k}`);
+    for (const k of [
+      "a failure of the module contract or one of its acceptance tests",
+      "a build-standard floor issue (F1 secret exposure, F2 internal-URL fetch, F3 network or resource isolation) or an ADR-0011 rule",
+      "a real security hole where untrusted input crosses a boundary: sandboxed project code, web or repo content, provider API responses, or the dashboard's and API's HTTP inputs",
+      "loss or corruption of data, or an irreversible action taken without its approval",
+      "a regression of existing behaviour or tests",
+      "it never blocks a PASS, and it becomes a checklist follow-up",
+    ]) assert.ok(t.includes(k), `${f}: ${k}`);
   }
 });

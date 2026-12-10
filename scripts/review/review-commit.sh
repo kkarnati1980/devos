@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # DevOS — Codex review of one change (D1 Reviewer; bootstrap tool for Phases 0–4, superseded by M3.4)
-# Version: 1.0.6
+# Version: 1.0.7
 # v1.0.1 (Codex review 55ee78d): pristine checkout — reset + clean the work tree, verify
 # HEAD == head SHA and an empty `git status` before AND after the review, else no verdict
 # is stored; strict schema validation; diff is base...head (merge-base), so a stacked
