@@ -713,8 +713,9 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // one-line group only with `set +euxv` (fd 2 and fd 1 on /dev/null, Codex PR456-r1 medium; a new fd of bash's own, the
   // real stderr, for the trap's line, Codex PR456-r1 low 1).
   const all = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l !== "#!/usr/bin/env bash");
-  // w3-b1 pre-review (high): the imported-function refusal is the first line, before the first trap group, and uses no variable.
-  assert.equal(all[0], '{ LC_ALL=C; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/self/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  // w3-b1 pre-review (high): the imported-function refusal is the first line, before the first trap group; its end uses no
+  // variable. Codex PR459-r1 (medium): the environment's read is judged by its own status, and its copy is unset at once.
+  assert.equal(all[0], '{ LC_ALL=C; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   const code = all.slice(1);
   assert.match(code[0], /^\{ trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; set \+euxv \+o posix; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ trap 'trap "" PIPE; exit 1' INT TERM HUP; set \+euxv \+o posix; \} 2>\/dev\/null >\/dev\/null$/);
   // Its line goes only to that fd, and only when the group set it; it never tests or writes fd 8.
@@ -966,9 +967,55 @@ test("AT16v (w3-b1, pre-review 2 of the PR458-r2 fix, high): any function the ca
   const prefix = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-emptyenv-")));
   made.push(prefix);
   const envBin = spawnSync("sh", ["-c", "command -v env"], { encoding: "utf8" }).stdout.trim();
-  const r = spawnSync(envBin, ["-i", REAL_BASH, "-c", 'case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/self/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; echo reached'], { encoding: "utf8", timeout: SPAWN_LIMIT_MS });
+  const r = spawnSync(envBin, ["-i", REAL_BASH, "-c", `${refusalLine()}\necho reached`], { encoding: "utf8", timeout: SPAWN_LIMIT_MS });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, "reached\n");
+});
+
+// The script's own first command line (the imported-function refusal), read from the script so no test copies it by hand.
+function refusalLine() {
+  const line = readFileSync(SCRIPT, "utf8").split("\n").find((l) => l && !l.startsWith("#"));
+  assert.ok(line.startsWith("{ LC_ALL=C; "), line);
+  return line;
+}
+
+// Codex PR459-r1 (medium): a read of the environment that fails (an LSM rule that denies `environ` only) refuses the run;
+// it is judged by the read's own status, never by the empty text it leaves. The script's line is run with its environment
+// path pointed at a stand-in: a path whose open fails, an unreadable file, a clean file and one holding a function.
+test("AT16v-b1 (Codex PR459-r1, medium): a failed read of the environment refuses the run; a clean one does not", { timeout: 60_000 }, () => {
+  const line = refusalLine();
+  assert.equal(line.split("/proc/self/environ").length, 2, "one environment read");
+  const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-environ-")));
+  made.push(dir);
+  const clean = path.join(dir, "clean");
+  writeFileSync(clean, "PATH=/usr/bin\0HOME=/root\0");
+  const withFn = path.join(dir, "fn");
+  writeFileSync(withFn, "PATH=/usr/bin\0BASH_FUNC_exit%%=() { return 0; }\0");
+  const envBin = spawnSync("sh", ["-c", "command -v env"], { encoding: "utf8" }).stdout.trim();
+  // Run as a script file, as the installer is (`bash -c` ends a failed expansion with another status).
+  let k = 0;
+  const run = (stand) => {
+    const file = path.join(dir, `line-${k++}.sh`);
+    writeFileSync(file, `${line.replace("/proc/self/environ", stand)}\necho reached\n`);
+    chmodSync(file, 0o755);
+    return spawnSync(envBin, ["-i", REAL_BASH, file], { encoding: "utf8", timeout: SPAWN_LIMIT_MS });
+  };
+  // A missing path fails at open, as a denied `environ` does (EACCES); an unreadable file is also tried when not root.
+  const denied = path.join(dir, "denied");
+  writeFileSync(denied, "PATH=/usr/bin\0");
+  chmodSync(denied, 0o000);
+  const cases = [[path.join(dir, "missing"), false], [clean, true], [withFn, false]];
+  if (process.getuid() !== 0) cases.push([denied, false]);
+  for (const [stand, ok] of cases) {
+    const r = run(stand);
+    assert.equal(r.error, undefined, stand);
+    assert.equal(r.status, ok ? 0 : 1, `${stand}: ${r.stderr}`);
+    assert.equal(r.stdout, ok ? "reached\n" : "", stand);
+  }
+  // The copy of the environment is never left behind for a later step or a child.
+  const r = spawnSync(envBin, ["-i", "_sbd_env=caller", REAL_BASH, "-c", `${line}\necho "[\${_sbd_env-unset}]"; env | grep -c '^_sbd_env=' || true`], { encoding: "utf8", timeout: SPAWN_LIMIT_MS });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "[unset]\n0\n");
 });
 
 // Design note "The shell's options are a fixed set, read back whole, never a list of known-bad ones" (M3.1, w3-b1; Codex
@@ -1003,9 +1050,13 @@ test("AT16v (w3-b1, Codex PR458-r3 and its class): any shell option a clean run 
   // By source: the whole-set check runs before the first child (`dirname`) and reads by expansion and `case` only.
   const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#"));
   const at = (x) => code.findIndex((l) => l.startsWith(x));
-  assert.equal(at('case "${FUNCNEST+x}${BASH_COMPAT+x}" in "") ;; *) unset -v FUNCNEST; fail setup ;; esac') + 1, at('case "$SHELLOPTS" in'));
-  const first = at('case "${FUNCNEST+x}') + 1;
-  assert.ok(at('case "$SHELLOPTS" in braceexpand:errexit:hashall:interactive-comments:nounset:pipefail) ;; *) fail setup ;; esac') === first);
+  // Codex PR459-r1 (medium): FUNCNEST is checked after `fail` exists and just before the trap that calls `fail` is armed.
+  const nest = at('case "${FUNCNEST+x}${BASH_COMPAT+x}" in "") ;; *) unset -v FUNCNEST; fail setup ;; esac');
+  assert.ok(nest > at("fail() {"), "after fail is defined");
+  assert.equal(code[nest + 1], "trap 'fail interrupted' INT TERM HUP");
+  assert.equal(code.filter((l) => l.includes("FUNCNEST")).length, 1, "one FUNCNEST check");
+  const first = at('case "$SHELLOPTS" in braceexpand:errexit:hashall:interactive-comments:nounset:pipefail) ;; *) fail setup ;; esac');
+  assert.equal(code[first - 1], "exec 2>/dev/null || true");
   assert.ok(first > at("exec 2>/dev/null || true") && first > at("trap 'fail interrupted' INT TERM HUP"), "after fail and its trap");
   assert.ok(first < at('SELF_DIR="$(dirname'), "before the first child");
   assert.equal(code[first + 1], '_sbd_b=":$BASHOPTS:"');
