@@ -28,6 +28,23 @@
 # SANDBOXD_PREFIX, DOCKER and GETFACL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
+# Pre-review 2 of the PR458-r2 fix (high), design note "A caller's function never runs in place of the installer's own
+# command" (M3.1): bash imports every exported function (`BASH_FUNC_<name>%%`) before the first line, and a function named
+# `exit`, `timeout`, `trap`, `exec`, `set` or any other command takes that command's place. Shadowing cannot be closed one
+# command at a time (`builtin`, `command`, `unset` and `enable` can be shadowed too), so any imported function refuses the
+# run by constructs no function can replace: the environment is read by `$(<file)` (no command) and the run ends by a
+# failed `${…:?}` expansion (it fails while the arguments of `:` are expanded, before `:` itself, shadowed or not, could
+# run), which ends a non-interactive shell whatever `exit` and `set` are. w3-b1 pre-review (high): this is the script's
+# FIRST line, before the first trap group, because that group's `trap` and `set` are commands too, and a caller's `trap`
+# function run there could make the refusal's own variables readonly, or define aliases, and so switch the refusal off
+# (reproduced: a failed build carried on to `sandboxd-install-staged`, exit 0). The line uses no variable at all: the
+# expansion is of positional parameter 2147483647, which no caller and no function can set. The group's fd 2 and fd 1 are
+# /dev/null (the expansion's message, the null-byte warning, a caller's xtrace): exit 1, no line, no child. Before the
+# environment is judged, `/proc/$$/cmdline` (never empty while /proc is mounted) must read back non-empty, so a missing
+# /proc refuses (fail closed) while a truly empty environment (`env -i bash install-sandboxd.sh`) runs (w3-b1 pre-review,
+# low). Trade-off, recorded against "the first command arms the trap": a signal during this line's two reads ends the run
+# by the signal's default action, with no fixed line; nothing has been made or started at that point.
+{ case "$(</proc/$$/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/$$/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; } 2>/dev/null >/dev/null
 # Codex PR442-r1 and PR453-r4 (medium), design note "A guard is armed, and a read is checked, before the step it guards"
 # (M3.1): the script's first command arms a self-contained trap (no function needed), so a signal before `fail` exists,
 # during the start-up steps below, still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a
@@ -46,18 +63,6 @@
 # way. `+o posix` (pre-review of the PR456-r1 fix, low): an exported posix mode would make a failed `exec` redirection
 # (the lock) end the shell with no fixed line.
 { trap 'trap "" PIPE; set +u; { export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; } 2>/dev/null || true; case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +euxv +o posix; } {_sbd_err}>&2 2>/dev/null >/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +euxv +o posix; } 2>/dev/null >/dev/null
-# Pre-review 2 of the PR458-r2 fix (high), design note "A caller's function never runs in place of the installer's own
-# command" (M3.1): bash imports every exported function (`BASH_FUNC_<name>%%`) before the first line, and a function named
-# `exit`, `timeout`, `trap`, `exec`, `shopt` or any other command takes that command's place, so one failure could carry on
-# to a switch, or a fixed line never be written. Shadowing cannot be closed one command at a time (`builtin`, `command`,
-# `unset` and `enable` can be shadowed too), so any imported function refuses the run here, right after the first trap and
-# before any child, by constructs no function can replace: the environment is read by `$(<file)` (no command) and the run
-# ends by a failed `${…:?}` expansion, which ends a non-interactive shell whatever `exit` and `set` are. The group's fd 2 and
-# fd 1 are /dev/null (the expansion's message, a caller's xtrace): exit 1, no line, no child. The first group's own
-# commands (`trap`, `set`) may run a caller's function once, with its output on /dev/null and nothing the caller could not
-# run itself. The refusal's variable is emptied by assignment first (an exported `_sbd_refuse` cannot turn it off,
-# pre-review 3, medium), and an environment that reads back empty (no /proc) is refused too (pre-review 3, low).
-{ _sbd_env=$(</proc/$$/environ); case "$_sbd_env" in ""|*BASH_FUNC_*) _sbd_refuse=; _sbd_r=${_sbd_refuse:?} ;; esac; unset -v _sbd_env; } 2>/dev/null >/dev/null
 # Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
 # has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own stderr is duplicated
 # once, here, as fd 8, and `say` and the first trap write only to it (best effort: a closed stderr leaves no fd 8).
@@ -123,6 +128,11 @@ exec 2>/dev/null || true
 # `nocasematch`, `extdebug`, `lastpipe`, `inherit_errexit`, …) fails `setup`. (c) GLOBIGNORE set fails `setup`.
 # Limit: a bash release that turns a new `shopt` option on by default is refused (`setup`, nothing made) until it is added
 # to the allow-list; the refusal is fail-closed and names its step.
+# w3-b1 pre-review (medium): bash also imports FUNCNEST (a function nesting limit: with FUNCNEST=1 the call from `fail` to
+# `say` aborts `fail` before its `exit 1`, so every failure carried on to a success line) and BASH_COMPAT (a compatibility
+# level that `$BASHOPTS` does not show above 4.4). Either set fails `setup`; FUNCNEST is dropped first (a builtin, no
+# function runs before it) so that `fail` itself can run, and this check comes first so no other refusal calls `fail` under it.
+case "${FUNCNEST+x}${BASH_COMPAT+x}" in "") ;; *) unset -v FUNCNEST; fail setup ;; esac
 case "$SHELLOPTS" in braceexpand:errexit:hashall:interactive-comments:nounset:pipefail) ;; *) fail setup ;; esac
 _sbd_b=":$BASHOPTS:"
 for _sbd_o in checkwinsize cmdhist complete_fullquote extquote force_fignore globasciiranges globskipdots hostcomplete interactive_comments patsub_replacement progcomp promptvars sourcepath; do _sbd_b="${_sbd_b//:$_sbd_o:/:}"; done
