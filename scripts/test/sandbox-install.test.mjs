@@ -974,7 +974,7 @@ test("AT16v (w3-b1, pre-review 2 of the PR458-r2 fix, high): any function the ca
 // Design note "The shell's options are a fixed set, read back whole, never a list of known-bad ones" (M3.1, w3-b1; Codex
 // PR458-r2 (1), the pre-reviews of its fix and PR458-r3): any option a clean run would not have fails `setup`, before any
 // child and before anything is made.
-test("AT16v (w3-b1, Codex PR458-r3 and its class): any shell option a clean run would not have fails `setup` with nothing made", { timeout: 300_000 }, () => {
+test("AT16v (w3-b1, Codex PR458-r3 and its class): any shell option a clean run would not have fails `setup` with nothing made", { timeout: 120_000 }, () => {
   const refused = [
     { SHELLOPTS: "noclobber" }, { SHELLOPTS: "noglob" }, { SHELLOPTS: "notify:physical" }, { SHELLOPTS: "keyword" },
     { SHELLOPTS: "allexport" }, { SHELLOPTS: "privileged" }, { SHELLOPTS: "posix" }, { SHELLOPTS: "noclobber:xtrace" },
