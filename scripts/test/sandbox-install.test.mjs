@@ -717,7 +717,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${SELF_DIR@a}${SRC@a}${STAGE@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${agent@a}${c@a}${egress@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1237,4 +1237,57 @@ test("AT16v (w3-b1, pre-review 3, medium): with a low open-file limit an exporte
     assert.ok(!existsSync(log), `${n}: no Docker call`);
     assert.deepEqual(readdir(sub), [], `${n}: nothing made`);
   }
+});
+
+// Codex PR460-r3 (medium), design note "A caller's BASH_ENV is the caller's code, and the run refuses it" (M3.1): the names
+// the refusal reads for a readonly attribute are exactly the names the script assigns (read from the script itself).
+function assignedNames(src) {
+  const code = src.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  const names = new Set();
+  for (const m of code.matchAll(/(?:^|[;{( ]|local |declare [-a-z]* )([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=/gm)) names.add(m[1]);
+  for (const m of code.matchAll(/\{([A-Za-z_][A-Za-z0-9_]*)\}[<>]/g)) names.add(m[1]);
+  for (const m of code.matchAll(/(?:\bfor|\bread(?: -[a-z]+)*) +([A-Za-z_][A-Za-z0-9_]*)/g)) names.add(m[1]);
+  for (const w of ["local", "declare"]) names.delete(w);
+  return [...names].sort();
+}
+
+test("AT16v-b2 (Codex PR460-r3, medium): the refusal reads the readonly attribute of every name the script assigns", () => {
+  const src = readFileSync(SCRIPT, "utf8");
+  const line = refusalLine();
+  const m = line.match(/case "((?:\$\{[A-Za-z_][A-Za-z0-9_]*@a\})+)" in \*r\*\) : "\$\{2147483647:\?\}" ;; esac;/);
+  assert.ok(m, "a readonly check in the refusal line");
+  assert.ok(line.indexOf(m[0]) < line.indexOf("/proc/self/cmdline"), "before the environment reads");
+  const checked = [...m[1].matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)@a\}/g)].map((x) => x[1]).sort();
+  assert.deepEqual(checked, assignedNames(src));
+  assert.ok(!checked.includes("BASH_ENV"), "BASH_ENV is un-exported, never assigned");
+});
+
+test("AT16v-b2 (Codex PR460-r3, medium): a BASH_ENV that makes any assigned name readonly is refused with exit 1 and no child; a harmless one stages", { timeout: 120_000 }, () => {
+  const own = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-bash-env-names-")));
+  made.push(own);
+  for (const name of assignedNames(readFileSync(SCRIPT, "utf8"))) {
+    const be = path.join(own, `${name}.sh`);
+    writeFileSync(be, `readonly ${name}\n`);
+    const s = setup({ BASH_ENV: be });
+    assert.equal(s.r.status, 1, `${name}: ${s.r.stdout}${s.r.stderr}`);
+    assert.equal(s.r.stdout, "", name);
+    assert.ok(!/sandboxd-install-/.test(s.r.stderr), `${name}: no fixed line`);
+    // Only bash's own diagnostic of the failed redirection, for the first group's fd variable (recorded limit).
+    if (name !== "_sbd_err") assert.equal(s.r.stderr, "", name);
+    assert.deepEqual(s.calls, [], `${name}: no child`);
+  }
+  const ok = path.join(own, "harmless.sh");
+  writeFileSync(ok, "harmless=1\n");
+  staged(setup({ BASH_ENV: ok }), "harmless BASH_ENV");
+});
+
+test("AT16v-b2 (Codex PR460-r3, low): a lock that cannot be opened fails `setup` with its line, and the same run without it stages", { timeout: 120_000 }, () => {
+  const lock = (prefix) => mkdirSync(path.join(prefix, "root/.devos/sandboxd-install.lock"), { recursive: true });
+  const s = setup({}, lock);
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed setup\n");
+  assert.ok(!s.calls.some((c) => c.startsWith("docker ")));
+  // The only difference is the lock path, so the lock is the step that failed.
+  staged(setup({}), "no lock directory");
+  assert.ok(readFileSync(SCRIPT, "utf8").split("\n").includes('{ exec 9>>"$LOCK"; } 2>/dev/null || fail setup'), "the lock's open fails `setup`");
 });
