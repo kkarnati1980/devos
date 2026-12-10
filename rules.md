@@ -63,6 +63,13 @@ The runner makes every technical decision itself and records it with its reasons
 ## Review guidelines
 Codex (CLI `codex exec review` and, if enabled, the GitHub code-review app) reviews against these. Review only; never implement, fix, or push changes — Claude writes all code.
 - **Verdict:** PASS only if the change meets its module contract and acceptance tests, introduces no regression, and ships no secret. Otherwise CHANGES_REQUESTED, each finding tied to a file/line with the concrete failure.
+- **Severity calibration (KK, 9 Dec 2026).** DevOS is a private tool with one owner, reachable only over his tailnet. Most inputs come from DevOS's own code. Mark a finding **high or medium** only when it is one of these:
+  1. a failure of the module contract or one of its acceptance tests;
+  2. a build-standard floor issue (F1 secret exposure, F2 internal-URL fetch, F3 network or resource isolation) or an ADR-0011 rule;
+  3. a real security hole where untrusted input crosses a boundary: sandboxed project code, web or repo content, provider API responses, or the dashboard's and API's HTTP inputs;
+  4. loss or corruption of data, or an irreversible action taken without its approval;
+  5. a regression of existing behaviour or tests.
+  Everything else is **low**: report it, but it never blocks a PASS, and it becomes a checklist follow-up. That includes hypothetical edge cases on internal or package-made inputs (unusual Unicode, Windows device names, extreme lengths, exotic number ranges), style, naming, and extra hardening beyond the contract.
 - **Correctness first:** does it satisfy the cited requirement IDs and the `docs/modules/<id>.md` contract? Flag logic errors, unhandled edge cases, race conditions, and broken error handling over style.
 - **Security:** no secrets, keys, or tokens in code or config; input validated at trust boundaries; no new network egress outside the allow-list; least-privilege tokens only.
 - **Tests:** acceptance tests exist for the requirement and actually exercise it; no test weakened or skipped to pass.
