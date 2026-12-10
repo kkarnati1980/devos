@@ -40,13 +40,15 @@
 # (reproduced: a failed build carried on to `sandboxd-install-staged`, exit 0). The line uses no variable at all: the
 # expansion is of positional parameter 2147483647, which no caller and no function can set. The group's fd 2 and fd 1 are
 # /dev/null (the expansion's message, the null-byte warning, a caller's xtrace): exit 1, no line, no child. Before the
-# environment is judged, `/proc/$$/cmdline` (never empty while /proc is mounted) must read back non-empty, so a missing
+# environment is judged, `/proc/self/cmdline` (never empty while /proc is mounted; `self`, never `$$`: in a PID namespace
+# without its own /proc, `$$` names another process whose environ cannot be read, which read back empty and passed, w3-b1
+# pre-review 2, medium; a process can always read its own) must read back non-empty, so a missing
 # /proc refuses (fail closed) while a truly empty environment (`env -i bash install-sandboxd.sh`) runs (w3-b1 pre-review,
 # low). Trade-off, recorded against "the first command arms the trap": a signal during this line's two reads ends the run
 # by the signal's default action, with no fixed line; nothing has been made or started at that point.
-{ case "$(</proc/$$/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/$$/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; } 2>/dev/null >/dev/null
+{ case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/self/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; } 2>/dev/null >/dev/null
 # Codex PR442-r1 and PR453-r4 (medium), design note "A guard is armed, and a read is checked, before the step it guards"
-# (M3.1): the script's first command arms a self-contained trap (no function needed), so a signal before `fail` exists,
+# (M3.1): the script's first command after the imported-function refusal above arms a self-contained trap (no function needed), so a signal before `fail` exists,
 # during the start-up steps below, still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a
 # dead stderr changes nothing; pre-review low). The trap shares its group with `set +xv` only (an exported `verbose` echoes only the
 # lines read before it): the group's own fd 2 and fd 1 are /dev/null, so a caller's exported xtrace traces neither command
@@ -103,7 +105,7 @@ say() { { timeout --kill-after=1 5 printf '%s\n' "$1" >&8; } 2>/dev/null || true
 # Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
 fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; exit 1; }
 # Design note "One boundary for signals, one rule for paths" (a), after Codex PR437-r3 (1) and PR442-r1: the failing trap is
-# armed as the script's first action, before any path, variable or environment step and before the lock, so no step of the installer runs outside a trap that prints a
+# armed as the script's first action after the imported-function refusal, before any path, variable or environment step and before the lock, so no step of the installer runs outside a trap that prints a
 # fixed line. It is never held or re-armed (design note "Cleanup is named before the step that makes it, and runs where
 # no signal can stop it", below).
 trap 'fail interrupted' INT TERM HUP
