@@ -21,6 +21,10 @@
 # with one exception: a caller's SHELLOPTS, BASH_XTRACEFD or BASH_ENV that is still exported after the drop below ends the
 # run with exit 1, no line and no child (design note "No child runs before the caller's settings are verified gone", M3.1).
 # A caller's exported SHELLOPTS, BASH_XTRACEFD or BASH_ENV is dropped from the environment before any child runs (AT16v).
+# Two more refusals of an unclean caller (M3.1 w3-b1, after the review-round limit on #458): any function the caller exports
+# (`BASH_FUNC_<name>%%`) ends the run like a still-exported SHELLOPTS (exit 1, no line, no child), and any shell option that a
+# clean `bash` run would not have (`$SHELLOPTS` other than the one clean string, a `$BASHOPTS` entry outside the allow-list,
+# or GLOBIGNORE set) fails `setup` before any child runs. Nothing is reset: the run refuses and names `setup`.
 # SANDBOXD_PREFIX, DOCKER and GETFACL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
@@ -42,6 +46,18 @@
 # way. `+o posix` (pre-review of the PR456-r1 fix, low): an exported posix mode would make a failed `exec` redirection
 # (the lock) end the shell with no fixed line.
 { trap 'trap "" PIPE; set +u; { export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; } 2>/dev/null || true; case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac; if [ -n "${_sbd_err-}" ]; then { timeout --kill-after=1 5 printf "%s\n" "sandboxd-install-failed interrupted" >&"$_sbd_err" 8>&- 9>&-; } 2>/dev/null || true; fi; exit 1' INT TERM HUP; set +euxv +o posix; } {_sbd_err}>&2 2>/dev/null >/dev/null || { trap 'trap "" PIPE; exit 1' INT TERM HUP; set +euxv +o posix; } 2>/dev/null >/dev/null
+# Pre-review 2 of the PR458-r2 fix (high), design note "A caller's function never runs in place of the installer's own
+# command" (M3.1): bash imports every exported function (`BASH_FUNC_<name>%%`) before the first line, and a function named
+# `exit`, `timeout`, `trap`, `exec`, `shopt` or any other command takes that command's place, so one failure could carry on
+# to a switch, or a fixed line never be written. Shadowing cannot be closed one command at a time (`builtin`, `command`,
+# `unset` and `enable` can be shadowed too), so any imported function refuses the run here, right after the first trap and
+# before any child, by constructs no function can replace: the environment is read by `$(<file)` (no command) and the run
+# ends by a failed `${…:?}` expansion, which ends a non-interactive shell whatever `exit` and `set` are. The group's fd 2 and
+# fd 1 are /dev/null (the expansion's message, a caller's xtrace): exit 1, no line, no child. The first group's own
+# commands (`trap`, `set`) may run a caller's function once, with its output on /dev/null and nothing the caller could not
+# run itself. The refusal's variable is emptied by assignment first (an exported `_sbd_refuse` cannot turn it off,
+# pre-review 3, medium), and an environment that reads back empty (no /proc) is refused too (pre-review 3, low).
+{ _sbd_env=$(</proc/$$/environ); case "$_sbd_env" in ""|*BASH_FUNC_*) _sbd_refuse=; _sbd_r=${_sbd_refuse:?} ;; esac; unset -v _sbd_env; } 2>/dev/null >/dev/null
 # Pre-review 3 of c2-b-ii-a-1b-i (medium): a trap runs with whatever redirections the interrupted function call or group
 # has applied (`d … >/dev/null 2>&1`), so the fixed lines never go to fd 2 there: the script's own stderr is duplicated
 # once, here, as fd 8, and `say` and the first trap write only to it (best effort: a closed stderr leaves no fd 8).
@@ -92,6 +108,27 @@ trap 'fail interrupted' INT TERM HUP
 # (a time-limited external `printf`) writes there. `say`, `fail` and the failing trap are armed above, before this line, so
 # no signal finds a trap whose line would go to /dev/null.
 exec 2>/dev/null || true
+
+# Design note "The shell's options are a fixed set, read back whole, never a list of known-bad ones" (M3.1, w3-b1; removes the
+# class that Codex PR458-r2 (1), the pre-reviews of its fix and PR458-r3 each hit one member of: `failglob`, `noglob`,
+# `nocasematch`, a shadowed `shopt`, `noclobber`). A caller can export SHELLOPTS (every `set -o` option) and BASHOPTS (every
+# `shopt` option); bash turns each named option on before the first line, and un-exporting the name later leaves it on.
+# Here, before any child and before any path is used, the whole option state is compared with a clean run's, by parameter
+# expansion and `case` only (no command, so no caller's function can stand in for a check; the imported-function refusal
+# above is first anyway). (a) `$SHELLOPTS` must be exactly the string bash gives a clean `bash script` after the start-up
+# above (`set +euxv +o posix`, then `set -euo pipefail`): any other `set -o` option (`noclobber`, `noglob`, `noexec`,
+# `notify`, `physical`, `privileged`, `keyword`, `allexport`, `onecmd`, …) fails `setup`, with no list to keep. (b) Every
+# `$BASHOPTS` entry must be one a clean non-interactive bash 4.4–5.2 has on by default; each allowed name is removed from
+# the colon-framed string and anything left (`failglob`, `nullglob`, `dotglob`, `extglob`, `globstar`, `nocaseglob`,
+# `nocasematch`, `extdebug`, `lastpipe`, `inherit_errexit`, …) fails `setup`. (c) GLOBIGNORE set fails `setup`.
+# Limit: a bash release that turns a new `shopt` option on by default is refused (`setup`, nothing made) until it is added
+# to the allow-list; the refusal is fail-closed and names its step.
+case "$SHELLOPTS" in braceexpand:errexit:hashall:interactive-comments:nounset:pipefail) ;; *) fail setup ;; esac
+_sbd_b=":$BASHOPTS:"
+for _sbd_o in checkwinsize cmdhist complete_fullquote extquote force_fignore globasciiranges globskipdots hostcomplete interactive_comments patsub_replacement progcomp promptvars sourcepath; do _sbd_b="${_sbd_b//:$_sbd_o:/:}"; done
+case "$_sbd_b" in :|::) ;; *) fail setup ;; esac
+case "${GLOBIGNORE+x}" in x) fail setup ;; esac
+unset -v _sbd_b _sbd_o
 
 # Base images, resolved in CI on 8 Dec 2026 (M3.1 build record, c2-b-ii-a): multi-arch index digests.
 readonly NODE_SLIM='node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb'

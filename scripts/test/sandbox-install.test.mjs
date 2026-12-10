@@ -717,13 +717,15 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // Its line goes only to that fd, and only when the group set it; it never tests or writes fd 8.
   assert.match(code[0], /if \[ -n "\$\{_sbd_err-\}" \]; then .*>&"\$_sbd_err" 8>&- 9>&-/);
   assert.ok(!/\/dev\/fd\/8|>&8/.test(code[0]));
-  // fd 8 is made permanent on the very next line; the start-up group follows it.
-  assert.equal(code[1], "exec 8>&2 || exec 8>&-");
-  assert.ok(code[2] === "{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV || true; unset BASH_ENV || true; } 2>/dev/null");
+  // w3-b1 (pre-review 2 of the PR458-r2 fix, high): the refusal of any imported function comes straight after the first
+  // trap; fd 8 is made permanent on the next line; the start-up group follows it.
+  assert.equal(code[1], '{ _sbd_env=$(</proc/$$/environ); case "$_sbd_env" in ""|*BASH_FUNC_*) _sbd_refuse=; _sbd_r=${_sbd_refuse:?} ;; esac; unset -v _sbd_env; } 2>/dev/null >/dev/null');
+  assert.equal(code[2], "exec 8>&2 || exec 8>&-");
+  assert.ok(code[3] === "{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV || true; unset BASH_ENV || true; } 2>/dev/null");
   // Codex PR456-r2: the exported check reads attributes by expansion (no command, no exit status to lose).
   // Codex PR456-r3 (medium): a name still exported after the drop ends the run with exit 1 and no child, not even a line.
-  assert.equal(code[3], 'case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac');
-  assert.equal(code[4], "set -euo pipefail");
+  assert.equal(code[4], 'case "${SHELLOPTS@a}:${BASH_ENV@a}:${BASH_XTRACEFD@a}" in *x*) exit 1 ;; esac');
+  assert.equal(code[5], "set -euo pipefail");
   // The first trap un-exports all three, then re-reads them, before its own child (Codex PR456-r3, medium).
   assert.match(code[0], /^\{ trap 'trap "" PIPE; set \+u; \{ export -n SHELLOPTS BASH_XTRACEFD BASH_ENV; \} 2>\/dev\/null \|\| true; case "\$\{SHELLOPTS@a\}:\$\{BASH_ENV@a\}:\$\{BASH_XTRACEFD@a\}" in \*x\*\) exit 1 ;; esac; if /);
   // Nothing before `set -euo pipefail` arms another trap.
@@ -916,4 +918,78 @@ test("AT16v (pre-review of w3-a, medium): SHELLOPTS and BASH_ENV are dropped by 
   assert.deepEqual(s.calls, []);
   // By source: no `exec` of the script itself.
   assert.ok(!/\bexec env /.test(readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")));
+});
+
+// M3.1 w3-b1, design note "A caller's function never runs in place of the installer's own command" (pre-reviews 2 and 3 of
+// the PR458-r2 fix): any function the caller exports refuses the run before any child, with no line and nothing made.
+test("AT16v (w3-b1, pre-review 2 of the PR458-r2 fix, high): any function the caller exports refuses the run before any child", { timeout: 120_000 }, () => {
+  const OLD = "i-20261201000000-00000000";
+  const seed = (prefix) => {
+    const old = path.join(prefix, "root/.devos/sandbox/builds", OLD);
+    mkdirSync(path.join(old, "app"), { recursive: true });
+    writeFileSync(path.join(old, "node"), "old-node");
+    symlinkSync(old, path.join(prefix, "root/.devos/sandbox/current"));
+  };
+  // `exit` shadowed would carry a failed step on; `timeout` would drop every fixed line; `trap` would leave a signal
+  // unhandled; `exec` would leave fd 8 and the lock unopened; `shopt`/`unset` would skip a reset.
+  for (const name of ["exit", "timeout", "trap", "exec", "say", "shopt", "unset"]) {
+    for (const extra of [{}, { FAIL: "build" }, { KILL_AT_BUILD: "1" }]) {
+      const env = { [`BASH_FUNC_${name}%%`]: "() { return 0; }", ...extra };
+      const tag = JSON.stringify(env);
+      const s = setup(env, seed);
+      assert.equal(s.r.status, 1, `${tag}: ${s.r.stderr}`);
+      assert.equal(s.r.stderr, "", tag);
+      assert.equal(s.r.stdout, "", tag);
+      assert.deepEqual(s.calls, [], tag);
+      assert.deepEqual(readdir(s.root), ["builds", "current"], tag);
+      assert.deepEqual(readdir(path.join(s.root, "builds")), [OLD], tag);
+      assert.equal(readlinkSync(path.join(s.root, "current")), path.join(s.root, "builds", OLD), tag);
+      assert.ok(!existsSync(path.join(s.prefix, "root/.devos/sandboxd-install.lock")), tag);
+    }
+  }
+  // Pre-review 3 (medium): an exported value for the refusal's own variable never turns the refusal off.
+  const s = setup({ "BASH_FUNC_exit%%": "() { return 0; }", _sbd_refuse: "1", _sbd_r: "1", FAIL: "build" }, seed);
+  assert.equal(s.r.status, 1, s.r.stderr);
+  assert.equal(s.r.stderr, "");
+  assert.deepEqual(s.calls, []);
+});
+
+// Design note "The shell's options are a fixed set, read back whole, never a list of known-bad ones" (M3.1, w3-b1; Codex
+// PR458-r2 (1), the pre-reviews of its fix and PR458-r3): any option a clean run would not have fails `setup`, before any
+// child and before anything is made.
+test("AT16v (w3-b1, Codex PR458-r3 and its class): any shell option a clean run would not have fails `setup` with nothing made", { timeout: 300_000 }, () => {
+  const refused = [
+    { SHELLOPTS: "noclobber" }, { SHELLOPTS: "noglob" }, { SHELLOPTS: "notify:physical" }, { SHELLOPTS: "keyword" },
+    { SHELLOPTS: "allexport" }, { SHELLOPTS: "privileged" }, { SHELLOPTS: "posix" }, { SHELLOPTS: "noclobber:xtrace" },
+    { BASHOPTS: "failglob" }, { BASHOPTS: "nullglob:dotglob" }, { BASHOPTS: "nocasematch" }, { BASHOPTS: "nocaseglob" },
+    { BASHOPTS: "extglob" }, { BASHOPTS: "globstar" }, { BASHOPTS: "lastpipe" }, { BASHOPTS: "inherit_errexit" },
+    { BASHOPTS: "expand_aliases" }, { BASHOPTS: "checkwinsize:failglob:sourcepath" }, { GLOBIGNORE: "*" }, { GLOBIGNORE: "" },
+  ];
+  for (const env of refused) {
+    const tag = JSON.stringify(env);
+    const s = setup(env);
+    assert.equal(s.r.status, 1, tag);
+    assert.equal(s.r.stderr, "sandboxd-install-failed setup\n", tag);
+    assert.equal(s.r.stdout, "", tag);
+    assert.deepEqual(s.calls, [], tag);
+    assert.ok(!existsSync(s.root), tag);
+    assert.ok(!existsSync(path.join(s.prefix, "root")), tag);
+  }
+  // What a clean run already has, and the settings the start-up turns off itself, still install.
+  for (const env of [{ BASHOPTS: "checkwinsize:sourcepath:promptvars" }, { SHELLOPTS: "xtrace:errexit:nounset:verbose" }, { SHELLOPTS: "braceexpand:hashall" }]) {
+    const s = setup(env);
+    assert.equal(s.r.status, 0, `${JSON.stringify(env)}: ${s.r.stderr}`);
+    assert.match(s.r.stdout, /^sandboxd-install-staged agent=sha256:[0-9a-f]{64} egress=sha256:[0-9a-f]{64}\n$/);
+  }
+  // By source: the whole-set check runs before the first child (`dirname`) and reads by expansion and `case` only.
+  const code = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l && !l.startsWith("#"));
+  const at = (x) => code.findIndex((l) => l.startsWith(x));
+  const first = at('case "$SHELLOPTS" in braceexpand:errexit:hashall:interactive-comments:nounset:pipefail) ;; *) fail setup ;; esac');
+  assert.ok(first > at("exec 2>/dev/null || true") && first > at("trap 'fail interrupted' INT TERM HUP"), "after fail and its trap");
+  assert.ok(first < at('SELF_DIR="$(dirname'), "before the first child");
+  assert.equal(code[first + 1], '_sbd_b=":$BASHOPTS:"');
+  assert.match(code[first + 2], /^for _sbd_o in checkwinsize cmdhist complete_fullquote extquote force_fignore globasciiranges globskipdots hostcomplete interactive_comments patsub_replacement progcomp promptvars sourcepath; do _sbd_b="\$\{_sbd_b\/\/:\$_sbd_o:\/:\}"; done$/);
+  assert.equal(code[first + 3], 'case "$_sbd_b" in :|::) ;; *) fail setup ;; esac');
+  assert.equal(code[first + 4], 'case "${GLOBIGNORE+x}" in x) fail setup ;; esac');
+  for (const l of code.slice(at("exec 2>/dev/null || true"), first)) assert.ok(!/\$\(|`/.test(l), `no child before the check: ${l}`);
 });
