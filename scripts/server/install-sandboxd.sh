@@ -404,7 +404,7 @@ acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null 8>&- 
 # "Boot starts only a proved install" (PR434-r1 (2)): the wants link is gone, and proved gone, until the proof; `enable` runs
 # after it.
 { rm -f "$WANTS" 8>&- 9>&- && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ]; } 2>/dev/null || fail unit
-{ install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" 8>&- 9>&- && mv -f "$UNIT.tmp" "$UNIT" 8>&- 9>&-; } 2>/dev/null || fail unit
+{ install -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT.tmp" 8>&- 9>&- && mv -fT "$UNIT.tmp" "$UNIT" 8>&- 9>&-; } 2>/dev/null || fail unit
 # Design note (c): the proof start runs this install's build, not `current`: the runtime drop-in empties `ExecStart=` and
 # names the new build's paths (the same lock and flags as the unit), with `Restart=no` and an empty `RestartForceExitStatus=`
 # ("No restart can pass for the first start", PR432-r1 (1)). It names no condition, so an operator's own conditions hold.

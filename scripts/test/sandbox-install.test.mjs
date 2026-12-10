@@ -783,7 +783,11 @@ test("AT16s (pre-review of the #442 replacement, medium 1): a signal that reache
   assert.ok(assigns.length >= 8, `${assigns.length}`);
   // 1b-i-w: a read whose failure is itself an answer says so on its own line (`|| load=unanswered`, `|| true` for an
   // `is-active` whose non-zero status is an answer, or its status kept as `rc`); none can end the run through `set -e`.
-  for (const l of assigns) assert.match(l, /\|\| (fail [a-z-]+|return 1|true$|[a-z_]+=[a-z"]+$)|; rc=\$\?$/, l);
+  // Pre-review of w3-b (low): only the stop proof's and the put-back's named reads may treat a failure as an answer.
+  for (const l of assigns) {
+    if (/\|\| (fail [a-z-]+|return 1)/.test(l)) continue;
+    assert.match(l, /^\s*(state="\$\(.*\|\| true|load="\$\(.*\|\| load=unanswered|got="\$\(.*\|\| got=""|.*; rc=\$\?)$/, l);
+  }
 });
 
 test("AT16v (Codex PR444-r1): a full stdout pipe whose reader stays open never holds a good run or its install lock", { timeout: 60_000 }, () => {
@@ -880,7 +884,10 @@ test("AT16v (Codex PR444-r3, design note \"The shell never writes to stderr\"): 
   // By source: fd 2 goes to /dev/null right after fd 8, `say`, `fail` and the failing trap, and before any other step.
   const src = readFileSync(SCRIPT, "utf8");
   const at = (x) => src.indexOf(x);
-  assert.ok(at("exec 8>&2 || true") < at("say() {") && at("say() {") < at("fail() {") && at("fail() {") < at("trap 'fail interrupted' INT TERM HUP") && at("trap 'fail interrupted' INT TERM HUP") < at("exec 2>/dev/null || fail setup") && at("exec 2>/dev/null || fail setup") < at("P=\"${SANDBOXD_PREFIX"));
+  // Every anchor is present (pre-review of w3-b, medium: a missing anchor made the first link always true), in this order.
+  const order = ["exec 8>&2 || exec 8>&-", "say() {", "fail() {", "trap 'fail interrupted' INT TERM HUP", "exec 2>/dev/null || fail setup", "P=\"${SANDBOXD_PREFIX"];
+  for (const x of order) assert.ok(at(x) > -1, x);
+  for (let i = 1; i < order.length; i++) assert.ok(at(order[i - 1]) < at(order[i]), `${order[i - 1]} before ${order[i]}`);
 });
 
 // Design note "One boundary for signals, one rule for paths" (M3.1, after Codex PR437-r3).
@@ -1690,7 +1697,7 @@ test("AT16w (#447 nit): a `current` that is a regular file is not lost by the pu
 test("AT16v (#447 low 1, \"No line the installer prints can block\"): no child the installer runs inherits the install lock or the stderr copy", { timeout: 120_000 }, () => {
   const names = new Set();
   // A good run (with a previous build and a delayed socket, so every command runs), a halt after the start, and the put-back.
-  for (const [env, pre] of [[{ SOCKET_DELAY: "1" }, seedPrevious], [{ ENABLE_NO_LINK: "1" }, seedPrevious], [{ RECORD_DIR_AT_START: "1" }, seedPrevious], [{ FAIL_BUILD: "proxy.Dockerfile" }, () => {}]]) {
+  for (const [env, pre] of [[{ SOCKET_DELAY: "1" }, seedPrevious], [{ ENABLE_NO_LINK: "1" }, seedPrevious], [{ RESTART_AT_SWITCH: "1" }, seedPrevious], [{ RESTART_AT_SWITCH: "1", FAIL_PUTBACK: "1" }, seedPrevious], [{ FAIL_BUILD: "proxy.Dockerfile" }, () => {}]]) {
     const s = setup(env, pre);
     const log = readFileSync(path.join(s.dir, "fdlog"), "utf8").trim().split("\n");
     const label = JSON.stringify(env);
