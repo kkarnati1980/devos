@@ -179,7 +179,9 @@ halt() {
   # install's build and tags released (INSTALLED=0) or the halt reported as clean.
   stopped && stop_ok=1
   sc disable devos-sandboxd
-  { rm -f "$UNIT" "$UNIT.tmp" "$WANTS" "$DROPIN" ${DROPIN_TMP:+"$DROPIN_TMP"} 8>&- 9>&-; } 2>/dev/null
+  # Pre-review of the PR458-r1 fix (low 2, nit 1): a `mktemp` killed after making its file never named it, so every name of
+  # its pattern goes too, and so does an older version's fixed `.tmp` file.
+  { rm -f "$UNIT" "$UNIT.tmp" "$WANTS" "$DROPIN" "$DROPIN.tmp" ${DROPIN_TMP:+"$DROPIN_TMP"} "$DROPIN".???????? 8>&- 9>&-; } 2>/dev/null
   sc daemon-reload
   load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null 8>&- 9>&-)"; rc=$?
   [ "$rc" = 0 ] || load=unanswered
