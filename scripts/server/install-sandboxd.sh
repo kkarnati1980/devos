@@ -37,8 +37,9 @@
 # run), which ends a non-interactive shell whatever `exit` and `set` are. w3-b1 pre-review (high): this is the script's
 # FIRST line, before the first trap group, because that group's `trap` and `set` are commands too, and a caller's `trap`
 # function run there could make the refusal's own variables readonly, or define aliases, and so switch the refusal off
-# (reproduced: a failed build carried on to `sandboxd-install-staged`, exit 0). The line uses no variable at all: the
-# expansion is of positional parameter 2147483647, which no caller and no function can set. The group's fd 2 and fd 1 are
+# (reproduced: a failed build carried on to `sandboxd-install-staged`, exit 0). The refusal's end uses no variable: the
+# expansion is of positional parameter 2147483647, which no caller and no function can set (the one variable, the
+# environment's copy, is explained below). The group's fd 2 and fd 1 are
 # /dev/null (the expansion's message, the null-byte warning, a caller's xtrace): exit 1, no line, no child. Before the
 # environment is judged, `/proc/self/cmdline` (never empty while /proc is mounted; `self`, never `$$`: in a PID namespace
 # without its own /proc, `$$` names another process whose environ cannot be read, which read back empty and passed, w3-b1
@@ -52,7 +53,14 @@
 # the group first sets `LC_ALL=C` (an assignment, not a command: no function can stand in; bash re-runs setlocale on it).
 # It stays C for the whole shell (children inherit it only if the caller exported LC_ALL); every fixed line and match here is ASCII. Trade-off, recorded against "the first command arms the trap": a signal during this line's two reads ends the run
 # by the signal's default action, with no fixed line; nothing has been made or started at that point.
-{ LC_ALL=C; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; case "$(</proc/self/environ)" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+# Codex PR459-r1 (medium): the environment's read is checked by its own status, not by what it printed: a denied read of
+# `/proc/self/environ` alone (an LSM rule) made the substitution empty and the match passed. It is now a plain assignment
+# (a substitution's failure is the assignment's status; no command runs, and no function exists yet to stand in, since
+# nothing has run before this line) whose failure ends the run by the same failed expansion. The variable is assigned
+# here, never read from the caller (an imported value is overwritten; bash imports no `readonly` attribute), and is
+# emptied and unset before the group ends (`unset` is the builtin there: an imported function would already have ended
+# the run). A file that reads back empty without error (/dev/null bind-mounted over it) stays the recorded limit.
+{ LC_ALL=C; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # Codex PR442-r1 and PR453-r4 (medium), design note "A guard is armed, and a read is checked, before the step it guards"
 # (M3.1): the script's first command after the imported-function refusal above arms a self-contained trap (no function needed), so a signal before `fail` exists,
 # during the start-up steps below, still prints the fixed line and exits 1 (ignoring SIGPIPE itself, so a
@@ -114,6 +122,11 @@ fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; exit 1; }
 # armed as the script's first action after the imported-function refusal, before any path, variable or environment step and before the lock, so no step of the installer runs outside a trap that prints a
 # fixed line. It is never held or re-armed (design note "Cleanup is named before the step that makes it, and runs where
 # no signal can stop it", below).
+# Codex PR459-r1 (medium): FUNCNEST (and BASH_COMPAT) is checked here, after `fail` is defined and before the trap that
+# calls it is armed, so no signal ever runs `fail` under a caller's nesting limit (with FUNCNEST=1 the trap's `fail` lost
+# its `say` call and its `exit 1`, and the run reached the later refusal). Until this line a signal runs the first,
+# self-contained trap, which calls no function. See the option check below for why each is refused.
+case "${FUNCNEST+x}${BASH_COMPAT+x}" in "") ;; *) unset -v FUNCNEST; fail setup ;; esac
 trap 'fail interrupted' INT TERM HUP
 # Design note "The shell never writes to stderr" (Codex PR444-r3, after PR444-r1, its pre-review and PR444-r2): from here
 # on the shell's own fd 2 is /dev/null, so nothing bash writes by itself (a job-status line for a signalled child, an
@@ -140,8 +153,8 @@ exec 2>/dev/null || true
 # w3-b1 pre-review (medium): bash also imports FUNCNEST (a function nesting limit: with FUNCNEST=1 the call from `fail` to
 # `say` aborts `fail` before its `exit 1`, so every failure carried on to a success line) and BASH_COMPAT (a compatibility
 # level that `$BASHOPTS` does not show above 4.4). Either set fails `setup`; FUNCNEST is dropped first (a builtin, no
-# function runs before it) so that `fail` itself can run, and this check comes first so no other refusal calls `fail` under it.
-case "${FUNCNEST+x}${BASH_COMPAT+x}" in "") ;; *) unset -v FUNCNEST; fail setup ;; esac
+# function runs before it) so that `fail` itself can run. That check sits just before `trap 'fail interrupted'` above
+# (Codex PR459-r1), so neither the trap nor any refusal here ever calls `fail` under it.
 case "$SHELLOPTS" in braceexpand:errexit:hashall:interactive-comments:nounset:pipefail) ;; *) fail setup ;; esac
 _sbd_b=":$BASHOPTS:"
 for _sbd_o in checkwinsize cmdhist complete_fullquote extquote force_fignore globasciiranges globskipdots hostcomplete interactive_comments patsub_replacement progcomp promptvars sourcepath; do _sbd_b="${_sbd_b//:$_sbd_o:/:}"; done
