@@ -1,8 +1,10 @@
 // M3.6-b1-ii-b acceptance tests (docs/modules/M3.6.md rules 14 and 17d): AT15, ADR-0012 AT12 (CR-c) offline.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import "./ensure-build-loop.mjs"; // builds @devos/build-loop first when its dist is missing (standalone test run, Codex PR466-r1)
-import * as L from "../dist/lanes.js";
+// Dynamic imports, in order: the build helper finishes (it may wait for another test process's build) before the lane
+// module, which loads @devos/build-loop's dist at run time, is evaluated (static sibling imports can run concurrently, Codex PR466-r3).
+await import("./ensure-build-loop.mjs");
+const L = await import("../dist/lanes.js");
 
 const { startNext, resume, contractReopened, contractApproved, LaneError } = L;
 const text = (v) => (v === undefined ? undefined : JSON.stringify(v));
