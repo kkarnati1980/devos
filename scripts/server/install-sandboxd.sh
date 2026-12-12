@@ -113,7 +113,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${up@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${up@a}${ups@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -275,11 +275,11 @@ down() {
   case "$rc:$s" in 3:inactive|3:failed|4:inactive|4:failed) return 0 ;; *) return 1 ;; esac
 }
 # A unit that is not loaded and not running needs no stop; otherwise `stop` must leave it inactive or failed.
+# Codex PR468-r1 (2): a unit proved down is never sent `stop`, loaded or not: a stop job on an inactive unit still
+# propagates to every unit bound to it (`PartOf=`, `BindsTo=`, `Requires=` in another unit's own file), so it could stop
+# a service this run never touched. Only a unit not proved down is stopped, and the stop is then proved.
 stopped() {
-  local load
-  load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)" || load=unanswered
-  load="${load//[^a-z-]/}"
-  if [ "$load" = not-found ] && down; then return 0; fi
+  if down; then return 0; fi
   sc stop devos-sandboxd || return 1
   down
 }
@@ -342,13 +342,15 @@ tmp_gone() {
 # is missing, empty (no path), failed or timed out, or holds any entry that is not an absolute path (a path with a space
 # would split into one), is not proof.
 unit_free() {
-  local r t up
+  local r t up ups
   up="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p UnitPath --value 2>/dev/null)" || return 1
   case "$up" in *$'\n'*|*$'\t'*) return 1 ;; esac
-  IFS=' ' read -r -a r <<<"$up" || return 1
-  set -- "${r[@]}"
+  IFS=' ' read -r -a ups <<<"$up" || return 1
+  [ "${#ups[@]}" -gt 0 ] || return 1
+  # Codex PR468-r1 (1): the unit's own directory is always searched too, whatever the manager answers, because the halt
+  # removes every `devos-sandboxd.service.XXXXXXXX` file there: none may exist before this run.
+  set -- "${ups[@]}" "${UNIT%/*}"
   for t in "$@"; do case "$t" in /*) ;; *) return 1 ;; esac; done
-  [ "$#" -gt 0 ] || return 1
   while [ "$#" -gt 0 ]; do
     if [ -e "$1" ] || [ -L "$1" ]; then
       timeout --kill-after=10 30 find -L "$1" \( -name 'devos-sandboxd.service*' -o -name 'devos-.service.d' -o -name 'service.d' \) -exec false {} + >/dev/null 2>&1 || return 1

@@ -117,6 +117,9 @@ U="${unitF}"; D="${dropF}"
 case "$1" in
   is-active)
     if [ -e "${dir}/active" ]; then echo active; exit 0; fi
+    # KILL_AT_TEARDOWN (Codex PR464-r1 (4); PR468-r1 (2): no stop is sent to a unit proved down, so the signal comes at the
+    # teardown's first stop proof): SIGTERM to the installer once, at the first \`is-active\` after the staged unit loaded.
+    if [ -n "$KILL_AT_TEARDOWN" ] && [ -e "${dir}/seen-unit" ] && [ ! -e "${dir}/killed" ]; then touch "${dir}/killed"; p=$PPID; top=""; while [ "$p" -gt 1 ]; do case "$(tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in *"bash ${SCRIPT}"*) top=$p ;; esac; p=$(cut -d' ' -f4 /proc/$p/stat); done; [ -n "$top" ] && kill -TERM "$top"; fi
     printf '%s\\n' "\${IS_ACTIVE:-inactive}"; [ -n "$IS_ACTIVE_RC" ] && exit "$IS_ACTIVE_RC"; exit 3 ;;
   show)
     # Codex PR464-r3: the manager's own unit paths (UNIT_PATH replaces the list; EXTRA_UNIT_PATH adds one, as a
@@ -145,8 +148,6 @@ case "$1" in
   start|enable|restart) exit 1 ;;
   stop)
     { [ -e "$U" ] || [ -e "${dir}/active" ]; } || exit 5
-    # KILL_AT_TEARDOWN (Codex PR464-r1 (4)): SIGTERM to the installer at the teardown's stop of the staged unit.
-    [ -n "$KILL_AT_TEARDOWN" ] && [ -e "${dir}/seen-unit" ] && kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"
     [ -n "$STICKY_STOP" ] && exit 0
     rm -f "${dir}/active"; exit 0 ;;
   daemon-reload)
@@ -812,7 +813,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${up@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${up@a}${ups@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1527,14 +1528,12 @@ test("w3-b2a: a good run proves the stop, stages and loads the unit alone (no dr
     "systemctl show -p UnitPath --value",
     "systemctl show -p LoadState --value devos-sandboxd",
     "systemctl is-active devos-sandboxd",
-    "systemctl show -p LoadState --value devos-sandboxd",
     "systemctl is-active devos-sandboxd",
     "systemctl daemon-reload",
     "systemctl show -p FragmentPath --value devos-sandboxd",
     "systemctl show -p DropInPaths --value devos-sandboxd",
     "systemctl show -p Names --value devos-sandboxd",
-    "systemctl show -p LoadState --value devos-sandboxd",
-    "systemctl stop devos-sandboxd",
+    // Codex PR468-r1 (2): the staged unit is proved down, so no `stop` is sent (it would reach units bound to it).
     "systemctl is-active devos-sandboxd",
     "systemctl daemon-reload",
     "systemctl show -p LoadState --value devos-sandboxd",
@@ -1730,7 +1729,8 @@ test("w3-b2a2 (Codex PR464-r1 (4)): a signal during the normal teardown is not l
   const s = setup({ KILL_AT_TEARDOWN: "1" });
   failedHalt(s, "interrupted", "halted", "signal at the teardown");
   nothingInstalled(s, "signal at the teardown");
-  assert.ok(sys(s).includes("systemctl stop devos-sandboxd"), "the teardown's stop ran");
+  assert.ok(existsSync(path.join(s.dir, "killed")), "the signal came during the teardown");
+  assert.ok(!sys(s).includes("systemctl stop devos-sandboxd"), "no stop sent to a unit proved down");
 });
 
 test("w3-b2a2 (pre-review of the PR464-r2 fix, lows): a linked unit directory still has its temp file swept and proved; an entry inside a linked `.wants` directory fails `installed`", { timeout: 120_000 }, () => {
@@ -1811,4 +1811,12 @@ test("w3-b2a3 (Codex PR464-r3): after the load, a unit systemd reads from elsewh
     assert.ok(existsSync(path.join(s.dir, "seen-unit")), `${label}: the unit was loaded`);
     nothingInstalled(s, label);
   }
+});
+
+test("w3-b2a3 (Codex PR468-r1 (1)): a file named like the unit's temp file in the unit's own directory fails `installed` and is kept, even when the manager's unit paths leave that directory out", { timeout: 60_000 }, () => {
+  const s = setup({ UNIT_PATH: "/nonexistent-devos-a" }, (p) => { const d = path.join(p, path.dirname(UNIT_REL)); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "devos-sandboxd.service.ABCDEFGH"), "not this run's\n"); });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed installed\n");
+  assert.ok(!s.calls.some((c) => /^systemctl (stop|disable|daemon-reload|start|enable|restart)/.test(c)), "nothing stopped or changed");
+  assert.equal(readFileSync(path.join(s.prefix, path.dirname(UNIT_REL), "devos-sandboxd.service.ABCDEFGH"), "utf8"), "not this run's\n");
 });
