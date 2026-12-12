@@ -343,7 +343,10 @@ unit_free() {
     "$P/lib/systemd/system"
   while [ "$#" -gt 0 ]; do
     if [ -e "$1" ] || [ -L "$1" ]; then
-      timeout --kill-after=10 30 find -L "$1" \( -name 'devos-sandboxd.service*' -o -name 'devos-.service.d' -o -name 'service.d' -o -lname '*devos-sandboxd.service' \) -exec false {} + >/dev/null 2>&1 || return 1
+      timeout --kill-after=10 30 find -L "$1" \( -name 'devos-sandboxd.service*' -o -name 'devos-.service.d' -o -name 'service.d' \) -exec false {} + >/dev/null 2>&1 || return 1
+      # Re-review of the pre-review fix (low): under `-L` a link's own target text is tested only when it is broken, so the
+      # alias test by target text keeps its own walk without `-L`.
+      timeout --kill-after=10 30 find -H "$1" -lname '*devos-sandboxd.service' -exec false {} + >/dev/null 2>&1 || return 1
       r="$(timeout --kill-after=10 30 find -L "$1" -mindepth 1 -exec realpath -m -- {} + 2>/dev/null)" || return 1
       while IFS= read -r t; do
         case "${t##*/}" in devos-sandboxd.service*|devos-.service.d|service.d) return 1 ;; esac

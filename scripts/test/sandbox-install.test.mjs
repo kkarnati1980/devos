@@ -1728,3 +1728,15 @@ test("w3-b2a2 (pre-review of the PR464-r2 fix, lows): a linked unit directory st
   assert.equal(readlinkSync(path.join(w.prefix, "opt/wants/devos-sandboxd.service")), "/x");
   assert.ok(!w.calls.some((c) => /^systemctl (stop|disable|daemon-reload|start|enable|restart)/.test(c)), "nothing stopped or changed");
 });
+
+test("w3-b2a2 (re-review of the pre-review fix, low): a link whose own target names the unit fails `installed` even when it resolves to another existing file", { timeout: 60_000 }, () => {
+  const s = setup({}, (p) => {
+    mkdirSync(path.join(p, "etc/systemd/system"), { recursive: true });
+    mkdirSync(path.join(p, "etc/systemd/o"));
+    symlinkSync("/dev/null", path.join(p, "etc/systemd/o/devos-sandboxd.service"));
+    symlinkSync("../o/devos-sandboxd.service", path.join(p, "etc/systemd/system/a.service"));
+  });
+  assert.equal(s.r.status, 1, `${s.r.stdout}${s.r.stderr}`);
+  assert.equal(s.r.stderr, "sandboxd-install-failed installed\n");
+  assert.equal(readlinkSync(path.join(s.prefix, "etc/systemd/system/a.service")), "../o/devos-sandboxd.service");
+});
