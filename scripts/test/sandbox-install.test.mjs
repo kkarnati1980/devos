@@ -119,6 +119,19 @@ case "$1" in
     if [ -e "${dir}/active" ]; then echo active; exit 0; fi
     printf '%s\\n' "\${IS_ACTIVE:-inactive}"; [ -n "$IS_ACTIVE_RC" ] && exit "$IS_ACTIVE_RC"; exit 3 ;;
   show)
+    # Codex PR464-r3: the manager's own unit paths (UNIT_PATH replaces the list; EXTRA_UNIT_PATH adds one, as a
+    # SYSTEMD_UNIT_PATH in the manager's environment would; UNIT_PATH_RC fails the read), and its view of the loaded unit
+    # (FRAGMENT, DROPIN_PATHS, NAMES; the defaults are this run's file alone).
+    case "$3" in
+      UnitPath)
+        [ -n "$UNIT_PATH_RC" ] && exit "$UNIT_PATH_RC"
+        if [ -n "\${UNIT_PATH+x}" ]; then printf '%s\\n' "$UNIT_PATH"; exit 0; fi
+        R="${path.join(dir, "root")}"
+        printf '%s\\n' "$R/etc/systemd/system.control $R/run/systemd/system.control $R/run/systemd/transient $R/run/systemd/generator.early $R/etc/systemd/system $R/etc/systemd/system.attached $R/run/systemd/system $R/run/systemd/system.attached $R/run/systemd/generator $R/usr/local/lib/systemd/system $R/lib/systemd/system $R/usr/lib/systemd/system $R/run/systemd/generator.late\${EXTRA_UNIT_PATH:+ $R/$EXTRA_UNIT_PATH}"; exit 0 ;;
+      FragmentPath) [ -n "$FRAGMENT_RC" ] && exit "$FRAGMENT_RC"; if [ -n "\${FRAGMENT+x}" ]; then printf '%s\\n' "$FRAGMENT"; elif [ -e "$U" ]; then printf '%s\\n' "$U"; else echo; fi; exit 0 ;;
+      DropInPaths) printf '%s\\n' "$DROPIN_PATHS"; exit 0 ;;
+      Names) printf '%s\\n' "\${NAMES:-devos-sandboxd.service}"; exit 0 ;;
+    esac
     if [ ! -e "$U" ] && [ -e "${dir}/seen-unit" ]; then
       [ -n "$LOAD_STATE_RC" ] && exit "$LOAD_STATE_RC"
       [ -n "$LOAD_STATE" ] && { printf '%s\\n' "$LOAD_STATE"; exit 0; }
@@ -228,7 +241,11 @@ function nothingInstalled(s, label) {
 }
 /** Every file, link or other non-directory entry under `dir`, relative to it. */
 function filesUnder(dir) {
-  return existsSync(dir) ? spawnSync("find", [dir, "-mindepth", "1", "!", "-type", "d", "-printf", "%P\\n"], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean) : [];
+  if (!existsSync(dir)) return [];
+  // Codex PR464-r3 (low): a `find` that fails is never read as "nothing here".
+  const r = spawnSync("find", [dir, "-mindepth", "1", "!", "-type", "d", "-printf", "%P\\n"], { encoding: "utf8" });
+  assert.equal(r.status, 0, `find under ${dir}: ${r.stderr}`);
+  return r.stdout.trim().split("\n").filter(Boolean);
 }
 
 test("c2-b-ii-a-1b-i-s: a good staging run builds from the pinned bases, pins the local digests, checks the catalogue and installs nothing", { timeout: 60_000 }, () => {
@@ -795,7 +812,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${up@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1507,11 +1524,15 @@ test("w3-b2a: a good run proves the stop, stages and loads the unit alone (no dr
   // A fresh host: the unit is not loaded and not running, so the first proof needs no `stop`; the teardown stops the
   // staged (loaded) unit, proves the stop again after its last reload and reads LoadState back.
   assert.deepEqual(sys(s), [
+    "systemctl show -p UnitPath --value",
     "systemctl show -p LoadState --value devos-sandboxd",
     "systemctl is-active devos-sandboxd",
     "systemctl show -p LoadState --value devos-sandboxd",
     "systemctl is-active devos-sandboxd",
     "systemctl daemon-reload",
+    "systemctl show -p FragmentPath --value devos-sandboxd",
+    "systemctl show -p DropInPaths --value devos-sandboxd",
+    "systemctl show -p Names --value devos-sandboxd",
     "systemctl show -p LoadState --value devos-sandboxd",
     "systemctl stop devos-sandboxd",
     "systemctl is-active devos-sandboxd",
@@ -1739,4 +1760,49 @@ test("w3-b2a2 (re-review of the pre-review fix, low): a link whose own target na
   assert.equal(s.r.status, 1, `${s.r.stdout}${s.r.stderr}`);
   assert.equal(s.r.stderr, "sandboxd-install-failed installed\n");
   assert.equal(readlinkSync(path.join(s.prefix, "etc/systemd/system/a.service")), "../o/devos-sandboxd.service");
+});
+
+// Codex PR464-r3 (1), design note "The unit paths are systemd's own answer" (w3-b2a3): the paths searched are the running
+// manager's own (`show -p UnitPath`), never a list in the script; and after the load, systemd's own view of the unit must be
+// this run's file alone.
+test("w3-b2a3 (Codex PR464-r3 (1)): an entry named for the unit in a unit path the manager adds (SYSTEMD_UNIT_PATH) fails `installed`; an unproved UnitPath answer fails `installed` too", { timeout: 120_000 }, () => {
+  // EXTRA_UNIT_PATH names a directory under the case's own prefix, added to the manager's answer.
+  for (const [rel, seed, label] of [
+    ["opt/units", (d) => writeFileSync(path.join(d, "devos-sandboxd.service"), "extra\n"), "a unit file in an extra unit path"],
+    ["opt/units", (d) => { mkdirSync(path.join(d, "devos-sandboxd.service.d")); writeFileSync(path.join(d, "devos-sandboxd.service.d/x.conf"), "[Service]\nExecStart=\nExecStart=/bin/true\n"); }, "an override in an extra unit path"],
+    ["opt/units", (d) => { mkdirSync(path.join(d, "x.target.wants")); symlinkSync("/x", path.join(d, "x.target.wants/devos-sandboxd.service")); }, "a dependency link in an extra unit path"],
+  ]) {
+    const s = setup({ EXTRA_UNIT_PATH: rel }, (p) => { const d = path.join(p, rel); mkdirSync(d, { recursive: true }); seed(d); });
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
+    assert.ok(!s.calls.some((c) => /^systemctl (stop|disable|daemon-reload|start|enable|restart)/.test(c)), `${label}: nothing stopped or changed`);
+    assert.ok(!existsSync(path.join(s.dir, "seen-unit")), `${label}: nothing staged`);
+    assert.ok(filesUnder(path.join(s.prefix, rel)).length > 0, `${label}: left as it was`);
+  }
+  for (const [env, label] of [
+    [{ UNIT_PATH_RC: "1" }, "UnitPath unanswered"],
+    [{ UNIT_PATH_RC: "124" }, "UnitPath timed out"],
+    [{ UNIT_PATH: "" }, "UnitPath empty"],
+    [{ UNIT_PATH: "relative/system" }, "a relative unit path"],
+  ]) {
+    const s = setup(env);
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
+    assert.ok(!s.calls.some((c) => /^systemctl (stop|disable|daemon-reload|start|enable|restart)/.test(c)), `${label}: nothing stopped or changed`);
+    assert.ok(!existsSync(path.join(s.dir, "seen-unit")), `${label}: nothing staged`);
+  }
+});
+
+test("w3-b2a3 (Codex PR464-r3): after the load, a unit systemd reads from elsewhere, with a drop-in, or under another name fails `unit-foreign` and halts with nothing left", { timeout: 120_000 }, () => {
+  for (const [env, label] of [
+    [{ FRAGMENT: "/usr/lib/systemd/system/devos-sandboxd.service" }, "another fragment"],
+    [{ FRAGMENT_RC: "1" }, "FragmentPath unanswered"],
+    [{ DROPIN_PATHS: "/etc/systemd/system/service.d/x.conf" }, "a merged drop-in"],
+    [{ NAMES: "devos-sandboxd.service sandbox-alias.service" }, "an alias name"],
+  ]) {
+    const s = setup(env);
+    failedHalt(s, "unit-foreign", "halted", label);
+    assert.ok(existsSync(path.join(s.dir, "seen-unit")), `${label}: the unit was loaded`);
+    nothingInstalled(s, label);
+  }
 });

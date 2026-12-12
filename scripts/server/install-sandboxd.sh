@@ -112,7 +112,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${up@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -335,12 +335,19 @@ tmp_gone() {
 # resolution that fails or times out is not proof. Pre-review of the PR464-r2 fix (low): the walk follows linked
 # directories too (`-L`, as systemd does for a linked `.wants` directory), and every entry, not only links, is resolved,
 # so an entry named for the unit inside a linked directory is found; a link loop makes `find` fail, which is not proof.
+# Codex PR464-r3 (1), design note "The unit paths are systemd's own answer" (w3-b2a3): the paths searched are the ones
+# the running manager itself loads units from (`systemctl show -p UnitPath`, the Manager's `UnitPath` property, which
+# includes every directory a `SYSTEMD_UNIT_PATH` in its own environment adds), never a list written here. An answer that
+# is missing, empty (no path), failed or timed out, or holds any entry that is not an absolute path (a path with a space
+# would split into one), is not proof.
 unit_free() {
-  local r t
-  set -- "$P/etc/systemd/system.control" "$P/run/systemd/system.control" "$P/etc/systemd/system.attached" \
-    "$P/run/systemd/system.attached" "$P/etc/systemd/system" "$P/run/systemd/system" "$P/run/systemd/transient" "$P/run/systemd/generator.early" \
-    "$P/run/systemd/generator" "$P/run/systemd/generator.late" "$P/usr/local/lib/systemd/system" "$P/usr/lib/systemd/system" \
-    "$P/lib/systemd/system"
+  local r t up
+  up="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p UnitPath --value 2>/dev/null)" || return 1
+  case "$up" in *$'\n'*|*$'\t'*) return 1 ;; esac
+  IFS=' ' read -r -a r <<<"$up" || return 1
+  set -- "${r[@]}"
+  for t in "$@"; do case "$t" in /*) ;; *) return 1 ;; esac; done
+  [ "$#" -gt 0 ] || return 1
   while [ "$#" -gt 0 ]; do
     if [ -e "$1" ] || [ -L "$1" ]; then
       timeout --kill-after=10 30 find -L "$1" \( -name 'devos-sandboxd.service*' -o -name 'devos-.service.d' -o -name 'service.d' \) -exec false {} + >/dev/null 2>&1 || return 1
@@ -354,6 +361,16 @@ unit_free() {
     fi
     shift
   done
+}
+# The three reads behind `unit-foreign` (see where it is called).
+unit_own() {
+  local v
+  v="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p FragmentPath --value devos-sandboxd 2>/dev/null)" || return 1
+  [ "$v" = "$UNIT" ] || return 1
+  v="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p DropInPaths --value devos-sandboxd 2>/dev/null)" || return 1
+  [ -z "$v" ] || return 1
+  v="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Names --value devos-sandboxd 2>/dev/null)" || return 1
+  [ "$v" = devos-sandboxd.service ]
 }
 halt() {
   trap '' INT TERM HUP
@@ -571,6 +588,11 @@ UNIT_TMP=""
 # The unit's one `ExecStart` runs `current` (AT16v), the last proved build, never this one, so a dependency, timer or
 # operator start of the loaded unit can run only what boot would run; the teardown then proves it stopped.
 sc daemon-reload || fail daemon-reload
+# Codex PR464-r3, design note "The unit paths are systemd's own answer": after the load, systemd's own view of the unit
+# must be this run's file alone: its fragment is the staged unit, it merges no drop-in from anywhere (a `.d` directory,
+# a prefix or `service.d` drop-in, an alias's drop-in), and it has no name but its own (no alias reaches it). Each read
+# must exit 0 and answer exactly; anything else fails `unit-foreign`, which halts.
+unit_own || fail unit-foreign
 # Interim end of w3-b2a (decision recorded in M3.1, 12 Dec 2026): nothing is started yet (the proof start, read-backs and
 # switch are w3-b2b's), so the staged unit is taken down again by the halt's own proved teardown. Only a proved teardown
 # (stop proved after the last reload, every file gone, LoadState `not-found`) lets the run report it staged; otherwise
