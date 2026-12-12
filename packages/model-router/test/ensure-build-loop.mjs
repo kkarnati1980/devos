@@ -4,8 +4,8 @@
 // missing. Same compiler, same tsconfig as build-loop's own `build` script; nothing is skipped or relaxed.
 // No lock (Codex PR467-r2): each process compiles into its own private temp directory next to `dist`, then publishes it
 // with one atomic `rename(tmp, dist)`. A process that loses the race finds `dist` already built and discards its temp
-// directory. A killed compiler leaves only an orphan temp directory, never a partial `dist`. The helper never writes into an existing `dist` and never moves or overwrites a valid one.
-import { constants, copyFileSync, cpSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
+// directory. A killed compiler leaves only an orphan temp directory, never a partial `dist`. A valid `dist` is never moved or overwritten; the only write into an existing index-less `dist` is its missing files, and `index.js` is published last by one atomic rename of a private copy.
+import { copyFileSync, cpSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -33,7 +33,11 @@ if (!existsSync(built)) {
       if (!existsSync(dist)) { try { renameSync(tmp, dist); } catch { /* a peer published first: wait for it below */ } }
       if (existsSync(dist) && !existsSync(built)) {
         cpSync(tmp, dist, { recursive: true, force: false, errorOnExist: false, filter: (src) => src !== `${tmp}/index.js` });
-        try { copyFileSync(`${tmp}/index.js`, built, constants.COPYFILE_EXCL); } catch { /* a peer completed it first */ }
+        // Atomic publish of index.js (PR475-r3): copy to a private name, then one rename onto index.js, so a peer never reads a truncated file. A peer's identical index.js replaced by ours is the same bytes (same compiler, same sources).
+        if (!existsSync(built)) {
+          const part = `${dist}/index.js.tmp-${process.pid}`;
+          try { copyFileSync(`${tmp}/index.js`, part); renameSync(part, built); } finally { rmSync(part, { force: true }); }
+        }
       }
     }
   } finally {
