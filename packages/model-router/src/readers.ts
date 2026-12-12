@@ -3,11 +3,18 @@
 // Every call runs in one bounded read; a row this package cannot place is skipped, never guessed.
 import type { Role } from "./index.js";
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
+interface RunRow {
+  id: string;
+  status: string;
+  model: string;
+  errors?: { type: string; message: string; countsAsAttempt: boolean }[];
+  artifacts?: { storagePath: string }[];
+}
+
 export interface ReaderDb {
-  run: { findMany(args: any): Promise<any[]> };
-  appSettings: { findFirst(args: any): Promise<any | null> };
-  costEntry: { groupBy(args: any): Promise<any[]> };
+  run: { findMany(args: object): Promise<RunRow[]> };
+  appSettings: { findFirst(args: object): Promise<{ deadlockAttempts: number | string } | null> };
+  costEntry: { groupBy(args: object): Promise<{ role: string; _sum?: { usd?: unknown } | null }[]> };
 }
 
 const MAX_RUNS = 10_000;
@@ -33,13 +40,13 @@ export async function readHistoryJson(db: ReaderDb, taskId: string): Promise<str
   });
   if (rows.length > MAX_RUNS) throw new RangeError(`a task has more than ${MAX_RUNS} finished runs`);
   return JSON.stringify(rows.map((r) => {
-    const errs: { type: string; message: string; countsAsAttempt: boolean }[] = r.errors ?? [];
+    const errs = r.errors ?? [];
     const counted = errs.filter((e) => e.countsAsAttempt);
     const pick = (counted.length > 0 ? counted : errs).at(-1);
     const out: Record<string, unknown> = { runId: r.id, status: r.status, model: r.model };
     if (pick) out.errorType = pick.type;
     if (errs.length > 0) out.errors = errs.map((e) => e.message);
-    const paths = (r.artifacts ?? []).map((a: { storagePath: string }) => a.storagePath);
+    const paths = (r.artifacts ?? []).map((a) => a.storagePath);
     if (paths.length > 0) out.artifacts = paths;
     return out;
   }));
