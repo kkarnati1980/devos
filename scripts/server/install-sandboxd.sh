@@ -113,7 +113,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${up@a}${ups@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_INO@a}${UNIT_MINE@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${up@a}${ups@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -252,6 +252,11 @@ UNIT="$P/etc/systemd/system/devos-sandboxd.service"
 WANTS="$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"
 DROPIN="$P/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf"
 UNIT_TMP=""
+# Codex PR470-r1 (1), design note "The unit is published exclusively, and only a published unit is removed" (w3-b2a4):
+# UNIT_MINE is 1 only once this run's own link to its temp file was made at the unit path; UNIT_INO is that file's device
+# and inode, read from the temp file this run made (never from the unit path).
+UNIT_MINE=0
+UNIT_INO=""
 # Codex PR424-r1 (3), design note "The installer and the launcher name one daemon": every Docker call here uses the
 # endpoint the launcher's driver pins (host.ts `DOCKER_HOST`), with an empty client configuration (no saved context, no
 # injected proxies), so the images are built, inspected and tagged on the daemon the launcher runs them from. The test's
@@ -297,7 +302,15 @@ stopped() {
 unstage() {
   local stop_ok=0 load rc rl=1
   stopped && stop_ok=1
-  { rm -f "$UNIT" ${UNIT_TMP:+"$UNIT_TMP"}; } 2>/dev/null
+  # Codex PR470-r1 (1), design note "The unit is published exclusively, and only a published unit is removed": the unit
+  # path is removed only when this run published it there and it is still the same file (device and inode, not a link);
+  # an entry another process put there (before the publish, or in place of this run's file after it) is left as it is,
+  # and the proof below then fails (`halt-unproven`). The temp name is removed only after it, so the inode compared is
+  # still held by this run's own link.
+  if [ "$UNIT_MINE" = 1 ] && [ -f "$UNIT" ] && [ ! -L "$UNIT" ] && [ "$(stat -c %d:%i -- "$UNIT" 2>/dev/null)" = "$UNIT_INO" ]; then
+    { rm -f "$UNIT"; } 2>/dev/null
+  fi
+  { rm -f ${UNIT_TMP:+"$UNIT_TMP"}; } 2>/dev/null
   if [ -d "${UNIT%/*}" ]; then
     timeout --kill-after=10 30 find -H "${UNIT%/*}" -mindepth 1 -maxdepth 1 -type f -name 'devos-sandboxd.service.????????' -delete >/dev/null 2>&1
   fi
@@ -598,15 +611,26 @@ fi
 acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
 [ -z "${acl//[[:space:]]/}" ] || fail run-default-acl
 # "Boot starts only a proved install" (PR434-r1 (2)): the wants link is gone, and proved gone, until the proof.
-{ rm -f "$WANTS" && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ]; } 2>/dev/null || fail unit
+# Codex PR470-r1 (1), same note: the wants link was proved absent before the stop and is never removed here; one that
+# appeared since is another process's, so the run fails `installed` and leaves it.
+{ [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ]; } || fail installed
 # Codex PR458-r2 (2): the unit's temp file is made by `mktemp` (a new regular file, created exclusively), so a directory
 # planted at a fixed `.tmp` path can never take `install`'s copy and be renamed into the unit's place. `install -T` writes
 # only that file, which is checked to be a regular file (not a link) before and after, then renamed over the unit.
 { mkdir -p "$(dirname "$UNIT")"; } 2>/dev/null || fail unit
 UNIT_TMP="$(mktemp "$UNIT.XXXXXXXX" 2>/dev/null)" || fail unit
+# Codex PR470-r1 (1), design note "The unit is published exclusively, and only a published unit is removed": the unit is
+# published by `ln -T` (a hard link, made by link(2), which fails when any entry already has the name), never by a rename
+# over it, so an entry another process put at the unit path after the pre-stop check is never overwritten: the link fails
+# and the run fails `installed`. UNIT_INO is read from this run's temp file before the link, and UNIT_MINE is set only
+# once the link succeeded. The temp name is kept until the teardown, after the unit path: while it holds the file, the
+# file's inode can never be freed and given to another file, so an entry at the unit path with UNIT_INO is this run's
+# own file (systemd loads a unit only by its unit name, never a `.XXXXXXXX` name).
 { [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ] && install -T -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT_TMP" \
-  && [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ] && mv -fT "$UNIT_TMP" "$UNIT"; } 2>/dev/null || fail unit
-UNIT_TMP=""
+  && [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; } 2>/dev/null || fail unit
+UNIT_INO="$(stat -c %d:%i -- "$UNIT_TMP" 2>/dev/null)" && [ -n "$UNIT_INO" ] || fail unit
+{ ln -T -- "$UNIT_TMP" "$UNIT"; } 2>/dev/null || fail installed
+UNIT_MINE=1
 # Codex PR463-r2 (2), design note "An interim run loads nothing that names its build": no proof drop-in is written here.
 # The unit's one `ExecStart` runs `current` (AT16v), the last proved build, never this one, so a dependency, timer or
 # operator start of the loaded unit can run only what boot would run; the teardown then proves it stopped.

@@ -103,7 +103,11 @@ exit 0
   mkdirSync(path.join(prefix, "run"), { recursive: true });
   // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default); ACL_RC makes it fail.
   // With -s (the RuntimeDirectory's extended entries, Codex PR426-r2 (1)) it prints RUNDIR_ACL_OUT instead.
-  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
+  // UNIT_AT_ACL (Codex PR470-r1 (1)): another process installs a unit at the unit path during the post-stop /run ACL check
+  // (the second \`-d\` read; the first is the pre-stop one; UNIT_AT_ACL=s: at the RuntimeDirectory's \`-s\` read instead),
+  // after the pre-stop absence check and before the publish.
+  // WANTS_AT_ACL: the same, for a wants link (to a file outside the unit paths).
+  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\nlate=""; if [ "$1" = -d ]; then [ -e "${dir}/acl-d-seen" ] && late=1; touch "${dir}/acl-d-seen"; fi\n[ "$1" = -s ] && [ "$UNIT_AT_ACL" = s ] && late=1\nif [ -n "$late" ] && [ -n "$UNIT_AT_ACL" ]; then ${REAL_MKDIR} -p "${path.join(dir, "root/etc/systemd/system")}" && echo foreign > "${path.join(dir, "root/etc/systemd/system/devos-sandboxd.service")}"; fi\nif [ -n "$late" ] && [ -n "$WANTS_AT_ACL" ]; then ${REAL_MKDIR} -p "${path.join(dir, "root/etc/systemd/system/multi-user.target.wants")}" && ln -s /elsewhere "${path.join(dir, "root/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"; fi\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
   // M3.1 w3-b2a: a fake systemctl. The unit is loaded while its file exists or it runs (\`active\` in the case directory;
   // ACTIVE=1 seeds a running launcher). Each daemon-reload copies the unit and drop-in it would load (\`seen-unit\`,
   // \`seen-dropin\`, first reload only). SYSTEMCTL_FAIL fails one verb. IS_ACTIVE / IS_ACTIVE_RC: the word and status the
@@ -162,6 +166,9 @@ case "$1" in
       # ACTIVE_AT_LOAD (Codex PR468-r2 (2)): a dependency starts the launcher at the reload that loads the staged unit, so the
       # teardown's first stop proof finds it running.
       [ -n "$ACTIVE_AT_LOAD" ] && touch "${dir}/active"
+      # UNIT_SWAP_AT_LOAD (Codex PR470-r1 (1)): once the staged unit is loaded, another process replaces the file at the unit
+      # path with its own (a new file, so a new inode).
+      [ -n "$UNIT_SWAP_AT_LOAD" ] && rm -f "$U" && echo foreign > "$U"
       # SOCKET_AT_LOAD (Codex PR468-r2 (1)): an entry appears at the socket path while the staged unit is loaded.
       [ -n "$SOCKET_AT_LOAD" ] && ${REAL_MKDIR} -p "${path.join(dir, "root/run/devos-sandbox")}" && echo late > "${path.join(dir, "root/run/devos-sandbox/sandbox.sock")}"
       # WANTS_STUCK: a non-empty directory appears at the wants path once the staged unit is loaded, so \`rm -f\` fails there.
@@ -827,7 +834,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${up@a}${ups@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_INO@a}${UNIT_MINE@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${up@a}${ups@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1897,4 +1904,43 @@ test("w3-b2a3 (Codex PR468-r1 (1)): a file named like the unit's temp file in th
   assert.equal(s.r.stderr, "sandboxd-install-failed installed\n");
   assert.ok(!s.calls.some((c) => /^systemctl (stop|disable|daemon-reload|start|enable|restart)/.test(c)), "nothing stopped or changed");
   assert.equal(readFileSync(path.join(s.prefix, path.dirname(UNIT_REL), "devos-sandboxd.service.ABCDEFGH"), "utf8"), "not this run's\n");
+});
+
+test("w3-b2a4 (Codex PR470-r1 (1), AT16s): the unit is published exclusively, and only the unit this run published is removed", { timeout: 120_000 }, () => {
+  const unit = (p) => path.join(p, UNIT_REL);
+  // A unit another process installs after the pre-stop check is never overwritten: the publish fails `installed`, the halt
+  // leaves the unit as it is and so cannot prove itself.
+  const s = setup({ UNIT_AT_ACL: "1" });
+  assert.equal(s.r.status, 1, `${s.r.stdout}${s.r.stderr}`);
+  assert.equal(s.r.stderr, "sandboxd-install-failed installed\nsandboxd-install-halt-unproven\n");
+  assert.equal(readFileSync(unit(s.prefix), "utf8"), "foreign\n", "the other process's unit is kept");
+  assert.equal(s.calls.filter((c) => c === "systemctl daemon-reload").length, 1, "only the halt's own reload: nothing of this run was loaded");
+  assert.ok(!s.calls.some((c) => /^systemctl (start|enable|restart|disable)/.test(c)), "nothing started or disabled");
+  assert.deepEqual(readdir(path.dirname(unit(s.prefix))), ["devos-sandboxd.service"], "this run's temp file is gone");
+  // A halt before the publish (a failed post-stop ACL check) leaves a unit that appeared since alone.
+  const t = setup({ UNIT_AT_ACL: "s", RUNDIR_ACL_OUT: "user:nobody:rwx\n" }, (p) => mkdirSync(path.join(p, "run/devos-sandbox"), { recursive: true }));
+  assert.equal(t.r.status, 1);
+  assert.equal(t.r.stderr, "sandboxd-install-failed run-dir-acl\nsandboxd-install-halt-unproven\n");
+  assert.equal(readFileSync(unit(t.prefix), "utf8"), "foreign\n", "a halt before the publish removes no unit");
+  // A wants link that appears after the pre-stop check is never removed: the run fails `installed` and keeps it.
+  const w = setup({ WANTS_AT_ACL: "1" });
+  assert.equal(w.r.status, 1);
+  assert.equal(w.r.stderr, "sandboxd-install-failed installed\nsandboxd-install-halt-unproven\n");
+  assert.equal(readlinkSync(path.join(w.prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")), "/elsewhere");
+  assert.ok(!existsSync(unit(w.prefix)), "no unit was published");
+  // A file that replaced this run's unit after the publish is not this run's (another inode): the teardown leaves it.
+  const x = setup({ UNIT_SWAP_AT_LOAD: "1" });
+  assert.equal(x.r.status, 1);
+  assert.equal(x.r.stdout, "");
+  assert.equal(x.r.stderr, "sandboxd-install-failed halt-unproven\n");
+  assert.equal(readFileSync(unit(x.prefix), "utf8"), "foreign\n", "the replacing file is kept");
+  // The normal run publishes by a hard link and removes the unit it published.
+  const ok = setup({});
+  assert.equal(ok.r.status, 0, `${ok.r.stdout}${ok.r.stderr}`);
+  nothingInstalled(ok, "normal run");
+  const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  assert.ok(!src.some((l) => /\bmv\b/.test(l)), "no rename onto the unit path");
+  assert.ok(src.some((l) => l.includes('ln -T -- "$UNIT_TMP" "$UNIT"')), "published by an exclusive link");
+  assert.ok(!src.some((l) => /rm -f "\$WANTS"/.test(l)), "the wants link is never removed");
+  assert.equal(src.filter((l) => /rm -f "\$UNIT"/.test(l)).length, 1, "one removal of the unit path, guarded");
 });
