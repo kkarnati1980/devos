@@ -1746,12 +1746,13 @@ test("w3-b2b-1 (AT16w-1, Codex PR481-r2 (2, 3)): a failed halt reload keeps the 
   // By source: after any halt that proved itself (HALTED 1, or 2 after a failed tag release) the build directory goes through
   // the time-limited, proved removal, never the unbounded one.
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
-  assert.match(src, /\n  if \[ "\$HALTED" != 0 \] && \[ -n "\$STAGE" \]; then\n(\s*#.*\n)*    \{ timeout --kill-after=5 120 sh -c 'trap "" INT TERM HUP; exec rm -rf -- "\$1"' sh "\$STAGE" && /);
+  assert.match(src, /\n  if \[ "\$HALTED" != 0 \] && \[ -n "\$STAGE" \]; then\n(\s*#.*\n)*    \{ timeout --kill-after=5 120 sh -c 'trap "" INT TERM HUP; rm -rf -- "\$1" && \[ ! -e "\$1" \]' sh "\$STAGE" && /);
 });
 
 test("w3-b2b-1 (AT16w-1, AT16v, pre-review of the PR481-r2 fix): a signal that reaches the bounded removal after a proved halt never stops it", { timeout: 120_000 }, () => {
-  // KILL_AT_RM sends SIGTERM to the removal's parent (the `timeout`) and to the removal itself: `timeout` forwards it, and
-  // the removal, which ignores it, still empties the build directory; the release is not reported as failed.
+  // KILL_AT_RM sends SIGTERM to the removal's parent and to the removal itself. The parent is the small `sh` that ignores
+  // the signals (never `timeout`, whose handling of a received signal differs between implementations), so the removal
+  // still empties the build directory and the release is not reported as failed.
   const s = install({ SD_FAIL: "start", KILL_AT_RM: "1" });
   assert.equal(s.r.status, 1, s.r.stderr);
   assert.equal(s.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\n");

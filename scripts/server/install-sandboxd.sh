@@ -499,10 +499,13 @@ cleanup() {
   # removal is time-limited and proved; a failure prints `release-failed` (once).
   # Codex PR481-r2 (3): also after a failed tag release (HALTED=2), which has already printed its line.
   if [ "$HALTED" != 0 ] && [ -n "$STAGE" ]; then
-    # Pre-review of the PR481-r2 fix (medium): GNU `timeout` installs its own handlers for INT, TERM and HUP, so its child
-    # starts with them at their defaults, not ignored; a small `sh` ignores them again before it becomes `rm`, so a second
-    # signal never stops the removal half-way (AT16v), and the time limit's KILL still bounds it.
-    { timeout --kill-after=5 120 sh -c 'trap "" INT TERM HUP; exec rm -rf -- "$1"' sh "$STAGE" && [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ]; } 2>/dev/null || { [ "$HALTED" != 1 ] || say "sandboxd-install-release-failed"; }
+    # Pre-review of the PR481-r2 fix (medium): `timeout` installs its own handlers for INT, TERM and HUP, so its child
+    # starts with them at their defaults, not ignored; a small `sh` ignores them again and stays the parent of `rm` (no
+    # `exec`; `rm` is not the script's last command, so dash does not exec it either), so a second signal sent to the
+    # removal or to its `sh` parent never stops it half-way (AT16v) (design note "A bounded removal ignores the
+    # signals itself"). The time limit's KILL still bounds it. Recorded limit: a signal sent straight to `timeout`'s own pid
+    # can end the removal by that KILL; the outer check then fails closed (`release-failed`, the rest is kept).
+    { timeout --kill-after=5 120 sh -c 'trap "" INT TERM HUP; rm -rf -- "$1" && [ ! -e "$1" ]' sh "$STAGE" && [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ]; } 2>/dev/null || { [ "$HALTED" != 1 ] || say "sandboxd-install-release-failed"; }
     return 0
   fi
   [ -z "$STAGE" ] || { rm -rf "$STAGE"; } 2>/dev/null
