@@ -60,12 +60,12 @@ pass "token can read PRs ($n open), commits, workflow runs and statuses; file mo
 echo "  (write access to comments and statuses is proven by the first real review, AT8)"
 
 if [[ "${RETRY_FAILED:-0}" == 1 ]]; then
-  for f in "$DIR"/watch/*.done "$DIR"/watch/*.msg "$DIR"/watch/*.fails; do
+  for f in "$DIR"/watch/*.done "$DIR"/watch/*.msg "$DIR"/watch/*.fails "$DIR"/watch/*.final; do
     [[ -e "$f" ]] || continue
     sha="$(basename "${f%.*}")"
     [[ -s "$DIR/verdicts/$sha.json" ]] && continue
-    [[ -e "$DIR/watch/$sha.pr" || -e "$DIR/watch/$sha.done" || -e "$DIR/watch/$sha.msg" || -e "$DIR/watch/$sha.fails" ]] || continue
-    rm -f "$DIR/watch/$sha".{done,pr,label,msg,state,commented,statused,published,fails,retry_at,retry-closed}
+    [[ -e "$DIR/watch/$sha.pr" || -e "$DIR/watch/$sha.done" || -e "$DIR/watch/$sha.msg" || -e "$DIR/watch/$sha.fails" || -e "$DIR/watch/$sha.final" ]] || continue
+    rm -f "$DIR/watch/$sha".{done,pr,label,msg,state,commented,statused,published,fails,final,retry_at,retry-closed}
     echo "  cleared failed attempt for ${sha:0:7}"
   done
 fi
