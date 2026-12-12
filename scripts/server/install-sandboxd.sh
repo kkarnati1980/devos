@@ -121,7 +121,7 @@
 # `_sbd_L_PID`, `_sbd_R_PID` and `_sbd_r_PID` are assigned by `coproc` inside `release`; this check only reads their
 # attributes (Codex PR499-r3 low, ShellCheck SC2154).
 # shellcheck disable=SC2154
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${exe@a}${execs@a}${f@a}${i@a}${inv@a}${k@a}${l@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${policy@a}${until_s@a}${BUILD_GONE@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${exe@a}${execs@a}${f@a}${i@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${policy@a}${until_s@a}${BUILD_GONE@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -331,11 +331,6 @@ down() {
   local s
   s="$(timeout --kill-after=10 30 systemctl is-active devos-sandboxd.service 2>/dev/null; printf ' %d' "$?")" || return 1
   case "$s" in $'inactive\n 3'|$'failed\n 3'|$'inactive\n 4'|$'failed\n 4') return 0 ;; *) return 1 ;; esac
-}
-notfound() {
-  local l
-  l="$(timeout --kill-after=10 30 systemctl show -p LoadState --value devos-sandboxd.service 2>/dev/null)" || return 1
-  [ "$l" = not-found ]
 }
 ours() {
   local i
