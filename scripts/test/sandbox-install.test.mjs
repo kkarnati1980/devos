@@ -18,7 +18,6 @@ const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
 const REAL_MKDIR = spawnSync("sh", ["-c", "command -v mkdir"], { encoding: "utf8" }).stdout.trim();
 const REAL_RM = spawnSync("sh", ["-c", "command -v rm"], { encoding: "utf8" }).stdout.trim();
 const REAL_REALPATH = spawnSync("sh", ["-c", "command -v realpath"], { encoding: "utf8" }).stdout.trim();
-const REAL_READLINK = spawnSync("sh", ["-c", "command -v readlink"], { encoding: "utf8" }).stdout.trim();
 const REAL_DIRNAME = spawnSync("sh", ["-c", "command -v dirname"], { encoding: "utf8" }).stdout.trim();
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
 const SPAWN_LIMIT_MS = 45_000;
@@ -103,8 +102,7 @@ exit 0
   // M3.1 w3-b2a5: a fake systemctl that answers only the reads the interim run may make (design note "The interim run
   // changes no systemd state"); every other verb is logged and fails, and every case checks none was called.
   // ACTIVE=1 seeds a running launcher; HELD, another unit line systemd holds (Codex PR473-r1 (1)). SYSTEMCTL_FAIL
-  // fails one verb. UNIT_PATH replaces the manager's unit paths, EXTRA_UNIT_PATH adds one (as a SYSTEMD_UNIT_PATH in the
-  // manager's environment would), UNIT_PATH_RC fails that read (Codex PR464-r3).
+  // fails one verb. (w3-b2a6: the UnitPath read moved to w3-b2b with the scan, so `show` fails here like any other verb.)
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
 echo "systemctl $*" >> "${log}"
 [ "$1" = "$SYSTEMCTL_FAIL" ] && exit 1
@@ -116,14 +114,6 @@ case "$1" in
     if [ -n "$ACTIVE" ]; then echo "devos-sandboxd.service loaded active running Sandbox launcher"; exit 0; fi
     if [ -n "$HELD" ]; then printf '%s\\n' "$HELD"; exit 0; fi
     exit 0 ;;
-  show)
-    case "$3" in
-      UnitPath)
-        [ -n "$UNIT_PATH_RC" ] && exit "$UNIT_PATH_RC"
-        if [ -n "\${UNIT_PATH+x}" ]; then printf '%s\\n' "$UNIT_PATH"; exit 0; fi
-        R="${prefix}"
-        printf '%s\\n' "$R/etc/systemd/system.control $R/run/systemd/system.control $R/run/systemd/transient $R/run/systemd/generator.early $R/etc/systemd/system $R/etc/systemd/system.attached $R/run/systemd/system $R/run/systemd/system.attached $R/run/systemd/generator $R/usr/local/lib/systemd/system $R/lib/systemd/system $R/usr/lib/systemd/system $R/run/systemd/generator.late\${EXTRA_UNIT_PATH:+ $R/$EXTRA_UNIT_PATH}"; exit 0 ;;
-    esac ;;
 esac
 exit 1
 `);
@@ -140,9 +130,6 @@ if [ -n "$BUS_ERR" ]; then echo "Call failed: $BUS_ERR" >&2; exit 1; fi
 echo "Call failed: Unit $8 not loaded." >&2
 exit "\${BUS_RC:-1}"
 `);
-  // Codex PR473-r2 (2): a readlink that, with READLINK_STALL=1, never answers (the scan's per-call limit must end it);
-  // every other call is the real readlink.
-  writeFileSync(path.join(bin, "readlink"), `#!/bin/sh\n[ -n "$READLINK_STALL" ] && exec sleep 600\nexec ${REAL_READLINK} "$@"\n`);
   // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
   // (3): the window before STAGE names it). Every other call is the real mkdir.
   writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\n# MKDIR_KILLED (Codex PR442-r2): the build directory's mkdir is killed after it made the directory (exit 143, no signal to the installer; MKDIR_KILLED=group: the installer gets SIGTERM too, as from a process-group signal).\ncase "$*" in *"/builds/i-"*) [ -n "$MKDIR_KILLED" ] && case "$*" in *docker-config*) ;; *) [ "$MKDIR_KILLED" = group ] && kill -TERM "$PPID"; [ "$MKDIR_KILLED" = signal ] && kill -TERM $$; exit 143 ;; esac ;; esac\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\n# SWAP_AT=root-nl (Codex PR440-r3): the same swap, to a target whose name ends in a newline.\ncase "$SWAP_AT:$*" in "root-nl:-p "*/root/.devos/sandbox) mv "$R" "$R\n" && ln -s "$R\n" "$R" ;; esac\nexit 0\n`);
@@ -167,7 +154,7 @@ exec ${REAL_DIRNAME} "$@"
   // process-group signal reaching the removal too), then runs the real rm. An `rm` the installer runs with the signal
   // ignored survives it; one run with the signal at its default dies before removing anything.
   writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
-  for (const f of ["docker", "getfacl", "systemctl", "busctl", "mkdir", "realpath", "readlink", "dirname", "rm"]) chmodSync(path.join(bin, f), 0o755);
+  for (const f of ["docker", "getfacl", "systemctl", "busctl", "mkdir", "realpath", "dirname", "rm"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
@@ -196,7 +183,7 @@ exec ${REAL_DIRNAME} "$@"
 }
 
 /** M3.1 w3-b2a5 (design note "The interim run changes no systemd state"): every systemctl or busctl call that is not one
- * of the reads the interim run may make (`show -p UnitPath`, `list-units`, the manager's `GetUnit` for a launcher name;
+ * of the reads the interim run may make (`list-units`, the manager's `GetUnit` for a launcher name;
  * none loads a unit, Codex PR473-r1 (1), PR473-r2 (1)). */
 const changes = (s) =>
   s.calls.filter(
@@ -1517,11 +1504,11 @@ test("w3-b2a5 (Codex PR463-r1 (1), PR463-r2 (3), PR463-r3, PR464-r1 (2)): an exi
 function check(env, pre, label) {
     const s = setup(env, pre);
     refused(s, label);
-    if (existsSync(path.join(s.prefix, UNIT_REL))) assert.equal(readFileSync(path.join(s.prefix, UNIT_REL), "utf8"), "old unit\n", label);
+    // Codex PR476-r1 (medium): every seeded entry must still exist with its content, not only when it happens to.
+    if (label.includes("unit file") || label.includes("enabled")) assert.equal(readFileSync(path.join(s.prefix, UNIT_REL), "utf8"), "old unit\n", label);
     if (label.includes("wants") || label.includes("enabled")) assert.equal(readlinkSync(path.join(s.prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")), "/etc/systemd/system/devos-sandboxd.service", label);
     if (label.includes("drop-in alone")) assert.equal(readFileSync(path.join(s.prefix, DROPIN_REL), "utf8"), "old drop-in\n", label);
     if (label.includes("drop-in link")) assert.equal(readlinkSync(path.join(s.prefix, DROPIN_REL)), "/nowhere", label);
-    if (label.includes("temp-named")) assert.equal(readFileSync(path.join(s.prefix, path.dirname(UNIT_REL), "devos-sandboxd.service.ABCDEFGH"), "utf8"), "keep\n", label);
 }
 
 test("w3-b2a5 (Codex PR473-r1 (1)): any unit of the launcher's name systemd already holds, or a `list-units` read not proved, fails `installed`", { timeout: 120_000 }, () => {
@@ -1584,8 +1571,12 @@ test("w3-b2a5 (Codex PR468-r2 (1), PR468-r3 (1)): an entry at the socket path, o
   assert.equal(readFileSync(path.join(full.prefix, "run/devos-sandbox/other"), "utf8"), "keep\n");
   const linked = setup({}, (p) => { mkdirSync(path.join(p, "elsewhere")); symlinkSync(path.join(p, "elsewhere"), path.join(p, "run/devos-sandbox")); });
   refused(linked, "a linked RuntimeDirectory");
+  // Codex PR476-r1 (medium): the refused entries survive the run.
+  assert.equal(readlinkSync(path.join(linked.prefix, "run/devos-sandbox")), path.join(linked.prefix, "elsewhere"));
+  assert.ok(statSync(path.join(linked.prefix, "elsewhere")).isDirectory());
   const notDir = setup({}, (p) => { writeFileSync(path.join(p, "run/devos-sandbox"), "x\n"); });
   refused(notDir, "a RuntimeDirectory that is a file");
+  assert.equal(readFileSync(path.join(notDir.prefix, "run/devos-sandbox"), "utf8"), "x\n");
   // An empty real RuntimeDirectory holds nothing to lose: the run stages and leaves it.
   const empty = setup({}, (p) => { mkdirSync(path.join(p, "run/devos-sandbox")); });
   assert.equal(empty.r.status, 0, `${empty.r.stdout}${empty.r.stderr}`);
