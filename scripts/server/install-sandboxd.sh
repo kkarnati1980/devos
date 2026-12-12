@@ -117,7 +117,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${CUR_MADE@a}${DROPIN_TMP@a}${DropInPaths@a}${FIRST@a}${FragmentPath@a}${HALT@a}${INSTALLED@a}${MODE@a}${NEWB@a}${Names@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${exe@a}${execs@a}${f@a}${i@a}${inv@a}${k@a}${l@a}${nd@a}${nf@a}${nm@a}${nn@a}${ok@a}${pid@a}${policy@a}${s@a}${until_s@a}${w@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${CUR_MADE@a}${DROPIN_TMP@a}${DropInPaths@a}${FIRST@a}${FragmentPath@a}${HALT@a}${HALTED@a}${INSTALLED@a}${MODE@a}${NEWB@a}${Names@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${exe@a}${execs@a}${f@a}${i@a}${inv@a}${k@a}${l@a}${nd@a}${nf@a}${nm@a}${nn@a}${ok@a}${pid@a}${policy@a}${s@a}${until_s@a}${w@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -294,6 +294,9 @@ rundir_clear() {
 # does not defend against another root process changing units, /run or /root/.devos while the lock is held. Every
 # systemctl and busctl call is time-limited, and every read is judged by its own status before it is compared.
 sc() { timeout --kill-after=10 120 systemctl "$@" >/dev/null 2>&1; }
+# Codex PR481-r1 (4): the installing run's own filesystem commands are time-limited too (the threat model's "every external
+# call time-limited"), so a stalled filesystem cannot hold the install lock, or a halt with the signals ignored, for ever.
+fsx() { timeout --kill-after=5 30 "$@"; }
 loaded_none() {
   local s
   s="$(timeout --kill-after=10 30 systemctl list-units --all --plain --no-legend --no-pager --full 'devos-sandboxd*' 2>/dev/null && printf x)" || return 1
@@ -319,12 +322,12 @@ notfound() {
 ours() {
   local i
   { [ -f "$UNIT" ] && [ ! -L "$UNIT" ] && [ -n "$UNIT_INO" ]; } || return 1
-  i="$(stat -c %i -- "$UNIT" 2>/dev/null)" || return 1
+  i="$(fsx stat -c %i -- "$UNIT" 2>/dev/null)" || return 1
   [ "$i" = "$UNIT_INO" ]
 }
 points() {
   local w
-  w="$(readlink -- "$1" 2>/dev/null && printf x)" || return 1
+  w="$(fsx readlink -- "$1" 2>/dev/null && printf x)" || return 1
   [ "$w" = "$2"$'\n'x ]
 }
 unit_own() {
@@ -376,7 +379,7 @@ answers() {
 }
 own() {
   local pid="${FIRST%% *}" exe
-  exe="$(readlink -- "$PROC/$pid/exe" 2>/dev/null && printf x)" || return 1
+  exe="$(fsx readlink -- "$PROC/$pid/exe" 2>/dev/null && printf x)" || return 1
   [ "$exe" = "$NEWB/node"$'\n'x ] || return 1
   printf '%s\0%s\0' "$NEWB/node" "$NEWB/app/dist/sandboxd-main.js" | timeout --kill-after=5 10 cmp -s - "$PROC/$pid/cmdline"
 }
@@ -392,22 +395,29 @@ halt() {
   # A unit that ended `failed` stays in the manager's memory with no file until reset; the next `--install` would read it as
   # held (`installed`). Reset only after the stop is proved.
   if [ "$ok" = 1 ] && [ "$OWNED" = 1 ]; then sc reset-failed devos-sandboxd.service; fi
-  if [ "$OWNED" = 1 ] && ours; then sc disable --no-reload devos-sandboxd.service; fi
-  if points "$WANTS" "${UNIT#"$P"}"; then { rm -f -- "$WANTS"; } 2>/dev/null; fi
-  ours && { rm -f -- "$UNIT"; } 2>/dev/null
-  { rm -f -- "$DROPIN" ${UNIT_TMP:+"$UNIT_TMP"} ${DROPIN_TMP:+"$DROPIN_TMP"}; } 2>/dev/null
-  if [ "$CUR_MADE" = 1 ] && points "$CUR" "builds/$BUILD"; then { rm -f -- "$CUR"; } 2>/dev/null; fi
+  # Codex PR481-r1 (1): no `disable`. systemd's disable removes every link to the unit's name in its configuration, an
+  # operator's dangling wants link under another target included; the halt removes only the wants link `enable` made at
+  # the one path the refusal proved empty, and only while it points at this run's unit.
+  if points "$WANTS" "${UNIT#"$P"}"; then fsx rm -f -- "$WANTS" 2>/dev/null; fi
+  ours && fsx rm -f -- "$UNIT" 2>/dev/null
+  fsx rm -f -- "$DROPIN" ${UNIT_TMP:+"$UNIT_TMP"} ${DROPIN_TMP:+"$DROPIN_TMP"} 2>/dev/null
+  if [ "$CUR_MADE" = 1 ] && points "$CUR" "builds/$BUILD"; then fsx rm -f -- "$CUR" 2>/dev/null; fi
   sc daemon-reload
   { [ "$ok" = 1 ] && down && notfound; } || ok=0
   if [ "$ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
-     && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] && { [ "$CUR_MADE" != 1 ] || { [ ! -e "$CUR" ] && [ ! -L "$CUR" ]; }; }; then
+     && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] && { [ "$CUR_MADE" != 1 ] || { [ ! -e "$CUR" ] && [ ! -L "$CUR" ]; }; } \
+     && { [ -z "$UNIT_TMP" ] || { [ ! -e "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; }; } \
+     && { [ -z "$DROPIN_TMP" ] || { [ ! -e "$DROPIN_TMP" ] && [ ! -L "$DROPIN_TMP" ]; }; }; then
+    # Codex PR481-r1 (2): a temp file this run made and still names is a path it made, so it must be gone too.
     INSTALLED=0
+    HALTED=1
     say "sandboxd-install-halted"
   else
     say "sandboxd-install-halt-unproven"
   fi
 }
 HALT=0
+HALTED=0
 INSTALLED=0
 OWNED=0
 CUR_MADE=0
@@ -472,7 +482,12 @@ cleanup() {
   if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
   # Nothing ever runs from this install's tags in c2-b-ii-a-1b-i-s, so they are always released.
   # Pre-review of c2-b-ii-a-1b-i-s (low 2): the launcher's build image is this run's own tag too, released with the others.
-  if [ -n "$BUILD" ]; then d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
+  if [ -n "$BUILD" ]; then
+    # Codex PR481-r1 (3): after a proved halt the release is checked. A failed `rmi` (a daemon timeout or outage) prints
+    # the fixed line `sandboxd-install-release-failed`, so a halt never looks complete while this run's tags remain.
+    if d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1; then :
+    elif [ "$HALTED" = 1 ]; then say "sandboxd-install-release-failed"; fi
+  fi
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
   # Design note "No line the installer prints can block" (pre-review low): the group's fd 2 also takes the shell's own
   # job-status line if `rm` alone is killed, which would otherwise be a blocking write with the signals ignored.
@@ -615,20 +630,22 @@ if [ "$MODE" = install ]; then
   NEWB="/root/.devos/sandbox/builds/$BUILD"
   HALT=1
   INSTALLED=1
-  { mkdir -p -- "${UNIT%/*}" "${DROPIN%/*}"; } 2>/dev/null || fail unit
-  UNIT_TMP="$(mktemp -- "$UNIT.XXXXXXXX" 2>/dev/null)" || fail unit
-  { [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ] && install -T -m 0644 -- "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT_TMP" \
+  fsx mkdir -p -- "${UNIT%/*}" "${DROPIN%/*}" 2>/dev/null || fail unit
+  UNIT_TMP="$(fsx mktemp -- "$UNIT.XXXXXXXX" 2>/dev/null)" || fail unit
+  { [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ] && fsx install -T -m 0644 -- "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT_TMP" \
     && [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; } 2>/dev/null || fail unit
   # Published exclusively: `ln -T` fails if anything is at the unit's path, so a unit this run did not make is never replaced.
-  UNIT_INO="$(stat -c %i -- "$UNIT_TMP" 2>/dev/null)" || fail unit
-  { ln -T -- "$UNIT_TMP" "$UNIT"; } 2>/dev/null || fail unit
+  UNIT_INO="$(fsx stat -c %i -- "$UNIT_TMP" 2>/dev/null)" || fail unit
+  fsx ln -T -- "$UNIT_TMP" "$UNIT" 2>/dev/null || fail unit
   ours || fail unit
-  { rm -f -- "$UNIT_TMP"; } 2>/dev/null || fail unit
+  { fsx rm -f -- "$UNIT_TMP" && [ ! -e "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; } 2>/dev/null || fail unit
   UNIT_TMP=""
-  DROPIN_TMP="$(mktemp -- "$DROPIN.XXXXXXXX" 2>/dev/null)" || fail unit
+  DROPIN_TMP="$(fsx mktemp -- "$DROPIN.XXXXXXXX" 2>/dev/null)" || fail unit
+  # The drop-in is written by a time-limited `tee` (it opens the file under the limit); the text is far below a pipe's
+  # buffer, so the shell's own `printf` into the pipe never blocks.
   { [ -f "$DROPIN_TMP" ] && [ ! -L "$DROPIN_TMP" ] \
-    && printf '[Service]\nExecStart=\nExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock %s/node %s/app/dist/sandboxd-main.js\nRestart=no\nRestartForceExitStatus=\n' "$NEWB" "$NEWB" > "$DROPIN_TMP" \
-    && chmod 0644 -- "$DROPIN_TMP" && mv -fT -- "$DROPIN_TMP" "$DROPIN"; } 2>/dev/null || fail unit
+    && printf '[Service]\nExecStart=\nExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock %s/node %s/app/dist/sandboxd-main.js\nRestart=no\nRestartForceExitStatus=\n' "$NEWB" "$NEWB" | fsx tee -- "$DROPIN_TMP" >/dev/null \
+    && fsx chmod 0644 -- "$DROPIN_TMP" && fsx mv -fT -- "$DROPIN_TMP" "$DROPIN"; } 2>/dev/null || fail unit
   DROPIN_TMP=""
   sc daemon-reload || fail daemon-reload
   # Design note "Ask the manager what it loaded; do not predict it": systemd's own answer must name this run's unit file,
@@ -650,7 +667,7 @@ if [ "$MODE" = install ]; then
   answers || fail start-unanswered
   same || fail start-exited
   own || fail start-foreign
-  { rm -f -- "$DROPIN" && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ]; } 2>/dev/null || fail restart-policy
+  { fsx rm -f -- "$DROPIN" && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ]; } 2>/dev/null || fail restart-policy
   sc daemon-reload || fail daemon-reload
   unit_own "" || fail unit-foreign
   policy="$(timeout --kill-after=10 30 systemctl show -p Restart --value devos-sandboxd.service 2>/dev/null)" || fail restart-policy
@@ -663,7 +680,7 @@ if [ "$MODE" = install ]; then
   points "$WANTS" "${UNIT#"$P"}" || fail enable
   same || fail start-exited
   trap '' INT TERM HUP
-  { ln -sT -- "builds/$BUILD" "$CUR"; } 2>/dev/null || fail current
+  fsx ln -sT -- "builds/$BUILD" "$CUR" 2>/dev/null || fail current
   CUR_MADE=1
   points "$CUR" "builds/$BUILD" || fail current
   { same && own; } || fail start-exited
