@@ -99,37 +99,10 @@ exit 0
   mkdirSync(path.join(prefix, "run"), { recursive: true });
   // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default); ACL_RC makes it fail.
   writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\nprintf '%s' "$ACL_OUT"\n`);
-  // M3.1 w3-b2a5: a fake systemctl that answers only the reads the interim run may make (design note "The interim run
-  // changes no systemd state"); every other verb is logged and fails, and every case checks none was called.
-  // ACTIVE=1 seeds a running launcher; HELD, another unit line systemd holds (Codex PR473-r1 (1)). SYSTEMCTL_FAIL
-  // fails one verb. (w3-b2a6: the UnitPath read moved to w3-b2b with the scan, so `show` fails here like any other verb.)
-  writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
-echo "systemctl $*" >> "${log}"
-[ "$1" = "$SYSTEMCTL_FAIL" ] && exit 1
-case "$1" in
-  list-units)
-    # Codex PR473-r1 (1): the units systemd already holds, by pattern (ACTIVE or HELD seeds one; LIST_RC fails the read
-    # after it printed nothing; LIST_OUT_RC fails it after an empty-looking answer).
-    [ -n "$LIST_RC" ] && exit "$LIST_RC"
-    if [ -n "$ACTIVE" ]; then echo "devos-sandboxd.service loaded active running Sandbox launcher"; exit 0; fi
-    if [ -n "$HELD" ]; then printf '%s\\n' "$HELD"; exit 0; fi
-    exit 0 ;;
-esac
-exit 1
-`);
-  // Codex PR473-r2 (1): a fake busctl that answers only the manager's GetUnit (design note "A name systemd holds is asked
-  // of the manager by name, without loading"); every other call is logged and fails. By default no name is held: the
-  // NoSuchUnit answer systemd gives, exit 1. BUS_HELD=<suffix> makes devos-sandboxd.<suffix> a name a loaded unit holds
-  // (an alias included); BUS_ERR=<text> answers with another error; BUS_RC=<n> exits n after the NoSuchUnit text.
-  writeFileSync(path.join(bin, "busctl"), `#!/bin/sh
-echo "busctl $*" >> "${log}"
-[ "$*" = "--system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s $8" ] || exit 1
-case "$8" in devos-sandboxd.service|devos-sandboxd.socket|devos-sandboxd.timer|devos-sandboxd.path) ;; *) exit 1 ;; esac
-if [ "$8" = "devos-sandboxd.$BUS_HELD" ]; then echo 'o "/org/freedesktop/systemd1/unit/other_2eservice"'; exit 0; fi
-if [ -n "$BUS_ERR" ]; then echo "Call failed: $BUS_ERR" >&2; exit 1; fi
-echo "Call failed: Unit $8 not loaded." >&2
-exit "\${BUS_RC:-1}"
-`);
+  // A fake systemctl and a fake busctl that only log and fail: the staging half never calls either (design note "The
+  // interim run asks systemd nothing", w3-b2a6 round 3; every case checks the log has none).
+  writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\nexit 1\n`);
+  writeFileSync(path.join(bin, "busctl"), `#!/bin/sh\necho "busctl $*" >> "${log}"\nexit 1\n`);
   // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
   // (3): the window before STAGE names it). Every other call is the real mkdir.
   writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\n# MKDIR_KILLED (Codex PR442-r2): the build directory's mkdir is killed after it made the directory (exit 143, no signal to the installer; MKDIR_KILLED=group: the installer gets SIGTERM too, as from a process-group signal).\ncase "$*" in *"/builds/i-"*) [ -n "$MKDIR_KILLED" ] && case "$*" in *docker-config*) ;; *) [ "$MKDIR_KILLED" = group ] && kill -TERM "$PPID"; [ "$MKDIR_KILLED" = signal ] && kill -TERM $$; exit 143 ;; esac ;; esac\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\n# SWAP_AT=root-nl (Codex PR440-r3): the same swap, to a target whose name ends in a newline.\ncase "$SWAP_AT:$*" in "root-nl:-p "*/root/.devos/sandbox) mv "$R" "$R\n" && ln -s "$R\n" "$R" ;; esac\nexit 0\n`);
@@ -174,7 +147,7 @@ exec ${REAL_DIRNAME} "$@"
     encoding: "utf8",
     timeout: SPAWN_LIMIT_MS,
     killSignal: "SIGKILL",
-    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl"), SYSTEMCTL: path.join(bin, "systemctl"), BUSCTL: path.join(bin, "busctl"), ...rest },
+    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl"), ...rest },
   });
   if (r.error) throw new Error(`installer run did not finish within ${SPAWN_LIMIT_MS} ms (${r.error.code ?? r.error.message}): ${JSON.stringify(env)}`);
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
@@ -182,15 +155,8 @@ exec ${REAL_DIRNAME} "$@"
   return { r, calls, envs, dir, prefix, root: path.join(prefix, "root/.devos/sandbox") };
 }
 
-/** M3.1 w3-b2a5 (design note "The interim run changes no systemd state"): every systemctl or busctl call that is not one
- * of the reads the interim run may make (`list-units`, the manager's `GetUnit` for a launcher name;
- * none loads a unit, Codex PR473-r1 (1), PR473-r2 (1)). */
-const changes = (s) =>
-  s.calls.filter(
-    (c) =>
-      (c.startsWith("systemctl") && !/^systemctl (list-units --all --plain --no-legend --no-pager --full devos-sandboxd\*)$/.test(c)) ||
-      (c.startsWith("busctl") && !/^busctl --system call org\.freedesktop\.systemd1 \/org\/freedesktop\/systemd1 org\.freedesktop\.systemd1\.Manager GetUnit s devos-sandboxd\.(service|socket|timer|path)$/.test(c)),
-  );
+/** M3.1 w3-b2a6 (design note "The interim run asks systemd nothing"): every systemctl or busctl call (AT16s: none). */
+const changes = (s) => s.calls.filter((c) => c.startsWith("systemctl") || c.startsWith("busctl"));
 /** Every entry under the install root (staging directories included: none may be left). */
 function readdir(dir) {
   return existsSync(dir) ? spawnSync("ls", ["-A", dir], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean) : [];
@@ -198,7 +164,7 @@ function readdir(dir) {
 /** Nothing outside the install's own lock and root was made under the prefix: no unit, no socket directory, no `current`
  * link, and no build directory left (c2-b-ii-a-1b-i-v: at most the empty `builds` directory). */
 function nothingInstalled(s, label) {
-  assert.deepEqual(changes(s), [], `${label}: no systemctl call but a read`);
+  assert.deepEqual(changes(s), [], `${label}: no systemctl or busctl call`);
   assert.ok(["", "builds"].includes(readdir(s.root).join(",")), `${label}: ${readdir(s.root)}`);
   assert.deepEqual(readdir(path.join(s.root, "builds")), [], label);
   assert.ok(!existsSync(path.join(s.prefix, "etc")), label);
@@ -631,9 +597,8 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
     const bare = l.replace(/timeout --kill-after=1 5 printf/g, "");
     if (!/\bprintf\b/.test(bare)) continue;
     // w3-b2a5 (Codex PR473-r1): a sentinel byte written into a command or process substitution the installer itself reads
-    // (never to stderr or stdout) is allowed too, and so (Codex PR473-r2) are GetUnit's status byte in its own
-    // substitution and the deadline's clock reads, which `printf -v` writes into a variable, never to a stream.
-    assert.ok(/\$\(realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /2>\/dev\/null && printf x\)/.test(l) || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l) || /2>&1 >\/dev\/null; printf 'x%d' "\$\?"\)" \|\| return 1$/.test(l), l);
+    // (never to stderr or stdout) is allowed too.
+    assert.ok(/\$\(realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l), l);
   }
   // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
   const calls = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\bdigest ghcr/.test(l));
@@ -758,7 +723,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${BUSCTL@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${s@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1457,45 +1422,31 @@ const refused = (s, label) => {
   assert.ok(s.calls.some((c) => /^docker rmi devos-sandboxd-build:i-\S+ ghcr\.io\/devos\/sandbox-agent:i-\S+ ghcr\.io\/devos\/sandbox-egress:i-\S+$/.test(c)), `${label}: tags released`);
 };
 
-test("w3-b2a6: a good run reads only the units systemd already holds, and nothing else, before it reports staged", { timeout: 60_000 }, () => {
+test("w3-b2a6 (design note \"The interim run asks systemd nothing\"): a good run makes no systemctl or busctl call and installs nothing", { timeout: 60_000 }, () => {
   const s = setup();
   staged(s, "good");
-  assert.deepEqual(s.calls.filter((c) => c.startsWith("systemctl")), [
-    "systemctl list-units --all --plain --no-legend --no-pager --full devos-sandboxd*",
-  ]);
-  // Codex PR473-r2 (1): each launcher name is asked of the manager by name, once, after list-units.
-  assert.deepEqual(
-    s.calls.filter((c) => c.startsWith("busctl")),
-    ["service", "socket", "timer", "path"].map((t) => `busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s devos-sandboxd.${t}`),
-  );
-  assert.ok(s.calls.findIndex((c) => c.startsWith("busctl")) > s.calls.findIndex((c) => c.startsWith("systemctl list-units")), "after list-units");
-  // The reads come after the catalogue check and before the final release of this run's tags.
-  const first = s.calls.findIndex((c) => c.startsWith("systemctl"));
-  assert.ok(first > s.calls.findIndex((c) => c.startsWith("docker image inspect")), "after the images are checked");
+  assert.deepEqual(changes(s), []);
   assert.match(s.calls.at(-1), /^docker rmi /);
   nothingInstalled(s, "good");
 });
 
-test("w3-b2a5 (design note \"The interim run changes no systemd state\", Codex PR473-r1 (1)): the script's only systemctl call is `list-units` (w3-b2a6: no unit-path read)", () => {
+test("w3-b2a6 (AT16s, unchanged from main: \"makes no systemctl call\"): the script calls neither systemctl nor busctl, and has no unit-path scan", () => {
   const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
-  // Every occurrence on every line, quoted or not (pre-review low 1).
-  const uses = src.flatMap((l) => [...l.matchAll(/("\$SYSTEMCTL"|\bsystemctl\b)([^;|&)]*)/g)].map((m) => m[0]));
-  const calls = uses.filter((u) => !/^systemctl\}?"?$/.test(u) && u !== 'systemctl}"');
-  assert.equal(calls.length, 1, JSON.stringify(uses));
-  for (const c of calls) assert.match(c, /^"\$SYSTEMCTL" list-units --all --plain --no-legend --no-pager --full 'devos-sandboxd\*' /, c);
-  assert.ok(!src.some((l) => /\b(daemon-reload|disable|enable|is-active|LoadState|UnitPath|mktemp|install -T|ln -T)\b/.test(l)), "no load, no unit property read, no unit-path read, no publish, no enable");
+  // Every occurrence on every non-comment line, quoted or not, as a name or a variable.
+  assert.deepEqual(src.filter((l) => /\b(systemctl|busctl|SYSTEMCTL|BUSCTL)\b/i.test(l)), []);
+  assert.ok(!src.some((l) => /\b(daemon-reload|disable|enable|is-active|LoadState|UnitPath|GetUnit|list-units|mktemp|install -T|ln -T)\b/.test(l)), "no manager read, no load, no publish, no enable");
   // w3-b2a6, design note "The unit-path scan belongs to the transaction it guards": no walk of the unit paths here.
-  assert.ok(!src.some((l) => /\b(unit_free|hop|readlink)\b|find -L/.test(l)), "no unit-path scan");
+  assert.ok(!src.some((l) => /\b(unit_free|hop|readlink|loaded_none|held_none)\b|find -L/.test(l)), "no unit-path scan, no manager read");
 });
 
 test("w3-b2a5 (Codex PR463-r1 (1), PR463-r2 (3), PR463-r3, PR464-r1 (2)): an existing installation fails `installed` and is left exactly as it was", { timeout: 120_000 }, () => {
   const seedUnit = (prefix) => { mkdirSync(path.join(prefix, path.dirname(UNIT_REL)), { recursive: true }); writeFileSync(path.join(prefix, UNIT_REL), "old unit\n"); };
   const seedWants = (prefix) => { const w = path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"); mkdirSync(path.dirname(w), { recursive: true }); symlinkSync("/etc/systemd/system/devos-sandboxd.service", w); };
   for (const [env, pre, label] of [
-    [{ ACTIVE: "1" }, () => {}, "a running launcher"],
     [{}, seedUnit, "a unit file"],
-    [{ ACTIVE: "1" }, (p) => { seedUnit(p); seedWants(p); }, "an enabled, running install"],
+    [{}, (p) => { seedUnit(p); seedWants(p); }, "an enabled install"],
     [{}, seedWants, "a wants link"],
+    [{}, (p) => { mkdirSync(path.join(p, path.dirname(UNIT_REL)), { recursive: true }); symlinkSync("/nowhere", path.join(p, UNIT_REL)); }, "a dangling link at the unit path"],
     [{}, (p) => { mkdirSync(path.join(p, path.dirname(DROPIN_REL)), { recursive: true }); writeFileSync(path.join(p, DROPIN_REL), "old drop-in\n"); }, "a drop-in alone"],
     [{}, (p) => { mkdirSync(path.join(p, path.dirname(DROPIN_REL)), { recursive: true }); symlinkSync("/nowhere", path.join(p, DROPIN_REL)); }, "a dangling drop-in link"],
   ]) check(env, pre, label);
@@ -1508,46 +1459,9 @@ function check(env, pre, label) {
     if (label.includes("unit file") || label.includes("enabled")) assert.equal(readFileSync(path.join(s.prefix, UNIT_REL), "utf8"), "old unit\n", label);
     if (label.includes("wants") || label.includes("enabled")) assert.equal(readlinkSync(path.join(s.prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")), "/etc/systemd/system/devos-sandboxd.service", label);
     if (label.includes("drop-in alone")) assert.equal(readFileSync(path.join(s.prefix, DROPIN_REL), "utf8"), "old drop-in\n", label);
+    if (label.includes("unit path")) assert.equal(readlinkSync(path.join(s.prefix, UNIT_REL)), "/nowhere", label);
     if (label.includes("drop-in link")) assert.equal(readlinkSync(path.join(s.prefix, DROPIN_REL)), "/nowhere", label);
 }
-
-test("w3-b2a5 (Codex PR473-r1 (1)): any unit of the launcher's name systemd already holds, or a `list-units` read not proved, fails `installed`", { timeout: 120_000 }, () => {
-  for (const [env, label] of [
-    [{ HELD: "devos-sandboxd.service not-found inactive dead devos-sandboxd.service" }, "a not-found unit systemd holds"],
-    [{ HELD: "devos-sandboxd.service masked inactive dead devos-sandboxd.service" }, "a masked unit"],
-    [{ HELD: "devos-sandboxd.service loaded failed failed Sandbox launcher" }, "a failed unit"],
-    [{ HELD: "devos-sandboxd.socket loaded active listening Sandbox socket" }, "a socket unit of the launcher's name"],
-    [{ LIST_RC: "1" }, "list-units unanswered"],
-    [{ LIST_RC: "124" }, "list-units timed out"],
-    [{ SYSTEMCTL_FAIL: "list-units" }, "list-units failed"],
-  ]) {
-    const s = setup(env);
-    refused(s, label);
-    nothingInstalled(s, label);
-  }
-});
-
-test("w3-b2a5 (Codex PR473-r2 (1)): a launcher name a loaded unit still answers to (an alias included), or a `GetUnit` read not proved, fails `installed`", { timeout: 120_000 }, () => {
-  for (const [env, label] of [
-    [{ BUS_HELD: "service" }, "the service name held as an alias by a loaded unit"],
-    [{ BUS_HELD: "socket" }, "the socket name held by a loaded unit"],
-    [{ BUS_HELD: "path" }, "the path name held by a loaded unit"],
-    [{ BUS_ERR: "Access denied" }, "another error"],
-    [{ BUS_ERR: "Unit devos-sandboxd.other not loaded." }, "NoSuchUnit for another name"],
-    [{ BUS_RC: "0" }, "the NoSuchUnit text with exit 0"],
-    [{ BUS_RC: "124" }, "GetUnit timed out"],
-  ]) {
-    const s = setup(env);
-    refused(s, label);
-    nothingInstalled(s, label);
-  }
-  // By source: the run's only busctl calls are the manager's GetUnit for the launcher's names; nothing loads a unit.
-  const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
-  const uses = src.flatMap((l) => [...l.matchAll(/("\$BUSCTL"|\bbusctl\b)([^;|&)]*)/g)].map((m) => m[0])).filter((u) => !/^busctl\}?"?$/.test(u));
-  assert.equal(uses.length, 1, JSON.stringify(uses));
-  assert.match(uses[0], /^"\$BUSCTL" --system call org\.freedesktop\.systemd1 \/org\/freedesktop\/systemd1 org\.freedesktop\.systemd1\.Manager GetUnit s "devos-sandboxd\.\$t" /);
-  assert.ok(!src.some((l) => /\b(LoadUnit|ReloadUnit|StartUnit|StopUnit)\b/.test(l)), "no loading or state-changing method");
-});
 
 test("w3-b2a5 (Codex PR468-r2 (1), PR468-r3 (1)): an entry at the socket path, or a RuntimeDirectory that holds anything or is not a real directory, fails `installed` and is kept", { timeout: 120_000 }, () => {
   const sock = (p) => path.join(p, "run/devos-sandbox/sandbox.sock");

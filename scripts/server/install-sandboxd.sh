@@ -27,12 +27,11 @@
 # M3.1 w3-b2a5, design note "The interim run changes no systemd state" (after the review-round limits on #463, #464, #468
 # and #470, each of which found one more way an interim stage-and-teardown meets systemd state it did not make): before it
 # reports staged, the run refuses a host with an installation it can see without a scan (`installed`: the unit file, wants
-# link or runtime drop-in at their fixed paths, an entry at the socket path, a RuntimeDirectory with any entry, or a unit of
-# the launcher's name that systemd already holds). It does so by reads alone: its only systemctl call is `list-units`, and
-# its only busctl call is the manager's `GetUnit` for each launcher name (an alias included); none of them loads a unit, and
-# it writes nothing under any unit path or /run. The unit-path scan (w3-b2a6, "The unit-path scan belongs to the
-# transaction it guards"), the stop, the unit, the load, the proof start
-# and the halt all move to w3-b2b, as one locked transaction.
+# link or runtime drop-in at their fixed paths, an entry at the socket path, or a RuntimeDirectory with any entry). It does so by filesystem
+# reads alone: it makes no systemctl or busctl call at all (AT16s, unchanged from main), and it writes nothing under any unit
+# path or /run. The manager's reads (`list-units`, `GetUnit`), the unit-path scan (w3-b2a6, "The unit-path scan belongs to
+# the transaction it guards"), the stop, the unit, the load, the proof start and the halt all move to w3-b2b, as one locked
+# transaction.
 # Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker,
 # with one exception: a caller's SHELLOPTS, BASH_XTRACEFD or BASH_ENV that is still exported after the drop below ends the
@@ -42,7 +41,7 @@
 # (`BASH_FUNC_<name>%%`) ends the run like a still-exported SHELLOPTS (exit 1, no line, no child), and any shell option that a
 # clean `bash` run would not have (`$SHELLOPTS` other than the one clean string, a `$BASHOPTS` entry outside the allow-list,
 # or GLOBIGNORE set) fails `setup` before any child runs. Nothing is reset: the run refuses and names `setup`.
-# SANDBOXD_PREFIX, DOCKER, GETFACL, SYSTEMCTL and BUSCTL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
+# SANDBOXD_PREFIX, DOCKER and GETFACL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
 # Pre-review 2 of the PR458-r2 fix (high), design note "A caller's function never runs in place of the installer's own
@@ -114,7 +113,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${BUSCTL@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${s@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -233,8 +232,6 @@ readonly NODE_ALPINE='node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e
 P="${SANDBOXD_PREFIX:-}"
 DOCKER="${DOCKER:-docker}"
 GETFACL="${GETFACL:-getfacl}"
-SYSTEMCTL="${SYSTEMCTL:-systemctl}"
-BUSCTL="${BUSCTL:-busctl}"
 # Pre-review of the #442 replacement (nit 5): a killed `dirname` must not turn the repository into `/`; every command
 # substitution here is checked by the installer itself (a substitution's subshell does not inherit the failing trap).
 SELF_DIR="$(dirname "${BASH_SOURCE[0]}")" || fail setup
@@ -263,39 +260,14 @@ export DOCKER_HOST="unix:///var/run/docker.sock"
 
 # Runs a Docker call with a time limit; its output is never printed (it could quote image config).
 d() { local t="$1"; shift; timeout --kill-after=10 "$t" "$DOCKER" "$@"; }
-# Codex PR473-r1 (1), design note "The interim run changes no systemd state": a property read of a named unit
-# (`show -p LoadState <unit>`, `is-active <unit>`) goes through the unit's D-Bus object path, and systemd loads a unit
-# that is not loaded to answer it (`manager_load_unit_from_dbus_path`), so a unit another process published after the scan
-# would be loaded by the refusal itself. The manager is therefore asked only for the units it already holds, by pattern
-# (`list-units --all`, the ListUnitsByPatterns call, which loads nothing): any unit named `devos-sandboxd*` that systemd
-# holds (loaded, not-found but referenced, masked, active or failed) fails `installed`. Only an answer that exits 0 and
-# lists no unit passes; a read that fails or times out is not proof, whatever it printed.
-loaded_none() {
-  local s
-  s="$(timeout --kill-after=10 30 "$SYSTEMCTL" list-units --all --plain --no-legend --no-pager --full 'devos-sandboxd*' 2>/dev/null && printf x)" || return 1
-  [ "$s" = x ]
-}
-# Codex PR473-r2 (1), design note "A name systemd holds is asked of the manager by name, without loading": `list-units`
-# matches only each unit's canonical ID, so a loaded unit that still holds a launcher name as an alias (its link removed
-# after the load) is not listed. Each name that would start or be the launcher (`devos-sandboxd.service`, `.socket`,
-# `.timer`, `.path`) is therefore asked of the manager by name with `GetUnit`, which resolves every name a loaded unit
-# holds (aliases included) and never loads a unit (unlike `LoadUnit` or a property read through the unit's path). Only
-# systemd's own NoSuchUnit answer for that exact name (busctl exits 1 and prints `Call failed: Unit <name> not loaded.`,
-# nothing else) passes; an answered unit, any other error, a timeout or a killed read fails `installed`.
-held_none() {
-  local t s
-  for t in service socket timer path; do
-    s="$(timeout --kill-after=10 30 "$BUSCTL" --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s "devos-sandboxd.$t" 2>&1 >/dev/null; printf 'x%d' "$?")" || return 1
-    [ "$s" = "Call failed: Unit devos-sandboxd.$t not loaded."$'\n'"x1" ] || return 1
-  done
-}
 # Design note "The unit-path scan belongs to the transaction it guards" (w3-b2a6, after the review-round limit on #473):
 # the walk of every unit path for an entry or link named for the launcher (`unit_free`, `hop`, the manager's `UnitPath`
 # read) is not run here. This run writes nothing under any unit path or /run and makes no state-changing systemd call, so
 # installed files are left untouched by construction, and a scan made here would prove nothing for w3-b2b, which must scan
-# again inside its lock right before it acts. The scan, its cases and the PR473-r3 findings move to w3-b2b. What stays
-# are the fixed-path refusals and the manager's own answers (`loaded_none`, `held_none`), which find any installation
-# systemd has loaded, whichever unit path it came from.
+# again inside its lock right before it acts. The scan, its cases and the PR473-r3 findings move to w3-b2b. Design note
+# "The interim run asks systemd nothing" (w3-b2a6 round 3): the manager's reads (`list-units` by pattern, `GetUnit` by
+# name) go too, with their cases, so AT16s keeps main's "makes no systemctl call" unchanged; w3-b2b asks the manager
+# inside its own lock, where the answer is used. What stays are the fixed-path refusals below.
 # Codex PR468-r3 (1): a real directory at the RuntimeDirectory's path that holds any entry is an existing installation's
 # (systemd would remove it with the unit's stop). Absent, or a real directory with no entry, passes; a link or a
 # non-directory there fails (nothing an interim run can prove is its own). A search that fails or times out is not proof.
@@ -477,14 +449,11 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 # M3.1 w3-b2a5, design note "The interim run changes no systemd state" (Codex PR463-r1 (1), PR463-r2 (3), PR468-r2 (1),
 # PR468-r3 (1), kept as reads): until w3-b2b brings the stop, the load, the proof start and the put-back as one locked
 # transaction, a host with any installation is refused before the run reports staged: a unit file, wants link or runtime
-# drop-in (a link included), an entry at the socket path, a
-# RuntimeDirectory with any entry, any unit `devos-sandboxd*` systemd holds (`list-units --all`, by canonical ID) and any
-# launcher name a held unit answers to (`GetUnit`, aliases included) all fail `installed`, with nothing stopped, removed
-# or written (AT16s: installed files are left untouched). These reads load no unit (Codex PR473-r1 (1), PR473-r2 (1));
-# the run's only systemctl and busctl calls are these reads. The scan of every unit path is w3-b2b's (w3-b2a6 note above).
+# drop-in (a link included), an entry at the socket path and a RuntimeDirectory with any entry all fail `installed`,
+# with nothing stopped, removed or written (AT16s: installed files are left untouched). These are filesystem reads; the run
+# makes no systemctl or busctl call. The manager's reads and the scan of every unit path are w3-b2b's (w3-b2a6 notes above).
 { [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
   && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && rundir_clear; } || fail installed
-loaded_none && held_none || fail installed
 
 # c2-b-ii-a-1b-i-s ends here (see the header): nothing is installed. Codex PR431-r1 (1): success is reported only once what
 # this run staged is proved gone: this run's three tags removed by one `rmi` that exits 0 (while the empty client
