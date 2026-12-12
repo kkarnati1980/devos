@@ -129,8 +129,8 @@ case "$1" in
         R="${path.join(dir, "root")}"
         printf '%s\\n' "$R/etc/systemd/system.control $R/run/systemd/system.control $R/run/systemd/transient $R/run/systemd/generator.early $R/etc/systemd/system $R/etc/systemd/system.attached $R/run/systemd/system $R/run/systemd/system.attached $R/run/systemd/generator $R/usr/local/lib/systemd/system $R/lib/systemd/system $R/usr/lib/systemd/system $R/run/systemd/generator.late\${EXTRA_UNIT_PATH:+ $R/$EXTRA_UNIT_PATH}"; exit 0 ;;
       FragmentPath) [ -n "$FRAGMENT_RC" ] && exit "$FRAGMENT_RC"; if [ -n "\${FRAGMENT+x}" ]; then printf '%s\\n' "$FRAGMENT"; elif [ -e "$U" ]; then printf '%s\\n' "$U"; else echo; fi; exit 0 ;;
-      DropInPaths) printf '%s\\n' "$DROPIN_PATHS"; exit 0 ;;
-      Names) printf '%s\\n' "\${NAMES:-devos-sandboxd.service}"; exit 0 ;;
+      DropInPaths) [ -n "$DROPIN_PATHS_RC" ] && exit "$DROPIN_PATHS_RC"; printf '%s\\n' "$DROPIN_PATHS"; exit 0 ;;
+      Names) [ -n "$NAMES_RC" ] && { printf '%s\\n' devos-sandboxd.service; exit "$NAMES_RC"; }; printf '%s\\n' "\${NAMES:-devos-sandboxd.service}"; exit 0 ;;
     esac
     if [ ! -e "$U" ] && [ -e "${dir}/seen-unit" ]; then
       [ -n "$LOAD_STATE_RC" ] && exit "$LOAD_STATE_RC"
@@ -1784,6 +1784,9 @@ test("w3-b2a3 (Codex PR464-r3 (1)): an entry named for the unit in a unit path t
     [{ UNIT_PATH_RC: "124" }, "UnitPath timed out"],
     [{ UNIT_PATH: "" }, "UnitPath empty"],
     [{ UNIT_PATH: "relative/system" }, "a relative unit path"],
+    // Pre-review of w3-b2a3 (low 2): an answer with a line break or tab is refused before it is split.
+    [{ UNIT_PATH: "/etc/systemd/system\n/run/systemd/system" }, "a UnitPath answer with a line break"],
+    [{ UNIT_PATH: "/etc/systemd/system\t/run/systemd/system" }, "a UnitPath answer with a tab"],
   ]) {
     const s = setup(env);
     assert.equal(s.r.status, 1, label);
@@ -1799,6 +1802,9 @@ test("w3-b2a3 (Codex PR464-r3): after the load, a unit systemd reads from elsewh
     [{ FRAGMENT_RC: "1" }, "FragmentPath unanswered"],
     [{ DROPIN_PATHS: "/etc/systemd/system/service.d/x.conf" }, "a merged drop-in"],
     [{ NAMES: "devos-sandboxd.service sandbox-alias.service" }, "an alias name"],
+    // Pre-review of w3-b2a3 (low 1): each read counts only with its own status, even when its words look right.
+    [{ DROPIN_PATHS_RC: "1" }, "DropInPaths unanswered"],
+    [{ NAMES_RC: "124" }, "Names timed out"],
   ]) {
     const s = setup(env);
     failedHalt(s, "unit-foreign", "halted", label);

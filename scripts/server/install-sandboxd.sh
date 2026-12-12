@@ -22,11 +22,12 @@
 # (node, app, catalogue.json), made new and never over a live one; the unit runs `/root/.devos/sandbox/current`, the link
 # c2-b-ii-a-1b-i-w switches to a build only after its start proof.
 # M3.1 w3-b2a (design note "An interim run loads nothing that names its build"): the launcher's build tag is released (one
-# `rmi` that exits 0), a host with any installation (a unit, wants link or runtime drop-in, a unit systemd has loaded or
-# running) is refused (`installed`), then the stop is proved (`down`: an `is-active` answer counts only with its own
+# `rmi` that exits 0), a host with any installation (any entry named for the unit in any path the manager's own
+# `UnitPath` names, a unit systemd has loaded or running) is refused (`installed`), then the stop is proved (`down`: an `is-active` answer counts only with its own
 # status) and the unit alone is staged by `mktemp` + `install -T` and loaded. No drop-in is written (the proof drop-in
 # naming a build is w3-b2b's, written right before its proof start), and the unit runs only `current`, the last proved
-# build (AT16v), so nothing loaded can run this unproved build. The run then takes the unit down again by the halt's own proved
+# build (AT16v), so nothing loaded can run this unproved build. systemd's own view of the loaded unit must be this run's
+# file alone (FragmentPath, no DropInPaths, no other Names; else `unit-foreign`, w3-b2a3). The run then takes the unit down again by the halt's own proved
 # teardown (stop proved after the last reload, every file gone, LoadState `not-found`); it never starts or enables anything
 # and never touches `current`. On a proved teardown it prints `sandboxd-install-staged agent=<digest> egress=<digest>` and
 # exits 0; an unproved teardown fails `halt-unproven`. Nothing can have run from this install, so its build directory and
