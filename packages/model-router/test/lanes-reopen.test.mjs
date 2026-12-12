@@ -134,21 +134,35 @@ test("AT15 an unheld module takes a new task, its old task's ends are ignored, a
   // A held module already at the bound stays held: it is never given a task whose first end would be refused.
   const full = runEnded(fresh(), task("a"), [...stops(9999), cancel("c2")]);
   assert.throws(() => contractApproved(full.lane, "a"), code("bad_state"));
-});
 
-test("AT15 a cancelling end may not insert a processed run among the new ones (rule 17f, Codex PR469-r1)", () => {
-  const t0 = { taskId: "t-old", moduleId: "a", role: "builder" };
-  const t1 = { taskId: "t-new", moduleId: "a", role: "builder" };
-  let lane = startNext(openPhase(project("p20"), { modules: [mod("a")] })).lane;
-  lane = runEnded(lane, t0, [failed("a1")]).lane;
-  lane = runEnded(contractReopened(lane, "a").lane, t0, [failed("a1"), cancel("c1")]).lane; // the old task's hold completes
-  lane = startNext(contractApproved(lane, "a").lane).lane;
-  lane = runEnded(lane, t1, [failed("b1")]).lane; // bound to the new task: [b1]
-  const k = contractReopened(lane, "a").lane;
-  assert.equal(k.schedule.status.a, "cancelling");
-  // a1 was processed for the old task; inserting it among the new task's runs is refused and the hold stays open.
-  assert.throws(() => runEnded(k, t1, [failed("b1"), failed("a1"), cancel("x")]), code("bad_input"));
-  assert.equal(k.schedule.status.a, "cancelling");
-  // The well-formed end (the bound prefix, then the new run) completes the hold.
-  assert.equal(runEnded(k, t1, [failed("b1"), cancel("x")]).lane.schedule.status.a, "held");
+  // AT15 a cancelling end may not insert a processed run among the new ones (rule 17f, Codex PR469-r1)
+  {
+    const t0 = { taskId: "t-old", moduleId: "a", role: "builder" };
+    const t1 = { taskId: "t-new", moduleId: "a", role: "builder" };
+    let lane = startNext(openPhase(project("p20"), { modules: [mod("a")] })).lane;
+    lane = runEnded(lane, t0, [failed("a1")]).lane;
+    lane = runEnded(contractReopened(lane, "a").lane, t0, [failed("a1"), cancel("c1")]).lane; // the old task's hold completes
+    lane = startNext(contractApproved(lane, "a").lane).lane;
+    lane = runEnded(lane, t1, [failed("b1")]).lane; // bound to the new task: [b1]
+    const k = contractReopened(lane, "a").lane;
+    assert.equal(k.schedule.status.a, "cancelling");
+    // a1 was processed for the old task; inserting it among the new task's runs is refused and the hold stays open.
+    assert.throws(() => runEnded(k, t1, [failed("b1"), failed("a1"), cancel("x")]), code("bad_input"));
+    assert.equal(k.schedule.status.a, "cancelling");
+    // The well-formed end (the bound prefix, then the new run) completes the hold.
+    assert.equal(runEnded(k, t1, [failed("b1"), cancel("x")]).lane.schedule.status.a, "held");
+  }
+  // AT15 a normal end may not insert a processed run of an old task either (rule 17f, Codex PR469-r2)
+  {
+    const t0 = { taskId: "t-old", moduleId: "a", role: "builder" };
+    const t1 = { taskId: "t-new", moduleId: "a", role: "builder" };
+    let lane = startNext(openPhase(project("p21"), { modules: [mod("a")] })).lane;
+    lane = runEnded(lane, t0, [failed("a1")]).lane;
+    lane = runEnded(contractReopened(lane, "a").lane, t0, [failed("a1"), cancel("c1")]).lane;
+    lane = startNext(contractApproved(lane, "a").lane).lane;
+    lane = runEnded(lane, t1, [failed("b1")]).lane;
+    assert.throws(() => runEnded(lane, t1, [failed("b1"), failed("a1"), failed("b2")]), code("bad_input"));
+    assert.equal(lane.schedule.status.a, "running");
+    assert.equal(runEnded(lane, t1, [failed("b1"), failed("b2")]).lane.schedule.status.a, "running");
+  }
 });

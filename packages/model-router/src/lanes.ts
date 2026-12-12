@@ -256,6 +256,15 @@ export function runEnded(
   if (stopped && bound !== null && bound.runId === lastId && bound.taskId === taskId) return freeze({ lane, actions: [] });
   const kind = endKind(lane, moduleId, taskId, history, prior !== undefined);
   if (kind === "ignore") return freeze({ lane, actions: [] });
+  // Rule 17f for every end (Codex PR469-r1 and r2, one check for the class): a processed run may appear in the report only as
+  // the bound task's own earlier run at the same position, so a history that inserts an old task's run among the new ones is
+  // refused whatever the module's state (running, cancelling, redecision) before anything reads it.
+  const ownRuns = bound !== null && bound.taskId === taskId ? bound.runs : [];
+  history.forEach((h, i) => {
+    if (Object.hasOwn(seenFor, h.runId) && ownRuns[i] !== h.runId) {
+      throw new LaneError("bad_input", `run ${h.runId} was already processed and is not this task's earlier run`);
+    }
+  });
   // A redecision is an idle module decided again on its own stopped run; only there can a stop be resolved (rule 17b).
   const redecision = kind === "redecision";
   // A module waiting on the pause, reported again while the project still cannot start and with no new clearance, has
@@ -274,14 +283,6 @@ export function runEnded(
   // A run cancelled because its contract was re-opened: its end only completes the hold (M3.2 rule 15), and the
   // module's task binding is released, so the task it runs once unheld is accepted (rule 17b).
   if (lane.schedule.status[moduleId] === "cancelling") {
-    // Rule 17f for the cancelling end (Codex PR469-r1): a processed run may appear only as the bound task's own prefix, in
-    // order, never inserted among the new ones, so a malformed history cannot complete the hold before the cancelled run ends.
-    const own = bound !== null && bound.taskId === taskId ? bound.runs : [];
-    history.forEach((h, i) => {
-      if (Object.hasOwn(seenFor, h.runId) && own[i] !== h.runId) {
-        throw new LaneError("bad_input", `run ${h.runId} was already processed and is not this task's earlier run`);
-      }
-    });
     const r = taskEnded(lane.schedule, moduleId, { kind: "failed" });
     const change = { schedule: r.schedule, lastRun: release(lane.lastRun, moduleId), seen };
     // A budget stop is project state whatever happens to the module that hit it (rule 13): a cancelled run that ended
