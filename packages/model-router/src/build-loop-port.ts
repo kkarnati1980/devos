@@ -1,3 +1,5 @@
+import { pathToFileURL } from "node:url";
+
 // M3.6-b1-ii-a: the one place this package reaches @devos/build-loop (M3.2). It is loaded at run time, with the
 // shapes it uses written out below, so `tsc --noEmit` (`pnpm typecheck`) and the `typecheck` and `test` scripts need
 // no build of the dependency first. The floor guard reads any change to those scripts as `test-script-changed`, so
@@ -34,7 +36,11 @@ interface BuildLoopApi {
   hold(input: Schedule, moduleId: string): { schedule: Schedule; actions: readonly Action[] };
 }
 
-const SPECIFIER: string = "@devos/build-loop"; // a variable, so the compiler does not resolve the package's `dist`
+// DEVOS_BUILD_LOOP_ENTRY: the test helper (test/ensure-build-loop.mjs) points this at its own private build of build-loop, so the
+// tests never share `dist` with another process. It is a path chosen by whoever starts the process (the same party that
+// controls NODE_OPTIONS and the module graph), never request or provider input; unset, the package is loaded by name.
+const ENTRY = process.env.DEVOS_BUILD_LOOP_ENTRY;
+const SPECIFIER: string = ENTRY ? pathToFileURL(ENTRY).href : "@devos/build-loop"; // a variable, so the compiler does not resolve the package's `dist`
 const api = (await import(SPECIFIER)) as BuildLoopApi;
 
 export const createSchedule: BuildLoopApi["createSchedule"] = api.createSchedule;
