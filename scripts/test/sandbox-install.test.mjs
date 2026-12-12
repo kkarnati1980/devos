@@ -106,7 +106,7 @@ exit 0
   // ACTIVE=1 seeds a running launcher). Each daemon-reload copies the unit and drop-in it would load (\`seen-unit\`,
   // \`seen-dropin\`, first reload only). SYSTEMCTL_FAIL fails one verb. IS_ACTIVE / IS_ACTIVE_RC: the word and status the
   // query ends with when the unit is not running (Codex PR458-r1 (1)). STICKY_STOP: \`stop\` exits 0 and the launcher keeps
-  // running. ACTIVE_AFTER_RELOAD: a dependency starts the launcher again at a reload once the unit file is gone (PR453-r1
+  // running. ACTIVE_AT_LOAD: a dependency starts the launcher at the reload that loads the staged unit. ACTIVE_AFTER_RELOAD: a dependency starts the launcher again at a reload once the unit file is gone (PR453-r1
   // (1)). LOAD_STATE / LOAD_STATE_RC force the LoadState answer once the staged unit was loaded and its file is gone.
   const unitF = path.join(dir, "root/etc/systemd/system/devos-sandboxd.service");
   const dropF = path.join(dir, "root/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf");
@@ -157,6 +157,11 @@ case "$1" in
     if [ -n "$KILL_AT_RELOAD" ] && [ -e "$U" ] && [ ! -e "${dir}/seen-unit" ]; then cp "$U" "${dir}/seen-unit"; kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1; exit 0; fi
     if [ -e "$U" ] && [ ! -e "${dir}/seen-unit" ]; then
       cp "$U" "${dir}/seen-unit"; [ -e "$D" ] && cp "$D" "${dir}/seen-dropin"
+      # ACTIVE_AT_LOAD (Codex PR468-r2 (2)): a dependency starts the launcher at the reload that loads the staged unit, so the
+      # teardown's first stop proof finds it running.
+      [ -n "$ACTIVE_AT_LOAD" ] && touch "${dir}/active"
+      # SOCKET_AT_LOAD (Codex PR468-r2 (1)): an entry appears at the socket path while the staged unit is loaded.
+      [ -n "$SOCKET_AT_LOAD" ] && ${REAL_MKDIR} -p "${path.join(dir, "root/run/devos-sandbox")}" && echo late > "${path.join(dir, "root/run/devos-sandbox/sandbox.sock")}"
       # WANTS_STUCK: a non-empty directory appears at the wants path once the staged unit is loaded, so \`rm -f\` fails there.
       [ -n "$WANTS_STUCK" ] && mkdir -p "${path.join(dir, "root/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service/x")}"
     fi
@@ -1657,6 +1662,50 @@ test("w3-b2a: a failure after the unit is loaded halts; nothing can have run fro
     assert.deepEqual(readdir(path.join(t.root, "builds")), [], `${b}: the build is released`);
     assert.ok(t.calls.some((c) => c.startsWith("docker rmi") && c.includes(`ghcr.io/devos/sandbox-agent:${b}`)), `${b}: its tags are released`);
   }
+});
+
+test("w3-b2a3 (Codex PR468-r2 (2), AT16b): a launcher running at the teardown's first stop proof is stopped and the stop proved; a stop that leaves it running is `halt-unproven`", { timeout: 120_000 }, () => {
+  const s = setup({ ACTIVE_AT_LOAD: "1" });
+  assert.equal(s.r.status, 0, `${s.r.stdout}${s.r.stderr}`);
+  assert.match(s.r.stdout, /^sandboxd-install-staged /);
+  assert.ok(s.calls.includes("systemctl stop devos-sandboxd"), "the running launcher is sent a stop");
+  const stopAt = s.calls.indexOf("systemctl stop devos-sandboxd");
+  assert.ok(s.calls.slice(stopAt + 1).includes("systemctl is-active devos-sandboxd"), "the stop is proved after it was sent");
+  assert.ok(!existsSync(path.join(s.dir, "active")), "the launcher is down");
+  nothingInstalled(s, "active at the load");
+  const t = setup({ ACTIVE_AT_LOAD: "1", STICKY_STOP: "1" });
+  assert.equal(t.r.status, 1, "a stop that exits 0 with the launcher still up");
+  assert.equal(t.r.stdout, "", "sticky stop");
+  assert.equal(t.r.stderr, "sandboxd-install-failed halt-unproven\n", "sticky stop");
+  assert.ok(t.calls.includes("systemctl stop devos-sandboxd"), "sticky stop: a stop was sent");
+  assert.ok(!t.calls.some((c) => /^systemctl (start|enable|restart)/.test(c)), "sticky stop: nothing started");
+});
+
+test("w3-b2a3 (Codex PR468-r2 (1)): an entry at the socket path fails `installed`, kept as it was; the run never removes the socket path, and one left after the teardown leaves the halt unproved", { timeout: 120_000 }, () => {
+  const sock = (p) => path.join(p, "run/devos-sandbox/sandbox.sock");
+  for (const [kind, label] of [["file", "a regular file"], ["link", "a link"], ["dangling", "a dangling link"]]) {
+    let victim;
+    const s = setup({}, (p) => {
+      mkdirSync(path.dirname(sock(p)), { recursive: true });
+      victim = path.join(p, "victim");
+      writeFileSync(victim, "victim\n");
+      if (kind === "file") writeFileSync(sock(p), "old\n");
+      if (kind === "link") symlinkSync(victim, sock(p));
+      if (kind === "dangling") symlinkSync("/nowhere", sock(p));
+    });
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
+    assert.ok(!s.calls.some((c) => /^systemctl (stop|disable|daemon-reload|start|enable|restart)/.test(c)), `${label}: nothing stopped or changed`);
+    assert.equal(readFileSync(victim, "utf8"), "victim\n", label);
+    if (kind === "file") assert.equal(readFileSync(sock(s.prefix), "utf8"), "old\n", label);
+    else assert.equal(readlinkSync(sock(s.prefix)), kind === "link" ? victim : "/nowhere", label);
+  }
+  const late = setup({ SOCKET_AT_LOAD: "1" });
+  assert.equal(late.r.status, 1, "an entry left at the socket path");
+  assert.equal(late.r.stderr, "sandboxd-install-failed halt-unproven\n", "an entry left at the socket path");
+  assert.equal(readFileSync(sock(late.prefix), "utf8"), "late\n", "the late entry is kept");
+  const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  assert.ok(!src.some((l) => /\brm\b[^#]*\$SOCKET/.test(l)), "no rm of the socket path");
 });
 
 test("w3-b2a (decision B, AT16b): a RuntimeDirectory left with extended ACL entries, or not a real directory, fails after the stop and halts", { timeout: 120_000 }, () => {

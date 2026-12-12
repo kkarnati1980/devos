@@ -306,10 +306,12 @@ unstage() {
   load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)"; rc=$?
   [ "$rc" = 0 ] || load=unanswered
   if [ "$stop_ok" = 1 ]; then down || stop_ok=0; fi
-  # Codex PR463-r3 (3): the unit's temp file, if one is still named, is proved gone too.
+  # Codex PR463-r3 (3): the unit's temp file, if one is still named, is proved gone too. Codex PR468-r2 (1): no entry is
+  # left at the socket path (it was proved absent before the stop; systemd removes the RuntimeDirectory with the stop), and
+  # one that is there is never removed, only reported unproved.
   if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
      && { [ -z "$UNIT_TMP" ] || { [ ! -e "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; }; } && [ "$rl" = 0 ] && [ "$load" = not-found ] \
-     && tmp_gone; then
+     && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && tmp_gone; then
     return 0
   fi
   return 1
@@ -562,7 +564,11 @@ d 60 rmi "devos-sandboxd-build:$BUILD" >/dev/null 2>&1 || fail cleanup
 # Codex PR463-r3 (1) and (2), design note "The run owns the unit's name everywhere systemd looks, or touches nothing": any
 # entry named for the unit anywhere systemd reads units (a unit file, a `.d` override directory, a link in any target's
 # `.wants`, `.requires` or `.upholds` directory, dangling or not, in every system unit path) fails `installed` too.
-{ [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] && unit_free; } || fail installed
+# Codex PR468-r2 (1), design note "The run removes only what it proved its own before the stop" (w3-b2a3): an entry at
+# the launcher's socket path (a socket, a file or a link) is an existing installation's too, so it fails `installed` here,
+# kept as it was; the run then never removes it (no `rm` of the socket path anywhere), and the halt only proves it absent.
+{ [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
+  && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && unit_free; } || fail installed
 pre="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)" || fail installed
 [ "${pre//[^a-z-]/}" = not-found ] && down || fail installed
 HALT=1
@@ -576,7 +582,6 @@ if [ -e "$RUNDIR" ] || [ -L "$RUNDIR" ]; then
 fi
 acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
 [ -z "${acl//[[:space:]]/}" ] || fail run-default-acl
-{ rm -f "$SOCKET"; } 2>/dev/null || fail stop
 # "Boot starts only a proved install" (PR434-r1 (2)): the wants link is gone, and proved gone, until the proof.
 { rm -f "$WANTS" && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ]; } 2>/dev/null || fail unit
 # Codex PR458-r2 (2): the unit's temp file is made by `mktemp` (a new regular file, created exclusively), so a directory
