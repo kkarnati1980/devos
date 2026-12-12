@@ -297,6 +297,9 @@ sc() { timeout --kill-after=10 120 systemctl "$@" >/dev/null 2>&1; }
 # Codex PR481-r1 (4): the installing run's own filesystem commands are time-limited too (the threat model's "every external
 # call time-limited"), so a stalled filesystem cannot hold the install lock, or a halt with the signals ignored, for ever.
 fsx() { timeout --kill-after=5 30 "$@"; }
+# Codex PR484-r1 (2): the staging steps the installing run shares with the default run are time-limited in the installing
+# run too (the threat model's "every external call time-limited"); the default run keeps AT16s's calls unchanged.
+ix() { if [ "$MODE" = install ]; then timeout --kill-after=5 30 "$@"; else "$@"; fi; }
 loaded_none() {
   local s
   s="$(timeout --kill-after=10 30 systemctl list-units --all --plain --no-legend --no-pager --full 'devos-sandboxd*' 2>/dev/null && printf x)" || return 1
@@ -404,6 +407,7 @@ halt() {
   if [ "$ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
      && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] && [ ! -e "$CUR" ] && [ ! -L "$CUR" ] \
      && { [ "$DDIR_MADE" != 1 ] || { [ ! -e "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*}" ]; }; } \
+     && [ ! -e "$RUNDIR" ] && [ ! -L "$RUNDIR" ] \
      && { [ -z "$UNIT_TMP" ] || { [ ! -e "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; }; } \
      && { [ -z "$DROPIN_TMP" ] || { [ ! -e "$DROPIN_TMP" ] && [ ! -L "$DROPIN_TMP" ]; }; }; then
     # Codex PR481-r1 (2): a temp file this run made and still names is a path it made, so it must be gone too.
@@ -467,7 +471,10 @@ command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 # run also requires the RuntimeDirectory itself to be absent, not merely empty, so whatever systemd removes when it stops the
 # unit is a directory this run's own start made.
 if [ "$MODE" = install ]; then
-  { [ ! -e "$CUR" ] && [ ! -L "$CUR" ] && [ ! -e "$RUNDIR" ] && [ ! -L "$RUNDIR" ] && loaded_none && held_none; } || fail installed
+  # Codex PR484-r1 (3): the directories the unit and the proof drop-in are written into are never links (systemd follows a
+  # linked drop-in directory, so a link would load the proof drop-in into another unit's configuration).
+  { [ ! -e "$CUR" ] && [ ! -L "$CUR" ] && [ ! -e "$RUNDIR" ] && [ ! -L "$RUNDIR" ] \
+    && [ ! -L "${UNIT%/*}" ] && [ ! -L "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*/*}" ] && loaded_none && held_none; } || fail installed
 fi
 
 # Staging is this install's own build directory under `$ROOT/builds` (c2-b-ii-a-1b-i-v); made after the lock (a second
@@ -524,7 +531,7 @@ trap cleanup EXIT
 # The EXIT trap acts on STAGE and BUILD only once each is set: STAGE right before this run's `mkdir` of the build directory
 # (its name proved absent), BUILD once DOCKER_CONFIG names its empty client configuration (no tag of this id can exist
 # before), so a refused `builds`, a signal before that point or a failed client configuration makes no Docker call at all.
-B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
+B="i-$(ix date -u +%Y%m%d%H%M%S)-$(ix od -An -N4 -tx1 /dev/urandom | ix tr -d ' \n')" || fail setup
 [[ "$B" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || fail setup
 # c2-b-ii-a-1b-i-v (a): `builds` must be root's own real directory (never a link that would put a build elsewhere), and the
 # build directory is made by one plain `mkdir`, which fails on any existing entry, so no install ever writes into a live
@@ -532,7 +539,7 @@ B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || 
 # EXIT trap never removes a directory another run made.
 # Pre-review (nit): an existing `builds` must also be this user's own; its mode is set to 0700 by the `chmod` after the
 # real-path check below (`mkdir -p -m` sets it only when it creates the directory; ShellCheck SC2174).
-{ mkdir -p -m 0700 "$ROOT/builds" && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] && [ -O "$ROOT/builds" ]; } 2>/dev/null || fail setup
+{ ix mkdir -p -m 0700 "$ROOT/builds" && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] && [ -O "$ROOT/builds" ]; } 2>/dev/null || fail setup
 # Same note (b): the build directory's parent has the real path the launcher requires, byte for byte, so any build this
 # installer stages is one `hostPaths` accepts (a link swapped in above it since the first check is refused too).
 # Codex PR440-r1 (medium): this check comes before the only change to an existing directory (the `chmod`), so a rejected
@@ -542,7 +549,7 @@ B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || 
 # made through it; a link present here is refused before the `chmod`, the build directory and every Docker call, and a
 # build staged through a link swapped in later gets no catalogue from the launcher (`hostPaths`, AT8).
 real_is "$ROOT/builds" "$P/root/.devos/sandbox/builds" || fail setup
-chmod 0700 "$ROOT/builds" 2>/dev/null || fail setup
+ix chmod 0700 "$ROOT/builds" 2>/dev/null || fail setup
 # Design note "Cleanup is named before the step that makes it, and runs where no signal can stop it" (M3.1, after the
 # review-round limit on #442: PR437-r1 (3), PR442-r2 and PR442-r3 each found a way for a signal to leave the build
 # directory, because its removal depended on which process a signal reached and when). The name is proved absent first
@@ -553,9 +560,9 @@ chmod 0700 "$ROOT/builds" 2>/dev/null || fail setup
 # re-armed here: the failing trap armed at the top stays in force.
 [ ! -e "$ROOT/builds/$B" ] && [ ! -L "$ROOT/builds/$B" ] || fail setup
 STAGE="$ROOT/builds/$B"
-mkdir -m 0700 "$STAGE" 2>/dev/null || fail setup
+ix mkdir -m 0700 "$STAGE" 2>/dev/null || fail setup
 # PR424-r1 (3): an empty client configuration, inside the staging directory (removed on exit).
-mkdir -m 0700 "$STAGE/docker-config" 2>/dev/null || fail setup
+ix mkdir -m 0700 "$STAGE/docker-config" 2>/dev/null || fail setup
 export DOCKER_CONFIG="$STAGE/docker-config"
 # Codex PR437-r2 (1): BUILD, which arms the EXIT trap's `rmi`, is set only once the empty client configuration is in place
 # (no tag of this id exists before the builds below), so no Docker call of this run ever uses a default configuration.
@@ -564,7 +571,7 @@ BUILD="$B"
 # Decision D: the group, then the CLI's answer for a missing object.
 # Codex PR481-r2 (3): both are time-limited (the threat model's "every external call time-limited").
 if [ -z "$P" ]; then timeout --kill-after=5 30 getent group devos-sandbox >/dev/null || timeout --kill-after=5 60 groupadd --system devos-sandbox >/dev/null 2>&1 || fail group; fi
-probe="devos-check-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
+probe="devos-check-$(ix od -An -N8 -tx1 /dev/urandom | ix tr -d ' \n')" || fail setup
 [[ "$probe" =~ ^devos-check-[0-9a-f]{16}$ ]] || fail setup
 d 60 rm -f "$probe" >/dev/null 2>&1 || fail rm-missing
 d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
@@ -590,7 +597,7 @@ d 300 cp "$EXTRACT:/app" "$STAGE/app" >/dev/null 2>&1 || fail extract
 d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || fail extract
 EXTRACT=""
 [ -f "$STAGE/node" ] && [ -f "$STAGE/app/dist/sandboxd-main.js" ] || fail extract
-chmod 0700 "$STAGE/node" 2>/dev/null || fail extract
+ix chmod 0700 "$STAGE/node" 2>/dev/null || fail extract
 timeout --kill-after=10 30 "$STAGE/node" --version >/dev/null 2>&1 || fail node-version
 
 # Decision C: the images, in their catalogue repositories under this install's own tag `:i-<build>` (local tags, never pushed
@@ -657,6 +664,7 @@ if [ "$MODE" = install ]; then
   # recorded before the `mkdir`; the halt removes it (empty only, `rmdir`) and the `halted` proof requires it gone.
   [ -e "${DROPIN%/*}" ] || [ -L "${DROPIN%/*}" ] || DDIR_MADE=1
   fsx mkdir -p -- "${UNIT%/*}" "${DROPIN%/*}" 2>/dev/null || fail unit
+  { [ -d "${UNIT%/*}" ] && [ ! -L "${UNIT%/*}" ] && [ -d "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*/*}" ]; } || fail unit
   # Design note "The installing run names everything before it makes it" (a), Codex PR481-r3 (1): every temp name is the
   # run's own (`<path>.<build>.tmp`, never a unit type or a `.conf`), proved absent, recorded before the step that creates
   # it, and created exclusively (`set -C`: O_EXCL), so no name is learned from a command's output and the halt can always

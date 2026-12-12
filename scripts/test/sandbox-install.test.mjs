@@ -1596,7 +1596,7 @@ case "$1" in
     printf '%s\\0%s\\0' "$7" "$8" > "$P/proc/$pid/cmdline"
     echo "${"c".repeat(32)}" > "$SD/inv"
     exit 0 ;;
-  stop) if [ -f "$SD/pid" ]; then kill "$(cat "$SD/pid")" 2>/dev/null; sleep 0.2; rm -f "$SD/pid"; fi; rm -rf "$P/run/devos-sandbox"; exit 0 ;;
+  stop) if [ -f "$SD/pid" ]; then kill "$(cat "$SD/pid")" 2>/dev/null; sleep 0.2; rm -f "$SD/pid"; fi; [ -n "$SD_KEEP_RUNDIR" ] || rm -rf "$P/run/devos-sandbox"; exit 0 ;;
   enable) mkdir -p "$P/etc/systemd/system/multi-user.target.wants"; ln -s "$U" "$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"; exit $? ;;
   # Like systemd, \`disable\` removes every link of the unit's name in the configuration, under any target (Codex PR481-r1 (1)).
   disable) rm -f "$P"/etc/systemd/system/*.wants/devos-sandboxd.service; exit 0 ;;
@@ -1664,6 +1664,43 @@ test("w3-b2b-1a (AT16w-1a, Codex PR481-r3 (2)): `--install` refuses an existing 
     assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
     assert.ok(!s.calls.some((c) => c.startsWith("docker")), `${label}: no Docker call`);
     assert.ok(lexists(path.join(s.prefix, "run/devos-sandbox")) || existsSync(path.join(s.prefix, "run/devos-sandbox")), `${label}: left as it was`);
+  }
+});
+
+test("w3-b2b-1a (AT16w-1a, Codex PR484-r1 (1)): a RuntimeDirectory left after the stop keeps the halt unproven", { timeout: 60_000 }, () => {
+  // systemd ignores a failed removal of the RuntimeDirectory on stop: the stop and not-found prove nothing about it.
+  // A start that fails before the fake makes the directory leaves none: the halt proves itself.
+  const s = install({ SD_FAIL: "start", SD_KEEP_RUNDIR: "1" });
+  const g = install({ SD_KEEP_RUNDIR: "1" });
+  assert.equal(g.r.status, 1);
+  assert.equal(g.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halt-unproven\n");
+  assert.equal(readdir(path.join(g.root, "builds")).length, 1, "the build is kept");
+  assert.ok(!g.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), "its tags are kept");
+  assert.equal(s.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\n", "no directory made, the halt proves itself");
+});
+
+test("w3-b2b-1a (AT16w-1a, Codex PR484-r1 (3)): a linked unit or drop-in directory is refused before anything is staged", { timeout: 60_000 }, () => {
+  const other = (p) => { mkdirSync(path.join(p, "run/systemd/system/other.service.d"), { recursive: true }); return "other.service.d"; };
+  for (const [label, pre] of [
+    ["a linked drop-in directory", (p) => symlinkSync(other(p), path.join(p, "run/systemd/system/devos-sandboxd.service.d"))],
+    ["a linked run/systemd/system", (p) => { mkdirSync(path.join(p, "run/x"), { recursive: true }); mkdirSync(path.join(p, "run/systemd"), { recursive: true }); symlinkSync("../x", path.join(p, "run/systemd/system")); }],
+    ["a linked unit directory", (p) => { mkdirSync(path.join(p, "etc/x"), { recursive: true }); mkdirSync(path.join(p, "etc/systemd"), { recursive: true }); symlinkSync("../x", path.join(p, "etc/systemd/system")); }],
+  ]) {
+    const s = install({}, pre);
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker")), `${label}: no Docker call`);
+    assert.ok(!sdCalls(s).some((c) => /^systemctl (daemon-reload|start)/.test(c)), `${label}: nothing loaded`);
+  }
+});
+
+test("w3-b2b-1a (AT16w-1a, Codex PR484-r1 (2)): by source, the staging steps after the lock are time-limited in the installing run", () => {
+  const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
+  assert.match(src, /\nix\(\) \{ if \[ "\$MODE" = install \]; then timeout --kill-after=5 30 "\$@"; else "\$@"; fi; \}\n/);
+  const after = src.slice(src.indexOf("flock -n 9"), src.indexOf('if [ "$MODE" = install ]; then\n  d 60 rmi')).split("\n").filter((l) => !/^\s*#/.test(l));
+  for (const l of after) for (const m of l.matchAll(/(^|[\s{(;&|!])(mkdir|chmod|od|tr|date)\s/g)) {
+    const pre = l.slice(0, m.index + m[1].length);
+    assert.ok(/(\bix |\bfsx |timeout --kill-after=\d+ \d+ )$/.test(pre), l);
   }
 });
 
