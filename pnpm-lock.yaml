@@ -210,6 +210,10 @@ importers:
         version: 5.9.3
 
   packages/model-router:
+    dependencies:
+      '@devos/build-loop':
+        specifier: workspace:*
+        version: link:../build-loop
     devDependencies:
       '@types/node':
         specifier: ^22.7.0
