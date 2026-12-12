@@ -1,0 +1,60 @@
+// M3.6-b2 acceptance test AT16 (docs/modules/M3.6.md rules 18-20): the readers turn run, run_error, artifact,
+// app_settings and cost_entry rows into the JSON text the lanes read, and the text passes the b1-i boundary.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readHistoryJson, readConfigJson, spendByRole } from "../dist/readers.js";
+import { readHistory, readConfig } from "../dist/lane-input.js";
+import { decideNext, DEFAULT_CONFIG } from "../dist/index.js";
+
+const fake = (over = {}) => ({
+  run: { findMany: async (a) => { fake.last = a; return over.runs ?? []; } },
+  appSettings: { findFirst: async () => over.settings ?? null },
+  costEntry: { groupBy: async () => over.costs ?? [] },
+});
+
+test("AT16 history: finished runs oldest first, counted error wins, text passes the boundary and decideNext", async () => {
+  const db = fake({ runs: [
+    { id: "r1", status: "failed", model: "claude-sonnet-5-5", errors: [{ type: "provider_error", message: "boom", countsAsAttempt: true }], artifacts: [{ storagePath: "runs/r1/log" }] },
+    { id: "r2", status: "failed", model: "claude-sonnet-5-5", errors: [{ type: "rate_limited", message: "slow", countsAsAttempt: false }, { type: "internal", message: "bad", countsAsAttempt: true }], artifacts: [] },
+    { id: "r3", status: "succeeded", model: "claude-opus-5-5", errors: [], artifacts: [] },
+  ] });
+  const text = await readHistoryJson(db, "t1");
+  assert.deepEqual(fake.last.where, { taskId: "t1", status: { in: ["succeeded", "failed", "limit_hit", "cancelled"] } });
+  assert.deepEqual(fake.last.orderBy, [{ attempt: "asc" }, { createdAt: "asc" }, { id: "asc" }]);
+  assert.deepEqual(fake.last.select.errors.orderBy, [{ createdAt: "asc" }, { id: "asc" }]);
+  assert.deepEqual(fake.last.select.artifacts.orderBy, [{ createdAt: "asc" }, { id: "asc" }]);
+  const h = readHistory(text);
+  assert.deepEqual(h.map((r) => r.runId), ["r1", "r2", "r3"]);
+  assert.equal(h[0].errorType, "provider_error");
+  assert.deepEqual(h[0].artifacts, ["runs/r1/log"]);
+  assert.equal(h[1].errorType, "internal", "the newest counted error decides");
+  assert.deepEqual(h[1].errors, ["slow", "bad"], "every message, oldest first");
+  assert.equal(h[2].errorType, undefined);
+  assert.equal(decideNext({ taskId: "t1", role: "builder" }, h.slice(0, 2)).kind, "run");
+  assert.equal(decideNext({ taskId: "t1", role: "builder" }, h).kind, "done");
+});
+
+test("AT16 history: bad arguments and too many runs are refused; an uncounted-only run keeps its newest error", async () => {
+  await assert.rejects(() => readHistoryJson(fake(), ""), TypeError);
+  await assert.rejects(() => readHistoryJson(fake({ runs: new Array(10_001).fill({}) }), "t"), RangeError);
+  const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "limit_hit", model: "m", errors: [{ type: "timeout", message: "t", countsAsAttempt: false }], artifacts: [] }] }), "t");
+  assert.equal(readHistory(t)[0].errorType, "timeout");
+});
+
+test("AT16 config: deadlockAttempts from app_settings reaches readConfig; no row gives undefined (defaults)", async () => {
+  assert.equal(await readConfigJson(fake()), undefined);
+  const cfg = readConfig(await readConfigJson(fake({ settings: { deadlockAttempts: 4 } })));
+  assert.equal(cfg.deadlockAttempts, 4);
+  assert.deepEqual(cfg.roles, DEFAULT_CONFIG.roles);
+  assert.equal(readConfig(await readConfigJson(fake())), DEFAULT_CONFIG);
+});
+
+test("AT16 spend: per role totals, unknown roles skipped, empty roles are 0", async () => {
+  const s = await spendByRole(fake({ costs: [{ role: "builder", _sum: { usd: "1.250000" } }, { role: "tester", _sum: { usd: null } }, { role: "ghost", _sum: { usd: "9" } }, { role: "chief", _sum: { usd: "-1" } }, { role: "analyst", _sum: { usd: "NaN" } }] }), "p1");
+  assert.equal(s.builder, 1.25);
+  assert.equal(s.tester, 0);
+  assert.equal(Object.hasOwn(s, "ghost"), false);
+  assert.equal(s.chief, 0, "a negative sum is skipped");
+  assert.equal(s.analyst, 0, "a non-finite sum is skipped");
+  await assert.rejects(() => spendByRole(fake(), ""), TypeError);
+});
