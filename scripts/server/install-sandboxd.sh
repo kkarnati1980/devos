@@ -21,9 +21,13 @@
 # (M3.1, after PR434-r3): the staging directory is this install's own build directory, `/root/.devos/sandbox/builds/<build>`
 # (node, app, catalogue.json), made new and never over a live one; the unit runs `/root/.devos/sandbox/current`, the link
 # c2-b-ii-a-1b-i-w switches to a build only after its start proof.
-# Until c2-b-ii-a-1b-i-w merges, the script stops there: it touches no systemd unit, no installed file and no `current`
-# link, prints `sandboxd-install-staged agent=<digest> egress=<digest>` and exits 0, and its EXIT trap removes the build
-# directory, the extraction container and this install's own tags (nothing ever ran from them).
+# M3.1 w3-b2a: then the unit is stopped and the stop proved (`down`: an `is-active` answer counts only with its own
+# status), the unit is staged by `mktemp` + `install -T` and the proof drop-in naming this build by `mktemp`, and both are
+# loaded. Until w3-b2b adds the proof start, the run then takes them down again by the halt's own proved teardown (stop
+# proved after the last reload, every file gone, LoadState `not-found`); it never starts or enables anything and never
+# touches `current`. On a proved teardown it prints `sandboxd-install-staged agent=<digest> egress=<digest>` and exits 0,
+# and this install's build directory and tags are released; an unproved teardown fails `halt-unproven` and keeps them.
+# Every failure from the stop on prints its line and then halts (`sandboxd-install-halted` or `-halt-unproven`).
 # Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker,
 # with one exception: a caller's SHELLOPTS, BASH_XTRACEFD or BASH_ENV that is still exported after the drop below ends the
@@ -33,7 +37,7 @@
 # (`BASH_FUNC_<name>%%`) ends the run like a still-exported SHELLOPTS (exit 1, no line, no child), and any shell option that a
 # clean `bash` run would not have (`$SHELLOPTS` other than the one clean string, a `$BASHOPTS` entry outside the allow-list,
 # or GLOBIGNORE set) fails `setup` before any child runs. Nothing is reset: the run refuses and names `setup`.
-# SANDBOXD_PREFIX, DOCKER and GETFACL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
+# SANDBOXD_PREFIX, DOCKER, GETFACL and SYSTEMCTL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
 # Pre-review 2 of the PR458-r2 fix (high), design note "A caller's function never runs in place of the installer's own
