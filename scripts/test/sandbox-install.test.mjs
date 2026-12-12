@@ -19,6 +19,7 @@ const REAL_MKDIR = spawnSync("sh", ["-c", "command -v mkdir"], { encoding: "utf8
 const REAL_RM = spawnSync("sh", ["-c", "command -v rm"], { encoding: "utf8" }).stdout.trim();
 const REAL_REALPATH = spawnSync("sh", ["-c", "command -v realpath"], { encoding: "utf8" }).stdout.trim();
 const REAL_DIRNAME = spawnSync("sh", ["-c", "command -v dirname"], { encoding: "utf8" }).stdout.trim();
+const REAL_MKTEMP = spawnSync("sh", ["-c", "command -v mktemp"], { encoding: "utf8" }).stdout.trim();
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
 const SPAWN_LIMIT_MS = 45_000;
 // The installer runs under the real bash by its path, so a case may give it a PATH without bash (#447 low 3).
@@ -130,6 +131,8 @@ case "$1" in
   start|enable|restart) exit 1 ;;
   stop)
     { [ -e "$U" ] || [ -e "${dir}/active" ]; } || exit 5
+    # KILL_AT_TEARDOWN (Codex PR464-r1 (4)): SIGTERM to the installer at the teardown's stop of the staged unit.
+    [ -n "$KILL_AT_TEARDOWN" ] && [ -e "${dir}/seen-unit" ] && kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"
     [ -n "$STICKY_STOP" ] && exit 0
     rm -f "${dir}/active"; exit 0 ;;
   daemon-reload)
@@ -173,7 +176,9 @@ exec ${REAL_DIRNAME} "$@"
   // process-group signal reaching the removal too), then runs the real rm. An `rm` the installer runs with the signal
   // ignored survives it; one run with the signal at its default dies before removing anything.
   writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
-  for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname", "rm"]) chmodSync(path.join(bin, f), 0o755);
+  // MKTEMP_KILLED (Codex PR464-r1 (3)): the unit's `mktemp` makes its file and is killed before it prints the name.
+  writeFileSync(path.join(bin, "mktemp"), `#!/bin/sh\nif [ -n "$MKTEMP_KILLED" ]; then case "$*" in *devos-sandboxd.service.XXXXXXXX) ${REAL_MKTEMP} "$@" >/dev/null; exit 137 ;; esac; fi\nexec ${REAL_MKTEMP} "$@"\n`);
+  for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname", "rm", "mktemp"]) chmodSync(path.join(bin, f), 0o755);
   if (env.ACTIVE) writeFileSync(path.join(dir, "active"), "");
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
@@ -1507,7 +1512,6 @@ test("w3-b2a: a good run proves the stop, stages and loads the unit alone (no dr
     "systemctl show -p LoadState --value devos-sandboxd",
     "systemctl stop devos-sandboxd",
     "systemctl is-active devos-sandboxd",
-    "systemctl disable devos-sandboxd",
     "systemctl daemon-reload",
     "systemctl show -p LoadState --value devos-sandboxd",
     "systemctl is-active devos-sandboxd",
@@ -1537,6 +1541,9 @@ test("w3-b2a (Codex PR463-r1 (1), PR463-r2 (3)): an existing installation (a uni
     [{}, (p) => { const d = path.join(p, "etc/systemd/system"); mkdirSync(d, { recursive: true }); symlinkSync("/etc/systemd/system/devos-sandboxd.service", path.join(d, "sandbox-alias.service")); }, "a dangling alias link"],
     [{}, (p) => { const d = path.join(p, "etc/systemd/system/a/b"); mkdirSync(d, { recursive: true }); symlinkSync("/x", path.join(d, "devos-sandboxd.service")); }, "a link three levels down"],
     [{}, (p) => { const d = path.join(p, "run/systemd/system.attached/devos-sandboxd.service.d"); mkdirSync(d, { recursive: true }); }, "an override directory in system.attached"],
+    // Codex PR464-r1 (2): the prefix drop-in directories systemd merges into this unit too.
+    [{}, (p) => { const d = path.join(p, "etc/systemd/system/devos-.service.d"); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "x.conf"), "[Service]\nExecStart=\nExecStart=/bin/true\n"); }, "a prefix drop-in for devos-"],
+    [{}, (p) => { const d = path.join(p, "run/systemd/system/service.d"); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "x.conf"), "[Service]\nExecStart=\nExecStart=/bin/true\n"); }, "a drop-in for every service"],
   ]) {
     const s = setup(env, pre);
     assert.equal(s.r.status, 1, label);
@@ -1636,14 +1643,16 @@ test("w3-b2a (decision B, AT16b): a RuntimeDirectory left with extended ACL entr
   failedHalt(link, "run-dir", "halted", "a link");
 });
 
-test("w3-b2a (pre-review, medium 1): a signal while the staged unit is loaded halts; the interim teardown ignores signals before it clears HALT", { timeout: 60_000 }, () => {
+test("w3-b2a (pre-review, medium 1): a signal while the staged unit is loaded halts; the interim teardown clears HALT only after its proof", { timeout: 60_000 }, () => {
   const s = setup({ KILL_AT_RELOAD: "1" });
   failedHalt(s, "interrupted", "halted", "signal at the reload");
   nothingInstalled(s, "signal at the reload");
   const src = readFileSync(SCRIPT, "utf8").split("\n");
-  const i = src.indexOf("unstage || fail halt-unproven");
+  // Codex PR464-r1 (4): HALT is cleared only after a proved teardown, or with the signals ignored on the way to `fail`.
+  const i = src.indexOf("if unstage; then HALT=0; else trap '' INT TERM HUP; HALT=0; fail halt-unproven; fi");
   assert.ok(i > 1, "the interim teardown");
-  assert.deepEqual(src.slice(i - 2, i), ["trap '' INT TERM HUP", "HALT=0"], "signals ignored before HALT is cleared");
+  const before = src.slice(0, i).filter((l) => l && !/^\s*#/.test(l)).pop();
+  assert.notEqual(before, "HALT=0", "HALT is not cleared before the teardown");
 });
 
 test("w3-b2a (pre-review, low 5): a wants path the teardown cannot remove leaves the halt unproved", { timeout: 60_000 }, () => {
@@ -1652,4 +1661,35 @@ test("w3-b2a (pre-review, low 5): a wants path the teardown cannot remove leaves
   assert.equal(s.r.stderr, "sandboxd-install-failed halt-unproven\n");
   // Nothing could have run from this install (no drop-in names it), so its build is released even here.
   assert.deepEqual(readdir(path.join(s.root, "builds")), []);
+});
+
+test("w3-b2a2 (Codex PR464-r1 (1)): the run never disables; an alias reached through a link outside the unit paths is left as it was", { timeout: 60_000 }, () => {
+  const s = setup({}, (p) => {
+    const d = path.join(p, "etc/systemd/system");
+    mkdirSync(d, { recursive: true });
+    mkdirSync(path.join(p, "opt"));
+    symlinkSync("/etc/systemd/system/devos-sandboxd.service", path.join(p, "opt/x"));
+    symlinkSync(path.join(p, "opt/x"), path.join(d, "sandbox-alias.service"));
+  });
+  assert.equal(s.r.status, 0, `${s.r.stdout}${s.r.stderr}`);
+  assert.match(s.r.stdout, /^sandboxd-install-staged agent=sha256:[0-9a-f]{64} egress=sha256:[0-9a-f]{64}\n$/);
+  assert.ok(!s.calls.some((c) => /^systemctl (disable|enable)/.test(c)), "no disable or enable");
+  assert.equal(readlinkSync(path.join(s.prefix, "etc/systemd/system/sandbox-alias.service")), path.join(s.prefix, "opt/x"));
+  assert.equal(readlinkSync(path.join(s.prefix, "opt/x")), "/etc/systemd/system/devos-sandboxd.service");
+  assert.ok(!existsSync(path.join(s.prefix, UNIT_REL)), "the staged unit is gone");
+  assert.ok(!readFileSync(SCRIPT, "utf8").split("\n").some((l) => !/^\s*#/.test(l) && /\bdisable\b/.test(l)), "no line disables");
+});
+
+test("w3-b2a2 (Codex PR464-r1 (3)): a unit `mktemp` killed before it printed its name fails `unit` and its file is still removed; the halt is proved", { timeout: 60_000 }, () => {
+  const s = setup({ MKTEMP_KILLED: "1" });
+  failedHalt(s, "unit", "halted", "mktemp killed");
+  nothingInstalled(s, "mktemp killed");
+  assert.deepEqual(readdir(path.join(s.prefix, path.dirname(UNIT_REL))), [], "no temp file left");
+});
+
+test("w3-b2a2 (Codex PR464-r1 (4)): a signal during the normal teardown is not lost: the teardown is proved, then the run fails `interrupted`", { timeout: 60_000 }, () => {
+  const s = setup({ KILL_AT_TEARDOWN: "1" });
+  failedHalt(s, "interrupted", "halted", "signal at the teardown");
+  nothingInstalled(s, "signal at the teardown");
+  assert.ok(sys(s).includes("systemctl stop devos-sandboxd"), "the teardown's stop ran");
 });

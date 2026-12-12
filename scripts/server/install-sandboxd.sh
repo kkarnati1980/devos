@@ -282,16 +282,23 @@ stopped() {
   sc stop devos-sandboxd || return 1
   down
 }
-# Design note "A failed install never starts anything" (AT16b), as 1b-i-w keeps it: the unit is stopped and disabled, and
-# the unit, its wants link and its temp file are removed (w3-b2a writes no drop-in, and never removes one it did not write).
+# Design note "A failed install never starts anything" (AT16b), as 1b-i-w keeps it: the unit is stopped and the unit and
+# its temp file are removed (w3-b2a writes no drop-in, and never removes one it did not write).
+# Design note "The teardown undoes only what this run did, by names it fixed before acting" (Codex PR464-r1 (1), (3)): the
+# run never enables, so it never disables (`systemctl disable` removes any link whose name or target names the unit, also
+# one reached through a link outside the unit paths, which is not this run's); the wants link is only proved absent. A unit
+# temp file whose `mktemp` was killed before it printed its name is still removed: `unit_free` proved no entry named for the
+# unit existed before the stop, so every `devos-sandboxd.service.XXXXXXXX` file left in the unit's directory is this run's.
 # The stop is proved a second time after the last reload (Codex PR453-r1 (1)); the halt is proved only when that proof,
 # the removals and a positive `not-found` LoadState all hold (Codex PR450-r3 (2), PR453-r3 (1)). Returns 0 only then.
 # No glob is used (a caller's `failglob` is refused at start-up, but no removal here depends on it).
 unstage() {
   local stop_ok=0 load rc rl=1
   stopped && stop_ok=1
-  sc disable devos-sandboxd
-  { rm -f "$UNIT" "$WANTS" ${UNIT_TMP:+"$UNIT_TMP"}; } 2>/dev/null
+  { rm -f "$UNIT" ${UNIT_TMP:+"$UNIT_TMP"}; } 2>/dev/null
+  if [ -d "${UNIT%/*}" ]; then
+    timeout --kill-after=10 30 find "${UNIT%/*}" -mindepth 1 -maxdepth 1 -type f -name 'devos-sandboxd.service.????????' -delete >/dev/null 2>&1
+  fi
   # Codex PR463-r1 (2): the reads below prove the halt only after a reload that succeeded; a failed or timed-out reload
   # leaves systemd's cached unit in place, whatever the files on disk say.
   if sc daemon-reload; then rl=0; fi
@@ -300,7 +307,8 @@ unstage() {
   if [ "$stop_ok" = 1 ]; then down || stop_ok=0; fi
   # Codex PR463-r3 (3): the unit's temp file, if one is still named, is proved gone too.
   if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
-     && { [ -z "$UNIT_TMP" ] || { [ ! -e "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; }; } && [ "$rl" = 0 ] && [ "$load" = not-found ]; then
+     && { [ -z "$UNIT_TMP" ] || { [ ! -e "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; }; } && [ "$rl" = 0 ] && [ "$load" = not-found ] \
+     && { [ ! -e "${UNIT%/*}" ] || [ -z "$(timeout --kill-after=10 30 find "${UNIT%/*}" -mindepth 1 -maxdepth 1 -name 'devos-sandboxd.service.????????' -print -quit 2>/dev/null)" ]; }; then
     return 0
   fi
   return 1
@@ -310,6 +318,8 @@ unstage() {
 # whose target names the unit (an alias; `systemctl disable` removes links by name or by target, at any depth), exists at
 # any depth in any system unit path. A path that is there but cannot be searched is not proof (`find`
 # fails, or `-exec false` reports a match); a link at the top of a path is followed (`-H`, as for `/lib` -> `usr/lib`).
+# Codex PR464-r1 (2): the prefix drop-in directories systemd also merges into this unit (`devos-.service.d`, and
+# `service.d` for every service) count as entries named for the unit, so an override there is refused too.
 unit_free() {
   set -- "$P/etc/systemd/system.control" "$P/run/systemd/system.control" "$P/etc/systemd/system.attached" \
     "$P/run/systemd/system.attached" "$P/etc/systemd/system" "$P/run/systemd/system" "$P/run/systemd/transient" "$P/run/systemd/generator.early" \
@@ -317,7 +327,7 @@ unit_free() {
     "$P/lib/systemd/system"
   while [ "$#" -gt 0 ]; do
     if [ -e "$1" ] || [ -L "$1" ]; then
-      timeout --kill-after=10 30 find -H "$1" \( -name 'devos-sandboxd.service*' -o -lname '*devos-sandboxd.service' \) -exec false {} + >/dev/null 2>&1 || return 1
+      timeout --kill-after=10 30 find -H "$1" \( -name 'devos-sandboxd.service*' -o -name 'devos-.service.d' -o -name 'service.d' -o -lname '*devos-sandboxd.service' \) -exec false {} + >/dev/null 2>&1 || return 1
     fi
     shift
   done
@@ -542,12 +552,12 @@ sc daemon-reload || fail daemon-reload
 # switch are w3-b2b's), so the staged unit is taken down again by the halt's own proved teardown. Only a proved teardown
 # (stop proved after the last reload, every file gone, LoadState `not-found`) lets the run report it staged; otherwise
 # the run fails `halt-unproven` (the build and tags are released either way: nothing could run from them).
-# Pre-review of w3-b2a (medium): the signals are ignored BEFORE HALT is cleared, so no signal can find HALT=0 while the
-# staged unit is still loaded (its `fail` would then skip the halt and leave it loaded).
-trap '' INT TERM HUP
-HALT=0
-unstage || fail halt-unproven
-trap 'fail interrupted' INT TERM HUP
+# Pre-review of w3-b2a (medium): HALT stays 1 through the teardown, so a signal during it still halts (its `fail` runs
+# the same proved teardown again, which is idempotent, and reports `interrupted`).
+# Codex PR464-r1 (4): no signal is ignored or held here (design note "Cleanup is named before the step that makes it"): a
+# signal during the normal teardown fails the run `interrupted` instead of letting it report `staged`. HALT is cleared only
+# after a proved teardown; on an unproved one the signals are ignored first, then HALT is cleared and the run fails once.
+if unstage; then HALT=0; else trap '' INT TERM HUP; HALT=0; fail halt-unproven; fi
 
 # c2-b-ii-a-1b-i-s ends here (see the header): nothing is installed. Codex PR431-r1 (1): success is reported only once what
 # this run staged is proved gone: this run's other two tags removed by one `rmi` that exits 0 (the build tag went before
