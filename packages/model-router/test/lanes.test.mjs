@@ -6,6 +6,19 @@ import assert from "node:assert/strict";
 await import("./ensure-build-loop.mjs");
 const L = await import("../dist/lanes.js");
 
+test("the package entry @devos/build-loop resolves to is the compiled index.js the lane tests ran against", async () => {
+  // Static, so no shared `dist` is read: main/exports name dist/index.js, and the private build holds index.js at the same relative path.
+  const { readFileSync, existsSync } = await import("node:fs");
+  const { dirname, relative } = await import("node:path");
+  const pkgPath = new URL("../../build-loop/package.json", import.meta.url);
+  const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+  assert.equal(pkg.main, "dist/index.js");
+  assert.equal(pkg.exports["."].default, "./dist/index.js");
+  const privateEntry = process.env.DEVOS_BUILD_LOOP_ENTRY;
+  assert.ok(privateEntry && existsSync(privateEntry));
+  assert.equal(relative(dirname(privateEntry), privateEntry), "index.js");
+});
+
 const { startNext, resume, setPreflight, LaneError } = L;
 // Rule 16h: callers hand over JSON text. These helpers write the test's plain values as text; the hostile cases below
 // call L.openPhase and L.runEnded directly with caller objects.
