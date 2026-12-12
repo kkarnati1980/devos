@@ -117,7 +117,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${DROPIN_TMP@a}${DropInPaths@a}${FIRST@a}${FragmentPath@a}${HALT@a}${HALTED@a}${INSTALLED@a}${MODE@a}${NEWB@a}${Names@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${exe@a}${execs@a}${f@a}${i@a}${inv@a}${k@a}${l@a}${nd@a}${nf@a}${nm@a}${nn@a}${ok@a}${pid@a}${policy@a}${s@a}${until_s@a}${w@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${BUILD_GONE@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${DDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${MODE@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${exe@a}${execs@a}${f@a}${i@a}${inv@a}${k@a}${l@a}${nd@a}${nf@a}${nm@a}${nn@a}${ok@a}${pid@a}${policy@a}${s@a}${until_s@a}${w@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${BUILD_GONE@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -335,9 +335,9 @@ unit_own() {
   out="$(timeout --kill-after=10 30 systemctl show -p FragmentPath -p DropInPaths -p Names devos-sandboxd.service 2>/dev/null)" || return 1
   while IFS= read -r line; do
     case "$line" in
-      FragmentPath=*) f="${line#*=}"; nf=$((nf + 1)) ;;
-      DropInPaths=*) dp="${line#*=}"; nd=$((nd + 1)) ;;
-      Names=*) nm="${line#*=}"; nn=$((nn + 1)) ;;
+      "FragmentPath="*) f="${line#*=}"; nf=$((nf + 1)) ;;
+      "DropInPaths="*) dp="${line#*=}"; nd=$((nd + 1)) ;;
+      "Names="*) nm="${line#*=}"; nn=$((nn + 1)) ;;
       *) return 1 ;;
     esac
   done <<<"$out"
@@ -396,12 +396,14 @@ halt() {
   # enables the unit, so the halt has no wants link of its own to remove; the `halted` proof still requires none.
   ours && fsx rm -f -- "$UNIT" 2>/dev/null
   fsx rm -f -- "$DROPIN" ${UNIT_TMP:+"$UNIT_TMP"} ${DROPIN_TMP:+"$DROPIN_TMP"} 2>/dev/null
+  if [ "$DDIR_MADE" = 1 ] && [ -d "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*}" ]; then fsx rmdir -- "${DROPIN%/*}" 2>/dev/null; fi
   # Codex PR481-r2 (2): the halt's reload is judged by its status; without a reload that succeeded the manager's answers
   # below may be its state from before the removals, so they prove nothing.
   sc daemon-reload || ok=0
   { [ "$ok" = 1 ] && down && notfound; } || ok=0
   if [ "$ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
      && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] && [ ! -e "$CUR" ] && [ ! -L "$CUR" ] \
+     && { [ "$DDIR_MADE" != 1 ] || { [ ! -e "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*}" ]; }; } \
      && { [ -z "$UNIT_TMP" ] || { [ ! -e "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; }; } \
      && { [ -z "$DROPIN_TMP" ] || { [ ! -e "$DROPIN_TMP" ] && [ ! -L "$DROPIN_TMP" ]; }; }; then
     # Codex PR481-r1 (2): a temp file this run made and still names is a path it made, so it must be gone too.
@@ -414,6 +416,7 @@ halt() {
 }
 HALT=0
 HALTED=0
+DDIR_MADE=0
 BUILD_GONE=0
 INSTALLED=0
 OWNED=0
@@ -650,6 +653,9 @@ if [ "$MODE" = install ]; then
   NEWB="/root/.devos/sandbox/builds/$BUILD"
   HALT=1
   INSTALLED=1
+  # Pre-review of w3-b2b-1a (medium): the drop-in's directory is a path this run may make, so whether it makes it is
+  # recorded before the `mkdir`; the halt removes it (empty only, `rmdir`) and the `halted` proof requires it gone.
+  [ -e "${DROPIN%/*}" ] || [ -L "${DROPIN%/*}" ] || DDIR_MADE=1
   fsx mkdir -p -- "${UNIT%/*}" "${DROPIN%/*}" 2>/dev/null || fail unit
   # Design note "The installing run names everything before it makes it" (a), Codex PR481-r3 (1): every temp name is the
   # run's own (`<path>.<build>.tmp`, never a unit type or a `.conf`), proved absent, recorded before the step that creates
