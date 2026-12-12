@@ -26,7 +26,7 @@ if (!existsSync(entry)) {
       // so a reader that sees `index.js` sees every file it imports. Anything else is a real failure.
       if (!existsSync(entry)) {
         if (!existsSync(dist)) throw error;
-        cpSync(tmp, dist, { recursive: true, force: true, filter: (from) => from !== `${tmp}/index.js` });
+        cpSync(tmp, dist, { recursive: true, force: false, errorOnExist: false, filter: (from) => from !== `${tmp}/index.js` });
         copyFileSync(`${tmp}/index.js`, `${entry}.${process.pid}.tmp`);
         renameSync(`${entry}.${process.pid}.tmp`, entry);
       }
