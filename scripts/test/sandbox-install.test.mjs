@@ -18,6 +18,7 @@ const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
 const REAL_MKDIR = spawnSync("sh", ["-c", "command -v mkdir"], { encoding: "utf8" }).stdout.trim();
 const REAL_RM = spawnSync("sh", ["-c", "command -v rm"], { encoding: "utf8" }).stdout.trim();
 const REAL_REALPATH = spawnSync("sh", ["-c", "command -v realpath"], { encoding: "utf8" }).stdout.trim();
+const REAL_READLINK = spawnSync("sh", ["-c", "command -v readlink"], { encoding: "utf8" }).stdout.trim();
 const REAL_DIRNAME = spawnSync("sh", ["-c", "command -v dirname"], { encoding: "utf8" }).stdout.trim();
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
 const SPAWN_LIMIT_MS = 45_000;
@@ -126,6 +127,22 @@ case "$1" in
 esac
 exit 1
 `);
+  // Codex PR473-r2 (1): a fake busctl that answers only the manager's GetUnit (design note "A name systemd holds is asked
+  // of the manager by name, without loading"); every other call is logged and fails. By default no name is held: the
+  // NoSuchUnit answer systemd gives, exit 1. BUS_HELD=<suffix> makes devos-sandboxd.<suffix> a name a loaded unit holds
+  // (an alias included); BUS_ERR=<text> answers with another error; BUS_RC=<n> exits n after the NoSuchUnit text.
+  writeFileSync(path.join(bin, "busctl"), `#!/bin/sh
+echo "busctl $*" >> "${log}"
+[ "$*" = "--system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s $8" ] || exit 1
+case "$8" in devos-sandboxd.service|devos-sandboxd.socket|devos-sandboxd.timer|devos-sandboxd.path) ;; *) exit 1 ;; esac
+if [ "$8" = "devos-sandboxd.$BUS_HELD" ]; then echo 'o "/org/freedesktop/systemd1/unit/other_2eservice"'; exit 0; fi
+if [ -n "$BUS_ERR" ]; then echo "Call failed: $BUS_ERR" >&2; exit 1; fi
+echo "Call failed: Unit $8 not loaded." >&2
+exit "\${BUS_RC:-1}"
+`);
+  // Codex PR473-r2 (2): a readlink that, with READLINK_STALL=1, never answers (the scan's per-call limit must end it);
+  // every other call is the real readlink.
+  writeFileSync(path.join(bin, "readlink"), `#!/bin/sh\n[ -n "$READLINK_STALL" ] && exec sleep 600\nexec ${REAL_READLINK} "$@"\n`);
   // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
   // (3): the window before STAGE names it). Every other call is the real mkdir.
   writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\n# MKDIR_KILLED (Codex PR442-r2): the build directory's mkdir is killed after it made the directory (exit 143, no signal to the installer; MKDIR_KILLED=group: the installer gets SIGTERM too, as from a process-group signal).\ncase "$*" in *"/builds/i-"*) [ -n "$MKDIR_KILLED" ] && case "$*" in *docker-config*) ;; *) [ "$MKDIR_KILLED" = group ] && kill -TERM "$PPID"; [ "$MKDIR_KILLED" = signal ] && kill -TERM $$; exit 143 ;; esac ;; esac\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\n# SWAP_AT=root-nl (Codex PR440-r3): the same swap, to a target whose name ends in a newline.\ncase "$SWAP_AT:$*" in "root-nl:-p "*/root/.devos/sandbox) mv "$R" "$R\n" && ln -s "$R\n" "$R" ;; esac\nexit 0\n`);
@@ -150,7 +167,7 @@ exec ${REAL_DIRNAME} "$@"
   // process-group signal reaching the removal too), then runs the real rm. An `rm` the installer runs with the signal
   // ignored survives it; one run with the signal at its default dies before removing anything.
   writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
-  for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname", "rm"]) chmodSync(path.join(bin, f), 0o755);
+  for (const f of ["docker", "getfacl", "systemctl", "busctl", "mkdir", "realpath", "readlink", "dirname", "rm"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
@@ -170,7 +187,7 @@ exec ${REAL_DIRNAME} "$@"
     encoding: "utf8",
     timeout: SPAWN_LIMIT_MS,
     killSignal: "SIGKILL",
-    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl"), SYSTEMCTL: path.join(bin, "systemctl"), ...rest },
+    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl"), SYSTEMCTL: path.join(bin, "systemctl"), BUSCTL: path.join(bin, "busctl"), ...rest },
   });
   if (r.error) throw new Error(`installer run did not finish within ${SPAWN_LIMIT_MS} ms (${r.error.code ?? r.error.message}): ${JSON.stringify(env)}`);
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
@@ -178,9 +195,15 @@ exec ${REAL_DIRNAME} "$@"
   return { r, calls, envs, dir, prefix, root: path.join(prefix, "root/.devos/sandbox") };
 }
 
-/** M3.1 w3-b2a5 (design note "The interim run changes no systemd state"): every systemctl call that is not one of the
- * two reads the interim run may make (`show -p UnitPath`, `list-units`; neither loads a unit, Codex PR473-r1 (1)). */
-const changes = (s) => s.calls.filter((c) => c.startsWith("systemctl") && !/^systemctl (show -p UnitPath --value|list-units --all --plain --no-legend --no-pager --full devos-sandboxd\*)$/.test(c));
+/** M3.1 w3-b2a5 (design note "The interim run changes no systemd state"): every systemctl or busctl call that is not one
+ * of the reads the interim run may make (`show -p UnitPath`, `list-units`, the manager's `GetUnit` for a launcher name;
+ * none loads a unit, Codex PR473-r1 (1), PR473-r2 (1)). */
+const changes = (s) =>
+  s.calls.filter(
+    (c) =>
+      (c.startsWith("systemctl") && !/^systemctl (show -p UnitPath --value|list-units --all --plain --no-legend --no-pager --full devos-sandboxd\*)$/.test(c)) ||
+      (c.startsWith("busctl") && !/^busctl --system call org\.freedesktop\.systemd1 \/org\/freedesktop\/systemd1 org\.freedesktop\.systemd1\.Manager GetUnit s devos-sandboxd\.(service|socket|timer|path)$/.test(c)),
+  );
 /** Every entry under the install root (staging directories included: none may be left). */
 function readdir(dir) {
   return existsSync(dir) ? spawnSync("ls", ["-A", dir], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean) : [];
@@ -565,8 +588,7 @@ test("AT16s (pre-review of the #442 replacement, medium 1): a signal that reache
   const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
   const assigns = src.filter((l) => /(^|[\s;])[A-Za-z_]+="[^"]*\$\(/.test(l));
   assert.ok(assigns.length >= 8, `${assigns.length}`);
-  // M3.1 w3-b2a (Codex PR458-r1 (1)): a read whose own status is the answer keeps it (`; rc=$?`) and is judged by it.
-  for (const l of assigns) assert.match(l, /\|\| (fail [a-z-]+|return 1)|; rc=\$\?$/, l);
+  for (const l of assigns) assert.match(l, /\|\| (fail [a-z-]+|return 1)/, l);
 });
 
 test("AT16v (Codex PR444-r1): a full stdout pipe whose reader stays open never holds a good run or its install lock", { timeout: 60_000 }, () => {
@@ -622,8 +644,9 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
     const bare = l.replace(/timeout --kill-after=1 5 printf/g, "");
     if (!/\bprintf\b/.test(bare)) continue;
     // w3-b2a5 (Codex PR473-r1): a sentinel byte written into a command or process substitution the installer itself reads
-    // (never to stderr or stdout) is allowed too.
-    assert.ok(/\$\(realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /2>\/dev\/null && printf (x|'x\\0')\)/.test(l) || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l), l);
+    // (never to stderr or stdout) is allowed too, and so (Codex PR473-r2) are GetUnit's status byte in its own
+    // substitution and the deadline's clock reads, which `printf -v` writes into a variable, never to a stream.
+    assert.ok(/\$\(realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /2>\/dev\/null && printf (x|'x\\0')\)/.test(l) || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l) || /2>&1 >\/dev\/null; printf 'x%d' "\$\?"\)" \|\| return 1$/.test(l) || /^\s*printf -v (n|s|l) '%\(%s\)T' -1 \|\| return 1$/.test(l), l);
   }
   // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
   const calls = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\bdigest ghcr/.test(l));
@@ -748,7 +771,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${l@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${s@a}${t@a}${up@a}${ups@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${BUSCTL@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${l@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${s@a}${t@a}${up@a}${ups@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1454,6 +1477,12 @@ test("w3-b2a5: a good run reads systemd's unit paths and the units it already ho
     "systemctl show -p UnitPath --value",
     "systemctl list-units --all --plain --no-legend --no-pager --full devos-sandboxd*",
   ]);
+  // Codex PR473-r2 (1): each launcher name is asked of the manager by name, once, after list-units.
+  assert.deepEqual(
+    s.calls.filter((c) => c.startsWith("busctl")),
+    ["service", "socket", "timer", "path"].map((t) => `busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s devos-sandboxd.${t}`),
+  );
+  assert.ok(s.calls.findIndex((c) => c.startsWith("busctl")) > s.calls.findIndex((c) => c.startsWith("systemctl list-units")), "after list-units");
   // The reads come after the catalogue check and before the final release of this run's tags.
   const first = s.calls.findIndex((c) => c.startsWith("systemctl"));
   assert.ok(first > s.calls.findIndex((c) => c.startsWith("docker image inspect")), "after the images are checked");
@@ -1525,6 +1554,54 @@ test("w3-b2a5 (Codex PR473-r1 (1)): any unit of the launcher's name systemd alre
     const s = setup(env);
     refused(s, label);
     nothingInstalled(s, label);
+  }
+});
+
+test("w3-b2a5 (Codex PR473-r2 (1)): a launcher name a loaded unit still answers to (an alias included), or a `GetUnit` read not proved, fails `installed`", { timeout: 120_000 }, () => {
+  for (const [env, label] of [
+    [{ BUS_HELD: "service" }, "the service name held as an alias by a loaded unit"],
+    [{ BUS_HELD: "socket" }, "the socket name held by a loaded unit"],
+    [{ BUS_HELD: "path" }, "the path name held by a loaded unit"],
+    [{ BUS_ERR: "Access denied" }, "another error"],
+    [{ BUS_ERR: "Unit devos-sandboxd.other not loaded." }, "NoSuchUnit for another name"],
+    [{ BUS_RC: "0" }, "the NoSuchUnit text with exit 0"],
+    [{ BUS_RC: "124" }, "GetUnit timed out"],
+  ]) {
+    const s = setup(env);
+    refused(s, label);
+    nothingInstalled(s, label);
+  }
+  // By source: the run's only busctl calls are the manager's GetUnit for the launcher's names; nothing loads a unit.
+  const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  const uses = src.flatMap((l) => [...l.matchAll(/("\$BUSCTL"|\bbusctl\b)([^;|&)]*)/g)].map((m) => m[0])).filter((u) => !/^busctl\}?"?$/.test(u));
+  assert.equal(uses.length, 1, JSON.stringify(uses));
+  assert.match(uses[0], /^"\$BUSCTL" --system call org\.freedesktop\.systemd1 \/org\/freedesktop\/systemd1 org\.freedesktop\.systemd1\.Manager GetUnit s "devos-sandboxd\.\$t" /);
+  assert.ok(!src.some((l) => /\b(LoadUnit|ReloadUnit|StartUnit|StopUnit)\b/.test(l)), "no loading or state-changing method");
+});
+
+test("w3-b2a5 (Codex PR473-r2 (2), design note \"The whole scan has one deadline\"): a `readlink` that never answers ends within its own limit and fails `installed`", { timeout: 120_000 }, () => {
+  const t0 = Date.now();
+  const s = setup({ READLINK_STALL: "1" }, (p) => { const d = path.join(p, "etc/systemd/system"); mkdirSync(d, { recursive: true }); symlinkSync("/nowhere", path.join(d, "other.service")); });
+  const took = Date.now() - t0;
+  refused(s, "a stalled readlink");
+  assert.equal(readlinkSync(path.join(s.prefix, "etc/systemd/system/other.service")), "/nowhere", "the link is left as it was");
+  assert.ok(took < 45_000, `took ${took} ms`);
+  // By source: every readlink and realpath in the scan runs under its own limit, after the deadline check.
+  const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  const hopLines = src.slice(src.indexOf("hop() {"), src.indexOf("unit_free() {"));
+  const io = hopLines.filter((l) => /\b(readlink|realpath)\b/.test(l));
+  assert.equal(io.length, 2, JSON.stringify(io));
+  for (const l of io) assert.match(l, /"\$\(timeout --kill-after=5 10 (readlink|realpath) /, l);
+  assert.equal(hopLines.filter((l) => l.includes(`[ "$l" -lt "$2" ] || return 1`)).length, 2, "the deadline is checked before each");
+  // Pre-review of the PR473-r2 fix (medium): every `find` in the scan starts only after a deadline check (the check is the
+  // last test before it: no other `find` and no other check between them).
+  const scan = src.slice(src.indexOf("unit_free() {"), src.indexOf("rundir_clear() {"));
+  const finds = scan.map((l, i) => [l, i]).filter(([l]) => /\bfind -L\b/.test(l));
+  assert.equal(finds.length, 2, JSON.stringify(finds));
+  for (const [l, i] of finds) {
+    const before = scan.slice(0, i).map((x, j) => [x, j]).filter(([x]) => x.includes(`[ "$s" -lt "$n" ] || return 1`)).at(-1);
+    assert.ok(before, l);
+    assert.ok(!scan.slice(before[1] + 1, i).some((x) => /\bfind\b/.test(x)), `${l}: a deadline check right before it`);
   }
 });
 
