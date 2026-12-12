@@ -350,19 +350,21 @@ unit_free() {
   case "$up" in *$'\n'*|*$'\t'*) return 1 ;; esac
   IFS=' ' read -r -a ups <<<"$up" || return 1
   [ "${#ups[@]}" -gt 0 ] || return 1
+  # Pre-review of w3-b2a4 (low): every unit named for the launcher counts (`devos-sandboxd.*`), not only the service's own
+  # entries, because a `.socket`, `.timer` or `.path` of that name activates the service by default.
   # Codex PR468-r1 (1): the unit's own directory is always searched too, whatever the manager answers, because the halt
   # removes every `devos-sandboxd.service.XXXXXXXX` file there: none may exist before this run.
   set -- "${ups[@]}" "${UNIT%/*}"
   for t in "$@"; do case "$t" in /*) ;; *) return 1 ;; esac; done
   while [ "$#" -gt 0 ]; do
     if [ -e "$1" ] || [ -L "$1" ]; then
-      timeout --kill-after=10 30 find -L "$1" \( -name 'devos-sandboxd.service*' -o -name 'devos-.service.d' -o -name 'service.d' \) -exec false {} + >/dev/null 2>&1 || return 1
+      timeout --kill-after=10 30 find -L "$1" \( -name 'devos-sandboxd.*' -o -name 'devos-.service.d' -o -name 'service.d' \) -exec false {} + >/dev/null 2>&1 || return 1
       # Re-review of the pre-review fix (low): under `-L` a link's own target text is tested only when it is broken, so the
       # alias test by target text keeps its own walk without `-L`.
       timeout --kill-after=10 30 find -H "$1" -lname '*devos-sandboxd.service' -exec false {} + >/dev/null 2>&1 || return 1
       r="$(timeout --kill-after=10 30 find -L "$1" -mindepth 1 -exec realpath -m -- {} + 2>/dev/null)" || return 1
       while IFS= read -r t; do
-        case "${t##*/}" in devos-sandboxd.service*|devos-.service.d|service.d) return 1 ;; esac
+        case "${t##*/}" in devos-sandboxd.*|devos-.service.d|service.d) return 1 ;; esac
       done <<<"$r"
     fi
     shift

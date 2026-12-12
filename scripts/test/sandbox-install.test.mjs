@@ -1721,6 +1721,14 @@ test("w3-b2a3 (Codex PR468-r2 (1)): an entry at the socket path fails `installed
   assert.ok(!blind.calls.some((c) => /^systemctl (stop|daemon-reload)/.test(c)), "unsearchable: nothing stopped or loaded");
   const empty = setup({}, (p) => mkdirSync(path.dirname(sock(p)), { recursive: true }));
   assert.equal(empty.r.status, 0, `an empty RuntimeDirectory holds nothing to lose: ${empty.r.stderr}`);
+  assert.deepEqual(readdir(path.dirname(sock(empty.prefix))), [], "the empty RuntimeDirectory is kept, empty");
+  // Pre-review of w3-b2a4 (low): a timer, socket or path unit named for the launcher activates it, so it fails `installed`.
+  for (const kind of ["timer", "socket", "path"]) {
+    const u = setup({}, (p) => { const d = path.join(p, "etc/systemd/system"); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, `devos-sandboxd.${kind}`), "[Unit]\n"); });
+    assert.equal(u.r.stderr, "sandboxd-install-failed installed\n", `a devos-sandboxd.${kind}`);
+    assert.ok(!u.calls.some((c) => /^systemctl (stop|daemon-reload)/.test(c)), `${kind}: nothing stopped or loaded`);
+    assert.equal(readFileSync(path.join(u.prefix, `etc/systemd/system/devos-sandboxd.${kind}`), "utf8"), "[Unit]\n", `${kind}: kept`);
+  }
   const late = setup({ SOCKET_AT_LOAD: "1" });
   assert.equal(late.r.status, 1, "an entry left at the socket path");
   assert.equal(late.r.stderr, "sandboxd-install-failed halt-unproven\n", "an entry left at the socket path");
