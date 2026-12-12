@@ -2,13 +2,13 @@
 // loads @devos/build-loop's `dist` at run time (src/build-loop-port.ts). The `test` script cannot chain a build (the
 // floor guard reads that as `test-script-changed`), so the lane tests build the dependency here when its `dist` is
 // missing. Same compiler, same tsconfig as build-loop's own `build` script; nothing is skipped or relaxed.
-// Design (PR477 design note): no lock, and NOTHING is ever written into, moved out of or replaced in a `dist` this process did not create.
+// Design (PR477/PR478 design notes): no lock, and nothing is moved out of or replaced in a `dist` this process did not create; it is written into only after a 30 s wait, to recover an interrupted build.
 // Each process compiles into its own private temp directory next to `dist`, then claims `dist` with an exclusive
 // `mkdir` (EEXIST means a peer or build-loop's own tsc owns it, so nothing is renamed over any directory, empty or not).
 // The winner copies the build in and publishes `index.js` last, by one rename of a temp file inside `dist`, so a reader
 // that sees `dist/index.js` sees a complete file. A process that loses the claim waits (bounded) for `dist/index.js`.
-// A killed compiler leaves only an orphan temp directory (gitignored). A `dist` that stays without `index.js` (an
-// interrupted build) is not repaired here: the helper fails with a clear message asking for it to be removed.
+// A killed compiler leaves only an orphan temp directory (gitignored). A `dist` that stays without `index.js` for
+// 30 s (an interrupted build) is rebuilt in place with build-loop's own `build` script, the same as main's helper.
 import { copyFileSync, cpSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -37,6 +37,10 @@ if (!existsSync(built)) {
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
-  for (let i = 0; i < 240 && !existsSync(built); i++) await sleep(500);
+  // A peer (or build-loop's own tsc) that owns `dist` gets 30 s to produce index.js. If none appears, no publisher remains
+  // (an interrupted build): rebuild into `dist` as main's helper does (`build` script), so a retry recovers without manual cleanup.
+  for (let i = 0; i < 60 && !existsSync(built); i++) await sleep(500);
+  if (!existsSync(built)) execFileSync("pnpm", ["--filter", "@devos/build-loop", "run", "build"], { cwd: loopDir, stdio: "inherit" });
+  for (let i = 0; i < 20 && !existsSync(built); i++) await sleep(500);
 }
-if (!existsSync(built)) throw new Error("@devos/build-loop did not build: dist/index.js is missing after 120 s (an interrupted build left an incomplete dist? remove packages/build-loop/dist and run again)");
+if (!existsSync(built)) throw new Error("@devos/build-loop did not build: dist/index.js is missing after the wait and a rebuild (remove packages/build-loop/dist and run again)");
