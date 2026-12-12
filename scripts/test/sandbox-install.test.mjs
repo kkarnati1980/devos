@@ -99,8 +99,10 @@ exit 0
   mkdirSync(path.join(prefix, "run"), { recursive: true });
   // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default); ACL_RC makes it fail.
   writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\nprintf '%s' "$ACL_OUT"\n`);
-  // A fake systemctl that only logs: the staging half never calls it (every case checks the log has none).
+  // A fake systemctl and a fake busctl that only log and fail: the staging half never calls either (design note "The
+  // interim run asks systemd nothing", w3-b2a6 round 3; every case checks the log has none).
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\nexit 1\n`);
+  writeFileSync(path.join(bin, "busctl"), `#!/bin/sh\necho "busctl $*" >> "${log}"\nexit 1\n`);
   // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
   // (3): the window before STAGE names it). Every other call is the real mkdir.
   writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\n# MKDIR_KILLED (Codex PR442-r2): the build directory's mkdir is killed after it made the directory (exit 143, no signal to the installer; MKDIR_KILLED=group: the installer gets SIGTERM too, as from a process-group signal).\ncase "$*" in *"/builds/i-"*) [ -n "$MKDIR_KILLED" ] && case "$*" in *docker-config*) ;; *) [ "$MKDIR_KILLED" = group ] && kill -TERM "$PPID"; [ "$MKDIR_KILLED" = signal ] && kill -TERM $$; exit 143 ;; esac ;; esac\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\n# SWAP_AT=root-nl (Codex PR440-r3): the same swap, to a target whose name ends in a newline.\ncase "$SWAP_AT:$*" in "root-nl:-p "*/root/.devos/sandbox) mv "$R" "$R\n" && ln -s "$R\n" "$R" ;; esac\nexit 0\n`);
@@ -125,7 +127,7 @@ exec ${REAL_DIRNAME} "$@"
   // process-group signal reaching the removal too), then runs the real rm. An `rm` the installer runs with the signal
   // ignored survives it; one run with the signal at its default dies before removing anything.
   writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
-  for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname", "rm"]) chmodSync(path.join(bin, f), 0o755);
+  for (const f of ["docker", "getfacl", "systemctl", "busctl", "mkdir", "realpath", "dirname", "rm"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
@@ -153,6 +155,8 @@ exec ${REAL_DIRNAME} "$@"
   return { r, calls, envs, dir, prefix, root: path.join(prefix, "root/.devos/sandbox") };
 }
 
+/** M3.1 w3-b2a6 (design note "The interim run asks systemd nothing"): every systemctl or busctl call (AT16s: none). */
+const changes = (s) => s.calls.filter((c) => c.startsWith("systemctl") || c.startsWith("busctl"));
 /** Every entry under the install root (staging directories included: none may be left). */
 function readdir(dir) {
   return existsSync(dir) ? spawnSync("ls", ["-A", dir], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean) : [];
@@ -160,7 +164,7 @@ function readdir(dir) {
 /** Nothing outside the install's own lock and root was made under the prefix: no unit, no socket directory, no `current`
  * link, and no build directory left (c2-b-ii-a-1b-i-v: at most the empty `builds` directory). */
 function nothingInstalled(s, label) {
-  assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
+  assert.deepEqual(changes(s), [], `${label}: no systemctl or busctl call`);
   assert.ok(["", "builds"].includes(readdir(s.root).join(",")), `${label}: ${readdir(s.root)}`);
   assert.deepEqual(readdir(path.join(s.root, "builds")), [], label);
   assert.ok(!existsSync(path.join(s.prefix, "etc")), label);
@@ -347,7 +351,7 @@ test("c2-b-ii-a-1b-i-s (pre-review 3, medium): a staging run never moves the nam
     assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8"), `${OLD}\n`, label);
     assert.deepEqual(readdir(s.root), ["app", "builds", "catalogue.json", "installed-build", "node"], label);
     assert.deepEqual(readdir(path.join(s.root, "builds")), [], label);
-    assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
+    assert.deepEqual(changes(s), [], label);
   }
 });
 
@@ -464,7 +468,7 @@ test("AT16v: another build directory and the `current` link are never touched, b
     assert.deepEqual(readdir(path.join(s.root, "builds", OLD)), ["app", "catalogue.json", "node"], label);
     assert.equal(readFileSync(path.join(s.root, "builds", OLD, "node"), "utf8"), "old-node", label);
     assert.equal(readlinkSync(path.join(s.root, "current")), path.join(s.root, "builds", OLD), label);
-    assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
+    assert.deepEqual(changes(s), [], label);
   }
 });
 
@@ -592,7 +596,9 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
   for (const l of lines) {
     const bare = l.replace(/timeout --kill-after=1 5 printf/g, "");
     if (!/\bprintf\b/.test(bare)) continue;
-    assert.ok(/\$\(realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"`, l);
+    // w3-b2a5 (Codex PR473-r1): a sentinel byte written into a command or process substitution the installer itself reads
+    // (never to stderr or stdout) is allowed too.
+    assert.ok(/\$\(realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l), l);
   }
   // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
   const calls = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\bdigest ghcr/.test(l));
@@ -717,7 +723,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${SELF_DIR@a}${SRC@a}${STAGE@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1400,4 +1406,107 @@ test("AT16v-b1 (Codex PR461-r3, medium): under every exported shell option, a si
     assert.deepEqual(readdir(prefix), [], `${label}: nothing made`);
     assert.ok(!existsSync(calls), `${label}: no Docker or getfacl call`);
   }
+});
+
+// M3.1 w3-b2a5, design note "The interim run changes no systemd state" (after the review-round limits on #463, #464, #468
+// and #470): the pre-stop refusals of w3-b2a–a4 are kept as reads; the stop, the unit, the load and the halt are w3-b2b's.
+const UNIT_REL = "etc/systemd/system/devos-sandboxd.service";
+const DROPIN_REL = "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf";
+const refused = (s, label) => {
+  assert.equal(s.r.status, 1, `${label}: ${s.r.stdout}${s.r.stderr}`);
+  assert.equal(s.r.stdout, "", label);
+  assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
+  assert.deepEqual(changes(s), [], `${label}: nothing stopped, loaded or changed`);
+  // Codex PR476-r3 (medium), design note "A refusal comes before anything is staged" (w3-b2a7): the refusal comes before
+  // the build directory, any Docker call and any tag, so a refused run has nothing of its own to release.
+  assert.deepEqual(readdir(path.join(s.root, "builds")), [], `${label}: no build directory`);
+  assert.deepEqual(s.calls.filter((c) => c.startsWith("docker")), [], `${label}: no Docker call, so no tag`);
+};
+
+test("w3-b2a6 (design note \"The interim run asks systemd nothing\"): a good run makes no systemctl or busctl call and installs nothing", { timeout: 60_000 }, () => {
+  const s = setup();
+  staged(s, "good");
+  assert.deepEqual(changes(s), []);
+  assert.match(s.calls.at(-1), /^docker rmi /);
+  nothingInstalled(s, "good");
+});
+
+test("w3-b2a6 (AT16s, unchanged from main: \"makes no systemctl call\"): the script calls neither systemctl nor busctl, and has no unit-path scan", () => {
+  const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  // w3-b2a7 (Codex PR476-r3): the `installed` refusal comes right after the getfacl check and before the build directory,
+  // the cleanup trap and the first Docker call.
+  const at = (re) => src.findIndex((l) => re.test(l));
+  const refusal = at(/\|\| fail installed$/);
+  assert.ok(refusal > at(/fail getfacl-missing$/), "after the getfacl check");
+  assert.ok(refusal < at(/^cleanup\(\) \{$/) && refusal < at(/^\s*d \d+ /) && refusal < at(/\$ROOT\/builds/), "before anything is staged");
+  // Every occurrence on every non-comment line, quoted or not, as a name or a variable.
+  assert.deepEqual(src.filter((l) => /\b(systemctl|busctl|SYSTEMCTL|BUSCTL)\b/i.test(l)), []);
+  assert.ok(!src.some((l) => /\b(daemon-reload|disable|enable|is-active|LoadState|UnitPath|GetUnit|list-units|mktemp|install -T|ln -T)\b/.test(l)), "no manager read, no load, no publish, no enable");
+  // w3-b2a6, design note "The unit-path scan belongs to the transaction it guards": no walk of the unit paths here.
+  assert.ok(!src.some((l) => /\b(unit_free|hop|readlink|loaded_none|held_none)\b|find -L/.test(l)), "no unit-path scan, no manager read");
+});
+
+test("w3-b2a5 (Codex PR463-r1 (1), PR463-r2 (3), PR463-r3, PR464-r1 (2)): an existing installation fails `installed` and is left exactly as it was", { timeout: 120_000 }, () => {
+  const seedUnit = (prefix) => { mkdirSync(path.join(prefix, path.dirname(UNIT_REL)), { recursive: true }); writeFileSync(path.join(prefix, UNIT_REL), "old unit\n"); };
+  const seedWants = (prefix) => { const w = path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"); mkdirSync(path.dirname(w), { recursive: true }); symlinkSync("/etc/systemd/system/devos-sandboxd.service", w); };
+  for (const [env, pre, label] of [
+    [{}, seedUnit, "a unit file"],
+    [{}, (p) => { seedUnit(p); seedWants(p); }, "an enabled install"],
+    [{}, seedWants, "a wants link"],
+    [{}, (p) => { mkdirSync(path.join(p, path.dirname(UNIT_REL)), { recursive: true }); symlinkSync("/nowhere", path.join(p, UNIT_REL)); }, "a dangling link at the unit path"],
+    [{}, (p) => { mkdirSync(path.join(p, path.dirname(DROPIN_REL)), { recursive: true }); writeFileSync(path.join(p, DROPIN_REL), "old drop-in\n"); }, "a drop-in alone"],
+    [{}, (p) => { mkdirSync(path.join(p, path.dirname(DROPIN_REL)), { recursive: true }); symlinkSync("/nowhere", path.join(p, DROPIN_REL)); }, "a dangling drop-in link"],
+  ]) check(env, pre, label);
+});
+
+function check(env, pre, label) {
+    const s = setup(env, pre);
+    refused(s, label);
+    // Codex PR476-r1 (medium): every seeded entry must still exist with its content, not only when it happens to.
+    if (label.includes("unit file") || label.includes("enabled")) assert.equal(readFileSync(path.join(s.prefix, UNIT_REL), "utf8"), "old unit\n", label);
+    if (label.includes("wants") || label.includes("enabled")) assert.equal(readlinkSync(path.join(s.prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")), "/etc/systemd/system/devos-sandboxd.service", label);
+    if (label.includes("drop-in alone")) assert.equal(readFileSync(path.join(s.prefix, DROPIN_REL), "utf8"), "old drop-in\n", label);
+    if (label.includes("unit path")) assert.equal(readlinkSync(path.join(s.prefix, UNIT_REL)), "/nowhere", label);
+    if (label.includes("drop-in link")) assert.equal(readlinkSync(path.join(s.prefix, DROPIN_REL)), "/nowhere", label);
+}
+
+test("w3-b2a5 (Codex PR468-r2 (1), PR468-r3 (1)): an entry at the socket path, or a RuntimeDirectory that holds anything or is not a real directory, fails `installed` and is kept", { timeout: 120_000 }, () => {
+  const sock = (p) => path.join(p, "run/devos-sandbox/sandbox.sock");
+  for (const [kind, label] of [["file", "a regular file"], ["link", "a link"], ["dangling", "a dangling link"]]) {
+    let victim;
+    const s = setup({}, (p) => {
+      mkdirSync(path.dirname(sock(p)), { recursive: true });
+      victim = path.join(p, "victim");
+      writeFileSync(victim, "victim\n");
+      if (kind === "file") writeFileSync(sock(p), "old\n");
+      if (kind === "link") symlinkSync(victim, sock(p));
+      if (kind === "dangling") symlinkSync("/nowhere", sock(p));
+    });
+    refused(s, label);
+    assert.equal(readFileSync(victim, "utf8"), "victim\n", label);
+    if (kind === "file") assert.equal(readFileSync(sock(s.prefix), "utf8"), "old\n", label);
+    else assert.equal(readlinkSync(sock(s.prefix)), kind === "link" ? victim : "/nowhere", label);
+  }
+  const full = setup({}, (p) => { mkdirSync(path.dirname(sock(p)), { recursive: true }); writeFileSync(path.join(path.dirname(sock(p)), "other"), "keep\n"); });
+  refused(full, "a RuntimeDirectory with another file");
+  assert.equal(readFileSync(path.join(full.prefix, "run/devos-sandbox/other"), "utf8"), "keep\n");
+  const linked = setup({}, (p) => { mkdirSync(path.join(p, "elsewhere")); symlinkSync(path.join(p, "elsewhere"), path.join(p, "run/devos-sandbox")); });
+  refused(linked, "a linked RuntimeDirectory");
+  // Codex PR476-r1 (medium): the refused entries survive the run.
+  assert.equal(readlinkSync(path.join(linked.prefix, "run/devos-sandbox")), path.join(linked.prefix, "elsewhere"));
+  assert.ok(statSync(path.join(linked.prefix, "elsewhere")).isDirectory());
+  const notDir = setup({}, (p) => { writeFileSync(path.join(p, "run/devos-sandbox"), "x\n"); });
+  refused(notDir, "a RuntimeDirectory that is a file");
+  assert.equal(readFileSync(path.join(notDir.prefix, "run/devos-sandbox"), "utf8"), "x\n");
+  // An empty real RuntimeDirectory holds nothing to lose: the run stages and leaves it.
+  const empty = setup({}, (p) => { mkdirSync(path.join(p, "run/devos-sandbox")); });
+  assert.equal(empty.r.status, 0, `${empty.r.stdout}${empty.r.stderr}`);
+  assert.ok(statSync(path.join(empty.prefix, "run/devos-sandbox")).isDirectory());
+  assert.deepEqual(changes(empty), []);
+});
+
+test("w3-b2a5 (Codex PR473-r1 (low)): a RuntimeDirectory entry named only by line feeds counts", { timeout: 60_000 }, () => {
+  const lf = setup({}, (p) => { mkdirSync(path.join(p, "run/devos-sandbox")); writeFileSync(path.join(p, "run/devos-sandbox/\n\n"), "keep\n"); });
+  refused(lf, "a RuntimeDirectory entry named only by line feeds");
+  assert.equal(readFileSync(path.join(lf.prefix, "run/devos-sandbox/\n\n"), "utf8"), "keep\n");
 });
