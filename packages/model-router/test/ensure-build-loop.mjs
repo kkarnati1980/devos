@@ -5,7 +5,7 @@
 // No lock (Codex PR467-r2): each process compiles into its own private temp directory next to `dist`, then publishes it
 // with one atomic `rename(tmp, dist)`. A process that loses the race finds `dist` already built and discards its temp
 // directory. A killed compiler leaves only an orphan temp directory, never a partial `dist`. The helper never writes into an existing `dist` and never moves or overwrites a valid one.
-import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { constants, copyFileSync, cpSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -29,11 +29,12 @@ if (!existsSync(built)) {
     // Wait first: a live peer publishes `index.js` within seconds, so only a `dist` abandoned by an interrupted build is still index-less after 30 s (PR475-r1).
     for (let i = 0; i < 60 && existsSync(dist) && !existsSync(built); i++) await sleep(500);
     if (!existsSync(built)) {
-      // An interrupted earlier build can leave a `dist` without `index.js`. It holds nothing usable, so it is set aside (one rename) and replaced by the complete private build (PR474-r1, medium); a `dist` with `index.js` is never touched.
-      let stale = "";
-      if (existsSync(dist)) { stale = `${dist}.stale-${process.pid}`; try { renameSync(dist, stale); } catch { stale = ""; } }
-      try { renameSync(tmp, dist); } catch { /* a peer published first: wait for it below */ }
-      if (stale) rmSync(stale, { recursive: true, force: true });
+      // An interrupted earlier build can leave a `dist` without `index.js`. Nothing is ever moved or replaced (PR475-r2): a missing `dist` is published by one atomic rename; an existing index-less `dist` is completed by copying in only the files it lacks (no overwrite), `index.js` last.
+      if (!existsSync(dist)) { try { renameSync(tmp, dist); } catch { /* a peer published first: wait for it below */ } }
+      if (existsSync(dist) && !existsSync(built)) {
+        cpSync(tmp, dist, { recursive: true, force: false, errorOnExist: false, filter: (src) => src !== `${tmp}/index.js` });
+        try { copyFileSync(`${tmp}/index.js`, built, constants.COPYFILE_EXCL); } catch { /* a peer completed it first */ }
+      }
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
