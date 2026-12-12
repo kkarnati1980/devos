@@ -297,7 +297,7 @@ unstage() {
   stopped && stop_ok=1
   { rm -f "$UNIT" ${UNIT_TMP:+"$UNIT_TMP"}; } 2>/dev/null
   if [ -d "${UNIT%/*}" ]; then
-    timeout --kill-after=10 30 find "${UNIT%/*}" -mindepth 1 -maxdepth 1 -type f -name 'devos-sandboxd.service.????????' -delete >/dev/null 2>&1
+    timeout --kill-after=10 30 find -H "${UNIT%/*}" -mindepth 1 -maxdepth 1 -type f -name 'devos-sandboxd.service.????????' -delete >/dev/null 2>&1
   fi
   # Codex PR463-r1 (2): the reads below prove the halt only after a reload that succeeded; a failed or timed-out reload
   # leaves systemd's cached unit in place, whatever the files on disk say.
@@ -318,20 +318,23 @@ unstage() {
 tmp_gone() {
   local r
   [ -e "${UNIT%/*}" ] || [ -L "${UNIT%/*}" ] || return 0
-  r="$(timeout --kill-after=10 30 find "${UNIT%/*}" -mindepth 1 -maxdepth 1 -name 'devos-sandboxd.service.????????' -print -quit 2>/dev/null)" || return 1
+  r="$(timeout --kill-after=10 30 find -H "${UNIT%/*}" -mindepth 1 -maxdepth 1 -name 'devos-sandboxd.service.????????' -print -quit 2>/dev/null)" || return 1
   [ -z "$r" ]
 }
 # Design note "The run owns the unit's name everywhere systemd looks, or touches nothing" (Codex PR463-r3): returns 0 only
 # when no entry whose name starts with the unit's (the unit, `devos-sandboxd.service.d`, a dependency link), and no link
 # whose target names the unit (an alias; `systemctl disable` removes links by name or by target, at any depth), exists at
 # any depth in any system unit path. A path that is there but cannot be searched is not proof (`find`
-# fails, or `-exec false` reports a match); a link at the top of a path is followed (`-H`, as for `/lib` -> `usr/lib`).
+# fails, or `-exec false` reports a match); every link is followed (`-L`: a linked path such as `/lib` -> `usr/lib`, and a
+# linked directory inside a path, as systemd follows a linked `.wants` directory); a link loop makes `find` fail.
 # Codex PR464-r1 (2): the prefix drop-in directories systemd also merges into this unit (`devos-.service.d`, and
 # `service.d` for every service) count as entries named for the unit, so an override there is refused too.
 # Codex PR464-r2 (2): a link is judged by where it finally leads, not by its own target text: every link in a unit path is
 # resolved to its last component (`realpath -m`, through any chain of links, inside or outside the unit paths), and one
 # that ends at a name of the unit (another service name that would load the staged file) fails `installed` too. A
-# resolution that fails or times out is not proof.
+# resolution that fails or times out is not proof. Pre-review of the PR464-r2 fix (low): the walk follows linked
+# directories too (`-L`, as systemd does for a linked `.wants` directory), and every entry, not only links, is resolved,
+# so an entry named for the unit inside a linked directory is found; a link loop makes `find` fail, which is not proof.
 unit_free() {
   local r t
   set -- "$P/etc/systemd/system.control" "$P/run/systemd/system.control" "$P/etc/systemd/system.attached" \
@@ -340,8 +343,8 @@ unit_free() {
     "$P/lib/systemd/system"
   while [ "$#" -gt 0 ]; do
     if [ -e "$1" ] || [ -L "$1" ]; then
-      timeout --kill-after=10 30 find -H "$1" \( -name 'devos-sandboxd.service*' -o -name 'devos-.service.d' -o -name 'service.d' -o -lname '*devos-sandboxd.service' \) -exec false {} + >/dev/null 2>&1 || return 1
-      r="$(timeout --kill-after=10 30 find -H "$1" -mindepth 1 -type l -exec realpath -m -- {} + 2>/dev/null)" || return 1
+      timeout --kill-after=10 30 find -L "$1" \( -name 'devos-sandboxd.service*' -o -name 'devos-.service.d' -o -name 'service.d' -o -lname '*devos-sandboxd.service' \) -exec false {} + >/dev/null 2>&1 || return 1
+      r="$(timeout --kill-after=10 30 find -L "$1" -mindepth 1 -exec realpath -m -- {} + 2>/dev/null)" || return 1
       while IFS= read -r t; do
         case "${t##*/}" in devos-sandboxd.service*|devos-.service.d|service.d) return 1 ;; esac
       done <<<"$r"

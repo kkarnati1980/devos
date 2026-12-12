@@ -1695,7 +1695,7 @@ test("w3-b2a2 (Codex PR464-r2 (1)): the halt is unproved when the temp-file sear
   const s = setup({ MKTEMP_KILLED: "1", FIND_TMP_FAILS: "1" });
   failedHalt(s, "unit", "halt-unproven", "temp search fails");
   const src = readFileSync(SCRIPT, "utf8");
-  assert.ok(src.includes(`r="$(timeout --kill-after=10 30 find "\${UNIT%/*}" -mindepth 1 -maxdepth 1 -name 'devos-sandboxd.service.????????' -print -quit 2>/dev/null)" || return 1`), "the search's own status is checked");
+  assert.ok(src.includes(`r="$(timeout --kill-after=10 30 find -H "\${UNIT%/*}" -mindepth 1 -maxdepth 1 -name 'devos-sandboxd.service.????????' -print -quit 2>/dev/null)" || return 1`), "the search's own status is checked");
 });
 
 test("w3-b2a2 (Codex PR464-r1 (3)): a unit `mktemp` killed before it printed its name fails `unit` and its file is still removed; the halt is proved", { timeout: 60_000 }, () => {
@@ -1710,4 +1710,21 @@ test("w3-b2a2 (Codex PR464-r1 (4)): a signal during the normal teardown is not l
   failedHalt(s, "interrupted", "halted", "signal at the teardown");
   nothingInstalled(s, "signal at the teardown");
   assert.ok(sys(s).includes("systemctl stop devos-sandboxd"), "the teardown's stop ran");
+});
+
+test("w3-b2a2 (pre-review of the PR464-r2 fix, lows): a linked unit directory still has its temp file swept and proved; an entry inside a linked `.wants` directory fails `installed`", { timeout: 120_000 }, () => {
+  const s = setup({ MKTEMP_KILLED: "1" }, (p) => { mkdirSync(path.join(p, "etc/systemd/real"), { recursive: true }); symlinkSync("real", path.join(p, "etc/systemd/system")); });
+  failedHalt(s, "unit", "halted", "linked unit directory");
+  assert.deepEqual(readdir(path.join(s.prefix, "etc/systemd/real")), [], "no temp file left behind the link");
+  const w = setup({}, (p) => {
+    const out = path.join(p, "opt/wants");
+    mkdirSync(out, { recursive: true });
+    symlinkSync("/x", path.join(out, "devos-sandboxd.service"));
+    mkdirSync(path.join(p, "etc/systemd/system"), { recursive: true });
+    symlinkSync(out, path.join(p, "etc/systemd/system/default.target.wants"));
+  });
+  assert.equal(w.r.status, 1, `${w.r.stdout}${w.r.stderr}`);
+  assert.equal(w.r.stderr, "sandboxd-install-failed installed\n");
+  assert.equal(readlinkSync(path.join(w.prefix, "opt/wants/devos-sandboxd.service")), "/x");
+  assert.ok(!w.calls.some((c) => /^systemctl (stop|disable|daemon-reload|start|enable|restart)/.test(c)), "nothing stopped or changed");
 });
