@@ -274,7 +274,7 @@ down() {
   s="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null)"; rc=$?
   case "$rc:$s" in 3:inactive|3:failed|4:inactive|4:failed) return 0 ;; *) return 1 ;; esac
 }
-# A unit that is not loaded and not running needs no stop; otherwise `stop` must leave it inactive or failed.
+# A unit proved down needs no stop, loaded or not; otherwise `stop` must leave it inactive or failed.
 # Codex PR468-r1 (2): a unit proved down is never sent `stop`, loaded or not: a stop job on an inactive unit still
 # propagates to every unit bound to it (`PartOf=`, `BindsTo=`, `Requires=` in another unit's own file), so it could stop
 # a service this run never touched. Only a unit not proved down is stopped, and the stop is then proved.
