@@ -201,7 +201,7 @@ exec ${REAL_DIRNAME} "$@"
 const changes = (s) =>
   s.calls.filter(
     (c) =>
-      (c.startsWith("systemctl") && !/^systemctl (show -p UnitPath --value|list-units --all --plain --no-legend --no-pager --full devos-sandboxd\*)$/.test(c)) ||
+      (c.startsWith("systemctl") && !/^systemctl (list-units --all --plain --no-legend --no-pager --full devos-sandboxd\*)$/.test(c)) ||
       (c.startsWith("busctl") && !/^busctl --system call org\.freedesktop\.systemd1 \/org\/freedesktop\/systemd1 org\.freedesktop\.systemd1\.Manager GetUnit s devos-sandboxd\.(service|socket|timer|path)$/.test(c)),
   );
 /** Every entry under the install root (staging directories included: none may be left). */
@@ -646,7 +646,7 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
     // w3-b2a5 (Codex PR473-r1): a sentinel byte written into a command or process substitution the installer itself reads
     // (never to stderr or stdout) is allowed too, and so (Codex PR473-r2) are GetUnit's status byte in its own
     // substitution and the deadline's clock reads, which `printf -v` writes into a variable, never to a stream.
-    assert.ok(/\$\(realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /2>\/dev\/null && printf (x|'x\\0')\)/.test(l) || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l) || /2>&1 >\/dev\/null; printf 'x%d' "\$\?"\)" \|\| return 1$/.test(l) || /^\s*printf -v (n|s|l) '%\(%s\)T' -1 \|\| return 1$/.test(l), l);
+    assert.ok(/\$\(realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /2>\/dev\/null && printf x\)/.test(l) || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l) || /2>&1 >\/dev\/null; printf 'x%d' "\$\?"\)" \|\| return 1$/.test(l), l);
   }
   // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
   const calls = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\bdigest ghcr/.test(l));
