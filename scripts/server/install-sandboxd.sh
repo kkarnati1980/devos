@@ -32,6 +32,11 @@
 # path or /run. The manager's reads (`list-units`, `GetUnit`), the unit-path scan (w3-b2a6, "The unit-path scan belongs to
 # the transaction it guards"), the stop, the unit, the load, the proof start and the halt all move to w3-b2b, as one locked
 # transaction.
+# M3.1 w3-b2b-1 (AT16w-1), design note "Staging is the default run; installing is asked for by name": all of the above is
+# the run with no argument. `--install` is the installing run: on a host with no installation it also asks the manager
+# (before staging) and stages as the default run does. In w3-b2b-1a-i it then stops on purpose (`install-unfinished`)
+# before anything is published, so it makes no systemd change; the publish, the load, the proof start and the halt are
+# w3-b2b-1a-ii's, enabling and `current` w3-b2b-1b's, and an upgrade over a previous install is w3-b2b-2's.
 # Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker,
 # with one exception: a caller's SHELLOPTS, BASH_XTRACEFD or BASH_ENV that is still exported after the drop below ends the
@@ -113,7 +118,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -224,6 +229,10 @@ for _sbd_o in checkwinsize cmdhist complete_fullquote extquote force_fignore glo
 case "$_sbd_b" in :|::) ;; *) fail setup ;; esac
 case "${GLOBIGNORE+x}" in x) fail setup ;; esac
 unset -v _sbd_b _sbd_o _sbd_bo
+# M3.1 w3-b2b-1, design note "Staging is the default run; installing is asked for by name": no argument is the staging run
+# (AT16s and AT16s-i, unchanged); exactly `--install` is the installing run (AT16w-1); anything else fails `setup`.
+MODE=stage
+case "$#:${1-}" in 0:) ;; 1:--install) MODE=install ;; *) fail setup ;; esac
 
 # Base images, resolved in CI on 8 Dec 2026 (M3.1 build record, c2-b-ii-a): multi-arch index digests.
 readonly NODE_SLIM='node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb'
@@ -247,6 +256,7 @@ RUNDIR="$P/run/devos-sandbox"
 UNIT="$P/etc/systemd/system/devos-sandboxd.service"
 WANTS="$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"
 DROPIN="$P/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf"
+CUR="$ROOT/current"
 # Codex PR424-r1 (3), design note "The installer and the launcher name one daemon": every Docker call here uses the
 # endpoint the launcher's driver pins (host.ts `DOCKER_HOST`), with an empty client configuration (no saved context, no
 # injected proxies), so the images are built, inspected and tagged on the daemon the launcher runs them from. The test's
@@ -279,6 +289,24 @@ rundir_clear() {
   r="$(timeout --kill-after=10 30 find -H "$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>/dev/null)" || return 1
   [ -z "$r" ]
 }
+# M3.1 w3-b2b-1, the installing run (`--install`, AT16w-1): a first install on a host with no installation. Threat model
+# (design note "The installer's threat model is written down", M3.1): root on the DevOS host under the install lock; it
+# does not defend against another root process changing units, /run or /root/.devos while the lock is held. Every
+# systemctl and busctl call is time-limited, and every read is judged by its own status before it is compared.
+# w3-b2b-1a-i keeps only the manager's reads; the publish, the load, the proof start and the halt are w3-b2b-1a-ii's.
+ix() { if [ "$MODE" = install ]; then timeout --kill-after=5 30 "$@"; else "$@"; fi; }
+loaded_none() {
+  local s
+  s="$(timeout --kill-after=10 30 systemctl list-units --all --plain --no-legend --no-pager --full 'devos-sandboxd*' 2>/dev/null && printf x)" || return 1
+  [ "$s" = x ]
+}
+held_none() {
+  local t s
+  for t in service socket timer path; do
+    s="$(timeout --kill-after=10 30 env -u DBUS_SYSTEM_BUS_ADDRESS busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s "devos-sandboxd.$t" 2>&1 >/dev/null; printf 'x%d' "$?")" || return 1
+    [ "$s" = "Call failed: Unit devos-sandboxd.$t not loaded."$'\n'"x1" ] || return 1
+  done
+}
 EXTRACT=""
 
 [ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
@@ -294,7 +322,8 @@ mkdir -p "$(dirname "$LOCK")" "$ROOT" 2>/dev/null || fail setup
 # every trailing newline, including newlines that belong to a name, so `realpath`'s answer is read with a sentinel byte
 # after it and compared with the literal path, its one newline and the sentinel, byte for byte. A target named with a
 # trailing newline then never matches the literal path.
-real_is() { local r; r="$(realpath -e "$1" 2>/dev/null && printf x)" || return 1; [ "$r" = "$2"$'\n'x ]; }
+# Codex PR484-r1 (2), pre-review of its fix: `realpath` goes through `ix` too (time-limited in the installing run).
+real_is() { local r; r="$(ix realpath -e "$1" 2>/dev/null && printf x)" || return 1; [ "$r" = "$2"$'\n'x ]; }
 real_is "$ROOT" "$ROOT" || fail setup
 # Pre-review of the PR440-r1 fix (low): the lock is never opened through a link, and opening it truncates nothing.
 [ ! -L "$LOCK" ] || fail setup
@@ -314,6 +343,21 @@ command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 # nothing of its own to release and cannot leave a tag or a staged build behind whatever Docker answers.
 { [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
   && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && rundir_clear; } || fail installed
+# The installing run (AT16w-1) also refuses, before anything is staged, a `current` link left by an earlier install and
+# any unit of the launcher's name the manager holds (`list-units --all` by pattern loads nothing; `GetUnit` resolves every
+# name a loaded unit holds, aliases included, and loads nothing; only systemd's NoSuchUnit answer passes).
+# w3-b2b-1a, design note "The installing run names everything before it makes it" (b), Codex PR481-r3 (2): the installing
+# run also requires the RuntimeDirectory itself to be absent, not merely empty, so whatever systemd removes when it stops the
+# unit is a directory this run's own start made.
+if [ "$MODE" = install ]; then
+  # Codex PR484-r2 (1): systemd's own unit directories `etc/systemd/system` and `run/systemd/system` must already exist (they
+  # always do on a host booted with systemd), so the only directory a later step may make is the drop-in's (w3-b2b-1a-ii).
+  # Codex PR484-r1 (3): the directories the unit and the proof drop-in are written into are never links (systemd follows a
+  # linked drop-in directory, so a link would load the proof drop-in into another unit's configuration).
+  { [ ! -e "$CUR" ] && [ ! -L "$CUR" ] && [ ! -e "$RUNDIR" ] && [ ! -L "$RUNDIR" ] \
+    && [ -d "${UNIT%/*}" ] && [ ! -L "${UNIT%/*}" ] && [ -d "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*}" ] \
+    && loaded_none && held_none; } || fail installed
+fi
 
 # Staging is this install's own build directory under `$ROOT/builds` (c2-b-ii-a-1b-i-v); made after the lock (a second
 # install never removes the first one's staging).
@@ -330,6 +374,20 @@ cleanup() {
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
   # Design note "No line the installer prints can block" (pre-review low): the group's fd 2 also takes the shell's own
   # job-status line if `rm` alone is killed, which would otherwise be a blocking write with the signals ignored.
+  # w3-b2b-1a-i, design note "The installing run names everything before it makes it, and releases everything under a
+  # bound" (c), Codex PR481-r3 (3): in the installing run every release of the build directory is bounded and
+  # signal-ignoring (a staging failure included); the staging run keeps its AT16s removal.
+  if [ "$MODE" = install ] && [ -n "$STAGE" ]; then
+    # Pre-review of the PR481-r2 fix (medium): `timeout` installs its own handlers for INT, TERM and HUP, so its child
+    # starts with them at their defaults, not ignored; a small `sh` ignores them again and stays the parent of `rm` (no
+    # `exec`; `rm` is not the script's last command, so dash does not exec it either), so a second signal sent to the
+    # removal or to its `sh` parent never stops it half-way (AT16v) (design note "A bounded removal ignores the
+    # signals itself"). The time limit's KILL still bounds it. Recorded limit: a signal sent straight to `timeout`'s own pid
+    # can end the removal by that KILL, which leaves part of the build directory (nothing runs from it; the halt's release
+    # line, `release-failed`, is w3-b2b-1a-ii's).
+    { timeout --kill-after=5 120 sh -c 'trap "" INT TERM HUP; rm -rf -- "$1" && [ ! -e "$1" ]' sh "$STAGE"; } 2>/dev/null
+    return 0
+  fi
   [ -z "$STAGE" ] || { rm -rf "$STAGE"; } 2>/dev/null
 }
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
@@ -342,7 +400,10 @@ trap cleanup EXIT
 # The EXIT trap acts on STAGE and BUILD only once each is set: STAGE right before this run's `mkdir` of the build directory
 # (its name proved absent), BUILD once DOCKER_CONFIG names its empty client configuration (no tag of this id can exist
 # before), so a refused `builds`, a signal before that point or a failed client configuration makes no Docker call at all.
-B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
+# Codex PR484-r2 (3): each read is judged by its own status (a line with two substitutions keeps only the last one's).
+t="$(ix date -u +%Y%m%d%H%M%S)" || fail setup
+r="$(ix od -An -N4 -tx1 /dev/urandom | ix tr -d ' \n')" || fail setup
+B="i-$t-$r"
 [[ "$B" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || fail setup
 # c2-b-ii-a-1b-i-v (a): `builds` must be root's own real directory (never a link that would put a build elsewhere), and the
 # build directory is made by one plain `mkdir`, which fails on any existing entry, so no install ever writes into a live
@@ -350,7 +411,7 @@ B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || 
 # EXIT trap never removes a directory another run made.
 # Pre-review (nit): an existing `builds` must also be this user's own; its mode is set to 0700 by the `chmod` after the
 # real-path check below (`mkdir -p -m` sets it only when it creates the directory; ShellCheck SC2174).
-{ mkdir -p -m 0700 "$ROOT/builds" && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] && [ -O "$ROOT/builds" ]; } 2>/dev/null || fail setup
+{ ix mkdir -p -m 0700 "$ROOT/builds" && [ -d "$ROOT/builds" ] && [ ! -L "$ROOT/builds" ] && [ -O "$ROOT/builds" ]; } 2>/dev/null || fail setup
 # Same note (b): the build directory's parent has the real path the launcher requires, byte for byte, so any build this
 # installer stages is one `hostPaths` accepts (a link swapped in above it since the first check is refused too).
 # Codex PR440-r1 (medium): this check comes before the only change to an existing directory (the `chmod`), so a rejected
@@ -360,7 +421,7 @@ B="i-$(date -u +%Y%m%d%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" || 
 # made through it; a link present here is refused before the `chmod`, the build directory and every Docker call, and a
 # build staged through a link swapped in later gets no catalogue from the launcher (`hostPaths`, AT8).
 real_is "$ROOT/builds" "$P/root/.devos/sandbox/builds" || fail setup
-chmod 0700 "$ROOT/builds" 2>/dev/null || fail setup
+ix chmod 0700 "$ROOT/builds" 2>/dev/null || fail setup
 # Design note "Cleanup is named before the step that makes it, and runs where no signal can stop it" (M3.1, after the
 # review-round limit on #442: PR437-r1 (3), PR442-r2 and PR442-r3 each found a way for a signal to leave the build
 # directory, because its removal depended on which process a signal reached and when). The name is proved absent first
@@ -371,17 +432,18 @@ chmod 0700 "$ROOT/builds" 2>/dev/null || fail setup
 # re-armed here: the failing trap armed at the top stays in force.
 [ ! -e "$ROOT/builds/$B" ] && [ ! -L "$ROOT/builds/$B" ] || fail setup
 STAGE="$ROOT/builds/$B"
-mkdir -m 0700 "$STAGE" 2>/dev/null || fail setup
+ix mkdir -m 0700 "$STAGE" 2>/dev/null || fail setup
 # PR424-r1 (3): an empty client configuration, inside the staging directory (removed on exit).
-mkdir -m 0700 "$STAGE/docker-config" 2>/dev/null || fail setup
+ix mkdir -m 0700 "$STAGE/docker-config" 2>/dev/null || fail setup
 export DOCKER_CONFIG="$STAGE/docker-config"
 # Codex PR437-r2 (1): BUILD, which arms the EXIT trap's `rmi`, is set only once the empty client configuration is in place
 # (no tag of this id exists before the builds below), so no Docker call of this run ever uses a default configuration.
 BUILD="$B"
 
 # Decision D: the group, then the CLI's answer for a missing object.
-if [ -z "$P" ]; then getent group devos-sandbox >/dev/null || groupadd --system devos-sandbox >/dev/null 2>&1 || fail group; fi
-probe="devos-check-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
+# Codex PR481-r2 (3): both are time-limited (the threat model's "every external call time-limited").
+if [ -z "$P" ]; then timeout --kill-after=5 30 getent group devos-sandbox >/dev/null || timeout --kill-after=5 60 groupadd --system devos-sandbox >/dev/null 2>&1 || fail group; fi
+probe="devos-check-$(ix od -An -N8 -tx1 /dev/urandom | ix tr -d ' \n')" || fail setup
 [[ "$probe" =~ ^devos-check-[0-9a-f]{16}$ ]] || fail setup
 d 60 rm -f "$probe" >/dev/null 2>&1 || fail rm-missing
 d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
@@ -407,7 +469,7 @@ d 300 cp "$EXTRACT:/app" "$STAGE/app" >/dev/null 2>&1 || fail extract
 d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || fail extract
 EXTRACT=""
 [ -f "$STAGE/node" ] && [ -f "$STAGE/app/dist/sandboxd-main.js" ] || fail extract
-chmod 0700 "$STAGE/node" 2>/dev/null || fail extract
+ix chmod 0700 "$STAGE/node" 2>/dev/null || fail extract
 timeout --kill-after=10 30 "$STAGE/node" --version >/dev/null 2>&1 || fail node-version
 
 # Decision C: the images, in their catalogue repositories under this install's own tag `:i-<build>` (local tags, never pushed
@@ -462,6 +524,13 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 # this run staged is proved gone: this run's three tags removed by one `rmi` that exits 0 (while the empty client
 # configuration in the staging directory still exists), then the staging directory removed; otherwise the run fails
 # `cleanup` (and the EXIT trap tries again, best effort). The EXIT trap then has nothing left.
+# M3.1 w3-b2b-1a-i (AT16w-1a-i): the installing run ends here, before anything is published, with a fixed reason; the EXIT
+# trap releases this run's tags and its build directory (bounded). So a merged 1a-i makes no systemd change and leaves
+# nothing; the transaction (publish, load, proof start, halt) is w3-b2b-1a-ii's, split at the review-round limit on #484.
+if [ "$MODE" = install ]; then
+  fail install-unfinished
+fi
+
 d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || fail cleanup
 BUILD=""
 # Same design note (Codex PR442-r3): the last removal, like the EXIT trap's, runs with INT, TERM and HUP ignored (and so
