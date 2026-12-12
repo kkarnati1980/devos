@@ -9,16 +9,16 @@ const L = await import("../dist/lanes.js");
 test("the package entry @devos/build-loop resolves to is dist/index.js of packages/build-loop, the same relative file the lane tests ran", async () => {
   // import.meta.resolve covers the workspace link, the specifier and the exports target; it reads no dist file (resolution of a missing target does not throw).
   const { realpathSync, existsSync } = await import("node:fs");
-  const { dirname } = await import("node:path");
+  const { dirname, basename, sep } = await import("node:path");
   const { fileURLToPath } = await import("node:url");
   const resolved = fileURLToPath(import.meta.resolve("@devos/build-loop"));
-  const tail = "/dist/index.js";
+  const tail = `${sep}dist${sep}index.js`;
   assert.ok(resolved.endsWith(tail), resolved);
   const pkgDir = resolved.slice(0, -tail.length);
   assert.equal(realpathSync(pkgDir), realpathSync(fileURLToPath(new URL("../../build-loop", import.meta.url))));
   const privateEntry = process.env.DEVOS_BUILD_LOOP_ENTRY;
   assert.ok(privateEntry && existsSync(privateEntry));
-  assert.ok(privateEntry.endsWith("/index.js"));
+  assert.equal(basename(privateEntry), "index.js");
   assert.equal(dirname(dirname(privateEntry)), realpathSync(pkgDir));
 });
 
