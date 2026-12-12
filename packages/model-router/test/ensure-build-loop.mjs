@@ -4,8 +4,8 @@
 // missing. Same compiler, same tsconfig as build-loop's own `build` script; nothing is skipped or relaxed.
 // M3.6-b1-ii-b (Codex PR472-r1/r2): two test processes can run this helper at once, so the build is published atomically.
 // Each process compiles into its own private directory and renames it onto `dist` (which must not exist). A rename
-// onto a populated directory fails, so exactly one process publishes; the others discard their copy and wait for
-// `dist/index.js`. Nobody ever reads or writes a half-built `dist`.
+// onto a populated directory fails, so exactly one process publishes; the others discard their copy and use the
+// published one (it is already complete when their rename fails). Nobody ever reads or writes a half-built `dist`.
 import { existsSync, renameSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
