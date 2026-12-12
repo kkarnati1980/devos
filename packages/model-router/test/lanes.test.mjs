@@ -17,6 +17,17 @@ test("the real workspace link and exports target of @devos/build-loop point at t
   const pkg = JSON.parse(readFileSync(join(loopDir, "package.json"), "utf8"));
   assert.equal(pkg.name, "@devos/build-loop");
   assert.equal(pkg.exports["."].default, "./dist/index.js");
+  // every runtime condition of the "." export (walked the way Node does, nested conditions included; `types` is not a runtime
+  // condition) must target the same file, so an `import` or `node` condition ahead of `default` cannot point elsewhere
+  const targets = [];
+  const walk = (v, key) => {
+    if (typeof v === "string") { if (key !== "types") targets.push(v); }
+    else if (Array.isArray(v)) v.forEach((x) => walk(x, key));
+    else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) walk(x, k);
+  };
+  walk(pkg.exports["."], ".");
+  assert.ok(targets.length >= 1);
+  for (const t of targets) assert.equal(t, "./dist/index.js");
   // the private build compiles the same tsconfig to a sibling directory, so its index.js is the same relative file
   assert.equal(basename(process.env.DEVOS_BUILD_LOOP_ENTRY), "index.js");
   assert.equal(dirname(dirname(process.env.DEVOS_BUILD_LOOP_ENTRY)), loopDir);
