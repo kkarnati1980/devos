@@ -26,7 +26,7 @@
 # directory, the extraction container and this install's own tags (nothing ever ran from them).
 # M3.1 w3-b2a5, design note "The interim run changes no systemd state" (after the review-round limits on #463, #464, #468
 # and #470, each of which found one more way an interim stage-and-teardown meets systemd state it did not make): before it
-# reports staged, the run refuses a host with an installation it can see without a scan (`installed`: the unit file, wants
+# creates or builds anything, the run refuses a host with an installation it can see without a scan (`installed`: the unit file, wants
 # link or runtime drop-in at their fixed paths, an entry at the socket path, or a RuntimeDirectory with any entry). It does so by filesystem
 # reads alone: it makes no systemctl or busctl call at all (AT16s, unchanged from main), and it writes nothing under any unit
 # path or /run. The manager's reads (`list-units`, `GetUnit`), the unit-path scan (w3-b2a6, "The unit-path scan belongs to
@@ -303,6 +303,18 @@ flock -n 9 || fail locked
 # Codex PR426-r1 (2): decision B needs getfacl; a host without it is refused before anything is created or probed.
 command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 
+# M3.1 w3-b2a5, design note "The interim run changes no systemd state" (Codex PR463-r1 (1), PR463-r2 (3), PR468-r2 (1),
+# PR468-r3 (1), kept as reads): until w3-b2b brings the stop, the load, the proof start and the put-back as one locked
+# transaction, a host with any installation is refused before the run reports staged: a unit file, wants link or runtime
+# drop-in (a link included), an entry at the socket path and a RuntimeDirectory with any entry all fail `installed`,
+# with nothing stopped, removed or written (AT16s: installed files are left untouched). These are filesystem reads; the run
+# makes no systemctl or busctl call. The manager's reads and the scan of every unit path are w3-b2b's (w3-b2a6 notes above).
+# Codex PR476-r3 (medium), design note "A refusal comes before anything is staged" (w3-b2a7): the refusal runs right after
+# the lock and the getfacl check, before the build directory, any Docker call or any tag exists, so a refused run has
+# nothing of its own to release and cannot leave a tag or a staged build behind whatever Docker answers.
+{ [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
+  && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && rundir_clear; } || fail installed
+
 # Staging is this install's own build directory under `$ROOT/builds` (c2-b-ii-a-1b-i-v); made after the lock (a second
 # install never removes the first one's staging).
 cleanup() {
@@ -445,15 +457,6 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
     readCatalogue(c);
     writeFileSync(process.env.OUT, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
   ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail catalogue
-
-# M3.1 w3-b2a5, design note "The interim run changes no systemd state" (Codex PR463-r1 (1), PR463-r2 (3), PR468-r2 (1),
-# PR468-r3 (1), kept as reads): until w3-b2b brings the stop, the load, the proof start and the put-back as one locked
-# transaction, a host with any installation is refused before the run reports staged: a unit file, wants link or runtime
-# drop-in (a link included), an entry at the socket path and a RuntimeDirectory with any entry all fail `installed`,
-# with nothing stopped, removed or written (AT16s: installed files are left untouched). These are filesystem reads; the run
-# makes no systemctl or busctl call. The manager's reads and the scan of every unit path are w3-b2b's (w3-b2a6 notes above).
-{ [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
-  && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && rundir_clear; } || fail installed
 
 # c2-b-ii-a-1b-i-s ends here (see the header): nothing is installed. Codex PR431-r1 (1): success is reported only once what
 # this run staged is proved gone: this run's three tags removed by one `rmi` that exits 0 (while the empty client

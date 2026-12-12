@@ -1417,9 +1417,10 @@ const refused = (s, label) => {
   assert.equal(s.r.stdout, "", label);
   assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
   assert.deepEqual(changes(s), [], `${label}: nothing stopped, loaded or changed`);
-  // Nothing can have run from this install, so its build directory and tags are released on exit.
-  assert.deepEqual(readdir(path.join(s.root, "builds")), [], `${label}: build released`);
-  assert.ok(s.calls.some((c) => /^docker rmi devos-sandboxd-build:i-\S+ ghcr\.io\/devos\/sandbox-agent:i-\S+ ghcr\.io\/devos\/sandbox-egress:i-\S+$/.test(c)), `${label}: tags released`);
+  // Codex PR476-r3 (medium), design note "A refusal comes before anything is staged" (w3-b2a7): the refusal comes before
+  // the build directory, any Docker call and any tag, so a refused run has nothing of its own to release.
+  assert.deepEqual(readdir(path.join(s.root, "builds")), [], `${label}: no build directory`);
+  assert.deepEqual(s.calls.filter((c) => c.startsWith("docker")), [], `${label}: no Docker call, so no tag`);
 };
 
 test("w3-b2a6 (design note \"The interim run asks systemd nothing\"): a good run makes no systemctl or busctl call and installs nothing", { timeout: 60_000 }, () => {
@@ -1432,6 +1433,12 @@ test("w3-b2a6 (design note \"The interim run asks systemd nothing\"): a good run
 
 test("w3-b2a6 (AT16s, unchanged from main: \"makes no systemctl call\"): the script calls neither systemctl nor busctl, and has no unit-path scan", () => {
   const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  // w3-b2a7 (Codex PR476-r3): the `installed` refusal comes right after the getfacl check and before the build directory,
+  // the cleanup trap and the first Docker call.
+  const at = (re) => src.findIndex((l) => re.test(l));
+  const refusal = at(/\|\| fail installed$/);
+  assert.ok(refusal > at(/fail getfacl-missing$/), "after the getfacl check");
+  assert.ok(refusal < at(/^cleanup\(\) \{$/) && refusal < at(/^\s*d \d+ /) && refusal < at(/\$ROOT\/builds/), "before anything is staged");
   // Every occurrence on every non-comment line, quoted or not, as a name or a variable.
   assert.deepEqual(src.filter((l) => /\b(systemctl|busctl|SYSTEMCTL|BUSCTL)\b/i.test(l)), []);
   assert.ok(!src.some((l) => /\b(daemon-reload|disable|enable|is-active|LoadState|UnitPath|GetUnit|list-units|mktemp|install -T|ln -T)\b/.test(l)), "no manager read, no load, no publish, no enable");
