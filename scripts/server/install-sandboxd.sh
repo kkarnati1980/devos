@@ -522,8 +522,10 @@ sc daemon-reload || fail daemon-reload
 # switch are w3-b2b's), so the staged unit and drop-in are taken down again by the halt's own proved teardown. Only a
 # proved teardown (stop proved after the last reload, every file gone, LoadState `not-found`) lets the run go on to release
 # this install's build and report it staged; otherwise the run fails `halt-unproven` and keeps the build and its tags.
-HALT=0
+# Pre-review of w3-b2a (medium): the signals are ignored BEFORE HALT is cleared, so no signal can find HALT=0 while the
+# staged unit and drop-in are still loaded (its `fail` would then skip the halt and leave them naming a kept build).
 trap '' INT TERM HUP
+HALT=0
 unstage || fail halt-unproven
 trap 'fail interrupted' INT TERM HUP
 

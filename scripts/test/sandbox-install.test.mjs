@@ -121,12 +121,17 @@ case "$1" in
       [ -n "$LOAD_STATE_RC" ] && exit "$LOAD_STATE_RC"
       [ -n "$LOAD_STATE" ] && { printf '%s\\n' "$LOAD_STATE"; exit 0; }
     fi
-    { [ -e "$U" ] || [ -e "${dir}/active" ]; } && echo loaded || echo not-found; exit 0 ;;
+    # Pre-review of w3-b2a (low): once the staged unit was loaded and its file is gone, a launcher a dependency started
+    # again reads \`not-found\` while it runs (as on real systemd), so only the stop proof can catch it.
+    { [ -e "$U" ] || { [ -e "${dir}/active" ] && [ ! -e "${dir}/seen-unit" ]; }; } && echo loaded || echo not-found; exit 0 ;;
+  start|enable|restart) exit 1 ;;
   stop)
     { [ -e "$U" ] || [ -e "${dir}/active" ]; } || exit 5
     [ -n "$STICKY_STOP" ] && exit 0
     rm -f "${dir}/active"; exit 0 ;;
   daemon-reload)
+    # KILL_AT_RELOAD: SIGTERM to the installer during the reload that loads the staged unit and drop-in.
+    if [ -n "$KILL_AT_RELOAD" ] && [ -e "$U" ] && [ ! -e "${dir}/seen-unit" ]; then cp "$U" "${dir}/seen-unit"; kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1; exit 0; fi
     if [ -e "$U" ] && [ ! -e "${dir}/seen-unit" ]; then cp "$U" "${dir}/seen-unit"; [ -e "$D" ] && cp "$D" "${dir}/seen-dropin"; fi
     [ ! -e "$U" ] && [ -n "$ACTIVE_AFTER_RELOAD" ] && touch "${dir}/active"
     exit 0 ;;
@@ -194,6 +199,9 @@ function readdir(dir) {
 /** Nothing outside the install's own lock and root was made under the prefix: no unit, no socket directory, no `current`
  * link, and no build directory left (c2-b-ii-a-1b-i-v: at most the empty `builds` directory). */
 function nothingInstalled(s, label) {
+  // Pre-review of w3-b2a (medium): a run that failed before the stop made no systemctl call at all (AT16s).
+  // `cleanup` is the one failure after the proved teardown with no halt line of its own.
+  if (s.r.status !== 0 && !/sandboxd-install-halt|^sandboxd-install-failed cleanup\n$/.test(s.r.stderr)) assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), `${label}: no systemctl call`);
   assert.ok(["", "builds"].includes(readdir(s.root).join(",")), `${label}: ${readdir(s.root)}`);
   assert.deepEqual(readdir(path.join(s.root, "builds")), [], label);
   // M3.1 w3-b2a: a run may stage the unit and drop-in and take them down again; no file or link is left under etc or run.
@@ -1569,4 +1577,19 @@ test("w3-b2a (decision B, AT16b): a RuntimeDirectory left with extended ACL entr
   failedHalt(acl, "run-dir-acl", "halted", "extended ACL");
   const link = setup({}, (prefix) => symlinkSync(path.join(prefix, "run"), path.join(prefix, "run/devos-sandbox")));
   failedHalt(link, "run-dir", "halted", "a link");
+});
+
+test("w3-b2a (pre-review, medium 1): a signal while the staged unit is loaded halts; the interim teardown ignores signals before it clears HALT", { timeout: 60_000 }, () => {
+  const s = setup({ KILL_AT_RELOAD: "1" });
+  failedHalt(s, "interrupted", "halted", "signal at the reload");
+  nothingInstalled(s, "signal at the reload");
+  const src = readFileSync(SCRIPT, "utf8").split("\n");
+  const i = src.indexOf("unstage || fail halt-unproven");
+  assert.ok(i > 1, "the interim teardown");
+  assert.deepEqual(src.slice(i - 2, i), ["trap '' INT TERM HUP", "HALT=0"], "signals ignored before HALT is cleared");
+});
+
+test("w3-b2a (pre-review, low 5): a wants path that cannot be removed fails `unit` and the halt is not proved", { timeout: 60_000 }, () => {
+  const s = setup({}, (prefix) => mkdirSync(path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service/x"), { recursive: true }));
+  failedHalt(s, "unit", "halt-unproven", "stuck wants path");
 });
