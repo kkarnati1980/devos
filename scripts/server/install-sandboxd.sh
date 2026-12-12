@@ -309,7 +309,10 @@ unstage() {
   # with UNIT_INO, still held by the temp name). Only then is a stop sent; otherwise the run published nothing there, or
   # its file was replaced, and a launcher running now is another installation's: it is only read (`down`), never stopped,
   # and a running one leaves the halt unproved.
-  if [ "$UNIT_MINE" = 1 ] && [ -f "$UNIT" ] && [ ! -L "$UNIT" ] && [ "$(stat -c %d:%i -- "$UNIT" 2>/dev/null)" = "$UNIT_INO" ]; then own=1; fi
+  # Pre-review of the PR470-r2 fix (medium): the unit systemd holds under the name must also come from that file (its
+  # FragmentPath, read with exit 0), so a launcher another installation put in a higher-ranked unit path is never stopped.
+  if [ "$UNIT_MINE" = 1 ] && [ -f "$UNIT" ] && [ ! -L "$UNIT" ] && [ "$(stat -c %d:%i -- "$UNIT" 2>/dev/null)" = "$UNIT_INO" ] \
+     && [ "$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p FragmentPath --value devos-sandboxd 2>/dev/null)" = "$UNIT" ]; then own=1; fi
   if [ "$own" = 1 ]; then stopped && stop_ok=1; else down && stop_ok=1; fi
   # Codex PR470-r1 (1), design note "The unit is published exclusively, and only a published unit is removed": the unit
   # path is removed only when this run published it there and it is still the same file (device and inode, not a link);
@@ -651,6 +654,11 @@ UNIT_INO="$(stat -c %d:%i -- "$UNIT_TMP" 2>/dev/null)" && [ -n "$UNIT_INO" ] || 
 # Pre-review of this fix (low): UNIT_MINE is set before the link, so a signal that lands while a successful `ln` runs still
 # leaves the halt free to remove this run's file; a failed link stays safe, because the inode comparison then fails (the
 # temp name still holds UNIT_INO, so no other file can have it).
+# Pre-review of the PR470-r2 fix (medium): just before the publish the name is proved free again in systemd itself
+# (LoadState `not-found`, read with exit 0, and the launcher down); a unit another installation loaded or started since
+# the pre-stop checks fails `installed`, and the halt never stops it.
+load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)" || fail installed
+[ "$load" = not-found ] && down || fail installed
 UNIT_MINE=1
 { ln -T -- "$UNIT_TMP" "$UNIT"; } 2>/dev/null || fail installed
 # Codex PR463-r2 (2), design note "An interim run loads nothing that names its build": no proof drop-in is written here.

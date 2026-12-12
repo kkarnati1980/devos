@@ -169,6 +169,8 @@ case "$1" in
       # UNIT_SWAP_AT_LOAD (Codex PR470-r1 (1)): once the staged unit is loaded, another process replaces the file at the unit
       # path with its own (a new file, so a new inode).
       [ -n "$UNIT_SWAP_AT_LOAD" ] && rm -f "$U" && echo foreign > "$U"
+      # TMP_AT_LOAD (pre-review of the PR470-r2 fix): another process makes a temp-named file in the unit's directory.
+      [ -n "$TMP_AT_LOAD" ] && echo other > "$U.ABCDEFGH"
       # SOCKET_AT_LOAD (Codex PR468-r2 (1)): an entry appears at the socket path while the staged unit is loaded.
       [ -n "$SOCKET_AT_LOAD" ] && ${REAL_MKDIR} -p "${path.join(dir, "root/run/devos-sandbox")}" && echo late > "${path.join(dir, "root/run/devos-sandbox/sandbox.sock")}"
       # WANTS_STUCK: a non-empty directory appears at the wants path once the staged unit is loaded, so \`rm -f\` fails there.
@@ -1550,10 +1552,15 @@ test("w3-b2a: a good run proves the stop, stages and loads the unit alone (no dr
     "systemctl show -p LoadState --value devos-sandboxd",
     "systemctl is-active devos-sandboxd",
     "systemctl is-active devos-sandboxd",
+    // Pre-review of the PR470-r2 fix (medium): the name is proved free in systemd again just before the publish.
+    "systemctl show -p LoadState --value devos-sandboxd",
+    "systemctl is-active devos-sandboxd",
     "systemctl daemon-reload",
     "systemctl show -p FragmentPath --value devos-sandboxd",
     "systemctl show -p DropInPaths --value devos-sandboxd",
     "systemctl show -p Names --value devos-sandboxd",
+    // The teardown reads the fragment before it decides the unit is this run's.
+    "systemctl show -p FragmentPath --value devos-sandboxd",
     // Codex PR468-r1 (2): the staged unit is proved down, so no `stop` is sent (it would reach units bound to it).
     "systemctl is-active devos-sandboxd",
     "systemctl daemon-reload",
@@ -1965,4 +1972,22 @@ test("w3-b2a4 (Codex PR470-r2, AT16s): the teardown acts only on what this run m
   assert.equal(readFileSync(path.join(r.prefix, "run/devos-sandbox/other"), "utf8"), "other\n", "kept");
   assert.equal(r.calls.filter((c) => c === "systemctl daemon-reload").length, 1, "only the halt's reload: the staged unit was never loaded");
   assert.ok(!existsSync(path.join(r.prefix, UNIT_REL)), "this run's own unit is removed");
+});
+
+test("w3-b2a4 (pre-review of the PR470-r2 fix): a launcher systemd holds from another unit path is never stopped; a temp-named file made after this run's `mktemp` is never swept", { timeout: 120_000 }, () => {
+  // Another installation loads and starts the unit from a higher-ranked path before the publish: refused before the link.
+  const s = setup({ ACTIVE_AT_ACL: "1", FRAGMENT: "/run/systemd/system/devos-sandboxd.service" });
+  assert.equal(s.r.stderr, "sandboxd-install-failed installed\nsandboxd-install-halt-unproven\n");
+  assert.ok(!s.calls.includes("systemctl stop devos-sandboxd"), "no stop before the publish");
+  assert.ok(existsSync(path.join(s.dir, "active")), "the other launcher still runs");
+  assert.ok(!existsSync(path.join(s.prefix, UNIT_REL)), "nothing published");
+  // The same, started at the load: systemd's fragment is not this run's file, so the teardown only reads it.
+  const t = setup({ ACTIVE_AT_LOAD: "1", FRAGMENT: "/run/systemd/system/devos-sandboxd.service" });
+  assert.equal(t.r.stderr, "sandboxd-install-failed unit-foreign\nsandboxd-install-halt-unproven\n");
+  assert.ok(!t.calls.includes("systemctl stop devos-sandboxd"), "no stop of a launcher from another fragment");
+  assert.ok(existsSync(path.join(t.dir, "active")), "the other launcher still runs");
+  // A temp-named file made after this run's `mktemp` (its name known) is kept, and the halt is not proved.
+  const u = setup({ TMP_AT_LOAD: "1" });
+  assert.equal(u.r.stderr, "sandboxd-install-failed halt-unproven\n");
+  assert.equal(readFileSync(path.join(u.prefix, `${UNIT_REL}.ABCDEFGH`), "utf8"), "other\n", "kept");
 });
