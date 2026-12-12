@@ -302,7 +302,7 @@ loaded_none() {
 held_none() {
   local t s
   for t in service socket timer path; do
-    s="$(timeout --kill-after=10 30 busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s "devos-sandboxd.$t" 2>&1 >/dev/null; printf 'x%d' "$?")" || return 1
+    s="$(timeout --kill-after=10 30 env -u DBUS_SYSTEM_BUS_ADDRESS busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s "devos-sandboxd.$t" 2>&1 >/dev/null; printf 'x%d' "$?")" || return 1
     [ "$s" = "Call failed: Unit devos-sandboxd.$t not loaded."$'\n'"x1" ] || return 1
   done
 }
@@ -389,6 +389,9 @@ halt() {
   set +e
   local ok=0
   stopped && ok=1
+  # A unit that ended `failed` stays in the manager's memory with no file until reset; the next `--install` would read it as
+  # held (`installed`). Reset only after the stop is proved.
+  if [ "$ok" = 1 ]; then sc reset-failed devos-sandboxd.service; fi
   if [ "$OWNED" = 1 ] && ours; then sc disable --no-reload devos-sandboxd.service; fi
   if points "$WANTS" "${UNIT#"$P"}"; then { rm -f -- "$WANTS"; } 2>/dev/null; fi
   ours && { rm -f -- "$UNIT"; } 2>/dev/null
@@ -611,11 +614,11 @@ if [ "$MODE" = install ]; then
   d 60 rmi "devos-sandboxd-build:$BUILD" >/dev/null 2>&1 || fail cleanup
   NEWB="/root/.devos/sandbox/builds/$BUILD"
   HALT=1
+  INSTALLED=1
   { mkdir -p -- "${UNIT%/*}" "${DROPIN%/*}"; } 2>/dev/null || fail unit
   UNIT_TMP="$(mktemp -- "$UNIT.XXXXXXXX" 2>/dev/null)" || fail unit
   { [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ] && install -T -m 0644 -- "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT_TMP" \
     && [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; } 2>/dev/null || fail unit
-  INSTALLED=1
   # Published exclusively: `ln -T` fails if anything is at the unit's path, so a unit this run did not make is never replaced.
   UNIT_INO="$(stat -c %i -- "$UNIT_TMP" 2>/dev/null)" || fail unit
   { ln -T -- "$UNIT_TMP" "$UNIT"; } 2>/dev/null || fail unit

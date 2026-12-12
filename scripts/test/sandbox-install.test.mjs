@@ -1594,6 +1594,7 @@ case "$1" in
   stop) if [ -f "$SD/pid" ]; then kill "$(cat "$SD/pid")" 2>/dev/null; sleep 0.2; rm -f "$SD/pid"; fi; rm -rf "$P/run/devos-sandbox"; exit 0 ;;
   enable) mkdir -p "$P/etc/systemd/system/multi-user.target.wants"; ln -s "$U" "$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"; exit $? ;;
   disable) rm -f "$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"; exit 0 ;;
+  reset-failed) exit 0 ;;
   show)
     case "$*" in
       *"-p FragmentPath"*) loaded || { printf 'FragmentPath=\\nDropInPaths=\\nNames=devos-sandboxd.service\\n'; exit 0; }
@@ -1698,6 +1699,7 @@ test("w3-b2b-1 (AT16w-1, AT16b): a failure after the unit is published halts; on
     assert.ok(s.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), `${reason}: tags released`);
     assert.ok(!alive(s), `${reason}: nothing left running`);
     // Design note "Ask the manager what it loaded; do not predict it": a foreign load is refused before anything starts.
+    if (reason !== "unit-foreign") assert.ok(sdCalls(s).includes("systemctl reset-failed devos-sandboxd.service"), `${reason}: reset after the proved stop`);
     if (reason === "unit-foreign") assert.ok(!sdCalls(s).includes("systemctl start devos-sandboxd.service"), "never started");
   }
 });
@@ -1714,6 +1716,8 @@ test("w3-b2b-1 (AT16w-1): a unit file already at the unit's path is never replac
   assert.equal(s.r.stderr, "sandboxd-install-failed unit\nsandboxd-install-halt-unproven\n");
   assert.equal(readFileSync(unitPath(s), "utf8"), "theirs\n");
   assert.ok(!sdCalls(s).some((c) => /^systemctl (start|stop|enable|disable)/.test(c)));
+  assert.equal(readdir(path.join(s.root, "builds")).length, 1, "the build is kept");
+  assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), "its tags are kept");
 });
 function alive(s) { const f = path.join(s.dir, "sd/pid"); if (!existsSync(f)) return false; try { process.kill(Number(readFileSync(f, "utf8")), 0); return true; } catch { return false; } }
 function lexists(f) { try { readlinkSync(f); return true; } catch { return false; } }
