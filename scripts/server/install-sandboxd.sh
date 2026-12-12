@@ -308,10 +308,18 @@ unstage() {
   # Codex PR463-r3 (3): the unit's temp file, if one is still named, is proved gone too.
   if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
      && { [ -z "$UNIT_TMP" ] || { [ ! -e "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; }; } && [ "$rl" = 0 ] && [ "$load" = not-found ] \
-     && { [ ! -e "${UNIT%/*}" ] || [ -z "$(timeout --kill-after=10 30 find "${UNIT%/*}" -mindepth 1 -maxdepth 1 -name 'devos-sandboxd.service.????????' -print -quit 2>/dev/null)" ]; }; then
+     && tmp_gone; then
     return 0
   fi
   return 1
+}
+# Codex PR464-r2 (1): no `devos-sandboxd.service.XXXXXXXX` entry is left in the unit's directory, proved by a search that
+# itself succeeded (a `find` that fails or times out is not proof, whatever it printed).
+tmp_gone() {
+  local r
+  [ -e "${UNIT%/*}" ] || [ -L "${UNIT%/*}" ] || return 0
+  r="$(timeout --kill-after=10 30 find "${UNIT%/*}" -mindepth 1 -maxdepth 1 -name 'devos-sandboxd.service.????????' -print -quit 2>/dev/null)" || return 1
+  [ -z "$r" ]
 }
 # Design note "The run owns the unit's name everywhere systemd looks, or touches nothing" (Codex PR463-r3): returns 0 only
 # when no entry whose name starts with the unit's (the unit, `devos-sandboxd.service.d`, a dependency link), and no link
@@ -320,7 +328,12 @@ unstage() {
 # fails, or `-exec false` reports a match); a link at the top of a path is followed (`-H`, as for `/lib` -> `usr/lib`).
 # Codex PR464-r1 (2): the prefix drop-in directories systemd also merges into this unit (`devos-.service.d`, and
 # `service.d` for every service) count as entries named for the unit, so an override there is refused too.
+# Codex PR464-r2 (2): a link is judged by where it finally leads, not by its own target text: every link in a unit path is
+# resolved to its last component (`realpath -m`, through any chain of links, inside or outside the unit paths), and one
+# that ends at a name of the unit (another service name that would load the staged file) fails `installed` too. A
+# resolution that fails or times out is not proof.
 unit_free() {
+  local r t
   set -- "$P/etc/systemd/system.control" "$P/run/systemd/system.control" "$P/etc/systemd/system.attached" \
     "$P/run/systemd/system.attached" "$P/etc/systemd/system" "$P/run/systemd/system" "$P/run/systemd/transient" "$P/run/systemd/generator.early" \
     "$P/run/systemd/generator" "$P/run/systemd/generator.late" "$P/usr/local/lib/systemd/system" "$P/usr/lib/systemd/system" \
@@ -328,6 +341,10 @@ unit_free() {
   while [ "$#" -gt 0 ]; do
     if [ -e "$1" ] || [ -L "$1" ]; then
       timeout --kill-after=10 30 find -H "$1" \( -name 'devos-sandboxd.service*' -o -name 'devos-.service.d' -o -name 'service.d' -o -lname '*devos-sandboxd.service' \) -exec false {} + >/dev/null 2>&1 || return 1
+      r="$(timeout --kill-after=10 30 find -H "$1" -mindepth 1 -type l -exec realpath -m -- {} + 2>/dev/null)" || return 1
+      while IFS= read -r t; do
+        case "${t##*/}" in devos-sandboxd.service*|devos-.service.d|service.d) return 1 ;; esac
+      done <<<"$r"
     fi
     shift
   done

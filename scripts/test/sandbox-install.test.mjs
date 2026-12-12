@@ -20,6 +20,7 @@ const REAL_RM = spawnSync("sh", ["-c", "command -v rm"], { encoding: "utf8" }).s
 const REAL_REALPATH = spawnSync("sh", ["-c", "command -v realpath"], { encoding: "utf8" }).stdout.trim();
 const REAL_DIRNAME = spawnSync("sh", ["-c", "command -v dirname"], { encoding: "utf8" }).stdout.trim();
 const REAL_MKTEMP = spawnSync("sh", ["-c", "command -v mktemp"], { encoding: "utf8" }).stdout.trim();
+const REAL_FIND = spawnSync("sh", ["-c", "command -v find"], { encoding: "utf8" }).stdout.trim();
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
 const SPAWN_LIMIT_MS = 45_000;
 // The installer runs under the real bash by its path, so a case may give it a PATH without bash (#447 low 3).
@@ -178,7 +179,9 @@ exec ${REAL_DIRNAME} "$@"
   writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
   // MKTEMP_KILLED (Codex PR464-r1 (3)): the unit's `mktemp` makes its file and is killed before it prints the name.
   writeFileSync(path.join(bin, "mktemp"), `#!/bin/sh\nif [ -n "$MKTEMP_KILLED" ]; then case "$*" in *devos-sandboxd.service.XXXXXXXX) ${REAL_MKTEMP} "$@" >/dev/null; exit 137 ;; esac; fi\nexec ${REAL_MKTEMP} "$@"\n`);
-  for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname", "rm", "mktemp"]) chmodSync(path.join(bin, f), 0o755);
+  // FIND_TMP_FAILS (Codex PR464-r2 (1)): the halt's search for a leftover unit temp file fails without printing anything.
+  writeFileSync(path.join(bin, "find"), `#!/bin/sh\nif [ -n "$FIND_TMP_FAILS" ]; then case "$*" in *"-print -quit") exit 1 ;; esac; fi\nexec ${REAL_FIND} "$@"\n`);
+  for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname", "rm", "mktemp", "find"]) chmodSync(path.join(bin, f), 0o755);
   if (env.ACTIVE) writeFileSync(path.join(dir, "active"), "");
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
@@ -1663,21 +1666,36 @@ test("w3-b2a (pre-review, low 5): a wants path the teardown cannot remove leaves
   assert.deepEqual(readdir(path.join(s.root, "builds")), []);
 });
 
-test("w3-b2a2 (Codex PR464-r1 (1)): the run never disables; an alias reached through a link outside the unit paths is left as it was", { timeout: 60_000 }, () => {
-  const s = setup({}, (p) => {
-    const d = path.join(p, "etc/systemd/system");
-    mkdirSync(d, { recursive: true });
-    mkdirSync(path.join(p, "opt"));
-    symlinkSync("/etc/systemd/system/devos-sandboxd.service", path.join(p, "opt/x"));
-    symlinkSync(path.join(p, "opt/x"), path.join(d, "sandbox-alias.service"));
-  });
-  assert.equal(s.r.status, 0, `${s.r.stdout}${s.r.stderr}`);
-  assert.match(s.r.stdout, /^sandboxd-install-staged agent=sha256:[0-9a-f]{64} egress=sha256:[0-9a-f]{64}\n$/);
-  assert.ok(!s.calls.some((c) => /^systemctl (disable|enable)/.test(c)), "no disable or enable");
-  assert.equal(readlinkSync(path.join(s.prefix, "etc/systemd/system/sandbox-alias.service")), path.join(s.prefix, "opt/x"));
-  assert.equal(readlinkSync(path.join(s.prefix, "opt/x")), "/etc/systemd/system/devos-sandboxd.service");
-  assert.ok(!existsSync(path.join(s.prefix, UNIT_REL)), "the staged unit is gone");
+test("w3-b2a2 (Codex PR464-r1 (1), PR464-r2 (2)): a link that leads to the unit through any chain fails `installed`; the run never disables", { timeout: 120_000 }, () => {
+  for (const [via, label] of [["opt/x", "through a link outside the unit paths"], ["opt/y", "through two outside links"]]) {
+    const s = setup({}, (p) => {
+      const d = path.join(p, "etc/systemd/system");
+      mkdirSync(d, { recursive: true });
+      mkdirSync(path.join(p, "opt"));
+      symlinkSync("/etc/systemd/system/devos-sandboxd.service", path.join(p, "opt/x"));
+      symlinkSync(path.join(p, "opt/x"), path.join(p, "opt/y"));
+      symlinkSync(path.join(p, via), path.join(d, "sandbox-alias.service"));
+    });
+    assert.equal(s.r.status, 1, `${label}: ${s.r.stdout}${s.r.stderr}`);
+    assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
+    assert.ok(!s.calls.some((c) => /^systemctl (stop|disable|daemon-reload|start|enable|restart)/.test(c)), `${label}: nothing stopped or changed`);
+    assert.equal(readlinkSync(path.join(s.prefix, "etc/systemd/system/sandbox-alias.service")), path.join(s.prefix, via), label);
+    assert.equal(readlinkSync(path.join(s.prefix, "opt/x")), "/etc/systemd/system/devos-sandboxd.service", label);
+    assert.ok(!existsSync(path.join(s.dir, "seen-unit")), `${label}: nothing staged`);
+  }
+  // A link in a unit path that leads elsewhere is not the unit's: a good run stages beside it and leaves it.
+  const ok = setup({}, (p) => { const d = path.join(p, "etc/systemd/system"); mkdirSync(d, { recursive: true }); symlinkSync("/dev/null", path.join(d, "other.service")); });
+  assert.equal(ok.r.status, 0, `${ok.r.stdout}${ok.r.stderr}`);
+  assert.equal(readlinkSync(path.join(ok.prefix, "etc/systemd/system/other.service")), "/dev/null");
+  assert.ok(!ok.calls.some((c) => /^systemctl (disable|enable)/.test(c)), "no disable or enable");
   assert.ok(!readFileSync(SCRIPT, "utf8").split("\n").some((l) => !/^\s*#/.test(l) && /\bdisable\b/.test(l)), "no line disables");
+});
+
+test("w3-b2a2 (Codex PR464-r2 (1)): the halt is unproved when the temp-file search itself fails", { timeout: 60_000 }, () => {
+  const s = setup({ MKTEMP_KILLED: "1", FIND_TMP_FAILS: "1" });
+  failedHalt(s, "unit", "halt-unproven", "temp search fails");
+  const src = readFileSync(SCRIPT, "utf8");
+  assert.ok(src.includes(`r="$(timeout --kill-after=10 30 find "\${UNIT%/*}" -mindepth 1 -maxdepth 1 -name 'devos-sandboxd.service.????????' -print -quit 2>/dev/null)" || return 1`), "the search's own status is checked");
 });
 
 test("w3-b2a2 (Codex PR464-r1 (3)): a unit `mktemp` killed before it printed its name fails `unit` and its file is still removed; the halt is proved", { timeout: 60_000 }, () => {
