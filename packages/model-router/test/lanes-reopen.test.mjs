@@ -1,6 +1,7 @@
 // M3.6-b1-ii-b acceptance tests (docs/modules/M3.6.md rules 14 and 17d): AT15, ADR-0012 AT12 (CR-c) offline.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import "./ensure-build-loop.mjs"; // builds @devos/build-loop first when its dist is missing (standalone test run, Codex PR466-r1)
 import * as L from "../dist/lanes.js";
 
 const { startNext, resume, contractReopened, contractApproved, LaneError } = L;
@@ -110,6 +111,14 @@ test("AT15 an unheld module takes a new task, its old task's ends are ignored, a
     assert.deepEqual(late.actions, []);
     assert.equal(late.lane, s1.lane);
   }
+  // A cancelling module takes only a run it has not seen as its end: an old task's seen run in a new task's history
+  // cannot complete the hold (Codex PR466-r1, rule 17b).
+  const cx = contractReopened(s1.lane, "a").lane;
+  assert.equal(cx.schedule.status.a, "cancelling");
+  const stale = runEnded(cx, t2, [failed("s1"), failed("r1")]);
+  assert.deepEqual(stale.actions, []);
+  assert.equal(stale.lane, cx);
+  assert.equal(runEnded(cx, t2, [failed("s1"), cancel("k9")]).lane.schedule.status.a, "held");
   // The seen bound counts runs across tasks: a held and unheld module's second task deadlocks when its end would pass it.
   const fresh = () => startNext(openPhase(project("p2"), { modules: [mod("a"), mod("b")] }, { lanes: 1 })).lane;
   const stops = (n) => Array.from({ length: n }, (_, i) => lim(i));

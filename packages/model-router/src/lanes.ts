@@ -270,6 +270,9 @@ export function runEnded(
   // A run cancelled because its contract was re-opened: its end only completes the hold (M3.2 rule 15), and the
   // module's task binding is released, so the task it runs once unheld is accepted (rule 17b).
   if (lane.schedule.status[moduleId] === "cancelling") {
+    // Only a run not yet seen can be the cancelled run's end: a seen run repeated in the history (an old task's, or a
+    // duplicate) is ignored, so it cannot complete the hold early (Codex PR466-r1, rule 17b).
+    if (Object.hasOwn(seenFor, lastId)) return freeze({ lane, actions: [] });
     const r = taskEnded(lane.schedule, moduleId, { kind: "failed" });
     const change = { schedule: r.schedule, lastRun: release(lane.lastRun, moduleId), seen };
     // A budget stop is project state whatever happens to the module that hit it (rule 13): a cancelled run that ended
