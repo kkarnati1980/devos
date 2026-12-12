@@ -18,8 +18,8 @@
   },
   "scripts": {
     "build": "pnpm --filter @devos/build-loop run build && tsc -p tsconfig.json",
-    "typecheck": "pnpm --filter @devos/build-loop run build && tsc -p tsconfig.json --noEmit",
-    "test": "pnpm --filter @devos/build-loop run build && tsc -p tsconfig.json && node --test \"test/*.test.mjs\""
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json && node --test \"test/*.test.mjs\""
   },
   "dependencies": {
     "@devos/build-loop": "workspace:*"
