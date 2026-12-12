@@ -11,3 +11,4 @@ coverage/
 .claude/worktrees/
 *.tsbuildinfo
 /packages/build-loop/dist.tmp-*/
+/packages/build-loop/dist.stale-*/

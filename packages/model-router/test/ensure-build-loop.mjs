@@ -26,7 +26,13 @@ if (!existsSync(built)) {
     execFileSync("pnpm", ["--filter", "@devos/build-loop", "exec", "tsc", "-p", "tsconfig.json", "--outDir", tmp], { cwd: loopDir, stdio: "inherit" });
     if (!existsSync(`${tmp}/index.js`)) throw new Error("@devos/build-loop compiled without dist/index.js");
     // One atomic rename publishes it. If `dist` already exists (peer won, or a peer tsc is writing there) the rename fails and we wait below.
-    if (!existsSync(dist)) { try { renameSync(tmp, dist); } catch { /* wait for the other builder */ } }
+    if (!existsSync(built)) {
+      // An interrupted earlier build can leave a `dist` without `index.js`. It holds nothing usable, so it is set aside (one rename) and replaced by the complete private build (PR474-r1, medium); a `dist` with `index.js` is never touched.
+      let stale = "";
+      if (existsSync(dist)) { stale = `${dist}.stale-${process.pid}`; try { renameSync(dist, stale); } catch { stale = ""; } }
+      try { renameSync(tmp, dist); } catch { /* a peer published first: wait for it below */ }
+      if (stale) rmSync(stale, { recursive: true, force: true });
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
