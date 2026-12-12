@@ -98,9 +98,42 @@ exit 0
   const prefix = path.join(dir, "root");
   mkdirSync(path.join(prefix, "run"), { recursive: true });
   // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default); ACL_RC makes it fail.
-  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\nprintf '%s' "$ACL_OUT"\n`);
-  // A fake systemctl that only logs: the staging half never calls it (every case checks the log has none).
-  writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\nexit 1\n`);
+  // With -s (the RuntimeDirectory's extended entries, Codex PR426-r2 (1)) it prints RUNDIR_ACL_OUT instead.
+  writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\n[ "$1" = -s ] && { printf '%s' "$RUNDIR_ACL_OUT"; exit 0; }\nprintf '%s' "$ACL_OUT"\n`);
+  // M3.1 w3-b2a: a fake systemctl. The unit is loaded while its file exists or it runs (\`active\` in the case directory;
+  // ACTIVE=1 seeds a running launcher). Each daemon-reload copies the unit and drop-in it would load (\`seen-unit\`,
+  // \`seen-dropin\`, first reload only). SYSTEMCTL_FAIL fails one verb. IS_ACTIVE / IS_ACTIVE_RC: the word and status the
+  // query ends with when the unit is not running (Codex PR458-r1 (1)). STICKY_STOP: \`stop\` exits 0 and the launcher keeps
+  // running. ACTIVE_AFTER_RELOAD: a dependency starts the launcher again at a reload once the unit file is gone (PR453-r1
+  // (1)). LOAD_STATE / LOAD_STATE_RC force the LoadState answer once the unit file is gone.
+  const unitF = path.join(dir, "root/etc/systemd/system/devos-sandboxd.service");
+  const dropF = path.join(dir, "root/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf");
+  writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
+echo "systemctl $*" >> "${log}"
+[ "$1" = "$SYSTEMCTL_FAIL" ] && exit 1
+U="${unitF}"; D="${dropF}"
+case "$1" in
+  is-active)
+    if [ -e "${dir}/active" ]; then echo active; exit 0; fi
+    printf '%s\\n' "\${IS_ACTIVE:-inactive}"; [ -n "$IS_ACTIVE_RC" ] && exit "$IS_ACTIVE_RC"; exit 3 ;;
+  show)
+    if [ ! -e "$U" ]; then
+      [ -n "$LOAD_STATE_RC" ] && exit "$LOAD_STATE_RC"
+      [ -n "$LOAD_STATE" ] && { printf '%s\\n' "$LOAD_STATE"; exit 0; }
+    fi
+    { [ -e "$U" ] || [ -e "${dir}/active" ]; } && echo loaded || echo not-found; exit 0 ;;
+  stop)
+    { [ -e "$U" ] || [ -e "${dir}/active" ]; } || exit 5
+    [ -n "$STICKY_STOP" ] && exit 0
+    rm -f "${dir}/active"; exit 0 ;;
+  daemon-reload)
+    if [ -e "$U" ] && [ ! -e "${dir}/seen-unit" ]; then cp "$U" "${dir}/seen-unit"; [ -e "$D" ] && cp "$D" "${dir}/seen-dropin"; fi
+    [ ! -e "$U" ] && [ -n "$ACTIVE_AFTER_RELOAD" ] && touch "${dir}/active"
+    exit 0 ;;
+  disable) rm -f "${path.join(dir, "root/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"; exit 0 ;;
+esac
+exit 1
+`);
   // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
   // (3): the window before STAGE names it). Every other call is the real mkdir.
   writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\n# MKDIR_KILLED (Codex PR442-r2): the build directory's mkdir is killed after it made the directory (exit 143, no signal to the installer; MKDIR_KILLED=group: the installer gets SIGTERM too, as from a process-group signal).\ncase "$*" in *"/builds/i-"*) [ -n "$MKDIR_KILLED" ] && case "$*" in *docker-config*) ;; *) [ "$MKDIR_KILLED" = group ] && kill -TERM "$PPID"; [ "$MKDIR_KILLED" = signal ] && kill -TERM $$; exit 143 ;; esac ;; esac\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\n# SWAP_AT=root-nl (Codex PR440-r3): the same swap, to a target whose name ends in a newline.\ncase "$SWAP_AT:$*" in "root-nl:-p "*/root/.devos/sandbox) mv "$R" "$R\n" && ln -s "$R\n" "$R" ;; esac\nexit 0\n`);
@@ -126,6 +159,7 @@ exec ${REAL_DIRNAME} "$@"
   // ignored survives it; one run with the signal at its default dies before removing anything.
   writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
   for (const f of ["docker", "getfacl", "systemctl", "mkdir", "realpath", "dirname", "rm"]) chmodSync(path.join(bin, f), 0o755);
+  if (env.ACTIVE) writeFileSync(path.join(dir, "active"), "");
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
@@ -145,7 +179,7 @@ exec ${REAL_DIRNAME} "$@"
     encoding: "utf8",
     timeout: SPAWN_LIMIT_MS,
     killSignal: "SIGKILL",
-    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl"), ...rest },
+    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl"), SYSTEMCTL: path.join(bin, "systemctl"), ...rest },
   });
   if (r.error) throw new Error(`installer run did not finish within ${SPAWN_LIMIT_MS} ms (${r.error.code ?? r.error.message}): ${JSON.stringify(env)}`);
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
@@ -160,11 +194,15 @@ function readdir(dir) {
 /** Nothing outside the install's own lock and root was made under the prefix: no unit, no socket directory, no `current`
  * link, and no build directory left (c2-b-ii-a-1b-i-v: at most the empty `builds` directory). */
 function nothingInstalled(s, label) {
-  assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
   assert.ok(["", "builds"].includes(readdir(s.root).join(",")), `${label}: ${readdir(s.root)}`);
   assert.deepEqual(readdir(path.join(s.root, "builds")), [], label);
-  assert.ok(!existsSync(path.join(s.prefix, "etc")), label);
-  assert.deepEqual(readdir(path.join(s.prefix, "run")), [], label);
+  // M3.1 w3-b2a: a run may stage the unit and drop-in and take them down again; no file or link is left under etc or run.
+  assert.deepEqual(filesUnder(path.join(s.prefix, "etc")), [], label);
+  assert.deepEqual(filesUnder(path.join(s.prefix, "run")), [], label);
+}
+/** Every file, link or other non-directory entry under `dir`, relative to it. */
+function filesUnder(dir) {
+  return existsSync(dir) ? spawnSync("find", [dir, "-mindepth", "1", "!", "-type", "d", "-printf", "%P\\n"], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean) : [];
 }
 
 test("c2-b-ii-a-1b-i-s: a good staging run builds from the pinned bases, pins the local digests, checks the catalogue and installs nothing", { timeout: 60_000 }, () => {
