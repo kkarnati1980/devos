@@ -306,16 +306,18 @@ unstage() {
   return 1
 }
 # Design note "The run owns the unit's name everywhere systemd looks, or touches nothing" (Codex PR463-r3): returns 0 only
-# when no entry whose name starts with the unit's (the unit, `devos-sandboxd.service.d`, a dependency link) exists in any
-# system unit path, at the top or one directory down. A path that is there but cannot be searched is not proof (`find`
+# when no entry whose name starts with the unit's (the unit, `devos-sandboxd.service.d`, a dependency link), and no link
+# whose target names the unit (an alias; `systemctl disable` removes links by name or by target, at any depth), exists at
+# any depth in any system unit path. A path that is there but cannot be searched is not proof (`find`
 # fails, or `-exec false` reports a match); a link at the top of a path is followed (`-H`, as for `/lib` -> `usr/lib`).
 unit_free() {
-  set -- "$P/etc/systemd/system.control" "$P/run/systemd/system.control" "$P/etc/systemd/system" "$P/run/systemd/system" "$P/run/systemd/transient" "$P/run/systemd/generator.early" \
+  set -- "$P/etc/systemd/system.control" "$P/run/systemd/system.control" "$P/etc/systemd/system.attached" \
+    "$P/run/systemd/system.attached" "$P/etc/systemd/system" "$P/run/systemd/system" "$P/run/systemd/transient" "$P/run/systemd/generator.early" \
     "$P/run/systemd/generator" "$P/run/systemd/generator.late" "$P/usr/local/lib/systemd/system" "$P/usr/lib/systemd/system" \
     "$P/lib/systemd/system"
   while [ "$#" -gt 0 ]; do
     if [ -e "$1" ] || [ -L "$1" ]; then
-      timeout --kill-after=10 30 find -H "$1" -maxdepth 2 -name 'devos-sandboxd.service*' -exec false {} + >/dev/null 2>&1 || return 1
+      timeout --kill-after=10 30 find -H "$1" \( -name 'devos-sandboxd.service*' -o -lname '*devos-sandboxd.service' \) -exec false {} + >/dev/null 2>&1 || return 1
     fi
     shift
   done

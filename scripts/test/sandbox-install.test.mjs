@@ -1532,6 +1532,11 @@ test("w3-b2a (Codex PR463-r1 (1), PR463-r2 (3)): an existing installation (a uni
     [{}, (p) => { const d = path.join(p, "usr/lib/systemd/system"); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "devos-sandboxd.service"), "vendor\n"); }, "a vendor unit file"],
     [{}, (p) => { const d = path.join(p, "usr/lib/systemd/system/devos-sandboxd.service.d"); mkdirSync(d, { recursive: true }); symlinkSync("usr/lib", path.join(p, "lib")); }, "an override directory reached through a linked /lib"],
     [{}, (p) => { const d = path.join(p, "run/systemd/generator.late/multi-user.target.wants"); mkdirSync(d, { recursive: true }); symlinkSync("/x", path.join(d, "devos-sandboxd.service")); }, "a generator's dependency link"],
+    // Pre-review of w3-b2a2 (medium): `systemctl disable` also removes an alias (a link whose target names the unit) and a
+    // link at any depth; (low) the two `system.attached` paths are unit paths too.
+    [{}, (p) => { const d = path.join(p, "etc/systemd/system"); mkdirSync(d, { recursive: true }); symlinkSync("/etc/systemd/system/devos-sandboxd.service", path.join(d, "sandbox-alias.service")); }, "a dangling alias link"],
+    [{}, (p) => { const d = path.join(p, "etc/systemd/system/a/b"); mkdirSync(d, { recursive: true }); symlinkSync("/x", path.join(d, "devos-sandboxd.service")); }, "a link three levels down"],
+    [{}, (p) => { const d = path.join(p, "run/systemd/system.attached/devos-sandboxd.service.d"); mkdirSync(d, { recursive: true }); }, "an override directory in system.attached"],
   ]) {
     const s = setup(env, pre);
     assert.equal(s.r.status, 1, label);
