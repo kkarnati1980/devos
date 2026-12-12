@@ -491,11 +491,17 @@ cleanup() {
     if [ "$BUILD_GONE" = 1 ]; then set -- "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD"
     else set -- "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD"; fi
     if d 60 rmi "$@" >/dev/null 2>&1; then :
-    elif [ "$HALTED" = 1 ]; then say "sandboxd-install-release-failed"; fi
+    elif [ "$HALTED" = 1 ]; then say "sandboxd-install-release-failed"; HALTED=2; fi
   fi
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
   # Design note "No line the installer prints can block" (pre-review low): the group's fd 2 also takes the shell's own
   # job-status line if `rm` alone is killed, which would otherwise be a blocking write with the signals ignored.
+  # Pre-review of the PR481-r1 fix (medium): after a proved halt the build directory is part of the release too, so its
+  # removal is time-limited and proved; a failure prints `release-failed` (once).
+  if [ "$HALTED" = 1 ] && [ -n "$STAGE" ]; then
+    { timeout --kill-after=5 120 rm -rf -- "$STAGE" && [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ]; } 2>/dev/null || say "sandboxd-install-release-failed"
+    return 0
+  fi
   [ -z "$STAGE" ] || { rm -rf "$STAGE"; } 2>/dev/null
 }
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
@@ -686,8 +692,10 @@ if [ "$MODE" = install ]; then
   points "$WANTS" "${UNIT#"$P"}" || fail enable
   same || fail start-exited
   trap '' INT TERM HUP
-  fsx ln -sT -- "builds/$BUILD" "$CUR" 2>/dev/null || fail current
+  # Pre-review (low): marked before the `ln`, so a link made by an `ln` killed at its limit is still the halt's to remove
+  # (the halt removes it only while it points at this build).
   CUR_MADE=1
+  fsx ln -sT -- "builds/$BUILD" "$CUR" 2>/dev/null || fail current
   points "$CUR" "builds/$BUILD" || fail current
   { same && own; } || fail start-exited
   HALT=0

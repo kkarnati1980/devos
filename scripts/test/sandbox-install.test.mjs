@@ -1754,6 +1754,16 @@ test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (3)): a failed release after a proved ha
   assert.ok(s.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), "the release was tried");
 });
 
+test("w3-b2b-1 (AT16w-1, pre-review of the PR481-r1 fix): a build directory that cannot be removed after a proved halt prints `sandboxd-install-release-failed`", { timeout: 60_000 }, () => {
+  const s = install({ SD_FAIL: "start" }, (p) => {
+    writeFileSync(path.join(path.dirname(p), "bin/rm"), `#!/bin/sh\ncase "$*" in "-rf -- "*/builds/i-*) exit 1 ;; esac\nexec /bin/rm "$@"\n`);
+    chmodSync(path.join(path.dirname(p), "bin/rm"), 0o755);
+  });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\nsandboxd-install-release-failed\n");
+  assert.equal(readdir(path.join(s.root, "builds")).length, 1);
+});
+
 test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (4)): by source, every filesystem command of the installing run and its halt is time-limited", () => {
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
   const halt = src.slice(src.indexOf("\nhalt() {"), src.indexOf("\n}\n", src.indexOf("\nhalt() {")));
