@@ -30,11 +30,12 @@ if (!existsSync(built)) {
     // Wait first: a live peer publishes `index.js` within seconds, so only a `dist` abandoned by an interrupted build is still index-less after 30 s (PR475-r1).
     for (let i = 0; i < 60 && existsSync(dist) && !existsSync(built); i++) await sleep(500);
     if (!existsSync(built)) {
-      // An interrupted earlier build can leave a `dist` without `index.js`. A valid `dist` is never touched (PR475-r2): a missing `dist` is published by one atomic rename; an existing index-less `dist` is completed by renaming this build's files in one at a time, `index.js` last by a no-replace hard link.
+      // An interrupted earlier build can leave a `dist` without `index.js`. A valid `dist` is never touched (PR475-r2): a missing `dist` is published by one atomic rename; an existing index-less `dist` is completed by renaming this build's files in one at a time (stale twins are replaced, which is intended; it stops as soon as `index.js` exists), `index.js` last by a no-replace hard link.
       if (!existsSync(dist)) { try { renameSync(tmp, dist); } catch { /* a peer published first: wait for it below */ } }
       if (existsSync(dist) && !existsSync(built)) {
         // Recovery of an index-less `dist` (PR477-r1): every compiled file of THIS build replaces its stale twin by one atomic rename (same compiler and sources, so a peer's copy has the same bytes; no reader sees a partial file and no stale declaration survives), then `index.js` is published LAST by hard-linking a private copy: `linkSync` never replaces, so a peer's completed `index.js` is never touched (EEXIST means it is done).
         for (const rel of readdirSync(tmp, { recursive: true })) {
+          if (existsSync(built)) break; // a peer finished: stop touching `dist` (PR477-r2)
           if (rel === "index.js" || statSync(`${tmp}/${rel}`).isDirectory()) continue;
           mkdirSync(dirname(`${dist}/${rel}`), { recursive: true });
           renameSync(`${tmp}/${rel}`, `${dist}/${rel}`);
