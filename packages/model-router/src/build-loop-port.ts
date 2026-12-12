@@ -32,6 +32,7 @@ interface BuildLoopApi {
   nextAssignments(input: Schedule): { schedule: Schedule; assignments: readonly Assignment[] };
   taskEnded(input: Schedule, moduleId: string, outcome: TaskOutcome): { schedule: Schedule; actions: readonly Action[] };
   hold(input: Schedule, moduleId: string): { schedule: Schedule; actions: readonly Action[] };
+  unhold(input: Schedule, moduleId: string): { schedule: Schedule; actions: readonly Action[] };
 }
 
 const SPECIFIER: string = "@devos/build-loop"; // a variable, so the compiler does not resolve the package's `dist`
@@ -41,3 +42,4 @@ export const createSchedule: BuildLoopApi["createSchedule"] = api.createSchedule
 export const nextAssignments: BuildLoopApi["nextAssignments"] = api.nextAssignments;
 export const taskEnded: BuildLoopApi["taskEnded"] = api.taskEnded;
 export const hold: BuildLoopApi["hold"] = api.hold;
+export const unhold: BuildLoopApi["unhold"] = api.unhold;
