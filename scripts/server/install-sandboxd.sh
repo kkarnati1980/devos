@@ -34,8 +34,8 @@
 # transaction.
 # M3.1 w3-b2b-1 (AT16w-1), design note "Staging is the default run; installing is asked for by name": all of the above is
 # the run with no argument. `--install` is the installing run: on a host with no installation it also asks the manager
-# (before staging), then publishes, loads, proves, enables and switches `current`, and halts on any failure after the
-# publish (see the transaction below). An upgrade over a previous install is w3-b2b-2's.
+# (before staging), then publishes, loads and proves the start, and halts on any failure after the publish (see the
+# transaction below); in w3-b2b-1a it then halts on purpose (`install-unfinished`), and enabling and `current` are w3-b2b-1b's. An upgrade over a previous install is w3-b2b-2's.
 # Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker,
 # with one exception: a caller's SHELLOPTS, BASH_XTRACEFD or BASH_ENV that is still exported after the drop below ends the
@@ -444,7 +444,8 @@ mkdir -p "$(dirname "$LOCK")" "$ROOT" 2>/dev/null || fail setup
 # every trailing newline, including newlines that belong to a name, so `realpath`'s answer is read with a sentinel byte
 # after it and compared with the literal path, its one newline and the sentinel, byte for byte. A target named with a
 # trailing newline then never matches the literal path.
-real_is() { local r; r="$(realpath -e "$1" 2>/dev/null && printf x)" || return 1; [ "$r" = "$2"$'\n'x ]; }
+# Codex PR484-r1 (2), pre-review of its fix: `realpath` goes through `ix` too (time-limited in the installing run).
+real_is() { local r; r="$(ix realpath -e "$1" 2>/dev/null && printf x)" || return 1; [ "$r" = "$2"$'\n'x ]; }
 real_is "$ROOT" "$ROOT" || fail setup
 # Pre-review of the PR440-r1 fix (low): the lock is never opened through a link, and opening it truncates nothing.
 [ ! -L "$LOCK" ] || fail setup

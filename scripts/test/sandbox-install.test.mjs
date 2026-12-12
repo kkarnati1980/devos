@@ -613,7 +613,7 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
       /^  printf '%s\\0%s\\0' "\$NEWB\/node" "\$NEWB\/app\/dist\/sandboxd-main\.js" \| timeout --kill-after=5 10 cmp -s - /.test(l) ||
       // Codex PR481-r1 (4), w3-b2b-1a: the drop-in text goes into a pipe to a time-limited `sh` that opens the temp file exclusively.
       /^  \{ printf '\[Service\]\\n.*\| fsx sh -c 'set -C; cat > "\$1"' sh "\$DROPIN_TMP" \\$/.test(l);
-    assert.ok(installRun || /\$\(realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l), l);
+    assert.ok(installRun || /\$\(ix realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l), l);
   }
   // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
   const calls = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\bdigest ghcr/.test(l));
@@ -1697,8 +1697,9 @@ test("w3-b2b-1a (AT16w-1a, Codex PR484-r1 (3)): a linked unit or drop-in directo
 test("w3-b2b-1a (AT16w-1a, Codex PR484-r1 (2)): by source, the staging steps after the lock are time-limited in the installing run", () => {
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
   assert.match(src, /\nix\(\) \{ if \[ "\$MODE" = install \]; then timeout --kill-after=5 30 "\$@"; else "\$@"; fi; \}\n/);
-  const after = src.slice(src.indexOf("flock -n 9"), src.indexOf('if [ "$MODE" = install ]; then\n  d 60 rmi')).split("\n").filter((l) => !/^\s*#/.test(l));
-  for (const l of after) for (const m of l.matchAll(/(^|[\s{(;&|!])(mkdir|chmod|od|tr|date)\s/g)) {
+  const after = [src.slice(src.indexOf("\nreal_is() {"), src.indexOf("\n", src.indexOf("\nreal_is() {") + 1)), src.slice(src.indexOf("flock -n 9"), src.indexOf('if [ "$MODE" = install ]; then\n  d 60 rmi'))].join("\n").split("\n").filter((l) => !/^\s*#/.test(l));
+  assert.ok(after.some((l) => /realpath/.test(l)), "real_is is checked");
+  for (const l of after) for (const m of l.matchAll(/(^|[\s{(;&|!])(mkdir|chmod|od|tr|date|realpath)\s/g)) {
     const pre = l.slice(0, m.index + m[1].length);
     assert.ok(/(\bix |\bfsx |timeout --kill-after=\d+ \d+ )$/.test(pre), l);
   }
