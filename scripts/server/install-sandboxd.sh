@@ -253,7 +253,7 @@ WANTS="$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"
 DROPIN="$P/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf"
 UNIT_TMP=""
 # Codex PR470-r1 (1), design note "The unit is published exclusively, and only a published unit is removed" (w3-b2a4):
-# UNIT_MINE is 1 only once this run's own link to its temp file was made at the unit path; UNIT_INO is that file's device
+# UNIT_MINE is 1 from just before this run links its temp file at the unit path; UNIT_INO is that file's device
 # and inode, read from the temp file this run made (never from the unit path).
 UNIT_MINE=0
 UNIT_INO=""
@@ -616,21 +616,23 @@ acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || 
 { [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ]; } || fail installed
 # Codex PR458-r2 (2): the unit's temp file is made by `mktemp` (a new regular file, created exclusively), so a directory
 # planted at a fixed `.tmp` path can never take `install`'s copy and be renamed into the unit's place. `install -T` writes
-# only that file, which is checked to be a regular file (not a link) before and after, then renamed over the unit.
+# only that file, which is checked to be a regular file (not a link) before and after, then published at the unit path by an exclusive hard link (below).
 { mkdir -p "$(dirname "$UNIT")"; } 2>/dev/null || fail unit
 UNIT_TMP="$(mktemp "$UNIT.XXXXXXXX" 2>/dev/null)" || fail unit
 # Codex PR470-r1 (1), design note "The unit is published exclusively, and only a published unit is removed": the unit is
 # published by `ln -T` (a hard link, made by link(2), which fails when any entry already has the name), never by a rename
 # over it, so an entry another process put at the unit path after the pre-stop check is never overwritten: the link fails
-# and the run fails `installed`. UNIT_INO is read from this run's temp file before the link, and UNIT_MINE is set only
-# once the link succeeded. The temp name is kept until the teardown, after the unit path: while it holds the file, the
+# and the run fails `installed`. UNIT_INO is read from this run's temp file before the link. The temp name is kept until the teardown, after the unit path: while it holds the file, the
 # file's inode can never be freed and given to another file, so an entry at the unit path with UNIT_INO is this run's
 # own file (systemd loads a unit only by its unit name, never a `.XXXXXXXX` name).
 { [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ] && install -T -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT_TMP" \
   && [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; } 2>/dev/null || fail unit
 UNIT_INO="$(stat -c %d:%i -- "$UNIT_TMP" 2>/dev/null)" && [ -n "$UNIT_INO" ] || fail unit
-{ ln -T -- "$UNIT_TMP" "$UNIT"; } 2>/dev/null || fail installed
+# Pre-review of this fix (low): UNIT_MINE is set before the link, so a signal that lands while a successful `ln` runs still
+# leaves the halt free to remove this run's file; a failed link stays safe, because the inode comparison then fails (the
+# temp name still holds UNIT_INO, so no other file can have it).
 UNIT_MINE=1
+{ ln -T -- "$UNIT_TMP" "$UNIT"; } 2>/dev/null || fail installed
 # Codex PR463-r2 (2), design note "An interim run loads nothing that names its build": no proof drop-in is written here.
 # The unit's one `ExecStart` runs `current` (AT16v), the last proved build, never this one, so a dependency, timer or
 # operator start of the loaded unit can run only what boot would run; the teardown then proves it stopped.
