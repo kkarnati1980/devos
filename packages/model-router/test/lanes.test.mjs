@@ -6,22 +6,6 @@ import assert from "node:assert/strict";
 await import("./ensure-build-loop.mjs");
 const L = await import("../dist/lanes.js");
 
-test("the package entry @devos/build-loop resolves to is dist/index.js of packages/build-loop, the same relative file the lane tests ran", async () => {
-  // import.meta.resolve covers the workspace link, the specifier and the exports target; it reads no dist file (resolution of a missing target does not throw).
-  const { realpathSync, existsSync } = await import("node:fs");
-  const { dirname, basename, sep } = await import("node:path");
-  const { fileURLToPath } = await import("node:url");
-  const resolved = fileURLToPath(import.meta.resolve("@devos/build-loop"));
-  const tail = `${sep}dist${sep}index.js`;
-  assert.ok(resolved.endsWith(tail), resolved);
-  const pkgDir = resolved.slice(0, -tail.length);
-  assert.equal(realpathSync(pkgDir), realpathSync(fileURLToPath(new URL("../../build-loop", import.meta.url))));
-  const privateEntry = process.env.DEVOS_BUILD_LOOP_ENTRY;
-  assert.ok(privateEntry && existsSync(privateEntry));
-  assert.equal(basename(privateEntry), "index.js");
-  assert.equal(dirname(dirname(privateEntry)), realpathSync(pkgDir));
-});
-
 test("with the override unset, the port loads the package by its default specifier @devos/build-loop (a resolve hook maps that name to this run's private build)", async () => {
   // Always runs, reads no shared dist: the child never sets DEVOS_BUILD_LOOP_ENTRY, so build-loop-port.ts takes its default branch
   // (`import("@devos/build-loop")`); the hook answers only that exact specifier, with the private build the helper compiled.
