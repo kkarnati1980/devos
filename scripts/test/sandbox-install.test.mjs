@@ -1670,6 +1670,9 @@ test("w3-b2b-1a (AT16w-1a, Codex PR481-r3 (2)): `--install` refuses an existing 
     assert.ok(!s.calls.some((c) => c.startsWith("docker")), `${label}: no Docker call`);
     assert.ok(lexists(path.join(s.prefix, "run/devos-sandbox")) || existsSync(path.join(s.prefix, "run/devos-sandbox")), `${label}: left as it was`);
   }
+  // The staging run keeps AT16s-i word for word: an empty RuntimeDirectory is not refused there.
+  const st = setup({}, (p) => mkdirSync(path.join(p, "run/devos-sandbox"), { recursive: true }));
+  assert.equal(st.r.status, 0, st.r.stderr);
 });
 
 test("w3-b2b-1a (AT16w-1a, Codex PR484-r1 (1)): a RuntimeDirectory left after the stop keeps the halt unproven", { timeout: 60_000 }, () => {
@@ -1782,6 +1785,9 @@ test("w3-b2b-1 (AT16w-1): a unit the manager holds, a `current` link, or a manag
   const cases = [
     ["a listed unit", { SD_LIST: "devos-sandboxd.service loaded active running x\n" }, () => {}],
     ["a held alias", { SD_HELD: "devos-sandboxd.socket" }, () => {}],
+    ["a held service", { SD_HELD: "devos-sandboxd.service" }, () => {}],
+    ["a held timer", { SD_HELD: "devos-sandboxd.timer" }, () => {}],
+    ["a held path", { SD_HELD: "devos-sandboxd.path" }, () => {}],
     ["a failed list-units", { SD_FAIL: "list-units" }, () => {}],
     ["a failed GetUnit", { SD_FAIL: "busctl" }, () => {}],
     ["a current link", {}, (p) => { mkdirSync(path.join(p, "root/.devos/sandbox"), { recursive: true }); symlinkSync("builds/old", path.join(p, "root/.devos/sandbox/current")); }],
