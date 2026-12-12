@@ -1466,7 +1466,7 @@ test("w3-b2a6 (AT16s, unchanged from main: \"makes no systemctl call\"): the scr
   assert.deepEqual(callers, [], "the manager reads run only in the installing run");
   assert.ok(!src.some((l) => /\b(daemon-reload|enable|disable|start|stop|reset-failed|install -T|ln -T|ln -sT|mktemp)\b/.test(l)), "1a-i loads, publishes, starts and enables nothing");
   // w3-b2b plan, design note "Ask the manager what it loaded; do not predict it": no walk of the unit paths at all.
-  assert.ok(!src.some((l) => /\b(unit_free|hop|UnitPath)\b|find -L/.test(l)), "no unit-path scan");
+  assert.ok(!src.some((l) => /\b(unit_free|hop|readlink|UnitPath)\b|find -L/.test(l)), "no unit-path scan");
 });
 
 test("w3-b2a5 (Codex PR463-r1 (1), PR463-r2 (3), PR463-r3, PR464-r1 (2)): an existing installation fails `installed` and is left exactly as it was", { timeout: 120_000 }, () => {
@@ -1620,6 +1620,8 @@ test("w3-b2b-1a-i (AT16w-1a-i): a unit the manager holds, a `current` link, or a
     ["a listed unit", { SD_LIST: "devos-sandboxd.service loaded active running x\n" }, () => {}],
     ["a held alias", { SD_HELD: "devos-sandboxd.socket" }, () => {}],
     ["a held timer", { SD_HELD: "devos-sandboxd.timer" }, () => {}],
+    ["a held service", { SD_HELD: "devos-sandboxd.service" }, () => {}],
+    ["a held path", { SD_HELD: "devos-sandboxd.path" }, () => {}],
     ["a failed list-units", { SD_FAIL: "list-units" }, () => {}],
     ["a failed GetUnit", { SD_FAIL: "busctl" }, () => {}],
     ["a current link", {}, (p) => { mkdirSync(path.join(p, "root/.devos/sandbox"), { recursive: true }); symlinkSync("builds/old", path.join(p, "root/.devos/sandbox/current")); }],

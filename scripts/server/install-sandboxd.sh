@@ -32,7 +32,7 @@
 # path or /run. The manager's reads (`list-units`, `GetUnit`), the unit-path scan (w3-b2a6, "The unit-path scan belongs to
 # the transaction it guards"), the stop, the unit, the load, the proof start and the halt all move to w3-b2b, as one locked
 # transaction.
-# M3.1 w3-b2b-1 (AT16w-1), design note "Staging is the default run; installing is asked for by name": all of the above is
+# M3.1 w3-b2b-1 (AT16w-1a-i), design note "Staging is the default run; installing is asked for by name": all of the above is
 # the run with no argument. `--install` is the installing run: on a host with no installation it also asks the manager
 # (before staging) and stages as the default run does. In w3-b2b-1a-i it then stops on purpose (`install-unfinished`)
 # before anything is published, so it makes no systemd change; the publish, the load, the proof start and the halt are
@@ -230,7 +230,7 @@ case "$_sbd_b" in :|::) ;; *) fail setup ;; esac
 case "${GLOBIGNORE+x}" in x) fail setup ;; esac
 unset -v _sbd_b _sbd_o _sbd_bo
 # M3.1 w3-b2b-1, design note "Staging is the default run; installing is asked for by name": no argument is the staging run
-# (AT16s and AT16s-i, unchanged); exactly `--install` is the installing run (AT16w-1); anything else fails `setup`.
+# (AT16s and AT16s-i, unchanged); exactly `--install` is the installing run (AT16w-1a-i); anything else fails `setup`.
 MODE=stage
 case "$#:${1-}" in 0:) ;; 1:--install) MODE=install ;; *) fail setup ;; esac
 
@@ -289,7 +289,7 @@ rundir_clear() {
   r="$(timeout --kill-after=10 30 find -H "$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>/dev/null)" || return 1
   [ -z "$r" ]
 }
-# M3.1 w3-b2b-1, the installing run (`--install`, AT16w-1): a first install on a host with no installation. Threat model
+# M3.1 w3-b2b-1, the installing run (`--install`, AT16w-1a-i): a first install on a host with no installation. Threat model
 # (design note "The installer's threat model is written down", M3.1): root on the DevOS host under the install lock; it
 # does not defend against another root process changing units, /run or /root/.devos while the lock is held. Every
 # systemctl and busctl call is time-limited, and every read is judged by its own status before it is compared.
@@ -343,7 +343,7 @@ command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 # nothing of its own to release and cannot leave a tag or a staged build behind whatever Docker answers.
 { [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
   && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && rundir_clear; } || fail installed
-# The installing run (AT16w-1) also refuses, before anything is staged, a `current` link left by an earlier install and
+# The installing run (AT16w-1a-i) also refuses, before anything is staged, a `current` link left by an earlier install and
 # any unit of the launcher's name the manager holds (`list-units --all` by pattern loads nothing; `GetUnit` resolves every
 # name a loaded unit holds, aliases included, and loads nothing; only systemd's NoSuchUnit answer passes).
 # w3-b2b-1a, design note "The installing run names everything before it makes it" (b), Codex PR481-r3 (2): the installing
