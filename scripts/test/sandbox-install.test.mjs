@@ -1675,7 +1675,7 @@ test("w3-b2b-1a-i (AT16w-1a-i, AT16v, Codex PR481-r3 (3)): a staging failure in 
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
   // Codex PR486-r1 (1): `rm` is the trap shell's own child (it inherits the ignored signals; no `timeout` or `sh` between),
   // bounded by a `sleep` watchdog.
-  assert.match(src, /\n  if \[ "\$MODE" = install \] && \[ -n "\$STAGE" \]; then\n(\s*#.*\n)*    _sbd_rc=1\n    _sbd_d=""\n    \{ rm -rf -- "\$STAGE" & _sbd_p=\$!; sleep 120 & _sbd_w=\$!; wait -n -p _sbd_d /);
+  assert.match(src, /\n  if \[ "\$MODE" = install \] && \[ -n "\$STAGE" \]; then\n(\s*#.*\n)*    _sbd_rc=1\n    _sbd_d=""\n    \{ rm -rf -- "\$STAGE" 8>&- 9>&- & _sbd_p=\$!; sleep 120 8>&- 9>&- & _sbd_w=\$!; wait -n -p _sbd_d /);
   const body = src.slice(src.indexOf('  if [ "$MODE" = install ] && [ -n "$STAGE" ]; then'), src.indexOf("    return 0\n  fi\n"));
   assert.ok(!/\btimeout\b|sh -c/.test(body.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")), "no process between the trap shell and rm");
 });

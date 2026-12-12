@@ -390,7 +390,7 @@ cleanup() {
     # other is killed, and both are reaped before the check.
     _sbd_rc=1
     _sbd_d=""
-    { rm -rf -- "$STAGE" & _sbd_p=$!; sleep 120 & _sbd_w=$!; wait -n -p _sbd_d "$_sbd_p" "$_sbd_w"; if [ "$_sbd_d" = "$_sbd_p" ]; then kill -KILL "$_sbd_w"; else kill -KILL "$_sbd_p"; fi; wait "$_sbd_p"; _sbd_rc=$?; wait "$_sbd_w"; } 2>/dev/null >/dev/null
+    { rm -rf -- "$STAGE" 8>&- 9>&- & _sbd_p=$!; sleep 120 8>&- 9>&- & _sbd_w=$!; wait -n -p _sbd_d "$_sbd_p" "$_sbd_w"; if [ "$_sbd_d" = "$_sbd_p" ]; then kill -KILL "$_sbd_w"; else kill -KILL "$_sbd_p"; fi; wait "$_sbd_p"; _sbd_rc=$?; wait "$_sbd_w"; } 2>/dev/null >/dev/null
     { [ "$_sbd_rc" = 0 ] && [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ]; } || say "sandboxd-install-release-failed"
     return 0
   fi
