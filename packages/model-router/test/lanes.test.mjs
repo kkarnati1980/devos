@@ -1,6 +1,7 @@
 // M3.6-b1-ii-a acceptance tests (docs/modules/M3.6.md rules 11–13c, 15, 17–17c, 17e, 17f): AT11, AT12, AT14, ADR-0012 AT12 (CR-c) offline.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import "./ensure-build-loop.mjs"; // builds @devos/build-loop first when its dist is missing (standalone test run)
 import * as L from "../dist/lanes.js";
 
 const { startNext, resume, setPreflight, LaneError } = L;
