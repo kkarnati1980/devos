@@ -123,16 +123,24 @@ case "$1" in
     fi
     # Pre-review of w3-b2a (low): once the staged unit was loaded and its file is gone, a launcher a dependency started
     # again reads \`not-found\` while it runs (as on real systemd), so only the stop proof can catch it.
-    { [ -e "$U" ] || { [ -e "${dir}/active" ] && [ ! -e "${dir}/seen-unit" ]; }; } && echo loaded || echo not-found; exit 0 ;;
+    # Codex PR463-r1 (2): a unit systemd loaded stays loaded, its file gone or not, until a reload succeeds.
+    { [ -e "$U" ] || { [ -e "${dir}/seen-unit" ] && [ ! -e "${dir}/reloaded" ]; } || { [ -e "${dir}/active" ] && [ ! -e "${dir}/seen-unit" ]; }; } && echo loaded || echo not-found; exit 0 ;;
   start|enable|restart) exit 1 ;;
   stop)
     { [ -e "$U" ] || [ -e "${dir}/active" ]; } || exit 5
     [ -n "$STICKY_STOP" ] && exit 0
     rm -f "${dir}/active"; exit 0 ;;
   daemon-reload)
+    # FAIL_LATE_RELOAD: only a reload after the staged unit was loaded and its file removed fails.
+    [ -n "$FAIL_LATE_RELOAD" ] && [ ! -e "$U" ] && [ -e "${dir}/seen-unit" ] && exit 1
     # KILL_AT_RELOAD: SIGTERM to the installer during the reload that loads the staged unit and drop-in.
     if [ -n "$KILL_AT_RELOAD" ] && [ -e "$U" ] && [ ! -e "${dir}/seen-unit" ]; then cp "$U" "${dir}/seen-unit"; kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1; exit 0; fi
-    if [ -e "$U" ] && [ ! -e "${dir}/seen-unit" ]; then cp "$U" "${dir}/seen-unit"; [ -e "$D" ] && cp "$D" "${dir}/seen-dropin"; fi
+    if [ -e "$U" ] && [ ! -e "${dir}/seen-unit" ]; then
+      cp "$U" "${dir}/seen-unit"; [ -e "$D" ] && cp "$D" "${dir}/seen-dropin"
+      # WANTS_STUCK: a non-empty directory appears at the wants path once the staged unit is loaded, so \`rm -f\` fails there.
+      [ -n "$WANTS_STUCK" ] && mkdir -p "${path.join(dir, "root/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service/x")}"
+    fi
+    [ ! -e "$U" ] && [ -e "${dir}/seen-unit" ] && touch "${dir}/reloaded"
     [ ! -e "$U" ] && [ -n "$ACTIVE_AFTER_RELOAD" ] && touch "${dir}/active"
     exit 0 ;;
   disable) rm -f "${path.join(dir, "root/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")}"; exit 0 ;;
@@ -768,7 +776,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${DROPIN_TMP@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${INSTALLED@a}${LC_ALL@a}${LOCK@a}${NEWB@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${rc@a}${s@a}${stop_ok@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${DROPIN_TMP@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${INSTALLED@a}${LC_ALL@a}${LOCK@a}${NEWB@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1482,6 +1490,8 @@ test("w3-b2a: a good run proves the stop, stages the unit and the proof drop-in,
   assert.deepEqual(sys(s), [
     "systemctl show -p LoadState --value devos-sandboxd",
     "systemctl is-active devos-sandboxd",
+    "systemctl show -p LoadState --value devos-sandboxd",
+    "systemctl is-active devos-sandboxd",
     "systemctl daemon-reload",
     "systemctl show -p LoadState --value devos-sandboxd",
     "systemctl stop devos-sandboxd",
@@ -1494,27 +1504,43 @@ test("w3-b2a: a good run proves the stop, stages the unit and the proof drop-in,
   nothingInstalled(s, "good");
 });
 
-test("w3-b2a: a running launcher is stopped and the stop proved before anything is staged", { timeout: 60_000 }, () => {
-  const s = setup({ ACTIVE: "1" });
-  staged(s, "running");
-  const calls = sys(s);
-  assert.ok(calls.indexOf("systemctl stop devos-sandboxd") >= 0 && calls.indexOf("systemctl stop devos-sandboxd") < calls.indexOf("systemctl daemon-reload"), calls.join("\n"));
-  nothingInstalled(s, "running");
+test("w3-b2a (Codex PR463-r1 (1)): an existing installation (a unit file, a wants link, a loaded or running launcher) fails `installed` and is left exactly as it was", { timeout: 120_000 }, () => {
+  const seedUnit = (prefix) => { mkdirSync(path.join(prefix, path.dirname(UNIT_REL)), { recursive: true }); writeFileSync(path.join(prefix, UNIT_REL), "old unit\n"); };
+  const seedWants = (prefix) => { const w = path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"); mkdirSync(path.dirname(w), { recursive: true }); symlinkSync("/etc/systemd/system/devos-sandboxd.service", w); };
+  for (const [env, pre, label] of [
+    [{ ACTIVE: "1" }, () => {}, "a running launcher"],
+    [{}, seedUnit, "a unit file"],
+    [{ ACTIVE: "1" }, (p) => { seedUnit(p); seedWants(p); }, "an enabled, running install"],
+    [{}, seedWants, "a wants link"],
+  ]) {
+    const s = setup(env, pre);
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stdout, "", label);
+    assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
+    assert.ok(!s.calls.some((c) => /^systemctl (stop|disable|daemon-reload|start|enable|restart)/.test(c)), `${label}: nothing stopped or changed`);
+    if (env.ACTIVE) assert.ok(existsSync(path.join(s.dir, "active")), `${label}: still running`);
+    if (existsSync(path.join(s.prefix, UNIT_REL))) assert.equal(readFileSync(path.join(s.prefix, UNIT_REL), "utf8"), "old unit\n", label);
+    if (label.includes("wants") || label.includes("enabled")) assert.equal(readlinkSync(path.join(s.prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")), "/etc/systemd/system/devos-sandboxd.service", label);
+    assert.ok(!existsSync(path.join(s.dir, "seen-unit")), `${label}: nothing staged`);
+    assert.deepEqual(readdir(path.join(s.root, "builds")), [], `${label}: build released`);
+  }
 });
 
-test("w3-b2a (Codex PR458-r1 (1)): an `is-active` answer counts only with its own status; a stop that is not proved fails `stop`, stages nothing and halts unproven", { timeout: 120_000 }, () => {
+test("w3-b2a (Codex PR458-r1 (1)): an `is-active` answer counts only with its own status; a launcher not proved down fails `installed` and stages nothing", { timeout: 120_000 }, () => {
   const cases = [
-    [{ ACTIVE: "1", STICKY_STOP: "1" }, "stop exits 0, the launcher keeps running"],
-    [{ ACTIVE: "1", IS_ACTIVE_RC: "124" }, "inactive, then timed out"],
-    [{ ACTIVE: "1", IS_ACTIVE: "failed", IS_ACTIVE_RC: "137" }, "failed, then killed"],
-    [{ ACTIVE: "1", IS_ACTIVE_RC: "1" }, "inactive with status 1"],
-    [{ ACTIVE: "1", IS_ACTIVE_RC: "0" }, "inactive with status 0"],
+    [{ IS_ACTIVE_RC: "124" }, "inactive, then timed out"],
+    [{ IS_ACTIVE: "failed", IS_ACTIVE_RC: "137" }, "failed, then killed"],
+    [{ IS_ACTIVE_RC: "1" }, "inactive with status 1"],
+    [{ IS_ACTIVE_RC: "0" }, "inactive with status 0"],
     [{ IS_ACTIVE: "activating" }, "activating"],
     [{ SYSTEMCTL_FAIL: "is-active" }, "no answer"],
+    [{ SYSTEMCTL_FAIL: "show" }, "no LoadState answer"],
   ];
   for (const [env, label] of cases) {
     const s = setup(env);
-    failedHalt(s, "stop", "halt-unproven", label);
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
+    assert.ok(!s.calls.some((c) => /^systemctl (stop|disable|daemon-reload|start|enable)/.test(c)), label);
     assert.ok(!existsSync(path.join(s.dir, "seen-unit")), `${label}: nothing loaded`);
     assert.deepEqual(filesUnder(path.join(s.prefix, "etc")), [], label);
     assert.deepEqual(filesUnder(path.join(s.prefix, "run")), [], label);
@@ -1553,9 +1579,14 @@ test("w3-b2a (Codex PR458-r1 (2), PR458-r2 (2)): the unit and drop-in temp files
 });
 
 test("w3-b2a: a failure after the drop-in is written halts; a proved halt releases the build, an unproved one keeps it and its tags", { timeout: 120_000 }, () => {
+  // Codex PR463-r1 (2): a halt whose reload failed is never proved, whatever the files and LoadState say.
   const s = setup({ SYSTEMCTL_FAIL: "daemon-reload" });
-  failedHalt(s, "daemon-reload", "halted", "reload fails");
-  nothingInstalled(s, "reload fails");
+  failedHalt(s, "daemon-reload", "halt-unproven", "reload fails");
+  assert.deepEqual(readdir(path.join(s.root, "builds")), [buildId(s)], "reload fails: the build is kept");
+  const late = setup({ FAIL_LATE_RELOAD: "1" });
+  assert.equal(late.r.status, 1, "the teardown's reload fails");
+  assert.equal(late.r.stderr, "sandboxd-install-failed halt-unproven\n", "the teardown's reload fails");
+  assert.deepEqual(readdir(path.join(late.root, "builds")), [buildId(late)], "the teardown's reload fails: the build is kept");
   for (const [env, label] of [
     [{ ACTIVE_AFTER_RELOAD: "1" }, "a dependency starts the launcher at the teardown's reload"],
     [{ LOAD_STATE: "loaded" }, "the unit stays loaded"],
@@ -1589,7 +1620,9 @@ test("w3-b2a (pre-review, medium 1): a signal while the staged unit is loaded ha
   assert.deepEqual(src.slice(i - 2, i), ["trap '' INT TERM HUP", "HALT=0"], "signals ignored before HALT is cleared");
 });
 
-test("w3-b2a (pre-review, low 5): a wants path that cannot be removed fails `unit` and the halt is not proved", { timeout: 60_000 }, () => {
-  const s = setup({}, (prefix) => mkdirSync(path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service/x"), { recursive: true }));
-  failedHalt(s, "unit", "halt-unproven", "stuck wants path");
+test("w3-b2a (pre-review, low 5): a wants path the teardown cannot remove leaves the halt unproved and keeps the build", { timeout: 60_000 }, () => {
+  const s = setup({ WANTS_STUCK: "1" });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed halt-unproven\n");
+  assert.deepEqual(readdir(path.join(s.root, "builds")), [buildId(s)]);
 });

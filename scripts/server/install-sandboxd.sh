@@ -109,7 +109,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${DROPIN_TMP@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${INSTALLED@a}${LC_ALL@a}${LOCK@a}${NEWB@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${rc@a}${s@a}${stop_ok@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${DROPIN_TMP@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${INSTALLED@a}${LC_ALL@a}${LOCK@a}${NEWB@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -286,16 +286,18 @@ stopped() {
 # removals and a positive `not-found` LoadState all hold (Codex PR450-r3 (2), PR453-r3 (1)). Returns 0 only then.
 # No glob is used (a caller's `failglob` is refused at start-up, but no removal here depends on it).
 unstage() {
-  local stop_ok=0 load rc
+  local stop_ok=0 load rc rl=1
   stopped && stop_ok=1
   sc disable devos-sandboxd
   { rm -f "$UNIT" "$WANTS" "$DROPIN" ${DROPIN_TMP:+"$DROPIN_TMP"} ${UNIT_TMP:+"$UNIT_TMP"}; } 2>/dev/null
-  sc daemon-reload
+  # Codex PR463-r1 (2): the reads below prove the halt only after a reload that succeeded; a failed or timed-out reload
+  # leaves systemd's cached unit (and its drop-in's ExecStart) in place, whatever the files on disk say.
+  if sc daemon-reload; then rl=0; fi
   load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)"; rc=$?
   [ "$rc" = 0 ] || load=unanswered
   if [ "$stop_ok" = 1 ]; then down || stop_ok=0; fi
   if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
-     && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] && [ "$load" = not-found ]; then
+     && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] && [ "$rl" = 0 ] && [ "$load" = not-found ]; then
     INSTALLED=0
     return 0
   fi
@@ -479,6 +481,12 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 
 # M3.1 w3-b2a (split plan replacing #458): the stop, proved; the unit staged by `mktemp` + `install -T`; the proof drop-in
 # staged by `mktemp`. From the stop on, every failure halts (HALT=1).
+# Codex PR463-r1 (1): until w3-b2b brings the proof start and the put-back, the interim run never touches an existing
+# installation. A unit file or wants link, or a launcher systemd still has loaded or running, fails `installed` before the
+# stop, with nothing stopped, removed or written (AT16s: installed files are left untouched).
+{ [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ]; } || fail installed
+pre="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)" || fail installed
+[ "${pre//[^a-z-]/}" = not-found ] && down || fail installed
 HALT=1
 stopped || fail stop
 # Decision B (AT16b): the RuntimeDirectory, if it is left, carries no extended ACL entry, and `/run` still has no default ACL.
