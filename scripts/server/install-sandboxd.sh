@@ -21,9 +21,17 @@
 # (M3.1, after PR434-r3): the staging directory is this install's own build directory, `/root/.devos/sandbox/builds/<build>`
 # (node, app, catalogue.json), made new and never over a live one; the unit runs `/root/.devos/sandbox/current`, the link
 # c2-b-ii-a-1b-i-w switches to a build only after its start proof.
-# Until c2-b-ii-a-1b-i-w merges, the script stops there: it touches no systemd unit, no installed file and no `current`
-# link, prints `sandboxd-install-staged agent=<digest> egress=<digest>` and exits 0, and its EXIT trap removes the build
-# directory, the extraction container and this install's own tags (nothing ever ran from them).
+# M3.1 w3-b2a (design note "An interim run loads nothing that names its build"): the launcher's build tag is released (one
+# `rmi` that exits 0), a host with any installation (any entry named for the unit in any path the manager's own
+# `UnitPath` names, a unit systemd has loaded or running) is refused (`installed`), then the stop is proved (`down`: an `is-active` answer counts only with its own
+# status) and the unit alone is staged by `mktemp` + `install -T` and loaded. No drop-in is written (the proof drop-in
+# naming a build is w3-b2b's, written right before its proof start), and the unit runs only `current`, the last proved
+# build (AT16v), so nothing loaded can run this unproved build. systemd's own view of the loaded unit must be this run's
+# file alone (FragmentPath, no DropInPaths, no other Names; else `unit-foreign`, w3-b2a3). The run then takes the unit down again by the halt's own proved
+# teardown (stop proved after the last reload, every file gone, LoadState `not-found`); it never starts or enables anything
+# and never touches `current`. On a proved teardown it prints `sandboxd-install-staged agent=<digest> egress=<digest>` and
+# exits 0; an unproved teardown fails `halt-unproven`. Nothing can have run from this install, so its build directory and
+# tags are always released. Every failure from the stop on prints its line and then halts (`-halted` or `-halt-unproven`).
 # Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker,
 # with one exception: a caller's SHELLOPTS, BASH_XTRACEFD or BASH_ENV that is still exported after the drop below ends the
@@ -33,7 +41,7 @@
 # (`BASH_FUNC_<name>%%`) ends the run like a still-exported SHELLOPTS (exit 1, no line, no child), and any shell option that a
 # clean `bash` run would not have (`$SHELLOPTS` other than the one clean string, a `$BASHOPTS` entry outside the allow-list,
 # or GLOBIGNORE set) fails `setup` before any child runs. Nothing is reset: the run refuses and names `setup`.
-# SANDBOXD_PREFIX, DOCKER and GETFACL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
+# SANDBOXD_PREFIX, DOCKER, GETFACL and SYSTEMCTL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
 # Pre-review 2 of the PR458-r2 fix (high), design note "A caller's function never runs in place of the installer's own
@@ -105,7 +113,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${SELF_DIR@a}${SRC@a}${STAGE@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${up@a}${ups@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -172,7 +180,10 @@ trap '' PIPE
 # low). Fixed lines stay best effort.
 say() { { timeout --kill-after=1 5 printf '%s\n' "$1" >&8; } 2>/dev/null || true; }
 # Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
-fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; exit 1; }
+# M3.1 w3-b2a: from the stop on (HALT=1), every failure runs the halt after its own line (design note "A failed install
+# never starts anything", AT16b).
+HALT=0
+fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; [ "$HALT" = 0 ] || halt; exit 1; }
 # Design note "One boundary for signals, one rule for paths" (a), after Codex PR437-r3 (1) and PR442-r1: the failing trap is
 # armed as the script's first action after the imported-function refusal, before any path, variable or environment step and before the lock, so no step of the installer runs outside a trap that prints a
 # fixed line. It is never held or re-armed (design note "Cleanup is named before the step that makes it, and runs where
@@ -224,6 +235,7 @@ readonly NODE_ALPINE='node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e
 P="${SANDBOXD_PREFIX:-}"
 DOCKER="${DOCKER:-docker}"
 GETFACL="${GETFACL:-getfacl}"
+SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 # Pre-review of the #442 replacement (nit 5): a killed `dirname` must not turn the repository into `/`; every command
 # substitution here is checked by the installer itself (a substitution's subshell does not inherit the failing trap).
 SELF_DIR="$(dirname "${BASH_SOURCE[0]}")" || fail setup
@@ -232,6 +244,14 @@ REPO="$(cd "$SELF_DIR/../.." && pwd)" || fail setup
 ROOT="$P/root/.devos/sandbox"
 # Pre-review 1 (low): the lock lives in root's own directory, never in the world-writable /run/lock.
 LOCK="$P/root/.devos/sandboxd-install.lock"
+# M3.1 w3-b2a: the launcher's socket, its unit, the unit's wants link and the runtime proof drop-in (w3-b2b writes it;
+# w3-b2a only refuses a host that has one).
+SOCKET="$P/run/devos-sandbox/sandbox.sock"
+RUNDIR="$P/run/devos-sandbox"
+UNIT="$P/etc/systemd/system/devos-sandboxd.service"
+WANTS="$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"
+DROPIN="$P/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf"
+UNIT_TMP=""
 # Codex PR424-r1 (3), design note "The installer and the launcher name one daemon": every Docker call here uses the
 # endpoint the launcher's driver pins (host.ts `DOCKER_HOST`), with an empty client configuration (no saved context, no
 # injected proxies), so the images are built, inspected and tagged on the daemon the launcher runs them from. The test's
@@ -245,6 +265,138 @@ export DOCKER_HOST="unix:///var/run/docker.sock"
 
 # Runs a Docker call with a time limit; its output is never printed (it could quote image config).
 d() { local t="$1"; shift; timeout --kill-after=10 "$t" "$DOCKER" "$@"; }
+sc() { timeout --kill-after=10 120 "$SYSTEMCTL" "$@" >/dev/null 2>&1; }
+# M3.1 w3-b2a (Codex PR458-r1 (1), design note "A guard is armed, and a read is checked, before the step it guards"): the
+# stop is proved by one function. An `is-active` answer counts only with its own exit status (3, or 4 for a unit systemd
+# does not know, with `inactive` or `failed`). A query that timed out or was killed (124, 137) or failed in any other way
+# is unproved, even when it printed a word first.
+down() {
+  local s rc
+  s="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null)"; rc=$?
+  case "$rc:$s" in 3:inactive|3:failed|4:inactive|4:failed) return 0 ;; *) return 1 ;; esac
+}
+# A unit proved down needs no stop, loaded or not; otherwise `stop` must leave it inactive or failed.
+# Codex PR468-r1 (2): a unit proved down is never sent `stop`, loaded or not: a stop job on an inactive unit still
+# propagates to every unit bound to it (`PartOf=`, `BindsTo=`, `Requires=` in another unit's own file), so it could stop
+# a service this run never touched. Only a unit not proved down is stopped, and the stop is then proved.
+stopped() {
+  if down; then return 0; fi
+  sc stop devos-sandboxd || return 1
+  down
+}
+# Design note "A failed install never starts anything" (AT16b), as 1b-i-w keeps it: the unit is stopped and the unit and
+# its temp file are removed (w3-b2a writes no drop-in, and never removes one it did not write).
+# Design note "The teardown undoes only what this run did, by names it fixed before acting" (Codex PR464-r1 (1), (3)): the
+# run never enables, so it never disables (`systemctl disable` removes any link whose name or target names the unit, also
+# one reached through a link outside the unit paths, which is not this run's); the wants link is only proved absent. A unit
+# temp file whose `mktemp` was killed before it printed its name is still removed: `unit_free` proved no entry named for the
+# unit existed before the stop, so every `devos-sandboxd.service.XXXXXXXX` file left in the unit's directory is this run's.
+# The stop is proved a second time after the last reload (Codex PR453-r1 (1)); the halt is proved only when that proof,
+# the removals and a positive `not-found` LoadState all hold (Codex PR450-r3 (2), PR453-r3 (1)). Returns 0 only then.
+# No glob is used (a caller's `failglob` is refused at start-up, but no removal here depends on it).
+unstage() {
+  local stop_ok=0 load rc rl=1
+  stopped && stop_ok=1
+  { rm -f "$UNIT" ${UNIT_TMP:+"$UNIT_TMP"}; } 2>/dev/null
+  if [ -d "${UNIT%/*}" ]; then
+    timeout --kill-after=10 30 find -H "${UNIT%/*}" -mindepth 1 -maxdepth 1 -type f -name 'devos-sandboxd.service.????????' -delete >/dev/null 2>&1
+  fi
+  # Codex PR463-r1 (2): the reads below prove the halt only after a reload that succeeded; a failed or timed-out reload
+  # leaves systemd's cached unit in place, whatever the files on disk say.
+  if sc daemon-reload; then rl=0; fi
+  load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)"; rc=$?
+  [ "$rc" = 0 ] || load=unanswered
+  if [ "$stop_ok" = 1 ]; then down || stop_ok=0; fi
+  # Codex PR463-r3 (3): the unit's temp file, if one is still named, is proved gone too. Codex PR468-r2 (1): no entry is
+  # left at the socket path (it was proved absent before the stop; systemd removes the RuntimeDirectory with the stop), and
+  # one that is there is never removed, only reported unproved.
+  if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
+     && { [ -z "$UNIT_TMP" ] || { [ ! -e "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; }; } && [ "$rl" = 0 ] && [ "$load" = not-found ] \
+     && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && tmp_gone; then
+    return 0
+  fi
+  return 1
+}
+# Codex PR464-r2 (1): no `devos-sandboxd.service.XXXXXXXX` entry is left in the unit's directory, proved by a search that
+# itself succeeded (a `find` that fails or times out is not proof, whatever it printed).
+tmp_gone() {
+  local r
+  [ -e "${UNIT%/*}" ] || [ -L "${UNIT%/*}" ] || return 0
+  r="$(timeout --kill-after=10 30 find -H "${UNIT%/*}" -mindepth 1 -maxdepth 1 -name 'devos-sandboxd.service.????????' -print -quit 2>/dev/null)" || return 1
+  [ -z "$r" ]
+}
+# Design note "The run owns the unit's name everywhere systemd looks, or touches nothing" (Codex PR463-r3): returns 0 only
+# when no entry whose name starts with the unit's (the unit, `devos-sandboxd.service.d`, a dependency link), and no link
+# whose target names the unit (an alias; `systemctl disable` removes links by name or by target, at any depth), exists at
+# any depth in any system unit path. A path that is there but cannot be searched is not proof (`find`
+# fails, or `-exec false` reports a match); every link is followed (`-L`: a linked path such as `/lib` -> `usr/lib`, and a
+# linked directory inside a path, as systemd follows a linked `.wants` directory); a link loop makes `find` fail.
+# Codex PR464-r1 (2): the prefix drop-in directories systemd also merges into this unit (`devos-.service.d`, and
+# `service.d` for every service) count as entries named for the unit, so an override there is refused too.
+# Codex PR464-r2 (2): a link is judged by where it finally leads, not by its own target text: every link in a unit path is
+# resolved to its last component (`realpath -m`, through any chain of links, inside or outside the unit paths), and one
+# that ends at a name of the unit (another service name that would load the staged file) fails `installed` too. A
+# resolution that fails or times out is not proof. Pre-review of the PR464-r2 fix (low): the walk follows linked
+# directories too (`-L`, as systemd does for a linked `.wants` directory), and every entry, not only links, is resolved,
+# so an entry named for the unit inside a linked directory is found; a link loop makes `find` fail, which is not proof.
+# Codex PR464-r3 (1), design note "The unit paths are systemd's own answer" (w3-b2a3): the paths searched are the ones
+# the running manager itself loads units from (`systemctl show -p UnitPath`, the Manager's `UnitPath` property, which
+# includes every directory a `SYSTEMD_UNIT_PATH` in its own environment adds), never a list written here. An answer that
+# is missing, empty (no path), failed or timed out, or holds any entry that is not an absolute path (a path with a space
+# would split into one), is not proof.
+unit_free() {
+  local r t up ups
+  up="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p UnitPath --value 2>/dev/null)" || return 1
+  case "$up" in *$'\n'*|*$'\t'*) return 1 ;; esac
+  IFS=' ' read -r -a ups <<<"$up" || return 1
+  [ "${#ups[@]}" -gt 0 ] || return 1
+  # Codex PR468-r1 (1): the unit's own directory is always searched too, whatever the manager answers, because the halt
+  # removes every `devos-sandboxd.service.XXXXXXXX` file there: none may exist before this run.
+  set -- "${ups[@]}" "${UNIT%/*}"
+  for t in "$@"; do case "$t" in /*) ;; *) return 1 ;; esac; done
+  while [ "$#" -gt 0 ]; do
+    if [ -e "$1" ] || [ -L "$1" ]; then
+      timeout --kill-after=10 30 find -L "$1" \( -name 'devos-sandboxd.service*' -o -name 'devos-.service.d' -o -name 'service.d' \) -exec false {} + >/dev/null 2>&1 || return 1
+      # Re-review of the pre-review fix (low): under `-L` a link's own target text is tested only when it is broken, so the
+      # alias test by target text keeps its own walk without `-L`.
+      timeout --kill-after=10 30 find -H "$1" -lname '*devos-sandboxd.service' -exec false {} + >/dev/null 2>&1 || return 1
+      r="$(timeout --kill-after=10 30 find -L "$1" -mindepth 1 -exec realpath -m -- {} + 2>/dev/null)" || return 1
+      while IFS= read -r t; do
+        case "${t##*/}" in devos-sandboxd.service*|devos-.service.d|service.d) return 1 ;; esac
+      done <<<"$r"
+    fi
+    shift
+  done
+}
+# Codex PR468-r3 (1), design note "Everything systemd may remove for the unit is proved empty or absent before the load"
+# (w3-b2a4): once the staged unit is loaded, a dependency may start it, and systemd removes its RuntimeDirectory when that
+# start is torn down (`RuntimeDirectoryPreserve=no`), whatever is inside. So a real directory at the RuntimeDirectory's
+# path that holds any entry is an existing installation's and fails `installed` before the stop, kept as it was. An empty
+# directory holds nothing to lose; a link or a non-directory there is left to the post-stop `run-dir` check, which fails
+# before anything is loaded. A search that fails or times out is not proof.
+rundir_empty() {
+  local r
+  { [ -e "$RUNDIR" ] || [ -L "$RUNDIR" ]; } || return 0
+  { [ -d "$RUNDIR" ] && [ ! -L "$RUNDIR" ]; } || return 0
+  r="$(timeout --kill-after=10 30 find -H "$RUNDIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" || return 1
+  [ -z "$r" ]
+}
+# The three reads behind `unit-foreign` (see where it is called).
+unit_own() {
+  local v
+  v="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p FragmentPath --value devos-sandboxd 2>/dev/null)" || return 1
+  [ "$v" = "$UNIT" ] || return 1
+  v="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p DropInPaths --value devos-sandboxd 2>/dev/null)" || return 1
+  [ -z "$v" ] || return 1
+  v="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p Names --value devos-sandboxd 2>/dev/null)" || return 1
+  [ "$v" = devos-sandboxd.service ]
+}
+halt() {
+  trap '' INT TERM HUP
+  HALT=0
+  set +e
+  if unstage; then say "sandboxd-install-halted"; else say "sandboxd-install-halt-unproven"; fi
+}
 EXTRACT=""
 
 [ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
@@ -276,10 +428,12 @@ cleanup() {
   trap '' INT TERM HUP
   # Pre-review of the PR428-r2 fix (low 1): nothing in the EXIT trap decides the exit status.
   set +e
+  # M3.1 w3-b2a: an exit between the stop and the end that `fail` did not handle still halts, after its own line.
+  if [ "$HALT" = 1 ]; then say "sandboxd-install-failed unexpected-exit"; halt; fi
   # Codex PR426-r3 (3): only a container this install created, by its own name, is removed.
   if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
-  # Nothing ever runs from this install's tags in c2-b-ii-a-1b-i-s, so they are always released.
   # Pre-review of c2-b-ii-a-1b-i-s (low 2): the launcher's build image is this run's own tag too, released with the others.
+  # M3.1 w3-b2a: nothing can run from this install (no drop-in names it), so its tags are always released here.
   if [ -n "$BUILD" ]; then d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
   # Design note "No line the installer prints can block" (pre-review low): the group's fd 2 also takes the shell's own
@@ -412,11 +566,70 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
     writeFileSync(process.env.OUT, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
   ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail catalogue
 
+# M3.1 w3-b2a (split plan replacing #458): the stop, proved; the unit staged by `mktemp` + `install -T`. From the stop on,
+# every failure halts (HALT=1).
+# AT16b (Codex PR463-r2 (1)): the launcher's build tag is released by one `rmi` that must exit 0 before the stop (and
+# before any systemctl call), so a Docker failure here fails `cleanup` with nothing stopped. The extraction is done.
+d 60 rmi "devos-sandboxd-build:$BUILD" >/dev/null 2>&1 || fail cleanup
+# Codex PR463-r1 (1), PR463-r2 (3), design note "An interim run loads nothing that names its build" (M3.1, 12 Dec 2026):
+# until w3-b2b brings the proof start and the put-back, the interim run never touches an existing installation. A unit
+# file, wants link or runtime drop-in (a link included), or a launcher systemd still has loaded or running fails `installed`
+# before the stop, with nothing stopped, removed or written (AT16s: installed files are left untouched).
+# Codex PR463-r3 (1) and (2), design note "The run owns the unit's name everywhere systemd looks, or touches nothing": any
+# entry named for the unit anywhere systemd reads units (a unit file, a `.d` override directory, a link in any target's
+# `.wants`, `.requires` or `.upholds` directory, dangling or not, in every system unit path) fails `installed` too.
+# Codex PR468-r2 (1), design note "The run removes only what it proved its own before the stop" (w3-b2a3): an entry at
+# the launcher's socket path (a socket, a file or a link) is an existing installation's too, so it fails `installed` here,
+# kept as it was; the run then never removes it (no `rm` of the socket path anywhere), and the halt only proves it absent.
+{ [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
+  && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && rundir_empty && unit_free; } || fail installed
+pre="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)" || fail installed
+[ "${pre//[^a-z-]/}" = not-found ] && down || fail installed
+HALT=1
+stopped || fail stop
+# Decision B (AT16b): the RuntimeDirectory, if it is left, carries no extended ACL entry, and `/run` still has no default ACL.
+if [ -e "$RUNDIR" ] || [ -L "$RUNDIR" ]; then
+  [ -d "$RUNDIR" ] && [ ! -L "$RUNDIR" ] || fail run-dir
+  ext="$(timeout --kill-after=10 30 "$GETFACL" -s -c -p "$RUNDIR" 2>/dev/null)" || fail run-dir-acl-unreadable
+  [ -z "${ext//[[:space:]]/}" ] || fail run-dir-acl
+fi
+acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || fail run-acl-unreadable
+[ -z "${acl//[[:space:]]/}" ] || fail run-default-acl
+# "Boot starts only a proved install" (PR434-r1 (2)): the wants link is gone, and proved gone, until the proof.
+{ rm -f "$WANTS" && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ]; } 2>/dev/null || fail unit
+# Codex PR458-r2 (2): the unit's temp file is made by `mktemp` (a new regular file, created exclusively), so a directory
+# planted at a fixed `.tmp` path can never take `install`'s copy and be renamed into the unit's place. `install -T` writes
+# only that file, which is checked to be a regular file (not a link) before and after, then renamed over the unit.
+{ mkdir -p "$(dirname "$UNIT")"; } 2>/dev/null || fail unit
+UNIT_TMP="$(mktemp "$UNIT.XXXXXXXX" 2>/dev/null)" || fail unit
+{ [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ] && install -T -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT_TMP" \
+  && [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ] && mv -fT "$UNIT_TMP" "$UNIT"; } 2>/dev/null || fail unit
+UNIT_TMP=""
+# Codex PR463-r2 (2), design note "An interim run loads nothing that names its build": no proof drop-in is written here.
+# The unit's one `ExecStart` runs `current` (AT16v), the last proved build, never this one, so a dependency, timer or
+# operator start of the loaded unit can run only what boot would run; the teardown then proves it stopped.
+sc daemon-reload || fail daemon-reload
+# Codex PR464-r3, design note "The unit paths are systemd's own answer": after the load, systemd's own view of the unit
+# must be this run's file alone: its fragment is the staged unit, it merges no drop-in from anywhere (a `.d` directory,
+# a prefix or `service.d` drop-in, an alias's drop-in), and it has no name but its own (no alias reaches it). Each read
+# must exit 0 and answer exactly; anything else fails `unit-foreign`, which halts.
+unit_own || fail unit-foreign
+# Interim end of w3-b2a (decision recorded in M3.1, 12 Dec 2026): nothing is started yet (the proof start, read-backs and
+# switch are w3-b2b's), so the staged unit is taken down again by the halt's own proved teardown. Only a proved teardown
+# (stop proved after the last reload, every file gone, LoadState `not-found`) lets the run report it staged; otherwise
+# the run fails `halt-unproven` (the build and tags are released either way: nothing could run from them).
+# Pre-review of w3-b2a (medium): HALT stays 1 through the teardown, so a signal during it still halts (its `fail` runs
+# the same proved teardown again, which is idempotent, and reports `interrupted`).
+# Codex PR464-r1 (4): no signal is ignored or held here (design note "Cleanup is named before the step that makes it"): a
+# signal during the normal teardown fails the run `interrupted` instead of letting it report `staged`. HALT is cleared only
+# after a proved teardown; on an unproved one the signals are ignored first, then HALT is cleared and the run fails once.
+if unstage; then HALT=0; else trap '' INT TERM HUP; HALT=0; fail halt-unproven; fi
+
 # c2-b-ii-a-1b-i-s ends here (see the header): nothing is installed. Codex PR431-r1 (1): success is reported only once what
-# this run staged is proved gone: this run's three tags removed by one `rmi` that exits 0 (while the empty client
-# configuration in the staging directory still exists), then the staging directory removed; otherwise the run fails
-# `cleanup` (and the EXIT trap tries again, best effort). The EXIT trap then has nothing left.
-d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || fail cleanup
+# this run staged is proved gone: this run's other two tags removed by one `rmi` that exits 0 (the build tag went before
+# the stop; the empty client configuration in the staging directory still exists), then the staging directory removed;
+# otherwise the run fails `cleanup` (and the EXIT trap tries again, best effort). The EXIT trap then has nothing left.
+d 60 rmi "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || fail cleanup
 BUILD=""
 # Same design note (Codex PR442-r3): the last removal, like the EXIT trap's, runs with INT, TERM and HUP ignored (and so
 # ignored in `rm` too), so no signal can leave half a build directory; from here the run only reports and exits 0.
