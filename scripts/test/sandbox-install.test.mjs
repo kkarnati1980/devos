@@ -1785,8 +1785,8 @@ test("w3-b2a3 (Codex PR464-r3 (1)): an entry named for the unit in a unit path t
     [{ UNIT_PATH: "" }, "UnitPath empty"],
     [{ UNIT_PATH: "relative/system" }, "a relative unit path"],
     // Pre-review of w3-b2a3 (low 2): an answer with a line break or tab is refused before it is split.
-    [{ UNIT_PATH: "/etc/systemd/system\n/run/systemd/system" }, "a UnitPath answer with a line break"],
-    [{ UNIT_PATH: "/etc/systemd/system\t/run/systemd/system" }, "a UnitPath answer with a tab"],
+    [{ UNIT_PATH: "/nonexistent-devos-a\n/nonexistent-devos-b" }, "a UnitPath answer with a line break"],
+    [{ UNIT_PATH: "/nonexistent-devos-a\t/nonexistent-devos-b" }, "a UnitPath answer with a tab"],
   ]) {
     const s = setup(env);
     assert.equal(s.r.status, 1, label);
