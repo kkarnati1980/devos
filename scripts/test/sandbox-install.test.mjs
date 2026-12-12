@@ -1767,6 +1767,9 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR481-r3 (2)): `--install` refuses an exi
     assert.ok(!s.calls.some((c) => c.startsWith("docker")), `${label}: no Docker call`);
     assert.ok(lexists(path.join(s.prefix, "run/devos-sandbox")) || existsSync(path.join(s.prefix, "run/devos-sandbox")), `${label}: left as it was`);
   }
+  // The staging run keeps AT16s-i word for word: an empty RuntimeDirectory is not refused there.
+  const st = setup({}, (p) => mkdirSync(path.join(p, "run/devos-sandbox"), { recursive: true }));
+  assert.equal(st.r.status, 0, st.r.stderr);
 });
 
 test("w3-b2b-1a-ii (AT16w-1a, Codex PR484-r1 (1)): a RuntimeDirectory left after the stop keeps the halt unproven", { timeout: 60_000 }, () => {
