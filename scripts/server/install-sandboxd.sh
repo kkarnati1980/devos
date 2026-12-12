@@ -391,7 +391,7 @@ halt() {
   stopped && ok=1
   # A unit that ended `failed` stays in the manager's memory with no file until reset; the next `--install` would read it as
   # held (`installed`). Reset only after the stop is proved.
-  if [ "$ok" = 1 ]; then sc reset-failed devos-sandboxd.service; fi
+  if [ "$ok" = 1 ] && [ "$OWNED" = 1 ]; then sc reset-failed devos-sandboxd.service; fi
   if [ "$OWNED" = 1 ] && ours; then sc disable --no-reload devos-sandboxd.service; fi
   if points "$WANTS" "${UNIT#"$P"}"; then { rm -f -- "$WANTS"; } 2>/dev/null; fi
   ours && { rm -f -- "$UNIT"; } 2>/dev/null

@@ -1700,7 +1700,7 @@ test("w3-b2b-1 (AT16w-1, AT16b): a failure after the unit is published halts; on
     assert.ok(!alive(s), `${reason}: nothing left running`);
     // Design note "Ask the manager what it loaded; do not predict it": a foreign load is refused before anything starts.
     if (reason !== "unit-foreign") assert.ok(sdCalls(s).includes("systemctl reset-failed devos-sandboxd.service"), `${reason}: reset after the proved stop`);
-    if (reason === "unit-foreign") assert.ok(!sdCalls(s).includes("systemctl start devos-sandboxd.service"), "never started");
+    if (reason === "unit-foreign") assert.ok(!sdCalls(s).includes("systemctl start devos-sandboxd.service") && !sdCalls(s).some((c) => c.startsWith("systemctl reset-failed")), "never started, never reset");
   }
 });
 
