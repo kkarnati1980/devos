@@ -31,8 +31,9 @@ test("with the override unset, the port loads the package by its default specifi
   const { pathToFileURL } = await import("node:url");
   const env = { ...process.env, PRIVATE_ENTRY_URL: pathToFileURL(process.env.DEVOS_BUILD_LOOP_ENTRY).href };
   delete env.DEVOS_BUILD_LOOP_ENTRY;
+  delete env.NODE_OPTIONS;
   const port = new URL("../dist/build-loop-port.js", import.meta.url).href;
-  const out = execFileSync(process.execPath, ["--input-type=module", "--import", `data:text/javascript,${encodeURIComponent(reg)}`, "-e", `import(${JSON.stringify(port)}).then((m) => console.log(typeof m.createSchedule, typeof m.hold))`], { env, encoding: "utf8" });
+  const out = execFileSync(process.execPath, ["--input-type=module", "--import", `data:text/javascript,${encodeURIComponent(reg)}`, "-e", `import(${JSON.stringify(port)}).then((m) => console.log(typeof m.createSchedule, typeof m.hold))`], { env, encoding: "utf8", timeout: 60000 });
   assert.equal(out.trim(), "function function");
 });
 
