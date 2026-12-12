@@ -16,8 +16,8 @@ const built = `${dist}/index.js`;
 
 // Nothing here ever decides from a single look at `dist` (Codex PR471-r3): the helper compiles into its own temp dir,
 // tries one atomic `rename(tmp, dist)`, and then WAITS (poll, bounded) for `dist/index.js`. Whoever else is building
-// (a peer helper's rename, or build-loop's own tsc writing into `dist`) makes `index.js` appear; the helper never writes
-// into `dist`, and only fails when `index.js` has not appeared after the wait.
+// (a peer helper's rename, or build-loop's own tsc writing into `dist`) makes `index.js` appear; the helper moves or replaces nothing
+// in `dist` (it only adds missing files to an index-less one, `index.js` last), and only fails when `index.js` has not appeared after the wait.
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 if (!existsSync(built)) {
   const tmp = `${loopDir}dist.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
