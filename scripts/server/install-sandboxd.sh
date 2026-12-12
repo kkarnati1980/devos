@@ -113,7 +113,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_INO@a}${UNIT_MINE@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${up@a}${ups@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_INO@a}${UNIT_MINE@a}${UNIT_MKT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${own@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${up@a}${ups@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -257,6 +257,9 @@ UNIT_TMP=""
 # and inode, read from the temp file this run made (never from the unit path).
 UNIT_MINE=0
 UNIT_INO=""
+# Codex PR470-r2 (2): UNIT_MKT is 1 from just before this run's `mktemp` of the unit temp file; only then can a temp file be
+# this run's.
+UNIT_MKT=0
 # Codex PR424-r1 (3), design note "The installer and the launcher name one daemon": every Docker call here uses the
 # endpoint the launcher's driver pins (host.ts `DOCKER_HOST`), with an empty client configuration (no saved context, no
 # injected proxies), so the images are built, inspected and tagged on the daemon the launcher runs them from. The test's
@@ -300,8 +303,14 @@ stopped() {
 # the removals and a positive `not-found` LoadState all hold (Codex PR450-r3 (2), PR453-r3 (1)). Returns 0 only then.
 # No glob is used (a caller's `failglob` is refused at start-up, but no removal here depends on it).
 unstage() {
-  local stop_ok=0 load rc rl=1
-  stopped && stop_ok=1
+  local stop_ok=0 load rc rl=1 own=0
+  # Codex PR470-r2 (1), design note "The teardown acts only on what this run made, proved at the moment it acts": the
+  # unit is this run's only while the entry at the unit path is the file this run published (UNIT_MINE, a regular file
+  # with UNIT_INO, still held by the temp name). Only then is a stop sent; otherwise the run published nothing there, or
+  # its file was replaced, and a launcher running now is another installation's: it is only read (`down`), never stopped,
+  # and a running one leaves the halt unproved.
+  if [ "$UNIT_MINE" = 1 ] && [ -f "$UNIT" ] && [ ! -L "$UNIT" ] && [ "$(stat -c %d:%i -- "$UNIT" 2>/dev/null)" = "$UNIT_INO" ]; then own=1; fi
+  if [ "$own" = 1 ]; then stopped && stop_ok=1; else down && stop_ok=1; fi
   # Codex PR470-r1 (1), design note "The unit is published exclusively, and only a published unit is removed": the unit
   # path is removed only when this run published it there and it is still the same file (device and inode, not a link);
   # an entry another process put there (before the publish, or in place of this run's file after it) is left as it is,
@@ -311,7 +320,9 @@ unstage() {
     { rm -f "$UNIT"; } 2>/dev/null
   fi
   { rm -f ${UNIT_TMP:+"$UNIT_TMP"}; } 2>/dev/null
-  if [ -d "${UNIT%/*}" ]; then
+  # Codex PR470-r2 (2): the sweep runs only for a temp file whose name this run never learned (its `mktemp` ran and was
+  # killed before printing it); a run that never ran `mktemp`, or knows its temp name, removes no other temp-named file.
+  if [ "$UNIT_MKT" = 1 ] && [ -z "$UNIT_TMP" ] && [ -d "${UNIT%/*}" ]; then
     timeout --kill-after=10 30 find -H "${UNIT%/*}" -mindepth 1 -maxdepth 1 -type f -name 'devos-sandboxd.service.????????' -delete >/dev/null 2>&1
   fi
   # Codex PR463-r1 (2): the reads below prove the halt only after a reload that succeeded; a failed or timed-out reload
@@ -325,7 +336,7 @@ unstage() {
   # one that is there is never removed, only reported unproved.
   if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
      && { [ -z "$UNIT_TMP" ] || { [ ! -e "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; }; } && [ "$rl" = 0 ] && [ "$load" = not-found ] \
-     && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && tmp_gone; then
+     && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && { [ "$UNIT_MKT" = 0 ] || tmp_gone; } && rundir_empty; then
     return 0
   fi
   return 1
@@ -395,6 +406,14 @@ rundir_empty() {
   { [ -d "$RUNDIR" ] && [ ! -L "$RUNDIR" ]; } || return 0
   r="$(timeout --kill-after=10 30 find -H "$RUNDIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" || return 1
   [ -z "$r" ]
+}
+# Codex PR470-r2 (3), same note: the RuntimeDirectory's path holds nothing systemd could remove that is not this run's:
+# it is absent, or a real directory with no entry. Checked again just before the load (the pre-stop check alone left the
+# window of the post-stop checks). The halt's proof requires a real directory there to hold no entry (`rundir_empty`; an
+# entry there is never removed, only reported unproved; a link or non-directory was already refused by `run-dir`).
+rundir_clear() {
+  { [ ! -e "$RUNDIR" ] && [ ! -L "$RUNDIR" ]; } && return 0
+  [ -d "$RUNDIR" ] && [ ! -L "$RUNDIR" ] && rundir_empty
 }
 # The three reads behind `unit-foreign` (see where it is called).
 unit_own() {
@@ -618,6 +637,7 @@ acl="$(timeout --kill-after=10 30 "$GETFACL" -d -c -p "$P/run" 2>/dev/null)" || 
 # planted at a fixed `.tmp` path can never take `install`'s copy and be renamed into the unit's place. `install -T` writes
 # only that file, which is checked to be a regular file (not a link) before and after, then published at the unit path by an exclusive hard link (below).
 { mkdir -p "$(dirname "$UNIT")"; } 2>/dev/null || fail unit
+UNIT_MKT=1
 UNIT_TMP="$(mktemp "$UNIT.XXXXXXXX" 2>/dev/null)" || fail unit
 # Codex PR470-r1 (1), design note "The unit is published exclusively, and only a published unit is removed": the unit is
 # published by `ln -T` (a hard link, made by link(2), which fails when any entry already has the name), never by a rename
@@ -636,6 +656,7 @@ UNIT_MINE=1
 # Codex PR463-r2 (2), design note "An interim run loads nothing that names its build": no proof drop-in is written here.
 # The unit's one `ExecStart` runs `current` (AT16v), the last proved build, never this one, so a dependency, timer or
 # operator start of the loaded unit can run only what boot would run; the teardown then proves it stopped.
+rundir_clear || fail installed
 sc daemon-reload || fail daemon-reload
 # Codex PR464-r3, design note "The unit paths are systemd's own answer": after the load, systemd's own view of the unit
 # must be this run's file alone: its fragment is the staged unit, it merges no drop-in from anywhere (a `.d` directory,
