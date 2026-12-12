@@ -4,8 +4,9 @@
 // missing. Same compiler, same tsconfig as build-loop's own `build` script; nothing is skipped or relaxed.
 // No lock (Codex PR467-r2): each process compiles into its own private temp directory next to `dist`, then publishes it
 // with one atomic `rename(tmp, dist)`. A process that loses the race finds `dist` already built and discards its temp
-// directory. A killed compiler leaves only an orphan temp directory, never a partial `dist`. A valid `dist` is never moved or overwritten; the only write into an existing index-less `dist` is its missing files, and `index.js` is published last by one atomic rename of a private copy.
-import { copyFileSync, cpSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
+// directory. A killed compiler leaves only an orphan temp directory, never a partial `dist`. A valid `dist` is never moved or overwritten; into an index-less `dist` it only renames in this build's files (atomic, one at a time) and publishes `index.js` last by a no-replace hard link.
+import { existsSync, linkSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -29,15 +30,16 @@ if (!existsSync(built)) {
     // Wait first: a live peer publishes `index.js` within seconds, so only a `dist` abandoned by an interrupted build is still index-less after 30 s (PR475-r1).
     for (let i = 0; i < 60 && existsSync(dist) && !existsSync(built); i++) await sleep(500);
     if (!existsSync(built)) {
-      // An interrupted earlier build can leave a `dist` without `index.js`. Nothing is ever moved or replaced (PR475-r2): a missing `dist` is published by one atomic rename; an existing index-less `dist` is completed by copying in only the files it lacks (no overwrite), `index.js` last.
+      // An interrupted earlier build can leave a `dist` without `index.js`. A valid `dist` is never touched (PR475-r2): a missing `dist` is published by one atomic rename; an existing index-less `dist` is completed by renaming this build's files in one at a time, `index.js` last by a no-replace hard link.
       if (!existsSync(dist)) { try { renameSync(tmp, dist); } catch { /* a peer published first: wait for it below */ } }
       if (existsSync(dist) && !existsSync(built)) {
-        cpSync(tmp, dist, { recursive: true, force: false, errorOnExist: false, filter: (src) => src !== `${tmp}/index.js` });
-        // Atomic publish of index.js (PR475-r3): copy to a private name, then one rename onto index.js, so a peer never reads a truncated file. A peer's identical index.js replaced by ours is the same bytes (same compiler, same sources).
-        if (!existsSync(built)) {
-          const part = `${dist}/index.js.tmp-${process.pid}`;
-          try { copyFileSync(`${tmp}/index.js`, part); renameSync(part, built); } finally { rmSync(part, { force: true }); }
+        // Recovery of an index-less `dist` (PR477-r1): every compiled file of THIS build replaces its stale twin by one atomic rename (same compiler and sources, so a peer's copy has the same bytes; no reader sees a partial file and no stale declaration survives), then `index.js` is published LAST by hard-linking a private copy: `linkSync` never replaces, so a peer's completed `index.js` is never touched (EEXIST means it is done).
+        for (const rel of readdirSync(tmp, { recursive: true })) {
+          if (rel === "index.js" || statSync(`${tmp}/${rel}`).isDirectory()) continue;
+          mkdirSync(dirname(`${dist}/${rel}`), { recursive: true });
+          renameSync(`${tmp}/${rel}`, `${dist}/${rel}`);
         }
+        try { linkSync(`${tmp}/index.js`, built); } catch (e) { if (e.code !== "EEXIST") throw e; }
       }
     }
   } finally {
