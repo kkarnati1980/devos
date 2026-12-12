@@ -5,8 +5,9 @@
 // No lock (Codex PR467-r2): each process compiles into its own private temp directory next to `dist`, then publishes it
 // with one atomic `rename(tmp, dist)`. A process that loses the race finds `dist` already built and discards its temp
 // directory. A killed compiler leaves only an orphan temp directory, never a partial `dist`. A `dist` without
-// `dist/index.js` counts as absent and is completed by copying the same output into it; a valid `dist` is never moved.
-import { cpSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
+// `dist/index.js` counts as absent and is completed by moving each compiled file in by its own atomic rename, `index.js` last; a valid `dist` is never moved.
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -23,12 +24,23 @@ if (!existsSync(built)) {
     if (!existsSync(`${tmp}/index.js`)) throw new Error("@devos/build-loop compiled without dist/index.js");
     if (!existsSync(built)) {
       // Nothing is ever moved aside or deleted (Codex PR467-r3): a valid `dist` is never touched. With no `dist`, one atomic
-      // rename publishes it. With an unusable one (no index.js, left by something outside this helper), the identical
-      // compiler output is copied over it, so two processes doing this write the same bytes.
+      // rename publishes it. With an unusable one (no index.js, left by something outside this helper), the compiled
+      // files are renamed in one by one (index.js last), so a reader never sees a half-written file.
       if (!existsSync(dist)) {
         try { renameSync(tmp, dist); } catch (e) { if (!existsSync(dist)) throw e; /* another process published first */ }
       }
-      if (!existsSync(built)) cpSync(tmp, dist, { recursive: true, force: true });
+      if (!existsSync(built)) {
+        // Every file lands by its own atomic rename, `index.js` last (Codex PR469-r1): the file readers trust appears only
+        // once the rest is in place and is never seen half-written, even with several processes doing this at once.
+        const files = readdirSync(tmp, { recursive: true, withFileTypes: true }).filter((f) => f.isFile());
+        const rel = (f) => relative(tmp, join(f.parentPath ?? f.path, f.name));
+        files.sort((a, b) => Number(rel(a) === "index.js") - Number(rel(b) === "index.js"));
+        for (const f of files) {
+          const to = join(dist, rel(f));
+          mkdirSync(dirname(to), { recursive: true });
+          renameSync(join(tmp, rel(f)), to);
+        }
+      }
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
