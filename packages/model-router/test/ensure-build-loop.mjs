@@ -6,7 +6,7 @@
 // Each process compiles into its own private directory and renames it onto `dist` (which must not exist). A rename
 // onto a populated directory fails, so exactly one process publishes; the others discard their copy and use the
 // published one (it is already complete when their rename fails). Nobody ever reads or writes a half-built `dist`.
-import { existsSync, renameSync, rmSync } from "node:fs";
+import { cpSync, copyFileSync, existsSync, renameSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -21,8 +21,15 @@ if (!existsSync(entry)) {
     try {
       renameSync(tmp, dist);
     } catch (error) {
-      // A peer published first (ENOTEMPTY/EEXIST), which is fine: use its copy. Anything else is a real failure.
-      if (!existsSync(entry)) throw error;
+      // A peer published first (ENOTEMPTY/EEXIST): its `dist` is complete, use it. Otherwise `dist` is a leftover without
+      // `index.js` (a crashed or hand-damaged build): fill it from our private copy with `index.js` last, through a rename,
+      // so a reader that sees `index.js` sees every file it imports. Anything else is a real failure.
+      if (!existsSync(entry)) {
+        if (!existsSync(dist)) throw error;
+        cpSync(tmp, dist, { recursive: true, force: true, filter: (from) => from !== `${tmp}/index.js` });
+        copyFileSync(`${tmp}/index.js`, `${entry}.${process.pid}.tmp`);
+        renameSync(`${entry}.${process.pid}.tmp`, entry);
+      }
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
