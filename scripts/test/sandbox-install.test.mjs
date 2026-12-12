@@ -738,7 +738,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${DDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${MODE@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${exe@a}${execs@a}${f@a}${i@a}${inv@a}${k@a}${l@a}${nd@a}${nf@a}${nm@a}${nn@a}${ok@a}${pid@a}${policy@a}${s@a}${until_s@a}${w@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${BUILD_GONE@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${DDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${MODE@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${exe@a}${execs@a}${f@a}${i@a}${inv@a}${k@a}${l@a}${nd@a}${nf@a}${nm@a}${nn@a}${ok@a}${pid@a}${policy@a}${s@a}${until_s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${BUILD_GONE@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1460,7 +1460,7 @@ test("w3-b2a6 (AT16s, unchanged from main: \"makes no systemctl call\"): the scr
   // `if [ "$MODE" = install ]; then … fi` block; those functions are called only from such a block or from the halt,
   // which runs only with HALT=1, set only inside such a block. The staging cases prove the same by behaviour (no call).
   const SD = /\b(systemctl|busctl|SYSTEMCTL|BUSCTL|daemon-reload|disable|enable|is-active|LoadState|GetUnit|list-units|mktemp|install -T|ln -T|ln -sT)\b/;
-  const fns = ["sc", "loaded_none", "held_none", "down", "notfound", "ours", "points", "unit_own", "live", "same", "answers", "own", "halt"];
+  const fns = ["sc", "loaded_none", "held_none", "down", "notfound", "ours", "unit_own", "live", "same", "answers", "own", "halt"];
   let inFn = null, inMode = false;
   const callers = [];
   for (const l of src) {
@@ -1625,7 +1625,8 @@ exit 1
 }
 /** Runs `--install` with the fake systemd; the fake launcher a good run leaves running is ended when the case ends. */
 function install(env = {}, pre = () => {}) {
-  const s = setup({ ARGS: ["--install"], ...env }, (p) => { fakeSystemd(p); pre(p); });
+  // systemd's own unit directories exist on any host booted with systemd (Codex PR484-r2 (1)).
+  const s = setup({ ARGS: ["--install"], ...env }, (p) => { fakeSystemd(p); for (const d of ["etc/systemd/system", "run/systemd/system"]) mkdirSync(path.join(p, d), { recursive: true }); pre(p); });
   const pidf = path.join(s.dir, "sd/pid");
   if (existsSync(pidf)) { try { process.kill(Number(readFileSync(pidf, "utf8")), "SIGKILL"); } catch {} }
   return s;
@@ -1679,12 +1680,14 @@ test("w3-b2b-1a (AT16w-1a, Codex PR484-r1 (1)): a RuntimeDirectory left after th
   assert.equal(s.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\n", "no directory made, the halt proves itself");
 });
 
-test("w3-b2b-1a (AT16w-1a, Codex PR484-r1 (3)): a linked unit or drop-in directory is refused before anything is staged", { timeout: 60_000 }, () => {
+test("w3-b2b-1a (AT16w-1a, Codex PR484-r1 (3), PR484-r2 (1)): a linked or missing unit directory, or a linked drop-in directory, is refused before anything is staged", { timeout: 60_000 }, () => {
   const other = (p) => { mkdirSync(path.join(p, "run/systemd/system/other.service.d"), { recursive: true }); return "other.service.d"; };
   for (const [label, pre] of [
     ["a linked drop-in directory", (p) => symlinkSync(other(p), path.join(p, "run/systemd/system/devos-sandboxd.service.d"))],
-    ["a linked run/systemd/system", (p) => { mkdirSync(path.join(p, "run/x"), { recursive: true }); mkdirSync(path.join(p, "run/systemd"), { recursive: true }); symlinkSync("../x", path.join(p, "run/systemd/system")); }],
-    ["a linked unit directory", (p) => { mkdirSync(path.join(p, "etc/x"), { recursive: true }); mkdirSync(path.join(p, "etc/systemd"), { recursive: true }); symlinkSync("../x", path.join(p, "etc/systemd/system")); }],
+    ["a linked run/systemd/system", (p) => { mkdirSync(path.join(p, "run/x"), { recursive: true }); rmSync(path.join(p, "run/systemd/system"), { recursive: true }); symlinkSync("../x", path.join(p, "run/systemd/system")); }],
+    ["a linked unit directory", (p) => { mkdirSync(path.join(p, "etc/x"), { recursive: true }); rmSync(path.join(p, "etc/systemd/system"), { recursive: true }); symlinkSync("../x", path.join(p, "etc/systemd/system")); }],
+    ["no run/systemd/system", (p) => rmSync(path.join(p, "run/systemd/system"), { recursive: true })],
+    ["no etc/systemd/system", (p) => rmSync(path.join(p, "etc/systemd/system"), { recursive: true })],
   ]) {
     const s = install({}, pre);
     assert.equal(s.r.status, 1, label);
@@ -1703,6 +1706,18 @@ test("w3-b2b-1a (AT16w-1a, Codex PR484-r1 (2)): by source, the staging steps aft
     const pre = l.slice(0, m.index + m[1].length);
     assert.ok(/(\bix |\bfsx |timeout --kill-after=\d+ \d+ )$/.test(pre), l);
   }
+});
+
+test("w3-b2b-1a (AT16w-1a, Codex PR484-r2 (2)): a failed reset after a proved stop keeps the halt unproven", { timeout: 60_000 }, () => {
+  const s = install({ SD_FAIL: "reset-failed" });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halt-unproven\n");
+  assert.equal(readdir(path.join(s.root, "builds")).length, 1, "the build is kept");
+});
+
+test("w3-b2b-1a (AT16w-1a, Codex PR484-r2 (3)): by source, the build id's two reads are judged one by one", () => {
+  const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
+  assert.match(src, /\nt="\$\(ix date -u \+%Y%m%d%H%M%S\)" \|\| fail setup\nr="\$\(ix od -An -N4 -tx1 \/dev\/urandom \| ix tr -d ' \\n'\)" \|\| fail setup\nB="i-\$t-\$r"\n/);
 });
 
 test("w3-b2b-1a (AT16w-1a, Codex PR481-r3 (1)): a temp file whose creating step fails after it made the file is still the halt's to remove", { timeout: 60_000 }, () => {
@@ -1757,7 +1772,7 @@ test("w3-b2b-1 (AT16w-1): a unit the manager holds, a `current` link, or a manag
     assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
     assert.ok(!s.calls.some((c) => c.startsWith("docker")), `${label}: no Docker call`);
     assert.ok(!sdCalls(s).some((c) => /^systemctl (daemon-reload|start|stop|enable|disable)/.test(c)), `${label}: no systemd change`);
-    assert.ok(!existsSync(path.join(s.prefix, "etc")), label);
+    assert.ok(!existsSync(unitPath(s)) && !lexists(unitPath(s)), label);
   }
 });
 
@@ -1841,7 +1856,7 @@ test("w3-b2b-1 (AT16w-1, pre-review of the PR481-r2 fix, low): by source, the gr
   for (const l of grp) for (const m of l.matchAll(/(\S+\s+\S+\s+\S+\s+)?\b(getent|groupadd)\b/g)) assert.match(m[0], /^timeout --kill-after=\d+ \d+ (getent|groupadd)$/, l);
   const resets = src.filter((l) => /reset-failed/.test(l));
   assert.equal(resets.length, 1);
-  assert.match(resets[0], /^  if \[ "\$OWNED" = 1 \] && ours; then \{ sc stop devos-sandboxd\.service && down; \} && ok=1 && sc reset-failed devos-sandboxd\.service; else down && ok=1; fi$/);
+  assert.match(resets[0], /^  if \[ "\$OWNED" = 1 \] && ours; then \{ sc stop devos-sandboxd\.service && down && sc reset-failed devos-sandboxd\.service; \} && ok=1; else down && ok=1; fi$/);
   assert.ok(!src.some((l) => /^stopped\(\)/.test(l)), "no dead stop helper");
 });
 
@@ -1883,7 +1898,7 @@ test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (4)): by source, every filesystem comman
   const halt = src.slice(src.indexOf("\nhalt() {"), src.indexOf("\n}\n", src.indexOf("\nhalt() {")));
   const start = src.indexOf('if [ "$MODE" = install ]; then\n  d 60 rmi');
   const run = src.slice(start, src.indexOf("\nfi\n", start));
-  const helpers = ["ours", "points", "own"].map((f) => { const i = src.indexOf(`\n${f}() {`); return src.slice(i, src.indexOf("\n}\n", i)); });
+  const helpers = ["ours", "own"].map((f) => { const i = src.indexOf(`\n${f}() {`); return src.slice(i, src.indexOf("\n}\n", i)); });
   assert.ok(halt.length > 100 && run.length > 1000 && helpers.every((h) => h.length > 20));
   const CMD = /(^|[\s{(;&|!])(mkdir|mktemp|install|stat|ln|mv|rm|rmdir|chmod|tee|readlink|realpath|cp|touch)\s/;
   for (const l of [halt, run, ...helpers].join("\n").split("\n").filter((x) => !/^\s*#/.test(x))) {

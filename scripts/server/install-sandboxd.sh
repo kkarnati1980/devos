@@ -117,7 +117,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${DDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${MODE@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${exe@a}${execs@a}${f@a}${i@a}${inv@a}${k@a}${l@a}${nd@a}${nf@a}${nm@a}${nn@a}${ok@a}${pid@a}${policy@a}${s@a}${until_s@a}${w@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${BUILD_GONE@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${DDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${MODE@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${exe@a}${execs@a}${f@a}${i@a}${inv@a}${k@a}${l@a}${nd@a}${nf@a}${nm@a}${nn@a}${ok@a}${pid@a}${policy@a}${s@a}${until_s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${BUILD_GONE@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -328,11 +328,6 @@ ours() {
   i="$(fsx stat -c %i -- "$UNIT" 2>/dev/null)" || return 1
   [ "$i" = "$UNIT_INO" ]
 }
-points() {
-  local w
-  w="$(fsx readlink -- "$1" 2>/dev/null && printf x)" || return 1
-  [ "$w" = "$2"$'\n'x ]
-}
 unit_own() {
   local out line f="" dp="" nm="" nf=0 nd=0 nn=0
   out="$(timeout --kill-after=10 30 systemctl show -p FragmentPath -p DropInPaths -p Names devos-sandboxd.service 2>/dev/null)" || return 1
@@ -391,10 +386,11 @@ halt() {
   # Codex PR481-r2 (1), design note "The halt stops its own unit even when it reads down": a start job queued behind a
   # dependency (the client timed out) leaves the unit `inactive` with the job pending, and only a `stop` cancels it. So a
   # unit proved ours is always sent `stop` before the stop proof; a unit not proved ours is never sent one.
+  # Codex PR484-r2 (2): the reset is judged too; without it the manager may still hold the failed unit, so no `halted`.
   # A unit that ended `failed` stays in the manager's memory with no file until reset; the next `--install` would read it as
   # held (`installed`). Reset only a unit proved ours, and only after its stop is proved (pre-review of the PR481-r2 fix,
   # low: never in the branch where the unit was not proved ours).
-  if [ "$OWNED" = 1 ] && ours; then { sc stop devos-sandboxd.service && down; } && ok=1 && sc reset-failed devos-sandboxd.service; else down && ok=1; fi
+  if [ "$OWNED" = 1 ] && ours; then { sc stop devos-sandboxd.service && down && sc reset-failed devos-sandboxd.service; } && ok=1; else down && ok=1; fi
   # Codex PR481-r1 (1): no `disable` (it removes every link of the unit's name, an operator's included). w3-b2b-1a never
   # enables the unit, so the halt has no wants link of its own to remove; the `halted` proof still requires none.
   ours && fsx rm -f -- "$UNIT" 2>/dev/null
@@ -472,10 +468,13 @@ command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 # run also requires the RuntimeDirectory itself to be absent, not merely empty, so whatever systemd removes when it stops the
 # unit is a directory this run's own start made.
 if [ "$MODE" = install ]; then
+  # Codex PR484-r2 (1): systemd's own unit directories `etc/systemd/system` and `run/systemd/system` must already exist (they
+  # always do on a host booted with systemd), so the only directory the run may make is the drop-in's, which it records.
   # Codex PR484-r1 (3): the directories the unit and the proof drop-in are written into are never links (systemd follows a
   # linked drop-in directory, so a link would load the proof drop-in into another unit's configuration).
   { [ ! -e "$CUR" ] && [ ! -L "$CUR" ] && [ ! -e "$RUNDIR" ] && [ ! -L "$RUNDIR" ] \
-    && [ ! -L "${UNIT%/*}" ] && [ ! -L "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*/*}" ] && loaded_none && held_none; } || fail installed
+    && [ -d "${UNIT%/*}" ] && [ ! -L "${UNIT%/*}" ] && [ -d "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*}" ] \
+    && loaded_none && held_none; } || fail installed
 fi
 
 # Staging is this install's own build directory under `$ROOT/builds` (c2-b-ii-a-1b-i-v); made after the lock (a second
@@ -532,7 +531,10 @@ trap cleanup EXIT
 # The EXIT trap acts on STAGE and BUILD only once each is set: STAGE right before this run's `mkdir` of the build directory
 # (its name proved absent), BUILD once DOCKER_CONFIG names its empty client configuration (no tag of this id can exist
 # before), so a refused `builds`, a signal before that point or a failed client configuration makes no Docker call at all.
-B="i-$(ix date -u +%Y%m%d%H%M%S)-$(ix od -An -N4 -tx1 /dev/urandom | ix tr -d ' \n')" || fail setup
+# Codex PR484-r2 (3): each read is judged by its own status (a line with two substitutions keeps only the last one's).
+t="$(ix date -u +%Y%m%d%H%M%S)" || fail setup
+r="$(ix od -An -N4 -tx1 /dev/urandom | ix tr -d ' \n')" || fail setup
+B="i-$t-$r"
 [[ "$B" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] || fail setup
 # c2-b-ii-a-1b-i-v (a): `builds` must be root's own real directory (never a link that would put a build elsewhere), and the
 # build directory is made by one plain `mkdir`, which fails on any existing entry, so no install ever writes into a live
@@ -664,7 +666,7 @@ if [ "$MODE" = install ]; then
   # Pre-review of w3-b2b-1a (medium): the drop-in's directory is a path this run may make, so whether it makes it is
   # recorded before the `mkdir`; the halt removes it (empty only, `rmdir`) and the `halted` proof requires it gone.
   [ -e "${DROPIN%/*}" ] || [ -L "${DROPIN%/*}" ] || DDIR_MADE=1
-  fsx mkdir -p -- "${UNIT%/*}" "${DROPIN%/*}" 2>/dev/null || fail unit
+  if [ "$DDIR_MADE" = 1 ]; then fsx mkdir -- "${DROPIN%/*}" 2>/dev/null || fail unit; fi
   { [ -d "${UNIT%/*}" ] && [ ! -L "${UNIT%/*}" ] && [ -d "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*/*}" ]; } || fail unit
   # Design note "The installing run names everything before it makes it" (a), Codex PR481-r3 (1): every temp name is the
   # run's own (`<path>.<build>.tmp`, never a unit type or a `.conf`), proved absent, recorded before the step that creates
