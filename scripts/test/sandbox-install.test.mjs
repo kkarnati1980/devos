@@ -1629,6 +1629,14 @@ test("w3-b2a5 (Codex PR473-r1 (2), (3), low): every hop of a link is judged, ins
     symlinkSync(path.join(p, "opt/wants"), path.join(p, "etc/systemd/system/default.target.wants"));
   });
   refused(s, "an intermediate hop named for the unit inside a linked directory");
+  // Pre-review of the PR473-r1 fix (low): the same hop written with a trailing slash.
+  const slash = setup({}, (p) => {
+    mkdirSync(path.join(p, "opt/o"), { recursive: true });
+    symlinkSync("/dev/null", path.join(p, "opt/o/devos-sandboxd.service"));
+    mkdirSync(path.join(p, "etc/systemd/system"), { recursive: true });
+    symlinkSync(path.join(p, "opt/o/devos-sandboxd.service") + "/", path.join(p, "etc/systemd/system/a.service"));
+  });
+  refused(slash, "a hop named for the unit with a trailing slash");
   assert.equal(readlinkSync(path.join(s.prefix, "opt/wants/alias.service")), path.join(s.prefix, "opt/o/devos-sandboxd.service"));
   // (3) A unit whose name only ends like the launcher's is another unit: the run stages beside it and leaves it.
   const other = setup({}, (p) => {

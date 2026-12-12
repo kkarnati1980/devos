@@ -291,6 +291,9 @@ hop() {
     n=$((n + 1)); [ "$n" -le 40 ] || return 1
     l="$(readlink -- "$t" 2>/dev/null && printf x)" || return 1
     l="${l%$'\n'x}"
+    # Pre-review of the PR473-r1 fix (low): trailing slashes are dropped before the name is judged, so a target written
+    # as `…/devos-sandboxd.service/` is still that name.
+    while [ "${#l}" -gt 1 ] && [ "${l%/}" != "$l" ]; do l="${l%/}"; done
     case "${l##*/}" in devos-sandboxd.*|devos-.service.d|service.d) return 1 ;; esac
     case "$l" in /*) t="$l" ;; *) t="${t%/*}/$l" ;; esac
   done
