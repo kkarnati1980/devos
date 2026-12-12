@@ -1,8 +1,25 @@
 // M3.6-b1-ii-a acceptance tests (docs/modules/M3.6.md rules 11–13c, 15, 17–17c, 17e, 17f): AT11, AT12, AT14, ADR-0012 AT12 (CR-c) offline.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import "./ensure-build-loop.mjs"; // builds @devos/build-loop first when its dist is missing (standalone test run)
-import * as L from "../dist/lanes.js";
+// Dynamic imports, in order: the helper builds a private copy of @devos/build-loop and sets DEVOS_BUILD_LOOP_ENTRY before
+// the lane module (which loads build-loop at run time) is evaluated; static sibling imports can run concurrently (Codex PR466-r3).
+await import("./ensure-build-loop.mjs");
+const L = await import("../dist/lanes.js");
+
+test("the package entry @devos/build-loop resolves to is dist/index.js of packages/build-loop, the same relative file the lane tests ran", async () => {
+  // import.meta.resolve covers the workspace link, the specifier and the exports target; it reads no dist file (resolution of a missing target does not throw).
+  const { realpathSync, existsSync } = await import("node:fs");
+  const { dirname, relative } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const resolved = fileURLToPath(import.meta.resolve("@devos/build-loop"));
+  const tail = "/dist/index.js";
+  assert.ok(resolved.endsWith(tail), resolved);
+  const pkgDir = resolved.slice(0, -tail.length);
+  assert.equal(realpathSync(pkgDir), realpathSync(fileURLToPath(new URL("../../build-loop", import.meta.url))));
+  const privateEntry = process.env.DEVOS_BUILD_LOOP_ENTRY;
+  assert.ok(privateEntry && existsSync(privateEntry));
+  assert.equal(relative(dirname(privateEntry), privateEntry), "index.js");
+});
 
 const { startNext, resume, setPreflight, LaneError } = L;
 // Rule 16h: callers hand over JSON text. These helpers write the test's plain values as text; the hostile cases below
