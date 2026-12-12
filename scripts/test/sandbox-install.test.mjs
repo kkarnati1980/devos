@@ -1460,7 +1460,7 @@ test("w3-b2a6 (AT16s, unchanged from main: \"makes no systemctl call\"): the scr
   // `if [ "$MODE" = install ]; then … fi` block; those functions are called only from such a block or from the halt,
   // which runs only with HALT=1, set only inside such a block. The staging cases prove the same by behaviour (no call).
   const SD = /\b(systemctl|busctl|SYSTEMCTL|BUSCTL|daemon-reload|disable|enable|is-active|LoadState|GetUnit|list-units|mktemp|install -T|ln -T|ln -sT)\b/;
-  const fns = ["sc", "loaded_none", "held_none", "down", "notfound", "ours", "points", "unit_own", "stopped", "live", "same", "answers", "own", "halt"];
+  const fns = ["sc", "loaded_none", "held_none", "down", "notfound", "ours", "points", "unit_own", "live", "same", "answers", "own", "halt"];
   let inFn = null, inMode = false;
   const callers = [];
   for (const l of src) {
@@ -1746,7 +1746,28 @@ test("w3-b2b-1 (AT16w-1, Codex PR481-r2 (2, 3)): a failed halt reload keeps the 
   // By source: after any halt that proved itself (HALTED 1, or 2 after a failed tag release) the build directory goes through
   // the time-limited, proved removal, never the unbounded one.
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
-  assert.match(src, /\n  if \[ "\$HALTED" != 0 \] && \[ -n "\$STAGE" \]; then\n(  #.*\n)*    \{ timeout --kill-after=5 120 rm -rf -- "\$STAGE" && /);
+  assert.match(src, /\n  if \[ "\$HALTED" != 0 \] && \[ -n "\$STAGE" \]; then\n(\s*#.*\n)*    \{ timeout --kill-after=5 120 sh -c 'trap "" INT TERM HUP; exec rm -rf -- "\$1"' sh "\$STAGE" && /);
+});
+
+test("w3-b2b-1 (AT16w-1, AT16v, pre-review of the PR481-r2 fix): a signal that reaches the bounded removal after a proved halt never stops it", { timeout: 120_000 }, () => {
+  // KILL_AT_RM sends SIGTERM to the removal's parent (the `timeout`) and to the removal itself: `timeout` forwards it, and
+  // the removal, which ignores it, still empties the build directory; the release is not reported as failed.
+  const s = install({ SD_FAIL: "start", KILL_AT_RM: "1" });
+  assert.equal(s.r.status, 1, s.r.stderr);
+  assert.equal(s.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\n");
+  assert.deepEqual(readdir(path.join(s.root, "builds")), [], "the build directory is removed");
+  assert.ok(!sdCalls(s).some((c) => c.startsWith("systemctl disable")));
+});
+
+test("w3-b2b-1 (AT16w-1, pre-review of the PR481-r2 fix, low): by source, the group lookup and `groupadd` are time-limited, and no unproved unit is reset", () => {
+  const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  const grp = src.filter((l) => /\b(getent|groupadd)\b/.test(l));
+  assert.ok(grp.length >= 1);
+  for (const l of grp) for (const m of l.matchAll(/(\S+\s+\S+\s+\S+\s+)?\b(getent|groupadd)\b/g)) assert.match(m[0], /^timeout --kill-after=\d+ \d+ (getent|groupadd)$/, l);
+  const resets = src.filter((l) => /reset-failed/.test(l));
+  assert.equal(resets.length, 1);
+  assert.match(resets[0], /^  if \[ "\$OWNED" = 1 \] && ours; then \{ sc stop devos-sandboxd\.service && down; \} && ok=1 && sc reset-failed devos-sandboxd\.service; else down && ok=1; fi$/);
+  assert.ok(!src.some((l) => /^stopped\(\)/.test(l)), "no dead stop helper");
 });
 
 test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (2)): a temp unit file this run made and could not remove keeps the halt unproven", { timeout: 60_000 }, () => {

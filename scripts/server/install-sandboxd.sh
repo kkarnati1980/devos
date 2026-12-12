@@ -343,12 +343,6 @@ unit_own() {
   done <<<"$out"
   [ "$nf:$nd:$nn" = 1:1:1 ] && [ "$f" = "${UNIT#"$P"}" ] && [ "$dp" = "$1" ] && [ "$nm" = devos-sandboxd.service ] && ours
 }
-stopped() {
-  down && return 0
-  { [ "$OWNED" = 1 ] && ours; } || return 1
-  sc stop devos-sandboxd.service || return 1
-  down
-}
 live() {
   local out k v a="" s="" pid="" inv=""
   out="$(timeout --kill-after=10 30 systemctl show -p ActiveState -p SubState -p MainPID -p InvocationID devos-sandboxd.service 2>/dev/null)" || return 1
@@ -394,10 +388,10 @@ halt() {
   # Codex PR481-r2 (1), design note "The halt stops its own unit even when it reads down": a start job queued behind a
   # dependency (the client timed out) leaves the unit `inactive` with the job pending, and only a `stop` cancels it. So a
   # unit proved ours is always sent `stop` before the stop proof; a unit not proved ours is never sent one.
-  if [ "$OWNED" = 1 ] && ours; then { sc stop devos-sandboxd.service && down; } && ok=1; else down && ok=1; fi
   # A unit that ended `failed` stays in the manager's memory with no file until reset; the next `--install` would read it as
-  # held (`installed`). Reset only after the stop is proved.
-  if [ "$ok" = 1 ] && [ "$OWNED" = 1 ]; then sc reset-failed devos-sandboxd.service; fi
+  # held (`installed`). Reset only a unit proved ours, and only after its stop is proved (pre-review of the PR481-r2 fix,
+  # low: never in the branch where the unit was not proved ours).
+  if [ "$OWNED" = 1 ] && ours; then { sc stop devos-sandboxd.service && down; } && ok=1 && sc reset-failed devos-sandboxd.service; else down && ok=1; fi
   # Codex PR481-r1 (1): no `disable`. systemd's disable removes every link to the unit's name in its configuration, an
   # operator's dangling wants link under another target included; the halt removes only the wants link `enable` made at
   # the one path the refusal proved empty, and only while it points at this run's unit.
@@ -505,7 +499,10 @@ cleanup() {
   # removal is time-limited and proved; a failure prints `release-failed` (once).
   # Codex PR481-r2 (3): also after a failed tag release (HALTED=2), which has already printed its line.
   if [ "$HALTED" != 0 ] && [ -n "$STAGE" ]; then
-    { timeout --kill-after=5 120 rm -rf -- "$STAGE" && [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ]; } 2>/dev/null || { [ "$HALTED" != 1 ] || say "sandboxd-install-release-failed"; }
+    # Pre-review of the PR481-r2 fix (medium): GNU `timeout` installs its own handlers for INT, TERM and HUP, so its child
+    # starts with them at their defaults, not ignored; a small `sh` ignores them again before it becomes `rm`, so a second
+    # signal never stops the removal half-way (AT16v), and the time limit's KILL still bounds it.
+    { timeout --kill-after=5 120 sh -c 'trap "" INT TERM HUP; exec rm -rf -- "$1"' sh "$STAGE" && [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ]; } 2>/dev/null || { [ "$HALTED" != 1 ] || say "sandboxd-install-release-failed"; }
     return 0
   fi
   [ -z "$STAGE" ] || { rm -rf "$STAGE"; } 2>/dev/null
