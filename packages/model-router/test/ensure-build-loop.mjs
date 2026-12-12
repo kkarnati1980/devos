@@ -4,8 +4,7 @@
 // missing. Same compiler, same tsconfig as build-loop's own `build` script; nothing is skipped or relaxed.
 // No lock (Codex PR467-r2): each process compiles into its own private temp directory next to `dist`, then publishes it
 // with one atomic `rename(tmp, dist)`. A process that loses the race finds `dist` already built and discards its temp
-// directory. A killed compiler leaves only an orphan temp directory, never a partial `dist`. A `dist` without
-// `dist/index.js` is never written into (another compile may be running there): the helper fails loudly and asks for it to be removed. A valid `dist` is never moved or overwritten.
+// directory. A killed compiler leaves only an orphan temp directory, never a partial `dist`. The helper never writes into an existing `dist` and never moves or overwrites a valid one.
 import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -15,19 +14,22 @@ const loopDir = fileURLToPath(new URL("../../build-loop/", import.meta.url));
 const dist = `${loopDir}dist`;
 const built = `${dist}/index.js`;
 
+// Nothing here ever decides from a single look at `dist` (Codex PR471-r3): the helper compiles into its own temp dir,
+// tries one atomic `rename(tmp, dist)`, and then WAITS (poll, bounded) for `dist/index.js`. Whoever else is building
+// (a peer helper's rename, or build-loop's own tsc writing into `dist`) makes `index.js` appear; the helper never writes
+// into `dist`, and only fails when `index.js` has not appeared after the wait.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 if (!existsSync(built)) {
-  // A `dist` that exists without `index.js` is someone else's compile in progress, or a killed one. The helper never
-  // writes into it (Codex PR471-r1 and r2: every write into a live `dist` raced with another writer), and fails loudly.
-  if (existsSync(dist)) throw new Error("@devos/build-loop dist exists without index.js (a build in progress or killed): remove packages/build-loop/dist and run again");
   const tmp = `${loopDir}dist.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
   try {
     mkdirSync(tmp);
     execFileSync("pnpm", ["--filter", "@devos/build-loop", "exec", "tsc", "-p", "tsconfig.json", "--outDir", tmp], { cwd: loopDir, stdio: "inherit" });
     if (!existsSync(`${tmp}/index.js`)) throw new Error("@devos/build-loop compiled without dist/index.js");
-    // One atomic rename publishes it. A loser of the race finds `dist` already there (rename onto a non-empty directory fails) and discards its own copy.
-    try { renameSync(tmp, dist); } catch (e) { if (!existsSync(built)) throw e; }
+    // One atomic rename publishes it. If `dist` already exists (peer won, or a peer tsc is writing there) the rename fails and we wait below.
+    if (!existsSync(dist)) { try { renameSync(tmp, dist); } catch { /* wait for the other builder */ } }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+  for (let i = 0; i < 240 && !existsSync(built); i++) await sleep(500);
 }
-if (!existsSync(built)) throw new Error("@devos/build-loop did not build: dist/index.js is missing");
+if (!existsSync(built)) throw new Error("@devos/build-loop did not build: dist/index.js is missing after 120 s (dist exists but incomplete? remove packages/build-loop/dist and run again)");
