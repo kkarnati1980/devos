@@ -5,8 +5,8 @@
 // No lock (Codex PR467-r2): each process compiles into its own private temp directory next to `dist`, then publishes it
 // with one atomic `rename(tmp, dist)`. A process that loses the race finds `dist` already built and discards its temp
 // directory. A killed compiler leaves only an orphan temp directory, never a partial `dist`. A `dist` without
-// `dist/index.js` counts as absent and is completed by moving each compiled file in by its own atomic rename, `index.js` last; a valid `dist` is never moved.
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+// `dist/index.js` counts as absent and is completed by hard-linking each compiled file in without replacing anything, `index.js` last; a valid `dist` is never moved or overwritten.
+import { existsSync, linkSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -25,20 +25,21 @@ if (!existsSync(built)) {
     if (!existsSync(built)) {
       // Nothing is ever moved aside or deleted (Codex PR467-r3): a valid `dist` is never touched. With no `dist`, one atomic
       // rename publishes it. With an unusable one (no index.js, left by something outside this helper), the compiled
-      // files are renamed in one by one (index.js last), so a reader never sees a half-written file.
+      // files are hard-linked in one by one (index.js last, nothing replaced), so a reader never sees a half-written file.
       if (!existsSync(dist)) {
         try { renameSync(tmp, dist); } catch (e) { if (!existsSync(dist)) throw e; /* another process published first */ }
       }
       if (!existsSync(built)) {
-        // Every file lands by its own atomic rename, `index.js` last (Codex PR469-r1): the file readers trust appears only
-        // once the rest is in place and is never seen half-written, even with several processes doing this at once.
+        // Every file lands by an atomic hard link that never replaces anything, `index.js` last (Codex PR471-r1): a file
+        // another process already put in place is left as it is (same compiler, same bytes), so a completed `dist` is never
+        // overwritten, and the file readers trust appears only once the rest is in, never half-written.
         const files = readdirSync(tmp, { recursive: true, withFileTypes: true }).filter((f) => f.isFile());
         const rel = (f) => relative(tmp, join(f.parentPath ?? f.path, f.name));
         files.sort((a, b) => Number(rel(a) === "index.js") - Number(rel(b) === "index.js"));
         for (const f of files) {
           const to = join(dist, rel(f));
           mkdirSync(dirname(to), { recursive: true });
-          renameSync(join(tmp, rel(f)), to);
+          try { linkSync(join(tmp, rel(f)), to); } catch (e) { if (e.code !== "EEXIST") throw e; }
         }
       }
     }
