@@ -21,13 +21,16 @@
 # (M3.1, after PR434-r3): the staging directory is this install's own build directory, `/root/.devos/sandbox/builds/<build>`
 # (node, app, catalogue.json), made new and never over a live one; the unit runs `/root/.devos/sandbox/current`, the link
 # c2-b-ii-a-1b-i-w switches to a build only after its start proof.
-# M3.1 w3-b2a: then the unit is stopped and the stop proved (`down`: an `is-active` answer counts only with its own
-# status), the unit is staged by `mktemp` + `install -T` and the proof drop-in naming this build by `mktemp`, and both are
-# loaded. Until w3-b2b adds the proof start, the run then takes them down again by the halt's own proved teardown (stop
-# proved after the last reload, every file gone, LoadState `not-found`); it never starts or enables anything and never
-# touches `current`. On a proved teardown it prints `sandboxd-install-staged agent=<digest> egress=<digest>` and exits 0,
-# and this install's build directory and tags are released; an unproved teardown fails `halt-unproven` and keeps them.
-# Every failure from the stop on prints its line and then halts (`sandboxd-install-halted` or `-halt-unproven`).
+# M3.1 w3-b2a (design note "An interim run loads nothing that names its build"): the launcher's build tag is released (one
+# `rmi` that exits 0), a host with any installation (a unit, wants link or runtime drop-in, a unit systemd has loaded or
+# running) is refused (`installed`), then the stop is proved (`down`: an `is-active` answer counts only with its own
+# status) and the unit alone is staged by `mktemp` + `install -T` and loaded. No drop-in is written (the proof drop-in
+# naming a build is w3-b2b's, written right before its proof start), and the unit runs only `current`, the last proved
+# build (AT16v), so nothing loaded can run this unproved build. The run then takes the unit down again by the halt's own proved
+# teardown (stop proved after the last reload, every file gone, LoadState `not-found`); it never starts or enables anything
+# and never touches `current`. On a proved teardown it prints `sandboxd-install-staged agent=<digest> egress=<digest>` and
+# exits 0; an unproved teardown fails `halt-unproven`. Nothing can have run from this install, so its build directory and
+# tags are always released. Every failure from the stop on prints its line and then halts (`-halted` or `-halt-unproven`).
 # Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker,
 # with one exception: a caller's SHELLOPTS, BASH_XTRACEFD or BASH_ENV that is still exported after the drop below ends the
@@ -109,7 +112,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${DROPIN_TMP@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${INSTALLED@a}${LC_ALL@a}${LOCK@a}${NEWB@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -177,9 +180,8 @@ trap '' PIPE
 say() { { timeout --kill-after=1 5 printf '%s\n' "$1" >&8; } 2>/dev/null || true; }
 # Pre-review 2 of c2-b-ii-a-1b-i (low 2): once a failure is being handled, no second signal can cut it short.
 # M3.1 w3-b2a: from the stop on (HALT=1), every failure runs the halt after its own line (design note "A failed install
-# never starts anything", AT16b). INSTALLED keeps this install's build and tags once a drop-in may name them.
+# never starts anything", AT16b).
 HALT=0
-INSTALLED=0
 fail() { trap '' INT TERM HUP; say "sandboxd-install-failed $1"; [ "$HALT" = 0 ] || halt; exit 1; }
 # Design note "One boundary for signals, one rule for paths" (a), after Codex PR437-r3 (1) and PR442-r1: the failing trap is
 # armed as the script's first action after the imported-function refusal, before any path, variable or environment step and before the lock, so no step of the installer runs outside a trap that prints a
@@ -241,13 +243,13 @@ REPO="$(cd "$SELF_DIR/../.." && pwd)" || fail setup
 ROOT="$P/root/.devos/sandbox"
 # Pre-review 1 (low): the lock lives in root's own directory, never in the world-writable /run/lock.
 LOCK="$P/root/.devos/sandboxd-install.lock"
-# M3.1 w3-b2a: the launcher's socket, its unit, the unit's wants link and the install's runtime proof drop-in.
+# M3.1 w3-b2a: the launcher's socket, its unit, the unit's wants link and the runtime proof drop-in (w3-b2b writes it;
+# w3-b2a only refuses a host that has one).
 SOCKET="$P/run/devos-sandbox/sandbox.sock"
 UNIT="$P/etc/systemd/system/devos-sandboxd.service"
 WANTS="$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"
 DROPIN="$P/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf"
 UNIT_TMP=""
-DROPIN_TMP=""
 # Codex PR424-r1 (3), design note "The installer and the launcher name one daemon": every Docker call here uses the
 # endpoint the launcher's driver pins (host.ts `DOCKER_HOST`), with an empty client configuration (no saved context, no
 # injected proxies), so the images are built, inspected and tagged on the daemon the launcher runs them from. The test's
@@ -281,24 +283,23 @@ stopped() {
   down
 }
 # Design note "A failed install never starts anything" (AT16b), as 1b-i-w keeps it: the unit is stopped and disabled, and
-# the unit, its wants link, the proof drop-in and their temp files are removed. The stop is proved a second time after the
-# last reload (Codex PR453-r1 (1)), and this install's build and tags are released (INSTALLED=0) only when that proof, the
-# removals and a positive `not-found` LoadState all hold (Codex PR450-r3 (2), PR453-r3 (1)). Returns 0 only then.
+# the unit, its wants link and its temp file are removed (w3-b2a writes no drop-in, and never removes one it did not write).
+# The stop is proved a second time after the last reload (Codex PR453-r1 (1)); the halt is proved only when that proof,
+# the removals and a positive `not-found` LoadState all hold (Codex PR450-r3 (2), PR453-r3 (1)). Returns 0 only then.
 # No glob is used (a caller's `failglob` is refused at start-up, but no removal here depends on it).
 unstage() {
   local stop_ok=0 load rc rl=1
   stopped && stop_ok=1
   sc disable devos-sandboxd
-  { rm -f "$UNIT" "$WANTS" "$DROPIN" ${DROPIN_TMP:+"$DROPIN_TMP"} ${UNIT_TMP:+"$UNIT_TMP"}; } 2>/dev/null
+  { rm -f "$UNIT" "$WANTS" ${UNIT_TMP:+"$UNIT_TMP"}; } 2>/dev/null
   # Codex PR463-r1 (2): the reads below prove the halt only after a reload that succeeded; a failed or timed-out reload
-  # leaves systemd's cached unit (and its drop-in's ExecStart) in place, whatever the files on disk say.
+  # leaves systemd's cached unit in place, whatever the files on disk say.
   if sc daemon-reload; then rl=0; fi
   load="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)"; rc=$?
   [ "$rc" = 0 ] || load=unanswered
   if [ "$stop_ok" = 1 ]; then down || stop_ok=0; fi
   if [ "$stop_ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
-     && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] && [ "$rl" = 0 ] && [ "$load" = not-found ]; then
-    INSTALLED=0
+     && [ "$rl" = 0 ] && [ "$load" = not-found ]; then
     return 0
   fi
   return 1
@@ -345,13 +346,12 @@ cleanup() {
   # Codex PR426-r3 (3): only a container this install created, by its own name, is removed.
   if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
   # Pre-review of c2-b-ii-a-1b-i-s (low 2): the launcher's build image is this run's own tag too, released with the others.
-  # M3.1 w3-b2a: the agent and egress tags, and the build directory below, are kept while a drop-in may still name this
-  # build (INSTALLED, cleared only by a proved halt).
-  if [ -n "$BUILD" ] && [ "$INSTALLED" = 0 ]; then d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
+  # M3.1 w3-b2a: nothing can run from this install (no drop-in names it), so its tags are always released here.
+  if [ -n "$BUILD" ]; then d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
   # Design note "No line the installer prints can block" (pre-review low): the group's fd 2 also takes the shell's own
   # job-status line if `rm` alone is killed, which would otherwise be a blocking write with the signals ignored.
-  [ -z "$STAGE" ] || [ "$INSTALLED" = 1 ] || { rm -rf "$STAGE"; } 2>/dev/null
+  [ -z "$STAGE" ] || { rm -rf "$STAGE"; } 2>/dev/null
 }
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
 STAGE=""
@@ -479,12 +479,16 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
     writeFileSync(process.env.OUT, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
   ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail catalogue
 
-# M3.1 w3-b2a (split plan replacing #458): the stop, proved; the unit staged by `mktemp` + `install -T`; the proof drop-in
-# staged by `mktemp`. From the stop on, every failure halts (HALT=1).
-# Codex PR463-r1 (1): until w3-b2b brings the proof start and the put-back, the interim run never touches an existing
-# installation. A unit file or wants link, or a launcher systemd still has loaded or running, fails `installed` before the
-# stop, with nothing stopped, removed or written (AT16s: installed files are left untouched).
-{ [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ]; } || fail installed
+# M3.1 w3-b2a (split plan replacing #458): the stop, proved; the unit staged by `mktemp` + `install -T`. From the stop on,
+# every failure halts (HALT=1).
+# AT16b (Codex PR463-r2 (1)): the launcher's build tag is released by one `rmi` that must exit 0 before the stop (and
+# before any systemctl call), so a Docker failure here fails `cleanup` with nothing stopped. The extraction is done.
+d 60 rmi "devos-sandboxd-build:$BUILD" >/dev/null 2>&1 || fail cleanup
+# Codex PR463-r1 (1), PR463-r2 (3), design note "An interim run loads nothing that names its build" (M3.1, 12 Dec 2026):
+# until w3-b2b brings the proof start and the put-back, the interim run never touches an existing installation. A unit
+# file, wants link or runtime drop-in (a link included), or a launcher systemd still has loaded or running fails `installed`
+# before the stop, with nothing stopped, removed or written (AT16s: installed files are left untouched).
+{ [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ]; } || fail installed
 pre="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)" || fail installed
 [ "${pre//[^a-z-]/}" = not-found ] && down || fail installed
 HALT=1
@@ -509,39 +513,26 @@ UNIT_TMP="$(mktemp "$UNIT.XXXXXXXX" 2>/dev/null)" || fail unit
 { [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ] && install -T -m 0644 "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT_TMP" \
   && [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ] && mv -fT "$UNIT_TMP" "$UNIT"; } 2>/dev/null || fail unit
 UNIT_TMP=""
-# Design note (c): the proof start (w3-b2b) runs this install's build, not `current`: the runtime drop-in empties
-# `ExecStart=` and names the new build's paths (the same lock and flags as the unit), with `Restart=no` and an empty
-# `RestartForceExitStatus=` ("No restart can pass for the first start", PR432-r1 (1)).
-NEWB="/root/.devos/sandbox/builds/$BUILD"
-# Pre-review of PR453 round 2 (medium): once the drop-in may be written, a dependency, timer or operator start could run
-# this build, so its directory and tags are kept (INSTALLED) unless the halt proves the stop after its last reload.
-INSTALLED=1
-# Codex PR458-r1 (2): the drop-in's temp file is made by `mktemp` (a new regular file, created exclusively, whose name
-# systemd never loads because it does not end in `.conf`), so a link or FIFO planted at a fixed `.tmp` path is never
-# followed or opened. It is filled, given mode 0644 and only then renamed over the drop-in; the halt removes it too.
-{ mkdir -p "$(dirname "$DROPIN")"; } 2>/dev/null || fail unit
-DROPIN_TMP="$(mktemp "$DROPIN.XXXXXXXX" 2>/dev/null)" || fail unit
-{ [ -f "$DROPIN_TMP" ] && [ ! -L "$DROPIN_TMP" ] \
-  && printf '[Service]\nExecStart=\nExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock %s/node %s/app/dist/sandboxd-main.js\nRestart=no\nRestartForceExitStatus=\n' "$NEWB" "$NEWB" > "$DROPIN_TMP" \
-  && chmod 0644 "$DROPIN_TMP" && mv -fT "$DROPIN_TMP" "$DROPIN"; } 2>/dev/null || fail unit
-DROPIN_TMP=""
+# Codex PR463-r2 (2), design note "An interim run loads nothing that names its build": no proof drop-in is written here.
+# The unit's one `ExecStart` runs `current` (AT16v), the last proved build, never this one, so a dependency, timer or
+# operator start of the loaded unit can run only what boot would run; the teardown then proves it stopped.
 sc daemon-reload || fail daemon-reload
 # Interim end of w3-b2a (decision recorded in M3.1, 12 Dec 2026): nothing is started yet (the proof start, read-backs and
-# switch are w3-b2b's), so the staged unit and drop-in are taken down again by the halt's own proved teardown. Only a
-# proved teardown (stop proved after the last reload, every file gone, LoadState `not-found`) lets the run go on to release
-# this install's build and report it staged; otherwise the run fails `halt-unproven` and keeps the build and its tags.
+# switch are w3-b2b's), so the staged unit is taken down again by the halt's own proved teardown. Only a proved teardown
+# (stop proved after the last reload, every file gone, LoadState `not-found`) lets the run report it staged; otherwise
+# the run fails `halt-unproven` (the build and tags are released either way: nothing could run from them).
 # Pre-review of w3-b2a (medium): the signals are ignored BEFORE HALT is cleared, so no signal can find HALT=0 while the
-# staged unit and drop-in are still loaded (its `fail` would then skip the halt and leave them naming a kept build).
+# staged unit is still loaded (its `fail` would then skip the halt and leave it loaded).
 trap '' INT TERM HUP
 HALT=0
 unstage || fail halt-unproven
 trap 'fail interrupted' INT TERM HUP
 
 # c2-b-ii-a-1b-i-s ends here (see the header): nothing is installed. Codex PR431-r1 (1): success is reported only once what
-# this run staged is proved gone: this run's three tags removed by one `rmi` that exits 0 (while the empty client
-# configuration in the staging directory still exists), then the staging directory removed; otherwise the run fails
-# `cleanup` (and the EXIT trap tries again, best effort). The EXIT trap then has nothing left.
-d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || fail cleanup
+# this run staged is proved gone: this run's other two tags removed by one `rmi` that exits 0 (the build tag went before
+# the stop; the empty client configuration in the staging directory still exists), then the staging directory removed;
+# otherwise the run fails `cleanup` (and the EXIT trap tries again, best effort). The EXIT trap then has nothing left.
+d 60 rmi "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || fail cleanup
 BUILD=""
 # Same design note (Codex PR442-r3): the last removal, like the EXIT trap's, runs with INT, TERM and HUP ignored (and so
 # ignored in `rm` too), so no signal can leave half a build directory; from here the run only reports and exits 0.

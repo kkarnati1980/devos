@@ -246,7 +246,11 @@ test("c2-b-ii-a-1b-i-s: a good staging run builds from the pinned bases, pins th
   // run's own tags are removed on exit.
   nothingInstalled(s, "good");
   const build = /:(i-[0-9]{14}-[0-9a-f]{8}) /.exec(calls.find((c) => c.includes("role.Dockerfile")))[1];
-  assert.equal(calls.at(-1), `docker rmi devos-sandboxd-build:${build} ghcr.io/devos/sandbox-agent:${build} ghcr.io/devos/sandbox-egress:${build}`);
+  // AT16b (Codex PR463-r2 (1)): the launcher's build tag is released by its own `rmi` before any systemctl call (so before
+  // the stop); the other two tags are released last.
+  assert.equal(calls.at(-1), `docker rmi ghcr.io/devos/sandbox-agent:${build} ghcr.io/devos/sandbox-egress:${build}`);
+  const rmiBuild = calls.indexOf(`docker rmi devos-sandboxd-build:${build}`);
+  assert.ok(rmiBuild > 0 && rmiBuild < calls.findIndex((c) => c.startsWith("systemctl")), "build tag released before the stop");
   // The launcher's build is tagged under this run's own tag too, and extracted from it (pre-review low 2).
   assert.ok(calls.some((c) => new RegExp(`^docker build .*sandboxd\\.Dockerfile .* -t devos-sandboxd-build:${build} `).test(c)));
   // Codex PR431-r1 (2): the extraction never pulls.
@@ -394,9 +398,12 @@ test("c2-b-ii-a-1b-i-s (pre-review 3, medium): a staging run never moves the nam
     const builds = s.calls.filter((c) => c.startsWith("docker build"));
     assert.ok(builds.every((c) => !/ -t ghcr\.io\/devos\/sandbox-(agent|egress) /.test(c)), label);
     const rmi = s.calls.filter((c) => c.startsWith("docker rmi"));
-    assert.equal(rmi.length, 1, label);
-    assert.ok(!rmi[0].includes(OLD), label);
-    assert.match(rmi[0], /^docker rmi devos-sandboxd-build:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-agent:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-egress:i-[0-9]{14}-[0-9a-f]{8}$/, label);
+    // M3.1 w3-b2a: a good run releases the build tag before the stop and the other two last; a failed one, all three on exit.
+    assert.equal(rmi.length, label === "{}" ? 2 : 1, label);
+    for (const c of rmi) {
+      assert.ok(!c.includes(OLD), label);
+      assert.match(c, /^docker rmi( (devos-sandboxd-build|ghcr\.io\/devos\/sandbox-(agent|egress)):i-[0-9]{14}-[0-9a-f]{8})+$/, label);
+    }
     // The installed files and the build record are untouched.
     assert.equal(readFileSync(path.join(s.root, "node"), "utf8"), "old-node", label);
     assert.equal(readFileSync(path.join(s.root, "catalogue.json"), "utf8"), "old-catalogue", label);
@@ -457,13 +464,16 @@ test("c2-b-ii-a-1b-i-s (Codex PR431-r1 (1)): success is reported only after this
   assert.equal(s.r.status, 1);
   assert.equal(s.r.stdout, "");
   assert.equal(s.r.stderr, "sandboxd-install-failed cleanup\n");
-  // One proved removal, then the EXIT trap's best-effort retry; no staging directory is left.
+  // One proved removal (the build tag's, AT16b: before the stop, so nothing is stopped and no systemctl call is made),
+  // then the EXIT trap's best-effort retry; no staging directory is left.
   assert.equal(s.calls.filter((c) => c.startsWith("docker rmi devos-sandboxd-build:i-")).length, 2);
+  assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), "no systemctl call");
   nothingInstalled(s, "rmi");
-  // A good run's last call is that one removal: the EXIT trap has nothing left to do.
+  // A good run's last call is the second proved removal: the EXIT trap has nothing left to do.
   const ok = setup();
   assert.equal(ok.r.status, 0, ok.r.stderr);
-  assert.equal(ok.calls.filter((c) => c.startsWith("docker rmi")).length, 1);
+  assert.equal(ok.calls.filter((c) => c.startsWith("docker rmi")).length, 2);
+  assert.match(ok.calls.at(-1), /^docker rmi ghcr\.io\/devos\/sandbox-agent:i-\S+ ghcr\.io\/devos\/sandbox-egress:i-\S+$/);
 });
 
 // AT16v (c2-b-ii-a-1b-i-v, design note "A start is proved to run the files it installs, and boot runs only the last proved
@@ -652,8 +662,7 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
   for (const l of lines) {
     const bare = l.replace(/timeout --kill-after=1 5 printf/g, "");
     if (!/\bprintf\b/.test(bare)) continue;
-    // M3.1 w3-b2a: the proof drop-in's content is written into its own `mktemp` file, never to stdout or stderr.
-    assert.ok(/\$\(realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || l.endsWith('> "$DROPIN_TMP" \\'), l);
+    assert.ok(/\$\(realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"`, l);
   }
   // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
   const calls = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\bdigest ghcr/.test(l));
@@ -778,7 +787,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${DROPIN_TMP@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${INSTALLED@a}${LC_ALL@a}${LOCK@a}${NEWB@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${HALT@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${UNIT_TMP@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${ext@a}${line@a}${load@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${rl@a}${s@a}${stop_ok@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1463,14 +1472,12 @@ test("AT16v-b1 (Codex PR461-r3, medium): under every exported shell option, a si
   }
 });
 
-// M3.1 w3-b2a (split plan replacing #458): the stop proof, the unit staged by `mktemp` + `install -T`, the proof drop-in
-// staged by `mktemp`, and the proved teardown that ends the run until w3-b2b adds the proof start.
+// M3.1 w3-b2a (split plan replacing #458; design note "An interim run loads nothing that names its build"): the stop proof, the
+// unit staged by `mktemp` + `install -T` (no drop-in), and the proved teardown that ends the run until w3-b2b.
 const UNIT_REL = "etc/systemd/system/devos-sandboxd.service";
 const DROPIN_REL = "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf";
 const sys = (s) => s.calls.filter((c) => c.startsWith("systemctl"));
 const buildId = (s) => s.calls.map((c) => c.match(/-t devos-sandboxd-build:(i-\d{14}-[0-9a-f]{8}) /)).find(Boolean)?.[1];
-const dropinFor = (b) =>
-  `[Service]\nExecStart=\nExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock /root/.devos/sandbox/builds/${b}/node /root/.devos/sandbox/builds/${b}/app/dist/sandboxd-main.js\nRestart=no\nRestartForceExitStatus=\n`;
 const failedHalt = (s, reason, halt, label) => {
   assert.equal(s.r.status, 1, `${label}: ${s.r.stdout}${s.r.stderr}`);
   assert.equal(s.r.stdout, "", label);
@@ -1478,15 +1485,17 @@ const failedHalt = (s, reason, halt, label) => {
   assert.ok(!s.calls.some((c) => /^systemctl (start|enable|restart)/.test(c)), `${label}: nothing started`);
 };
 
-test("w3-b2a: a good run proves the stop, stages the unit and the proof drop-in, loads them, then takes them down by a proved teardown", { timeout: 60_000 }, () => {
+test("w3-b2a: a good run proves the stop, stages and loads the unit alone (no drop-in), then takes it down by a proved teardown", { timeout: 60_000 }, () => {
   const s = setup();
   staged(s, "good");
   assert.equal(s.r.stderr, "");
   const b = buildId(s);
   assert.ok(b, "build id");
-  // What the reload saw: the repository's unit, byte for byte, and a drop-in naming this build with no restart.
+  // What the reload saw: the repository's unit, byte for byte, and no drop-in (Codex PR463-r2 (2): nothing loaded names
+  // this build; the unit runs only `current`, the last proved build, AT16v).
   assert.equal(readFileSync(path.join(s.dir, "seen-unit"), "utf8"), readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8"));
-  assert.equal(readFileSync(path.join(s.dir, "seen-dropin"), "utf8"), dropinFor(b));
+  assert.ok(!existsSync(path.join(s.dir, "seen-dropin")), "no drop-in loaded");
+  assert.ok(!s.calls.some((c) => c.includes(b) && c.startsWith("systemctl")), "no systemctl call names the build");
   // A fresh host: the unit is not loaded and not running, so the first proof needs no `stop`; the teardown stops the
   // staged (loaded) unit, proves the stop again after its last reload and reads LoadState back.
   assert.deepEqual(sys(s), [
@@ -1506,7 +1515,7 @@ test("w3-b2a: a good run proves the stop, stages the unit and the proof drop-in,
   nothingInstalled(s, "good");
 });
 
-test("w3-b2a (Codex PR463-r1 (1)): an existing installation (a unit file, a wants link, a loaded or running launcher) fails `installed` and is left exactly as it was", { timeout: 120_000 }, () => {
+test("w3-b2a (Codex PR463-r1 (1), PR463-r2 (3)): an existing installation (a unit file, a wants link, a drop-in, a loaded or running launcher) fails `installed` and is left exactly as it was", { timeout: 120_000 }, () => {
   const seedUnit = (prefix) => { mkdirSync(path.join(prefix, path.dirname(UNIT_REL)), { recursive: true }); writeFileSync(path.join(prefix, UNIT_REL), "old unit\n"); };
   const seedWants = (prefix) => { const w = path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"); mkdirSync(path.dirname(w), { recursive: true }); symlinkSync("/etc/systemd/system/devos-sandboxd.service", w); };
   for (const [env, pre, label] of [
@@ -1515,6 +1524,8 @@ test("w3-b2a (Codex PR463-r1 (1)): an existing installation (a unit file, a want
     [{ ACTIVE: "1" }, (p) => { seedUnit(p); seedWants(p); }, "an enabled, running install"],
     [{}, seedWants, "a wants link"],
     [{ PRE_LOAD_STATE: "loaded" }, () => {}, "a unit loaded from elsewhere, not running"],
+    [{}, (p) => { mkdirSync(path.join(p, path.dirname(DROPIN_REL)), { recursive: true }); writeFileSync(path.join(p, DROPIN_REL), "old drop-in\n"); }, "a drop-in alone"],
+    [{}, (p) => { mkdirSync(path.join(p, path.dirname(DROPIN_REL)), { recursive: true }); symlinkSync("/nowhere", path.join(p, DROPIN_REL)); }, "a dangling drop-in link"],
   ]) {
     const s = setup(env, pre);
     assert.equal(s.r.status, 1, label);
@@ -1526,6 +1537,8 @@ test("w3-b2a (Codex PR463-r1 (1)): an existing installation (a unit file, a want
     if (label.includes("wants") || label.includes("enabled")) assert.equal(readlinkSync(path.join(s.prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")), "/etc/systemd/system/devos-sandboxd.service", label);
     assert.ok(!existsSync(path.join(s.dir, "seen-unit")), `${label}: nothing staged`);
     assert.deepEqual(readdir(path.join(s.root, "builds")), [], `${label}: build released`);
+    if (label.includes("drop-in alone")) assert.equal(readFileSync(path.join(s.prefix, DROPIN_REL), "utf8"), "old drop-in\n", label);
+    if (label.includes("drop-in link")) assert.equal(readlinkSync(path.join(s.prefix, DROPIN_REL)), "/nowhere", label);
   }
 });
 
@@ -1550,16 +1563,14 @@ test("w3-b2a (Codex PR458-r1 (1)): an `is-active` answer counts only with its ow
   }
 });
 
-test("w3-b2a (Codex PR458-r1 (2), PR458-r2 (2)): the unit and drop-in temp files are made by mktemp; a directory, link or FIFO at the old fixed `.tmp` paths is never written through", { timeout: 120_000 }, () => {
+test("w3-b2a (Codex PR458-r2 (2)): the unit's temp file is made by mktemp; a directory, link or FIFO at the old fixed `.tmp` path is never written through", { timeout: 120_000 }, () => {
   for (const kind of ["dir", "link", "fifo"]) {
     let victim;
     const s = setup({}, (prefix) => {
       mkdirSync(path.join(prefix, path.dirname(UNIT_REL)), { recursive: true });
-      mkdirSync(path.join(prefix, path.dirname(DROPIN_REL)), { recursive: true });
-      mkdirSync(path.join(prefix, `${UNIT_REL}.tmp`));
       victim = path.join(prefix, "victim");
       writeFileSync(victim, "victim\n");
-      const t = path.join(prefix, `${DROPIN_REL}.tmp`);
+      const t = path.join(prefix, `${UNIT_REL}.tmp`);
       if (kind === "link") symlinkSync(victim, t);
       if (kind === "fifo") spawnSync("mkfifo", [t]);
       if (kind === "dir") mkdirSync(t);
@@ -1567,29 +1578,27 @@ test("w3-b2a (Codex PR458-r1 (2), PR458-r2 (2)): the unit and drop-in temp files
     staged(s, kind);
     assert.equal(readFileSync(victim, "utf8"), "victim\n", kind);
     assert.equal(readFileSync(path.join(s.dir, "seen-unit"), "utf8"), readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8"), kind);
-    assert.equal(readFileSync(path.join(s.dir, "seen-dropin"), "utf8"), dropinFor(buildId(s)), kind);
-    assert.deepEqual(readdir(path.join(s.prefix, `${UNIT_REL}.tmp`)), [], `${kind}: the planted directory is left empty`);
-    // Only the planted entry is left; no temp file of this run remains.
-    const left = (rel) => readdir(path.join(s.prefix, path.dirname(rel))).filter((n) => n !== path.basename(`${rel}.tmp`));
-    assert.deepEqual(left(UNIT_REL), [], kind);
-    assert.deepEqual(left(DROPIN_REL), [], kind);
+    if (kind === "dir") assert.deepEqual(readdir(path.join(s.prefix, `${UNIT_REL}.tmp`)), [], `${kind}: the planted directory is left empty`);
+    // Only the planted entry is left; no temp file of this run remains, and no drop-in directory was ever made.
+    assert.deepEqual(readdir(path.join(s.prefix, path.dirname(UNIT_REL))).filter((n) => n !== path.basename(`${UNIT_REL}.tmp`)), [], kind);
+    assert.ok(!existsSync(path.join(s.prefix, path.dirname(DROPIN_REL))), `${kind}: no drop-in directory`);
   }
   const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
   assert.ok(!src.some((l) => /\.tmp"/.test(l)), "no fixed `.tmp` path");
   assert.ok(src.some((l) => l.includes('UNIT_TMP="$(mktemp "$UNIT.XXXXXXXX"')), "unit temp by mktemp");
-  assert.ok(src.some((l) => l.includes('DROPIN_TMP="$(mktemp "$DROPIN.XXXXXXXX"')), "drop-in temp by mktemp");
   assert.ok(src.some((l) => l.includes("install -T -m 0644")), "install -T");
+  // Design note "An interim run loads nothing that names its build": the only lines naming the drop-in are the start-up readonly
+  // check, its path and the refusal; nothing writes or removes it.
+  assert.equal(src.filter((l) => l.includes("$DROPIN") || l.includes("DROPIN=")).length, 2, "the drop-in is only refused, never written or removed");
 });
 
-test("w3-b2a: a failure after the drop-in is written halts; a proved halt releases the build, an unproved one keeps it and its tags", { timeout: 120_000 }, () => {
+test("w3-b2a: a failure after the unit is loaded halts; nothing can have run from this install, so its build and tags are always released", { timeout: 120_000 }, () => {
   // Codex PR463-r1 (2): a halt whose reload failed is never proved, whatever the files and LoadState say.
   const s = setup({ SYSTEMCTL_FAIL: "daemon-reload" });
   failedHalt(s, "daemon-reload", "halt-unproven", "reload fails");
-  assert.deepEqual(readdir(path.join(s.root, "builds")), [buildId(s)], "reload fails: the build is kept");
   const late = setup({ FAIL_LATE_RELOAD: "1" });
   assert.equal(late.r.status, 1, "the teardown's reload fails");
   assert.equal(late.r.stderr, "sandboxd-install-failed halt-unproven\n", "the teardown's reload fails");
-  assert.deepEqual(readdir(path.join(late.root, "builds")), [buildId(late)], "the teardown's reload fails: the build is kept");
   for (const [env, label] of [
     [{ ACTIVE_AFTER_RELOAD: "1" }, "a dependency starts the launcher at the teardown's reload"],
     [{ LOAD_STATE: "loaded" }, "the unit stays loaded"],
@@ -1599,10 +1608,12 @@ test("w3-b2a: a failure after the drop-in is written halts; a proved halt releas
     assert.equal(t.r.status, 1, label);
     assert.equal(t.r.stdout, "", label);
     assert.equal(t.r.stderr, "sandboxd-install-failed halt-unproven\n", label);
-    const b = buildId(t);
-    assert.deepEqual(readdir(path.join(t.root, "builds")), [b], `${label}: the build is kept`);
-    assert.ok(!t.calls.some((c) => c.startsWith("docker rmi") && c.includes(`ghcr.io/devos/sandbox-agent:${b}`)), `${label}: its tags are kept`);
     assert.ok(!t.calls.some((c) => /^systemctl (start|enable|restart)/.test(c)), `${label}: nothing started`);
+  }
+  for (const t of [s, late]) {
+    const b = buildId(t);
+    assert.deepEqual(readdir(path.join(t.root, "builds")), [], `${b}: the build is released`);
+    assert.ok(t.calls.some((c) => c.startsWith("docker rmi") && c.includes(`ghcr.io/devos/sandbox-agent:${b}`)), `${b}: its tags are released`);
   }
 });
 
@@ -1623,9 +1634,10 @@ test("w3-b2a (pre-review, medium 1): a signal while the staged unit is loaded ha
   assert.deepEqual(src.slice(i - 2, i), ["trap '' INT TERM HUP", "HALT=0"], "signals ignored before HALT is cleared");
 });
 
-test("w3-b2a (pre-review, low 5): a wants path the teardown cannot remove leaves the halt unproved and keeps the build", { timeout: 60_000 }, () => {
+test("w3-b2a (pre-review, low 5): a wants path the teardown cannot remove leaves the halt unproved", { timeout: 60_000 }, () => {
   const s = setup({ WANTS_STUCK: "1" });
   assert.equal(s.r.status, 1);
   assert.equal(s.r.stderr, "sandboxd-install-failed halt-unproven\n");
-  assert.deepEqual(readdir(path.join(s.root, "builds")), [buildId(s)]);
+  // Nothing could have run from this install (no drop-in names it), so its build is released even here.
+  assert.deepEqual(readdir(path.join(s.root, "builds")), []);
 });
