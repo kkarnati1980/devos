@@ -391,7 +391,10 @@ halt() {
   HALT=0
   set +e
   local ok=0
-  stopped && ok=1
+  # Codex PR481-r2 (1), design note "The halt stops its own unit even when it reads down": a start job queued behind a
+  # dependency (the client timed out) leaves the unit `inactive` with the job pending, and only a `stop` cancels it. So a
+  # unit proved ours is always sent `stop` before the stop proof; a unit not proved ours is never sent one.
+  if [ "$OWNED" = 1 ] && ours; then { sc stop devos-sandboxd.service && down; } && ok=1; else down && ok=1; fi
   # A unit that ended `failed` stays in the manager's memory with no file until reset; the next `--install` would read it as
   # held (`installed`). Reset only after the stop is proved.
   if [ "$ok" = 1 ] && [ "$OWNED" = 1 ]; then sc reset-failed devos-sandboxd.service; fi
@@ -402,7 +405,9 @@ halt() {
   ours && fsx rm -f -- "$UNIT" 2>/dev/null
   fsx rm -f -- "$DROPIN" ${UNIT_TMP:+"$UNIT_TMP"} ${DROPIN_TMP:+"$DROPIN_TMP"} 2>/dev/null
   if [ "$CUR_MADE" = 1 ] && points "$CUR" "builds/$BUILD"; then fsx rm -f -- "$CUR" 2>/dev/null; fi
-  sc daemon-reload
+  # Codex PR481-r2 (2): the halt's reload is judged by its status; without a reload that succeeded the manager's answers
+  # below may be its state from before the removals, so they prove nothing.
+  sc daemon-reload || ok=0
   { [ "$ok" = 1 ] && down && notfound; } || ok=0
   if [ "$ok" = 1 ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] \
      && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] && { [ "$CUR_MADE" != 1 ] || { [ ! -e "$CUR" ] && [ ! -L "$CUR" ]; }; } \
@@ -498,8 +503,9 @@ cleanup() {
   # job-status line if `rm` alone is killed, which would otherwise be a blocking write with the signals ignored.
   # Pre-review of the PR481-r1 fix (medium): after a proved halt the build directory is part of the release too, so its
   # removal is time-limited and proved; a failure prints `release-failed` (once).
-  if [ "$HALTED" = 1 ] && [ -n "$STAGE" ]; then
-    { timeout --kill-after=5 120 rm -rf -- "$STAGE" && [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ]; } 2>/dev/null || say "sandboxd-install-release-failed"
+  # Codex PR481-r2 (3): also after a failed tag release (HALTED=2), which has already printed its line.
+  if [ "$HALTED" != 0 ] && [ -n "$STAGE" ]; then
+    { timeout --kill-after=5 120 rm -rf -- "$STAGE" && [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ]; } 2>/dev/null || { [ "$HALTED" != 1 ] || say "sandboxd-install-release-failed"; }
     return 0
   fi
   [ -z "$STAGE" ] || { rm -rf "$STAGE"; } 2>/dev/null
@@ -552,7 +558,8 @@ export DOCKER_CONFIG="$STAGE/docker-config"
 BUILD="$B"
 
 # Decision D: the group, then the CLI's answer for a missing object.
-if [ -z "$P" ]; then getent group devos-sandbox >/dev/null || groupadd --system devos-sandbox >/dev/null 2>&1 || fail group; fi
+# Codex PR481-r2 (3): both are time-limited (the threat model's "every external call time-limited").
+if [ -z "$P" ]; then timeout --kill-after=5 30 getent group devos-sandbox >/dev/null || timeout --kill-after=5 60 groupadd --system devos-sandbox >/dev/null 2>&1 || fail group; fi
 probe="devos-check-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" || fail setup
 [[ "$probe" =~ ^devos-check-[0-9a-f]{16}$ ]] || fail setup
 d 60 rm -f "$probe" >/dev/null 2>&1 || fail rm-missing

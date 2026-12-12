@@ -1712,6 +1712,9 @@ test("w3-b2b-1 (AT16w-1, AT16b): a failure after the unit is published halts; on
     assert.ok(!alive(s), `${reason}: nothing left running`);
     // Design note "Ask the manager what it loaded; do not predict it": a foreign load is refused before anything starts.
     if (reason !== "unit-foreign") assert.ok(sdCalls(s).includes("systemctl reset-failed devos-sandboxd.service"), `${reason}: reset after the proved stop`);
+    // Codex PR481-r2 (1): a unit proved ours is sent `stop` even when it reads down (a queued start job is cancelled only so);
+    // one never proved ours (unit-foreign) is never sent one.
+    assert.equal(sdCalls(s).includes("systemctl stop devos-sandboxd.service"), reason !== "unit-foreign", `${reason}: stop`);
     if (reason === "unit-foreign") assert.ok(!sdCalls(s).includes("systemctl start devos-sandboxd.service") && !sdCalls(s).some((c) => c.startsWith("systemctl reset-failed")), "never started, never reset");
   }
 });
@@ -1731,6 +1734,21 @@ test("w3-b2b-1 (AT16w-1): a unit file already at the unit's path is never replac
   assert.equal(readdir(path.join(s.root, "builds")).length, 1, "the build is kept");
   assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), "its tags are kept");
 });
+test("w3-b2b-1 (AT16w-1, Codex PR481-r2 (2, 3)): a failed halt reload keeps the halt unproven; a failed tag release still removes the build directory", { timeout: 120_000 }, () => {
+  // Every daemon-reload fails before it reaches the manager: the unit was never loaded, so the manager's answers
+  // (inactive, not-found) would pass, but without a reload that succeeded they prove nothing.
+  const s = install({ SD_FAIL: "daemon-reload" });
+  assert.equal(s.r.stderr, "sandboxd-install-failed daemon-reload\nsandboxd-install-halt-unproven\n");
+  assert.equal(readdir(path.join(s.root, "builds")).length, 1, "the build is kept");
+  const r = install({ SD_FAIL: "start", FAIL_RMI_TAGS: "1" });
+  assert.equal(r.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\nsandboxd-install-release-failed\n");
+  assert.deepEqual(readdir(path.join(r.root, "builds")), [], "the build directory is still removed");
+  // By source: after any halt that proved itself (HALTED 1, or 2 after a failed tag release) the build directory goes through
+  // the time-limited, proved removal, never the unbounded one.
+  const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
+  assert.match(src, /\n  if \[ "\$HALTED" != 0 \] && \[ -n "\$STAGE" \]; then\n(  #.*\n)*    \{ timeout --kill-after=5 120 rm -rf -- "\$STAGE" && /);
+});
+
 test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (2)): a temp unit file this run made and could not remove keeps the halt unproven", { timeout: 60_000 }, () => {
   // A fake \`rm\` that cannot remove the unit's temp name (\`devos-sandboxd.service.XXXXXXXX\`), after the publish and again in
   // the halt.
