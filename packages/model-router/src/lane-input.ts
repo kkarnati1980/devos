@@ -23,7 +23,7 @@ export const ROLES: readonly string[] = Object.freeze(["chief", "analyst", "arch
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 /** A task's history: 1 to 10 000 runs, this boundary's own limit (rule 16e). */
-const MAX_HISTORY = 10_000;
+export const MAX_HISTORY = 10_000;
 const CONFIG_KEYS: readonly string[] = ["models", "roles", "deadlockAttempts"];
 const HISTORY_KEYS: readonly string[] = ["runId", "status", "model", "errorType", "errors", "diff", "artifacts"];
 
@@ -32,7 +32,7 @@ type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type JsonObject = { [key: string]: Json };
 
 /** Rule 16h: the only way in is one string of JSON text, parsed with no reviver, so no caller code can run. */
-function parse(text: unknown, what: string): Json {
+export function parse(text: unknown, what: string): Json {
   if (typeof text !== "string") throw new LaneError("bad_input", `${what} must be JSON text`);
   try {
     return JSON.parse(text) as Json;
