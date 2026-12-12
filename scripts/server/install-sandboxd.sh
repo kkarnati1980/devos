@@ -26,11 +26,12 @@
 # directory, the extraction container and this install's own tags (nothing ever ran from them).
 # M3.1 w3-b2a5, design note "The interim run changes no systemd state" (after the review-round limits on #463, #464, #468
 # and #470, each of which found one more way an interim stage-and-teardown meets systemd state it did not make): before it
-# reports staged, the run refuses any host with an installation (`installed`: an entry named for the unit in any path the
-# manager's own `UnitPath` names, a link that leads to the unit, an entry at the socket path, a RuntimeDirectory with any
-# entry, or a unit of the launcher's name that systemd already holds). It does so by reads alone: its only systemctl calls are
-# `show -p UnitPath` and `list-units`, and its only busctl call is the manager's `GetUnit` for each launcher name (an alias
-# included); none of them loads a unit, and it writes nothing under any unit path or /run. The stop, the unit, the load, the proof start
+# reports staged, the run refuses a host with an installation it can see without a scan (`installed`: the unit file, wants
+# link or runtime drop-in at their fixed paths, an entry at the socket path, a RuntimeDirectory with any entry, or a unit of
+# the launcher's name that systemd already holds). It does so by reads alone: its only systemctl call is `list-units`, and
+# its only busctl call is the manager's `GetUnit` for each launcher name (an alias included); none of them loads a unit, and
+# it writes nothing under any unit path or /run. The unit-path scan (w3-b2a6, "The unit-path scan belongs to the
+# transaction it guards"), the stop, the unit, the load, the proof start
 # and the halt all move to w3-b2b, as one locked transaction.
 # Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker,
@@ -113,7 +114,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${BUSCTL@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${l@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${s@a}${t@a}${up@a}${ups@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${BUSCTL@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${s@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -288,80 +289,13 @@ held_none() {
     [ "$s" = "Call failed: Unit devos-sandboxd.$t not loaded."$'\n'"x1" ] || return 1
   done
 }
-# Design note "The run owns the unit's name everywhere systemd looks, or touches nothing" (Codex PR463-r3, kept from
-# w3-b2a2–4): returns 0 only when no entry named for the launcher (`devos-sandboxd.*`: the unit, its `.d` directory, a
-# dependency link, or a `.socket`, `.timer` or `.path` of that name, which would activate it), no prefix drop-in directory
-# systemd merges into it (`devos-.service.d`, `service.d`; Codex PR464-r1 (2)), and no link whose own target names the unit
-# or that finally leads to a name of the unit through any chain (Codex PR464-r2 (2), `realpath -m`) exists at any depth in
-# any unit path. Linked directories are followed (`-L`, as systemd follows a linked `.wants` directory); a link loop makes
-# `find` fail. A search or resolution that fails or times out is not proof.
-# Codex PR464-r3 (1), design note "The unit paths are systemd's own answer" (w3-b2a3): the paths are the running manager's
-# own (`systemctl show -p UnitPath`, which includes every directory a `SYSTEMD_UNIT_PATH` in its environment adds), never a
-# list written here, plus the unit's own directory, always. An answer that fails, times out, is empty, holds a line break
-# or tab, or holds an entry that is not an absolute path is not proof. (Recorded limit, PR468-r2 low: systemd 255
-# shell-quotes a UnitPath entry with a space; such an entry splits into a relative word and is refused, fail-closed.)
-# One entry's chain (see the note in `unit_free`): 0 when no hop and not the final path has a name of the unit. $2 is
-# the scan's deadline (epoch seconds): no `readlink` or `realpath` starts after it.
-hop() {
-  local t="$1" l n=0
-  while [ -L "$t" ]; do
-    n=$((n + 1)); [ "$n" -le 40 ] || return 1
-    printf -v l '%(%s)T' -1 || return 1
-    [ "$l" -lt "$2" ] || return 1
-    l="$(timeout --kill-after=5 10 readlink -- "$t" 2>/dev/null && printf x)" || return 1
-    l="${l%$'\n'x}"
-    # Pre-review of the PR473-r1 fix (low): trailing slashes are dropped before the name is judged, so a target written
-    # as `…/devos-sandboxd.service/` is still that name.
-    while [ "${#l}" -gt 1 ] && [ "${l%/}" != "$l" ]; do l="${l%/}"; done
-    case "${l##*/}" in devos-sandboxd.*|devos-.service.d|service.d) return 1 ;; esac
-    case "$l" in /*) t="$l" ;; *) t="${t%/*}/$l" ;; esac
-  done
-  printf -v l '%(%s)T' -1 || return 1
-  [ "$l" -lt "$2" ] || return 1
-  l="$(timeout --kill-after=5 10 realpath -m -- "$1" 2>/dev/null && printf x)" || return 1
-  l="${l%$'\n'x}"
-  case "${l##*/}" in devos-sandboxd.*|devos-.service.d|service.d) return 1 ;; esac
-}
-unit_free() {
-  local n r s t up ups
-  # Codex PR473-r2 (2), design note "The whole scan has one deadline": every `readlink` and `realpath` of a hop runs under
-  # its own 10-second limit, and the whole scan (the UnitPath read, every unit path's `find` and every hop) has one
-  # 60-second deadline read from the shell's own clock (`printf '%(%s)T'`, a builtin): a unit path's `find`, a
-  # `readlink` or a `realpath` that would start after it fails `installed`, so the scan holds the lock for at most the deadline plus one bounded call.
-  printf -v n '%(%s)T' -1 || return 1
-  n=$((n + 60))
-  up="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p UnitPath --value 2>/dev/null)" || return 1
-  case "$up" in *$'\n'*|*$'\t'*) return 1 ;; esac
-  IFS=' ' read -r -a ups <<<"$up" || return 1
-  [ "${#ups[@]}" -gt 0 ] || return 1
-  set -- "${ups[@]}" "${UNIT%/*}"
-  for t in "$@"; do case "$t" in /*) ;; *) return 1 ;; esac; done
-  while [ "$#" -gt 0 ]; do
-    printf -v s '%(%s)T' -1 || return 1
-    [ "$s" -lt "$n" ] || return 1
-    if [ -e "$1" ] || [ -L "$1" ]; then
-      timeout --kill-after=10 30 find -L "$1" \( -name 'devos-sandboxd.*' -o -name 'devos-.service.d' -o -name 'service.d' \) -exec false {} + >/dev/null 2>&1 || return 1
-      # Codex PR473-r1 (2), (3), design note "A link is judged by every name on its way": every entry (linked directories
-      # followed) is walked link by link, and the run fails when any hop's target, or the final resolved path, has a
-      # name of the unit (`devos-sandboxd.*`, `devos-.service.d`, `service.d`, matched on the whole last component,
-      # so `backup-devos-sandboxd.service` is not one). Names are read NUL-separated; a read, a `readlink` or a
-      # `realpath` that fails, or a chain longer than 40 hops, is not proof.
-      # The walk's own status is its last record: a sentinel `x` written only when `find` exited 0 (a command
-      # substitution would drop the NUL separators).
-      # Pre-review of the PR473-r2 fix (medium): the walk's `find` starts only before the deadline too.
-      printf -v s '%(%s)T' -1 || return 1
-      [ "$s" -lt "$n" ] || return 1
-      r=""
-      while IFS= read -r -d '' t; do
-        [ -z "$r" ] || return 1
-        if [ "$t" = x ] && [ -n "${t##/*}" ]; then r=x; continue; fi
-        hop "$t" "$n" || return 1
-      done < <(timeout --kill-after=10 30 find -L "$1" -mindepth 1 -print0 2>/dev/null && printf 'x\0')
-      [ "$r" = x ] || return 1
-    fi
-    shift
-  done
-}
+# Design note "The unit-path scan belongs to the transaction it guards" (w3-b2a6, after the review-round limit on #473):
+# the walk of every unit path for an entry or link named for the launcher (`unit_free`, `hop`, the manager's `UnitPath`
+# read) is not run here. This run writes nothing under any unit path or /run and makes no state-changing systemd call, so
+# installed files are left untouched by construction, and a scan made here would prove nothing for w3-b2b, which must scan
+# again inside its lock right before it acts. The scan, its cases and the PR473-r3 findings move to w3-b2b. What stays
+# are the fixed-path refusals and the manager's own answers (`loaded_none`, `held_none`), which find any installation
+# systemd has loaded, whichever unit path it came from.
 # Codex PR468-r3 (1): a real directory at the RuntimeDirectory's path that holds any entry is an existing installation's
 # (systemd would remove it with the unit's stop). Absent, or a real directory with no entry, passes; a link or a
 # non-directory there fails (nothing an interim run can prove is its own). A search that fails or times out is not proof.
@@ -543,13 +477,13 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 # M3.1 w3-b2a5, design note "The interim run changes no systemd state" (Codex PR463-r1 (1), PR463-r2 (3), PR468-r2 (1),
 # PR468-r3 (1), kept as reads): until w3-b2b brings the stop, the load, the proof start and the put-back as one locked
 # transaction, a host with any installation is refused before the run reports staged: a unit file, wants link or runtime
-# drop-in (a link included), any entry named for the unit anywhere systemd reads units, an entry at the socket path, a
+# drop-in (a link included), an entry at the socket path, a
 # RuntimeDirectory with any entry, any unit `devos-sandboxd*` systemd holds (`list-units --all`, by canonical ID) and any
 # launcher name a held unit answers to (`GetUnit`, aliases included) all fail `installed`, with nothing stopped, removed
 # or written (AT16s: installed files are left untouched). These reads load no unit (Codex PR473-r1 (1), PR473-r2 (1));
-# the run's only systemctl and busctl calls are these reads.
+# the run's only systemctl and busctl calls are these reads. The scan of every unit path is w3-b2b's (w3-b2a6 note above).
 { [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
-  && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && rundir_clear && unit_free; } || fail installed
+  && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && rundir_clear; } || fail installed
 loaded_none && held_none || fail installed
 
 # c2-b-ii-a-1b-i-s ends here (see the header): nothing is installed. Codex PR431-r1 (1): success is reported only once what
