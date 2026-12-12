@@ -1526,6 +1526,12 @@ test("w3-b2a (Codex PR463-r1 (1), PR463-r2 (3)): an existing installation (a uni
     [{ PRE_LOAD_STATE: "loaded" }, () => {}, "a unit loaded from elsewhere, not running"],
     [{}, (p) => { mkdirSync(path.join(p, path.dirname(DROPIN_REL)), { recursive: true }); writeFileSync(path.join(p, DROPIN_REL), "old drop-in\n"); }, "a drop-in alone"],
     [{}, (p) => { mkdirSync(path.join(p, path.dirname(DROPIN_REL)), { recursive: true }); symlinkSync("/nowhere", path.join(p, DROPIN_REL)); }, "a dangling drop-in link"],
+    // Codex PR463-r3 (1), (2): any entry named for the unit anywhere systemd reads units.
+    [{}, (p) => { const d = path.join(p, "etc/systemd/system/default.target.requires"); mkdirSync(d, { recursive: true }); symlinkSync("/etc/systemd/system/devos-sandboxd.service", path.join(d, "devos-sandboxd.service")); }, "a dangling requires link in another target"],
+    [{}, (p) => { const d = path.join(p, "etc/systemd/system/devos-sandboxd.service.d"); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "override.conf"), "[Service]\nExecStart=\nExecStart=/bin/true\n"); }, "an override in /etc"],
+    [{}, (p) => { const d = path.join(p, "usr/lib/systemd/system"); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "devos-sandboxd.service"), "vendor\n"); }, "a vendor unit file"],
+    [{}, (p) => { const d = path.join(p, "usr/lib/systemd/system/devos-sandboxd.service.d"); mkdirSync(d, { recursive: true }); symlinkSync("usr/lib", path.join(p, "lib")); }, "an override directory reached through a linked /lib"],
+    [{}, (p) => { const d = path.join(p, "run/systemd/generator.late/multi-user.target.wants"); mkdirSync(d, { recursive: true }); symlinkSync("/x", path.join(d, "devos-sandboxd.service")); }, "a generator's dependency link"],
   ]) {
     const s = setup(env, pre);
     assert.equal(s.r.status, 1, label);
@@ -1563,7 +1569,7 @@ test("w3-b2a (Codex PR458-r1 (1)): an `is-active` answer counts only with its ow
   }
 });
 
-test("w3-b2a (Codex PR458-r2 (2)): the unit's temp file is made by mktemp; a directory, link or FIFO at the old fixed `.tmp` path is never written through", { timeout: 120_000 }, () => {
+test("w3-b2a (Codex PR458-r2 (2), PR463-r3): the unit's temp file is made by mktemp; a directory, link or FIFO at the old fixed `.tmp` path is never written through", { timeout: 120_000 }, () => {
   for (const kind of ["dir", "link", "fifo"]) {
     let victim;
     const s = setup({}, (prefix) => {
@@ -1575,13 +1581,14 @@ test("w3-b2a (Codex PR458-r2 (2)): the unit's temp file is made by mktemp; a dir
       if (kind === "fifo") spawnSync("mkfifo", [t]);
       if (kind === "dir") mkdirSync(t);
     });
-    staged(s, kind);
+    // Design note "The run owns the unit's name everywhere systemd looks, or touches nothing": an entry named for the unit
+    // is refused before anything is stopped or written, so the planted entry is never written through.
+    assert.equal(s.r.status, 1, kind);
+    assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", kind);
     assert.equal(readFileSync(victim, "utf8"), "victim\n", kind);
-    assert.equal(readFileSync(path.join(s.dir, "seen-unit"), "utf8"), readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8"), kind);
+    assert.ok(!existsSync(path.join(s.dir, "seen-unit")), `${kind}: nothing loaded`);
     if (kind === "dir") assert.deepEqual(readdir(path.join(s.prefix, `${UNIT_REL}.tmp`)), [], `${kind}: the planted directory is left empty`);
-    // Only the planted entry is left; no temp file of this run remains, and no drop-in directory was ever made.
-    assert.deepEqual(readdir(path.join(s.prefix, path.dirname(UNIT_REL))).filter((n) => n !== path.basename(`${UNIT_REL}.tmp`)), [], kind);
-    assert.ok(!existsSync(path.join(s.prefix, path.dirname(DROPIN_REL))), `${kind}: no drop-in directory`);
+    assert.deepEqual(readdir(path.join(s.prefix, path.dirname(UNIT_REL))), [path.basename(`${UNIT_REL}.tmp`)], kind);
   }
   const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
   assert.ok(!src.some((l) => /\.tmp"/.test(l)), "no fixed `.tmp` path");
