@@ -123,6 +123,8 @@ case "$1" in
     fi
     # Pre-review of w3-b2a (low): once the staged unit was loaded and its file is gone, a launcher a dependency started
     # again reads \`not-found\` while it runs (as on real systemd), so only the stop proof can catch it.
+    # PRE_LOAD_STATE: the answer before anything is staged (a unit loaded from elsewhere, e.g. a vendor unit under /lib).
+    [ -n "$PRE_LOAD_STATE" ] && [ ! -e "${dir}/seen-unit" ] && { printf '%s\\n' "$PRE_LOAD_STATE"; exit 0; }
     # Codex PR463-r1 (2): a unit systemd loaded stays loaded, its file gone or not, until a reload succeeds.
     { [ -e "$U" ] || { [ -e "${dir}/seen-unit" ] && [ ! -e "${dir}/reloaded" ]; } || { [ -e "${dir}/active" ] && [ ! -e "${dir}/seen-unit" ]; }; } && echo loaded || echo not-found; exit 0 ;;
   start|enable|restart) exit 1 ;;
@@ -1512,6 +1514,7 @@ test("w3-b2a (Codex PR463-r1 (1)): an existing installation (a unit file, a want
     [{}, seedUnit, "a unit file"],
     [{ ACTIVE: "1" }, (p) => { seedUnit(p); seedWants(p); }, "an enabled, running install"],
     [{}, seedWants, "a wants link"],
+    [{ PRE_LOAD_STATE: "loaded" }, () => {}, "a unit loaded from elsewhere, not running"],
   ]) {
     const s = setup(env, pre);
     assert.equal(s.r.status, 1, label);
