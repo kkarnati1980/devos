@@ -118,7 +118,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_d@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_p@a}${_sbd_rc@a}${_sbd_t@a}${_sbd_w@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -378,14 +378,20 @@ cleanup() {
   # bound" (c), Codex PR481-r3 (3): in the installing run every release of the build directory is bounded and
   # signal-ignoring (a staging failure included); the staging run keeps its AT16s removal.
   if [ "$MODE" = install ] && [ -n "$STAGE" ]; then
-    # Pre-review of the PR481-r2 fix (medium): `timeout` installs its own handlers for INT, TERM and HUP, so its child
-    # starts with them at their defaults, not ignored; a small `sh` ignores them again and stays the parent of `rm` (no
-    # `exec`; `rm` is not the script's last command, so dash does not exec it either), so a second signal sent to the
-    # removal or to its `sh` parent never stops it half-way (AT16v) (design note "A bounded removal ignores the
-    # signals itself"). The time limit's KILL still bounds it. Recorded limit: a signal sent straight to `timeout`'s own pid
-    # can end the removal by that KILL, which leaves part of the build directory (nothing runs from it; the halt's release
-    # line, `release-failed`, is w3-b2b-1a-ii's).
-    { timeout --kill-after=5 120 sh -c 'trap "" INT TERM HUP; rm -rf -- "$1" && [ ! -e "$1" ]' sh "$STAGE"; } 2>/dev/null
+    # Codex PR486-r1 (1), design note "A bounded removal starts with the signals already ignored": no process stands
+    # between this shell and `rm`. Under `timeout`, the child starts with INT, TERM and HUP at their defaults (timeout
+    # handles them itself) until its own `trap` runs, so a signal in that window ended the removal before it began. Here
+    # `rm` is this shell's own child and inherits the signals this trap already ignores, so no signal sent to it or to
+    # this shell can stop it; a watchdog of this shell's own sends KILL after 120 s, which bounds it.
+    # Codex PR486-r1 (2): a release that fails (an error, the time limit, or anything left at the path) prints the fixed
+    # line `sandboxd-install-release-failed` after the run's own line, so the operator sees it; the exit status stays the
+    # run's (nothing in the EXIT trap decides it).
+    # The watchdog is a plain `sleep` (no subshell left behind holding this run's descriptors): whichever ends first, the
+    # other is killed, and both are reaped before the check.
+    _sbd_rc=1
+    _sbd_d=""
+    { rm -rf -- "$STAGE" & _sbd_p=$!; sleep 120 & _sbd_w=$!; wait -n -p _sbd_d "$_sbd_p" "$_sbd_w"; if [ "$_sbd_d" = "$_sbd_p" ]; then kill -KILL "$_sbd_w"; else kill -KILL "$_sbd_p"; fi; wait "$_sbd_p"; _sbd_rc=$?; wait "$_sbd_w"; } 2>/dev/null >/dev/null
+    { [ "$_sbd_rc" = 0 ] && [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ]; } || say "sandboxd-install-release-failed"
     return 0
   fi
   [ -z "$STAGE" ] || { rm -rf "$STAGE"; } 2>/dev/null

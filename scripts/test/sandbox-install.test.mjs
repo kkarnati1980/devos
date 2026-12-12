@@ -126,7 +126,7 @@ exec ${REAL_DIRNAME} "$@"
   // KILL_AT_RM (Codex PR442-r3): every `rm` of a build directory first sends SIGTERM to the installer and to itself (a
   // process-group signal reaching the removal too), then runs the real rm. An `rm` the installer runs with the signal
   // ignored survives it; one run with the signal at its default dies before removing anything.
-  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
+  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nif [ -n "$FAIL_RM_BUILD" ]; then case "$*" in *"/builds/i-"*) exit 1 ;; esac; fi\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
   for (const f of ["docker", "getfacl", "systemctl", "busctl", "mkdir", "realpath", "dirname", "rm"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
@@ -729,7 +729,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_d@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_p@a}${_sbd_rc@a}${_sbd_t@a}${_sbd_w@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1673,7 +1673,23 @@ test("w3-b2b-1a-i (AT16w-1a-i, AT16v, Codex PR481-r3 (3)): a staging failure in 
   assert.equal(u.r.stderr, "sandboxd-install-failed install-unfinished\n");
   assert.deepEqual(readdir(path.join(u.root, "builds")), [], "the build directory is removed after `install-unfinished` too");
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
-  assert.match(src, /\n  if \[ "\$MODE" = install \] && \[ -n "\$STAGE" \]; then\n(\s*#.*\n)*    \{ timeout --kill-after=5 120 sh -c 'trap "" INT TERM HUP; rm -rf -- "\$1" && \[ ! -e "\$1" \]' sh "\$STAGE"; \} 2>\/dev\/null\n    return 0\n  fi\n/);
+  // Codex PR486-r1 (1): `rm` is the trap shell's own child (it inherits the ignored signals; no `timeout` or `sh` between),
+  // bounded by a `sleep` watchdog.
+  assert.match(src, /\n  if \[ "\$MODE" = install \] && \[ -n "\$STAGE" \]; then\n(\s*#.*\n)*    _sbd_rc=1\n    _sbd_d=""\n    \{ rm -rf -- "\$STAGE" & _sbd_p=\$!; sleep 120 & _sbd_w=\$!; wait -n -p _sbd_d /);
+  const body = src.slice(src.indexOf('  if [ "$MODE" = install ] && [ -n "$STAGE" ]; then'), src.indexOf("    return 0\n  fi\n"));
+  assert.ok(!/\btimeout\b|sh -c/.test(body.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")), "no process between the trap shell and rm");
 });
 
 function lexists(f) { try { readlinkSync(f); return true; } catch { return false; } }
+
+test("w3-b2b-1a-i (AT16w-1a-i, Codex PR486-r1 (2)): a build directory the release cannot remove prints `sandboxd-install-release-failed` after the run's own line", { timeout: 60_000 }, () => {
+  const s = install({ FAIL_RM_BUILD: "1" });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-release-failed\n");
+  assert.equal(readdir(path.join(s.root, "builds")).length, 1, "the directory it could not remove is still there, and said so");
+  const f = install({ FAIL: "build", FAIL_RM_BUILD: "1" });
+  assert.equal(f.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
+  // The staging run keeps its AT16s removal (no new line).
+  const st = setup({ FAIL: "build", FAIL_RM_BUILD: "1" });
+  assert.equal(st.r.stderr, "sandboxd-install-failed build-launcher\n");
+});
