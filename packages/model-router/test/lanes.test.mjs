@@ -22,6 +22,20 @@ test("the package entry @devos/build-loop resolves to is dist/index.js of packag
   assert.equal(dirname(dirname(privateEntry)), realpathSync(pkgDir));
 });
 
+test("with the override unset, the port loads the package by its default specifier @devos/build-loop (a resolve hook maps that name to this run's private build)", async () => {
+  // Always runs, reads no shared dist: the child never sets DEVOS_BUILD_LOOP_ENTRY, so build-loop-port.ts takes its default branch
+  // (`import("@devos/build-loop")`); the hook answers only that exact specifier, with the private build the helper compiled.
+  const { execFileSync } = await import("node:child_process");
+  const hook = "export async function resolve(s, c, next) { if (s === '@devos/build-loop') return { url: process.env.PRIVATE_ENTRY_URL, shortCircuit: true }; return next(s, c); }";
+  const reg = `import { register } from 'node:module'; register('data:text/javascript,' + encodeURIComponent(${JSON.stringify(hook)}));`;
+  const { pathToFileURL } = await import("node:url");
+  const env = { ...process.env, PRIVATE_ENTRY_URL: pathToFileURL(process.env.DEVOS_BUILD_LOOP_ENTRY).href };
+  delete env.DEVOS_BUILD_LOOP_ENTRY;
+  const port = new URL("../dist/build-loop-port.js", import.meta.url).href;
+  const out = execFileSync(process.execPath, ["--input-type=module", "--import", `data:text/javascript,${encodeURIComponent(reg)}`, "-e", `import(${JSON.stringify(port)}).then((m) => console.log(typeof m.createSchedule, typeof m.hold))`], { env, encoding: "utf8" });
+  assert.equal(out.trim(), "function function");
+});
+
 const { startNext, resume, setPreflight, LaneError } = L;
 // Rule 16h: callers hand over JSON text. These helpers write the test's plain values as text; the hostile cases below
 // call L.openPhase and L.runEnded directly with caller objects.
