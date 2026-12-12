@@ -24,6 +24,13 @@
 # Until c2-b-ii-a-1b-i-w merges, the script stops there: it touches no systemd unit, no installed file and no `current`
 # link, prints `sandboxd-install-staged agent=<digest> egress=<digest>` and exits 0, and its EXIT trap removes the build
 # directory, the extraction container and this install's own tags (nothing ever ran from them).
+# M3.1 w3-b2a5, design note "The interim run changes no systemd state" (after the review-round limits on #463, #464, #468
+# and #470, each of which found one more way an interim stage-and-teardown meets systemd state it did not make): before it
+# reports staged, the run refuses any host with an installation (`installed`: an entry named for the unit in any path the
+# manager's own `UnitPath` names, a link that leads to the unit, an entry at the socket path, a RuntimeDirectory with any
+# entry, a unit systemd has loaded, or a launcher not proved down). It does so by reads alone: its only systemctl calls are
+# `show` and `is-active`, and it writes nothing under any unit path or /run. The stop, the unit, the load, the proof start
+# and the halt all move to w3-b2b, as one locked transaction.
 # Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker,
 # with one exception: a caller's SHELLOPTS, BASH_XTRACEFD or BASH_ENV that is still exported after the drop below ends the
@@ -33,7 +40,7 @@
 # (`BASH_FUNC_<name>%%`) ends the run like a still-exported SHELLOPTS (exit 1, no line, no child), and any shell option that a
 # clean `bash` run would not have (`$SHELLOPTS` other than the one clean string, a `$BASHOPTS` entry outside the allow-list,
 # or GLOBIGNORE set) fails `setup` before any child runs. Nothing is reset: the run refuses and names `setup`.
-# SANDBOXD_PREFIX, DOCKER and GETFACL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
+# SANDBOXD_PREFIX, DOCKER, GETFACL and SYSTEMCTL exist only for the test (scripts/test/sandbox-install.test.mjs); the server never sets
 # them.
 
 # Pre-review 2 of the PR458-r2 fix (high), design note "A caller's function never runs in place of the installer's own
@@ -105,7 +112,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${SELF_DIR@a}${SRC@a}${STAGE@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${s@a}${t@a}${up@a}${ups@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -224,6 +231,7 @@ readonly NODE_ALPINE='node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e
 P="${SANDBOXD_PREFIX:-}"
 DOCKER="${DOCKER:-docker}"
 GETFACL="${GETFACL:-getfacl}"
+SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 # Pre-review of the #442 replacement (nit 5): a killed `dirname` must not turn the repository into `/`; every command
 # substitution here is checked by the installer itself (a substitution's subshell does not inherit the failing trap).
 SELF_DIR="$(dirname "${BASH_SOURCE[0]}")" || fail setup
@@ -232,6 +240,13 @@ REPO="$(cd "$SELF_DIR/../.." && pwd)" || fail setup
 ROOT="$P/root/.devos/sandbox"
 # Pre-review 1 (low): the lock lives in root's own directory, never in the world-writable /run/lock.
 LOCK="$P/root/.devos/sandboxd-install.lock"
+# M3.1 w3-b2a5: the launcher's socket and RuntimeDirectory, its unit, the unit's wants link and the runtime proof drop-in
+# (w3-b2b writes the unit and the drop-in; this run only refuses a host that has any of them).
+SOCKET="$P/run/devos-sandbox/sandbox.sock"
+RUNDIR="$P/run/devos-sandbox"
+UNIT="$P/etc/systemd/system/devos-sandboxd.service"
+WANTS="$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"
+DROPIN="$P/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf"
 # Codex PR424-r1 (3), design note "The installer and the launcher name one daemon": every Docker call here uses the
 # endpoint the launcher's driver pins (host.ts `DOCKER_HOST`), with an empty client configuration (no saved context, no
 # injected proxies), so the images are built, inspected and tagged on the daemon the launcher runs them from. The test's
@@ -245,6 +260,59 @@ export DOCKER_HOST="unix:///var/run/docker.sock"
 
 # Runs a Docker call with a time limit; its output is never printed (it could quote image config).
 d() { local t="$1"; shift; timeout --kill-after=10 "$t" "$DOCKER" "$@"; }
+# M3.1 w3-b2a (Codex PR458-r1 (1), design note "A guard is armed, and a read is checked, before the step it guards"): the
+# launcher is proved down by one read. An `is-active` answer counts only with its own exit status (3, or 4 for a unit
+# systemd does not know, with `inactive` or `failed`). A query that timed out or was killed (124, 137) or failed in any
+# other way is unproved, even when it printed a word first. It only reads (w3-b2a5: no stop is ever sent here).
+down() {
+  local s rc
+  s="$(timeout --kill-after=10 30 "$SYSTEMCTL" is-active devos-sandboxd 2>/dev/null)"; rc=$?
+  case "$rc:$s" in 3:inactive|3:failed|4:inactive|4:failed) return 0 ;; *) return 1 ;; esac
+}
+# Design note "The run owns the unit's name everywhere systemd looks, or touches nothing" (Codex PR463-r3, kept from
+# w3-b2a2–4): returns 0 only when no entry named for the launcher (`devos-sandboxd.*`: the unit, its `.d` directory, a
+# dependency link, or a `.socket`, `.timer` or `.path` of that name, which would activate it), no prefix drop-in directory
+# systemd merges into it (`devos-.service.d`, `service.d`; Codex PR464-r1 (2)), and no link whose own target names the unit
+# or that finally leads to a name of the unit through any chain (Codex PR464-r2 (2), `realpath -m`) exists at any depth in
+# any unit path. Linked directories are followed (`-L`, as systemd follows a linked `.wants` directory); a link loop makes
+# `find` fail. A search or resolution that fails or times out is not proof.
+# Codex PR464-r3 (1), design note "The unit paths are systemd's own answer" (w3-b2a3): the paths are the running manager's
+# own (`systemctl show -p UnitPath`, which includes every directory a `SYSTEMD_UNIT_PATH` in its environment adds), never a
+# list written here, plus the unit's own directory, always. An answer that fails, times out, is empty, holds a line break
+# or tab, or holds an entry that is not an absolute path is not proof. (Recorded limit, PR468-r2 low: systemd 255
+# shell-quotes a UnitPath entry with a space; such an entry splits into a relative word and is refused, fail-closed.)
+unit_free() {
+  local r t up ups
+  up="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p UnitPath --value 2>/dev/null)" || return 1
+  case "$up" in *$'\n'*|*$'\t'*) return 1 ;; esac
+  IFS=' ' read -r -a ups <<<"$up" || return 1
+  [ "${#ups[@]}" -gt 0 ] || return 1
+  set -- "${ups[@]}" "${UNIT%/*}"
+  for t in "$@"; do case "$t" in /*) ;; *) return 1 ;; esac; done
+  while [ "$#" -gt 0 ]; do
+    if [ -e "$1" ] || [ -L "$1" ]; then
+      timeout --kill-after=10 30 find -L "$1" \( -name 'devos-sandboxd.*' -o -name 'devos-.service.d' -o -name 'service.d' \) -exec false {} + >/dev/null 2>&1 || return 1
+      # Under `-L` a link's own target text is tested only when it is broken, so the alias test by target text keeps its
+      # own walk without `-L`.
+      timeout --kill-after=10 30 find -H "$1" -lname '*devos-sandboxd.service' -exec false {} + >/dev/null 2>&1 || return 1
+      r="$(timeout --kill-after=10 30 find -L "$1" -mindepth 1 -exec realpath -m -- {} + 2>/dev/null)" || return 1
+      while IFS= read -r t; do
+        case "${t##*/}" in devos-sandboxd.*|devos-.service.d|service.d) return 1 ;; esac
+      done <<<"$r"
+    fi
+    shift
+  done
+}
+# Codex PR468-r3 (1): a real directory at the RuntimeDirectory's path that holds any entry is an existing installation's
+# (systemd would remove it with the unit's stop). Absent, or a real directory with no entry, passes; a link or a
+# non-directory there fails (nothing an interim run can prove is its own). A search that fails or times out is not proof.
+rundir_clear() {
+  local r
+  { [ ! -e "$RUNDIR" ] && [ ! -L "$RUNDIR" ]; } && return 0
+  { [ -d "$RUNDIR" ] && [ ! -L "$RUNDIR" ]; } || return 1
+  r="$(timeout --kill-after=10 30 find -H "$RUNDIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" || return 1
+  [ -z "$r" ]
+}
 EXTRACT=""
 
 [ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
@@ -411,6 +479,18 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
     readCatalogue(c);
     writeFileSync(process.env.OUT, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
   ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail catalogue
+
+# M3.1 w3-b2a5, design note "The interim run changes no systemd state" (Codex PR463-r1 (1), PR463-r2 (3), PR468-r2 (1),
+# PR468-r3 (1), kept as reads): until w3-b2b brings the stop, the load, the proof start and the put-back as one locked
+# transaction, a host with any installation is refused before the run reports staged: a unit file, wants link or runtime
+# drop-in (a link included), any entry named for the unit anywhere systemd reads units, an entry at the socket path, a
+# RuntimeDirectory with any entry, a unit systemd has loaded (LoadState other than `not-found`, read with exit 0) or a
+# launcher not proved down all fail `installed`, with nothing stopped, removed or written (AT16s: installed files are left
+# untouched). The run's only systemctl calls are these reads.
+{ [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
+  && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && rundir_clear && unit_free; } || fail installed
+pre="$(timeout --kill-after=10 30 "$SYSTEMCTL" show -p LoadState --value devos-sandboxd 2>/dev/null)" || fail installed
+[ "$pre" = not-found ] && down || fail installed
 
 # c2-b-ii-a-1b-i-s ends here (see the header): nothing is installed. Codex PR431-r1 (1): success is reported only once what
 # this run staged is proved gone: this run's three tags removed by one `rmi` that exits 0 (while the empty client

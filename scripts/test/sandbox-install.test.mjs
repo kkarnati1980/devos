@@ -99,8 +99,33 @@ exit 0
   mkdirSync(path.join(prefix, "run"), { recursive: true });
   // A fake getfacl: prints ACL_OUT as /run's default ACL (none by default); ACL_RC makes it fail.
   writeFileSync(path.join(bin, "getfacl"), `#!/bin/sh\necho "getfacl $*" >> "${log}"\n[ -n "$ACL_RC" ] && exit "$ACL_RC"\nprintf '%s' "$ACL_OUT"\n`);
-  // A fake systemctl that only logs: the staging half never calls it (every case checks the log has none).
-  writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\nexit 1\n`);
+  // M3.1 w3-b2a5: a fake systemctl that answers only the reads the interim run may make (design note "The interim run
+  // changes no systemd state"); every other verb is logged and fails, and every case checks none was called.
+  // ACTIVE=1 seeds a running launcher. IS_ACTIVE / IS_ACTIVE_RC: the word and status `is-active` ends with when the
+  // launcher is not running (Codex PR458-r1 (1)). PRE_LOAD_STATE / LOAD_STATE_RC: the LoadState answer. SYSTEMCTL_FAIL
+  // fails one verb. UNIT_PATH replaces the manager's unit paths, EXTRA_UNIT_PATH adds one (as a SYSTEMD_UNIT_PATH in the
+  // manager's environment would), UNIT_PATH_RC fails that read (Codex PR464-r3).
+  writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
+echo "systemctl $*" >> "${log}"
+[ "$1" = "$SYSTEMCTL_FAIL" ] && exit 1
+case "$1" in
+  is-active)
+    if [ -n "$ACTIVE" ]; then echo active; exit 0; fi
+    printf '%s\\n' "\${IS_ACTIVE:-inactive}"; [ -n "$IS_ACTIVE_RC" ] && exit "$IS_ACTIVE_RC"; exit 3 ;;
+  show)
+    case "$3" in
+      UnitPath)
+        [ -n "$UNIT_PATH_RC" ] && exit "$UNIT_PATH_RC"
+        if [ -n "\${UNIT_PATH+x}" ]; then printf '%s\\n' "$UNIT_PATH"; exit 0; fi
+        R="${prefix}"
+        printf '%s\\n' "$R/etc/systemd/system.control $R/run/systemd/system.control $R/run/systemd/transient $R/run/systemd/generator.early $R/etc/systemd/system $R/etc/systemd/system.attached $R/run/systemd/system $R/run/systemd/system.attached $R/run/systemd/generator $R/usr/local/lib/systemd/system $R/lib/systemd/system $R/usr/lib/systemd/system $R/run/systemd/generator.late\${EXTRA_UNIT_PATH:+ $R/$EXTRA_UNIT_PATH}"; exit 0 ;;
+      LoadState)
+        [ -n "$LOAD_STATE_RC" ] && { echo not-found; exit "$LOAD_STATE_RC"; }
+        if [ -n "$PRE_LOAD_STATE" ]; then printf '%s\\n' "$PRE_LOAD_STATE"; elif [ -n "$ACTIVE" ]; then echo loaded; else echo not-found; fi; exit 0 ;;
+    esac ;;
+esac
+exit 1
+`);
   // A mkdir that, with KILL_AT_MKDIR, sends SIGTERM to the installer right after it made a build directory (Codex PR437-r1
   // (3): the window before STAGE names it). Every other call is the real mkdir.
   writeFileSync(path.join(bin, "mkdir"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*docker-config*) [ -n "$FAIL_MKDIR_CONFIG" ] && exit 1 ;; esac\n${REAL_MKDIR} "$@" || exit $?\n# MKDIR_KILLED (Codex PR442-r2): the build directory's mkdir is killed after it made the directory (exit 143, no signal to the installer; MKDIR_KILLED=group: the installer gets SIGTERM too, as from a process-group signal).\ncase "$*" in *"/builds/i-"*) [ -n "$MKDIR_KILLED" ] && case "$*" in *docker-config*) ;; *) [ "$MKDIR_KILLED" = group ] && kill -TERM "$PPID"; [ "$MKDIR_KILLED" = signal ] && kill -TERM $$; exit 143 ;; esac ;; esac\ncase "$*" in *"/builds/i-"*) [ -n "$KILL_AT_MKDIR" ] && case "$*" in *docker-config*) ;; *) kill -TERM "$PPID" ;; esac ;; esac\n# KILL_AT_ROOT: SIGTERM right after the first mkdir (before the lock). KILL_AT_BUILDS: right after builds is made, during its checks.\ncase "$*" in "-p -m 0700 "*/builds) [ -n "$KILL_AT_BUILDS" ] && kill -TERM "$PPID" ;; "-p "*/root/.devos/sandbox) [ -n "$KILL_AT_ROOT" ] && kill -TERM "$PPID" ;; esac\n# SWAP_AT: right after the first mkdir (root) or the builds mkdir (builds), the install root is moved and a link to it put in its place (a swap after the component checks: only the real-path rule sees it).\nR="${dir}/root/root/.devos/sandbox"\ncase "$SWAP_AT:$*" in "root:-p "*/root/.devos/sandbox|"builds:-p -m 0700 "*/builds) mv "$R" "$R.moved" && ln -s "$R.moved" "$R" ;; esac\n# SWAP_AT=root-nl (Codex PR440-r3): the same swap, to a target whose name ends in a newline.\ncase "$SWAP_AT:$*" in "root-nl:-p "*/root/.devos/sandbox) mv "$R" "$R\n" && ln -s "$R\n" "$R" ;; esac\nexit 0\n`);
@@ -145,7 +170,7 @@ exec ${REAL_DIRNAME} "$@"
     encoding: "utf8",
     timeout: SPAWN_LIMIT_MS,
     killSignal: "SIGKILL",
-    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl"), ...rest },
+    env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl"), SYSTEMCTL: path.join(bin, "systemctl"), ...rest },
   });
   if (r.error) throw new Error(`installer run did not finish within ${SPAWN_LIMIT_MS} ms (${r.error.code ?? r.error.message}): ${JSON.stringify(env)}`);
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
@@ -153,6 +178,9 @@ exec ${REAL_DIRNAME} "$@"
   return { r, calls, envs, dir, prefix, root: path.join(prefix, "root/.devos/sandbox") };
 }
 
+/** M3.1 w3-b2a5 (design note "The interim run changes no systemd state"): every systemctl call that is not one of the
+ * two reads the interim run may make (`show`, `is-active`). */
+const changes = (s) => s.calls.filter((c) => c.startsWith("systemctl") && !/^systemctl (show -p (UnitPath|LoadState) --value( devos-sandboxd)?|is-active devos-sandboxd)$/.test(c));
 /** Every entry under the install root (staging directories included: none may be left). */
 function readdir(dir) {
   return existsSync(dir) ? spawnSync("ls", ["-A", dir], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean) : [];
@@ -160,7 +188,7 @@ function readdir(dir) {
 /** Nothing outside the install's own lock and root was made under the prefix: no unit, no socket directory, no `current`
  * link, and no build directory left (c2-b-ii-a-1b-i-v: at most the empty `builds` directory). */
 function nothingInstalled(s, label) {
-  assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
+  assert.deepEqual(changes(s), [], `${label}: no systemctl call but a read`);
   assert.ok(["", "builds"].includes(readdir(s.root).join(",")), `${label}: ${readdir(s.root)}`);
   assert.deepEqual(readdir(path.join(s.root, "builds")), [], label);
   assert.ok(!existsSync(path.join(s.prefix, "etc")), label);
@@ -347,7 +375,7 @@ test("c2-b-ii-a-1b-i-s (pre-review 3, medium): a staging run never moves the nam
     assert.equal(readFileSync(path.join(s.root, "installed-build"), "utf8"), `${OLD}\n`, label);
     assert.deepEqual(readdir(s.root), ["app", "builds", "catalogue.json", "installed-build", "node"], label);
     assert.deepEqual(readdir(path.join(s.root, "builds")), [], label);
-    assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
+    assert.deepEqual(changes(s), [], label);
   }
 });
 
@@ -464,7 +492,7 @@ test("AT16v: another build directory and the `current` link are never touched, b
     assert.deepEqual(readdir(path.join(s.root, "builds", OLD)), ["app", "catalogue.json", "node"], label);
     assert.equal(readFileSync(path.join(s.root, "builds", OLD, "node"), "utf8"), "old-node", label);
     assert.equal(readlinkSync(path.join(s.root, "current")), path.join(s.root, "builds", OLD), label);
-    assert.ok(!s.calls.some((c) => c.startsWith("systemctl")), label);
+    assert.deepEqual(changes(s), [], label);
   }
 });
 
@@ -537,7 +565,8 @@ test("AT16s (pre-review of the #442 replacement, medium 1): a signal that reache
   const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
   const assigns = src.filter((l) => /(^|[\s;])[A-Za-z_]+="[^"]*\$\(/.test(l));
   assert.ok(assigns.length >= 8, `${assigns.length}`);
-  for (const l of assigns) assert.match(l, /\|\| (fail [a-z-]+|return 1)/, l);
+  // M3.1 w3-b2a (Codex PR458-r1 (1)): a read whose own status is the answer keeps it (`; rc=$?`) and is judged by it.
+  for (const l of assigns) assert.match(l, /\|\| (fail [a-z-]+|return 1)|; rc=\$\?$/, l);
 });
 
 test("AT16v (Codex PR444-r1): a full stdout pipe whose reader stays open never holds a good run or its install lock", { timeout: 60_000 }, () => {
@@ -717,7 +746,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${SELF_DIR@a}${SRC@a}${STAGE@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${SYSTEMCTL@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${pre@a}${probe@a}${r@a}${rc@a}${s@a}${t@a}${up@a}${ups@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1399,5 +1428,188 @@ test("AT16v-b1 (Codex PR461-r3, medium): under every exported shell option, a si
     }
     assert.deepEqual(readdir(prefix), [], `${label}: nothing made`);
     assert.ok(!existsSync(calls), `${label}: no Docker or getfacl call`);
+  }
+});
+
+// M3.1 w3-b2a5, design note "The interim run changes no systemd state" (after the review-round limits on #463, #464, #468
+// and #470): the pre-stop refusals of w3-b2a–a4 are kept as reads; the stop, the unit, the load and the halt are w3-b2b's.
+const UNIT_REL = "etc/systemd/system/devos-sandboxd.service";
+const DROPIN_REL = "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf";
+const refused = (s, label) => {
+  assert.equal(s.r.status, 1, `${label}: ${s.r.stdout}${s.r.stderr}`);
+  assert.equal(s.r.stdout, "", label);
+  assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
+  assert.deepEqual(changes(s), [], `${label}: nothing stopped, loaded or changed`);
+  // Nothing can have run from this install, so its build directory and tags are released on exit.
+  assert.deepEqual(readdir(path.join(s.root, "builds")), [], `${label}: build released`);
+  assert.ok(s.calls.some((c) => /^docker rmi devos-sandboxd-build:i-\S+ ghcr\.io\/devos\/sandbox-agent:i-\S+ ghcr\.io\/devos\/sandbox-egress:i-\S+$/.test(c)), `${label}: tags released`);
+};
+
+test("w3-b2a5: a good run reads systemd's unit paths, LoadState and the launcher's state, and nothing else, before it reports staged", { timeout: 60_000 }, () => {
+  const s = setup();
+  staged(s, "good");
+  assert.deepEqual(s.calls.filter((c) => c.startsWith("systemctl")), [
+    "systemctl show -p UnitPath --value",
+    "systemctl show -p LoadState --value devos-sandboxd",
+    "systemctl is-active devos-sandboxd",
+  ]);
+  // The reads come after the catalogue check and before the final release of this run's tags.
+  const first = s.calls.findIndex((c) => c.startsWith("systemctl"));
+  assert.ok(first > s.calls.findIndex((c) => c.startsWith("docker image inspect")), "after the images are checked");
+  assert.match(s.calls.at(-1), /^docker rmi /);
+  nothingInstalled(s, "good");
+});
+
+test("w3-b2a5 (design note \"The interim run changes no systemd state\"): the script's only systemctl calls are `show` and `is-active`", () => {
+  const src = readFileSync(SCRIPT, "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  const calls = src.filter((l) => l.includes('"$SYSTEMCTL"'));
+  assert.ok(calls.length >= 3, `${calls.length}`);
+  for (const l of calls) assert.match(l, /"\$SYSTEMCTL" (show -p (UnitPath|LoadState) --value|is-active devos-sandboxd)/, l);
+  assert.ok(!src.some((l) => /\b(daemon-reload|disable|enable|mktemp|install -T|ln -T)\b/.test(l)), "no load, no publish, no enable");
+});
+
+test("w3-b2a5 (Codex PR463-r1 (1), PR463-r2 (3), PR463-r3, PR464-r1 (2)): an existing installation fails `installed` and is left exactly as it was", { timeout: 180_000 }, () => {
+  const seedUnit = (prefix) => { mkdirSync(path.join(prefix, path.dirname(UNIT_REL)), { recursive: true }); writeFileSync(path.join(prefix, UNIT_REL), "old unit\n"); };
+  const seedWants = (prefix) => { const w = path.join(prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"); mkdirSync(path.dirname(w), { recursive: true }); symlinkSync("/etc/systemd/system/devos-sandboxd.service", w); };
+  for (const [env, pre, label] of [
+    [{ ACTIVE: "1" }, () => {}, "a running launcher"],
+    [{}, seedUnit, "a unit file"],
+    [{ ACTIVE: "1" }, (p) => { seedUnit(p); seedWants(p); }, "an enabled, running install"],
+    [{}, seedWants, "a wants link"],
+    [{ PRE_LOAD_STATE: "loaded" }, () => {}, "a unit loaded from elsewhere, not running"],
+    [{ PRE_LOAD_STATE: "masked" }, () => {}, "a masked unit"],
+    [{ LOAD_STATE_RC: "1" }, () => {}, "a LoadState read that failed after printing not-found"],
+    [{}, (p) => { mkdirSync(path.join(p, path.dirname(DROPIN_REL)), { recursive: true }); writeFileSync(path.join(p, DROPIN_REL), "old drop-in\n"); }, "a drop-in alone"],
+    [{}, (p) => { mkdirSync(path.join(p, path.dirname(DROPIN_REL)), { recursive: true }); symlinkSync("/nowhere", path.join(p, DROPIN_REL)); }, "a dangling drop-in link"],
+    [{}, (p) => { const d = path.join(p, "etc/systemd/system/default.target.requires"); mkdirSync(d, { recursive: true }); symlinkSync("/etc/systemd/system/devos-sandboxd.service", path.join(d, "devos-sandboxd.service")); }, "a dangling requires link in another target"],
+    [{}, (p) => { const d = path.join(p, "etc/systemd/system/devos-sandboxd.service.d"); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "override.conf"), "[Service]\nExecStart=\nExecStart=/bin/true\n"); }, "an override in /etc"],
+    [{}, (p) => { const d = path.join(p, "usr/lib/systemd/system"); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "devos-sandboxd.service"), "vendor\n"); }, "a vendor unit file"],
+    [{}, (p) => { const d = path.join(p, "usr/lib/systemd/system"); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "devos-sandboxd.socket"), "vendor\n"); }, "a socket unit of the launcher's name"],
+    [{}, (p) => { mkdirSync(path.join(p, "usr/lib/systemd/system/devos-sandboxd.service.d"), { recursive: true }); symlinkSync("usr/lib", path.join(p, "lib")); }, "an override directory reached through a linked /lib"],
+    [{}, (p) => { const d = path.join(p, "run/systemd/generator.late/multi-user.target.wants"); mkdirSync(d, { recursive: true }); symlinkSync("/x", path.join(d, "devos-sandboxd.service")); }, "a generator's dependency link"],
+    [{}, (p) => { const d = path.join(p, "etc/systemd/system"); mkdirSync(d, { recursive: true }); symlinkSync("/etc/systemd/system/devos-sandboxd.service", path.join(d, "sandbox-alias.service")); }, "a dangling alias link"],
+    [{}, (p) => { const d = path.join(p, "etc/systemd/system/a/b"); mkdirSync(d, { recursive: true }); symlinkSync("/x", path.join(d, "devos-sandboxd.service")); }, "a link three levels down"],
+    [{}, (p) => { mkdirSync(path.join(p, "run/systemd/system.attached/devos-sandboxd.service.d"), { recursive: true }); }, "an override directory in system.attached"],
+    [{}, (p) => { const d = path.join(p, "etc/systemd/system/devos-.service.d"); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "x.conf"), "[Service]\n"); }, "a prefix drop-in for devos-"],
+    [{}, (p) => { const d = path.join(p, "run/systemd/system/service.d"); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "x.conf"), "[Service]\n"); }, "a drop-in for every service"],
+    // Codex PR468-r1 (1): a file named like a unit temp file in the unit's own directory, even outside the manager's paths.
+    [{ UNIT_PATH: "/nonexistent-devos-a" }, (p) => { const d = path.join(p, path.dirname(UNIT_REL)); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "devos-sandboxd.service.ABCDEFGH"), "keep\n"); }, "a temp-named file in the unit's directory"],
+  ]) {
+    const s = setup(env, pre);
+    refused(s, label);
+    if (existsSync(path.join(s.prefix, UNIT_REL))) assert.equal(readFileSync(path.join(s.prefix, UNIT_REL), "utf8"), "old unit\n", label);
+    if (label.includes("wants") || label.includes("enabled")) assert.equal(readlinkSync(path.join(s.prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")), "/etc/systemd/system/devos-sandboxd.service", label);
+    if (label.includes("drop-in alone")) assert.equal(readFileSync(path.join(s.prefix, DROPIN_REL), "utf8"), "old drop-in\n", label);
+    if (label.includes("drop-in link")) assert.equal(readlinkSync(path.join(s.prefix, DROPIN_REL)), "/nowhere", label);
+    if (label.includes("temp-named")) assert.equal(readFileSync(path.join(s.prefix, path.dirname(UNIT_REL), "devos-sandboxd.service.ABCDEFGH"), "utf8"), "keep\n", label);
+  }
+});
+
+test("w3-b2a5 (Codex PR458-r1 (1)): an `is-active` answer counts only with its own status; a launcher not proved down fails `installed`", { timeout: 120_000 }, () => {
+  for (const [env, label] of [
+    [{ IS_ACTIVE_RC: "124" }, "inactive, then timed out"],
+    [{ IS_ACTIVE: "failed", IS_ACTIVE_RC: "137" }, "failed, then killed"],
+    [{ IS_ACTIVE_RC: "1" }, "inactive with status 1"],
+    [{ IS_ACTIVE_RC: "0" }, "inactive with status 0"],
+    [{ IS_ACTIVE: "activating" }, "activating"],
+    [{ SYSTEMCTL_FAIL: "is-active" }, "no answer"],
+    [{ SYSTEMCTL_FAIL: "show" }, "no UnitPath or LoadState answer"],
+  ]) {
+    const s = setup(env);
+    refused(s, label);
+    nothingInstalled(s, label);
+  }
+  // A unit systemd does not know at all (status 4) is down.
+  const four = setup({ IS_ACTIVE_RC: "4" });
+  staged(four, "is-active 4 inactive");
+});
+
+test("w3-b2a5 (Codex PR468-r2 (1), PR468-r3 (1)): an entry at the socket path, or a RuntimeDirectory that holds anything or is not a real directory, fails `installed` and is kept", { timeout: 120_000 }, () => {
+  const sock = (p) => path.join(p, "run/devos-sandbox/sandbox.sock");
+  for (const [kind, label] of [["file", "a regular file"], ["link", "a link"], ["dangling", "a dangling link"]]) {
+    let victim;
+    const s = setup({}, (p) => {
+      mkdirSync(path.dirname(sock(p)), { recursive: true });
+      victim = path.join(p, "victim");
+      writeFileSync(victim, "victim\n");
+      if (kind === "file") writeFileSync(sock(p), "old\n");
+      if (kind === "link") symlinkSync(victim, sock(p));
+      if (kind === "dangling") symlinkSync("/nowhere", sock(p));
+    });
+    refused(s, label);
+    assert.equal(readFileSync(victim, "utf8"), "victim\n", label);
+    if (kind === "file") assert.equal(readFileSync(sock(s.prefix), "utf8"), "old\n", label);
+    else assert.equal(readlinkSync(sock(s.prefix)), kind === "link" ? victim : "/nowhere", label);
+  }
+  const full = setup({}, (p) => { mkdirSync(path.dirname(sock(p)), { recursive: true }); writeFileSync(path.join(path.dirname(sock(p)), "other"), "keep\n"); });
+  refused(full, "a RuntimeDirectory with another file");
+  assert.equal(readFileSync(path.join(full.prefix, "run/devos-sandbox/other"), "utf8"), "keep\n");
+  const linked = setup({}, (p) => { mkdirSync(path.join(p, "elsewhere")); symlinkSync(path.join(p, "elsewhere"), path.join(p, "run/devos-sandbox")); });
+  refused(linked, "a linked RuntimeDirectory");
+  const notDir = setup({}, (p) => { writeFileSync(path.join(p, "run/devos-sandbox"), "x\n"); });
+  refused(notDir, "a RuntimeDirectory that is a file");
+  // An empty real RuntimeDirectory holds nothing to lose: the run stages and leaves it.
+  const empty = setup({}, (p) => { mkdirSync(path.join(p, "run/devos-sandbox")); });
+  assert.equal(empty.r.status, 0, `${empty.r.stdout}${empty.r.stderr}`);
+  assert.ok(statSync(path.join(empty.prefix, "run/devos-sandbox")).isDirectory());
+  assert.deepEqual(changes(empty), []);
+});
+
+test("w3-b2a5 (Codex PR464-r1 (1), PR464-r2 (2), lows): a link that leads to the unit through any chain, or by its own target text, or an entry in a linked `.wants` directory fails `installed`", { timeout: 120_000 }, () => {
+  for (const [via, label] of [["opt/x", "through a link outside the unit paths"], ["opt/y", "through two outside links"]]) {
+    const s = setup({}, (p) => {
+      const d = path.join(p, "etc/systemd/system");
+      mkdirSync(d, { recursive: true });
+      mkdirSync(path.join(p, "opt"));
+      symlinkSync("/etc/systemd/system/devos-sandboxd.service", path.join(p, "opt/x"));
+      symlinkSync(path.join(p, "opt/x"), path.join(p, "opt/y"));
+      symlinkSync(path.join(p, via), path.join(d, "sandbox-alias.service"));
+    });
+    refused(s, label);
+    assert.equal(readlinkSync(path.join(s.prefix, "etc/systemd/system/sandbox-alias.service")), path.join(s.prefix, via), label);
+  }
+  const t = setup({}, (p) => {
+    mkdirSync(path.join(p, "etc/systemd/system"), { recursive: true });
+    mkdirSync(path.join(p, "etc/systemd/o"));
+    symlinkSync("/dev/null", path.join(p, "etc/systemd/o/devos-sandboxd.service"));
+    symlinkSync("../o/devos-sandboxd.service", path.join(p, "etc/systemd/system/a.service"));
+  });
+  refused(t, "a link whose own target names the unit");
+  const w = setup({}, (p) => {
+    const out = path.join(p, "opt/wants");
+    mkdirSync(out, { recursive: true });
+    symlinkSync("/x", path.join(out, "devos-sandboxd.service"));
+    mkdirSync(path.join(p, "etc/systemd/system"), { recursive: true });
+    symlinkSync(out, path.join(p, "etc/systemd/system/default.target.wants"));
+  });
+  refused(w, "an entry inside a linked .wants directory");
+  assert.equal(readlinkSync(path.join(w.prefix, "opt/wants/devos-sandboxd.service")), "/x");
+  // A link in a unit path that leads elsewhere is not the unit's: a good run stages beside it and leaves it.
+  const ok = setup({}, (p) => { const d = path.join(p, "etc/systemd/system"); mkdirSync(d, { recursive: true }); symlinkSync("/dev/null", path.join(d, "other.service")); });
+  assert.equal(ok.r.status, 0, `${ok.r.stdout}${ok.r.stderr}`);
+  assert.equal(readlinkSync(path.join(ok.prefix, "etc/systemd/system/other.service")), "/dev/null");
+  assert.deepEqual(changes(ok), []);
+});
+
+test("w3-b2a5 (Codex PR464-r3 (1)): an entry in a unit path the manager adds fails `installed`; an unproved UnitPath answer fails `installed` too", { timeout: 120_000 }, () => {
+  for (const [seed, label] of [
+    [(d) => writeFileSync(path.join(d, "devos-sandboxd.service"), "extra\n"), "a unit file in an extra unit path"],
+    [(d) => { mkdirSync(path.join(d, "devos-sandboxd.service.d")); writeFileSync(path.join(d, "devos-sandboxd.service.d/x.conf"), "[Service]\n"); }, "an override in an extra unit path"],
+    [(d) => { mkdirSync(path.join(d, "x.target.wants")); symlinkSync("/x", path.join(d, "x.target.wants/devos-sandboxd.service")); }, "a dependency link in an extra unit path"],
+  ]) {
+    const s = setup({ EXTRA_UNIT_PATH: "opt/units" }, (p) => { const d = path.join(p, "opt/units"); mkdirSync(d, { recursive: true }); seed(d); });
+    refused(s, label);
+  }
+  for (const [env, label] of [
+    [{ UNIT_PATH_RC: "1" }, "UnitPath unanswered"],
+    [{ UNIT_PATH_RC: "124" }, "UnitPath timed out"],
+    [{ UNIT_PATH: "" }, "UnitPath empty"],
+    [{ UNIT_PATH: "relative/system" }, "a relative unit path"],
+    [{ UNIT_PATH: "/nonexistent-devos-a\n/nonexistent-devos-b" }, "a UnitPath answer with a line break"],
+    [{ UNIT_PATH: "/nonexistent-devos-a\t/nonexistent-devos-b" }, "a UnitPath answer with a tab"],
+  ]) {
+    const s = setup(env);
+    refused(s, label);
+    nothingInstalled(s, label);
   }
 });
