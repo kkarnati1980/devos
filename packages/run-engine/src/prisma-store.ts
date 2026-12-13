@@ -26,6 +26,12 @@ function usd6(v: number): string {
 export class PrismaRunStore implements RunStore {
   constructor(private readonly db: PrismaLike, private readonly statementTimeoutMs = 5_000) {}
 
+  /**
+   * Test hook (M1.5 AT15, Codex PR502-r1 (2)): awaited inside `claimSend`'s transaction after its `FOR SHARE` read and
+   * before the judgement and the append, so a DB case can hold the real claim between its lock and its commit.
+   */
+  onClaimLocked: (() => Promise<void>) | null = null;
+
   private tx<T>(fn: (tx: any) => Promise<T>, extra: { isolationLevel?: "ReadCommitted" } = {}): Promise<T> {
     return this.db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT set_config('statement_timeout', ${String(Math.floor(this.statementTimeoutMs))}, true) AS statement_timeout`;
@@ -89,15 +95,20 @@ export class PrismaRunStore implements RunStore {
    * read and the claim appended, all in one READ COMMITTED transaction. A redelivery's append at the same seq is refused
    * by `run_event (run_id, seq)` and rolls this claim back (a rejection).
    */
-  async claimSend(e: RunEvent, owner: ClaimOwner): Promise<ClaimResult> {
-    assertClaim(e, owner);
+  async claimSend(event: RunEvent, owner: ClaimOwner): Promise<ClaimResult> {
+    // Codex PR502-r1 (1): the event and the owner are copied once, before any await, so the run that is locked and judged
+    // is the run that receives the event, whatever the caller does to its objects while the claim waits on a lock.
+    const e: RunEvent = { runId: event?.runId, seq: event?.seq, ts: event?.ts, type: event?.type, payload: structuredClone(event?.payload) };
+    const own: ClaimOwner = { key: owner?.key, token: owner?.token };
+    assertClaim(e, own);
     return this.tx(async (tx) => {
       const rows: { status: RunStatus; paused: boolean }[] = await tx.$queryRaw`SELECT r.status::text AS status, (p.paused_at IS NOT NULL) AS paused FROM run r JOIN project p ON p.id = r.project_id WHERE r.id = ${e.runId}::uuid FOR SHARE OF r, p`;
       if (rows.length > 1) throw new Error("claim-matched-many");
       const row = rows[0] ? { status: rows[0].status, paused: rows[0].paused === true } : null;
+      if (this.onClaimLocked) await this.onClaimLocked();
       const n = row ? await tx.runEvent.findFirst({ where: { runId: e.runId }, orderBy: { seq: "desc" } }) : null;
       const newest: RunEvent | null = n ? { runId: n.runId, seq: n.seq, ts: new Date(n.ts).getTime(), type: n.type, payload: n.payload } : null;
-      const verdict = judgeClaim(row, newest, e, owner);
+      const verdict = judgeClaim(row, newest, e, own);
       if (verdict !== "claimed") return verdict;
       await tx.runEvent.create({ data: { runId: e.runId, seq: e.seq, ts: new Date(e.ts), type: e.type, payload: e.payload } });
       return "claimed";

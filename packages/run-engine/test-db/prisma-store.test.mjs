@@ -397,11 +397,11 @@ async function holdWrite(write) {
   return { release: () => { if (!released) { release(); released = done; } return released; } };
 }
 /** True once some statement waits on a row lock (a transaction id it must wait for). */
-async function waitingOnRow(ms = 5_000) {
+async function waitingOnRow(ms = 5_000, min = 1) {
   const until = Date.now() + ms;
   while (Date.now() < until) {
-    const [{ n }] = await db.$queryRaw`SELECT count(*)::int AS n FROM pg_locks WHERE locktype IN ('transactionid', 'tuple') AND NOT granted`;
-    if (n > 0) return true;
+    const [{ n }] = await db.$queryRaw`SELECT count(DISTINCT pid)::int AS n FROM pg_locks WHERE locktype IN ('transactionid', 'tuple') AND NOT granted`;
+    if (n >= min) return true;
     await new Promise((r) => setTimeout(r, 25));
   }
   return false;
@@ -457,27 +457,67 @@ test("DB: a stop in flight when the claim starts makes it wait, and the claim th
   }
 });
 
-test("DB: a stop that starts while a claim holds its lock waits until the claim commits (AT15)", async () => {
+/** Holds the real `claimSend` between its lock and its commit (the `onClaimLocked` hook); `locked` resolves there. */
+function holdClaim(store, f, event = claimEvent(f.runId), owner = CLAIM_OWNER) {
+  let locked;
+  const atLock = new Promise((r) => { locked = r; });
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  store.onClaimLocked = async () => { locked(); await gate; };
+  const claiming = store.claimSend(event, owner);
+  claiming.catch(() => {});
+  return { atLock: Promise.race([atLock, claiming.then(() => { throw new Error("claim-ended-before-lock"); })]), claiming, release: () => { release(); return claiming; } };
+}
+
+test("DB: a stop that starts while a claim holds its lock waits until the claim commits (AT15, Codex PR502-r1 (2))", async () => {
   const store = new PrismaRunStore(db);
+  const other = new PrismaRunStore(db);
   const f = await runFixture(db);
   await store.appendEvent(claimMarker(f.runId));
-  // Hold the claim's own locks in a transaction, as a claim between its lock and its commit does. This SELECT is a copy
-  // of PrismaRunStore.claimSend's locking statement (src/prisma-store.ts): keep the two the same.
-  const holder = await holdWrite((tx) => tx.$queryRaw`SELECT r.id FROM run r JOIN project p ON p.id = r.project_id WHERE r.id = ${f.runId}::uuid FOR SHARE OF r, p`);
+  const held = holdClaim(store, f);
   try {
-    const cancelling = store.finishOpenRun(f.runId, "cancelled", 0);
-    const pausing = store.pauseProject(f.projectId);
+    await held.atLock;
+    const cancelling = other.finishOpenRun(f.runId, "cancelled", 0);
+    const pausing = other.pauseProject(f.projectId);
     cancelling.catch(() => {});
     pausing.catch(() => {});
-    assert.equal(await waitingOnRow(), true);
+    // Both stops wait on the claim's own transaction: two waiting sessions, neither write visible yet.
+    assert.equal(await waitingOnRow(5_000, 2), true);
     assert.equal((await db.run.findUnique({ where: { id: f.runId } })).status, "queued");
     assert.equal((await db.project.findUnique({ where: { id: f.projectId } })).pausedAt, null);
-    await holder.release();
+    assert.equal(await held.release(), "claimed");
     assert.equal(await cancelling, true);
     await pausing;
+    assert.equal(await store.lastEventSeq(f.runId), 2);
     assert.notEqual((await db.project.findUnique({ where: { id: f.projectId } })).pausedAt, null);
   } finally {
-    await holder.release().catch(() => {});
+    store.onClaimLocked = null;
+    await held.release().catch(() => {});
+  }
+});
+
+test("DB: a claim judges and appends to the run it locked, whatever the caller changes while it waits (AT15, Codex PR502-r1 (1))", async () => {
+  const store = new PrismaRunStore(db);
+  const open = await runFixture(db);
+  const ended = await runFixture(db);
+  await store.appendEvent(claimMarker(open.runId));
+  await store.appendEvent(claimMarker(ended.runId));
+  assert.equal(await store.finishOpenRun(ended.runId, "cancelled", 0), true);
+  const event = claimEvent(open.runId);
+  const owner = { ...CLAIM_OWNER };
+  const held = holdClaim(store, open, event, owner);
+  try {
+    await held.atLock;
+    event.runId = ended.runId;
+    event.payload.step = "changed";
+    owner.token = "other";
+    assert.equal(await held.release(), "claimed");
+    assert.equal(await store.lastEventSeq(open.runId), 2);
+    assert.equal((await store.lastEvent(open.runId)).payload.step, "review-sending");
+    assert.equal(await store.lastEventSeq(ended.runId), 1);
+  } finally {
+    store.onClaimLocked = null;
+    await held.release().catch(() => {});
   }
 });
 
