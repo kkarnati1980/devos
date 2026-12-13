@@ -9,10 +9,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    # Pinned (M3.1, DEVOS-290): the server runs Ubuntu 24.04 with GNU coreutils (ADR-0002); ubuntu-latest is now the
-    # ubuntu-26.04 image with uutils coreutils, whose `timeout` returns 143 after a forwarded TERM where GNU returns the
-    # child's status, so the installer's acceptance tests run on the platform it is shipped to (as dashboard-e2e, DEVOS-99).
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 15  # DEVOS-139 G3: p95 under 4 min on 12 Nov; the ceiling only stops a hung job
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
