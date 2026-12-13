@@ -1871,9 +1871,9 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a s
   // By source: the one removal, with the signals ignored by `env` right before `rm`, bounded by its parent `timeout`.
   const { reporter } = reporterBody();
   assert.ok(reporter.includes(RELEASE_RM), reporter);
-  // Codex PR495-r1 (2): the absence check is the reporter's, bounded on its own (4 s) after the removal's 60 s; `x0` only
-  // on its `ok` (the exit status of `timeout` is not used: a TERM sent to it is 143 under uutils coreutils and the child's
-  // status under GNU). `rm` stays `timeout`'s direct child: uutils `timeout -s KILL` kills only that child.
+  // Codex PR495-r1 (2), r2, r3: the absence check is the reporter's, bounded on its own (4 s) after the removal's 59 s;
+  // \`x0\` only when the removal's \`timeout\` exited 0 and the listing proved absence. \`rm\` stays \`timeout\`'s direct child:
+  // uutils \`timeout -s KILL\` kills only that child.
   assert.ok(reporter.includes(RELEASE_OK), reporter);
   assert.equal((releaseBody().match(/\brm\b/g) || []).length, 1, "one rm");
   // The staging run keeps its AT16s removal, and no run makes a FIFO.

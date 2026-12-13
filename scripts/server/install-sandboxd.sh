@@ -414,8 +414,9 @@ fi
 # Design note "The removal's verdict is `timeout`'s status 0 and the listing's proof together; a `timeout` that was itself
 # signalled fails closed" (Codex PR495-r3): `x0` needs both the removal's `timeout` to exit 0 (so a `rm` that fails, even
 # after the directory is gone, fails `cleanup` as AT16w-1a-i-a requires) and the listing's proof. A TERM reaches `timeout`
-# only when sent to its pid (it leads a process group of its own), and then the release fails closed under GNU and uutils
-# alike. `_sbd_g` (the `go` line, no longer needed) holds the removal's verdict, so no new name is assigned.
+# only when sent to its pid (it leads a process group of its own); while `rm` still runs that gives `x1`, and a `rm` that
+# ignores it and finishes gives GNU's 0 (a proved removal) or uutils' 143 (fails closed), never a false success.
+# `_sbd_g` (the `go` line, no longer needed) holds the removal's verdict, so no new name is assigned.
 # `release` returns 0 only when the reporter printed `x0`; otherwise it records RELFAIL and returns 1.
 release() {
   # Pre-review of the PR492-r1 fix (low 1): a run that failed before its build directory was made has nothing to release.
