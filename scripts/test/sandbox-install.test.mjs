@@ -2230,7 +2230,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR499-r3, design note \"The removal's b
   assert.ok(existsSync(stage), "nothing was removed after the run reported");
 });
 
-test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR500-r1 (medium), design note \"The removal's bound starts before `go`\"): a removal whose exec stalls after `go` is killed by its running `timeout` and never removes anything, even after the run has reported", { timeout: 120_000 }, () => {
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR500-r1 (medium)): a removal whose exec stalls after `go` is killed by its running `timeout` and never removes anything, even after the run has reported", { timeout: 120_000 }, () => {
   // The real \`release\` with the real \`timeout\`, \`env\` and \`find\`; only \`rm\` is a fake whose start stalls 80 s after
   // \`go\` (as an exec held up by filesystem I/O would), then runs the real \`rm\`. The removal's timer has run since before
   // \`go\`, so it kills the stalled \`rm\` at 68 s: the reporter's 75 s read gets \`e137\`, the release fails, and when the
