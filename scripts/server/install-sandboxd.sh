@@ -379,8 +379,9 @@ fi
 # - This shell's only filesystem-free wait is the builtin `read -t 65` on its copy of the pipe (Codex PR492-r3 (1): no
 #   lookup or open of any path before or during the bound; bash's `read -t` is one relative `pselect` timeout, which a
 #   step of the wall clock does not move, Codex PR492-r2 (2)). `rm` is bounded at 60 s by `timeout`; the 5 s more cover
-#   the reporter. A `rm` left in uninterruptible I/O after its KILL keeps `timeout` and the reporter waiting, but they hold
-#   nothing of the run's, so the run reports and exits and the lock is released.
+#   the reporter. At 60 s `timeout -s KILL` kills its own process group, itself included (pre-review low 1), so the
+#   reporter prints `x137` at once; a `rm` left in uninterruptible I/O is left to init holding nothing of the run's, and the
+#   run reports and exits and the lock is released. The group's own `2>/dev/null >/dev/null` opens only /dev/null.
 # `release` returns 0 only when the reporter printed `x0` and nothing is left at the path (checked only then, Codex
 # PR492-r3 (1)); otherwise it records RELFAIL and returns 1.
 release() {
