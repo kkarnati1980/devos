@@ -1540,6 +1540,8 @@ test("w3-b2a5 (Codex PR473-r1 (low)): a RuntimeDirectory entry named only by lin
 // a host with no installation, up to staging. A recording fake systemd under the prefix: it answers only the manager's two
 // reads (every other verb is logged and fails, and 1a-i sends none). Knobs: SD_FAIL (`list-units` exits 1, or `busctl`
 // fails every call), SD_LIST (the `list-units` answer), SD_HELD (a name `GetUnit` answers as held), SD_GETUNIT (below).
+/** Codex PR488-r2 (1): the one `list-units` read the installing run sends, argument for argument (as `$*` logs it). */
+const LIST_ARGV = "list-units --all --plain --no-legend --no-pager --full devos-sandboxd*";
 function fakeSystemd(p) {
   const dir = path.dirname(p);
   const bin = path.join(dir, "bin");
@@ -1547,7 +1549,11 @@ function fakeSystemd(p) {
 echo "systemctl $*" >> "${dir}/calls.log"
 for a in "$@"; do [ "$a" = "$SD_FAIL" ] && exit 1; done
 # SD_LIST_HANG (Codex PR488-r1 pre-review, the PR473-r1 cases): the list-units read never answers.
-case "$1" in list-units) [ -n "$SD_LIST_HANG" ] && exec ${REAL_SLEEP} 120; printf '%s' "$SD_LIST"; exit 0 ;; esac
+# Codex PR488-r2 (1): only the exact read the installer must send gets SD_LIST; any other \`list-units\` (a dropped or changed
+# pattern, a missing flag) gets units that are not the launcher's, so it fails \`installed\` even on a clean host.
+case "$1" in list-units) [ -n "$SD_LIST_HANG" ] && exec ${REAL_SLEEP} 120
+  [ "$*" = "${LIST_ARGV}" ] || { printf 'ssh.service loaded active running OpenSSH\ncron.service loaded active running cron\n'; exit 0; }
+  printf '%s' "$SD_LIST"; exit 0 ;; esac
 exit 1
 `);
   writeFileSync(path.join(bin, "busctl"), `#!/bin/bash
@@ -1584,7 +1590,8 @@ test("w3-b2b-1a-i (AT16w-1a-i-a): `--install` on a clean host asks the manager, 
   assert.deepEqual(readdir(path.join(s.root, "builds")), [], "the build directory is released");
   const c = sdCalls(s);
   // Only the manager's reads, all before anything is staged.
-  assert.ok(c.length === 5 && c[0].startsWith("systemctl list-units --all"), c.join("\n"));
+  assert.ok(c.length === 5, c.join("\n"));
+  assert.equal(c[0], `systemctl ${LIST_ARGV}`, "the exact list-units read, pattern included");
   for (const [i, t] of ["service", "socket", "timer", "path"].entries()) assert.ok(c[i + 1].startsWith("busctl --system call") && c[i + 1].endsWith(` GetUnit s devos-sandboxd.${t}`), c[i + 1]);
   assert.ok(s.calls.indexOf(c[4]) < s.calls.findIndex((x) => x.startsWith("docker build")), "the reads come before staging");
   // It staged as the default run does, then released this run's three tags.
@@ -1625,7 +1632,16 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR484-r1 (3), PR484-r2 (1)): a linked or 
   }
 });
 
-test("w3-b2b-1a-i (AT16w-1a-i-a): a unit the manager holds, a `current` link, or a manager read not proved fails `installed` before anything is staged", { timeout: 240_000 }, () => {
+/** Codex PR488-r2: one refusal case: `installed`, no Docker call, only the manager's reads, and `list-units` sent exactly. */
+function refusedBeforeStaging(label, env, pre = () => {}) {
+  const s = install(env, pre);
+  assert.equal(s.r.status, 1, label);
+  assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
+  assert.ok(!s.calls.some((c) => c.startsWith("docker")), `${label}: no Docker call`);
+  assert.ok(sdCalls(s).every((c) => c === `systemctl ${LIST_ARGV}` || / GetUnit s devos-sandboxd\.(service|socket|timer|path)$/.test(c)), `${label}: only the manager's exact reads`);
+}
+
+test("w3-b2b-1a-i (AT16w-1a-i-a): a unit the manager holds, a `current` link, or a manager read not proved fails `installed` before anything is staged", { timeout: 120_000 }, () => {
   const cases = [
     ["a listed unit", { SD_LIST: "devos-sandboxd.service loaded active running x\n" }, () => {}],
     // The PR473-r1 cases, carried forward: any unit the pattern lists, whatever its state or type, and a read that never answers.
@@ -1633,7 +1649,6 @@ test("w3-b2b-1a-i (AT16w-1a-i-a): a unit the manager holds, a `current` link, or
     ["a listed masked unit", { SD_LIST: "devos-sandboxd.service masked inactive dead devos-sandboxd.service\n" }, () => {}],
     ["a listed failed unit", { SD_LIST: "devos-sandboxd.service loaded failed failed x\n" }, () => {}],
     ["a listed socket unit", { SD_LIST: "devos-sandboxd.socket loaded active listening x\n" }, () => {}],
-    ["a list-units that never answers", { SD_LIST_HANG: "1" }, () => {}],
     ["a held alias", { SD_HELD: "devos-sandboxd.socket" }, () => {}],
     ["a held timer", { SD_HELD: "devos-sandboxd.timer" }, () => {}],
     ["a held service", { SD_HELD: "devos-sandboxd.service" }, () => {}],
@@ -1642,18 +1657,21 @@ test("w3-b2b-1a-i (AT16w-1a-i-a): a unit the manager holds, a `current` link, or
     ["a failed GetUnit", { SD_FAIL: "busctl" }, () => {}],
     // Codex PR488-r1 (the PR473-r2 cases): a GetUnit that never answers (its time limit), a NoSuchUnit text naming another
     // unit, and the expected text with exit 0 are each a read not proved.
-    ["a GetUnit that never answers", { SD_GETUNIT: "hang" }, () => {}],
     ["a NoSuchUnit text for another unit", { SD_GETUNIT: "other" }, () => {}],
     ["the NoSuchUnit text with exit 0", { SD_GETUNIT: "exit0" }, () => {}],
     ["a current link", {}, (p) => { mkdirSync(path.join(p, "root/.devos/sandbox"), { recursive: true }); symlinkSync("builds/old", path.join(p, "root/.devos/sandbox/current")); }],
   ];
-  for (const [label, env, pre] of cases) {
-    const s = install(env, pre);
-    assert.equal(s.r.status, 1, label);
-    assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
-    assert.ok(!s.calls.some((c) => c.startsWith("docker")), `${label}: no Docker call`);
-    assert.ok(sdCalls(s).every((c) => c.startsWith("systemctl list-units") || / GetUnit s /.test(c)), `${label}: only the manager's reads`);
-  }
+  for (const [label, env, pre] of cases) refusedBeforeStaging(label, env, pre);
+});
+
+// Codex PR488-r2 (low, floor-guard fg-2e884cd2d1): each read that never answers waits out its own time limit, so each has
+// its own test within the 120 s ceiling.
+test("w3-b2b-1a-i (AT16w-1a-i-a, the PR473-r1 case): a `list-units` read that never answers fails `installed` before anything is staged", { timeout: 120_000 }, () => {
+  refusedBeforeStaging("a list-units that never answers", { SD_LIST_HANG: "1" });
+});
+
+test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR488-r1): a `GetUnit` read that never answers fails `installed` before anything is staged", { timeout: 120_000 }, () => {
+  refusedBeforeStaging("a GetUnit that never answers", { SD_GETUNIT: "hang" });
 });
 
 test("w3-b2b-1a-i (AT16w-1a-i-a): an argument other than exactly `--install` fails `setup` with nothing made", { timeout: 60_000 }, () => {
