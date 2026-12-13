@@ -64,7 +64,7 @@ test("AT16 reads run in a bounded transaction (ADR-0011 §9)", async () => {
 
 test("AT16 history: bad arguments and too many runs are refused; an uncounted-only run keeps its newest error", async () => {
   await assert.rejects(() => readHistoryJson(fake(), ""), TypeError);
-  await assert.rejects(() => readHistoryJson(fake({ runs: new Array(10_001).fill({}) }), "t"), RangeError);
+  await assert.rejects(() => readHistoryJson(fake({ runs: new Array(10_001).fill({ id: "z", status: "succeeded", model: "m", endedAt: E }) }), "t"), RangeError);
   const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "limit_hit", model: "m", endedAt: E, errors: [{ type: "timeout", message: "t", countsAsAttempt: false }], artifacts: [] }] }), "t");
   assert.equal(readHistory(t)[0].errorType, "timeout");
 });
@@ -90,7 +90,7 @@ test("AT16 spend: per role totals, unknown roles skipped, empty roles are 0", as
 
 test("AT16 history 18b: a mid-retry run (error newer than ended_at, or no ended_at) is skipped; a settled one is read", async () => {
   const late = [{ type: "internal", message: "retry", countsAsAttempt: true, createdAt: "2026-12-13T00:00:30.000Z" }];
-  const within = [{ type: "internal", message: "ok", countsAsAttempt: true, createdAt: "2026-12-13T00:00:14.000Z" }];
+  const within = [{ type: "internal", message: "ok", countsAsAttempt: true, createdAt: "2026-12-13T00:00:10.000Z" }];
   const t = await readHistoryJson(fake({ runs: [
     { id: "mid", status: "failed", model: "m", endedAt: E, errors: late, artifacts: [] },
     { id: "open", status: "failed", model: "m", endedAt: null, errors: [], artifacts: [] },
@@ -100,4 +100,15 @@ test("AT16 history 18b: a mid-retry run (error newer than ended_at, or no ended_
   assert.deepEqual(readHistory(t).map((r) => r.runId), ["skew", "ok"]);
   assert.equal(fake.last.select.endedAt, true);
   assert.equal(fake.last.select.errors.select.createdAt, true);
+});
+
+test("AT16 history 18b: a retry error even 2 s after ended_at is mid-retry; the 10 000 cap counts settled runs only", async () => {
+  const near = [{ type: "budget_exceeded", message: "cap", countsAsAttempt: false, createdAt: "2026-12-13T00:00:12.000Z" }];
+  const t = await readHistoryJson(fake({ runs: [{ id: "near", status: "failed", model: "m", endedAt: E, errors: near, artifacts: [] }] }), "t");
+  assert.deepEqual(JSON.parse(t), []);
+  const ok = { id: "x", status: "succeeded", model: "m", endedAt: E, errors: [], artifacts: [] };
+  const open = { id: "o", status: "failed", model: "m", endedAt: null, errors: [], artifacts: [] };
+  const full = await readHistoryJson(fake({ runs: [...new Array(10_000).fill(ok), open] }), "t");
+  assert.equal(JSON.parse(full).length, 10_000);
+  await assert.rejects(() => readHistoryJson(fake({ runs: new Array(10_001).fill(ok) }), "t"), RangeError);
 });

@@ -37,9 +37,7 @@ function bounded<T>(db: ReaderDb, fn: (tx: ReaderTx) => Promise<T>): Promise<T> 
 }
 
 const MAX_RUNS = 10_000;
-// Rule 18b: run_error.created_at is the database clock and ended_at is the run engine's, so allow 5 s of skew.
-const SLACK_MS = 5_000;
-/** A run is settled only when it has ended and its newest error is not later than ended_at (plus slack); otherwise it is mid-retry and is read on the next call. */
+/** Rule 18b: a run is settled only when it has ended and its newest error is not later than ended_at, with no slack (a retry's error can land seconds after the previous end); otherwise it is mid-retry and is read on the next call. */
 function settled(r: RunRow): boolean {
   if (r.endedAt == null) return false;
   const ended = new Date(r.endedAt).getTime();
@@ -47,7 +45,7 @@ function settled(r: RunRow): boolean {
   const last = r.errors?.at(-1)?.createdAt;
   if (last === undefined) return true;
   const t = new Date(last).getTime();
-  return Number.isFinite(t) && t <= ended + SLACK_MS;
+  return Number.isFinite(t) && t <= ended;
 }
 const FINISHED = ["succeeded", "failed", "limit_hit", "cancelled"] as const;
 
@@ -69,8 +67,9 @@ export async function readHistoryJson(db: ReaderDb, taskId: string): Promise<str
       artifacts: { orderBy: [{ createdAt: "asc" }, { id: "asc" }], select: { storagePath: true } },
     },
   }));
-  if (rows.length > MAX_RUNS) throw new RangeError(`a task has more than ${MAX_RUNS} finished runs`);
-  return JSON.stringify(rows.filter(settled).map((r) => {
+  const done = rows.filter(settled);
+  if (done.length > MAX_RUNS) throw new RangeError(`a task has more than ${MAX_RUNS} finished runs`);
+  return JSON.stringify(done.map((r) => {
     const errs = r.errors ?? [];
     // The newest error is the run's terminal outcome (M1.5 can append errors to a retried run), so a late policy or budget stop is never masked by an earlier counted error (Codex PR487-r1).
     const pick = errs.at(-1);
