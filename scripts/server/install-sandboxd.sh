@@ -312,7 +312,10 @@ ix() { if [ "$MODE" = install ]; then timeout --kill-after=5 30 "$@"; else "$@";
 # command: it runs `timeout -s KILL -k 1 <n> <command>` in the coproc `_sbd_X` (which first closes fds 8 and 9, the install
 # lock, and the trap's stderr fd, so a stuck child holds nothing of the run's; then waits for `go`, as every coproc of the
 # release does, so a reap before the dups changes nothing), with stdin /dev/null and stderr /dev/null (`-e`: stderr is the
-# output and stdout /dev/null), followed by its status line `e<n>`. This shell reads it with one builtin
+# output and stdout /dev/null), followed by its status line `e<n>`. Design note "A captured stderr is the command's, never
+# `timeout`'s" (CI on ubuntu-26.04, #501 `1291d92c`): with `-e` only the command's own stderr reaches the pipe (an `sh -c`
+# that `exec`s it with `2>&1 >/dev/null`); `timeout`'s stderr is /dev/null, so whatever a `timeout` build prints on its own
+# never joins an exact-form read. This shell reads it with one builtin
 # `read -d '' -t <n+5>`: only end-of-file with the status line last proves the result; a read that times out, or a
 # coproc whose ends were already gone, is status 255 with no output. `BX_OUT` holds the output with its trailing newlines
 # removed (as `$(...)` would), `BX_RAW` the exact output (pre-review low: reads that must match a form byte
@@ -331,7 +334,7 @@ bx() {
       if [ -n "${_sbd_err-}" ]; then exec {_sbd_err}>&-; fi
       IFS= read -r bo || exit 0
       [ "$bo" = go ] || exit 0
-      if [ -n "$be" ]; then timeout -s KILL -k 1 "$bn" "$@" 2>&1 >/dev/null </dev/null; else timeout -s KILL -k 1 "$bn" "$@" 2>/dev/null </dev/null; fi
+      if [ -n "$be" ]; then timeout -s KILL -k 1 "$bn" sh -c 'exec "$@" 2>&1 >/dev/null' sh "$@" 2>/dev/null </dev/null; else timeout -s KILL -k 1 "$bn" "$@" 2>/dev/null </dev/null; fi
       printf '\ne%d\n' "$?"
     }
     if [ -n "${_sbd_X[0]-}" ] && [ -n "${_sbd_X[1]-}" ] && exec {bq}<&"${_sbd_X[0]-}" && exec {bk}>&"${_sbd_X[1]-}"; then
