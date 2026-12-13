@@ -3,8 +3,8 @@
 // timeout/maxWait and a transaction-local statement_timeout (ADR-0011: timeouts on every call).
 // The M1.1 triggers still enforce a gapless, append-only run_event and run_error_not_an_attempt.
 import type { CapabilityEnvelope } from "@devos/policy";
-import { OPEN_RUN_STATUSES, assertAttemptType, assertEndStatus, assertRunId, telemetrySnapshot } from "./store.js";
-import type { CardRow, CostRow, RunRow, RunStore } from "./store.js";
+import { OPEN_RUN_STATUSES, assertAttemptType, assertClaim, judgeClaim, assertEndStatus, assertRunId, telemetrySnapshot } from "./store.js";
+import type { CardRow, ClaimOwner, ClaimResult, CostRow, RunRow, RunStore } from "./store.js";
 import type { CheckpointData, RunErrorType, RunEvent, RunStatus, TurnUsage } from "./types.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -81,6 +81,27 @@ export class PrismaRunStore implements RunStore {
     return this.tx(async (tx) => {
       await tx.runEvent.create({ data: { runId: e.runId, seq: e.seq, ts: new Date(e.ts), type: e.type, payload: e.payload } });
     });
+  }
+
+  /**
+   * M1.5 AT15: the run and project rows are locked `FOR SHARE` first (a stop's UPDATE of either row waits for this
+   * transaction, and one committed while this statement waited is seen in the locked re-read), then the newest event is
+   * read and the claim appended, all in one READ COMMITTED transaction. A redelivery's append at the same seq is refused
+   * by `run_event (run_id, seq)` and rolls this claim back (a rejection).
+   */
+  claimSend(e: RunEvent, owner: ClaimOwner): Promise<ClaimResult> {
+    assertClaim(e, owner);
+    return this.tx(async (tx) => {
+      const rows: { status: RunStatus; paused: boolean }[] = await tx.$queryRaw`SELECT r.status::text AS status, (p.paused_at IS NOT NULL) AS paused FROM run r JOIN project p ON p.id = r.project_id WHERE r.id = ${e.runId}::uuid FOR SHARE OF r, p`;
+      if (rows.length > 1) throw new Error("claim-matched-many");
+      const row = rows[0] ? { status: rows[0].status, paused: rows[0].paused === true } : null;
+      const n = row ? await tx.runEvent.findFirst({ where: { runId: e.runId }, orderBy: { seq: "desc" } }) : null;
+      const newest: RunEvent | null = n ? { runId: n.runId, seq: n.seq, ts: new Date(n.ts).getTime(), type: n.type, payload: n.payload } : null;
+      const verdict = judgeClaim(row, newest, e, owner);
+      if (verdict !== "claimed") return verdict;
+      await tx.runEvent.create({ data: { runId: e.runId, seq: e.seq, ts: new Date(e.ts), type: e.type, payload: e.payload } });
+      return "claimed";
+    }, READ_COMMITTED);
   }
 
   saveCheckpoint(runId: string, seq: number, data: CheckpointData): Promise<void> {
