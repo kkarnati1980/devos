@@ -118,7 +118,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WAKE@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_e@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_l@a}${_sbd_o@a}${_sbd_p@a}${_sbd_q@a}${_sbd_st@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WAKE@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_l@a}${_sbd_n@a}${_sbd_o@a}${_sbd_p@a}${_sbd_q@a}${_sbd_st@a}${_sbd_t@a}${_sbd_u@a}${_sbd_v@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -367,11 +367,11 @@ fi
 # that is this shell's own child, started with INT, TERM and HUP already ignored by the caller (the EXIT trap, or the tail
 # after its `trap ''`), so `rm` inherits them ignored (Codex PR486-r1 (1)). `rm` holds only fds 0 to 2, all on /dev/null
 # (Codex PR486-r2 (2)): every other fd of this shell (fd 8, the install lock, the FIFO) is closed in it. Whether `rm` has
-# ended is read without blocking from its own /proc entry (gone, state Z, another parent or a start time that is not its
-# own: bash has then reaped it), never from a descriptor `rm` could close and outlive (Codex PR492-r1 (1)); `wait` is called only then,
+# ended is read without blocking, and only from positive evidence (Codex PR492-r2 (1)): `kill -0` finds no such process,
+# or its stat, read in full, shows state Z, another parent or a start time that is not its own (bash has then reaped it), never from a descriptor `rm` could close and outlive (Codex PR492-r1 (1)); `wait` is called only then,
 # so it never blocks, and its status is the release's. The pause between reads is the builtin `read -t 1` on the FIFO,
 # opened read-write by this shell alone (closed in `rm`), so it never sees end-of-file and always waits its full second.
-# The bound is 60 s by this shell's own clock (SECONDS), read on every pass: at it, `rm` gets KILL and is never waited
+# The bound is 60 s by clocks that never step back (Codex PR492-r2 (2)), read on every pass: at it, `rm` gets KILL and is never waited
 # for (a `rm` in uninterruptible I/O holds nothing of the run's; the lock is released when the run exits). `release`
 # returns 0 only when `rm` exited 0 and nothing is left at either path; otherwise it records RELFAIL and returns 1.
 release() {
@@ -391,19 +391,38 @@ release() {
       eval "rm -rf -- \${STAGE:+\"\$STAGE\"} \"\$WAKE\" </dev/null >/dev/null 2>/dev/null 8>&- 9>&-$_sbd_c &"
       _sbd_p=$!
       _sbd_st=""
-      _sbd_e=$((SECONDS + 60))
+      # Codex PR492-r2 (2): the bound is kept by two clocks that never step back, never by the wall clock (SECONDS): the
+      # count of one-second pauses, and the boot-time clock read from /proc/uptime when it can be read; either one reaching
+      # 60 is the deadline.
+      _sbd_n=0
+      _sbd_u=""
+      { read -r _sbd_u _sbd_l </proc/uptime; } 2>/dev/null || _sbd_u=""
+      _sbd_u="${_sbd_u%%.*}"
+      case "$_sbd_u" in "" | *[!0-9]*) _sbd_u="" ;; esac
       while :; do
+        # Codex PR492-r2 (1): `rm` has ended only on positive evidence, never on a read that failed: `kill -0` finds no
+        # such process (bash has reaped it), or its stat, read in full, shows state Z, a parent other than this shell, or
+        # a start time other than its own (bash has reaped it and the pid is reused). A failed or partial read proves
+        # nothing and the loop goes on, under the deadline.
+        if ! kill -0 "$_sbd_p"; then wait "$_sbd_p"; _sbd_x=$?; break; fi
         _sbd_l=""
-        { read -r _sbd_l </proc/"$_sbd_p"/stat; } 2>/dev/null || :
-        # The fields after the command name: the state is the first, the start time the twentieth (stat field 22).
-        _sbd_l="${_sbd_l##*) }"
-        set -- $_sbd_l
-        [ -n "$_sbd_st" ] || _sbd_st="${20-}"
-        # Pre-review of the PR492-r1 fix (low 2): a process whose parent is not this shell is not `rm` (a reused pid).
-        if [ -z "${1-}" ] || [ "${1-}" = Z ] || [ "${2-}" != "$$" ] || [ "${20-}" != "$_sbd_st" ]; then wait "$_sbd_p"; _sbd_x=$?; break; fi
+        if { read -r _sbd_l </proc/"$_sbd_p"/stat; } 2>/dev/null; then
+          # The fields after the command name: the state, the parent (stat field 4), ..., the start time (field 22).
+          _sbd_l="${_sbd_l##*) }"
+          set -- $_sbd_l
+          if [ -z "$_sbd_st" ] && [ "${2-}" = "$$" ]; then _sbd_st="${20-}"; fi
+          if [ -n "${1-}" ] && { [ "${1-}" = Z ] || [ "${2-}" != "$$" ] || { [ -n "$_sbd_st" ] && [ "${20-}" != "$_sbd_st" ]; }; }; then wait "$_sbd_p"; _sbd_x=$?; break; fi
+        fi
         # Pre-review of 1a-i-b (low 2): the deadline is read on every pass.
-        if [ "$SECONDS" -ge "$_sbd_e" ]; then kill -KILL "$_sbd_p"; _sbd_x=kill; break; fi
+        _sbd_v=""
+        if [ -n "$_sbd_u" ]; then
+          { read -r _sbd_v _sbd_l </proc/uptime; } 2>/dev/null || _sbd_v=""
+          _sbd_v="${_sbd_v%%.*}"
+          case "$_sbd_v" in "" | *[!0-9]*) _sbd_v="" ;; esac
+        fi
+        if [ "$_sbd_n" -ge 60 ] || { [ -n "$_sbd_v" ] && [ $((_sbd_v - _sbd_u)) -ge 60 ]; }; then kill -KILL "$_sbd_p"; _sbd_x=kill; break; fi
         read -r -t 1 -u "$_sbd_q" _sbd_l || :
+        _sbd_n=$((_sbd_n + 1))
       done
     fi
     [ -z "$_sbd_q" ] || exec {_sbd_q}>&-

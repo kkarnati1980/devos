@@ -738,7 +738,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WAKE@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_e@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_l@a}${_sbd_o@a}${_sbd_p@a}${_sbd_q@a}${_sbd_st@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WAKE@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_l@a}${_sbd_n@a}${_sbd_o@a}${_sbd_p@a}${_sbd_q@a}${_sbd_st@a}${_sbd_t@a}${_sbd_u@a}${_sbd_v@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1835,14 +1835,18 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1)): a slow removal is waited
   const body = releaseBody();
   // Codex PR492-r1 (1): `wait` is called only once `rm`'s own /proc entry shows it ended (gone, state Z, or another start
   // time: bash has reaped it); the pause is the builtin read on the FIFO this shell alone holds read-write.
-  assert.match(body, /\{ read -r _sbd_l <\/proc\/"\$_sbd_p"\/stat; \} 2>\/dev\/null \|\| :\n/);
-  assert.match(body, /if \[ -z "\$\{1-\}" \] \|\| \[ "\$\{1-\}" = Z \] \|\| \[ "\$\{2-\}" != "\$\$" \] \|\| \[ "\$\{20-\}" != "\$_sbd_st" \]; then wait "\$_sbd_p"; _sbd_x=\$\?; break; fi\n/);
-  assert.match(body, /\n\s*read -r -t 1 -u "\$_sbd_q" _sbd_l \|\| :\n/);
-  assert.equal((body.match(/\bwait\b/g) || []).length, 1, "no other wait");
-  assert.match(body, /_sbd_e=\$\(\(SECONDS \+ 60\)\)/);
+  // Codex PR492-r2 (1): only positive evidence ends it (no such process, or a stat read in full showing Z, another parent
+  // or another start time); a read that fails proves nothing.
+  assert.match(body, /\n\s*if ! kill -0 "\$_sbd_p"; then wait "\$_sbd_p"; _sbd_x=\$\?; break; fi\n/);
+  assert.match(body, /\n\s*if \{ read -r _sbd_l <\/proc\/"\$_sbd_p"\/stat; \} 2>\/dev\/null; then\n/);
+  assert.match(body, /if \[ -n "\$\{1-\}" \] && \{ \[ "\$\{1-\}" = Z \] \|\| \[ "\$\{2-\}" != "\$\$" \] \|\| \{ \[ -n "\$_sbd_st" \] && \[ "\$\{20-\}" != "\$_sbd_st" \]; \}; \}; then wait "\$_sbd_p"; _sbd_x=\$\?; break; fi\n/);
+  assert.ok(!/\|\| :\n\s*_sbd_l="\$\{_sbd_l##/.test(body), "no failed read falls through to the parse");
+  assert.equal((body.match(/\bwait\b/g) || []).length, 2, "no other wait than the two guarded ones");
+  // Codex PR492-r2 (2): the bound never reads the wall clock: the pause count and /proc/uptime.
+  assert.ok(!/SECONDS/.test(body), "no wall clock");
+  assert.match(body, /\n\s*if \[ "\$_sbd_n" -ge 60 \] \|\| \{ \[ -n "\$_sbd_v" \] && \[ \$\(\(_sbd_v - _sbd_u\)\) -ge 60 \]; \}; then kill -KILL "\$_sbd_p"; _sbd_x=kill; break; fi\n\s*read -r -t 1 -u "\$_sbd_q" _sbd_l \|\| :\n\s*_sbd_n=\$\(\(_sbd_n \+ 1\)\)\n/);
   // Pre-review of 1a-i-b (lows 1, 2): only a FIFO that is not a link is opened, and the clock is read on every pass.
   assert.match(body, /if \[ -p "\$WAKE" \] && \[ ! -L "\$WAKE" \] && exec \{_sbd_q\}<>"\$WAKE"; then\n/);
-  assert.match(body, /\n\s*if \[ "\$SECONDS" -ge "\$_sbd_e" \]; then kill -KILL "\$_sbd_p"; _sbd_x=kill; break; fi\n/);
 });
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r3): a removal that never ends is killed at the deadline, never waited for, and reported", { timeout: 120_000 }, () => {
