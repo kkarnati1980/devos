@@ -546,7 +546,9 @@ release() {
         if [ -n "${_sbd_L[0]-}" ] && [ -n "${_sbd_L[1]-}" ] && exec {_sbd_q}<&"${_sbd_L[0]-}" && exec {_sbd_k}>&"${_sbd_L[1]-}"; then
           printf 'go\n' >&"$_sbd_k"
           exec {_sbd_k}>&-
-          IFS= read -r -d '' -t 5 -u "$_sbd_q" _sbd_o || :
+          # Codex PR500-r1 (low): a read that timed out proves nothing, even if what it got so far ends in `e0` (a name
+          # ending in a newline and `e0` could supply that suffix); only end-of-file (status 1) keeps the listing.
+          if IFS= read -r -d '' -t 5 -u "$_sbd_q" _sbd_o; then :; elif [ "$?" -gt 128 ]; then _sbd_o=""; fi
         fi
       fi
       case "$_sbd_o" in *$'\n'e0$'\n') _sbd_o="${_sbd_o%$'\n'e0$'\n'}" ;; *) _sbd_o="" ;; esac

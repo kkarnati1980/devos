@@ -1872,7 +1872,7 @@ const RELEASE_RM = `printf 'go\\n' >&"$_sbd_l"\n      exec {_sbd_l}>&-\n      if
 // Codex PR495-r2 (2): absence is proved only by a parent listing that exited 0, starts with the parent and lacks the path.
 // Codex PR499-r1: the listing is read from the reporter's own coproc with a bounded builtin read, never by waiting for
 // end-of-file in a command substitution, and proves only with its status line \`e0\`.
-const RELEASE_OK = `if [ "$_sbd_g" = 0 ]; then\n        coproc _sbd_L { read -r _sbd_g || exit 0; [ "$_sbd_g" = go ] || exit 0; timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print; printf 'e%d\\n' "$?"; }\n        _sbd_k=""\n        if [ -n "\${_sbd_L[0]-}" ] && [ -n "\${_sbd_L[1]-}" ] && exec {_sbd_q}<&"\${_sbd_L[0]-}" && exec {_sbd_k}>&"\${_sbd_L[1]-}"; then\n          printf 'go\\n' >&"$_sbd_k"\n          exec {_sbd_k}>&-\n          IFS= read -r -d '' -t 5 -u "$_sbd_q" _sbd_o || :\n        fi\n      fi\n      case "$_sbd_o" in *$'\\n'e0$'\\n') _sbd_o="\${_sbd_o%$'\\n'e0$'\\n'}" ;; *) _sbd_o="" ;; esac\n      if [ "$_sbd_g" = 0 ] && [ -n "$_sbd_o" ] && [ "\${_sbd_o%%$'\\n'*}" = "$_sbd_f" ]; then\n        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac\n      else printf 'x1\\n'; fi`;
+const RELEASE_OK = `if [ "$_sbd_g" = 0 ]; then\n        coproc _sbd_L { read -r _sbd_g || exit 0; [ "$_sbd_g" = go ] || exit 0; timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print; printf 'e%d\\n' "$?"; }\n        _sbd_k=""\n        if [ -n "\${_sbd_L[0]-}" ] && [ -n "\${_sbd_L[1]-}" ] && exec {_sbd_q}<&"\${_sbd_L[0]-}" && exec {_sbd_k}>&"\${_sbd_L[1]-}"; then\n          printf 'go\\n' >&"$_sbd_k"\n          exec {_sbd_k}>&-\n          if IFS= read -r -d '' -t 5 -u "$_sbd_q" _sbd_o; then :; elif [ "$?" -gt 128 ]; then _sbd_o=""; fi\n        fi\n      fi\n      case "$_sbd_o" in *$'\\n'e0$'\\n') _sbd_o="\${_sbd_o%$'\\n'e0$'\\n'}" ;; *) _sbd_o="" ;; esac\n      if [ "$_sbd_g" = 0 ] && [ -n "$_sbd_o" ] && [ "\${_sbd_o%%$'\\n'*}" = "$_sbd_f" ]; then\n        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac\n      else printf 'x1\\n'; fi`;
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a staging failure or `install-unfinished` releases the build directory through a removal that ignores the signals", { timeout: 120_000 }, () => {
   // KILL_AT_RM sends SIGTERM to \`rm\`, to the reporter and to the installer's EXIT trap shell, as a signal to the run's
@@ -2227,5 +2227,33 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR499-r3, design note \"The removal's b
   assert.ok(took < 18_000, `the release ended at its ready bound: ${took} ms`);
   // Wait until well after the stalled \`timeout\` started its \`sh\` (20 s from its exec).
   spawnSync(REAL_SLEEP, ["15"]);
+  assert.ok(existsSync(stage), "nothing was removed after the run reported");
+});
+
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR500-r1 (medium), design note \"The removal's bound starts before `go`\"): a removal whose exec stalls after `go` is killed by its running `timeout` and never removes anything, even after the run has reported", { timeout: 120_000 }, () => {
+  // The real \`release\` with the real \`timeout\`, \`env\` and \`find\`; only \`rm\` is a fake whose start stalls 80 s after
+  // \`go\` (as an exec held up by filesystem I/O would), then runs the real \`rm\`. The removal's timer has run since before
+  // \`go\`, so it kills the stalled \`rm\` at 68 s: the reporter's 75 s read gets \`e137\`, the release fails, and when the
+  // 80 s have passed nothing is left that could remove the directory.
+  const src = scriptSrc();
+  const a = src.indexOf("release() {\n");
+  const fn = src.slice(a, src.indexOf("\n}\n", a) + 3);
+  const dir = mkdtempSync(path.join(os.tmpdir(), "devos-rmstall-"));
+  made.push(dir);
+  const bin = path.join(dir, "bin");
+  mkdirSync(bin);
+  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\n"${REAL_SLEEP}" 80\nexec "${REAL_RM}" "$@"\n`);
+  chmodSync(path.join(bin, "rm"), 0o755);
+  const stage = path.join(dir, "builds", "i-rmstall");
+  mkdirSync(stage, { recursive: true });
+  const script = `set -u\nSTAGE='${stage}'\nRELFAIL=""\n_sbd_err=""\n${fn}\nrc=0; release || rc=$?\nprintf 'rc=%s RELFAIL=%s\\n' "$rc" "$RELFAIL"\n`;
+  const t0 = Date.now();
+  const r = spawnSync(REAL_BASH, ["-c", script], { encoding: "utf8", timeout: 100_000, env: { PATH: `${bin}:/usr/bin:/bin` } });
+  const took = Date.now() - t0;
+  assert.equal(r.stdout, "rc=1 RELFAIL=1\n", r.stderr);
+  assert.ok(took >= 60_000 && took < 85_000, `the release ended at the removal's running bound: ${took} ms`);
+  // Wait until well after the stalled \`rm\` would have started the real removal (80 s after \`go\`).
+  const left = 90_000 - took;
+  if (left > 0) spawnSync(REAL_SLEEP, [String(Math.ceil(left / 1000))]);
   assert.ok(existsSync(stage), "nothing was removed after the run reported");
 });
