@@ -438,6 +438,19 @@ fi
 # - recorded limit: an EXIT-trap release abandoned this way prints no line, as every line of the installer is written by an
 #   external `timeout printf` (`say`), which needs a fork too; under process exhaustion the installer can print nothing, and
 #   its exit status (not 0) is the only report. Nothing is left running and the lock is released.
+# Design note "Nothing the reporter does after `go` is unbounded, and `go` is withheld unless the reporter was ready in time"
+# (Codex PR498-r5, after the review-round limit on #498): the reporter's /proc/self/fd listing is a filesystem step with no
+# bound of its own, and it ran after `go`, inside the 120 s read, so a stalled listing could hold the run past it. Now:
+# - The reporter does all its descriptor work before `go`: it closes fds 8, 9 and the trap's stderr fd, opens fd 3 on
+#   /dev/null (the later stdin of `timeout`, `env` and `rm`), lists /proc/self/fd and fails closed with `nofd` unless the
+#   list shows exactly fds 0 to 3 kept, closes every other fd, and only then prints `r` and waits for `go`.
+# - This shell waits for `r` with a builtin `read -t 10` on its copy of the pipe; only a reporter that printed `r` in time
+#   gets `go`. A reporter that is late, or prints anything else, never gets `go`: the release fails closed (RELFAIL stays
+#   set, `release-failed` is printed) and nothing is removed, since a reporter that becomes ready later reads end-of-file
+#   once this shell exits, or a line other than `go`, and exits without starting anything.
+# - After `go` the reporter makes only builtin steps (the dup `exec <&3 3<&-`, which opens no path) and the two bounded
+#   steps (the removal's stdout is now a dup of fd 2, already /dev/null, instead of an open of /dev/null), whose worst case with bash's fork retries is the 108 s above. So every step of the release is bounded: at most
+#   10 s before `go` (the reporter holds neither the lock nor the caller's stderr by then) and 120 s after it.
 release() {
   # Pre-review of the PR492-r1 fix (low 1): a run that failed before its build directory was made has nothing to release.
   if [ -z "$STAGE" ]; then return 0; fi
@@ -452,18 +465,22 @@ release() {
     coproc _sbd_r {
       exec 8>&- 9>&-
       if [ -n "${_sbd_err-}" ]; then exec {_sbd_err}>&-; fi
-      read -r _sbd_g || exit 0
+      exec 3</dev/null
       _sbd_c=""
       _sbd_k=""
       for _sbd_f in /proc/self/fd/*; do
         _sbd_f="${_sbd_f##*/}"
-        case "$_sbd_f" in 0 | 1 | 2) _sbd_k="$_sbd_k$_sbd_f" ;; "" | *[!0-9]*) ;; *) _sbd_c="$_sbd_c $_sbd_f>&-" ;; esac
+        case "$_sbd_f" in 0 | 1 | 2 | 3) _sbd_k="$_sbd_k$_sbd_f" ;; "" | *[!0-9]*) ;; *) _sbd_c="$_sbd_c $_sbd_f>&-" ;; esac
       done
-      if [ "$_sbd_k" != 012 ]; then printf 'nofd\n'; exit 0; fi
-      eval "exec </dev/null 2>/dev/null 8>&- 9>&-$_sbd_c"
+      if [ "$_sbd_k" != 0123 ]; then printf 'nofd\n'; exit 0; fi
+      eval "exec 8>&- 9>&-$_sbd_c"
+      printf 'r\n'
+      read -r _sbd_g || exit 0
+      [ "$_sbd_g" = go ] || exit 0
+      exec <&3 3<&-
       _sbd_o=""
       _sbd_g=1
-      if timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >/dev/null; then _sbd_g=0; fi
+      if timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >&2; then _sbd_g=0; fi
       _sbd_f="${STAGE%/*}"
       if [ "$_sbd_g" = 0 ] && _sbd_o=$(timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print) && [ "${_sbd_o%%$'\n'*}" = "$_sbd_f" ]; then
         case $'\n'"$_sbd_o"$'\n' in *$'\n'"$STAGE"$'\n'*) printf 'x1\n' ;; *) printf 'x0\n' ;; esac
@@ -474,9 +491,12 @@ release() {
     # unused outside the reporter). A vanished reporter fails a dup or the read, so the release is reported as unproved.
     _sbd_k=""
     if [ -n "${_sbd_r[0]-}" ] && [ -n "${_sbd_r[1]-}" ] && exec {_sbd_q}<&"${_sbd_r[0]-}" && exec {_sbd_k}>&"${_sbd_r[1]-}"; then
-      printf 'go\n' >&"$_sbd_k"
       _sbd_l=""
-      if read -r -t 120 -u "$_sbd_q" _sbd_l && [ "$_sbd_l" = x0 ]; then _sbd_x=0; fi
+      if read -r -t 10 -u "$_sbd_q" _sbd_l && [ "$_sbd_l" = r ]; then
+        printf 'go\n' >&"$_sbd_k"
+        _sbd_l=""
+        if read -r -t 120 -u "$_sbd_q" _sbd_l && [ "$_sbd_l" = x0 ]; then _sbd_x=0; fi
+      fi
     fi
     [ -z "$_sbd_k" ] || exec {_sbd_k}>&-
     [ -z "$_sbd_q" ] || exec {_sbd_q}<&-

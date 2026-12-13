@@ -658,12 +658,14 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
     // w3-b2b-1a-i-b (AT16w-1a-i-b): the release's `go` line and the reporter coproc's one status line are written only into
     // the release's own pipe, which is empty when written and read by the trap shell (never stderr or stdout).
     const releasePipe = [
-      `      if [ "$_sbd_k" != 012 ]; then printf 'nofd\\n'; exit 0; fi`,
+      `      if [ "$_sbd_k" != 0123 ]; then printf 'nofd\\n'; exit 0; fi`,
+      // Codex PR498-r5: the reporter's `r` (ready) line, written only into the release's pipe.
+      `      printf 'r\\n'`,
       // Codex PR495-r2 (2): the reporter's one status line goes only into the release's pipe.
       `        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac`,
       `      else printf 'x1\\n'; fi`,
       // Codex PR498-r1: `go` goes to this shell's own dup of the coproc's write end.
-      `      printf 'go\\n' >&"$_sbd_k"`,
+      `        printf 'go\\n' >&"$_sbd_k"`,
     ].includes(l);
     assert.ok(releasePipe || installRun || /\$\(ix realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l), l);
   }
@@ -1853,7 +1855,7 @@ const reporterBody = () => {
 };
 // Codex PR495-r2 (1): each step is its \`timeout\`'s direct child with a kill-after, so a TERM sent to \`timeout\` is followed by
 // KILL within 1 s; removal within 59 s, check within 4 s.
-const RELEASE_RM = `if timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >/dev/null; then _sbd_g=0; fi\n      _sbd_f="\${STAGE%/*}"`;
+const RELEASE_RM = `if timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >&2; then _sbd_g=0; fi\n      _sbd_f="\${STAGE%/*}"`;
 // Codex PR495-r2 (2): absence is proved only by a parent listing that exited 0, starts with the parent and lacks the path.
 const RELEASE_OK = `if [ "$_sbd_g" = 0 ] && _sbd_o=$(timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print) && [ "\${_sbd_o%%$'\\n'*}" = "$_sbd_f" ]; then\n        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac\n      else printf 'x1\\n'; fi`;
 
@@ -1922,7 +1924,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1), PR492-r2, PR492-r3 (1), (
   assert.ok(read >= 0, own);
   const before = ownLines.slice(ownLines.indexOf("_sbd_x=1"), read).join("\n");
   assert.ok(!/\/proc|\/dev\/|\$STAGE|\[ -[epL] /.test(before), before);
-  assert.match(before, /if \[ -n "\$\{_sbd_r\[0\]-\}" \] && \[ -n "\$\{_sbd_r\[1\]-\}" \] && exec \{_sbd_q\}<&"\$\{_sbd_r\[0\]-\}" && exec \{_sbd_k\}>&"\$\{_sbd_r\[1\]-\}"; then\n\s*printf 'go\\n' >&"\$_sbd_k"/);
+  assert.match(before, /if \[ -n "\$\{_sbd_r\[0\]-\}" \] && \[ -n "\$\{_sbd_r\[1\]-\}" \] && exec \{_sbd_q\}<&"\$\{_sbd_r\[0\]-\}" && exec \{_sbd_k\}>&"\$\{_sbd_r\[1\]-\}"; then\n\s*_sbd_l=""\n\s*if read -r -t 10 -u "\$_sbd_q" _sbd_l && \[ "\$_sbd_l" = r \]; then\n\s*printf 'go\\n' >&"\$_sbd_k"/);
   // Codex PR498-r1: bash may reap the reporter and unset `_sbd_r` at any point, so under `set -u` this shell never expands
   // an element of it without a default, and it closes both of its dups.
   // Pre-review low 1: any expansion of `_sbd_r` (bare, braced or indexed) without a `-` default is refused.
@@ -1942,9 +1944,24 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1), PR492-r2, PR492-r3 (1), (
   // Codex PR495-r1 (1): the group redirects only fd 2 (already /dev/null), so bash saves no copy of the caller's stdout.
   assert.ok(!/\} 2>\/dev\/null >\/dev\/null/.test(releaseBody()), "no saved stdout");
   // Codex PR495-r1 (1): the reporter drops the install lock (fd 9), fd 8 and the trap's stderr fd with builtins first,
-  // before it waits for `go` or lists anything.
+  // before it lists anything.
   const first = reporter.trim().split("\n").map((l) => l.trim());
-  assert.deepEqual(first.slice(0, 3), ["exec 8>&- 9>&-", 'if [ -n "${_sbd_err-}" ]; then exec {_sbd_err}>&-; fi', "read -r _sbd_g || exit 0"]);
+  assert.deepEqual(first.slice(0, 3), ["exec 8>&- 9>&-", 'if [ -n "${_sbd_err-}" ]; then exec {_sbd_err}>&-; fi', "exec 3</dev/null"]);
+  // Codex PR498-r5, design note "Nothing the reporter does after `go` is unbounded, and `go` is withheld unless the reporter
+  // was ready in time": the listing and every fd change come before `r`; after `go` only the builtin dup of fd 3 and the
+  // two bounded steps remain (no path, no glob, no loop).
+  const list = first.indexOf("for _sbd_f in /proc/self/fd/*; do");
+  const ready = first.indexOf("printf 'r\\n'");
+  const go = first.indexOf("read -r _sbd_g || exit 0");
+  assert.ok(list > 2 && ready > list && go === ready + 1, reporter);
+  assert.equal(first[go + 1], '[ "$_sbd_g" = go ] || exit 0');
+  assert.equal(first[go + 2], "exec <&3 3<&-");
+  const after = first.slice(go + 1).join("\n");
+  assert.ok(!/\/proc|\/dev\/|\bfor\b|\bwhile\b|\beval\b/.test(after), after);
+  assert.equal((after.match(/\btimeout\b/g) || []).length, 2, after);
+  // This shell sends `go` only after `r` arrived within its 10 s read, and waits 120 s for the status after it.
+  const rRead = ownLines.indexOf('if read -r -t 10 -u "$_sbd_q" _sbd_l && [ "$_sbd_l" = r ]; then');
+  assert.ok(rRead >= 0 && ownLines[rRead + 1] === "printf 'go\\n' >&\"$_sbd_k\"" && read > rRead + 1, own);
 });
 
 // Codex PR486-r3, PR492-r1 (1), (2): a removal that never ends (also one that closes its stdout first), in the EXIT trap
@@ -2081,6 +2098,42 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r3 (2)): a reporter that cannot l
   // The same body with the real listing starts the bounded removal; the fakes exit 0 without removing and print no
   // `ok`, so the release is not proved (Codex PR495-r1 (2): only the bounded absence check proves it).
   const good = run("/proc/self/fd/*");
-  assert.equal(good.stdout, "x1\n", good.stderr);
+  assert.equal(good.stdout, "r\nx1\n", good.stderr);
   assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["timeout", "timeout"]);
+});
+
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR498-r5): a reporter whose descriptor listing stalls gets no `go`: the release fails within its 10 s ready bound and nothing is removed, even once the reporter is ready", { timeout: 60_000 }, () => {
+  // The real `release`, run by bash with the reporter's listing delayed 13 s (as a stalled /proc/self/fd read would be),
+  // past this shell's 10 s wait for \`r\`; the shell then stays alive 5 s more, so the late reporter prints \`r\` and waits.
+  const src = scriptSrc();
+  const a = src.indexOf("release() {\n");
+  const fn = src.slice(a, src.indexOf("\n}\n", a) + 3);
+  const LISTING = "for _sbd_f in /proc/self/fd/*; do";
+  assert.equal(fn.split(LISTING).length, 2);
+  const dir = mkdtempSync(path.join(os.tmpdir(), "devos-lateready-"));
+  made.push(dir);
+  const bin = path.join(dir, "bin");
+  mkdirSync(bin);
+  const log = path.join(dir, "calls");
+  for (const f of ["timeout", "rm", "env", "find"]) {
+    writeFileSync(path.join(bin, f), `#!/bin/sh\necho ${f} >> "${log}"\n`);
+    chmodSync(path.join(bin, f), 0o755);
+  }
+  const stage = path.join(dir, "builds", "i-late");
+  mkdirSync(stage, { recursive: true });
+  const late = fn.replace(LISTING, `"$REAL_SLEEP" 13; echo listed >> "$LOG"; ${LISTING}`);
+  const script = `set -u\nSTAGE='${stage}'\nRELFAIL=""\n_sbd_err=""\n${late}\nrc=0; release || rc=$?\nprintf 'rc=%s RELFAIL=%s\\n' "$rc" "$RELFAIL"\n"$REAL_SLEEP" 5\n`;
+  const t0 = Date.now();
+  const r = spawnSync(REAL_BASH, ["-c", script], {
+    encoding: "utf8",
+    timeout: 45_000,
+    env: { PATH: `${bin}:/usr/bin:/bin`, REAL_SLEEP, LOG: log },
+  });
+  assert.equal(r.stdout, "rc=1 RELFAIL=1\n", r.stderr);
+  const took = Date.now() - t0;
+  assert.ok(took >= 14_000 && took < 30_000, `the release ended at its 10 s ready bound: ${took} ms`);
+  spawnSync(REAL_SLEEP, ["1"]);
+  // The late reporter listed its fds and printed \`r\`, but no \`go\` came: it read end-of-file and started nothing.
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["listed"]);
+  assert.ok(existsSync(stage), "nothing was removed");
 });
