@@ -125,12 +125,12 @@ fi
 exec ${REAL_DIRNAME} "$@"
 `);
   // KILL_AT_RM (Codex PR442-r3): every `rm` of a build directory first sends SIGTERM to its own parent and to every
-  // ancestor up to the installer (w3-b2b-1a-i-b: `sh`, `timeout`, the release's reporter coproc and the installer's EXIT trap
+  // ancestor up to the installer (w3-b2b-1a-i-b: `timeout`, the release's reporter coproc and the installer's EXIT trap
   // shell; in the staging run, the installer), a process-group signal reaching all of them, and to itself, then runs the
   // real rm. An `rm` run with the signal ignored survives it; one run with the signal at its default dies before removing
   // anything.
   // w3-b2b-1a-i-b (AT16w-1a-i-b): FD_LOG records the descriptors of the build-directory removal (`<log>.rm`), of its parent
-  // `sh` (`<log>.sh`), of `timeout` (`<log>.timeout`) and of the reporter coproc (`<log>.reporter`), and the installer's fd 8 target (`caller`),
+  // `timeout` (`<log>.timeout`) and of the reporter coproc (`<log>.reporter`), and the installer's fd 8 target (`caller`),
   // each listed by \`ls\` in a child shell that makes the redirection itself, so no descriptor of the fake's own is among
   // them (Codex PR492-r1 (4)); SLOW_RM makes it take 2 s; FAIL_RM_BUILD makes it fail; KEEP_RM_BUILD (Codex PR491-r1 (1))
   // exits 0 but leaves the directory; RM_HANG (a file) makes it never end (it writes its pid there and becomes a \`sleep\`
@@ -142,9 +142,8 @@ exec ${REAL_DIRNAME} "$@"
 up() { cut -d' ' -f4 "/proc/$1/stat"; }
 case "$*" in *"/builds/i-"*)
   if [ -n "$FD_LOG" ]; then
-    c=$PPID; t=$(up "$c"); w=$(up "$t"); i=$(up "$w")
+    t=$PPID; w=$(up "$t"); i=$(up "$w")
     sh -c 'ls -l "/proc/$1/fd/" > "$2"' fds $$ "$FD_LOG.rm"
-    sh -c 'ls -l "/proc/$1/fd/" > "$2"' fds "$c" "$FD_LOG.sh"
     sh -c 'ls -l "/proc/$1/fd/" > "$2"' fds "$t" "$FD_LOG.timeout"
     sh -c 'ls -l "/proc/$1/fd/" > "$2"' fds "$w" "$FD_LOG.reporter"
     printf '%s\\n' "$(tr '\\0' ' ' < /proc/$t/cmdline)" > "$FD_LOG.argv"
@@ -158,7 +157,7 @@ case "$*" in *"/builds/i-"*)
   if [ -n "$KILL_AT_RM" ]; then
     p=$PPID
     while [ "$p" -gt 1 ]; do
-      case "$(tr '\\0' ' ' < /proc/$p/cmdline)" in *install-sandboxd.sh* | timeout* | "sh -c rm -rf -- "*) kill -TERM "$p" 2>/dev/null ;; *) break ;; esac
+      case "$(tr '\\0' ' ' < /proc/$p/cmdline)" in *install-sandboxd.sh* | timeout*) kill -TERM "$p" 2>/dev/null ;; *) break ;; esac
       p=$(up "$p")
     done
     kill -TERM $$
@@ -653,7 +652,7 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
       `      if [ "$_sbd_k" != 012 ]; then printf 'nofd\\n'; exit 0; fi`,
       // Codex PR495-r1 (2): `sh`'s `ok` goes only into the reporter's own command substitution, and the reporter's one
       // status line only into the release's pipe.
-      `      _sbd_o=$(timeout -s KILL 60 env --ignore-signal=INT,TERM,HUP sh -c 'rm -rf -- "$1" >/dev/null && [ ! -e "$1" ] && [ ! -L "$1" ] && printf "ok\\n"' sh "$STAGE") || :`,
+      `      _sbd_o=$(timeout -s KILL 4 sh -c '[ ! -e "$1" ] && [ ! -L "$1" ] && printf "ok\\n"' sh "$STAGE") || :`,
       `      if [ "$_sbd_o" = ok ]; then printf 'x0\\n'; else printf 'x1\\n'; fi`,
       `      printf 'go\\n' >&"\${_sbd_r[1]}"`,
     ].includes(l);
@@ -1843,13 +1842,13 @@ const reporterBody = () => {
   assert.ok(a >= 0 && b > a, "the release has one reporter coproc");
   return { reporter: body.slice(a + "coproc _sbd_r {\n".length, b), own: body.slice(0, a) + body.slice(b + "\n    }\n".length) };
 };
-const RELEASE_RM = `_sbd_o=$(timeout -s KILL 60 env --ignore-signal=INT,TERM,HUP sh -c 'rm -rf -- "$1" >/dev/null && [ ! -e "$1" ] && [ ! -L "$1" ] && printf "ok\\n"' sh "$STAGE") || :`;
+const RELEASE_RM = `timeout -s KILL 60 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >/dev/null || :\n      _sbd_o=$(timeout -s KILL 4 sh -c '[ ! -e "$1" ] && [ ! -L "$1" ] && printf "ok\\n"' sh "$STAGE") || :`;
 const RELEASE_OK = `if [ "$_sbd_o" = ok ]; then printf 'x0\\n'; else printf 'x1\\n'; fi`;
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a staging failure or `install-unfinished` releases the build directory through a removal that ignores the signals", { timeout: 120_000 }, () => {
-  // KILL_AT_RM sends SIGTERM to `rm`, to its `sh`, to `timeout`, to the reporter and to the installer's EXIT trap shell;
-  // `sh` and `rm` run with it ignored (`env --ignore-signal`), `timeout` passes it on as TERM, the others ignore it, so
-  // the removal still empties `builds`, and the release is judged on `sh`'s `ok` alone, never on the status of a
+  // KILL_AT_RM sends SIGTERM to `rm`, to `timeout`, to the reporter and to the installer's EXIT trap shell; `rm` runs
+  // with it ignored (`env --ignore-signal`), `timeout` passes it on as TERM, the others ignore it, so the removal still
+  // empties `builds`, and the release is judged on the bounded absence check's `ok` alone, never on the status of a
   // signalled `timeout` (143 under uutils coreutils, the child's under GNU; Codex PR495-r1 (3)).
   const s = install({ FAIL: "build", KILL_AT_RM: "1" });
   assert.equal(s.r.status, 1);
@@ -1861,8 +1860,9 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a s
   // By source: the one removal, with the signals ignored by `env` right before `rm`, bounded by its parent `timeout`.
   const { reporter } = reporterBody();
   assert.ok(reporter.includes(RELEASE_RM), reporter);
-  // Codex PR495-r1 (2): the absence check is `sh`'s, inside the 60 s bound; `x0` only on its `ok` (the exit status of
-  // `timeout` is not used: a TERM sent to it is 143 under uutils coreutils and the child's status under GNU).
+  // Codex PR495-r1 (2): the absence check is the reporter's, bounded on its own (4 s) after the removal's 60 s; `x0` only
+  // on its `ok` (the exit status of `timeout` is not used: a TERM sent to it is 143 under uutils coreutils and the child's
+  // status under GNU). `rm` stays `timeout`'s direct child: uutils `timeout -s KILL` kills only that child.
   assert.ok(reporter.includes(RELEASE_OK), reporter);
   assert.equal((releaseBody().match(/\brm\b/g) || []).length, 1, "one rm");
   // The staging run keeps its AT16s removal, and no run makes a FIFO.
@@ -1955,7 +1955,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r1 (2)): a stalled removal in the
   hangCase({}, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
 });
 
-test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (2), PR492-r1 (4)): `rm` holds only fds 0 to 2 on /dev/null, `timeout` and `sh` only the reporter's pipe besides them, and the reporter only its pipe to this shell", { timeout: 60_000 }, () => {
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (2), PR492-r1 (4)): `rm` and `timeout` hold only fds 0 to 2 on /dev/null, and the reporter only its pipe besides them", { timeout: 60_000 }, () => {
   const fdDir = mkdtempSync(path.join(os.tmpdir(), "devos-fd-"));
   made.push(fdDir);
   const fdLog = path.join(fdDir, "fds");
@@ -1964,34 +1964,20 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (2), PR492-r1 (4)): `rm` holds
   assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\n");
   const caller = readFileSync(`${fdLog}.caller`, "utf8").trim();
   assert.ok(caller.length > 0, "the installer's fd 8 was read");
-  assert.match(readFileSync(`${fdLog}.argv`, "utf8"), /^timeout -s KILL 60 env --ignore-signal=INT,TERM,HUP sh -c rm -rf -- "\$1" .* sh \S+\/builds\/i-\S+ $/m, "rm's parent's parent is the bounding timeout");
+  assert.match(readFileSync(`${fdLog}.argv`, "utf8"), /^timeout -s KILL 60 env --ignore-signal=INT,TERM,HUP rm -rf -- \S+\/builds\/i-\S+ $/m, "rm's parent is the bounding timeout");
   // `ls -l` lines: "... <fd> -> <target>".
   const fds = (who) => readFileSync(`${fdLog}.${who}`, "utf8").split("\n").map((l) => l.match(/ ([0-9]+) -> (.*)$/)).filter(Boolean).map(([, fd, target]) => `${fd} ${target}`);
   const fakeRm = realpathSync(path.join(s.dir, "bin", "rm"));
   // The fake's own script file, which /bin/sh opens to read itself, is the fake's, not the removal's.
   assert.deepEqual(fds("rm").filter((l) => !l.endsWith(` ${fakeRm}`)).sort(), ["0 /dev/null", "1 /dev/null", "2 /dev/null"]);
-  // `timeout` holds fds 0 and 2 on /dev/null and, as fd 1, only the reporter's own command-substitution pipe.
-  const tf = fds("timeout").sort();
-  assert.equal(tf.length, 3, tf.join("\n"));
-  assert.equal(tf[0], "0 /dev/null");
-  assert.match(tf[1], /^1 pipe:\[[0-9]+\]$/);
-  assert.equal(tf[2], "2 /dev/null");
-  // `sh` holds the same pipe and /dev/null only (while `rm` runs, /bin/sh may keep the pipe on a saved fd, 10 for dash,
-  // with fd 1 pointed at /dev/null for `rm`).
-  const sf = fds("sh");
-  assert.ok(sf.every((l) => / (\/dev\/null|pipe:\[[0-9]+\])$/.test(l)), sf.join("\n"));
-  assert.deepEqual([...new Set(sf.filter((l) => / pipe:/.test(l)).map((l) => l.replace(/^[0-9]+ /, "")))], [tf[1].replace(/^1 /, "")], sf.join("\n"));
-  assert.ok(sf.includes("0 /dev/null") && sf.includes("2 /dev/null"), sf.join("\n"));
-  // The reporter: fds 0 and 2 on /dev/null, fd 1 its pipe to this shell, and one more, the read end of its own
-  // command substitution, the pipe `timeout` holds as fd 1 (Codex PR495-r1 (2): the absence check reports through it).
+  // Codex PR495-r1: while `rm` runs, no command substitution is open, so `timeout` and the reporter hold what they did.
+  assert.deepEqual(fds("timeout").sort(), ["0 /dev/null", "1 /dev/null", "2 /dev/null"]);
   const rep = fds("reporter").sort();
-  assert.equal(rep.length, 4, rep.join("\n"));
+  assert.equal(rep.length, 3, rep.join("\n"));
   assert.equal(rep[0], "0 /dev/null");
   assert.match(rep[1], /^1 pipe:\[[0-9]+\]$/);
-  assert.notEqual(rep[1].replace(/^1 /, ""), tf[1].replace(/^1 /, ""), "fd 1 is the pipe to this shell, not the substitution's");
   assert.equal(rep[2], "2 /dev/null");
-  assert.equal(rep[3].replace(/^[0-9]+ /, ""), tf[1].replace(/^1 /, ""), rep.join("\n"));
-  for (const l of [...fds("rm"), ...fds("sh"), ...fds("timeout"), ...rep]) {
+  for (const l of [...fds("rm"), ...fds("timeout"), ...rep]) {
     assert.ok(!l.endsWith(` ${caller}`), l);
     assert.ok(!/sandboxd-install\.lock$/.test(l), l);
   }
@@ -2027,5 +2013,5 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r3 (2)): a reporter that cannot l
   // `ok`, so the release is not proved (Codex PR495-r1 (2): only the bounded absence check proves it).
   const good = run("/proc/self/fd/*");
   assert.equal(good.stdout, "x1\n", good.stderr);
-  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["timeout"]);
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["timeout", "timeout"]);
 });

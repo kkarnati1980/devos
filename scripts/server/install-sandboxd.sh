@@ -364,19 +364,20 @@ fi
 # w3-b2b-1a-i-b (AT16w-1a-i-b), design note "The trap shell makes no unbounded step and signals no process by number"
 # (M3.1, after the review-round limit on #492; it replaces the FIFO and the /proc polling of "The trap shell never blocks on
 # the removal" and "... `rm` is judged only once it is reaped"; extended by the PR495-r1 note below). The installing run's
-# build directory is released by one `rm` and its absence check, run as
-# `timeout -s KILL 60 env --ignore-signal=INT,TERM,HUP sh -c 'rm -rf -- "$1" ... && [ ! -e "$1" ] ...' sh "$STAGE"`:
-# - Only `timeout` ever signals `sh` and `rm`, by its own process group, which it has not reaped, so no pid can be stale
-#   (Codex PR492-r3 (3)); this shell sends no signal and calls no `wait`.
+# build directory is released by one `rm`, run as `timeout -s KILL 60 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE"`,
+# then proved by an absence check bounded on its own (`timeout -s KILL 4 sh -c '[ ! -e "$1" ] ...'`):
+# - Only `timeout` ever signals `rm`, and it is `rm`'s parent, which has not reaped it, so the pid it signals is always
+#   `rm`'s (Codex PR492-r3 (3)); `rm` is its direct child because uutils `timeout -s KILL` kills only that child, not its
+#   group (CI on #495 head 5ffe8352); this shell sends no signal and calls no `wait`.
 # - `timeout` (no --foreground) puts itself and `rm` in a process group of their own, so no signal to the run's group
-#   reaches them; `env --ignore-signal` sets INT, TERM and HUP ignored before `exec sh`, so `sh` and `rm` run with them
-#   ignored as before (Codex PR486-r1 (1)); a TERM sent to `timeout` itself is passed on as TERM, which both ignore.
+#   reaches them; `env --ignore-signal` sets INT, TERM and HUP ignored before `exec rm`, so `rm` runs with them ignored as
+#   before (Codex PR486-r1 (1)); a TERM sent to `timeout` itself is passed on as TERM, which `rm` ignores.
 # - The three run in a coproc (the "reporter"), started with INT, TERM, HUP and PIPE ignored. It first waits for this
 #   shell's `go` line (so it cannot end, and bash cannot close the coproc's fds, before this shell has its own copy of the
 #   read end), then lists its own fds from /proc/self/fd and fails closed when that list does not show fds 0, 1 and 2
 #   (Codex PR492-r3 (2)): it prints `nofd` and starts nothing. Otherwise it closes every fd but its stdout (the pipe to
-#   this shell); `rm` holds only fds 0 to 2 on /dev/null, `timeout` and `sh` only those and the substitution pipe. It
-#   prints `x0` on `sh`'s `ok`, else `x1`.
+#   this shell); `timeout`, `env` and `rm` hold only fds 0 to 2 on /dev/null, and the check's `timeout` and `sh` only those
+#   and the substitution pipe. It prints `x0` on `sh`'s `ok`, else `x1`.
 # - This shell's only filesystem-free wait is the builtin `read -t 65` on its copy of the pipe (Codex PR492-r3 (1): no
 #   lookup or open of any path before or during the bound; bash's `read -t` is one relative `pselect` timeout, which a
 #   step of the wall clock does not move, Codex PR492-r2 (2)). `rm` is bounded at 60 s by `timeout`; the 5 s more cover
@@ -387,12 +388,12 @@ fi
 # - The reporter's first statements close fds 8 and 9 and the trap's stderr fd by builtin `exec`, before it waits for `go`
 #   or touches any path, so a stall in its fd listing holds neither the install lock nor the caller's stderr (r1 (1)); the
 #   group below redirects only fd 2 (already /dev/null), so bash keeps no saved copy of the caller's stdout to inherit.
-# - `rm` and the absence check run in one `sh -c` under the same `timeout`, which prints `ok` only when both hold, so every
-#   filesystem step of the release is inside the 60 s bound and this shell makes none (r1 (2)). `rm` runs as `sh`'s child
-#   with stdout on /dev/null; `sh` and `timeout` hold only /dev/null and the reporter's command-substitution pipe.
+# - The absence check runs in the reporter, as `sh -c` under its own `timeout -s KILL 4`, after the removal's `timeout`
+#   has ended; it prints `ok` only when nothing is left, so every filesystem step of the release is bounded (60 s + 4 s,
+#   inside this shell's 65 s read) and this shell makes none (r1 (2)). `rm`'s own status is not used: the absence is the
+#   proof, and a `rm` that a uutils `timeout` left running after a TERM holds nothing of the run's and cannot recreate it.
 # - The reporter prints `x0` only on that `ok` and ignores `timeout`'s exit status: after a TERM sent to `timeout`, GNU
-#   returns the child's status and uutils coreutils 143 (r1 (3)); a `timeout` that exits early leaves `sh` holding the
-#   substitution pipe, so the reporter still waits for `sh`'s verdict, and this shell's `read -t 65` bounds the lock holder.
+#   returns the child's status and uutils coreutils 143 (r1 (3)).
 # `release` returns 0 only when the reporter printed `x0`; otherwise it records RELFAIL and returns 1.
 release() {
   # Pre-review of the PR492-r1 fix (low 1): a run that failed before its build directory was made has nothing to release.
@@ -414,7 +415,8 @@ release() {
       if [ "$_sbd_k" != 012 ]; then printf 'nofd\n'; exit 0; fi
       eval "exec </dev/null 2>/dev/null 8>&- 9>&-$_sbd_c"
       _sbd_o=""
-      _sbd_o=$(timeout -s KILL 60 env --ignore-signal=INT,TERM,HUP sh -c 'rm -rf -- "$1" >/dev/null && [ ! -e "$1" ] && [ ! -L "$1" ] && printf "ok\n"' sh "$STAGE") || :
+      timeout -s KILL 60 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >/dev/null || :
+      _sbd_o=$(timeout -s KILL 4 sh -c '[ ! -e "$1" ] && [ ! -L "$1" ] && printf "ok\n"' sh "$STAGE") || :
       if [ "$_sbd_o" = ok ]; then printf 'x0\n'; else printf 'x1\n'; fi
     }
     if [ -n "${_sbd_r[0]-}" ] && [ -n "${_sbd_r[1]-}" ] && exec {_sbd_q}<&"${_sbd_r[0]}"; then
