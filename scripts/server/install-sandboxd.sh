@@ -118,7 +118,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -361,6 +361,61 @@ fi
 
 # Staging is this install's own build directory under `$ROOT/builds` (c2-b-ii-a-1b-i-v); made after the lock (a second
 # install never removes the first one's staging).
+# w3-b2b-1a-i-b (AT16w-1a-i-b), design note "The trap shell makes no unbounded step and signals no process by number"
+# (M3.1, after the review-round limit on #492; it replaces the FIFO and the /proc polling of "The trap shell never blocks on
+# the removal" and "... `rm` is judged only once it is reaped"). The installing run's build directory is released by one
+# `rm`, run as `timeout -s KILL 60 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE"`:
+# - Only `timeout` ever signals `rm`, and it is `rm`'s parent, which has not reaped it, so the pid it signals is always
+#   `rm`'s (Codex PR492-r3 (3)); this shell sends no signal and calls no `wait`.
+# - `timeout` (no --foreground) puts itself and `rm` in a process group of their own, so no signal to the run's group
+#   reaches them; `env --ignore-signal` sets INT, TERM and HUP ignored before `exec rm`, so `rm` runs with them ignored as
+#   before (Codex PR486-r1 (1)); a TERM sent to `timeout` itself is passed on as TERM, which `rm` ignores.
+# - The three run in a coproc (the "reporter"), started with INT, TERM, HUP and PIPE ignored. It first waits for this
+#   shell's `go` line (so it cannot end, and bash cannot close the coproc's fds, before this shell has its own copy of the
+#   read end), then lists its own fds from /proc/self/fd and fails closed when that list does not show fds 0, 1 and 2
+#   (Codex PR492-r3 (2)): it prints `nofd` and starts nothing. Otherwise it closes every fd but its stdout (the pipe to
+#   this shell), so it holds neither the install lock, fd 8 nor the caller's stderr, and `timeout`, `env` and `rm` hold
+#   only fds 0 to 2, all on /dev/null. It prints `x<status>` once `timeout` ends.
+# - This shell's only filesystem-free wait is the builtin `read -t 65` on its copy of the pipe (Codex PR492-r3 (1): no
+#   lookup or open of any path before or during the bound; bash's `read -t` is one relative `pselect` timeout, which a
+#   step of the wall clock does not move, Codex PR492-r2 (2)). `rm` is bounded at 60 s by `timeout`; the 5 s more cover
+#   the reporter. A `rm` left in uninterruptible I/O after its KILL keeps `timeout` and the reporter waiting, but they hold
+#   nothing of the run's, so the run reports and exits and the lock is released.
+# `release` returns 0 only when the reporter printed `x0` and nothing is left at the path (checked only then, Codex
+# PR492-r3 (1)); otherwise it records RELFAIL and returns 1.
+release() {
+  # Pre-review of the PR492-r1 fix (low 1): a run that failed before its build directory was made has nothing to release.
+  if [ -z "$STAGE" ]; then return 0; fi
+  _sbd_x=1
+  _sbd_q=""
+  {
+    trap '' PIPE
+    coproc _sbd_r {
+      read -r _sbd_g || exit 0
+      _sbd_c=""
+      _sbd_k=""
+      for _sbd_f in /proc/self/fd/*; do
+        _sbd_f="${_sbd_f##*/}"
+        case "$_sbd_f" in 0 | 1 | 2) _sbd_k="$_sbd_k$_sbd_f" ;; "" | *[!0-9]*) ;; *) _sbd_c="$_sbd_c $_sbd_f>&-" ;; esac
+      done
+      if [ "$_sbd_k" != 012 ]; then printf 'nofd\n'; exit 0; fi
+      eval "exec </dev/null 2>/dev/null 8>&- 9>&-$_sbd_c"
+      if timeout -s KILL 60 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >/dev/null; then printf 'x0\n'; else printf 'x%d\n' "$?"; fi
+    }
+    if [ -n "${_sbd_r[0]-}" ] && [ -n "${_sbd_r[1]-}" ] && exec {_sbd_q}<&"${_sbd_r[0]}"; then
+      printf 'go\n' >&"${_sbd_r[1]}"
+      _sbd_l=""
+      if read -r -t 65 -u "$_sbd_q" _sbd_l && [ "$_sbd_l" = x0 ]; then _sbd_x=0; fi
+    fi
+    [ -z "$_sbd_q" ] || exec {_sbd_q}<&-
+  } 2>/dev/null >/dev/null
+  if [ "$_sbd_x" = 0 ] && [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ]; then
+    STAGE=""
+    return 0
+  fi
+  RELFAIL=1
+  return 1
+}
 cleanup() {
   # Pre-review of the #442 replacement (low 2): signals are ignored first, before anything else the EXIT trap does.
   trap '' INT TERM HUP
@@ -374,12 +429,19 @@ cleanup() {
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
   # Design note "No line the installer prints can block" (pre-review low): the group's fd 2 also takes the shell's own
   # job-status line if `rm` alone is killed, which would otherwise be a blocking write with the signals ignored.
-  # w3-b2b-1a-i-a: the installing run's build-directory release is the staging run's AT16s removal; the bounded release
-  # is w3-b2b-1a-i-b's (design note "The trap shell never blocks on the removal", M3.1).
+  # w3-b2b-1a-i-b (AT16w-1a-i-b): in the installing run every removal of the build directory is `release` above, bounded
+  # and reported (design note "The trap shell makes no unbounded step and signals no process by number", M3.1). A release the tail already tried and could not prove is not tried again (one bound
+  # per run); only its fixed line is printed, after the run's own.
+  if [ "$MODE" = install ]; then
+    if [ -z "$RELFAIL" ] && release; then return 0; fi
+    say "sandboxd-install-release-failed"
+    return 0
+  fi
   [ -z "$STAGE" ] || { rm -rf "$STAGE"; } 2>/dev/null
 }
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
 STAGE=""
+RELFAIL=""
 BUILD=""
 trap cleanup EXIT
 # Pre-review 3 (medium), design note "The live catalogue's names never move": each install tags its images under a tag of
@@ -528,7 +590,14 @@ BUILD=""
 # Same design note (Codex PR442-r3): the last removal, like the EXIT trap's, runs with INT, TERM and HUP ignored (and so
 # ignored in `rm` too), so no signal can leave half a build directory; from here the run only reports and exits 0.
 trap '' INT TERM HUP
-{ rm -rf "$STAGE"; } 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
+# w3-b2b-1a-i-b, design note "Every removal in the installing run is the bounded release" (Codex PR492-r1 (2)): in the
+# installing run this checked removal is `release` (bounded at 60 s by `timeout`, judged by the reporter's `x0` and the
+# absence check), and any failure of it is `cleanup`; the staging run keeps its AT16s removal.
+if [ "$MODE" = install ]; then
+  release || fail cleanup
+else
+  { rm -rf "$STAGE"; } 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
+fi
 STAGE=""
 # M3.1 w3-b2b-1a-i (AT16w-1a-i-a), design note "The installing run ends only after the staging run's proved release"
 # (Codex PR488-r3 (1), after the review-round limit on #488): the installing run ends here, before anything is published,
