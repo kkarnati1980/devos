@@ -662,7 +662,8 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
       // Codex PR495-r2 (2): the reporter's one status line goes only into the release's pipe.
       `        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac`,
       `      else printf 'x1\\n'; fi`,
-      `      printf 'go\\n' >&"\${_sbd_r[1]}"`,
+      // Codex PR498-r1: `go` goes to this shell's own dup of the coproc's write end.
+      `      printf 'go\\n' >&"$_sbd_k"`,
     ].includes(l);
     assert.ok(releasePipe || installRun || /\$\(ix realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l), l);
   }
@@ -1921,7 +1922,11 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1), PR492-r2, PR492-r3 (1), (
   assert.ok(read >= 0, own);
   const before = ownLines.slice(ownLines.indexOf("_sbd_x=1"), read).join("\n");
   assert.ok(!/\/proc|\/dev\/|\$STAGE|\[ -[epL] /.test(before), before);
-  assert.match(before, /if \[ -n "\$\{_sbd_r\[0\]-\}" \] && \[ -n "\$\{_sbd_r\[1\]-\}" \] && exec \{_sbd_q\}<&"\$\{_sbd_r\[0\]\}"; then\n\s*printf 'go\\n' >&"\$\{_sbd_r\[1\]\}"/);
+  assert.match(before, /if \[ -n "\$\{_sbd_r\[0\]-\}" \] && \[ -n "\$\{_sbd_r\[1\]-\}" \] && exec \{_sbd_q\}<&"\$\{_sbd_r\[0\]-\}" && exec \{_sbd_k\}>&"\$\{_sbd_r\[1\]-\}"; then\n\s*printf 'go\\n' >&"\$_sbd_k"/);
+  // Codex PR498-r1: bash may reap the reporter and unset `_sbd_r` at any point, so under `set -u` this shell never expands
+  // an element of it without a default, and it closes both of its dups.
+  assert.ok(!/\$\{_sbd_r\[[01]\]\}/.test(own), own);
+  assert.ok(ownLines.includes('[ -z "$_sbd_k" ] || exec {_sbd_k}>&-') && ownLines.includes('[ -z "$_sbd_q" ] || exec {_sbd_q}<&-'), own);
   const check = ownLines.indexOf('if [ "$_sbd_x" = 0 ]; then');
   assert.ok(check > read, "the release is judged only on the reporter's status");
   // Codex PR495-r1 (2): this shell makes no filesystem lookup of its own at all; the absence check is the reporter's.

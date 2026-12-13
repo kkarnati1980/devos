@@ -445,11 +445,16 @@ release() {
         case $'\n'"$_sbd_o"$'\n' in *$'\n'"$STAGE"$'\n'*) printf 'x1\n' ;; *) printf 'x0\n' ;; esac
       else printf 'x1\n'; fi
     }
-    if [ -n "${_sbd_r[0]-}" ] && [ -n "${_sbd_r[1]-}" ] && exec {_sbd_q}<&"${_sbd_r[0]}"; then
-      printf 'go\n' >&"${_sbd_r[1]}"
+    # Codex PR498-r1: bash may reap the reporter and unset `_sbd_r` between any two commands, so the array is expanded
+    # only with a default and only to dup both ends once; `go` is written to this shell's own copy (`_sbd_k`, otherwise
+    # unused outside the reporter). A vanished reporter fails a dup or the read, so the release is reported as unproved.
+    _sbd_k=""
+    if [ -n "${_sbd_r[0]-}" ] && [ -n "${_sbd_r[1]-}" ] && exec {_sbd_q}<&"${_sbd_r[0]-}" && exec {_sbd_k}>&"${_sbd_r[1]-}"; then
+      printf 'go\n' >&"$_sbd_k"
       _sbd_l=""
       if read -r -t 65 -u "$_sbd_q" _sbd_l && [ "$_sbd_l" = x0 ]; then _sbd_x=0; fi
     fi
+    [ -z "$_sbd_k" ] || exec {_sbd_k}>&-
     [ -z "$_sbd_q" ] || exec {_sbd_q}<&-
   } 2>/dev/null
   if [ "$_sbd_x" = 0 ]; then
