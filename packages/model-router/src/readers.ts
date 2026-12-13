@@ -53,7 +53,7 @@ function settled(r: RunRow): boolean {
   const errs = r.errors ?? [];
   if (errs.length === 0) return true;
   const last = errs[errs.length - 1]!.createdAt;
-  if (last === undefined) return false; // an error whose time is unknown cannot be shown to predate ended_at (Codex PR490-r2)
+  if (last == null) return false; // an error whose time is unknown cannot be shown to predate ended_at (Codex PR490-r2)
   const t = new Date(last).getTime();
   return Number.isFinite(t) && t < ended;
 }
@@ -119,7 +119,7 @@ export async function readConfigJson(db: ReaderDb): Promise<string | undefined> 
   const s = await bounded(db, (tx) => call<{ deadlockAttempts: number | string } | null>(tx.appSettings, "findFirst", { where: { singleton: true }, select: { deadlockAttempts: true } }));
   if (!s) return undefined;
   // Rule 19 (design note 18d): the value must be a finite integer, never coerced; anything else is a defer so the lanes use the defaults.
-  const n = typeof s.deadlockAttempts === "string" ? Number(s.deadlockAttempts) : s.deadlockAttempts;
+  const n = typeof s.deadlockAttempts === "string" ? (/^-?\d+$/.test(s.deadlockAttempts) ? Number(s.deadlockAttempts) : NaN) : s.deadlockAttempts;
   if (typeof n !== "number" || !Number.isInteger(n)) return undefined;
   return JSON.stringify({ deadlockAttempts: n });
 }

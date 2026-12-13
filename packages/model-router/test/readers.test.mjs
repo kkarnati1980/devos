@@ -147,9 +147,11 @@ test("AT16 history 18d: the reader does not look at run events; an error with no
   assert.ok(!("events" in fake.last.select));
   const notime = { ...done, id: "n", errors: [{ type: "internal", message: "a", countsAsAttempt: true }] };
   assert.equal(await readHistoryJson(fake({ runs: [notime] }), "t"), undefined);
+  const nulltime = { ...done, id: "z", errors: [{ type: "internal", message: "a", countsAsAttempt: true, createdAt: null }] };
+  assert.equal(await readHistoryJson(fake({ runs: [nulltime] }), "t"), undefined);
 });
 
 test("AT16 config 18d: deadlockAttempts must be a finite integer (a decimal string of one is accepted); anything else defers", async () => {
-  for (const bad of [1.5, "x", null, NaN, Infinity, undefined, true]) assert.equal(await readConfigJson(fake({ settings: { deadlockAttempts: bad } })), undefined, String(bad));
+  for (const bad of [1.5, "x", "", "  ", "0x10", "1e2", null, NaN, Infinity, undefined, true]) assert.equal(await readConfigJson(fake({ settings: { deadlockAttempts: bad } })), undefined, String(bad));
   assert.equal(JSON.parse(await readConfigJson(fake({ settings: { deadlockAttempts: "3" } }))).deadlockAttempts, 3);
 });
