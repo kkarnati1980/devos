@@ -2200,3 +2200,31 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR498-r5): a reporter whose descriptor 
   assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["listed", "timeout"]);
   assert.ok(existsSync(stage), "nothing was removed");
 });
+
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR499-r3, design note \"The removal's bound starts before `go`\"): a removal whose `timeout` starts late gets no `go` and never removes anything, even after the run has reported", { timeout: 90_000 }, () => {
+  // The real \`release\`, with the removal's \`timeout\` whose exec stalls 20 s (as one held up by filesystem I/O would be).
+  // Its \`sh\` is not ready within the reporter's 8 s, so the reporter prints \`nofd\`, no \`go\` is sent and the release
+  // fails at its 10 s ready bound; when the stalled \`timeout\` finally starts, its \`sh\` reads end-of-file and \`rm\` never
+  // runs, so the directory is still there after the run has reported and released the lock.
+  const src = scriptSrc();
+  const a = src.indexOf("release() {\n");
+  const fn = src.slice(a, src.indexOf("\n}\n", a) + 3);
+  const dir = mkdtempSync(path.join(os.tmpdir(), "devos-execstall-"));
+  made.push(dir);
+  const bin = path.join(dir, "bin");
+  mkdirSync(bin);
+  const realTimeout = spawnSync("sh", ["-c", "command -v timeout"], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(path.join(bin, "timeout"), `#!/bin/sh\ncase "$*" in *" sh -c "*) "${REAL_SLEEP}" 20 ;; esac\nexec "${realTimeout}" "$@"\n`);
+  chmodSync(path.join(bin, "timeout"), 0o755);
+  const stage = path.join(dir, "builds", "i-stall");
+  mkdirSync(stage, { recursive: true });
+  const script = `set -u\nSTAGE='${stage}'\nRELFAIL=""\n_sbd_err=""\n${fn}\nrc=0; release || rc=$?\nprintf 'rc=%s RELFAIL=%s\\n' "$rc" "$RELFAIL"\n`;
+  const t0 = Date.now();
+  const r = spawnSync(REAL_BASH, ["-c", script], { encoding: "utf8", timeout: 60_000, env: { PATH: `${bin}:/usr/bin:/bin` } });
+  assert.equal(r.stdout, "rc=1 RELFAIL=1\n", r.stderr);
+  const took = Date.now() - t0;
+  assert.ok(took < 18_000, `the release ended at its ready bound: ${took} ms`);
+  // Wait until well after the stalled \`timeout\` started its \`sh\` (20 s from its exec).
+  spawnSync(REAL_SLEEP, ["15"]);
+  assert.ok(existsSync(stage), "nothing was removed after the run reported");
+});
