@@ -1859,7 +1859,21 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a s
   made.push(diagDir);
   const diag = path.join(diagDir, "log");
   const s = install({ FAIL: "build", KILL_AT_RM: "1", DIAG: diag });
-  const why = () => (existsSync(diag) ? readFileSync(diag, "utf8") : "no diag");
+  // The runner's own `timeout` and `env` (a CI image may ship another coreutils): their versions, and the status
+  // `timeout` returns when it is sent TERM (inherited ignored, as in the installer) while its child exits 0.
+  const probe = () =>
+    spawnSync(
+      REAL_BASH,
+      [
+        "-c",
+        'trap "" INT TERM HUP; ls -l "$(command -v timeout)" "$(command -v env)" 2>&1; timeout --version 2>&1 | head -1; env --version 2>&1 | head -1; ' +
+          'for o in "" --preserve-status; do timeout $o -s KILL 60 env --ignore-signal=INT,TERM,HUP sh -c \'kill -TERM $PPID; sleep 0.2; exit 0\'; echo "probe opt=[$o] TERM-to-timeout status=$?"; ' +
+          'timeout $o -s KILL 60 env --ignore-signal=INT,TERM,HUP sh -c \'exit 0\'; echo "probe opt=[$o] plain status=$?"; done; ' +
+          'timeout -s KILL 60 sh -c \'grep -E "^Sig(Ign|Cgt|Blk)" /proc/$PPID/status\'',
+      ],
+      { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL" },
+    ).stdout;
+  const why = () => `${existsSync(diag) ? readFileSync(diag, "utf8") : "no diag"}\n${probe()}`;
   assert.equal(s.r.status, 1, `status\n${why()}`);
   assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\n", `stderr\n${why()}`);
   assert.deepEqual(readdir(path.join(s.root, "builds")), [], `the build directory is removed\n${why()}`);
