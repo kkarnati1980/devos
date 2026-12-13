@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readHistoryJson, readConfigJson, spendByRole } from "../dist/readers.js";
 import { readHistory, readConfig } from "../dist/lane-input.js";
-import { decideNext, DEFAULT_CONFIG } from "../dist/index.js";
+import { decideNext, countsAsAttempt, DEFAULT_CONFIG } from "../dist/index.js";
 
 const E = "2026-12-13T00:00:10.000Z";
 const fake = (over = {}) => {
@@ -176,6 +176,14 @@ test("AT16 history 18e: settlement facts only; every error's time is checked; a 
   const noReason = JSON.parse(await readHistoryJson(fake({ runs: [{ ...ok, id: "nr", status: "failed" }] }), "t"));
   assert.equal(noReason[0].errorType, "internal");
   assert.ok(!("errors" in noReason[0]));
+  // 18f: a budget pause the analyst runner closed with no run_error row is `budget_exceeded` (not an attempt); an abandoned run stays a counted internal
+  const paused = await readHistoryJson(fake({ runs: [{ ...ok, id: "pz", status: "failed", error: "analyst-run-paused" }] }), "t");
+  assert.equal(JSON.parse(paused)[0].errorType, "budget_exceeded");
+  assert.equal(countsAsAttempt(readHistory(paused)[0]), false);
+  const aband = await readHistoryJson(fake({ runs: [{ ...ok, id: "ab", status: "failed", error: "analyst-run-abandoned" }] }), "t");
+  assert.equal(countsAsAttempt(readHistory(aband)[0]), true);
+  // an impossible calendar date defers
+  for (const bad of ["2026-02-30T00:00:00Z", "2026-13-01T00:00:00Z"]) assert.equal(await readHistoryJson(fake({ runs: [{ ...ok, id: "cd", endedAt: bad }] }), "t"), undefined, bad);
   // a long model string is reported as read; the boundary refuses it, and the reader does not defer on it
   const long = await readHistoryJson(fake({ runs: [{ ...ok, id: "lm", model: "x".repeat(300) }] }), "t");
   assert.equal(JSON.parse(long)[0].model.length, 300);

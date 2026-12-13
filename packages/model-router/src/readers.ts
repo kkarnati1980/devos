@@ -55,7 +55,12 @@ const PAGE_SIZE = 1_000;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
 function asTime(v: unknown): number {
   if (v instanceof Date) return v.getTime();
-  return typeof v === "string" && ISO.test(v) ? new Date(v).getTime() : Number.NaN;
+  if (typeof v !== "string" || !ISO.test(v)) return Number.NaN;
+  // `new Date` rolls an impossible day over (2026-02-30 becomes 2 March), so the calendar date must survive the round trip (Codex PR494-r2 low).
+  const [y, m, d] = v.slice(0, 10).split("-").map(Number) as [number, number, number];
+  const c = new Date(Date.UTC(y, m - 1, d));
+  if (c.getUTCFullYear() !== y || c.getUTCMonth() !== m - 1 || c.getUTCDate() !== d) return Number.NaN;
+  return new Date(v).getTime();
 }
 function settled(r: RunRow): boolean {
   if (r === null || typeof r !== "object") return false;
@@ -119,7 +124,8 @@ export async function readHistoryJson(db: ReaderDb, taskId: string): Promise<str
     if (errs.length > 0) out.errors = errs.map((e) => e.message);
     else if (r.status === "failed") {
       // Rule 21c (18e): a failed run with no run_error row keeps its reason in run.error. It is reported as a counted `internal` failure, so the ladder escalates instead of retrying for ever or counting nothing.
-      out.errorType = "internal";
+      // A budget pause is not an attempt (ADR-0009 §3): the analyst runner closes a run the engine refused because the project is paused as `analyst-run-paused` (apps/api/src/analyst-runner.ts finishTask), and that is reported as `budget_exceeded`, so decideNext does not count it. Any other reason, an abandoned run included, is a counted `internal`.
+      out.errorType = r.error === "analyst-run-paused" ? "budget_exceeded" : "internal";
       if (typeof r.error === "string" && r.error !== "") out.errors = [r.error];
     }
     const paths = (Array.isArray(r.artifacts) ? r.artifacts : []).map((a) => a.storagePath);
