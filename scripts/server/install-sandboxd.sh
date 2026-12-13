@@ -417,6 +417,14 @@ fi
 # only when sent to its pid (it leads a process group of its own); while `rm` still runs that gives `x1`, and a `rm` that
 # ignores it and finishes gives GNU's 0 (a proved removal) or uutils' 143 (fails closed), never a false success.
 # `_sbd_g` (the `go` line, no longer needed) holds the removal's verdict, so no new name is assigned.
+# Design note "The trap shell's read outlasts the reporter's worst case, bash's fork retries included" (Codex PR498-r4):
+# the reporter's own forks can each be delayed by bash's retry (at most 15 s, after which the reporter is abandoned, ends,
+# and the read sees end-of-file at once). After `go` the reporter forks the removal's `timeout` (up to 15 s, then at most
+# 59 s) and the listing's command substitution (up to 15 s, plus 15 s if its child forks again, then at most 4 s): at most
+# 108 s. The read waits 120 s (it was 65 s, which a delayed start of the removal could outlast, so the run could report and
+# release the lock while a killable `rm` was still running). So the read ends before the reporter only when the reporter is
+# itself stuck in a builtin, which never happens, or when its `rm` is left by `timeout` in uninterruptible I/O (left to
+# init, as before). Older notes that say 65 s mean this read.
 # `release` returns 0 only when the reporter printed `x0`; otherwise it returns 1 with RELFAIL set. RELFAIL is set before the
 # reporter is forked and cleared only on `x0` (Codex PR498-r3), so a release that bash abandons is still one failed try.
 # Design note "The release is recorded as failed before bash forks for it" (Codex PR498-r3): when `fork` fails, bash 5.2 retries
@@ -424,7 +432,7 @@ fi
 # abandons the current command and the run, and runs the EXIT trap (a trap abandoned the same way ends the shell). So:
 # - an abandoned tail release reaches the EXIT trap with RELFAIL already set, which prints `sandboxd-install-release-failed`
 #   without trying again, as for any failed tail release;
-# - the release holds the lock at most 15 s longer than the 65 s read (no reporter exists during the retry, so nothing of
+# - the release holds the lock at most 15 s longer than the 120 s read (no reporter exists during the retry, so nothing of
 #   the run's is left running); each later external step (`say`) has its own bound plus the same retry; then the shell exits
 #   and the lock is released;
 # - recorded limit: an EXIT-trap release abandoned this way prints no line, as every line of the installer is written by an
@@ -468,7 +476,7 @@ release() {
     if [ -n "${_sbd_r[0]-}" ] && [ -n "${_sbd_r[1]-}" ] && exec {_sbd_q}<&"${_sbd_r[0]-}" && exec {_sbd_k}>&"${_sbd_r[1]-}"; then
       printf 'go\n' >&"$_sbd_k"
       _sbd_l=""
-      if read -r -t 65 -u "$_sbd_q" _sbd_l && [ "$_sbd_l" = x0 ]; then _sbd_x=0; fi
+      if read -r -t 120 -u "$_sbd_q" _sbd_l && [ "$_sbd_l" = x0 ]; then _sbd_x=0; fi
     fi
     [ -z "$_sbd_k" ] || exec {_sbd_k}>&-
     [ -z "$_sbd_q" ] || exec {_sbd_q}<&-

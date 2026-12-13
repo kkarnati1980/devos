@@ -1918,7 +1918,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1), PR492-r2, PR492-r3 (1), (
   // Codex PR492-r3 (1): this shell's own part opens no path until the status is read: its only redirections are the
   // dup of the coproc's read end, the `go` line to the coproc and the close of its copy; the absence check comes after.
   const ownLines = own.split("\n").map((l) => l.trim());
-  const read = ownLines.indexOf('if read -r -t 65 -u "$_sbd_q" _sbd_l && [ "$_sbd_l" = x0 ]; then _sbd_x=0; fi');
+  const read = ownLines.indexOf('if read -r -t 120 -u "$_sbd_q" _sbd_l && [ "$_sbd_l" = x0 ]; then _sbd_x=0; fi');
   assert.ok(read >= 0, own);
   const before = ownLines.slice(ownLines.indexOf("_sbd_x=1"), read).join("\n");
   assert.ok(!/\/proc|\/dev\/|\$STAGE|\[ -[epL] /.test(before), before);
