@@ -394,6 +394,18 @@ fi
 #   proof, and a `rm` that a uutils `timeout` left running after a TERM holds nothing of the run's and cannot recreate it.
 # - The reporter prints `x0` only on that `ok` and ignores `timeout`'s exit status: after a TERM sent to `timeout`, GNU
 #   returns the child's status and uutils coreutils 143 (r1 (3)).
+# Design note "Every bounded step of the release is its `timeout`'s direct child with a kill-after, and absence is proved
+# only by a listing that succeeded" (Codex PR495-r2):
+# - A TERM sent to `timeout` itself makes uutils 0.10.0 forward it and then wait for its child with no bound unless
+#   `--kill-after` is set (r2 (1)); the reporter and `rm` ignore TERM, so it would never end. Both steps therefore run as
+#   `timeout -s KILL -k 1 <n>`: a forwarded TERM is followed by KILL to the direct child within 1 s, under GNU and uutils
+#   alike. The removal is `-k 1 59` (it ends within 60 s however `timeout` is signalled), the check `-k 1 3` (within 4 s),
+#   so the release ends within 64 s, inside this shell's 65 s read. Each external step is `timeout`'s direct child, since
+#   uutils `timeout -s KILL` kills only that child.
+# - The absence check is no longer a negated file test, which also succeeds when the lookup fails (EIO; r2 (2)). It is a
+#   listing of the build directory's parent by `find -P <parent> -maxdepth 1 -print`; the release is proved only when that
+#   listing exits 0, its first line is the parent itself (so the parent was read, and a `find` that printed nothing
+#   proves nothing) and no line is the build directory's own path. A failed, killed or empty listing is `x1`.
 # `release` returns 0 only when the reporter printed `x0`; otherwise it records RELFAIL and returns 1.
 release() {
   # Pre-review of the PR492-r1 fix (low 1): a run that failed before its build directory was made has nothing to release.
@@ -415,9 +427,11 @@ release() {
       if [ "$_sbd_k" != 012 ]; then printf 'nofd\n'; exit 0; fi
       eval "exec </dev/null 2>/dev/null 8>&- 9>&-$_sbd_c"
       _sbd_o=""
-      timeout -s KILL 60 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >/dev/null || :
-      _sbd_o=$(timeout -s KILL 4 sh -c '[ ! -e "$1" ] && [ ! -L "$1" ] && printf "ok\n"' sh "$STAGE") || :
-      if [ "$_sbd_o" = ok ]; then printf 'x0\n'; else printf 'x1\n'; fi
+      timeout -s KILL -k 1 59 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >/dev/null || :
+      _sbd_f="${STAGE%/*}"
+      if _sbd_o=$(timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print) && [ "${_sbd_o%%$'\n'*}" = "$_sbd_f" ]; then
+        case $'\n'"$_sbd_o"$'\n' in *$'\n'"$STAGE"$'\n'*) printf 'x1\n' ;; *) printf 'x0\n' ;; esac
+      else printf 'x1\n'; fi
     }
     if [ -n "${_sbd_r[0]-}" ] && [ -n "${_sbd_r[1]-}" ] && exec {_sbd_q}<&"${_sbd_r[0]}"; then
       printf 'go\n' >&"${_sbd_r[1]}"

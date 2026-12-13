@@ -18,6 +18,7 @@ const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
 const REAL_MKDIR = spawnSync("sh", ["-c", "command -v mkdir"], { encoding: "utf8" }).stdout.trim();
 const REAL_RM = spawnSync("sh", ["-c", "command -v rm"], { encoding: "utf8" }).stdout.trim();
 const REAL_SLEEP = spawnSync("sh", ["-c", "command -v sleep"], { encoding: "utf8" }).stdout.trim();
+const REAL_FIND = spawnSync("sh", ["-c", "command -v find"], { encoding: "utf8" }).stdout.trim();
 const REAL_REALPATH = spawnSync("sh", ["-c", "command -v realpath"], { encoding: "utf8" }).stdout.trim();
 const REAL_DIRNAME = spawnSync("sh", ["-c", "command -v dirname"], { encoding: "utf8" }).stdout.trim();
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
@@ -135,7 +136,8 @@ exec ${REAL_DIRNAME} "$@"
   // them (Codex PR492-r1 (4)); SLOW_RM makes it take 2 s; FAIL_RM_BUILD makes it fail; KEEP_RM_BUILD (Codex PR491-r1 (1))
   // exits 0 but leaves the directory; RM_HANG (a file) makes it never end (it writes its pid there and becomes a \`sleep\`
   // that keeps every descriptor the removal had); RM_HANG_CLOSED does the same with its stdout closed first (Codex
-  // PR492-r1 (1)).
+  // PR492-r1 (1)); RM_HANG_TERM (Codex PR495-r2 (1)) first sends TERM to its parent \`timeout\`, then does the same with
+  // TERM still ignored.
   writeFileSync(
     path.join(bin, "rm"),
     `#!/bin/sh
@@ -152,6 +154,7 @@ case "$*" in *"/builds/i-"*)
   [ -n "$SLOW_RM" ] && ${REAL_SLEEP} 2
   [ -n "$RM_HANG" ] && { echo $$ > "$RM_HANG"; exec ${REAL_SLEEP} 600; }
   [ -n "$RM_HANG_CLOSED" ] && { echo $$ > "$RM_HANG_CLOSED"; exec ${REAL_SLEEP} 600 >&-; }
+  [ -n "$RM_HANG_TERM" ] && { echo $$ > "$RM_HANG_TERM"; kill -TERM "$PPID"; exec ${REAL_SLEEP} 600; }
   [ -n "$FAIL_RM_BUILD" ] && exit 1
   [ -n "$KEEP_RM_BUILD" ] && exit 0
   if [ -n "$KILL_AT_RM" ]; then
@@ -167,7 +170,10 @@ esac
 exec ${REAL_RM} "$@"
 `,
   );
-  for (const f of ["docker", "getfacl", "systemctl", "busctl", "mkdir", "realpath", "dirname", "rm"]) chmodSync(path.join(bin, f), 0o755);
+  // A find that, with FAIL_FIND (Codex PR495-r2 (2)), fails the release's listing of \`builds\` with nothing printed, as a
+  // lookup error (EIO) would; every other call is the real find.
+  writeFileSync(path.join(bin, "find"), `#!/bin/sh\ncase "$*" in "-P "*/builds" -maxdepth 1 -print") [ -n "$FAIL_FIND" ] && exit 1 ;; esac\nexec ${REAL_FIND} "$@"\n`);
+  for (const f of ["docker", "getfacl", "systemctl", "busctl", "mkdir", "realpath", "dirname", "rm", "find"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
   // case by name (node:test's own limit cannot interrupt a synchronous body, so this one is the real bound).
@@ -650,10 +656,9 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
     // the release's own pipe, which is empty when written and read by the trap shell (never stderr or stdout).
     const releasePipe = [
       `      if [ "$_sbd_k" != 012 ]; then printf 'nofd\\n'; exit 0; fi`,
-      // Codex PR495-r1 (2): `sh`'s `ok` goes only into the reporter's own command substitution, and the reporter's one
-      // status line only into the release's pipe.
-      `      _sbd_o=$(timeout -s KILL 4 sh -c '[ ! -e "$1" ] && [ ! -L "$1" ] && printf "ok\\n"' sh "$STAGE") || :`,
-      `      if [ "$_sbd_o" = ok ]; then printf 'x0\\n'; else printf 'x1\\n'; fi`,
+      // Codex PR495-r2 (2): the reporter's one status line goes only into the release's pipe.
+      `        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac`,
+      `      else printf 'x1\\n'; fi`,
       `      printf 'go\\n' >&"\${_sbd_r[1]}"`,
     ].includes(l);
     assert.ok(releasePipe || installRun || /\$\(ix realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l), l);
@@ -1842,8 +1847,11 @@ const reporterBody = () => {
   assert.ok(a >= 0 && b > a, "the release has one reporter coproc");
   return { reporter: body.slice(a + "coproc _sbd_r {\n".length, b), own: body.slice(0, a) + body.slice(b + "\n    }\n".length) };
 };
-const RELEASE_RM = `timeout -s KILL 60 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >/dev/null || :\n      _sbd_o=$(timeout -s KILL 4 sh -c '[ ! -e "$1" ] && [ ! -L "$1" ] && printf "ok\\n"' sh "$STAGE") || :`;
-const RELEASE_OK = `if [ "$_sbd_o" = ok ]; then printf 'x0\\n'; else printf 'x1\\n'; fi`;
+// Codex PR495-r2 (1): each step is its \`timeout\`'s direct child with a kill-after, so a TERM sent to \`timeout\` is followed by
+// KILL within 1 s; removal within 60 s, check within 4 s.
+const RELEASE_RM = `timeout -s KILL -k 1 59 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >/dev/null || :\n      _sbd_f="\${STAGE%/*}"`;
+// Codex PR495-r2 (2): absence is proved only by a parent listing that exited 0, starts with the parent and lacks the path.
+const RELEASE_OK = `if _sbd_o=$(timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print) && [ "\${_sbd_o%%$'\\n'*}" = "$_sbd_f" ]; then\n        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac\n      else printf 'x1\\n'; fi`;
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a staging failure or `install-unfinished` releases the build directory through a removal that ignores the signals", { timeout: 120_000 }, () => {
   // KILL_AT_RM sends SIGTERM to `rm`, to `timeout`, to the reporter and to the installer's EXIT trap shell; `rm` runs
@@ -1955,6 +1963,41 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r1 (2)): a stalled removal in the
   hangCase({}, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
 });
 
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR495-r2 (1)): a TERM sent to `timeout` while `rm` hangs with TERM ignored is followed by KILL within 1 s; nothing is left running", { timeout: 60_000 }, () => {
+  // Without \`-k\`, uutils 0.10.0 forwards the TERM (ignored) and then waits for \`rm\` with no bound, and GNU waits out the
+  // whole 59 s: either fails the time check below.
+  const t0 = Date.now();
+  const hangDir = mkdtempSync(path.join(os.tmpdir(), "devos-rmterm-"));
+  made.push(hangDir);
+  const pidFile = path.join(hangDir, "pid");
+  const s = install({ FAIL: "build", RM_HANG_TERM: pidFile, LIMIT_MS: 50_000 });
+  const took = Date.now() - t0;
+  assert.equal(s.r.status, 1, s.r.stderr);
+  assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
+  assert.ok(took < 30_000, `KILL follows the forwarded TERM within the kill-after: ${took} ms`);
+  const pid = readFileSync(pidFile, "utf8").trim();
+  assert.match(pid, /^[0-9]+$/);
+  const gone = () => { try { return / Z /.test(readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\)/, "")); } catch { return true; } };
+  const until = Date.now() + 5_000;
+  while (!gone() && Date.now() < until) spawnSync(REAL_SLEEP, ["0.1"]);
+  assert.ok(gone(), "no removal left running");
+  assert.equal(readdir(path.join(s.root, "builds")).length, 1, "the directory it could not remove is still there, and said so");
+});
+
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR495-r2 (2)): a failed absence lookup never proves the release, even after a removal that worked", { timeout: 60_000 }, () => {
+  // The removal empties \`builds\`, but the parent listing fails (as on EIO): not proved, so the release fails and says so.
+  const f = install({ FAIL: "build", FAIL_FIND: "1" });
+  assert.equal(f.r.status, 1, f.r.stderr);
+  assert.equal(f.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
+  assert.deepEqual(readdir(path.join(f.root, "builds")), [], "the removal itself worked");
+  // In the tail after staging: the release fails \`cleanup\` and the EXIT trap does not try again.
+  const t = install({ FAIL_FIND: "1" });
+  assert.equal(t.r.stderr, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
+  // By source: no negated file test is left as the proof.
+  const { reporter } = reporterBody();
+  assert.ok(!/\[ ! -[eL] /.test(reporter), reporter);
+});
+
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (2), PR492-r1 (4)): `rm` and `timeout` hold only fds 0 to 2 on /dev/null, and the reporter only its pipe besides them", { timeout: 60_000 }, () => {
   const fdDir = mkdtempSync(path.join(os.tmpdir(), "devos-fd-"));
   made.push(fdDir);
@@ -1964,7 +2007,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (2), PR492-r1 (4)): `rm` and `
   assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\n");
   const caller = readFileSync(`${fdLog}.caller`, "utf8").trim();
   assert.ok(caller.length > 0, "the installer's fd 8 was read");
-  assert.match(readFileSync(`${fdLog}.argv`, "utf8"), /^timeout -s KILL 60 env --ignore-signal=INT,TERM,HUP rm -rf -- \S+\/builds\/i-\S+ $/m, "rm's parent is the bounding timeout");
+  assert.match(readFileSync(`${fdLog}.argv`, "utf8"), /^timeout -s KILL -k 1 59 env --ignore-signal=INT,TERM,HUP rm -rf -- \S+\/builds\/i-\S+ $/m, "rm's parent is the bounding timeout");
   // `ls -l` lines: "... <fd> -> <target>".
   const fds = (who) => readFileSync(`${fdLog}.${who}`, "utf8").split("\n").map((l) => l.match(/ ([0-9]+) -> (.*)$/)).filter(Boolean).map(([, fd, target]) => `${fd} ${target}`);
   const fakeRm = realpathSync(path.join(s.dir, "bin", "rm"));
