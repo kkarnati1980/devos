@@ -51,8 +51,11 @@ const PAGE_SIZE = 1_000;
  * finished, `ended_at` is a Date or an ISO string, and EVERY error's `created_at` is a valid time strictly earlier than `ended_at` (a retry's error can land
  * after the previous end). It checks no shape, length or enum of a text field: `readHistory` owns those, and b3 treats its `bad_input` as a typed refusal.
  */
+// A string must be a full ISO 8601 date-time with a zone (`new Date` also reads `12/13/2026` in the local zone; Codex PR494-r1 low).
+const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
 function asTime(v: unknown): number {
-  return v instanceof Date || typeof v === "string" ? new Date(v).getTime() : Number.NaN;
+  if (v instanceof Date) return v.getTime();
+  return typeof v === "string" && ISO.test(v) ? new Date(v).getTime() : Number.NaN;
 }
 function settled(r: RunRow): boolean {
   if (r === null || typeof r !== "object") return false;

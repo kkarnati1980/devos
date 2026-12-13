@@ -182,6 +182,9 @@ test("AT16 history 18e: settlement facts only; every error's time is checked; a 
   assert.throws(() => readHistory(long), (e) => e.code === "bad_input");
   // missing or null lists are read as empty, never a crash
   assert.equal(JSON.parse(await readHistoryJson(fake({ runs: [{ ...ok, id: "ne", errors: null, artifacts: undefined }] }), "t")).length, 1);
+  // a non-ISO end time (a local-zone date, a bare number) defers; an ISO string with an offset and a Date are settled
+  for (const bad of ["12/13/2026", "12", "2026-12-13", 5]) assert.equal(await readHistoryJson(fake({ runs: [{ ...ok, id: "bt", endedAt: bad }] }), "t"), undefined, String(bad));
+  assert.equal(JSON.parse(await readHistoryJson(fake({ runs: [{ ...ok, id: "o1", endedAt: "2026-12-13T05:30:10+05:30" }, { ...ok, id: "o2", endedAt: new Date(E) }] }), "t")).length, 2);
   // a non-finished status is still in flight
   assert.equal(await readHistoryJson(fake({ runs: [{ ...ok, id: "q", status: "queued" }] }), "t"), undefined);
   assert.equal(JSON.parse(await readHistoryJson(fake({ runs: [ok, { ...ok, id: "g", errors: [err] }] }), "t")).length, 2);
