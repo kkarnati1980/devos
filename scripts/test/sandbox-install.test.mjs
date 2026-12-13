@@ -2065,7 +2065,6 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a s
 });
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r1 (2)): a removal that fails prints `sandboxd-install-release-failed` after the run's own line", { timeout: 60_000 }, () => {
-  // After staging, the tail's checked release fails first (`cleanup`, PR488-r3); the EXIT trap does not try it again.
   // w3-b2b-1a-ii (AT16w-1a): with no staging failure the run ends in the transaction (`install-unfinished`, then the
   // proved halt), and the EXIT trap's release after the halt is the one that fails and is reported.
   const s = install({ FAIL_RM_BUILD: "1" });
@@ -2220,7 +2219,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR495-r2 (2)): a failed absence lookup 
   const late = install({ FAIL: "build", FAIL_FIND_LATE: "1" });
   assert.equal(late.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
   assert.deepEqual(readdir(path.join(late.root, "builds")), []);
-  // In the tail after staging: the release fails \`cleanup\` and the EXIT trap does not try again.
+  // With no staging failure (w3-b2b-1a-ii): the release after the proved halt fails and is reported once.
   const t = install({ FAIL_FIND: "1" });
   assert.equal(t.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\nsandboxd-install-release-failed\n");
   // Codex PR499-r1: a listing whose pipe stays open after \`timeout\`'s KILL (here a child that escaped into its own session
@@ -2459,16 +2458,16 @@ test("w3-b2b-1 (AT16w-1, Codex PR481-r2 (2, 3)): a failed halt reload keeps the 
   const r = install({ SD_FAIL: "start", FAIL_RMI_TAGS: "1" });
   assert.equal(r.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\nsandboxd-install-release-failed\n");
   assert.deepEqual(readdir(path.join(r.root, "builds")), [], "the build directory is still removed");
-  // By source: after any halt that proved itself (HALTED 1, or 2 after a failed tag release) the build directory goes through
-  // the time-limited, proved removal, never the unbounded one.
+  // By source (rebuilt on 1a-i-b): after any halt that proved itself (HALTED 1, or 2 after a failed tag release) the build
+  // directory goes through 1a-i-b's bounded `release` (AT16w-1a-i-b), and its line is printed at most once.
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
-  assert.match(src, /\n  if \{ \[ "\$HALTED" != 0 \] \|\| \[ "\$MODE" = install \]; \} && \[ -n "\$STAGE" \]; then\n(\s*#.*\n)*    \{ timeout --kill-after=5 120 sh -c 'trap "" INT TERM HUP; rm -rf -- "\$1" && \[ ! -e "\$1" \]' sh "\$STAGE" && /);
+  assert.match(src, /\n  if \[ "\$MODE" = install \]; then\n(\s*#.*\n)*    if \[ -z "\$RELFAIL" \] && release; then return 0; fi\n    \[ "\$HALTED" = 2 \] \|\| say "sandboxd-install-release-failed"\n    return 0\n  fi\n/);
 });
 
 test("w3-b2b-1 (AT16w-1, AT16v, pre-review of the PR481-r2 fix): a signal that reaches the bounded removal after a proved halt never stops it", { timeout: 120_000 }, () => {
-  // KILL_AT_RM sends SIGTERM to the removal's parent and to the removal itself. The parent is the small `sh` that ignores
-  // the signals (never `timeout`, whose handling of a received signal differs between implementations), so the removal
-  // still empties the build directory and the release is not reported as failed.
+  // KILL_AT_RM sends SIGTERM up the removal's ancestry, passing over `timeout` (1a-i-b's `release`): the coproc shells and
+  // the trap shell ignore the signals (cleanup's `trap ''` is inherited), so the removal still empties the build directory
+  // and the release is not reported as failed.
   const s = install({ SD_FAIL: "start", KILL_AT_RM: "1" });
   assert.equal(s.r.status, 1, s.r.stderr);
   assert.equal(s.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\n");

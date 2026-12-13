@@ -884,8 +884,10 @@ if [ "$MODE" = install ]; then
   d 60 rmi "devos-sandboxd-build:$BUILD" >/dev/null 2>&1 || fail cleanup
   BUILD_GONE=1
   NEWB="/root/.devos/sandbox/builds/$BUILD"
-  HALT=1
+  # Pre-review of the 1a-ii rebuild (low): INSTALLED is set first, so a signal between the two never runs a halt that
+  # would release the tags and build after an unproven halt.
   INSTALLED=1
+  HALT=1
   # Pre-review of w3-b2b-1a (medium): the drop-in's directory is a path this run may make, so whether it makes it is
   # recorded before the `mkdir`; the halt removes it (empty only, `rmdir`) and the `halted` proof requires it gone.
   [ -e "${DROPIN%/*}" ] || [ -L "${DROPIN%/*}" ] || DDIR_MADE=1
@@ -955,7 +957,8 @@ BUILD=""
 trap '' INT TERM HUP
 # w3-b2b-1a-i-b, design note "Every removal in the installing run is the bounded release" (Codex PR492-r1 (2)): in the
 # installing run this checked removal is `release` (bounded at 68 s by `timeout` inside the 120 s read, judged by the reporter's `x0` and the
-# absence check), and any failure of it is `cleanup`; the staging run keeps its AT16s removal.
+# absence check), and any failure of it is `cleanup`; the staging run keeps its AT16s removal. w3-b2b-1a-ii: an installing
+# run ends in the transaction above, so this branch is reached again only in w3-b2b-1b (when a good run reaches the tail).
 if [ "$MODE" = install ]; then
   release || fail cleanup
 else
