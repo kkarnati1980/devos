@@ -118,7 +118,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -454,6 +454,15 @@ fi
 #   then) and 120 s after it, so the release holds the lock at most 145 s (pre-review low 1; older notes' "135 s" and
 #   "15 s longer than the 120 s read" predate the 10 s ready wait). `trap '' PIPE` above is not scoped by the group: PIPE
 #   stays ignored for the rest of the run, so a later `say` into a broken pipe fails with EPIPE (still `|| true`; low 2).
+# Design note "The reporter reads the listing with a bound of its own, never by waiting for end-of-file" (Codex PR499-r1):
+# a command substitution waits for end-of-file on its pipe, and a `find` left in uninterruptible I/O after `timeout`'s
+# KILL keeps that pipe's write end open, so `$(...)` could hold the reporter past its 108 s. The listing now runs in a
+# coproc of the reporter's own (`_sbd_L`), as `timeout -s KILL -k 1 3 find ...` followed by its status line `e<n>`, and
+# the reporter reads it with one builtin `read -d '' -t 5` (end-of-file or 5 s, whichever comes first; no path is opened,
+# the pipe comes from bash). The listing proves the release only when the read ends with the line `e0` (so `find` exited
+# 0 and everything it printed was read); a timed-out, partial or failed listing is `x1`. Worst case after `go`: 15 s +
+# 59 s for the removal, 15 s of fork retries for the listing's coproc and the 5 s read, at most 94 s, inside the 120 s
+# read. A `find` stuck in uninterruptible I/O is left to init holding nothing of the run's, as a stuck `rm` is.
 release() {
   # Pre-review of the PR492-r1 fix (low 1): a run that failed before its build directory was made has nothing to release.
   if [ -z "$STAGE" ]; then return 0; fi
@@ -485,7 +494,12 @@ release() {
       _sbd_g=1
       if timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >&2; then _sbd_g=0; fi
       _sbd_f="${STAGE%/*}"
-      if [ "$_sbd_g" = 0 ] && _sbd_o=$(timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print) && [ "${_sbd_o%%$'\n'*}" = "$_sbd_f" ]; then
+      if [ "$_sbd_g" = 0 ]; then
+        coproc _sbd_L { timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print; printf 'e%d\n' "$?"; }
+        if [ -n "${_sbd_L[0]-}" ] && exec {_sbd_q}<&"${_sbd_L[0]-}"; then IFS= read -r -d '' -t 5 -u "$_sbd_q" _sbd_o || :; fi
+      fi
+      case "$_sbd_o" in *$'\n'e0$'\n') _sbd_o="${_sbd_o%$'\n'e0$'\n'}" ;; *) _sbd_o="" ;; esac
+      if [ "$_sbd_g" = 0 ] && [ -n "$_sbd_o" ] && [ "${_sbd_o%%$'\n'*}" = "$_sbd_f" ]; then
         case $'\n'"$_sbd_o"$'\n' in *$'\n'"$STAGE"$'\n'*) printf 'x1\n' ;; *) printf 'x0\n' ;; esac
       else printf 'x1\n'; fi
     }

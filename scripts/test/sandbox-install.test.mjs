@@ -175,7 +175,7 @@ exec ${REAL_RM} "$@"
   // A find that, with FAIL_FIND (Codex PR495-r2 (2)), fails the release's listing of \`builds\` with nothing printed, as a
   // lookup error (EIO) would; FAIL_FIND_LATE (pre-review low 1) prints the parent's line first and then fails, as a readdir
   // error after the start point would; every other call is the real find.
-  writeFileSync(path.join(bin, "find"), `#!/bin/sh\ncase "$*" in "-P "*/builds" -maxdepth 1 -print") [ -n "$FAIL_FIND" ] && exit 1; [ -n "$FAIL_FIND_LATE" ] && { printf '%s\\n' "$2"; exit 1; } ;; esac\nexec ${REAL_FIND} "$@"\n`);
+  writeFileSync(path.join(bin, "find"), `#!/bin/sh\ncase "$*" in "-P "*/builds" -maxdepth 1 -print") [ -n "$FAIL_FIND" ] && exit 1; [ -n "$FAIL_FIND_LATE" ] && { printf '%s\\n' "$2"; exit 1; }; [ -n "$FIND_HOLD" ] && { printf '%s\\n' "$2"; setsid ${REAL_SLEEP} 30 & exec ${REAL_SLEEP} 30; } ;; esac\nexec ${REAL_FIND} "$@"\n`);
   for (const f of ["docker", "getfacl", "systemctl", "busctl", "mkdir", "realpath", "dirname", "rm", "find"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
@@ -659,6 +659,8 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
     // the release's own pipe, which is empty when written and read by the trap shell (never stderr or stdout).
     const releasePipe = [
       `      if [ "$_sbd_k" != 0123 ]; then printf 'nofd\\n'; exit 0; fi`,
+      // Codex PR499-r1: the listing coproc's status line, written only into the reporter's own pipe.
+      `        coproc _sbd_L { timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print; printf 'e%d\\n' "$?"; }`,
       // Codex PR498-r5: the reporter's `r` (ready) line, written only into the release's pipe.
       `      printf 'r\\n'`,
       // Codex PR495-r2 (2): the reporter's one status line goes only into the release's pipe.
@@ -792,7 +794,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1857,7 +1859,9 @@ const reporterBody = () => {
 // KILL within 1 s; removal within 59 s, check within 4 s.
 const RELEASE_RM = `if timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >&2; then _sbd_g=0; fi\n      _sbd_f="\${STAGE%/*}"`;
 // Codex PR495-r2 (2): absence is proved only by a parent listing that exited 0, starts with the parent and lacks the path.
-const RELEASE_OK = `if [ "$_sbd_g" = 0 ] && _sbd_o=$(timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print) && [ "\${_sbd_o%%$'\\n'*}" = "$_sbd_f" ]; then\n        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac\n      else printf 'x1\\n'; fi`;
+// Codex PR499-r1: the listing is read from the reporter's own coproc with a bounded builtin read, never by waiting for
+// end-of-file in a command substitution, and proves only with its status line \`e0\`.
+const RELEASE_OK = `if [ "$_sbd_g" = 0 ]; then\n        coproc _sbd_L { timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print; printf 'e%d\\n' "$?"; }\n        if [ -n "\${_sbd_L[0]-}" ] && exec {_sbd_q}<&"\${_sbd_L[0]-}"; then IFS= read -r -d '' -t 5 -u "$_sbd_q" _sbd_o || :; fi\n      fi\n      case "$_sbd_o" in *$'\\n'e0$'\\n') _sbd_o="\${_sbd_o%$'\\n'e0$'\\n'}" ;; *) _sbd_o="" ;; esac\n      if [ "$_sbd_g" = 0 ] && [ -n "$_sbd_o" ] && [ "\${_sbd_o%%$'\\n'*}" = "$_sbd_f" ]; then\n        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac\n      else printf 'x1\\n'; fi`;
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a staging failure or `install-unfinished` releases the build directory through a removal that ignores the signals", { timeout: 120_000 }, () => {
   // KILL_AT_RM sends SIGTERM to \`rm\`, to the reporter and to the installer's EXIT trap shell, as a signal to the run's
@@ -1957,7 +1961,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1), PR492-r2, PR492-r3 (1), (
   assert.equal(first[go + 1], '[ "$_sbd_g" = go ] || exit 0');
   assert.equal(first[go + 2], "exec <&3 3<&-");
   const after = first.slice(go + 1).join("\n");
-  assert.ok(!/\/proc|\/dev\/|\bfor\b|\bwhile\b|\beval\b/.test(after), after);
+  assert.ok(!/\/proc|\/dev\/|\bfor\b|\bwhile\b|\beval\b|\$\(/.test(after), after);
   assert.equal((after.match(/\btimeout\b/g) || []).length, 2, after);
   // This shell sends `go` only after `r` arrived within its 10 s read, and waits 120 s for the status after it.
   const rRead = ownLines.indexOf('if read -r -t 10 -u "$_sbd_q" _sbd_l && [ "$_sbd_l" = r ]; then');
@@ -2036,6 +2040,13 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR495-r2 (2)): a failed absence lookup 
   // In the tail after staging: the release fails \`cleanup\` and the EXIT trap does not try again.
   const t = install({ FAIL_FIND: "1" });
   assert.equal(t.r.stderr, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
+  // Codex PR499-r1: a listing whose pipe stays open after \`timeout\`'s KILL (here a child that escaped into its own session
+  // holds it, as a \`find\` left in uninterruptible I/O would) is read with the reporter's 5 s bound, not waited for until
+  // end-of-file: the release fails within seconds, not after the 30 s the holder lives.
+  const t1 = Date.now();
+  const hold = install({ FAIL: "build", FIND_HOLD: "1" });
+  assert.equal(hold.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
+  assert.ok(Date.now() - t1 < 25_000, `the listing's read is bounded: ${Date.now() - t1} ms`);
   // By source: no negated file test is left as the proof.
   const { reporter } = reporterBody();
   assert.ok(!/\[ ! -[eL] /.test(reporter), reporter);
