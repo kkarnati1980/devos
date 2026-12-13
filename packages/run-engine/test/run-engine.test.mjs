@@ -650,3 +650,28 @@ test("r7-1 a resumed run that already used max_turns ends limit_hit without star
   assert.equal(s.pstore.reservations[0].status, "reconciled", "the orphan was still charged");
   assert.equal(assertGapless(s.store, s.runId).at(-1).type, "error");
 });
+
+test("AT3c a retry that meets a paused project ends the run limit_hit with one budget_exceeded error, no second card", async () => {
+  const s = setup();
+  const calls = [];
+  const engine = new RunEngine({ store: s.store, policy: s.policy, adapterFor: () => new ClaudeAgentSdkAdapter({ query: fakeQuery({ calls, failFirst: 1 }) }) });
+  const first = await engine.execute({ runId: s.runId, provider: "anthropic", prompt: "x", cwd: "." });
+  assert.equal(first.status, "failed");
+  assert.equal(first.retryable, true);
+  s.store.paused.add("proj-1"); // KK's cap pause lands between the failure and the retry
+  const second = await engine.execute({ runId: s.runId, provider: "anthropic", prompt: "x", cwd: "." });
+  assert.equal(second.status, "limit_hit");
+  assert.equal(second.errorType, "budget_exceeded");
+  assert.equal(second.countsAsAttempt, false);
+  assert.equal(calls.length, 1, "the runtime did not run again");
+  assert.equal(s.store.runs.get(s.runId).status, "limit_hit", "the row is ended, not left at the dropped failure");
+  assert.equal(s.store.cards.length, 0, "no card: the pause is already in force");
+  assert.deepEqual(s.store.errors.map((e) => e.type), ["rate_limited", "budget_exceeded"]);
+  assert.equal(s.store.errors[1].countsAsAttempt, false);
+  const evs = assertGapless(s.store, s.runId);
+  assert.deepEqual(evs.filter((e) => e.type === "done" || e.type === "error").map((e) => e.type), ["error", "error"]);
+  // A repeat is the finished ending, never a third error.
+  const third = await engine.execute({ runId: s.runId, provider: "anthropic", prompt: "x", cwd: "." });
+  assert.equal(third.status, "limit_hit");
+  assert.equal(s.store.errors.length, 2);
+});

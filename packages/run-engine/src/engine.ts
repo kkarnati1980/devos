@@ -80,6 +80,8 @@ interface Ending {
   seqBefore: number;
   reserveUsd?: number;
   cardId?: string;
+  /** A budget stop that only restates a pause already in force: no second pause, no second card. */
+  quiet?: boolean;
 }
 
 const usageTokens = (u: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number } | undefined): number =>
@@ -169,12 +171,14 @@ export class RunEngine {
     // finished ending returns its outcome, unless it is a failure the queue retries (retryable) or
     // KK re-queued from the dead-letter view (`rerun`): then this execute is a new attempt.
     const prior = state.state.ending as Ending | undefined;
+    let retried = false;
     if (prior) {
       const done = prior.step === "done";
       const again = done && prior.status === "failed" && (prior.retryable || input.rerun === true);
       if (!again) return this.finalize(run, state, prior, emit, checkpoint, () => seq);
       delete state.state.ending;
       await emit("status", { state: "retrying", after: prior.errorType ?? "failed" });
+      retried = true;
     }
 
     // ---- an attempt that reserved budget but left no ending (the store failed hard) ----
@@ -200,6 +204,18 @@ export class RunEngine {
     state.costUsd = Math.max(state.costUsd, await store.runCostUsd(run.id));
 
     if (await store.isProjectPaused(run.projectId)) {
+      if (retried) {
+        // A retry that meets a paused project would leave the run row at the failure it just
+        // dropped, with no ending. End it as the budget stop it is (M1.5 rule 1a), without a
+        // second pause or card, so every run row that left `queued` has a terminal ending.
+        const ending: Ending = {
+          step: "record", status: "limit_hit", errorType: "budget_exceeded", message: "project-paused", retryable: false, countsAsAttempt: false,
+          reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq, quiet: true,
+        };
+        state.state.ending = ending;
+        await checkpoint();
+        return this.finalize(run, state, ending, emit, checkpoint, () => seq);
+      }
       return { ...base, status: "paused", errorType: "budget_exceeded", costUsd: 0, turns: state.turn, lastSeq: seq };
     }
 
@@ -472,7 +488,7 @@ export class RunEngine {
     if (e.step === "record") {
       if (e.status !== "succeeded") {
         await store.recordError(run.id, e.errorType!, e.message, e.retryable, e.countsAsAttempt);
-        if (e.errorType === "budget_exceeded" || e.errorType === "policy_denied") {
+        if (!e.quiet && (e.errorType === "budget_exceeded" || e.errorType === "policy_denied")) {
           if (e.errorType === "budget_exceeded") await store.pauseProject(run.projectId);
           e.cardId = await store.raiseCard({
             projectId: run.projectId,
