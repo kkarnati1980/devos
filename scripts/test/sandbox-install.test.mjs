@@ -670,7 +670,7 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
       `        printf 'nofd\\n'`,
       // Codex PR499-r3, design note "The removal's bound starts before \`go\`": the removal coproc's ready line and status
       // line go only into the reporter's own pipe, and the reporter's \`go\` to it into its own dup of that pipe.
-      `      coproc _sbd_R { exec 3<&-; timeout -s KILL -k 1 68 sh -c 'printf "r\\n"; IFS= read -r g || exit 1; [ "$g" = go ] || exit 1; exec env --ignore-signal=INT,TERM,HUP rm -rf -- "$1" </dev/null >&2' sh "$STAGE"; printf 'e%d\\n' "$?"; }`,
+      `      coproc _sbd_R { exec 3<&-; timeout -s KILL -k 1 68 env --ignore-signal=INT,TERM,HUP sh -c 'printf "r\\n"; IFS= read -r _sbd_g || exit 1; [ "$_sbd_g" = go ] || exit 1; exec rm -rf -- "$1" </dev/null >&2' sh "$STAGE"; printf 'e%d\\n' "$?"; }`,
       `      printf 'go\\n' >&"$_sbd_l"`,
       // Codex PR495-r2 (2): the reporter's one status line goes only into the release's pipe.
       `        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac`,
@@ -1901,7 +1901,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a s
   assert.deepEqual(starts.map((m) => m[1]), ["_sbd_r", "_sbd_R", "_sbd_L"], "the release has exactly the reporter, removal and listing coprocs");
   // Codex PR499-r3: the removal coproc's first step is its bounding \`timeout\` (the timer must run before \`go\`); its \`sh\`
   // waits for \`go\` before the exec of \`rm\`, and its reader passes \`go\` on only after it got \`go\` itself.
-  assert.ok(body.includes(`coproc _sbd_R { exec 3<&-; timeout -s KILL -k 1 68 sh -c 'printf "r\\n"; IFS= read -r g || exit 1; [ "$g" = go ] || exit 1; exec env --ignore-signal=INT,TERM,HUP rm -rf -- "$1" </dev/null >&2' sh "$STAGE"; printf 'e%d\\n' "$?"; }`), "the removal coproc");
+  assert.ok(body.includes(`coproc _sbd_R { exec 3<&-; timeout -s KILL -k 1 68 env --ignore-signal=INT,TERM,HUP sh -c 'printf "r\\n"; IFS= read -r _sbd_g || exit 1; [ "$_sbd_g" = go ] || exit 1; exec rm -rf -- "$1" </dev/null >&2' sh "$STAGE"; printf 'e%d\\n' "$?"; }`), "the removal coproc");
   const rDups = 'exec {_sbd_t}<&"${_sbd_R[0]-}" && exec {_sbd_l}>&"${_sbd_R[1]-}"';
   assert.ok(body.indexOf(rDups) > 0 && body.indexOf(`printf 'go\\n' >&"$_sbd_l"`) > body.indexOf('[ "$_sbd_g" = go ] || exit 0'), "go is passed on only after go");
   for (const m of starts.filter((x) => x[1] !== "_sbd_R")) {
@@ -1992,7 +1992,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1), PR492-r2, PR492-r3 (1), (
   const go = first.indexOf("read -r _sbd_g || exit 0");
   // Codex PR499-r3: the removal coproc starts (its timer running) between the listing and \`r\`; \`r\` only when its \`sh\`
   // said it is ready, otherwise \`nofd\` and no \`go\` is ever read.
-  const launch = first.findIndex((l) => l.startsWith("coproc _sbd_R { exec 3<&-; timeout -s KILL -k 1 68 sh -c "));
+  const launch = first.findIndex((l) => l.startsWith("coproc _sbd_R { exec 3<&-; timeout -s KILL -k 1 68 env --ignore-signal=INT,TERM,HUP sh -c "));
   assert.ok(list > 2 && launch > list && ready > launch && go === ready + 5, reporter);
   assert.deepEqual(first.slice(ready + 1, go), ["else", "printf 'nofd\\n'", "exit 0", "fi"]);
   assert.equal(first[go + 1], '[ "$_sbd_g" = go ] || exit 0');
@@ -2089,7 +2089,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR495-r2 (2)): a failed absence lookup 
   assert.ok(!/\[ ! -[eL] /.test(reporter), reporter);
 });
 
-test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (2), PR492-r1 (4)): `rm` and `timeout` hold only fds 0 to 2 on /dev/null, and the reporter only its pipe besides them", { timeout: 60_000 }, () => {
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (2), PR492-r1 (4)): `rm` holds only fds 0 to 2 on /dev/null, `timeout` only the removal coproc's pipes and /dev/null, and the reporter only pipes of the release besides them", { timeout: 60_000 }, () => {
   const fdDir = mkdtempSync(path.join(os.tmpdir(), "devos-fd-"));
   made.push(fdDir);
   const fdLog = path.join(fdDir, "fds");
@@ -2098,8 +2098,8 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (2), PR492-r1 (4)): `rm` and `
   assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\n");
   const caller = readFileSync(`${fdLog}.caller`, "utf8").trim();
   assert.ok(caller.length > 0, "the installer's fd 8 was read");
-  // Codex PR499-r3: \`rm\` is \`sh\` after its exec (by way of \`env\`), so its parent is still the bounding \`timeout\`.
-  assert.match(readFileSync(`${fdLog}.argv`, "utf8"), /^timeout -s KILL -k 1 68 sh -c .*exec env --ignore-signal=INT,TERM,HUP rm -rf -- "\$1" <\/dev\/null >&2 sh \S+\/builds\/i-\S+ $/m, "rm's parent is the bounding timeout");
+  // Codex PR499-r3: \`rm\` is \`env\`, then \`sh\`, after their execs, so its parent is still the bounding \`timeout\`.
+  assert.match(readFileSync(`${fdLog}.argv`, "utf8"), /^timeout -s KILL -k 1 68 env --ignore-signal=INT,TERM,HUP sh -c .*exec rm -rf -- "\$1" <\/dev\/null >&2 sh \S+\/builds\/i-\S+ $/m, "rm's parent is the bounding timeout");
   // `ls -l` lines: "... <fd> -> <target>".
   const fds = (who) => readFileSync(`${fdLog}.${who}`, "utf8").split("\n").map((l) => l.match(/ ([0-9]+) -> (.*)$/)).filter(Boolean).map(([, fd, target]) => `${fd} ${target}`);
   const fakeRm = realpathSync(path.join(s.dir, "bin", "rm"));

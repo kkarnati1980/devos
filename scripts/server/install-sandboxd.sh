@@ -481,7 +481,9 @@ fi
 # failure that fails closed and stays inside every bound, never a false success.
 # Design note "The removal's bound starts before `go`" (Codex PR499-r3, after the review-round limit on #499; M3.1): the
 # removal is launched as the coproc `_sbd_R` under `timeout -s KILL -k 1 68` before the reporter prints `r`; its `sh` says
-# it is ready (so the timer runs) and execs `env`/`rm` only after the reporter passes `go` on. A stalled exec after `go`
+# it is ready (so the timer runs) and execs `rm` only after the reporter passes `go` on. `env --ignore-signal` runs
+# before `sh` (the ignored dispositions survive both execs), so `sh` and then `rm` stay `timeout`'s direct child and the
+# script has no `exec env` (AT16v). A stalled exec after `go`
 # is inside a timer that already runs and ends before the trap shell's 120 s read (the reporter reads the removal's status
 # with `read -t 75`; then at most 15 s of fork retries and the 5 s listing read: 95 s), and a KILL pending when the exec
 # returns ends it before `rm` runs, so no removal can begin after the run has reported and unlocked. A removal coproc whose
@@ -512,7 +514,7 @@ release() {
       done
       if [ "$_sbd_k" != 0123 ]; then printf 'nofd\n'; exit 0; fi
       eval "exec 8>&- 9>&-$_sbd_c"
-      coproc _sbd_R { exec 3<&-; timeout -s KILL -k 1 68 sh -c 'printf "r\n"; IFS= read -r g || exit 1; [ "$g" = go ] || exit 1; exec env --ignore-signal=INT,TERM,HUP rm -rf -- "$1" </dev/null >&2' sh "$STAGE"; printf 'e%d\n' "$?"; }
+      coproc _sbd_R { exec 3<&-; timeout -s KILL -k 1 68 env --ignore-signal=INT,TERM,HUP sh -c 'printf "r\n"; IFS= read -r _sbd_g || exit 1; [ "$_sbd_g" = go ] || exit 1; exec rm -rf -- "$1" </dev/null >&2' sh "$STAGE"; printf 'e%d\n' "$?"; }
       _sbd_t=""
       _sbd_l=""
       if [ -n "${_sbd_R[0]-}" ] && [ -n "${_sbd_R[1]-}" ] && exec {_sbd_t}<&"${_sbd_R[0]-}" && exec {_sbd_l}>&"${_sbd_R[1]-}" && read -r -t 8 -u "$_sbd_t" _sbd_g && [ "$_sbd_g" = r ]; then
@@ -743,7 +745,7 @@ BUILD=""
 # ignored in `rm` too), so no signal can leave half a build directory; from here the run only reports and exits 0.
 trap '' INT TERM HUP
 # w3-b2b-1a-i-b, design note "Every removal in the installing run is the bounded release" (Codex PR492-r1 (2)): in the
-# installing run this checked removal is `release` (bounded at 60 s by `timeout`, judged by the reporter's `x0` and the
+# installing run this checked removal is `release` (bounded at 68 s by `timeout` inside the 120 s read, judged by the reporter's `x0` and the
 # absence check), and any failure of it is `cleanup`; the staging run keeps its AT16s removal.
 if [ "$MODE" = install ]; then
   release || fail cleanup
