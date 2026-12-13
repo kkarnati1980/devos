@@ -1539,7 +1539,7 @@ test("w3-b2a5 (Codex PR473-r1 (low)): a RuntimeDirectory entry named only by lin
 // M3.1 w3-b2b-1a-i (AT16w-1a-i-a), design note "Staging is the default run; installing is asked for by name": `--install` on
 // a host with no installation, up to staging. A recording fake systemd under the prefix: it answers only the manager's two
 // reads (every other verb is logged and fails, and 1a-i sends none). Knobs: SD_FAIL (`list-units` exits 1, or `busctl`
-// fails every call), SD_LIST (the `list-units` answer), SD_HELD (a name `GetUnit` answers as held).
+// fails every call), SD_LIST (the `list-units` answer), SD_HELD (a name `GetUnit` answers as held), SD_GETUNIT (below).
 function fakeSystemd(p) {
   const dir = path.dirname(p);
   const bin = path.join(dir, "bin");
@@ -1553,7 +1553,15 @@ exit 1
 echo "busctl $*" >> "${dir}/calls.log"
 [ "$SD_FAIL" = busctl ] && exit 1
 case "$*" in
-  *" GetUnit s "*) n="\${!#}"; [ "$n" = "$SD_HELD" ] && { echo "o \\"/org/freedesktop/systemd1/unit/x\\""; exit 0; }; echo "Call failed: Unit $n not loaded." >&2; exit 1 ;;
+  *" GetUnit s "*) n="\${!#}"
+    # SD_GETUNIT (Codex PR488-r1, the PR473-r2 cases): hang (the read never answers), other (the NoSuchUnit text names
+    # another unit), exit0 (the expected NoSuchUnit text with exit 0).
+    case "$SD_GETUNIT" in
+      hang) exec ${REAL_SLEEP} 120 ;;
+      other) echo "Call failed: Unit devos-sandboxd.other not loaded." >&2; exit 1 ;;
+      exit0) echo "Call failed: Unit $n not loaded." >&2; exit 0 ;;
+    esac
+    [ "$n" = "$SD_HELD" ] && { echo "o \\"/org/freedesktop/systemd1/unit/x\\""; exit 0; }; echo "Call failed: Unit $n not loaded." >&2; exit 1 ;;
 esac
 exit 1
 `);
@@ -1616,7 +1624,7 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR484-r1 (3), PR484-r2 (1)): a linked or 
   }
 });
 
-test("w3-b2b-1a-i (AT16w-1a-i-a): a unit the manager holds, a `current` link, or a manager read not proved fails `installed` before anything is staged", { timeout: 120_000 }, () => {
+test("w3-b2b-1a-i (AT16w-1a-i-a): a unit the manager holds, a `current` link, or a manager read not proved fails `installed` before anything is staged", { timeout: 180_000 }, () => {
   const cases = [
     ["a listed unit", { SD_LIST: "devos-sandboxd.service loaded active running x\n" }, () => {}],
     ["a held alias", { SD_HELD: "devos-sandboxd.socket" }, () => {}],
@@ -1625,6 +1633,11 @@ test("w3-b2b-1a-i (AT16w-1a-i-a): a unit the manager holds, a `current` link, or
     ["a held path", { SD_HELD: "devos-sandboxd.path" }, () => {}],
     ["a failed list-units", { SD_FAIL: "list-units" }, () => {}],
     ["a failed GetUnit", { SD_FAIL: "busctl" }, () => {}],
+    // Codex PR488-r1 (the PR473-r2 cases): a GetUnit that never answers (its time limit), a NoSuchUnit text naming another
+    // unit, and the expected text with exit 0 are each a read not proved.
+    ["a GetUnit that never answers", { SD_GETUNIT: "hang" }, () => {}],
+    ["a NoSuchUnit text for another unit", { SD_GETUNIT: "other" }, () => {}],
+    ["the NoSuchUnit text with exit 0", { SD_GETUNIT: "exit0" }, () => {}],
     ["a current link", {}, (p) => { mkdirSync(path.join(p, "root/.devos/sandbox"), { recursive: true }); symlinkSync("builds/old", path.join(p, "root/.devos/sandbox/current")); }],
   ];
   for (const [label, env, pre] of cases) {
