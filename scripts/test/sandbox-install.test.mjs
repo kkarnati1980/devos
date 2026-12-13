@@ -127,7 +127,9 @@ exec ${REAL_DIRNAME} "$@"
   // KILL_AT_RM (Codex PR442-r3): every `rm` of a build directory first sends SIGTERM to the installer and to itself (a
   // process-group signal reaching the removal too), then runs the real rm. An `rm` the installer runs with the signal
   // ignored survives it; one run with the signal at its default dies before removing anything.
-  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
+  // FAIL_RM_BUILD (Codex PR491-r1 (1)): the build directory's removal exits 1. KEEP_RM_BUILD: it exits 0 but leaves the
+  // directory in place, so only the absence check can catch it.
+  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*) [ -n "$FAIL_RM_BUILD" ] && exit 1; [ -n "$KEEP_RM_BUILD" ] && exit 0 ;; esac\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
   for (const f of ["docker", "getfacl", "systemctl", "busctl", "mkdir", "realpath", "dirname", "rm"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
@@ -1715,6 +1717,7 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, AT16s, Codex PR486-r2 (3)): the group lookup is
   assert.ok(start > 0);
   const block = src.slice(start, src.indexOf("\nfi\n", start) + 4);
   const dir = mkdtempSync(path.join(os.tmpdir(), "devos-grp-"));
+  made.push(dir);
   const bin = path.join(dir, "bin");
   mkdirSync(bin);
   const log = path.join(dir, "log");
@@ -1743,6 +1746,9 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR488-r3 (1)): `--install` stops `install
   // expected `install-unfinished`.
   for (const [label, env, want] of [
     ["a failed rmi", { FAIL_RMI: "1" }, "sandboxd-install-failed cleanup\n"],
+    // Codex PR491-r1 (1): a build-directory removal that fails, or that exits 0 but leaves the directory, is `cleanup` too.
+    ["a failed build-directory removal", { FAIL_RM_BUILD: "1" }, "sandboxd-install-failed cleanup\n"],
+    ["a removal that leaves the build directory", { KEEP_RM_BUILD: "1" }, "sandboxd-install-failed cleanup\n"],
     ["a good release", {}, "sandboxd-install-failed install-unfinished\n"],
   ]) {
     const st = setup(env);
@@ -1755,7 +1761,11 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR488-r3 (1)): `--install` stops `install
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8").split("\n");
   const at = (re) => src.findIndex((l) => re.test(l));
   const unfinished = at(/^  fail install-unfinished$/);
-  assert.ok(unfinished > at(/^d 60 rmi .*\|\| fail cleanup$/) && unfinished > at(/^\{ rm -rf "\$STAGE"; \} 2>\/dev\/null && \[ ! -e "\$STAGE" \] \|\| fail cleanup$/));
+  // Codex PR491-r1 (1): each line must exist (a lookup of -1 never satisfies the order).
+  const rmi = at(/^d 60 rmi .*\|\| fail cleanup$/);
+  const rmDir = at(/^\{ rm -rf "\$STAGE"; \} 2>\/dev\/null && \[ ! -e "\$STAGE" \] \|\| fail cleanup$/);
+  assert.ok(unfinished >= 0 && rmi >= 0 && rmDir >= 0, `unfinished=${unfinished} rmi=${rmi} rmDir=${rmDir}`);
+  assert.ok(unfinished > rmi && unfinished > rmDir);
   // Codex PR488-r3 (low): a full stdout pipe still runs the installing run.
   const f = install({ STDOUT: "full" });
   assert.equal(f.r.stderr, "sandboxd-install-failed install-unfinished\n");
