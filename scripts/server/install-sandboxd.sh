@@ -389,7 +389,9 @@ cleanup() {
       _sbd_x=1
       _sbd_q=""
       _sbd_rd=""
-      if exec {_sbd_q}<>"$WAKE" && exec {_sbd_rd}<"$WAKE"; then
+      # Pre-review of 1a-i-b (low 1): only this run's own FIFO is opened (`<>` would create a regular file, whose end-of-file
+      # proves nothing about `rm`); anything else at the name is a failed release.
+      if [ -p "$WAKE" ] && [ ! -L "$WAKE" ] && exec {_sbd_q}<>"$WAKE" && exec {_sbd_rd}<"$WAKE"; then
         _sbd_c=""
         for _sbd_f in /proc/self/fd/*; do
           _sbd_f="${_sbd_f##*/}"
@@ -403,7 +405,8 @@ cleanup() {
           read -r -t 1 -u "$_sbd_rd" _sbd_l
           _sbd_s=$?
           if [ "$_sbd_s" -eq 1 ]; then wait "$_sbd_p"; _sbd_x=$?; break; fi
-          if [ "$_sbd_s" -gt 128 ] && [ "$SECONDS" -ge "$_sbd_e" ]; then kill -KILL "$_sbd_p"; _sbd_x=kill; break; fi
+          # Pre-review of 1a-i-b (low 2): the deadline is read on every pass, whatever `read` returned.
+          if [ "$SECONDS" -ge "$_sbd_e" ]; then kill -KILL "$_sbd_p"; _sbd_x=kill; break; fi
         done
       fi
       [ -z "$_sbd_q" ] || exec {_sbd_q}>&-

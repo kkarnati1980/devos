@@ -1826,11 +1826,16 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1)): a slow removal is waited
   assert.match(body, /read -r -t 1 -u "\$_sbd_rd" _sbd_l\n\s*_sbd_s=\$\?\n\s*if \[ "\$_sbd_s" -eq 1 \]; then wait "\$_sbd_p"; _sbd_x=\$\?; break; fi\n/);
   assert.equal((body.match(/\bwait\b/g) || []).length, 1, "no other wait");
   assert.match(body, /_sbd_e=\$\(\(SECONDS \+ 60\)\)/);
+  // Pre-review of 1a-i-b (lows 1, 2): only a FIFO that is not a link is opened, and the clock is read on every pass.
+  assert.match(body, /if \[ -p "\$WAKE" \] && \[ ! -L "\$WAKE" \] && exec \{_sbd_q\}<>"\$WAKE" && exec \{_sbd_rd\}<"\$WAKE"; then\n/);
+  assert.match(body, /\n\s*if \[ "\$SECONDS" -ge "\$_sbd_e" \]; then kill -KILL "\$_sbd_p"; _sbd_x=kill; break; fi\n/);
 });
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r3): a removal that never ends is killed at the deadline, never waited for, and reported", { timeout: 120_000 }, () => {
   const t0 = Date.now();
-  const pidFile = path.join(mkdtempSync(path.join(os.tmpdir(), "devos-rmhang-")), "pid");
+  const hangDir = mkdtempSync(path.join(os.tmpdir(), "devos-rmhang-"));
+  made.push(hangDir);
+  const pidFile = path.join(hangDir, "pid");
   // A staging failure, so the build directory's only removal is the EXIT trap's release.
   const s = install({ FAIL: "build", RM_HANG: pidFile, LIMIT_MS: 100_000 });
   const took = Date.now() - t0;
@@ -1840,11 +1845,18 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r3): a removal that never ends is
   // The killed `sleep` is gone, so nothing of the run's is left running.
   const pid = readFileSync(pidFile, "utf8").trim();
   assert.match(pid, /^[0-9]+$/);
-  assert.ok(!existsSync(`/proc/${pid}`), "no removal left running");
+  // Pre-review of 1a-i-b (low 4): a killed process may stay a zombie until it is reaped, so "gone" is no /proc entry or
+  // state Z, read for up to 5 s.
+  const gone = () => { try { return / Z /.test(readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\)/, "")); } catch { return true; } };
+  const until = Date.now() + 5_000;
+  while (!gone() && Date.now() < until) spawnSync(REAL_SLEEP, ["0.1"]);
+  assert.ok(gone(), "no removal left running");
 });
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (2)): the removal holds none of the caller's descriptors and not the install lock", { timeout: 60_000 }, () => {
-  const fdLog = path.join(mkdtempSync(path.join(os.tmpdir(), "devos-fd-")), "fds");
+  const fdDir = mkdtempSync(path.join(os.tmpdir(), "devos-fd-"));
+  made.push(fdDir);
+  const fdLog = path.join(fdDir, "fds");
   // A staging failure, so the build directory's only removal is the EXIT trap's release.
   const s = install({ FAIL: "build", FD_LOG: fdLog });
   assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\n");
