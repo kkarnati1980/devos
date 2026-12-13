@@ -118,7 +118,10 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+# `_sbd_L_PID`, `_sbd_R_PID` and `_sbd_r_PID` are assigned by `coproc` inside `release`; this check only reads their
+# attributes (Codex PR499-r3 low, ShellCheck SC2154).
+# shellcheck disable=SC2154
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -361,6 +364,220 @@ fi
 
 # Staging is this install's own build directory under `$ROOT/builds` (c2-b-ii-a-1b-i-v); made after the lock (a second
 # install never removes the first one's staging).
+# w3-b2b-1a-i-b (AT16w-1a-i-b), design note "The trap shell makes no unbounded step and signals no process by number"
+# (M3.1, after the review-round limit on #492; it replaces the FIFO and the /proc polling of "The trap shell never blocks on
+# the removal" and "... `rm` is judged only once it is reaped"; extended by the PR495-r1 note below). The installing run's
+# build directory is released by one `rm`, run as `timeout -s KILL 60 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE"`,
+# then proved by an absence check bounded on its own (`timeout -s KILL 4 sh -c '[ ! -e "$1" ] ...'`):
+# - Only `timeout` ever signals `rm`, and it is `rm`'s parent, which has not reaped it, so the pid it signals is always
+#   `rm`'s (Codex PR492-r3 (3)); `rm` is its direct child because uutils `timeout -s KILL` kills only that child, not its
+#   group (CI on #495 head 5ffe8352); this shell sends no signal and calls no `wait`.
+# - `timeout` (no --foreground) puts itself and `rm` in a process group of their own, so no signal to the run's group
+#   reaches them; `env --ignore-signal` sets INT, TERM and HUP ignored before `exec rm`, so `rm` runs with them ignored as
+#   before (Codex PR486-r1 (1)); a TERM sent to `timeout` itself is passed on as TERM, which `rm` ignores.
+# - The three run in a coproc (the "reporter"), started with INT, TERM, HUP and PIPE ignored. It first waits for this
+#   shell's `go` line (so it cannot end, and bash cannot close the coproc's fds, before this shell has its own copy of the
+#   read end), then lists its own fds from /proc/self/fd and fails closed when that list does not show fds 0, 1 and 2
+#   (Codex PR492-r3 (2)): it prints `nofd` and starts nothing. Otherwise it closes every fd but its stdout (the pipe to
+#   this shell); `timeout`, `env` and `rm` hold only fds 0 to 2 on /dev/null, and the check's `timeout` and `sh` only those
+#   and the substitution pipe. It prints `x0` on `sh`'s `ok`, else `x1`.
+# - This shell's only filesystem-free wait is the builtin `read -t 65` on its copy of the pipe (Codex PR492-r3 (1): no
+#   lookup or open of any path before or during the bound; bash's `read -t` is one relative `pselect` timeout, which a
+#   step of the wall clock does not move, Codex PR492-r2 (2)). `rm` is bounded at 60 s by `timeout`; the 5 s more cover
+#   the reporter. At 60 s `timeout -s KILL` kills its own process group, itself included (pre-review low 1), so the
+#   reporter prints `x1` at once; a `rm` left in uninterruptible I/O is left to init holding nothing of the run's, and the
+#   run reports and exits and the lock is released. The group's own `2>/dev/null` opens only /dev/null.
+# Design note "The proof of the release is made inside its bound, and never rests on `timeout`'s status" (Codex PR495-r1):
+# - The reporter's first statements close fds 8 and 9 and the trap's stderr fd by builtin `exec`, before it waits for `go`
+#   or touches any path, so a stall in its fd listing holds neither the install lock nor the caller's stderr (r1 (1)); the
+#   group below redirects only fd 2 (already /dev/null), so bash keeps no saved copy of the caller's stdout to inherit.
+# - The absence check runs in the reporter, as `sh -c` under its own `timeout -s KILL 4`, after the removal's `timeout`
+#   has ended; it prints `ok` only when nothing is left, so every filesystem step of the release is bounded (60 s + 4 s,
+#   inside this shell's 65 s read) and this shell makes none (r1 (2)). `rm`'s own status is not used: the absence is the
+#   proof, and a `rm` that a uutils `timeout` left running after a TERM holds nothing of the run's and cannot recreate it.
+# - The reporter prints `x0` only on that `ok` and ignores `timeout`'s exit status: after a TERM sent to `timeout`, GNU
+#   returns the child's status and uutils coreutils 143 (r1 (3)).
+# Design note "Every bounded step of the release is its `timeout`'s direct child with a kill-after, and absence is proved
+# only by a listing that succeeded" (Codex PR495-r2):
+# - A TERM sent to `timeout` itself makes uutils 0.10.0 forward it and then wait for its child with no bound unless
+#   `--kill-after` is set (r2 (1)); the reporter and `rm` ignore TERM, so it would never end. Both steps therefore run as
+#   `timeout -s KILL -k 1 <n>`: a forwarded TERM is followed by KILL to the direct child within 1 s, under GNU and uutils
+#   alike. The removal is `-k 1 58` (it ends within 59 s however `timeout` is signalled), the check `-k 1 3` (within 4 s),
+#   so the release ends within 63 s, well inside this shell's read (120 s since Codex PR498-r4, which also covers bash's fork retries; pre-review low 5). Each external step is `timeout`'s direct child, since
+#   uutils `timeout -s KILL` kills only that child.
+# - The absence check is no longer a negated file test, which also succeeds when the lookup fails (EIO; r2 (2)). It is a
+#   listing of the build directory's parent by `find -P <parent> -maxdepth 1 -print`; the release is proved only when that
+#   listing exits 0 (a lookup or readdir error is a non-zero exit even after the parent's line was printed), its first
+#   line is the parent itself (a `find` that printed nothing proves nothing) and no line is the build directory's own path.
+#   A failed, killed or empty listing is `x1`. Recorded limit (threat model): a `builds` swapped for a link after the
+#   real-path checks is printed by `find -P` but not listed; only another root process under the install lock can do
+#   that, which is out of scope (pre-review low 2).
+# The notes above this one that name `timeout -s KILL 60`, `timeout -s KILL 4 sh -c '[ ! -e ...'`, `sh`'s `ok` or "5 s
+# more" describe earlier rounds; where they differ from this note, this note and the code below are current.
+# Design note "The removal's verdict is `timeout`'s status 0 and the listing's proof together; a `timeout` that was itself
+# signalled fails closed" (Codex PR495-r3): `x0` needs both the removal's `timeout` to exit 0 (so a `rm` that fails, even
+# after the directory is gone, fails `cleanup` as AT16w-1a-i-a requires) and the listing's proof. A TERM reaches `timeout`
+# only when sent to its pid (it leads a process group of its own); while `rm` still runs that gives `x1`, and a `rm` that
+# ignores it and finishes gives GNU's 0 (a proved removal) or uutils' 143 (fails closed), never a false success.
+# `_sbd_g` (the `go` line, no longer needed) holds the removal's verdict, so no new name is assigned.
+# Design note "The trap shell's read outlasts the reporter's worst case, bash's fork retries included" (Codex PR498-r4):
+# the reporter's own forks can each be delayed by bash's retry (at most 15 s, after which the reporter is abandoned, ends,
+# and the read sees end-of-file at once). After `go` the reporter forks the removal's `timeout` (up to 15 s, then at most
+# 59 s) and the listing's command substitution (up to 15 s, plus 15 s if its child forks again, then at most 4 s): at most
+# 108 s. The read waits 120 s (it was 65 s, which a delayed start of the removal could outlast, so the run could report and
+# release the lock while a killable `rm` was still running). So the read ends before the reporter only when the reporter is
+# itself stuck in a builtin, which never happens, or when its `rm` is left by `timeout` in uninterruptible I/O (left to
+# init, as before). Older notes that say 65 s mean this read.
+# `release` returns 0 only when the reporter printed `x0`; otherwise it returns 1 with RELFAIL set. RELFAIL is set before the
+# reporter is forked and cleared only on `x0` (Codex PR498-r3), so a release that bash abandons is still one failed try.
+# Design note "The release is recorded as failed before bash forks for it" (Codex PR498-r3): when `fork` fails, bash 5.2 retries
+# with sleeps of 1, 2, 4 and 8 s (`make_child`, FORKSLEEP_MAX 16) and then throws to top level: the non-interactive shell
+# abandons the current command and the run, and runs the EXIT trap (a trap abandoned the same way ends the shell). So:
+# - an abandoned tail release reaches the EXIT trap with RELFAIL already set, which prints `sandboxd-install-release-failed`
+#   without trying again, as for any failed tail release;
+# - the release holds the lock at most 15 s longer than the 120 s read (no reporter exists during the retry, so nothing of
+#   the run's is left running); each later external step (`say`) has its own bound plus the same retry; then the shell exits
+#   and the lock is released;
+# - recorded limit: an EXIT-trap release abandoned this way prints no line, as every line of the installer is written by an
+#   external `timeout printf` (`say`), which needs a fork too; under process exhaustion the installer can print nothing, and
+#   its exit status (not 0) is the only report. Nothing is left running and the lock is released.
+# Design note "Nothing the reporter does after `go` is unbounded, and `go` is withheld unless the reporter was ready in time"
+# (Codex PR498-r5, after the review-round limit on #498): the reporter's /proc/self/fd listing is a filesystem step with no
+# bound of its own, and it ran after `go`, inside the 120 s read, so a stalled listing could hold the run past it. Now:
+# - The reporter does all its descriptor work before `go`: it closes fds 8, 9 and the trap's stderr fd, opens fd 3 on
+#   /dev/null (the later stdin of `timeout`, `env` and `rm`), lists /proc/self/fd and fails closed with `nofd` unless the
+#   list shows exactly fds 0 to 3 kept, closes every other fd, and only then prints `r` and waits for `go`.
+# - This shell waits for `r` with a builtin `read -t 10` on its copy of the pipe; only a reporter that printed `r` in time
+#   gets `go`. A reporter that is late, or prints anything else, never gets `go`: the release fails closed (RELFAIL stays
+#   set, `release-failed` is printed) and nothing is removed, since a reporter that becomes ready later reads end-of-file
+#   once this shell exits, or a line other than `go`, and exits without starting anything.
+# - After `go` the reporter makes only builtin steps (the dup `exec <&3 3<&-`, which opens no path) and the two bounded
+#   steps (the removal's stdout is now a dup of fd 2, already /dev/null, instead of an open of /dev/null), whose worst case with bash's fork retries is the 108 s above. So every step of the release is bounded: at most
+#   15 s of fork retries for the reporter, 10 s before `go` (the reporter holds neither the lock nor the caller's stderr by
+#   then) and 120 s after it, so the release holds the lock at most 145 s (pre-review low 1; older notes' "135 s" and
+#   "15 s longer than the 120 s read" predate the 10 s ready wait). `trap '' PIPE` above is not scoped by the group: PIPE
+#   stays ignored for the rest of the run, so a later `say` into a broken pipe fails with EPIPE (still `|| true`; low 2).
+# Design note "The reporter reads the listing with a bound of its own, never by waiting for end-of-file" (Codex PR499-r1):
+# a command substitution waits for end-of-file on its pipe, and a `find` left in uninterruptible I/O after `timeout`'s
+# KILL keeps that pipe's write end open, so `$(...)` could hold the reporter past its 108 s. The listing now runs in a
+# coproc of the reporter's own (`_sbd_L`), as `timeout -s KILL -k 1 3 find ...` followed by its status line `e<n>`, and
+# the reporter reads it with one builtin `read -d '' -t 5` (end-of-file or 5 s, whichever comes first; no path is opened,
+# the pipe comes from bash). The listing proves the release only when the read ends with the line `e0` (so `find` exited
+# 0 and everything it printed was read); a failed or partial listing, or a read that times out before the line `e0`
+# was read, is `x1` (pre-review low 1 of PR499-r2: a read that times out after `e0` keeps the complete listing and proves). Worst case after `go`: 15 s +
+# 59 s for the removal, 15 s of fork retries for the listing's coproc and the 5 s read, at most 94 s, inside the 120 s
+# read. A `find` stuck in uninterruptible I/O is left to init holding nothing of the run's, as a stuck `rm` is.
+# Design note "No coproc can end before its pipe ends are duplicated" (Codex PR499-r2): bash reaps a finished coproc and
+# closes its `NAME[0]`/`NAME[1]` between any two commands, so a coproc that may finish on its own before the reader dups
+# its read end (the listing could print `e0` and exit at once) can turn a proved release into an empty read and a false
+# `x1`. Every coproc of the release therefore waits for `go` on its stdin before doing anything that can end it: the
+# reporter (`_sbd_r`, since PR498-r5) and now the listing (`_sbd_L`). Its reader dups both ends once, with defaults, then
+# writes `go` to its own copy, closes that copy and reads only from its own copy of the read end, so a reap after the dups
+# changes nothing. A coproc whose ends were already gone (the dup fails) is never sent `go`; it reads end-of-file when
+# the reporter exits and ends without starting `find`, and the release is `x1` (fails closed, as before). The bounds are
+# unchanged: the listing's `timeout` starts only after `go`, and the reporter's read of it is still the 5 s builtin read.
+# Recorded limit (pre-review low 3): under process exhaustion the listing's fork of `timeout` after `go` can be delayed by
+# bash's retries (up to 15 s), past the 5 s read, so a release that worked reports `x1` (`release-failed`): a false
+# failure that fails closed and stays inside every bound, never a false success.
+# Design note "The removal's bound starts before `go`" (Codex PR499-r3, after the review-round limit on #499; M3.1): the
+# removal is launched as the coproc `_sbd_R` under `timeout -s KILL -k 1 68` before the reporter prints `r`; its `sh` says
+# it is ready (so the timer runs) and execs `rm` only after the reporter passes `go` on. `env --ignore-signal` runs
+# before `sh` (the ignored dispositions survive both execs), so `sh` and then `rm` stay `timeout`'s direct child and the
+# script has no `exec env` (AT16v). A stalled exec after `go`
+# is inside a timer that already runs and ends before the trap shell's 120 s read (the reporter reads the removal's status
+# with `read -t 75`; then at most 15 s of fork retries and the 5 s listing read: 95 s), and a KILL pending when the exec
+# returns ends it before `rm` runs, so no removal can begin after the run has reported and unlocked. A removal coproc whose
+# reporter never got `go` reads end-of-file and ends. Older notes' "`timeout -s KILL -k 1 58`" and "59 s" mean this step
+# (now 68 s, within 69 s), and their worst cases after `go` (63 s, 94 s, 108 s) are superseded by the 95 s above; the
+# trap shell's 120 s read, its 10 s ready wait and the 145 s lock bound are unchanged (the reporter's 8 s wait for the
+# removal's `r` comes before its own `r`, inside the 10 s; a late one fails closed).
+# The descriptors these older notes give (`timeout`, `env` and `rm` on fds 0 to 2 of /dev/null; fd 3 as their later
+# stdin) are superseded too: the removal coproc closes fd 3, its `timeout` (and `env` and `sh` before their execs) holds
+# that coproc's two pipe ends and fd 2 on /dev/null, and `rm` alone holds fds 0 to 2 on /dev/null (pre-review lows).
+# Recorded limit (pre-review low 3): GNU `timeout` arms its timer in the parent after `fork`, so the child can print `r`
+# and the reporter forward `go` a scheduling tick before the timer runs; nothing blocks in that window, so it is a CPU
+# scheduling delay, not an unbounded step.
+release() {
+  # Pre-review of the PR492-r1 fix (low 1): a run that failed before its build directory was made has nothing to release.
+  if [ -z "$STAGE" ]; then return 0; fi
+  _sbd_x=1
+  _sbd_q=""
+  # Codex PR498-r3, design note "The release is recorded as failed before bash forks for it": bash retries a failed `fork`
+  # (sleeps of 1, 2, 4 and 8 s) and then abandons the whole run and exits (measured on bash 5.2.21: the EXIT trap runs, and
+  # a trap abandoned the same way ends the shell), so nothing after `coproc` may be needed to record the failure.
+  RELFAIL=1
+  {
+    trap '' PIPE
+    coproc _sbd_r {
+      exec 8>&- 9>&-
+      if [ -n "${_sbd_err-}" ]; then exec {_sbd_err}>&-; fi
+      exec 3</dev/null
+      _sbd_c=""
+      _sbd_k=""
+      for _sbd_f in /proc/self/fd/*; do
+        _sbd_f="${_sbd_f##*/}"
+        case "$_sbd_f" in 0 | 1 | 2 | 3) _sbd_k="$_sbd_k$_sbd_f" ;; "" | *[!0-9]*) ;; *) _sbd_c="$_sbd_c $_sbd_f>&-" ;; esac
+      done
+      if [ "$_sbd_k" != 0123 ]; then printf 'nofd\n'; exit 0; fi
+      eval "exec 8>&- 9>&-$_sbd_c"
+      coproc _sbd_R { exec 3<&-; timeout -s KILL -k 1 68 env --ignore-signal=INT,TERM,HUP sh -c 'printf "r\n"; IFS= read -r _sbd_g || exit 1; [ "$_sbd_g" = go ] || exit 1; exec rm -rf -- "$1" </dev/null >&2' sh "$STAGE"; printf 'e%d\n' "$?"; }
+      _sbd_t=""
+      _sbd_l=""
+      if [ -n "${_sbd_R[0]-}" ] && [ -n "${_sbd_R[1]-}" ] && exec {_sbd_t}<&"${_sbd_R[0]-}" && exec {_sbd_l}>&"${_sbd_R[1]-}" && read -r -t 8 -u "$_sbd_t" _sbd_g && [ "$_sbd_g" = r ]; then
+        printf 'r\n'
+      else
+        printf 'nofd\n'
+        exit 0
+      fi
+      read -r _sbd_g || exit 0
+      [ "$_sbd_g" = go ] || exit 0
+      exec <&3 3<&-
+      _sbd_o=""
+      _sbd_g=1
+      printf 'go\n' >&"$_sbd_l"
+      exec {_sbd_l}>&-
+      if read -r -t 75 -u "$_sbd_t" _sbd_o && [ "$_sbd_o" = e0 ]; then _sbd_g=0; fi
+      exec {_sbd_t}<&-
+      _sbd_o=""
+      _sbd_f="${STAGE%/*}"
+      if [ "$_sbd_g" = 0 ]; then
+        coproc _sbd_L { read -r _sbd_g || exit 0; [ "$_sbd_g" = go ] || exit 0; timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print; printf 'e%d\n' "$?"; }
+        _sbd_k=""
+        if [ -n "${_sbd_L[0]-}" ] && [ -n "${_sbd_L[1]-}" ] && exec {_sbd_q}<&"${_sbd_L[0]-}" && exec {_sbd_k}>&"${_sbd_L[1]-}"; then
+          printf 'go\n' >&"$_sbd_k"
+          exec {_sbd_k}>&-
+          # Codex PR500-r1 (low): a read that timed out proves nothing, even if what it got so far ends in `e0` (a name
+          # ending in a newline and `e0` could supply that suffix); only end-of-file (status 1) keeps the listing.
+          if IFS= read -r -d '' -t 5 -u "$_sbd_q" _sbd_o; then :; elif [ "$?" -gt 128 ]; then _sbd_o=""; fi
+        fi
+      fi
+      case "$_sbd_o" in *$'\n'e0$'\n') _sbd_o="${_sbd_o%$'\n'e0$'\n'}" ;; *) _sbd_o="" ;; esac
+      if [ "$_sbd_g" = 0 ] && [ -n "$_sbd_o" ] && [ "${_sbd_o%%$'\n'*}" = "$_sbd_f" ]; then
+        case $'\n'"$_sbd_o"$'\n' in *$'\n'"$STAGE"$'\n'*) printf 'x1\n' ;; *) printf 'x0\n' ;; esac
+      else printf 'x1\n'; fi
+    }
+    # Codex PR498-r1: bash may reap the reporter and unset `_sbd_r` between any two commands, so the array is expanded
+    # only with a default and only to dup both ends once; `go` is written to this shell's own copy (`_sbd_k`, otherwise
+    # unused outside the reporter). A vanished reporter fails a dup or the read, so the release is reported as unproved.
+    _sbd_k=""
+    if [ -n "${_sbd_r[0]-}" ] && [ -n "${_sbd_r[1]-}" ] && exec {_sbd_q}<&"${_sbd_r[0]-}" && exec {_sbd_k}>&"${_sbd_r[1]-}"; then
+      _sbd_l=""
+      if read -r -t 10 -u "$_sbd_q" _sbd_l && [ "$_sbd_l" = r ]; then
+        printf 'go\n' >&"$_sbd_k"
+        _sbd_l=""
+        if read -r -t 120 -u "$_sbd_q" _sbd_l && [ "$_sbd_l" = x0 ]; then _sbd_x=0; fi
+      fi
+    fi
+    [ -z "$_sbd_k" ] || exec {_sbd_k}>&-
+    [ -z "$_sbd_q" ] || exec {_sbd_q}<&-
+  } 2>/dev/null
+  if [ "$_sbd_x" = 0 ]; then
+    RELFAIL=""
+    STAGE=""
+    return 0
+  fi
+  return 1
+}
 cleanup() {
   # Pre-review of the #442 replacement (low 2): signals are ignored first, before anything else the EXIT trap does.
   trap '' INT TERM HUP
@@ -374,12 +591,19 @@ cleanup() {
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
   # Design note "No line the installer prints can block" (pre-review low): the group's fd 2 also takes the shell's own
   # job-status line if `rm` alone is killed, which would otherwise be a blocking write with the signals ignored.
-  # w3-b2b-1a-i-a: the installing run's build-directory release is the staging run's AT16s removal; the bounded release
-  # is w3-b2b-1a-i-b's (design note "The trap shell never blocks on the removal", M3.1).
+  # w3-b2b-1a-i-b (AT16w-1a-i-b): in the installing run every removal of the build directory is `release` above, bounded
+  # and reported (design note "The trap shell makes no unbounded step and signals no process by number", M3.1). A release the tail already tried and could not prove is not tried again (one bound
+  # per run); only its fixed line is printed, after the run's own.
+  if [ "$MODE" = install ]; then
+    if [ -z "$RELFAIL" ] && release; then return 0; fi
+    say "sandboxd-install-release-failed"
+    return 0
+  fi
   [ -z "$STAGE" ] || { rm -rf "$STAGE"; } 2>/dev/null
 }
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
 STAGE=""
+RELFAIL=""
 BUILD=""
 trap cleanup EXIT
 # Pre-review 3 (medium), design note "The live catalogue's names never move": each install tags its images under a tag of
@@ -528,7 +752,14 @@ BUILD=""
 # Same design note (Codex PR442-r3): the last removal, like the EXIT trap's, runs with INT, TERM and HUP ignored (and so
 # ignored in `rm` too), so no signal can leave half a build directory; from here the run only reports and exits 0.
 trap '' INT TERM HUP
-{ rm -rf "$STAGE"; } 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
+# w3-b2b-1a-i-b, design note "Every removal in the installing run is the bounded release" (Codex PR492-r1 (2)): in the
+# installing run this checked removal is `release` (bounded at 68 s by `timeout` inside the 120 s read, judged by the reporter's `x0` and the
+# absence check), and any failure of it is `cleanup`; the staging run keeps its AT16s removal.
+if [ "$MODE" = install ]; then
+  release || fail cleanup
+else
+  { rm -rf "$STAGE"; } 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
+fi
 STAGE=""
 # M3.1 w3-b2b-1a-i (AT16w-1a-i-a), design note "The installing run ends only after the staging run's proved release"
 # (Codex PR488-r3 (1), after the review-round limit on #488): the installing run ends here, before anything is published,
