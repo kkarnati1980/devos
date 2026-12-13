@@ -135,14 +135,15 @@ exec ${REAL_DIRNAME} "$@"
   // STDOUT=full (Codex PR444-r1): stdout is a pipe whose reader stays open but never reads, filled before the installer runs.
   // ENV_AT_EXEC (pre-review of #447, low 3): variables given only to the installer's own shell (the harness's wrapper shell
   // must not trace its own commands onto a full pipe): `NAME=value ...`.
-  // ARGS (w3-b2b-1): the installer's arguments (`["--install"]` for the installing run); none is the staging run.
+  // ARGS (w3-b2b-1): the installer's arguments (`["--install"]` for the installing run); none is the staging run. Codex
+  // PR488-r3 (low): the full-pipe wrappers pass them on too (`"$@"`).
   const { STDOUT, ENV_AT_EXEC, ARGS = [], ...rest } = env;
   // STDOUT=full-stderr: the same for stderr (and so for fd 8, which the installer duplicates from it).
   const wrap =
     STDOUT === "full"
-      ? 'exec 1> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero 2>/dev/null & sleep 1; exec bash "$0"'
+      ? 'exec 1> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero 2>/dev/null & sleep 1; exec bash "$0" "$@"'
       : STDOUT === "full-stderr"
-        ? 'exec 2> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero >&2 2>/dev/null & sleep 1; exec bash "$0"'
+        ? 'exec 2> >(exec sleep 30 >/dev/null 2>&1); head -c 300000 /dev/zero >&2 2>/dev/null & sleep 1; exec bash "$0" "$@"'
         : null;
   const execWrap = ENV_AT_EXEC && wrap ? wrap.replace('exec bash "$0"', `exec env ${ENV_AT_EXEC} bash "$0"`) : wrap;
   const r = spawnSync(REAL_BASH, execWrap ? ["-c", execWrap, SCRIPT, ...ARGS] : [SCRIPT, ...ARGS], {
@@ -1735,4 +1736,27 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, AT16s, Codex PR486-r2 (3)): the group lookup is
   assert.deepEqual(run("stage", { GETENT_RC: "1" }), { out: "ok", calls: ["getent group devos-sandbox", "groupadd --system devos-sandbox"] });
   assert.deepEqual(run("stage", { GETENT_RC: "0" }), { out: "ok", calls: ["getent group devos-sandbox"] });
   assert.ok(!/timeout/.test(block.split("\n").find((l) => l.includes("getent") && !l.includes("ix ")) ?? ""), "no time limit in the staging run");
+});
+
+test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR488-r3 (1)): `--install` stops `install-unfinished` only after the staging run's checked release; a release that fails is `cleanup`", { timeout: 120_000 }, () => {
+  // FAIL_RMI: the release's `rmi` fails; the installing run reports `cleanup`, as the staging run does, never only the
+  // expected `install-unfinished`.
+  for (const [label, env, want] of [
+    ["a failed rmi", { FAIL_RMI: "1" }, "sandboxd-install-failed cleanup\n"],
+    ["a good release", {}, "sandboxd-install-failed install-unfinished\n"],
+  ]) {
+    const st = setup(env);
+    const s = install(env);
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, want, label);
+    if (want.includes("cleanup")) assert.equal(st.r.stderr, want, `${label}: the staging run reports the same`);
+  }
+  // By source: `install-unfinished` comes after the staging run's checked `rmi`, removal and absence check.
+  const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8").split("\n");
+  const at = (re) => src.findIndex((l) => re.test(l));
+  const unfinished = at(/^  fail install-unfinished$/);
+  assert.ok(unfinished > at(/^d 60 rmi .*\|\| fail cleanup$/) && unfinished > at(/^\{ rm -rf "\$STAGE"; \} 2>\/dev\/null && \[ ! -e "\$STAGE" \] \|\| fail cleanup$/));
+  // Codex PR488-r3 (low): a full stdout pipe still runs the installing run.
+  const f = install({ STDOUT: "full" });
+  assert.equal(f.r.stderr, "sandboxd-install-failed install-unfinished\n");
 });

@@ -523,13 +523,6 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 # this run staged is proved gone: this run's three tags removed by one `rmi` that exits 0 (while the empty client
 # configuration in the staging directory still exists), then the staging directory removed; otherwise the run fails
 # `cleanup` (and the EXIT trap tries again, best effort). The EXIT trap then has nothing left.
-# M3.1 w3-b2b-1a-i (AT16w-1a-i-a): the installing run ends here, before anything is published, with a fixed reason; the EXIT
-# trap releases this run's tags and its build directory. So a merged 1a-i makes no systemd change and leaves
-# nothing; the transaction (publish, load, proof start, halt) is w3-b2b-1a-ii's, split at the review-round limit on #484.
-if [ "$MODE" = install ]; then
-  fail install-unfinished
-fi
-
 d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || fail cleanup
 BUILD=""
 # Same design note (Codex PR442-r3): the last removal, like the EXIT trap's, runs with INT, TERM and HUP ignored (and so
@@ -537,6 +530,15 @@ BUILD=""
 trap '' INT TERM HUP
 { rm -rf "$STAGE"; } 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
 STAGE=""
+# M3.1 w3-b2b-1a-i (AT16w-1a-i-a), design note "The installing run ends only after the staging run's proved release"
+# (Codex PR488-r3 (1), after the review-round limit on #488): the installing run ends here, before anything is published,
+# with a fixed reason, and only once this run's tags and build directory are proved gone by the same checked steps as the
+# staging run (`rmi` exit 0, the removal and its absence check, each failing `cleanup`). No early exit of the installing
+# run skips a check the staging run makes. So a merged 1a-i makes no systemd change and leaves nothing; the transaction
+# (publish, load, proof start, halt) is w3-b2b-1a-ii's, split at the review-round limit on #484.
+if [ "$MODE" = install ]; then
+  fail install-unfinished
+fi
 # Codex PR444-r1: nothing that can block runs with the signals ignored while the install lock is held. The lock is released
 # first (the run's work is done), and the success line is written by a time-limited external `printf` (as 1b-i-t had it,
 # PR432-r2 (2)), so a full stdout pipe whose reader never reads cannot hold the run or the lock.
