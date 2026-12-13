@@ -656,16 +656,8 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
     if (!/\bprintf\b/.test(bare)) continue;
     // w3-b2a5 (Codex PR473-r1): a sentinel byte written into a command or process substitution the installer itself reads
     // (never to stderr or stdout) is allowed too.
-    // w3-b2b-1 (the installing run): a sentinel after a read in `$(… && printf x)`, a status byte in `$(…; printf 'x%d' "$?")`
-    // or `$(…; printf ' %d' "$?")`, `live`'s answer (only ever read by `$(live)`), the proof's expected cmdline into a pipe
-    // to a time-limited `cmp`, and the proof drop-in into its own temp file: none writes to stderr or stdout.
-    const installRun =
-      /="\$\((timeout --kill-after=10 30 systemctl list-units|fsx readlink -- ).*&& printf x\)" \|\| return 1$/.test(l) ||
-      /; printf '(x| )%d' "\$\?"\)" \|\| return 1$/.test(l) ||
-      l === `  printf '%s %s' "$pid" "$inv"` ||
-      /^  printf '%s\\0%s\\0' "\$NEWB\/node" "\$NEWB\/app\/dist\/sandboxd-main\.js" \| timeout --kill-after=5 10 cmp -s - /.test(l) ||
-      // Codex PR481-r1 (4), w3-b2b-1a: the drop-in text goes into a pipe to a time-limited `sh` that opens the temp file exclusively.
-      /^  \{ printf '\[Service\]\\n.*\| fsx sh -c 'set -C; cat > "\$1"' sh "\$DROPIN_TMP" \\$/.test(l);
+    // w3-b2b-1 (the installing run): since Codex PR501-r1 its reads, the proof's expected cmdline and the proof drop-in are
+    // all \`bx\`'s (allowed below by exact line); none writes to stderr or stdout.
     // w3-b2b-1a-i-b (AT16w-1a-i-b): the release's `go` line and the reporter coproc's one status line are written only into
     // the release's own pipe, which is empty when written and read by the trap shell (never stderr or stdout).
     const releasePipe = [
@@ -694,7 +686,7 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
       // The proof's expected cmdline, written by \`bx\`'s \`sh\` into its own pipe to \`cmp\`, and the proof drop-in into its own temp file.
       `  bx 10 sh -c 'printf "%s\\0%s\\0" "$1/node" "$1/app/dist/sandboxd-main.js" | cmp -s - "$2"' sh "$NEWB" "$PROC/$pid/cmdline"`,
     ].includes(l) || /^  \{ fsx sh -c 'set -C; printf "\[Service\]\\n.*> "\$1"' sh "\$DROPIN_TMP" "\$NEWB" \\$/.test(l);
-    assert.ok(releasePipe || installRun || /\$\(ix realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l), l);
+    assert.ok(releasePipe || /\$\(ix realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l), l);
   }
   // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
   const calls = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\bdigest ghcr/.test(l));
@@ -819,7 +811,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${exe@a}${execs@a}${f@a}${i@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${policy@a}${until_s@a}${BUILD_GONE@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1911,7 +1903,8 @@ test("w3-b2b-1a (AT16w-1a, Codex PR481-r3 (1)): by source, no name is learned fr
   assert.ok(!/\bmktemp\b/.test(src), "no mktemp");
   assert.match(src, /\n  UNIT_TMP="\$UNIT\.\$BUILD\.tmp"\n  \{ fsx sh -c 'set -C; cat -- "\$1" > "\$2"' sh /);
   assert.match(src, /\n  DROPIN_TMP="\$DROPIN\.\$BUILD\.tmp"\n/);
-  assert.match(src, /\| fsx sh -c 'set -C; cat > "\$1"' sh "\$DROPIN_TMP"/);
+  // Codex PR501-r1: the drop-in is written by \`bx\`'s own \`sh\`, still exclusively (\`set -C\`) into the recorded temp name.
+  assert.match(src, /\n  \{ fsx sh -c 'set -C; printf "\[Service\]\\n[^']*" "\$2" "\$2" > "\$1"' sh "\$DROPIN_TMP" "\$NEWB" \\\n/);
 });
 
 test("w3-b2b-1a-i (AT16w-1a-i-a): an argument other than exactly `--install` fails `setup` with nothing made", { timeout: 60_000 }, () => {
@@ -2506,7 +2499,7 @@ test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r1 (2)): a `stat` that leaves its outp
   // The launcher closes without an answer, so the run fails `start-unanswered` and the halt's first read is `ours`'s
   // \`stat\`, which exits but leaves a child holding its stdout for 200 s. A \`$(...)\` read would wait for that child.
   const t0 = Date.now();
-  const s = install({ SD_NOANSWER: "1", STAT_HOLD: "1" });
+  const s = install({ SD_NOANSWER: "1", STAT_HOLD: "1", LIMIT_MS: 100_000 });
   const ms = Date.now() - t0;
   assert.equal(s.r.status, 1);
   assert.ok(existsSync(path.join(s.dir, "sd/stat-held")), "the held stat ran");
@@ -2600,7 +2593,9 @@ test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (4)): by source, every filesystem comman
     const bare = l.replace(/\bfsx (mkdir|mktemp|install|stat|ln|mv|rm|rmdir|chmod|tee|readlink)\s/g, "").replace('[ "$MODE" = install ]', "");
     assert.ok(!CMD.test(bare), l);
   }
-  assert.match(src, /\nfsx\(\) \{ timeout --kill-after=5 30 "\$@"; \}\n/);
+  // Codex PR501-r1: \`fsx\` is \`bx\`, whose command runs under \`timeout -s KILL -k 1\` and is read with a bound.
+  assert.match(src, /\nfsx\(\) \{ bx 30 "\$@"; \}\n/);
+  assert.match(src, /timeout -s KILL -k 1 "\$bn" "\$@" 2>\/dev\/null <\/dev\/null/);
   assert.ok(!/\bsc disable\b/.test(src), "the halt sends no disable");
 });
 
