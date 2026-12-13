@@ -127,9 +127,10 @@ exec ${REAL_DIRNAME} "$@"
   // KILL_AT_RM (Codex PR442-r3): every `rm` of a build directory first sends SIGTERM to the installer and to itself (a
   // process-group signal reaching the removal too), then runs the real rm. An `rm` the installer runs with the signal
   // ignored survives it; one run with the signal at its default dies before removing anything.
-  // FAIL_RM_BUILD (Codex PR491-r1 (1)): the build directory's removal exits 1. KEEP_RM_BUILD: it exits 0 but leaves the
-  // directory in place, so only the absence check can catch it.
-  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*) [ -n "$FAIL_RM_BUILD" ] && exit 1; [ -n "$KEEP_RM_BUILD" ] && exit 0 ;; esac\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
+  // w3-b2b-1a-i-b (AT16w-1a-i-b): FD_LOG records the build-directory removal's own descriptors (and the caller's stderr, as
+  // the installer's fd 8 names it); SLOW_RM makes it take 2 s; FAIL_RM_BUILD makes it fail; KEEP_RM_BUILD (Codex PR491-r1 (1)) exits 0 but leaves the directory; RM_HANG (a file) makes it never end
+  // (it writes its pid there and becomes a \`sleep\` that keeps every descriptor the removal had).
+  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*) [ -n "$FD_LOG" ] && { for f in /proc/$$/fd/*; do echo "rm \${f##*/} $(readlink "$f")"; done; echo "caller $(readlink /proc/$PPID/fd/8)"; } >> "$FD_LOG"; [ -n "$SLOW_RM" ] && ${REAL_SLEEP} 2; [ -n "$RM_HANG" ] && { echo $$ > "$RM_HANG"; exec ${REAL_SLEEP} 600; } ;; esac\nif [ -n "$FAIL_RM_BUILD" ]; then case "$*" in *"/builds/i-"*) exit 1 ;; esac; fi\nif [ -n "$KEEP_RM_BUILD" ]; then case "$*" in *"/builds/i-"*) exit 0 ;; esac; fi\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
   for (const f of ["docker", "getfacl", "systemctl", "busctl", "mkdir", "realpath", "dirname", "rm"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
@@ -139,7 +140,8 @@ exec ${REAL_DIRNAME} "$@"
   // must not trace its own commands onto a full pipe): `NAME=value ...`.
   // ARGS (w3-b2b-1): the installer's arguments (`["--install"]` for the installing run); none is the staging run. Codex
   // PR488-r3 (low): the full-pipe wrappers pass them on too (`"$@"`).
-  const { STDOUT, ENV_AT_EXEC, ARGS = [], ...rest } = env;
+  // LIMIT_MS (w3-b2b-1a-i-b): a longer limit for the one case whose release waits out its own 60 s deadline.
+  const { STDOUT, ENV_AT_EXEC, ARGS = [], LIMIT_MS = SPAWN_LIMIT_MS, ...rest } = env;
   // STDOUT=full-stderr: the same for stderr (and so for fd 8, which the installer duplicates from it).
   const wrap =
     STDOUT === "full"
@@ -150,11 +152,11 @@ exec ${REAL_DIRNAME} "$@"
   const execWrap = ENV_AT_EXEC && wrap ? wrap.replace('exec bash "$0"', `exec env ${ENV_AT_EXEC} bash "$0"`) : wrap;
   const r = spawnSync(REAL_BASH, execWrap ? ["-c", execWrap, SCRIPT, ...ARGS] : [SCRIPT, ...ARGS], {
     encoding: "utf8",
-    timeout: SPAWN_LIMIT_MS,
+    timeout: LIMIT_MS,
     killSignal: "SIGKILL",
     env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: prefix, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl"), ...rest },
   });
-  if (r.error) throw new Error(`installer run did not finish within ${SPAWN_LIMIT_MS} ms (${r.error.code ?? r.error.message}): ${JSON.stringify(env)}`);
+  if (r.error) throw new Error(`installer run did not finish within ${LIMIT_MS} ms (${r.error.code ?? r.error.message}): ${JSON.stringify(env)}`);
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
   const envs = existsSync(`${log}.env`) ? readFileSync(`${log}.env`, "utf8").trim().split("\n") : [];
   return { r, calls, envs, dir, prefix, root: path.join(prefix, "root/.devos/sandbox") };
@@ -733,7 +735,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_t@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WAKE@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_e@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_l@a}${_sbd_o@a}${_sbd_p@a}${_sbd_q@a}${_sbd_rd@a}${_sbd_s@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1319,7 +1321,8 @@ function assignedNames(src) {
   };
   for (const m of code.matchAll(/(?:^|[;{( ]|local |declare [-a-z]* )([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=/gm)) if (!quoted(m)) names.add(m[1]);
   for (const m of code.matchAll(/\{([A-Za-z_][A-Za-z0-9_]*)\}[<>]/g)) names.add(m[1]);
-  for (const m of code.matchAll(/(?:\bfor|\bread(?: -[a-z]+)*) +([A-Za-z_][A-Za-z0-9_]*)/g)) names.add(m[1]);
+  // w3-b2b-1a-i-b: `read`'s options may take a value (`-t 1`, `-u "$fd"`); the name is the first word after them.
+  for (const m of code.matchAll(/(?:\bfor|\bread(?: -[a-z]+(?: (?:[0-9]+|"\$[A-Za-z_][A-Za-z0-9_]*"))?)*) +([A-Za-z_][A-Za-z0-9_]*)/g)) names.add(m[1]);
   for (const m of code.matchAll(/\bunset -v((?: +[A-Za-z_][A-Za-z0-9_]*)+)/g)) for (const n of m[1].trim().split(/ +/)) names.add(n);
   for (const w of ["local", "declare"]) names.delete(w);
   return [...names].sort();
@@ -1744,18 +1747,20 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, AT16s, Codex PR486-r2 (3)): the group lookup is
 test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR488-r3 (1)): `--install` stops `install-unfinished` only after the staging run's checked release; a release that fails is `cleanup`", { timeout: 120_000 }, () => {
   // FAIL_RMI: the release's `rmi` fails; the installing run reports `cleanup`, as the staging run does, never only the
   // expected `install-unfinished`.
-  for (const [label, env, want] of [
+  for (const [label, env, want, stageWant] of [
     ["a failed rmi", { FAIL_RMI: "1" }, "sandboxd-install-failed cleanup\n"],
     // Codex PR491-r1 (1): a build-directory removal that fails, or that exits 0 but leaves the directory, is `cleanup` too.
-    ["a failed build-directory removal", { FAIL_RM_BUILD: "1" }, "sandboxd-install-failed cleanup\n"],
-    ["a removal that leaves the build directory", { KEEP_RM_BUILD: "1" }, "sandboxd-install-failed cleanup\n"],
+    // w3-b2b-1a-i-b (AT16w-1a-i-b): in `--install` the EXIT trap's bounded release then fails too (the directory is still
+    // there), so its own line follows; the staging run keeps its AT16s removal and prints only `cleanup`.
+    ["a failed build-directory removal", { FAIL_RM_BUILD: "1" }, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n", "sandboxd-install-failed cleanup\n"],
+    ["a removal that leaves the build directory", { KEEP_RM_BUILD: "1" }, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n", "sandboxd-install-failed cleanup\n"],
     ["a good release", {}, "sandboxd-install-failed install-unfinished\n"],
   ]) {
     const st = setup(env);
     const s = install(env);
     assert.equal(s.r.status, 1, label);
     assert.equal(s.r.stderr, want, label);
-    if (want.includes("cleanup")) assert.equal(st.r.stderr, want, `${label}: the staging run reports the same`);
+    if (want.includes("cleanup")) assert.equal(st.r.stderr, stageWant ?? want, `${label}: the staging run reports cleanup too`);
   }
   // By source: `install-unfinished` comes after the staging run's checked `rmi`, removal and absence check.
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8").split("\n");
@@ -1769,4 +1774,89 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR488-r3 (1)): `--install` stops `install
   // Codex PR488-r3 (low): a full stdout pipe still runs the installing run.
   const f = install({ STDOUT: "full" });
   assert.equal(f.r.stderr, "sandboxd-install-failed install-unfinished\n");
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// M3.1 w3-b2b-1a-i-b (AT16w-1a-i-b), design note "The trap shell never blocks on the removal": the installing run's
+// bounded, reported release of its build directory and its wake FIFO.
+const releaseBody = () => {
+  const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
+  return src.slice(src.indexOf('  if [ "$MODE" = install ] && [ -n "$WAKE" ]; then'), src.indexOf("    return 0\n  fi\n")).split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+};
+
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a staging failure or `install-unfinished` releases the build directory and the FIFO through the signal-ignoring removal", { timeout: 120_000 }, () => {
+  // KILL_AT_RM sends SIGTERM to the removal's parent (the installer's own EXIT trap shell, which ignores it) and to the
+  // removal itself (which inherits it ignored), so the removal still empties `builds`.
+  const s = install({ FAIL: "build", KILL_AT_RM: "1" });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\n");
+  assert.deepEqual(readdir(path.join(s.root, "builds")), [], "the build directory and the FIFO are removed");
+  const u = install({ KILL_AT_RM: "1" });
+  assert.equal(u.r.stderr, "sandboxd-install-failed install-unfinished\n");
+  assert.deepEqual(readdir(path.join(u.root, "builds")), []);
+  // One `rm` for both paths, the trap shell's own child: no `timeout`, `sh -c` or watchdog between them.
+  const body = releaseBody();
+  assert.match(body, /eval "rm -rf -- \\\$\{STAGE:\+\\"\\\$STAGE\\"\} \\"\\\$WAKE\\" <\/dev\/null >&\$_sbd_q 2>\/dev\/null 8>&- 9>&-\$_sbd_c &"/);
+  assert.ok(!/\btimeout\b|sh -c|\bsleep\b|wait -n/.test(body), "no process between the trap shell and rm, and no watchdog");
+  // The staging run makes no FIFO and keeps its AT16s removal.
+  const st = setup({ FAIL: "build" });
+  assert.equal(st.r.stderr, "sandboxd-install-failed build-launcher\n");
+  assert.ok(!st.calls.some((c) => /mkfifo/.test(c)));
+});
+
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r1 (2)): a removal that fails prints `sandboxd-install-release-failed` after the run's own line", { timeout: 60_000 }, () => {
+  // After staging, the staging run's checked removal fails first (`cleanup`, PR488-r3), then the EXIT trap's release.
+  const s = install({ FAIL_RM_BUILD: "1" });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
+  assert.equal(readdir(path.join(s.root, "builds")).length, 2, "what it could not remove is still there, and said so");
+  const f = install({ FAIL: "build", FAIL_RM_BUILD: "1" });
+  assert.equal(f.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
+  // The staging run keeps its AT16s removal (no new line).
+  const st = setup({ FAIL: "build", FAIL_RM_BUILD: "1" });
+  assert.equal(st.r.stderr, "sandboxd-install-failed build-launcher\n");
+});
+
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1)): a slow removal is waited for and judged by its own end", { timeout: 60_000 }, () => {
+  const w = install({ SLOW_RM: "1" });
+  assert.equal(w.r.stderr, "sandboxd-install-failed install-unfinished\n");
+  assert.deepEqual(readdir(path.join(w.root, "builds")), []);
+  const body = releaseBody();
+  // `wait` is called only after `read` saw end-of-file (status 1) on the FIFO whose only writer is `rm`.
+  assert.match(body, /read -r -t 1 -u "\$_sbd_rd" _sbd_l\n\s*_sbd_s=\$\?\n\s*if \[ "\$_sbd_s" -eq 1 \]; then wait "\$_sbd_p"; _sbd_x=\$\?; break; fi\n/);
+  assert.equal((body.match(/\bwait\b/g) || []).length, 1, "no other wait");
+  assert.match(body, /_sbd_e=\$\(\(SECONDS \+ 60\)\)/);
+});
+
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r3): a removal that never ends is killed at the deadline, never waited for, and reported", { timeout: 120_000 }, () => {
+  const t0 = Date.now();
+  const pidFile = path.join(mkdtempSync(path.join(os.tmpdir(), "devos-rmhang-")), "pid");
+  // A staging failure, so the build directory's only removal is the EXIT trap's release.
+  const s = install({ FAIL: "build", RM_HANG: pidFile, LIMIT_MS: 100_000 });
+  const took = Date.now() - t0;
+  assert.equal(s.r.status, 1, s.r.stderr);
+  assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
+  assert.ok(took >= 55_000 && took < 90_000, `bounded at about 60 s: ${took} ms`);
+  // The killed `sleep` is gone, so nothing of the run's is left running.
+  const pid = readFileSync(pidFile, "utf8").trim();
+  assert.match(pid, /^[0-9]+$/);
+  assert.ok(!existsSync(`/proc/${pid}`), "no removal left running");
+});
+
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (2)): the removal holds none of the caller's descriptors and not the install lock", { timeout: 60_000 }, () => {
+  const fdLog = path.join(mkdtempSync(path.join(os.tmpdir(), "devos-fd-")), "fds");
+  // A staging failure, so the build directory's only removal is the EXIT trap's release.
+  const s = install({ FAIL: "build", FD_LOG: fdLog });
+  assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\n");
+  const lines = readFileSync(fdLog, "utf8").trim().split("\n");
+  const caller = lines.find((l) => l.startsWith("caller ")).slice("caller ".length);
+  assert.ok(caller.length > 0);
+  const own = lines.filter((l) => l.startsWith("rm "));
+  assert.ok(own.length > 0, lines.join("\n"));
+  for (const l of own) {
+    assert.ok(!l.endsWith(` ${caller}`), lines.join("\n"));
+    assert.ok(!/sandboxd-install\.lock$/.test(l), l);
+  }
+  // Its stdout is the FIFO (its only writer); its stdin and stderr are /dev/null.
+  assert.ok(own.some((l) => /^rm 0 \/dev\/null$/.test(l)), lines.join("\n"));
 });
