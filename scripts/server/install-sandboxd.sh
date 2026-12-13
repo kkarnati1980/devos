@@ -400,7 +400,7 @@ fi
 #   `--kill-after` is set (r2 (1)); the reporter and `rm` ignore TERM, so it would never end. Both steps therefore run as
 #   `timeout -s KILL -k 1 <n>`: a forwarded TERM is followed by KILL to the direct child within 1 s, under GNU and uutils
 #   alike. The removal is `-k 1 58` (it ends within 59 s however `timeout` is signalled), the check `-k 1 3` (within 4 s),
-#   so the release ends within 63 s, leaving 2 s of this shell's 65 s read for the reporter's own steps (pre-review low 5). Each external step is `timeout`'s direct child, since
+#   so the release ends within 63 s, well inside this shell's read (120 s since Codex PR498-r4, which also covers bash's fork retries; pre-review low 5). Each external step is `timeout`'s direct child, since
 #   uutils `timeout -s KILL` kills only that child.
 # - The absence check is no longer a negated file test, which also succeeds when the lookup fails (EIO; r2 (2)). It is a
 #   listing of the build directory's parent by `find -P <parent> -maxdepth 1 -print`; the release is proved only when that
