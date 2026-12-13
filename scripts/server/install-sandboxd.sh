@@ -118,7 +118,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -476,6 +476,13 @@ fi
 # Recorded limit (pre-review low 3): under process exhaustion the listing's fork of `timeout` after `go` can be delayed by
 # bash's retries (up to 15 s), past the 5 s read, so a release that worked reports `x1` (`release-failed`): a false
 # failure that fails closed and stays inside every bound, never a false success.
+# Design note "The removal's bound starts before `go`" (Codex PR499-r3, after the review-round limit on #499; M3.1): the
+# removal is launched as the coproc `_sbd_R` under `timeout -s KILL -k 1 68` before the reporter prints `r`; its `sh` says
+# it is ready (so the timer runs) and execs `env`/`rm` only after the reporter passes `go` on. A stalled exec after `go`
+# is inside a timer that already runs and ends before the trap shell's 120 s read (the reporter reads the removal's status
+# with `read -t 75`; then at most 15 s of fork retries and the 5 s listing read: 95 s), and a KILL pending when the exec
+# returns ends it before `rm` runs, so no removal can begin after the run has reported and unlocked. A removal coproc whose
+# reporter never got `go` reads end-of-file and ends. Older notes' "`timeout -s KILL -k 1 58`" and "59 s" mean this step.
 release() {
   # Pre-review of the PR492-r1 fix (low 1): a run that failed before its build directory was made has nothing to release.
   if [ -z "$STAGE" ]; then return 0; fi
@@ -499,13 +506,25 @@ release() {
       done
       if [ "$_sbd_k" != 0123 ]; then printf 'nofd\n'; exit 0; fi
       eval "exec 8>&- 9>&-$_sbd_c"
-      printf 'r\n'
+      coproc _sbd_R { exec 3<&-; timeout -s KILL -k 1 68 sh -c 'printf "r\n"; IFS= read -r g || exit 1; [ "$g" = go ] || exit 1; exec env --ignore-signal=INT,TERM,HUP rm -rf -- "$1" </dev/null >&2' sh "$STAGE"; printf 'e%d\n' "$?"; }
+      _sbd_t=""
+      _sbd_l=""
+      if [ -n "${_sbd_R[0]-}" ] && [ -n "${_sbd_R[1]-}" ] && exec {_sbd_t}<&"${_sbd_R[0]-}" && exec {_sbd_l}>&"${_sbd_R[1]-}" && read -r -t 8 -u "$_sbd_t" _sbd_g && [ "$_sbd_g" = r ]; then
+        printf 'r\n'
+      else
+        printf 'nofd\n'
+        exit 0
+      fi
       read -r _sbd_g || exit 0
       [ "$_sbd_g" = go ] || exit 0
       exec <&3 3<&-
       _sbd_o=""
       _sbd_g=1
-      if timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >&2; then _sbd_g=0; fi
+      printf 'go\n' >&"$_sbd_l"
+      exec {_sbd_l}>&-
+      if read -r -t 75 -u "$_sbd_t" _sbd_o && [ "$_sbd_o" = e0 ]; then _sbd_g=0; fi
+      exec {_sbd_t}<&-
+      _sbd_o=""
       _sbd_f="${STAGE%/*}"
       if [ "$_sbd_g" = 0 ]; then
         coproc _sbd_L { read -r _sbd_g || exit 0; [ "$_sbd_g" = go ] || exit 0; timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print; printf 'e%d\n' "$?"; }

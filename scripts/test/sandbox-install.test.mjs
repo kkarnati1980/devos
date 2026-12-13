@@ -144,7 +144,8 @@ exec ${REAL_DIRNAME} "$@"
 up() { cut -d' ' -f4 "/proc/$1/stat"; }
 case "$*" in *"/builds/i-"*)
   if [ -n "$FD_LOG" ]; then
-    t=$PPID; w=$(up "$t"); i=$(up "$w")
+    # Codex PR499-r3: \`timeout\`'s parent is the removal coproc, whose parent is the reporter.
+    t=$PPID; w=$(up "$(up "$t")"); i=$(up "$w")
     sh -c 'ls -l "/proc/$1/fd/" > "$2"' fds $$ "$FD_LOG.rm"
     sh -c 'ls -l "/proc/$1/fd/" > "$2"' fds "$t" "$FD_LOG.timeout"
     sh -c 'ls -l "/proc/$1/fd/" > "$2"' fds "$w" "$FD_LOG.reporter"
@@ -663,8 +664,14 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
       `        coproc _sbd_L { read -r _sbd_g || exit 0; [ "$_sbd_g" = go ] || exit 0; timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print; printf 'e%d\\n' "$?"; }`,
       // Codex PR499-r2: the reporter's \`go\` to the listing coproc, written to its own dup of that coproc's write end.
       `          printf 'go\\n' >&"$_sbd_k"`,
-      // Codex PR498-r5: the reporter's `r` (ready) line, written only into the release's pipe.
-      `      printf 'r\\n'`,
+      // Codex PR498-r5: the reporter's `r` (ready) line, written only into the release's pipe; Codex PR499-r3: now sent
+      // only after the removal's own \`sh\` said it is ready under its running \`timeout\`, and \`nofd\` otherwise.
+      `        printf 'r\\n'`,
+      `        printf 'nofd\\n'`,
+      // Codex PR499-r3, design note "The removal's bound starts before \`go\`": the removal coproc's ready line and status
+      // line go only into the reporter's own pipe, and the reporter's \`go\` to it into its own dup of that pipe.
+      `      coproc _sbd_R { exec 3<&-; timeout -s KILL -k 1 68 sh -c 'printf "r\\n"; IFS= read -r g || exit 1; [ "$g" = go ] || exit 1; exec env --ignore-signal=INT,TERM,HUP rm -rf -- "$1" </dev/null >&2' sh "$STAGE"; printf 'e%d\\n' "$?"; }`,
+      `      printf 'go\\n' >&"$_sbd_l"`,
       // Codex PR495-r2 (2): the reporter's one status line goes only into the release's pipe.
       `        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac`,
       `      else printf 'x1\\n'; fi`,
@@ -796,7 +803,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1859,7 +1866,9 @@ const reporterBody = () => {
 };
 // Codex PR495-r2 (1): each step is its \`timeout\`'s direct child with a kill-after, so a TERM sent to \`timeout\` is followed by
 // KILL within 1 s; removal within 59 s, check within 4 s.
-const RELEASE_RM = `if timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >&2; then _sbd_g=0; fi\n      _sbd_f="\${STAGE%/*}"`;
+// Codex PR499-r3, design note "The removal's bound starts before \`go\`": the removal is launched under its running \`timeout\`
+// before \`r\`, and its \`sh\` execs \`rm\` only after \`go\`; its verdict is \`timeout\`'s status line \`e0\`, read with a bound.
+const RELEASE_RM = `printf 'go\\n' >&"$_sbd_l"\n      exec {_sbd_l}>&-\n      if read -r -t 75 -u "$_sbd_t" _sbd_o && [ "$_sbd_o" = e0 ]; then _sbd_g=0; fi\n      exec {_sbd_t}<&-\n      _sbd_o=""\n      _sbd_f="\${STAGE%/*}"`;
 // Codex PR495-r2 (2): absence is proved only by a parent listing that exited 0, starts with the parent and lacks the path.
 // Codex PR499-r1: the listing is read from the reporter's own coproc with a bounded builtin read, never by waiting for
 // end-of-file in a command substitution, and proves only with its status line \`e0\`.
@@ -1889,9 +1898,15 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a s
   // for \`go\` on its stdin before its first external step, and its reader sends \`go\` only after duplicating both ends.
   const body = releaseBody();
   const starts = [...body.matchAll(/coproc (_sbd_[A-Za-z]+) \{/g)];
-  assert.deepEqual(starts.map((m) => m[1]), ["_sbd_r", "_sbd_L"], "the release has exactly the reporter and the listing coprocs");
-  for (const m of starts) {
-    const rest = body.slice(m.index);
+  assert.deepEqual(starts.map((m) => m[1]), ["_sbd_r", "_sbd_R", "_sbd_L"], "the release has exactly the reporter, removal and listing coprocs");
+  // Codex PR499-r3: the removal coproc's first step is its bounding \`timeout\` (the timer must run before \`go\`); its \`sh\`
+  // waits for \`go\` before the exec of \`rm\`, and its reader passes \`go\` on only after it got \`go\` itself.
+  assert.ok(body.includes(`coproc _sbd_R { exec 3<&-; timeout -s KILL -k 1 68 sh -c 'printf "r\\n"; IFS= read -r g || exit 1; [ "$g" = go ] || exit 1; exec env --ignore-signal=INT,TERM,HUP rm -rf -- "$1" </dev/null >&2' sh "$STAGE"; printf 'e%d\\n' "$?"; }`), "the removal coproc");
+  const rDups = 'exec {_sbd_t}<&"${_sbd_R[0]-}" && exec {_sbd_l}>&"${_sbd_R[1]-}"';
+  assert.ok(body.indexOf(rDups) > 0 && body.indexOf(`printf 'go\\n' >&"$_sbd_l"`) > body.indexOf('[ "$_sbd_g" = go ] || exit 0'), "go is passed on only after go");
+  for (const m of starts.filter((x) => x[1] !== "_sbd_R")) {
+    // The removal coproc's launch is excluded: its \`timeout\` must start before \`go\`, and its \`sh\` waits for \`go\` (above).
+    const rest = body.slice(m.index).replace(/coproc _sbd_R \{[^\n]*\n/, "");
     const firstStep = rest.search(/\btimeout\b/);
     const wait = rest.indexOf('read -r _sbd_g || exit 0');
     const isGo = rest.indexOf('[ "$_sbd_g" = go ] || exit 0');
@@ -1975,12 +1990,16 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1), PR492-r2, PR492-r3 (1), (
   const list = first.indexOf("for _sbd_f in /proc/self/fd/*; do");
   const ready = first.indexOf("printf 'r\\n'");
   const go = first.indexOf("read -r _sbd_g || exit 0");
-  assert.ok(list > 2 && ready > list && go === ready + 1, reporter);
+  // Codex PR499-r3: the removal coproc starts (its timer running) between the listing and \`r\`; \`r\` only when its \`sh\`
+  // said it is ready, otherwise \`nofd\` and no \`go\` is ever read.
+  const launch = first.findIndex((l) => l.startsWith("coproc _sbd_R { exec 3<&-; timeout -s KILL -k 1 68 sh -c "));
+  assert.ok(list > 2 && launch > list && ready > launch && go === ready + 5, reporter);
+  assert.deepEqual(first.slice(ready + 1, go), ["else", "printf 'nofd\\n'", "exit 0", "fi"]);
   assert.equal(first[go + 1], '[ "$_sbd_g" = go ] || exit 0');
   assert.equal(first[go + 2], "exec <&3 3<&-");
   const after = first.slice(go + 1).join("\n");
   assert.ok(!/\/proc|\/dev\/|\bfor\b|\bwhile\b|\beval\b|\$\(/.test(after), after);
-  assert.equal((after.match(/\btimeout\b/g) || []).length, 2, after);
+  assert.equal((after.match(/\btimeout\b/g) || []).length, 1, after);
   // This shell sends `go` only after `r` arrived within its 10 s read, and waits 120 s for the status after it.
   const rRead = ownLines.indexOf('if read -r -t 10 -u "$_sbd_q" _sbd_l && [ "$_sbd_l" = r ]; then');
   assert.ok(rRead >= 0 && ownLines[rRead + 1] === "printf 'go\\n' >&\"$_sbd_k\"" && read > rRead + 1, own);
@@ -2079,19 +2098,28 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (2), PR492-r1 (4)): `rm` and `
   assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\n");
   const caller = readFileSync(`${fdLog}.caller`, "utf8").trim();
   assert.ok(caller.length > 0, "the installer's fd 8 was read");
-  assert.match(readFileSync(`${fdLog}.argv`, "utf8"), /^timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- \S+\/builds\/i-\S+ $/m, "rm's parent is the bounding timeout");
+  // Codex PR499-r3: \`rm\` is \`sh\` after its exec (by way of \`env\`), so its parent is still the bounding \`timeout\`.
+  assert.match(readFileSync(`${fdLog}.argv`, "utf8"), /^timeout -s KILL -k 1 68 sh -c .*exec env --ignore-signal=INT,TERM,HUP rm -rf -- "\$1" <\/dev\/null >&2 sh \S+\/builds\/i-\S+ $/m, "rm's parent is the bounding timeout");
   // `ls -l` lines: "... <fd> -> <target>".
   const fds = (who) => readFileSync(`${fdLog}.${who}`, "utf8").split("\n").map((l) => l.match(/ ([0-9]+) -> (.*)$/)).filter(Boolean).map(([, fd, target]) => `${fd} ${target}`);
   const fakeRm = realpathSync(path.join(s.dir, "bin", "rm"));
   // The fake's own script file, which /bin/sh opens to read itself, is the fake's, not the removal's.
   assert.deepEqual(fds("rm").filter((l) => !l.endsWith(` ${fakeRm}`)).sort(), ["0 /dev/null", "1 /dev/null", "2 /dev/null"]);
   // Codex PR495-r1: while `rm` runs, no command substitution is open, so `timeout` and the reporter hold what they did.
-  assert.deepEqual(fds("timeout").sort(), ["0 /dev/null", "1 /dev/null", "2 /dev/null"]);
-  const rep = fds("reporter").sort();
-  assert.equal(rep.length, 3, rep.join("\n"));
+  // Codex PR499-r3: \`timeout\` holds the removal coproc's two pipe ends (its \`sh\` read \`go\` and wrote its ready line
+  // there) and fd 2 on /dev/null; the reporter holds fds 0 and 2 on /dev/null, its pipe as fd 1, and otherwise only pipes
+  // (its read end of the removal coproc, and bash's own ends of it until bash reaps it).
+  const tmo = fds("timeout").sort();
+  assert.equal(tmo.length, 3, tmo.join("\n"));
+  assert.match(tmo[0], /^0 pipe:\[[0-9]+\]$/);
+  assert.match(tmo[1], /^1 pipe:\[[0-9]+\]$/);
+  assert.equal(tmo[2], "2 /dev/null");
+  const rep = fds("reporter").sort((x, y) => Number(x.split(" ")[0]) - Number(y.split(" ")[0]));
+  assert.ok(rep.length >= 4 && rep.length <= 6, rep.join("\n"));
   assert.equal(rep[0], "0 /dev/null");
   assert.match(rep[1], /^1 pipe:\[[0-9]+\]$/);
   assert.equal(rep[2], "2 /dev/null");
+  for (const l of rep.slice(3)) assert.match(l, /^[0-9]+ pipe:\[[0-9]+\]$/, l);
   for (const l of [...fds("rm"), ...fds("timeout"), ...rep]) {
     assert.ok(!l.endsWith(` ${caller}`), l);
     assert.ok(!/sandboxd-install\.lock$/.test(l), l);
@@ -2108,8 +2136,10 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r3 (2)): a reporter that cannot l
   const bin = path.join(dir, "bin");
   mkdirSync(bin);
   const log = path.join(dir, "calls");
+  // Codex PR499-r3: the fake \`timeout\` logs and then runs its command (after \`-s KILL -k 1 <n>\`), so the removal
+  // coproc's \`sh\` can say it is ready and wait for \`go\`; \`env\` and \`rm\` only log.
   for (const f of ["timeout", "rm", "env"]) {
-    writeFileSync(path.join(bin, f), `#!/bin/sh\necho ${f} >> "${log}"\n`);
+    writeFileSync(path.join(bin, f), f === "timeout" ? `#!/bin/sh\necho timeout >> "${log}"\nshift 5\nexec "$@"\n` : `#!/bin/sh\necho ${f} >> "${log}"\n`);
     chmodSync(path.join(bin, f), 0o755);
   }
   const stage = path.join(dir, "stage");
@@ -2128,7 +2158,8 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r3 (2)): a reporter that cannot l
   // `ok`, so the release is not proved (Codex PR495-r1 (2): only the bounded absence check proves it).
   const good = run("/proc/self/fd/*");
   assert.equal(good.stdout, "r\nx1\n", good.stderr);
-  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["timeout", "timeout"]);
+  // The removal's \`timeout\` (started before \`r\`), its \`env\` after \`go\`, then the listing's \`timeout\`.
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["timeout", "env", "timeout"]);
 });
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR498-r5): a reporter whose descriptor listing stalls gets no `go`: the release fails within its 10 s ready bound and nothing is removed, even once the reporter is ready", { timeout: 60_000 }, () => {
@@ -2144,8 +2175,10 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR498-r5): a reporter whose descriptor 
   const bin = path.join(dir, "bin");
   mkdirSync(bin);
   const log = path.join(dir, "calls");
+  // Codex PR499-r3: the fake \`timeout\` logs and then runs its command, so the late reporter's removal coproc really
+  // starts its \`sh\`, which must then never get \`go\` (no \`env\`, no \`rm\`).
   for (const f of ["timeout", "rm", "env", "find"]) {
-    writeFileSync(path.join(bin, f), `#!/bin/sh\necho ${f} >> "${log}"\n`);
+    writeFileSync(path.join(bin, f), f === "timeout" ? `#!/bin/sh\necho timeout >> "${log}"\nshift 5\nexec "$@"\n` : `#!/bin/sh\necho ${f} >> "${log}"\n`);
     chmodSync(path.join(bin, f), 0o755);
   }
   const stage = path.join(dir, "builds", "i-late");
@@ -2162,7 +2195,8 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR498-r5): a reporter whose descriptor 
   const took = Date.now() - t0;
   assert.ok(took >= 14_000 && took < 30_000, `the release ended at its 10 s ready bound: ${took} ms`);
   spawnSync(REAL_SLEEP, ["1"]);
-  // The late reporter listed its fds and printed \`r\`, but no \`go\` came: it read end-of-file and started nothing.
-  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["listed"]);
+  // The late reporter listed its fds and launched the removal's \`timeout\` (whose \`sh\` waits for \`go\`), but no \`go\`
+  // came: it read end-of-file, so its \`sh\` did too, and neither \`env\` nor \`rm\` ran.
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["listed", "timeout"]);
   assert.ok(existsSync(stage), "nothing was removed");
 });
