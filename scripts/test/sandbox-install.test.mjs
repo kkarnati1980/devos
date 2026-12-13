@@ -171,8 +171,9 @@ exec ${REAL_RM} "$@"
 `,
   );
   // A find that, with FAIL_FIND (Codex PR495-r2 (2)), fails the release's listing of \`builds\` with nothing printed, as a
-  // lookup error (EIO) would; every other call is the real find.
-  writeFileSync(path.join(bin, "find"), `#!/bin/sh\ncase "$*" in "-P "*/builds" -maxdepth 1 -print") [ -n "$FAIL_FIND" ] && exit 1 ;; esac\nexec ${REAL_FIND} "$@"\n`);
+  // lookup error (EIO) would; FAIL_FIND_LATE (pre-review low 1) prints the parent's line first and then fails, as a readdir
+  // error after the start point would; every other call is the real find.
+  writeFileSync(path.join(bin, "find"), `#!/bin/sh\ncase "$*" in "-P "*/builds" -maxdepth 1 -print") [ -n "$FAIL_FIND" ] && exit 1; [ -n "$FAIL_FIND_LATE" ] && { printf '%s\\n' "$2"; exit 1; } ;; esac\nexec ${REAL_FIND} "$@"\n`);
   for (const f of ["docker", "getfacl", "systemctl", "busctl", "mkdir", "realpath", "dirname", "rm", "find"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
@@ -1848,8 +1849,8 @@ const reporterBody = () => {
   return { reporter: body.slice(a + "coproc _sbd_r {\n".length, b), own: body.slice(0, a) + body.slice(b + "\n    }\n".length) };
 };
 // Codex PR495-r2 (1): each step is its \`timeout\`'s direct child with a kill-after, so a TERM sent to \`timeout\` is followed by
-// KILL within 1 s; removal within 60 s, check within 4 s.
-const RELEASE_RM = `timeout -s KILL -k 1 59 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >/dev/null || :\n      _sbd_f="\${STAGE%/*}"`;
+// KILL within 1 s; removal within 59 s, check within 4 s.
+const RELEASE_RM = `timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >/dev/null || :\n      _sbd_f="\${STAGE%/*}"`;
 // Codex PR495-r2 (2): absence is proved only by a parent listing that exited 0, starts with the parent and lacks the path.
 const RELEASE_OK = `if _sbd_o=$(timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print) && [ "\${_sbd_o%%$'\\n'*}" = "$_sbd_f" ]; then\n        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac\n      else printf 'x1\\n'; fi`;
 
@@ -1990,6 +1991,10 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR495-r2 (2)): a failed absence lookup 
   assert.equal(f.r.status, 1, f.r.stderr);
   assert.equal(f.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
   assert.deepEqual(readdir(path.join(f.root, "builds")), [], "the removal itself worked");
+  // Pre-review low 1: a listing that printed the parent and then failed is judged on its exit status alone.
+  const late = install({ FAIL: "build", FAIL_FIND_LATE: "1" });
+  assert.equal(late.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
+  assert.deepEqual(readdir(path.join(late.root, "builds")), []);
   // In the tail after staging: the release fails \`cleanup\` and the EXIT trap does not try again.
   const t = install({ FAIL_FIND: "1" });
   assert.equal(t.r.stderr, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
@@ -2007,7 +2012,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (2), PR492-r1 (4)): `rm` and `
   assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\n");
   const caller = readFileSync(`${fdLog}.caller`, "utf8").trim();
   assert.ok(caller.length > 0, "the installer's fd 8 was read");
-  assert.match(readFileSync(`${fdLog}.argv`, "utf8"), /^timeout -s KILL -k 1 59 env --ignore-signal=INT,TERM,HUP rm -rf -- \S+\/builds\/i-\S+ $/m, "rm's parent is the bounding timeout");
+  assert.match(readFileSync(`${fdLog}.argv`, "utf8"), /^timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- \S+\/builds\/i-\S+ $/m, "rm's parent is the bounding timeout");
   // `ls -l` lines: "... <fd> -> <target>".
   const fds = (who) => readFileSync(`${fdLog}.${who}`, "utf8").split("\n").map((l) => l.match(/ ([0-9]+) -> (.*)$/)).filter(Boolean).map(([, fd, target]) => `${fd} ${target}`);
   const fakeRm = realpathSync(path.join(s.dir, "bin", "rm"));
