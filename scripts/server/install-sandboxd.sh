@@ -118,7 +118,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_d@a}${_sbd_env@a}${_sbd_err@a}${_sbd_o@a}${_sbd_p@a}${_sbd_rc@a}${_sbd_t@a}${_sbd_w@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_d@a}${_sbd_e@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_o@a}${_sbd_p@a}${_sbd_rc@a}${_sbd_t@a}${_sbd_w@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -386,11 +386,47 @@ cleanup() {
     # Codex PR486-r1 (2): a release that fails (an error, the time limit, or anything left at the path) prints the fixed
     # line `sandboxd-install-release-failed` after the run's own line, so the operator sees it; the exit status stays the
     # run's (nothing in the EXIT trap decides it).
-    # The watchdog is a plain `sleep` (no subshell left behind holding this run's descriptors): whichever ends first, the
-    # other is killed, and both are reaped before the check.
+    # Codex PR486-r2 (1), design note "The release is judged by `rm` alone; the deadline is this shell's own clock": the
+    # watchdog `sleep` only wakes this shell. Whenever it ends (its time is up, it failed, or `wait` named nothing),
+    # this shell reads its own clock (SECONDS) and kills `rm` only once the 120 s deadline has passed; before that it
+    # starts a new watchdog for the time left. So a watchdog that fails early never kills a healthy removal, and the
+    # removal stays bounded. The release is judged only from `rm`'s own reaped status (`wait` on its pid, which bash
+    # keeps even once reaped) and the path check below; `_sbd_d` is read as `${_sbd_d-}` (an unset name never aborts).
+    # Codex PR486-r2 (2), same note: `rm` and every watchdog start with only fds 0, 1 and 2 (both on /dev/null), so a child
+    # left behind by a killed run holds none of the caller's descriptors. Naming fds one by one missed one (the start-up
+    # group's `{_sbd_err}>&2` fd stays open beside the `exec` copy that `_sbd_err` names, because bash never closes a
+    # `{name}` fd itself), so this shell closes in each child every fd it has open itself, read from /proc/self/fd
+    # (a glob, expanded by this shell; only digit names are used), plus fd 8 and the lock fd 9 by name. `{_sbd_err}` is
+    # not named: when the start-up group could not make it, the name is empty and the redirection would stop `rm`.
     _sbd_rc=1
     _sbd_d=""
-    { rm -rf -- "$STAGE" 8>&- 9>&- & _sbd_p=$!; sleep 120 8>&- 9>&- & _sbd_w=$!; wait -n -p _sbd_d "$_sbd_p" "$_sbd_w"; if [ "$_sbd_d" = "$_sbd_p" ]; then kill -KILL "$_sbd_w"; else kill -KILL "$_sbd_p"; fi; wait "$_sbd_p"; _sbd_rc=$?; wait "$_sbd_w"; } 2>/dev/null >/dev/null
+    _sbd_w=""
+    _sbd_e=$((SECONDS + 120))
+    _sbd_c=""
+    for _sbd_f in /proc/self/fd/*; do
+      _sbd_f="${_sbd_f##*/}"
+      case "$_sbd_f" in 0 | 1 | 2 | "" | *[!0-9]*) ;; *) _sbd_c="$_sbd_c $_sbd_f>&-" ;; esac
+    done
+    {
+      eval "rm -rf -- \"\$STAGE\" 8>&- 9>&-$_sbd_c &"
+      _sbd_p=$!
+      while :; do
+        _sbd_d=$((_sbd_e - SECONDS))
+        if [ "$_sbd_d" -le 0 ]; then kill -KILL "$_sbd_p"; break; fi
+        eval "sleep \"\$_sbd_d\" 8>&- 9>&-$_sbd_c &"
+        _sbd_w=$!
+        _sbd_d=""
+        wait -n -p _sbd_d "$_sbd_p" "$_sbd_w"
+        [ "${_sbd_d-}" != "$_sbd_p" ] || break
+        kill -KILL "$_sbd_w"
+        wait "$_sbd_w"
+        _sbd_w=""
+        kill -0 "$_sbd_p" || break
+      done
+      [ -z "$_sbd_w" ] || { kill -KILL "$_sbd_w"; wait "$_sbd_w"; }
+      wait "$_sbd_p"
+      _sbd_rc=$?
+    } 2>/dev/null >/dev/null
     { [ "$_sbd_rc" = 0 ] && [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ]; } || say "sandboxd-install-release-failed"
     return 0
   fi
@@ -448,7 +484,18 @@ BUILD="$B"
 
 # Decision D: the group, then the CLI's answer for a missing object.
 # Codex PR481-r2 (3): both are time-limited (the threat model's "every external call time-limited").
-if [ -z "$P" ]; then timeout --kill-after=5 30 getent group devos-sandbox >/dev/null || timeout --kill-after=5 60 groupadd --system devos-sandbox >/dev/null 2>&1 || fail group; fi
+# Codex PR486-r2 (3): the staging run keeps main's lookup word for word (AT16s); the installing run time-limits both through
+# `ix`, and only `getent`'s own "not found" (exit 2) leads to `groupadd`. Any other status (a time limit, a failed
+# lookup) fails `group`, so a slow name service never makes a group that may already exist.
+if [ -z "$P" ]; then
+  if [ "$MODE" = install ]; then
+    c=0
+    ix getent group devos-sandbox >/dev/null 2>&1 || c=$?
+    case "$c" in 0) ;; 2) ix groupadd --system devos-sandbox >/dev/null 2>&1 || fail group ;; *) fail group ;; esac
+  else
+    getent group devos-sandbox >/dev/null || groupadd --system devos-sandbox >/dev/null 2>&1 || fail group
+  fi
+fi
 probe="devos-check-$(ix od -An -N8 -tx1 /dev/urandom | ix tr -d ' \n')" || fail setup
 [[ "$probe" =~ ^devos-check-[0-9a-f]{16}$ ]] || fail setup
 d 60 rm -f "$probe" >/dev/null 2>&1 || fail rm-missing
