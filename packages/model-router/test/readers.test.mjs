@@ -6,6 +6,7 @@ import { readHistoryJson, readConfigJson, spendByRole } from "../dist/readers.js
 import { readHistory, readConfig } from "../dist/lane-input.js";
 import { decideNext, DEFAULT_CONFIG } from "../dist/index.js";
 
+const E = "2026-12-13T00:00:10.000Z";
 const fake = (over = {}) => {
   const inner = {
     $queryRaw: async (strings, ...v) => { (fake.raw ??= []).push([strings.join("?"), ...v]); return []; },
@@ -18,9 +19,9 @@ const fake = (over = {}) => {
 
 test("AT16 history: finished runs oldest first, counted error wins, text passes the boundary and decideNext", async () => {
   const db = fake({ runs: [
-    { id: "r1", status: "failed", model: "claude-sonnet-5-5", errors: [{ type: "provider_error", message: "boom", countsAsAttempt: true }], artifacts: [{ storagePath: "runs/r1/log" }] },
-    { id: "r2", status: "failed", model: "claude-sonnet-5-5", errors: [{ type: "rate_limited", message: "slow", countsAsAttempt: false }, { type: "internal", message: "bad", countsAsAttempt: true }], artifacts: [] },
-    { id: "r3", status: "succeeded", model: "claude-opus-5-5", errors: [], artifacts: [] },
+    { id: "r1", status: "failed", model: "claude-sonnet-5-5", endedAt: E, errors: [{ type: "provider_error", message: "boom", countsAsAttempt: true }], artifacts: [{ storagePath: "runs/r1/log" }] },
+    { id: "r2", status: "failed", model: "claude-sonnet-5-5", endedAt: E, errors: [{ type: "rate_limited", message: "slow", countsAsAttempt: false }, { type: "internal", message: "bad", countsAsAttempt: true }], artifacts: [] },
+    { id: "r3", status: "succeeded", model: "claude-opus-5-5", endedAt: E, errors: [], artifacts: [] },
   ] });
   const text = await readHistoryJson(db, "t1");
   assert.deepEqual(fake.last.where, { taskId: "t1", status: { in: ["succeeded", "failed", "limit_hit", "cancelled"] } });
@@ -39,12 +40,12 @@ test("AT16 history: finished runs oldest first, counted error wins, text passes 
 });
 
 test("AT16 history: a later policy or budget stop on a retried run is the run's error type, not an earlier counted one", async () => {
-  const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "failed", model: "m", errors: [{ type: "internal", message: "a", countsAsAttempt: true }, { type: "policy_denied", message: "b", countsAsAttempt: false }], artifacts: [] }] }), "t");
+  const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "failed", model: "m", endedAt: E, errors: [{ type: "internal", message: "a", countsAsAttempt: true }, { type: "policy_denied", message: "b", countsAsAttempt: false }], artifacts: [] }] }), "t");
   assert.equal(readHistory(t)[0].errorType, "policy_denied");
 });
 
 test("AT16 history: a late budget stop on a retried limit_hit run reaches decideNext as a budget pause", async () => {
-  const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "limit_hit", model: "m", errors: [{ type: "internal", message: "a", countsAsAttempt: true }, { type: "budget_exceeded", message: "cap", countsAsAttempt: false }], artifacts: [] }] }), "t");
+  const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "limit_hit", model: "m", endedAt: E, errors: [{ type: "internal", message: "a", countsAsAttempt: true }, { type: "budget_exceeded", message: "cap", countsAsAttempt: false }], artifacts: [] }] }), "t");
   const h = readHistory(t);
   assert.equal(h[0].errorType, "budget_exceeded");
   assert.deepEqual(decideNext({ taskId: "t", role: "builder" }, h), { kind: "paused", reason: "budget_exceeded", runId: "r" });
@@ -64,7 +65,7 @@ test("AT16 reads run in a bounded transaction (ADR-0011 §9)", async () => {
 test("AT16 history: bad arguments and too many runs are refused; an uncounted-only run keeps its newest error", async () => {
   await assert.rejects(() => readHistoryJson(fake(), ""), TypeError);
   await assert.rejects(() => readHistoryJson(fake({ runs: new Array(10_001).fill({}) }), "t"), RangeError);
-  const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "limit_hit", model: "m", errors: [{ type: "timeout", message: "t", countsAsAttempt: false }], artifacts: [] }] }), "t");
+  const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "limit_hit", model: "m", endedAt: E, errors: [{ type: "timeout", message: "t", countsAsAttempt: false }], artifacts: [] }] }), "t");
   assert.equal(readHistory(t)[0].errorType, "timeout");
 });
 
@@ -85,4 +86,18 @@ test("AT16 spend: per role totals, unknown roles skipped, empty roles are 0", as
   assert.equal(s.chief, 0, "a negative sum is skipped");
   assert.equal(s.analyst, 0, "a non-finite sum is skipped");
   await assert.rejects(() => spendByRole(fake(), ""), TypeError);
+});
+
+test("AT16 history 18b: a mid-retry run (error newer than ended_at, or no ended_at) is skipped; a settled one is read", async () => {
+  const late = [{ type: "internal", message: "retry", countsAsAttempt: true, createdAt: "2026-12-13T00:00:30.000Z" }];
+  const within = [{ type: "internal", message: "ok", countsAsAttempt: true, createdAt: "2026-12-13T00:00:14.000Z" }];
+  const t = await readHistoryJson(fake({ runs: [
+    { id: "mid", status: "failed", model: "m", endedAt: E, errors: late, artifacts: [] },
+    { id: "open", status: "failed", model: "m", endedAt: null, errors: [], artifacts: [] },
+    { id: "skew", status: "failed", model: "m", endedAt: E, errors: within, artifacts: [] },
+    { id: "ok", status: "succeeded", model: "m", endedAt: E, errors: [], artifacts: [] },
+  ] }), "t");
+  assert.deepEqual(readHistory(t).map((r) => r.runId), ["skew", "ok"]);
+  assert.equal(fake.last.select.endedAt, true);
+  assert.equal(fake.last.select.errors.select.createdAt, true);
 });
