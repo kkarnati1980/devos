@@ -157,10 +157,18 @@ case "$*" in *"/builds/i-"*)
   if [ -n "$KILL_AT_RM" ]; then
     p=$PPID
     while [ "$p" -gt 1 ]; do
-      case "$(tr '\\0' ' ' < /proc/$p/cmdline)" in *install-sandboxd.sh* | timeout*) kill -TERM "$p" 2>/dev/null ;; *) break ;; esac
+      c="$(tr '\\0' ' ' < /proc/$p/cmdline)"
+      [ -z "$DIAG" ] || printf 'walk %s %s ign=%s blk=%s\\n' "$p" "$c" "$(sed -n 's/^SigIgn:\\s*//p' /proc/$p/status)" "$(sed -n 's/^SigBlk:\\s*//p' /proc/$p/status)" >> "$DIAG"
+      case "$c" in *install-sandboxd.sh* | timeout*) kill -TERM "$p" 2>/dev/null ;; *) break ;; esac
       p=$(up "$p")
     done
     kill -TERM $$
+  fi
+  if [ -n "$DIAG" ]; then
+    printf 'self %s ign=%s\\n' "$$" "$(sed -n 's/^SigIgn:\\s*//p' /proc/$$/status)" >> "$DIAG"
+    ${REAL_RM} "$@"; rc=$?
+    printf 'rm rc=%s left=%s\\n' "$rc" "$(ls -A "\${3%/*}" 2>&1 | tr '\\n' ' ')" >> "$DIAG"
+    exit "$rc"
   fi
   ;;
 esac
@@ -1845,10 +1853,16 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a s
   // KILL_AT_RM sends SIGTERM to `rm`, to `timeout`, to the reporter and to the installer's EXIT trap shell; `rm` runs
   // with it ignored (`env --ignore-signal`), `timeout` passes it on as TERM, the others ignore it, so the removal still
   // empties `builds`.
-  const s = install({ FAIL: "build", KILL_AT_RM: "1" });
-  assert.equal(s.r.status, 1);
-  assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\n");
-  assert.deepEqual(readdir(path.join(s.root, "builds")), [], "the build directory is removed");
+  // DIAG (CI-only failure on #495): the fake `rm` records each ancestor it signals (with its ignored and blocked signal
+  // masks), its own mask, and the real removal's status, so a failure names its cause.
+  const diagDir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-diag-")));
+  made.push(diagDir);
+  const diag = path.join(diagDir, "log");
+  const s = install({ FAIL: "build", KILL_AT_RM: "1", DIAG: diag });
+  const why = () => (existsSync(diag) ? readFileSync(diag, "utf8") : "no diag");
+  assert.equal(s.r.status, 1, `status\n${why()}`);
+  assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\n", `stderr\n${why()}`);
+  assert.deepEqual(readdir(path.join(s.root, "builds")), [], `the build directory is removed\n${why()}`);
   const u = install({ KILL_AT_RM: "1" });
   assert.equal(u.r.stderr, "sandboxd-install-failed install-unfinished\n");
   assert.deepEqual(readdir(path.join(u.root, "builds")), []);
