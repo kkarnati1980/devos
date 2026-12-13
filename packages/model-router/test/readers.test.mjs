@@ -8,9 +8,15 @@ import { decideNext, DEFAULT_CONFIG } from "../dist/index.js";
 
 const E = "2026-12-13T00:00:10.000Z";
 const fake = (over = {}) => {
+  fake.last = undefined; fake.pages = 0;
   const inner = {
     $queryRaw: async (strings, ...v) => { (fake.raw ??= []).push([strings.join("?"), ...v]); return []; },
-    run: { findMany: async (a) => { fake.last = a; return over.runs ?? []; } },
+    run: { findMany: async (a) => {
+      fake.last ??= a; fake.pages = (fake.pages ?? 0) + 1;
+      let rs = over.runs ?? [];
+      if (a.cursor) rs = rs.slice(rs.findIndex((r) => r.id === a.cursor.id) + 1);
+      return rs.slice(0, a.take ?? rs.length);
+    } },
     appSettings: { findFirst: async () => over.settings ?? null },
     costEntry: { groupBy: async (a) => { fake.group = a; return over.costs ?? []; } },
   };
@@ -64,7 +70,7 @@ test("AT16 reads run in a bounded transaction (ADR-0011 §9)", async () => {
 
 test("AT16 history: bad arguments and too many runs are refused; an uncounted-only run keeps its newest error", async () => {
   await assert.rejects(() => readHistoryJson(fake(), ""), TypeError);
-  await assert.rejects(() => readHistoryJson(fake({ runs: new Array(10_001).fill({ id: "z", status: "succeeded", model: "m", endedAt: E }) }), "t"), RangeError);
+  await assert.rejects(() => readHistoryJson(fake({ runs: Array.from({ length: 10_001 }, (_, i) => ({ id: `z${i}`, status: "succeeded", model: "m", endedAt: E })) }), "t"), RangeError);
   const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "limit_hit", model: "m", endedAt: E, errors: [{ type: "timeout", message: "t", countsAsAttempt: false }], artifacts: [] }] }), "t");
   assert.equal(readHistory(t)[0].errorType, "timeout");
 });
@@ -90,7 +96,7 @@ test("AT16 spend: per role totals, unknown roles skipped, empty roles are 0", as
 
 test("AT16 history 18b: a mid-retry run (error newer than ended_at, or no ended_at) is skipped; a settled one is read", async () => {
   const late = [{ type: "internal", message: "retry", countsAsAttempt: true, createdAt: "2026-12-13T00:00:30.000Z" }];
-  const within = [{ type: "internal", message: "ok", countsAsAttempt: true, createdAt: "2026-12-13T00:00:10.000Z" }];
+  const within = [{ type: "internal", message: "ok", countsAsAttempt: true, createdAt: "2026-12-13T00:00:09.999Z" }];
   const t = await readHistoryJson(fake({ runs: [
     { id: "mid", status: "failed", model: "m", endedAt: E, errors: late, artifacts: [] },
     { id: "open", status: "failed", model: "m", endedAt: null, errors: [], artifacts: [] },
@@ -106,9 +112,21 @@ test("AT16 history 18b: a retry error even 2 s after ended_at is mid-retry; the 
   const near = [{ type: "budget_exceeded", message: "cap", countsAsAttempt: false, createdAt: "2026-12-13T00:00:12.000Z" }];
   const t = await readHistoryJson(fake({ runs: [{ id: "near", status: "failed", model: "m", endedAt: E, errors: near, artifacts: [] }] }), "t");
   assert.deepEqual(JSON.parse(t), []);
-  const ok = { id: "x", status: "succeeded", model: "m", endedAt: E, errors: [], artifacts: [] };
+  const mk = (i) => ({ id: `x${i}`, status: "succeeded", model: "m", endedAt: E, errors: [], artifacts: [] });
   const open = { id: "o", status: "failed", model: "m", endedAt: null, errors: [], artifacts: [] };
-  const full = await readHistoryJson(fake({ runs: [...new Array(10_000).fill(ok), open] }), "t");
+  const full = await readHistoryJson(fake({ runs: [open, ...Array.from({ length: 10_000 }, (_, i) => mk(i))] }), "t");
   assert.equal(JSON.parse(full).length, 10_000);
-  await assert.rejects(() => readHistoryJson(fake({ runs: new Array(10_001).fill(ok) }), "t"), RangeError);
+  await assert.rejects(() => readHistoryJson(fake({ runs: Array.from({ length: 10_001 }, (_, i) => mk(i)) }), "t"), RangeError);
+});
+
+test("AT16 history 18b: equal timestamps are unsettled; 10 001 settled rows behind an unsettled first page still raise RangeError; pages follow the cursor", async () => {
+  const eq = [{ type: "internal", message: "x", countsAsAttempt: true, createdAt: E }];
+  const t = await readHistoryJson(fake({ runs: [{ id: "eq", status: "failed", model: "m", endedAt: E, errors: eq, artifacts: [] }] }), "t");
+  assert.deepEqual(JSON.parse(t), []);
+  const mk = (i) => ({ id: `y${i}`, status: "succeeded", model: "m", endedAt: E, errors: [], artifacts: [] });
+  const open = Array.from({ length: 1000 }, (_, i) => ({ id: `o${i}`, status: "failed", model: "m", endedAt: null, errors: [], artifacts: [] }));
+  await assert.rejects(() => readHistoryJson(fake({ runs: [...open, ...Array.from({ length: 10_001 }, (_, i) => mk(i))] }), "t"), RangeError);
+  const db = fake({ runs: Array.from({ length: 2500 }, (_, i) => mk(i)) });
+  assert.equal(JSON.parse(await readHistoryJson(db, "t")).length, 2500);
+  assert.equal(fake.pages, 3);
 });

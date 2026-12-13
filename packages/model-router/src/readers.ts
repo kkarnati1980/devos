@@ -37,7 +37,8 @@ function bounded<T>(db: ReaderDb, fn: (tx: ReaderTx) => Promise<T>): Promise<T> 
 }
 
 const MAX_RUNS = 10_000;
-/** Rule 18b: a run is settled only when it has ended and its newest error is not later than ended_at, with no slack (a retry's error can land seconds after the previous end); otherwise it is mid-retry and is read on the next call. */
+const PAGE_SIZE = 1_000;
+/** Rule 18b: a run is settled only when it has ended and its newest error is earlier than ended_at (the columns are read at millisecond precision, so an equal reading is unsettled), with no slack (a retry's error can land seconds after the previous end); otherwise it is mid-retry and is read on the next call. */
 function settled(r: RunRow): boolean {
   if (r.endedAt == null) return false;
   const ended = new Date(r.endedAt).getTime();
@@ -45,7 +46,7 @@ function settled(r: RunRow): boolean {
   const last = r.errors?.at(-1)?.createdAt;
   if (last === undefined) return true;
   const t = new Date(last).getTime();
-  return Number.isFinite(t) && t <= ended;
+  return Number.isFinite(t) && t < ended;
 }
 const FINISHED = ["succeeded", "failed", "limit_hit", "cancelled"] as const;
 
@@ -57,18 +58,32 @@ const FINISHED = ["succeeded", "failed", "limit_hit", "cancelled"] as const;
  */
 export async function readHistoryJson(db: ReaderDb, taskId: string): Promise<string> {
   if (typeof taskId !== "string" || taskId === "") throw new TypeError("taskId must be a non-empty string");
-  const rows = await bounded(db, (tx) => tx.run.findMany({
-    where: { taskId, status: { in: [...FINISHED] } },
-    orderBy: [{ attempt: "asc" }, { createdAt: "asc" }, { id: "asc" }],
-    take: MAX_RUNS + 1,
-    select: {
-      id: true, status: true, model: true, endedAt: true,
-      errors: { orderBy: [{ createdAt: "asc" }, { id: "asc" }], select: { type: true, message: true, countsAsAttempt: true, createdAt: true } },
-      artifacts: { orderBy: [{ createdAt: "asc" }, { id: "asc" }], select: { storagePath: true } },
-    },
-  }));
-  const done = rows.filter(settled);
-  if (done.length > MAX_RUNS) throw new RangeError(`a task has more than ${MAX_RUNS} finished runs`);
+  // Rule 18b/21: the settled check runs on every row as it is read, in pages of PAGE_SIZE inside the one snapshot, so the
+  // 10,000-run cap counts settled runs only and no window can hide a settled run (Codex PR489-r2).
+  const done = await bounded(db, async (tx) => {
+    const out: RunRow[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await tx.run.findMany({
+        where: { taskId, status: { in: [...FINISHED] } },
+        orderBy: [{ attempt: "asc" }, { createdAt: "asc" }, { id: "asc" }],
+        take: PAGE_SIZE,
+        ...(cursor === undefined ? {} : { cursor: { id: cursor }, skip: 1 }),
+        select: {
+          id: true, status: true, model: true, endedAt: true,
+          errors: { orderBy: [{ createdAt: "asc" }, { id: "asc" }], select: { type: true, message: true, countsAsAttempt: true, createdAt: true } },
+          artifacts: { orderBy: [{ createdAt: "asc" }, { id: "asc" }], select: { storagePath: true } },
+        },
+      });
+      for (const r of page) {
+        if (!settled(r)) continue;
+        out.push(r);
+        if (out.length > MAX_RUNS) throw new RangeError(`a task has more than ${MAX_RUNS} finished runs`);
+      }
+      if (page.length < PAGE_SIZE) return out;
+      cursor = page[page.length - 1]!.id;
+    }
+  });
   return JSON.stringify(done.map((r) => {
     const errs = r.errors ?? [];
     // The newest error is the run's terminal outcome (M1.5 can append errors to a retried run), so a late policy or budget stop is never masked by an earlier counted error (Codex PR487-r1).
