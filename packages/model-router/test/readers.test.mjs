@@ -30,7 +30,7 @@ test("AT16 history: finished runs oldest first, counted error wins, text passes 
     { id: "r3", status: "succeeded", model: "claude-opus-5-5", endedAt: E, errors: [], artifacts: [] },
   ] });
   const text = await readHistoryJson(db, "t1");
-  assert.deepEqual(fake.last.where, { taskId: "t1", status: { in: ["succeeded", "failed", "limit_hit", "cancelled"] } });
+  assert.deepEqual(fake.last.where, { taskId: "t1", OR: [{ status: { in: ["succeeded", "failed", "limit_hit", "cancelled"] } }, { endedAt: { not: null } }] });
   assert.deepEqual(fake.last.orderBy, [{ attempt: "asc" }, { createdAt: "asc" }, { id: "asc" }]);
   assert.deepEqual(fake.last.select.errors.orderBy, [{ createdAt: "asc" }, { id: "asc" }]);
   assert.deepEqual(fake.last.select.artifacts.orderBy, [{ createdAt: "asc" }, { id: "asc" }]);
@@ -131,4 +131,12 @@ test("AT16 history 18b: equal timestamps are unsettled; 10 001 settled rows behi
   const db = fake({ runs: Array.from({ length: 2500 }, (_, i) => mk(i)) });
   assert.equal(JSON.parse(await readHistoryJson(db, "t")).length, 2500);
   assert.equal(fake.pages, 3);
+});
+
+test("AT16 history 18c: a retried run reopened by markRunning (status running, old ended_at kept) defers the whole history; the query reads it", async () => {
+  const reopened = { id: "re", status: "running", model: "m", endedAt: E, errors: [], artifacts: [] };
+  const ok = { id: "ok", status: "failed", model: "m", endedAt: E, errors: [], artifacts: [] };
+  assert.equal(await readHistoryJson(fake({ runs: [ok, reopened] }), "t"), undefined);
+  assert.deepEqual(fake.last.where.OR, [{ status: { in: ["succeeded", "failed", "limit_hit", "cancelled"] } }, { endedAt: { not: null } }]);
+  assert.equal(JSON.parse(await readHistoryJson(fake({ runs: [ok] }), "t")).length, 1);
 });

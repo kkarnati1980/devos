@@ -15,9 +15,15 @@ interface RunRow {
 /** The reads one reader makes, inside one transaction. */
 export interface ReaderTx {
   $queryRaw(strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown>;
-  run: { findMany(args: object): Promise<RunRow[]> };
-  appSettings: { findFirst(args: object): Promise<{ deadlockAttempts: number | string } | null> };
-  costEntry: { groupBy(args: object): Promise<{ role: string; _sum?: { usd?: unknown } | null }[]> };
+  // Rule 21 (Codex PR490-r1): the argument types are `never` and the results `unknown`, so the generated Prisma client's
+  // own (generic) delegate methods satisfy this shape; each reader checks the shape of what it gets back (`call`).
+  run: { findMany(args: never): Promise<unknown> };
+  appSettings: { findFirst(args: never): Promise<unknown> };
+  costEntry: { groupBy(args: never): Promise<unknown> };
+}
+// Called as a method of its delegate, so the real client keeps its `this`.
+function call<T>(delegate: object, method: string, args: object): Promise<T> {
+  return (delegate as Record<string, (a: object) => Promise<unknown>>)[method]!(args) as Promise<T>;
 }
 
 export interface ReaderDb {
@@ -40,6 +46,7 @@ const MAX_RUNS = 10_000;
 const PAGE_SIZE = 1_000;
 /** Rule 18b: a run is settled only when it has ended and its newest error is earlier than ended_at (the columns are read at millisecond precision, so an equal reading is unsettled), with no slack (a retry's error can land seconds after the previous end); otherwise it is mid-retry and is read on the next call. */
 function settled(r: RunRow): boolean {
+  if (!(FINISHED as readonly string[]).includes(r.status)) return false; // reopened by markRunning: still in flight (Codex PR490-r1)
   if (r.endedAt == null) return false;
   const ended = new Date(r.endedAt).getTime();
   if (!Number.isFinite(ended)) return false;
@@ -66,8 +73,9 @@ export async function readHistoryJson(db: ReaderDb, taskId: string): Promise<str
     const out: RunRow[] = [];
     let cursor: string | undefined;
     for (;;) {
-      const page = await tx.run.findMany({
-        where: { taskId, status: { in: [...FINISHED] } },
+      const page = await call<RunRow[]>(tx.run, "findMany", {
+        // Finished runs, plus any run that still has an ended_at but is no longer finished (M1.5 reopens the same row with markRunning and keeps its old endedAt): that run is a mid-retry defer (rule 18c; Codex PR490-r1).
+        where: { taskId, OR: [{ status: { in: [...FINISHED] } }, { endedAt: { not: null } }] },
         orderBy: [{ attempt: "asc" }, { createdAt: "asc" }, { id: "asc" }],
         take: PAGE_SIZE,
         ...(cursor === undefined ? {} : { cursor: { id: cursor }, skip: 1 }),
@@ -106,7 +114,7 @@ export async function readHistoryJson(db: ReaderDb, taskId: string): Promise<str
  * the defaults (design note, DEVOS-15 checklist). No row: the text is `undefined`, so the lanes use the defaults.
  */
 export async function readConfigJson(db: ReaderDb): Promise<string | undefined> {
-  const s = await bounded(db, (tx) => tx.appSettings.findFirst({ where: { singleton: true }, select: { deadlockAttempts: true } }));
+  const s = await bounded(db, (tx) => call<{ deadlockAttempts: number | string } | null>(tx.appSettings, "findFirst", { where: { singleton: true }, select: { deadlockAttempts: true } }));
   if (!s) return undefined;
   return JSON.stringify({ deadlockAttempts: Number(s.deadlockAttempts) });
 }
@@ -114,7 +122,7 @@ export async function readConfigJson(db: ReaderDb): Promise<string | undefined> 
 /** Rule 20: spend in USD per role for one project, from `cost_entry`. Roles with no entry are 0. Costs are decimal strings in, numbers out. */
 export async function spendByRole(db: ReaderDb, projectId: string): Promise<Record<Role, number>> {
   if (typeof projectId !== "string" || projectId === "") throw new TypeError("projectId must be a non-empty string");
-  const rows = await bounded(db, (tx) => tx.costEntry.groupBy({ by: ["role"], where: { projectId }, _sum: { usd: true } }));
+  const rows = await bounded(db, (tx) => call<{ role: string; _sum?: { usd?: unknown } | null }[]>(tx.costEntry, "groupBy", { by: ["role"], where: { projectId }, _sum: { usd: true } }));
   const out: Record<Role, number> = { chief: 0, analyst: 0, architect: 0, builder: 0, tester: 0, reviewer: 0, release: 0, maintainer: 0 };
   for (const r of rows) {
     if (!Object.hasOwn(out, r.role)) continue;
