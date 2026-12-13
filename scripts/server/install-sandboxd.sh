@@ -411,6 +411,11 @@ fi
 #   that, which is out of scope (pre-review low 2).
 # The notes above this one that name `timeout -s KILL 60`, `timeout -s KILL 4 sh -c '[ ! -e ...'`, `sh`'s `ok` or "5 s
 # more" describe earlier rounds; where they differ from this note, this note and the code below are current.
+# Design note "The removal's verdict is `timeout`'s status 0 and the listing's proof together; a `timeout` that was itself
+# signalled fails closed" (Codex PR495-r3): `x0` needs both the removal's `timeout` to exit 0 (so a `rm` that fails, even
+# after the directory is gone, fails `cleanup` as AT16w-1a-i-a requires) and the listing's proof. A TERM reaches `timeout`
+# only when sent to its pid (it leads a process group of its own), and then the release fails closed under GNU and uutils
+# alike. `_sbd_g` (the `go` line, no longer needed) holds the removal's verdict, so no new name is assigned.
 # `release` returns 0 only when the reporter printed `x0`; otherwise it records RELFAIL and returns 1.
 release() {
   # Pre-review of the PR492-r1 fix (low 1): a run that failed before its build directory was made has nothing to release.
@@ -432,9 +437,10 @@ release() {
       if [ "$_sbd_k" != 012 ]; then printf 'nofd\n'; exit 0; fi
       eval "exec </dev/null 2>/dev/null 8>&- 9>&-$_sbd_c"
       _sbd_o=""
-      timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >/dev/null || :
+      _sbd_g=1
+      if timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >/dev/null; then _sbd_g=0; fi
       _sbd_f="${STAGE%/*}"
-      if _sbd_o=$(timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print) && [ "${_sbd_o%%$'\n'*}" = "$_sbd_f" ]; then
+      if [ "$_sbd_g" = 0 ] && _sbd_o=$(timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print) && [ "${_sbd_o%%$'\n'*}" = "$_sbd_f" ]; then
         case $'\n'"$_sbd_o"$'\n' in *$'\n'"$STAGE"$'\n'*) printf 'x1\n' ;; *) printf 'x0\n' ;; esac
       else printf 'x1\n'; fi
     }

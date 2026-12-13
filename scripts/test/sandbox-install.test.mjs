@@ -157,10 +157,12 @@ case "$*" in *"/builds/i-"*)
   [ -n "$RM_HANG_TERM" ] && { echo $$ > "$RM_HANG_TERM"; kill -TERM "$PPID"; exec ${REAL_SLEEP} 600; }
   [ -n "$FAIL_RM_BUILD" ] && exit 1
   [ -n "$KEEP_RM_BUILD" ] && exit 0
+  [ -n "$RM_THEN_FAIL" ] && { ${REAL_RM} "$@"; exit 1; }
   if [ -n "$KILL_AT_RM" ]; then
     p=$PPID
     while [ "$p" -gt 1 ]; do
-      case "$(tr '\\0' ' ' < /proc/$p/cmdline)" in *install-sandboxd.sh* | timeout*) kill -TERM "$p" 2>/dev/null ;; *) break ;; esac
+      # Codex PR495-r3: a group signal never reaches \`timeout\` (it leads its own group), so the walk passes it unsignalled.
+      case "$(tr '\\0' ' ' < /proc/$p/cmdline)" in timeout*) ;; *install-sandboxd.sh*) kill -TERM "$p" 2>/dev/null ;; *) break ;; esac
       p=$(up "$p")
     done
     kill -TERM $$
@@ -1850,15 +1852,15 @@ const reporterBody = () => {
 };
 // Codex PR495-r2 (1): each step is its \`timeout\`'s direct child with a kill-after, so a TERM sent to \`timeout\` is followed by
 // KILL within 1 s; removal within 59 s, check within 4 s.
-const RELEASE_RM = `timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >/dev/null || :\n      _sbd_f="\${STAGE%/*}"`;
+const RELEASE_RM = `if timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >/dev/null; then _sbd_g=0; fi\n      _sbd_f="\${STAGE%/*}"`;
 // Codex PR495-r2 (2): absence is proved only by a parent listing that exited 0, starts with the parent and lacks the path.
-const RELEASE_OK = `if _sbd_o=$(timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print) && [ "\${_sbd_o%%$'\\n'*}" = "$_sbd_f" ]; then\n        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac\n      else printf 'x1\\n'; fi`;
+const RELEASE_OK = `if [ "$_sbd_g" = 0 ] && _sbd_o=$(timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print) && [ "\${_sbd_o%%$'\\n'*}" = "$_sbd_f" ]; then\n        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac\n      else printf 'x1\\n'; fi`;
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a staging failure or `install-unfinished` releases the build directory through a removal that ignores the signals", { timeout: 120_000 }, () => {
-  // KILL_AT_RM sends SIGTERM to `rm`, to `timeout`, to the reporter and to the installer's EXIT trap shell; `rm` runs
-  // with it ignored (`env --ignore-signal`), `timeout` passes it on as TERM, the others ignore it, so the removal still
-  // empties `builds`, and the release is judged on the bounded absence check's `ok` alone, never on the status of a
-  // signalled `timeout` (143 under uutils coreutils, the child's under GNU; Codex PR495-r1 (3)).
+  // KILL_AT_RM sends SIGTERM to \`rm\`, to the reporter and to the installer's EXIT trap shell, as a signal to the run's
+  // process group would; \`timeout\` leads its own group, so it is passed over (Codex PR495-r3; a TERM sent to \`timeout\` by
+  // pid fails the release closed, its own case below). \`rm\` runs with the signal ignored (\`env --ignore-signal\`) and the
+  // others ignore it, so the removal empties \`builds\`, \`timeout\` exits 0 and the listing proves the release.
   const s = install({ FAIL: "build", KILL_AT_RM: "1" });
   assert.equal(s.r.status, 1);
   assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\n");
@@ -1889,6 +1891,12 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r1 (2)): a removal that fails pri
   assert.equal(readdir(path.join(s.root, "builds")).length, 1, "what it could not remove is still there, and said so");
   const f = install({ FAIL: "build", FAIL_RM_BUILD: "1" });
   assert.equal(f.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
+  // Codex PR495-r3: a removal that removes the directory but exits non-zero fails \`cleanup\` and the release.
+  const rf = install({ FAIL: "build", RM_THEN_FAIL: "1" });
+  assert.equal(rf.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
+  assert.deepEqual(readdir(path.join(rf.root, "builds")), [], "the directory is gone, yet the failed removal is reported");
+  const rt = install({ RM_THEN_FAIL: "1" });
+  assert.equal(rt.r.stderr, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
   // A removal that exits 0 but leaves the directory is caught by the absence check.
   const k = install({ FAIL: "build", KEEP_RM_BUILD: "1" });
   assert.equal(k.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
