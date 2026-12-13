@@ -70,7 +70,7 @@ test("AT16 reads run in a bounded transaction (ADR-0011 §9)", async () => {
 
 test("AT16 history: bad arguments and too many runs are refused; an uncounted-only run keeps its newest error", async () => {
   await assert.rejects(() => readHistoryJson(fake(), ""), TypeError);
-  await assert.rejects(() => readHistoryJson(fake({ runs: Array.from({ length: 10_001 }, (_, i) => ({ id: `z${i}`, status: "succeeded", model: "m", endedAt: E })) }), "t"), RangeError);
+  await assert.rejects(() => readHistoryJson(fake({ runs: Array.from({ length: 10_001 }, (_, i) => ({ id: `z${i}`, status: "succeeded", model: "m", endedAt: E, errors: [], artifacts: [] })) }), "t"), RangeError);
   const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "limit_hit", model: "m", endedAt: E, errors: [{ type: "timeout", message: "t", countsAsAttempt: false, createdAt: "2026-12-13T00:00:05.000Z" }], artifacts: [] }] }), "t");
   assert.equal(readHistory(t)[0].errorType, "timeout");
 });
@@ -135,7 +135,7 @@ test("AT16 history 18b: equal timestamps are unsettled; 10 001 settled rows behi
 
 test("AT16 history 18c: a run that is running or queued (reopened by markRunning with ended_at kept or cleared) defers the whole history; the query reads every run of the task", async () => {
   const reopened = { id: "re", status: "running", model: "m", endedAt: E, errors: [], artifacts: [] };
-  const ok = { id: "ok", status: "failed", model: "m", endedAt: E, errors: [], artifacts: [] };
+  const ok = { id: "ok", status: "succeeded", model: "m", endedAt: E, errors: [], artifacts: [] };
   assert.equal(await readHistoryJson(fake({ runs: [ok, reopened] }), "t"), undefined);
   assert.deepEqual(fake.last.where, { taskId: "t" });
   const cleared = { id: "cl", status: "running", model: "m", endedAt: null, errors: [], artifacts: [] };
@@ -157,4 +157,19 @@ test("AT16 history 18d: the reader does not look at run events; an error with no
 test("AT16 config 18d: deadlockAttempts must be a finite integer (a decimal string of one is accepted); anything else defers", async () => {
   for (const bad of [1.5, "x", "", "  ", "0x10", "1e2", null, NaN, Infinity, undefined, true]) assert.equal(await readConfigJson(fake({ settings: { deadlockAttempts: bad } })), undefined, String(bad));
   assert.equal(JSON.parse(await readConfigJson(fake({ settings: { deadlockAttempts: "3" } }))).deadlockAttempts, 3);
+});
+
+test("AT16 history rule 21: a run or error row with a wrong shape (no error type, non-boolean counted flag, no artifact path) defers the whole history", async () => {
+  const ok = { id: "ok", status: "succeeded", model: "m", endedAt: E, errors: [], artifacts: [] };
+  const err = { type: "internal", message: "a", countsAsAttempt: true, createdAt: "2026-12-13T00:00:05.000Z" };
+  for (const bad of [{ ...err, type: undefined }, { ...err, type: "" }, { ...err, message: 5 }, { ...err, countsAsAttempt: "yes" }]) {
+    assert.equal(await readHistoryJson(fake({ runs: [ok, { ...ok, id: "b", errors: [bad] }] }), "t"), undefined);
+  }
+  assert.equal(await readHistoryJson(fake({ runs: [ok, { ...ok, id: "b", artifacts: [{}] }] }), "t"), undefined);
+  // a failed run with no error row, and a missing or null list, are the wrong shape (a failed run without its error would reach decideNext uncounted)
+  assert.equal(await readHistoryJson(fake({ runs: [ok, { ...ok, id: "nf", status: "failed" }] }), "t"), undefined);
+  assert.equal(await readHistoryJson(fake({ runs: [ok, { ...ok, id: "ne", errors: null }] }), "t"), undefined);
+  assert.equal(await readHistoryJson(fake({ runs: [ok, { ...ok, id: "na", artifacts: undefined }] }), "t"), undefined);
+  assert.equal(await readHistoryJson(fake({ runs: [ok, { ...ok, id: "", }] }), "t"), undefined);
+  assert.equal(JSON.parse(await readHistoryJson(fake({ runs: [ok, { ...ok, id: "g", errors: [err] }] }), "t")).length, 2);
 });

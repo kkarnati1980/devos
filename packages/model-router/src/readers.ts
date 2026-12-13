@@ -46,7 +46,18 @@ const FINISHED = ["succeeded", "failed", "limit_hit", "cancelled"] as const;
 const MAX_RUNS = 10_000;
 const PAGE_SIZE = 1_000;
 /** Rule 18b: a run is settled only when it has ended and its newest error is earlier than ended_at (the columns are read at millisecond precision, so an equal reading is unsettled), with no slack (a retry's error can land seconds after the previous end); otherwise it is mid-retry and is read on the next call. */
+function wellFormed(r: RunRow): boolean {
+  if (r === null || typeof r !== "object") return false;
+  for (const f of [r.id, r.status, r.model]) if (typeof f !== "string" || f === "") return false;
+  // errors and artifacts must be arrays (a missing or null list is a wrong shape, never an empty one), and a failed run must carry the error that explains it: without it decideNext would count the failure as uncounted (Codex PR493-r2, pre-review).
+  if (!Array.isArray(r.errors) || !Array.isArray(r.artifacts)) return false;
+  if (r.status === "failed" && r.errors.length === 0) return false;
+  for (const e of r.errors) if (e === null || typeof e !== "object" || typeof e.type !== "string" || e.type === "" || typeof e.message !== "string" || typeof e.countsAsAttempt !== "boolean") return false;
+  for (const x of r.artifacts) if (x === null || typeof x !== "object" || typeof x.storagePath !== "string") return false;
+  return true;
+}
 function settled(r: RunRow): boolean {
+  if (!wellFormed(r)) return false; // rule 21 (Codex PR493-r2): a row whose shape this reader cannot place is never reported; it defers, as a mid-retry run does
   if (!(FINISHED as readonly string[]).includes(r.status)) return false; // reopened by markRunning: still in flight (Codex PR490-r1)
   if (r.endedAt == null) return false;
   const ended = new Date(r.endedAt).getTime();
@@ -87,13 +98,16 @@ export async function readHistoryJson(db: ReaderDb, taskId: string): Promise<str
           artifacts: { orderBy: [{ createdAt: "asc" }, { id: "asc" }], select: { storagePath: true } },
         },
       });
+      if (!Array.isArray(page)) { deferred = true; return out; }
       for (const r of page) {
         if (!settled(r)) { deferred = true; continue; }
         out.push(r);
         if (out.length > MAX_RUNS) throw new RangeError(`a task has more than ${MAX_RUNS} finished runs`);
       }
       if (page.length < PAGE_SIZE) return out;
-      cursor = page[page.length - 1]!.id;
+      const lastId = (page[page.length - 1] as RunRow | null)?.id;
+      if (typeof lastId !== "string") { deferred = true; return out; }
+      cursor = lastId;
     }
   });
   if (deferred || done.length === 0) return undefined;
