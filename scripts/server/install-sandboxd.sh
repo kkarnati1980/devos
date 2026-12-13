@@ -424,8 +424,9 @@ fi
 # abandons the current command and the run, and runs the EXIT trap (a trap abandoned the same way ends the shell). So:
 # - an abandoned tail release reaches the EXIT trap with RELFAIL already set, which prints `sandboxd-install-release-failed`
 #   without trying again, as for any failed tail release;
-# - the lock is held at most 15 s longer than the 65 s read (no reporter exists during the retry, so nothing of the run's is
-#   left running), and then the shell exits and the lock is released;
+# - the release holds the lock at most 15 s longer than the 65 s read (no reporter exists during the retry, so nothing of
+#   the run's is left running); each later external step (`say`) has its own bound plus the same retry; then the shell exits
+#   and the lock is released;
 # - recorded limit: an EXIT-trap release abandoned this way prints no line, as every line of the installer is written by an
 #   external `timeout printf` (`say`), which needs a fork too; under process exhaustion the installer can print nothing, and
 #   its exit status (not 0) is the only report. Nothing is left running and the lock is released.
