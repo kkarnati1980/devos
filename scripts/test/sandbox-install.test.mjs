@@ -660,7 +660,9 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
     const releasePipe = [
       `      if [ "$_sbd_k" != 0123 ]; then printf 'nofd\\n'; exit 0; fi`,
       // Codex PR499-r1: the listing coproc's status line, written only into the reporter's own pipe.
-      `        coproc _sbd_L { timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print; printf 'e%d\\n' "$?"; }`,
+      `        coproc _sbd_L { read -r _sbd_g || exit 0; [ "$_sbd_g" = go ] || exit 0; timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print; printf 'e%d\\n' "$?"; }`,
+      // Codex PR499-r2: the reporter's \`go\` to the listing coproc, written to its own dup of that coproc's write end.
+      `          printf 'go\\n' >&"$_sbd_k"`,
       // Codex PR498-r5: the reporter's `r` (ready) line, written only into the release's pipe.
       `      printf 'r\\n'`,
       // Codex PR495-r2 (2): the reporter's one status line goes only into the release's pipe.
@@ -1861,7 +1863,7 @@ const RELEASE_RM = `if timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP 
 // Codex PR495-r2 (2): absence is proved only by a parent listing that exited 0, starts with the parent and lacks the path.
 // Codex PR499-r1: the listing is read from the reporter's own coproc with a bounded builtin read, never by waiting for
 // end-of-file in a command substitution, and proves only with its status line \`e0\`.
-const RELEASE_OK = `if [ "$_sbd_g" = 0 ]; then\n        coproc _sbd_L { timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print; printf 'e%d\\n' "$?"; }\n        if [ -n "\${_sbd_L[0]-}" ] && exec {_sbd_q}<&"\${_sbd_L[0]-}"; then IFS= read -r -d '' -t 5 -u "$_sbd_q" _sbd_o || :; fi\n      fi\n      case "$_sbd_o" in *$'\\n'e0$'\\n') _sbd_o="\${_sbd_o%$'\\n'e0$'\\n'}" ;; *) _sbd_o="" ;; esac\n      if [ "$_sbd_g" = 0 ] && [ -n "$_sbd_o" ] && [ "\${_sbd_o%%$'\\n'*}" = "$_sbd_f" ]; then\n        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac\n      else printf 'x1\\n'; fi`;
+const RELEASE_OK = `if [ "$_sbd_g" = 0 ]; then\n        coproc _sbd_L { read -r _sbd_g || exit 0; [ "$_sbd_g" = go ] || exit 0; timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print; printf 'e%d\\n' "$?"; }\n        _sbd_k=""\n        if [ -n "\${_sbd_L[0]-}" ] && [ -n "\${_sbd_L[1]-}" ] && exec {_sbd_q}<&"\${_sbd_L[0]-}" && exec {_sbd_k}>&"\${_sbd_L[1]-}"; then\n          printf 'go\\n' >&"$_sbd_k"\n          exec {_sbd_k}>&-\n          IFS= read -r -d '' -t 5 -u "$_sbd_q" _sbd_o || :\n        fi\n      fi\n      case "$_sbd_o" in *$'\\n'e0$'\\n') _sbd_o="\${_sbd_o%$'\\n'e0$'\\n'}" ;; *) _sbd_o="" ;; esac\n      if [ "$_sbd_g" = 0 ] && [ -n "$_sbd_o" ] && [ "\${_sbd_o%%$'\\n'*}" = "$_sbd_f" ]; then\n        case $'\\n'"$_sbd_o"$'\\n' in *$'\\n'"$STAGE"$'\\n'*) printf 'x1\\n' ;; *) printf 'x0\\n' ;; esac\n      else printf 'x1\\n'; fi`;
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a staging failure or `install-unfinished` releases the build directory through a removal that ignores the signals", { timeout: 120_000 }, () => {
   // KILL_AT_RM sends SIGTERM to \`rm\`, to the reporter and to the installer's EXIT trap shell, as a signal to the run's
@@ -1883,6 +1885,22 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a s
   // uutils \`timeout -s KILL\` kills only that child.
   assert.ok(reporter.includes(RELEASE_OK), reporter);
   assert.equal((releaseBody().match(/\brm\b/g) || []).length, 1, "one rm");
+  // Codex PR499-r2, design note "No coproc can end before its pipe ends are duplicated": every coproc of the release waits
+  // for \`go\` on its stdin before its first external step, and its reader sends \`go\` only after duplicating both ends.
+  const body = releaseBody();
+  const starts = [...body.matchAll(/coproc (_sbd_[A-Za-z]+) \{/g)];
+  assert.deepEqual(starts.map((m) => m[1]), ["_sbd_r", "_sbd_L"], "the release has exactly the reporter and the listing coprocs");
+  for (const m of starts) {
+    const rest = body.slice(m.index);
+    const firstStep = rest.search(/\btimeout\b/);
+    const wait = rest.indexOf('read -r _sbd_g || exit 0');
+    const isGo = rest.indexOf('[ "$_sbd_g" = go ] || exit 0');
+    assert.ok(wait > 0 && isGo > wait && isGo < firstStep, `${m[1]} waits for go before its first external step`);
+    const dups = `exec {_sbd_q}<&"\${${m[1]}[0]-}" && exec {_sbd_k}>&"\${${m[1]}[1]-}"`;
+    const at = body.indexOf(dups);
+    assert.ok(at > m.index, `${m[1]}'s reader dups both ends with defaults`);
+    assert.ok(body.indexOf(`printf 'go\\n' >&"$_sbd_k"`, at) > at, `${m[1]}'s reader sends go to its own copy after the dups`);
+  }
   // The staging run keeps its AT16s removal, and no run makes a FIFO.
   const st = setup({ FAIL: "build", FAIL_RM_BUILD: "1" });
   assert.equal(st.r.stderr, "sandboxd-install-failed build-launcher\n");

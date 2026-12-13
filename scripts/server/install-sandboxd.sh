@@ -463,6 +463,15 @@ fi
 # 0 and everything it printed was read); a timed-out, partial or failed listing is `x1`. Worst case after `go`: 15 s +
 # 59 s for the removal, 15 s of fork retries for the listing's coproc and the 5 s read, at most 94 s, inside the 120 s
 # read. A `find` stuck in uninterruptible I/O is left to init holding nothing of the run's, as a stuck `rm` is.
+# Design note "No coproc can end before its pipe ends are duplicated" (Codex PR499-r2): bash reaps a finished coproc and
+# closes its `NAME[0]`/`NAME[1]` between any two commands, so a coproc that may finish on its own before the reader dups
+# its read end (the listing could print `e0` and exit at once) can turn a proved release into an empty read and a false
+# `x1`. Every coproc of the release therefore waits for `go` on its stdin before doing anything that can end it: the
+# reporter (`_sbd_r`, since PR498-r5) and now the listing (`_sbd_L`). Its reader dups both ends once, with defaults, then
+# writes `go` to its own copy, closes that copy and reads only from its own copy of the read end, so a reap after the dups
+# changes nothing. A coproc whose ends were already gone (the dup fails) is never sent `go`; it reads end-of-file when
+# the reporter exits and ends without starting `find`, and the release is `x1` (fails closed, as before). The bounds are
+# unchanged: the listing's `timeout` starts only after `go`, and the reporter's read of it is still the 5 s builtin read.
 release() {
   # Pre-review of the PR492-r1 fix (low 1): a run that failed before its build directory was made has nothing to release.
   if [ -z "$STAGE" ]; then return 0; fi
@@ -495,8 +504,13 @@ release() {
       if timeout -s KILL -k 1 58 env --ignore-signal=INT,TERM,HUP rm -rf -- "$STAGE" >&2; then _sbd_g=0; fi
       _sbd_f="${STAGE%/*}"
       if [ "$_sbd_g" = 0 ]; then
-        coproc _sbd_L { timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print; printf 'e%d\n' "$?"; }
-        if [ -n "${_sbd_L[0]-}" ] && exec {_sbd_q}<&"${_sbd_L[0]-}"; then IFS= read -r -d '' -t 5 -u "$_sbd_q" _sbd_o || :; fi
+        coproc _sbd_L { read -r _sbd_g || exit 0; [ "$_sbd_g" = go ] || exit 0; timeout -s KILL -k 1 3 find -P "$_sbd_f" -maxdepth 1 -print; printf 'e%d\n' "$?"; }
+        _sbd_k=""
+        if [ -n "${_sbd_L[0]-}" ] && [ -n "${_sbd_L[1]-}" ] && exec {_sbd_q}<&"${_sbd_L[0]-}" && exec {_sbd_k}>&"${_sbd_L[1]-}"; then
+          printf 'go\n' >&"$_sbd_k"
+          exec {_sbd_k}>&-
+          IFS= read -r -d '' -t 5 -u "$_sbd_q" _sbd_o || :
+        fi
       fi
       case "$_sbd_o" in *$'\n'e0$'\n') _sbd_o="${_sbd_o%$'\n'e0$'\n'}" ;; *) _sbd_o="" ;; esac
       if [ "$_sbd_g" = 0 ] && [ -n "$_sbd_o" ] && [ "${_sbd_o%%$'\n'*}" = "$_sbd_f" ]; then
