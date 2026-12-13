@@ -1540,3 +1540,16 @@ test("Design note \"A send is allowed by one locked claim\": another delivery's 
   assert.equal(store.costs.length, 0);
   assert.notEqual(out.status, "succeeded");
 });
+
+test("Pre-review of a2 (low 2): a client that gives up while the claim is pending logs its outcome after the claim, at seq 3", async () => {
+  const store = seeded();
+  const orig = store.claimSend.bind(store);
+  store.claimSend = async (...a) => { await new Promise((r) => setTimeout(r, 50)); return orig(...a); };
+  const out = await runReview(deps(store, async (_r, opts) => { void opts.beforeSend(); return { status: "error", reason: "not_sent" }; }), job());
+  const evs = store.events.filter((e) => e.runId === "run-1");
+  assert.equal(evs[1].payload.status, SENDING);
+  assert.equal(evs[2].seq, 3);
+  assert.equal(evs[2].payload.reason, "review-not_sent");
+  assert.equal(store.costs.length, 0);
+  assert.notEqual(out.reason, "review-interrupted");
+});
