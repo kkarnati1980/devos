@@ -186,7 +186,7 @@ exec ${REAL_RM} "$@"
   // must not trace its own commands onto a full pipe): `NAME=value ...`.
   // ARGS (w3-b2b-1): the installer's arguments (`["--install"]` for the installing run); none is the staging run. Codex
   // PR488-r3 (low): the full-pipe wrappers pass them on too (`"$@"`).
-  // LIMIT_MS (w3-b2b-1a-i-b): a longer limit for the one case whose release waits out its own 60 s deadline.
+  // LIMIT_MS (w3-b2b-1a-i-b): a longer limit for the one case whose release waits out its own 68 s deadline (60 s before Codex PR499-r3).
   const { STDOUT, ENV_AT_EXEC, ARGS = [], LIMIT_MS = SPAWN_LIMIT_MS, ...rest } = env;
   // STDOUT=full-stderr: the same for stderr (and so for fd 8, which the installer duplicates from it).
   const wrap =
@@ -1865,7 +1865,7 @@ const reporterBody = () => {
   return { reporter: body.slice(a + "coproc _sbd_r {\n".length, b), own: body.slice(0, a) + body.slice(b + "\n    }\n".length) };
 };
 // Codex PR495-r2 (1): each step is its \`timeout\`'s direct child with a kill-after, so a TERM sent to \`timeout\` is followed by
-// KILL within 1 s; removal within 59 s, check within 4 s.
+// KILL within 1 s; removal within 69 s (59 s before Codex PR499-r3), check within 4 s.
 // Codex PR499-r3, design note "The removal's bound starts before \`go\`": the removal is launched under its running \`timeout\`
 // before \`r\`, and its \`sh\` execs \`rm\` only after \`go\`; its verdict is \`timeout\`'s status line \`e0\`, read with a bound.
 const RELEASE_RM = `printf 'go\\n' >&"$_sbd_l"\n      exec {_sbd_l}>&-\n      if read -r -t 75 -u "$_sbd_t" _sbd_o && [ "$_sbd_o" = e0 ]; then _sbd_g=0; fi\n      exec {_sbd_t}<&-\n      _sbd_o=""\n      _sbd_f="\${STAGE%/*}"`;
@@ -1889,7 +1889,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a s
   // By source: the one removal, with the signals ignored by `env` right before `rm`, bounded by its parent `timeout`.
   const { reporter } = reporterBody();
   assert.ok(reporter.includes(RELEASE_RM), reporter);
-  // Codex PR495-r1 (2), r2, r3: the absence check is the reporter's, bounded on its own (4 s) after the removal's 59 s;
+  // Codex PR495-r1 (2), r2, r3: the absence check is the reporter's, bounded on its own (4 s) after the removal's 69 s;
   // \`x0\` only when the removal's \`timeout\` exited 0 and the listing proved absence. \`rm\` stays \`timeout\`'s direct child:
   // uutils \`timeout -s KILL\` kills only that child.
   assert.ok(reporter.includes(RELEASE_OK), reporter);
@@ -2006,7 +2006,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1), PR492-r2, PR492-r3 (1), (
 });
 
 // Codex PR486-r3, PR492-r1 (1), (2): a removal that never ends (also one that closes its stdout first), in the EXIT trap
-// after a staging failure or in the installing run's own tail after staging, is killed by `timeout` at 60 s, never waited
+// after a staging failure or in the installing run's own tail after staging, is killed by `timeout` at 68 s (60 s before Codex PR499-r3), never waited
 // for by this shell, reported once, and leaves nothing running.
 const hangCase = (env, want) => {
   const t0 = Date.now();
@@ -2019,7 +2019,7 @@ const hangCase = (env, want) => {
   const took = Date.now() - t0;
   assert.equal(s.r.status, 1, s.r.stderr);
   assert.equal(s.r.stderr, want);
-  assert.ok(took >= 55_000 && took < 90_000, `bounded at about 60 s, once: ${took} ms`);
+  assert.ok(took >= 55_000 && took < 90_000, `bounded at about 68 s, once: ${took} ms`);
   const pid = readFileSync(pidFile, "utf8").trim();
   assert.match(pid, /^[0-9]+$/);
   // Pre-review of 1a-i-b (low 4): a killed process may stay a zombie until it is reaped, so "gone" is no /proc entry or
@@ -2031,11 +2031,11 @@ const hangCase = (env, want) => {
   assert.equal(readdir(path.join(s.root, "builds")).length, 1, "the directory it could not remove is still there, and said so");
 };
 
-test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r3): a removal that never ends is killed at 60 s by `timeout` and reported", { timeout: 120_000 }, () => {
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r3): a removal that never ends is killed at 68 s by `timeout` and reported", { timeout: 120_000 }, () => {
   hangCase({ FAIL: "build" }, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
 });
 
-test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r1 (1)): a removal that closes its stdout and then never ends is killed at 60 s and reported", { timeout: 120_000 }, () => {
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r1 (1)): a removal that closes its stdout and then never ends is killed at 68 s and reported", { timeout: 120_000 }, () => {
   hangCase({ FAIL: "build", CLOSED: "1" }, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
 });
 
@@ -2045,7 +2045,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r1 (2)): a stalled removal in the
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR495-r2 (1)): a TERM sent to `timeout` while `rm` hangs with TERM ignored is followed by KILL within 1 s; nothing is left running", { timeout: 60_000 }, () => {
   // Without \`-k\`, uutils 0.10.0 forwards the TERM (ignored) and then waits for \`rm\` with no bound, and GNU waits out the
-  // whole 59 s: either fails the time check below.
+  // whole 69 s: either fails the time check below.
   const t0 = Date.now();
   const hangDir = mkdtempSync(path.join(os.tmpdir(), "devos-rmterm-"));
   made.push(hangDir);
