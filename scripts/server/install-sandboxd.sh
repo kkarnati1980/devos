@@ -460,7 +460,8 @@ fi
 # coproc of the reporter's own (`_sbd_L`), as `timeout -s KILL -k 1 3 find ...` followed by its status line `e<n>`, and
 # the reporter reads it with one builtin `read -d '' -t 5` (end-of-file or 5 s, whichever comes first; no path is opened,
 # the pipe comes from bash). The listing proves the release only when the read ends with the line `e0` (so `find` exited
-# 0 and everything it printed was read); a timed-out, partial or failed listing is `x1`. Worst case after `go`: 15 s +
+# 0 and everything it printed was read); a failed or partial listing, or a read that times out before the line `e0`
+# was read, is `x1` (pre-review low 1 of PR499-r2: a read that times out after `e0` keeps the complete listing and proves). Worst case after `go`: 15 s +
 # 59 s for the removal, 15 s of fork retries for the listing's coproc and the 5 s read, at most 94 s, inside the 120 s
 # read. A `find` stuck in uninterruptible I/O is left to init holding nothing of the run's, as a stuck `rm` is.
 # Design note "No coproc can end before its pipe ends are duplicated" (Codex PR499-r2): bash reaps a finished coproc and
@@ -472,6 +473,9 @@ fi
 # changes nothing. A coproc whose ends were already gone (the dup fails) is never sent `go`; it reads end-of-file when
 # the reporter exits and ends without starting `find`, and the release is `x1` (fails closed, as before). The bounds are
 # unchanged: the listing's `timeout` starts only after `go`, and the reporter's read of it is still the 5 s builtin read.
+# Recorded limit (pre-review low 3): under process exhaustion the listing's fork of `timeout` after `go` can be delayed by
+# bash's retries (up to 15 s), past the 5 s read, so a release that worked reports `x1` (`release-failed`): a false
+# failure that fails closed and stays inside every bound, never a false success.
 release() {
   # Pre-review of the PR492-r1 fix (low 1): a run that failed before its build directory was made has nothing to release.
   if [ -z "$STAGE" ]; then return 0; fi
