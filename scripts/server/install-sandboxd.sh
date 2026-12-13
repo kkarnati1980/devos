@@ -524,7 +524,7 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 # configuration in the staging directory still exists), then the staging directory removed; otherwise the run fails
 # `cleanup` (and the EXIT trap tries again, best effort). The EXIT trap then has nothing left.
 # M3.1 w3-b2b-1a-i (AT16w-1a-i-a): the installing run ends here, before anything is published, with a fixed reason; the EXIT
-# trap releases this run's tags and its build directory (bounded). So a merged 1a-i makes no systemd change and leaves
+# trap releases this run's tags and its build directory. So a merged 1a-i makes no systemd change and leaves
 # nothing; the transaction (publish, load, proof start, halt) is w3-b2b-1a-ii's, split at the review-round limit on #484.
 if [ "$MODE" = install ]; then
   fail install-unfinished
