@@ -2469,11 +2469,10 @@ test("w3-b2b-1 (AT16w-1, AT16v, pre-review of the PR481-r2 fix): a signal that r
   assert.ok(!sdCalls(s).some((c) => c.startsWith("systemctl disable")));
 });
 
-test("w3-b2b-1 (AT16w-1, pre-review of the PR481-r2 fix, low): by source, the group lookup and `groupadd` are time-limited, and no unproved unit is reset", () => {
+// The group-lookup half of this case is AT16w-1a-i-a's (Codex PR486-r2 (3)): the staging run keeps main's line word for word
+// and the installing run's lookup is `ix`-limited; both are proved by the AT16w-1a-i-a group and `ix` cases above.
+test("w3-b2b-1a-ii (AT16w-1a, pre-review of the PR481-r2 fix, low): by source, no unproved unit is reset", () => {
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
-  const grp = src.filter((l) => /\b(getent|groupadd)\b/.test(l));
-  assert.ok(grp.length >= 1);
-  for (const l of grp) for (const m of l.matchAll(/(\S+\s+\S+\s+\S+\s+)?\b(getent|groupadd)\b/g)) assert.match(m[0], /^timeout --kill-after=\d+ \d+ (getent|groupadd)$/, l);
   const resets = src.filter((l) => /reset-failed/.test(l));
   assert.equal(resets.length, 1);
   assert.match(resets[0], /^  if \[ "\$OWNED" = 1 \] && down; then sc reset-failed devos-sandboxd\.service; fi$/);
