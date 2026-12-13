@@ -43,10 +43,17 @@ test("AT16 history: a later policy or budget stop on a retried run is the run's 
   assert.equal(readHistory(t)[0].errorType, "policy_denied");
 });
 
+test("AT16 history: a late budget stop on a retried limit_hit run reaches decideNext as a budget pause", async () => {
+  const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "limit_hit", model: "m", errors: [{ type: "internal", message: "a", countsAsAttempt: true }, { type: "budget_exceeded", message: "cap", countsAsAttempt: false }], artifacts: [] }] }), "t");
+  const h = readHistory(t);
+  assert.equal(h[0].errorType, "budget_exceeded");
+  assert.deepEqual(decideNext({ taskId: "t", role: "builder" }, h), { kind: "paused", reason: "budget_exceeded", runId: "r" });
+});
+
 test("AT16 reads run in a bounded transaction (ADR-0011 §9)", async () => {
   fake.raw = [];
   await readHistoryJson(fake(), "t");
-  assert.deepEqual(fake.tx, { timeout: 10_000, maxWait: 10_000 });
+  assert.deepEqual(fake.tx, { timeout: 10_000, maxWait: 10_000, isolationLevel: "RepeatableRead" });
   assert.match(fake.raw[0][0], /set_config\('statement_timeout', \?, true\)/);
   assert.equal(fake.raw[0][1], "5000");
   fake.raw = [];

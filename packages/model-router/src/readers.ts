@@ -20,11 +20,13 @@ export interface ReaderTx {
 }
 
 export interface ReaderDb {
-  $transaction<T>(fn: (tx: ReaderTx) => Promise<T>, options?: { timeout?: number; maxWait?: number }): Promise<T>;
+  $transaction<T>(fn: (tx: ReaderTx) => Promise<T>, options?: { timeout?: number; maxWait?: number; isolationLevel?: "RepeatableRead" }): Promise<T>;
 }
 
-/** Rule 21 (ADR-0011 §9): every read is one transaction with a 10 s deadline and a transaction-local 5 s statement_timeout. */
-const TX = { timeout: 10_000, maxWait: 10_000 };
+/** Rule 21 (ADR-0011 §9): every read is one RepeatableRead transaction with a 10 s deadline and a transaction-local 5 s statement_timeout. */
+// RepeatableRead: the run and its errors and artifacts are separate statements, so one snapshot keeps a run's status and
+// its errors from different moments apart when M1.5 retries it mid-read (Codex PR487-r2).
+const TX = { timeout: 10_000, maxWait: 10_000, isolationLevel: "RepeatableRead" as const };
 const STATEMENT_TIMEOUT_MS = "5000";
 function bounded<T>(db: ReaderDb, fn: (tx: ReaderTx) => Promise<T>): Promise<T> {
   return db.$transaction(async (tx) => {
