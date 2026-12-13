@@ -450,7 +450,10 @@ fi
 #   once this shell exits, or a line other than `go`, and exits without starting anything.
 # - After `go` the reporter makes only builtin steps (the dup `exec <&3 3<&-`, which opens no path) and the two bounded
 #   steps (the removal's stdout is now a dup of fd 2, already /dev/null, instead of an open of /dev/null), whose worst case with bash's fork retries is the 108 s above. So every step of the release is bounded: at most
-#   10 s before `go` (the reporter holds neither the lock nor the caller's stderr by then) and 120 s after it.
+#   15 s of fork retries for the reporter, 10 s before `go` (the reporter holds neither the lock nor the caller's stderr by
+#   then) and 120 s after it, so the release holds the lock at most 145 s (pre-review low 1; older notes' "135 s" and
+#   "15 s longer than the 120 s read" predate the 10 s ready wait). `trap '' PIPE` above is not scoped by the group: PIPE
+#   stays ignored for the rest of the run, so a later `say` into a broken pipe fails with EPIPE (still `|| true`; low 2).
 release() {
   # Pre-review of the PR492-r1 fix (low 1): a run that failed before its build directory was made has nothing to release.
   if [ -z "$STAGE" ]; then return 0; fi
