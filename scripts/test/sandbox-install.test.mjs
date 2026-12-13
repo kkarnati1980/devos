@@ -1546,7 +1546,8 @@ function fakeSystemd(p) {
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/bash
 echo "systemctl $*" >> "${dir}/calls.log"
 for a in "$@"; do [ "$a" = "$SD_FAIL" ] && exit 1; done
-case "$1" in list-units) printf '%s' "$SD_LIST"; exit 0 ;; esac
+# SD_LIST_HANG (Codex PR488-r1 pre-review, the PR473-r1 cases): the list-units read never answers.
+case "$1" in list-units) [ -n "$SD_LIST_HANG" ] && exec ${REAL_SLEEP} 120; printf '%s' "$SD_LIST"; exit 0 ;; esac
 exit 1
 `);
   writeFileSync(path.join(bin, "busctl"), `#!/bin/bash
@@ -1624,9 +1625,15 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR484-r1 (3), PR484-r2 (1)): a linked or 
   }
 });
 
-test("w3-b2b-1a-i (AT16w-1a-i-a): a unit the manager holds, a `current` link, or a manager read not proved fails `installed` before anything is staged", { timeout: 180_000 }, () => {
+test("w3-b2b-1a-i (AT16w-1a-i-a): a unit the manager holds, a `current` link, or a manager read not proved fails `installed` before anything is staged", { timeout: 240_000 }, () => {
   const cases = [
     ["a listed unit", { SD_LIST: "devos-sandboxd.service loaded active running x\n" }, () => {}],
+    // The PR473-r1 cases, carried forward: any unit the pattern lists, whatever its state or type, and a read that never answers.
+    ["a listed not-found unit", { SD_LIST: "devos-sandboxd.service not-found inactive dead devos-sandboxd.service\n" }, () => {}],
+    ["a listed masked unit", { SD_LIST: "devos-sandboxd.service masked inactive dead devos-sandboxd.service\n" }, () => {}],
+    ["a listed failed unit", { SD_LIST: "devos-sandboxd.service loaded failed failed x\n" }, () => {}],
+    ["a listed socket unit", { SD_LIST: "devos-sandboxd.socket loaded active listening x\n" }, () => {}],
+    ["a list-units that never answers", { SD_LIST_HANG: "1" }, () => {}],
     ["a held alias", { SD_HELD: "devos-sandboxd.socket" }, () => {}],
     ["a held timer", { SD_HELD: "devos-sandboxd.timer" }, () => {}],
     ["a held service", { SD_HELD: "devos-sandboxd.service" }, () => {}],
