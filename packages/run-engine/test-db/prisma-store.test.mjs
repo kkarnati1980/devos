@@ -461,7 +461,8 @@ test("DB: a stop that starts while a claim holds its lock waits until the claim 
   const store = new PrismaRunStore(db);
   const f = await runFixture(db);
   await store.appendEvent(claimMarker(f.runId));
-  // Hold the claim's own locks (the same FOR SHARE) in a transaction, as a claim between its lock and its commit does.
+  // Hold the claim's own locks in a transaction, as a claim between its lock and its commit does. This SELECT is a copy
+  // of PrismaRunStore.claimSend's locking statement (src/prisma-store.ts): keep the two the same.
   const holder = await holdWrite((tx) => tx.$queryRaw`SELECT r.id FROM run r JOIN project p ON p.id = r.project_id WHERE r.id = ${f.runId}::uuid FOR SHARE OF r, p`);
   try {
     const cancelling = store.finishOpenRun(f.runId, "cancelled", 0);
@@ -470,9 +471,11 @@ test("DB: a stop that starts while a claim holds its lock waits until the claim 
     pausing.catch(() => {});
     assert.equal(await waitingOnRow(), true);
     assert.equal((await db.run.findUnique({ where: { id: f.runId } })).status, "queued");
+    assert.equal((await db.project.findUnique({ where: { id: f.projectId } })).pausedAt, null);
     await holder.release();
     assert.equal(await cancelling, true);
     await pausing;
+    assert.notEqual((await db.project.findUnique({ where: { id: f.projectId } })).pausedAt, null);
   } finally {
     await holder.release().catch(() => {});
   }
