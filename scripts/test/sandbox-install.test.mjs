@@ -1953,38 +1953,39 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, AT16s, Codex PR486-r2 (3)): the group lookup is
   assert.ok(!/timeout/.test(block.split("\n").find((l) => l.includes("getent") && !l.includes("ix ")) ?? ""), "no time limit in the staging run");
 });
 
-test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR488-r3 (1)): `--install` stops `install-unfinished` only after the staging run's checked release; a release that fails is `cleanup`", { timeout: 120_000 }, () => {
-  // FAIL_RMI: the release's `rmi` fails; the installing run reports `cleanup`, as the staging run does, never only the
-  // expected `install-unfinished`.
+test("w3-b2b-1a-i (AT16w-1a-i-a, AT16w-1a, Codex PR488-r3 (1)): `--install` never ends with only its expected reason while this run's tags or build directory remain; a release that fails is reported", { timeout: 120_000 }, () => {
+  // w3-b2b-1a-ii: the installing run ends in the transaction. Before the publish, a failed `rmi` of the build tag fails
+  // `cleanup`, as the staging run's does; after the proved halt a failed release of the build directory prints
+  // `sandboxd-install-release-failed`. So `install-unfinished` with only the halt's line means everything was released.
   for (const [label, env, want, stageWant] of [
     ["a failed rmi", { FAIL_RMI: "1" }, "sandboxd-install-failed cleanup\n"],
-    // Codex PR491-r1 (1): a build-directory removal that fails, or that exits 0 but leaves the directory, is `cleanup` too.
-    // w3-b2b-1a-i-b (AT16w-1a-i-b): in `--install` the EXIT trap's bounded release then fails too (the directory is still
-    // there), so its own line follows; the staging run keeps its AT16s removal and prints only `cleanup`.
-    ["a failed build-directory removal", { FAIL_RM_BUILD: "1" }, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n", "sandboxd-install-failed cleanup\n"],
-    ["a removal that leaves the build directory", { KEEP_RM_BUILD: "1" }, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n", "sandboxd-install-failed cleanup\n"],
-    ["a good release", {}, "sandboxd-install-failed install-unfinished\n"],
+    // Codex PR491-r1 (1): a build-directory removal that fails, or that exits 0 but leaves the directory, is reported; the
+    // staging run keeps its AT16s removal and prints only `cleanup`.
+    ["a failed build-directory removal", { FAIL_RM_BUILD: "1" }, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\nsandboxd-install-release-failed\n", "sandboxd-install-failed cleanup\n"],
+    ["a removal that leaves the build directory", { KEEP_RM_BUILD: "1" }, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\nsandboxd-install-release-failed\n", "sandboxd-install-failed cleanup\n"],
+    ["a good release", {}, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\n"],
   ]) {
     const st = setup(env);
     const s = install(env);
     assert.equal(s.r.status, 1, label);
     assert.equal(s.r.stderr, want, label);
-    if (want.includes("cleanup")) assert.equal(st.r.stderr, stageWant ?? want, `${label}: the staging run reports cleanup too`);
+    if (want === "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\n") assert.deepEqual(readdir(path.join(s.root, "builds")), [], `${label}: everything released`);
+    if (stageWant || want.includes("cleanup")) assert.equal(st.r.stderr, stageWant ?? want, `${label}: the staging run reports cleanup too`);
   }
-  // By source: `install-unfinished` comes after the staging run's checked `rmi`, removal and absence check.
+  // By source: the build tag's checked `rmi` comes before the first change the transaction makes, `install-unfinished`
+  // after the proved start, and in the installing run the tail's checked removal is `release` (reached again in 1b).
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8").split("\n");
   const at = (re) => src.findIndex((l) => re.test(l));
+  const rmiBuild = at(/^  d 60 rmi "devos-sandboxd-build:\$BUILD" >\/dev\/null 2>&1 \|\| fail cleanup$/);
+  const firstChange = at(/^  if \[ "\$DDIR_MADE" = 1 \]; then fsx mkdir/);
+  const started = at(/^  answers \|\| fail start-unanswered$/);
   const unfinished = at(/^  fail install-unfinished$/);
-  // Codex PR491-r1 (1): each line must exist (a lookup of -1 never satisfies the order).
-  const rmi = at(/^d 60 rmi .*\|\| fail cleanup$/);
-  const rmDir = at(/^  \{ rm -rf "\$STAGE"; \} 2>\/dev\/null && \[ ! -e "\$STAGE" \] \|\| fail cleanup$/);
-  // w3-b2b-1a-i-b (Codex PR492-r1 (2)): in the installing run the checked removal is the bounded release.
   const rel = at(/^  release \|\| fail cleanup$/);
-  assert.ok(unfinished >= 0 && rmi >= 0 && rmDir >= 0 && rel >= 0, `unfinished=${unfinished} rmi=${rmi} rmDir=${rmDir} rel=${rel}`);
-  assert.ok(unfinished > rmi && unfinished > rmDir && unfinished > rel && rel > rmi);
+  assert.ok(rmiBuild >= 0 && firstChange >= 0 && started >= 0 && unfinished >= 0 && rel >= 0, `rmiBuild=${rmiBuild} firstChange=${firstChange} started=${started} unfinished=${unfinished} rel=${rel}`);
+  assert.ok(rmiBuild < firstChange && started < unfinished);
   // Codex PR488-r3 (low): a full stdout pipe still runs the installing run.
   const f = install({ STDOUT: "full" });
-  assert.equal(f.r.stderr, "sandboxd-install-failed install-unfinished\n");
+  assert.equal(f.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\n");
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2022,8 +2023,9 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a s
   assert.equal(s.r.status, 1);
   assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\n");
   assert.deepEqual(readdir(path.join(s.root, "builds")), [], "the build directory is removed");
+  // w3-b2b-1a-ii (AT16w-1a): `install-unfinished` now follows the proved start, and the halt's line comes before the release.
   const u = install({ KILL_AT_RM: "1" });
-  assert.equal(u.r.stderr, "sandboxd-install-failed install-unfinished\n");
+  assert.equal(u.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\n");
   assert.deepEqual(readdir(path.join(u.root, "builds")), []);
   // By source: the one removal, with the signals ignored by `env` right before `rm`, bounded by its parent `timeout`.
   const { reporter } = reporterBody();
@@ -2064,9 +2066,11 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a s
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r1 (2)): a removal that fails prints `sandboxd-install-release-failed` after the run's own line", { timeout: 60_000 }, () => {
   // After staging, the tail's checked release fails first (`cleanup`, PR488-r3); the EXIT trap does not try it again.
+  // w3-b2b-1a-ii (AT16w-1a): with no staging failure the run ends in the transaction (`install-unfinished`, then the
+  // proved halt), and the EXIT trap's release after the halt is the one that fails and is reported.
   const s = install({ FAIL_RM_BUILD: "1" });
   assert.equal(s.r.status, 1);
-  assert.equal(s.r.stderr, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
+  assert.equal(s.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\nsandboxd-install-release-failed\n");
   assert.equal(readdir(path.join(s.root, "builds")).length, 1, "what it could not remove is still there, and said so");
   const f = install({ FAIL: "build", FAIL_RM_BUILD: "1" });
   assert.equal(f.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
@@ -2075,7 +2079,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r1 (2)): a removal that fails pri
   assert.equal(rf.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
   assert.deepEqual(readdir(path.join(rf.root, "builds")), [], "the directory is gone, yet the failed removal is reported");
   const rt = install({ RM_THEN_FAIL: "1" });
-  assert.equal(rt.r.stderr, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
+  assert.equal(rt.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\nsandboxd-install-release-failed\n");
   // A removal that exits 0 but leaves the directory is caught by the absence check.
   const k = install({ FAIL: "build", KEEP_RM_BUILD: "1" });
   assert.equal(k.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
@@ -2086,7 +2090,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r1 (2)): a removal that fails pri
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1), PR492-r2, PR492-r3 (1), (3)): a slow removal is waited for by a bounded builtin read; this shell signals nothing, waits on nothing and touches no path until the reporter's status", { timeout: 60_000 }, () => {
   const w = install({ SLOW_RM: "1" });
-  assert.equal(w.r.stderr, "sandboxd-install-failed install-unfinished\n");
+  assert.equal(w.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\n");
   assert.deepEqual(readdir(path.join(w.root, "builds")), []);
   const { reporter, own } = reporterBody();
   // Codex PR492-r3 (3): no `kill` and no `wait` anywhere in the release; only `timeout`, `rm`'s unreaping parent, signals it.
@@ -2178,8 +2182,11 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r1 (1)): a removal that closes it
   hangCase({ FAIL: "build", CLOSED: "1" }, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
 });
 
-test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r1 (2)): a stalled removal in the installing run's tail is bounded once, fails `cleanup` and is reported", { timeout: 120_000 }, () => {
-  hangCase({}, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
+// w3-b2b-1a-ii (AT16w-1a): an installing run with no staging failure ends in the transaction, so its stalled removal is the
+// EXIT trap's release after the proved halt; the tail's `release || fail cleanup` is reached again in w3-b2b-1b, which
+// brings back this case's `cleanup` form. The bound (once, about 68 s) and the report are unchanged.
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16w-1a, Codex PR492-r1 (2)): a stalled removal after `install-unfinished` and the proved halt is bounded once and reported", { timeout: 120_000 }, () => {
+  hangCase({}, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\nsandboxd-install-release-failed\n");
 });
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR495-r2 (1)): a TERM sent to `timeout` while `rm` hangs with TERM ignored is followed by KILL within 1 s; nothing is left running", { timeout: 60_000 }, () => {
@@ -2215,7 +2222,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR495-r2 (2)): a failed absence lookup 
   assert.deepEqual(readdir(path.join(late.root, "builds")), []);
   // In the tail after staging: the release fails \`cleanup\` and the EXIT trap does not try again.
   const t = install({ FAIL_FIND: "1" });
-  assert.equal(t.r.stderr, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
+  assert.equal(t.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\nsandboxd-install-release-failed\n");
   // Codex PR499-r1: a listing whose pipe stays open after \`timeout\`'s KILL (here a child that escaped into its own session
   // holds it, as a \`find\` left in uninterruptible I/O would) is read with the reporter's 5 s bound, not waited for until
   // end-of-file: the release fails within seconds, not after the 30 s the holder lives.
