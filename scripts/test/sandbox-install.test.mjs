@@ -128,9 +128,12 @@ exec ${REAL_DIRNAME} "$@"
   // process-group signal reaching the removal too), then runs the real rm. An `rm` the installer runs with the signal
   // ignored survives it; one run with the signal at its default dies before removing anything.
   // w3-b2b-1a-i-b (AT16w-1a-i-b): FD_LOG records the build-directory removal's own descriptors (and the caller's stderr, as
-  // the installer's fd 8 names it); SLOW_RM makes it take 2 s; FAIL_RM_BUILD makes it fail; KEEP_RM_BUILD (Codex PR491-r1 (1)) exits 0 but leaves the directory; RM_HANG (a file) makes it never end
-  // (it writes its pid there and becomes a \`sleep\` that keeps every descriptor the removal had).
-  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*) [ -n "$FD_LOG" ] && { for f in /proc/$$/fd/*; do echo "rm \${f##*/} $(readlink "$f")"; done; echo "caller $(readlink /proc/$PPID/fd/8)"; } >> "$FD_LOG"; [ -n "$SLOW_RM" ] && ${REAL_SLEEP} 2; [ -n "$RM_HANG" ] && { echo $$ > "$RM_HANG"; exec ${REAL_SLEEP} 600; } ;; esac\nif [ -n "$FAIL_RM_BUILD" ]; then case "$*" in *"/builds/i-"*) exit 1 ;; esac; fi\nif [ -n "$KEEP_RM_BUILD" ]; then case "$*" in *"/builds/i-"*) exit 0 ;; esac; fi\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
+  // the installer's fd 8 names it), listed by \`ls\` in a child shell that makes the redirection itself, so no descriptor of the
+  // fake's own (a saved or redirected fd, a glob's directory) is among them (Codex PR492-r1 (4)); SLOW_RM makes
+  // it take 2 s; FAIL_RM_BUILD makes it fail; KEEP_RM_BUILD (Codex PR491-r1 (1)) exits 0 but leaves the directory; RM_HANG
+  // (a file) makes it never end (it writes its pid there and becomes a \`sleep\` that keeps every descriptor the removal
+  // had); RM_HANG_CLOSED does the same with its stdout closed first (Codex PR492-r1 (1)).
+  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\ncase "$*" in *"/builds/i-"*) if [ -n "$FD_LOG" ]; then sh -c 'ls -l "/proc/$1/fd/" >> "$2"' fds $$ "$FD_LOG"; printf '%s\\n' "caller $(readlink /proc/$PPID/fd/8)" >> "$FD_LOG"; fi; [ -n "$SLOW_RM" ] && ${REAL_SLEEP} 2; [ -n "$RM_HANG" ] && { echo $$ > "$RM_HANG"; exec ${REAL_SLEEP} 600; }; [ -n "$RM_HANG_CLOSED" ] && { echo $$ > "$RM_HANG_CLOSED"; exec ${REAL_SLEEP} 600 >&-; } ;; esac\nif [ -n "$FAIL_RM_BUILD" ]; then case "$*" in *"/builds/i-"*) exit 1 ;; esac; fi\nif [ -n "$KEEP_RM_BUILD" ]; then case "$*" in *"/builds/i-"*) exit 0 ;; esac; fi\nif [ -n "$KILL_AT_RM" ]; then case "$*" in *"/builds/i-"*) kill -TERM "$PPID" 2>/dev/null; kill -TERM $$ ;; esac; fi\nexec ${REAL_RM} "$@"\n`);
   for (const f of ["docker", "getfacl", "systemctl", "busctl", "mkdir", "realpath", "dirname", "rm"]) chmodSync(path.join(bin, f), 0o755);
   pre(prefix);
   // Codex PR428-r1 (3)/(4): every installer run has its own time limit, under the test's, and a run that hits it fails its
@@ -735,7 +738,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WAKE@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_e@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_l@a}${_sbd_o@a}${_sbd_p@a}${_sbd_q@a}${_sbd_rd@a}${_sbd_s@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WAKE@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_e@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_l@a}${_sbd_o@a}${_sbd_p@a}${_sbd_q@a}${_sbd_st@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1768,9 +1771,11 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR488-r3 (1)): `--install` stops `install
   const unfinished = at(/^  fail install-unfinished$/);
   // Codex PR491-r1 (1): each line must exist (a lookup of -1 never satisfies the order).
   const rmi = at(/^d 60 rmi .*\|\| fail cleanup$/);
-  const rmDir = at(/^\{ rm -rf "\$STAGE"; \} 2>\/dev\/null && \[ ! -e "\$STAGE" \] \|\| fail cleanup$/);
-  assert.ok(unfinished >= 0 && rmi >= 0 && rmDir >= 0, `unfinished=${unfinished} rmi=${rmi} rmDir=${rmDir}`);
-  assert.ok(unfinished > rmi && unfinished > rmDir);
+  const rmDir = at(/^  \{ rm -rf "\$STAGE"; \} 2>\/dev\/null && \[ ! -e "\$STAGE" \] \|\| fail cleanup$/);
+  // w3-b2b-1a-i-b (Codex PR492-r1 (2)): in the installing run the checked removal is the bounded release.
+  const rel = at(/^  release \|\| fail cleanup$/);
+  assert.ok(unfinished >= 0 && rmi >= 0 && rmDir >= 0 && rel >= 0, `unfinished=${unfinished} rmi=${rmi} rmDir=${rmDir} rel=${rel}`);
+  assert.ok(unfinished > rmi && unfinished > rmDir && unfinished > rel && rel > rmi);
   // Codex PR488-r3 (low): a full stdout pipe still runs the installing run.
   const f = install({ STDOUT: "full" });
   assert.equal(f.r.stderr, "sandboxd-install-failed install-unfinished\n");
@@ -1781,7 +1786,7 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR488-r3 (1)): `--install` stops `install
 // bounded, reported release of its build directory and its wake FIFO.
 const releaseBody = () => {
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
-  return src.slice(src.indexOf('  if [ "$MODE" = install ] && [ -n "$WAKE" ]; then'), src.indexOf("    return 0\n  fi\n")).split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  return src.slice(src.indexOf("release() {\n"), src.indexOf("\n}\n", src.indexOf("release() {\n"))).split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
 };
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a staging failure or `install-unfinished` releases the build directory and the FIFO through the signal-ignoring removal", { timeout: 120_000 }, () => {
@@ -1796,12 +1801,18 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a s
   assert.deepEqual(readdir(path.join(u.root, "builds")), []);
   // One `rm` for both paths, the trap shell's own child: no `timeout`, `sh -c` or watchdog between them.
   const body = releaseBody();
-  assert.match(body, /eval "rm -rf -- \\\$\{STAGE:\+\\"\\\$STAGE\\"\} \\"\\\$WAKE\\" <\/dev\/null >&\$_sbd_q 2>\/dev\/null 8>&- 9>&-\$_sbd_c &"/);
+  assert.match(body, /eval "rm -rf -- \\\$\{STAGE:\+\\"\\\$STAGE\\"\} \\"\\\$WAKE\\" <\/dev\/null >\/dev\/null 2>\/dev\/null 8>&- 9>&-\$_sbd_c &"/);
   assert.ok(!/\btimeout\b|sh -c|\bsleep\b|wait -n/.test(body), "no process between the trap shell and rm, and no watchdog");
   // The staging run makes no FIFO and keeps its AT16s removal.
-  const st = setup({ FAIL: "build" });
+  // Codex PR492-r1 (3): a staging run whose removal fails leaves its build directory, and no `.wake` entry beside it.
+  const st = setup({ FAIL: "build", FAIL_RM_BUILD: "1" });
   assert.equal(st.r.stderr, "sandboxd-install-failed build-launcher\n");
-  assert.ok(!st.calls.some((c) => /mkfifo/.test(c)));
+  const left = readdir(path.join(st.root, "builds"));
+  assert.equal(left.length, 1, left.join(","));
+  assert.ok(!left.some((n) => n.endsWith(".wake")), left.join(","));
+  // The same in the installing run leaves the FIFO too, so the check above can fail.
+  const ins = install({ FAIL: "build", FAIL_RM_BUILD: "1" });
+  assert.ok(readdir(path.join(ins.root, "builds")).some((n) => n.endsWith(".wake")));
 });
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r1 (2)): a removal that fails prints `sandboxd-install-release-failed` after the run's own line", { timeout: 60_000 }, () => {
@@ -1822,12 +1833,15 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1)): a slow removal is waited
   assert.equal(w.r.stderr, "sandboxd-install-failed install-unfinished\n");
   assert.deepEqual(readdir(path.join(w.root, "builds")), []);
   const body = releaseBody();
-  // `wait` is called only after `read` saw end-of-file (status 1) on the FIFO whose only writer is `rm`.
-  assert.match(body, /read -r -t 1 -u "\$_sbd_rd" _sbd_l\n\s*_sbd_s=\$\?\n\s*if \[ "\$_sbd_s" -eq 1 \]; then wait "\$_sbd_p"; _sbd_x=\$\?; break; fi\n/);
+  // Codex PR492-r1 (1): `wait` is called only once `rm`'s own /proc entry shows it ended (gone, state Z, or another start
+  // time: bash has reaped it); the pause is the builtin read on the FIFO this shell alone holds read-write.
+  assert.match(body, /\{ read -r _sbd_l <\/proc\/"\$_sbd_p"\/stat; \} 2>\/dev\/null \|\| :\n/);
+  assert.match(body, /if \[ -z "\$\{1-\}" \] \|\| \[ "\$\{1-\}" = Z \] \|\| \[ "\$\{2-\}" != "\$\$" \] \|\| \[ "\$\{20-\}" != "\$_sbd_st" \]; then wait "\$_sbd_p"; _sbd_x=\$\?; break; fi\n/);
+  assert.match(body, /\n\s*read -r -t 1 -u "\$_sbd_q" _sbd_l \|\| :\n/);
   assert.equal((body.match(/\bwait\b/g) || []).length, 1, "no other wait");
   assert.match(body, /_sbd_e=\$\(\(SECONDS \+ 60\)\)/);
   // Pre-review of 1a-i-b (lows 1, 2): only a FIFO that is not a link is opened, and the clock is read on every pass.
-  assert.match(body, /if \[ -p "\$WAKE" \] && \[ ! -L "\$WAKE" \] && exec \{_sbd_q\}<>"\$WAKE" && exec \{_sbd_rd\}<"\$WAKE"; then\n/);
+  assert.match(body, /if \[ -p "\$WAKE" \] && \[ ! -L "\$WAKE" \] && exec \{_sbd_q\}<>"\$WAKE"; then\n/);
   assert.match(body, /\n\s*if \[ "\$SECONDS" -ge "\$_sbd_e" \]; then kill -KILL "\$_sbd_p"; _sbd_x=kill; break; fi\n/);
 });
 
@@ -1853,6 +1867,36 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r3): a removal that never ends is
   assert.ok(gone(), "no removal left running");
 });
 
+// Codex PR492-r1 (1), (2): a removal that closes its stdout and then never ends, and a stalled removal in the installing
+// run's own tail (after staging, where the release is the checked removal), are each bounded at about 60 s and reported.
+const hangCase = (env, want) => {
+  const t0 = Date.now();
+  const hangDir = mkdtempSync(path.join(os.tmpdir(), "devos-rmhang-"));
+  made.push(hangDir);
+  const pidFile = path.join(hangDir, "pid");
+  const key = env.CLOSED ? "RM_HANG_CLOSED" : "RM_HANG";
+  const { CLOSED, ...rest } = env;
+  const s = install({ ...rest, [key]: pidFile, LIMIT_MS: 100_000 });
+  const took = Date.now() - t0;
+  assert.equal(s.r.status, 1, s.r.stderr);
+  assert.equal(s.r.stderr, want);
+  assert.ok(took >= 55_000 && took < 90_000, `bounded at about 60 s, once: ${took} ms`);
+  const pid = readFileSync(pidFile, "utf8").trim();
+  assert.match(pid, /^[0-9]+$/);
+  const gone = () => { try { return / Z /.test(readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\)/, "")); } catch { return true; } };
+  const until = Date.now() + 5_000;
+  while (!gone() && Date.now() < until) spawnSync(REAL_SLEEP, ["0.1"]);
+  assert.ok(gone(), "no removal left running");
+};
+
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r1 (1)): a removal that closes its stdout and then never ends is killed at the deadline and reported", { timeout: 120_000 }, () => {
+  hangCase({ FAIL: "build", CLOSED: "1" }, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
+});
+
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r1 (2)): a stalled removal in the installing run's tail is bounded once, fails `cleanup` and is reported", { timeout: 120_000 }, () => {
+  hangCase({}, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
+});
+
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (2)): the removal holds none of the caller's descriptors and not the install lock", { timeout: 60_000 }, () => {
   const fdDir = mkdtempSync(path.join(os.tmpdir(), "devos-fd-"));
   made.push(fdDir);
@@ -1863,12 +1907,16 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (2)): the removal holds none o
   const lines = readFileSync(fdLog, "utf8").trim().split("\n");
   const caller = lines.find((l) => l.startsWith("caller ")).slice("caller ".length);
   assert.ok(caller.length > 0);
-  const own = lines.filter((l) => l.startsWith("rm "));
+  // `ls -l` lines: "... <fd> -> <target>".
+  const own = lines.map((l) => l.match(/ ([0-9]+) -> (.*)$/)).filter(Boolean).map(([, fd, target]) => `rm ${fd} ${target}`);
   assert.ok(own.length > 0, lines.join("\n"));
   for (const l of own) {
     assert.ok(!l.endsWith(` ${caller}`), lines.join("\n"));
     assert.ok(!/sandboxd-install\.lock$/.test(l), l);
   }
-  // Its stdout is the FIFO (its only writer); its stdin and stderr are /dev/null.
-  assert.ok(own.some((l) => /^rm 0 \/dev\/null$/.test(l)), lines.join("\n"));
+  // Codex PR492-r1 (4): fds 0, 1 and 2 are /dev/null, and no other fd of the installer survives (the fake's own script
+  // file, which /bin/sh opens to read itself, is the fake's, not the removal's).
+  const fakeRm = realpathSync(path.join(s.dir, "bin", "rm"));
+  const fds = own.map((l) => l.split(" ")).filter(([, , target]) => target !== fakeRm);
+  assert.deepEqual(fds.map(([, fd, target]) => `${fd} ${target}`).sort(), ["0 /dev/null", "1 /dev/null", "2 /dev/null"], lines.join("\n"));
 });

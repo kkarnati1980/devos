@@ -118,7 +118,7 @@
 # (`enable -n`) or give a name another attribute (`declare -u`, `-i`, `-n`): that is the caller's own code.
 # The imported-function refusal (its notes are above it, after the first line). Codex PR459-r2 (1): it also refuses a run whose
 # xtrace is still on (only if the first line's groups could not run), so the environment is never traced.
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WAKE@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_e@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_l@a}${_sbd_o@a}${_sbd_p@a}${_sbd_q@a}${_sbd_rd@a}${_sbd_s@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WAKE@a}${WANTS@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_e@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_l@a}${_sbd_o@a}${_sbd_p@a}${_sbd_q@a}${_sbd_st@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -361,6 +361,61 @@ fi
 
 # Staging is this install's own build directory under `$ROOT/builds` (c2-b-ii-a-1b-i-v); made after the lock (a second
 # install never removes the first one's staging).
+# w3-b2b-1a-i-b (AT16w-1a-i-b), design note "The trap shell never blocks on the removal" (M3.1, after the review-round
+# limit on #486), refined by the design note "Every removal in the installing run is the bounded release, and `rm` is judged
+# only once it is reaped" (Codex PR492-r1): the installing run's build directory and its wake FIFO are released by one `rm`
+# that is this shell's own child, started with INT, TERM and HUP already ignored by the caller (the EXIT trap, or the tail
+# after its `trap ''`), so `rm` inherits them ignored (Codex PR486-r1 (1)). `rm` holds only fds 0 to 2, all on /dev/null
+# (Codex PR486-r2 (2)): every other fd of this shell (fd 8, the install lock, the FIFO) is closed in it. Whether `rm` has
+# ended is read without blocking from its own /proc entry (gone, state Z, another parent or a start time that is not its
+# own: bash has then reaped it), never from a descriptor `rm` could close and outlive (Codex PR492-r1 (1)); `wait` is called only then,
+# so it never blocks, and its status is the release's. The pause between reads is the builtin `read -t 1` on the FIFO,
+# opened read-write by this shell alone (closed in `rm`), so it never sees end-of-file and always waits its full second.
+# The bound is 60 s by this shell's own clock (SECONDS), read on every pass: at it, `rm` gets KILL and is never waited
+# for (a `rm` in uninterruptible I/O holds nothing of the run's; the lock is released when the run exits). `release`
+# returns 0 only when `rm` exited 0 and nothing is left at either path; otherwise it records RELFAIL and returns 1.
+release() {
+  # Pre-review of the PR492-r1 fix (low 1): a run that failed before its FIFO and build directory were made (WAKE is named
+  # before `mkfifo`, STAGE only after it) has nothing to release, and that is no failed release.
+  if [ -z "$STAGE" ] && [ ! -e "$WAKE" ] && [ ! -L "$WAKE" ]; then WAKE=""; return 0; fi
+  _sbd_x=1
+  _sbd_q=""
+  {
+    # Pre-review of 1a-i-b (low 1): only this run's own FIFO is opened (`<>` would create a regular file).
+    if [ -p "$WAKE" ] && [ ! -L "$WAKE" ] && exec {_sbd_q}<>"$WAKE"; then
+      _sbd_c=""
+      for _sbd_f in /proc/self/fd/*; do
+        _sbd_f="${_sbd_f##*/}"
+        case "$_sbd_f" in 0 | 1 | 2 | "" | *[!0-9]*) ;; *) _sbd_c="$_sbd_c $_sbd_f>&-" ;; esac
+      done
+      eval "rm -rf -- \${STAGE:+\"\$STAGE\"} \"\$WAKE\" </dev/null >/dev/null 2>/dev/null 8>&- 9>&-$_sbd_c &"
+      _sbd_p=$!
+      _sbd_st=""
+      _sbd_e=$((SECONDS + 60))
+      while :; do
+        _sbd_l=""
+        { read -r _sbd_l </proc/"$_sbd_p"/stat; } 2>/dev/null || :
+        # The fields after the command name: the state is the first, the start time the twentieth (stat field 22).
+        _sbd_l="${_sbd_l##*) }"
+        set -- $_sbd_l
+        [ -n "$_sbd_st" ] || _sbd_st="${20-}"
+        # Pre-review of the PR492-r1 fix (low 2): a process whose parent is not this shell is not `rm` (a reused pid).
+        if [ -z "${1-}" ] || [ "${1-}" = Z ] || [ "${2-}" != "$$" ] || [ "${20-}" != "$_sbd_st" ]; then wait "$_sbd_p"; _sbd_x=$?; break; fi
+        # Pre-review of 1a-i-b (low 2): the deadline is read on every pass.
+        if [ "$SECONDS" -ge "$_sbd_e" ]; then kill -KILL "$_sbd_p"; _sbd_x=kill; break; fi
+        read -r -t 1 -u "$_sbd_q" _sbd_l || :
+      done
+    fi
+    [ -z "$_sbd_q" ] || exec {_sbd_q}>&-
+  } 2>/dev/null >/dev/null
+  if [ "$_sbd_x" = 0 ] && { [ -z "$STAGE" ] || { [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ]; }; } && [ ! -e "$WAKE" ] && [ ! -L "$WAKE" ]; then
+    STAGE=""
+    WAKE=""
+    return 0
+  fi
+  RELFAIL=1
+  return 1
+}
 cleanup() {
   # Pre-review of the #442 replacement (low 2): signals are ignored first, before anything else the EXIT trap does.
   trap '' INT TERM HUP
@@ -374,46 +429,13 @@ cleanup() {
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
   # Design note "No line the installer prints can block" (pre-review low): the group's fd 2 also takes the shell's own
   # job-status line if `rm` alone is killed, which would otherwise be a blocking write with the signals ignored.
-  # w3-b2b-1a-i-b (AT16w-1a-i-b), design note "The trap shell never blocks on the removal" (M3.1, after the review-round
-  # limit on #486): in the installing run the build directory and the run's wake FIFO are released by one `rm` that is
-  # this shell's own child (so it inherits the signals ignored above: Codex PR486-r1 (1)), bounded at 60 s by this
-  # shell's own clock (SECONDS), and judged by `rm` alone (Codex PR486-r2 (1)). `rm` holds only fds 0 to 2 (Codex
-  # PR486-r2 (2)): 0 and 2 on /dev/null, and 1 on the FIFO, as its only writer; this shell holds only the FIFO's read end.
-  # The pause is the builtin `read -t 1` on that end: it returns on the timeout, or at once with end-of-file when `rm`
-  # has ended (its stdout closed), so this shell sees without blocking that `rm` ended before it calls `wait` (PR486-r3).
-  # At the deadline it sends KILL, never waits, prints `sandboxd-install-release-failed` and returns: a `rm` left in
-  # uninterruptible I/O holds nothing of the run's, and the lock is released when the run exits. A release that fails in
-  # any other way (an error, anything left at either path, a FIFO that cannot be opened) prints the same fixed line.
+  # w3-b2b-1a-i-b (AT16w-1a-i-b): in the installing run every removal of the build directory is `release` below, bounded
+  # and reported (design note "Every removal in the installing run is the bounded release, and `rm` is judged only once it
+  # is reaped", M3.1, Codex PR492-r1). A release the tail already tried and could not prove is not tried again (one bound
+  # per run); only its fixed line is printed, after the run's own.
   if [ "$MODE" = install ] && [ -n "$WAKE" ]; then
-    {
-      _sbd_x=1
-      _sbd_q=""
-      _sbd_rd=""
-      # Pre-review of 1a-i-b (low 1): only this run's own FIFO is opened (`<>` would create a regular file, whose end-of-file
-      # proves nothing about `rm`); anything else at the name is a failed release.
-      if [ -p "$WAKE" ] && [ ! -L "$WAKE" ] && exec {_sbd_q}<>"$WAKE" && exec {_sbd_rd}<"$WAKE"; then
-        _sbd_c=""
-        for _sbd_f in /proc/self/fd/*; do
-          _sbd_f="${_sbd_f##*/}"
-          case "$_sbd_f" in 0 | 1 | 2 | "" | *[!0-9]*) ;; *) _sbd_c="$_sbd_c $_sbd_f>&-" ;; esac
-        done
-        eval "rm -rf -- \${STAGE:+\"\$STAGE\"} \"\$WAKE\" </dev/null >&$_sbd_q 2>/dev/null 8>&- 9>&-$_sbd_c &"
-        _sbd_p=$!
-        exec {_sbd_q}>&-
-        _sbd_e=$((SECONDS + 60))
-        while :; do
-          read -r -t 1 -u "$_sbd_rd" _sbd_l
-          _sbd_s=$?
-          if [ "$_sbd_s" -eq 1 ]; then wait "$_sbd_p"; _sbd_x=$?; break; fi
-          # Pre-review of 1a-i-b (low 2): the deadline is read on every pass, whatever `read` returned.
-          if [ "$SECONDS" -ge "$_sbd_e" ]; then kill -KILL "$_sbd_p"; _sbd_x=kill; break; fi
-        done
-      fi
-      [ -z "$_sbd_q" ] || exec {_sbd_q}>&-
-      [ -z "$_sbd_rd" ] || exec {_sbd_rd}<&-
-    } 2>/dev/null >/dev/null
-    { [ "$_sbd_x" = 0 ] && { [ -z "$STAGE" ] || { [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ]; }; } && [ ! -e "$WAKE" ] && [ ! -L "$WAKE" ]; } \
-      || say "sandboxd-install-release-failed"
+    if [ -z "$RELFAIL" ] && release; then return 0; fi
+    say "sandboxd-install-release-failed"
     return 0
   fi
   [ -z "$STAGE" ] || { rm -rf "$STAGE"; } 2>/dev/null
@@ -421,6 +443,7 @@ cleanup() {
 # Pre-review 3 (low 2): the EXIT trap is set before the staging directory exists, so no early failure leaves it behind.
 STAGE=""
 WAKE=""
+RELFAIL=""
 BUILD=""
 trap cleanup EXIT
 # Pre-review 3 (medium), design note "The live catalogue's names never move": each install tags its images under a tag of
@@ -577,7 +600,14 @@ BUILD=""
 # Same design note (Codex PR442-r3): the last removal, like the EXIT trap's, runs with INT, TERM and HUP ignored (and so
 # ignored in `rm` too), so no signal can leave half a build directory; from here the run only reports and exits 0.
 trap '' INT TERM HUP
-{ rm -rf "$STAGE"; } 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
+# w3-b2b-1a-i-b, design note "Every removal in the installing run is the bounded release" (Codex PR492-r1 (2)): in the
+# installing run this checked removal is `release` (bounded at 60 s, judged by `rm`'s own reaped status and both absence
+# checks), and any failure of it is `cleanup`; the staging run keeps its AT16s removal.
+if [ "$MODE" = install ]; then
+  release || fail cleanup
+else
+  { rm -rf "$STAGE"; } 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
+fi
 STAGE=""
 # M3.1 w3-b2b-1a-i (AT16w-1a-i-a), design note "The installing run ends only after the staging run's proved release"
 # (Codex PR488-r3 (1), after the review-round limit on #488): the installing run ends here, before anything is published,
