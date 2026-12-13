@@ -89,7 +89,7 @@ export class PrismaRunStore implements RunStore {
    * read and the claim appended, all in one READ COMMITTED transaction. A redelivery's append at the same seq is refused
    * by `run_event (run_id, seq)` and rolls this claim back (a rejection).
    */
-  claimSend(e: RunEvent, owner: ClaimOwner): Promise<ClaimResult> {
+  async claimSend(e: RunEvent, owner: ClaimOwner): Promise<ClaimResult> {
     assertClaim(e, owner);
     return this.tx(async (tx) => {
       const rows: { status: RunStatus; paused: boolean }[] = await tx.$queryRaw`SELECT r.status::text AS status, (p.paused_at IS NOT NULL) AS paused FROM run r JOIN project p ON p.id = r.project_id WHERE r.id = ${e.runId}::uuid FOR SHARE OF r, p`;
