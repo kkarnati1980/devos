@@ -21,6 +21,7 @@ const REAL_SLEEP = spawnSync("sh", ["-c", "command -v sleep"], { encoding: "utf8
 const REAL_FIND = spawnSync("sh", ["-c", "command -v find"], { encoding: "utf8" }).stdout.trim();
 const REAL_REALPATH = spawnSync("sh", ["-c", "command -v realpath"], { encoding: "utf8" }).stdout.trim();
 const REAL_DIRNAME = spawnSync("sh", ["-c", "command -v dirname"], { encoding: "utf8" }).stdout.trim();
+const REAL_STAT = spawnSync("sh", ["-c", "command -v stat"], { encoding: "utf8" }).stdout.trim();
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
 const SPAWN_LIMIT_MS = 45_000;
 // The installer runs under the real bash by its path, so a case may give it a PATH without bash (#447 low 3).
@@ -686,7 +687,13 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
       `      else printf 'x1\\n'; fi`,
       // Codex PR498-r1: `go` goes to this shell's own dup of the coproc's write end.
       `        printf 'go\\n' >&"$_sbd_k"`,
-    ].includes(l);
+      // Codex PR501-r1, design note "No step of the transaction or the halt waits for end-of-file on a pipe a killed child
+      // can hold": \`bx\`'s status line goes only into its coproc's pipe, and its \`go\` into this shell's own dup of it.
+      `      printf '\\ne%d\\n' "$?"`,
+      `      printf 'go\\n' >&"$bk"`,
+      // The proof's expected cmdline, written by \`bx\`'s \`sh\` into its own pipe to \`cmp\`, and the proof drop-in into its own temp file.
+      `  bx 10 sh -c 'printf "%s\\0%s\\0" "$1/node" "$1/app/dist/sandboxd-main.js" | cmp -s - "$2"' sh "$NEWB" "$PROC/$pid/cmdline"`,
+    ].includes(l) || /^  \{ fsx sh -c 'set -C; printf "\[Service\]\\n.*> "\$1"' sh "\$DROPIN_TMP" "\$NEWB" \\$/.test(l);
     assert.ok(releasePipe || installRun || /\$\(ix realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l), l);
   }
   // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
@@ -1641,6 +1648,8 @@ const LAUNCHER = `
 const net = require("node:net");
 const [sock] = process.argv.slice(2);
 if (process.env.SD_EXIT) process.exit(1);
+// SD_NOSOCK (Codex PR501-r1 (1)): the launcher runs but never makes its socket.
+if (process.env.SD_NOSOCK) { setTimeout(() => process.exit(0), 120000); return; }
 net.createServer((s) => { s.on("data", () => {}); s.on("end", () => { if (process.env.SD_NOANSWER) s.end(); else s.end('{"ok":false,"error":"bad_request"}\\n'); }); }).listen(sock);
 setTimeout(() => process.exit(0), 120000);
 `;
@@ -1706,6 +1715,17 @@ case "$1" in
 esac
 exit 1
 `);
+  // Codex PR501-r1: STAT_HOLD, the first \`stat\` after the start exits but leaves a child holding its stdout (as a \`stat\`
+  // left in uninterruptible I/O after \`timeout\`'s KILL would); SLEEP_HOLD, the socket wait's \`sleep 1\` never ends.
+  writeFileSync(path.join(bin, "stat"), `#!/bin/bash
+if [ -n "$STAT_HOLD" ] && [ -f "${sd}/pid" ] && [ ! -e "${sd}/stat-held" ]; then : > "${sd}/stat-held"; (exec ${REAL_SLEEP} 200) & exit 0; fi
+exec ${REAL_STAT} "$@"
+`);
+  writeFileSync(path.join(bin, "sleep"), `#!/bin/bash
+if [ -n "$SLEEP_HOLD" ] && [ "$*" = 1 ]; then : > "${sd}/sleep-held"; exec ${REAL_SLEEP} 300; fi
+exec ${REAL_SLEEP} "$@"
+`);
+  for (const f of ["stat", "sleep"]) chmodSync(path.join(bin, f), 0o755);
   writeFileSync(path.join(bin, "busctl"), `#!/bin/bash
 echo "busctl $*" >> "${dir}/calls.log"
 [ "$SD_FAIL" = busctl ] && exit 1
@@ -2482,6 +2502,51 @@ test("w3-b2b-1 (AT16w-1, AT16v, pre-review of the PR481-r2 fix): a signal that r
 
 // The group-lookup half of this case is AT16w-1a-i-a's (Codex PR486-r2 (3)): the staging run keeps main's line word for word
 // and the installing run's lookup is `ix`-limited; both are proved by the AT16w-1a-i-a group and `ix` cases above.
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r1 (2)): a `stat` that leaves its output pipe held never holds the halt; it reports and ends", { timeout: 120_000 }, () => {
+  // The launcher closes without an answer, so the run fails `start-unanswered` and the halt's first read is `ours`'s
+  // \`stat\`, which exits but leaves a child holding its stdout for 200 s. A \`$(...)\` read would wait for that child.
+  const t0 = Date.now();
+  const s = install({ SD_NOANSWER: "1", STAT_HOLD: "1" });
+  const ms = Date.now() - t0;
+  assert.equal(s.r.status, 1);
+  assert.ok(existsSync(path.join(s.dir, "sd/stat-held")), "the held stat ran");
+  // That `stat` proves nothing, so the unit is not proved ours: no `stop` is sent and the halt is unproven.
+  assert.equal(s.r.stderr, "sandboxd-install-failed start-unanswered\nsandboxd-install-halt-unproven\n");
+  assert.ok(!sdCalls(s).includes("systemctl stop devos-sandboxd.service"), "no stop for a unit not proved ours");
+  assert.ok(ms < 90_000, `took ${ms} ms`);
+});
+
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r1 (1)): a socket wait whose `sleep` never ends fails `no-socket` and the halt is proved", { timeout: 120_000 }, () => {
+  const t0 = Date.now();
+  const s = install({ SD_NOSOCK: "1", SLEEP_HOLD: "1" });
+  const ms = Date.now() - t0;
+  assert.equal(s.r.status, 1);
+  assert.ok(existsSync(path.join(s.dir, "sd/sleep-held")), "the held sleep ran");
+  assert.equal(s.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halted\n");
+  assert.ok(!s.wasAlive, "nothing left running");
+  assert.ok(ms < 60_000, `took ${ms} ms`);
+});
+
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r1): by source, the transaction and the halt read no external command through `$(...)` and wait on none outside `bx`", () => {
+  const src = scriptSrc();
+  const code = (a, b) => src.slice(src.indexOf(a), src.indexOf(b)).split("\n").filter((l) => !/^\s*#/.test(l));
+  const halt = code("\nhalt() {", "\nHALT=0\n");
+  const helpers = code("\nloaded_none() {", "\nhalt() {");
+  const tx = code('if [ "$MODE" = install ]; then\n  d 60 rmi "devos-sandboxd-build:$BUILD"', '\nd 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io');
+  assert.ok(halt.length > 10 && helpers.length > 30 && tx.length > 40, "slices found");
+  for (const l of [...halt, ...helpers, ...tx]) {
+    assert.ok(!/\$\((?!\()/.test(l.replace(/"\$\{[^}]*\}"/g, "")), `no command substitution: ${l}`);
+    assert.ok(!/\btimeout\b/.test(l), `no direct timeout: ${l}`);
+    assert.ok(!/(^|[;&|{] *)sleep\b/.test(l), `no unbounded sleep: ${l}`);
+  }
+  assert.match(src, /^sc\(\) \{ bx 120 systemctl "\$@"; \}$/m);
+  assert.match(src, /^fsx\(\) \{ bx 30 "\$@"; \}$/m);
+  // bx's coproc holds nothing of the run's lock, and waits for `go` before it starts anything.
+  const bx = src.slice(src.indexOf("\nbx() {"), src.indexOf("\n}\n", src.indexOf("\nbx() {")));
+  assert.ok(bx.indexOf("exec 8>&- 9>&-") < bx.indexOf('[ "$bo" = go ] || exit 0') && bx.indexOf('[ "$bo" = go ] || exit 0') < bx.indexOf("timeout -s KILL -k 1"), "closes the lock, then waits for go");
+  assert.match(bx, /read -r -d '' -t "\$bt" -u "\$bq" bo/);
+});
+
 test("w3-b2b-1a-ii (AT16w-1a, pre-review of the PR481-r2 fix, low): by source, no unproved unit is reset", () => {
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
   const resets = src.filter((l) => /reset-failed/.test(l));

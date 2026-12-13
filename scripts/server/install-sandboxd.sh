@@ -121,7 +121,7 @@
 # `_sbd_L_PID`, `_sbd_R_PID` and `_sbd_r_PID` are assigned by `coproc` inside `release`; this check only reads their
 # attributes (Codex PR499-r3 low, ShellCheck SC2154).
 # shellcheck disable=SC2154
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${exe@a}${execs@a}${f@a}${i@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${policy@a}${until_s@a}${BUILD_GONE@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -298,23 +298,63 @@ rundir_clear() {
 # (design note "The installer's threat model is written down", M3.1): root on the DevOS host under the install lock; it
 # does not defend against another root process changing units, /run or /root/.devos while the lock is held. Every
 # systemctl and busctl call is time-limited, and every read is judged by its own status before it is compared.
-sc() { timeout --kill-after=10 120 systemctl "$@" >/dev/null 2>&1; }
+sc() { bx 120 systemctl "$@"; }
 # Codex PR481-r1 (4): the installing run's own filesystem commands are time-limited too (the threat model's "every external
 # call time-limited"), so a stalled filesystem cannot hold the install lock, or a halt with the signals ignored, for ever.
-fsx() { timeout --kill-after=5 30 "$@"; }
+fsx() { bx 30 "$@"; }
 # Codex PR484-r1 (2): the staging steps the installing run shares with the default run are time-limited in the installing
 # run too (the threat model's "every external call time-limited"); the default run keeps AT16s's calls unchanged.
 ix() { if [ "$MODE" = install ]; then timeout --kill-after=5 30 "$@"; else "$@"; fi; }
+# Design note "No step of the transaction or the halt waits for end-of-file on a pipe a killed child can hold" (Codex
+# PR501-r1, M3.1): `timeout`'s KILL ends a child only once the kernel lets it go, so a `stat` (or any command) left in
+# uninterruptible I/O keeps its stdout open, and a `$(...)` that reads it, or a bash `wait` on `timeout` (which waits for
+# that child), never returns. `bx <n> [-e] <command...>` is the only way the transaction and the halt run an external
+# command: it runs `timeout -s KILL -k 1 <n> <command>` in the coproc `_sbd_X` (which first closes fds 8 and 9, the install
+# lock, and the trap's stderr fd, so a stuck child holds nothing of the run's; then waits for `go`, as every coproc of the
+# release does, so a reap before the dups changes nothing), with stdin /dev/null and stderr /dev/null (`-e`: stderr is the
+# output and stdout /dev/null), followed by its status line `e<n>`. This shell reads it with one builtin
+# `read -d '' -t <n+5>`: only end-of-file with the status line last proves the result; a read that times out, or a
+# coproc whose ends were already gone, is status 255 with no output. `BX_OUT` holds the output with its trailing newlines
+# removed (as `$(...)` would), `BX_RC` and the return status are the command's own. A stuck child is left to init.
+bx() {
+  local bn="$1" be="" bq="" bk="" bo="" bt
+  shift
+  if [ "$1" = -e ]; then be=1; shift; fi
+  bt=$((bn + 5))
+  BX_OUT=""
+  BX_RC=255
+  {
+    coproc _sbd_X {
+      exec 8>&- 9>&-
+      if [ -n "${_sbd_err-}" ]; then exec {_sbd_err}>&-; fi
+      IFS= read -r bo || exit 0
+      [ "$bo" = go ] || exit 0
+      if [ -n "$be" ]; then timeout -s KILL -k 1 "$bn" "$@" 2>&1 >/dev/null </dev/null; else timeout -s KILL -k 1 "$bn" "$@" 2>/dev/null </dev/null; fi
+      printf '\ne%d\n' "$?"
+    }
+    if [ -n "${_sbd_X[0]-}" ] && [ -n "${_sbd_X[1]-}" ] && exec {bq}<&"${_sbd_X[0]-}" && exec {bk}>&"${_sbd_X[1]-}"; then
+      printf 'go\n' >&"$bk"
+      if IFS= read -r -d '' -t "$bt" -u "$bq" bo; then :; elif [ "$?" -gt 128 ]; then bo=""; fi
+    fi
+    [ -z "$bk" ] || exec {bk}>&-
+    [ -z "$bq" ] || exec {bq}<&-
+  } 2>/dev/null
+  case "$bo" in *$'\n'e[0-9]$'\n' | *$'\n'e[0-9][0-9]$'\n' | *$'\n'e[0-9][0-9][0-9]$'\n') ;; *) return 255 ;; esac
+  bo="${bo%$'\n'}"
+  BX_RC="${bo##*$'\n'e}"
+  bo="${bo%$'\n'e*}"
+  BX_OUT="${bo%"${bo##*[!$'\n']}"}"
+  return "$BX_RC"
+}
 loaded_none() {
-  local s
-  s="$(timeout --kill-after=10 30 systemctl list-units --all --plain --no-legend --no-pager --full 'devos-sandboxd*' 2>/dev/null && printf x)" || return 1
-  [ "$s" = x ]
+  bx 30 systemctl list-units --all --plain --no-legend --no-pager --full 'devos-sandboxd*' || return 1
+  [ -z "$BX_OUT" ]
 }
 held_none() {
-  local t s
+  local t
   for t in service socket timer path; do
-    s="$(timeout --kill-after=10 30 env -u DBUS_SYSTEM_BUS_ADDRESS busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s "devos-sandboxd.$t" 2>&1 >/dev/null; printf 'x%d' "$?")" || return 1
-    [ "$s" = "Call failed: Unit devos-sandboxd.$t not loaded."$'\n'"x1" ] || return 1
+    bx 30 -e env -u DBUS_SYSTEM_BUS_ADDRESS busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s "devos-sandboxd.$t"
+    [ "$BX_RC:$BX_OUT" = "1:Call failed: Unit devos-sandboxd.$t not loaded." ] || return 1
   done
 }
 # Design note "The halt proves the refusal's state again, by reads, not by command results" (w3-b2b-1a-ii, Codex PR484-r3):
@@ -328,19 +368,18 @@ fresh() {
 }
 gone() { [ -z "$1" ] || { [ ! -e "$1" ] && [ ! -L "$1" ]; }; }
 down() {
-  local s
-  s="$(timeout --kill-after=10 30 systemctl is-active devos-sandboxd.service 2>/dev/null; printf ' %d' "$?")" || return 1
-  case "$s" in $'inactive\n 3'|$'failed\n 3'|$'inactive\n 4'|$'failed\n 4') return 0 ;; *) return 1 ;; esac
+  bx 30 systemctl is-active devos-sandboxd.service
+  case "$BX_RC:$BX_OUT" in 3:inactive | 3:failed | 4:inactive | 4:failed) return 0 ;; *) return 1 ;; esac
 }
 ours() {
-  local i
   { [ -f "$UNIT" ] && [ ! -L "$UNIT" ] && [ -n "$UNIT_INO" ]; } || return 1
-  i="$(fsx stat -c %i -- "$UNIT" 2>/dev/null)" || return 1
-  [ "$i" = "$UNIT_INO" ]
+  fsx stat -c %i -- "$UNIT" || return 1
+  [ "$BX_OUT" = "$UNIT_INO" ]
 }
 unit_own() {
   local out line f="" dp="" nm="" nf=0 nd=0 nn=0
-  out="$(timeout --kill-after=10 30 systemctl show -p FragmentPath -p DropInPaths -p Names devos-sandboxd.service 2>/dev/null)" || return 1
+  bx 30 systemctl show -p FragmentPath -p DropInPaths -p Names devos-sandboxd.service || return 1
+  out="$BX_OUT"
   while IFS= read -r line; do
     case "$line" in
       "FragmentPath="*) f="${line#*=}"; nf=$((nf + 1)) ;;
@@ -353,16 +392,17 @@ unit_own() {
 }
 live() {
   local out k v a="" s="" pid="" inv=""
-  out="$(timeout --kill-after=10 30 systemctl show -p ActiveState -p SubState -p MainPID -p InvocationID devos-sandboxd.service 2>/dev/null)" || return 1
+  bx 30 systemctl show -p ActiveState -p SubState -p MainPID -p InvocationID devos-sandboxd.service || return 1
+  out="$BX_OUT"
   while IFS='=' read -r k v; do
     case "$k" in ActiveState) a="$v" ;; SubState) s="$v" ;; MainPID) pid="$v" ;; InvocationID) inv="$v" ;; esac
   done <<<"$out"
   [ "$a" = active ] && [ "$s" = running ] && [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] && [[ "$inv" =~ ^[0-9a-f]{32}$ ]] || return 1
-  printf '%s %s' "$pid" "$inv"
+  BX_OUT="$pid $inv"
 }
-same() { local n; n="$(live)" || return 1; [ "$n" = "$FIRST" ]; }
+same() { live && [ "$BX_OUT" = "$FIRST" ]; }
 answers() {
-  SOCK="$SOCKET" timeout --kill-after=10 30 "$STAGE/node" --input-type=module -e '
+  bx 30 env SOCK="$SOCKET" "$STAGE/node" --input-type=module -e '
     import net from "node:net";
     const s = net.connect(process.env.SOCK);
     const parts = [];
@@ -377,13 +417,13 @@ answers() {
       if (nl === -1 || nl !== buf.length - 1) process.exit(1);
       try { const v = JSON.parse(buf.slice(0, nl)); process.exit(v !== null && typeof v === "object" && !Array.isArray(v) && typeof v.ok === "boolean" ? 0 : 1); } catch { process.exit(1); }
     });
-  ' >/dev/null 2>&1
+  '
 }
 own() {
-  local pid="${FIRST%% *}" exe
-  exe="$(fsx readlink -- "$PROC/$pid/exe" 2>/dev/null && printf x)" || return 1
-  [ "$exe" = "$NEWB/node"$'\n'x ] || return 1
-  printf '%s\0%s\0' "$NEWB/node" "$NEWB/app/dist/sandboxd-main.js" | timeout --kill-after=5 10 cmp -s - "$PROC/$pid/cmdline"
+  local pid="${FIRST%% *}"
+  fsx readlink -- "$PROC/$pid/exe" || return 1
+  [ "$BX_OUT" = "$NEWB/node" ] || return 1
+  bx 10 sh -c 'printf "%s\0%s\0" "$1/node" "$1/app/dist/sandboxd-main.js" | cmp -s - "$2"' sh "$NEWB" "$PROC/$pid/cmdline"
 }
 # The halt of a first install (design note "The halt proves the refusal's state again, by reads, not by command results"):
 # it stops only a unit proved ours and removes only what this run made; a command's exit status decides only whether to
@@ -401,12 +441,12 @@ halt() {
   # either way `held_none` in the proof below reads whether the manager still holds it.
   if [ "$OWNED" = 1 ] && down; then sc reset-failed devos-sandboxd.service; fi
   # Codex PR481-r1 (1): no `disable` (it removes every link of the unit's name, an operator's included).
-  ours && fsx rm -f -- "$UNIT" 2>/dev/null
-  fsx rm -f -- "$DROPIN" ${UNIT_TMP:+"$UNIT_TMP"} ${DROPIN_TMP:+"$DROPIN_TMP"} 2>/dev/null
-  if [ "$DDIR_MADE" = 1 ] && [ -d "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*}" ]; then fsx rmdir -- "${DROPIN%/*}" 2>/dev/null; fi
+  ours && fsx rm -f -- "$UNIT"
+  fsx rm -f -- "$DROPIN" ${UNIT_TMP:+"$UNIT_TMP"} ${DROPIN_TMP:+"$DROPIN_TMP"}
+  if [ "$DDIR_MADE" = 1 ] && [ -d "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*}" ]; then fsx rmdir -- "${DROPIN%/*}"; fi
   # Codex PR484-r3 (2): the launcher lock file the proof start made (recorded before the start) is removed only once the
   # unit reads down, so a launcher still holding it never loses it.
-  if [ "$LOCKF_MADE" = 1 ] && down && [ -f "$LOCKF" ] && [ ! -L "$LOCKF" ]; then fsx rm -f -- "$LOCKF" 2>/dev/null; fi
+  if [ "$LOCKF_MADE" = 1 ] && down && [ -f "$LOCKF" ] && [ ! -L "$LOCKF" ]; then fsx rm -f -- "$LOCKF"; fi
   # Codex PR481-r2 (2): without a reload that succeeded, the manager's answers may predate the removals.
   if sc daemon-reload && down && fresh && gone "$UNIT_TMP" && gone "$DROPIN_TMP" \
      && { [ "$DDIR_MADE" != 1 ] || gone "${DROPIN%/*}"; } && { [ "$LOCKF_MADE" != 1 ] || gone "$LOCKF"; }; then
@@ -890,7 +930,7 @@ if [ "$MODE" = install ]; then
   # Pre-review of w3-b2b-1a (medium): the drop-in's directory is a path this run may make, so whether it makes it is
   # recorded before the `mkdir`; the halt removes it (empty only, `rmdir`) and the `halted` proof requires it gone.
   [ -e "${DROPIN%/*}" ] || [ -L "${DROPIN%/*}" ] || DDIR_MADE=1
-  if [ "$DDIR_MADE" = 1 ]; then fsx mkdir -- "${DROPIN%/*}" 2>/dev/null || fail unit; fi
+  if [ "$DDIR_MADE" = 1 ]; then fsx mkdir -- "${DROPIN%/*}" || fail unit; fi
   { [ -d "${UNIT%/*}" ] && [ ! -L "${UNIT%/*}" ] && [ -d "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*/*}" ]; } || fail unit
   # Design note "The installing run names everything before it makes it" (a), Codex PR481-r3 (1): every temp name is the
   # run's own (`<path>.<build>.tmp`, never a unit type or a `.conf`), proved absent, recorded before the step that creates
@@ -900,15 +940,16 @@ if [ "$MODE" = install ]; then
   UNIT_TMP="$UNIT.$BUILD.tmp"
   { fsx sh -c 'set -C; cat -- "$1" > "$2"' sh "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT_TMP" \
     && fsx chmod 0644 -- "$UNIT_TMP" && [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; } 2>/dev/null || fail unit
-  UNIT_INO="$(fsx stat -c %i -- "$UNIT_TMP" 2>/dev/null)" || fail unit
-  fsx ln -T -- "$UNIT_TMP" "$UNIT" 2>/dev/null || fail unit
+  fsx stat -c %i -- "$UNIT_TMP" || fail unit
+  UNIT_INO="$BX_OUT"
+  fsx ln -T -- "$UNIT_TMP" "$UNIT" || fail unit
   ours || fail unit
   { fsx rm -f -- "$UNIT_TMP" && [ ! -e "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; } 2>/dev/null || fail unit
   UNIT_TMP=""
   DROPIN_TMP="$DROPIN.$BUILD.tmp"
-  # The drop-in is written by a time-limited `sh` that opens it exclusively; the text is far below a pipe's buffer, so the
-  # shell's own `printf` into the pipe never blocks.
-  { printf '[Service]\nExecStart=\nExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock %s/node %s/app/dist/sandboxd-main.js\nRestart=no\nRestartForceExitStatus=\n' "$NEWB" "$NEWB" | fsx sh -c 'set -C; cat > "$1"' sh "$DROPIN_TMP" \
+  # The drop-in is written by a time-limited `sh` that opens it exclusively (Codex PR501-r1: run by `bx`, so its own
+  # `printf` writes the text and nothing of this shell's waits on a pipe).
+  { fsx sh -c 'set -C; printf "[Service]\nExecStart=\nExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock %s/node %s/app/dist/sandboxd-main.js\nRestart=no\nRestartForceExitStatus=\n" "$2" "$2" > "$1"' sh "$DROPIN_TMP" "$NEWB" \
     && fsx chmod 0644 -- "$DROPIN_TMP" && [ -f "$DROPIN_TMP" ] && [ ! -L "$DROPIN_TMP" ] && fsx mv -fT -- "$DROPIN_TMP" "$DROPIN"; } 2>/dev/null || fail unit
   DROPIN_TMP=""
   sc daemon-reload || fail daemon-reload
@@ -917,18 +958,20 @@ if [ "$MODE" = install ]; then
   # alias) fails `unit-foreign` before anything starts.
   unit_own "${DROPIN#"$P"}" || fail unit-foreign
   OWNED=1
-  policy="$(timeout --kill-after=10 30 systemctl show -p Restart --value devos-sandboxd.service 2>/dev/null)" || fail restart-policy
-  [ "$policy" = no ] || fail restart-policy
+  bx 30 systemctl show -p Restart --value devos-sandboxd.service || fail restart-policy
+  [ "$BX_OUT" = no ] || fail restart-policy
   # Codex PR484-r3 (2): the proof start's `flock` creates the launcher lock file when it is absent, so the run records
   # that before the start; the halt removes it only when recorded.
   [ -e "$LOCKF" ] || [ -L "$LOCKF" ] || LOCKF_MADE=1
   sc start devos-sandboxd.service || fail start
-  FIRST="$(live)" || fail start-exited
+  live || fail start-exited
+  FIRST="$BX_OUT"
   until_s=$((SECONDS + 600))
   until [ -S "$SOCKET" ]; do
     same || fail start-exited
     [ "$SECONDS" -lt "$until_s" ] || fail no-socket
-    sleep 1 || fail no-socket
+    # Codex PR501-r1 (1): the pause is bounded too; a `sleep` that does not end in time fails `no-socket`.
+    bx 2 sleep 1 || fail no-socket
   done
   same || fail start-exited
   answers || fail start-unanswered
@@ -937,10 +980,11 @@ if [ "$MODE" = install ]; then
   { fsx rm -f -- "$DROPIN" && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ]; } 2>/dev/null || fail restart-policy
   sc daemon-reload || fail daemon-reload
   unit_own "" || fail unit-foreign
-  policy="$(timeout --kill-after=10 30 systemctl show -p Restart --value devos-sandboxd.service 2>/dev/null)" || fail restart-policy
-  [ "$policy" = always ] || fail restart-policy
+  bx 30 systemctl show -p Restart --value devos-sandboxd.service || fail restart-policy
+  [ "$BX_OUT" = always ] || fail restart-policy
   WANT_EXEC='{"type":"a(sasasttttuii)","data":[["/usr/bin/flock",["/usr/bin/flock","--nonblock","--no-fork","--conflict-exit-code","75","/root/.devos/sandboxd.lock","/root/.devos/sandbox/current/node","/root/.devos/sandbox/current/app/dist/sandboxd-main.js"],[],'
-  execs="$(timeout --kill-after=10 30 env -u DBUS_SYSTEM_BUS_ADDRESS busctl --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/devos_2dsandboxd_2eservice org.freedesktop.systemd1.Service ExecStartEx 2>/dev/null)" || fail exec-start
+  bx 30 env -u DBUS_SYSTEM_BUS_ADDRESS busctl --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/devos_2dsandboxd_2eservice org.freedesktop.systemd1.Service ExecStartEx || fail exec-start
+  execs="$BX_OUT"
   [ "${execs:0:${#WANT_EXEC}}" = "$WANT_EXEC" ] && [[ "${execs:${#WANT_EXEC}}" =~ ^-?[0-9]{1,20}(,-?[0-9]{1,20}){6}\]\]\}$ ]] || fail exec-start
   same || fail start-exited
   # w3-b2b-1a-ii ends here (split at the review-round limit, Codex PR481-r3): the start is proved and read back, and the run
