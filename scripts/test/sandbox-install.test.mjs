@@ -1553,8 +1553,12 @@ test("w3-b2a6 (AT16s, unchanged from main: \"makes no systemctl call\"): the scr
   assert.deepEqual(callers, ['  [ "$HALT" != 1 ] || halt']);
   assert.equal(src.filter((l) => /\bHALT=1\b/.test(l)).length, 1);
   assert.ok(src.findIndex((l) => /\bHALT=1\b/.test(l)) > src.findIndex((l) => /^if \[ "\$MODE" = install \]; then$/.test(l)));
+  // Pre-review of the 1a-ii rebuild: HALT and INSTALLED are set by one simple command (no trap can run between them).
+  assert.deepEqual(src.filter((l) => /\b(HALT|INSTALLED)=1\b/.test(l)), ["  HALT=1 INSTALLED=1"]);
   // w3-b2b plan, design note "Ask the manager what it loaded; do not predict it": no walk of the unit paths at all.
   assert.ok(!src.some((l) => /\b(unit_free|hop|UnitPath)\b|find -L/.test(l)), "no unit-path scan");
+  // `readlink` only ever reads the launcher's `/proc/<pid>/exe` (the start's proof), never a unit path.
+  assert.ok(src.filter((l) => /\breadlink\b/.test(l)).every((l) => l.includes('fsx readlink -- "$PROC/$pid/exe"')), "readlink reads only /proc exe");
 });
 
 test("w3-b2a5 (Codex PR463-r1 (1), PR463-r2 (3), PR463-r3, PR464-r1 (2)): an existing installation fails `installed` and is left exactly as it was", { timeout: 120_000 }, () => {
@@ -1757,7 +1761,7 @@ test("w3-b2b-1a-ii (AT16w-1a): `--install` on a clean host publishes the unit, p
   for (const v of ["daemon-reload", "start devos-sandboxd.service", "stop devos-sandboxd.service"]) assert.ok(c.includes(`systemctl ${v}`), v);
   assert.ok(c.some((x) => x.startsWith("busctl") && x.includes("ExecStartEx")), "the ExecStartEx read-back ran");
   assert.ok(!c.some((x) => /^systemctl (enable|disable)/.test(x)), "1a never enables");
-  assert.ok(!alive(s), "nothing left running");
+  assert.ok(!s.wasAlive, "nothing left running");
 });
 
 test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR481-r3 (2)): `--install` refuses an existing RuntimeDirectory, even an empty one, before anything is staged", { timeout: 60_000 }, () => {
@@ -1799,6 +1803,7 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR484-r1 (3), PR484-r2 (1)): a linked or 
     assert.equal(s.r.status, 1, label);
     assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
     assert.ok(!s.calls.some((c) => c.startsWith("docker")), `${label}: no Docker call`);
+    assert.ok(!existsSync(s.root) || readdir(path.join(s.root)).every((n) => n !== "builds"), `${label}: nothing staged`);
     assert.ok(!sdCalls(s).some((c) => /^systemctl (daemon-reload|start)/.test(c)), `${label}: nothing loaded`);
   }
 });
@@ -2424,7 +2429,7 @@ test("w3-b2b-1 (AT16w-1, AT16b): a failure after the unit is published halts; on
     for (const f of [unitPath(s), wantsPath(s), dropinPath(s), path.join(s.root, "current")]) assert.ok(!existsSync(f) && !lexists(f), `${reason}: ${f}`);
     assert.deepEqual(readdir(path.join(s.root, "builds")), [], `${reason}: build released`);
     assert.ok(s.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), `${reason}: tags released`);
-    assert.ok(!alive(s), `${reason}: nothing left running`);
+    assert.ok(!s.wasAlive, `${reason}: nothing left running`);
     // Design note "Ask the manager what it loaded; do not predict it": a foreign load is refused before anything starts.
     if (reason !== "unit-foreign") assert.ok(sdCalls(s).includes("systemctl reset-failed devos-sandboxd.service"), `${reason}: reset after the proved stop`);
     // Codex PR481-r2 (1): a unit proved ours is sent `stop` even when it reads down (a queued start job is cancelled only so);

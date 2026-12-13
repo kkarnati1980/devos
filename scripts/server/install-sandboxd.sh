@@ -884,10 +884,9 @@ if [ "$MODE" = install ]; then
   d 60 rmi "devos-sandboxd-build:$BUILD" >/dev/null 2>&1 || fail cleanup
   BUILD_GONE=1
   NEWB="/root/.devos/sandbox/builds/$BUILD"
-  # Pre-review of the 1a-ii rebuild (low): INSTALLED is set first, so a signal between the two never runs a halt that
-  # would release the tags and build after an unproven halt.
-  INSTALLED=1
-  HALT=1
+  # Pre-review of the 1a-ii rebuild: HALT and INSTALLED are set by one simple command, so no signal's trap can run between
+  # them (bash runs traps only between commands): the EXIT trap sees both or neither.
+  HALT=1 INSTALLED=1
   # Pre-review of w3-b2b-1a (medium): the drop-in's directory is a path this run may make, so whether it makes it is
   # recorded before the `mkdir`; the halt removes it (empty only, `rmdir`) and the `halted` proof requires it gone.
   [ -e "${DROPIN%/*}" ] || [ -L "${DROPIN%/*}" ] || DDIR_MADE=1
