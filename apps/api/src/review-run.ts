@@ -519,6 +519,7 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   }
   // The seq of this delivery's newest own event before the outcome: the marker (1), or the send claim (2) once made.
   let base = 1;
+  let claiming: Promise<boolean> | undefined;
   let outcome: Outcome;
   let usage: ReviewUsage | null = null;
   let unstored: Unstored | undefined;
@@ -536,17 +537,21 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
     // seen, or waits for it and is a stop after the call started. Nothing that can stop the run is read after the claim;
     // only the synchronous deadline checks on both clocks follow it. A refused claim or a store failure sends nothing; a
     // claim whose reply was lost is recognised by reading seq 2 back (own token). Called again, it never claims twice.
-    const mayStill = async (): Promise<boolean> => {
-      if (base === 1) {
-        const ev = { runId, seq: 2, ts: Date.now(), type: "status" as const, payload: { status: SENDING, headSha, round, by: errs.by } };
-        let claimed = false;
-        try { claimed = (await store.claimSend(ev, { key: "delivery", token: marker.delivery })) === "claimed"; } catch {
-          errs.n += 1;
-          claimed = await owns(store, runId, 2, errs.by) && (await isClaim(store, runId));
-        }
-        if (!claimed) return false;
-        base = 2;
+    // Pre-review of a2 (low 2): the claim is kept as one promise, and the outcome is logged only after it settles, so a
+    // client that gave up while the claim was pending never logs at the seq the claim then takes.
+    const claim = async (): Promise<boolean> => {
+      const ev = { runId, seq: 2, ts: Date.now(), type: "status" as const, payload: { status: SENDING, headSha, round, by: errs.by } };
+      let claimed = false;
+      try { claimed = (await store.claimSend(ev, { key: "delivery", token: marker.delivery })) === "claimed"; } catch {
+        errs.n += 1;
+        claimed = (await owns(store, runId, 2, errs.by)) && (await isClaim(store, runId));
       }
+      if (claimed) base = 2;
+      return claimed;
+    };
+    const mayStill = async (): Promise<boolean> => {
+      claiming ??= claim();
+      if (!(await claiming)) return false;
       try { return Math.floor(Math.min(deadline - clock(), markerTs + REVIEW_TIMEOUT_MS - Date.now())) >= 1; } catch { return false; }
     };
     // Design note "A side effect is gated only by what cannot change before it happens" (b): the absolute wall-clock send
@@ -585,6 +590,7 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // usage survives only in this result's `usage`), writes no telemetry, and ends the row `failed` while the verdict stays
   // stored; c2-b's driver reads the stored verdict for the head first.
   const heldUntil = leaseEnd(deps);
+  if (claiming) await claiming;
   const logged = await logOutcome(store, runId, outcome, errs, base + 1);
   // Design note "Every time limit is judged on every clock that bounds it" (b), Codex PR415-r3: seq 2 holding another
   // event means this delivery no longer holds the marker (a redelivery took over after its lease, e.g. while this worker
