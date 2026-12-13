@@ -42,6 +42,7 @@ function bounded<T>(db: ReaderDb, fn: (tx: ReaderTx) => Promise<T>): Promise<T> 
   }, TX);
 }
 
+const FINISHED = ["succeeded", "failed", "limit_hit", "cancelled"] as const;
 const MAX_RUNS = 10_000;
 const PAGE_SIZE = 1_000;
 /** Rule 18b: a run is settled only when it has ended and its newest error is earlier than ended_at (the columns are read at millisecond precision, so an equal reading is unsettled), with no slack (a retry's error can land seconds after the previous end); otherwise it is mid-retry and is read on the next call. */
@@ -57,7 +58,6 @@ function settled(r: RunRow): boolean {
   const t = new Date(last).getTime();
   return Number.isFinite(t) && t < ended;
 }
-const FINISHED = ["succeeded", "failed", "limit_hit", "cancelled"] as const;
 
 /**
  * Rule 18/18c: a task's finished runs as the history JSON text, oldest first, or `undefined` (read again later) when any run is mid-retry or none is settled. Queued and running runs are not in it.
@@ -76,8 +76,8 @@ export async function readHistoryJson(db: ReaderDb, taskId: string): Promise<str
     let cursor: string | undefined;
     for (;;) {
       const page = await call<RunRow[]>(tx.run, "findMany", {
-        // Finished runs, plus any run that still has an ended_at but is no longer finished (M1.5 reopens the same row with markRunning and keeps its old endedAt): that run is a mid-retry defer (rule 18c; Codex PR490-r1).
-        where: { taskId, OR: [{ status: { in: [...FINISHED] } }, { endedAt: { not: null } }] },
+        // Every run of the task (Codex PR493-r1): a run that is queued or running, including one M1.5 reopened with markRunning (status running, endedAt cleared), is in flight, so the whole read defers (rule 18c). Nothing is filtered by status here.
+        where: { taskId },
         orderBy: [{ attempt: "asc" }, { createdAt: "asc" }, { id: "asc" }],
         take: PAGE_SIZE,
         ...(cursor === undefined ? {} : { cursor: { id: cursor }, skip: 1 }),
