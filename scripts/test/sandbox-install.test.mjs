@@ -1930,6 +1930,13 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1), PR492-r2, PR492-r3 (1), (
   assert.ok(ownLines.includes('[ -z "$_sbd_k" ] || exec {_sbd_k}>&-') && ownLines.includes('[ -z "$_sbd_q" ] || exec {_sbd_q}<&-'), own);
   const check = ownLines.indexOf('if [ "$_sbd_x" = 0 ]; then');
   assert.ok(check > read, "the release is judged only on the reporter's status");
+  // Codex PR498-r3, design note "The release is recorded as failed before bash forks for it": RELFAIL is set before the
+  // reporter is forked and cleared only on `x0`, so a release that bash abandons after a failed `fork` is still one failed
+  // try, which the EXIT trap reports without trying again.
+  const relSet = ownLines.indexOf("RELFAIL=1");
+  assert.ok(relSet > ownLines.indexOf("_sbd_x=1") && relSet < ownLines.indexOf("trap '' PIPE"), own);
+  assert.deepEqual(ownLines.filter((l) => /RELFAIL=/.test(l)), ["RELFAIL=1", 'RELFAIL=""'], own);
+  assert.ok(ownLines.indexOf('RELFAIL=""') > check, own);
   // Codex PR495-r1 (2): this shell makes no filesystem lookup of its own at all; the absence check is the reporter's.
   assert.ok(!/\[ (! )?-[epLdfrwx] /.test(own), own);
   // Codex PR495-r1 (1): the group redirects only fd 2 (already /dev/null), so bash saves no copy of the caller's stdout.

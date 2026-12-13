@@ -417,12 +417,27 @@ fi
 # only when sent to its pid (it leads a process group of its own); while `rm` still runs that gives `x1`, and a `rm` that
 # ignores it and finishes gives GNU's 0 (a proved removal) or uutils' 143 (fails closed), never a false success.
 # `_sbd_g` (the `go` line, no longer needed) holds the removal's verdict, so no new name is assigned.
-# `release` returns 0 only when the reporter printed `x0`; otherwise it records RELFAIL and returns 1.
+# `release` returns 0 only when the reporter printed `x0`; otherwise it returns 1 with RELFAIL set. RELFAIL is set before the
+# reporter is forked and cleared only on `x0` (Codex PR498-r3), so a release that bash abandons is still one failed try.
+# Design note "The release is recorded as failed before bash forks for it" (Codex PR498-r3): when `fork` fails, bash 5.2 retries
+# with sleeps of 1, 2, 4 and 8 s (`make_child`, FORKSLEEP_MAX 16) and then throws to top level: the non-interactive shell
+# abandons the current command and the run, and runs the EXIT trap (a trap abandoned the same way ends the shell). So:
+# - an abandoned tail release reaches the EXIT trap with RELFAIL already set, which prints `sandboxd-install-release-failed`
+#   without trying again, as for any failed tail release;
+# - the lock is held at most 15 s longer than the 65 s read (no reporter exists during the retry, so nothing of the run's is
+#   left running), and then the shell exits and the lock is released;
+# - recorded limit: an EXIT-trap release abandoned this way prints no line, as every line of the installer is written by an
+#   external `timeout printf` (`say`), which needs a fork too; under process exhaustion the installer can print nothing, and
+#   its exit status (not 0) is the only report. Nothing is left running and the lock is released.
 release() {
   # Pre-review of the PR492-r1 fix (low 1): a run that failed before its build directory was made has nothing to release.
   if [ -z "$STAGE" ]; then return 0; fi
   _sbd_x=1
   _sbd_q=""
+  # Codex PR498-r3, design note "The release is recorded as failed before bash forks for it": bash retries a failed `fork`
+  # (sleeps of 1, 2, 4 and 8 s) and then abandons the whole run and exits (measured on bash 5.2.21: the EXIT trap runs, and
+  # a trap abandoned the same way ends the shell), so nothing after `coproc` may be needed to record the failure.
+  RELFAIL=1
   {
     trap '' PIPE
     coproc _sbd_r {
@@ -458,10 +473,10 @@ release() {
     [ -z "$_sbd_q" ] || exec {_sbd_q}<&-
   } 2>/dev/null
   if [ "$_sbd_x" = 0 ]; then
+    RELFAIL=""
     STAGE=""
     return 0
   fi
-  RELFAIL=1
   return 1
 }
 cleanup() {
