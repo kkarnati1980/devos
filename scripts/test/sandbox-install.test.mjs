@@ -1925,7 +1925,8 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1), PR492-r2, PR492-r3 (1), (
   assert.match(before, /if \[ -n "\$\{_sbd_r\[0\]-\}" \] && \[ -n "\$\{_sbd_r\[1\]-\}" \] && exec \{_sbd_q\}<&"\$\{_sbd_r\[0\]-\}" && exec \{_sbd_k\}>&"\$\{_sbd_r\[1\]-\}"; then\n\s*printf 'go\\n' >&"\$_sbd_k"/);
   // Codex PR498-r1: bash may reap the reporter and unset `_sbd_r` at any point, so under `set -u` this shell never expands
   // an element of it without a default, and it closes both of its dups.
-  assert.ok(!/\$\{_sbd_r\[[01]\]\}/.test(own), own);
+  // Pre-review low 1: any expansion of `_sbd_r` (bare, braced or indexed) without a `-` default is refused.
+  assert.ok(!/\$_sbd_r\b|\$\{_sbd_r(\[[^\]]*\])?\}/.test(own), own);
   assert.ok(ownLines.includes('[ -z "$_sbd_k" ] || exec {_sbd_k}>&-') && ownLines.includes('[ -z "$_sbd_q" ] || exec {_sbd_q}<&-'), own);
   const check = ownLines.indexOf('if [ "$_sbd_x" = 0 ]; then');
   assert.ok(check > read, "the release is judged only on the reporter's status");
