@@ -8,6 +8,7 @@ interface RunRow {
   status: string;
   model: string;
   endedAt?: Date | string | null;
+  events?: { type: string; payload?: unknown }[];
   errors?: { type: string; message: string; countsAsAttempt: boolean; createdAt?: Date | string }[];
   artifacts?: { storagePath: string }[];
 }
@@ -50,8 +51,15 @@ function settled(r: RunRow): boolean {
   if (r.endedAt == null) return false;
   const ended = new Date(r.endedAt).getTime();
   if (!Number.isFinite(ended)) return false;
-  const last = r.errors?.at(-1)?.createdAt;
-  if (last === undefined) return true;
+  // M1.5 emits a `retrying` status event before it re-checks policy and calls markRunning, so for that window the row still shows the old ending; a newest event of that kind means the run is mid-retry (Codex PR490-r2).
+  const ev = r.events?.[0];
+  const pl = ev?.payload as { state?: unknown } | null | undefined;
+  // `stopped` (a policy or budget stop) is likewise followed by done/error before finishRun, so as the newest event it is still in flight.
+  if (ev?.type === "status" && (pl?.state === "retrying" || pl?.state === "stopped")) return false;
+  const errs = r.errors ?? [];
+  if (errs.length === 0) return true;
+  const last = errs[errs.length - 1]!.createdAt;
+  if (last === undefined) return false; // an error whose time is unknown cannot be shown to predate ended_at (Codex PR490-r2)
   const t = new Date(last).getTime();
   return Number.isFinite(t) && t < ended;
 }
@@ -81,6 +89,7 @@ export async function readHistoryJson(db: ReaderDb, taskId: string): Promise<str
         ...(cursor === undefined ? {} : { cursor: { id: cursor }, skip: 1 }),
         select: {
           id: true, status: true, model: true, endedAt: true,
+          events: { orderBy: { seq: "desc" }, take: 1, select: { type: true, payload: true } },
           errors: { orderBy: [{ createdAt: "asc" }, { id: "asc" }], select: { type: true, message: true, countsAsAttempt: true, createdAt: true } },
           artifacts: { orderBy: [{ createdAt: "asc" }, { id: "asc" }], select: { storagePath: true } },
         },

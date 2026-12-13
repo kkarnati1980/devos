@@ -25,8 +25,8 @@ const fake = (over = {}) => {
 
 test("AT16 history: finished runs oldest first, counted error wins, text passes the boundary and decideNext", async () => {
   const db = fake({ runs: [
-    { id: "r1", status: "failed", model: "claude-sonnet-5-5", endedAt: E, errors: [{ type: "provider_error", message: "boom", countsAsAttempt: true }], artifacts: [{ storagePath: "runs/r1/log" }] },
-    { id: "r2", status: "failed", model: "claude-sonnet-5-5", endedAt: E, errors: [{ type: "rate_limited", message: "slow", countsAsAttempt: false }, { type: "internal", message: "bad", countsAsAttempt: true }], artifacts: [] },
+    { id: "r1", status: "failed", model: "claude-sonnet-5-5", endedAt: E, errors: [{ type: "provider_error", message: "boom", countsAsAttempt: true, createdAt: "2026-12-13T00:00:05.000Z" }], artifacts: [{ storagePath: "runs/r1/log" }] },
+    { id: "r2", status: "failed", model: "claude-sonnet-5-5", endedAt: E, errors: [{ type: "rate_limited", message: "slow", countsAsAttempt: false, createdAt: "2026-12-13T00:00:05.000Z" }, { type: "internal", message: "bad", countsAsAttempt: true, createdAt: "2026-12-13T00:00:05.000Z" }], artifacts: [] },
     { id: "r3", status: "succeeded", model: "claude-opus-5-5", endedAt: E, errors: [], artifacts: [] },
   ] });
   const text = await readHistoryJson(db, "t1");
@@ -46,12 +46,12 @@ test("AT16 history: finished runs oldest first, counted error wins, text passes 
 });
 
 test("AT16 history: a later policy or budget stop on a retried run is the run's error type, not an earlier counted one", async () => {
-  const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "failed", model: "m", endedAt: E, errors: [{ type: "internal", message: "a", countsAsAttempt: true }, { type: "policy_denied", message: "b", countsAsAttempt: false }], artifacts: [] }] }), "t");
+  const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "failed", model: "m", endedAt: E, errors: [{ type: "internal", message: "a", countsAsAttempt: true, createdAt: "2026-12-13T00:00:05.000Z" }, { type: "policy_denied", message: "b", countsAsAttempt: false, createdAt: "2026-12-13T00:00:05.000Z" }], artifacts: [] }] }), "t");
   assert.equal(readHistory(t)[0].errorType, "policy_denied");
 });
 
 test("AT16 history: a late budget stop on a retried limit_hit run reaches decideNext as a budget pause", async () => {
-  const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "limit_hit", model: "m", endedAt: E, errors: [{ type: "internal", message: "a", countsAsAttempt: true }, { type: "budget_exceeded", message: "cap", countsAsAttempt: false }], artifacts: [] }] }), "t");
+  const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "limit_hit", model: "m", endedAt: E, errors: [{ type: "internal", message: "a", countsAsAttempt: true, createdAt: "2026-12-13T00:00:05.000Z" }, { type: "budget_exceeded", message: "cap", countsAsAttempt: false, createdAt: "2026-12-13T00:00:05.000Z" }], artifacts: [] }] }), "t");
   const h = readHistory(t);
   assert.equal(h[0].errorType, "budget_exceeded");
   assert.deepEqual(decideNext({ taskId: "t", role: "builder" }, h), { kind: "paused", reason: "budget_exceeded", runId: "r" });
@@ -71,7 +71,7 @@ test("AT16 reads run in a bounded transaction (ADR-0011 §9)", async () => {
 test("AT16 history: bad arguments and too many runs are refused; an uncounted-only run keeps its newest error", async () => {
   await assert.rejects(() => readHistoryJson(fake(), ""), TypeError);
   await assert.rejects(() => readHistoryJson(fake({ runs: Array.from({ length: 10_001 }, (_, i) => ({ id: `z${i}`, status: "succeeded", model: "m", endedAt: E })) }), "t"), RangeError);
-  const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "limit_hit", model: "m", endedAt: E, errors: [{ type: "timeout", message: "t", countsAsAttempt: false }], artifacts: [] }] }), "t");
+  const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "limit_hit", model: "m", endedAt: E, errors: [{ type: "timeout", message: "t", countsAsAttempt: false, createdAt: "2026-12-13T00:00:05.000Z" }], artifacts: [] }] }), "t");
   assert.equal(readHistory(t)[0].errorType, "timeout");
 });
 
@@ -139,4 +139,17 @@ test("AT16 history 18c: a retried run reopened by markRunning (status running, o
   assert.equal(await readHistoryJson(fake({ runs: [ok, reopened] }), "t"), undefined);
   assert.deepEqual(fake.last.where.OR, [{ status: { in: ["succeeded", "failed", "limit_hit", "cancelled"] } }, { endedAt: { not: null } }]);
   assert.equal(JSON.parse(await readHistoryJson(fake({ runs: [ok] }), "t")).length, 1);
+});
+
+test("AT16 history 18c: a retry that has emitted `retrying` but not yet markRunning (old ending still on the row) defers; an error with no time is unsettled", async () => {
+  const done = { id: "d", status: "failed", model: "m", endedAt: E, errors: [{ type: "internal", message: "a", countsAsAttempt: true, createdAt: "2026-12-13T00:00:05.000Z" }], artifacts: [] };
+  const retrying = { ...done, id: "r", events: [{ type: "status", payload: { state: "retrying", after: "internal" } }] };
+  const finished = { ...done, id: "f", events: [{ type: "error", payload: {} }] };
+  assert.equal(await readHistoryJson(fake({ runs: [done, retrying] }), "t"), undefined);
+  assert.equal(JSON.parse(await readHistoryJson(fake({ runs: [done, finished] }), "t")).length, 2);
+  assert.ok(fake.last.select.events.take === 1 && fake.last.select.events.orderBy.seq === "desc");
+  const stopped = { ...done, id: "s", events: [{ type: "status", payload: { state: "stopped", reason: "budget" } }] };
+  assert.equal(await readHistoryJson(fake({ runs: [done, stopped] }), "t"), undefined);
+  const notime = { ...done, id: "n", errors: [{ type: "internal", message: "a", countsAsAttempt: true }] };
+  assert.equal(await readHistoryJson(fake({ runs: [notime] }), "t"), undefined);
 });
