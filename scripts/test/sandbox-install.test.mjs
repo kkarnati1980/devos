@@ -2137,9 +2137,10 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r3 (2)): a reporter that cannot l
   mkdirSync(bin);
   const log = path.join(dir, "calls");
   // Codex PR499-r3: the fake \`timeout\` logs and then runs its command (after \`-s KILL -k 1 <n>\`), so the removal
-  // coproc's \`sh\` can say it is ready and wait for \`go\`; \`env\` and \`rm\` only log.
+  // coproc's \`sh\` can say it is ready and wait for \`go\`; the fake \`env\` logs and runs that \`sh\` (after its
+  // \`--ignore-signal\` argument); \`rm\` only logs.
   for (const f of ["timeout", "rm", "env"]) {
-    writeFileSync(path.join(bin, f), f === "timeout" ? `#!/bin/sh\necho timeout >> "${log}"\nshift 5\nexec "$@"\n` : `#!/bin/sh\necho ${f} >> "${log}"\n`);
+    writeFileSync(path.join(bin, f), f === "timeout" ? `#!/bin/sh\necho timeout >> "${log}"\nshift 5\nexec "$@"\n` : f === "env" ? `#!/bin/sh\necho env >> "${log}"\nshift\nexec "$@"\n` : `#!/bin/sh\necho ${f} >> "${log}"\n`);
     chmodSync(path.join(bin, f), 0o755);
   }
   const stage = path.join(dir, "stage");
@@ -2158,8 +2159,8 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r3 (2)): a reporter that cannot l
   // `ok`, so the release is not proved (Codex PR495-r1 (2): only the bounded absence check proves it).
   const good = run("/proc/self/fd/*");
   assert.equal(good.stdout, "r\nx1\n", good.stderr);
-  // The removal's \`timeout\` (started before \`r\`), its \`env\` after \`go\`, then the listing's \`timeout\`.
-  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["timeout", "env", "timeout"]);
+  // The removal's \`timeout\` and \`env\` (both started before \`r\`), its \`rm\` only after \`go\`, then the listing's \`timeout\`.
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["timeout", "env", "rm", "timeout"]);
 });
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR498-r5): a reporter whose descriptor listing stalls gets no `go`: the release fails within its 10 s ready bound and nothing is removed, even once the reporter is ready", { timeout: 60_000 }, () => {
@@ -2176,9 +2177,9 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR498-r5): a reporter whose descriptor 
   mkdirSync(bin);
   const log = path.join(dir, "calls");
   // Codex PR499-r3: the fake \`timeout\` logs and then runs its command, so the late reporter's removal coproc really
-  // starts its \`sh\`, which must then never get \`go\` (no \`env\`, no \`rm\`).
+  // starts its \`env\` and \`sh\`, which must then never get \`go\` (no \`rm\`).
   for (const f of ["timeout", "rm", "env", "find"]) {
-    writeFileSync(path.join(bin, f), f === "timeout" ? `#!/bin/sh\necho timeout >> "${log}"\nshift 5\nexec "$@"\n` : `#!/bin/sh\necho ${f} >> "${log}"\n`);
+    writeFileSync(path.join(bin, f), f === "timeout" ? `#!/bin/sh\necho timeout >> "${log}"\nshift 5\nexec "$@"\n` : f === "env" ? `#!/bin/sh\necho env >> "${log}"\nshift\nexec "$@"\n` : `#!/bin/sh\necho ${f} >> "${log}"\n`);
     chmodSync(path.join(bin, f), 0o755);
   }
   const stage = path.join(dir, "builds", "i-late");
@@ -2196,8 +2197,8 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR498-r5): a reporter whose descriptor 
   assert.ok(took >= 14_000 && took < 30_000, `the release ended at its 10 s ready bound: ${took} ms`);
   spawnSync(REAL_SLEEP, ["1"]);
   // The late reporter listed its fds and launched the removal's \`timeout\` (whose \`sh\` waits for \`go\`), but no \`go\`
-  // came: it read end-of-file, so its \`sh\` did too, and neither \`env\` nor \`rm\` ran.
-  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["listed", "timeout"]);
+  // came: it read end-of-file, so its \`sh\` (run by \`env\`) did too, and \`rm\` never ran.
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["listed", "timeout", "env"]);
   assert.ok(existsSync(stage), "nothing was removed");
 });
 

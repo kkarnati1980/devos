@@ -491,6 +491,12 @@ fi
 # (now 68 s, within 69 s), and their worst cases after `go` (63 s, 94 s, 108 s) are superseded by the 95 s above; the
 # trap shell's 120 s read, its 10 s ready wait and the 145 s lock bound are unchanged (the reporter's 8 s wait for the
 # removal's `r` comes before its own `r`, inside the 10 s; a late one fails closed).
+# The descriptors these older notes give (`timeout`, `env` and `rm` on fds 0 to 2 of /dev/null; fd 3 as their later
+# stdin) are superseded too: the removal coproc closes fd 3, its `timeout` (and `env` and `sh` before their execs) holds
+# that coproc's two pipe ends and fd 2 on /dev/null, and `rm` alone holds fds 0 to 2 on /dev/null (pre-review lows).
+# Recorded limit (pre-review low 3): GNU `timeout` arms its timer in the parent after `fork`, so the child can print `r`
+# and the reporter forward `go` a scheduling tick before the timer runs; nothing blocks in that window, so it is a CPU
+# scheduling delay, not an unbounded step.
 release() {
   # Pre-review of the PR492-r1 fix (low 1): a run that failed before its build directory was made has nothing to release.
   if [ -z "$STAGE" ]; then return 0; fi
