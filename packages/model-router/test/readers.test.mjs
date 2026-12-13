@@ -6,11 +6,15 @@ import { readHistoryJson, readConfigJson, spendByRole } from "../dist/readers.js
 import { readHistory, readConfig } from "../dist/lane-input.js";
 import { decideNext, DEFAULT_CONFIG } from "../dist/index.js";
 
-const fake = (over = {}) => ({
-  run: { findMany: async (a) => { fake.last = a; return over.runs ?? []; } },
-  appSettings: { findFirst: async () => over.settings ?? null },
-  costEntry: { groupBy: async () => over.costs ?? [] },
-});
+const fake = (over = {}) => {
+  const inner = {
+    $queryRaw: async (strings, ...v) => { (fake.raw ??= []).push([strings.join("?"), ...v]); return []; },
+    run: { findMany: async (a) => { fake.last = a; return over.runs ?? []; } },
+    appSettings: { findFirst: async () => over.settings ?? null },
+    costEntry: { groupBy: async (a) => { fake.group = a; return over.costs ?? []; } },
+  };
+  return { $transaction: async (fn, o) => { fake.tx = o; return fn(inner); } };
+};
 
 test("AT16 history: finished runs oldest first, counted error wins, text passes the boundary and decideNext", async () => {
   const db = fake({ runs: [
@@ -27,11 +31,27 @@ test("AT16 history: finished runs oldest first, counted error wins, text passes 
   assert.deepEqual(h.map((r) => r.runId), ["r1", "r2", "r3"]);
   assert.equal(h[0].errorType, "provider_error");
   assert.deepEqual(h[0].artifacts, ["runs/r1/log"]);
-  assert.equal(h[1].errorType, "internal", "the newest counted error decides");
+  assert.equal(h[1].errorType, "internal", "the newest error decides");
   assert.deepEqual(h[1].errors, ["slow", "bad"], "every message, oldest first");
   assert.equal(h[2].errorType, undefined);
   assert.equal(decideNext({ taskId: "t1", role: "builder" }, h.slice(0, 2)).kind, "run");
   assert.equal(decideNext({ taskId: "t1", role: "builder" }, h).kind, "done");
+});
+
+test("AT16 history: a later policy or budget stop on a retried run is the run's error type, not an earlier counted one", async () => {
+  const t = await readHistoryJson(fake({ runs: [{ id: "r", status: "failed", model: "m", errors: [{ type: "internal", message: "a", countsAsAttempt: true }, { type: "policy_denied", message: "b", countsAsAttempt: false }], artifacts: [] }] }), "t");
+  assert.equal(readHistory(t)[0].errorType, "policy_denied");
+});
+
+test("AT16 reads run in a bounded transaction (ADR-0011 §9)", async () => {
+  fake.raw = [];
+  await readHistoryJson(fake(), "t");
+  assert.deepEqual(fake.tx, { timeout: 10_000, maxWait: 10_000 });
+  assert.match(fake.raw[0][0], /set_config\('statement_timeout', \?, true\)/);
+  assert.equal(fake.raw[0][1], "5000");
+  fake.raw = [];
+  await readConfigJson(fake()); await spendByRole(fake(), "p");
+  assert.equal(fake.raw.length, 2, "each reader sets its own statement timeout");
 });
 
 test("AT16 history: bad arguments and too many runs are refused; an uncounted-only run keeps its newest error", async () => {
@@ -51,6 +71,7 @@ test("AT16 config: deadlockAttempts from app_settings reaches readConfig; no row
 
 test("AT16 spend: per role totals, unknown roles skipped, empty roles are 0", async () => {
   const s = await spendByRole(fake({ costs: [{ role: "builder", _sum: { usd: "1.250000" } }, { role: "tester", _sum: { usd: null } }, { role: "ghost", _sum: { usd: "9" } }, { role: "chief", _sum: { usd: "-1" } }, { role: "analyst", _sum: { usd: "NaN" } }] }), "p1");
+  assert.deepEqual(fake.group, { by: ["role"], where: { projectId: "p1" }, _sum: { usd: true } }, "one project, grouped by role, summing usd");
   assert.equal(s.builder, 1.25);
   assert.equal(s.tester, 0);
   assert.equal(Object.hasOwn(s, "ghost"), false);

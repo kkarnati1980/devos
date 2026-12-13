@@ -11,10 +11,26 @@ interface RunRow {
   artifacts?: { storagePath: string }[];
 }
 
-export interface ReaderDb {
+/** The reads one reader makes, inside one transaction. */
+export interface ReaderTx {
+  $queryRaw(strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown>;
   run: { findMany(args: object): Promise<RunRow[]> };
   appSettings: { findFirst(args: object): Promise<{ deadlockAttempts: number | string } | null> };
   costEntry: { groupBy(args: object): Promise<{ role: string; _sum?: { usd?: unknown } | null }[]> };
+}
+
+export interface ReaderDb {
+  $transaction<T>(fn: (tx: ReaderTx) => Promise<T>, options?: { timeout?: number; maxWait?: number }): Promise<T>;
+}
+
+/** Rule 21 (ADR-0011 §9): every read is one transaction with a 10 s deadline and a transaction-local 5 s statement_timeout. */
+const TX = { timeout: 10_000, maxWait: 10_000 };
+const STATEMENT_TIMEOUT_MS = "5000";
+function bounded<T>(db: ReaderDb, fn: (tx: ReaderTx) => Promise<T>): Promise<T> {
+  return db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT set_config('statement_timeout', ${STATEMENT_TIMEOUT_MS}, true) AS statement_timeout`;
+    return fn(tx);
+  }, TX);
 }
 
 const MAX_RUNS = 10_000;
@@ -22,13 +38,13 @@ const FINISHED = ["succeeded", "failed", "limit_hit", "cancelled"] as const;
 
 /**
  * Rule 18: a task's finished runs as the history JSON text, oldest first. Queued and running runs are not in it.
- * `errorType` is the newest counted `run_error` of the run, else its newest `run_error`; `errors` are the run's
+ * `errorType` is the type of the run's newest `run_error`; `errors` are the run's
  * messages, oldest first; `artifacts` are the run's storage paths. A run's diff is not stored (it is a git diff
  * between the run's SHAs), so the reader leaves `diff` out and b3 adds it.
  */
 export async function readHistoryJson(db: ReaderDb, taskId: string): Promise<string> {
   if (typeof taskId !== "string" || taskId === "") throw new TypeError("taskId must be a non-empty string");
-  const rows = await db.run.findMany({
+  const rows = await bounded(db, (tx) => tx.run.findMany({
     where: { taskId, status: { in: [...FINISHED] } },
     orderBy: [{ attempt: "asc" }, { createdAt: "asc" }, { id: "asc" }],
     take: MAX_RUNS + 1,
@@ -37,12 +53,12 @@ export async function readHistoryJson(db: ReaderDb, taskId: string): Promise<str
       errors: { orderBy: [{ createdAt: "asc" }, { id: "asc" }], select: { type: true, message: true, countsAsAttempt: true } },
       artifacts: { orderBy: [{ createdAt: "asc" }, { id: "asc" }], select: { storagePath: true } },
     },
-  });
+  }));
   if (rows.length > MAX_RUNS) throw new RangeError(`a task has more than ${MAX_RUNS} finished runs`);
   return JSON.stringify(rows.map((r) => {
     const errs = r.errors ?? [];
-    const counted = errs.filter((e) => e.countsAsAttempt);
-    const pick = (counted.length > 0 ? counted : errs).at(-1);
+    // The newest error is the run's terminal outcome (M1.5 can append errors to a retried run), so a late policy or budget stop is never masked by an earlier counted error (Codex PR487-r1).
+    const pick = errs.at(-1);
     const out: Record<string, unknown> = { runId: r.id, status: r.status, model: r.model };
     if (pick) out.errorType = pick.type;
     if (errs.length > 0) out.errors = errs.map((e) => e.message);
@@ -58,7 +74,7 @@ export async function readHistoryJson(db: ReaderDb, taskId: string): Promise<str
  * the defaults (design note, DEVOS-15 checklist). No row: the text is `undefined`, so the lanes use the defaults.
  */
 export async function readConfigJson(db: ReaderDb): Promise<string | undefined> {
-  const s = await db.appSettings.findFirst({ where: { singleton: true }, select: { deadlockAttempts: true } });
+  const s = await bounded(db, (tx) => tx.appSettings.findFirst({ where: { singleton: true }, select: { deadlockAttempts: true } }));
   if (!s) return undefined;
   return JSON.stringify({ deadlockAttempts: Number(s.deadlockAttempts) });
 }
@@ -66,7 +82,7 @@ export async function readConfigJson(db: ReaderDb): Promise<string | undefined> 
 /** Rule 20: spend in USD per role for one project, from `cost_entry`. Roles with no entry are 0. Costs are decimal strings in, numbers out. */
 export async function spendByRole(db: ReaderDb, projectId: string): Promise<Record<Role, number>> {
   if (typeof projectId !== "string" || projectId === "") throw new TypeError("projectId must be a non-empty string");
-  const rows = await db.costEntry.groupBy({ by: ["role"], where: { projectId }, _sum: { usd: true } });
+  const rows = await bounded(db, (tx) => tx.costEntry.groupBy({ by: ["role"], where: { projectId }, _sum: { usd: true } }));
   const out: Record<Role, number> = { chief: 0, analyst: 0, architect: 0, builder: 0, tester: 0, reviewer: 0, release: 0, maintainer: 0 };
   for (const r of rows) {
     if (!Object.hasOwn(out, r.role)) continue;
