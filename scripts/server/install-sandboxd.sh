@@ -405,6 +405,8 @@ bx() {
 bx_settle() {
   local bo bw
   [ -n "$BXQ" ] || return 0
+  # Pre-review low: `read -u` on a closed fd also returns 1, so the recorded fd must be open for 1 to mean end-of-file.
+  [ -e "/proc/self/fd/$BXQ" ] || return 1
   {
     if [ -n "$BXK" ]; then exec {BXK}>&-; fi
     BXK=""
@@ -420,6 +422,8 @@ bx_settle() {
       esac
     done
     exec {BXQ}<&-
+    # Design note "A coproc is reaped before the next one starts": end-of-file proved it has exited, so this returns at once.
+    if [ -n "$BXP" ]; then wait "$BXP"; fi
   } 2>/dev/null
   BXQ="" BXP="" BXD=0
 }
@@ -823,6 +827,9 @@ cleanup() {
   trap '' INT TERM HUP
   # Pre-review of the PR428-r2 fix (low 1): nothing in the EXIT trap decides the exit status.
   set +e
+  # Pre-review low (Codex PR501-r3 (1) class): a step interrupted before HALT=1 (the transaction's first `rmi`) is settled
+  # first too, so the trap's own `bx` calls below can still run once it is proved ended.
+  [ "$MODE" != install ] || bx_settle
   # w3-b2b-1: the halt runs first; a build a unit may still name (not proved halted) is kept with its tags.
   [ "$HALT" != 1 ] || halt
   [ "$INSTALLED" = 0 ] || return 0
