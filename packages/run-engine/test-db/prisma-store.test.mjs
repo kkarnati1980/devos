@@ -530,6 +530,6 @@ test("DB: two concurrent claims at one seq append one event (AT15)", async () =>
   assert.equal(claimed, 1);
   const other = r.find((x) => !(x.status === "fulfilled" && x.value === "claimed"));
   // Codex PR502-r2 (2): the loser is refused by AT15's own causes only: not the owner, or the (run_id, seq) unique key.
-  assert.ok(other.status === "fulfilled" ? other.value === "not_owner" : other.reason?.code === "P2002" || /unique|run_event_run_id_seq/i.test(String(other.reason?.message)), String(other.reason ?? other.value));
+  assert.ok(other.status === "fulfilled" ? other.value === "not_owner" : other.reason?.code === "P2002" || /run_event_run_id_seq/.test(String(other.reason?.message)), String(other.reason ?? other.value));
   assert.equal(await store.lastEventSeq(f.runId), 2);
 });
