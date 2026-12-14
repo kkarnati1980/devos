@@ -56,6 +56,34 @@ export function assertEndStatus(status: RunStatus, turns?: unknown): void {
   if (!["succeeded", "failed", "limit_hit", "cancelled"].includes(status)) throw new Error("finish-status-not-an-end");
 }
 
+/** What `claimSend` answered: the claim was appended, or the one reason it was refused (nothing written). */
+export type ClaimResult = "claimed" | "stopped" | "paused" | "not_owner" | "missing";
+/** Who must own the newest event for a claim: `newest.payload[key] === token`. */
+export interface ClaimOwner {
+  key: string;
+  token: string;
+}
+/** Refuses a claim whose event or owner cannot be judged, before any read or write. */
+export function assertClaim(event: RunEvent, owner: ClaimOwner): void {
+  assertRunId(event?.runId);
+  if (!Number.isSafeInteger(event.seq) || event.seq < 2) throw new Error("claim-seq-not-after-an-event");
+  if (typeof owner?.key !== "string" || owner.key.length === 0) throw new Error("claim-owner-key-required");
+  if (typeof owner.token !== "string" || owner.token.length === 0) throw new Error("claim-owner-token-required");
+}
+/**
+ * The claim's rule, shared by both stores (M1.5 AT15): judged on the locked run row, its project's pause and the
+ * newest event, in this order.
+ */
+export function judgeClaim(row: { status: RunStatus; paused: boolean } | null, newest: RunEvent | null, event: RunEvent, owner: ClaimOwner): ClaimResult {
+  if (!row) return "missing";
+  if (!OPEN_RUN_STATUSES.includes(row.status)) return "stopped";
+  if (row.paused !== false) return "paused";
+  if (!newest || newest.seq !== event.seq - 1) return "not_owner";
+  const payload = newest.payload as Record<string, unknown> | null;
+  if (!payload || !Object.prototype.hasOwnProperty.call(payload, owner.key) || payload[owner.key] !== owner.token) return "not_owner";
+  return "claimed";
+}
+
 export interface RunRow {
   id: string;
   taskId: string;
@@ -127,6 +155,15 @@ export interface RunStore {
    * attempt (`run_error_not_an_attempt`), is refused before any write, whether or not the run already has a row.
    */
   recordErrorOnce(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<boolean>;
+  /**
+   * M1.5 AT15 (M3.4 design note "A send is allowed by one locked claim, never by a read"): appends `event` (at
+   * `event.seq`) only while the run row is `queued` or `running`, its project is not paused, and the run's newest event
+   * is at `event.seq - 1` and carries `owner.token` under `owner.key`. Postgres judges this on the run and project rows
+   * locked `FOR SHARE`, so a stop (`finishRun`, `finishOpenRun`, `pauseProject`) either commits before the claim and is
+   * seen by it, or waits until the claim commits. Resolves `claimed` when the event was appended; otherwise the reason,
+   * with nothing written. A store failure rejects (the caller treats it as not claimed).
+   */
+  claimSend(event: RunEvent, owner: ClaimOwner): Promise<ClaimResult>;
   markRunning(runId: string): Promise<void>;
   finishRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<void>;
   /**
@@ -273,6 +310,28 @@ export class MemoryRunStore implements RunStore {
     if (this.errors.some((e) => e.runId === runId)) return false;
     this.errors.push({ runId, type, message, retryable, countsAsAttempt });
     return true;
+  }
+  /** Test hook: throw on the next n claimSend calls. */
+  failClaimTimes = 0;
+  /** The judgement and the append in one synchronous step (no await between them), like `appendEvent`. */
+  async claimSend(event: RunEvent, owner: ClaimOwner): Promise<ClaimResult> {
+    // Codex PR502-r2 (1): the event and the owner are copied once, first, as the Prisma store does, so no getter of the
+    // caller's runs between the judgement and the append (a payload getter that pauses the project, a runId or seq that
+    // reads differently a second time); what is judged is exactly what is appended.
+    const ev: RunEvent = { runId: event?.runId, seq: event?.seq, ts: event?.ts, type: event?.type, payload: structuredClone(event?.payload) };
+    const own: ClaimOwner = { key: owner?.key, token: owner?.token };
+    assertClaim(ev, own);
+    if (this.failClaimTimes > 0) {
+      this.failClaimTimes -= 1;
+      throw new Error("store-down");
+    }
+    const r = this.runs.get(ev.runId);
+    let newest: RunEvent | null = null;
+    for (const e of this.events) if (e.runId === ev.runId && (!newest || e.seq > newest.seq)) newest = e;
+    const verdict = judgeClaim(r ? { status: r.status, paused: this.paused.has(r.projectId) } : null, newest, ev, own);
+    if (verdict !== "claimed") return verdict;
+    this.events.push(ev);
+    return "claimed";
   }
   async markRunning(runId: string) {
     const r = this.runs.get(runId);
