@@ -341,7 +341,7 @@ bx() {
     bp="${_sbd_X_PID-}"
     if [ -n "${_sbd_X[0]-}" ] && [ -n "${_sbd_X[1]-}" ] && exec {bq}<&"${_sbd_X[0]-}" && exec {bk}>&"${_sbd_X[1]-}"; then
       printf 'go\n' >&"$bk"
-      if IFS= read -r -d '' -t "$bt" -u "$bq" bo; then :; elif [ "$?" -gt 128 ]; then bo=""; fi
+      IFS= read -r -d '' -t "$bt" -u "$bq" bo; [ "$?" = 1 ] || bo=""
     fi
     [ -z "$bk" ] || exec {bk}>&-
     [ -z "$bq" ] || exec {bq}<&-
@@ -349,7 +349,8 @@ bx() {
   case "$bo" in *$'\n'e[0-9]$'\n' | *$'\n'e[0-9][0-9]$'\n' | *$'\n'e[0-9][0-9][0-9]$'\n') ;; *) return 255 ;; esac
   # Design note "A coproc is reaped before the next one starts" (CI on ubuntu-26.04, #501 `771c40e8`/`b182e999`): end-of-file
   # with the status line last means the coproc wrote its last byte and closed its end, so it has exited; waiting for that
-  # pid returns at once and the next `coproc _sbd_X` never starts while this one exists. Never waited after a 255.
+  # pid returns at once and the next `coproc _sbd_X` never starts while this one exists. Never waited after a 255; a read
+  # that stops at a NUL (status 0, not end-of-file) proves nothing and is a 255, so the wait always follows a true end-of-file.
   [ -z "$bp" ] || wait "$bp" 2>/dev/null
   bo="${bo%$'\n'}"
   BX_RC="${bo##*$'\n'e}"
