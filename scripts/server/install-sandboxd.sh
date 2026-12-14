@@ -121,7 +121,7 @@
 # `_sbd_L_PID`, `_sbd_R_PID` and `_sbd_r_PID` are assigned by `coproc` inside `release`; this check only reads their
 # attributes (Codex PR499-r3 low, ShellCheck SC2154).
 # shellcheck disable=SC2154
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -322,7 +322,7 @@ ix() { if [ "$MODE" = install ]; then timeout --kill-after=5 30 "$@"; else "$@";
 # removed (as `$(...)` would), `BX_RAW` the exact output (pre-review low: reads that must match a form byte
 # for byte use it), `BX_RC` and the return status are the command's own. A stuck child is left to init.
 bx() {
-  local bn="$1" be="" bq="" bk="" bo="" bt
+  local bn="$1" be="" bq="" bk="" bo="" bp="" bt
   shift
   if [ "$1" = -e ]; then be=1; shift; fi
   bt=$((bn + 5))
@@ -338,6 +338,7 @@ bx() {
       if [ -n "$be" ]; then timeout -s KILL -k 1 "$bn" sh -c 'exec "$@" 2>&1 >/dev/null' sh "$@" 2>/dev/null </dev/null; else timeout -s KILL -k 1 "$bn" sh -c 'exec "$@"' sh "$@" 2>/dev/null </dev/null; fi
       printf '\ne%d\n' "$?"
     }
+    bp="${_sbd_X_PID-}"
     if [ -n "${_sbd_X[0]-}" ] && [ -n "${_sbd_X[1]-}" ] && exec {bq}<&"${_sbd_X[0]-}" && exec {bk}>&"${_sbd_X[1]-}"; then
       printf 'go\n' >&"$bk"
       if IFS= read -r -d '' -t "$bt" -u "$bq" bo; then :; elif [ "$?" -gt 128 ]; then bo=""; fi
@@ -346,6 +347,10 @@ bx() {
     [ -z "$bq" ] || exec {bq}<&-
   } 2>/dev/null
   case "$bo" in *$'\n'e[0-9]$'\n' | *$'\n'e[0-9][0-9]$'\n' | *$'\n'e[0-9][0-9][0-9]$'\n') ;; *) return 255 ;; esac
+  # Design note "A coproc is reaped before the next one starts" (CI on ubuntu-26.04, #501 `771c40e8`/`b182e999`): end-of-file
+  # with the status line last means the coproc wrote its last byte and closed its end, so it has exited; waiting for that
+  # pid returns at once and the next `coproc _sbd_X` never starts while this one exists. Never waited after a 255.
+  [ -z "$bp" ] || wait "$bp" 2>/dev/null
   bo="${bo%$'\n'}"
   BX_RC="${bo##*$'\n'e}"
   bo="${bo%$'\n'e*}"

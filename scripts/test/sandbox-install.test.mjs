@@ -2538,6 +2538,8 @@ test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r1): by source, the transaction and th
   const bx = src.slice(src.indexOf("\nbx() {"), src.indexOf("\n}\n", src.indexOf("\nbx() {")));
   assert.ok(bx.indexOf("exec 8>&- 9>&-") < bx.indexOf('[ "$bo" = go ] || exit 0') && bx.indexOf('[ "$bo" = go ] || exit 0') < bx.indexOf("timeout -s KILL -k 1"), "closes the lock, then waits for go");
   assert.match(bx, /read -r -d '' -t "\$bt" -u "\$bq" bo/);
+  // The only wait in bx is on its own coproc, after the status line is proved (never after a 255).
+  assert.ok(bx.indexOf("*) return 255 ;; esac") < bx.indexOf('wait "$bp"') && (bx.match(/\bwait\b/g) || []).length === 1, "reaps its coproc only after a proved result");
 });
 
 test("w3-b2b-1a-ii (AT16w-1a, pre-review of the PR481-r2 fix, low): by source, no unproved unit is reset", () => {
