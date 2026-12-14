@@ -2596,6 +2596,7 @@ test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (4)): by source, every filesystem comman
   // Codex PR501-r1: \`fsx\` is \`bx\`, whose command runs under \`timeout -s KILL -k 1\` and is read with a bound.
   assert.match(src, /\nfsx\(\) \{ bx 30 "\$@"; \}\n/);
   assert.match(src, /timeout -s KILL -k 1 "\$bn" sh -c 'exec "\$@"' sh "\$@" 2>\/dev\/null <\/dev\/null/);
+  assert.match(src, /timeout -s KILL -k 1 "\$bn" sh -c 'exec "\$@" 2>&1 >\/dev\/null' sh "\$@" 2>\/dev\/null <\/dev\/null/, "the -e form captures only the command's stderr");
   assert.ok(!/\bsc disable\b/.test(src), "the halt sends no disable");
 });
 
