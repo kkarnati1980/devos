@@ -2581,7 +2581,8 @@ test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r2): by source, `bx` sends `go` only a
   const r = own.indexOf("printf 'r\\n'");
   assert.ok(r > 0 && own[r - 1] === 'eval "exec 8>&- 9>&-$_sbd_c"' && own[r + 1] === "IFS= read -r bo || exit 0", "the coproc prints r after its fds are closed, then waits for go");
   const ready = own.indexOf('if IFS= read -r -t 10 -u "$bq" br && [ "$br" = r ]; then');
-  assert.ok(ready > r && own[ready + 1] === `printf 'go\\n' >&"$bk"`, "go only after r was read within 10 s");
+  // Codex PR501-r3 (1): the in-flight record is set right before `go`, so a trap that interrupts the result's read finds it.
+  assert.ok(ready > r && own[ready + 1] === 'BXQ="$bq" BXK="$bk" BXP="$bp" BXD=$((SECONDS + bt + 1))' && own[ready + 2] === `printf 'go\\n' >&"$bk"`, "go only after r was read within 10 s, right after the record");
   assert.equal(own.filter((l) => l.includes("printf 'go")).length, 1, "one go");
   // Codex PR501-r2 (2): the transaction starts with the build tag's `rmi` through `bx`, and in the installing run neither
   // the transaction nor the EXIT trap runs Docker through the foreground `d` helper.
