@@ -380,3 +380,156 @@ test("DB: an insert that fails after the lock writes nothing, and a later valid 
   await assert.rejects(store.recordErrorOnce(g.runId, "cancelled", "x", false, true), /run_error_not_an_attempt/);
   assert.equal(await db.runError.count({ where: { runId: g.runId } }), 0);
 });
+
+/** Runs `write(tx)` in its own transaction and holds it uncommitted until `release()` (a stop in flight). */
+async function holdWrite(write) {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let wrote;
+  const held = new Promise((r) => { wrote = r; });
+  const done = db.$transaction(async (tx) => {
+    await write(tx);
+    wrote();
+    await gate;
+  }, { timeout: 10_000, maxWait: 10_000 });
+  await Promise.race([held, done.then(() => { throw new Error("holder-ended-before-write"); })]);
+  let released = null;
+  return { release: () => { if (!released) { release(); released = done; } return released; } };
+}
+/** True once some statement waits on a row lock (a transaction id it must wait for). */
+async function waitingOnRow(ms = 5_000, min = 1) {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    const [{ n }] = await db.$queryRaw`SELECT count(DISTINCT pid)::int AS n FROM pg_locks WHERE locktype IN ('transactionid', 'tuple') AND NOT granted`;
+    if (n >= min) return true;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return false;
+}
+const claimMarker = (runId, token = "d-1") => ({ runId, seq: 1, ts: Date.now(), type: "status", payload: { step: "review-calling", delivery: token } });
+const claimEvent = (runId, seq = 2, by = "d-1") => ({ runId, seq, ts: Date.now(), type: "status", payload: { step: "review-sending", by } });
+const CLAIM_OWNER = { key: "delivery", token: "d-1" };
+
+test("DB: claimSend appends only for an open, unpaused run whose newest event is the owner's (AT15)", async () => {
+  const store = new PrismaRunStore(db);
+  const f = await runFixture(db);
+  await store.appendEvent(claimMarker(f.runId));
+  assert.equal(await store.claimSend(claimEvent(f.runId, 2, "x"), { key: "delivery", token: "d-2" }), "not_owner");
+  assert.equal(await store.claimSend(claimEvent(f.runId, 3), CLAIM_OWNER), "not_owner");
+  assert.equal(await store.claimSend(claimEvent(f.runId), CLAIM_OWNER), "claimed");
+  assert.equal(await store.lastEventSeq(f.runId), 2);
+  assert.equal((await store.lastEvent(f.runId)).payload.step, "review-sending");
+
+  const ended = await runFixture(db);
+  await store.appendEvent(claimMarker(ended.runId));
+  assert.equal(await store.finishOpenRun(ended.runId, "cancelled", 0), true);
+  assert.equal(await store.claimSend(claimEvent(ended.runId), CLAIM_OWNER), "stopped");
+  const paused = await runFixture(db);
+  await store.appendEvent(claimMarker(paused.runId));
+  await store.pauseProject(paused.projectId);
+  assert.equal(await store.claimSend(claimEvent(paused.runId), CLAIM_OWNER), "paused");
+  assert.equal(await store.claimSend(claimEvent("00000000-0000-4000-8000-000000000000"), CLAIM_OWNER), "missing");
+  for (const id of [ended.runId, paused.runId]) assert.equal(await store.lastEventSeq(id), 1);
+  await assert.rejects(store.claimSend(claimEvent(""), CLAIM_OWNER), /run-id-required/);
+});
+
+test("DB: a stop in flight when the claim starts makes it wait, and the claim then sees the stop (AT15)", async () => {
+  const store = new PrismaRunStore(db);
+  const stops = [
+    ["cancel", (tx, f) => tx.run.update({ where: { id: f.runId }, data: { status: "cancelled" } }), "stopped"],
+    ["limit stop", (tx, f) => tx.run.update({ where: { id: f.runId }, data: { status: "limit_hit" } }), "stopped"],
+    ["pause", (tx, f) => tx.project.update({ where: { id: f.projectId }, data: { pausedAt: new Date() } }), "paused"],
+  ];
+  for (const [name, write, expected] of stops) {
+    const f = await runFixture(db);
+    await store.appendEvent(claimMarker(f.runId));
+    const holder = await holdWrite((tx) => write(tx, f));
+    try {
+      const claiming = store.claimSend(claimEvent(f.runId), CLAIM_OWNER);
+      claiming.catch(() => {});
+      assert.equal(await waitingOnRow(), true, name);
+      await holder.release();
+      assert.equal(await claiming, expected, name);
+      assert.equal(await store.lastEventSeq(f.runId), 1, name);
+    } finally {
+      await holder.release().catch(() => {});
+    }
+  }
+});
+
+/** Holds the real `claimSend` between its lock and its commit (the `onClaimLocked` hook); `locked` resolves there. */
+function holdClaim(store, f, event = claimEvent(f.runId), owner = CLAIM_OWNER) {
+  let locked;
+  const atLock = new Promise((r) => { locked = r; });
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  store.onClaimLocked = async () => { locked(); await gate; };
+  const claiming = store.claimSend(event, owner);
+  claiming.catch(() => {});
+  return { atLock: Promise.race([atLock, claiming.then(() => { throw new Error("claim-ended-before-lock"); })]), claiming, release: () => { release(); return claiming; } };
+}
+
+test("DB: a stop that starts while a claim holds its lock waits until the claim commits (AT15, Codex PR502-r1 (2))", async () => {
+  const store = new PrismaRunStore(db);
+  const other = new PrismaRunStore(db);
+  const f = await runFixture(db);
+  await store.appendEvent(claimMarker(f.runId));
+  const held = holdClaim(store, f);
+  try {
+    await held.atLock;
+    const cancelling = other.finishOpenRun(f.runId, "cancelled", 0);
+    const pausing = other.pauseProject(f.projectId);
+    cancelling.catch(() => {});
+    pausing.catch(() => {});
+    // Both stops wait on the claim's own transaction: two waiting sessions, neither write visible yet.
+    assert.equal(await waitingOnRow(5_000, 2), true);
+    assert.equal((await db.run.findUnique({ where: { id: f.runId } })).status, "queued");
+    assert.equal((await db.project.findUnique({ where: { id: f.projectId } })).pausedAt, null);
+    assert.equal(await held.release(), "claimed");
+    assert.equal(await cancelling, true);
+    await pausing;
+    assert.equal(await store.lastEventSeq(f.runId), 2);
+    assert.notEqual((await db.project.findUnique({ where: { id: f.projectId } })).pausedAt, null);
+  } finally {
+    store.onClaimLocked = null;
+    await held.release().catch(() => {});
+  }
+});
+
+test("DB: a claim judges and appends to the run it locked, whatever the caller changes while it waits (AT15, Codex PR502-r1 (1))", async () => {
+  const store = new PrismaRunStore(db);
+  const open = await runFixture(db);
+  const ended = await runFixture(db);
+  await store.appendEvent(claimMarker(open.runId));
+  await store.appendEvent(claimMarker(ended.runId));
+  assert.equal(await store.finishOpenRun(ended.runId, "cancelled", 0), true);
+  const event = claimEvent(open.runId);
+  const owner = { ...CLAIM_OWNER };
+  const held = holdClaim(store, open, event, owner);
+  try {
+    await held.atLock;
+    event.runId = ended.runId;
+    event.payload.step = "changed";
+    owner.token = "other";
+    assert.equal(await held.release(), "claimed");
+    assert.equal(await store.lastEventSeq(open.runId), 2);
+    assert.equal((await store.lastEvent(open.runId)).payload.step, "review-sending");
+    assert.equal(await store.lastEventSeq(ended.runId), 1);
+  } finally {
+    store.onClaimLocked = null;
+    await held.release().catch(() => {});
+  }
+});
+
+test("DB: two concurrent claims at one seq append one event (AT15)", async () => {
+  const store = new PrismaRunStore(db);
+  const f = await runFixture(db);
+  await store.appendEvent(claimMarker(f.runId));
+  const r = await Promise.allSettled([store.claimSend(claimEvent(f.runId, 2, "a"), CLAIM_OWNER), store.claimSend(claimEvent(f.runId, 2, "b"), CLAIM_OWNER)]);
+  const claimed = r.filter((x) => x.status === "fulfilled" && x.value === "claimed").length;
+  assert.equal(claimed, 1);
+  const other = r.find((x) => !(x.status === "fulfilled" && x.value === "claimed"));
+  // Codex PR502-r2 (2): the loser is refused by AT15's own causes only: not the owner, or the (run_id, seq) unique key.
+  assert.ok(other.status === "fulfilled" ? other.value === "not_owner" : other.reason?.code === "P2002" || /run_event_run_id_seq/.test(String(other.reason?.message)), String(other.reason ?? other.value));
+  assert.equal(await store.lastEventSeq(f.runId), 2);
+});

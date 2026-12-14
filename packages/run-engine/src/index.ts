@@ -8,7 +8,7 @@ export type { CodexAdapterOptions, CodexPrice } from "./adapters/codex.js";
 export { RunEngine } from "./engine.js";
 export type { PolicyLike, RunInput, RunEngineOptions, RunOutcome } from "./engine.js";
 export { MemoryRunStore, OPEN_RUN_STATUSES } from "./store.js";
-export type { RunStore, RunRow, CostRow, CardRow } from "./store.js";
+export type { RunStore, RunRow, CostRow, CardRow, ClaimOwner, ClaimResult } from "./store.js";
 export { PrismaRunStore } from "./prisma-store.js";
 export type { PrismaLike } from "./prisma-store.js";
 export { RunQueue, backoffDelay, settleOutcome, DEFAULT_BACKOFF } from "./queue.js";
