@@ -121,7 +121,7 @@
 # `_sbd_L_PID`, `_sbd_R_PID` and `_sbd_r_PID` are assigned by `coproc` inside `release`; this check only reads their
 # attributes (Codex PR499-r3 low, ShellCheck SC2154).
 # shellcheck disable=SC2154
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -327,8 +327,14 @@ ix() { if [ "$MODE" = install ]; then timeout --kill-after=5 30 "$@"; else "$@";
 # for that stream to close waited for the child. The coproc `_sbd_X` therefore lists its own `/proc/self/fd` (the same
 # listing the release coproc `_sbd_r` uses) and closes every fd above 2 before it waits for `go`; the command gets the
 # pipe, /dev/null and nothing else.
+# Design note "A coproc starts its command only on a `go` sent while the reader still waits" (Codex PR501-r2 (1)): the
+# coproc prints `r` once its fds are closed, and this shell sends `go` only after it has read that `r` within 10 s; with no
+# `r` in time it sends nothing and returns 255, so a coproc that stalled before `r` never finds a buffered `go` and never
+# starts its command after the halt or the release (it exits on end-of-file, or waits with nothing of the run's). A `go`
+# is therefore only ever sent while this shell's bounded read of the result is about to start. bx's whole bound is
+# 10 s for `r`, then <n>+5 s for the result.
 bx() {
-  local bn="$1" be="" bq="" bk="" bo="" bp="" bt
+  local bn="$1" be="" bq="" bk="" bo="" bp="" br="" bt
   shift
   if [ "$1" = -e ]; then be=1; shift; fi
   bt=$((bn + 5))
@@ -345,6 +351,7 @@ bx() {
         case "$_sbd_f" in 0 | 1 | 2 | "" | *[!0-9]*) ;; *) _sbd_c="$_sbd_c $_sbd_f>&-" ;; esac
       done
       eval "exec 8>&- 9>&-$_sbd_c"
+      printf 'r\n'
       IFS= read -r bo || exit 0
       [ "$bo" = go ] || exit 0
       if [ -n "$be" ]; then timeout -s KILL -k 1 "$bn" sh -c 'exec "$@" 2>&1 >/dev/null' sh "$@" 2>/dev/null </dev/null; else timeout -s KILL -k 1 "$bn" sh -c 'exec "$@"' sh "$@" 2>/dev/null </dev/null; fi
@@ -352,8 +359,10 @@ bx() {
     }
     bp="${_sbd_X_PID-}"
     if [ -n "${_sbd_X[0]-}" ] && [ -n "${_sbd_X[1]-}" ] && exec {bq}<&"${_sbd_X[0]-}" && exec {bk}>&"${_sbd_X[1]-}"; then
-      printf 'go\n' >&"$bk"
-      IFS= read -r -d '' -t "$bt" -u "$bq" bo; [ "$?" = 1 ] || bo=""
+      if IFS= read -r -t 10 -u "$bq" br && [ "$br" = r ]; then
+        printf 'go\n' >&"$bk"
+        IFS= read -r -d '' -t "$bt" -u "$bq" bo; [ "$?" = 1 ] || bo=""
+      fi
     fi
     [ -z "$bk" ] || exec {bk}>&-
     [ -z "$bq" ] || exec {bq}<&-
@@ -769,7 +778,7 @@ cleanup() {
   [ "$HALT" != 1 ] || halt
   [ "$INSTALLED" = 0 ] || return 0
   # Codex PR426-r3 (3): only a container this install created, by its own name, is removed.
-  if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
+  if [ -n "$EXTRACT" ]; then if [ "$MODE" = install ]; then bx 70 "$DOCKER" rm -f "$EXTRACT" || true; else d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi; fi
   # Nothing ever runs from this install's tags in c2-b-ii-a-1b-i-s, so they are always released.
   # Pre-review of c2-b-ii-a-1b-i-s (low 2): the launcher's build image is this run's own tag too, released with the others.
   if [ -n "$BUILD" ]; then
@@ -779,7 +788,10 @@ cleanup() {
     # for a name it no longer has, so that tag is never named twice (a proved release would read as a failed one).
     if [ "$BUILD_GONE" = 1 ]; then set -- "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD"
     else set -- "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD"; fi
-    if d 60 rmi "$@" >/dev/null 2>&1; then :
+    # Codex PR501-r2 (2), same class: in the installing run the release's `rmi` runs through `bx` too, so a Docker client
+    # stuck after its KILL never keeps the install lock (fd 9) past this run.
+    if [ "$MODE" = install ]; then bx 70 "$DOCKER" rmi "$@"; else d 60 rmi "$@" >/dev/null 2>&1; fi
+    if [ "$?" = 0 ]; then :
     elif [ "$HALTED" = 1 ]; then say "sandboxd-install-release-failed"; HALTED=2; fi
   fi
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
@@ -943,10 +955,12 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 # this run staged is proved gone: this run's three tags removed by one `rmi` that exits 0 (while the empty client
 # configuration in the staging directory still exists), then the staging directory removed; otherwise the run fails
 # `cleanup` (and the EXIT trap tries again, best effort). The EXIT trap then has nothing left.
-# M3.1 w3-b2b-1 (AT16w-1): the installing run's transaction on a host with no installation. The build tag goes first
+# M3.1 w3-b2b-1 (AT16w-1): the installing run's transaction on a host with no installation. Codex PR501-r2 (2): its first
+# step, the build tag's `rmi`, runs through `bx` like every other step, so a Docker client stuck after its KILL holds
+# neither the install lock (fd 9) nor anything else of the run's. The build tag goes first
 # (nothing runs from it); the agent and egress tags stay with the install, since its catalogue pins their digests.
 if [ "$MODE" = install ]; then
-  d 60 rmi "devos-sandboxd-build:$BUILD" >/dev/null 2>&1 || fail cleanup
+  bx 70 "$DOCKER" rmi "devos-sandboxd-build:$BUILD" || fail cleanup
   BUILD_GONE=1
   NEWB="/root/.devos/sandbox/builds/$BUILD"
   # Pre-review of the 1a-ii rebuild: HALT and INSTALLED are set by one simple command, so no signal's trap can run between

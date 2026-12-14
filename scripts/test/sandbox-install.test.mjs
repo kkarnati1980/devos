@@ -682,7 +682,9 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
       // Codex PR501-r1, design note "No step of the transaction or the halt waits for end-of-file on a pipe a killed child
       // can hold": \`bx\`'s status line goes only into its coproc's pipe, and its \`go\` into this shell's own dup of it.
       `      printf '\\ne%d\\n' "$?"`,
-      `      printf 'go\\n' >&"$bk"`,
+      `        printf 'go\\n' >&"$bk"`,
+      // Codex PR501-r2 (1): \`bx\`'s coproc's \`r\` (ready) line goes only into its own pipe.
+      `      printf 'r\\n'`,
       // The proof's expected cmdline, written by \`bx\`'s \`sh\` into its own pipe to \`cmp\`, and the proof drop-in into its own temp file.
       `  bx 10 sh -c 'printf "%s\\0%s\\0" "$1/node" "$1/app/dist/sandboxd-main.js" | cmp -s - "$2"' sh "$NEWB" "$PROC/$pid/cmdline"`,
     ].includes(l) || /^  \{ fsx sh -c 'set -C; printf "\[Service\]\\n.*> "\$1"' sh "\$DROPIN_TMP" "\$NEWB" \\$/.test(l);
@@ -1920,7 +1922,7 @@ test("w3-b2b-1a-i (AT16w-1a-i-a): an argument other than exactly `--install` fai
 test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR484-r1 (2)): by source, the staging steps after the lock are time-limited in the installing run", () => {
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
   assert.match(src, /\nix\(\) \{ if \[ "\$MODE" = install \]; then timeout --kill-after=5 30 "\$@"; else "\$@"; fi; \}\n/);
-  const after = [src.slice(src.indexOf("\nreal_is() {"), src.indexOf("\n", src.indexOf("\nreal_is() {") + 1)), src.slice(src.indexOf("flock -n 9"), src.indexOf('if [ "$MODE" = install ]; then\n  d 60 rmi'))].join("\n").split("\n").filter((l) => !/^\s*#/.test(l));
+  const after = [src.slice(src.indexOf("\nreal_is() {"), src.indexOf("\n", src.indexOf("\nreal_is() {") + 1)), src.slice(src.indexOf("flock -n 9"), src.indexOf('if [ "$MODE" = install ]; then\n  bx 70 "$DOCKER" rmi'))].join("\n").split("\n").filter((l) => !/^\s*#/.test(l));
   assert.ok(after.some((l) => /realpath/.test(l)), "real_is is checked");
   assert.ok(after.some((l) => /\bchmod 0700 "\$STAGE\/node"/.test(l)), "the slice reaches the end of staging");
   // Codex PR486-r2 (3): the staging run's group lookup is main's line word for word (AT16s); it runs only when MODE is not
@@ -1994,7 +1996,7 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, AT16w-1a, Codex PR488-r3 (1)): `--install` neve
   // after the proved start, and in the installing run the tail's checked removal is `release` (reached again in 1b).
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8").split("\n");
   const at = (re) => src.findIndex((l) => re.test(l));
-  const rmiBuild = at(/^  d 60 rmi "devos-sandboxd-build:\$BUILD" >\/dev\/null 2>&1 \|\| fail cleanup$/);
+  const rmiBuild = at(/^  bx 70 "\$DOCKER" rmi "devos-sandboxd-build:\$BUILD" \|\| fail cleanup$/);
   const firstChange = at(/^  if \[ "\$DDIR_MADE" = 1 \]; then fsx mkdir/);
   const started = at(/^  answers \|\| fail start-unanswered$/);
   const unfinished = at(/^  fail install-unfinished$/);
@@ -2525,7 +2527,7 @@ test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r1): by source, the transaction and th
   const code = (a, b) => src.slice(src.indexOf(a), src.indexOf(b)).split("\n").filter((l) => !/^\s*#/.test(l));
   const halt = code("\nhalt() {", "\nHALT=0\n");
   const helpers = code("\nloaded_none() {", "\nhalt() {");
-  const tx = code('if [ "$MODE" = install ]; then\n  d 60 rmi "devos-sandboxd-build:$BUILD"', '\nd 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io');
+  const tx = code('if [ "$MODE" = install ]; then\n  bx 70 "$DOCKER" rmi "devos-sandboxd-build:$BUILD"', '\nd 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io');
   assert.ok(halt.length > 10 && helpers.length > 30 && tx.length > 40, "slices found");
   for (const l of [...halt, ...helpers, ...tx]) {
     assert.ok(!/\$\((?!\()/.test(l.replace(/"\$\{[^}]*\}"/g, "")), `no command substitution: ${l}`);
@@ -2544,6 +2546,54 @@ test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r1): by source, the transaction and th
   assert.ok(bx.indexOf('eval "exec 8>&- 9>&-$_sbd_c"') < bx.indexOf('[ "$bo" = go ] || exit 0'), "closes every fd above 2, then waits for go");
   // The only wait in bx is on its own coproc, after the status line is proved (never after a 255).
   assert.ok(bx.indexOf("*) return 255 ;; esac") < bx.indexOf('wait "$bp"') && (bx.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n").match(/\bwait\b/g) || []).length === 1, "reaps its coproc only after a proved result");
+});
+
+// Codex PR501-r2 (1), design note "A coproc starts its command only on a `go` sent while the reader still waits": `bx`,
+// taken from the installer's own source, run once as it is and once with its coproc's `r` (ready) line held 12 s, so the
+// coproc stalls before it shows it is ready. Held, `bx` returns 255 within its 10 s bound for `r` and sends no `go`, so
+// the coproc, once it goes on, never starts its command (here a `touch` of a marker), even after the read has expired.
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r2 (1)): a `bx` coproc that stalls before it is ready never starts its command", { timeout: 60_000 }, () => {
+  const src = scriptSrc();
+  const i = src.indexOf("\nbx() {");
+  const fn = src.slice(i + 1, src.indexOf("\n}\n", i) + 2);
+  const dir = mkdtempSync(path.join(os.tmpdir(), "bx-stall-"));
+  try {
+    writeFileSync(path.join(dir, "bx.sh"), fn);
+    const run = (hold) => {
+      const m = path.join(dir, hold ? "held" : "plain");
+      const t0 = Date.now();
+      const r = spawnSync("bash", ["-c", `${hold ? `printf() { if [ "$1" = 'r\\n' ]; then sleep 12; fi; builtin printf "$@"; }\n` : ""}. "$1"\nbx 5 touch -- "$2"\nrc=$?\nbuiltin printf 'rc=%s\\n' "$rc"\n${hold ? "sleep 16\n" : ""}[ -e "$2" ] && builtin printf 'made\\n'\nexit 0`, "sh", path.join(dir, "bx.sh"), m], { encoding: "utf8", timeout: 50_000 });
+      return { out: r.stdout, ms: Date.now() - t0, status: r.status };
+    };
+    const plain = run(false);
+    assert.equal(plain.out, "rc=0\nmade\n", "unheld: bx runs its command");
+    const held = run(true);
+    assert.equal(held.status, 0);
+    assert.equal(held.out, "rc=255\n", "held before r: bx returns 255 and the command never runs");
+    assert.ok(held.ms < 40_000, `took ${held.ms} ms`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r2): by source, `bx` sends `go` only after its coproc's `r`, and no Docker call of the installing run's transaction or trap bypasses `bx`", () => {
+  const src = scriptSrc();
+  const bx = src.slice(src.indexOf("\nbx() {"), src.indexOf("\n}\n", src.indexOf("\nbx() {")));
+  const own = bx.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  const r = own.indexOf("printf 'r\\n'");
+  assert.ok(r > 0 && own[r - 1] === 'eval "exec 8>&- 9>&-$_sbd_c"' && own[r + 1] === "IFS= read -r bo || exit 0", "the coproc prints r after its fds are closed, then waits for go");
+  const ready = own.indexOf('if IFS= read -r -t 10 -u "$bq" br && [ "$br" = r ]; then');
+  assert.ok(ready > r && own[ready + 1] === `printf 'go\\n' >&"$bk"`, "go only after r was read within 10 s");
+  assert.equal(own.filter((l) => l.includes("printf 'go")).length, 1, "one go");
+  // Codex PR501-r2 (2): the transaction starts with the build tag's `rmi` through `bx`, and in the installing run neither
+  // the transaction nor the EXIT trap runs Docker through the foreground `d` helper.
+  assert.match(src, /\nif \[ "\$MODE" = install \]; then\n  bx 70 "\$DOCKER" rmi "devos-sandboxd-build:\$BUILD" \|\| fail cleanup\n/);
+  const start = src.indexOf('if [ "$MODE" = install ]; then\n  bx 70 "$DOCKER" rmi');
+  const tx = src.slice(start, src.indexOf("\nfi\n", start)).split("\n").filter((l) => !/^\s*#/.test(l));
+  assert.ok(tx.length > 40);
+  for (const l of tx) assert.ok(!/(^|[\s;&|{(!])d [0-9]/.test(l), `no foreground d: ${l}`);
+  const trap = src.slice(src.indexOf("\ncleanup() {"), src.indexOf("\n}\n", src.indexOf("\ncleanup() {"))).split("\n").filter((l) => !/^\s*#/.test(l));
+  const ds = trap.filter((l) => /(^|[\s;&|{(!])d [0-9]/.test(l));
+  assert.ok(ds.length >= 2);
+  for (const l of ds) assert.match(l, /if \[ "\$MODE" = install \]; then bx 70 "\$DOCKER" [^;]*; else d 60 /, l);
 });
 
 test("w3-b2b-1a-ii (AT16w-1a, pre-review of the PR481-r2 fix, low): by source, no unproved unit is reset", () => {
@@ -2590,7 +2640,7 @@ test("w3-b2b-1 (AT16w-1, pre-review of the PR481-r1 fix): a build directory that
 test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (4)): by source, every filesystem command of the installing run and its halt is time-limited", () => {
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
   const halt = src.slice(src.indexOf("\nhalt() {"), src.indexOf("\n}\n", src.indexOf("\nhalt() {")));
-  const start = src.indexOf('if [ "$MODE" = install ]; then\n  d 60 rmi');
+  const start = src.indexOf('if [ "$MODE" = install ]; then\n  bx 70 "$DOCKER" rmi');
   const run = src.slice(start, src.indexOf("\nfi\n", start));
   const helpers = ["ours", "own"].map((f) => { const i = src.indexOf(`\n${f}() {`); return src.slice(i, src.indexOf("\n}\n", i)); });
   assert.ok(halt.length > 100 && run.length > 1000 && helpers.every((h) => h.length > 20));
