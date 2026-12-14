@@ -813,7 +813,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -2594,6 +2594,47 @@ test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r2): by source, `bx` sends `go` only a
   const ds = trap.filter((l) => /(^|[\s;&|{(!])d [0-9]/.test(l));
   assert.ok(ds.length >= 2);
   for (const l of ds) assert.match(l, /if \[ "\$MODE" = install \]; then bx 70 "\$DOCKER" [^;]*; else d 60 /, l);
+});
+
+// Codex PR501-r3 (1), design note "The halt starts only after the last started command is proved ended": a fake `mkdir`
+// for the drop-in directory sends TERM to the installer (its grandparent: `timeout`'s parent is bx's coproc) after `go`,
+// then takes 5 s before it makes the directory. The halt must wait for that `mkdir` and then remove the directory (proved
+// `halted`, nothing made afterwards); it may never report `halted` while the `mkdir` can still make it.
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r3 (1)): a TERM during a slow `mkdir` after `go` never halts before that `mkdir` has ended", { timeout: 120_000 }, () => {
+  const s = install({}, (p) => {
+    writeFileSync(path.join(path.dirname(p), "bin/mkdir"), `#!/bin/sh\ncase "$*" in "-- "*/devos-sandboxd.service.d) c=$(cut -d' ' -f4 /proc/$PPID/stat); i=$(cut -d' ' -f4 /proc/$c/stat); : > "${path.dirname(p)}/mkdir-slow"; kill -TERM "$i"; sleep 5 ;; esac\nexec /bin/mkdir "$@"\n`, { mode: 0o755 });
+  });
+  assert.equal(s.r.status, 1);
+  assert.ok(existsSync(path.join(s.dir, "mkdir-slow")), "the slow mkdir ran");
+  assert.equal(s.r.stderr, "sandboxd-install-failed interrupted\nsandboxd-install-halted\n");
+  // Past the fake's 5 s: nothing the interrupted step started can still make the directory.
+  spawnSync("sleep", ["6"]);
+  assert.ok(!existsSync(path.join(s.prefix, "run/systemd/system/devos-sandboxd.service.d")), "the drop-in directory is gone");
+  assert.ok(!sdCalls(s).includes("systemctl start devos-sandboxd.service"), "nothing started");
+});
+
+// Codex PR501-r3 (2), design note "No fixed path the run or its proof start touches may be a link": a dangling link at
+// the launcher lock path is refused (`installed`) before anything is staged, and its target is never made.
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r3 (2)): a link at the launcher lock path, dangling or not, is refused before anything is staged", { timeout: 60_000 }, () => {
+  for (const dangling of [true, false]) {
+    let target = "";
+    const s = install({}, (p) => {
+      mkdirSync(path.join(p, "root/.devos"), { recursive: true });
+      target = path.join(path.dirname(p), "lock-target");
+      if (!dangling) writeFileSync(target, "");
+      symlinkSync(target, path.join(p, "root/.devos/sandboxd.lock"));
+    });
+    const label = dangling ? "dangling" : "to a file";
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker")), `${label}: no Docker call`);
+    assert.equal(existsSync(target), !dangling, `${label}: the target is never made`);
+    assert.equal(readlinkSync(path.join(s.prefix, "root/.devos/sandboxd.lock")), target, `${label}: the link is left as it was`);
+  }
+  // By source: the refusal predicate (also the halt's proof) names the launcher lock path.
+  const src = scriptSrc();
+  const fresh = src.slice(src.indexOf("\nfresh() {"), src.indexOf("\n}\n", src.indexOf("\nfresh() {")));
+  assert.match(fresh, /\[ ! -L "\$LOCKF" \]/);
 });
 
 test("w3-b2b-1a-ii (AT16w-1a, pre-review of the PR481-r2 fix, low): by source, no unproved unit is reset", () => {

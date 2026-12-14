@@ -121,7 +121,7 @@
 # `_sbd_L_PID`, `_sbd_R_PID` and `_sbd_r_PID` are assigned by `coproc` inside `release`; this check only reads their
 # attributes (Codex PR499-r3 low, ShellCheck SC2154).
 # shellcheck disable=SC2154
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -333,9 +333,21 @@ ix() { if [ "$MODE" = install ]; then timeout --kill-after=5 30 "$@"; else "$@";
 # starts its command after the halt or the release (it exits on end-of-file, or waits with nothing of the run's). A `go`
 # is therefore only ever sent while this shell's bounded read of the result is about to start. bx's whole bound is
 # 10 s for `r`, then <n>+5 s for the result.
+# Design note "The halt starts only after the last started command is proved ended" (Codex PR501-r3 (1)): a `go` makes a
+# command run that this shell then only reads about, and a signal's trap (`fail interrupted`, then the EXIT trap's halt)
+# can run in the middle of that read. So, right before `go`, bx records its in-flight read in the globals BXQ (read fd),
+# BXK (write fd), BXP (coproc pid) and BXD (deadline in SECONDS: the read's bound plus 1 s), and clears them only after the
+# result is proved (end-of-file with the status line last). `bx_settle`, the halt's first step, finishes a recorded read
+# within what is left of that bound; while a record stays unproved, bx starts nothing (it returns 255), so at most one
+# command of the run is ever in flight, and the halt is `halt-unproven` without touching the host.
+BXQ=""
+BXK=""
+BXP=""
+BXD=0
 bx() {
   local bn="$1" be="" bq="" bk="" bo="" bp="" br="" bt
   shift
+  [ -z "$BXQ" ] || return 255
   if [ "$1" = -e ]; then be=1; shift; fi
   bt=$((bn + 5))
   BX_OUT=""
@@ -360,14 +372,19 @@ bx() {
     bp="${_sbd_X_PID-}"
     if [ -n "${_sbd_X[0]-}" ] && [ -n "${_sbd_X[1]-}" ] && exec {bq}<&"${_sbd_X[0]-}" && exec {bk}>&"${_sbd_X[1]-}"; then
       if IFS= read -r -t 10 -u "$bq" br && [ "$br" = r ]; then
+        BXQ="$bq" BXK="$bk" BXP="$bp" BXD=$((SECONDS + bt + 1))
         printf 'go\n' >&"$bk"
         IFS= read -r -d '' -t "$bt" -u "$bq" bo; [ "$?" = 1 ] || bo=""
       fi
     fi
-    [ -z "$bk" ] || exec {bk}>&-
-    [ -z "$bq" ] || exec {bq}<&-
   } 2>/dev/null
-  case "$bo" in *$'\n'e[0-9]$'\n' | *$'\n'e[0-9][0-9]$'\n' | *$'\n'e[0-9][0-9][0-9]$'\n') ;; *) return 255 ;; esac
+  case "$bo" in *$'\n'e[0-9]$'\n' | *$'\n'e[0-9][0-9]$'\n' | *$'\n'e[0-9][0-9][0-9]$'\n') ;; *)
+    # A `go` was sent and its result is not proved: the record and both fds stay for `bx_settle`.
+    [ -n "$BXQ" ] && return 255
+    { [ -z "$bk" ] || exec {bk}>&-; [ -z "$bq" ] || exec {bq}<&-; } 2>/dev/null
+    return 255 ;; esac
+  { exec {bk}>&- {bq}<&-; } 2>/dev/null
+  BXQ="" BXK="" BXP="" BXD=0
   # Design note "A coproc is reaped before the next one starts" (CI on ubuntu-26.04, #501 `771c40e8`/`b182e999`): end-of-file
   # with the status line last means the coproc wrote its last byte and closed its end, so it has exited; waiting for that
   # pid returns at once and the next `coproc _sbd_X` never starts while this one exists. Never waited after a 255; a read
@@ -379,6 +396,32 @@ bx() {
   BX_RAW="$bo"
   BX_OUT="${bo%"${bo##*[!$'\n']}"}"
   return "$BX_RC"
+}
+# The halt's first step (same design note): a recorded read is finished here. The write end is closed first, so a coproc
+# that never got its `go` reads end-of-file and exits without starting anything; then this shell reads the coproc's
+# output to end-of-file within what is left of the recorded bound (at least 1 s). End-of-file proves that the coproc and
+# every child holding its output pipe (the command itself) have ended; a read that times out proves nothing, and the
+# record stays, so `bx` starts nothing more and the halt is unproven. Only builtins run here.
+bx_settle() {
+  local bo bw
+  [ -n "$BXQ" ] || return 0
+  {
+    if [ -n "$BXK" ]; then exec {BXK}>&-; fi
+    BXK=""
+    if [ -n "${_sbd_X[1]-}" ]; then bw="${_sbd_X[1]}"; exec {bw}>&-; fi
+    while :; do
+      bw=$((BXD - SECONDS))
+      [ "$bw" -ge 1 ] || bw=1
+      IFS= read -r -d '' -t "$bw" -u "$BXQ" bo
+      case "$?" in
+        0) [ "$SECONDS" -lt "$BXD" ] || return 1 ;;
+        1) break ;;
+        *) return 1 ;;
+      esac
+    done
+    exec {BXQ}<&-
+  } 2>/dev/null
+  BXQ="" BXP="" BXD=0
 }
 loaded_none() {
   bx 30 systemctl list-units --all --plain --no-legend --no-pager --full 'devos-sandboxd*' || return 1
@@ -394,11 +437,15 @@ held_none() {
 # Design note "The halt proves the refusal's state again, by reads, not by command results" (w3-b2b-1a-ii, Codex PR484-r3):
 # the installing run's refusal is one predicate, read before staging and read again as the halt's proof. Every fixed path
 # absent (the drop-in directory only never a link), systemd's own unit directories real, and the manager holding nothing.
+# Design note "No fixed path the run or its proof start touches may be a link" (Codex PR501-r3 (2)): the launcher lock
+# file, which the proof start's `flock` opens (and creates when absent), is never a link, dangling or not; the unit, wants,
+# drop-in, socket and RuntimeDirectory paths already are never links. Being part of `fresh`, this is refused (`installed`)
+# before anything is staged, and re-read by the halt's `halted` proof.
 fresh() {
   [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
     && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && [ ! -e "$CUR" ] && [ ! -L "$CUR" ] && [ ! -e "$RUNDIR" ] && [ ! -L "$RUNDIR" ] \
     && [ -d "${UNIT%/*}" ] && [ ! -L "${UNIT%/*}" ] && [ -d "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*}" ] \
-    && loaded_none && held_none
+    && [ ! -L "$LOCKF" ] && loaded_none && held_none
 }
 gone() { [ -z "$1" ] || { [ ! -e "$1" ] && [ ! -L "$1" ]; }; }
 down() {
@@ -468,6 +515,8 @@ halt() {
   trap '' INT TERM HUP
   HALT=0
   set +e
+  # Codex PR501-r3 (1): nothing of the halt runs, and no path is read, before the last started command is proved ended.
+  if ! bx_settle; then say "sandboxd-install-halt-unproven"; return 0; fi
   # Codex PR481-r2 (1), design note "The halt stops its own unit even when it reads down": a unit proved ours is always
   # sent `stop` (a queued start job is cancelled only so); a unit not proved ours is never sent one.
   if [ "$OWNED" = 1 ] && ours; then sc stop devos-sandboxd.service; fi
@@ -483,7 +532,7 @@ halt() {
   if [ "$LOCKF_MADE" = 1 ] && down && [ -f "$LOCKF" ] && [ ! -L "$LOCKF" ]; then fsx rm -f -- "$LOCKF"; fi
   # Codex PR481-r2 (2): without a reload that succeeded, the manager's answers may predate the removals.
   if sc daemon-reload && down && fresh && gone "$UNIT_TMP" && gone "$DROPIN_TMP" \
-     && { [ "$DDIR_MADE" != 1 ] || gone "${DROPIN%/*}"; } && { [ "$LOCKF_MADE" != 1 ] || gone "$LOCKF"; }; then
+     && { [ "$DDIR_MADE" != 1 ] || gone "${DROPIN%/*}"; } && { [ "$LOCKF_MADE" != 1 ] || gone "$LOCKF"; } && [ -z "$BXQ" ]; then
     INSTALLED=0
     HALTED=1
     say "sandboxd-install-halted"
