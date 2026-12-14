@@ -315,17 +315,22 @@ export class MemoryRunStore implements RunStore {
   failClaimTimes = 0;
   /** The judgement and the append in one synchronous step (no await between them), like `appendEvent`. */
   async claimSend(event: RunEvent, owner: ClaimOwner): Promise<ClaimResult> {
-    assertClaim(event, owner);
+    // Codex PR502-r2 (1): the event and the owner are copied once, first, as the Prisma store does, so no getter of the
+    // caller's runs between the judgement and the append (a payload getter that pauses the project, a runId or seq that
+    // reads differently a second time); what is judged is exactly what is appended.
+    const ev: RunEvent = { runId: event?.runId, seq: event?.seq, ts: event?.ts, type: event?.type, payload: structuredClone(event?.payload) };
+    const own: ClaimOwner = { key: owner?.key, token: owner?.token };
+    assertClaim(ev, own);
     if (this.failClaimTimes > 0) {
       this.failClaimTimes -= 1;
       throw new Error("store-down");
     }
-    const r = this.runs.get(event.runId);
+    const r = this.runs.get(ev.runId);
     let newest: RunEvent | null = null;
-    for (const e of this.events) if (e.runId === event.runId && (!newest || e.seq > newest.seq)) newest = e;
-    const verdict = judgeClaim(r ? { status: r.status, paused: this.paused.has(r.projectId) } : null, newest, event, owner);
+    for (const e of this.events) if (e.runId === ev.runId && (!newest || e.seq > newest.seq)) newest = e;
+    const verdict = judgeClaim(r ? { status: r.status, paused: this.paused.has(r.projectId) } : null, newest, ev, own);
     if (verdict !== "claimed") return verdict;
-    this.events.push(structuredClone(event));
+    this.events.push(ev);
     return "claimed";
   }
   async markRunning(runId: string) {

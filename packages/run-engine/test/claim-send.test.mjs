@@ -76,6 +76,21 @@ test("two concurrent claims at one seq: exactly one is claimed, the other is not
   assert.equal(claims(s).length, 1);
 });
 
+test("Codex PR502-r2 (1): the caller's getters run once, before the judgement; what is judged is what is appended", async () => {
+  const s = store();
+  const payload = { step: "review-sending", by: "d-1" };
+  Object.defineProperty(payload, "late", { enumerable: true, get() { s.paused.add("p1"); return 1; } });
+  assert.equal(await s.claimSend({ runId: RUN, seq: 2, ts: 1, type: "status", payload }, OWNER), "paused");
+  assert.equal(claims(s).length, 0);
+  const t = store();
+  let n = 0;
+  const ev = { ts: 1, type: "status", payload: { step: "review-sending", by: "d-1" } };
+  Object.defineProperty(ev, "runId", { enumerable: true, get: () => (n++ === 0 ? RUN : "other") });
+  Object.defineProperty(ev, "seq", { enumerable: true, get: () => 2 });
+  assert.equal(await t.claimSend(ev, OWNER), "claimed");
+  assert.deepEqual(t.events.map((e) => [e.runId, e.seq]), [[RUN, 1], [RUN, 2]]);
+});
+
 test("a stop applied before the claim is seen; a stop after it does not undo the claim", async () => {
   const s = store();
   await s.finishOpenRun(RUN, "cancelled", 0);
