@@ -321,6 +321,12 @@ ix() { if [ "$MODE" = install ]; then timeout --kill-after=5 30 "$@"; else "$@";
 # coproc whose ends were already gone, is status 255 with no output. `BX_OUT` holds the output with its trailing newlines
 # removed (as `$(...)` would), `BX_RAW` the exact output (pre-review low: reads that must match a form byte
 # for byte use it), `BX_RC` and the return status are the command's own. A stuck child is left to init.
+# Design note "A bx child inherits no fd above 2" (CI on #501 `2159d40b`, STAT_HOLD): the first line's group redirection
+# `{_sbd_err}>&2` leaves its own fd (10) open in the shell after the group, without close-on-exec, so closing fds 8, 9 and
+# `_sbd_err` was not enough: a child left holding its stdout also held a copy of the caller's stderr, and a caller waiting
+# for that stream to close waited for the child. The coproc `_sbd_X` therefore lists its own `/proc/self/fd` (the same
+# listing the release coproc `_sbd_r` uses) and closes every fd above 2 before it waits for `go`; the command gets the
+# pipe, /dev/null and nothing else.
 bx() {
   local bn="$1" be="" bq="" bk="" bo="" bp="" bt
   shift
@@ -333,6 +339,12 @@ bx() {
     coproc _sbd_X {
       exec 8>&- 9>&-
       if [ -n "${_sbd_err-}" ]; then exec {_sbd_err}>&-; fi
+      _sbd_c=""
+      for _sbd_f in /proc/self/fd/*; do
+        _sbd_f="${_sbd_f##*/}"
+        case "$_sbd_f" in 0 | 1 | 2 | "" | *[!0-9]*) ;; *) _sbd_c="$_sbd_c $_sbd_f>&-" ;; esac
+      done
+      eval "exec 8>&- 9>&-$_sbd_c"
       IFS= read -r bo || exit 0
       [ "$bo" = go ] || exit 0
       if [ -n "$be" ]; then timeout -s KILL -k 1 "$bn" sh -c 'exec "$@" 2>&1 >/dev/null' sh "$@" 2>/dev/null </dev/null; else timeout -s KILL -k 1 "$bn" sh -c 'exec "$@"' sh "$@" 2>/dev/null </dev/null; fi

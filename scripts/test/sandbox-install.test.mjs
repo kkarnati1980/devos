@@ -2538,6 +2538,10 @@ test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r1): by source, the transaction and th
   const bx = src.slice(src.indexOf("\nbx() {"), src.indexOf("\n}\n", src.indexOf("\nbx() {")));
   assert.ok(bx.indexOf("exec 8>&- 9>&-") < bx.indexOf('[ "$bo" = go ] || exit 0') && bx.indexOf('[ "$bo" = go ] || exit 0') < bx.indexOf("timeout -s KILL -k 1"), "closes the lock, then waits for go");
   assert.match(bx, /read -r -d '' -t "\$bt" -u "\$bq" bo/);
+  // Design note "A bx child inherits no fd above 2" (CI on #501 `2159d40b`, pre-review low): the coproc closes every fd
+  // above 2 from its own /proc/self/fd listing, before it waits for `go`.
+  assert.match(bx, /for _sbd_f in \/proc\/self\/fd\/\*; do\n\s+_sbd_f="\$\{_sbd_f##\*\/\}"\n\s+case "\$_sbd_f" in 0 \| 1 \| 2 \| "" \| \*\[!0-9\]\*\) ;; \*\) _sbd_c="\$_sbd_c \$_sbd_f>&-" ;; esac\n\s+done\n\s+eval "exec 8>&- 9>&-\$_sbd_c"\n/);
+  assert.ok(bx.indexOf('eval "exec 8>&- 9>&-$_sbd_c"') < bx.indexOf('[ "$bo" = go ] || exit 0'), "closes every fd above 2, then waits for go");
   // The only wait in bx is on its own coproc, after the status line is proved (never after a 255).
   assert.ok(bx.indexOf("*) return 255 ;; esac") < bx.indexOf('wait "$bp"') && (bx.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n").match(/\bwait\b/g) || []).length === 1, "reaps its coproc only after a proved result");
 });
