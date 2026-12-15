@@ -6,3 +6,4 @@ export * from "./prompt.js";
 export * from "./rounds.js";
 export * from "./client.js";
 export * from "./rule-pack.js";
+export * from "./tiebreak.js";
