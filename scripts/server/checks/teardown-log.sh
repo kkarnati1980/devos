@@ -78,7 +78,7 @@ def codes: [
   "stage-live","stage-preview","stage-provisioning","stage-purged","stop-owed","stop-superseded",
   "teardown-approvals-off","teardown-approved-pass-failed","teardown-due-pass-failed","teardown-failed",
   "teardown-keep-pass-failed","teardown-not-loaded","teardown-purge-failed","teardown-purge-timeout",
-  "teardown-restored-pass-failed","teardown-vault-not-configured","unknown-phase","unsupported_resource"];
+  "teardown-restored-pass-failed","teardown-run-cancel-not-loaded","teardown-vault-not-configured","unknown-phase","unsupported_resource"];
 def msgs: [
   "linear-teardown-off","teardown-card-failed","teardown-keep-archived","teardown-keep-archived-failed",
   "teardown-late-done","teardown-late-failed","teardown-purge-ask-refused","teardown-purge-asked",
