@@ -58,6 +58,8 @@ f="/data/coolify/applications/$(sed -n 's/^COOLIFY_APP_UUID=//p' /root/.devos/co
 ## TLS certificate
 The api and the dashboard each terminate HTTPS themselves with the same `tailscale cert` files (M1.3-a, R3-a), mounted read-only at `/certs`. An HTTPS dashboard page cannot call a plain-HTTP API (browsers block mixed content). The files must be readable by the container user (uid 1000). Renewal is automatic (R3-d, DEVOS-87): the server agent runs `tailscale cert` once a day and, only when the files change, keeps their owner and mode and restarts the api and dashboard containers. It finds the files as the single `*.crt` and `*.key` in `DEVOS_TLS_DIR`; if there are more, set `TLS_CERT_NAME=` and `TLS_KEY_NAME=` (file names) in `/root/.devos/server-agent.conf`. The result is in `/root/.devos/agent/cert-renew.state`.
 
+## Sandbox launcher socket
+
 The worker mounts `/var/lib/devos-sandbox/worker` read-only at `/run/devos-sandbox`: the sandbox launcher's socket for the worker (M3.1 c2-b-ii-b). Docker makes the directory if it is missing, so a deploy does not need the launcher; until the launcher is installed the directory is empty and no sandbox run can start. Do not remove the directory while the worker runs: its mount would keep the removed one until the worker is restarted.
 
 ## Server checks

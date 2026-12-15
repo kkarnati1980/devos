@@ -647,6 +647,7 @@ for (const [what, make] of [
   ["a symlinked worker directory", (lib, outside) => { mkdirSync(lib); symlinkSync(outside, path.join(lib, "worker")); }],
   ["a symlinked parent", (lib, outside) => { mkdirSync(path.join(outside, "worker")); symlinkSync(outside, lib); }],
   ["a file in the worker directory's place", (lib) => { mkdirSync(lib); writeFileSync(path.join(lib, "worker"), "x"); }],
+  ["a file in the parent's place", (lib) => { writeFileSync(lib, "x"); }],
 ]) {
   test(`AT16z: ${what} fails the start with worker-dir, after every cleanup, and serves nobody`, { timeout: 20_000 }, async (t) => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-worker-"));
