@@ -144,9 +144,71 @@ test("runState: null before enqueue, active while open, stored once the verdict 
 
   const kt = key();
   const rt = await run(p, "cancelled");
-  await store.append(pr, { kind: "tiebreak", round: 0, runId: rt, jobKey: kt });
-  assert.equal(await store.runState(kt), "ended");
   await store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed" });
+  await store.append(pr, { kind: "tiebreak", round: 0, findings: ["F1"], runId: rt, jobKey: kt });
+  assert.equal(await store.runState(kt), "ended");
   await store.append(pr, { kind: "ruling", round: 0, rulings: [{ finding: "F1", outcome: "upheld" }] });
   assert.equal(await store.runState(kt), "stored");
+});
+
+test("the disputes of a round are frozen once its tie-break is logged, so a paid ruling can always be stored", async () => {
+  const p = await project();
+  const pr = { projectId: p.id, prNumber: 6 };
+  const [h0, h1] = [sha(), sha()];
+  await verdict(p, h0, 0, "CHANGES_REQUESTED", 1);
+  await verdict(p, h1, 1, "CHANGES_REQUESTED", 3);
+  await store.append(pr, { kind: "round", round: 0, head: h0, runId: await run(p, "succeeded"), jobKey: key() });
+  await store.append(pr, { kind: "round", round: 1, head: h1, runId: await run(p, "succeeded"), jobKey: key() });
+  await store.append(pr, { kind: "response", round: 1, finding: "F2", response: "disputed" });
+  const tb = { kind: "tiebreak", round: 1, findings: ["F2"], runId: await run(p, "queued"), jobKey: key() };
+  // A dispute that landed after the driver read the history: the tie-break it asked for is refused before it is paid for.
+  await store.append(pr, { kind: "response", round: 1, finding: "F1", response: "disputed" });
+  await assert.rejects(store.append(pr, tb), { code: "review-log-conflict" });
+  // No such round, and a round nobody disputed, have no tie-break either.
+  await assert.rejects(store.append(pr, { ...tb, round: 50 }), { code: "review-log-conflict" });
+  await assert.rejects(store.append(pr, { ...tb, round: 0, findings: ["F1"] }), { code: "review-log-conflict" });
+  // Asked about both, in any order, it is logged once.
+  const both = { ...tb, findings: ["F2", "F1"] };
+  assert.equal(await store.append(pr, both), "inserted");
+  assert.equal(await store.append(pr, { ...both, findings: ["F1", "F2"] }), "existing");
+  // From here no answer to that round is taken; one already logged is still the same row; the ruling is stored.
+  await assert.rejects(store.append(pr, { kind: "response", round: 1, finding: "F3", response: "disputed" }), { code: "review-log-conflict" });
+  assert.equal(await store.append(pr, { kind: "response", round: 1, finding: "F1", response: "disputed" }), "existing");
+  assert.equal(await store.append(pr, { kind: "ruling", round: 1, rulings: [{ finding: "F1", outcome: "upheld" }, { finding: "F2", outcome: "dismissed" }] }), "inserted");
+  assert.equal(await store.runState(both.jobKey), "stored");
+});
+
+test("a dispute and a tie-break appended at the same time never leave a ruling that cannot be stored", async () => {
+  const p = await project();
+  for (let n = 0; n < 20; n++) {
+    const pr = { projectId: p.id, prNumber: 100 + n };
+    const head = sha();
+    await verdict(p, head, 0, "CHANGES_REQUESTED", 2);
+    await store.append(pr, { kind: "round", round: 0, head, runId: await run(p, "succeeded"), jobKey: key() });
+    await store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed" });
+    const runId = await run(p, "queued");
+    const out = await Promise.allSettled([
+      store.append(pr, { kind: "response", round: 0, finding: "F2", response: "disputed" }),
+      store.append(pr, { kind: "tiebreak", round: 0, findings: ["F1"], runId, jobKey: key() }),
+    ]);
+    assert.deepEqual(out.map((o) => o.status).sort(), ["fulfilled", "rejected"]);
+    if (out[1].status === "fulfilled") assert.equal(await store.append(pr, { kind: "ruling", round: 0, rulings: [{ finding: "F1", outcome: "upheld" }] }), "inserted");
+  }
+});
+
+test("a round is logged only once the round before it has ended, and an older round's answers stay as its ruling found them", async () => {
+  const p = await project();
+  const pr = { projectId: p.id, prNumber: 7 };
+  const [h0, h1] = [sha(), sha()];
+  await store.append(pr, { kind: "round", round: 0, head: h0, runId: await run(p, "running"), jobKey: key() });
+  const next = { kind: "round", round: 1, head: h1, runId: await run(p, "running"), jobKey: key() };
+  await assert.rejects(store.append(pr, next), { code: "review-log-conflict" });
+  await verdict(p, h0, 0, "CHANGES_REQUESTED", 2);
+  assert.equal(await store.append(pr, next), "inserted");
+  await verdict(p, h1, 1, "CHANGES_REQUESTED", 1);
+  await store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed" });
+  await store.append(pr, { kind: "ruling", round: 0, rulings: [{ finding: "F1", outcome: "upheld" }] });
+  await store.append(pr, { kind: "response", round: 1, finding: "F1", response: "disputed" });
+  await store.append(pr, { kind: "ruling", round: 1, rulings: [{ finding: "F1", outcome: "upheld" }] });
+  await assert.rejects(store.append(pr, { kind: "response", round: 0, finding: "F2", response: "disputed" }), { code: "review-log-conflict" });
 });
