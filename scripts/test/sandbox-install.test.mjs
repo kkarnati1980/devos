@@ -2936,6 +2936,16 @@ for (const [env, reason, between] of [
   haltedUpgrade(upgrade(env, (p) => { noteOld(p); between?.(p); }), reason);
 });
 
+test("w3-b2b-2 (AT16w-2): `current` is switched only while it still names the previous build", { timeout: 60_000 }, () => {
+  // `current` is pointed elsewhere between the temp link and the rename: it is not replaced, and the halt cannot prove it.
+  const s = upgrade({}, (p) => { noteOld(p); writeFileSync(path.join(path.dirname(p), "bin/ln"), `#!/bin/sh\n/bin/ln "$@" || exit $?\ncase "$*" in *current.i-*) /bin/ln -sfnT builds/elsewhere "${p}/root/.devos/sandbox/current" ;; esac\n`, { mode: 0o755 }); });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stdout, "");
+  assert.equal(s.r.stderr, "sandboxd-install-failed current\nsandboxd-install-halt-unproven\n");
+  assert.equal(currentOf(s), "builds/elsewhere");
+  assert.ok(!existsSync(unitPath(s)) && !s.wasAlive, "the unit is stopped and removed");
+});
+
 test("w3-b2b-2 (AT16w-2, AT16b): a stop that fails is never taken as done: the halt stops the unit itself, or says it could not", { timeout: 120_000 }, () => {
   // The first `stop` fails: the unit is still there for the halt to prove its own and stop.
   haltedUpgrade(upgrade({ SD_STOP_FAILS: "1" }, noteOld), "stop");
@@ -2960,6 +2970,9 @@ test("w3-b2b-2 (AT16w-2, AT16b): a host that does not read free after the stop, 
   // A default ACL on /run that appears once the unit was stopped.
   const acl = upgrade({}, (p) => { noteOld(p); writeFileSync(path.join(path.dirname(p), "bin/getfacl"), `#!/bin/sh\ngrep -q 'systemctl stop' "${path.dirname(p)}/calls.log" && echo 'default:user:1000:rwx'\nexit 0\n`, { mode: 0o755 }); });
   haltedUpgrade(acl, "run-default-acl");
+  // The same read failing once the unit was stopped.
+  const blind = upgrade({}, (p) => { noteOld(p); writeFileSync(path.join(path.dirname(p), "bin/getfacl"), `#!/bin/sh\ngrep -q 'systemctl stop' "${path.dirname(p)}/calls.log" && exit 1\nexit 0\n`, { mode: 0o755 }); });
+  haltedUpgrade(blind, "run-acl-unreadable");
   // A stopped unit the manager keeps as failed is reset, as in a first install's halt, and the upgrade goes on.
   const held = upgrade({ SD_FAILED_HELD: "1" }, noteOld);
   assert.equal(held.r.status, 0, held.r.stderr);
