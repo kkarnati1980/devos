@@ -11,7 +11,7 @@ export interface Signals { module: string; signals: { description: string; paths
 
 export const BOUNDS = Object.freeze({ files: 20_000, chars: 5_000_000, window: 2_000, overlap: 200, patterns: 50, pattern: 300 });
 // Rule 7: text that names packages without using them. The manifest beside a lockfile names the direct ones.
-const NO_CODE = /(^|\/)(pnpm-lock\.yaml|package-lock\.json|yarn\.lock|poetry\.lock|Cargo\.lock|go\.sum)$|\.md$/i;
+const NO_CODE = /(^|\/)(pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|go\.sum|[^/]+\.lockb?)$|\.md$/i;
 
 /** Rule 6: the code signals of the parsed catalogue (`build-standard.yaml`). Every selectable module must be there. */
 export function readSignals(catalogue: unknown): Signals[] {
@@ -32,10 +32,13 @@ export function readSignals(catalogue: unknown): Signals[] {
     if (typeof id !== "string" || !SELECTABLE.includes(id)) continue;
     if (out.has(id)) return bad(`${id} is in the catalogue twice`);
     if (!Array.isArray(m.signals) || m.signals.length === 0) return bad(`${id} has no signals`);
-    out.set(id, { module: id, signals: (m.signals as { description?: unknown; paths?: unknown; code?: unknown }[]).map((s) => {
+    const read = (m.signals as { description?: unknown; paths?: unknown; code?: unknown }[]).map((s) => {
       if (typeof s?.description !== "string" || s.description === "") return bad(`${id} has a signal with no description`);
       return { description: s.description, paths: compile(s.paths, id), code: compile(s.code, id) };
-    }) });
+    });
+    // S1: SM-10's signal comes from the spec. Any other module without a pattern would never be found.
+    if (id !== "SM-10" && read.every((s) => s.paths.length + s.code.length === 0)) return bad(`${id} has no pattern`);
+    out.set(id, { module: id, signals: read });
   }
   return SELECTABLE.map((id) => out.get(id) ?? bad(`the catalogue has no module ${id}`));
 }
@@ -57,7 +60,7 @@ export function detect(signals: readonly Signals[], selection: unknown, change: 
   const files = (change.files as ChangedFile[]).map((f) => {
     if (typeof f?.path !== "string" || f.path === "" || !Array.isArray(f.added) || f.added.some((l) => typeof l !== "string")) throw new SelectorError("bad_input", "a changed file is not a path and its added lines");
     chars += f.path.length;
-    for (const l of f.added) chars += l.length;
+    for (const l of f.added) chars += l.length + 1; // a blank line is work too
     return f;
   });
   if (chars > BOUNDS.chars) throw new SelectorError("too_large", `the change adds more than ${BOUNDS.chars} characters`);

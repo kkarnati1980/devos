@@ -59,8 +59,17 @@ test("AT-a3: the selection's rules: each module once, spec rows cite a requireme
   for (const over of [
     { requirements: [] }, { requirements: ["FR-1", "FR-1"] }, { requirements: ["fr 1"] }, { level: "Lite" }, { by: "codex" }, { module: "F1" }, { module: "SM-19" },
     { module: "SM-C3" }, { reason: "" }, { reason: " r" }, { reason: "two\nlines" }, { reason: "hidden‮text" }, { reason: "x".repeat(501) },
-    { by: "auto", requirements: [] }, // no auto-added record
+    { reason: "no\u00A0break" }, { reason: "wide\u3000space" }, { reason: "blank\u3164" }, { reason: "x\uFE0F" }, { reason: "line\u2028sep" },
   ]) refuses(() => checkSelection(row(over)));
+  // Auto rows: the valid one, then each rule broken alone.
+  const auto = (over = {}, record = {}) => ({ ...row({ by: "auto", requirements: [], ...over }), autoAdded: [{ module: "SM-01", signal: "x", file: "a.ts", sha: SHA, ...record }] });
+  checkSelection(auto());
+  refuses(() => checkSelection(auto({ level: "full" })));
+  refuses(() => checkSelection(auto({ requirements: ["FR-1"] })));
+  refuses(() => checkSelection(auto({}, { module: "SM-03" })));
+  refuses(() => checkSelection({ ...auto(), autoAdded: [] }));
+  for (const record of [{ file: "a|b" }, { file: "a`b" }, { file: "" }, { sha: "A".repeat(40) }, { sha: "a".repeat(39) }, { signal: "" }]) refuses(() => checkSelection(auto({}, record)));
+  refuses(() => checkSelection({ ...base(), catalogue: "v1" }));
   const s = base();
   refuses(() => checkSelection({ ...s, unselected: s.unselected.slice(1) }));
   refuses(() => checkSelection({ ...s, unselected: [...s.unselected, { module: "SM-01", by: "spec", reason: "r" }] }));
@@ -110,12 +119,16 @@ test("AT-a6: hostile or odd changes neither hide a signal nor stop the detector 
   const hit = has17(change(["a|b\n‮`.ts", "multer"]));
   assert.equal(hit.file, "a?b???.ts");
   parseSelection(renderSelection(autoAdd(none, [hit]).selection));
+  // A route folder in brackets keeps its name, and is code in the table, never a link.
+  assert.match(renderSelection(autoAdd(none, [has17(change(["app/[id](x)/p.ts", "multer"]))]).selection), /\| `app\/\[id\]\(x\)\/p\.ts` \|/);
   assert.equal(safeFile(`${"d/".repeat(200)}x.ts`).length, 200);
   // Docs and lockfiles name packages without using them; the manifest beside the lockfile still counts.
-  assert.equal(has17(change(["docs/a.md", "multer"], ["pnpm-lock.yaml", "multer@2"])), undefined);
+  assert.equal(has17(change(["docs/a.md", "multer"], ["pnpm-lock.yaml", "multer@2"], ["uv.lock", "multer"], ["a/bun.lockb", "multer"], ["npm-shrinkwrap.json", "multer"])), undefined);
   assert.ok(has17(change(["package.json", '"multer": "2.5.0"'])));
   // Too much to read is an error the caller must treat as a failed check, never "no signal".
   refuses(() => detect(signals, none, change(["a.ts", "x".repeat(5_000_001)])), "too_large");
+  refuses(() => detect(signals, none, { sha: SHA, files: [{ path: "a.ts", added: Array(5_000_001).fill("") }] }), "too_large");
+  refuses(() => detect(signals, none, change(["p".repeat(5_000_001)])), "too_large");
   refuses(() => detect(signals, none, { sha: SHA, files: Array(20_001).fill({ path: "a", added: [] }) }), "too_large");
   for (const c of [null, { sha: "x", files: [] }, { sha: SHA }, { sha: SHA, files: [{ path: "a" }] }, { sha: SHA, files: [{ path: "a", added: [1] }] }]) refuses(() => detect(signals, none, c), "bad_input");
   // The worst pattern of the catalogue on the largest change ends in seconds.
@@ -127,5 +140,7 @@ test("AT-a6: hostile or odd changes neither hide a signal nor stop the detector 
   refuses(() => readSignals(cut((m) => m.splice(m.findIndex((x) => x.id === "SM-17"), 1))), "bad_catalogue");
   refuses(() => readSignals(cut((m) => { m.find((x) => x.id === "SM-17").signals = []; })), "bad_catalogue");
   refuses(() => readSignals(cut((m) => { m.find((x) => x.id === "SM-17").signals[0].code = ["("]; })), "bad_catalogue");
+  refuses(() => readSignals(cut((m) => { for (const s of m.find((x) => x.id === "SM-17").signals) s.code = []; })), "bad_catalogue");
+  refuses(() => readSignals(cut((m) => m.push(m.find((x) => x.id === "SM-17")))), "bad_catalogue");
   refuses(() => readSignals(null), "bad_catalogue");
 });

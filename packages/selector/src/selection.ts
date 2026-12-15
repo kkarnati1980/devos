@@ -28,8 +28,8 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const SHA1 = /^[0-9a-f]{40}$/;
 // The token shape of M2.2's requirement ids, as in M3.4 (packages/review/src/challenge.ts, REQUIREMENT_ID).
 const REQUIREMENT = /^[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
-// Control, format, surrogate and unassigned characters, and the line and paragraph separators: never in a cell.
-const HIDDEN = /[\p{C}\p{Zl}\p{Zp}]/u;
+// Never in a cell: control, format, surrogate and unassigned characters, characters shown as nothing, and every separator but the plain space.
+const HIDDEN = /\p{C}|\p{Default_Ignorable_Code_Point}|(?! )\p{Z}/u;
 const FILE = /^[A-Za-z0-9._/@+()[\]?-]+$/;
 
 const bad = (m: string): never => { throw new SelectorError("bad_selection", m); };
@@ -110,7 +110,7 @@ export function renderSelection(raw: unknown): string {
     `- **Floor (always on):** ${FLOOR.join(", ")}`, "",
     ...SEL, ...s.selected.map((r) => row(r.module, LEVEL[r.level], r.by, r.requirements.join(", ") || "-", esc(r.reason))), "",
     ...UNSEL, ...s.unselected.map((r) => row(r.module, r.by, esc(r.reason))), "",
-    ...AUTO, ...s.autoAdded.map((r) => row(r.module, esc(r.signal), esc(r.file), r.sha)), "",
+    ...AUTO, ...s.autoAdded.map((r) => row(r.module, esc(r.signal), `\`${r.file}\``, r.sha)), "",
   ].join("\n");
 }
 
@@ -156,7 +156,7 @@ export function parseSelection(doc: unknown): Selection {
     requirements,
     selected: table(SEL, 5, ([module, level, by, ids, reason]) => ({ module, level: level?.toLowerCase(), by, requirements: ids === "-" ? [] : ids?.split(", "), reason })),
     unselected: table(UNSEL, 3, ([module, by, reason]) => ({ module, by, reason })),
-    autoAdded: table(AUTO, 4, ([module, signal, file, sha]) => ({ module, signal, file, sha })),
+    autoAdded: table(AUTO, 4, ([module, signal, file, sha]) => ({ module, signal, file: file?.replace(/^`(.*)`$/, "$1"), sha })),
   };
   const s = checkSelection(raw);
   if (renderSelection(s) !== doc) return bad("selection.md is not in the written format");
