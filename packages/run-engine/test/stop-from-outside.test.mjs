@@ -214,9 +214,19 @@ test("AT16a a runtime that fails to report after a limit or a cancel ends the ru
   }
   // The store's own failure is never taken for the runtime's, whatever the run was ending on.
   {
-    const s = storeWith(row({ maxTurns: 1 })); const a = broken(turn);
-    s.addTelemetry = async () => { throw new Error("store-down"); };
+    const s = storeWith(row({ maxTurns: 1 })); const a = runtime();
+    a.events = async function* () { yield { type: "usage", payload: turn }; yield { type: "text", payload: { text: "after the limit" } }; };
+    const { appendEvent } = s;
+    s.appendEvent = async (e) => { if (e.type === "text") throw new Error("store-down"); return appendEvent.call(s, e); };
     await assert.rejects(run(s, a), /store-down/);
+    assert.ok(a.cancels >= 1, "the limit had been reached");
+  }
+  // A cancel that never answers is bounded like every adapter call.
+  {
+    const s = storeWith(row({ maxTurns: 1 })); const a = broken(turn);
+    a.cancel = () => { a.cancels += 1; return new Promise(() => {}); };
+    assert.equal((await run(s, a, policy(), { resultTimeoutMs: 50 })).status, "limit_hit");
+    assert.equal(a.cancels, 2);
   }
   // With no such reason a failed report is still the engine's error, so the queue retries it.
   const s = storeWith(row()); const a = broken();
