@@ -79,8 +79,8 @@ export async function select(input: SelectInput, ask: AskModel): Promise<SelectR
     const prompt = n.do === "evaluate" ? evaluatePrompt(p) : n.do === "challenge" ? challengePrompt(p, input.head, n.selection) : respondPrompt(p, n.selection, n.objections);
     const a = await ask({ kind: n.do, round: n.do === "evaluate" ? 0 : n.round, attempt, prompt });
     const worst = loop.costs[n.do];
-    // A cost out of all proportion is not believed, but it ends the run: it takes what is left of the cap.
-    const usd = !Number.isSafeInteger(a.usd) || (a.usd as number) < 0 ? worst : Math.min(a.usd as number, Math.max(worst, loop.cap));
+    // The cost as it was told, also above the cap; only a number the loop could not count is brought down (1e11 is USD 100,000).
+    const usd = !Number.isSafeInteger(a.usd) || (a.usd as number) < 0 ? worst : Math.min(a.usd as number, 1e11);
     try {
       if (n.do === "evaluate") loop = evaluated(loop, json(a.text) as unknown as Evaluation, usd);
       else if (n.do === "challenge") loop = challenged(loop, parseChallenge(json(a.text), input.head, loop.requirementIds).items, usd);

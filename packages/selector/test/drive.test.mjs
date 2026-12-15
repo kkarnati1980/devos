@@ -79,7 +79,8 @@ test("AT-c3: an unknown cost counts as the worst case, a refused answer never as
   assert.equal(m.calls.length, 2);
   // A huge cost ends the run, and is not written down as a small one.
   const huge = await select(input(), models({ evaluate: [rows()], challenge: [items()] }, 2e9).ask);
-  assert.deepEqual([huge.status, huge.ended, huge.spent], ["selected", "budget", DEFAULT_CAP]);
+  assert.deepEqual([huge.status, huge.ended, huge.spent], ["selected", "budget", 2e9]);
+  assert.equal((await select(input(), models({ evaluate: [rows()], challenge: [items()] }, Number.MAX_SAFE_INTEGER).ask)).ended, "budget");
   const none = models({ evaluate: [rows()], challenge: [items()] });
   assert.equal((await select(input({ cap: 49_999 }), none.ask)).reason, "budget");
   assert.equal(none.calls.length, 0);
