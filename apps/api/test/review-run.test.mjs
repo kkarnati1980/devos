@@ -1699,9 +1699,10 @@ test("pre-review 1 of the PR422-r1 fix (medium 2): a delivery past its event's l
   const record = async (r) => { records++; held.push(r); };
   const verdictAt = async () => (held.length ? JSON.parse(JSON.stringify(held[0].verdict)) : null);
   // The first delivery is suspended right after its review-answered append, past that event's lease.
+  // Counted from the event's own time: `t` stands still from before it, so on a slow host `t` plus the lease is not past it.
   let t = Date.now();
   const append = store.appendEvent.bind(store);
-  store.appendEvent = async (e) => { const r = await append(e); if (e.payload?.status === "review-answered") t += RESUME_LEASE_MS + 1; return r; };
+  store.appendEvent = async (e) => { const r = await append(e); if (e.payload?.status === "review-answered") t = e.ts + RESUME_LEASE_MS + 1; return r; };
   const first = await runReview({ ...deps(store, async () => ({ status: "verdict", usage: U, verdict: PASS }), record), verdictAt, now: () => t }, job());
   assert.equal(first.status, "incomplete");
   assert.equal(records, 0);
