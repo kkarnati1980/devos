@@ -118,7 +118,7 @@ type Tx = {
   $queryRaw(strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown>;
   $executeRaw(strings: TemplateStringsArray, ...values: unknown[]): Promise<number>;
   task: { create(args: unknown): Promise<{ id: string }>; update(args: unknown): Promise<unknown> };
-  run: { create(args: unknown): Promise<{ id: string }>; findUnique(args: unknown): Promise<{ taskId: string } | null>; updateMany(args: unknown): Promise<unknown> };
+  run: { create(args: unknown): Promise<{ id: string }>; findUnique(args: unknown): Promise<{ taskId: string; status: string } | null>; updateMany(args: unknown): Promise<unknown> };
   capabilityEnvelope: { create(args: unknown): Promise<unknown> };
   costEntry: { create(args: unknown): Promise<unknown> };
   runEvent: { findMany(args: unknown): Promise<{ payload: unknown }[]> };
@@ -186,7 +186,11 @@ export class PrismaAnalystRunRows implements AnalystRunRows {
       // `reserved`. The spend is unknown, so it is settled fail-closed as M1.5 settles an orphaned attempt: the cost
       // ledger is charged the whole reservation first (less any cost the engine recorded but did not settle), then
       // the reservation is reconciled at its full amount. Only this run's still-open rows change.
-      if ((closed.count ?? 0) > 0) await settleOpenReservations(tx, runId);
+      // M1.5 AT16: a run that Archive cancelled is not open any more, yet the engine may have thrown before it settled.
+      // The row is read after the update, so a cancel that came first is always seen.
+      const cancelled = (closed.count ?? 0) === 0
+        && (await tx.run.findUnique({ where: { id: runId }, select: { taskId: true, status: true } }))?.status === "cancelled";
+      if ((closed.count ?? 0) > 0 || cancelled) await settleOpenReservations(tx, runId);
     });
   }
 }
@@ -213,13 +217,17 @@ export class PrismaAnalystRunSweeper {
     }, { timeout: this.timeoutMs, maxWait: this.timeoutMs });
   }
 
-  /** Ids of open (queued/running) analyst runs past `max_seconds` + grace, oldest first. */
+  /**
+   * Ids of open (queued/running) analyst runs past `max_seconds` + grace, oldest first. A cancelled run (M1.5 AT16: Archive
+   * ends the row first) is listed while it still holds an open reservation.
+   */
   staleRunIds(limit: number = ANALYST_SWEEP_BATCH, now: number = Date.now()): Promise<string[]> {
     const graceSecs = this.graceMs / 1000;
     return this.tx(async (tx) => {
       const rows = (await tx.$queryRaw`
         SELECT id::text AS id FROM run
-        WHERE role = 'analyst'::role AND status IN ('queued'::run_status, 'running'::run_status)
+        WHERE role = 'analyst'::role AND (status IN ('queued'::run_status, 'running'::run_status)
+            OR (status = 'cancelled'::run_status AND EXISTS (SELECT 1 FROM budget_reservation b WHERE b.run_id = run.id AND b.status = 'reserved'::budget_status)))
           AND COALESCE(started_at, created_at) + make_interval(secs => max_seconds + ${graceSecs}::float8) < ${new Date(now)}::timestamptz
         ORDER BY COALESCE(started_at, created_at), id
         LIMIT ${Math.max(1, Math.floor(limit))}::int`) as { id: string }[];
@@ -231,7 +239,7 @@ export class PrismaAnalystRunSweeper {
    * Closes one stale run as `failed` (`analyst-run-stale`), fails its task and settles its open reservations
    * fail-closed (DEVOS-161's settlement), all in one transaction under M1.7's lock. The run is re-checked inside
    * that transaction, so a run that closed or is no longer stale in the meantime is left alone. Returns whether it
-   * closed the run.
+   * closed the run. A cancelled run keeps its status, error and end time; only its task and reservations are closed.
    */
   closeStale(runId: string, now: number = Date.now()): Promise<boolean> {
     const graceSecs = this.graceMs / 1000;
@@ -239,8 +247,12 @@ export class PrismaAnalystRunSweeper {
       // M1.7's global lock first, as every policy transaction takes it (DEVOS-161, PR13-r3).
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${POLICY_LOCK_KEY}))) AS l`;
       const closed = (await tx.$queryRaw`
-        UPDATE run SET status = 'failed'::run_status, error = 'analyst-run-stale', ended_at = now(), updated_at = now()
-        WHERE id = ${runId}::uuid AND role = 'analyst'::role AND status IN ('queued'::run_status, 'running'::run_status)
+        UPDATE run SET
+          status = CASE WHEN status = 'cancelled'::run_status THEN status ELSE 'failed'::run_status END,
+          error = CASE WHEN status = 'cancelled'::run_status THEN error ELSE 'analyst-run-stale' END,
+          ended_at = CASE WHEN status = 'cancelled'::run_status THEN ended_at ELSE now() END, updated_at = now()
+        WHERE id = ${runId}::uuid AND role = 'analyst'::role AND (status IN ('queued'::run_status, 'running'::run_status)
+            OR (status = 'cancelled'::run_status AND EXISTS (SELECT 1 FROM budget_reservation b WHERE b.run_id = run.id AND b.status = 'reserved'::budget_status)))
           AND COALESCE(started_at, created_at) + make_interval(secs => max_seconds + ${graceSecs}::float8) < ${new Date(now)}::timestamptz
         RETURNING task_id::text AS task_id`) as { task_id: string }[];
       if (!closed.length) return false;

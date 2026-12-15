@@ -99,8 +99,12 @@ export class ProbeGateAdapter implements RunAdapter {
     if (this.inner) yield* this.inner.events();
   }
 
+  /**
+   * Before `start` there is no choice yet, and the runtime to end may be one that a killed worker left (M1.5 AT16), so the
+   * provider's normal adapter gets the cancel. The probe runs inside the worker process and leaves nothing behind.
+   */
   async cancel(runId: string): Promise<void> {
-    await this.inner?.cancel(runId);
+    await (this.inner ?? this.normal()).cancel(runId);
   }
 
   result(): Promise<RunResult> {

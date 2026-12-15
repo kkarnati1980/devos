@@ -383,10 +383,9 @@ export class MemoryRunStore implements RunStore {
       throw new Error("store-down");
     }
     const r = this.runs.get(runId);
-    const stopped = r?.status === "cancelled" ? this.finished.get(runId) : undefined;
-    if (stopped) {
-      r!.turns = turns;
-      this.finished.set(runId, { ...stopped, turns });
+    if (r?.status === "cancelled") {
+      r.turns = turns;
+      this.finished.set(runId, { status: "cancelled", error: this.finished.get(runId)?.error, turns });
       return;
     }
     if (r) Object.assign(r, { status, turns });

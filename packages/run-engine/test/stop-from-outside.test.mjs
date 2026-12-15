@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { MemoryRunStore, PrismaRunStore, RunEngine } from "../dist/index.js";
+import { ProbeGateAdapter } from "../dist/probe-adapter.js";
 
 const row = (o = {}) => ({ id: "r1", taskId: "t", projectId: "p1", role: "builder", model: "m", attempt: 1, status: "queued", maxTurns: 9, maxSeconds: 60, maxCostUsd: 1, turns: 0, ...o });
 const storeWith = (...rows) => { const s = new MemoryRunStore(); for (const r of rows) s.runs.set(r.id, r); return s; };
@@ -97,10 +98,45 @@ test("AT16 a stop between the check and the start wins: the row stays cancelled,
 
 test("AT16 a run whose worker was killed is ended, and the runtime it left is cancelled", async () => {
   const s = storeWith(row({ status: "running" })); const a = runtime({ failCancels: 1 });
+  await s.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } });
   await s.saveCheckpoint("r1", 0, { turn: 1, lastSeq: 0, costUsd: 0, tokens: 0, state: {} });
   await s.cancelProjectRuns("p1", "x");
   assert.equal((await run(s, a)).status, "cancelled", "also when that cancel fails");
   assert.deepEqual([a.started, a.cancels], [0, 1]);
+});
+
+test("AT16 as the worker wires it (ProbeGateAdapter): a stop before the runtime's start, and a runtime left by a killed worker", async () => {
+  // The stop is seen while the started event is still being written.
+  for (const stop of [(s) => s.cancelProjectRuns("p1", "x"), (s) => s.stages.set("p1", "archived")]) {
+    const s = storeWith(row({ maxSeconds: 3 })); const a = runtime();
+    const real = s.appendEvent.bind(s);
+    s.appendEvent = async (e) => { if (e.payload?.state === "started") { await stop(s); await new Promise((r) => setTimeout(r, 60)); } return real(e); };
+    assert.equal((await run(s, new ProbeGateAdapter("anthropic", () => a))).status, "cancelled");
+    assert.equal(a.started, 0, "the runtime never starts");
+  }
+  const s = storeWith(row({ status: "running" })); const a = runtime();
+  await s.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } }); // killed before any checkpoint
+  await s.cancelProjectRuns("p1", "x");
+  assert.equal((await run(s, new ProbeGateAdapter("anthropic", () => a))).status, "cancelled");
+  assert.deepEqual([a.started, a.cancels], [0, 1], "the provider's adapter gets the cancel");
+});
+
+test("AT16 a stop during a denied decision is a stop: no card, no pause", async () => {
+  const s = storeWith(row()); const a = runtime();
+  const p = { async decide() { await s.cancelProjectRuns("p1", "x"); return { outcome: "deny", enforcedOutcome: "deny", reason: "budget", stop: "budget_exceeded", reservationId: null }; }, async reconcile() {}, async release() {} };
+  assert.equal((await run(s, a, p)).status, "cancelled");
+  assert.deepEqual([s.cards.length, s.paused.size, a.started], [0, 0, 0]);
+});
+
+test("AT16 a cancel that hangs is tried again; a limit that comes after the stop does not replace it", async () => {
+  const s = storeWith(row({ maxSeconds: 0.2 })); const a = runtime();
+  const real = a.cancel; let n = 0;
+  a.cancel = async () => { n += 1; if (n === 1) return new Promise(() => {}); await new Promise((r) => setTimeout(r, 400)); return real(); };
+  const out = run(s, a, policy(), { resultTimeoutMs: 1_000 });
+  await until(() => a.started === 1);
+  await s.cancelProjectRuns("p1", "x");
+  assert.equal((await out).status, "cancelled");
+  assert.ok(n >= 2);
 });
 
 test("AT16 a retry of a failed run does not start once its project is archived", async () => {
@@ -124,6 +160,9 @@ test("AT16 a run that finishes just after a stop reports the stop; its finish ne
   assert.equal((await out).status, "cancelled");
   await s.finishRun("r1", "succeeded", 4);
   assert.equal(s.runs.get("r1").status, "cancelled");
+  const bare = storeWith(row({ status: "cancelled" }));
+  await bare.finishRun("r1", "succeeded", 1);
+  assert.equal(bare.runs.get("r1").status, "cancelled", "as in Postgres, whoever cancelled it");
   assert.deepEqual(s.finished.get("r1"), { status: "cancelled", turns: 4, error: "cancelled:project-archived" });
 });
 

@@ -159,7 +159,7 @@ export class RunEngine {
     const tick = async (): Promise<void> => {
       try {
         if ((await this.opts.store.isRunStopped(runId)) && !over && slot.reason !== "limit") {
-          await this.cancel(runId);
+          await within(this.cancel(runId), this.opts.resultTimeoutMs ?? 15_000, "cancel");
           return;
         }
       } catch {
@@ -232,9 +232,7 @@ export class RunEngine {
     // recorded cost after the last checkpoint).
     state.costUsd = Math.max(state.costUsd, await store.runCostUsd(run.id));
 
-    // ---- stopped from outside before this execute (M1.5 AT16): never start, and end a runtime a killed worker left ----
-    if (await store.isRunStopped(run.id)) {
-      if (cp) await within(this.opts.adapterFor(input.provider).cancel(run.id), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
+    const endStopped = async (): Promise<RunOutcome> => {
       const ending: Ending = {
         step: "record", status: "cancelled", errorType: "cancelled", message: "cancelled", retryable: false, countsAsAttempt: false,
         reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq,
@@ -242,6 +240,11 @@ export class RunEngine {
       state.state.ending = ending;
       await checkpoint();
       return this.finalize(run, state, ending, emit, checkpoint, () => seq);
+    };
+    // ---- stopped from outside before this execute (M1.5 AT16): never start, and end a runtime a killed worker left ----
+    if (await store.isRunStopped(run.id)) {
+      if (seq > 0) await within(this.opts.adapterFor(input.provider).cancel(run.id), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
+      return endStopped();
     }
 
     if (await store.isProjectPaused(run.projectId)) {
@@ -290,6 +293,8 @@ export class RunEngine {
       decision = null; // decide rejected → deny (M1.7 interface)
     }
     if (!decision || decision.enforcedOutcome !== "allow") {
+      // A stop during the decision wins over the deny: no pause and no card for a run that was stopped.
+      if (await store.isRunStopped(run.id)) return endStopped();
       const type: RunErrorType = decision?.stop === "budget_exceeded" ? "budget_exceeded" : "policy_denied";
       const reason = decision?.reason ?? "policy-unavailable";
       await emit("status", { state: "stopped", reason });
@@ -336,6 +341,8 @@ export class RunEngine {
       await emit("status", { state: cp ? "resumed" : "started", fromTurn: state.turn, adapter: adapter.name });
       // Every wait is bounded by the run's max_seconds deadline as well as its own timeout.
       const left = () => Math.max(1, deadline - this.now());
+      // A cancel that came before the start ends the run here: an adapter need not remember it.
+      if (slot.reason === "cancelled") throw new RunFailure("cancelled", "cancelled-before-start", false);
       startCalled = true;
       await withinDeadline(adapter.start(task, envelope), this.opts.startTimeoutMs ?? 30_000, left(), "start");
 
@@ -348,14 +355,14 @@ export class RunEngine {
         } catch (e) {
           if (!(e instanceof Timeout)) throw e;
           limit = "timeout";
-          slot.reason = "limit";
+          slot.reason ??= "limit";
           await adapter.cancel(run.id);
           break;
         }
         if (step.done) {
           if (this.now() > deadline && !limit) {
             limit = "timeout";
-            slot.reason = "limit";
+            slot.reason ??= "limit";
           }
           break;
         }
@@ -372,13 +379,13 @@ export class RunEngine {
           await checkpoint();
           if (state.turn >= run.maxTurns && !limit) {
             limit = "internal"; // turn limit → limit_hit (recorded below as max-turns)
-            slot.reason = "limit";
+            slot.reason ??= "limit";
             await adapter.cancel(run.id);
           }
         }
         if (this.now() > deadline && !limit) {
           limit = "timeout";
-          slot.reason = "limit";
+          slot.reason ??= "limit";
           await adapter.cancel(run.id);
         }
       }
@@ -386,20 +393,20 @@ export class RunEngine {
         async (e) => {
           if (!(e instanceof Timeout) || limit || !(e.deadlineCap || this.now() >= deadline)) throw e;
           limit = "timeout"; // max_seconds ran out while waiting for the result
-          slot.reason = "limit";
+          slot.reason ??= "limit";
           await adapter.cancel(run.id);
           return within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result");
         },
       );
       if (this.now() > deadline && !limit) {
         limit = "timeout";
-        slot.reason = "limit";
+        slot.reason ??= "limit";
       }
     } catch (e) {
       streamError = e instanceof RunFailure ? { type: e.type, message: e.message } : e instanceof Timeout ? { type: "timeout", message: `adapter-${e.message}-timeout` } : { type: "internal", message: "engine-error" };
       if (e instanceof Timeout && (e.deadlineCap || this.now() >= deadline) && !limit) {
         limit = "timeout"; // the run's max_seconds, not just an adapter call, ran out
-        slot.reason = "limit";
+        slot.reason ??= "limit";
       }
       if (!(e instanceof RunFailure && e.type === "sandbox_error")) await adapter.cancel(run.id).catch(() => undefined);
       // An adapter that was never started has no result to wait for.
