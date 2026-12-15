@@ -22,9 +22,10 @@ for f; do [ -r "$f" ] && exit 14; done
 echo proved`;
 
 /**
- * Throws unless Codex's sandbox starts as the model's user, lets a command read the checkout, and lets its git read it, stops it from writing
- * and from reaching the network, and unless that user cannot read the service's private files. Without its `bwrap` Codex fails
- * every command and the review silently sees only the prompt, so this is checked where it will run: in the service itself.
+ * Throws unless Codex's sandbox starts as the model's user, lets a command and its git read the checkout, and stops it
+ * from writing and from reaching the network, and unless that user cannot read the service's private files. Without its
+ * `bwrap` Codex fails every command and the review silently sees only the prompt, so this is checked where it will run:
+ * in the service itself.
  */
 export async function proveSandbox(o: Pick<CodexOptions, "bin" | "model" | "effort" | "user">, root: string, privateFiles: readonly string[]): Promise<void> {
   const top = await mkdtemp(join(root, PREFIX));

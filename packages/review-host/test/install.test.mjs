@@ -30,9 +30,9 @@ function makeHost({ apparmor = "Y" } = {}) {
   h.build = (id) => {
     const b = h.at(`${REVIEW}/builds/${id}`);
     put(join(b, "codex/bin/codex"), id, 0o755);
-    put(join(b, "codex/codex-resources/bwrap"), id, 0o755);
+    put(join(b, "codex/codex-resources/bwrap"), id, 0o700);
     put(join(b, "unit/devos-reviewd.service"), `unit of ${id}`);
-    put(join(b, "unit/devos-review-codex.apparmor"), "profile");
+    put(join(b, "unit/devos-review-codex.apparmor"), `profile of ${id}`);
     writeFileSync(join(b, "settings.json"), readFileSync(join(repo, "scripts/server/reviewd/settings.json")));
   };
   const hex = (i) => i.toString(16).padStart(32, "0");
@@ -44,6 +44,7 @@ function makeHost({ apparmor = "Y" } = {}) {
     h.calls.push(c);
     if (h.fail?.(c)) throw new Error("secret detail");
     const [cmd, a, b] = argv;
+    if (cmd === "getent" && b === undefined) return Object.values(a === "group" ? h.groups : h.users).join("");
     if (cmd === "getent") { const v = (a === "group" ? h.groups : h.users)[b]; if (!v) throw new Error("2"); return v; }
     if (cmd === "groupadd") { h.groups[argv.at(-1)] = `${argv.at(-1)}:x:991:\n`; return ""; }
     if (cmd === "useradd") { h.users[argv.at(-1)] = `${argv.at(-1)}:x:992:993::/nonexistent:/usr/sbin/nologin\n`; return ""; }
@@ -60,9 +61,14 @@ function makeHost({ apparmor = "Y" } = {}) {
       h.journal[hex(h.invocation)] = `not json\n${s.lines.join("\n")}\n`;
       h.running = id;
       h.ends = s.ends ?? false;
+      h.late = s.late;
       return "";
     }
-    if (a === "show") { const v = hex(h.invocation); if (h.ends && h.calls.at(-2).startsWith("journalctl")) h.invocation += 1; return `${v}\n`; }
+    if (a === "show") {
+      if (h.noInvocation) return "\n";
+      if (h.ends && h.calls.at(-2).startsWith("journalctl")) { if (h.late) h.journal[hex(h.invocation)] = h.late; h.invocation += 1; }
+      return `${hex(h.invocation)}\n`;
+    }
     if (a === "stop") { h.running = null; return ""; }
     if (a === "enable") { assert.ok(h.proved(), "enabled only with a proved build"); h.enabled = true; return ""; }
     throw new Error(c);
@@ -86,7 +92,7 @@ test("a first install: accounts, Codex outside /root, the configuration in the b
   assert.deepEqual([c.codex.keyFile, c.opus.keyFile, c.github.tokenFile], ["openai", "anthropic", "github"].map((k) => `/root/.devos/review/keys/${k}`));
   assert.equal(statSync(h.at(`opt/devos-review/${A}/codex-resources/bwrap`)).mode & 0o777, 0o755);
   assert.equal(statSync(h.at(`${REVIEW}/lock`)).mode & 0o777, 0o700);
-  assert.equal(readFileSync(h.at("etc/apparmor.d/devos-review-codex"), "utf8"), "profile");
+  assert.equal(readFileSync(h.at("etc/apparmor.d/devos-review-codex"), "utf8"), `profile of ${A}`);
   // Nothing half-written is left, and the profile is loaded before the service starts.
   assert.deepEqual([...readdirSync(h.at("etc/systemd/system")), ...readdirSync(h.at("etc/apparmor.d"))], ["devos-reviewd.service", "devos-review-codex"]);
   const at = (s) => h.calls.findIndex((x) => x.startsWith(s));
@@ -108,6 +114,7 @@ test("a new build that does not prove itself is undone: the last proved build ru
     [{ lines: ['{"event":"review-start-failed","reason":"../x"}'] }, "start-unknown"],
     [{ lines: [] }, "start-timeout"],
     [{ lines: ['{"event":"review"}'], ends: true }, "start"],
+    [{ lines: [], ends: true, late: '{"event":"review-listening"}' }, "start"], // listened, and was already replaced when seen
   ]) {
     const h = makeHost();
     await h.install(A);
@@ -115,6 +122,8 @@ test("a new build that does not prove itself is undone: the last proved build ru
     await refused(h.install(B), reason, "previous");
     assert.deepEqual(h.state(), serves(A), reason);
     assert.equal(h.loaded, `unit of ${A}`);
+    assert.equal(readFileSync(h.at("etc/apparmor.d/devos-review-codex"), "utf8"), `profile of ${A}`);
+    assert.match(h.calls.filter((c) => c.startsWith("apparmor_parser")).at(-1), new RegExp(A), "the proved build runs under its own profile");
   }
   const h = makeHost();
   await h.install(A);
@@ -130,6 +139,10 @@ test("a first build that does not prove itself leaves nothing running and nothin
   await refused(h.install(A), "start-sandbox", "none");
   assert.deepEqual(h.state(), { current: null, proved: null, running: null, builds: [], codex: [] });
   assert.equal(h.enabled, false);
+  h.noInvocation = true; // systemd names no start: nothing can be proved
+  h.starts[B] = undefined;
+  await refused(h.install(B), "start", "none");
+  h.noInvocation = false;
   // When the way back fails too, the installer says that it does not know.
   h.fail = (c) => c.startsWith("systemctl stop");
   await refused(h.install(A), "start-sandbox", "unknown");
@@ -141,6 +154,11 @@ test("a run that died right after its switch is settled by the next one", async 
   h.build(B);
   rmSync(h.at(`${REVIEW}/current`));
   symlinkSync(`builds/${B}`, h.at(`${REVIEW}/current`)); // switched, never proved
+  // One that fails before its switch keeps both: what runs, and what can be gone back to.
+  h.fail = (c) => c.startsWith("cp ");
+  await refused(h.install(C), "codex", "unchanged");
+  assert.deepEqual([h.state().builds, h.state().codex], [[A, B], [A]]);
+  h.fail = null;
   h.starts[C] = { lines: [] };
   await refused(h.install(C), "start-timeout", "previous");
   assert.deepEqual(h.state(), serves(A), "back to the proved build, not to the one that was only switched to");

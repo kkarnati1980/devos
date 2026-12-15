@@ -127,10 +127,19 @@ export async function installReviewd(o: InstallOptions): Promise<{ socketGid: nu
     return { socketGid };
   } finally { await prune(); }
 
+  /** The build's AppArmor profile, loaded now and kept for the next boot. A host without AppArmor needs none: the proof at the start has the last word. */
+  async function profile(id: string): Promise<void> {
+    const on = await readFile(at("/sys/module/apparmor/parameters/enabled"), "utf8").catch((e: unknown) => { if (code(e) === "ENOENT") return "N"; throw e; });
+    if (on.trim() !== "Y") return;
+    const file = join(root, "builds", id, "unit", `${PROFILE}.apparmor`);
+    await run(["apparmor_parser", "--replace", "--skip-cache", file], STEP_MS);
+    await place(at(`/etc/apparmor.d/${PROFILE}`), await readFile(file, "utf8"), 0o644);
+  }
+
   /** Back to the last proved build, proved again; without one, nothing runs. */
   async function back(proved: string | null): Promise<Live> {
     try {
-      if (proved !== null) { await activate(proved); return "previous"; }
+      if (proved !== null) { await profile(proved); await activate(proved); return "previous"; }
       await run(["systemctl", "stop", UNIT], STEP_MS);
       await rm(join(root, "current"), { force: true });
       return "none";
@@ -143,7 +152,7 @@ export async function installReviewd(o: InstallOptions): Promise<{ socketGid: nu
     // Read as the service reads them, and nothing else is done with them.
     for (const k of SECRETS) await step(`key-${k}`, async () => { if ((await readSecret(join(root, "keys", k))).trim() === "") throw new Error("empty"); });
 
-    const exists = async (db: string, name: string): Promise<boolean> => run(["getent", db, name], STEP_MS).then(() => true, () => false);
+    const exists = async (db: string, name: string): Promise<boolean> => (await run(["getent", db], STEP_MS)).split("\n").some((l) => l.startsWith(`${name}:`));
     const account = await step("accounts", async () => {
       if (!(await exists("group", SOCKET_GROUP))) await run(["groupadd", "--system", SOCKET_GROUP], STEP_MS);
       if (!(await exists("passwd", MODEL_USER))) await run(["useradd", "--system", "--user-group", "--no-create-home", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin", MODEL_USER], STEP_MS);
@@ -170,13 +179,7 @@ export async function installReviewd(o: InstallOptions): Promise<{ socketGid: nu
       await place(join(build, "config.json"), text, 0o600);
     });
     await mkdir(join(root, "lock"), { recursive: true, mode: 0o700 });
-    await step("apparmor", async () => {
-      const on = await readFile(at("/sys/module/apparmor/parameters/enabled"), "utf8").catch((e: unknown) => { if (code(e) === "ENOENT") return "N"; throw e; });
-      if (on.trim() !== "Y") return; // the proof at the start has the last word
-      const file = at(`/etc/apparmor.d/${PROFILE}`);
-      await run(["apparmor_parser", "--replace", "--skip-cache", join(build, "unit", `${PROFILE}.apparmor`)], STEP_MS);
-      await place(file, await readFile(join(build, "unit", `${PROFILE}.apparmor`), "utf8"), 0o644); // for the next boot
-    });
+    await step("apparmor", () => profile(o.id));
     return account.socketGid;
   }
 }

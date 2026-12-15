@@ -24,4 +24,5 @@ OUT="$ROOT/builds/$ID"
 git archive --format=tar "$SHA" \
   | timeout --kill-after=30 1800 docker build --quiet --build-arg "NODE_IMAGE=$NODE_IMAGE" -f scripts/server/reviewd/reviewd.Dockerfile --output "type=local,dest=$OUT" - >/dev/null \
   || { rm -rf -- "$OUT"; fail docker-build; }
+"$OUT/node" --version >/dev/null 2>&1 || { rm -rf -- "$OUT"; fail node; }
 exec env -i PATH="$PATH" LC_ALL=C.UTF-8 "$OUT/node" "$OUT/app/dist/install-main.js"
