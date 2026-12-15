@@ -139,7 +139,9 @@ test("AT-b3: an answer out of shape or out of turn is refused and leaves the loo
   assert.deepEqual([next(l0).do, next(l1).do, next(l2).do], ["evaluate", "challenge", "respond"]);
   for (const over of [{ cap: 0.5 }, { cap: -1 }, { costs: { evaluate: 0, challenge: 1, respond: 1 } }, { mode: "override" }, { mode: "other" }, { previous: run().selection }, { kk: [{ module: "F1", do: "drop", reason: "x" }] }, { kk: [{ module: "SM-01", do: "raise", reason: "x" }] }, { kk: Array(2).fill({ module: "SM-01", do: "drop", reason: "x" }) }]) refuses(() => startLoop(input(over)));
   for (const over of [{ catalogue: "v1" }, { requirements: "x" }]) refuses(() => startLoop(input(over)), "bad_selection");
-  for (const over of [{ costs: { evaluate: 1, challenge: 0, respond: 1 } }, { requirementIds: ["fr 1"] }, { kk: [{ module: "SM-01", do: "add", level: "max", reason: "x" }] }, { kk: [{ module: "SM-01", do: "drop", reason: "\n" }] }]) refuses(() => startLoop(input(over)));
+  for (const over of [{ costs: { evaluate: 1, challenge: 0, respond: 1 } }, { requirementIds: ["fr 1"] }, { kk: [null] }, { kk: undefined }, { kk: [{ module: "SM-01", do: "add", level: "max", reason: "x" }] }, { kk: [{ module: "SM-01", do: "drop", reason: "\n" }] }]) refuses(() => startLoop(input(over)));
+  // One over-long id is not usable, and does not stop the others.
+  assert.equal(run({ requirementIds: ["FR-1", `FR-${"1".repeat(70)}`] }).do, "done");
   assert.equal(OPT_IN.length, 3);
   assert.equal(DEFAULT_CAP, 500_000);
 });

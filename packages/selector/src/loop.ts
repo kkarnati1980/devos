@@ -67,7 +67,7 @@ function instructions(previous: Selection | null, fresh: readonly KkInstruction[
   for (const r of previous?.selected ?? []) if (r.by === "kk") out.set(r.module, { module: r.module, do: "add", level: r.level, reason: r.reason });
   for (const r of previous?.unselected ?? []) if (r.by === "kk") out.set(r.module, { module: r.module, do: "drop", reason: r.reason });
   const now = new Set<string>();
-  for (const k of fresh) {
+  for (const k of records(fresh, "KK's instructions") as unknown as KkInstruction[]) {
     if (![...SELECTABLE, ...OPT_IN].includes(k.module)) return bad("KK's instruction names something that is not a module he can add or drop");
     if (k.do !== "add" && k.do !== "drop") return bad("KK's instruction is neither add nor drop");
     if (now.has(k.module)) return bad(`KK's instructions name ${k.module} twice`);
@@ -85,11 +85,11 @@ export function startLoop(input: LoopInput): Loop {
   if ((mode === "intake") !== (previous === null)) return bad("an intake run has no previous selection, and every other run has one");
   const kk = instructions(previous, input.kk);
   const dropped = new Set(kk.map((k) => k.module));
-  if (!Array.isArray(input.requirementIds) || input.requirementIds.some((id) => typeof id !== "string" || id.length > LIMITS.requirementId || !REQUIREMENT.test(id))) return bad("the project's requirement ids are not a list of ids");
+  if (!Array.isArray(input.requirementIds) || input.requirementIds.some((id) => typeof id !== "string" || !REQUIREMENT.test(id))) return bad("the project's requirement ids are not a list of ids");
   // The header is checked now, before any call is paid for.
   checkSelection({ catalogue, requirements, selected: [], unselected: [...SELECTABLE, ...OPT_IN].map((module) => ({ module, by: "spec", reason: "-" })), autoAdded: [] });
   return {
-    catalogue, requirements, mode, requirementIds: [...input.requirementIds],
+    catalogue, requirements, mode, requirementIds: input.requirementIds.filter((id) => id.length <= LIMITS.requirementId),
     cap: money(input.cap, "the cap", 0),
     costs: { evaluate: money(input.costs.evaluate, "an evaluation's cost", 1), challenge: money(input.costs.challenge, "a challenge's cost", 1), respond: money(input.costs.respond, "a response's cost", 1) },
     phase: "evaluate", spent: 0, challenges: 0, selection: null, open: [], disputes: [], ended: null,
