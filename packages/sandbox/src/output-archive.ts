@@ -15,7 +15,7 @@ export const MAX_ARCHIVE = 192 * 2 ** 20;
 export const MAX_PAGE = 64 * 1024;
 export const MAX_MATCHES = 200;
 const MAX_LINE = 500;
-const MAX_PATTERN = 1024;
+const MAX_PATTERN = 256;
 /** Each excerpt, in UTF-16 units. */
 const EXCERPT = 1024;
 
@@ -27,7 +27,13 @@ const sha256 = (b: Buffer): string => createHash("sha256").update(b).digest("hex
 
 export interface Stored { handle: string; bytes: number }
 export interface Page { data: Buffer; offset: number; bytes: number; /** Where the next page starts, or null at the end. */ next: number | null }
-export interface Match { offset: number; line: number; text: string }
+/**
+ * One matching line: where it starts, its number (from 1), its length in bytes, where in the output its first match is, and
+ * its text. A line over `MAX_LINE` bytes is `cut`: `text` is then the part from the match on, and `page` has the exact bytes.
+ */
+export interface Match { offset: number; line: number; bytes: number; at: number; cut: boolean; text: string }
+/** Why an output was not archived: nothing to do, over a limit, or the file could not be written. */
+export type NotStored = "small" | "limit" | "failed";
 export interface Matches { matches: Match[]; /** True when there were more than `MAX_MATCHES`. */ more: boolean }
 
 /**
@@ -44,13 +50,14 @@ export class OutputArchive {
     mkdirSync(root, { recursive: true, mode: 0o700 });
   }
 
-  /** Keeps `output` and returns its handle; null when it is at or under the threshold, or over a limit, or cannot be written. */
-  put(output: Buffer): Stored | null {
-    if (output.length <= ARCHIVE_OVER || output.length > MAX_ARTIFACT) return null;
+  /** Keeps `output` and returns its handle, or says why it did not. */
+  put(output: Buffer): Stored | NotStored {
+    if (output.length <= ARCHIVE_OVER) return "small";
+    if (output.length > MAX_ARTIFACT) return "limit";
     const handle = sha256(output);
     if (this.#kept.has(handle) && this.#read(handle) !== null) return { handle, bytes: output.length };
     const grows = this.#kept.has(handle) ? 0 : output.length;
-    if (this.#total + grows > MAX_ARCHIVE) return null;
+    if (this.#total + grows > MAX_ARCHIVE) return "limit";
     const tmp = `${this.#root}/.${randomBytes(8).toString("hex")}`;
     try {
       const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -61,7 +68,7 @@ export class OutputArchive {
       renameSync(tmp, `${this.#root}/${handle}`);
     } catch {
       try { rmSync(tmp, { force: true }); } catch { /* the run's directory ends with the run */ }
-      return null;
+      return "failed";
     }
     this.#kept.set(handle, output.length);
     this.#total += grows;
@@ -78,8 +85,8 @@ export class OutputArchive {
   }
 
   /**
-   * The lines that hold `text`, each with its byte offset and its line number (from 1). A fixed string, never a pattern, so no
-   * input can make the search slow. The text of a long line is cut round the match; `page` at its offset has the whole line.
+   * The lines that hold `text`, a fixed string of at most `MAX_PATTERN` bytes. It is not a pattern, so the search has no
+   * backtracking; its worst case is the output's size times the string's.
    */
   grep(handle: string, text: string): Matches | null {
     const want = Buffer.from(text, "utf8");
@@ -96,8 +103,12 @@ export class OutputArchive {
       if (matches.length === MAX_MATCHES) return { matches, more: true };
       for (let i = all.indexOf(0x0a, counted); i !== -1 && i < start; i = all.indexOf(0x0a, i + 1)) line++;
       counted = start;
-      const from = end - start <= MAX_LINE ? start : Math.max(start, Math.min(at, end - MAX_LINE));
-      matches.push({ offset: start, line, text: all.subarray(from, Math.min(end, from + MAX_LINE)).toString("utf8") });
+      const cut = end - start > MAX_LINE;
+      // A cut starts and ends between characters: it never falls on a UTF-8 continuation byte (at most 3 in a row).
+      const edge = (i: number, step: number): number => { for (let n = 0; n < 3 && i > start && i < end && ((all[i] as number) & 0xc0) === 0x80; n++) i += step; return i; };
+      const from = cut ? edge(Math.max(start, Math.min(at, end - MAX_LINE)), -1) : start;
+      const to = cut ? edge(Math.min(end, from + MAX_LINE), -1) : end;
+      matches.push({ offset: start, line, bytes: end - start, at, cut, text: all.subarray(from, to).toString("utf8") });
       at = nl === -1 ? -1 : all.indexOf(want, end + 1);
     }
     return { matches, more: false };

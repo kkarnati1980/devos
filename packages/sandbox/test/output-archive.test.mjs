@@ -14,20 +14,22 @@ const withArchive = (f) => {
 };
 
 test("AT12: output over 10 KiB is stored under its SHA-256, and smaller output is not", () => withArchive((a, dir) => {
-  assert.equal(a.put(Buffer.alloc(ARCHIVE_OVER, 1)), null);
+  assert.equal(a.put(Buffer.alloc(ARCHIVE_OVER, 1)), "small");
   const out = randomBytes(ARCHIVE_OVER + 1);
   assert.deepEqual(a.put(out), { handle: sha(out), bytes: out.length });
   assert.deepEqual(a.put(out), { handle: sha(out), bytes: out.length }, "the same output is kept once");
   assert.deepEqual(readdirSync(dir), [sha(out)]);
   assert.equal(statSync(`${dir}/${sha(out)}`).mode & 0o777, 0o400);
-  assert.equal(a.put(Buffer.alloc(MAX_ARTIFACT + 1)), null);
+  assert.equal(a.put(Buffer.alloc(MAX_ARTIFACT + 1)), "limit");
+  rmSync(dir, { recursive: true });
+  assert.equal(a.put(randomBytes(ARCHIVE_OVER + 1)), "failed");
 }));
 
 test("AT12: the archive refuses to outgrow its limit, and still serves what it has", () => withArchive((a) => {
   const big = (n) => Buffer.alloc(MAX_ARTIFACT, n);
-  for (let i = 1; i <= 6; i++) assert.notEqual(a.put(big(i)), null);
-  assert.equal(a.put(Buffer.alloc(ARCHIVE_OVER + 1, 9)), null);
-  assert.notEqual(a.put(big(1)), null, "an output it already has needs no room");
+  for (let i = 1; i <= 6; i++) assert.equal(a.put(big(i)).bytes, MAX_ARTIFACT);
+  assert.equal(a.put(Buffer.alloc(ARCHIVE_OVER + 1, 9)), "limit");
+  assert.equal(a.put(big(1)).bytes, MAX_ARTIFACT, "an output it already has needs no room");
   assert.equal(a.page(sha(big(6)), 0, 1).data[0], 6);
 }));
 
@@ -68,16 +70,26 @@ test("AT13: grep returns the matching lines with their byte offsets", () => with
   const g = a.grep(handle, "FAIL");
   assert.equal(g.more, false);
   assert.deepEqual(g.matches.map((m) => [m.line, m.text]), lines.flatMap((l, i) => (l.includes("FAIL") ? [[i + 1, l]] : [])));
-  for (const m of g.matches) assert.equal(a.page(handle, m.offset, Buffer.byteLength(m.text)).data.toString(), m.text);
+  for (const m of g.matches) {
+    assert.equal(a.page(handle, m.offset, m.bytes).data.toString(), m.text);
+    assert.equal(a.page(handle, m.at, 4).data.toString(), "FAIL");
+    assert.equal(m.cut, false);
+  }
   assert.deepEqual(a.grep(handle, "no such"), { matches: [], more: false });
   assert.deepEqual(a.grep(handle, ".*").matches, [], "a fixed string, not a pattern");
-  for (const bad of ["", "a\nb", "x".repeat(1025)]) assert.equal(a.grep(handle, bad), null);
+  for (const bad of ["", "a\nb", "x".repeat(257)]) assert.equal(a.grep(handle, bad), null);
   const many = a.put(Buffer.from("hit\n".repeat(5000)));
   const h = a.grep(many.handle, "hit");
   assert.deepEqual([h.matches.length, h.more, h.matches.at(-1).line], [MAX_MATCHES, true, MAX_MATCHES]);
-  const long = a.put(Buffer.from(`${"x".repeat(20_000)}NEEDLE${"y".repeat(20_000)}`));
-  const [l] = a.grep(long.handle, "NEEDLE").matches;
-  assert.ok(l.text.startsWith("NEEDLE") && l.text.length === 500 && l.offset === 0);
+  // A line longer than a page: the cut is said, and the match itself can be paged to.
+  const long = a.put(Buffer.from(`first\n${"日".repeat(60_000)}NEEDLE${"本".repeat(20_000)} exit 1\nlast`));
+  const [l, ...rest] = a.grep(long.handle, "NEEDLE").matches;
+  assert.equal(rest.length, 0);
+  assert.deepEqual([l.offset, l.line, l.at, l.bytes, l.cut], [6, 2, 180_006, 240_013, true]);
+  assert.equal(a.page(long.handle, l.at, 6).data.toString(), "NEEDLE");
+  assert.ok(l.text.startsWith("NEEDLE本") && Buffer.byteLength(l.text) <= 500 && !l.text.includes("\ufffd"));
+  const [e] = a.grep(long.handle, "exit 1").matches;
+  assert.ok(e.cut && e.text.endsWith("本 exit 1") && !e.text.includes("\ufffd"), "a match near the end keeps the text before it");
 }));
 
 const out = Buffer.from(`START ${"日本 line\n".repeat(2000)}END 😀`);
