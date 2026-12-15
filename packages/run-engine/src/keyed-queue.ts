@@ -92,7 +92,11 @@ export class KeyedQueue<T extends object> {
             const next = { ...wanted, ...fields };
             let json: string;
             // A value JSON refuses is refused here and spoils no later save.
-            try { json = JSON.stringify(next); } catch (e) { return Promise.reject(e); }
+            try { json = JSON.stringify(next); } catch (e) {
+              const refused = Promise.reject(e);
+              refused.catch(() => {});
+              return refused;
+            }
             wanted = next;
             const mine = last.then(async () => {
               const key = this.queue.toKey(String(job.id));

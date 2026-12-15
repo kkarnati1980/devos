@@ -120,6 +120,7 @@ test("AT16: before a deferral, saves nobody awaited are finished and a failed on
       // Nobody awaits these, and the first one fails: the process goes on and both fields arrive.
       q.redis.eval = async () => { q.redis.eval = real; throw new Error("redis"); };
       void job.save({ x: 1 });
+      void job.save({ bad: 1n });
       void job.save({ y: 2 });
       return { deferMs: 1 };
     }
