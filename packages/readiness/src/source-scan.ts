@@ -2,7 +2,7 @@
 // app's code is data here: nothing of it runs, and nothing in it can set how it is read (decisions 5, 6 and 12).
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { EDITED_CHECKS, provenBy, ReadinessError, type StandardCheck } from "./index.js";
@@ -115,7 +115,7 @@ async function notAsStored(src: SourceInput, files: Entry[]): Promise<Finding[]>
 /** The few endings that some of gitleaks's rules ask for; none of them is on its list of paths to skip. */
 export const RULE_ENDING = /(nuget\.config|\.(?:tf|hcl|php|ya?ml|p12|pfx))$/i;
 
-export interface Leak { RuleID: string; File: string; StartLine: number; Secret: string }
+export interface Leak { RuleID: string; File: string; StartLine: number; Match: string; Secret: string }
 /** Gitleaks over the pieces in `dir`/blobs, with DevOS's settings only. `Secret` is the value when it is not redacted: it never leaves the scan. */
 export async function leaks(gitleaks: string, dir: string, timeoutMs?: number, redact = true): Promise<Leak[]> {
   const config = join(dir, "rules.toml"), report = join(dir, "report.json"), none = join(dir, "none");
@@ -128,6 +128,7 @@ export async function leaks(gitleaks: string, dir: string, timeoutMs?: number, r
   ], { timeoutMs });
   // The scanner's own error code is 1; some read errors it only logs.
   if ((r.code !== 0 && r.code !== LEAKS) || /\b(ERR|FTL)\b/.test(r.err) || !existsSync(report)) failed("gitleaks did not finish");
+  if (statSync(report).size > MAX_OUTPUT) failed("gitleaks found more than can be read");
   const found = JSON.parse(readFileSync(report, "utf8")) as Leak[];
   if ((r.code === LEAKS) !== found.length > 0) failed("gitleaks's report does not match its exit code");
   return found;

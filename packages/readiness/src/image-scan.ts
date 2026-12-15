@@ -38,6 +38,9 @@ const MAX_JSON = 16 * 1024 * 1024;
 const MAX_TARBALL = 256 * 1024 * 1024;
 /** Shorter runs of printable bytes in a program hold no secret. */
 const MIN_RUN = 6;
+/** Files and links of an image, and findings that are counted: what the image holds must not fill this process. */
+const MAX_FILES = 1_000_000;
+const MAX_COUNT = 100_000;
 const CONFIG = "(image configuration)";
 
 const PRINTABLE = new Uint8Array(256).map((_, b) => (b === 9 || b === 10 || b === 13 || (b >= 32 && b < 127) ? 1 : 0));
@@ -67,22 +70,23 @@ interface Seen {
   path: string;
   /** Of the raw bytes; only for a file of a package. */
   sha256: string | null;
-  names: Set<string>;
+  names: Set<string> | null;
 }
 
 /** Cuts text into pieces for gitleaks, each once however often the image holds it, and remembers which files hold it. */
 class Pieces {
   private readonly known = new Map<string, number>();
-  private readonly holders: number[][] = [];
+  readonly holders: number[][] = [];
   private waiting = 0;
   private text = 0;
   readonly files: Seen[] = [];
-  readonly found: { rule: string; file: number; secret: string }[] = [];
-  constructor(private readonly dir: string, private readonly names: RegExp | null, private readonly tools: ImageTools, private readonly timeoutMs?: number) { mkdirSync(join(dir, "blobs")); }
+  /** What was found in a piece, each rule and value once; `holders` says in which files the piece is. */
+  readonly hits = new Map<number, Map<string, { rule: string; match: string; secret: string }>>();
+  constructor(private readonly dir: string, private readonly names: RegExp | null, private readonly tools: ImageTools, private readonly stop: number, private readonly timeoutMs?: number) { mkdirSync(join(dir, "blobs")); }
   get tooMuch(): boolean { return this.text > (this.tools.maxText ?? MAX_TEXT); }
 
   async add(path: string, body: AsyncIterable<Buffer>): Promise<Seen> {
-    const file: Seen = { path, sha256: null, names: new Set() }, n = this.files.push(file) - 1;
+    const file: Seen = { path, sha256: null, names: null }, n = this.files.push(file) - 1;
     const ending = RULE_ENDING.exec(path)?.[1]?.toLowerCase() ?? ".txt";
     const hash = PACKAGE_FILE.test(path) ? createHash("sha256") : null, text = new Text();
     let buf: Buffer = Buffer.alloc(0), first = true;
@@ -96,6 +100,7 @@ class Pieces {
       }
     };
     for await (const chunk of body) {
+      if (Date.now() > this.stop) failed("the image was not read in time");
       hash?.update(chunk);
       const t = text.push(chunk);
       this.text += t.length;
@@ -112,7 +117,7 @@ class Pieces {
   private async piece(file: number, bytes: Buffer, ending: string, first: boolean, last: boolean): Promise<void> {
     if (this.names !== null) for (const m of bytes.toString("latin1").matchAll(this.names)) {
       // At a cut the name may go on; the next piece, or the one before, holds it whole.
-      if ((m.index > 0 || first) && (m.index + m[0].length < bytes.length || last)) this.files[file]!.names.add(m[0]);
+      if ((m.index > 0 || first) && (m.index + m[0].length < bytes.length || last)) (this.files[file]!.names ??= new Set()).add(m[0]);
     }
     const key = createHash("sha256").update(ending).update("\0").update(bytes).digest("hex"), had = this.known.get(key);
     if (had !== undefined) { if (this.holders[had]!.at(-1) !== file) this.holders[had]!.push(file); return; }
@@ -123,21 +128,17 @@ class Pieces {
     if (this.waiting >= BATCH) await this.flush();
   }
 
-  private readonly hits: { rule: string; piece: number; secret: string }[] = [];
-  private async flush(): Promise<void> {
+  async flush(): Promise<void> {
     if (this.waiting === 0) return;
     for (const l of await leaks(this.tools.gitleaks, this.dir, this.timeoutMs, false)) {
       const piece = Number(/^(\d+)\./.exec(basename(l.File))?.[1] ?? "x");
       if (this.holders[piece] === undefined) failed("gitleaks named a file that it was not given");
-      this.hits.push({ rule: l.RuleID, piece, secret: l.Secret });
+      const had = this.hits.get(piece) ?? this.hits.set(piece, new Map()).get(piece)!;
+      had.set(`${l.RuleID} ${l.Secret}`, { rule: l.RuleID, match: l.Match, secret: l.Secret });
     }
     rmSync(join(this.dir, "blobs"), { recursive: true });
     mkdirSync(join(this.dir, "blobs"));
     this.waiting = 0;
-  }
-  async end(): Promise<void> {
-    await this.flush();
-    for (const h of this.hits) for (const file of this.holders[h.piece]!) this.found.push({ rule: h.rule, file, secret: h.secret });
   }
 }
 
@@ -240,34 +241,67 @@ async function published(files: readonly Seen[], manifests: ReadonlyMap<string, 
   return out;
 }
 
-/** Folders that servers and build tools use for what the browser gets, and the two that hold code for the server. */
-const CLIENT = /^(public|static|assets|client|browser|www|wwwroot|htdocs|html|prerendered|out|_next)$/i;
+/** Folders whose whole content servers and build tools give to the browser, and the two that hold code for the server. */
+const CLIENT = /^(public|static|assets|client|browser|www|wwwroot|htdocs|html|prerendered|_next)$/i;
 const SERVER = /^(server|node_modules)$/i;
 const PAGE = /\.(html?|rsc)$/i;
-/** Says which files the browser gets: by the deepest folder that tells, where a folder with an index.html tells too. */
+/** Deeper than any real file; such a one counts as served, so a path cannot be made costly to judge. */
+const MAX_DEPTH = 64;
+/**
+ * Says which files the browser gets. Below `.next` Next.js's own two folders decide, since what is under them is named
+ * by the app's routes. Then a folder of CLIENT, or what a served link leads to, gives all that is in it. A folder with an
+ * index.html does so too, except for what is in a folder of SERVER inside it.
+ */
 function bundleOf(files: readonly Seen[], links: readonly { path: string; to: string }[]): (path: string) => boolean {
-  const all = new Set(files.map((f) => f.path)), roots = new Set<string>();
+  const all = new Set(files.map((f) => f.path)), pages = new Set<string>(), linked = new Set<string>();
   for (const p of all) {
     const folder = posix.dirname(p);
-    // The index.html beside a package.json is a build tool's source; Next.js keeps pages beside its server code.
-    if (/^index\.html?$/i.test(posix.basename(p)) && !all.has(posix.join(folder, "package.json")) && !/\/(\.next\/server|node_modules)(\/|$)/.test(folder)) roots.add(folder);
+    // The index.html beside a package.json is a build tool's source.
+    if (/^index\.html?$/i.test(posix.basename(p)) && !all.has(posix.join(folder, "package.json"))) pages.add(folder);
   }
   const inside = (path: string): boolean => {
     if (!path.startsWith("/")) return false; // the configuration is no file
-    if (roots.has(path)) return true;
-    for (let folder = posix.dirname(path); folder !== "/"; folder = posix.dirname(folder)) {
-      if (roots.has(folder) || CLIENT.test(posix.basename(folder))) return true;
-      if (SERVER.test(posix.basename(folder))) return false;
+    const parts = path.split("/").slice(1);
+    if (parts.length > MAX_DEPTH || linked.has("/") || linked.has(path)) return true;
+    const next = parts.lastIndexOf(".next", parts.length - 2);
+    const own = next < 0 ? undefined : parts[next + 1];
+    let page = pages.has("/"), client = own === "static", folder = "";
+    for (const name of parts.slice(0, -1)) {
+      folder += `/${name}`;
+      if (linked.has(folder)) return true;
+      if (CLIENT.test(name)) client = true;
+      page = pages.has(folder) || (page && !SERVER.test(name));
     }
-    return roots.has("/");
+    return own === "server" ? false : client || page;
   };
-  // A link that the browser can reach makes its target reachable; that can hold a link again.
-  for (let n = -1; n !== roots.size;) {
-    n = roots.size;
-    for (const l of links) if (inside(l.path) || inside(`${l.path}/x`)) roots.add(l.to);
+  // A link that the browser can reach makes its target reachable, and with it the links that are there. Each link is
+  // taken once: `next` skips those that were.
+  const sorted = [...links].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)), next = sorted.map((_, i) => i);
+  next.push(sorted.length);
+  const free = (i: number): number => { while (next[i] !== i) { next[i] = next[next[i]!]!; i = next[i]!; } return i; };
+  const first = (path: string): number => { let lo = 0, hi = sorted.length; while (lo < hi) { const m = (lo + hi) >> 1; if (sorted[m]!.path < path) lo = m + 1; else hi = m; } return lo; };
+  const queue: string[] = [];
+  const take = (i: number): void => { next[i] = i + 1; queue.push(sorted[i]!.to); };
+  sorted.forEach((l, i) => { if (inside(l.path) || inside(`${l.path}/x`)) take(i); });
+  for (let to = queue.pop(); to !== undefined; to = queue.pop()) {
+    if (linked.has(to)) continue;
+    linked.add(to);
+    for (let i = free(first(to)); i < sorted.length && sorted[i]!.path === to; i = free(i)) take(i);
+    const under = to === "/" ? "/" : `${to}/`;
+    for (let i = free(first(under)); i < sorted.length && sorted[i]!.path.startsWith(under); i = free(i)) take(i);
   }
   return (path) => PAGE.test(path) || inside(path);
 }
+
+/**
+ * Keys that `next build` makes afresh for the image and writes into its own manifests, on the server side only. The app
+ * cannot leave them out. Only these fields of these files, and only a value of the form that Next.js makes.
+ */
+const NEXT_MANIFEST = /\/\.next\/(?:prerender-manifest\.json|server\/server-reference-manifest\.(?:json|js)|cache\/\.(?:previewinfo|rscinfo))$/;
+const NEXT_FIELDS = ["encryptionKey", "previewModeId", "previewModeSigningKey", "previewModeEncryptionKey"];
+const NEXT_VALUE = /^["'\\]*([A-Za-z]{3,})["'\\]*\s*:\s*["'\\]*(?:[0-9a-f]{32}|[0-9a-f]{64}|[A-Za-z0-9+/]{43}=)["'\\]*$/;
+/** Gitleaks's match can begin inside the field's name, so the end of the name is compared. */
+const nextKey = (match: string): boolean => { const field = NEXT_VALUE.exec(match)?.[1]; return field !== undefined && NEXT_FIELDS.some((n) => n.endsWith(field)); };
 
 /** Names that are the browser's to know: the build tools' public prefixes, unless the rest says secret, and what every server has. */
 const PUBLIC_NAME = /^(?:(?:NEXT_|NUXT_)?PUBLIC_|VITE_|REACT_APP_)(?!.*(?:SECRET|PASSW|PRIVATE|CREDENTIAL))/i;
@@ -290,45 +324,56 @@ export async function imageScan(input: ImageInput, tools: ImageTools): Promise<I
     }
     const own = await save(image, join(dir, "image"), docker, timeoutMs);
     if (own.layers.some((l) => !/[0-9a-f]{64}/.test(l.name))) failed("docker save did not name a layer by its content");
-    const pieces = new Pieces(dir, server.length === 0 ? null : new RegExp(`(?<![A-Za-z0-9_])(?:${server.join("|")})(?![A-Za-z0-9_])`, "g"), tools, timeoutMs);
-    const links: { path: string; to: string }[] = [], manifests = new Map<string, { name: string; version: string }>();
     const stop = Date.now() + (timeoutMs ?? TIMEOUT_MS) * 4;
+    const pieces = new Pieces(dir, server.length === 0 ? null : new RegExp(`(?<![A-Za-z0-9_])(?:${server.join("|")})(?![A-Za-z0-9_])`, "g"), tools, stop, timeoutMs);
+    let tooMany = false;
+    const links: { path: string; to: string }[] = [], manifests = new Map<string, { name: string; version: string }>();
     // The configuration holds the variables, the labels and each build step with its arguments.
     await pieces.add(CONFIG, Readable.from([Buffer.from(own.strings.filter((s) => !publicStrings.has(s)).join("\n"))]));
     for (const l of own.layers) {
       if (publicLayers.has(l.name)) continue;
       await entries(unpacked(l.file), async (e) => {
         if (Date.now() > stop) failed("the image was not read in time");
+        if (pieces.files.length + links.length >= MAX_FILES) { tooMany = true; return; }
         const path = posix.join("/", Buffer.from(e.header.name).toString("utf8")), { type, linkname } = e.header;
         if ((type === "symlink" || type === "link") && linkname) links.push({ path, to: type === "link" ? posix.join("/", linkname) : posix.resolve(posix.dirname(path), linkname) });
         if (type !== "file" && type !== "contiguous-file") return;
         const [, folder, inside] = PACKAGE_FILE.exec(path) ?? [];
-        if (folder === undefined || inside !== "package.json") { await pieces.add(path, e as AsyncIterable<Buffer>); return; }
+        if (folder === undefined || inside !== "package.json" || (e.header.size ?? 0) > MAX_JSON) { await pieces.add(path, e as AsyncIterable<Buffer>); return; }
         const bytes = await body(e as AsyncIterable<Buffer>, MAX_JSON) ?? failed("a package.json is too long");
         const m = packageOf(bytes);
         if (m !== null) manifests.set(folder, m);
         await pieces.add(path, Readable.from([bytes]));
       });
     }
-    if (pieces.tooMuch) {
+    if (pieces.tooMuch || tooMany) {
       const big = (check: string): ScanResult => result(check, [{ rule: "image_too_large", file: CONFIG, line: null, object: null }]);
       return { image: big("F1-2"), bundle: big("F1-3") };
     }
-    await pieces.end();
+    await pieces.flush();
 
-    const { files, found } = pieces, served = bundleOf(files, links), named = files.filter((f) => f.names.size > 0 && served(f.path));
-    const known = await published([...new Set([...found.map((f) => files[f.file]!), ...named])], manifests, tools, timeoutMs);
+    const { files, hits, holders } = pieces, served = bundleOf(files, links), named = files.filter((f) => f.names !== null && served(f.path));
+    const suspects = new Set<Seen>(named);
+    for (const p of hits.keys()) for (const f of holders[p]!) suspects.add(files[f]!);
+    const known = await published([...suspects], manifests, tools, timeoutMs);
     // A value that a public package holds is public wherever the app's build copied it.
-    const publicValues = new Set(found.filter((f) => known.has(files[f.file]!)).map((f) => f.secret));
+    const publicValues = new Set<string>();
+    for (const [p, found] of hits) if (holders[p]!.some((f) => known.has(files[f]!))) for (const h of found.values()) publicValues.add(h.secret);
     const secrets = new Map<string, Finding>(), bundle = new Map<string, Finding>();
-    const put = (to: Map<string, Finding>, rule: string, file: string, name = ""): void => void to.set(`${rule} ${name} ${file}`, { rule, file, line: null, object: null, ...(name === "" ? {} : { name }) });
-    for (const f of found) {
-      const { path } = files[f.file]!;
-      if (publicValues.has(f.secret)) continue;
-      put(secrets, f.rule, path);
-      if (served(path)) put(bundle, f.rule, path);
+    const put = (to: Map<string, Finding>, rule: string, file: string, name = ""): void => { if (to.size < MAX_COUNT) to.set(`${rule} ${name} ${file}`, { rule, file, line: null, object: null, ...(name === "" ? {} : { name }) }); };
+    for (const [p, found] of hits) {
+      const left = [...found.values()].filter((h) => !publicValues.has(h.secret)), rules = new Set(left.map((h) => h.rule));
+      // Files of Next.js's own are judged by field; any other file that holds the same piece is not.
+      const others = new Set(left.filter((h) => h.rule !== "generic-api-key" || !nextKey(h.match)).map((h) => h.rule));
+      for (const f of holders[p]!) {
+        const { path } = files[f]!, shows = served(path);
+        for (const rule of NEXT_MANIFEST.test(path) && !shows ? others : rules) {
+          put(secrets, rule, path);
+          if (shows) put(bundle, rule, path);
+        }
+      }
     }
-    for (const f of named) if (!known.has(f)) for (const n of f.names) put(bundle, "server_env_name", f.path, n);
+    for (const f of named) if (!known.has(f)) for (const n of f.names!) put(bundle, "server_env_name", f.path, n);
     return { image: result("F1-2", [...secrets.values()]), bundle: result("F1-3", [...bundle.values()]) };
   } catch (e) {
     if (e instanceof ReadinessError) throw e;

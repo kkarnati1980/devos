@@ -2,10 +2,12 @@
 // no registry of images is needed, the gitleaks that CI pins, and the public npm registry.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { chmodSync, cpSync, createWriteStream, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { after, before, test } from "node:test";
+import { pack } from "tar-stream";
 import { install } from "../../../scripts/security/install-gitleaks.mjs";
 import { project, root } from "./project.mjs";
 import { imageScan } from "../dist/image-scan.js";
@@ -91,11 +93,12 @@ test("AT14: a server-only name in what the browser gets fails F1-3, and nowhere 
   const code = "export const u = process.env.DATABASE_URL;\n";
   const at = async (files, links) => { const r = (await scan(image(files, undefined, links))).bundle; return r.findings.map((f) => [f.rule, f.name, f.file]); };
   const hit = (f) => [["server_env_name", "DATABASE_URL", `/app/${f}`]];
-  for (const f of ["public/a.js", "dist/client/a.js", "build/static/js/a.js.map", ".next/static/chunks/a.js", ".output/public/_nuxt/a.js", "server/public/a.js", ".next/server/app/page.html"]) assert.deepEqual(await at({ [f]: code }), hit(f), f);
-  for (const f of ["src/db.js", "dist/server/a.js", ".next/server/app/a.js", "node_modules/a/index.js"]) assert.deepEqual(await at({ [f]: code, "dist/index.html": "<p>", ".next/server/app/index.html": "<p>" }), [], f);
+  for (const f of ["public/a.js", "dist/client/a.js", "build/static/js/a.js.map", ".next/static/chunks/a.js", ".output/public/_nuxt/a.js", "server/public/a.js", ".next/server/app/page.html", ".next/static/chunks/app/server/page.js", "public/server/a.js", "public/node_modules/v/a.js"]) assert.deepEqual(await at({ [f]: code }), hit(f), f);
+  for (const f of ["src/db.js", "dist/server/a.js", ".next/server/app/a.js", ".next/server/app/assets/page.js", ".next/server/app/client/route.js", "node_modules/a/index.js"]) assert.deepEqual(await at({ [f]: code, "dist/index.html": "<p>", ".next/server/app/index.html": "<p>" }), [], f);
   assert.deepEqual(await at({ "web/index.html": "<p>", "web/a.js": code }), hit("web/a.js"));
   assert.deepEqual(await at({ "index.html": "<p>", "package.json": "{}", "src/db.js": code }), [], "a build tool's source page");
   assert.deepEqual(await at({ "made/a.js": code }, { public: "made" }), hit("made/a.js"));
+  assert.deepEqual(await at({ "made/b/a.js": code, "x/y.js": code }, { "public/l": "../one", one: "two", two: "made/b" }), hit("made/b/a.js"), "links in a row");
   assert.deepEqual(await at({ "public/a.js": "process.env.NODE_ENV; PORT; VITE_NAME; MY_DATABASE_URL; DATABASE_URL_2;\n" }), []);
   for (const n of [5_994, 9_390, 9_399, 15_395]) assert.deepEqual(await at({ "public/a.js": `${" ".repeat(n)}DATABASE_URL_2;${" ".repeat(20_000)}` }), [], `${n}`);
   for (const n of [5_994, 9_390, 9_399, 15_395]) assert.deepEqual(await at({ "public/a.js": `${" ".repeat(n)}DATABASE_URL;${" ".repeat(20_000)}` }), hit("public/a.js"), `${n}`);
@@ -122,6 +125,52 @@ test("AT14: a file that is the npm registry's own is no finding; one changed byt
   const other = async (url, o) => (url.endsWith(".tgz") ? new Response("x") : fetch(url, o));
   assert.equal((await scan(image(files), {}, { fetch: other })).image.ok, false);
   await assert.rejects(scan(image(files), {}, { fetch: async () => new Response("", { status: 503 }) }), { code: "scan_failed" });
+});
+
+test("AT14: the keys that Next.js makes for each build are no finding in its own manifests, and are one anywhere else", async () => {
+  const hash = (s, as) => createHash("sha256").update(`s6 ${s}`).digest(as);
+  const keys = Array.from({ length: 12 }, (_, i) => ({ previewModeId: hash(i, "hex").slice(0, 32), previewModeSigningKey: hash(`a${i}`, "hex"), previewModeEncryptionKey: hash(`b${i}`, "hex") }));
+  const all = (make) => Object.fromEntries(keys.flatMap((k, i) => make(`app${i}`, k, hash(`c${i}`, "base64"))));
+  const own = all((d, k, e) => [[`${d}/.next/prerender-manifest.json`, JSON.stringify({ version: 4, preview: k })], [`${d}/.next/server/server-reference-manifest.json`, JSON.stringify({ node: {}, encryptionKey: e }, null, 2)], [`${d}/.next/server/server-reference-manifest.js`, `self.__RSC_SERVER_MANIFEST=${JSON.stringify(JSON.stringify({ encryptionKey: e }))}`]]);
+  assert.deepEqual((await scan(image(own))).image.findings, []);
+  const r = await scan(image(all((d, k, e) => [[`${d}/a.json`, JSON.stringify({ preview: k })], [`public/${d}/.next/prerender-manifest.json`, JSON.stringify({ preview: k, encryptionKey: e })]])));
+  for (const part of ["/a.json", "/app/public/"]) assert.ok(r.image.findings.some((f) => f.file.includes(part)), part);
+  assert.ok(r.bundle.findings.length > 0);
+  assert.deepEqual(said((await scan(image({ ".next/prerender-manifest.json": `${JSON.stringify({ preview: keys[0] })}\n${LINE}` }))).image), [[AWS, "/app/.next/prerender-manifest.json"]]);
+});
+
+/** A `docker` that gives one image with these entries in its layer, so that no build is needed for very many. */
+async function made(name, fill) {
+  const layer = pack(), file = join(root, `${name}.layer`), written = pipeline(layer, createWriteStream(file));
+  await fill((header, body) => new Promise((done, stop) => { layer.entry(header, body, (e) => (e ? stop(e) : done())); }));
+  layer.finalize();
+  await written;
+  const outer = pack(), blob = `blobs/sha256/${"a".repeat(64)}`;
+  outer.entry({ name: blob }, readFileSync(file));
+  outer.entry({ name: "c.json" }, "{}");
+  outer.entry({ name: "manifest.json" }, JSON.stringify([{ Config: "c.json", Layers: [blob] }]));
+  outer.finalize();
+  const tar = join(root, `${name}.tar`), docker = join(root, `${name}-docker`);
+  await pipeline(outer, createWriteStream(tar));
+  writeFileSync(docker, `#!/bin/sh\ncat ${tar}\n`);
+  chmodSync(docker, 0o755);
+  return { docker };
+}
+const ANY = `sha256:${"b".repeat(64)}`;
+
+test("AT14: very many links, or copies of a file full of findings, neither hold the scan up nor fill its memory", async () => {
+  const chain = await made("chain", async (put) => {
+    for (let i = 50_000; i > 0; i -= 1) await put({ name: `l/${i}`, type: "symlink", linkname: `/l/${i + 1}` });
+    await put({ name: "public/a", type: "symlink", linkname: "/l/1" });
+    await put({ name: "l/50001/a.js" }, "DATABASE_URL;\n");
+  });
+  const started = Date.now(), r = await scan(ANY, {}, chain);
+  assert.deepEqual(said(r.bundle), [["server_env_name", "/l/50001/a.js"]]);
+  assert.ok(Date.now() - started < 20_000, `${Date.now() - started} ms`);
+  const full = Array.from({ length: 300 }, (_, i) => `"${"AK"}${"IA"}${letters(16, i * 2 + 1)}"`).join("\n");
+  const copies = await made("copies", async (put) => { for (let i = 0; i < 20_000; i += 1) await put({ name: `d/${i}.txt` }, full); });
+  const c = await scan(ANY, {}, copies);
+  assert.deepEqual([c.image.ok, c.image.total >= 20_000, c.image.findings.length], [false, true, 200]);
 });
 
 test("a scan that could not run is no result, and an image with too much text is a finding", async () => {
