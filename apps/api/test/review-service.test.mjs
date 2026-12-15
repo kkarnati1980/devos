@@ -83,6 +83,18 @@ test("a run whose job was never added, or was lost, gets its job from the next t
   h.deps.forge.commit = bad;
   const out = await h.service.tick();
   assert.deepEqual([out.jobsChecked, out.failed, h.queue.jobs.size], [0, [`job ${runId}:review-forge_bad_commit`], 0]);
+  // The same for a run that a pause stopped at its send claim: it has events, and still its one call.
+  h.deps.forge.commit = commit;
+  await h.service.tick();
+  const claim = h.runs.claimSend.bind(h.runs);
+  h.runs.claimSend = async () => "paused";
+  assert.equal((await h.queue.deliver(key)).state, "delayed");
+  h.runs.claimSend = claim;
+  assert.ok((await h.runs.lastEventSeq(runId)) > 0);
+  h.queue.jobs.clear();
+  h.deps.forge.commit = bad;
+  assert.deepEqual((await h.service.tick()).failed, [`job ${runId}:review-forge_bad_commit`]);
+  assert.equal(h.queue.jobs.size, 0);
   h.deps.forge.commit = commit;
   await h.service.tick();
   await h.queue.deliver(key);
