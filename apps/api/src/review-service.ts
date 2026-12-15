@@ -2,7 +2,6 @@
 // jobs. It binds the step driver, the job handler, the Builder's answers and the card sweep to one queue and one log, and
 // owns four things none of them can: one PR's work runs one at a time, every port has a deadline, a started run always
 // has a job, and a message the scheduled tick would repeat is said once. It decides nothing itself.
-import type { DeadLetter, Delivered, KeyedJob, RunEvent } from "@devos/run-engine";
 import { parseReviewRequest } from "@devos/review";
 import { PR_NOT_OPEN, type DriverDeps, type PrRef, type ReviewRunRequest } from "./review-driver.js";
 import { recordBuilderResponses, syncReviewCards, type BuilderResponse, type SyncResult } from "./review-feedback.js";
@@ -10,6 +9,7 @@ import type { LogEntry, RunState } from "./review-log.js";
 import type { OpenRun, RunLimits } from "./review-log-store.js";
 import { NOT_CALLED } from "./review-run.js";
 import type { NoticeInput } from "./notify.js";
+import type { DeadLetter, Delivered, KeyedJob, RunEvent } from "./run-engine-port.js";
 import { advanceAndNotify, handleReviewJob, type Advanced, type ReviewWorkerDeps, type ReviewWorkerJob } from "./review-worker.js";
 
 /** What the service needs from M1.5's `KeyedQueue<ReviewWorkerJob>`. */
@@ -51,6 +51,7 @@ export interface ReviewServiceDeps {
   run: ReviewWorkerDeps["run"];
   /** The Opus tie-break port (c2-b-2b-3c). It bounds itself: a hung port would hold its PR. */
   tieBreak: ReviewWorkerDeps["tieBreak"];
+  settle: ReviewWorkerDeps["settle"];
   feed: ReviewWorkerDeps["feed"];
   limits: Readonly<Record<ReviewRunRequest["kind"], RunLimits>>;
   /** Deadline of one port call (default 10 s; ADR-0011 §9). */
@@ -270,7 +271,7 @@ export class ReviewService {
     const out = await this.inTurn(key, this.waitMs, async (): Promise<Delivered> => {
       let deferred = false;
       try {
-        const r = await handleReviewJob({ run: this.run, driver: this.driver, tieBreak: this.deps.tieBreak, save: (f) => job.save(f), feed: async (n) => { await this.say(n); this.remember(key, n); } }, job.data, job.delivery);
+        const r = await handleReviewJob({ run: this.run, driver: this.driver, tieBreak: this.deps.tieBreak, settle: this.deps.settle, save: (f) => job.save(f), feed: async (n) => { await this.say(n); this.remember(key, n); } }, job.data, job.delivery);
         deferred = r.status === "deferred";
         return r.status === "deferred" ? { deferMs: r.afterMs } : { done: true };
       } finally {
