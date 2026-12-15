@@ -30,6 +30,7 @@ COPY packages/run-engine/package.json packages/run-engine/
 COPY packages/shared/package.json packages/shared/
 COPY packages/teardown/package.json packages/teardown/
 COPY packages/tester/package.json packages/tester/
+COPY packages/selector/package.json packages/selector/
 RUN pnpm install --frozen-lockfile
 COPY apps apps
 COPY packages packages
