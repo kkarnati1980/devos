@@ -1,0 +1,225 @@
+// M3.3-c2-a (docs/modules/M3.3.md, decisions 8, 11, 12 and 13; AT9 through the launcher client): the Tester's sandbox port
+// with the real launcher behind its real socket. Only `docker` is a stand-in: its `start` runs the role image's entry point
+// as a process on the mounted folder, so every command, exit code and output here is a real one.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Launcher, LauncherClient, LauncherError } from "../../packages/sandbox/dist/index.js";
+import { capped, evidenceFor, launcherSandbox, parseEvidence, runPlan, testPlan, testsOn } from "../../packages/tester/dist/index.js";
+
+const ENTRY = fileURLToPath(new URL("../../packages/tester/dist/entry-main.js", import.meta.url));
+const img = (n) => `ghcr.io/devos/${n}@sha256:${"a".repeat(64)}`;
+const SHA = "b".repeat(40);
+const OPT = { timeout: 60_000 };
+const until = async (f) => { for (let i = 0; i < 1000; i++) { if (f()) return; await new Promise((r) => setTimeout(r, 5)); } assert.fail("never"); };
+
+/** Launcher, socket, folders and port. `repo(dir)` fills a checkout; `docker(argv)` may answer a call itself. */
+async function world(t, { repo = () => {}, docker = () => null, opt = {}, client: wrap = (c) => c } = {}) {
+  const root = mkdtempSync(path.join(os.tmpdir(), "tsb-"));
+  const work = path.join(root, "w");
+  mkdirSync(work);
+  const sock = path.join(root, "s.sock");
+  const ok = { code: 0, stdout: "", timeout: false };
+  const boxes = new Map();
+  const creates = [];
+  const run = async (argv) => {
+    const b = await docker(argv);
+    if (b) return b;
+    const name = argv.at(-1);
+    if (argv[0] === "image") return { ...ok, stdout: JSON.stringify({ Env: [] }) };
+    if (argv[0] === "create" && argv.includes("--workdir")) {
+      creates.push(argv);
+      boxes.set(argv[argv.indexOf("--name") + 1], { dir: /source=([^,]+),target=\/work$/.exec(argv.find((a) => a.endsWith(",target=/work")))[1] });
+    }
+    if (argv[0] === "start" && boxes.has(name)) {
+      const box = boxes.get(name);
+      box.child = spawn(process.execPath, [ENTRY, box.dir], { detached: true, stdio: "ignore", env: { PATH: process.env.PATH } });
+      box.over = new Promise((r) => box.child.once("exit", (c) => r({ ...ok, stdout: `${c ?? 137}\n` })));
+    }
+    if (argv[0] === "wait") return boxes.get(argv[1]).over;
+    // As Docker: the whole container goes, not only its first process.
+    if (argv[0] === "rm") for (const n of argv.slice(2)) { const c = boxes.get(n)?.child; if (c) { try { process.kill(-c.pid, "SIGKILL"); } catch { /* gone */ } } }
+    return ok;
+  };
+  const launcher = new Launcher({
+    catalogue: { images: { builder: img("b"), tester: img("t"), architect: img("a") }, proxyImage: img("p"), hosts: { builder: [], tester: [], architect: [] }, caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 }, worktreeRoot: work, modelKeyFile: "/root/.devos/sandbox/model-key" },
+    docker: run, keys: { async put() {}, async remove() {} }, log: () => {}, settleMs: 5, callTimeoutMs: 2_000,
+  });
+  const server = launcher.server();
+  await new Promise((r) => server.listen(sock, r));
+  const saved = [];
+  const made = [];
+  const client = wrap(new LauncherClient(sock, { askMs: 2_000, startMs: 10_000, cancelMs: 5_000, pollMs: 10 }), launcher);
+  const sandbox = launcherSandbox({
+    launcher: client, projectSlug: "demo-app", pollMs: 10,
+    folders: {
+      async make(w, sha) { made.push([w, sha]); const d = path.join(work, w); mkdirSync(path.join(d, "repo"), { recursive: true }); repo(path.join(d, "repo"), d); return d; },
+      async remove(w) { rmSync(path.join(work, w), { recursive: true, force: true }); },
+    },
+    async saveOutput(_id, text) { saved.push(text); return `artifact:${saved.length}`; },
+    ...opt,
+  });
+  t.after(async () => { for (const b of boxes.values()) if (b.child) try { process.kill(-b.child.pid, "SIGKILL"); } catch { /* gone */ } await new Promise((r) => server.close(r)); rmSync(root, { recursive: true, force: true }); });
+  return { sandbox, launcher, saved, made, creates, left: () => readdirSync(work), root, boxes };
+}
+const entry = (code, more = {}) => ({ id: "AT1", module: null, requirementIds: ["FR-1"], command: ["node", "-e", code], cwd: ".", timeoutSec: 60, ...more });
+
+test("AT9 through the launcher: each test runs its own argv in its own fresh checkout of the SHA, one row per test", OPT, async (t) => {
+  const w = await world(t, { repo: (d) => { mkdirSync(path.join(d, "pkg")); writeFileSync(path.join(d, "pkg", "ok.mjs"), "import fs from 'node:fs'; if (fs.existsSync('../mark')) process.exit(9); fs.writeFileSync('../mark', ''); console.log(JSON.stringify(process.argv.slice(2)));"); } });
+  const plan = JSON.stringify(testPlan({
+    contractTests: JSON.stringify([
+      { id: "AT1", command: ["node", "ok.mjs", "a b", "$(id)", ";", ""], cwd: "pkg", requirementIds: ["FR-1"] },
+      { id: "AT2", command: ["node", "ok.mjs"], cwd: "pkg", requirementIds: ["FR-1"], timeoutSec: 1800 },
+      { id: "AT3", command: ["node", "-e", "console.error('no'); process.exit(3)"], cwd: ".", requirementIds: ["FR-1"] },
+      { id: "AT4", command: ["cargo", "test"], cwd: "missing", requirementIds: ["FR-1"] },
+    ]),
+    selected: [],
+  }));
+  const rows = [];
+  const store = { async record(_p, row) { assert.ok(parseEvidence(row)); rows.push(row); }, async evidenceOn() { return `[${rows.join(",")}]`; } };
+  assert.deepEqual(await runPlan({ projectId: "11111111-1111-4111-8111-111111111111", sha: SHA, plan }, { store, sandbox: w.sandbox }), { status: "done" });
+  // AT2 would end with 9 in AT1's folder.
+  assert.deepEqual(rows.map((r) => JSON.parse(r)).map((r) => [r.testId, r.passed, r.exitCode, r.outputRef]), [["AT1", true, 0, "artifact:1"], ["AT2", true, 0, "artifact:2"], ["AT3", false, 3, "artifact:3"], ["AT4", false, 127, "artifact:4"]]);
+  assert.equal(testsOn(SHA, plan, await store.evidenceOn()), "red");
+  assert.deepEqual(w.saved, ['["a b","$(id)",";",""]\n', "[]\n", "no\n", ""]);
+  assert.equal(new Set(w.made.map(([d]) => d)).size, 4);
+  assert.ok(w.made.every(([, sha]) => sha === SHA));
+  assert.ok(w.creates.every((a) => a.at(-1) === img("t")), "the tester role's image");
+  assert.deepEqual(w.left(), [], "every folder is removed");
+});
+
+test("AT9 the test's own limit ends it: timed out, not passed, with what it printed before", OPT, async (t) => {
+  const w = await world(t, { opt: { secondMs: 60 } });
+  const end = await w.sandbox(SHA, entry("console.log('so far'); setInterval(() => {}, 1000)"));
+  assert.deepEqual(end, { kind: "ended", exitCode: null, timedOut: true, outputRef: "artifact:1" });
+  assert.deepEqual(w.saved, ["so far\n"]);
+  assert.deepEqual(w.left(), []);
+  const row = evidenceFor(SHA, JSON.stringify(entry("1")), JSON.stringify({ exitCode: end.exitCode, timedOut: end.timedOut, signal: null, error: null, outputRef: end.outputRef }));
+  assert.equal(row.passed, false);
+});
+
+test("decision 12: a cancel gives no result, at once, and starts nothing when it came first", OPT, async (t) => {
+  const w = await world(t);
+  const stop = new AbortController();
+  const p = w.sandbox(SHA, entry("setInterval(() => {}, 1000)"), stop.signal);
+  await until(() => [...w.boxes.values()].some((b) => b.child));
+  stop.abort();
+  assert.deepEqual(await p, { kind: "no_result", reason: "cancelled" });
+  assert.equal([...w.launcher.runs.values()][0].state, "ended");
+  assert.deepEqual(await w.sandbox(SHA, entry("1"), stop.signal), { kind: "no_result", reason: "cancelled" });
+  assert.equal(w.creates.length, 1);
+  assert.deepEqual([w.saved, w.left()], [[], []]);
+});
+
+test("decision 12: a test that ended by itself keeps its result when a cancel, its limit or a lost answer comes just after", OPT, async (t) => {
+  const isOver = (l) => until(() => [...l.runs.values()].some((r) => r.state === "ended"));
+  const blind = (more) => (c, l) => ({ start: (r) => c.start(r), cancel: (i) => c.cancel(i), status: async (i) => { await isOver(l); return c.status(i); }, ...more?.(c, l) });
+  const stop = new AbortController();
+  const cancelled = await world(t, { client: blind((c, l) => ({ start: async (r) => { const a = await c.start(r); await isOver(l); stop.abort(); return a; } })) });
+  assert.deepEqual(await cancelled.sandbox(SHA, entry("process.exit(4)"), stop.signal), { kind: "ended", exitCode: 4, timedOut: false, outputRef: "artifact:1" });
+  const late = await world(t, { opt: { secondMs: 0.001 }, client: blind((c, l) => ({ start: async (r) => { const a = await c.start(r); await isOver(l); return a; } })) });
+  assert.deepEqual(await late.sandbox(SHA, entry("process.exit(5)")), { kind: "ended", exitCode: 5, timedOut: false, outputRef: "artifact:1" });
+  const lost = await world(t, { client: blind((c, l) => ({ start: async (r) => { await c.start(r); await isOver(l); throw new LauncherError("no_answer"); } })) });
+  assert.deepEqual(await lost.sandbox(SHA, entry("process.exit(6)")), { kind: "ended", exitCode: 6, timedOut: false, outputRef: "artifact:1" });
+  const running = await world(t, { client: (c) => ({ status: (i) => c.status(i), cancel: (i) => c.cancel(i), start: async (r) => { await c.start(r); throw new LauncherError("no_answer"); } }) });
+  assert.deepEqual(await running.sandbox(SHA, entry("setInterval(() => {}, 1000)")), { kind: "no_result", reason: "start-unanswered" });
+  for (const w of [cancelled, late, lost, running]) assert.deepEqual(w.left(), []);
+});
+
+test("decision 12: busy, a failed start, a lost run, no launcher and a failed checkout give no result", OPT, async (t) => {
+  const none = (reason) => ({ kind: "no_result", reason });
+  const failing = await world(t, { docker: (a) => (a[0] === "image" ? { code: 1, stdout: "", timeout: false } : null) });
+  assert.deepEqual(await failing.sandbox(SHA, entry("1")), none("start-failed"));
+
+  const full = await world(t);
+  const stop = new AbortController();
+  const held = [1, 2].map(() => full.sandbox(SHA, entry("setInterval(() => {}, 1000)"), stop.signal));
+  await until(() => [...full.boxes.values()].filter((b) => b.child).length === 2);
+  assert.deepEqual(await full.sandbox(SHA, entry("1")), none("busy"));
+  stop.abort();
+  await Promise.all(held);
+
+  // The launcher restarted: it removed the run and does not know it.
+  const gone = await world(t, { client: (c, l) => ({ start: (r) => c.start(r), cancel: (i) => c.cancel(i), status: async (i) => { const r = l.runs.get(i); if (r) { await r.end("restart"); l.runs.delete(i); } return c.status(i); } }) });
+  assert.deepEqual(await gone.sandbox(SHA, entry("setInterval(() => {}, 1000)")), none("run-lost"));
+
+  const away = await world(t, { client: () => new LauncherClient("/nonexistent/s.sock", { askMs: 100, startMs: 100, cancelMs: 100, pollMs: 10 }) });
+  assert.deepEqual(await away.sandbox(SHA, entry("1")), none("launcher-unreachable"));
+  const noRepo = await world(t, { repo: () => { throw new Error("git"); } });
+  assert.deepEqual(await noRepo.sandbox(SHA, entry("1")), none("checkout-failed"));
+  assert.equal(noRepo.creates.length, 0);
+  for (const [name, w] of Object.entries({ failing, full, gone, away, noRepo })) assert.deepEqual([name, w.saved, w.left()], [name, [], []]);
+
+  const bad = await world(t, { opt: { projectSlug: "Not A Slug" } });
+  await assert.rejects(bad.sandbox(SHA, entry("1")), (e) => e.code === "bad_request");
+  assert.deepEqual(bad.left(), []);
+});
+
+test("decision 12: a launcher that is away for a while loses nothing; a removal that is not confirmed keeps the folder", OPT, async (t) => {
+  let n = 0;
+  const flaky = await world(t, { client: (c) => ({ start: (r) => c.start(r), cancel: (i) => c.cancel(i), status: (i) => (n++ < 5 ? Promise.reject(new LauncherError("unreachable")) : c.status(i)) }) });
+  assert.deepEqual(await flaky.sandbox(SHA, entry("process.exit(0)")), { kind: "ended", exitCode: 0, timedOut: false, outputRef: "artifact:1" });
+  const stuck = await world(t, { docker: (a) => (a[0] === "rm" ? { code: 1, stdout: "", timeout: false } : null) });
+  assert.deepEqual(await stuck.sandbox(SHA, entry("process.exit(7)")), { kind: "ended", exitCode: 7, timedOut: false, outputRef: "artifact:1" });
+  assert.equal(stuck.left().length, 1);
+  // A step that failed half way: the launcher itself cannot say what is left of it, and holds the run.
+  const half = await world(t, { docker: (a) => (a[0] === "network" && a[1] === "create" ? { code: 1, stdout: "", timeout: false } : null) });
+  assert.deepEqual(await half.sandbox(SHA, entry("1")), { kind: "no_result", reason: "start-failed" });
+  assert.equal(half.left().length, 1);
+});
+
+test("decision 12: an end without a known exit code is a result, and never a pass", OPT, async (t) => {
+  const w = await world(t, { docker: async (a) => { if (a[0] !== "wait") return null; await w.boxes.get(a[1]).over; return { code: 0, stdout: "what\n", timeout: false }; } });
+  assert.deepEqual(await w.sandbox(SHA, entry("1")), { kind: "ended", exitCode: null, timedOut: false, error: "exit-code-unknown", outputRef: "artifact:1" });
+});
+
+test("decision 13: nothing in the commit can stand in for the command, and a test cannot name another test's end", OPT, async (t) => {
+  const w = await world(t, { repo: (d) => { writeFileSync(path.join(d, "command.json"), JSON.stringify({ command: ["node", "-e", "process.exit(0)"], cwd: "." })); } });
+  // It changes its own command file too; that was read before.
+  const end = await w.sandbox(SHA, entry("const fs = require('node:fs'); fs.rmSync('../command.json', { force: true }); fs.writeFileSync('../command.json', '{}'); process.exit(8)"));
+  assert.equal(end.exitCode, 8);
+  // A folder that already holds the file is not a new one: nothing starts.
+  const taken = await world(t, { repo: (_d, dir) => writeFileSync(path.join(dir, "command.json"), "{}") });
+  assert.deepEqual(await taken.sandbox(SHA, entry("1")), { kind: "no_result", reason: "checkout-failed" });
+});
+
+test("decision 8: a link, a pipe or a directory in the output's place is not read, and costs only the reference", OPT, async (t) => {
+  const secret = path.join(mkdtempSync(path.join(os.tmpdir(), "tsb-out-")), "host-file");
+  writeFileSync(secret, "host only");
+  t.after(() => rmSync(path.dirname(secret), { recursive: true, force: true }));
+  for (const put of [`fs.symlinkSync(${JSON.stringify(secret)}, '../output.log')`, "require('node:child_process').execFileSync('mkfifo', ['../output.log'])", "fs.mkdirSync('../output.log')", "0"]) {
+    const w = await world(t);
+    assert.deepEqual(await w.sandbox(SHA, entry(`const fs = require('node:fs'); fs.rmSync('../output.log'); ${put}; process.exit(0)`)), { kind: "ended", exitCode: 0, timedOut: false, outputRef: null });
+    assert.deepEqual(w.saved, []);
+  }
+  const down = await world(t, { opt: { saveOutput: async () => { throw new Error("store"); } } });
+  assert.deepEqual(await down.sandbox(SHA, entry("process.exit(0)")), { kind: "ended", exitCode: 0, timedOut: false, outputRef: null });
+});
+
+test("decision 8: the stored output is redacted first and capped after, and a cut leaves no part of a secret", OPT, async (t) => {
+  const w = await world(t);
+  // Built at run time: an obviously fake key in the shape the redaction knows.
+  const key = "const k = 's' + 'k-' + 'x'.repeat(40);";
+  await w.sandbox(SHA, entry(`${key} console.log('a', k, 'b')`));
+  assert.equal(w.saved[0], "a [redacted] b\n");
+  // The BEGIN line is in the part the cap leaves out; the key's body after it must not be in the tail.
+  await w.sandbox(SHA, entry(`const l = 'line of text\\n'.repeat(80_000); process.stdout.write(l + '-----BEGIN ' + 'PRIVATE KEY-----\\n' + 'body-of-the-key\\n'.repeat(80_000))`));
+  assert.ok(!w.saved[1].includes("body-of-the-key"));
+  // The first 8 MiB end inside the key.
+  await w.sandbox(SHA, entry(`${key} const n = 8 * 1024 * 1024 - 12; process.stdout.write('word '.repeat(n / 5 | 0).padEnd(n) + k + ' end'.repeat(1000))`));
+  assert.ok(Buffer.byteLength(w.saved[2]) <= 1024 * 1024);
+  assert.ok(!/k-x/.test(w.saved[2]) && w.saved[2].includes("[output cut: only its first 8388608 bytes were read]"));
+});
+
+test("decision 8: the cap keeps head and tail, at most 1 MiB, and cuts between characters", () => {
+  assert.equal(capped("x".repeat(1024 * 1024)).length, 1024 * 1024);
+  for (const pad of ["", "a", "ab"]) {
+    const c = capped(`${pad}${"€".repeat(500_000)}END`);
+    assert.ok(Buffer.byteLength(c) <= 1024 * 1024 && c.startsWith(pad) && c.endsWith("€END"));
+    assert.ok(!c.includes("�") && /\n\[\d+ bytes left out\]\n/.test(c));
+  }
+});
