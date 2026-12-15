@@ -6,10 +6,8 @@ import { readFileSync, readdirSync } from "node:fs";
 const schema = readFileSync(new URL("../prisma/schema.prisma", import.meta.url), "utf8");
 const models = [...schema.matchAll(/^model (\w+) \{([\s\S]*?)^\}/gm)].map((m) => ({ name: m[1], body: m[2] }));
 
-test("51 models (31 core + 13 ADR-0006/0008/0009 + 1 M2.4 provision_step + 1 S4 isolation_stack + 3 ADR-0012 project_decision, queued_question, card_batch + 1 DEVOS-220 runner_watchdog_state + 1 M3.4 review_log), each mapped to a snake_case table", () => {
-  assert.equal(models.length, 51);
-test("52 models (31 core + 13 ADR-0006/0008/0009 + 1 M2.4 provision_step + 1 S4 isolation_stack + 3 ADR-0012 project_decision, queued_question, card_batch + 1 DEVOS-220 runner_watchdog_state + 2 M3.5 release_merge, release_plan), each mapped to a snake_case table", () => {
-  assert.equal(models.length, 52);
+test("53 models (31 core + 13 ADR-0006/0008/0009 + 1 M2.4 provision_step + 1 S4 isolation_stack + 3 ADR-0012 project_decision, queued_question, card_batch + 1 DEVOS-220 runner_watchdog_state + 2 M3.5 release_merge, release_plan), each mapped to a snake_case table", () => {
+  assert.equal(models.length, 53);
   for (const m of models) {
     const map = m.body.match(/@@map\("([a-z_]+)"\)/);
     assert.ok(map, `${m.name} has no @@map`);
