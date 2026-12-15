@@ -4,7 +4,7 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import http from "node:http";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -223,6 +223,12 @@ test("a secret is one private regular file, and the GitHub token is never in the
   const big = join(top, "big");
   writeFileSync(big, "x".repeat(5000), { mode: 0o600 });
   for (const f of [link, big, join(top, "keys")]) await assert.rejects(readSecret(f));
+  if (uid === 0) {
+    const theirs = join(top, "theirs");
+    writeFileSync(theirs, KEYS.github, { mode: 0o600 });
+    chownSync(theirs, 65534, 65534);
+    await assert.rejects(readSecret(theirs), /refused/, "a file the model's user owns is not the service's");
+  }
   const r = await githubRemote({ owner: "acme", token: async () => KEYS.github })("demo");
   assert.equal(r.url, "https://github.com/acme/devos-demo.git");
   assert.equal(r.env.GIT_CONFIG_VALUE_0, `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${KEYS.github}`).toString("base64")}`);

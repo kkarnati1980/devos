@@ -47,13 +47,13 @@ export function parseConfig(text: string): ReviewConfig {
 }
 
 const MAX_SECRET = 4096;
-/** One secret from its file: a regular file (no link), one line. Read at the moment of use, so a new key applies at once. */
+/** One secret from its file: a regular file (no link) of the service's own user, one line. Read at the moment of use, so a new key applies at once. */
 export async function readSecret(file: string): Promise<string> {
   const f = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const st = await f.stat();
-    // Others must not be able to read it: the model's user is one of them.
-    if (!st.isFile() || st.size > MAX_SECRET || (st.mode & 0o077) !== 0) throw new Error("review-secret-refused");
+    // The service's own, and closed to others: the model's user is one of them.
+    if (!st.isFile() || st.uid !== process.getuid?.() || st.size > MAX_SECRET || (st.mode & 0o077) !== 0) throw new Error("review-secret-refused");
     return (await f.readFile("latin1")).replace(/\r?\n$/, "");
   } finally { await f.close(); }
 }
