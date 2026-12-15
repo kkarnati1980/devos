@@ -227,3 +227,49 @@ test("a tie-break whose ruling could not decide (its round is not the newest tha
   assert.equal(out.blocked, "ruling_cannot_decide");
   assert.equal(x.queued.length, 0);
 });
+
+test("a run that ends while the driver is reading never lets a wrong review start (pre-review 15 Dec 2026)", async () => {
+  // Round 0 is disputed, B's review is running and the Builder has pushed C. B's run stores a disputed round and ends
+  // right after the driver's nth port call.
+  const before = { head: C, ci: null, rounds: [cr(A, { id: "F1", response: "disputed" })] };
+  const after = { ...before, rounds: [...before.rounds, cr(B, { id: "F2", response: "disputed" })] };
+  for (let n = 0; n <= 4; n++) {
+    const { deps, queued, keys } = harness(before);
+    let current = before;
+    let calls = 0;
+    keys.set("b-review", "active");
+    const end = () => { if (calls === n) { current = after; keys.set("b-review", "stored"); } };
+    const count = (f) => async (...a) => { const r = await f(...a); calls++; end(); return r; };
+    deps.history = count(async () => structuredClone(current));
+    deps.runState = count(deps.runState);
+    deps.prBusy = count(deps.prBusy);
+    end();
+    await advance(deps, PR);
+    assert.ok(queued.every((q) => q.req.kind === "tie-break"), `ended after ${n} calls`);
+    // Whatever the first call saw, the next one asks for the tie-break on B's round.
+    keys.set("b-review", "stored");
+    current = after;
+    await advance(deps, PR);
+    assert.deepEqual(queued.map((q) => [q.req.kind, q.req.head, q.req.tieBreak]), [["tie-break", B, { round: 1, findings: ["F2"] }]], `ended after ${n} calls`);
+  }
+});
+
+test("a decision whose run has ended or stored its verdict is never enqueued again", async () => {
+  for (const state of ["active", "stored", "ended"]) {
+    const { deps, queued, keys } = harness({ head: A, ci: null, rounds: [] });
+    const first = await advance(deps, PR);
+    assert.equal(queued.length, 1);
+    keys.set(first.jobKey, state);
+    assert.deepEqual(await advance(deps, PR), { step: "review", enqueued: false, jobKey: first.jobKey }, state);
+    assert.equal(queued.length, 1, state);
+  }
+});
+
+test("an error round after the disputed one does not stop the tie-break; the ruled round's index is part of its key", async () => {
+  const rounds = [cr(A, { id: "F1", response: "disputed" }), cr(B, { id: "F2", response: "disputed" }), { sha: B, verdict: "error", findings: [] }];
+  const { deps, queued } = harness({ head: B, ci: null, rounds });
+  assert.equal((await advance(deps, PR)).enqueued, true);
+  assert.deepEqual(queued[0].req.tieBreak, { round: 1, findings: ["F2"] });
+  const req = queued[0].req;
+  assert.notEqual(jobKeyOf(req), jobKeyOf({ ...req, tieBreak: { ...req.tieBreak, round: 3 } }));
+});

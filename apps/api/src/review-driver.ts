@@ -128,7 +128,10 @@ function tieBreakRound(h: ReviewHistory): number {
   throw new Error("review-driver-no_disputed_round");
 }
 
-/** True when a ruling on round `i` would decide the step (a2's `deciding`/`movedTieBreak`): `i` is the newest round that ran. */
+/**
+ * True when `i` is the newest round that ran, the only round whose ruling a2 ever reads. It reads it at once on that round's
+ * head or on a head not reviewed yet; when the head went back to an older reviewed commit, only once a new head arrives.
+ */
 function tieBreakCanDecide(h: ReviewHistory, i: number): boolean {
   let newest = h.rounds.length - 1;
   while (newest >= 0 && (h.rounds[newest] as Round).verdict === "error") newest--;
@@ -137,6 +140,10 @@ function tieBreakCanDecide(h: ReviewHistory, i: number): boolean {
 
 export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceResult> {
   const pr = checkPr(prIn);
+  // Asked before the history is read: a run that ends in between then blocks this call (the next one sees its round). Asked
+  // after it, the PR would read as free while the history still lacks that round, and a wrong paid review could start.
+  // Runs of a PR start only through `advance`, and its calls for one PR are serial, so none starts in between.
+  const busy = await deps.prBusy(pr);
   // One validated copy: `nextStep` and the driver read the same history, never a second read of the store.
   const h = parseHistory(await deps.history(pr));
   const step = nextStep(h);
@@ -168,7 +175,7 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
       return { step, enqueued: false, jobKey, blocked: "run_ended", card };
     }
     if (state !== null) return { step, enqueued: false, jobKey };
-    if (await deps.prBusy(pr)) return { step, enqueued: false, jobKey, blocked: "pr_busy" };
+    if (busy) return { step, enqueued: false, jobKey, blocked: "pr_busy" };
     if (step === "tie-break" && !tieBreakCanDecide(h, req.tieBreak?.round ?? -1)) {
       // a2 reads a ruling only on the newest round that ran, with no newer head reviewed since: a paid call on any other
       // round would decide nothing. Serial calls per PR keep this from happening; it is refused, never paid for.
@@ -191,7 +198,7 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
       const out = await ensureCard(deps, {
         gate: "decision", action: DISPUTE_CARD_ACTION, target: disputeTarget(pr, roundSha, tb.round, finding), projectId: pr.projectId,
         reason: `The reviewer and the builder disagree on review finding ${finding} of pull request ${pr.prNumber}. ` +
-          "An independent second reviewer agreed with the finding, and the builder still disputes it. Please decide: fix it, or accept the change as it is.",
+          "An independent second reviewer agreed with the finding, and the builder still disputes it. Approve to have the finding fixed; reject to accept the change as it is.",
         consequence: "The pull request does not merge until this is decided; other work carries on.",
       });
       // One refused card (e.g. M2.3's secret check on an odd finding id) never stops the cards after it.
