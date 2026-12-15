@@ -51,7 +51,7 @@ function harness({ answer = async () => ({ status: "verdict", verdict: PASS, usa
       cards: { list: async () => [], raiseCard: async () => ({}) },
     },
     tieBreak: tieBreak ?? (async () => { throw new Error("no tie-break expected"); }),
-    save: async (s) => { if (s.saved) h.saved.push(s.saved); else h.flags.push(s); },
+    save: async (s) => { if (s.saved) h.saved.push(s.saved); else if (s.pauseSaid) h.flags.push(s); },
     feed: async (n) => { h.feed.push(n); },
   };
   h.status = () => store.runs.get("run-1").status;
@@ -105,11 +105,10 @@ test("a paused project or a failed lookup defers the job with the run open and n
   g.deps.run.slugOf = async () => { throw new Error("db"); };
   assert.equal((await handleReviewJob(g.deps, makeJob())).reason, "lookup_failed");
   assert.equal(g.feed.length, 0, "a short outage is not news");
-  await handleReviewJob(g.deps, makeJob(), 2);
-  await handleReviewJob(g.deps, makeJob(), 3);
+  await deliver(g, 3);
   assert.match(g.feed[0].title, /Review delayed/);
   g.deps.run.slugOf = async () => "acme";
-  assert.equal((await handleReviewJob(g.deps, makeJob(), 4)).status, "succeeded");
+  assert.equal((await handleReviewJob(g.deps, makeJob(), 5)).status, "succeeded");
   assert.equal(g.calls.length, 1);
 });
 
@@ -159,18 +158,51 @@ test("a pause the send claim refused leaves the run running; the job comes back 
   assert.equal(h.calls.length, 1);
 });
 
-test("a driver that fails after the run ended defers the job, so the next step is not lost; it is said when it goes on", async () => {
-  for (const answer of [undefined, async () => ({ status: "error", reason: "timeout" })]) {
-    const h = harness({ answer, history: new Error("db") });
-    for (const n of [1, 2]) assert.equal((await handleReviewJob(h.deps, makeJob(), n)).reason, "review-driver_failed");
-    assert.equal(h.feed.length, 0);
-    await handleReviewJob(h.deps, makeJob(), 3);
-    assert.match(h.feed[0].title, /Review delayed/);
-    h.history = PASSED;
-    if (answer) await assert.rejects(handleReviewJob(h.deps, makeJob(), 4), unrecoverable);
-    else assert.equal((await handleReviewJob(h.deps, makeJob(), 4)).next.step, "wait-ci");
-    assert.equal(h.calls.length, 1);
+/** Delivers a job as the queue does: each delivery carries the fields earlier ones saved. Returns the last result. */
+async function deliver(h, times, job = makeJob(), from = 1) {
+  const data = { ...job };
+  h.deps.save = async (f) => { Object.assign(data, f); };
+  let out;
+  for (let n = from; n < from + times; n++) {
+    try { out = await handleReviewJob(h.deps, data, n); } catch (e) { out = e; }
+    if (out.status !== "deferred") break;
   }
+  return { out, data };
+}
+
+test("a driver that fails after the run ended is tried 3 times, then the job ends as its run did and the feed names both", async () => {
+  for (const answer of [undefined, async () => ({ status: "error", reason: "timeout" })]) {
+    const h = harness({ answer, history: Object.assign(new Error("x"), { code: "review-log-inconsistent" }) });
+    const two = await deliver(h, 2);
+    assert.deepEqual([two.out.status, two.out.reason, h.feed.length], ["deferred", "review-log-inconsistent", 0]);
+    const { out } = await deliver(h, 10, two.data, 3);
+    assert.equal(h.advances.length, 3);
+    assert.match(h.feed[0].body, /driver stopped with review-log-inconsistent/);
+    if (answer) { assert.ok(unrecoverable(out)); assert.match(h.feed[1].body, /ended with review-timeout/); }
+    else assert.deepEqual([["succeeded", "already_finished"].includes(out.status), out.next], [true, { error: "review-log-inconsistent" }]);
+    assert.equal(h.calls.length, 1);
+    // A driver that comes back in time decides the next step.
+    const g = harness({ answer, history: new Error("db") });
+    const { data } = await deliver(g, 1);
+    g.history = PASSED;
+    const ok = (await deliver(g, 1, data, 2)).out;
+    if (answer) assert.ok(unrecoverable(ok)); else assert.equal(ok.next.step, "wait-ci");
+    assert.equal(g.advances.length, 2);
+  }
+});
+
+test("a long pause never uses up the delay notice: what goes wrong after the resume is still said, once", async () => {
+  const h = harness();
+  await h.store.pauseProject(P, "budget");
+  const paused = await deliver(h, 5);
+  assert.equal(h.feed.length, 1);
+  h.store.paused.delete(P);
+  h.deps.run.slugOf = async () => { throw new Error("db"); };
+  const { data } = await deliver(h, 2, paused.data, 6);
+  assert.equal(h.feed.length, 1);
+  await deliver(h, 10, data, 8);
+  assert.equal(h.feed.length, 2);
+  assert.match(h.feed[1].body, /could not be finished yet \(lookup_failed\)/);
 });
 
 test("a row that cannot be read after the run counts as open; a throw from the run or the port is deferred too", async () => {
@@ -278,6 +310,16 @@ test("a job that contradicts itself is refused before any call and its unstarted
   const foreign = harness({ project: OTHER });
   await assert.rejects(handleReviewJob(foreign.deps, makeJob({ jobKey: "0".repeat(64) })), unrecoverable);
   assert.equal(foreign.status(), "queued");
+  assert.match(foreign.feed[0].body, /not found in this project/);
+  // A PR the driver could never advance is refused before a call is paid for, even under its own key.
+  const zero = harness();
+  await assert.rejects(handleReviewJob(zero.deps, makeJob({ req: { prNumber: 0 } })), unrecoverable);
+  assert.deepEqual([zero.calls.length, zero.status()], [0, "failed"]);
+  // A refusal that cannot end the run comes back, and says so when that goes on.
+  const down = harness();
+  down.store.loadRun = async () => { throw new Error("db"); };
+  assert.equal((await deliver(down, 6, makeJob({ jobKey: "x" }))).out.status, "deferred");
+  assert.equal(down.feed.length, 1);
   // A bad PR number still ends its own unstarted run.
   const nr = harness();
   await assert.rejects(handleReviewJob(nr.deps, { ...makeJob(), req: { ...makeJob().req, prNumber: "7" } }), unrecoverable);

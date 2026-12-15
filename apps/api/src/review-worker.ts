@@ -21,6 +21,10 @@ export interface ReviewWorkerJob {
   saved?: { unstored: Unstored };
   /** Written by an earlier delivery (`save`): the feed already says that this run waits for a paused project. */
   pauseSaid?: boolean;
+  /** Written by earlier deliveries (`save`): how often the run was deferred for anything but a pause, up to DEFER_NOTICE_AT. */
+  deferrals?: number;
+  /** Written by earlier deliveries (`save`): how often the driver failed after this run had ended. */
+  driverFailures?: number;
   /** Set only by KK's dead-letter retry (c2-a: an ended run's refused verdict is stored on such a job alone). */
   storeRetry?: boolean;
 }
@@ -34,7 +38,7 @@ export interface ReviewWorkerDeps {
   /** The Opus tie-break run (c2-b-2b-3). Like `runReview` it must be safe to deliver again: at most one call per run, ever. */
   tieBreak(job: ReviewRunJob, req: ReviewRunRequest): Promise<TieBreakResult>;
   /** Merges these fields into this job's data (BullMQ `job.updateData`), so the next delivery carries them. */
-  save(fields: Pick<ReviewWorkerJob, "saved" | "pauseSaid">): Promise<void>;
+  save(fields: Pick<ReviewWorkerJob, "saved" | "pauseSaid" | "deferrals" | "driverFailures">): Promise<void>;
   /** M2.4's feed (kind `info`). A failed write is counted, never thrown. */
   feed(notice: NoticeInput): Promise<void>;
 }
@@ -43,7 +47,7 @@ export interface Advanced { next: AdvanceResult | { error: string }; feedErrors:
 
 /**
  * A job that is done returns; a run that ended in an error throws BullMQ's `UnrecoverableError` (KK's dead-letter view).
- * `deferred`: the run's row is still open, so the job must come back. The queue wiring moves the job to delayed for `afterMs`
+ * `deferred`: the run's row is still open, or the PR's next step could not be decided yet, so the job must come back. The queue wiring moves the job to delayed for `afterMs`
  * without using up an attempt (BullMQ `moveToDelayed` and `DelayedError`): coming back never costs a second call.
  */
 export type WorkerOutcome =
@@ -53,11 +57,14 @@ export type WorkerOutcome =
   | ({ status: "recovered" } & Advanced)
   | { status: "deferred"; reason: string; afterMs: number; feedErrors: number };
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 /** The longest a deferred job waits before it is tried again. */
 export const DEFER_MAX_MS = 15 * 60_000;
-/** The delivery that first tells a person a run keeps being deferred (earlier ones are ordinary short outages). */
+/** The deferral (pauses not counted) that tells a person a run keeps being delayed; earlier ones are ordinary short outages. */
 export const DEFER_NOTICE_AT = 3;
+/** After an ended run the driver is tried this often; then the job ends as its run did, and the scheduled tick advances the PR. */
+export const DRIVER_TRIES = 3;
 
 /** c2-a's resume lease, doubled per delivery up to the cap. */
 export const deferMs = (delivery: number): number => Math.min(RESUME_LEASE_MS * 2 ** Math.min(Math.max(delivery, 1) - 1, 10), DEFER_MAX_MS);
@@ -87,7 +94,7 @@ const BLOCKED: Readonly<Record<string, string>> = {
 
 function noticesFor(pr: PrRef, next: AdvanceResult | { error: string }): NoticeInput[] {
   const name = `pull request ${pr.prNumber}`;
-  if ("error" in next) return [notice(pr, `Review step could not be decided for ${name}`, `The review driver stopped with ${next.error}. The next review event tries again.`)];
+  if ("error" in next) return [notice(pr, `Review step could not be decided for ${name}`, `The review driver stopped with ${next.error}. The next review event or the scheduled check tries again.`)];
   const out: NoticeInput[] = [];
   if ("blocked" in next) {
     out.push(notice(pr, `Review waits for ${name}`, `The ${next.step} of ${name} was not started: ${BLOCKED[next.blocked] ?? code(next.blocked)}.`));
@@ -132,6 +139,8 @@ function jobFault(j: ReviewWorkerJob): string | null {
   if (typeof j.jobKey !== "string" || !HEX64.test(j.jobKey) || !j.req || typeof j.req !== "object" || (j.req.kind !== "review" && j.req.kind !== "tie-break")) return "review-worker-bad_job";
   let key: string;
   try { key = jobKeyOf(j.req); } catch { return "review-worker-bad_job"; }
+  // The driver's own rule (`checkPr`), asked before a call is paid for a PR it could never advance.
+  if (!UUID.test(j.req.projectId) || !Number.isSafeInteger(j.req.prNumber) || j.req.prNumber < 1) return "review-worker-bad_pr";
   if (key !== j.jobKey) return "review-worker-key_mismatch";
   if (j.req.kind === "review") {
     // The call reviews and stores `request.head`, so it must be the head the key names. c2-a checks the rest of it.
@@ -155,7 +164,7 @@ async function rowState(deps: ReviewWorkerDeps, job: ReviewWorkerJob): Promise<"
 
 async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: number, reason: string, extra: readonly NoticeInput[] = []): Promise<WorkerOutcome> {
   const out = [...extra];
-  const name = `pull request ${job.req.prNumber}`;
+  const name = Number.isSafeInteger(job.req.prNumber) ? `pull request ${job.req.prNumber}` : "a pull request";
   let feedErrors = 0;
   if (reason === "paused") {
     if (job.pauseSaid !== true) {
@@ -163,8 +172,11 @@ async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: num
       // Not remembered: it is said again, which is better than never.
       if (feedErrors === 0) { try { await deps.save({ pauseSaid: true }); } catch { /* said again by the next delivery */ } }
     }
-  } else if (delivery === DEFER_NOTICE_AT) {
-    out.push(notice(job.req, `Review delayed for ${name}`, `Run ${job.runId} could not be finished yet (${code(reason)}) and keeps being tried. Trying again costs nothing.`));
+  } else if ((job.deferrals ?? 0) < DEFER_NOTICE_AT) {
+    const n = (job.deferrals ?? 0) + 1;
+    if (n === DEFER_NOTICE_AT) feedErrors = await write(deps, [notice(job.req, `Review delayed for ${name}`, `Run ${job.runId} could not be finished yet (${code(reason)}) and keeps being tried. Trying again costs nothing.`)]);
+    // Counted in the job, so deliveries spent on a pause never use the notice up; a notice that was not written is not counted.
+    if (feedErrors === 0) { try { await deps.save({ deferrals: n }); } catch { /* counted by the next delivery */ } }
   }
   return { status: "deferred", reason, afterMs: deferMs(delivery), feedErrors: feedErrors + (await write(deps, out)) };
 }
@@ -177,7 +189,7 @@ async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: num
  * 4. One exit rule: while the run's row is open the job is deferred, never completed or failed. A completed job is never
  *    delivered again, and an open row keeps the PR busy for good.
  * 5. Once the row has ended, the PR is advanced and the feed is written; then a failure is settled for good. A driver that
- *    fails defers the job too, so the PR's next step never waits for an unrelated event.
+ *    fails defers the job first, DRIVER_TRIES times in all; it never keeps an ended run's failure from being settled.
  */
 export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown, delivery = 1): Promise<WorkerOutcome> {
   const job = raw as ReviewWorkerJob;
@@ -210,13 +222,17 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown, deli
   if (result.status === "failed" && result.reason === "review-bad_estimate") return defer(deps, job, delivery, result.reason);
   // Rule 4, asked of the row itself and not of the result: a run refused for the worker's own bad settings is open too.
   if ((await rowState(deps, job)) !== "ended") return defer(deps, job, delivery, result.status === "failed" ? result.reason : "review-row_open");
-  const advanced = async (): Promise<Advanced | { error: string }> => {
+  const advanced = async (): Promise<Advanced | WorkerOutcome> => {
     const a = await advanceAndNotify(deps, pr, false);
-    return "error" in a.next ? a.next : a;
+    if (!("error" in a.next)) return a;
+    const n = (job.driverFailures ?? 0) + 1;
+    if (n >= DRIVER_TRIES) return { next: a.next, feedErrors: await write(deps, noticesFor(pr, a.next)) };
+    try { await deps.save({ driverFailures: n }); } catch { /* counted by the next delivery */ }
+    return { status: "deferred", reason: a.next.error, afterMs: deferMs(delivery), feedErrors: 0 };
   };
   if (result.status === "succeeded") {
     const a = await advanced();
-    return "error" in a ? defer(deps, job, delivery, a.error) : { status: "succeeded", storeErrors: result.storeErrors, ...a };
+    return "status" in a ? a : { status: "succeeded", storeErrors: result.storeErrors, ...a };
   }
 
   // The log lost the paid verdict (billed as interrupted) but the job kept it. A verdict the store refused stays in the
@@ -227,16 +243,16 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown, deli
     if (stored === null) return defer(deps, job, delivery, "review-store_failed");
     if (stored) {
       const a = await advanced();
-      return "error" in a ? defer(deps, job, delivery, a.error) : { status: "recovered", ...a };
+      return "status" in a ? a : { status: "recovered", ...a };
     }
     // Refused: the job fails with the verdict still in its data, for KK's retry.
     const a = await advanced();
-    if ("error" in a) return defer(deps, job, delivery, a.error);
+    if ("status" in a) return a;
     await write(deps, [notice(pr, `Paid review verdict not stored for pull request ${req.prNumber}`, `Run ${runId}: the verdict store refused the verdict kept in this job. It stays in the job.`)]);
     return failForGood(runId, "provider_error");
   }
   const a = await advanced();
-  if ("error" in a) return defer(deps, job, delivery, a.error);
+  if ("status" in a) return a;
   if (result.status === "already_finished") return { status: "already_finished", runStatus: result.runStatus, ...a };
   const why = result.reason === INTERRUPTED ? "its worker stopped before the outcome was recorded; a verdict that was stored still counts" : "it is not retried automatically";
   await write(deps, [notice(pr, `Review run failed for pull request ${req.prNumber}`, `Run ${runId} (${req.kind}) ended with ${code(result.reason)}; ${why}.`)]);
@@ -252,16 +268,17 @@ async function refuseJob(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery:
   if (typeof projectId !== "string") return failForGood(job.runId, "missing_input");
   const named = typeof prNumber === "number" && Number.isSafeInteger(prNumber) ? ` for pull request ${prNumber}` : "";
   const pr: PrRef = { projectId, prNumber: named ? (prNumber as number) : 0 };
-  let started = false;
+  let state = "Its run was not found in this project and is left as it is.";
   try {
     const row = await deps.run.store.loadRun(job.runId);
     if (row && row.projectId === projectId) {
-      started = (await deps.run.store.lastEventSeq(job.runId)) > 0;
-      if (!started) await deps.run.store.finishOpenRun(job.runId, "failed", 0, fault);
+      state = "The run had already started and is left as it is.";
+      if ((await deps.run.store.lastEventSeq(job.runId)) === 0) {
+        await deps.run.store.finishOpenRun(job.runId, "failed", 0, fault);
+        state = "The run never started, so nothing was spent.";
+      }
     }
-  } catch {
-    return { status: "deferred", reason: fault, afterMs: deferMs(delivery), feedErrors: 0 };
-  }
-  await write(deps, [notice(pr, `Review job refused${named}`, `A job for run ${job.runId} was refused (${fault}) and called nothing. ${started ? "The run had already started and is left as it is." : "The run never started, so nothing was spent."}`)]);
+  } catch { return defer(deps, job, delivery, fault); }
+  await write(deps, [notice(pr, `Review job refused${named}`, `A job for run ${job.runId} was refused (${fault}) and called nothing. ${state}`)]);
   return failForGood(job.runId, "missing_input");
 }
