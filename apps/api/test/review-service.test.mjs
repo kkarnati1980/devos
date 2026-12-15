@@ -1,0 +1,237 @@
+// M3.4-c2-b-2b-3b (docs/modules/M3.4.md, "Decisions made while building c2-b-2b-3b"): the queue wiring. One PR's work
+// runs one at a time, a started run always gets its job, every port has a deadline, and the tick never repeats a message.
+// The same wiring over a real Redis queue is in test-db/review-service.test.mjs.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { DISPUTE_CARD_ACTION, TIEBREAK_FAILED_ACTION } from "../dist/review-driver.js";
+import { MARKER_LEASE_MS } from "../dist/review-run.js";
+import { ReviewService, TURN_DEFER_MS } from "../dist/review-service.js";
+import { P, PR, changes, harness, keyOf, pass, sha, tick, until } from "./review-service-harness.mjs";
+
+/** Starts the service with its first tick done. */
+async function started(over, before = () => {}) {
+  const h = harness(over);
+  before(h);
+  h.service.start();
+  await h.service.tick();
+  return h;
+}
+
+test("AT10 wiring: from an open PR to two disputed rounds, the third paid call is the tie-break, never a third review", async () => {
+  const asked = [];
+  const h = await started({ tieBreak: async (job, req) => { asked.push(req); await h.runs.finishOpenRun(job.runId, "failed", 0, "x"); return { status: "failed", reason: "review-timeout", errorType: "timeout" }; } });
+  h.answer = (r) => changes(r.head, 2);
+  // The first tick found the open PR and started its review: the run, its log entry and its job.
+  assert.equal(h.queue.jobs.size, 1);
+  const first = h.reviewKey();
+  assert.deepEqual(h.queue.jobs.get(first).data.request, { base: sha("0"), head: sha("a"), contract: "docs/modules/M1.md", kind: "review" });
+  assert.equal((await h.queue.deliver(first)).state, "done");
+  assert.deepEqual(await h.service.answers(PR, ["F1", "F2"].map((f) => ({ kind: "response", round: 0, finding: f, response: "disputed" }))), { recorded: ["inserted", "inserted"] });
+  h.forge.head = sha("b");
+  const next = await h.service.prChanged(PR);
+  assert.deepEqual([next.next.step, next.next.enqueued], ["review", true]);
+  assert.equal((await h.queue.deliver(next.next.jobKey)).state, "done");
+  assert.equal(h.calls.length, 2);
+  await h.service.answers(PR, ["F1", "F2"].map((f) => ({ kind: "response", round: 1, finding: f, response: "disputed" })));
+  h.forge.head = sha("c");
+  await h.service.prChanged(PR);
+  const last = h.keys().at(-1);
+  assert.equal(h.queue.jobs.get(last).data.req.kind, "tie-break");
+  assert.equal(h.queue.jobs.get(last).data.request, null);
+  assert.equal((await h.queue.deliver(last)).state, "failed");
+  assert.deepEqual(asked.map((r) => r.tieBreak), [{ round: 1, findings: ["F1", "F2"] }]);
+  assert.equal(h.calls.length, 2, "no third review was bought");
+  assert.equal((await h.cardStore.list({ action: TIEBREAK_FAILED_ACTION })).length, 1);
+  // Every run's task ended with it.
+  assert.deepEqual([...h.tasks.values()], ["done", "done", "failed"]);
+  await h.service.stop();
+  assert.equal(h.queue.closed, true);
+});
+
+test("a run whose job was never added, or was lost, gets its job from the next tick, under the same id and for the same run", async () => {
+  const h = await started({}, (x) => { x.queue.addError = new Error("redis down"); });
+  const [key] = h.keys();
+  assert.equal(h.queue.jobs.size, 0);
+  assert.match(h.feed[0].body, /review-queue_failed/);
+  h.queue.addError = null;
+  assert.equal((await h.service.tick()).readded, 1);
+  const runId = h.queue.jobs.get(key).data.runId;
+  assert.deepEqual([...h.runs.runs.keys()], [runId]);
+  // Redis loses the job after the call was paid: the job that comes back answers from the run's log.
+  h.queue.jobs.clear();
+  await h.service.tick();
+  await h.queue.deliver(key);
+  h.queue.jobs.clear();
+  await h.service.tick();
+  assert.equal(h.queue.jobs.size, 0, "an ended run gets no job");
+  assert.equal(h.calls.length, 1);
+});
+
+test("one PR at a time: answers, events and the tick wait for or skip a PR whose job has the turn; another PR is not held up", async () => {
+  let release;
+  const h = await started({});
+  h.answer = (r) => new Promise((res) => { release = () => res(pass(r.head)); });
+  const running = h.queue.deliver(h.reviewKey());
+  await until(() => h.calls.length === 1);
+  const before = h.order.length;
+  assert.deepEqual(await h.service.answers(PR, [{ kind: "response", round: 0, finding: "F1", response: "disputed" }]), { refused: "review-service-busy" });
+  assert.deepEqual(await h.service.prChanged(PR), { busy: true });
+  const t = await h.service.tick();
+  assert.equal(t.advanced, 0);
+  assert.equal(h.order.length, before, "nobody read the PR's history meanwhile");
+  const other = { projectId: P, prNumber: 8 };
+  assert.equal((await h.service.prChanged(other)).next.enqueued, true);
+  // A second job of the same PR comes back later, at no cost.
+  h.queue.jobs.set("twin", { data: h.queue.jobs.get(h.reviewKey()).data, state: "waiting", delivery: 0 });
+  const twin = await h.queue.deliver("twin");
+  assert.deepEqual([twin.state, twin.deferMs], ["delayed", TURN_DEFER_MS]);
+  // A caller that still waits when the turn ends gets it.
+  const waiting = h.service.prChanged(PR);
+  release();
+  assert.equal((await running).state, "done");
+  assert.equal((await waiting).next.step, "wait-ci");
+  assert.equal(h.calls.length, 1);
+});
+
+test("a port that hangs ends at its deadline: the feed says which, the tick goes on, and the PR is asked again later", async () => {
+  let hang = true;
+  const h = await started({ forge: { current: () => (hang ? new Promise(() => {}) : Promise.resolve({ head: sha("a"), ci: null })) } });
+  assert.equal(h.queue.jobs.size, 0);
+  assert.match(h.feed[0].body, /review-forge_timeout/);
+  hang = false;
+  await h.service.tick();
+  assert.equal(h.queue.jobs.size, 1);
+  // A forge error's own text never reaches the feed.
+  const bad = await started({ forge: { current: async () => { throw new Error("token ghp_secret"); }, openPrs: async () => [PR] } });
+  assert.match(bad.feed[0].body, /review-forge_failed/);
+  assert.ok(!JSON.stringify(bad.feed).includes("ghp_"));
+});
+
+test("a verdict store that hangs past its deadline never buys a second review: the verdict is stored once the store is back", async () => {
+  let down = true;
+  let clock = 0;
+  const h = harness();
+  const { record, verdictAt } = h.deps.run;
+  h.deps.run.now = () => Date.now() + clock;
+  h.deps.run.record = (r) => (down ? Promise.reject(new Error("down")) : record(r));
+  h.deps.run.verdictAt = (...a) => (down ? new Promise(() => {}) : verdictAt(...a));
+  const s = new ReviewService(h.deps);
+  s.start();
+  await s.tick();
+  const key = h.reviewKey();
+  assert.equal((await h.queue.deliver(key)).state, "delayed");
+  assert.equal(h.verdicts.size, 0);
+  down = false;
+  clock = MARKER_LEASE_MS + 1;
+  assert.equal((await h.queue.deliver(key)).state, "done");
+  assert.equal(h.verdicts.size, 1);
+  assert.equal(h.calls.length, 1);
+});
+
+test("the tick says a lasting state once, says it again only after it had gone away, and repeats what could not be written", async () => {
+  const h = await started({ log: { prBusy: async () => true } });
+  const said = () => h.feed.length;
+  assert.equal(said(), 1);
+  assert.match(h.feed[0].body, /another review of it is still running/);
+  await h.service.tick();
+  assert.equal(said(), 1);
+  h.log.prBusy = async () => false;
+  h.open = [PR, { projectId: P, prNumber: 9 }];
+  h.log.runState = async () => "active";
+  await h.service.tick();
+  h.log.prBusy = async () => true;
+  h.log.runState = async () => null;
+  h.deps.feed = async () => { throw new Error("feed down"); };
+  await h.service.tick();
+  assert.equal(said(), 1);
+  h.deps.feed = async (n) => { h.feed.push(n); };
+  await h.service.tick();
+  assert.equal(said(), 3);
+});
+
+test("the tick goes on past a step that fails, says which one, and runs one at a time", async () => {
+  const h = await started({});
+  h.log.openRuns = async () => { throw Object.assign(new Error("secret text"), { code: "P1001" }); };
+  h.open = [{ projectId: P, prNumber: 9 }];
+  const [a, b] = [h.service.tick(), h.service.tick()];
+  assert.equal(a, b);
+  const out = await a;
+  assert.deepEqual(out.failed, ["open runs:failed"]);
+  assert.equal(out.advanced, 1);
+  assert.match(h.feed.at(-1).body, /"open runs".*failed/);
+  assert.ok(!JSON.stringify(h.feed).includes("secret text"));
+  // A log that cannot be read back is reported for its own PR.
+  h.log.openRuns = async () => ({ runs: [], failed: [PR], truncated: true });
+  const next = await h.service.tick();
+  assert.deepEqual(next.failed, [`log ${keyOf(PR)}`]);
+  assert.ok(h.feed.some((n) => n.projectId === P && /could not be read back/.test(n.body)));
+  assert.ok(h.feed.some((n) => /oldest 1 open review runs/.test(n.body)));
+});
+
+test("a run start that the log refuses is asked once more, and nothing is added for the refused one", async () => {
+  const h = harness();
+  const real = h.log.startRun;
+  let refuse = 1;
+  h.log.startRun = async (...a) => { if (refuse-- > 0) throw Object.assign(new Error("x"), { code: "review-log-conflict" }); return real(...a); };
+  assert.equal((await h.service.prChanged(PR)).next.enqueued, true);
+  assert.equal(h.feed.length, 0);
+  assert.equal(h.queue.jobs.size, 1);
+});
+
+test("a forge that cannot name the commit starts nothing: no run, no log entry, no job", async () => {
+  const h = harness({ forge: { commit: async () => { throw new Error("gone"); } } });
+  assert.deepEqual((await h.service.prChanged(PR)).next, { error: "review-forge_failed" });
+  assert.deepEqual([h.runs.runs.size, h.entries.size, h.queue.jobs.size], [0, 0, 0]);
+});
+
+test("KK's retry runs a failed job with a store retry and fresh counts; it never buys a second review", async () => {
+  const h = await started({});
+  h.answer = () => ({ status: "error", reason: "timeout" });
+  const key = h.reviewKey();
+  assert.equal(await h.service.retry(key), false, "only a failed job");
+  assert.equal((await h.queue.deliver(key)).state, "failed");
+  assert.deepEqual((await h.service.deadLetters()).map((d) => d.jobId), [key]);
+  Object.assign(h.queue.jobs.get(key).data, { deferrals: 3, driverFailures: 3, pauseSaid: true });
+  const { runId, jobKey, req, request } = h.queue.jobs.get(key).data;
+  assert.equal(await h.service.retry(key), true);
+  assert.deepEqual(h.queue.jobs.get(key).data, { runId, jobKey, req, request, storeRetry: true });
+  assert.equal((await h.queue.deliver(key)).state, "failed");
+  assert.equal(h.calls.length, 1);
+});
+
+test("KK's answer on a dispute card is written and acted on by the tick, once per PR and tick", async () => {
+  const h = await started({}, (x) => { x.answer = (r) => changes(r.head); });
+  for (const head of ["a", "b"]) {
+    h.forge.head = sha(head);
+    await h.service.prChanged(PR);
+    await h.queue.deliver(h.keys().at(-1));
+    await h.service.answers(PR, [{ kind: "response", round: h.calls.length - 1, finding: "F1", response: "disputed" }]);
+  }
+  const run = h.entries.get(keyOf(PR)).find((e) => e.kind === "tiebreak");
+  await h.log.append(PR, { kind: "ruling", round: 1, rulings: [{ finding: "F1", outcome: "upheld" }] });
+  await h.runs.finishOpenRun(run.runId, "succeeded", 1);
+  await h.service.answers(PR, [{ kind: "ruling_response", round: 1, finding: "F1", builder: "disputing" }]);
+  const [card] = await h.cardStore.list({ action: DISPUTE_CARD_ACTION });
+  await h.cardStore.decide(card.id, { status: "rejected", by: "kk:test", at: new Date() }, { action: "approval.decided", summary: "t", details: {} });
+  h.order.length = 0;
+  const out = await h.service.tick();
+  assert.equal(out.cards.recorded, 1);
+  assert.equal(h.order.length, 1, "the sweep's advance is the tick's advance");
+  // Everything disputed was dismissed: the same head is reviewed once more.
+  assert.deepEqual(h.queue.jobs.get(h.keys().at(-1)).data.req.settled, ["F1"]);
+});
+
+test("stop waits for the running tick and takes no new one", async () => {
+  let go;
+  const h = harness({ forge: { openPrs: () => new Promise((r) => { go = () => r([]); }) } });
+  h.service.start();
+  h.service.start();
+  await until(() => go);
+  let stopped = false;
+  const s = h.service.stop().then(() => { stopped = true; });
+  await tick(20);
+  assert.equal(stopped, false);
+  go();
+  await s;
+  assert.equal(h.queue.closed, true);
+});

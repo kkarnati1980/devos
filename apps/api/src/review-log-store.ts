@@ -303,6 +303,22 @@ export class PrismaReviewLogStore {
     });
   }
 
+  /**
+   * c2-b-2b-3b: ends the task of every started decision whose run has ended (`done` when the run succeeded, else
+   * `failed`), and returns how many. Asking again changes nothing, so a crash between the run's end and its task's is
+   * repaired by the next call.
+   */
+  async endTasks(): Promise<number> {
+    return this.tx(async (tx) => {
+      const rows: { id: string }[] = await tx.$queryRaw`
+        UPDATE "task" t SET "status" = (CASE WHEN r."status" = 'succeeded' THEN 'done' ELSE 'failed' END)::task_status, "updated_at" = now()
+        FROM "run" r JOIN "review_log" l ON l."run_id" = r."id"
+        WHERE r."task_id" = t."id" AND t."kind" = 'review' AND t."status" IN ('ready', 'blocked', 'running')
+          AND r."status" NOT IN ('queued', 'running') RETURNING t."id"::text AS id`;
+      return rows.length;
+    });
+  }
+
   /** The PR's history for the forge's current head and CI result (validated by `parseHistory` inside the fold). */
   async history(prIn: PrRef, head: string, ci: { sha: string; green: boolean } | null): Promise<ReviewHistory> {
     const pr = checkPr(prIn);

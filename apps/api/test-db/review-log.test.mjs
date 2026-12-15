@@ -366,3 +366,25 @@ test("c2-b-2b-3a: a log that cannot be trusted is reported and never hides anoth
   assert.ok(out.failed.some((f) => f.prNumber === 34 && f.projectId === p.id));
   assert.ok(!out.runs.some((r) => r.req.prNumber === 34 && r.req.projectId === p.id));
 });
+
+test("c2-b-2b-3b: endTasks ends the task of every ended decision once, by its run's result, and no other task", async () => {
+  const p = await project();
+  const begin = async (prNumber) => {
+    const req = { projectId: p.id, prNumber, head: sha(), kind: "review", round: 0 };
+    const { runId } = await store.startRun(req, jobKeyOf(req), LIMITS);
+    const [t] = await db.$queryRaw`SELECT "task_id"::text AS id FROM "run" WHERE "id" = ${runId}::uuid`;
+    return { runId, taskId: t.id };
+  };
+  const status = async (id) => (await db.$queryRaw`SELECT "status"::text AS s FROM "task" WHERE "id" = ${id}::uuid`)[0].s;
+  const [ok, failed, cancelled, open] = [await begin(41), await begin(42), await begin(43), await begin(44)];
+  for (const [r, s] of [[ok, "succeeded"], [failed, "failed"], [cancelled, "cancelled"]]) await db.$executeRaw`UPDATE "run" SET "status" = ${s}::run_status WHERE "id" = ${r.runId}::uuid`;
+  // A pause may have blocked the task while its run was open.
+  await db.$executeRaw`UPDATE "task" SET "status" = 'blocked' WHERE "id" = ${cancelled.taskId}::uuid`;
+  // A review task with an ended run that the log never started is not this store's.
+  await run(p, "failed");
+  const before = await status(p.taskId);
+  assert.ok((await store.endTasks()) >= 3);
+  assert.deepEqual([await status(ok.taskId), await status(failed.taskId), await status(cancelled.taskId), await status(open.taskId)], ["done", "failed", "failed", "running"]);
+  assert.equal(await status(p.taskId), before);
+  assert.equal(await store.endTasks(), 0);
+});
