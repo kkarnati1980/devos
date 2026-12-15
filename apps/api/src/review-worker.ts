@@ -3,10 +3,10 @@
 // turns its answer into what the queue does with the job, asks the step driver for the PR's next step, and writes what a
 // person should see to the feed. It adds no decision and never calls the review service itself.
 import { createHash } from "node:crypto";
-import { settleOutcome, type RunErrorType } from "@devos/run-engine";
 import { advance, jobKeyOf, PR_NOT_OPEN, type AdvanceResult, type DriverDeps, type PrRef, type ReviewRunRequest } from "./review-driver.js";
 import { INTERRUPTED, RESUME_LEASE_MS, runReview, storeVerdict, type ReviewRunDeps, type ReviewRunJob, type ReviewRunResult } from "./review-run.js";
 import type { NoticeInput } from "./notify.js";
+import type { RunErrorType, RunOutcome } from "./run-engine-port.js";
 
 type Unstored = NonNullable<Extract<ReviewRunResult, { status: "failed" }>["unstored"]>;
 
@@ -38,6 +38,8 @@ export interface ReviewWorkerDeps {
   reReview(req: ReviewRunRequest): ReviewRunDeps;
   /** Merges these fields into this job's data (BullMQ `job.updateData`), so the next delivery carries them. */
   save(fields: Pick<ReviewWorkerJob, "saved" | "pauseSaid" | "deferrals" | "driverFailures">): Promise<void>;
+  /** M1.5's `settleOutcome`, given by the wiring (it is loaded at run time): it throws `UnrecoverableError` for a failed outcome. */
+  settle(outcome: RunOutcome): unknown;
   /** M2.4's feed (kind `info`). A failed write is counted, never thrown. */
   feed(notice: NoticeInput): Promise<void>;
 }
@@ -70,10 +72,10 @@ export const DRIVER_TRIES = 3;
 /** c2-a's resume lease, doubled per delivery up to the cap. */
 export const deferMs = (delivery: number): number => Math.min(RESUME_LEASE_MS * 2 ** Math.min(Math.max(delivery, 1) - 1, 10), DEFER_MAX_MS);
 
-/** Throws BullMQ's UnrecoverableError (through M1.5's `settleOutcome`): the queue never retries an ended review. */
-function failForGood(runId: string, errorType: RunErrorType): never {
-  settleOutcome({ runId, status: "failed", errorType, retryable: false, countsAsAttempt: true, costUsd: 0, costEstimated: false, turns: 0, lastSeq: 0 });
-  throw new Error("review-worker-unsettled"); // not reached: settleOutcome throws for every failed outcome
+/** Throws BullMQ's UnrecoverableError (through `settle`): the queue never retries an ended review. */
+function failForGood(deps: Pick<ReviewWorkerDeps, "settle">, runId: string, errorType: RunErrorType): never {
+  deps.settle({ runId, status: "failed", errorType, retryable: false, countsAsAttempt: true, costUsd: 0, costEstimated: false, turns: 0, lastSeq: 0 });
+  throw new Error("review-worker-unsettled"); // not reached: `settle` throws for every failed outcome
 }
 
 /** Feed text never carries a verdict, a finding's evidence or a secret: only ids, numbers and fixed reasons. */
@@ -193,7 +195,7 @@ async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: num
  */
 export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown, delivery = 1): Promise<WorkerOutcome> {
   const job = raw as ReviewWorkerJob;
-  if (!job || typeof job !== "object" || typeof job.runId !== "string" || job.runId.length === 0) failForGood("", "missing_input");
+  if (!job || typeof job !== "object" || typeof job.runId !== "string" || job.runId.length === 0) failForGood(deps, "", "missing_input");
   const { req, runId } = job;
   const fault = jobFault(job);
   if (fault !== null) return refuseJob(deps, job, delivery, fault);
@@ -251,14 +253,14 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown, deli
     const a = await advanced();
     if ("status" in a) return a;
     await write(deps, [notice(pr, `Paid answer not stored for pull request ${req.prNumber}`, `Run ${runId}: the store refused the answer kept in this job. It stays in the job.`)]);
-    return failForGood(runId, "provider_error");
+    return failForGood(deps, runId, "provider_error");
   }
   const a = await advanced();
   if ("status" in a) return a;
   if (result.status === "already_finished") return { status: "already_finished", runStatus: result.runStatus, ...a };
   const why = result.reason === INTERRUPTED ? "its worker stopped before the outcome was recorded; a verdict that was stored still counts" : "it is not retried automatically";
   await write(deps, [notice(pr, `Review run failed for pull request ${req.prNumber}`, `Run ${runId} (${req.kind}) ended with ${code(result.reason)}; ${why}.`)]);
-  return failForGood(runId, result.errorType);
+  return failForGood(deps, runId, result.errorType);
 }
 
 /**
@@ -267,7 +269,7 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown, deli
  */
 async function refuseJob(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: number, fault: string): Promise<WorkerOutcome> {
   const { projectId, prNumber } = (job.req ?? {}) as Partial<ReviewRunRequest>;
-  if (typeof projectId !== "string") return failForGood(job.runId, "missing_input");
+  if (typeof projectId !== "string") return failForGood(deps, job.runId, "missing_input");
   const named = typeof prNumber === "number" && Number.isSafeInteger(prNumber) ? ` for pull request ${prNumber}` : "";
   const pr: PrRef = { projectId, prNumber: named ? (prNumber as number) : 0 };
   let state = "Its run was not found in this project and is left as it is.";
@@ -282,5 +284,5 @@ async function refuseJob(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery:
     }
   } catch { return defer(deps, job, delivery, fault); }
   await write(deps, [notice(pr, `Review job refused${named}`, `A job for run ${job.runId} was refused (${fault}) and called nothing. ${state}`)]);
-  return failForGood(job.runId, "missing_input");
+  return failForGood(deps, job.runId, "missing_input");
 }
