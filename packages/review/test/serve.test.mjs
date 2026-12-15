@@ -6,7 +6,7 @@ import { createConnection } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-const { createReviewServer, requestReview, requestTieBreak, MAX_REQUEST_BYTES } = await import("../dist/index.js");
+const { NotStarted, createReviewServer, requestReview, requestTieBreak, MAX_REQUEST_BYTES } = await import("../dist/index.js");
 
 const HEAD = "a".repeat(40);
 const REQ = { projectSlug: "demo-app", base: "b".repeat(40), head: HEAD, contract: "docs/modules/M1.md", kind: "review" };
@@ -88,6 +88,14 @@ test("a bad answer of the model keeps its usage; a runner's failure is a fixed c
     assert.ok(!JSON.stringify(s.logs).includes("sk-"));
     await s.close();
   }
+  // An answer with a part missing, or one JSON cannot write, is still one line; the first keeps its usage.
+  const none = await service({ review: () => ({ usage: U, verdict: undefined }), tieBreak: () => ({ usage: U, head: HEAD, rulings: undefined }) });
+  assert.deepEqual(await requestReview(none.path, REQ), { ...error("bad_verdict"), usage: U });
+  assert.deepEqual(await requestTieBreak(none.path, TB), { ...error("bad_rulings"), usage: U });
+  await none.close();
+  const deep = await service({ review: () => { let v = []; for (let i = 0; i < 200_000; i++) v = [v]; return { usage: U, verdict: v }; } });
+  assert.equal(await raw(deep.path, `${JSON.stringify(REQ)}\n`), '{"ok":false,"error":"run_failed"}\n');
+  await deep.close();
   const big = await service({ review: () => ({ usage: U, verdict: "x".repeat(5_000_000) }) });
   assert.deepEqual(await requestReview(big.path, REQ), error("service_error"));
   assert.equal(big.logs[0].outcome, "too_large");
@@ -105,6 +113,39 @@ test("a run is stopped at its limit and when its client goes away; an answer tha
   const left = await service({ review: (_q, o) => until(o) });
   assert.equal((await requestReview(left.path, REQ, { timeoutMs: 30 })).reason, "timeout");
   while (!left.signal.aborted) await wait(5);
+  await left.close();
+});
+
+test("a runner that ignores the stop is left behind: its client is answered, and its place stays taken until it ends", async () => {
+  let end;
+  const s = await service({ concurrency: 1, runTimeoutMs: 20, stopGraceMs: 30, review: () => new Promise((r) => { end = () => r({ usage: U, verdict: PASS }); }) });
+  assert.equal(await raw(s.path, `${JSON.stringify(REQ)}\n`), '{"ok":false,"error":"run_timeout"}\n');
+  assert.deepEqual(await requestTieBreak(s.path, TB, { deadlineAt: later() }), error("not_sent"));
+  assert.equal(s.runs.length, 1);
+  end();
+  await wait(5);
+  assert.equal((await requestTieBreak(s.path, TB, { deadlineAt: later() })).status, "rulings");
+  await s.close();
+});
+
+test("a deadline that passes while the runner prepares: it is told not to start, and the client is not charged", async () => {
+  let clock = 0;
+  let started = 0;
+  const review = async (_q, o) => { assert.equal(o.mayStart(), true); clock = 120_000; if (!o.mayStart()) throw new NotStarted(); started++; return { usage: U, verdict: PASS }; };
+  const s = await service({ now: () => Date.now() + clock, review });
+  assert.deepEqual(await requestReview(s.path, REQ, { deadlineAt: later() }), error("not_sent"));
+  assert.equal(started, 0);
+  await s.close();
+  // A client that left right after its line: the model is not started for it either.
+  let may;
+  const left = await service({ review: async (_q, o) => { await wait(20); may = o.mayStart(); throw new NotStarted(); } });
+  const c = createConnection(left.path);
+  c.resume();
+  await new Promise((r) => c.on("connect", r));
+  c.end(`${JSON.stringify(REQ)}\n`);
+  await new Promise((r) => c.on("close", r));
+  while (may === undefined) await wait(5);
+  assert.equal(may, false);
   await left.close();
 });
 
