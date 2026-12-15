@@ -90,8 +90,8 @@ test("AT8: a lost answer is never asked again here; the app is watched for as lo
   const c2 = coolify({ submit: () => { throw new Error("timeout"); } });
   assert.deepEqual(await run(c2, { with: { address: { check: async () => answers.shift() } } }).p, pass);
   // A definite no is not a lost answer: nothing was deployed, and nobody waits for it.
-  for (const status of [400, 403, 404, 422]) {
-    const c = coolify({ submit: () => { throw Object.assign(new Error("http"), { status }); } });
+  for (const why of [{ status: 400 }, { status: 403 }, { status: 404 }, { status: 422 }, { code: "no-token" }]) {
+    const c = coolify({ submit: () => { throw Object.assign(new Error("http"), why); } });
     const { p, checks } = run(c);
     assert.deepEqual([await p, checks, c.deploys()], [{ ok: false, failed: ["refused"], results: [] }, [], 1]);
   }

@@ -92,7 +92,7 @@ export interface PreviewDeploy {
 
 /**
  * `failed` as in `PreviewCheck`; or `deploy`: Coolify says it failed, or it did not end in time; or `refused`: Coolify
- * answered the submission with a 4xx, so nothing was deployed and the caller takes the attempt back.
+ * answered the submission with a 4xx, or it could not be sent, so nothing was deployed and the caller takes the attempt back.
  */
 export type DeployOutcome = PreviewCheck;
 
@@ -112,9 +112,9 @@ export async function deployPreview(d: PreviewDeploy): Promise<DeployOutcome> {
     await d.app.prepare(d.sha);
     await d.record.submitting();
     try { id = await d.app.submit(); } catch (e) {
-      const status = (e as { status?: unknown } | null)?.status;
-      // 408 and 429 say nothing certain about what was done.
-      if (typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429) return { ok: false, failed: ["refused"], results: [] };
+      const { status, code } = (e ?? {}) as { status?: unknown; code?: unknown };
+      // `no-token`: the vault had no token, so nothing was sent. 408 and 429 say nothing certain about what was done.
+      if (code === "no-token" || (typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429)) return { ok: false, failed: ["refused"], results: [] };
       id = null;
     }
     if (id !== null) await d.record.submitted(id);
