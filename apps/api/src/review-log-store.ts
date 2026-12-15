@@ -5,7 +5,7 @@
 // (ADR-0011 §9). Entries are never updated: the table rejects UPDATE and TRUNCATE by trigger.
 import type { ReviewHistory } from "@devos/review";
 import { accepts, historyFromLog, runStateOf, verdictKey, ReviewLogError, type LogEntry, type RunState, type RunStatus, type StoredVerdict } from "./review-log.js";
-import { MAX_TIEBREAK_ATTEMPTS, type PrRef } from "./review-driver.js";
+import { jobKeyOf, MAX_TIEBREAK_ATTEMPTS, type PrRef, type ReviewRunRequest } from "./review-driver.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHA = /^[0-9a-f]{40}$/;
@@ -24,6 +24,11 @@ const MAX_APPEND = 200;
 export const attemptColumn = (attempt: number): string => (attempt === 1 ? "" : `attempt-${attempt}`);
 const isAttempt = (a: unknown): a is number => typeof a === "number" && Number.isSafeInteger(a) && a >= 1 && a <= MAX_TIEBREAK_ATTEMPTS;
 const RUN_STATUSES: ReadonlySet<string> = new Set(["queued", "running", "succeeded", "failed", "cancelled", "limit_hit"]);
+
+/** What a review run may use, as M1.5's run row keeps it. */
+export interface RunLimits { model: string; maxTurns: number; maxSeconds: number; maxCostUsd: number }
+
+export interface OpenRun { runId: string; jobKey: string; req: ReviewRunRequest }
 
 export interface ReviewLogTxLike {
   $transaction<T>(fn: (tx: any) => Promise<T>, opts?: { timeout?: number; maxWait?: number }): Promise<T>;
@@ -116,6 +121,34 @@ function entryOf(r: Row): LogEntry {
 
 const same = (a: LogEntry, b: LogEntry): boolean => JSON.stringify(a) === JSON.stringify(b);
 
+/**
+ * The driver's request of the decision `jobKey`, rebuilt from the PR's log, or null when the log does not hold it. The job
+ * key is the check: whatever is rebuilt must hash to it. A re-review after an all-dismissed tie-break is the one review
+ * whose key also names the ruled round, so the rulings before it are tried as that round.
+ */
+export function requestFromLog(pr: PrRef, entries: readonly LogEntry[], jobKey: string): OpenRun | null {
+  const e = entries.find((x): x is Extract<LogEntry, { kind: "round" | "tiebreak" }> => (x.kind === "round" || x.kind === "tiebreak") && x.jobKey === jobKey);
+  if (!e) return null;
+  const rounds = entries.filter((x): x is Extract<LogEntry, { kind: "round" }> => x.kind === "round");
+  const tries: ReviewRunRequest[] = [];
+  if (e.kind === "tiebreak") {
+    const head = rounds.find((r) => r.round === e.round)?.head;
+    if (head === undefined) return null;
+    const tieBreak = { round: e.round, findings: e.findings, ...(e.attempt === 1 ? {} : { attempt: e.attempt }) };
+    tries.push({ ...pr, head, kind: "tie-break", round: rounds.length, tieBreak });
+  } else {
+    tries.push({ ...pr, head: e.head, kind: "review", round: e.round });
+    for (const r of entries) {
+      if (r.kind !== "ruling" || r.round >= e.round) continue;
+      const dismissedByKk = new Set(entries.flatMap((x) => (x.kind === "kk_decision" && x.round === r.round && x.decision === "dismiss" ? [x.finding] : [])));
+      const settled = r.rulings.filter((x) => x.outcome === "dismissed" || dismissedByKk.has(x.finding)).map((x) => x.finding);
+      tries.push({ ...pr, head: e.head, kind: "review", round: e.round, settled, reReviewOf: r.round });
+    }
+  }
+  const req = tries.find((t) => jobKeyOf(t) === jobKey);
+  return req ? { runId: e.runId, jobKey, req } : null;
+}
+
 export class PrismaReviewLogStore {
   constructor(private readonly db: ReviewLogTxLike, private readonly timeoutMs = 10_000) {}
 
@@ -148,34 +181,112 @@ export class PrismaReviewLogStore {
     if (!Array.isArray(entriesIn) || entriesIn.length === 0 || entriesIn.length > MAX_APPEND) return bad();
     const wanted = Array.from(entriesIn as unknown[], checkEntry);
     return this.tx(async (tx) => {
-      // One writer per PR at a time, and the log with the new entry must still fold (pre-review M3): the table is
-      // append-only, so an entry the fold would refuse (a late response after its ruling, a finding the verdict does
-      // not have, a response to a round still running) would break the PR's history for good.
-      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${`review_log:${pr.projectId}:${pr.prNumber}`}))) AS l`;
-      const runIds = [...new Set(wanted.flatMap((e) => (e.kind === "round" || e.kind === "tiebreak" ? [e.runId] : [])))];
-      if (runIds.length > 0) {
-        // Pre-review r2 L2: a run entry names a run of this PR's own project.
-        const own: { n: number }[] = await tx.$queryRaw`
-          SELECT count(*)::int AS n FROM "run" WHERE "id" = ANY(${runIds}::uuid[]) AND "project_id" = ${pr.projectId}::uuid`;
-        if (Number(own[0]?.n) !== runIds.length) throw new ReviewLogError("review-log-invalid");
-      }
-      // Read once: under the lock the PR's log changes only by this call's own inserts, added to `log` as they are made.
-      const loaded = await load(tx, pr, runIds);
-      const log: LogEntry[] = [...loaded.entries];
-      const out: ("inserted" | "existing")[] = [];
-      for (const entry of wanted) {
-        if (log.some((e) => same(e, entry))) { out.push("existing"); continue; }
-        // Every new entry is judged on the log under the lock: what `accepts` refuses is never written.
-        if (!accepts(entry, log, loaded.verdicts, loaded.runs)) throw new ReviewLogError("review-log-conflict");
-        const c = columns(entry);
-        const ins: { id: string }[] = await tx.$queryRaw`
-          INSERT INTO "review_log" ("project_id", "pr_number", "kind", "round", "finding", "job_key", "run_id", "payload")
-          VALUES (${pr.projectId}::uuid, ${pr.prNumber}, ${entry.kind}, ${entry.round}, ${c.finding}, ${c.jobKey}, ${c.runId}::uuid, ${JSON.stringify(c.payload)}::jsonb)
-          ON CONFLICT DO NOTHING RETURNING "id"::text AS id`;
-        // The entry is not in the PR's log, so a twin here is a run or decision already logged elsewhere.
-        if (ins.length !== 1) throw new ReviewLogError("review-log-conflict");
-        log.push(entry);
-        out.push("inserted");
+      await this.lock(tx, pr);
+      return this.appendLocked(tx, pr, wanted);
+    });
+  }
+
+  /**
+   * One writer per PR at a time, and the log with a new entry must still fold (pre-review M3): the table is append-only,
+   * so an entry the fold would refuse (a late response after its ruling, a finding the verdict does not have, a response
+   * to a round still running) would break the PR's history for good.
+   */
+  private async lock(tx: any, pr: PrRef): Promise<void> {
+    await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${`review_log:${pr.projectId}:${pr.prNumber}`}))) AS l`;
+  }
+
+  /** The entries, judged and written in order inside the caller's transaction, which holds the PR's lock. */
+  private async appendLocked(tx: any, pr: PrRef, wanted: readonly LogEntry[]): Promise<("inserted" | "existing")[]> {
+    const runIds = [...new Set(wanted.flatMap((e) => (e.kind === "round" || e.kind === "tiebreak" ? [e.runId] : [])))];
+    if (runIds.length > 0) {
+      // Pre-review r2 L2: a run entry names a run of this PR's own project.
+      const own: { n: number }[] = await tx.$queryRaw`
+        SELECT count(*)::int AS n FROM "run" WHERE "id" = ANY(${runIds}::uuid[]) AND "project_id" = ${pr.projectId}::uuid`;
+      if (Number(own[0]?.n) !== runIds.length) throw new ReviewLogError("review-log-invalid");
+    }
+    // Read once: under the lock the PR's log changes only by this call's own inserts, added to `log` as they are made.
+    const loaded = await load(tx, pr, runIds);
+    const log: LogEntry[] = [...loaded.entries];
+    const out: ("inserted" | "existing")[] = [];
+    for (const entry of wanted) {
+      if (log.some((e) => same(e, entry))) { out.push("existing"); continue; }
+      // Every new entry is judged on the log under the lock: what `accepts` refuses is never written.
+      if (!accepts(entry, log, loaded.verdicts, loaded.runs)) throw new ReviewLogError("review-log-conflict");
+      const c = columns(entry);
+      const ins: { id: string }[] = await tx.$queryRaw`
+        INSERT INTO "review_log" ("project_id", "pr_number", "kind", "round", "finding", "job_key", "run_id", "payload")
+        VALUES (${pr.projectId}::uuid, ${pr.prNumber}, ${entry.kind}, ${entry.round}, ${c.finding}, ${c.jobKey}, ${c.runId}::uuid, ${JSON.stringify(c.payload)}::jsonb)
+        ON CONFLICT DO NOTHING RETURNING "id"::text AS id`;
+      // The entry is not in the PR's log, so a twin here is a run or decision already logged elsewhere.
+      if (ins.length !== 1) throw new ReviewLogError("review-log-conflict");
+      log.push(entry);
+      out.push("inserted");
+    }
+    return out;
+  }
+
+  /**
+   * c2-b-2b-3a: starts one decision of the driver. Its task, its `queued` run and its log entry are one transaction under
+   * the PR's lock, so a run never exists without its entry and a refused entry (`review-log-conflict`: the history moved
+   * on since the driver read it) leaves nothing behind. A decision already started returns its run. Nothing is called and
+   * no job is added here: the caller adds the job after this returns, and `openRuns` finds a run whose job was lost.
+   */
+  async startRun(reqIn: ReviewRunRequest, jobKey: string, limits: RunLimits): Promise<{ runId: string; started: boolean }> {
+    const pr = checkPr(reqIn);
+    const req = reqIn;
+    if (jobKeyOf(req) !== jobKey) return bad();
+    const { model, maxTurns, maxSeconds, maxCostUsd } = limits;
+    const whole = (n: unknown): boolean => typeof n === "number" && Number.isSafeInteger(n) && n >= 1 && n <= PG_INT_MAX;
+    if (typeof model !== "string" || model.length === 0 || model.length > 100 || !whole(maxTurns) || !whole(maxSeconds)) return bad();
+    if (typeof maxCostUsd !== "number" || !(maxCostUsd > 0) || maxCostUsd > 999_999) return bad();
+    const entryFor = (runId: string): LogEntry => checkEntry(req.kind === "tie-break"
+      ? { kind: "tiebreak", round: req.tieBreak?.round, attempt: req.tieBreak?.attempt ?? 1, findings: req.tieBreak?.findings, runId, jobKey }
+      : { kind: "round", round: req.round, head: req.head, runId, jobKey });
+    entryFor("00000000-0000-4000-8000-000000000000"); // a bad request is refused before any query
+    const title = `${req.kind === "review" ? "Review" : "Second review"} of pull request ${pr.prNumber}`;
+    return this.tx(async (tx) => {
+      await this.lock(tx, pr);
+      const twin: { run_id: string }[] = await tx.$queryRaw`
+        SELECT "run_id"::text AS run_id FROM "review_log"
+        WHERE "project_id" = ${pr.projectId}::uuid AND "pr_number" = ${pr.prNumber} AND "job_key" = ${jobKey}`;
+      if (twin[0]) return { runId: twin[0].run_id, started: false };
+      const [task]: { id: string }[] = await tx.$queryRaw`
+        INSERT INTO "task" ("project_id", "kind", "assignee", "title", "status", "updated_at")
+        VALUES (${pr.projectId}::uuid, 'review', 'agent', ${title}, 'running', now()) RETURNING "id"::text AS id`;
+      const [run]: { id: string }[] = await tx.$queryRaw`
+        INSERT INTO "run" ("task_id", "project_id", "role", "model", "max_turns", "max_seconds", "max_cost_usd", "updated_at")
+        VALUES (${task?.id}::uuid, ${pr.projectId}::uuid, 'reviewer', ${model}, ${maxTurns}, ${maxSeconds}, ${maxCostUsd.toFixed(6)}::numeric, now())
+        RETURNING "id"::text AS id`;
+      const runId = (run as { id: string }).id;
+      await this.appendLocked(tx, pr, [entryFor(runId)]);
+      return { runId, started: true };
+    });
+  }
+
+  /**
+   * c2-b-2b-3a: the started decisions whose run is still open, oldest first, each with the driver's request rebuilt from
+   * the log. The scheduled tick adds their jobs again: a job that still exists has the same id, so the queue drops the
+   * copy, and one that was lost (the worker died between `startRun` and the queue, or Redis lost it) runs, or answers
+   * from its run's own log, with no second call. A PR whose log cannot be read is listed in `failed`, never thrown.
+   */
+  async openRuns(limit = 100): Promise<{ runs: OpenRun[]; failed: PrRef[] }> {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) return bad();
+    return this.tx(async (tx) => {
+      const rows: { project_id: string; pr_number: number; job_key: string }[] = await tx.$queryRaw`
+        SELECT l."project_id"::text AS project_id, l."pr_number", l."job_key" FROM "review_log" l JOIN "run" r ON r."id" = l."run_id"
+        WHERE l."kind" IN ('round', 'tiebreak') AND r."status" IN ('queued', 'running') ORDER BY l."created_at", l."id" LIMIT ${limit}`;
+      const out: { runs: OpenRun[]; failed: PrRef[] } = { runs: [], failed: [] };
+      for (const r of rows) {
+        const pr = checkPr({ projectId: r.project_id, prNumber: r.pr_number });
+        let entries: LogEntry[];
+        try { entries = (await readRows(tx, pr)).map(entryOf); } catch (e) {
+          // Only a log that cannot be trusted is skipped; a failed query has ended the transaction.
+          if (!(e instanceof ReviewLogError)) throw e;
+          out.failed.push(pr);
+          continue;
+        }
+        const found = requestFromLog(pr, entries, r.job_key);
+        if (found) out.runs.push(found); else out.failed.push(pr);
       }
       return out;
     });
@@ -237,18 +348,23 @@ function checkCi(ci: unknown): { sha: string; green: boolean } | null {
   return { sha: c.sha, green: c.green };
 }
 
+/** The PR's log rows; more than the cap is refused, never truncated. */
+async function readRows(tx: any, pr: PrRef): Promise<Row[]> {
+  const rows: Row[] = await tx.$queryRaw`
+    SELECT "kind", "round", "finding", "job_key", "run_id"::text AS run_id, "payload" FROM "review_log"
+    WHERE "project_id" = ${pr.projectId}::uuid AND "pr_number" = ${pr.prNumber}
+    ORDER BY "round", "kind", "finding" LIMIT ${MAX_ROWS + 1}`;
+  if (rows.length > MAX_ROWS) throw new ReviewLogError("review-log-too-large");
+  return rows;
+}
+
 /**
  * The PR's entries, the run rows of its run entries and the Codex verdicts of its round heads. Run rows are read before
  * the verdicts (pre-review M2): a run read as ended has its verdict visible to the later statement, so a round that
  * stored its verdict is never read as an `error` round.
  */
 async function load(tx: any, pr: PrRef, newRunIds: readonly string[] = []): Promise<{ entries: LogEntry[]; verdicts: Map<string, StoredVerdict>; runs: Map<string, RunStatus> }> {
-  const rows: Row[] = await tx.$queryRaw`
-    SELECT "kind", "round", "finding", "job_key", "run_id"::text AS run_id, "payload" FROM "review_log"
-    WHERE "project_id" = ${pr.projectId}::uuid AND "pr_number" = ${pr.prNumber}
-    ORDER BY "round", "kind", "finding" LIMIT ${MAX_ROWS + 1}`;
-  if (rows.length > MAX_ROWS) throw new ReviewLogError("review-log-too-large");
-  const entries = rows.map(entryOf);
+  const entries = (await readRows(tx, pr)).map(entryOf);
   const runEntries = entries.filter((e): e is Extract<LogEntry, { kind: "round" | "tiebreak" }> => e.kind === "round" || e.kind === "tiebreak");
   const runs = await readRuns(tx, [...new Set([...runEntries.map((e) => e.runId), ...newRunIds])]);
   const heads = [...new Set(entries.flatMap((e) => (e.kind === "round" ? [e.head] : [])))];
