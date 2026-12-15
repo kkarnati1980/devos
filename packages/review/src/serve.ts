@@ -15,9 +15,10 @@ import { MAX_REPLY_BYTES } from "./transport.js";
  * that is false it starts nothing and throws `NotStarted`.
  */
 export interface RunOptions { signal: AbortSignal; timeoutMs: number; mayStart: () => boolean }
-/** A runner's word that it never started the model, so nothing was paid for. */
+/** A runner's word that it never started the model, so nothing was paid for. `why` is a fixed code, for the log only. */
 export class NotStarted extends Error {
-  constructor() { super("review-serve-not_started"); this.name = "NotStarted"; }
+  readonly why: string;
+  constructor(why = "not_started") { super("review-serve-not_started"); this.name = "NotStarted"; this.why = /^[a-z0-9_]{1,40}$/.test(why) ? why : "not_started"; }
 }
 /**
  * The model's answer as it came, with the tokens it cost. The service does not judge it: the client checks it against its
@@ -38,7 +39,7 @@ export interface ServeOptions {
   /** How long a stopped runner has to end its process; then the client gets its answer anyway (default 10 s). */
   stopGraceMs?: number;
   /** One line per request: ids, a fixed outcome and the time. Never a request's or an answer's text. */
-  log?: (line: { kind: string; head: string; outcome: string; ms: number }) => void;
+  log?: (line: { kind: string; head: string; outcome: string; ms: number; why?: string }) => void;
   now?: () => number;
 }
 
@@ -62,11 +63,14 @@ export function parseLine(line: Buffer): Request | null {
   } catch { return null; }
 }
 
+/** `why` (a runner's `NotStarted` code) goes to the log, never to the client. */
+type Outcome = { answer: Record<string, unknown> } | { error: ServeError; why?: string };
+
 /** Nothing was started. Only a request that carried a deadline can be told so (the client believes it for no other). */
 const notStarted = (req: Request): ServeError => (req.deadlineAt === undefined ? "run_failed" : DEADLINE_PASSED);
 
 /** Runs one call inside its time. A runner that ignores the abort is left behind after `STOP_GRACE_MS`; its slot is kept until it ends. */
-async function runOnce(o: ServeOptions, req: Request, client: AbortSignal, mayStart: () => boolean, release: () => void): Promise<{ answer: Record<string, unknown> } | { error: ServeError }> {
+async function runOnce(o: ServeOptions, req: Request, client: AbortSignal, mayStart: () => boolean, release: () => void): Promise<Outcome> {
   const timeoutMs = o.runTimeoutMs ?? RUN_TIMEOUT_MS;
   const stop = new AbortController();
   let late = false;
@@ -95,7 +99,7 @@ async function runOnce(o: ServeOptions, req: Request, client: AbortSignal, maySt
     // A run that still answered after its time was paid for, so its answer is given with its usage.
     return answer === null ? { error: late ? "run_timeout" : "run_failed" } : { answer };
   } catch (e) {
-    if (e instanceof NotStarted) return { error: notStarted(req) };
+    if (e instanceof NotStarted) return { error: notStarted(req), why: e.why };
     return { error: late ? "run_timeout" : "run_failed" };
   } finally {
     clearTimeout(timer);
@@ -118,7 +122,7 @@ export function createReviewServer(o: ServeOptions): Server {
   const serve = async (line: Buffer, client: AbortSignal): Promise<string> => {
     const t0 = performance.now();
     const req = parseLine(line);
-    let out: { answer: Record<string, unknown> } | { error: ServeError };
+    let out: Outcome;
     if (!req) out = { error: "bad_request" };
     else if (expired(req) || active >= limit || client.aborted) out = { error: notStarted(req) };
     else {
@@ -130,7 +134,7 @@ export function createReviewServer(o: ServeOptions): Server {
     if ("answer" in out) { try { text = JSON.stringify(out.answer); } catch { out = { error: "run_failed" }; } }
     if ("answer" in out && Buffer.byteLength(text) + 1 > MAX_REPLY_BYTES) out = { error: "too_large" };
     if ("error" in out) text = JSON.stringify({ ok: false, error: out.error });
-    log({ kind: req?.kind ?? "unknown", head: req?.head ?? "", outcome: "error" in out ? out.error : "answered", ms: Math.round(performance.now() - t0) });
+    log({ kind: req?.kind ?? "unknown", head: req?.head ?? "", outcome: "error" in out ? out.error : "answered", ms: Math.round(performance.now() - t0), ...("error" in out && out.why !== undefined ? { why: out.why } : {}) });
     return text;
   };
 

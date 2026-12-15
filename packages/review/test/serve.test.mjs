@@ -167,3 +167,10 @@ test("only one whole, well-formed line is a request; anything else starts nothin
   await full.close();
   await s.close();
 });
+
+test("why nothing was started goes to the log as a fixed code, never to the client", async () => {
+  const s = await service({ review: async (req) => { throw new NotStarted(req.contract.endsWith("M1.md") ? "fetch_failed" : "Bad text: sk-x"); } }); // not a key
+  for (const contract of [REQ.contract, "docs/modules/M2.md"]) assert.deepEqual(await requestReview(s.path, { ...REQ, contract }, { deadlineAt: later() }), error("not_sent"));
+  assert.deepEqual(s.logs.map(({ ms, ...l }) => l), ["fetch_failed", "not_started"].map((why) => ({ kind: "review", head: HEAD, outcome: "deadline_passed", why })));
+  await s.close();
+});
