@@ -2,7 +2,7 @@
 // call is one M1.5 run. The run row records how the call ended: a stored verdict with its tagged tokens and cost, or a
 // final `error` the queue dead-letters. Nothing here retries a call (decision 8: a review costs money).
 import { DRAIN_MS, REVIEW_TIMEOUT_MS, ReviewError, parseReviewRequest, runReviewJob, type ReviewCallResult, type ReviewJobCommit, type ReviewJobDeps, type ReviewJobOutcome, type ReviewRequest, type ReviewUsage } from "@devos/review";
-import type { ClaimResult, CodexPrice, RunErrorType, RunEvent, RunRow, RunStore } from "@devos/run-engine";
+import type { ClaimResult, CodexPrice, RunErrorType, RunEvent, RunRow, RunStore } from "./run-engine-port.js";
 import { randomUUID } from "node:crypto";
 import { types } from "node:util";
 
