@@ -27,7 +27,7 @@ const VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const SHA1 = /^[0-9a-f]{40}$/;
 // The token shape of M2.2's requirement ids, as in M3.4 (packages/review/src/challenge.ts, REQUIREMENT_ID).
-const REQUIREMENT = /^[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
+export const REQUIREMENT = /^[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
 // Never in a cell: control, format, surrogate and unassigned characters, characters shown as nothing, and every separator but the plain space.
 const HIDDEN = /\p{C}|\u2800|\p{Default_Ignorable_Code_Point}|(?! )\p{Z}/u;
 const FILE = /^[A-Za-z0-9._/@+()[\]?-]+$/;
@@ -83,6 +83,12 @@ export function checkSelection(raw: unknown): Selection {
   const auto = selected.filter((r) => r.by === "auto").map((r) => r.module);
   if (autoAdded.length !== auto.length || autoAdded.some((r, i) => r.module !== auto[i])) return bad("the auto-added rows and the modules selected by auto are not the same");
   return { catalogue, requirements, selected, unselected, autoAdded };
+}
+
+/** Rule 18: free text (a model's or KK's) as one line the file accepts; "" when nothing visible is left. */
+export function oneLine(v: string): string {
+  const t = v.slice(0, 20_000).replace(new RegExp(`(?:${HIDDEN.source})+`, "gu"), " ").replace(/ {2,}/g, " ").trim();
+  return t.length <= LIMITS.text ? t : `${t.slice(0, LIMITS.text - 1).replace(/[\uD800-\uDBFF]$/, "").trimEnd()}…`;
 }
 
 /** A repo path as a cell: every character outside a plain set becomes `?`, cut to its end (an odd name never stops an auto-add). */

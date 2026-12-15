@@ -124,18 +124,53 @@ test("AT-b3: an answer out of shape or out of turn is refused and leaves the loo
   const ev = (f) => { const e = evaluation(); f(e.rows); return e; };
   const ids = (id) => ev((r) => { r[0].requirements = [id]; });
   for (const e of [null, {}, ev((r) => r.pop()), ev((r) => r.push(r[0])), ev((r) => { r[0].module = "SM-C1"; }), ids("FR-9")]) refuses(() => evaluated(l0, e, 1));
-  refuses(() => evaluated(l0, ev((r) => { r[0].requirements = []; }), 1), "bad_selection");
-  refuses(() => evaluated(l0, ev((r) => { r[0].reason = "two\nlines"; }), 1), "bad_selection");
+  for (const f of [(r) => { r[0].requirements = []; }, (r) => { delete r[0].requirements; }, (r) => { r[0].requirements = "FR-1"; }, (r) => { r[0].requirements = ["FR-1", "FR-1"]; }, (r) => { r[0].reason = "\u200B\n"; }, (r) => { delete r[5].reason; }, (r) => { r[0].level = "max"; }, (r) => { r[0] = null; }]) refuses(() => evaluated(l0, ev(f), 1));
+  refuses(() => responded(l0, [], 1));
+  refuses(() => charge(l0, 0));
   for (const usd of [-1, 0.5, NaN, undefined, "1"]) refuses(() => evaluated(l0, evaluation(), usd));
   refuses(() => challenged(l0, [], 1));
   const l1 = evaluated(l0, evaluation(), 1);
   refuses(() => evaluated(l1, evaluation(), 1));
-  for (const c of [null, [object("SM-15"), object("SM-15")], [object("SM-15", "remove")], [{ ...object("SM-15"), requirement_ids: ["FR-9"] }], [{ ...object("SM-15"), reason: " " }]]) refuses(() => challenged(l1, c, 1));
+  for (const c of [null, [object("SM-15"), object("SM-15")], [object("SM-15", "remove")], [{ ...object("SM-15"), requirement_ids: ["FR-9"] }], [{ ...object("SM-15"), reason: " " }], [null], [{ ...object("SM-15"), requirement_ids: undefined }], [{ ...object("SM-15"), requirement_ids: [] }], [object("SM-19")]]) refuses(() => challenged(l1, c, 1));
   const l2 = challenged(l1, [object("SM-15"), object("SM-16")], 1);
   const good = [accept(object("SM-15")), accept(object("SM-16"))];
   for (const a of [null, [], good.slice(1), [good[0], good[0]], [...good, accept(object("SM-17"))], [good[0], { ...good[1], accept: "yes" }], [good[0], { ...good[1], reason: "" }]]) refuses(() => responded(l2, a, 1));
   assert.equal(next(responded(l2, good, 1)).do, "challenge");
   assert.deepEqual([next(l0).do, next(l1).do, next(l2).do], ["evaluate", "challenge", "respond"]);
   for (const over of [{ cap: 0.5 }, { cap: -1 }, { costs: { evaluate: 0, challenge: 1, respond: 1 } }, { mode: "override" }, { mode: "other" }, { previous: run().selection }, { kk: [{ module: "F1", do: "drop", reason: "x" }] }, { kk: [{ module: "SM-01", do: "raise", reason: "x" }] }, { kk: Array(2).fill({ module: "SM-01", do: "drop", reason: "x" }) }]) refuses(() => startLoop(input(over)));
+  for (const over of [{ catalogue: "v1" }, { requirements: "x" }]) refuses(() => startLoop(input(over)), "bad_selection");
+  for (const over of [{ costs: { evaluate: 1, challenge: 0, respond: 1 } }, { requirementIds: ["fr 1"] }, { kk: [{ module: "SM-01", do: "add", level: "max", reason: "x" }] }, { kk: [{ module: "SM-01", do: "drop", reason: "\n" }] }]) refuses(() => startLoop(input(over)));
   assert.equal(OPT_IN.length, 3);
+  assert.equal(DEFAULT_CAP, 500_000);
+});
+
+test("AT-b4: any reason M3.4's parseChallenge accepts becomes one valid line, so the loop can always finish", () => {
+  for (const reason of ["x".repeat(2_000), "a\nb", " a. ", "warn \u26A0\uFE0F now", `${"y".repeat(498)}\u{1F600}\u{1F600}`, "no\u00A0break"]) {
+    for (const answer of [accept, (o) => decline(o), (o) => decline(o, reason)]) {
+      const out = run({ kk: [{ module: "SM-10", do: "add", level: "lite", reason }] }, { codex: () => [{ ...object("SM-15"), reason }, object("SM-01", "drop")], answer: (o) => ({ ...answer(o), reason }) });
+      assert.equal(out.do, "done");
+      parseSelection(renderSelection(out.selection));
+    }
+    const cut = run({ cap: 100_000 }, { codex: () => [{ ...object("SM-15"), reason }], usd: 50_000 });
+    assert.equal(row(cut, "SM-15").level, "lite");
+  }
+  // A reason nobody can see names nothing.
+  assert.equal(row(run({}, { codex: () => [object("SM-15")], answer: (o) => decline(o, "\u200B") }), "SM-15").level, "lite");
+});
+
+test("AT-b5: the summary keeps every round's disputes, and neither a step nor the caller changes an earlier state", () => {
+  let round = 0;
+  const out = run({}, { codex: (n) => { assert.equal(n.round, ++round); return [object(["SM-15", "SM-16", "SM-17"][round - 1])]; }, answer: accept });
+  assert.deepEqual(out.disputes.map((d) => [d.round, d.module, d.outcome]), [[1, "SM-15", "accepted"], [2, "SM-16", "accepted"], [3, "SM-17", "accepted"]]);
+  const l1 = evaluated(startLoop(input()), evaluation(), 1);
+  const l2 = challenged(l1, [object("SM-15"), object("SM-01", "raise_level")], 1);
+  const before = JSON.stringify([l1, l2]);
+  const n = next(l2);
+  assert.equal(n.round, 1);
+  n.selection.selected.length = 0;
+  n.objections.length = 0;
+  const l3 = responded(l2, [accept(object("SM-15")), accept(object("SM-01"))], 1);
+  next(l3).selection.unselected.length = 0;
+  assert.equal(JSON.stringify([l1, l2]), before);
+  assert.equal(next(l3).selection.selected.length, 3);
 });
