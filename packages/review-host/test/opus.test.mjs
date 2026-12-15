@@ -2,6 +2,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import https from "node:https";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,7 +36,7 @@ const json = (over) => (res) => res.end(JSON.stringify(reply(over)));
 const said = (text, over = {}) => json({ content: [{ type: "text", text }], ...over });
 const notStarted = (p, why) => assert.rejects(p, (e) => { assert.equal(e.name, "NotStarted"); assert.equal(e.why, why); return true; });
 /** Failed after it was sent: the caller is charged the estimate. */
-const paid = (p) => assert.rejects(p, (e) => { assert.notEqual(e.name, "NotStarted"); assert.ok(!String(e.message).includes(KEY)); return true; });
+const paid = (p) => assert.rejects(p, (e) => { assert.notEqual(e.name, "NotStarted"); assert.match(e.message, /^opus-[a-z-]+$/); return true; });
 
 test("one request with no tools, the key only in its header, to the checked address", async () => {
   assert.deepEqual(await ask(json()), { usage: USAGE, rulings: RULINGS });
@@ -63,6 +64,9 @@ test("nothing was started: no key, an internal or unknown address, too late, sto
   await notStarted(ask(null, {}, { signal: AbortSignal.abort() }), "stopped");
   await notStarted(ask(null, { lookupAll: () => new Promise(() => {}) }, { signal: AbortSignal.timeout(50) }), "stopped");
   await notStarted(ask(null, { open: (_a, headers) => http.request({ host: "127.0.0.1", port: 1, method: "POST", headers, agent: false }) }), "provider_unreachable");
+  // A peer that takes the connection but never ends the handshake was sent nothing.
+  const open = (_a, headers) => https.request({ host: "127.0.0.1", port: s.server.address().port, method: "POST", headers, agent: false });
+  await notStarted(ask(null, { open }), "provider_unreachable");
   assert.equal(s.calls.length, 0);
   for (const code of [400, 401, 429, 529]) await notStarted(ask((res) => { res.statusCode = code; res.end(KEY); }), `provider_${code}`);
 });
@@ -70,7 +74,7 @@ test("nothing was started: no key, an internal or unknown address, too late, sto
 test("a failure after the request was sent is never 'not started', and is asked once", async () => {
   const cases = [
     (res) => { res.statusCode = 500; res.end(); }, (res) => { res.statusCode = 302; res.setHeader("location", "http://127.0.0.1/"); res.end(); },
-    (res) => res.destroy(), (res) => { res.setHeader("content-length", "100"); res.write("{"); setTimeout(() => res.destroy(), 20); }, (res) => res.end("not json"),
+    (res) => res.destroy(), (res) => { res.setHeader("content-length", "100"); res.write("{"); setTimeout(() => res.destroy(), 20); }, (res) => res.end("not json"), (res) => res.end(KEY), (res) => res.end("null"),
     json({ usage: undefined }), (res) => res.end("x".repeat(2 * 1_048_576 + 1)), json({ model: KEY }),
     said(JSON.stringify({ rulings: [{ ...RULINGS[0], reason: `it is ${KEY}` }] })), said(JSON.stringify({ rulings: KEY }).replace("fake", "\\u0066ake")),
   ];

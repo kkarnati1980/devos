@@ -104,7 +104,8 @@ function send(open: NonNullable<OpusOptions["open"]>, address: string, key: stri
     const fail = (): void => finish(() => reject(connected ? new Error("opus-failed") : new NotStarted("provider_unreachable")));
     const onAbort = (): void => fail();
     signal.addEventListener("abort", onAbort, { once: true });
-    req.on("socket", (s) => { if (s.connecting) s.once("connect", () => { connected = true; s.setKeepAlive(true, 30_000); }); else connected = true; });
+    // Nothing is written before the handshake has ended, so a connection that fails in it cost nothing.
+    req.on("socket", (s) => s.once("encrypted" in s ? "secureConnect" : "connect", () => { connected = true; s.setKeepAlive(true, 30_000); }));
     req.on("error", fail);
     req.on("close", fail);
     req.on("response", (res: IncomingMessage) => {
@@ -130,7 +131,10 @@ const flat = (v: unknown): string[] => (typeof v === "string" ? [v] : typeof v =
 
 /** The provider's reply: its usage, and the rulings as Opus wrote them (the client checks them against its request). */
 function readAnswer(text: string, key: string): { usage: ReviewUsage; rulings: unknown } {
-  const r = JSON.parse(text) as { model?: unknown; content?: unknown; stop_reason?: unknown; usage?: Record<string, unknown> | null };
+  let r: { model?: unknown; content?: unknown; stop_reason?: unknown; usage?: Record<string, unknown> | null } | null;
+  // The parser's own error quotes the text.
+  try { r = JSON.parse(text) as typeof r; } catch { throw new Error("opus-bad-body"); }
+  if (typeof r !== "object" || r === null) throw new Error("opus-bad-body");
   const u = r.usage;
   if (typeof u !== "object" || u === null) throw new Error("opus-no-usage");
   // Absent cache counts are zero; `parseUsage` (in the service) judges every value.
