@@ -14,6 +14,10 @@
     "./source-scan": {
       "types": "./dist/source-scan.d.ts",
       "default": "./dist/source-scan.js"
+    },
+    "./change-scan": {
+      "types": "./dist/change-scan.d.ts",
+      "default": "./dist/change-scan.js"
     }
   },
   "scripts": {

@@ -15,7 +15,7 @@ import { parse } from "yaml";
 // src/server.mjs may import node:http to serve (never its client calls).
 // G is the gap between tokens: whitespace or comments (Codex PR32-r4), matched even where a comment was not
 // blanked (e.g. after an odd regex literal confused the string scanner).
-const G = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*)*`;
+const G = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n\r\u2028\u2029]*)*`;
 const NET_MODULE = new RegExp(String.raw`(\bfrom|\bimport|\brequire)${G}\(?${G}["'\`](node:)?(https?|http2|net|tls|dgram)["'\`]`);
 const RAW_CLIENT = [
   [new RegExp(String.raw`\bfetch${G}\(`), "fetch("],
@@ -28,7 +28,7 @@ const RAW_CLIENT = [
 // Codex PR32-r5: every import(…) / require(…) must name ONE plain string literal and nothing else (an
 // expression that starts with a quote, `import("node:" + "http")`, is computed too). Anything else is a finding.
 const LOAD_CALL = new RegExp(String.raw`\b(import|require)${G}\(`, "g");
-const LITERAL_ARG = new RegExp(String.raw`^${G}(?:"[^"\\\n]*"|'[^'\\\n]*'|\`[^\`\\$]*\`)${G}[,)]`);
+const LITERAL_ARG = new RegExp(String.raw`^${G}(?:"[^"\\\n\r]*"|'[^'\\\n\r]*'|\`[^\`\\$]*\`)${G}[,)]`);
 function computedLoad(src) {
   for (const m of src.matchAll(LOAD_CALL)) if (!LITERAL_ARG.test(src.slice(m.index + m[0].length))) return m[1];
   return null;
@@ -36,7 +36,29 @@ function computedLoad(src) {
 // src/server.mjs may take only the server side of node:http: a default/namespace import or { createServer }.
 const SERVER_HTTP_OK = /^import\s+(\w+|\*\s+as\s+\w+|\{\s*createServer\s*\})\s+from\s+["'](node:)?http["'];?\s*$/;
 const SECRET_SHAPE = /(SECRET|TOKEN|KEY|PASSWORD|PASSWD|PRIVATE|CREDENTIAL)/i;
-const CODE = /\.(m?js|cjs|m?ts|cts|tsx|jsx|py)$/;
+const CODE = /\.(m?js|cjs|m?ts|cts|tsx|jsx|py)$/i;
+// S6-b-2 (DEVOS-67): Node runs a file without an ending too (`node bin/server`), and `require` runs any ending it does
+// not know. So files without an ending are read, except these well-known texts, and so is every file that code loads.
+const TEXTS = /^(\..*|(Docker|Container|Make|Proc|Caddy|Jenkins)file|LICEN[CS]E|COPYING|NOTICE|CODEOWNERS|README|CHANGELOG|AUTHORS|VERSION)$/i;
+const LOADED = new RegExp(String.raw`\b(?:from|import|require)${G}\(?${G}(?:"(\.[^"\n]*)"|'(\.[^'\n]*)'|\`(\.[^\`\n]*)\`)`, "g");
+const noEnding = (f) => !path.basename(f).includes(".") && !TEXTS.test(path.basename(f));
+/** The files that are read as code: by their name, and by being loaded with a relative path from one that is. */
+function codeFiles(dir, files) {
+  const all = new Set(files), read = new Set(files.filter((f) => CODE.test(f) || noEnding(f)));
+  for (const f of read) { // grows while it is walked
+    if (/\.py$/i.test(f)) continue;
+    for (const m of blankComments(fs.readFileSync(path.join(dir, f), "utf8")).matchAll(LOADED)) {
+      const spec = (m[1] ?? m[2] ?? m[3]).replace(/[?#].*$/s, "");
+      let name = spec;
+      try { name = decodeURIComponent(spec); } catch { /* not an encoded path */ }
+      for (const s of [spec, name]) {
+        const to = path.join(path.dirname(f), s);
+        if (all.has(to) && !/\.json$/i.test(to)) read.add(to);
+      }
+    }
+  }
+  return read;
+}
 const MARKUP = /\.(html?|xhtml|svg)$/i;
 // Codex PR32-r12: the browser decodes character references in attribute values before it runs them as code, so
 // handler and javascript: values are decoded first. Named references outside this table are left as they are; the
@@ -65,7 +87,7 @@ export function inlineScripts(html) {
 // and no comment or string blanking, so no parser is left to have a bypass. A `process` word followed by a property
 // access (`.`, `?.` or `[`, with only whitespace or comments between) is a finding. Each file is checked as written,
 // with character references decoded, and with JS \u escapes decoded; a hit in any view counts.
-const RAW_PROCESS = /(^|[^.\w$])process(?![\w$])(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*|<!--[\s\S]*?-->)*(?:\?\.|\.|\[)/;
+const RAW_PROCESS = /(^|[^.\w$])process(?![\w$])(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n\r\u2028\u2029]*|<!--[\s\S]*?-->)*(?:\?\.|\.|\[)/;
 const jsUnescape = (v) => v.replace(/\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})/g, (x, a, b) => {
   const cp = parseInt(a ?? b, 16);
   return cp <= 0x10ffff ? String.fromCodePoint(cp) : x;
@@ -77,7 +99,7 @@ export function rawProcessAccess(text) {
 
 // Codex PR32-r4: comments are blanked before F2-1 matching (string literals are kept, newlines and offsets are
 // preserved), so `import { request } from /* client */ "node:https"` is still an import of node:https.
-const STRING_OR_COMMENT = /("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g;
+const STRING_OR_COMMENT = /("(?:\\.|[^"\\\n\r])*"|'(?:\\.|[^'\\\n\r])*'|`(?:\\.|[^`\\])*`)|\/\*[\s\S]*?\*\/|\/\/[^\n\r\u2028\u2029]*/g;
 export function blankComments(src) {
   return src.replace(STRING_OR_COMMENT, (x, str) => (str !== undefined ? x : x.replace(/[^\n]/g, " ")));
 }
@@ -125,16 +147,17 @@ export function floorCheck(dir) {
   // Codex PR32-r9: HTML (and SVG) under public/ carries browser code in <script> blocks and on…="" handlers, so
   // those are scanned as client code too; the markup around them is not code.
   const isMarkup = (x) => /^public\//.test(x.split(path.sep).join("/")) && MARKUP.test(x);
-  for (const f of files.filter((x) => CODE.test(x) || isMarkup(x))) {
+  const read = codeFiles(dir, files);
+  for (const f of files.filter((x) => read.has(x) || isMarkup(x))) {
     const posix = f.split(path.sep).join("/");
     const isTest = posix.startsWith("test/");   // only the root test/ folder may use fetch against local stubs
     const text = fs.readFileSync(path.join(dir, f), "utf8");
-    const raw = MARKUP.test(posix) ? inlineScripts(text) : text;
-    const src = /\.py$/.test(posix) ? raw : blankComments(raw);
-    const code = /\.py$/.test(posix) ? raw : codeOnly(raw);
+    const raw = !MARKUP.test(posix) ? text : (read.has(f) ? `${text}\n;\n` : "") + inlineScripts(text);   // loaded as code: all of it
+    const src = /\.py$/i.test(posix) ? raw : blankComments(raw);
+    const code = /\.py$/i.test(posix) ? raw : codeOnly(raw);
     // Browser code under public/ may use fetch against its own origin (F1-4 covers it), but a node: network import,
     // built-in module access or a module loader there is server egress hidden in public/ (runner pre-review).
-    if (posix.startsWith("public/") && !/\.py$/.test(posix)) {
+    if (posix.startsWith("public/") && !/\.py$/i.test(posix)) {
       for (const mm of src.matchAll(new RegExp(NET_MODULE.source, "g"))) { fails.push(`FAIL F2-1 ${posix}: imports node:${mm[3]} in browser code`); break; }
       if (BUILTIN_ACCESS.test(code) || REQUIRE_VALUE.test(code) || computedLoad(src) || RAW_CLIENT[5][0].test(src))
         fails.push(`FAIL F2-1 ${posix}: raw HTTP client (module loader or built-in access) in browser code`);
@@ -142,7 +165,7 @@ export function floorCheck(dir) {
     // F2 is server-side: browser code under public/ talks to its own origin and is covered by F1-4.
     if (posix !== "src/safe-fetch.mjs" && !isTest && !posix.startsWith("public/")) {
       for (const [re, what] of RAW_CLIENT) if (re.test(src)) fails.push(`FAIL F2-1 ${posix}: raw HTTP client (${what}) outside src/safe-fetch.mjs`);
-      if (!/\.py$/.test(posix)) {
+      if (!/\.py$/i.test(posix)) {
         if (CLIENT_IDENT.test(code)) fails.push(`FAIL F2-1 ${posix}: raw HTTP client (fetch/WebSocket/EventSource/XMLHttpRequest used) outside src/safe-fetch.mjs`);
         if (BUILTIN_ACCESS.test(code)) fails.push(`FAIL F2-1 ${posix}: raw HTTP client (built-in module access: getBuiltinModule/binding) outside src/safe-fetch.mjs`);
         if (DYNAMIC_CODE.test(code)) fails.push(`FAIL F2-1 ${posix}: raw HTTP client (eval/Function/WebAssembly can build one at run time) outside src/safe-fetch.mjs`);
@@ -176,7 +199,7 @@ export function floorCheck(dir) {
         // string like "http://…" is not a use; an interpolated template literal is kept and checked.
         const lines = src.split("\n"); lines.splice(lines.indexOf(allowedLine), 1);   // only the one allowed import
         const body = lines.join("\n")
-          .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\$])*`/g, (x) => " ".repeat(x.length));
+          .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n\r\u2028\u2029]*|"(?:\\.|[^"\\\n\r])*"|'(?:\\.|[^'\\\n\r])*'|`(?:\\.|[^`\\$])*`/g, (x) => " ".repeat(x.length));
         for (const u of body.matchAll(new RegExp(`(^|[^.\\w$])${binding}(?![\\w$])`, "g"))) {
           const after = body.slice(u.index + u[0].length);
           const ok = after.match(/^\s*\.\s*(createServer|STATUS_CODES|METHODS)(?![\w$])/);
@@ -188,7 +211,7 @@ export function floorCheck(dir) {
     // finding, however it is spelled (`process . env`, `process\n.env`, `const p = process`), once comments and
     // strings are blanked (an interpolated template literal is kept and checked). A string that is exactly "process" is flagged too, for computed access (`globalThis["process"]`).
     if (posix.startsWith("public/")) {
-      const code = src.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`/g,
+      const code = src.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n\r\u2028\u2029]*|"(?:\\.|[^"\\\n\r])*"|'(?:\\.|[^'\\\n\r])*'|`(?:\\.|[^`\\])*`/g,
         (x) => (/^(["'`])process\1$/.test(x) ? "process" : x[0] === "`" && x.includes("${") ? x : " ".repeat(x.length)));
       if (/(^|[^.\w$])process(?![\w$])/.test(jsUnescape(code)) || (MARKUP.test(posix) && rawProcessAccess(text))) fails.push(`FAIL F1-4 ${posix}: client code reads process.env`);
     }
