@@ -50,6 +50,11 @@ test("AT11 one open merge per project, of its own module and commit, closed once
     await rejects(c, MERGE, [f.project, f.module, g.commit, from], { code: CHECK, message: /does not belong/ });
     await rejects(c, MERGE, [f.project, g.module, f.commit, from], { code: CHECK, message: /does not belong/ });
     await rejects(c, MERGE, [f.project, f.module, f.commit, "main"], { code: CHECK, constraint: "release_merge_from_sha_valid" });
+    await c.query("UPDATE commit SET module_id = $2 WHERE id = $1", [f.commit, f.module]);
+    const ms = await one(c, "SELECT milestone_id FROM module WHERE id = $1", [f.module]);
+    const b = await one(c, "INSERT INTO module (project_id, milestone_id, key, title, lane, contract_path, updated_at) VALUES ($1, $2, 'M9', 'Other', 1, 'docs/modules/M9.md', now()) RETURNING id", [f.project, ms.milestone_id]);
+    await rejects(c, MERGE, [f.project, b.id, f.commit, from], { code: CHECK, message: /does not belong/ });
+    await rejects(c, "INSERT INTO release_merge (project_id, module_id, commit_id, from_sha, status, closed_at) VALUES ($1, $2, $3, $4, 'merged', now())", [f.project, f.module, f.commit, from], { code: CHECK, message: /starts open/ });
     const m = await one(c, MERGE, [f.project, f.module, f.commit, from]);
     await rejects(c, MERGE, [f.project, f.module, f.commit, from], { code: UNIQUE });
     await one(c, MERGE, [g.project, g.module, g.commit, from]);
@@ -71,6 +76,7 @@ test("AT11 the plan of a commit is stored once and never changed", async () => {
     const p = await one(c, PLAN, [f.commit, "{}"]);
     await rejects(c, PLAN, [f.commit, "{}"], { code: UNIQUE });
     await rejects(c, "UPDATE release_plan SET plan = '[]' WHERE id = $1", [p.id], { code: CHECK, message: /append-only/ });
+    await rejects(c, "DELETE FROM release_plan WHERE id = $1", [p.id], { code: CHECK, message: /append-only/ });
   });
 });
 

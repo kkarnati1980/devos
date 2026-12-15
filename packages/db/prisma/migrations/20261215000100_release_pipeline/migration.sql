@@ -69,9 +69,13 @@ BEGIN
     END IF;
     RETURN NEW;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM "commit" WHERE id = NEW.commit_id AND project_id = NEW.project_id)
+  IF NEW.status <> 'open' THEN
+    RAISE EXCEPTION 'release_merge %: a merge starts open', NEW.id USING ERRCODE = 'check_violation';
+  END IF;
+  -- A commit that names a module names the one this merge is for: a failed preview is sent back to it (decision 11).
+  IF NOT EXISTS (SELECT 1 FROM "commit" WHERE id = NEW.commit_id AND project_id = NEW.project_id AND (module_id IS NULL OR module_id = NEW.module_id))
      OR NOT EXISTS (SELECT 1 FROM "module" WHERE id = NEW.module_id AND project_id = NEW.project_id) THEN
-    RAISE EXCEPTION 'release_merge %: module or commit does not belong to project %', NEW.id, NEW.project_id USING ERRCODE = 'check_violation';
+    RAISE EXCEPTION 'release_merge %: module or commit does not belong to project % or to each other', NEW.id, NEW.project_id USING ERRCODE = 'check_violation';
   END IF;
   RETURN NEW;
 END $$;
@@ -80,6 +84,9 @@ CREATE TRIGGER release_merge_guard BEFORE INSERT OR UPDATE ON "release_merge"
 
 -- Decision 5: the joined plan is a fixed fact of its commit.
 CREATE TRIGGER release_plan_immutable BEFORE UPDATE ON "release_plan"
+  FOR EACH ROW EXECUTE FUNCTION devos_reject_update();
+
+CREATE TRIGGER release_plan_no_delete BEFORE DELETE ON "release_plan"
   FOR EACH ROW EXECUTE FUNCTION devos_reject_update();
 
 -- D1 for both environments: the same function as before without its `live` condition.
