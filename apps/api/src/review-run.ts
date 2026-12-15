@@ -20,9 +20,9 @@ export interface ReviewRunDeps extends Omit<ReviewJobDeps, "call"> {
   /**
    * Design note "A call is sent only inside its marker's deadline" (Codex PR411-r1 (1)) and PR413-r3 (a): the one review
    * call, with `timeoutMs = REVIEW_TIMEOUT_MS` (the answer window, counted from the write) and `deadlineAt`, the marker's
-   * `ts + REVIEW_TIMEOUT_MS`, which bounds only the send, and `beforeSend`, the ownership re-read (Codex PR423-r2 (2)). c2-b
+   * `ts + REVIEW_TIMEOUT_MS`, which bounds only the send, and `beforeSend`, the send claim (`mayStill`). c2-b
    * wires `requestReview(socket, req, { timeoutMs, deadlineAt, beforeSend })`, which awaits `beforeSend` after the connect and
-   * checks the deadline after it, before the request is written, so a late connect or a lost marker answers `not_sent`.
+   * checks the deadline after it, before the request is written, so a late connect or a refused claim answers `not_sent`.
    */
   call: (req: ReviewRequest, opts: { timeoutMs: number; deadlineAt: number; beforeSend: () => Promise<boolean> }) => Promise<ReviewCallResult>;
   /** The delivery's own monotonic clock in milliseconds, which times the marker's deadline (default `performance.now`; tests move it). */
@@ -122,7 +122,7 @@ export const NOT_CALLED = "review-not-called";
 export const SENDING = "review-sending";
 /**
  * Design note "The paid answer is logged before anything acts on it, and every delivery answers from the log" (a): the
- * event a run writes at seq 2 when the call returned a verdict, before that verdict is stored. It carries the bill and
+ * event a run writes right after its send claim when the call returned a verdict, before that verdict is stored. It carries the bill and
  * the paid verdict (`unstored`), so a redelivery finishes it from its own bill and verdict, never the estimate.
  */
 export const ANSWERED = "review-answered";
@@ -582,7 +582,7 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // An answer not yet stored reports, if it stops, the failure that keeps its verdict (`review-store_failed`).
   const reason = unstored ? "review-store_failed" : reasonOf(outcome);
   const incomplete = (): ReviewRunResult => (verdict || errs.stored ? incompleteOf(outcome, "succeeded", STORED, errs.n) : incompleteOf(outcome, "failed", reason, errs.n));
-  // The outcome event is written first, at the seq after the marker: it is the record every later write is finished from.
+  // The outcome event is written first, at the seq after this delivery's newest own event (the claim, or the marker): it is the record every later write is finished from.
   // Design note "The paid answer survives one failed write" (Codex PR408-r1 (1)): a failed append is read back (a write
   // that committed but lost its reply is this very event) and tried once more. Only if both fail does the marker stay
   // newest. A paid verdict is then still stored directly, so the head keeps it. Known gap (double fault, carried to c2-b):
@@ -591,8 +591,15 @@ export async function runReview(deps: ReviewRunDeps, job: ReviewRunJob): Promise
   // stored; c2-b's driver reads the stored verdict for the head first.
   const heldUntil = leaseEnd(deps);
   if (claiming) await claiming;
-  const logged = await logOutcome(store, runId, outcome, errs, base + 1);
-  // Design note "Every time limit is judged on every clock that bounds it" (b), Codex PR415-r3: seq 2 holding another
+  let logged = await logOutcome(store, runId, outcome, errs, base + 1);
+  // Pre-review 2 of a2 (low 3): a claim that committed with its reply lost, whose read-back failed too, sent nothing but
+  // holds seq 2. Recognised here by its own token, so the outcome follows it at seq 3 and an unsent call is never left
+  // looking like one that may have been sent (which a redelivery would bill).
+  if (logged === "theirs" && claiming && base === 1 && (await owns(store, runId, 2, errs.by)) && (await isClaim(store, runId))) {
+    base = 2;
+    logged = await logOutcome(store, runId, outcome, errs, 3);
+  }
+  // Design note "Every time limit is judged on every clock that bounds it" (b), Codex PR415-r3: that seq holding another
   // event means this delivery no longer holds the marker (a redelivery took over after its lease, e.g. while this worker
   // was suspended). The seq is the fence: this delivery writes and stores nothing more, and the queue's redelivery answers
   // from the log (the run is the other delivery's, billed and ended by it).

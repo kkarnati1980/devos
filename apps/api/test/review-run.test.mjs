@@ -1553,3 +1553,34 @@ test("Pre-review of a2 (low 2): a client that gives up while the claim is pendin
   assert.equal(store.costs.length, 0);
   assert.notEqual(out.reason, "review-interrupted");
 });
+
+test("Pre-review 2 of a2 (low 2): a paid answer that cannot be logged after its claim still has its verdict stored for the head", async () => {
+  const store = seeded();
+  const append = store.appendEvent.bind(store);
+  store.appendEvent = async (e) => { if (e.seq === 3) throw new Error("db down"); return append(e); };
+  const rows = [];
+  const out = await runReview(deps(store, gated(async () => ({ status: "verdict", usage: U, verdict: PASS })), async (r) => { rows.push(r); }), job());
+  assert.equal(store.events.filter((e) => e.runId === "run-1").at(-1).payload.status, SENDING);
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0].verdict, PASS);
+  assert.equal(out.status, "incomplete");
+  assert.deepEqual(out.usage, U);
+});
+
+test("Pre-review 2 of a2 (low 3): a claim that committed, with its reply and its read-back lost, sends nothing and is never left as a call that may have been sent", async () => {
+  const store = seeded();
+  const claim = store.claimSend.bind(store);
+  const last = store.lastEvent.bind(store);
+  let failReads = 0;
+  store.lastEvent = async (id) => { if (failReads > 0) { failReads--; throw new Error("db down"); } return last(id); };
+  store.claimSend = async (...a) => { await claim(...a); failReads = 1; throw new Error("reply lost"); };
+  let sent = 0;
+  const out = await runReview(deps(store, gated(async () => { sent++; return { status: "verdict", usage: U, verdict: PASS }; })), job());
+  const evs = store.events.filter((e) => e.runId === "run-1");
+  assert.equal(sent, 0);
+  assert.equal(evs[1].payload.status, SENDING);
+  assert.equal(evs[2].seq, 3);
+  assert.equal(evs[2].payload.reason, "review-not_sent");
+  assert.equal(store.costs.length, 0);
+  assert.notEqual(out.reason, "review-interrupted");
+});
