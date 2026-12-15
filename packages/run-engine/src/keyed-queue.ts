@@ -87,9 +87,12 @@ export class KeyedQueue<T extends object> {
           id: String(job.id),
           get data() { return data; },
           delivery: job.attemptsStarted,
-          save: async (fields) => {
+          // Not async: the promise returned is the one caught below, so a save nobody awaited never ends the process.
+          save: (fields) => {
             const next = { ...wanted, ...fields };
-            const json = JSON.stringify(next); // a value JSON refuses throws here and spoils no later save
+            let json: string;
+            // A value JSON refuses is refused here and spoils no later save.
+            try { json = JSON.stringify(next); } catch (e) { return Promise.reject(e); }
             wanted = next;
             const mine = last.then(async () => {
               const key = this.queue.toKey(String(job.id));

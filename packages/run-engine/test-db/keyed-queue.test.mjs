@@ -116,7 +116,13 @@ test("AT16: before a deferral, saves nobody awaited are finished and a failed on
   const real = q.redis.eval.bind(q.redis);
   q.start(async (job) => {
     seen.push({ ...job.data });
-    if (job.delivery === 1) { void job.save({ x: 1 }); void job.save({ y: 2 }); return { deferMs: 1 }; }
+    if (job.delivery === 1) {
+      // Nobody awaits these, and the first one fails: the process goes on and both fields arrive.
+      q.redis.eval = async () => { q.redis.eval = real; throw new Error("redis"); };
+      void job.save({ x: 1 });
+      void job.save({ y: 2 });
+      return { deferMs: 1 };
+    }
     if (job.delivery === 2) {
       await assert.rejects(job.save({ bad: 1n }), TypeError);
       q.redis.eval = async () => { q.redis.eval = real; throw new Error("redis"); };
