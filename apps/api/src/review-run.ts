@@ -178,7 +178,7 @@ export const RESUMED = "review-resumed";
 const NOT_CALLED_REASON = "review-not_called";
 /** A repeat delivery that could not read the run: nothing written, nothing called, left for a later delivery. */
 const UNREADABLE = "review-run_unreadable";
-const INTERRUPTED = "review-interrupted";
+export const INTERRUPTED = "review-interrupted";
 /**
  * A delivery that writes an outcome or progress event holds the run until it writes the next one. A repeat delivery
  * resumes from an event only once it is older than this lease, so it never races a live delivery's write (two
