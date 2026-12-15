@@ -265,8 +265,8 @@ test("c3-b-3c-1: the proof runs its command for real: each thing a sandbox must 
   const refused = (p) => assert.rejects(p, /^Error: review-sandbox-not_proved$/);
   await prove("sealed", sealed);
   await refused(prove("no-sandbox-at-all", ""));
-  // A Codex that no longer gives the model's commands what its git needs. Before the seal: after it, only root could change the directory.
-  await refused(prove("no-git", `fs.rmSync(".git", { recursive: true, force: true }); ${sealed}`));
+  // A Codex that no longer gives the model's commands what its git needs. By the environment: the checkout is not the model user's to change.
+  await refused(prove("no-git", `${sealed} process.env.GIT_DIR = "/nonexistent";`));
   await refused(prove("writes", noNetwork));
   await refused(prove("network", readOnly));
   await refused(prove("cannot-read", `${sealed} a[2] = "exit 11";`));
