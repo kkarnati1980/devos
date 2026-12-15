@@ -234,18 +234,24 @@ async function published(files: readonly Seen[], manifests: ReadonlyMap<string, 
     }
     const [algorithm = "", sum] = doc.integrity.split(" ")[0]!.split(/-(.*)/s);
     if (tarball === null || !["sha512", "sha1"].includes(algorithm) || createHash(algorithm).update(tarball).digest("base64") !== sum) continue;
-    const sums = new Map<string, string>(), max = tools.maxUnpacked ?? MAX_UNPACKED;
+    const sums = new Map<string, string>(), max = tools.maxUnpacked ?? MAX_UNPACKED, wanted = new Set(by.get(id)!.map((f) => f.inside)), packed = tarball;
     let size = 0;
+    // Counted before the tar is read, so that very many empty files count too.
+    const tar = async function* (): AsyncGenerator<Buffer> {
+      for await (const c of Readable.from([packed]).pipe(createGunzip())) {
+        if (deadline.aborted) failed("a package was not unpacked in time");
+        size += (c as Buffer).length;
+        if (size > max) throw new Error("too large");
+        yield c as Buffer;
+      }
+    };
     try {
-      await entries(Readable.from([tarball]).pipe(createGunzip()), async (e) => {
+      await entries(Readable.from(tar()), async (e) => {
+        const inside = e.header.name.replace(/^[^/]*\//, "");
+        if (!wanted.has(inside)) return;
         const hash = createHash("sha256");
-        for await (const c of e) {
-          if (deadline.aborted) failed("a package was not unpacked in time");
-          size += (c as Buffer).length;
-          if (size > max) throw new Error("too large");
-          hash.update(c as Buffer);
-        }
-        sums.set(e.header.name.replace(/^[^/]*\//, ""), hash.digest("hex"));
+        for await (const c of e) hash.update(c as Buffer);
+        sums.set(inside, hash.digest("hex"));
       });
     } catch (e) { if (size > max) continue; throw e; }
     for (const { inside, file } of by.get(id)!) if (sums.get(inside) === file.sha256) out.add(file);
@@ -258,7 +264,8 @@ const CLIENT = /^(public|static|client|browser|www|wwwroot|htdocs|html|prerender
 const SERVER = /^(server|node_modules)$/i;
 /** Also the build's folder for the server's own chunks (Vite), so it tells only outside a folder of SERVER. */
 const ASSETS = /^assets$/i;
-const PAGE = /\.(html?|rsc)$/i;
+/** Pages; `.body` is what Next.js keeps of a route that answers the same to everyone. */
+const PAGE = /\.(html?|rsc|body)$/i;
 /** Deeper than any real file; such a one counts as served, so a path cannot be made costly to judge. */
 const MAX_DEPTH = 64;
 /**
