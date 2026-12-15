@@ -1,9 +1,11 @@
 // M3.5-c1 (docs/modules/M3.5.md, decisions 8 and 9): whether the app on its preview address is the deployed commit and
 // answers as its modules say. DevOS sends every request itself; what comes back is data and is never kept.
 
-export interface SmokeProbe { id: string; path: string; status: number; contains?: string }
+export interface SmokeProbe { id: string; requirementIds: string[]; path: string; status: number; contains?: string }
 /** What is kept of one request. `status` 0: no answer. */
 export interface ProbeResult { id: string; status: number; ok: boolean; ms: number }
+/** What the module is asked about: the deploy itself, or one of the two checks every app has. No probe may take these names. */
+const OWN = ["deploy", "refused", "health", "ready"];
 /** `failed` holds `health`, `ready` or the ids of the probes that failed. */
 export interface PreviewCheck { ok: boolean; failed: string[]; results: ProbeResult[] }
 
@@ -20,25 +22,28 @@ export const MAX_PROBES = 50;
 export const MAX_BODY = 64 * 1024;
 const REQUEST_MS = 10_000;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-/** A path and nothing else: printable ASCII, no second slash or backslash that a URL parser could read as a host. */
-const PATH = /^\/(?![/\\])[!-~]{0,499}$/;
+/** A path and nothing else: printable ASCII. `//` and a backslash are refused anywhere, so no parser can read a host in it. */
+const PATH = /^\/[!-~]{0,499}$/;
+/** M3.3's requirement id (decision 2a there). */
+const REQUIREMENT = /^(?=.{1,128}$)[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
 const SHA = /^[0-9a-f]{40}$/;
 const bad = (why: string): never => { throw new Error(`release-probe-invalid: ${why}`); };
 
 /** Reads the probes a module contract declares. A wrong one is refused as a whole, before any request. */
 export function parseProbes(input: unknown): SmokeProbe[] {
   if (!Array.isArray(input) || input.length > MAX_PROBES) return bad(`a list of at most ${MAX_PROBES}`);
-  const seen = new Set<string>(["health", "ready"]);
+  const seen = new Set<string>(OWN);
   return input.map((x: unknown) => {
     const p = (typeof x === "object" && x !== null ? x : {}) as Record<string, unknown>;
-    const { id, path, status, contains } = p;
+    const { id, requirementIds: reqs, path, status, contains } = p;
     if (typeof id !== "string" || !ID.test(id) || seen.has(id)) return bad("id");
     seen.add(id);
-    if (typeof path !== "string" || !PATH.test(path) || /[\\#]/.test(path)) return bad(`path of ${id}`);
+    if (typeof path !== "string" || !PATH.test(path) || /\/\/|[\\#]/.test(path)) return bad(`path of ${id}`);
+    if (!Array.isArray(reqs) || reqs.length > 20 || !reqs.every((r) => typeof r === "string" && REQUIREMENT.test(r))) return bad(`requirementIds of ${id}`);
     // A redirect is never followed, so it can never be what a probe expects.
     if (!Number.isInteger(status) || (status as number) < 200 || (status as number) > 599 || Math.floor((status as number) / 100) === 3) return bad(`status of ${id}`);
     if (contains !== undefined && (typeof contains !== "string" || contains.length < 1 || contains.length > 200)) return bad(`contains of ${id}`);
-    return { id, path, status: status as number, ...(contains === undefined ? {} : { contains }) };
+    return { id, requirementIds: [...(reqs as string[])], path, status: status as number, ...(contains === undefined ? {} : { contains }) };
   });
 }
 
@@ -79,7 +84,7 @@ export class PreviewAddress {
     this.everyMs = o.everyMs ?? 3_000;
   }
 
-  private async ask(p: SmokeProbe, judge: (text: string) => boolean): Promise<ProbeResult> {
+  private async ask(p: Pick<SmokeProbe, "id" | "path" | "status">, judge: (text: string) => boolean): Promise<ProbeResult> {
     const started = this.now();
     let status = 0;
     let ok = false;
@@ -94,7 +99,7 @@ export class PreviewAddress {
     return { id: p.id, status, ok, ms: Math.max(0, Math.round(this.now() - started)) };
   }
 
-  private async until(deadline: number, p: SmokeProbe, judge: (text: string) => boolean): Promise<ProbeResult> {
+  private async until(deadline: number, p: Pick<SmokeProbe, "id" | "path" | "status">, judge: (text: string) => boolean): Promise<ProbeResult> {
     for (;;) {
       const r = await this.ask(p, judge);
       if (r.ok || this.now() + this.everyMs >= deadline) return r;

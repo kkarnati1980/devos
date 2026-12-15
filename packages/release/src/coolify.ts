@@ -42,8 +42,13 @@ export class PreviewApplication {
     const flags = older ? { is_build_time: false } : { is_buildtime: false, is_runtime: true };
     await this.http.write(own.length ? "PATCH" : "POST", `${this.app}/envs`, { key: KEY, value: sha, is_preview: false, is_literal: true, ...flags });
     const back = (await this.env()).own;
-    // Two entries, or a value Coolify hides, prove nothing about which one the app gets.
-    if (back.length !== 1 || back[0]?.value !== sha || back[0]?.is_runtime === false) throw new ReleaseCoolifyError("env_not_set", KEY);
+    const e = back[0];
+    // M2.4 part 12: runtime-only is proven by every flag this Coolify has, never assumed from a missing one. Two entries,
+    // or a value Coolify hides, prove nothing about which one the app gets.
+    const runtime = e !== undefined && ("is_buildtime" in e || "is_runtime" in e
+      ? e.is_buildtime === false && e.is_runtime === true && e.is_build_time !== true
+      : e.is_build_time === false);
+    if (back.length !== 1 || e?.value !== sha || e.is_preview !== false || !runtime) throw new ReleaseCoolifyError("env_not_set", KEY);
   }
 
   /** Asks for the deploy, once. */
@@ -85,8 +90,11 @@ export interface PreviewDeploy {
   now?: () => number;
 }
 
-/** `failed` as in `PreviewCheck`, or `deploy` when Coolify says the deploy failed, or it did not end in time. */
-export type DeployOutcome = Omit<PreviewCheck, "ok"> & { ok: boolean };
+/**
+ * `failed` as in `PreviewCheck`; or `deploy`: Coolify says it failed, or it did not end in time; or `refused`: Coolify
+ * answered the submission with a 4xx, so nothing was deployed and the caller takes the attempt back.
+ */
+export type DeployOutcome = PreviewCheck;
 
 export const DEPLOY_MS = 15 * 60_000;
 export const HEALTH_MS = 2 * 60_000;
@@ -103,18 +111,30 @@ export async function deployPreview(d: PreviewDeploy): Promise<DeployOutcome> {
   if (d.from === "new") {
     await d.app.prepare(d.sha);
     await d.record.submitting();
-    id = await d.app.submit().catch(() => null);
+    try { id = await d.app.submit(); } catch (e) {
+      const status = (e as { status?: unknown } | null)?.status;
+      // 408 and 429 say nothing certain about what was done.
+      if (typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429) return { ok: false, failed: ["refused"], results: [] };
+      id = null;
+    }
     if (id !== null) await d.record.submitted(id);
   } else id = d.from.deployment;
 
-  // With a lost answer the deploy may well be running: the app itself is asked for as long as a deploy may take.
-  if (id === null) return d.address.check(d.sha, d.probes, deployMs);
   const deadline = now() + deployMs;
+  const healthMs = d.healthMs ?? HEALTH_MS;
+  const pollMs = d.pollMs ?? 5_000;
+  // With a lost answer the deploy may well be running: the app itself is asked for as long as a deploy may take. A
+  // failure before that may still be an earlier container of the same commit.
+  while (id === null) {
+    const r = await d.address.check(d.sha, d.probes, Math.max(0, deadline - now()));
+    if (r.ok || now() + pollMs >= deadline) return r;
+    await sleep(pollMs);
+  }
   for (;;) {
-    // A poll that fails says nothing about the deploy.
-    const s = await d.app.state(id).catch(() => "running" as const);
-    if (s === "finished") return d.address.check(d.sha, d.probes, d.healthMs ?? HEALTH_MS);
+    // A poll that fails says nothing about the deploy; if that is how the wait ends, the app is asked instead.
+    const s = await d.app.state(id).catch(() => null);
+    if (s === "finished" || (s === null && now() >= deadline)) return d.address.check(d.sha, d.probes, healthMs);
     if (s === "failed" || now() >= deadline) return { ok: false, failed: ["deploy"], results: [] };
-    await sleep(d.pollMs ?? 5_000);
+    await sleep(pollMs);
   }
 }

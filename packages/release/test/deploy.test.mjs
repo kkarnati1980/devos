@@ -22,6 +22,7 @@ function coolify(o = {}) {
     if (path === APP) { c.commit = body.git_commit_sha; return { status: 200, body: {} }; }
     if (path === `${APP}/envs`) {
       if (method === "POST") c.envs.push({ ...body }); else if (!o.stuckEnv) Object.assign(c.envs.find((e) => e.key === body.key && !e.is_preview), body);
+      o.afterEnv?.(c.envs);
       return { status: 200, body: {} };
     }
     if (o.submit) return o.submit();
@@ -60,6 +61,13 @@ test("AT8: the deploy is asked for once, only after the commit and GIT_SHA read 
   const older = coolify({ envs: [{ key: "X", value: "1", is_build_time: false, is_preview: false }] });
   await run(older).p;
   assert.equal("is_runtime" in older.envs[1], false);
+  // M2.4 part 12: runtime-only and not a pull-request preview must be proven by the read, not assumed.
+  for (const wrong of [{ is_buildtime: true }, { is_buildtime: null }, { is_runtime: null }, { is_runtime: false }, { is_build_time: true }, { is_preview: null }, { value: null }]) {
+    const c = coolify({ afterEnv: (envs) => Object.assign(envs[0], wrong) });
+    const { p, log } = run(c);
+    await assert.rejects(p, (e) => e.code === "env_not_set", JSON.stringify(wrong));
+    assert.deepEqual([c.deploys(), log], [0, []]);
+  }
   // Nothing is asked of Coolify, and no attempt is used, when either does not read back.
   const row = { key: "GIT_SHA", value: OLD, is_preview: false, is_runtime: true };
   for (const [o, code] of [[{ stuckCommit: true }, "commit_not_set"], [{ envs: [row], stuckEnv: true }, "env_not_set"], [{ envs: [{ ...row }, { ...row }] }, "env_not_set"], [{ envs: [{ value: "x" }] }, "bad_answer"]]) {
@@ -77,6 +85,17 @@ test("AT8: a lost answer is never asked again here; the app is watched for as lo
     assert.deepEqual(await p, pass);
     assert.deepEqual([c.deploys(), log, checks], [1, ["submitting after 0 deploys"], [[SHA, 900_000]]]);
   }
+  // A failed check may still be an earlier container of the same commit, so it is asked again until the time is up.
+  const answers = [{ ok: false, failed: ["home"], results: [] }, pass];
+  const c2 = coolify({ submit: () => { throw new Error("timeout"); } });
+  assert.deepEqual(await run(c2, { with: { address: { check: async () => answers.shift() } } }).p, pass);
+  // A definite no is not a lost answer: nothing was deployed, and nobody waits for it.
+  for (const status of [400, 403, 404, 422]) {
+    const c = coolify({ submit: () => { throw Object.assign(new Error("http"), { status }); } });
+    const { p, checks } = run(c);
+    assert.deepEqual([await p, checks, c.deploys()], [{ ok: false, failed: ["refused"], results: [] }, [], 1]);
+  }
+  for (const status of [408, 429, 500]) assert.deepEqual(await run(coolify({ submit: () => { throw Object.assign(new Error("http"), { status }); } })).p, pass);
   // After a crash the deploy that was asked for is followed, not repeated.
   for (const [deployment, ms] of [["dep1", 120_000], [null, 900_000]]) {
     const c = coolify();
@@ -88,11 +107,13 @@ test("AT8: a lost answer is never asked again here; the app is watched for as lo
 
 test("AT9: Coolify's failure or silence is a failed deploy; its success is not yet a success", async () => {
   const failed = { ok: false, failed: ["deploy"], results: [] };
-  for (const s of ["failed", "error", "cancelled-by-user", "in_progress", "lost"]) {
+  for (const s of ["failed", "error", "cancelled-by-user", "in_progress"]) {
     const { p, checks } = run(coolify({ states: [s] }));
     assert.deepEqual(await p, failed, s);
     assert.deepEqual(checks, []);
   }
+  const blind = run(coolify({ states: ["lost"] })); // Coolify cannot be asked any more: the app can
+  assert.deepEqual([await blind.p, blind.checks], [pass, [[SHA, 120_000]]]);
   const bad = { ok: false, failed: ["health"], results: [] };
   assert.deepEqual(await run(coolify(), { check: bad }).p, bad);
   assert.deepEqual(await run(coolify({ states: ["lost", "in_progress", "finished"] })).p, pass);
@@ -114,7 +135,7 @@ const site = (o = {}) => (req, res) => {
 };
 
 test("AT9: a deploy has succeeded only when the app names the commit, is ready and answers every probe", async (t) => {
-  const probes = parseProbes([{ id: "home", path: "/", status: 200, contains: "Hello" }, { id: "guard", path: "/api/x?y=1", status: 401 }]);
+  const probes = parseProbes([{ id: "home", requirementIds: ["FR-1"], path: "/", status: 200, contains: "Hello" }, { id: "guard", requirementIds: [], path: "/api/x?y=1", status: 401 }]);
   const good = { "/": [200, "Hello KK"], "/api/x?y=1": [401, ""] };
   const failed = async (o, wait = 5) => (await (await app(t, site({ ...good, ...o }))).address.check(SHA, probes, wait)).failed;
   const a = await app(t, site(good));
@@ -133,13 +154,14 @@ test("AT9: a deploy has succeeded only when the app names the commit, is ready a
 });
 
 test("AT10: a probe can name only a path on the preview address, and nothing of an answer is kept", async (t) => {
-  const one = (o) => [{ id: "p", path: "/", status: 200, ...o }];
-  for (const path of ["http://x/", "//x/", "/\\x/", "\\\\x", "x", "", "/a b", "/a\nb", "/a\u0000", "/é", "/a\\b", "/#x", `/${"a".repeat(500)}`, 5, null]) {
+  const one = (o) => [{ id: "p", requirementIds: ["DV-FR-006"], path: "/", status: 200, ...o }];
+  for (const path of ["http://x/", "//x/", "/\\x/", "\\\\x", "x", "", "/a b", "/a\nb", "/a\u0000", "/é", "/a\\b", "/#x", "/a//b", "/.//x", "/..//x", "/http://x/", `/${"a".repeat(500)}`, 5, null]) {
     assert.throws(() => parseProbes(one({ path })), /release-probe-invalid/, String(path));
   }
-  for (const o of [{ id: "health" }, { id: "a b" }, { id: 1 }, { status: 302 }, { status: 199 }, { status: "200" }, { contains: "" }, { contains: "x".repeat(201) }]) assert.throws(() => parseProbes(one(o)), /release-probe-invalid/);
+  assert.deepEqual(parseProbes(one()), one());
+  for (const o of [{ id: "health" }, { id: "deploy" }, { id: "refused" }, { requirementIds: undefined }, { requirementIds: ["fr-1"] }, { requirementIds: Array(21).fill("FR-1") }, { id: "a b" }, { id: 1 }, { status: 302 }, { status: 199 }, { status: "200" }, { contains: "" }, { contains: "x".repeat(201) }]) assert.throws(() => parseProbes(one(o)), /release-probe-invalid/);
   assert.throws(() => parseProbes([...one(), ...one()]), /release-probe-invalid/);
-  assert.throws(() => parseProbes(Array.from({ length: 51 }, (_, i) => ({ id: `p${i}`, path: "/", status: 200 }))), /release-probe-invalid/);
+  assert.throws(() => parseProbes(Array.from({ length: 51 }, (_, i) => ({ ...one()[0], id: `p${i}`, path: "/", status: 200 }))), /release-probe-invalid/);
   for (const [ip, port] of [["127.0.0.1", 20000], ["100.63.0.1", 20000], ["100.128.0.1", 20000], ["100.64.0.999", 20000], ["devos", 20000], ["100.64.0.9", 80], ["100.64.0.9", 1.5]]) assert.throws(() => new PreviewAddress(ip, port), /release-address-invalid/);
 
   const secret = "answer-text-not-kept";
@@ -150,11 +172,11 @@ test("AT10: a probe can name only a path on the preview address, and nothing of 
   }));
   const r = await a.address.check(SHA, parseProbes([
     { id: "moved", path: "/moved", status: 200 }, { id: "big", path: "/big", status: 200, contains: secret }, { id: "said", path: "/said", status: 200, contains: secret },
-  ]), 5);
+  ].map((p) => ({ requirementIds: [], ...p }))), 5);
   assert.deepEqual(r.failed, ["moved", "big"]);
   assert.equal(a.asked.length, 5); // the redirect was not followed
   assert.equal(JSON.stringify(r).includes(secret), false);
 
   const slow = await app(t, (req, res) => { if (req.url === "/slow") res.writeHead(200).write("x"); else site()(req, res); });
-  assert.deepEqual((await slow.address.check(SHA, parseProbes([{ id: "slow", path: "/slow", status: 200 }]), 5)).failed, ["slow"]);
+  assert.deepEqual((await slow.address.check(SHA, parseProbes([{ id: "slow", requirementIds: [], path: "/slow", status: 200 }]), 5)).failed, ["slow"]);
 });
