@@ -78,7 +78,7 @@ async function runOnce(o: ServeOptions, req: Request, client: AbortSignal, maySt
   const run = (async (): Promise<Record<string, unknown>> => {
     if (req.kind === "tie-break") {
       const [usage, head, rulings] = readExact(await o.runners.tieBreak(req, opts), ["usage", "head", "rulings"], "run");
-      return { ok: true, head, rulings: rulings ?? null, usage: parseUsage(usage) };
+      return { ok: true, head: head ?? null, rulings: rulings ?? null, usage: parseUsage(usage) };
     }
     const [usage, verdict] = readExact(await o.runners.review(req, opts), ["usage", "verdict"], "run");
     // Null, not undefined: JSON would drop the key, and the client would not read the usage of an answer of another shape.
