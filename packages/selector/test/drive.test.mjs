@@ -58,6 +58,11 @@ test("AT-c2: a refused answer is paid for and asked again with the reason; after
   }
   const silent = models({ evaluate: [rows()], challenge: [items(add("SM-15"))], respond: [{ answers: [] }, {}, { answers: "yes" }] });
   assert.equal((await select(input(), silent.ask)).reason, "refused");
+  // The same when the third refusal also takes the rest of the cap.
+  const dear = { evaluate: 100_000, challenge: 120_000, respond: 120_000 };
+  for (const [cap, script, spent] of [[DEFAULT_CAP, { challenge: ["x"] }, 460_000], [600_000, { challenge: [items(add("SM-15"))], respond: ["x"] }, 580_000]]) {
+    assert.deepEqual(await select(input({ cap, costs: dear }), models({ evaluate: [rows()], ...script }, null).ask), { status: "no_selection", reason: "refused", spent });
+  }
   // The count is per question, not per run.
   const spread = models({ evaluate: ["x", "x", rows()], challenge: ["x", "x", items()] });
   assert.equal((await select(input(), spread.ask)).status, "selected");
@@ -72,9 +77,25 @@ test("AT-c3: an unknown cost counts as the worst case, a refused answer never as
   const m = models({ evaluate: ["x"], challenge: [items()] }, null);
   assert.deepEqual(await select(input({ cap: 120_000 }), m.ask), { status: "no_selection", reason: "budget", spent: 100_000 });
   assert.equal(m.calls.length, 2);
+  // A huge cost ends the run, and is not written down as a small one.
+  const huge = await select(input(), models({ evaluate: [rows()], challenge: [items()] }, 2e9).ask);
+  assert.deepEqual([huge.status, huge.ended, huge.spent], ["selected", "budget", DEFAULT_CAP]);
   const none = models({ evaluate: [rows()], challenge: [items()] });
   assert.equal((await select(input({ cap: 49_999 }), none.ask)).reason, "budget");
   assert.equal(none.calls.length, 0);
+});
+
+test("AT7 (through the driver): a call that would pass the cap is not made, and the run still ends with a decided selection", async () => {
+  const script = { evaluate: [rows()], challenge: [items(add("SM-15"), { ...add("SM-01"), verdict: "drop", requirement_ids: [] })] };
+  const noChallenge = models(script, null);
+  const a = await select(input({ cap: 89_999 }), noChallenge.ask);
+  assert.deepEqual([a.status, a.ended, a.challenges, a.spent, noChallenge.seen()], ["selected", "budget", 0, 50_000, ["evaluate:0:1"]]);
+  assert.deepEqual(a.selection.selected.map((r) => r.module), ["SM-01"]);
+  // No money for Claude's answer: Codex's add goes in, its drop does not.
+  const noAnswer = models(script, null);
+  const b = await select(input({ cap: 119_999 }), noAnswer.ask);
+  assert.deepEqual([b.status, b.ended, b.challenges, noAnswer.seen()], ["selected", "budget", 1, ["evaluate:0:1", "challenge:1:1"]]);
+  assert.deepEqual(parseSelection(b.file).selected.map((r) => r.module), ["SM-01", "SM-15"]);
 });
 
 test("AT-c4: no answer ends the run with the model call's own error; bad input is refused before anything is paid for", async () => {
@@ -88,6 +109,7 @@ test("AT-c4: no answer ends the run with the model call's own error; bad input i
   await refuses(select(input({ index: "" }), m.ask));
   await refuses(select(input({ catalogue: "1.0.1" }), m.ask));
   await refuses(select(input({ head: "main" }), m.ask));
+  await refuses(select(input({ requirementIds: Array.from({ length: 10_001 }, (_, i) => `FR-${i}`) }), m.ask));
   assert.equal(m.calls.length, 0);
 });
 
@@ -96,9 +118,14 @@ test("AT-c5: one code fence around the JSON is read; JSON with other text is ref
   const ok = models({ evaluate: ["```json\n" + j + "\n```", rows()], challenge: [items()] });
   await select(input(), ok.ask);
   assert.deepEqual(ok.seen(), ["evaluate:0:1", "challenge:1:1"]);
-  const no = models({ evaluate: [`Here it is: ${j}`, rows()], challenge: [items()] });
-  await select(input(), no.ask);
-  assert.deepEqual(no.seen(), ["evaluate:0:1", "evaluate:0:2", "challenge:1:1"]);
+  for (const text of [`Here it is: ${j}`, "``` note: I am not sure\n" + j + "\n```", j.replace("{", '{"rows":[],')]) {
+    const no = models({ evaluate: [text, rows()], challenge: [items()] });
+    await select(input(), no.ask);
+    assert.deepEqual(no.seen(), ["evaluate:0:1", "evaluate:0:2", "challenge:1:1"]);
+  }
+  // A member named twice would lose the objections.
+  const twice = models({ evaluate: [rows()], challenge: [`{"sha":"${HEAD}","items":[${JSON.stringify(add("SM-15"))}],"items":[]}`] });
+  assert.equal((await select(input(), twice.ask)).reason, "refused");
 });
 
 test("AT6 and AT-c1: KK's instructions and kept auto rows stand whatever the models say, and the prompts name them as fixed", async () => {
