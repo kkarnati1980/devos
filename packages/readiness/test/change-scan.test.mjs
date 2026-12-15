@@ -62,9 +62,9 @@ test("AT12: the licence is the registry's, not the lockfile's; copyleft fails SM
   assert.deepEqual([r.audit.ok, said(r.licences), r.licences.report], [true, [["licence_weak", id]], { "MPL-2.0": [id] }]);
   const approved = async (versions, licence) => (await deps(p, { approved: [{ name: "axe-core", versions, licence }] })).licences.ok;
   assert.deepEqual([await approved(["4.14.1"], "MPL-2.0"), await approved(["4.14.0"], "MPL-2.0"), await approved(["4.14.1"], "MIT")], [true, false, false]);
-  const none = app({ "node_modules/json-schema": entry("json-schema@0.2.3") }), unstated = { name: "json-schema", versions: ["0.2.3"], licence: "none stated" };
-  assert.deepEqual(said((await deps(none)).licences), [["licence_unknown", "json-schema@0.2.3"]]);
-  assert.equal((await deps(none, { approved: [unstated] })).licences.ok, true);
+  const old = app({ "node_modules/json-schema": entry("json-schema@0.2.3") }), listed = { name: "json-schema", versions: ["0.2.3"], licence: "(AFLv2.1) AND (BSD)" };
+  assert.deepEqual(said((await deps(old)).licences), [["licence_unknown", "json-schema@0.2.3"]]);
+  assert.equal((await deps(old, { approved: [listed] })).licences.ok, true);
 });
 
 test("AT12: a lockfile that does not say what is installed fails both checks", async () => {
@@ -122,6 +122,10 @@ test("AT12: a lockfile that leaves a package out or holds another version than w
   assert.deepEqual(await out({ [mini]: patched }, wants("0.0.8")), [["lockfile_out_of_sync", "minimist for the app"]]);
   assert.deepEqual(await out({ [mini]: patched }, wants("github:minimistjs/minimist#v0.2.1")), [["not_from_registry", "minimist for the app"]]);
   assert.deepEqual(await out({ [mini]: patched }, wants("latest")), []);
+  const extra = (spec, kind = "dependencies") => out({ "node_modules/fsevents": entry("fsevents@2.3.3", { [kind]: { minimist: spec } }) });
+  for (const kind of ["dependencies", "optionalDependencies", "peerDependencies"]) assert.deepEqual(await extra("0.0.8", kind), [["lockfile_out_of_sync", "minimist for fsevents@2.3.3"]], kind);
+  const named = await out({ "node_modules/fsevents": entry("fsevents@2.3.3", { dependencies: { minimist: "https://registry.npmjs.org/mkdirp/-/mkdirp-0.5.1.tgz" } }), [mini]: patched }, ({ pkg, lock }) => { pkg.dependencies = { fsevents: "2.3.3" }; lock.packages[""].dependencies = pkg.dependencies; });
+  assert.deepEqual(named, [["not_from_registry", "minimist for fsevents@2.3.3"]]);
   assert.equal((await out({ [mk]: mkdirp, [mini]: old }, only))[0][0], "critical_vulnerability");
   assert.deepEqual(await out({ [mk]: mkdirp, [mini]: patched }, (x) => { only(x); x.pkg.overrides = { minimist: "^1.2.8" }; }), []);
   assert.deepEqual(await out({ [mk]: mkdirp, [mini]: patched }, (x) => { only(x); x.pkg.overrides = { mkdirp: { minimist: "^1.2.8" } }; }), [["override_not_read", "mkdirp"]]);
@@ -139,6 +143,14 @@ test("AT12: only the registry's own documents are asked for, whatever a package 
     assert.deepEqual(said(r.audit), [["lockfile_out_of_sync", `${name} for fsevents@2.3.3`]]);
   }
   assert.deepEqual([...new Set(asked)], ["https://registry.npmjs.org/fsevents/2.3.3"]);
+});
+
+test("AT12: a peer that another package stands in for passes, and the older list of licences is read", async () => {
+  const doc = (more) => async (url) => (url.includes("/fsevents/") ? json({ name: "fsevents", version: "2.3.3", dist: { tarball: tgz("fsevents", "2.3.3"), integrity: REAL["fsevents@2.3.3"] }, ...more }) : fetch(url));
+  const p = app({ "node_modules/fsevents": entry("fsevents@2.3.3"), "node_modules/react": { ...entry("minimist@1.2.8"), name: "minimist" } }, ({ pkg, lock }) => { pkg.dependencies = { fsevents: "2.3.3", react: "npm:minimist@1.2.8" }; lock.packages[""].dependencies = pkg.dependencies; });
+  const r = await deps(p, { fetch: doc({ licenses: [{ type: "MIT" }], peerDependencies: { react: "^18" } }) });
+  assert.deepEqual([said(r.audit), said(r.licences), r.licences.report], [[], [], { MIT: ["fsevents@2.3.3", "minimist@1.2.8"] }]);
+  for (const [licenses, rule] of [[["MIT", { type: "GPL-3.0" }], "licence_strong"], [[], "licence_unknown"], [undefined, "licence_unknown"]]) assert.deepEqual(said((await deps(p, { fetch: doc({ licenses }) })).licences), [[rule, "fsevents@2.3.3"]]);
 });
 
 test("AT12: a package that brings others in its archive must have them in the lockfile", async () => {
@@ -171,7 +183,7 @@ test("AT6, AT13: a migration that the last release could not live with fails SM-
   const cases = {
     "DROP TABLE a;": "drop_object", "-- note\rDROP TABLE a;": "drop_object", "\uFEFFDROP TABLE a;": "drop_object",
     "DO $$ BEGIN DROP TABLE a; END $$;": "do_block", "-- sm06: contract nothing uses this any more\nDROP TABLE a;": "drop_object",
-    "SELECT $\u00e9$ ' $\u00e9$; DROP TABLE a; -- '": "unreadable_quoting", "SET standard_conforming_strings=off; SELECT '\\''; DROP TABLE a; --'": "unreadable_quoting",
+    "SELECT $\u00e9$ ' $\u00e9$; DROP TABLE a; -- '": "unreadable_quoting", "SELECT E'a'\n'\\'' ; DROP TABLE a; --'": "unreadable_quoting", "SELECT 1 AS \u00e9$x$; DROP TABLE a; --$x$": "unreadable_quoting", "SET standard_conforming_strings=off; SELECT '\\''; DROP TABLE a; --'": "unreadable_quoting",
   };
   for (const [text, rule] of Object.entries(cases)) {
     const r = await sql(project({ select: ["SM-06"], steps: [(s) => s.put("migrations/001.sql", text)] }));
@@ -211,6 +223,6 @@ test("F2-1: a raw client behind a lone line end, in a file without an ending, or
     const r = await rawClientScan(project({ steps: [(s) => { for (const [f, t] of puts) s.put(f, t); }] }), FLOOR_CHECK);
     assert.deepEqual(rules(r), [["raw_http_client", file]], file);
   }
-  const texts = await rawClientScan(project({ steps: [(s) => { for (const f of ["LICENSE", "CONTRIBUTING", "TODO", ".husky/pre-push", "Dockerfile.dev", "web/Dockerfile"]) s.put(f, CALL); s.put("bin/deploy", "#!/bin/sh\ngit fetch --all\n"); s.put("docs/x.txt", CALL); s.put("src/data.mjs", 'import d from "./d.json" with { type: "json" };\n'); s.put("src/d.json", '"fetch("'); }] }), FLOOR_CHECK);
+  const texts = await rawClientScan(project({ steps: [(s) => { for (const f of ["LICENSE", "CONTRIBUTING", "TODO", ".husky/pre-push", "Dockerfile.dev", "justfile", "web/Dockerfile"]) s.put(f, CALL); s.put("bin/deploy", "#!/bin/sh\ngit fetch --all\n"); s.put("docs/x.txt", CALL); s.put("src/data.mjs", 'import d from "./d.json" with { type: "json" };\n'); s.put("src/d.json", '"fetch("'); }] }), FLOOR_CHECK);
   assert.equal(texts.ok, true);
 });

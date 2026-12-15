@@ -40,7 +40,7 @@ const CODE = /\.(m?js|cjs|m?ts|cts|tsx|jsx|py)$/i;
 // S6-b-2 (DEVOS-67): Node runs a file without an ending too (`node bin/server`), and `require` runs any ending it does
 // not know. So a file without an ending is read unless it is a script of another program, a hook or setting in a dot
 // folder, or a text (a well-known name, or one in capitals); and every file that code or a package.json loads is read.
-const TEXTS = /^(\..*|(docker|container|make|proc|caddy|jenkins|brew|gem|rake|vagrant)file|[A-Z0-9_-]+|licen[cs]e|copying|notice|codeowners|readme|changelog|contributing|authors|version|todo)$/;
+const TEXTS = /^(\..*|(docker|container|make|proc|caddy|jenkins|brew|gem|rake|vagrant|just|task|earth|tilt)file|[A-Z0-9_-]+|licen[cs]e|copying|notice|codeowners|readme|changelog|contributing|authors|version)$/;
 const LOADED = new RegExp(String.raw`\b(?:from|import|require)${G}\(?${G}(?:"(\.[^"\n]*)"|'(\.[^'\n]*)'|\`(\.[^\`\n]*)\`)`, "g");
 const ENTRY_FIELDS = ["main", "module", "browser", "bin", "exports", "imports"];
 const leaves = (v) => (typeof v === "string" ? [v] : v && typeof v === "object" ? Object.values(v).flatMap(leaves) : []);
@@ -50,6 +50,7 @@ function codeFiles(dir, files) {
   const bare = (f) => {
     const name = path.basename(f);
     if (name.includes(".") || f.split(path.sep).some((p) => p.startsWith(".")) || TEXTS.test(name) || TEXTS.test(name.toLowerCase())) return false;
+    if (!fs.statSync(path.join(dir, f), { throwIfNoEntry: false })?.isFile()) return false; // a link to a folder
     const program = /^#!([^\n]*)/.exec(text(f));
     return !program || /\b(node|nodejs|deno|bun|tsx|ts-node|python[\d.]*)\b/.test(program[1]);
   };

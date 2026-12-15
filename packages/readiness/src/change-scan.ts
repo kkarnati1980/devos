@@ -66,12 +66,19 @@ function lockedPackages(lock: Obj): { packages: Locked[]; odd: { rule: string; k
 const strings = (v: unknown): Record<string, string> => Object.fromEntries(Object.entries(isObj(v) ? v : {}).filter((e): e is [string, string] => typeof e[1] === "string"));
 interface Published { resolved: string; integrity: string; licence: string; bundled: readonly string[]; needs: Need[] }
 interface Need { name: string; spec: string; peer: boolean }
-/** What a manifest says must be installed beside it. An optional package is in npm's lockfile too, also for another platform. */
+/** What a manifest says must be installed beside it. An optional package counts too, also one for another platform: a fresh lockfile holds them all. */
 function needs(m: Obj): Need[] {
   const meta = isObj(m.peerDependenciesMeta) ? m.peerDependenciesMeta : {};
   const peers = Object.entries(strings(m.peerDependencies)).filter(([n]) => !(isObj(meta[n]) && meta[n].optional === true));
   const own = { ...strings(m.dependencies), ...strings(m.optionalDependencies) };
   return [...Object.entries(own).map(([name, spec]) => ({ name, spec, peer: false })), ...peers.filter(([n]) => own[n] === undefined).map(([name, spec]) => ({ name, spec, peer: true }))];
+}
+/** `license`, or the older list `licenses`; of several, all must hold, since a list does not say that one may choose. */
+function statedLicence(m: Obj): string {
+  const own = (l: unknown): string => { const t = isObj(l) ? l.type : l; return typeof t === "string" ? t.trim() : ""; };
+  if (m.license !== undefined) return own(m.license);
+  const all = (Array.isArray(m.licenses) ? m.licenses : [m.licenses]).map(own);
+  return all.includes("") ? "" : all.length === 1 ? all[0]! : all.map((l) => `(${l})`).join(" AND ");
 }
 const TRIES = 3;
 const AT_ONCE = 16;
@@ -92,9 +99,9 @@ async function fromRegistry(tools: DependencyTools, packages: ReadonlyMap<string
         const m: unknown = res.ok && body.length <= MAX_DOCUMENT ? JSON.parse(body) : undefined;
         const dist = isObj(m) && isObj(m.dist) ? m.dist : undefined;
         if (!isObj(m) || dist === undefined || m.name !== name || m.version !== version || typeof dist.tarball !== "string") throw new Error("no document");
-        const l = isObj(m.license) ? m.license.type : m.license, b = m.bundleDependencies ?? m.bundledDependencies;
+        const l = statedLicence(m), b = m.bundleDependencies ?? m.bundledDependencies;
         found.set(id, {
-          resolved: dist.tarball, licence: typeof l === "string" && l.trim() !== "" ? l.trim().slice(0, 200) : "none stated",
+          resolved: dist.tarball, licence: l === "" ? "none stated" : l.slice(0, 200),
           integrity: typeof dist.integrity === "string" ? dist.integrity : `sha1-${Buffer.from(String(dist.shasum), "hex").toString("base64")}`,
           bundled: b === true ? Object.keys(strings(m.dependencies)) : Array.isArray(b) ? b.filter((x) => typeof x === "string") : [], needs: needs(m),
         });
@@ -125,8 +132,8 @@ function satisfies(need: Need, p: Locked): boolean | null {
   const name = alias?.[1] ?? need.name, range = (alias ? alias[2] ?? "*" : need.spec).trim();
   const valid = semver.validRange(range, { loose: true });
   if (valid === null && !/^[a-z][\w.-]*$/i.test(range)) return null; // not a range, and not a tag such as `latest`
-  // npm itself keeps a peer that does not fit, with a warning: what is locked is what is installed.
-  return p.name === name && (valid === null || need.peer || semver.satisfies(p.version, valid, { loose: true }));
+  // npm itself keeps a peer that does not fit, with a warning: what is locked is what is installed, and it is scanned.
+  return need.peer || p.name === name && (valid === null || semver.satisfies(p.version, valid, { loose: true }));
 }
 
 interface DepsCheck {
@@ -187,8 +194,9 @@ export async function dependencyScan(src: SourceInput, tools: DependencyTools): 
       if (!bundled) findings.push(here("not_the_registrys", p.id));
     }
     // `npm ci` refuses a lockfile that leaves something out or holds another version; `npm install` quietly installs it.
+    // npm goes by what the lockfile says a package needs, so that is read as well as what the registry says.
     const root0 = needs({ ...own, dependencies: { ...strings(own.devDependencies), ...strings(own.dependencies) } });
-    for (const [key, id, list] of [["", "the app", root0] as const, ...packages.map((p) => [p.key, p.id, known.get(p.id)!.needs] as const)]) {
+    for (const [key, id, list] of [["", "the app", root0] as const, ...packages.map((p) => [p.key, p.id, [...known.get(p.id)!.needs, ...needs(p.entry)]] as const)]) {
       for (const need of list) {
         const over = key === "" ? undefined : overrides[need.name];
         const spec = typeof over !== "string" ? need.spec : over.startsWith("$") ? direct[over.slice(1)] ?? over : over;
@@ -196,7 +204,7 @@ export async function dependencyScan(src: SourceInput, tools: DependencyTools): 
         if (!fits) findings.push(here(fits === null ? "not_from_registry" : "lockfile_out_of_sync", `${need.name} for ${id}`));
       }
     }
-    if (findings.length > 0) return both(findings);
+    if (findings.length > 0) return both([...new Map(findings.map((f) => [`${f.rule} ${f.package}`, f])).values()]);
 
     const work = join(dir, "app");
     mkdirSync(work);
@@ -241,8 +249,8 @@ const { checkSql, statements } = await import(pathToFileURL(check).href);
 const results = JSON.parse(readFileSync(dir, "utf8")).map((sql) => {
   const r = checkSql(sql);
   const refused = r.refused.map((x) => x.rule);
-  // Two ways to make Postgres end a quote elsewhere than these rules do.
-  if (/\\$[^\\s$'"]*[^\\x00-\\x7f][^\\s$'"]*\\$|standard_conforming_strings/i.test(sql)) refused.push("unreadable-quoting");
+  // Ways to make Postgres end a quote elsewhere than these rules do.
+  if (/\\$[^\\s$'"]*[^\\x00-\\x7f][^\\s$'"]*\\$|[^\\x00-\\x7f]\\$|standard_conforming_strings/i.test(sql) || (/\\bE'/i.test(sql) && /'[ \\t]*(--[^\\n]*)?\\n\\s*'/.test(sql))) refused.push("unreadable-quoting");
   if (statements(sql).some((s) => /^DO\\b/i.test(s.text))) refused.push("do-block");
   return { refused: [...new Set(refused)], allowed: [...new Set(r.allowed.map((x) => x.rule))] };
 });
