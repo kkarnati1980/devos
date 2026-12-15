@@ -7,6 +7,7 @@ import https from "node:https";
 import { NotStarted, readRulingsText, reviewGuidelinesSection, type ReviewUsage, type RunOptions, type TieBreakRequest } from "@devos/review";
 import { MODEL_HOST, resolveModelHost } from "@devos/sandbox";
 import type { ReviewedCommit } from "./commit.js";
+import { holdsKey, isKey, noModelRan, orStop } from "./keys.js";
 
 export const ANTHROPIC_VERSION = "2023-06-01";
 /** 100 rulings of `REASON_ASKED` characters are about 10 000 tokens, and an answer of this size ends inside the run's 840 s. */
@@ -15,8 +16,6 @@ export const MAX_ANSWER_TOKENS = 16_000;
 const REASON_ASKED = 400;
 const MAX_BODY_BYTES = 2 * 1_048_576;
 const CODE_TRIES = 8;
-/** Answers that say no model ran. Any other failure after the request was sent may have cost something. */
-const REFUSED = new Set([400, 401, 403, 404, 413, 429, 529]);
 
 type Sides = Pick<TieBreakRequest, "head" | "contract" | "disputes">;
 
@@ -61,15 +60,6 @@ const openRequest = (address: string, headers: Record<string, string>): ClientRe
   https.request({ host: address, port: 443, method: "POST", path: "/v1/messages", headers: { ...headers, host: MODEL_HOST }, servername: MODEL_HOST, agent: false });
 const systemLookup = async (host: string): Promise<string[]> => (await dns.lookup(host, { all: true, verbatim: true })).map((a) => a.address);
 
-/** Waits for a step that cannot be cancelled, but never past the stop. */
-function orStop<T>(step: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => reject(new NotStarted("stopped"));
-    if (signal.aborted) onAbort(); else signal.addEventListener("abort", onAbort, { once: true });
-    step.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
-  });
-}
-
 /**
  * Asks Opus once, never again. It throws `NotStarted` while no model can have run (nothing was sent, or the provider
  * refused the request); any later failure throws a plain error, and the caller is charged the estimate. An answer that is
@@ -80,7 +70,7 @@ export async function askOpus(o: OpusOptions, prompt: string, run: RunOptions): 
   let key: string;
   let address: string;
   try { key = await orStop(o.apiKey(), signal); } catch (e) { throw e instanceof NotStarted ? e : new NotStarted("no_key"); }
-  if (!/^[\x21-\x7e]{20,500}$/.test(key)) throw new NotStarted("no_key");
+  if (!isKey(key)) throw new NotStarted("no_key");
   try { address = await orStop(resolveModelHost(o.lookupAll ?? systemLookup), signal); } catch (e) { throw e instanceof NotStarted ? e : new NotStarted("no_address"); }
   const body = Buffer.from(JSON.stringify({ model: o.model, max_tokens: MAX_ANSWER_TOKENS, messages: [{ role: "user", content: prompt }] }));
   // The last thing before the start, with no await in between.
@@ -112,7 +102,7 @@ function send(open: NonNullable<OpusOptions["open"]>, address: string, key: stri
       const status = res.statusCode ?? 0;
       res.on("error", fail);
       // A refusal's text is never read, and a redirect is never followed.
-      if (status !== 200) return finish(() => reject(REFUSED.has(status) ? new NotStarted(`provider_${status}`) : new Error("opus-failed")));
+      if (status !== 200) return finish(() => reject(noModelRan(status) ? new NotStarted(`provider_${status}`) : new Error("opus-failed")));
       const chunks: Buffer[] = [];
       let size = 0;
       res.on("data", (c: Buffer) => {
@@ -125,9 +115,6 @@ function send(open: NonNullable<OpusOptions["open"]>, address: string, key: stri
     req.end(body);
   });
 }
-
-/** Every string in a value, names included. The value's depth is bounded by `readRulingsText`. */
-const flat = (v: unknown): string[] => (typeof v === "string" ? [v] : typeof v === "object" && v !== null ? Object.entries(v).flatMap(([k, x]) => [k, ...flat(x)]) : []);
 
 /** The provider's reply: its usage, and the rulings as Opus wrote them (the client checks them against its request). */
 function readAnswer(text: string, key: string): { usage: ReviewUsage; rulings: unknown } {
@@ -143,6 +130,6 @@ function readAnswer(text: string, key: string): { usage: ReviewUsage; rulings: u
   // A cut answer is no answer: only a finished turn is read.
   const rulings = r.stop_reason === "end_turn" ? readRulingsText(said) : null;
   // The last check that no answer carries the key, whatever put it there (F1), on what is given and so after every unescaping.
-  if (flat({ usage, rulings }).some((t) => t.includes(key))) throw new Error("opus-answer-holds-key");
+  if (holdsKey({ usage, rulings }, key)) throw new Error("opus-answer-holds-key");
   return { usage, rulings };
 }

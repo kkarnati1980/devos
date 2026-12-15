@@ -1,0 +1,110 @@
+// M3.4-c3-b-2b (docs/modules/M3.4.md, design note "Codex never holds a key"): the one way out for a Codex process. A
+// loopback server for one run: it takes Codex's model calls with a token that works for that run only, adds the key and
+// sends them to the one fixed provider host.
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createServer, type ClientRequest, type IncomingMessage, type ServerResponse } from "node:http";
+import https from "node:https";
+import type { AddressInfo } from "node:net";
+import { noModelRan } from "./keys.js";
+
+export const CODEX_HOST = "api.openai.com";
+/** A review reads files in many short turns; more than this is a run that does not end. */
+export const MAX_CALLS = 200;
+const MAX_REQUEST_BYTES = 32 * 1_048_576;
+/** Tools Codex runs itself. Any other type (a web search, for one) runs at the provider, with a way out we do not see. */
+const LOCAL_TOOLS = new Set(["function", "custom", "namespace"]);
+
+export interface RelayOptions {
+  key: string;
+  model: string;
+  /** The checked address of `CODEX_HOST`. */
+  address: string;
+  signal: AbortSignal;
+  /** Asked before the first call is sent, with no await in between; false sends nothing. */
+  mayStart: () => boolean;
+  /** Tests only. */
+  open?: (address: string, headers: Record<string, string>) => ClientRequest;
+}
+export interface Relay {
+  baseUrl: string;
+  token: string;
+  /** True once a call was sent, unless the provider's answer said that no model ran: only then can anything have been paid for. */
+  started: () => boolean;
+  close: () => Promise<void>;
+}
+
+const openRequest = (address: string, headers: Record<string, string>): ClientRequest =>
+  https.request({ host: address, port: 443, method: "POST", path: "/v1/responses", headers: { ...headers, host: CODEX_HOST }, servername: CODEX_HOST, agent: false });
+
+/** A call this run may make: its own model, kept by nobody, and no tool but Codex's own. */
+function isOurs(body: Buffer, model: string): boolean {
+  try {
+    const b = JSON.parse(body.toString("utf8")) as { model?: unknown; store?: unknown; tools?: unknown } | null;
+    if (typeof b !== "object" || b === null || b.model !== model || b.store !== false) return false;
+    const tools = b.tools ?? [];
+    return Array.isArray(tools) && tools.every((t: unknown) => LOCAL_TOOLS.has(String((t as { type?: unknown } | null)?.type)));
+  } catch { return false; }
+}
+
+export async function openRelay(o: RelayOptions): Promise<Relay> {
+  const token = randomBytes(32).toString("hex");
+  const want = Buffer.from(`Bearer ${token}`);
+  let paid = 0;
+  let calls = 0;
+  const server = createServer({ requestTimeout: 60_000 }, (req, res) => {
+    const refuse = (status: number): void => {
+      if (res.headersSent) return void res.destroy();
+      res.writeHead(status, { "content-type": "application/json", connection: "close" }).end("{}");
+    };
+    res.on("error", () => {});
+    req.on("error", () => {});
+    const got = Buffer.from(req.headers.authorization ?? "");
+    if (got.length !== want.length || !timingSafeEqual(got, want)) return refuse(401);
+    if (req.method !== "POST" || req.url !== "/v1/responses") return refuse(404);
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (c: Buffer) => {
+      size += c.length;
+      if (size > MAX_REQUEST_BYTES) { chunks.length = 0; refuse(413); } else chunks.push(c);
+    });
+    req.on("end", () => {
+      if (size > MAX_REQUEST_BYTES) return;
+      const body = Buffer.concat(chunks, size);
+      if (!isOurs(body, o.model)) return refuse(403);
+      // No await from here to the send.
+      if (o.signal.aborted || calls >= MAX_CALLS || (paid === 0 && !o.mayStart())) return refuse(403);
+      paid += 1;
+      calls += 1;
+      forward(body, res, refuse);
+    });
+  });
+
+  const forward = (body: Buffer, res: ServerResponse, refuse: (status: number) => void): void => {
+    const up = (o.open ?? openRequest)(o.address, { "content-type": "application/json", accept: "text/event-stream", "content-length": String(body.length), authorization: `Bearer ${o.key}` });
+    const stop = (): void => { up.destroy(); };
+    o.signal.addEventListener("abort", stop, { once: true });
+    res.on("close", stop); // Codex has gone, or has its whole answer
+    up.on("close", () => o.signal.removeEventListener("abort", stop));
+    up.on("error", () => refuse(502));
+    up.on("response", (r: IncomingMessage) => {
+      r.on("error", () => res.destroy());
+      // A cut stream must look cut to Codex, never like a finished one.
+      r.on("close", () => { if (!r.complete) res.destroy(); });
+      const status = r.statusCode ?? 502;
+      // An error's text is the provider's and could quote what it was sent; a redirect is never followed.
+      if (noModelRan(status)) paid -= 1;
+      if (status !== 200) { r.resume(); return refuse(status >= 400 ? status : 502); }
+      res.writeHead(200, { "content-type": r.headers["content-type"] ?? "text/event-stream" });
+      r.pipe(res);
+    });
+    up.end(body);
+  };
+
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  return {
+    baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+    token,
+    started: () => paid > 0,
+    close: () => new Promise((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }),
+  };
+}
