@@ -332,6 +332,12 @@ ix() { if [ "$MODE" = install ]; then timeout --kill-after=5 30 "$@"; else "$@";
 # starts its command after the halt or the release (it exits on end-of-file, or waits with nothing of the run's). A `go`
 # is therefore only ever sent while this shell's bounded read of the result is about to start. bx's whole bound is
 # 10 s for `r`, then <n>+5 s for the result.
+# Design note "The command's timer runs before `go`, and an unreadable listing starts nothing" (Codex PR503-r1; it
+# supersedes the order in the notes above): the coproc starts `timeout -s KILL -k 1 <n>` first, and its child `sh` prints
+# `r`, waits for `go` and only then `exec`s the command, as the release's removal does. So a stalled exec of `timeout`
+# gives no `r` and gets no `go`, and whatever stalls after `go` is inside a timer that already runs and ends before this
+# shell's <n>+5 s read: no command can begin after its step was reported. <n> now includes the moment between `r` and `go`.
+# The coproc also proves its fd listing: without fds 0, 1 and 2 in it (the glob did not expand), it exits before `r`.
 # Design note "The halt starts only after the last started command is proved ended" (Codex PR501-r3 (1)): a `go` makes a
 # command run that this shell then only reads about, and a signal's trap (`fail interrupted`, then the EXIT trap's halt)
 # can run in the middle of that read. So, right before `go`, bx records its in-flight read in the globals BXQ (read fd),
@@ -347,7 +353,7 @@ bx() {
   local bn="$1" be="" bq="" bk="" bo="" bp="" br="" bt
   shift
   [ -z "$BXQ" ] || return 255
-  if [ "$1" = -e ]; then be=1; shift; fi
+  if [ "$1" = -e ]; then be='2>&1 >/dev/null'; shift; fi
   bt=$((bn + 5))
   BX_OUT=""
   BX_RAW=""
@@ -357,15 +363,14 @@ bx() {
       exec 8>&- 9>&-
       if [ -n "${_sbd_err-}" ]; then exec {_sbd_err}>&-; fi
       _sbd_c=""
+      _sbd_k=""
       for _sbd_f in /proc/self/fd/*; do
         _sbd_f="${_sbd_f##*/}"
-        case "$_sbd_f" in 0 | 1 | 2 | "" | *[!0-9]*) ;; *) _sbd_c="$_sbd_c $_sbd_f>&-" ;; esac
+        case "$_sbd_f" in 0 | 1 | 2) _sbd_k="$_sbd_k$_sbd_f" ;; "" | *[!0-9]*) ;; *) _sbd_c="$_sbd_c $_sbd_f>&-" ;; esac
       done
+      [ "$_sbd_k" = 012 ] || exit 0
       eval "exec 8>&- 9>&-$_sbd_c"
-      printf 'r\n'
-      IFS= read -r bo || exit 0
-      [ "$bo" = go ] || exit 0
-      if [ -n "$be" ]; then timeout -s KILL -k 1 "$bn" sh -c 'exec "$@" 2>&1 >/dev/null' sh "$@" 2>/dev/null </dev/null; else timeout -s KILL -k 1 "$bn" sh -c 'exec "$@"' sh "$@" 2>/dev/null </dev/null; fi
+      timeout -s KILL -k 1 "$bn" sh -c 'printf "r\n"; IFS= read -r _sbd_g || exit 1; [ "$_sbd_g" = go ] || exit 1; exec "$@" </dev/null '"$be" sh "$@" 2>/dev/null
       printf '\ne%d\n' "$?"
     }
     bp="${_sbd_X_PID-}"
@@ -382,8 +387,9 @@ bx() {
     [ -n "$BXQ" ] && return 255
     { [ -z "$bk" ] || exec {bk}>&-; [ -z "$bq" ] || exec {bq}<&-; } 2>/dev/null
     return 255 ;; esac
-  { exec {bk}>&- {bq}<&-; } 2>/dev/null
+  # The result is proved, so the record goes first: a signal between the two lines must not find it naming a closed fd.
   BXQ="" BXK="" BXP="" BXD=0
+  { exec {bk}>&- {bq}<&-; } 2>/dev/null
   # Design note "A coproc is reaped before the next one starts" (CI on ubuntu-26.04, #501 `771c40e8`/`b182e999`): end-of-file
   # with the status line last means the coproc wrote its last byte and closed its end, so it has exited; waiting for that
   # pid returns at once and the next `coproc _sbd_X` never starts while this one exists. Never waited after a 255; a read
@@ -396,7 +402,7 @@ bx() {
   BX_OUT="${bo%"${bo##*[!$'\n']}"}"
   return "$BX_RC"
 }
-# The halt's first step (same design note): a recorded read is finished here. The write end is closed first, so a coproc
+# The halt's first step (same design note): a recorded read is finished here. The write end is closed first, so a command's `sh`
 # that never got its `go` reads end-of-file and exits without starting anything; then this shell reads the coproc's
 # output to end-of-file within what is left of the recorded bound (at least 1 s). End-of-file proves that the coproc and
 # every child holding its output pipe (the command itself) have ended; a read that times out proves nothing, and the
