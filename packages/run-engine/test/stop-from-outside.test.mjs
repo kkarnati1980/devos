@@ -199,3 +199,65 @@ test("AT17 at max_turns a runtime that cannot be cancelled is left at once: no f
     assert.ok(out.costUsd > 0, "unreported spend is charged the whole reservation");
   }
 });
+
+test("AT16a a runtime that fails to report after a limit or a cancel ends the run once, for the reason it had", async () => {
+  const turn = { turn: 1, model: "m", inputTokens: 5, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, contextSize: 0, toolResultBytes: {}, outputBytes: {}, repeatedCalls: 0 };
+  const broken = (usage) => { const a = runtime(); const { events } = a; a.events = async function* () { if (usage) yield { type: "usage", payload: usage }; yield* events(); }; a.result = async () => { throw new Error("launcher-down"); }; return a; };
+  const cases = {
+    "max seconds": [row({ maxSeconds: 0.05 }), undefined, "limit_hit", 0],
+    "max turns": [row({ maxTurns: 1 }), turn, "limit_hit", 1],
+    "cancelled": [row(), undefined, "cancelled", 0],
+  };
+  for (const [name, [r, usage, status, usd]] of Object.entries(cases)) {
+    const s = storeWith(r); const a = broken(usage);
+    const out = run(s, a);
+    if (status === "cancelled") { await until(() => a.started === 1); await s.cancelProjectRuns("p1", "x"); }
+    const o = await out;
+    assert.deepEqual([o.status, o.countsAsAttempt, o.retryable, o.costUsd], [status, false, false, usd], `${name}: tokens with no reported cost charge the reservation`);
+    assert.deepEqual(ends(s), [["error", status]], name);
+    assert.equal((await run(s, a)).status, status, `${name}: delivered again, the ending stands`);
+    assert.equal(a.started, 1, name);
+  }
+  // The launcher is down for a moment: the cancel fails too. It is sent again, and the run still ends once.
+  for (const [name, r, usage, status] of [["max seconds", row({ maxSeconds: 0.05 }), undefined, "limit_hit"], ["max turns", row({ maxTurns: 1 }), turn, "limit_hit"], ["cancelled", row(), undefined, "cancelled"]]) {
+    const s = storeWith(r); const a = broken(usage);
+    let live = true;
+    a.cancel = async () => { a.cancels += 1; if (a.cancels === 1) { if (name === "cancelled") a.finish(); throw new Error("launcher-down"); } live = false; a.finish(); };
+    const out = run(s, a);
+    if (status === "cancelled") { await until(() => a.started === 1); await s.cancelProjectRuns("p1", "x"); }
+    // A cancel from outside that fails leaves the stop to the next tick or to the end of the stream.
+    assert.equal((await out).status, status, name);
+    assert.deepEqual([a.started, live], [1, false], `${name}: the runtime is stopped, not left or started again`);
+    assert.deepEqual(ends(s), [["error", status]], name);
+  }
+  // The stream ends just past max seconds, where no cancel had been sent yet.
+  {
+    const s = storeWith(row({ maxSeconds: 0.05 })); const a = broken();
+    let t = 0;
+    a.events = async function* () { t = 60; };
+    const o = await run(s, a, policy(), { now: () => t });
+    assert.deepEqual([o.status, a.cancels, a.started], ["limit_hit", 1, 1]);
+  }
+  // The store's own failure is never taken for the runtime's, whatever the run was ending on.
+  {
+    const s = storeWith(row({ maxTurns: 1 })); const a = runtime();
+    a.events = async function* () { yield { type: "usage", payload: turn }; yield { type: "text", payload: { text: "after the limit" } }; };
+    const { appendEvent } = s;
+    s.appendEvent = async (e) => { if (e.type === "text") throw new Error("store-down"); return appendEvent.call(s, e); };
+    await assert.rejects(run(s, a), /store-down/);
+    assert.ok(a.cancels >= 1, "the limit had been reached");
+  }
+  // A cancel that never answers is bounded like every adapter call.
+  {
+    const s = storeWith(row({ maxTurns: 1 })); const a = broken(turn);
+    a.cancel = () => { a.cancels += 1; return new Promise(() => {}); };
+    assert.equal((await run(s, a, policy(), { resultTimeoutMs: 50 })).status, "limit_hit");
+    assert.equal(a.cancels, 2);
+  }
+  // With no such reason a failed report is still the engine's error, so the queue retries it.
+  const s = storeWith(row()); const a = broken();
+  const out = run(s, a);
+  await until(() => a.started === 1);
+  a.finish();
+  await assert.rejects(out, /launcher-down/);
+});
