@@ -108,6 +108,11 @@ test("decision 14: a pass that came after the limit is a timeout, or no result w
   const over = (l) => until(() => [...l.runs.values()].some((r) => r.state === "ended"));
   const slow = await world(t, { opt: { secondMs: 5 }, client: (c, l) => ({ start: (r) => c.start(r), status: (i) => c.status(i), cancel: async (i) => { await over(l); return c.cancel(i); } }) });
   assert.deepEqual(await slow.sandbox(SHA, entry(exits(0))), { kind: "ended", exitCode: null, timedOut: true, outputRef: "artifact:1" });
+  // The launcher restarts right after that answer, or stays away: what was seen stands.
+  for (const then of [async () => null, async () => { throw new LauncherError("unreachable"); }]) {
+    const lost = await world(t, { opt: { secondMs: 5 }, client: (c) => { let stopped = false; return { start: (r) => c.start(r), cancel: async (i) => { await c.cancel(i); stopped = true; }, status: (i) => (stopped ? then() : c.status(i)) }; } });
+    assert.deepEqual(await lost.sandbox(SHA, entry("setInterval(() => {}, 1000)")), { kind: "ended", exitCode: null, timedOut: true, outputRef: "artifact:1" });
+  }
   // The launcher does not answer from the start until long after the limit.
   const away = (code) => world(t, { opt: { secondMs: 5 }, client: (c, l) => { let back = false; return { start: (r) => c.start(r), status: (i) => (back ? c.status(i) : Promise.reject(new LauncherError("unreachable"))), cancel: async (i) => { await over(l); await new Promise((r) => setTimeout(r, 5_000)); back = true; return c.cancel(i); } }; } });
   const [pass, fail] = await Promise.all([0, 3].map(async (code) => (await away(code)).sandbox(SHA, entry(exits(code)))));
@@ -226,6 +231,9 @@ test("decision 8: the stored output is redacted first and capped after, and a cu
   assert.equal(urls.split(token).length, 6);
   await w.sandbox(SHA, entry(`console.log(${JSON.stringify(urls)})`));
   assert.ok(!w.saved.pop().includes(token.slice(0, 8)));
+  // The URL rule runs last, so it hides no keyword from the redaction.
+  await w.sandbox(SHA, entry("console.log('open //h?pass' + 'word=not@a-real-one next')"));
+  assert.ok(!/real|next/.test(w.saved.pop()));
   // The BEGIN line is in the part the cap leaves out; the key's body after it must not be in the tail.
   await w.sandbox(SHA, entry(`const l = 'line of text\\n'.repeat(80_000); process.stdout.write(l + '-----BEGIN ' + 'PRIVATE KEY-----\\n' + 'body-of-the-key\\n'.repeat(80_000))`));
   assert.ok(!w.saved[1].includes("body-of-the-key"));

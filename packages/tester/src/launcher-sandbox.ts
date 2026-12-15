@@ -102,7 +102,7 @@ export function launcherSandbox(o: LauncherSandboxOptions): TestSandbox {
       // Every way out of the loop ends here: the run is confirmed gone, then asked once more how it ended. A test that
       // ended by itself just before this port's cancel still has its own result (decision 12).
       free = await stopped(o.launcher, runId);
-      if (last?.reason == null) {
+      if (why !== "overran" && last?.reason == null) {
         // Not stopped for certain, so the launcher may not have taken the cancel: the answer below is still its last word.
         try { last = await o.launcher.status(runId); } catch { return { kind: "no_result", reason: "launcher-unreachable" }; }
         seenAt = performance.now();
@@ -119,9 +119,9 @@ export function launcherSandbox(o: LauncherSandboxOptions): TestSandbox {
 
 /** What the launcher's last word says about the test. `late`: how long after the test's limit it was heard (ms; before it, below 0). */
 function endOf(s: RunStatus | null, why: Why, late: number): SandboxEnd {
-  if (s === null) return { kind: "no_result", reason: "run-lost" };
   const timedOut: SandboxEnd = { kind: "ended", exitCode: null, timedOut: true };
-  if (why === "overran") return timedOut; // whatever it did after its limit
+  if (why === "overran") return timedOut; // whatever it did after its limit, and whatever the launcher still knows
+  if (s === null) return { kind: "no_result", reason: "run-lost" };
   switch (s.reason) {
     case "exited":
       // The launcher gives no time of the exit. A failure is one either way; a pass must be known to be in time.
@@ -191,7 +191,7 @@ async function output(dir: string, runId: string, save: LauncherSandboxOptions["
       }
       raw = raw.subarray(0, n);
     } finally { await f.close(); }
-    const text = redactLog(withoutRunToken(wholeTokens(raw.toString("utf8"), cut))) + (cut ? `\n[output cut: only its first ${MAX_READ} bytes were read]\n` : "");
+    const text = withoutRunToken(redactLog(wholeTokens(raw.toString("utf8"), cut))) + (cut ? `\n[output cut: only its first ${MAX_READ} bytes were read]\n` : "");
     return await save(runId, capped(text));
   } catch { return null; }
 }
