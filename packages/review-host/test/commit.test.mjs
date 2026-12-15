@@ -2,6 +2,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -237,4 +238,18 @@ test("a remote lookup that never answers ends with the stop or the step's time, 
   await refused(p.open(base, head, { remoteOf }, c.signal), "stopped");
   await refused(p.open(base, head, { remoteOf, stepTimeoutMs: 500 }), "no_remote");
   assert.deepEqual(readdirSync(p.root), []);
+});
+
+test("c3-b-3c-1: a fetch is one file, so a limit on a file's size limits the whole fetch", async () => {
+  const p = project();
+  const base = p.commit(START);
+  const files = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`f${i}`, randomBytes(60_000).toString("latin1")]));
+  const head = p.commit({ "a.js": "two\n", ...files });
+  // As the unit's LimitFSIZE: no file over 1 MiB. Each blob is far below it, and together they are above.
+  const git = join(top, "small-git");
+  writeFileSync(git, '#!/bin/bash\nulimit -f 1024\nexec git "$@"\n');
+  chmodSync(git, 0o755);
+  await refused(p.open(base, head, { git }), "fetch_failed");
+  assert.deepEqual(readdirSync(p.root), []);
+  await (await p.open(base, head)).remove(); // without the limit the same commit is read
 });

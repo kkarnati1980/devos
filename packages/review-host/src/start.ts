@@ -9,6 +9,7 @@ import { moduleList, parseSelection } from "@devos/selector";
 import { sweepReviews } from "./commit.js";
 import { githubRemote, parseConfig, readSecret, type ReviewConfig } from "./config.js";
 import type { HouseRules } from "./input.js";
+import { proveSandbox } from "./prove.js";
 import { createRunners, type RunnerOptions } from "./runners.js";
 
 export interface StartPaths {
@@ -51,6 +52,7 @@ export async function startReviewService(paths: StartPaths, log: Log, over: Star
   if (left.length > 0) log({ event: "review-sweep-left", names: left });
   if (sweepBindDirs(c.socket) > 0) log({ event: "review-bind-sweep-failed" });
   const { uid, gid, keyFile, ...codex } = c.codex;
+  await step("sandbox", () => proveSandbox({ ...codex, user: { uid, gid } }, c.root, [paths.config, keyFile, c.opus.keyFile, c.github.tokenFile]));
   const server = createReviewServer({
     concurrency: c.concurrency,
     log: (l) => log({ event: "review", ...l }),

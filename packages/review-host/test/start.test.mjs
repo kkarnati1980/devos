@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { requestReview, requestTieBreak, reviewGuidelinesSection } from "@devos/review";
 import { renderSelection, OPT_IN, SELECTABLE } from "@devos/selector";
-const { createRunners, githubRemote, parseConfig, readSecret, startReviewService } = await import("../dist/index.js");
+const { createRunners, githubRemote, parseConfig, proveSandbox, readSecret, startReviewService } = await import("../dist/index.js");
 
 const repo = new URL("../../../", import.meta.url);
 const YAML = createRequire(new URL("package.json", repo))("yaml");
@@ -41,8 +41,10 @@ after(() => { for (const x of servers) x.close(); s.server.closeAllConnections()
 // A Codex that answers PASS for the head of its checkout and records who it is and what it was asked.
 mkdirSync(join(top, "bin"));
 const bin = join(top, "bin", "codex");
-writeFileSync(bin, `#!${process.execPath}
-const fs = require("node:fs"), { execFileSync } = require("node:child_process");
+// Its `sandbox` answers as a working one does; the tests of the proof run the command for real, with and without one.
+const codexWith = (sandbox) => `#!${process.execPath}
+const fs = require("node:fs"), { execFileSync, spawnSync } = require("node:child_process");
+if (process.argv[2] === "sandbox") return ${"$"}{SANDBOX};
 const stdin = fs.readFileSync(0, "utf8"), toml = fs.readFileSync(process.env.CODEX_HOME + "/config.toml", "utf8");
 const url = /base_url = "(.*)"/.exec(toml)[1], model = /^model = "(.*)"/m.exec(toml)[1];
 (async () => {
@@ -53,8 +55,9 @@ const url = /base_url = "(.*)"/.exec(toml)[1], model = /^model = "(.*)"/m.exec(t
   console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: JSON.stringify({ verdict: "PASS", sha, summary: "ok", findings: [] }) } }));
   console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 2 } }));
 })();
-`);
-chmodSync(bin, 0o755);
+`.replace("${SANDBOX}", sandbox);
+const executable = (file, text) => { writeFileSync(file, text); chmodSync(file, 0o755); return file; };
+executable(bin, codexWith('console.log("proved")'));
 
 // The project's repository, with a selection S5 would write.
 const CONTRACT = "docs/modules/M1.md";
@@ -197,6 +200,9 @@ test("the start is whole or not at all: a fixed reason, and no socket", async ()
   mkdirSync(join(linked.dir, "elsewhere"));
   symlinkSync(join(linked.dir, "elsewhere"), linked.config.root);
   await refuse(linked, "root");
+  const unproved = setup({ codex: { ...setup().config.codex, bin: executable(join(top, "bin", "no-sandbox"), codexWith("process.exit(101)")) } });
+  await refuse(unproved, "sandbox");
+  assert.deepEqual(readdirSync(unproved.config.root), [], "the proof leaves nothing");
   const noRun = setup();
   rmSync(join(noRun.dir, "run"), { recursive: true });
   await refuse(noRun, "listen");
@@ -239,4 +245,35 @@ test("the entry point that finds no configuration says so and ends with an error
   const r = spawnSync(process.execPath, [fileURLToPath(new URL("../dist/main.js", import.meta.url))], { encoding: "utf8", timeout: 20_000 });
   assert.equal(r.status, 1);
   assert.equal(r.stdout, '{"event":"review-start-failed","reason":"config"}\n');
+});
+
+test("c3-b-3c-1: the proof runs its command for real: each thing a sandbox must stop, and is not stopped, refuses the start", async () => {
+  const root = join(top, "proof");
+  mkdirSync(root);
+  const own = { ...(uid === 0 ? { user: model } : {}), model: "gpt-x", effort: "high" };
+  /** A Codex whose sandbox runs the command after `before` (what it stops), and may change its exit and output. */
+  const prove = (name, before, files = []) => proveSandbox({ ...own, bin: executable(join(top, "bin", name), codexWith(`(() => {
+    const a = process.argv.slice(4), home = process.env.HOME; ${before}
+    const r = spawnSync(a[0], a.slice(1), { stdio: ["ignore", "inherit", "inherit"] });
+    for (const d of [home, "."]) try { fs.chmodSync(d, 0o700); } catch {}
+    process.exit(r.status ?? 1);
+  })()`)) }, root, files);
+  // What a real sandbox does, done by hand: nothing can be written, and the port leads nowhere.
+  const readOnly = 'fs.chmodSync(home, 0o500); if (process.getuid() !== 0) try { fs.chmodSync(".", 0o500); } catch {}';
+  const noNetwork = 'a[4] = "1";';
+  const sealed = `${readOnly} ${noNetwork}`;
+  const refused = (p) => assert.rejects(p, /^Error: review-sandbox-not_proved$/);
+  await prove("sealed", sealed);
+  await refused(prove("no-sandbox-at-all", ""));
+  await refused(prove("writes", noNetwork));
+  await refused(prove("network", readOnly));
+  await refused(prove("cannot-read", `${sealed} a[2] = "exit 11";`));
+  await refused(prove("says-nothing", `${sealed} a[2] = "true";`));
+  await refused(prove("fails", "process.exit(0);"));
+  // A private file the model's user can read is found by that user, inside its sandbox.
+  const open = join(top, "open");
+  writeFileSync(open, "x", { mode: 0o644 });
+  await refused(prove("private", sealed, [open]));
+  if (uid === 0) await prove("closed", sealed, [join(top, "keys", "codex")]);
+  assert.deepEqual(readdirSync(root), []);
 });

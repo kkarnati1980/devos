@@ -74,6 +74,24 @@ stream_max_retries = 0
 
 const systemLookup = async (host: string): Promise<string[]> => (await dns.lookup(host, { all: true, verbatim: true })).map((a) => a.address);
 
+export type CodexHome = Pick<CodexOptions, "model" | "effort" | "user">;
+/** Codex's home for one run: its whole configuration and the answer's schema, readable to its user. Returns the schema's path. */
+export async function makeHome(o: CodexHome, home: string, baseUrl: string): Promise<string> {
+  const schema = join(home, "verdict.schema.json");
+  await mkdir(home, { mode: 0o700 });
+  await writeFile(join(home, "config.toml"), config(o.model, o.effort, baseUrl));
+  await writeFile(schema, JSON.stringify(SCHEMA));
+  for (const f of [join(home, "config.toml"), schema]) await chmod(f, 0o644);
+  if (o.user) await chown(home, o.user.uid, o.user.gid);
+  return schema;
+}
+/** The whole environment of Codex's process. */
+export const codexEnv = (home: string, dir: string, token: string): Record<string, string> => ({
+  PATH: "/usr/local/bin:/usr/bin:/bin", HOME: home, CODEX_HOME: home, LC_ALL: "C.UTF-8", RELAY_TOKEN: token,
+  // The checkout belongs to the service's user, which git refuses to read for another one unless it is told.
+  GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0",
+});
+
 /**
  * Runs Codex once on the checkout. It throws `NotStarted` while no model call has left the relay; any later failure is a
  * plain error, charged the estimate. A final text that is not a verdict for this head is `verdict: null` with its usage.
@@ -91,19 +109,9 @@ export async function runCodex(o: CodexOptions, c: Pick<ReviewedCommit, "dir" | 
   const home = join(dirname(c.dir), "codex");
   const relay = await openRelay({ key, model: o.model, address, signal: run.signal, mayStart: run.mayStart, ...(o.open ? { open: o.open } : {}) }).catch(() => { throw new NotStarted("no_relay"); });
   try {
-    const schema = join(home, "verdict.schema.json");
-    await mkdir(home, { mode: 0o700 });
-    await writeFile(join(home, "config.toml"), config(o.model, o.effort, relay.baseUrl));
-    await writeFile(schema, JSON.stringify(SCHEMA));
-    for (const f of [join(home, "config.toml"), schema]) await chmod(f, 0o644);
-    if (o.user) await chown(home, o.user.uid, o.user.gid);
+    const schema = await makeHome(o, home, relay.baseUrl);
     const r = await runProcess(o.bin, ["exec", "--json", "--ephemeral", "--strict-config", "--sandbox", "read-only", "--output-schema", schema, "-C", c.dir, "-"], {
-      env: {
-        PATH: "/usr/local/bin:/usr/bin:/bin", HOME: home, CODEX_HOME: home, LC_ALL: "C.UTF-8", RELAY_TOKEN: relay.token,
-        // The checkout belongs to the service's user, which git refuses to read for another one unless it is told.
-        GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: c.dir, GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0",
-      },
-      cwd: c.dir, input: prompt, signal: run.signal, timeoutMs: run.timeoutMs, maxBytes: MAX_EVENTS_BYTES, ...(o.user ? { user: o.user } : {}),
+      env: codexEnv(home, c.dir, relay.token), cwd: c.dir, input: prompt, signal: run.signal, timeoutMs: run.timeoutMs, maxBytes: MAX_EVENTS_BYTES, ...(o.user ? { user: o.user } : {}),
     });
     if (!relay.started()) throw new NotStarted(r.end === "aborted" ? "stopped" : r.end === "spawn_failed" ? "codex_missing" : "codex_made_no_call");
     if (r.end !== "exit" || r.code !== 0) throw new Error("codex-failed");
