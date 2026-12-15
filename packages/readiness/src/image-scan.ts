@@ -214,7 +214,9 @@ async function published(files: readonly Seen[], manifests: ReadonlyMap<string, 
     if (m === undefined || inside === undefined) continue;
     const id = `${m.name}@${m.version}`;
     asked.set(id, { id, ...m });
-    by.set(id, [...(by.get(id) ?? []), { inside, file }]);
+    const list = by.get(id) ?? [];
+    list.push({ inside, file });
+    by.set(id, list);
   }
   const deadline = AbortSignal.timeout(timeoutMs);
   for (const [id, doc] of await fromRegistry(tools, asked, timeoutMs)) {
@@ -242,8 +244,10 @@ async function published(files: readonly Seen[], manifests: ReadonlyMap<string, 
 }
 
 /** Folders whose whole content servers and build tools give to the browser, and the two that hold code for the server. */
-const CLIENT = /^(public|static|assets|client|browser|www|wwwroot|htdocs|html|prerendered|_next)$/i;
+const CLIENT = /^(public|static|client|browser|www|wwwroot|htdocs|html|prerendered|_next)$/i;
 const SERVER = /^(server|node_modules)$/i;
+/** Also the build's folder for the server's own chunks (Vite), so it tells only outside a folder of SERVER. */
+const ASSETS = /^assets$/i;
 const PAGE = /\.(html?|rsc)$/i;
 /** Deeper than any real file; such a one counts as served, so a path cannot be made costly to judge. */
 const MAX_DEPTH = 64;
@@ -265,12 +269,13 @@ function bundleOf(files: readonly Seen[], links: readonly { path: string; to: st
     if (parts.length > MAX_DEPTH || linked.has("/") || linked.has(path)) return true;
     const next = parts.lastIndexOf(".next", parts.length - 2);
     const own = next < 0 ? undefined : parts[next + 1];
-    let page = pages.has("/"), client = own === "static", folder = "";
+    let page = pages.has("/"), client = own === "static", server = false, folder = "";
     for (const name of parts.slice(0, -1)) {
       folder += `/${name}`;
       if (linked.has(folder)) return true;
-      if (CLIENT.test(name)) client = true;
-      page = pages.has(folder) || (page && !SERVER.test(name));
+      if (CLIENT.test(name) && folder !== "/var/www") client = true; // there it is only where apps live
+      server ||= SERVER.test(name);
+      page = pages.has(folder) || (ASSETS.test(name) && !server) || (page && !SERVER.test(name));
     }
     return own === "server" ? false : client || page;
   };
@@ -297,9 +302,10 @@ function bundleOf(files: readonly Seen[], links: readonly { path: string; to: st
  * Keys that `next build` makes afresh for the image and writes into its own manifests, on the server side only. The app
  * cannot leave them out. Only these fields of these files, and only a value of the form that Next.js makes.
  */
-const NEXT_MANIFEST = /\/\.next\/(?:prerender-manifest\.json|server\/server-reference-manifest\.(?:json|js)|cache\/\.(?:previewinfo|rscinfo))$/;
-const NEXT_FIELDS = ["encryptionKey", "previewModeId", "previewModeSigningKey", "previewModeEncryptionKey"];
-const NEXT_VALUE = /^["'\\]*([A-Za-z]{3,})["'\\]*\s*:\s*["'\\]*(?:[0-9a-f]{32}|[0-9a-f]{64}|[A-Za-z0-9+/]{43}=)["'\\]*$/;
+const NEXT_MANIFEST = /\/\.next\/(?:prerender-manifest\.json|server\/(?:server-reference-manifest\.(?:json|js)|middleware-manifest\.json)|cache\/\.(?:previewinfo|rscinfo))$/;
+const NEXT_FIELDS = ["encryptionKey", "previewModeId", "previewModeSigningKey", "previewModeEncryptionKey", "encryption.key",
+  "__NEXT_PREVIEW_MODE_ID", "__NEXT_PREVIEW_MODE_SIGNING_KEY", "__NEXT_PREVIEW_MODE_ENCRYPTION_KEY", "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY"];
+const NEXT_VALUE = /^["'\\]*([A-Za-z_.]{3,})["'\\]*\s*:\s*["'\\]*(?:[0-9a-f]{32}|[0-9a-f]{64}|[A-Za-z0-9+/]{43}=)["'\\]*$/;
 /** Gitleaks's match can begin inside the field's name, so the end of the name is compared. */
 const nextKey = (match: string): boolean => { const field = NEXT_VALUE.exec(match)?.[1]; return field !== undefined && NEXT_FIELDS.some((n) => n.endsWith(field)); };
 

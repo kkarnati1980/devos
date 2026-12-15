@@ -93,8 +93,8 @@ test("AT14: a server-only name in what the browser gets fails F1-3, and nowhere 
   const code = "export const u = process.env.DATABASE_URL;\n";
   const at = async (files, links) => { const r = (await scan(image(files, undefined, links))).bundle; return r.findings.map((f) => [f.rule, f.name, f.file]); };
   const hit = (f) => [["server_env_name", "DATABASE_URL", `/app/${f}`]];
-  for (const f of ["public/a.js", "dist/client/a.js", "build/static/js/a.js.map", ".next/static/chunks/a.js", ".output/public/_nuxt/a.js", "server/public/a.js", ".next/server/app/page.html", ".next/static/chunks/app/server/page.js", "public/server/a.js", "public/node_modules/v/a.js"]) assert.deepEqual(await at({ [f]: code }), hit(f), f);
-  for (const f of ["src/db.js", "dist/server/a.js", ".next/server/app/a.js", ".next/server/app/assets/page.js", ".next/server/app/client/route.js", "node_modules/a/index.js"]) assert.deepEqual(await at({ [f]: code, "dist/index.html": "<p>", ".next/server/app/index.html": "<p>" }), [], f);
+  for (const f of ["public/a.js", "dist/client/a.js", "build/static/js/a.js.map", ".next/static/chunks/a.js", ".output/public/_nuxt/a.js", "server/public/a.js", ".next/server/app/page.html", ".next/static/chunks/app/server/page.js", "public/server/a.js", "dist/assets/a.js", "dist/server/public/assets/a.js", "public/node_modules/v/a.js"]) assert.deepEqual(await at({ [f]: code }), hit(f), f);
+  for (const f of ["src/db.js", "dist/server/a.js", ".next/server/app/a.js", ".next/server/app/assets/page.js", ".next/server/app/client/route.js", "dist/server/assets/db.js", "node_modules/a/index.js"]) assert.deepEqual(await at({ [f]: code, "dist/index.html": "<p>", ".next/server/app/index.html": "<p>" }), [], f);
   assert.deepEqual(await at({ "web/index.html": "<p>", "web/a.js": code }), hit("web/a.js"));
   assert.deepEqual(await at({ "index.html": "<p>", "package.json": "{}", "src/db.js": code }), [], "a build tool's source page");
   assert.deepEqual(await at({ "made/a.js": code }, { public: "made" }), hit("made/a.js"));
@@ -133,6 +133,11 @@ test("AT14: the keys that Next.js makes for each build are no finding in its own
   const all = (make) => Object.fromEntries(keys.flatMap((k, i) => make(`app${i}`, k, hash(`c${i}`, "base64"))));
   const own = all((d, k, e) => [[`${d}/.next/prerender-manifest.json`, JSON.stringify({ version: 4, preview: k })], [`${d}/.next/server/server-reference-manifest.json`, JSON.stringify({ node: {}, encryptionKey: e }, null, 2)], [`${d}/.next/server/server-reference-manifest.js`, `self.__RSC_SERVER_MANIFEST=${JSON.stringify(JSON.stringify({ encryptionKey: e }))}`]]);
   assert.deepEqual((await scan(image(own))).image.findings, []);
+  const edge = all((d, k, e) => [
+    [`${d}/.next/server/middleware-manifest.json`, JSON.stringify({ version: 3, middleware: { "/": { env: { __NEXT_PREVIEW_MODE_ID: k.previewModeId, NEXT_SERVER_ACTIONS_ENCRYPTION_KEY: e, __NEXT_PREVIEW_MODE_SIGNING_KEY: k.previewModeSigningKey, __NEXT_PREVIEW_MODE_ENCRYPTION_KEY: k.previewModeEncryptionKey } } } }, null, 2)],
+    [`${d}/.next/cache/.rscinfo`, JSON.stringify({ "encryption.key": e, "encryption.expire_at": 1797337111878 })],
+  ]);
+  assert.deepEqual((await scan(image(edge))).image.findings, []);
   const r = await scan(image(all((d, k, e) => [[`${d}/a.json`, JSON.stringify({ preview: k })], [`public/${d}/.next/prerender-manifest.json`, JSON.stringify({ preview: k, encryptionKey: e })]])));
   for (const part of ["/a.json", "/app/public/"]) assert.ok(r.image.findings.some((f) => f.file.includes(part)), part);
   assert.ok(r.bundle.findings.length > 0);
@@ -167,6 +172,13 @@ test("AT14: very many links, or copies of a file full of findings, neither hold 
   const started = Date.now(), r = await scan(ANY, {}, chain);
   assert.deepEqual(said(r.bundle), [["server_env_name", "/l/50001/a.js"]]);
   assert.ok(Date.now() - started < 20_000, `${Date.now() - started} ms`);
+  const many = await made("many", async (put) => {
+    await put({ name: "node_modules/dotenv/package.json" }, '{"name":"dotenv","version":"16.4.5"}');
+    for (let i = 0; i < 30_000; i += 1) await put({ name: `node_modules/dotenv/${i}.js` }, LINE);
+  });
+  const from = Date.now();
+  assert.equal((await scan(ANY, {}, many)).image.total, 30_000);
+  assert.ok(Date.now() - from < 20_000, `${Date.now() - from} ms`);
   const full = Array.from({ length: 300 }, (_, i) => `"${"AK"}${"IA"}${letters(16, i * 2 + 1)}"`).join("\n");
   const copies = await made("copies", async (put) => { for (let i = 0; i < 20_000; i += 1) await put({ name: `d/${i}.txt` }, full); });
   const c = await scan(ANY, {}, copies);
