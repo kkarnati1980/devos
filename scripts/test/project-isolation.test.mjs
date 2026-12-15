@@ -173,7 +173,7 @@ test("a network whose bridge is not devos-p<idx> is not a project network; with 
   sc.networks["devos-p-devos-probe-s4-preview"].bridge = "br-123";
   const r = run("bridge", sc);
   assert.equal(r.code, 3, r.out);
-  assert.match(r.out, /^skipped: AT10 incomplete \(devos-p-devos-probe-s4-live: no exposed TCP port in the other probe env to try\)/m);
+  assert.match(r.out, /^skipped: incomplete \(devos-p-devos-probe-s4-live: no exposed TCP port in the other probe env to try\)/m);
   assert.ok(!r.calls.some((c) => Array.isArray(c) && c[0] === "run" && c.includes("devos-p-devos-probe-s4-preview")));
 });
 
@@ -228,14 +228,14 @@ const BUILD_TARGETS = ["172.17.0.1:22", "172.17.0.1:8000", "172.17.0.1:6001", "1
 const noProbeNets = () => { const sc = base(); delete sc.networks["devos-p-devos-probe-s4-preview"]; delete sc.networks["devos-p-devos-probe-s4-live"]; return sc; };
 const buildRun = (r) => r.calls.find((c) => c.buildRun)?.buildRun;
 
-test("AT12 pass: the RUN step probes the gateway, metadata, private, tailnet and docker0 container ports; the build is local; the probe image is removed", () => {
+test("AT12 pass: the RUN step probes the gateway, metadata, private, and tailnet targets (docker0 peers are not probed); the build is local; the probe image is removed", () => {
   const sc = noProbeNets();
-  sc.networks.bridge.containers.aaaaaaaaaaaa.ports = ["8080/tcp", "53/udp"];
+  sc.networks.bridge.containers.aaaaaaaaaaaa.ports = ["8080/tcp"];
   const r = run("at12pass", sc);
   assert.equal(r.code, 3, r.out);
   assert.match(r.out, /^note: AT12 \(build bridge\) passed$/m);
   const b = buildRun(r);
-  assert.deepEqual(b.targets, [...BUILD_TARGETS, "172.17.0.2:8080"]);
+  assert.deepEqual(b.targets, BUILD_TARGETS);
   assert.equal(b.url, "https://api.github.com/zen");
   assert.equal(b.probeJs, true);
   const builds = r.calls.filter((c) => Array.isArray(c) && c[0] === "build");

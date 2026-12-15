@@ -9,8 +9,7 @@
 #        must fail without declared egress and return 200 with it.
 #  AT12 (S4-c1b, DEVOS-130; the build bridge): `docker build` of a throwaway context from the running DevOS API image
 #        (nothing is pulled). Its RUN step runs the same probe program on docker0 (the build bridge) against the
-#        bridge gateway's admin ports, the metadata address, a private-range address, the tailnet address and every
-#        TCP port exposed by a container on docker0: each must time out or be unreachable (refused or open fails),
+#        bridge gateway's admin ports, the metadata address, a private-range address, the tailnet address each must time out or be unreachable (refused or open fails),
 #        and one public HTTPS GET must return 200 (image pulls and package installs need it). docker0 must be
 #        172.17.0.1/16 (S4 decision 6). A second build whose Dockerfile is a symlink to a file outside the context
 #        must fail or never run that file. The probe image and the context are removed on exit.
@@ -131,13 +130,7 @@ else
     for p in $ADMIN_PORTS; do btargets+=("172.17.0.1:$p"); done
     btargets+=("169.254.169.254:80" "10.0.0.1:80")
     if [[ -n "$ts12" ]]; then btargets+=("$ts12:443"); else incomplete+=("AT12: no tailscale0 IPv4"); fi
-    for pair in $(d network inspect --format '{{range $id, $c := .Containers}}{{$id}}={{$c.IPv4Address}} {{end}}' bridge | tr ' ' '\n' | head -n 20); do
-      cid="${pair%%=*}" ip="${pair#*=}"; ip="${ip%%/*}"
-      [[ "$cid" =~ ^[0-9a-f]{12,64}$ && "$ip" =~ $IPV4 ]] || continue
-      for port in $(d inspect --format '{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}' "$cid" | tr ' ' '\n' | sed -n 's#^\([0-9]\{1,5\}\)/tcp$#\1#p' | head -n 10); do
-        btargets+=("$ip:$port")
-      done
-    done
+    # Peers on docker0 itself are not probed: the rules return traffic inside 172.17.0.0/16 by design (S4-b2e decision 2).
     WORK="$(mktemp -d)" && mkdir "$WORK/ctx" "$WORK/esc" || { fail "AT12: cannot make a build context"; WORK=""; }
     if [[ -n "$WORK" ]]; then
       printf '%s\n' "$PROG" >"$WORK/ctx/probe.js"
@@ -175,6 +168,6 @@ fi
 [[ "$at10" == ran && -z "${at10_declared:-}" ]] && echo "note: AT10's declared-egress half is not yet testable (no probe stack has declared egress, DEVOS-201)"
 [[ "$at12" == ran ]] && echo "note: AT12 (build bridge) passed"
 if [[ "$at10" == skipped ]]; then echo "skipped: AT11 passed on $checked container(s); no ${PROBE_SLUG} network, so AT10 did not run${incomplete[*]:+; incomplete: ${incomplete[*]:0:4}}"; exit 3; fi
-if (( ${#incomplete[@]} )); then echo "skipped: AT10 incomplete (${incomplete[*]:0:4}); everything probed passed, AT11 on $checked container(s)"; exit 3; fi
+if (( ${#incomplete[@]} )); then echo "skipped: incomplete (${incomplete[*]:0:4}); everything probed passed, AT11 on $checked container(s)"; exit 3; fi
 echo "ok: AT11 passed on $checked container(s); AT10 passed on ${#probe_nets[@]} probe network(s)"
 exit 0
