@@ -2,7 +2,7 @@
 // `historyFromLog`, `requestFromLog`), M1.5's memory run store and the real driver, handler, answers and sweep. Used by
 // the unit tests (a fake queue) and by the Redis wiring test (a real one).
 import { randomUUID } from "node:crypto";
-import { MemoryRunStore } from "@devos/run-engine";
+import { MemoryRunStore, settleOutcome } from "@devos/run-engine";
 import { Approvals, MemoryApprovalStore } from "../dist/approvals.js";
 import { jobKeyOf } from "../dist/review-driver.js";
 import { accepts, historyFromLog, isOpen, runStateOf, verdictKey } from "../dist/review-log.js";
@@ -124,6 +124,7 @@ export function harness(over = {}) {
       commit: async () => ({ base: sha("0"), contract: "docs/modules/M1.md" }),
       ...(over.forge ?? {}),
     },
+    settle: settleOutcome,
     cards: { list: (f) => cardStore.list(f), raiseCard: (c) => approvals.raiseCard(c) },
     run: {
       store: runs, prices: {}, estimateUsd: 0.12, slugOf: async () => "acme",
