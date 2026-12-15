@@ -1,6 +1,9 @@
 // M3.4-c3-b-1: the one way the host service starts a program.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 const { runProcess } = await import("../dist/index.js");
 
@@ -22,6 +25,7 @@ test("an exit gives its code and its whole output; only the given environment is
 
 test("a program that cannot start, a signal that is already up, too much output", async () => {
   assert.equal((await runProcess("/nonexistent/program", [], opts())).end, "spawn_failed");
+  for (const arg of ["x".repeat(3_000_000), "a\0b"]) assert.equal((await runProcess("/bin/echo", [arg], opts())).end, "spawn_failed");
   const c = new AbortController();
   c.abort();
   assert.equal((await sh("echo never", { signal: c.signal })).end, "aborted");
@@ -33,14 +37,15 @@ test("a program that cannot start, a signal that is already up, too much output"
 test("a time limit and an abort end the program and everything it started, also when it ignores SIGTERM", async () => {
   for (const how of ["timeout", "abort"]) {
     const c = new AbortController();
-    const fs = await import("node:fs");
-    const file = `${fs.mkdtempSync("/tmp/rh-")}/pid`;
+    const dir = mkdtempSync(join(tmpdir(), "rh-"));
+    const file = join(dir, "pid");
     const t0 = performance.now();
     const run = sh(`trap '' TERM; sh -c 'trap "" TERM; echo $$ > ${file}; while :; do sleep 0.1; done' & wait; while :; do sleep 0.1; done`, how === "timeout" ? { timeoutMs: 400 } : { signal: c.signal });
     if (how === "abort") setTimeout(() => c.abort(), 400);
     assert.equal((await run).end, how === "abort" ? "aborted" : "timeout");
     assert.ok(performance.now() - t0 < 5_000);
-    assert.ok(await gone(Number(fs.readFileSync(file, "utf8"))), "the grandchild has ended");
+    assert.ok(await gone(Number(readFileSync(file, "utf8"))), "the grandchild has ended");
+    rmSync(dir, { recursive: true });
   }
 });
 

@@ -1,7 +1,8 @@
 // M3.4-c3-b-1 (docs/modules/M3.4.md, design note "The reviewer reads a commit, and the commit configures nothing"): the one
 // way the host service starts a program. Fixed argv, an environment given whole, a time limit, an output cap, and an end
 // that covers everything the program started.
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
+import type { Readable } from "node:stream";
 
 export interface ProcessOptions {
   /** The whole environment; the service's own is never passed on. */
@@ -27,7 +28,9 @@ export function runProcess(bin: string, args: readonly string[], o: ProcessOptio
   const none = (end: ProcessEnd): ProcessResult => ({ end, code: null, stdout: Buffer.alloc(0) });
   if (o.signal.aborted) return Promise.resolve(none("aborted"));
   return new Promise((resolve) => {
-    const child = spawn(bin, [...args], { cwd: o.cwd, env: o.env, detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    let child: ChildProcessByStdio<null, Readable, null>;
+    // An argument list that is too long, or holds a NUL, is thrown rather than reported as an event.
+    try { child = spawn(bin, [...args], { cwd: o.cwd, env: o.env, detached: true, stdio: ["ignore", "pipe", "ignore"] }); } catch { return resolve(none("spawn_failed")); }
     const chunks: Buffer[] = [];
     let size = 0;
     let end: ProcessEnd = "exit";

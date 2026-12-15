@@ -170,3 +170,49 @@ test("the sweep removes what an earlier service left, and nothing else", async (
   await sweepReviews(root);
   assert.deepEqual(readdirSync(root), ["keep"]);
 });
+
+test("a checkout over the size or file limit is refused before it is written, also when one blob is named many times", async () => {
+  const p = project();
+  const base = p.commit(START);
+  const head = p.commit(Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`b${i}.bin`, Buffer.alloc(100_000)])));
+  await refused(p.open(base, head, { maxCheckout: { bytes: 900_000, files: 100 } }), "checkout_too_large");
+  await refused(p.open(base, head, { maxCheckout: { bytes: 2_000_000, files: 11 } }), "checkout_too_large");
+  await (await p.open(base, head, { maxCheckout: { bytes: 1_100_000, files: 12 } })).remove();
+  assert.deepEqual(readdirSync(p.root), []);
+});
+
+test("git's old crlf attribute does not make an untouched checkout look changed", async () => {
+  for (const attr of ["crlf", "crlf=input"]) {
+    const p = project();
+    const base = p.commit({ ...START, "w.txt": "x\r\n" });
+    const head = p.commit({ ".gitattributes": `*.txt ${attr}\n` });
+    const c = await p.open(base, head);
+    assert.equal(readFileSync(join(c.dir, "w.txt"), "utf8"), "x\r\n");
+    await c.remove();
+  }
+});
+
+test("a file written inside a submodule's empty directory voids the checkout", async () => {
+  const p = project();
+  const base = p.commit(START);
+  p.git("update-index", "--add", "--cacheinfo", `160000,${base},s\u00e9 m`);
+  p.git("commit", "-q", "-m", "link");
+  const c = await p.open(base, p.git("rev-parse", "HEAD"));
+  assert.match(c.diff, /Subproject commit/);
+  assert.equal(await c.unchanged(signal), true);
+  writeFileSync(join(c.dir, "s\u00e9 m", "new.js"), "");
+  assert.equal(await c.unchanged(signal), false);
+  await c.remove();
+});
+
+test("a remote lookup that never answers ends with the stop or the step's time, and leaves nothing", async () => {
+  const p = project();
+  const base = p.commit(START);
+  const head = p.commit({ "a.js": "two\n" });
+  const remoteOf = () => new Promise(() => {});
+  const c = new AbortController();
+  setTimeout(() => c.abort(), 100);
+  await refused(p.open(base, head, { remoteOf }, c.signal), "stopped");
+  await refused(p.open(base, head, { remoteOf, stepTimeoutMs: 500 }), "no_remote");
+  assert.deepEqual(readdirSync(p.root), []);
+});

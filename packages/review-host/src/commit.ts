@@ -17,6 +17,7 @@ export interface CommitOptions {
   git?: string;
   fetchTimeoutMs?: number;
   stepTimeoutMs?: number;
+  maxCheckout?: { readonly bytes: number; readonly files: number };
 }
 export interface CommitRequest { projectSlug: string; base: string; head: string; contract: string }
 export interface ReviewedCommit {
@@ -37,6 +38,9 @@ export interface ReviewedCommit {
 
 export const SELECTION_PATH = "docs/standards/selection.md";
 const MAX_SELECTION_BYTES = 400_000;
+/** The largest checkout: a few kilobytes of objects can name one large blob many times, so the sizes are added up first. */
+export const MAX_CHECKOUT = Object.freeze({ bytes: 512 * 1_048_576, files: 50_000 });
+const MAX_LISTING_BYTES = 20_000_000;
 const PREFIX = "review-";
 const SHA_RE = new RegExp(SHA_PATTERN);
 const CONTRACT_RE = new RegExp(CONTRACT_PATH_PATTERN);
@@ -46,7 +50,7 @@ const CONTRACT_RE = new RegExp(CONTRACT_PATH_PATTERN);
  * attribute back to "not given", so a commit cannot hide a file from its own diff (`-diff`, `binary`), name another
  * program to show or write it, or have the checkout differ from what is committed.
  */
-const ATTRIBUTES = "* !diff !text !eol !ident !filter !working-tree-encoding !merge !conflict-marker-size !whitespace\n";
+const ATTRIBUTES = "* !diff !text !crlf !eol !ident !filter !working-tree-encoding !merge !conflict-marker-size !whitespace\n";
 /** Given on every git command, above any file. Nothing a repository holds may start a program. */
 const CONFIG: readonly string[] = [
   "core.hooksPath=/dev/null", "core.fsmonitor=false", "core.autocrlf=false", "core.attributesFile=/dev/null",
@@ -57,6 +61,42 @@ const CONFIG: readonly string[] = [
 const utf8 = (b: Buffer): string | null => {
   try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(b); } catch { return null; }
 };
+
+/** The remote, or `NotStarted`: a lookup that never answers holds neither the review's place nor its directory. */
+async function within(asked: Promise<Remote>, signal: AbortSignal, ms: number): Promise<Remote> {
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort = (): void => {};
+  const ended = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new NotStarted("no_remote")), ms);
+    onAbort = () => reject(new NotStarted("stopped"));
+    if (signal.aborted) onAbort(); else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try { return await Promise.race([asked, ended]); } catch (e) {
+    throw e instanceof NotStarted ? e : new NotStarted("no_remote");
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/** What a checkout would write, from `ls-tree -r -l -z`: refuses one over the limits, and returns the submodule paths. */
+function checkTree(listing: Buffer, max: { readonly bytes: number; readonly files: number }): Buffer[] {
+  const links: Buffer[] = [];
+  let bytes = 0;
+  let files = 0;
+  for (let at = 0; at < listing.length;) {
+    const end = listing.indexOf(0, at);
+    const tab = listing.indexOf(0x09, at);
+    const m = end > tab && tab !== -1 ? /^(\d{6}) (?:blob|commit) [0-9a-f]{40} +(-|\d+)$/.exec(listing.toString("latin1", at, tab)) : null;
+    if (m === null) throw new NotStarted("tree_failed");
+    if (m[1] === "160000") links.push(Buffer.from(listing.subarray(tab + 1, end)));
+    else bytes += Number(m[2]);
+    files += 1;
+    if (!(bytes <= max.bytes) || files > max.files) throw new NotStarted("checkout_too_large");
+    at = end + 1;
+  }
+  return links;
+}
 
 /** Removes what reviews of an earlier service process left behind. Call it once, before the service listens. */
 export async function sweepReviews(root: string): Promise<void> {
@@ -105,8 +145,7 @@ async function read(o: CommitOptions, req: CommitRequest, signal: AbortSignal, h
 
   await chmod(home, 0o755); // the model runs as another user; who may enter is decided by `root`'s own mode
   await mkdir(dir);
-  let remote: Remote;
-  try { remote = await o.remoteOf(req.projectSlug); } catch { throw new NotStarted("no_remote"); }
+  const remote = await within(o.remoteOf(req.projectSlug), signal, o.stepTimeoutMs ?? 60_000);
   await must("init", ["init", "-q", "--template=", "--initial-branch=devos"]);
   await mkdir(join(dir, ".git", "info"), { recursive: true });
   await writeFile(join(dir, ".git", "info", "attributes"), ATTRIBUTES);
@@ -128,10 +167,16 @@ async function read(o: CommitOptions, req: CommitRequest, signal: AbortSignal, h
   if (diff === null) throw new NotStarted("diff_not_utf8");
   if (diff === "") throw new NotStarted("diff_empty");
 
+  const links = checkTree(await must("tree", ["ls-tree", "-r", "-l", "-z", "--full-tree", req.head], MAX_LISTING_BYTES), o.maxCheckout ?? MAX_CHECKOUT);
   await must("checkout", ["checkout", "-q", "--detach", req.head]);
   const unchanged = async (sig: AbortSignal): Promise<boolean> => {
     const at = await git(["rev-parse", "--verify", "HEAD"], sig);
     const state = await git(["status", "--porcelain", "-z", "--untracked-files=all", "--ignored", "--ignore-submodules=none"], sig);
+    // git does not look inside a submodule's directory, which is empty here since nothing is fetched for it.
+    for (const path of links) {
+      const inside = await readdir(Buffer.concat([Buffer.from(`${dir}/`), path])).catch(() => null);
+      if (inside === null || inside.length > 0) return false;
+    }
     return [at, state].every((r) => r.end === "exit" && r.code === 0) && at.stdout.toString("latin1").trim() === req.head && state.stdout.length === 0;
   };
   if (!(await unchanged(signal))) throw new NotStarted(signal.aborted ? "stopped" : "checkout_not_clean");
