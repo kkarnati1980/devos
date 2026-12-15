@@ -1,7 +1,7 @@
 // M1.5 AT16: a run is stopped from outside by ending its row (Archive, M3.1 AT15), and the process that executes it obeys.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { MemoryRunStore, PrismaRunStore, RunEngine } from "../dist/index.js";
+import { MemoryRunStore, PrismaRunStore, RunEngine, RunFailure } from "../dist/index.js";
 import { ProbeGateAdapter } from "../dist/probe-adapter.js";
 
 const row = (o = {}) => ({ id: "r1", taskId: "t", projectId: "p1", role: "builder", model: "m", attempt: 1, status: "queued", maxTurns: 9, maxSeconds: 60, maxCostUsd: 1, turns: 0, ...o });
@@ -229,6 +229,34 @@ test("AT16a a runtime that fails to report after a limit or a cancel ends the ru
     assert.equal((await out).status, status, name);
     assert.deepEqual([a.started, live], [1, false], `${name}: the runtime is stopped, not left or started again`);
     assert.deepEqual(ends(s), [["error", status]], name);
+  }
+  // What the runtime reports after the failed cancel does not matter: it is cancelled once more, and only once.
+  const reports = {
+    "a sandbox error": async () => { throw new RunFailure("sandbox_error", "launcher-down", true); },
+    "a result": async () => ({ status: "failed", costUsd: 0, costEstimated: false, usage: ZERO }),
+  };
+  for (const [what, result] of Object.entries(reports)) {
+    for (const [name, r, usage, status] of [["max seconds", row({ maxSeconds: 0.05 }), undefined, "limit_hit"], ["max turns", row({ maxTurns: 1 }), turn, "limit_hit"], ["cancelled", row(), undefined, "cancelled"]]) {
+      const s = storeWith(r); const a = broken(usage);
+      a.result = result;
+      let live = true;
+      a.cancel = async () => { a.cancels += 1; if (a.cancels === 1) { if (name === "cancelled") a.finish(); throw new Error("launcher-down"); } live = false; };
+      const out = run(s, a, policy(), { stopPollMs: name === "cancelled" ? 5 : 60_000 });
+      if (status === "cancelled") { await until(() => a.started === 1); await s.cancelProjectRuns("p1", "x"); }
+      assert.equal((await out).status, status, `${name}, ${what}`);
+      assert.deepEqual([a.started, a.cancels, live], [1, 2, false], `${name}, ${what}: the runtime is cancelled once more`);
+      assert.deepEqual(ends(s), [["error", status]], `${name}, ${what}`);
+    }
+  }
+  // A stop from outside whose cancel hangs, and a runtime that then reports on its own: cancelled once more too.
+  {
+    const s = storeWith(row()); const a = broken();
+    a.result = reports["a result"];
+    a.cancel = async () => { a.cancels += 1; if (a.cancels === 1) { setTimeout(a.finish, 60); return new Promise(() => {}); } };
+    const out = run(s, a, policy(), { resultTimeoutMs: 30, stopPollMs: 100 });
+    await until(() => a.started === 1);
+    await s.cancelProjectRuns("p1", "x");
+    assert.deepEqual([(await out).status, a.cancels], ["cancelled", 2]);
   }
   // The stream ends just past max seconds, where no cancel had been sent yet.
   {

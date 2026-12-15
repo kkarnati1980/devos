@@ -143,7 +143,7 @@ function withinDeadline<T>(p: Promise<T>, ownMs: number, leftMs: number, label: 
 
 export class RunEngine {
   private readonly now: () => number;
-  private readonly active = new Map<string, { adapter: RunAdapter; reason: "cancelled" | "limit" | null }>();
+  private readonly active = new Map<string, { adapter: RunAdapter; reason: "cancelled" | "limit" | null; unstopped: boolean }>();
 
   constructor(private readonly opts: RunEngineOptions) {
     this.now = opts.now ?? Date.now;
@@ -154,7 +154,13 @@ export class RunEngine {
     const a = this.active.get(runId);
     if (!a) return false;
     a.reason = "cancelled";
-    await a.adapter.cancel(runId);
+    try {
+      await a.adapter.cancel(runId);
+    } catch (e) {
+      a.unstopped = true; // if the run ends before a later cancel works, execute sends one more (rule 15)
+      throw e;
+    }
+    a.unstopped = false;
     return true;
   }
 
@@ -163,7 +169,7 @@ export class RunEngine {
    * `stopPollMs` and then cancels itself. A failed read or a failed cancel is tried again at the next tick; a run that is
    * already ending on a limit is left to it. The returned function ends the watch.
    */
-  private watchStop(runId: string, slot: { reason: "cancelled" | "limit" | null }): () => void {
+  private watchStop(runId: string, slot: { reason: "cancelled" | "limit" | null; unstopped: boolean }): () => void {
     const ms = this.opts.stopPollMs ?? 2_000;
     let over = false;
     let timer: NodeJS.Timeout;
@@ -173,7 +179,8 @@ export class RunEngine {
           await within(this.cancel(runId), this.opts.resultTimeoutMs ?? 15_000, "cancel");
           return;
         }
-      } catch {
+      } catch (e) {
+        if (e instanceof Timeout) slot.unstopped = true; // a cancel that hangs is not a stop either
         // the next tick asks again
       }
       if (!over) timer = setTimeout(() => void tick(), ms);
@@ -330,13 +337,17 @@ export class RunEngine {
 
     // ---- run ----
     const adapter = this.opts.adapterFor(input.provider);
-    const slot = { adapter, reason: null as "cancelled" | "limit" | null };
+    const slot = { adapter, reason: null as "cancelled" | "limit" | null, unstopped: false };
     this.active.set(run.id, slot);
     const endWatch = this.watchStop(run.id, slot);
     // Bounded, and never the run's own failure (M1.5 AT17): a cancel that fails must not turn a limit into a retried error.
     // Resolves whether the cancel succeeded: the event loop never waits on for a runtime it could not stop.
     const cancelRuntime = (): Promise<boolean> =>
-      within((async () => adapter.cancel(run.id))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").then(() => true, () => false);
+      within((async () => adapter.cancel(run.id))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").then(() => true, () => false).then((ok) => {
+        slot.unstopped = !ok;
+        return ok;
+      });
+    let cancelledAgain = false;
     let startCalled = false;
     const started = this.now();
     const deadline = started + run.maxSeconds * 1000;
@@ -424,7 +435,10 @@ export class RunEngine {
         limit = "timeout"; // the run's max_seconds, not just an adapter call, ran out
         slot.reason ??= "limit";
       }
-      if (!(e instanceof RunFailure && e.type === "sandbox_error")) await cancelRuntime();
+      if (!(e instanceof RunFailure && e.type === "sandbox_error")) {
+        cancelledAgain = true;
+        await cancelRuntime();
+      }
       // An adapter that was never started has no result to wait for.
       result = startCalled ? await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
       // Rule 15: a run already ending on a limit or a cancel keeps that ending when its runtime cannot be reached. It was
@@ -441,6 +455,8 @@ export class RunEngine {
       }
     } finally {
       endWatch();
+      // Rule 15: the last cancel failed and none was sent since, whatever the runtime then reported: one more, best effort.
+      if (slot.unstopped && !cancelledAgain) await cancelRuntime();
       this.active.delete(run.id);
     }
     // A stop since the last tick: the outcome agrees with the row (a failed read leaves the run's own ending).
