@@ -2,12 +2,13 @@
 // jobs. It binds the step driver, the job handler, the Builder's answers and the card sweep to one queue and one log, and
 // owns four things none of them can: one PR's work runs one at a time, every port has a deadline, a started run always
 // has a job, and a message the scheduled tick would repeat is said once. It decides nothing itself.
-import type { DeadLetter, Delivered, KeyedJob } from "@devos/run-engine";
+import type { DeadLetter, Delivered, KeyedJob, RunEvent } from "@devos/run-engine";
 import { parseReviewRequest } from "@devos/review";
 import { PR_NOT_OPEN, type DriverDeps, type PrRef, type ReviewRunRequest } from "./review-driver.js";
 import { recordBuilderResponses, syncReviewCards, type BuilderResponse, type SyncResult } from "./review-feedback.js";
 import type { LogEntry, RunState } from "./review-log.js";
 import type { OpenRun, RunLimits } from "./review-log-store.js";
+import { NOT_CALLED } from "./review-run.js";
 import { tieBreakDeps, type TieBreakPorts } from "./review-tiebreak.js";
 import type { NoticeInput } from "./notify.js";
 import { advanceAndNotify, handleReviewJob, type Advanced, type ReviewWorkerDeps, type ReviewWorkerJob } from "./review-worker.js";
@@ -115,6 +116,11 @@ const codeOf = (e: unknown): string => {
 /** Whether c1 would send this request. */
 const usable = (request: Record<string, unknown>): boolean => {
   try { parseReviewRequest({ projectSlug: "any", ...request }); return true; } catch { return false; }
+};
+/** Whether a run whose newest event is `ev` still has its one call (c2-a's `repeat` reads the same two cases). */
+const unsent = (ev: RunEvent | null): boolean => {
+  const p = ev?.type === "status" ? (ev.payload as { status?: unknown; paused?: unknown } | null) : null;
+  return ev === null || (p?.status === NOT_CALLED && p?.paused === true);
 };
 const textOf = (n: NoticeInput): string => JSON.stringify([n.projectId, n.title, n.body]);
 
@@ -232,9 +238,10 @@ export class ReviewService {
         // One run whose commit the forge cannot name never keeps another's job from being added.
         try {
           const request = await this.requestOf(r.req);
-          // A run with an event answers from its log, whatever the forge names now. One without would be ended by the bad
-          // request with nothing reviewed, so its job waits until the forge names a commit that can be reviewed.
-          if (!usable(request) && (await this.run.store.lastEventSeq(r.runId)) === 0) throw new ReviewServiceError("review-forge_bad_commit");
+          // A run that may have called answers from its log, whatever the forge names now. One that still has its call (no
+          // event, or a pause refused its send) would be ended by the bad request with nothing reviewed, so its job waits
+          // until the forge names a commit that can be reviewed.
+          if (!usable(request) && unsent(await this.run.store.lastEvent(r.runId))) throw new ReviewServiceError("review-forge_bad_commit");
           await this.addJob(r.req, r.jobKey, r.runId, request);
           out.jobsChecked++;
         } catch (e) {
