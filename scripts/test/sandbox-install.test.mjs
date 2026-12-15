@@ -2,7 +2,7 @@
 // of the installer, against a recording fake `docker` and `getfacl` under a temporary prefix. The fake `docker cp` copies the
 // real node binary and the real built package, so the catalogue step runs the package's own readCatalogue. The stop, the
 // unit, the swap, the start and the halt (AT16, AT16b) are c2-b-ii-a-1b-i-t's.
-import { test, after } from "node:test";
+import { test as nodeTest, after } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +11,23 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+
+// This suite runs in three parts side by side, because most of its time is waiting for stalls it makes on purpose, one after
+// another (about 10 minutes on CI). This file is part 0; sandbox-install-1 and -2 import it with their own number. Every case
+// belongs to exactly one part. **All of them: `node --test "scripts/test/sandbox-install*.test.mjs"`**, never this file alone.
+const PARTS = 3;
+const PART = globalThis.SANDBOX_INSTALL_PART ?? 0;
+let cases = 0;
+const test = (...args) => { if (cases++ % PARTS === PART) nodeTest(...args); };
+nodeTest(`the installer suite's parts are all there (this is part ${PART} of 0 to ${PARTS - 1})`, () => {
+  assert.ok(Number.isInteger(PART) && PART >= 0 && PART < PARTS);
+  const dir = path.join(REPO, "scripts/test");
+  for (let n = 1; n < PARTS; n++) {
+    const code = readFileSync(path.join(dir, `sandbox-install-${n}.test.mjs`), "utf8").split("\n").filter((l) => l && !l.startsWith("//"));
+    assert.deepEqual(code, [`globalThis.SANDBOX_INSTALL_PART = ${n};`, 'await import("./sandbox-install.test.mjs");']);
+  }
+  assert.ok(cases >= PARTS, "every part has cases");
+});
 const SCRIPT = path.join(REPO, "scripts/server/install-sandboxd.sh");
 const PKG = path.join(REPO, "packages/sandbox");
 const AGENT = "ghcr.io/devos/sandbox-agent@sha256:" + "a".repeat(64);
