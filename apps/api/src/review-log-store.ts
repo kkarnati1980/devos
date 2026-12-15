@@ -3,6 +3,7 @@
 // review-log.ts; every row it reads is checked again with the same rules as a write, so a row the fold cannot trust is
 // refused (`review-log-inconsistent`), never guessed. Each call is one transaction bounded by a statement timeout
 // (ADR-0011 §9). Entries are never updated: the table rejects UPDATE and TRUNCATE by trigger.
+import { isDeepStrictEqual } from "node:util";
 import type { ReviewHistory } from "@devos/review";
 import { accepts, historyFromLog, runStateOf, verdictKey, ReviewLogError, type LogEntry, type RunState, type RunStatus, type StoredVerdict } from "./review-log.js";
 import { jobKeyOf, MAX_TIEBREAK_ATTEMPTS, type PrRef, type ReviewRunRequest } from "./review-driver.js";
@@ -149,6 +150,11 @@ export function requestFromLog(pr: PrRef, entries: readonly LogEntry[], jobKey: 
   return req ? { runId: e.runId, jobKey, req } : null;
 }
 
+/** A request with its id lists in one order, as the log keeps them. */
+const comparable = (r: ReviewRunRequest): ReviewRunRequest => ({
+  ...r, ...(r.settled ? { settled: [...r.settled].sort() } : {}), ...(r.tieBreak ? { tieBreak: { ...r.tieBreak, findings: [...r.tieBreak.findings].sort() } } : {}),
+});
+
 export class PrismaReviewLogStore {
   constructor(private readonly db: ReviewLogTxLike, private readonly timeoutMs = 10_000) {}
 
@@ -238,7 +244,7 @@ export class PrismaReviewLogStore {
     const { model, maxTurns, maxSeconds, maxCostUsd } = limits;
     const whole = (n: unknown): boolean => typeof n === "number" && Number.isSafeInteger(n) && n >= 1 && n <= PG_INT_MAX;
     if (typeof model !== "string" || model.length === 0 || model.length > 100 || !whole(maxTurns) || !whole(maxSeconds)) return bad();
-    if (typeof maxCostUsd !== "number" || !(maxCostUsd > 0) || maxCostUsd > 999_999) return bad();
+    if (typeof maxCostUsd !== "number" || !(maxCostUsd >= 0.000001) || maxCostUsd > 999_999) return bad();
     const entryFor = (runId: string): LogEntry => checkEntry(req.kind === "tie-break"
       ? { kind: "tiebreak", round: req.tieBreak?.round, attempt: req.tieBreak?.attempt ?? 1, findings: req.tieBreak?.findings, runId, jobKey }
       : { kind: "round", round: req.round, head: req.head, runId, jobKey });
@@ -259,6 +265,10 @@ export class PrismaReviewLogStore {
         RETURNING "id"::text AS id`;
       const runId = (run as { id: string }).id;
       await this.appendLocked(tx, pr, [entryFor(runId)]);
+      // What `openRuns` would rebuild must be what was asked for (the key covers neither the findings nor the settled ids),
+      // or a lost job could never be added again.
+      const again = requestFromLog(pr, (await readRows(tx, pr)).map(entryOf), jobKey);
+      if (!again || !isDeepStrictEqual(comparable(again.req), comparable(req))) throw new ReviewLogError("review-log-conflict");
       return { runId, started: true };
     });
   }
@@ -267,16 +277,17 @@ export class PrismaReviewLogStore {
    * c2-b-2b-3a: the started decisions whose run is still open, oldest first, each with the driver's request rebuilt from
    * the log. The scheduled tick adds their jobs again: a job that still exists has the same id, so the queue drops the
    * copy, and one that was lost (the worker died between `startRun` and the queue, or Redis lost it) runs, or answers
-   * from its run's own log, with no second call. A PR whose log cannot be read is listed in `failed`, never thrown.
+   * from its run's own log, with no second call. A PR whose log cannot be read is listed in `failed`, never thrown; `truncated` says
+   * that more open runs exist than `limit`.
    */
-  async openRuns(limit = 100): Promise<{ runs: OpenRun[]; failed: PrRef[] }> {
+  async openRuns(limit = 100): Promise<{ runs: OpenRun[]; failed: PrRef[]; truncated: boolean }> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) return bad();
     return this.tx(async (tx) => {
       const rows: { project_id: string; pr_number: number; job_key: string }[] = await tx.$queryRaw`
         SELECT l."project_id"::text AS project_id, l."pr_number", l."job_key" FROM "review_log" l JOIN "run" r ON r."id" = l."run_id"
-        WHERE l."kind" IN ('round', 'tiebreak') AND r."status" IN ('queued', 'running') ORDER BY l."created_at", l."id" LIMIT ${limit}`;
-      const out: { runs: OpenRun[]; failed: PrRef[] } = { runs: [], failed: [] };
-      for (const r of rows) {
+        WHERE l."kind" IN ('round', 'tiebreak') AND r."status" IN ('queued', 'running') ORDER BY l."created_at", l."id" LIMIT ${limit + 1}`;
+      const out = { runs: [] as OpenRun[], failed: [] as PrRef[], truncated: rows.length > limit };
+      for (const r of rows.slice(0, limit)) {
         const pr = checkPr({ projectId: r.project_id, prNumber: r.pr_number });
         let entries: LogEntry[];
         try { entries = (await readRows(tx, pr)).map(entryOf); } catch (e) {

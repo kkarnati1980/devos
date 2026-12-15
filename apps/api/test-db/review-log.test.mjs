@@ -314,9 +314,12 @@ test("c2-b-2b-3a: startRun writes the task, the queued run and the entry as one;
   await assert.rejects(store.startRun(next, jobKeyOf(next), LIMITS), { code: "review-log-conflict" });
   // Bad input is refused before any query.
   await assert.rejects(store.startRun(next, k, LIMITS), { code: "review-log-invalid" });
-  for (const bad of [{ model: "" }, { maxTurns: 0 }, { maxSeconds: 1.5 }, { maxCostUsd: 0 }, { maxCostUsd: NaN }]) {
+  for (const bad of [{ model: "" }, { maxTurns: 0 }, { maxSeconds: 1.5 }, { maxCostUsd: 0 }, { maxCostUsd: 1e-8 }, { maxCostUsd: NaN }]) {
     await assert.rejects(store.startRun(next, jobKeyOf(next), { ...LIMITS, ...bad }), { code: "review-log-invalid" });
   }
+  // A request the log could not give back (a re-review with no ruling behind it) is refused, with nothing left behind.
+  const lone = { ...pr, prNumber: 35, head: sha(), kind: "review", round: 0, settled: ["F1"], reReviewOf: 0 };
+  await assert.rejects(store.startRun(lone, jobKeyOf(lone), LIMITS), { code: "review-log-conflict" });
   assert.deepEqual(await counts(p), { runs: before.runs + 1, tasks: before.tasks + 1 });
 });
 
@@ -356,6 +359,9 @@ test("c2-b-2b-3a: a log that cannot be trusted is reported and never hides anoth
   // Entries written under a key that is not their decision's.
   await store.append({ projectId: p.id, prNumber: 34 }, { kind: "round", round: 0, head: sha(), runId: await run(p, "queued"), jobKey: key() });
   const out = await store.openRuns(1000);
+  assert.equal(out.truncated, false);
+  const one = await store.openRuns(1);
+  assert.deepEqual([one.truncated, one.runs.length + one.failed.length], [true, 1]);
   assert.ok(out.runs.some((r) => r.req.prNumber === 33 && r.req.projectId === p.id));
   assert.ok(out.failed.some((f) => f.prNumber === 34 && f.projectId === p.id));
   assert.ok(!out.runs.some((r) => r.req.prNumber === 34 && r.req.projectId === p.id));
