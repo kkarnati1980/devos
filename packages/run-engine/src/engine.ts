@@ -4,7 +4,7 @@
 // project and raises a card; neither a budget nor a policy stop counts as a failed attempt.
 import type { PolicyDecision, PolicyRequest, Provider } from "@devos/policy";
 import type { RunRow, RunStore } from "./store.js";
-import type { AdapterEvent, CheckpointData, RunAdapter, RunErrorType, RunEvent, RunStatus, RunTask, TurnUsage } from "./types.js";
+import type { AdapterEvent, CheckpointData, RunAdapter, RunErrorType, RunEvent, RunResult, RunStatus, RunTask, TurnUsage } from "./types.js";
 import { NOT_AN_ATTEMPT, RETRYABLE, RunFailure } from "./types.js";
 
 /** The part of @devos/policy's PolicyEngine the run engine uses. */
@@ -389,13 +389,20 @@ export class RunEngine {
           await adapter.cancel(run.id);
         }
       }
-      result = await (limit ? within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result") : withinDeadline(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, left(), "result")).catch(
+      // Rule 15: the run is already ending for a known reason (a limit or a cancel), so a runtime that then fails to report
+      // is a missing result, not an engine error: thrown on, the queue would run and pay for the whole run again.
+      const report = (): Promise<RunResult | null> =>
+        adapter.result().catch((e: unknown) => {
+          if (slot.reason === null || e instanceof RunFailure) throw e;
+          return null;
+        });
+      result = await (limit ? within(report(), this.opts.resultTimeoutMs ?? 15_000, "result") : withinDeadline(report(), this.opts.resultTimeoutMs ?? 15_000, left(), "result")).catch(
         async (e) => {
           if (!(e instanceof Timeout) || limit || !(e.deadlineCap || this.now() >= deadline)) throw e;
           limit = "timeout"; // max_seconds ran out while waiting for the result
           slot.reason ??= "limit";
           await adapter.cancel(run.id);
-          return within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result");
+          return within(report(), this.opts.resultTimeoutMs ?? 15_000, "result");
         },
       );
       if (this.now() > deadline && !limit) {

@@ -173,3 +173,29 @@ test("AT16 a run on its limit keeps that ending", async () => {
   const out = await run(s, a);
   assert.deepEqual([out.status, a.cancels], ["limit_hit", 1]);
 });
+
+test("AT16a a runtime that fails to report after a limit or a cancel ends the run once, for the reason it had", async () => {
+  const turn = { turn: 1, model: "m", inputTokens: 5, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, contextSize: 0, toolResultBytes: {}, outputBytes: {}, repeatedCalls: 0 };
+  const broken = (usage) => { const a = runtime(); const { events } = a; a.events = async function* () { if (usage) yield { type: "usage", payload: usage }; yield* events(); }; a.result = async () => { throw new Error("launcher-down"); }; return a; };
+  const cases = {
+    "max seconds": [row({ maxSeconds: 0.05 }), undefined, "limit_hit", 0],
+    "max turns": [row({ maxTurns: 1 }), turn, "limit_hit", 1],
+    "cancelled": [row(), undefined, "cancelled", 0],
+  };
+  for (const [name, [r, usage, status, usd]] of Object.entries(cases)) {
+    const s = storeWith(r); const a = broken(usage);
+    const out = run(s, a);
+    if (status === "cancelled") { await until(() => a.started === 1); await s.cancelProjectRuns("p1", "x"); }
+    const o = await out;
+    assert.deepEqual([o.status, o.countsAsAttempt, o.retryable, o.costUsd], [status, false, false, usd], `${name}: tokens with no reported cost charge the reservation`);
+    assert.deepEqual(ends(s), [["error", status]], name);
+    assert.equal((await run(s, a)).status, status, `${name}: delivered again, the ending stands`);
+    assert.equal(a.started, 1, name);
+  }
+  // With no such reason a failed report is still the engine's error, so the queue retries it.
+  const s = storeWith(row()); const a = broken();
+  const out = run(s, a);
+  await until(() => a.started === 1);
+  a.finish();
+  await assert.rejects(out, /launcher-down/);
+});
