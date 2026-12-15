@@ -1,6 +1,8 @@
 // M3.5-a (docs/modules/M3.5.md): the decisions of the preview pipeline, with no I/O. The caller reads the facts from
 // DevOS's database and GitHub; nothing here trusts a fact about one commit for another.
 
+export * from "./github.js";
+
 export class ReleaseError extends Error {
   constructor(readonly code: "bad_input", message: string) { super(message); this.name = "ReleaseError"; }
 }
